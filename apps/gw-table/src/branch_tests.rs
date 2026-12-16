@@ -445,13 +445,73 @@ fn branch_context_validation_and_mapper_vector_isolation() {
 }
 
 #[test]
-fn live_table_backend_branch_adapter_has_zero_request_clones() {
-    let src = include_str!("branch.rs");
-    let (_, impl_block) = src
-        .split_once("impl TableBranchPort for LiveTableBackend")
-        .expect("LiveTableBackend TableBranchPort impl must exist");
-    assert!(
-        !impl_block.contains(".clone()"),
-        "LiveTableBackend branch RPC adapters must borrow requests via BranchTableRpcReqRef without cloning"
-    );
+fn live_table_backend_branch_adapter_borrows_requests_without_owned_copies() {
+    use crate::{
+        branch::{BranchTableRpcReqRef, BranchTableRpcResp},
+        gateway::gateway_backend::LiveTableBackend,
+    };
+
+    assert!(std::mem::size_of::<BranchTableRpcReqRef<'_>>() <= 3 * std::mem::size_of::<usize>());
+
+    // Compile-time signature contracts: every TableBranchPort method on LiveTableBackend
+    // borrows requests and contexts, and the underlying transport clients accept only the
+    // borrowed BranchTableRpcReqRef<'_> wire view.
+    let _: fn(
+        &LiveTableBackend,
+        &str,
+        &TableBranchContext,
+    ) -> Result<Arc<TableSchema>, DynamoError> =
+        <LiveTableBackend as TableBranchPort>::describe_table_branch;
+    let _: fn(
+        &LiveTableBackend,
+        &PutItemReq,
+        &TableBranchContext,
+    ) -> Result<PutItemResp, DynamoError> = <LiveTableBackend as TableBranchPort>::put_item_branch;
+    let _: fn(
+        &LiveTableBackend,
+        &GetItemReq,
+        &TableBranchContext,
+    ) -> Result<GetItemResp, DynamoError> = <LiveTableBackend as TableBranchPort>::get_item_branch;
+    let _: fn(
+        &LiveTableBackend,
+        &UpdateItemReq,
+        &TableBranchContext,
+    ) -> Result<UpdateItemResp, DynamoError> =
+        <LiveTableBackend as TableBranchPort>::update_item_branch;
+    let _: fn(
+        &LiveTableBackend,
+        &DeleteItemReq,
+        &TableBranchContext,
+    ) -> Result<DeleteItemResp, DynamoError> =
+        <LiveTableBackend as TableBranchPort>::delete_item_branch;
+    let _: fn(&LiveTableBackend, &QueryReq, &TableBranchContext) -> Result<QueryResp, DynamoError> =
+        <LiveTableBackend as TableBranchPort>::query_branch;
+    let _: fn(&LiveTableBackend, &ScanReq, &TableBranchContext) -> Result<ScanResp, DynamoError> =
+        <LiveTableBackend as TableBranchPort>::scan_branch;
+    let _: fn(
+        &LiveTableBackend,
+        &VectorQueryReq,
+        &TableBranchContext,
+    ) -> Result<VectorQueryResp, DynamoError> =
+        <LiveTableBackend as TableBranchPort>::vector_query_branch;
+    let _: fn(
+        &LiveTableBackend,
+        &HybridQueryReq,
+        &TableBranchContext,
+    ) -> Result<HybridQueryResp, DynamoError> =
+        <LiveTableBackend as TableBranchPort>::hybrid_query_branch;
+    let _: fn(
+        &LiveTableBackend,
+        &MultiVectorQueryReq,
+        &TableBranchContext,
+    ) -> Result<MultiVectorQueryResp, DynamoError> =
+        <LiveTableBackend as TableBranchPort>::multi_vector_query_branch;
+    let _: fn(
+        &transport::PooledTableClient,
+        BranchTableRpcReqRef<'_>,
+    ) -> model::Result<BranchTableRpcResp> = transport::PooledTableClient::call_branch_table;
+    let _: fn(
+        &transport::TableClient,
+        BranchTableRpcReqRef<'_>,
+    ) -> model::Result<BranchTableRpcResp> = transport::TableClient::call_branch_table;
 }

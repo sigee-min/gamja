@@ -862,16 +862,5 @@ mod tests {
                 ReplicationRoute::Vote,
             ])
         );
-
-        let repl_server_src = include_str!("../replication/server.rs");
-        assert!(
-            !repl_server_src.contains("request.path("),
-            "crates/transport/src/replication/server.rs must dispatch on typed ReplicationRoute, never request.path()"
-        );
-        let dispatch_handler_src = include_str!("dispatch/handler.rs");
-        assert!(
-            !dispatch_handler_src.contains("DispatchTarget::"),
-            "dispatch_authorized_route must dispatch on typed RouteId"
-        );
     }
 }

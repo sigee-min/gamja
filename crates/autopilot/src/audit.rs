@@ -29,10 +29,6 @@ pub const DEFAULT_MAX_AUDIT_ENTRIES: usize = 4_096;
 
 const HASH_DOMAIN: &[u8] = b"gamja.autopilot.audit.v1";
 
-fn default_max_audit_entries() -> usize {
-    DEFAULT_MAX_AUDIT_ENTRIES
-}
-
 /// One immutable record in the Autopilot BLAKE3 audit chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -198,11 +194,9 @@ pub(crate) struct AuditRollbackToken {
 #[derive(Deserialize)]
 struct AuditLogWire {
     entries: VecDeque<AuditEntry>,
-    #[serde(default)]
     checkpoint: AuditCheckpoint,
     next_seq: u64,
     head_hash: Option<String>,
-    #[serde(default = "default_max_audit_entries")]
     max_entries: usize,
 }
 
@@ -996,5 +990,65 @@ mod tests {
         assert_eq!(summary.head_seq, Some(total));
         assert!(summary.verified);
         assert!(log.verify_chain().is_ok());
+    }
+
+    #[test]
+    fn audit_log_wire_round_trips_and_rejects_missing_or_null_checkpoint_and_max_entries() {
+        let empty = AuditLog::with_max_entries(5);
+        let empty_json = serde_json::to_value(&empty).unwrap();
+        let restored_empty: AuditLog = serde_json::from_value(empty_json.clone()).unwrap();
+        assert_eq!(restored_empty, empty);
+        assert_eq!(restored_empty.max_entries(), 5);
+        assert!(restored_empty.is_chain_valid());
+
+        let mut rolled = AuditLog::with_max_entries(3);
+        for i in 1..=6u64 {
+            rolled.append(
+                1_700_000_000_000 + i,
+                "autopilot:native",
+                ActionTier::Tier0ReadOnly,
+                format!("op-{i}"),
+                "ok",
+            );
+        }
+        let rolled_json = serde_json::to_value(&rolled).unwrap();
+        let mut restored: AuditLog = serde_json::from_value(rolled_json.clone()).unwrap();
+        assert_eq!(restored, rolled);
+        assert_eq!(restored.max_entries(), 3);
+        assert_eq!(restored.checkpoint().evicted_count, 3);
+        assert!(restored.is_chain_valid());
+        assert!(restored.verify_chain().is_ok());
+
+        // Preserved retention and hash chain remain enforced after restart.
+        let next = restored.append(
+            1_700_000_000_007,
+            "autopilot:native",
+            ActionTier::Tier0ReadOnly,
+            "op-7",
+            "ok",
+        );
+        assert_eq!(next.seq, 7);
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored.checkpoint().evicted_count, 4);
+        assert!(restored.is_chain_valid());
+        assert!(restored.verify_chain().is_ok());
+
+        for base in [&empty_json, &rolled_json] {
+            for required in ["checkpoint", "max_entries"] {
+                let mut omitted = base.clone();
+                assert!(omitted.as_object_mut().unwrap().remove(required).is_some());
+                assert!(
+                    serde_json::from_value::<AuditLog>(omitted).is_err(),
+                    "omitted {required} must fail decode"
+                );
+
+                let mut null_field = base.clone();
+                null_field[required] = serde_json::Value::Null;
+                assert!(
+                    serde_json::from_value::<AuditLog>(null_field).is_err(),
+                    "null {required} must fail decode"
+                );
+            }
+        }
     }
 }

@@ -377,3 +377,222 @@ async fn dispatch_files(
         FilesRoute::Write => files::write(request, port, lease, state).await,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        metrics::RpcMetrics,
+        replication::wire as repl_wire,
+        server::{MultiplexServices, ServerConfig, catalog, limits::InboundBody},
+    };
+    use bytes::Bytes;
+    use contracts::{
+        controller::{VoteReply, VoteRequest},
+        replication::{
+            AuthorityTerm, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply,
+            ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch,
+            ReplicatedEntry,
+        },
+    };
+    use http_body_util::BodyExt;
+    use hyper::HeaderMap;
+    use model::{ChunkId, Result};
+    use parking_lot::Mutex;
+    use std::io::Read;
+    use tokio::sync::Semaphore;
+
+    struct RecordingQuorumReplica {
+        id: ReplicaId,
+        calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl QuorumReplica for RecordingQuorumReplica {
+        fn replica_id(&self) -> ReplicaId {
+            self.id
+        }
+
+        fn replicate_batch(&self, _batch: &ReplicatedBatch) -> Result<ReplicateReply> {
+            self.calls.lock().push("replicate");
+            Ok(ReplicateReply::Accepted {
+                term: AuthorityTerm(1),
+                durable_order: 1,
+            })
+        }
+
+        fn read_fence(&self, _request: ReadFenceRequest) -> Result<ReadFenceReply> {
+            self.calls.lock().push("fence");
+            Ok(ReadFenceReply::Confirmed {
+                term: AuthorityTerm(1),
+                durable_order: 1,
+                durable_term: AuthorityTerm(1),
+            })
+        }
+
+        fn request_vote(&self, _request: VoteRequest) -> Result<VoteReply> {
+            self.calls.lock().push("vote");
+            Ok(VoteReply {
+                term: AuthorityTerm(1),
+                granted: true,
+            })
+        }
+
+        fn fetch_log(&self, _request: FetchLogRequest) -> Result<FetchLogReply> {
+            self.calls.lock().push("fetch");
+            Ok(FetchLogReply {
+                term: AuthorityTerm(1),
+                leader_commit: 1,
+                earliest_retained_order: 1,
+                batches: Vec::new(),
+                has_more: false,
+            })
+        }
+    }
+
+    fn test_state(quorum: Arc<dyn QuorumReplica>) -> Arc<ServerState> {
+        Arc::new(ServerState {
+            config: ServerConfig::loopback(0, "0123456789abcdef0123456789abcdef"),
+            authorization: None,
+            workers: Arc::new(Semaphore::new(4)),
+            services: MultiplexServices::builder().with_quorum(quorum).build(),
+            catalog_leases: Arc::new(catalog::LeaseTable::default()),
+            rpc_metrics: RpcMetrics::new(),
+            keep_alive: false,
+            block_checkpoint: None,
+            attachment_recovery: None,
+            block_ready: None,
+        })
+    }
+
+    fn inline_req(mismatched_path: &str, body: Vec<u8>) -> RpcRequest {
+        RpcRequest {
+            path: mismatched_path.to_owned(),
+            headers: HeaderMap::new(),
+            peer: None,
+            remote_addr: None,
+            body: InboundBody::Inline(Some(Bytes::from(body))),
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_route_dispatch_ignores_request_path_for_all_replication_routes() {
+        let group = ReplicaGroupId([1; 16]);
+        let replica_id = ReplicaId([2; 16]);
+        let replica = Arc::new(RecordingQuorumReplica {
+            id: replica_id,
+            calls: Mutex::new(Vec::new()),
+        });
+        let state = test_state(replica.clone());
+
+        let batch = ReplicatedBatch {
+            group,
+            term: AuthorityTerm(1),
+            leader: replica_id,
+            prev_order: 0,
+            prev_term: AuthorityTerm::ZERO,
+            entry_term: AuthorityTerm(1),
+            leader_commit: 0,
+            entries: vec![ReplicatedEntry {
+                shard_id: 0,
+                order: 1,
+                epoch: 1,
+                origin_incarnation: [3; 16],
+                origin_sequence: 1,
+                mutation: vec![1, 2, 3],
+                payload: Bytes::new(),
+                payload_hash: ChunkId::from_bytes(&[]),
+            }],
+        };
+        let (mut reader, _) = repl_wire::BatchRequestReader::new(&batch).unwrap();
+        let mut replicate_bytes = Vec::new();
+        reader.read_to_end(&mut replicate_bytes).unwrap();
+        let fence_bytes = repl_wire::encode_read_fence_request(ReadFenceRequest::probe(
+            group,
+            AuthorityTerm(1),
+            replica_id,
+        ))
+        .unwrap()
+        .finish()
+        .unwrap();
+        let fetch_bytes = repl_wire::encode_fetch_log_request(FetchLogRequest {
+            group,
+            requester: replica_id,
+            min_term: AuthorityTerm(1),
+            after_order: 0,
+            max_entries: 1,
+            max_bytes: 1024,
+        })
+        .unwrap()
+        .finish()
+        .unwrap();
+        let vote_bytes = repl_wire::encode_vote_request(VoteRequest {
+            group,
+            term: AuthorityTerm(1),
+            candidate: replica_id,
+            last_order: 0,
+            last_term: AuthorityTerm::ZERO,
+        })
+        .unwrap()
+        .finish()
+        .unwrap();
+
+        // Dispatch via typed RouteId with deliberately mismatched request paths.
+        for (route, wrong_path, body, expected_call) in [
+            (
+                ReplicationRoute::Replicate,
+                "/v1/repl/quorum/vote",
+                replicate_bytes,
+                "replicate",
+            ),
+            (
+                ReplicationRoute::Fence,
+                "/v1/repl/quorum/fetch",
+                fence_bytes.clone(),
+                "fence",
+            ),
+            (
+                ReplicationRoute::Fetch,
+                "/v1/repl/quorum/replicate",
+                fetch_bytes,
+                "fetch",
+            ),
+            (
+                ReplicationRoute::Vote,
+                "/unrelated/path",
+                vote_bytes,
+                "vote",
+            ),
+        ] {
+            let resp = dispatch_authorized_route(
+                RouteId::Replication(route),
+                inline_req(wrong_path, body),
+                rbac::AuthorizedScope::None,
+                &state,
+            )
+            .await;
+            assert_eq!(resp.status().as_u16(), 200, "route {route:?} must succeed");
+            assert_eq!(replica.calls.lock().last().copied(), Some(expected_call));
+        }
+        assert_eq!(
+            *replica.calls.lock(),
+            vec!["replicate", "fence", "fetch", "vote"]
+        );
+
+        // Even when request.path matches Fence, dispatching RouteId::Replication(Vote)
+        // routes to Vote and rejects the Fence wire opcode.
+        let mismatched = dispatch_authorized_route(
+            RouteId::Replication(ReplicationRoute::Vote),
+            inline_req("/v1/repl/quorum/fence", fence_bytes),
+            rbac::AuthorizedScope::None,
+            &state,
+        )
+        .await;
+        assert_eq!(mismatched.status().as_u16(), 400);
+        let body = mismatched.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            String::from_utf8_lossy(&body).contains("invalid RequestVote command"),
+            "unexpected body: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+}

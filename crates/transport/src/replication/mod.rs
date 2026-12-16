@@ -2,7 +2,7 @@
 
 mod client;
 pub(crate) mod server;
-mod wire;
+pub(crate) mod wire;
 
 #[cfg(test)]
 mod tests;

@@ -40,7 +40,6 @@ pub struct Tier2AiReview {
     pub decision: ReviewVerdict,
     pub confidence_pct: u8,
     pub reasoning: String,
-    #[serde(default)]
     pub risk_checks: Vec<String>,
     pub model: String,
     pub actor: String,
@@ -327,5 +326,55 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn tier2_ai_review_requires_risk_checks_while_raw_parser_allows_omission() {
+        let empty = Tier2AiReview {
+            decision: ReviewVerdict::EscalateToHuman,
+            confidence_pct: 60,
+            reasoning: "insufficient quorum evidence".into(),
+            risk_checks: Vec::new(),
+            model: "anthropic/claude-sonnet-4".into(),
+            actor: "decision-ai:openrouter:anthropic/claude-sonnet-4".into(),
+            evidence_hash: "deadbeef".into(),
+            fallback_reason: None,
+        };
+        let populated = Tier2AiReview {
+            risk_checks: vec!["quorum_ok".into(), "no_maintenance".into()],
+            fallback_reason: Some("rate_limited".into()),
+            ..empty.clone()
+        };
+        for review in [empty.clone(), populated] {
+            let encoded = serde_json::to_value(&review).unwrap();
+            let decoded: Tier2AiReview = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, review);
+        }
+
+        let review_json = serde_json::to_value(&empty).unwrap();
+        assert!(review_json.get("fallback_reason").is_none());
+        let mut omitted = review_json.clone();
+        assert!(
+            omitted
+                .as_object_mut()
+                .unwrap()
+                .remove("risk_checks")
+                .is_some()
+        );
+        assert!(serde_json::from_value::<Tier2AiReview>(omitted).is_err());
+
+        let mut null_checks = review_json;
+        null_checks["risk_checks"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Tier2AiReview>(null_checks).is_err());
+
+        // Separate LLM response parser at RawReviewPayload still accepts omitted risk_checks.
+        let parsed = parse_tier2_review_response(
+            r#"{"decision":"approve","confidence_pct":90,"reasoning":"quorum healthy"}"#,
+            "m",
+            "a",
+            "h",
+        )
+        .unwrap();
+        assert!(parsed.risk_checks.is_empty());
     }
 }
