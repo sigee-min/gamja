@@ -554,25 +554,74 @@ fn live_lookup_observes_first_commit_between_marker_and_inventory() -> Result<()
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) fn user_fixture(id: &str, name: &str) -> IdpUserRow {
+    IdpUserRow::from_scim(
+        &ScimUserRecord {
+            id: id.into(),
+            user_name: name.into(),
+            active: true,
+            email: None,
+            external_id: None,
+            display_name: None,
+            groups: vec![],
+            roles: vec![],
+            revocation_gen: 0,
+            updated_at: 1,
+        },
+        None,
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn group_fixture(id: &str, name: &str) -> IdpGroupRow {
+    IdpGroupRow::from_scim(
+        &ScimGroupRecord {
+            id: id.into(),
+            display_name: name.into(),
+            external_id: None,
+            members: vec![],
+            updated_at: 1,
+        },
+        None,
+    )
+}
+
 #[test]
 fn directory_rows_require_explicit_unique_identity_fields() {
-    fn check<T: serde::de::DeserializeOwned + Serialize>(json: &str, fields: &[&str]) {
-        let row = serde_json::from_str::<T>(json).unwrap();
-        let current = serde_json::to_value(row).unwrap();
-        serde_json::from_value::<T>(current.clone()).unwrap();
+    use contracts::test_support::assert_required_keys;
+    fn check_duplicates<T: serde::de::DeserializeOwned + Serialize>(row: &T, fields: &[&str]) {
+        let json = serde_json::to_string(row).unwrap();
+        serde_json::from_str::<T>(&json).unwrap();
         for field in fields {
-            let mut value = current.clone();
-            value.as_object_mut().unwrap().remove(*field).unwrap();
-            assert!(serde_json::from_value::<T>(value.clone()).is_err());
-            value[*field] = serde_json::Value::Null;
-            assert!(serde_json::from_value::<T>(value).is_err());
             let duplicate = format!(r#"{{"{field}":"duplicate",{}"#, &json[1..]);
             assert!(serde_json::from_str::<T>(&duplicate).is_err());
         }
     }
-    check::<IdpUserRow>(
-        r#"{"tenant":"root","user_id":"u","status":"active"}"#,
-        &["tenant", "status"],
+    let user = user_fixture("u", "alice");
+    assert_required_keys(
+        &user,
+        &[
+            "tenant",
+            "status",
+            "email",
+            "email_verified",
+            "passkeys",
+            "principal_tags",
+            "transitive_tag_keys",
+            "created_at_ms",
+            "updated_at_ms",
+            "revocation_gen",
+        ],
+        &["email_verified_at_ms"],
     );
-    check::<IdpGroupRow>(r#"{"tenant":"root","group_name":"g"}"#, &["tenant"]);
+    check_duplicates(&user, &["tenant", "status"]);
+    let group = group_fixture("g", "readers");
+    assert_required_keys(
+        &group,
+        &["tenant", "principal_tags", "created_at_ms", "updated_at_ms"],
+        &[],
+    );
+    check_duplicates(&group, &["tenant"]);
 }

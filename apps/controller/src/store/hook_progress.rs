@@ -21,30 +21,13 @@ pub struct HookTarget {
 
 /// Only this digest travels with a failure. Apply resolves the event from
 /// the same immutable sequence that was admitted before delivery.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedEvent([u8; 32]);
 
 impl PinnedEvent {
     pub fn of(event: &CloudEvent) -> model::Result<Self> {
         let bytes = TypedKvCodec::<CloudEvent>::new("invalid hook event").encode(event)?;
         Ok(Self(model::ChunkId::from_bytes(&bytes).0))
-    }
-}
-
-impl<'de> Deserialize<'de> for PinnedEvent {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        // Historical Raft entries carry the inline event. Normalize it at
-        // decode so it passes exactly the same validation against the pin.
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Encoded {
-            Digest([u8; 32]),
-            Inline(Box<CloudEvent>),
-        }
-        match Encoded::deserialize(d)? {
-            Encoded::Digest(digest) => Ok(Self(digest)),
-            Encoded::Inline(event) => Self::of(&event).map_err(serde::de::Error::custom),
-        }
     }
 }
 

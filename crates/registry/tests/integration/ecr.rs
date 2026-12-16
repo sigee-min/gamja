@@ -378,7 +378,8 @@ async fn ecr_delete_repository_reclaims_catalog_and_staging() {
     let orphan_val = serde_json::to_vec(&json!({
         "repo": "cleanup/app",
         "digest": m1_digest,
-        "key": "r/orphan/manifests/test"
+        "key": "r/orphan/manifests/test",
+        "claimed": false
     }))
     .unwrap();
     let orphan_rev = model::ChunkId::from_bytes(&orphan_val);

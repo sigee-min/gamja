@@ -1,4 +1,4 @@
-//! Typed `:7000` RPC wire contract for `/v1/autorag/call` live Auto-RAG triggers and status.
+//! Typed Auto-RAG RPCs for `/v1/autorag/read`, `/v1/autorag/event` and `/v1/autorag/admin`.
 
 use super::{
     AutoRagDlqPage, AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStatusReply, BucketAutoIndexStatus,
@@ -11,9 +11,6 @@ use crate::{
 };
 use model::{Result, binary::Magic};
 use serde::{Deserialize, Serialize};
-
-/// Canonical `:7000` multiplexed RPC path for live Auto-RAG operations.
-pub const PATH_AUTORAG_CALL: &str = "/v1/autorag/call";
 
 /// Maximum number of policy IDs in one status batch on the wire.
 pub const MAX_AUTORAG_STATUS_BATCH: usize = 32;
@@ -57,7 +54,7 @@ pub enum PolicyMutation {
     },
 }
 
-/// Typed binary-framed request routed to `/v1/autorag/call`.
+/// Typed binary-framed Auto-RAG request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AutoRagRpcReq {
     Provider {
@@ -126,7 +123,7 @@ pub enum AutoRagRpcReq {
     },
 }
 
-/// Typed binary-framed reply returned by `/v1/autorag/call`.
+/// Typed binary-framed Auto-RAG reply.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AutoRagRpcResp {
     Providers(Vec<crate::embedding::EmbeddingProviderSpec>),

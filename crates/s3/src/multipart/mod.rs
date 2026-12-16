@@ -71,9 +71,7 @@ struct ChargeReservation {
     slots: u64,
     bytes: u64,
     touched: u64,
-    #[serde(default)]
     owner: String,
-    #[serde(default)]
     lease_expires_ms: u64,
     #[serde(default, skip_serializing_if = "RefundProgress::is_zero")]
     refunded: RefundProgress,
@@ -89,7 +87,7 @@ struct Session {
     touched: u64,
     metadata: ObjectMeta,
     completed: Option<Completion>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     checksum_algorithm: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     branch: Option<contracts::branch::BranchSelector>,
@@ -103,14 +101,13 @@ struct StoredPart {
     bytes: u64,
     etag: String,
     modified: u64,
-    #[serde(default)]
     checksums: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Upload {
     id: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     web: Option<web::Metadata>,
     dataset: u64,
     sequence: u64,
