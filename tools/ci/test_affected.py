@@ -493,6 +493,8 @@ class RealWorkspaceScopeTest(unittest.TestCase):
             ("tools/deploy/components.json", ["docker", "helm"]),
             ("crates/function/src/lib.rs", ["sandbox"]),
             ("apps/gw-function/src/main.rs", ["sandbox"]),
+            ("apps/gateway-e2e/tests/stack_triggers.rs", ["sandbox"]),
+            ("apps/gateway-e2e/tests/integration/data_gateways.rs", []),
             ("crates/function/tests/integration/aws_contract.rs", []),
             ("tools/ci/setup-function-sandbox.sh", ["sandbox"]),
             ("crates/volume/src/lib.rs", []),
@@ -515,13 +517,38 @@ class RealWorkspaceScopeTest(unittest.TestCase):
                         if "sandbox" not in selected:
                             selected.append("sandbox")
                 self.assertEqual(selected, tools)
-                self.assertEqual(scope["build_ui"], "web" in tools or "console" in path)
+                self.assertEqual(scope["build_ui"], "web" in tools or "console" in path or "gateway-e2e" in path)
 
     def test_console_trace_sandbox_follows_library_shard_on_broad_diff(self):
         scope = affected.ci_scope(["Cargo.lock", "apps/console/src/user/branches.rs"], self.metadata)
         self.assertIn("lib", scope["targets"]["gamja-console"])
         self.assertTrue(targets.needs_sandbox(scope, ["gamja-console"]))
         self.assertFalse(targets.needs_sandbox(scope, ["function", "gamja-gw-function"]))
+
+    def test_stack_triggers_sandbox_follows_gateway_e2e_shard_on_broad_diff(self):
+        scope = affected.ci_scope(["Cargo.lock", "apps/gateway-e2e/tests/stack_triggers.rs"], self.metadata)
+        self.assertIn("test:stack_triggers", scope["targets"]["gateway-e2e"])
+        self.assertNotIn("test:function_gateways", scope["targets"]["gateway-e2e"])
+        self.assertTrue(targets.needs_sandbox(scope, ["gateway-e2e"]))
+        self.assertFalse(targets.needs_sandbox(scope, ["function", "gamja-gw-function"]))
+
+    def test_every_sandbox_worker_test_target_is_declared_in_sandbox_targets(self):
+        ctor = re.compile(r"(?<!struct )(?<!impl )SandboxWorkerSpec\s*\{")
+        for pkg in affected.workspace_packages(self.metadata):
+            name = pkg["name"]
+            root = pathlib.Path(pkg["manifest_path"]).parent
+            available = targets.inventory(pkg)
+            declared = targets.SANDBOX_TARGETS.get(name, frozenset())
+            self.assertTrue(declared <= available.keys(), f"{name}: stale SANDBOX_TARGETS {declared - available.keys()}")
+            for rs in root.rglob("*.rs"):
+                if not ctor.search(rs.read_text(encoding="utf-8")):
+                    continue
+                rel = rs.relative_to(root).as_posix()
+                if rel.startswith("tests/"):
+                    owned = targets.fixture_targets(pkg, [rel], available)
+                    self.assertTrue(owned <= declared, f"{name}/{rel} ({owned}) missing from SANDBOX_TARGETS")
+                elif re.search(r"(?:^|/)(?:tests?|tests_[^/]+|[^/]+_tests)\.rs$", rel):
+                    self.assertIn("lib", declared, f"{name}/{rel} (lib) missing from SANDBOX_TARGETS")
 
     def test_global_plus_non_sandbox_fixture_keeps_sandbox_off(self):
         scope = affected.ci_scope(["Cargo.lock", "crates/function/tests/integration/aws_contract.rs"], self.metadata)

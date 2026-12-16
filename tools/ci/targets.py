@@ -11,9 +11,14 @@ SANDBOX = {
     "gamja-gw-function": "test:e2e_function",
     "gateway-e2e": "test:function_gateways",
 }
-# Console runs a sandbox worker inside its ordinary library tests. It needs
-# Bubblewrap whenever selected, without the opt-in filtering above for dedicated suites.
-SANDBOX_TARGETS = {**SANDBOX, CONSOLE_PACKAGE: "lib"}
+# Console library tests and gateway-e2e stack_triggers run a sandbox worker inside
+# ordinary suites; they need Bubblewrap whenever selected, without the opt-in
+# filtering above for dedicated suites.
+SANDBOX_TARGETS = {
+    **{pkg: frozenset({key}) for pkg, key in SANDBOX.items()},
+    CONSOLE_PACKAGE: frozenset({"lib"}),
+    "gateway-e2e": frozenset({SANDBOX["gateway-e2e"], "test:stack_triggers"}),
+}
 # CLI process harness needs all sibling executables. Metrics and crash suites
 # have their own inventory on main. Mixed binaries use the nextest fast profile.
 MAIN_ONLY = {
@@ -142,4 +147,8 @@ def binary_filter(targets):
 
 def needs_sandbox(scope, units):
     packages = {unit.split(":")[0] for unit in units}
-    return any(key in scope["targets"].get(pkg, ()) for pkg, key in SANDBOX_TARGETS.items() if pkg in packages)
+    return any(
+        keys.intersection(scope["targets"].get(pkg, ()))
+        for pkg, keys in SANDBOX_TARGETS.items()
+        if pkg in packages
+    )
