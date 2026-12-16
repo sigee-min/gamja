@@ -3,15 +3,12 @@ use super::{
     require_scan, require_stream, require_vector,
 };
 use crate::{
-    metrics::{RpcMetrics, TableRpcMetrics},
+    metrics::RpcMetrics,
     server::{ResponseBody, ServerState, dispatch::RpcRequest, reply_error, work},
 };
 use contracts::table::{
-    AbortTransactReq, ApplyGsiBatchReq, BatchGetReq, BatchWriteReq, CommitTransactReq,
-    CompactVectorsReq, DeleteItemReq, GetItemReq, HybridQueryReq, MAX_WIRE_FRAME_BYTES,
-    MultiVectorQueryReq, PollCdcReq, PrepareTransactReq, PutItemReq, QueryReq, ScanReq, TableId,
-    TableName, TableRpcRequest, TableRpcResponse, TableSpec, TransactWriteAction, UpdateItemReq,
-    VectorQueryReq, decode_rpc_request, encode_rpc_response, is_platform_table_name,
+    MAX_WIRE_FRAME_BYTES, TableId, TableRpcRequest, TableRpcResponse, TableSchema,
+    TransactWriteAction, decode_rpc_request, encode_rpc_response, is_platform_table_name,
 };
 use hyper::Response;
 use model::{Error, Result, io::Class};
@@ -52,325 +49,10 @@ pub(in crate::server) async fn op(
 enum OpKind {
     Read,
     Write,
-}
-
-enum CrudOp {
-    GetItem(GetItemReq),
-    Query(QueryReq),
-    Scan(ScanReq),
-    GetMetrics(TableId),
-    PutItem(PutItemReq),
-    UpdateItem(UpdateItemReq),
-    DeleteItem(DeleteItemReq),
-    GetTableSchema(TableId),
-    GetTableSchemaByName(TableName),
-    GetDirectory(TableId),
-    RouteKey {
-        table_id: TableId,
-        pk_bytes: Vec<u8>,
+    Vector {
+        nprobe: Option<usize>,
+        oversample: Option<usize>,
     },
-    CreateTable(Box<TableSpec>),
-    UpdateTableSchema {
-        table_id: TableId,
-        expected_schema_version: u64,
-        update: contracts::table::TableSchemaUpdate,
-    },
-    ListTables,
-    DeleteTable(TableId),
-}
-
-enum BatchTxOp {
-    BatchGet(BatchGetReq),
-    BatchWrite(BatchWriteReq),
-    PrepareTransact(Box<PrepareTransactReq>),
-    CommitTransact(CommitTransactReq),
-    AbortTransact(AbortTransactReq),
-}
-
-enum VectorCdcOp {
-    VectorQuery(VectorQueryReq),
-    HybridQuery(HybridQueryReq),
-    MultiVectorQuery(MultiVectorQueryReq),
-    CompactVectors(CompactVectorsReq),
-    PollCdc(PollCdcReq),
-
-    ApplyGsiBatch(ApplyGsiBatchReq),
-}
-
-struct OpContext<'a> {
-    services: &'a TableServices,
-    role: Option<PeerRole>,
-    start: Instant,
-    table_metrics: &'a TableRpcMetrics,
-    allow_platform: bool,
-    encode_resp: fn(&TableRpcResponse) -> Result<Vec<u8>>,
-}
-
-impl OpContext<'_> {
-    fn record_standard(&self, kind: OpKind, resp: Result<TableRpcResponse>) -> Result<Vec<u8>> {
-        let elapsed_ns = elapsed_ns_since(self.start);
-        match kind {
-            OpKind::Read => self.table_metrics.record_read(resp.is_ok(), elapsed_ns),
-            OpKind::Write => self.table_metrics.record_write(resp.is_ok(), elapsed_ns),
-        }
-        (self.encode_resp)(&resp?)
-    }
-
-    fn crud(&self, op: CrudOp) -> Result<Vec<u8>> {
-        let services = self.services;
-        let (kind, resp) = match op {
-            CrudOp::GetItem(r) => (
-                OpKind::Read,
-                services.table.get_item(&r).map(TableRpcResponse::GetItem),
-            ),
-            CrudOp::Query(r) => (
-                OpKind::Read,
-                services.table.query(&r).map(TableRpcResponse::Query),
-            ),
-            CrudOp::Scan(r) => (
-                OpKind::Read,
-                require_scan(services)
-                    .and_then(|s| s.scan(&r))
-                    .map(TableRpcResponse::Scan),
-            ),
-            CrudOp::GetMetrics(id) => (
-                OpKind::Read,
-                services
-                    .table
-                    .table_metrics(id)
-                    .map(TableRpcResponse::Metrics),
-            ),
-            CrudOp::PutItem(r) => (
-                OpKind::Write,
-                services.table.put_item(&r).map(TableRpcResponse::PutItem),
-            ),
-            CrudOp::UpdateItem(r) => (
-                OpKind::Write,
-                services
-                    .table
-                    .update_item(&r)
-                    .map(TableRpcResponse::UpdateItem),
-            ),
-            CrudOp::DeleteItem(r) => (
-                OpKind::Write,
-                services
-                    .table
-                    .delete_item(&r)
-                    .map(TableRpcResponse::DeleteItem),
-            ),
-            CrudOp::GetTableSchema(id) => (
-                OpKind::Read,
-                require_directory(services)
-                    .and_then(|d| d.get_table_schema(id))
-                    .and_then(|s| {
-                        if !self.allow_platform && s.is_platform_managed() {
-                            Err(Error::Unauthorized)
-                        } else {
-                            Ok(TableRpcResponse::TableSchema(Box::new(s)))
-                        }
-                    }),
-            ),
-            CrudOp::GetTableSchemaByName(name) => (
-                OpKind::Read,
-                require_directory(services)
-                    .and_then(|d| d.get_table_schema_by_name(&name))
-                    .and_then(|s| {
-                        if !self.allow_platform && s.is_platform_managed() {
-                            Err(Error::Unauthorized)
-                        } else {
-                            Ok(TableRpcResponse::TableSchema(Box::new(s)))
-                        }
-                    }),
-            ),
-            CrudOp::GetDirectory(id) => (
-                OpKind::Read,
-                require_directory(services)
-                    .and_then(|d| d.get_directory(id))
-                    .map(TableRpcResponse::DirectorySnapshot),
-            ),
-            CrudOp::RouteKey { table_id, pk_bytes } => (
-                OpKind::Read,
-                require_directory(services)
-                    .and_then(|d| d.route_key(table_id, &pk_bytes))
-                    .map(TableRpcResponse::PartitionRange),
-            ),
-            CrudOp::CreateTable(spec) => (
-                OpKind::Write,
-                if !self.allow_platform
-                    && (spec.is_platform_managed() || is_platform_table_name(&spec.name))
-                {
-                    Err(Error::Unauthorized)
-                } else {
-                    require_ddl(services)
-                        .and_then(|ddl| {
-                            model::io::with_class(Class::Control, || ddl.create_table(&spec))
-                        })
-                        .map(|schema| TableRpcResponse::TableSchema(Box::new(schema)))
-                },
-            ),
-            CrudOp::UpdateTableSchema {
-                table_id,
-                expected_schema_version,
-                update,
-            } => (
-                OpKind::Write,
-                require_ddl(services)
-                    .and_then(|ddl| {
-                        model::io::with_class(Class::Control, || {
-                            ddl.update_table_schema(table_id, expected_schema_version, &update)
-                        })
-                    })
-                    .map(|schema| TableRpcResponse::TableSchema(Box::new(schema))),
-            ),
-            CrudOp::ListTables => (
-                OpKind::Read,
-                require_ddl(services)
-                    .and_then(|ddl| ddl.list_tables())
-                    .map(|mut tables| {
-                        if !self.allow_platform {
-                            tables.retain(|s| !s.is_platform_managed());
-                        }
-                        TableRpcResponse::TableList(tables)
-                    }),
-            ),
-            CrudOp::DeleteTable(table_id) => (
-                OpKind::Write,
-                if !self.allow_platform
-                    && services
-                        .directory
-                        .as_deref()
-                        .and_then(|d| d.is_platform_managed_table(table_id))
-                        == Some(true)
-                {
-                    Err(Error::Unauthorized)
-                } else {
-                    require_ddl(services)
-                        .and_then(|ddl| {
-                            model::io::with_class(Class::Control, || ddl.delete_table(table_id))
-                        })
-                        .map(|()| TableRpcResponse::Ack)
-                },
-            ),
-        };
-        self.record_standard(kind, resp)
-    }
-
-    fn batch_tx(&self, op: BatchTxOp) -> Result<Vec<u8>> {
-        let services = self.services;
-        let (kind, resp) = match op {
-            BatchTxOp::BatchGet(r) => (
-                OpKind::Read,
-                services.table.batch_get(&r).map(TableRpcResponse::BatchGet),
-            ),
-            BatchTxOp::BatchWrite(r) => (
-                OpKind::Write,
-                services
-                    .table
-                    .batch_write(&r)
-                    .map(TableRpcResponse::BatchWrite),
-            ),
-            BatchTxOp::PrepareTransact(r) => (
-                OpKind::Write,
-                services
-                    .table
-                    .prepare_transact_item(&r)
-                    .map(TableRpcResponse::PrepareTransact),
-            ),
-            BatchTxOp::CommitTransact(r) => (
-                OpKind::Write,
-                services
-                    .table
-                    .commit_transact(&r)
-                    .map(|()| TableRpcResponse::Ack),
-            ),
-            BatchTxOp::AbortTransact(r) => (
-                OpKind::Write,
-                services
-                    .table
-                    .abort_transact(&r)
-                    .map(|()| TableRpcResponse::Ack),
-            ),
-        };
-        self.record_standard(kind, resp)
-    }
-
-    fn vector_cdc(&self, op: VectorCdcOp) -> Result<Vec<u8>> {
-        let services = self.services;
-        match op {
-            VectorCdcOp::VectorQuery(r) => {
-                let res = require_vector(services)
-                    .and_then(|v| v.vector_query(&r))
-                    .map(TableRpcResponse::VectorQuery);
-                self.table_metrics.record_vector_query(
-                    res.is_ok(),
-                    elapsed_ns_since(self.start),
-                    r.nprobe,
-                    r.oversample,
-                );
-                (self.encode_resp)(&res?)
-            }
-            VectorCdcOp::HybridQuery(r) => {
-                let res = require_vector(services)
-                    .and_then(|v| v.hybrid_query(&r))
-                    .map(TableRpcResponse::HybridQuery);
-                self.table_metrics.record_vector_query(
-                    res.is_ok(),
-                    elapsed_ns_since(self.start),
-                    r.nprobe,
-                    None,
-                );
-                (self.encode_resp)(&res?)
-            }
-            VectorCdcOp::MultiVectorQuery(r) => {
-                let res = require_vector(services)
-                    .and_then(|v| v.multi_vector_query(&r))
-                    .map(TableRpcResponse::MultiVectorQuery);
-                self.table_metrics.record_vector_query(
-                    res.is_ok(),
-                    elapsed_ns_since(self.start),
-                    None,
-                    None,
-                );
-                (self.encode_resp)(&res?)
-            }
-            VectorCdcOp::CompactVectors(r) => {
-                if let Some(peer_role) = self.role
-                    && !matches!(
-                        peer_role,
-                        PeerRole::Controller
-                            | PeerRole::Agent
-                            | PeerRole::Console
-                            | PeerRole::CliAdmin
-                    )
-                {
-                    return Err(Error::Unauthorized);
-                }
-                model::io::with_class(Class::Background, || {
-                    run_compact_vectors(services, &r, self.start, self.table_metrics)
-                })
-            }
-            VectorCdcOp::PollCdc(r) => self.record_standard(
-                OpKind::Read,
-                require_stream(services)
-                    .and_then(|s| s.poll_cdc(&r))
-                    .map(TableRpcResponse::PollCdc),
-            ),
-
-            VectorCdcOp::ApplyGsiBatch(r) => {
-                if let Some(peer_role) = self.role
-                    && !matches!(peer_role, PeerRole::Agent | PeerRole::Controller)
-                {
-                    return Err(Error::Unauthorized);
-                }
-                self.record_standard(
-                    OpKind::Write,
-                    require_stream(services)
-                        .and_then(|s| s.apply_gsi_batch(&r))
-                        .map(|()| TableRpcResponse::Ack),
-                )
-            }
-        }
-    }
 }
 
 /// Collect `(table_id, is_write)` targets for every table-scoped request variant.
@@ -462,66 +144,226 @@ pub(super) fn exec_rpc_request(
     encode_resp: fn(&TableRpcResponse) -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
     let table = &services.table;
-    let ctx = OpContext {
-        services,
-        role,
-        start: Instant::now(),
-        table_metrics: metrics.table(),
-        allow_platform,
-        encode_resp,
+    let start = Instant::now();
+    let table_metrics = metrics.table();
+    let schema_response = |schema: TableSchema| {
+        if !allow_platform && schema.is_platform_managed() {
+            Err(Error::Unauthorized)
+        } else {
+            Ok(TableRpcResponse::TableSchema(Box::new(schema)))
+        }
     };
 
-    match req {
-        TableRpcRequest::Decision(request) => encode_resp(&TableRpcResponse::Decision(
-            super::decision::dispatch(services, role, allow_platform, &request)?,
-        )),
-        TableRpcRequest::GetItem(r) => ctx.crud(CrudOp::GetItem(r)),
-        TableRpcRequest::Query(r) => ctx.crud(CrudOp::Query(r)),
-        TableRpcRequest::Scan(r) => ctx.crud(CrudOp::Scan(r)),
-        TableRpcRequest::GetMetrics(id) => ctx.crud(CrudOp::GetMetrics(id)),
-        TableRpcRequest::PutItem(r) => ctx.crud(CrudOp::PutItem(r)),
-        TableRpcRequest::UpdateItem(r) => ctx.crud(CrudOp::UpdateItem(r)),
-        TableRpcRequest::DeleteItem(r) => ctx.crud(CrudOp::DeleteItem(r)),
-        TableRpcRequest::GetTableSchema(id) => ctx.crud(CrudOp::GetTableSchema(id)),
-        TableRpcRequest::GetTableSchemaByName(name) => ctx.crud(CrudOp::GetTableSchemaByName(name)),
-        TableRpcRequest::GetDirectory(id) => ctx.crud(CrudOp::GetDirectory(id)),
-        TableRpcRequest::RouteKey { table_id, pk_bytes } => {
-            ctx.crud(CrudOp::RouteKey { table_id, pk_bytes })
+    let (kind, resp) = match req {
+        TableRpcRequest::Decision(request) => {
+            return encode_resp(&TableRpcResponse::Decision(super::decision::dispatch(
+                services,
+                role,
+                allow_platform,
+                &request,
+            )?));
         }
-        TableRpcRequest::BatchGet(r) => ctx.batch_tx(BatchTxOp::BatchGet(r)),
-        TableRpcRequest::BatchWrite(r) => ctx.batch_tx(BatchTxOp::BatchWrite(r)),
-        TableRpcRequest::TransactWriteBefore(r, before) => {
-            let result = table.transact_write_before(&r, before);
-            ctx.record_standard(OpKind::Write, result.map(|()| TableRpcResponse::Ack))
-        }
-        TableRpcRequest::TransactWrite(r) => {
-            let result = table.transact_write(&r);
-            ctx.record_standard(OpKind::Write, result.map(TableRpcResponse::TransactWrite))
-        }
-        TableRpcRequest::PrepareTransact(r) => {
-            ctx.batch_tx(BatchTxOp::PrepareTransact(Box::new(r)))
-        }
-        TableRpcRequest::CommitTransact(r) => ctx.batch_tx(BatchTxOp::CommitTransact(r)),
-        TableRpcRequest::AbortTransact(r) => ctx.batch_tx(BatchTxOp::AbortTransact(r)),
-        TableRpcRequest::VectorQuery(r) => ctx.vector_cdc(VectorCdcOp::VectorQuery(r)),
-        TableRpcRequest::HybridQuery(r) => ctx.vector_cdc(VectorCdcOp::HybridQuery(r)),
-        TableRpcRequest::MultiVectorQuery(r) => ctx.vector_cdc(VectorCdcOp::MultiVectorQuery(r)),
-        TableRpcRequest::CompactVectors(r) => ctx.vector_cdc(VectorCdcOp::CompactVectors(r)),
-        TableRpcRequest::PollCdc(r) => ctx.vector_cdc(VectorCdcOp::PollCdc(r)),
-
-        TableRpcRequest::ApplyGsiBatch(r) => ctx.vector_cdc(VectorCdcOp::ApplyGsiBatch(r)),
-        TableRpcRequest::CreateTable(s) => ctx.crud(CrudOp::CreateTable(s)),
+        TableRpcRequest::GetItem(r) => (
+            OpKind::Read,
+            table.get_item(&r).map(TableRpcResponse::GetItem),
+        ),
+        TableRpcRequest::Query(r) => (OpKind::Read, table.query(&r).map(TableRpcResponse::Query)),
+        TableRpcRequest::Scan(r) => (
+            OpKind::Read,
+            require_scan(services)
+                .and_then(|s| s.scan(&r))
+                .map(TableRpcResponse::Scan),
+        ),
+        TableRpcRequest::GetMetrics(id) => (
+            OpKind::Read,
+            table.table_metrics(id).map(TableRpcResponse::Metrics),
+        ),
+        TableRpcRequest::PutItem(r) => (
+            OpKind::Write,
+            table.put_item(&r).map(TableRpcResponse::PutItem),
+        ),
+        TableRpcRequest::UpdateItem(r) => (
+            OpKind::Write,
+            table.update_item(&r).map(TableRpcResponse::UpdateItem),
+        ),
+        TableRpcRequest::DeleteItem(r) => (
+            OpKind::Write,
+            table.delete_item(&r).map(TableRpcResponse::DeleteItem),
+        ),
+        TableRpcRequest::GetTableSchema(id) => (
+            OpKind::Read,
+            require_directory(services)
+                .and_then(|d| d.get_table_schema(id))
+                .and_then(schema_response),
+        ),
+        TableRpcRequest::GetTableSchemaByName(name) => (
+            OpKind::Read,
+            require_directory(services)
+                .and_then(|d| d.get_table_schema_by_name(&name))
+                .and_then(schema_response),
+        ),
+        TableRpcRequest::GetDirectory(id) => (
+            OpKind::Read,
+            require_directory(services)
+                .and_then(|d| d.get_directory(id))
+                .map(TableRpcResponse::DirectorySnapshot),
+        ),
+        TableRpcRequest::RouteKey { table_id, pk_bytes } => (
+            OpKind::Read,
+            require_directory(services)
+                .and_then(|d| d.route_key(table_id, &pk_bytes))
+                .map(TableRpcResponse::PartitionRange),
+        ),
+        TableRpcRequest::CreateTable(spec) => (
+            OpKind::Write,
+            if !allow_platform && (spec.is_platform_managed() || is_platform_table_name(&spec.name))
+            {
+                Err(Error::Unauthorized)
+            } else {
+                require_ddl(services)
+                    .and_then(|ddl| {
+                        model::io::with_class(Class::Control, || ddl.create_table(&spec))
+                    })
+                    .map(|schema| TableRpcResponse::TableSchema(Box::new(schema)))
+            },
+        ),
         TableRpcRequest::UpdateTableSchema {
             table_id,
             expected_schema_version,
             update,
-        } => ctx.crud(CrudOp::UpdateTableSchema {
-            table_id,
-            expected_schema_version,
-            update,
-        }),
-        TableRpcRequest::ListTables => ctx.crud(CrudOp::ListTables),
-        TableRpcRequest::DeleteTable(id) => ctx.crud(CrudOp::DeleteTable(id)),
+        } => (
+            OpKind::Write,
+            require_ddl(services)
+                .and_then(|ddl| {
+                    model::io::with_class(Class::Control, || {
+                        ddl.update_table_schema(table_id, expected_schema_version, &update)
+                    })
+                })
+                .map(|schema| TableRpcResponse::TableSchema(Box::new(schema))),
+        ),
+        TableRpcRequest::ListTables => (
+            OpKind::Read,
+            require_ddl(services)
+                .and_then(|ddl| ddl.list_tables())
+                .map(|mut tables| {
+                    if !allow_platform {
+                        tables.retain(|s| !s.is_platform_managed());
+                    }
+                    TableRpcResponse::TableList(tables)
+                }),
+        ),
+        TableRpcRequest::DeleteTable(table_id) => (
+            OpKind::Write,
+            if !allow_platform
+                && services
+                    .directory
+                    .as_deref()
+                    .and_then(|d| d.is_platform_managed_table(table_id))
+                    == Some(true)
+            {
+                Err(Error::Unauthorized)
+            } else {
+                require_ddl(services)
+                    .and_then(|ddl| {
+                        model::io::with_class(Class::Control, || ddl.delete_table(table_id))
+                    })
+                    .map(|()| TableRpcResponse::Ack)
+            },
+        ),
+        TableRpcRequest::BatchGet(r) => (
+            OpKind::Read,
+            table.batch_get(&r).map(TableRpcResponse::BatchGet),
+        ),
+        TableRpcRequest::BatchWrite(r) => (
+            OpKind::Write,
+            table.batch_write(&r).map(TableRpcResponse::BatchWrite),
+        ),
+        TableRpcRequest::TransactWriteBefore(r, before) => (
+            OpKind::Write,
+            table
+                .transact_write_before(&r, before)
+                .map(|()| TableRpcResponse::Ack),
+        ),
+        TableRpcRequest::TransactWrite(r) => (
+            OpKind::Write,
+            table
+                .transact_write(&r)
+                .map(TableRpcResponse::TransactWrite),
+        ),
+        TableRpcRequest::PrepareTransact(r) => (
+            OpKind::Write,
+            table
+                .prepare_transact_item(&r)
+                .map(TableRpcResponse::PrepareTransact),
+        ),
+        TableRpcRequest::CommitTransact(r) => (
+            OpKind::Write,
+            table.commit_transact(&r).map(|()| TableRpcResponse::Ack),
+        ),
+        TableRpcRequest::AbortTransact(r) => (
+            OpKind::Write,
+            table.abort_transact(&r).map(|()| TableRpcResponse::Ack),
+        ),
+        TableRpcRequest::VectorQuery(r) => (
+            OpKind::Vector {
+                nprobe: r.nprobe,
+                oversample: r.oversample,
+            },
+            require_vector(services)
+                .and_then(|v| v.vector_query(&r))
+                .map(TableRpcResponse::VectorQuery),
+        ),
+        TableRpcRequest::HybridQuery(r) => (
+            OpKind::Vector {
+                nprobe: r.nprobe,
+                oversample: None,
+            },
+            require_vector(services)
+                .and_then(|v| v.hybrid_query(&r))
+                .map(TableRpcResponse::HybridQuery),
+        ),
+        TableRpcRequest::MultiVectorQuery(r) => (
+            OpKind::Vector {
+                nprobe: None,
+                oversample: None,
+            },
+            require_vector(services)
+                .and_then(|v| v.multi_vector_query(&r))
+                .map(TableRpcResponse::MultiVectorQuery),
+        ),
+        TableRpcRequest::CompactVectors(r) => {
+            if let Some(peer_role) = role
+                && !matches!(
+                    peer_role,
+                    PeerRole::Controller | PeerRole::Agent | PeerRole::Console | PeerRole::CliAdmin
+                )
+            {
+                return Err(Error::Unauthorized);
+            }
+            return model::io::with_class(Class::Background, || {
+                run_compact_vectors(services, &r, start, table_metrics)
+            });
+        }
+        TableRpcRequest::PollCdc(r) => (
+            OpKind::Read,
+            require_stream(services)
+                .and_then(|s| s.poll_cdc(&r))
+                .map(TableRpcResponse::PollCdc),
+        ),
+
+        TableRpcRequest::ApplyGsiBatch(r) => {
+            if let Some(peer_role) = role
+                && !matches!(peer_role, PeerRole::Agent | PeerRole::Controller)
+            {
+                return Err(Error::Unauthorized);
+            }
+            (
+                OpKind::Write,
+                require_stream(services)
+                    .and_then(|s| s.apply_gsi_batch(&r))
+                    .map(|()| TableRpcResponse::Ack),
+            )
+        }
         TableRpcRequest::Fenced { fences, inner } => {
             if matches!(&*inner, TableRpcRequest::Fenced { .. }) {
                 return Err(Error::InvalidArgument(
@@ -567,7 +409,16 @@ pub(super) fn exec_rpc_request(
                     }
                 }
             }
-            exec_rpc_request(&fenced, role, *inner, metrics, allow_platform, encode_resp)
+            return exec_rpc_request(&fenced, role, *inner, metrics, allow_platform, encode_resp);
+        }
+    };
+    let elapsed_ns = elapsed_ns_since(start);
+    match kind {
+        OpKind::Read => table_metrics.record_read(resp.is_ok(), elapsed_ns),
+        OpKind::Write => table_metrics.record_write(resp.is_ok(), elapsed_ns),
+        OpKind::Vector { nprobe, oversample } => {
+            table_metrics.record_vector_query(resp.is_ok(), elapsed_ns, nprobe, oversample)
         }
     }
+    encode_resp(&resp?)
 }

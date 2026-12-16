@@ -112,6 +112,7 @@ struct MockTable {
     items: Mutex<BTreeMap<(String, String), Item>>,
     dir: PartitionDirectorySnapshot,
     moved: Mutex<Option<Vec<u8>>>,
+    deadlines: Mutex<Vec<u64>>,
     calls: AtomicUsize,
 }
 impl MockTable {
@@ -143,6 +144,7 @@ impl MockTable {
                 partitions: vec![p],
             },
             moved: Mutex::default(),
+            deadlines: Mutex::default(),
             calls: AtomicUsize::new(0),
         }
     }
@@ -222,6 +224,7 @@ impl TablePort for MockTable {
         })
     }
     fn batch_get(&self, r: &BatchGetReq) -> Result<BatchGetResp> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         let m = self.items.lock().unwrap();
         let tables = r
             .tables
@@ -248,6 +251,10 @@ impl TablePort for MockTable {
             committed_at_ms: 12345,
         })
     }
+    fn transact_write_before(&self, _: &TransactWriteReq, before_ms: u64) -> Result<()> {
+        self.deadlines.lock().unwrap().push(before_ms);
+        Ok(())
+    }
     fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
         Ok(PrepareTransactResp { prepared: true })
     }
@@ -266,6 +273,7 @@ impl TablePort for MockTable {
 }
 impl VectorSearchPort for MockTable {
     fn vector_query(&self, r: &VectorQueryReq) -> Result<VectorQueryResp> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         Ok(VectorQueryResp {
             hits: vec![VectorSearchHit {
                 key: tkey("pk-1", "sk-1"),
@@ -332,6 +340,7 @@ impl TableScanPort for MockTable {
 }
 impl StreamConsumerPort for MockTable {
     fn poll_cdc(&self, r: &PollCdcReq) -> Result<PollCdcResp> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         Ok(PollCdcResp {
             records: vec![TableStreamRecord {
                 table_id: r.table_id,
@@ -355,6 +364,9 @@ impl StreamConsumerPort for MockTable {
     }
 }
 impl PartitionDirectoryPort for MockTable {
+    fn is_platform_managed_table(&self, tid: TableId) -> Option<bool> {
+        (tid == self.schema.id).then(|| self.schema.is_platform_managed())
+    }
     fn get_table_schema(&self, tid: TableId) -> Result<TableSchema> {
         (tid == self.schema.id)
             .then(|| self.schema.clone())
@@ -374,6 +386,27 @@ impl PartitionDirectoryPort for MockTable {
         self.get_directory(tid)?.locate(pk).cloned()
     }
 }
+impl TableDdlPort for MockTable {
+    fn create_table(&self, _: &TableSpec) -> Result<TableSchema> {
+        unreachable!()
+    }
+    fn update_table_schema(
+        &self,
+        _: TableId,
+        _: u64,
+        _: &TableSchemaUpdate,
+    ) -> Result<TableSchema> {
+        unreachable!()
+    }
+    fn list_tables(&self) -> Result<Vec<TableSchema>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(vec![self.schema.clone()])
+    }
+    fn delete_table(&self, _: TableId) -> Result<()> {
+        unreachable!()
+    }
+}
+
 impl TableSplitPort for MockTable {
     fn find_median_split_key(
         &self,
@@ -460,6 +493,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         cfg,
         MultiplexServices::default().with_table(
             TableServices::from_ports(be.clone(), be.clone(), be.clone())
+                .with_ddl(be.clone())
                 .with_scan(be.clone())
                 .with_directory(be.clone())
                 .with_split(be.clone()),
@@ -480,6 +514,11 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
             .attributes
             .is_some()
     );
+    assert_eq!(be.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(srv.rpc_metrics().table_snapshot().write_ops_total, 1);
+    assert_eq!(gw.list_tables()?, vec![be.schema.clone()]);
+    assert_eq!(be.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(srv.rpc_metrics().table_snapshot().read_ops_total, 1);
     assert!(
         gw.get_item(&get_req(tid, "pk-1", "sk-1", true))?
             .item
@@ -540,6 +579,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         .scanned_count,
         1
     );
+    let before = be.calls.load(Ordering::Relaxed);
     assert_eq!(
         gw.batch_get(&BatchGetReq {
             page_bytes: None,
@@ -556,6 +596,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
             .len(),
         1
     );
+    assert_eq!(be.calls.load(Ordering::Relaxed), before + 1);
     assert!(
         gw.batch_write(&BatchWriteReq {
             tables: vec![BatchWriteTableOps {
@@ -579,6 +620,15 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         .committed_at_ms,
         12345
     );
+    let deadline = 4_000_000_000_123;
+    gw.transact_write_before(
+        &TransactWriteReq {
+            client_request_token: Some("t2".into()),
+            items: vec![del_act.clone()],
+        },
+        deadline,
+    )?;
+    assert_eq!(*be.deadlines.lock().unwrap(), [deadline]);
     assert!(
         gw.prepare_transact_item(&PrepareTransactReq {
             decision_id: contracts::table::decision::DecisionId::table(TransactId([3; 16])),
@@ -601,6 +651,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         partition_id: PartitionId(1),
     })?;
 
+    let before = be.calls.load(Ordering::Relaxed);
     let vq = gw.vector_query(&VectorQueryReq {
         table_id: tid,
         index_name: "emb_idx".into(),
@@ -614,6 +665,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         include_vector: false,
         include_item: true,
     })?;
+    assert_eq!(be.calls.load(Ordering::Relaxed), before + 1);
     let hq = gw.hybrid_query(&HybridQueryReq {
         table_id: tid,
         dense_index: Some("emb_idx".into()),
@@ -655,15 +707,32 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
             after_sequence,
             limit: 10,
         };
+        let before = be.calls.load(Ordering::Relaxed);
         let reply = gw.poll_cdc(&poll)?;
+        assert_eq!(be.calls.load(Ordering::Relaxed), before + 1);
         assert_eq!(reply.records.len(), 1);
         assert_eq!(reply, be.poll_cdc(&poll)?);
     }
     assert_eq!(gw.get_table_schema(tid)?, be.schema);
+    let totals = srv.rpc_metrics().table_snapshot();
+    assert_eq!(totals.read_ops_total, 8);
+    assert_eq!(totals.write_ops_total, 8);
+    assert_eq!(totals.vector_queries_total, 3);
+    assert!(matches!(
+        gw.get_table_schema(TableId(2)),
+        Err(Error::NotFound)
+    ));
+    let failed = srv.rpc_metrics().table_snapshot();
+    assert_eq!((failed.read_ops_total, failed.read_errors_total), (9, 1));
+
     let fingerprint = be.schema.incarnation_fingerprint();
     let get = get_req(tid, "pk-1", "sk-1", true);
     let stale = TablePort::with_schema_fences(&gw, &[(tid, fingerprint ^ 1)]).unwrap();
     let before = be.calls.load(Ordering::Relaxed);
+    assert!(matches!(
+        stale.put_item(&put_req(tid, "pk-1", "sk-1", "denied", ReturnValues::None)),
+        Err(Error::Conflict(_))
+    ));
     assert!(matches!(stale.get_item(&get), Err(Error::Conflict(_))));
     assert_eq!(be.calls.load(Ordering::Relaxed), before, "unfenced retry");
     let current = TablePort::with_schema_fences(&gw, &[(tid, fingerprint)]).unwrap();
@@ -802,6 +871,55 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         ),
         (1, 3, 42)
     );
+    srv.shutdown()
+}
+
+#[test]
+fn platform_writes_require_platform_transport_and_missing_ddl_counts_once() -> Result<()> {
+    use contracts::table::decision::{
+        DecisionId, DecisionPort, DecisionReply, DecisionRequest, TestDecisions,
+    };
+    let certs = TestCerts::new("platform-dispatch")?;
+    let server = certs.issue(PeerRole::Agent, "a1")?;
+    let controller = certs.issue(PeerRole::Controller, "c1")?;
+    let gateway = certs.issue(PeerRole::GatewayTable, "gw1")?;
+    let tid = TableId(1);
+    let mut backend = MockTable::new(tid, ReplicaGroupId([1; 16]), PartitionId(1));
+    backend.schema.name = platform_specs::AUTH_DENIALS_TABLE.into();
+    backend.schema.ownership = TableOwnership::PlatformManaged {
+        service: PlatformService::Auth,
+    };
+    let backend = Arc::new(backend);
+    let srv = server.serve(
+        ServerConfig::mtls(mtls_addr()),
+        MultiplexServices::default().with_table(
+            TableServices::new(backend.clone())
+                .with_directory(backend.clone())
+                .with_gateway_decisions(Arc::new(TestDecisions::default())),
+        ),
+    )?;
+    let user = controller.table(srv.address())?;
+    let platform = controller.table(srv.address())?.with_platform();
+    let put = put_req(tid, "pk", "sk", "value", ReturnValues::AllNew);
+    assert!(matches!(user.put_item(&put), Err(Error::Unauthorized)));
+    let lookup = DecisionRequest::Lookup(DecisionId::table(TransactId([3; 16])));
+    let gw = gateway.table(srv.address())?;
+    assert!(matches!(gw.decision(&lookup)?, DecisionReply::Absent));
+    assert!(matches!(
+        gw.with_platform().decision(&lookup),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert_eq!(backend.calls.load(Ordering::Relaxed), 0);
+    assert!(backend.items.lock().unwrap().is_empty());
+    assert_eq!(platform.put_item(&put)?.attributes, Some(put.item));
+    assert_eq!(backend.calls.load(Ordering::Relaxed), 1);
+    assert!(matches!(user.list_tables(), Err(Error::InvalidArgument(_))));
+    let metrics = srv.rpc_metrics().table_snapshot();
+    assert_eq!(
+        (metrics.write_ops_total, metrics.write_errors_total),
+        (1, 0)
+    );
+    assert_eq!((metrics.read_ops_total, metrics.read_errors_total), (1, 1));
     srv.shutdown()
 }
 
