@@ -1,9 +1,9 @@
 use super::*;
 use contracts::{
-    branch::DiffKey,
+    branch::{DiffImage, DiffKey},
     table::{
-        ConditionExpr, PlatformTableClient, TransactWriteAction, TransactWriteReq, kv_branch::*,
-        platform_specs::kvstore_platform_table_specs,
+        AttributeValue, ConditionExpr, PlatformTableClient, TransactWriteAction, TransactWriteReq,
+        kv_branch::*, platform_specs::kvstore_platform_table_specs,
     },
 };
 use kvstore::{KvEngine, RespValue, SessionState, engine::schema::*};
@@ -240,26 +240,47 @@ fn kv_stack_conditional_resp_transaction() -> Result<()> {
         .enable_all()
         .build()
         .unwrap();
-    let diff = fx.stack.diff(
-        rt.block_on(
-            StackDiffReq {
-                detail: false,
-                member: 0,
-                cursor: None,
-                limit: None,
+    for detail in [false, true] {
+        let diff = fx.stack.diff(
+            rt.block_on(
+                StackDiffReq {
+                    detail,
+                    member: 0,
+                    cursor: None,
+                    limit: None,
+                }
+                .authorize(alice_ctx(), scope.clone(), &ALLOW),
+            )?,
+        )?;
+        let entries = &diff.page.entries;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            diff.details.as_ref().map(Vec::len),
+            detail.then_some(entries.len())
+        );
+        for raw in [b"a", b"b"] {
+            let index = entries
+                .iter()
+                .position(|e| {
+                    e.key
+                        == DiffKey::Kv {
+                            cluster: "cache".into(),
+                            db: 0,
+                            key: raw.to_vec(),
+                            r#type: "string".into(),
+                        }
+                })
+                .expect("missing KV root");
+            assert_eq!(entries[index].service, MemberService::Kv);
+            if let Some(images) = &diff.details {
+                let DiffImage::Table(root) = &images[index].branch else {
+                    panic!("expected KV root image");
+                };
+                let pk = data_pk(&session.keyspace(), raw).unwrap();
+                assert_eq!(root[ATTR_PK], AttributeValue::S(pk));
+                assert_eq!(root[ATTR_SK], AttributeValue::S(META_SK.into()));
             }
-            .authorize(alice_ctx(), scope.clone(), &ALLOW),
-        )?,
-    )?;
-    assert_eq!(diff.page.entries.len(), 2);
-    for raw in [b"a", b"b"] {
-        assert!(diff.page.entries.iter().any(|e| e.key
-            == DiffKey::Kv {
-                cluster: "cache".into(),
-                db: 0,
-                key: raw.to_vec(),
-                r#type: "string".into()
-            }));
+        }
     }
     fx.stack.merge(
         rt.block_on(

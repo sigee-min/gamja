@@ -87,12 +87,7 @@ impl StackBranchPort for StackBranchService {
             .ok_or_else(|| StackBranchError::InvalidArgument("member index out of range".into()))?
             .clone();
         Self::ready(&row)?;
-        if req.detail
-            && !matches!(
-                member.service,
-                MemberService::Table | MemberService::Rdb | MemberService::S3
-            )
-        {
+        if req.detail && member.service == MemberService::Vector {
             return Err(StackBranchError::UnsupportedService(member.service));
         }
         let before = self.sample(&ctx, &row)?;
@@ -136,15 +131,21 @@ impl StackBranchPort for StackBranchService {
                 .map_err(|_| internal("owner diff unavailable"))?;
             if member.service == MemberService::Kv {
                 let mut entries = Vec::new();
-                for mut entry in page.entries {
+                for (index, mut entry) in page.entries.into_iter().enumerate() {
                     if let Some(key) = self
                         .kv_diff_key(&ctx.account, &member, &entry.key, true)
                         .map_err(internal)?
                     {
                         entry.service = MemberService::Kv;
                         entry.key = key;
+                        if let Some(images) = &mut details {
+                            images.swap(entries.len(), index);
+                        }
                         entries.push(entry);
                     }
+                }
+                if let Some(images) = &mut details {
+                    images.truncate(entries.len());
                 }
                 page.entries = entries;
             }
