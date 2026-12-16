@@ -32,7 +32,7 @@ pub(super) struct PurgePlan {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PurgeEntry {
     path: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     proof: Option<PurgeProof>,
 }
 

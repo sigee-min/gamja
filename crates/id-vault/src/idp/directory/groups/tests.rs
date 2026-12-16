@@ -120,7 +120,7 @@ async fn scim_rows_require_status_and_keep_private_fields_and_members_across_wri
         &json!({
             "tenant":"root", "group_name":"ops", "principal_tags":{"team":"green"},
             "created_at_ms":1, "updated_at_ms":1,
-            "future_private":"opaque", "scim_members":[{"value":"alice"}]
+            "future_private":"opaque", "scim_members":[{"value":"alice","display":null}]
         }),
         |_| {},
     )?;

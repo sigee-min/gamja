@@ -2532,7 +2532,7 @@ impl TlsClusterHarness {
             r#"[{"incarnation":1,"entry_id":"dlq-admin","hook_id":"admin-global-hook","event":{"specversion":"1.0","id":"evt-a","source":"gamja/ctrl","type":"cluster.degraded","time_ms":1700000000000,"subject":"cluster:main","severity":"warning","data":{}},"attempts":3,"last_error":"500","last_http_status":500,"failed_at_ms":1700000000100}]"#,
         )));
         let agents_list: Vec<AgentRecord> = de(&format!(
-            r#"[{{"replica_id":"{}","pool_id":"pool-a","node_id":"agent-1","rack":"rack-1","rpc_addr":"{}","role":"primary","node_state":"active","last_heartbeat_ms":1}}]"#,
+            r#"[{{"replica_id":"{}","pool_id":"pool-a","node_id":"agent-1","rack":"rack-1","rpc_addr":"{}","role":"primary","node_state":"active","labels":{{}},"last_heartbeat_ms":1}}]"#,
             rep1.to_hex(),
             agent_srv.address()
         ));

@@ -45,15 +45,11 @@ pub struct IssuedCertRecord {
     pub fingerprint: [u8; 16],
     pub role: PeerRole,
     pub node_id: String,
-    #[serde(default)]
     pub dns_names: Vec<String>,
-    #[serde(default)]
     pub ip_addrs: Vec<String>,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
-    #[serde(default)]
     pub revoked: bool,
-    #[serde(default)]
     pub pubkey_sha256: [u8; 32],
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cert_pem: String,
@@ -188,6 +184,27 @@ pub fn sign_workload_leaf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issued_certificate_requires_persisted_metadata() {
+        contracts::test_support::assert_required_keys(
+            &IssuedCertRecord {
+                serial: 1,
+                fingerprint: [1; 16],
+                role: PeerRole::Agent,
+                node_id: "agent-1".into(),
+                dns_names: vec!["agent.local".into()],
+                ip_addrs: vec!["127.0.0.1".into()],
+                issued_at_ms: 100,
+                expires_at_ms: 200,
+                revoked: true,
+                pubkey_sha256: [2; 32],
+                cert_pem: String::new(),
+            },
+            &["dns_names", "ip_addrs", "revoked", "pubkey_sha256"],
+            &[],
+        );
+    }
 
     #[test]
     fn join_token_record_flattens_summary_wire_shape_and_rejects_unknown_fields() {

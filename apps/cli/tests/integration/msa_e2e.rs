@@ -1360,6 +1360,43 @@ async fn branch_lifecycle(
             .stdout
         })
     };
+    let path = "/docs/dr-runbook.pdf";
+    assert_eq!(
+        s3(edge, s3_addr, &ak, &sk, "PUT", "/docs", b"").await.0,
+        200
+    );
+    assert_eq!(
+        s3(edge, s3_addr, &ak, &sk, "PUT", path, b"runbook").await.0,
+        200
+    );
+    let snapshot: contracts::branch_stack::StackRef = serde_json::from_slice(
+        &cli("create runbook-snapshot --include s3:docs")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let [pinned] = snapshot.members.as_slice() else {
+        panic!("expected a single bucket")
+    };
+    assert_eq!(pinned.service, contracts::branch_stack::MemberService::S3);
+    assert_eq!(pinned.resource, "docs");
+    assert!(pinned.base_timestamp_ms > 0);
+    let timestamp = pinned.base_timestamp_ms.to_string();
+    let mut headers = vec![("x-gamja-branch", "main")];
+    for historical in [false, true] {
+        if historical {
+            headers.push(("x-gamja-as-of", &timestamp));
+        }
+        let read = edge
+            .s3_with_headers(s3_addr, &ak, &sk, "GET", path, &headers, b"")
+            .await;
+        assert_eq!(read.status, 200, "{headers:?} {read:?}");
+        assert_eq!(read.body.as_ref(), b"runbook");
+        if historical {
+            assert_eq!(read.headers["x-gamja-as-of"], timestamp);
+        }
+    }
+    cli("delete runbook-snapshot").await.unwrap();
     let dyn_call = |op: &str, body: Value| {
         let (ak, sk, edge, op) = (
             ak.clone(),

@@ -8,7 +8,7 @@ mod capture;
 
 use super::{
     BranchStore,
-    history_pins::{release_pins, stage_pins},
+    history_pins::{fork_timestamp_op, release_pins, stage_pins},
     query::read_main_last_write_gen_snap,
 };
 use crate::branch::commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay};
@@ -270,6 +270,9 @@ impl BranchStore {
         BranchReservation::check_install(&req.branch_id, previous.as_ref(), hold)?;
         check_local()?;
         let initialize_children = branch::view::initialize_child_index(&snap)?;
+        // Only an activated latest cut has a frontier proof. Its timestamp
+        // belongs to the member pin and expires with it in mark_deleted.
+        let latest = snap.get(&frontier::proof_key(stack_id))?.is_some();
         let base_generation = anchor.base_generation;
         let base_timestamp_ms = anchor.base_timestamp_ms;
         let base_main_write_gen = read_main_last_write_gen_snap(&snap)?.min(base_generation);
@@ -294,6 +297,9 @@ impl BranchStore {
         };
         let encoded_state = state.encode().to_vec();
         let mut ops = vec![OwnedKvOp::Put(meta_key, encoded_ref)];
+        if latest {
+            ops.push(fork_timestamp_op(&branch_ref));
+        }
         let prior = previous
             .as_ref()
             .map(BranchReservation::encode)

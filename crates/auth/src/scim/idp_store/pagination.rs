@@ -120,7 +120,7 @@ fn seed(store: &IdpDirectoryStore, kind: &str, tenant: &str, size: usize) {
         } else {
             let mut group = json!(rows::group_fixture(&id, &name));
             if i == 512 || tenant != SCIM_TENANT {
-                group["scim_members"] = json!([{"value":"r4096"},{"value":"indigo-4096"}]);
+                group["scim_members"] = json!([{"value":"r4096","display":null},{"value":"indigo-4096","display":null}]);
             }
             group
         };

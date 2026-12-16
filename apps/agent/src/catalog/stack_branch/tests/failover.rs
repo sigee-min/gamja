@@ -237,11 +237,12 @@ fn stack_publication_and_compensation_survive_promotion() -> Result<()> {
     for (m, original) in ready.members.iter().zip(&published.stack.members) {
         assert_eq!(m.branch_id, original.branch_id);
         assert_eq!(m.shard_id, original.shard_id);
-        let stored = svc
-            .healthy_shard_by_id(m.shard_id)
-            .unwrap()
-            .branch_store()
-            .get_branch(&m.branch_id)?;
+        let store = svc.healthy_shard_by_id(m.shard_id).unwrap().branch_store();
+        let stored = store.get_branch(&m.branch_id)?;
+        assert_eq!(
+            store.resolve_as_of(AsOfPoint::TimestampMs(m.base_timestamp_ms))?,
+            m.base_generation
+        );
         assert_eq!(stored.base_generation, m.base_generation);
         assert_eq!(
             m.base_generation,
@@ -264,6 +265,7 @@ fn stack_publication_and_compensation_survive_promotion() -> Result<()> {
         BRANCH_META_PREFIX,
         BRANCH_PIN_PREFIX,
         BRANCH_HIST_PREFIX,
+        contracts::branch_cow::FORK_TS,
         contracts::branch_cow::HIST_GEN,
         BRANCH_OVERLAY_PREFIX,
         contracts::branch_cow::pins::PREFIX,

@@ -60,7 +60,6 @@ pub struct AgentRecord {
     pub replica_id: ReplicaId,
     pub pool_id: String,
     pub node_id: String,
-    #[serde(default)]
     pub rack: String,
     pub rpc_addr: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,7 +75,6 @@ pub struct AgentRecord {
     pub media_class: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_role: Option<String>,
-    #[serde(default)]
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_affinity: Option<u8>,
@@ -117,7 +115,6 @@ pub struct ReplicaGroupRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub erasure: Option<ErasureScheme>,
     pub last_promotion_ms: u64,
-    #[serde(default)]
     pub sub_quorum_fail_closed: bool,
 }
 

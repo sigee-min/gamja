@@ -6,7 +6,6 @@ pub struct BucketNotificationRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub queue_arn: String,
-    #[serde(default)]
     pub events: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
@@ -21,7 +20,6 @@ pub struct FunctionNotificationRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub function_arn: String,
-    #[serde(default)]
     pub events: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
@@ -35,9 +33,7 @@ pub struct FunctionNotificationRule {
 /// Persisted bucket notification configuration (`SQS` queue rules and `Function` trigger rules).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketNotificationConfig {
-    #[serde(default)]
     pub queue_configurations: Vec<BucketNotificationRule>,
-    #[serde(default)]
     pub function_configurations: Vec<FunctionNotificationRule>,
 }
 
@@ -128,4 +124,16 @@ pub fn canonical_function_target(raw: &str) -> Option<String> {
     let parsed = crate::authz::parse_arn(raw).ok()?;
     (parsed.canonical_service() == "function" && parsed.resource.starts_with("function:"))
         .then(|| parsed.to_gamja_arn())
+}
+
+#[test]
+fn notification_records_require_event_and_configuration_lists() {
+    use crate::test_support::assert_required_keys;
+    assert_required_keys(&BucketNotificationRule::default(), &["events"], &[]);
+    assert_required_keys(&FunctionNotificationRule::default(), &["events"], &[]);
+    assert_required_keys(
+        &BucketNotificationConfig::default(),
+        &["queue_configurations", "function_configurations"],
+        &[],
+    );
 }

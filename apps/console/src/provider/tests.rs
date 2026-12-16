@@ -311,6 +311,7 @@ fn agent_record(replica_id: ReplicaId, node_id: &str, addr: SocketAddr, role: &s
         "rpc_addr": addr.to_string(),
         "role": role,
         "node_state": "active",
+        "labels": {},
         "last_heartbeat_ms": 1_700_000_000_000u64,
     }))
     .unwrap()

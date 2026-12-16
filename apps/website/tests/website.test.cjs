@@ -387,11 +387,6 @@ test("Compose examples use published Edge listeners, profiles and separate sessi
   }
 
   const [current, history] = branches.match(/^curl .+$/gm);
-  const bucket = new URL(current.match(/https?:\/\/\S+/)[0]).pathname.split("/")[1];
-  assert.ok(branches.includes(
-    "AS_OF_MS=$(gamja branch create runbook-snapshot --scope bucket:" + bucket +
-    " --parent main --json | jq -er '.base_timestamp_ms')",
-  ));
   assert.ok(current.includes('x-gamja-branch: main'));
   assert.ok(history.includes('x-gamja-branch: main'));
   assert.ok(history.includes('x-gamja-as-of: $AS_OF_MS'));
@@ -438,4 +433,48 @@ test("Compose examples use published Edge listeners, profiles and separate sessi
     assert.match(call, / (--data-binary|-d) /);
     if (!login) assert.ok(call.includes('-H "X-CSRF-Token: $csrf"'));
   });
+});
+
+test("branch guide selects a single pinned S3 timestamp before releasing the fork", () => {
+  const branches = readFileSync("content/docs/branching-time-travel.mdx", "utf8");
+  const data = "https://localhost";
+  const bucket = new URL(branches.match(/https:\/\/localhost\/\S+/)[0]).pathname.split("/")[1];
+  const script = branches.split("### 2.")[1].split("```sh\n")[1].split("```")[0];
+  const run = (members, failRead = "") => require("node:child_process").spawnSync("sh", ["-c", `
+    gamja() {
+      echo "$*" >&2
+      printf '%s\\n' "$SNAPSHOT"
+    }
+    curl() {
+      echo "$*" >&2
+      case "$*" in *x-gamja-as-of*) [ -z "$FAIL_READ" ] ;; esac
+    }
+    ${script}
+  `], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, GAMJA_ADDR: data, SNAPSHOT: JSON.stringify({ members }), FAIL_READ: failRead },
+  });
+  const member = { service: "s3", resource: bucket, base_timestamp_ms: 123 };
+  const other = { ...member, resource: "other", base_timestamp_ms: 456 };
+  const table = { ...member, service: "table", base_timestamp_ms: 789 };
+  const result = run([other, member, table]);
+  assert.equal(result.status, 0, result.stderr);
+  const calls = result.stderr.trim().split("\n");
+  assert.equal(calls.length, 4);
+  assert.ok(calls[0].includes("--include s3:" + bucket));
+  assert.ok(calls[0].includes("--addr " + data));
+  assert.ok(!calls[1].includes("x-gamja-as-of"));
+  assert.ok(calls[2].includes("x-gamja-as-of: 123 "));
+  assert.ok(calls[3].includes("branch delete runbook-snapshot"));
+  for (const members of [[], [other, table], [member, member], ...[null, 0, -1, 1.5, "123"].map(
+    (base_timestamp_ms) => [{ ...member, base_timestamp_ms }],
+  )]) {
+    const invalid = run(members);
+    assert.notEqual(invalid.status, 0);
+    assert.doesNotMatch(invalid.stderr, /aws-sigv4|branch delete/);
+  }
+  const failed = run([member], "yes");
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /x-gamja-as-of: 123 /);
+  assert.doesNotMatch(failed.stderr, /branch delete/);
 });

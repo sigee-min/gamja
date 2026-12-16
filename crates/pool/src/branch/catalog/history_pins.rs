@@ -6,7 +6,7 @@ use crate::branch::commit::{
 };
 use branch::{DEFAULT_PRUNE_BATCH, PruneOwner, codec::decode_ref, keys};
 use contracts::{
-    branch::{BranchId, BranchScope},
+    branch::{BranchId, BranchRef, BranchScope},
     branch_cow::{
         branch_hist_pair_keys, branch_obj_prefix,
         pins::{self, HistoryPinKind},
@@ -21,6 +21,10 @@ const RETIRE_HISTORY_BATCH: usize = 64;
 // The fence key binds the operation to this shard, dataset and kind. An empty
 // value starts the scan, a full key identifies both phase and exclusive cursor.
 const HISTORY_DRAINED: &[u8] = &[0];
+
+pub(super) fn fork_timestamp_op(branch: &BranchRef) -> OwnedKvOp {
+    OwnedKvOp::Put(keys::fork_timestamp_key(branch), Vec::new())
+}
 
 // A scoped pin can be retired without deleting its branch descriptor.
 fn fork_key_for_pin(snap: &Snapshot, pin: pins::HistoryPin<'_>) -> Result<Option<Vec<u8>>> {
@@ -381,7 +385,7 @@ pub(super) fn stage_pins(
     kind: HistoryPinKind,
     datasets: &[DatasetId],
     legacy: Option<Vec<u8>>,
-    member: Option<(&str, &contracts::branch::BranchRef)>,
+    member: Option<(&str, &BranchRef)>,
 ) -> Result<()> {
     if let Some(state) = legacy {
         ops.push(OwnedKvOp::Put(keys::branch_pin_key(generation, id), state));
