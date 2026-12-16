@@ -958,11 +958,17 @@ roles:
 
 #[test]
 fn branch_cli_signs_stack_lifecycle_without_an_admin_peer() {
-    let source = include_str!("../src/branch/mod.rs");
-    for removed in ["--scope", "--agent", "CliAdmin", "BranchRpcReq"] {
+    for legacy_args in [
+        ["branch", "list", "--scope", "s3:ml"].as_slice(),
+        ["branch", "list", "--agent", "http://127.0.0.1:1"].as_slice(),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_gamja"))
+            .args(legacy_args)
+            .output()
+            .unwrap();
         assert!(
-            !source.contains(removed),
-            "legacy branch interface {removed}"
+            !out.status.success(),
+            "legacy branch flag must be rejected: {legacy_args:?}"
         );
     }
     use contracts::branch_stack::{

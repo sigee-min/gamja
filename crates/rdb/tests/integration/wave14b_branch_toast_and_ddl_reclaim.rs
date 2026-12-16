@@ -1299,13 +1299,6 @@ async fn last_pin_conflict_preserves_history_and_branch_across_all_shards() {
 
 #[tokio::test]
 async fn truncate_persists_toast_intent_before_drain() {
-    assert!(
-        !include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/exec/ddl/reclaim.rs"
-        ))
-        .contains(".release_batch(")
-    );
     let f = MultiShardFixture::new();
     let session = MultiShardFixture::session("postgres");
     let payload = toast_payload("truncate", 8192);

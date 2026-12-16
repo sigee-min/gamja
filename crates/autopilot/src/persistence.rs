@@ -46,19 +46,15 @@ const DEFAULT_AUDIT_STREAM: &str = "default";
 /// Durable snapshot of [`crate::AutopilotEngine`] approval cards, prescriptions, and audit chain.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedEngineState {
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub approval_window: Option<crate::decision::review::ApprovalWindow>,
-    #[serde(default)]
     pub asks: std::collections::VecDeque<crate::engine::AskReceipt>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub outbox: Option<crate::engine::outbox::Event>,
     pub cards: Vec<HumanApprovalCard>,
     pub next_card_seq: u64,
-    #[serde(default)]
     pub prescriptions: Vec<DecisionPrescription>,
-    #[serde(default)]
     pub audit_entries: Vec<AuditEntry>,
-    #[serde(default)]
     pub audit_checkpoint: AuditCheckpoint,
 }
 
@@ -2266,5 +2262,67 @@ mod tests {
             err.to_string().contains("corrupt persisted audit log"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn persisted_engine_state_round_trips_and_enforces_required_and_nullable_keys() {
+        let mut log = crate::audit::AuditLog::with_max_entries(2);
+        for i in 1..=4u64 {
+            log.append(
+                1_700_000_000_000 + i,
+                "autopilot:native",
+                crate::policy::ActionTier::Tier0ReadOnly,
+                format!("op-{i}"),
+                "ok",
+            );
+        }
+        let populated = PersistedEngineState {
+            approval_window: Some(crate::decision::review::ApprovalWindow::default()),
+            asks: std::collections::VecDeque::new(),
+            outbox: None,
+            cards: Vec::new(),
+            next_card_seq: 7,
+            prescriptions: Vec::new(),
+            audit_entries: log.entries().iter().cloned().collect(),
+            audit_checkpoint: log.checkpoint(),
+        };
+        for state in [PersistedEngineState::default(), populated] {
+            let encoded = serde_json::to_value(&state).unwrap();
+            let decoded: PersistedEngineState = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, state);
+        }
+
+        let base = serde_json::to_value(PersistedEngineState::default()).unwrap();
+        for nullable in ["approval_window", "outbox"] {
+            assert_eq!(base.get(nullable), Some(&serde_json::Value::Null));
+            let mut omitted = base.clone();
+            assert_eq!(
+                omitted.as_object_mut().unwrap().remove(nullable),
+                Some(serde_json::Value::Null)
+            );
+            assert!(
+                serde_json::from_value::<PersistedEngineState>(omitted).is_err(),
+                "omitted nullable key {nullable} must fail decode"
+            );
+        }
+        let explicit_nulls: PersistedEngineState = serde_json::from_value(base.clone()).unwrap();
+        assert!(explicit_nulls.approval_window.is_none());
+        assert!(explicit_nulls.outbox.is_none());
+
+        for non_null in ["asks", "prescriptions", "audit_entries", "audit_checkpoint"] {
+            let mut omitted = base.clone();
+            assert!(omitted.as_object_mut().unwrap().remove(non_null).is_some());
+            assert!(
+                serde_json::from_value::<PersistedEngineState>(omitted).is_err(),
+                "omitted {non_null} must fail decode"
+            );
+
+            let mut null_field = base.clone();
+            null_field[non_null] = serde_json::Value::Null;
+            assert!(
+                serde_json::from_value::<PersistedEngineState>(null_field).is_err(),
+                "null {non_null} must fail decode"
+            );
+        }
     }
 }

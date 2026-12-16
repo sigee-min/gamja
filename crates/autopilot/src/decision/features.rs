@@ -28,23 +28,14 @@ pub struct ClusterFeatureVector {
     pub principal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket: Option<String>,
-    #[serde(default)]
     pub observed_ratio_pct: u32,
-    #[serde(default)]
     pub pre_infection_generation: u64,
-    #[serde(default)]
     pub burst_ops: u32,
-    #[serde(default)]
     pub burst_bytes: u64,
-    #[serde(default)]
     pub overwrite_ops: u32,
-    #[serde(default)]
     pub delete_ops: u32,
-    #[serde(default)]
     pub extension_mutated_ops: u32,
-    #[serde(default)]
     pub ransom_note_detected: bool,
-    #[serde(default)]
     pub definite_ransomware_signal: bool,
 }
 
@@ -632,5 +623,64 @@ mod tests {
                 && def.overwrite_ops == 12
                 && def.extension_mutated_ops == 12
         );
+    }
+
+    #[test]
+    fn cluster_feature_vector_round_trips_and_requires_non_optional_fields() {
+        let populated = ClusterFeatureVector {
+            subject: "user:m".into(),
+            kind: "io.gamja.security.ransomware_suspected".into(),
+            group_id: Some("rg-1".into()),
+            standby_replica_id: Some("node-04".into()),
+            principal_id: Some("user:m".into()),
+            bucket: Some("finance".into()),
+            observed_ratio_pct: 99,
+            pre_infection_generation: 42,
+            burst_ops: 32,
+            burst_bytes: 1_048_576,
+            overwrite_ops: 12,
+            delete_ops: 3,
+            extension_mutated_ops: 12,
+            ransom_note_detected: true,
+            definite_ransomware_signal: true,
+            ..ClusterFeatureVector::default()
+        };
+        for record in [ClusterFeatureVector::default(), populated] {
+            let encoded = serde_json::to_value(&record).unwrap();
+            let decoded: ClusterFeatureVector = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, record);
+        }
+
+        // Intentionally omitted optional identifiers still decode to None.
+        let base = serde_json::to_value(ClusterFeatureVector::default()).unwrap();
+        for optional in ["group_id", "standby_replica_id", "principal_id", "bucket"] {
+            assert!(base.get(optional).is_none());
+        }
+
+        for required in [
+            "observed_ratio_pct",
+            "pre_infection_generation",
+            "burst_ops",
+            "burst_bytes",
+            "overwrite_ops",
+            "delete_ops",
+            "extension_mutated_ops",
+            "ransom_note_detected",
+            "definite_ransomware_signal",
+        ] {
+            let mut omitted = base.clone();
+            assert!(omitted.as_object_mut().unwrap().remove(required).is_some());
+            assert!(
+                serde_json::from_value::<ClusterFeatureVector>(omitted).is_err(),
+                "omitted {required} must fail decode"
+            );
+
+            let mut null_field = base.clone();
+            null_field[required] = serde_json::Value::Null;
+            assert!(
+                serde_json::from_value::<ClusterFeatureVector>(null_field).is_err(),
+                "null {required} must fail decode"
+            );
+        }
     }
 }

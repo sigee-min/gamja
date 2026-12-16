@@ -57,7 +57,6 @@ pub struct TimelineEvent {
 /// Maintenance window conflict assessment in [`Tier2EvidenceDossier`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaintenanceStatus {
-    #[serde(default)]
     pub in_flight: Vec<String>,
     pub conflict_detected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,11 +69,9 @@ pub struct MaintenanceStatus {
 pub struct Tier2EvidenceDossier {
     pub cluster_summary: ClusterSummary,
     pub target_metrics: TargetMetrics,
-    #[serde(default)]
     pub recent_events: Vec<TimelineEvent>,
     pub maintenance: MaintenanceStatus,
     pub blast_radius: String,
-    #[serde(default)]
     pub preflight_results: Vec<String>,
     pub rollback_plan: String,
     pub evidence_hash: String,
@@ -376,5 +373,63 @@ mod tests {
         let h = d.evidence_hash.clone();
         d.scrub_and_seal();
         assert_eq!(d.evidence_hash, h);
+    }
+
+    #[tokio::test]
+    async fn dossier_and_maintenance_round_trip_and_reject_missing_or_null_lists() {
+        let empty_maintenance = MaintenanceStatus::default();
+        let populated_maintenance = MaintenanceStatus {
+            in_flight: vec!["drain:node-03".into()],
+            conflict_detected: true,
+            conflict_detail: Some("window active".into()),
+        };
+        for status in [empty_maintenance.clone(), populated_maintenance] {
+            let encoded = serde_json::to_value(&status).unwrap();
+            let decoded: MaintenanceStatus = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, status);
+        }
+        let status_json = serde_json::to_value(&empty_maintenance).unwrap();
+        assert!(status_json.get("conflict_detail").is_none());
+        let mut omitted = status_json.clone();
+        assert!(
+            omitted
+                .as_object_mut()
+                .unwrap()
+                .remove("in_flight")
+                .is_some()
+        );
+        assert!(serde_json::from_value::<MaintenanceStatus>(omitted).is_err());
+        let mut null_in_flight = status_json;
+        null_in_flight["in_flight"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<MaintenanceStatus>(null_in_flight).is_err());
+
+        let populated_dossier = assemble_sample(&ProbeBackend::sync()).await;
+        let mut empty_dossier = populated_dossier.clone();
+        empty_dossier.recent_events.clear();
+        empty_dossier.preflight_results.clear();
+        empty_dossier.maintenance = MaintenanceStatus::default();
+        empty_dossier.scrub_and_seal();
+        for dossier in [empty_dossier.clone(), populated_dossier] {
+            let encoded = serde_json::to_value(&dossier).unwrap();
+            let decoded: Tier2EvidenceDossier = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, dossier);
+        }
+
+        let dossier_json = serde_json::to_value(&empty_dossier).unwrap();
+        for required in ["recent_events", "preflight_results"] {
+            let mut omitted = dossier_json.clone();
+            assert!(omitted.as_object_mut().unwrap().remove(required).is_some());
+            assert!(
+                serde_json::from_value::<Tier2EvidenceDossier>(omitted).is_err(),
+                "omitted {required} must fail decode"
+            );
+
+            let mut null_field = dossier_json.clone();
+            null_field[required] = serde_json::Value::Null;
+            assert!(
+                serde_json::from_value::<Tier2EvidenceDossier>(null_field).is_err(),
+                "null {required} must fail decode"
+            );
+        }
     }
 }
