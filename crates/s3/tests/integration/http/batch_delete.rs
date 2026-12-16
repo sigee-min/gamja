@@ -51,7 +51,7 @@ impl s3::CredentialProvider for PrefixDeleteProvider {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_delete_objects_xml_quiet_validation_and_per_key_iam() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemObjects::new());
     let srv = Running::start(store, dir.path()).await;
 
     // Seed objects and run batch delete including missing key and unsupported version_id.
@@ -123,7 +123,7 @@ async fn http_delete_objects_xml_quiet_validation_and_per_key_iam() {
         StaticDirectory::new([("test-bucket", DatasetId(1))]),
     );
     cfg.security.credential_provider = Some(Arc::new(PrefixDeleteProvider));
-    let srv = Running::serve_config(Arc::new(MemoryStore::default()), cfg).await;
+    let srv = Running::serve_config(Arc::new(MemObjects::new()), cfg).await;
     assert_eq!(srv.put("/test-bucket/public/one", b"1").await, 200);
     assert_eq!(srv.put("/test-bucket/private/two", b"2").await, 200);
     let iam_xml = delete_xml(&[("public/one", None), ("private/two", None)], false);

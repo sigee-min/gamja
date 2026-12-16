@@ -471,14 +471,16 @@ pub async fn serve_http(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::StubSqsBackend;
-    use contracts::sqs::{
-        ClaimMessageByCursorReq, ClaimMessageByCursorResp, PeekMessagesReq, PeekMessagesResp,
+    use contracts::{
+        sqs::{
+            ClaimMessageByCursorReq, ClaimMessageByCursorResp, PeekMessagesReq, PeekMessagesResp,
+        },
+        test_support::RecordingSqs,
     };
 
     #[tokio::test]
     async fn internal_sqs_requests_are_unsupported() {
-        let backend = StubSqsBackend::default();
+        let backend = RecordingSqs::default();
         for request in [
             SqsRpcRequest::PeekMessages(PeekMessagesReq::default()),
             SqsRpcRequest::ClaimMessageByCursor(ClaimMessageByCursorReq::default()),

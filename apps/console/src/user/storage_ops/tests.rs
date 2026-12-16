@@ -9,117 +9,15 @@ use auth::Authority;
 use contracts::{
     ObjectService,
     containers::{Container, Create, Directory, Kind},
+    test_support::MemObjects,
 };
-use model::{
-    ChunkId, DatasetId, Error, FileReference, ObjectCondition, ObjectInfo, ObjectPage, Result,
-};
-use parking_lot::Mutex;
+use model::{DatasetId, Error, ObjectCondition, Result};
 use std::{
-    collections::BTreeMap,
-    io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
 };
 use tokio::net::TcpListener;
 use transport::{AgentEndpoint, AgentPool};
-
-#[derive(Default)]
-struct MemObjects(Mutex<BTreeMap<(DatasetId, String), Vec<u8>>>);
-
-fn test_object_info(ds: DatasetId, key: String, bytes: &[u8]) -> ObjectInfo {
-    ObjectInfo::from_file(
-        ds,
-        key,
-        FileReference {
-            export_id: [0; 16],
-            inode: 1,
-            generation: 1,
-            change: 1,
-        },
-        bytes.len() as u64,
-        Some(ChunkId::from_bytes(bytes)),
-        Vec::new(),
-        None,
-    )
-    .unwrap()
-}
-
-impl ObjectService for MemObjects {
-    fn head_object(&self, ds: DatasetId, key: &str) -> Result<ObjectInfo> {
-        let g = self.0.lock();
-        let bytes = g.get(&(ds, key.to_owned())).ok_or(Error::NotFound)?;
-        Ok(test_object_info(ds, key.to_owned(), bytes))
-    }
-    fn put_object(
-        &self,
-        ds: DatasetId,
-        key: &str,
-        body: &mut dyn Read,
-        _: ObjectCondition,
-        _: &[u8],
-    ) -> Result<model::PutOutcome> {
-        let mut buf = Vec::new();
-        body.read_to_end(&mut buf)?;
-        let info = test_object_info(ds, key.to_owned(), &buf);
-        self.0.lock().insert((ds, key.to_owned()), buf);
-        Ok(model::PutOutcome::Committed {
-            stored_bytes: info.size,
-            info,
-        })
-    }
-    fn get_range(
-        &self,
-        info: &ObjectInfo,
-        offset: u64,
-        len: u64,
-        out: &mut dyn Write,
-    ) -> Result<()> {
-        let g = self.0.lock();
-        let bytes = g
-            .get(&(info.dataset_id, info.key.clone()))
-            .ok_or(Error::NotFound)?;
-        let start = (offset as usize).min(bytes.len());
-        let end = start.saturating_add(len as usize).min(bytes.len());
-        out.write_all(&bytes[start..end])?;
-        Ok(())
-    }
-    fn delete_object(&self, ds: DatasetId, key: &str, _: ObjectCondition) -> Result<()> {
-        self.0
-            .lock()
-            .remove(&(ds, key.to_owned()))
-            .ok_or(Error::NotFound)?;
-        Ok(())
-    }
-    fn list_objects(
-        &self,
-        ds: DatasetId,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<ObjectPage> {
-        let rows = self.0.lock();
-        let mut remaining = rows.iter().filter(|((dataset, key), _)| {
-            *dataset == ds && key.starts_with(prefix) && after.is_none_or(|a| key.as_str() > a)
-        });
-        let objects: Vec<_> = remaining
-            .by_ref()
-            .take(limit)
-            .map(|((_, key), bytes)| test_object_info(ds, key.clone(), bytes))
-            .collect();
-        let next_cursor = if remaining.next().is_some() {
-            objects.last().map(|object| object.key.clone())
-        } else {
-            None
-        };
-        Ok(ObjectPage {
-            objects,
-            next_cursor,
-        })
-    }
-    fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> Result<()> {
-        Err(Error::NotFound)
-    }
-}
 
 struct StaticBuckets;
 impl Directory for StaticBuckets {

@@ -13,6 +13,7 @@ getrandom.workspace = true
 blake3.workspace = true
 
 [dev-dependencies]
+contracts = { path = "../contracts", features = ["test-support"] }
 tempfile.workspace = true
 metadata = { path = "../metadata" }
 volume = { path = "../volume", features = ["test-fast-sync"] }

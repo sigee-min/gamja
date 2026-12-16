@@ -135,13 +135,20 @@ async fn dry_run_and_event_never_reach_the_runtime() {
     assert!(event_resp.body.is_empty());
     assert_eq!(header(&event_resp, "x-amzn-requestid"), Some("req-1"));
     assert_eq!(header(&event_resp, "x-amz-log-result"), None);
-    let enqueued = h.async_queue.enqueued.lock().pop().unwrap();
+    use function::ports::AsyncInvocationQueue;
+    let deliveries = h.async_queue.poll(1, 0, 30).await.unwrap();
+    assert_eq!(deliveries.len(), 1);
+    let enqueued = &deliveries[0].envelope;
     assert_eq!(enqueued.request_id, "req-1");
     assert_eq!(enqueued.namespace, NS);
     assert_eq!(enqueued.function_name, "fn");
     assert_eq!(enqueued.qualifier, None);
     assert_eq!(enqueued.payload, "{}");
     assert_eq!(enqueued.attempt, 0);
+    h.async_queue
+        .ack(&deliveries[0].receipt_handle)
+        .await
+        .unwrap();
 
     h.expect_error(
         typed(&format!("{INVOKE}?Qualifier=9"), "Event"),
@@ -407,7 +414,15 @@ async fn failure_routing_ssot_handles_on_failure_fallback_truncation_and_dlq_los
         )
         .await;
     assert_eq!(delivered, FailureRouteOutcome::DeliveredToOnFailure);
-    assert!(h.async_queue.dead_letters.lock().is_empty());
+    use function::dlq::DeadLetterQueue;
+    assert!(
+        h.async_queue
+            .list_dead_letters(NS, None, None, 10)
+            .await
+            .unwrap()
+            .dead_letters
+            .is_empty()
+    );
 
     // 2. When OnFailure fails (e.g. deleted queue), default DLQ receives the envelope with a
     //    UTF-8-safe 4 KiB truncated error message.
@@ -430,9 +445,14 @@ async fn failure_routing_ssot_handles_on_failure_fallback_truncation_and_dlq_los
         )
         .await;
     assert_eq!(routed, FailureRouteOutcome::DeliveredToDefaultDlq);
-    let dlq = h.async_queue.dead_letters.lock().clone();
+    let dlq = h
+        .async_queue
+        .list_dead_letters(NS, None, None, 10)
+        .await
+        .unwrap()
+        .dead_letters;
     assert_eq!(dlq.len(), 1);
-    let failure = dlq[0].1.failure.as_ref().expect("failure metadata");
+    let failure = dlq[0].failure.as_ref().expect("failure metadata");
     assert_eq!(failure.attempts, 3);
     assert_eq!(failure.last_error_type, "Unhandled");
     assert!(failure.last_error_message.len() <= MAX_FAILURE_ERROR_MESSAGE_BYTES);
@@ -482,7 +502,7 @@ async fn saturated_invocation_writer_never_blocks_and_increments_dropped_counter
     let metadata = FaultingMetadata::default();
     let bundles = ObservedBundles::default();
     let runtime = FakeRuntime::default();
-    let async_queue = Arc::new(RecordingAsyncQueue::default());
+    let async_queue = Arc::new(FaultingAsyncQueue::default());
     let metrics = Arc::new(FunctionMetrics::new());
     // Capacity 4 with a detached (undrained) writer so it saturates deterministically.
     let writer = BoundedInvocationWriter::detached_for_test(4, 3600, Arc::clone(&metrics));
@@ -545,7 +565,7 @@ async fn invoke_publishes_lifecycle_events_without_runtime_controlled_metadata()
     let metadata = FaultingMetadata::default();
     let bundles = ObservedBundles::default();
     let runtime = FakeRuntime::default();
-    let async_queue = Arc::new(RecordingAsyncQueue::default());
+    let async_queue = Arc::new(FaultingAsyncQueue::default());
     let service = Arc::new(
         FunctionService::new(
             REGION,

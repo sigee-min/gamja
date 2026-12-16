@@ -5,178 +5,19 @@ use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use contracts::branch::BRANCH_ENVELOPE_PREFIX;
 use contracts::headers::{AS_OF, BRANCH, amz};
 use contracts::{
-    ObjectPublication, ObjectService, branch::BranchSelector, table::PlatformTableClient,
-    test_support::MemTable,
+    ObjectService,
+    branch::BranchSelector,
+    table::PlatformTableClient,
+    test_support::{MemObjects, MemTable},
 };
-use model::{
-    ChunkId, DatasetId, Error, FileReference, ObjectCondition, ObjectInfo, ObjectPage,
-    PublicationRequest, Result,
-};
+use model::{DatasetId, Error, ObjectCondition, Result};
 use s3::{HttpMiddleware, RequestMeta, with_request_scope_sync};
-use std::{
-    collections::BTreeMap,
-    io::{Read, Write},
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::watch,
 };
-
-type ObjectMap = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
-type PubMap = BTreeMap<(u64, [u8; 32]), (ChunkId, ObjectInfo)>;
-
-#[derive(Default)]
-struct TestObjects {
-    objects: Mutex<ObjectMap>,
-    pubs: Mutex<PubMap>,
-}
-
-impl ObjectService for TestObjects {
-    fn publication(&self) -> Option<&dyn ObjectPublication> {
-        Some(self)
-    }
-
-    fn head_object(&self, ds: DatasetId, k: &str) -> Result<ObjectInfo> {
-        self.objects
-            .lock()
-            .unwrap()
-            .get(&(ds.0, k.into()))
-            .map(|(i, _)| i.clone())
-            .ok_or(Error::NotFound)
-    }
-
-    fn put_object(
-        &self,
-        ds: DatasetId,
-        k: &str,
-        r: &mut dyn Read,
-        _: ObjectCondition,
-        meta: &[u8],
-    ) -> Result<model::PutOutcome> {
-        let mut buf = Vec::new();
-        r.read_to_end(&mut buf)?;
-        self.put_object_bytes(ds, k, &buf, ObjectCondition::Any, meta)
-    }
-
-    fn put_object_bytes(
-        &self,
-        ds: DatasetId,
-        k: &str,
-        buf: &[u8],
-        _: ObjectCondition,
-        meta: &[u8],
-    ) -> Result<model::PutOutcome> {
-        let mut m = self.objects.lock().unwrap();
-        let n = m.len() as u64 + 1;
-        let f = FileReference {
-            export_id: [1; 16],
-            inode: n,
-            generation: n,
-            change: n,
-        };
-        let info = ObjectInfo::from_file(
-            ds,
-            k.into(),
-            f,
-            buf.len() as u64,
-            Some(ChunkId::from_bytes(buf)),
-            meta.to_vec(),
-            Some(1_700_000_000),
-        )?;
-        m.insert((ds.0, k.into()), (info.clone(), buf.to_vec()));
-        Ok(model::PutOutcome::Committed {
-            stored_bytes: info.size,
-            info,
-        })
-    }
-
-    fn get_range(&self, o: &ObjectInfo, off: u64, len: u64, out: &mut dyn Write) -> Result<()> {
-        let m = self.objects.lock().unwrap();
-        let (_, b) = m
-            .get(&(o.dataset_id.0, o.key.clone()))
-            .ok_or(Error::NotFound)?;
-        let s = off as usize;
-        out.write_all(&b[s..s.saturating_add(len as usize).min(b.len())])?;
-        Ok(())
-    }
-
-    fn delete_object(&self, ds: DatasetId, k: &str, _: ObjectCondition) -> Result<()> {
-        self.objects
-            .lock()
-            .unwrap()
-            .remove(&(ds.0, k.into()))
-            .map(|_| ())
-            .ok_or(Error::NotFound)
-    }
-
-    fn list_objects(
-        &self,
-        ds: DatasetId,
-        pfx: &str,
-        after: Option<&str>,
-        lim: usize,
-    ) -> Result<ObjectPage> {
-        let m = self.objects.lock().unwrap();
-        let objects = m
-            .iter()
-            .filter(|((d, k), _)| {
-                *d == ds.0 && k.starts_with(pfx) && after.is_none_or(|a| k.as_str() > a)
-            })
-            .take(lim)
-            .map(|(_, (i, _))| i.clone())
-            .collect();
-        Ok(ObjectPage {
-            objects,
-            next_cursor: None,
-        })
-    }
-
-    fn rename_object(&self, ds: DatasetId, src: &str, dst: &str) -> Result<()> {
-        let mut m = self.objects.lock().unwrap();
-        let (mut info, bytes) = m.remove(&(ds.0, src.into())).ok_or(Error::NotFound)?;
-        info.key = dst.into();
-        m.insert((ds.0, dst.into()), (info, bytes));
-        Ok(())
-    }
-}
-
-impl ObjectPublication for TestObjects {
-    fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
-        let map = self.pubs.lock().unwrap();
-        let Some((sig, info)) = map.get(&(request.dataset_id.0, request.request_id.0)) else {
-            return Ok(None);
-        };
-        if *sig != request.signature {
-            return Err(Error::Conflict("publication signature mismatch".into()));
-        }
-        Ok(Some(info.clone()))
-    }
-
-    fn put_object_once(
-        &self,
-        request: &PublicationRequest,
-        input: &mut dyn Read,
-    ) -> Result<model::PutOutcome> {
-        if let Some(existing) = self.lookup_publication(request)? {
-            return Ok(model::PutOutcome::Replayed { info: existing });
-        }
-        let info = self.put_object(
-            request.dataset_id,
-            &request.key,
-            input,
-            request.condition,
-            &request.application_metadata,
-        )?;
-        self.pubs.lock().unwrap().insert(
-            (request.dataset_id.0, request.request_id.0),
-            (request.signature, info.info().clone()),
-        );
-        Ok(info)
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 fn signed_raw_request(
@@ -343,7 +184,7 @@ fn middleware_header_parsing_and_validation() {
 
 #[test]
 fn branching_object_service_isolates_envelopes_and_blocks_as_of_writes() {
-    let raw = Arc::new(TestObjects::default());
+    let raw = Arc::new(MemObjects::new());
     let svc = Arc::new(BranchingObjectService::new(raw.clone()));
     let ds = DatasetId(1);
 
@@ -495,12 +336,12 @@ impl contracts::containers::Directory for DemoBucketDir {
 
 #[tokio::test]
 async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac() {
-    let raw = Arc::new(TestObjects::default());
+    let raw = Arc::new(MemObjects::new());
     let objects: Arc<dyn ObjectService> = Arc::new(BranchingObjectService::new(raw.clone()));
     let mut cfg = s3::Config::new(
         s3::PersistentState {
             tables: PlatformTableClient::from_unified(Arc::new(MemTable::new())),
-            parts: Arc::new(TestObjects::default()),
+            parts: Arc::new(MemObjects::new()),
         },
         Arc::new(DemoBucketDir),
     );
@@ -559,17 +400,14 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
     assert!(h2.to_ascii_lowercase().contains("x-gamja-branch: exp"));
 
     let env_key = format!("{BRANCH_ENVELOPE_PREFIX}exp\x1e\x1emain.txt");
-    {
-        let map = raw.objects.lock().unwrap();
-        assert_eq!(
-            map.get(&(1, "main.txt".into())).map(|(_, d)| d.as_slice()),
-            Some(b"main-v1".as_slice())
-        );
-        assert_eq!(
-            map.get(&(1, env_key)).map(|(_, d)| d.as_slice()),
-            Some(b"exp-pipe-payload".as_slice())
-        );
-    }
+    assert_eq!(
+        raw.get_bytes(DatasetId(1), "main.txt").as_deref(),
+        Some(b"main-v1".as_slice())
+    );
+    assert_eq!(
+        raw.get_bytes(DatasetId(1), &env_key).as_deref(),
+        Some(b"exp-pipe-payload".as_slice())
+    );
 
     // 2. Streaming Range GET (206 Partial Content) on branch via s3::Gateway directly.
     let range_req = signed_raw_request(
@@ -651,12 +489,7 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
     let (del_h, _) = read_http_response(&mut conn, &mut carry).await;
     assert!(del_h.starts_with("HTTP/1.1 204 No Content"), "{del_h}");
     assert!(del_h.to_ascii_lowercase().contains("x-gamja-branch: exp"));
-    assert!(
-        raw.objects
-            .lock()
-            .unwrap()
-            .contains_key(&(1, "main.txt".into()))
-    );
+    assert!(raw.get_bytes(DatasetId(1), "main.txt").is_some());
 
     let _ = stop.send(true);
     srv.await.unwrap().unwrap();
@@ -665,9 +498,9 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
 
 fn build_gateway_for_branch_mpu(
     _dir: &std::path::Path,
-    raw: Arc<TestObjects>,
+    raw: Arc<MemObjects>,
     tables: PlatformTableClient,
-    parts: Arc<TestObjects>,
+    parts: Arc<MemObjects>,
 ) -> s3::Gateway {
     let objects: Arc<dyn ObjectService> = Arc::new(BranchingObjectService::new(raw));
     let mut cfg = s3::Config::new(
@@ -690,9 +523,9 @@ fn xml_tag<'a>(xml: &'a str, tag: &str) -> &'a str {
 async fn multipart_upload_persists_initiating_branch_across_stateless_replicas() {
     let dir1 = tempfile::tempdir().unwrap();
     let dir2 = tempfile::tempdir().unwrap();
-    let raw = Arc::new(TestObjects::default());
+    let raw = Arc::new(MemObjects::new());
     let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
-    let parts = Arc::new(TestObjects::default());
+    let parts = Arc::new(MemObjects::new());
 
     // Replica 1 initiates multipart upload on branch `exp`.
     let gw1 = build_gateway_for_branch_mpu(dir1.path(), raw.clone(), tables.clone(), parts.clone());
@@ -816,17 +649,14 @@ async fn multipart_upload_persists_initiating_branch_across_stateless_replicas()
     assert!(ch.starts_with("HTTP/1.1 200 OK"), "{ch}");
 
     let exp_env = format!("{BRANCH_ENVELOPE_PREFIX}exp\x1e\x1empu.bin");
-    {
-        let map = raw.objects.lock().unwrap();
-        assert!(
-            !map.contains_key(&(1, "mpu.bin".into())),
-            "main branch must remain untouched"
-        );
-        assert_eq!(
-            map.get(&(1, exp_env)).map(|(_, d)| d.as_slice()),
-            Some(b"branch-part-payload".as_slice())
-        );
-    }
+    assert!(
+        raw.get_bytes(DatasetId(1), "mpu.bin").is_none(),
+        "main branch must remain untouched"
+    );
+    assert_eq!(
+        raw.get_bytes(DatasetId(1), &exp_env).as_deref(),
+        Some(b"branch-part-payload".as_slice())
+    );
 
     let _ = stop2.send(true);
     s2.await.unwrap().unwrap();

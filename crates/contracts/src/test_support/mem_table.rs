@@ -702,6 +702,10 @@ impl TablePort for MemTable {
         self.get_item(req)
     }
 
+    fn query_settled(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.query(req)
+    }
+
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
         req.validate()?;
         let st = self.state.lock();

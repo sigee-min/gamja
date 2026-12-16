@@ -8,7 +8,7 @@ use bytes::Bytes;
 use contracts::{
     ObjectService,
     table::PlatformTableClient,
-    test_support::{MemObjects, MemTable},
+    test_support::{MemObjects, MemSlab, MemTable},
 };
 use function::{
     FunctionError, FunctionResult, FunctionService,
@@ -29,7 +29,7 @@ use function::{
         EventInvokeConfigRecord, FunctionPolicyRecord, FunctionRecord, FunctionVersionRecord,
         InvocationRecord, VersionPublish, VersionRef,
     },
-    store::{ObjectCodeBundleStore, PlatformFunctionMetadataStore},
+    store::{ObjectCodeBundleStore, PlatformFunctionMetadataStore, SqsAsyncInvocationQueue},
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use model::DatasetId;
@@ -569,16 +569,54 @@ impl FunctionRuntime for FakeRuntime {
     }
 }
 
-/// Deterministic recording queue port for non-SQS unit/contract assertions.
+struct RealSqsQueue {
+    _dir: tempfile::TempDir,
+    _sqs: Arc<sqs::SqsEngine>,
+    queue: SqsAsyncInvocationQueue,
+}
+
+/// Thin fault wrapper over the real [`SqsAsyncInvocationQueue`] backed by [`sqs::SqsEngine`]
+/// and [`MemTable`], initialized lazily per harness with isolated storage and deterministic drop.
 #[derive(Clone, Default)]
-pub struct RecordingAsyncQueue {
-    pub enqueued: Arc<Mutex<Vec<AsyncInvocationEnvelope>>>,
-    pub dead_letters: Arc<Mutex<Vec<(String, AsyncInvocationEnvelope)>>>,
+pub struct FaultingAsyncQueue {
+    inner: Arc<tokio::sync::OnceCell<RealSqsQueue>>,
     pub fail_dlq_write: Arc<AtomicBool>,
 }
 
+impl FaultingAsyncQueue {
+    async fn queue(&self) -> FunctionResult<&SqsAsyncInvocationQueue> {
+        let cell = self
+            .inner
+            .get_or_try_init(|| async {
+                let dir = tempfile::tempdir().expect("create aws_contract sqs tempdir");
+                let group =
+                    volume::device::Group::create_image(dir.path().join("sqs.img"), 16 << 20)
+                        .expect("create aws_contract sqs image");
+                let store = Arc::new(
+                    volume::Store::new(group, volume::Limits::default()).expect("open sqs store"),
+                );
+                let tables = Arc::new(MemTable::new());
+                let sqs = sqs::SqsEngine::open(
+                    store,
+                    Arc::new(MemSlab::default()),
+                    tables.clone(),
+                    tables,
+                    sqs::SqsConfig::default(),
+                );
+                let queue = SqsAsyncInvocationQueue::ensure(sqs.clone(), REGION).await?;
+                Ok::<_, FunctionError>(RealSqsQueue {
+                    _dir: dir,
+                    _sqs: sqs,
+                    queue,
+                })
+            })
+            .await?;
+        Ok(&cell.queue)
+    }
+}
+
 #[async_trait]
-impl function::dlq::DeadLetterQueue for RecordingAsyncQueue {
+impl function::dlq::DeadLetterQueue for FaultingAsyncQueue {
     async fn enqueue_dead_letter(
         &self,
         namespace: &str,
@@ -587,57 +625,74 @@ impl function::dlq::DeadLetterQueue for RecordingAsyncQueue {
         if self.fail_dlq_write.load(Ordering::SeqCst) {
             return Err(FunctionError::Service("injected DLQ write failure".into()));
         }
-        self.dead_letters
-            .lock()
-            .push((namespace.to_owned(), envelope));
-        Ok(())
+        self.queue()
+            .await?
+            .enqueue_dead_letter(namespace, envelope)
+            .await
     }
 
     async fn list_dead_letters(
         &self,
-        _: &str,
-        _: Option<&str>,
-        _: Option<&str>,
-        _: usize,
+        namespace: &str,
+        function: Option<&str>,
+        page: Option<&str>,
+        page_size: usize,
     ) -> FunctionResult<function::dlq::ListDeadLettersResponse> {
-        Ok(function::dlq::ListDeadLettersResponse {
-            dead_letters: Vec::new(),
-            next_page: None,
-        })
+        self.queue()
+            .await?
+            .list_dead_letters(namespace, function, page, page_size)
+            .await
     }
 
     async fn redrive_dead_letters(
         &self,
-        _: &str,
-        _: Option<&str>,
-        _: Option<usize>,
-        _: Option<&str>,
+        namespace: &str,
+        function: Option<&str>,
+        max_messages: Option<usize>,
+        page: Option<&str>,
     ) -> FunctionResult<function::dlq::RedriveDeadLettersResponse> {
-        Ok(function::dlq::RedriveDeadLettersResponse {
-            task_handle: None,
-            redriven_count: Some(0),
-            next_page: None,
-        })
+        self.queue()
+            .await?
+            .redrive_dead_letters(namespace, function, max_messages, page)
+            .await
     }
 }
 
 #[async_trait]
-impl AsyncInvocationQueue for RecordingAsyncQueue {
+impl AsyncInvocationQueue for FaultingAsyncQueue {
     async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()> {
-        self.enqueued.lock().push(envelope);
-        Ok(())
+        self.queue().await?.enqueue(envelope).await
     }
 
-    async fn poll(&self, _: usize, _: u32, _: u32) -> FunctionResult<Vec<AsyncInvocationDelivery>> {
-        Ok(Vec::new())
+    async fn enqueue_by_id(
+        &self,
+        envelope: AsyncInvocationEnvelope,
+        dedup_id: &str,
+    ) -> FunctionResult<()> {
+        self.queue().await?.enqueue_by_id(envelope, dedup_id).await
     }
 
-    async fn ack(&self, _: &str) -> FunctionResult<()> {
-        Ok(())
+    async fn poll(
+        &self,
+        max_messages: usize,
+        wait_time_secs: u32,
+        visibility_timeout_secs: u32,
+    ) -> FunctionResult<Vec<AsyncInvocationDelivery>> {
+        self.queue()
+            .await?
+            .poll(max_messages, wait_time_secs, visibility_timeout_secs)
+            .await
     }
 
-    async fn nack_with_delay(&self, _: &str, _: u32) -> FunctionResult<()> {
-        Ok(())
+    async fn ack(&self, receipt_handle: &str) -> FunctionResult<()> {
+        self.queue().await?.ack(receipt_handle).await
+    }
+
+    async fn nack_with_delay(&self, receipt_handle: &str, delay_secs: u32) -> FunctionResult<()> {
+        self.queue()
+            .await?
+            .nack_with_delay(receipt_handle, delay_secs)
+            .await
     }
 }
 
@@ -645,7 +700,7 @@ pub struct Harness {
     pub metadata: FaultingMetadata,
     pub bundles: ObservedBundles,
     pub runtime: FakeRuntime,
-    pub async_queue: Arc<RecordingAsyncQueue>,
+    pub async_queue: Arc<FaultingAsyncQueue>,
     pub service: Arc<FunctionService<FaultingMetadata, ObservedBundles, FakeRuntime>>,
 }
 
@@ -661,7 +716,7 @@ impl Harness {
             slots: Some(Arc::new(tokio::sync::Semaphore::new(policy.max_isolates))),
             ..FakeRuntime::default()
         };
-        let async_queue = Arc::new(RecordingAsyncQueue::default());
+        let async_queue = Arc::new(FaultingAsyncQueue::default());
         let service = FunctionService::new(
             REGION,
             policy,

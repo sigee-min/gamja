@@ -129,15 +129,21 @@ contracts::forward_files! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::projection::state::tests::StubProjectionPort;
     use contracts::{
         files::{
             FilesHandlePort, FilesNamespaceReadPort, FilesReadIoPort, FilesWriteIoPort,
             WriteGroupError, WriteOp, WriteSlice,
         },
         security_shield::{QuarantineTarget, QuarantinedPrincipal},
-        unified_view::{ProjectedFilesAdapter, ProjectionId},
+        test_support::MemProjection,
+        unified_view::ProjectedFilesAdapter,
     };
+
+    fn seeded_adapter(owner: &str) -> ProjectedFilesAdapter {
+        let port = Arc::new(MemProjection::new());
+        let id = port.seed_cow("cow", owner, Some(b"hello")).unwrap();
+        ProjectedFilesAdapter::new(port, id, owner, vec![]).with_cursor_paging(true)
+    }
 
     fn quarantine_record(principal: &str) -> QuarantinedPrincipal {
         QuarantinedPrincipal {
@@ -154,13 +160,7 @@ mod tests {
 
     #[test]
     fn quarantine_decorator_blocks_writes_and_optional_reads() {
-        let adapter = ProjectedFilesAdapter::new(
-            Arc::new(StubProjectionPort::with_doc("mallory")),
-            ProjectionId::parse("cow").unwrap(),
-            "mallory",
-            vec![],
-        )
-        .with_cursor_paging(true);
+        let adapter = seeded_adapter("mallory");
         let q = Arc::new(QuarantineSet::new());
         let tracker = Arc::new(SecuritySyncTracker::default());
         let d = QuarantineFilesDecorator::new(adapter, "mallory".into(), q.clone(), tracker);
@@ -175,7 +175,7 @@ mod tests {
         let version = Some((attrs.generation, attrs.change));
         let mut output = Vec::new();
         assert_eq!(d.read_stream(2, version, 0, 5, &mut output), Ok(5));
-        assert_eq!(output, b"hello");
+        assert_eq!(output, b"okllo");
         assert_eq!(
             d.write_checked(2, attrs.generation, attrs.change, 0, b"ok"),
             Ok(2)
@@ -226,7 +226,7 @@ mod tests {
             d.read_stream(2, version, 0, 5, &mut output),
             Err(FilesError::Permission)
         );
-        assert_eq!(output, b"hello");
+        assert_eq!(output, b"okllo");
         assert_eq!(d.getattr(2), Err(FilesError::Permission));
         assert_eq!(d.readdir(1, 0, 8), Err(FilesError::Permission));
         assert_eq!(d.readdir_plus(1, 0, 8), Err(FilesError::Permission));
@@ -239,13 +239,7 @@ mod tests {
 
     #[test]
     fn multi_principal_decorator_blocks_any_matching_share_principal() {
-        let adapter = ProjectedFilesAdapter::new(
-            Arc::new(StubProjectionPort::with_doc("alice")),
-            ProjectionId::parse("cow").unwrap(),
-            "alice",
-            vec![],
-        )
-        .with_cursor_paging(true);
+        let adapter = seeded_adapter("alice");
         let q = Arc::new(QuarantineSet::new());
         let principals = share_principals(
             Some("user:ops"),
@@ -275,13 +269,7 @@ mod tests {
 
     #[test]
     fn unsynced_tracker_fails_closed_for_reads_and_writes_until_first_sync() {
-        let adapter = ProjectedFilesAdapter::new(
-            Arc::new(StubProjectionPort::with_doc("alice")),
-            ProjectionId::parse("cow").unwrap(),
-            "alice",
-            vec![],
-        )
-        .with_cursor_paging(true);
+        let adapter = seeded_adapter("alice");
         let q = Arc::new(QuarantineSet::new());
         let tracker = Arc::new(SecuritySyncTracker::unsynced(120_000));
         let d = QuarantineFilesDecorator::new(adapter, "alice".into(), q.clone(), tracker.clone());

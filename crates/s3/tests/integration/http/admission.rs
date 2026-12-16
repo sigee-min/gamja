@@ -71,7 +71,7 @@ contracts::delegate_table_metadata!(PausedCleanup, inner);
 async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation() {
     // 1. Queued body waits without staging until active client drops (0 temp files).
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(ObservedObjects::default());
     let (reserved, reserve) = reserve_tracker();
     let srv = Running::start_cfg(store.clone(), dir.path(), |c| {
         (c.limits.request_timeout, c.limits.max_active_requests) = (Duration::from_secs(2), 1);
@@ -100,7 +100,7 @@ async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation
 
     // 2. Admission timeout releases permit; started PUT finishes once after HTTP timeout.
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(ObservedObjects::default());
     let (reserved, reserve) = reserve_tracker();
     let srv = Running::start_cfg(store.clone(), dir.path(), |c| {
         (c.limits.request_timeout, c.limits.max_active_requests) = (Duration::from_millis(100), 1);
@@ -132,12 +132,12 @@ async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation
     gate.changed.notify_all();
     srv.gateway.quiesce(Duration::from_secs(1)).await.unwrap();
     assert!(store.head_object(DatasetId(1), "late").is_ok());
-    assert!(gate.calls.load(Ordering::Relaxed) == 1 && store.history.lock().unwrap().len() == 2);
+    assert!(gate.calls.load(Ordering::Relaxed) == 1 && store.puts.load(Ordering::Relaxed) == 2);
     srv.stop().await;
 
     // 3. Paused background multipart cleanup never stalls foreground requests.
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemObjects::new());
     let (started, ready) = tokio::sync::oneshot::channel();
     let (release, blocked) = std::sync::mpsc::channel();
     let st = PersistentState {
@@ -161,7 +161,7 @@ async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation
 
     // 4. Pressure rotation closes after first PUT without aborting body and serves second client.
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(ObservedObjects::default());
     let (reserved, reserve) = reserve_tracker();
     let srv = Running::start_cfg(store.clone(), dir.path(), |c| {
         c.limits.request_timeout = Duration::from_secs(3);
@@ -190,9 +190,9 @@ async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation
         .unwrap();
     let h1 = String::from_utf8_lossy(&r1).to_ascii_lowercase();
     assert!(r1.starts_with(b"HTTP/1.1 200") && h1.contains("connection: close"));
-    assert!(r2.starts_with(b"HTTP/1.1 200") && store.history.lock().unwrap().len() == 2);
+    assert!(r2.starts_with(b"HTTP/1.1 200") && store.puts.load(Ordering::Relaxed) == 2);
     assert_eq!(
-        store.objects.lock().unwrap()[&(1, "active-first".into())].1,
+        store.inner.get_bytes(DatasetId(1), "active-first").unwrap(),
         b"abcdef"
     );
     srv.stop().await;

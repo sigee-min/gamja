@@ -111,7 +111,7 @@ async fn recreation_before_epoch_sync_fences_hits_fills_and_delayed_writes() -> 
     let a = gateway_auth(&tables);
     let b = gateway_auth(&tables);
     let dir = Arc::new(Catalog::default());
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemObjects::new());
     // Only B consumes the resource grant. Each gateway owns its own epoch tracker.
     let mut cfg = Config::new(memory_persistent_state(), dir.clone());
     let gate = Arc::new(Gate::default());
@@ -325,7 +325,7 @@ async fn policy_reader(
         auth.clone(),
         tables.clone(),
     ));
-    Running::serve_config(Arc::new(MemoryStore::default()), cfg).await
+    Running::serve_config(Arc::new(MemObjects::new()), cfg).await
 }
 
 fn parent(dir: &Catalog, store: &AuthzStore) -> Result<Container> {
@@ -344,7 +344,7 @@ fn parent(dir: &Catalog, store: &AuthzStore) -> Result<Container> {
 #[tokio::test]
 async fn signed_head_omits_unverified_generation() -> Result<()> {
     let dir = Arc::new(Catalog::default());
-    let server = Running::start_cfg(Arc::new(MemoryStore::default()), Path::new("."), |cfg| {
+    let server = Running::start_cfg(Arc::new(MemObjects::new()), Path::new("."), |cfg| {
         cfg.security.bucket_directory = dir.clone();
         cfg.security.credential_provider = Some(Arc::new(Writer));
     })

@@ -8,17 +8,16 @@ use contracts::{
         PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, TablePort,
         platform_specs::shield_quarantine_spec,
     },
-    test_support::{MemFiles, MemTable},
+    test_support::{MemFiles, MemProjection, MemTable},
     unified_view::{
-        CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedChunkSpan,
-        ProjectedDirPage, ProjectedInode, ProjectedInodeKind, ProjectionActor, ProjectionId,
-        ProjectionMode, ProjectionPort, ProjectionRbacScope, ProjectionRef, ProjectionSource,
+        CreateProjectionReq, MountProjectionSpec, ProjectedChunkSpan, ProjectionActor,
+        ProjectionId, ProjectionMode, ProjectionPort, ProjectionRbacScope, ProjectionSource,
     },
 };
 use gamja_gw_nfs::{
     NfsGatewayConfig, NfsGatewayNode, ProjectionMountContext, config::BootstrapSettings,
 };
-use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
+use model::{DatasetId, Error, Result};
 use nfs::{
     filesystem::routing::EXPORT_ROOT,
     wire::{EXIST, ROFS},
@@ -29,10 +28,9 @@ use nfs_v4::{
 };
 use onc_xdr::{Pack, Unpack};
 use std::{
-    collections::BTreeMap,
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use transport::{
@@ -113,263 +111,6 @@ impl Directory for MemCatalog {
         fn create(Create) -> Result<Container> = Err(Error::Unauthorized);
         fn delete(ContainerKind, &str, u64) -> Result<()> = Err(Error::Unauthorized);
         fn enter(DatasetId) -> Result<Box<dyn Send + Sync>> = Ok(Box::new(()));
-    }
-}
-
-type StoredProj = (ProjectionRef, BTreeMap<u64, ProjectedInode>);
-#[derive(Default)]
-struct ProjBacking {
-    chunks: BTreeMap<[u8; 32], Vec<u8>>,
-    projs: BTreeMap<ProjectionId, StoredProj>,
-    reads: Vec<(u64, u64, u64)>,
-}
-#[derive(Default)]
-struct MemProjectionPort(Mutex<ProjBacking>);
-impl MemProjectionPort {
-    fn put(&self, data: &[u8]) -> PreparedReceipt {
-        let mut g = self.0.lock().unwrap();
-        let h = *blake3::hash(data).as_bytes();
-        g.chunks.insert(h, data.to_vec());
-        PreparedReceipt {
-            dataset_id: DatasetId(1),
-            operation_id: OperationId(g.chunks.len() as u128),
-            content_hash: ChunkId(h),
-            logical_bytes: data.len() as u64,
-        }
-    }
-    fn reads(&self) -> Vec<(u64, u64, u64)> {
-        self.0.lock().unwrap().reads.clone()
-    }
-}
-impl ProjectionPort for MemProjectionPort {
-    fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef> {
-        let s = &req.spec;
-        let (dm, fm) = if s.mode.is_read_only() {
-            (0o555, 0o444)
-        } else {
-            (0o755, 0o644)
-        };
-        let mk = |inode, name: String, full_path, kind, size_bytes, mode, spans| ProjectedInode {
-            inode,
-            parent_inode: 1,
-            name,
-            full_path,
-            kind,
-            size_bytes,
-            mode,
-            mtime_secs: 1,
-            spans,
-        };
-        let mut inodes = BTreeMap::from([(
-            1,
-            mk(
-                1,
-                "/".into(),
-                "/".into(),
-                ProjectedInodeKind::Directory,
-                0,
-                dm,
-                vec![],
-            ),
-        )]);
-        for (idx, e) in s.entries.iter().enumerate() {
-            let id = idx as u64 + 2;
-            let fp = format!("/{}", e.logical_path);
-            inodes.insert(
-                id,
-                mk(
-                    id,
-                    e.logical_path.clone(),
-                    fp,
-                    ProjectedInodeKind::File,
-                    e.size_bytes,
-                    fm,
-                    e.chunks.clone(),
-                ),
-            );
-        }
-        let pref = ProjectionRef {
-            projection_id: s.projection_id.clone(),
-            export_path: s.export_path.clone(),
-            source: s.source.clone(),
-            mode: s.mode.clone(),
-            rbac: s.rbac.clone(),
-            file_count: s.entries.len() as u64,
-            dir_count: 1,
-            total_bytes: s.entries.iter().map(|e| e.size_bytes).sum(),
-            copied_bytes: 0,
-            created_at_ms: 1,
-        };
-        self.0
-            .lock()
-            .unwrap()
-            .projs
-            .insert(s.projection_id.clone(), (pref.clone(), inodes));
-        Ok(pref)
-    }
-    fn get_projection(&self, id: &ProjectionId) -> Result<ProjectionRef> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .projs
-            .get(id)
-            .ok_or(Error::NotFound)?
-            .0
-            .clone())
-    }
-    fn list_projections(&self) -> Result<Vec<ProjectionRef>> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .projs
-            .values()
-            .map(|x| x.0.clone())
-            .collect())
-    }
-    fn getattr(&self, id: &ProjectionId, i: u64, p: &str, r: &[String]) -> Result<ProjectedInode> {
-        let g = self.0.lock().unwrap();
-        let (pref, inodes) = g.projs.get(id).ok_or(Error::NotFound)?;
-        pref.rbac.authorize(p, r, false)?;
-        inodes.get(&i).cloned().ok_or(Error::NotFound)
-    }
-    fn lookup(
-        &self,
-        id: &ProjectionId,
-        _: u64,
-        n: &str,
-        p: &str,
-        r: &[String],
-    ) -> Result<ProjectedInode> {
-        let g = self.0.lock().unwrap();
-        let (pref, inodes) = g.projs.get(id).ok_or(Error::NotFound)?;
-        pref.rbac.authorize(p, r, false)?;
-        inodes
-            .values()
-            .find(|x| x.name == n)
-            .cloned()
-            .ok_or(Error::NotFound)
-    }
-    fn readdir(
-        &self,
-        id: &ProjectionId,
-        _: u64,
-        p: &str,
-        r: &[String],
-    ) -> Result<Vec<ProjectedInode>> {
-        let g = self.0.lock().unwrap();
-        let (pref, inodes) = g.projs.get(id).ok_or(Error::NotFound)?;
-        pref.rbac.authorize(p, r, false)?;
-        Ok(inodes.values().filter(|x| x.inode != 1).cloned().collect())
-    }
-    fn readdir_page(
-        &self,
-        id: &ProjectionId,
-        dir: u64,
-        after: Option<&str>,
-        limit: usize,
-        p: &str,
-        r: &[String],
-    ) -> Result<ProjectedDirPage> {
-        let g = self.0.lock().unwrap();
-        let (pref, inodes) = g.projs.get(id).ok_or(Error::NotFound)?;
-        pref.rbac.authorize(p, r, false)?;
-        let directory = inodes.get(&dir).cloned().ok_or(Error::NotFound)?;
-        let mut entries: Vec<_> = inodes
-            .values()
-            .filter(|n| {
-                n.inode != dir && n.parent_inode == dir && after.is_none_or(|a| n.name.as_str() > a)
-            })
-            .cloned()
-            .collect();
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        let eof = entries.len() <= limit;
-        entries.truncate(limit);
-        Ok(ProjectedDirPage {
-            directory,
-            entries,
-            eof,
-        })
-    }
-    fn read_range(
-        &self,
-        id: &ProjectionId,
-        i: u64,
-        off: u64,
-        len: u64,
-        a: ProjectionActor<'_>,
-        out: &mut dyn Write,
-    ) -> Result<u64> {
-        let mut g = self.0.lock().unwrap();
-        let (pref, inodes) = g.projs.get(id).ok_or(Error::NotFound)?;
-        pref.rbac.authorize(a.principal, a.roles, false)?;
-        let node = inodes.get(&i).ok_or(Error::NotFound)?.clone();
-        let want = len.min(node.size_bytes.saturating_sub(off));
-        let (end, mut cur) = (off + want, off);
-        for sp in &node.spans {
-            if sp.logical_offset + sp.length <= cur {
-                continue;
-            }
-            if sp.logical_offset >= end {
-                break;
-            }
-            let (s, e) = (
-                cur.max(sp.logical_offset),
-                end.min(sp.logical_offset + sp.length),
-            );
-            let (so, sl) = ((s - sp.logical_offset) as usize, (e - s) as usize);
-            g.reads.push((sp.logical_offset, so as u64, sl as u64));
-            let chunk = g.chunks.get(&sp.chunk_id).ok_or(Error::NotFound)?;
-            out.write_all(&chunk[so..so + sl])?;
-            cur = e;
-        }
-        Ok(want)
-    }
-    fn write_overlay(
-        &self,
-        id: &ProjectionId,
-        i: u64,
-        off: u64,
-        data: &[u8],
-        a: ProjectionActor<'_>,
-    ) -> Result<u64> {
-        let mut g = self.0.lock().unwrap();
-        let (pref, inodes) = g.projs.get(id).ok_or(Error::NotFound)?;
-        pref.rbac.authorize(a.principal, a.roles, true)?;
-        if pref.mode.is_read_only() {
-            return Err(Error::Unauthorized);
-        }
-        let node = inodes.get(&i).ok_or(Error::NotFound)?;
-        let mut buf = vec![0u8; node.size_bytes.max(off + data.len() as u64) as usize];
-        for s in &node.spans {
-            if let Some(c) = g.chunks.get(&s.chunk_id) {
-                buf[s.logical_offset as usize..s.logical_offset as usize + s.length as usize]
-                    .copy_from_slice(&c[..s.length as usize]);
-            }
-        }
-        buf[off as usize..off as usize + data.len()].copy_from_slice(data);
-        let h = *blake3::hash(&buf).as_bytes();
-        let rec = PreparedReceipt {
-            dataset_id: DatasetId(1),
-            operation_id: OperationId(g.chunks.len() as u128 + 2000),
-            content_hash: ChunkId(h),
-            logical_bytes: buf.len() as u64,
-        };
-        g.chunks.insert(h, buf);
-        let n = g.projs.get_mut(id).unwrap().1.get_mut(&i).unwrap();
-        (n.size_bytes, n.spans) = (
-            rec.logical_bytes,
-            vec![ProjectedChunkSpan::from_receipt(0, rec.logical_bytes, &rec)],
-        );
-        Ok(data.len() as u64)
-    }
-    stubs! {
-        fn delete_projection(&DeleteProjectionReq) -> Result<()> = Ok(());
-        fn create_overlay_file(&ProjectionId, u64, &str, u32, &str, &[String]) -> Result<ProjectedInode> = Err(Error::Unauthorized);
-        fn mkdir_overlay(&ProjectionId, u64, &str, u32, &str, &[String]) -> Result<ProjectedInode> = Err(Error::Unauthorized);
-        fn unlink_overlay(&ProjectionId, u64, &str, &str, &[String]) -> Result<()> = Ok(());
-        fn rename_overlay(&ProjectionId, u64, &str, u64, &str, ProjectionActor<'_>) -> Result<()> = Ok(());
     }
 }
 
@@ -625,10 +366,10 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
         &mtls.ca,
     )?;
 
-    let proj = Arc::new(MemProjectionPort::default());
+    let proj = Arc::new(MemProjection::new());
     let c0: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
     let c1: Vec<u8> = (0..4096).map(|i| ((i + 53) % 251) as u8).collect();
-    let (r0, r1) = (proj.put(&c0), proj.put(&c1));
+    let (r0, r1) = (proj.put_chunk(&c0), proj.put_chunk(&c1));
     let (ro_id, cow_id, sec_id) = (
         ProjectionId::parse("ro-weights")?,
         ProjectionId::parse("cow-weights")?,
@@ -897,8 +638,7 @@ fn check_projection_mountpoint_collision(catalog_collision: bool) -> Result<()> 
         &mtls.srv_key,
         &mtls.ca,
     )?;
-    let projection =
-        ProjectionMountContext::new(Arc::new(MemProjectionPort::default()), "alice", vec![]);
+    let projection = ProjectionMountContext::new(Arc::new(MemProjection::new()), "alice", vec![]);
     let gw = NfsGatewayNode::start_with_projections(
         gw_cfg(
             agent.address(),

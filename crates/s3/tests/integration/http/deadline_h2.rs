@@ -46,7 +46,7 @@ fn signed(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn h2_timeout_response_completes_beside_a_healthy_sibling_stream() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemObjects::new());
     let srv = Running::start_cfg(store, dir.path(), |c| {
         c.limits.request_timeout = Duration::from_millis(600);
     })

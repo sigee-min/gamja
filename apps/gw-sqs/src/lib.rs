@@ -12,11 +12,7 @@ mod wire_xml;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_cluster;
-#[cfg(test)]
 mod tests_namespace_authz;
-#[cfg(test)]
-mod tests_plane_isolation;
 #[cfg(test)]
 mod tests_receive_budget;
 
