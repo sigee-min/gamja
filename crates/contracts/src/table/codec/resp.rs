@@ -1,12 +1,14 @@
 //! Binary wire encoder and decoder for `TableRpcResponse`.
 
-use super::{FrameKind, Reader, TableRpcResponse, Writer, decode_framed};
+use super::{FrameKind, Reader, Writer, decode_framed};
 use crate::table::{
+    decision::DecisionReply,
     dto::{
         BatchGetResp, BatchGetTableItems, BatchWriteResp, CompactVectorsResp, MAX_BATCH_GET_ITEMS,
-        MAX_VECTOR_TOP_K, PrepareTransactResp, TableMetricsSnapshot, TransactWriteResp,
-        VectorQueryResp, VectorSearchHit,
+        MAX_VECTOR_TOP_K, PollCdcResp, PrepareTransactResp, TableMetricsSnapshot,
+        TransactWriteResp, VectorQueryResp, VectorSearchHit,
     },
+    dto_hybrid::{HybridQueryResp, MultiVectorQueryResp},
     expr::{
         DeleteItemResp, GetItemResp, MAX_QUERY_LIMIT, PutItemResp, QueryResp, ScanResp,
         UpdateItemResp,
@@ -17,90 +19,154 @@ use crate::table::{
 };
 use model::Error;
 use model::Result;
+use serde::{Deserialize, Serialize};
 
-/// Canonical wire discriminant tags for [`TableRpcResponse`], shared between encoder and decoder.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RespTag {
-    PutItem = 0,
-    GetItem = 1,
-    UpdateItem = 2,
-    DeleteItem = 3,
-    Query = 4,
-    Scan = 5,
-    BatchGet = 6,
-    BatchWrite = 7,
-    TransactWrite = 8,
-    PrepareTransact = 9,
-    Ack = 10,
-    VectorQuery = 11,
-    CompactVectors = 12,
-    DirectorySnapshot = 14,
-    PartitionRange = 15,
-    Metrics = 17,
-    HybridQuery = 18,
-    MultiVectorQuery = 19,
-    TableSchema = 23,
-    TableList = 24,
-    PollCdc = 25,
-    Decision = 26,
+// Declaration order is Serde order. The explicit V4 tags leave 13, 16 and 20–22 reserved.
+// Ack has no payload and extracts as ().
+macro_rules! table_responses {
+    ($w:ident, $r:ident; $( $tag:literal => $variant:ident $(($value:ident: $ty:ty) {
+        $write:expr, $read:expr
+    })?; )*) => {
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        pub enum TableRpcResponse {
+            $( $variant $(($ty))?, )*
+        }
+
+        impl Writer<'_> {
+            pub(crate) fn write_rpc_resp(&mut self, resp: &TableRpcResponse) -> Result<()> {
+                let $w = self;
+                match resp {
+                    $( TableRpcResponse::$variant $(($value))? => {
+                        $w.u8($tag);
+                        $( $write?; )?
+                        Ok(())
+                    } )*
+                }
+            }
+        }
+
+        impl Reader<'_> {
+            pub(crate) fn read_rpc_resp(&mut self) -> Result<TableRpcResponse> {
+                let $r = self;
+                match $r.u8()? {
+                    $( $tag => Ok(TableRpcResponse::$variant $(($read?))?), )*
+                    _ => Err(Error::corruption("unknown table RPC response tag")),
+                }
+            }
+        }
+
+        $(
+            impl TryFrom<TableRpcResponse> for table_responses!(@payload $($ty)?) {
+                type Error = Error;
+
+                fn try_from(response: TableRpcResponse) -> Result<Self> {
+                    match response {
+                        TableRpcResponse::$variant $(($value))? => Ok(($($value)?)),
+                        _ => Err(Error::corruption("unexpected table RPC response variant")),
+                    }
+                }
+            }
+        )*
+    };
+    (@payload $ty:ty) => { $ty };
+    (@payload) => { () };
 }
 
-impl RespTag {
-    const fn of(resp: &TableRpcResponse) -> Self {
-        match resp {
-            TableRpcResponse::PutItem(_) => Self::PutItem,
-            TableRpcResponse::GetItem(_) => Self::GetItem,
-            TableRpcResponse::UpdateItem(_) => Self::UpdateItem,
-            TableRpcResponse::DeleteItem(_) => Self::DeleteItem,
-            TableRpcResponse::Query(_) => Self::Query,
-            TableRpcResponse::Scan(_) => Self::Scan,
-            TableRpcResponse::BatchGet(_) => Self::BatchGet,
-            TableRpcResponse::BatchWrite(_) => Self::BatchWrite,
-            TableRpcResponse::TransactWrite(_) => Self::TransactWrite,
-            TableRpcResponse::Decision(_) => Self::Decision,
-            TableRpcResponse::PrepareTransact(_) => Self::PrepareTransact,
-            TableRpcResponse::Ack => Self::Ack,
-            TableRpcResponse::VectorQuery(_) => Self::VectorQuery,
-            TableRpcResponse::CompactVectors(_) => Self::CompactVectors,
-            TableRpcResponse::TableSchema(_) => Self::TableSchema,
-            TableRpcResponse::DirectorySnapshot(_) => Self::DirectorySnapshot,
-            TableRpcResponse::PartitionRange(_) => Self::PartitionRange,
-            TableRpcResponse::PollCdc(_) => Self::PollCdc,
-            TableRpcResponse::Metrics(_) => Self::Metrics,
-            TableRpcResponse::HybridQuery(_) => Self::HybridQuery,
-            TableRpcResponse::MultiVectorQuery(_) => Self::MultiVectorQuery,
-            TableRpcResponse::TableList(_) => Self::TableList,
-        }
-    }
-
-    fn decode(tag: u8) -> Result<Self> {
-        match tag {
-            0 => Ok(Self::PutItem),
-            1 => Ok(Self::GetItem),
-            2 => Ok(Self::UpdateItem),
-            3 => Ok(Self::DeleteItem),
-            4 => Ok(Self::Query),
-            5 => Ok(Self::Scan),
-            6 => Ok(Self::BatchGet),
-            7 => Ok(Self::BatchWrite),
-            8 => Ok(Self::TransactWrite),
-            9 => Ok(Self::PrepareTransact),
-            10 => Ok(Self::Ack),
-            11 => Ok(Self::VectorQuery),
-            12 => Ok(Self::CompactVectors),
-            14 => Ok(Self::DirectorySnapshot),
-            15 => Ok(Self::PartitionRange),
-            17 => Ok(Self::Metrics),
-            18 => Ok(Self::HybridQuery),
-            19 => Ok(Self::MultiVectorQuery),
-            23 => Ok(Self::TableSchema),
-            24 => Ok(Self::TableList),
-            25 => Ok(Self::PollCdc),
-            26 => Ok(Self::Decision),
-            _ => Err(Error::corruption("unknown table RPC response tag")),
-        }
-    }
+table_responses! {
+    w, r;
+    26 => Decision(value: DecisionReply) {
+        w.write_decision_reply(value),
+        r.read_decision_reply()
+    };
+    0 => PutItem(value: PutItemResp) {
+        w.write_opt_item_resp(value.attributes.as_ref()),
+        r.read_opt_item_resp().map(|attributes| PutItemResp { attributes })
+    };
+    1 => GetItem(value: GetItemResp) {
+        w.write_opt_item_resp(value.item.as_ref()),
+        r.read_opt_item_resp().map(|item| GetItemResp { item })
+    };
+    2 => UpdateItem(value: UpdateItemResp) {
+        w.write_opt_item_resp(value.attributes.as_ref()),
+        r.read_opt_item_resp().map(|attributes| UpdateItemResp { attributes })
+    };
+    3 => DeleteItem(value: DeleteItemResp) {
+        w.write_opt_item_resp(value.attributes.as_ref()),
+        r.read_opt_item_resp().map(|attributes| DeleteItemResp { attributes })
+    };
+    4 => Query(value: QueryResp) {
+        w.write_page_resp(&value.items, value.last_evaluated_key.as_ref(), value.scanned_count),
+        r.read_page_resp(Self::read_query_cursor).map(|page| QueryResp {
+            items: page.items,
+            last_evaluated_key: page.last_evaluated_key,
+            scanned_count: page.scanned_count,
+        })
+    };
+    5 => Scan(value: ScanResp) {
+        w.write_page_resp(&value.items, value.last_evaluated_key.as_ref(), value.scanned_count),
+        r.read_page_resp(Self::read_key).map(|page| ScanResp {
+            items: page.items,
+            last_evaluated_key: page.last_evaluated_key,
+            scanned_count: page.scanned_count,
+        })
+    };
+    6 => BatchGet(value: BatchGetResp) {
+        w.write_batch_get_resp(value),
+        r.read_batch_get_resp()
+    };
+    7 => BatchWrite(value: BatchWriteResp) {
+        w.write_batch_write_resp(value),
+        r.read_batch_write_resp()
+    };
+    8 => TransactWrite(value: TransactWriteResp) {
+        w.write_transact_write_resp(value),
+        r.read_transact_write_resp()
+    };
+    9 => PrepareTransact(value: PrepareTransactResp) {
+        w.write_prepare_transact_resp(value),
+        r.read_prepare_transact_resp()
+    };
+    10 => Ack;
+    11 => VectorQuery(value: VectorQueryResp) {
+        w.write_vector_query_resp(value),
+        r.read_vector_query_resp()
+    };
+    12 => CompactVectors(value: CompactVectorsResp) {
+        w.write_compact_vectors_resp(value),
+        r.read_compact_vectors_resp()
+    };
+    23 => TableSchema(value: Box<TableSchema>) {
+        w.write_validated_schema_resp(value),
+        r.read_validated_schema_resp().map(Box::new)
+    };
+    14 => DirectorySnapshot(value: PartitionDirectorySnapshot) {
+        w.write_validated_directory_resp(value),
+        r.read_validated_directory_resp()
+    };
+    15 => PartitionRange(value: PartitionRange) {
+        w.write_validated_partition_resp(value),
+        r.read_validated_partition_resp()
+    };
+    25 => PollCdc(value: PollCdcResp) {
+        w.write_poll_cdc_body(value),
+        r.read_poll_cdc_body()
+    };
+    17 => Metrics(value: TableMetricsSnapshot) {
+        w.write_metrics_resp(value),
+        r.read_metrics_resp()
+    };
+    18 => HybridQuery(value: HybridQueryResp) {
+        w.write_hybrid_query_resp(value),
+        r.read_hybrid_query_resp()
+    };
+    19 => MultiVectorQuery(value: MultiVectorQueryResp) {
+        w.write_multi_vector_query_resp(value),
+        r.read_multi_vector_query_resp()
+    };
+    24 => TableList(value: Vec<TableSchema>) {
+        w.vec(value, Self::write_validated_schema_resp),
+        r.vec(4096, Self::read_validated_schema_resp)
+    };
 }
 
 struct DecodedPage {
@@ -114,41 +180,6 @@ pub fn decode_rpc_response(bytes: &[u8]) -> Result<TableRpcResponse> {
 }
 
 impl Writer<'_> {
-    pub(crate) fn write_rpc_resp(&mut self, resp: &TableRpcResponse) -> Result<()> {
-        self.u8(RespTag::of(resp) as u8);
-        match resp {
-            TableRpcResponse::PutItem(r) => self.write_opt_item_resp(r.attributes.as_ref()),
-            TableRpcResponse::GetItem(r) => self.write_opt_item_resp(r.item.as_ref()),
-            TableRpcResponse::UpdateItem(r) => self.write_opt_item_resp(r.attributes.as_ref()),
-            TableRpcResponse::DeleteItem(r) => self.write_opt_item_resp(r.attributes.as_ref()),
-            TableRpcResponse::Query(r) => {
-                self.write_page_resp(&r.items, r.last_evaluated_key.as_ref(), r.scanned_count)
-            }
-            TableRpcResponse::Scan(r) => {
-                self.write_page_resp(&r.items, r.last_evaluated_key.as_ref(), r.scanned_count)
-            }
-            TableRpcResponse::BatchGet(r) => self.write_batch_get_resp(r),
-            TableRpcResponse::BatchWrite(r) => self.write_batch_write_resp(r),
-            TableRpcResponse::TransactWrite(r) => self.write_transact_write_resp(r),
-            TableRpcResponse::Decision(r) => self.write_decision_reply(r),
-            TableRpcResponse::PrepareTransact(r) => self.write_prepare_transact_resp(r),
-            TableRpcResponse::Ack => Ok(()),
-            TableRpcResponse::VectorQuery(r) => self.write_vector_query_resp(r),
-            TableRpcResponse::CompactVectors(r) => self.write_compact_vectors_resp(r),
-            TableRpcResponse::TableSchema(s) => self.write_validated_schema_resp(s),
-            TableRpcResponse::DirectorySnapshot(d) => self.write_validated_directory_resp(d),
-            TableRpcResponse::PartitionRange(p) => self.write_validated_partition_resp(p),
-            TableRpcResponse::PollCdc(r) => self.write_poll_cdc_body(r),
-            TableRpcResponse::Metrics(m) => self.write_metrics_resp(m),
-            TableRpcResponse::HybridQuery(r) => self.write_hybrid_query_resp(r),
-            TableRpcResponse::MultiVectorQuery(r) => self.write_multi_vector_query_resp(r),
-            TableRpcResponse::TableList(tables) => self.vec(tables, |w, s| {
-                s.validate()?;
-                w.write_schema(s)
-            }),
-        }
-    }
-
     // -- Item & Page responses -----------------------------------------------
 
     fn write_opt_item_resp(&mut self, item: Option<&Item>) -> Result<()> {
@@ -242,79 +273,6 @@ impl Writer<'_> {
 }
 
 impl<'a> Reader<'a> {
-    pub(crate) fn read_rpc_resp(&mut self) -> Result<TableRpcResponse> {
-        match RespTag::decode(self.u8()?)? {
-            RespTag::PutItem => Ok(TableRpcResponse::PutItem(PutItemResp {
-                attributes: self.read_opt_item_resp()?,
-            })),
-            RespTag::GetItem => Ok(TableRpcResponse::GetItem(GetItemResp {
-                item: self.read_opt_item_resp()?,
-            })),
-            RespTag::UpdateItem => Ok(TableRpcResponse::UpdateItem(UpdateItemResp {
-                attributes: self.read_opt_item_resp()?,
-            })),
-            RespTag::DeleteItem => Ok(TableRpcResponse::DeleteItem(DeleteItemResp {
-                attributes: self.read_opt_item_resp()?,
-            })),
-            RespTag::Query => {
-                let page = self.read_page_resp(Self::read_query_cursor)?;
-                Ok(TableRpcResponse::Query(QueryResp {
-                    items: page.items,
-                    last_evaluated_key: page.last_evaluated_key,
-                    scanned_count: page.scanned_count,
-                }))
-            }
-            RespTag::Scan => {
-                let page = self.read_page_resp(Self::read_key)?;
-                Ok(TableRpcResponse::Scan(ScanResp {
-                    items: page.items,
-                    last_evaluated_key: page.last_evaluated_key,
-                    scanned_count: page.scanned_count,
-                }))
-            }
-            RespTag::BatchGet => Ok(TableRpcResponse::BatchGet(self.read_batch_get_resp()?)),
-            RespTag::BatchWrite => Ok(TableRpcResponse::BatchWrite(self.read_batch_write_resp()?)),
-            RespTag::TransactWrite => Ok(TableRpcResponse::TransactWrite(
-                self.read_transact_write_resp()?,
-            )),
-            RespTag::PrepareTransact => Ok(TableRpcResponse::PrepareTransact(
-                self.read_prepare_transact_resp()?,
-            )),
-            RespTag::Decision => self.read_decision_reply().map(TableRpcResponse::Decision),
-            RespTag::Ack => Ok(TableRpcResponse::Ack),
-            RespTag::VectorQuery => Ok(TableRpcResponse::VectorQuery(
-                self.read_vector_query_resp()?,
-            )),
-            RespTag::CompactVectors => Ok(TableRpcResponse::CompactVectors(
-                self.read_compact_vectors_resp()?,
-            )),
-            RespTag::TableSchema => {
-                let schema = self.read_schema()?;
-                schema.validate()?;
-                Ok(TableRpcResponse::TableSchema(Box::new(schema)))
-            }
-            RespTag::DirectorySnapshot => Ok(TableRpcResponse::DirectorySnapshot(
-                self.read_validated_directory_resp()?,
-            )),
-            RespTag::PartitionRange => Ok(TableRpcResponse::PartitionRange(
-                self.read_validated_partition_resp()?,
-            )),
-            RespTag::PollCdc => Ok(TableRpcResponse::PollCdc(self.read_poll_cdc_body()?)),
-            RespTag::Metrics => Ok(TableRpcResponse::Metrics(self.read_metrics_resp()?)),
-            RespTag::HybridQuery => Ok(TableRpcResponse::HybridQuery(
-                self.read_hybrid_query_resp()?,
-            )),
-            RespTag::MultiVectorQuery => Ok(TableRpcResponse::MultiVectorQuery(
-                self.read_multi_vector_query_resp()?,
-            )),
-            RespTag::TableList => Ok(TableRpcResponse::TableList(self.vec(4096, |r| {
-                let s = r.read_schema()?;
-                s.validate()?;
-                Ok(s)
-            })?)),
-        }
-    }
-
     // -- Item & Page responses -----------------------------------------------
 
     fn read_opt_item_resp(&mut self) -> Result<Option<Item>> {
@@ -384,6 +342,12 @@ impl<'a> Reader<'a> {
     }
 
     // -- Schema & Topology responses -----------------------------------------
+
+    fn read_validated_schema_resp(&mut self) -> Result<TableSchema> {
+        let schema = self.read_schema()?;
+        schema.validate()?;
+        Ok(schema)
+    }
 
     fn read_validated_directory_resp(&mut self) -> Result<PartitionDirectorySnapshot> {
         let d = self.read_directory()?;
@@ -856,10 +820,24 @@ mod tests {
             assert_eq!(encode_rpc_response(&decoded).unwrap(), encoded);
         }
 
-        let valid_tags: BTreeSet<u8> = (0u8..=u8::MAX)
-            .filter(|&tag| RespTag::decode(tag).is_ok())
-            .collect();
-        assert_eq!(seen_tags, valid_tags);
+        for tag in (0..=u8::MAX).filter(|tag| !seen_tags.contains(tag)) {
+            assert!(matches!(decode_rpc_response(&frame(tag, &[])),
+                Err(Error::Corruption(message)) if message == "unknown table RPC response tag"));
+        }
+    }
+
+    #[test]
+    fn extraction_rejects_other_valid_replies() {
+        let put = TableRpcResponse::PutItem(PutItemResp { attributes: None });
+        assert!(matches!(
+            GetItemResp::try_from(put.clone()),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(<()>::try_from(put), Err(Error::Corruption(_))));
+        assert!(matches!(
+            PutItemResp::try_from(TableRpcResponse::Ack),
+            Err(Error::Corruption(_))
+        ));
     }
 
     #[test]
@@ -901,9 +879,6 @@ mod tests {
         assert_eq!(poll.high_watermark, 9);
         assert_eq!(poll.stream_generations[0].closure_seq, Some(4));
         assert_eq!(poll.stream_generations[1].activation_seq, 7);
-        for tag in [13, 16, 20, 21, 22] {
-            assert!(RespTag::decode(tag).is_err());
-        }
         for bytes in [
             frame(16, &[0; 12]),
             frame(25, &[0; 12]),
@@ -912,6 +887,23 @@ mod tests {
             assert!(decode_rpc_response(&bytes).is_err());
             assert!(crate::table::decode_platform_rpc_response(&bytes).is_err());
         }
+    }
+
+    #[test]
+    fn response_frame_limits_are_distinct() {
+        use crate::table::{
+            MAX_PLATFORM_WIRE_FRAME_BYTES, MAX_WIRE_FRAME_BYTES, decode_platform_rpc_response,
+        };
+
+        let mut padded_ack = frame(10, &[]);
+        padded_ack.resize(MAX_WIRE_FRAME_BYTES + 1, 0);
+        assert!(matches!(decode_rpc_response(&padded_ack),
+            Err(Error::Corruption(message)) if message == "invalid table wire frame size"));
+        assert!(matches!(decode_platform_rpc_response(&padded_ack),
+            Err(Error::Corruption(message)) if message == "trailing bytes in table wire frame"));
+        padded_ack.resize(MAX_PLATFORM_WIRE_FRAME_BYTES + 1, 0);
+        assert!(matches!(decode_platform_rpc_response(&padded_ack),
+            Err(Error::Corruption(message)) if message == "invalid table wire frame size"));
     }
 
     #[test]
