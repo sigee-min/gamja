@@ -397,15 +397,16 @@ fn partitioned_old_leader_with_fresh_lease_cannot_read_after_new_leader_write() 
     let old = &fixture.nodes[0];
     let boundary_ms = old.config().election_timeout_min_ms;
 
-    // Advance controlled time up to the configured lease boundary without
-    // crossing it and without forging any post-partition acknowledgement.
-    clock.advance_ms(boundary_ms);
+    // Advance controlled time to the last valid millisecond under conservative
+    // floored-millisecond accounting (`elapsed_ms == window - 1`) without
+    // forging any post-partition acknowledgement.
+    clock.advance_ms(boundary_ms - 1);
     assert_eq!(old.state.lock().last_quorum_ack_ms, ack_before_partition);
-    assert_eq!(old.lease_elapsed_ms(ack_before_partition), boundary_ms);
+    assert_eq!(old.lease_elapsed_ms(ack_before_partition), boundary_ms - 1);
 
     let (term, leader_id, _) = old
         .require_read(ReadConsistency::Lease)
-        .expect("fresh local lease within election_timeout_min_ms must allow Lease read");
+        .expect("fresh local lease below election_timeout_min_ms must allow Lease read");
     assert_eq!((term, leader_id), (AuthorityTerm(1), rid(1)));
     assert_eq!(old.role(), ConsensusRole::Leader);
     assert!(matches!(
@@ -422,15 +423,16 @@ fn partitioned_old_leader_with_expired_lease_denies_lease_read_after_boundary() 
     let old = &fixture.nodes[0];
     let boundary_ms = old.config().election_timeout_min_ms;
 
-    // Cross the configured lease boundary by 1 ms: the real Lease gate must
-    // reject stale reads and step the isolated leader down.
-    clock.advance_ms(boundary_ms + 1);
+    // At exactly the configured lease window (`elapsed_ms == window`), the
+    // conservative millisecond-clock Lease gate must reject stale reads and
+    // step the isolated leader down.
+    clock.advance_ms(boundary_ms);
     assert_eq!(old.state.lock().last_quorum_ack_ms, ack_before_partition);
-    assert_eq!(old.lease_elapsed_ms(ack_before_partition), boundary_ms + 1);
+    assert_eq!(old.lease_elapsed_ms(ack_before_partition), boundary_ms);
 
     let lease_err = old
         .require_read(ReadConsistency::Lease)
-        .expect_err("expired local lease past election_timeout_min_ms must deny Lease read");
+        .expect_err("expired local lease at election_timeout_min_ms must deny Lease read");
     assert!(
         matches!(lease_err, ProposeError::NoQuorum(ref msg) if msg.contains("lost quorum lease")),
         "expected expired-lease NoQuorum refusal, got {lease_err:?}"
@@ -440,6 +442,37 @@ fn partitioned_old_leader_with_expired_lease_denies_lease_read_after_boundary() 
         old.require_read(ReadConsistency::Linearizable),
         Err(ProposeError::NoQuorum(_) | ProposeError::NotLeader(_))
     ));
+}
+
+#[test]
+fn quorum_and_follower_lease_windows_expire_conservatively_at_boundary() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let fixture = NetworkFixture::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    fixture.elect(0);
+    let leader = &fixture.nodes[0];
+    let follower = &fixture.nodes[1];
+    let max_window_ms = leader.config().election_timeout_max_ms;
+    assert_eq!(leader.state.lock().last_quorum_ack_ms, 1_000);
+    assert_eq!(follower.state.lock().last_leader_contact_ms, 1_000);
+
+    clock.advance_ms(max_window_ms - 1);
+    assert!(leader.has_active_quorum());
+    assert!(follower.has_active_quorum());
+    assert!(follower.require_read(ReadConsistency::Lease).is_ok());
+
+    clock.advance_ms(1);
+    assert!(!leader.has_active_quorum());
+    assert!(!follower.has_active_quorum());
+    let follower_err = follower
+        .require_read(ReadConsistency::Lease)
+        .expect_err("follower lease at election_timeout_max_ms must deny Lease read");
+    assert!(
+        matches!(
+            follower_err,
+            ProposeError::NoQuorum(ref msg) if msg.contains("lacks active leader quorum lease")
+        ),
+        "expected expired follower lease NoQuorum refusal, got {follower_err:?}"
+    );
 }
 
 #[derive(Default)]

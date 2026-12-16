@@ -358,8 +358,15 @@ impl ConsensusEngine {
         self.lease_now_ms().saturating_sub(since_ms)
     }
 
+    /// Conservative millisecond-clock window check: both `Clock::now_ms` readings are floored,
+    /// so `elapsed_ms` can trail true elapsed time by up to 1 ms. Requiring `elapsed_ms < window_ms`
+    /// ensures a lease is never treated as valid once its true age exceeds `window_ms`.
+    pub(super) fn lease_within_window(&self, since_ms: u64, window_ms: u64) -> bool {
+        self.lease_elapsed_ms(since_ms) < window_ms
+    }
+
     pub(super) fn leader_lease_expired(&self, last_quorum_ack_ms: u64) -> bool {
-        self.lease_elapsed_ms(last_quorum_ack_ms) > self.config.election_timeout_min_ms
+        !self.lease_within_window(last_quorum_ack_ms, self.config.election_timeout_min_ms)
     }
 
     /// Whether this controller is currently part of an active healthy quorum (for `/readyz`).
@@ -371,11 +378,11 @@ impl ConsensusEngine {
         let lease_window_ms = self.config.election_timeout_max_ms;
         match st.role {
             ConsensusRole::Leader => {
-                self.lease_elapsed_ms(st.last_quorum_ack_ms) <= lease_window_ms
+                self.lease_within_window(st.last_quorum_ack_ms, lease_window_ms)
             }
             ConsensusRole::Follower => {
                 st.leader_id.is_some()
-                    && self.lease_elapsed_ms(st.last_leader_contact_ms) <= lease_window_ms
+                    && self.lease_within_window(st.last_leader_contact_ms, lease_window_ms)
             }
             ConsensusRole::Candidate => false,
         }

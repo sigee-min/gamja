@@ -346,7 +346,7 @@ impl ConsensusEngine {
             ConsensusRole::Follower => {
                 let lease_window_ms = self.config.election_timeout_max_ms;
                 if let (Some(lid), Some(laddr)) = (st.leader_id, st.leader_addr.as_ref())
-                    && self.lease_elapsed_ms(st.last_leader_contact_ms) <= lease_window_ms
+                    && self.lease_within_window(st.last_leader_contact_ms, lease_window_ms)
                 {
                     Ok((AuthorityTerm(st.current_term), lid, Arc::clone(laddr)))
                 } else {
