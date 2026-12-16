@@ -12,7 +12,7 @@ import {
 } from '@/components/ui/sheet';
 import { useCursorPage } from '@/hooks/useCursorPage';
 import { useResource } from '@/hooks/useResource';
-import { jsonPost, toError } from '@/lib/api/client';
+import { buildBranchHeaders, jsonPost, toError } from '@/lib/api/client';
 import { runRdbSqlQuery } from '@/lib/api/rdb';
 import type { RdbSqlRunnerResult } from '@/lib/types/rdb';
 import { RdbSqlRunnerPanel } from '@/components/user/rdb/RdbSqlRunnerPanel';
@@ -244,9 +244,9 @@ function Detail({
   const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
   const cli =
     'curl -H ' +
-    (selection.source.branchName
-      ? quote('x-gamja-branch: ' + selection.source.branchName) + ' -H '
-      : '') +
+    Object.entries(buildBranchHeaders(selection.source.branchName))
+      .map(([name, value]) => quote(`${name}: ${value}`) + ' -H ')
+      .join('') +
     quote('Origin: ' + window.location.origin) +
     ' --cookie "$CONSOLE_COOKIE" -H "X-CSRF-Token: $CSRF_TOKEN" --json ' +
     quote(JSON.stringify(body)) +

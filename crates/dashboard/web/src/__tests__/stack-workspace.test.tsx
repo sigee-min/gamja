@@ -150,6 +150,8 @@ it('creates a stack, edits its table in the grid, previews, promotes and reads m
   await click('Browse branch');
   await click('View');
   const editor = await screen.findByLabelText(/Branch item/);
+  await click('Copy CLI request');
+  expect(await navigator.clipboard.readText()).toContain("-H 'x-gamja-branch: stk/id/table/00'");
   fireEvent.change(editor, {
     target: { value: JSON.stringify({ ...key.pk, status: { S: 'after' } }) },
   });
