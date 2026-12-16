@@ -4,7 +4,10 @@ use super::error::DataApiError;
 use crate::auth::ScramVerifier;
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use bytes::Bytes;
-use contracts::{authz::parse_arn, rdb::RdbPort};
+use contracts::{
+    authz::parse_arn,
+    rdb::{RdbError, RdbErrorCode, RdbPort},
+};
 use gateway_kit::http::{ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsSlot};
 use http::{Method, Request, Uri};
 use http_body_util::Full;
@@ -18,6 +21,9 @@ use std::{future::Future, pin::Pin, time::Duration};
 use zeroize::Zeroizing;
 
 const SECRETS_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const ROLE_LOOKUP_BACKEND_ERROR_MSG: &str =
+    "RDS Data API role verification temporarily unavailable";
+const SECRET_LOOKUP_BACKEND_ERROR_MSG: &str = "Secrets Manager lookup temporarily unavailable";
 
 /// Verified SigV4 caller credentials forwarded to `gamja-id` `secretsmanager.GetSecretValue`.
 #[derive(Clone)]
@@ -109,6 +115,25 @@ pub fn validate_secret_arn(secret_arn: Option<&str>) -> std::result::Result<&str
     Ok(raw)
 }
 
+fn map_role_lookup_error(err: RdbError) -> DataApiError {
+    match err.code {
+        RdbErrorCode::InvalidPassword | RdbErrorCode::InvalidAuthorization => {
+            DataApiError::access_denied("database role from secretArn does not exist")
+        }
+        _ => {
+            model::log::error(
+                "gw-rdb",
+                "database role lookup backend failure",
+                &[
+                    model::log::Field::str("sqlstate", err.sqlstate()),
+                    model::log::Field::display("error", &err),
+                ],
+            );
+            DataApiError::internal(ROLE_LOOKUP_BACKEND_ERROR_MSG)
+        }
+    }
+}
+
 /// Verify resolved `{username, password}` against `_gamja.rdb.roles` and return the DB role name.
 pub async fn resolve_and_verify_db_user(
     resolver: Option<&dyn SecretResolver>,
@@ -123,7 +148,7 @@ pub async fn resolve_and_verify_db_user(
     let role = backend
         .get_role_auth_info(cluster, &secret.username)
         .await
-        .map_err(|_| DataApiError::access_denied("database role from secretArn does not exist"))?;
+        .map_err(map_role_lookup_error)?;
     if role.role_name != secret.username || !role.can_login {
         return Err(DataApiError::access_denied(
             "database role is not permitted to log in",
@@ -161,6 +186,14 @@ impl SecretValue {
                 "Secrets Manager denied GetSecretValue",
             )),
             404 => Err(DataApiError::not_found("secret not found")),
+            429 | 500..=599 => {
+                model::log::error(
+                    "gw-rdb",
+                    "Secrets Manager upstream transient failure",
+                    &[model::log::Field::u64("status", u64::from(status))],
+                );
+                Err(DataApiError::internal(SECRET_LOOKUP_BACKEND_ERROR_MSG))
+            }
             200..=299 => serde_json::from_slice(&raw)
                 .map_err(|_| DataApiError::bad_request("invalid Secrets Manager response")),
             _ => Err(DataApiError::bad_request(
@@ -297,11 +330,14 @@ impl HttpSecretsManagerResolver {
             .body(Full::new(Bytes::from(body_bytes)))
             .map_err(|e| DataApiError::bad_request(e.to_string()))?;
 
-        let resp = self
-            .client
-            .send(req)
-            .await
-            .map_err(|_| DataApiError::access_denied("Secrets Manager lookup failed"))?;
+        let resp = self.client.send(req).await.map_err(|err| {
+            model::log::error(
+                "gw-rdb",
+                "Secrets Manager transport failure",
+                &[model::log::Field::display("error", &err)],
+            );
+            DataApiError::internal(SECRET_LOOKUP_BACKEND_ERROR_MSG)
+        })?;
         SecretValue::decode(resp.status().as_u16(), resp.into_body())
     }
 }
@@ -415,5 +451,54 @@ mod tests {
             };
             assert!(!format!("{e:?}").contains(marker));
         }
+    }
+
+    #[test]
+    fn upstream_503_and_429_map_to_redacted_server_error_preserving_client_errors() {
+        use crate::data_api::error::DataApiErrorKind;
+        use http::StatusCode;
+
+        const UPSTREAM_BODY: &str = "sensitive-upstream-backend-stacktrace";
+        for status in [429u16, 503u16] {
+            let err = SecretValue::decode(
+                status,
+                json!({ "message": UPSTREAM_BODY }).to_string().into(),
+            )
+            .err()
+            .expect("transient upstream status must fail");
+            assert_eq!(err.kind, DataApiErrorKind::InternalServerErrorException);
+            assert_eq!(err.kind.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(err.message, SECRET_LOOKUP_BACKEND_ERROR_MSG);
+            assert!(!err.message.contains(UPSTREAM_BODY));
+        }
+
+        assert_eq!(
+            SecretValue::decode(401, Bytes::from_static(b"unauthorized"))
+                .err()
+                .unwrap()
+                .kind,
+            DataApiErrorKind::AccessDeniedException
+        );
+        assert_eq!(
+            SecretValue::decode(403, Bytes::from_static(b"denied"))
+                .err()
+                .unwrap()
+                .kind,
+            DataApiErrorKind::AccessDeniedException
+        );
+        assert_eq!(
+            SecretValue::decode(404, Bytes::from_static(b"missing"))
+                .err()
+                .unwrap()
+                .kind,
+            DataApiErrorKind::NotFoundException
+        );
+        assert_eq!(
+            SecretValue::decode(400, Bytes::from_static(b"bad"))
+                .err()
+                .unwrap()
+                .kind,
+            DataApiErrorKind::BadRequestException
+        );
     }
 }
