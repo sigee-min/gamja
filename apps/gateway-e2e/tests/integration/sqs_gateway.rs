@@ -113,6 +113,7 @@ struct RealSqsBackend {
     engine: Arc<SqsEngine>,
     lookup_error: Mutex<Option<SqsError>>,
     sends: AtomicUsize,
+    get_queue_url_calls: AtomicUsize,
     dp_gate: Option<Arc<AsyncGate>>,
     cp_gate: Option<Arc<AsyncGate>>,
 }
@@ -142,6 +143,7 @@ impl RealSqsBackend {
             engine,
             lookup_error: Mutex::new(None),
             sends: AtomicUsize::new(0),
+            get_queue_url_calls: AtomicUsize::new(0),
             dp_gate: None,
             cp_gate: None,
         }
@@ -164,6 +166,7 @@ impl SqsPort for RealSqsBackend {
         self.engine.delete_queue(req)
     }
     fn get_queue_url<'a>(&'a self, req: &'a GetQueueUrlReq) -> SqsFuture<'a, GetQueueUrlResp> {
+        self.get_queue_url_calls.fetch_add(1, Ordering::Relaxed);
         self.engine.get_queue_url(req)
     }
     fn get_queue_attributes<'a>(
@@ -391,6 +394,12 @@ async fn send_signed_http(
 
 async fn make_sqs_test_authority() -> (Arc<auth::Authority>, String, String) {
     let tables = contracts::table::PlatformTableClient::from_unified(Arc::new(MemTable::new()));
+    make_sqs_test_authority_with_tables(tables).await
+}
+
+async fn make_sqs_test_authority_with_tables(
+    tables: contracts::table::PlatformTableClient,
+) -> (Arc<auth::Authority>, String, String) {
     let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
     cfg.network.allow_insecure_loopback = true;
     cfg.providers.bootstrap_admin_password = Some("GwSqs-Test-Admin-1234!".to_owned().into());
@@ -889,14 +898,43 @@ async fn tenant_a_session(authority: &auth::Authority, role: &str, resource: &st
     }
 }
 
+struct FaultableAuthTable {
+    inner: Arc<MemTable>,
+    sessions_table: Mutex<Option<contracts::table::TableId>>,
+    fail_authz_detail: Mutex<Option<&'static str>>,
+}
+
+impl contracts::test_support::TestTablePort for FaultableAuthTable {
+    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+        Some(self.inner.as_ref())
+    }
+
+    fn get_item(
+        &self,
+        req: &contracts::table::GetItemReq,
+    ) -> model::Result<contracts::table::GetItemResp> {
+        if let Some(detail) = *self.fail_authz_detail.lock()
+            && *self.sessions_table.lock() != Some(req.table_id)
+        {
+            return Err(model::Error::ResourceExhausted(detail.into()));
+        }
+        contracts::table::TablePort::get_item(self.inner.as_ref(), req)
+    }
+}
+contracts::impl_table_port!(FaultableAuthTable);
+contracts::reject_vector_search!(FaultableAuthTable);
+
 struct AuthzHarness {
     backend: Arc<RealSqsBackend>,
+    authority: Arc<auth::Authority>,
+    auth_table: Arc<FaultableAuthTable>,
     addr: SocketAddr,
     stop: watch::Sender<bool>,
     srv: JoinHandle<model::Result<()>>,
     all: Key,
     root_scoped: Key,
     other_scoped: Key,
+    explicit_deny_get_queue_url: Key,
     tenant_root_scoped: Key,
     tenant_scoped: Key,
 }
@@ -914,7 +952,19 @@ impl AuthzHarness {
                 .await
                 .unwrap();
         }
-        let (authority, all_ak, all_sk) = make_sqs_test_authority().await;
+        let inner = Arc::new(MemTable::new());
+        let auth_table = Arc::new(FaultableAuthTable {
+            inner: Arc::clone(&inner),
+            sessions_table: Mutex::new(None),
+            fail_authz_detail: Mutex::new(None),
+        });
+        let tables = contracts::table::PlatformTableClient::new(auth_table.clone(), inner.clone())
+            .with_directory(inner);
+        let (authority, all_ak, all_sk) = make_sqs_test_authority_with_tables(tables.clone()).await;
+        let sessions_tid = tables
+            .ensure_table(&contracts::table::platform_specs::auth_sessions_spec())
+            .unwrap();
+        *auth_table.sessions_table.lock() = Some(sessions_tid);
         let sess = authority
             .local_login(
                 std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -924,9 +974,16 @@ impl AuthzHarness {
             .await
             .unwrap();
         let mut keys = Vec::new();
-        for (name, resource) in [
-            ("root-scoped", "arn:aws:sqs:us-east-1:root:*"),
-            ("tenant-b-scoped", "arn:aws:sqs:us-east-1:tenant-b:*"),
+        for (name, policy) in [
+            ("root-scoped", sqs_policy("arn:aws:sqs:us-east-1:root:*")),
+            (
+                "tenant-b-scoped",
+                sqs_policy("arn:aws:sqs:us-east-1:tenant-b:*"),
+            ),
+            (
+                "explicit-deny-get-queue-url",
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:*","Resource":"*"},{"Effect":"Deny","Action":"sqs:GetQueueUrl","Resource":"*"}]}"#.to_owned(),
+            ),
         ] {
             let created = authority
                 .create_static_key(
@@ -937,7 +994,7 @@ impl AuthzHarness {
                         description: "gw-sqs namespace authz test".into(),
                         namespace: None,
                         role_arn: None,
-                        policy_json: Some(sqs_policy(resource)),
+                        policy_json: Some(policy),
                         expires_at: None,
                     },
                 )
@@ -949,6 +1006,7 @@ impl AuthzHarness {
                 token: None,
             });
         }
+        let explicit_deny_get_queue_url = keys.pop().unwrap();
         let other_scoped = keys.pop().unwrap();
         let root_scoped = keys.pop().unwrap();
         let all = Key {
@@ -977,7 +1035,8 @@ impl AuthzHarness {
         )
         .await;
 
-        let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
+        let verifier =
+            Arc::new(SigV4Verifier::new("us-east-1", 300, Some(Arc::clone(&authority))).unwrap());
         let plane = PlaneIsolation::new(PlaneIsolationLimits::default_for_max_active(8)).unwrap();
         let app = SqsGatewayApp::new(
             Arc::clone(&backend) as Arc<dyn SqsPort>,
@@ -1005,46 +1064,62 @@ impl AuthzHarness {
         ));
         Self {
             backend,
+            authority,
+            auth_table,
             addr,
             stop,
             srv,
             all,
             root_scoped,
             other_scoped,
+            explicit_deny_get_queue_url,
             tenant_root_scoped,
             tenant_scoped,
         }
     }
 
-    async fn send(
+    async fn send_full(
         &self,
         key: &Key,
         path: &str,
         mut headers: Vec<(&str, &str)>,
         body: &[u8],
-    ) -> (u16, String) {
+    ) -> (u16, String, String) {
         if let Some(token) = key.token.as_deref() {
             headers.push((contracts::headers::amz::SECURITY_TOKEN, token));
         }
-        let (st, _, body) =
-            send_signed_http(self.addr, &key.ak, &key.sk, path, &headers, body).await;
-        (st, body)
+        send_signed_http(self.addr, &key.ak, &key.sk, path, &headers, body).await
     }
 
-    async fn json(&self, key: &Key, op: &str, body: serde_json::Value) -> (u16, String) {
+    async fn json_full(
+        &self,
+        key: &Key,
+        op: &str,
+        body: serde_json::Value,
+    ) -> (u16, String, String) {
         let target = format!("AmazonSQS.{op}");
         let headers = vec![
             ("X-Amz-Target", target.as_str()),
             ("Content-Type", SQS_JSON_CONTENT_TYPE),
         ];
-        self.send(key, "/", headers, body.to_string().as_bytes())
+        self.send_full(key, "/", headers, body.to_string().as_bytes())
+            .await
+    }
+
+    async fn json(&self, key: &Key, op: &str, body: serde_json::Value) -> (u16, String) {
+        let (st, _, body) = self.json_full(key, op, body).await;
+        (st, body)
+    }
+
+    async fn query_full(&self, key: &Key, path: &str, form: &str) -> (u16, String, String) {
+        let body = format!("{form}&Version=2012-11-05");
+        self.send_full(key, path, vec![("Content-Type", FORM)], body.as_bytes())
             .await
     }
 
     async fn query(&self, key: &Key, path: &str, form: &str) -> (u16, String) {
-        let body = format!("{form}&Version=2012-11-05");
-        self.send(key, path, vec![("Content-Type", FORM)], body.as_bytes())
-            .await
+        let (st, _, body) = self.query_full(key, path, form).await;
+        (st, body)
     }
 
     async fn queue_exists(&self, ns: &str, name: &str) -> bool {
@@ -1279,6 +1354,102 @@ async fn queue_policy_and_lookup_failures_gate_dispatch() {
     let (st, body) = h.json(&h.all, "SendMessage", send("permitted")).await;
     assert_eq!(st, 200, "{body}");
     assert_eq!(sends(), 2);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn get_queue_url_reports_retryable_5xx_on_authz_backend_failure_and_keeps_explicit_deny() {
+    let h = AuthzHarness::start().await;
+    let calls = || h.backend.get_queue_url_calls.load(Ordering::Relaxed);
+    let secret = "injected-sqs-authz-rpc-saturation-detail";
+    let capture = model::log::LogCapture::new(model::log::LogLevel::Error);
+
+    // 1. Authorization backend failure on GetQueueUrl returns retryable 500 InternalError
+    //    (Receiver fault) with a fixed safe message and never executes the SQS backend.
+    *h.auth_table.fail_authz_detail.lock() = Some(secret);
+    h.authority.authorizer().invalidate_cache();
+    let (st, head, body) = h
+        .json_full(
+            &h.root_scoped,
+            "GetQueueUrl",
+            serde_json::json!({ "QueueName": "existing" }),
+        )
+        .await;
+    assert_eq!(st, 500, "JSON GetQueueUrl backend failure: {head}\n{body}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("x-amzn-query-error: internalerror;receiver"),
+        "expected retryable Receiver header, got: {head}"
+    );
+    assert!(body.contains("InternalError"), "{body}");
+    assert!(
+        body.contains("SQS authorization temporarily unavailable"),
+        "{body}"
+    );
+    assert!(
+        !body.contains(secret),
+        "wire response must not leak internal detail: {body}"
+    );
+    assert_eq!(calls(), 0);
+
+    h.authority.authorizer().invalidate_cache();
+    let (st, _, body) = h
+        .query_full(&h.root_scoped, "/", "Action=GetQueueUrl&QueueName=existing")
+        .await;
+    assert_eq!(st, 500, "Query GetQueueUrl backend failure: {body}");
+    assert!(body.contains("<Type>Receiver</Type>"), "{body}");
+    assert!(body.contains("<Code>InternalError</Code>"), "{body}");
+    assert!(
+        body.contains("SQS authorization temporarily unavailable"),
+        "{body}"
+    );
+    assert!(
+        !body.contains(secret),
+        "wire response must not leak internal detail: {body}"
+    );
+    assert!(
+        capture.snapshot().contains(secret),
+        "internal backend error detail must be logged"
+    );
+    assert_eq!(calls(), 0);
+
+    // 2. With backend healthy, explicit policy denial remains 403 AccessDeniedException (no work),
+    //    while an allowed caller succeeds with 200.
+    *h.auth_table.fail_authz_detail.lock() = None;
+    let (st, body) = h
+        .json(
+            &h.explicit_deny_get_queue_url,
+            "GetQueueUrl",
+            serde_json::json!({ "QueueName": "existing" }),
+        )
+        .await;
+    assert_eq!(st, 403, "JSON explicit deny GetQueueUrl: {body}");
+    assert!(body.contains("AccessDeniedException"), "{body}");
+    assert_eq!(calls(), 0);
+
+    let (st, body) = h
+        .query(
+            &h.explicit_deny_get_queue_url,
+            "/",
+            "Action=GetQueueUrl&QueueName=existing",
+        )
+        .await;
+    assert_eq!(st, 403, "Query explicit deny GetQueueUrl: {body}");
+    assert!(
+        body.contains("<Code>AccessDeniedException</Code>"),
+        "{body}"
+    );
+    assert_eq!(calls(), 0);
+
+    let (st, body) = h
+        .json(
+            &h.root_scoped,
+            "GetQueueUrl",
+            serde_json::json!({ "QueueName": "existing" }),
+        )
+        .await;
+    assert_eq!(st, 200, "healthy allowed GetQueueUrl: {body}");
+    assert_eq!(calls(), 1);
     h.stop().await;
 }
 

@@ -92,6 +92,8 @@ pub(crate) struct ControlHttpRequest<'a> {
     pub req_id: &'a str,
 }
 
+pub(crate) const AUTHZ_BACKEND_ERROR_MSG: &str = "KVStore authorization temporarily unavailable";
+
 /// Typed auth/authz error normalized by both native and ElastiCache adapters.
 #[derive(Debug)]
 pub(crate) enum ControlAuthError {

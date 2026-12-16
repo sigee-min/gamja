@@ -15,6 +15,7 @@ use std::{net::IpAddr, sync::Arc};
 use zeroize::Zeroizing;
 
 const ALLOWED_SERVICES: &[&str] = &["rds-data"];
+const AUTHZ_BACKEND_ERROR_MSG: &str = "RDS Data API authorization temporarily unavailable";
 
 /// Authenticated caller identity for an RDS Data API request.
 #[derive(Clone)]
@@ -270,8 +271,14 @@ fn map_gateway_error(err: GatewaySigV4Error) -> DataApiError {
             DataApiError::access_denied("invalid security token")
         }
         GatewaySigV4Error::Quarantined => DataApiError::access_denied(contracts::QUARANTINED_MSG),
-        GatewaySigV4Error::AccessDenied(msg) | GatewaySigV4Error::Backend(msg) => {
-            DataApiError::access_denied(msg)
+        GatewaySigV4Error::AccessDenied(msg) => DataApiError::access_denied(msg),
+        GatewaySigV4Error::Backend(msg) => {
+            model::log::error(
+                "gw-rdb",
+                "authorization backend failure",
+                &[model::log::Field::str("error", &msg)],
+            );
+            DataApiError::internal(AUTHZ_BACKEND_ERROR_MSG)
         }
     }
 }
@@ -280,5 +287,217 @@ fn map_sigv4_error(err: SigV4Error) -> DataApiError {
     match err.kind {
         SigV4ErrorKind::InvalidHeader => DataApiError::bad_request(err.message),
         _ => DataApiError::access_denied(err.message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_api::error::DataApiErrorKind;
+    use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
+    use contracts::{
+        table::{GetItemReq, GetItemResp, PlatformTableClient, TableId, TablePort, platform_specs},
+        test_support::{MemTable, TestTablePort},
+    };
+    use http::{HeaderMap, HeaderValue, StatusCode};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn signed_execute_headers(ak: &str, sk: &str, body: &[u8]) -> HeaderMap {
+        let amz_date = model::time::format_amz_date(model::time::now_secs());
+        let payload_hash = sha256_hex(body);
+        let authz = sign_v4(
+            SigV4Credentials {
+                access_key: ak,
+                secret_key: sk,
+                region: "us-east-1",
+                service: "rds-data",
+            },
+            "POST",
+            "/Execute",
+            "",
+            &[
+                ("host", "localhost"),
+                (contracts::headers::amz::CONTENT_SHA256, &payload_hash),
+                (contracts::headers::amz::DATE, &amz_date),
+            ],
+            &amz_date,
+            &payload_hash,
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("localhost"));
+        headers.insert(
+            contracts::headers::amz::CONTENT_SHA256,
+            HeaderValue::from_str(&payload_hash).unwrap(),
+        );
+        headers.insert(
+            contracts::headers::amz::DATE,
+            HeaderValue::from_str(&amz_date).unwrap(),
+        );
+        headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&authz).unwrap(),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn backend_error_maps_to_retryable_500_with_safe_message_and_preserves_denials() {
+        const SECRET: &str = "internal-rds-data-authz-rpc-saturation-detail";
+        let capture = model::log::LogCapture::new(model::log::LogLevel::Error);
+        let mapped = map_gateway_error(GatewaySigV4Error::Backend(SECRET.to_owned()));
+        assert_eq!(mapped.kind, DataApiErrorKind::InternalServerErrorException);
+        assert_eq!(mapped.kind.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(mapped.message, AUTHZ_BACKEND_ERROR_MSG);
+        assert!(!mapped.message.contains(SECRET));
+        assert!(
+            capture.snapshot().contains(SECRET),
+            "internal backend error detail must be logged"
+        );
+
+        assert_eq!(
+            map_gateway_error(GatewaySigV4Error::AccessDenied("denied".into())).kind,
+            DataApiErrorKind::AccessDeniedException
+        );
+        assert_eq!(
+            map_gateway_error(GatewaySigV4Error::Quarantined).kind,
+            DataApiErrorKind::AccessDeniedException
+        );
+        assert_eq!(
+            map_gateway_error(GatewaySigV4Error::TokenExpired).kind,
+            DataApiErrorKind::AccessDeniedException
+        );
+        assert_eq!(
+            map_gateway_error(GatewaySigV4Error::UnknownAccessKey).kind,
+            DataApiErrorKind::AccessDeniedException
+        );
+        assert_eq!(
+            map_gateway_error(GatewaySigV4Error::InvalidSecurityToken).kind,
+            DataApiErrorKind::AccessDeniedException
+        );
+
+        struct FaultableAuthTable {
+            inner: Arc<MemTable>,
+            sessions_table: parking_lot::Mutex<Option<TableId>>,
+            fail_authz_reads: AtomicBool,
+        }
+        impl TestTablePort for FaultableAuthTable {
+            fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+                Some(self.inner.as_ref())
+            }
+            fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
+                if self.fail_authz_reads.load(Ordering::Acquire)
+                    && *self.sessions_table.lock() != Some(req.table_id)
+                {
+                    return Err(model::Error::ResourceExhausted(SECRET.into()));
+                }
+                self.inner.get_item(req)
+            }
+        }
+        contracts::impl_table_port!(FaultableAuthTable);
+        contracts::reject_vector_search!(FaultableAuthTable);
+
+        let inner = Arc::new(MemTable::new());
+        let raw = Arc::new(FaultableAuthTable {
+            inner: Arc::clone(&inner),
+            sessions_table: parking_lot::Mutex::new(None),
+            fail_authz_reads: AtomicBool::new(false),
+        });
+        let tables = PlatformTableClient::new(raw.clone(), inner.clone()).with_directory(inner);
+        let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
+        cfg.network.allow_insecure_loopback = true;
+        let authority = auth::Authority::new(tables.clone(), cfg).await.unwrap();
+        let sessions_tid = tables
+            .ensure_table(&platform_specs::auth_sessions_spec())
+            .unwrap();
+        *raw.sessions_table.lock() = Some(sessions_tid);
+
+        let allow_key = authority
+            .create_static_key_as_root(auth::static_key::CreateStaticKeyRequest {
+                name: "rds-data-backend-allow".into(),
+                policy_json: Some(
+                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"rds-data:ExecuteStatement","Resource":"*"}]}"#
+                        .into(),
+                ),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let deny_key = authority
+            .create_static_key_as_root(auth::static_key::CreateStaticKeyRequest {
+                name: "rds-data-backend-deny".into(),
+                policy_json: Some(
+                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"rds-data:ExecuteStatement","Resource":"*"}]}"#
+                        .into(),
+                ),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let verifier = RdsDataVerifier::new("us-east-1", 300, Some(Arc::clone(&authority)));
+        let body = b"{}";
+        let allow_headers = signed_execute_headers(
+            &allow_key.access_key,
+            allow_key.secret_access_key.expose_secret(),
+            body,
+        );
+        let deny_headers = signed_execute_headers(
+            &deny_key.access_key,
+            deny_key.secret_access_key.expose_secret(),
+            body,
+        );
+        let resource_arn = "arn:gamja:rdb:us-east-1:root:cluster:default";
+
+        raw.fail_authz_reads.store(true, Ordering::Release);
+        authority.authorizer().invalidate_cache();
+        let backend_err = verifier
+            .verify_and_authorize_outcome(
+                SigV4Request {
+                    method: "POST",
+                    path: "/Execute",
+                    query: "",
+                    headers: &allow_headers,
+                    body,
+                },
+                contracts::iam_actions::rds_data::EXECUTE_STATEMENT,
+                resource_arn,
+                None,
+                FrontDoorTransport::default(),
+                VerificationFreshness::CachedDataPlane,
+            )
+            .await
+            .err()
+            .expect("authz backend failure must return Err, not RdsDataAuthzOutcome::Denied");
+        assert_eq!(
+            backend_err.kind,
+            DataApiErrorKind::InternalServerErrorException
+        );
+        assert_eq!(backend_err.message, AUTHZ_BACKEND_ERROR_MSG);
+        assert!(!backend_err.message.contains(SECRET));
+
+        raw.fail_authz_reads.store(false, Ordering::Release);
+        let outcome = verifier
+            .verify_and_authorize_outcome(
+                SigV4Request {
+                    method: "POST",
+                    path: "/Execute",
+                    query: "",
+                    headers: &deny_headers,
+                    body,
+                },
+                contracts::iam_actions::rds_data::EXECUTE_STATEMENT,
+                resource_arn,
+                None,
+                FrontDoorTransport::default(),
+                VerificationFreshness::CachedDataPlane,
+            )
+            .await
+            .expect("explicit policy denial must stay RdsDataAuthzOutcome::Denied");
+        match outcome {
+            RdsDataAuthzOutcome::Denied { error, .. } => {
+                assert_eq!(error.kind, DataApiErrorKind::AccessDeniedException);
+            }
+            RdsDataAuthzOutcome::Allowed(_) => panic!("explicit deny must not allow"),
+        }
     }
 }

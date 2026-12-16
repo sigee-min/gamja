@@ -94,6 +94,14 @@ impl DataApiError {
         }
     }
 
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self {
+            kind: DataApiErrorKind::InternalServerErrorException,
+            message: msg.into(),
+            retry_after_secs: None,
+        }
+    }
+
     pub fn from_rdb_error(err: RdbError) -> Self {
         let kind = match err.code {
             RdbErrorCode::InvalidPassword | RdbErrorCode::InvalidAuthorization => {

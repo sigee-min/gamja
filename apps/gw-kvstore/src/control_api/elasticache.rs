@@ -372,11 +372,18 @@ fn map_auth_err(err: ControlAuthError) -> ElastiCacheErr {
             code: "ServiceUnavailable",
             message: msg,
         },
-        ControlAuthError::Backend(msg) => ElastiCacheErr {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "InternalFailure",
-            message: msg,
-        },
+        ControlAuthError::Backend(msg) => {
+            model::log::error(
+                "gw-kvstore",
+                "authorization backend failure",
+                &[model::log::Field::str("error", &msg)],
+            );
+            ElastiCacheErr {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "InternalFailure",
+                message: super::AUTHZ_BACKEND_ERROR_MSG.into(),
+            }
+        }
     }
 }
 
@@ -395,5 +402,25 @@ fn map_store_err(err: model::Error) -> ElastiCacheErr {
             code: "InternalFailure",
             message: err.to_string(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_auth_error_returns_500_with_safe_message_and_logs_internal_detail() {
+        let secret = "internal-elasticache-authz-rpc-detail";
+        let capture = model::log::LogCapture::new(model::log::LogLevel::Error);
+        let err = map_auth_err(ControlAuthError::Backend(secret.into()));
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err.code, "InternalFailure");
+        assert_eq!(err.message, super::super::AUTHZ_BACKEND_ERROR_MSG);
+        assert!(!err.message.contains(secret));
+        assert!(
+            capture.snapshot().contains(secret),
+            "internal backend error detail must be logged"
+        );
     }
 }

@@ -18,6 +18,7 @@ use http::HeaderMap;
 use std::{net::IpAddr, sync::Arc};
 
 const ALLOWED_SERVICES: &[&str] = &["sqs"];
+const AUTHZ_BACKEND_ERROR_MSG: &str = "SQS authorization temporarily unavailable";
 
 /// Authenticated SQS caller: a verified SigV4 session or an unsigned (anonymous) request whose
 /// only possible grant is a queue resource policy naming `Principal::anonymous()`.
@@ -201,8 +202,14 @@ fn map_gateway_error(err: GatewaySigV4Error) -> SqsError {
             SqsError::access_denied("invalid security token")
         }
         GatewaySigV4Error::Quarantined => SqsError::access_denied(contracts::QUARANTINED_MSG),
-        GatewaySigV4Error::AccessDenied(msg) | GatewaySigV4Error::Backend(msg) => {
-            SqsError::access_denied(msg)
+        GatewaySigV4Error::AccessDenied(msg) => SqsError::access_denied(msg),
+        GatewaySigV4Error::Backend(msg) => {
+            model::log::error(
+                "gw-sqs",
+                "authorization backend failure",
+                &[model::log::Field::str("error", &msg)],
+            );
+            SqsError::internal(AUTHZ_BACKEND_ERROR_MSG)
         }
     }
 }
@@ -247,4 +254,47 @@ pub fn sign_v4(
         amz_date,
         &payload_hash,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::sqs::SqsErrorCode;
+
+    #[test]
+    fn backend_error_maps_to_retryable_500_with_safe_message_and_logs_internal_detail() {
+        let secret = "internal-sqs-authz-rpc-saturation-detail";
+        let capture = model::log::LogCapture::new(model::log::LogLevel::Error);
+        let err = map_gateway_error(GatewaySigV4Error::Backend(secret.to_owned()));
+        assert_eq!(err.code, SqsErrorCode::InternalError);
+        assert_eq!(err.code.http_status(), 500);
+        assert_eq!(err.code.fault_type(), "Receiver");
+        assert_eq!(err.message, AUTHZ_BACKEND_ERROR_MSG);
+        assert!(!err.message.contains(secret));
+        assert!(
+            capture.snapshot().contains(secret),
+            "internal backend error detail must be logged"
+        );
+
+        assert_eq!(
+            map_gateway_error(GatewaySigV4Error::AccessDenied("policy denied".into())).code,
+            SqsErrorCode::AccessDenied
+        );
+        assert_eq!(
+            map_gateway_error(GatewaySigV4Error::Quarantined).code,
+            SqsErrorCode::AccessDenied
+        );
+        assert_eq!(
+            map_gateway_error(GatewaySigV4Error::TokenExpired).code,
+            SqsErrorCode::AccessDenied
+        );
+        assert_eq!(
+            map_gateway_error(GatewaySigV4Error::UnknownAccessKey).code,
+            SqsErrorCode::AccessDenied
+        );
+        assert_eq!(
+            map_gateway_error(GatewaySigV4Error::InvalidSecurityToken).code,
+            SqsErrorCode::AccessDenied
+        );
+    }
 }

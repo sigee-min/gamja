@@ -155,8 +155,8 @@ where
         crate::with_blocking_request_id(input.request_id, eval)
     })
     .await
-    .map_err(|_| GatewaySigV4Error::AccessDenied("authorization worker failed".to_owned()))?
-    .map_err(|e| GatewaySigV4Error::AccessDenied(e.to_string()))?;
+    .map_err(|_| GatewaySigV4Error::Backend("authorization worker failed".to_owned()))?
+    .map_err(|e| GatewaySigV4Error::Backend(e.to_string()))?;
 
     if !decision.is_allow() {
         return Err(GatewaySigV4Error::AccessDenied(deny_message.to_owned()));

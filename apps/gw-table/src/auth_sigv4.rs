@@ -27,6 +27,7 @@ use serde_json::Value;
 use std::{net::IpAddr, sync::Arc};
 
 const ALLOWED_SERVICES: &[&str] = &["dynamodb", "gamjavector"];
+const AUTHZ_BACKEND_ERROR_MSG: &str = "table authorization temporarily unavailable";
 
 /// Authenticated caller identity attached to validated requests.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,21 +162,31 @@ impl SigV4Verifier {
         let op_requires_leading_keys = ctx
             .op
             .is_some_and(crate::leading_keys::requires_leading_keys);
+        let loader_denial = Arc::new(parking_lot::Mutex::new(None::<String>));
+        let loader_denial_slot = Arc::clone(&loader_denial);
         let loader = move |needs: &ContextNeeds| -> model::Result<LazyResourceContext> {
             let mut leading_keys = Vec::new();
             if needs.needs_leading_keys {
                 if let Some(lctx) = leading_ctx.as_ref() {
-                    leading_keys = crate::leading_keys::extract_for_table(
+                    match crate::leading_keys::extract_for_table(
                         lctx.op,
                         &lctx.table,
                         lctx.body.as_ref(),
                         lctx.executor.as_ref(),
-                    )?;
+                    ) {
+                        Ok(keys) => leading_keys = keys,
+                        Err(err) => {
+                            *loader_denial_slot.lock() = Some(err.to_string());
+                            return Err(err);
+                        }
+                    }
                 } else if op_requires_leading_keys {
-                    return Err(model::Error::invalid_input(
+                    let err = model::Error::invalid_input(
                         "leading key context",
                         "LeadingKeys authorization context is unavailable for key-bearing operation",
-                    ));
+                    );
+                    *loader_denial_slot.lock() = Some(err.to_string());
+                    return Err(err);
                 }
             }
             Ok(LazyResourceContext {
@@ -203,7 +214,15 @@ impl SigV4Verifier {
                 ctx.freshness,
             )
             .await
-            .map_err(map_gateway_error)?;
+            .map_err(|err| {
+                if matches!(err, GatewaySigV4Error::Backend(_))
+                    && let Some(msg) = loader_denial.lock().take()
+                {
+                    DynamoError::access_denied(msg)
+                } else {
+                    map_gateway_error(err)
+                }
+            })?;
 
         let namespace = verified.namespace().to_owned();
         Ok(AuthIdentity {
@@ -320,8 +339,17 @@ fn map_gateway_error(err: GatewaySigV4Error) -> DynamoError {
             "invalid security token",
         ),
         GatewaySigV4Error::Quarantined => DynamoError::access_denied(contracts::QUARANTINED_MSG),
-        GatewaySigV4Error::AccessDenied(msg) | GatewaySigV4Error::Backend(msg) => {
-            DynamoError::access_denied(msg)
+        GatewaySigV4Error::AccessDenied(msg) => DynamoError::access_denied(msg),
+        GatewaySigV4Error::Backend(msg) => {
+            model::log::error(
+                "gw-table",
+                "authorization backend failure",
+                &[model::log::Field::str("error", &msg)],
+            );
+            DynamoError::new(
+                DynamoErrorCode::InternalServerError,
+                AUTHZ_BACKEND_ERROR_MSG,
+            )
         }
     }
 }
@@ -741,5 +769,162 @@ mod tests {
                 "{resource}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn backend_error_maps_to_retryable_500_with_safe_message_and_preserves_denials() {
+        use contracts::{
+            table::{GetItemReq, GetItemResp, PlatformTableClient, TableId, platform_specs},
+            test_support::{MemTable, TestTablePort},
+        };
+        use std::sync::atomic::AtomicBool;
+
+        const SECRET: &str = "internal-table-authz-rpc-saturation-detail";
+        let capture = model::log::LogCapture::new(model::log::LogLevel::Error);
+        let mapped = map_gateway_error(GatewaySigV4Error::Backend(SECRET.to_owned()));
+        assert_eq!(mapped.code, DynamoErrorCode::InternalServerError);
+        assert_eq!(
+            mapped.code.http_status(),
+            http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(mapped.message, AUTHZ_BACKEND_ERROR_MSG);
+        assert!(!mapped.message.contains(SECRET));
+        assert!(
+            capture.snapshot().contains(SECRET),
+            "internal backend error detail must be logged"
+        );
+
+        // Policy denial, quarantine, and credential validation responses stay unchanged.
+        assert_eq!(
+            map_gateway_error(GatewaySigV4Error::AccessDenied("denied".into())).code,
+            DynamoErrorCode::AccessDeniedException
+        );
+        assert_eq!(
+            map_gateway_error(GatewaySigV4Error::Quarantined).code,
+            DynamoErrorCode::AccessDeniedException
+        );
+        assert_eq!(
+            map_gateway_error(GatewaySigV4Error::TokenExpired).code,
+            DynamoErrorCode::AccessDeniedException
+        );
+        assert_eq!(
+            map_gateway_error(GatewaySigV4Error::UnknownAccessKey).code,
+            DynamoErrorCode::UnrecognizedClientException
+        );
+        assert_eq!(
+            map_gateway_error(GatewaySigV4Error::InvalidSecurityToken).code,
+            DynamoErrorCode::UnrecognizedClientException
+        );
+
+        // End-to-end through SigV4Verifier: evaluation backend failure -> 500 InternalServerError,
+        // explicit denial -> AccessDeniedException.
+        struct FaultableAuthTable {
+            inner: Arc<MemTable>,
+            sessions_table: parking_lot::Mutex<Option<TableId>>,
+            fail_authz_reads: AtomicBool,
+        }
+        impl TestTablePort for FaultableAuthTable {
+            fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+                Some(self.inner.as_ref())
+            }
+            fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
+                if self.fail_authz_reads.load(Ordering::Acquire)
+                    && *self.sessions_table.lock() != Some(req.table_id)
+                {
+                    return Err(model::Error::ResourceExhausted(SECRET.into()));
+                }
+                self.inner.get_item(req)
+            }
+        }
+        contracts::impl_table_port!(FaultableAuthTable);
+        contracts::reject_vector_search!(FaultableAuthTable);
+
+        let inner = Arc::new(MemTable::new());
+        let raw = Arc::new(FaultableAuthTable {
+            inner: Arc::clone(&inner),
+            sessions_table: parking_lot::Mutex::new(None),
+            fail_authz_reads: AtomicBool::new(false),
+        });
+        let tables = PlatformTableClient::new(raw.clone(), inner.clone()).with_directory(inner);
+        let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
+        cfg.network.allow_insecure_loopback = true;
+        let authority = auth::Authority::new(tables.clone(), cfg).await.unwrap();
+        let sessions_tid = tables
+            .ensure_table(&platform_specs::auth_sessions_spec())
+            .unwrap();
+        *raw.sessions_table.lock() = Some(sessions_tid);
+
+        let allow_key = authority
+            .create_static_key_as_root(auth::static_key::CreateStaticKeyRequest {
+                name: "table-backend-allow".into(),
+                policy_json: Some(
+                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:BatchGetItem","Resource":"*"}]}"#
+                        .into(),
+                ),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let deny_key = authority
+            .create_static_key_as_root(auth::static_key::CreateStaticKeyRequest {
+                name: "table-backend-deny".into(),
+                policy_json: Some(
+                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"dynamodb:BatchGetItem","Resource":"*"}]}"#
+                        .into(),
+                ),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let verifier = SigV4Verifier::new("us-east-1", 300, Some(Arc::clone(&authority))).unwrap();
+        let body = Arc::new(json!({
+            "RequestItems": { "orders": { "Keys": [{ "pk": { "S": "ord-1" } }] } }
+        }));
+        let amz_date = "20260410T120000Z";
+        let now_secs = auth::sigv4::parse_amz_date(amz_date, &amz_date[..8]).unwrap();
+        let (allow_raw, allow_headers) = signed_batch_get(
+            &allow_key.access_key,
+            allow_key.secret_access_key.expose_secret(),
+            amz_date,
+            body.as_ref(),
+        );
+        let (deny_raw, deny_headers) = signed_batch_get(
+            &deny_key.access_key,
+            deny_key.secret_access_key.expose_secret(),
+            amz_date,
+            body.as_ref(),
+        );
+
+        raw.fail_authz_reads.store(true, Ordering::Release);
+        authority.authorizer().invalidate_cache();
+        let backend_err = verifier
+            .verify_and_authorize_ctx_at(
+                sig_post(&allow_headers, &allow_raw),
+                "dynamodb:BatchGetItem",
+                Some("orders"),
+                false,
+                &TableAuthContext::default(),
+                now_secs,
+            )
+            .await
+            .expect_err("authz backend failure must fail closed");
+        assert_eq!(backend_err.code, DynamoErrorCode::InternalServerError);
+        assert_eq!(backend_err.message, AUTHZ_BACKEND_ERROR_MSG);
+        assert!(!backend_err.message.contains(SECRET));
+
+        raw.fail_authz_reads.store(false, Ordering::Release);
+        let deny_err = verifier
+            .verify_and_authorize_ctx_at(
+                sig_post(&deny_headers, &deny_raw),
+                "dynamodb:BatchGetItem",
+                Some("orders"),
+                false,
+                &TableAuthContext::default(),
+                now_secs,
+            )
+            .await
+            .expect_err("explicit deny policy must fail with AccessDeniedException");
+        assert_eq!(deny_err.code, DynamoErrorCode::AccessDeniedException);
     }
 }
