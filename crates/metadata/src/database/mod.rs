@@ -195,10 +195,7 @@ impl MetadataStore {
             return Ok(());
         }
         let key = contracts::ops::quota_dataset_bytes_key(dataset);
-        tx.with_raw_kv(|raw| {
-            kv::stage_guarded_u64_delta(raw, &key, contracts::ops::QUOTA_BASELINE_READY_KEY, delta)
-                .map(drop)
-        })
+        tx.with_raw_kv(|raw| kv::stage_guarded_u64_delta(raw, &key, delta).map(drop))
     }
 
     /// Evict cached per-dataset operation batch state during dataset retirement.

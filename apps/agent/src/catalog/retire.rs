@@ -17,7 +17,6 @@ use std::sync::Arc;
 const RETIRE_PAYLOAD_BATCH: usize = 32;
 const RETIRE_KV_BATCH: usize = 64;
 /// Persisted round-robin scheduling cursor (hint only; ownership comes from routing).
-/// Stored outside `retire/` so quota baseline scans of `retire/*` ignore it.
 const RETIRE_CURSOR_KEY: &str = "retire_cursor";
 
 enum PayloadPurgeStep {

@@ -18,7 +18,6 @@ mod files_move;
 pub(crate) mod format;
 pub(crate) mod lifecycle;
 mod protocols;
-mod quota_baseline;
 mod retire;
 pub use retire::{BlobPurgeBatch, DatasetResidualCounts, RetireDeferred};
 mod shared_approval;

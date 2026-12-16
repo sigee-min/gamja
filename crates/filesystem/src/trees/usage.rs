@@ -432,7 +432,8 @@ impl<M: NamespacePort, B: BlobPort> crate::FileSystem<M, B> {
 }
 
 /// Logical bytes of every distinct regular file reachable from the live root at `tx`.
-pub fn snapshot_visible_file_bytes(tx: &ReadTransaction) -> ::model::Result<u64> {
+#[cfg(test)]
+pub(crate) fn snapshot_visible_file_bytes(tx: &ReadTransaction) -> ::model::Result<u64> {
     let root = contracts::files::ROOT_INODE;
     (|| {
         let node = read_node(tx, root)?;

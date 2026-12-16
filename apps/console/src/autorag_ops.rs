@@ -434,7 +434,7 @@ impl AutoRagCatalogService {
         let mut rows = self.backend.providers(account, request)?;
         for row in &mut rows {
             if let contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
-                credentials: Some(reference),
+                credentials: reference,
                 ..
             } = &mut row.kind
             {

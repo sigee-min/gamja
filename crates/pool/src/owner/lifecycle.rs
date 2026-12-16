@@ -131,9 +131,12 @@ impl Pool {
         )?);
         let metadata = PoolMetadataStores::open_with(&store, &blob, MetadataStore::initialize)?;
         store.transaction(|tx| tx.put(FORMAT_KEY, FORMAT))?;
-        let pool = Self::from_components(store, blob, metadata.user, metadata.system);
-        pool.initialize_quota_baselines()?;
-        Ok(pool)
+        Ok(Self::from_components(
+            store,
+            blob,
+            metadata.user,
+            metadata.system,
+        ))
     }
 
     /// Open a settled Pool for direct COW tests and benchmarks.
@@ -193,9 +196,12 @@ impl Pool {
         };
         let blob = Arc::new(NativeBlob::open_with_fabric(Arc::clone(&store), fabric)?);
         let metadata = PoolMetadataStores::open_with(&store, &blob, MetadataStore::open_database)?;
-        let pool = Self::from_components(store, blob, metadata.user, metadata.system);
-        pool.initialize_quota_baselines()?;
-        Ok(pool)
+        Ok(Self::from_components(
+            store,
+            blob,
+            metadata.user,
+            metadata.system,
+        ))
     }
 
     fn from_components(

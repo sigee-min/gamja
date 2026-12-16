@@ -36,17 +36,16 @@ impl EmbedderRegistry<'_> {
                     .ok_or_else(|| {
                         Error::backend_message("auto-rag Tokio runtime handle not attached")
                     })?;
-                let mut client = OpenAiCompatible::from_spec(spec, handle)?;
-                if let (Some(secrets), Some(source)) =
-                    (rt.secrets.load_full(), &self.policy.source_owner)
-                {
-                    client = client.with_credentials(
-                        secrets,
-                        &self.policy.source_bucket,
-                        source.clone(),
-                    );
-                }
-                Ok(Arc::new(client))
+                Ok(Arc::new(OpenAiCompatible::from_spec(
+                    spec,
+                    handle,
+                    rt.secrets.load_full().ok_or(Error::Unauthorized)?,
+                    &self.policy.source_bucket,
+                    self.policy
+                        .source_owner
+                        .clone()
+                        .ok_or(Error::Unauthorized)?,
+                )?))
             }
         }
     }

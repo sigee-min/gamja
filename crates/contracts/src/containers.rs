@@ -39,30 +39,6 @@ impl RetireKind {
     pub fn record_key(self, dataset: u64) -> String {
         format!("{RETIRE_RECORD_PREFIX}{}/{dataset}", self.prefix())
     }
-
-    pub fn decode_record_key(key: &str) -> Result<DatasetId> {
-        let suffix = key
-            .strip_prefix(RETIRE_RECORD_PREFIX)
-            .ok_or_else(|| model::Error::corruption("invalid retirement record key"))?;
-        let (kind, id) = suffix
-            .split_once('/')
-            .ok_or_else(|| model::Error::corruption("invalid retirement record key"))?;
-        let dataset = id
-            .parse::<u64>()
-            .map_err(|_| model::Error::corruption("invalid retirement dataset key"))?;
-        let kind = match kind {
-            "bucket" => Self::Bucket,
-            "registry" => Self::Registry,
-            "share" => Self::Share,
-            _ => return Err(model::Error::corruption("invalid retirement record kind")),
-        };
-        if kind.record_key(dataset) != key {
-            return Err(model::Error::corruption(
-                "noncanonical retirement record key",
-            ));
-        }
-        Ok(DatasetId(dataset))
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

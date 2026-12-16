@@ -35,7 +35,7 @@ use contracts::{
 use disks::validate_disk_spec;
 use model::{CachePadded, DatasetId, Error, Result};
 use placement::MediaClass;
-use provision::{OpenDiskMode, open_disk_shards};
+use provision::open_disk_shards;
 use replication::slab::SlabFabric;
 #[allow(clippy::disallowed_types)]
 // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
@@ -313,7 +313,7 @@ impl MicroStoreRouter {
                 fabric.as_ref(),
                 &memory_budget,
                 &mut next_id,
-                OpenDiskMode::standalone(),
+                false,
             )?);
         }
 
@@ -377,7 +377,6 @@ impl MicroStoreRouter {
         config.validate()?;
         validate_disk_spec(&primary_disk)?;
         let store = primary_owner.raw_store();
-        let catalog_store = Arc::clone(&store);
         primary_owner.runtime().set_shard_id(0);
         let container = store.block_container();
         let replica_id = primary_replica_id.unwrap_or_else(|| ReplicaId(container.replica_id()));
@@ -405,7 +404,7 @@ impl MicroStoreRouter {
                 fabric.as_ref(),
                 &memory_budget,
                 &mut next_id,
-                OpenDiskMode::anchored(&catalog_store, true),
+                true,
             )?);
         }
 
@@ -423,7 +422,7 @@ impl MicroStoreRouter {
                 fabric.as_ref(),
                 &memory_budget,
                 &mut next_id,
-                OpenDiskMode::anchored(&catalog_store, false),
+                false,
             )?);
         }
 

@@ -28,18 +28,15 @@ impl Owner {
 
     /// Open a bound Pool for live serving with an explicit [`volume::StoreRuntimeProfile`]
     /// applied uniformly before serving traffic (`DeviceQueue`, `CommitQueue`, Zero-Knob budget,
-    /// and shared `NodeJournalAdmission`). The primary catalog supplies retirement fences for
-    /// quota baseline initialization on secondary shards, before journal recovery.
+    /// and shared `NodeJournalAdmission`).
     pub fn open_for_serving_with_profile(
         paths: &[PathBuf],
         limits: Limits,
         fabric: Option<Arc<replication::slab::SlabFabric>>,
         profile: &volume::StoreRuntimeProfile,
-        catalog: Option<&Store>,
     ) -> Result<Self> {
         let store = Pool::open_store_with_profile(Group::open(paths)?, limits, profile)?;
         crate::owner::lifecycle::approve_store_backings(&store)?;
-        Pool::initialize_quota_baselines_on_store(&store, catalog)?;
         Self::open_bound_store_with_fabric(store, fabric)
     }
 

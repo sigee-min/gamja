@@ -95,7 +95,6 @@ impl SseKmsMetadata {
 /// serialization preserves stable key ordering and fingerprints across process restarts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectMeta {
-    #[serde(default)]
     pub checksums: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_encoding: Option<String>,
@@ -269,6 +268,13 @@ mod tests {
             r#"{"checksums":{"crc32":"cafebabe","sha256":"deadbeef"},"content_encoding":"gzip","content_type":"text/plain","etag":"etag-123","metadata":{"a-key":"a-val","z-key":"z-val"},"modified":1700000000,"version":1}"#
         );
         assert_eq!(decode(&enc).unwrap().unwrap(), meta);
+
+        let mut incomplete = serde_json::to_value(&meta).unwrap();
+        incomplete.as_object_mut().unwrap().remove("checksums");
+        let mut bytes = S3_METADATA_MAGIC.to_vec();
+        serde_json::to_writer(&mut bytes, &incomplete).unwrap();
+        assert!(decode(&bytes).is_err());
+        assert!(validate_application_metadata(&bytes).is_err());
 
         let mut obj = mk_obj(1, "sample.txt", enc, Some(1_700_000_999));
         let from_obj = decode_object(&obj).unwrap();

@@ -61,9 +61,8 @@ impl EmailDomainPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenantRecord {
     pub tenant: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub display_name: Option<String>,
-    #[serde(default)]
     pub email_policy: EmailDomainPolicy,
     pub created_at_ms: u64,
 }
@@ -92,11 +91,9 @@ pub struct OAuthClientRecord {
     pub confidential: bool,
     pub redirect_uris: Vec<String>,
     pub allowed_scopes: Vec<String>,
-    #[serde(default)]
     pub principal_tags: BTreeMap<String, String>,
-    #[serde(default)]
     pub transitive_tag_keys: Vec<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub revocation_webhook_url: Option<String>,
     pub enabled: bool,
     pub created_at_ms: u64,

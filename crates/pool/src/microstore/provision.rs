@@ -85,26 +85,6 @@ pub fn open_primary_shard_store(
     Ok(store)
 }
 
-pub(super) struct OpenDiskMode<'a> {
-    pub skip_first: bool,
-    pub catalog: Option<&'a Store>,
-}
-impl<'a> OpenDiskMode<'a> {
-    pub(super) fn standalone() -> Self {
-        Self {
-            skip_first: false,
-            catalog: None,
-        }
-    }
-
-    pub(super) fn anchored(catalog: &'a Store, skip_first: bool) -> Self {
-        Self {
-            catalog: Some(catalog),
-            skip_first,
-        }
-    }
-}
-
 pub(super) fn open_disk_shards(
     config: &MicroStoreConfig,
     disk: DiskSpec,
@@ -112,10 +92,10 @@ pub(super) fn open_disk_shards(
     fabric: Option<&Arc<SlabFabric>>,
     memory_budget: &Arc<MemoryBudget>,
     next_shard_id: &mut u32,
-    mode: OpenDiskMode<'_>,
+    skip_first: bool,
 ) -> Result<Vec<MicroStoreShard>> {
     let count = config.shard_count_for(&disk)?;
-    let start_idx = usize::from(mode.skip_first);
+    let start_idx = usize::from(skip_first);
     let mut created = Vec::with_capacity(count.saturating_sub(start_idx));
     let mut id_cursor = *next_shard_id;
     let media_class = disk.media_class;
@@ -134,7 +114,6 @@ pub(super) fn open_disk_shards(
                 config.limits.clone(),
                 fabric.cloned(),
                 &config.runtime_profile,
-                mode.catalog,
             )
         })?;
         let owner = Arc::new(owner);
@@ -265,22 +244,14 @@ fn open_or_create_owner(
     limits: Limits,
     fabric: Option<Arc<SlabFabric>>,
     profile: &StoreRuntimeProfile,
-    catalog: Option<&Store>,
 ) -> Result<Owner> {
     let Some(primary) = paths.first() else {
         return Err(Error::InvalidArgument(
             "micro-store shard requires at least one device path".into(),
         ));
     };
-    let open = || {
-        Owner::open_for_serving_with_profile(
-            paths,
-            limits.clone(),
-            fabric.clone(),
-            profile,
-            catalog,
-        )
-    };
+    let open =
+        || Owner::open_for_serving_with_profile(paths, limits.clone(), fabric.clone(), profile);
     match fs::metadata(primary) {
         Ok(meta) if meta.is_file() => open(),
         Ok(_) => match open() {

@@ -16,7 +16,6 @@ use transport::http_client::{
 };
 use zeroize::Zeroizing;
 mod credentials;
-use credentials::Credential;
 pub(crate) use credentials::EmbeddingSecrets;
 
 const MAX_EMBED_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -67,7 +66,10 @@ pub struct OpenAiCompatible {
     spec: EmbeddingProviderSpec,
     endpoint_url: String,
     model: String,
-    credential: Option<Credential>,
+    secrets: Arc<EmbeddingSecrets>,
+    bucket: String,
+    source: contracts::auto_rag::SourceOwner,
+    reference: contracts::auto_rag::SecretRef,
     dimensions: usize,
     allow_local_loopback: bool,
     timeout: Duration,
@@ -79,6 +81,9 @@ impl OpenAiCompatible {
     pub(super) fn from_spec(
         spec: EmbeddingProviderSpec,
         runtime: tokio::runtime::Handle,
+        secrets: Arc<EmbeddingSecrets>,
+        bucket: &str,
+        source: contracts::auto_rag::SourceOwner,
     ) -> Result<Self> {
         let EmbeddingProviderKind::OpenAiCompatible {
             endpoint_url,
@@ -95,10 +100,10 @@ impl OpenAiCompatible {
         Ok(Self {
             endpoint_url: endpoint_url.clone(),
             model: model.clone(),
-            credential: credentials.clone().map(|reference| Credential {
-                reference,
-                scope: None,
-            }),
+            secrets,
+            bucket: bucket.into(),
+            source,
+            reference: credentials.clone(),
             dimensions: spec.dims,
             allow_local_loopback,
             spec,
@@ -128,33 +133,20 @@ impl OpenAiCompatible {
         Ok(self)
     }
 
-    pub(crate) fn with_credentials(
-        mut self,
-        client: Arc<EmbeddingSecrets>,
-        bucket: &str,
-        source: contracts::auto_rag::SourceOwner,
-    ) -> Self {
-        if let Some(credential) = &mut self.credential {
-            credential.scope = Some((client, bucket.into(), source));
-        }
-        self
-    }
-
     fn post_json(&self, body: Vec<u8>) -> Result<Bytes> {
-        let mut req = HttpRequest::post(&self.endpoint_url)
+        let token = self
+            .secrets
+            .token(&self.bucket, &self.source, &self.reference)?;
+        let req = HttpRequest::post(&self.endpoint_url)
             .header("Content-Type", "application/json")
             .map_err(|e| Error::Backend(e.to_string().into()))?
             .header("Accept", "application/json")
             .map_err(|e| Error::Backend(e.to_string().into()))?
             .body(Bytes::from(body))
             .timeout(self.timeout)
-            .max_response_bytes(MAX_EMBED_RESPONSE_BYTES);
-        if let Some(credential) = &self.credential {
-            let token = credential.resolve()?;
-            req = req
-                .bearer_auth(token.as_str())
-                .map_err(|_| Error::backend_message("CredentialError"))?;
-        }
+            .max_response_bytes(MAX_EMBED_RESPONSE_BYTES)
+            .bearer_auth(token.as_str())
+            .map_err(|_| Error::backend_message("CredentialError"))?;
 
         let resp = self
             .client
@@ -183,10 +175,7 @@ impl fmt::Debug for OpenAiCompatible {
         f.debug_struct("OpenAiCompatible")
             .field("endpoint_url", &self.endpoint_url)
             .field("model", &self.model)
-            .field(
-                "credential",
-                &self.credential.as_ref().map(|_| "[REDACTED]"),
-            )
+            .field("credential", &"[REDACTED]")
             .field("dimensions", &self.dimensions)
             .field("allow_local_loopback", &self.allow_local_loopback)
             .field("timeout", &self.timeout)
@@ -290,8 +279,8 @@ mod runtime_hygiene_tests {
             .enable_all()
             .build()
             .unwrap();
-        let emb = OpenAiCompatible::from_spec(
-            tests::ecfg(format!("http://{addr}/v1/embeddings"), None, 2),
+        let emb = tests::client(
+            tests::ecfg(format!("http://{addr}/v1/embeddings"), 2),
             mt.handle().clone(),
         )?;
         mt.block_on(async {

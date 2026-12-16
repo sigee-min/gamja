@@ -3,8 +3,6 @@ use crate::{format::*, store::export_identity_in};
 use ::model::{DatasetId, Error, PreparedReceipt, Result};
 use contracts::files::FileKind;
 
-pub use crate::trees::snapshot_visible_file_bytes;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiptReason {
     Live,

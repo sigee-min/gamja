@@ -92,7 +92,6 @@ pub struct CreateGenerationTableCmd {
     pub schema: contracts::table::TableSchema,
     pub generation: contracts::table::TableGeneration,
     pub directory: contracts::table::PartitionDirectorySnapshot,
-    #[serde(default)]
     pub replica_groups: Vec<contracts::controller::ReplicaGroupRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<AuditInput>,

@@ -62,7 +62,6 @@ pub struct TableSplitOp {
     pub owner_token: u64,
     pub table_id: TableId,
     pub expected_epoch: u64,
-    #[serde(default)]
     pub expected_schema_version: u64,
     pub source_partition: contracts::table::PartitionRange,
     pub source_group: ReplicaGroupRecord,
@@ -233,7 +232,6 @@ pub enum ControllerCommand {
     CommitFailoverUpdate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group_update: Option<Box<ReplicaGroupRecord>>,
-        #[serde(default)]
         agent_updates: Vec<AgentRoleUpdate>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,
@@ -249,7 +247,6 @@ pub enum ControllerCommand {
     CreateTable {
         schema: Box<TableSchema>,
         directory: Box<PartitionDirectorySnapshot>,
-        #[serde(default)]
         replica_groups: Vec<ReplicaGroupRecord>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,
@@ -328,7 +325,6 @@ pub enum ControllerCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         op_id: Option<std::num::NonZeroU64>,
         directory: Box<PartitionDirectorySnapshot>,
-        #[serde(default)]
         replica_groups: Box<[ReplicaGroupRecord]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,

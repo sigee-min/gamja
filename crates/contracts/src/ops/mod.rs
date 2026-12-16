@@ -56,12 +56,6 @@ pub const SNAP_SCHED_STATE_PREFIX: &[u8] = b"\x82ops/snap_sched/";
 pub const ILM_COLD_MARKER_PREFIX: &[u8] = b"\x82ops/ilm/cold/";
 /// Replicated quota ledger: dataset ID -> logical byte total.
 pub const QUOTA_DATASET_BYTES_PREFIX: &[u8] = b"\x82ops/quota/ds_bytes/";
-/// Store-wide marker: every dataset with checkpointed bytes has its `QUOTA_DATASET_BYTES` baseline.
-///
-/// Written by the owning Pool at open, before journal recovery or any accounted mutation, from the
-/// checkpointed metadata snapshot. A missing counter is a valid zero baseline only while this
-/// marker exists; counter staging fails closed otherwise.
-pub const QUOTA_BASELINE_READY_KEY: &[u8] = b"\x82ops/quota/baseline_ready";
 /// Fixed encoded byte length of a per-dataset logical byte counter key.
 pub const QUOTA_DATASET_BYTES_KEY_LEN: usize = QUOTA_DATASET_BYTES_PREFIX.len() + 8;
 
@@ -105,7 +99,6 @@ pub(crate) fn is_replicated_ops_key(key: &[u8]) -> bool {
     key.starts_with(SNAP_SCHED_STATE_PREFIX)
         || key.starts_with(ILM_COLD_MARKER_PREFIX)
         || key.starts_with(QUOTA_DATASET_BYTES_PREFIX)
-        || key == QUOTA_BASELINE_READY_KEY
 }
 
 #[cfg(test)]
