@@ -90,7 +90,8 @@ async fn group_create_concurrent_requests_store_only_the_winner() -> Result<()> 
 }
 
 #[tokio::test]
-async fn historical_scim_rows_keep_private_fields_and_members_across_writers() -> Result<()> {
+async fn scim_rows_require_status_and_keep_private_fields_and_members_across_writers() -> Result<()>
+{
     use contracts::table::ConditionExpr;
     use http_body_util::BodyExt;
     use serde_json::{Value, json};
@@ -122,16 +123,12 @@ async fn historical_scim_rows_keep_private_fields_and_members_across_writers() -
         }),
         |_| {},
     )?;
-    dir.store.put_json_if_absent(
-        table,
-        user,
-        SK_META,
-        &json!({
-            "user_id":"alice", "tenant":"root", "password_hash":"sensitive",
-            "future_private":"opaque", "email":"old@example.test", "email_verified":true
-        }),
-        |_| {},
-    )?;
+    let mut alice = json!({
+        "user_id":"alice", "tenant":"root", "password_hash":"sensitive",
+        "future_private":"opaque", "email":"old@example.test", "email_verified":true
+    });
+    dir.store
+        .put_json_if_absent(table, user, SK_META, &alice, |_| {})?;
     let mut actions = Vec::new();
     auth::scim::append_scim_lookup_actions(
         table,
@@ -144,7 +141,7 @@ async fn historical_scim_rows_keep_private_fields_and_members_across_writers() -
         items: actions,
         client_request_token: None,
     })?;
-    let scim = async |path: &str, field: &str, value: Value| {
+    let patch = async |path: &str, field: &str, value: Value| {
         let request = hyper::Request::patch(format!("/scim/v2/{path}"))
             .header("authorization", format!("Bearer {TOKEN}"))
             .header("content-type", "application/scim+json")
@@ -156,8 +153,7 @@ async fn historical_scim_rows_keep_private_fields_and_members_across_writers() -
                 .to_string(),
             )))
             .unwrap();
-        let response = h
-            .svc
+        h.svc
             .authority
             .handle_buffered_http_request(
                 request,
@@ -165,7 +161,17 @@ async fn historical_scim_rows_keep_private_fields_and_members_across_writers() -
                     std::net::Ipv4Addr::LOCALHOST.into(),
                 ),
             )
-            .await;
+            .await
+    };
+    let before = dir.store.get_item(table, user, SK_META)?.unwrap();
+    let denied = patch("Users/alice", "displayName", json!("Alice")).await;
+    assert_eq!(denied.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(dir.store.get_item(table, user, SK_META)?, Some(before));
+
+    alice["status"] = json!("active");
+    dir.store.put_json(table, user, SK_META, &alice, |_| {})?;
+    let scim = async |path: &str, field: &str, value: Value| {
+        let response = patch(path, field, value).await;
         assert_eq!(response.status(), http::StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let view: Value = serde_json::from_slice(&body).unwrap();
