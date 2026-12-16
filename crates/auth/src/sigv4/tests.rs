@@ -1090,3 +1090,79 @@ fn repeated_control_headers_are_rejected_before_grouping() {
         );
     }
 }
+
+#[test]
+fn malformed_scopes_fail_closed_for_header_and_presigned_verification() {
+    let verifier = SigV4Verifier::new("us-east-1", &["s3"], 300);
+    let base_headers = signed_headers("s3", "GET", "/", "", &[]);
+    let sig_hex = "00".repeat(32);
+
+    for bad_scope in [
+        "AK/20231114/s3/aws4_request",
+        "AK/20231114/us-east-1/s3/aws4_request/extra",
+        "AK/20231114//s3/aws4_request",
+        "AK//us-east-1/s3/aws4_request",
+        "/20231114/us-east-1/s3/aws4_request",
+        "AK/20231114/us-east-1//aws4_request",
+        "AK/20231114/us-east-1/s3/wrong",
+    ] {
+        let mut h = base_headers.clone();
+        h.insert(
+            "authorization",
+            format!(
+                "AWS4-HMAC-SHA256 Credential={bad_scope}, SignedHeaders=host;x-amz-date, Signature={sig_hex}"
+            )
+            .parse()
+            .unwrap(),
+        );
+        assert_eq!(
+            verifier
+                .parse_and_validate_at(req("GET", "/", "", &h, &[]), NOW)
+                .unwrap_err()
+                .kind,
+            SigV4ErrorKind::InvalidScope,
+            "header scope {bad_scope:?} must fail with InvalidScope"
+        );
+
+        let query = format!(
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={bad_scope}&X-Amz-Date={AMZ_DATE}&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature={sig_hex}"
+        );
+        let mut presign_headers = HeaderMap::new();
+        presign_headers.insert("host", "127.0.0.1:8000".parse().unwrap());
+        assert_eq!(
+            verifier
+                .parse_and_validate_presigned_at(
+                    SigV4PresignedRequest {
+                        method: "GET",
+                        path: "/",
+                        query: &query,
+                        headers: &presign_headers,
+                        max_expires_secs: 60,
+                        allowed_payload_hashes: &[UNSIGNED_PAYLOAD],
+                    },
+                    NOW,
+                )
+                .unwrap_err()
+                .kind,
+            SigV4ErrorKind::InvalidScope,
+            "presigned scope {bad_scope:?} must fail with InvalidScope"
+        );
+    }
+
+    let mut dup_cred = base_headers.clone();
+    dup_cred.insert(
+        "authorization",
+        format!(
+            "AWS4-HMAC-SHA256 Credential={AK}/20231114/us-east-1/s3/aws4_request, Credential={AK}/20231114/us-east-1/s3/aws4_request, SignedHeaders=host, Signature={sig_hex}"
+        )
+        .parse()
+        .unwrap(),
+    );
+    assert_eq!(
+        verifier
+            .parse_and_validate_at(req("GET", "/", "", &dup_cred, &[]), NOW)
+            .unwrap_err()
+            .kind,
+        SigV4ErrorKind::MalformedAuthorization
+    );
+}

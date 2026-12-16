@@ -318,14 +318,11 @@ fn route_control(
                 && !req.console_session_present
                 && req.query.is_none()
                 && req.authorization.is_some_and(|auth| {
-                    auth.split(',').any(|part| {
-                        part.trim()
-                            .strip_prefix("SignedHeaders=")
-                            .is_some_and(|names| {
-                                names
-                                    .split(';')
-                                    .any(|h| h == contracts::headers::STACK_MUTATION)
-                            })
+                    contracts::sigv4::parse_authorization_header(auth).is_ok_and(|parsed| {
+                        parsed
+                            .signed_headers
+                            .split(';')
+                            .any(|h| h == contracts::headers::STACK_MUTATION)
                     })
                 })
                 && let Some(path) = req.path.strip_prefix("/auth/v1/authz/")

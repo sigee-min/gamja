@@ -11,6 +11,7 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use contracts::ssrf::{is_loopback_ip, is_obfuscated_numeric_host};
 use model::{Error, Result, time::now_ms};
+#[cfg(any(test, feature = "test-support"))]
 use parking_lot::Mutex;
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use serde::{Deserialize, Serialize};
@@ -593,11 +594,13 @@ impl MailSender for HttpWebhookMailSender {
 }
 
 /// Deterministic in-memory `MailSender` for unit and integration testing.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub struct InMemoryMailSender {
     pub sent: Mutex<Vec<MailMessage>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[async_trait::async_trait]
 impl MailSender for InMemoryMailSender {
     async fn send(&self, msg: &MailMessage) -> Result<()> {

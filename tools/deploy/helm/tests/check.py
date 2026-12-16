@@ -22,6 +22,13 @@ CSI_CHART = HELM_CHART / "charts" / "csi"
 OPERATOR_CHART = HELM_CHART / "charts" / "operator"
 SECCOMP_PROFILE = DEPLOY / "seccomp" / "gamja-io_uring.json"
 SECCOMP_INSTALLER = DEPLOY / "seccomp" / "install-io_uring-profile.sh"
+OBSERVABILITY_DIR = DEPLOY / "observability"
+GRAFANA_DASHBOARDS = (
+    ("overview", "grafana-cluster-overview.json"),
+    ("storage", "grafana-storage-engine-deep-dive.json"),
+    ("table-vec", "grafana-table-vector-and-gateways.json"),
+)
+PROMETHEUS_ALERTS = OBSERVABILITY_DIR / "prometheus-alerts.yaml"
 IO_URING_SECCOMP = {"type": "Localhost", "localhostProfile": "gamja/gamja-io_uring.json"}
 # Pods whose binary opens a `volume` device (io_uring), by chart and component label.
 IO_URING_COMPONENTS = {
@@ -1168,6 +1175,7 @@ def check_app_version_image_tags():
 
         verify_chart(helm_tgz, HELM_CHART, "gamja")
         verify_chart(ctrl_tgz, CTRL_CHART, "gamja-controller")
+        check_observability_assets(helm_tgz, seccomp_chart=HELM_CHART)
 
         pkg_values = {
             "csi": {"enabled": True, **csi_base},
@@ -1199,6 +1207,43 @@ def check_app_version_image_tags():
         pkg_ctrl_by_id = {(d["kind"], d["metadata"]["name"]): d for d in pkg_ctrl_docs}
         pkg_ctrl_img = pkg_ctrl_by_id[("StatefulSet", "test-controller")]["spec"]["template"]["spec"]["containers"][0]["image"]
         assert pkg_ctrl_img == f"ghcr.io/gldscc/gamja-controller:{release_ver}", pkg_ctrl_img
+
+
+def check_observability_assets(chart: Path = HELM_CHART, *, seccomp_chart: Path | None = None):
+    """Verify observability symlinks, all 3 Grafana dashboards, and all 11 PrometheusRule alerts."""
+    for _, filename in GRAFANA_DASHBOARDS:
+        link = HELM_CHART / "dashboards" / filename
+        source = OBSERVABILITY_DIR / filename
+        assert link.is_symlink() and link.resolve() == source, f"{link} must be a symlink to {source}"
+    alerts_link = HELM_CHART / "files" / "observability" / PROMETHEUS_ALERTS.name
+    assert alerts_link.is_symlink() and alerts_link.resolve() == PROMETHEUS_ALERTS, (
+        f"{alerts_link} must be a symlink to {PROMETHEUS_ALERTS}"
+    )
+
+    docs = render(
+        {"observability": {"grafanaDashboards": {"enabled": True}, "prometheusRule": {"enabled": True}}},
+        chart=chart,
+        seccomp_chart=seccomp_chart or HELM_CHART,
+    )
+    dash_cms = [d for d in all_of(docs, "ConfigMap") if "-dash-" in d["metadata"]["name"]]
+    assert len(dash_cms) == 3, [d["metadata"]["name"] for d in dash_cms]
+    for suffix, filename in GRAFANA_DASHBOARDS:
+        cm = one(docs, "ConfigMap", suffix=f"-dash-{suffix}")
+        assert cm["metadata"]["labels"]["grafana_dashboard"] == "1"
+        assert list(cm["data"]) == [filename], cm["data"].keys()
+        expected = (OBSERVABILITY_DIR / filename).read_text()
+        assert cm["data"][filename] == expected, f"{chart}: rendered {filename} diverges from observability source"
+        json.loads(cm["data"][filename])
+
+    pr = one(docs, "PrometheusRule", suffix="-alerts")
+    expected_alert_doc, = json.loads(
+        run(["ruby", "-e", RUBY_YAML_JSON], source=PROMETHEUS_ALERTS.read_text()).stdout
+    )
+    assert pr["spec"] == expected_alert_doc["spec"], f"{chart}: rendered PrometheusRule spec diverges"
+    rules = [rule for group in pr["spec"]["groups"] for rule in group["rules"]]
+    assert len(rules) == 11, [r.get("alert") for r in rules]
+    assert all("{{ $labels.instance }}" in r["annotations"]["summary"] for r in rules), rules
+    assert any("{{ $value | humanizePercentage }}" in r["annotations"]["description"] for r in rules), rules
 
 
 def check_agent_gateway_sqs_rdb_parity():
@@ -1664,6 +1709,7 @@ def main():
 
     check_seccomp_provisioners()
     check_installer_script_rejects_fixed_tmp()
+    check_observability_assets()
     check_app_version_image_tags()
     check_agent_gateway_sqs_rdb_parity()
     csi_rejections = check_csi_chart(bin_dir, binaries)

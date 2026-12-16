@@ -1,4 +1,5 @@
 use contracts::public_api::{STS_PATH, ServiceId};
+use contracts::sigv4::{SIGV4_ALGORITHM, parse_authorization_header, parse_credential_scope};
 use contracts::table::denial::validate_request_id;
 use std::borrow::Cow;
 
@@ -309,9 +310,9 @@ pub(super) struct RoutingSignals<'a> {
 impl<'a> RoutingSignals<'a> {
     pub(super) fn new(authorization: Option<&'a str>, query: Option<&str>) -> Self {
         // A valid header also rules out unsigned and cookie-only denial routing.
-        if let Some(service) = authorization.and_then(extract_auth_header_sigv4_service) {
+        if let Some(auth) = authorization.and_then(|raw| parse_authorization_header(raw).ok()) {
             return Self {
-                service: Some(Cow::Borrowed(service)),
+                service: Some(Cow::Borrowed(auth.scope.service)),
                 unsigned: false,
                 presign_marker: false,
             };
@@ -324,7 +325,7 @@ impl<'a> RoutingSignals<'a> {
                 #[cfg(test)]
                 DECODED_PAIRS.set(DECODED_PAIRS.get() + 1);
                 match key.as_str() {
-                    "X-Amz-Algorithm" if value == "AWS4-HMAC-SHA256" => algorithm = true,
+                    "X-Amz-Algorithm" if value == SIGV4_ALGORITHM => algorithm = true,
                     "X-Amz-Credential" => credential = Some(value),
                     "X-Amz-Signature" => signature = true,
                     _ => {}
@@ -334,8 +335,8 @@ impl<'a> RoutingSignals<'a> {
         let service = credential
             .as_deref()
             .filter(|_| algorithm)
-            .and_then(parse_credential_service)
-            .map(|s| Cow::Owned(s.to_owned()));
+            .and_then(|cred| parse_credential_scope(cred).ok())
+            .map(|scope| Cow::Owned(scope.service.to_owned()));
         Self {
             unsigned: authorization.is_none() && service.is_none(),
             service,
@@ -354,35 +355,6 @@ pub fn extract_sigv4_service<'a>(
     query: Option<&'a str>,
 ) -> Option<Cow<'a, str>> {
     RoutingSignals::new(authorization, query).service
-}
-
-fn extract_auth_header_sigv4_service(auth: &str) -> Option<&str> {
-    let trimmed = auth.trim();
-    if !trimmed.starts_with("AWS4-HMAC-SHA256") {
-        return None;
-    }
-    let cred_idx = trimmed.find("Credential=")?;
-    let rest = &trimmed[cred_idx + "Credential=".len()..];
-    let cred = rest.split([',', ' ']).next()?;
-    parse_credential_service(cred)
-}
-
-/// Parse decoded `<access_key>/<date>/<region>/<service>/aws4_request`.
-fn parse_credential_service(cred: &str) -> Option<&str> {
-    let mut parts = cred.split('/');
-    let ak = parts.next()?;
-    let _date = parts.next()?;
-    let _region = parts.next()?;
-    let svc = parts.next()?;
-    let terminator = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    if !ak.is_empty() && !svc.is_empty() && terminator == "aws4_request" {
-        Some(svc)
-    } else {
-        None
-    }
 }
 
 pub(super) fn query_has_cache_cluster_action(query: Option<&str>) -> bool {

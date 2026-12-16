@@ -31,7 +31,7 @@ pub fn authorization_access_key(headers: &HeaderMap) -> Result<Option<&str>, Sig
 }
 
 /// SigV4 signing algorithm identifier.
-pub const SIGV4_ALGORITHM: &str = "AWS4-HMAC-SHA256";
+pub use contracts::sigv4::SIGV4_ALGORITHM;
 /// Special `x-amz-content-sha256` value indicating an unsigned payload.
 pub const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 

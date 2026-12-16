@@ -21,11 +21,13 @@ pub trait PostingStorage {
 }
 
 /// Simple in-memory [`PostingStorage`] implementation for tests and microbenchmarks.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default, Clone)]
 pub struct InMemoryPostingStorage {
     lists: BTreeMap<PostingListId, PostingList>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl InMemoryPostingStorage {
     /// Creates an empty in-memory posting storage.
     pub fn new() -> Self {
@@ -58,6 +60,7 @@ impl InMemoryPostingStorage {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl PostingStorage for InMemoryPostingStorage {
     fn load_list(&mut self, list_id: PostingListId) -> Result<PostingList> {
         self.lists.get(&list_id).cloned().ok_or(Error::NotFound)

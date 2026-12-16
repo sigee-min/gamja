@@ -1144,3 +1144,64 @@ fn stack_iam_routes_only_exact_console_operations() {
         }
     }
 }
+
+#[test]
+fn sigv4_scope_parsing_matches_canonical_rules_for_valid_and_malformed_inputs() {
+    assert_eq!(
+        extract_sigv4_service(
+            Some(
+                "AWS4-HMAC-SHA256 Credential=AKIA/20261209/eu-west-1/s3/aws4_request, SignedHeaders=host, Signature=deadbeef"
+            ),
+            None
+        )
+        .as_deref(),
+        Some("s3")
+    );
+    assert_eq!(
+        extract_sigv4_service(
+            None,
+            Some(
+                "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIA%2F20261209%2Feu-west-1%2Fdynamodb%2Faws4_request"
+            )
+        )
+        .as_deref(),
+        Some("dynamodb")
+    );
+
+    for bad_scope in [
+        "AKIA/20261209/s3/aws4_request", // missing region (4 components)
+        "AKIA/20261209/us-east-1/s3/aws4_request/more", // 6 components
+        "AKIA/20261209//s3/aws4_request", // empty region
+        "AKIA//us-east-1/s3/aws4_request", // empty date
+        "/20261209/us-east-1/s3/aws4_request", // empty access key
+        "AKIA/20261209/us-east-1//aws4_request", // empty service
+        "AKIA/20261209/us-east-1/s3/not_aws4", // wrong terminator
+    ] {
+        let header = format!(
+            "AWS4-HMAC-SHA256 Credential={bad_scope}, SignedHeaders=host, Signature=deadbeef"
+        );
+        assert_eq!(
+            extract_sigv4_service(Some(&header), None),
+            None,
+            "header scope {bad_scope:?} must be rejected"
+        );
+        let query = format!("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={bad_scope}");
+        assert_eq!(
+            extract_sigv4_service(None, Some(&query)),
+            None,
+            "presigned scope {bad_scope:?} must be rejected"
+        );
+    }
+
+    for bad_header in [
+        "AWS4-HMAC-SHA256X Credential=AKIA/20261209/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=ab",
+        "AWS4-HMAC-SHA256 Credential=AKIA/20261209/us-east-1/s3/aws4_request",
+        "AWS4-HMAC-SHA256 Credential=AKIA/20261209/us-east-1/s3/aws4_request, Credential=AKIA/20261209/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=ab",
+    ] {
+        assert_eq!(
+            extract_sigv4_service(Some(bad_header), None),
+            None,
+            "malformed header {bad_header:?} must be rejected"
+        );
+    }
+}

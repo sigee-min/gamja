@@ -35,7 +35,7 @@ Rendered resources when enabled:
 | --- | --- | --- |
 | `observability.serviceMonitor.enabled=true` | `monitoring.coreos.com/v1` `ServiceMonitor` | Scrapes `:9090` (`/metrics`) across `agent` (via headless Service so fenced/unready pods stay observable without duplicate scraping), `console`, `autopilot`, and all enabled protocol gateways (`gw-s3`, `gw-nfs`, `gw-registry`, `gw-webdav`, `gw-table`). |
 | `observability.prometheusRule.enabled=true` | `monitoring.coreos.com/v1` `PrometheusRule` | Installs the full Gamja alert rule set matching [`prometheus-alerts.yaml`](prometheus-alerts.yaml). |
-| `observability.grafanaDashboards.enabled=true` | 3 `ConfigMap`s (`grafana_dashboard: "1"`) | Loads byte-identical copies of all 3 JSON dashboards from `tools/deploy/helm/dashboards/` for Grafana sidecar auto-discovery (supports optional `folderAnnotation` / `folder`). |
+| `observability.grafanaDashboards.enabled=true` | 3 `ConfigMap`s (`grafana_dashboard: "1"`) | Loads all 3 JSON dashboards via relative symlinks in `tools/deploy/helm/dashboards/` pointing to `tools/deploy/observability/` for Grafana sidecar auto-discovery (supports optional `folderAnnotation` / `folder`). |
 
 > When `networkPolicy.enabled=true`, allow your Prometheus namespace/pods via `networkPolicy.metricsNamespaceSelector` / `networkPolicy.metricsPodSelector` or `networkPolicy.metricsCIDRs` so Prometheus can reach `:9090`.
 
@@ -84,7 +84,7 @@ Covered alert rules (11 rules across 4 groups):
 
 ## 4. Grafana Dashboard Inventory
 
-All 3 dashboards live in `tools/deploy/observability/` (and byte-identical copies in `tools/deploy/helm/dashboards/` for Helm sidecar provisioning) and cross-link via the `gamja` dashboard tag:
+All 3 dashboards live in `tools/deploy/observability/` (linked via relative symlinks from `tools/deploy/helm/dashboards/` for Helm sidecar provisioning) and cross-link via the `gamja` dashboard tag:
 
 | Dashboard | File | UID | Variables | Coverage |
 | --- | --- | --- | --- | --- |

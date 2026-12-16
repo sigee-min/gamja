@@ -6,6 +6,7 @@ mod pipeline;
 mod preauth;
 mod session;
 
+pub use gateway_kit::{PreAuthLease, PreAuthMemoryBudget};
 pub use preauth::{PREAUTH_MAX_REQUEST_BYTES, PREAUTH_MIN_CONN_CHARGE};
 
 use crate::{
@@ -20,7 +21,7 @@ use std::{
     net::IpAddr,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -44,94 +45,6 @@ pub const DEFAULT_MAX_PIPELINE_BYTES: usize = 1024 * 1024;
 /// worker stops executing a pipeline chunk once its encoded replies reach it, so buffered
 /// output never exceeds this mark plus one reply.
 pub const DEFAULT_MAX_OUTPUT_BUFFER_BYTES: usize = 256 * 1024;
-
-/// Lock-free process-wide memory budget for in-flight unauthenticated RESP buffers.
-#[derive(Debug)]
-pub struct PreAuthMemoryBudget {
-    limit: usize,
-    used: AtomicUsize,
-}
-
-impl PreAuthMemoryBudget {
-    pub const fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            used: AtomicUsize::new(0),
-        }
-    }
-
-    pub const fn limit(&self) -> usize {
-        self.limit
-    }
-
-    pub fn used(&self) -> usize {
-        self.used.load(Ordering::Acquire)
-    }
-
-    pub fn lease(self: &Arc<Self>) -> PreAuthLease {
-        PreAuthLease {
-            budget: Arc::clone(self),
-            reserved: 0,
-        }
-    }
-}
-
-/// Owned RAII reservation against a [`PreAuthMemoryBudget`]; releases remaining bytes on drop.
-#[derive(Debug)]
-pub struct PreAuthLease {
-    budget: Arc<PreAuthMemoryBudget>,
-    reserved: usize,
-}
-
-impl PreAuthLease {
-    pub fn reserved(&self) -> usize {
-        self.reserved
-    }
-
-    /// Resize this lease's reservation to exactly `target` bytes. Growth fails closed
-    /// (returning `false`, reservation unchanged) if it would exceed the shared limit;
-    /// shrinking always succeeds.
-    #[must_use]
-    pub fn try_resize(&mut self, target: usize) -> bool {
-        if target <= self.reserved {
-            self.shrink_to(target);
-            return true;
-        }
-        let delta = target - self.reserved;
-        let updated = self
-            .budget
-            .used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                cur.checked_add(delta)
-                    .filter(|&next| next <= self.budget.limit)
-            });
-        if updated.is_ok() {
-            self.reserved = target;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Release reservation down to `target` bytes (no-op if already at or below it).
-    pub fn shrink_to(&mut self, target: usize) {
-        if target < self.reserved {
-            let to_release = self.reserved - target;
-            self.reserved = target;
-            self.budget.used.fetch_sub(to_release, Ordering::AcqRel);
-        }
-    }
-
-    pub fn release_all(&mut self) {
-        self.shrink_to(0);
-    }
-}
-
-impl Drop for PreAuthLease {
-    fn drop(&mut self) {
-        self.release_all();
-    }
-}
 
 /// Resource bounds applied to every accepted `:6379` RESP connection.
 #[derive(Clone, Debug)]

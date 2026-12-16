@@ -86,6 +86,7 @@ pub mod shard;
 mod shared_ids;
 #[cfg(feature = "control")]
 pub mod shield;
+pub mod sigv4;
 #[cfg(feature = "object")]
 mod sql_value;
 pub mod stream_admission;
