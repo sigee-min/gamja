@@ -21,7 +21,7 @@ pub(crate) fn destination<P: std::borrow::Borrow<ServiceCall>>(
     };
     match c.kind {
         Kind::IamPolicy | Kind::IamRole => iam,
-        Kind::Function | Kind::FunctionCode => function,
+        Kind::Function | Kind::FunctionCode | Kind::EventSourceMapping => function,
         Kind::KvCluster => (PeerRole::GatewayKvstore, wire::table::PATH_PLATFORM_RPC),
         Kind::RdbDatabase | Kind::RdbRole => (PeerRole::GatewayRdb, wire::table::PATH_PLATFORM_RPC),
         Kind::Table => (PeerRole::GatewayTable, wire::table::PATH_OP),

@@ -14,12 +14,14 @@ use gamja_controller::{
         DEFAULT_HEARTBEAT_INTERVAL_MS,
     },
 };
+use gateway_kit::http::{ClusterTlsReloader, ClusterTlsSlot};
 use model::{Result, fs::read_text, time::now_secs};
 use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop};
 use serde_json::Value;
 use std::{
+    cell::Cell,
     net::{IpAddr, Ipv4Addr, TcpListener},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use transport::bootstrap::write_pki_files_atomic;
 pub fn free_port() -> u16 {
@@ -102,4 +104,47 @@ pub fn prepare(
     )?;
 
     Ok((ctrl_cfg, ca, ctrl_seed))
+}
+
+#[allow(dead_code)]
+pub struct LeafIssuer<'a> {
+    dir: &'a Path,
+    ca: &'a CaAuthority,
+    serial: Cell<u64>,
+}
+
+#[allow(dead_code)]
+impl<'a> LeafIssuer<'a> {
+    pub fn new(dir: &'a Path, ca: &'a CaAuthority, start_serial: u64) -> Self {
+        Self {
+            dir,
+            ca,
+            serial: Cell::new(start_serial),
+        }
+    }
+
+    pub fn ca_bytes(&self) -> &[u8] {
+        self.ca.cert_pem().as_bytes()
+    }
+
+    pub fn write_leaf(&self, role: PeerRole, name: &str) -> Result<PathBuf> {
+        let next = self.serial.get() + 1;
+        self.serial.set(next);
+        let path = self.dir.join(name);
+        sign_and_write_leaf(self.ca, &path, next, role, name)?;
+        Ok(path)
+    }
+
+    pub fn material(&self, role: PeerRole, name: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+        let path = self.write_leaf(role, name)?;
+        Ok((
+            model::fs::read_bounded(&path.join("tls.crt"), 65536)?,
+            model::fs::read_bounded(&path.join("tls.key"), 65536)?,
+        ))
+    }
+
+    pub fn tls_slot(&self, role: PeerRole, name: &str) -> Result<ClusterTlsSlot> {
+        let (cert, key) = self.material(role, name)?;
+        ClusterTlsReloader::new().install_material(&cert, &key, self.ca_bytes())
+    }
 }

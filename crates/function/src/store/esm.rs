@@ -7,7 +7,7 @@ pub(crate) use stream::Checkpoint;
 
 use async_trait::async_trait;
 use contracts::{
-    authz::{Partition, parse_arn},
+    authz::parse_arn,
     table::{
         AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition,
         MAX_PLATFORM_WIRE_FRAME_BYTES, PutItemReq, QueryReq, ReturnValues, TransactWriteAction,
@@ -44,18 +44,10 @@ const CLAIM_OWNER_ATTR: &str = "owner_uuid";
 const DISCOVERY_QUERY_LIMIT: usize = MAX_PLATFORM_WIRE_FRAME_BYTES / MAX_ASYNC_PAYLOAD_BYTES - 1;
 
 fn esm_pair_key(record: &EventSourceMappingRecord) -> FunctionResult<String> {
-    let (source, mut target) = record.parsed_arns()?;
-    // The claim's durable key encoding predates canonical record ARNs. Keep exactly
-    // one key per identity: SQS used the AWS account alias, Lambda the namespace.
-    // Re-encoding parsed identities (rather than trying two keys) preserves existing
-    // claims and their transactional uniqueness even when a record's spelling changes.
-    target.partition = Partition::Aws;
-    target.service = target.aws_wire_service().to_owned();
-    let source_key = match record.source {
-        EventSource::Sqs | EventSource::TableStream(_) => source.to_aws_arn(),
-        EventSource::Schedule(_) => source.to_gamja_arn(),
-    };
-    Ok(format!("{source_key}|{}", target.canonical_string()))
+    let (source, target) = record.parsed_arns()?;
+    Ok(contracts::stack_rpc::function::esm_pair_key(
+        &source, &target,
+    ))
 }
 
 fn claim_owner_condition(owner_uuid: &str) -> ConditionExpr {
@@ -517,4 +509,241 @@ fn holds_lease(row: &EsmRow, owner: &str, now_ms: u64) -> bool {
     row.row.record.state == EventSourceMappingState::Enabled
         && row.lease.owner.as_deref() == Some(owner)
         && row.lease.expires_at_ms > now_ms
+}
+
+fn esm_row_image(mut item: Item) -> FunctionResult<contracts::stack_rpc::function::EsmRow> {
+    let lease_expires_at_ms = match item.remove(LEASE_EXPIRES_ATTR) {
+        Some(AttributeValue::N(n)) => n
+            .parse::<u64>()
+            .map_err(|_| service_error("invalid lease expiry in ESM projection"))?,
+        _ => return Err(service_error("missing lease expiry in ESM projection")),
+    };
+    let pending_schedule = match item.remove(PENDING_SCHEDULE_ATTR) {
+        Some(AttributeValue::S(s)) => Some(s),
+        None => None,
+        Some(_) => return Err(service_error("invalid pending schedule in ESM projection")),
+    };
+    let mut take_str = |attr: &str| match item.remove(attr) {
+        Some(AttributeValue::S(s)) => Ok(s),
+        _ => Err(service_error(format!("missing ESM projection attr {attr}"))),
+    };
+    Ok(contracts::stack_rpc::function::EsmRow {
+        payload: take_str(FUNCTION_ROW_PAYLOAD_ATTR)?,
+        etag: take_str("row_etag")?,
+        revision: take_str("revision_id")?,
+        poll_state: take_str(POLL_STATE_ATTR)?,
+        lease_owner: take_str(LEASE_OWNER_ATTR)?,
+        lease_expires_at_ms,
+        pending_schedule,
+    })
+}
+
+fn function_row_image(mut item: Item) -> FunctionResult<contracts::stack_rpc::function::Row> {
+    let mut take_str = |attr: &str| match item.remove(attr) {
+        Some(AttributeValue::S(s)) => Ok(s),
+        _ => Err(service_error(format!(
+            "missing Function projection attr {attr}"
+        ))),
+    };
+    Ok(contracts::stack_rpc::function::Row {
+        payload: take_str(FUNCTION_ROW_PAYLOAD_ATTR)?,
+        revision: take_str("revision_id")?,
+        etag: take_str("row_etag")?,
+    })
+}
+
+impl PlatformFunctionMetadataStore {
+    pub(crate) async fn stack_plan_esm_create(
+        &self,
+        record: EventSourceMappingRecord,
+        expected_fn_instance_id: String,
+    ) -> FunctionResult<contracts::stack_rpc::function::EsmProjection> {
+        use contracts::stack_rpc::function::{EsmParentFence, EsmProjection};
+        self.blocking(move |store| {
+            let fn_key = FunctionKey::new(&record.namespace, &record.function_name);
+            let pair_key = esm_pair_key(&record)?;
+            let parent = store.require_function(&fn_key)?;
+            if parent.record.instance_id != expected_fn_instance_id {
+                return Err(FunctionError::PreconditionFailed(
+                    "bound function instance changed".into(),
+                ));
+            }
+            if store.claim_exists(&record.namespace, &pair_key)? {
+                return Err(duplicate_esm_error(
+                    &record.event_source_arn,
+                    &record.function_arn,
+                ));
+            }
+            let esm_item = store.esm_item(&record, &EsmLease::default(), None)?;
+            let parent_item = store.function_item(fn_key.parent(&store), &parent.record)?;
+            Ok(EsmProjection {
+                uuid: record.uuid,
+                previous_etag: None,
+                previous_revision: None,
+                next: Some(esm_row_image(esm_item)?),
+                parent: Some(EsmParentFence {
+                    instance_id: parent.record.instance_id,
+                    previous_etag: Some(parent.etag),
+                    previous_revision: Some(parent.record.revision_id),
+                    next: Some(function_row_image(parent_item)?),
+                }),
+                checkpoint_shards: Vec::new(),
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn stack_plan_esm_update(
+        &self,
+        ns: &str,
+        uuid: &str,
+        expected_source_arn: &str,
+        expected_fn_name: &str,
+        expected_fn_instance_id: &str,
+        build: impl FnOnce(EventSourceMappingRecord) -> FunctionResult<EventSourceMappingRecord>
+        + Send
+        + 'static,
+    ) -> FunctionResult<contracts::stack_rpc::function::EsmProjection> {
+        use contracts::stack_rpc::function::{EsmParentFence, EsmProjection};
+        let ns = ns.to_owned();
+        let uuid = uuid.to_owned();
+        let expected_source_arn = expected_source_arn.to_owned();
+        let expected_fn_name = expected_fn_name.to_owned();
+        let expected_fn_instance_id = expected_fn_instance_id.to_owned();
+        self.blocking(move |store| {
+            let old = store
+                .read_esm_row(&ns, &uuid)?
+                .ok_or_else(|| not_found("EventSourceMapping", &uuid))?;
+            if old.row.record.state == EventSourceMappingState::Deleting {
+                return Err(not_found("EventSourceMapping", &uuid));
+            }
+            if old.row.record.event_source_arn != expected_source_arn
+                || old.row.record.function_name != expected_fn_name
+                || old.row.record.qualifier.is_some()
+            {
+                return Err(FunctionError::PreconditionFailed(
+                    "event source mapping binding mismatch".into(),
+                ));
+            }
+            let fn_key = FunctionKey::new(&ns, &expected_fn_name);
+            let parent = store.require_function(&fn_key)?;
+            if parent.record.instance_id != expected_fn_instance_id {
+                return Err(FunctionError::PreconditionFailed(
+                    "bound function instance changed".into(),
+                ));
+            }
+            let mut next = build(old.row.record.clone())?;
+            if let (EventSource::Schedule(current), EventSource::Schedule(updated)) =
+                (&old.row.record.source, &mut next.source)
+            {
+                updated.last_fired_ms = current.last_fired_ms;
+            }
+            if let (EventSource::TableStream(current), EventSource::TableStream(updated)) =
+                (&old.row.record.source, &mut next.source)
+            {
+                updated.positions_initialized = current.positions_initialized;
+                updated.drained_shards.clone_from(&current.drained_shards);
+            }
+            let esm_item = store.esm_item(&next, &old.lease, old.pending_schedule.as_ref())?;
+            Ok(EsmProjection {
+                uuid,
+                previous_etag: Some(old.row.etag),
+                previous_revision: Some(old.row.record.revision_id),
+                next: Some(esm_row_image(esm_item)?),
+                parent: Some(EsmParentFence {
+                    instance_id: parent.record.instance_id,
+                    previous_etag: None,
+                    previous_revision: None,
+                    next: None,
+                }),
+                checkpoint_shards: Vec::new(),
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn stack_plan_esm_delete(
+        &self,
+        ns: &str,
+        uuid: &str,
+        expected_source_arn: &str,
+        expected_fn_name: &str,
+    ) -> FunctionResult<contracts::stack_rpc::function::EsmProjection> {
+        use contracts::{
+            stack_rpc::{
+                function::EsmProjection,
+                mutation::{EpochGuards, PUBLICATION_REGISTRY_ITEMS},
+            },
+            table::MAX_TRANSACT_WRITE_ITEMS,
+        };
+        let ns = ns.to_owned();
+        let uuid = uuid.to_owned();
+        let expected_source_arn = expected_source_arn.to_owned();
+        let expected_fn_name = expected_fn_name.to_owned();
+        self.blocking(move |store| {
+            let old = store
+                .read_esm_row(&ns, &uuid)?
+                .ok_or_else(|| not_found("EventSourceMapping", &uuid))?;
+            if old.row.record.event_source_arn != expected_source_arn
+                || old.row.record.function_name != expected_fn_name
+                || old.row.record.qualifier.is_some()
+            {
+                return Err(FunctionError::PreconditionFailed(
+                    "event source mapping binding mismatch".into(),
+                ));
+            }
+            let mut checkpoint_shards = Vec::new();
+            if matches!(old.row.record.source, EventSource::TableStream(_)) {
+                // Reserve slots for ESM row delete, claim delete, epoch guards,
+                // optional operator checks (3), and registry items.
+                const CAPACITY: usize = MAX_TRANSACT_WRITE_ITEMS
+                    - 2
+                    - EpochGuards::MAX_CHECKS
+                    - 3
+                    - PUBLICATION_REGISTRY_ITEMS;
+                let pk = format!("{ns}/{uuid}");
+                let page = store
+                    .client
+                    .tables()
+                    .query(&QueryReq {
+                        table_id: store.esm_checkpoints.id,
+                        key_condition: KeyCondition {
+                            expression: "#pk = :pk".into(),
+                            expr_attr_names: [("#pk".into(), "esm_key".into())].into(),
+                            expr_attr_values: [(":pk".into(), AttributeValue::S(pk))].into(),
+                        },
+                        index_name: None,
+                        filter: None,
+                        projection_expr: None,
+                        expr_attr_names: Default::default(),
+                        consistent_read: true,
+                        scan_index_forward: true,
+                        limit: CAPACITY + 1,
+                        exclusive_start_key: None,
+                    })
+                    .map_err(service_error)?;
+                if page.items.len() > CAPACITY || page.last_evaluated_key.is_some() {
+                    return Err(FunctionError::Service(
+                        "event source mapping exceeds single-transaction checkpoint delete capacity"
+                            .into(),
+                    ));
+                }
+                for item in page.items {
+                    let Some(AttributeValue::S(shard_id)) = item.get("shard_id") else {
+                        return Err(service_error("invalid stream checkpoint shard_id"));
+                    };
+                    checkpoint_shards.push(shard_id.clone());
+                }
+            }
+            Ok(EsmProjection {
+                uuid,
+                previous_etag: Some(old.row.etag),
+                previous_revision: Some(old.row.record.revision_id),
+                next: None,
+                parent: None,
+                checkpoint_shards,
+            })
+        })
+        .await
+    }
 }

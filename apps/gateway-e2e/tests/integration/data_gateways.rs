@@ -4,7 +4,10 @@
 mod adopted;
 mod kv;
 mod notification;
-use crate::cluster;
+use crate::cluster::{self, LeafIssuer};
+use crate::stack_support::{
+    FixtureClock as FixtureTime, StackRegistryServer, ensure_auth_tables, lower_root_graph,
+};
 use gamja_agent::test_support::replicated_pair;
 use replicated_pair::{K4ReplicatedAgentPair, k4_storage};
 
@@ -17,37 +20,24 @@ use gamja_edge::{config::UpstreamTarget, router::EdgeRole, test_support::EdgeUnd
 use gamja_gw_s3::{S3GatewayConfig, S3GatewayNode};
 use gamja_gw_sqs::{SqsGatewayConfig, SqsGatewayNode};
 use gamja_gw_table::{TableGatewayConfig, TableGatewayNode};
-use gateway_kit::http::{ClusterTlsReloader, PeerRole};
+use gateway_kit::http::PeerRole;
 use model::time::{Clock, now_ms};
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-
-struct FixtureTime(AtomicU64);
-impl Clock for FixtureTime {
-    fn now_ms(&self) -> u64 {
-        self.0.load(SeqCst)
-    }
-}
 use parking_lot::Mutex;
-use stack::{
-    engine::*,
-    lower::{MainTarget, lower},
-    spec::{parse_toml, validate},
-};
+use stack::engine::*;
 use stack_client::{DriverSet, StackRegistryClient};
 use std::{
-    io::Write,
     net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering::SeqCst},
     time::Duration,
 };
 use transport::{
-    AgentEndpoint, AgentPool, AgentPoolConfig,
     http_client::{Bytes, HttpClient, HttpClientConfig},
     public_client::{
-        PublicApiError, PublicClient, RequestSigner, ServiceId,
-        credentials::{CredentialError, CredentialProvider, Credentials},
+        PublicApiError, PublicClient, RequestSigner, ServiceId, credentials::Credentials,
     },
 };
+
+pub(crate) use crate::stack_support::StaticCreds as Caller;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const REGION: &str = "us-east-1";
@@ -66,43 +56,6 @@ name="shop-jobs"
 deletionPolicy = "delete"
 attributes = { VisibilityTimeout = "42" }
 "#;
-
-pub(crate) struct Caller(pub(crate) Credentials);
-#[async_trait::async_trait]
-impl CredentialProvider for Caller {
-    async fn credentials(&self) -> Result<Credentials, CredentialError> {
-        Ok(self.0.clone())
-    }
-}
-
-struct RegistrySigner {
-    gateway: Arc<FixtureTime>,
-    storage: Arc<FixtureTime>,
-}
-
-impl RequestSigner for RegistrySigner {
-    fn sign(
-        &self,
-        req: &mut http::Request<Bytes>,
-        creds: &Credentials,
-        region: &str,
-        service: &str,
-        seconds: u64,
-    ) -> Result<(), PublicApiError> {
-        use contracts::stack_rpc::{Call, Operation::AcquireLease};
-        let call: Call<stack::registry::Registry> =
-            contracts::stack_rpc::decode(req.body()).unwrap();
-        // The agent issues leases on storage time, but ID Vault checks them
-        // against wall time. Rebase at acquisition, before any fenced work.
-        // Keep both clocks fixed during publication and the deadline probes.
-        if matches!(call.op, AcquireLease { .. }) {
-            let now = seconds * 1000;
-            self.gateway.0.fetch_max(now, SeqCst);
-            self.storage.0.fetch_max(now, SeqCst);
-        }
-        auth::sigv4::SigV4Signer.sign(req, creds, region, service, seconds)
-    }
-}
 
 #[derive(Default)]
 struct Log(
@@ -145,14 +98,7 @@ impl RequestSigner for Log {
 }
 
 pub(crate) fn graph(text: &str) -> ResourceGraph {
-    lower(
-        &validate(&parse_toml(text).unwrap()).unwrap(),
-        &MainTarget {
-            region: REGION,
-            account: "root",
-        },
-    )
-    .unwrap()
+    lower_root_graph(text, REGION)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -207,27 +153,13 @@ async fn exercise(
 ) -> TestResult {
     // Simulate setup taking a full lease term even with fast sync.
     let start = now_ms() / 1000 * 1000 - DEFAULT_LEASE_TTL.as_secs() * 1000;
-    let gateway = Arc::new(FixtureTime(AtomicU64::new(start)));
-    let storage = Arc::new(FixtureTime(AtomicU64::new(start)));
+    let gateway = Arc::new(FixtureTime::new(start));
+    let storage = Arc::new(FixtureTime::new(start));
     let dir = tempfile::tempdir()?;
     let (ctrl, ca_root, seed) = cluster::controller(&dir)?;
-    let ca = ca_root.cert_pem().as_bytes();
-    let serial = std::cell::Cell::new(300);
-    let leaf = |role, name: &str| -> model::Result<_> {
-        let path = dir.path().join(name);
-        serial.set(serial.get() + 1);
-        cluster::sign_and_write_leaf(&ca_root, &path, serial.get(), role, name)?;
-        Ok(path)
-    };
-    let material = |role, name: &str| -> model::Result<_> {
-        let dir = leaf(role, name)?;
-        Ok((
-            model::fs::read_bounded(&dir.join("tls.crt"), 65536)?,
-            model::fs::read_bounded(&dir.join("tls.key"), 65536)?,
-        ))
-    };
+    let pki = LeafIssuer::new(dir.path(), &ca_root, 300);
     let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    let pki = leaf(PeerRole::Agent, "agent-1")?;
+    let pki_agent = pki.write_leaf(PeerRole::Agent, "agent-1")?;
     let mut cfg = replicated_pair::k4_agent_cfg(
         "agent-1",
         "rack-a",
@@ -239,11 +171,11 @@ async fn exercise(
     cfg.security.tls_dir = None;
     cfg.cluster = Some(toml::from_str(&format!(
         "controller_seeds=[{seed:?}]
-pki_dir={pki:?}"
+pki_dir={pki_agent:?}"
     ))?);
     if standalone.is_some() {
         cfg.cluster = None;
-        cfg.security.tls_dir = Some(pki.clone());
+        cfg.security.tls_dir = Some(pki_agent.clone());
     }
     let mut single = None;
     let mut pair = None;
@@ -255,7 +187,7 @@ pki_dir={pki:?}"
             if promoted { 2 } else { 1 },
             promoted,
             [1, 2],
-            (&pki, storage.clone()),
+            (&pki_agent, storage.clone()),
         )?)
         .primary()
         .rpc_addr()
@@ -267,22 +199,14 @@ pki_dir={pki:?}"
             )?)
             .rpc_addr()
     };
-    let (cert, key) = material(PeerRole::Controller, "ctrl-1")?;
-    let controller = transport::DirectPeerPool::new_mtls(ca, &cert, &key)?;
+    let (cert, key) = pki.material(PeerRole::Controller, "ctrl-1")?;
+    let controller = transport::DirectPeerPool::new_mtls(pki.ca_bytes(), &cert, &key)?;
     let platform = PlatformTableClient::from_unified(Arc::new(
         controller
             .table_client(addr, Duration::from_secs(30))?
             .with_platform(),
     ));
-    use contracts::table::platform_specs::{
-        auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec, shield_quarantine_spec,
-    };
-    platform.ensure_tables(&[
-        auth_policies_spec(),
-        auth_resource_policies_spec(),
-        auth_sessions_spec(),
-        shield_quarantine_spec(),
-    ])?;
+    ensure_auth_tables(&platform)?;
     let origin = "http://127.0.0.1:9000";
     let password = "Driver-Test-Admin-Password-1234!";
     let mut cfg = auth::Config::new(origin)?;
@@ -323,7 +247,7 @@ pki_dir={pki:?}"
         base.metrics_bind = None;
         base.bootstrap = Some(transport::BootstrapSettings {
             agent_addr: Some(addr.to_string()),
-            tls_dir: Some(leaf(role, name)?),
+            tls_dir: Some(pki.write_leaf(role, name)?),
             ..Default::default()
         });
         auth.public_origin = origin.into();
@@ -331,8 +255,7 @@ pki_dir={pki:?}"
     }
     let (dry_stop, dry_rx) = tokio::sync::watch::channel(false);
     let validation = if matches!(standalone, Some(Standalone::Notification)) {
-        let (cert, key) = material(PeerRole::GatewayFunction, "gw-function-1")?;
-        let tls = ClusterTlsReloader::new().install_material(&cert, &key, ca)?;
+        let tls = pki.tls_slot(PeerRole::GatewayFunction, "gw-function-1")?;
         let listener = tokio::net::TcpListener::bind(bind).await?;
         s3.function_endpoint = Some(format!("https://{}", listener.local_addr()?));
         let auth = authority.clone();
@@ -355,10 +278,7 @@ pki_dir={pki:?}"
     let sqs = SqsGatewayNode::start_with_clock(sqs, gateway.clone()).await?;
     let edge = EdgeUnderTest::start(
         EdgeRole::Data,
-        {
-            let (cert, key) = material(PeerRole::Edge, "edge-1")?;
-            ClusterTlsReloader::new().install_material(&cert, &key, ca)?
-        },
+        pki.tls_slot(PeerRole::Edge, "edge-1")?,
         |up| {
             up.gw_s3 = UpstreamTarget::new(s3.s3_addr().to_string(), "localhost");
             up.gw_table = UpstreamTarget::new(table.http_addr().to_string(), "localhost");
@@ -446,64 +366,25 @@ pki_dir={pki:?}"
     };
     let (api, caller) = client(if promoted { "successor" } else { "driver" }, "*").await?;
     let drivers = DriverSet::standard(api.clone());
-    let (cert, key) = material(PeerRole::IdVault, "vault-1")?;
-    let pool = AgentPool::direct(
-        AgentEndpoint::direct(addr),
-        AgentPoolConfig::mtls(ca, &cert, &key)?,
-    )?;
-    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     let spec = SHOP
         .replace("$READ", contracts::iam_actions::s3::GET_OBJECT)
         .replace(
             "$OBJECT",
             &contracts::authz::Arn::s3_object("shop-assets", "*").to_aws_arn(),
         );
-    gzip.write_all(spec.as_bytes())?;
-    let vault_tables = Arc::new(pool.pooled_platform_table());
-    let ids = id_vault::tables::ensure_vault_tables(vault_tables.as_ref(), vault_tables.as_ref())?;
-    let vault = id_vault::IdVaultService::new(
-        id_vault::tables::VaultStore::new(vault_tables, ids),
+    let registry_server = StackRegistryServer::start(
+        addr,
+        &pki,
         authority.clone(),
-        Arc::new(id_vault::crypto::StaticAutoUnseal::from_bytes([42; 32])),
-        Default::default(),
-        None,
-    )
-    .with_stack_pool(pool);
-    vault.bootstrap_auto_unseal()?;
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    let registry = PublicClient::new(
-        &format!("http://{}", listener.local_addr()?),
         REGION,
         caller.clone(),
-        Arc::new(RegistrySigner {
-            gateway: gateway.clone(),
-            storage: storage.clone(),
-        }),
-        HttpClient::new(HttpClientConfig::default())?,
-    )?;
-    let (stop, rx) = tokio::sync::watch::channel(false);
-    let http = tokio::spawn(gateway_kit::http::serve_api_http(
-        listener,
-        None,
-        gateway_kit::http::HttpServerConfig::api(
-            8,
-            Duration::from_secs(5),
-            Duration::from_millis(200),
-        ),
-        rx,
-        move |request, peer| {
-            id_vault::http::handle_hyper_request(
-                vault.clone(),
-                request,
-                peer.map(|addr| addr.ip()),
-                None,
-            )
-        },
-    ));
-    let state = StackRegistryClient::public(Arc::new(registry), gzip.finish()?);
+        vec![gateway.clone(), storage.clone()],
+        spec.as_bytes(),
+    )
+    .await?;
+    let state = registry_server.client.clone();
     if restart.is_none() && standalone.is_none() {
-        let (cert, key) = material(PeerRole::Edge, "edge-control")?;
-        let tls = ClusterTlsReloader::new().install_material(&cert, &key, ca)?;
+        let tls = pki.tls_slot(PeerRole::Edge, "edge-control")?;
         let mut cfg = gamja_gw_kvstore::KvGatewayConfig {
             api_bind: bind,
             public_endpoint_host: "127.0.0.1".into(),
@@ -514,7 +395,7 @@ pki_dir={pki:?}"
         cfg.base.metrics_bind = None;
         cfg.base.bootstrap = Some(transport::BootstrapSettings {
             agent_addr: Some(addr.to_string()),
-            tls_dir: Some(leaf(PeerRole::GatewayKvstore, "gw-kvstore-1")?),
+            tls_dir: Some(pki.write_leaf(PeerRole::GatewayKvstore, "gw-kvstore-1")?),
             ..Default::default()
         });
         cfg.auth.public_origin = origin.into();
@@ -537,8 +418,7 @@ pki_dir={pki:?}"
         server.await??;
     }
     let shutdown = async move |pair: Option<K4ReplicatedAgentPair>| -> TestResult {
-        stop.send(true)?;
-        http.await??;
+        registry_server.shutdown().await?;
         edge.stop().await;
         s3.shutdown().await?;
         table.shutdown().await?;
@@ -1180,8 +1060,8 @@ fn concurrent_volume_decisions_use_their_own_clock() -> TestResult {
             &profile,
         )
     };
-    let early = Arc::new(FixtureTime(AtomicU64::new(99)));
-    let expired = Arc::new(FixtureTime(AtomicU64::new(100)));
+    let early = Arc::new(FixtureTime::new(99));
+    let expired = Arc::new(FixtureTime::new(100));
     let a = open("early", early.clone())?;
     let b = open("expired", expired.clone())?;
     let commit = |store: &Store, id| {

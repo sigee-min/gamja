@@ -235,6 +235,7 @@ impl ServiceOwner for Owners {
             Kind::IamPolicy => ResourceKind::IamPolicy,
             Kind::IamRole => ResourceKind::IamRole,
             Kind::Function | Kind::FunctionCode => ResourceKind::Function,
+            Kind::EventSourceMapping => ResourceKind::Trigger,
             Kind::AutoIndex
                 if c.action != Action::Recover && !self.registry.0.router.owns_local_ddl() =>
             {
@@ -378,7 +379,12 @@ impl ServiceOwner for Owners {
         }
         if matches!(
             c.kind,
-            Kind::IamRole | Kind::IamPolicy | Kind::Function | Kind::FunctionCode | Kind::KvCluster
+            Kind::IamRole
+                | Kind::IamPolicy
+                | Kind::Function
+                | Kind::FunctionCode
+                | Kind::EventSourceMapping
+                | Kind::KvCluster
         ) {
             return self.platform(&scope, &lease, &c, &intent, request.effect, prior);
         }
@@ -741,7 +747,69 @@ impl Owners {
                 scope: binding.as_str(),
             });
         let function = matches!(c.kind, Kind::Function | Kind::FunctionCode);
+        let esm = c.kind == Kind::EventSourceMapping;
         if c.action == Action::Recover {
+            if esm {
+                let Effect::RecoverEsm(uuid) = &effect else {
+                    return Err(Error::Unauthorized);
+                };
+                if !contracts::stack_rpc::function::valid_esm_uuid(uuid) {
+                    return Err(Error::Unauthorized);
+                }
+                let Some(id) = prior else {
+                    return Ok(ServiceReply::Missing);
+                };
+                if id.0 != *uuid {
+                    return Err(Error::conflict("stack incarnation changed"));
+                }
+                let source_arn = c.dependencies.get("sourceArn").ok_or(Error::Unauthorized)?;
+                let table_id = resolve(
+                    contracts::table::platform_specs::function_event_source_mappings_spec(),
+                )?;
+                let row = router
+                    .get_item(&GetItemReq {
+                        table_id,
+                        key: contracts::stack_rpc::function::key(&c.target.account, uuid),
+                        consistent_read: true,
+                        projection_expr: None,
+                        expr_attr_names: Default::default(),
+                    })?
+                    .item
+                    .ok_or_else(|| Error::conflict("stack entity removed"))?;
+                let Some(S(raw)) =
+                    row.get(contracts::table::platform_specs::FUNCTION_ROW_PAYLOAD_ATTR)
+                else {
+                    return Err(Error::Unauthorized);
+                };
+                let payload: serde_json::Value =
+                    serde_json::from_str(raw).map_err(|_| Error::Unauthorized)?;
+                let expected_fn_arn =
+                    contracts::authz::Arn::function(scope.region, &c.target.account, &c.name, None)
+                        .to_gamja_arn();
+                if payload["uuid"] != *uuid
+                    || payload["namespace"] != c.target.account
+                    || payload["function_name"] != c.name
+                    || !payload["qualifier"].is_null()
+                    || payload["event_source_arn"] != *source_arn
+                    || payload["function_arn"] != expected_fn_arn
+                {
+                    return Err(Error::conflict("stack incarnation changed"));
+                }
+                svc.replay(scope, lease, intent)
+                    .map_err(unknown)?
+                    .ok_or(Error::Unauthorized)?;
+                scope
+                    .guards
+                    .check_deadline(router.decision_clock.as_ref())?;
+                return Ok(ServiceReply::Recovered {
+                    incarnation: id.0,
+                    revision: 1,
+                    binding: LiveBinding::EventSourceMapping {
+                        source_arn: source_arn.clone(),
+                        function_arn: expected_fn_arn,
+                    },
+                });
+            }
             if !matches!(effect, Effect::Recover) {
                 return Err(Error::Unauthorized);
             }
@@ -846,12 +914,16 @@ impl Owners {
                 let (id, action) = cluster.ok_or(Error::Unauthorized)?.plan(body)?;
                 (id, vec![action])
             }
-            Effect::Iam(image) if !function && cluster.is_none() => {
+            Effect::Iam(image) if !function && !esm && cluster.is_none() => {
                 image.publication(c, &scope.guards, resolve(auth_policies_spec())?)?
             }
             Effect::Function(image) if function => {
                 (image.instance.clone(), image.publication(c, resolve)?)
             }
+            Effect::EventSourceMapping(image) if esm => (
+                image.uuid.clone(),
+                image.publication(c, scope.region, resolve)?,
+            ),
             _ => return Err(Error::Unauthorized),
         };
         let descriptor = stack::publication::Descriptor {

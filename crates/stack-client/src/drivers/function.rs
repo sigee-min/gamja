@@ -66,7 +66,7 @@ pub(super) fn bind(
     }
     Ok(())
 }
-async fn observe(
+pub(super) async fn observe(
     data: &Data,
     node: &ResourceNode,
     id: Option<&PhysicalId>,

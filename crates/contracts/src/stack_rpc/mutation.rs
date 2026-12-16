@@ -21,6 +21,7 @@ pub enum Kind {
     Function,
     /// The code subresource requires a different Lambda permission.
     FunctionCode,
+    EventSourceMapping,
     IamPolicy,
     IamRole,
     RdbDatabase,
@@ -87,7 +88,7 @@ impl MutationContext {
             Kind::Bucket | Kind::BucketPolicy | Kind::AutoIndex | Kind::Trigger => ServiceId::S3,
             Kind::Table => ServiceId::DynamoDb,
             Kind::Queue => ServiceId::Sqs,
-            Kind::Function | Kind::FunctionCode => ServiceId::Lambda,
+            Kind::Function | Kind::FunctionCode | Kind::EventSourceMapping => ServiceId::Lambda,
             Kind::IamPolicy | Kind::IamRole => ServiceId::Iam,
             Kind::RdbDatabase | Kind::RdbRole => ServiceId::RdsData,
             Kind::KvCluster => ServiceId::Kvstore,
@@ -127,6 +128,10 @@ impl MutationContext {
             (Kind::Function, Delete(_)) => lambda::DELETE_FUNCTION,
             (Kind::FunctionCode, Update(_)) => lambda::UPDATE_FUNCTION_CODE,
             (Kind::FunctionCode, _) => return Err(Error::FeatureNotActive),
+            (Kind::EventSourceMapping, Create) => lambda::CREATE_EVENT_SOURCE_MAPPING,
+            (Kind::EventSourceMapping, Recover) => lambda::GET_EVENT_SOURCE_MAPPING,
+            (Kind::EventSourceMapping, Update(_)) => lambda::UPDATE_EVENT_SOURCE_MAPPING,
+            (Kind::EventSourceMapping, Delete(_)) => lambda::DELETE_EVENT_SOURCE_MAPPING,
             (Kind::IamPolicy, Create) => "iam:CreatePolicy",
             (Kind::IamPolicy | Kind::IamRole, Recover) => self.kind.iam_read_permission()?,
             (Kind::IamPolicy, Update(_)) => "iam:UpdatePolicy",
@@ -165,14 +170,27 @@ impl MutationContext {
             )?;
         }
         let function = matches!(self.kind, Kind::Function | Kind::FunctionCode);
+        let esm = self.kind == Kind::EventSourceMapping;
         if function
             && self.dependencies.contains_key("RevisionId")
                 != matches!(self.action, Action::Update(_) | Action::Delete(_))
         {
             return Err(Error::Unauthorized);
         }
+        if esm
+            && (!self.dependencies.contains_key("sourceArn")
+                || (matches!(
+                    self.action,
+                    Action::Create | Action::Recover | Action::Update(_)
+                ) && !self.dependencies.contains_key("functionId"))
+                || (matches!(self.action, Action::Delete(_)) && self.dependencies.len() != 1)
+                || matches!(&self.action, Action::Update(uuid) | Action::Delete(uuid)
+                    if !super::function::valid_esm_uuid(uuid)))
+        {
+            return Err(Error::Unauthorized);
+        }
         let needs_revision = self.kind == Kind::Trigger
-            || !function
+            || !(function || esm)
                 && self.kind != Kind::Bucket
                 && matches!(self.action, Action::Update(_) | Action::Delete(_));
         if needs_revision != self.expected_revision.is_some()
@@ -534,6 +552,8 @@ pub enum Effect {
     InspectReceipt,
     Iam(Box<super::iam::Projection>),
     Function(Box<super::function::Projection>),
+    EventSourceMapping(Box<super::function::EsmProjection>),
+    RecoverEsm(String),
     KvCluster(Vec<u8>),
     RdbChallenge {
         admin: String,
@@ -590,11 +610,24 @@ pub enum ServiceReply {
 
 #[derive(Serialize, Deserialize)]
 pub enum LiveBinding {
-    Bucket { generation: u64 },
-    Queue { url: String, arn: String },
+    Bucket {
+        generation: u64,
+    },
+    Queue {
+        url: String,
+        arn: String,
+    },
     Table(Box<crate::table::TableSchema>),
-    Iam { arn: String },
-    KvCluster { arn: String },
+    Iam {
+        arn: String,
+    },
+    KvCluster {
+        arn: String,
+    },
+    EventSourceMapping {
+        source_arn: String,
+        function_arn: String,
+    },
 }
 
 /// Both operations travel over the existing service-specific mTLS route.

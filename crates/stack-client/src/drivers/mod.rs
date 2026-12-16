@@ -13,6 +13,7 @@ mod rdb;
 mod table;
 #[cfg(test)]
 mod tests;
+mod trigger;
 use async_trait::async_trait;
 pub(crate) use auto_index::check_destroy;
 use contracts::{
@@ -47,6 +48,7 @@ impl DriverSet {
             Kind::IamRole,
             Kind::IamPolicy,
             Kind::Function,
+            Kind::Trigger,
             Kind::Bucket,
             Kind::BucketPolicy,
             Kind::Table,
@@ -194,6 +196,9 @@ impl Data {
                         AwsErrorCode::NotFound
                     ) | (
                         iam_actions::dynamodb::DESCRIBE_TABLE,
+                        AwsErrorCode::ResourceNotFoundException
+                    ) | (
+                        iam_actions::lambda::GET_EVENT_SOURCE_MAPPING,
                         AwsErrorCode::ResourceNotFoundException
                     )
                 ) =>
@@ -442,7 +447,7 @@ impl Driver for Data {
             Kind::Bucket => ResourceKind::Bucket,
             Kind::BucketPolicy => ResourceKind::BucketPolicy,
             Kind::AutoIndex => ResourceKind::AutoIndex,
-            Kind::Trigger => ResourceKind::Trigger,
+            Kind::Trigger | Kind::EventSourceMapping => ResourceKind::Trigger,
             Kind::Table => ResourceKind::Table,
             Kind::Queue => ResourceKind::Queue,
             Kind::KvCluster => ResourceKind::KvCluster,
@@ -470,11 +475,23 @@ impl Driver for Data {
         false
     }
     fn replace_strategy(&self) -> ReplaceStrategy {
-        ReplaceStrategy::DeleteBeforeCreate
+        if matches!(self.kind, Kind::Trigger | Kind::EventSourceMapping) {
+            ReplaceStrategy::CreateBeforeDelete
+        } else {
+            ReplaceStrategy::DeleteBeforeCreate
+        }
     }
 
     fn observation_requires_lease(&self) -> bool {
-        self.is_rdb() || matches!(self.kind, Kind::IamPolicy | Kind::IamRole | Kind::Function)
+        self.is_rdb()
+            || matches!(
+                self.kind,
+                Kind::IamPolicy
+                    | Kind::IamRole
+                    | Kind::Function
+                    | Kind::Trigger
+                    | Kind::EventSourceMapping
+            )
     }
     fn commit_create_before_observation(&self) -> bool {
         self.kind == Kind::Function
@@ -492,6 +509,9 @@ impl Driver for Data {
         match self.kind {
             Kind::AutoIndex => return auto_index::review(self, node, id, review).await,
             Kind::Function => return function::review(self, node, id, review).await,
+            Kind::Trigger | Kind::EventSourceMapping => {
+                return trigger::review(self, node, id, review).await;
+            }
             Kind::IamPolicy | Kind::IamRole => return iam::review(self, node, id, review).await,
             _ => {}
         }
@@ -512,6 +532,7 @@ impl Driver for Data {
             Kind::AutoIndex => auto_index::diff(node, live),
             Kind::IamRole | Kind::IamPolicy => iam::diff(node, live),
             Kind::Function => function::diff(node, live),
+            Kind::Trigger | Kind::EventSourceMapping => trigger::diff(node, live),
             Kind::Bucket => bucket::diff(node, live),
             Kind::BucketPolicy => bucket_policy::diff(node, live),
             Kind::Table => table::diff(node, live),
@@ -532,6 +553,9 @@ impl Driver for Data {
         fence: Option<&dyn MutationFence>,
     ) -> Result<Live> {
         let fence = fence.ok_or_else(|| DriverError::failed("receipt recovery requires apply"))?;
+        if matches!(self.kind, Kind::Trigger | Kind::EventSourceMapping) {
+            return trigger::recover_create(self, node, operation, bindings, fence).await;
+        }
         match self
             .publish(node, bindings, operation, Action::Recover, None, fence)
             .await?
@@ -617,6 +641,9 @@ impl Driver for Data {
         operation: &Digest,
         fence: &dyn MutationFence,
     ) -> Result<PhysicalId> {
+        if matches!(self.kind, Kind::Trigger | Kind::EventSourceMapping) {
+            return trigger::create(self, node, bindings, operation, fence).await;
+        }
         match self
             .publish(node, bindings, operation, Action::Create, None, fence)
             .await?
@@ -662,6 +689,9 @@ impl Driver for Data {
         if self.kind == Kind::Function {
             return function::update(self, node, id, operation, bindings, fence).await;
         }
+        if matches!(self.kind, Kind::Trigger | Kind::EventSourceMapping) {
+            return trigger::update(self, node, id, operation, bindings, fence).await;
+        }
         self.existing(node, id, Some(bindings), Some(operation), fence)
             .await
     }
@@ -674,6 +704,9 @@ impl Driver for Data {
     ) -> Result<()> {
         if self.kind == Kind::Function {
             return function::delete(self, node, id, operation, fence).await;
+        }
+        if matches!(self.kind, Kind::Trigger | Kind::EventSourceMapping) {
+            return trigger::delete(self, node, id, operation, fence).await;
         }
         self.existing(node, id, None, operation, fence).await
     }

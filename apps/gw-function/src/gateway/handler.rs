@@ -378,10 +378,19 @@ impl FunctionGatewayApp {
             self.s3_client.for_session(&session)
         });
         if let Some(allow) = stack {
-            return match self
-                .stack_function(allow, classified, s3_fetcher.as_deref())
-                .await
-            {
+            let result = match &allow {
+                StackAccess::Publish(a)
+                    if a.context().kind
+                        == contracts::stack_rpc::mutation::Kind::EventSourceMapping =>
+                {
+                    self.stack_esm(allow, classified).await
+                }
+                _ => {
+                    self.stack_function(allow, classified, s3_fetcher.as_deref())
+                        .await
+                }
+            };
+            return match result {
                 Ok(body) => LambdaHttpResponse {
                     status: http::StatusCode::OK,
                     headers: Default::default(),
@@ -475,6 +484,74 @@ impl FunctionGatewayApp {
                 incarnation: incarnation.clone(),
                 code_sha256,
             };
+        }
+        Ok(Bytes::from(stack_rpc::encode(&reply)?))
+    }
+
+    async fn stack_esm(
+        &self,
+        allow: StackAccess,
+        request: function::aws::router::ClassifiedLambdaRequest,
+    ) -> function::FunctionResult<Bytes> {
+        use contracts::stack_rpc::{
+            self,
+            mutation::{Action, Effect, Kind, ServiceCall, ServiceReply},
+        };
+        use function::aws::{esm_router::EsmRoute, router::LambdaRoute};
+        let StackAccess::Publish(allow) = allow else {
+            return Err(FunctionError::AccessDenied(
+                "invalid EventSourceMapping stack access".into(),
+            ));
+        };
+        if allow.context().kind != Kind::EventSourceMapping {
+            return Err(FunctionError::AccessDenied(
+                "invalid EventSourceMapping stack kind".into(),
+            ));
+        }
+        let pool = self
+            .verifier
+            .stack_pool
+            .as_ref()
+            .ok_or_else(|| FunctionError::Service("stack publication unavailable".into()))?;
+        if allow.context().action == Action::Recover {
+            let LambdaRoute::EventSourceMapping(EsmRoute::Get(uuid)) = request.route() else {
+                return Err(FunctionError::AccessDenied(
+                    "invalid EventSourceMapping recovery route".into(),
+                ));
+            };
+            let call = ServiceCall {
+                evaluation: allow.into_evaluation(),
+                effect: Effect::RecoverEsm(uuid.clone()),
+            };
+            let reply = pool.publish_stack_resource(&call).await?;
+            return Ok(Bytes::from(stack_rpc::encode(&reply)?));
+        }
+        let call = ServiceCall {
+            evaluation: allow.into_evaluation(),
+            effect: Effect::InspectReceipt,
+        };
+        let mut reply = pool.publish_stack_resource(&call).await?;
+        if matches!(reply, ServiceReply::Missing) {
+            let c = call.evaluation.context.clone();
+            let id = self
+                .service
+                .publish_stack_esm(request, &c, |image| async move {
+                    let evaluation = call.evaluation;
+                    let result = pool
+                        .publish_stack_resource(&ServiceCall {
+                            evaluation,
+                            effect: Effect::EventSourceMapping(Box::new(image)),
+                        })
+                        .await?;
+                    match result {
+                        ServiceReply::Published(id) => Ok(id),
+                        _ => Err(FunctionError::Service(
+                            "unconfirmed stack publication".into(),
+                        )),
+                    }
+                })
+                .await?;
+            reply = ServiceReply::Published(id);
         }
         Ok(Bytes::from(stack_rpc::encode(&reply)?))
     }

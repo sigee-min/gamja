@@ -142,6 +142,7 @@ where
         payload: String,
     ) -> AsyncInvocationEnvelope {
         AsyncInvocationEnvelope {
+            schedule_destination: None,
             request_id,
             namespace: ns.to_owned(),
             function_name: target.name.clone(),

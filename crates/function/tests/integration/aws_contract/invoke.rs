@@ -385,6 +385,7 @@ async fn failure_routing_ssot_handles_on_failure_fallback_truncation_and_dlq_los
 
     let h = Harness::new();
     let base_env = AsyncInvocationEnvelope {
+        schedule_destination: None,
         request_id: "req-dlq-1".into(),
         namespace: NS.into(),
         function_name: "fn".into(),

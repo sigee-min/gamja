@@ -7,7 +7,7 @@ use crate::esm::record::{
     MIN_ESM_MAX_CONCURRENCY, scoped_source_arn,
 };
 use crate::esm::record::{StartingPosition, TableStream};
-use crate::record::{DestinationConfig, DestinationTarget};
+use crate::record::DestinationConfig;
 use contracts::authz::Arn;
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +55,8 @@ fn present_json<'de, D: serde::Deserializer<'de>>(
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct UpdateEventSourceMappingRequest {
+    #[serde(default)]
+    pub schedule_expression: Option<String>,
     #[serde(default)]
     pub function_name: Option<String>,
     #[serde(default)]
@@ -169,12 +171,7 @@ impl EventSourceMappingConfiguration {
             bisect_batch_on_function_error: stream
                 .as_ref()
                 .map(|s| s.bisect_batch_on_function_error),
-            destination_config: stream.and_then(|s| s.destination).map(|destination| {
-                DestinationConfig {
-                    on_failure: Some(DestinationTarget { destination }),
-                    on_success: None,
-                }
-            }),
+            destination_config: record.destination_config,
             state_transition_reason: record.state_transition_reason,
             last_processing_result: record.last_processing_result,
             last_modified: record.last_modified_ms as f64 / 1000.0,
@@ -265,12 +262,11 @@ pub(crate) fn stream_options(
     start: Option<StartingPosition>,
     retries: Option<i32>,
     bisect: Option<bool>,
-    destination: Option<&DestinationConfig>,
     scaling: bool,
-    scope: Option<(&str, &str)>,
+    is_stream: bool,
 ) -> FunctionResult<Option<TableStream>> {
-    let Some((region, ns)) = scope else {
-        if start.is_some() || retries.is_some() || bisect.is_some() || destination.is_some() {
+    if !is_stream {
+        if start.is_some() || retries.is_some() || bisect.is_some() {
             return Err(FunctionError::invalid(
                 "Stream options require a DynamoDB stream",
             ));
@@ -293,18 +289,6 @@ pub(crate) fn stream_options(
             "MaximumRetryAttempts must be -1 through 10000",
         ));
     }
-    let dest = if let Some(config) = destination {
-        if config.on_success.is_some() {
-            return Err(FunctionError::invalid(
-                "Only OnFailure is supported for streams",
-            ));
-        }
-        super::validation::validate_destination_config(config, region, ns)?
-            .on_failure
-            .map(|target| target.destination)
-    } else {
-        current.and_then(|s| s.destination.clone())
-    };
     Ok(Some(TableStream {
         starting_position,
         positions_initialized: current
@@ -315,7 +299,6 @@ pub(crate) fn stream_options(
         bisect_batch_on_function_error: bisect
             .or_else(|| current.map(|s| s.bisect_batch_on_function_error))
             .unwrap_or(false),
-        destination: dest,
         drained_shards: current
             .map(|s| s.drained_shards.clone())
             .unwrap_or_default(),

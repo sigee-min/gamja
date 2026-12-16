@@ -829,3 +829,220 @@ attached_policies:vec![],inline_policy_json:Some(r#"{"Version":"2012-10-17","Sta
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn signed_esm_authorization_binds_actions_routes_and_arns() -> Result<()> {
+    let tables = mem_tables();
+    tables.ensure_tables(&[
+        auth_resource_policies_spec(),
+        auth_policies_spec(),
+        shield_quarantine_spec(),
+    ])?;
+    let auth = Authority::new(tables.clone(), loopback_cfg()).await?;
+    let creds = credentials(&auth).await?;
+    let region = "us-east-1";
+    let verifier = StackVerifier {
+        region,
+        services: &["lambda"],
+        max_clock_skew_secs: 300,
+        sync_deadline_ms: u64::MAX,
+    };
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let fn_arn = Arn::function(region, "root", "worker", None).to_gamja_arn();
+    let esm_arn = Arn::function_event_source_mapping(region, "root", uuid).to_gamja_arn();
+    let source_arn = "arn:gamja:sqs:us-east-1:root:jobs";
+    let run = |method: &str,
+               path: &str,
+               body: &'static [u8],
+               c: &MutationContext,
+               action: &str,
+               resource: &str| {
+        let auth = auth.clone();
+        let creds = creds.clone();
+        let verifier_ref = &verifier;
+        let method = method.to_owned();
+        let path = path.to_owned();
+        let action = action.to_owned();
+        let resource = resource.to_owned();
+        let encoded = c.encode(body).unwrap();
+        async move {
+            let mut req = http::Request::builder()
+                .method(method.as_str())
+                .uri(path.as_str())
+                .header("host", "lambda.example.test")
+                .header(STACK_MUTATION, encoded)
+                .body(bytes::Bytes::from_static(body))
+                .unwrap();
+            sign_request(&mut req, &creds, region, "lambda", model::time::now_secs())?;
+            let sig = SigV4Request {
+                method: method.as_str(),
+                path: path.as_str(),
+                query: "",
+                headers: req.headers(),
+                body,
+            };
+            auth.authorize_stack(
+                sig,
+                verifier_ref,
+                AuthzRequest::new(&action, &resource),
+                |_, _| async { Ok(None) },
+            )
+            .await
+        }
+    };
+
+    let base_deps = |with_fn: bool| {
+        let mut d = std::collections::BTreeMap::new();
+        d.insert("sourceArn".into(), source_arn.into());
+        if with_fn {
+            d.insert("functionId".into(), "fn-inst-1".into());
+        }
+        d
+    };
+    let mk = |action: Action, body: &[u8], with_fn: bool| MutationContext {
+        target: StackTarget::new("root", "shop", "main"),
+        lease: Lease {
+            holder: "worker".into(),
+            token: "attempt".into(),
+            expires_at_ms: u64::MAX,
+        },
+        kind: Kind::EventSourceMapping,
+        logical: "on-job".into(),
+        name: "worker".into(),
+        action,
+        expected_revision: None,
+        operation_id: "ab".repeat(32),
+        dependencies: base_deps(with_fn),
+        payload: model::ChunkId::from_bytes(body).0,
+    };
+
+    let create_body =
+        br#"{"EventSourceArn":"arn:gamja:sqs:us-east-1:root:jobs","FunctionName":"worker"}"#;
+    let create_ctx = mk(Action::Create, create_body, true);
+    run(
+        "POST",
+        "/2015-03-31/event-source-mappings",
+        create_body,
+        &create_ctx,
+        contracts::iam_actions::lambda::CREATE_EVENT_SOURCE_MAPPING,
+        &fn_arn,
+    )
+    .await?;
+
+    let update_body = br#"{"Enabled":false}"#;
+    let update_ctx = mk(Action::Update(uuid.into()), update_body, true);
+    let item_path = format!("/2015-03-31/event-source-mappings/{uuid}");
+    run(
+        "PUT",
+        &item_path,
+        update_body,
+        &update_ctx,
+        contracts::iam_actions::lambda::UPDATE_EVENT_SOURCE_MAPPING,
+        &esm_arn,
+    )
+    .await?;
+
+    let delete_ctx = mk(Action::Delete(uuid.into()), b"", false);
+    run(
+        "DELETE",
+        &item_path,
+        b"",
+        &delete_ctx,
+        contracts::iam_actions::lambda::DELETE_EVENT_SOURCE_MAPPING,
+        &esm_arn,
+    )
+    .await?;
+
+    let mut recover_ctx = create_ctx.clone();
+    recover_ctx.action = Action::Recover;
+    assert_eq!(create_ctx.intent_digest()?, recover_ctx.intent_digest()?);
+    run(
+        "GET",
+        &item_path,
+        b"",
+        &recover_ctx,
+        contracts::iam_actions::lambda::GET_EVENT_SOURCE_MAPPING,
+        &esm_arn,
+    )
+    .await?;
+
+    // Reject collection GET (list) under Recover.
+    assert!(
+        run(
+            "GET",
+            "/2015-03-31/event-source-mappings",
+            b"",
+            &recover_ctx,
+            contracts::iam_actions::lambda::GET_EVENT_SOURCE_MAPPING,
+            &esm_arn,
+        )
+        .await
+        .is_err()
+    );
+    // Reject wrong UUID in path on Update and Delete.
+    let other_path = "/2015-03-31/event-source-mappings/other-uuid";
+    let other_arn = Arn::function_event_source_mapping(region, "root", "other-uuid").to_gamja_arn();
+    assert!(
+        run(
+            "PUT",
+            other_path,
+            update_body,
+            &update_ctx,
+            contracts::iam_actions::lambda::UPDATE_EVENT_SOURCE_MAPPING,
+            &other_arn,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        run(
+            "DELETE",
+            other_path,
+            b"",
+            &delete_ctx,
+            contracts::iam_actions::lambda::DELETE_EVENT_SOURCE_MAPPING,
+            &other_arn,
+        )
+        .await
+        .is_err()
+    );
+    // Reject wrong resource ARN on Create and Recover.
+    assert!(
+        run(
+            "POST",
+            "/2015-03-31/event-source-mappings",
+            create_body,
+            &create_ctx,
+            contracts::iam_actions::lambda::CREATE_EVENT_SOURCE_MAPPING,
+            &Arn::function(region, "root", "other", None).to_gamja_arn(),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        run(
+            "GET",
+            &item_path,
+            b"",
+            &recover_ctx,
+            contracts::iam_actions::lambda::GET_EVENT_SOURCE_MAPPING,
+            &other_arn,
+        )
+        .await
+        .is_err()
+    );
+    // Reject non-empty body on Recover.
+    assert!(
+        run(
+            "GET",
+            &item_path,
+            b"{}",
+            &recover_ctx,
+            contracts::iam_actions::lambda::GET_EVENT_SOURCE_MAPPING,
+            &esm_arn,
+        )
+        .await
+        .is_err()
+    );
+    Ok(())
+}

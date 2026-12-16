@@ -326,3 +326,310 @@ impl Projection {
         Ok(actions)
     }
 }
+
+pub fn valid_esm_uuid(uuid: &str) -> bool {
+    !uuid.is_empty()
+        && uuid.len() <= 128
+        && uuid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Canonical `(event_source_arn, function_arn)` claim key shared by ESM storage
+/// and the Agent stack publication owner.
+pub fn esm_pair_key(source: &crate::authz::Arn, target: &crate::authz::Arn) -> String {
+    let mut target = target.clone();
+    target.partition = crate::authz::Partition::Aws;
+    target.service = target.aws_wire_service().to_owned();
+    let source_key = if source.service == "scheduler" {
+        source.to_gamja_arn()
+    } else {
+        source.to_aws_arn()
+    };
+    format!("{source_key}|{}", target.canonical_string())
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct EsmRow {
+    pub payload: String,
+    pub etag: String,
+    pub revision: String,
+    pub poll_state: String,
+    pub lease_owner: String,
+    pub lease_expires_at_ms: u64,
+    pub pending_schedule: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct EsmParentFence {
+    pub instance_id: String,
+    pub previous_etag: Option<String>,
+    pub previous_revision: Option<String>,
+    pub next: Option<Row>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct EsmProjection {
+    pub uuid: String,
+    pub previous_etag: Option<String>,
+    pub previous_revision: Option<String>,
+    pub next: Option<EsmRow>,
+    pub parent: Option<EsmParentFence>,
+    pub checkpoint_shards: Vec<String>,
+}
+
+impl EsmRow {
+    fn item(&self, ns: &str, uuid: &str) -> Item {
+        let mut item = Item::from([
+            ("namespace".into(), S(ns.into())),
+            ("uuid".into(), S(uuid.into())),
+            ("row_etag".into(), S(self.etag.clone())),
+            ("revision_id".into(), S(self.revision.clone())),
+            (FUNCTION_ROW_PAYLOAD_ATTR.into(), S(self.payload.clone())),
+            ("poll_state".into(), S(self.poll_state.clone())),
+            ("lease_owner".into(), S(self.lease_owner.clone())),
+            (
+                "lease_expires_at_ms".into(),
+                crate::table::AttributeValue::N(self.lease_expires_at_ms.to_string()),
+            ),
+        ]);
+        if let Some(pending) = &self.pending_schedule {
+            item.insert("pending_schedule_dispatch".into(), S(pending.clone()));
+        }
+        item
+    }
+}
+
+fn esm_row_cas(revision: &str, etag: &str) -> ConditionExpr {
+    ConditionExpr {
+        expression: "#revision = :revision AND #etag = :etag".into(),
+        expr_attr_names: [
+            ("#revision".into(), "revision_id".into()),
+            ("#etag".into(), "row_etag".into()),
+        ]
+        .into(),
+        expr_attr_values: [
+            (":revision".into(), S(revision.into())),
+            (":etag".into(), S(etag.into())),
+        ]
+        .into(),
+    }
+}
+
+fn esm_claim_owner(uuid: &str) -> ConditionExpr {
+    ConditionExpr {
+        expression: "#owner = :owner".into(),
+        expr_attr_names: [("#owner".into(), "owner_uuid".into())].into(),
+        expr_attr_values: [(":owner".into(), S(uuid.into()))].into(),
+    }
+}
+
+impl EsmProjection {
+    pub fn publication(
+        &self,
+        c: &MutationContext,
+        region: &str,
+        mut resolve: impl FnMut(EnsurePlatformTableSpec) -> Result<TableId>,
+    ) -> Result<Vec<Write>> {
+        if c.kind != Kind::EventSourceMapping || !valid_esm_uuid(&self.uuid) {
+            return Err(Error::Unauthorized);
+        }
+        let ns = &c.target.account;
+        let fn_name = &c.name;
+        let source_arn = c.dependencies.get("sourceArn").ok_or(Error::Unauthorized)?;
+        let parsed_source = crate::authz::parse_arn(source_arn)?;
+        if parsed_source.region != region
+            || parsed_source.namespace != *ns
+            || parsed_source.to_gamja_arn() != *source_arn
+        {
+            return Err(Error::Unauthorized);
+        }
+        let target_arn = crate::authz::Arn::function(region, ns, fn_name, None);
+        let pair_key = esm_pair_key(&parsed_source, &target_arn);
+        let esm_table = resolve(function_event_source_mappings_spec())?;
+        let claim_table = resolve(function_event_source_mapping_claims_spec())?;
+        let mut actions = Vec::new();
+        let check_esm_payload = |row: &EsmRow| -> Result<()> {
+            if row.etag.is_empty()
+                || row.revision.is_empty()
+                || !matches!(row.poll_state.as_str(), "Enabled" | "Disabled")
+                || (row.lease_owner.is_empty() && row.lease_expires_at_ms != 0)
+            {
+                return Err(Error::Unauthorized);
+            }
+            let payload: serde_json::Value =
+                serde_json::from_str(&row.payload).map_err(|_| Error::Unauthorized)?;
+            if payload["uuid"] != self.uuid
+                || payload["namespace"] != *ns
+                || payload["event_source_arn"] != *source_arn
+                || payload["function_name"] != *fn_name
+                || !payload["qualifier"].is_null()
+                || payload["function_arn"] != target_arn.to_gamja_arn()
+                || payload["revision_id"] != row.revision
+                || payload["state"] != row.poll_state
+            {
+                return Err(Error::Unauthorized);
+            }
+            Ok(())
+        };
+        match &c.action {
+            Action::Create => {
+                if self.previous_etag.is_some()
+                    || self.previous_revision.is_some()
+                    || !self.checkpoint_shards.is_empty()
+                {
+                    return Err(Error::Unauthorized);
+                }
+                let next = self.next.as_ref().ok_or(Error::Unauthorized)?;
+                let parent = self.parent.as_ref().ok_or(Error::Unauthorized)?;
+                if c.dependencies.get("functionId") != Some(&parent.instance_id)
+                    || parent.instance_id.is_empty()
+                    || !next.lease_owner.is_empty()
+                    || next.lease_expires_at_ms != 0
+                    || next.pending_schedule.is_some()
+                {
+                    return Err(Error::Unauthorized);
+                }
+                check_esm_payload(next)?;
+                let (Some(prev_etag), Some(prev_rev), Some(parent_next)) = (
+                    &parent.previous_etag,
+                    &parent.previous_revision,
+                    &parent.next,
+                ) else {
+                    return Err(Error::Unauthorized);
+                };
+                let fn_payload: serde_json::Value =
+                    serde_json::from_str(&parent_next.payload).map_err(|_| Error::Unauthorized)?;
+                if fn_payload["namespace"] != *ns
+                    || fn_payload["name"] != *fn_name
+                    || fn_payload["instance_id"] != parent.instance_id
+                    || fn_payload["revision_id"] != parent_next.revision
+                    || parent_next.revision != *prev_rev
+                {
+                    return Err(Error::Unauthorized);
+                }
+                let claim_item = Item::from([
+                    ("namespace".into(), S(ns.clone())),
+                    ("pair_key".into(), S(pair_key)),
+                    ("owner_uuid".into(), S(self.uuid.clone())),
+                ]);
+                actions.push(Write::Put {
+                    table_id: claim_table,
+                    item: claim_item,
+                    condition: Some(exists("namespace", false)),
+                });
+                actions.push(Write::Put {
+                    table_id: esm_table,
+                    item: next.item(ns, &self.uuid),
+                    condition: Some(exists("namespace", false)),
+                });
+                let mut parent_item = parent_next.item();
+                parent_item.extend([
+                    ("namespace".into(), S(ns.clone())),
+                    ("function_name".into(), S(fn_name.clone())),
+                    ("instance_id".into(), S(parent.instance_id.clone())),
+                ]);
+                actions.push(Write::Put {
+                    table_id: resolve(function_functions_spec())?,
+                    item: parent_item,
+                    condition: Some(ConditionExpr {
+                        expression:
+                            "#revision = :revision AND #etag = :etag AND #instance = :instance"
+                                .into(),
+                        expr_attr_names: [
+                            ("#revision".into(), "revision_id".into()),
+                            ("#etag".into(), "row_etag".into()),
+                            ("#instance".into(), "instance_id".into()),
+                        ]
+                        .into(),
+                        expr_attr_values: [
+                            (":revision".into(), S(prev_rev.clone())),
+                            (":etag".into(), S(prev_etag.clone())),
+                            (":instance".into(), S(parent.instance_id.clone())),
+                        ]
+                        .into(),
+                    }),
+                });
+            }
+            Action::Update(expected_uuid) => {
+                if expected_uuid != &self.uuid || !self.checkpoint_shards.is_empty() {
+                    return Err(Error::Unauthorized);
+                }
+                let (Some(prev_etag), Some(prev_rev), Some(next), Some(parent)) = (
+                    &self.previous_etag,
+                    &self.previous_revision,
+                    &self.next,
+                    &self.parent,
+                ) else {
+                    return Err(Error::Unauthorized);
+                };
+                if parent.next.is_some()
+                    || parent.previous_etag.is_some()
+                    || parent.previous_revision.is_some()
+                    || c.dependencies.get("functionId") != Some(&parent.instance_id)
+                    || parent.instance_id.is_empty()
+                {
+                    return Err(Error::Unauthorized);
+                }
+                check_esm_payload(next)?;
+                actions.push(Write::ConditionCheck {
+                    table_id: claim_table,
+                    key: key(ns, &pair_key),
+                    condition: esm_claim_owner(&self.uuid),
+                });
+                actions.push(Write::ConditionCheck {
+                    table_id: resolve(function_functions_spec())?,
+                    key: key(ns, fn_name),
+                    condition: ConditionExpr {
+                        expression: "#instance = :instance".into(),
+                        expr_attr_names: [("#instance".into(), "instance_id".into())].into(),
+                        expr_attr_values: [(":instance".into(), S(parent.instance_id.clone()))]
+                            .into(),
+                    },
+                });
+                actions.push(Write::Put {
+                    table_id: esm_table,
+                    item: next.item(ns, &self.uuid),
+                    condition: Some(esm_row_cas(prev_rev, prev_etag)),
+                });
+            }
+            Action::Delete(expected_uuid) => {
+                if expected_uuid != &self.uuid || self.next.is_some() || self.parent.is_some() {
+                    return Err(Error::Unauthorized);
+                }
+                let (Some(prev_etag), Some(prev_rev)) =
+                    (&self.previous_etag, &self.previous_revision)
+                else {
+                    return Err(Error::Unauthorized);
+                };
+                actions.push(Write::Delete {
+                    table_id: esm_table,
+                    key: key(ns, &self.uuid),
+                    condition: Some(esm_row_cas(prev_rev, prev_etag)),
+                });
+                actions.push(Write::Delete {
+                    table_id: claim_table,
+                    key: key(ns, &pair_key),
+                    condition: Some(esm_claim_owner(&self.uuid)),
+                });
+                if !self.checkpoint_shards.is_empty() {
+                    let cp_table = resolve(function_esm_checkpoints_spec())?;
+                    let pk = format!("{ns}/{}", self.uuid);
+                    let mut seen = std::collections::BTreeSet::new();
+                    for shard in &self.checkpoint_shards {
+                        if shard.is_empty() || !seen.insert(shard.as_str()) {
+                            return Err(Error::Unauthorized);
+                        }
+                        actions.push(Write::Delete {
+                            table_id: cp_table,
+                            key: key(&pk, shard),
+                            condition: Some(exists("esm_key", true)),
+                        });
+                    }
+                }
+            }
+            Action::Recover => return Err(Error::Unauthorized),
+        }
+        Ok(actions)
+    }
+}

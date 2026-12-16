@@ -92,15 +92,24 @@ impl AsyncWorkerPool {
     }
 
     /// Stop polling immediately and wait for in-flight async invocations to drain within `timeout`.
-    pub async fn shutdown(self, timeout: Duration) {
+    pub async fn shutdown(mut self, timeout: Duration) {
         self.cancel.cancel();
         let deadline = tokio::time::Instant::now() + timeout;
-        for mut handle in self.handles {
+        for mut handle in std::mem::take(&mut self.handles) {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if tokio::time::timeout(remaining, &mut handle).await.is_err() {
                 handle.abort();
                 let _ = handle.await;
             }
+        }
+    }
+}
+
+impl Drop for AsyncWorkerPool {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        for handle in &self.handles {
+            handle.abort();
         }
     }
 }
@@ -536,8 +545,10 @@ async fn handle_failure<M, C>(
         last_attempt_ms: failure.started_ms,
         source: FailureSource::Async,
     };
-    let on_failure = effective
-        .destination_config
+    let on_failure = envelope
+        .schedule_destination
+        .as_ref()
+        .unwrap_or(&effective.destination_config)
         .on_failure
         .as_ref()
         .map(|dest| {

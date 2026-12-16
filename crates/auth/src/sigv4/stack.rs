@@ -88,6 +88,7 @@ fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
     let collection = match context.kind {
         Kind::IamRole | Kind::IamPolicy => iam_collection(context.kind)?,
         Kind::Function | Kind::FunctionCode => "/2015-03-31/functions",
+        Kind::EventSourceMapping => "/2015-03-31/event-source-mappings",
         Kind::Trigger | Kind::AutoIndex => "",
         Kind::KvCluster => "/v1/kvstore/clusters",
         Kind::RdbRole | Kind::RdbDatabase => "/Execute",
@@ -95,6 +96,22 @@ fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
     };
     let item = match context.kind {
         Kind::IamRole | Kind::IamPolicy => format!("{collection}/{account}/{name}"),
+        Kind::EventSourceMapping => match &context.action {
+            Action::Update(uuid) | Action::Delete(uuid) => format!("{collection}/{uuid}"),
+            Action::Recover => {
+                let Some(uuid) = request
+                    .path
+                    .strip_prefix("/2015-03-31/event-source-mappings/")
+                else {
+                    return Err(Error::Unauthorized);
+                };
+                if !contracts::stack_rpc::function::valid_esm_uuid(uuid) {
+                    return Err(Error::Unauthorized);
+                }
+                format!("{collection}/{uuid}")
+            }
+            Action::Create => collection.to_owned(),
+        },
         _ => format!("{collection}/{name}"),
     };
     let rdb = matches!(context.kind, Kind::RdbRole | Kind::RdbDatabase);
@@ -353,6 +370,19 @@ impl Authority {
             Kind::Function | Kind::FunctionCode => {
                 Arn::function(region, caller.namespace(), name, None)
             }
+            Kind::EventSourceMapping => match &publication.ok_or(Error::Unauthorized)?.action {
+                Action::Create => Arn::function(region, caller.namespace(), name, None),
+                Action::Update(uuid) | Action::Delete(uuid) => {
+                    Arn::function_event_source_mapping(region, caller.namespace(), uuid)
+                }
+                Action::Recover => {
+                    let uuid = request
+                        .path
+                        .strip_prefix("/2015-03-31/event-source-mappings/")
+                        .ok_or(Error::Unauthorized)?;
+                    Arn::function_event_source_mapping(region, caller.namespace(), uuid)
+                }
+            },
             Kind::IamRole => Arn::iam_role(caller.namespace(), name),
             Kind::IamPolicy => Arn::iam_policy(caller.namespace(), name),
             Kind::Table => Arn::table(region, caller.namespace(), name),

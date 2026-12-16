@@ -35,6 +35,7 @@ const REGION: &str = "us-east-1";
 
 fn sample_env(ns: &str, fn_name: &str, req_id: &str) -> AsyncInvocationEnvelope {
     AsyncInvocationEnvelope {
+        schedule_destination: None,
         request_id: req_id.into(),
         namespace: ns.into(),
         function_name: fn_name.into(),
