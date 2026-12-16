@@ -487,16 +487,6 @@ fn published_staging_like_ids_survive_staging_cleanup_and_stay_recoverable() -> 
     for (n, (legacy, _)) in (1u64..).zip(legacy_ids) {
         engine.create_backup(legacy, None, n * 1_000, one_object(n, legacy.as_bytes()))?;
     }
-    // Abandoned legacy staging leftovers: one with no manifest, one with a manifest naming its
-    // unprefixed target ID (crash after manifest write, before publish rename).
-    fs::create_dir_all(engine.snapshot_dir(".tmp-orphan"))?;
-    let stale = engine.snapshot_dir(".tmp-stale");
-    fs::create_dir_all(&stale)?;
-    fs::copy(
-        engine.snapshot_dir(".tmp-existing").join("manifest.json"),
-        stale.join("manifest.json"),
-    )?;
-
     // Backups named after the aliased IDs (staging + retry after a failed attempt) must never
     // delete the published legacy directories.
     for (n, (legacy, plain)) in (10u64..).zip(legacy_ids) {
@@ -542,7 +532,7 @@ fn published_staging_like_ids_survive_staging_cleanup_and_stay_recoverable() -> 
     assert_eq!(delta.copied_chunk_count, 0);
     assert_eq!(engine.verify_backup("after-legacy")?.verified_snapshots, 2);
 
-    // Timestamp resolution sees published `.tmp-*` backups and skips legacy leftovers.
+    // Timestamp resolution sees published `.tmp-*` backups.
     assert_eq!(
         restore_payload(&engine, PitrTarget::TimestampMs(1_500))?,
         (".tmp-existing".to_owned(), b".tmp-existing".to_vec())
@@ -551,6 +541,30 @@ fn published_staging_like_ids_survive_staging_cleanup_and_stay_recoverable() -> 
         restore_payload(&engine, PitrTarget::TimestampMs(2_500))?.0,
         ".TMP-mixed"
     );
-    assert!(engine.snapshot_dir(".tmp-orphan").exists() && stale.exists());
+    Ok(())
+}
+
+#[test]
+fn timestamp_selection_rejects_invalid_neighbors() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let engine = IncrementalBackupEngine::open(dir.path(), 1024)?;
+    engine.create_backup("valid", None, 100, one_object(1, b"valid"))?;
+    let select = || engine.resolve_snapshot_at_or_before(100);
+    for id in [".tmp-valid", "other"] {
+        let neighbor = engine.snapshot_dir(id);
+        fs::create_dir(&neighbor)?;
+        let manifest = neighbor.join("manifest.json");
+        assert!(matches!(select(), Err(Error::NotFound)));
+        fs::write(&manifest, b"invalid")?;
+        assert!(matches!(select(), Err(Error::Corruption(_))));
+        fs::copy(
+            engine.snapshot_dir("valid").join("manifest.json"),
+            &manifest,
+        )?;
+        assert!(matches!(select(), Err(Error::Corruption(_))));
+        assert!(manifest.is_file());
+        fs::remove_dir_all(neighbor)?;
+        assert_eq!(select()?, "valid");
+    }
     Ok(())
 }

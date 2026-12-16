@@ -3,11 +3,10 @@ use serde::Serialize;
 use std::{env, ffi::OsString, path::PathBuf};
 
 pub const MAX_ITERATIONS: usize = 100_000;
-pub const USAGE: &str = "Usage: gamja-bench <NEW-directory> [--iterations N] [--bytes N] [--groups N]\n  [--range-bytes N] [--seed N] [--cache-bytes N] [--capacity-bytes N] [--json] [--native] [--vector-bench] [--kv-bench] [--suite] [--filter all|vector|storage|table|s3|branch]\n\nSerial closed-loop native storage API benchmark (or ANN/Hybrid/MaxSim with --vector-bench, KV hotpath with --kv-bench, full runtime hot-path suite with --suite) over a NEW regular sparse image.\nExisting paths are always refused. Real block devices, network and production SLOs are not measured.";
+pub const USAGE: &str = "Usage: gamja-bench <NEW-directory> [--iterations N] [--bytes N] [--groups N]\n  [--range-bytes N] [--seed N] [--cache-bytes N] [--capacity-bytes N] [--json] [--vector-bench] [--kv-bench] [--suite] [--filter all|vector|storage|table|s3|branch]\n\nSerial closed-loop native storage API benchmark (or ANN/Hybrid/MaxSim with --vector-bench, KV hotpath with --kv-bench, full runtime hot-path suite with --suite) over a NEW regular sparse image.\nExisting paths are always refused. Real block devices, network and production SLOs are not measured.";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Settings {
-    pub native: bool,
     pub capacity_bytes: u64,
     pub iterations: usize,
     pub object_bytes: u64,
@@ -59,42 +58,28 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Args>> {
     let mut suite_bench = false;
     let mut suite_filter = "all".to_owned();
     let mut capacity_bytes = None;
-    let mut i = 1;
+    let mut options = arguments.iter().skip(1);
     let mut seen = std::collections::BTreeSet::new();
-    while i < arguments.len() {
-        let option = arguments[i].to_str().ok_or("option must be UTF-8")?;
+    while let Some(argument) = options.next() {
+        let option = argument.to_str().ok_or("option must be UTF-8")?;
         if !seen.insert(option) {
             return Err("duplicate option".into());
         }
-        if option == "--json"
-            || option == "--native"
-            || option == "--vector-bench"
-            || option == "--kv-bench"
-            || option == "--suite"
-        {
-            if option == "--json" {
-                json = true;
-            } else if option == "--vector-bench" {
-                vector_bench = true;
-            } else if option == "--kv-bench" {
-                kv_bench = true;
-            } else if option == "--suite" {
-                suite_bench = true;
-            }
-            i += 1;
-            continue;
-        }
-        let value = arguments.get(i + 1).ok_or("option needs a value")?;
+        let mut value = || options.next().ok_or("option needs a value");
         match option {
-            "--capacity-bytes" => capacity_bytes = Some(number(value)?),
-            "--iterations" => iterations = number(value)?,
-            "--bytes" => object_bytes = number(value)?,
-            "--groups" => groups = Some(number(value)?),
-            "--range-bytes" => range = Some(number(value)?),
-            "--seed" => seed = number(value)?,
-            "--cache-bytes" => metadata_cache_bytes = number(value)?,
+            "--json" => json = true,
+            "--vector-bench" => vector_bench = true,
+            "--kv-bench" => kv_bench = true,
+            "--suite" => suite_bench = true,
+            "--capacity-bytes" => capacity_bytes = Some(number(value()?)?),
+            "--iterations" => iterations = number(value()?)?,
+            "--bytes" => object_bytes = number(value()?)?,
+            "--groups" => groups = Some(number(value()?)?),
+            "--range-bytes" => range = Some(number(value()?)?),
+            "--seed" => seed = number(value()?)?,
+            "--cache-bytes" => metadata_cache_bytes = number(value()?)?,
             "--filter" => {
-                let raw = value.to_str().ok_or("filter must be UTF-8")?;
+                let raw = value()?.to_str().ok_or("filter must be UTF-8")?;
                 if !matches!(
                     raw,
                     "all" | "vector" | "storage" | "table" | "s3" | "branch"
@@ -107,10 +92,8 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Args>> {
             }
             _ => return Err(USAGE.into()),
         }
-        i += 2;
     }
     let settings = Settings {
-        native: true,
         capacity_bytes: capacity_bytes.unwrap_or(1024 * 1024 * 1024),
         iterations,
         object_bytes,

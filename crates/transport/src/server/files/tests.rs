@@ -268,14 +268,18 @@ fn cmd_readdir_wire_round_trip_and_dispatch_include_attrs() {
             assert_eq!(page.entries[0].attrs, None);
         }
     }
+    let missing = serde_json::json!({"directory":1,"after_cookie":0,"after_name":null,"limit":64});
+    let encoded = files_wire::encode_json_request(files_wire::CMD_READDIR, &missing)
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert!(matches!(
+        dispatch(&port, &encoded),
+        Err(model::Error::InvalidArgument(_))
+    ));
+    assert_eq!(port.readdir_names_calls.load(Ordering::Relaxed), 0);
     assert_eq!(port.readdir_calls.load(Ordering::Relaxed), 1);
     assert_eq!(port.readdir_plus_calls.load(Ordering::Relaxed), 1);
-
-    // Legacy wire payload omitting `include_attrs` defaults to `false`.
-    let legacy: files_wire::ReaddirReq =
-        serde_json::from_str(r#"{"directory":1,"after_cookie":0,"after_name":null,"limit":64}"#)
-            .unwrap();
-    assert!(!legacy.include_attrs);
 }
 
 #[test]

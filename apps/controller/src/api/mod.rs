@@ -132,8 +132,7 @@ async fn handle_request(
         | "/v1/ctrl/erasure-status"
         | "/v1/ctrl/events"
         | "/v1/ctrl/heartbeat"
-        | "/v1/ctrl/admin/force-recover"
-        | "/v1/ctrl/force-recover" => handle_topology_and_autopilot_route(state, req).await,
+        | "/v1/ctrl/admin/force-recover" => handle_topology_and_autopilot_route(state, req).await,
 
         "/v1/ctrl/admin/execute" => handle_admin_execute_route(state, req).await,
 
@@ -449,7 +448,7 @@ async fn handle_topology_and_autopilot_route(
             )
             .await
         }
-        "/v1/ctrl/admin/force-recover" | "/v1/ctrl/force-recover" => {
+        "/v1/ctrl/admin/force-recover" => {
             dispatch_with_roles(
                 req,
                 ADMIN_ROLES,

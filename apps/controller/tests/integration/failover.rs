@@ -1,10 +1,10 @@
 use super::common::{
-    EnrolledMockAgent, MockAgentAdmin, audit_verified, build_single_node_cluster, group_id,
-    mk_admin, replica_id, topology, watch_req,
+    ApiCaller, EnrolledMockAgent, MockAgentAdmin, audit_verified, build_single_node_cluster,
+    group_id, mk_admin, peer, replica_id, topology, watch_req,
 };
 use contracts::{
     agent::{AgentAdmin, NodeState, PromoteTermRequest},
-    controller::{ClusterSnapshot, ForceRecoverRequest},
+    controller::{ClusterSnapshot, ForceRecoverRequest, PeerRole},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaRole},
 };
 use gamja_controller::ControllerNode;
@@ -241,7 +241,19 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
         reason: reason.into(),
     };
     assert!(admin.force_recover(&fr(false, "no")).is_err());
-    let rec = admin.force_recover(&fr(true, "double-node outage break-glass"))?;
+    let request = fr(true, "double-node outage break-glass");
+    let api = ApiCaller::new(&node);
+    for (role, path, status) in [
+        (PeerRole::CliAdmin, "/v1/ctrl/force-recover", 404),
+        (PeerRole::Agent, "/v1/ctrl/admin/force-recover", 403),
+    ] {
+        assert_eq!(
+            api.post_json(&peer(role, "caller"), path, &request).status,
+            status
+        );
+        assert!(ag[2].mock.promote_requests().is_empty());
+    }
+    let rec = admin.force_recover(&request)?;
     let (reqs, aud) = (ag[2].mock.promote_requests(), audit_verified(&admin)?);
     assert!(
         rec.ok

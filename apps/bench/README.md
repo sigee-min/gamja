@@ -10,7 +10,7 @@
 
 ```sh
 # 1) Storage API benchmark (default: 100 iterations, 1 MiB objects, 1 GiB sparse image)
-cargo run --release -p bench -- /tmp/gamja-bench-storage \
+cargo run --release -p bench --bin gamja-bench -- /tmp/gamja-bench-storage \
   --capacity-bytes 1073741824 \
   --iterations 100 --bytes 1048576 --groups 10 --range-bytes 4096 --seed 1 --json
 
@@ -22,12 +22,12 @@ cargo run --release -p bench --bin gamja-bench -- /tmp/gamja-bench-vector-branch
   --vector-bench --filter branch --capacity-bytes 17179869184 --iterations 100 --seed 1 --json
 
 # 3) KV Hotpath & OverlayWal Group Commit benchmark
-cargo run --release -p bench -- /tmp/gamja-bench-kv --kv-bench --json
+cargo run --release -p bench --bin gamja-bench -- /tmp/gamja-bench-kv --kv-bench --json
 ```
 
 The target directory must not exist, and its parent must exist. Existing directories are refused even when empty, and no artifacts are deleted automatically. A storage run writes `store/pool.img`, `settings.json`, `result.json`, `latencies.jsonl`, and `dependencies.lock`. A `--vector-bench` run creates a temporary `store/` directory inside the target path and prints human-readable or `--json` metrics. Both modes exit nonzero on errors or deferred finalizations.
 
-`gamja-bench` always uses the `pool::Pool` raw COW storage format over a new regular sparse image (`--native` is accepted as a compatibility no-op). It never opens a caller-supplied device or existing image. Because it runs on a regular filesystem with OS caching, it does not measure Raw Block PVC, `O_DIRECT`, CSI, network, or multi-host NVMe latency.
+`gamja-bench` always uses the `pool::Pool` raw COW storage format over a new regular sparse image. It never opens a caller-supplied device or existing image. Because it runs on a regular filesystem with OS caching, it does not measure Raw Block PVC, `O_DIRECT`, CSI, network, or multi-host NVMe latency.
 
 ## Storage Workload and Bounds
 
