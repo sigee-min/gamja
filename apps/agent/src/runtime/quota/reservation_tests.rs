@@ -365,3 +365,47 @@ fn committed_write_does_not_double_count_its_own_reservation_for_soft_warning() 
     assert_eq!(fx.quota.enforcer().reserved_bytes(&scope), 0);
     Ok(())
 }
+
+#[test]
+fn committed_peer_remains_reserved_until_its_own_settlement() -> Result<()> {
+    let fx = fixture("overlap", "bucket:overlap")?;
+    let ds = fx.dataset;
+    let q = &fx.quota;
+    let scope = QuotaScope::bucket("overlap");
+    let scopes = std::slice::from_ref(&scope);
+    let committed = Barrier::new(2);
+    let settle = Barrier::new(2);
+    let first = q.admit_known_write(ds, scopes, 250, 250)?;
+    let peer = q.admit_known_write(ds, scopes, 250, 250)?;
+    let backend = fx.owner.user_objects();
+    backend.put_object_bytes(ds, "first", &[1; 250], ObjectCondition::Missing, &[])?;
+    std::thread::scope(|threads| -> Result<()> {
+        let worker = threads.spawn(|| {
+            let result =
+                backend.put_object_bytes(ds, "peer", &[2; 250], ObjectCondition::Missing, &[]);
+            committed.wait();
+            settle.wait();
+            result?;
+            q.refresh_after_commit(ds, scopes, 250, peer);
+            Ok::<_, Error>(())
+        });
+        committed.wait();
+        q.refresh_after_commit(ds, scopes, 250, first);
+        let used = q.tracked_dataset_bytes(ds);
+        let reserved = q.enforcer().reserved_bytes(&scope);
+        let remaining = q.admit_known_write(ds, scopes, 500, 500);
+        settle.wait();
+        worker.join().unwrap()?;
+        assert_eq!((used, reserved), (250, 250));
+        let remaining = remaining?;
+        assert!(is_exhausted(&q.admit_known_write(ds, scopes, 1, 1)));
+        backend.put_object_bytes(ds, "last", &[3; 500], ObjectCondition::Missing, &[])?;
+        q.refresh_after_commit(ds, scopes, 500, remaining);
+        Ok(())
+    })?;
+    assert_eq!(fx.owner.runtime().durable_dataset_bytes(ds)?, Some(HARD));
+    assert_eq!(q.tracked_dataset_bytes(ds), HARD);
+    assert_eq!(q.enforcer().usage(&scope)?.logical_bytes, HARD);
+    assert_eq!(q.enforcer().reserved_bytes(&scope), 0);
+    Ok(())
+}

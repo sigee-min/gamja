@@ -143,6 +143,9 @@ impl AgentProjectionRpc {
         let valid = req.spec.validated()?;
         self.validate_source(&req.spec.source)?;
         let id = &req.spec.projection_id;
+        // The first lookup provisions the decision table and can advance the
+        // controller revision. Capture placement only after that commit.
+        let prior = ProjectionClaim::lookup(tables, id)?;
         let (placement, origin) = match (&req.spec.mode, proof) {
             (ProjectionMode::ReadOnly, None) => (
                 tables.projection_placement(self.shard_for_projection(id)?.shard_id)?,
@@ -169,10 +172,9 @@ impl AgentProjectionRpc {
             origin: origin.clone(),
             phase: Inspect,
         };
-        let mut claim = match make(1).publish(tables, None) {
-            Ok(created) => created,
-            Err(Error::Conflict(_)) => {
-                let old = ProjectionClaim::lookup(tables, id)?.ok_or(Error::NotFound)?;
+        let mut claim = match prior {
+            None => make(1).publish(tables, None)?,
+            Some(old) => {
                 if old.phase == Vacant {
                     make(
                         old.revision
@@ -192,7 +194,6 @@ impl AgentProjectionRpc {
                     return Err(Error::conflict("projection ID reserved"));
                 }
             }
-            Err(e) => return Err(e),
         };
         if claim.phase == Inspect {
             if tables.projection_slot_occupied(&claim)? {
