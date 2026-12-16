@@ -39,7 +39,7 @@ use super::{
     expr::{DeleteItemReq, GetItemReq, PutItemReq, QueryReq, ScanReq, UpdateItemReq},
     item::{AttributeValue, Item, MAX_ITEM_BYTES},
     partition::{PartitionDirectorySnapshot, PartitionRange},
-    schema::{TableId, TableName, TableSchema, TableSchemaUpdate, TableSpec},
+    schema::{MAX_BOUNDARY_BYTES, TableId, TableName, TableSchema, TableSchemaUpdate, TableSpec},
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -70,56 +70,126 @@ enum FrameKind {
     Decision = 14,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum TableRpcRequest {
-    Decision(super::decision::DecisionRequest),
-    PutItem(PutItemReq),
-    GetItem(GetItemReq),
-    UpdateItem(UpdateItemReq),
-    DeleteItem(DeleteItemReq),
-    Query(QueryReq),
-    Scan(ScanReq),
-    BatchGet(BatchGetReq),
-    BatchWrite(BatchWriteReq),
-    TransactWrite(TransactWriteReq),
-    TransactWriteBefore(TransactWriteReq, u64),
-    PrepareTransact(PrepareTransactReq),
-    CommitTransact(CommitTransactReq),
-    AbortTransact(AbortTransactReq),
-    VectorQuery(VectorQueryReq),
-    CompactVectors(CompactVectorsReq),
-    GetTableSchema(TableId),
-    GetTableSchemaByName(TableName),
-    GetDirectory(TableId),
-    RouteKey {
-        table_id: TableId,
-        pk_bytes: Vec<u8>,
-    },
-    PollCdc(PollCdcReq),
+// Declaration order is Serde order. Each field names its reader. A tuple's
+// optional second field is a wire prefix (the transaction deadline).
+macro_rules! table_requests {
+    ($w:ident, $r:ident; $(
+        $(#[$attr:meta])* $tag:literal => $variant:ident
+        $(($value:ident: $ty:ty = $read:expr $(, $prefix:ident: $pty:ty = $first:expr)?))?
+        $({ $($field:ident: $fty:ty = $get:expr),+ $(,)? })?
+        => $write:expr;
+    )*) => {
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        pub enum TableRpcRequest {
+            $( $(#[$attr])* $variant $(($ty $(, $pty)?))? $({ $($field: $fty),+ })?, )*
+        }
 
-    GetMetrics(TableId),
-    HybridQuery(HybridQueryReq),
-    MultiVectorQuery(MultiVectorQueryReq),
-    /// Id-less `CreateTable`; the table catalog owner assigns the id (#889).
-    CreateTable(Box<TableSpec>),
-    UpdateTableSchema {
-        table_id: TableId,
-        expected_schema_version: u64,
-        update: TableSchemaUpdate,
-    },
-    ListTables,
-    DeleteTable(TableId),
-    ApplyGsiBatch(ApplyGsiBatchReq),
-    /// Data-plane RPC fenced against one or more authorized `(TableId, incarnation_fingerprint)` pairs.
-    Fenced {
-        fences: Vec<(TableId, u64)>,
-        inner: Box<TableRpcRequest>,
-    },
+        impl Writer<'_> {
+            pub(crate) fn write_rpc_req(&mut self, req: &TableRpcRequest) -> Result<()> {
+                let $w = self;
+                match req {
+                    $( TableRpcRequest::$variant $(($value $(, $prefix)?))? $({ $($field),+ })? => {
+                        $w.u8($tag);
+                        $write
+                    } )*
+                }
+            }
+        }
+
+        impl Reader<'_> {
+            pub(crate) fn read_rpc_req(&mut self) -> Result<TableRpcRequest> {
+                let $r = self;
+                match $r.u8()? {
+                    $( $tag => {
+                        $($(let $prefix = $first?;)?)?
+                        Ok(TableRpcRequest::$variant $(($read? $(, $prefix)?))?
+                            $({ $($field: $get?),+ })?)
+                    } )*
+                    _ => Err(Error::corruption("unknown table RPC request tag")),
+                }
+            }
+        }
+    };
 }
 
-const TRANSACT_BEFORE_TAG: u8 = 34;
-// Reject pre-epoch projection batches at the wire boundary.
-const EPOCH_GSI_TAG: u8 = 35;
+table_requests! {
+    w, r;
+    32 => Decision(v: super::decision::DecisionRequest = r.read_decision_request())
+        => w.write_decision_request(v);
+    0 => PutItem(v: PutItemReq = r.read_put_item())
+        => w.write_put_item(v);
+    1 => GetItem(v: GetItemReq = r.read_get_item())
+        => w.write_get_item(v);
+    2 => UpdateItem(v: UpdateItemReq = r.read_update_item())
+        => w.write_update_item(v);
+    3 => DeleteItem(v: DeleteItemReq = r.read_delete_item())
+        => w.write_delete_item(v);
+    4 => Query(v: QueryReq = r.read_query())
+        => w.write_query(v);
+    5 => Scan(v: ScanReq = r.read_scan())
+        => w.write_scan(v);
+    33 => BatchGet(v: BatchGetReq = r.read_batch_get())
+        => w.write_batch_get(v);
+    7 => BatchWrite(v: BatchWriteReq = r.read_batch_write())
+        => w.write_batch_write(v);
+    8 => TransactWrite(v: TransactWriteReq = r.read_transact_write())
+        => w.write_transact_write(v);
+    34 => TransactWriteBefore(v: TransactWriteReq = r.read_transact_write(), before: u64 = r.u64()) => {
+        w.u64(*before);
+        w.write_transact_write(v)
+    };
+    9 => PrepareTransact(v: PrepareTransactReq = r.read_prepare_transact())
+        => w.write_prepare_transact(v);
+    10 => CommitTransact(v: CommitTransactReq = r.read_commit_transact())
+        => w.write_transact_decision(v.decision_id, v.table_id, v.tx_id, v.partition_id);
+    11 => AbortTransact(v: AbortTransactReq = r.read_abort_transact())
+        => w.write_transact_decision(v.decision_id, v.table_id, v.tx_id, v.partition_id);
+    12 => VectorQuery(v: VectorQueryReq = r.read_vector_query())
+        => w.write_vector_query(v);
+    13 => CompactVectors(v: CompactVectorsReq = r.read_compact_vectors())
+        => w.write_compact_vectors(v);
+    14 => GetTableSchema(id: TableId = r.read_table_id()) => w.write_table_id_req(*id);
+    15 => GetTableSchemaByName(name: TableName = TableName::parse(&r.str(255)?))
+        => w.str(name.as_str());
+    16 => GetDirectory(id: TableId = r.read_table_id()) => w.write_table_id_req(*id);
+    17 => RouteKey {
+        table_id: TableId = r.read_table_id(),
+        pk_bytes: Vec<u8> = r.bytes(MAX_BOUNDARY_BYTES),
+    } => w.write_route_key(*table_id, pk_bytes);
+    18 => PollCdc(v: PollCdcReq = r.read_poll_cdc())
+        => w.write_poll_cdc(v);
+    20 => GetMetrics(id: TableId = r.read_table_id()) => w.write_table_id_req(*id);
+    21 => HybridQuery(v: HybridQueryReq = r.read_hybrid_query_req())
+        => w.write_hybrid_query_req(v);
+    22 => MultiVectorQuery(v: MultiVectorQueryReq = r.read_multi_vector_query_req())
+        => w.write_multi_vector_query_req(v);
+    /// Id-less `CreateTable`; the table catalog owner assigns the id (#889).
+    30 => CreateTable(spec: Box<TableSpec> = r.read_table_spec().and_then(|spec| {
+        spec.validate()?;
+        Ok(Box::new(spec))
+    })) => {
+        spec.validate()?;
+        w.write_table_spec(spec)
+    };
+    31 => UpdateTableSchema {
+        table_id: TableId = r.read_table_id(),
+        expected_schema_version: u64 = r.u64(),
+        update: TableSchemaUpdate = r.read_table_schema_update(),
+    } => {
+        w.write_table_id_req(*table_id)?;
+        w.u64(*expected_schema_version);
+        w.write_table_schema_update(update)
+    };
+    24 => ListTables => Ok(());
+    25 => DeleteTable(id: TableId = r.read_table_id()) => w.write_table_id_req(*id);
+    35 => ApplyGsiBatch(v: ApplyGsiBatchReq = r.read_apply_gsi_batch())
+        => w.write_apply_gsi_batch(v);
+    /// Data-plane RPC fenced against one or more authorized `(TableId, incarnation_fingerprint)` pairs.
+    27 => Fenced {
+        fences: Vec<(TableId, u64)> = r.read_fences(),
+        inner: Box<TableRpcRequest> = r.read_fenced_inner(),
+    } => w.write_fenced(fences, inner);
+}
 
 /// Maximum number of `(TableId, incarnation_fingerprint)` entries in a single fenced table RPC.
 pub const MAX_SCHEMA_FENCES: usize = 128;

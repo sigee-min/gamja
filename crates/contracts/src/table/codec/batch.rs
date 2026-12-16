@@ -3,9 +3,6 @@ use super::{TableRpcResponse, Writer, encode_rpc_response, frame_cap_for_item_li
 use crate::table::{BatchGetReq, BatchGetResp, BatchGetTableItems, Item, MAX_PLATFORM_ITEM_BYTES};
 use model::{Error, Result};
 
-/// Paged BatchGet has a distinct request tag from Decision (32).
-pub(super) const BATCH_GET_TAG: u8 = 33;
-
 /// Count and emit through the same primitive writes. In particular, sizing
 /// a large binary attribute must never allocate a second copy of its payload.
 pub(crate) trait WireSink {

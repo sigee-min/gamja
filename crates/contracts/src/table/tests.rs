@@ -202,6 +202,93 @@ fn table_name_schema_directory_and_attribute_validation() {
     assert!(k1.encode_composite_key().unwrap() < k2.encode_composite_key().unwrap());
 }
 
+// Full frames captured from 69e796975 in the parent enum's Serde order.
+const REQUESTS_V4: &str = include_str!("tests/requests_v4.hex");
+
+#[test]
+fn request_serde_order_is_independent_of_wire_tags() {
+    // Inspect the variant list supplied by the derived Deserialize implementation.
+    #[derive(Default)]
+    struct Variants(&'static [&'static str]);
+
+    impl<'de> serde::Deserializer<'de> for &mut Variants {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_enum<V: serde::de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            variants: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.0 = variants;
+            Err(serde::de::Error::custom("only inspecting variant names"))
+        }
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            panic!("expected an enum")
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
+            option unit unit_struct newtype_struct seq tuple tuple_struct map struct
+            identifier ignored_any
+        }
+    }
+
+    let mut variants = Variants::default();
+    let _ = <TableRpcRequest as serde::Deserialize>::deserialize(&mut variants);
+    let expected: Vec<_> = REQUESTS_V4
+        .lines()
+        .map(|line| line.split_once(' ').unwrap().0)
+        .collect();
+    assert_eq!(variants.0, expected);
+}
+
+#[test]
+fn v4_requests_reject_reserved_tags_and_invalid_payloads() {
+    let reject = |frame: &[u8]| {
+        assert!(decode_rpc_request(frame).is_err());
+        assert!(decode_platform_rpc_request(frame).is_err());
+    };
+    for tag in [6, 19, 23, 26, 28, 29, 36, 255] {
+        let mut frame = b"GJTB01\x05".to_vec();
+        frame.push(tag);
+        let error = decode_rpc_request(&frame).unwrap_err();
+        assert!(error.to_string().contains("unknown table RPC request tag"));
+        reject(&frame);
+    }
+
+    let fixture = |name| {
+        let (_, hex) = REQUESTS_V4
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .find(|(variant, _)| *variant == name)
+            .unwrap();
+        model::hex::decode_vec(hex).unwrap()
+    };
+    let fenced = fixture("Fenced");
+    for count in [0, codec::MAX_SCHEMA_FENCES as u32 + 1, u32::MAX] {
+        let mut frame = fenced.clone();
+        frame[8..12].copy_from_slice(&count.to_be_bytes());
+        reject(&frame);
+    }
+    let mut nested = fenced[..28].to_vec();
+    nested.extend_from_slice(&fenced[7..]);
+    reject(&nested);
+    let mut gsi = fixture("ApplyGsiBatch");
+    gsi[8..16].fill(0);
+    reject(&gsi);
+    let mut route = fixture("RouteKey");
+    route[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+    reject(&route);
+    let mut deadline = fixture("TransactWriteBefore");
+    deadline.drain(8..16);
+    reject(&deadline);
+}
+
 #[test]
 fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
     let (schema, dir, item) = (sample_schema(), sample_directory(), sample_item());
@@ -266,6 +353,10 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
     };
 
     let requests = vec![
+        TableRpcRequest::Decision(decision::DecisionRequest::Unresolved {
+            cursor: decision::DecisionCursor::default(),
+            limit: 1,
+        }),
         TableRpcRequest::PutItem(PutItemReq {
             table_id: tid,
             item: item.clone(),
@@ -298,10 +389,6 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
         TableRpcRequest::Scan(j(
             r##"{"table_id":42,"index_name":null,"filter":null,"projection_expr":"#st, #n","expr_attr_names":{"#st":"status","#n":"name"},"consistent_read":false,"segment":1,"total_segments":4,"limit":100,"exclusive_start_key":null}"##,
         )),
-        TableRpcRequest::Decision(decision::DecisionRequest::Unresolved {
-            cursor: decision::DecisionCursor::default(),
-            limit: 1,
-        }),
         TableRpcRequest::BatchGet(BatchGetReq {
             page_bytes: None,
             tables: vec![BatchGetTableKeys {
@@ -351,6 +438,13 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
                 .into(),
             ],
         }),
+        TableRpcRequest::TransactWriteBefore(
+            TransactWriteReq {
+                client_request_token: None,
+                items: vec![act.into()],
+            },
+            1_700_000_000_123,
+        ),
         TableRpcRequest::PrepareTransact(PrepareTransactReq {
             decision_id: crate::table::decision::DecisionId::table(tx_id),
             tx_id,
@@ -413,6 +507,15 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
             r#"{"table_id":42,"index_name":"colbert-mv","query_vectors":[[0.1,0.2,0.3,0.4],[0.4,0.3,0.2,0.1]],"payload_filter":{"BoolEq":{"attribute":"active","value":true}},"top_k":5,"consistent_read":true,"include_item":true,"explain":true}"#,
         )),
         TableRpcRequest::CreateTable(Box::new(schema.clone().into())),
+        TableRpcRequest::UpdateTableSchema {
+            table_id: tid,
+            expected_schema_version: 7,
+            update: TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+                enabled: true,
+                view_type: Some(StreamViewType::NewAndOldImages),
+                label_ms: 1234,
+            }),
+        },
         TableRpcRequest::ListTables,
         TableRpcRequest::DeleteTable(tid),
         TableRpcRequest::ApplyGsiBatch(ApplyGsiBatchReq {
@@ -435,9 +538,32 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
                 },
             ],
         }),
+        TableRpcRequest::Fenced {
+            fences: vec![(tid, 123)],
+            inner: Box::new(TableRpcRequest::GetDirectory(tid)),
+        },
     ];
-    for req in requests {
+    assert_eq!(requests.len(), REQUESTS_V4.lines().count());
+    for (req, fixture) in requests.into_iter().zip(REQUESTS_V4.lines()) {
+        let (name, hex) = fixture.split_once(' ').unwrap();
+        let expected = model::hex::decode_vec(hex).unwrap();
         let enc = encode_rpc_request(&req).unwrap();
+        assert_eq!(enc, expected, "{name}");
+        assert_eq!(
+            encode_platform_rpc_request(&req).unwrap(),
+            expected,
+            "{name}"
+        );
+        assert_eq!(decode_platform_rpc_request(&expected).unwrap(), req);
+        for cut in 0..expected.len() {
+            assert!(
+                decode_rpc_request(&expected[..cut]).is_err(),
+                "{name} at {cut}"
+            );
+        }
+        let mut trailing = expected.clone();
+        trailing.push(0);
+        assert!(decode_rpc_request(&trailing).is_err(), "{name}");
         assert_eq!(&enc[..6], TABLE_WIRE_MAGIC);
         assert_eq!(decode_rpc_request(&enc).unwrap(), req);
     }
