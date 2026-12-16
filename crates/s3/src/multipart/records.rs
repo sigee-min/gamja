@@ -500,13 +500,18 @@ pub(super) fn load_upload(
         || upload.value.session.key != key
         || upload.value.session.owner != owner
         || (req_branch.is_some() && req_branch != upload.value.session.branch)
-        || (!(state.internal && upload.value.web.is_some())
-            && crate::authentication::resolve_bucket(state, bucket)
-                .ok()
-                .map(|dataset| dataset.0)
-                != Some(upload.value.dataset))
     {
         return Err(s3s::s3_error!(NoSuchUpload));
+    }
+    if !(state.internal && upload.value.web.is_some()) {
+        match crate::authentication::resolve_bucket(state, bucket) {
+            Ok(dataset) if dataset.0 == upload.value.dataset => {}
+            Ok(_) => return Err(s3s::s3_error!(NoSuchUpload)),
+            Err(err) if *err.code() == s3s::S3ErrorCode::NoSuchBucket => {
+                return Err(s3s::s3_error!(NoSuchUpload));
+            }
+            Err(err) => return Err(err),
+        }
     }
     Ok(upload)
 }
