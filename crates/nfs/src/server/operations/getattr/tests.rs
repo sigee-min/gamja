@@ -15,7 +15,7 @@ fn reset(f: &Fixture) {
 #[test]
 fn lazy_attrs_identity_generation_and_unrequested_fsid_error_handling() {
     let f = Fixture::new(true);
-    let attrs = f.fs.nodes.lock().unwrap()[&f.inode].attrs.clone();
+    let attrs = f.fs.getattr_raw(f.inode);
     for req in [(1 << 3) | (1 << 4) | (1 << 52) | (1 << 53), 1 << 63] {
         assert_eq!(
             attributes::encode(req, &attrs, &[1; 32], [2; 16], 90, 65536)
@@ -51,7 +51,7 @@ fn lazy_attrs_identity_generation_and_unrequested_fsid_error_handling() {
         );
         assert!(cached.as_ref().unwrap().handle.is_none());
 
-        let expected = operations::handle((f.inode, 1), &st, [7; 16]);
+        let expected = operations::handle((f.inode, 1), &st, f.fs.export_id_raw());
         for _ in 0..2 {
             let r = encode(
                 1 << 19,
@@ -199,13 +199,7 @@ fn lazy_attrs_identity_generation_and_unrequested_fsid_error_handling() {
         ),
         (1, 0)
     );
-    f.fs.nodes
-        .lock()
-        .unwrap()
-        .get_mut(&f.inode)
-        .unwrap()
-        .attrs
-        .generation = 2;
+    f.fs.set_generation(f.inode, 2);
     assert_eq!(
         encode(1 << 19, cur, f.fs.as_ref(), (&*st).into(), cfg, None).unwrap_err(),
         NfsError(STALE)

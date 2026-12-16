@@ -1,13 +1,13 @@
 use crate::common;
 
 use bytes::Bytes;
-use common::{InMemoryTablePort, MockClock, exec};
+use common::{MockClock, RealKvTable, exec};
 use contracts::table::TableId;
 use kvstore::{KvEngine, RespValue, RespVersion, SessionState, resp::encode_to_bytes};
 use std::sync::{Arc, atomic::Ordering};
 
-fn fixture(version: RespVersion) -> (KvEngine, SessionState, Arc<InMemoryTablePort>) {
-    let table = Arc::new(InMemoryTablePort::new());
+fn fixture(version: RespVersion) -> (KvEngine, SessionState, Arc<RealKvTable>) {
+    let table = Arc::new(RealKvTable::new());
     let engine = KvEngine::new(
         TableId(99),
         table.clone(),
@@ -151,7 +151,7 @@ fn expired_list_charges_only_the_empty_header() {
     let clock = Arc::new(MockClock::new(1000));
     let engine = KvEngine::new(
         TableId(99),
-        Arc::new(InMemoryTablePort::new()),
+        Arc::new(RealKvTable::new()),
         clock.clone(),
         None,
     );
@@ -381,7 +381,7 @@ fn atomic_replacement_between_batches_cannot_mix_endpoints() {
 #[test]
 fn paged_hash_rejects_edits_expiry_and_recreation() {
     for change in ["edit", "expire", "recreate"] {
-        let table = Arc::new(InMemoryTablePort::new());
+        let table = Arc::new(RealKvTable::new());
         let clock = Arc::new(MockClock::new(1000));
         let engine = Arc::new(KvEngine::new(
             TableId(99),
@@ -637,7 +637,7 @@ fn scan_returns_a_cursor_even_after_an_empty_stripe() {
 fn set_rechecks_conditions_after_recreation() {
     use contracts::table::kv_retirement::HIGH;
     use kvstore::engine::schema;
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(1000));
     let engine = Arc::new(KvEngine::new(
         TableId(99),
@@ -688,7 +688,7 @@ fn set_rechecks_conditions_after_recreation() {
 fn scan_rejects_expiry_before_same_stripe_insert() {
     use kvstore::engine::schema::key_stripe;
 
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(1000));
     let engine = Arc::new(KvEngine::new(
         TableId(99),

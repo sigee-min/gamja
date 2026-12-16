@@ -28,7 +28,7 @@ struct State {
 }
 
 #[derive(Default)]
-struct Bridge(Mutex<State>);
+struct Bridge(Mutex<State>, Arc<MemObjects>);
 
 fn response(status: StatusCode, value: Value) -> FunctionResult<InternalCallResponse> {
     Ok(InternalCallResponse {
@@ -148,7 +148,7 @@ fn service(bridge: &Arc<Bridge>, client: PlatformTableClient) -> Arc<TestService
             REGION,
             RuntimePolicyConfig::default(),
             PlatformFunctionMetadataStore::new(client).unwrap(),
-            NoopBundles,
+            ObjectCodeBundleStore::new(bridge.1.clone(), DatasetId(1), 0),
             MockRuntime::new(bridge.clone()),
             Arc::new(TestAsyncQueue::default()),
         )
@@ -157,7 +157,7 @@ fn service(bridge: &Arc<Bridge>, client: PlatformTableClient) -> Arc<TestService
 }
 
 async fn create(s: &Arc<TestService>, options: Value) -> String {
-    seed_function(s.metadata(), "worker").await;
+    seed_service_function(s, "worker").await;
     let mut req = json!({"EventSourceArn":ARN,"FunctionName":"worker","StartingPosition":"TRIM_HORIZON","DestinationConfig":{"OnFailure":{"Destination":STD_QUEUE_ARN}}});
     req.as_object_mut()
         .unwrap()
@@ -525,7 +525,7 @@ async fn trimmed_on_resume_routes_once_before_continuing() {
 #[tokio::test]
 async fn stream_validation_is_source_specific() {
     let (_, s) = setup_stream();
-    seed_function(s.metadata(), "worker").await;
+    seed_service_function(&s, "worker").await;
     for options in [
         json!({"StartingPosition":null}),
         json!({"StartingPosition":"AT_TIMESTAMP"}),

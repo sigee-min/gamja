@@ -17,7 +17,10 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 [dev-dependencies]
 contracts = { path = "../contracts", features = ["test-support"] }
 parking_lot = { workspace = true }
+table = { path = "../table" }
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+volume = { path = "../volume", features = ["test-fast-sync"] }
 
 [lints]
 workspace = true

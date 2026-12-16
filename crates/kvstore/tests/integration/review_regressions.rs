@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::{Bytes, BytesMut};
-use common::{InMemoryTablePort, MockClock, exec};
+use common::{MockClock, RealKvTable, exec};
 use contracts::table::{
     MAX_ITEM_BYTES, MAX_TRANSACT_WRITE_ITEMS, MAX_WIRE_FRAME_BYTES, TableId, TableRpcRequest,
     TransactWriteAction, TransactWriteReq, encode_rpc_request, validated_item_bytes,
@@ -20,8 +20,8 @@ use kvstore::resp::{
 use kvstore::{KvEngine, SessionState, StaticPasswordAuth};
 use model::time::Clock;
 
-fn make_engine(initial_ms: u64) -> (Arc<KvEngine>, Arc<InMemoryTablePort>, Arc<MockClock>) {
-    let table = Arc::new(InMemoryTablePort::new());
+fn make_engine(initial_ms: u64) -> (Arc<KvEngine>, Arc<RealKvTable>, Arc<MockClock>) {
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(initial_ms));
     let engine = Arc::new(KvEngine::new(
         TableId(99),

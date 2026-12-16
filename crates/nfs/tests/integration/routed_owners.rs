@@ -1,5 +1,5 @@
 //! A persistent NFS handle is qualified by the mounted namespace, not the endpoint.
-use crate::support::{Client, MemoryFs, MemoryTableStore, op_write, open_existing, start_srv};
+use crate::support::{Client, MemoryTableStore, RealNfsFs, op_write, open_existing, start_srv};
 use contracts::files::FileKind;
 use contracts::routing::ShardId;
 use nfs::{
@@ -10,7 +10,7 @@ use nfs::{
 use nfs_v4::{ArgOp, ResOpData};
 use std::sync::{Arc, atomic::Ordering};
 
-fn mounted(epoch: u64, east: Arc<MemoryFs>, west: Arc<MemoryFs>, ro_west: bool) -> MountedOwners {
+fn mounted(epoch: u64, east: Arc<RealNfsFs>, west: Arc<RealNfsFs>, ro_west: bool) -> MountedOwners {
     MountedOwners::new(
         [1; 16],
         epoch,
@@ -25,8 +25,8 @@ fn mounted(epoch: u64, east: Arc<MemoryFs>, west: Arc<MemoryFs>, ro_west: bool) 
 #[test]
 fn routed_owners_isolate_handles_pagination_batches_and_tcp_dispatch_across_restart() {
     let (east, west) = (
-        Arc::new(MemoryFs::new().with_export_id([2; 16])),
-        Arc::new(MemoryFs::new().with_export_id([3; 16])),
+        Arc::new(RealNfsFs::new().with_export_id([2; 16])),
+        Arc::new(RealNfsFs::new().with_export_id([3; 16])),
     );
     east.batch_limit.store(4, Ordering::Release);
     east.prepare_enabled.store(true, Ordering::Release);
@@ -95,8 +95,8 @@ fn routed_owners_isolate_handles_pagination_batches_and_tcp_dispatch_across_rest
 
     // TCP dispatch isolates identical local inode numbers across owners and survives restart.
     let (east, west) = (
-        Arc::new(MemoryFs::new().with_export_id([2; 16])),
-        Arc::new(MemoryFs::new().with_export_id([3; 16])),
+        Arc::new(RealNfsFs::new().with_export_id([2; 16])),
+        Arc::new(RealNfsFs::new().with_export_id([3; 16])),
     );
     for b in [&east, &west] {
         assert_eq!(
@@ -127,9 +127,7 @@ fn routed_owners_isolate_handles_pagination_batches_and_tcp_dispatch_across_rest
         handles.push(fh);
     }
     assert!(
-        handles[0] != handles[1]
-            && east.nodes.lock().unwrap()[&2].bytes == b"east"
-            && west.nodes.lock().unwrap()[&2].bytes == b"west"
+        handles[0] != handles[1] && east.read_bytes(2) == b"east" && west.read_bytes(2) == b"west"
     );
     drop(c);
     srv.shutdown().unwrap();

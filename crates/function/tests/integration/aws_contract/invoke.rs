@@ -479,10 +479,10 @@ async fn saturated_invocation_writer_never_blocks_and_increments_dropped_counter
     };
     use std::sync::Arc;
 
-    let metadata = MemMetadata::default();
-    let bundles = MemBundles::default();
+    let metadata = FaultingMetadata::default();
+    let bundles = ObservedBundles::default();
     let runtime = FakeRuntime::default();
-    let async_queue = Arc::new(FakeAsyncQueue::default());
+    let async_queue = Arc::new(RecordingAsyncQueue::default());
     let metrics = Arc::new(FunctionMetrics::new());
     // Capacity 4 with a detached (undrained) writer so it saturates deterministically.
     let writer = BoundedInvocationWriter::detached_for_test(4, 3600, Arc::clone(&metrics));
@@ -542,10 +542,10 @@ async fn invoke_publishes_lifecycle_events_without_runtime_controlled_metadata()
     }
 
     let ring = Arc::new(LiveEventRing::new(16));
-    let metadata = MemMetadata::default();
-    let bundles = MemBundles::default();
+    let metadata = FaultingMetadata::default();
+    let bundles = ObservedBundles::default();
     let runtime = FakeRuntime::default();
-    let async_queue = Arc::new(FakeAsyncQueue::default());
+    let async_queue = Arc::new(RecordingAsyncQueue::default());
     let service = Arc::new(
         FunctionService::new(
             REGION,

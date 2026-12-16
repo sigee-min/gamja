@@ -7,7 +7,7 @@
 use crate::{
     CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, ElectionOutcome, QuorumConfig, QuorumPeer, ReplState,
     ReplicaApplier, run_election,
-    test_support::{MemoryJournal, grp_id, rep_id},
+    test_support::{RealJournalPort, create_store, grp_id, rep_id},
 };
 use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
@@ -23,14 +23,14 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use volume::{Limits, Store, device::Group};
+use volume::Limits;
 
 const GROUP: u8 = 31;
 const TERM: u64 = 5;
 
 fn applier(dir: &Path, n: u8) -> Result<Arc<ReplicaApplier>> {
-    let group = Group::create_image(dir.join(format!("r{n}.img")), 64 << 20)?;
-    let store = Arc::new(Store::new(group, Limits::default())?);
+    let store = create_store(dir, &format!("r{n}.img"), 64 << 20, Limits::default())?;
+    let journal = RealJournalPort::open(&store, true)?;
     let catchup = Arc::new(CatchupLog::open(
         dir.join(format!("clog-{n}")),
         store.clone(),
@@ -39,7 +39,7 @@ fn applier(dir: &Path, n: u8) -> Result<Arc<ReplicaApplier>> {
     Ok(Arc::new(ReplicaApplier::new(
         grp_id(GROUP),
         rep_id(n),
-        Arc::new(MemoryJournal::default()),
+        journal,
         Arc::new(ReplState::new(store)),
         catchup,
     )?))

@@ -11,7 +11,7 @@ mod gateway;
 pub mod kms;
 mod notification;
 mod plane;
-mod shield_auth;
+pub mod shield_auth;
 mod stack;
 
 pub use config::S3GatewayConfig;

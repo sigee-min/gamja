@@ -1,7 +1,7 @@
 use auth::{
     Authority, Config,
-    authz::{ActorAuthority, UpsertNamespaceInput, UpsertResourcePolicyInput, UpsertRoleInput},
-    sigv4::{SigV4Credentials, SigV4Request, sha256_hex, sign_v4},
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
+    sigv4::{SigV4Credentials, sha256_hex, sign_v4},
     static_key::{CreateStaticKeyRequest, StaticKeyCreated},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -10,11 +10,6 @@ use contracts::{
     authz::LAMBDA_SERVICE_PRINCIPAL,
     events::{TraceCloudEvent, TraceEventPublisher},
     headers::amz,
-    sqs::{
-        ChangeMessageVisibilityReq, CreateQueueReq, CreateQueueResp, DeleteMessageReq,
-        ReceiveMessageReq, ReceiveMessageResp, SendMessageReq, SendMessageResp, SqsError,
-        SqsFuture, SqsMessage, SqsPort,
-    },
     table::{
         PlatformTableClient, TablePort,
         platform_specs::{FUNCTION_INVOCATIONS_TABLE, function_platform_table_specs},
@@ -22,8 +17,13 @@ use contracts::{
     test_support::{MemObjects, MemTable},
 };
 use function::{
-    ports::AsyncInvocationQueue,
-    store::{PlatformFunctionMetadataStore, SqsAsyncInvocationQueue},
+    FunctionResult,
+    dlq::{
+        DeadLetterQueue, DeadLetterSummary, ListDeadLettersResponse, RedriveDeadLettersResponse,
+    },
+    ports::{AsyncInvocationDelivery, AsyncInvocationQueue},
+    record::AsyncInvocationEnvelope,
+    store::PlatformFunctionMetadataStore,
 };
 use gamja_gw_function::{
     FunctionGatewayConfig,
@@ -33,47 +33,47 @@ use gamja_gw_function::{
     },
 };
 use gateway_kit::{
-    http::{
-        BodyByteBudget, ClusterHttpClient, ClusterHttpClientConfig, Http1ServerConfig,
-        HttpServerConfig, PeerRole, collect_budgeted_body, parse_content_length, serve_api_http,
-        serve_http1, test_support::ClusterTestPki, verified_peer,
-    },
+    http::{ClusterHttpClient, ClusterHttpClientConfig, PeerRole, test_support::ClusterTestPki},
     sigv4::GatewaySigV4Authorizer,
 };
-use http::{HeaderValue, Method, Response, StatusCode};
-use http_body_util::Full;
+use http::{HeaderValue, Method, StatusCode};
 use rawzip::ZipArchiveWriter;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::VecDeque,
     io::Write,
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::{RwLock, watch},
-    task::JoinHandle,
-};
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use transport::http_client::{HttpClient, HttpRequest, HttpResponse};
 
 use gateway_kit::http::test_support::id_vault::MockIdVault;
 
 pub const FUNCTIONS: &str = "/2015-03-31/functions";
+#[allow(dead_code)]
 pub const EVENT_INVOKE_FUNCTIONS: &str = "/2019-09-25/functions";
 pub const ROLE: &str = "arn:gamja:iam::root:role/lambda-exec";
+#[allow(dead_code)]
 pub const UNTRUSTED_ROLE: &str = "arn:gamja:iam::root:role/ec2-exec";
-pub const ALLOWED_DEST_ARN: &str = "arn:aws:sqs:us-east-1:root:allowed-dest";
-pub const DENIED_DEST_ARN: &str = "arn:aws:sqs:us-east-1:root:denied-dest";
-pub const DELETED_DEST_ARN: &str = "arn:aws:sqs:us-east-1:root:deleted-dest";
 pub const PUBLIC_ORIGIN: &str = "http://127.0.0.1:8087";
 pub const REGION: &str = "us-east-1";
-const PASSWORD: &str = "Lambda-E2E-admin-2026!";
+pub(crate) const PASSWORD: &str = "Lambda-E2E-admin-2026!";
+
+#[allow(dead_code)]
+#[derive(Default)]
+pub struct FixtureHooks {
+    pub namespace: Option<String>,
+    pub boundary_policy: Option<Value>,
+    pub s3_resources: Vec<String>,
+    pub exec_role_statements: Vec<Value>,
+    pub cluster: Option<Arc<ClusterTestPki>>,
+    pub plane_clock: Option<Arc<dyn model::time::Clock>>,
+}
 
 #[derive(Clone, Copy)]
 pub enum PassRole {
@@ -95,21 +95,6 @@ impl Drop for Server {
     }
 }
 
-pub type S3DrainGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
-
-#[derive(Clone)]
-pub enum MockS3Object {
-    DecryptDenied,
-    Plaintext(Bytes),
-    SseKms { ciphertext: Bytes, key_byte: u8 },
-}
-
-#[derive(Default)]
-pub struct MockS3State {
-    objects: RwLock<HashMap<(String, String), MockS3Object>>,
-    get_requests: AtomicUsize,
-}
-
 pub struct FixedClock(pub u64);
 
 impl model::time::Clock for FixedClock {
@@ -126,28 +111,194 @@ impl TraceEventPublisher for TestPublisher {
     }
 }
 
+/// Minimal in-process async queue for non-SQS unit/trace fixtures (`gamja-gw-function` and
+/// `gamja-console` library tests cannot depend on `sqs` under `tools/ci/dag.py`). Cross-gateway
+/// SQS/S3 async E2E suites run against real `sqs::SqsEngine`, `gamja-gw-sqs`, and `s3::Gateway`
+/// in `apps/gateway-e2e`.
+#[derive(Default)]
+struct LocalAsyncQueue {
+    seq: AtomicU64,
+    dedup: parking_lot::Mutex<std::collections::HashSet<String>>,
+    pending: parking_lot::Mutex<VecDeque<(String, AsyncInvocationEnvelope)>>,
+    dead_letters: parking_lot::Mutex<Vec<(String, String, AsyncInvocationEnvelope)>>,
+    notify: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl DeadLetterQueue for LocalAsyncQueue {
+    async fn enqueue_dead_letter(
+        &self,
+        namespace: &str,
+        envelope: AsyncInvocationEnvelope,
+    ) -> FunctionResult<()> {
+        let id = format!("dlq-{}", self.seq.fetch_add(1, Ordering::Relaxed) + 1);
+        self.dead_letters
+            .lock()
+            .push((id, namespace.to_owned(), envelope));
+        Ok(())
+    }
+
+    async fn list_dead_letters(
+        &self,
+        namespace: &str,
+        function: Option<&str>,
+        _page: Option<&str>,
+        page_size: usize,
+    ) -> FunctionResult<ListDeadLettersResponse> {
+        let dead_letters = self
+            .dead_letters
+            .lock()
+            .iter()
+            .filter(|(_, ns, env)| {
+                ns == namespace && function.is_none_or(|f| env.function_name == f)
+            })
+            .take(page_size)
+            .map(|(id, _, env)| DeadLetterSummary {
+                message_id: id.clone(),
+                request_id: env.request_id.clone(),
+                function_name: env.function_name.clone(),
+                qualifier: env.qualifier.clone(),
+                enqueued_at_ms: env.enqueued_at_ms,
+                failure: env.failure.clone(),
+            })
+            .collect();
+        Ok(ListDeadLettersResponse {
+            dead_letters,
+            next_page: None,
+        })
+    }
+
+    async fn redrive_dead_letters(
+        &self,
+        namespace: &str,
+        function: Option<&str>,
+        max_messages: Option<usize>,
+        _page: Option<&str>,
+    ) -> FunctionResult<RedriveDeadLettersResponse> {
+        let mut moved = 0u64;
+        let mut remaining = Vec::new();
+        {
+            let mut dlq = self.dead_letters.lock();
+            let mut pending = self.pending.lock();
+            for (id, ns, mut env) in dlq.drain(..) {
+                let matches = ns == namespace && function.is_none_or(|f| env.function_name == f);
+                let under = max_messages.is_none_or(|m| (moved as usize) < m);
+                if matches && under {
+                    env.failure = None;
+                    env.attempt = 0;
+                    let rh = format!("rh-{}", self.seq.fetch_add(1, Ordering::Relaxed) + 1);
+                    pending.push_back((rh, env));
+                    moved += 1;
+                } else {
+                    remaining.push((id, ns, env));
+                }
+            }
+            *dlq = remaining;
+        }
+        if moved > 0 {
+            self.notify.notify_waiters();
+        }
+        Ok(RedriveDeadLettersResponse {
+            task_handle: None,
+            redriven_count: Some(moved),
+            next_page: None,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl AsyncInvocationQueue for LocalAsyncQueue {
+    async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()> {
+        let rh = format!("rh-{}", self.seq.fetch_add(1, Ordering::Relaxed) + 1);
+        self.pending.lock().push_back((rh, envelope));
+        self.notify.notify_waiters();
+        Ok(())
+    }
+
+    async fn enqueue_by_id(
+        &self,
+        envelope: AsyncInvocationEnvelope,
+        dedup_id: &str,
+    ) -> FunctionResult<()> {
+        if self.dedup.lock().insert(dedup_id.to_owned()) {
+            self.enqueue(envelope).await?;
+        }
+        Ok(())
+    }
+
+    async fn claim_execution(
+        &self,
+        _delivery: &AsyncInvocationDelivery,
+        _expires_at_ms: u64,
+        _max_attempts: u32,
+        _visibility_timeout: u32,
+    ) -> FunctionResult<contracts::sqs::ExecutionAdmission> {
+        let now = model::time::now_ms();
+        Ok(contracts::sqs::ExecutionAdmission {
+            ordinal: 1,
+            first_ms: now,
+            last_ms: now,
+            receipt_gen: 1,
+        })
+    }
+
+    async fn poll(
+        &self,
+        max_messages: usize,
+        wait_time_secs: u32,
+        _visibility_timeout_secs: u32,
+    ) -> FunctionResult<Vec<AsyncInvocationDelivery>> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(wait_time_secs));
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut pending = self.pending.lock();
+                if !pending.is_empty() {
+                    let mut out = Vec::new();
+                    while out.len() < max_messages {
+                        let Some((receipt_handle, envelope)) = pending.pop_front() else {
+                            break;
+                        };
+                        out.push(AsyncInvocationDelivery {
+                            message_id: receipt_handle.clone(),
+                            last_attempt_ms: None,
+                            receipt_handle,
+                            envelope,
+                        });
+                    }
+                    return Ok(out);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(Vec::new());
+            }
+            let _ = tokio::time::timeout_at(deadline, notified).await;
+        }
+    }
+
+    async fn ack(&self, _: &str) -> FunctionResult<()> {
+        Ok(())
+    }
+
+    async fn nack_with_delay(&self, _: &str, _: u32) -> FunctionResult<()> {
+        Ok(())
+    }
+}
+
 pub struct Fixture {
+    #[allow(dead_code)]
     pub traces: tokio::sync::broadcast::Sender<TraceCloudEvent>,
     gateway: Server,
-    _s3: Server,
-    _sqs: Server,
-    pub queue_stub: Arc<InMemorySqsPort>,
     /// Mock `gamja-id` that mints and revokes every execution-role session over cluster mTLS.
     pub id_vault: MockIdVault,
     workers: Option<AsyncWorkerPool>,
-    pub s3_gate: Arc<parking_lot::Mutex<Option<S3DrainGate>>>,
-    pub sqs_deliveries: Arc<parking_lot::Mutex<Vec<(String, Value)>>>,
-    pub sqs_denied: Arc<parking_lot::Mutex<Vec<String>>>,
-    /// Verified mTLS `PeerRole` of every caller the clustered mock gw-sqs served.
-    pub sqs_peer_roles: Arc<parking_lot::Mutex<Vec<PeerRole>>>,
     /// Cluster PKI of a [`Fixture::start_clustered`] fixture (gateway served over h2 mTLS).
+    #[allow(dead_code)]
     pub cluster: Option<Arc<ClusterTestPki>>,
     edge_client: Option<ClusterHttpClient>,
     origin: String,
-    pub async_queue: Arc<dyn AsyncInvocationQueue>,
     pub service: Arc<GatewayService>,
     pub app: Arc<FunctionGatewayApp>,
-    s3_state: Arc<MockS3State>,
     authority: Arc<Authority>,
     client: HttpClient,
     key: StaticKeyCreated,
@@ -165,90 +316,32 @@ impl Drop for Fixture {
 
 impl Fixture {
     pub async fn start(pass_role: PassRole) -> Self {
-        Self::start_with_s3_access(pass_role, &[]).await
+        Self::start_with_caller(pass_role, Self::default_test_config(), None, None).await
     }
 
-    fn default_test_config() -> FunctionGatewayConfig {
+    pub fn default_test_config() -> FunctionGatewayConfig {
         let mut cfg = FunctionGatewayConfig::default();
         cfg.base.metrics_bind = None;
         cfg
     }
 
-    pub async fn start_with_s3_access(pass_role: PassRole, s3_resources: &[&str]) -> Self {
-        Self::start_with_caller(
-            pass_role,
-            "root",
-            None,
-            s3_resources,
-            Self::default_test_config(),
-            None,
-            None,
-        )
-        .await
-    }
-
     pub async fn start_with_config(config: FunctionGatewayConfig) -> Self {
-        Self::start_with_caller(PassRole::Lambda, "root", None, &[], config, None, None).await
+        Self::start_with_caller(PassRole::Lambda, config, None, None).await
     }
 
     pub async fn start_with_config_and_clock(
         config: FunctionGatewayConfig,
         plane_clock: Arc<dyn model::time::Clock>,
     ) -> Self {
-        Self::start_with_caller(
-            PassRole::Lambda,
-            "root",
-            None,
-            &[],
-            config,
-            None,
-            Some(plane_clock),
-        )
-        .await
+        Self::start_with_caller(PassRole::Lambda, config, None, Some(plane_clock)).await
     }
 
-    pub async fn start_with_custom_s3_endpoint(s3_resources: &[&str], s3_endpoint: String) -> Self {
-        let mut config = Self::default_test_config();
-        config.internal_gateways.s3_endpoint = Some(s3_endpoint);
-        config.max_body_bytes = 128 * 1024 * 1024;
-        Self::start_with_caller(
-            PassRole::Lambda,
-            "root",
-            None,
-            s3_resources,
-            config,
-            None,
-            None,
-        )
-        .await
-    }
-
-    pub async fn start_in_namespace(
-        namespace: &str,
-        boundary_policy: Option<Value>,
-        s3_resources: &[&str],
-    ) -> Self {
-        Self::start_with_caller(
-            PassRole::Lambda,
-            namespace,
-            boundary_policy,
-            s3_resources,
-            Self::default_test_config(),
-            None,
-            None,
-        )
-        .await
-    }
-
-    /// Serve the gateway over cluster h2 mTLS (PeerRole::GatewayFunction leaf) and dial gw-sqs
-    /// (a mock enforcing the real `Edge`/`GatewayFunction` allowlist) through `ClusterHttpClient`.
+    /// Serve the gateway over cluster h2 mTLS (`PeerRole::GatewayFunction` leaf).
+    #[allow(dead_code)]
     pub async fn start_clustered() -> Self {
         let pki = Arc::new(ClusterTestPki::new());
         Self::start_with_caller(
             PassRole::Lambda,
-            "root",
-            None,
-            &[],
             Self::default_test_config(),
             Some(pki),
             None,
@@ -258,13 +351,43 @@ impl Fixture {
 
     async fn start_with_caller(
         pass_role: PassRole,
-        namespace: &str,
-        boundary_policy: Option<Value>,
-        s3_resources: &[&str],
-        mut config: FunctionGatewayConfig,
+        config: FunctionGatewayConfig,
         cluster: Option<Arc<ClusterTestPki>>,
         plane_clock: Option<Arc<dyn model::time::Clock>>,
     ) -> Self {
+        Self::start_with_setup(
+            pass_role,
+            config,
+            FixtureHooks {
+                cluster,
+                plane_clock,
+                ..Default::default()
+            },
+            |_, _, config| async move { (config, None, ()) },
+        )
+        .await
+        .0
+    }
+
+    #[allow(dead_code)]
+    pub async fn start_with_setup<B, F, Fut>(
+        pass_role: PassRole,
+        mut config: FunctionGatewayConfig,
+        hooks: FixtureHooks,
+        setup_backends: F,
+    ) -> (Self, B)
+    where
+        F: FnOnce(Arc<Authority>, Option<Arc<ClusterTestPki>>, FunctionGatewayConfig) -> Fut,
+        Fut: std::future::Future<
+                Output = (
+                    FunctionGatewayConfig,
+                    Option<Arc<dyn AsyncInvocationQueue>>,
+                    B,
+                ),
+            >,
+    {
+        let namespace = hooks.namespace.as_deref().unwrap_or("root");
+        let cluster = hooks.cluster;
         let fn_slot = cluster
             .as_ref()
             .map(|pki| pki.slot(PeerRole::GatewayFunction, "gw-function-0"));
@@ -274,24 +397,14 @@ impl Fixture {
         auth_cfg.network.allow_insecure_loopback = true;
         auth_cfg.providers.bootstrap_admin_password = Some(PASSWORD.to_owned().into());
         let authority = Authority::new(tables.clone(), auth_cfg).await.unwrap();
-        setup_roles(&authority, namespace, boundary_policy);
-        let key = caller_key(&authority, pass_role, namespace, s3_resources).await;
-        let s3_gate = Arc::new(parking_lot::Mutex::new(None));
-        let s3_state = Arc::new(MockS3State::default());
-        let s3 = mock_s3(authority.clone(), s3_gate.clone(), s3_state.clone()).await;
-        let sqs_deliveries = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let sqs_denied = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let sqs_peer_roles = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let sqs_srv = mock_sqs(
-            authority.clone(),
-            sqs_deliveries.clone(),
-            sqs_denied.clone(),
-            sqs_peer_roles.clone(),
-            cluster
-                .as_ref()
-                .map(|pki| pki.slot(PeerRole::GatewaySqs, "gw-sqs-0")),
-        )
-        .await;
+        setup_roles(
+            &authority,
+            namespace,
+            hooks.boundary_policy.as_ref(),
+            &hooks.exec_role_statements,
+        );
+        let s3_refs: Vec<&str> = hooks.s3_resources.iter().map(String::as_str).collect();
+        let key = caller_key(&authority, pass_role, namespace, &s3_refs).await;
         // gw-function holds no STS write path: execution roles always come from id-vault mTLS.
         let id_vault_pki = cluster
             .clone()
@@ -309,26 +422,16 @@ impl Fixture {
             )
             .unwrap(),
         );
+        let (mut config, custom_queue, backends) =
+            setup_backends(authority.clone(), cluster.clone(), config).await;
         let listener = listen().await;
         let addr = listener.local_addr().unwrap();
         config.runtime.max_isolates = 1;
         config.runtime.max_async_workers = 1;
-        config
-            .internal_gateways
-            .s3_endpoint
-            .get_or_insert_with(|| format!("http://{}", s3.addr));
-        config.internal_gateways.sqs_endpoint = Some(match cluster {
-            Some(_) => format!("https://localhost:{}", sqs_srv.addr.port()),
-            None => format!("http://{}", sqs_srv.addr),
-        });
         let objects = Arc::new(MemObjects::new());
         let metadata = PlatformFunctionMetadataStore::new(tables).unwrap();
-        let stub_sqs = Arc::new(InMemorySqsPort::default());
-        let async_queue: Arc<dyn AsyncInvocationQueue> = Arc::new(
-            SqsAsyncInvocationQueue::ensure(stub_sqs.clone(), REGION)
-                .await
-                .unwrap(),
-        );
+        let async_queue: Arc<dyn AsyncInvocationQueue> =
+            custom_queue.unwrap_or_else(|| Arc::new(LocalAsyncQueue::default()));
         let (traces, _) = tokio::sync::broadcast::channel(16);
         let service = build_service_with_events(
             &config,
@@ -336,7 +439,7 @@ impl Fixture {
             objects.clone(),
             assumer,
             super::sandbox_worker(),
-            async_queue.clone(),
+            async_queue,
             GatewayServiceExtras {
                 cluster_tls: fn_slot.clone(),
                 event_publisher: Arc::new(TestPublisher(traces.clone())),
@@ -350,12 +453,12 @@ impl Fixture {
                 poll_wait_secs: 1,
                 visibility_timeout_secs: 30,
                 base_backoff_secs: 1,
-                error_backoff: Duration::from_millis(50),
+                error_backoff: Duration::from_millis(25),
             },
         );
         let verifier =
             GatewaySigV4Authorizer::new(REGION, &["lambda"], 300, Some(authority.clone()));
-        let app = match plane_clock {
+        let app = match hooks.plane_clock {
             Some(clock) => {
                 let plane = gateway_kit::PlaneIsolation::with_clock(
                     config
@@ -379,39 +482,43 @@ impl Fixture {
             Duration::from_secs(5),
             stopping,
         ));
-        Self {
-            traces,
-            gateway: Server { addr, stop, task },
-            _s3: s3,
-            _sqs: sqs_srv,
-            queue_stub: stub_sqs,
-            id_vault,
-            workers: Some(workers),
-            s3_gate,
-            sqs_deliveries,
-            sqs_denied,
-            sqs_peer_roles,
-            edge_client: cluster.as_ref().map(|pki| {
-                ClusterHttpClient::new(
-                    Some(pki.slot(PeerRole::Edge, "edge-0")),
-                    ClusterHttpClientConfig::default(),
-                )
-            }),
-            origin: match cluster {
-                Some(_) => format!("localhost:{}", addr.port()),
-                None => addr.to_string(),
+        (
+            Self {
+                traces,
+                gateway: Server { addr, stop, task },
+                id_vault,
+                workers: Some(workers),
+                edge_client: cluster.as_ref().map(|pki| {
+                    ClusterHttpClient::new(
+                        Some(pki.slot(PeerRole::Edge, "edge-0")),
+                        ClusterHttpClientConfig::default(),
+                    )
+                }),
+                origin: match cluster {
+                    Some(_) => format!("localhost:{}", addr.port()),
+                    None => addr.to_string(),
+                },
+                cluster,
+                service,
+                app,
+                authority,
+                client: HttpClient::new(Default::default()).unwrap(),
+                key,
+                table,
+                objects,
             },
-            cluster,
-            async_queue,
-            service,
-            app,
-            s3_state,
-            authority,
-            client: HttpClient::new(Default::default()).unwrap(),
-            key,
-            table,
-            objects,
-        }
+            backends,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn take_workers(&mut self) -> Option<AsyncWorkerPool> {
+        self.workers.take()
+    }
+
+    #[allow(dead_code)]
+    pub fn http_client(&self) -> &HttpClient {
+        &self.client
     }
 
     pub fn authority(&self) -> &Arc<Authority> {
@@ -424,6 +531,18 @@ impl Fixture {
         transport::ServerHandle,
         Arc<gateway_kit::http::test_support::stack::Boundary>,
     ) {
+        self.connect_stack_with_config(Self::default_test_config())
+            .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn connect_stack_with_config(
+        &mut self,
+        config: FunctionGatewayConfig,
+    ) -> (
+        transport::ServerHandle,
+        Arc<gateway_kit::http::test_support::stack::Boundary>,
+    ) {
         let tables = PlatformTableClient::from_unified(self.table.clone());
         let owner =
             gateway_kit::http::test_support::stack::Boundary::new(self.authority.clone(), tables);
@@ -431,8 +550,6 @@ impl Fixture {
         let mut verifier =
             GatewaySigV4Authorizer::new(REGION, &["lambda"], 300, Some(self.authority.clone()));
         verifier.stack_pool = Some(pool);
-        let mut config = Self::default_test_config();
-        config.internal_gateways.s3_endpoint = Some(format!("http://{}", self._s3.addr));
         let app = FunctionGatewayApp::new(self.service.clone(), verifier, &config).unwrap();
         let listener = listen().await;
         let addr = listener.local_addr().unwrap();
@@ -458,109 +575,6 @@ impl Fixture {
 
     pub fn access_key(&self) -> &str {
         &self.key.access_key
-    }
-
-    pub fn take_workers(&mut self) -> Option<AsyncWorkerPool> {
-        self.workers.take()
-    }
-
-    /// Record a bucket's persistent owning namespace in `AuthzStore` (independent of any bucket
-    /// resource policy).
-    pub fn register_bucket_owner(&self, bucket: &str, owner_namespace: &str) {
-        let root = ActorAuthority::root();
-        let store = self.authority.authz_store();
-        store
-            .upsert_namespace(
-                &root,
-                UpsertNamespaceInput {
-                    namespace: owner_namespace.into(),
-                    display_name: None,
-                    description: None,
-                    boundary_policy_json: None,
-                },
-            )
-            .unwrap();
-        static NEXT_DATASET: AtomicUsize = AtomicUsize::new(1);
-        let dataset = NEXT_DATASET.fetch_add(1, Ordering::Relaxed);
-        store
-            .record_bucket_owner(bucket, owner_namespace, &format!("{dataset}:1"))
-            .unwrap();
-    }
-
-    /// Attach a mutable wildcard `s3:GetObject` bucket resource policy authored by
-    /// `authoring_namespace`.
-    pub fn put_bucket_policy(&self, bucket: &str, authoring_namespace: &str) {
-        let root = ActorAuthority::root();
-        self.authority
-            .authz_store()
-            .put_resource_policy(
-                &root,
-                UpsertResourcePolicyInput {
-                    bucket: bucket.into(),
-                    authoring_namespace: authoring_namespace.into(),
-                    policy_json: json!({
-                        "Version": "2012-10-17",
-                        "Statement": [{
-                            "Effect": "Allow",
-                            "Principal": "*",
-                            "Action": "s3:GetObject",
-                            "Resource": format!("arn:aws:s3:::{bucket}/*"),
-                        }]
-                    })
-                    .to_string(),
-                },
-            )
-            .unwrap();
-        self.authority.authorizer().invalidate_cache();
-    }
-
-    /// Delete the mutable bucket resource policy for `bucket` without changing bucket ownership.
-    pub fn delete_bucket_policy(&self, bucket: &str) {
-        let root = ActorAuthority::root();
-        self.authority
-            .authz_store()
-            .delete_resource_policy(&root, bucket)
-            .unwrap();
-        self.authority.authorizer().invalidate_cache();
-    }
-
-    pub async fn put_s3_object(&self, bucket: &str, key: &str, object: MockS3Object) {
-        self.s3_state
-            .objects
-            .write()
-            .await
-            .insert((bucket.to_owned(), key.to_owned()), object);
-    }
-
-    pub async fn put_s3_plaintext(&self, bucket: &str, key: &str, bytes: Bytes) {
-        self.put_s3_object(bucket, key, MockS3Object::Plaintext(bytes))
-            .await;
-    }
-
-    pub async fn put_s3_sse_kms(&self, bucket: &str, key: &str, plaintext: Bytes) {
-        let key_byte = 0xA5u8;
-        let ciphertext: Vec<u8> = plaintext.iter().map(|b| b ^ key_byte).collect();
-        self.put_s3_object(
-            bucket,
-            key,
-            MockS3Object::SseKms {
-                ciphertext: Bytes::from(ciphertext),
-                key_byte,
-            },
-        )
-        .await;
-    }
-
-    pub async fn delete_s3_object(&self, bucket: &str, key: &str) {
-        self.s3_state
-            .objects
-            .write()
-            .await
-            .remove(&(bucket.to_owned(), key.to_owned()));
-    }
-
-    pub fn s3_get_count(&self) -> usize {
-        self.s3_state.get_requests.load(Ordering::Relaxed)
     }
 
     pub async fn request(
@@ -729,6 +743,7 @@ impl Fixture {
     }
 
     /// The fixture caller's static key `(access_key, secret_key)`.
+    #[allow(dead_code)]
     pub fn credentials(&self) -> (String, String) {
         (
             self.key.access_key.clone(),
@@ -768,7 +783,12 @@ impl Fixture {
     }
 }
 
-fn setup_roles(authority: &Authority, namespace: &str, boundary_policy: Option<Value>) {
+fn setup_roles(
+    authority: &Authority,
+    namespace: &str,
+    boundary_policy: Option<&Value>,
+    exec_statements: &[Value],
+) {
     let root = ActorAuthority::root();
     let store = authority.authz_store();
     store
@@ -782,22 +802,32 @@ fn setup_roles(authority: &Authority, namespace: &str, boundary_policy: Option<V
             },
         )
         .unwrap();
+    let inline_policy_json = (!exec_statements.is_empty())
+        .then(|| json!({"Version": "2012-10-17", "Statement": exec_statements}).to_string());
     for (name, service) in [
         ("lambda-exec", LAMBDA_SERVICE_PRINCIPAL),
         ("ec2-exec", "ec2.amazonaws.com"),
     ] {
-        store.upsert_role(&root, UpsertRoleInput {
-            namespace: namespace.into(), name: name.into(), description: None,
-            trust_policy_json: json!({"Version":"2012-10-17","Statement":[{
-                "Effect":"Allow", "Principal":{"Service":service}, "Action":"sts:AssumeRole",
-            }]}).to_string(),
-            attached_policies: vec![],
-            inline_policy_json: Some(json!({"Version":"2012-10-17","Statement":[
-                {"Effect":"Allow", "Action":"s3:GetObject", "Resource":"arn:aws:s3:::allowed-bucket/*"},
-                {"Effect":"Allow", "Action":"sqs:SendMessage", "Resource": [ALLOWED_DEST_ARN, DELETED_DEST_ARN]}
-            ]}).to_string()),
-            permission_boundary: None, max_session_secs: 3600, allow_console_admin: false, enabled: true,
-        }).unwrap();
+        store
+            .upsert_role(
+                &root,
+                UpsertRoleInput {
+                    namespace: namespace.into(),
+                    name: name.into(),
+                    description: None,
+                    trust_policy_json: json!({"Version":"2012-10-17","Statement":[{
+                        "Effect":"Allow", "Principal":{"Service":service}, "Action":"sts:AssumeRole",
+                    }]})
+                    .to_string(),
+                    attached_policies: vec![],
+                    inline_policy_json: inline_policy_json.clone(),
+                    permission_boundary: None,
+                    max_session_secs: 3600,
+                    allow_console_admin: false,
+                    enabled: true,
+                },
+            )
+            .unwrap();
     }
 }
 
@@ -903,221 +933,6 @@ async fn listen() -> TcpListener {
     TcpListener::bind("127.0.0.1:0").await.unwrap()
 }
 
-async fn mock_s3(
-    authority: Arc<Authority>,
-    s3_gate: Arc<parking_lot::Mutex<Option<S3DrainGate>>>,
-    state: Arc<MockS3State>,
-) -> Server {
-    let listener = listen().await;
-    let addr = listener.local_addr().unwrap();
-    let (stop, stopping) = watch::channel(false);
-    let task = tokio::spawn(serve_http1(
-        listener,
-        Http1ServerConfig {
-            max_connections: 8,
-            header_timeout: Duration::from_secs(5),
-            drain_timeout: Duration::from_secs(5),
-        },
-        stopping,
-        move |request, _| {
-            let authority = Arc::clone(&authority);
-            let s3_gate = Arc::clone(&s3_gate);
-            let state = Arc::clone(&state);
-            async move {
-                state.get_requests.fetch_add(1, Ordering::Relaxed);
-                let (parts, body) = request.into_parts();
-                let budget = Arc::new(BodyByteBudget::new(4096));
-                let body = collect_budgeted_body(
-                    body,
-                    parse_content_length(&parts.headers),
-                    4096,
-                    &budget,
-                    Duration::from_secs(5),
-                )
-                .await
-                .unwrap();
-                let signature = authority
-                    .verify_sigv4_session(
-                        SigV4Request {
-                            method: parts.method.as_str(),
-                            path: parts.uri.path(),
-                            query: parts.uri.query().unwrap_or_default(),
-                            headers: &parts.headers,
-                            body: &body,
-                        },
-                        REGION,
-                        &["s3"],
-                    )
-                    .await;
-                let Ok((_, session)) = signature else {
-                    return full_response(
-                        StatusCode::UNAUTHORIZED,
-                        Bytes::from_static(b"InvalidSignature"),
-                    );
-                };
-                let raw_path = parts.uri.path().trim_start_matches('/');
-                let Some((bucket, raw_key)) = raw_path.split_once('/') else {
-                    return full_response(
-                        StatusCode::NOT_FOUND,
-                        Bytes::from_static(b"NoSuchBucket"),
-                    );
-                };
-                let decoded_key = raw_key
-                    .split('/')
-                    .map(|seg| model::encoding::percent_decode_utf8(seg).unwrap())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                let resource = format!("arn:aws:s3:::{bucket}/{decoded_key}");
-                // Model S3 admission independently of the Function preflight. A
-                // bound policy cannot be evaluated from the bucket name alone.
-                let allowed = (|| -> model::Result<bool> {
-                    let action = contracts::iam_actions::s3::GET_OBJECT;
-                    session.check_quarantine(action)?;
-                    let principal = session
-                        .authz_principal()
-                        .ok_or(model::Error::Unauthorized)?;
-                    let mut req = auth::authz::AuthzRequest::new(action, &resource);
-                    req.bucket_instance = authority
-                        .authz_store()
-                        .get_bucket_owner(bucket)?
-                        .map(|owner| owner.active_instance(bucket))
-                        .transpose()?;
-                    req.email_verified = session.email_verified();
-                    if let Some(inline) = session.inline_policy_json() {
-                        req = req.with_inline_policy(inline);
-                    }
-                    if let Some(policy) = session.session_policy_json() {
-                        req = req.with_session_policy(policy);
-                    }
-                    Ok(authority
-                        .authorizer()
-                        .authorize(principal, &req)?
-                        .is_allow())
-                })();
-                if !matches!(allowed, Ok(true)) {
-                    return full_response(
-                        StatusCode::FORBIDDEN,
-                        Bytes::from_static(b"AccessDenied"),
-                    );
-                }
-                if bucket == "allowed-bucket" && decoded_key == "drain-gate" {
-                    let gate = s3_gate.lock().take();
-                    if let Some((started, release)) = gate {
-                        started.notify_one();
-                        release.notified().await;
-                    }
-                    return full_response(
-                        StatusCode::OK,
-                        Bytes::from_static(b"secret-allowed-data"),
-                    );
-                }
-                let entry = state
-                    .objects
-                    .read()
-                    .await
-                    .get(&(bucket.to_owned(), decoded_key.clone()))
-                    .cloned();
-                match entry {
-                    Some(MockS3Object::DecryptDenied) => full_response(
-                        StatusCode::FORBIDDEN,
-                        Bytes::from_static(b"KMSAccessDenied"),
-                    ),
-                    Some(MockS3Object::Plaintext(bytes)) => full_response(StatusCode::OK, bytes),
-                    Some(MockS3Object::SseKms {
-                        ciphertext,
-                        key_byte,
-                    }) => {
-                        let plaintext: Vec<u8> = ciphertext.iter().map(|b| b ^ key_byte).collect();
-                        let mut resp = full_response(StatusCode::OK, Bytes::from(plaintext));
-                        resp.headers_mut().insert(
-                            "x-amz-server-side-encryption",
-                            HeaderValue::from_static("aws:kms"),
-                        );
-                        resp
-                    }
-                    None if bucket == "allowed-bucket" && decoded_key == "item.txt" => {
-                        full_response(StatusCode::OK, Bytes::from_static(b"secret-allowed-data"))
-                    }
-                    None => full_response(StatusCode::NOT_FOUND, Bytes::from_static(b"NoSuchKey")),
-                }
-            }
-        },
-    ));
-    Server { addr, stop, task }
-}
-
-fn full_response(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(body));
-    *response.status_mut() = status;
-    response
-}
-
-/// Spawn a minimal HTTP/1.1 server that advertises `Content-Length: declared_len` without
-/// sending the body, so the client must reject based on the response header alone.
-pub async fn spawn_oversized_content_length_s3(declared_len: u64) -> (String, JoinHandle<()>) {
-    let listener = listen().await;
-    let addr = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        let (mut sock, _) = streaming::net::accept_resilient(&listener).await;
-        let mut req_buf = [0u8; 4096];
-        let _ = sock.read(&mut req_buf).await;
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
-        );
-        let _ = sock.write_all(head.as_bytes()).await;
-        let _ = sock.shutdown().await;
-    });
-    (format!("http://{addr}"), task)
-}
-
-/// Spawn a minimal HTTP/1.1 server that streams `total_bytes` in chunked transfer encoding
-/// without `Content-Length`, returning its origin URL and an atomic counter of bytes written
-/// before the client aborts the connection.
-pub async fn spawn_chunked_oversized_s3(
-    total_bytes: usize,
-    chunk_bytes: usize,
-) -> (String, Arc<AtomicUsize>, JoinHandle<()>) {
-    let listener = listen().await;
-    let addr = listener.local_addr().unwrap();
-    let streamed = Arc::new(AtomicUsize::new(0));
-    let streamed_task = Arc::clone(&streamed);
-    let task = tokio::spawn(async move {
-        let (mut sock, _) = streaming::net::accept_resilient(&listener).await;
-        let mut req_buf = [0u8; 4096];
-        let _ = sock.read(&mut req_buf).await;
-        if sock
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-            )
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let mut chunk = vec![0u8; chunk_bytes];
-        let mut remaining = total_bytes;
-        let mut first = true;
-        while remaining > 0 {
-            let n = remaining.min(chunk_bytes);
-            if first && n >= 4 {
-                chunk[..4].copy_from_slice(b"PK\x03\x04");
-                first = false;
-            }
-            let header = format!("{n:x}\r\n");
-            if sock.write_all(header.as_bytes()).await.is_err()
-                || sock.write_all(&chunk[..n]).await.is_err()
-                || sock.write_all(b"\r\n").await.is_err()
-            {
-                return;
-            }
-            streamed_task.fetch_add(n, Ordering::Relaxed);
-            remaining -= n;
-        }
-        let _ = sock.write_all(b"0\r\n\r\n").await;
-    });
-    (format!("http://{addr}"), streamed, task)
-}
-
 pub fn assert_status(response: &HttpResponse, expected: StatusCode) {
     assert_eq!(
         response.status,
@@ -1129,498 +944,4 @@ pub fn assert_status(response: &HttpResponse, expected: StatusCode) {
 
 pub fn json_body(response: &HttpResponse) -> Value {
     response.json().unwrap()
-}
-
-struct StoredMsg {
-    seq: u64,
-    id: String,
-    receipt_handle: String,
-    body: String,
-    execution: Option<contracts::sqs::ExecutionAdmission>,
-    receive_count: u32,
-    first_receive_ms: Option<u64>,
-    sent_ts_ms: u64,
-    visible_at: tokio::time::Instant,
-}
-
-#[derive(Default)]
-pub struct InMemorySqsPort {
-    pub nacks: std::sync::atomic::AtomicUsize,
-    pub lose_claim: std::sync::atomic::AtomicBool,
-    pub lose_ack: std::sync::atomic::AtomicBool,
-    pub acked: tokio::sync::Notify,
-    pub acknowledged: parking_lot::Mutex<Vec<Option<contracts::sqs::ExecutionAdmission>>>,
-    pub attempts: parking_lot::Mutex<Vec<u32>>,
-    sent_ids: parking_lot::Mutex<std::collections::HashSet<(String, String)>>,
-    seq: std::sync::atomic::AtomicU64,
-    queues: parking_lot::Mutex<std::collections::BTreeMap<String, Vec<StoredMsg>>>,
-    notify: tokio::sync::Notify,
-}
-
-impl SqsPort for InMemorySqsPort {
-    contracts::reject_sqs_management!();
-    fn create_queue<'a>(&'a self, req: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
-        Box::pin(async move {
-            assert!(
-                contracts::sqs::is_function_system_queue(&req.namespace, &req.queue_name),
-                "unexpected internal queue {}/{}",
-                req.namespace,
-                req.queue_name
-            );
-            let queue_url = format!("/{}/{}", req.namespace, req.queue_name);
-            self.queues.lock().entry(queue_url.clone()).or_default();
-            Ok(CreateQueueResp {
-                queue_url,
-                queue_arn: contracts::sqs::queue_gamja_arn(REGION, &req.namespace, &req.queue_name),
-            })
-        })
-    }
-
-    fn send_message<'a>(&'a self, req: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
-        Box::pin(async move {
-            let id = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            self.queues
-                .lock()
-                .entry(req.queue_url.clone())
-                .or_default()
-                .push(StoredMsg {
-                    seq: id,
-                    id: format!("msg-{id}"),
-                    receipt_handle: format!("rh-{id}"),
-                    body: req.message_body.clone(),
-                    execution: None,
-                    receive_count: 0,
-                    first_receive_ms: None,
-                    sent_ts_ms: model::time::now_ms(),
-                    visible_at: tokio::time::Instant::now(),
-                });
-            self.notify.notify_waiters();
-            Ok(SendMessageResp {
-                message_id: format!("msg-{id}"),
-                ..Default::default()
-            })
-        })
-    }
-
-    fn send_message_by_id<'a>(
-        &'a self,
-        req: &'a contracts::sqs::SendMessageByIdReq,
-    ) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            let key = (req.message.queue_url.clone(), req.dedup_id.clone());
-            if self.sent_ids.lock().insert(key) {
-                self.send_message(&req.message).await?;
-            }
-            Ok(())
-        })
-    }
-
-    fn send_redriven_message<'a>(
-        &'a self,
-        req: &'a contracts::sqs::SendRedrivenMessageReq,
-    ) -> SqsFuture<'a, ()> {
-        Box::pin(async move { self.send_message(&req.message).await.map(|_| ()) })
-    }
-
-    fn receive_message<'a>(
-        &'a self,
-        req: &'a ReceiveMessageReq,
-    ) -> SqsFuture<'a, ReceiveMessageResp> {
-        Box::pin(async move {
-            let wait = Duration::from_secs(u64::from(req.wait_time_seconds.unwrap_or(0)));
-            let deadline = tokio::time::Instant::now() + wait;
-            loop {
-                let now = tokio::time::Instant::now();
-                let mut next_visible = None;
-                {
-                    let mut queues = self.queues.lock();
-                    let msgs = queues.entry(req.queue_url.clone()).or_default();
-                    let max = req.max_number_of_messages.unwrap_or(1) as usize;
-                    let vis = Duration::from_secs(u64::from(req.visibility_timeout.unwrap_or(30)));
-                    let mut out = Vec::new();
-                    for msg in msgs.iter_mut() {
-                        if out.len() >= max {
-                            break;
-                        }
-                        if msg.visible_at <= now {
-                            msg.receive_count += 1;
-                            msg.receipt_handle = format!("rh-{}-{}", msg.seq, msg.receive_count);
-                            let now_wall = model::time::now_ms();
-                            let first = *msg.first_receive_ms.get_or_insert(now_wall);
-                            msg.visible_at = now + vis;
-                            let mut attributes = std::collections::BTreeMap::new();
-                            attributes.insert(
-                                "ApproximateReceiveCount".into(),
-                                msg.receive_count.to_string(),
-                            );
-                            attributes.insert("SentTimestamp".into(), msg.sent_ts_ms.to_string());
-                            attributes.insert(
-                                "ApproximateFirstReceiveTimestamp".into(),
-                                first.to_string(),
-                            );
-                            out.push(SqsMessage {
-                                execution: msg.execution,
-                                message_id: msg.id.clone(),
-                                receipt_handle: msg.receipt_handle.clone(),
-                                body: msg.body.clone(),
-                                attributes,
-                                ..Default::default()
-                            });
-                        } else if next_visible.is_none_or(|t| msg.visible_at < t) {
-                            next_visible = Some(msg.visible_at);
-                        }
-                    }
-                    if !out.is_empty() {
-                        return Ok(ReceiveMessageResp { messages: out });
-                    }
-                }
-                if now >= deadline {
-                    return Ok(ReceiveMessageResp {
-                        messages: Vec::new(),
-                    });
-                }
-                let wake = next_visible.map_or(deadline, |t| t.min(deadline));
-                let _ = tokio::time::timeout_at(wake, self.notify.notified()).await;
-            }
-        })
-    }
-
-    fn delete_message<'a>(&'a self, req: &'a DeleteMessageReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            if let Some(msgs) = self.queues.lock().get_mut(&req.queue_url) {
-                if self
-                    .lose_ack
-                    .swap(false, std::sync::atomic::Ordering::SeqCst)
-                {
-                    let msg = msgs
-                        .iter_mut()
-                        .find(|m| m.receipt_handle == req.receipt_handle)
-                        .unwrap();
-                    msg.visible_at = tokio::time::Instant::now() + Duration::from_millis(50);
-                    return Err(SqsError::internal("ack lost"));
-                }
-                if let Some(pos) = msgs
-                    .iter()
-                    .position(|m| m.receipt_handle == req.receipt_handle)
-                {
-                    self.acknowledged.lock().push(msgs.remove(pos).execution);
-                    self.acked.notify_one();
-                }
-            }
-            Ok(())
-        })
-    }
-
-    fn claim_execution<'a>(
-        &'a self,
-        req: &'a ChangeMessageVisibilityReq,
-    ) -> SqsFuture<'a, contracts::sqs::ExecutionAdmission> {
-        Box::pin(async move {
-            let mut queues = self.queues.lock();
-            let condition = req.execution.as_ref().unwrap();
-            let now = tokio::time::Instant::now();
-            let msg = queues
-                .get_mut(&req.queue_url)
-                .and_then(|msgs| {
-                    msgs.iter_mut().find(|m| {
-                        m.id == condition.message_id
-                            && m.receipt_handle == req.receipt_handle
-                            && m.visible_at > now
-                    })
-                })
-                .ok_or_else(|| SqsError::internal("stale"))?;
-            let admission = condition
-                .admit(
-                    msg.execution,
-                    u64::from(msg.receive_count),
-                    model::time::now_ms(),
-                )
-                .ok_or_else(|| SqsError::internal("rejected"))?;
-            msg.execution = Some(admission);
-            self.attempts.lock().push(admission.ordinal);
-            if self
-                .lose_claim
-                .swap(false, std::sync::atomic::Ordering::SeqCst)
-            {
-                msg.visible_at = now + Duration::from_millis(50);
-                return Err(SqsError::internal("claim reply lost"));
-            }
-            msg.visible_at = now + Duration::from_secs(u64::from(req.visibility_timeout));
-            Ok(admission)
-        })
-    }
-    fn change_message_visibility<'a>(
-        &'a self,
-        req: &'a ChangeMessageVisibilityReq,
-    ) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            if let Some(msgs) = self.queues.lock().get_mut(&req.queue_url)
-                && let Some(msg) = msgs
-                    .iter_mut()
-                    .find(|m| m.receipt_handle == req.receipt_handle)
-            {
-                self.nacks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                msg.visible_at = tokio::time::Instant::now()
-                    + Duration::from_secs(u64::from(req.visibility_timeout));
-                self.notify.notify_waiters();
-            }
-            Ok(())
-        })
-    }
-
-    fn get_queue_url<'a>(
-        &'a self,
-        req: &'a contracts::sqs::GetQueueUrlReq,
-    ) -> SqsFuture<'a, contracts::sqs::GetQueueUrlResp> {
-        Box::pin(async move {
-            Ok(contracts::sqs::GetQueueUrlResp {
-                queue_url: format!("/{}/{}", req.namespace, req.queue_name),
-            })
-        })
-    }
-    fn set_queue_attributes<'a>(
-        &'a self,
-        _: &'a contracts::sqs::SetQueueAttributesReq,
-    ) -> SqsFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
-    }
-    fn start_message_move_task<'a>(
-        &'a self,
-        req: &'a contracts::sqs::StartMessageMoveTaskReq,
-    ) -> SqsFuture<'a, contracts::sqs::StartMessageMoveTaskResp> {
-        Box::pin(async move {
-            let (_, src_ns, src_name) = contracts::sqs::parse_queue_arn(&req.source_arn)?;
-            let dest_arn = req
-                .destination_arn
-                .as_deref()
-                .ok_or_else(|| SqsError::invalid_param("destination_arn required"))?;
-            let (_, dst_ns, dst_name) = contracts::sqs::parse_queue_arn(dest_arn)?;
-            let src_url = format!("/{src_ns}/{src_name}");
-            let dst_url = format!("/{dst_ns}/{dst_name}");
-            let mut queues = self.queues.lock();
-            let moved: Vec<StoredMsg> = std::mem::take(queues.entry(src_url).or_default());
-            let dest = queues.entry(dst_url).or_default();
-            for mut msg in moved {
-                let id = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                msg.seq = id;
-                msg.id = format!("msg-{id}");
-                msg.receipt_handle = format!("rh-{id}");
-                msg.receive_count = 0;
-                msg.execution = None;
-                msg.first_receive_ms = None;
-                msg.sent_ts_ms = model::time::now_ms();
-                msg.visible_at = tokio::time::Instant::now();
-                dest.push(msg);
-            }
-            self.notify.notify_waiters();
-            Ok(contracts::sqs::StartMessageMoveTaskResp {
-                task_handle: format!(
-                    "stub-move-{}",
-                    self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
-                ),
-            })
-        })
-    }
-    fn peek_messages<'a>(
-        &'a self,
-        req: &'a contracts::sqs::PeekMessagesReq,
-    ) -> SqsFuture<'a, contracts::sqs::PeekMessagesResp> {
-        Box::pin(async move {
-            let after_seq = match req.cursor.as_deref() {
-                None => 0u64,
-                Some(raw) => raw
-                    .parse::<u64>()
-                    .map_err(|_| SqsError::invalid_param("Invalid peek cursor"))?,
-            };
-            let max = req.max_number_of_messages.unwrap_or(10).clamp(1, 100) as usize;
-            let queues = self.queues.lock();
-            let msgs = queues.get(&req.queue_url);
-            let mut out = Vec::new();
-            let mut has_more = false;
-            if let Some(msgs) = msgs {
-                for msg in msgs.iter().filter(|m| m.seq > after_seq) {
-                    if out.len() >= max {
-                        has_more = true;
-                        break;
-                    }
-                    let mut attributes = std::collections::BTreeMap::new();
-                    attributes.insert("SentTimestamp".into(), msg.sent_ts_ms.to_string());
-                    attributes.insert(
-                        "ApproximateReceiveCount".into(),
-                        msg.receive_count.to_string(),
-                    );
-                    if let Some(first) = msg.first_receive_ms {
-                        attributes
-                            .insert("ApproximateFirstReceiveTimestamp".into(), first.to_string());
-                    }
-                    out.push(contracts::sqs::PeekedSqsMessage {
-                        cursor: msg.seq.to_string(),
-                        message: SqsMessage {
-                            message_id: msg.id.clone(),
-                            receipt_handle: String::new(),
-                            body: msg.body.clone(),
-                            attributes,
-                            ..Default::default()
-                        },
-                    });
-                }
-            }
-            let next_cursor = has_more
-                .then(|| out.last().map(|m| m.cursor.clone()))
-                .flatten();
-            Ok(contracts::sqs::PeekMessagesResp {
-                messages: out,
-                next_cursor,
-            })
-        })
-    }
-    fn claim_message_by_cursor<'a>(
-        &'a self,
-        req: &'a contracts::sqs::ClaimMessageByCursorReq,
-    ) -> SqsFuture<'a, contracts::sqs::ClaimMessageByCursorResp> {
-        Box::pin(async move {
-            let seq = req
-                .cursor
-                .parse::<u64>()
-                .map_err(|_| SqsError::invalid_param("Invalid peek cursor"))?;
-            let vis = u64::from(req.visibility_timeout.unwrap_or(30));
-            let now = tokio::time::Instant::now();
-            let mut queues = self.queues.lock();
-            let Some(msg) = queues.get_mut(&req.queue_url).and_then(|msgs| {
-                msgs.iter_mut()
-                    .find(|m| m.seq == seq && m.id == req.message_id && m.visible_at <= now)
-            }) else {
-                return Ok(contracts::sqs::ClaimMessageByCursorResp { message: None });
-            };
-            msg.visible_at = now + Duration::from_secs(vis);
-            let mut attributes = std::collections::BTreeMap::new();
-            attributes.insert("SentTimestamp".into(), msg.sent_ts_ms.to_string());
-            attributes.insert(
-                "ApproximateReceiveCount".into(),
-                msg.receive_count.to_string(),
-            );
-            Ok(contracts::sqs::ClaimMessageByCursorResp {
-                message: Some(SqsMessage {
-                    message_id: msg.id.clone(),
-                    receipt_handle: msg.receipt_handle.clone(),
-                    body: msg.body.clone(),
-                    attributes,
-                    ..Default::default()
-                }),
-            })
-        })
-    }
-}
-
-async fn mock_sqs(
-    authority: Arc<Authority>,
-    deliveries: Arc<parking_lot::Mutex<Vec<(String, Value)>>>,
-    denied: Arc<parking_lot::Mutex<Vec<String>>>,
-    peer_roles: Arc<parking_lot::Mutex<Vec<PeerRole>>>,
-    tls: Option<gateway_kit::http::ClusterTlsSlot>,
-) -> Server {
-    let listener = listen().await;
-    let addr = listener.local_addr().unwrap();
-    let (stop, stopping) = watch::channel(false);
-    let handler = move |request: http::Request<hyper::body::Incoming>, _| {
-        let authority = Arc::clone(&authority);
-        let deliveries = Arc::clone(&deliveries);
-        let denied = Arc::clone(&denied);
-        let peer_roles = Arc::clone(&peer_roles);
-        async move {
-            let (parts, body) = request.into_parts();
-            if let Some(peer) = verified_peer(&parts.extensions) {
-                peer_roles.lock().push(peer.role);
-            }
-            let budget = Arc::new(BodyByteBudget::new(512 * 1024));
-            let body = collect_budgeted_body(
-                body,
-                parse_content_length(&parts.headers),
-                512 * 1024,
-                &budget,
-                Duration::from_secs(5),
-            )
-            .await
-            .unwrap();
-            let signature = authority
-                .verify_sigv4_session(
-                    SigV4Request {
-                        method: parts.method.as_str(),
-                        path: parts.uri.path(),
-                        query: parts.uri.query().unwrap_or_default(),
-                        headers: &parts.headers,
-                        body: &body,
-                    },
-                    REGION,
-                    &["sqs"],
-                )
-                .await;
-            let (status, resp_body) = match signature {
-                Ok((key, _)) if key.starts_with("ASIA") => {
-                    assert_eq!(parts.headers[amz::TARGET], "AmazonSQS.SendMessage");
-                    let token = parts
-                        .headers
-                        .get(amz::SECURITY_TOKEN)
-                        .unwrap()
-                        .to_str()
-                        .unwrap();
-                    let parsed: Value = serde_json::from_slice(&body).unwrap();
-                    let queue_url = parsed["QueueUrl"].as_str().unwrap();
-                    let (ns, queue_name) =
-                        contracts::sqs::parse_queue_url_parts(queue_url, "root").unwrap();
-                    let resource = contracts::sqs::queue_gamja_arn(REGION, &ns, &queue_name);
-                    if authority
-                        .authorize(&key, Some(token), "sqs:SendMessage", &resource)
-                        .await
-                        .unwrap()
-                    {
-                        if queue_name == "deleted-dest" {
-                            (
-                                StatusCode::BAD_REQUEST,
-                                r#"{"__type":"AWS.SimpleQueueService.NonExistentQueue","message":"The specified queue does not exist."}"#,
-                            )
-                        } else {
-                            let msg_body: Value =
-                                serde_json::from_str(parsed["MessageBody"].as_str().unwrap())
-                                    .unwrap();
-                            deliveries.lock().push((resource, msg_body));
-                            (StatusCode::OK, r#"{"MessageId":"dest-1"}"#)
-                        }
-                    } else {
-                        denied.lock().push(resource);
-                        (
-                            StatusCode::FORBIDDEN,
-                            r#"{"__type":"AccessDeniedException"}"#,
-                        )
-                    }
-                }
-                _ => (StatusCode::UNAUTHORIZED, r#"{"__type":"InvalidSignature"}"#),
-            };
-            let mut response = Response::new(Full::new(Bytes::from_static(resp_body.as_bytes())));
-            *response.status_mut() = status;
-            response
-        }
-    };
-    let task = match tls {
-        // Same allowlist as the real gw-sqs `:8085` listener.
-        Some(tls) => tokio::spawn(serve_api_http(
-            listener,
-            Some(tls),
-            HttpServerConfig::api(8, Duration::from_secs(5), Duration::from_secs(5))
-                .with_allowed_roles([PeerRole::Edge, PeerRole::GatewayFunction]),
-            stopping,
-            handler,
-        )),
-        None => tokio::spawn(serve_http1(
-            listener,
-            Http1ServerConfig {
-                max_connections: 8,
-                header_timeout: Duration::from_secs(5),
-                drain_timeout: Duration::from_secs(5),
-            },
-            stopping,
-            handler,
-        )),
-    };
-    Server { addr, stop, task }
 }

@@ -6,15 +6,15 @@ use crate::common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use common::{InMemoryTablePort, MockClock, exec};
+use common::{MockClock, RealKvTable, exec};
 use contracts::table::{AttributeValue, Item, PutItemReq, ReturnValues, TableId, TablePort, codec};
 use kvstore::engine::schema;
 use kvstore::resp::RespValue;
 use kvstore::{KvEngine, SessionState};
 use model::time::Clock;
 
-fn make_engine(initial_ms: u64) -> (Arc<KvEngine>, Arc<InMemoryTablePort>, Arc<MockClock>) {
-    let table = Arc::new(InMemoryTablePort::new());
+fn make_engine(initial_ms: u64) -> (Arc<KvEngine>, Arc<RealKvTable>, Arc<MockClock>) {
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(initial_ms));
     let engine = Arc::new(KvEngine::new(
         TableId(99),
@@ -217,7 +217,7 @@ fn last_row_removal_cannot_retire_a_recreated_collection() {
     }
 }
 
-fn seed(table: &InMemoryTablePort, pk: &str, sk: String) {
+fn seed(table: &RealKvTable, pk: &str, sk: String) {
     let item = Item::from([
         (schema::ATTR_PK.into(), AttributeValue::S(pk.into())),
         (schema::ATTR_SK.into(), AttributeValue::S(sk)),
@@ -232,7 +232,7 @@ fn seed(table: &InMemoryTablePort, pk: &str, sk: String) {
     assert!(result.is_ok(), "{result:?}");
 }
 
-fn mark(table: &InMemoryTablePort, pk: &str, high: u64) {
+fn mark(table: &RealKvTable, pk: &str, high: u64) {
     put(
         table,
         Item::from([
@@ -402,7 +402,7 @@ fn inconclusive_or_exhausted_recovery_never_publishes() {
     }
 }
 
-fn watermark(table: &InMemoryTablePort, pk: &str) -> u64 {
+fn watermark(table: &RealKvTable, pk: &str) -> u64 {
     let Some(row) = table.get_raw_row(pk, schema::WATERMARK_SK) else {
         panic!("missing watermark")
     };
@@ -414,7 +414,7 @@ fn watermark(table: &InMemoryTablePort, pk: &str) -> u64 {
     high
 }
 
-fn put(table: &InMemoryTablePort, item: Item) {
+fn put(table: &RealKvTable, item: Item) {
     assert!(
         table
             .put_item(&PutItemReq {

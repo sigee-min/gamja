@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{InMemoryTablePort, MockClock, publish_on_test_worker};
+use common::{MockClock, RealKvTable, publish_on_test_worker};
 use contracts::table::{MAX_ITEM_BYTES, TableId};
 use kvstore::pubsub::{
     DisconnectReason, PubSubBroker, PubSubConfig, PubSubOrigin, PubSubRow, PubSubScope,
@@ -26,7 +26,7 @@ const T0: u64 = 1_700_000_000_000;
 
 fn broker_with(
     pod_id: &str,
-    table: &Arc<InMemoryTablePort>,
+    table: &Arc<RealKvTable>,
     clock: &Arc<MockClock>,
     tune: impl FnOnce(&mut PubSubConfig),
 ) -> Arc<PubSubBroker> {
@@ -114,7 +114,7 @@ fn publisher_ids_are_lossless_or_rejected() {
 
 #[tokio::test]
 async fn same_tick_publishers_keep_distinct_keys_and_symmetric_delivery() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let scope = PubSubScope::new("tenant-a", "default");
     let a = broker_with("Ridge_7.w-9", &table, &clock, |_| {});
@@ -155,7 +155,7 @@ async fn same_tick_publishers_keep_distinct_keys_and_symmetric_delivery() {
 
 #[tokio::test]
 async fn late_visible_lower_sort_key_row_is_still_delivered() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let reader = broker_with("pod-b", &table, &clock, |_| {});
     let writer = broker_with("pod-a", &table, &clock, |_| {});
@@ -186,7 +186,7 @@ async fn late_visible_lower_sort_key_row_is_still_delivered() {
 
 #[tokio::test]
 async fn concurrent_publishes_from_two_pods_are_delivered_exactly_once() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let reader = broker_with("pod-b", &table, &clock, |_| {});
     let pod_a = broker_with("pod-a", &table, &clock, |_| {});
@@ -224,7 +224,7 @@ async fn concurrent_publishes_from_two_pods_are_delivered_exactly_once() {
 
 #[tokio::test]
 async fn publisher_clock_skew_within_bound_is_delivered_once() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let reader_clock = Arc::new(MockClock::new(T0));
     let behind_clock = Arc::new(MockClock::new(T0 - 1_500));
     let ahead_clock = Arc::new(MockClock::new(T0 + 3_000));
@@ -255,7 +255,7 @@ async fn publisher_clock_skew_within_bound_is_delivered_once() {
 
 #[tokio::test]
 async fn rejected_publish_never_touches_or_evicts_subscribers() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let broker = broker_with("pod-a", &table, &clock, |cfg| {
         cfg.max_subscriber_queue_bytes = 64 * 1024;
@@ -289,7 +289,7 @@ async fn rejected_publish_never_touches_or_evicts_subscribers() {
 }
 
 async fn charge_boundary(pattern: bool, cap_delta: isize) -> (bool, bool) {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let payload = Bytes::from(vec![b'p'; 1_000]);
     let frame = if pattern {
@@ -351,7 +351,7 @@ async fn exact_and_pattern_frame_charges_are_exact_at_the_cap_boundary() {
 
 #[tokio::test]
 async fn stopped_stripes_never_admit_queries_beyond_the_inflight_cap() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let broker = broker_with("pod-b", &table, &clock, |cfg| {
         cfg.max_inflight_polls = 1;
@@ -414,7 +414,7 @@ async fn stopped_stripes_never_admit_queries_beyond_the_inflight_cap() {
 
 #[tokio::test]
 async fn queued_payloads_never_retain_the_callers_request_buffer() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let broker = broker_with("pod-a", &table, &clock, |_| {});
     let scope = PubSubScope::new("tenant-a", "default");
@@ -480,7 +480,7 @@ async fn queued_payloads_never_retain_the_callers_request_buffer() {
 
 #[tokio::test]
 async fn eviction_stays_visible_after_a_concurrent_idle_release() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let broker = broker_with("pod-a", &table, &clock, |cfg| {
         cfg.max_subscriber_queue_msgs = 1;
@@ -521,7 +521,7 @@ async fn item_limit_includes_variable_fanout_metadata() {
     use kvstore::pubsub::{channel_stripe, pubsub_pk};
     for (pod, channel) in [("a", "x"), ("pod-927", "botanical.myrtle.82")] {
         let scope = PubSubScope::new("tenant-a", "default");
-        let probe = InMemoryTablePort::new();
+        let probe = RealKvTable::new();
         PubSubRow::build(&scope, channel, &[], T0, 1, pod)
             .unwrap()
             .put(&probe, TABLE_ID)
@@ -533,7 +533,7 @@ async fn item_limit_includes_variable_fanout_metadata() {
             channel_stripe(channel.as_bytes()),
         );
         let metadata = validated_item_bytes(&probe.rows_for_pk(&pk)[0].1, MAX_ITEM_BYTES).unwrap();
-        let table = Arc::new(InMemoryTablePort::new());
+        let table = Arc::new(RealKvTable::new());
         let broker = broker_with(pod, &table, &Arc::new(MockClock::new(T0)), |cfg| {
             cfg.max_subscriber_queue_bytes = 2 * MAX_ITEM_BYTES
         });
@@ -570,7 +570,7 @@ async fn item_limit_includes_variable_fanout_metadata() {
 fn owned_query_buffers_transfer_and_compact() {
     use contracts::table::AttributeValue;
     use kvstore::pubsub::{ATTR_PAYLOAD, channel_stripe, poll_pubsub_stripe, pubsub_pk};
-    let table = InMemoryTablePort::new();
+    let table = RealKvTable::new();
     let scope = PubSubScope::new("canopy", "west");
     let pk = pubsub_pk(
         &scope.namespace,

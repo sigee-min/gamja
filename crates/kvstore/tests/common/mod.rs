@@ -1,23 +1,26 @@
-//! Deterministic mock `Clock` and faithful in-memory `TablePort` for `crates/kvstore` tests.
+//! Deterministic mock `Clock` and fault-injecting wrapper over the real `table::TableEngine`
+//! for `crates/kvstore` tests.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use contracts::table::{
-    AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchGetTableItems, BatchWriteOp,
-    BatchWriteReq, BatchWriteResp, BatchWriteTableOps, CommitTransactReq, ConditionExpr,
-    DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, Item, KeyScalar, MAX_BATCH_GET_ITEMS,
-    MAX_BATCH_WRITE_ITEMS, MAX_PARTITION_KEY_BYTES, MAX_SORT_KEY_BYTES, MAX_TRANSACT_WRITE_ITEMS,
-    PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, TableId,
-    TableKey, TableMetricsSnapshot, TablePort, TableRpcRequest, TransactWriteAction,
-    TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, encode_rpc_request,
-    validate_item,
+    AttributeValue, BatchGetReq, BatchGetResp, BatchGetTableItems, BatchWriteReq, BatchWriteResp,
+    BatchWriteTableOps, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, Item, KeyCondition,
+    KeyScalar, MAX_QUERY_LIMIT, PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues,
+    ScanReq, TableId, TableKey, TablePort, TableRpcRequest, TableScanPort, TransactWriteAction,
+    TransactWriteReq, TransactWriteResp, encode_rpc_request, platform_specs::kvstore_data_spec,
 };
+use contracts::test_support::{MemSlab, TestTablePort, impl_table_port};
 use kvstore::{KvEngine, PubSubBroker, PubSubScope, RespValue, SessionState};
 use model::time::Clock;
 use model::{Error, Result};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
+use table::engine::TableEngine;
+use volume::{Limits, Store, device::Group};
 
 #[allow(dead_code)]
 pub async fn publish_on_test_worker(
@@ -64,11 +67,13 @@ type PrepareHook = Box<dyn FnMut(usize, usize) -> Result<()> + Send>;
 type WriteHook = Box<dyn FnOnce() + Send>;
 type ReadObserver = Box<dyn FnMut(Option<&str>, &[Item]) + Send>;
 type QueryObserver = Box<dyn FnMut(usize, &QueryReq) + Send>;
+type QueryPageHook = Box<dyn Fn(&QueryReq, &mut QueryResp) -> Result<()> + Send>;
 
-/// Faithful in-memory `TablePort` enforcing DDB key/item/frame/batch/tx/CAS limits.
-#[derive(Default)]
-pub struct InMemoryTablePort {
-    rows: RwLock<BTreeMap<(String, String), Item>>,
+/// Thin fault-injection and observation wrapper over the real `table::TableEngine`.
+pub struct RealKvTable {
+    _dir: tempfile::TempDir,
+    engine: TableEngine,
+    created: Mutex<BTreeSet<TableId>>,
     pub read_observer: Mutex<Option<ReadObserver>>,
     pub before_batch_get_hook: Mutex<Option<WriteHook>>,
     pub batch_get_calls: AtomicUsize,
@@ -79,91 +84,229 @@ pub struct InMemoryTablePort {
     pub transact_write_calls: AtomicUsize,
     pub query_calls: AtomicUsize,
     pub put_calls: AtomicUsize,
-    /// When `> 0`, `batch_get` returns half the keys as `unprocessed_keys` and decrements.
     pub unprocessed_get_remaining: AtomicUsize,
-    /// When `> 0`, `batch_write` returns half the ops as `unprocessed` and decrements.
     pub unprocessed_write_remaining: AtomicUsize,
-    /// When `true`, `batch_get` always returns all keys as unprocessed.
     pub always_unprocessed_get: AtomicBool,
-    /// When `true`, `batch_write` always returns all ops as unprocessed.
     pub always_unprocessed_write: AtomicBool,
-    /// When `> 0`, fail the N-th `batch_write` call (1-based) with `Error::Unavailable`.
     pub fail_batch_write_on_call: AtomicUsize,
-    /// Optional one-shot hook invoked right before applying a `put_item`/`transact_write`
-    /// to deterministically test cross-session interleavings.
     before_write_hook: Mutex<Option<WriteHook>>,
-    /// Optional one-shot hook invoked right before executing a `query`
-    /// to deterministically pause cleanup after tombstone publication.
     before_query_hook: Mutex<Option<WriteHook>>,
-    /// Optional persistent observer invoked on every `query` with the 1-based call count
-    /// and request before rows are read (used to inject rows between paginated queries).
     query_observer: Mutex<Option<QueryObserver>>,
     pub query_page: Mutex<Option<QueryPageHook>>,
 }
 
-type QueryPageHook = Box<dyn Fn(&QueryReq, &mut QueryResp) -> Result<()> + Send>;
+impl Default for RealKvTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-impl InMemoryTablePort {
+impl RealKvTable {
     pub fn new() -> Self {
-        Self::default()
+        let dir = tempfile::tempdir().expect("create kvstore test dir");
+        let group =
+            Group::create_image(dir.path().join("kv.img"), 32 << 20).expect("create kv image");
+        let store = Arc::new(Store::new(group, Limits::default()).expect("open kv store"));
+        let engine = TableEngine::new(store, Arc::new(MemSlab::default()));
+        Self {
+            _dir: dir,
+            engine,
+            created: Mutex::new(BTreeSet::new()),
+            read_observer: Mutex::new(None),
+            before_batch_get_hook: Mutex::new(None),
+            batch_get_calls: AtomicUsize::new(0),
+            batch_write_calls: AtomicUsize::new(0),
+            on_prepare: Mutex::new(None),
+            lose_commit_reply: AtomicBool::new(false),
+            ambiguous_request: Mutex::new(None),
+            transact_write_calls: AtomicUsize::new(0),
+            query_calls: AtomicUsize::new(0),
+            put_calls: AtomicUsize::new(0),
+            unprocessed_get_remaining: AtomicUsize::new(0),
+            unprocessed_write_remaining: AtomicUsize::new(0),
+            always_unprocessed_get: AtomicBool::new(false),
+            always_unprocessed_write: AtomicBool::new(false),
+            fail_batch_write_on_call: AtomicUsize::new(0),
+            before_write_hook: Mutex::new(None),
+            before_query_hook: Mutex::new(None),
+            query_observer: Mutex::new(None),
+            query_page: Mutex::new(None),
+        }
+    }
+
+    fn ensure_table(&self, id: TableId) -> Result<()> {
+        let mut created = self.created.lock();
+        if created.contains(&id) {
+            return Ok(());
+        }
+        let mut schema = kvstore_data_spec().to_table_schema(id, 0)?;
+        schema.name = format!("_gamja.kvstore.t{}", id.get());
+        self.engine.create_table(&schema)?;
+        created.insert(id);
+        Ok(())
+    }
+
+    fn scan_all(&self, id: TableId) -> Vec<Item> {
+        let mut out = Vec::new();
+        let mut cursor = None;
+        loop {
+            let resp = self
+                .engine
+                .scan(&ScanReq {
+                    table_id: id,
+                    index_name: None,
+                    filter: None,
+                    projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
+                    consistent_read: true,
+                    limit: MAX_QUERY_LIMIT,
+                    segment: 0,
+                    total_segments: 1,
+                    exclusive_start_key: cursor,
+                })
+                .expect("scan real kv table");
+            out.extend(resp.items);
+            cursor = resp.last_evaluated_key;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        out
     }
 
     #[allow(dead_code)]
     pub fn row_count(&self) -> usize {
-        self.rows.read().len()
+        let ids: Vec<TableId> = self.created.lock().iter().copied().collect();
+        ids.into_iter().map(|id| self.scan_all(id).len()).sum()
     }
 
     #[allow(dead_code)]
     pub fn get_raw_row(&self, pk: &str, sk: &str) -> Option<Item> {
-        self.rows
-            .read()
-            .get(&(pk.to_owned(), sk.to_owned()))
-            .cloned()
+        let ids: Vec<TableId> = self.created.lock().iter().copied().collect();
+        let key = TableKey {
+            pk: KeyScalar::String(pk.to_owned()),
+            sk: Some(KeyScalar::String(sk.to_owned())),
+        };
+        for id in ids {
+            if let Ok(resp) = self.engine.get_item(&GetItemReq {
+                table_id: id,
+                key: key.clone(),
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            }) && let Some(item) = resp.item
+            {
+                return Some(item);
+            }
+        }
+        None
     }
 
     #[allow(dead_code)]
     pub fn delete_raw_row(&self, pk: &str, sk: &str) -> bool {
-        self.rows
-            .write()
-            .remove(&(pk.to_owned(), sk.to_owned()))
-            .is_some()
+        let ids: Vec<TableId> = self.created.lock().iter().copied().collect();
+        let key = TableKey {
+            pk: KeyScalar::String(pk.to_owned()),
+            sk: Some(KeyScalar::String(sk.to_owned())),
+        };
+        for id in ids {
+            if let Ok(resp) = self.engine.delete_item(&DeleteItemReq {
+                table_id: id,
+                key: key.clone(),
+                condition: None,
+                return_values: ReturnValues::AllOld,
+            }) && resp.attributes.is_some()
+            {
+                return true;
+            }
+        }
+        false
     }
 
     #[allow(dead_code)]
     pub fn rows_for_pk(&self, pk: &str) -> Vec<(String, Item)> {
-        self.rows
-            .read()
-            .iter()
-            .filter(|((p, _), _)| p == pk)
-            .map(|((_, sk), item)| (sk.clone(), item.clone()))
-            .collect()
+        let ids: Vec<TableId> = self.created.lock().iter().copied().collect();
+        let mut out = Vec::new();
+        for id in ids {
+            let mut cursor = None;
+            loop {
+                let resp = self
+                    .engine
+                    .query(&QueryReq {
+                        table_id: id,
+                        index_name: None,
+                        key_condition: KeyCondition {
+                            expression: "pk = :pk".into(),
+                            expr_attr_names: BTreeMap::new(),
+                            expr_attr_values: BTreeMap::from([(
+                                ":pk".into(),
+                                AttributeValue::S(pk.to_owned()),
+                            )]),
+                        },
+                        filter: None,
+                        projection_expr: None,
+                        expr_attr_names: BTreeMap::new(),
+                        scan_index_forward: true,
+                        consistent_read: true,
+                        limit: MAX_QUERY_LIMIT,
+                        exclusive_start_key: cursor,
+                    })
+                    .expect("query rows_for_pk");
+                for item in resp.items {
+                    if let Some(AttributeValue::S(sk)) = item.get("sk") {
+                        out.push((sk.clone(), item));
+                    }
+                }
+                cursor = resp.last_evaluated_key;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
+        out
     }
 
-    /// Simulate asynchronous `TtlReaper` deleting any item whose `ttl_secs <= now_secs`.
+    /// Reap items whose `ttl_secs <= now_secs` on the real table engine.
     #[allow(dead_code)]
     pub fn reap_expired_ttl_secs(&self, now_secs: u64) -> usize {
-        let mut guard = self.rows.write();
-        let before = guard.len();
-        guard.retain(|_, item| match item.get("ttl_secs") {
-            Some(AttributeValue::N(s)) => s.parse::<u64>().map_or(true, |ttl| ttl > now_secs),
-            _ => true,
-        });
-        before - guard.len()
+        let ids: Vec<TableId> = self.created.lock().iter().copied().collect();
+        let mut reaped = 0usize;
+        for id in ids {
+            for item in self.scan_all(id) {
+                let expired = match item.get("ttl_secs") {
+                    Some(AttributeValue::N(s)) => s.parse::<u64>().is_ok_and(|ttl| ttl <= now_secs),
+                    _ => false,
+                };
+                if expired
+                    && let (Some(AttributeValue::S(pk)), Some(AttributeValue::S(sk))) =
+                        (item.get("pk"), item.get("sk"))
+                {
+                    let _ = self.engine.delete_item(&DeleteItemReq {
+                        table_id: id,
+                        key: TableKey {
+                            pk: KeyScalar::String(pk.clone()),
+                            sk: Some(KeyScalar::String(sk.clone())),
+                        },
+                        condition: None,
+                        return_values: ReturnValues::None,
+                    });
+                    reaped += 1;
+                }
+            }
+        }
+        reaped
     }
 
-    /// Install a one-shot hook invoked right before the next `put_item` or `transact_write`.
     #[allow(dead_code)]
     pub fn set_before_write_hook(&self, hook: WriteHook) {
         *self.before_write_hook.lock() = Some(hook);
     }
 
-    /// Install a one-shot hook invoked right before the next `query`.
     #[allow(dead_code)]
     pub fn set_before_query_hook(&self, hook: WriteHook) {
         *self.before_query_hook.lock() = Some(hook);
     }
 
-    /// Install a persistent observer invoked on every `query` with `(1-based call, &QueryReq)`.
     #[allow(dead_code)]
     pub fn set_query_observer(&self, observer: QueryObserver) {
         *self.query_observer.lock() = Some(observer);
@@ -171,15 +314,15 @@ impl InMemoryTablePort {
 
     fn run_before_write_hook(&self) {
         let hook = self.before_write_hook.lock().take();
-        if let Some(h) = hook {
-            h();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
     fn run_before_query_hook(&self) {
         let hook = self.before_query_hook.lock().take();
-        if let Some(h) = hook {
-            h();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -193,225 +336,41 @@ impl InMemoryTablePort {
             }
         }
     }
-
-    fn extract_pk_sk(item: &Item) -> Result<(String, String)> {
-        validate_item(item)?;
-        let pk = match item.get("pk") {
-            Some(AttributeValue::S(s)) => s.clone(),
-            _ => return Err(Error::InvalidArgument("missing string pk".into())),
-        };
-        let sk = match item.get("sk") {
-            Some(AttributeValue::S(s)) => s.clone(),
-            _ => return Err(Error::InvalidArgument("missing string sk".into())),
-        };
-        if pk.len() > MAX_PARTITION_KEY_BYTES {
-            return Err(Error::InvalidArgument(
-                "pk exceeds MAX_PARTITION_KEY_BYTES".into(),
-            ));
-        }
-        if sk.len() > MAX_SORT_KEY_BYTES {
-            return Err(Error::InvalidArgument(
-                "sk exceeds MAX_SORT_KEY_BYTES".into(),
-            ));
-        }
-        Ok((pk, sk))
-    }
-
-    fn key_to_pair(key: &TableKey) -> Result<(String, String)> {
-        let KeyScalar::String(pk) = &key.pk else {
-            return Err(Error::InvalidArgument("expected string pk".into()));
-        };
-        let Some(KeyScalar::String(sk)) = &key.sk else {
-            return Err(Error::InvalidArgument("expected string sk".into()));
-        };
-        Ok((pk.clone(), sk.clone()))
-    }
-
-    fn check_condition(existing: Option<&Item>, cond: &ConditionExpr) -> Result<()> {
-        let expr = cond.expression.trim();
-        for clause in expr.split(" AND ") {
-            let clause = clause.trim();
-            let ok = if let Some(inner) = clause
-                .strip_prefix("attribute_not_exists(")
-                .and_then(|s| s.strip_suffix(')'))
-            {
-                let attr = inner.trim();
-                existing.and_then(|i| i.get(attr)).is_none()
-            } else if let Some(inner) = clause
-                .strip_prefix("attribute_exists(")
-                .and_then(|s| s.strip_suffix(')'))
-            {
-                let attr = inner.trim();
-                existing.and_then(|i| i.get(attr)).is_some()
-            } else if let Some((attr, val_placeholder)) = clause.split_once('=') {
-                let attr = attr.trim();
-                let val_placeholder = val_placeholder.trim();
-                let expected = cond.expr_attr_values.get(val_placeholder);
-                match (existing.and_then(|i| i.get(attr)), expected) {
-                    (Some(actual), Some(exp)) => actual == exp,
-                    _ => false,
-                }
-            } else {
-                return Err(Error::InvalidArgument(
-                    format!("unsupported condition expression in mock: {clause}").into(),
-                ));
-            };
-            if !ok {
-                return Err(Error::Conflict(
-                    format!("condition check failed: {expr}").into(),
-                ));
-            }
-        }
-        Ok(())
-    }
 }
 
-// KVStore uses only simple, top-level attribute names in point and batch reads.
-fn projected(item: &Item, projection: Option<&str>) -> Item {
-    let Some(columns) = projection else {
-        return item.clone();
-    };
-    columns
-        .split(',')
-        .map(str::trim)
-        .filter_map(|name| {
-            item.get_key_value(name)
-                .map(|(k, v)| (k.clone(), v.clone()))
-        })
-        .collect()
-}
+impl TestTablePort for RealKvTable {
+    fn delegate(&self) -> Option<&dyn TablePort> {
+        Some(&self.engine)
+    }
 
-impl TablePort for InMemoryTablePort {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        self.ensure_table(req.table_id)?;
         self.run_before_write_hook();
         self.put_calls.fetch_add(1, Ordering::SeqCst);
         encode_rpc_request(&TableRpcRequest::PutItem(req.clone()))?;
-        let key = Self::extract_pk_sk(&req.item)?;
-        let mut guard = self.rows.write();
-        if let Some(cond) = &req.condition {
-            Self::check_condition(guard.get(&key), cond)?;
-        }
-        guard.insert(key, req.item.clone());
-        Ok(PutItemResp { attributes: None })
+        self.engine.put_item(req)
     }
 
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        let key = Self::key_to_pair(&req.key)?;
-        let projection = req.projection_expr.as_deref();
-        let item = self
-            .rows
-            .read()
-            .get(&key)
-            .map(|row| projected(row, projection));
+        self.ensure_table(req.table_id)?;
+        let resp = self.engine.get_item(req)?;
         if let Some(observe) = self.read_observer.lock().as_mut() {
-            observe(projection, item.as_slice());
+            observe(req.projection_expr.as_deref(), resp.item.as_slice());
         }
-        Ok(GetItemResp { item })
-    }
-
-    fn update_item(&self, _req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        Err(Error::InvalidArgument(
-            "update_item not used in mock".into(),
-        ))
+        Ok(resp)
     }
 
     fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        let key = Self::key_to_pair(&req.key)?;
-        let mut guard = self.rows.write();
-        if let Some(cond) = &req.condition {
-            Self::check_condition(guard.get(&key), cond)?;
-        }
-        let removed = guard.remove(&key);
-        let attributes = match req.return_values {
-            contracts::table::ReturnValues::AllOld => removed,
-            _ => None,
-        };
-        Ok(DeleteItemResp { attributes })
+        self.ensure_table(req.table_id)?;
+        self.engine.delete_item(req)
     }
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.ensure_table(req.table_id)?;
         self.run_before_query_hook();
         let call = self.query_calls.fetch_add(1, Ordering::SeqCst) + 1;
         self.run_query_observer(call, req);
-        let Some(AttributeValue::S(target_pk)) = req.key_condition.expr_attr_values.get(":pk")
-        else {
-            return Err(Error::InvalidArgument("query missing :pk".into()));
-        };
-        let start_sk = match &req.exclusive_start_key {
-            Some(k) => match &k.sk {
-                Some(KeyScalar::String(s)) => Some(s.clone()),
-                _ => None,
-            },
-            None => None,
-        };
-
-        let guard = self.rows.read();
-        let mut matched = Vec::new();
-        for ((pk, sk), item) in guard.iter() {
-            if pk != target_pk {
-                continue;
-            }
-            if let Some(ref s_sk) = start_sk {
-                if req.scan_index_forward {
-                    if sk <= s_sk {
-                        continue;
-                    }
-                } else if sk >= s_sk {
-                    continue;
-                }
-            }
-            let cond_ok = if req.key_condition.expression.contains("begins_with") {
-                match req.key_condition.expr_attr_values.get(":pfx") {
-                    Some(AttributeValue::S(pfx)) => sk.starts_with(pfx.as_str()),
-                    _ => false,
-                }
-            } else if req.key_condition.expression.contains("BETWEEN") {
-                match (
-                    req.key_condition.expr_attr_values.get(":lo"),
-                    req.key_condition.expr_attr_values.get(":hi"),
-                ) {
-                    (Some(AttributeValue::S(lo)), Some(AttributeValue::S(hi))) => {
-                        sk >= lo && sk <= hi
-                    }
-                    _ => false,
-                }
-            } else if req.key_condition.expression.contains("sk > :after") {
-                match req.key_condition.expr_attr_values.get(":after") {
-                    Some(AttributeValue::S(after)) => sk > after,
-                    _ => false,
-                }
-            } else {
-                true
-            };
-            if cond_ok {
-                matched.push((sk, item));
-            }
-        }
-        if !req.scan_index_forward {
-            matched.reverse();
-        }
-
-        let limit = req.limit.max(1);
-        let has_more = matched.len() > limit;
-        if has_more {
-            matched.truncate(limit);
-        }
-        let last_evaluated_key = if has_more {
-            matched.last().map(|(sk, _)| TableKey {
-                pk: KeyScalar::String(target_pk.clone()),
-                sk: Some(KeyScalar::String((*sk).clone())),
-            })
-        } else {
-            None
-        };
-        let scanned_count = matched.len();
-        let items = matched.into_iter().map(|(_, i)| i.clone()).collect();
-        drop(guard);
-        let mut page = QueryResp {
-            items,
-            last_evaluated_key,
-            scanned_count,
-        };
+        let mut page = self.engine.query(req)?;
         if let Some(hook) = self.query_page.lock().as_ref() {
             hook(req, &mut page)?;
         }
@@ -424,23 +383,26 @@ impl TablePort for InMemoryTablePort {
             hook();
         }
         self.batch_get_calls.fetch_add(1, Ordering::SeqCst);
-        let guard = self.rows.read();
-        let mut tables = Vec::with_capacity(req.tables.len());
-        let force_all_unprocessed = self.always_unprocessed_get.load(Ordering::SeqCst);
+        for t in &req.tables {
+            self.ensure_table(t.table_id)?;
+        }
+        let force_all = self.always_unprocessed_get.load(Ordering::SeqCst);
         let partial_once = self
             .unprocessed_get_remaining
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                if v > 0 { Some(v - 1) } else { None }
-            })
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
             .is_ok();
-
-        for t in &req.tables {
-            if t.keys.len() > MAX_BATCH_GET_ITEMS {
-                return Err(Error::InvalidArgument(
-                    "batch_get exceeded MAX_BATCH_GET_ITEMS".into(),
-                ));
+        if !force_all && !partial_once {
+            let resp = self.engine.batch_get(req)?;
+            if let Some(observe) = self.read_observer.lock().as_mut() {
+                for (req_t, resp_t) in req.tables.iter().zip(&resp.tables) {
+                    observe(req_t.projection_expr.as_deref(), &resp_t.items);
+                }
             }
-            if force_all_unprocessed {
+            return Ok(resp);
+        }
+        let mut tables = Vec::with_capacity(req.tables.len());
+        for t in &req.tables {
+            if force_all {
                 tables.push(BatchGetTableItems {
                     table_id: t.table_id,
                     items: Vec::new(),
@@ -448,27 +410,23 @@ impl TablePort for InMemoryTablePort {
                 });
                 continue;
             }
-            let split_at = if partial_once && t.keys.len() > 1 {
+            let split_at = if t.keys.len() > 1 {
                 t.keys.len() / 2
             } else {
                 t.keys.len()
             };
-            let mut items = Vec::new();
-            for k in &t.keys[..split_at] {
-                let pair = Self::key_to_pair(k)?;
-                if let Some(item) = guard.get(&pair) {
-                    items.push(projected(item, t.projection_expr.as_deref()));
-                }
-            }
+            let mut sub = t.clone();
+            sub.keys.truncate(split_at);
+            let mut resp = self.engine.batch_get(&BatchGetReq {
+                tables: vec![sub],
+                page_bytes: req.page_bytes,
+            })?;
+            let mut part = resp.tables.remove(0);
             if let Some(observe) = self.read_observer.lock().as_mut() {
-                observe(t.projection_expr.as_deref(), &items);
+                observe(t.projection_expr.as_deref(), &part.items);
             }
-            let unprocessed_keys = t.keys[split_at..].to_vec();
-            tables.push(BatchGetTableItems {
-                table_id: t.table_id,
-                items,
-                unprocessed_keys,
-            });
+            part.unprocessed_keys.extend_from_slice(&t.keys[split_at..]);
+            tables.push(part);
         }
         Ok(BatchGetResp { tables })
     }
@@ -482,44 +440,34 @@ impl TablePort for InMemoryTablePort {
             )));
         }
         encode_rpc_request(&TableRpcRequest::BatchWrite(req.clone()))?;
-
-        let force_all_unprocessed = self.always_unprocessed_write.load(Ordering::SeqCst);
+        for t in &req.tables {
+            self.ensure_table(t.table_id)?;
+        }
+        let force_all = self.always_unprocessed_write.load(Ordering::SeqCst);
         let partial_once = self
             .unprocessed_write_remaining
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                if v > 0 { Some(v - 1) } else { None }
-            })
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
             .is_ok();
-
-        let mut guard = self.rows.write();
+        if !force_all && !partial_once {
+            return self.engine.batch_write(req);
+        }
         let mut unprocessed = Vec::new();
         for t in &req.tables {
-            if t.ops.len() > MAX_BATCH_WRITE_ITEMS {
-                return Err(Error::InvalidArgument(
-                    "batch_write exceeded MAX_BATCH_WRITE_ITEMS".into(),
-                ));
-            }
-            if force_all_unprocessed {
+            if force_all {
                 unprocessed.push(t.clone());
                 continue;
             }
-            let split_at = if partial_once && t.ops.len() > 1 {
+            let split_at = if t.ops.len() > 1 {
                 t.ops.len() / 2
             } else {
                 t.ops.len()
             };
-            for op in &t.ops[..split_at] {
-                match op {
-                    BatchWriteOp::Put(item) => {
-                        let pair = Self::extract_pk_sk(item)?;
-                        guard.insert(pair, item.clone());
-                    }
-                    BatchWriteOp::Delete(key) => {
-                        let pair = Self::key_to_pair(key)?;
-                        guard.remove(&pair);
-                    }
-                }
-            }
+            let mut sub = t.clone();
+            sub.ops.truncate(split_at);
+            let resp = self
+                .engine
+                .batch_write(&BatchWriteReq { tables: vec![sub] })?;
+            unprocessed.extend(resp.unprocessed);
             if split_at < t.ops.len() {
                 unprocessed.push(BatchWriteTableOps {
                     table_id: t.table_id,
@@ -533,88 +481,43 @@ impl TablePort for InMemoryTablePort {
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         self.run_before_write_hook();
         self.transact_write_calls.fetch_add(1, Ordering::SeqCst);
-        if req.items.len() > MAX_TRANSACT_WRITE_ITEMS {
-            return Err(Error::InvalidArgument(
-                "transact_write exceeded MAX_TRANSACT_WRITE_ITEMS".into(),
-            ));
-        }
         encode_rpc_request(&TableRpcRequest::TransactWrite(req.clone()))?;
-
-        let mut guard = self.rows.write();
-        // Phase 1: Validate all keys, items, and conditions BEFORE mutating anything.
-        let mut prepared = Vec::with_capacity(req.items.len());
         for action in &req.items {
-            match action.as_ref() {
-                TransactWriteAction::Put {
-                    item, condition, ..
-                } => {
-                    let pair = Self::extract_pk_sk(item)?;
-                    if let Some(cond) = condition {
-                        Self::check_condition(guard.get(&pair), cond)?;
-                    }
-                    prepared.push((pair, Some(item.clone())));
-                }
-                TransactWriteAction::Delete { key, condition, .. } => {
-                    let pair = Self::key_to_pair(key)?;
-                    if let Some(cond) = condition {
-                        Self::check_condition(guard.get(&pair), cond)?;
-                    }
-                    prepared.push((pair, None));
-                }
-                TransactWriteAction::ConditionCheck { key, condition, .. } => {
-                    let pair = Self::key_to_pair(key)?;
-                    Self::check_condition(guard.get(&pair), condition)?;
-                }
-                TransactWriteAction::Update { .. } => {}
-            }
+            let table_id = match action.as_ref() {
+                TransactWriteAction::Put { table_id, .. }
+                | TransactWriteAction::Delete { table_id, .. }
+                | TransactWriteAction::ConditionCheck { table_id, .. }
+                | TransactWriteAction::Update { table_id, .. } => *table_id,
+            };
+            self.ensure_table(table_id)?;
         }
-        // Fault tests stage by simulated shard. No participant publishes until
-        // every participant has prepared successfully.
         if let Some(hook) = self.on_prepare.lock().as_mut() {
-            let mut shards = [const { Vec::new() }; 4];
-            for (index, mutation) in prepared.into_iter().enumerate() {
-                let ((pk, _), _) = &mutation;
-                let shard =
-                    usize::from(kvstore::engine::schema::key_stripe(pk.as_bytes())) % shards.len();
+            for (index, action) in req.items.iter().enumerate() {
+                let pk_bytes = match action.as_ref() {
+                    TransactWriteAction::Put { item, .. } => match item.get("pk") {
+                        Some(AttributeValue::S(s)) => s.as_bytes(),
+                        _ => &[],
+                    },
+                    TransactWriteAction::Delete { key, .. }
+                    | TransactWriteAction::ConditionCheck { key, .. }
+                    | TransactWriteAction::Update { key, .. } => match &key.pk {
+                        KeyScalar::String(s) => s.as_bytes(),
+                        _ => &[],
+                    },
+                };
+                let shard = usize::from(kvstore::engine::schema::key_stripe(pk_bytes)) % 4;
                 hook(index, shard)?;
-                shards[shard].push(mutation);
-            }
-            prepared = shards.into_iter().flatten().collect();
-        }
-        // Phase 2: Apply all mutations atomically.
-        for (pair, maybe_item) in prepared {
-            match maybe_item {
-                Some(item) => {
-                    guard.insert(pair, item);
-                }
-                None => {
-                    guard.remove(&pair);
-                }
             }
         }
+        let resp = self.engine.transact_write(req)?;
         if self.lose_commit_reply.swap(false, Ordering::SeqCst) {
             *self.ambiguous_request.lock() = Some(req.clone());
             return Err(Error::OutcomeUnknown("lost commit reply".into()));
         }
-        Ok(TransactWriteResp { committed_at_ms: 0 })
-    }
-
-    fn prepare_transact_item(&self, _req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        Err(Error::InvalidArgument("not implemented in mock".into()))
-    }
-
-    fn commit_transact(&self, _req: &CommitTransactReq) -> Result<()> {
-        Err(Error::InvalidArgument("not implemented in mock".into()))
-    }
-
-    fn abort_transact(&self, _req: &AbortTransactReq) -> Result<()> {
-        Err(Error::InvalidArgument("not implemented in mock".into()))
-    }
-
-    fn table_metrics(&self, _table_id: TableId) -> Result<TableMetricsSnapshot> {
-        Err(Error::InvalidArgument("not implemented in mock".into()))
+        Ok(resp)
     }
 }
+impl_table_port!(RealKvTable);
 
 /// Execute a string-slice command against `KvEngine`.
 #[allow(dead_code)]

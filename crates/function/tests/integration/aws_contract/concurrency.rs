@@ -15,11 +15,11 @@ async fn lost_races_are_retried_without_leaking_bundles() {
     for (method, path, body, status) in mutations() {
         let h = Harness::new();
         h.create("fn").await;
-        h.metadata.0.lock().lose_races = 3;
+        h.metadata.faults.lock().lose_races = 3;
         h.call(method, &format!("{FUNCTIONS}{path}"), body, status)
             .await;
-        assert_eq!(h.metadata.0.lock().lose_races, 0);
-        h.assert_exact_blob_ownership();
+        assert_eq!(h.metadata.faults.lock().lose_races, 0);
+        h.assert_exact_blob_ownership().await;
     }
 }
 
@@ -28,10 +28,10 @@ async fn persistent_contention_is_a_conflict_without_leaking_bundles() {
     for (method, path, body, _) in mutations() {
         let h = Harness::new();
         h.create("fn").await;
-        h.metadata.0.lock().lose_races = usize::MAX;
+        h.metadata.faults.lock().lose_races = usize::MAX;
         let req = request(method, &format!("{FUNCTIONS}{path}"), body);
         h.expect_error(req, 409, "ResourceConflictException").await;
-        h.assert_exact_blob_ownership();
+        h.assert_exact_blob_ownership().await;
     }
 }
 
@@ -40,11 +40,11 @@ async fn client_revisions_are_never_retried() {
     for (method, path, mut body, _) in mutations() {
         let h = Harness::new();
         body["RevisionId"] = h.create("fn").await["RevisionId"].clone();
-        h.metadata.0.lock().lose_races = 1;
+        h.metadata.faults.lock().lose_races = 1;
         let req = request(method, &format!("{FUNCTIONS}{path}"), body);
         h.expect_error(req, 412, "PreconditionFailedException")
             .await;
-        h.assert_exact_blob_ownership();
+        h.assert_exact_blob_ownership().await;
     }
 }
 
@@ -52,7 +52,7 @@ async fn client_revisions_are_never_retried() {
 async fn ambiguous_commits_never_delete_code_that_may_be_live() {
     let h = Harness::new();
     h.create("fn").await;
-    h.metadata.0.lock().ambiguous_code_commit = true;
+    h.metadata.faults.lock().ambiguous_code_commit = true;
     let uri = format!("{FUNCTIONS}/fn/code");
     let req = request(Method::PUT, &uri, json!({"ZipFile": zip("v2")}));
     h.expect_error(req, 500, "ServiceException").await;
@@ -98,15 +98,14 @@ async fn concurrent_publishes_and_code_updates_keep_exact_ownership() {
     for task in tasks {
         task.await.unwrap();
     }
-    h.assert_exact_blob_ownership();
-    for version in h.metadata.0.lock().versions.values() {
-        let blobs = h.bundles.0.lock();
-        let stored = &blobs[&version.code.blob_key];
+    h.assert_exact_blob_ownership().await;
+    for version in h.all_versions("fn").await {
+        let stored = h.bundles.get_bytes(&version.code.blob_key);
         assert_eq!(stored.len() as u64, version.code.code_size);
     }
     h.call(Method::DELETE, &format!("{FUNCTIONS}/fn"), Value::Null, 204)
         .await;
-    assert!(h.bundles.0.lock().is_empty());
+    assert!(h.bundles.is_empty());
 }
 
 #[tokio::test]
@@ -125,10 +124,10 @@ async fn a_disconnected_client_cannot_split_a_mutation() {
             .poll(&mut Context::from_waker(Waker::noop()));
         assert!(first.is_pending());
     }
-    while h.metadata.0.lock().functions.is_empty() {
+    while h.all_functions().await.is_empty() {
         tokio::task::yield_now().await;
     }
-    h.assert_exact_blob_ownership();
+    h.assert_exact_blob_ownership().await;
 }
 
 #[tokio::test]
@@ -142,7 +141,7 @@ async fn publish_flag_rejects_a_revision_replaced_after_commit() {
             h.create("fn").await;
         }
         let pause = Arc::new(TestPause::default());
-        h.metadata.0.lock().pause_after_commit = Some(pause.clone());
+        h.metadata.faults.lock().pause_after_commit = Some(pause.clone());
         let code = format!("{FUNCTIONS}/fn/code");
         let first = if create {
             let mut body = create_body("fn", "intended");
@@ -184,7 +183,7 @@ async fn publish_flag_rejects_a_revision_replaced_after_commit() {
         .await;
         pause.release.notify_one();
         task.await.unwrap();
-        assert!(h.metadata.0.lock().versions.is_empty());
+        assert!(h.all_versions("fn").await.is_empty());
         let published = h
             .call(
                 Method::POST,
@@ -195,7 +194,7 @@ async fn publish_flag_rejects_a_revision_replaced_after_commit() {
             .await;
         assert_eq!(published["CodeSha256"], digest("racing"));
         assert_eq!(published["Timeout"], 7);
-        h.assert_exact_blob_ownership();
+        h.assert_exact_blob_ownership().await;
     }
 }
 
@@ -209,7 +208,7 @@ async fn excess_invocations_cannot_read_cold_bundles() {
     }));
     h.create("fn").await;
     let pause = Arc::new(TestPause::default());
-    *h.bundles.1.pause.lock() = Some(pause.clone());
+    *h.bundles.obs.pause.lock() = Some(pause.clone());
     let invoke = || {
         request(
             Method::POST,
@@ -227,7 +226,7 @@ async fn excess_invocations_cannot_read_cold_bundles() {
         h.expect_error(invoke(), 429, "TooManyRequestsException"),
         h.expect_error(invoke(), 429, "TooManyRequestsException"),
     );
-    assert_eq!(h.bundles.1.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(h.bundles.obs.reads.load(Ordering::Relaxed), 1);
     pause.release.notify_one();
     assert_eq!(accepted.await.unwrap().status, 200);
     assert_eq!(h.runtime.calls.lock().len(), 1);

@@ -99,7 +99,7 @@ async fn received(
 
 #[tokio::test]
 async fn three_replicas_fire_once_per_minute_then_take_over_and_catch_up() {
-    let (table, store, _, _, _) = setup();
+    let (table, store, _, _, _, _) = setup().await;
     let (tx, mut invocations) = mpsc::unbounded_channel();
     let queue = Arc::new(ScheduleTestQueue::new(tx));
     let service = schedule_service(store.clone(), RuntimePolicyConfig::default(), queue.clone());
@@ -499,19 +499,26 @@ impl AsyncInvocationQueue for ScheduleTestQueue {
     }
 }
 
+struct UnusedBridge;
+#[async_trait]
+impl InternalPlatformBridge for UnusedBridge {
+    async fn call(&self, _: InternalCallRequest) -> FunctionResult<InternalCallResponse> {
+        panic!("schedule tests should not call InternalPlatformBridge")
+    }
+}
+
 fn schedule_service(
     store: PlatformFunctionMetadataStore,
     policy: RuntimePolicyConfig,
     queue: Arc<ScheduleTestQueue>,
 ) -> Arc<TestService> {
-    let (bridge, _, _) = MockSqsBridge::new();
     Arc::new(
         FunctionService::new(
             REGION,
             policy,
             store,
-            NoopBundles,
-            MockRuntime::new(bridge),
+            real_bundles(),
+            MockRuntime::new(Arc::new(UnusedBridge)),
             queue.clone(),
         )
         .unwrap()
@@ -805,7 +812,7 @@ async fn successor_expires_a_stale_claim_then_fires_only_the_latest_slot() {
 #[tokio::test]
 async fn capped_runtime_accepts_the_boundary_and_rejects_one_more_byte_on_create_and_update() {
     const LIMIT: usize = 1024;
-    let (_, store, _, _, _) = setup();
+    let (_, store, _, _, _, _) = setup().await;
     seed_function(&store, "scheduled").await;
     let (tx, mut invocations) = mpsc::unbounded_channel();
     let service = schedule_service(

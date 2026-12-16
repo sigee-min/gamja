@@ -1,7 +1,6 @@
-use super::defenses::{begin_body, read_head};
 use crate::support::{
-    FUNCTIONS, Fixture, PassRole, ROLE, assert_status, json_body, spawn_chunked_oversized_s3,
-    spawn_oversized_content_length_s3, zip_bytes,
+    FUNCTIONS, Fixture, PassRole, ROLE, S3KeyGate, UNTRUSTED_ROLE, assert_status, begin_body,
+    json_body, read_head, spawn_chunked_oversized_s3, spawn_oversized_content_length_s3, zip_bytes,
 };
 use function::aws::{validation::MAX_ZIP_BYTES, wire::X_AMZN_ERROR_TYPE};
 use http::{Method, StatusCode};
@@ -444,76 +443,80 @@ async fn s3_code_aborts_oversized_objects_with_413_and_maps_missing_to_400() {
 }
 
 #[tokio::test]
-async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_permits() {
-    use gateway_kit::http::{Http1ServerConfig, serve_http1};
-    use http::Response;
-    use http_body_util::Full;
-    use std::{
-        sync::{Arc, atomic::AtomicUsize},
-        time::Duration,
-    };
-    use tokio::{
-        net::TcpListener,
-        sync::{Notify, watch},
-    };
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let arrived = Arc::new(AtomicUsize::new(0));
-    let two_arrived = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let valid_zip = zip_bytes(&[("index.js", "exports.handler = () => 'ok';")]);
-    let (stop, stopping) = watch::channel(false);
-
-    let s3_arrived = Arc::clone(&arrived);
-    let s3_two_arrived = Arc::clone(&two_arrived);
-    let s3_release = Arc::clone(&release);
-    let s3_zip = valid_zip.clone();
-    let server = tokio::spawn(serve_http1(
-        listener,
-        Http1ServerConfig {
-            max_connections: 8,
-            header_timeout: Duration::from_secs(5),
-            drain_timeout: Duration::from_secs(5),
-        },
-        stopping,
-        move |req, _| {
-            let arrived = Arc::clone(&s3_arrived);
-            let two_arrived = Arc::clone(&s3_two_arrived);
-            let release = Arc::clone(&s3_release);
-            let zip = s3_zip.clone();
-            async move {
-                let path = req.uri().path().to_owned();
-                if path.ends_with("/held-ok.zip") || path.ends_with("/held-404.zip") {
-                    let released = release.notified();
-                    let count = arrived.fetch_add(1, Ordering::SeqCst) + 1;
-                    if count == 2 {
-                        two_arrived.notify_one();
-                    }
-                    released.await;
-                } else {
-                    arrived.fetch_add(1, Ordering::SeqCst);
-                }
-                if path.ends_with("/held-404.zip") {
-                    let mut resp =
-                        Response::new(Full::new(bytes::Bytes::from_static(b"NoSuchKey")));
-                    *resp.status_mut() = StatusCode::NOT_FOUND;
-                    resp
-                } else {
-                    Response::new(Full::new(zip))
-                }
-            }
-        },
-    ));
-
-    let fixture = Arc::new(
-        Fixture::start_with_custom_s3_endpoint(
-            &["arn:aws:s3:::deploy-bucket/*"],
-            format!("http://{addr}"),
+async fn execution_role_signs_internal_http_and_enforces_s3_policy_and_trust() {
+    let fixture = Fixture::start(PassRole::Lambda).await;
+    let source = r#"exports.handler = async () => {
+        const allowed = await gamja.fetchInternal("s3", "/allowed-bucket/item.txt");
+        const denied = await gamja.fetchInternal("s3", "/denied-bucket/secret.txt");
+        return { allowed: [allowed.status, await allowed.text()], denied: [denied.status, await denied.text()] };
+    };"#;
+    assert_status(
+        &fixture
+            .create("trusted", ROLE, 5, &[("index.js", source)])
+            .await,
+        crate::CREATED,
+    );
+    let response = fixture
+        .request(
+            Method::POST,
+            &format!("{FUNCTIONS}/trusted/invocations"),
+            None,
+            &[],
         )
-        .await,
+        .await;
+    assert_status(&response, crate::OK);
+    let body = json_body(&response);
+    assert_eq!(body["allowed"], json!([200, "secret-allowed-data"]));
+    assert_eq!(body["denied"][0], json!(403));
+    assert!(
+        body["denied"][1]
+            .as_str()
+            .unwrap()
+            .contains("<Code>AccessDenied</Code>"),
+        "expected S3 AccessDenied XML, got {}",
+        body["denied"][1]
+    );
+
+    assert_status(
+        &fixture
+            .create(
+                "untrusted",
+                UNTRUSTED_ROLE,
+                5,
+                &[("index.js", crate::SIMPLE)],
+            )
+            .await,
+        crate::CREATED,
+    );
+    let response = fixture
+        .request(
+            Method::POST,
+            &format!("{FUNCTIONS}/untrusted/invocations"),
+            None,
+            &[],
+        )
+        .await;
+    assert_status(&response, StatusCode::FORBIDDEN);
+    assert_eq!(response.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
+}
+
+#[tokio::test]
+async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_permits() {
+    use std::{sync::Arc, time::Duration};
+
+    let valid_zip = zip_bytes(&[("index.js", "exports.handler = () => 'ok';")]);
+    let fixture = Arc::new(
+        Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::deploy-bucket/*"]).await,
     );
     fixture.register_bucket_owner("deploy-bucket", "root");
+    fixture
+        .put_s3_plaintext("deploy-bucket", "held-ok.zip", valid_zip.clone())
+        .await;
+    fixture
+        .put_s3_plaintext("deploy-bucket", "fast.zip", valid_zip)
+        .await;
+    let gate = S3KeyGate::new(&["held-ok.zip", "held-404.zip"], 2);
+    *fixture.s3_gate.lock() = Some(Arc::clone(&gate));
 
     let create_payload = |name, key| {
         json!({
@@ -536,9 +539,7 @@ async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_per
     // Two concurrent 50 MiB S3 reservations consume 100 MiB of the 128 MiB gateway body budget.
     let first = create_req(Arc::clone(&fixture), "budget-1", "held-ok.zip");
     let second = create_req(Arc::clone(&fixture), "budget-2", "held-404.zip");
-    tokio::time::timeout(Duration::from_secs(5), two_arrived.notified())
-        .await
-        .expect("both in-flight S3 downloads must reach gw-s3");
+    gate.wait_ready(Duration::from_secs(5)).await;
 
     // A third concurrent S3 download exceeds the 128 MiB aggregate budget -> 429 before hitting S3.
     let third = fixture
@@ -564,13 +565,13 @@ async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_per
     assert!(status.starts_with("HTTP/1.1 429 "), "{status}");
     assert_eq!(headers[X_AMZN_ERROR_TYPE], "TooManyRequestsException");
     assert_eq!(
-        arrived.load(Ordering::SeqCst),
+        fixture.s3_get_count(),
         2,
         "budget-rejected download must not reach gw-s3"
     );
 
     // Release both in-flight downloads (one succeeds with 201, one fails with 400).
-    release.notify_waiters();
+    gate.release();
     assert_status(&first.await.unwrap(), StatusCode::CREATED);
     assert_status(&second.await.unwrap(), StatusCode::BAD_REQUEST);
 
@@ -592,10 +593,7 @@ async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_per
         StatusCode::OK,
     )
     .await;
-    assert_eq!(arrived.load(Ordering::SeqCst), 4);
-
-    let _ = stop.send(true);
-    server.abort();
+    assert_eq!(fixture.s3_get_count(), 4);
 }
 
 #[tokio::test]
@@ -780,8 +778,7 @@ async fn signed_artifacts_are_pinned_before_staging_and_replayed_without_refetch
         );
     }
     assert_eq!(f.s3_get_count(), 0);
-    f.put_s3_object(bucket, direct, crate::support::MockS3Object::DecryptDenied)
-        .await;
+    f.put_s3_decrypt_denied(bucket, direct, a.clone()).await;
     assert_status(
         &send(direct, Some(INSPECT), None, 1).await,
         StatusCode::FORBIDDEN,

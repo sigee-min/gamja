@@ -222,7 +222,7 @@ async fn s3_code_create_update_publish_and_error_handling() {
     );
     let resp = dispatch(&h.service, &no_fetcher_req, NS, None, |_| async { Ok(()) }).await;
     assert_error(&resp, 400, "InvalidParameterValueException", "no fetcher");
-    assert!(h.bundles.0.lock().is_empty());
+    assert!(h.bundles.is_empty());
 
     // Non-ZIP payload from S3 is rejected before persisting any bundle.
     let bad_zip_req = request(
@@ -238,7 +238,7 @@ async fn s3_code_create_update_publish_and_error_handling() {
     })
     .await;
     assert_error(&resp, 400, "InvalidParameterValueException", "non-zip");
-    assert!(h.bundles.0.lock().is_empty());
+    assert!(h.bundles.is_empty());
 
     // Oversized S3 object returns 413 RequestTooLargeException.
     let big_req = request(
@@ -254,7 +254,7 @@ async fn s3_code_create_update_publish_and_error_handling() {
     })
     .await;
     assert_error(&resp, 413, "RequestTooLargeException", "oversized");
-    assert!(h.bundles.0.lock().is_empty());
+    assert!(h.bundles.is_empty());
 
     // S3 403 maps to 403 AccessDeniedException.
     let denied_req = request(
@@ -270,7 +270,7 @@ async fn s3_code_create_update_publish_and_error_handling() {
     })
     .await;
     assert_error(&resp, 403, "AccessDeniedException", "s3 403");
-    assert!(h.bundles.0.lock().is_empty());
+    assert!(h.bundles.is_empty());
 
     // CreateFunction from S3 succeeds and stores an immutable copy in CodeBundleStore.
     let create_req = request(
@@ -303,7 +303,7 @@ async fn s3_code_create_update_publish_and_error_handling() {
             MAX_ZIP_BYTES
         )
     );
-    assert_eq!(h.bundles.0.lock().len(), 1);
+    assert_eq!(h.bundles.len(), 1);
 
     // Duplicate CreateFunction returns 409 without fetching from S3 again.
     let calls_before = s3.call_count();
@@ -338,7 +338,7 @@ async fn s3_code_create_update_publish_and_error_handling() {
     let updated: Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(updated["Version"], "1");
     // $LATEST + version 1 each own their own immutable bundle blob.
-    assert_eq!(h.bundles.0.lock().len(), 2);
+    assert_eq!(h.bundles.len(), 2);
 
     // UpdateFunctionCode on a missing function returns 404 before calling S3.
     let calls_before = s3.call_count();

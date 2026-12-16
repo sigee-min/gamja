@@ -445,7 +445,7 @@ impl SharedState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{create_store, grp_id, memory_log, rep_id};
+    use crate::test_support::{create_store, grp_id, real_log, rep_id};
     use crate::{QuorumConfig, QuorumCoordinator};
     use model::Error;
     use std::thread;
@@ -456,7 +456,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = create_store(dir.path(), "quorum-poison.img", 64 << 20, Limits::default())?;
         let state = Arc::new(ReplState::new(store.clone()));
-        let (_journal, log) = memory_log(&dir.path().join("catchup"), store, grp_id(1), rep_id(2))?;
+        let (_journal, log) = real_log(&dir.path().join("catchup"), store, grp_id(1), rep_id(2))?;
         let coord = QuorumCoordinator::new(
             QuorumConfig::new(grp_id(1), rep_id(2), AuthorityTerm(1)),
             vec![],
@@ -498,7 +498,7 @@ mod tests {
             Limits::default(),
         )?;
         let state = Arc::new(ReplState::new(store.clone()));
-        let (_journal, log) = memory_log(
+        let (_journal, log) = real_log(
             &dir.path().join("catchup"),
             store.clone(),
             grp_id(1),

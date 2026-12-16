@@ -7,8 +7,8 @@ use nfs_v4::{
 };
 use std::{sync::Arc, time::Duration};
 
-fn fs_mode_666() -> Arc<MemoryFs> {
-    let fs = Arc::new(MemoryFs::new());
+fn fs_mode_666() -> Arc<RealNfsFs> {
+    let fs = Arc::new(RealNfsFs::new());
     let sa = FileSetAttributes {
         uid: Some(501),
         gid: Some(501),

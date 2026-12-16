@@ -1,6 +1,6 @@
 //! Deterministic interleavings of quorum read fences against planned step-down (#815).
 
-use crate::test_support::{create_store, grp_id, memory_log, rep_id};
+use crate::test_support::{create_store, grp_id, real_log, rep_id};
 use crate::{QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState};
 use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
@@ -86,7 +86,7 @@ fn two_replica_primary() -> Result<Fixture> {
     let group = grp_id(9);
     let store = create_store(dir.path(), "read-fence.img", 64 << 20, Limits::default())?;
     let state = Arc::new(ReplState::new(store.clone()));
-    let (_journal, log) = memory_log(&dir.path().join("clog"), store, group, rep_id(1))?;
+    let (_journal, log) = real_log(&dir.path().join("clog"), store, group, rep_id(1))?;
     let entered = Arc::new(Latch::default());
     let release = Arc::new(Latch::default());
     let coord = QuorumCoordinator::new(

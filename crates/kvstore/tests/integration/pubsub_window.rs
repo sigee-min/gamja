@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{InMemoryTablePort, MockClock, publish_on_test_worker};
+use common::{MockClock, RealKvTable, publish_on_test_worker};
 use contracts::table::{AttributeValue, TableId};
 use kvstore::pubsub::ddb_fanout::PUBSUB_PAGE_ROWS;
 use kvstore::pubsub::{
@@ -32,11 +32,7 @@ fn scope() -> PubSubScope {
     PubSubScope::new("tenant-a", "default")
 }
 
-fn broker(
-    pod_id: &str,
-    table: &Arc<InMemoryTablePort>,
-    clock: &Arc<MockClock>,
-) -> Arc<PubSubBroker> {
+fn broker(pod_id: &str, table: &Arc<RealKvTable>, clock: &Arc<MockClock>) -> Arc<PubSubBroker> {
     let mut cfg = PubSubConfig::new(pod_id.parse().expect("valid test origin"), TABLE_ID);
     cfg.poll_interval = Duration::from_millis(10);
     cfg.poll_jitter_bps = 0;
@@ -46,7 +42,7 @@ fn broker(
 }
 
 /// Write `count` remote rows stamped at `ts_ms` (seq `1..=count`) directly to the table.
-fn put_rows(table: &InMemoryTablePort, channel: &str, ts_ms: u64, count: u32, pod: &str) {
+fn put_rows(table: &RealKvTable, channel: &str, ts_ms: u64, count: u32, pod: &str) {
     for seq in 1..=count {
         let payload = format!("{pod}-{ts_ms}-{seq}");
         PubSubRow::build(&scope(), channel, payload.as_bytes(), ts_ms, seq, pod)
@@ -120,7 +116,7 @@ fn stripe_mates(base: &str) -> (String, String) {
 
 #[tokio::test]
 async fn history_visible_before_activation_is_never_delivered() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let reader = broker("pod-b", &table, &clock);
     let writer = broker("pod-a", &table, &clock);
@@ -145,7 +141,7 @@ async fn history_visible_before_activation_is_never_delivered() {
 
 #[tokio::test]
 async fn clock_behind_row_inside_the_bound_is_delivered_exactly_once() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let reader = broker("pod-b", &table, &clock);
     let mut sub = subscribe(&reader, "orders").await.unwrap();
@@ -167,7 +163,7 @@ async fn clock_behind_row_inside_the_bound_is_delivered_exactly_once() {
 
 #[tokio::test]
 async fn row_beyond_the_bound_is_counted_and_never_delivered() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let reader = broker("pod-b", &table, &clock);
     let mut sub = subscribe(&reader, "orders").await.unwrap();
@@ -185,7 +181,7 @@ async fn row_beyond_the_bound_is_counted_and_never_delivered() {
 
 #[tokio::test]
 async fn baseline_window_overflow_fails_activation_with_an_explicit_error() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let reader = broker("pod-b", &table, &clock);
     let (_, other) = stripe_mates("orders");
@@ -232,7 +228,7 @@ async fn baseline_window_overflow_fails_activation_with_an_explicit_error() {
 
 #[tokio::test]
 async fn steady_state_overflow_disconnects_only_that_stripe() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let reader = broker("pod-b", &table, &clock);
     let writer = broker("pod-a", &table, &clock);
@@ -314,7 +310,7 @@ async fn steady_state_overflow_disconnects_only_that_stripe() {
 
 #[tokio::test]
 async fn same_timestamp_rows_spanning_pages_are_delivered_once_up_to_the_band_edge() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let reader = broker("pod-b", &table, &clock);
     let mut sub = subscribe(&reader, "orders").await.unwrap();
@@ -342,7 +338,7 @@ async fn same_timestamp_rows_spanning_pages_are_delivered_once_up_to_the_band_ed
 
 #[tokio::test]
 async fn unobserved_window_gap_disconnects_the_stripe() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let reader = broker("pod-b", &table, &clock);
     let mut sub = subscribe(&reader, "orders").await.unwrap();
@@ -471,7 +467,7 @@ fn cursor_detects_gaps_and_keeps_a_monotonic_floor() {
 
 #[tokio::test(start_paused = true)]
 async fn paginated_activation_suppresses_history_and_delivers_racing_rows_at_most_once() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let reader = broker("pod-b", &table, &clock);
 
@@ -561,7 +557,7 @@ impl Clock for TokioClock {
 
 #[tokio::test(start_paused = true)]
 async fn max_poll_interval_with_jitter_never_trips_window_gap() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(TokioClock {
         origin_ms: T0,
         started: tokio::time::Instant::now(),
@@ -621,7 +617,7 @@ async fn max_poll_interval_with_jitter_never_trips_window_gap() {
 #[tokio::test(start_paused = true)]
 async fn active_joins_wait_for_a_fresh_pass_while_existing_routes_stay_live() {
     use kvstore::pubsub::{poll_pubsub_stripe, pubsub_pk};
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let reader = broker("reader", &table, &clock);
     let channel = "aurora-613.telemetry";
@@ -715,7 +711,7 @@ async fn active_joins_wait_for_a_fresh_pass_while_existing_routes_stay_live() {
 
 #[tokio::test(start_paused = true)]
 async fn timeout_and_cancellation_roll_back_only_new_active_stripe_names() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let mut cfg = PubSubConfig::new("reader".parse().expect("valid test origin"), TABLE_ID);
     cfg.poll_interval = MAX_POLL_INTERVAL;
@@ -756,7 +752,7 @@ async fn platform_wire_budget_covers_large_history_and_fresh_pages() {
         encode_platform_rpc_response,
     };
     use kvstore::pubsub::{poll_pubsub_stripe, pubsub_pk};
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(T0));
     let reader = broker("reader", &table, &clock);
     let channel = "large";

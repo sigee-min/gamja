@@ -9,13 +9,13 @@ use std::{
     time::Duration,
 };
 
-fn fs_with_file() -> Arc<MemoryFs> {
-    let fs = Arc::new(MemoryFs::new());
+fn fs_with_file() -> Arc<RealNfsFs> {
+    let fs = Arc::new(RealNfsFs::new());
     fs.create(1, "file", FileKind::File, &Default::default(), None)
         .unwrap();
     fs
 }
-fn bind_handoff(fs: Arc<MemoryFs>, cfg: Config, tok: HandoffToken) -> nfs::RunningServer {
+fn bind_handoff(fs: Arc<RealNfsFs>, cfg: Config, tok: HandoffToken) -> nfs::RunningServer {
     Server::bind_handoff("127.0.0.1:0", fs, cfg, tok)
         .unwrap()
         .start()

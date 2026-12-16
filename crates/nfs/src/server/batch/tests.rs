@@ -1,6 +1,6 @@
 use super::super::{
     self as server,
-    pair::tests::{Fixture, support::MemoryFs},
+    pair::tests::{Fixture, support::RealNfsFs},
 };
 use super::*;
 use crate::{
@@ -224,7 +224,7 @@ fn four_complete_records_publish_once_stop_at_cap_and_release_raw_before_sender(
             }
         ));
     }
-    struct Sender<'a>(&'a MemoryFs);
+    struct Sender<'a>(&'a RealNfsFs);
     impl Write for Sender<'_> {
         fn write(&mut self, b: &[u8]) -> io::Result<usize> {
             assert_eq!(self.0.buffers.used.load(Ordering::Acquire), 0);
@@ -238,10 +238,10 @@ fn four_complete_records_publish_once_stop_at_cap_and_release_raw_before_sender(
     for r in replies {
         rpc::write_record(&mut sender, &r).unwrap();
     }
-    let nodes = f.fs.nodes.lock().unwrap();
+    let bytes = f.fs.read_bytes(f.inode);
     for i in 0..4 {
         assert!(
-            nodes[&f.inode].bytes[i * WRITE_BYTES..(i + 1) * WRITE_BYTES]
+            bytes[i * WRITE_BYTES..(i + 1) * WRITE_BYTES]
                 .iter()
                 .all(|&b| b == 10 + i as u8)
         );

@@ -1,10 +1,6 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used)]
 
-#[path = "e2e_function/async_invoke.rs"]
-mod async_invoke;
-#[path = "e2e_function/cluster.rs"]
-mod cluster;
 #[path = "e2e_function/defenses.rs"]
 mod defenses;
 #[path = "e2e_function/esm_authz.rs"]
@@ -13,10 +9,6 @@ mod esm_authz;
 mod execution_credentials;
 #[path = "e2e_function/plane_isolation.rs"]
 mod plane_isolation;
-#[path = "e2e_function/s3_code.rs"]
-mod s3_code;
-#[path = "e2e_function/schedule.rs"]
-mod schedule;
 #[path = "e2e_function/support.rs"]
 mod support;
 
@@ -26,7 +18,7 @@ use function::aws::wire::{
 };
 use http::{Method, StatusCode};
 use serde_json::json;
-use support::{FUNCTIONS, Fixture, PassRole, ROLE, UNTRUSTED_ROLE, assert_status, json_body, zip};
+use support::{FUNCTIONS, Fixture, PassRole, ROLE, assert_status, json_body, zip};
 
 fn sandbox_worker() -> function::runtime::SandboxWorkerSpec {
     function::runtime::SandboxWorkerSpec {
@@ -571,52 +563,6 @@ async fn lifecycle_runs_v8_with_zip_modules_and_cleans_all_rows_and_blobs() {
     let response = fixture.request(Method::GET, &function, None, &[]).await;
     assert_status(&response, StatusCode::NOT_FOUND);
     fixture.assert_no_lambda_rows_or_blobs();
-}
-
-#[tokio::test]
-async fn execution_role_signs_internal_http_and_enforces_s3_policy_and_trust() {
-    let fixture = Fixture::start(PassRole::Lambda).await;
-    let source = r#"exports.handler = async () => {
-        const allowed = await gamja.fetchInternal("s3", "/allowed-bucket/item.txt");
-        const denied = await gamja.fetchInternal("s3", "/denied-bucket/secret.txt");
-        return { allowed: [allowed.status, await allowed.text()], denied: [denied.status, await denied.text()] };
-    };"#;
-    assert_status(
-        &fixture
-            .create("trusted", ROLE, 5, &[("index.js", source)])
-            .await,
-        CREATED,
-    );
-    let response = fixture
-        .request(
-            Method::POST,
-            &format!("{FUNCTIONS}/trusted/invocations"),
-            None,
-            &[],
-        )
-        .await;
-    assert_status(&response, OK);
-    assert_eq!(
-        json_body(&response),
-        json!({"allowed":[200,"secret-allowed-data"],"denied":[403,"AccessDenied"]})
-    );
-
-    assert_status(
-        &fixture
-            .create("untrusted", UNTRUSTED_ROLE, 5, &[("index.js", SIMPLE)])
-            .await,
-        CREATED,
-    );
-    let response = fixture
-        .request(
-            Method::POST,
-            &format!("{FUNCTIONS}/untrusted/invocations"),
-            None,
-            &[],
-        )
-        .await;
-    assert_status(&response, StatusCode::FORBIDDEN);
-    assert_eq!(response.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
 }
 
 #[tokio::test]
