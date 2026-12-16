@@ -13,9 +13,9 @@ use contracts::table::{KeyCondition, MAX_QUERY_LIMIT, QueryReq};
 use model::Error;
 use model::Result;
 use std::collections::BTreeMap;
-pub(crate) struct OwnerPage {
-    pub rows: Vec<Result<(String, Vec<u8>)>>,
-    pub next: Option<TableKey>,
+struct OwnerPage {
+    rows: Vec<(String, Vec<u8>)>,
+    next: Option<TableKey>,
 }
 
 const KIND_TABLE_OWNER: &str = "table";
@@ -98,11 +98,25 @@ impl TableOwnerStateBackend {
         Ok(resp.item)
     }
 
-    fn record_value(mut item: Item) -> Result<Vec<u8>> {
-        match item.remove("val") {
-            Some(AttributeValue::B(raw)) => Ok(raw),
-            _ => Err(Error::corruption("missing or invalid owner value")),
+    fn parse_record(mut item: Item, expected_kind: &str) -> Result<(String, Vec<u8>)> {
+        match item.remove("resource_kind") {
+            Some(AttributeValue::S(ref kind)) if kind == expected_kind => {}
+            _ => return Err(Error::corruption("missing or invalid owner resource_kind")),
         }
+        let id = match item.remove("resource_id") {
+            Some(AttributeValue::S(id)) if !id.trim().is_empty() => id,
+            _ => return Err(Error::corruption("missing or invalid owner resource_id")),
+        };
+        let raw = match item.remove("val") {
+            Some(AttributeValue::B(raw)) => raw,
+            _ => return Err(Error::corruption("missing or invalid owner value")),
+        };
+        Ok((id, raw))
+    }
+
+    fn decode_volume_meta(raw: &[u8]) -> Result<VolumeOwnerMeta> {
+        serde_json::from_slice::<VolumeOwnerMeta>(raw)
+            .map_err(|_| Error::corruption("invalid volume owner metadata JSON"))
     }
 
     fn record_page(&self, kind: &str, cursor: Option<TableKey>) -> Result<OwnerPage> {
@@ -141,28 +155,29 @@ impl TableOwnerStateBackend {
         let rows = resp
             .items
             .into_iter()
-            .map(|mut item| {
-                let Some(AttributeValue::S(id)) = item.remove("resource_id") else {
-                    return Err(Error::corruption("missing or invalid owner resource_id"));
-                };
-                Ok((id, Self::record_value(item)?))
-            })
-            .collect();
+            .map(|item| Self::parse_record(item, kind))
+            .collect::<Result<Vec<_>>>()?;
         Ok(OwnerPage {
             rows,
             next: resp.last_evaluated_key,
         })
     }
 
-    fn list_records(&self, kind: &str) -> Result<Vec<(String, Vec<u8>)>> {
-        let mut out = Vec::new();
+    fn load_records<T>(
+        &self,
+        kind: &str,
+        decode: impl Fn(Vec<u8>) -> Result<T>,
+    ) -> Result<BTreeMap<String, T>> {
+        let mut map = BTreeMap::new();
         let mut cursor = None;
         for _ in 0..MAX_OWNER_SCAN_PAGES {
             let page = self.record_page(kind, cursor)?;
-            out.extend(page.rows.into_iter().flatten());
+            for (id, raw) in page.rows {
+                map.insert(id, decode(raw)?);
+            }
             cursor = page.next;
             if cursor.is_none() {
-                return Ok(out);
+                return Ok(map);
             }
         }
         Err(Error::ResourceExhausted(
@@ -175,13 +190,9 @@ impl TableOwnerStateBackend {
 
     #[cfg(test)]
     fn load_str_owners(&self, kind: &str) -> Result<BTreeMap<String, String>> {
-        let mut map = BTreeMap::new();
-        for (sk, raw) in self.list_records(kind)? {
-            if let Ok(owner) = String::from_utf8(raw) {
-                map.insert(sk, owner);
-            }
-        }
-        Ok(map)
+        self.load_records(kind, |raw| {
+            String::from_utf8(raw).map_err(|_| Error::corruption("invalid UTF-8 owner value"))
+        })
     }
 }
 
@@ -200,23 +211,18 @@ impl OwnerStateBackend for TableOwnerStateBackend {
     }
 
     fn load_volume_meta(&self) -> Result<BTreeMap<String, VolumeOwnerMeta>> {
-        let mut map = BTreeMap::new();
-        for (vol_id, raw) in self.list_records(KIND_VOLUME_OWNER)? {
-            if let Ok(meta) = serde_json::from_slice::<VolumeOwnerMeta>(&raw) {
-                map.insert(vol_id, meta);
-            }
-        }
-        Ok(map)
+        self.load_records(KIND_VOLUME_OWNER, |raw| Self::decode_volume_meta(&raw))
     }
 
     fn find_volume_meta(&self, volume_id: &str) -> Result<Option<VolumeOwnerMeta>> {
         let Some(item) = self.get_record(KIND_VOLUME_OWNER, volume_id)? else {
             return Ok(None);
         };
-        let Some(AttributeValue::B(raw)) = item.get("val") else {
-            return Ok(None);
-        };
-        Ok(serde_json::from_slice::<VolumeOwnerMeta>(raw).ok())
+        let (id, raw) = Self::parse_record(item, KIND_VOLUME_OWNER)?;
+        if id != volume_id {
+            return Err(Error::corruption("mismatched owner resource_id"));
+        }
+        Self::decode_volume_meta(&raw).map(Some)
     }
 
     #[cfg(test)]
@@ -262,7 +268,12 @@ impl OwnerStateBackend for UnavailableOwnerStateBackend {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use contracts::{table::QueryResp, test_support::MemTable};
+    use contracts::{
+        table::{GetItemResp, QueryResp},
+        test_support::MemTable,
+    };
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -291,7 +302,12 @@ pub(crate) mod tests {
             let mut item = Item::new();
             item.insert("resource_kind".into(), AttributeValue::S(kind.into()));
             item.insert("resource_id".into(), AttributeValue::S(resource_id.clone()));
-            item.insert("val".into(), AttributeValue::B(b"owner-a".to_vec()));
+            let val = if kind == KIND_VOLUME_OWNER {
+                br#"{"owner":"owner-a"}"#.to_vec()
+            } else {
+                b"owner-a".to_vec()
+            };
+            item.insert("val".into(), AttributeValue::B(val));
             let has_more = page_idx + 1 < self.pages || self.trailing_cursor;
             let last_evaluated_key =
                 has_more.then(|| TableOwnerStateBackend::key(kind, &resource_id));
@@ -303,6 +319,74 @@ pub(crate) mod tests {
         }
     }
     contracts::test_support::impl_table_port!(PaginatedOwnerTable);
+
+    struct ScriptedOwnerTable {
+        inner: MemTable,
+        query_pages: Mutex<VecDeque<Result<QueryResp>>>,
+        get_responses: Mutex<VecDeque<Result<GetItemResp>>>,
+        queries: Arc<AtomicUsize>,
+    }
+
+    contracts::delegate_platform_ensure!(ScriptedOwnerTable, inner);
+
+    impl contracts::test_support::TestTablePort for ScriptedOwnerTable {
+        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+            Some(&self.inner)
+        }
+        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+            self.queries.fetch_add(1, Ordering::SeqCst);
+            if let Some(next) = self.query_pages.lock().pop_front() {
+                return next;
+            }
+            contracts::table::TablePort::query(&self.inner, req)
+        }
+        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+            if let Some(next) = self.get_responses.lock().pop_front() {
+                return next;
+            }
+            contracts::table::TablePort::get_item(&self.inner, req)
+        }
+    }
+    contracts::test_support::impl_table_port!(ScriptedOwnerTable);
+
+    fn scripted_owner_backend(
+        query_pages: Vec<Result<QueryResp>>,
+        get_responses: Vec<Result<GetItemResp>>,
+    ) -> (TableOwnerStateBackend, Arc<AtomicUsize>) {
+        let queries = Arc::new(AtomicUsize::new(0));
+        let table = Arc::new(ScriptedOwnerTable {
+            inner: MemTable::new(),
+            query_pages: Mutex::new(query_pages.into()),
+            get_responses: Mutex::new(get_responses.into()),
+            queries: queries.clone(),
+        });
+        let client = PlatformTableClient::new(table.clone(), table);
+        (TableOwnerStateBackend::new(client), queries)
+    }
+
+    fn assert_no_raw_payload(err: &Error, secrets: &[&str]) {
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        for secret in secrets {
+            assert!(
+                !display.contains(secret) && !debug.contains(secret),
+                "diagnostic leaked raw payload '{secret}': display='{display}', debug='{debug}'"
+            );
+        }
+    }
+
+    fn raw_put(tables: &PlatformTableClient, item: Item) {
+        let table_id = tables.ensure_table(&console_owners_spec()).unwrap();
+        tables
+            .tables()
+            .put_item(&PutItemReq {
+                table_id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+    }
 
     pub(crate) fn test_paginated_owner_tables(
         pages: usize,
@@ -359,6 +443,532 @@ pub(crate) mod tests {
                 MAX_OWNER_SCAN_PAGES,
                 "{label}: scan must stop at MAX_OWNER_SCAN_PAGES"
             );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_resource_id_on_paginated_and_point_reads() {
+        let bad_items = |kind: &str, valid_val: Vec<u8>| -> Vec<(&'static str, Item)> {
+            vec![
+                (
+                    "missing resource_id",
+                    Item::from([
+                        ("resource_kind".into(), AttributeValue::S(kind.into())),
+                        ("val".into(), AttributeValue::B(valid_val.clone())),
+                    ]),
+                ),
+                (
+                    "non-string resource_id (binary)",
+                    Item::from([
+                        ("resource_kind".into(), AttributeValue::S(kind.into())),
+                        (
+                            "resource_id".into(),
+                            AttributeValue::B(b"secret-bin-id".to_vec()),
+                        ),
+                        ("val".into(), AttributeValue::B(valid_val.clone())),
+                    ]),
+                ),
+                (
+                    "non-string resource_id (number)",
+                    Item::from([
+                        ("resource_kind".into(), AttributeValue::S(kind.into())),
+                        ("resource_id".into(), AttributeValue::N("42".into())),
+                        ("val".into(), AttributeValue::B(valid_val.clone())),
+                    ]),
+                ),
+                (
+                    "empty resource_id",
+                    Item::from([
+                        ("resource_kind".into(), AttributeValue::S(kind.into())),
+                        ("resource_id".into(), AttributeValue::S(String::new())),
+                        ("val".into(), AttributeValue::B(valid_val.clone())),
+                    ]),
+                ),
+                (
+                    "whitespace resource_id",
+                    Item::from([
+                        ("resource_kind".into(), AttributeValue::S(kind.into())),
+                        ("resource_id".into(), AttributeValue::S("   ".into())),
+                        ("val".into(), AttributeValue::B(valid_val.clone())),
+                    ]),
+                ),
+                (
+                    "wrong resource_kind",
+                    Item::from([
+                        ("resource_kind".into(), AttributeValue::S("other".into())),
+                        ("resource_id".into(), AttributeValue::S("res-1".into())),
+                        ("val".into(), AttributeValue::B(valid_val)),
+                    ]),
+                ),
+            ]
+        };
+
+        for (case, bad_item) in bad_items(KIND_TABLE_OWNER, b"secret-alice".to_vec()) {
+            let valid_item =
+                TableOwnerStateBackend::record(KIND_TABLE_OWNER, "valid-tbl", b"alice".to_vec());
+            let (backend, _) = scripted_owner_backend(
+                vec![Ok(QueryResp {
+                    items: vec![valid_item, bad_item],
+                    last_evaluated_key: None,
+                    scanned_count: 2,
+                })],
+                vec![],
+            );
+            let err = backend
+                .load_table_owners()
+                .expect_err("malformed table resource_id must fail");
+            assert!(
+                matches!(err, Error::Corruption(_)),
+                "table/{case}: expected Error::Corruption, got {err:?}"
+            );
+            assert_no_raw_payload(&err, &["secret-bin-id", "secret-alice"]);
+        }
+
+        let valid_vol_val = br#"{"owner":"secret-alice","namespace":"alice"}"#.to_vec();
+        for (case, bad_item) in bad_items(KIND_VOLUME_OWNER, valid_vol_val.clone()) {
+            let valid_item = TableOwnerStateBackend::record(
+                KIND_VOLUME_OWNER,
+                "vol-valid",
+                valid_vol_val.clone(),
+            );
+            let (backend, _) = scripted_owner_backend(
+                vec![Ok(QueryResp {
+                    items: vec![valid_item, bad_item.clone()],
+                    last_evaluated_key: None,
+                    scanned_count: 2,
+                })],
+                vec![Ok(GetItemResp {
+                    item: Some(bad_item),
+                })],
+            );
+            let list_err = backend
+                .load_volume_meta()
+                .expect_err("malformed volume resource_id must fail list");
+            assert!(
+                matches!(list_err, Error::Corruption(_)),
+                "volume list/{case}: expected Error::Corruption, got {list_err:?}"
+            );
+            assert_no_raw_payload(&list_err, &["secret-bin-id", "secret-alice"]);
+
+            let point_err = backend
+                .find_volume_meta("vol-target")
+                .expect_err("malformed volume resource_id must fail point read");
+            assert!(
+                matches!(point_err, Error::Corruption(_)),
+                "volume point/{case}: expected Error::Corruption, got {point_err:?}"
+            );
+            assert_no_raw_payload(&point_err, &["secret-bin-id", "secret-alice"]);
+        }
+
+        // Point read returning a row for a different resource_id must also fail with Corruption.
+        let mismatched =
+            TableOwnerStateBackend::record(KIND_VOLUME_OWNER, "vol-other", valid_vol_val);
+        let (backend, _) = scripted_owner_backend(
+            vec![],
+            vec![Ok(GetItemResp {
+                item: Some(mismatched),
+            })],
+        );
+        let err = backend
+            .find_volume_meta("vol-expected")
+            .expect_err("mismatched resource_id must fail");
+        assert!(
+            matches!(err, Error::Corruption(_)),
+            "expected Error::Corruption, got {err:?}"
+        );
+        assert_no_raw_payload(&err, &["secret-alice"]);
+    }
+
+    #[test]
+    fn rejects_missing_or_wrong_type_val_on_paginated_and_point_reads() {
+        let bad_val_items = |kind: &str, id: &str| -> Vec<(&'static str, Item)> {
+            vec![
+                (
+                    "missing val",
+                    Item::from([
+                        ("resource_kind".into(), AttributeValue::S(kind.into())),
+                        ("resource_id".into(), AttributeValue::S(id.into())),
+                    ]),
+                ),
+                (
+                    "string val",
+                    Item::from([
+                        ("resource_kind".into(), AttributeValue::S(kind.into())),
+                        ("resource_id".into(), AttributeValue::S(id.into())),
+                        (
+                            "val".into(),
+                            AttributeValue::S("secret-string-val-payload".into()),
+                        ),
+                    ]),
+                ),
+                (
+                    "number val",
+                    Item::from([
+                        ("resource_kind".into(), AttributeValue::S(kind.into())),
+                        ("resource_id".into(), AttributeValue::S(id.into())),
+                        ("val".into(), AttributeValue::N("987654321".into())),
+                    ]),
+                ),
+                (
+                    "null val",
+                    Item::from([
+                        ("resource_kind".into(), AttributeValue::S(kind.into())),
+                        ("resource_id".into(), AttributeValue::S(id.into())),
+                        ("val".into(), AttributeValue::Null),
+                    ]),
+                ),
+            ]
+        };
+
+        for (case, bad_item) in bad_val_items(KIND_TABLE_OWNER, "tbl-bad") {
+            let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
+            let backend = TableOwnerStateBackend::new(tables.clone());
+            backend.save_table_owner("tbl-good", "alice").unwrap();
+            raw_put(&tables, bad_item);
+            let err = backend
+                .load_table_owners()
+                .expect_err("missing/wrong-type val must fail table owner scan");
+            assert!(
+                matches!(err, Error::Corruption(_)),
+                "table/{case}: expected Error::Corruption, got {err:?}"
+            );
+            assert_no_raw_payload(&err, &["secret-string-val-payload", "987654321"]);
+        }
+
+        for (case, bad_item) in bad_val_items(KIND_VOLUME_OWNER, "vol-bad") {
+            let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
+            let backend = TableOwnerStateBackend::new(tables.clone());
+            backend
+                .save_volume_meta(
+                    "vol-good",
+                    &VolumeOwnerMeta {
+                        owner: Some("alice".into()),
+                        namespace: Some("alice".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            raw_put(&tables, bad_item);
+
+            let list_err = backend
+                .load_volume_meta()
+                .expect_err("missing/wrong-type val must fail volume meta scan");
+            assert!(
+                matches!(list_err, Error::Corruption(_)),
+                "volume list/{case}: expected Error::Corruption, got {list_err:?}"
+            );
+            assert_no_raw_payload(&list_err, &["secret-string-val-payload", "987654321"]);
+
+            let point_err = backend.find_volume_meta("vol-bad").expect_err(
+                "missing/wrong-type val must fail point read instead of returning None",
+            );
+            assert!(
+                matches!(point_err, Error::Corruption(_)),
+                "volume point/{case}: expected Error::Corruption, got {point_err:?}"
+            );
+            assert_no_raw_payload(&point_err, &["secret-string-val-payload", "987654321"]);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_owner_and_malformed_volume_json_without_partial_map() {
+        // Invalid UTF-8 table owner alongside a valid table owner.
+        let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
+        let backend = TableOwnerStateBackend::new(tables.clone());
+        backend.save_table_owner("tbl-good", "alice").unwrap();
+        raw_put(
+            &tables,
+            TableOwnerStateBackend::record(
+                KIND_TABLE_OWNER,
+                "tbl-bad-utf8",
+                vec![
+                    0xff, 0xfe, b's', b'e', b'c', b'r', b'e', b't', b'-', b'u', b't', b'f', b'8',
+                ],
+            ),
+        );
+        let err = backend
+            .load_table_owners()
+            .expect_err("invalid UTF-8 owner must fail closed");
+        assert!(
+            matches!(err, Error::Corruption(_)),
+            "expected Error::Corruption, got {err:?}"
+        );
+        assert_no_raw_payload(&err, &["secret-utf8"]);
+
+        // Malformed volume JSON variants alongside a valid volume owner row.
+        for (label, raw_json, secret) in [
+            (
+                "truncated json",
+                b"{secret-raw-json-syntax".as_slice(),
+                "secret-raw-json-syntax",
+            ),
+            (
+                "wrong top-level json string",
+                br#""secret-top-level-token""#.as_slice(),
+                "secret-top-level-token",
+            ),
+            (
+                "wrong field type",
+                br#"{"owner":42,"namespace":"secret-field-ns"}"#.as_slice(),
+                "secret-field-ns",
+            ),
+        ] {
+            let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
+            let backend = TableOwnerStateBackend::new(tables.clone());
+            backend
+                .save_volume_meta(
+                    "vol-good",
+                    &VolumeOwnerMeta {
+                        owner: Some("alice".into()),
+                        namespace: Some("alice".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            raw_put(
+                &tables,
+                TableOwnerStateBackend::record(KIND_VOLUME_OWNER, "vol-bad", raw_json.to_vec()),
+            );
+
+            let list_err = backend
+                .load_volume_meta()
+                .expect_err("malformed volume JSON must fail list");
+            assert!(
+                matches!(list_err, Error::Corruption(_)),
+                "list/{label}: expected Error::Corruption, got {list_err:?}"
+            );
+            assert_no_raw_payload(&list_err, &[secret]);
+
+            let point_err = backend
+                .find_volume_meta("vol-bad")
+                .expect_err("malformed volume JSON must fail point read");
+            assert!(
+                matches!(point_err, Error::Corruption(_)),
+                "point/{label}: expected Error::Corruption, got {point_err:?}"
+            );
+            assert_no_raw_payload(&point_err, &[secret]);
+
+            // Valid row and genuinely absent row still behave properly on point reads.
+            let good = backend
+                .find_volume_meta("vol-good")
+                .expect("valid point read succeeds")
+                .expect("valid row present");
+            assert_eq!(good.owner.as_deref(), Some("alice"));
+            assert_eq!(good.namespace.as_deref(), Some("alice"));
+            assert!(
+                backend
+                    .find_volume_meta("vol-absent")
+                    .expect("absent point read succeeds")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_bad_later_page_after_valid_first_page() {
+        let valid_table_page = || {
+            Ok(QueryResp {
+                items: vec![TableOwnerStateBackend::record(
+                    KIND_TABLE_OWNER,
+                    "res-000",
+                    b"alice".to_vec(),
+                )],
+                last_evaluated_key: Some(TableOwnerStateBackend::key(KIND_TABLE_OWNER, "res-000")),
+                scanned_count: 1,
+            })
+        };
+        let valid_volume_page = || {
+            Ok(QueryResp {
+                items: vec![TableOwnerStateBackend::record(
+                    KIND_VOLUME_OWNER,
+                    "res-000",
+                    br#"{"owner":"alice","namespace":"alice"}"#.to_vec(),
+                )],
+                last_evaluated_key: Some(TableOwnerStateBackend::key(KIND_VOLUME_OWNER, "res-000")),
+                scanned_count: 1,
+            })
+        };
+
+        let table_bad_pages: Vec<(&'static str, Item, &'static str)> = vec![
+            (
+                "malformed resource_id",
+                Item::from([
+                    (
+                        "resource_kind".into(),
+                        AttributeValue::S(KIND_TABLE_OWNER.into()),
+                    ),
+                    ("val".into(), AttributeValue::B(b"secret-p2-id".to_vec())),
+                ]),
+                "secret-p2-id",
+            ),
+            (
+                "wrong-type val",
+                Item::from([
+                    (
+                        "resource_kind".into(),
+                        AttributeValue::S(KIND_TABLE_OWNER.into()),
+                    ),
+                    ("resource_id".into(), AttributeValue::S("res-001".into())),
+                    ("val".into(), AttributeValue::S("secret-p2-str-val".into())),
+                ]),
+                "secret-p2-str-val",
+            ),
+            (
+                "invalid utf8",
+                TableOwnerStateBackend::record(
+                    KIND_TABLE_OWNER,
+                    "res-001",
+                    vec![0xff, b's', b'e', b'c', b'r', b'e', b't', b'-', b'p', b'2'],
+                ),
+                "secret-p2",
+            ),
+        ];
+
+        for (case, bad_item, secret) in table_bad_pages {
+            let (backend, queries) = scripted_owner_backend(
+                vec![
+                    valid_table_page(),
+                    Ok(QueryResp {
+                        items: vec![bad_item],
+                        last_evaluated_key: None,
+                        scanned_count: 1,
+                    }),
+                ],
+                vec![],
+            );
+            let err = backend
+                .load_table_owners()
+                .expect_err("bad page 2 must reject scan");
+            assert!(
+                matches!(err, Error::Corruption(_)),
+                "table page2/{case}: expected Error::Corruption, got {err:?}"
+            );
+            assert_eq!(queries.load(Ordering::SeqCst), 2);
+            assert_no_raw_payload(&err, &[secret]);
+        }
+
+        let volume_bad_pages: Vec<(&'static str, Item, &'static str)> = vec![
+            (
+                "malformed resource_id",
+                Item::from([
+                    (
+                        "resource_kind".into(),
+                        AttributeValue::S(KIND_VOLUME_OWNER.into()),
+                    ),
+                    (
+                        "val".into(),
+                        AttributeValue::B(br#"{"owner":"secret-p2-vol"}"#.to_vec()),
+                    ),
+                ]),
+                "secret-p2-vol",
+            ),
+            (
+                "wrong-type val",
+                Item::from([
+                    (
+                        "resource_kind".into(),
+                        AttributeValue::S(KIND_VOLUME_OWNER.into()),
+                    ),
+                    ("resource_id".into(), AttributeValue::S("res-001".into())),
+                    ("val".into(), AttributeValue::S("secret-p2-vol-val".into())),
+                ]),
+                "secret-p2-vol-val",
+            ),
+            (
+                "malformed volume json",
+                TableOwnerStateBackend::record(
+                    KIND_VOLUME_OWNER,
+                    "res-001",
+                    br#""secret-p2-bad-json""#.to_vec(),
+                ),
+                "secret-p2-bad-json",
+            ),
+        ];
+
+        for (case, bad_item, secret) in volume_bad_pages {
+            let (backend, queries) = scripted_owner_backend(
+                vec![
+                    valid_volume_page(),
+                    Ok(QueryResp {
+                        items: vec![bad_item],
+                        last_evaluated_key: None,
+                        scanned_count: 1,
+                    }),
+                ],
+                vec![],
+            );
+            let err = backend
+                .load_volume_meta()
+                .expect_err("bad volume page 2 must reject scan");
+            assert!(
+                matches!(err, Error::Corruption(_)),
+                "volume page2/{case}: expected Error::Corruption, got {err:?}"
+            );
+            assert_eq!(queries.load(Ordering::SeqCst), 2);
+            assert_no_raw_payload(&err, &[secret]);
+        }
+    }
+
+    #[test]
+    fn propagates_storage_errors_on_paginated_and_point_reads() {
+        type ErrorFactory = fn() -> Error;
+        let error_cases: [(&str, ErrorFactory); 3] = [
+            ("io", || Error::Io(std::io::Error::other("table io down"))),
+            ("busy", || {
+                Error::ResourceExhausted("owner table busy".into())
+            }),
+            ("backend", || Error::backend_message("table rpc down")),
+        ];
+
+        for (label, make_err) in error_cases {
+            // Page 0 error on table & volume scans.
+            let (backend, _) = scripted_owner_backend(vec![Err(make_err())], vec![]);
+            let err = backend.load_table_owners().unwrap_err();
+            assert_eq!(
+                err.kind(),
+                make_err().kind(),
+                "table page0/{label}: {err:?}"
+            );
+
+            let (backend, _) = scripted_owner_backend(vec![Err(make_err())], vec![]);
+            let err = backend.load_volume_meta().unwrap_err();
+            assert_eq!(
+                err.kind(),
+                make_err().kind(),
+                "volume page0/{label}: {err:?}"
+            );
+
+            // Page 1 error after valid page 0.
+            let (backend, queries) = scripted_owner_backend(
+                vec![
+                    Ok(QueryResp {
+                        items: vec![TableOwnerStateBackend::record(
+                            KIND_VOLUME_OWNER,
+                            "res-000",
+                            br#"{"owner":"alice"}"#.to_vec(),
+                        )],
+                        last_evaluated_key: Some(TableOwnerStateBackend::key(
+                            KIND_VOLUME_OWNER,
+                            "res-000",
+                        )),
+                        scanned_count: 1,
+                    }),
+                    Err(make_err()),
+                ],
+                vec![],
+            );
+            let err = backend.load_volume_meta().unwrap_err();
+            assert_eq!(
+                err.kind(),
+                make_err().kind(),
+                "volume page1/{label}: {err:?}"
+            );
+            assert_eq!(queries.load(Ordering::SeqCst), 2);
+
+            // Point read storage error.
+            let (backend, _) = scripted_owner_backend(vec![], vec![Err(make_err())]);
+            let err = backend.find_volume_meta("vol-a").unwrap_err();
+            assert_eq!(err.kind(), make_err().kind(), "point/{label}: {err:?}");
         }
     }
 }
