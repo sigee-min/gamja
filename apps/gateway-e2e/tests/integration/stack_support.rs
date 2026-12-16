@@ -206,6 +206,7 @@ pub async fn mint_operator_sts(
 /// Running loopback `IdVaultService` + `StackRegistryClient` for signed stack lease & registry calls.
 pub struct StackRegistryServer {
     pub client: StackRegistryClient,
+    pub public_client: Arc<PublicClient>,
     stop: watch::Sender<bool>,
     task: Option<JoinHandle<model::Result<()>>>,
 }
@@ -266,9 +267,10 @@ impl StackRegistryServer {
         )?);
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gz.write_all(spec_bytes)?;
-        let client = StackRegistryClient::public(registry, gz.finish()?);
+        let client = StackRegistryClient::public(registry.clone(), gz.finish()?);
         Ok(Self {
             client,
+            public_client: registry,
             stop,
             task: Some(task),
         })

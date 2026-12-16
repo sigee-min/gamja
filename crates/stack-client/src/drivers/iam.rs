@@ -1,13 +1,13 @@
 use super::*;
 use stack_rpc::iam::{Observation as Entity, Observe};
 
-pub(super) fn arn(kind: Kind, account: &str, name: &str) -> Result<String> {
-    Ok(match kind {
-        Kind::IamPolicy => Arn::iam_policy(account, name),
-        Kind::IamRole => Arn::iam_role(account, name),
+pub(super) fn arn(data: &Data, account: &str, name: &str) -> Result<String> {
+    let kind = match data.kind {
+        Kind::IamPolicy => ResourceKind::IamPolicy,
+        Kind::IamRole => ResourceKind::IamRole,
         _ => return Err(invalid()),
-    }
-    .to_gamja_arn())
+    };
+    Ok(data.arn(account, kind, name).to_gamja_arn())
 }
 pub(super) fn owner(id: &str) -> Result<&str> {
     id.rsplit_once('/')

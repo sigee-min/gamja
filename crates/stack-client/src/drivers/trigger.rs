@@ -140,7 +140,9 @@ async fn describe_table_stream(
         "DescribeTable",
         json!({"TableName": table_name}),
     )?;
-    let arn = Arn::table(data.client.region(), "root", table_name).to_gamja_arn();
+    let arn = data
+        .arn("root", ResourceKind::Table, table_name)
+        .to_gamja_arn();
     let Some(reply) = data
         .read(
             ServiceId::DynamoDb,
@@ -166,8 +168,9 @@ async fn get_esm(data: &Data, uuid: &str, account: &str) -> Result<Option<Value>
     let req = Request::get(format!("{ESM_PATH}/{uuid}"))
         .body(Bytes::new())
         .map_err(failed)?;
-    let arn =
-        Arn::function_event_source_mapping(data.client.region(), account, uuid).to_gamja_arn();
+    let arn = data
+        .arn(account, ResourceKind::Trigger, uuid)
+        .to_gamja_arn();
     let Some(resp) = data
         .read(
             ServiceId::Lambda,
@@ -190,7 +193,7 @@ async fn list_esm_by_pair(
 ) -> Result<Option<Value>> {
     let encoded_src = model::encoding::uri_encode(source_arn.as_bytes());
     let encoded_fn = model::encoding::uri_encode(fn_name.as_bytes());
-    let arn = Arn::function_event_source_mapping(data.client.region(), account, "*").to_gamja_arn();
+    let arn = data.arn(account, ResourceKind::Trigger, "*").to_gamja_arn();
     let mut marker: Option<String> = None;
     loop {
         let mut path = format!("{ESM_PATH}?EventSourceArn={encoded_src}&FunctionName={encoded_fn}");
@@ -354,7 +357,8 @@ async fn read_bucket_notifications(
         api(
             e,
             iam_actions::s3::GET_BUCKET_NOTIFICATION,
-            Arn::s3_bucket(bucket).to_gamja_arn(),
+            data.arn("root", ResourceKind::Bucket, bucket)
+                .to_gamja_arn(),
         )
     })?;
     let revision = resp
@@ -849,17 +853,21 @@ async fn publish_s3(
                 ..
             } => {
                 let target_fn = function_arn.as_deref().unwrap_or("<function>");
+                let bucket_arn = data
+                    .arn("root", ResourceKind::Bucket, &bucket_name)
+                    .to_gamja_arn();
                 DriverError::failed(format!(
                     "S3 notification destination validation failed for bucket '{bucket_name}' -> '{target_fn}'; \
                      ensure the function owner has granted s3.amazonaws.com lambda:InvokeFunction for source bucket ARN \
-                     'arn:gamja:s3:::{bucket_name}' and source account '{}' via AddPermission, then retry apply",
+                     '{bucket_arn}' and source account '{}' via AddPermission, then retry apply",
                     fence.target().account
                 ))
             }
             _ => api(
                 e,
                 iam_actions::s3::PUT_BUCKET_NOTIFICATION,
-                Arn::s3_bucket(&bucket_name).to_gamja_arn(),
+                data.arn("root", ResourceKind::Bucket, &bucket_name)
+                    .to_gamja_arn(),
             ),
         })?;
     match stack_rpc::decode::<ServiceReply>(&response.body).map_err(failed)? {
@@ -1062,13 +1070,8 @@ pub(super) async fn create(
             api(
                 e,
                 iam_actions::lambda::CREATE_EVENT_SOURCE_MAPPING,
-                Arn::function(
-                    data.client.region(),
-                    &fence.target().account,
-                    &fn_name,
-                    None,
-                )
-                .to_gamja_arn(),
+                data.arn(&fence.target().account, ResourceKind::Function, &fn_name)
+                    .to_gamja_arn(),
             )
         })?;
     match stack_rpc::decode::<ServiceReply>(&resp.body).map_err(failed)? {
@@ -1145,21 +1148,13 @@ pub(super) async fn recover_create(
             api(
                 e,
                 iam_actions::lambda::GET_EVENT_SOURCE_MAPPING,
-                Arn::function_event_source_mapping(
-                    data.client.region(),
-                    &fence.target().account,
-                    &uuid,
-                )
-                .to_gamja_arn(),
+                data.arn(&fence.target().account, ResourceKind::Trigger, &uuid)
+                    .to_gamja_arn(),
             )
         })?;
-    let expected_fn_arn = Arn::function(
-        data.client.region(),
-        &fence.target().account,
-        &fn_name,
-        None,
-    )
-    .to_gamja_arn();
+    let expected_fn_arn = data
+        .arn(&fence.target().account, ResourceKind::Function, &fn_name)
+        .to_gamja_arn();
     match stack_rpc::decode::<ServiceReply>(&resp.body).map_err(failed)? {
         ServiceReply::Missing => Ok(Live::Absent),
         ServiceReply::Recovered {
@@ -1232,12 +1227,8 @@ pub(super) async fn update(
             api(
                 e,
                 iam_actions::lambda::UPDATE_EVENT_SOURCE_MAPPING,
-                Arn::function_event_source_mapping(
-                    data.client.region(),
-                    &fence.target().account,
-                    &id.0,
-                )
-                .to_gamja_arn(),
+                data.arn(&fence.target().account, ResourceKind::Trigger, &id.0)
+                    .to_gamja_arn(),
             )
         })?;
     match stack_rpc::decode::<ServiceReply>(&resp.body).map_err(failed)? {
@@ -1319,12 +1310,8 @@ pub(super) async fn delete(
             api(
                 e,
                 iam_actions::lambda::DELETE_EVENT_SOURCE_MAPPING,
-                Arn::function_event_source_mapping(
-                    data.client.region(),
-                    &fence.target().account,
-                    &id.0,
-                )
-                .to_gamja_arn(),
+                data.arn(&fence.target().account, ResourceKind::Trigger, &id.0)
+                    .to_gamja_arn(),
             )
         })?;
     match stack_rpc::decode::<ServiceReply>(&resp.body).map_err(failed)? {

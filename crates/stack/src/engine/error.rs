@@ -32,6 +32,18 @@ pub enum PlanError {
         addr: ResourceAddr,
         other: ResourceAddr,
     },
+    BranchMemberUnsupported {
+        addr: ResourceAddr,
+        kind: ResourceKind,
+    },
+    BranchEventSourceUnsupported {
+        addr: ResourceAddr,
+        source: ResourceAddr,
+    },
+    BranchSkippedReference {
+        addr: ResourceAddr,
+        target: ResourceAddr,
+    },
 }
 
 impl PlanError {
@@ -42,7 +54,10 @@ impl PlanError {
             | Self::NotOwned { addr, .. }
             | Self::DataDependentDetach { addr, .. }
             | Self::RetainedDependentDetach { addr, .. }
-            | Self::PhysicalConflict { addr, .. } => addr,
+            | Self::PhysicalConflict { addr, .. }
+            | Self::BranchMemberUnsupported { addr, .. }
+            | Self::BranchEventSourceUnsupported { addr, .. }
+            | Self::BranchSkippedReference { addr, .. } => addr,
         }
     }
 }
@@ -80,6 +95,18 @@ impl fmt::Display for PlanError {
             Self::PhysicalConflict { addr, other } => write!(
                 f,
                 "physical ownership collision between `{addr}` and `{other}`"
+            ),
+            Self::BranchMemberUnsupported { addr, kind } => write!(
+                f,
+                "branch member `{addr}` of kind `{kind}` is not supported for stack branching"
+            ),
+            Self::BranchEventSourceUnsupported { addr, source } => write!(
+                f,
+                "trigger `{addr}` cannot attach to stack-branch member `{source}`; set onBranch = \"skip\" or target a branch-local resource"
+            ),
+            Self::BranchSkippedReference { addr, target } => write!(
+                f,
+                "resource `{addr}` references `{target}`, which is skipped on branch targets"
             ),
         }
     }

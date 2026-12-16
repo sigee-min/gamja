@@ -42,7 +42,13 @@ pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<
 
 pub(super) fn snapshot(node: &ResourceNode, region: &str, v: &Value) -> Result<Observation> {
     let namespace = v["namespace"].as_str().ok_or_else(invalid)?;
-    let arn = Arn::kvstore_cluster(region, namespace, node.physical.as_str()).to_gamja_arn();
+    let arn = resolve_arn(
+        region,
+        namespace,
+        ResourceKind::KvCluster,
+        node.physical.as_str(),
+    )
+    .to_gamja_arn();
     if v["cluster_id"] != node.physical.0
         || v["arn"] != arn
         || v["engine"] != "kvstore"

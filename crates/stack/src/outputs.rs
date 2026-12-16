@@ -48,12 +48,16 @@ impl Outputs {
         region: &str,
     ) -> BTreeMap<String, String> {
         let spec = stack.as_spec();
+        let target = resolver.target();
         let mut env = BTreeMap::from([
             ("GAMJA_ENDPOINT".into(), endpoint.to_owned()),
             ("AWS_REGION".into(), region.to_owned()),
             ("GAMJA_STACK".into(), spec.name.clone()),
-            ("GAMJA_TARGET".into(), "main".into()),
+            ("GAMJA_TARGET".into(), target.as_registry_target()),
         ]);
+        if let Some(branch) = target.branch() {
+            env.insert("GAMJA_BRANCH".into(), branch.as_str().to_owned());
+        }
         for (addr, node) in graph.nodes() {
             let [key, arn_key] = keys(addr);
             let arn = resolver
@@ -65,6 +69,14 @@ impl Outputs {
                 env.insert("AWS_ROLE_ARN".into(), arn.clone());
             }
             env.insert(key, node.physical.to_string());
+            env.insert(arn_key, arn);
+        }
+        for member in resolver.branch_members() {
+            let [key, arn_key] = keys(&member.addr);
+            let arn = resolver
+                .arn(member.addr.kind, &member.physical)
+                .to_gamja_arn();
+            env.insert(key, member.physical.clone());
             env.insert(arn_key, arn);
         }
         env

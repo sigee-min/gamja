@@ -10,7 +10,7 @@ test-support = []
 
 [dependencies]
 async-trait.workspace = true
-contracts = { path = "../contracts", features = ["sqs"] }
+contracts = { path = "../contracts", features = ["object", "sqs"] }
 futures-util.workspace = true
 model = { path = "../model" }
 parking_lot.workspace = true

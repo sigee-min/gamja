@@ -72,6 +72,10 @@ impl InMemoryStackState {
             .or_default()
             .revoke_after_commit = Some(addr);
     }
+
+    pub fn clear_target(&self, target: &StackTarget) {
+        self.targets.lock().remove(target);
+    }
 }
 
 #[async_trait]

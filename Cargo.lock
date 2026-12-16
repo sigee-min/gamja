@@ -6178,6 +6178,7 @@ dependencies = [
  "base64 0.22.1",
  "contracts",
  "ed25519-dalek",
+ "flate2",
  "http",
  "http-body-util",
  "hyper",
