@@ -8,7 +8,7 @@ use super::super::{
     CellShard, MsgIndex, MsgState, NUM_CELLS, QueueRuntime,
     codec::{MoveClaim, StoredMessageRecord},
     enqueue_ready_in_shard,
-    wheel::TimerKind,
+    wheel::{TimerKind, TimerSpec},
 };
 use crate::catalog::QueueRecord;
 use contracts::sqs::{SqsError, SqsErrorCode, SqsResult};
@@ -162,11 +162,14 @@ impl QueueRuntime {
         }
         idx.visibility_timer_id = Some(self.wheel.lock().schedule(
             idx.visible_at_ms,
-            self.pk.clone(),
-            cell,
-            seq,
-            receipt_gen,
-            TimerKind::VisibilityExpire,
+            TimerSpec {
+                queue_pk: self.pk.clone(),
+                queue_generation: self.generation,
+                cell,
+                seq,
+                receipt_gen,
+                kind: TimerKind::VisibilityExpire,
+            },
         ));
         self.wheel_wake.notify_one();
     }
@@ -359,11 +362,14 @@ impl QueueRuntime {
             let mut wheel = self.wheel.lock();
             idx.visibility_timer_id = Some(wheel.schedule(
                 new_deadline,
-                self.pk.clone(),
-                cell,
-                seq,
-                receipt_gen,
-                TimerKind::VisibilityExpire,
+                TimerSpec {
+                    queue_pk: self.pk.clone(),
+                    queue_generation: self.generation,
+                    cell,
+                    seq,
+                    receipt_gen,
+                    kind: TimerKind::VisibilityExpire,
+                },
             ));
             if let Some(tid) = old_timer {
                 wheel.cancel(tid);

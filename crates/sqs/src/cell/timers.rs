@@ -4,11 +4,19 @@ use super::{
     ExpiredDlqCandidate, MsgState, NUM_CELLS, QueueRuntime,
     codec::MoveClaim,
     enqueue_ready_in_shard,
+    refill::RefillTimerResult,
     wheel::{TimerEntry, TimerKind},
 };
 use crate::catalog::QueueRecord;
-use contracts::sqs::{SqsError, SqsResult};
+use contracts::sqs::{SqsError, SqsErrorCode, SqsResult};
 use std::sync::atomic::Ordering;
+
+pub(crate) enum TimerDispatchOutcome {
+    /// Timer matched current queue incarnation, ownership, and receipt state and executed.
+    Applied(Option<Box<ExpiredDlqCandidate>>),
+    /// Timer belonged to an obsolete incarnation or superseded/cancelled message state.
+    Obsolete,
+}
 
 impl QueueRuntime {
     pub(crate) fn acquire_write_guard(&self) -> SqsResult<parking_lot::RwLockReadGuard<'_, bool>> {
@@ -44,10 +52,24 @@ impl QueueRuntime {
         queue: &QueueRecord,
         entry: &TimerEntry,
     ) -> SqsResult<Option<ExpiredDlqCandidate>> {
+        match self.dispatch_timer_event(queue, entry)? {
+            TimerDispatchOutcome::Applied(cand) => Ok(cand.map(|c| *c)),
+            TimerDispatchOutcome::Obsolete => Ok(None),
+        }
+    }
+
+    pub(crate) fn dispatch_timer_event(
+        &self,
+        queue: &QueueRecord,
+        entry: &TimerEntry,
+    ) -> SqsResult<TimerDispatchOutcome> {
+        if queue.generation != self.generation || entry.queue_generation != self.generation {
+            return Ok(TimerDispatchOutcome::Obsolete);
+        }
         let _write_guard = self.acquire_write_guard()?;
         let cell_idx = (entry.cell as usize) % NUM_CELLS;
         match entry.kind {
-            TimerKind::CellRefill => self.handle_cell_refill(queue, cell_idx),
+            TimerKind::CellRefill => self.handle_cell_refill(queue, entry, cell_idx),
             TimerKind::DelayPromote => self.handle_delay_promote(queue, entry, cell_idx),
             TimerKind::VisibilityExpire => self.handle_visibility_expire(queue, entry, cell_idx),
         }
@@ -56,39 +78,13 @@ impl QueueRuntime {
     fn handle_cell_refill(
         &self,
         queue: &QueueRecord,
+        entry: &TimerEntry,
         cell_idx: usize,
-    ) -> SqsResult<Option<ExpiredDlqCandidate>> {
-        {
-            let mut shard = self.cells[cell_idx].lock();
-            shard.refill_timer_id = None;
-            shard.earliest_spilled_delay_ms = None;
-            shard.promote_delayed_retry();
+    ) -> SqsResult<TimerDispatchOutcome> {
+        match self.refill_cell_from_store_for_timer(queue, cell_idx, entry.timer_id)? {
+            RefillTimerResult::Applied(_) => Ok(TimerDispatchOutcome::Applied(None)),
+            RefillTimerResult::Obsolete => Ok(TimerDispatchOutcome::Obsolete),
         }
-        let loaded_ready = self.refill_cell_from_store(queue, cell_idx)?;
-        if loaded_ready > 0 {
-            self.waiters.notify_waiters();
-        }
-        let next_delay = {
-            let shard = self.cells[cell_idx].lock();
-            if shard.refill_timer_id.is_none() {
-                shard.earliest_spilled_delay_ms
-            } else {
-                None
-            }
-        };
-        if let Some(deadline) = next_delay {
-            let tid = self.wheel.lock().schedule(
-                deadline,
-                self.pk.clone(),
-                cell_idx as u16,
-                0,
-                0,
-                TimerKind::CellRefill,
-            );
-            self.cells[cell_idx].lock().refill_timer_id = Some(tid);
-            self.wheel_wake.notify_one();
-        }
-        Ok(None)
     }
 
     fn handle_delay_promote(
@@ -96,13 +92,16 @@ impl QueueRuntime {
         queue: &QueueRecord,
         entry: &TimerEntry,
         cell_idx: usize,
-    ) -> SqsResult<Option<ExpiredDlqCandidate>> {
+    ) -> SqsResult<TimerDispatchOutcome> {
         let mut shard = self.cells[cell_idx].lock();
         let Some(mut idx) = shard.msgs.get(&entry.seq).cloned() else {
-            return Ok(None);
+            return Ok(TimerDispatchOutcome::Obsolete);
         };
-        if idx.state != MsgState::Delayed {
-            return Ok(None);
+        if idx.state != MsgState::Delayed
+            || idx.receipt_gen != entry.receipt_gen
+            || idx.visibility_timer_id != Some(entry.timer_id)
+        {
+            return Ok(TimerDispatchOutcome::Obsolete);
         }
         idx.state = MsgState::Ready;
         idx.visibility_timer_id = None;
@@ -112,7 +111,7 @@ impl QueueRuntime {
         self.delayed_count.fetch_sub(1, Ordering::Relaxed);
         self.ready_count.fetch_add(1, Ordering::Relaxed);
         self.waiters.notify_waiters();
-        Ok(None)
+        Ok(TimerDispatchOutcome::Applied(None))
     }
 
     fn handle_visibility_expire(
@@ -120,18 +119,18 @@ impl QueueRuntime {
         queue: &QueueRecord,
         entry: &TimerEntry,
         cell_idx: usize,
-    ) -> SqsResult<Option<ExpiredDlqCandidate>> {
+    ) -> SqsResult<TimerDispatchOutcome> {
         let _op_guard = self.msg_ops.lock(cell_idx, entry.seq);
         let is_move_claim = {
             let shard = self.cells[cell_idx].lock();
             let Some(idx) = shard.msgs.get(&entry.seq) else {
-                return Ok(None);
+                return Ok(TimerDispatchOutcome::Obsolete);
             };
             if idx.state != MsgState::Inflight
                 || idx.receipt_gen != entry.receipt_gen
                 || idx.visibility_timer_id != Some(entry.timer_id)
             {
-                return Ok(None);
+                return Ok(TimerDispatchOutcome::Obsolete);
             }
             idx.move_claim != MoveClaim::None
         };
@@ -140,7 +139,7 @@ impl QueueRuntime {
                 .get_message_raw(&self.qhash, entry.cell, entry.seq)?
         else {
             self.forget_deleted(queue, cell_idx, entry.seq, entry.receipt_gen);
-            return Ok(None);
+            return Ok(TimerDispatchOutcome::Applied(None));
         };
         // A claim may have committed without a reply, leaving the previous timer
         // installed. Honor the durable lease before exposing or moving the message.
@@ -151,15 +150,20 @@ impl QueueRuntime {
             && stored.receipt_gen == entry.receipt_gen
             && stored.visible_at_ms > self.clock.now_ms()
         {
-            self.publish_visibility(
+            return match self.publish_visibility(
                 queue,
                 (entry.cell, entry.seq, entry.receipt_gen),
                 true,
                 stored.visible_at_ms,
                 false,
                 false,
-            )?;
-            return Ok(None);
+            ) {
+                Ok(()) => Ok(TimerDispatchOutcome::Applied(None)),
+                Err(err) if err.code == SqsErrorCode::MessageNotInflight => {
+                    Ok(TimerDispatchOutcome::Obsolete)
+                }
+                Err(err) => Err(err),
+            };
         }
         if !is_move_claim
             && let Some(rp) = queue.redrive_policy.as_ref()
@@ -167,13 +171,13 @@ impl QueueRuntime {
         {
             let mut shard = self.cells[cell_idx].lock();
             let Some(idx) = shard.msgs.get_mut(&entry.seq) else {
-                return Ok(None);
+                return Ok(TimerDispatchOutcome::Obsolete);
             };
             if idx.state != MsgState::Inflight
                 || idx.receipt_gen != entry.receipt_gen
                 || idx.visibility_timer_id != Some(entry.timer_id)
             {
-                return Ok(None);
+                return Ok(TimerDispatchOutcome::Obsolete);
             }
             // Claim exclusive DLQ-move ownership: clear the timer and advance `receipt_gen` so
             // stale receipt handles fail closed and refill skips this record until
@@ -181,25 +185,27 @@ impl QueueRuntime {
             idx.visibility_timer_id = None;
             idx.receipt_gen = idx.receipt_gen.saturating_add(1);
             let dlq_gen = idx.receipt_gen;
-            return Ok(Some(ExpiredDlqCandidate {
-                cell: entry.cell,
-                seq: entry.seq,
-                receipt_gen: dlq_gen,
-                record: stored,
-                raw,
-            }));
+            return Ok(TimerDispatchOutcome::Applied(Some(Box::new(
+                ExpiredDlqCandidate {
+                    cell: entry.cell,
+                    seq: entry.seq,
+                    receipt_gen: dlq_gen,
+                    record: stored,
+                    raw,
+                },
+            ))));
         }
 
         let mut shard = self.cells[cell_idx].lock();
         let non_inflight = shard.non_inflight_count();
         let Some(idx) = shard.msgs.get_mut(&entry.seq) else {
-            return Ok(None);
+            return Ok(TimerDispatchOutcome::Obsolete);
         };
         if idx.state != MsgState::Inflight
             || idx.receipt_gen != entry.receipt_gen
             || idx.visibility_timer_id != Some(entry.timer_id)
         {
-            return Ok(None);
+            return Ok(TimerDispatchOutcome::Obsolete);
         }
         let prev_claim = std::mem::replace(&mut idx.move_claim, MoveClaim::None);
         let spill = prev_claim != MoveClaim::None && non_inflight >= self.max_resident_per_cell;
@@ -228,7 +234,7 @@ impl QueueRuntime {
             self.finish_move_claims(1);
         }
         self.waiters.notify_waiters();
-        Ok(None)
+        Ok(TimerDispatchOutcome::Applied(None))
     }
 
     /// Validate DLQ-move ownership and load the payload under the per-message operation gate

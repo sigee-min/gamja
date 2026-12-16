@@ -5,7 +5,7 @@ use super::{
     codec::{MoveClaim, PayloadStorage},
     enqueue_ready_in_shard,
     store::{CellDurableStore, msg_key, queue_hash},
-    wheel::{TimerKind, TimingWheel},
+    wheel::{TimerKind, TimerSpec, TimingWheel},
 };
 use crate::catalog::QueueRecord;
 use contracts::sqs::SqsResult;
@@ -18,6 +18,11 @@ use std::sync::{
 use tokio::sync::Notify;
 
 const MAX_REFILL_SCAN_PAGES: usize = 16;
+
+pub(super) enum RefillTimerResult {
+    Applied(usize),
+    Obsolete,
+}
 
 struct ExpiredRecord {
     cell_idx: usize,
@@ -140,11 +145,14 @@ impl QueueRuntime {
                 let recovered_gen = msg.receipt_gen.max(1);
                 let tid = wheel.lock().schedule(
                     msg.visible_at_ms,
-                    queue.pk.clone(),
-                    msg.cell,
-                    msg.seq,
-                    recovered_gen,
-                    TimerKind::VisibilityExpire,
+                    TimerSpec {
+                        queue_pk: queue.pk.clone(),
+                        queue_generation: queue.generation,
+                        cell: msg.cell,
+                        seq: msg.seq,
+                        receipt_gen: recovered_gen,
+                        kind: TimerKind::VisibilityExpire,
+                    },
                 );
                 if queue.fifo
                     && let Some(ref g) = msg.group_id
@@ -188,11 +196,14 @@ impl QueueRuntime {
                     let recovered_gen = msg.receipt_gen.max(1);
                     let tid = wheel.lock().schedule(
                         msg.visible_at_ms,
-                        queue.pk.clone(),
-                        msg.cell,
-                        msg.seq,
-                        recovered_gen,
-                        TimerKind::DelayPromote,
+                        TimerSpec {
+                            queue_pk: queue.pk.clone(),
+                            queue_generation: queue.generation,
+                            cell: msg.cell,
+                            seq: msg.seq,
+                            receipt_gen: recovered_gen,
+                            kind: TimerKind::DelayPromote,
+                        },
                     );
                     delayed_cnt += 1;
                     (MsgState::Delayed, recovered_gen, Some(tid))
@@ -238,17 +249,20 @@ impl QueueRuntime {
         let _ = durable.sweep_expired_dedups(&qhash, now);
 
         for (cell_idx, cell_lock) in cells.iter().enumerate() {
-            let delay_deadline = cell_lock.lock().earliest_spilled_delay_ms;
-            if let Some(deadline) = delay_deadline {
+            let mut shard = cell_lock.lock();
+            if let Some(deadline) = shard.earliest_spilled_delay_ms {
                 let tid = wheel.lock().schedule(
                     deadline,
-                    queue.pk.clone(),
-                    cell_idx as u16,
-                    0,
-                    0,
-                    TimerKind::CellRefill,
+                    TimerSpec {
+                        queue_pk: queue.pk.clone(),
+                        queue_generation: queue.generation,
+                        cell: cell_idx as u16,
+                        seq: 0,
+                        receipt_gen: 0,
+                        kind: TimerKind::CellRefill,
+                    },
                 );
-                cell_lock.lock().refill_timer_id = Some(tid);
+                shard.refill_timer_id = Some(tid);
             }
         }
 
@@ -292,15 +306,51 @@ impl QueueRuntime {
         queue: &QueueRecord,
         cell_idx: usize,
     ) -> SqsResult<usize> {
+        match self.refill_cell_from_store_inner(queue, cell_idx, None)? {
+            RefillTimerResult::Applied(n) => Ok(n),
+            RefillTimerResult::Obsolete => Ok(0),
+        }
+    }
+
+    pub(super) fn refill_cell_from_store_for_timer(
+        &self,
+        queue: &QueueRecord,
+        cell_idx: usize,
+        timer_id: u64,
+    ) -> SqsResult<RefillTimerResult> {
+        self.refill_cell_from_store_inner(queue, cell_idx, Some(timer_id))
+    }
+
+    fn refill_cell_from_store_inner(
+        &self,
+        queue: &QueueRecord,
+        cell_idx: usize,
+        firing_refill_timer: Option<u64>,
+    ) -> SqsResult<RefillTimerResult> {
         let now = self.clock.now_ms();
-        let (start_seq, free_slots, evictable_delayed) = {
+        let (start_seq, free_slots, evictable_delayed, due_delayed) = {
             let mut shard = self.cells[cell_idx].lock();
-            if shard.has_due_delayed_retry(now) {
-                shard.earliest_spilled_delay_ms = None;
-                shard.promote_delayed_retry();
+            if let Some(tid) = firing_refill_timer
+                && shard.refill_timer_id != Some(tid)
+            {
+                return Ok(RefillTimerResult::Obsolete);
             }
-            let Some(start) = shard.spill_cursor_seq else {
-                return Ok(0);
+            let due_delayed = firing_refill_timer.is_some() || shard.has_due_delayed_retry(now);
+            let start = match (
+                shard.spill_cursor_seq,
+                due_delayed.then_some(shard.delayed_retry_seq).flatten(),
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let Some(start) = start else {
+                if let Some(tid) = firing_refill_timer
+                    && shard.refill_timer_id == Some(tid)
+                {
+                    shard.refill_timer_id = None;
+                    shard.earliest_spilled_delay_ms = None;
+                }
+                return Ok(RefillTimerResult::Applied(0));
             };
             let free = self
                 .max_resident_per_cell
@@ -311,15 +361,22 @@ impl QueueRuntime {
                 .filter(|m| m.state == MsgState::Delayed)
                 .count();
             if free == 0 && evictable == 0 {
-                return Ok(0);
+                if let Some(tid) = firing_refill_timer
+                    && shard.refill_timer_id == Some(tid)
+                {
+                    shard.refill_timer_id = None;
+                    shard.earliest_spilled_delay_ms = None;
+                    shard.promote_delayed_retry();
+                }
+                return Ok(RefillTimerResult::Applied(0));
             }
             shard.pending_spill_seq = None;
-            (start, free, evictable)
+            (start, free, evictable, due_delayed)
         };
 
         let retention_ms = u64::from(queue.message_retention_period) * 1000;
         let desired_ready = free_slots.saturating_add(evictable_delayed);
-        let page_limit = desired_ready.max(32);
+        let page_limit = desired_ready.clamp(32, volume::tree::MAX_SCAN);
 
         let mut scan_from = start_seq;
         let mut expired_candidates = Vec::new();
@@ -363,14 +420,36 @@ impl QueueRuntime {
         let mut expired_to_delete = Vec::new();
         let mut loaded_ready = 0usize;
         let mut next_cursor: Option<u64> = None;
-        let mut delay_timers_to_schedule: Vec<(u64, u64)> = Vec::new();
+        let mut delay_timers_to_schedule: Vec<(u64, u64, u64)> = Vec::new();
         let mut timers_to_cancel: Vec<u64> = Vec::new();
         let mut earliest_unloaded_delay: Option<u64> = None;
         let mut schedule_refill_at: Option<u64> = None;
         let mut old_refill_timer: Option<u64> = None;
+        let mut new_refill_tid: Option<u64> = None;
+        let mut wake_wheel = false;
 
         {
             let mut shard = self.cells[cell_idx].lock();
+            if let Some(tid) = firing_refill_timer {
+                if shard.refill_timer_id == Some(tid) {
+                    shard.refill_timer_id = None;
+                    shard.earliest_spilled_delay_ms = None;
+                    if shard.delayed_retry_seq.is_some_and(|s| s >= start_seq) {
+                        shard.delayed_retry_seq = None;
+                    }
+                }
+            } else if due_delayed {
+                if shard.delayed_retry_seq.is_some_and(|s| s >= start_seq) {
+                    shard.delayed_retry_seq = None;
+                }
+                if shard.earliest_spilled_delay_ms.is_some_and(|d| d <= now) {
+                    shard.earliest_spilled_delay_ms = None;
+                    if let Some(old) = shard.refill_timer_id.take() {
+                        timers_to_cancel.push(old);
+                    }
+                }
+            }
+
             for msg in expired_candidates {
                 if shard.msgs.contains_key(&msg.seq) {
                     continue;
@@ -444,7 +523,7 @@ impl QueueRuntime {
                     continue;
                 }
                 let recovered_gen = msg.receipt_gen.max(1);
-                delay_timers_to_schedule.push((msg.seq, msg.visible_at_ms));
+                delay_timers_to_schedule.push((msg.seq, recovered_gen, msg.visible_at_ms));
                 shard.msgs.insert(
                     msg.seq,
                     MsgIndex {
@@ -478,15 +557,11 @@ impl QueueRuntime {
                     schedule_refill_at = Some(updated);
                 }
             }
-        }
 
-        if !timers_to_cancel.is_empty()
-            || !delay_timers_to_schedule.is_empty()
-            || old_refill_timer.is_some()
-            || schedule_refill_at.is_some()
-        {
-            let mut scheduled = Vec::with_capacity(delay_timers_to_schedule.len());
-            let new_refill_tid;
+            if !timers_to_cancel.is_empty()
+                || !delay_timers_to_schedule.is_empty()
+                || old_refill_timer.is_some()
+                || schedule_refill_at.is_some()
             {
                 let mut w = self.wheel.lock();
                 for tid in timers_to_cancel {
@@ -495,38 +570,46 @@ impl QueueRuntime {
                 if let Some(old) = old_refill_timer {
                     w.cancel(old);
                 }
-                for (seq, deadline) in delay_timers_to_schedule {
+                for (seq, receipt_gen, deadline) in delay_timers_to_schedule {
                     let tid = w.schedule(
                         deadline,
-                        self.pk.clone(),
-                        cell_idx as u16,
-                        seq,
-                        1,
-                        TimerKind::DelayPromote,
+                        TimerSpec {
+                            queue_pk: self.pk.clone(),
+                            queue_generation: self.generation,
+                            cell: cell_idx as u16,
+                            seq,
+                            receipt_gen,
+                            kind: TimerKind::DelayPromote,
+                        },
                     );
-                    scheduled.push((seq, tid));
+                    if let Some(idx) = shard.msgs.get_mut(&seq) {
+                        idx.visibility_timer_id = Some(tid);
+                    }
                 }
-                new_refill_tid = schedule_refill_at.map(|deadline| {
-                    w.schedule(
+                if let Some(deadline) = schedule_refill_at {
+                    let tid = w.schedule(
                         deadline,
-                        self.pk.clone(),
-                        cell_idx as u16,
-                        0,
-                        0,
-                        TimerKind::CellRefill,
-                    )
-                });
-            }
-            let mut shard = self.cells[cell_idx].lock();
-            for (seq, tid) in scheduled {
-                if let Some(idx) = shard.msgs.get_mut(&seq) {
-                    idx.visibility_timer_id = Some(tid);
+                        TimerSpec {
+                            queue_pk: self.pk.clone(),
+                            queue_generation: self.generation,
+                            cell: cell_idx as u16,
+                            seq: 0,
+                            receipt_gen: 0,
+                            kind: TimerKind::CellRefill,
+                        },
+                    );
+                    shard.refill_timer_id = Some(tid);
+                    new_refill_tid = Some(tid);
                 }
+                wake_wheel = true;
             }
-            if let Some(tid) = new_refill_tid {
-                shard.refill_timer_id = Some(tid);
-            }
+        }
+
+        if wake_wheel {
             self.wheel_wake.notify_one();
+        }
+        if loaded_ready > 0 {
+            self.waiters.notify_waiters();
         }
 
         if !expired_to_delete.is_empty() {
@@ -548,10 +631,18 @@ impl QueueRuntime {
                     }
                     Err(err) => {
                         // Durable delete failed for this chunk: never release slab extents for
-                        // uncommitted chunks; preserve spill retry state only for uncommitted rows.
+                        // uncommitted chunks; preserve spill retry state and refill timer ownership.
                         let mut shard = self.cells[cell_idx].lock();
                         for rec in chunk.into_iter().chain(rest) {
                             shard.record_spill(rec.seq);
+                        }
+                        if let Some(tid) = firing_refill_timer
+                            && shard.refill_timer_id == new_refill_tid
+                        {
+                            if let Some(new_tid) = new_refill_tid {
+                                self.wheel.lock().cancel(new_tid);
+                            }
+                            shard.refill_timer_id = Some(tid);
                         }
                         return Err(err);
                     }
@@ -559,7 +650,7 @@ impl QueueRuntime {
             }
         }
 
-        Ok(loaded_ready)
+        Ok(RefillTimerResult::Applied(loaded_ready))
     }
 
     pub fn cancel_all_timers(&self) {
