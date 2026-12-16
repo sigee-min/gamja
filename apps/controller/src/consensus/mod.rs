@@ -34,15 +34,12 @@ use contracts::{
 use dispatcher::PeerRpcDispatcher;
 use exec::{ConsensusExecutor, DEFAULT_MAX_LINEARIZABLE_READS};
 use gateway_kit::{ShutdownSignal, SupervisedWorker};
-use model::Result;
+use model::{Result, time::Clock, token_bucket::MonotonicClock};
 use parking_lot::{FairMutex, Mutex, MutexGuard};
 use peers::{PeerRpcTransport, TlsPeerTransport};
 use pki::now_ms;
 use read::PendingReads;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 use tokio::sync::watch;
 use transport::DirectPeerPool;
 use types::{ConsensusState, ProposeQueue, random_election_timeout};
@@ -62,6 +59,7 @@ pub struct ConsensusEngine {
     pub(in crate::consensus) peer_pool: DirectPeerPool,
     pub(in crate::consensus) dispatcher: PeerRpcDispatcher,
     pub(in crate::consensus) state: Mutex<ConsensusState>,
+    pub(in crate::consensus) lease_clock: Arc<dyn Clock>,
     pub(in crate::consensus) propose_lock: Mutex<()>,
     pub(in crate::consensus) propose_queue: Mutex<ProposeQueue>,
     // Concurrent creates read the same catalog watermark before group commit.
@@ -115,6 +113,7 @@ impl ConsensusEngine {
             ephemeral,
             tls,
             transport,
+            Arc::new(MonotonicClock::new()),
             DEFAULT_MAX_LINEARIZABLE_READS,
         )
     }
@@ -125,19 +124,21 @@ impl ConsensusEngine {
         store: Arc<ControllerStore>,
         transport: Arc<dyn PeerRpcTransport>,
     ) -> Result<Arc<Self>> {
-        Self::with_test_transport_and_read_limit(
+        Self::with_test_hooks(
             config,
             store,
             transport,
+            Arc::new(MonotonicClock::new()),
             DEFAULT_MAX_LINEARIZABLE_READS,
         )
     }
 
     #[cfg(test)]
-    pub(in crate::consensus) fn with_test_transport_and_read_limit(
+    pub(in crate::consensus) fn with_test_hooks(
         config: ControllerConfig,
         store: Arc<ControllerStore>,
         transport: Arc<dyn PeerRpcTransport>,
+        lease_clock: Arc<dyn Clock>,
         max_linearizable_reads: usize,
     ) -> Result<Arc<Self>> {
         let leader_grace_ms = config.heartbeat_interval_ms.saturating_mul(2);
@@ -157,6 +158,7 @@ impl ConsensusEngine {
             ephemeral,
             tls,
             transport,
+            lease_clock,
             max_linearizable_reads,
         )
     }
@@ -167,6 +169,7 @@ impl ConsensusEngine {
         ephemeral: Arc<dyn EphemeralControlPlane>,
         tls: Arc<ArcSwap<ControllerTlsMaterial>>,
         transport: Arc<dyn PeerRpcTransport>,
+        lease_clock: Arc<dyn Clock>,
         max_linearizable_reads: usize,
     ) -> Result<Arc<Self>> {
         let peer_pool = {
@@ -179,6 +182,7 @@ impl ConsensusEngine {
         };
         let mut meta = store.raft_meta();
         let now = Instant::now();
+        let lease_now_ms = lease_clock.now_ms();
         let is_single = config.peers.is_empty();
 
         if is_single && meta.current_term == 0 {
@@ -221,11 +225,12 @@ impl ConsensusEngine {
                 leader_id,
                 leader_addr,
                 election_deadline,
-                last_quorum_ack: now,
-                last_leader_contact: now,
+                last_quorum_ack_ms: lease_now_ms,
+                last_leader_contact_ms: lease_now_ms,
                 ca_initialized,
                 barrier_committed_term: is_single.then_some(meta.current_term),
             }),
+            lease_clock,
             propose_lock: Mutex::new(()),
             propose_queue: Mutex::new(ProposeQueue::default()),
             table_id_allocation: FairMutex::new(()),
@@ -345,17 +350,32 @@ impl ConsensusEngine {
         self.state.lock().barrier_committed_term
     }
 
+    pub(super) fn lease_now_ms(&self) -> u64 {
+        self.lease_clock.now_ms()
+    }
+
+    pub(super) fn lease_elapsed_ms(&self, since_ms: u64) -> u64 {
+        self.lease_now_ms().saturating_sub(since_ms)
+    }
+
+    pub(super) fn leader_lease_expired(&self, last_quorum_ack_ms: u64) -> bool {
+        self.lease_elapsed_ms(last_quorum_ack_ms) > self.config.election_timeout_min_ms
+    }
+
     /// Whether this controller is currently part of an active healthy quorum (for `/readyz`).
     pub fn has_active_quorum(&self) -> bool {
         if self.config.peers.is_empty() {
             return true;
         }
         let st = self.state.lock();
-        let lease_window = Duration::from_millis(self.config.election_timeout_max_ms);
+        let lease_window_ms = self.config.election_timeout_max_ms;
         match st.role {
-            ConsensusRole::Leader => st.last_quorum_ack.elapsed() <= lease_window,
+            ConsensusRole::Leader => {
+                self.lease_elapsed_ms(st.last_quorum_ack_ms) <= lease_window_ms
+            }
             ConsensusRole::Follower => {
-                st.leader_id.is_some() && st.last_leader_contact.elapsed() <= lease_window
+                st.leader_id.is_some()
+                    && self.lease_elapsed_ms(st.last_leader_contact_ms) <= lease_window_ms
             }
             ConsensusRole::Candidate => false,
         }

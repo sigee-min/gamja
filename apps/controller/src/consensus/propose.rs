@@ -56,8 +56,7 @@ impl ConsensusEngine {
         if !self.peers.is_empty() {
             let expired = {
                 let st = self.state.lock();
-                st.last_quorum_ack.elapsed()
-                    > Duration::from_millis(self.config.election_timeout_min_ms)
+                self.leader_lease_expired(st.last_quorum_ack_ms)
             };
             if expired {
                 self.step_down_quorum_lost();
@@ -318,7 +317,7 @@ impl ConsensusEngine {
                     self.ephemeral
                         .record_peer_reachable(peer_id, probe, durable_order);
                     if acks >= quorum {
-                        self.state.lock().last_quorum_ack = Instant::now();
+                        self.state.lock().last_quorum_ack_ms = self.lease_now_ms();
                         return Ok(());
                     }
                 }
@@ -338,7 +337,7 @@ impl ConsensusEngine {
         }
 
         if acks >= quorum {
-            self.state.lock().last_quorum_ack = Instant::now();
+            self.state.lock().last_quorum_ack_ms = self.lease_now_ms();
             Ok(())
         } else {
             Err(ProposeError::NoQuorum(format!(

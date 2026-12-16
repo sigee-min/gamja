@@ -1,6 +1,7 @@
 //! Deterministic ReadIndex tests without election timing or network scheduling assumptions.
 use super::{
     ConsensusEngine, ConsensusRole, ProposeError, ReadConsistency,
+    exec::DEFAULT_MAX_LINEARIZABLE_READS,
     peers::PeerRpcTransport,
     tests::{force_leader_for_test, peer_cfg, test_config},
 };
@@ -20,13 +21,13 @@ use contracts::{
     },
 };
 use gateway_kit::ShutdownSignal;
-use model::{Error, Result};
+use model::{Error, Result, time::Clock, token_bucket::MonotonicClock};
 use parking_lot::{Condvar, Mutex};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -159,6 +160,24 @@ impl PeerRpcTransport for NetworkPeer {
     }
 }
 
+struct ManualClock(AtomicU64);
+
+impl ManualClock {
+    fn new(now_ms: u64) -> Self {
+        Self(AtomicU64::new(now_ms))
+    }
+
+    fn advance_ms(&self, delta_ms: u64) {
+        self.0.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 pub(super) struct NetworkFixture {
     // The nodes must shut down before the backing directories are dropped.
     pub(super) nodes: [Arc<ConsensusEngine>; 3],
@@ -168,14 +187,18 @@ pub(super) struct NetworkFixture {
 
 impl NetworkFixture {
     pub(super) fn new() -> Self {
-        Self::build(false)
+        Self::build(false, Arc::new(MonotonicClock::new()))
     }
 
     pub(super) fn with_loopback_hooks() -> Self {
-        Self::build(true)
+        Self::build(true, Arc::new(MonotonicClock::new()))
     }
 
-    fn build(allow_loopback_hooks: bool) -> Self {
+    fn with_clock(lease_clock: Arc<dyn Clock>) -> Self {
+        Self::build(false, lease_clock)
+    }
+
+    fn build(allow_loopback_hooks: bool, lease_clock: Arc<dyn Clock>) -> Self {
         let net = Arc::new(Network::default());
         let dirs = std::array::from_fn(|_| tempfile::tempdir().unwrap());
         let nodes = std::array::from_fn(|i| {
@@ -187,13 +210,15 @@ impl NetworkFixture {
             cfg.allow_loopback_hooks = allow_loopback_hooks;
             let store = Arc::new(ControllerStore::open(dirs[i].path(), GID, rid(id)).unwrap());
             store.set_allow_loopback_hooks(allow_loopback_hooks);
-            let engine = ConsensusEngine::with_test_transport(
+            let engine = ConsensusEngine::with_test_hooks(
                 cfg,
                 store,
                 Arc::new(NetworkPeer {
                     id: rid(id),
                     net: Arc::clone(&net),
                 }),
+                Arc::clone(&lease_clock),
+                DEFAULT_MAX_LINEARIZABLE_READS,
             )
             .unwrap();
             net.nodes.lock().insert(rid(id), Arc::downgrade(&engine));
@@ -338,11 +363,14 @@ fn cannot_confirm_before_term_start_entry_commits() {
     leader.require_read(ReadConsistency::Linearizable).unwrap();
 }
 
-#[test]
-fn partitioned_old_leader_with_fresh_lease_cannot_read_after_new_leader_write() {
-    let fixture = NetworkFixture::new();
+/// Elect node 0, partition it from the majority, elect a follower holding its
+/// committed barrier, and commit `agent-12` on the new leader without forging
+/// any post-partition acknowledgement on the isolated leader.
+fn partition_old_leader_after_new_leader_write(clock: Arc<ManualClock>) -> (NetworkFixture, u64) {
+    let fixture = NetworkFixture::with_clock(clock);
     fixture.elect(0);
     let old = &fixture.nodes[0];
+    let ack_before_partition = old.state.lock().last_quorum_ack_ms;
     fixture.net.isolate(rid(1));
     // No background driver on A: it still believes it is leader, including
     // its former quorum lease. A committed its barrier with either B or C,
@@ -357,7 +385,57 @@ fn partitioned_old_leader_with_fresh_lease_cannot_read_after_new_leader_write() 
     assert!(has_agent(new, 12));
     assert!(!has_agent(old, 12));
     assert_eq!(old.role(), ConsensusRole::Leader);
-    assert!(old.require_read(ReadConsistency::Lease).is_ok());
+    assert_eq!(old.state.lock().last_quorum_ack_ms, ack_before_partition);
+    (fixture, ack_before_partition)
+}
+
+#[test]
+fn partitioned_old_leader_with_fresh_lease_cannot_read_after_new_leader_write() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let (fixture, ack_before_partition) =
+        partition_old_leader_after_new_leader_write(Arc::clone(&clock));
+    let old = &fixture.nodes[0];
+    let boundary_ms = old.config().election_timeout_min_ms;
+
+    // Advance controlled time up to the configured lease boundary without
+    // crossing it and without forging any post-partition acknowledgement.
+    clock.advance_ms(boundary_ms);
+    assert_eq!(old.state.lock().last_quorum_ack_ms, ack_before_partition);
+    assert_eq!(old.lease_elapsed_ms(ack_before_partition), boundary_ms);
+
+    let (term, leader_id, _) = old
+        .require_read(ReadConsistency::Lease)
+        .expect("fresh local lease within election_timeout_min_ms must allow Lease read");
+    assert_eq!((term, leader_id), (AuthorityTerm(1), rid(1)));
+    assert_eq!(old.role(), ConsensusRole::Leader);
+    assert!(matches!(
+        old.require_read(ReadConsistency::Linearizable),
+        Err(ProposeError::NoQuorum(_) | ProposeError::NotLeader(_))
+    ));
+}
+
+#[test]
+fn partitioned_old_leader_with_expired_lease_denies_lease_read_after_boundary() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let (fixture, ack_before_partition) =
+        partition_old_leader_after_new_leader_write(Arc::clone(&clock));
+    let old = &fixture.nodes[0];
+    let boundary_ms = old.config().election_timeout_min_ms;
+
+    // Cross the configured lease boundary by 1 ms: the real Lease gate must
+    // reject stale reads and step the isolated leader down.
+    clock.advance_ms(boundary_ms + 1);
+    assert_eq!(old.state.lock().last_quorum_ack_ms, ack_before_partition);
+    assert_eq!(old.lease_elapsed_ms(ack_before_partition), boundary_ms + 1);
+
+    let lease_err = old
+        .require_read(ReadConsistency::Lease)
+        .expect_err("expired local lease past election_timeout_min_ms must deny Lease read");
+    assert!(
+        matches!(lease_err, ProposeError::NoQuorum(ref msg) if msg.contains("lost quorum lease")),
+        "expected expired-lease NoQuorum refusal, got {lease_err:?}"
+    );
+    assert_eq!(old.role(), ConsensusRole::Follower);
     assert!(matches!(
         old.require_read(ReadConsistency::Linearizable),
         Err(ProposeError::NoQuorum(_) | ProposeError::NotLeader(_))
@@ -485,10 +563,11 @@ fn linearizable_read_admission_bound_rejects_excess_and_recovers() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(ControllerStore::open(dir.path(), GID, rid(1)).unwrap());
     let transport = Arc::new(RoundCounter::default());
-    let leader = ConsensusEngine::with_test_transport_and_read_limit(
+    let leader = ConsensusEngine::with_test_hooks(
         test_config(dir.path(), GID, rid(1), vec![peer_cfg(2), peer_cfg(3)]),
         store,
         transport.clone(),
+        Arc::new(MonotonicClock::new()),
         2,
     )
     .unwrap();
@@ -617,7 +696,7 @@ fn real_transport_server_consensus_progress_not_starved_by_concurrent_linearizab
     let follower_store = Arc::new(ControllerStore::open(&cfg.state_dir, GID, rid(2)).unwrap());
     // Follower's ReadIndex RPC returns order 1, so linearizable reads block waiting for
     // inbound replicate + heartbeat commit to advance local `applied_order` to 1.
-    let follower = ConsensusEngine::with_test_transport_and_read_limit(
+    let follower = ConsensusEngine::with_test_hooks(
         cfg.clone(),
         follower_store,
         Arc::new(FixedReadIndexTransport {
@@ -626,6 +705,7 @@ fn real_transport_server_consensus_progress_not_starved_by_concurrent_linearizab
                 read_index: 1,
             },
         }),
+        Arc::new(MonotonicClock::new()),
         4,
     )
     .unwrap();
