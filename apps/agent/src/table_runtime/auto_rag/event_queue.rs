@@ -80,7 +80,8 @@ impl AutoRagRuntime {
         let count = self.queue.lock().len().min(limit.max(1));
         // Recovery gates the head event. A blocked pass leaves it queued just like
         // a failed policy read, while idle recovery has no event to charge.
-        self.zero_egress_worker()
+        let recovered = self
+            .zero_egress_worker()
             .recover_publications(limit.clamp(1, 16))
             .inspect_err(|_| {
                 if count > 0 {
@@ -103,7 +104,7 @@ impl AutoRagRuntime {
             processed += 1;
         }
         let job_work = self.step_bucket_jobs_locked(DEFAULT_BACKFILL_PAGE_LIMIT)?;
-        Ok(processed.saturating_add(job_work))
+        Ok(processed.saturating_add(job_work).saturating_add(recovered))
     }
 
     /// Drain all currently queued Auto-RAG events (useful for deterministic test verification).

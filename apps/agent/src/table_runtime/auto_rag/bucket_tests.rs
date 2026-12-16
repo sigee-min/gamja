@@ -3133,3 +3133,134 @@ fn reindex_repairs_acknowledged_changes_across_restart_before_binding() -> Resul
     Ok(())
 }
 mod enrolled;
+
+#[test]
+fn interrupted_page_recovers_before_ready() -> Result<()> {
+    // Two recovery passes before the parent reaches Ready leave 49 - 2 * 16 = 17
+    // published targets without manifests or stats. Also exercise the scan boundary,
+    // a cold start and interruption on the last object of the short final page.
+    for (checkpoint, staged) in [(64, 49), (64, 16), (0, 0), (128, 12)] {
+        interrupted_page(checkpoint, staged)?;
+    }
+    Ok(())
+}
+
+fn interrupted_page(checkpoint: usize, staged: usize) -> Result<()> {
+    use contracts::auto_rag::{AUTO_RAG_PUBLICATION_PREFIX, AutoRagEventKind, AutoRagObjectEvent};
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("interrupted.img");
+    let reader = Arc::new(InMemBucketReader::new());
+    let key = |i| format!("doc-{i:03}.txt");
+    let body = |i| format!("document number {i}").into_bytes();
+    for i in 0..140 {
+        reader.put("docs", &key(i), &key(i), body(i));
+    }
+    let event = |i| AutoRagObjectEvent {
+        event_id: key(i),
+        kind: AutoRagEventKind::Put,
+        bucket: "docs".into(),
+        object_key: key(i),
+        etag: Some(key(i)),
+        content_type: Some("text/plain".into()),
+        timestamp_ms: model::time::now_ms(),
+        payload: Some(body(i)),
+        source_chunks: None,
+    };
+    let table;
+    {
+        let fx = SingleNodeFixture::create(&img, 16 << 30)?;
+        let rt =
+            AutoRagRuntime::new(fx.tr.engine().clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
+        rt.attach_object_reader(reader.clone());
+        let mut req = put_req("docs", true);
+        req.provider_id = Some("local-4d".into());
+        req.sparse_bm25 = Some(false);
+        rt.put_bucket_auto_index(&req)?;
+        for _ in 0..checkpoint / 64 {
+            rt.step_bucket_jobs(64)?;
+        }
+        let policy = rt.get_policy("bucket.docs")?.unwrap();
+        let worker = rt.worker_for_policy(&policy, *rt.policy_gate.read())?;
+        table = worker.get_bucket_job("docs")?.unwrap().active_table_id;
+        let events = (checkpoint..checkpoint + staged)
+            .map(|i| (event(i), None))
+            .collect();
+        // Lose all process-local handles between target publication and metadata commit.
+        let batch = worker.stage_backfill_chunk_for_generation(&policy, events, table, 0, true)?;
+        assert_eq!(batch.failed, 0);
+    }
+    let fx = SingleNodeFixture::open(&img)?;
+    let engine = fx.tr.engine().clone();
+    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
+    rt.attach_object_reader(reader);
+    let worker = rt.zero_egress_worker();
+    let check = |committed: usize, pending: usize| -> Result<()> {
+        let stats = worker.stats("bucket.docs")?;
+        let job = worker.get_bucket_job("docs")?.unwrap();
+        assert_eq!(stats.indexed_chunks, committed as u64);
+        assert_eq!(stats.indexed_objects, committed as u64);
+        assert_eq!(stats.skipped_unchanged_chunks, 0);
+        assert_eq!(job.backfill_indexed, committed as u64);
+        assert_eq!(
+            job.backfill_cursor_after_key,
+            committed.checked_sub(1).map(key)
+        );
+        assert_eq!(
+            (job.backfill_failed, stats.failed_events, stats.dlq_count),
+            (0, 0, 0)
+        );
+        assert!(
+            rt.list_dlq(Some("bucket.docs"), 1, None)?
+                .entries
+                .is_empty()
+        );
+        let prefix = [AUTO_RAG_PUBLICATION_PREFIX, b"pending/"].concat();
+        assert_eq!(count_store_prefix(&fx.owner.raw_store(), &prefix)?, pending);
+        for i in 0..140 {
+            assert_eq!(
+                query_doc_chunks(&engine, table, "docs", &key(i))?,
+                usize::from(i < committed + pending),
+                "doc {i}"
+            );
+        }
+        Ok(())
+    };
+    check(checkpoint, staged)?;
+    assert_eq!(
+        rt.get_bucket_auto_index("docs")?.state,
+        BucketAutoIndexPhase::Backfilling
+    );
+    // Inspect the first Ready observation, before another idle pass can mask it.
+    let pages = (140 - checkpoint).div_ceil(64);
+    let recovery_only = staged.saturating_sub(1) / 16;
+    for _ in 0..recovery_only + pages {
+        assert!(rt.step_once(16)? > 0);
+        if rt.get_bucket_auto_index("docs")?.state == BucketAutoIndexPhase::Ready {
+            break;
+        }
+    }
+    let done = rt.get_bucket_auto_index("docs")?;
+    assert_eq!(done.state, BucketAutoIndexPhase::Ready);
+    check(140, 0)?;
+    assert_eq!((done.indexed, done.failed, done.pending), (140, 0, 0));
+    assert_eq!(worker.recover_publications(16)?, 0);
+    check(140, 0)?;
+
+    // A duplicate delivery is skipped work, never another indexed chunk.
+    let policy = rt.get_policy("bucket.docs")?.unwrap();
+    let replay = rt
+        .worker_for_policy(&policy, *rt.policy_gate.read())?
+        .process_event_for_generation(&policy, &event(139), Some(table), 0, true)?;
+    assert!(replay.succeeded);
+    assert_eq!(
+        (replay.indexed_chunks, replay.skipped_unchanged_chunks),
+        (0, 1)
+    );
+    let stats = worker.stats("bucket.docs")?;
+    assert_eq!(
+        (stats.indexed_chunks, stats.skipped_unchanged_chunks),
+        (140, 1)
+    );
+    assert_eq!(query_doc_chunks(&engine, table, "docs", &key(139))?, 1);
+    Ok(())
+}
