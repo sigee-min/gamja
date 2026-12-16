@@ -108,7 +108,7 @@ fn test_cfg(max_sessions: u64, max_credentials: u64, max_flows: u64) -> Config {
 struct ShardReplicaGroup {
     primary: MemTable,
     follower: Mutex<Option<MemTable>>,
-    /// Per-shard commit & replication serializer (never held across shards during Phase 1).
+    /// Acquire participating shard gates in ascending order for cross-shard operations.
     commit_gate: Mutex<()>,
 }
 
@@ -460,6 +460,13 @@ impl TablePort for ShardedMemTable {
                 self.record_legacy_if_touched(&key.pk, key.sk.as_ref());
                 per_shard[Self::shard_for_scalar(&key.pk)].push(key.clone());
             }
+            // Keep the entire counter snapshot on one side of a cross-shard commit.
+            let _gates: Vec<_> = per_shard
+                .iter()
+                .zip(&self.shards)
+                .filter(|(keys, _)| !keys.is_empty())
+                .map(|(_, shard)| shard.commit_gate.lock())
+                .collect();
             let mut merged_items = Vec::new();
             let mut merged_unprocessed = Vec::new();
             for (shard_idx, keys) in per_shard.into_iter().enumerate() {
@@ -570,6 +577,13 @@ impl TablePort for ShardedMemTable {
         }
         routed.sort_by(|a, b| a.0.cmp(&b.0));
 
+        // Hold each participating gate once through prepare, commit and replication.
+        // Otherwise a competing startup can repeatedly read rows still locked by 2PC.
+        let _gates: Vec<_> = routed
+            .chunk_by(|a, b| a.0.0 == b.0.0)
+            .map(|group| self.shards[group[0].0.0].commit_gate.lock())
+            .collect();
+
         // Phase 1: Prepare on each owning shard's primary MemTable (real 2PC key locking).
         let mut tx_bytes = [0u8; 16];
         tx_bytes[..8].copy_from_slice(
@@ -626,7 +640,6 @@ impl TablePort for ShardedMemTable {
                 continue;
             }
             let shard = &self.shards[shard_idx];
-            let _gate = shard.commit_gate.lock();
             let mut follower_actions = Vec::with_capacity(entries.len());
             for (table_id, partition_id, action) in entries {
                 shard
