@@ -290,31 +290,41 @@ pki_dir={pki:?}"
     let log = Arc::new(Log::default());
     use auth::authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput};
     let actor = ActorAuthority::root();
-    authority.authz_store().upsert_namespace(
-        &actor,
-        UpsertNamespaceInput {
-            namespace: "root".into(),
-            display_name: None,
-            description: None,
-            boundary_policy_json: None,
-        },
-    )?;
-    let edge_addr = edge.addr;
-    let client = async |name: &str,
-                        actions: &str|
-           -> TestResult<(Arc<PublicClient>, Arc<Caller>)> {
-        let key=authority.create_static_key(&admin.cookie,&admin.csrf_token,auth::static_key::CreateStaticKeyRequest{
-            name:name.into(),description:"driver tests".into(),namespace:None,role_arn:None,
-            policy_json:Some(serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":contracts::iam_actions::sts::ASSUME_ROLE,"Resource":"*"}]}).to_string()),
-            expires_at:None,
-        }).await?;
-        let role = contracts::authz::Arn::iam_role("root", name).to_gamja_arn();
+    let promoted = matches!(restart, Some((_, true)));
+    let seed_role = |name: &str, actions: &str| -> TestResult {
         authority.authz_store().upsert_role(&actor,UpsertRoleInput{
             namespace:"root".into(),name:name.into(),description:None,
             trust_policy_json:serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":contracts::iam_actions::sts::ASSUME_ROLE}]}).to_string(),
             inline_policy_json:Some(serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":actions,"Resource":"*"}]}).to_string()),
             attached_policies:vec![],permission_boundary:None,max_session_secs:3600,allow_console_admin:false,enabled:true,
         })?;
+        Ok(())
+    };
+    if promoted {
+        assert!(authority.authz_store().get_namespace("root")?.is_some());
+    } else {
+        authority.authz_store().upsert_namespace(
+            &actor,
+            UpsertNamespaceInput {
+                namespace: "root".into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        )?;
+        seed_role("driver", "*")?;
+        if restart.is_some() {
+            seed_role("successor", "*")?;
+        }
+    }
+    let edge_addr = edge.addr;
+    let client = async |name: &str| -> TestResult<(Arc<PublicClient>, Arc<Caller>)> {
+        let key=authority.create_static_key(&admin.cookie,&admin.csrf_token,auth::static_key::CreateStaticKeyRequest{
+            name:name.into(),description:"driver tests".into(),namespace:None,role_arn:None,
+            policy_json:Some(serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":contracts::iam_actions::sts::ASSUME_ROLE,"Resource":"*"}]}).to_string()),
+            expires_at:None,
+        }).await?;
+        let role = contracts::authz::Arn::iam_role("root", name).to_gamja_arn();
         let session = authority.signing_session(&key.access_key).await?.unwrap();
         let sts = authority
             .assume_role_with_session(
@@ -347,15 +357,7 @@ pki_dir={pki:?}"
             caller,
         ))
     };
-    let (api, caller) = client(
-        if matches!(restart, Some((_, true))) {
-            "successor"
-        } else {
-            "driver"
-        },
-        "*",
-    )
-    .await?;
+    let (api, caller) = client(if promoted { "successor" } else { "driver" }).await?;
     let drivers = DriverSet::standard(api.clone());
     let (cert, key) = material(PeerRole::IdVault, "vault-1")?;
     let pool = AgentPool::direct(
@@ -852,11 +854,8 @@ name="shop-race"
         .await?;
     }
 
-    let reader = DriverSet::standard(
-        client("reader", contracts::iam_actions::s3::LIST_BUCKET)
-            .await?
-            .0,
-    );
+    seed_role("reader", contracts::iam_actions::s3::LIST_BUCKET)?;
+    let reader = DriverSet::standard(client("reader").await?.0);
     let denied = graph(
         r#"apiVersion="stack.gamja.io/v1alpha1"
 name="shop"
