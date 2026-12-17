@@ -13,8 +13,8 @@ use contracts::{
     security_shield::QuarantinedPrincipal,
 };
 use gateway_kit::{
-    bootstrap_gateway_sync, capture_error, security::SecuritySyncTracker, shutdown_all,
-    start_gateway_metrics,
+    GatewayConfigSpec, bootstrap_gateway_sync, capture_error, security::SecuritySyncTracker,
+    shutdown_all, start_gateway_metrics,
 };
 use model::{DatasetId, Error, Result};
 use nfs::remote::RemoteMountRouter;

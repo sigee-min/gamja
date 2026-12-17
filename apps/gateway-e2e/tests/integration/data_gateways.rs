@@ -224,12 +224,7 @@ pki_dir={pki_agent:?}"
     let mut table = TableGatewayConfig::default();
     let mut sqs = SqsGatewayConfig::default();
     for (base, auth, role, name) in [
-        (
-            &mut s3.base,
-            &mut s3.access.auth,
-            PeerRole::GatewayS3,
-            "gw-s3-1",
-        ),
+        (&mut s3.base, &mut s3.auth, PeerRole::GatewayS3, "gw-s3-1"),
         (
             &mut table.base,
             &mut table.auth,

@@ -36,6 +36,7 @@ transport = { path = "../transport" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal"] }
+toml.workspace = true
 url = { workspace = true }
 parking_lot.workspace = true
 

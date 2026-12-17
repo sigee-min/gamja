@@ -313,7 +313,7 @@ impl StackHarness {
             ),
             (
                 &mut s3_cfg.base,
-                &mut s3_cfg.access.auth,
+                &mut s3_cfg.auth,
                 PeerRole::GatewayS3,
                 "gw-s3-1",
             ),

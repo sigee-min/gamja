@@ -420,7 +420,7 @@ async fn gateway_enforces_exact_member_branch_identity_for_s3_and_table() -> Tes
     for (base, auth_set, role, name) in [
         (
             &mut s3_cfg.base,
-            &mut s3_cfg.access.auth,
+            &mut s3_cfg.auth,
             PeerRole::GatewayS3,
             "gw-s3-1",
         ),

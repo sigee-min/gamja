@@ -3,43 +3,20 @@
 use crate::{config::S3GatewayConfig, shield_auth::GatewayCredentialProvider};
 use contracts::{ObjectService, security_shield::QuarantinedPrincipal, table::PlatformTableClient};
 use gateway_kit::{
-    GatewayDrainSpec, bootstrap_gateway_mtls_async, bounded_memory_reserve, capture_error,
-    drain_async_gateway, remaining_drain,
-    security::{GatewayAuthorizer, open_readonly_gateway_authority_with_tables},
+    AsyncGateway, BootstrappedGateway, GatewayLifecycle, LifecycleOptions, bounded_memory_reserve,
+    remaining_drain, security::GatewayAuthorizer,
 };
 use model::Result;
-use std::{
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
-use tokio::{
-    net::TcpListener,
-    sync::{oneshot, watch},
-    task::JoinHandle,
-};
-use transport::{BootstrapHandle, MetricsServerHandle};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::net::TcpListener;
 
 /// Running stateless `gamja-gw-s3` server handle.
 pub struct S3GatewayNode {
     s3_addr: SocketAddr,
-    plane: Arc<gateway_kit::PlaneIsolation>,
-    metrics_addr: Option<SocketAddr>,
-    drain_timeout: Duration,
-    ready: Arc<AtomicBool>,
-    stop: watch::Sender<bool>,
-    exited: Option<oneshot::Receiver<()>>,
-    task: Option<JoinHandle<Result<()>>>,
-    sync_task: Option<JoinHandle<()>>,
     gateway: Option<s3::Gateway>,
-    authority: Arc<auth::Authority>,
     #[cfg(test)]
     quarantine: Arc<contracts::QuarantineSet>,
-    metrics: Option<MetricsServerHandle>,
-    bootstrap: Option<BootstrapHandle>,
+    pub(crate) lifecycle: GatewayLifecycle,
 }
 
 struct AgentBranchResolver {
@@ -156,7 +133,6 @@ fn build_object_pipeline(pool: &transport::AgentPool) -> Result<S3ObjectPipeline
     })
 }
 
-const COMPONENT: &str = "gamja-gw-s3";
 const MAX_GATEWAY_BUFFER_RESERVE_BYTES: usize = 64 * 1024 * 1024;
 
 async fn build_s3_config(
@@ -203,32 +179,6 @@ async fn build_s3_config(
     Ok(s3_cfg)
 }
 
-fn spawn_s3_listener_task(
-    gateway: s3::Gateway,
-    listener: TcpListener,
-    tls: Option<gateway_kit::http::ClusterTlsSlot>,
-    mut stopping: watch::Receiver<bool>,
-    exited_tx: oneshot::Sender<()>,
-) -> JoinHandle<Result<()>> {
-    let middleware: Arc<dyn s3::HttpMiddleware> = Arc::new(crate::branch::BranchMiddleware);
-    tokio::spawn(async move {
-        let res = gateway
-            .serve_with_middleware(
-                listener,
-                tls,
-                async move {
-                    if !*stopping.borrow() {
-                        let _ = stopping.changed().await;
-                    }
-                },
-                Some(middleware),
-            )
-            .await;
-        let _ = exited_tx.send(());
-        res
-    })
-}
-
 impl S3GatewayNode {
     /// Bootstrap via `GAMJA_CONTROLLER` or `GAMJA_AGENT`, wire remote `ObjectClient`/`PlatformTableClient`/
     /// `CatalogClient` + `auth::Authority`, and start `:9000` S3 HTTP + optional `:9090` probes.
@@ -242,61 +192,51 @@ impl S3GatewayNode {
     ) -> Result<Self> {
         config.validate()?;
 
-        let boot_cfg = config.build_bootstrap_config()?;
-        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
         // One cluster slot drives the `:9000` HTTP/2 + mTLS listener and the mTLS clients to
         // `gamja-id` (KMS) and `gw-function` (S3 triggers).
-        let (bootstrap_handle, cluster_tls) =
-            bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
+        let mut auth_cfg = config.auth.to_auth_config()?;
+        config.authz.apply_to_auth_config(&mut auth_cfg);
+        let boot =
+            BootstrappedGateway::start(&config.base, Self::SERVICE_NAME, auth_cfg, clock).await?;
 
-        let pool = bootstrap_handle.agent_pool().clone();
-        let pipeline = build_object_pipeline(&pool)?;
-        let mut auth_cfg = config.access.auth.to_auth_config()?;
-        auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
-        auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (probes, start_authority) = open_readonly_gateway_authority_with_tables(
-            &pool,
-            config.base.metrics_bind,
-            config.authz.security_max_staleness_secs,
-            auth_cfg,
-            clock,
-        )?;
-        let (authority, authorizer, sync_tracker) = start_authority.await?;
+        let pipeline = build_object_pipeline(&boot.pool)?;
         let mut s3_cfg = build_s3_config(
             &config,
             &pipeline,
-            authority.clone(),
-            authorizer,
-            Arc::clone(&sync_tracker),
-            cluster_tls.clone(),
+            boot.authority.clone(),
+            boot.authorizer,
+            Arc::clone(&boot.sync_tracker),
+            boot.tls.clone(),
         )
         .await?;
         s3_cfg.security.stack = Some(Arc::new(crate::stack::StackS3 {
             catalog: pipeline.catalog.clone(),
-            pool: pool.clone(),
-            authority: authority.clone(),
+            pool: boot.pool.clone(),
+            authority: boot.authority.clone(),
             verifier: gateway_kit::sigv4::GatewaySigV4Authorizer::new(
                 &config.region,
                 &["s3"],
                 900,
-                Some(authority.clone()),
+                Some(boot.authority.clone()),
             )
-            .with_sync_tracker(sync_tracker.clone()),
+            .with_sync_tracker(boot.sync_tracker.clone()),
             quarantine: pipeline.quarantine.clone(),
         }));
-        let (notif_store, notif_sink) = crate::notification::build_notification_adapters(&pool)?;
+        let (notif_store, notif_sink) =
+            crate::notification::build_notification_adapters(&boot.pool)?;
         s3_cfg.security.notification_store = Some(notif_store);
         s3_cfg.security.notification_sink = Some(notif_sink);
         s3_cfg.security.auto_index = Some(Arc::new(AutoRagBucketAutoIndexAdapter {
-            client: pool.autorag_client()?,
+            client: boot.pool.autorag_client()?,
         }));
-        s3_cfg.security.branch_resolver =
-            Some(Arc::new(AgentBranchResolver { pool: pool.clone() }));
+        s3_cfg.security.branch_resolver = Some(Arc::new(AgentBranchResolver {
+            pool: boot.pool.clone(),
+        }));
         if let Some(ref endpoint) = config.function_endpoint {
             let dispatcher = crate::function_trigger::HttpFunctionEventDispatcher::new(
                 endpoint,
-                authority.clone(),
-                cluster_tls.clone(),
+                boot.authority.clone(),
+                boot.tls.clone(),
             )?;
             s3_cfg.security.function_dispatcher = Some(Arc::new(dispatcher));
         }
@@ -311,43 +251,43 @@ impl S3GatewayNode {
         let listener = TcpListener::bind(config.base.bind).await?;
         let s3_addr = listener.local_addr()?;
 
-        let (stop, stopping) = watch::channel(false);
-        let (exited_tx, exited) = oneshot::channel();
         let quarantine_state = Arc::clone(&pipeline.quarantine);
-        let sync_task = gateway_kit::security::spawn_authority_security_sync(
-            COMPONENT,
-            stop.subscribe(),
-            sync_tracker,
-            pool.clone(),
-            Arc::clone(&authority),
-            move |authority, records| {
-                apply_quarantine_targets(&quarantine_state, Some(authority), records)
+        let gw_clone = gateway.clone();
+        let middleware: Arc<dyn s3::HttpMiddleware> = Arc::new(crate::branch::BranchMiddleware);
+        let lifecycle = boot.probes.start_with(
+            (Self::SERVICE_NAME, "S3 listener"),
+            Duration::from_secs(config.base.drain_timeout_seconds),
+            boot.bootstrap,
+            plane,
+            (boot.authority, boot.sync_tracker),
+            LifecycleOptions {
+                apply_quarantine: Some(Box::new(move |authority, records| {
+                    apply_quarantine_targets(&quarantine_state, Some(authority), records)
+                })),
+                ..Default::default()
+            },
+            |mut stopping| async move {
+                gw_clone
+                    .serve_with_middleware(
+                        listener,
+                        boot.tls,
+                        async move {
+                            if !*stopping.borrow() {
+                                let _ = stopping.changed().await;
+                            }
+                        },
+                        Some(middleware),
+                    )
+                    .await
             },
         );
-        let task =
-            spawn_s3_listener_task(gateway.clone(), listener, cluster_tls, stopping, exited_tx);
-
-        let metrics_plane = plane.clone();
-        let (ready, metrics, metrics_addr) =
-            probes.into_handles(Some(Arc::new(move || metrics_plane.render_openmetrics())));
-        ready.store(true, Ordering::Release);
 
         Ok(Self {
             s3_addr,
-            plane,
-            metrics_addr,
-            drain_timeout: Duration::from_secs(config.base.drain_timeout_seconds),
-            ready,
-            stop,
-            exited: Some(exited),
-            task: Some(task),
-            sync_task: Some(sync_task),
             gateway: Some(gateway),
-            authority,
             #[cfg(test)]
             quarantine: pipeline.quarantine,
-            metrics,
-            bootstrap: Some(bootstrap_handle),
+            lifecycle,
         })
     }
 
@@ -356,16 +296,16 @@ impl S3GatewayNode {
     }
 
     pub fn plane(&self) -> &Arc<gateway_kit::PlaneIsolation> {
-        &self.plane
+        self.lifecycle.plane()
     }
 
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
-        self.metrics_addr
+        self.lifecycle.metrics_addr
     }
 
     #[cfg(test)]
     pub(crate) fn authority(&self) -> &Arc<auth::Authority> {
-        &self.authority
+        self.lifecycle.authority()
     }
 
     #[cfg(test)]
@@ -374,64 +314,43 @@ impl S3GatewayNode {
         principal_id: &str,
     ) -> Option<QuarantinedPrincipal> {
         let local = self.quarantine.unquarantine(principal_id);
-        let auth = self.authority.unquarantine_principal(principal_id);
+        let auth = self
+            .lifecycle
+            .authority()
+            .unquarantine_principal(principal_id);
         local.or(auth)
     }
 
     #[cfg(test)]
     pub(crate) fn is_quarantined(&self, principal_id: &str) -> bool {
-        self.quarantine.is_quarantined(principal_id) || self.authority.is_quarantined(principal_id)
+        self.quarantine.is_quarantined(principal_id)
+            || self.lifecycle.authority().is_quarantined(principal_id)
     }
 
     #[cfg(test)]
     pub(crate) fn sync_quarantine_now(&self) -> Result<()> {
-        let Some(boot) = &self.bootstrap else {
-            return Ok(());
-        };
-        gateway_kit::security::sync_security_state(
-            boot.agent_pool(),
-            |records| {
-                apply_quarantine_targets(&self.quarantine, Some(self.authority.as_ref()), records)
-            },
-            || Ok(()),
-            || Ok(()),
-        )
-    }
-
-    pub(crate) fn exit_future(
-        &mut self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
-        gateway_kit::listener_exit_future(self.exited.take(), "S3 listener stopped unexpectedly")
+        self.lifecycle.sync_quarantine_now_with(|records| {
+            apply_quarantine_targets(
+                &self.quarantine,
+                Some(self.lifecycle.authority().as_ref()),
+                records,
+            )
+        })
     }
 
     /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener, quiesce S3 & Authority, stop probes.
     pub async fn shutdown(mut self) -> Result<()> {
         let gw = self.gateway.take();
-        let auth = self.authority;
-        let plane = self.plane;
-        drain_async_gateway(
-            GatewayDrainSpec {
-                drain_timeout: self.drain_timeout,
-                ready: self.ready,
-                metrics: self.metrics.take(),
-                stop: self.stop,
-                sync_task: self.sync_task.take(),
-                listener_task: self.task.take(),
-                listener_label: "S3 listener",
-                bootstrap: self.bootstrap.take(),
-            },
-            |deadline| async move {
-                let _ = tokio::time::timeout(remaining_drain(deadline), plane.drain()).await;
-                let mut err = None;
+        self.lifecycle
+            .shutdown_with_quiesce(|deadline| async move {
                 if let Some(gw) = gw {
-                    capture_error(&mut err, gw.quiesce(remaining_drain(deadline)).await);
+                    let res = gw.quiesce(remaining_drain(deadline)).await;
                     drop(gw);
+                    return res;
                 }
-                capture_error(&mut err, auth.quiesce(remaining_drain(deadline)).await);
-                err.map_or(Ok(()), Err)
-            },
-        )
-        .await
+                Ok(())
+            })
+            .await
     }
 }
 

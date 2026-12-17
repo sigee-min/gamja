@@ -9,6 +9,18 @@ pub use node::{IdVaultNode, NodePhase};
 
 use gateway_kit::GatewayRuntime;
 
+impl gateway_kit::GatewayConfig for IdVaultAppConfig {
+    fn read(path: &std::path::Path) -> model::Result<Self> {
+        Self::read(path)
+    }
+    fn from_env() -> model::Result<Self> {
+        Self::from_env()
+    }
+    fn validate(&self) -> model::Result<()> {
+        self.validate()
+    }
+}
+
 gateway_kit::gateway_entrypoint!(
     IdVaultAppConfig,
     IdVaultNode,

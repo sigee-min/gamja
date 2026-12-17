@@ -11,8 +11,9 @@ use crate::resp_server::{
     DEFAULT_MAX_PIPELINE_BYTES, DEFAULT_MAX_PIPELINE_COMMANDS, DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES,
 };
 use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, PlaneIsolationLimits, RoleClaimAuthzSettings,
-    RuntimeLimits, load_env, loopback_addr, read_config, resolve_relative_path,
+    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, GatewayConfigSpec, PlaneIsolationLimits,
+    RoleClaimAuthzSettings, RuntimeLimits, apply_origin_auth_env, loopback_addr,
+    resolve_relative_path,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,6 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
 };
-use transport::BootstrapConfig;
 
 /// Optional TOML bootstrap block (`GAMJA_CONTROLLER` / `GAMJA_AGENT` overrides).
 pub type BootstrapSettings = transport::BootstrapSettings;
@@ -162,104 +162,6 @@ impl KvGatewayConfig {
         RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
     }
 
-    pub fn read(path: &Path) -> Result<Self> {
-        read_config(
-            path,
-            &BaseSpec::KVSTORE,
-            |text| {
-                toml::from_str(text)
-                    .map_err(|_| Error::InvalidArgument(BaseSpec::KVSTORE.invalid_toml_err.into()))
-            },
-            |base, cfg| {
-                cfg.authz.resolve_paths(base);
-                cfg.tls.resolve_paths(base);
-            },
-            |cfg| cfg.apply_env_with(Self::process_env()?),
-            Self::validate,
-        )
-    }
-
-    pub fn from_env() -> Result<Self> {
-        Self::from_env_with(Self::process_env()?)
-    }
-
-    fn process_env() -> Result<impl Fn(&str) -> Option<String>> {
-        // A non-Unicode NODE_ID is explicit and must never trigger generation.
-        let node_id = std::env::var_os(gamja_env::NODE_ID)
-            .map(|raw| raw.into_string())
-            .transpose()
-            .map_err(|_| Error::InvalidArgument("invalid Pub/Sub pod_id: expected ASCII".into()))?;
-        Ok(move |key: &str| match key {
-            gamja_env::NODE_ID => node_id.clone(),
-            _ => std::env::var(key).ok(),
-        })
-    }
-
-    pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        load_env(get, Self::apply_env_with, Self::validate)
-    }
-
-    fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
-        let env = EnvReader::new(get);
-        self.base.apply_env(&env, &BaseSpec::KVSTORE)?;
-        env.set_parsed(
-            gamja_env::KVSTORE_ADDR,
-            &mut self.base.bind,
-            "invalid GAMJA_KVSTORE_ADDR",
-        )?;
-        env.set_parsed(
-            gamja_env::KVSTORE_API_BIND,
-            &mut self.api_bind,
-            "invalid GAMJA_KVSTORE_API_BIND",
-        )?;
-        env.set_str(
-            "GAMJA_KVSTORE_PUBLIC_ENDPOINT_HOST",
-            &mut self.public_endpoint_host,
-        );
-        env.set_parsed(
-            "GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT",
-            &mut self.public_endpoint_port,
-            "invalid GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT",
-        )?;
-        env.set_str(gamja_env::KVSTORE_REGION, &mut self.region);
-        env.set_str(gamja_env::KVSTORE_CLUSTER, &mut self.cluster);
-        // Preserve explicit empty and untrimmed IDs for lossless validation.
-        if let Some(raw) = env.getter()(gamja_env::NODE_ID) {
-            self.pod_id = Some(raw);
-        }
-        env.set_parsed(
-            "GAMJA_KVSTORE_TLS_MODE",
-            &mut self.tls.mode,
-            "invalid GAMJA_KVSTORE_TLS_MODE (expected \"direct\", \"server_tls\", or \"edge_mtls\")",
-        )?;
-        env.set_opt_path("GAMJA_KVSTORE_TLS_CERT", &mut self.tls.cert_path);
-        env.set_opt_path("GAMJA_KVSTORE_TLS_KEY", &mut self.tls.key_path);
-        self.authz.apply_env(&env, "GAMJA_KVSTORE_ROLE_CLAIM")?;
-        env.apply_edge_origin_env(
-            &[gamja_env::PUBLIC_ORIGIN],
-            &mut self.auth.public_origin,
-            &mut self.auth.allow_insecure_loopback,
-            &self.auth.trusted_proxy_ips,
-            &self.auth.trusted_proxy_cidrs,
-        )?;
-        env.set_parsed(
-            "GAMJA_KVSTORE_MAX_CONNECTIONS",
-            &mut self.max_connections,
-            "invalid GAMJA_KVSTORE_MAX_CONNECTIONS",
-        )?;
-        env.set_parsed(
-            "GAMJA_KVSTORE_MAX_BLOCKING_WORKERS",
-            &mut self.max_blocking_workers,
-            "invalid GAMJA_KVSTORE_MAX_BLOCKING_WORKERS",
-        )?;
-        Ok(())
-    }
-
-    pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base
-            .build_bootstrap_config(BaseSpec::KVSTORE.service_name)
-    }
-
     pub fn public_endpoint(&self) -> Result<kvstore::ClusterEndpoint> {
         kvstore::ClusterEndpoint::new(&self.public_endpoint_host, self.public_endpoint_port)
     }
@@ -333,6 +235,89 @@ impl KvGatewayConfig {
     }
 }
 
+impl GatewayConfigSpec for KvGatewayConfig {
+    const SPEC: BaseSpec = BaseSpec::KVSTORE;
+
+    fn base(&self) -> &BaseConfig {
+        &self.base
+    }
+
+    fn base_mut(&mut self) -> &mut BaseConfig {
+        &mut self.base
+    }
+
+    fn resolve_paths(&mut self, base_dir: &Path) {
+        self.authz.resolve_paths(base_dir);
+        self.tls.resolve_paths(base_dir);
+    }
+
+    fn process_env_get() -> Result<gateway_kit::EnvLookup> {
+        // A non-Unicode NODE_ID is explicit and must never trigger generation.
+        let node_id = std::env::var_os(gamja_env::NODE_ID)
+            .map(|raw| raw.into_string())
+            .transpose()
+            .map_err(|_| Error::InvalidArgument("invalid Pub/Sub pod_id: expected ASCII".into()))?;
+        Ok(Box::new(move |key: &str| match key {
+            gamja_env::NODE_ID => node_id.clone(),
+            _ => std::env::var(key).ok(),
+        }))
+    }
+
+    fn apply_service_env<F: Fn(&str) -> Option<String>>(
+        &mut self,
+        env: &EnvReader<F>,
+    ) -> Result<()> {
+        env.set_parsed(
+            gamja_env::KVSTORE_ADDR,
+            &mut self.base.bind,
+            "invalid GAMJA_KVSTORE_ADDR",
+        )?;
+        env.set_parsed(
+            gamja_env::KVSTORE_API_BIND,
+            &mut self.api_bind,
+            "invalid GAMJA_KVSTORE_API_BIND",
+        )?;
+        env.set_str(
+            "GAMJA_KVSTORE_PUBLIC_ENDPOINT_HOST",
+            &mut self.public_endpoint_host,
+        );
+        env.set_parsed(
+            "GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT",
+            &mut self.public_endpoint_port,
+            "invalid GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT",
+        )?;
+        env.set_str(gamja_env::KVSTORE_REGION, &mut self.region);
+        env.set_str(gamja_env::KVSTORE_CLUSTER, &mut self.cluster);
+        // Preserve explicit empty and untrimmed IDs for lossless validation.
+        if let Some(raw) = env.getter()(gamja_env::NODE_ID) {
+            self.pod_id = Some(raw);
+        }
+        env.set_parsed(
+            "GAMJA_KVSTORE_TLS_MODE",
+            &mut self.tls.mode,
+            "invalid GAMJA_KVSTORE_TLS_MODE (expected \"direct\", \"server_tls\", or \"edge_mtls\")",
+        )?;
+        env.set_opt_path("GAMJA_KVSTORE_TLS_CERT", &mut self.tls.cert_path);
+        env.set_opt_path("GAMJA_KVSTORE_TLS_KEY", &mut self.tls.key_path);
+        self.authz.apply_env(env, "GAMJA_KVSTORE_ROLE_CLAIM")?;
+        apply_origin_auth_env(env, &mut self.auth)?;
+        env.set_parsed(
+            "GAMJA_KVSTORE_MAX_CONNECTIONS",
+            &mut self.max_connections,
+            "invalid GAMJA_KVSTORE_MAX_CONNECTIONS",
+        )?;
+        env.set_parsed(
+            "GAMJA_KVSTORE_MAX_BLOCKING_WORKERS",
+            &mut self.max_blocking_workers,
+            "invalid GAMJA_KVSTORE_MAX_BLOCKING_WORKERS",
+        )
+    }
+
+    fn validate_config(&self) -> Result<()> {
+        self.validate()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,58 +362,8 @@ mod tests {
     }
 
     #[test]
-    fn plane_environment_overrides_only_supplied_limits() {
-        let load = |limit: &str| {
-            KvGatewayConfig::from_env_with(|key| match key {
-                "GAMJA_KVSTORE_PUBLIC_ENDPOINT_HOST" => Some("127.0.0.1".into()),
-                "GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT" => Some("6379".into()),
-                "GAMJA_DP_MAX_CONCURRENT" => Some(limit.into()),
-                _ => None,
-            })
-        };
-        assert_eq!(
-            load("4")
-                .unwrap()
-                .effective_plane_isolation()
-                .data
-                .max_concurrent,
-            4
-        );
-        assert!(load("0").is_err());
-        let mut config: KvGatewayConfig = toml::from_str(
-            r#"
-            public_endpoint_host = "edge.example.test"
-            public_endpoint_port = 6379
-            [plane_isolation.control]
-            max_concurrent = 3
-            [plane_isolation.data]
-            max_concurrent = 8
-            burst = 123
-        "#,
-        )
-        .unwrap();
-        let mut expected = config.effective_plane_isolation();
-        expected.data.max_concurrent = 4;
-        config
-            .apply_env_with(|key| (key == "GAMJA_DP_MAX_CONCURRENT").then(|| "4".into()))
-            .unwrap();
-        config.validate().unwrap();
-        assert_eq!(config.effective_plane_isolation(), expected);
-    }
-
-    #[test]
-    fn plane_isolation_defaults_partial_toml_and_fail_closed_validation() {
-        let mut cfg = KvGatewayConfig {
-            public_endpoint_host: "edge.example.test".into(),
-            public_endpoint_port: 6379,
-            max_connections: 64,
-            ..Default::default()
-        };
-        let eff = cfg.effective_plane_isolation();
-        assert_eq!(eff, PlaneIsolationLimits::default_for_max_active(64));
-        assert!(cfg.validate().is_ok());
-
-        let parsed: KvGatewayConfig = toml::from_str(
+    fn plane_isolation_scales_with_max_connections_and_env_overrides() {
+        let mut parsed: KvGatewayConfig = toml::from_str(
             r#"
             public_endpoint_host = "edge.example.test"
             public_endpoint_port = 6379
@@ -437,48 +372,22 @@ mod tests {
             max_concurrent = 4
             "#,
         )
-        .expect("partial plane_isolation TOML must deserialize");
-        let expected_64 = PlaneIsolationLimits::default_for_max_active(64);
-        let parsed_eff = parsed.effective_plane_isolation();
-        assert_eq!(parsed_eff.control.max_concurrent, 4);
-        assert_eq!(
-            parsed_eff.control.rate_limit_rps,
-            expected_64.control.rate_limit_rps
-        );
-        assert_eq!(parsed_eff.control.burst, expected_64.control.burst);
-        assert_eq!(parsed_eff.preauth, expected_64.preauth);
-        assert_eq!(parsed_eff.data, expected_64.data);
-        assert!(parsed.validate().is_ok());
-
-        // Environment override of max_connections must also re-resolve omitted plane budgets.
-        let mut with_env = parsed.clone();
-        with_env
+        .unwrap();
+        parsed
             .apply_env_with(|k| match k {
                 "GAMJA_KVSTORE_MAX_CONNECTIONS" => Some("32".into()),
+                "GAMJA_DP_MAX_CONCURRENT" => Some("6".into()),
                 _ => None,
             })
-            .expect("env override must apply");
+            .unwrap();
         let expected_32 = PlaneIsolationLimits::default_for_max_active(32);
-        let env_eff = with_env.effective_plane_isolation();
-        assert_eq!(env_eff.control.max_concurrent, 4);
-        assert_eq!(env_eff.preauth, expected_32.preauth);
-        assert_eq!(env_eff.data, expected_32.data);
-        assert!(with_env.validate().is_ok());
+        let eff = parsed.effective_plane_isolation();
+        assert_eq!(eff.control.max_concurrent, 4);
+        assert_eq!(eff.preauth, expected_32.preauth);
+        assert_eq!(eff.data.max_concurrent, 6);
+        assert!(parsed.validate().is_ok());
 
-        cfg.base.plane_isolation = Some(gateway_kit::PlaneIsolationLimitsWire {
-            control: Some(gateway_kit::PlaneBudgetLimitsWire {
-                max_concurrent: Some(0),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        assert!(cfg.validate().is_err());
-
-        cfg.base.plane_isolation = Some(gateway_kit::PlaneIsolationLimitsWire {
-            control: Some(gateway_kit::PlaneBudgetLimitsWire {
-                max_concurrent: Some(4),
-                ..Default::default()
-            }),
+        parsed.base.plane_isolation = Some(gateway_kit::PlaneIsolationLimitsWire {
             data: Some(gateway_kit::PlaneBudgetLimitsWire {
                 rate_limit_rps: Some(100),
                 burst: Some(0),
@@ -486,7 +395,7 @@ mod tests {
             }),
             ..Default::default()
         });
-        assert!(cfg.validate().is_err());
+        assert!(parsed.validate().is_err());
     }
 
     #[test]

@@ -11,10 +11,7 @@ use crate::{
     pgwire::{PgWireLimits, PgWireServer, serve_pgwire},
 };
 use contracts::rdb::RdbPort;
-use gateway_kit::{
-    AsyncGateway, PlaneIsolation, bootstrap_gateway_mtls_async, lifecycle::GatewayLifecycle,
-    open_readonly_gateway_authority,
-};
+use gateway_kit::{AsyncGateway, BootstrappedGateway, GatewayLifecycle, PlaneIsolation};
 use model::Result;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
@@ -30,43 +27,35 @@ impl RdbGatewayNode {
     /// Bootstrap against `gamja-controller` / `gamja-agent` and start `:5432` + `:8086` + `:9090`.
     pub async fn start(config: RdbGatewayConfig) -> Result<Self> {
         config.validate()?;
-        let boot_cfg = config.build_bootstrap_config()?;
-        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
-        let (bootstrap_handle, data_tls) =
-            bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
-
-        let pool = bootstrap_handle.agent_pool().clone();
-
         let mut auth_cfg = config.auth.to_auth_config()?;
-        auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
-        auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (probes, start_authority) = open_readonly_gateway_authority(
-            &pool,
-            config.base.metrics_bind,
-            config.authz.security_max_staleness_secs,
+        config.authz.apply_to_auth_config(&mut auth_cfg);
+        let boot = BootstrappedGateway::start(
+            &config.base,
+            Self::SERVICE_NAME,
             auth_cfg,
-        )?;
-        let (authority, sync_tracker) = start_authority.await?;
+            Arc::new(model::time::SystemClock),
+        )
+        .await?;
 
-        let backend: Arc<dyn RdbPort> = Arc::new(pool.rdb_client()?);
+        let backend: Arc<dyn RdbPort> = Arc::new(boot.pool.rdb_client()?);
         let iam_verifier = Arc::new(
             RdsIamVerifier::new(
                 config.region.clone(),
                 config.cluster.clone(),
                 config.max_clock_skew_seconds,
                 config.auth.allow_insecure_loopback,
-                Some(Arc::clone(&authority)),
+                Some(Arc::clone(&boot.authority)),
             )
-            .with_sync_tracker(Arc::clone(&sync_tracker)),
+            .with_sync_tracker(Arc::clone(&boot.sync_tracker)),
         );
         let data_verifier = Arc::new(
             RdsDataVerifier::new(
                 config.region.clone(),
                 config.max_clock_skew_seconds,
-                Some(Arc::clone(&authority)),
+                Some(Arc::clone(&boot.authority)),
             )
-            .with_stack_pool(pool.clone())
-            .with_sync_tracker(Arc::clone(&sync_tracker)),
+            .with_stack_pool(boot.pool.clone())
+            .with_sync_tracker(Arc::clone(&boot.sync_tracker)),
         );
 
         let req_timeout = Duration::from_secs(config.request_timeout_seconds);
@@ -75,7 +64,7 @@ impl RdbGatewayNode {
             iam_verifier,
             config.cluster.clone(),
             config.pg_tls.mode,
-            data_tls.clone(),
+            boot.tls.clone(),
             PgWireLimits::new(req_timeout),
         )?;
         let secret_resolver: Option<Arc<dyn SecretResolver>> = config
@@ -84,11 +73,11 @@ impl RdbGatewayNode {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|url| {
-                HttpSecretsManagerResolver::new(url, &config.region, data_tls.clone())
+                HttpSecretsManagerResolver::new(url, &config.region, boot.tls.clone())
                     .map(|r| Arc::new(r) as Arc<dyn SecretResolver>)
             })
             .transpose()?;
-        let tx_token_key = authority.derive_domain_key(TX_TOKEN_DOMAIN);
+        let tx_token_key = boot.authority.derive_domain_key(TX_TOKEN_DOMAIN);
         let plane = PlaneIsolation::new(
             config
                 .base
@@ -118,18 +107,18 @@ impl RdbGatewayNode {
 
         let max_conns = config.max_connections;
         let drain = Duration::from_secs(config.base.drain_timeout_seconds);
-        let lifecycle = probes.start(
+        let lifecycle = boot.probes.start(
             (Self::SERVICE_NAME, "RDB gateway listeners"),
             drain,
-            bootstrap_handle,
+            boot.bootstrap,
             plane,
-            (authority, sync_tracker),
+            (boot.authority, boot.sync_tracker),
             |stopping| async move {
                 let pg_fut =
                     serve_pgwire(pg_listener, pg_server, max_conns, drain, stopping.clone());
                 let data_fut = serve_data_api(
                     data_listener,
-                    data_tls,
+                    boot.tls,
                     data_app,
                     max_conns,
                     req_timeout,
