@@ -1,14 +1,21 @@
 use crate::support::create_image;
-use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicatedBatch};
+use contracts::controller::{VoteReply, VoteRequest};
+use contracts::replication::{
+    AuthorityTerm, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply, ReadFenceRequest,
+    ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch,
+};
 use model::{Error, Result};
+use parking_lot::Mutex;
 use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
 use pool::approval::{Owner, Runtime};
-pub use replication::test_support::FaultyQuorumPeer;
 use replication::*;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -115,6 +122,107 @@ impl DispatchWorkers {
             let _ = h.join().expect("worker panicked");
         }
         Ok(())
+    }
+}
+
+fn sim_offline(msg: &str) -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::ConnectionRefused,
+        msg,
+    ))
+}
+
+pub struct FaultyQuorumPeer {
+    pub replica: ReplicaId,
+    inner: Mutex<Option<Arc<dyn QuorumReplica>>>,
+    offline: AtomicBool,
+    delay_ms: AtomicU64,
+    force_stale_term: AtomicU64,
+}
+
+impl FaultyQuorumPeer {
+    pub fn new(inner: Arc<dyn QuorumReplica>) -> Arc<Self> {
+        Arc::new(Self {
+            replica: inner.replica_id(),
+            inner: Mutex::new(Some(inner)),
+            offline: AtomicBool::new(false),
+            delay_ms: AtomicU64::new(0),
+            force_stale_term: AtomicU64::new(0),
+        })
+    }
+
+    pub fn detach(&self) {
+        self.set_offline(true);
+        *self.inner.lock() = None;
+    }
+
+    fn inner_arc(&self) -> Result<Arc<dyn QuorumReplica>> {
+        self.inner
+            .lock()
+            .clone()
+            .ok_or_else(|| sim_offline("simulated peer crashed/detached"))
+    }
+
+    pub fn set_offline(&self, v: bool) {
+        self.offline.store(v, Ordering::Release);
+    }
+
+    pub fn set_delay_ms(&self, ms: u64) {
+        self.delay_ms.store(ms, Ordering::Release);
+    }
+
+    pub fn set_force_stale_term(&self, term: u64) {
+        self.force_stale_term.store(term, Ordering::Release);
+    }
+
+    fn check_online(&self) -> Result<Option<AuthorityTerm>> {
+        if self.offline.load(Ordering::Acquire) {
+            return Err(sim_offline("simulated peer offline"));
+        }
+        let stale = self.force_stale_term.load(Ordering::Acquire);
+        Ok((stale > 0).then_some(AuthorityTerm(stale)))
+    }
+}
+
+#[deny(clippy::missing_trait_methods)]
+impl QuorumReplica for FaultyQuorumPeer {
+    fn replica_id(&self) -> ReplicaId {
+        self.replica
+    }
+
+    fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
+        let delay = self.delay_ms.load(Ordering::Acquire);
+        if delay > 0 {
+            thread::sleep(Duration::from_millis(delay));
+        }
+        if let Some(current_term) = self.check_online()? {
+            return Ok(ReplicateReply::StaleTerm { current_term });
+        }
+        self.inner_arc()?.replicate_batch(batch)
+    }
+
+    fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
+        if let Some(current_term) = self.check_online()? {
+            return Ok(ReadFenceReply::StaleTerm { current_term });
+        }
+        self.inner_arc()?.read_fence(request)
+    }
+
+    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
+        if let Some(current_term) = self.check_online()? {
+            return Ok(VoteReply {
+                term: current_term,
+                granted: false,
+            });
+        }
+        self.inner_arc()?.request_vote(request)
+    }
+
+    fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
+        if self.offline.load(Ordering::Acquire) {
+            return Err(sim_offline("simulated peer offline"));
+        }
+        self.inner_arc()?.fetch_log(request)
     }
 }
 

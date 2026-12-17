@@ -7,7 +7,6 @@ publish.workspace = true
 
 [features]
 test-diagnostics = ["volume/test-diagnostics"]
-test-support = []
 default = ["tier2-slab"]
 tier2-slab = ["dep:erasure", "dep:zstd"]
 

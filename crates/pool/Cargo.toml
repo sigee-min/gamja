@@ -34,7 +34,6 @@ zstd = { workspace = true, features = ["rust-backend"] }
 
 [dev-dependencies]
 contracts = { path = "../contracts", features = ["test-support"] }
-replication = { path = "../replication", features = ["test-support"] }
 tokio = { workspace = true, features = ["rt"] }
 volume = { path = "../volume", features = ["test-fast-sync"] }
 
