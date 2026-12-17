@@ -144,7 +144,7 @@ find_binary() {
       return 0
     fi
   done
-  cargo build --locked --bin "${_name}" --manifest-path "${ROOT}/Cargo.toml"
+  cargo build --locked --workspace --bin "${_name}" --manifest-path "${ROOT}/Cargo.toml" >&2
   printf '%s\n' "${ROOT}/target/debug/${_name}"
 }
 
@@ -571,13 +571,12 @@ PY
     "gamja-id:gamja-id" \
     "gamja-console-admin:gamja-console-admin" \
     "gamja-console-user:gamja-console-user" \
-    "gamja-gw-table:gamja-gw-table" \
-    "gamja-gw-sqs:gamja-gw-sqs" \
-    "gamja-gw-s3:gamja-gw-s3" \
+    "gamja-gateway:gamja-gateway" \
     "gamja-edge:gamja-edge"; do
     bin_name="${pair%%:*}"
     img_name="${pair##*:}"
-    build_local_image "$(find_binary "${bin_name}")" "${bin_name}" "${img_name}:e2e"
+    bin_path="$(find_binary "${bin_name}")"
+    build_local_image "${bin_path}" "${bin_name}" "${img_name}:e2e"
   done
 
   kubectl create namespace gamja-control
@@ -712,9 +711,9 @@ EOF
     --set images.idVault.repository=gamja-id --set images.idVault.tag=e2e \
     --set images.consoleAdmin.repository=gamja-console-admin --set images.consoleAdmin.tag=e2e \
     --set images.consoleUser.repository=gamja-console-user --set images.consoleUser.tag=e2e \
-    --set images.gwTable.repository=gamja-gw-table --set images.gwTable.tag=e2e \
-    --set images.gwSqs.repository=gamja-gw-sqs --set images.gwSqs.tag=e2e \
-    --set images.gwS3.repository=gamja-gw-s3 --set images.gwS3.tag=e2e \
+    --set images.gwTable.repository=gamja-gateway --set images.gwTable.tag=e2e \
+    --set images.gwSqs.repository=gamja-gateway --set images.gwSqs.tag=e2e \
+    --set images.gwS3.repository=gamja-gateway --set images.gwS3.tag=e2e \
     --set images.edge.repository=gamja-edge --set images.edge.tag=e2e \
     --set images.cli.repository=gamja-cli --set images.cli.tag=e2e \
     --wait --timeout 240s
