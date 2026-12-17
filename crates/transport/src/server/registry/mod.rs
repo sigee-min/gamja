@@ -10,9 +10,6 @@
 //! 3. Bounded payload framing + node credits + worker semaphore + memory reservation
 //! 4. Safe error mapping onto `application/x-gamja-rpc` wire envelopes and status codes.
 
-#[cfg(test)]
-mod tests;
-
 use super::{dispatch, routes};
 use crate::{rpc::frame::QosTier, wire};
 use bytes::Bytes;

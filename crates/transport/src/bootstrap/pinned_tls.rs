@@ -418,12 +418,14 @@ pub fn parse_direct_agent_endpoint(raw: &str) -> Result<(String, u16)> {
 mod tests {
     #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
-    use crate::tests::mtls_pair;
     use rustls::{
         ServerConfig, ServerConnection,
         pki_types::{PrivateKeyDer, pem::PemObject},
     };
-    use std::{net::TcpListener, thread};
+    use std::{
+        net::{IpAddr, Ipv4Addr, TcpListener},
+        thread,
+    };
 
     const REPLY: &[u8] =
         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nx-gamja-leader: https://b:7443\r\n\r\nok";
@@ -437,12 +439,29 @@ mod tests {
 
     /// One-shot pinned controller endpoint answering `reply` after reading the request.
     fn controller(reply: &'static [u8]) -> Controller {
-        let pair = mtls_pair("pinned", pki::PeerRole::Controller, pki::PeerRole::Agent).unwrap();
-        let chain = pki::tls::parse_cert_chain(&pair.srv_cert).unwrap();
-        let key = PrivateKeyDer::from_pem_slice(&pair.srv_key).unwrap();
-        let ca_pin = cert_sha256_pin(pki::tls::parse_cert_chain(&pair.ca_pem).unwrap()[0].as_ref());
+        let now = pki::now_secs();
+        let (ca_mat, ca) = pki::CaAuthority::generate("pinned", now).unwrap();
+        let skp = pki::generate_keypair_and_pop(|_| vec![]).unwrap();
+        let dns = ["localhost".to_owned()];
+        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let sc = ca
+            .sign_leaf(&pki::LeafCertSpec {
+                serial: 1,
+                role: pki::PeerRole::Controller,
+                node_id: "srv-1",
+                pubkey_sec1: &skp.pubkey_sec1,
+                dns_names: &dns,
+                ip_addrs: &ips,
+                ttl_secs: 3600,
+                now_unix_secs: now,
+            })
+            .unwrap();
+        let chain = pki::tls::parse_cert_chain(sc.cert_pem.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(skp.key_pem.as_bytes()).unwrap();
+        let ca_pin =
+            cert_sha256_pin(pki::tls::parse_cert_chain(ca_mat.cert_pem.as_bytes()).unwrap()[0].as_ref());
         let mut chain_with_ca = chain;
-        chain_with_ca.extend(pki::tls::parse_cert_chain(&pair.ca_pem).unwrap());
+        chain_with_ca.extend(pki::tls::parse_cert_chain(ca_mat.cert_pem.as_bytes()).unwrap());
         let cfg = Arc::new(
             ServerConfig::builder_with_provider(pki::tls::ring_crypto_provider())
                 .with_safe_default_protocol_versions()

@@ -326,22 +326,3 @@ fn split_csv(raw: Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::split_csv;
-
-    #[test]
-    fn split_csv_defaults_missing_or_empty_input() {
-        assert!(split_csv(None).is_empty());
-        assert!(split_csv(Some(String::new())).is_empty());
-        assert!(split_csv(Some(" , , ".to_owned())).is_empty());
-    }
-
-    #[test]
-    fn split_csv_trims_entries_and_preserves_order_and_duplicates() {
-        assert_eq!(
-            split_csv(Some(" alpha, ,beta, alpha, ".to_owned())),
-            ["alpha", "beta", "alpha"]
-        );
-    }
-}

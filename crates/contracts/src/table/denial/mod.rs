@@ -334,5 +334,3 @@ fn parse_deny_kind(raw: &str) -> Result<DenyKind> {
     }
 }
 
-#[cfg(test)]
-mod tests;

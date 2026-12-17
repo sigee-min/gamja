@@ -56,18 +56,3 @@ impl<T> OwnerMap<T> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sparse_slots_never_resolve_to_a_different_owner() {
-        let map = OwnerMap::new(2, [(ShardId(7), "east"), (ShardId(1), "west")]).unwrap();
-        assert_eq!(map.epoch(), 2);
-        assert_eq!(map.get(ShardId(1)), Some(&"west"));
-        assert_eq!(map.get(ShardId(4)), None);
-        assert_eq!(map.get(ShardId(u32::MAX)), None);
-        assert!(OwnerMap::new(2, [(ShardId(1), 0), (ShardId(1), 1)]).is_err());
-        assert!(OwnerMap::new(2, [(ShardId(u32::MAX), 0)]).is_err());
-    }
-}

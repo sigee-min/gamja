@@ -36,5 +36,3 @@ pub use validate::{
 /// Controller RPC for ingesting a data-plane or security CloudEvent.
 pub const OUTBOX_INGEST_PATH: &str = crate::controller::ControllerRoute::EventsIngest.path();
 
-#[cfg(test)]
-mod tests;

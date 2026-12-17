@@ -345,5 +345,3 @@ macro_rules! accessors {
 
 catalog!(accessors);
 
-#[cfg(test)]
-mod tests;

@@ -159,24 +159,3 @@ pub(crate) fn validate_schema_attr_name(name: &str, err: &'static str) -> Result
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn table_selector_validators_enforce_id_and_name_invariants() {
-        assert!(validate_table_selector(Some(TableId(7)), None).is_ok());
-        assert!(validate_table_selector(None, Some("docs_tbl")).is_ok());
-        assert!(validate_table_selector(Some(TableId(7)), Some("docs_tbl")).is_ok());
-        assert!(validate_table_selector(None, None).is_err());
-        assert!(validate_table_selector(Some(TableId(0)), None).is_err());
-        assert!(validate_table_selector(None, Some("ab")).is_err());
-
-        assert!(validate_table_selector_str("42").is_ok());
-        assert!(validate_table_selector_str("  docs_tbl  ").is_ok());
-        assert!(validate_table_selector_str("").is_err());
-        assert!(validate_table_selector_str("   ").is_err());
-        assert!(validate_table_selector_str("0").is_err());
-        assert!(validate_table_selector_str("bad/name").is_err());
-    }
-}

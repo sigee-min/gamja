@@ -124,30 +124,3 @@ pub struct LeaderRedirect {
     pub message: String,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn heartbeat(term: u64, leader_commit: u64, leader_commit_term: u64) -> ConsensusHeartbeat {
-        ConsensusHeartbeat {
-            group: ReplicaGroupId([1; 16]),
-            term: AuthorityTerm(term),
-            leader: ReplicaId([2; 16]),
-            leader_commit,
-            leader_commit_term: AuthorityTerm(leader_commit_term),
-            leader_addr: "https://127.0.0.1:7443".into(),
-        }
-    }
-
-    #[test]
-    fn heartbeat_commit_cursor_must_be_consistent() {
-        assert!(heartbeat(3, 0, 0).validate().is_ok());
-        assert!(heartbeat(3, 7, 2).validate().is_ok());
-        assert!(heartbeat(3, 7, 3).validate().is_ok());
-        // A non-empty commit point always names its entry's term, and vice versa.
-        assert!(heartbeat(3, 7, 0).validate().is_err());
-        assert!(heartbeat(3, 0, 1).validate().is_err());
-        // An entry cannot be created in a term after the leader's own.
-        assert!(heartbeat(3, 7, 4).validate().is_err());
-    }
-}

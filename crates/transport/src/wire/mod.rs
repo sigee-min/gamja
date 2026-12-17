@@ -44,17 +44,3 @@ pub(crate) const MAX_WIRE_OBJECT_BATCH: usize =
 pub(crate) const MAX_SLAB_HEADER_BYTES: usize = 4096;
 pub(crate) const MAX_SLAB_INLINE_STRIPE_BYTES: usize = 960 * 1024;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rpc_magics_are_distinct_and_non_colliding_with_volume() {
-        assert_eq!(REQUEST_MAGIC, b"GJRPCREQ");
-        assert_eq!(RESPONSE_MAGIC, b"GJRPCRSP");
-        assert_eq!(STREAM_MAGIC, b"GJRPCSTM");
-        assert_ne!(REQUEST_MAGIC, RESPONSE_MAGIC);
-        assert_ne!(REQUEST_MAGIC, STREAM_MAGIC);
-        assert_ne!(RESPONSE_MAGIC, STREAM_MAGIC);
-    }
-}

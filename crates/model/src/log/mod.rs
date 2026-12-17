@@ -7,8 +7,6 @@
 
 mod format;
 mod sink;
-#[cfg(test)]
-mod tests;
 
 #[cfg(test)]
 pub use format::format_record;

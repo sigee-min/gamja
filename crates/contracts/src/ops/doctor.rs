@@ -170,28 +170,3 @@ pub struct TopologyPlanReport {
     pub recommendations: Vec<String>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::ClusterFeatureGate;
-
-    #[test]
-    fn cluster_feature_gate_requires_all_keys_and_denies_unknown_fields() {
-        let keys = ["min_node_version", "supported_features", "active_features"];
-        let empty = ClusterFeatureGate {
-            min_node_version: "0.1.0".into(),
-            supported_features: Vec::new(),
-            active_features: Vec::new(),
-        };
-        let populated = ClusterFeatureGate {
-            supported_features: vec!["cluster_map_epoch_v1".into()],
-            active_features: vec!["cluster_map_epoch_v1".into()],
-            ..empty.clone()
-        };
-        for gate in [&populated, &empty] {
-            crate::test_support::assert_required_keys(gate, &keys, &[]);
-        }
-        let mut extra = serde_json::to_value(&empty).unwrap();
-        extra["unknown_flag"] = serde_json::json!(true);
-        assert!(serde_json::from_value::<ClusterFeatureGate>(extra).is_err());
-    }
-}

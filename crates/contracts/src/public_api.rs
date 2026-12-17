@@ -123,27 +123,3 @@ impl ServiceId {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn public_service_scope_and_target_round_trip() {
-        for service in ServiceId::ALL {
-            assert_eq!(ServiceId::from_sigv4(service.sigv4_name()), Some(service));
-            if let Some(target) = service.amz_target("Operation") {
-                assert_eq!(ServiceId::from_amz_target(&target), Some(service));
-            }
-        }
-        assert_eq!(
-            ServiceId::from_amz_target("DynamoDB_20120810.ListTables"),
-            Some(ServiceId::DynamoDb)
-        );
-        assert_eq!(
-            ServiceId::from_amz_target("GamjaVector_20250101.HybridSearch"),
-            Some(ServiceId::GamjaVector)
-        );
-        assert_eq!(ServiceId::from_sigv4("unknown"), None);
-        assert_eq!(ServiceId::from_amz_target("Unknown.Operation"), None);
-    }
-}

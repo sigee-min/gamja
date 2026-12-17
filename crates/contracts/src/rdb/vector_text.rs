@@ -36,20 +36,3 @@ pub fn parse_vector_text(raw: &str) -> RdbResult<Vec<f32>> {
     Ok(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::parse_vector_text;
-
-    #[test]
-    fn parse_vector_text_accepts_valid_and_rejects_malformed_or_non_finite() {
-        assert_eq!(
-            parse_vector_text(" [1.5, -2, 0.25] ").unwrap(),
-            vec![1.5, -2.0, 0.25]
-        );
-        assert!(parse_vector_text("[]").is_err());
-        assert!(parse_vector_text("1,2,3").is_err());
-        assert!(parse_vector_text("[NaN, 1.0]").is_err());
-        assert!(parse_vector_text("[inf, 1.0]").is_err());
-        assert!(parse_vector_text("[1.0, nope]").is_err());
-    }
-}

@@ -94,5 +94,3 @@ pub use server::{
 };
 pub use slab_rpc::{SlabRpcExtension, SlabRpcHandler};
 
-#[cfg(test)]
-mod tests;

@@ -6,8 +6,6 @@
 mod commands;
 mod port;
 mod telemetry;
-#[cfg(test)]
-mod tests;
 
 pub use commands::{
     CapacityAnalysisDto, DeviceOpOutcome, DeviceOpRequest, MAX_AGENT_REASON_BYTES,

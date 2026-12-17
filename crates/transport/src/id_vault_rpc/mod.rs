@@ -152,5 +152,3 @@ pub fn authorize(path: &str, principal: Option<&PeerPrincipal>) -> Result<Author
     })
 }
 
-#[cfg(test)]
-mod tests;

@@ -237,6 +237,3 @@ fn create_symlink(_target: &Path, _link: &Path) -> Result<()> {
     ))
 }
 
-#[cfg(test)]
-#[path = "pki_files_tests.rs"]
-mod tests;

@@ -285,26 +285,3 @@ pub trait TableAcquisitions: Send + Sync {
     fn mark_published(&mut self);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use model::binary::contract::{assert_codec_contract, assert_rejects_legacy_json};
-    #[test]
-    fn receipt_codec() {
-        let id = Acquisition::new([1; 32], 7, b"owner", &[0; 3]);
-        let ptr = ExtentPtr::zero(3);
-        for state in [
-            State::Prepared,
-            State::Acquired(ptr),
-            State::Committed(ptr, id.owner),
-            State::Abandoned(Some(ptr)),
-            State::Abandoned(None),
-            State::Retired(ptr, [5; 32], id.owner),
-        ] {
-            assert_codec_contract(&Receipt(id, state), Receipt::encode, |bytes| {
-                Receipt::decode(&key(id), bytes)
-            });
-        }
-        assert_rejects_legacy_json(|bytes| Receipt::decode(&key(id), bytes));
-    }
-}

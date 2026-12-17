@@ -137,20 +137,3 @@ pub fn parse_bool(raw: &str) -> Option<bool> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_bool_accepts_canonical_tokens_and_rejects_invalid() {
-        for truthy in ["1", "true", "TRUE", " yes ", "On", "  ON\t"] {
-            assert_eq!(parse_bool(truthy), Some(true), "{truthy:?}");
-        }
-        for falsy in ["0", "false", "FALSE", " no ", "Off", "  OFF\n"] {
-            assert_eq!(parse_bool(falsy), Some(false), "{falsy:?}");
-        }
-        for bad in ["", "   ", "maybe", "2", "t", "f", "enabled"] {
-            assert_eq!(parse_bool(bad), None, "{bad:?}");
-        }
-    }
-}

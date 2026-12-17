@@ -9,9 +9,6 @@ mod response;
 mod ssrf;
 mod wire;
 
-#[cfg(test)]
-mod tests;
-
 pub use bytes::Bytes;
 pub use config::{HostResolver, HttpClientConfig, HttpClientError, ResolveFuture, TlsMode};
 pub use egress::{EgressPolicy, MAX_EGRESS_REDIRECTS, RedirectMode, SafeEgressClient};

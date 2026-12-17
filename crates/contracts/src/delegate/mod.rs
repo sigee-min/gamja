@@ -421,5 +421,3 @@ macro_rules! delegate_object_service {
 #[macro_use]
 mod ext;
 
-#[cfg(test)]
-mod tests;

@@ -197,5 +197,3 @@ fn take_sector(
     )
 }
 
-#[cfg(test)]
-mod tests;

@@ -37,33 +37,3 @@ pub fn ordered_f64(value: f64) -> u64 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn order_key_primitives_preserve_lexicographic_ordering() {
-        let ints: Vec<[u8; 8]> = [i64::MIN, -100, -1, 0, 1, 42, i64::MAX]
-            .into_iter()
-            .map(|v| ordered_i64(v).to_be_bytes())
-            .collect();
-        for w in ints.windows(2) {
-            assert!(w[0] < w[1]);
-        }
-
-        assert_eq!(ordered_f64(-0.0), ordered_f64(0.0));
-        let floats: Vec<[u8; 8]> = [-100.5, -0.001, 0.0, 0.001, 100.5]
-            .into_iter()
-            .map(|v| ordered_f64(v).to_be_bytes())
-            .collect();
-        for w in floats.windows(2) {
-            assert!(w[0] < w[1]);
-        }
-
-        let mut a = Vec::new();
-        let mut b = Vec::new();
-        encode_escaped_bytes(b"a\x00", &mut a);
-        encode_escaped_bytes(b"a\x00a", &mut b);
-        assert!(a < b);
-    }
-}

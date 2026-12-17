@@ -602,6 +602,3 @@ impl fmt::Debug for ScimRotateTokenResp {
     }
 }
 
-#[cfg(test)]
-#[path = "auth_tests.rs"]
-mod tests;

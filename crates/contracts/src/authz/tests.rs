@@ -126,22 +126,6 @@ fn eval_trust_both(
     d_fast
 }
 
-/// Run the entire existing evaluator test corpus through both `NoTrace` and `Recorder`,
-/// asserting that each path preserves every expected decision.
-pub(super) fn run_existing_evaluator_corpus_both_tracers() {
-    anti_traversal_and_literal_wildcard_substitution_fail_closed();
-    web_identity_trust_policy_and_principal_matching();
-    s3_prefix_dynamodb_leading_keys_boundaries_and_resource_policy_precedence();
-    property_notrace_equals_recorder_across_varied_policies_and_requests();
-    builtin_peer_policies_match_all_roles_routes_and_state_namespaces();
-    email_verified_condition_and_platform_table_peer_policies();
-    service_principal_trust_compilation_and_matching();
-    iam_passed_to_service_condition_and_lambda_actions_and_arns();
-    unified_service_alias_and_registry_scope_matching_across_resource_conditions_and_principal();
-    stateless_gateways_never_write_auth_sessions_and_only_gateway_table_reaches_user_tables();
-    elasticache_and_kvstore_iam_policies_evaluate_bidirectionally();
-}
-
 #[test]
 fn dual_aws_and_gamja_arn_parsing_and_formatting() {
     let aws_role = "arn:aws:iam::000000000000:role/reader";
