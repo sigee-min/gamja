@@ -36,8 +36,47 @@ mkdir -p "${BIN_DIR}"
 : > "${PF_PIDS_FILE}"
 export PATH="${BIN_DIR}:${PATH}"
 
+dump_k8s_diagnostics() {
+  command -v kubectl >/dev/null 2>&1 || return 0
+  kubectl cluster-info >/dev/null 2>&1 || return 0
+  echo "==> Diagnostics: failure detected (exit=${1:-1}); collecting cluster state" >&2
+  echo "--- kubectl get pods -A -o wide ---" >&2
+  kubectl get pods -A -o wide >&2 || true
+
+  echo "--- kubectl get events -A --sort-by=.lastTimestamp (tail 50) ---" >&2
+  kubectl get events -A --sort-by=.lastTimestamp 2>&1 | tail -n 50 >&2 || true
+
+  _not_ready="$(kubectl get pods -A -o json 2>/dev/null | jq -r '
+    .items[]
+    | select(
+        (.status.phase != "Succeeded")
+        and (
+          (.status.phase != "Running")
+          or any(.status.conditions[]?; .type == "Ready" and .status != "True")
+          or ((.status.conditions // []) | map(select(.type == "Ready")) | length == 0)
+        )
+      )
+    | "\(.metadata.namespace) \(.metadata.name)"
+  ' 2>/dev/null || true)"
+
+  if [ -n "${_not_ready}" ]; then
+    printf '%s\n' "${_not_ready}" | while IFS=' ' read -r _ns _pod; do
+      [ -n "${_ns}" ] && [ -n "${_pod}" ] || continue
+      echo "--- kubectl -n ${_ns} describe pod/${_pod} ---" >&2
+      kubectl -n "${_ns}" describe "pod/${_pod}" >&2 || true
+      echo "--- kubectl -n ${_ns} logs pod/${_pod} --all-containers --tail=100 ---" >&2
+      kubectl -n "${_ns}" logs "pod/${_pod}" --all-containers --tail=100 >&2 || true
+      echo "--- kubectl -n ${_ns} logs pod/${_pod} --all-containers --previous --tail=100 ---" >&2
+      kubectl -n "${_ns}" logs "pod/${_pod}" --all-containers --previous --tail=100 >&2 || true
+    done
+  fi
+}
+
 cleanup() {
   _rc=$?
+  if [ "${_rc}" -ne 0 ]; then
+    dump_k8s_diagnostics "${_rc}" || true
+  fi
   if [ -f "${PF_PIDS_FILE}" ]; then
     while IFS= read -r _pid; do
       if [ -n "${_pid}" ]; then
@@ -339,8 +378,22 @@ fi
 GAMJA_CLI="$(find_binary gamja)"
 OPERATOR_BIN="$(find_binary gamja-operator)"
 
+KIND_CONFIG="${TMP_DIR}/kind-config.yaml"
+cat > "${KIND_CONFIG}" <<'EOF'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "ingress-ready=true"
+EOF
+
 echo "==> Creating kind cluster ${CLUSTER_NAME} (${KIND_IMAGE})"
-kind create cluster --name "${CLUSTER_NAME}" --image "${KIND_IMAGE}" --wait 120s
+kind create cluster --name "${CLUSTER_NAME}" --image "${KIND_IMAGE}" --config "${KIND_CONFIG}" --wait 120s
 CLUSTER_UID="$(kubectl get namespace kube-system -o jsonpath='{.metadata.uid}')"
 echo "    cluster UID: ${CLUSTER_UID}"
 
@@ -350,8 +403,8 @@ build_local_image "${GAMJA_CLI}" "gamja" "gamja-cli:e2e"
 
 echo "==> Installing Argo CD (${ARGOCD_VERSION}) with GamjaStack/GamjaPreview health checks"
 kubectl create namespace argocd
-kubectl apply -n argocd -f "https://raw.githubusercontent.com/argoproj/argo-cd/${ARGOCD_VERSION}/manifests/install.yaml" >/dev/null
-kubectl apply -f "${ROOT}/tools/deploy/argocd/argocd-cm.yaml"
+kubectl apply -n argocd --server-side --force-conflicts -f "https://raw.githubusercontent.com/argoproj/argo-cd/${ARGOCD_VERSION}/manifests/install.yaml"
+kubectl apply -n argocd --server-side --force-conflicts --field-manager=gamja-argocd-health -f "${ROOT}/tools/deploy/argocd/argocd-cm.yaml"
 kubectl -n argocd rollout status deployment/argocd-server --timeout=180s
 kubectl -n argocd rollout status deployment/argocd-applicationset-controller --timeout=180s
 kubectl -n argocd rollout status statefulset/argocd-application-controller --timeout=180s
@@ -517,13 +570,13 @@ spec:
 EOF
 kubectl -n gitea rollout status deployment/gitea --timeout=180s
 
-GITEA_POD="$(kubectl -n gitea get pod -l app=gitea -o jsonpath='{.items[0].metadata.name}')"
-kubectl -n gitea exec "${GITEA_POD}" -- su -s /bin/sh git -c \
-  "gitea admin user create --username gamja --password gamja-e2e-pass --email e2e@gamja.local --admin --must-change-password=false" >/dev/null
-
 kubectl -n gitea port-forward svc/gitea 13000:3000 >/dev/null 2>&1 &
 printf '%s\n' "$!" >> "${PF_PIDS_FILE}"
 wait_for_http_code "Gitea port-forward" "200" 60 http://127.0.0.1:13000/api/v1/version
+
+GITEA_POD="$(kubectl -n gitea get pod -l app=gitea -o jsonpath='{.items[0].metadata.name}')"
+kubectl -n gitea exec "${GITEA_POD}" -- su -s /bin/sh git -c \
+  "gitea admin user create --username gamja --password gamja-e2e-pass --email e2e@gamja.local --admin --must-change-password=false" >/dev/null
 
 GITEA_TOKEN="$(curl -fsS -u gamja:gamja-e2e-pass -X POST \
   -H 'Content-Type: application/json' \
