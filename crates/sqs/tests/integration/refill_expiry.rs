@@ -1,7 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
-use contracts::sqs::{ReceiveMessageReq, SendMessageReq};
-use model::time::Clock;
+use crate::support::create_store;
+use contracts::{
+    sqs::{ReceiveMessageReq, SendMessageReq},
+    test_support::{ContentSlab, LocalDurability},
+};
+use model::time::{Clock, ManualClock};
 use parking_lot::Mutex;
 use sqs::{
     catalog::QueueRecord,
@@ -16,52 +18,16 @@ use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
 };
-use volume::{Limits, Store, device::Group};
-
-use model::time::ManualClock;
-
-use contracts::test_support::ContentSlab;
-
-use contracts::test_support::LocalDurability;
+use volume::Store;
 
 fn make_queue(name: &str, fifo: bool, retention_secs: u32, now_ms: u64) -> QueueRecord {
-    QueueRecord {
-        storage_key: format!("root/{name}"),
-        pk: format!("root/{name}"),
-        namespace: "root".into(),
-        queue_name: name.into(),
-        queue_arn: format!("arn:aws:sqs:us-east-1:000000000000:{name}"),
-        queue_url: format!("https://sqs.us-east-1.gamja.local/root/{name}"),
-        fifo,
-        content_based_dedup: fifo,
-        dedup_scope: "queue".into(),
-        fifo_throughput_limit: "perQueue".into(),
-        delay_seconds: 0,
-        max_message_size: 262_144,
-        message_retention_period: retention_secs,
-        receive_wait_time_seconds: 0,
-        visibility_timeout: 30,
-        policy: None,
-        redrive_policy: None,
-        redrive_allow_policy: None,
-        tags: BTreeMap::new(),
-        created_ts: now_ms / 1000,
-        last_modified_ts: now_ms / 1000,
-        last_purge_ms: 0,
-        deleting: false,
-        generation: 1,
-        revision: 1,
-    }
+    let mut q = crate::support::make_queue(name, fifo, retention_secs, now_ms);
+    q.content_based_dedup = fifo;
+    q
 }
 
 fn open_test_store(dir: &tempfile::TempDir, name: &str) -> Arc<Store> {
-    Arc::new(
-        Store::new(
-            Group::create_image(dir.path().join(name), 32 << 20).unwrap(),
-            Limits::default(),
-        )
-        .unwrap(),
-    )
+    create_store(dir.path(), name, 32)
 }
 
 #[tokio::test]

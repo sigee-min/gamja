@@ -1885,8 +1885,6 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
     }
 }
 
-use model::time::ManualClock as GatewayManualClock;
-
 fn signed_sqs_query_req(path: &str, body: &[u8], ak: &str, sk: &str) -> Request<Full<Bytes>> {
     let dt = model::time::format_amz_date(model::time::now_secs());
     let az = sign_v4(
@@ -1922,10 +1920,10 @@ async fn resp_bytes(resp: http::Response<Full<Bytes>>) -> (StatusCode, Vec<u8>) 
     (status, bytes.to_vec())
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn fifo_receive_request_attempt_id_json_and_query_through_gateway() {
-    let clock = GatewayManualClock::arc(200_000_000);
-    let backend = Arc::new(RealSqsBackend::with_clock(clock.clone()));
+    let clock = model::time::ManualClock::arc(200_000_000);
+    let backend = Arc::new(RealSqsBackend::with_clock(clock));
     backend.engine.shutdown().await;
 
     let (authority, ak, sk) = make_sqs_test_authority().await;
@@ -1944,16 +1942,33 @@ async fn fifo_receive_request_attempt_id_json_and_query_through_gateway() {
         },
     );
 
+    let json_call = |op: &'static str, body: Vec<u8>| {
+        let app = Arc::clone(&app);
+        let (ak, sk) = (ak.clone(), sk.clone());
+        async move {
+            resp_bytes(
+                app.handle_http_body(signed_sqs_json_req(op, &body, &ak, &sk))
+                    .await,
+            )
+            .await
+        }
+    };
+    let query_call = |path: &'static str, body: &'static [u8]| {
+        let app = Arc::clone(&app);
+        let (ak, sk) = (ak.clone(), sk.clone());
+        async move {
+            resp_bytes(
+                app.handle_http_body(signed_sqs_query_req(path, body, &ak, &sk))
+                    .await,
+            )
+            .await
+        }
+    };
+
     // Create one FIFO queue and one Standard queue via JSON.
-    let (st, raw) = resp_bytes(
-        Arc::clone(&app)
-            .handle_http_body(signed_sqs_json_req(
-                "CreateQueue",
-                br#"{"QueueName":"gw-attempt.fifo","Attributes":{"FifoQueue":"true"}}"#,
-                &ak,
-                &sk,
-            ))
-            .await,
+    let (st, raw) = json_call(
+        "CreateQueue",
+        br#"{"QueueName":"gw-attempt.fifo","Attributes":{"FifoQueue":"true"}}"#.to_vec(),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
@@ -1962,123 +1977,43 @@ async fn fifo_receive_request_attempt_id_json_and_query_through_gateway() {
         .unwrap()
         .to_owned();
 
-    let (st, raw) = resp_bytes(
-        Arc::clone(&app)
-            .handle_http_body(signed_sqs_json_req(
-                "CreateQueue",
-                br#"{"QueueName":"gw-attempt-std"}"#,
-                &ak,
-                &sk,
-            ))
-            .await,
-    )
-    .await;
+    let (st, raw) = json_call("CreateQueue", br#"{"QueueName":"gw-attempt-std"}"#.to_vec()).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
     let std_url = serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["QueueUrl"]
         .as_str()
         .unwrap()
         .to_owned();
 
-    // Empty long poll via JSON with ReceiveRequestAttemptId returns empty without caching.
-    let empty_lp_json = serde_json::to_vec(&serde_json::json!({
+    let send_payload = serde_json::to_vec(&serde_json::json!({
         "QueueUrl": fifo_url,
-        "WaitTimeSeconds": 2,
-        "ReceiveRequestAttemptId": "gw-lp-json",
+        "MessageBody": "group1-body",
+        "MessageGroupId": "g1",
+        "MessageDeduplicationId": "d1",
     }))
     .unwrap();
-    let (st, raw) = resp_bytes(
-        Arc::clone(&app)
-            .handle_http_body(signed_sqs_json_req(
-                "ReceiveMessage",
-                &empty_lp_json,
-                &ak,
-                &sk,
-            ))
-            .await,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
-    let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-    assert!(v["Messages"].as_array().unwrap().is_empty());
-
-    // Empty long poll via Query with ReceiveRequestAttemptId returns empty without caching.
-    let (st, raw) = resp_bytes(
-        Arc::clone(&app)
-            .handle_http_body(signed_sqs_query_req(
-                "/000000000000/gw-attempt.fifo",
-                b"Action=ReceiveMessage&Version=2012-11-05&WaitTimeSeconds=2&ReceiveRequestAttemptId=gw-lp-xml",
-                &ak,
-                &sk,
-            ))
-            .await,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
-    let doc = xmltree::Element::parse(raw.as_slice()).unwrap();
-    assert!(
-        doc.get_child("ReceiveMessageResult")
-            .unwrap()
-            .get_child("Message")
-            .is_none()
+    assert_eq!(
+        json_call("SendMessage", send_payload).await.0,
+        StatusCode::OK
     );
 
-    // Send messages to two independent FIFO groups.
-    for (group, dedup, body) in [("g1", "d1", "group1-body"), ("g2", "d2", "group2-body")] {
-        let send_payload = serde_json::to_vec(&serde_json::json!({
-            "QueueUrl": fifo_url,
-            "MessageBody": body,
-            "MessageGroupId": group,
-            "MessageDeduplicationId": dedup,
-        }))
-        .unwrap();
-        let (st, _) = resp_bytes(
-            Arc::clone(&app)
-                .handle_http_body(signed_sqs_json_req("SendMessage", &send_payload, &ak, &sk))
-                .await,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-    }
-
-    // Receive via JSON with ReceiveRequestAttemptId="gw-lp-json" (reusing the earlier empty-LP ID).
+    // Receive via JSON with ReceiveRequestAttemptId and verify wire forwarding + JSON retry.
     let recv_json = serde_json::to_vec(&serde_json::json!({
         "QueueUrl": fifo_url,
         "MaxNumberOfMessages": 1,
         "VisibilityTimeout": 30,
         "AttributeNames": ["All"],
-        "ReceiveRequestAttemptId": "gw-lp-json",
+        "ReceiveRequestAttemptId": "gw-attempt-1",
     }))
     .unwrap();
-    let (st, raw) = resp_bytes(
-        Arc::clone(&app)
-            .handle_http_body(signed_sqs_json_req("ReceiveMessage", &recv_json, &ak, &sk))
-            .await,
-    )
-    .await;
+    let (st, raw) = json_call("ReceiveMessage", recv_json.clone()).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
     let first_json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
     let first_msg = &first_json["Messages"][0];
     let first_id = first_msg["MessageId"].as_str().unwrap().to_owned();
     let first_rh = first_msg["ReceiptHandle"].as_str().unwrap().to_owned();
-    let first_group = first_msg["Attributes"]["MessageGroupId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(
-        first_msg["Attributes"]["ApproximateReceiveCount"]
-            .as_str()
-            .unwrap(),
-        "1"
-    );
+    assert_eq!(first_msg["Attributes"]["ApproximateReceiveCount"], "1");
 
-    // Retry via JSON after +15s -> identical message, receipt, receive count=1, visibility reset to +45s.
-    clock.advance_ms(15_000);
-    let (st, raw) = resp_bytes(
-        Arc::clone(&app)
-            .handle_http_body(signed_sqs_json_req("ReceiveMessage", &recv_json, &ak, &sk))
-            .await,
-    )
-    .await;
+    let (st, raw) = json_call("ReceiveMessage", recv_json).await;
     assert_eq!(st, StatusCode::OK);
     let retry_json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(retry_json["Messages"].as_array().unwrap().len(), 1);
@@ -2089,16 +2024,10 @@ async fn fifo_receive_request_attempt_id_json_and_query_through_gateway() {
         "1"
     );
 
-    // Retry the SAME engine-owned attempt via Query XML -> identical message and receipt handle!
-    let (st, raw) = resp_bytes(
-        Arc::clone(&app)
-            .handle_http_body(signed_sqs_query_req(
-                "/000000000000/gw-attempt.fifo",
-                b"Action=ReceiveMessage&Version=2012-11-05&MaxNumberOfMessages=1&VisibilityTimeout=30&AttributeName.1=All&ReceiveRequestAttemptId=gw-lp-json",
-                &ak,
-                &sk,
-            ))
-            .await,
+    // Cross-protocol replay: retry the SAME engine-owned attempt via Query XML.
+    let (st, raw) = query_call(
+        "/000000000000/gw-attempt.fifo",
+        b"Action=ReceiveMessage&Version=2012-11-05&MaxNumberOfMessages=1&VisibilityTimeout=30&AttributeName.1=All&ReceiveRequestAttemptId=gw-attempt-1",
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
@@ -2120,97 +2049,19 @@ async fn fifo_receive_request_attempt_id_json_and_query_through_gateway() {
         Some(first_rh.as_str())
     );
 
-    // Unrelated FIFO group progresses normally when receiving without ReceiveRequestAttemptId (Query).
-    let (st, raw) = resp_bytes(
-        Arc::clone(&app)
-            .handle_http_body(signed_sqs_query_req(
-                "/000000000000/gw-attempt.fifo",
-                b"Action=ReceiveMessage&Version=2012-11-05&MaxNumberOfMessages=1&VisibilityTimeout=30&AttributeName.1=All",
-                &ak,
-                &sk,
-            ))
-            .await,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let doc2 = xmltree::Element::parse(raw.as_slice()).unwrap();
-    let xmsg2 = doc2
-        .get_child("ReceiveMessageResult")
-        .unwrap()
-        .get_child("Message")
-        .unwrap();
-    let second_id = xmsg2
-        .get_child("MessageId")
-        .unwrap()
-        .get_text()
-        .unwrap()
-        .into_owned();
-    assert_ne!(second_id, first_id);
-    let second_group = xmsg2
-        .children
-        .iter()
-        .filter_map(|n| n.as_element())
-        .filter(|e| e.name == "Attribute")
-        .find(|e| {
-            e.get_child("Name").and_then(|n| n.get_text()).as_deref() == Some("MessageGroupId")
-        })
-        .and_then(|e| e.get_child("Value").and_then(|v| v.get_text()))
-        .unwrap()
-        .into_owned();
-    assert_ne!(second_group, first_group);
-
-    // Past original 30s deadline (t=+35s), first message is still invisible because retry reset visibility to +45s.
-    clock.advance_ms(20_000);
-    backend.engine.drive_wheel_once();
-    let omitted_json = serde_json::to_vec(&serde_json::json!({
-        "QueueUrl": fifo_url,
-        "MaxNumberOfMessages": 1,
-        "VisibilityTimeout": 30,
-    }))
-    .unwrap();
-    let (st, raw) = resp_bytes(
-        Arc::clone(&app)
-            .handle_http_body(signed_sqs_json_req(
-                "ReceiveMessage",
-                &omitted_json,
-                &ak,
-                &sk,
-            ))
-            .await,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(
-        serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["Messages"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-
-    // Standard queue rejects ReceiveRequestAttemptId on both JSON and Query.
+    // Standard queue rejects ReceiveRequestAttemptId on both JSON and Query wire protocols.
     let std_json = serde_json::to_vec(&serde_json::json!({
         "QueueUrl": std_url,
         "ReceiveRequestAttemptId": "not-allowed-on-std",
     }))
     .unwrap();
-    let (st, raw) = resp_bytes(
-        Arc::clone(&app)
-            .handle_http_body(signed_sqs_json_req("ReceiveMessage", &std_json, &ak, &sk))
-            .await,
-    )
-    .await;
+    let (st, raw) = json_call("ReceiveMessage", std_json).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert!(String::from_utf8_lossy(&raw).contains("InvalidParameterValue"));
 
-    let (st, raw) = resp_bytes(
-        Arc::clone(&app)
-            .handle_http_body(signed_sqs_query_req(
-                "/000000000000/gw-attempt-std",
-                b"Action=ReceiveMessage&Version=2012-11-05&ReceiveRequestAttemptId=not-allowed-on-std",
-                &ak,
-                &sk,
-            ))
-            .await,
+    let (st, raw) = query_call(
+        "/000000000000/gw-attempt-std",
+        b"Action=ReceiveMessage&Version=2012-11-05&ReceiveRequestAttemptId=not-allowed-on-std",
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -2225,22 +2076,12 @@ async fn fifo_receive_request_attempt_id_json_and_query_through_gateway() {
         Some("InvalidParameterValue")
     );
 
-    // Invalid values on FIFO queue fail consistently on JSON (empty, space, too long, non-string)
-    // and Query (empty, space, too long).
-    let long_id = "z".repeat(129);
+    // Protocol-specific malformed values: empty string & non-string type on JSON; empty & URL-decoded space on Query.
     for bad_json in [
         serde_json::json!({"QueueUrl": fifo_url, "ReceiveRequestAttemptId": ""}),
-        serde_json::json!({"QueueUrl": fifo_url, "ReceiveRequestAttemptId": "bad id"}),
-        serde_json::json!({"QueueUrl": fifo_url, "ReceiveRequestAttemptId": long_id}),
         serde_json::json!({"QueueUrl": fifo_url, "ReceiveRequestAttemptId": 12345}),
     ] {
-        let payload = serde_json::to_vec(&bad_json).unwrap();
-        let (st, raw) = resp_bytes(
-            Arc::clone(&app)
-                .handle_http_body(signed_sqs_json_req("ReceiveMessage", &payload, &ak, &sk))
-                .await,
-        )
-        .await;
+        let (st, raw) = json_call("ReceiveMessage", serde_json::to_vec(&bad_json).unwrap()).await;
         assert_eq!(
             st,
             StatusCode::BAD_REQUEST,
@@ -2250,27 +2091,12 @@ async fn fifo_receive_request_attempt_id_json_and_query_through_gateway() {
         assert!(String::from_utf8_lossy(&raw).contains("InvalidParameterValue"));
     }
 
-    let long_query = format!(
-        "Action=ReceiveMessage&Version=2012-11-05&ReceiveRequestAttemptId={}",
-        "z".repeat(129)
-    );
     for bad_q in [
-        "Action=ReceiveMessage&Version=2012-11-05&ReceiveRequestAttemptId=",
-        "Action=ReceiveMessage&Version=2012-11-05&ReceiveRequestAttemptId=bad%20id",
-        long_query.as_str(),
+        b"Action=ReceiveMessage&Version=2012-11-05&ReceiveRequestAttemptId=".as_slice(),
+        b"Action=ReceiveMessage&Version=2012-11-05&ReceiveRequestAttemptId=bad%20id".as_slice(),
     ] {
-        let (st, raw) = resp_bytes(
-            Arc::clone(&app)
-                .handle_http_body(signed_sqs_query_req(
-                    "/000000000000/gw-attempt.fifo",
-                    bad_q.as_bytes(),
-                    &ak,
-                    &sk,
-                ))
-                .await,
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad_q}");
+        let (st, raw) = query_call("/000000000000/gw-attempt.fifo", bad_q).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
         let edoc = xmltree::Element::parse(raw.as_slice()).unwrap();
         assert_eq!(
             edoc.get_child("Error")

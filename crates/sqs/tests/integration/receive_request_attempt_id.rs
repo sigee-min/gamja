@@ -1,186 +1,37 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Controlled-clock regression tests for #2684: FIFO `ReceiveRequestAttemptId`
 //! replay, visibility reset, concurrent retry serialization, invalidation,
 //! five-minute window, queue incarnation scoping, timer-retry interaction,
 //! restart/ownership move behavior, and input validation.
 
-use contracts::{
-    slab::SlabPort,
-    sqs::{
-        ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageReq, DeleteQueueReq,
-        GetQueueAttributesReq, PurgeQueueReq, ReceiveMessageReq, SendMessageReq, SqsErrorCode,
-        SqsPort,
-    },
-    table::TablePort,
-    test_support::ContentSlab,
+use crate::support::{ClockEngineHarness, fast_config};
+use contracts::sqs::{
+    ChangeMessageVisibilityReq, DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq,
+    PurgeQueueReq, ReceiveMessageReq, SqsErrorCode, SqsPort,
 };
-use model::Error as ModelError;
-use parking_lot::Mutex;
-use sqs::{SqsConfig, SqsEngine};
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-};
-use table::engine::TableEngine;
+use sqs::SqsConfig;
+use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::Barrier;
-use volume::{Limits, Store, device::Group};
+use volume::Limits;
 
-use model::time::ManualClock;
+struct Harness(ClockEngineHarness);
 
-struct FaultTablePort {
-    inner: Arc<TableEngine>,
-    fail_by_queue: Mutex<HashMap<String, usize>>,
-}
-
-impl FaultTablePort {
-    fn new(inner: Arc<TableEngine>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            fail_by_queue: Mutex::new(HashMap::new()),
-        })
+impl std::ops::Deref for Harness {
+    type Target = ClockEngineHarness;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
-
-    fn fail_next_get_for(&self, queue_name: &str, count: usize) {
-        self.fail_by_queue
-            .lock()
-            .insert(queue_name.to_owned(), count);
-    }
-
-    fn table_port(self: &Arc<Self>) -> Arc<dyn TablePort> {
-        let s = Arc::clone(self);
-        Arc::new(
-            contracts::test_support::HookedTable::new(self.inner.clone()).on_get_settled(
-                move |port, req| {
-                    if let Some(contracts::table::KeyScalar::String(ref sk)) = req.key.sk {
-                        let mut map = s.fail_by_queue.lock();
-                        if let Some(rem) = map.get_mut(sk)
-                            && *rem > 0
-                        {
-                            *rem -= 1;
-                            if *rem == 0 {
-                                map.remove(sk);
-                            }
-                            return Err(ModelError::Io(std::io::Error::other(
-                                "injected transient catalog lookup failure",
-                            )));
-                        }
-                    }
-                    port.get_settled_item(req)
-                },
-            ),
-        )
-    }
-}
-
-struct Harness {
-    _dir: tempfile::TempDir,
-    cell_store: Arc<Store>,
-    slab: Arc<dyn SlabPort>,
-    fault_table: Arc<FaultTablePort>,
-    clock: Arc<ManualClock>,
-    engine: Arc<SqsEngine>,
 }
 
 impl Harness {
     async fn new() -> Self {
-        Self::with_config(SqsConfig {
-            purge_cooldown_secs: 0,
-            ..SqsConfig::default()
-        })
-        .await
+        Self::with_config(fast_config()).await
     }
 
     async fn with_config(config: SqsConfig) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let table_store = Arc::new(
-            Store::new(
-                Group::create_image(dir.path().join("cat.img"), 16 << 20).unwrap(),
-                Limits::default(),
-            )
-            .unwrap(),
-        );
-        let cell_store = Arc::new(
-            Store::new(
-                Group::create_image(dir.path().join("cell.img"), 32 << 20).unwrap(),
-                Limits::default(),
-            )
-            .unwrap(),
-        );
-        let slab: Arc<dyn SlabPort> = Arc::new(ContentSlab::default());
-        let table_engine = Arc::new(TableEngine::new(table_store, Arc::clone(&slab)));
-        let fault_table = FaultTablePort::new(table_engine);
-        let clock = ManualClock::arc(100_000_000);
-        let engine = SqsEngine::open_with_clock(
-            Arc::clone(&cell_store),
-            Arc::clone(&slab),
-            fault_table.table_port(),
-            fault_table.inner.clone(),
-            config,
-            clock.clone(),
-        );
-        engine.shutdown().await;
-        Self {
-            _dir: dir,
-            cell_store,
-            slab,
-            fault_table,
-            clock,
-            engine,
-        }
-    }
-
-    async fn reopen_engine(&self, config: SqsConfig) -> Arc<SqsEngine> {
-        let engine = SqsEngine::open_with_clock(
-            Arc::clone(&self.cell_store),
-            Arc::clone(&self.slab),
-            self.fault_table.table_port(),
-            self.fault_table.inner.clone(),
-            config,
-            self.clock.clone(),
-        );
-        engine.shutdown().await;
-        engine
-    }
-
-    async fn create_fifo(&self, name: &str, extra_attrs: BTreeMap<String, String>) -> String {
-        let mut attrs = extra_attrs;
-        attrs.insert("FifoQueue".into(), "true".into());
-        self.engine
-            .create_queue(&CreateQueueReq {
-                namespace: "root".into(),
-                queue_name: name.into(),
-                attributes: attrs,
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .queue_url
-    }
-
-    async fn create_standard(&self, name: &str) -> String {
-        self.engine
-            .create_queue(&CreateQueueReq {
-                namespace: "root".into(),
-                queue_name: name.into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .queue_url
-    }
-
-    async fn send_fifo(&self, queue_url: &str, group: &str, dedup: &str, body: &str) -> String {
-        self.engine
-            .send_message(&SendMessageReq {
-                queue_url: queue_url.into(),
-                message_body: body.into(),
-                message_group_id: Some(group.into()),
-                message_deduplication_id: Some(dedup.into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .message_id
+        Self(
+            ClockEngineHarness::with_limits_and_config(Limits::default(), config, 100_000_000)
+                .await,
+        )
     }
 
     async fn recv_attempt(
@@ -626,7 +477,7 @@ async fn expired_visibility_during_timer_retry_backoff_never_replays_stale_handl
     // At t=+40s, inject a transient catalog failure so the VisibilityExpire timer
     // enters #2683 retry backoff without transitioning the message back to Ready yet.
     h.clock.advance_ms(30_000);
-    h.fault_table.fail_next_get_for("attempt-backoff.fifo", 1);
+    h.table.fail_next_get_for("attempt-backoff.fifo", 1);
     h.engine.drive_wheel_once();
     assert_eq!(
         h.engine.timer_metrics().pending_retries,

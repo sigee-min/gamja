@@ -23,11 +23,18 @@ def unit_archive_key(unit: str) -> str:
     return unit if unit in FIXED_UNITS else str(unit_package(unit))
 
 
-def binary_archive_key(binary_id: str, binary_name: str, *, metrics_hotpath: bool = True) -> str:
-    """The archive key of one nextest test binary (`<package>[::<target>]`): METRICS_TEST_FILTER
-    binaries belong to the metrics unit, every other binary to its package."""
+def binary_archive_keys(binary_id: str, binary_name: str, *, metrics_hotpath: bool = True) -> tuple[str, ...]:
+    """Archive keys that need one nextest test binary (`<package>[::<target>]`).
+
+    Whole-binary metrics targets belong solely to `METRICS_UNIT`; module-filtered metrics
+    targets belong to both their package and `METRICS_UNIT`; every other binary belongs
+    solely to its package."""
     package = binary_id.split("::", 1)[0]
-    return METRICS_UNIT if metrics_hotpath and (package, binary_name) in METRICS_TARGETS else package
+    if metrics_hotpath:
+        for target_pkg, target_bin, module in METRICS_TARGETS:
+            if (package, binary_name) == (target_pkg, target_bin):
+                return (package, METRICS_UNIT) if module is not None else (METRICS_UNIT,)
+    return (package,)
 
 
 def archive_filterset(units: list[str], *, metrics_hotpath: bool = True) -> str:
@@ -74,15 +81,17 @@ def content_key_sizes(binaries: dict[str, Any], target_dir: pathlib.Path, size: 
     """Uncompressed bytes per archive content key of one build.
 
     `binaries` is the `nextest list --list-type binaries-only` JSON (the archive's
-    `binaries-metadata.json`): test binaries count for `binary_archive_key`, non-test binaries
+    `binaries-metadata.json`): test binaries count for `binary_archive_keys`, non-test binaries
     for their package; each ARCHIVE_INCLUDES path counts for `include:<path>`. `size` measures
     a file or directory (`path_bytes` on the build host)."""
     sizes: dict[str, int] = {}
     package_of: dict[str, str] = {}
     for binary_id, meta in binaries["rust-binaries"].items():
-        key = binary_archive_key(binary_id, meta["binary-name"], metrics_hotpath=metrics_hotpath)
+        keys = binary_archive_keys(binary_id, meta["binary-name"], metrics_hotpath=metrics_hotpath)
         package_of[meta["package-id"]] = binary_id.split("::", 1)[0]
-        sizes[key] = sizes.get(key, 0) + size(pathlib.Path(meta["binary-path"]))
+        binary_bytes = size(pathlib.Path(meta["binary-path"]))
+        for key in keys:
+            sizes[key] = sizes.get(key, 0) + binary_bytes
     for package_id, bins in binaries.get("rust-build-meta", {}).get("non-test-binaries", {}).items():
         package = package_of.get(package_id)
         if package is not None:
@@ -146,13 +155,14 @@ def archive_partition_errors(
         errors.append(f"{len(archived)} shard archives for {len(plan['assignments'])} test jobs")
     owners = archive_owners(plan, metrics_hotpath=metrics_hotpath)
     for binary_id in sorted(built):
-        key = binary_archive_key(binary_id, built[binary_id], metrics_hotpath=metrics_hotpath)
-        expected = owners.get(key, [])
+        keys = binary_archive_keys(binary_id, built[binary_id], metrics_hotpath=metrics_hotpath)
+        expected = sorted({j for key in keys for j in owners.get(key, [])})
         got = [j for j, ids in enumerate(archived, start=1) if binary_id in ids]
-        if not expected and key not in build_only:
-            errors.append(f"test binary `{binary_id}` ({key}) is run by no test job")
+        label = "/".join(keys)
+        if not expected and not set(keys) <= build_only:
+            errors.append(f"test binary `{binary_id}` ({label}) is run by no test job")
         elif got != expected:
-            errors.append(f"test binary `{binary_id}` ({key}) archived in jobs {got}, plan runs it in {expected}")
+            errors.append(f"test binary `{binary_id}` ({label}) archived in jobs {got}, plan runs it in {expected}")
     for job, ids in enumerate(archived, start=1):
         for binary_id in sorted(ids - set(built)):
             errors.append(f"test ({job}) archive holds `{binary_id}`, which the build did not produce")

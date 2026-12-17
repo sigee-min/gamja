@@ -1,162 +1,20 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Deterministic fault-injection regressions for #516: ReceiveMessage, DeleteMessage and
 //! ChangeMessageVisibility publish runtime state (indexes, counters, visibility timers) only after
 //! their durable write commits. A storage failure leaves the runtime exactly as before, a retry
 //! re-attempts the durable operation, and a restarted runtime agrees with the persisted record.
 
-use contracts::sqs::{ReceiveMessageReq, SendMessageReq, SqsErrorCode, SqsMessage, SqsResult};
-use model::{
-    binary::{Endian, seal_versioned_frame},
-    time::Clock,
+use crate::support::{CellHarness, VIS_SECS, body};
+use contracts::sqs::{SendMessageReq, SqsErrorCode, SqsMessage};
+use model::binary::{Endian, seal_versioned_frame};
+use sqs::cell::{
+    codec::{MoveClaim, SQS_CELL_RECORD_MAGIC},
+    store::{msg_key, queue_hash},
 };
-use parking_lot::Mutex;
-use sqs::{
-    catalog::QueueRecord,
-    cell::{
-        QueueRuntime,
-        codec::{MoveClaim, SQS_CELL_RECORD_MAGIC},
-        store::{CellDurableStore, msg_key, queue_hash},
-        wheel::TimingWheel,
-    },
-};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use tokio::sync::Notify;
-use volume::{KvOp, Limits, Store, device::Group};
+use std::time::Duration;
+use volume::KvOp;
 
-const VIS_SECS: u32 = 30;
-/// Large enough to spill to `SlabPort`, so payload release and read failures are observable.
-const BODY_BYTES: usize = 5 * 1024;
-
-use model::time::ManualClock;
-
-/// Refcounted slab whose reads can be failed on demand.
-use contracts::test_support::ContentSlab;
-
-use contracts::test_support::LocalDurability;
-
-struct Harness {
-    _dir: tempfile::TempDir,
-    store: Arc<Store>,
-    slab: Arc<ContentSlab>,
-    writes: Arc<LocalDurability>,
-    clock: Arc<ManualClock>,
-    queue: QueueRecord,
-}
-
-impl Harness {
-    fn new(name: &str, fifo: bool) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            Store::new(
-                Group::create_image(dir.path().join("sqs.img"), 32 << 20).unwrap(),
-                Limits::default(),
-            )
-            .unwrap(),
-        );
-        let now = 1_000_000;
-        Self {
-            _dir: dir,
-            store,
-            slab: Arc::new(ContentSlab::tracking_attempts()),
-            writes: Arc::new(LocalDurability::default()),
-            clock: ManualClock::arc(now),
-            queue: make_queue(name, fifo, now),
-        }
-    }
-
-    /// Open a runtime (a fresh open models a process restart) with its own timing wheel.
-    fn open(&self) -> (QueueRuntime, Arc<Mutex<TimingWheel>>) {
-        let wheel = Arc::new(Mutex::new(TimingWheel::new(self.clock.now_ms())));
-        let durable = CellDurableStore::with_durability(
-            Arc::clone(&self.store),
-            self.slab.clone(),
-            self.writes.clone(),
-        );
-        let clock: Arc<dyn Clock> = self.clock.clone();
-        let rt = QueueRuntime::open(
-            &self.queue,
-            durable,
-            Arc::clone(&wheel),
-            Arc::new(Notify::new()),
-            clock,
-        )
-        .unwrap();
-        (rt, wheel)
-    }
-
-    fn send(&self, rt: &QueueRuntime, body: &str, group: Option<&str>) {
-        rt.send_message(
-            &self.queue,
-            &SendMessageReq {
-                queue_url: self.queue.queue_url.clone(),
-                message_body: body.to_owned(),
-                message_group_id: group.map(str::to_owned),
-                message_deduplication_id: group.map(|_| body[..8].to_owned()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    }
-
-    fn receive(&self, rt: &QueueRuntime, max: u32) -> SqsResult<Vec<SqsMessage>> {
-        rt.try_receive(
-            &self.queue,
-            &ReceiveMessageReq {
-                queue_url: self.queue.queue_url.clone(),
-                max_number_of_messages: Some(max),
-                visibility_timeout: Some(VIS_SECS),
-                attribute_names: vec!["ApproximateReceiveCount".into()],
-                ..Default::default()
-            },
-        )
-    }
-
-    fn advance_secs(&self, secs: u64) {
-        self.clock.advance_secs(secs);
-    }
-
-    /// Fire every due timer of `wheel` against `rt`, returning how many fired.
-    fn fire_due(&self, rt: &QueueRuntime, wheel: &Mutex<TimingWheel>) -> usize {
-        let due = wheel.lock().advance(self.clock.now_ms());
-        for entry in &due {
-            rt.handle_timer_event(&self.queue, entry).unwrap();
-        }
-        due.len()
-    }
-}
-
-fn make_queue(name: &str, fifo: bool, now_ms: u64) -> QueueRecord {
-    QueueRecord {
-        storage_key: format!("root/{name}"),
-        pk: format!("root/{name}"),
-        namespace: "root".into(),
-        queue_name: name.into(),
-        queue_arn: format!("arn:aws:sqs:us-east-1:000000000000:{name}"),
-        queue_url: format!("https://sqs.us-east-1.gamja.local/root/{name}"),
-        fifo,
-        content_based_dedup: false,
-        dedup_scope: "queue".into(),
-        fifo_throughput_limit: "perQueue".into(),
-        delay_seconds: 0,
-        max_message_size: 262_144,
-        message_retention_period: 345_600,
-        receive_wait_time_seconds: 0,
-        visibility_timeout: VIS_SECS,
-        policy: None,
-        redrive_policy: None,
-        redrive_allow_policy: None,
-        tags: BTreeMap::new(),
-        created_ts: now_ms / 1000,
-        last_modified_ts: now_ms / 1000,
-        last_purge_ms: 0,
-        deleting: false,
-        generation: 1,
-        revision: 1,
-    }
-}
-
-fn body(tag: char) -> String {
-    std::iter::repeat_n(tag, BODY_BYTES).collect()
+fn harness(name: &str, fifo: bool) -> CellHarness {
+    CellHarness::new(name, fifo, 32, None)
 }
 
 fn receive_count(msg: &SqsMessage) -> &str {
@@ -165,12 +23,12 @@ fn receive_count(msg: &SqsMessage) -> &str {
 
 #[test]
 fn failed_receive_commit_leaves_fifo_messages_ready_in_order() {
-    let h = Harness::new("recv-commit.fifo", true);
+    let h = harness("recv-commit.fifo", true);
     let (rt, wheel) = h.open();
     h.send(&rt, &body('a'), Some("g"));
     h.send(&rt, &body('b'), Some("g"));
 
-    h.writes
+    h.durability
         .before
         .fail_io_after(0, "injected durable write failure");
     assert!(h.receive(&rt, 10).is_err());
@@ -185,7 +43,7 @@ fn failed_receive_commit_leaves_fifo_messages_ready_in_order() {
         "no visibility timer without a commit"
     );
 
-    h.writes.before.clear();
+    h.durability.before.clear();
     let batch = h.receive(&rt, 10).unwrap();
     let bodies: Vec<char> = batch
         .iter()
@@ -206,7 +64,7 @@ fn failed_receive_commit_leaves_fifo_messages_ready_in_order() {
 
 #[test]
 fn failed_receive_payload_read_leaves_message_ready() {
-    let h = Harness::new("recv-read", false);
+    let h = harness("recv-read", false);
     let (rt, wheel) = h.open();
     h.send(&rt, &body('r'), None);
 
@@ -230,12 +88,12 @@ fn failed_receive_payload_read_leaves_message_ready() {
 
 #[test]
 fn failed_delete_keeps_receipt_retryable_and_restart_agrees_with_store() {
-    let h = Harness::new("delete-fail", false);
+    let h = harness("delete-fail", false);
     let (rt, wheel) = h.open();
     h.send(&rt, &body('d'), None);
     let receipt = h.receive(&rt, 1).unwrap().remove(0).receipt_handle;
 
-    h.writes
+    h.durability
         .before
         .fail_io_after(0, "injected durable write failure");
     assert!(rt.delete_message(&h.queue, &receipt).is_err());
@@ -252,7 +110,7 @@ fn failed_delete_keeps_receipt_retryable_and_restart_agrees_with_store() {
     assert_eq!(restarted.approximate_counts(), (0, 1, 0));
     drop(restarted);
 
-    h.writes.before.clear();
+    h.durability.before.clear();
     rt.delete_message(&h.queue, &receipt).unwrap();
     rt.delete_message(&h.queue, &receipt).unwrap();
     assert_eq!(rt.approximate_counts(), (0, 0, 0));
@@ -278,12 +136,12 @@ fn failed_delete_keeps_receipt_retryable_and_restart_agrees_with_store() {
 
 #[test]
 fn failed_change_visibility_preserves_prior_timer_and_durable_deadline() {
-    let h = Harness::new("visibility-fail", false);
+    let h = harness("visibility-fail", false);
     let (rt, wheel) = h.open();
     h.send(&rt, &body('v'), None);
     let receipt = h.receive(&rt, 1).unwrap().remove(0).receipt_handle;
 
-    h.writes
+    h.durability
         .before
         .fail_io_after(0, "injected durable write failure");
     assert!(rt.change_visibility(&h.queue, &receipt, 600).is_err());
@@ -294,7 +152,7 @@ fn failed_change_visibility_preserves_prior_timer_and_durable_deadline() {
         1,
         "prior visibility timer kept"
     );
-    h.writes.before.clear();
+    h.durability.before.clear();
 
     // A restart reloads the original durable deadline, not the failed extension.
     let (restarted, restarted_wheel) = h.open();
@@ -314,7 +172,7 @@ fn failed_change_visibility_preserves_prior_timer_and_durable_deadline() {
 
 #[test]
 fn committed_change_visibility_swaps_timer_and_zero_timeout_requeues() {
-    let h = Harness::new("visibility-ok", false);
+    let h = harness("visibility-ok", false);
     let (rt, wheel) = h.open();
     h.send(&rt, &body('s'), None);
     let receipt = h.receive(&rt, 1).unwrap().remove(0).receipt_handle;
@@ -341,7 +199,7 @@ fn committed_change_visibility_swaps_timer_and_zero_timeout_requeues() {
 
 #[test]
 fn standard_sends_ignore_the_public_deduplication_id() {
-    let h = Harness::new("std-public-dedup", false);
+    let h = harness("std-public-dedup", false);
     let (rt, _) = h.open();
     let mut req = SendMessageReq {
         queue_url: h.queue.queue_url.clone(),
@@ -379,7 +237,7 @@ fn standard_sends_ignore_the_public_deduplication_id() {
 
 #[test]
 fn reopens_inflight_message_with_explicit_receipt_and_no_move_claim() {
-    let h = Harness::new("inflight-receipt", false);
+    let h = harness("inflight-receipt", false);
     let payload = br#"{"Message":{
         "seq":42,"cell":3,"message_id":"inflight-message","sent_ts_ms":1000000,
         "visible_at_ms":1030000,"receive_count":1,
@@ -410,7 +268,7 @@ fn reopens_inflight_message_with_explicit_receipt_and_no_move_claim() {
 
     let receipt = format!("{}:3:42:1", model::hex::encode(h.queue.pk.as_bytes()));
     reopened.change_visibility(&h.queue, &receipt, 60).unwrap();
-    let durable = CellDurableStore::new(h.store.clone(), h.slab.clone());
+    let durable = h.durable();
     let updated = durable.get_message(&qhash, 3, 42).unwrap().unwrap();
     assert_eq!(updated.receipt_gen, 1);
     assert_eq!(updated.move_claim, MoveClaim::None);
@@ -422,7 +280,7 @@ fn reopens_inflight_message_with_explicit_receipt_and_no_move_claim() {
 
 #[test]
 fn persisted_receipt_gen_preserves_active_receipt_and_fences_prior_receipt_across_restart() {
-    let h = Harness::new("receipt-gen-restart", false);
+    let h = harness("receipt-gen-restart", false);
     let (rt, wheel) = h.open();
     h.send(&rt, &body('g'), None);
 

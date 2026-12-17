@@ -1,14 +1,10 @@
 //! End-to-end tests for Phase S9 (#1508): Event Trigger Drivers (SQS, S3 Object Events,
 //! Table Streams, Schedules) with OnFailure Routing, signed commit fencing, crash resume,
 //! and S3 destination authorization prerequisite.
-#![forbid(unsafe_code)]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 
-#[allow(dead_code)]
-#[path = "integration/cluster.rs"]
-mod cluster;
-#[path = "integration/stack_support.rs"]
-mod stack_support;
+use crate::common::{cluster, stack_support};
+use crate::sandbox_worker;
+use crate::support::zip_bytes;
 
 use async_trait::async_trait;
 use auth::authz::{ActorAuthority, UpsertNamespaceInput};
@@ -29,7 +25,6 @@ use function::{
         table_stream::TableStreamPoller,
     },
     ports::{AsyncInvocationQueue, EventSourceMappingStore},
-    runtime::SandboxWorkerSpec,
     store::{PlatformFunctionMetadataStore, SqsAsyncInvocationQueue},
 };
 use gamja_agent::{AgentNode, test_support::replicated_pair};
@@ -57,7 +52,6 @@ use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use model::time::{Clock, now_ms};
 use parking_lot::Mutex;
-use rawzip::ZipArchiveWriter;
 use serde_json::{Value, json};
 use stack::engine::*;
 use stack_client::{DriverSet, StackRegistryClient};
@@ -67,7 +61,6 @@ use stack_support::{
 };
 use std::{
     collections::BTreeMap,
-    io::Write,
     net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc,
@@ -88,30 +81,8 @@ use transport::{
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const REGION: &str = "us-east-1";
-const WORKER_ENV: &str = "GAMJA_STACK_TRIGGERS_SANDBOX_WORKER";
 const EXEC_ROLE_NAME: &str = "lambda-exec";
 const ADMIN_PASSWORD: &str = "Stack-Triggers-E2E-Password-1234!";
-
-fn sandbox_worker() -> SandboxWorkerSpec {
-    SandboxWorkerSpec {
-        program: std::env::current_exe().unwrap(),
-        args: ["--exact", "sandbox_worker_entry", "--nocapture"]
-            .map(String::from)
-            .into(),
-        denied_read_paths: Vec::new(),
-        extra_env: vec![(WORKER_ENV.into(), "1".into())],
-    }
-}
-
-#[test]
-fn sandbox_worker_entry() {
-    if std::env::var_os(WORKER_ENV).is_some() {
-        assert_eq!(
-            function::runtime::run_sandbox_worker_stdio(),
-            std::process::ExitCode::SUCCESS
-        );
-    }
-}
 
 #[derive(Default)]
 struct RequestLog(Mutex<Vec<(String, String, Option<Action>)>>);
@@ -144,20 +115,6 @@ impl RequestSigner for RequestLog {
         ));
         auth::sigv4::SigV4Signer.sign(req, creds, region, service, seconds)
     }
-}
-
-fn zip_bytes(files: &[(&str, &str)]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let mut archive = ZipArchiveWriter::new(&mut buf);
-    for (name, content) in files {
-        let (mut entry, config) = archive.new_file(name).start().unwrap();
-        let mut writer = config.wrap(&mut entry);
-        writer.write_all(content.as_bytes()).unwrap();
-        let (_, desc) = writer.finish().unwrap();
-        entry.finish(desc).unwrap();
-    }
-    archive.finish().unwrap();
-    buf
 }
 
 fn target() -> StackTarget {
@@ -664,7 +621,7 @@ trust = {{ document = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow",
         self.api
             .call(
                 ServiceId::S3,
-                Request::put(format!("/{}/{key}", self.code_bucket)).body(Bytes::from(zip))?,
+                Request::put(format!("/{}/{key}", self.code_bucket)).body(zip)?,
             )
             .await?;
         Ok((self.code_bucket.clone(), key.to_owned()))

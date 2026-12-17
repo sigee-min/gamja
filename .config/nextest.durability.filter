@@ -87,3 +87,4 @@
   | test(/^runtime::quota::durability_tests::/)
 ))
 | (package(registry) & kind(lib) & test(/^storage::repos::tests::retirement::/))
+| (package(sqs) & binary(integration) & test(/^durable_failure_consistency::/))

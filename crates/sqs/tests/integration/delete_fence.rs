@@ -1,15 +1,15 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Barrier-controlled regression tests proving `SqsEngine::delete_queue` fences concurrent
 //! opens and in-flight runtime writes before purging and releasing the MicroStore route pin,
 //! and preserves a durable `deleting` tombstone for retryable cleanup across failures/restarts.
 
+use crate::support::{apply_tkv1, count_sqs_kv_keys, create_store, open_engine_with_router};
 use contracts::{
     sqs::{
         CreateQueueReq, DeleteQueueReq, GetQueueUrlReq, ListQueuesReq, SendMessageReq,
         SetQueueAttributesReq, SqsErrorCode, SqsPort,
     },
     storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
-    table::{PlatformTableEnsurePort, TablePort},
+    test_support::ContentSlab,
 };
 use model::{Error, Result};
 use parking_lot::Mutex;
@@ -20,12 +20,9 @@ use std::{
         Arc, Barrier,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 use table::engine::TableEngine;
-use volume::{KvGuard, KvOp, Limits, Store, device::Group};
-
-use contracts::test_support::ContentSlab;
+use volume::Store;
 
 struct BarrierDurability {
     store: Arc<Store>,
@@ -48,21 +45,6 @@ impl BarrierDurability {
         *self.put_entered.lock() = Some(entered);
         *self.put_release.lock() = Some(release);
     }
-
-    fn apply_tkv1(store: &Store, encoded_ops: &[u8]) -> Result<bool> {
-        let decoded = decode_tkv1_ops(encoded_ops, &Tkv1Limits::default(), |_| true)?;
-        let mut guards = Vec::new();
-        let mut ops = Vec::new();
-        for op in &decoded {
-            match op {
-                KvBatchOp::Put(k, v) => ops.push(KvOp::Put(k, v)),
-                KvBatchOp::Delete(k) => ops.push(KvOp::Delete(k)),
-                KvBatchOp::AssertAbsent(k) => guards.push(KvGuard::Absent(k)),
-                KvBatchOp::AssertEq(k, v) => guards.push(KvGuard::Equal(k, v)),
-            }
-        }
-        store.commit_kv_ops_checked(&guards, &ops, Duration::from_secs(5))
-    }
 }
 
 impl KvDurabilityPort for BarrierDurability {
@@ -71,7 +53,7 @@ impl KvDurabilityPort for BarrierDurability {
     }
 
     fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
-        Self::apply_tkv1(&self.store, encoded_ops)
+        apply_tkv1(&self.store, encoded_ops)
     }
 
     fn commit_conditional_kv_ops(
@@ -87,7 +69,7 @@ impl KvDurabilityPort for BarrierDurability {
                 release.wait();
             }
         }
-        let applied = Self::apply_tkv1(&self.store, encoded_ops)?;
+        let applied = apply_tkv1(&self.store, encoded_ops)?;
         Ok(if applied {
             KvCommitStatus::Committed
         } else {
@@ -143,35 +125,19 @@ impl SqsStoreRouter for InstrumentedSqsRouter {
     }
 }
 
-fn count_sqs_kv_keys(store: &Store) -> usize {
-    let snap = store.snapshot().unwrap();
-    snap.scan_prefix(contracts::storage::SQS_CELL_PREFIX, None, 128)
-        .unwrap()
-        .entries
-        .len()
-}
-
 fn open_engine(
     store: Arc<Store>,
     router: Arc<InstrumentedSqsRouter>,
     slab: Arc<ContentSlab>,
 ) -> Arc<SqsEngine> {
-    let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
-    let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
-    let table_port: Arc<dyn TablePort> = table;
-    SqsEngine::open_with_router(router, slab, table_port, ensure, SqsConfig::default())
+    let table = Arc::new(TableEngine::new(store, slab.clone()));
+    open_engine_with_router(router, slab, table, SqsConfig::default())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn barrier_controlled_inflight_send_and_delete_leaves_zero_residual_messages_or_pins() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        Store::new(
-            Group::create_image(dir.path().join("sqs-fence.img"), 64 << 20).unwrap(),
-            Limits::default(),
-        )
-        .unwrap(),
-    );
+    let store = create_store(dir.path(), "sqs-fence.img", 64);
     let slab = Arc::new(ContentSlab::default());
     let router = InstrumentedSqsRouter::new(Arc::clone(&store));
     let engine = open_engine(Arc::clone(&store), Arc::clone(&router), Arc::clone(&slab));
@@ -296,13 +262,7 @@ async fn barrier_controlled_inflight_send_and_delete_leaves_zero_residual_messag
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_senders_racing_delete_never_leave_orphan_pin_or_messages() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        Store::new(
-            Group::create_image(dir.path().join("sqs-storm.img"), 64 << 20).unwrap(),
-            Limits::default(),
-        )
-        .unwrap(),
-    );
+    let store = create_store(dir.path(), "sqs-storm.img", 64);
     let slab = Arc::new(ContentSlab::default());
     let router = InstrumentedSqsRouter::new(Arc::clone(&store));
     let engine = open_engine(Arc::clone(&store), Arc::clone(&router), Arc::clone(&slab));
@@ -364,14 +324,7 @@ async fn concurrent_senders_racing_delete_never_leave_orphan_pin_or_messages() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_unpin_keeps_durable_deleting_state_across_restart_until_retry_succeeds() {
     let dir = tempfile::tempdir().unwrap();
-    let img = dir.path().join("sqs-retry.img");
-    let store = Arc::new(
-        Store::new(
-            Group::create_image(&img, 64 << 20).unwrap(),
-            Limits::default(),
-        )
-        .unwrap(),
-    );
+    let store = create_store(dir.path(), "sqs-retry.img", 64);
     let slab = Arc::new(ContentSlab::default());
     let router = InstrumentedSqsRouter::new(Arc::clone(&store));
     let engine = open_engine(Arc::clone(&store), Arc::clone(&router), Arc::clone(&slab));
