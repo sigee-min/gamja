@@ -268,26 +268,55 @@ impl AgentConfig {
         }
         if env.has(env::CONTROLLER) {
             let boot = BootstrapConfig::from_env_with(env.getter())?;
-            if let BootstrapMode::Cluster {
-                controller_seeds,
-                join_token,
-                pki_dir,
-                node_id,
-                dns_names,
-                ip_addrs,
-                renew_before_secs,
-                ..
-            } = boot.mode
-            {
-                self.identity.node_id = node_id;
-                self.cluster = Some(ClusterConfig {
+            match boot.mode {
+                BootstrapMode::Cluster {
                     controller_seeds,
-                    join_token: join_token.map(|t| contracts::SecretString::new(t.as_str())),
+                    join_token,
                     pki_dir,
+                    node_id,
                     dns_names,
                     ip_addrs,
                     renew_before_secs,
-                });
+                    ..
+                } => {
+                    self.identity.node_id = node_id;
+                    self.cluster = Some(ClusterConfig {
+                        controller_seeds,
+                        join_token: join_token.map(|t| contracts::SecretString::new(t.as_str())),
+                        pki_dir,
+                        dns_names,
+                        ip_addrs,
+                        renew_before_secs,
+                    });
+                }
+                BootstrapMode::ClusterK8s {
+                    controller_seeds,
+                    pki_dir,
+                    node_id,
+                    dns_names,
+                    ip_addrs,
+                    renew_before_secs,
+                    ..
+                } => {
+                    self.identity.node_id = node_id;
+                    self.cluster = Some(ClusterConfig {
+                        controller_seeds,
+                        join_token: None,
+                        pki_dir,
+                        dns_names,
+                        ip_addrs,
+                        renew_before_secs,
+                    });
+                }
+                BootstrapMode::DirectAgent { .. } => {}
+            }
+        }
+        if let Some(cluster) = self.cluster.as_mut() {
+            if let Some(raw) = env.get(env::CERT_DNS) {
+                cluster.dns_names = model::text::split_csv(&raw);
+            }
+            if let Some(raw) = env.get(env::CERT_IPS) {
+                cluster.ip_addrs = model::text::split_csv(&raw);
             }
         }
         Ok(())

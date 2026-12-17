@@ -323,4 +323,67 @@ mod tests {
                 .contains("cdc_retention_ms must be positive")
         );
     }
+
+    #[test]
+    fn agent_config_applies_cert_sans_to_file_cluster_and_k8s_env_bootstrap() {
+        // Helm agent.toml defines [cluster] without GAMJA_CONTROLLER in env; GAMJA_CERT_IPS must
+        // still override cluster.ip_addrs so the enrolled leaf cert carries the Pod IP SAN.
+        let mut cfg: AgentConfig = toml::from_str(
+            r#"
+devices = ["/var/lib/gamja/data/pool.img"]
+rpc_bind = "0.0.0.0:7000"
+[cluster]
+controller_seeds = ["https://gamja-controller.gamja-control.svc.cluster.local:7443"]
+pki_dir = "/run/gamja/pki"
+dns_names = ["gamja-agent", "gamja-agent-headless"]
+"#,
+        )
+        .unwrap();
+        cfg.apply_env_with(|k| match k {
+            "GAMJA_NODE_ID" => Some("gamja-agent-0".into()),
+            "GAMJA_CERT_IPS" => Some("10.244.0.31".into()),
+            "GAMJA_AGENT_ADVERTISE" => Some("10.244.0.31:7000".into()),
+            _ => None,
+        })
+        .unwrap();
+        cfg.validate().unwrap();
+        let boot = cfg.build_bootstrap_config().unwrap().unwrap();
+        match boot.mode {
+            BootstrapMode::Cluster {
+                node_id,
+                dns_names,
+                ip_addrs,
+                ..
+            } => {
+                assert_eq!(node_id, "gamja-agent-0");
+                assert_eq!(dns_names, vec!["gamja-agent", "gamja-agent-headless"]);
+                assert_eq!(ip_addrs, vec!["10.244.0.31"]);
+            }
+            other => panic!("expected Cluster bootstrap mode, got {other:?}"),
+        }
+
+        // Env-only K8s SA enrollment (BootstrapMode::ClusterK8s) also populates cluster config.
+        let pin = "88fc1a9baab06e408ed3d7316dad579f12ca661ba9a49392ba69980c8f6a6765";
+        let env_cfg = AgentConfig::from_env_with(|k| match k {
+            "GAMJA_DEVICES" => Some("/var/lib/gamja/data/pool.img".into()),
+            "GAMJA_NODE_ID" => Some("gamja-agent-0".into()),
+            "GAMJA_CONTROLLER" => {
+                Some("https://gamja-controller.gamja-control.svc.cluster.local:7443".into())
+            }
+            "GAMJA_K8S_SA_TOKEN_FILE" => {
+                Some("/var/run/secrets/gamja.io/serviceaccount/token".into())
+            }
+            "GAMJA_CA_SHA256_PIN" => Some(pin.into()),
+            "GAMJA_CERT_DNS" => Some("gamja-agent,gamja-agent-headless".into()),
+            "GAMJA_CERT_IPS" => Some("10.244.0.31".into()),
+            _ => None,
+        })
+        .unwrap();
+        let cluster = env_cfg.cluster.as_ref().expect("cluster config populated");
+        assert_eq!(
+            cluster.dns_names,
+            vec!["gamja-agent", "gamja-agent-headless"]
+        );
+        assert_eq!(cluster.ip_addrs, vec!["10.244.0.31"]);
+    }
 }
