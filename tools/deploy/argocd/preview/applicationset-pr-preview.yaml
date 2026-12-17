@@ -1,0 +1,49 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: pr-previews
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - pullRequest:
+        requeueAfterSeconds: 120
+        github:
+          owner: example-org
+          repo: shop
+          tokenRef:
+            secretName: github-token
+            key: token
+  template:
+    metadata:
+      name: 'pr-{{.number}}'
+      labels:
+        app.kubernetes.io/part-of: gamja-preview
+        gamja.io/pr: '{{.number}}'
+    spec:
+      project: default
+      source:
+        repoURL: https://github.com/example-org/shop.git
+        targetRevision: '{{.head_sha}}'
+        path: deploy/preview/overlay
+        kustomize:
+          patches:
+            - target:
+                group: stack.gamja.io
+                version: v1alpha1
+                kind: GamjaPreview
+                name: pr-preview
+              patch: |
+                - op: replace
+                  path: /spec/branch
+                  value: pr-{{.number}}
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: 'preview-{{.number}}'
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true

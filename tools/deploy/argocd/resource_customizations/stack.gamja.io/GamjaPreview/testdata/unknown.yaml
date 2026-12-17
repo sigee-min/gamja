@@ -1,0 +1,10 @@
+apiVersion: stack.gamja.io/v1alpha1
+kind: GamjaPreview
+metadata:
+  name: pr-42
+  generation: 1
+status:
+  observedGeneration: 1
+  conditions:
+    - type: Synced
+      status: Unknown

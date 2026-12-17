@@ -217,29 +217,122 @@ fn preview_crd_golden_and_shop() {
 fn argo_health_cases() -> Result<(), Box<dyn std::error::Error>> {
     use mlua::{Lua, LuaSerdeExt};
     let root = std::path::Path::new("../../tools/deploy/argocd");
-    let dir = root.join("resource_customizations/stack.gamja.io/GamjaStack");
-    let script = read_text(&dir.join("health.lua"), MAX_CONFIG_BYTES)?;
     let read = |path: std::path::PathBuf| {
         serde_yaml_ng::from_str::<Value>(&read_text(&path, MAX_CONFIG_BYTES).expect("read fixture"))
     };
     let cm = read(root.join("argocd-cm.yaml"))?;
-    assert_eq!(
-        cm["data"]["resource.customizations.health.stack.gamja.io_GamjaStack"],
-        script
-    );
-    let cases = read(dir.join("health_test.yaml"))?;
-    let cases = cases["tests"].as_array().expect("health cases");
-    assert_eq!(
-        cases.len(),
-        std::fs::read_dir(dir.join("testdata"))?.count()
-    );
     let lua = Lua::new();
-    for case in cases {
-        let path = case["inputPath"].as_str().expect("fixture path");
-        lua.globals()
-            .set("obj", lua.to_value(&read(dir.join(path))?)?)?;
-        let result: Value = lua.from_value(lua.load(&script).eval()?)?;
-        assert_eq!(result, case["healthStatus"], "{path}");
+    for kind in ["GamjaStack", "GamjaPreview"] {
+        let dir = root.join(format!("resource_customizations/stack.gamja.io/{kind}"));
+        let script = read_text(&dir.join("health.lua"), MAX_CONFIG_BYTES)?;
+        let key = format!("resource.customizations.health.stack.gamja.io_{kind}");
+        assert_eq!(cm["data"][&key], script, "argocd-cm mismatch for {kind}");
+        let cases = read(dir.join("health_test.yaml"))?;
+        let cases = cases["tests"].as_array().expect("health cases");
+        assert_eq!(
+            cases.len(),
+            std::fs::read_dir(dir.join("testdata"))?.count(),
+            "untested fixture in {kind}"
+        );
+        for case in cases {
+            let path = case["inputPath"].as_str().expect("fixture path");
+            lua.globals()
+                .set("obj", lua.to_value(&read(dir.join(path))?)?)?;
+            let result: Value = lua.from_value(lua.load(&script).eval()?)?;
+            assert_eq!(result, case["healthStatus"], "{kind}/{path}");
+        }
     }
+    Ok(())
+}
+
+#[test]
+fn argo_preview_blueprint_validates() -> Result<(), Box<dyn std::error::Error>> {
+    use serde::Deserialize;
+    let root = std::path::Path::new("../../tools/deploy/argocd/preview");
+    let parse_docs = |rel: &str| -> Vec<Value> {
+        let text = read_text(&root.join(rel), MAX_CONFIG_BYTES).expect("read blueprint");
+        serde_yaml_ng::Deserializer::from_str(&text)
+            .map(|doc| Value::deserialize(doc).expect("valid yaml"))
+            .collect()
+    };
+
+    let appset = &parse_docs("applicationset-pr-preview.yaml")[0];
+    assert_eq!(appset["kind"], "ApplicationSet");
+    assert_eq!(
+        appset["spec"]["generators"][0]["pullRequest"]["requeueAfterSeconds"],
+        120
+    );
+    assert_eq!(
+        appset["spec"]["template"]["spec"]["syncPolicy"]["automated"]["prune"],
+        true
+    );
+    assert_eq!(
+        appset["spec"]["template"]["spec"]["syncPolicy"]["automated"]["selfHeal"],
+        true
+    );
+
+    let kustomization = &parse_docs("overlay/kustomization.yaml")[0];
+    assert_eq!(
+        kustomization["resources"],
+        json!(["enrollment.yaml", "preview.yaml", "app.yaml"])
+    );
+
+    let enrollment = parse_docs("overlay/enrollment.yaml");
+    assert_eq!(enrollment.len(), 4);
+    for doc in &enrollment {
+        assert_eq!(
+            doc["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"],
+            "-2"
+        );
+    }
+
+    let preview = &parse_docs("overlay/preview.yaml")[0];
+    assert_eq!(preview["kind"], "GamjaPreview");
+    assert_eq!(
+        preview["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"],
+        "-1"
+    );
+    let schema = &preview_crd()["spec"]["versions"][0]["schema"]["openAPIV3Schema"];
+    jsonschema::validate(schema, preview).expect("blueprint preview.yaml matches CRD");
+
+    let app_docs = parse_docs("overlay/app.yaml");
+    let deploy = &app_docs[0];
+    assert_eq!(deploy["kind"], "Deployment");
+    assert_eq!(
+        deploy["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"],
+        "0"
+    );
+    let pod_spec = &deploy["spec"]["template"]["spec"];
+    assert_eq!(
+        pod_spec["serviceAccountName"],
+        preview["spec"]["appServiceAccount"]
+    );
+    assert_eq!(pod_spec["automountServiceAccountToken"], false);
+    let container = &pod_spec["containers"][0];
+    assert_eq!(
+        container["envFrom"][0]["configMapRef"]["name"],
+        format!("{}-gamja", preview["metadata"]["name"].as_str().unwrap())
+    );
+    let mount_path = container["volumeMounts"][0]["mountPath"].as_str().unwrap();
+    let token_path =
+        pod_spec["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"]["path"]
+            .as_str()
+            .unwrap();
+    assert_eq!(
+        format!("{mount_path}/{token_path}"),
+        stack::outputs::PREVIEW_WEB_IDENTITY_TOKEN_FILE
+    );
+    let raw_app = read_text(&root.join("overlay/app.yaml"), MAX_CONFIG_BYTES)?;
+    assert!(!raw_app.contains("AWS_ACCESS_KEY_ID"));
+    assert!(!raw_app.contains("AWS_SECRET_ACCESS_KEY"));
+
+    let plugin = &parse_docs("plugin.yaml")[0];
+    assert_eq!(plugin["kind"], "ConfigManagementPlugin");
+    assert!(
+        plugin["spec"]["generate"]["args"][0]
+            .as_str()
+            .unwrap()
+            .contains("gamja stack export --format k8s --kind preview")
+    );
     Ok(())
 }

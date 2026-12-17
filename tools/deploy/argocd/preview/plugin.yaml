@@ -1,0 +1,34 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ConfigManagementPlugin
+metadata:
+  name: gamja-preview
+spec:
+  version: v1.0
+  discover:
+    fileName: gamja.toml
+  generate:
+    command: [sh, -ceu]
+    args:
+      - |
+        name="${ARGOCD_ENV_GAMJA_PREVIEW_NAME:-${ARGOCD_APP_NAME}}"
+        ns="${ARGOCD_APP_NAMESPACE:-default}"
+        branch="${ARGOCD_ENV_GAMJA_BRANCH:-${name}}"
+        sa="${ARGOCD_ENV_GAMJA_APP_SA:-shop}"
+        ttl="${ARGOCD_ENV_GAMJA_TTL:-168h}"
+        set -- gamja stack export --format k8s --kind preview \
+          --name "${name}" \
+          --k8s-namespace "${ns}" \
+          --branch "${branch}" \
+          --app-service-account "${sa}" \
+          --ttl "${ttl}" \
+          -f gamja.toml
+        if [ -n "${ARGOCD_ENV_GAMJA_BASE:-}" ]; then
+          set -- "$@" --base "${ARGOCD_ENV_GAMJA_BASE}"
+        fi
+        if [ -n "${ARGOCD_ENV_GAMJA_ROLE_ARN:-}" ]; then
+          set -- "$@" --role-arn "${ARGOCD_ENV_GAMJA_ROLE_ARN}"
+        fi
+        if [ -n "${ARGOCD_ENV_GAMJA_PACKAGE_BUCKET:-}" ]; then
+          set -- "$@" --package-bucket "${ARGOCD_ENV_GAMJA_PACKAGE_BUCKET}"
+        fi
+        exec "$@"

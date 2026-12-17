@@ -1,0 +1,32 @@
+apiVersion: stack.gamja.io/v1alpha1
+kind: GamjaPreview
+metadata:
+  name: pr-preview
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  base: shop
+  branch: pr-preview
+  appServiceAccount: shop
+  ttl: 168h
+  stack:
+    apiVersion: stack.gamja.io/v1alpha1
+    name: shop
+    account: acme
+    roleArn: arn:gamja:iam::acme:role/GamjaPreviewDeployer
+    tables:
+      items:
+        partitionKey:
+          name: pk
+          type: S
+    iam:
+      policies:
+        app-read: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:GetItem","dynamodb:PutItem"],"Resource":["ref:table.items"]}]}'
+      roles:
+        app:
+          policies:
+            - app-read
+          trust:
+            document: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Gamja":"acme"},"Action":"sts:AssumeRole"}]}'
+    outputs:
+      appRole: app
