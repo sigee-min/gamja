@@ -193,7 +193,7 @@ fn build_app(
         backend,
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(authority))),
         Some(Arc::new(
-            super::data_api_plane_isolation::StubSecretResolver,
+            gamja_gw_rdb::test_support::StubSecretResolver::role_from_arn(),
         )),
         DataApiOptions {
             cluster: "default".into(),

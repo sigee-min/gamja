@@ -1252,29 +1252,7 @@ mod tests {
         assert_eq!(backend.calls.load(AtomicOrdering::Acquire), 1);
     }
 
-    struct NoopBackend;
-    impl ClusterBackend for NoopBackend {
-        fn execute_tier0<'a>(
-            &'a self,
-            _: &'a Tier0Tool,
-        ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
-        }
-        fn execute_tier1<'a>(
-            &'a self,
-            _: &'a Tier1Action,
-            _: &'a ExecutionContext,
-        ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
-        }
-        fn execute_tier2_approved<'a>(
-            &'a self,
-            _: &'a Tier2Action,
-            _: &'a ExecutionContext,
-        ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
-        }
-    }
+    use crate::engine::test_support::NoopBackend;
 
     fn durable_engine(store: &Arc<PlatformTableAutopilotStore>) -> AutopilotEngine {
         AutopilotEngine::with_durability(

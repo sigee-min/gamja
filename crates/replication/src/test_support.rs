@@ -1,4 +1,10 @@
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, dead_code)]
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::expect_used,
+    clippy::unwrap_used,
+    dead_code
+)]
 use super::*;
 use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
@@ -122,15 +128,15 @@ pub(crate) fn make_target(idx: u8, rack: &str) -> ReplicaTarget {
     )
 }
 
-pub(crate) fn sim_offline(msg: &str) -> Error {
+pub fn sim_offline(msg: &str) -> Error {
     Error::Io(std::io::Error::new(
         std::io::ErrorKind::ConnectionRefused,
         msg,
     ))
 }
 
-pub(crate) struct FaultyQuorumPeer {
-    pub(crate) replica: ReplicaId,
+pub struct FaultyQuorumPeer {
+    pub replica: ReplicaId,
     inner: Mutex<Option<Arc<dyn QuorumReplica>>>,
     offline: AtomicBool,
     delay_ms: AtomicU64,
@@ -138,7 +144,7 @@ pub(crate) struct FaultyQuorumPeer {
 }
 
 impl FaultyQuorumPeer {
-    pub(crate) fn new(inner: Arc<dyn QuorumReplica>) -> Arc<Self> {
+    pub fn new(inner: Arc<dyn QuorumReplica>) -> Arc<Self> {
         Arc::new(Self {
             replica: inner.replica_id(),
             inner: Mutex::new(Some(inner)),
@@ -146,6 +152,23 @@ impl FaultyQuorumPeer {
             delay_ms: AtomicU64::new(0),
             force_stale_term: AtomicU64::new(0),
         })
+    }
+
+    pub fn detach(&self) {
+        self.set_offline(true);
+        *self.inner.lock().unwrap() = None;
+    }
+
+    pub fn set_offline(&self, v: bool) {
+        self.offline.store(v, Ordering::Release);
+    }
+
+    pub fn set_delay_ms(&self, ms: u64) {
+        self.delay_ms.store(ms, Ordering::Release);
+    }
+
+    pub fn set_force_stale_term(&self, term: u64) {
+        self.force_stale_term.store(term, Ordering::Release);
     }
 
     fn inner_arc(&self) -> Result<Arc<dyn QuorumReplica>> {
@@ -234,6 +257,7 @@ pub(crate) fn dummy_batch(
     }
 }
 
+#[cfg(test)]
 pub(crate) use model::time::ManualClock;
 
 /// Real embedded `volume::journal::approval` port backed by an on-disk [`Store`].

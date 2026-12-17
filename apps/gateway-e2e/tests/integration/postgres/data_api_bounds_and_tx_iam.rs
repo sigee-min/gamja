@@ -22,6 +22,7 @@ use gamja_gw_rdb::{
         secret::{ResolvedDbSecret, SecretLookupCreds, SecretResolver},
         tx_token::encode_tx_token,
     },
+    test_support::StubSecretResolver,
 };
 use gateway_kit::{PlaneIsolation, PlaneIsolationLimits, plane::PlaneClass};
 use http::{Request, StatusCode, header};
@@ -600,25 +601,6 @@ async fn read_json_body(resp: http::Response<Full<Bytes>>) -> serde_json::Value 
     serde_json::from_slice(&bytes).unwrap()
 }
 
-struct StubSecretResolver;
-
-impl SecretResolver for StubSecretResolver {
-    fn resolve_db_secret<'a>(
-        &'a self,
-        _secret_arn: &'a str,
-        _creds: &'a SecretLookupCreds,
-    ) -> Pin<
-        Box<dyn Future<Output = std::result::Result<ResolvedDbSecret, DataApiError>> + Send + 'a>,
-    > {
-        Box::pin(async {
-            Ok(ResolvedDbSecret {
-                username: "app".into(),
-                password: Zeroizing::new("pw".into()),
-            })
-        })
-    }
-}
-
 fn bounded_slot_app(
     authority: Arc<auth::Authority>,
     backend: Arc<dyn RdbPort>,
@@ -626,7 +608,7 @@ fn bounded_slot_app(
     RdsDataApiApp::new(
         backend,
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(authority))),
-        Some(Arc::new(StubSecretResolver)),
+        Some(Arc::new(StubSecretResolver::fixed("app", "pw"))),
         DataApiOptions {
             cluster: "default".into(),
             tx_token_key: Zeroizing::new([0x66u8; 32]),

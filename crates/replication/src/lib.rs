@@ -46,8 +46,8 @@ mod election_tests;
 mod log_archive_tests;
 #[cfg(all(test, feature = "tier2-slab"))]
 mod orphan_gc_tests;
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 use std::time::Duration;
 

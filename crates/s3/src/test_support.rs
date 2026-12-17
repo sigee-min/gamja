@@ -144,4 +144,34 @@ impl crate::CredentialProvider for AllowAllTestProvider {
 }
 
 #[cfg(feature = "test-support")]
+impl crate::notification::SqsEventDispatcher for contracts::test_support::RecordingSqs {
+    fn dispatch_event(
+        &self,
+        queue_arn: String,
+        bucket: String,
+        body_json: String,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+        let res = self.record_message(contracts::sqs::SendMessageReq {
+            queue_url: queue_arn,
+            message_body: body_json,
+            delay_seconds: None,
+            message_attributes: std::collections::BTreeMap::from([(
+                "bucket".to_owned(),
+                contracts::sqs::SqsMessageAttributeValue {
+                    data_type: "String".to_owned(),
+                    string_value: Some(bucket),
+                    binary_value: None,
+                    string_list_values: Vec::new(),
+                    binary_list_values: Vec::new(),
+                },
+            )]),
+            message_system_attributes: std::collections::BTreeMap::new(),
+            message_deduplication_id: None,
+            message_group_id: None,
+        });
+        Box::pin(async move { res.map(|_| ()) })
+    }
+}
+
+#[cfg(feature = "test-support")]
 pub mod http;

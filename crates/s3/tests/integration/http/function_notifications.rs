@@ -1,11 +1,12 @@
 use super::*;
 use async_trait::async_trait;
+use contracts::test_support::RecordingSqs;
 use s3::notification::{
     BucketNotificationConfig, FunctionEventDispatcher, NotificationConfigStore, NotificationFuture,
     SqsEventDispatcher,
 };
 use serde_json::Value;
-use std::{collections::HashSet, pin::Pin};
+use std::collections::HashSet;
 
 #[derive(Default)]
 struct MemNotifStore(parking_lot::Mutex<BTreeMap<String, (u64, BucketNotificationConfig)>>);
@@ -30,21 +31,6 @@ impl NotificationConfigStore for MemNotifStore {
         let next_rev = map.get(bucket).map_or(1, |(rev, _)| rev + 1);
         map.insert(bucket.to_owned(), (next_rev, cfg.clone()));
         Box::pin(async move { Ok(()) })
-    }
-}
-
-#[derive(Default)]
-struct RecordingSqs(parking_lot::Mutex<Vec<(String, String, String)>>);
-
-impl SqsEventDispatcher for RecordingSqs {
-    fn dispatch_event(
-        &self,
-        queue_arn: String,
-        bucket: String,
-        body_json: String,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
-        self.0.lock().push((queue_arn, bucket, body_json));
-        Box::pin(async { Ok(()) })
     }
 }
 
@@ -281,9 +267,9 @@ async fn all_five_commit_hooks_invoke_function_with_v21_json_and_preserve_sqs() 
     // Function event delivery is owned by `gamja-agent`'s durable commit-time outbox (#1472);
     // `crates/s3` only validates destination permissions on PUT ?notification and preserves SQS.
     assert_eq!(fn_disp.validations.lock().len(), 1);
-    let sqs_events = sqs.0.lock().clone();
+    let sqs_events = sqs.messages();
     assert_eq!(sqs_events.len(), 2);
-    let sqs_parsed: Value = serde_json::from_str(&sqs_events[0].2).unwrap();
+    let sqs_parsed: Value = serde_json::from_str(&sqs_events[0].message_body).unwrap();
     assert!(sqs_parsed["Records"][0].get("requestParameters").is_none());
 
     srv.stop().await;
@@ -363,7 +349,7 @@ async fn quiet_and_verbose_batch_deletes_both_succeed_and_emit_sqs_events() {
     assert_eq!(quiet_resp.status, 200);
     assert!(!String::from_utf8_lossy(&quiet_resp.body).contains("<Deleted>"));
 
-    let events = sqs.0.lock().clone();
+    let events = sqs.messages();
     assert_eq!(
         events.len(),
         2,
@@ -372,7 +358,7 @@ async fn quiet_and_verbose_batch_deletes_both_succeed_and_emit_sqs_events() {
     let keys: Vec<String> = events
         .iter()
         .map(|e| {
-            let v: Value = serde_json::from_str(&e.2).unwrap();
+            let v: Value = serde_json::from_str(&e.message_body).unwrap();
             v["Records"][0]["s3"]["object"]["key"]
                 .as_str()
                 .unwrap()
@@ -525,7 +511,7 @@ async fn delete_and_recreate_bucket_invalidates_stale_function_subscription_pres
         srv.st("PUT", "/test-bucket/in/before.jpg", b"1", &[]).await,
         200
     );
-    assert_eq!(sqs.0.lock().len(), 1);
+    assert_eq!(sqs.messages().len(), 1);
 
     // Delete and recreate the same bucket name (new bucket instance revision).
     dir.recreate("test-bucket");
@@ -545,7 +531,11 @@ async fn delete_and_recreate_bucket_invalidates_stale_function_subscription_pres
         srv.st("PUT", "/test-bucket/in/after.jpg", b"2", &[]).await,
         200
     );
-    assert_eq!(sqs.0.lock().len(), 2, "SQS behavior must remain unchanged");
+    assert_eq!(
+        sqs.messages().len(),
+        2,
+        "SQS behavior must remain unchanged"
+    );
 
     srv.stop().await;
 }

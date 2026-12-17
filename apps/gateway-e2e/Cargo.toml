@@ -25,7 +25,7 @@ gamja-controller = { path = "../controller" }
 gamja-edge = { path = "../edge", features = ["test-support"] }
 gamja-gw-function = { path = "../gw-function" }
 gamja-gw-kvstore = { path = "../gw-kvstore" }
-gamja-gw-rdb = { path = "../gw-rdb" }
+gamja-gw-rdb = { path = "../gw-rdb", features = ["test-support"] }
 gamja-gw-s3 = { path = "../gw-s3" }
 gamja-gw-sqs = { path = "../gw-sqs" }
 gamja-gw-table = { path = "../gw-table" }
