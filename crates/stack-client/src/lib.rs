@@ -2,9 +2,11 @@
 //! Stack state over the mutually authenticated agent RPC or signed public HTTP.
 #[cfg(feature = "conformance")]
 pub mod conformance;
+pub mod deploy;
 pub mod drivers;
 use async_trait::async_trait;
 use contracts::stack_rpc::{Call, Operation, Request, Response, Summary};
+pub use deploy::StackDeployClient;
 pub use drivers::DriverSet;
 use stack::{
     engine::*,

@@ -1,9 +1,14 @@
 use super::{
-    FunctionSpec, NamedTableSpec, PolicyDocument, SecretRef, StackSpec, TableOwnership,
+    FunctionSpec, NamedTableSpec, OnBranch, PolicyDocument, SecretRef, StackSpec, TableOwnership,
     TriggerSource, Trust, graph::Graph,
+};
+use crate::{
+    engine::{ResourceKind as K, StackTarget},
+    target::{BranchName, branch_physical_name, resource_on_branch, stack_branch_name},
 };
 use contracts::{
     authz::{validate_policy_name, validate_role_name},
+    branch_stack::MAX_STACK_NAME_LEN,
     sqs::{is_system_queue_name, validate_queue_name},
     table::{MAX_TABLE_NAME_BYTES, TableName, is_platform_table_name},
     validation::{
@@ -13,7 +18,11 @@ use contracts::{
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeSet, fmt, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::LazyLock,
+};
 
 pub(crate) fn validate_logical_name(name: &str) -> model::Result<()> {
     validate_identifier_with(
@@ -277,7 +286,7 @@ impl Validator<'_> {
         for (name, bucket) in &spec.buckets {
             let path = self.resource("/buckets", name);
             self.name(name, bucket.name.as_deref(), &path, |v| {
-                validate_bucket_name(v).is_ok()
+                valid_physical_name(K::Bucket, v, false)
             });
             if let Some(policy) = &bucket.policy {
                 // The policy is applied to an existing bucket, not a prerequisite
@@ -304,7 +313,7 @@ impl Validator<'_> {
         for (name, table) in &spec.tables {
             let path = self.resource("/tables", name);
             self.name(name, table.name.as_deref(), &path, |v| {
-                TableName::validate_str(v).is_ok() && !is_platform_table_name(v)
+                valid_physical_name(K::Table, v, false)
             });
             if table.ownership != TableOwnership::User {
                 self.error(
@@ -322,7 +331,7 @@ impl Validator<'_> {
         for (name, database) in &spec.rdb {
             let path = self.resource("/rdb", name);
             self.name(name, database.name.as_deref(), &path, |v| {
-                validate_segment_id(v).is_ok()
+                valid_physical_name(K::RdbDatabase, v, false)
             });
             self.secret(&database.admin_secret, &pointer(&path, "adminSecret"));
             let roles_path = pointer(&path, "roles");
@@ -348,13 +357,13 @@ impl Validator<'_> {
         for (name, cluster) in &spec.kv {
             let path = self.resource("/kv", name);
             self.name(name, cluster.name.as_deref(), &path, |v| {
-                simple_name(v, 63) && v.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                valid_physical_name(K::KvCluster, v, false)
             });
         }
         for (name, queue) in &spec.queues {
             let path = self.resource("/queues", name);
             self.name(name, queue.name.as_deref(), &path, |v| {
-                !is_system_queue_name(v) && validate_queue_name(v, queue.fifo).is_ok()
+                valid_physical_name(K::Queue, v, queue.fifo)
             });
         }
     }
@@ -363,7 +372,7 @@ impl Validator<'_> {
         for (name, function) in &spec.functions {
             let path = self.resource("/functions", name);
             self.name(name, function.name.as_deref(), &path, |v| {
-                simple_name(v, 64)
+                valid_physical_name(K::Function, v, false)
             });
             if let Some(role) = &function.role {
                 let field = pointer(&path, "role");
@@ -388,7 +397,7 @@ impl Validator<'_> {
         for (name, trigger) in &spec.triggers {
             let path = self.resource("/triggers", name);
             self.name(name, trigger.name.as_deref(), &path, |v| {
-                validate_segment_id(v).is_ok()
+                valid_physical_name(K::Trigger, v, false)
             });
             self.reference(
                 Some(&path),
@@ -471,13 +480,15 @@ impl Validator<'_> {
     fn identity_resources(&mut self, spec: &StackSpec) {
         for (name, policy) in &spec.iam.policies {
             let path = self.resource("/iam/policies", name);
-            self.name(name, None, &path, |v| validate_policy_name(v).is_ok());
+            self.name(name, None, &path, |v| {
+                valid_physical_name(K::IamPolicy, v, false)
+            });
             self.policy(policy, &path, &path);
         }
         for (name, role) in &spec.iam.roles {
             let path = self.resource("/iam/roles", name);
             self.name(name, role.name.as_deref(), &path, |v| {
-                validate_role_name(v).is_ok()
+                valid_physical_name(K::IamRole, v, false)
             });
             if let Trust::KubernetesServiceAccount { namespace, name } = &role.trust
                 && (!dns_label(namespace) || name.len() > 253 || !name.split('.').all(dns_label))
@@ -586,6 +597,21 @@ fn dns_label(label: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn valid_physical_name(kind: K, v: &str, fifo: bool) -> bool {
+    match kind {
+        K::Bucket | K::BucketPolicy | K::AutoIndex => validate_bucket_name(v).is_ok(),
+        K::Table => TableName::validate_str(v).is_ok() && !is_platform_table_name(v),
+        K::RdbDatabase | K::RdbRole | K::Trigger => validate_segment_id(v).is_ok(),
+        K::KvCluster => {
+            simple_name(v, 63) && v.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        }
+        K::Queue => !is_system_queue_name(v) && validate_queue_name(v, fifo).is_ok(),
+        K::Function => simple_name(v, 64),
+        K::IamPolicy => validate_policy_name(v).is_ok(),
+        K::IamRole => validate_role_name(v).is_ok(),
+    }
+}
+
 fn simple_name(name: &str, max: usize) -> bool {
     !name.contains('.') && validate_identifier(name, max, "invalid resource name").is_ok()
 }
@@ -637,7 +663,7 @@ pub fn validate(spec: &StackSpec) -> Result<ValidatedStack, Vec<SpecError>> {
     let mut output_keys = std::collections::BTreeSet::new();
     for path in dependencies.keys() {
         if let Ok(addr) = crate::lower::address(path) {
-            for key in crate::outputs::keys(&addr) {
+            for key in crate::outputs::reserved_keys(&addr) {
                 if !output_keys.insert(key.clone()) {
                     validator.errors.push(SpecError::new(
                         path,
@@ -657,5 +683,170 @@ pub fn validate(spec: &StackSpec) -> Result<ValidatedStack, Vec<SpecError>> {
     } else {
         validator.errors.sort_by(|a, b| a.path.cmp(&b.path));
         Err(validator.errors)
+    }
+}
+
+/// Validates branch-target name length limits and physical name collisions locally,
+/// before any remote call.
+pub fn validate_for_branch(
+    stack: &ValidatedStack,
+    branch: &BranchName,
+) -> Result<(), Vec<SpecError>> {
+    let spec = stack.as_spec();
+    let mut errors = Vec::new();
+    if stack_branch_name(&spec.name, branch).len() > MAX_STACK_NAME_LEN {
+        errors.push(SpecError::new(
+            "/name",
+            SpecErrorKind::InvalidName,
+            "stack name with branch suffix exceeds stack branch name limit",
+        ));
+    }
+    let account = spec.account.as_deref().unwrap_or("root");
+    let target = StackTarget::new(account, &spec.name, branch.registry_target());
+    // Per kind, track (base_physical, suffixed_physical, path) for collision checks.
+    let mut per_kind: BTreeMap<K, Vec<(String, String, String)>> = BTreeMap::new();
+    for path in stack.1.keys() {
+        let Ok(addr) = crate::lower::address(path) else {
+            continue;
+        };
+        if resource_on_branch(spec, &addr) == OnBranch::Skip {
+            continue;
+        }
+        if crate::registry::Key::validate_address(&target, &addr).is_err() {
+            errors.push(SpecError::new(
+                path,
+                SpecErrorKind::InvalidName,
+                "branch resource address exceeds registry key limit",
+            ));
+        }
+        if matches!(addr.kind, K::BucketPolicy | K::AutoIndex) {
+            continue;
+        }
+        let (base, has_override, fifo) = match addr.kind {
+            K::Bucket => {
+                let b = &spec.buckets[&addr.logical];
+                (
+                    b.name.as_deref().unwrap_or(&addr.logical),
+                    b.name.is_some(),
+                    false,
+                )
+            }
+            K::Table => {
+                let t = &spec.tables[&addr.logical];
+                (
+                    t.name.as_deref().unwrap_or(&addr.logical),
+                    t.name.is_some(),
+                    false,
+                )
+            }
+            K::RdbDatabase => {
+                let d = &spec.rdb[&addr.logical];
+                (
+                    d.name.as_deref().unwrap_or(&addr.logical),
+                    d.name.is_some(),
+                    false,
+                )
+            }
+            K::RdbRole => {
+                let role = addr.logical.split_once(':').map_or("", |(_, r)| r);
+                (role, false, false)
+            }
+            K::KvCluster => {
+                let k = &spec.kv[&addr.logical];
+                (
+                    k.name.as_deref().unwrap_or(&addr.logical),
+                    k.name.is_some(),
+                    false,
+                )
+            }
+            K::Queue => {
+                let q = &spec.queues[&addr.logical];
+                (
+                    q.name.as_deref().unwrap_or(&addr.logical),
+                    q.name.is_some(),
+                    q.fifo,
+                )
+            }
+            K::Function => {
+                let f = &spec.functions[&addr.logical];
+                (
+                    f.name.as_deref().unwrap_or(&addr.logical),
+                    f.name.is_some(),
+                    false,
+                )
+            }
+            K::Trigger => {
+                let t = &spec.triggers[&addr.logical];
+                (
+                    t.name.as_deref().unwrap_or(&addr.logical),
+                    t.name.is_some(),
+                    false,
+                )
+            }
+            K::IamPolicy => (addr.logical.as_str(), false, false),
+            K::IamRole => {
+                let r = &spec.iam.roles[&addr.logical];
+                (
+                    r.name.as_deref().unwrap_or(&addr.logical),
+                    r.name.is_some(),
+                    false,
+                )
+            }
+            K::BucketPolicy | K::AutoIndex => continue,
+        };
+        let suffixed = branch_physical_name(addr.kind, base, branch, fifo);
+        if !valid_physical_name(addr.kind, &suffixed, fifo) {
+            let err_path = if has_override {
+                pointer(path, "name")
+            } else {
+                path.clone()
+            };
+            errors.push(SpecError::new(
+                &err_path,
+                SpecErrorKind::InvalidName,
+                format!(
+                    "branch physical name `{suffixed}` exceeds or violates {} name rules",
+                    addr.kind
+                ),
+            ));
+        }
+        per_kind
+            .entry(addr.kind)
+            .or_default()
+            .push((base.to_owned(), suffixed, path.clone()));
+    }
+    for (kind, entries) in per_kind {
+        let mut seen_suffixed: BTreeMap<&str, &str> = BTreeMap::new();
+        let bases: BTreeMap<&str, &str> = entries
+            .iter()
+            .map(|(base, _, path)| (base.as_str(), path.as_str()))
+            .collect();
+        for (_, suffixed, path) in &entries {
+            if let Some(other) = seen_suffixed.insert(suffixed.as_str(), path.as_str()) {
+                errors.push(SpecError::new(
+                    path,
+                    SpecErrorKind::InvalidName,
+                    format!("branch physical name `{suffixed}` collides with {other}"),
+                ));
+            }
+            if kind.is_data_kind()
+                && let Some(other) = bases.get(suffixed.as_str())
+                && *other != path.as_str()
+            {
+                errors.push(SpecError::new(
+                    path,
+                    SpecErrorKind::InvalidName,
+                    format!(
+                        "branch physical name `{suffixed}` collides with main resource {other}"
+                    ),
+                ));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        errors.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.message.cmp(&b.message)));
+        Err(errors)
     }
 }

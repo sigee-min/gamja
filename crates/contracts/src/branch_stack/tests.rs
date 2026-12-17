@@ -105,6 +105,7 @@ fn create_req_validation_and_permissions() {
             MemberSpec::new(MemberService::Vector, "embeddings"),
         ],
         as_of: AsOfPoint::Latest,
+        creation_token: Some(generate_creation_token().unwrap()),
     };
     req.validate().unwrap();
 
@@ -157,12 +158,46 @@ fn create_req_validation_and_permissions() {
             MemberSpec::new(MemberService::S3, "photos"),
             MemberSpec::new(MemberService::S3, "photos"),
         ],
-        ..req
+        ..req.clone()
     };
     assert!(matches!(
         dup.validate(),
         Err(StackBranchError::InvalidArgument(_))
     ));
+
+    // Invalid creation tokens are rejected.
+    for bad_token in [
+        "",
+        "has space",
+        "a/b",
+        &"x".repeat(MAX_CREATION_TOKEN_LEN + 1),
+    ] {
+        let bad = CreateStackReq {
+            creation_token: Some(bad_token.to_owned()),
+            ..req.clone()
+        };
+        assert!(matches!(
+            bad.validate(),
+            Err(StackBranchError::InvalidArgument(_))
+        ));
+    }
+
+    // DeleteStackReq supports both direct name delete and conditional expected_stack_id delete.
+    DeleteStackReq::by_name("exp-1").validate().unwrap();
+    DeleteStackReq::expected("exp-1", "01JSTACKBRANCH000000000001")
+        .validate()
+        .unwrap();
+    for bad_id in ["", "bad space", "a/b", &"x".repeat(MAX_STACK_NAME_LEN + 1)] {
+        assert!(matches!(
+            DeleteStackReq::expected("exp-1", bad_id).validate(),
+            Err(StackBranchError::InvalidArgument(_))
+        ));
+    }
+    let from_name_only: DeleteStackReq = serde_json::from_str(r#"{"name":"exp-1"}"#).unwrap();
+    assert_eq!(from_name_only, DeleteStackReq::by_name("exp-1"));
+    let from_expected: DeleteStackReq =
+        serde_json::from_str(r#"{"name":"exp-1","expected_stack_id":"id-1"}"#).unwrap();
+    assert_eq!(from_expected, DeleteStackReq::expected("exp-1", "id-1"));
 }
 
 #[test]

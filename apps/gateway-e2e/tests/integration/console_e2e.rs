@@ -1176,6 +1176,7 @@ async fn stack_branch_intake_denial_leaves_agent_members_untouched() -> Result<(
     let req = CreateStackReq {
         name: "iam-stack-1".into(),
         as_of: AsOfPoint::Latest,
+        creation_token: None,
         members: vec![
             MemberSpec::new(MemberService::S3, "bucket-a"),
             MemberSpec::new(MemberService::S3, "bucket-b"),
@@ -1290,6 +1291,7 @@ async fn stack_branch_intake_denial_leaves_agent_members_untouched() -> Result<(
             let req2 = CreateStackReq {
                 name: "iam-stack-2".into(),
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
                 members: vec![MemberSpec::new(MemberService::S3, "bucket-a")],
             };
             let created2: StackRef = session

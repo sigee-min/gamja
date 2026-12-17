@@ -969,8 +969,11 @@ fn branch_cli_signs_stack_lifecycle_without_an_admin_peer() {
                     }]
                 })
             }
-            (7, B::DeleteBranch(name)) => {
-                assert_eq!(name, stack.name);
+            (7, B::DeleteBranch(req)) => {
+                assert_eq!(
+                    req,
+                    contracts::branch_stack::DeleteStackReq::by_name(&stack.name)
+                );
                 Value::Null
             }
             _ => panic!("unexpected branch operation at {step}"),

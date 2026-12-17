@@ -311,6 +311,7 @@ async fn authenticated_cookie_with_invalid_owner_cannot_create_branch() -> Resul
         name: "feature".into(),
         members: vec![MemberSpec::new(MemberService::S3, "shared-bucket")],
         as_of: contracts::branch::AsOfPoint::Latest,
+        creation_token: None,
     };
     assert!(matches!(
         ops.console_branch(&caller, BranchRequest::CreateBranch(create))

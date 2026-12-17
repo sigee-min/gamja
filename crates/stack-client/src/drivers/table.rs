@@ -42,7 +42,7 @@ pub(super) fn request(node: &ResourceNode, action: &Action) -> Result<Wire> {
 pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<Observation>> {
     let name = node.physical.as_str();
     let req = request(node, &Action::Recover)?;
-    let arn = Arn::table(data.client.region(), "root", name).to_gamja_arn();
+    let arn = data.arn("root", ResourceKind::Table, name).to_gamja_arn();
     let Some(reply) = data
         .read(DynamoDb, req, iam_actions::dynamodb::DESCRIBE_TABLE, arn)
         .await?

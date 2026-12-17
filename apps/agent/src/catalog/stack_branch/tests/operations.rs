@@ -116,6 +116,7 @@ fn fork(stack: &StackBranchService, scope: StackScope) -> StackRef {
                 name: scope.name,
                 members: scope.members,
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             },
         )
         .unwrap()
@@ -864,7 +865,9 @@ fn failed_rollback(expire: bool) {
         assert_eq!(fx.stack.reconcile_once().unwrap().resumed_deleting, 1);
         assert_eq!(fx.stack.reconcile_once().unwrap().resumed_deleting, 0);
     } else {
-        fx.stack.delete(&alice_ctx(), &point.stack).unwrap();
+        fx.stack
+            .delete(&alice_ctx(), DeleteStackReq::by_name(&point.stack))
+            .unwrap();
     }
     assert!(matches!(
         fx.stack.get(&alice_ctx(), &point.stack),

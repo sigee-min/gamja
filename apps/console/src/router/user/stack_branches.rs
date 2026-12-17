@@ -8,14 +8,9 @@ use super::{
     BoxBody, UserRouteCtx, UserRouterState,
 };
 use crate::user_ops::ApiResult;
-use contracts::branch_stack::{BranchRequest, ListStackReq, PageReq};
+use contracts::branch_stack::{BranchRequest, DeleteStackReq, ListStackReq, PageReq};
 use http::Response;
 use model::Error;
-
-#[derive(serde::Deserialize)]
-struct StackName {
-    name: String,
-}
 
 impl UserRouterState {
     pub(super) async fn handle_user_stack_branches(
@@ -37,7 +32,7 @@ impl UserRouterState {
                         .to_owned(),
                 )
             }
-            StackOperation::Delete => DeleteBranch(parse_json::<StackName>(ctx.body_bytes)?.name),
+            StackOperation::Delete => DeleteBranch(parse_json::<DeleteStackReq>(ctx.body_bytes)?),
             _ => {
                 let request = parse_json(ctx.body_bytes)?;
                 if !matches!(

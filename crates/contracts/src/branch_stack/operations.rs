@@ -27,6 +27,7 @@ impl StackScope {
             name: self.name.clone(),
             members: self.members.clone(),
             as_of: AsOfPoint::Latest,
+            creation_token: None,
         }
         .validate()
     }
@@ -109,7 +110,7 @@ pub enum BranchRequest {
     },
     GetBranch(String),
     ListBranches(ListStackReq),
-    DeleteBranch(String),
+    DeleteBranch(DeleteStackReq),
     DiffBranch(StackScope, StackDiffReq),
     MergeBranch(StackScope, MergeReq),
     PromoteBranch(StackScope),

@@ -4,11 +4,10 @@ use stack_rpc::function::{CODE_SHA256, INSPECT, Observation as Function, Observe
 
 const PATH: &str = "/2015-03-31/functions";
 pub(super) fn arn(data: &Data, node: &ResourceNode, fence: &dyn MutationFence) -> Arn {
-    Arn::function(
-        data.client.region(),
+    data.arn(
         &fence.target().account,
+        ResourceKind::Function,
         node.physical.as_str(),
-        None,
     )
 }
 fn configuration(d: &Value) -> Value {
@@ -116,7 +115,7 @@ pub(super) async fn observe(
         if ns != read.target.account {
             return Err(invalid());
         }
-        r.configuration["Role"] = json!(Arn::iam_role(&ns, &name).to_gamja_arn());
+        r.configuration["Role"] = json!(data.arn(&ns, ResourceKind::IamRole, &name).to_gamja_arn());
     }
     Ok(row)
 }

@@ -2,8 +2,8 @@
 
 use super::TestAuthority;
 use crate::engine::{
-    DeploymentRecord, Digest, JournalEntry, Lease, ResourceAddr, StackStatePort, StackTarget,
-    StateError,
+    DeploymentRecord, Digest, JournalEntry, Lease, ResourceAddr, StackBranchBinding,
+    StackStatePort, StackTarget, StateError,
 };
 use async_trait::async_trait;
 use model::time::{Clock, SystemClock};
@@ -71,6 +71,10 @@ impl InMemoryStackState {
             .entry(target.clone())
             .or_default()
             .revoke_after_commit = Some(addr);
+    }
+
+    pub fn clear_target(&self, target: &StackTarget) {
+        self.targets.lock().remove(target);
     }
 }
 
@@ -163,6 +167,23 @@ impl StackStatePort for InMemoryStackState {
     ) -> Result<(), StateError> {
         let now_ms = self.clock.now_ms();
         let mut guard = self.targets.lock();
+        if let JournalEntry::StackBranchOwned { stack_id, .. } = &entry {
+            for (other_target, other_state) in guard.iter() {
+                if other_target != target
+                    && other_target.account == target.account
+                    && other_state
+                        .record
+                        .stack_branch()
+                        .and_then(StackBranchBinding::stack_id)
+                        == Some(stack_id.as_str())
+                {
+                    return Err(StateError::OwnedByOther {
+                        stack: other_target.stack.clone(),
+                        target: other_target.target.clone(),
+                    });
+                }
+            }
+        }
         let state = guard.get_mut(target).ok_or_else(|| StateError::LeaseLost {
             holder: lease.holder.clone(),
         })?;
@@ -198,7 +219,14 @@ impl StackStatePort for InMemoryStackState {
             return Err(StateError::Storage("observation only".into()));
         }
 
-        let unresolved = state.record.pending().len() + state.record.retiring().len();
+        let unresolved = state.record.pending().len()
+            + state.record.retiring().len()
+            + usize::from(
+                state
+                    .record
+                    .stack_branch()
+                    .is_some_and(StackBranchBinding::is_pending),
+            );
         if unresolved > 0 {
             return Err(StateError::PendingNotEmpty(unresolved));
         }

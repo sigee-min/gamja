@@ -27,7 +27,7 @@ pub(super) fn request(node: &ResourceNode, action: &Action, account: &str) -> Re
 pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<Observation>> {
     let name = &node.physical.0;
     let req = json_request(Sqs, "GetQueueUrl", json!({"QueueName":name}))?;
-    let arn = |ns: &str| Arn::sqs_queue(data.client.region(), ns, name).to_gamja_arn();
+    let arn = |ns: &str| data.arn(ns, ResourceKind::Queue, name).to_gamja_arn();
     let Some(reply) = data
         .read(Sqs, req, iam_actions::sqs::GET_QUEUE_URL, arn("*"))
         .await?

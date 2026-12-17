@@ -145,7 +145,8 @@ pub(super) async fn review(
                 .body(Bytes::new())
                 .map_err(failed)?,
             iam_actions::s3::GET_BUCKET_AUTO_INDEX,
-            Arn::s3_bucket(name).to_gamja_arn(),
+            data.arn("root", ResourceKind::AutoIndex, name)
+                .to_gamja_arn(),
         )
         .await?
         .ok_or_else(invalid)?;

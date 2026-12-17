@@ -1,9 +1,11 @@
 //! Lower the validator's checked pointer graph without rediscovering its edges.
 use crate::{
     engine::{
-        DeletionPolicy, EngineError, ResourceAddr, ResourceGraph, ResourceKind as K, ResourceNode,
+        DeletionPolicy, EngineError, PlanError, ResourceAddr, ResourceGraph, ResourceKind as K,
+        ResourceNode,
     },
-    spec::{SECRET_ARN_SUFFIX, SecretRef, Trust, ValidatedStack},
+    spec::{SECRET_ARN_SUFFIX, SecretRef, TriggerSource, Trust, ValidatedStack},
+    target::{BranchMemberEntry, ResourceDisposition, Target},
 };
 use contracts::{
     authz::arn::Arn,
@@ -13,30 +15,80 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub trait TargetResolver {
+    fn target(&self) -> Target {
+        Target::Main
+    }
+    fn region(&self) -> &str;
+    fn account(&self) -> &str;
     fn physical(&self, addr: &ResourceAddr, name: Option<&str>) -> String;
-    fn arn(&self, kind: K, physical: &str) -> Arn;
+    fn arn(&self, kind: K, physical: &str) -> Arn {
+        let (r, a) = (self.region(), self.account());
+        match kind {
+            K::Bucket | K::BucketPolicy | K::AutoIndex => Arn::s3_bucket(physical),
+            K::Table => Arn::table(r, a, physical),
+            K::Queue => Arn::sqs_queue(r, a, physical),
+            K::Function => Arn::function(r, a, physical, None),
+            K::IamRole => Arn::iam_role(a, physical),
+            K::IamPolicy => Arn::iam_policy(a, physical),
+            K::RdbDatabase | K::RdbRole => Arn::rdb_cluster(r, a, physical),
+            K::KvCluster => Arn::kvstore_cluster(r, a, physical),
+            K::Trigger => Arn::function_event_source_mapping(r, a, physical),
+        }
+    }
+    fn schedule_arn(&self, physical: &str) -> String {
+        format!(
+            "arn:gamja:scheduler:{}:{}:schedule/{physical}",
+            self.region(),
+            self.account()
+        )
+    }
+    fn disposition(&self, _addr: &ResourceAddr) -> ResourceDisposition {
+        ResourceDisposition::Deploy
+    }
+    fn branch_selector(&self, _addr: &ResourceAddr) -> Option<&str> {
+        None
+    }
+    fn branch_members(&self) -> &[BranchMemberEntry] {
+        &[]
+    }
+    fn plan_errors(&self) -> &[PlanError] {
+        &[]
+    }
+    fn force_delete_policy(&self) -> bool {
+        false
+    }
+    fn trust_override(&self) -> Option<&Trust> {
+        None
+    }
+    fn bind_iam_policy(
+        &self,
+        _addr: &ResourceAddr,
+        _policy: &mut Value,
+    ) -> Result<(), Vec<PlanError>> {
+        Ok(())
+    }
+    fn validate_function_role(
+        &self,
+        _addr: &ResourceAddr,
+        _role: &str,
+        _is_managed: bool,
+    ) -> Result<(), PlanError> {
+        Ok(())
+    }
 }
 pub struct MainTarget<'a> {
     pub region: &'a str,
     pub account: &'a str,
 }
 impl TargetResolver for MainTarget<'_> {
+    fn region(&self) -> &str {
+        self.region
+    }
+    fn account(&self) -> &str {
+        self.account
+    }
     fn physical(&self, addr: &ResourceAddr, name: Option<&str>) -> String {
         name.unwrap_or(&addr.logical).to_owned()
-    }
-    fn arn(&self, kind: K, name: &str) -> Arn {
-        let (r, a) = (self.region, self.account);
-        match kind {
-            K::Bucket | K::BucketPolicy | K::AutoIndex => Arn::s3_bucket(name),
-            K::Table => Arn::table(r, a, name),
-            K::Queue => Arn::sqs_queue(r, a, name),
-            K::Function => Arn::function(r, a, name, None),
-            K::IamRole => Arn::iam_role(a, name),
-            K::IamPolicy => Arn::iam_policy(a, name),
-            K::RdbDatabase | K::RdbRole => Arn::rdb_cluster(r, a, name),
-            K::KvCluster => Arn::kvstore_cluster(r, a, name),
-            K::Trigger => Arn::function_event_source_mapping(r, a, name),
-        }
     }
 }
 
@@ -118,12 +170,20 @@ fn many(v: &mut Value) -> &mut [Value] {
     }
 }
 
-// Collect once across all functions so a shared role receives one sorted,
-// duplicate-free statement. External role ARNs never create a managed edge.
-fn prepare_functions(stack: &ValidatedStack, root: &mut Value) -> Result<(), EngineError> {
+// Collect once across all deployed functions so a shared role receives one sorted,
+// duplicate-free statement. Skipped functions never widen a branch role's secret grants.
+fn prepare_functions(
+    stack: &ValidatedStack,
+    target: &dyn TargetResolver,
+    root: &mut Value,
+) -> Result<(), EngineError> {
     let spec = stack.as_spec();
     let mut grants = BTreeMap::<&str, BTreeSet<&str>>::new();
     for (name, function) in &spec.functions {
+        if target.disposition(&ResourceAddr::new(K::Function, name)) != ResourceDisposition::Deploy
+        {
+            continue;
+        }
         let desired = &mut root["functions"][name];
         let role = function
             .role
@@ -156,16 +216,37 @@ fn prepare_functions(stack: &ValidatedStack, root: &mut Value) -> Result<(), Eng
     Ok(())
 }
 
+fn ksa_trust_document(namespace: &str, name: &str) -> Value {
+    let subject = format!("system:serviceaccount:{namespace}:{name}");
+    json!({"document": {
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": "*",
+            "Action": sts::ASSUME_ROLE_WITH_WEB_IDENTITY,
+            "Condition": {"StringEquals": {"gamja:sub": subject}}
+        }]
+    }})
+}
+
 pub fn lower(
     stack: &ValidatedStack,
     target: &dyn TargetResolver,
 ) -> Result<ResourceGraph, EngineError> {
     let mut root = serde_json::to_value(stack.as_spec()).map_err(|e| invalid(&e.to_string()))?;
-    prepare_functions(stack, &mut root)?;
+    prepare_functions(stack, target, &mut root)?;
     let mut names = BTreeMap::new();
     let mut arns = BTreeMap::new();
+    let mut addrs = BTreeMap::new();
+    let mut plan_errors = target.plan_errors().to_vec();
+
     for path in stack.1.keys() {
         let addr = address(path)?;
+        let disp = target.disposition(&addr);
+        addrs.insert(path.as_str(), (addr.clone(), disp));
+        if disp == ResourceDisposition::Skip {
+            continue;
+        }
         let resource = root.pointer(path).ok_or_else(|| invalid(path))?;
         let name = match addr.kind {
             K::RdbRole => path.rsplit('/').next(),
@@ -188,8 +269,100 @@ pub fn lower(
         );
         names.insert(path, (addr, physical));
     }
+
+    // Validate branch rules before constructing any nodes:
+    // - Rule 4: triggers on stack-branch members fail unless skipped.
+    // - Rule 5: references to skipped resources fail planning.
+    for (path, edges) in &stack.1 {
+        let (addr, disp) = &addrs[path.as_str()];
+        if *disp != ResourceDisposition::Deploy {
+            continue;
+        }
+        if addr.kind == K::Trigger {
+            let source_addr = match &stack.as_spec().triggers[&addr.logical].source {
+                TriggerSource::TableStream { table, .. } => {
+                    Some(ResourceAddr::new(K::Table, table))
+                }
+                TriggerSource::S3 { bucket, .. } => Some(ResourceAddr::new(K::Bucket, bucket)),
+                TriggerSource::Sqs { .. } | TriggerSource::Schedule { .. } => None,
+            };
+            if let Some(source) = source_addr
+                && target.disposition(&source) == ResourceDisposition::BranchMember
+            {
+                plan_errors.push(PlanError::BranchEventSourceUnsupported {
+                    addr: addr.clone(),
+                    source,
+                });
+            }
+        }
+        if addr.kind == K::Function
+            && let Some(role) = &stack.as_spec().functions[&addr.logical].role
+        {
+            let is_managed = arns.contains_key(&format!("role.{role}"));
+            if let Err(err) = target.validate_function_role(addr, role, is_managed) {
+                plan_errors.push(err);
+            }
+        }
+        for dep_path in edges {
+            let (dep_addr, dep_disp) = &addrs[dep_path.as_str()];
+            if *dep_disp == ResourceDisposition::Skip {
+                plan_errors.push(PlanError::BranchSkippedReference {
+                    addr: addr.clone(),
+                    target: dep_addr.clone(),
+                });
+            }
+        }
+    }
+    if let Some(role) = &stack.as_spec().outputs.app_role {
+        let role_addr = ResourceAddr::new(K::IamRole, role);
+        if target.disposition(&role_addr) == ResourceDisposition::Skip {
+            plan_errors.push(PlanError::BranchSkippedReference {
+                addr: role_addr.clone(),
+                target: role_addr,
+            });
+        }
+    }
+
+    // Resolve and bind IAM policies before emitting any graph nodes so unsupported actions,
+    // ambiguous targets, and unrepresentable policies fail at plan time before any resource
+    // or permission is created.
+    let mut bound_iam_policies = BTreeMap::new();
+    for (path, edges) in &stack.1 {
+        let (addr, disp) = &addrs[path.as_str()];
+        if *disp != ResourceDisposition::Deploy || addr.kind != K::IamPolicy {
+            continue;
+        }
+        let references_skipped = edges
+            .iter()
+            .any(|dep| addrs[dep.as_str()].1 == ResourceDisposition::Skip);
+        if references_skipped {
+            continue;
+        }
+        let mut desired = root.pointer(path).ok_or_else(|| invalid(path))?.clone();
+        resolve(&mut desired, &arns)?;
+        match target.bind_iam_policy(addr, &mut desired) {
+            Ok(()) => {
+                bound_iam_policies.insert(path.as_str(), desired);
+            }
+            Err(errs) => plan_errors.extend(errs),
+        }
+    }
+    if !plan_errors.is_empty() {
+        plan_errors.sort_by(|a, b| {
+            a.addr()
+                .cmp(b.addr())
+                .then_with(|| a.to_string().cmp(&b.to_string()))
+        });
+        plan_errors.dedup();
+        return Err(EngineError::PlanErrors(plan_errors));
+    }
+
     let mut nodes = vec![];
     for (path, edges) in &stack.1 {
+        let (_, disp) = &addrs[path.as_str()];
+        if *disp != ResourceDisposition::Deploy {
+            continue;
+        }
         let (addr, physical) = &names[path];
         let mut desired = root.pointer(path).ok_or_else(|| invalid(path))?.clone();
         match addr.kind {
@@ -210,7 +383,12 @@ pub fn lower(
                 desired["adminSecret"] = parent["adminSecret"].clone();
                 desired["cluster"] = parent["cluster"].clone();
             }
-            K::BucketPolicy | K::IamPolicy => resolve(&mut desired, &arns)?,
+            K::BucketPolicy => resolve(&mut desired, &arns)?,
+            K::IamPolicy => {
+                desired = bound_iam_policies
+                    .remove(path.as_str())
+                    .ok_or_else(|| invalid(path))?;
+            }
             K::Function => {
                 if let Some(role) = desired["role"].as_str()
                     && let Some(arn) = arns.get(&format!("role.{role}"))
@@ -230,19 +408,23 @@ pub fn lower(
                     policies.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
                     policies.dedup();
                 }
-                if let Trust::KubernetesServiceAccount { namespace, name } =
+                if let Some(override_trust) = target.trust_override() {
+                    match override_trust {
+                        Trust::KubernetesServiceAccount { namespace, name } => {
+                            desired["trust"] = ksa_trust_document(namespace, name);
+                        }
+                        Trust::Document(_) | Trust::Principal { .. } => {
+                            desired["trust"] = serde_json::to_value(override_trust)
+                                .map_err(|e| invalid(&e.to_string()))?;
+                            if let Some(p) = desired.pointer_mut("/trust/document") {
+                                resolve(p, &arns)?;
+                            }
+                        }
+                    }
+                } else if let Trust::KubernetesServiceAccount { namespace, name } =
                     &stack.as_spec().iam.roles[&addr.logical].trust
                 {
-                    let subject = format!("system:serviceaccount:{namespace}:{name}");
-                    desired["trust"] = json!({"document": {
-                        "Version": "2012-10-17",
-                        "Statement": [{
-                            "Effect": "Allow",
-                            "Principal": "*",
-                            "Action": sts::ASSUME_ROLE_WITH_WEB_IDENTITY,
-                            "Condition": {"StringEquals": {"gamja:sub": subject}}
-                        }]
-                    }});
+                    desired["trust"] = ksa_trust_document(namespace, name);
                 } else if let Some(p) = desired.pointer_mut("/trust/document") {
                     resolve(p, &arns)?
                 }
@@ -297,28 +479,31 @@ pub fn lower(
                     .pointer_mut("/source/schedule")
                     .and_then(Value::as_object_mut)
                 {
-                    let parsed = contracts::authz::parse_arn(&fn_arn).map_err(|_| invalid(path))?;
-                    sched.insert(
-                        "arn".into(),
-                        json!(format!(
-                            "arn:gamja:scheduler:{}:{}:schedule/{physical}",
-                            parsed.region, parsed.namespace
-                        )),
-                    );
+                    sched.insert("arn".into(), json!(target.schedule_arn(physical)));
                 }
             }
             _ => {}
         }
-        let deletion = match desired.get("deletionPolicy").and_then(Value::as_str) {
-            Some("retain") => DeletionPolicy::Retain,
-            Some("delete") => DeletionPolicy::Delete,
-            _ => addr.kind.default_deletion_policy(),
+        let deletion = if target.force_delete_policy() {
+            DeletionPolicy::Delete
+        } else {
+            match desired.get("deletionPolicy").and_then(Value::as_str) {
+                Some("retain") => DeletionPolicy::Retain,
+                Some("delete") => DeletionPolicy::Delete,
+                _ => addr.kind.default_deletion_policy(),
+            }
         };
         let adopt = desired
             .get("adopt")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let deps = edges.iter().map(|p| names[p].0.clone()).collect();
+        let deps = edges
+            .iter()
+            .filter_map(|p| {
+                let (dep_addr, dep_disp) = &addrs[p.as_str()];
+                (*dep_disp == ResourceDisposition::Deploy).then(|| dep_addr.clone())
+            })
+            .collect();
         nodes.push(ResourceNode::new(
             addr.clone(),
             physical.clone(),

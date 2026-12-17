@@ -456,8 +456,8 @@ impl BranchRpcHandler for AgentBranchRpc {
             StackBranchRpcReq::List { ctx, req } => {
                 StackBranchRpcResp::Page(self.stack_service.list(&ctx, req))
             }
-            StackBranchRpcReq::Delete { ctx, name } => {
-                StackBranchRpcResp::Unit(self.stack_service.delete(&ctx, &name))
+            StackBranchRpcReq::Delete { ctx, req } => {
+                StackBranchRpcResp::Unit(self.stack_service.delete(&ctx, req))
             }
         })
     }

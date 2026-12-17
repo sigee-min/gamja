@@ -6,9 +6,9 @@ use super::{Recovery, StackBranchService, cut::PlanIndex, lease_expired, registr
 use contracts::{
     branch::{AsOfPoint, BranchOwner, BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq},
     branch_stack::{
-        CreateStackReq, MemberService, MemberSpec, StackAuthContext, StackBranchError,
-        StackBranchResult, StackMember, StackRef, StackState, generate_stack_ulid, stack_arn,
-        stack_member_branch_id,
+        CreateStackReq, DeleteStackReq, MemberService, MemberSpec, StackAuthContext,
+        StackBranchError, StackBranchResult, StackMember, StackRef, StackState,
+        generate_stack_ulid, stack_arn, stack_member_branch_id,
     },
     containers::Directory,
 };
@@ -30,6 +30,15 @@ impl StackBranchService {
         let mut sorted_specs = req.members;
         sorted_specs.sort();
 
+        if let Some(token) = req.creation_token.as_deref()
+            && let Some(existing) = self.registry.get(ctx, &req.name)?
+        {
+            if matches_create_replay(&existing, ctx, &req.name, &sorted_specs, req.as_of, token) {
+                return self.replay_existing_create(existing);
+            }
+            return Err(StackBranchError::StackExists(req.name));
+        }
+
         // Pre-flight existence & stable-identity resolution before touching the registry.
         let mut resolved = Vec::with_capacity(sorted_specs.len());
         let mut unique_shard_ids = BTreeSet::new();
@@ -46,11 +55,11 @@ impl StackBranchService {
         let stack_id = generate_stack_ulid(now_ms)?;
         let index = PlanIndex::placements(resolved.iter().copied().map(Ok), &shard_cuts)?;
         let mut members = Vec::with_capacity(sorted_specs.len());
-        for (idx, (spec, res)) in sorted_specs.into_iter().zip(resolved).enumerate() {
+        for (idx, (spec, res)) in sorted_specs.iter().zip(resolved).enumerate() {
             let branch_id = stack_member_branch_id(&stack_id, spec.service, idx)?;
             members.push(StackMember {
                 service: spec.service,
-                resource: spec.resource,
+                resource: spec.resource.clone(),
                 shard_id: res.shard_id,
                 resource_id: res.resource_id.to_string(),
                 branch_id,
@@ -77,6 +86,7 @@ impl StackBranchService {
         };
 
         let mut row = StackRow {
+            creation_token: req.creation_token,
             reader: None,
             source: None,
             operation: None,
@@ -91,10 +101,31 @@ impl StackBranchService {
 
         // Atomically claim the stack name; concurrent duplicates lose here with `StackExists`
         // before publishing any per-stack anchors or member branches.
-        row.row_etag = self.registry.insert_creating(&row, pin_expiry_ms)?;
+        match self.registry.insert_creating(&row, pin_expiry_ms) {
+            Ok(etag) => row.row_etag = etag,
+            Err(StackBranchError::StackExists(name)) => {
+                if let Some(token) = row.creation_token.as_deref()
+                    && let Some(existing) = self.registry.get(ctx, &name)?
+                    && matches_create_replay(&existing, ctx, &name, &sorted_specs, req.as_of, token)
+                {
+                    return self.replay_existing_create(existing);
+                }
+                return Err(StackBranchError::StackExists(name));
+            }
+            Err(err) => return Err(err),
+        }
         #[cfg(test)]
         self.crash_at(super::SagaFaultPoint::Claimed)?;
         self.drive_create_saga(row)
+    }
+
+    fn replay_existing_create(&self, existing: StackRow) -> StackBranchResult<StackRef> {
+        if existing.stack.state == StackState::Deleting {
+            return Err(StackBranchError::StackBusy {
+                state: StackState::Deleting,
+            });
+        }
+        self.read_stack(existing)
     }
 
     /// Discovery never grants ownership. Read the clock again and condition
@@ -381,15 +412,67 @@ impl StackBranchService {
     pub(super) fn execute_delete(
         &self,
         ctx: &StackAuthContext,
-        name: &str,
+        req: DeleteStackReq,
     ) -> StackBranchResult<()> {
-        let Some(row) = self.registry.get(ctx, name)? else {
-            return Err(StackBranchError::StackNotFound(name.to_owned()));
+        let Some(row) = self.registry.get(ctx, &req.name)? else {
+            return Err(StackBranchError::StackNotFound(req.name));
         };
-        self.resume_deleting_row(row)
+        if let Some(expected) = req.expected_stack_id.as_deref()
+            && row.stack.stack_id != expected
+        {
+            return Err(StackBranchError::StackIdMismatch {
+                name: req.name,
+                expected: expected.to_owned(),
+                actual: row.stack.stack_id,
+            });
+        }
+        #[cfg(test)]
+        if let Some(action) = super::tests::BEFORE_DELETE_CLAIM.take() {
+            action();
+        }
+        match self.resume_deleting_row_checked(row, req.expected_stack_id.as_deref()) {
+            Ok(()) => Ok(()),
+            Err(StackBranchError::StackBusy { state }) => {
+                if let Some(expected) = req.expected_stack_id.as_deref() {
+                    return match self.registry.get(ctx, &req.name)? {
+                        None => Err(StackBranchError::StackNotFound(req.name)),
+                        Some(current) if current.stack.stack_id != expected => {
+                            Err(StackBranchError::StackIdMismatch {
+                                name: req.name,
+                                expected: expected.to_owned(),
+                                actual: current.stack.stack_id,
+                            })
+                        }
+                        Some(current) => Err(StackBranchError::StackBusy {
+                            state: current.stack.state,
+                        }),
+                    };
+                }
+                Err(StackBranchError::StackBusy { state })
+            }
+            Err(err) => Err(err),
+        }
     }
 
-    pub(super) fn resume_deleting_row(&self, mut row: StackRow) -> StackBranchResult<()> {
+    pub(super) fn resume_deleting_row(&self, row: StackRow) -> StackBranchResult<()> {
+        let stack_id = row.stack.stack_id.clone();
+        self.resume_deleting_row_checked(row, Some(&stack_id))
+    }
+
+    fn resume_deleting_row_checked(
+        &self,
+        mut row: StackRow,
+        expected_stack_id: Option<&str>,
+    ) -> StackBranchResult<()> {
+        if let Some(expected) = expected_stack_id
+            && row.stack.stack_id != expected
+        {
+            return Err(StackBranchError::StackIdMismatch {
+                name: row.stack.name,
+                expected: expected.to_owned(),
+                actual: row.stack.stack_id,
+            });
+        }
         let now = self.now_ms();
         if row.reader.is_some()
             || (row.source.is_some()
@@ -409,7 +492,8 @@ impl StackBranchService {
             });
         }
         row.stack.state = StackState::Deleting;
-        self.registry.takeover(&mut row, now)?;
+        self.registry
+            .takeover_expected(&mut row, now, expected_stack_id)?;
         self.drive_delete_saga(row)
     }
 
@@ -653,4 +737,35 @@ pub(super) fn member_scope(service: MemberService, resource: &str) -> BranchScop
 
 fn member_label(member: &StackMember) -> String {
     format!("{}:{}", member.service, member.resource)
+}
+
+fn matches_create_replay(
+    existing: &StackRow,
+    ctx: &StackAuthContext,
+    name: &str,
+    sorted_specs: &[MemberSpec],
+    as_of: AsOfPoint,
+    creation_token: &str,
+) -> bool {
+    if existing.source.is_some()
+        || existing.stack.name != name
+        || existing.stack.account != ctx.account
+        || existing.stack.region != ctx.region
+        || !existing
+            .stack
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.owns(&ctx.owner))
+        || existing.creation_token.as_deref() != Some(creation_token)
+        || existing.requested_as_of() != Some(as_of)
+        || existing.stack.members.len() != sorted_specs.len()
+    {
+        return false;
+    }
+    existing
+        .stack
+        .members
+        .iter()
+        .zip(sorted_specs)
+        .all(|(m, spec)| m.service == spec.service && m.resource == spec.resource)
 }

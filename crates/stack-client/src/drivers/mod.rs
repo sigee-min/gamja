@@ -159,8 +159,15 @@ fn observation_request(path: String, encoded: String) -> Result<Wire> {
 fn text(v: &Value) -> Result<&str> {
     v.as_str().filter(|s| !s.is_empty()).ok_or_else(invalid)
 }
+fn resolve_arn(region: &str, account: &str, kind: ResourceKind, physical: &str) -> Arn {
+    MainTarget { account, region }.arn(kind, physical)
+}
+
 type Dependencies = std::collections::BTreeMap<String, String>;
 impl Data {
+    fn arn(&self, account: &str, kind: ResourceKind, physical: &str) -> Arn {
+        resolve_arn(self.client.region(), account, kind, physical)
+    }
     fn is_rdb(&self) -> bool {
         matches!(self.kind, Kind::RdbRole | Kind::RdbDatabase)
     }
@@ -336,22 +343,18 @@ impl Data {
             .stack_resource(&context, request)
             .await
             .map_err(|e| {
-                let scope = MainTarget {
-                    account: &target.account,
-                    region: self.client.region(),
-                };
                 api(
                     e,
                     permission,
-                    scope
-                        .arn(
-                            node.addr.kind,
-                            context
-                                .dependencies
-                                .get("cluster")
-                                .map_or(node.physical.as_str(), String::as_str),
-                        )
-                        .to_gamja_arn(),
+                    self.arn(
+                        &target.account,
+                        node.addr.kind,
+                        context
+                            .dependencies
+                            .get("cluster")
+                            .map_or(node.physical.as_str(), String::as_str),
+                    )
+                    .to_gamja_arn(),
                 )
             })
     }
@@ -580,7 +583,7 @@ impl Driver for Data {
                 binding: LiveBinding::Iam { arn },
             } if matches!(self.kind, Kind::IamPolicy | Kind::IamRole)
                 && revision > 0
-                && arn == iam::arn(self.kind, &fence.target().account, node.physical.as_str())?
+                && arn == iam::arn(self, &fence.target().account, node.physical.as_str())?
                 && iam::owner(&incarnation)? == arn =>
             {
                 Ok(recovered(incarnation, bindings))
@@ -613,12 +616,13 @@ impl Driver for Data {
                     (Kind::BucketPolicy, LiveBinding::Bucket { generation }) if generation > 0 => {}
                     (Kind::KvCluster, LiveBinding::KvCluster { arn })
                         if arn
-                            == Arn::kvstore_cluster(
-                                self.client.region(),
-                                &fence.target().account,
-                                node.physical.as_str(),
-                            )
-                            .to_gamja_arn() => {}
+                            == self
+                                .arn(
+                                    &fence.target().account,
+                                    ResourceKind::KvCluster,
+                                    node.physical.as_str(),
+                                )
+                                .to_gamja_arn() => {}
                     (Kind::Table, LiveBinding::Table(schema))
                         if schema.name == node.physical.0
                             && schema.physical_identity() == incarnation
@@ -659,7 +663,7 @@ impl Driver for Data {
             }
             ServiceReply::Published(id) if matches!(self.kind, Kind::IamRole | Kind::IamPolicy) => {
                 if iam::owner(&id)?
-                    != iam::arn(self.kind, &fence.target().account, node.physical.as_str())?
+                    != iam::arn(self, &fence.target().account, node.physical.as_str())?
                 {
                     return Err(invalid());
                 }

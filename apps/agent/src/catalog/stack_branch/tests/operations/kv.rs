@@ -48,6 +48,7 @@ fn kv_stack_conditional_resp_transaction() -> Result<()> {
             name: "other".into(),
             members: scope.members.clone(),
             as_of: AsOfPoint::TimestampMs(cut),
+            creation_token: None,
         },
     )?;
     assert_eq!(historical.as_of_ms, cut);
@@ -60,7 +61,9 @@ fn kv_stack_conditional_resp_transaction() -> Result<()> {
             if matches!(point, SagaFaultPoint::KvWriteResolved)
                 && triggered.swap(false, Ordering::SeqCst)
             {
-                stacks.delete(&alice_ctx(), &recreate.name).unwrap();
+                stacks
+                    .delete(&alice_ctx(), DeleteStackReq::by_name(&recreate.name))
+                    .unwrap();
                 fork(&stacks, recreate.clone());
             }
             SagaFaultAction::Continue
@@ -293,7 +296,8 @@ fn kv_stack_conditional_resp_transaction() -> Result<()> {
     )?;
     assert_eq!(cmd(&main, &mut trunk, "GET a"), RespValue::bulk("one"));
     assert_eq!(cmd(&main, &mut trunk, "GET snap"), RespValue::bulk("after"));
-    fx.stack.delete(&alice_ctx(), "trial")?;
+    fx.stack
+        .delete(&alice_ctx(), DeleteStackReq::by_name("trial"))?;
     fork(&fx.stack, scope);
     let (racing, mut writer, previous) = bind(selector.clone())?;
     let before_race = rows(&previous)?;
@@ -383,7 +387,8 @@ fn kv_stack_restart_and_cleanup() -> Result<()> {
         cmd(&engine(&fx), &mut session, "HGET h field"),
         RespValue::bulk("value")
     );
-    fx.stack.delete(&alice_ctx(), &stack.name)?;
+    fx.stack
+        .delete(&alice_ctx(), DeleteStackReq::by_name(&stack.name))?;
     fx.reopen_clean();
     assert!(fx.stack.read(&binding, Read::Check).is_err());
     assert!(fx.branch_router.list_branches(None)?.is_empty());

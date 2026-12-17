@@ -219,6 +219,23 @@ fn read_error(error: contracts::branch_stack::StackBranchError) -> UserApiError 
     }
 }
 
+fn mutation_error(error: contracts::branch_stack::StackBranchError) -> UserApiError {
+    use contracts::branch_stack::StackBranchError::*;
+    match error {
+        err @ (StackExists(_) | StackIdMismatch { .. } | StackBusy { .. }) => {
+            match serde_json::to_value(err) {
+                Ok(body) => UserApiError::Json {
+                    status: 409,
+                    body,
+                    request_id: None,
+                },
+                Err(e) => Error::backend(e).into(),
+            }
+        }
+        other => Error::from(other).into(),
+    }
+}
+
 impl UserOpsService {
     pub(crate) async fn public_branch(
         &self,
@@ -295,9 +312,10 @@ impl UserOpsService {
                     .await?;
                 let client = self.pool.branch_client()?;
                 let value = spawn_blocking_mutation("create stack branch", move || {
-                    client.create(&ctx, req).map_err(Error::from)
+                    Ok(client.create(&ctx, req))
                 })
-                .await?;
+                .await?
+                .map_err(mutation_error)?;
                 stack_response!(value)
             }
             GetBranch(name) => {
@@ -321,15 +339,18 @@ impl UserOpsService {
                 page.items.retain(|s| !backing_stack(&s.name));
                 stack_response!(page)
             }
-            DeleteBranch(name) => {
-                public_name(&name)?;
-                auth.authorize(&[required_delete_permission(&ctx, &name)])
+            DeleteBranch(req) => {
+                public_name(&req.name)?;
+                req.validate().map_err(Error::from)?;
+                auth.authorize(&[required_delete_permission(&ctx, &req.name)])
                     .await?;
                 let client = self.pool.branch_client()?;
-                spawn_blocking_mutation("delete stack branch", move || {
-                    client.delete(&ctx, &name).map_err(Error::from)
-                })
-                .await?;
+                spawn_blocking_mutation(
+                    "delete stack branch",
+                    move || Ok(client.delete(&ctx, req)),
+                )
+                .await?
+                .map_err(mutation_error)?;
                 if region.is_some() {
                     Ok(json_response(&())?)
                 } else {
@@ -574,6 +595,7 @@ mod tests {
             let req = CreateStackReq {
                 name: "example".into(),
                 as_of: AsOfPoint::Latest,
+                creation_token: Some("tok-auth-check".into()),
                 members: (0..count)
                     .map(|i| {
                         MemberSpec::new(

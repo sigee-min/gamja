@@ -697,6 +697,7 @@ async fn kv_branch_sessions() {
                     name: name.into(),
                     members: vec![MemberSpec::new(MemberService::Kv, "cache")],
                     as_of: AsOfPoint::Latest,
+                    creation_token: None,
                 },
             )
             .unwrap()
@@ -801,7 +802,12 @@ async fn kv_branch_sessions() {
         signed.cmd(&["GET", "shared"]).await,
         RespValue::bulk("main")
     );
-    catalog.delete(&ctx, "left").unwrap();
+    catalog
+        .delete(
+            &ctx,
+            contracts::branch_stack::DeleteStackReq::by_name("left"),
+        )
+        .unwrap();
     fork(&ctx, "left");
     assert!(is_error(&left.cmd(&["SET", "shared", "stale"]).await));
     role("reader", r#"["kvstore:Connect"]"#);

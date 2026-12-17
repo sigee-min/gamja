@@ -21,6 +21,9 @@ const MAX_RESOURCE_BYTES: usize = 255;
 /// Maximum byte length for a user-supplied stack branch name.
 pub const MAX_STACK_NAME_LEN: usize = 128;
 
+/// Maximum byte length for a caller-supplied creation idempotency token.
+pub const MAX_CREATION_TOKEN_LEN: usize = 128;
+
 /// Maximum number of resource members in a single stack branch.
 pub const MAX_STACK_MEMBERS: usize = 64;
 
@@ -279,6 +282,50 @@ pub struct CreateStackReq {
     pub members: Vec<MemberSpec>,
     #[serde(deserialize_with = "request::as_of")]
     pub as_of: AsOfPoint,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "request::opt_string::<_, MAX_CREATION_TOKEN_LEN>"
+    )]
+    pub creation_token: Option<String>,
+}
+
+/// Request to delete a stack branch, optionally conditional on its server-minted `stack_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteStackReq {
+    #[serde(deserialize_with = "request::string::<_, MAX_STACK_NAME_LEN>")]
+    pub name: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "request::opt_string::<_, MAX_STACK_NAME_LEN>"
+    )]
+    pub expected_stack_id: Option<String>,
+}
+
+impl DeleteStackReq {
+    pub fn by_name(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            expected_stack_id: None,
+        }
+    }
+
+    pub fn expected(name: impl Into<String>, stack_id: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            expected_stack_id: Some(stack_id.into()),
+        }
+    }
+
+    pub fn validate(&self) -> StackBranchResult<()> {
+        validate_stack_name(&self.name)?;
+        if let Some(expected) = &self.expected_stack_id {
+            validate_token_id(expected, "expected stack_id")?;
+        }
+        Ok(())
+    }
 }
 
 /// Convert a public stack selector to its optional historical timestamp.
@@ -294,10 +341,13 @@ pub fn stack_timestamp(point: AsOfPoint) -> StackBranchResult<Option<u64>> {
 }
 
 impl CreateStackReq {
-    /// Validates request name, timestamp anchor, and deduplicated member list.
+    /// Validates request name, timestamp anchor, optional creation token, and deduplicated member list.
     pub fn validate(&self) -> StackBranchResult<()> {
         validate_stack_name(&self.name)?;
         stack_timestamp(self.as_of)?;
+        if let Some(token) = &self.creation_token {
+            validate_creation_token(token)?;
+        }
         validate_members(&self.members)
     }
 }
@@ -366,6 +416,11 @@ pub enum StackBranchError {
     },
     StackExists(String),
     StackNotFound(String),
+    StackIdMismatch {
+        name: String,
+        expected: String,
+        actual: String,
+    },
     MemberNotFound {
         service: MemberService,
         resource: String,
@@ -392,6 +447,14 @@ impl fmt::Display for StackBranchError {
             } => write!(f, "merge conflict on {service}:{resource}"),
             Self::StackExists(name) => write!(f, "stack branch '{name}' already exists"),
             Self::StackNotFound(name) => write!(f, "stack branch '{name}' not found"),
+            Self::StackIdMismatch {
+                name,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "stack branch '{name}' has stack_id '{actual}', expected '{expected}'"
+            ),
             Self::MemberNotFound { service, resource } => {
                 write!(f, "stack member '{service}:{resource}' not found")
             }
@@ -424,6 +487,13 @@ impl From<StackBranchError> for Error {
                 Error::conflict(format!("stack branch '{name}' already exists"))
             }
             StackBranchError::StackNotFound(_) => Error::NotFound,
+            StackBranchError::StackIdMismatch {
+                name,
+                expected,
+                actual,
+            } => Error::conflict(format!(
+                "stack branch '{name}' has stack_id '{actual}', expected '{expected}'"
+            )),
             StackBranchError::MemberNotFound { service, resource } => Error::InvalidArgument(
                 format!("stack member '{service}:{resource}' not found").into(),
             ),
@@ -466,7 +536,7 @@ pub trait StackBranchPort: Send + Sync {
     fn create(&self, ctx: &StackAuthContext, req: CreateStackReq) -> StackBranchResult<StackRef>;
     fn get(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<StackRef>;
     fn list(&self, ctx: &StackAuthContext, req: ListStackReq) -> StackBranchResult<Page<StackRef>>;
-    fn delete(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<()>;
+    fn delete(&self, ctx: &StackAuthContext, req: DeleteStackReq) -> StackBranchResult<()>;
 }
 
 /// Single IAM `(action, resource_arn)` requirement evaluated before any mutation.
@@ -582,6 +652,36 @@ pub fn validate_stack_name(name: &str) -> StackBranchResult<()> {
         )));
     }
     Ok(())
+}
+
+/// Validates a caller-supplied creation token (`1..=128` ASCII `[A-Za-z0-9._-]`).
+pub fn validate_creation_token(token: &str) -> StackBranchResult<()> {
+    validate_token_id(token, "creation token")
+}
+
+fn validate_token_id(value: &str, label: &str) -> StackBranchResult<()> {
+    if value.is_empty() || value.len() > MAX_CREATION_TOKEN_LEN {
+        return Err(StackBranchError::InvalidArgument(format!(
+            "{label} must be 1..={MAX_CREATION_TOKEN_LEN} bytes"
+        )));
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(StackBranchError::InvalidArgument(format!(
+            "{label} contains disallowed characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Generates a fresh 256-bit cryptographically random creation token (64 lowercase hex chars).
+pub fn generate_creation_token() -> StackBranchResult<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| StackBranchError::Internal("creation token csprng failure".into()))?;
+    Ok(model::hex::encode(&bytes))
 }
 
 /// Generates a 26-character Crockford Base32 ULID encoding `timestamp_ms` (48 bits) and

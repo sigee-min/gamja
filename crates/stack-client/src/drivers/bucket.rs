@@ -29,7 +29,7 @@ pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<
             ServiceId::S3,
             req.body(Bytes::new()).map_err(failed)?,
             action,
-            Arn::s3_bucket(name).to_gamja_arn(),
+            data.arn("root", ResourceKind::Bucket, name).to_gamja_arn(),
         )
         .await?
     else {

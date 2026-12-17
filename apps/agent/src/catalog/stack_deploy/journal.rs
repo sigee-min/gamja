@@ -1,8 +1,8 @@
 use super::*;
 use contracts::table::{AttributeValue, BatchGetReq, BatchGetTableKeys, TransactWriteAction};
 use stack::{
-    engine::{JournalEntry, PhysicalId, ResourceAddr},
-    registry::{Changes, Key, MAX_JOURNAL_ACTIONS, MAX_JOURNAL_PROBES, Rows},
+    engine::{JournalEntry, PhysicalId, ResourceAddr, StackBranchBinding},
+    registry::{Changes, Key, MAX_JOURNAL_ACTIONS, MAX_JOURNAL_PROBES, OwnershipMark, Rows},
 };
 use std::collections::BTreeSet;
 
@@ -14,7 +14,19 @@ pub(super) struct Owner {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compact_id: Option<PhysicalId>,
 }
-type Claim = (String, Option<Owner>);
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct StackBranchOwner {
+    stack: String,
+    target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compact_id: Option<String>,
+}
+
+pub(super) enum Claim {
+    Resource(String, Option<Owner>),
+    StackBranch(String, Option<StackBranchOwner>),
+}
 
 impl Db<'_> {
     pub(super) fn owner(&self, addr: ResourceAddr, compact_id: Option<&PhysicalId>) -> Owner {
@@ -25,18 +37,42 @@ impl Db<'_> {
             compact_id: compact_id.cloned(),
         }
     }
+    fn stack_branch_owner(&self, compact_id: Option<&str>) -> StackBranchOwner {
+        StackBranchOwner {
+            stack: self.t.stack.clone(),
+            target: self.t.target.clone(),
+            compact_id: compact_id.map(str::to_owned),
+        }
+    }
     pub(super) fn verify_claims(&self, claims: &[Claim]) -> Result<()> {
-        for (key, expected) in claims {
-            if let Some(bytes) = self.get(key)? {
-                let actual: Owner = unpack(&bytes)?;
-                if Some(&actual) != expected.as_ref() {
-                    return Err(StateError::OwnedByOther {
-                        stack: actual.stack,
-                        target: actual.target,
-                    });
+        for claim in claims {
+            match claim {
+                Claim::Resource(key, expected) => {
+                    if let Some(bytes) = self.get(key)? {
+                        let actual: Owner = unpack(&bytes)?;
+                        if Some(&actual) != expected.as_ref() {
+                            return Err(StateError::OwnedByOther {
+                                stack: actual.stack,
+                                target: actual.target,
+                            });
+                        }
+                    } else if expected.is_some() {
+                        return Err(storage("missing ownership row"));
+                    }
                 }
-            } else if expected.is_some() {
-                return Err(storage("missing ownership row"));
+                Claim::StackBranch(key, expected) => {
+                    if let Some(bytes) = self.get(key)? {
+                        let actual: StackBranchOwner = unpack(&bytes)?;
+                        if Some(&actual) != expected.as_ref() {
+                            return Err(StateError::OwnedByOther {
+                                stack: actual.stack,
+                                target: actual.target,
+                            });
+                        }
+                    } else if expected.is_some() {
+                        return Err(storage("missing stack branch ownership row"));
+                    }
+                }
             }
         }
         Ok(())
@@ -86,7 +122,11 @@ impl Db<'_> {
         let mut keys = BTreeSet::new();
         let mut writes = BTreeSet::new();
         for entry in &entries {
-            Key::validate_address(self.t, entry.address())?;
+            if let Some(addr) = entry.address() {
+                Key::validate_address(self.t, addr)?;
+            } else {
+                Key::validate_stack_branch(self.t)?;
+            }
             writes.extend(entry.mandatory_writes());
             if writes.len() > MAX_JOURNAL_ACTIONS {
                 return Err(storage("journal exceeds transaction limit"));
@@ -119,6 +159,8 @@ impl Db<'_> {
         }
         let mut r = rows.build()?;
         let before = r.retiring().len();
+        let before_pending_branch =
+            usize::from(r.stack_branch().is_some_and(StackBranchBinding::is_pending));
         let mut changes = Changes::default();
         for entry in entries {
             if let Err(e) = changes.append(&mut r, entry) {
@@ -135,14 +177,18 @@ impl Db<'_> {
             }
         }
         let count = header.blockers;
-        let pending = if count > before {
+        let pending = if count > before + before_pending_branch {
             self.pending_before(&changes)?
         } else {
             0
         };
+        let after_pending_branch =
+            usize::from(r.stack_branch().is_some_and(StackBranchBinding::is_pending));
         header.blockers = count
-            .checked_sub(before + pending)
-            .and_then(|n| n.checked_add(r.pending().len() + r.retiring().len()))
+            .checked_sub(before + pending + before_pending_branch)
+            .and_then(|n| {
+                n.checked_add(r.pending().len() + r.retiring().len() + after_pending_branch)
+            })
             .ok_or_else(|| storage("invalid blocker count"))?;
         let mut actions = Vec::new();
         let mut written = BTreeSet::new();
@@ -151,29 +197,61 @@ impl Db<'_> {
             if compact && !written.insert(sk.clone()) {
                 return Err(storage("registry key collision"));
             }
-            if let Key::Owner(_, id) = &key {
-                let compact_id = compact.then_some(id);
-                let expected = before.map(|a| self.owner(a, compact_id));
-                let condition = db::condition(
-                    "payload",
-                    expected
-                        .as_ref()
-                        .map(pack)
-                        .transpose()?
-                        .map(AttributeValue::B),
-                );
-                claims.push((sk.clone(), expected));
-                let value = after
-                    .map(|a| pack(&self.owner(a, compact_id)))
-                    .transpose()?;
-                actions.push(self.write(sk, value, Some(condition)));
-            } else {
-                let original = settled.as_ref().and_then(|rows| rows.get(&key));
-                let value = key.into_row(&r).as_ref().map(pack).transpose()?;
-                if settled.is_some() && original != value.as_ref() {
-                    header.activate();
+            match &key {
+                Key::Owner(_, id) => {
+                    let compact_id = compact.then_some(id);
+                    let expected = before
+                        .map(|m| match m {
+                            OwnershipMark::Resource(a) => Ok(self.owner(a, compact_id)),
+                            OwnershipMark::StackBranch => {
+                                Err(storage("invalid resource owner mark"))
+                            }
+                        })
+                        .transpose()?;
+                    let condition = db::condition(
+                        "payload",
+                        expected
+                            .as_ref()
+                            .map(pack)
+                            .transpose()?
+                            .map(AttributeValue::B),
+                    );
+                    claims.push(Claim::Resource(sk.clone(), expected));
+                    let value = after
+                        .map(|m| match m {
+                            OwnershipMark::Resource(a) => pack(&self.owner(a, compact_id)),
+                            OwnershipMark::StackBranch => {
+                                Err(storage("invalid resource owner mark"))
+                            }
+                        })
+                        .transpose()?;
+                    actions.push(self.write(sk, value, Some(condition)));
                 }
-                actions.push(self.write(sk, value, None));
+                Key::StackBranchOwner(id) => {
+                    let compact_id = compact.then_some(id.as_str());
+                    let expected = before.map(|_| self.stack_branch_owner(compact_id));
+                    let condition = db::condition(
+                        "payload",
+                        expected
+                            .as_ref()
+                            .map(pack)
+                            .transpose()?
+                            .map(AttributeValue::B),
+                    );
+                    claims.push(Claim::StackBranch(sk.clone(), expected));
+                    let value = after
+                        .map(|_| pack(&self.stack_branch_owner(compact_id)))
+                        .transpose()?;
+                    actions.push(self.write(sk, value, Some(condition)));
+                }
+                _ => {
+                    let original = settled.as_ref().and_then(|rows| rows.get(&key));
+                    let value = key.into_row(&r).as_ref().map(pack).transpose()?;
+                    if settled.is_some() && original != value.as_ref() {
+                        header.activate();
+                    }
+                    actions.push(self.write(sk, value, None));
+                }
             }
         }
         #[cfg(test)]

@@ -23,6 +23,7 @@ pub enum Row {
     Inventory(ResourceAddr, InventoryItem),
     Pending(Pending),
     Retirement(Retirement),
+    StackBranch(StackBranchBinding),
 }
 
 /// Same externally tagged wire representation as Row, borrowing the final state.
@@ -31,6 +32,7 @@ pub enum RowRef<'a> {
     Inventory(&'a ResourceAddr, &'a InventoryItem),
     Pending(&'a Pending),
     Retirement(&'a Retirement),
+    StackBranch(&'a StackBranchBinding),
 }
 
 #[derive(Default)]
@@ -38,6 +40,7 @@ pub struct Rows {
     inventory: BTreeMap<ResourceAddr, InventoryItem>,
     pending: Vec<Pending>,
     retiring: Vec<Retirement>,
+    stack_branch: Option<StackBranchBinding>,
 }
 impl Rows {
     pub fn push(&mut self, row: Row) -> Result<(), StateError> {
@@ -49,11 +52,21 @@ impl Rows {
             }
             Row::Pending(p) => self.pending.push(p),
             Row::Retirement(r) => self.retiring.push(r),
+            Row::StackBranch(b) => {
+                if self.stack_branch.replace(b).is_some() {
+                    return Err(StateError::Storage("duplicate stack branch binding".into()));
+                }
+            }
         }
         Ok(())
     }
     pub fn build(self) -> Result<DeploymentRecord, StateError> {
-        DeploymentRecord::from_rows(self.inventory, self.pending, self.retiring)
+        DeploymentRecord::from_rows_with_branch(
+            self.inventory,
+            self.pending,
+            self.retiring,
+            self.stack_branch,
+        )
     }
 }
 
@@ -63,6 +76,8 @@ pub enum Key {
     Pending(ResourceAddr),
     Retirement(ResourceAddr, PhysicalId),
     Owner(ResourceKind, PhysicalId),
+    StackBranch,
+    StackBranchOwner(String),
 }
 impl Key {
     /// Validate the pending address before the driver runs. The longest
@@ -76,6 +91,15 @@ impl Key {
         if pending.max(compact) > MAX_SORT_KEY_BYTES {
             return Err(StateError::Storage(
                 "stack registry key exceeds table limit".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_stack_branch(t: &StackTarget) -> Result<(), StateError> {
+        if Self::StackBranch.sk(t).len() > MAX_SORT_KEY_BYTES {
+            return Err(StateError::Storage(
+                "stack branch binding key exceeds table limit".into(),
             ));
         }
         Ok(())
@@ -96,6 +120,8 @@ impl Key {
             Self::Pending(a) => return (format!("pend/{base}/{}", a.to_key()), false),
             Self::Retirement(a, id) => (format!("ret/{base}/"), format!("{}/{id}", a.to_key())),
             Self::Owner(kind, id) => ("own/".to_owned(), format!("{}/{id}", kind.as_str())),
+            Self::StackBranch => return (format!("sb/{base}/binding"), false),
+            Self::StackBranchOwner(id) => ("own/".to_owned(), format!("stackBranch/{id}")),
         };
         if prefix.len() + suffix.len() > MAX_SORT_KEY_BYTES {
             (
@@ -112,6 +138,7 @@ impl Key {
             (Self::Inventory(a), Row::Inventory(addr, _)) => a == addr,
             (Self::Pending(a), Row::Pending(p)) => a == &p.addr,
             (Self::Retirement(a, id), Row::Retirement(r)) => a == &r.addr && id == &r.old.id,
+            (Self::StackBranch, Row::StackBranch(_)) => true,
             _ => false,
         }
     }
@@ -124,47 +151,63 @@ impl Key {
                 .map(|(addr, i)| RowRef::Inventory(addr, i)),
             Self::Pending(a) => r.pending().get(&a).map(RowRef::Pending),
             Self::Retirement(a, id) => r.retiring().get(&(a, id)).map(RowRef::Retirement),
-            Self::Owner(..) => None,
+            Self::StackBranch => r.stack_branch().map(RowRef::StackBranch),
+            Self::Owner(..) | Self::StackBranchOwner(_) => None,
         }
     }
 }
 
 impl JournalEntry {
-    pub fn address(&self) -> &ResourceAddr {
+    pub fn address(&self) -> Option<&ResourceAddr> {
         match self {
-            Self::Pending(p) => &p.addr,
+            Self::Pending(p) => Some(&p.addr),
             Self::Committed { addr, .. }
             | Self::ReplacementCreated { addr, .. }
             | Self::Removed { addr }
-            | Self::Retired { addr, .. } => addr,
+            | Self::Retired { addr, .. } => Some(addr),
+            Self::StackBranchPendingCreate { .. }
+            | Self::StackBranchOwned { .. }
+            | Self::StackBranchCleared => None,
         }
     }
-    pub fn probes(&self) -> impl Iterator<Item = Key> + '_ {
-        let addr = self.address();
-        std::iter::once(Key::Inventory(addr.clone())).chain(
-            self.identities()
-                .into_iter()
-                .map(|id| Key::Retirement(addr.clone(), id.clone())),
-        )
+    pub fn probes(&self) -> std::vec::IntoIter<Key> {
+        let Some(addr) = self.address() else {
+            return vec![Key::StackBranch].into_iter();
+        };
+        std::iter::once(Key::Inventory(addr.clone()))
+            .chain(
+                self.identities()
+                    .into_iter()
+                    .map(|id| Key::Retirement(addr.clone(), id.clone())),
+            )
+            .collect::<Vec<_>>()
+            .into_iter()
     }
 
     // A replacement may be an exact replay. Only include its writes once
     // the loaded before-image proves that it will publish.
-    fn writes(&self, publishing: bool) -> impl Iterator<Item = Key> + use<> {
-        let addr = self.address();
+    fn writes(&self, publishing: bool) -> std::vec::IntoIter<Key> {
+        let Some(addr) = self.address() else {
+            return vec![Key::StackBranch].into_iter();
+        };
         let (pending, inventory) = match self {
             Self::Pending(_) => (true, false),
             Self::Committed { .. } | Self::Removed { .. } => (true, true),
             Self::ReplacementCreated { .. } => (publishing, publishing),
             Self::Retired { .. } => (false, false),
+            Self::StackBranchPendingCreate { .. }
+            | Self::StackBranchOwned { .. }
+            | Self::StackBranchCleared => unreachable!(),
         };
         pending
             .then(|| Key::Pending(addr.clone()))
             .into_iter()
             .chain(inventory.then(|| Key::Inventory(addr.clone())))
+            .collect::<Vec<_>>()
+            .into_iter()
     }
 
-    pub fn mandatory_writes(&self) -> impl Iterator<Item = Key> {
+    pub fn mandatory_writes(&self) -> std::vec::IntoIter<Key> {
         self.writes(false)
     }
 
@@ -173,20 +216,57 @@ impl JournalEntry {
         match self {
             Self::Committed { id, .. } | Self::Retired { id, .. } => vec![id],
             Self::ReplacementCreated { item, old, .. } => vec![&item.id, &old.id],
-            Self::Removed { .. } | Self::Pending(_) => vec![],
+            Self::Removed { .. }
+            | Self::Pending(_)
+            | Self::StackBranchPendingCreate { .. }
+            | Self::StackBranchOwned { .. }
+            | Self::StackBranchCleared => vec![],
         }
     }
+}
+
+/// Ownership marker tracked in [`Changes::rows`] for resource and stack-branch CAS keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnershipMark {
+    Resource(ResourceAddr),
+    StackBranch,
 }
 
 /// First and last ownership of a coalesced key. An absent-to-absent
 /// transition still checks absence so a short-lived claim cannot bypass CAS.
 #[derive(Debug, Default)]
 pub struct Changes {
-    pub rows: BTreeMap<Key, (Option<ResourceAddr>, Option<ResourceAddr>)>,
+    pub rows: BTreeMap<Key, (Option<OwnershipMark>, Option<OwnershipMark>)>,
 }
 impl Changes {
     pub fn append(&mut self, r: &mut DeploymentRecord, e: JournalEntry) -> Result<(), StateError> {
-        let addr = e.address().clone();
+        let Some(addr) = e.address().cloned() else {
+            let before_id = r
+                .stack_branch()
+                .and_then(StackBranchBinding::stack_id)
+                .map(str::to_owned);
+            r.apply_journal(e)?;
+            let after_id = r
+                .stack_branch()
+                .and_then(StackBranchBinding::stack_id)
+                .map(str::to_owned);
+            self.rows.entry(Key::StackBranch).or_default();
+            if before_id != after_id {
+                if let Some(old_id) = before_id {
+                    self.rows
+                        .entry(Key::StackBranchOwner(old_id))
+                        .or_insert((Some(OwnershipMark::StackBranch), None))
+                        .1 = None;
+                }
+                if let Some(new_id) = after_id {
+                    self.rows
+                        .entry(Key::StackBranchOwner(new_id))
+                        .or_insert((None, None))
+                        .1 = Some(OwnershipMark::StackBranch);
+                }
+            }
+            return Ok(());
+        };
         let before = r.inventory().get(&addr).map(|i| i.id.clone());
         let mut ids = e.identities().into_iter().cloned().collect::<Vec<_>>();
         if let Some(id) = &before {
@@ -224,8 +304,8 @@ impl Changes {
                 let key = Key::Owner(addr.kind, id);
                 self.rows
                     .entry(key)
-                    .or_insert_with(|| (was.then(|| addr.clone()), None))
-                    .1 = now.then(|| addr.clone());
+                    .or_insert_with(|| (was.then(|| OwnershipMark::Resource(addr.clone())), None))
+                    .1 = now.then(|| OwnershipMark::Resource(addr.clone()));
             }
         }
         Ok(())
@@ -256,6 +336,10 @@ mod tests {
             addr: addr.clone(),
             old,
         };
+        let binding = StackBranchBinding::Owned {
+            name: "shop--pr-1".into(),
+            stack_id: "01JSTACKBRANCH000000000001".into(),
+        };
         let rows = [
             (
                 Key::Inventory(addr.clone()),
@@ -266,6 +350,7 @@ mod tests {
                 Key::Retirement(addr, retirement.old.id.clone()),
                 Row::Retirement(retirement),
             ),
+            (Key::StackBranch, Row::StackBranch(binding)),
         ];
         let mut original = Rows::default();
         for (_, row) in &rows {

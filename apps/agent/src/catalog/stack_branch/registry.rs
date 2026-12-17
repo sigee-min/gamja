@@ -36,6 +36,7 @@ use std::{
 #[derive(Clone, Debug)]
 pub(super) struct StackRow {
     pub(super) stack: StackRef,
+    pub(super) creation_token: Option<String>,
     pub(super) operation: Option<String>,
     pub(super) reader: Option<String>,
     pub(super) source: Option<(String, String)>,
@@ -45,6 +46,22 @@ pub(super) struct StackRow {
     pub(super) anchored_count: usize,
     pub(super) cuts_published: bool,
     pub(super) shard_cuts: Vec<StackShardCut>,
+}
+
+impl StackRow {
+    pub(super) fn requested_as_of(&self) -> Option<contracts::branch::AsOfPoint> {
+        let first = self.shard_cuts.first()?;
+        if !self.shard_cuts.iter().all(|cut| cut.latest == first.latest) {
+            return None;
+        }
+        if first.latest {
+            Some(contracts::branch::AsOfPoint::Latest)
+        } else {
+            Some(contracts::branch::AsOfPoint::TimestampMs(
+                self.stack.as_of_ms,
+            ))
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -239,23 +256,48 @@ impl StackRegistry {
     }
 
     pub(super) fn takeover(&self, row: &mut StackRow, now: u64) -> StackBranchResult<()> {
+        self.takeover_expected(row, now, None)
+    }
+
+    pub(super) fn takeover_expected(
+        &self,
+        row: &mut StackRow,
+        now: u64,
+        expected_stack_id: Option<&str>,
+    ) -> StackBranchResult<()> {
         let previous = row.lease_epoch;
         row.lease_epoch = next(previous)?;
         row.stack.updated_at_ms = now;
-        row.row_etag = self.checkpoint(row, row.row_etag, previous)?;
+        row.row_etag = self.checkpoint_for_id(
+            row,
+            expected_stack_id.unwrap_or(&row.stack.stack_id),
+            row.row_etag,
+            previous,
+        )?;
         Ok(())
     }
 
     pub(super) fn cas_update(&self, row: &StackRow, expected_etag: u64) -> StackBranchResult<u64> {
-        self.checkpoint(row, expected_etag, row.lease_epoch)
+        self.checkpoint_for_id(row, &row.stack.stack_id, expected_etag, row.lease_epoch)
     }
 
-    fn checkpoint(&self, row: &StackRow, expected_etag: u64, epoch: u64) -> StackBranchResult<u64> {
+    fn checkpoint_for_id(
+        &self,
+        row: &StackRow,
+        expected_stack_id: &str,
+        expected_etag: u64,
+        epoch: u64,
+    ) -> StackBranchResult<u64> {
         let etag = next(expected_etag)?;
         let req = PutItemReq {
             table_id: self.table_id()?,
             item: encode_checkpoint(row, etag),
-            condition: Some(write_condition(&row.stack, expected_etag, epoch)),
+            condition: Some(write_condition_for_id(
+                &row.stack,
+                expected_stack_id,
+                expected_etag,
+                epoch,
+            )),
             return_values: ReturnValues::None,
         };
         match self.table.put_item(&req) {
@@ -575,6 +617,15 @@ fn stored_scope(item: &Item) -> Option<(&str, &str)> {
 }
 
 fn write_condition(stack: &StackRef, etag: u64, epoch: u64) -> ConditionExpr {
+    write_condition_for_id(stack, &stack.stack_id, etag, epoch)
+}
+
+fn write_condition_for_id(
+    stack: &StackRef,
+    expected_stack_id: &str,
+    etag: u64,
+    epoch: u64,
+) -> ConditionExpr {
     ConditionExpr {
         expression: "#account = :account AND #region = :region AND #id = :id AND #etag = :etag AND #epoch = :epoch"
             .into(),
@@ -588,7 +639,7 @@ fn write_condition(stack: &StackRef, etag: u64, epoch: u64) -> ConditionExpr {
         expr_attr_values: BTreeMap::from([
             (":account".into(), AttributeValue::S(stack.account.clone())),
             (":region".into(), AttributeValue::S(stack.region.clone())),
-            (":id".into(), AttributeValue::S(stack.stack_id.clone())),
+            (":id".into(), AttributeValue::S(expected_stack_id.to_owned())),
             (":epoch".into(), AttributeValue::N(epoch.to_string())),
             (":etag".into(), AttributeValue::N(etag.to_string())),
         ]),

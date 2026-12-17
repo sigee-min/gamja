@@ -124,7 +124,8 @@ pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<
         if addr.kind == ResourceKind::Queue
             && !dependency.id.as_str().starts_with(&format!(
                 "{}/",
-                Arn::sqs_queue(data.client.region(), &namespace, &addr.logical).to_gamja_arn()
+                data.arn(&namespace, ResourceKind::Queue, &addr.logical)
+                    .to_gamja_arn()
             ))
         {
             return Err(invalid());

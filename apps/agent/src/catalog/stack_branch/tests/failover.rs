@@ -171,6 +171,7 @@ fn stack_publication_and_compensation_survive_promotion() -> Result<()> {
         name: name.into(),
         members: members.clone(),
         as_of: AsOfPoint::Latest,
+        creation_token: None,
     };
     let svc = service(pair.primary(), &clock).with_fault_hook(Arc::new(|point| match point {
         SagaFaultPoint::AnchorShard(_) => SagaFaultAction::SimulateCrash,
@@ -255,7 +256,8 @@ fn stack_publication_and_compensation_survive_promotion() -> Result<()> {
         );
     }
     assert_eq!(plan_extents(pair.follower())?, ids);
-    svc.delete(&ctx, name).unwrap();
+    svc.delete(&ctx, contracts::branch_stack::DeleteStackReq::by_name(name))
+        .unwrap();
     drop(svc);
     let rows = table::keys::row_prefix(id)?;
     let indexes = table::keys::gsi_table_prefix(id)?;
@@ -305,7 +307,8 @@ fn stack_publication_and_compensation_survive_promotion() -> Result<()> {
     settle(pair.primary(), id)?;
     k4::assert_zero_residual_kv(pair.primary(), &prefixes[2..])?;
     assert_no_member_state(pair.primary())?;
-    svc.delete(&ctx, name).unwrap();
+    svc.delete(&ctx, contracts::branch_stack::DeleteStackReq::by_name(name))
+        .unwrap();
     drop(svc);
     settle(pair.primary(), id)?;
     let stacks = [ready.stack_id.as_str(), failed.stack_id.as_str()];
