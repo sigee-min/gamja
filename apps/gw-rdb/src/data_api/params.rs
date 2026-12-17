@@ -1,6 +1,9 @@
 //! Named `:param` -> positional `$N` SQL rewriter for AWS RDS Data API.
 
-use super::{error::DataApiError, types::SqlParameter};
+use super::{
+    error::DataApiError,
+    types::{SqlParameter, field_to_rdb},
+};
 use crate::sql_scan::{Marker, markers};
 use contracts::rdb::RdbValue;
 use std::collections::HashMap;
@@ -38,10 +41,10 @@ pub fn bind_parameters(
     params: &[SqlParameter],
 ) -> Result<Vec<RdbValue>, DataApiError> {
     if ordered_names.is_empty() {
-        return params
+        return Ok(params
             .iter()
-            .map(|p| p.value.to_rdb(p.type_hint.as_deref()))
-            .collect();
+            .map(|p| field_to_rdb(&p.value, p.type_hint.as_deref()))
+            .collect());
     }
     let by_name: HashMap<&str, &SqlParameter> =
         params.iter().map(|p| (p.name.as_str(), p)).collect();
@@ -50,7 +53,7 @@ pub fn bind_parameters(
         let param = by_name
             .get(name.as_str())
             .ok_or_else(|| DataApiError::bad_request(format!("missing SQL parameter ':{name}'")))?;
-        out.push(param.value.to_rdb(param.type_hint.as_deref())?);
+        out.push(field_to_rdb(&param.value, param.type_hint.as_deref()));
     }
     Ok(out)
 }

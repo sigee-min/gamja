@@ -3,8 +3,8 @@
 use super::{
     error::{DataApiError, DataApiErrorKind},
     types::{
-        AwsField, ExecuteStatementRequest, ExecuteStatementResponse, column_metadata_from_rdb,
-        format_records_as_json,
+        ExecuteStatementRequest, ExecuteStatementResponse, column_metadata_from_rdb,
+        field_from_rdb, format_records_as_json,
     },
 };
 use bytes::Bytes;
@@ -193,7 +193,7 @@ fn build_execute_json(
         let recs = if !res.columns.is_empty() || !rows.is_empty() {
             Some(
                 rows.iter()
-                    .map(|row| row.values.iter().map(AwsField::from_rdb).collect())
+                    .map(|row| row.values.iter().map(field_from_rdb).collect())
                     .collect(),
             )
         } else {
@@ -203,7 +203,7 @@ fn build_execute_json(
     };
     let generated_fields = if matches!(res.command_tag, RdbCommandTag::Insert(_)) {
         rows.first()
-            .map(|r| r.values.iter().map(AwsField::from_rdb).collect())
+            .map(|r| r.values.iter().map(field_from_rdb).collect())
     } else {
         None
     };

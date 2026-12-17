@@ -6,7 +6,7 @@ use super::{
         AwsField, DataApiBatchExecuteRequest, DataApiBatchExecuteResponse, DataApiBeginTxRequest,
         DataApiBeginTxResponse, DataApiColumnMetadata, DataApiExecuteRequest,
         DataApiExecuteResponse, DataApiResultCap, DataApiRollbackTxRequest,
-        DataApiRollbackTxResponse, DataApiSqlParameter, RdsDataApiTransport,
+        DataApiRollbackTxResponse, DataApiSqlParameter, RdsDataApiTransport, field_to_value,
     },
 };
 use crate::data_source::{
@@ -108,17 +108,11 @@ impl RdsDataApiTransport for ScriptedTransport {
 }
 
 fn s(v: &str) -> AwsField {
-    AwsField {
-        string_value: Some(v.to_owned()),
-        ..Default::default()
-    }
+    AwsField::String(v.to_owned())
 }
 
 fn n(v: i64) -> AwsField {
-    AwsField {
-        long_value: Some(v),
-        ..Default::default()
-    }
+    AwsField::Long(v)
 }
 
 fn rows_reply(rows: Vec<Vec<AwsField>>) -> Result<DataApiExecuteResponse, DataSourceError> {
@@ -558,4 +552,51 @@ fn value_int_serializes_losslessly_as_decimal_string_for_large_bigint() {
         serde_json::from_str::<Value>(&serde_json::to_string(&min).unwrap()).unwrap(),
         min
     );
+}
+
+#[test]
+fn data_api_field_codec_valid_parity_and_malformed_rejection() {
+    let resp: DataApiExecuteResponse = serde_json::from_str(
+        r#"{"records":[[{"isNull":true},{"booleanValue":true},{"longValue":42},{"doubleValue":3.5},{"stringValue":"hello"},{"blobValue":"AQID"},{"arrayValue":{"stringValues":[]}},{"arrayValue":{"arrayValues":[{"longValues":[1,2]},{"booleanValues":[true,false]}]}}]]}"#,
+    )
+    .unwrap();
+    let row: Vec<Value> = resp.records.unwrap()[0]
+        .iter()
+        .map(field_to_value)
+        .collect();
+    assert_eq!(
+        row,
+        [
+            Value::Null,
+            Value::Bool(true),
+            Value::Int(42),
+            Value::Float(3.5),
+            Value::String("hello".into()),
+            Value::Bytes(vec![1, 2, 3]),
+            Value::Array(vec![]),
+            Value::Array(vec![
+                Value::Array(vec![Value::Int(1), Value::Int(2)]),
+                Value::Array(vec![Value::Bool(true), Value::Bool(false)]),
+            ]),
+        ]
+    );
+    for (raw, expected) in [
+        (r#"{"blobValue":"!!!bad"}"#, "invalid base64 blobValue"),
+        (
+            r#"{"stringValue":"x","blobValue":"!!!bad"}"#,
+            "multiple contradictory",
+        ),
+        (r#"{"isNull":true,"longValue":1}"#, "multiple contradictory"),
+        (r#"{}"#, "exactly one value member"),
+        (r#"{"isNull":false}"#, "exactly one value member"),
+        (r#"{"arrayValue":{}}"#, "expected"),
+        (
+            r#"{"arrayValue":{"longValues":[1],"stringValues":["a"]}}"#,
+            "expected",
+        ),
+    ] {
+        let body = format!(r#"{{"records":[[{raw}]]}}"#);
+        let err = serde_json::from_str::<DataApiExecuteResponse>(&body).unwrap_err();
+        assert!(err.to_string().contains(expected), "raw={raw}: {err}");
+    }
 }

@@ -6,7 +6,8 @@ use super::{
     SQL_RUNNER_TIMEOUT_SECS,
     client::{
         AwsField, DataApiBeginTxRequest, DataApiExecuteRequest, DataApiResultCap,
-        DataApiRollbackTxRequest, DataApiSqlParameter, RdsDataApiTransport,
+        DataApiRollbackTxRequest, DataApiSqlParameter, RdsDataApiTransport, field_from_value,
+        field_to_value,
     },
     sql::{
         attach_rollback_failure, build_keyset_predicate, decode_cursor, encode_cursor,
@@ -102,12 +103,7 @@ impl RdbBrowser {
                         nullable: c.nullable != 0,
                     })
                     .collect();
-                let rows: Vec<Vec<Value>> = resp
-                    .records
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|r| r.into_iter().map(|f| f.to_value()).collect())
-                    .collect();
+                let rows = decode_records(resp.records);
                 let row_count = rows.len();
                 let truncated = resp.truncated;
                 let truncation_notice = truncated.then(|| {
@@ -223,13 +219,16 @@ impl RdbBrowser {
     ) -> Result<Vec<Vec<Value>>, DataSourceError> {
         let req = self.query_request(database, &self.target.schema, sql.to_owned(), parameters);
         let resp = self.transport.execute_statement(&req).await?;
-        Ok(resp
-            .records
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| r.into_iter().map(|f| f.to_value()).collect())
-            .collect())
+        Ok(decode_records(resp.records))
     }
+}
+
+fn decode_records(records: Option<Vec<Vec<AwsField>>>) -> Vec<Vec<Value>> {
+    records
+        .unwrap_or_default()
+        .iter()
+        .map(|row| row.iter().map(field_to_value).collect())
+        .collect()
 }
 
 #[async_trait]
@@ -326,18 +325,12 @@ impl DataSource for RdbBrowser {
         let params = vec![
             DataApiSqlParameter {
                 name: "schema".to_owned(),
-                value: AwsField {
-                    string_value: Some(schema_name.to_owned()),
-                    ..Default::default()
-                },
+                value: AwsField::String(schema_name.to_owned()),
                 type_hint: None,
             },
             DataApiSqlParameter {
                 name: "table".to_owned(),
-                value: AwsField {
-                    string_value: Some(collection.name.clone()),
-                    ..Default::default()
-                },
+                value: AwsField::String(collection.name.clone()),
                 type_hint: None,
             },
         ];
@@ -458,7 +451,7 @@ impl DataSource for RdbBrowser {
             for (i, (val, (_, data_type))) in cursor_vals.iter().zip(pk_cols.iter()).enumerate() {
                 parameters.push(DataApiSqlParameter {
                     name: format!("pk{i}"),
-                    value: AwsField::from_value(val)?,
+                    value: field_from_value(val)?,
                     type_hint: type_hint_for_sql_type(data_type),
                 });
             }
@@ -476,12 +469,7 @@ impl DataSource for RdbBrowser {
             self.query_request(&req.collection.container_id, schema_name, sql, parameters);
         let resp = self.transport.execute_statement(&exec_req).await?;
 
-        let mut rows: Vec<Vec<Value>> = resp
-            .records
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| r.into_iter().map(|f| f.to_value()).collect())
-            .collect();
+        let mut rows = decode_records(resp.records);
 
         let limit = req.limit as usize;
         let has_more = rows.len() > limit;
@@ -566,7 +554,7 @@ impl DataSource for RdbBrowser {
             ));
             parameters.push(DataApiSqlParameter {
                 name: param_name,
-                value: AwsField::from_value(val)?,
+                value: field_from_value(val)?,
                 type_hint: type_hint_for_sql_type(data_type),
             });
         }
@@ -578,11 +566,6 @@ impl DataSource for RdbBrowser {
         let exec_req = self.query_request(&collection.container_id, schema_name, sql, parameters);
         let resp = self.transport.execute_statement(&exec_req).await?;
 
-        Ok(resp
-            .records
-            .unwrap_or_default()
-            .into_iter()
-            .next()
-            .map(|r| r.into_iter().map(|f| f.to_value()).collect()))
+        Ok(decode_records(resp.records).into_iter().next())
     }
 }

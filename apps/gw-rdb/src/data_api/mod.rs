@@ -45,9 +45,9 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use tx_token::{decode_tx_token, encode_tx_token};
 use types::{
-    AwsField, BatchExecuteStatementRequest, BatchExecuteStatementResponse, BeginTransactionRequest,
+    BatchExecuteStatementRequest, BatchExecuteStatementResponse, BeginTransactionRequest,
     BeginTransactionResponse, CommitTransactionRequest, CommitTransactionResponse,
-    ExecuteStatementRequest, UpdateResult,
+    ExecuteStatementRequest, UpdateResult, field_from_rdb,
 };
 use zeroize::Zeroizing;
 
@@ -349,7 +349,7 @@ impl RdsDataApiApp {
                 generated_fields: r
                     .rows
                     .first()
-                    .map(|row| row.values.iter().map(AwsField::from_rdb).collect())
+                    .map(|row| row.values.iter().map(field_from_rdb).collect())
                     .unwrap_or_default(),
             })
             .collect();
