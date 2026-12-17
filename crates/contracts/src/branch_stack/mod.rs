@@ -714,3 +714,6 @@ pub fn stack_anchor_branch_id(stack_id: &str) -> StackBranchResult<BranchId> {
     BranchId::try_from(raw)
         .map_err(|e| StackBranchError::Internal(format!("anchor branch id: {e}")))
 }
+
+#[cfg(test)]
+mod tests;

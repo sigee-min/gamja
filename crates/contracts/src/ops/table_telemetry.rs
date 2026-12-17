@@ -262,3 +262,166 @@ impl TableTelemetrySummary {
         Some(agg)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_telemetry_summary_roundtrips_json_and_aggregates_cluster() {
+        let mut a = TableTelemetrySummary {
+            read_ops_total: 40,
+            write_ops_total: 12,
+            read_errors_total: 1,
+            write_errors_total: 2,
+            vector_query_errors_total: 3,
+            items_total: 100,
+            total_bytes: 4096,
+            cdc_events_pending: 2,
+            partition_splits_total: 1,
+            vector_queries_total: 10,
+            vector_recall_ratio: 0.90,
+            vector_oversample: 4,
+            vector_nprobe: 8,
+            vector_segments: 2,
+            vector_segment_bytes: 8192,
+            vector_compacted_delta_total: 50,
+            vector_hot_extent_bytes: 4096,
+            vector_cold_lrc_range_bytes_total: 1024,
+            vector_cold_lrc_segment_bytes: 16384,
+            vector_cold_cache_hits_total: 9,
+            vector_cold_cache_misses_total: 1,
+            vector_spfresh_splits_total: 3,
+            vector_spfresh_merges_total: 1,
+            vector_rabitq4_fastscan_queries_total: 7,
+            tables: vec![TableMetricsSnapshot {
+                table_id: TableId(9),
+                item_count: 100,
+                total_bytes: 4096,
+                read_ops_total: 40,
+                write_ops_total: 12,
+                vector_queries_total: 10,
+                cdc_events_pending: 2,
+                captured_at_ms: 1700000000000,
+            }],
+            ..Default::default()
+        };
+        a.op_latency_buckets[5] = 4;
+
+        let encoded = serde_json::to_string(&a).expect("serialize");
+        let decoded: TableTelemetrySummary = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, a);
+
+        let b = TableTelemetrySummary {
+            read_ops_total: 20,
+            write_ops_total: 8,
+            vector_queries_total: 5,
+            vector_recall_ratio: 1.0,
+            vector_oversample: 6,
+            vector_nprobe: 4,
+            vector_segments: 3,
+            ..Default::default()
+        };
+        let agg = TableTelemetrySummary::aggregate_cluster([&a, &b]).expect("aggregate");
+        assert_eq!(agg.read_ops_total, 60);
+        assert_eq!(agg.write_ops_total, 20);
+        assert_eq!(agg.vector_queries_total, 15);
+        assert_eq!(agg.vector_oversample, 6);
+        assert_eq!(agg.vector_nprobe, 8);
+        assert_eq!(agg.vector_segments, 5);
+        assert_eq!(agg.op_latency_buckets[5], 4);
+        assert!((agg.vector_recall_ratio - 0.95).abs() < 1e-6);
+        assert!(agg.tables.is_empty());
+        assert!(TableTelemetrySummary::aggregate_cluster(std::iter::empty()).is_none());
+    }
+
+    #[test]
+    fn table_telemetry_merge_shard_accumulates_all_18_fields_and_sorts_tables() {
+        let mut dst = TableTelemetrySummary {
+            read_ops_total: 10,
+            write_ops_total: 20,
+            vector_queries_total: 3,
+            items_total: 100,
+            total_bytes: 1000,
+            cdc_events_pending: 1,
+            vector_segments: 2,
+            vector_segment_bytes: 200,
+            vector_compacted_delta_total: 3,
+            partition_splits_total: 4,
+            vector_hot_extent_bytes: 500,
+            vector_cold_lrc_range_bytes_total: 600,
+            vector_cold_lrc_segment_bytes: 700,
+            vector_cold_cache_hits_total: 8,
+            vector_cold_cache_misses_total: 9,
+            vector_spfresh_splits_total: 11,
+            vector_spfresh_merges_total: 12,
+            vector_rabitq4_fastscan_queries_total: 13,
+            tables: vec![TableMetricsSnapshot {
+                table_id: TableId(20),
+                item_count: 50,
+                total_bytes: 500,
+                read_ops_total: 5,
+                write_ops_total: 10,
+                vector_queries_total: 1,
+                cdc_events_pending: 0,
+                captured_at_ms: 100,
+            }],
+            ..Default::default()
+        };
+        let src = TableTelemetrySummary {
+            read_ops_total: 1,
+            write_ops_total: 2,
+            vector_queries_total: 3,
+            items_total: 4,
+            total_bytes: 5,
+            cdc_events_pending: 6,
+            vector_segments: 7,
+            vector_segment_bytes: 8,
+            vector_compacted_delta_total: 9,
+            partition_splits_total: 10,
+            vector_hot_extent_bytes: 11,
+            vector_cold_lrc_range_bytes_total: 12,
+            vector_cold_lrc_segment_bytes: 13,
+            vector_cold_cache_hits_total: 14,
+            vector_cold_cache_misses_total: 15,
+            vector_spfresh_splits_total: 16,
+            vector_spfresh_merges_total: 17,
+            vector_rabitq4_fastscan_queries_total: 18,
+            tables: vec![TableMetricsSnapshot {
+                table_id: TableId(5),
+                item_count: 25,
+                total_bytes: 250,
+                read_ops_total: 1,
+                write_ops_total: 2,
+                vector_queries_total: 3,
+                cdc_events_pending: 6,
+                captured_at_ms: 200,
+            }],
+            ..Default::default()
+        };
+
+        dst.merge_shard(src);
+        assert_eq!(dst.read_ops_total, 11);
+        assert_eq!(dst.write_ops_total, 22);
+        assert_eq!(dst.vector_queries_total, 6);
+        assert_eq!(dst.items_total, 104);
+        assert_eq!(dst.total_bytes, 1005);
+        assert_eq!(dst.cdc_events_pending, 7);
+        assert_eq!(dst.vector_segments, 9);
+        assert_eq!(dst.vector_segment_bytes, 208);
+        assert_eq!(dst.vector_compacted_delta_total, 12);
+        assert_eq!(dst.partition_splits_total, 14);
+        assert_eq!(dst.vector_hot_extent_bytes, 511);
+        assert_eq!(dst.vector_cold_lrc_range_bytes_total, 612);
+        assert_eq!(dst.vector_cold_lrc_segment_bytes, 713);
+        assert_eq!(dst.vector_cold_cache_hits_total, 22);
+        assert_eq!(dst.vector_cold_cache_misses_total, 24);
+        assert_eq!(dst.vector_spfresh_splits_total, 27);
+        assert_eq!(dst.vector_spfresh_merges_total, 29);
+        assert_eq!(dst.vector_rabitq4_fastscan_queries_total, 31);
+        assert_eq!(
+            dst.tables.iter().map(|t| t.table_id).collect::<Vec<_>>(),
+            vec![TableId(5), TableId(20)]
+        );
+    }
+}

@@ -1,6 +1,8 @@
 //! `GJRPC01` 16-byte fixed binary frame header and stream head envelopes.
 
 mod head;
+#[cfg(test)]
+mod tests;
 
 pub use head::{RequestHead, ResponseHead};
 

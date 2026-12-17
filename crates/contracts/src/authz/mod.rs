@@ -21,6 +21,8 @@ pub mod vars;
 pub use crate::yaml;
 
 #[cfg(test)]
+mod arn_kind_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod trace_tests;

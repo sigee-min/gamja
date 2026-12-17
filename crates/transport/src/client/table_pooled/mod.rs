@@ -4,8 +4,12 @@
 
 mod cache;
 mod fanout;
+#[cfg(test)]
+mod fanout_tests;
 mod platform;
 mod ports;
+#[cfg(test)]
+mod tests;
 #[cfg(test)]
 mod topology_fail_closed_tests;
 
@@ -576,5 +580,57 @@ impl PooledTableClient {
             |_| self.primary_client_with_addr(),
             op,
         )
+    }
+}
+
+#[cfg(test)]
+mod sharded_cache_tests {
+    use super::*;
+    use crate::{AgentEndpoint, AgentPoolConfig};
+    use std::{net::Ipv4Addr, sync::Barrier, thread};
+
+    #[test]
+    fn pooled_table_client_delegates_to_agent_pool_peer_connections_across_generations()
+    -> Result<()> {
+        let addr1 = SocketAddr::from((Ipv4Addr::LOCALHOST, 17001));
+        let addr2 = SocketAddr::from((Ipv4Addr::LOCALHOST, 17002));
+        let pair = crate::tests::mtls_pair(
+            "table-pooled-cache",
+            pki::PeerRole::Agent,
+            pki::PeerRole::GatewayTable,
+        )?;
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(addr1),
+            AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
+        )?;
+        let table = pool.pooled_table();
+
+        let initial = table.client_at(addr1)?;
+        assert!(initial.shares_connection(&*table.client_at(addr1)?));
+        assert!(initial.shares_connection(&pool.table_client_at(addr1)?));
+
+        let barrier = Arc::new(Barrier::new(5));
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                let table_c = table.clone();
+                let addr = addr1;
+                let b = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    b.wait();
+                    for _ in 0..64 {
+                        let c = table_c.client_at(addr).unwrap();
+                        assert!(Arc::strong_count(&c) >= 1);
+                    }
+                });
+            }
+            barrier.wait();
+            pool.replace_endpoints(1, vec![AgentEndpoint::direct(addr2)])
+                .unwrap();
+        });
+
+        let rotated = table.client_at(addr1)?;
+        assert!(!initial.shares_connection(&rotated));
+        assert!(rotated.shares_connection(&*table.client_at(addr1)?));
+        Ok(())
     }
 }

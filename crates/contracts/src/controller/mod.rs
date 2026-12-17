@@ -20,6 +20,9 @@ pub use routes::{
 mod topology;
 mod tree;
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) use admin::join_token_target_label;
 pub use admin::{
     AdminOpKind, AdminOpReply, AdminOpRequest, AuditEntry, AuditListReply, AuditListRequest,

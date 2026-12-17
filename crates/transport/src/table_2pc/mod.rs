@@ -9,6 +9,8 @@
 
 pub mod decision;
 mod phases;
+#[cfg(test)]
+mod tests;
 
 pub use phases::PrepareFailure;
 

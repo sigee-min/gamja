@@ -341,3 +341,141 @@ impl TableConflictReason {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins the producer vocabulary to the consumer classifier every gateway uses.
+    #[test]
+    fn every_conflict_round_trips_through_the_classifier() {
+        for conflict in TableConflict::ALL {
+            let error = Error::from(conflict);
+            assert!(matches!(&error, Error::Conflict(m) if m == conflict.message()));
+            assert_eq!(TableConflict::of(&error), Some(conflict));
+            assert_eq!(
+                TableConflictReason::recognize(conflict.message()),
+                Some(conflict.reason()),
+                "{conflict:?}"
+            );
+            assert_eq!(
+                TableConflictReason::of(&error),
+                Some(conflict.reason()),
+                "{conflict:?}"
+            );
+            assert!(!is_partition_moved_error(&error));
+        }
+    }
+
+    #[test]
+    fn identifier_carrying_producers_are_recognized_exactly() {
+        use TableConflictReason::*;
+        let named = [
+            (partition_out_of_split_range(TableId(9), 4), Unavailable),
+            (branch_not_active("feature-1"), ResourceInUse),
+            (
+                Error::Conflict(table_name_exists_message("orders").into()),
+                ResourceInUse,
+            ),
+            (
+                Error::Conflict(table_id_exists_message(TableId(12)).into()),
+                ResourceInUse,
+            ),
+            (
+                table_id_conflict(TableId(3), "_gamja.sqs.queues", "orders"),
+                ResourceInUse,
+            ),
+        ];
+        for (error, reason) in named {
+            let message = error.message().unwrap_or_default();
+            assert_eq!(
+                TableConflictReason::recognize(message),
+                Some(reason),
+                "{message}"
+            );
+            assert_eq!(TableConflict::of(&error), None, "{message}");
+        }
+        assert_eq!(
+            branch_not_active("b1").message(),
+            Some("branch 'b1' is not active")
+        );
+        assert_eq!(
+            table_name_exists_message("orders"),
+            "table 'orders' already exists"
+        );
+        assert_eq!(
+            table_id_exists_message(TableId(12)),
+            "table ID 12 already exists"
+        );
+        let conflict = table_id_conflict(TableId(3), "_gamja.sqs.queues", "orders");
+        assert_eq!(
+            conflict.message(),
+            Some(
+                "TableIdConflict: table ID 3 requested by '_gamja.sqs.queues' is held by 'orders'"
+            )
+        );
+        assert!(is_table_id_conflict(&conflict));
+        assert!(!is_table_id_conflict(&Error::Conflict(
+            table_id_exists_message(TableId(3)).into()
+        )));
+    }
+
+    /// Texts outside the vocabulary are never guessed into a definite client failure.
+    #[test]
+    fn unrecognized_texts_fall_back_to_unavailable() {
+        use TableConflictReason::*;
+        for message in [
+            "some future conflict text",
+            "CONDITIONAL PUT CHECK FAILED",
+            "row locked by tx_id",
+            "conditional put check failed ",
+            "partition directory epoch mismatch: expected 2, current 3",
+            "table '' already exists",
+            "parent branch 'b1' is not active",
+            "branch 'b1' already exists",
+        ] {
+            assert_eq!(TableConflictReason::recognize(message), None, "{message}");
+            assert_eq!(
+                TableConflictReason::classify(message),
+                Unavailable,
+                "{message}"
+            );
+        }
+        assert_eq!(TableConflictReason::of(&Error::NotFound), None);
+    }
+
+    #[test]
+    fn split_fence_is_the_only_partition_moved_sentinel() {
+        let error = partition_out_of_split_range(TableId(9), 4);
+        assert_eq!(
+            error.message(),
+            Some("partition key out of active split range for table 9 at epoch 4")
+        );
+        assert!(is_partition_moved_error(&error));
+        let directory_cas = directory_epoch_mismatch_message(2, 3);
+        assert_eq!(
+            directory_cas,
+            "partition directory epoch mismatch: expected 2, current 3"
+        );
+        assert_eq!(
+            TableConflictReason::classify(&directory_cas),
+            TableConflictReason::Unavailable
+        );
+        for unrelated in [
+            directory_cas.as_str(),
+            "partition directory epoch must advance from 2 to 3, got 5",
+            TableConflict::ColdTierManifestEpochMismatch.message(),
+            "stripe manifest epoch mismatch on delete",
+            "stripe manifest CAS epoch mismatch: expected 1, found 2",
+            "conditional put check failed",
+        ] {
+            assert!(!is_partition_moved_error(&Error::Conflict(
+                unrelated.to_owned().into()
+            )));
+        }
+        assert!(!is_partition_moved_error(&Error::InvalidArgument(
+            PARTITION_OUT_OF_SPLIT_RANGE.into()
+        )));
+        assert!(!is_partition_moved_error(&Error::NotFound));
+    }
+}

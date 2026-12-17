@@ -502,3 +502,187 @@ pub fn decode_tkv1_owned(
         KvBatchOp::AssertEq(key, val) => OwnedKvBatchOp::AssertEq(key.to_vec(), val.to_vec()),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::binary::{assert_rejects_legacy_json, assert_unchecksummed_codec_contract};
+
+    #[test]
+    fn release_intent_requires_exact_length() {
+        use crate::slab::release_intent::{RELEASE_INTENT_PREFIX, release_intent_key};
+        let key = release_intent_key(&[7; 32]);
+        assert!(is_authoritative_kv_key(&key));
+        assert!(!is_authoritative_kv_key(RELEASE_INTENT_PREFIX));
+        assert!(!is_authoritative_kv_key(&key[..key.len() - 1]));
+        assert!(!is_authoritative_kv_key(&[key.as_slice(), &[0]].concat()));
+    }
+
+    #[test]
+    fn ops_namespace_preserves_persisted_prefixes_and_separates_durability() -> Result<()> {
+        use crate::ops::{
+            ILM_COLD_MARKER_PREFIX, OPS_KEY_PREFIX, QUOTA_DATASET_BYTES_PREFIX, ROLLUP_1H_PREFIX,
+            ROLLUP_1M_PREFIX, ROLLUP_5M_PREFIX, SNAP_SCHED_STATE_PREFIX,
+        };
+
+        // Pin the on-disk bytes independently of the producer constants.
+        assert_eq!(OPS_KEY_PREFIX, b"\x82ops/");
+        for (prefix, persisted) in [
+            (ROLLUP_1M_PREFIX, b"\x82ops/1m/".as_slice()),
+            (ROLLUP_5M_PREFIX, b"\x82ops/5m/".as_slice()),
+            (ROLLUP_1H_PREFIX, b"\x82ops/1h/".as_slice()),
+            (SNAP_SCHED_STATE_PREFIX, b"\x82ops/snap_sched/".as_slice()),
+            (ILM_COLD_MARKER_PREFIX, b"\x82ops/ilm/cold/".as_slice()),
+            (
+                QUOTA_DATASET_BYTES_PREFIX,
+                b"\x82ops/quota/ds_bytes/".as_slice(),
+            ),
+        ] {
+            assert_eq!(prefix, persisted);
+            assert!(prefix.starts_with(OPS_KEY_PREFIX));
+        }
+
+        let dataset = 42u64.to_be_bytes();
+        let authoritative = [
+            [SNAP_SCHED_STATE_PREFIX, b"schedule-a"].concat(),
+            [ILM_COLD_MARKER_PREFIX, &dataset, b"/object"].concat(),
+            [QUOTA_DATASET_BYTES_PREFIX, &dataset].concat(),
+        ];
+        let ops: Vec<_> = authoritative
+            .iter()
+            .map(|key| KvBatchOp::Put(key, b"value"))
+            .collect();
+        for key in &authoritative {
+            assert!(is_authoritative_kv_key(key));
+        }
+        let limits = Tkv1Limits::default();
+        let encoded = encode_tkv1_ops(ops.iter().copied(), 0)?;
+        assert_eq!(
+            decode_tkv1_ops(&encoded, &limits, is_authoritative_kv_key)?,
+            ops
+        );
+
+        let timestamp = 3_600_000u64.to_be_bytes();
+        let non_authoritative = [
+            [ROLLUP_1M_PREFIX, &timestamp, b"/metric"].concat(),
+            [ROLLUP_5M_PREFIX, &timestamp, b"/metric"].concat(),
+            [ROLLUP_1H_PREFIX, &timestamp, b"/metric"].concat(),
+            b"\x82ops/ring_replay_seq".to_vec(),
+            b"\x82ops/rollup_retirement_v2".to_vec(),
+            OPS_KEY_PREFIX.to_vec(),
+            b"\x82ops/unknown/key".to_vec(),
+            b"\x82ops/snap_sched".to_vec(),
+            b"\x82ops/snap_sched_extra/key".to_vec(),
+            b"\x82ops/ilm/coldish/key".to_vec(),
+            b"\x82ops/quota/ds_bytes_extra/key".to_vec(),
+            b"\x82ops-other/snap_sched/key".to_vec(),
+        ];
+        for key in &non_authoritative {
+            assert!(
+                !is_authoritative_kv_key(key),
+                "admitted non-authoritative key {key:?}"
+            );
+            // A local telemetry key must reject the entire batch even after a valid
+            // replicated operation; it must not be accepted by any TKV1 operation tag.
+            for op in [
+                KvBatchOp::Put(key, b"value"),
+                KvBatchOp::Delete(key),
+                KvBatchOp::AssertAbsent(key),
+                KvBatchOp::AssertEq(key, b"value"),
+            ] {
+                let encoded = encode_tkv1_ops([ops[0], op], 0)?;
+                assert!(matches!(
+                    decode_tkv1_ops(&encoded, &limits, is_authoritative_kv_key),
+                    Err(Error::InvalidArgument(_))
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tkv1_put_batch_size_matches_encoder() -> Result<()> {
+        let puts = [
+            KvBatchOp::Put(b"\x82br/test\0a", b"live"),
+            KvBatchOp::Put(b"\x82br/test\0bc", b"\0"),
+        ];
+        for ops in [&puts[..0], &puts[..1], &puts[..]] {
+            let logical_bytes = ops
+                .iter()
+                .map(|op| match op {
+                    KvBatchOp::Put(key, value) => key.len() + value.len(),
+                    _ => unreachable!(),
+                })
+                .sum();
+            let encoded = encode_tkv1_ops(ops.iter().copied(), 0)?;
+            assert_eq!(
+                tkv1_put_batch_bytes(ops.len(), logical_bytes),
+                encoded.len()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tkv1_codec_satisfies_binary_contract_and_covers_all_seven_engines() {
+        let sample = vec![
+            OwnedKvBatchOp::Put(b"\x82tbl/1/item/a".to_vec(), b"tbl-val".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82br/dev\0k".to_vec(), b"br-val".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82rag_policy/p1".to_vec(), b"rag-val".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82rdb/r/1".to_vec(), b"rdb-val".to_vec()),
+            OwnedKvBatchOp::Put(b"\x83rdb/r/2".to_vec(), b"rdb-data".to_vec()),
+            OwnedKvBatchOp::Put(b"\x83rdb_ob/1".to_vec(), b"rdb-ob".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82sqs/q1".to_vec(), b"sqs-val".to_vec()),
+            OwnedKvBatchOp::AssertAbsent(b"SQS1\0m\0abcdefgh".to_vec()),
+            OwnedKvBatchOp::AssertEq(b"SQS1\0d\0abcdefgh".to_vec(), b"prev-dedup".to_vec()),
+            OwnedKvBatchOp::Put(b"SQS1\0m\0abcdefgh".to_vec(), b"sqs-cell".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82proj/p1".to_vec(), b"proj-val".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82proj_inode/p1\0i1".to_vec(), b"inode".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82cat/c1".to_vec(), b"cat-val".to_vec()),
+            OwnedKvBatchOp::Delete(b"\x81pool/protocol/v1/\x0acontainers\0old".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82ops/snap_sched/s1".to_vec(), b"sched".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82ops/ilm/cold/1/k".to_vec(), b"cold".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82ops/quota/ds_bytes/1".to_vec(), b"1024".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82worm_lock/w1".to_vec(), b"worm".to_vec()),
+            OwnedKvBatchOp::Put(
+                [
+                    PENDING_SHARD_DELETE_KEY_PREFIX,
+                    &1u64.to_be_bytes(),
+                    &[2u8],
+                    &[3u8; 16],
+                ]
+                .concat(),
+                b"pending-delete".to_vec(),
+            ),
+            OwnedKvBatchOp::Put(
+                PENDING_SHARD_DELETE_COUNT_KEY.to_vec(),
+                1u64.to_le_bytes().to_vec(),
+            ),
+        ];
+
+        assert_unchecksummed_codec_contract(
+            &sample,
+            Magic::TableKvMutation,
+            |ops| encode_tkv1_owned(ops),
+            |bytes| decode_tkv1_owned(bytes, &Tkv1Limits::default(), is_authoritative_kv_key),
+        );
+        assert_rejects_legacy_json(|bytes| {
+            decode_tkv1_owned(bytes, &Tkv1Limits::default(), is_authoritative_kv_key)
+        });
+
+        // Unauthorized namespaces and malformed-length pending-delete keys must fail closed.
+        for bad_key in [
+            b"\x80pool/secret".as_slice(),
+            b"\x80repl/meta/v1".as_slice(),
+            b"\x80repl/pending-shard-delete/v1/short".as_slice(),
+            b"\x80repl/pending-shard-delete-count/v1/extra".as_slice(),
+        ] {
+            let bad = encode_tkv1_owned(&[OwnedKvBatchOp::Put(bad_key.to_vec(), b"bad".to_vec())])
+                .unwrap();
+            assert!(matches!(
+                decode_tkv1_owned(&bad, &Tkv1Limits::default(), is_authoritative_kv_key),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+    }
+}

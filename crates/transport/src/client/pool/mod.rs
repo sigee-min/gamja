@@ -10,6 +10,8 @@
 
 mod clients;
 mod direct;
+#[cfg(test)]
+mod tests;
 
 use super::ClientConfig;
 use arc_swap::ArcSwap;

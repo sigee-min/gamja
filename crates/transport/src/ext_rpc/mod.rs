@@ -871,3 +871,23 @@ fn autorag_shard_key(req: &AutoRagRpcReq) -> Vec<u8> {
 pub fn unexpected_rpc_reply(expected: &'static str) -> Error {
     Error::Corruption(format!("unexpected RPC reply variant: expected {expected}").into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::binary::contract::assert_codec_contract;
+
+    #[test]
+    fn shield_rpc_wire_codec_contract() {
+        assert_codec_contract(
+            &ShieldRpcReq::Status,
+            encode_shield_rpc_req,
+            decode_shield_rpc_req,
+        );
+        assert_codec_contract(
+            &ShieldRpcResp::Unit,
+            encode_shield_rpc_resp,
+            decode_shield_rpc_resp,
+        );
+    }
+}

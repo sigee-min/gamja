@@ -248,3 +248,119 @@ pub fn decode_s3_object_event(raw: &[u8]) -> Result<S3ObjectEvent> {
         at_ms,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::binary::contract::{assert_rejects_legacy_json, assert_sealed_codec_contract};
+
+    #[test]
+    fn rejects_sealed_v2_event_without_owner() -> Result<()> {
+        let frame =
+            seal_versioned_frame(Magic::S3ObjectEvent.as_bytes(), 2, Endian::Big, 64, |w| {
+                w.write_u64(1, Endian::Big);
+                w.write_u64(7, Endian::Big);
+                w.write_str_u16("photos", MAX_BUCKET_BYTES, "bucket", Endian::Big)?;
+                w.write_str_u16("cat", MAX_KEY_BYTES, "key", Endian::Big)?;
+                w.write_bytes(&[0, 0, 0]); // No version ID, ETag or content type.
+                w.write_u64(42, Endian::Big);
+                w.write_u8(1);
+                w.write_str_u16("alice", MAX_PRINCIPAL_BYTES, "principal", Endian::Big)?;
+                w.write_u64(100, Endian::Big);
+                Ok(())
+            })?;
+        assert!(
+            matches!(decode_s3_object_event(&frame), Err(Error::Corruption(msg)) if msg.contains("unsupported version 2"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn s3_object_event_satisfies_sealed_binary_codec_contract() {
+        let samples = [
+            S3ObjectEvent {
+                seq: 1,
+                dataset: DatasetId(7),
+                bucket: "photos".into(),
+                key: "in/cat.jpg".into(),
+                version_id: None,
+                etag: Some("d41d8cd98f00b204e9800998ecf8427e".into()),
+                content_type: None,
+                size: 12_345,
+                event: S3ObjectEventKind::ObjectCreated(ObjectCreatedKind::Put),
+                owner: S3EventOwner::Verified {
+                    namespace: "example-tenant".to_owned(),
+                    bucket_generation: "12:1:7".to_owned(),
+                },
+                principal: "static:AKIA0000000000000001".into(),
+                at_ms: 1_700_000_000_123,
+            },
+            S3ObjectEvent {
+                seq: 2,
+                dataset: DatasetId(7),
+                bucket: "archive".into(),
+                key: "reports/2026/q4.pdf".into(),
+                version_id: Some("v-42".into()),
+                etag: None,
+                content_type: None,
+                size: 0,
+                event: S3ObjectEventKind::ObjectRemoved(ObjectRemovedKind::Delete),
+                owner: S3EventOwner::Unverified,
+                principal: "gamja:s3".into(),
+                at_ms: 1_700_000_001_000,
+            },
+            S3ObjectEvent {
+                seq: u64::MAX,
+                dataset: DatasetId(7),
+                bucket: "ml-bucket".into(),
+                key: "nested/multi/part.bin".into(),
+                version_id: Some("v-99".into()),
+                etag: Some("abc123-4".into()),
+                content_type: None,
+                size: 5_000_000,
+                event: S3ObjectEventKind::ObjectCreated(ObjectCreatedKind::CompleteMultipartUpload),
+                owner: S3EventOwner::Unverified,
+                principal: "arn:gamja:iam::team-a:role/uploader".into(),
+                at_ms: 1_700_000_002_000,
+            },
+            S3ObjectEvent {
+                seq: 4,
+                dataset: DatasetId(7),
+                bucket: "copy-bucket".into(),
+                key: "dst/item.txt".into(),
+                version_id: None,
+                etag: Some("deadbeef".into()),
+                content_type: None,
+                size: 77,
+                event: S3ObjectEventKind::ObjectCreated(ObjectCreatedKind::Copy),
+                owner: S3EventOwner::Unverified,
+                principal: "gamja:s3".into(),
+                at_ms: 1_700_000_003_000,
+            },
+            S3ObjectEvent {
+                seq: 5,
+                dataset: DatasetId(7),
+                bucket: "versioned".into(),
+                key: "gone.txt".into(),
+                version_id: Some("dm-1".into()),
+                etag: None,
+                content_type: None,
+                size: 0,
+                event: S3ObjectEventKind::ObjectRemoved(ObjectRemovedKind::DeleteMarkerCreated),
+                owner: S3EventOwner::Unverified,
+                principal: "gamja:s3".into(),
+                at_ms: 1_700_000_004_000,
+            },
+        ];
+
+        for sample in &samples {
+            assert_sealed_codec_contract(
+                sample,
+                Magic::S3ObjectEvent,
+                encode_s3_object_event,
+                decode_s3_object_event,
+            );
+        }
+        assert_rejects_legacy_json(decode_s3_object_event);
+    }
+}

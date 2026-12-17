@@ -13,6 +13,9 @@ mod helpers;
 mod io_port;
 mod meta_port;
 
+#[cfg(test)]
+mod tests;
+
 use crate::{
     files::{EntryCondition, FilesError, FilesResult},
     unified_view::{ProjectedInode, ProjectionId, ProjectionPort, ProjectionRef},

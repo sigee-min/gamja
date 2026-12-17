@@ -3,6 +3,8 @@
 
 mod budget;
 mod credit;
+#[cfg(test)]
+mod tests;
 
 pub use credit::Credit;
 

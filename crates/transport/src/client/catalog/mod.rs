@@ -2,6 +2,8 @@
 
 mod cache;
 mod lease;
+#[cfg(test)]
+mod tests;
 
 pub use lease::SharedDatasetLease;
 

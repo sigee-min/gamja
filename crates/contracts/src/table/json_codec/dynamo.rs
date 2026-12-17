@@ -533,3 +533,164 @@ fn estimate_attr_bytes(val: &AttributeValue) -> usize {
         ),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::MAX_COLLECTION_LEN;
+    use serde_json::json;
+
+    fn assert_decode_limit<T: std::fmt::Debug>(result: Result<T>, message: &str) {
+        assert!(
+            matches!(&result, Err(Error::InvalidArgument(detail)) if detail.contains(message)),
+            "expected a limit error containing {message:?}, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn nested_arrays_check_counts_before_decoding_elements() -> Result<()> {
+        for tag in ["L", "SS", "NS", "BS"] {
+            let mut values: Vec<_> = (0..MAX_COLLECTION_LEN)
+                .map(|index| match tag {
+                    "L" => json!({"NULL": true}),
+                    "BS" => json!(STANDARD.encode(index.to_le_bytes())),
+                    _ => json!(index.to_string()),
+                })
+                .collect();
+            decode_attr_value(&json!({"L": [{(tag): values}]}))?;
+
+            // An invalid first child would fail differently if the decoder visited it.
+            values[0] = Value::Null;
+            values.push(Value::Null);
+            assert_decode_limit(
+                decode_attr_value(&json!({"L": [{(tag): values}]})),
+                "attribute collection exceeds",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn maps_and_items_check_counts_before_decoding_fields() -> Result<()> {
+        let mut fields: Map<_, _> = (0..MAX_COLLECTION_LEN)
+            .map(|index| (format!("a{index:05}"), json!({"NULL": true})))
+            .collect();
+        assert_eq!(
+            decode_item(&Value::Object(fields.clone()))?.len(),
+            MAX_COLLECTION_LEN
+        );
+        decode_attr_value(&json!({"L": [{"M": fields}]}))?;
+
+        fields.insert("a00000".into(), Value::Null);
+        fields.insert(format!("a{MAX_COLLECTION_LEN:05}"), Value::Null);
+        assert_decode_limit(
+            decode_attr_value(&json!({"L": [{"M": fields}]})),
+            "attribute collection exceeds",
+        );
+        assert_decode_limit(
+            decode_item(&Value::Object(fields)),
+            "item attribute count exceeds",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn item_byte_budget_includes_nested_overhead_names_and_padded_binary() -> Result<()> {
+        // Two item keys, a list, a map, a nested key, and four decoded binary bytes.
+        let text_len = MAX_ITEM_BYTES - ("a".len() + "b".len() + 4 + 4 + "x".len() + 4);
+        let item = |len, tail| {
+            json!({
+                "a": {"S": "x".repeat(len)},
+                "b": {"L": [{"M": {"x": {"B": "AQIDBA=="}}}, tail]}
+            })
+        };
+        // An empty string contributes zero bytes. The extra byte in the second input
+        // is charged at the binary value, before reaching the malformed list element.
+        decode_item(&item(text_len, json!({"S": ""})))?;
+        assert_decode_limit(decode_item(&item(text_len + 1, Value::Null)), "400 KiB");
+        Ok(())
+    }
+
+    #[test]
+    fn leaf_allocations_use_remaining_item_budget() -> Result<()> {
+        for (tag, valid, oversized) in [
+            ("SS", json!(["x"]), json!(["xx", null])),
+            ("BS", json!(["eA=="]), json!(["eHg=", null])),
+        ] {
+            let prefix = "x".repeat(MAX_ITEM_BYTES - "a".len() - "b".len() - 1);
+            decode_item(&json!({"a": {"S": prefix}, "b": {(tag): valid}}))?;
+            assert_decode_limit(
+                decode_item(&json!({"a": {"S": prefix}, "b": {(tag): oversized}})),
+                "400 KiB",
+            );
+        }
+
+        let prefix = "x".repeat(MAX_ITEM_BYTES - "a".len() - "b".len() - 4 - 4);
+        decode_item(&json!({"a": {"S": prefix}, "b": {"MV": [[1.0]]}}))?;
+        assert_decode_limit(
+            decode_item(&json!({"a": {"S": prefix}, "b": {"MV": [[1.0], [null]]}})),
+            "400 KiB",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_finite_vectors_in_attributes_and_nested_items() {
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let vectors = [
+                AttributeValue::V(vec![1.0, invalid]),
+                AttributeValue::SparseVector(vec![(0, 1.0), (4, invalid)]),
+                AttributeValue::MultiVector(vec![vec![1.0, 2.0], vec![3.0, invalid]]),
+            ];
+            for vector in vectors {
+                assert!(matches!(
+                    encode_attr_value(&vector),
+                    Err(Error::InvalidArgument(message)) if message.contains("finite")
+                ));
+
+                let item = Item::from([(
+                    "outer".into(),
+                    AttributeValue::L(vec![AttributeValue::M(Item::from([(
+                        "vector".into(),
+                        vector,
+                    )]))]),
+                )]);
+                assert!(matches!(
+                    encode_item(&item),
+                    Err(Error::InvalidArgument(message)) if message.contains("finite")
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn preserves_finite_vector_elements_and_dimensions() -> Result<()> {
+        let item = Item::from([
+            (
+                "dense".into(),
+                AttributeValue::V(vec![f32::MIN, 0.0, f32::MAX]),
+            ),
+            (
+                "sparse".into(),
+                AttributeValue::SparseVector(vec![(0, 1.0), (4, f32::MAX)]),
+            ),
+            (
+                "multi".into(),
+                AttributeValue::MultiVector(vec![vec![1.0, f32::MIN], vec![f32::MAX, 2.0]]),
+            ),
+        ]);
+        let min = f64::from(f32::MIN);
+        let max = f64::from(f32::MAX);
+        let encoded = Value::Object(encode_item(&item)?);
+        assert_eq!(
+            encoded,
+            json!({
+                "dense": {"V": [min, 0.0, max]},
+                "sparse": {"SV": [[0, 1.0], [4, max]]},
+                "multi": {"MV": [[1.0, min], [max, 2.0]]}
+            })
+        );
+        assert_eq!(decode_item(&encoded)?, item);
+        Ok(())
+    }
+}

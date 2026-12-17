@@ -433,3 +433,226 @@ impl MountProjectionSpec {
         Ok(ValidatedMountProjectionSpec(self))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mount_with_paths(paths: impl IntoIterator<Item = String>) -> Result<MountProjectionSpec> {
+        Ok(MountProjectionSpec {
+            projection_id: ProjectionId::parse("path-validation")?,
+            export_path: "/exports/test".into(),
+            source: ProjectionSource::S3Bucket {
+                bucket: "bucket-a".into(),
+                prefix: String::new(),
+            },
+            mode: ProjectionMode::ReadOnly,
+            rbac: ProjectionRbacScope {
+                owner_principal: "alice".into(),
+                allowed_principals: vec![],
+                allow_read_roles: vec![],
+                allow_write_roles: vec![],
+                read_only_for_non_owners: true,
+            },
+            entries: paths
+                .into_iter()
+                .map(|logical_path| ProjectedSourceObject {
+                    logical_path,
+                    size_bytes: 0,
+                    chunks: vec![],
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn projection_path_validation_preserves_normalized_duplicates_and_component_collisions()
+    -> Result<()> {
+        let mount = |paths: &[&str]| mount_with_paths(paths.iter().map(|p| (*p).to_owned()));
+        // Bytewise ordering would put punctuation between "a" and "a/child".
+        // A shared string prefix alone is not a file/directory collision.
+        mount(&["a", "a!", "a-/child", "ab/child", "/dir/α", "dir/β"])?.validate()?;
+
+        for (paths, message) in [
+            (&["file", "/file"][..], "duplicate projected logical_path"),
+            (&["/dir/α", "dir/α"][..], "duplicate projected logical_path"),
+            (
+                &["a", "a!", "a/child"][..],
+                "projected file path collides with synthetic directory path",
+            ),
+            (
+                &["/a/child/grandchild", "a!", "a"][..],
+                "projected file path collides with synthetic directory path",
+            ),
+            (
+                &["a", "a/child", "/a"][..],
+                "duplicate projected logical_path",
+            ),
+            (
+                &["x", "/x", "bad/../path"][..],
+                "duplicate projected logical_path",
+            ),
+        ] {
+            assert!(matches!(
+                mount(paths)?.validated(),
+                Err(Error::InvalidArgument(reason)) if reason.as_ref() == message
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn projection_path_validation_indexes_only_complete_paths_at_deep_and_wide_bounds() -> Result<()>
+    {
+        let deep = format!("{}xy", "x/".repeat((MAX_PROJECTION_PATH_BYTES - 2) / 2));
+        assert_eq!(deep.len(), MAX_PROJECTION_PATH_BYTES);
+        let spec = mount_with_paths([format!("/{deep}")])?;
+        let paths = validated_file_paths(&spec.entries)?;
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths.first().map(|p| p.0.as_str()), Some(deep.as_str()));
+        assert!(std::ptr::eq(spec.validated()?.spec(), &spec));
+        assert!(mount_with_paths([format!("{deep}z")])?.validate().is_err());
+
+        let mut wide = mount_with_paths((0..MAX_MOUNTS).map(|i| format!("shared/{i:05}")))?;
+        let paths = validated_file_paths(&wide.entries)?;
+        assert_eq!(paths.len(), MAX_MOUNTS);
+        assert_eq!(
+            paths.iter().map(|p| p.0.len()).sum::<usize>(),
+            wide.entries
+                .iter()
+                .map(|e| e.logical_path.len())
+                .sum::<usize>()
+        );
+        wide.validate()?;
+        wide.entries.push(wide.entries[0].clone());
+        assert!(matches!(
+            wide.validated(),
+            Err(Error::InvalidArgument(reason))
+                if reason.as_ref() == "projection mount entries exceed maximum bound"
+        ));
+
+        let shared = "ancestor/".repeat(64);
+        let deep_wide = mount_with_paths((0..128).map(|i| format!("{shared}{i:03}")))?;
+        let paths = validated_file_paths(&deep_wide.entries)?;
+        assert_eq!(paths.len(), 128);
+        assert_eq!(
+            paths.iter().map(|p| p.0.len()).sum::<usize>(),
+            128 * (shared.len() + 3)
+        );
+        deep_wide.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn projection_path_validation_still_rejects_invalid_names_and_chunks() -> Result<()> {
+        mount_with_paths(["a".repeat(255)])?.validate()?;
+        for bad in ["", "/", "//a", "a//b", "a/", "a/../b", "a/./b", "a/\0b"] {
+            assert!(mount_with_paths([bad.to_owned()])?.validate().is_err());
+        }
+        assert!(mount_with_paths(["a".repeat(256)])?.validate().is_err());
+        let mut spec = mount_with_paths(["valid".to_owned()])?;
+        spec.entries[0].size_bytes = 1;
+        assert!(matches!(
+            spec.validated(),
+            Err(Error::InvalidArgument(reason))
+                if reason.as_ref() == "non-empty projected object must provide chunk spans"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn projection_validation_rbac_and_receipt_roundtrip() -> Result<()> {
+        assert!(ProjectionId::parse("proj-analytics_v1.0").is_ok());
+        let long = "x".repeat(MAX_PROJECTION_ID_BYTES + 1);
+        for bad in ["", ".", "..", "bad/slash", "bad space", long.as_str()] {
+            assert!(ProjectionId::parse(bad).is_err());
+        }
+        assert!(validate_export_path("/").is_ok() && validate_export_path("/lake/parquet").is_ok());
+        for bad in ["relative", "/trailing/", "/a/../b"] {
+            assert!(validate_export_path(bad).is_err());
+        }
+        assert_eq!(
+            normalize_relative_path("/a/b/c.parquet")?,
+            vec!["a", "b", "c.parquet"]
+        );
+        assert!(normalize_relative_path("/a/../b").is_err());
+
+        let scope = ProjectionRbacScope {
+            owner_principal: "alice".into(),
+            allowed_principals: vec!["bob".into()],
+            allow_read_roles: vec!["reader".into()],
+            allow_write_roles: vec!["writer".into()],
+            read_only_for_non_owners: false,
+        };
+        scope.validate()?;
+        for (p, r, w, ok) in [
+            ("alice", &[][..], false, true),
+            ("alice", &[][..], true, true),
+            ("bob", &[][..], false, true),
+            ("bob", &[][..], true, false),
+            ("carol", &["reader"][..], false, true),
+            ("carol", &["reader"][..], true, false),
+            ("dave", &["writer"][..], false, true),
+            ("dave", &["writer"][..], true, true),
+            ("eve", &["guest"][..], false, false),
+            ("*", &["writer"][..], true, false),
+        ] {
+            assert_eq!(scope.authorize(p, r, w).is_ok(), ok);
+        }
+        let strict = ProjectionRbacScope {
+            read_only_for_non_owners: true,
+            ..scope
+        };
+        assert!(strict.authorize("alice", &[] as &[&str], true).is_ok());
+        assert!(matches!(
+            strict.authorize("dave", &["writer"], true),
+            Err(Error::Unauthorized)
+        ));
+
+        let receipt = PreparedReceipt {
+            dataset_id: DatasetId(7),
+            operation_id: OperationId(99),
+            content_hash: ChunkId([0xAB; 32]),
+            logical_bytes: 1024,
+        };
+        let span = ProjectedChunkSpan::from_receipt(0, 1024, &receipt);
+        assert_eq!(span.decode_receipt()?, (receipt.clone(), 0));
+        let sub = ProjectedChunkSpan {
+            logical_offset: 0,
+            length: 512,
+            chunk_id: receipt.content_hash.0,
+            receipt_bytes: encode_receipt_span_bytes(&receipt, 256),
+        };
+        assert_eq!(sub.decode_receipt()?, (receipt, 256));
+
+        let spec = MountProjectionSpec {
+            projection_id: ProjectionId::parse("s3-view-1")?,
+            export_path: "/s3/bucket-a".into(),
+            source: ProjectionSource::S3Bucket {
+                bucket: "bucket-a".into(),
+                prefix: "dir/".into(),
+            },
+            mode: ProjectionMode::CowBranchOverlay {
+                branch_id: BranchId::parse("exp-1")?,
+            },
+            rbac: ProjectionRbacScope {
+                owner_principal: "alice".into(),
+                allowed_principals: vec![],
+                allow_read_roles: vec![],
+                allow_write_roles: vec![],
+                read_only_for_non_owners: true,
+            },
+            entries: vec![ProjectedSourceObject {
+                logical_path: "dir/file.bin".into(),
+                size_bytes: 1024,
+                chunks: vec![span],
+            }],
+        };
+        spec.validate()?;
+        let req = CreateProjectionReq::from(spec);
+        let back: CreateProjectionReq =
+            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert_eq!(back, req);
+        Ok(())
+    }
+}

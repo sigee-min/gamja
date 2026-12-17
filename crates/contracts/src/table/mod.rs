@@ -36,6 +36,8 @@ pub mod schema;
 pub mod telemetry {
     pub use crate::ops::table_telemetry::TableTelemetrySummary;
 }
+#[cfg(test)]
+mod tests;
 pub mod tkv1;
 
 /// 4-byte binary framing magic for Tier 1 Approval Journal `TKV1` table KV batches.

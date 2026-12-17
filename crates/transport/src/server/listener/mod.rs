@@ -1,4 +1,6 @@
 mod accept;
+#[cfg(test)]
+mod tests;
 mod tls;
 
 pub use accept::PreboundListener;
