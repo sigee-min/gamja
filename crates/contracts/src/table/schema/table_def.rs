@@ -238,6 +238,35 @@ impl TableSchema {
         matches!(self.ownership, TableOwnership::PlatformManaged { .. })
     }
 
+    /// Authoritative CoW branching and historical view class for this table.
+    #[inline]
+    pub const fn history_class(&self) -> super::platform::TableHistoryClass {
+        self.ownership.history_class()
+    }
+
+    /// Returns `true` when this table may be forked or read via `as_of` historical views.
+    #[inline]
+    pub const fn is_branchable(&self) -> bool {
+        matches!(
+            self.history_class(),
+            super::platform::TableHistoryClass::Branchable
+        )
+    }
+
+    /// Rejects branch/fork creation and historical reads for non-branchable tables.
+    pub fn require_branchable(&self) -> Result<()> {
+        if !self.is_branchable() {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "table '{}' does not support branching or historical views",
+                    self.name
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// User indexes consume ordered CDC. Platform indexes share the base transaction.
     pub const fn has_async_gsi(&self) -> bool {
         !self.is_platform_managed() && !self.gsis.is_empty()

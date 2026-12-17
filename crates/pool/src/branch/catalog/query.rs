@@ -85,3 +85,45 @@ pub(crate) fn read_main_last_write_gen_snap(snap: &Snapshot) -> Result<u64> {
         })?
         .unwrap_or(0))
 }
+
+fn resolve_table_schema_snap(
+    snap: &Snapshot,
+    target: &str,
+) -> Result<Option<contracts::table::TableSchema>> {
+    use contracts::table::{
+        TableId, decode_table_schema, global_table_name_meta_key, table_schema_meta_key,
+    };
+    let name_key = global_table_name_meta_key(target);
+    let table_id = if name_key.len() <= volume::tree::MAX_KEY_BYTES {
+        snap.get_with(&name_key, |raw| {
+            if raw.len() != 8 {
+                return Err(Error::corruption("invalid table_name id pointer"));
+            }
+            let id = TableId(model::binary::read_u64_be(raw)?);
+            id.validate()?;
+            Ok(id)
+        })?
+    } else {
+        None
+    };
+    let table_id = table_id.or_else(|| {
+        target
+            .parse::<u64>()
+            .ok()
+            .map(TableId)
+            .filter(|id| id.validate().is_ok())
+    });
+    let Some(id) = table_id else {
+        return Ok(None);
+    };
+    snap.get_with(&table_schema_meta_key(id)?, decode_table_schema)
+}
+
+/// Enforce the canonical typed branchability contract before publishing any table fork or pin.
+pub(super) fn check_table_scope_branchable(snap: &Snapshot, scope: &BranchScope) -> Result<()> {
+    let BranchScope::Table(target) = scope else {
+        return Ok(());
+    };
+    let schema = resolve_table_schema_snap(snap, target)?;
+    contracts::table::require_branchable_table_target(schema.as_ref(), target)
+}

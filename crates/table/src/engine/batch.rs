@@ -508,7 +508,8 @@ impl TableEngine {
         schemas: &mut BTreeMap<TableId, Arc<TableSchema>>,
         validated_limits: &BTreeMap<TableId, usize>,
     ) -> Result<usize> {
-        self.limit_table_write_ops(tx)?;
+        let table_ids: Vec<TableId> = items.iter().map(|&(table_id, _)| table_id).collect();
+        self.limit_table_write_ops(tx, &table_ids)?;
         let now_ms = (self.now_ms)();
         let mut preimage_sizes = BTreeMap::new();
         for (idx, &(table_id, op)) in items.iter().enumerate() {

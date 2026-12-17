@@ -137,7 +137,7 @@ pub const SQS_MOVE_HANDLE_INDEX: &str = "by_canonical_handle";
 macro_rules! catalog {
     ($emit:ident) => {
         $emit! {
-            Idp "idp" 0 [] {
+            Idp "idp" 0 Branchable [] {
                 pub idp_directory_spec as IDP_DIRECTORY_TABLE: "directory" =>
                     table(string("pk"), Some(string("sk"))).gsis(&[
                         ("gsi_email", string("gsi_email_pk"), Some(string("sk"))),
@@ -152,7 +152,7 @@ macro_rules! catalog {
                         ("gsi_family_id", string("gsi_family_id_pk"), Some(string("sk"))),
                     ]).ttl("expires_at_sec");
             }
-            Vault "vault" 1 [] {
+            Vault "vault" 1 Branchable [] {
                 pub vault_secrets_spec as VAULT_SECRETS_TABLE: "secrets" =>
                     table(string("pk"), Some(string("sk"))).gsis(&[
                         ("gsi_tenant_group", string("gsi_tenant_group_pk"), Some(string("gsi_tenant_group_sk"))),
@@ -160,7 +160,7 @@ macro_rules! catalog {
                 pub vault_kms_audit_spec as VAULT_KMS_AUDIT_TABLE: "kms_audit" =>
                     table(string("pk"), Some(string("sk")));
             }
-            Auth "auth" 2 [] {
+            Auth "auth" 2 Branchable [] {
                 pub auth_policies_spec: "policies" =>
                     table(string("pk"), Some(string("sk"))).gsis(AUTH_INDEXES);
                 pub auth_resource_policies_spec: "resource_policies" =>
@@ -171,7 +171,7 @@ macro_rules! catalog {
                     table(string(super::denial::ATTR_ACCOUNT), Some(string(super::denial::ATTR_REQUEST_ID)))
                         .ttl(AUTH_DENIALS_TTL_ATTR);
             }
-            S3 "s3" 3 [] {
+            S3 "s3" 3 Branchable [] {
                 pub s3_multipart_spec: "multipart" =>
                     table(string("pk"), Some(string("sk"))).ttl("ttl_secs");
                 pub s3_uploads_spec: "uploads" =>
@@ -183,11 +183,11 @@ macro_rules! catalog {
                 pub s3_notifications_spec as S3_NOTIFICATIONS_TABLE: "notifications" =>
                     table(string("pk"), None);
             }
-            Nfs "nfs" 4 [] {
+            Nfs "nfs" 4 Branchable [] {
                 pub nfs_leases_spec: "leases" =>
                     table(string("partition_key"), Some(string("record_key"))).ttl("ttl_secs");
             }
-            Registry "registry" 5 [] {
+            Registry "registry" 5 Branchable [] {
                 pub registry_manifests_spec: "manifests" =>
                     table(string("repo"), Some(string("digest"))).gsis(&[
                         ("by_kind", string("kind"), Some(string("repo_digest"))),
@@ -203,20 +203,20 @@ macro_rules! catalog {
                 pub registry_gc_spec: "gc" =>
                     table(string("gc_kind"), Some(string("task_key")));
             }
-            Webdav "webdav" 6 [] {
+            Webdav "webdav" 6 Branchable [] {
                 pub webdav_locks_spec: "locks" =>
                     table(string("scope_key"), Some(string("path_token"))).gsis(&[
                         ("by_token", string("token_id"), None),
                     ]).ttl("ttl_secs");
             }
             // Tag 7 is retired.
-            Shield "shield" 8 [] {
+            Shield "shield" 8 Branchable [] {
                 pub shield_quarantine_spec: "quarantine" =>
                     table(string("scope"), Some(string("principal_id"))).ttl("ttl_secs");
                 pub shield_events_spec: "events" =>
                     table(string("scope"), Some(string("event_key"))).ttl("ttl_secs");
             }
-            Autopilot "autopilot" 9 [autopilot_platform_table_specs] {
+            Autopilot "autopilot" 9 NonBranchable [autopilot_platform_table_specs] {
                 pub autopilot_leases_spec: "leases" =>
                     table(string("lease_key"), None);
                 pub autopilot_state_spec: "state" =>
@@ -224,7 +224,7 @@ macro_rules! catalog {
                 pub autopilot_audit_spec: "audit" =>
                     table(string("stream_key"), Some(number("seq")));
             }
-            Sqs "sqs" 10 [sqs_platform_table_specs] {
+            Sqs "sqs" 10 Branchable [sqs_platform_table_specs] {
                 pub sqs_queues_spec as SQS_QUEUES_TABLE: "queues" =>
                     table(string("namespace"), Some(string("queue_name"))).gsis(&[
                         (SQS_QUEUE_ARN_INDEX, string("queue_arn"), None),
@@ -235,7 +235,7 @@ macro_rules! catalog {
                         (SQS_MOVE_HANDLE_INDEX, string("task_handle"), None),
                     ]);
             }
-            Rdb "rdb" 11 [rdb_platform_table_specs] {
+            Rdb "rdb" 11 Branchable [rdb_platform_table_specs] {
                 pub rdb_clusters_spec: "clusters" =>
                     table(string("cluster_id"), None);
                 pub rdb_databases_spec: "databases" =>
@@ -251,17 +251,17 @@ macro_rules! catalog {
                 pub rdb_snapshots_spec: "snapshots" =>
                     table(string("db_id"), Some(string("snapshot_id")));
             }
-            Csi "csi" 13 [csi_platform_table_specs] {
+            Csi "csi" 13 Branchable [csi_platform_table_specs] {
                 pub csi_volumes_spec: "volumes" =>
                     table(string("cluster_id"), Some(string("record_key")));
                 pub csi_snapshots_spec: "snapshots" =>
                     table(string("cluster_id"), Some(string("snapshot_id")));
             }
-            Console "console" 14 [] {
+            Console "console" 14 Branchable [] {
                 pub console_owners_spec: "owners" =>
                     table(string("resource_kind"), Some(string("resource_id")));
             }
-            Function "function" 15 [function_platform_table_specs] {
+            Function "function" 15 Branchable [function_platform_table_specs] {
                 pub function_functions_spec: "functions" =>
                     table(string("namespace"), Some(string("function_name")));
                 pub function_versions_spec: "versions" =>
@@ -284,7 +284,7 @@ macro_rules! catalog {
                 pub function_esm_checkpoints_spec: "esm_checkpoints" =>
                     table(string("esm_key"), Some(string("shard_id")));
             }
-            Kvstore "kvstore" 16 [kvstore_platform_table_specs] {
+            Kvstore "kvstore" 16 Branchable [kvstore_platform_table_specs] {
                 pub kvstore_data_spec as KVSTORE_DATA_TABLE: "data" =>
                     table(string(ATTR_PK), Some(string(ATTR_SK))).ttl(ATTR_TTL_SECS);
                 pub kvstore_pubsub_spec as KVSTORE_PUBSUB_TABLE: "pubsub" =>
@@ -292,12 +292,12 @@ macro_rules! catalog {
                 pub kvstore_clusters_spec as KVSTORE_CLUSTERS_TABLE: "clusters" =>
                     table(string("pk"), Some(string("sk")));
             }
-            Table "table" 17 [] {
+            Table "table" 17 NonBranchable [] {
                 pub tx_decisions_spec as TX_DECISIONS_TABLE: "tx_decisions" =>
                     table(binary("bucket"), Some(binary("logical_id")))
                         .lsis(&[(TX_PENDING_INDEX, binary(TX_PENDING_ID))]);
             }
-            Branch "branch" 18 [branch_platform_table_specs] {
+            Branch "branch" 18 NonBranchable [branch_platform_table_specs] {
                 pub branch_stacks_spec as BRANCH_STACKS_TABLE: "stacks" =>
                     table(string(branch::attrs::PK), None).gsis(&[
                         (BRANCH_STACKS_BY_ACCOUNT_INDEX, string(branch::attrs::ACCOUNT),
@@ -308,22 +308,22 @@ macro_rules! catalog {
                 branch_restore_points_spec as BRANCH_RESTORE_POINTS_TABLE: "restore_points" =>
                     table(string(branch::attrs::PK), Some(string("name"))).ttl("expires_at");
             }
-            Stack "stack" 19 [] {
+            Stack "stack" 19 NonBranchable [] {
                 pub stack_registry_spec as STACK_REGISTRY_TABLE: "registry" =>
                     table(string("pk"), Some(string("sk")));
             }
-            Rag "rag" 20 [] {
+            Rag "rag" 20 Branchable [] {
                 pub rag_providers_spec: "providers" =>
                     table(string("pk"), Some(string("sk")));
             }
-            System "system" 12 [] {}
+            System "system" 12 Branchable [] {}
         }
     };
 }
 pub(super) use catalog;
 
 macro_rules! accessors {
-    ($($service:ident $name:literal $tag:literal $batch:tt {
+    ($($service:ident $name:literal $tag:literal $history:ident $batch:tt {
         $($vis:vis $get:ident $(as $constant:ident)? : $suffix:literal => $row:expr;)*
     })*) => {$(
         $(

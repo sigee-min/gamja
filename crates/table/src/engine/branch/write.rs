@@ -71,6 +71,20 @@ fn main_history_active(snap: &Snapshot) -> Result<bool> {
     Ok(false)
 }
 
+/// Global `TableId(0)` metadata suffixes that represent ephemeral transaction
+/// bookkeeping rather than branch-visible table catalog state.
+fn is_ephemeral_tx_meta_key(suffix: &[u8]) -> bool {
+    let Some(meta) = suffix.strip_prefix(contracts::table::TABLE_META_TAG) else {
+        return false;
+    };
+    meta.starts_with(b"tx_token/")
+        || meta.starts_with(b"tx_token_before/")
+        || meta.starts_with(b"2pc/")
+        || meta.starts_with(b"2pc_lock/")
+        || meta.starts_with(b"2pc_done/")
+        || meta.starts_with(b"2pc_gc/")
+}
+
 struct BranchItemWrite<'a> {
     schema: &'a TableSchema,
     branch_id: &'a BranchId,
@@ -187,17 +201,107 @@ impl TableEngine {
         raw_limit.saturating_sub(overhead) / (1 + HISTORY_OPS_PER_KEY)
     }
 
+    /// Single eligibility rule for table CoW history: a table requires history
+    /// whenever its authoritative schema is branchable or cannot be resolved
+    /// (fail closed).
+    fn table_requires_cow_history(&self, snap: &Snapshot, table_id: TableId) -> bool {
+        self.get_table_schema_from_snap(snap, table_id)
+            .map_or(true, |schema| schema.is_branchable())
+    }
+
+    /// Returns `true` when any target table requires CoW history (or the target set is empty).
+    pub(crate) fn tables_require_cow_history(
+        &self,
+        snap: &Snapshot,
+        table_ids: &[TableId],
+    ) -> bool {
+        if table_ids.is_empty() {
+            return true;
+        }
+        let mut last_checked: Option<(TableId, bool)> = None;
+        for &id in table_ids {
+            let needs_history = if let Some((prev_id, cached)) = last_checked
+                && prev_id == id
+            {
+                cached
+            } else {
+                let val = self.table_requires_cow_history(snap, id);
+                last_checked = Some((id, val));
+                val
+            };
+            if needs_history {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Single staged-write eligibility rule shared across history admission,
+    /// sizing, and preimage staging.
+    ///
+    /// Returns `false` only when `wtx` either has no staged `\x82tbl/` mutations
+    /// at all, or every mutated table resolves to a `NonBranchable` schema and any
+    /// accompanying `TableId(0)` keys are ephemeral transaction bookkeeping.
+    /// Mixed, unknown, unresolved, malformed, or catalog metadata writes fail closed (`true`).
+    pub(crate) fn write_targets_require_cow_history(
+        &self,
+        snap: &Snapshot,
+        wtx: &TableWriteTx,
+    ) -> bool {
+        let mut saw_any_table_op = false;
+        let mut saw_non_zero_table = false;
+        let mut last_checked: Option<(TableId, bool)> = None;
+        for (key, _) in wtx.staged_table_ops() {
+            saw_any_table_op = true;
+            let Some(rest) = key.strip_prefix(contracts::table::TABLE_KEY_PREFIX) else {
+                return true;
+            };
+            let Some((raw_id, suffix)) = rest.split_first_chunk::<8>() else {
+                return true;
+            };
+            let id = TableId(u64::from_be_bytes(*raw_id));
+            if id.0 == 0 {
+                if !is_ephemeral_tx_meta_key(suffix) {
+                    return true;
+                }
+                continue;
+            }
+            saw_non_zero_table = true;
+            let needs_history = if let Some((prev_id, cached)) = last_checked
+                && prev_id == id
+            {
+                cached
+            } else {
+                let val = self.table_requires_cow_history(snap, id);
+                last_checked = Some((id, val));
+                val
+            };
+            if needs_history {
+                return true;
+            }
+        }
+        if !saw_any_table_op {
+            return false;
+        }
+        !saw_non_zero_table
+    }
+
     /// Reserve history operations before admitting table mutations into the write overlay.
-    pub(crate) fn limit_table_write_ops(&self, tx: &mut TableWriteTx) -> Result<()> {
+    pub(crate) fn limit_table_write_ops(
+        &self,
+        tx: &mut TableWriteTx,
+        table_ids: &[TableId],
+    ) -> Result<()> {
         let snap = tx
             .snapshot_ref()
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
         let raw_limit = self.store.limits().write_limit().operations;
-        let table_limit = if main_history_active(snap)? {
-            Self::history_key_limit(raw_limit, branch::should_stamp_ready_marker(snap)?)
-        } else {
-            raw_limit
-        };
+        let table_limit =
+            if main_history_active(snap)? && self.tables_require_cow_history(snap, table_ids) {
+                Self::history_key_limit(raw_limit, branch::should_stamp_ready_marker(snap)?)
+            } else {
+                raw_limit
+            };
         tx.set_table_op_limit(table_limit);
         Ok(())
     }
@@ -212,9 +316,11 @@ impl TableEngine {
     pub(in crate::engine) fn prepare_history_sizes(
         &self,
         tx: &TableWriteTx,
+        table_ids: &[TableId],
     ) -> Result<HistorySizes> {
         let mut sizes = HistorySizes::new();
-        if main_history_active(tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?)? {
+        let snap = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
+        if main_history_active(snap)? && self.tables_require_cow_history(snap, table_ids) {
             for (key, value) in &tx.staged {
                 if let StagedValue::Put { bytes, .. } = value {
                     sizes.insert(key.clone(), history_sizes(key, Some(bytes.len()), false)?);
@@ -237,7 +343,9 @@ impl TableEngine {
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
         let limit = self.store.limits().write_limit().bytes;
         let mut table_ops = tx.staged_table_ops().peekable();
-        let capture_history = main_history_active(snap)? && table_ops.peek().is_some();
+        let capture_history = main_history_active(snap)?
+            && table_ops.peek().is_some()
+            && self.write_targets_require_cow_history(snap, tx);
         // Use the bulk estimate as an additional cut for history-bearing CoW chunks.
         // The CoW writer enforces the physical page limit for every commit.
         let mut pages = (capture_history && can_split).then(BulkEstimate::default);
@@ -288,10 +396,10 @@ impl TableEngine {
     }
 
     /// Stage COW pre-images and generation-ordered change index entries into `wtx` for mutated
-    /// `main` keys when active branches or timestamps exist.
+    /// `main` keys when active branches or timestamps exist and the write targets require history.
     pub(crate) fn stage_main_preimages_if_branched(&self, wtx: &mut TableWriteTx) -> Result<()> {
         let snap = wtx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
-        if !main_history_active(snap)? {
+        if !main_history_active(snap)? || !self.write_targets_require_cow_history(snap, wtx) {
             return Ok(());
         }
         let stamp_marker = branch::should_stamp_ready_marker(snap)?;
@@ -339,6 +447,7 @@ impl TableEngine {
             Option<&Item>,
         ) -> Result<T>,
     ) -> Result<T> {
+        write.schema.require_branchable()?;
         let ctx = WriteContext {
             table_id: write.schema.id,
             kind: write.kind,

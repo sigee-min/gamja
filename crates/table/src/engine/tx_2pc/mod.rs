@@ -189,7 +189,7 @@ impl TableEngine {
         let table_ids: Vec<TableId> = req.items.iter().map(|action| action.table_id()).collect();
         let result = self
             .execute_write_tx_multi(&table_ids, primary_tid, &primary_ctx, |tx| {
-                self.limit_table_write_ops(tx)?;
+                self.limit_table_write_ops(tx, &table_ids)?;
                 let now_ms = (self.now_ms)();
                 if let Some((token, tk, req_digest)) = &token_entry
                     && let Some((stored_digest, ts)) = tx.with_value(tk, decode_token_record)?
@@ -376,9 +376,9 @@ impl TableEngine {
             )?;
             // At commit the lock, record and GC entry are live, even though
             // the prepare snapshot still sees absence for all three keys.
-            let mut sizes = self.prepare_history_sizes(tx)?;
+            let mut sizes = self.prepare_history_sizes(tx, &[table_id])?;
             tx.probe_empty_overlay(|probe| {
-                self.limit_table_write_ops(probe)?;
+                self.limit_table_write_ops(probe, &[table_id])?;
                 plan.project(probe, &schema, req.partition_id, now_ms)?;
                 stage_decision(probe, &record, &rec_key, true, now_ms)?;
                 self.validate_batch_write_bytes(probe, &mut sizes, false)

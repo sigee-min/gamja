@@ -117,7 +117,7 @@ impl TableEngine {
                 binding.guard(tx, change.schema.ok_or(Error::NotFound)?)?;
             }
             tx.journal_publication(pins::Journal::new(self, table, change.next, &key))?;
-            self.limit_table_write_ops(tx)?;
+            self.limit_table_write_ops(tx, &[table])?;
             let schema = self.get_table_schema_for_write(tx, table)?;
             if change
                 .schema

@@ -27,7 +27,8 @@ pub use keys::{
 pub use platform::{
     EnsurePlatformTableSpec, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
     EnsuredPlatformTable, MAX_ENSURE_PLATFORM_TABLES, PLATFORM_TABLE_PREFIX, PlatformService,
-    TableOwnership, is_platform_table_name, platform_table_arn, validate_platform_table_name,
+    TableHistoryClass, TableOwnership, is_platform_table_name, platform_table_arn,
+    require_branchable_table_target, validate_platform_table_name,
 };
 pub use stream::{
     MAX_STREAM_GENERATIONS, StreamGeneration, StreamSpecification, StreamViewType,

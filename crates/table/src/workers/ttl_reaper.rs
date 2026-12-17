@@ -177,7 +177,7 @@ impl<'a> TtlReaper<'a> {
         let schema = self.engine.get_table_schema_for_write(tx, table_id)?;
         let retirement = crate::engine::kv_retirement::owns(&schema);
         if retirement {
-            self.engine.limit_table_write_ops(tx)?;
+            self.engine.limit_table_write_ops(tx, &[table_id])?;
         }
         let mut processed = 0usize;
         let mut chunk_reaped = 0usize;

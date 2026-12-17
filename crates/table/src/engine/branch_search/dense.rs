@@ -177,6 +177,7 @@ fn resolve_dense_snapshot(
 ) -> Result<(std::sync::Arc<TableSchema>, Snapshot, Option<KeyScalar>)> {
     let (schema, snap) = if req.consistent_read {
         let schema = engine.get_table_schema(req.table_id)?;
+        schema.require_branchable()?;
         let vidx = find_vidx(&schema, &req.index_name)?;
         validate_dim(&req.vector, vidx)?;
         let pk_bytes = req
@@ -195,6 +196,7 @@ fn resolve_dense_snapshot(
     } else {
         let snap = engine.store.snapshot()?;
         let schema = engine.get_table_schema_from_snap(&snap, req.table_id)?;
+        schema.require_branchable()?;
         let vidx = find_vidx(&schema, &req.index_name)?;
         validate_dim(&req.vector, vidx)?;
         (schema, snap)

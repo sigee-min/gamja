@@ -42,11 +42,47 @@ pub const TKV1_MAGIC: &[u8; 4] = &model::binary::Magic::TableKvMutation.as_4();
 pub use crate::storage::TABLE_KEY_PREFIX;
 
 pub const ROW_TAG: &[u8] = b"/row/";
+pub const TABLE_META_TAG: &[u8] = b"/meta/";
+pub const TABLE_NAMES_META_TAG: &[u8] = b"table_names/";
+pub const TABLE_SCHEMA_META_TAG: &[u8] = b"schema";
 
 pub fn is_stored_row(key: &[u8]) -> bool {
     key.strip_prefix(TABLE_KEY_PREFIX)
         .and_then(|k| k.get(size_of::<u64>()..))
         .is_some_and(|k| k.starts_with(ROW_TAG))
+}
+
+/// Canonical `\x82tbl/<table_id_be>/meta/schema` storage key.
+pub fn table_schema_meta_key(table_id: TableId) -> model::Result<Vec<u8>> {
+    table_id.validate()?;
+    let mut out = Vec::with_capacity(
+        TABLE_KEY_PREFIX.len()
+            + size_of::<u64>()
+            + TABLE_META_TAG.len()
+            + TABLE_SCHEMA_META_TAG.len(),
+    );
+    out.extend_from_slice(TABLE_KEY_PREFIX);
+    out.extend_from_slice(&table_id.get().to_be_bytes());
+    out.extend_from_slice(TABLE_META_TAG);
+    out.extend_from_slice(TABLE_SCHEMA_META_TAG);
+    Ok(out)
+}
+
+/// Canonical `\x82tbl/<0u64_be>/meta/table_names/<name>` storage key.
+pub fn global_table_name_meta_key(name: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        TABLE_KEY_PREFIX.len()
+            + size_of::<u64>()
+            + TABLE_META_TAG.len()
+            + TABLE_NAMES_META_TAG.len()
+            + name.len(),
+    );
+    out.extend_from_slice(TABLE_KEY_PREFIX);
+    out.extend_from_slice(&0u64.to_be_bytes());
+    out.extend_from_slice(TABLE_META_TAG);
+    out.extend_from_slice(TABLE_NAMES_META_TAG);
+    out.extend_from_slice(name.as_bytes());
+    out
 }
 
 #[cfg(test)]
@@ -142,10 +178,11 @@ pub use schema::{
     MultiVectorIndexSpec, PLATFORM_TABLE_PREFIX, PayloadFieldType, PayloadIndexSpec,
     PlatformService, Projection, ProvisionedThroughput, QuantizationKind, SparseIndexSpec,
     SparseMetric, SparseTokenizerMode, StreamGeneration, StreamSpecification, StreamViewType,
-    TABLE_GENERATION_MAGIC, TableGeneration, TableId, TableName, TableOwnership, TableSchema,
-    TableSchemaUpdate, TableSpec, TtlSpec, VectorCompression, VectorIndexSpec,
+    TABLE_GENERATION_MAGIC, TableGeneration, TableHistoryClass, TableId, TableName, TableOwnership,
+    TableSchema, TableSchemaUpdate, TableSpec, TtlSpec, VectorCompression, VectorIndexSpec,
     allocate_table_incarnation, format_stream_label, is_platform_table_name, platform_table_arn,
-    validate_platform_table_name, validate_table_selector, validate_table_selector_str,
+    require_branchable_table_target, validate_platform_table_name, validate_table_selector,
+    validate_table_selector_str,
 };
 pub use telemetry::TableTelemetrySummary;
 pub use tkv1::{

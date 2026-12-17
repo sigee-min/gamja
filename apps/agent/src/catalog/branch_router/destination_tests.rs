@@ -518,3 +518,352 @@ fn malformed_keys_never_reach_a_backend_and_merge_requires_main() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn non_branchable_table_rejects_fork_creation_and_preserves_kv_branching() -> Result<()> {
+    use contracts::table::{
+        AttributeValue, EnsurePlatformTablesRequest, GetItemReq, Item, KeyScalar,
+        PlatformTableEnsurePort, PutItemReq, ReturnValues, TableBranchContext, TableKey, TablePort,
+        platform_specs::{
+            KVSTORE_DATA_TABLE, STACK_REGISTRY_TABLE, autopilot_leases_spec, branch_stacks_spec,
+            kvstore_data_spec, stack_registry_spec, tx_decisions_spec,
+        },
+    };
+    use std::collections::BTreeMap;
+
+    let fx = K4Fixture::open_new(1_000);
+    let tables = fx.tables();
+
+    // Even before `ensure_platform_tables` runs, pre-creating a fork on a non-branchable
+    // platform table target must be rejected before publication.
+    let pre_req = CreateBranchReq {
+        branch_id: BranchId::parse("pre-stack-fork")?,
+        parent_branch: None,
+        scope: BranchScope::Table(STACK_REGISTRY_TABLE.into()),
+        as_of: None,
+        owner: None,
+    };
+    assert!(matches!(
+        fx.branch_router.create_branch(&pre_req),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(fx.branch_router.get_branch(&pre_req.branch_id)?.is_none());
+
+    let ensured = tables.ensure_platform_tables(&EnsurePlatformTablesRequest {
+        tables: vec![
+            stack_registry_spec(),
+            tx_decisions_spec(),
+            autopilot_leases_spec(),
+            branch_stacks_spec(),
+            kvstore_data_spec(),
+        ],
+    })?;
+
+    for (idx, entry) in ensured.tables[..4].iter().enumerate() {
+        let by_name = CreateBranchReq {
+            branch_id: BranchId::parse(format!("deny-name-{idx}"))?,
+            parent_branch: None,
+            scope: BranchScope::Table(entry.name.clone()),
+            as_of: None,
+            owner: None,
+        };
+        assert!(
+            matches!(
+                fx.branch_router.create_branch(&by_name),
+                Err(Error::InvalidArgument(_))
+            ),
+            "branch_router must reject fork for non-branchable table {}",
+            entry.name
+        );
+        assert!(
+            matches!(
+                fx.branch_router
+                    .create_generation_branch(&by_name, entry.table_id),
+                Err(Error::InvalidArgument(_))
+            ),
+            "create_generation_branch must reject non-branchable table {}",
+            entry.name
+        );
+
+        let by_id = CreateBranchReq {
+            branch_id: BranchId::parse(format!("deny-id-{idx}"))?,
+            parent_branch: None,
+            scope: BranchScope::Table(entry.table_id.get().to_string()),
+            as_of: None,
+            owner: None,
+        };
+        assert!(
+            matches!(
+                fx.branch_router.create_branch(&by_id),
+                Err(Error::InvalidArgument(_))
+            ),
+            "branch_router must reject numeric-id fork for non-branchable table {}",
+            entry.name
+        );
+
+        let shard = fx
+            .branch_router
+            .router
+            .shard_for_key_healthy(&entry.table_id.0.to_be_bytes())?;
+        assert!(
+            matches!(
+                shard.branch_store().create_branch(&by_name),
+                Err(Error::InvalidArgument(_))
+            ),
+            "BranchStore must reject direct fork for non-branchable table {}",
+            entry.name
+        );
+        assert!(
+            matches!(
+                shard.branch_store().create_branch(&by_id),
+                Err(Error::InvalidArgument(_))
+            ),
+            "BranchStore must reject direct numeric-id fork for non-branchable table {}",
+            entry.name
+        );
+
+        let stack_id = format!("stk-deny-{idx}");
+        shard.branch_store().anchor_snapshot_cut(
+            &stack_id,
+            contracts::branch::AsOfPoint::Latest,
+            Some(1_000),
+            1,
+        )?;
+        let member_req = CreateBranchReq {
+            branch_id: BranchId::parse(format!("stk/{stack_id}/t/0"))?,
+            parent_branch: None,
+            scope: BranchScope::Table(entry.name.clone()),
+            as_of: None,
+            owner: None,
+        };
+        assert!(
+            matches!(
+                shard
+                    .branch_store()
+                    .fenced_create_branch(&member_req, &stack_id, 1),
+                Err(Error::InvalidArgument(_))
+            ),
+            "fenced_create_branch must reject non-branchable table {}",
+            entry.name
+        );
+        shard.branch_store().release_snapshot_anchor(&stack_id, 1)?;
+        assert!(fx.branch_router.get_branch(&by_name.branch_id)?.is_none());
+        assert!(fx.branch_router.get_branch(&by_id.branch_id)?.is_none());
+    }
+
+    // KVSTORE_DATA_TABLE stays branchable and preserves historical reads after main writes.
+    let kv_tid = ensured.tables[4].table_id;
+    let mut kv_v1 = Item::new();
+    kv_v1.insert("pk".into(), AttributeValue::S("d:acct:c1:0:6b31".into()));
+    kv_v1.insert("sk".into(), AttributeValue::S("R".into()));
+    kv_v1.insert("t".into(), AttributeValue::S("S".into()));
+    kv_v1.insert("v".into(), AttributeValue::N("1".into()));
+    kv_v1.insert(
+        "inc".into(),
+        AttributeValue::S("00000000000000000000000000000001".into()),
+    );
+    kv_v1.insert("val".into(), AttributeValue::S("kv-orig".into()));
+    tables.put_item(&PutItemReq {
+        table_id: kv_tid,
+        item: kv_v1,
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+
+    let kv_branch_id = BranchId::parse("kv-fork-1")?;
+    let kv_branch = fx.branch_router.create_branch(&CreateBranchReq {
+        branch_id: kv_branch_id.clone(),
+        parent_branch: None,
+        scope: BranchScope::Table(KVSTORE_DATA_TABLE.into()),
+        as_of: None,
+        owner: None,
+    })?;
+    assert_eq!(
+        kv_branch.scope,
+        BranchScope::Table(KVSTORE_DATA_TABLE.into())
+    );
+
+    let mut kv_v2 = Item::new();
+    kv_v2.insert("pk".into(), AttributeValue::S("d:acct:c1:0:6b31".into()));
+    kv_v2.insert("sk".into(), AttributeValue::S("R".into()));
+    kv_v2.insert("t".into(), AttributeValue::S("S".into()));
+    kv_v2.insert("v".into(), AttributeValue::N("2".into()));
+    kv_v2.insert(
+        "inc".into(),
+        AttributeValue::S("00000000000000000000000000000001".into()),
+    );
+    kv_v2.insert("val".into(), AttributeValue::S("kv-updated".into()));
+    tables.put_item(&PutItemReq {
+        table_id: kv_tid,
+        item: kv_v2,
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+
+    let kv_rt = tables.engine_for_table(kv_tid)?;
+    let branch_item = kv_rt
+        .get_item_branch(
+            &GetItemReq {
+                table_id: kv_tid,
+                key: TableKey {
+                    pk: KeyScalar::String("d:acct:c1:0:6b31".into()),
+                    sk: Some(KeyScalar::String("R".into())),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            },
+            Some(&TableBranchContext {
+                branch_name: Some(kv_branch_id.as_str().to_owned()),
+                as_of_ms: None,
+            }),
+        )?
+        .item
+        .expect("KV branch row must exist");
+    assert_eq!(
+        branch_item.get("val"),
+        Some(&AttributeValue::S("kv-orig".into()))
+    );
+    Ok(())
+}
+
+#[test]
+fn concurrent_fork_and_main_writes_preserve_immutable_fork_history() -> Result<()> {
+    use contracts::table::{
+        AttributeType, AttributeValue, GetItemReq, Item, KeyAttribute, KeyScalar, KeySchema,
+        ProvisionedThroughput, TableBranchContext, TableKey, TableOwnership, TablePort, TableSpec,
+        TransactWriteAction, TransactWriteReq,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let fx = K4Fixture::open_new(1_000);
+    let tables = fx.tables();
+    let tid = tables
+        .create_table(&TableSpec {
+            name: "orders".into(),
+            ownership: TableOwnership::User,
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: Vec::new(),
+            gsis: Vec::new(),
+            vector_indexes: Vec::new(),
+            sparse_indexes: Vec::new(),
+            payload_indexes: Vec::new(),
+            multi_vector_indexes: Vec::new(),
+            ttl: None,
+            throughput: ProvisionedThroughput::default(),
+            created_at_ms: 1_000,
+            incarnation: 1,
+            stream_specification: None,
+        })?
+        .id;
+    let rt = tables.engine_for_table(tid)?;
+
+    let make_tx = |val: &str| {
+        let mut a = Item::new();
+        a.insert("pk".into(), AttributeValue::S("k1".into()));
+        a.insert("v".into(), AttributeValue::S(val.into()));
+        let mut b = Item::new();
+        b.insert("pk".into(), AttributeValue::S("k2".into()));
+        b.insert("v".into(), AttributeValue::S(val.into()));
+        TransactWriteReq::untokenized(vec![
+            TransactWriteAction::Put {
+                table_id: tid,
+                item: a,
+                condition: None,
+            },
+            TransactWriteAction::Put {
+                table_id: tid,
+                item: b,
+                condition: None,
+            },
+        ])
+    };
+    let read_pair = |branch: Option<&str>| -> Result<(String, String)> {
+        let ctx = branch.map(|name| TableBranchContext {
+            branch_name: Some(name.to_owned()),
+            as_of_ms: None,
+        });
+        let read_one = |pk: &str| -> Result<String> {
+            let item = rt
+                .get_item_branch(
+                    &GetItemReq {
+                        table_id: tid,
+                        key: TableKey {
+                            pk: KeyScalar::String(pk.into()),
+                            sk: None,
+                        },
+                        consistent_read: true,
+                        projection_expr: None,
+                        expr_attr_names: BTreeMap::new(),
+                    },
+                    ctx.as_ref(),
+                )?
+                .item
+                .expect("row must exist");
+            match item.get("v") {
+                Some(AttributeValue::S(s)) => Ok(s.clone()),
+                other => panic!("unexpected value {other:?}"),
+            }
+        };
+        Ok((read_one("k1")?, read_one("k2")?))
+    };
+
+    tables.transact_write(&make_tx("v0"))?;
+
+    let start = Barrier::new(2);
+    let done = AtomicBool::new(false);
+    let forks = std::thread::scope(|scope| -> Result<Vec<(String, (String, String))>> {
+        let writer = scope.spawn(|| -> Result<()> {
+            start.wait();
+            for step in 1..=64u32 {
+                tables.transact_write(&make_tx(&format!("v{step}")))?;
+                if done.load(Ordering::Acquire) && step >= 16 {
+                    break;
+                }
+            }
+            Ok(())
+        });
+
+        let mut observed = Vec::new();
+        start.wait();
+        for idx in 0..16u32 {
+            let bid = format!("race-fork-{idx}");
+            fx.branch_router.create_branch(&CreateBranchReq {
+                branch_id: BranchId::parse(&bid)?,
+                parent_branch: None,
+                scope: BranchScope::Table("orders".into()),
+                as_of: None,
+                owner: None,
+            })?;
+            let pair = read_pair(Some(&bid))?;
+            assert_eq!(pair.0, pair.1, "fork {bid} must observe atomic pair at cut");
+            observed.push((bid, pair));
+        }
+        done.store(true, Ordering::Release);
+        writer.join().expect("writer panicked")?;
+        Ok(observed)
+    })?;
+
+    // Write one final value after all forks are created; every fork must remain immutable.
+    tables.transact_write(&make_tx("final"))?;
+    assert_eq!(read_pair(None)?, ("final".into(), "final".into()));
+    for (bid, expected) in forks {
+        assert_ne!(expected.0, "final");
+        let after = read_pair(Some(&bid))?;
+        assert_eq!(
+            after, expected,
+            "fork {bid} changed after subsequent main writes (missing history entry)"
+        );
+    }
+    Ok(())
+}

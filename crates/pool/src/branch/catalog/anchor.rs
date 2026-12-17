@@ -9,7 +9,7 @@ mod capture;
 use super::{
     BranchStore,
     history_pins::{fork_timestamp_op, release_pins, stage_pins},
-    query::read_main_last_write_gen_snap,
+    query::{check_table_scope_branchable, read_main_last_write_gen_snap},
 };
 use crate::branch::commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay};
 use branch::{
@@ -216,6 +216,7 @@ impl BranchStore {
         let now_ms = self.now_ms();
         let _catalog_guard = lock_catalog();
         let snap = self.store.snapshot()?;
+        check_table_scope_branchable(&snap, &req.scope)?;
         let anchor_key = keys::branch_anchor_key(stack_id);
         let Some(anchor) = snap.get_with(&anchor_key, ShardSnapshotAnchor::decode)? else {
             return Err(Error::Conflict(

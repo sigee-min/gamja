@@ -284,6 +284,12 @@ impl StackBranchService {
                     .table_placement(&name)
                     .map_err(cut_error)?
                     .ok_or_else(missing)?;
+                self.registry
+                    .directory
+                    .get_table_schema(id)
+                    .map_err(cut_error)?
+                    .require_branchable()
+                    .map_err(|e| StackBranchError::InvalidArgument(e.to_string()))?;
                 Ok(ResolvedMember {
                     shard_id: shard.shard_id,
                     resource_id: ResourceId::Table(id),

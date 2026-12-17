@@ -47,12 +47,14 @@ pub(super) fn execute_hybrid_branch_query(
     let _generation = engine.read_posting_generation(req.table_id)?;
     let (schema, snap) = if req.consistent_read {
         let schema = engine.get_table_schema(req.table_id)?;
+        schema.require_branchable()?;
         engine.bridge.read_fence(req.table_id, None)?;
         let snap = engine.store.snapshot()?;
         (schema, snap)
     } else {
         let snap = engine.store.snapshot()?;
         let schema = engine.get_table_schema_from_snap(&snap, req.table_id)?;
+        schema.require_branchable()?;
         (schema, snap)
     };
 
