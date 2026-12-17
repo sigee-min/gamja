@@ -44,6 +44,22 @@ pub enum PlanError {
         addr: ResourceAddr,
         target: ResourceAddr,
     },
+    BranchPolicyActionUnsupported {
+        addr: ResourceAddr,
+        target: ResourceAddr,
+        action: String,
+    },
+    BranchPolicyTargetAmbiguous {
+        addr: ResourceAddr,
+        resource: String,
+        action: String,
+    },
+    BranchPolicyUnrepresentable {
+        addr: ResourceAddr,
+        resource: String,
+        action: String,
+        reason: String,
+    },
 }
 
 impl PlanError {
@@ -57,7 +73,10 @@ impl PlanError {
             | Self::PhysicalConflict { addr, .. }
             | Self::BranchMemberUnsupported { addr, .. }
             | Self::BranchEventSourceUnsupported { addr, .. }
-            | Self::BranchSkippedReference { addr, .. } => addr,
+            | Self::BranchSkippedReference { addr, .. }
+            | Self::BranchPolicyActionUnsupported { addr, .. }
+            | Self::BranchPolicyTargetAmbiguous { addr, .. }
+            | Self::BranchPolicyUnrepresentable { addr, .. } => addr,
         }
     }
 }
@@ -107,6 +126,31 @@ impl fmt::Display for PlanError {
             Self::BranchSkippedReference { addr, target } => write!(
                 f,
                 "resource `{addr}` references `{target}`, which is skipped on branch targets"
+            ),
+            Self::BranchPolicyActionUnsupported {
+                addr,
+                target,
+                action,
+            } => write!(
+                f,
+                "branch policy `{addr}` grants unsupported action `{action}` on stack-branch member `{target}`"
+            ),
+            Self::BranchPolicyTargetAmbiguous {
+                addr,
+                resource,
+                action,
+            } => write!(
+                f,
+                "branch policy `{addr}` grant for action `{action}` on `{resource}` cannot be bound to a single stack-branch member"
+            ),
+            Self::BranchPolicyUnrepresentable {
+                addr,
+                resource,
+                action,
+                reason,
+            } => write!(
+                f,
+                "branch policy `{addr}` cannot isolate action `{action}` on `{resource}`: {reason}"
             ),
         }
     }

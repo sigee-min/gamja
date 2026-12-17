@@ -663,7 +663,7 @@ pub fn validate(spec: &StackSpec) -> Result<ValidatedStack, Vec<SpecError>> {
     let mut output_keys = std::collections::BTreeSet::new();
     for path in dependencies.keys() {
         if let Ok(addr) = crate::lower::address(path) {
-            for key in crate::outputs::keys(&addr) {
+            for key in crate::outputs::reserved_keys(&addr) {
                 if !output_keys.insert(key.clone()) {
                     validator.errors.push(SpecError::new(
                         path,

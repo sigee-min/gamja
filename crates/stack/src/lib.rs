@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Declarative stack specification and idempotent reconcile engine.
 
+mod branch_policy;
 mod canonical;
 pub mod deploy;
 pub mod engine;

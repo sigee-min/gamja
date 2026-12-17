@@ -504,23 +504,45 @@ secrets = {{ ADMIN_KEY = {{ secretArn = "{SKIPPED_SECRET_ARN}" }} }}
         .unwrap();
     assert_eq!(orders2.physical.as_str(), "orders2--pr-1");
 
-    // Branch IAM policy resolves ref: tokens to main members and branch-local `orders2--pr-1`,
-    // without adding or widening any actions.
+    // Branch IAM policy resolves ref: tokens and binds every CoW member grant to its exact ARN
+    // plus StringEquals gamja:BranchId (authoritative StackMember.branch_id), while keeping
+    // branch-local `orders2--pr-1` without gamja:BranchId.
+    let assets_branch_id = stack_ref.members[0].branch_id.as_str();
+    let orders_branch_id = stack_ref.members[1].branch_id.as_str();
+    let embeddings_branch_id = stack_ref.members[2].branch_id.as_str();
     let reader = graph
         .node(&ResourceAddr::new(ResourceKind::IamPolicy, "reader"))
         .unwrap();
     assert_eq!(reader.physical.as_str(), "reader--pr-1");
     assert_eq!(
-        reader.desired["Statement"][0]["Resource"],
+        reader.desired["Statement"],
         json!([
-            "arn:gamja:s3:::assets/*",
-            "arn:gamja:table:us-east-1:acme:table/orders",
-            "arn:gamja:table:us-east-1:acme:table/orders2--pr-1"
+            {
+                "Effect": "Allow",
+                "Action": ["s3:GetObject"],
+                "Resource": "arn:gamja:s3:::assets/*",
+                "Condition": {
+                    "StringEquals": {
+                        "gamja:BranchId": assets_branch_id
+                    }
+                }
+            },
+            {
+                "Effect": "Allow",
+                "Action": ["dynamodb:GetItem"],
+                "Resource": "arn:gamja:table:us-east-1:acme:table/orders",
+                "Condition": {
+                    "StringEquals": {
+                        "gamja:BranchId": orders_branch_id
+                    }
+                }
+            },
+            {
+                "Effect": "Allow",
+                "Action": ["s3:GetObject", "dynamodb:GetItem"],
+                "Resource": "arn:gamja:table:us-east-1:acme:table/orders2--pr-1"
+            }
         ])
-    );
-    assert_eq!(
-        reader.desired["Statement"][0]["Action"],
-        json!(["s3:GetObject", "dynamodb:GetItem"])
     );
 
     // Branch role attaches `reader--pr-1`, keeps spec's own trust policy (default trust_override = None),
@@ -570,12 +592,19 @@ secrets = {{ ADMIN_KEY = {{ secretArn = "{SKIPPED_SECRET_ARN}" }} }}
     assert_eq!(outputs["GAMJA_BRANCH"], "pr-1");
     assert_eq!(outputs["GAMJA_BUCKET_ASSETS"], "assets");
     assert_eq!(outputs["GAMJA_BUCKET_ASSETS_ARN"], "arn:gamja:s3:::assets");
+    assert_eq!(outputs["GAMJA_BUCKET_ASSETS_BRANCH_ID"], assets_branch_id);
     assert_eq!(outputs["GAMJA_TABLE_ORDERS"], "orders");
+    assert_eq!(outputs["GAMJA_TABLE_ORDERS_BRANCH_ID"], orders_branch_id);
+    assert_eq!(
+        outputs["GAMJA_TABLE_EMBEDDINGS_BRANCH_ID"],
+        embeddings_branch_id
+    );
     assert_eq!(outputs["GAMJA_TABLE_ORDERS2"], "orders2--pr-1");
     assert_eq!(
         outputs["GAMJA_TABLE_ORDERS2_ARN"],
         "arn:gamja:table:us-east-1:acme:table/orders2--pr-1"
     );
+    assert!(!outputs.contains_key("GAMJA_TABLE_ORDERS2_BRANCH_ID"));
     assert_eq!(outputs["GAMJA_FUNCTION_INGEST"], "ingest--pr-1");
     assert_eq!(
         outputs["AWS_ROLE_ARN"],
@@ -583,6 +612,23 @@ secrets = {{ ADMIN_KEY = {{ secretArn = "{SKIPPED_SECRET_ARN}" }} }}
     );
     assert!(!outputs.contains_key("GAMJA_TRIGGER_ON_ORDER"));
     assert!(!outputs.contains_key("GAMJA_FUNCTION_ADMIN_JOB"));
+
+    // Main outputs never emit *_BRANCH_ID keys and main policies never carry gamja:BranchId.
+    let main_target = MainTarget {
+        region: REGION,
+        account: ACCOUNT,
+    };
+    let main_graph = lower(&main_stack, &main_target).unwrap();
+    let main_reader = main_graph
+        .node(&ResourceAddr::new(ResourceKind::IamPolicy, "reader"))
+        .unwrap();
+    assert!(!main_reader.desired.to_string().contains("gamja:BranchId"));
+    let main_outputs =
+        Outputs::for_target(&main_stack, &main_graph, &main_target, ENDPOINT, REGION);
+    assert!(
+        !main_outputs.keys().any(|key| key.ends_with("_BRANCH_ID")),
+        "main outputs must never contain *_BRANCH_ID: {main_outputs:?}"
+    );
 }
 
 #[test]
@@ -2006,4 +2052,588 @@ partitionKey = {{ name = "id", type = "S" }}
     let cleared = client.state.load(&branch_target).await.unwrap();
     assert_eq!(cleared.generation, 0);
     assert!(cleared.stack_branch().is_none());
+}
+
+#[tokio::test]
+async fn branch_policy_isolation_binds_conditions_and_refuses_unsafe_grants() {
+    use contracts::authz::{
+        AuthMethod, AuthenticatedPrincipalSpec, AuthzDoc, CONDITION_KEY_BRANCH_ID, Decision,
+        EffectiveSet, EffectiveSetInput, NoTrace, PolicyKind, Principal, PrincipalKind,
+        RequestContext, compile_policy, evaluate,
+    };
+
+    let main_stack = validated(fixture_spec());
+    let main = main_record_for(&main_stack);
+    let branch = BranchName::parse("pr-iso").unwrap();
+    let members = collect_branch_members(&main_stack, &main).unwrap();
+    let stack_ref = fake_stack_ref(&stack_branch_name("shop", &branch), &members);
+    let assets_bid = stack_ref
+        .members
+        .iter()
+        .find(|m| m.resource == "assets")
+        .unwrap()
+        .branch_id
+        .as_str()
+        .to_owned();
+    let orders_bid = stack_ref
+        .members
+        .iter()
+        .find(|m| m.resource == "orders")
+        .unwrap()
+        .branch_id
+        .as_str()
+        .to_owned();
+    let embeddings_bid = stack_ref
+        .members
+        .iter()
+        .find(|m| m.resource == "embeddings")
+        .unwrap()
+        .branch_id
+        .as_str()
+        .to_owned();
+
+    // 1. Existing conditions are preserved, literal AWS ARNs and second policies are also bound,
+    //    vector member supports both vector and table actions, and branch-local / unrelated grants
+    //    stay without gamja:BranchId.
+    let rich_toml = r#"
+apiVersion = "stack.gamja.io/v1alpha1"
+name = "shop"
+account = "acme"
+
+[buckets.assets]
+[buckets.scratch]
+
+[tables.orders]
+partitionKey = { name = "pk", type = "S" }
+
+[tables.embeddings]
+partitionKey = { name = "id", type = "S" }
+vectorIndexes = [{ name = "vec", vectorAttr = "emb", dimension = 4, metric = "cosine", quantization = "float32", nlist = 1 }]
+
+[tables.orders2]
+partitionKey = { name = "pk", type = "S" }
+
+[queues.jobs]
+
+[iam.policies.primary]
+Version = "2012-10-17"
+Statement = [
+  { Sid = "S3Cond", Effect = "Allow", Action = ["s3:ListBucket", "s3:GetObject", "s3:PutObject"], Resource = ["ref:bucket.assets", "ref:bucket.assets/*"], Condition = { Bool = { "aws:SecureTransport" = "true" }, StringEquals = { "aws:PrincipalTag/team" = "checkout" } } },
+  { Sid = "VectorAndTable", Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:PutItem", "gamjavector:QueryVectors"], Resource = ["ref:table.embeddings"] },
+  { Sid = "BranchLocalFull", Effect = "Allow", Action = ["s3:*", "dynamodb:DeleteTable"], Resource = ["ref:bucket.scratch/*", "ref:table.orders2"] },
+  { Sid = "BranchLocalDeny", Effect = "Deny", Action = "dynamodb:DeleteItem", Resource = "ref:table.orders2" },
+  { Sid = "UnrelatedWildcard", Effect = "Allow", Action = "sqs:SendMessage", Resource = "*" }
+]
+
+[iam.policies.secondary]
+Version = "2012-10-17"
+Statement = [
+  { Effect = "Allow", Action = "s3:GetObject", Resource = "arn:aws:s3:::assets/uploads/*" },
+  { Effect = "Allow", Action = "dynamodb:Query", Resource = "arn:aws:dynamodb:us-east-1:acme:table/orders" }
+]
+
+[iam.roles.worker]
+policies = ["primary", "secondary"]
+trust = { kubernetesServiceAccount = { namespace = "shop", name = "worker" } }
+"#;
+    let rich_stack = validated(rich_toml);
+    let resolver = BranchTarget::resolve(&rich_stack, &main, &stack_ref).unwrap();
+    let graph = lower(&rich_stack, &resolver).unwrap();
+    let outputs = Outputs::for_target(&rich_stack, &graph, &resolver, ENDPOINT, REGION);
+
+    // Outputs carry _BRANCH_ID for CoW members only, matching the policy bindings identically.
+    assert_eq!(outputs["GAMJA_BUCKET_ASSETS_BRANCH_ID"], assets_bid);
+    assert_eq!(outputs["GAMJA_TABLE_ORDERS_BRANCH_ID"], orders_bid);
+    assert_eq!(outputs["GAMJA_TABLE_EMBEDDINGS_BRANCH_ID"], embeddings_bid);
+    assert!(!outputs.contains_key("GAMJA_BUCKET_SCRATCH_BRANCH_ID"));
+    assert!(!outputs.contains_key("GAMJA_TABLE_ORDERS2_BRANCH_ID"));
+    assert!(!outputs.contains_key("GAMJA_QUEUE_JOBS_BRANCH_ID"));
+
+    let primary = &graph
+        .node(&ResourceAddr::new(ResourceKind::IamPolicy, "primary"))
+        .unwrap()
+        .desired;
+    assert_eq!(
+        primary["Statement"][0],
+        json!({
+            "Sid": "S3Cond",
+            "Effect": "Allow",
+            "Action": ["s3:ListBucket", "s3:GetObject", "s3:PutObject"],
+            "Resource": ["arn:gamja:s3:::assets", "arn:gamja:s3:::assets/*"],
+            "Condition": {
+                "Bool": { "aws:SecureTransport": "true" },
+                "StringEquals": {
+                    "aws:PrincipalTag/team": "checkout",
+                    CONDITION_KEY_BRANCH_ID: assets_bid
+                }
+            }
+        })
+    );
+    assert_eq!(
+        primary["Statement"][1]["Condition"]["StringEquals"][CONDITION_KEY_BRANCH_ID],
+        json!(embeddings_bid)
+    );
+    // Branch-local statements and unrelated sqs:* statement remain without gamja:BranchId.
+    assert!(primary["Statement"][2].get("Condition").is_none());
+    assert!(primary["Statement"][3].get("Condition").is_none());
+    assert!(primary["Statement"][4].get("Condition").is_none());
+
+    // Secondary policy's literal AWS ARNs were canonicalized and bound with exact gamja:BranchId.
+    let secondary = &graph
+        .node(&ResourceAddr::new(ResourceKind::IamPolicy, "secondary"))
+        .unwrap()
+        .desired;
+    assert_eq!(
+        secondary["Statement"][0],
+        json!({
+            "Effect": "Allow",
+            "Action": "s3:GetObject",
+            "Resource": "arn:gamja:s3:::assets/uploads/*",
+            "Condition": {
+                "StringEquals": { CONDITION_KEY_BRANCH_ID: assets_bid }
+            }
+        })
+    );
+    assert_eq!(
+        secondary["Statement"][1],
+        json!({
+            "Effect": "Allow",
+            "Action": "dynamodb:Query",
+            "Resource": "arn:gamja:table:us-east-1:acme:table/orders",
+            "Condition": {
+                "StringEquals": { CONDITION_KEY_BRANCH_ID: orders_bid }
+            }
+        })
+    );
+
+    // Evaluate compiled lowered policies directly with contracts::authz::evaluate.
+    let compiled_primary =
+        Arc::new(compile_policy(&primary.to_string(), PolicyKind::Managed).unwrap());
+    let compiled_secondary =
+        Arc::new(compile_policy(&secondary.to_string(), PolicyKind::Managed).unwrap());
+    let effective = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![
+            AuthzDoc {
+                doc_id: "primary".into(),
+                authoring_namespace: ACCOUNT.into(),
+                kind: PolicyKind::Managed,
+                policy: compiled_primary,
+            },
+            AuthzDoc {
+                doc_id: "secondary".into(),
+                authoring_namespace: ACCOUNT.into(),
+                kind: PolicyKind::Managed,
+                policy: compiled_secondary,
+            },
+        ],
+        permission_boundary: None,
+        namespace_boundaries: BTreeMap::new(),
+        session_policy: None,
+        resource_policy: None,
+    })
+    .unwrap();
+    let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::RoleSession,
+        arn: "arn:gamja:sts::acme:assumed-role/worker--pr-iso/s1".into(),
+        namespace: ACCOUNT.into(),
+        userid: "worker--pr-iso:s1".into(),
+        role_name: Some("worker--pr-iso".into()),
+        role_session_name: Some("s1".into()),
+        source_identity: None,
+        issuer: None,
+        sub: None,
+        aud: Vec::new(),
+        tags: BTreeMap::from([("team".into(), "checkout".into())]),
+        transitive_tag_keys: Vec::new(),
+        claims: BTreeMap::new(),
+        auth_method: AuthMethod::SigV4,
+        expires_at: Some(2_000_000_000),
+        revocation_epoch: Some(1),
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    })
+    .unwrap();
+
+    let s3_ok = RequestContext::new(
+        &principal,
+        "s3:GetObject",
+        "arn:gamja:s3:::assets/uploads/k.txt",
+        1_700_000_000,
+    )
+    .with_secure_transport(Some(true))
+    .with_branch_id(Some(outputs["GAMJA_BUCKET_ASSETS_BRANCH_ID"].as_str()));
+    assert_eq!(evaluate(&effective, &s3_ok, &mut NoTrace), Decision::Allow);
+    // Missing selector, main, and sibling selector are all denied (even across both policies).
+    for bad in [
+        None,
+        Some("main"),
+        Some("stk/01JSIBLING0000000000000000/s3/00"),
+    ] {
+        let req = RequestContext::new(
+            &principal,
+            "s3:GetObject",
+            "arn:gamja:s3:::assets/uploads/k.txt",
+            1_700_000_000,
+        )
+        .with_secure_transport(Some(true))
+        .with_branch_id(bad);
+        assert!(
+            !evaluate(&effective, &req, &mut NoTrace).is_allow(),
+            "expected S3 denial for selector {bad:?}"
+        );
+    }
+    let tbl_ok = RequestContext::new(
+        &principal,
+        "dynamodb:Query",
+        "arn:gamja:table:us-east-1:acme:table/orders",
+        1_700_000_000,
+    )
+    .with_branch_id(Some(outputs["GAMJA_TABLE_ORDERS_BRANCH_ID"].as_str()));
+    assert_eq!(evaluate(&effective, &tbl_ok, &mut NoTrace), Decision::Allow);
+    for bad in [
+        None,
+        Some("main"),
+        Some("stk/01JSIBLING0000000000000000/table/01"),
+    ] {
+        let req = RequestContext::new(
+            &principal,
+            "dynamodb:Query",
+            "arn:gamja:table:us-east-1:acme:table/orders",
+            1_700_000_000,
+        )
+        .with_branch_id(bad);
+        assert!(
+            !evaluate(&effective, &req, &mut NoTrace).is_allow(),
+            "expected Table denial for selector {bad:?}"
+        );
+    }
+    // Branch-local resource works with NO branch selector.
+    let local_ok = RequestContext::new(
+        &principal,
+        "dynamodb:DeleteTable",
+        "arn:gamja:table:us-east-1:acme:table/orders2--pr-iso",
+        1_700_000_000,
+    );
+    assert_eq!(
+        evaluate(&effective, &local_ok, &mut NoTrace),
+        Decision::Allow
+    );
+
+    // Helper to build a single-policy stack against `main`.
+    let plan_errs_for = |policy_stmt: &str| -> Vec<PlanError> {
+        let toml = format!(
+            r#"
+apiVersion = "stack.gamja.io/v1alpha1"
+name = "shop"
+account = "acme"
+
+[buckets.assets]
+[tables.orders]
+partitionKey = {{ name = "pk", type = "S" }}
+[tables.embeddings]
+partitionKey = {{ name = "id", type = "S" }}
+vectorIndexes = [{{ name = "vec", vectorAttr = "emb", dimension = 4, metric = "cosine", quantization = "float32", nlist = 1 }}]
+
+[iam.policies.bad]
+Version = "2012-10-17"
+Statement = [{policy_stmt}]
+
+[iam.roles.worker]
+policies = ["bad"]
+trust = {{ kubernetesServiceAccount = {{ namespace = "shop", name = "worker" }} }}
+"#
+        );
+        let st = validated(&toml);
+        let res = BranchTarget::resolve(&st, &main, &stack_ref).unwrap();
+        match lower(&st, &res) {
+            Err(EngineError::PlanErrors(errs)) => errs,
+            other => panic!("expected PlanErrors for {policy_stmt}, got {other:?}"),
+        }
+    };
+
+    let bad_policy_addr = ResourceAddr::new(ResourceKind::IamPolicy, "bad");
+
+    // 2. Unsupported actions (exact and wildcard) are refused with BranchPolicyActionUnsupported.
+    for (stmt, expected_target, expected_action) in [
+        (
+            r#"{ Effect = "Allow", Action = "s3:DeleteBucket", Resource = "ref:bucket.assets" }"#,
+            ResourceAddr::new(ResourceKind::Bucket, "assets"),
+            "s3:DeleteBucket",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "s3:GetObjectTagging", Resource = "ref:bucket.assets/*" }"#,
+            ResourceAddr::new(ResourceKind::Bucket, "assets"),
+            "s3:GetObjectTagging",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "s3:*", Resource = "ref:bucket.assets/*" }"#,
+            ResourceAddr::new(ResourceKind::Bucket, "assets"),
+            "s3:*",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "s3:Get*", Resource = "ref:bucket.assets/*" }"#,
+            ResourceAddr::new(ResourceKind::Bucket, "assets"),
+            "s3:Get*",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "*", Resource = "ref:bucket.assets/*" }"#,
+            ResourceAddr::new(ResourceKind::Bucket, "assets"),
+            "*",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "dynamodb:DeleteTable", Resource = "ref:table.orders" }"#,
+            ResourceAddr::new(ResourceKind::Table, "orders"),
+            "dynamodb:DeleteTable",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "dynamodb:BatchWriteItem", Resource = "ref:table.orders" }"#,
+            ResourceAddr::new(ResourceKind::Table, "orders"),
+            "dynamodb:BatchWriteItem",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "dynamodb:*", Resource = "ref:table.orders" }"#,
+            ResourceAddr::new(ResourceKind::Table, "orders"),
+            "dynamodb:*",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "dynamodb:Put*", Resource = "ref:table.orders" }"#,
+            ResourceAddr::new(ResourceKind::Table, "orders"),
+            "dynamodb:Put*",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "gamjavector:CompactVectors", Resource = "ref:table.embeddings" }"#,
+            ResourceAddr::new(ResourceKind::Table, "embeddings"),
+            "gamjavector:CompactVectors",
+        ),
+    ] {
+        let errs = plan_errs_for(stmt);
+        assert!(
+            errs.contains(&PlanError::BranchPolicyActionUnsupported {
+                addr: bad_policy_addr.clone(),
+                target: expected_target.clone(),
+                action: expected_action.to_owned(),
+            }),
+            "stmt `{stmt}` expected BranchPolicyActionUnsupported({expected_target}, {expected_action}), got {errs:?}"
+        );
+    }
+
+    // 3. Ambiguous / wildcard resource patterns reaching a member are refused with BranchPolicyTargetAmbiguous.
+    for (stmt, expected_res, expected_action) in [
+        (
+            r#"{ Effect = "Allow", Action = "s3:GetObject", Resource = "*" }"#,
+            "*",
+            "s3:GetObject",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "s3:GetObject", Resource = "arn:gamja:s3:::*" }"#,
+            "arn:gamja:s3:::*",
+            "s3:GetObject",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "s3:GetObject", Resource = "arn:aws:s3:::asset*" }"#,
+            "arn:aws:s3:::asset*",
+            "s3:GetObject",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "dynamodb:GetItem", Resource = "arn:gamja:table:us-east-1:acme:table/orders*" }"#,
+            "arn:gamja:table:us-east-1:acme:table/orders*",
+            "dynamodb:GetItem",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "dynamodb:GetItem", Resource = "arn:gamja:table:*:acme:table/orders" }"#,
+            "arn:gamja:table:*:acme:table/orders",
+            "dynamodb:GetItem",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "dynamodb:GetItem", Resource = "arn:gamja:table:us-east-1:*:table/orders" }"#,
+            "arn:gamja:table:us-east-1:*:table/orders",
+            "dynamodb:GetItem",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "dynamodb:GetItem", Resource = "arn:gamja:table:us-east-1:root:table/orders" }"#,
+            "arn:gamja:table:us-east-1:root:table/orders",
+            "dynamodb:GetItem",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "s3:GetObject", NotResource = "arn:gamja:s3:::other/*" }"#,
+            "NotResource(arn:gamja:s3:::other/*)",
+            "s3:GetObject",
+        ),
+    ] {
+        let errs = plan_errs_for(stmt);
+        assert!(
+            errs.contains(&PlanError::BranchPolicyTargetAmbiguous {
+                addr: bad_policy_addr.clone(),
+                resource: expected_res.to_owned(),
+                action: expected_action.to_owned(),
+            }),
+            "stmt `{stmt}` expected BranchPolicyTargetAmbiguous({expected_res}, {expected_action}), got {errs:?}"
+        );
+    }
+
+    // 4. Unrepresentable policies (Deny, NotAction, conflicting gamja:BranchId) are refused.
+    for stmt in [
+        r#"{ Effect = "Deny", Action = "s3:DeleteObject", Resource = "ref:bucket.assets/*" }"#,
+        r#"{ Effect = "Deny", Action = "dynamodb:DeleteItem", Resource = "*" }"#,
+        r#"{ Effect = "Allow", NotAction = "sqs:SendMessage", Resource = "ref:bucket.assets/*" }"#,
+        r#"{ Effect = "Allow", Action = "s3:GetObject", Resource = "ref:bucket.assets/*", Condition = { StringEquals = { "GAMJA:BRANCHID" = "stk/01JFAKE000000000000000000/s3/00" } } }"#,
+    ] {
+        let errs = plan_errs_for(stmt);
+        assert!(
+            errs.iter().any(|e| matches!(
+                e,
+                PlanError::BranchPolicyUnrepresentable { addr, .. } if *addr == bad_policy_addr
+            )),
+            "stmt `{stmt}` expected BranchPolicyUnrepresentable, got {errs:?}"
+        );
+    }
+
+    // 5. Literal ARN to a skipped main data resource is refused.
+    let skipped_literal_toml = r#"
+apiVersion = "stack.gamja.io/v1alpha1"
+name = "shop"
+account = "acme"
+
+[buckets.assets]
+onBranch = "skip"
+
+[tables.orders]
+partitionKey = { name = "pk", type = "S" }
+
+[iam.policies.bad]
+Version = "2012-10-17"
+Statement = [{ Effect = "Allow", Action = "s3:GetObject", Resource = "arn:gamja:s3:::assets/*" }]
+
+[iam.roles.worker]
+policies = ["bad"]
+trust = { kubernetesServiceAccount = { namespace = "shop", name = "worker" } }
+"#;
+    let skipped_lit_stack = validated(skipped_literal_toml);
+    let skipped_lit_res = BranchTarget::resolve(&skipped_lit_stack, &main, &stack_ref).unwrap();
+    let Err(EngineError::PlanErrors(errs)) = lower(&skipped_lit_stack, &skipped_lit_res) else {
+        panic!("expected PlanErrors for literal ARN reaching skipped main bucket");
+    };
+    assert!(errs.contains(&PlanError::BranchPolicyTargetAmbiguous {
+        addr: bad_policy_addr.clone(),
+        resource: "arn:gamja:s3:::assets/*".into(),
+        action: "s3:GetObject".into(),
+    }));
+
+    // 6. Missing authoritative branch_id in a live StackRef fails closed.
+    let mut incomplete_ref = stack_ref.clone();
+    incomplete_ref.members.retain(|m| m.resource != "assets");
+    let incomplete_res = BranchTarget::resolve(&main_stack, &main, &incomplete_ref).unwrap();
+    let Err(EngineError::PlanErrors(errs)) = lower(&main_stack, &incomplete_res) else {
+        panic!("expected PlanErrors when live StackRef omits member branch_id");
+    };
+    assert!(errs.iter().any(|e| matches!(
+        e,
+        PlanError::BranchPolicyUnrepresentable { addr, reason, .. }
+            if addr.logical == "reader" && reason.contains("branch_id")
+    )));
+
+    // 7. Unmanaged external role ARN on a branch function is refused at plan time.
+    let ext_role_toml = r#"
+apiVersion = "stack.gamja.io/v1alpha1"
+name = "shop"
+account = "acme"
+
+[buckets.assets]
+[functions.ingest]
+runtime = "js"
+handler = "index.handler"
+code = { bucket = "code-bucket", key = "ingest.zip" }
+role = "arn:gamja:iam::acme:role/external-admin"
+"#;
+    let ext_role_stack = validated(ext_role_toml);
+    let ext_role_res = BranchTarget::resolve(&ext_role_stack, &main, &stack_ref).unwrap();
+    let Err(EngineError::PlanErrors(errs)) = lower(&ext_role_stack, &ext_role_res) else {
+        panic!("expected PlanErrors for unmanaged external function role ARN on branch");
+    };
+    assert!(errs.iter().any(|e| matches!(
+        e,
+        PlanError::BranchPolicyUnrepresentable { addr, resource, .. }
+            if *addr == ResourceAddr::new(ResourceKind::Function, "ingest")
+                && resource == "arn:gamja:iam::acme:role/external-admin"
+    )));
+
+    // 8. deploy_branch refuses an unsupported action BEFORE creating any stack branch, role,
+    //    policy, or grant.
+    let client = InMemoryDeployClient::new();
+    client.deploy_main(&main_stack).await;
+    let unsupported_toml = fixture_spec().replace(
+        r#"Action = ["s3:GetObject", "dynamodb:GetItem"]"#,
+        r#"Action = ["s3:DeleteBucket", "dynamodb:GetItem"]"#,
+    );
+    let unsupported_stack = validated(&unsupported_toml);
+    let fail_branch = BranchName::parse("pr-unsupported").unwrap();
+    let plan = plan_branch(
+        &client,
+        &unsupported_stack,
+        &fail_branch,
+        "cli",
+        &ResolverOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(plan.changes.is_empty());
+    assert!(
+        plan.errors
+            .contains(&PlanError::BranchPolicyActionUnsupported {
+                addr: ResourceAddr::new(ResourceKind::IamPolicy, "reader"),
+                target: ResourceAddr::new(ResourceKind::Bucket, "assets"),
+                action: "s3:DeleteBucket".into(),
+            })
+    );
+    let err = deploy_branch(
+        &client,
+        &unsupported_stack,
+        &fail_branch,
+        "cli",
+        &ResolverOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        DeployError::Engine(EngineError::PlanErrors(_))
+    ));
+    assert_eq!(client.branch_creates.load(SeqCst), 0);
+    assert!(
+        !client
+            .branches
+            .lock()
+            .contains_key(&stack_branch_name("shop", &fail_branch))
+    );
+    let empty_rec = client
+        .state
+        .load(&StackTarget::new(
+            ACCOUNT,
+            "shop",
+            fail_branch.registry_target(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(empty_rec.generation, 0);
+    assert!(empty_rec.inventory().is_empty());
+
+    // 9. Validator rejects output key collisions with generated *_BRANCH_ID keys.
+    let collision_toml = r#"
+apiVersion = "stack.gamja.io/v1alpha1"
+name = "shop"
+[tables.orders]
+partitionKey = { name = "pk", type = "S" }
+[tables.orders-branch-id]
+partitionKey = { name = "pk", type = "S" }
+"#;
+    let val_errs = validate(&parse_toml(collision_toml).unwrap()).unwrap_err();
+    assert!(
+        val_errs.iter().any(|e| {
+            e.kind == SpecErrorKind::InvalidName
+                && e.message.contains("GAMJA_TABLE_ORDERS_BRANCH_ID")
+        }),
+        "expected _BRANCH_ID output key collision error, got {val_errs:?}"
+    );
 }

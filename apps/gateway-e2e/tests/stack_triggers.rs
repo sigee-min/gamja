@@ -2040,11 +2040,11 @@ partitionKey = {{ name = "pk", type = "S" }}
 stream = "newAndOldImages"
 {extra_tbl}
 [iam.policies]
-reader = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["s3:GetObject","dynamodb:GetItem"],"Resource":["ref:bucket.assets/*","ref:table.orders"{extra_ref}]}}]}}'
+reader = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","dynamodb:GetItem","dynamodb:PutItem"],"Resource":["ref:bucket.assets/*","ref:table.orders"{extra_ref}]}}]}}'
 
 [iam.roles.worker]
 policies = ["reader"]
-trust = {{ document = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"Service":"lambda.amazonaws.com"}},"Action":"sts:AssumeRole"}}]}}' }}
+trust = {{ document = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"Service":"lambda.amazonaws.com","Gamja":"root"}},"Action":"sts:AssumeRole"}}]}}' }}
 
 [functions.ingest]
 runtime = "nodejs22.x"
@@ -2071,6 +2071,16 @@ appRole = "worker"
     let main_apply = h.apply_spec(&main_toml).await?;
     assert!(main_apply.is_success(), "main apply failed: {main_apply:?}");
     let main_before = h.state.load(&target()).await?;
+    let main_reader_before = h
+        ._authority
+        .authz_store()
+        .get_policy("root", "reader")?
+        .expect("main IAM policy exists")
+        .policy_json;
+    assert!(
+        !main_reader_before.contains("gamja:BranchId"),
+        "main policy must not carry gamja:BranchId"
+    );
 
     // Seed baseline data on main bucket & table.
     h.api
@@ -2148,6 +2158,92 @@ name = "{}"
             .is_none()
     );
 
+    // 3b. AC0 (plan-time refusal): unsupported actions, wildcard grants, and Deny statements
+    //     targeting a CoW member fail plan & deploy BEFORE creating any stack branch, role,
+    //     policy, or grant.
+    let bad_branch = BranchName::parse("pr-bad").unwrap();
+    let unsupported_toml = base_spec(true, false).replace(
+        r#""s3:GetObject","s3:PutObject""#,
+        r#""s3:DeleteBucket","s3:GetObject""#,
+    );
+    let unsupported_spec = validate(&parse_toml(&unsupported_toml).unwrap()).unwrap();
+    let unsupported_plan =
+        plan_branch(&deploy_client, &unsupported_spec, &bad_branch, "cli", &opts).await?;
+    assert!(unsupported_plan.changes.is_empty());
+    assert!(
+        unsupported_plan
+            .errors
+            .contains(&PlanError::BranchPolicyActionUnsupported {
+                addr: ResourceAddr::new(ResourceKind::IamPolicy, "reader"),
+                target: ResourceAddr::new(ResourceKind::Bucket, "assets"),
+                action: "s3:DeleteBucket".into(),
+            })
+    );
+    let err = deploy_branch(&deploy_client, &unsupported_spec, &bad_branch, "cli", &opts)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        DeployError::Engine(EngineError::PlanErrors(_))
+    ));
+    assert!(
+        deploy_client
+            .get_stack_branch(&stack_branch_name("shop", &bad_branch))
+            .await?
+            .is_none()
+    );
+    assert!(
+        h._authority
+            .authz_store()
+            .get_policy("root", "reader--pr-bad")?
+            .is_none(),
+        "failed plan must not create branch policy"
+    );
+    assert!(
+        h._authority
+            .authz_store()
+            .get_role("root", "worker--pr-bad")?
+            .is_none(),
+        "failed plan must not create branch role"
+    );
+    assert_eq!(
+        h.state
+            .load(&StackTarget::new(
+                "root",
+                "shop",
+                bad_branch.registry_target()
+            ))
+            .await?
+            .generation,
+        0
+    );
+
+    let wildcard_toml =
+        base_spec(true, false).replace(r#"["ref:bucket.assets/*","ref:table.orders"]"#, r#""*""#);
+    let wildcard_spec = validate(&parse_toml(&wildcard_toml).unwrap()).unwrap();
+    let wildcard_plan =
+        plan_branch(&deploy_client, &wildcard_spec, &bad_branch, "cli", &opts).await?;
+    assert!(wildcard_plan.changes.is_empty());
+    assert!(
+        wildcard_plan
+            .errors
+            .contains(&PlanError::BranchPolicyTargetAmbiguous {
+                addr: ResourceAddr::new(ResourceKind::IamPolicy, "reader"),
+                resource: "*".into(),
+                action: "s3:GetObject".into(),
+            })
+    );
+    assert!(matches!(
+        deploy_branch(&deploy_client, &wildcard_spec, &bad_branch, "cli", &opts).await,
+        Err(DeployError::Engine(EngineError::PlanErrors(_)))
+    ));
+    assert!(
+        h._authority
+            .authz_store()
+            .get_role("root", "worker--pr-bad")?
+            .is_none()
+    );
+
     // 4. AC1 + AC3 + AC4 (skip): Deploy branch `pr-1` with `onBranch = "skip"` on `on-order`
     //    and branch-local table `orders2` + IAM `ref:table.orders2`.
     let branch_spec = validate(&parse_toml(&base_spec(true, true)).unwrap()).unwrap();
@@ -2166,6 +2262,20 @@ name = "{}"
             MemberSpec::new(MemberService::Table, "orders"),
         ]
     );
+    let expected_s3_branch_id = sb
+        .members
+        .iter()
+        .find(|m| m.service == MemberService::S3 && m.resource == "assets")
+        .expect("s3 member")
+        .branch_id
+        .as_str();
+    let expected_table_branch_id = sb
+        .members
+        .iter()
+        .find(|m| m.service == MemberService::Table && m.resource == "orders")
+        .expect("table member")
+        .branch_id
+        .as_str();
     assert_eq!(report.outputs["GAMJA_TARGET"], "branch/pr-1");
     assert_eq!(report.outputs["GAMJA_BRANCH"], "pr-1");
     assert_eq!(report.outputs["GAMJA_TABLE_ORDERS2"], "orders2--pr-1");
@@ -2173,8 +2283,17 @@ name = "{}"
         report.outputs["GAMJA_TABLE_ORDERS2_ARN"],
         format!("arn:gamja:table:{REGION}:root:table/orders2--pr-1")
     );
+    assert!(!report.outputs.contains_key("GAMJA_TABLE_ORDERS2_BRANCH_ID"));
     assert_eq!(report.outputs["GAMJA_BUCKET_ASSETS"], "assets");
+    assert_eq!(
+        report.outputs["GAMJA_BUCKET_ASSETS_BRANCH_ID"],
+        expected_s3_branch_id
+    );
     assert_eq!(report.outputs["GAMJA_TABLE_ORDERS"], "orders");
+    assert_eq!(
+        report.outputs["GAMJA_TABLE_ORDERS_BRANCH_ID"],
+        expected_table_branch_id
+    );
     assert_eq!(report.outputs["GAMJA_FUNCTION_INGEST"], "ingest--pr-1");
     assert_eq!(
         report.outputs["AWS_ROLE_ARN"],
@@ -2182,7 +2301,8 @@ name = "{}"
     );
 
     // Verify branch-local table `orders2--pr-1` exists live and IAM policy `reader--pr-1`
-    // resolved `ref:table.orders2` to its ARN.
+    // bound CoW members with exact ARNs + StringEquals gamja:BranchId while leaving
+    // branch-local `orders2--pr-1` without gamja:BranchId.
     let desc_resp = h
         .api
         .call(
@@ -2204,11 +2324,33 @@ name = "{}"
         .expect("branch IAM policy exists");
     let pol_json: Value = serde_json::from_str(&pol_doc.policy_json)?;
     assert_eq!(
-        pol_json["Statement"][0]["Resource"],
+        pol_json["Statement"],
         json!([
-            "arn:gamja:s3:::assets/*",
-            format!("arn:gamja:table:{REGION}:root:table/orders"),
-            format!("arn:gamja:table:{REGION}:root:table/orders2--pr-1"),
+            {
+                "Effect": "Allow",
+                "Action": ["s3:GetObject", "s3:PutObject"],
+                "Resource": "arn:gamja:s3:::assets/*",
+                "Condition": {
+                    "StringEquals": {
+                        "gamja:BranchId": report.outputs["GAMJA_BUCKET_ASSETS_BRANCH_ID"]
+                    }
+                }
+            },
+            {
+                "Effect": "Allow",
+                "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
+                "Resource": format!("arn:gamja:table:{REGION}:root:table/orders"),
+                "Condition": {
+                    "StringEquals": {
+                        "gamja:BranchId": report.outputs["GAMJA_TABLE_ORDERS_BRANCH_ID"]
+                    }
+                }
+            },
+            {
+                "Effect": "Allow",
+                "Action": ["s3:GetObject", "s3:PutObject", "dynamodb:GetItem", "dynamodb:PutItem"],
+                "Resource": format!("arn:gamja:table:{REGION}:root:table/orders2--pr-1")
+            }
         ])
     );
 
@@ -2239,21 +2381,91 @@ name = "{}"
         "second branch deploy issued unexpected mutations: {second_non_inspect_mutations:?}"
     );
 
-    // 5. AC2: Writes through branch selectors are visible on branch and INVISIBLE on main.
-    let s3_branch_id = &report
-        .hints
-        .iter()
-        .find(|hint| hint.service == MemberService::S3)
-        .expect("s3 hint")
-        .branch_id;
-    let table_branch_id = &report
-        .hints
-        .iter()
-        .find(|hint| hint.service == MemberService::Table)
-        .expect("table hint")
-        .branch_id;
+    // 5. AC0 + AC2: Deploy sibling branch `pr-2`, assume the deployed branch role `worker--pr-1`
+    //    via STS, and exercise the emitted outputs against the live S3 and Table gateways:
+    //    - matching branch selector succeeds (reads baseline + isolated writes);
+    //    - missing selector, `main`, and sibling `pr-2` selector are all denied (403);
+    //    - branch-local table `orders2--pr-1` succeeds without a selector;
+    //    - writes through `pr-1` are invisible on `main`.
+    let sibling_branch = BranchName::parse("pr-2").unwrap();
+    let sibling_report =
+        deploy_branch(&deploy_client, &branch_spec, &sibling_branch, "cli", &opts).await?;
+    let sibling_s3_branch_id = &sibling_report.outputs["GAMJA_BUCKET_ASSETS_BRANCH_ID"];
+    let sibling_table_branch_id = &sibling_report.outputs["GAMJA_TABLE_ORDERS_BRANCH_ID"];
 
-    h.api
+    let s3_branch_id = &report.outputs["GAMJA_BUCKET_ASSETS_BRANCH_ID"];
+    let table_branch_id = &report.outputs["GAMJA_TABLE_ORDERS_BRANCH_ID"];
+    assert_ne!(s3_branch_id, sibling_s3_branch_id);
+    assert_ne!(table_branch_id, sibling_table_branch_id);
+
+    let admin_session = h
+        ._authority
+        .local_login(
+            Ipv4Addr::LOCALHOST.into(),
+            "admin",
+            ADMIN_PASSWORD.to_owned().into(),
+        )
+        .await?;
+    let assumer_key = h
+        ._authority
+        .create_static_key(
+            &admin_session.cookie,
+            &admin_session.csrf_token,
+            auth::static_key::CreateStaticKeyRequest {
+                name: "branch-role-assumer".into(),
+                description: "assume deployed branch role".into(),
+                namespace: None,
+                role_arn: None,
+                policy_json: Some(
+                    json!({
+                        "Version": "2012-10-17",
+                        "Statement": [{
+                            "Effect": "Allow",
+                            "Action": contracts::iam_actions::sts::ASSUME_ROLE,
+                            "Resource": "*"
+                        }]
+                    })
+                    .to_string(),
+                ),
+                expires_at: None,
+            },
+        )
+        .await?;
+    let assumer_session = h
+        ._authority
+        .signing_session(&assumer_key.access_key)
+        .await?
+        .expect("assumer signing session");
+    let assumed = h
+        ._authority
+        .assume_role_with_session(
+            &assumer_key.access_key,
+            &assumer_session,
+            auth::sts::assume::AssumeRoleRequest {
+                role_arn: &report.outputs["AWS_ROLE_ARN"],
+                role_session_name: "branch-pr-1-session",
+                duration_seconds: Some(900),
+                ..Default::default()
+            },
+        )
+        .await?
+        .credentials;
+    let role_creds = Credentials {
+        access_key_id: assumed.access_key_id,
+        secret_access_key: assumed.secret_access_key,
+        session_token: Some(assumed.session_token.into()),
+        expires_at: Some(assumed.expiration),
+    };
+    let branch_role_api = PublicClient::new(
+        h.api.origin(),
+        REGION,
+        Arc::new(StaticCreds(role_creds)),
+        Arc::new(auth::sigv4::SigV4Signer),
+        HttpClient::new(HttpClientConfig::default())?,
+    )?;
+
+    // S3 with deployed role + matching emitted output succeeds.
+    branch_role_api
         .call(
             ServiceId::S3,
             Request::put("/assets/branch-only.txt")
@@ -2261,8 +2473,7 @@ name = "{}"
                 .body(Bytes::from_static(b"branch-data"))?,
         )
         .await?;
-    let branch_obj = h
-        .api
+    let branch_obj = branch_role_api
         .call(
             ServiceId::S3,
             Request::get("/assets/branch-only.txt")
@@ -2271,6 +2482,55 @@ name = "{}"
         )
         .await?;
     assert_eq!(branch_obj.body.as_ref(), b"branch-data");
+    let cow_main_obj = branch_role_api
+        .call(
+            ServiceId::S3,
+            Request::get("/assets/main.txt")
+                .header(headers::BRANCH, s3_branch_id.as_str())
+                .body(Bytes::new())?,
+        )
+        .await?;
+    assert_eq!(cow_main_obj.body.as_ref(), b"main-data");
+
+    // S3 with deployed role + missing selector, `main`, or sibling selector is DENIED (403 AccessDenied).
+    for bad_selector in [None, Some("main"), Some(sibling_s3_branch_id.as_str())] {
+        let mut get_req = Request::get("/assets/main.txt");
+        let mut put_req = Request::put("/assets/pwn.txt");
+        if let Some(sel) = bad_selector {
+            get_req = get_req.header(headers::BRANCH, sel);
+            put_req = put_req.header(headers::BRANCH, sel);
+        }
+        let get_err = branch_role_api
+            .call(ServiceId::S3, get_req.body(Bytes::new())?)
+            .await;
+        assert!(
+            matches!(
+                get_err,
+                Err(PublicApiError::Response {
+                    status: StatusCode::FORBIDDEN,
+                    code: transport::public_client::AwsErrorCode::AccessDenied,
+                    ..
+                })
+            ),
+            "S3 GetObject with selector {bad_selector:?} must be denied 403 AccessDenied, got {get_err:?}"
+        );
+        let put_err = branch_role_api
+            .call(ServiceId::S3, put_req.body(Bytes::from_static(b"pwn"))?)
+            .await;
+        assert!(
+            matches!(
+                put_err,
+                Err(PublicApiError::Response {
+                    status: StatusCode::FORBIDDEN,
+                    code: transport::public_client::AwsErrorCode::AccessDenied,
+                    ..
+                })
+            ),
+            "S3 PutObject with selector {bad_selector:?} must be denied 403 AccessDenied, got {put_err:?}"
+        );
+    }
+
+    // Main S3 bucket does not see branch writes or denied writes.
     let main_obj_missing = h
         .api
         .call(
@@ -2286,7 +2546,8 @@ name = "{}"
         })
     ));
 
-    h.api
+    // Table with deployed role + matching emitted output succeeds.
+    branch_role_api
         .call(
             ServiceId::DynamoDb,
             Request::post("/")
@@ -2299,8 +2560,7 @@ name = "{}"
                 }))?))?,
         )
         .await?;
-    let branch_item: Value = h
-        .api
+    let branch_item: Value = branch_role_api
         .call(
             ServiceId::DynamoDb,
             Request::post("/")
@@ -2315,6 +2575,91 @@ name = "{}"
         .await?
         .json()?;
     assert_eq!(branch_item["Item"]["v"]["S"], "branch-val");
+
+    // Table with deployed role + missing selector, `main`, or sibling selector is DENIED (400 AccessDeniedException).
+    for bad_selector in [None, Some("main"), Some(sibling_table_branch_id.as_str())] {
+        let mut get_body = json!({
+            "TableName": "orders",
+            "Key": { "pk": { "S": "main-key" } }
+        });
+        let mut put_body = json!({
+            "TableName": "orders",
+            "Item": { "pk": { "S": "pwn-key" }, "v": { "S": "pwn" } }
+        });
+        if let Some(sel) = bad_selector {
+            get_body["BranchName"] = json!(sel);
+            put_body["BranchName"] = json!(sel);
+        }
+        let get_err = branch_role_api
+            .call(
+                ServiceId::DynamoDb,
+                Request::post("/")
+                    .header(headers::amz::TARGET, "DynamoDB_20120810.GetItem")
+                    .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
+                    .body(Bytes::from(serde_json::to_vec(&get_body)?))?,
+            )
+            .await;
+        assert!(
+            matches!(
+                get_err,
+                Err(PublicApiError::Response {
+                    status: StatusCode::BAD_REQUEST,
+                    code: transport::public_client::AwsErrorCode::AccessDeniedException,
+                    ..
+                })
+            ),
+            "Table GetItem with selector {bad_selector:?} must be denied AccessDeniedException, got {get_err:?}"
+        );
+        let put_err = branch_role_api
+            .call(
+                ServiceId::DynamoDb,
+                Request::post("/")
+                    .header(headers::amz::TARGET, "DynamoDB_20120810.PutItem")
+                    .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
+                    .body(Bytes::from(serde_json::to_vec(&put_body)?))?,
+            )
+            .await;
+        assert!(
+            matches!(
+                put_err,
+                Err(PublicApiError::Response {
+                    status: StatusCode::BAD_REQUEST,
+                    code: transport::public_client::AwsErrorCode::AccessDeniedException,
+                    ..
+                })
+            ),
+            "Table PutItem with selector {bad_selector:?} must be denied AccessDeniedException, got {put_err:?}"
+        );
+    }
+
+    // Branch-local table `orders2--pr-1` succeeds with the deployed role and NO selector (Rule 3).
+    branch_role_api
+        .call(
+            ServiceId::DynamoDb,
+            Request::post("/")
+                .header(headers::amz::TARGET, "DynamoDB_20120810.PutItem")
+                .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
+                .body(Bytes::from(serde_json::to_vec(&json!({
+                    "TableName": report.outputs["GAMJA_TABLE_ORDERS2"],
+                    "Item": { "pk": { "S": "local-key" }, "v": { "S": "local-val" } }
+                }))?))?,
+        )
+        .await?;
+    let local_item: Value = branch_role_api
+        .call(
+            ServiceId::DynamoDb,
+            Request::post("/")
+                .header(headers::amz::TARGET, "DynamoDB_20120810.GetItem")
+                .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
+                .body(Bytes::from(serde_json::to_vec(&json!({
+                    "TableName": report.outputs["GAMJA_TABLE_ORDERS2"],
+                    "Key": { "pk": { "S": "local-key" } }
+                }))?))?,
+        )
+        .await?
+        .json()?;
+    assert_eq!(local_item["Item"]["v"]["S"], "local-val");
+
     let main_item: Value = h
         .api
         .call(
@@ -2331,7 +2676,15 @@ name = "{}"
         .json()?;
     assert!(main_item.get("Item").is_none());
 
-    // Main's inventory and live resources are completely unchanged (diff test).
+    // Main's IAM policy, inventory, and live resources are completely unchanged (diff test).
+    assert_eq!(
+        h._authority
+            .authz_store()
+            .get_policy("root", "reader")?
+            .expect("main policy intact")
+            .policy_json,
+        main_reader_before
+    );
     let main_drift = drift(
         &target(),
         &graph(&main_toml),
@@ -2349,6 +2702,10 @@ name = "{}"
 
     // 6. AC5: destroy_branch leaves no branch-local resources, no stack branch, and no
     //    deployment record; main is untouched; a second destroy_branch is a no-op.
+    let destroyed_sibling =
+        destroy_branch(&deploy_client, "root", "shop", &sibling_branch, "cli").await?;
+    assert!(destroyed_sibling.stack_branch_deleted);
+    assert!(destroyed_sibling.deployment_deleted);
     let destroyed = destroy_branch(&deploy_client, "root", "shop", &branch, "cli").await?;
     assert!(destroyed.apply.is_some());
     assert!(destroyed.stack_branch_deleted);

@@ -5,12 +5,14 @@
 //! kind in one place.
 
 use crate::{
+    branch_policy::{MainDataResource, bind_branch_iam_policy},
     engine::{DeploymentRecord, PlanError, ResourceAddr, ResourceKind, ResourceKind as K},
     lower::TargetResolver,
     spec::{OnBranch, StackSpec, Trust, ValidatedStack},
 };
 use contracts::branch_stack::{MemberService, MemberSpec, StackRef};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{collections::BTreeMap, fmt};
 
 /// Maximum length of a branch target name (`[a-z0-9-]{1,20}`, no leading/trailing `-`, no `--`).
@@ -99,7 +101,7 @@ impl Target {
             return Ok(Self::Branch(BranchName::parse(name)?));
         }
         Err(TargetError(format!(
-            "invalid target '{raw}': expected 'main' or 'branch/<name>'"
+            "unsupported target '{raw}': expected 'main' or 'branch/<name>'"
         )))
     }
 
@@ -370,6 +372,8 @@ pub struct BranchTarget {
     physicals: BTreeMap<ResourceAddr, String>,
     selectors: BTreeMap<ResourceAddr, String>,
     members: Vec<BranchMemberEntry>,
+    unbranched_main_data: Vec<MainDataResource>,
+    has_stack_ref: bool,
     errors: Vec<PlanError>,
     opts: ResolverOptions,
 }
@@ -515,6 +519,24 @@ impl BranchTarget {
             }
         }
 
+        // Track any data resources in main's inventory that are not active CoW members
+        // (for example skipped, omitted from the branch spec, or unsupported kinds) so
+        // branch IAM policies cannot reach them via literal ARNs or wildcards.
+        let unbranched_main_data = main
+            .inventory()
+            .iter()
+            .filter(|(addr, item)| {
+                addr.kind.is_data_kind()
+                    && !members
+                        .iter()
+                        .any(|m| m.addr == **addr && m.physical == item.physical.as_str())
+            })
+            .map(|(addr, item)| MainDataResource {
+                addr: addr.clone(),
+                physical: item.physical.as_str().to_owned(),
+            })
+            .collect();
+
         Self {
             branch: branch_name.clone(),
             region: region.to_owned(),
@@ -523,6 +545,8 @@ impl BranchTarget {
             physicals,
             selectors,
             members,
+            unbranched_main_data,
+            has_stack_ref: branch.is_some(),
             errors,
             opts: opts.clone(),
         }
@@ -615,5 +639,38 @@ impl TargetResolver for BranchTarget {
 
     fn trust_override(&self) -> Option<&Trust> {
         self.opts.trust_override.as_ref()
+    }
+
+    fn bind_iam_policy(
+        &self,
+        addr: &ResourceAddr,
+        policy: &mut Value,
+    ) -> Result<(), Vec<PlanError>> {
+        bind_branch_iam_policy(
+            addr,
+            policy,
+            &self.region,
+            &self.account,
+            &self.members,
+            &self.unbranched_main_data,
+            self.has_stack_ref,
+        )
+    }
+
+    fn validate_function_role(
+        &self,
+        addr: &ResourceAddr,
+        role: &str,
+        is_managed: bool,
+    ) -> Result<(), PlanError> {
+        if !is_managed && (!self.members.is_empty() || !self.unbranched_main_data.is_empty()) {
+            return Err(PlanError::BranchPolicyUnrepresentable {
+                addr: addr.clone(),
+                resource: role.to_owned(),
+                action: contracts::iam_actions::sts::ASSUME_ROLE.to_owned(),
+                reason: "branch functions cannot use unmanaged external IAM role ARNs when branch isolation applies".into(),
+            });
+        }
+        Ok(())
     }
 }

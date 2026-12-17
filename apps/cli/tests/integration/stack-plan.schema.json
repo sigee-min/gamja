@@ -57,7 +57,7 @@
       "required": ["code", "addr"],
       "properties": {
         "addr": { "$ref": "#/$defs/addr" },
-        "code": { "enum": ["adoptionRequiresRetainedBucket", "immutableChange", "notOwned", "dataDependentDetach", "retainedDependentDetach", "physicalConflict", "branchMemberUnsupported", "branchEventSourceUnsupported", "branchSkippedReference"] },
+        "code": { "enum": ["adoptionRequiresRetainedBucket", "immutableChange", "notOwned", "dataDependentDetach", "retainedDependentDetach", "physicalConflict", "branchMemberUnsupported", "branchEventSourceUnsupported", "branchSkippedReference", "branchPolicyActionUnsupported", "branchPolicyTargetAmbiguous", "branchPolicyUnrepresentable"] },
         "fields": { "type": "array", "items": { "type": "string" } },
         "physical": { "type": "string" },
         "existing_id": { "type": "string" },
@@ -65,7 +65,10 @@
         "other": { "$ref": "#/$defs/addr" },
         "kind": { "enum": ["bucket", "bucketPolicy", "table", "rdbDatabase", "rdbRole", "kvCluster", "queue", "function", "iamPolicy", "iamRole", "trigger", "autoIndex"] },
         "source": { "$ref": "#/$defs/addr" },
-        "target": { "$ref": "#/$defs/addr" }
+        "target": { "$ref": "#/$defs/addr" },
+        "action": { "type": "string" },
+        "resource": { "type": "string" },
+        "reason": { "type": "string" }
       }
     },
     "retirement": {

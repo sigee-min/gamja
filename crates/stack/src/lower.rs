@@ -60,6 +60,21 @@ pub trait TargetResolver {
     fn trust_override(&self) -> Option<&Trust> {
         None
     }
+    fn bind_iam_policy(
+        &self,
+        _addr: &ResourceAddr,
+        _policy: &mut Value,
+    ) -> Result<(), Vec<PlanError>> {
+        Ok(())
+    }
+    fn validate_function_role(
+        &self,
+        _addr: &ResourceAddr,
+        _role: &str,
+        _is_managed: bool,
+    ) -> Result<(), PlanError> {
+        Ok(())
+    }
 }
 pub struct MainTarget<'a> {
     pub region: &'a str,
@@ -280,6 +295,14 @@ pub fn lower(
                 });
             }
         }
+        if addr.kind == K::Function
+            && let Some(role) = &stack.as_spec().functions[&addr.logical].role
+        {
+            let is_managed = arns.contains_key(&format!("role.{role}"));
+            if let Err(err) = target.validate_function_role(addr, role, is_managed) {
+                plan_errors.push(err);
+            }
+        }
         for dep_path in edges {
             let (dep_addr, dep_disp) = &addrs[dep_path.as_str()];
             if *dep_disp == ResourceDisposition::Skip {
@@ -297,6 +320,31 @@ pub fn lower(
                 addr: role_addr.clone(),
                 target: role_addr,
             });
+        }
+    }
+
+    // Resolve and bind IAM policies before emitting any graph nodes so unsupported actions,
+    // ambiguous targets, and unrepresentable policies fail at plan time before any resource
+    // or permission is created.
+    let mut bound_iam_policies = BTreeMap::new();
+    for (path, edges) in &stack.1 {
+        let (addr, disp) = &addrs[path.as_str()];
+        if *disp != ResourceDisposition::Deploy || addr.kind != K::IamPolicy {
+            continue;
+        }
+        let references_skipped = edges
+            .iter()
+            .any(|dep| addrs[dep.as_str()].1 == ResourceDisposition::Skip);
+        if references_skipped {
+            continue;
+        }
+        let mut desired = root.pointer(path).ok_or_else(|| invalid(path))?.clone();
+        resolve(&mut desired, &arns)?;
+        match target.bind_iam_policy(addr, &mut desired) {
+            Ok(()) => {
+                bound_iam_policies.insert(path.as_str(), desired);
+            }
+            Err(errs) => plan_errors.extend(errs),
         }
     }
     if !plan_errors.is_empty() {
@@ -335,7 +383,12 @@ pub fn lower(
                 desired["adminSecret"] = parent["adminSecret"].clone();
                 desired["cluster"] = parent["cluster"].clone();
             }
-            K::BucketPolicy | K::IamPolicy => resolve(&mut desired, &arns)?,
+            K::BucketPolicy => resolve(&mut desired, &arns)?,
+            K::IamPolicy => {
+                desired = bound_iam_policies
+                    .remove(path.as_str())
+                    .ok_or_else(|| invalid(path))?;
+            }
             K::Function => {
                 if let Some(role) = desired["role"].as_str()
                     && let Some(arn) = arns.get(&format!("role.{role}"))
