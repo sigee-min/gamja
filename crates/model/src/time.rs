@@ -7,6 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Number of seconds in a standard UTC calendar day.
 pub const SECONDS_PER_DAY: u64 = 86_400;
 
+/// Number of microseconds in a second.
+const MICROS_PER_SEC: i64 = 1_000_000;
+
 /// Unix epoch milliseconds at the RFC 3339 four-digit year limit (`9999-12-31T23:59:59.999Z`).
 pub(crate) const RFC3339_MAX_UNIX_MS: u64 = 253_402_300_799_999;
 
@@ -153,6 +156,45 @@ impl UtcDateTime {
             (self.hour as u64) * 3_600 + (self.minute as u64) * 60 + (self.second as u64);
         day_secs.checked_add(time_secs)
     }
+
+    /// Decompose signed Unix epoch seconds into a [`UtcDateTime`].
+    pub const fn from_unix_secs_signed(unix_secs: i64) -> Self {
+        let days = unix_secs.div_euclid(SECONDS_PER_DAY as i64);
+        let secs = unix_secs.rem_euclid(SECONDS_PER_DAY as i64) as u64;
+        let (year, month, day) = civil_from_days(days);
+        Self {
+            year,
+            month,
+            day,
+            hour: (secs / 3_600) as u8,
+            minute: ((secs / 60) % 60) as u8,
+            second: (secs % 60) as u8,
+        }
+    }
+
+    /// Convert a validated [`UtcDateTime`] (including pre-1970 dates) to signed Unix seconds.
+    pub const fn to_unix_secs_signed(self) -> Option<i64> {
+        if self.hour > 23 || self.minute > 59 || self.second > 59 {
+            return None;
+        }
+        let Some(days) = days_from_civil(self.year, self.month, self.day) else {
+            return None;
+        };
+        let day_secs = match (days as i128).checked_mul(SECONDS_PER_DAY as i128) {
+            Some(v) => v,
+            None => return None,
+        };
+        let time_secs =
+            (self.hour as i128) * 3_600 + (self.minute as i128) * 60 + (self.second as i128);
+        let secs = match day_secs.checked_add(time_secs) {
+            Some(v) => v,
+            None => return None,
+        };
+        if secs < i64::MIN as i128 || secs > i64::MAX as i128 {
+            return None;
+        }
+        Some(secs as i64)
+    }
 }
 
 /// Format Unix epoch seconds as an RFC 3339 / ISO 8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -162,6 +204,32 @@ pub fn format_rfc3339_utc(unix_secs: u64) -> String {
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
         dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
     )
+}
+
+/// Format signed Unix epoch microseconds as an RFC 3339 / ISO 8601 UTC timestamp.
+///
+/// Whole seconds omit the fractional suffix (`YYYY-MM-DDTHH:MM:SSZ`); sub-second values render
+/// six fractional digits (`YYYY-MM-DDTHH:MM:SS.ffffffZ`).
+pub fn format_rfc3339_utc_us(unix_us: i64) -> String {
+    let secs = unix_us.div_euclid(MICROS_PER_SEC);
+    let micros = unix_us.rem_euclid(MICROS_PER_SEC) as u32;
+    let dt = UtcDateTime::from_unix_secs_signed(secs);
+    let year = if dt.year < 0 {
+        format!("-{:04}", dt.year.unsigned_abs())
+    } else {
+        format!("{:04}", dt.year)
+    };
+    if micros == 0 {
+        format!(
+            "{year}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            dt.month, dt.day, dt.hour, dt.minute, dt.second
+        )
+    } else {
+        format!(
+            "{year}-{:02}-{:02}T{:02}:{:02}:{:02}.{micros:06}Z",
+            dt.month, dt.day, dt.hour, dt.minute, dt.second
+        )
+    }
 }
 
 /// Format Unix epoch seconds as an AWS SigV4 UTC timestamp (`YYYYMMDDTHHMMSSZ`).
@@ -287,6 +355,86 @@ pub fn parse_rfc3339_utc(raw: &str) -> Result<u64> {
         second: parse_two_digits(&b[17..19], ERR)?,
     };
     dt.to_unix_secs().ok_or(Error::InvalidArgument(ERR.into()))
+}
+
+fn parse_frac_micros(frac: &str, err: &'static str) -> Result<u32> {
+    let bytes = frac.as_bytes();
+    if bytes.is_empty() || bytes.len() > 9 || !bytes.iter().all(u8::is_ascii_digit) {
+        return Err(Error::InvalidArgument(err.into()));
+    }
+    let mut nanos: u32 = 0;
+    for &b in bytes {
+        nanos = nanos * 10 + u32::from(b - b'0');
+    }
+    for _ in bytes.len()..9 {
+        nanos *= 10;
+    }
+    Ok((nanos + 500) / 1_000)
+}
+
+fn parse_signed_year(raw: &[u8], err: &'static str) -> Result<i64> {
+    let (neg, digits) = match raw.strip_prefix(b"-") {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    };
+    if digits.len() < 4 || digits.len() > 9 || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(Error::InvalidArgument(err.into()));
+    }
+    let mut year: i64 = 0;
+    for &b in digits {
+        year = year * 10 + i64::from(b - b'0');
+    }
+    if neg {
+        if year == 0 {
+            return Err(Error::InvalidArgument(err.into()));
+        }
+        Ok(-year)
+    } else {
+        Ok(year)
+    }
+}
+
+/// Parse an RFC 3339 / ISO 8601 UTC timestamp (`[-]YYYY-MM-DDTHH:MM:SS[.fff...]Z`) into signed
+/// Unix epoch microseconds, rounding 7–9 fractional digits half-up to the nearest microsecond.
+pub fn parse_rfc3339_utc_us(raw: &str) -> Result<i64> {
+    const ERR: &str = "invalid RFC 3339 UTC microsecond timestamp";
+    let Some(stem) = raw.strip_suffix('Z') else {
+        return Err(Error::InvalidArgument(ERR.into()));
+    };
+    let (core, micros) = match stem.split_once('.') {
+        Some((head, frac)) => (head, parse_frac_micros(frac, ERR)?),
+        None => (stem, 0),
+    };
+    let Some((date_str, time_str)) = core.split_once('T') else {
+        return Err(Error::InvalidArgument(ERR.into()));
+    };
+    let tb = time_str.as_bytes();
+    if tb.len() != 8 || tb[2] != b':' || tb[5] != b':' {
+        return Err(Error::InvalidArgument(ERR.into()));
+    }
+    let db = date_str.as_bytes();
+    if db.len() < 10 || db[db.len() - 6] != b'-' || db[db.len() - 3] != b'-' {
+        return Err(Error::InvalidArgument(ERR.into()));
+    }
+    let year = parse_signed_year(&db[..db.len() - 6], ERR)?;
+    let month = parse_two_digits(&db[db.len() - 5..db.len() - 3], ERR)?;
+    let day = parse_two_digits(&db[db.len() - 2..], ERR)?;
+    let dt = UtcDateTime {
+        year,
+        month,
+        day,
+        hour: parse_two_digits(&tb[0..2], ERR)?,
+        minute: parse_two_digits(&tb[3..5], ERR)?,
+        second: parse_two_digits(&tb[6..8], ERR)?,
+    };
+    let secs = dt
+        .to_unix_secs_signed()
+        .ok_or_else(|| Error::InvalidArgument(ERR.into()))?;
+    let total_us = i128::from(secs)
+        .checked_mul(i128::from(MICROS_PER_SEC))
+        .and_then(|s| s.checked_add(i128::from(micros)))
+        .ok_or_else(|| Error::InvalidArgument(ERR.into()))?;
+    i64::try_from(total_us).map_err(|_| Error::InvalidArgument(ERR.into()))
 }
 
 /// Hexagonal time port enabling deterministic unit tests without wall-clock sleeps.
@@ -608,6 +756,70 @@ mod tests {
         assert_rejected(parse_asn1_generalized_time, "20240229010203Z");
         assert_rejected(parse_amz_date_utc, "20240229T010203Z");
         assert_rejected(parse_rfc3339_utc, "2024-02-29T01:02:03.123Z");
+        assert_rejected(parse_rfc3339_utc_us, "2024-02-29T01:02:03.123Z");
         assert_rejected(parse_civil_date, "2024-02-29");
+    }
+
+    #[test]
+    fn signed_microsecond_rfc3339_roundtrips_pre_epoch_fractional_and_boundaries() {
+        let cases = [
+            (i64::MIN, "-290308-12-21T19:59:05.224192Z"),
+            (-62_167_219_200_000_000, "0000-01-01T00:00:00Z"),
+            (-1_000_001, "1969-12-31T23:59:58.999999Z"),
+            (-1_000_000, "1969-12-31T23:59:59Z"),
+            (-999_999, "1969-12-31T23:59:59.000001Z"),
+            (-1, "1969-12-31T23:59:59.999999Z"),
+            (0, "1970-01-01T00:00:00Z"),
+            (1, "1970-01-01T00:00:00.000001Z"),
+            (123_456, "1970-01-01T00:00:00.123456Z"),
+            (1_709_164_800_000_000, "2024-02-29T00:00:00Z"),
+            (1_709_164_800_123_456, "2024-02-29T00:00:00.123456Z"),
+            (i64::MAX, "294247-01-10T04:00:54.775807Z"),
+        ];
+        for (us, text) in cases {
+            assert_eq!(format_rfc3339_utc_us(us), text, "us={us}");
+            assert_eq!(parse_rfc3339_utc_us(text).unwrap(), us, "text={text}");
+        }
+
+        // Variable fractional precision and half-up nanosecond rounding across second boundaries.
+        assert_eq!(
+            parse_rfc3339_utc_us("1970-01-01T00:00:00.5Z").unwrap(),
+            500_000
+        );
+        assert_eq!(
+            parse_rfc3339_utc_us("1969-12-31T23:59:59.9999994Z").unwrap(),
+            -1
+        );
+        assert_eq!(
+            parse_rfc3339_utc_us("1969-12-31T23:59:59.9999995Z").unwrap(),
+            0
+        );
+        assert_eq!(
+            parse_rfc3339_utc_us("1969-12-31T23:59:59.0000004Z").unwrap(),
+            -1_000_000
+        );
+        assert_eq!(
+            parse_rfc3339_utc_us("1969-12-31T23:59:59.0000005Z").unwrap(),
+            -999_999
+        );
+
+        // Out-of-range and malformed inputs must be explicitly rejected.
+        for bad in [
+            "",
+            "294247-01-10T04:00:54.775808Z",
+            "294247-01-10T04:00:54.7758075Z",
+            "-290308-12-21T19:59:05.224191Z",
+            "300000-01-01T00:00:00Z",
+            "-300000-01-01T00:00:00Z",
+            "-0000-01-01T00:00:00Z",
+            "+1970-01-01T00:00:00Z",
+            "999-01-01T00:00:00Z",
+            "2025-02-29T00:00:00Z",
+            "1970-01-01T00:00:00",
+            "1970-01-01T00:00:00.Z",
+            "1970-01-01T00:00:00.1234567890Z",
+        ] {
+            assert!(parse_rfc3339_utc_us(bad).is_err(), "bad={bad}");
+        }
     }
 }

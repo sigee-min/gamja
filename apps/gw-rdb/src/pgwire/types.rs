@@ -1,6 +1,6 @@
 //! PostgreSQL v3 OID type size table and text/binary value encoding & decoding.
 
-use contracts::rdb::{RdbError, RdbResult, RdbValue, parse_vector_text};
+use contracts::rdb::{RdbError, RdbResult, RdbValue, parse_timestamp_text, parse_vector_text};
 use model::hex;
 
 /// Microseconds between Unix epoch (`1970-01-01`) and PostgreSQL epoch (`2000-01-01`).
@@ -129,8 +129,8 @@ fn decode_text_param(text: &str, oid: u32) -> RdbResult<RdbValue> {
         }
         OID_JSONB => Ok(RdbValue::Jsonb(text.to_owned())),
         OID_UUID => parse_uuid_str(text).map(RdbValue::Uuid),
-        OID_TIMESTAMP => parse_timestamp_us(text).map(RdbValue::Timestamp),
-        OID_TIMESTAMPTZ => parse_timestamp_us(text).map(RdbValue::Timestamptz),
+        OID_TIMESTAMP => parse_timestamp_text(text).map(RdbValue::Timestamp),
+        OID_TIMESTAMPTZ => parse_timestamp_text(text).map(RdbValue::Timestamptz),
         OID_VECTOR => parse_vector_text(text).map(RdbValue::Vector),
         OID_TEXT | OID_VARCHAR | 0 => Ok(RdbValue::Text(text.to_owned())),
         _ => Ok(RdbValue::Text(text.to_owned())),
@@ -180,22 +180,8 @@ fn decode_binary_param(bytes: &[u8], oid: u32) -> RdbResult<RdbValue> {
                 .map_err(|_| RdbError::invalid_text_rep("invalid binary jsonb UTF-8"))?;
             Ok(RdbValue::Jsonb(s.to_owned()))
         }
-        OID_TIMESTAMP => {
-            let arr: [u8; 8] = bytes
-                .try_into()
-                .map_err(|_| RdbError::invalid_text_rep("invalid binary timestamp length"))?;
-            Ok(RdbValue::Timestamp(
-                i64::from_be_bytes(arr).saturating_add(PG_EPOCH_OFFSET_US),
-            ))
-        }
-        OID_TIMESTAMPTZ => {
-            let arr: [u8; 8] = bytes
-                .try_into()
-                .map_err(|_| RdbError::invalid_text_rep("invalid binary timestamptz length"))?;
-            Ok(RdbValue::Timestamptz(
-                i64::from_be_bytes(arr).saturating_add(PG_EPOCH_OFFSET_US),
-            ))
-        }
+        OID_TIMESTAMP => decode_binary_timestamp(bytes, "timestamp").map(RdbValue::Timestamp),
+        OID_TIMESTAMPTZ => decode_binary_timestamp(bytes, "timestamptz").map(RdbValue::Timestamptz),
         OID_VECTOR => {
             if bytes.len() < 4 {
                 return Err(RdbError::invalid_text_rep("truncated binary vector"));
@@ -225,14 +211,66 @@ fn parse_uuid_str(raw: &str) -> RdbResult<[u8; 16]> {
         .map_err(|_| RdbError::invalid_text_rep(format!("invalid uuid: {raw}")))
 }
 
-fn parse_timestamp_us(raw: &str) -> RdbResult<i64> {
-    if let Ok(secs) = model::time::parse_rfc3339_utc(raw) {
-        return Ok((secs as i64).saturating_mul(1_000_000));
+fn decode_binary_timestamp(bytes: &[u8], kind: &str) -> RdbResult<i64> {
+    let arr: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| RdbError::invalid_text_rep(format!("invalid binary {kind} length")))?;
+    i64::from_be_bytes(arr)
+        .checked_add(PG_EPOCH_OFFSET_US)
+        .ok_or_else(|| RdbError::invalid_text_rep(format!("{kind} out of range")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_api::types::{AwsField, field_from_rdb, format_records_as_json};
+    use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbRow};
+
+    #[test]
+    fn signed_microsecond_timestamps_roundtrip_across_pgwire_text_binary_and_data_api() {
+        let cases = [
+            (-1_i64, "1969-12-31T23:59:59.999999Z"),
+            (0, "1970-01-01T00:00:00Z"),
+            (1, "1970-01-01T00:00:00.000001Z"),
+            (123_456, "1970-01-01T00:00:00.123456Z"),
+        ];
+        for (oid, col_type, ctor) in [
+            (
+                OID_TIMESTAMP,
+                RdbColumnType::Timestamp,
+                RdbValue::Timestamp as fn(i64) -> RdbValue,
+            ),
+            (
+                OID_TIMESTAMPTZ,
+                RdbColumnType::Timestamptz,
+                RdbValue::Timestamptz,
+            ),
+        ] {
+            for (us, expected_text) in cases {
+                let val = ctor(us);
+                let text_bytes = encode_pg_value(&val, 0).expect("pgwire text");
+                assert_eq!(
+                    String::from_utf8(text_bytes.clone()).unwrap(),
+                    expected_text
+                );
+                assert_eq!(decode_pg_param(Some(&text_bytes), oid, 0).unwrap(), val);
+
+                let bin_bytes = encode_pg_value(&val, 1).expect("pgwire binary");
+                assert_eq!(decode_pg_param(Some(&bin_bytes), oid, 1).unwrap(), val);
+
+                assert_eq!(field_from_rdb(&val), AwsField::String(expected_text.into()));
+                let json_str = format_records_as_json(
+                    &[RdbColumnMeta::simple("ts", col_type.clone(), false)],
+                    &[RdbRow { values: vec![val] }],
+                )
+                .unwrap();
+                let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+                assert_eq!(parsed[0]["ts"], expected_text);
+            }
+
+            // Out-of-range binary and text timestamps are explicitly rejected.
+            assert!(decode_pg_param(Some(&i64::MAX.to_be_bytes()), oid, 1).is_err());
+            assert!(decode_pg_param(Some(b"294247-01-10T04:00:54.775808Z"), oid, 0).is_err());
+        }
     }
-    if let Ok(us) = raw.parse::<i64>() {
-        return Ok(us);
-    }
-    Err(RdbError::invalid_text_rep(format!(
-        "invalid timestamp: {raw}"
-    )))
 }
