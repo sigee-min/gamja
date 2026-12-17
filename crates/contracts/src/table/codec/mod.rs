@@ -1,45 +1,43 @@
 //! Compact deterministic binary wire codecs (`GJTB01`) for internal `:7000` Table RPCs.
+//!
+//! One unified operation table declares each RPC's request tag, response tag, wire layout,
+//! `TryFrom<TableRpcResponse>` extractor, and `(TableId, is_write)` target collector.
 
 mod batch;
 pub use batch::BatchGetBudget;
-mod cdc;
 mod decision;
 pub use decision::DecisionEvidence;
 mod frame;
-mod hybrid;
-mod input;
-use input::FrameInput;
-pub use input::decode_attribute_chunks_with_limit;
-mod platform;
-mod req_dec;
-mod req_enc;
-mod resp;
+pub use frame::decode_attribute_chunks_with_limit;
+use frame::{
+    FrameInput, decode_framed, decode_framed_with_limits, encode_framed,
+    encode_framed_into_with_limits,
+};
+pub(crate) use frame::{Reader, WireCodec, Writer};
+mod payloads;
+pub use payloads::encoded_cdc_record_wire_bytes;
 mod schema;
 
-pub use cdc::encoded_cdc_record_wire_bytes;
-pub(crate) use frame::{Reader, Writer};
-use frame::{
-    decode_framed, decode_framed_with_limits, encode_framed, encode_framed_into_with_limits,
-};
-pub use platform::{
-    decode_ensure_platform_tables_reply, decode_ensure_platform_tables_request,
-    decode_platform_rpc_request, decode_platform_rpc_response, encode_ensure_platform_tables_reply,
-    encode_ensure_platform_tables_request, encode_platform_rpc_request,
-    encode_platform_rpc_response,
-};
-pub use resp::{TableRpcResponse, decode_rpc_response};
-
 use super::{
+    decision::{DecisionReply, DecisionRequest},
     dto::{
-        AbortTransactReq, BatchGetReq, BatchWriteReq, CommitTransactReq, CompactVectorsReq,
-        PollCdcReq, PrepareTransactReq, TransactWriteAction, TransactWriteReq, VectorQueryReq,
+        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, CompactVectorsReq, CompactVectorsResp, PollCdcReq, PollCdcResp,
+        PrepareTransactReq, PrepareTransactResp, TableMetricsSnapshot, TransactWriteAction,
+        TransactWriteReq, TransactWriteResp, VectorQueryReq, VectorQueryResp,
     },
     dto_gsi::ApplyGsiBatchReq,
-    dto_hybrid::{HybridQueryReq, MultiVectorQueryReq},
-    expr::{DeleteItemReq, GetItemReq, PutItemReq, QueryReq, ScanReq, UpdateItemReq},
-    item::{AttributeValue, Item, MAX_ITEM_BYTES},
+    dto_hybrid::{HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp},
+    expr::{
+        DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PutItemReq, PutItemResp, QueryReq,
+        QueryResp, ScanReq, ScanResp, UpdateItemReq, UpdateItemResp,
+    },
+    item::{AttributeValue, Item, MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES},
     partition::{PartitionDirectorySnapshot, PartitionRange},
-    schema::{MAX_BOUNDARY_BYTES, TableId, TableName, TableSchema, TableSchemaUpdate, TableSpec},
+    schema::{
+        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, MAX_BOUNDARY_BYTES, TableId,
+        TableName, TableSchema, TableSchemaUpdate, TableSpec,
+    },
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -52,6 +50,9 @@ pub const MAX_WIRE_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum encoded wire frame size accepted on `PlatformManaged` RPC decode (24 MiB).
 pub const MAX_PLATFORM_WIRE_FRAME_BYTES: usize = 24 * 1024 * 1024;
+
+/// Maximum number of `(TableId, incarnation_fingerprint)` entries in a single fenced table RPC.
+pub const MAX_SCHEMA_FENCES: usize = 128;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,140 +71,311 @@ enum FrameKind {
     Decision = 14,
 }
 
-// Declaration order is Serde order. Each field names its reader. A tuple's
-// optional second field is a wire prefix (the transaction deadline).
-macro_rules! table_requests {
+// One operation table: declaration order is Serde order for both enums, and each row
+// keeps request tag, response tag (when owning a response variant), and target extraction together.
+macro_rules! table_rpc_contract {
     ($w:ident, $r:ident; $(
-        $(#[$attr:meta])* $tag:literal => $variant:ident
-        $(($value:ident: $ty:ty = $read:expr $(, $prefix:ident: $pty:ty = $first:expr)?))?
-        $({ $($field:ident: $fty:ty = $get:expr),+ $(,)? })?
-        => $write:expr;
+        $(#[$attr:meta])*
+        $req_tag:literal => $req_var:ident
+        $(($val:ident: $ty:ty $(= $dec:expr, $enc:expr)? $(, $pfx:ident: $pty:ty)?))?
+        $({ $($f:ident: $fty:ty = $fdec:expr, $fenc:expr),+ $(,)? })?
+        | targets: $tgt:expr
+        $( => resp $resp_tag:literal => $resp_var:ident $(($rval:ident: $rty:ty $(= $rdec:expr, $renc:expr)?))? )?;
     )*) => {
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
         pub enum TableRpcRequest {
-            $( $(#[$attr])* $variant $(($ty $(, $pty)?))? $({ $($field: $fty),+ })?, )*
+            $( $(#[$attr])* $req_var $(($ty $(, $pty)?))? $({ $($f: $fty),+ })?, )*
         }
 
-        impl Writer<'_> {
-            pub(crate) fn write_rpc_req(&mut self, req: &TableRpcRequest) -> Result<()> {
-                let $w = self;
-                match req {
-                    $( TableRpcRequest::$variant $(($value $(, $prefix)?))? $({ $($field),+ })? => {
-                        $w.u8($tag);
-                        $write
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        pub enum TableRpcResponse {
+            $( $( $resp_var $(($rty))?, )? )*
+        }
+
+        impl TableRpcRequest {
+            /// Collect `(table_id, is_write)` targets for every table-scoped request variant.
+            #[allow(unused_variables)]
+            pub fn targets(&self) -> Vec<(TableId, bool)> {
+                match self {
+                    $( Self::$req_var $(($val $(, $pfx)?))? $({ $($f),+ })? => {
+                        $( $( let _ = $pfx; )? )?
+                        $tgt
                     } )*
+                }
+            }
+
+            /// Returns the underlying unfenced request when wrapped in [`TableRpcRequest::Fenced`].
+            #[inline]
+            pub fn unwrap_fenced(&self) -> &Self {
+                match self {
+                    Self::Fenced { inner, .. } => inner.as_ref(),
+                    other => other,
                 }
             }
         }
 
-        impl Reader<'_> {
-            pub(crate) fn read_rpc_req(&mut self) -> Result<TableRpcRequest> {
-                let $r = self;
+        impl WireCodec for TableRpcRequest {
+            fn wire_encode<B: batch::WireSink>(&self, $w: &mut Writer<'_, B>) -> Result<()> {
+                match self {
+                    $( Self::$req_var $(($val $(, $pfx)?))? $({ $($f),+ })? => {
+                        $w.u8($req_tag);
+                        $( $( $pfx.wire_encode($w)?; )? table_rpc_contract!(@enc $w, $val $(, $enc)?); )?
+                        $( $( $fenc?; )+ )?
+                        Ok(())
+                    } )*
+                }
+            }
+
+            fn wire_decode($r: &mut Reader<'_>) -> Result<Self> {
                 match $r.u8()? {
-                    $( $tag => {
-                        $($(let $prefix = $first?;)?)?
-                        Ok(TableRpcRequest::$variant $(($read? $(, $prefix)?))?
-                            $({ $($field: $get?),+ })?)
+                    $( $req_tag => {
+                        $( $( let $pfx = <$pty>::wire_decode($r)?; )? )?
+                        Ok(Self::$req_var
+                            $( (table_rpc_contract!(@dec $r, $ty $(, $dec)?) $(, $pfx)?) )?
+                            $({ $($f: $fdec?),+ })?)
                     } )*
                     _ => Err(Error::corruption("unknown table RPC request tag")),
                 }
             }
         }
+
+        impl WireCodec for TableRpcResponse {
+            fn wire_encode<B: batch::WireSink>(&self, $w: &mut Writer<'_, B>) -> Result<()> {
+                match self {
+                    $( $( Self::$resp_var $(($rval))? => {
+                        $w.u8($resp_tag);
+                        $( table_rpc_contract!(@enc $w, $rval $(, $renc)?); )?
+                        Ok(())
+                    } )? )*
+                }
+            }
+
+            fn wire_decode($r: &mut Reader<'_>) -> Result<Self> {
+                match $r.u8()? {
+                    $( $( $resp_tag => Ok(Self::$resp_var $( (table_rpc_contract!(@dec $r, $rty $(, $rdec)?)) )?), )? )*
+                    _ => Err(Error::corruption("unknown table RPC response tag")),
+                }
+            }
+        }
+
+        $( $(
+            impl TryFrom<TableRpcResponse> for table_rpc_contract!(@payload $($rty)?) {
+                type Error = Error;
+
+                fn try_from(response: TableRpcResponse) -> Result<Self> {
+                    match response {
+                        TableRpcResponse::$resp_var $(($rval))? => Ok(($($rval)?)),
+                        _ => Err(Error::corruption("unexpected table RPC response variant")),
+                    }
+                }
+            }
+        )? )*
     };
+    (@enc $w:ident, $v:ident) => { $v.wire_encode($w)?; };
+    (@enc $w:ident, $v:ident, $enc:expr) => { $enc?; };
+    (@dec $r:ident, $ty:ty) => { <$ty>::wire_decode($r)? };
+    (@dec $r:ident, $ty:ty, $dec:expr) => { $dec? };
+    (@payload $ty:ty) => { $ty };
+    (@payload) => { () };
 }
 
-table_requests! {
+fn read_validated_id(r: &mut Reader<'_>) -> Result<TableId> {
+    let id = TableId::wire_decode(r)?;
+    id.validate()?;
+    Ok(id)
+}
+
+fn write_validated_id<B: batch::WireSink>(w: &mut Writer<'_, B>, id: TableId) -> Result<()> {
+    id.validate()?;
+    id.wire_encode(w)
+}
+
+fn write_validated_schema<B: batch::WireSink>(
+    w: &mut Writer<'_, B>,
+    s: &TableSchema,
+) -> Result<()> {
+    s.validate()?;
+    s.wire_encode(w)
+}
+
+fn read_validated_schema(r: &mut Reader<'_>) -> Result<TableSchema> {
+    let s = TableSchema::wire_decode(r)?;
+    s.validate()?;
+    Ok(s)
+}
+
+fn read_fences(r: &mut Reader<'_>) -> Result<Vec<(TableId, u64)>> {
+    let len = r.u32()? as usize;
+    if len == 0 || len > MAX_SCHEMA_FENCES {
+        return Err(Error::corruption("schema fence count out of bounds"));
+    }
+    let mut fences = Vec::with_capacity(len);
+    for _ in 0..len {
+        fences.push((read_validated_id(r)?, r.u64()?));
+    }
+    Ok(fences)
+}
+
+fn write_fences<B: batch::WireSink>(
+    w: &mut Writer<'_, B>,
+    fences: &[(TableId, u64)],
+) -> Result<()> {
+    if fences.is_empty() || fences.len() > MAX_SCHEMA_FENCES {
+        return Err(Error::InvalidArgument(
+            format!(
+                "schema fence count {} out of bounds (1..={MAX_SCHEMA_FENCES})",
+                fences.len()
+            )
+            .into(),
+        ));
+    }
+    w.len_u32(fences.len(), "schema fences")?;
+    for &(table_id, incarnation) in fences {
+        write_validated_id(w, table_id)?;
+        w.u64(incarnation);
+    }
+    Ok(())
+}
+
+table_rpc_contract! {
     w, r;
-    32 => Decision(v: super::decision::DecisionRequest = r.read_decision_request())
-        => w.write_decision_request(v);
-    0 => PutItem(v: PutItemReq = r.read_put_item())
-        => w.write_put_item(v);
-    1 => GetItem(v: GetItemReq = r.read_get_item())
-        => w.write_get_item(v);
-    2 => UpdateItem(v: UpdateItemReq = r.read_update_item())
-        => w.write_update_item(v);
-    3 => DeleteItem(v: DeleteItemReq = r.read_delete_item())
-        => w.write_delete_item(v);
-    4 => Query(v: QueryReq = r.read_query())
-        => w.write_query(v);
-    5 => Scan(v: ScanReq = r.read_scan())
-        => w.write_scan(v);
-    33 => BatchGet(v: BatchGetReq = r.read_batch_get())
-        => w.write_batch_get(v);
-    7 => BatchWrite(v: BatchWriteReq = r.read_batch_write())
-        => w.write_batch_write(v);
-    8 => TransactWrite(v: TransactWriteReq = r.read_transact_write())
-        => w.write_transact_write(v);
-    34 => TransactWriteBefore(v: TransactWriteReq = r.read_transact_write(), before: u64 = r.u64()) => {
-        w.u64(*before);
-        w.write_transact_write(v)
-    };
-    9 => PrepareTransact(v: PrepareTransactReq = r.read_prepare_transact())
-        => w.write_prepare_transact(v);
-    10 => CommitTransact(v: CommitTransactReq = r.read_commit_transact())
-        => w.write_transact_decision(v.decision_id, v.table_id, v.tx_id, v.partition_id);
-    11 => AbortTransact(v: AbortTransactReq = r.read_abort_transact())
-        => w.write_transact_decision(v.decision_id, v.table_id, v.tx_id, v.partition_id);
-    12 => VectorQuery(v: VectorQueryReq = r.read_vector_query())
-        => w.write_vector_query(v);
-    13 => CompactVectors(v: CompactVectorsReq = r.read_compact_vectors())
-        => w.write_compact_vectors(v);
-    14 => GetTableSchema(id: TableId = r.read_table_id()) => w.write_table_id_req(*id);
-    15 => GetTableSchemaByName(name: TableName = TableName::parse(&r.str(255)?))
-        => w.str(name.as_str());
-    16 => GetDirectory(id: TableId = r.read_table_id()) => w.write_table_id_req(*id);
+    32 => Decision(v: DecisionRequest = DecisionRequest::decode_checked(r), v.encode_checked(w))
+        | targets: Vec::new()
+        => resp 26 => Decision(v: DecisionReply = DecisionReply::wire_decode(r), v.encode_checked(w));
+    0 => PutItem(v: PutItemReq)
+        | targets: vec![(v.table_id, true)]
+        => resp 0 => PutItem(v: PutItemResp);
+    1 => GetItem(v: GetItemReq)
+        | targets: vec![(v.table_id, false)]
+        => resp 1 => GetItem(v: GetItemResp);
+    2 => UpdateItem(v: UpdateItemReq)
+        | targets: vec![(v.table_id, true)]
+        => resp 2 => UpdateItem(v: UpdateItemResp);
+    3 => DeleteItem(v: DeleteItemReq)
+        | targets: vec![(v.table_id, true)]
+        => resp 3 => DeleteItem(v: DeleteItemResp);
+    4 => Query(v: QueryReq)
+        | targets: vec![(v.table_id, false)]
+        => resp 4 => Query(v: QueryResp);
+    5 => Scan(v: ScanReq)
+        | targets: vec![(v.table_id, false)]
+        => resp 5 => Scan(v: ScanResp);
+    33 => BatchGet(v: BatchGetReq)
+        | targets: v.tables.iter().map(|t| (t.table_id, false)).collect()
+        => resp 6 => BatchGet(v: BatchGetResp);
+    7 => BatchWrite(v: BatchWriteReq)
+        | targets: v.tables.iter().map(|t| (t.table_id, true)).collect()
+        => resp 7 => BatchWrite(v: BatchWriteResp);
+    8 => TransactWrite(v: TransactWriteReq)
+        | targets: v.items.iter().map(|a| (a.table_id(), !matches!(a.as_ref(), TransactWriteAction::ConditionCheck { .. }))).collect()
+        => resp 8 => TransactWrite(v: TransactWriteResp);
+    34 => TransactWriteBefore(v: TransactWriteReq, before: u64)
+        | targets: v.items.iter().map(|a| (a.table_id(), !matches!(a.as_ref(), TransactWriteAction::ConditionCheck { .. }))).collect();
+    9 => PrepareTransact(v: PrepareTransactReq)
+        | targets: vec![(v.action.table_id(), true)]
+        => resp 9 => PrepareTransact(v: PrepareTransactResp);
+    10 => CommitTransact(v: CommitTransactReq)
+        | targets: vec![(v.table_id, true)]
+        => resp 10 => Ack;
+    11 => AbortTransact(v: AbortTransactReq)
+        | targets: vec![(v.table_id, true)];
+    12 => VectorQuery(v: VectorQueryReq)
+        | targets: vec![(v.table_id, false)]
+        => resp 11 => VectorQuery(v: VectorQueryResp);
+    13 => CompactVectors(v: CompactVectorsReq)
+        | targets: vec![(v.table_id, true)]
+        => resp 12 => CompactVectors(v: CompactVectorsResp);
+    14 => GetTableSchema(id: TableId = read_validated_id(r), write_validated_id(w, *id))
+        | targets: vec![(*id, false)]
+        => resp 23 => TableSchema(v: Box<TableSchema> = read_validated_schema(r).map(Box::new), write_validated_schema(w, v));
+    15 => GetTableSchemaByName(name: TableName = TableName::parse(&r.str(255)?), w.str(name.as_str()))
+        | targets: Vec::new();
+    16 => GetDirectory(id: TableId = read_validated_id(r), write_validated_id(w, *id))
+        | targets: vec![(*id, false)]
+        => resp 14 => DirectorySnapshot(v: PartitionDirectorySnapshot = {
+            let d = PartitionDirectorySnapshot::wire_decode(r)?;
+            d.validate()?;
+            Ok::<_, Error>(d)
+        }, {
+            v.validate()?;
+            v.wire_encode(w)
+        });
     17 => RouteKey {
-        table_id: TableId = r.read_table_id(),
-        pk_bytes: Vec<u8> = r.bytes(MAX_BOUNDARY_BYTES),
-    } => w.write_route_key(*table_id, pk_bytes);
-    18 => PollCdc(v: PollCdcReq = r.read_poll_cdc())
-        => w.write_poll_cdc(v);
-    20 => GetMetrics(id: TableId = r.read_table_id()) => w.write_table_id_req(*id);
-    21 => HybridQuery(v: HybridQueryReq = r.read_hybrid_query_req())
-        => w.write_hybrid_query_req(v);
-    22 => MultiVectorQuery(v: MultiVectorQueryReq = r.read_multi_vector_query_req())
-        => w.write_multi_vector_query_req(v);
+            table_id: TableId = read_validated_id(r), write_validated_id(w, *table_id),
+            pk_bytes: Vec<u8> = r.bytes(MAX_BOUNDARY_BYTES), {
+                if pk_bytes.len() > MAX_BOUNDARY_BYTES {
+                    Err(Error::InvalidArgument("route key exceeds 2048 bytes".into()))
+                } else {
+                    w.bytes(pk_bytes)
+                }
+            },
+        }
+        | targets: vec![(*table_id, false)]
+        => resp 15 => PartitionRange(v: PartitionRange = {
+            let p = PartitionRange::wire_decode(r)?;
+            p.validate()?;
+            Ok::<_, Error>(p)
+        }, {
+            v.validate()?;
+            v.wire_encode(w)
+        });
+    18 => PollCdc(v: PollCdcReq)
+        | targets: vec![(v.table_id, false)]
+        => resp 25 => PollCdc(v: PollCdcResp);
+    20 => GetMetrics(id: TableId = read_validated_id(r), write_validated_id(w, *id))
+        | targets: vec![(*id, false)]
+        => resp 17 => Metrics(v: TableMetricsSnapshot);
+    21 => HybridQuery(v: HybridQueryReq)
+        | targets: vec![(v.table_id, false)]
+        => resp 18 => HybridQuery(v: HybridQueryResp);
+    22 => MultiVectorQuery(v: MultiVectorQueryReq)
+        | targets: vec![(v.table_id, false)]
+        => resp 19 => MultiVectorQuery(v: MultiVectorQueryResp);
     /// Id-less `CreateTable`; the table catalog owner assigns the id (#889).
-    30 => CreateTable(spec: Box<TableSpec> = r.read_table_spec().and_then(|spec| {
-        spec.validate()?;
-        Ok(Box::new(spec))
-    })) => {
-        spec.validate()?;
-        w.write_table_spec(spec)
-    };
+    30 => CreateTable(spec: Box<TableSpec> = {
+            let s = TableSpec::wire_decode(r)?;
+            s.validate()?;
+            Ok::<_, Error>(Box::new(s))
+        }, {
+            spec.validate()?;
+            spec.wire_encode(w)
+        })
+        | targets: Vec::new();
     31 => UpdateTableSchema {
-        table_id: TableId = r.read_table_id(),
-        expected_schema_version: u64 = r.u64(),
-        update: TableSchemaUpdate = r.read_table_schema_update(),
-    } => {
-        w.write_table_id_req(*table_id)?;
-        w.u64(*expected_schema_version);
-        w.write_table_schema_update(update)
-    };
-    24 => ListTables => Ok(());
-    25 => DeleteTable(id: TableId = r.read_table_id()) => w.write_table_id_req(*id);
-    35 => ApplyGsiBatch(v: ApplyGsiBatchReq = r.read_apply_gsi_batch())
-        => w.write_apply_gsi_batch(v);
+            table_id: TableId = read_validated_id(r), write_validated_id(w, *table_id),
+            expected_schema_version: u64 = r.u64(), { w.u64(*expected_schema_version); Ok::<_, Error>(()) },
+            update: TableSchemaUpdate = TableSchemaUpdate::wire_decode(r), update.wire_encode(w),
+        }
+        | targets: vec![(*table_id, true)];
+    24 => ListTables
+        | targets: Vec::new()
+        => resp 24 => TableList(v: Vec<TableSchema> = r.vec(4096, read_validated_schema), w.vec(v, write_validated_schema));
+    25 => DeleteTable(id: TableId = read_validated_id(r), write_validated_id(w, *id))
+        | targets: vec![(*id, true)];
+    35 => ApplyGsiBatch(v: ApplyGsiBatchReq)
+        | targets: vec![(v.table_id, true)];
     /// Data-plane RPC fenced against one or more authorized `(TableId, incarnation_fingerprint)` pairs.
     27 => Fenced {
-        fences: Vec<(TableId, u64)> = r.read_fences(),
-        inner: Box<TableRpcRequest> = r.read_fenced_inner(),
-    } => w.write_fenced(fences, inner);
-}
-
-/// Maximum number of `(TableId, incarnation_fingerprint)` entries in a single fenced table RPC.
-pub const MAX_SCHEMA_FENCES: usize = 128;
-
-impl TableRpcRequest {
-    /// Returns the underlying unfenced request when wrapped in [`TableRpcRequest::Fenced`].
-    #[inline]
-    pub fn unwrap_fenced(&self) -> &Self {
-        match self {
-            Self::Fenced { inner, .. } => inner.as_ref(),
-            other => other,
+            fences: Vec<(TableId, u64)> = read_fences(r), write_fences(w, fences),
+            inner: Box<TableRpcRequest> = {
+                let inner = TableRpcRequest::wire_decode(r)?;
+                if matches!(inner, TableRpcRequest::Fenced { .. }) {
+                    Err(Error::corruption("nested schema incarnation fences are not allowed"))
+                } else {
+                    Ok(Box::new(inner))
+                }
+            }, {
+                if matches!(inner.as_ref(), TableRpcRequest::Fenced { .. }) {
+                    Err(Error::InvalidArgument("nested schema incarnation fences are not allowed".into()))
+                } else {
+                    inner.wire_encode(w)
+                }
+            },
         }
-    }
+        | targets: inner.targets();
 }
+
+// -- Framed encode/decode entrypoints ----------------------------------------
 
 pub fn encode_attribute_value(val: &AttributeValue) -> Result<Vec<u8>> {
     val.validate()?;
@@ -217,7 +389,6 @@ pub fn encode_item_into(item: &Item, out: &mut Vec<u8>) -> Result<()> {
 
 /// Encodes an `Item` directly into `out` in `GJTB01` `AttributeValue::M` format enforcing `max_bytes`.
 pub fn encode_item_into_with_limit(item: &Item, max_bytes: usize, out: &mut Vec<u8>) -> Result<()> {
-    // The outer map is wire framing. Only nested maps consume item bytes and depth.
     encode_framed_into_with_limits(
         FrameKind::AttributeValue,
         out,
@@ -296,7 +467,7 @@ pub fn encode_transact_action_into_with_limit(
         out,
         frame_cap_for_item_limit(limit),
         limit,
-        |w| w.write_tx_action(action),
+        |w| action.wire_encode(w),
     )
 }
 
@@ -315,7 +486,7 @@ pub fn decode_transact_action_with_limit(
         FrameKind::TransactAction,
         frame_cap_for_item_limit(limit),
         limit,
-        |r| r.read_tx_action(),
+        TransactWriteAction::wire_decode,
     )
 }
 
@@ -363,7 +534,6 @@ fn hash_with_scratch(
         Endian::Big,
     )?;
     sink.write_all(writer.as_bytes())?;
-    // Reuse the bounded header allocation for each independently framed action.
     let action_buf = writer.as_mut_vec();
     for action in &req.items {
         action_buf.clear();
@@ -377,25 +547,21 @@ fn hash_with_scratch(
 
 pub fn encode_table_schema(schema: &TableSchema) -> Result<Vec<u8>> {
     schema.validate()?;
-    encode_framed(FrameKind::TableSchema, |w| w.write_schema(schema))
+    encode_framed(FrameKind::TableSchema, |w| schema.wire_encode(w))
 }
 
 pub fn decode_table_schema(bytes: &[u8]) -> Result<TableSchema> {
-    decode_framed(bytes, FrameKind::TableSchema, |r| {
-        let schema = r.read_schema()?;
-        schema.validate()?;
-        Ok(schema)
-    })
+    decode_framed(bytes, FrameKind::TableSchema, read_validated_schema)
 }
 
 pub fn encode_partition_range(range: &PartitionRange) -> Result<Vec<u8>> {
     range.validate()?;
-    encode_framed(FrameKind::PartitionRange, |w| w.write_partition(range))
+    encode_framed(FrameKind::PartitionRange, |w| range.wire_encode(w))
 }
 
 pub fn decode_partition_range(bytes: &[u8]) -> Result<PartitionRange> {
     decode_framed(bytes, FrameKind::PartitionRange, |r| {
-        let range = r.read_partition()?;
+        let range = PartitionRange::wire_decode(r)?;
         range.validate()?;
         Ok(range)
     })
@@ -403,27 +569,107 @@ pub fn decode_partition_range(bytes: &[u8]) -> Result<PartitionRange> {
 
 pub fn encode_partition_directory(dir: &PartitionDirectorySnapshot) -> Result<Vec<u8>> {
     dir.validate()?;
-    encode_framed(FrameKind::PartitionDirectory, |w| w.write_directory(dir))
+    encode_framed(FrameKind::PartitionDirectory, |w| dir.wire_encode(w))
 }
 
 pub fn decode_partition_directory(bytes: &[u8]) -> Result<PartitionDirectorySnapshot> {
     decode_framed(bytes, FrameKind::PartitionDirectory, |r| {
-        let dir = r.read_directory()?;
+        let dir = PartitionDirectorySnapshot::wire_decode(r)?;
         dir.validate()?;
         Ok(dir)
     })
 }
 
 pub fn encode_rpc_request(req: &TableRpcRequest) -> Result<Vec<u8>> {
-    encode_framed(FrameKind::RpcRequest, |w| w.write_rpc_req(req))
+    encode_framed(FrameKind::RpcRequest, |w| req.wire_encode(w))
 }
 
 pub fn decode_rpc_request(bytes: &[u8]) -> Result<TableRpcRequest> {
-    decode_framed(bytes, FrameKind::RpcRequest, |r| r.read_rpc_req())
+    decode_framed(bytes, FrameKind::RpcRequest, TableRpcRequest::wire_decode)
 }
 
 pub fn encode_rpc_response(resp: &TableRpcResponse) -> Result<Vec<u8>> {
-    encode_framed(FrameKind::RpcResponse, |w| w.write_rpc_resp(resp))
+    encode_framed(FrameKind::RpcResponse, |w| resp.wire_encode(w))
+}
+
+pub fn decode_rpc_response(bytes: &[u8]) -> Result<TableRpcResponse> {
+    decode_framed(bytes, FrameKind::RpcResponse, TableRpcResponse::wire_decode)
+}
+
+/// Encodes a `TableRpcRequest` for `PlatformManaged` tables using the `16 MiB` item bound.
+pub fn encode_platform_rpc_request(req: &TableRpcRequest) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(256);
+    encode_framed_into_with_limits(
+        FrameKind::RpcRequest,
+        &mut buf,
+        MAX_PLATFORM_WIRE_FRAME_BYTES,
+        MAX_PLATFORM_ITEM_BYTES,
+        |w| req.wire_encode(w),
+    )?;
+    Ok(buf)
+}
+
+/// Decodes a `TableRpcRequest` for `PlatformManaged` tables using the `16 MiB` item bound.
+pub fn decode_platform_rpc_request(bytes: &[u8]) -> Result<TableRpcRequest> {
+    decode_framed_with_limits(
+        bytes,
+        FrameKind::RpcRequest,
+        MAX_PLATFORM_WIRE_FRAME_BYTES,
+        MAX_PLATFORM_ITEM_BYTES,
+        TableRpcRequest::wire_decode,
+    )
+}
+
+/// Encodes a `TableRpcResponse` for `PlatformManaged` tables using the `16 MiB` item bound.
+pub fn encode_platform_rpc_response(resp: &TableRpcResponse) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(256);
+    encode_framed_into_with_limits(
+        FrameKind::RpcResponse,
+        &mut buf,
+        MAX_PLATFORM_WIRE_FRAME_BYTES,
+        MAX_PLATFORM_ITEM_BYTES,
+        |w| resp.wire_encode(w),
+    )?;
+    Ok(buf)
+}
+
+/// Decodes a `TableRpcResponse` for `PlatformManaged` tables using the `16 MiB` item bound.
+pub fn decode_platform_rpc_response(bytes: &[u8]) -> Result<TableRpcResponse> {
+    decode_framed_with_limits(
+        bytes,
+        FrameKind::RpcResponse,
+        MAX_PLATFORM_WIRE_FRAME_BYTES,
+        MAX_PLATFORM_ITEM_BYTES,
+        TableRpcResponse::wire_decode,
+    )
+}
+
+/// Encodes an `EnsurePlatformTablesRequest` into a `GJTB01` wire frame.
+pub fn encode_ensure_platform_tables_request(req: &EnsurePlatformTablesRequest) -> Result<Vec<u8>> {
+    encode_framed(FrameKind::EnsurePlatformReq, |w| req.wire_encode(w))
+}
+
+/// Decodes a `GJTB01`-framed `EnsurePlatformTablesRequest`.
+pub fn decode_ensure_platform_tables_request(bytes: &[u8]) -> Result<EnsurePlatformTablesRequest> {
+    decode_framed(
+        bytes,
+        FrameKind::EnsurePlatformReq,
+        EnsurePlatformTablesRequest::wire_decode,
+    )
+}
+
+/// Encodes an `EnsurePlatformTablesReply` into a `GJTB01` wire frame.
+pub fn encode_ensure_platform_tables_reply(reply: &EnsurePlatformTablesReply) -> Result<Vec<u8>> {
+    encode_framed(FrameKind::EnsurePlatformReply, |w| reply.wire_encode(w))
+}
+
+/// Decodes a `GJTB01`-framed `EnsurePlatformTablesReply`.
+pub fn decode_ensure_platform_tables_reply(bytes: &[u8]) -> Result<EnsurePlatformTablesReply> {
+    decode_framed(
+        bytes,
+        FrameKind::EnsurePlatformReply,
+        EnsurePlatformTablesReply::wire_decode,
+    )
 }
 
 /// Maximum encoded frame size for the selected logical item limit.
@@ -455,7 +701,6 @@ mod digest_tests {
         };
         let mut scratch = BinaryWriter::new();
         hash_with_scratch(&req, MAX_ITEM_BYTES, &mut scratch)?;
-        // Vec retains its peak capacity across clear() and subsequent smaller frames.
         let peak = scratch.as_mut_vec().capacity();
         assert!(scratch.len() >= 399 * 1024);
         let small = Arc::new(TransactWriteAction::Delete {
