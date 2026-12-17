@@ -288,6 +288,11 @@ impl ConsoleCluster {
             .unwrap(),
         );
         configure_agent(&mut cfg);
+        let zone = cfg.storage.zone.clone();
+        let media_class = Some(cfg.storage.media_class_str().to_owned());
+        let tier_role = cfg.storage.tier_role_str().map(str::to_owned);
+        let labels = cfg.storage.labels.clone();
+        let primary_affinity = cfg.storage.primary_affinity;
         let agent = AgentNode::start(cfg)?;
         for shard in agent.microstore_router().shards().iter() {
             shard.runtime().read_fence()?;
@@ -304,11 +309,11 @@ impl ConsoleCluster {
             node_state: status.node_state,
             last_heartbeat_ms: model::time::now_ms(),
             last_status: Some(status),
-            zone: None,
-            media_class: None,
-            tier_role: None,
-            labels: Default::default(),
-            primary_affinity: None,
+            zone,
+            media_class,
+            tier_role,
+            labels,
+            primary_affinity,
         };
         controller
             .consensus()
@@ -1776,12 +1781,10 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","
         .status,
         400
     );
-    assert_eq!(
-        a.post(&format!("{root}/promote"), &json!({"PromoteBranch": scope}))
-            .await?
-            .status,
-        200
-    );
+    let promote = a
+        .post(&format!("{root}/promote"), &json!({"PromoteBranch": scope}))
+        .await?;
+    assert_eq!(promote.status, 200, "{:?}", promote.text());
     run_cases(
         &a,
         r#"POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"branch-v3"}}]}"#,
