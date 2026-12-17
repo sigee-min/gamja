@@ -1,11 +1,10 @@
-#![forbid(unsafe_code)]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 //! Real `ControllerNode` + `EventSubscriberHandle` E2E tests for issue #2665:
 //! registered `PeerRole::Autopilot` peers may repeatedly read only the latest
 //! numeric outbox sequence (`newest=true, since_seq=0, limit=1`), while ongoing
 //! event subscription (`After` polling) and all other controller operations
 //! remain unauthorized.
+
+use crate::cluster::free_port;
 
 use autopilot::{
     AutopilotConfig, LeaseAcquireOutcome, PlatformTableAutopilotStore, Tier2ApprovalMode, now_ms,
@@ -26,7 +25,7 @@ use model::{Error, Result};
 use pki::{JoinToken, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, now_secs};
 use serde_json::json;
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     sync::{
         Arc,
@@ -71,14 +70,6 @@ impl FaultableMemTable {
             });
         PlatformTableClient::new(Arc::new(hooked), self.inner.clone())
     }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn start_real_controller(

@@ -11,19 +11,16 @@ SANDBOX = {
     "gamja-gw-function": "test:e2e_function",
     "gateway-e2e": "test:function_gateways",
 }
-# Console library tests and gateway-e2e stack_triggers run a sandbox worker inside
-# ordinary suites; they need Bubblewrap whenever selected, without the opt-in
-# filtering above for dedicated suites.
+# Console library tests run a sandbox worker inside an ordinary suite; they need
+# Bubblewrap whenever selected, without the opt-in filtering above for dedicated suites.
 SANDBOX_TARGETS = {
     **{pkg: frozenset({key}) for pkg, key in SANDBOX.items()},
     CONSOLE_PACKAGE: frozenset({"lib"}),
-    "gateway-e2e": frozenset({SANDBOX["gateway-e2e"], "test:stack_triggers"}),
 }
 # CLI process harness needs all sibling executables. Metrics and crash suites
 # have their own inventory on main. Mixed binaries use the nextest fast profile.
 MAIN_ONLY = {
     "gamja": {"test:integration"},
-    "sqs": {"test:durable_failure_consistency"},
 }
 # Nonstandard module trees whose names differ from the Cargo target.
 FIXTURES = {

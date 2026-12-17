@@ -1,7 +1,7 @@
 //! Shared signed-stack gateway fixture primitives reused across `data_gateways` and `stack_triggers`.
 #![allow(dead_code)]
 
-use crate::cluster::LeafIssuer;
+use super::cluster::LeafIssuer;
 use auth::authz::{ActorAuthority, UpsertRoleInput};
 use contracts::{
     controller::PeerRole,

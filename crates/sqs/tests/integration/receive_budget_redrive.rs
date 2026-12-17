@@ -1,10 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! End-to-end regression tests verifying that `SqsEngine` enforces the canonical SSOT
 //! `ReceiveResponseBudget` before persisting `receive_count`, so stored attribute-heavy
 //! and extended-payload batches always decode cleanly through the real `SqsRpcClient`
 //! bounded RPC decoder (`decode_rpc_response`) without advancing deferred messages
 //! toward redrive/DLQ on `maxReceiveCount=1` queues.
 
+use crate::support::{create_store, make_queue};
 use contracts::{
     slab::SlabPort,
     sqs::{
@@ -12,12 +12,12 @@ use contracts::{
         MAX_SQS_WIRE_FRAME_BYTES, ReceiveMessageReq, ReceiveMessageResp, SendMessageReq,
         SqsMessageAttributeValue, SqsPort, estimate_receive_response_decoded_bytes,
     },
+    test_support::ContentSlab,
 };
-use model::time::Clock;
+use model::time::{Clock, ManualClock};
 use parking_lot::Mutex;
 use sqs::{
     SqsConfig, SqsEngine, SqsRpcExtension,
-    catalog::QueueRecord,
     cell::{QueueRuntime, store::CellDurableStore, wheel::TimingWheel},
 };
 use std::{
@@ -28,11 +28,6 @@ use table::engine::TableEngine;
 use transport::{
     ClientConfig, MultiplexServices, ServerConfig, ServerHandle, SqsRpcClient, start_multiplex,
 };
-use volume::{Limits, Store, device::Group};
-
-use contracts::test_support::ContentSlab;
-
-use model::time::ManualClock;
 
 fn start_real_sqs_rpc_harness() -> (
     tempfile::TempDir,
@@ -42,8 +37,7 @@ fn start_real_sqs_rpc_harness() -> (
     SqsRpcClient,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let group = Group::create_image(dir.path().join("sqs.img"), 64 << 20).unwrap();
-    let store = Arc::new(Store::new(group, Limits::default()).unwrap());
+    let store = create_store(dir.path(), "sqs.img", 64);
     let slab: Arc<dyn SlabPort> = Arc::new(ContentSlab::default());
     let tables = Arc::new(TableEngine::new(store.clone(), slab.clone()));
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
@@ -377,44 +371,20 @@ async fn redrive_max_receive_count_one_wire_cap_preserves_deferred_messages() {
 #[test]
 fn fifo_full_working_set_spill_and_budget_deferral_respects_resident_cap() {
     let dir = tempfile::tempdir().unwrap();
-    let group = Group::create_image(dir.path().join("sqs-cap.img"), 64 << 20).unwrap();
-    let store = Arc::new(Store::new(group, Limits::default()).unwrap());
+    let store = create_store(dir.path(), "sqs-cap.img", 64);
     let slab: Arc<dyn SlabPort> = Arc::new(ContentSlab::default());
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(1_700_000_000_000));
     let now_ms = clock.now_ms();
     let wheel = Arc::new(Mutex::new(TimingWheel::new(now_ms)));
     let wake = Arc::new(tokio::sync::Notify::new());
 
-    let queue = QueueRecord {
-        storage_key: "root/cap-budget.fifo".into(),
-        pk: "root/cap-budget.fifo".into(),
-        namespace: "root".into(),
-        queue_name: "cap-budget.fifo".into(),
-        queue_arn: "arn:aws:sqs:us-east-1:000000000000:cap-budget.fifo".into(),
-        queue_url: "https://sqs.us-east-1.gamja.local/root/cap-budget.fifo".into(),
-        fifo: true,
-        content_based_dedup: true,
-        dedup_scope: "queue".into(),
-        fifo_throughput_limit: "perQueue".into(),
-        delay_seconds: 0,
-        max_message_size: EXTENDED_MAX_MESSAGE_SIZE,
-        message_retention_period: 300,
-        receive_wait_time_seconds: 0,
-        visibility_timeout: 30,
-        policy: None,
-        redrive_policy: Some(contracts::sqs::RedrivePolicy {
-            dead_letter_target_arn: "arn:aws:sqs:us-east-1:000000000000:cap-budget-dlq.fifo".into(),
-            max_receive_count: 1,
-        }),
-        redrive_allow_policy: None,
-        tags: BTreeMap::new(),
-        created_ts: now_ms / 1000,
-        last_modified_ts: now_ms / 1000,
-        last_purge_ms: 0,
-        deleting: false,
-        generation: 1,
-        revision: 1,
-    };
+    let mut queue = make_queue("cap-budget.fifo", true, 300, now_ms);
+    queue.content_based_dedup = true;
+    queue.max_message_size = EXTENDED_MAX_MESSAGE_SIZE;
+    queue.redrive_policy = Some(contracts::sqs::RedrivePolicy {
+        dead_letter_target_arn: "arn:aws:sqs:us-east-1:000000000000:cap-budget-dlq.fifo".into(),
+        max_receive_count: 1,
+    });
 
     const CAP: usize = 2;
     const TOTAL: usize = 5;

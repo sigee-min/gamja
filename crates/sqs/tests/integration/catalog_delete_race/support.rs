@@ -1,16 +1,16 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
+use crate::support::{apply_tkv1, count_sqs_kv_keys, create_store, fast_config, open_store};
 use contracts::{
     sqs::{CreateQueueReq, SqsPort},
-    storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
+    storage::{KvCommitStatus, KvDurabilityPort},
     table::{
         DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PlatformTableEnsurePort, QueryReq,
         QueryResp, TablePort,
     },
+    test_support::ContentSlab,
 };
 use model::{Error, Result};
 use parking_lot::Mutex;
-use sqs::{SqsConfig, SqsEngine, SqsStoreRouter};
+use sqs::{SqsEngine, SqsStoreRouter};
 use std::{
     collections::{BTreeMap, HashSet},
     future::Future,
@@ -18,12 +18,9 @@ use std::{
         Arc, Barrier,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 use table::engine::TableEngine;
-use volume::{KvGuard, KvOp, Limits, Store, device::Group};
-
-use contracts::test_support::ContentSlab;
+use volume::{Limits, Store};
 
 struct DirectDurability {
     pause: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
@@ -39,25 +36,11 @@ impl DirectDurability {
             release.wait();
         }
         let follower = self.follower.lock();
-        let applied = Self::apply_tkv1(&self.store, encoded)?;
+        let applied = apply_tkv1(&self.store, encoded)?;
         if let Some(replica) = follower.as_ref() {
-            assert_eq!(Self::apply_tkv1(replica, encoded)?, applied);
+            assert_eq!(apply_tkv1(replica, encoded)?, applied);
         }
         Ok(applied)
-    }
-
-    fn apply_tkv1(store: &Store, encoded_ops: &[u8]) -> Result<bool> {
-        let decoded = decode_tkv1_ops(encoded_ops, &Tkv1Limits::default(), |_| true)?;
-        let (mut guards, mut ops) = (Vec::new(), Vec::new());
-        for op in &decoded {
-            match op {
-                KvBatchOp::Put(k, v) => ops.push(KvOp::Put(k, v)),
-                KvBatchOp::Delete(k) => ops.push(KvOp::Delete(k)),
-                KvBatchOp::AssertAbsent(k) => guards.push(KvGuard::Absent(k)),
-                KvBatchOp::AssertEq(k, v) => guards.push(KvGuard::Equal(k, v)),
-            }
-        }
-        store.commit_kv_ops_checked(&guards, &ops, Duration::from_secs(5))
     }
 }
 
@@ -243,16 +226,7 @@ impl Harness {
     pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let stores: Vec<_> = (0..4)
-            .map(|i| {
-                Arc::new(
-                    Store::new(
-                        Group::create_image(dir.path().join(format!("vol-{i}.img")), 64 << 20)
-                            .unwrap(),
-                        Limits::default(),
-                    )
-                    .unwrap(),
-                )
-            })
+            .map(|i| create_store(dir.path(), &format!("vol-{i}.img"), 64))
             .collect();
         let store = stores[0].clone();
         let slab = Arc::new(ContentSlab::default());
@@ -270,9 +244,8 @@ impl Harness {
 
     pub(crate) fn mirror_cells(&self) {
         for (i, shard) in self.router.shards.iter().enumerate() {
-            let path = self._dir.path().join(format!("peer-{i}.img"));
-            let group = Group::create_image(path, 64 << 20).unwrap();
-            *shard.follower.lock() = Some(Arc::new(Store::new(group, Limits::default()).unwrap()));
+            *shard.follower.lock() =
+                Some(create_store(self._dir.path(), &format!("peer-{i}.img"), 64));
         }
     }
 
@@ -285,8 +258,11 @@ impl Harness {
             .enumerate()
             .map(|(i, shard)| {
                 drop(shard.follower.lock().take().unwrap());
-                let path = self._dir.path().join(format!("peer-{i}.img"));
-                Arc::new(Store::new(Group::open(&[path]).unwrap(), Limits::default()).unwrap())
+                open_store(
+                    &self._dir.path().join(format!("peer-{i}.img")),
+                    64 << 20,
+                    Limits::default(),
+                )
             })
             .collect();
         self.router = InstrumentedSqsRouter::new(stores);
@@ -304,10 +280,7 @@ impl Harness {
             self.slab.clone(),
             table_port,
             ensure,
-            SqsConfig {
-                purge_cooldown_secs: 0,
-                ..SqsConfig::default()
-            },
+            fast_config(),
         )
     }
 
@@ -315,13 +288,7 @@ impl Harness {
         self.router
             .shards
             .iter()
-            .map(|shard| {
-                let snap = shard.store.snapshot().unwrap();
-                snap.scan_prefix(contracts::storage::SQS_CELL_PREFIX, None, 128)
-                    .unwrap()
-                    .entries
-                    .len()
-            })
+            .map(|shard| count_sqs_kv_keys(&shard.store))
             .sum()
     }
 }

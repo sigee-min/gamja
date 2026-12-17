@@ -73,11 +73,21 @@ REPORT_ARTIFACT = "test-report"
 #   `-E "default() & (<packages>)"` under profile.durability (`all() - profile.fast`), each over
 #   a disjoint package set (or the disjoint `count:k/N` shards of one package) whose union is
 #   the workspace. Hence the union of all test jobs equals the unsharded run.
-METRICS_BINARY = "ci_metrics"
-# Archive ownership is binary-granular. Keep the slow LLM latency assertions
-# with their integration fixture, outside the concurrent smoke/fast run.
-METRICS_TARGETS = ((METRICS_PACKAGE, METRICS_BINARY), ("gamja-autopilot", "integration"))
-METRICS_TEST_FILTER = " | ".join(f"(package({pkg}) & binary({name}))" for pkg, name in METRICS_TARGETS)
+# Archive ownership is binary-granular: module-filtered binaries (`bench::integration`)
+# ship in both their package shard and the metrics shard, while whole-binary targets
+# (`gamja-autopilot::integration`) belong solely to the metrics shard.
+METRICS_BINARY = "integration"
+METRICS_MODULE = "ci_metrics"
+METRICS_TARGETS: tuple[tuple[str, str, str | None], ...] = (
+    (METRICS_PACKAGE, METRICS_BINARY, METRICS_MODULE),
+    ("gamja-autopilot", "integration", None),
+)
+METRICS_TEST_FILTER = " | ".join(
+    f"(package({pkg}) & binary({name}) & test(/^{module}::/))"
+    if module is not None
+    else f"(package({pkg}) & binary({name}))"
+    for pkg, name, module in METRICS_TARGETS
+)
 
 # The deployment manifest owns MSA binaries; the bench target is metrics-only.
 HOTPATH_BINARY = "gamja-ci-metrics"

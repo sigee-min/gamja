@@ -95,7 +95,7 @@ filter = "binary_id(=gamja-agent) & test(=catalog::stack_branch::tests::failover
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
-filter = 'binary_id(bench::ci_metrics) | binary_id(gamja-autopilot::integration)'
+filter = '(binary_id(=bench::integration) & test(/^ci_metrics::/)) | binary_id(=gamja-autopilot::integration)'
 test-group = 'ci-metrics-serial'
 
 [profile.fast]
@@ -187,6 +187,7 @@ all() - (
     | test(/^runtime::quota::durability_tests::/)
   ))
   | (package(registry) & kind(lib) & test(/^storage::repos::tests::retirement::/))
+  | (package(sqs) & binary(integration) & test(/^durable_failure_consistency::/))
 )
 """
 # END GENERATED: fast.default-filter
@@ -283,6 +284,7 @@ default-filter = """
   | test(/^runtime::quota::durability_tests::/)
 ))
 | (package(registry) & kind(lib) & test(/^storage::repos::tests::retirement::/))
+| (package(sqs) & binary(integration) & test(/^durable_failure_consistency::/))
 """
 # END GENERATED: durability.default-filter
 

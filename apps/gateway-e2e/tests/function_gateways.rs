@@ -8,10 +8,13 @@ mod async_invoke;
 mod base_support;
 #[path = "function_gateways/cluster.rs"]
 mod cluster;
+mod common;
 #[path = "function_gateways/s3_code.rs"]
 mod s3_code;
 #[path = "../../gw-function/tests/e2e_function/schedule.rs"]
 mod schedule;
+#[path = "function_gateways/stack_triggers.rs"]
+mod stack_triggers;
 #[path = "function_gateways/support.rs"]
 mod support;
 

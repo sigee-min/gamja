@@ -17,7 +17,7 @@ import sys
 import time
 from artifacts import (
     archive_partition_errors,
-    binary_archive_key,
+    binary_archive_keys,
     content_key_sizes,
     path_bytes,
     shard_archive_spec,
@@ -85,7 +85,7 @@ def partition_archive(source, workspace, archives, specs, plan, staged, spawned)
             i = job - 1
             keys = {unit.split(":")[0] for unit in plan["assignments"][i]}
             binaries = {bid: rust[bid] for bid, name in built.items()
-                        if binary_archive_key(bid, name, metrics_hotpath=hotpath) in keys}
+                        if any(k in keys for k in binary_archive_keys(bid, name, metrics_hotpath=hotpath))}
             selected[i] = set(binaries)
             packages = {b["package-id"] for b in binaries.values()}
             meta = {**data["rust-build-meta"], "non-test-binaries": {

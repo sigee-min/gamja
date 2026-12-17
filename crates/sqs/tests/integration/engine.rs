@@ -1,8 +1,11 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Storage-side integration tests for `crates/sqs`: Standard & FIFO lanes, 5m dedup,
 //! `<4KiB` inline vs `>=4KiB` SlabPort spill + Store reopen recovery, Long Polling Notify wakeup,
 //! DelaySeconds/VisibilityTimeout timing wheel, MD5 checksums, DLQ redrive & move tasks.
 
+use crate::support::{
+    StaticRouter, apply_tkv1, create_store, fast_config, make_queue as base_make_queue,
+    open_engine_with_router, open_engine_with_table, open_store,
+};
 use contracts::{
     sqs::{
         AddPermissionReq, CancelMessageMoveTaskReq, ChangeMessageVisibilityReq, CreateQueueReq,
@@ -13,8 +16,9 @@ use contracts::{
         StartMessageMoveTaskReq, TagQueueReq, UntagQueueReq,
     },
     table::{AttributeValue, PlatformTableEnsurePort, TablePort},
+    test_support::ContentSlab,
 };
-use model::{Error, Result};
+use model::{Error, Result, time::ManualClock};
 use parking_lot::Mutex;
 use sqs::{SqsConfig, SqsEngine, extended::PayloadS3Pointer};
 use std::{
@@ -23,35 +27,23 @@ use std::{
     time::{Duration, Instant},
 };
 use table::engine::TableEngine;
-use volume::{Limits, Store, device::Group};
-
-use contracts::test_support::ContentSlab;
+use volume::{Limits, Store};
 
 fn open_harness(
     dir: &tempfile::TempDir,
     slab: Arc<ContentSlab>,
     purge_cooldown_secs: u64,
 ) -> (Arc<Store>, Arc<SqsEngine>) {
-    let img = dir.path().join("sqs-test.img");
-    let store = if img.exists() {
-        Arc::new(Store::new(Group::open(&[img]).unwrap(), Limits::default()).unwrap())
-    } else {
-        Arc::new(
-            Store::new(
-                Group::create_image(img, 64 << 20).unwrap(),
-                Limits::default(),
-            )
-            .unwrap(),
-        )
-    };
+    let store = open_store(
+        &dir.path().join("sqs-test.img"),
+        64 << 20,
+        Limits::default(),
+    );
     let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
-    let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
-    let table_port: Arc<dyn TablePort> = table;
-    let engine = SqsEngine::open(
+    let engine = open_engine_with_table(
         Arc::clone(&store),
         slab,
-        table_port,
-        ensure,
+        table,
         SqsConfig {
             purge_cooldown_secs,
             ..SqsConfig::default()
@@ -885,28 +877,15 @@ fn open_shared_engines(
     slab: Arc<ContentSlab>,
     count: usize,
 ) -> (Arc<Store>, Arc<TableEngine>, Vec<Arc<SqsEngine>>) {
-    let img = dir.path().join("sqs-shared.img");
-    let store = Arc::new(
-        Store::new(
-            Group::create_image(img, 64 << 20).unwrap(),
-            Limits::default(),
-        )
-        .unwrap(),
-    );
+    let store = create_store(dir.path(), "sqs-shared.img", 64);
     let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
-    let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
-    let table_port: Arc<dyn TablePort> = table.clone();
     let engines = (0..count)
         .map(|_| {
-            SqsEngine::open(
+            open_engine_with_table(
                 Arc::clone(&store),
                 slab.clone(),
-                Arc::clone(&table_port),
-                Arc::clone(&ensure),
-                SqsConfig {
-                    purge_cooldown_secs: 0,
-                    ..SqsConfig::default()
-                },
+                Arc::clone(&table),
+                fast_config(),
             )
         })
         .collect();
@@ -1449,35 +1428,15 @@ async fn fifo_concurrent_distinct_dedup_same_group_across_separate_engines_prese
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fifo_concurrent_dedup_via_replicated_durability_port_enforces_commit_order() {
-    use contracts::storage::{
-        KvBatchOp, KvCommitStatus, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops,
-    };
+    use contracts::storage::{KvCommitStatus, KvDurabilityPort};
     use sqs::SqsStoreRouter;
     use std::sync::atomic::AtomicBool;
-    use volume::{KvGuard, KvOp};
 
     struct ReplicatedTestDurability {
         primary: Arc<Store>,
         follower: Arc<Store>,
         writable: Arc<AtomicBool>,
         commit_order_lock: Mutex<()>,
-    }
-
-    impl ReplicatedTestDurability {
-        fn apply_tkv1(store: &Store, encoded_ops: &[u8]) -> Result<bool> {
-            let decoded = decode_tkv1_ops(encoded_ops, &Tkv1Limits::default(), |_| true)?;
-            let mut guards = Vec::new();
-            let mut ops = Vec::new();
-            for op in &decoded {
-                match op {
-                    KvBatchOp::Put(k, v) => ops.push(KvOp::Put(k, v)),
-                    KvBatchOp::Delete(k) => ops.push(KvOp::Delete(k)),
-                    KvBatchOp::AssertAbsent(k) => guards.push(KvGuard::Absent(k)),
-                    KvBatchOp::AssertEq(k, v) => guards.push(KvGuard::Equal(k, v)),
-                }
-            }
-            store.commit_kv_ops_checked(&guards, &ops, Duration::from_secs(5))
-        }
     }
 
     impl KvDurabilityPort for ReplicatedTestDurability {
@@ -1493,8 +1452,8 @@ async fn fifo_concurrent_dedup_via_replicated_durability_port_enforces_commit_or
         fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
             let _g = self.commit_order_lock.lock();
             self.before_write(0)?;
-            let _ = Self::apply_tkv1(&self.primary, encoded_ops)?;
-            let _ = Self::apply_tkv1(&self.follower, encoded_ops)?;
+            let _ = apply_tkv1(&self.primary, encoded_ops)?;
+            let _ = apply_tkv1(&self.follower, encoded_ops)?;
             Ok(true)
         }
 
@@ -1505,8 +1464,8 @@ async fn fifo_concurrent_dedup_via_replicated_durability_port_enforces_commit_or
         ) -> Result<KvCommitStatus> {
             let _g = self.commit_order_lock.lock();
             self.before_write(0)?;
-            let p_applied = Self::apply_tkv1(&self.primary, encoded_ops)?;
-            let f_applied = Self::apply_tkv1(&self.follower, encoded_ops)?;
+            let p_applied = apply_tkv1(&self.primary, encoded_ops)?;
+            let f_applied = apply_tkv1(&self.follower, encoded_ops)?;
             assert_eq!(
                 p_applied, f_applied,
                 "primary and follower must evaluate conditional TKV1 identically in commit order"
@@ -1519,36 +1478,10 @@ async fn fifo_concurrent_dedup_via_replicated_durability_port_enforces_commit_or
         }
     }
 
-    struct ReplicatedTestRouter {
-        store: Arc<Store>,
-        durability: Arc<dyn KvDurabilityPort>,
-    }
-
-    impl SqsStoreRouter for ReplicatedTestRouter {
-        fn open_queue_handles(
-            &self,
-            _shard_key: &[u8],
-        ) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
-            Ok((Arc::clone(&self.store), Arc::clone(&self.durability)))
-        }
-    }
-
     let dir = tempfile::tempdir().unwrap();
     let slab = Arc::new(ContentSlab::default());
-    let primary = Arc::new(
-        Store::new(
-            Group::create_image(dir.path().join("rep-primary.img"), 64 << 20).unwrap(),
-            Limits::default(),
-        )
-        .unwrap(),
-    );
-    let follower = Arc::new(
-        Store::new(
-            Group::create_image(dir.path().join("rep-follower.img"), 64 << 20).unwrap(),
-            Limits::default(),
-        )
-        .unwrap(),
-    );
+    let primary = create_store(dir.path(), "rep-primary.img", 64);
+    let follower = create_store(dir.path(), "rep-follower.img", 64);
     let writable = Arc::new(AtomicBool::new(true));
     let durability: Arc<dyn KvDurabilityPort> = Arc::new(ReplicatedTestDurability {
         primary: Arc::clone(&primary),
@@ -1557,25 +1490,14 @@ async fn fifo_concurrent_dedup_via_replicated_durability_port_enforces_commit_or
         commit_order_lock: Mutex::new(()),
     });
     let table = Arc::new(TableEngine::new(Arc::clone(&primary), slab.clone()));
-    let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
-    let table_port: Arc<dyn TablePort> = table;
 
     let engines: Vec<Arc<SqsEngine>> = (0..4)
         .map(|_| {
-            let router: Arc<dyn SqsStoreRouter> = Arc::new(ReplicatedTestRouter {
+            let router: Arc<dyn SqsStoreRouter> = Arc::new(StaticRouter {
                 store: Arc::clone(&primary),
                 durability: Arc::clone(&durability),
             });
-            SqsEngine::open_with_router(
-                router,
-                slab.clone(),
-                Arc::clone(&table_port),
-                Arc::clone(&ensure),
-                SqsConfig {
-                    purge_cooldown_secs: 0,
-                    ..SqsConfig::default()
-                },
-            )
+            open_engine_with_router(router, slab.clone(), Arc::clone(&table), fast_config())
         })
         .collect();
 
@@ -1667,25 +1589,17 @@ async fn fifo_concurrent_dedup_via_replicated_durability_port_enforces_commit_or
 
 #[tokio::test]
 async fn sqs_engine_open_with_clock_is_deterministic_across_instances() {
-    struct FixedClock(u64);
-    impl model::time::Clock for FixedClock {
-        fn now_ms(&self) -> u64 {
-            self.0
-        }
-    }
-
     const FIXED_MS: u64 = 1_700_000_001_000;
     let mut snapshots = Vec::new();
 
     for _ in 0..2 {
         let dir = tempfile::tempdir().unwrap();
-        let group = Group::create_image(dir.path().join("sqs-det.img"), 16 << 20).unwrap();
-        let store = Arc::new(Store::new(group, Limits::default()).unwrap());
+        let store = create_store(dir.path(), "sqs-det.img", 16);
         let slab = Arc::new(ContentSlab::default());
         let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
         let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
         let table_port: Arc<dyn TablePort> = table;
-        let clock: Arc<dyn model::time::Clock> = Arc::new(FixedClock(FIXED_MS));
+        let clock: Arc<dyn model::time::Clock> = ManualClock::arc(FIXED_MS);
         let engine = SqsEngine::open_with_clock(
             store,
             slab,
@@ -1797,43 +1711,14 @@ async fn bounded_working_set_cold_open_demand_paging_and_fifo_order() {
     use sqs::cell::{NUM_CELLS, QueueRuntime, store::CellDurableStore, wheel::TimingWheel};
 
     let dir = tempfile::tempdir().unwrap();
-    let img = dir.path().join("sqs-bounded.img");
-    let store = Arc::new(
-        Store::new(
-            Group::create_image(img, 64 << 20).unwrap(),
-            Limits::default(),
-        )
-        .unwrap(),
-    );
+    let store = create_store(dir.path(), "sqs-bounded.img", 64);
     let slab = Arc::new(ContentSlab::default());
     let clock: Arc<dyn model::time::Clock> = Arc::new(model::time::SystemClock);
 
-    let make_queue = |name: &str, fifo: bool| sqs::catalog::QueueRecord {
-        storage_key: format!("root/{name}"),
-        pk: format!("root/{name}"),
-        namespace: "root".into(),
-        queue_name: name.into(),
-        queue_arn: format!("arn:aws:sqs:us-east-1:000000000000:{name}"),
-        queue_url: format!("https://sqs.us-east-1.gamja.local/root/{name}"),
-        fifo,
-        content_based_dedup: fifo,
-        dedup_scope: "queue".into(),
-        fifo_throughput_limit: "perQueue".into(),
-        delay_seconds: 0,
-        max_message_size: 262_144,
-        message_retention_period: 345_600,
-        receive_wait_time_seconds: 0,
-        visibility_timeout: 30,
-        policy: None,
-        redrive_policy: None,
-        redrive_allow_policy: None,
-        tags: std::collections::BTreeMap::new(),
-        created_ts: clock.now_ms() / 1000,
-        last_modified_ts: clock.now_ms() / 1000,
-        last_purge_ms: 0,
-        deleting: false,
-        generation: 1,
-        revision: 1,
+    let make_queue = |name: &str, fifo: bool| {
+        let mut q = base_make_queue(name, fifo, 345_600, clock.now_ms());
+        q.content_based_dedup = fifo;
+        q
     };
 
     // 1. Standard queue with 120 messages and resident cap = 2 per cell (max 32 resident).

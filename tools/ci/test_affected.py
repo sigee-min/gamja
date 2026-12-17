@@ -493,7 +493,9 @@ class RealWorkspaceScopeTest(unittest.TestCase):
             ("tools/deploy/components.json", ["docker", "helm"]),
             ("crates/function/src/lib.rs", ["sandbox"]),
             ("apps/gw-function/src/main.rs", ["sandbox"]),
-            ("apps/gateway-e2e/tests/stack_triggers.rs", ["sandbox"]),
+            ("apps/gateway-e2e/tests/function_gateways/stack_triggers.rs", ["sandbox"]),
+            ("apps/gateway-e2e/tests/integration/autopilot_outbox.rs", []),
+            ("apps/gateway-e2e/tests/common/stack_support.rs", ["sandbox"]),
             ("apps/gateway-e2e/tests/integration/data_gateways.rs", []),
             ("crates/function/tests/integration/aws_contract.rs", []),
             ("tools/ci/setup-function-sandbox.sh", ["sandbox"]),
@@ -526,9 +528,8 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         self.assertFalse(targets.needs_sandbox(scope, ["function", "gamja-gw-function"]))
 
     def test_stack_triggers_sandbox_follows_gateway_e2e_shard_on_broad_diff(self):
-        scope = affected.ci_scope(["Cargo.lock", "apps/gateway-e2e/tests/stack_triggers.rs"], self.metadata)
-        self.assertIn("test:stack_triggers", scope["targets"]["gateway-e2e"])
-        self.assertNotIn("test:function_gateways", scope["targets"]["gateway-e2e"])
+        scope = affected.ci_scope(["Cargo.lock", "apps/gateway-e2e/tests/function_gateways/stack_triggers.rs"], self.metadata)
+        self.assertIn("test:function_gateways", scope["targets"]["gateway-e2e"])
         self.assertTrue(targets.needs_sandbox(scope, ["gateway-e2e"]))
         self.assertFalse(targets.needs_sandbox(scope, ["function", "gamja-gw-function"]))
 
@@ -560,6 +561,11 @@ class RealWorkspaceScopeTest(unittest.TestCase):
             ("crates/stack/tests/fixtures/shop.toml", ["test:integration"]),
             ("crates/function/tests/support/esm_tables.rs", ["test:integration"]),
             ("crates/contracts/tests/architecture/parity_guards.rs", ["test:architecture"]),
+            ("apps/gateway-e2e/tests/integration/autopilot_outbox.rs", ["test:integration"]),
+            ("apps/gateway-e2e/tests/function_gateways/stack_triggers.rs", ["test:function_gateways"]),
+            ("apps/gateway-e2e/tests/common/stack_support.rs", ["test:function_gateways", "test:integration"]),
+            ("crates/sqs/tests/integration/durable_failure_consistency.rs", ["test:integration"]),
+            ("crates/sqs/tests/integration/support.rs", ["test:integration"]),
         ):
             scope = affected.ci_scope([path], self.metadata)
             self.assertEqual(list(scope["targets"].values()), [expected])
@@ -659,7 +665,7 @@ class PlanGoldenTest(unittest.TestCase):
         tests = affected.ci_scope(["apps/gw-sqs/tests/only.rs"], meta)
         self.assertFalse(tests["smoke"])
         self.assertEqual(tests["deploy_binaries"], [])
-        metrics = affected.ci_scope(["apps/bench/tests/ci_metrics.rs"], meta)
+        metrics = affected.ci_scope(["apps/bench/tests/integration/ci_metrics/mod.rs"], meta)
         self.assertFalse(metrics["metrics_hotpath"])
         self.assertEqual(metrics["fixed_units"], [])
 

@@ -1,256 +1,40 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Controlled-clock regression tests for #2683: recovering due SQS timers
 //! (`VisibilityExpire`, `DelayPromote`, `CellRefill`) after transient catalog,
 //! runtime-open, and storage failures without stalling FIFO groups or
 //! double-redriving to DLQs.
 
-use contracts::{
-    slab::SlabPort,
-    sqs::{
-        ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageReq, DeleteQueueReq,
-        GetQueueAttributesReq, ReceiveMessageReq, SendMessageReq, SetQueueAttributesReq, SqsPort,
-    },
-    storage::{KvDurabilityPort, NoopKvDurabilityPort},
-    table::{GetItemReq, TablePort},
-    test_support::ContentSlab,
+use crate::support::{ClockEngineHarness, fast_config};
+use contracts::sqs::{
+    ChangeMessageVisibilityReq, DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq,
+    ReceiveMessageReq, SendMessageReq, SetQueueAttributesReq, SqsPort,
 };
-use model::{Error as ModelError, Result as ModelResult};
-use parking_lot::Mutex;
-use sqs::{SqsConfig, SqsEngine, SqsStoreRouter};
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
-use table::engine::TableEngine;
-use volume::{Limits, Store, device::Group};
+use sqs::SqsConfig;
+use std::{collections::BTreeMap, sync::Arc};
+use volume::Limits;
 
-use model::time::ManualClock;
+struct TestFixture(ClockEngineHarness);
 
-/// Thin `TablePort` wrapper that injects deterministic one-shot / N-shot transient I/O errors
-/// on `get_settled_item` (optionally scoped to a single `queue_name` sort key).
-struct FaultTablePort {
-    inner: Arc<TableEngine>,
-    fail_all_remaining: AtomicUsize,
-    fail_by_queue: Mutex<HashMap<String, usize>>,
-    injected_failures: AtomicUsize,
-}
-
-impl FaultTablePort {
-    fn new(inner: Arc<TableEngine>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            fail_all_remaining: AtomicUsize::new(0),
-            fail_by_queue: Mutex::new(HashMap::new()),
-            injected_failures: AtomicUsize::new(0),
-        })
+impl std::ops::Deref for TestFixture {
+    type Target = ClockEngineHarness;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
-
-    fn fail_next_get_for(&self, queue_name: &str, count: usize) {
-        self.fail_by_queue
-            .lock()
-            .insert(queue_name.to_owned(), count);
-    }
-
-    fn clear_failures(&self) {
-        self.fail_all_remaining.store(0, Ordering::SeqCst);
-        self.fail_by_queue.lock().clear();
-    }
-
-    fn injected_count(&self) -> usize {
-        self.injected_failures.load(Ordering::SeqCst)
-    }
-
-    fn maybe_fail_get(&self, req: &GetItemReq) -> ModelResult<()> {
-        if let Some(contracts::table::KeyScalar::String(ref sk)) = req.key.sk {
-            let mut map = self.fail_by_queue.lock();
-            if let Some(rem) = map.get_mut(sk)
-                && *rem > 0
-            {
-                *rem -= 1;
-                if *rem == 0 {
-                    map.remove(sk);
-                }
-                self.injected_failures.fetch_add(1, Ordering::SeqCst);
-                return Err(ModelError::Io(std::io::Error::other(
-                    "injected transient catalog lookup failure",
-                )));
-            }
-        }
-        let prev = self.fail_all_remaining.load(Ordering::SeqCst);
-        if prev > 0
-            && self
-                .fail_all_remaining
-                .compare_exchange(prev, prev - 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        {
-            self.injected_failures.fetch_add(1, Ordering::SeqCst);
-            return Err(ModelError::Io(std::io::Error::other(
-                "injected transient catalog lookup failure",
-            )));
-        }
-        Ok(())
-    }
-    fn table_port(self: &Arc<Self>) -> Arc<dyn TablePort> {
-        let s = Arc::clone(self);
-        Arc::new(
-            contracts::test_support::HookedTable::new(self.inner.clone()).on_get_settled(
-                move |port, req| {
-                    s.maybe_fail_get(req)?;
-                    port.get_settled_item(req)
-                },
-            ),
-        )
-    }
-}
-
-/// Router that assigns dedicated `volume::Store` instances (optionally with `max_read_views = 1`
-/// so tests can hold a snapshot pin to trigger real transient storage read failures per queue).
-struct FaultStoreRouter {
-    default_store: Arc<Store>,
-    overrides: Mutex<HashMap<String, Arc<Store>>>,
-    fail_open_remaining: AtomicUsize,
-}
-
-impl FaultStoreRouter {
-    fn new(default_store: Arc<Store>) -> Arc<Self> {
-        Arc::new(Self {
-            default_store,
-            overrides: Mutex::new(HashMap::new()),
-            fail_open_remaining: AtomicUsize::new(0),
-        })
-    }
-
-    fn route_queue_prefix(&self, queue_name: &str, store: Arc<Store>) {
-        self.overrides.lock().insert(queue_name.to_owned(), store);
-    }
-}
-
-impl SqsStoreRouter for FaultStoreRouter {
-    fn open_queue_handles(
-        &self,
-        shard_key: &[u8],
-    ) -> ModelResult<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
-        let prev = self.fail_open_remaining.load(Ordering::SeqCst);
-        if prev > 0
-            && self
-                .fail_open_remaining
-                .compare_exchange(prev, prev - 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        {
-            return Err(ModelError::Io(std::io::Error::other(
-                "injected transient runtime open failure",
-            )));
-        }
-        let key_str = std::str::from_utf8(shard_key).unwrap_or("");
-        let store = self
-            .overrides
-            .lock()
-            .iter()
-            .find(|(name, _)| key_str.contains(name.as_str()))
-            .map(|(_, s)| Arc::clone(s))
-            .unwrap_or_else(|| Arc::clone(&self.default_store));
-        Ok((store, Arc::new(NoopKvDurabilityPort)))
-    }
-}
-
-struct TestFixture {
-    _dir: tempfile::TempDir,
-    clock: Arc<ManualClock>,
-    table: Arc<FaultTablePort>,
-    router: Arc<FaultStoreRouter>,
-    engine: Arc<SqsEngine>,
 }
 
 impl TestFixture {
     async fn new(cell_store_limits: Limits) -> Self {
-        Self::with_config(
-            cell_store_limits,
-            SqsConfig {
-                purge_cooldown_secs: 0,
-                ..SqsConfig::default()
-            },
-        )
-        .await
+        Self::with_config(cell_store_limits, fast_config()).await
     }
 
     async fn with_config(cell_store_limits: Limits, config: SqsConfig) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let table_store = Arc::new(
-            Store::new(
-                Group::create_image(dir.path().join("catalog.img"), 32 << 20).unwrap(),
-                Limits::default(),
-            )
-            .unwrap(),
-        );
-        let cell_store = Arc::new(
-            Store::new(
-                Group::create_image(dir.path().join("cells.img"), 32 << 20).unwrap(),
-                cell_store_limits,
-            )
-            .unwrap(),
-        );
-        let slab: Arc<dyn SlabPort> = Arc::new(ContentSlab::default());
-        let raw_table = Arc::new(TableEngine::new(table_store, Arc::clone(&slab)));
-        let table = FaultTablePort::new(raw_table);
-        let router = FaultStoreRouter::new(cell_store);
-        let clock = ManualClock::arc(10_000_000);
-        let engine = SqsEngine::open_with_router_and_clock(
-            router.clone(),
-            slab,
-            table.table_port(),
-            table.inner.clone(),
-            config,
-            clock.clone(),
-        );
-        // Stop background timing-wheel task so every tick is driven deterministically by ManualClock.
-        engine.shutdown().await;
-        Self {
-            _dir: dir,
-            clock,
-            table,
-            router,
-            engine,
-        }
-    }
-
-    fn extra_store(&self, file_name: &str, limits: Limits) -> Arc<Store> {
-        Arc::new(
-            Store::new(
-                Group::create_image(self._dir.path().join(file_name), 16 << 20).unwrap(),
-                limits,
-            )
-            .unwrap(),
+        Self(
+            ClockEngineHarness::with_limits_and_config(cell_store_limits, config, 10_000_000).await,
         )
     }
 
     async fn create_queue(&self, name: &str, attrs: BTreeMap<String, String>) -> (String, String) {
-        let resp = self
-            .engine
-            .create_queue(&CreateQueueReq {
-                namespace: "root".into(),
-                queue_name: name.into(),
-                attributes: attrs,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let resp = self.0.create_queue(name, attrs).await;
         (resp.queue_url, resp.queue_arn)
-    }
-
-    async fn send_fifo(&self, url: &str, group: &str, dedup: &str, body: &str) {
-        self.engine
-            .send_message(&SendMessageReq {
-                queue_url: url.into(),
-                message_body: body.into(),
-                message_group_id: Some(group.into()),
-                message_deduplication_id: Some(dedup.into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
     }
 
     async fn receive_now(

@@ -1,7 +1,10 @@
 //! Regression coverage for #515: FIFO `MessageGroupId` ordering across writers sharing one
 //! queue store. A per-group durable head record is the single sequence/visibility authority.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::support::{
+    StaticRouter, apply_tkv1, create_store, fast_config, open_engine_with_router,
+    open_engine_with_table,
+};
 use contracts::{
     slab::SlabPort,
     sqs::{
@@ -9,25 +12,21 @@ use contracts::{
         SqsMessage, SqsPort,
     },
     storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
-    table::{PlatformTableEnsurePort, TablePort},
+    test_support::InlineOnly,
 };
 use model::{Error, Result};
-use sqs::{SqsConfig, SqsEngine, cell::store::SqsStoreRouter};
+use sqs::SqsEngine;
 use std::{
     collections::BTreeMap,
     sync::{
         Arc, Barrier,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 use table::engine::TableEngine;
-use volume::{KvGuard, KvOp, Limits, Store, device::Group};
+use volume::Store;
 
 const GROUP: &str = "orders";
-
-/// Bodies stay below the slab spill threshold, so payloads are always inline.
-use contracts::test_support::InlineOnly;
 
 enum GateMode {
     /// Pause the first conditional commit until released, then apply it.
@@ -65,19 +64,7 @@ impl KvDurabilityPort for GatedDurability {
                 }
             }
         }
-        let mut guards = Vec::new();
-        let mut ops = Vec::new();
-        for op in &decoded {
-            match op {
-                KvBatchOp::Put(k, v) => ops.push(KvOp::Put(k, v)),
-                KvBatchOp::Delete(k) => ops.push(KvOp::Delete(k)),
-                KvBatchOp::AssertAbsent(k) => guards.push(KvGuard::Absent(k)),
-                KvBatchOp::AssertEq(k, v) => guards.push(KvGuard::Equal(k, v)),
-            }
-        }
-        let applied = self
-            .store
-            .commit_kv_ops_checked(&guards, &ops, Duration::from_secs(5))?;
+        let applied = apply_tkv1(&self.store, encoded)?;
         Ok(if applied {
             KvCommitStatus::Committed
         } else {
@@ -86,60 +73,33 @@ impl KvDurabilityPort for GatedDurability {
     }
 }
 
-struct GatedRouter {
-    store: Arc<Store>,
-    durability: Arc<dyn KvDurabilityPort>,
-}
-
-impl SqsStoreRouter for GatedRouter {
-    fn open_queue_handles(&self, _: &[u8]) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
-        Ok((Arc::clone(&self.store), Arc::clone(&self.durability)))
-    }
-}
-
 struct Harness {
     _dir: tempfile::TempDir,
     store: Arc<Store>,
     slab: Arc<dyn SlabPort>,
-    table: Arc<dyn TablePort>,
-    ensure: Arc<dyn PlatformTableEnsurePort>,
+    table: Arc<TableEngine>,
 }
 
 impl Harness {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            Store::new(
-                Group::create_image(dir.path().join("fifo-order.img"), 64 << 20).unwrap(),
-                Limits::default(),
-            )
-            .unwrap(),
-        );
+        let store = create_store(dir.path(), "fifo-order.img", 64);
         let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
-        let engine = Arc::new(TableEngine::new(Arc::clone(&store), Arc::clone(&slab)));
+        let table = Arc::new(TableEngine::new(Arc::clone(&store), Arc::clone(&slab)));
         Self {
             _dir: dir,
             store,
             slab,
-            table: engine.clone(),
-            ensure: engine,
-        }
-    }
-
-    fn config() -> SqsConfig {
-        SqsConfig {
-            purge_cooldown_secs: 0,
-            ..SqsConfig::default()
+            table,
         }
     }
 
     fn engine(&self) -> Arc<SqsEngine> {
-        SqsEngine::open(
+        open_engine_with_table(
             Arc::clone(&self.store),
             Arc::clone(&self.slab),
             Arc::clone(&self.table),
-            Arc::clone(&self.ensure),
-            Self::config(),
+            fast_config(),
         )
     }
 
@@ -149,15 +109,14 @@ impl Harness {
             mode,
             fired: AtomicBool::new(false),
         });
-        SqsEngine::open_with_router(
-            Arc::new(GatedRouter {
+        open_engine_with_router(
+            Arc::new(StaticRouter {
                 store: Arc::clone(&self.store),
                 durability,
             }),
             Arc::clone(&self.slab),
             Arc::clone(&self.table),
-            Arc::clone(&self.ensure),
-            Self::config(),
+            fast_config(),
         )
     }
 }

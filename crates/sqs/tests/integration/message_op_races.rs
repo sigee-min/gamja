@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Deterministic barrier/hook concurrency regressions for the per-message operation gate:
 //! 1. `delete_message` vs `handle_visibility_expire` + `try_receive` / DLQ redrive
 //!    (no resurrection, no double slab release, no ghost Ready count or wedged FIFO lane).
@@ -7,173 +6,20 @@
 //! 3. Concurrent `change_visibility` calls on the same receipt (KV commit order and runtime
 //!    timer/Ready publish order always agree).
 
-use contracts::sqs::{ReceiveMessageReq, SendMessageReq, SqsErrorCode, SqsMessage, SqsResult};
+use crate::support::{CellHarness, VIS_SECS, body};
+use contracts::sqs::SqsErrorCode;
 use model::time::Clock;
-use parking_lot::Mutex;
-use sqs::{
-    catalog::QueueRecord,
-    cell::{
-        QueueRuntime,
-        codec::StoredMessageRecord,
-        store::{CellDurableStore, msg_key},
-        wheel::TimingWheel,
-    },
-};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Barrier},
-};
-use tokio::sync::Notify;
-use volume::{KvOp, Limits, Store, device::Group};
+use sqs::cell::store::msg_key;
+use std::sync::{Arc, Barrier};
+use volume::KvOp;
 
-const VIS_SECS: u32 = 30;
-const BODY_BYTES: usize = 5 * 1024;
-
-use model::time::ManualClock;
-
-use contracts::test_support::ContentSlab;
-
-use contracts::test_support::LocalDurability;
-
-struct Harness {
-    _dir: tempfile::TempDir,
-    store: Arc<Store>,
-    slab: Arc<ContentSlab>,
-    durability: Arc<LocalDurability>,
-    clock: Arc<ManualClock>,
-    queue: QueueRecord,
-}
-
-impl Harness {
-    fn new(name: &str, fifo: bool, redrive_policy: Option<String>) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            Store::new(
-                Group::create_image(dir.path().join("sqs.img"), 16 << 20).unwrap(),
-                Limits::default(),
-            )
-            .unwrap(),
-        );
-        let now = 1_000_000;
-        let mut queue = make_queue(name, fifo, now);
-        queue.redrive_policy = redrive_policy
-            .as_deref()
-            .map(contracts::sqs::RedrivePolicy::parse_canonical)
-            .transpose()
-            .unwrap();
-        Self {
-            _dir: dir,
-            store,
-            slab: Arc::new(ContentSlab::tracking_attempts()),
-            durability: Arc::new(LocalDurability::default()),
-            clock: ManualClock::arc(now),
-            queue,
-        }
-    }
-
-    fn open(&self) -> (Arc<QueueRuntime>, Arc<Mutex<TimingWheel>>) {
-        let wheel = Arc::new(Mutex::new(TimingWheel::new(self.clock.now_ms())));
-        let durable = CellDurableStore::with_durability(
-            Arc::clone(&self.store),
-            self.slab.clone(),
-            self.durability.clone(),
-        );
-        let clock: Arc<dyn Clock> = self.clock.clone();
-        let rt = QueueRuntime::open(
-            &self.queue,
-            durable,
-            Arc::clone(&wheel),
-            Arc::new(Notify::new()),
-            clock,
-        )
-        .unwrap();
-        (Arc::new(rt), wheel)
-    }
-
-    fn durable(&self) -> CellDurableStore {
-        CellDurableStore::new(Arc::clone(&self.store), self.slab.clone())
-    }
-
-    fn send(&self, rt: &QueueRuntime, body: &str, group: Option<&str>) {
-        rt.send_message(
-            &self.queue,
-            &SendMessageReq {
-                queue_url: self.queue.queue_url.clone(),
-                message_body: body.to_owned(),
-                message_group_id: group.map(str::to_owned),
-                message_deduplication_id: group.map(|_| body[..8].to_owned()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    }
-
-    fn receive(&self, rt: &QueueRuntime, max: u32) -> SqsResult<Vec<SqsMessage>> {
-        rt.try_receive(
-            &self.queue,
-            &ReceiveMessageReq {
-                queue_url: self.queue.queue_url.clone(),
-                max_number_of_messages: Some(max),
-                visibility_timeout: Some(VIS_SECS),
-                attribute_names: vec!["ApproximateReceiveCount".into()],
-                ..Default::default()
-            },
-        )
-    }
-
-    fn advance_secs(&self, secs: u64) {
-        self.clock.advance_secs(secs);
-    }
-
-    fn all_durable_messages(&self, rt: &QueueRuntime) -> Vec<StoredMessageRecord> {
-        let mut out = Vec::new();
-        self.durable()
-            .visit_queue_messages(&rt.qhash, |m| {
-                out.push(m);
-                Ok(())
-            })
-            .unwrap();
-        out
-    }
-}
-
-fn make_queue(name: &str, fifo: bool, now_ms: u64) -> QueueRecord {
-    QueueRecord {
-        storage_key: format!("root/{name}"),
-        pk: format!("root/{name}"),
-        namespace: "root".into(),
-        queue_name: name.into(),
-        queue_arn: format!("arn:aws:sqs:us-east-1:000000000000:{name}"),
-        queue_url: format!("https://sqs.us-east-1.gamja.local/root/{name}"),
-        fifo,
-        content_based_dedup: false,
-        dedup_scope: "queue".into(),
-        fifo_throughput_limit: "perQueue".into(),
-        delay_seconds: 0,
-        max_message_size: 262_144,
-        message_retention_period: 345_600,
-        receive_wait_time_seconds: 0,
-        visibility_timeout: VIS_SECS,
-        policy: None,
-        redrive_policy: None,
-        redrive_allow_policy: None,
-        tags: BTreeMap::new(),
-        created_ts: now_ms / 1000,
-        last_modified_ts: now_ms / 1000,
-        last_purge_ms: 0,
-        deleting: false,
-        generation: 1,
-        revision: 1,
-    }
-}
-
-fn body(tag: char) -> String {
-    std::iter::repeat_n(tag, BODY_BYTES).collect()
+fn harness(name: &str, fifo: bool, redrive_policy: Option<&str>) -> CellHarness {
+    CellHarness::new(name, fifo, 16, redrive_policy)
 }
 
 fn run_delete_vs_expire_receive_round(fifo: bool, hook_delete_before: bool) {
     let name = if fifo { "del-exp.fifo" } else { "del-exp" };
-    let h = Harness::new(name, fifo, None);
+    let h = harness(name, fifo, None);
     let (rt, wheel) = h.open();
     let group = fifo.then_some("g1");
     h.send(&rt, &body('a'), group);
@@ -285,7 +131,7 @@ fn delete_vs_expire_and_receive_no_resurrection_double_release_or_ghost_ready() 
 
 #[test]
 fn try_receive_guarded_update_never_resurrects_deleted_record() {
-    let h = Harness::new("recv-cas-no-resurrect", false, None);
+    let h = harness("recv-cas-no-resurrect", false, None);
     let (rt, wheel) = h.open();
     h.send(&rt, &body('z'), None);
 
@@ -325,7 +171,7 @@ fn delete_vs_expire_dlq_redrive_no_load_failure_or_double_release() {
     // 1. After expiry claims DLQ ownership, stale delete fails closed so load_dlq_payload
     //    succeeds and remove_after_dlq_move releases the slab payload exactly once.
     {
-        let h = Harness::new("dlq-claimed", false, Some(rp.clone()));
+        let h = harness("dlq-claimed", false, Some(rp.as_str()));
         let (rt, wheel) = h.open();
         h.send(&rt, &body('p'), None);
         let receipt = h.receive(&rt, 1).unwrap().remove(0).receipt_handle;
@@ -350,7 +196,7 @@ fn delete_vs_expire_dlq_redrive_no_load_failure_or_double_release() {
 
     // 2. Concurrent delete vs expiry DLQ claim across the operation gate.
     for _ in 0..8 {
-        let h = Harness::new("dlq-race", false, Some(rp.clone()));
+        let h = harness("dlq-race", false, Some(rp.as_str()));
         let (rt, wheel) = h.open();
         h.send(&rt, &body('q'), None);
         let receipt = h.receive(&rt, 1).unwrap().remove(0).receipt_handle;
@@ -405,7 +251,7 @@ fn delete_vs_expire_dlq_redrive_no_load_failure_or_double_release() {
 fn expired_change_visibility_never_commits_future_deadline() {
     // 1. After expiry completes, change_visibility rejects before touching KV.
     {
-        let h = Harness::new("vis-expired", false, None);
+        let h = harness("vis-expired", false, None);
         let (rt, wheel) = h.open();
         h.send(&rt, &body('e'), None);
         let receipt = h.receive(&rt, 1).unwrap().remove(0).receipt_handle;
@@ -434,7 +280,7 @@ fn expired_change_visibility_never_commits_future_deadline() {
 
     // 2. Stale popped timer delivered after change_visibility extended the receipt must not expire it.
     {
-        let h = Harness::new("vis-popped-timer", false, None);
+        let h = harness("vis-popped-timer", false, None);
         let (rt, wheel) = h.open();
         h.send(&rt, &body('t'), None);
         let receipt = h.receive(&rt, 1).unwrap().remove(0).receipt_handle;
@@ -461,7 +307,7 @@ fn expired_change_visibility_never_commits_future_deadline() {
     // 3. Concurrent race between change_visibility(+600s) and handle_visibility_expire.
     for hook_before in [true, false] {
         for _ in 0..8 {
-            let h = Harness::new("vis-exp-race", false, None);
+            let h = harness("vis-exp-race", false, None);
             let (rt, wheel) = h.open();
             h.send(&rt, &body('x'), None);
             let receipt = h.receive(&rt, 1).unwrap().remove(0).receipt_handle;
@@ -533,7 +379,7 @@ fn expired_change_visibility_never_commits_future_deadline() {
 fn concurrent_change_visibility_kv_and_runtime_order_agree() {
     // 1. Two concurrent non-zero extensions (120s vs 600s): live timer deadline must match KV.
     for _ in 0..12 {
-        let h = Harness::new("vis-two-ext", false, None);
+        let h = harness("vis-two-ext", false, None);
         let (rt, wheel) = h.open();
         h.send(&rt, &body('m'), None);
         let receipt = h.receive(&rt, 1).unwrap().remove(0).receipt_handle;
@@ -604,7 +450,7 @@ fn concurrent_change_visibility_kv_and_runtime_order_agree() {
     // 2. Concurrent change_visibility(600) vs change_visibility(0) on the same receipt.
     for first_zero in [false, true] {
         for _ in 0..8 {
-            let h = Harness::new("vis-ext-vs-zero", false, None);
+            let h = harness("vis-ext-vs-zero", false, None);
             let (rt, wheel) = h.open();
             h.send(&rt, &body('n'), None);
             let receipt = h.receive(&rt, 1).unwrap().remove(0).receipt_handle;

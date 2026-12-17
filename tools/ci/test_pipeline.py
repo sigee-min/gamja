@@ -324,6 +324,7 @@ class PlanTests(unittest.TestCase):
             }
             sizes = artifacts.content_key_sizes(binaries, target, artifacts.path_bytes)
         self.assertEqual(sizes["pool"], 400)
+        self.assertEqual(sizes[ci_policy.METRICS_PACKAGE], 100)
         self.assertEqual(sizes[ci_policy.METRICS_UNIT], 100)
         self.assertEqual(sizes[ci_policy.INCLUDE_KEY_PREFIX + f"{ci_policy.CI_CARGO_PROFILE}/gamja-agent"], 400)
         self.assertEqual(artifacts.shard_content_bytes(["pool", ci_policy.METRICS_UNIT], 1000, sizes),
@@ -460,11 +461,19 @@ def _archive_like_nextest(plan: dict, built: dict[str, str], *, hotpath: bool = 
 def _selected_binaries(expr: str, built: dict[str, str]) -> set[str]:
     packages = set(re.findall(r"package\(=([^)]+)\)", expr))
     metrics = f"(({ci_policy.METRICS_TEST_FILTER}))" in expr
+    exclusive = {(pkg, name) for pkg, name, mod in ci_policy.METRICS_TARGETS if mod is None}
+    shared = {(pkg, name) for pkg, name, mod in ci_policy.METRICS_TARGETS if mod is not None}
     held: set[str] = set()
     for binary_id, name in built.items():
         pkg = binary_id.split("::", 1)[0]
-        is_metrics = (pkg, name) in {("bench", "ci_metrics"), ("gamja-autopilot", "integration")} and ci_policy.METRICS_TEST_FILTER in expr
-        if (pkg in packages and not is_metrics) or (metrics and is_metrics):
+        has_filter = ci_policy.METRICS_TEST_FILTER in expr
+        if (pkg, name) in exclusive and has_filter:
+            if metrics:
+                held.add(binary_id)
+        elif (pkg, name) in shared and has_filter:
+            if pkg in packages or metrics:
+                held.add(binary_id)
+        elif pkg in packages:
             held.add(binary_id)
     return held
 
@@ -513,14 +522,33 @@ class ShardArchiveTests(unittest.TestCase):
             if not binary_id.startswith("big"):
                 self.assertEqual(sum(binary_id in ids for ids in archived), 1, binary_id)
 
-    def test_metrics_binary_goes_with_the_metrics_unit_not_its_package(self) -> None:
+    def test_shared_metrics_binary_ships_in_both_package_and_metrics_shards(self) -> None:
         plan = {"assignments": [["bench", "a"], [ci_policy.METRICS_UNIT, ci_policy.DEPLOY_UNIT, "b"]]}
-        built = {"bench": "bench", "bench::smoke": "smoke", "bench::ci_metrics": "ci_metrics", "a": "a", "b": "b"}
+        built = {"bench": "bench", "bench::integration": "integration", "a": "a", "b": "b"}
         archived = _archive_like_nextest(plan, built)
-        self.assertEqual(archived[0], {"bench", "bench::smoke", "a"})
-        self.assertEqual(archived[1], {"bench::ci_metrics", "b"})
+        self.assertEqual(archived[0], {"bench", "bench::integration", "a"})
+        self.assertEqual(archived[1], {"bench::integration", "b"})
         self.assertEqual(artifacts.archive_filterset([ci_policy.DEPLOY_UNIT]), "none()")
         self.assertEqual(artifacts.archive_partition_errors(plan, built, archived), [])
+        self.assertEqual(artifacts.binary_archive_keys("bench::integration", "integration"), ("bench", ci_policy.METRICS_UNIT))
+        self.assertEqual(artifacts.binary_archive_keys("bench::integration", "integration", metrics_hotpath=False), ("bench",))
+
+    def test_single_owner_binaries_keep_single_archive_key_and_sizes(self) -> None:
+        self.assertEqual(artifacts.binary_archive_keys("pool::integration", "integration"), ("pool",))
+        self.assertEqual(artifacts.binary_archive_keys("bench", "bench"), ("bench",))
+        self.assertEqual(artifacts.binary_archive_keys("gamja-autopilot::integration", "integration"), (ci_policy.METRICS_UNIT,))
+        self.assertEqual(artifacts.binary_archive_keys("gamja-autopilot::integration", "integration", metrics_hotpath=False), ("gamja-autopilot",))
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp) / "bin"
+            p.write_bytes(b"x" * 250)
+            binaries = {"rust-binaries": {
+                "pool::integration": {"binary-name": "integration", "package-id": "pool-id", "binary-path": str(p)},
+                "gamja-autopilot::integration": {"binary-name": "integration", "package-id": "ap-id", "binary-path": str(p)},
+            }}
+            sizes = artifacts.content_key_sizes(binaries, pathlib.Path(tmp), artifacts.path_bytes)
+        self.assertEqual(sizes["pool"], 250)
+        self.assertEqual(sizes[ci_policy.METRICS_UNIT], 250)
+        self.assertNotIn("gamja-autopilot", sizes)
 
     def test_autopilot_latency_binary_has_one_owner_in_full_and_scoped_runs(self) -> None:
         built = {"gamja-autopilot::integration": "integration", "gamja-autopilot": "gamja_autopilot"}
@@ -533,12 +561,13 @@ class ShardArchiveTests(unittest.TestCase):
 
     def test_partition_proof_rejects_missing_duplicate_stray_and_unowned_binaries(self) -> None:
         plan = {"assignments": [["a", ci_policy.METRICS_UNIT], ["b", ci_policy.DEPLOY_UNIT]]}
-        built = {"a": "a", "b": "b", "bench::ci_metrics": "ci_metrics", "orphan": "orphan"}
+        built = {"a": "a", "b": "b", "bench::integration": "integration", "gamja-autopilot::integration": "integration", "orphan": "orphan"}
         archived = [{"a"}, {"a", "ghost"}]
         joined = "\n".join(artifacts.archive_partition_errors(plan, built, archived))
         self.assertIn("`a` (a) archived in jobs [1, 2], plan runs it in [1]", joined)
         self.assertIn("`b` (b) archived in jobs [], plan runs it in [2]", joined)
-        self.assertIn("`bench::ci_metrics` (metrics) archived in jobs []", joined)
+        self.assertIn("`bench::integration` (bench/metrics) archived in jobs []", joined)
+        self.assertIn("`gamja-autopilot::integration` (metrics) archived in jobs []", joined)
         self.assertIn("`orphan` (orphan) is run by no test job", joined)
         self.assertIn("test (2) archive holds `ghost`", joined)
         self.assertIn("1 shard archives for 2", "\n".join(artifacts.archive_partition_errors(plan, built, archived[:1])))
@@ -1637,19 +1666,19 @@ class ExecutionTests(unittest.TestCase):
             if stdout_path:
                 suites = {}
                 if name in ("inventory metrics", "list metrics"):
-                    suites["bench::ci_metrics"] = {"status": "listed", "testcases": {
+                    suites["bench::integration"] = {"status": "listed", "testcases": {
                         case: {"ignored": False, "filter-match": {"status": "matches"}}
-                        for case in ("first", "second")}}
+                        for case in ("ci_metrics::first", "ci_metrics::second")}}
                 pathlib.Path(stdout_path).write_text(json.dumps({"rust-suites": suites}))
             if cmd[:2] == ["cargo-nextest", "nextest"] and "run" in cmd:
                 junit = pathlib.Path(tmp) / "target/nextest" / cmd[cmd.index("--profile") + 1] / "junit.xml"
                 junit.parent.mkdir(parents=True, exist_ok=True)
                 cases = ""
                 if name == "metrics: ci_metrics tests":
-                    for case in ("first", "second"):
-                        if case == "second" and fail_phase == "omit metric":
+                    for case in ("ci_metrics::first", "ci_metrics::second"):
+                        if case == "ci_metrics::second" and fail_phase == "omit metric":
                             continue
-                        cases += f'<testcase classname="bench::ci_metrics" name="{case}" time="0.01"/>'
+                        cases += f'<testcase classname="bench::integration" name="{case}" time="0.01"/>'
                 junit.write_text(f"<testsuites>{cases}</testsuites>")
             time.sleep(0.01)
             with lock:
@@ -1677,11 +1706,11 @@ class ExecutionTests(unittest.TestCase):
         validate = tiers.validate_inventory
 
         def inventory(data, groups):
-            if "bench::ci_metrics" in data["rust-suites"]:
+            if "bench::integration" in data["rust-suites"]:
                 validate(data, groups)
 
         def executed(path, budget):
-            if "bench::ci_metrics" in path.read_text():
+            if "bench::integration" in path.read_text():
                 return read_junit(path, budget)
             return {"selected"}
 
@@ -2006,7 +2035,7 @@ class ExecutionTests(unittest.TestCase):
         main = affected.ci_scope([], _metadata(), full=True)
         pr = affected.ci_scope(["Cargo.lock"], _metadata())
         self.assertLess(targets.binary_ids(pr["targets"]), targets.binary_ids(main["targets"]))
-        self.assertTrue({"bench::ci_metrics", "gamja::integration", "function::runtime_v8",
+        self.assertTrue({"bench::integration", "gamja::integration", "function::runtime_v8",
                          "gamja-gw-function::e2e_function"} <=
                         targets.binary_ids(main["targets"]) - targets.binary_ids(pr["targets"]))
         rc, calls, report, _, files = self._build_archive(planning.create_plan(pr))
@@ -2016,7 +2045,7 @@ class ExecutionTests(unittest.TestCase):
             self.assertIn("--workspace", cmd)
             self.assertIn("--exclude", cmd)
             for excluded in ("gamja-ci-metrics",
-                             "runtime_v8", "e2e_function", "durable_failure_consistency"):
+                             "runtime_v8", "e2e_function"):
                 self.assertNotIn(excluded, cmd)
 
     def test_msa_scope_skips_spawn_inputs_and_fixed_binaries(self):
