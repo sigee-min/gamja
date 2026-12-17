@@ -10,172 +10,52 @@
 
 use super::{
     batch::with_before_commit_hook,
-    block_transport::BlockTransport,
-    format::SlabDescribePayload,
     store::{SlabConfig, SlabFabric},
-    transport::{ShardAppendItem, ShardTransport},
+    tests::{FaultTransport, open_block_cluster, reopen_single_fabric, single_target},
+    transport::ShardTransport,
 };
-use contracts::{
-    replication::ReplicaId,
-    slab::{CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
-};
+use crate::test_support::pattern_bytes;
+use contracts::slab::{CompactReport, ContentId, ExtentPtr, SlabId, SlabPort};
 use model::Result;
 use parking_lot::Mutex;
-use placement::replication::ReplicaTarget;
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 use tempfile::TempDir;
 
-type AfterAppendHook = Box<dyn FnOnce(SlabId) + Send>;
-
-/// Delegating transport that runs a one-shot hook after a stripe is physically appended (the
-/// target slab write pin is already held) and before `MetaWal` publication.
-struct GatedTransport {
-    inner: Arc<BlockTransport>,
-    after_append: Mutex<Option<AfterAppendHook>>,
+fn open_gated_fabric(dir: &Path) -> Result<(Arc<SlabFabric>, Arc<FaultTransport>)> {
+    let target = single_target(21);
+    let (block, ring) = open_block_cluster(dir, std::slice::from_ref(&target))?;
+    let transport = FaultTransport::new(block);
+    let mut cfg = SlabConfig::new(vec![target]);
+    cfg.meta_ring = Some(ring);
+    cfg.cache_budget_bytes = 0;
+    let fabric = Arc::new(SlabFabric::new(cfg, transport.as_transport())?);
+    Ok((fabric, transport))
 }
 
-impl GatedTransport {
-    fn fire(&self, slab_id: SlabId) {
-        let hook = self.after_append.lock().take();
-        if let Some(hook) = hook {
-            hook(slab_id);
-        }
-    }
-}
-
-impl ShardTransport for GatedTransport {
-    fn append_stripe(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-        segment_header: &[u8],
-        stripe_header: &[u8],
-        data: &[u8],
-    ) -> Result<u64> {
-        let off = self.inner.append_stripe(
-            replica,
-            slab_id,
-            shard_index,
-            segment_header,
-            stripe_header,
-            data,
-        )?;
-        self.fire(slab_id);
-        Ok(off)
-    }
-
-    fn append_batch(&self, items: &[ShardAppendItem<'_>]) -> Result<Vec<u64>> {
-        let offsets = self.inner.append_batch(items)?;
-        if let Some(item) = items.first() {
-            self.fire(item.slab_id);
-        }
-        Ok(offsets)
-    }
-
-    fn read_range(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-        offset: u64,
-        len: usize,
-    ) -> Result<Vec<u8>> {
-        self.inner
-            .read_range(replica, slab_id, shard_index, offset, len)
-    }
-
-    fn repair_range(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<()> {
-        self.inner
-            .repair_range(replica, slab_id, shard_index, offset, data)
-    }
-
-    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
-        self.inner.delete_shard(replica, slab_id, shard_index)
-    }
-
-    fn describe_slab(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-    ) -> Result<Option<SlabDescribePayload>> {
-        self.inner.describe_slab(replica, slab_id)
-    }
-}
-
-fn target() -> ReplicaTarget {
-    ReplicaTarget {
-        replica: ReplicaId([21; 16]),
-        pool: format!("{:032x}", 21u128),
-        node: "node-21".into(),
-        zone: Some("zone-a".into()),
-        rack: Some("rack-1".into()),
-        backing_devices: vec!["nvme-21".into()],
-        capacity_bytes: 64 << 20,
-        unavailable_bytes: 0,
-        weight: 1,
-        media_class: placement::MediaClass::Nvme,
-        tier_role: placement::TierRole::Hot,
-        labels: Default::default(),
-        primary_affinity: 100,
-        unhealthy: false,
-        draining: false,
-    }
-}
-
-fn payload(seed: u8) -> Vec<u8> {
-    (0..48 * 1024u32)
-        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 ^ seed)
-        .collect()
-}
-
-fn open_fabric(
-    block: &Arc<BlockTransport>,
-    img: &std::path::Path,
-    transport: Arc<dyn ShardTransport>,
-) -> Result<SlabFabric> {
-    open_fabric_with_wal(block, img, transport, true)
-}
-
-fn open_fabric_with_wal(
-    block: &Arc<BlockTransport>,
-    img: &std::path::Path,
-    transport: Arc<dyn ShardTransport>,
-    meta_wal: bool,
-) -> Result<SlabFabric> {
-    let target = target();
-    let ring = block.open_or_format_disk(target.replica, img, 32 << 20, "disk-21")?;
+fn open_plain_fabric(dir: &Path, meta_wal: bool) -> Result<Arc<SlabFabric>> {
+    let target = single_target(21);
+    let (block, ring) = open_block_cluster(dir, std::slice::from_ref(&target))?;
     let mut cfg = SlabConfig::new(vec![target]);
     cfg.meta_ring = meta_wal.then_some(ring);
     cfg.cache_budget_bytes = 0;
-    SlabFabric::new(cfg, transport)
+    Ok(Arc::new(SlabFabric::new(
+        cfg,
+        block as Arc<dyn ShardTransport>,
+    )?))
 }
 
 #[test]
 fn compaction_drain_waits_for_in_flight_target_slab_publication_without_fencing_meta_wal()
 -> Result<()> {
     let dir = TempDir::new()?;
-    let img = dir.path().join("slab-write-pin-race.img");
-    let (first, second, third) = (payload(1), payload(2), payload(3));
+    let (first, second, third) = (
+        pattern_bytes(48 * 1024, 1),
+        pattern_bytes(48 * 1024, 2),
+        pattern_bytes(48 * 1024, 3),
+    );
     let second_ptr: ExtentPtr;
     {
-        let block = Arc::new(BlockTransport::new());
-        let transport = Arc::new(GatedTransport {
-            inner: Arc::clone(&block),
-            after_append: Mutex::new(None),
-        });
-        let fabric = Arc::new(open_fabric(
-            &block,
-            &img,
-            Arc::clone(&transport) as Arc<dyn ShardTransport>,
-        )?);
+        let (fabric, transport) = open_gated_fabric(dir.path())?;
 
         // The first write registers slab `S` in CAS usage so draining it is observable.
         let first_ptr = fabric.put(&first)?;
@@ -187,19 +67,10 @@ fn compaction_drain_waits_for_in_flight_target_slab_publication_without_fencing_
         let drained = Arc::new(Mutex::new(None));
         let hook_fabric = Arc::clone(&fabric);
         let hook_drained = Arc::clone(&drained);
-        *transport.after_append.lock() = Some(Box::new(move |appended| {
+        transport.after_append_once(move |_, appended, _, _| {
             assert_eq!(appended, slab);
-            let drain_fabric = Arc::clone(&hook_fabric);
-            let drainer = std::thread::spawn(move || drain_fabric.cas.begin_drain_slab(slab));
-            while hook_fabric.cas.base_pins.waiting_drainers() == 0 && !drainer.is_finished() {
-                std::thread::yield_now();
-            }
-            assert!(
-                !drainer.is_finished(),
-                "compaction drained the target slab of an in-flight, unpublished stripe"
-            );
-            *hook_drained.lock() = Some(drainer);
-        }));
+            *hook_drained.lock() = Some(spawn_blocked_drainer(&hook_fabric, slab));
+        });
 
         second_ptr = fabric.put(&second)?;
         assert_eq!(
@@ -223,8 +94,7 @@ fn compaction_drain_waits_for_in_flight_target_slab_publication_without_fencing_
     }
 
     // The published stripe survives process restart through `MetaWal` replay.
-    let block = Arc::new(BlockTransport::new());
-    let reopened = open_fabric(&block, &img, Arc::clone(&block) as Arc<dyn ShardTransport>)?;
+    let (reopened, _) = reopen_single_fabric(dir.path(), &single_target(21))?;
     assert_eq!(reopened.cas.refcount_of(second_ptr.content_id), Some(1));
     assert_eq!(reopened.get(&second_ptr)?.as_ref(), second.as_slice());
     Ok(())
@@ -250,16 +120,14 @@ fn spawn_blocked_drainer(
 #[test]
 fn compaction_cannot_retire_and_unlink_a_packed_target_slab_before_its_publication() -> Result<()> {
     let dir = TempDir::new()?;
-    let img = dir.path().join("slab-pack-pin-race.img");
-    let (first, second, third) = (payload(4), payload(5), payload(6));
+    let (first, second, third) = (
+        pattern_bytes(48 * 1024, 4),
+        pattern_bytes(48 * 1024, 5),
+        pattern_bytes(48 * 1024, 6),
+    );
     let second_cid: ContentId;
     {
-        let block = Arc::new(BlockTransport::new());
-        let fabric = Arc::new(open_fabric(
-            &block,
-            &img,
-            Arc::clone(&block) as Arc<dyn ShardTransport>,
-        )?);
+        let fabric = open_plain_fabric(dir.path(), true)?;
         // Slab `S` holds only a released extent, so it is compaction-eligible once rotated.
         let first_ptr = fabric.put(&first)?;
         let slab = first_ptr.slab_id;
@@ -310,8 +178,7 @@ fn compaction_cannot_retire_and_unlink_a_packed_target_slab_before_its_publicati
         assert_eq!(fabric.get(&third_ptr)?.as_ref(), third.as_slice());
     }
 
-    let block = Arc::new(BlockTransport::new());
-    let reopened = open_fabric(&block, &img, Arc::clone(&block) as Arc<dyn ShardTransport>)?;
+    let (reopened, _) = reopen_single_fabric(dir.path(), &single_target(21))?;
     let live = reopened
         .cas
         .lookup_live_ptr(second_cid)
@@ -324,20 +191,10 @@ fn compaction_cannot_retire_and_unlink_a_packed_target_slab_before_its_publicati
 #[test]
 fn remapped_stripe_pins_its_fresh_slab_through_meta_wal_publication() -> Result<()> {
     let dir = TempDir::new()?;
-    let img = dir.path().join("slab-remap-pin-race.img");
-    let (first, second) = (payload(7), payload(8));
+    let (first, second) = (pattern_bytes(48 * 1024, 7), pattern_bytes(48 * 1024, 8));
     let second_ptr: ExtentPtr;
     {
-        let block = Arc::new(BlockTransport::new());
-        let transport = Arc::new(GatedTransport {
-            inner: Arc::clone(&block),
-            after_append: Mutex::new(None),
-        });
-        let fabric = Arc::new(open_fabric(
-            &block,
-            &img,
-            Arc::clone(&transport) as Arc<dyn ShardTransport>,
-        )?);
+        let (fabric, transport) = open_gated_fabric(dir.path())?;
         let slab = fabric.put(&first)?.slab_id;
         // Topology-retire the active slab so the next packed stripe remaps to a fresh slab `N`.
         fabric.retired_slabs.write().insert(slab);
@@ -346,13 +203,13 @@ fn remapped_stripe_pins_its_fresh_slab_through_meta_wal_publication() -> Result<
         // to drain `N`; it must wait until `N`'s extents are published `Live` through `MetaWal`.
         let drained = Arc::new(Mutex::new(None));
         let (hook_fabric, hook_drained) = (Arc::clone(&fabric), Arc::clone(&drained));
-        *transport.after_append.lock() = Some(Box::new(move |appended| {
+        transport.after_append_once(move |_, appended, _, _| {
             assert_ne!(
                 appended, slab,
                 "the stripe must be remapped off the retired slab"
             );
             *hook_drained.lock() = Some((appended, spawn_blocked_drainer(&hook_fabric, appended)));
-        }));
+        });
 
         second_ptr = fabric.put(&second)?;
         let (fresh, drainer) = drained.lock().take().expect("after-append hook ran");
@@ -372,8 +229,7 @@ fn remapped_stripe_pins_its_fresh_slab_through_meta_wal_publication() -> Result<
         assert_eq!(fabric.get(&second_ptr)?.as_ref(), second.as_slice());
     }
 
-    let block = Arc::new(BlockTransport::new());
-    let reopened = open_fabric(&block, &img, Arc::clone(&block) as Arc<dyn ShardTransport>)?;
+    let (reopened, _) = reopen_single_fabric(dir.path(), &single_target(21))?;
     assert_eq!(reopened.cas.refcount_of(second_ptr.content_id), Some(1));
     assert_eq!(reopened.get(&second_ptr)?.as_ref(), second.as_slice());
     Ok(())
@@ -384,15 +240,12 @@ fn remapped_stripe_pins_its_fresh_slab_through_meta_wal_publication() -> Result<
 /// the stripe must publish into `S` without fencing `MetaWal`, and a later retire succeeds.
 fn gc_retire_skips_write_pinned_slab(meta_wal: bool) -> Result<()> {
     let dir = TempDir::new()?;
-    let img = dir.path().join("slab-retire-pin-race.img");
-    let (first, second, third) = (payload(9), payload(10), payload(11));
-    let block = Arc::new(BlockTransport::new());
-    let fabric = Arc::new(open_fabric_with_wal(
-        &block,
-        &img,
-        Arc::clone(&block) as Arc<dyn ShardTransport>,
-        meta_wal,
-    )?);
+    let (first, second, third) = (
+        pattern_bytes(48 * 1024, 9),
+        pattern_bytes(48 * 1024, 10),
+        pattern_bytes(48 * 1024, 11),
+    );
+    let fabric = open_plain_fabric(dir.path(), meta_wal)?;
     assert_eq!(fabric.wal.is_some(), meta_wal);
     let first_ptr = fabric.put(&first)?;
     let slab = first_ptr.slab_id;

@@ -8,9 +8,10 @@
 use super::{
     block_transport::BlockTransport,
     cas::CasIndex,
-    format::{ErasureProfile, SlabDescribePayload, StripeHeader},
+    format::{ErasureProfile, StripeHeader},
     store::{SlabConfig, SlabFabric},
-    transport::{ShardAppendItem, ShardTransport},
+    tests::{FaultTransport, open_block_cluster, reopen_single_fabric, single_target},
+    transport::ShardTransport,
     wal::MetaWal,
     wal_codec::{WalFrame, WalOp},
     writer::{StripeDir, StripeRecord},
@@ -22,115 +23,21 @@ use contracts::{
 };
 use model::{ChunkId, Error, Result, cdc::GearTable};
 use parking_lot::Mutex;
-use placement::replication::ReplicaTarget;
 use std::{
     collections::HashMap,
+    path::Path,
     sync::{
         Arc, Barrier,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 use tempfile::TempDir;
 use volume::{DEFAULT_KV_COMMIT_TIMEOUT, Limits};
 
-fn single_target() -> ReplicaTarget {
-    ReplicaTarget {
-        replica: ReplicaId([1; 16]),
-        pool: format!("{:032x}", 1u128),
-        node: "node-1".into(),
-        zone: Some("zone-a".into()),
-        rack: Some("rack-1".into()),
-        backing_devices: vec!["nvme-01".into()],
-        capacity_bytes: 64 << 20,
-        unavailable_bytes: 0,
-        weight: 1,
-        media_class: placement::MediaClass::Nvme,
-        tier_role: placement::TierRole::Hot,
-        labels: Default::default(),
-        primary_affinity: 100,
-        unhealthy: false,
-        draining: false,
-    }
-}
-
-struct FailDeleteTransport {
-    inner: Arc<BlockTransport>,
-    fail_delete: AtomicBool,
-    delete_calls: AtomicUsize,
-}
-
-impl ShardTransport for FailDeleteTransport {
-    fn append_stripe(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-        segment_header: &[u8],
-        stripe_header: &[u8],
-        data: &[u8],
-    ) -> Result<u64> {
-        self.inner.append_stripe(
-            replica,
-            slab_id,
-            shard_index,
-            segment_header,
-            stripe_header,
-            data,
-        )
-    }
-
-    fn append_batch(&self, items: &[ShardAppendItem<'_>]) -> Result<Vec<u64>> {
-        self.inner.append_batch(items)
-    }
-
-    fn read_range(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-        offset: u64,
-        len: usize,
-    ) -> Result<Vec<u8>> {
-        self.inner
-            .read_range(replica, slab_id, shard_index, offset, len)
-    }
-
-    fn repair_range(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<()> {
-        self.inner
-            .repair_range(replica, slab_id, shard_index, offset, data)
-    }
-
-    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
-        self.delete_calls.fetch_add(1, Ordering::AcqRel);
-        if self.fail_delete.load(Ordering::Acquire) {
-            return Err(Error::OutcomeUnknown(
-                "injected crash before physical shard delete".into(),
-            ));
-        }
-        self.inner.delete_shard(replica, slab_id, shard_index)
-    }
-
-    fn describe_slab(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-    ) -> Result<Option<SlabDescribePayload>> {
-        self.inner.describe_slab(replica, slab_id)
-    }
-}
-
 #[test]
 fn b1_compaction_metawal_before_delete_and_idempotent_restart_replay() -> Result<()> {
     let dir = TempDir::new()?;
-    let img = dir.path().join("b1-compaction.img");
-    let target = single_target();
+    let target = single_target(1);
     let replica = target.replica;
 
     let survivor_payload = Bytes::from(vec![0x5Au8; 16 * 1024]);
@@ -141,17 +48,18 @@ fn b1_compaction_metawal_before_delete_and_idempotent_restart_replay() -> Result
     // with an injected failure on `delete_shard` (simulating a crash AFTER MetaWal commit and
     // BEFORE physical shard unlink).
     {
-        let block_transport = Arc::new(BlockTransport::new());
-        let ring = block_transport.open_or_format_disk(replica, &img, 32 << 20, "disk-0")?;
-        let fault_transport = Arc::new(FailDeleteTransport {
-            inner: Arc::clone(&block_transport),
-            fail_delete: AtomicBool::new(true),
-            delete_calls: AtomicUsize::new(0),
+        let (block_transport, ring) =
+            open_block_cluster(dir.path(), std::slice::from_ref(&target))?;
+        let fault_transport = FaultTransport::new(Arc::clone(&block_transport));
+        fault_transport.on_delete(|_, _, _| {
+            Err(Error::OutcomeUnknown(
+                "injected crash before physical shard delete".into(),
+            ))
         });
         let mut cfg = SlabConfig::new(vec![target.clone()]);
         cfg.meta_ring = Some(ring);
         cfg.cache_budget_bytes = 0;
-        let fabric = SlabFabric::new(cfg, Arc::clone(&fault_transport) as Arc<dyn ShardTransport>)?;
+        let fabric = SlabFabric::new(cfg, fault_transport.as_transport())?;
 
         let p0 = fabric.put(&survivor_payload)?;
         let p1 = fabric.put(&vec![0x11u8; 16 * 1024])?;
@@ -167,7 +75,7 @@ fn b1_compaction_metawal_before_delete_and_idempotent_restart_replay() -> Result
             .compact()
             .expect_err("injected delete_shard fault must surface");
         assert!(matches!(err, Error::OutcomeUnknown(_)));
-        assert_eq!(fault_transport.delete_calls.load(Ordering::Acquire), 1);
+        assert_eq!(fault_transport.delete_calls(), 1);
         assert_eq!(fabric.pending_shard_delete_count(), 1);
         // Old shard is still physically on disk because delete failed.
         assert!(
@@ -188,13 +96,7 @@ fn b1_compaction_metawal_before_delete_and_idempotent_restart_replay() -> Result
     // Phase 2: Restart without fault injection. Startup replays `PendingDeleteSlab`, physically
     // deletes the old slab shard idempotently, and logs `CompleteDeleteSlab`.
     {
-        let block_transport = Arc::new(BlockTransport::new());
-        let ring = block_transport.open_or_format_disk(replica, &img, 32 << 20, "disk-0")?;
-        let mut cfg = SlabConfig::new(vec![target.clone()]);
-        cfg.meta_ring = Some(ring);
-        cfg.cache_budget_bytes = 0;
-        let fabric = SlabFabric::new(cfg, Arc::clone(&block_transport) as Arc<dyn ShardTransport>)?;
-
+        let (fabric, block_transport) = reopen_single_fabric(dir.path(), &target)?;
         assert_eq!(
             fabric.pending_shard_delete_count(),
             0,
@@ -213,12 +115,7 @@ fn b1_compaction_metawal_before_delete_and_idempotent_restart_replay() -> Result
     // Phase 3: Reopen a second time to verify `CompleteDeleteSlab` persisted cleanly and
     // releasing the last survivor leaves exact zero residual live bytes.
     {
-        let block_transport = Arc::new(BlockTransport::new());
-        let ring = block_transport.open_or_format_disk(replica, &img, 32 << 20, "disk-0")?;
-        let mut cfg = SlabConfig::new(vec![target]);
-        cfg.meta_ring = Some(ring);
-        cfg.cache_budget_bytes = 0;
-        let fabric = SlabFabric::new(cfg, block_transport)?;
+        let (fabric, _) = reopen_single_fabric(dir.path(), &target)?;
         assert_eq!(fabric.pending_shard_delete_count(), 0);
         assert_eq!(fabric.get(&survivor_ptr)?, survivor_payload);
         fabric.release(&survivor_ptr)?;
@@ -231,20 +128,14 @@ fn b1_compaction_metawal_before_delete_and_idempotent_restart_replay() -> Result
 fn b2_concurrent_pin_release_and_checkpoint_preserve_exact_refcounts_across_restart() -> Result<()>
 {
     let dir = TempDir::new()?;
-    let img = dir.path().join("b2-concurrent-pin-release.img");
-    let target = single_target();
-    let replica = target.replica;
+    let target = single_target(1);
     let payload = Bytes::from(vec![0xABu8; 8 * 1024]);
     let extent_ptr: ExtentPtr;
     let rounds = 24usize;
 
     {
-        let block_transport = Arc::new(BlockTransport::new());
-        let ring = block_transport.open_or_format_disk(replica, &img, 32 << 20, "disk-0")?;
-        let mut cfg = SlabConfig::new(vec![target.clone()]);
-        cfg.meta_ring = Some(ring);
-        cfg.cache_budget_bytes = 0;
-        let fabric = Arc::new(SlabFabric::new(cfg, block_transport)?);
+        let (fabric, _) = reopen_single_fabric(dir.path(), &target)?;
+        let fabric = Arc::new(fabric);
 
         // Start with 1 + 10 baseline pins so concurrent pin/release never hits 0 prematurely.
         extent_ptr = fabric.put(&payload)?;
@@ -293,6 +184,7 @@ fn b2_concurrent_pin_release_and_checkpoint_preserve_exact_refcounts_across_rest
                     .unwrap()
                     .force_checkpoint(&f3.directory, &f3.cas, &f3.pending_deletes, None)
                     .unwrap();
+                std::thread::yield_now();
             }
         });
 
@@ -311,12 +203,7 @@ fn b2_concurrent_pin_release_and_checkpoint_preserve_exact_refcounts_across_rest
 
     // Reopen from disk and verify exact refcount survived concurrent checkpoints & tail ops.
     {
-        let block_transport = Arc::new(BlockTransport::new());
-        let ring = block_transport.open_or_format_disk(replica, &img, 32 << 20, "disk-0")?;
-        let mut cfg = SlabConfig::new(vec![target]);
-        cfg.meta_ring = Some(ring);
-        cfg.cache_budget_bytes = 0;
-        let fabric = SlabFabric::new(cfg, block_transport)?;
+        let (fabric, _) = reopen_single_fabric(dir.path(), &target)?;
         let expected_rc = 11 + rounds as u64;
         assert_eq!(
             fabric.cas.refcount_of(extent_ptr.content_id),
@@ -353,39 +240,48 @@ fn make_base_and_delta_ptrs() -> (ExtentPtr, ExtentPtr) {
     (base, delta)
 }
 
+fn write_and_replay_checkpoint(
+    dir: &Path,
+    img_name: &str,
+    replica: ReplicaId,
+    ops: Vec<WalOp>,
+) -> Result<CasIndex> {
+    let img = dir.join(img_name);
+    let ckpt_frame = WalFrame { ops }.encode()?;
+    let payload = &ckpt_frame[12..ckpt_frame.len() - 32];
+    {
+        let transport = BlockTransport::new();
+        let ring = transport.open_or_format_disk(replica, &img, 16 << 20, "disk-0")?;
+        let seq = ring.append_frame(payload)?;
+        ring.checkpoint(seq, Some(payload))?;
+    }
+    let transport = BlockTransport::new();
+    let ring = transport.open_or_format_disk(replica, &img, 16 << 20, "disk-0")?;
+    let dir_idx = StripeDir::new();
+    let cas = CasIndex::new();
+    let pending = Mutex::new(HashMap::new());
+    let _wal = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending)?;
+    Ok(cas)
+}
+
 #[test]
 fn b3_two_phase_checkpoint_replay_handles_delta_before_base_with_exact_refcounts() -> Result<()> {
     let dir = TempDir::new()?;
-    let img = dir.path().join("b3-two-phase.img");
-    let replica = ReplicaId([3; 16]);
     let (base, delta) = make_base_and_delta_ptrs();
 
-    // Build an out-of-order checkpoint frame where `delta` precedes `base`!
+    // Out-of-order checkpoint frame where `delta` precedes `base`!
     // Base has exact absolute refcount=3 (2 logical refs + 1 ref from `delta`).
-    let ckpt_frame = WalFrame {
-        ops: vec![
+    let cas = write_and_replay_checkpoint(
+        dir.path(),
+        "b3-two-phase.img",
+        ReplicaId([3; 16]),
+        vec![
             WalOp::CheckpointBegin,
             WalOp::RegisterSlabTotal(SlabId(10), 4096),
             WalOp::RestoreLive(delta, 2),
             WalOp::RestoreLive(base, 3),
         ],
-    }
-    .encode()?;
-    let payload = &ckpt_frame[12..ckpt_frame.len() - 32];
-
-    {
-        let transport = BlockTransport::new();
-        let ring = transport.open_or_format_disk(replica, &img, 32 << 20, "disk-0")?;
-        let seq = ring.append_frame(payload)?;
-        ring.checkpoint(seq, Some(payload))?;
-    }
-
-    let transport = BlockTransport::new();
-    let ring = transport.open_or_format_disk(replica, &img, 32 << 20, "disk-0")?;
-    let dir_idx = StripeDir::new();
-    let cas = CasIndex::new();
-    let pending = Mutex::new(HashMap::new());
-    let _wal = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending)?;
+    )?;
 
     // Exact refcounts: delta=2 (not dropped!), base=3 (not double-counted to 4!).
     assert_eq!(cas.refcount_of(delta.content_id), Some(2));
@@ -409,60 +305,36 @@ fn b3_checkpoint_replay_fails_closed_on_orphan_delta_and_under_referenced_base()
     delta2.content_id = ContentId::from_bytes(b"b3-delta-chunk-2");
 
     // Case 1: Orphan delta (base missing) must fail closed with Corruption.
-    {
-        let img = dir.path().join("b3-orphan.img");
-        let replica = ReplicaId([4; 16]);
-        let ckpt_frame = WalFrame {
-            ops: vec![
-                WalOp::CheckpointBegin,
-                WalOp::RegisterSlabTotal(SlabId(10), 4096),
-                WalOp::RestoreLive(delta, 1),
-            ],
-        }
-        .encode()?;
-        let payload = &ckpt_frame[12..ckpt_frame.len() - 32];
-        let transport = BlockTransport::new();
-        let ring = transport.open_or_format_disk(replica, &img, 32 << 20, "disk-0")?;
-        let seq = ring.append_frame(payload)?;
-        ring.checkpoint(seq, Some(payload))?;
-
-        let dir_idx = StripeDir::new();
-        let cas = CasIndex::new();
-        let pending = Mutex::new(HashMap::new());
-        let err = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending)
-            .err()
-            .expect("orphan delta checkpoint must fail closed");
-        assert!(matches!(err, Error::Corruption(_)));
-    }
+    let err = write_and_replay_checkpoint(
+        dir.path(),
+        "b3-orphan.img",
+        ReplicaId([4; 16]),
+        vec![
+            WalOp::CheckpointBegin,
+            WalOp::RegisterSlabTotal(SlabId(10), 4096),
+            WalOp::RestoreLive(delta, 1),
+        ],
+    )
+    .err()
+    .expect("orphan delta checkpoint must fail closed");
+    assert!(matches!(err, Error::Corruption(_)));
 
     // Case 2: Two deltas referencing a base with refcount=1 (< 2) must fail closed.
-    {
-        let img = dir.path().join("b3-underref.img");
-        let replica = ReplicaId([5; 16]);
-        let ckpt_frame = WalFrame {
-            ops: vec![
-                WalOp::CheckpointBegin,
-                WalOp::RegisterSlabTotal(SlabId(10), 4096),
-                WalOp::RestoreLive(base, 1),
-                WalOp::RestoreLive(delta, 1),
-                WalOp::RestoreLive(delta2, 1),
-            ],
-        }
-        .encode()?;
-        let payload = &ckpt_frame[12..ckpt_frame.len() - 32];
-        let transport = BlockTransport::new();
-        let ring = transport.open_or_format_disk(replica, &img, 32 << 20, "disk-0")?;
-        let seq = ring.append_frame(payload)?;
-        ring.checkpoint(seq, Some(payload))?;
-
-        let dir_idx = StripeDir::new();
-        let cas = CasIndex::new();
-        let pending = Mutex::new(HashMap::new());
-        let err = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending)
-            .err()
-            .expect("under-referenced delta base must fail closed");
-        assert!(matches!(err, Error::Corruption(_)));
-    }
+    let err = write_and_replay_checkpoint(
+        dir.path(),
+        "b3-underref.img",
+        ReplicaId([5; 16]),
+        vec![
+            WalOp::CheckpointBegin,
+            WalOp::RegisterSlabTotal(SlabId(10), 4096),
+            WalOp::RestoreLive(base, 1),
+            WalOp::RestoreLive(delta, 1),
+            WalOp::RestoreLive(delta2, 1),
+        ],
+    )
+    .err()
+    .expect("under-referenced delta base must fail closed");
+    assert!(matches!(err, Error::Corruption(_)));
     Ok(())
 }
 
