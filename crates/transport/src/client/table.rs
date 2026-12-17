@@ -4,18 +4,14 @@
 use super::{ClientConfig, Connection};
 use crate::{server::TableSplitPort, wire::table as table_wire};
 use contracts::table::decision::{DecisionPort, DecisionReply, DecisionRequest};
+use contracts::table::kv_branch::{Binding, KvBranchPort, Operation, Read, Selector};
 use contracts::table::{
-    AbortTransactReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-    CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
-    EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
-    HybridQueryReq, HybridQueryResp, MAX_PLATFORM_WIRE_FRAME_BYTES, MAX_WIRE_FRAME_BYTES,
-    MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
-    PartitionRange, PlatformTableEnsurePort, PollCdcReq, PollCdcResp, PrepareTransactReq,
-    PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp,
-    StreamConsumerPort, TableDdlPort, TableId, TableMetricsSnapshot, TableName, TablePort,
+    BatchGetReq, BatchGetResp, BatchGetTableKeys, CompactVectorsReq, CompactVectorsResp,
+    EnsurePlatformTablesReply, EnsurePlatformTablesRequest, MAX_PLATFORM_WIRE_FRAME_BYTES,
+    MAX_WIRE_FRAME_BYTES, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
+    PlatformTableEnsurePort, StreamConsumerPort, TableDdlPort, TableId, TableName, TablePort,
     TableRpcRequest, TableRpcResponse, TableScanPort, TableSchema, TableSchemaUpdate, TableSpec,
-    TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
-    VectorQueryResp, VectorSearchPort, decode_ensure_platform_tables_reply,
+    TransactWriteReq, VectorSearchPort, decode_ensure_platform_tables_reply,
     decode_platform_rpc_response, decode_rpc_response, encode_ensure_platform_tables_request,
     encode_platform_rpc_request, encode_rpc_request,
 };
@@ -152,7 +148,106 @@ impl TableClient {
             .raw_binary(table_wire::PATH_SPLIT, payload, limit)?;
         table_wire::decode_split_response(&raw)
     }
+
+    fn kv_call(&self, operation: Operation, body: Option<TableRpcRequest>) -> Result<Vec<u8>> {
+        if !self.is_platform {
+            return Err(Error::Unauthorized);
+        }
+        self.connection.raw_binary(
+            table_wire::PATH_PLATFORM_RPC,
+            operation.encode(body)?,
+            MAX_PLATFORM_WIRE_FRAME_BYTES,
+        )
+    }
 }
+
+fn unexpected_resp() -> Error {
+    Error::Corruption("unexpected table RPC response variant".into())
+}
+
+// Derive straight-through port methods directly from `contracts::for_each_table_op!`.
+macro_rules! table_client_port_method {
+    ($method:ident, ref, $req_var:ident, $req_ty:ty, $resp_ty:ty) => {
+        fn $method(&self, req: &$req_ty) -> Result<$resp_ty> {
+            self.call_op(&TableRpcRequest::$req_var(req.clone()))
+        }
+    };
+    ($method:ident, copy, $req_var:ident, $req_ty:ty, $resp_ty:ty) => {
+        fn $method(&self, req: &$req_ty) -> Result<$resp_ty> {
+            self.call_op(&TableRpcRequest::$req_var(*req))
+        }
+    };
+    ($method:ident, val, $req_var:ident, $req_ty:ty, $resp_ty:ty) => {
+        fn $method(&self, req: $req_ty) -> Result<$resp_ty> {
+            self.call_op(&TableRpcRequest::$req_var(req))
+        }
+    };
+}
+
+macro_rules! filter_client_port {
+    ($target:ident; $( $port:ident, $method:ident, $mode:ident, $req_var:ident, $req_ty:ty, $resp_var:ident, $resp_ty:ty, $kind:ident; )*) => {
+        $( filter_client_port!(@one $target, $port; $method, $mode, $req_var, $req_ty, $resp_ty); )*
+    };
+    (@one table, table; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rv, $rt, $pt); };
+    (@one scan, scan; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rv, $rt, $pt); };
+    (@one vector, vector; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rv, $rt, $pt); };
+    (@one stream, stream; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rv, $rt, $pt); };
+    (@one $a:ident, $b:ident; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => {};
+}
+
+macro_rules! impl_table_client_ports {
+    ($( $port:ident, $method:ident, $mode:ident, $req_var:ident, $req_ty:ty, $resp_var:ident, $resp_ty:ty, $kind:ident; )*) => {
+        impl TablePort for TableClient {
+            filter_client_port!(table; $( $port, $method, $mode, $req_var, $req_ty, $resp_var, $resp_ty, $kind; )*);
+
+            fn batch_get_snapshot(&self, entry: &BatchGetTableKeys) -> Result<BatchGetResp> {
+                self.batch_get(&BatchGetReq {
+                    tables: vec![entry.clone()],
+                    page_bytes: None,
+                })
+            }
+
+            fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
+                self.call_op(&TableRpcRequest::TransactWriteBefore(req.clone(), before_ms))
+            }
+
+            fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
+                Some(Arc::new(self.with_fences(fences)))
+            }
+        }
+
+        impl TableScanPort for TableClient {
+            filter_client_port!(scan; $( $port, $method, $mode, $req_var, $req_ty, $resp_var, $resp_ty, $kind; )*);
+
+            fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
+                Some(Arc::new(self.with_fences(fences)))
+            }
+        }
+
+        impl VectorSearchPort for TableClient {
+            filter_client_port!(vector; $( $port, $method, $mode, $req_var, $req_ty, $resp_var, $resp_ty, $kind; )*);
+
+            fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
+                let payload = encode_rpc_request(&TableRpcRequest::CompactVectors(req.clone()))?;
+                let raw = self.connection.raw_binary(
+                    table_wire::PATH_ADMIN,
+                    payload,
+                    MAX_WIRE_FRAME_BYTES,
+                )?;
+                decode_rpc_response(&raw)?.try_into()
+            }
+
+            fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
+                Some(Arc::new(self.with_fences(fences)))
+            }
+        }
+
+        impl StreamConsumerPort for TableClient {
+            filter_client_port!(stream; $( $port, $method, $mode, $req_var, $req_ty, $resp_var, $resp_ty, $kind; )*);
+        }
+    };
+}
+contracts::for_each_table_op!(impl_table_client_ports);
 
 impl DecisionPort for TableClient {
     fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
@@ -161,127 +256,6 @@ impl DecisionPort for TableClient {
         }
         self.call_op(&TableRpcRequest::Decision(request.clone()))
             .map_err(|_| Error::OutcomeUnknown("decision RPC failed".into()))
-    }
-}
-
-fn unexpected_resp() -> Error {
-    Error::Corruption("unexpected table RPC response variant".into())
-}
-
-impl TablePort for TableClient {
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.call_op(&TableRpcRequest::PutItem(req.clone()))
-    }
-
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.call_op(&TableRpcRequest::GetItem(req.clone()))
-    }
-
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.call_op(&TableRpcRequest::UpdateItem(req.clone()))
-    }
-
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.call_op(&TableRpcRequest::DeleteItem(req.clone()))
-    }
-
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.call_op(&TableRpcRequest::Query(req.clone()))
-    }
-
-    fn batch_get_snapshot(
-        &self,
-        entry: &contracts::table::BatchGetTableKeys,
-    ) -> Result<BatchGetResp> {
-        self.batch_get(&BatchGetReq {
-            tables: vec![entry.clone()],
-            page_bytes: None,
-        })
-    }
-
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.call_op(&TableRpcRequest::BatchGet(req.clone()))
-    }
-
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.call_op(&TableRpcRequest::BatchWrite(req.clone()))
-    }
-
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        self.call_op(&TableRpcRequest::TransactWrite(req.clone()))
-    }
-
-    fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
-        self.call_op(&TableRpcRequest::TransactWriteBefore(
-            req.clone(),
-            before_ms,
-        ))
-    }
-
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.call_op(&TableRpcRequest::PrepareTransact(req.clone()))
-    }
-
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.call_op(&TableRpcRequest::CommitTransact(*req))
-    }
-
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.call_op(&TableRpcRequest::AbortTransact(*req))
-    }
-
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.call_op(&TableRpcRequest::GetMetrics(table_id))
-    }
-
-    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
-        Some(Arc::new(self.with_fences(fences)))
-    }
-}
-
-impl TableScanPort for TableClient {
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.call_op(&TableRpcRequest::Scan(req.clone()))
-    }
-
-    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
-        Some(Arc::new(self.with_fences(fences)))
-    }
-}
-
-impl VectorSearchPort for TableClient {
-    fn vector_query(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {
-        self.call_op(&TableRpcRequest::VectorQuery(req.clone()))
-    }
-
-    fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-        let payload = encode_rpc_request(&TableRpcRequest::CompactVectors(req.clone()))?;
-        let raw =
-            self.connection
-                .raw_binary(table_wire::PATH_ADMIN, payload, MAX_WIRE_FRAME_BYTES)?;
-        decode_rpc_response(&raw)?.try_into()
-    }
-
-    fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
-        self.call_op(&TableRpcRequest::HybridQuery(req.clone()))
-    }
-
-    fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
-        self.call_op(&TableRpcRequest::MultiVectorQuery(req.clone()))
-    }
-
-    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
-        Some(Arc::new(self.with_fences(fences)))
-    }
-}
-
-impl StreamConsumerPort for TableClient {
-    fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp> {
-        self.call_op(&TableRpcRequest::PollCdc(*req))
-    }
-
-    fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {
-        self.call_op(&TableRpcRequest::ApplyGsiBatch(req.clone()))
     }
 }
 
@@ -307,14 +281,22 @@ impl PartitionDirectoryPort for TableClient {
     }
 }
 
-impl TableSplitPort for TableClient {
-    fn table_publication(&self, request: &[u8]) -> Result<Vec<u8>> {
-        match self.call_split(&table_wire::TableSplitRequest::Publication(
-            request.to_vec(),
-        ))? {
-            table_wire::TableSplitResponse::Publication(reply) => Ok(reply),
+macro_rules! split_call {
+    ($self:ident, $req:expr, $pat:pat => $out:expr) => {
+        match $self.call_split(&$req)? {
+            $pat => Ok($out),
             _ => Err(unexpected_resp()),
         }
+    };
+}
+
+impl TableSplitPort for TableClient {
+    fn table_publication(&self, request: &[u8]) -> Result<Vec<u8>> {
+        split_call!(
+            self,
+            table_wire::TableSplitRequest::Publication(request.to_vec()),
+            table_wire::TableSplitResponse::Publication(reply) => reply
+        )
     }
 
     fn find_median_split_key(
@@ -323,14 +305,15 @@ impl TableSplitPort for TableClient {
         start_pk: &[u8],
         end_pk: Option<&[u8]>,
     ) -> Result<Option<Vec<u8>>> {
-        match self.call_split(&table_wire::TableSplitRequest::FindMedianSplitKey {
-            table_id,
-            start_pk: start_pk.to_vec(),
-            end_pk: end_pk.map(<[u8]>::to_vec),
-        })? {
-            table_wire::TableSplitResponse::MedianSplitKey(key) => Ok(key),
-            _ => Err(unexpected_resp()),
-        }
+        split_call!(
+            self,
+            table_wire::TableSplitRequest::FindMedianSplitKey {
+                table_id,
+                start_pk: start_pk.to_vec(),
+                end_pk: end_pk.map(<[u8]>::to_vec),
+            },
+            table_wire::TableSplitResponse::MedianSplitKey(key) => key
+        )
     }
 
     fn export_range_snapshot(
@@ -339,14 +322,15 @@ impl TableSplitPort for TableClient {
         start_pk: &[u8],
         end_pk: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        match self.call_split(&table_wire::TableSplitRequest::ExportRangeSnapshot {
-            table_id,
-            start_pk: start_pk.to_vec(),
-            end_pk: end_pk.map(<[u8]>::to_vec),
-        })? {
-            table_wire::TableSplitResponse::RangeSnapshot(bytes) => Ok(bytes),
-            _ => Err(unexpected_resp()),
-        }
+        split_call!(
+            self,
+            table_wire::TableSplitRequest::ExportRangeSnapshot {
+                table_id,
+                start_pk: start_pk.to_vec(),
+                end_pk: end_pk.map(<[u8]>::to_vec),
+            },
+            table_wire::TableSplitResponse::RangeSnapshot(bytes) => bytes
+        )
     }
 
     fn export_range_snapshot_page(
@@ -358,73 +342,79 @@ impl TableSplitPort for TableClient {
         max_page_bytes: usize,
     ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
         let max_page_bytes = u32::try_from(max_page_bytes.max(1)).unwrap_or(u32::MAX);
-        match self.call_split(&table_wire::TableSplitRequest::ExportRangeSnapshotPage {
-            table_id,
-            start_pk: start_pk.to_vec(),
-            end_pk: end_pk.map(<[u8]>::to_vec),
-            after_key: after_key.map(<[u8]>::to_vec),
-            max_page_bytes,
-        })? {
+        split_call!(
+            self,
+            table_wire::TableSplitRequest::ExportRangeSnapshotPage {
+                table_id,
+                start_pk: start_pk.to_vec(),
+                end_pk: end_pk.map(<[u8]>::to_vec),
+                after_key: after_key.map(<[u8]>::to_vec),
+                max_page_bytes,
+            },
             table_wire::TableSplitResponse::RangeSnapshotPage {
                 bytes,
                 next_after_key,
-            } => Ok((bytes, next_after_key)),
-            _ => Err(unexpected_resp()),
-        }
+            } => (bytes, next_after_key)
+        )
     }
 
     fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
-        match self.call_split(&table_wire::TableSplitRequest::ImportRangeSnapshot {
-            bytes: bytes.to_vec(),
-            op_id,
-        })? {
-            table_wire::TableSplitResponse::ImportedRows(rows) => Ok(rows as usize),
-            _ => Err(unexpected_resp()),
-        }
+        split_call!(
+            self,
+            table_wire::TableSplitRequest::ImportRangeSnapshot {
+                bytes: bytes.to_vec(),
+                op_id,
+            },
+            table_wire::TableSplitResponse::ImportedRows(rows) => rows as usize
+        )
     }
 
     fn split_gsi(
         &self,
         req: &contracts::table::SplitGsiRequest,
     ) -> Result<contracts::table::SplitGsiReply> {
-        match self.call_split(&table_wire::TableSplitRequest::Gsi(req.clone()))? {
-            table_wire::TableSplitResponse::Gsi(reply) => Ok(reply),
-            _ => Err(unexpected_resp()),
-        }
+        split_call!(
+            self,
+            table_wire::TableSplitRequest::Gsi(req.clone()),
+            table_wire::TableSplitResponse::Gsi(reply) => reply
+        )
     }
+
     fn seal_split_range(&self, req: &contracts::table::SplitSealReq) -> Result<u64> {
-        match self.call_split(&table_wire::TableSplitRequest::SealSplitRange(req.clone()))? {
-            table_wire::TableSplitResponse::SealedEpoch(epoch) => Ok(epoch),
-            _ => Err(unexpected_resp()),
-        }
+        split_call!(
+            self,
+            table_wire::TableSplitRequest::SealSplitRange(req.clone()),
+            table_wire::TableSplitResponse::SealedEpoch(epoch) => epoch
+        )
     }
 
     fn purge_fenced_out_split_range(
         &self,
         req: &contracts::table::SplitPurgeReq,
     ) -> Result<contracts::table::SplitPurgePage> {
-        match self.call_split(&table_wire::TableSplitRequest::PurgeFencedOutSplitRange(
-            req.clone(),
-        ))? {
-            table_wire::TableSplitResponse::PurgedPage(page) => Ok(page),
-            _ => Err(unexpected_resp()),
-        }
+        split_call!(
+            self,
+            table_wire::TableSplitRequest::PurgeFencedOutSplitRange(req.clone()),
+            table_wire::TableSplitResponse::PurgedPage(page) => page
+        )
     }
 
     fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
-        match self.call_split(&table_wire::TableSplitRequest::SyncTableSchema {
-            schema: Box::new(schema.clone()),
-        })? {
-            table_wire::TableSplitResponse::Ack => Ok(()),
-            _ => Err(unexpected_resp()),
-        }
+        split_call!(
+            self,
+            table_wire::TableSplitRequest::SyncTableSchema {
+                schema: Box::new(schema.clone()),
+            },
+            table_wire::TableSplitResponse::Ack => ()
+        )
     }
 
     fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
-        match self.call_split(&table_wire::TableSplitRequest::DropTableSchema { table_id })? {
-            table_wire::TableSplitResponse::Ack => Ok(()),
-            _ => Err(unexpected_resp()),
-        }
+        split_call!(
+            self,
+            table_wire::TableSplitRequest::DropTableSchema { table_id },
+            table_wire::TableSplitResponse::Ack => ()
+        )
     }
 }
 
@@ -479,21 +469,6 @@ impl TableDdlPort for TableClient {
     fn delete_table(&self, table_id: TableId) -> Result<()> {
         table_id.validate()?;
         self.call_op(&TableRpcRequest::DeleteTable(table_id))
-    }
-}
-
-use contracts::table::kv_branch::{Binding, KvBranchPort, Operation, Read, Selector};
-
-impl TableClient {
-    fn kv_call(&self, operation: Operation, body: Option<TableRpcRequest>) -> Result<Vec<u8>> {
-        if !self.is_platform {
-            return Err(Error::Unauthorized);
-        }
-        self.connection.raw_binary(
-            table_wire::PATH_PLATFORM_RPC,
-            operation.encode(body)?,
-            MAX_PLATFORM_WIRE_FRAME_BYTES,
-        )
     }
 }
 

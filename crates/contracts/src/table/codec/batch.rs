@@ -1,5 +1,7 @@
 //! Exact BatchGet response accounting using the wire encoder.
-use super::{TableRpcResponse, Writer, encode_rpc_response, frame_cap_for_item_limit};
+use super::{
+    TableRpcResponse, Writer, encode_rpc_response, frame::WireCodec, frame_cap_for_item_limit,
+};
 use crate::table::{BatchGetReq, BatchGetResp, BatchGetTableItems, Item, MAX_PLATFORM_ITEM_BYTES};
 use model::{Error, Result};
 
@@ -52,11 +54,7 @@ impl BatchGetBudget {
         let mut suffix = Vec::new();
         for key in req.tables.iter().flat_map(|t| &t.keys).rev() {
             suffix.push(buf);
-            Writer {
-                buf: &mut buf,
-                max_item_bytes,
-            }
-            .write_key(key)?;
+            key.wire_encode(&mut Writer::into_sink(&mut buf, max_item_bytes))?;
         }
         if overhead + buf > limit {
             return Err(Error::InvalidArgument(
@@ -83,11 +81,7 @@ impl BatchGetBudget {
     /// Measure once per distinct projected row, including nested value framing.
     pub fn item_bytes(item: &Item) -> Result<usize> {
         let mut buf = 0usize;
-        Writer {
-            buf: &mut buf,
-            max_item_bytes: MAX_PLATFORM_ITEM_BYTES,
-        }
-        .write_item(item)?;
+        Writer::into_sink(&mut buf, MAX_PLATFORM_ITEM_BYTES).write_item(item)?;
         Ok(buf)
     }
 
@@ -135,11 +129,8 @@ impl BatchGetBudget {
         key: &crate::table::TableKey,
     ) -> Result<usize> {
         let mut bytes = 0usize;
-        Writer {
-            buf: &mut bytes,
-            max_item_bytes: MAX_PLATFORM_ITEM_BYTES,
-        }
-        .write_batch_entry(entry, std::slice::from_ref(key))?;
+        Writer::into_sink(&mut bytes, MAX_PLATFORM_ITEM_BYTES)
+            .write_batch_entry(entry, std::slice::from_ref(key))?;
         Ok(bytes)
     }
 
