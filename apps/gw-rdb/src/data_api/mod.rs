@@ -261,7 +261,8 @@ impl RdsDataApiApp {
             tx_token.as_ref(),
         )?;
 
-        let (rewritten_sql, ordered_names) = rewrite_named_sql(&req.sql);
+        let record_format = result_cap::validate_execute_options(&req)?;
+        let (rewritten_sql, ordered_names) = rewrite_named_sql(&req.sql)?;
         let values = bind_parameters(&ordered_names, &req.parameters)?;
 
         let res = tokio::time::timeout(
@@ -273,7 +274,7 @@ impl RdsDataApiApp {
         .map_err(|_| DataApiError::timeout("SQL statement execution timed out"))?
         .map_err(DataApiError::from_rdb_error)?;
 
-        result_cap::encode_execute_response(&req, &session.schema, &res, cap)
+        result_cap::encode_execute_response(&req, record_format, &session.schema, &res, cap)
     }
 
     async fn handle_batch_execute(
@@ -327,7 +328,7 @@ impl RdsDataApiApp {
             tx_token.as_ref(),
         )?;
 
-        let (rewritten_sql, ordered_names) = rewrite_named_sql(&req.sql);
+        let (rewritten_sql, ordered_names) = rewrite_named_sql(&req.sql)?;
         let mut bound_sets = Vec::with_capacity(req.parameter_sets.len());
         for set in &req.parameter_sets {
             bound_sets.push(bind_parameters(&ordered_names, set)?);
