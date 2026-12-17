@@ -32,6 +32,7 @@ bytes.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "macros"], optional = true }
 
 [dev-dependencies]
+model = { path = "../model", features = ["test-support"] }
 serde_yaml_ng.workspace = true
 
 [lints]
