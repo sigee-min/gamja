@@ -139,7 +139,7 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl jq python3 && rm -rf /var/lib/apt/lists/* \\
     && groupadd --gid 10001 gamja \\
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /run/gamja --shell /usr/sbin/nologin gamja \\
-    && install -d -o 10001 -g 10001 -m 0750 /var/lib/gamja/controller /run/gamja \\
+    && install -d -o 10001 -g 10001 -m 0750 /var/lib/gamja/controller /var/lib/gamja/data /run/gamja/pki \\
     && install -d -m 0755 /etc/gamja /etc/gamja-controller
 COPY ${_bin_name} /usr/local/bin/${_bin_name}
 USER 10001:10001
@@ -566,6 +566,9 @@ EOF
     --set fullnameOverride=gamja \
     --set storage.capacity=2Gi \
     --set storage.imageCapacityBytes=1073741824 \
+    --set agent.securityContext.runAsUser=10001 \
+    --set agent.securityContext.runAsGroup=10001 \
+    --set agent.securityContext.fsGroup=10001 \
     --set daemon.enabled=false \
     --set formatJob.enabled=true \
     --set formatJob.acknowledgeDataDestruction=true \
@@ -585,6 +588,9 @@ EOF
     --set fullnameOverride=gamja \
     --set storage.capacity=2Gi \
     --set storage.imageCapacityBytes=1073741824 \
+    --set agent.securityContext.runAsUser=10001 \
+    --set agent.securityContext.runAsGroup=10001 \
+    --set agent.securityContext.fsGroup=10001 \
     --set "connection.controllerCaPin=${CONTROLLER_CA_PIN}" \
     --set auth.oidc.enabled=false \
     --set auth.bootstrapAdminPasswordEnv=GAMJA_BOOTSTRAP_ADMIN_PASSWORD \
