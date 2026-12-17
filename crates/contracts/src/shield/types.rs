@@ -636,6 +636,18 @@ mod tests {
         Ok(())
     }
 
+    fn assert_flat_wire_and_deny_unknown<T>(val: &T, expected: serde_json::Value)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let json = serde_json::to_value(val).unwrap();
+        assert_eq!(json, expected);
+        assert_eq!(&serde_json::from_value::<T>(json.clone()).unwrap(), val);
+        let mut bad = json;
+        bad["unknown"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<T>(bad).is_err());
+    }
+
     #[test]
     fn worm_lock_cloud_event_and_definite_ransomware_boundaries() -> Result<()> {
         let lock = WormLockRecord {
@@ -659,9 +671,8 @@ mod tests {
                 && lock.can_expire_at(2_500_000)
         );
         // Verify flattened wire JSON matches Dashboard Web persisted shape exactly.
-        let lock_json = serde_json::to_value(&lock).unwrap();
-        assert_eq!(
-            lock_json,
+        assert_flat_wire_and_deny_unknown(
+            &lock,
             serde_json::json!({
                 "lock_id": "worm-001",
                 "scope": "bucket:finance",
@@ -673,18 +684,8 @@ mod tests {
                 "reason": "ransomware suspected",
                 "principal_id": "user:alice",
                 "sealed_by": "native-decision-engine"
-            })
+            }),
         );
-        assert_eq!(
-            serde_json::from_value::<WormLockRecord>(lock_json.clone()).unwrap(),
-            lock
-        );
-        let mut bad_lock_json = lock_json;
-        bad_lock_json
-            .as_object_mut()
-            .unwrap()
-            .insert("unknown".into(), serde_json::json!(1));
-        assert!(serde_json::from_value::<WormLockRecord>(bad_lock_json).is_err());
 
         let base = RansomwareAlertPayload {
             principal_id: "user:mallory".into(),
@@ -741,9 +742,8 @@ mod tests {
             quarantined_at_ms: 1_000_010,
             quarantined_by: "native-decision-engine".into(),
         };
-        let qp_json = serde_json::to_value(&qp).unwrap();
-        assert_eq!(
-            qp_json,
+        assert_flat_wire_and_deny_unknown(
+            &qp,
             serde_json::json!({
                 "principal_id": "user:mallory",
                 "reason": "ransomware burst",
@@ -751,18 +751,8 @@ mod tests {
                 "worm_lock_id": "worm-001",
                 "quarantined_at_ms": 1_000_010,
                 "quarantined_by": "native-decision-engine"
-            })
+            }),
         );
-        assert_eq!(
-            serde_json::from_value::<QuarantinedPrincipal>(qp_json.clone()).unwrap(),
-            qp
-        );
-        let mut bad_qp_json = qp_json;
-        bad_qp_json
-            .as_object_mut()
-            .unwrap()
-            .insert("unknown".into(), serde_json::json!(true));
-        assert!(serde_json::from_value::<QuarantinedPrincipal>(bad_qp_json).is_err());
 
         ShieldStatusReply {
             policy_revision: 0_u64,

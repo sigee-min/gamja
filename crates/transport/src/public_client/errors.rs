@@ -534,70 +534,48 @@ mod tests {
         for (sqs_code, short_type, expected, is_not_found, is_conflict) in cases {
             let status = StatusCode::from_u16(sqs_code.http_status()).unwrap();
             let query_error_hdr = format!("{};{}", sqs_code.aws_code(), sqs_code.fault_type());
-
-            // 1. SQS awsJson1_0 with both x-amzn-query-error and JSON __type.
-            let json_body = serde_json::json!({
-                "__type": short_type,
-                "message": "queue failure detail"
-            })
-            .to_string();
-            let json_resp = response(
-                status,
-                &[
-                    (header::CONTENT_TYPE.as_str(), "application/x-amz-json-1.0"),
-                    ("x-amzn-query-error", &query_error_hdr),
-                ],
-                json_body.clone(),
-            );
-            assert_eq!(
-                PublicApiError::from_response(ServiceId::Sqs, &json_resp),
-                PublicApiError::Response {
-                    status,
-                    code: expected,
-                }
-            );
-
-            // 2. SQS awsJson1_0 body only (without x-amzn-query-error header).
-            let json_body_only = response(
-                status,
-                &[(header::CONTENT_TYPE.as_str(), "application/x-amz-json-1.0")],
-                json_body,
-            );
-            assert_eq!(
-                PublicApiError::from_response(ServiceId::Sqs, &json_body_only),
-                PublicApiError::Response {
-                    status,
-                    code: expected,
-                }
-            );
-
-            // 3. SQS Legacy Query XML (<ErrorResponse><Error><Code>...).
+            let json_body =
+                serde_json::json!({"__type": short_type, "message": "queue failure detail"})
+                    .to_string();
             let xml_body = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
 <ErrorResponse xmlns=\"http://queue.amazonaws.com/doc/2012-11-05/\">\
-<Error>\
-<Type>{}</Type>\
-<Code>{}</Code>\
-<Message>queue failure detail</Message>\
-<Detail/>\
-</Error>\
-<RequestId>req-1</RequestId>\
-</ErrorResponse>",
+<Error><Type>{}</Type><Code>{}</Code><Message>queue failure detail</Message><Detail/></Error>\
+<RequestId>req-1</RequestId></ErrorResponse>",
                 sqs_code.fault_type(),
                 sqs_code.aws_code()
             );
-            let xml_resp = response(
-                status,
-                &[(header::CONTENT_TYPE.as_str(), "text/xml; charset=utf-8")],
-                xml_body,
-            );
-            assert_eq!(
-                PublicApiError::from_response(ServiceId::Sqs, &xml_resp),
-                PublicApiError::Response {
-                    status,
-                    code: expected,
-                }
-            );
+            let ct = header::CONTENT_TYPE.as_str();
+            for (form, resp) in [
+                (
+                    "json+hdr",
+                    response(
+                        status,
+                        &[
+                            (ct, "application/x-amz-json-1.0"),
+                            ("x-amzn-query-error", &query_error_hdr),
+                        ],
+                        json_body.clone(),
+                    ),
+                ),
+                (
+                    "json-only",
+                    response(status, &[(ct, "application/x-amz-json-1.0")], json_body),
+                ),
+                (
+                    "query-xml",
+                    response(status, &[(ct, "text/xml; charset=utf-8")], xml_body),
+                ),
+            ] {
+                assert_eq!(
+                    PublicApiError::from_response(ServiceId::Sqs, &resp),
+                    PublicApiError::Response {
+                        status,
+                        code: expected,
+                    },
+                    "{short_type}/{form}"
+                );
+            }
             assert_eq!(expected.is_not_found(), is_not_found);
             assert_eq!(expected.is_conflict(), is_conflict);
         }
@@ -605,6 +583,7 @@ mod tests {
 
     #[test]
     fn decodes_s3_ecr_lambda_rds_and_id_vault_fixtures() {
+        let ct = header::CONTENT_TYPE.as_str();
         // S3 REST XML absence & conflict.
         for (xml_code, expected) in [
             ("NoSuchBucket", AwsErrorCode::NoSuchBucket),
@@ -622,131 +601,114 @@ mod tests {
             let xml = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{xml_code}</Code><Message>detail</Message></Error>"
             );
-            let resp = response(
-                StatusCode::CONFLICT,
-                &[(header::CONTENT_TYPE.as_str(), "application/xml")],
-                xml,
-            );
+            let resp = response(StatusCode::CONFLICT, &[(ct, "application/xml")], xml);
             assert_eq!(
                 PublicApiError::from_response(ServiceId::S3, &resp),
                 PublicApiError::Response {
                     status: StatusCode::CONFLICT,
                     code: expected,
-                }
+                },
+                "s3-xml/{xml_code}"
             );
         }
 
-        // S3 HEAD 404 with empty body maps to NotFound.
-        let s3_head_404 = response(StatusCode::NOT_FOUND, &[], Bytes::new());
-        assert_eq!(
-            PublicApiError::from_response(ServiceId::S3, &s3_head_404),
-            PublicApiError::Response {
-                status: StatusCode::NOT_FOUND,
-                code: AwsErrorCode::NotFound,
+        // S3 HEAD 404, Lambda/RDS REST JSON, ECR/SecretsManager JSON 1.1, PKI JSON, and HTML proxy.
+        type FixtureRow<'a> = (
+            &'static str,
+            ServiceId,
+            StatusCode,
+            &'a [(&'a str, &'a str)],
+            &'static str,
+            AwsErrorCode,
+        );
+        let fixtures: [FixtureRow<'_>; 8] = [
+            (
+                "s3-head-404",
+                ServiceId::S3,
+                StatusCode::NOT_FOUND,
+                &[],
+                "",
+                AwsErrorCode::NotFound,
+            ),
+            (
+                "lambda-conflict",
+                ServiceId::Lambda,
+                StatusCode::CONFLICT,
+                &[
+                    (ct, "application/json"),
+                    (
+                        "x-amzn-errortype",
+                        "ResourceConflictException:http://internal.amazon.com/coral/",
+                    ),
+                ],
+                r#"{"message":"function already exists"}"#,
+                AwsErrorCode::ResourceConflictException,
+            ),
+            (
+                "rds-not-found",
+                ServiceId::RdsData,
+                StatusCode::NOT_FOUND,
+                &[
+                    (ct, "application/json"),
+                    ("x-amzn-errortype", "NotFoundException"),
+                ],
+                r#"{"message":"cluster missing"}"#,
+                AwsErrorCode::NotFoundException,
+            ),
+            (
+                "ecr-exists",
+                ServiceId::Ecr,
+                StatusCode::BAD_REQUEST,
+                &[(ct, "application/x-amz-json-1.1")],
+                r#"{"__type":"RepositoryAlreadyExistsException","message":"exists"}"#,
+                AwsErrorCode::RepositoryAlreadyExistsException,
+            ),
+            (
+                "ecr-missing",
+                ServiceId::Ecr,
+                StatusCode::BAD_REQUEST,
+                &[(ct, "application/x-amz-json-1.1")],
+                r#"{"__type":"RepositoryNotFoundException","message":"missing"}"#,
+                AwsErrorCode::RepositoryNotFoundException,
+            ),
+            (
+                "sm-exists",
+                ServiceId::SecretsManager,
+                StatusCode::CONFLICT,
+                &[(ct, "application/x-amz-json-1.1")],
+                r#"{"__type":"ResourceExistsException","message":"secret exists"}"#,
+                AwsErrorCode::ResourceExistsException,
+            ),
+            (
+                "pki-conflict",
+                ServiceId::Pki,
+                StatusCode::CONFLICT,
+                &[(ct, "application/json")],
+                r#"{"__type":"Conflict","message":"role exists"}"#,
+                AwsErrorCode::Conflict,
+            ),
+            (
+                "html-proxy",
+                ServiceId::S3,
+                StatusCode::BAD_GATEWAY,
+                &[(ct, "text/html; charset=utf-8")],
+                "<html><Error><Code>NoSuchBucket</Code></Error>secret-leak-marker</html>",
+                AwsErrorCode::Unknown,
+            ),
+        ];
+        for (case, svc, status, headers, body, expected_code) in fixtures {
+            let err = PublicApiError::from_response(svc, &response(status, headers, body));
+            assert_eq!(
+                err,
+                PublicApiError::Response {
+                    status,
+                    code: expected_code,
+                },
+                "{case}"
+            );
+            if case == "html-proxy" {
+                assert!(!format!("{err:?} {err}").contains("secret-leak-marker"));
             }
-        );
-
-        // Lambda & RDS Data REST JSON via x-amzn-errortype.
-        let lambda_conflict = response(
-            StatusCode::CONFLICT,
-            &[
-                (header::CONTENT_TYPE.as_str(), "application/json"),
-                (
-                    "x-amzn-errortype",
-                    "ResourceConflictException:http://internal.amazon.com/coral/",
-                ),
-            ],
-            r#"{"message":"function already exists"}"#,
-        );
-        assert_eq!(
-            PublicApiError::from_response(ServiceId::Lambda, &lambda_conflict),
-            PublicApiError::Response {
-                status: StatusCode::CONFLICT,
-                code: AwsErrorCode::ResourceConflictException,
-            }
-        );
-        let rds_not_found = response(
-            StatusCode::NOT_FOUND,
-            &[
-                (header::CONTENT_TYPE.as_str(), "application/json"),
-                ("x-amzn-errortype", "NotFoundException"),
-            ],
-            r#"{"message":"cluster missing"}"#,
-        );
-        assert_eq!(
-            PublicApiError::from_response(ServiceId::RdsData, &rds_not_found),
-            PublicApiError::Response {
-                status: StatusCode::NOT_FOUND,
-                code: AwsErrorCode::NotFoundException,
-            }
-        );
-
-        // ECR JSON 1.1 absence & conflict.
-        let ecr_exists = response(
-            StatusCode::BAD_REQUEST,
-            &[(header::CONTENT_TYPE.as_str(), "application/x-amz-json-1.1")],
-            r#"{"__type":"RepositoryAlreadyExistsException","message":"exists"}"#,
-        );
-        assert_eq!(
-            PublicApiError::from_response(ServiceId::Ecr, &ecr_exists),
-            PublicApiError::Response {
-                status: StatusCode::BAD_REQUEST,
-                code: AwsErrorCode::RepositoryAlreadyExistsException,
-            }
-        );
-        let ecr_missing = response(
-            StatusCode::BAD_REQUEST,
-            &[(header::CONTENT_TYPE.as_str(), "application/x-amz-json-1.1")],
-            r#"{"__type":"RepositoryNotFoundException","message":"missing"}"#,
-        );
-        assert_eq!(
-            PublicApiError::from_response(ServiceId::Ecr, &ecr_missing),
-            PublicApiError::Response {
-                status: StatusCode::BAD_REQUEST,
-                code: AwsErrorCode::RepositoryNotFoundException,
-            }
-        );
-
-        // SecretsManager / KMS (id-vault) conflict & native PKI/SSH conflict.
-        let sm_exists = response(
-            StatusCode::CONFLICT,
-            &[(header::CONTENT_TYPE.as_str(), "application/x-amz-json-1.1")],
-            r#"{"__type":"ResourceExistsException","message":"secret exists"}"#,
-        );
-        assert_eq!(
-            PublicApiError::from_response(ServiceId::SecretsManager, &sm_exists),
-            PublicApiError::Response {
-                status: StatusCode::CONFLICT,
-                code: AwsErrorCode::ResourceExistsException,
-            }
-        );
-        let pki_conflict = response(
-            StatusCode::CONFLICT,
-            &[(header::CONTENT_TYPE.as_str(), "application/json")],
-            r#"{"__type":"Conflict","message":"role exists"}"#,
-        );
-        assert_eq!(
-            PublicApiError::from_response(ServiceId::Pki, &pki_conflict),
-            PublicApiError::Response {
-                status: StatusCode::CONFLICT,
-                code: AwsErrorCode::Conflict,
-            }
-        );
-
-        // Non-JSON/non-XML proxy responses do not misparse HTML and never leak body text.
-        let html_proxy = response(
-            StatusCode::BAD_GATEWAY,
-            &[(header::CONTENT_TYPE.as_str(), "text/html; charset=utf-8")],
-            "<html><Error><Code>NoSuchBucket</Code></Error>secret-leak-marker</html>",
-        );
-        let html_err = PublicApiError::from_response(ServiceId::S3, &html_proxy);
-        assert_eq!(
-            html_err,
-            PublicApiError::Response {
-                status: StatusCode::BAD_GATEWAY,
-                code: AwsErrorCode::Unknown,
-            }
-        );
-        assert!(!format!("{html_err:?} {html_err}").contains("secret-leak-marker"));
+        }
     }
 }

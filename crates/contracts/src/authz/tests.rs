@@ -1,6 +1,10 @@
 use super::*;
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 
+const ALLOW: Decision = Decision::Allow;
+const DENY: Decision = Decision::Deny(DenyReason::IMPLICIT_DENY);
+const XDENY: Decision = Decision::Deny(DenyReason::EXPLICIT_DENY);
+
 fn role_principal(ns: &str, role: &str, session: &str) -> Principal {
     Principal::authenticated(AuthenticatedPrincipalSpec {
         kind: PrincipalKind::RoleSession,
@@ -40,6 +44,40 @@ fn doc(id: &str, ns: &str, kind: PolicyKind, json: &str) -> AuthzDoc {
         kind,
         policy: Arc::new(compile_policy(json, kind).unwrap()),
     }
+}
+
+fn managed_set(id: &str, ns: &str, json: &str) -> EffectiveSet {
+    EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![doc(id, ns, PolicyKind::Managed, json)],
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+fn peer_principal(role: &str, node_id: &str, with_role_name: bool) -> Principal {
+    Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::Peer,
+        arn: format!("arn:gamja:peer:::{role}/{node_id}"),
+        namespace: "root".into(),
+        userid: format!("{role}/{node_id}"),
+        role_name: with_role_name.then(|| role.into()),
+        role_session_name: None,
+        source_identity: None,
+        issuer: None,
+        sub: None,
+        aud: vec![],
+        tags: BTreeMap::new(),
+        transitive_tag_keys: vec![],
+        claims: BTreeMap::new(),
+        auth_method: AuthMethod::PeerMtls,
+        expires_at: None,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: Some(node_id.into()),
+    })
+    .unwrap()
 }
 
 /// Evaluate `effective` with both `NoTrace` and `Recorder`, asserting identical decisions
@@ -781,29 +819,7 @@ fn builtin_peer_policies_match_all_roles_routes_and_state_namespaces() {
             ..Default::default()
         })
         .unwrap();
-        let peer = Principal::authenticated(AuthenticatedPrincipalSpec {
-            kind: PrincipalKind::Peer,
-            arn: format!("arn:gamja:peer:::{role}/node-1"),
-            namespace: "root".into(),
-            userid: format!("{role}/node-1"),
-            role_name: None,
-            role_session_name: None,
-            source_identity: None,
-            issuer: None,
-            sub: None,
-            aud: vec![],
-            tags: BTreeMap::new(),
-            transitive_tag_keys: vec![],
-            claims: BTreeMap::new(),
-            auth_method: AuthMethod::PeerMtls,
-            expires_at: None,
-            revocation_epoch: None,
-            scim_active: true,
-            access_key_id: None,
-            service_account_id: None,
-            peer_node_id: Some("node-1".into()),
-        })
-        .unwrap();
+        let peer = peer_principal(role, "node-1", false);
 
         // Legacy /v1/state route and peer:State{Read,Write} actions are purged for all roles.
         assert!(
@@ -857,6 +873,9 @@ fn builtin_peer_policies_match_all_roles_routes_and_state_namespaces() {
 
 #[test]
 fn email_verified_condition_and_platform_table_peer_policies() {
+    const R: &str = "peer:PlatformTableRead";
+    const W: &str = "peer:PlatformTableWrite";
+
     let trust_pol = compile_policy(
         r#"{"Version":"2012-10-17","Statement":[
             {"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity",
@@ -865,423 +884,177 @@ fn email_verified_condition_and_platform_table_peer_policies() {
         PolicyKind::RoleTrust,
     )
     .unwrap();
-    let p_unverified = role_principal("acme", "reader", "s1");
-    assert_eq!(
-        eval_trust_both(
-            &trust_pol,
-            "acme",
-            &RequestContext::new(
-                &p_unverified,
-                "sts:AssumeRoleWithWebIdentity",
-                "arn:gamja:iam::acme:role/reader",
-                100,
-            ),
-        ),
-        Decision::Deny(DenyReason::IMPLICIT_DENY)
-    );
-    assert_eq!(
-        eval_trust_both(
-            &trust_pol,
-            "acme",
-            &RequestContext::new(
-                &p_unverified,
-                "sts:AssumeRoleWithWebIdentity",
-                "arn:gamja:iam::acme:role/reader",
-                100,
-            )
-            .with_email_verified(Some(true)),
-        ),
-        Decision::Allow
-    );
-
-    let mut verified_claims_spec = AuthenticatedPrincipalSpec {
-        kind: PrincipalKind::RoleSession,
-        arn: "arn:gamja:sts::acme:assumed-role/reader/s2".into(),
-        namespace: "acme".into(),
-        userid: "reader:s2".into(),
-        role_name: Some("reader".into()),
-        role_session_name: Some("s2".into()),
-        source_identity: None,
-        issuer: Some("https://idp.example.com".into()),
-        sub: Some("u-1".into()),
-        aud: vec![],
-        tags: BTreeMap::new(),
-        transitive_tag_keys: vec![],
-        claims: BTreeMap::from([("email_verified".into(), vec!["true".into()])]),
-        auth_method: AuthMethod::OidcBearer,
-        expires_at: None,
-        revocation_epoch: None,
-        scim_active: true,
-        access_key_id: None,
-        service_account_id: None,
-        peer_node_id: None,
-    };
-    let p_claim = Principal::authenticated(verified_claims_spec.clone()).unwrap();
-    assert_eq!(
-        eval_trust_both(
-            &trust_pol,
-            "acme",
-            &RequestContext::new(
-                &p_claim,
-                "sts:AssumeRoleWithWebIdentity",
-                "arn:gamja:iam::acme:role/reader",
-                100,
-            ),
-        ),
-        Decision::Allow
-    );
-    verified_claims_spec
-        .claims
-        .insert("email_verified".into(), vec!["false".into()]);
-    let p_claim_false = Principal::authenticated(verified_claims_spec).unwrap();
-    assert_eq!(
-        eval_trust_both(
-            &trust_pol,
-            "acme",
-            &RequestContext::new(
-                &p_claim_false,
-                "sts:AssumeRoleWithWebIdentity",
-                "arn:gamja:iam::acme:role/reader",
-                100,
-            ),
-        ),
-        Decision::Deny(DenyReason::IMPLICIT_DENY)
-    );
-
-    // Verify PEER_POLICIES platform-table ACL matrix across Stage 2 roles.
-    let check_peer = |role: &str, action: &str, service: &str, table: &str| -> bool {
-        let pol = builtin::peer_policy_for_role_name(role).expect("missing peer policy");
-        let set = EffectiveSet::build(EffectiveSetInput {
-            identity_docs: vec![AuthzDoc {
-                doc_id: format!("peer-{role}"),
-                authoring_namespace: "root".into(),
-                kind: PolicyKind::Managed,
-                policy: pol,
-            }],
-            ..Default::default()
-        })
-        .unwrap();
-        let peer = Principal::authenticated(AuthenticatedPrincipalSpec {
-            kind: PrincipalKind::Peer,
-            arn: format!("arn:gamja:peer:::{role}/n1"),
-            namespace: "root".into(),
-            userid: format!("{role}/n1"),
-            role_name: Some(role.into()),
-            role_session_name: None,
+    let claim_principal = |claim_val: &str| {
+        Principal::authenticated(AuthenticatedPrincipalSpec {
+            kind: PrincipalKind::RoleSession,
+            arn: "arn:gamja:sts::acme:assumed-role/reader/s2".into(),
+            namespace: "acme".into(),
+            userid: "reader:s2".into(),
+            role_name: Some("reader".into()),
+            role_session_name: Some("s2".into()),
             source_identity: None,
-            issuer: None,
-            sub: None,
+            issuer: Some("https://idp.example.com".into()),
+            sub: Some("u-1".into()),
             aud: vec![],
             tags: BTreeMap::new(),
             transitive_tag_keys: vec![],
-            claims: BTreeMap::new(),
-            auth_method: AuthMethod::PeerMtls,
+            claims: BTreeMap::from([("email_verified".into(), vec![claim_val.into()])]),
+            auth_method: AuthMethod::OidcBearer,
             expires_at: None,
             revocation_epoch: None,
             scim_active: true,
             access_key_id: None,
             service_account_id: None,
-            peer_node_id: Some("n1".into()),
+            peer_node_id: None,
         })
-        .unwrap();
-        let res = format!("arn:gamja:platform-table:::service/{service}/{table}");
-        eval_both(&set, &RequestContext::new(&peer, action, &res, 100)).is_allow()
+        .unwrap()
     };
-
-    assert!(check_peer(
-        "id-vault",
-        "peer:PlatformTableWrite",
-        "idp",
-        "_gamja.idp.directory"
-    ));
-    assert!(check_peer(
-        "id-vault",
-        "peer:PlatformTableWrite",
-        "vault",
-        "_gamja.vault.secrets"
-    ));
-    assert!(check_peer(
-        "id-vault",
-        "peer:PlatformTableWrite",
-        "auth",
-        "_gamja.auth.sessions"
-    ));
-    assert!(!check_peer(
-        "id-vault",
-        "peer:PlatformTableRead",
-        "s3",
-        "_gamja.s3.multipart"
-    ));
-
-    assert!(check_peer(
-        "gateway-table",
-        "peer:PlatformTableRead",
-        "auth",
-        "_gamja.auth.policies"
-    ));
-    assert!(check_peer(
-        "gateway-table",
-        "peer:PlatformTableRead",
-        "shield",
-        "_gamja.shield.events"
-    ));
-    assert!(!check_peer(
-        "gateway-table",
-        "peer:PlatformTableWrite",
-        "auth",
-        "_gamja.auth.sessions"
-    ));
-    assert!(!check_peer(
-        "gateway-table",
-        "peer:PlatformTableWrite",
-        "auth",
-        "_gamja.auth.policies"
-    ));
-    assert!(!check_peer(
-        "gateway-table",
-        "peer:PlatformTableWrite",
-        "auth",
-        "_gamja.auth.resource_policies"
-    ));
-    assert!(!check_peer(
-        "gateway-table",
-        "peer:PlatformTableWrite",
-        "shield",
-        "_gamja.shield.quarantine"
-    ));
-    for forbidden in ["idp", "vault", "s3", "registry", "sqs", "rdb"] {
-        assert!(
-            !check_peer(
-                "gateway-table",
-                "peer:PlatformTableRead",
-                forbidden,
-                &format!("_gamja.{forbidden}.t")
-            ),
-            "gateway-table must have 0 access to {forbidden}"
+    let p_unverified = role_principal("acme", "reader", "s1");
+    let p_claim_true = claim_principal("true");
+    let p_claim_false = claim_principal("false");
+    for (case, principal, ctx_verified, expected) in [
+        ("unverified default", &p_unverified, None, DENY),
+        ("ctx email_verified=true", &p_unverified, Some(true), ALLOW),
+        ("claim email_verified=true", &p_claim_true, None, ALLOW),
+        ("claim email_verified=false", &p_claim_false, None, DENY),
+    ] {
+        let mut req = RequestContext::new(
+            principal,
+            "sts:AssumeRoleWithWebIdentity",
+            "arn:gamja:iam::acme:role/reader",
+            100,
+        );
+        if let Some(v) = ctx_verified {
+            req = req.with_email_verified(Some(v));
+        }
+        assert_eq!(
+            eval_trust_both(&trust_pol, "acme", &req),
+            expected,
+            "{case}"
         );
     }
-    assert!(!check_peer(
-        "gateway-s3",
-        "peer:PlatformTableWrite",
-        "auth",
-        "_gamja.auth.sessions"
-    ));
-    assert!(check_peer(
-        "gateway-s3",
-        "peer:PlatformTableWrite",
-        "auth",
-        "_gamja.auth.resource_policies"
-    ));
-    assert!(!check_peer(
-        "gateway-s3",
-        "peer:PlatformTableWrite",
-        "auth",
-        "_gamja.auth.policies"
-    ));
-    assert!(!check_peer(
-        "gateway-s3",
-        "peer:PlatformTableWrite",
-        "shield",
-        "_gamja.shield.quarantine"
-    ));
-    assert!(!check_peer(
-        "gateway-s3",
-        "peer:PlatformTableWrite",
-        "autorag",
-        "_gamja.autorag.outbox"
-    ));
-    assert!(!check_peer(
-        "gateway-s3",
-        "peer:PlatformTableWrite",
-        "autorag",
-        "_gamja.autorag.policies"
-    ));
-    for auth_gw in [
+
+    // Verify PEER_POLICIES platform-table ACL matrix across Stage 2 roles through both evaluators.
+    const INSPECT: &str = "gamja:InspectPlatformTable";
+    let matrix: [(&str, &str, &str, &str, Decision); 31] = [
+        ("id-vault", W, "idp", "_gamja.idp.directory", ALLOW),
+        ("id-vault", W, "vault", "_gamja.vault.secrets", ALLOW),
+        ("id-vault", W, "auth", "_gamja.auth.sessions", ALLOW),
+        ("id-vault", R, "s3", "_gamja.s3.multipart", DENY),
+        ("id-vault", R, "console", "_gamja.console.owners", DENY),
+        ("gateway-table", R, "auth", "_gamja.auth.policies", ALLOW),
+        ("gateway-table", R, "shield", "_gamja.shield.events", ALLOW),
+        ("gateway-table", W, "auth", "_gamja.auth.sessions", DENY),
+        ("gateway-table", W, "auth", "_gamja.auth.policies", DENY),
+        (
+            "gateway-table",
+            W,
+            "auth",
+            "_gamja.auth.resource_policies",
+            DENY,
+        ),
+        (
+            "gateway-table",
+            W,
+            "shield",
+            "_gamja.shield.quarantine",
+            DENY,
+        ),
+        ("gateway-table", R, "console", "_gamja.console.owners", DENY),
+        ("gateway-s3", W, "auth", "_gamja.auth.sessions", DENY),
+        (
+            "gateway-s3",
+            W,
+            "auth",
+            "_gamja.auth.resource_policies",
+            ALLOW,
+        ),
+        ("gateway-s3", W, "auth", "_gamja.auth.policies", DENY),
+        ("gateway-s3", W, "shield", "_gamja.shield.quarantine", DENY),
+        ("gateway-s3", W, "autorag", "_gamja.autorag.outbox", DENY),
+        ("gateway-s3", W, "autorag", "_gamja.autorag.policies", DENY),
+        ("gateway-nfs", W, "auth", "_gamja.auth.sessions", DENY),
+        ("gateway-nfs", R, "auth", "_gamja.auth.policies", ALLOW),
+        ("gateway-sqs", W, "sqs", "_gamja.sqs.queues", ALLOW),
+        ("gateway-rdb", W, "rdb", "_gamja.rdb.meta", ALLOW),
+        ("autopilot", W, "autopilot", "_gamja.autopilot.state", ALLOW),
+        ("console", INSPECT, "idp", "_gamja.idp.directory", ALLOW),
+        ("console", R, "registry", "_gamja.registry.tags", ALLOW),
+        ("console", W, "registry", "_gamja.registry.tags", DENY),
+        ("console", W, "console", "_gamja.console.owners", ALLOW),
+        (
+            "gateway-function",
+            W,
+            "function",
+            "_gamja.function.functions",
+            ALLOW,
+        ),
+        ("gateway-function", W, "auth", "_gamja.auth.sessions", DENY),
+        (
+            "gateway-function",
+            W,
+            "auth",
+            "_gamja.auth.resource_policies",
+            DENY,
+        ),
+        (
+            "gateway-function",
+            R,
+            "shield",
+            "_gamja.shield.events",
+            ALLOW,
+        ),
+    ];
+    let check_table = |role: &str, action: &str, service: &str, table: &str, expected: Decision| {
+        let res = format!("arn:gamja:platform-table:::service/{service}/{table}");
+        assert_eq!(
+            builtin_peer_decision(role, action, &res),
+            expected,
+            "{role} {action} {service}/{table}"
+        );
+    };
+    for (role, action, service, table, expected) in matrix {
+        check_table(role, action, service, table, expected);
+    }
+    for forbidden in ["idp", "vault", "s3", "registry", "sqs", "rdb"] {
+        check_table(
+            "gateway-table",
+            R,
+            forbidden,
+            &format!("_gamja.{forbidden}.t"),
+            DENY,
+        );
+    }
+    for gw in [
         "gateway-registry",
         "gateway-webdav",
         "gateway-sqs",
         "gateway-rdb",
     ] {
-        assert!(
-            check_peer(
-                auth_gw,
-                "peer:PlatformTableRead",
-                "auth",
-                "_gamja.auth.sessions"
-            ),
-            "{auth_gw} must read _gamja.auth.sessions for read-only Authority verification"
-        );
-        assert!(
-            !check_peer(
-                auth_gw,
-                "peer:PlatformTableWrite",
-                "auth",
-                "_gamja.auth.policies"
-            ),
-            "{auth_gw} must stay read-only on _gamja.auth.policies"
-        );
-        assert!(
-            !check_peer(
-                auth_gw,
-                "peer:PlatformTableWrite",
-                "auth",
-                "_gamja.auth.resource_policies"
-            ),
-            "{auth_gw} must stay read-only on _gamja.auth.resource_policies"
-        );
+        check_table(gw, R, "auth", "_gamja.auth.sessions", ALLOW);
+        check_table(gw, W, "auth", "_gamja.auth.policies", DENY);
+        check_table(gw, W, "auth", "_gamja.auth.resource_policies", DENY);
     }
-    assert!(!check_peer(
-        "gateway-nfs",
-        "peer:PlatformTableWrite",
-        "auth",
-        "_gamja.auth.sessions"
-    ));
-    assert!(check_peer(
-        "gateway-nfs",
-        "peer:PlatformTableRead",
-        "auth",
-        "_gamja.auth.policies"
-    ));
-    assert!(check_peer(
-        "gateway-sqs",
-        "peer:PlatformTableWrite",
-        "sqs",
-        "_gamja.sqs.queues"
-    ));
-    assert!(check_peer(
-        "gateway-rdb",
-        "peer:PlatformTableWrite",
-        "rdb",
-        "_gamja.rdb.meta"
-    ));
-    assert!(check_peer(
-        "autopilot",
-        "peer:PlatformTableWrite",
-        "autopilot",
-        "_gamja.autopilot.state"
-    ));
-    assert!(check_peer(
-        "console",
-        "gamja:InspectPlatformTable",
-        "idp",
-        "_gamja.idp.directory"
-    ));
-    assert!(check_peer(
-        "console",
-        "peer:PlatformTableRead",
-        "registry",
-        "_gamja.registry.tags"
-    ));
-    assert!(!check_peer(
-        "console",
-        "peer:PlatformTableWrite",
-        "registry",
-        "_gamja.registry.tags"
-    ));
-    assert!(check_peer(
-        "console",
-        "peer:PlatformTableWrite",
-        "console",
-        "_gamja.console.owners"
-    ));
-    assert!(!check_peer(
-        "gateway-table",
-        "peer:PlatformTableRead",
-        "console",
-        "_gamja.console.owners"
-    ));
-    assert!(!check_peer(
-        "id-vault",
-        "peer:PlatformTableRead",
-        "console",
-        "_gamja.console.owners"
-    ));
-    assert!(check_peer(
-        "gateway-function",
-        "peer:PlatformTableWrite",
-        "function",
-        "_gamja.function.functions"
-    ));
-    // #961: id-vault is the only STS session writer; gw-function mints through its peer RPC.
-    assert!(!check_peer(
-        "gateway-function",
-        "peer:PlatformTableWrite",
-        "auth",
-        "_gamja.auth.sessions"
-    ));
-    assert!(!check_peer(
-        "gateway-function",
-        "peer:PlatformTableWrite",
-        "auth",
-        "_gamja.auth.resource_policies"
-    ));
-    assert!(check_peer(
-        "gateway-function",
-        "peer:PlatformTableRead",
-        "shield",
-        "_gamja.shield.events"
-    ));
 }
 
 #[test]
 fn service_principal_trust_compilation_and_matching() {
-    let single = compile_policy(
-        r#"{
-          "Version": "2012-10-17",
-          "Statement": [{
-            "Effect": "Allow",
-            "Principal": { "Service": "lambda.amazonaws.com" },
-            "Action": "sts:AssumeRole"
-          }]
-        }"#,
-        PolicyKind::RoleTrust,
-    )
-    .unwrap();
-    let multi = compile_policy(
-        r#"{
-          "Version": "2012-10-17",
-          "Statement": [{
-            "Effect": "Allow",
-            "Principal": { "Service": ["lambda.amazonaws.com", "events.amazonaws.com"] },
-            "Action": "sts:AssumeRole"
-          }]
-        }"#,
-        PolicyKind::RoleTrust,
-    )
-    .unwrap();
-    let aws_only = compile_policy(
-        r#"{
-          "Version": "2012-10-17",
-          "Statement": [{
-            "Effect": "Allow",
-            "Principal": { "AWS": "*" },
-            "Action": "sts:AssumeRole"
-          }]
-        }"#,
-        PolicyKind::RoleTrust,
-    )
-    .unwrap();
-
-    let wildcard = compile_policy(
-        r#"{
-          "Version": "2012-10-17",
-          "Statement": [{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRole"}]
-        }"#,
-        PolicyKind::RoleTrust,
-    )
-    .unwrap();
-
-    let wildcard_deny = compile_policy(
-        r#"{
-          "Version": "2012-10-17",
-          "Statement": [
-            {"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"},
-            {"Effect":"Deny","Principal":"*","Action":"sts:AssumeRole"}
-          ]
-        }"#,
-        PolicyKind::RoleTrust,
-    )
-    .unwrap();
+    let trust = |json: &str| compile_policy(json, PolicyKind::RoleTrust).unwrap();
+    let single = trust(
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}"#,
+    );
+    let multi = trust(
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":["lambda.amazonaws.com","events.amazonaws.com"]},"Action":"sts:AssumeRole"}]}"#,
+    );
+    let aws_only = trust(
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}"#,
+    );
+    let wildcard = trust(
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRole"}]}"#,
+    );
+    let wildcard_deny = trust(
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"},{"Effect":"Deny","Principal":"*","Action":"sts:AssumeRole"}]}"#,
+    );
 
     let svc = |name: &str| {
         Principal::authenticated(AuthenticatedPrincipalSpec {
@@ -1314,63 +1087,24 @@ fn service_principal_trust_compilation_and_matching() {
     let other_svc = svc("ec2.amazonaws.com");
     let user = role_principal("root", "dev", "sess-1");
 
-    let req_lambda = RequestContext::new(
-        &lambda_svc,
-        "sts:AssumeRole",
-        "arn:gamja:iam::root:role/fn-exec",
-        1_700_000_000,
-    );
-    let req_events = RequestContext::new(
-        &events_svc,
-        "sts:AssumeRole",
-        "arn:gamja:iam::root:role/fn-exec",
-        1_700_000_000,
-    );
-    let req_other = RequestContext::new(
-        &other_svc,
-        "sts:AssumeRole",
-        "arn:gamja:iam::root:role/fn-exec",
-        1_700_000_000,
-    );
-    let req_user = RequestContext::new(
-        &user,
-        "sts:AssumeRole",
-        "arn:gamja:iam::root:role/fn-exec",
-        1_700_000_000,
-    );
-
-    assert_eq!(
-        eval_trust_both(&single, "trust", &req_lambda),
-        Decision::Allow
-    );
-    assert_eq!(
-        eval_trust_both(&single, "trust", &req_other),
-        Decision::Deny(DenyReason::IMPLICIT_DENY)
-    );
-    assert_eq!(
-        eval_trust_both(&single, "trust", &req_user),
-        Decision::Deny(DenyReason::IMPLICIT_DENY)
-    );
-    assert_eq!(
-        eval_trust_both(&multi, "trust", &req_events),
-        Decision::Allow
-    );
-    assert_eq!(
-        eval_trust_both(&wildcard, "trust", &req_lambda),
-        Decision::Deny(DenyReason::IMPLICIT_DENY)
-    );
-    assert_eq!(
-        eval_trust_both(&wildcard_deny, "trust", &req_lambda),
-        Decision::Deny(DenyReason::EXPLICIT_DENY)
-    );
-    assert_eq!(
-        eval_trust_both(&wildcard, "trust", &req_user),
-        Decision::Allow
-    );
-    assert_eq!(
-        eval_trust_both(&aws_only, "trust", &req_lambda),
-        Decision::Deny(DenyReason::IMPLICIT_DENY)
-    );
+    for (case, policy, principal, expected) in [
+        ("single/lambda", &single, &lambda_svc, ALLOW),
+        ("single/other", &single, &other_svc, DENY),
+        ("single/user", &single, &user, DENY),
+        ("multi/events", &multi, &events_svc, ALLOW),
+        ("wildcard/lambda", &wildcard, &lambda_svc, DENY),
+        ("wildcard_deny/lambda", &wildcard_deny, &lambda_svc, XDENY),
+        ("wildcard/user", &wildcard, &user, ALLOW),
+        ("aws_only/lambda", &aws_only, &lambda_svc, DENY),
+    ] {
+        let req = RequestContext::new(
+            principal,
+            "sts:AssumeRole",
+            "arn:gamja:iam::root:role/fn-exec",
+            1_700_000_000,
+        );
+        assert_eq!(eval_trust_both(policy, "trust", &req), expected, "{case}");
+    }
 }
 
 #[test]
@@ -1397,7 +1131,9 @@ fn iam_passed_to_service_condition_and_lambda_actions_and_arns() {
         );
     }
 
-    let policy = compile_policy(
+    let effective = managed_set(
+        "lambda-dev",
+        "root",
         r#"{
           "Version": "2012-10-17",
           "Statement": [
@@ -1435,45 +1171,19 @@ fn iam_passed_to_service_condition_and_lambda_actions_and_arns() {
             }
           ]
         }"#,
-        PolicyKind::Managed,
-    )
-    .unwrap();
-
-    let effective = EffectiveSet::build(EffectiveSetInput {
-        identity_docs: vec![AuthzDoc {
-            doc_id: "lambda-dev".into(),
-            authoring_namespace: "root".into(),
-            kind: PolicyKind::Managed,
-            policy: Arc::new(policy),
-        }],
-        namespace_boundaries: BTreeMap::new(),
-        permission_boundary: None,
-        session_policy: None,
-        resource_policy: None,
-    })
-    .unwrap();
+    );
 
     let caller = role_principal("root", "dev", "s1");
-    let allow_pass = RequestContext::new(
-        &caller,
-        "iam:PassRole",
-        "arn:gamja:iam::root:role/lambda-exec",
-        1_700_000_000,
-    )
-    .with_passed_to_service(Some("lambda.amazonaws.com"));
-    let deny_pass = RequestContext::new(
-        &caller,
-        "iam:PassRole",
-        "arn:gamja:iam::root:role/lambda-exec",
-        1_700_000_000,
-    )
-    .with_passed_to_service(Some("ec2.amazonaws.com"));
-
-    assert_eq!(eval_both(&effective, &allow_pass), Decision::Allow);
-    assert_eq!(
-        eval_both(&effective, &deny_pass),
-        Decision::Deny(DenyReason::IMPLICIT_DENY)
-    );
+    for (svc, expected) in [("lambda.amazonaws.com", ALLOW), ("ec2.amazonaws.com", DENY)] {
+        let req = RequestContext::new(
+            &caller,
+            "iam:PassRole",
+            "arn:gamja:iam::root:role/lambda-exec",
+            1_700_000_000,
+        )
+        .with_passed_to_service(Some(svc));
+        assert_eq!(eval_both(&effective, &req), expected, "PassRole to {svc}");
+    }
 }
 
 #[test]
@@ -1651,16 +1361,34 @@ fn structural_arn_validation_for_canonical_and_aws_aliased_services() {
 
 #[test]
 fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_and_principal() {
+    type PolicyRow = (&'static str, &'static str, bool, Decision);
+    type PolicyCase<'a> = (&'static str, &'static str, &'a [PolicyRow]);
+
+    const REG_APP: &str = "arn:gamja:registry:us-east-1:root:repository/app";
+    const REG_WEST: &str = "arn:gamja:registry:us-west-2:root:repository/app";
+    const REG_ACME: &str = "arn:gamja:registry:us-east-1:acme:repository/app";
+    const REG_UNSCOPED: &str = "arn:gamja:registry:::repository/app";
+    const REG_NO_NS: &str = "arn:gamja:registry:us-east-1::repository/app";
+    const REG_NO_REGION: &str = "arn:gamja:registry::root:repository/app";
+    const REG_REPO_STAR: &str = "arn:gamja:registry:us-east-1:root:repository/*";
+    const REG_STAR: &str = "arn:gamja:registry:us-east-1:root:*";
+    const REG_CAT: &str = "arn:gamja:registry:us-east-1:root:catalog";
+    const REG_CAT_WEST: &str = "arn:gamja:registry:us-west-2:root:catalog";
+    const ECR_APP: &str = "arn:aws:ecr:us-east-1:000000000000:repository/app";
+    const ECR_WEST_ACME: &str = "arn:aws:ecr:us-west-2:acme:repository/app";
+    const ECR_CAT: &str = "arn:aws:ecr:us-east-1:000000000000:catalog";
+    const ECR_CAT_WEST: &str = "arn:aws:ecr:us-west-2:acme:catalog";
+    const TBL_PROD: &str = "arn:gamja:table:us-east-1:root:table/prod-orders";
+    const DDB_PROD: &str = "arn:aws:dynamodb:us-east-1:000000000000:table/prod-orders";
+    const TBL_DEV: &str = "arn:gamja:table:us-east-1:root:table/dev-orders";
+    const PULL: &str = "registry:Pull";
+    const CAT: &str = "registry:Catalog";
+
     let caller = role_principal("root", "dev", "s1");
 
     // 1. All 5 service alias pairs + dual partition + 000000000000 <-> root in Resource, ArnEquals, ArnLike.
-    let alias_cases = [
-        (
-            "registry:Pull",
-            "arn:aws:ecr:us-east-1:000000000000:repository/app",
-            "arn:gamja:registry:us-east-1:root:repository/app",
-            "arn:gamja:registry:us-west-2:root:repository/app",
-        ),
+    for (action, aws_arn, gamja_arn, mismatch_arn) in [
+        (PULL, ECR_APP, REG_APP, REG_WEST),
         (
             "lambda:InvokeFunction",
             "arn:aws:lambda:us-east-1:000000000000:function:worker:prod",
@@ -1685,529 +1413,184 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
             "arn:gamja:vector:us-east-1:root:index/docs",
             "arn:gamja:vector:us-east-1:acme:index/docs",
         ),
-    ];
-
-    for (action, aws_arn, gamja_arn, mismatch_arn) in alias_cases {
-        // Direct match_arn both directions (ArnEquals + ArnLike modes)
+    ] {
         assert!(match_arn(aws_arn, gamja_arn, false));
         assert!(match_arn(gamja_arn, aws_arn, false));
         assert!(match_arn(aws_arn, gamja_arn, true));
         assert!(!match_arn(aws_arn, mismatch_arn, true));
 
-        // Resource + ArnEquals + ArnLike policy evaluation
-        let pol_json = format!(
-            r#"{{
-              "Version":"2012-10-17",
-              "Statement":[{{
-                "Effect":"Allow",
-                "Action":"{action}",
-                "Resource":"{aws_arn}",
-                "Condition":{{
-                  "ArnEquals":{{"aws:ResourceTag/source_arn":"{aws_arn}"}},
-                  "ArnLike":{{"aws:ResourceTag/source_arn":"{gamja_arn}"}}
-                }}
-              }}]
-            }}"#
+        let eff = managed_set(
+            "alias-pol",
+            "root",
+            &format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"{action}","Resource":"{aws_arn}","Condition":{{"ArnEquals":{{"aws:ResourceTag/source_arn":"{aws_arn}"}},"ArnLike":{{"aws:ResourceTag/source_arn":"{gamja_arn}"}}}}}}]}}"#
+            ),
         );
-        let eff = EffectiveSet::build(EffectiveSetInput {
-            identity_docs: vec![doc("alias-pol", "root", PolicyKind::Managed, &pol_json)],
-            namespace_boundaries: BTreeMap::new(),
-            permission_boundary: None,
-            session_policy: None,
-            resource_policy: None,
-        })
-        .unwrap();
-
-        let ok_tags = BTreeMap::from([("source_arn".to_owned(), gamja_arn.to_owned())]);
-        let bad_tags = BTreeMap::from([("source_arn".to_owned(), mismatch_arn.to_owned())]);
-
-        let ok_req = RequestContext::new(&caller, action, gamja_arn, 1_700_000_000)
-            .with_resource_tags(&ok_tags);
-        assert_eq!(
-            eval_both(&eff, &ok_req),
-            Decision::Allow,
-            "expected Allow for {aws_arn} <-> {gamja_arn}"
-        );
-
-        let bad_res_req = RequestContext::new(&caller, action, mismatch_arn, 1_700_000_000)
-            .with_resource_tags(&ok_tags);
-        assert_eq!(
-            eval_both(&eff, &bad_res_req),
-            Decision::Deny(DenyReason::IMPLICIT_DENY),
-            "expected Deny for mismatched resource {mismatch_arn}"
-        );
-
-        let bad_cond_req = RequestContext::new(&caller, action, gamja_arn, 1_700_000_000)
-            .with_resource_tags(&bad_tags);
-        assert_eq!(
-            eval_both(&eff, &bad_cond_req),
-            Decision::Deny(DenyReason::IMPLICIT_DENY),
-            "expected Deny for mismatched ArnEquals/ArnLike {mismatch_arn}"
-        );
+        for (case, res, tag, expected) in [
+            ("alias match", gamja_arn, gamja_arn, ALLOW),
+            ("resource mismatch", mismatch_arn, gamja_arn, DENY),
+            ("condition mismatch", gamja_arn, mismatch_arn, DENY),
+        ] {
+            let tags = BTreeMap::from([("source_arn".to_owned(), tag.to_owned())]);
+            let req =
+                RequestContext::new(&caller, action, res, 1_700_000_000).with_resource_tags(&tags);
+            assert_eq!(eval_both(&eff, &req), expected, "{action}/{case}");
+        }
     }
 
-    // 2. Registry region/account isolation vs legacy empty-region/account policies.
-    let explicit_eff = EffectiveSet::build(EffectiveSetInput {
-        identity_docs: vec![doc(
-            "explicit-ecr",
-            "root",
-            PolicyKind::Managed,
-            r#"{"Version":"2012-10-17","Statement":[{
-                "Effect":"Allow",
-                "Action":"registry:Pull",
-                "Resource":"arn:aws:ecr:us-east-1:000000000000:repository/app"
-            }]}"#,
-        )],
-        namespace_boundaries: BTreeMap::new(),
-        permission_boundary: None,
-        session_policy: None,
-        resource_policy: None,
-    })
-    .unwrap();
-
-    assert_eq!(
-        eval_both(
-            &explicit_eff,
-            &RequestContext::new(
-                &caller,
-                "registry:Pull",
-                "arn:gamja:registry:us-east-1:root:repository/app",
-                1_700_000_000,
-            ),
+    // 2. Registry scope/wildcard/alias match_arn boundary matrix.
+    for (pat, cand, wildcard, expected) in [
+        (REG_NO_NS, REG_APP, true, false),
+        (REG_NO_REGION, REG_APP, true, false),
+        ("arn:gamja:registry:::repository/*", REG_APP, true, false),
+        (
+            "arn:gamja:registry:::repository/*",
+            REG_UNSCOPED,
+            true,
+            false,
         ),
-        Decision::Allow
-    );
-    for isolated in [
-        "arn:gamja:registry:us-west-2:root:repository/app",
-        "arn:gamja:registry:us-east-1:acme:repository/app",
-        "arn:gamja:registry:::repository/app",
+        (REG_REPO_STAR, REG_APP, true, true),
+        (REG_REPO_STAR, REG_WEST, true, false),
+        (REG_REPO_STAR, REG_ACME, true, false),
+        (REG_STAR, REG_APP, true, true),
+        (REG_STAR, REG_CAT, true, true),
+        (REG_STAR, ECR_APP, true, true),
+        (REG_STAR, ECR_CAT, true, true),
+        (REG_CAT, REG_CAT, true, true),
+        (REG_CAT, ECR_CAT, true, true),
+        ("arn:aws:dynamo*:*:*:table/prod-*", TBL_PROD, true, true),
+        ("arn:gamja:tab*:*:*:table/prod-*", DDB_PROD, true, true),
+        (
+            "arn:aws:dynamo*:*:*:table/prod-orders",
+            TBL_PROD,
+            false,
+            false,
+        ),
     ] {
         assert_eq!(
-            eval_both(
-                &explicit_eff,
-                &RequestContext::new(&caller, "registry:Pull", isolated, 1_700_000_000),
-            ),
-            Decision::Deny(DenyReason::IMPLICIT_DENY),
-            "explicit ECR policy must reject {isolated}"
+            match_arn(pat, cand, wildcard),
+            expected,
+            "match_arn({pat}, {cand}, {wildcard})"
         );
     }
-
-    // Legacy unscoped registry policy (`arn:gamja:registry:::repository/...`) must be rejected
-    // for both scoped and unscoped runtime ARNs without implicit upgrade.
-    let legacy_eff = EffectiveSet::build(EffectiveSetInput {
-        identity_docs: vec![doc(
-            "legacy-reg",
-            "root",
-            PolicyKind::Managed,
-            r#"{"Version":"2012-10-17","Statement":[{
-                "Effect":"Allow",
-                "Action":"registry:Pull",
-                "Resource":"arn:gamja:registry:::repository/app",
-                "Condition":{"ArnEquals":{"aws:ResourceTag/source_arn":"arn:gamja:registry:::repository/app"}}
-            }]}"#,
-        )],
-        namespace_boundaries: BTreeMap::new(),
-        permission_boundary: None,
-        session_policy: None,
-        resource_policy: None,
-    })
-    .unwrap();
-
-    for runtime_arn in [
-        "arn:gamja:registry:us-east-1:root:repository/app",
-        "arn:aws:ecr:us-west-2:acme:repository/app",
-        "arn:gamja:registry:::repository/app",
-        "arn:gamja:registry:us-east-1::repository/app",
-        "arn:gamja:registry::root:repository/app",
-    ] {
-        let tags = BTreeMap::from([("source_arn".to_owned(), runtime_arn.to_owned())]);
-        let req = RequestContext::new(&caller, "registry:Pull", runtime_arn, 1_700_000_000)
-            .with_resource_tags(&tags);
-        assert_eq!(
-            eval_both(&legacy_eff, &req),
-            Decision::Deny(DenyReason::IMPLICIT_DENY),
-            "legacy unscoped registry policy must reject {runtime_arn}"
-        );
-    }
-    // Unscoped candidates must never match even wildcard-scoped registry patterns.
-    for unscoped_cand in [
-        "arn:gamja:registry:::repository/app",
-        "arn:gamja:registry:us-east-1::repository/app",
-        "arn:gamja:registry::root:repository/app",
+    for cand in [
+        REG_UNSCOPED,
+        REG_NO_NS,
+        REG_NO_REGION,
         "arn:gamja:registry:::catalog",
         "arn:aws:ecr:::repository/app",
     ] {
         assert!(
-            !match_arn("arn:gamja:registry:*:*:repository/app", unscoped_cand, true),
-            "wildcard-scoped registry pattern must reject unscoped candidate {unscoped_cand}"
+            !match_arn("arn:gamja:registry:*:*:repository/app", cand, true),
+            "{cand}"
         );
-        assert!(
-            !match_arn("arn:gamja:registry:*:*:*", unscoped_cand, true),
-            "wildcard-scoped registry pattern must reject unscoped candidate {unscoped_cand}"
-        );
+        assert!(!match_arn("arn:gamja:registry:*:*:*", cand, true), "{cand}");
     }
-
-    // Partial-empty registry patterns must NOT bypass region/account isolation.
-    assert!(!match_arn(
-        "arn:gamja:registry:us-east-1::repository/app",
-        "arn:gamja:registry:us-east-1:root:repository/app",
-        true,
-    ));
-    assert!(!match_arn(
-        "arn:gamja:registry::root:repository/app",
-        "arn:gamja:registry:us-east-1:root:repository/app",
-        true,
-    ));
-
-    // Strict empty-scope boundary: `arn:aws:ecr:::...`, `arn:aws:registry:::...`, and
-    // `arn:gamja:ecr:::...` must NOT bypass region/account isolation.
-    for non_legacy_pattern in [
+    for pat in [
         "arn:aws:ecr:::repository/app",
         "arn:aws:registry:::repository/app",
         "arn:gamja:ecr:::repository/app",
     ] {
-        for scoped_runtime_arn in [
-            "arn:gamja:registry:us-east-1:root:repository/app",
-            "arn:aws:ecr:us-east-1:000000000000:repository/app",
-            "arn:aws:ecr:us-west-2:acme:repository/app",
-        ] {
-            assert!(
-                !match_arn(non_legacy_pattern, scoped_runtime_arn, true),
-                "{non_legacy_pattern} must not match scoped ARN {scoped_runtime_arn}"
-            );
+        for cand in [REG_APP, ECR_APP, ECR_WEST_ACME] {
+            assert!(!match_arn(pat, cand, true), "{pat} vs {cand}");
         }
     }
-    let aws_unscoped_ecr_eff = EffectiveSet::build(EffectiveSetInput {
-        identity_docs: vec![doc(
+    for pat in ["arn:gamja:registry:::catalog", "arn:gamja:registry:::*"] {
+        for cand in [REG_CAT, ECR_CAT, ECR_CAT_WEST, REG_APP, ECR_APP] {
+            assert!(!match_arn(pat, cand, true), "{pat} vs {cand} (like)");
+            assert!(!match_arn(pat, cand, false), "{pat} vs {cand} (exact)");
+        }
+    }
+
+    // 2b. Policy evaluation matrices (both NoTrace and Recorder evaluators via eval_both).
+    let policy_cases: [PolicyCase<'_>; 7] = [
+        (
+            "explicit-ecr",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"registry:Pull","Resource":"arn:aws:ecr:us-east-1:000000000000:repository/app"}]}"#,
+            &[
+                (PULL, REG_APP, false, ALLOW),
+                (PULL, REG_WEST, false, DENY),
+                (PULL, REG_ACME, false, DENY),
+                (PULL, REG_UNSCOPED, false, DENY),
+            ],
+        ),
+        (
+            "legacy-reg",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"registry:Pull","Resource":"arn:gamja:registry:::repository/app","Condition":{"ArnEquals":{"aws:ResourceTag/source_arn":"arn:gamja:registry:::repository/app"}}}]}"#,
+            &[
+                (PULL, REG_APP, true, DENY),
+                (PULL, ECR_WEST_ACME, true, DENY),
+                (PULL, REG_UNSCOPED, true, DENY),
+                (PULL, REG_NO_NS, true, DENY),
+                (PULL, REG_NO_REGION, true, DENY),
+            ],
+        ),
+        (
             "aws-unscoped-ecr",
-            "root",
-            PolicyKind::Managed,
-            r#"{"Version":"2012-10-17","Statement":[{
-                "Effect":"Allow",
-                "Action":"registry:Pull",
-                "Resource":"arn:aws:ecr:::repository/app"
-            }]}"#,
-        )],
-        namespace_boundaries: BTreeMap::new(),
-        permission_boundary: None,
-        session_policy: None,
-        resource_policy: None,
-    })
-    .unwrap();
-    for scoped_runtime_arn in [
-        "arn:gamja:registry:us-east-1:root:repository/app",
-        "arn:aws:ecr:us-east-1:000000000000:repository/app",
-        "arn:aws:ecr:us-west-2:acme:repository/app",
-    ] {
-        let req = RequestContext::new(&caller, "registry:Pull", scoped_runtime_arn, 1_700_000_000);
-        assert_eq!(
-            eval_both(&aws_unscoped_ecr_eff, &req),
-            Decision::Deny(DenyReason::IMPLICIT_DENY),
-            "empty-scoped AWS ECR policy must reject {scoped_runtime_arn}"
-        );
-    }
-
-    // Legacy empty-scope registry interoperability only applies to `repository/` resources.
-    // Unscoped catalog (`arn:gamja:registry:::catalog`) and whole-resource wildcard
-    // (`arn:gamja:registry:::*`) must NOT bypass region/namespace isolation.
-    for unscoped_non_repo_pattern in ["arn:gamja:registry:::catalog", "arn:gamja:registry:::*"] {
-        for scoped_runtime_arn in [
-            "arn:gamja:registry:us-east-1:root:catalog",
-            "arn:aws:ecr:us-east-1:000000000000:catalog",
-            "arn:aws:ecr:us-west-2:acme:catalog",
-            "arn:gamja:registry:us-east-1:root:repository/app",
-            "arn:aws:ecr:us-east-1:000000000000:repository/app",
-        ] {
-            assert!(
-                !match_arn(unscoped_non_repo_pattern, scoped_runtime_arn, true),
-                "{unscoped_non_repo_pattern} must not match scoped ARN {scoped_runtime_arn}"
-            );
-            assert!(
-                !match_arn(unscoped_non_repo_pattern, scoped_runtime_arn, false),
-                "{unscoped_non_repo_pattern} must not exact-match scoped ARN {scoped_runtime_arn}"
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"registry:Pull","Resource":"arn:aws:ecr:::repository/app"}]}"#,
+            &[
+                (PULL, REG_APP, false, DENY),
+                (PULL, ECR_APP, false, DENY),
+                (PULL, ECR_WEST_ACME, false, DENY),
+            ],
+        ),
+        (
+            "unscoped-non-repo-registry",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"registry:*","Resource":["arn:gamja:registry:::catalog","arn:gamja:registry:::*"]}]}"#,
+            &[
+                (CAT, REG_CAT, false, DENY),
+                (CAT, ECR_CAT, false, DENY),
+                (CAT, ECR_CAT_WEST, false, DENY),
+                (PULL, REG_APP, false, DENY),
+                (PULL, ECR_APP, false, DENY),
+            ],
+        ),
+        (
+            "scoped-wildcard-registry",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"registry:*","Resource":"arn:gamja:registry:us-east-1:root:*"}]}"#,
+            &[
+                (PULL, REG_APP, false, ALLOW),
+                (CAT, REG_CAT, false, ALLOW),
+                (CAT, ECR_CAT, false, ALLOW),
+                (CAT, REG_CAT_WEST, false, DENY),
+                (CAT, REG_ACME, false, DENY),
+            ],
+        ),
+        (
+            "scoped-catalog-registry",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"registry:Catalog","Resource":"arn:gamja:registry:us-east-1:root:catalog"}]}"#,
+            &[
+                (CAT, REG_CAT, false, ALLOW),
+                (CAT, REG_CAT_WEST, false, DENY),
+            ],
+        ),
+        (
+            "glob-deny-table",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:*","Resource":"*"},{"Effect":"Deny","Action":"dynamodb:*","Resource":"arn:aws:dynamo*:*:*:table/prod-*"}]}"#,
+            &[
+                ("dynamodb:DeleteTable", TBL_PROD, false, XDENY),
+                ("dynamodb:DeleteTable", DDB_PROD, false, XDENY),
+                ("dynamodb:GetItem", TBL_DEV, false, ALLOW),
+            ],
+        ),
+    ];
+    for (pol_id, pol_json, rows) in policy_cases {
+        let eff = managed_set(pol_id, "root", pol_json);
+        for (action, resource, tag_self, expected) in rows {
+            let tags = BTreeMap::from([("source_arn".to_owned(), (*resource).to_owned())]);
+            let mut req = RequestContext::new(&caller, action, resource, 1_700_000_000);
+            if *tag_self {
+                req = req.with_resource_tags(&tags);
+            }
+            assert_eq!(
+                eval_both(&eff, &req),
+                *expected,
+                "{pol_id}/{action}/{resource}"
             );
         }
     }
-    // Legacy `repository/*` wildcard must NOT match scoped or unscoped repository ARNs;
-    // ordinary scoped matching allows only matching region + namespace.
-    assert!(!match_arn(
-        "arn:gamja:registry:::repository/*",
-        "arn:gamja:registry:us-east-1:root:repository/app",
-        true,
-    ));
-    assert!(!match_arn(
-        "arn:gamja:registry:::repository/*",
-        "arn:gamja:registry:::repository/app",
-        true,
-    ));
-    assert!(match_arn(
-        "arn:gamja:registry:us-east-1:root:repository/*",
-        "arn:gamja:registry:us-east-1:root:repository/app",
-        true,
-    ));
-    assert!(!match_arn(
-        "arn:gamja:registry:us-east-1:root:repository/*",
-        "arn:gamja:registry:us-west-2:root:repository/app",
-        true,
-    ));
-    assert!(!match_arn(
-        "arn:gamja:registry:us-east-1:root:repository/*",
-        "arn:gamja:registry:us-east-1:acme:repository/app",
-        true,
-    ));
-    let unscoped_non_repo_eff = EffectiveSet::build(EffectiveSetInput {
-        identity_docs: vec![doc(
-            "unscoped-non-repo-registry",
-            "root",
-            PolicyKind::Managed,
-            r#"{"Version":"2012-10-17","Statement":[{
-                "Effect":"Allow",
-                "Action":"registry:*",
-                "Resource":["arn:gamja:registry:::catalog","arn:gamja:registry:::*"]
-            }]}"#,
-        )],
-        namespace_boundaries: BTreeMap::new(),
-        permission_boundary: None,
-        session_policy: None,
-        resource_policy: None,
-    })
-    .unwrap();
-    for (action, scoped_runtime_arn) in [
-        (
-            "registry:Catalog",
-            "arn:gamja:registry:us-east-1:root:catalog",
-        ),
-        (
-            "registry:Catalog",
-            "arn:aws:ecr:us-east-1:000000000000:catalog",
-        ),
-        ("registry:Catalog", "arn:aws:ecr:us-west-2:acme:catalog"),
-        (
-            "registry:Pull",
-            "arn:gamja:registry:us-east-1:root:repository/app",
-        ),
-        (
-            "registry:Pull",
-            "arn:aws:ecr:us-east-1:000000000000:repository/app",
-        ),
-    ] {
-        let req = RequestContext::new(&caller, action, scoped_runtime_arn, 1_700_000_000);
-        assert_eq!(
-            eval_both(&unscoped_non_repo_eff, &req),
-            Decision::Deny(DenyReason::IMPLICIT_DENY),
-            "unscoped catalog/wildcard registry policy must reject {scoped_runtime_arn}"
-        );
-    }
-
-    // Explicitly scoped wildcard and catalog patterns still match within their region/namespace.
-    for (pattern, runtime_arn) in [
-        (
-            "arn:gamja:registry:us-east-1:root:*",
-            "arn:gamja:registry:us-east-1:root:repository/app",
-        ),
-        (
-            "arn:gamja:registry:us-east-1:root:*",
-            "arn:gamja:registry:us-east-1:root:catalog",
-        ),
-        (
-            "arn:gamja:registry:us-east-1:root:*",
-            "arn:aws:ecr:us-east-1:000000000000:repository/app",
-        ),
-        (
-            "arn:gamja:registry:us-east-1:root:*",
-            "arn:aws:ecr:us-east-1:000000000000:catalog",
-        ),
-        (
-            "arn:gamja:registry:us-east-1:root:catalog",
-            "arn:gamja:registry:us-east-1:root:catalog",
-        ),
-        (
-            "arn:gamja:registry:us-east-1:root:catalog",
-            "arn:aws:ecr:us-east-1:000000000000:catalog",
-        ),
-    ] {
-        assert!(
-            match_arn(pattern, runtime_arn, true),
-            "scoped pattern {pattern} must match {runtime_arn}"
-        );
-    }
-    let scoped_wildcard_eff = EffectiveSet::build(EffectiveSetInput {
-        identity_docs: vec![doc(
-            "scoped-wildcard-registry",
-            "root",
-            PolicyKind::Managed,
-            r#"{"Version":"2012-10-17","Statement":[{
-                "Effect":"Allow",
-                "Action":"registry:*",
-                "Resource":"arn:gamja:registry:us-east-1:root:*"
-            }]}"#,
-        )],
-        namespace_boundaries: BTreeMap::new(),
-        permission_boundary: None,
-        session_policy: None,
-        resource_policy: None,
-    })
-    .unwrap();
-    for (action, allowed_arn) in [
-        (
-            "registry:Pull",
-            "arn:gamja:registry:us-east-1:root:repository/app",
-        ),
-        (
-            "registry:Catalog",
-            "arn:gamja:registry:us-east-1:root:catalog",
-        ),
-        (
-            "registry:Catalog",
-            "arn:aws:ecr:us-east-1:000000000000:catalog",
-        ),
-    ] {
-        let req = RequestContext::new(&caller, action, allowed_arn, 1_700_000_000);
-        assert_eq!(
-            eval_both(&scoped_wildcard_eff, &req),
-            Decision::Allow,
-            "explicitly scoped wildcard policy must allow {allowed_arn}"
-        );
-    }
-    for denied_arn in [
-        "arn:gamja:registry:us-west-2:root:catalog",
-        "arn:gamja:registry:us-east-1:acme:repository/app",
-    ] {
-        let req = RequestContext::new(&caller, "registry:Catalog", denied_arn, 1_700_000_000);
-        assert_eq!(
-            eval_both(&scoped_wildcard_eff, &req),
-            Decision::Deny(DenyReason::IMPLICIT_DENY),
-            "explicitly scoped wildcard policy must reject cross-scope {denied_arn}"
-        );
-    }
-    let scoped_catalog_eff = EffectiveSet::build(EffectiveSetInput {
-        identity_docs: vec![doc(
-            "scoped-catalog-registry",
-            "root",
-            PolicyKind::Managed,
-            r#"{"Version":"2012-10-17","Statement":[{
-                "Effect":"Allow",
-                "Action":"registry:Catalog",
-                "Resource":"arn:gamja:registry:us-east-1:root:catalog"
-            }]}"#,
-        )],
-        namespace_boundaries: BTreeMap::new(),
-        permission_boundary: None,
-        session_policy: None,
-        resource_policy: None,
-    })
-    .unwrap();
-    assert_eq!(
-        eval_both(
-            &scoped_catalog_eff,
-            &RequestContext::new(
-                &caller,
-                "registry:Catalog",
-                "arn:gamja:registry:us-east-1:root:catalog",
-                1_700_000_000,
-            ),
-        ),
-        Decision::Allow
-    );
-    assert_eq!(
-        eval_both(
-            &scoped_catalog_eff,
-            &RequestContext::new(
-                &caller,
-                "registry:Catalog",
-                "arn:gamja:registry:us-west-2:root:catalog",
-                1_700_000_000,
-            ),
-        ),
-        Decision::Deny(DenyReason::IMPLICIT_DENY)
-    );
-
-    // 2b. Service-glob patterns match both canonical and AWS-wire service spellings, including in
-    // explicit Deny statements paired with a broader Allow.
-    assert!(match_arn(
-        "arn:aws:dynamo*:*:*:table/prod-*",
-        "arn:gamja:table:us-east-1:root:table/prod-orders",
-        true,
-    ));
-    assert!(match_arn(
-        "arn:gamja:tab*:*:*:table/prod-*",
-        "arn:aws:dynamodb:us-east-1:000000000000:table/prod-orders",
-        true,
-    ));
-    assert!(!match_arn(
-        "arn:aws:dynamo*:*:*:table/prod-orders",
-        "arn:gamja:table:us-east-1:root:table/prod-orders",
-        false,
-    ));
-    let service_glob_deny_eff = EffectiveSet::build(EffectiveSetInput {
-        identity_docs: vec![doc(
-            "glob-deny-table",
-            "root",
-            PolicyKind::Managed,
-            r#"{"Version":"2012-10-17","Statement":[
-                {
-                    "Effect":"Allow",
-                    "Action":"dynamodb:*",
-                    "Resource":"*"
-                },
-                {
-                    "Effect":"Deny",
-                    "Action":"dynamodb:*",
-                    "Resource":"arn:aws:dynamo*:*:*:table/prod-*"
-                }
-            ]}"#,
-        )],
-        namespace_boundaries: BTreeMap::new(),
-        permission_boundary: None,
-        session_policy: None,
-        resource_policy: None,
-    })
-    .unwrap();
-    for denied_arn in [
-        "arn:gamja:table:us-east-1:root:table/prod-orders",
-        "arn:aws:dynamodb:us-east-1:000000000000:table/prod-orders",
-    ] {
-        let req = RequestContext::new(&caller, "dynamodb:DeleteTable", denied_arn, 1_700_000_000);
-        assert_eq!(
-            eval_both(&service_glob_deny_eff, &req),
-            Decision::Deny(DenyReason::EXPLICIT_DENY),
-            "service-glob Deny (dynamo*) must explicitly deny {denied_arn}"
-        );
-    }
-    let allowed_dev = RequestContext::new(
-        &caller,
-        "dynamodb:GetItem",
-        "arn:gamja:table:us-east-1:root:table/dev-orders",
-        1_700_000_000,
-    );
-    assert_eq!(
-        eval_both(&service_glob_deny_eff, &allowed_dev),
-        Decision::Allow
-    );
 
     // 3. Principal.AWS <-> Principal.Gamja dual-partition & root alias matching.
-    let res_pol_aws_principal = doc(
-        "res-pol-aws",
-        "root",
-        PolicyKind::Resource,
-        r#"{"Version":"2012-10-17","Statement":[{
-            "Effect":"Allow",
-            "Principal":{"AWS":"arn:aws:iam::000000000000:role/dev"},
-            "Action":"s3:GetObject",
-            "Resource":"arn:aws:s3:::shared/*"
-        }]}"#,
-    );
-    let res_pol_gamja_principal = doc(
-        "res-pol-gamja",
-        "root",
-        PolicyKind::Resource,
-        r#"{"Version":"2012-10-17","Statement":[{
-            "Effect":"Allow",
-            "Principal":{"Gamja":"arn:gamja:sts::root:assumed-role/dev/*"},
-            "Action":"s3:GetObject",
-            "Resource":"arn:gamja:s3:::shared/*"
-        }]}"#,
-    );
     let aws_caller = Principal::authenticated(AuthenticatedPrincipalSpec {
         kind: PrincipalKind::RoleSession,
         arn: "arn:aws:sts::000000000000:assumed-role/dev/s1".into(),
@@ -2231,17 +1614,21 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
         peer_node_id: None,
     })
     .unwrap();
-
-    for (res_doc, principal) in [
-        (res_pol_aws_principal, &caller),
-        (res_pol_gamja_principal, &aws_caller),
+    for (id, pol_json, principal) in [
+        (
+            "res-pol-aws",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::000000000000:role/dev"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/*"}]}"#,
+            &caller,
+        ),
+        (
+            "res-pol-gamja",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Gamja":"arn:gamja:sts::root:assumed-role/dev/*"},"Action":"s3:GetObject","Resource":"arn:gamja:s3:::shared/*"}]}"#,
+            &aws_caller,
+        ),
     ] {
         let eff = EffectiveSet::build(EffectiveSetInput {
-            identity_docs: Vec::new(),
-            namespace_boundaries: BTreeMap::new(),
-            permission_boundary: None,
-            session_policy: None,
-            resource_policy: Some(res_doc),
+            resource_policy: Some(doc(id, "root", PolicyKind::Resource, pol_json)),
+            ..Default::default()
         })
         .unwrap();
         let req = RequestContext::new(
@@ -2250,12 +1637,13 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
             "arn:gamja:s3:::shared/file.txt",
             1_700_000_000,
         );
-        assert_eq!(eval_both(&eff, &req), Decision::Allow);
+        assert_eq!(eval_both(&eff, &req), Decision::Allow, "{id}");
     }
 }
 
-/// Evaluates `action` on `resource` against the built-in `PEER_POLICIES` entry for `role`.
-fn builtin_peer_allows(role: &str, action: &str, resource: &str) -> bool {
+/// Evaluates `action` on `resource` against the built-in `PEER_POLICIES` entry for `role`
+/// through both `NoTrace` and `Recorder` evaluators.
+fn builtin_peer_decision(role: &str, action: &str, resource: &str) -> Decision {
     let policy = builtin::peer_policy_for_role_name(role).expect("missing peer policy");
     let set = EffectiveSet::build(EffectiveSetInput {
         identity_docs: vec![AuthzDoc {
@@ -2267,30 +1655,12 @@ fn builtin_peer_allows(role: &str, action: &str, resource: &str) -> bool {
         ..Default::default()
     })
     .unwrap();
-    let peer = Principal::authenticated(AuthenticatedPrincipalSpec {
-        kind: PrincipalKind::Peer,
-        arn: format!("arn:gamja:peer:::{role}/n1"),
-        namespace: "root".into(),
-        userid: format!("{role}/n1"),
-        role_name: Some(role.into()),
-        role_session_name: None,
-        source_identity: None,
-        issuer: None,
-        sub: None,
-        aud: vec![],
-        tags: BTreeMap::new(),
-        transitive_tag_keys: vec![],
-        claims: BTreeMap::new(),
-        auth_method: AuthMethod::PeerMtls,
-        expires_at: None,
-        revocation_epoch: None,
-        scim_active: true,
-        access_key_id: None,
-        service_account_id: None,
-        peer_node_id: Some("n1".into()),
-    })
-    .unwrap();
-    eval_both(&set, &RequestContext::new(&peer, action, resource, 100)).is_allow()
+    let peer = peer_principal(role, "n1", true);
+    eval_both(&set, &RequestContext::new(&peer, action, resource, 100))
+}
+
+fn builtin_peer_allows(role: &str, action: &str, resource: &str) -> bool {
+    builtin_peer_decision(role, action, resource).is_allow()
 }
 
 #[test]
@@ -2456,134 +1826,59 @@ fn elasticache_kvstore_arn_normalization_and_validation() {
 
 #[test]
 fn elasticache_and_kvstore_iam_policies_evaluate_bidirectionally() {
-    let caller = Principal::authenticated(AuthenticatedPrincipalSpec {
-        kind: PrincipalKind::RoleSession,
-        arn: "arn:gamja:sts::123456789012:assumed-role/app/s1".into(),
-        namespace: "123456789012".into(),
-        userid: "app:s1".into(),
-        role_name: Some("app".into()),
-        role_session_name: Some("s1".into()),
-        source_identity: None,
-        issuer: None,
-        sub: None,
-        aud: Vec::new(),
-        tags: BTreeMap::new(),
-        transitive_tag_keys: Vec::new(),
-        claims: BTreeMap::new(),
-        auth_method: AuthMethod::SigV4,
-        expires_at: None,
-        revocation_epoch: None,
-        scim_active: true,
-        access_key_id: None,
-        service_account_id: None,
-        peer_node_id: None,
-    })
-    .unwrap();
+    const KV_PROD: &str = "arn:gamja:kvstore:us-east-1:123456789012:cluster:prod";
+    const EC_PROD: &str = "arn:aws:elasticache:us-east-1:123456789012:cluster:prod";
+    let caller = role_principal("123456789012", "app", "s1");
 
-    let aws_policy_json = r#"{
-        "Version": "2012-10-17",
-        "Statement": [
-            {
-                "Effect": "Allow",
-                "Action": ["elasticache:Connect", "elasticache:Describe*"],
-                "Resource": "arn:aws:elasticache:us-east-1:123456789012:cluster:prod"
-            }
-        ]
-    }"#;
-    let gamja_policy_json = r#"{
-        "Version": "2012-10-17",
-        "Statement": [
-            {
-                "Effect": "Allow",
-                "Action": ["kvstore:Connect", "kvstore:DescribeClusters"],
-                "Resource": "arn:gamja:kvstore:us-east-1:123456789012:cluster:prod"
-            },
-            {
-                "Effect": "Deny",
-                "Action": "elasticache:DeleteCluster",
-                "Resource": "arn:aws:elasticache:us-east-1:123456789012:cluster:prod"
-            }
-        ]
-    }"#;
-
-    let build_set = |id: &str, json: &str| {
-        EffectiveSet::build(EffectiveSetInput {
-            identity_docs: vec![AuthzDoc {
-                doc_id: id.into(),
-                authoring_namespace: "123456789012".into(),
-                kind: PolicyKind::Managed,
-                policy: Arc::new(compile_policy(json, PolicyKind::Managed).unwrap()),
-            }],
-            ..Default::default()
-        })
-        .unwrap()
-    };
-
-    let aws_set = build_set("aws-pol", aws_policy_json);
-    let gamja_set = build_set("gamja-pol", gamja_policy_json);
-
-    // AWS elasticache policy authorizes canonical kvstore requests.
-    assert_eq!(
-        eval_both(
-            &aws_set,
-            &RequestContext::new(
-                &caller,
-                "kvstore:Connect",
-                "arn:gamja:kvstore:us-east-1:123456789012:cluster:prod",
-                1_700_000_000,
-            ),
-        ),
-        Decision::Allow
+    let aws_set = managed_set(
+        "aws-pol",
+        "123456789012",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["elasticache:Connect","elasticache:Describe*"],"Resource":"arn:aws:elasticache:us-east-1:123456789012:cluster:prod"}]}"#,
     );
-    assert_eq!(
-        eval_both(
-            &aws_set,
-            &RequestContext::new(
-                &caller,
-                "kvstore:DescribeClusters",
-                "arn:gamja:kvstore:us-east-1:123456789012:cluster:prod",
-                1_700_000_000,
-            ),
-        ),
-        Decision::Allow
-    );
-    // Unrelated cluster or action is still implicitly denied.
-    assert_eq!(
-        eval_both(
-            &aws_set,
-            &RequestContext::new(
-                &caller,
-                "kvstore:DeleteCluster",
-                "arn:gamja:kvstore:us-east-1:123456789012:cluster:prod",
-                1_700_000_000,
-            ),
-        ),
-        Decision::Deny(DenyReason::IMPLICIT_DENY)
+    let gamja_set = managed_set(
+        "gamja-pol",
+        "123456789012",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kvstore:Connect","kvstore:DescribeClusters"],"Resource":"arn:gamja:kvstore:us-east-1:123456789012:cluster:prod"},{"Effect":"Deny","Action":"elasticache:DeleteCluster","Resource":"arn:aws:elasticache:us-east-1:123456789012:cluster:prod"}]}"#,
     );
 
-    // Canonical kvstore policy authorizes AWS elasticache requests, and explicit deny applies cross-alias.
-    assert_eq!(
-        eval_both(
+    for (case, set, action, resource, expected) in [
+        (
+            "aws->kv connect",
+            &aws_set,
+            "kvstore:Connect",
+            KV_PROD,
+            ALLOW,
+        ),
+        (
+            "aws->kv describe",
+            &aws_set,
+            "kvstore:DescribeClusters",
+            KV_PROD,
+            ALLOW,
+        ),
+        (
+            "aws->kv delete",
+            &aws_set,
+            "kvstore:DeleteCluster",
+            KV_PROD,
+            DENY,
+        ),
+        (
+            "kv->ec connect",
             &gamja_set,
-            &RequestContext::new(
-                &caller,
-                "elasticache:Connect",
-                "arn:aws:elasticache:us-east-1:123456789012:cluster:prod",
-                1_700_000_000,
-            ),
+            "elasticache:Connect",
+            EC_PROD,
+            ALLOW,
         ),
-        Decision::Allow
-    );
-    assert_eq!(
-        eval_both(
+        (
+            "kv->kv explicit deny",
             &gamja_set,
-            &RequestContext::new(
-                &caller,
-                "kvstore:DeleteCluster",
-                "arn:gamja:kvstore:us-east-1:123456789012:cluster:prod",
-                1_700_000_000,
-            ),
+            "kvstore:DeleteCluster",
+            KV_PROD,
+            XDENY,
         ),
-        Decision::Deny(DenyReason::EXPLICIT_DENY)
-    );
+    ] {
+        let req = RequestContext::new(&caller, action, resource, 1_700_000_000);
+        assert_eq!(eval_both(set, &req), expected, "{case}");
+    }
 }

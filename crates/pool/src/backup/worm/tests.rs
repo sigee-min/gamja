@@ -1107,16 +1107,36 @@ fn member_retention_index_is_exact_across_backfill_restart_and_expiry() -> Resul
 
 #[test]
 fn failed_worm_seal_cleans_up_only_on_confirmed_absence_and_recovers_safely() -> Result<()> {
-    struct HookDurability<FC, FA> {
-        on_cond: Mutex<Option<FC>>,
-        on_after: Mutex<Option<FA>>,
+    type CondHook = Box<dyn FnOnce() -> Result<KvCommitStatus> + Send>;
+    type AfterHook = Box<dyn FnOnce() -> Result<()> + Send>;
+
+    struct HookDurability {
+        armed: AtomicBool,
+        on_cond: Mutex<Option<CondHook>>,
+        on_after_cond: Mutex<Option<AfterHook>>,
     }
 
-    impl<FC, FA> KvDurabilityPort for HookDurability<FC, FA>
-    where
-        FC: FnOnce() -> Result<KvCommitStatus> + Send,
-        FA: FnOnce() -> Result<()> + Send,
-    {
+    impl HookDurability {
+        fn on_conditional(
+            f: impl FnOnce() -> Result<KvCommitStatus> + Send + 'static,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                armed: AtomicBool::new(false),
+                on_cond: Mutex::new(Some(Box::new(f))),
+                on_after_cond: Mutex::new(None),
+            })
+        }
+
+        fn after_conditional(f: impl FnOnce() -> Result<()> + Send + 'static) -> Arc<Self> {
+            Arc::new(Self {
+                armed: AtomicBool::new(false),
+                on_cond: Mutex::new(None),
+                on_after_cond: Mutex::new(Some(Box::new(f))),
+            })
+        }
+    }
+
+    impl KvDurabilityPort for HookDurability {
         fn before_write(&self, _scope_id: u64) -> Result<()> {
             Ok(())
         }
@@ -1133,18 +1153,21 @@ fn failed_worm_seal_cleans_up_only_on_confirmed_absence_and_recovers_safely() ->
             if let Some(hook) = self.on_cond.lock().take() {
                 return hook();
             }
+            self.armed.store(true, Ordering::SeqCst);
             Ok(KvCommitStatus::Unbridged)
         }
 
         fn after_commit(&self, _scope_id: u64, _generation: u64) -> Result<()> {
-            if let Some(hook) = self.on_after.lock().take() {
+            if self.armed.swap(false, Ordering::SeqCst)
+                && let Some(hook) = self.on_after_cond.lock().take()
+            {
                 return hook();
             }
             Ok(())
         }
     }
 
-    let exhaust_store_memory = |store: &Store| -> Vec<volume::budget::MemoryLease> {
+    fn exhaust_store_memory(store: &Store) -> Vec<volume::budget::MemoryLease> {
         let mut pressure = Vec::new();
         for chunk in [1 << 20, 64 << 10, 4 << 10] {
             while let Ok(lease) = store.reserve_memory(chunk) {
@@ -1152,7 +1175,7 @@ fn failed_worm_seal_cleans_up_only_on_confirmed_absence_and_recovers_safely() ->
             }
         }
         pressure
-    };
+    }
 
     let dir = tempfile::tempdir()?;
     // Small `max_write_operations` forces multi-batch staging for 32 inline objects (`32 + 3 > 30`).
@@ -1199,11 +1222,8 @@ fn failed_worm_seal_cleans_up_only_on_confirmed_absence_and_recovers_safely() ->
     let baseline_bytes = fabric.cas_index().live_bytes();
     let req_absent = make_req("worm-fail-absent", 10, 32);
     let worm_absent = WormLockStore::with_slab(Arc::clone(&store), Arc::clone(slab))
-        .with_durability(Arc::new(HookDurability {
-            on_cond: Mutex::new(Some(|| {
-                Err(Error::outcome_unknown("injected seal transport failure"))
-            })),
-            on_after: Mutex::new(None::<fn() -> Result<()>>),
+        .with_durability(HookDurability::on_conditional(|| {
+            Err(Error::outcome_unknown("injected seal transport failure"))
         }));
     let err = worm_absent
         .seal_worm_snapshot(&req_absent)
@@ -1241,28 +1261,6 @@ fn failed_worm_seal_cleans_up_only_on_confirmed_absence_and_recovers_safely() ->
 
     // 2a. Present lock reread (self-committed before `after_commit` failure):
     //     both multi-batch AND fast-path must preserve staging + extents and keep error observable.
-    struct PostConditionalFail {
-        armed: AtomicBool,
-        message: &'static str,
-    }
-    impl KvDurabilityPort for PostConditionalFail {
-        fn before_write(&self, _: u64) -> Result<()> {
-            Ok(())
-        }
-        fn commit_kv_ops(&self, _: u64, _: &[u8]) -> Result<bool> {
-            Ok(false)
-        }
-        fn commit_conditional_kv_ops(&self, _: u64, _: &[u8]) -> Result<KvCommitStatus> {
-            self.armed.store(true, Ordering::SeqCst);
-            Ok(KvCommitStatus::Unbridged)
-        }
-        fn after_commit(&self, _: u64, _: u64) -> Result<()> {
-            if self.armed.swap(false, Ordering::SeqCst) {
-                return Err(Error::outcome_unknown(self.message));
-            }
-            Ok(())
-        }
-    }
     for (lock_id, seed, count) in [
         ("worm-fail-present-multi", 30, 32),
         ("worm-fail-present-fast", 50, 1),
@@ -1271,9 +1269,8 @@ fn failed_worm_seal_cleans_up_only_on_confirmed_absence_and_recovers_safely() ->
         let bytes_before = fabric.cas_index().live_bytes();
 
         let worm_present = WormLockStore::with_slab(Arc::clone(&store), Arc::clone(slab))
-            .with_durability(Arc::new(PostConditionalFail {
-                armed: AtomicBool::new(false),
-                message: "post-commit ack lost",
+            .with_durability(HookDurability::after_conditional(|| {
+                Err(Error::outcome_unknown("post-commit ack lost"))
             }));
         let err = worm_present
             .seal_worm_snapshot(&req)
@@ -1320,68 +1317,65 @@ fn failed_worm_seal_cleans_up_only_on_confirmed_absence_and_recovers_safely() ->
     let pool_for_winner = Arc::clone(&pool);
     let winner_req_clone = winner_req.clone();
     let worm_loser = WormLockStore::with_slab(Arc::clone(&store), Arc::clone(slab))
-        .with_durability(Arc::new(HookDurability {
-            on_cond: Mutex::new(Some(move || {
-                // Simulate a competing writer committing on another node/store path while our
-                // commit path encounters an uncertain transport error.
-                let winner_rec = build_and_validate_lock_record(&winner_req_clone)?;
-                let snap = pool_for_winner.raw_store().snapshot()?;
-                let sorted = sort_and_validate_objects(&winner_req_clone.objects)?;
-                let mut w_staging = Vec::new();
-                let mut w_rcpts = winner_req_clone.pinned_receipts.clone();
-                let mut w_extents = Vec::new();
-                let (obj_cnt, total_bytes, manifest_hash) = encode_worm_objects(
-                    &snap,
-                    lock_id_winner,
-                    pool_for_winner.blob().slab().as_ref(),
-                    &sorted,
-                    &mut w_staging,
-                    &mut w_rcpts,
-                    &mut w_extents,
-                )?;
-                drop(snap);
-                for rcpt in &w_rcpts {
-                    w_staging.push((
-                        worm_rcpt_key(lock_id_winner, rcpt),
-                        encode_receipt(rcpt).to_vec(),
-                    ));
-                }
-                let mut w_seal = Vec::new();
-                append_manifest_and_pin_writes(
-                    &winner_rec,
-                    obj_cnt,
-                    total_bytes,
-                    manifest_hash,
-                    &mut w_seal,
-                )?;
-                w_seal.push((
-                    worm_lock_key(lock_id_winner),
-                    encode_worm_lock(&winner_rec)?,
+        .with_durability(HookDurability::on_conditional(move || {
+            // Simulate a competing writer committing on another node/store path while our
+            // commit path encounters an uncertain transport error.
+            let winner_rec = build_and_validate_lock_record(&winner_req_clone)?;
+            let snap = pool_for_winner.raw_store().snapshot()?;
+            let sorted = sort_and_validate_objects(&winner_req_clone.objects)?;
+            let mut w_staging = Vec::new();
+            let mut w_rcpts = winner_req_clone.pinned_receipts.clone();
+            let mut w_extents = Vec::new();
+            let (obj_cnt, total_bytes, manifest_hash) = encode_worm_objects(
+                &snap,
+                lock_id_winner,
+                pool_for_winner.blob().slab().as_ref(),
+                &sorted,
+                &mut w_staging,
+                &mut w_rcpts,
+                &mut w_extents,
+            )?;
+            drop(snap);
+            for rcpt in &w_rcpts {
+                w_staging.push((
+                    worm_rcpt_key(lock_id_winner, rcpt),
+                    encode_receipt(rcpt).to_vec(),
                 ));
-                // Replace staged objects with winner's objects and seal atomically.
-                for pfx in [
-                    worm_rcpt_prefix(lock_id_winner),
-                    worm_obj_prefix(lock_id_winner),
-                ] {
-                    commit::delete_prefix_batches(
-                        &pool_for_winner.raw_store(),
-                        &contracts::storage::NoopKvDurabilityPort,
-                        &pfx,
-                    )?;
-                }
-                commit::write_kv_batches(
+            }
+            let mut w_seal = Vec::new();
+            append_manifest_and_pin_writes(
+                &winner_rec,
+                obj_cnt,
+                total_bytes,
+                manifest_hash,
+                &mut w_seal,
+            )?;
+            w_seal.push((
+                worm_lock_key(lock_id_winner),
+                encode_worm_lock(&winner_rec)?,
+            ));
+            // Replace staged objects with winner's objects and seal atomically.
+            for pfx in [
+                worm_rcpt_prefix(lock_id_winner),
+                worm_obj_prefix(lock_id_winner),
+            ] {
+                commit::delete_prefix_batches(
                     &pool_for_winner.raw_store(),
                     &contracts::storage::NoopKvDurabilityPort,
-                    &w_staging,
+                    &pfx,
                 )?;
-                commit::write_kv_batches(
-                    &pool_for_winner.raw_store(),
-                    &contracts::storage::NoopKvDurabilityPort,
-                    &w_seal,
-                )?;
-                Err(Error::outcome_unknown("competing write + transport error"))
-            })),
-            on_after: Mutex::new(None::<fn() -> Result<()>>),
+            }
+            commit::write_kv_batches(
+                &pool_for_winner.raw_store(),
+                &contracts::storage::NoopKvDurabilityPort,
+                &w_staging,
+            )?;
+            commit::write_kv_batches(
+                &pool_for_winner.raw_store(),
+                &contracts::storage::NoopKvDurabilityPort,
+                &w_seal,
+            )?;
+            Err(Error::outcome_unknown("competing write + transport error"))
         }));
     let err = worm_loser
         .seal_worm_snapshot(&loser_req)
@@ -1429,40 +1423,10 @@ fn failed_worm_seal_cleans_up_only_on_confirmed_absence_and_recovers_safely() ->
         Arc::new(Mutex::new(Vec::new()));
     let pressure_hook = Arc::clone(&held_pressure);
     let store_for_pressure = Arc::clone(&store);
-    struct ExhaustAfterConditional {
-        armed: AtomicBool,
-        store: Arc<Store>,
-        pressure: Arc<Mutex<Vec<volume::budget::MemoryLease>>>,
-    }
-    impl KvDurabilityPort for ExhaustAfterConditional {
-        fn before_write(&self, _: u64) -> Result<()> {
-            Ok(())
-        }
-        fn commit_kv_ops(&self, _: u64, _: &[u8]) -> Result<bool> {
-            Ok(false)
-        }
-        fn commit_conditional_kv_ops(&self, _: u64, _: &[u8]) -> Result<KvCommitStatus> {
-            self.armed.store(true, Ordering::SeqCst);
-            Ok(KvCommitStatus::Unbridged)
-        }
-        fn after_commit(&self, _: u64, _: u64) -> Result<()> {
-            if self.armed.swap(false, Ordering::SeqCst) {
-                let mut guard = self.pressure.lock();
-                for chunk in [1 << 20, 64 << 10, 4 << 10] {
-                    while let Ok(lease) = self.store.reserve_memory(chunk) {
-                        guard.push(lease);
-                    }
-                }
-                return Err(Error::outcome_unknown("seal ack lost + store busy"));
-            }
-            Ok(())
-        }
-    }
     let worm_uc = WormLockStore::with_slab(Arc::clone(&store), Arc::clone(slab)).with_durability(
-        Arc::new(ExhaustAfterConditional {
-            armed: AtomicBool::new(false),
-            store: store_for_pressure,
-            pressure: pressure_hook,
+        HookDurability::after_conditional(move || {
+            *pressure_hook.lock() = exhaust_store_memory(&store_for_pressure);
+            Err(Error::outcome_unknown("seal ack lost + store busy"))
         }),
     );
     let err = worm_uc
@@ -1525,12 +1489,9 @@ fn failed_worm_seal_cleans_up_only_on_confirmed_absence_and_recovers_safely() ->
     let pressure_uu_hook = Arc::clone(&pressure_uu);
     let store_for_uu = Arc::clone(&store);
     let worm_uu = WormLockStore::with_slab(Arc::clone(&store), Arc::clone(slab)).with_durability(
-        Arc::new(HookDurability {
-            on_cond: Mutex::new(Some(move || {
-                *pressure_uu_hook.lock() = exhaust_store_memory(&store_for_uu);
-                Err(Error::outcome_unknown("seal failed + store busy"))
-            })),
-            on_after: Mutex::new(None::<fn() -> Result<()>>),
+        HookDurability::on_conditional(move || {
+            *pressure_uu_hook.lock() = exhaust_store_memory(&store_for_uu);
+            Err(Error::outcome_unknown("seal failed + store busy"))
         }),
     );
     let err = worm_uu

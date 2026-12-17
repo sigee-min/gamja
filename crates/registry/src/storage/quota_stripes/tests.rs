@@ -1,58 +1,29 @@
 use super::*;
 use crate::{server::test_state, upload};
 use contracts::{
-    table::{DeleteItemReq, GetItemReq, Item, PlatformTableClient, PutItemReq, ReturnValues},
+    table::{DeleteItemReq, GetItemReq, Item, PutItemReq, ReturnValues},
     test_support::{HookedTable, MemObjects, MemTable},
 };
 use std::sync::Arc;
 
-struct CorruptStripeTable {
-    inner: Arc<MemTable>,
-    injected: parking_lot::Mutex<Option<Item>>,
-}
-
-impl CorruptStripeTable {
-    fn new(inner: Arc<MemTable>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            injected: parking_lot::Mutex::new(None),
-        })
-    }
-
-    fn set_injected(&self, item: Option<Item>) {
-        *self.injected.lock() = item;
-    }
-
-    fn client(self: &Arc<Self>) -> PlatformTableClient {
-        let s = Arc::clone(self);
-        HookedTable::new(self.inner.clone())
-            .on_batch_get(move |port, req| {
-                let mut resp = port.batch_get(req)?;
-                if let Some(item) = s.injected.lock().clone()
-                    && let Some(table) = resp.tables.first_mut()
-                {
-                    table.items.push(item);
-                }
-                Ok(resp)
-            })
-            .platform_client(Arc::clone(&self.inner))
-    }
-}
-
-fn load_stripe_item(state: &State, tid: TableId, stripe: usize) -> Option<Item> {
+fn raw_get_item(state: &State, tid: TableId, key: TableKey) -> Option<Item> {
     state
         .tables
         .client
         .tables()
         .get_item(&GetItemReq {
             table_id: tid,
-            key: quota_stripe_key(stripe),
+            key,
             consistent_read: true,
             projection_expr: None,
             expr_attr_names: BTreeMap::new(),
         })
         .unwrap()
         .item
+}
+
+fn load_stripe_item(state: &State, tid: TableId, stripe: usize) -> Option<Item> {
+    raw_get_item(state, tid, quota_stripe_key(stripe))
 }
 
 fn put_stripe_item(state: &State, tid: TableId, item: Item) {
@@ -84,26 +55,36 @@ fn delete_stripe_item(state: &State, tid: TableId, stripe: usize) {
 }
 
 fn raw_quota_and_lease_rows(state: &State, tid: TableId) -> Vec<(TableKey, Option<Item>)> {
-    let keys = (0..QUOTA_STRIPES)
+    (0..QUOTA_STRIPES)
         .map(quota_stripe_key)
-        .chain((0..leases::COUNT).map(|i| upload_key(&leases::address(i))));
-    keys.map(|key| {
-        let item = state
-            .tables
-            .client
-            .tables()
-            .get_item(&GetItemReq {
-                table_id: tid,
-                key: key.clone(),
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })
-            .unwrap()
-            .item;
-        (key, item)
-    })
-    .collect()
+        .chain((0..leases::COUNT).map(|i| upload_key(&leases::address(i))))
+        .map(|key| {
+            let item = raw_get_item(state, tid, key.clone());
+            (key, item)
+        })
+        .collect()
+}
+
+fn stripe_item(idx: usize, rev: Option<&str>, extra: Option<(&str, AttributeValue)>) -> Item {
+    let mut item = BTreeMap::from([
+        (
+            "record_kind".to_owned(),
+            AttributeValue::S(quota_stripe_pk(idx)),
+        ),
+        (
+            "item_key".to_owned(),
+            AttributeValue::S(QUOTA_SK.to_owned()),
+        ),
+    ]);
+    if let Some(r) = rev {
+        item.insert("quota_revision".to_owned(), AttributeValue::N(r.into()));
+        item.insert("uploads".to_owned(), AttributeValue::N("0".into()));
+        item.insert("bytes".to_owned(), AttributeValue::N("0".into()));
+    }
+    if let Some((k, v)) = extra {
+        item.insert(k.to_owned(), v);
+    }
+    item
 }
 
 fn assert_corruption(err: Error, label: &str, secret_sentinels: &[&str]) {
@@ -267,9 +248,21 @@ fn sparse_real_writer_stripes_missing_stripes_valid_zeros_and_leases_succeed() {
 #[test]
 fn malformed_stripe_counters_and_missing_revision_fail_closed_with_corruption() {
     let mem = Arc::new(MemTable::new());
-    let fault_table = CorruptStripeTable::new(mem);
+    let injected: Arc<parking_lot::Mutex<Option<Item>>> = Arc::new(parking_lot::Mutex::new(None));
+    let injected_hook = Arc::clone(&injected);
+    let client = HookedTable::new(mem.clone())
+        .on_batch_get(move |port, req| {
+            let mut resp = port.batch_get(req)?;
+            if let Some(item) = injected_hook.lock().clone()
+                && let Some(table) = resp.tables.first_mut()
+            {
+                table.items.push(item);
+            }
+            Ok(resp)
+        })
+        .platform_client(mem);
     let mut state = test_state();
-    state.tables = RegistryTables::ensure(fault_table.client()).unwrap();
+    state.tables = RegistryTables::ensure(client).unwrap();
     state.objects = Arc::new(MemObjects::new());
     state.config.max_uploads = 4;
     state.config.max_spool_bytes = (QUOTA_STRIPES as u64) * BYTE_STRIPE_UNIT;
@@ -283,7 +276,6 @@ fn malformed_stripe_counters_and_missing_revision_fail_closed_with_corruption() 
     let id = created.binding.id.clone();
     let (value, rev) = upload::get(&state, repo, &id, owner).unwrap();
     upload::append_inline(&state, &id, value, rev, &[0x55u8; 24], false).unwrap();
-
     assert_eq!(
         load_counters(&state.tables)
             .map(|c| (c.uploads, c.bytes))
@@ -303,117 +295,71 @@ fn malformed_stripe_counters_and_missing_revision_fail_closed_with_corruption() 
         "bad-text-sentinel",
         "raw-bytes-sentinel",
     ];
-    let persisted_bad_values: [(&str, AttributeValue); 7] = [
+    use AttributeValue as V;
+    // (case_name, bad_val, inject_via_wire) — non-decimal N text cannot pass validated put_item.
+    let bad_values: [(&str, V, bool); 10] = [
         (
             "string_wrong_type",
-            AttributeValue::S("wrong-type-sentinel".into()),
+            V::S("wrong-type-sentinel".into()),
+            false,
         ),
-        ("bool_wrong_type", AttributeValue::Bool(true)),
-        ("null_wrong_type", AttributeValue::Null),
+        ("bool_wrong_type", V::Bool(true), false),
+        ("null_wrong_type", V::Null, false),
         (
             "binary_wrong_type",
-            AttributeValue::B(b"raw-bytes-sentinel".to_vec()),
+            V::B(b"raw-bytes-sentinel".to_vec()),
+            false,
         ),
-        ("decimal_text", AttributeValue::N("1.5".into())),
-        ("negative", AttributeValue::N("-1".into())),
-        ("overflow", AttributeValue::N("18446744073709551616".into())),
-    ];
-    // Non-decimal N text cannot be written via validated put_item, so inject via batch_get.
-    let wire_bad_values: [(&str, AttributeValue); 3] = [
-        (
-            "invalid_text",
-            AttributeValue::N("bad-text-sentinel".into()),
-        ),
-        ("empty_text", AttributeValue::N(String::new())),
-        ("plus_sign", AttributeValue::N("+1".into())),
+        ("decimal_text", V::N("1.5".into()), false),
+        ("negative", V::N("-1".into()), false),
+        ("overflow", V::N("18446744073709551616".into()), false),
+        ("invalid_text", V::N("bad-text-sentinel".into()), true),
+        ("empty_text", V::N(String::new()), true),
+        ("plus_sign", V::N("+1".into()), true),
     ];
 
     let assert_all_paths_fail = |label: &str| {
-        assert_corruption(
-            snapshot(&state.tables, tid).err().expect(label),
-            &format!("snapshot:{label}"),
-            &sentinels,
-        );
-        assert_corruption(
-            load_counters(&state.tables).err().expect(label),
-            &format!("load_counters:{label}"),
-            &sentinels,
-        );
-        assert_corruption(
-            check_upload_slot(&state).expect_err(label),
-            &format!("check_upload_slot:{label}"),
-            &sentinels,
-        );
-        assert_corruption(
-            preflight_bytes(&state, 24).expect_err(label),
-            &format!("preflight_bytes:{label}"),
-            &sentinels,
-        );
+        for (path, err) in [
+            ("snapshot", snapshot(&state.tables, tid).err().expect(label)),
+            (
+                "load_counters",
+                load_counters(&state.tables).err().expect(label),
+            ),
+            (
+                "check_upload_slot",
+                check_upload_slot(&state).expect_err(label),
+            ),
+            (
+                "preflight_bytes",
+                preflight_bytes(&state, 24).expect_err(label),
+            ),
+        ] {
+            assert_corruption(err, &format!("{path}:{label}"), &sentinels);
+        }
     };
 
     for attr in ["quota_revision", "uploads", "bytes"] {
-        for (case, bad_val) in &persisted_bad_values {
-            let mut item = BTreeMap::from([
-                (
-                    "record_kind".to_owned(),
-                    AttributeValue::S(quota_stripe_pk(corrupt_idx)),
-                ),
-                (
-                    "item_key".to_owned(),
-                    AttributeValue::S(QUOTA_SK.to_owned()),
-                ),
-                ("quota_revision".to_owned(), AttributeValue::N("1".into())),
-                ("uploads".to_owned(), AttributeValue::N("0".into())),
-                ("bytes".to_owned(), AttributeValue::N("0".into())),
-            ]);
-            item.insert(attr.to_owned(), bad_val.clone());
-            put_stripe_item(&state, tid, item);
-            assert_all_paths_fail(&format!("{attr}/{case}"));
-        }
-        delete_stripe_item(&state, tid, corrupt_idx);
-
-        for (case, bad_val) in &wire_bad_values {
-            let mut item = BTreeMap::from([
-                (
-                    "record_kind".to_owned(),
-                    AttributeValue::S(quota_stripe_pk(corrupt_idx)),
-                ),
-                (
-                    "item_key".to_owned(),
-                    AttributeValue::S(QUOTA_SK.to_owned()),
-                ),
-                ("quota_revision".to_owned(), AttributeValue::N("1".into())),
-                ("uploads".to_owned(), AttributeValue::N("0".into())),
-                ("bytes".to_owned(), AttributeValue::N("0".into())),
-            ]);
-            item.insert(attr.to_owned(), bad_val.clone());
-            fault_table.set_injected(Some(item));
-            assert_all_paths_fail(&format!("{attr}/{case}"));
-            fault_table.set_injected(None);
+        for (case, bad_val, wire_only) in &bad_values {
+            let item = stripe_item(corrupt_idx, Some("1"), Some((attr, bad_val.clone())));
+            if *wire_only {
+                *injected.lock() = Some(item);
+                assert_all_paths_fail(&format!("{attr}/{case}"));
+                *injected.lock() = None;
+            } else {
+                put_stripe_item(&state, tid, item);
+                assert_all_paths_fail(&format!("{attr}/{case}"));
+                delete_stripe_item(&state, tid, corrupt_idx);
+            }
         }
     }
 
     // Missing quota_revision on a present stripe row must also fail closed as corruption.
-    let missing_rev_cases: [(&str, Option<(&str, &str)>); 3] = [
-        ("uploads_only_no_rev", Some(("uploads", "1"))),
-        ("bytes_only_no_rev", Some(("bytes", "64"))),
+    for (case, extra_field) in [
+        ("uploads_only_no_rev", Some(("uploads", V::N("1".into())))),
+        ("bytes_only_no_rev", Some(("bytes", V::N("64".into())))),
         ("empty_row_no_rev", None),
-    ];
-    for (case, extra_field) in missing_rev_cases {
-        let mut item = BTreeMap::from([
-            (
-                "record_kind".to_owned(),
-                AttributeValue::S(quota_stripe_pk(corrupt_idx)),
-            ),
-            (
-                "item_key".to_owned(),
-                AttributeValue::S(QUOTA_SK.to_owned()),
-            ),
-        ]);
-        if let Some((k, v)) = extra_field {
-            item.insert(k.to_owned(), AttributeValue::N(v.to_owned()));
-        }
-        put_stripe_item(&state, tid, item);
+    ] {
+        put_stripe_item(&state, tid, stripe_item(corrupt_idx, None, extra_field));
         assert_all_paths_fail(case);
     }
 
