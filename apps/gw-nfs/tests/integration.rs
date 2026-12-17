@@ -1,14 +1,14 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::disallowed_types)]
 use contracts::{
-    containers::{Container, Create, Directory, Kind as ContainerKind},
+    containers::{Container, Kind as ContainerKind},
     files::{FileKind, FileSetAttributes, FilesNamespaceReadPort, FilesNamespaceWritePort},
     security_shield::QuarantinedPrincipal,
     table::{
         PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, TablePort,
         platform_specs::shield_quarantine_spec,
     },
-    test_support::{MemFiles, MemProjection, MemTable},
+    test_support::{MemCatalog, MemFiles, MemProjection, MemTable},
     unified_view::{
         CreateProjectionReq, MountProjectionSpec, ProjectedChunkSpan, ProjectionActor,
         ProjectionId, ProjectionMode, ProjectionPort, ProjectionRbacScope, ProjectionSource,
@@ -51,12 +51,6 @@ fn test_mtls() -> Result<(
     Ok((dir, mtls, client_tls_dir))
 }
 
-macro_rules! stubs {
-    ($(fn $n:ident($($a:ty),*) -> $r:ty = $e:expr;)*) => {
-        $(fn $n(&self, $(_: $a),*) -> $r { $e })*
-    };
-}
-
 fn mem_files(dataset: u64) -> Arc<MemFiles> {
     Arc::new(
         MemFiles::new(dataset)
@@ -71,18 +65,6 @@ fn mount_tables(mem: &Arc<MemTable>) -> TableServices {
     svc.directory = Some(Arc::clone(mem) as Arc<dyn PartitionDirectoryPort>);
     svc.platform_ensure = Some(Arc::clone(mem) as Arc<dyn PlatformTableEnsurePort>);
     svc
-}
-
-struct MemCatalog(Vec<Container>);
-impl Directory for MemCatalog {
-    fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
-        Ok(self.0.iter().filter(|c| c.kind == kind).cloned().collect())
-    }
-    stubs! {
-        fn create(Create) -> Result<Container> = Err(Error::Unauthorized);
-        fn delete(ContainerKind, &str, u64) -> Result<()> = Err(Error::Unauthorized);
-        fn enter(DatasetId) -> Result<Box<dyn Send + Sync>> = Ok(Box::new(()));
-    }
 }
 
 fn sb(id: nfs_v4::Stateid4) -> [u8; 16] {
@@ -243,7 +225,9 @@ fn nfs_gateway_enforces_cidr_allowlist_and_serves_nfsv4_over_remote_agent() -> R
     let svcs = MultiplexServices::default()
         .with_files(FilesServices::new().with_dataset(DatasetId(20), mem_files(20)))
         .with_table(mount_tables(&mem_tables))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
+            share,
+        ]))));
     let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
@@ -327,7 +311,9 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
     let svcs = MultiplexServices::default()
         .with_files(FilesServices::new().with_default(mem_files(30)))
         .with_table(mount_tables(&mem_tables))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![]))));
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(
+            vec![],
+        ))));
     let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
@@ -600,7 +586,9 @@ fn check_projection_mountpoint_collision(catalog_collision: bool) -> Result<()> 
                 .with_dataset(DatasetId(51), mem_files(51)),
         )
         .with_table(mount_tables(&Arc::new(MemTable::new())))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(shares))));
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(
+            shares,
+        ))));
     let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
@@ -757,7 +745,9 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
                 .with_dataset(DatasetId(41), mem_files(41)),
         )
         .with_table(mount_tables(&mem_tables))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![team_share]))));
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
+            team_share,
+        ]))));
     let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
@@ -1022,7 +1012,9 @@ fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()>
                 .with_dataset(DatasetId(51), mem_files(51)),
         )
         .with_table(table_svc)
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
+            share,
+        ]))));
     let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),

@@ -2,14 +2,14 @@
 #![allow(clippy::disallowed_types)]
 use auth::user::storage::{PropertyChange, PropertyStorage, Storage};
 use contracts::{
-    containers::{Container, Create, Directory, Kind as ContainerKind},
+    containers::{Container, Kind as ContainerKind},
     files::{FileProperty, FilesPort},
     table::{
         Item, PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, ScanReq,
         TablePort, TableScanPort,
         platform_specs::{auth_sessions_spec, shield_quarantine_spec},
     },
-    test_support::{MemFiles, MemTable},
+    test_support::{MemCatalog, MemFiles, MemTable},
 };
 use gamja_gw_webdav::{
     RemoteFilesStorage, WebdavGatewayConfig, WebdavGatewayNode, config::BootstrapSettings,
@@ -70,29 +70,11 @@ fn test_mtls() -> Result<(
     Ok((dir, mtls, client_tls_dir))
 }
 
-macro_rules! stubs {
-    ($(fn $n:ident($($a:ty),*) -> $r:ty = $e:expr;)*) => {
-        $(fn $n(&self, $(_: $a),*) -> $r { $e })*
-    };
-}
-
 fn mount_tables(mem: &Arc<MemTable>) -> TableServices {
     let mut svc = TableServices::new(Arc::clone(mem) as Arc<dyn TablePort>);
     svc.directory = Some(Arc::clone(mem) as Arc<dyn PartitionDirectoryPort>);
     svc.platform_ensure = Some(Arc::clone(mem) as Arc<dyn PlatformTableEnsurePort>);
     svc
-}
-
-struct MemCatalog(Vec<Container>);
-impl Directory for MemCatalog {
-    fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
-        Ok(self.0.iter().filter(|c| c.kind == kind).cloned().collect())
-    }
-    stubs! {
-        fn create(Create) -> Result<Container> = Err(Error::Unauthorized);
-        fn delete(ContainerKind, &str, u64) -> Result<()> = Err(Error::Unauthorized);
-        fn enter(DatasetId) -> Result<Box<dyn Send + Sync>> = Ok(Box::new(()));
-    }
 }
 
 /// The credential authority (`gamja-id` in production) initializes `_gamja.auth.*`; gw-webdav
@@ -127,7 +109,9 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
     let svcs = MultiplexServices::default()
         .with_files(FilesServices::new().with_dataset(DatasetId(30), files))
         .with_table(mount_tables(&mem_tables))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
+            share,
+        ]))));
     let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
@@ -271,7 +255,7 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
                 ),
         )
         .with_table(mount_tables(&mem_tables))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
             acme_share, beta_share,
         ]))));
     let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
@@ -543,7 +527,9 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
     let svcs = MultiplexServices::default()
         .with_files(FilesServices::new().with_dataset(DatasetId(31), files))
         .with_table(mount_tables(&mem_tables))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
+            share,
+        ]))));
     let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),

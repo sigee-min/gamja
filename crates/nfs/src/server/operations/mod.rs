@@ -367,14 +367,13 @@ mod tests {
         remote::{RemoteExport, RemoteMountRouter},
     };
     use contracts::{
-        containers::{Container, Create, Directory, Kind as ContainerKind},
+        containers::{Container, Kind as ContainerKind},
         files::{
             FileKind, FileSetAttributes, FilesNamespaceWritePort, FilesPort, FilesWriteIoPort,
         },
         routing::ShardId,
         test_support::MemFiles,
     };
-    use model::DatasetId;
     use std::{
         sync::{
             Arc,
@@ -441,27 +440,6 @@ mod tests {
             } else {
                 self.inner.readdir(directory, after_cookie, limit)
             }
-        }
-    }
-
-    struct SingleShareDir(Container);
-
-    impl Directory for SingleShareDir {
-        fn containers(&self, kind: ContainerKind) -> model::Result<Vec<Container>> {
-            Ok(if kind == self.0.kind {
-                vec![self.0.clone()]
-            } else {
-                Vec::new()
-            })
-        }
-        fn create(&self, _: Create) -> model::Result<Container> {
-            Err(model::Error::Unauthorized)
-        }
-        fn delete(&self, _: ContainerKind, _: &str, _: u64) -> model::Result<()> {
-            Err(model::Error::Unauthorized)
-        }
-        fn enter(&self, _: DatasetId) -> model::Result<Box<dyn Send + Sync>> {
-            Ok(Box::new(()))
         }
     }
 
@@ -584,16 +562,18 @@ mod tests {
 
         // Routed multi-share export qualifies entry.attrs.inode with shard ID and still avoids N+1 getattr.
         port.populate_attrs.store(true, Ordering::Relaxed);
-        let share_dir = Arc::new(SingleShareDir(Container {
-            kind: ContainerKind::Share,
-            name: "share-a".into(),
-            id: "share-a".into(),
-            dataset: 10,
-            revision: 1,
-            slot: 1,
-            read_only: false,
-            creation_token: None,
-        }));
+        let share_dir = Arc::new(contracts::test_support::MemCatalog::read_only(vec![
+            Container {
+                kind: ContainerKind::Share,
+                name: "share-a".into(),
+                id: "share-a".into(),
+                dataset: 10,
+                revision: 1,
+                slot: 1,
+                read_only: false,
+                creation_token: None,
+            },
+        ]));
         let port_for_router = port.clone();
         let routed = RemoteMountRouter::into_routed(
             [0x77; 16],

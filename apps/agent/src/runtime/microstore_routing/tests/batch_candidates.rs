@@ -1,9 +1,5 @@
 use super::*;
-use contracts::{
-    frames::Bytes,
-    slab::{CompactReport, ExtentPtr},
-};
-use model::cdc::Sketch;
+use contracts::frames::Bytes;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 #[derive(Default)]
@@ -29,60 +25,31 @@ impl Drop for Chunk {
     }
 }
 
-struct Probe(Arc<dyn SlabPort>, Arc<Meter>);
-
-impl Probe {
-    fn track(&self, bytes: Bytes) -> Bytes {
-        let n = bytes.len();
-        let live = self.1.live.fetch_add(n, SeqCst) + n;
-        self.1.peak.fetch_max(live, SeqCst);
-        self.1.fetched.fetch_add(n, SeqCst);
-        Bytes::from_owner(Chunk(bytes, self.1.clone()))
-    }
-}
-
-impl SlabPort for Probe {
-    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.0.get(ptr).map(|b| self.track(b))
-    }
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        Ok(self
-            .0
-            .get_batch(ptrs)?
-            .into_iter()
-            .map(|b| self.track(b))
-            .collect())
-    }
-    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        self.0.put(raw)
-    }
-    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        self.0.put_batch(chunks)
-    }
-    fn put_stream(&self, input: &mut dyn std::io::Read) -> Result<Vec<ExtentPtr>> {
-        self.0.put_stream(input)
-    }
-    fn put_aligned(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-        self.0.put_aligned(raw, frame_bytes)
-    }
-    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        self.0.pin(ptr)
-    }
-    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-        self.0.release(ptr)
-    }
-    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
-        self.0.release_idempotent_batch(items)
-    }
-    fn compact(&self) -> Result<CompactReport> {
-        self.0.compact()
-    }
+fn track_bytes(meter: &Arc<Meter>, bytes: Bytes) -> Bytes {
+    let n = bytes.len();
+    let live = meter.live.fetch_add(n, SeqCst) + n;
+    meter.peak.fetch_max(live, SeqCst);
+    meter.fetched.fetch_add(n, SeqCst);
+    Bytes::from_owner(Chunk(bytes, meter.clone()))
 }
 
 #[test]
 fn four_shard_batch_reserves_before_fetching_rejected_candidates() -> Result<()> {
     let fx = MultiDiskFixture::open(4)?;
-    let probe = Arc::new(Probe(fx.slab.clone(), Arc::default()));
+    let meter = Arc::new(Meter::default());
+    let m_get = meter.clone();
+    let m_batch = meter.clone();
+    let probe = Arc::new(
+        contracts::test_support::HookedSlab::new(fx.slab.clone())
+            .on_get(move |inner, ptr| inner.get(ptr).map(|b| track_bytes(&m_get, b)))
+            .on_get_batch(move |inner, ptrs| {
+                Ok(inner
+                    .get_batch(ptrs)?
+                    .into_iter()
+                    .map(|b| track_bytes(&m_batch, b))
+                    .collect())
+            }),
+    );
     let router = MicroStoreTableRouter::new(
         fx.router.clone(),
         TableRuntimeConfig::default(),
@@ -121,7 +88,7 @@ fn four_shard_batch_reserves_before_fetching_rejected_candidates() -> Result<()>
             expr_attr_names: BTreeMap::new(),
         });
     }
-    let meter = &probe.1;
+    let meter = &meter;
     meter.fetched.store(0, SeqCst);
     meter.peak.store(0, SeqCst);
     let resp = router.batch_get(&req)?;

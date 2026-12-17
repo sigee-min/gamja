@@ -6,7 +6,6 @@ use crate::{
     },
     test_support::{put, scan_req, simple_schema, temp_engine},
 };
-use bytes::Bytes;
 use contracts::{
     slab::{ExtentPtr, SlabPort},
     table::{
@@ -15,10 +14,7 @@ use contracts::{
     },
 };
 
-use std::{
-    cell::Cell,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::{cell::Cell, sync::Arc};
 
 const ID: TableId = TableId(1965);
 const PART: &str = "hollow.delta";
@@ -46,29 +42,6 @@ pub(super) fn record_decode(raw: &[u8]) {
     counts.bytes += bytes;
     counts.total += 1;
     DECODED.set(counts);
-}
-
-struct Reads<'a> {
-    inner: Option<&'a dyn SlabPort>,
-    fetches: AtomicUsize,
-    bytes: AtomicUsize,
-}
-
-impl SlabPort for Reads<'_> {
-    contracts::reject_slab_writes!();
-    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.fetches.fetch_add(1, Ordering::Relaxed);
-        let data = self.inner.ok_or(Error::NotFound)?.get(ptr)?;
-        self.bytes.fetch_add(data.len(), Ordering::Relaxed);
-        Ok(data)
-    }
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        self.fetches.fetch_add(ptrs.len(), Ordering::Relaxed);
-        let data = self.inner.ok_or(Error::NotFound)?.get_batch(ptrs)?;
-        self.bytes
-            .fetch_add(data.iter().map(Bytes::len).sum(), Ordering::Relaxed);
-        Ok(data)
-    }
 }
 
 fn request() -> QueryReq {
@@ -133,27 +106,24 @@ fn reverse_seek_checks_only_the_requested_page() -> Result<()> {
             snap.scan_reverse(keys::prefix_end(&prefix).as_deref(), volume::tree::MAX_SCAN)?;
         let kv_bytes: usize = page.entries.iter().map(|(k, v)| k.len() + v.len()).sum();
         assert!(kv_bytes > 0);
-        let slab = Reads {
-            inner: Some(engine.slab_port().as_ref()),
-            fetches: AtomicUsize::new(0),
-            bytes: AtomicUsize::new(0),
-        };
+        let slab = contracts::test_support::HookedSlab::new(engine.slab_port().clone()).read_only();
         DECODED.take();
         let got = execute_primary_query(&snap, &slab, &req, &prepared)?;
         let projected = DECODED.take();
-        assert_eq!(slab.fetches.swap(0, Ordering::Relaxed), 1);
-        let projected_bytes = slab.bytes.swap(0, Ordering::Relaxed);
+        assert_eq!(slab.reads(), 1);
+        let projected_bytes = slab.read_bytes();
+        slab.reset_counters();
         assert!(projected_bytes > 8192);
         req.projection_expr = None;
         let mut full = execute_primary_query(&snap, &slab, &req, &engine.prepare_query(&req)?)?;
         let decoded = DECODED.take();
         assert_eq!((decoded.total, decoded.inline), (2, 1));
-        assert_eq!(slab.fetches.load(Ordering::Relaxed), 1);
+        assert_eq!(slab.reads(), 1);
         assert_eq!(decoded, projected);
-        assert_eq!(slab.bytes.load(Ordering::Relaxed), projected_bytes);
+        assert_eq!(slab.read_bytes(), projected_bytes);
         println!(
             "rows={count} snapshot_kv_bytes={kv_bytes} projected={projected:?} projected_slab_bytes={projected_bytes} full={decoded:?} slab_fetches=1 slab_bytes={}",
-            slab.bytes.load(Ordering::Relaxed)
+            slab.read_bytes()
         );
         for item in &mut full.items {
             item.retain(|name, _| name == SORT);
@@ -374,15 +344,14 @@ fn missing_extent_preserves_checked_error() -> Result<()> {
     let snap = store.snapshot()?;
     let raw = snap.get(&row_key()?)?.unwrap();
     assert_eq!(crate::engine::codec::decode_slab_row_ptrs(&raw)?.len(), 1);
-    let slab = Reads {
-        inner: None,
-        fetches: AtomicUsize::new(0),
-        bytes: AtomicUsize::new(0),
-    };
+    let slab = contracts::test_support::HookedSlab::new(Arc::new(
+        contracts::test_support::MemSlab::default(),
+    ))
+    .read_only();
     assert_checked_error(&snap, &engine, &slab, &raw)?;
     // One fetch each for the reference decoder, projected query and full query.
-    assert_eq!(slab.fetches.load(Ordering::Relaxed), 3);
-    assert_eq!(slab.bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(slab.reads(), 3);
+    assert_eq!(slab.read_bytes(), 0);
     Ok(())
 }
 

@@ -11,10 +11,12 @@ pub use rdb::NoopRdbPort;
 mod content_slab;
 mod durability;
 pub mod k4;
+mod mem_catalog;
 pub use content_slab::ContentSlab;
 pub use durability::{Fault, LocalDurability, Spy};
+pub use mem_catalog::MemCatalog;
 mod mem_slab;
-pub use mem_slab::{InlineOnly, MemSlab, ReadSpy};
+pub use mem_slab::{HookedSlab, InlineOnly, MemSlab, ReadSpy};
 #[cfg(feature = "sqs")]
 mod recording_sqs;
 #[cfg(feature = "sqs")]

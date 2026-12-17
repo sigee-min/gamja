@@ -6,22 +6,16 @@ use crate::wire::{
 };
 use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{
-    containers::{Container, Directory, Kind as ContainerKind},
+    containers::{Container, Kind as ContainerKind},
     files::{FilesError, FilesNamespaceWritePort, FilesPort, WriteGroupError},
     test_support::MemFiles,
 };
-use model::DatasetId;
 use parking_lot::Mutex;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
 
-macro_rules! stubs {
-    ($(fn $n:ident($($a:ty),*) -> $r:ty = $e:expr;)*) => {
-        $(fn $n(&self, $(_: $a),*) -> $r { $e })*
-    };
-}
 pub(super) struct RecSlice {
     pub inode: u64,
     pub offset: u64,
@@ -73,18 +67,6 @@ contracts::forward_files! {
     }
 }
 
-pub(super) struct StaticDir(pub Vec<Container>);
-impl Directory for StaticDir {
-    fn containers(&self, k: ContainerKind) -> model::Result<Vec<Container>> {
-        Ok(self.0.iter().filter(|c| c.kind == k).cloned().collect())
-    }
-    stubs! {
-        fn create(contracts::containers::Create) -> model::Result<Container> = Err(model::Error::Unauthorized);
-        fn delete(ContainerKind, &str, u64) -> model::Result<()> = Err(model::Error::Unauthorized);
-        fn enter(DatasetId) -> model::Result<Box<dyn Send + Sync>> = Ok(Box::new(()));
-    }
-}
-
 #[test]
 fn root_listing_exclusion_skips_hidden_pages_and_unavailable_shares() {
     let root = Arc::new(MemFilesPort::new(10, 0xaa));
@@ -94,16 +76,18 @@ fn root_listing_exclusion_skips_hidden_pages_and_unavailable_shares() {
     let visible = root
         .create(EXPORT_ROOT, "visible", FileKind::File, &attrs, None)
         .unwrap();
-    let directory = Arc::new(StaticDir(vec![Container {
-        kind: ContainerKind::Share,
-        name: "reserved".into(),
-        id: "reserved".into(),
-        dataset: 11,
-        revision: 1,
-        slot: 1,
-        read_only: false,
-        creation_token: None,
-    }]));
+    let directory = Arc::new(contracts::test_support::MemCatalog::read_only(vec![
+        Container {
+            kind: ContainerKind::Share,
+            name: "reserved".into(),
+            id: "reserved".into(),
+            dataset: 11,
+            revision: 1,
+            slot: 1,
+            read_only: false,
+            creation_token: None,
+        },
+    ]));
     let routed = RemoteMountRouter::into_routed(
         [0x11; 16],
         directory,
@@ -144,7 +128,7 @@ fn remote_export_and_mount_router_roundtrip_and_zero_copy_slices() {
         read_only,
         creation_token: None,
     };
-    let dir = Arc::new(StaticDir(vec![
+    let dir = Arc::new(contracts::test_support::MemCatalog::read_only(vec![
         mk("data", 10, 1, false),
         mk("readonly", 11, 2, true),
     ]));

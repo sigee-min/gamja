@@ -164,13 +164,13 @@ mod tests {
     use super::super::shares::FilesPortFactory;
     use super::*;
     use contracts::{
-        containers::Create,
         files::{
             DirEntry, DirPage, EntryCondition, FileAttributes, FileSetAttributes, FilesError,
             FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort,
             FilesPropertyPort, FilesReadIoPort, FilesResult, FilesTreePort, FilesWriteIoPort,
             NameDirPage, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
         },
+        test_support::MemCatalog,
     };
     use model::Error;
     use parking_lot::{Condvar, Mutex};
@@ -209,32 +209,6 @@ mod tests {
                     *guard
                 );
             }
-        }
-    }
-
-    struct StubCatalog {
-        shares: Vec<Container>,
-        fail_enter: BTreeSet<u64>,
-    }
-
-    impl ContainerDirectory for StubCatalog {
-        fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
-            Ok(match kind {
-                ContainerKind::Share => self.shares.clone(),
-                ContainerKind::Bucket => Vec::new(),
-            })
-        }
-        fn create(&self, _: Create) -> Result<Container> {
-            Err(Error::Unauthorized)
-        }
-        fn delete(&self, _: ContainerKind, _: &str, _: u64) -> Result<()> {
-            Err(Error::Unauthorized)
-        }
-        fn enter(&self, ds: DatasetId) -> Result<Box<dyn Send + Sync>> {
-            if self.fail_enter.contains(&ds.0) {
-                return Err(Error::ResourceExhausted("offline".into()));
-            }
-            Ok(Box::new(()))
         }
     }
 
@@ -446,10 +420,7 @@ mod tests {
 
     #[test]
     fn collect_usage_parallel_empty_singleton_ordering_and_partial_errors() {
-        let empty_cat = Arc::new(StubCatalog {
-            shares: vec![],
-            fail_enter: BTreeSet::new(),
-        });
+        let empty_cat = Arc::new(MemCatalog::read_only(vec![]));
         let noop_factory: Arc<FilesPortFactory> = Arc::new(|ds| {
             Arc::new(StubFiles {
                 dataset: ds.0,
@@ -476,10 +447,12 @@ mod tests {
             share_ctr("down-export", 12, 2),
             share_ctr("last", 13, 3),
         ];
-        let cat = Arc::new(StubCatalog {
-            shares,
-            fail_enter: BTreeSet::from([11]),
-        });
+        let cat = Arc::new(MemCatalog::read_only(shares).on_enter(|ds| {
+            if ds.0 == 11 {
+                return Err(Error::ResourceExhausted("offline".into()));
+            }
+            Ok(())
+        }));
         let b_clone = Arc::clone(&barrier);
         let c_clone = Arc::clone(&calls);
         let factory: Arc<FilesPortFactory> = Arc::new(move |ds| {

@@ -10,7 +10,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use contracts::{
-    containers::{Container, Create, Directory, Kind as ContainerKind},
+    containers::{Container, Kind as ContainerKind},
     table::PlatformTableClient,
     test_support::{MemFiles, MemTable},
 };
@@ -43,33 +43,8 @@ const DAV_HOST: &str = "dav.gamja.test";
 const ORIGIN: &str = "https://dav.gamja.test";
 const ADMIN_PW: &str = "Webdav-Edge-Pass-1234!";
 
-/// Test-only directory exposing the one pre-existing share exercised through DAV.
-struct DavShareCatalog(Container);
-
-impl Directory for DavShareCatalog {
-    fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
-        Ok(if kind == self.0.kind {
-            vec![self.0.clone()]
-        } else {
-            Vec::new()
-        })
-    }
-
-    fn create(&self, _: Create) -> Result<Container> {
-        Err(Error::Unauthorized)
-    }
-
-    fn delete(&self, _: ContainerKind, _: &str, _: u64) -> Result<()> {
-        Err(Error::Unauthorized)
-    }
-
-    fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        if dataset == DatasetId(self.0.dataset) {
-            Ok(Box::new(()))
-        } else {
-            Err(Error::NotFound)
-        }
-    }
+fn dav_share_catalog(share: Container) -> contracts::test_support::MemCatalog {
+    contracts::test_support::MemCatalog::read_only(vec![share]).with_strict_enter(true)
 }
 
 struct Session {
@@ -335,7 +310,7 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
                 .with_directory(mem_tables.clone())
                 .with_platform_ensure(mem_tables),
         )
-        .with_catalog(CatalogServices::new(Arc::new(DavShareCatalog(share))));
+        .with_catalog(CatalogServices::new(Arc::new(dav_share_catalog(share))));
     let pki = ClusterTestPki::new();
     let dir = tempfile::tempdir().map_err(Error::backend)?;
     let ca = pki.ca_pem().as_bytes();

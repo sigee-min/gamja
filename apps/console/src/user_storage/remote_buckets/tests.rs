@@ -6,84 +6,11 @@
 
 use super::*;
 use contracts::{
-    containers::{Create, Kind as CK},
-    test_support::MemObjects,
+    containers::Kind as CK,
+    test_support::{MemCatalog, MemObjects},
 };
 use parking_lot::RwLock;
-use std::{collections::BTreeSet, sync::atomic::AtomicUsize};
-
-struct StubCatalog {
-    buckets: RwLock<Vec<Container>>,
-    shares: RwLock<Vec<Container>>,
-    fail_enter: RwLock<BTreeSet<u64>>,
-    conflict_enter: RwLock<BTreeSet<u64>>,
-    fail_share_list: AtomicBool,
-    bucket_calls: AtomicUsize,
-    share_calls: AtomicUsize,
-}
-
-impl StubCatalog {
-    fn new(buckets: Vec<Container>, shares: Vec<Container>) -> Self {
-        Self {
-            buckets: RwLock::new(buckets),
-            shares: RwLock::new(shares),
-            fail_enter: Default::default(),
-            conflict_enter: Default::default(),
-            fail_share_list: AtomicBool::new(false),
-            bucket_calls: 0.into(),
-            share_calls: 0.into(),
-        }
-    }
-
-    fn calls(&self) -> (usize, usize) {
-        (
-            self.bucket_calls.load(Ordering::Acquire),
-            self.share_calls.load(Ordering::Acquire),
-        )
-    }
-}
-
-impl ContainerDirectory for StubCatalog {
-    fn containers(&self, kind: CK) -> Result<Vec<Container>> {
-        Ok(match kind {
-            CK::Bucket => {
-                self.bucket_calls.fetch_add(1, Ordering::AcqRel);
-                self.buckets.read().clone()
-            }
-            CK::Share => {
-                self.share_calls.fetch_add(1, Ordering::AcqRel);
-                if self.fail_share_list.load(Ordering::Acquire) {
-                    return Err(Error::ResourceExhausted("share catalog unavailable".into()));
-                }
-                self.shares.read().clone()
-            }
-        })
-    }
-
-    fn create(&self, _: Create) -> Result<Container> {
-        Err(Error::Unauthorized)
-    }
-
-    fn delete(&self, _: CK, _: &str, _: u64) -> Result<()> {
-        Err(Error::Unauthorized)
-    }
-
-    fn enter(&self, ds: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        if self.fail_enter.read().contains(&ds.0) {
-            return Err(Error::ResourceExhausted("busy".into()));
-        }
-        if self.conflict_enter.read().contains(&ds.0) {
-            return Err(Error::Conflict("closing".into()));
-        }
-        self.buckets
-            .read()
-            .iter()
-            .chain(self.shares.read().iter())
-            .any(|c| c.dataset == ds.0)
-            .then(|| Box::new(()) as Box<dyn Send + Sync>)
-            .ok_or(Error::NotFound)
-    }
-}
+use std::collections::BTreeSet;
 
 fn test_objects() -> Arc<MemObjects> {
     Arc::new(MemObjects::new().with_strict_delete(true))
@@ -104,11 +31,21 @@ fn ctr(kind: CK, name: &str, dataset: u64, slot: u32, read_only: bool) -> Contai
 
 #[test]
 fn mkdir_refuses_when_root_share_lookup_fails() {
-    let catalog = Arc::new(StubCatalog::new(
-        vec![ctr(CK::Bucket, "bucket", 1, 0, false)],
-        vec![ctr(CK::Share, "root", 1, 0, false)],
-    ));
-    catalog.fail_share_list.store(true, Ordering::Release);
+    let fail_share_list = Arc::new(AtomicBool::new(true));
+    let fail_hook = Arc::clone(&fail_share_list);
+    let catalog = Arc::new(
+        MemCatalog::read_only(vec![
+            ctr(CK::Bucket, "bucket", 1, 0, false),
+            ctr(CK::Share, "root", 1, 0, false),
+        ])
+        .with_strict_enter(true)
+        .on_containers(move |kind| {
+            if kind == CK::Share && fail_hook.load(Ordering::Acquire) {
+                return Err(Error::ResourceExhausted("share catalog unavailable".into()));
+            }
+            Ok(())
+        }),
+    );
     let objects = test_objects();
     let storage = RemoteBucketStorage::new(Arc::clone(&catalog) as _, Arc::clone(&objects) as _);
 
@@ -119,7 +56,7 @@ fn mkdir_refuses_when_root_share_lookup_fails() {
     ));
     assert!(objects.is_empty());
 
-    catalog.fail_share_list.store(false, Ordering::Release);
+    fail_share_list.store(false, Ordering::Release);
     assert!(!storage.supports_mkdir("bucket"));
     assert!(matches!(
         storage.mkdir("bucket", "folder"),
@@ -131,10 +68,9 @@ fn mkdir_refuses_when_root_share_lookup_fails() {
 #[cfg(feature = "user")]
 #[test]
 fn preview_reads_only_the_first_four_kib() {
-    let cat = Arc::new(StubCatalog::new(
-        vec![ctr(CK::Bucket, "src", 1, 0, false)],
-        vec![],
-    ));
+    let cat = Arc::new(
+        MemCatalog::read_only(vec![ctr(CK::Bucket, "src", 1, 0, false)]).with_strict_enter(true),
+    );
     let objs = test_objects();
     objs.put_bytes_with_mtime(DatasetId(1), "data", [255; 8192], Some(1))
         .unwrap();
@@ -146,13 +82,14 @@ fn preview_reads_only_the_first_four_kib() {
 
 #[test]
 fn upload_replace_copy_move_delete_and_metadata_roundtrip() {
-    let cat = Arc::new(StubCatalog::new(
-        vec![
+    let cat = Arc::new(
+        MemCatalog::read_only(vec![
             ctr(CK::Bucket, "src", 1, 0, false),
             ctr(CK::Bucket, "dst", 2, 1, false),
-        ],
-        vec![ctr(CK::Share, "root", 99, 0, false)],
-    ));
+            ctr(CK::Share, "root", 99, 0, false),
+        ])
+        .with_strict_enter(true),
+    );
     let objs = test_objects();
     let storage = RemoteBucketStorage::new(Arc::clone(&cat) as _, Arc::clone(&objs) as _);
 
@@ -241,15 +178,22 @@ fn upload_replace_copy_move_delete_and_metadata_roundtrip() {
 
 #[test]
 fn cache_invalidation_stale_retry_and_usage_scan_cap() {
-    let cat = Arc::new(StubCatalog::new(
-        vec![
+    let fail_enter = Arc::new(RwLock::new(BTreeSet::from([3])));
+    let fail_hook = Arc::clone(&fail_enter);
+    let cat = Arc::new(
+        MemCatalog::read_only(vec![
             ctr(CK::Bucket, "empty", 1, 0, false),
             ctr(CK::Bucket, "large", 2, 1, false),
             ctr(CK::Bucket, "offline", 3, 2, true),
-        ],
-        vec![],
-    ));
-    cat.fail_enter.write().insert(3);
+        ])
+        .with_strict_enter(true)
+        .on_enter(move |ds| {
+            if fail_hook.read().contains(&ds.0) {
+                return Err(Error::ResourceExhausted("busy".into()));
+            }
+            Ok(())
+        }),
+    );
     let objs = test_objects();
     objs.put_bytes_with_mtime(DatasetId(2), "k1", [0u8; 100], Some(10))
         .unwrap();

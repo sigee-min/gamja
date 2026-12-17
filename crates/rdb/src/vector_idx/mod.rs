@@ -1190,67 +1190,8 @@ mod tests {
 
     #[test]
     fn shared_directory_extents_preserve_independent_pins_across_replacement_drop_and_restart() {
-        use contracts::slab::{CompactReport, ContentId, ExtentPtr};
-        use parking_lot::Mutex;
-
-        #[derive(Default)]
-        struct DedupMemSlab {
-            pins: contracts::test_support::TestPins,
-            inner: MemSlab,
-            by_content: Mutex<BTreeMap<ContentId, ExtentPtr>>,
-        }
-
-        impl SlabPort for DedupMemSlab {
-            contracts::test_slab_acquisitions!();
-            fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-                let cid = ContentId::from_bytes(raw);
-                let mut map = self.by_content.lock();
-                if let Some(&ptr) = map.get(&cid)
-                    && let Ok(pinned) = self.inner.pin(&ptr)
-                {
-                    return Ok(pinned);
-                }
-                let ptr = self.inner.put(raw)?;
-                map.insert(cid, ptr);
-                Ok(ptr)
-            }
-            fn put_batch(&self, chunks: &[(&[u8], model::cdc::Sketch)]) -> Result<Vec<ExtentPtr>> {
-                chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-            }
-            fn put_stream(&self, input: &mut dyn std::io::Read) -> Result<Vec<ExtentPtr>> {
-                self.inner.put_stream(input)
-            }
-            fn put_aligned(&self, raw: &[u8], frame: usize) -> Result<Vec<ExtentPtr>> {
-                self.inner.put_aligned(raw, frame)
-            }
-            fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-                self.inner.pin(ptr)
-            }
-            fn get(&self, ptr: &ExtentPtr) -> Result<bytes::Bytes> {
-                self.inner.get(ptr)
-            }
-            fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
-                self.inner.get_batch(ptrs)
-            }
-            fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-                self.inner.release(ptr)
-            }
-            fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
-                let mut seen = self.pins.released.lock();
-                for &(token, ptr) in items {
-                    if seen.insert(token) {
-                        self.release(&ptr)?;
-                    }
-                }
-                Ok(())
-            }
-            fn compact(&self) -> Result<CompactReport> {
-                self.inner.compact()
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
-        let slab = DedupMemSlab::default();
+        let slab = MemSlab::deduplicating();
         let name = "shared_pins.img";
         let rows = sample_vectors(8);
         let key_a = (1, 301);
@@ -1281,8 +1222,8 @@ mod tests {
             let mb = persist::read_manifest(&store, key_b).unwrap().unwrap();
             assert_eq!(ma.dir_extent_ptr, mb.dir_extent_ptr);
             assert_ne!(ma.acquisition, mb.acquisition);
-            assert_eq!(slab.inner.live_extents(), 1);
-            assert_eq!(slab.inner.live_refcounts(), 2);
+            assert_eq!(slab.live_extents(), 1);
+            assert_eq!(slab.live_refcounts(), 2);
         }
 
         // Restart recovery keeps both independent pins intact.
@@ -1304,13 +1245,13 @@ mod tests {
             let ma = persist::read_manifest(&store, key_a).unwrap().unwrap();
             let mb = persist::read_manifest(&store, key_b).unwrap().unwrap();
             assert_ne!(ma.dir_extent_ptr, mb.dir_extent_ptr);
-            assert_eq!(slab.inner.live_extents(), 2);
-            assert_eq!(slab.inner.live_refcounts(), 2);
+            assert_eq!(slab.live_extents(), 2);
+            assert_eq!(slab.live_refcounts(), 2);
 
             // Dropping A leaves B intact across restart.
             reg.drop_index(key_a, &store, &slab).unwrap();
-            assert_eq!(slab.inner.live_extents(), 1);
-            assert_eq!(slab.inner.live_refcounts(), 1);
+            assert_eq!(slab.live_extents(), 1);
+            assert_eq!(slab.live_refcounts(), 1);
         }
 
         {
@@ -1335,8 +1276,8 @@ mod tests {
 
             reg.drop_index(key_b, &store, &slab).unwrap();
             assert_eq!(rdb_kv_count(&store), 0);
-            assert_eq!(slab.inner.live_extents(), 0);
-            assert_eq!(slab.inner.live_refcounts(), 0);
+            assert_eq!(slab.live_extents(), 0);
+            assert_eq!(slab.live_refcounts(), 0);
         }
     }
 

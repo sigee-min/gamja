@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use contracts::{
-    slab::{ExtentPtr, SlabPort},
+    slab::SlabPort,
     table::{
         AttributeValue, GlobalSecondaryIndex, PlatformService, Projection, QuantizationKind,
         TableKey, TableOwnership, TablePort,
@@ -212,20 +212,6 @@ fn pinned_and_inline_projection_parity_across_restart_and_failover() -> Result<(
     Ok(())
 }
 
-// No placement hint is available to this exporter, so even real slab rows must
-// travel as inline items. The underlying fabric still verifies every read.
-struct LocalReader(Arc<dyn SlabPort>);
-
-impl SlabPort for LocalReader {
-    contracts::reject_slab_writes!();
-    fn get(&self, ptr: &ExtentPtr) -> Result<bytes::Bytes> {
-        self.0.get(ptr)
-    }
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
-        self.0.get_batch(ptrs)
-    }
-}
-
 fn large_item(pk: &str, value: u8) -> contracts::table::Item {
     let mut item = make_item(pk, 1, 42, "tag", "title", None, None);
     item.insert("blob".into(), AttributeValue::B(vec![value; 600 * 1024]));
@@ -268,7 +254,11 @@ fn export_local(cluster: &K4TableCluster, id: TableId) -> Result<Vec<u8>> {
             cluster.primary_stores[0].clone(),
             cluster.follower_stores[0].clone(),
         ),
-        Arc::new(LocalReader(cluster.slab.clone())),
+        Arc::new(
+            contracts::test_support::HookedSlab::new(cluster.slab.clone())
+                .read_only()
+                .without_locate(),
+        ),
     );
     let raw = cluster.primary_stores[0]
         .snapshot()?

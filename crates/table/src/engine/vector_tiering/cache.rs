@@ -231,32 +231,14 @@ mod tests {
     fn cold_posting_cache_and_vector_loader_report_identical_weights() {
         use super::super::{ColdListExtent, ColdVectorManifest};
         use crate::{engine::TableEngine, test_support::temp_store};
-        use bytes::Bytes;
-        use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId, SlabPort};
-        use model::{Error, Result};
+        use contracts::{
+            slab::{ExtentPtr, SlabPort},
+            test_support::ContentSlab,
+        };
         use vector::{
             DistanceMetric, QuantizerKind,
             spfresh::{PostingListAppendScratch, PostingListLoader, SpfreshConfig},
         };
-
-        struct SingleExtentSlab {
-            ptr: ExtentPtr,
-            payload: Bytes,
-        }
-
-        impl SlabPort for SingleExtentSlab {
-            contracts::reject_slab_writes!();
-            fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-                if ptr == &self.ptr {
-                    Ok(self.payload.clone())
-                } else {
-                    Err(Error::NotFound)
-                }
-            }
-            fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-                Err(Error::InvalidArgument("unused".into()))
-            }
-        }
 
         let dim = 256;
         let cfg = SpfreshConfig::new(dim, DistanceMetric::L2, QuantizerKind::RaBitQ4);
@@ -268,18 +250,8 @@ mod tests {
                 .expect("append");
         }
         let encoded = list.encode().expect("encode");
-        let ptr = ExtentPtr {
-            content_id: ContentId::from_bytes(&encoded),
-            slab_id: SlabId(1),
-            raw_len: encoded.len() as u32,
-            stored_len: encoded.len() as u32,
-            codec: Codec::Raw,
-            ..ExtentPtr::ZERO_EXTENT
-        };
-        let slab = Arc::new(SingleExtentSlab {
-            ptr,
-            payload: Bytes::from(encoded),
-        });
+        let slab = Arc::new(ContentSlab::default());
+        let ptr = slab.put(&encoded).expect("put");
         let (_dir, store) = temp_store("cold-cache-weight-parity.img", 16 << 20).expect("store");
         let engine = TableEngine::new(store, slab);
         let manifest = ColdVectorManifest {

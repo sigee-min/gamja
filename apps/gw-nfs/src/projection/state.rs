@@ -593,37 +593,10 @@ pub(crate) mod tests {
         }
     }
 
-    struct EmptyDir;
-    impl contracts::containers::Directory for EmptyDir {
-        fn containers(
-            &self,
-            _kind: contracts::containers::Kind,
-        ) -> model::Result<Vec<contracts::containers::Container>> {
-            Ok(Vec::new())
-        }
-        fn create(
-            &self,
-            _req: contracts::containers::Create,
-        ) -> model::Result<contracts::containers::Container> {
-            Err(model::Error::Unauthorized)
-        }
-        fn delete(
-            &self,
-            _kind: contracts::containers::Kind,
-            _name: &str,
-            _epoch: u64,
-        ) -> model::Result<()> {
-            Err(model::Error::Unauthorized)
-        }
-        fn enter(&self, _dataset: model::DatasetId) -> model::Result<Box<dyn Send + Sync>> {
-            Ok(Box::new(()))
-        }
-    }
-
     fn unified_exports_for(port: Arc<dyn ProjectionPort>) -> super::super::UnifiedExports {
         let base = nfs::remote::RemoteMountRouter::into_routed(
             [7u8; 16],
-            Arc::new(EmptyDir),
+            Arc::new(contracts::test_support::MemCatalog::read_only(Vec::new())),
             None,
             Arc::new(|_| Err(model::Error::NotFound)),
         )

@@ -380,17 +380,10 @@ mod tests {
             AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, CreateAutoRagPolicyReq,
             codec::{encode_chunk_index, encode_dlq_record},
         },
-        slab::{Codec, CompactReport, ExtentPtr},
+        slab::{Codec, ExtentPtr},
     };
-    use model::cdc::Sketch;
     use replication::slab::SlabFabric;
-    use std::{
-        io::Read,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-    };
+    use std::sync::Arc;
     use volume::Store;
 
     fn fixture(
@@ -494,59 +487,18 @@ mod tests {
         }
     }
 
-    struct CountedSlab {
+    fn counted_slab(
         inner: Arc<SlabFabric>,
-        reads: AtomicUsize,
-        bytes: AtomicUsize,
-        failed_read: parking_lot::Mutex<Option<ExtentPtr>>,
-    }
-
-    impl SlabPort for CountedSlab {
-        fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-            self.inner.put(raw)
-        }
-
-        fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-            self.inner.put_batch(chunks)
-        }
-
-        fn put_stream(&self, reader: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-            self.inner.put_stream(reader)
-        }
-
-        fn put_aligned(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-            self.inner.put_aligned(raw, frame_bytes)
-        }
-
-        fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-            self.inner.pin(ptr)
-        }
-
-        fn get(&self, ptr: &ExtentPtr) -> Result<bytes::Bytes> {
-            self.reads.fetch_add(1, Ordering::Relaxed);
-            self.bytes
-                .fetch_add(ptr.raw_len as usize, Ordering::Relaxed);
-            if self.failed_read.lock().as_ref() == Some(ptr) {
-                return Err(Error::corruption("injected replay extent failure"));
-            }
-            self.inner.get(ptr)
-        }
-
-        fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
-            ptrs.iter().map(|ptr| self.get(ptr)).collect()
-        }
-
-        fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-            self.inner.release(ptr)
-        }
-
-        fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
-            self.inner.release_idempotent_batch(items)
-        }
-
-        fn compact(&self) -> Result<CompactReport> {
-            self.inner.compact()
-        }
+        failed_read: Arc<parking_lot::Mutex<Option<ExtentPtr>>>,
+    ) -> Arc<contracts::test_support::HookedSlab> {
+        Arc::new(
+            contracts::test_support::HookedSlab::new(inner).on_get(move |slab, ptr| {
+                if failed_read.lock().as_ref() == Some(ptr) {
+                    return Err(Error::corruption("injected replay extent failure"));
+                }
+                slab.get(ptr)
+            }),
+        )
     }
 
     fn keyless_policy() -> Result<AutoRagPolicy> {
@@ -704,12 +656,8 @@ mod tests {
     #[test]
     fn dlq_status_projects_one_extent_and_replay_reads_only_selected_records() -> Result<()> {
         let (_dir, store, slab, _) = fixture("dlq-projection.img")?;
-        let counted = Arc::new(CountedSlab {
-            inner: slab.clone(),
-            reads: AtomicUsize::new(0),
-            bytes: AtomicUsize::new(0),
-            failed_read: parking_lot::Mutex::new(None),
-        });
+        let failed_read = Arc::new(parking_lot::Mutex::new(None));
+        let counted = counted_slab(slab.clone(), Arc::clone(&failed_read));
         let engine = TableEngine::new(store.clone(), counted.clone());
         let worker = AutoRagWorker::zero_egress(engine.clone());
         install_dlq_policy(&worker)?;
@@ -735,26 +683,24 @@ mod tests {
             // Earlier entries also use multi-extent records. Each costs one bounded read.
             let entries = worker.status("policy")?.dlq_entries;
             assert_eq!(entries, summaries);
-            assert_eq!(counted.reads.swap(0, Ordering::Relaxed), i + 1);
-            assert_eq!(
-                counted.bytes.swap(0, Ordering::Relaxed),
-                (i + 1) * 256 * 1024
-            );
+            assert_eq!(counted.reads(), i + 1);
+            assert_eq!(counted.read_bytes(), (i + 1) * 256 * 1024);
+            counted.reset_counters();
         }
 
         let (blocked_key, blocked_ptrs) = &keys_and_ptrs[0];
         let (healthy_key, healthy_ptrs) = &keys_and_ptrs[1];
-        *counted.failed_read.lock() = Some(blocked_ptrs[1]);
+        *failed_read.lock() = Some(blocked_ptrs[1]);
         assert_eq!(worker.status("policy")?.dlq_entries, summaries);
-        counted.reads.store(0, Ordering::Relaxed);
+        counted.reset_counters();
         assert!(matches!(
             worker.replay_dlq_filtered(Some("policy"), Some("missing"), 1),
             Err(Error::NotFound)
         ));
-        assert_eq!(counted.reads.load(Ordering::Relaxed), 0);
+        assert_eq!(counted.reads(), 0);
         let report = worker.replay_dlq_filtered(Some("policy"), Some("failure-1"), 1)?;
         assert_eq!((report.attempted, report.recovered), (1, 1));
-        assert_eq!(counted.reads.load(Ordering::Relaxed), healthy_ptrs.len());
+        assert_eq!(counted.reads(), healthy_ptrs.len());
         assert!(store.snapshot()?.get(healthy_key)?.is_none());
         assert_released(slab.as_ref(), healthy_ptrs);
 
@@ -780,12 +726,7 @@ mod tests {
     #[test]
     fn dlq_status_and_listing_read_only_the_requested_page() -> Result<()> {
         let (_dir, store, slab, engine) = fixture("dlq-pages.img")?;
-        let counted = Arc::new(CountedSlab {
-            inner: slab,
-            reads: AtomicUsize::new(0),
-            bytes: AtomicUsize::new(0),
-            failed_read: parking_lot::Mutex::new(None),
-        });
+        let counted = counted_slab(slab, Arc::default());
         let worker = AutoRagWorker::zero_egress(TableEngine::new(store.clone(), counted.clone()));
         install_dlq_policy(&worker)?;
         let mut inline = dlq_record_at_size(512, 10)?;
@@ -814,7 +755,8 @@ mod tests {
 
         let status = worker.status("policy")?;
         assert_eq!(status.dlq_entries, expected[1..=DLQ_PAGE_SIZE]);
-        assert_eq!(counted.reads.swap(0, Ordering::Relaxed), 2);
+        assert_eq!(counted.reads(), 2);
+        counted.reset_counters();
         let before_last = status.dlq_entries[DLQ_PAGE_SIZE - 2].cursor();
         let continuation = worker.list_policy_dlq("policy", 1, Some(&before_last))?;
         assert_eq!(continuation.policy, (&status.policy).into());
@@ -823,7 +765,8 @@ mod tests {
             expected[DLQ_PAGE_SIZE..=DLQ_PAGE_SIZE]
         );
         assert_eq!(continuation.page.next_cursor, status.dlq_next_cursor);
-        assert_eq!(counted.reads.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(counted.reads(), 1);
+        counted.reset_counters();
 
         let cursor = status
             .dlq_next_cursor
@@ -835,16 +778,19 @@ mod tests {
             expected[DLQ_PAGE_SIZE + 1..DLQ_PAGE_SIZE + 2]
         );
         assert_eq!(tail.page.next_cursor, None);
-        assert_eq!(counted.reads.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(counted.reads(), 1);
+        counted.reset_counters();
 
         let first = worker.list_dlq(None, DLQ_PAGE_SIZE, None)?;
         assert_eq!(first.entries, expected[..DLQ_PAGE_SIZE]);
-        assert_eq!(counted.reads.swap(0, Ordering::Relaxed), 2);
+        assert_eq!(counted.reads(), 2);
+        counted.reset_counters();
         let cursor = first.next_cursor.as_deref().expect("listing continuation");
         let second = worker.list_dlq(None, DLQ_PAGE_SIZE, Some(cursor))?;
         assert_eq!(second.entries, expected[DLQ_PAGE_SIZE..]);
         assert_eq!(second.next_cursor, None);
-        assert_eq!(counted.reads.swap(0, Ordering::Relaxed), 3);
+        assert_eq!(counted.reads(), 3);
+        counted.reset_counters();
 
         assert!(matches!(
             worker.list_dlq(Some("policy0"), 1, Some(cursor)),
@@ -854,7 +800,7 @@ mod tests {
             worker.list_dlq(None, DLQ_PAGE_SIZE + 1, None),
             Err(Error::InvalidArgument(_))
         ));
-        assert_eq!(counted.reads.load(Ordering::Relaxed), 0);
+        assert_eq!(counted.reads(), 0);
 
         let snap = store.snapshot()?;
         assert_eq!(next_dlq_policy(&snap, None)?.as_deref(), Some("policy-x"));

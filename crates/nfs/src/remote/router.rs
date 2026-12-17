@@ -305,7 +305,7 @@ impl MountRouter for RemoteMountRouter {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{MemFilesPort, StaticDir};
+    use super::super::tests::MemFilesPort;
     use super::*;
     use std::{
         sync::{
@@ -318,7 +318,7 @@ mod tests {
     fn test_router(open_files: Arc<RemoteFilesFactory>) -> RemoteMountRouter {
         RemoteMountRouter {
             export_id: [1; 16],
-            directory: Arc::new(StaticDir(vec![])),
+            directory: Arc::new(contracts::test_support::MemCatalog::read_only(vec![])),
             root_export: None,
             open_files,
             exports: ArcSwap::from_pointee(BTreeMap::new()),
