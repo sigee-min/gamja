@@ -158,7 +158,7 @@ impl TableWriteTx {
 pub(super) fn is_cow_gen_key(key: &[u8]) -> bool {
     key.starts_with(br_keys::HIST)
         || key.starts_with(br_keys::HIST_GEN)
-        || key.starts_with(br_keys::PIN)
+        || key.starts_with(contracts::branch_cow::pins::PREFIX)
         || key == br_keys::MAIN_LAST_GEN
 }
 

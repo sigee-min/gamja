@@ -122,20 +122,8 @@ fn read_branch_overlay_at(
         .transpose()
 }
 
-pub fn read_branch_state_snap(
-    snap: &Snapshot,
-    branch_id: &BranchId,
-    base_generation: u64,
-) -> Result<Option<State>> {
-    if let Some(state) = snap.get_with(&keys::branch_state_key(branch_id), State::decode)? {
-        return Ok(Some(state));
-    }
-    Ok(snap
-        .get_with(
-            &keys::branch_pin_key(base_generation, branch_id),
-            State::decode_pin,
-        )?
-        .flatten())
+pub fn read_branch_state_snap(snap: &Snapshot, branch_id: &BranchId) -> Result<Option<State>> {
+    snap.get_with(&keys::branch_state_key(branch_id), State::decode)
 }
 
 /// Resolved ancestor overlay chain + base generation over an already-captured `volume::Snapshot`.
@@ -187,8 +175,7 @@ impl View {
             }
             let next_cutoff = match meta.parent_branch {
                 Some(ref parent) if !parent.is_main() => {
-                    read_branch_state_snap(snap, &cur, meta.base_generation)?
-                        .map(|s| s.base_target_overlay_gen)
+                    read_branch_state_snap(snap, &cur)?.map(|s| s.base_target_overlay_gen)
                 }
                 _ => None,
             };

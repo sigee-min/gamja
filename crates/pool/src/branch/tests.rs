@@ -593,6 +593,17 @@ fn explicit_history_release_respects_each_pin_across_restart() -> model::Result<
         let dataset = DatasetId(9);
         let branches = BranchStore::new(open_test_store(&image, 64 << 20));
         let base = branches.put_main(b"k", b"before")?;
+        let global_branch = BranchId::parse("global-keep")?;
+        if selected.len() == kinds.len() {
+            // Interleave a global-scoped branch pin at the exact same generation.
+            branches.create_branch(&CreateBranchReq {
+                branch_id: global_branch.clone(),
+                parent_branch: None,
+                scope: BranchScope::Namespace("ns".into()),
+                as_of: Some(AsOfPoint::Generation(base)),
+                owner: None,
+            })?;
+        }
         for &kind in selected {
             branches.pin_history(dataset, base, kind, &id)?;
         }
@@ -602,6 +613,14 @@ fn explicit_history_release_respects_each_pin_across_restart() -> model::Result<
         let store = Arc::new(Store::open(&[image], Limits::default())?);
         let branches = BranchStore::new(Arc::clone(&store));
         let (hist, index) = branch::keys::branch_hist_pair_keys(b"k", latest)?;
+        // An obsolete `\x82branch_pin/` record must fail closed before pruning mutates anything.
+        let obsolete = [b"\x82branch_pin/".as_slice(), &base.to_be_bytes(), b"/old"].concat();
+        store.transaction(|tx| tx.put(&obsolete, &[]))?;
+        assert!(matches!(
+            branches.prune_history_through(None),
+            Err(model::Error::Corruption(_))
+        ));
+        store.transaction(|tx| tx.delete(&obsolete))?;
         for &kind in selected {
             assert_eq!(branches.prune_history_through(None)?, 0);
             let snap = store.snapshot()?;
@@ -609,6 +628,15 @@ fn explicit_history_release_respects_each_pin_across_restart() -> model::Result<
             let view = branches.open_view(&BranchId::main(), Some(AsOfPoint::Generation(base)))?;
             assert_eq!(view.get(b"k")?.as_deref(), Some(b"before".as_slice()));
             branches.unpin_history(dataset, base, kind, &id)?;
+        }
+        if selected.len() == kinds.len() {
+            // Dataset pins are gone, but the global branch still protects as-of reads.
+            assert_eq!(branches.prune_history_through(None)?, 0);
+            let view = branches.open_view(&BranchId::main(), Some(AsOfPoint::Generation(base)))?;
+            assert_eq!(view.get(b"k")?.as_deref(), Some(b"before".as_slice()));
+            branches.delete_branch(&DeleteBranchReq {
+                branch_id: global_branch,
+            })?;
         }
         assert_eq!(branches.prune_history_through(None)?, 1);
         let expired = AsOfPoint::Generation(base);
@@ -1701,135 +1729,6 @@ fn block_cow_snapshot_concurrent_restore_across_shared_store_volumes() -> model:
 }
 
 #[test]
-fn branch_ref_binary_frame_hardcut_rejects_corrupt_bad_magic_and_legacy_json() -> model::Result<()>
-{
-    let dir = tempfile::tempdir()?;
-    let store = open_test_store(&dir.path().join("branch-hardcut.img"), 32 << 20);
-
-    let samples = [
-        contracts::branch::BranchRef {
-            branch_id: BranchId::parse("exp/bin-1")?,
-            parent_branch: Some(BranchId::parse("parent/v1")?),
-            scope: BranchScope::Table("orders".into()),
-            base_generation: 7,
-            base_timestamp_ms: 1_700_000_000_123,
-            created_at_ms: 1_700_000_000_456,
-            overlay_key_count: 19,
-            status: BranchStatus::Active,
-            owner: None,
-        },
-        contracts::branch::BranchRef {
-            branch_id: BranchId::parse("exp/bin-2")?,
-            parent_branch: None,
-            scope: BranchScope::Bucket("analytics".into()),
-            base_generation: 1,
-            base_timestamp_ms: 10,
-            created_at_ms: 20,
-            overlay_key_count: 0,
-            status: BranchStatus::Merged,
-            owner: None,
-        },
-        contracts::branch::BranchRef {
-            branch_id: BranchId::parse("exp/bin-3")?,
-            parent_branch: None,
-            scope: BranchScope::Volume("vol-1".into()),
-            base_generation: 2,
-            base_timestamp_ms: 30,
-            created_at_ms: 40,
-            overlay_key_count: 5,
-            status: BranchStatus::Deleted,
-            owner: None,
-        },
-        contracts::branch::BranchRef {
-            branch_id: BranchId::parse("exp/bin-4")?,
-            parent_branch: None,
-            scope: BranchScope::Namespace("ns-a".into()),
-            base_generation: 3,
-            base_timestamp_ms: 50,
-            created_at_ms: 60,
-            overlay_key_count: 8,
-            status: BranchStatus::Active,
-            owner: None,
-        },
-    ];
-    for meta in &samples {
-        let encoded = branch::codec::encode_branch_ref(meta)?;
-        assert!(encoded.starts_with(b"GJBR02"));
-        assert_eq!(branch::codec::decode_ref(&encoded)?, *meta);
-    }
-
-    let branches = BranchStore::new(Arc::clone(&store));
-    let bid = BranchId::parse("exp/stored")?;
-    let created = branches.create_branch(&CreateBranchReq {
-        branch_id: bid.clone(),
-        parent_branch: None,
-        scope: BranchScope::Table("t1".into()),
-        as_of: None,
-        owner: None,
-    })?;
-    let meta_key = branch::keys::branch_meta_key(&bid);
-    let stored = store.get(&meta_key)?.expect("stored branch meta");
-    assert!(stored.starts_with(b"GJBR02"));
-
-    let body = model::binary::verify_blake3_frame(&stored, branch::codec::REF_MAGIC, 3)?;
-    for (magic, version, suffix) in [
-        (b"GJBR01", 1u16, &[][..]),
-        (b"GJBR02", 2, &b"\x01\x00\x05alice"[..]),
-        (b"GJBR02", 2, &b"\x02\x00\x05alice"[..]),
-    ] {
-        let incompatible = model::binary::seal_blake3_frame_with(magic, 128, |out| {
-            out.extend_from_slice(&version.to_be_bytes());
-            out.extend_from_slice(&body[2..body.len() - 1]);
-            out.extend_from_slice(suffix);
-            Ok::<(), model::Error>(())
-        })?;
-        store.transaction(|tx| tx.put(&meta_key, &incompatible))?;
-        assert!(matches!(
-            branches.get_branch(&bid),
-            Err(model::Error::Corruption(_))
-        ));
-        assert!(matches!(
-            branches.delete_branch(&DeleteBranchReq {
-                branch_id: bid.clone()
-            }),
-            Err(model::Error::Corruption(_))
-        ));
-        assert_eq!(
-            store.get(&meta_key)?.as_deref(),
-            Some(incompatible.as_slice())
-        );
-    }
-
-    // Corrupt a byte inside the stored frame -> Error::Corruption.
-    let mut corrupted = stored.to_vec();
-    let mid = corrupted.len() / 2;
-    corrupted[mid] ^= 0x55;
-    store.transaction(|tx| tx.put(&meta_key, &corrupted))?;
-    assert!(matches!(
-        branches.get_branch(&bid),
-        Err(model::Error::Corruption(_))
-    ));
-
-    // Bad magic -> Error::Corruption.
-    let mut bad_magic = stored.to_vec();
-    bad_magic[..6].copy_from_slice(b"NOPE01");
-    store.transaction(|tx| tx.put(&meta_key, &bad_magic))?;
-    assert!(matches!(
-        branches.get_branch(&bid),
-        Err(model::Error::Corruption(_))
-    ));
-
-    // Legacy JSON stored directly at \x82branch/<id> -> Error::Corruption (no fallback).
-    let legacy_json = serde_json::to_vec(&created).unwrap();
-    store.transaction(|tx| tx.put(&meta_key, &legacy_json))?;
-    assert!(matches!(
-        branches.get_branch(&bid),
-        Err(model::Error::Corruption(_))
-    ));
-    Ok(())
-}
-
-#[test]
 fn block_writes_hit_absent_fast_path_and_track_branch_pin_lifecycle() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("block-pin-cache.img");
@@ -2611,7 +2510,7 @@ fn interrupted_branch_delete_fences_before_overlay_cleanup_and_resumes_cleanly()
     assert!(snap2.get(&branch::keys::branch_state_key(&b1))?.is_none());
     assert!(
         snap2
-            .scan_prefix(branch::keys::PIN, None, 16)?
+            .scan_prefix(contracts::branch_cow::pins::PREFIX, None, 16)?
             .entries
             .is_empty()
     );
@@ -2964,7 +2863,11 @@ fn anchor_snapshot_cut_retains_gc_roots_before_member_creation_and_releases_clea
         branches.anchor_snapshot_cut(stack_id, AsOfPoint::Latest, Some(1_700_000_000_000), 1)?;
     assert_eq!(anchor.lease_epoch, 1);
     assert_eq!(anchor.phase, AnchorPhase::Active);
-    assert_eq!(active_pin_count(&pool.raw_store().snapshot()?)?, 1);
+    assert_eq!(active_pin_count(&pool.raw_store().snapshot()?)?, 0);
+    assert_eq!(
+        max_active_pin_generation(&pool.raw_store().snapshot()?)?,
+        Some(anchor.base_generation)
+    );
 
     // Overwrite and delete on `main` while ONLY the anchor pin exists (0 member branches).
     let _ = objects.put_object(

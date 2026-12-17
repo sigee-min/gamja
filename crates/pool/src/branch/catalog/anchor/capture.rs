@@ -7,7 +7,7 @@ use crate::branch::{
     catalog::history_pins::{release_pins, stage_pins},
     commit::{OwnedKvOp, commit_branch_ops, lock_catalog},
 };
-use branch::{codec::State, keys, view::resolve_as_of_snapshot};
+use branch::{keys, view::resolve_as_of_snapshot};
 use contracts::{branch::AsOfPoint, branch_cow::pins::HistoryPinKind};
 use model::{DatasetId, Error, Result};
 
@@ -223,7 +223,6 @@ impl BranchStore {
         if published.is_some_and(|cut| cut.base_generation != base_generation) {
             return Err(Error::NotFound);
         }
-        let base_main_write_gen = read_main_last_write_gen_snap(&snap)?.min(base_generation);
         let stamp_marker = branch::should_stamp_ready_marker(&snap)?;
 
         let anchor = ShardSnapshotAnchor {
@@ -231,11 +230,6 @@ impl BranchStore {
             base_timestamp_ms,
             lease_epoch,
             phase,
-        };
-        let pin_state = State {
-            base_main_write_gen,
-            base_target_overlay_gen: 0,
-            last_overlay_gen: 0,
         };
         let mut ops = vec![OwnedKvOp::Put(anchor_key, anchor.encode().to_vec())];
         if phase == AnchorPhase::Sampling && existing.is_some() {
@@ -258,7 +252,7 @@ impl BranchStore {
             &anchor_branch_id,
             HistoryPinKind::PitSaga,
             datasets,
-            pin_non_dataset_members.then(|| pin_state.encode().to_vec()),
+            pin_non_dataset_members,
             None,
         )?;
         drop(snap);

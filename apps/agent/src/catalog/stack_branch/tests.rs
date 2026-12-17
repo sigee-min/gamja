@@ -13,7 +13,7 @@ use contracts::{
     branch::{AsOfPoint, BranchSelector},
     branch_cow::{
         BRANCH_ANCHOR_PREFIX, BRANCH_HIST_PREFIX, BRANCH_META_PREFIX, BRANCH_OBJ_PREFIX,
-        BRANCH_OVERLAY_PREFIX, BRANCH_PIN_PREFIX, BRANCH_STATE_PREFIX, BRANCH_TS_PREFIX,
+        BRANCH_OVERLAY_PREFIX, BRANCH_STATE_PREFIX, BRANCH_TS_PREFIX,
     },
     branch_rpc::{StackBranchRpcReq, StackBranchRpcResp},
     branch_stack::{
@@ -1235,7 +1235,7 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
             assert!(!k.starts_with(&p_decisions));
             assert!(!k.starts_with(&[BRANCH_STATE_PREFIX, b"\0reservation/"].concat()));
             if k.starts_with(BRANCH_META_PREFIX)
-                || k.starts_with(BRANCH_PIN_PREFIX)
+                || k.starts_with(contracts::branch_cow::pins::PREFIX)
                 || k.starts_with(BRANCH_STATE_PREFIX)
                 || k.starts_with(BRANCH_TS_PREFIX)
                 || k.starts_with(BRANCH_ANCHOR_PREFIX)
@@ -1590,11 +1590,7 @@ fn timestamp_recovery_rechecks_only_unpinned_shards() -> Result<()> {
                     .get_snapshot_anchor(&row.stack.stack_id)?
                     .is_none()
             );
-            for prefix in [
-                BRANCH_PIN_PREFIX,
-                contracts::branch_cow::pins::PREFIX,
-                BRANCH_META_PREFIX,
-            ] {
+            for prefix in [contracts::branch_cow::pins::PREFIX, BRANCH_META_PREFIX] {
                 assert!(
                     shard
                         .raw_store()
@@ -1690,7 +1686,8 @@ fn finding3_partial_anchor_crash_and_concurrent_main_writes_preserve_immutable_c
     assert!(
         rows.entries.iter().any(|(key, value)| {
             let pin = contracts::branch_cow::pins::decode(key, value).unwrap();
-            pin.dataset == b_ds && pin.kind == contracts::branch_cow::pins::HistoryPinKind::PitSaga
+            pin.scope == contracts::branch_cow::pins::HistoryPinScope::Dataset(b_ds)
+                && pin.kind == contracts::branch_cow::pins::HistoryPinKind::PitSaga
         }),
         "the S3 dataset must have a durable pin before resume"
     );

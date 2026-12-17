@@ -18,7 +18,7 @@ use crate::{
 use branch::{
     ChangePage, ChangeScanStats, DEFAULT_PRUNE_BATCH, PruneOwner, View, is_main_latest_selector,
     keys::{
-        HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, HistoryChangeKind, OVERLAY_TOMBSTONE, PIN, TS,
+        HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, HistoryChangeKind, OVERLAY_TOMBSTONE, TS,
         branch_hist_pair_keys, branch_ts_key, encode_live_value, lock_overlay,
     },
 };
@@ -62,13 +62,10 @@ fn history_sizes(key: &[u8], length: Option<usize>, put: bool) -> Result<[(usize
 fn main_history_active(snap: &Snapshot) -> Result<bool> {
     // A Bloom false positive would emit a timestamp and keep history active
     // on subsequent writes. Confirm a live key in the same snapshot first.
-    for prefix in [PIN, TS] {
-        if snap.may_contain_prefix(prefix) && !snap.scan_prefix(prefix, None, 1)?.entries.is_empty()
-        {
-            return Ok(true);
-        }
+    if snap.may_contain_prefix(TS) && !snap.scan_prefix(TS, None, 1)?.entries.is_empty() {
+        return Ok(true);
     }
-    Ok(false)
+    branch::history_pins::has_active_global_pin(snap, model::time::now_ms())
 }
 
 /// Global `TableId(0)` metadata suffixes that represent ephemeral transaction

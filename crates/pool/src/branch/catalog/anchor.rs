@@ -13,7 +13,7 @@ use super::{
 };
 use crate::branch::commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay};
 use branch::{
-    codec::{State, decode_ref, encode_branch_ref},
+    codec::{State, decode_ref},
     keys,
 };
 use contracts::{
@@ -149,7 +149,7 @@ impl BranchStore {
                 &anchor_id,
                 HistoryPinKind::PitSaga,
                 &[],
-                None,
+                false,
                 None,
             )?;
         }
@@ -290,49 +290,34 @@ impl BranchStore {
             status: BranchStatus::Active,
             owner: req.owner.clone(),
         };
-        let encoded_ref = encode_branch_ref(&branch_ref)?;
         let state = State {
             base_main_write_gen,
             base_target_overlay_gen: 0,
             last_overlay_gen: 0,
         };
-        let encoded_state = state.encode().to_vec();
-        let mut ops = vec![OwnedKvOp::Put(meta_key, encoded_ref)];
+        let mut ops = Vec::with_capacity(6);
         if latest {
             ops.push(fork_timestamp_op(&branch_ref));
         }
+        self.stage_branch_frame(
+            &mut ops,
+            &branch_ref,
+            state,
+            dataset,
+            Some(stack_id),
+            initialize_children,
+            hold,
+        )?;
         let prior = previous
             .as_ref()
             .map(BranchReservation::encode)
             .transpose()?;
-        if let Some(row) = hold {
-            ops.push(OwnedKvOp::Put(stamp_key.clone(), row.encode()?));
-        }
-        stage_pins(
-            &mut ops,
-            base_generation,
-            &req.branch_id,
-            HistoryPinKind::Branch,
-            dataset.as_slice(),
-            dataset.is_none().then(|| encoded_state.clone()),
-            Some((stack_id, &branch_ref)),
-        )?;
-        ops.push(OwnedKvOp::Put(
-            keys::branch_state_key(&req.branch_id),
-            encoded_state,
-        ));
-        if initialize_children {
-            ops.push(OwnedKvOp::Put(
-                branch::view::CHILD_READY.to_vec(),
-                Vec::new(),
-            ));
-        }
         self.pin_cache.note_pin_created();
         if let Err(err) = self.commit_catalog_changes(
             dataset.as_slice(),
             &[
                 KvGuard::Equal(&anchor_key, &anchor.encode()),
-                KvGuard::Absent(&keys::branch_meta_key(&req.branch_id)),
+                KvGuard::Absent(&meta_key),
                 prior.as_deref().map_or(KvGuard::Absent(&stamp_key), |v| {
                     KvGuard::Equal(&stamp_key, v)
                 }),

@@ -335,7 +335,7 @@ async fn wave17_1_multishard_begin_commit_cow_branch_and_restart_survival() {
         .await
         .unwrap();
     assert_eq!(
-        FourShardFixture::count_keys_with_prefix(&f.stores, bkeys::PIN),
+        FourShardFixture::count_keys_with_prefix(&f.stores, contracts::branch_cow::pins::PREFIX),
         0
     );
     assert_eq!(

@@ -518,17 +518,14 @@ fn ac4_gc_prunes_hist_and_hist_gen_together_zero_residual() {
 
     // Pin branch at generation 12: unpinned GC must prune generations 1..=12 only.
     let bid = BranchId::parse("pin-12").unwrap();
-    let pin_key = keys::branch_pin_key(12, &bid);
-    let state = codec::State {
-        base_main_write_gen: 12,
-        base_target_overlay_gen: 0,
-        last_overlay_gen: 0,
-    };
+    let pin_key = contracts::branch_cow::pins::key(
+        12,
+        contracts::branch_cow::pins::HistoryPinScope::Global,
+        contracts::branch_cow::pins::HistoryPinKind::Branch,
+        &bid,
+    );
     store
-        .commit_kv_ops(
-            &[KvOp::Put(&pin_key, &state.encode())],
-            DEFAULT_KV_COMMIT_TIMEOUT,
-        )
+        .commit_kv_ops(&[KvOp::Put(&pin_key, &[])], DEFAULT_KV_COMMIT_TIMEOUT)
         .unwrap();
 
     // Inject a commit failure on the 2nd GC batch to prove partial GC keeps exact 1:1 parity.
@@ -866,17 +863,14 @@ fn min_active_pin_generation_requires_live_pins() {
 
     // Adding a lower active pin tightens the retention watermark further to gen 3.
     let bid = BranchId::parse("pin-3").unwrap();
-    let pin_key = keys::branch_pin_key(3, &bid);
-    let state = codec::State {
-        base_main_write_gen: 3,
-        base_target_overlay_gen: 0,
-        last_overlay_gen: 0,
-    };
+    let pin_key = contracts::branch_cow::pins::key(
+        3,
+        contracts::branch_cow::pins::HistoryPinScope::Global,
+        contracts::branch_cow::pins::HistoryPinKind::Branch,
+        &bid,
+    );
     store
-        .commit_kv_ops(
-            &[KvOp::Put(&pin_key, &state.encode())],
-            DEFAULT_KV_COMMIT_TIMEOUT,
-        )
+        .commit_kv_ops(&[KvOp::Put(&pin_key, &[])], DEFAULT_KV_COMMIT_TIMEOUT)
         .unwrap();
     let snap = store.snapshot().unwrap();
     assert_eq!(min_active_pin_generation(&snap).unwrap(), Some(3));

@@ -5,7 +5,7 @@ use super::data::{
 use crate::{Result, metrics::Series, suite::build_kv_schema};
 use branch::{
     codec::encode_branch_ref,
-    keys::{HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, branch_meta_key, branch_pin_key},
+    keys::{HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, branch_meta_key},
     should_stamp_ready_marker,
 };
 use contracts::{
@@ -73,8 +73,13 @@ fn create_bench_branch(store: &Store, name: &str, table_name: &str) -> Result<Br
         };
         tx.put(&branch_meta_key(&bid), &encode_branch_ref(&meta)?)?;
         tx.put(
-            &branch_pin_key(base_generation, &bid),
-            &base_generation.to_be_bytes(),
+            &contracts::branch_cow::pins::key(
+                base_generation,
+                contracts::branch_cow::pins::HistoryPinScope::Global,
+                contracts::branch_cow::pins::HistoryPinKind::Branch,
+                &bid,
+            ),
+            &[],
         )?;
         if stamp_marker {
             tx.put(HIST_GEN_MARKER, &HIST_GEN_MARKER_VALUE)?;

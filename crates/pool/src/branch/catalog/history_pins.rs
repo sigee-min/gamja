@@ -6,10 +6,10 @@ use crate::branch::commit::{
 };
 use branch::{DEFAULT_PRUNE_BATCH, PruneOwner, codec::decode_ref, keys};
 use contracts::{
-    branch::{BranchId, BranchRef, BranchScope},
+    branch::{BranchId, BranchRef},
     branch_cow::{
         branch_hist_pair_keys, branch_obj_prefix,
-        pins::{self, HistoryPinKind},
+        pins::{self, HistoryPinKind, HistoryPinScope},
     },
     containers::RetireKind,
 };
@@ -48,7 +48,7 @@ impl BranchStore {
         id: &BranchId,
     ) -> Result<()> {
         let _catalog = lock_catalog();
-        let key = pins::key(generation, dataset, kind, id);
+        let key = pins::key(generation, HistoryPinScope::Dataset(dataset), kind, id);
         let value = kind.value();
         let mut ops = vec![KvOp::Put(&key, &value)];
         if branch::should_stamp_ready_marker(&self.store.snapshot()?)? {
@@ -57,7 +57,12 @@ impl BranchStore {
                 &keys::HIST_GEN_MARKER_VALUE,
             ));
         }
-        self.commit_catalog_changes(&[dataset], &[], &ops)
+        self.pin_cache.note_pin_created();
+        let res = self.commit_catalog_changes(&[dataset], &[], &ops);
+        if res.is_err() {
+            self.pin_cache.note_pin_deleted();
+        }
+        res
     }
 
     pub fn unpin_history(
@@ -68,7 +73,7 @@ impl BranchStore {
         id: &BranchId,
     ) -> Result<()> {
         let _catalog = lock_catalog();
-        let key = pins::key(generation, dataset, kind, id);
+        let key = pins::key(generation, HistoryPinScope::Dataset(dataset), kind, id);
         let snap = self.store.snapshot()?;
         branch::change_index::require_history_index(&snap)?;
         let mut ops = Vec::new();
@@ -80,6 +85,7 @@ impl BranchStore {
         }
         ops.push(OwnedKvOp::Delete(key));
         commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
+        self.pin_cache.note_pin_deleted();
         if kind == HistoryPinKind::Branch {
             self.cleanup_fork_writes()?;
         }
@@ -144,12 +150,7 @@ impl BranchStore {
 
     /// Atomically remove only this dataset's pins.
     /// Shared timestamp rows remain eligible for ordinary history pruning.
-    pub fn drop_dataset_history(
-        &self,
-        dataset: DatasetId,
-        kind: RetireKind,
-        legacy_scope: Option<&BranchScope>,
-    ) -> Result<()> {
+    pub fn drop_dataset_history(&self, dataset: DatasetId, kind: RetireKind) -> Result<()> {
         let _catalog = lock_catalog();
         let snap = self.store.snapshot()?;
         branch::should_stamp_ready_marker(&snap)?;
@@ -157,25 +158,12 @@ impl BranchStore {
         let mut deletes = Vec::new();
         crate::scan_prefix_paged(&snap, pins::PREFIX).visit(|key, value| {
             let pin = pins::decode(key, value)?;
-            if pin.dataset == dataset {
+            if pin.scope == HistoryPinScope::Dataset(dataset) {
                 deletes.extend(fork_key_for_pin(&snap, pin)?);
                 deletes.push(key.to_vec());
             }
             Ok(())
         })?;
-        if let Some(scope) = legacy_scope {
-            crate::scan_prefix_paged(&snap, keys::META).visit(|_, value| {
-                let branch = decode_ref(value)?;
-                if &branch.scope == scope {
-                    let pin = keys::branch_pin_key(branch.base_generation, &branch.branch_id);
-                    if snap.get(&pin)?.is_some() {
-                        deletes.push(keys::fork_timestamp_key(&branch));
-                        deletes.push(pin);
-                    }
-                }
-                Ok(())
-            })?;
-        }
         drop(snap);
         self.delete_fenced_keys(&key, &deletes)?;
         self.pin_cache.note_pin_deleted();
@@ -325,7 +313,9 @@ impl BranchStore {
 
     fn expire_history_pins(&self, snap: &Snapshot) -> Result<Option<u64>> {
         let mut ops = Vec::new();
+        let mut deleted = false;
         let floor = branch::change_index::retained_history_floor(snap, self.now_ms(), |key| {
+            deleted = true;
             ops.push(OwnedKvOp::Delete(key.to_vec()));
             if ops.len() == RETIRE_HISTORY_BATCH {
                 commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
@@ -335,6 +325,9 @@ impl BranchStore {
         })?;
         if !ops.is_empty() {
             commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
+        }
+        if deleted {
+            self.pin_cache.note_pin_deleted();
         }
         Ok(floor)
     }
@@ -376,28 +369,26 @@ impl BranchStore {
     }
 }
 
-/// Publish the owner and its exact dataset identities in the pin batch.
-/// An empty anchor list distinguishes a non-dataset cut from an older cut.
+/// Publish the owner and its exact pin scopes in the same batch.
 pub(super) fn stage_pins(
     ops: &mut Vec<OwnedKvOp>,
     generation: u64,
     id: &BranchId,
     kind: HistoryPinKind,
     datasets: &[DatasetId],
-    legacy: Option<Vec<u8>>,
+    include_global: bool,
     member: Option<(&str, &BranchRef)>,
 ) -> Result<()> {
-    if let Some(state) = legacy {
-        ops.push(OwnedKvOp::Put(keys::branch_pin_key(generation, id), state));
-    }
-    if datasets.is_empty() && kind == HistoryPinKind::Branch && member.is_none() {
-        return Ok(());
-    }
-    let mut owned = Vec::with_capacity(datasets.len() * 8);
-    for &dataset in datasets {
-        owned.extend_from_slice(&dataset.0.to_be_bytes());
+    let mut owned = pins::encode_scopes(include_global, datasets);
+    if include_global {
         ops.push(OwnedKvOp::Put(
-            pins::key(generation, dataset, kind, id),
+            pins::key(generation, HistoryPinScope::Global, kind, id),
+            kind.value(),
+        ));
+    }
+    for &dataset in datasets {
+        ops.push(OwnedKvOp::Put(
+            pins::key(generation, HistoryPinScope::Dataset(dataset), kind, id),
             kind.value(),
         ));
     }
@@ -415,16 +406,11 @@ pub(super) fn release_pins(
     id: &BranchId,
     kind: HistoryPinKind,
 ) -> Result<()> {
-    let legacy = keys::branch_pin_key(generation, id);
-    let legacy_only = kind == HistoryPinKind::Branch && snap.get(&legacy)?.is_some();
-    ops.push(OwnedKvOp::Delete(legacy));
-    if !legacy_only {
-        ops.extend(
-            matching_history_pin_keys(snap, generation, id, kind)?
-                .into_iter()
-                .map(OwnedKvOp::Delete),
-        );
-    }
+    ops.extend(
+        matching_history_pin_keys(snap, generation, id, kind)?
+            .into_iter()
+            .map(OwnedKvOp::Delete),
+    );
     ops.push(OwnedKvOp::Delete(pins::owner_key(generation, kind, id)));
     Ok(())
 }
@@ -435,36 +421,22 @@ pub(in crate::branch) fn matching_history_pin_keys(
     branch: &BranchId,
     kind: HistoryPinKind,
 ) -> Result<Vec<Vec<u8>>> {
+    let owned = snap
+        .get(&pins::owner_key(generation, kind, branch))?
+        .ok_or_else(|| Error::corruption("missing history pin ownership"))?;
+    let raw = if kind == HistoryPinKind::Branch {
+        keys::branch_pin_scopes(&owned)?
+    } else {
+        &owned
+    };
     let mut matches = Vec::new();
-    if let Some(owned) = snap.get(&pins::owner_key(generation, kind, branch))? {
-        let raw = if kind == HistoryPinKind::Branch {
-            keys::branch_pin_datasets(&owned)?
-        } else {
-            &owned
-        };
-        let (datasets, rest) = raw.as_chunks::<8>();
-        if !rest.is_empty() {
-            return Err(Error::corruption("invalid dataset pin ownership"));
+    for scope in pins::decode_scopes(raw)? {
+        let key = pins::key(generation, scope, kind, branch);
+        // Retirement may already have removed a dataset-scoped pin.
+        if let Some(value) = snap.get(&key)? {
+            pins::decode(&key, &value)?;
+            matches.push(key);
         }
-        for raw in datasets {
-            let dataset = DatasetId(u64::from_be_bytes(*raw));
-            let key = pins::key(generation, dataset, kind, branch);
-            // Retirement may already have removed this exact pin.
-            if let Some(value) = snap.get(&key)? {
-                pins::decode(&key, &value)?;
-                matches.push(key);
-            }
-        }
-        return Ok(matches);
     }
-    // Pre-index owners did not persist dataset IDs. Only these records
-    // require discovery by generation, until they shift or are released.
-    crate::scan_prefix_paged(snap, &pins::generation_prefix(generation)).visit(|key, value| {
-        let pin = pins::decode(key, value)?;
-        if pin.kind == kind && pin.id == branch.as_str() {
-            matches.push(key.to_vec());
-        }
-        Ok(())
-    })?;
     Ok(matches)
 }

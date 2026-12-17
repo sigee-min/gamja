@@ -174,8 +174,8 @@ fn gjbr02_writes_v2_frames_and_preserves_qualified_owner_across_all_paths() -> R
     let owner = branch::keys::member_key(&stk_created);
     let binding = store.get(&owner)?.unwrap();
     assert_eq!(
-        branch::keys::branch_pin_datasets(&binding)?,
-        ds.0.to_be_bytes()
+        branch::keys::branch_pin_scopes(&binding)?,
+        contracts::branch_cow::pins::encode_scopes(false, &[ds])
     );
     let mut swapped = binding.to_vec();
     *swapped.last_mut().unwrap() ^= 1;
@@ -251,5 +251,21 @@ fn gjbr02_writes_v2_frames_and_preserves_qualified_owner_across_all_paths() -> R
         ProjectionActor::new("alice", &[]),
     )?;
     assert_gjbr02_frame(&raw_ref_bytes(&store, &b_proj)?, &b_proj, None);
+    let corrupt_key = branch::keys::branch_meta_key(&b_proj);
+    store.transaction(|tx| tx.put(&corrupt_key, b"NOPE01"))?;
+    assert!(matches!(
+        branches.get_branch(&b_proj),
+        Err(Error::Corruption(_))
+    ));
+    assert!(matches!(
+        branches.delete_branch(&DeleteBranchReq {
+            branch_id: b_proj.clone()
+        }),
+        Err(Error::Corruption(_))
+    ));
+    assert_eq!(
+        store.get(&corrupt_key)?.as_deref(),
+        Some(b"NOPE01".as_slice())
+    );
     Ok(())
 }

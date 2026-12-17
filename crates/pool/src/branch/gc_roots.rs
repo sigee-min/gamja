@@ -24,14 +24,9 @@ pub fn max_active_pin_generation(source: &Snapshot) -> Result<Option<u64>> {
     Ok(max_gen)
 }
 
-/// Count active branch pin entries (`\x82branch_pin/`), `O(1)` when no branches exist.
+/// Count active branch pin entries, `O(1)` when no branches exist.
 pub fn active_pin_count(source: &Snapshot) -> Result<u64> {
     let mut count = 0u64;
-    scan_prefix_paged(source, keys::PIN).visit(|key, _| {
-        keys::decode_branch_pin_key(key)?;
-        count = count.saturating_add(1);
-        Ok(())
-    })?;
     scan_prefix_paged(source, pins::PREFIX).visit(|key, value| {
         if pins::decode(key, value)?.kind == HistoryPinKind::Branch {
             count = count.saturating_add(1);
