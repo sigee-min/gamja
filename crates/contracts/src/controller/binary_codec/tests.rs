@@ -721,7 +721,7 @@ fn wrong_magic_and_oversized_counts_fail_closed() {
     // Forge a valid BLAKE3-sealed frame claiming MAX_HEARTBEAT_BATCH + 1 entries.
     let oversized_hb = seal_versioned_frame(
         Magic::CtrlHeartbeatBatchReq.as_bytes(),
-        super::heartbeat::HEARTBEAT_REQUEST_VERSION,
+        super::HEARTBEAT_REQUEST_VERSION,
         WIRE_ENDIAN,
         16,
         |w: &mut BinaryWriter| {
@@ -738,7 +738,7 @@ fn wrong_magic_and_oversized_counts_fail_closed() {
     // Forge a valid BLAKE3-sealed frame claiming 0 heartbeat entries.
     let empty_hb = seal_versioned_frame(
         Magic::CtrlHeartbeatBatchReq.as_bytes(),
-        super::heartbeat::HEARTBEAT_REQUEST_VERSION,
+        super::HEARTBEAT_REQUEST_VERSION,
         WIRE_ENDIAN,
         16,
         |w: &mut BinaryWriter| {
@@ -798,6 +798,38 @@ fn descriptor_hash_mismatch_rejected() {
     assert!(matches!(item.validate(), Err(Error::InvalidArgument(_))));
 }
 
+fn minimal_agent_record(rid: ReplicaId, node_id: String, rpc_addr: String) -> AgentRecord {
+    AgentRecord {
+        replica_id: rid,
+        pool_id: "p1".into(),
+        node_id,
+        rack: "r1".into(),
+        rpc_addr,
+        metrics_addr: None,
+        role: ReplicaRole::Follower,
+        node_state: NodeState::Active,
+        last_heartbeat_ms: 1_700_000_000_000,
+        last_status: None,
+        zone: None,
+        media_class: None,
+        tier_role: None,
+        labels: BTreeMap::new(),
+        primary_affinity: None,
+    }
+}
+
+fn minimal_group_record(group_id: ReplicaGroupId, leader: ReplicaId) -> ReplicaGroupRecord {
+    ReplicaGroupRecord {
+        group_id,
+        leader_replica: leader,
+        term: AuthorityTerm(2),
+        members: vec![leader],
+        erasure: None,
+        last_promotion_ms: 1_700_000_000_000,
+        sub_quorum_fail_closed: false,
+    }
+}
+
 #[test]
 fn paginated_full_resync_100k_agents_and_groups_within_frame_bound() {
     const SCALE_NODES: usize = 100_000;
@@ -808,38 +840,17 @@ fn paginated_full_resync_100k_agents_and_groups_within_frame_bound() {
     for i in 0..SCALE_NODES {
         let mut rid = [0u8; 16];
         rid[12..16].copy_from_slice(&((i as u32) + 1).to_be_bytes());
-        agents.push(AgentRecord {
-            replica_id: ReplicaId(rid),
-            pool_id: "p1".into(),
-            node_id: format!("n-{i}"),
-            rack: "r1".into(),
-            rpc_addr: "10.0.0.1:8080".into(),
-            metrics_addr: None,
-            role: ReplicaRole::Follower,
-            node_state: NodeState::Active,
-            last_heartbeat_ms: 1_700_000_000_000,
-            last_status: None,
-            zone: None,
-            media_class: None,
-            tier_role: None,
-            labels: BTreeMap::new(),
-            primary_affinity: None,
-        });
+        agents.push(minimal_agent_record(
+            ReplicaId(rid),
+            format!("n-{i}"),
+            "10.0.0.1:8080".into(),
+        ));
     }
     let mut replica_groups = Vec::with_capacity(SCALE_GROUPS);
     for (i, agent) in agents.iter().enumerate().take(SCALE_GROUPS) {
         let mut gid = [0u8; 16];
         gid[12..16].copy_from_slice(&((i as u32) + 1).to_be_bytes());
-        let leader = agent.replica_id;
-        replica_groups.push(ReplicaGroupRecord {
-            group_id: ReplicaGroupId(gid),
-            leader_replica: leader,
-            term: AuthorityTerm(2),
-            members: vec![leader],
-            erasure: None,
-            last_promotion_ms: 1_700_000_000_000,
-            sub_quorum_fail_closed: false,
-        });
+        replica_groups.push(minimal_group_record(ReplicaGroupId(gid), agent.replica_id));
     }
     let unavailable_replicas: Vec<ReplicaId> = agents
         .iter()
@@ -918,32 +929,15 @@ fn paginated_full_resync_100k_agents_and_groups_within_frame_bound() {
 
 #[test]
 fn full_resync_assembler_leaves_state_unchanged_on_rejected_continuation() {
-    let make_agent = |id: u8| AgentRecord {
-        replica_id: replica_id(id),
-        pool_id: "p1".into(),
-        node_id: format!("n-{id}"),
-        rack: "r1".into(),
-        rpc_addr: format!("10.0.0.{id}:8080"),
-        metrics_addr: None,
-        role: ReplicaRole::Follower,
-        node_state: NodeState::Active,
-        last_heartbeat_ms: 1_700_000_000_000,
-        last_status: None,
-        zone: None,
-        media_class: None,
-        tier_role: None,
-        labels: BTreeMap::new(),
-        primary_affinity: None,
+    let make_agent = |id: u8| {
+        minimal_agent_record(
+            replica_id(id),
+            format!("n-{id}"),
+            format!("10.0.0.{id}:8080"),
+        )
     };
-    let make_group = |id: u8, leader: ReplicaId| ReplicaGroupRecord {
-        group_id: ReplicaGroupId([id; 16]),
-        leader_replica: leader,
-        term: AuthorityTerm(2),
-        members: vec![leader],
-        erasure: None,
-        last_promotion_ms: 1_700_000_000_000,
-        sub_quorum_fail_closed: false,
-    };
+    let make_group =
+        |id: u8, leader: ReplicaId| minimal_group_record(ReplicaGroupId([id; 16]), leader);
     let make_reply = |revision: u64,
                       epoch: u64,
                       agents: Vec<AgentRecord>,
