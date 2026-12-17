@@ -16,7 +16,7 @@ use gamja_controller::{
 };
 use gateway_kit::http::{ClusterTlsReloader, ClusterTlsSlot};
 use model::{Result, fs::read_text, time::now_secs};
-use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop};
+use pki::CaAuthority;
 use serde_json::Value;
 use std::{
     cell::Cell,
@@ -39,24 +39,15 @@ pub fn sign_and_write_leaf(
     role: PeerRole,
     node_id: &str,
 ) -> Result<()> {
-    let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
-    let dns = vec!["localhost".to_owned()];
-    let ips = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
-    let leaf = ca.sign_leaf(&LeafCertSpec {
-        serial,
-        role,
-        node_id,
-        dns_names: &dns,
-        ip_addrs: &ips,
-        pubkey_sec1: &kp.pubkey_sec1,
-        ttl_secs: LEAF_CERT_TTL_SECS,
-        now_unix_secs: now_secs(),
-    })?;
+    let dns = ["localhost".to_owned()];
+    let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let (cert_pem, key_pem, _) =
+        pki::test_support::sign_test_leaf(ca, serial, role, node_id, &dns, &ips, now_secs())?;
     write_pki_files_atomic(
         pki_dir,
         ca.cert_pem().as_bytes(),
-        leaf.cert_pem.as_bytes(),
-        kp.key_pem.as_bytes(),
+        cert_pem.as_bytes(),
+        key_pem.as_bytes(),
     )
 }
 

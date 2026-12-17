@@ -1,22 +1,9 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types, dead_code)]
 use super::*;
-use contracts::controller::{VoteReply, VoteRequest};
-use contracts::replication::{
-    AuthorityTerm, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply, ReadFenceRequest,
-    ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch,
-};
+use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicatedBatch};
 use model::{Error, Result};
 use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
-use std::{
-    collections::BTreeMap,
-    path::Path,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-    thread,
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 use volume::{
     Limits, Store,
     device::Group,
@@ -129,83 +116,6 @@ pub(crate) fn sim_offline(msg: &str) -> Error {
     ))
 }
 
-pub(crate) struct FaultyQuorumPeer {
-    pub(crate) replica: ReplicaId,
-    inner: Mutex<Option<Arc<dyn QuorumReplica>>>,
-    offline: AtomicBool,
-    delay_ms: AtomicU64,
-    force_stale_term: AtomicU64,
-}
-
-impl FaultyQuorumPeer {
-    pub(crate) fn new(inner: Arc<dyn QuorumReplica>) -> Arc<Self> {
-        Arc::new(Self {
-            replica: inner.replica_id(),
-            inner: Mutex::new(Some(inner)),
-            offline: AtomicBool::new(false),
-            delay_ms: AtomicU64::new(0),
-            force_stale_term: AtomicU64::new(0),
-        })
-    }
-
-    fn inner_arc(&self) -> Result<Arc<dyn QuorumReplica>> {
-        self.inner
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| sim_offline("simulated peer crashed/detached"))
-    }
-
-    fn check_online(&self) -> Result<Option<AuthorityTerm>> {
-        if self.offline.load(Ordering::Acquire) {
-            return Err(sim_offline("simulated peer offline"));
-        }
-        let stale = self.force_stale_term.load(Ordering::Acquire);
-        Ok((stale > 0).then_some(AuthorityTerm(stale)))
-    }
-}
-
-impl QuorumReplica for FaultyQuorumPeer {
-    fn replica_id(&self) -> ReplicaId {
-        self.replica
-    }
-
-    fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
-        let delay = self.delay_ms.load(Ordering::Acquire);
-        if delay > 0 {
-            thread::sleep(Duration::from_millis(delay));
-        }
-        if let Some(current_term) = self.check_online()? {
-            return Ok(ReplicateReply::StaleTerm { current_term });
-        }
-        self.inner_arc()?.replicate_batch(batch)
-    }
-
-    fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
-        if let Some(current_term) = self.check_online()? {
-            return Ok(ReadFenceReply::StaleTerm { current_term });
-        }
-        self.inner_arc()?.read_fence(request)
-    }
-
-    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
-        if let Some(current_term) = self.check_online()? {
-            return Ok(VoteReply {
-                term: current_term,
-                granted: false,
-            });
-        }
-        self.inner_arc()?.request_vote(request)
-    }
-
-    fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
-        if self.offline.load(Ordering::Acquire) {
-            return Err(sim_offline("simulated peer offline"));
-        }
-        self.inner_arc()?.fetch_log(request)
-    }
-}
-
 pub(crate) fn dummy_batch(
     group: ReplicaGroupId,
     term: u64,
@@ -234,27 +144,7 @@ pub(crate) fn dummy_batch(
     }
 }
 
-pub(crate) struct ManualClock(pub(crate) AtomicU64);
-
-impl ManualClock {
-    pub(crate) fn new(start_ms: u64) -> Arc<Self> {
-        Arc::new(Self(AtomicU64::new(start_ms)))
-    }
-
-    pub(crate) fn advance_ms(&self, delta_ms: u64) {
-        self.0.fetch_add(delta_ms, Ordering::AcqRel);
-    }
-
-    pub(crate) fn advance_secs(&self, secs: u64) {
-        self.advance_ms(secs * 1000);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
-    }
-}
+pub(crate) use model::time::ManualClock;
 
 /// Real embedded `volume::journal::approval` port backed by an on-disk [`Store`].
 pub(crate) struct RealJournalPort {

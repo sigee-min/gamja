@@ -96,7 +96,12 @@ async fn edge_h2_multiplexes_oci_v2_push_pull_and_ecr_sigv4_streams() -> Result<
         )
         .await;
     let gw_addr = h.gw.registry_addr().to_string();
-    let edge = EdgeUnderTest::start(EdgeRole::Data, h._mtls.edge_slot(), |up| {
+    let edge_slot = gateway_kit::http::test_support::peer_tls_slot(
+        h._mtls.pki(),
+        pki::PeerRole::Edge,
+        "edge-1",
+    );
+    let edge = EdgeUnderTest::start(EdgeRole::Data, edge_slot, |up| {
         up.gw_registry = UpstreamTarget::new(gw_addr, "localhost");
     })
     .await;

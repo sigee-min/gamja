@@ -42,6 +42,7 @@ transport = { path = "../../crates/transport" }
 [dev-dependencies]
 allocation-counter = { workspace = true }
 futures-util = { workspace = true }
+pki = { path = "../../crates/pki", features = ["test-support"] }
 tempfile = { workspace = true }
 
 [lints]

@@ -71,3 +71,6 @@ pub use provider::{
     ProviderError, ProviderStrategy, ResponseFormat, ToolCall, ToolCallFunction,
 };
 pub use scrubber::{RedactionKind, ScrubOutcome, ScrubReport, scrub_json_value, scrub_outbound};
+
+#[cfg(any(test, feature = "test-support"))]
+pub use engine::test_support;

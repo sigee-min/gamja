@@ -27,7 +27,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -160,23 +160,7 @@ impl PeerRpcTransport for NetworkPeer {
     }
 }
 
-struct ManualClock(AtomicU64);
-
-impl ManualClock {
-    fn new(now_ms: u64) -> Self {
-        Self(AtomicU64::new(now_ms))
-    }
-
-    fn advance_ms(&self, delta_ms: u64) {
-        self.0.fetch_add(delta_ms, Ordering::SeqCst);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+use model::time::ManualClock;
 
 pub(super) struct NetworkFixture {
     // The nodes must shut down before the backing directories are dropped.

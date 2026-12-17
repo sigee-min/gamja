@@ -1,9 +1,6 @@
 use super::*;
 use contracts::BlobPort;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 
 #[test]
 fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_corrupt_bytes()
@@ -266,86 +263,6 @@ fn pin_extent_dedup_hit_performs_zero_slab_reads_and_survives_first_delete() -> 
     Ok(())
 }
 
-struct TrackingSlab {
-    inner: Arc<dyn SlabPort>,
-    puts: Arc<AtomicUsize>,
-    pins: Arc<AtomicUsize>,
-    releases: Arc<AtomicUsize>,
-}
-
-impl TrackingSlab {
-    fn new(
-        inner: Arc<dyn SlabPort>,
-    ) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-        let puts = Arc::new(AtomicUsize::new(0));
-        let pins = Arc::new(AtomicUsize::new(0));
-        let releases = Arc::new(AtomicUsize::new(0));
-        (
-            Self {
-                inner,
-                puts: Arc::clone(&puts),
-                pins: Arc::clone(&pins),
-                releases: Arc::clone(&releases),
-            },
-            puts,
-            pins,
-            releases,
-        )
-    }
-}
-
-impl SlabPort for TrackingSlab {
-    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        let ptr = self.inner.put(raw)?;
-        self.puts.fetch_add(1, Ordering::Relaxed);
-        Ok(ptr)
-    }
-    fn put_batch(&self, chunks: &[(&[u8], model::cdc::Sketch)]) -> Result<Vec<ExtentPtr>> {
-        let ptrs = self.inner.put_batch(chunks)?;
-        self.puts.fetch_add(ptrs.len(), Ordering::Relaxed);
-        Ok(ptrs)
-    }
-    fn put_stream(&self, input: &mut dyn std::io::Read) -> Result<Vec<ExtentPtr>> {
-        let ptrs = self.inner.put_stream(input)?;
-        self.puts.fetch_add(ptrs.len(), Ordering::Relaxed);
-        Ok(ptrs)
-    }
-    fn put_aligned(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-        let ptrs = self.inner.put_aligned(raw, frame_bytes)?;
-        self.puts.fetch_add(ptrs.len(), Ordering::Relaxed);
-        Ok(ptrs)
-    }
-    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        let pinned = self.inner.pin(ptr)?;
-        self.pins.fetch_add(1, Ordering::Relaxed);
-        Ok(pinned)
-    }
-    fn pin_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<ExtentPtr>> {
-        let pinned = self.inner.pin_batch(ptrs)?;
-        self.pins.fetch_add(pinned.len(), Ordering::Relaxed);
-        Ok(pinned)
-    }
-    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.inner.get(ptr)
-    }
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        self.inner.get_batch(ptrs)
-    }
-    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-        self.inner.release(ptr)?;
-        self.releases.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-    fn release_batch(&self, ptrs: &[ExtentPtr]) -> Result<()> {
-        self.inner.release_batch(ptrs)?;
-        self.releases.fetch_add(ptrs.len(), Ordering::Relaxed);
-        Ok(())
-    }
-    fn compact(&self) -> Result<contracts::slab::CompactReport> {
-        self.inner.compact()
-    }
-}
-
 fn release_receipt_extents(blob: &NativeBlob, receipt: &PreparedReceipt) -> Result<()> {
     let mut cursor = blob.manifest(receipt)?;
     while let Some((_, ptr)) = cursor.next_extent()? {
@@ -364,8 +281,14 @@ fn prepare_encoded_abort_drop_and_overlay_release_puts_and_dedup_pins() -> Resul
     )?);
     let base = NativeBlob::initialize(store.clone())?;
     let fabric = base.fabric().cloned().expect("native blob has SlabFabric");
-    let (tracking, puts, pins, releases) = TrackingSlab::new(base.slab().clone());
-    let blob = NativeBlob::open_with_slab(store.clone(), Arc::new(tracking), Some(fabric.clone()))?;
+    let tracking = Arc::new(contracts::test_support::HookedSlab::new(
+        base.slab().clone(),
+    ));
+    let blob = NativeBlob::open_with_slab(
+        store.clone(),
+        Arc::clone(&tracking) as Arc<dyn SlabPort>,
+        Some(fabric.clone()),
+    )?;
 
     let dataset = DatasetId(19);
     let mut p1 = vec![0u8; 40 * 1024];
@@ -403,26 +326,20 @@ fn prepare_encoded_abort_drop_and_overlay_release_puts_and_dedup_pins() -> Resul
         enc_new.chunks.iter().map(|c| ContentId(c.hash.0)).collect();
 
     // 1. Explicit tx.abort() releases both payload puts and dedup pins.
-    let (puts_before, pins_before, rel_before) = (
-        puts.load(Ordering::Relaxed),
-        pins.load(Ordering::Relaxed),
-        releases.load(Ordering::Relaxed),
-    );
+    let (puts_before, pins_before, rel_before) =
+        (tracking.puts(), tracking.pins(), tracking.releases());
     let mut tx_abort = store.begin_write()?;
     let _ = blob.prepare_many_encoded_in(&mut tx_abort, &[&enc_new, &enc_dup])?;
-    assert_eq!(puts.load(Ordering::Relaxed) - puts_before, new_chunks);
-    assert_eq!(pins.load(Ordering::Relaxed) - pins_before, dup_chunks);
-    assert_eq!(releases.load(Ordering::Relaxed), rel_before);
+    assert_eq!(tracking.puts() - puts_before, new_chunks);
+    assert_eq!(tracking.pins() - pins_before, dup_chunks);
+    assert_eq!(tracking.releases(), rel_before);
     assert!(
         new_content_ids
             .iter()
             .all(|cid| fabric.cas_index().lookup_live_ptr(*cid).is_some())
     );
     tx_abort.abort()?;
-    assert_eq!(
-        releases.load(Ordering::Relaxed) - rel_before,
-        new_chunks + dup_chunks
-    );
+    assert_eq!(tracking.releases() - rel_before, new_chunks + dup_chunks);
     assert!(
         new_content_ids
             .iter()
@@ -431,16 +348,13 @@ fn prepare_encoded_abort_drop_and_overlay_release_puts_and_dedup_pins() -> Resul
     assert_eq!(fabric.cas_index().live_bytes(), base_live_bytes);
 
     // 2. Implicit drop(tx) without commit releases both payload puts and dedup pins.
-    let rel_before = releases.load(Ordering::Relaxed);
+    let rel_before = tracking.releases();
     {
         let mut tx_drop = store.begin_write()?;
         let _ = blob.prepare_encoded_in(&mut tx_drop, &enc_new)?;
         let _ = blob.prepare_encoded_in(&mut tx_drop, &enc_dup)?;
     }
-    assert_eq!(
-        releases.load(Ordering::Relaxed) - rel_before,
-        new_chunks + dup_chunks
-    );
+    assert_eq!(tracking.releases() - rel_before, new_chunks + dup_chunks);
     assert!(
         new_content_ids
             .iter()
@@ -450,16 +364,13 @@ fn prepare_encoded_abort_drop_and_overlay_release_puts_and_dedup_pins() -> Resul
 
     // 3. Overlay kv::WriteTransaction (prepare_encoded_kv) dropped without commit releases extents.
     let db = kv::Database::raw(store.clone(), b"issue830_overlay")?;
-    let rel_before = releases.load(Ordering::Relaxed);
+    let rel_before = tracking.releases();
     {
         let overlay_tx = db.begin_write()?;
         overlay_tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &enc_new))?;
         overlay_tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &enc_dup))?;
     }
-    assert_eq!(
-        releases.load(Ordering::Relaxed) - rel_before,
-        new_chunks + dup_chunks
-    );
+    assert_eq!(tracking.releases() - rel_before, new_chunks + dup_chunks);
     assert!(
         new_content_ids
             .iter()
@@ -468,11 +379,11 @@ fn prepare_encoded_abort_drop_and_overlay_release_puts_and_dedup_pins() -> Resul
     assert_eq!(fabric.cas_index().live_bytes(), base_live_bytes);
 
     // 4. Successful commit retains both payload puts and dedup pins and remains readable.
-    let rel_before = releases.load(Ordering::Relaxed);
+    let rel_before = tracking.releases();
     let mut tx_ok = store.begin_write()?;
     let receipts = blob.prepare_many_encoded_in(&mut tx_ok, &[&enc_new, &enc_dup])?;
     tx_ok.commit()?;
-    assert_eq!(releases.load(Ordering::Relaxed), rel_before);
+    assert_eq!(tracking.releases(), rel_before);
 
     let mut read_new = Vec::new();
     blob.read_range(&receipts[0], 0, p2.len() as u64, &mut read_new)?;
@@ -504,8 +415,14 @@ fn prepare_encoded_commit_failure_releases_puts_and_dedup_pins() -> Result<()> {
     )?);
     let base = NativeBlob::initialize(store.clone())?;
     let fabric = base.fabric().cloned().expect("native blob has SlabFabric");
-    let (tracking, puts, pins, releases) = TrackingSlab::new(base.slab().clone());
-    let blob = NativeBlob::open_with_slab(store.clone(), Arc::new(tracking), Some(fabric.clone()))?;
+    let tracking = Arc::new(contracts::test_support::HookedSlab::new(
+        base.slab().clone(),
+    ));
+    let blob = NativeBlob::open_with_slab(
+        store.clone(),
+        Arc::clone(&tracking) as Arc<dyn SlabPort>,
+        Some(fabric.clone()),
+    )?;
 
     let dataset = DatasetId(23);
     let mut p1 = vec![0u8; 40 * 1024];
@@ -539,11 +456,8 @@ fn prepare_encoded_commit_failure_releases_puts_and_dedup_pins() -> Result<()> {
     let new_content_ids: Vec<ContentId> =
         enc_new.chunks.iter().map(|c| ContentId(c.hash.0)).collect();
 
-    let (puts_before, pins_before, rel_before) = (
-        puts.load(Ordering::Relaxed),
-        pins.load(Ordering::Relaxed),
-        releases.load(Ordering::Relaxed),
-    );
+    let (puts_before, pins_before, rel_before) =
+        (tracking.puts(), tracking.pins(), tracking.releases());
     let mut tx_fail = store.begin_write()?;
     let _ = blob.prepare_many_encoded_in(&mut tx_fail, &[&enc_new, &enc_dup])?;
     tx_fail.inject_fault(Some(volume::device::FaultInjection {
@@ -554,12 +468,9 @@ fn prepare_encoded_commit_failure_releases_puts_and_dedup_pins() -> Result<()> {
         tx_fail.commit().is_err(),
         "injected FailBefore must fail commit"
     );
-    assert_eq!(puts.load(Ordering::Relaxed) - puts_before, new_chunks);
-    assert_eq!(pins.load(Ordering::Relaxed) - pins_before, dup_chunks);
-    assert_eq!(
-        releases.load(Ordering::Relaxed) - rel_before,
-        new_chunks + dup_chunks
-    );
+    assert_eq!(tracking.puts() - puts_before, new_chunks);
+    assert_eq!(tracking.pins() - pins_before, dup_chunks);
+    assert_eq!(tracking.releases() - rel_before, new_chunks + dup_chunks);
     assert!(
         new_content_ids
             .iter()
@@ -597,9 +508,14 @@ fn overlay_commit_rejection_before_append_releases_puts_and_dedup_pins() -> Resu
         )?);
         let base = NativeBlob::initialize(store.clone())?;
         let fabric = base.fabric().cloned().expect("native blob has SlabFabric");
-        let (tracking, puts, pins, releases) = TrackingSlab::new(base.slab().clone());
-        let blob =
-            NativeBlob::open_with_slab(store.clone(), Arc::new(tracking), Some(fabric.clone()))?;
+        let tracking = Arc::new(contracts::test_support::HookedSlab::new(
+            base.slab().clone(),
+        ));
+        let blob = NativeBlob::open_with_slab(
+            store.clone(),
+            Arc::clone(&tracking) as Arc<dyn SlabPort>,
+            Some(fabric.clone()),
+        )?;
 
         let enc_base = blob.encode_small(dataset, &p1)?;
         let mut tx0 = store.begin_write()?;
@@ -622,16 +538,13 @@ fn overlay_commit_rejection_before_append_releases_puts_and_dedup_pins() -> Resu
             enc_new.chunks.iter().map(|c| ContentId(c.hash.0)).collect();
 
         let db = kv::Database::raw(store.clone(), b"issue830_fenced")?;
-        let (puts_before, pins_before, rel_before) = (
-            puts.load(Ordering::Relaxed),
-            pins.load(Ordering::Relaxed),
-            releases.load(Ordering::Relaxed),
-        );
+        let (puts_before, pins_before, rel_before) =
+            (tracking.puts(), tracking.pins(), tracking.releases());
         let overlay_tx = db.begin_write()?;
         overlay_tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &enc_new))?;
         overlay_tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &enc_dup))?;
-        assert_eq!(puts.load(Ordering::Relaxed) - puts_before, new_chunks);
-        assert_eq!(pins.load(Ordering::Relaxed) - pins_before, dup_chunks);
+        assert_eq!(tracking.puts() - puts_before, new_chunks);
+        assert_eq!(tracking.pins() - pins_before, dup_chunks);
 
         // Another writer fences the store before `overlay_tx` attempts WAL append.
         store.inject_overlay_wal_sync_failure_after_write()?;
@@ -645,10 +558,7 @@ fn overlay_commit_rejection_before_append_releases_puts_and_dedup_pins() -> Resu
         // and must roll back every staged put and dedup pin.
         let commit_err = overlay_tx.commit().unwrap_err();
         assert_eq!(commit_err.kind(), model::ErrorKind::OutcomeUnknown);
-        assert_eq!(
-            releases.load(Ordering::Relaxed) - rel_before,
-            new_chunks + dup_chunks
-        );
+        assert_eq!(tracking.releases() - rel_before, new_chunks + dup_chunks);
         assert!(
             new_content_ids
                 .iter()
@@ -669,9 +579,14 @@ fn overlay_commit_rejection_before_append_releases_puts_and_dedup_pins() -> Resu
         )?);
         let base = NativeBlob::initialize(store.clone())?;
         let fabric = base.fabric().cloned().expect("native blob has SlabFabric");
-        let (tracking, puts, pins, releases) = TrackingSlab::new(base.slab().clone());
-        let blob =
-            NativeBlob::open_with_slab(store.clone(), Arc::new(tracking), Some(fabric.clone()))?;
+        let tracking = Arc::new(contracts::test_support::HookedSlab::new(
+            base.slab().clone(),
+        ));
+        let blob = NativeBlob::open_with_slab(
+            store.clone(),
+            Arc::clone(&tracking) as Arc<dyn SlabPort>,
+            Some(fabric.clone()),
+        )?;
 
         let enc_base = blob.encode_small(dataset, &p1)?;
         let mut tx0 = store.begin_write()?;
@@ -715,16 +630,13 @@ fn overlay_commit_rejection_before_append_releases_puts_and_dedup_pins() -> Resu
             enc_new.chunks.iter().map(|c| ContentId(c.hash.0)).collect();
 
         let db = kv::Database::raw(store.clone(), b"issue830_preflush")?;
-        let (puts_before, pins_before, rel_before) = (
-            puts.load(Ordering::Relaxed),
-            pins.load(Ordering::Relaxed),
-            releases.load(Ordering::Relaxed),
-        );
+        let (puts_before, pins_before, rel_before) =
+            (tracking.puts(), tracking.pins(), tracking.releases());
         let overlay_tx = db.begin_write()?;
         overlay_tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &enc_new))?;
         overlay_tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &enc_dup))?;
-        assert_eq!(puts.load(Ordering::Relaxed) - puts_before, new_chunks);
-        assert_eq!(pins.load(Ordering::Relaxed) - pins_before, dup_chunks);
+        assert_eq!(tracking.puts() - puts_before, new_chunks);
+        assert_eq!(tracking.pins() - pins_before, dup_chunks);
 
         // Inject a WAL checkpoint failure so flushing the older epoch returns OutcomeUnknown
         // before any byte of `overlay_tx` reaches the WAL.
@@ -732,10 +644,7 @@ fn overlay_commit_rejection_before_append_releases_puts_and_dedup_pins() -> Resu
         let commit_err = overlay_tx.commit().unwrap_err();
         assert_eq!(commit_err.kind(), model::ErrorKind::OutcomeUnknown);
         assert!(store.is_fenced());
-        assert_eq!(
-            releases.load(Ordering::Relaxed) - rel_before,
-            new_chunks + dup_chunks
-        );
+        assert_eq!(tracking.releases() - rel_before, new_chunks + dup_chunks);
         assert!(
             new_content_ids
                 .iter()
@@ -773,9 +682,14 @@ fn overlay_wal_sync_failure_after_write_retains_extents_for_replayed_metadata() 
         )?);
         let base = NativeBlob::initialize(store.clone())?;
         let fabric = base.fabric().cloned().expect("native blob has SlabFabric");
-        let (tracking, puts, pins, releases) = TrackingSlab::new(base.slab().clone());
-        let blob =
-            NativeBlob::open_with_slab(store.clone(), Arc::new(tracking), Some(fabric.clone()))?;
+        let tracking = Arc::new(contracts::test_support::HookedSlab::new(
+            base.slab().clone(),
+        ));
+        let blob = NativeBlob::open_with_slab(
+            store.clone(),
+            Arc::clone(&tracking) as Arc<dyn SlabPort>,
+            Some(fabric.clone()),
+        )?;
 
         let enc_base = blob.encode_small(dataset, &p1)?;
         let mut tx0 = store.begin_write()?;
@@ -790,16 +704,13 @@ fn overlay_wal_sync_failure_after_write_retains_extents_for_replayed_metadata() 
             enc_new.chunks.iter().map(|c| ContentId(c.hash.0)).collect();
 
         let db = kv::Database::raw(store.clone(), b"issue830_sync_fail")?;
-        let (puts_before, pins_before, rel_before) = (
-            puts.load(Ordering::Relaxed),
-            pins.load(Ordering::Relaxed),
-            releases.load(Ordering::Relaxed),
-        );
+        let (puts_before, pins_before, rel_before) =
+            (tracking.puts(), tracking.pins(), tracking.releases());
         let overlay_tx = db.begin_write()?;
         let receipt_new = overlay_tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &enc_new))?;
         let receipt_dup = overlay_tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &enc_dup))?;
-        assert_eq!(puts.load(Ordering::Relaxed) - puts_before, new_chunks);
-        assert_eq!(pins.load(Ordering::Relaxed) - pins_before, dup_chunks);
+        assert_eq!(tracking.puts() - puts_before, new_chunks);
+        assert_eq!(tracking.pins() - pins_before, dup_chunks);
 
         // Simulate a WAL sync_data failure after frame bytes have been written to the ring WAL.
         store.inject_overlay_wal_sync_failure_after_write()?;
@@ -808,7 +719,7 @@ fn overlay_wal_sync_failure_after_write_retains_extents_for_replayed_metadata() 
         assert!(store.is_fenced());
 
         // Guards must have been disarmed so extents are retained for WAL replay.
-        assert_eq!(releases.load(Ordering::Relaxed), rel_before);
+        assert_eq!(tracking.releases(), rel_before);
         assert!(
             new_content_ids
                 .iter()

@@ -15,7 +15,7 @@ http-server = ["dep:bytes", "dep:http", "dep:http-body-util", "dep:hyper", "dep:
 http-mtls = ["http-server", "dep:arc-swap", "dep:pki", "dep:tokio-rustls", "dep:tower", "hyper/client", "hyper-util/client-legacy", "hyper-util/http1", "hyper-util/http2"]
 # Shared cluster API listener contract harness for gateway tests (never enable in production).
 config-test-support = []
-test-support = ["config-test-support", "http-mtls", "sigv4", "contracts/test-support"]
+test-support = ["config-test-support", "http-mtls", "sigv4", "contracts/test-support", "pki/test-support"]
 
 [dependencies]
 arc-swap = { workspace = true, optional = true }
@@ -42,7 +42,7 @@ parking_lot.workspace = true
 [dev-dependencies]
 contracts = { path = "../contracts", features = ["test-support"] }
 hyper = { workspace = true, features = ["client", "http1", "http2"] }
-pki = { path = "../pki" }
+pki = { path = "../pki", features = ["test-support"] }
 rustls = { workspace = true }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

@@ -16,20 +16,15 @@ use contracts::{
 };
 use gamja_gw_rdb::{
     auth::RdsDataVerifier,
-    data_api::{
-        DataApiOptions, RdsDataApiApp,
-        error::DataApiError,
-        secret::{ResolvedDbSecret, SecretLookupCreds, SecretResolver},
-    },
+    data_api::{DataApiOptions, RdsDataApiApp, secret::SecretResolver},
+    test_support::StubSecretResolver,
 };
 use gateway_kit::{PlaneBudgetLimits, PlaneClass, PlaneIsolation, PlaneIsolationLimits};
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use serde_json::{Value, json};
 use std::{
-    future::Future,
     net::{IpAddr, Ipv4Addr},
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -188,33 +183,6 @@ impl RdbPort for StubRdbPort {
     }
 }
 
-pub(super) struct StubSecretResolver;
-
-impl SecretResolver for StubSecretResolver {
-    fn resolve_db_secret<'a>(
-        &'a self,
-        secret_arn: &'a str,
-        _creds: &'a SecretLookupCreds,
-    ) -> Pin<
-        Box<dyn Future<Output = std::result::Result<ResolvedDbSecret, DataApiError>> + Send + 'a>,
-    > {
-        Box::pin(async move {
-            let role = secret_arn
-                .rsplit(['/', ':'])
-                .next()
-                .unwrap()
-                .trim_start_matches("app-");
-            if role == "unresolved" {
-                return Err(DataApiError::access_denied("secret unavailable"));
-            }
-            Ok(ResolvedDbSecret {
-                username: role.into(),
-                password: Zeroizing::new("fixture-password".into()),
-            })
-        })
-    }
-}
-
 async fn make_shared_authorities() -> (
     Arc<Authority>,
     Arc<Authority>,
@@ -313,7 +281,7 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
     let app = RdsDataApiApp::new(
         Arc::new(StubRdbPort::new()),
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(gw_auth))),
-        Some(Arc::new(StubSecretResolver)),
+        Some(Arc::new(StubSecretResolver::role_from_arn())),
         DataApiOptions {
             cluster: "default".into(),
             tx_token_key: Zeroizing::new([0x42u8; 32]),
@@ -628,7 +596,7 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
                 300,
                 Some(Arc::clone(&gw_auth)),
             )),
-            Some(Arc::new(StubSecretResolver)),
+            Some(Arc::new(StubSecretResolver::role_from_arn())),
             DataApiOptions {
                 cluster: "default".into(),
                 tx_token_key: Zeroizing::new([0x44u8; 32]),
@@ -679,7 +647,7 @@ async fn live_cp_revocation_rejects_commit_transaction_immediately_at_t0() {
     let app = RdsDataApiApp::new(
         Arc::new(StubRdbPort::new()),
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(gw_auth))),
-        Some(Arc::new(StubSecretResolver)),
+        Some(Arc::new(StubSecretResolver::role_from_arn())),
         DataApiOptions {
             cluster: "default".into(),
             tx_token_key: Zeroizing::new([0x43u8; 32]),

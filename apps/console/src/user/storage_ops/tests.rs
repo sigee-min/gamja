@@ -8,7 +8,7 @@ use crate::{
 use auth::Authority;
 use contracts::{
     ObjectService,
-    containers::{Container, Create, Directory, Kind},
+    containers::{Directory, Kind},
     test_support::MemObjects,
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
@@ -19,44 +19,11 @@ use std::{
 use tokio::net::TcpListener;
 use transport::{AgentEndpoint, AgentPool};
 
-struct StaticBuckets;
-impl Directory for StaticBuckets {
-    fn containers(&self, kind: Kind) -> Result<Vec<Container>> {
-        if kind != Kind::Bucket {
-            return Ok(Vec::new());
-        }
-        Ok(vec![
-            Container {
-                kind: Kind::Bucket,
-                id: "bucket-a".into(),
-                name: "bucket-a".into(),
-                dataset: 11,
-                revision: 1,
-                slot: 0,
-                read_only: false,
-                creation_token: None,
-            },
-            Container {
-                kind: Kind::Bucket,
-                id: "bucket-b".into(),
-                name: "bucket-b".into(),
-                dataset: 22,
-                revision: 1,
-                slot: 0,
-                read_only: false,
-                creation_token: None,
-            },
-        ])
-    }
-    fn create(&self, _: Create) -> Result<Container> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn delete(&self, _: Kind, _: &str, _: u64) -> Result<()> {
-        Ok(())
-    }
-    fn enter(&self, _: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        Ok(Box::new(()))
-    }
+fn static_buckets() -> Arc<contracts::test_support::MemCatalog> {
+    Arc::new(contracts::test_support::MemCatalog::new(vec![
+        contracts::test_support::MemCatalog::container(Kind::Bucket, "bucket-a", 11, 0),
+        contracts::test_support::MemCatalog::container(Kind::Bucket, "bucket-b", 22, 0),
+    ]))
 }
 
 struct AuthorityS3Provider(Arc<Authority>);
@@ -127,7 +94,7 @@ fn user_ops(
     )
     .unwrap();
     let p2 = pool.clone();
-    let dir: Arc<dyn Directory> = Arc::new(StaticBuckets);
+    let dir: Arc<dyn Directory> = static_buckets();
     UserOpsService::new(UserOpsParams {
         authority,
         pool: pool.clone(),
@@ -204,7 +171,7 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
             tables: test_tables(),
             parts: objects.clone(),
         },
-        Arc::new(StaticBuckets),
+        static_buckets(),
     );
     s3_cfg.security.credential_provider =
         Some(Arc::new(AuthorityS3Provider(Arc::clone(&authority))));

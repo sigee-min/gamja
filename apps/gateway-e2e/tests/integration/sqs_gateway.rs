@@ -904,25 +904,21 @@ struct FaultableAuthTable {
     fail_authz_detail: Mutex<Option<&'static str>>,
 }
 
-impl contracts::test_support::TestTablePort for FaultableAuthTable {
-    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-        Some(self.inner.as_ref())
-    }
-
-    fn get_item(
-        &self,
-        req: &contracts::table::GetItemReq,
-    ) -> model::Result<contracts::table::GetItemResp> {
-        if let Some(detail) = *self.fail_authz_detail.lock()
-            && *self.sessions_table.lock() != Some(req.table_id)
-        {
-            return Err(model::Error::ResourceExhausted(detail.into()));
-        }
-        contracts::table::TablePort::get_item(self.inner.as_ref(), req)
+impl FaultableAuthTable {
+    fn client(self: &Arc<Self>) -> contracts::table::PlatformTableClient {
+        let s = Arc::clone(self);
+        contracts::test_support::HookedTable::new(self.inner.clone())
+            .on_get(move |port, req| {
+                if let Some(detail) = *s.fail_authz_detail.lock()
+                    && *s.sessions_table.lock() != Some(req.table_id)
+                {
+                    return Err(model::Error::ResourceExhausted(detail.into()));
+                }
+                port.get_item(req)
+            })
+            .platform_client(Arc::clone(&self.inner))
     }
 }
-contracts::impl_table_port!(FaultableAuthTable);
-contracts::reject_vector_search!(FaultableAuthTable);
 
 struct AuthzHarness {
     backend: Arc<RealSqsBackend>,
@@ -958,8 +954,7 @@ impl AuthzHarness {
             sessions_table: Mutex::new(None),
             fail_authz_detail: Mutex::new(None),
         });
-        let tables = contracts::table::PlatformTableClient::new(auth_table.clone(), inner.clone())
-            .with_directory(inner);
+        let tables = auth_table.client();
         let (authority, all_ak, all_sk) = make_sqs_test_authority_with_tables(tables.clone()).await;
         let sessions_tid = tables
             .ensure_table(&contracts::table::platform_specs::auth_sessions_spec())
@@ -1890,23 +1885,7 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
     }
 }
 
-struct GatewayManualClock(std::sync::atomic::AtomicU64);
-
-impl GatewayManualClock {
-    fn new(now_ms: u64) -> Arc<Self> {
-        Arc::new(Self(std::sync::atomic::AtomicU64::new(now_ms)))
-    }
-
-    fn advance_ms(&self, delta_ms: u64) {
-        self.0.fetch_add(delta_ms, Ordering::SeqCst);
-    }
-}
-
-impl model::time::Clock for GatewayManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+use model::time::ManualClock as GatewayManualClock;
 
 fn signed_sqs_query_req(path: &str, body: &[u8], ak: &str, sk: &str) -> Request<Full<Bytes>> {
     let dt = model::time::format_amz_date(model::time::now_secs());
@@ -1945,7 +1924,7 @@ async fn resp_bytes(resp: http::Response<Full<Bytes>>) -> (StatusCode, Vec<u8>) 
 
 #[tokio::test(start_paused = true)]
 async fn fifo_receive_request_attempt_id_json_and_query_through_gateway() {
-    let clock = GatewayManualClock::new(200_000_000);
+    let clock = GatewayManualClock::arc(200_000_000);
     let backend = Arc::new(RealSqsBackend::with_clock(clock.clone()));
     backend.engine.shutdown().await;
 

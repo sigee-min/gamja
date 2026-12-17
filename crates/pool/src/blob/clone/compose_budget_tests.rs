@@ -1,8 +1,7 @@
 use super::*;
-use bytes::Bytes;
 use contracts::{
     BlobPort,
-    slab::{CompactReport, ExtentPtr, SlabPort},
+    slab::{ExtentPtr, SlabPort},
 };
 use model::{DatasetId, Error, OperationId, Result};
 use std::sync::{
@@ -11,11 +10,8 @@ use std::sync::{
 };
 
 struct ObservingSlab {
-    inner: Arc<dyn SlabPort>,
-    store: Arc<volume::Store>,
+    slab: Arc<contracts::test_support::HookedSlab>,
     pin_calls: Arc<AtomicUsize>,
-    pinned_extents: Arc<AtomicUsize>,
-    released_extents: Arc<AtomicUsize>,
     used_at_pin: Arc<AtomicU64>,
     used_at_release: Arc<AtomicU64>,
     last_pin_ptr: Arc<AtomicUsize>,
@@ -24,99 +20,61 @@ struct ObservingSlab {
 
 impl ObservingSlab {
     fn new(inner: Arc<dyn SlabPort>, store: Arc<volume::Store>) -> Self {
+        let pin_calls = Arc::new(AtomicUsize::new(0));
+        let used_at_pin = Arc::new(AtomicU64::new(0));
+        let used_at_release = Arc::new(AtomicU64::new(0));
+        let last_pin_ptr = Arc::new(AtomicUsize::new(0));
+        let last_pin_cap = Arc::new(AtomicUsize::new(0));
+
+        let (pc, up, lp, lc, st_pin) = (
+            Arc::clone(&pin_calls),
+            Arc::clone(&used_at_pin),
+            Arc::clone(&last_pin_ptr),
+            Arc::clone(&last_pin_cap),
+            Arc::clone(&store),
+        );
+        let (ur1, st_r1) = (Arc::clone(&used_at_release), Arc::clone(&store));
+        let (ur2, st_r2) = (Arc::clone(&used_at_release), store);
+
+        let slab = Arc::new(
+            contracts::test_support::HookedSlab::new(inner)
+                .on_pin_batch(move |inner, ptrs| {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    up.store(
+                        st_pin.memory_telemetry().budget.used_bytes,
+                        Ordering::SeqCst,
+                    );
+                    let pinned = inner.pin_batch(ptrs)?;
+                    lp.store(pinned.as_ptr() as usize, Ordering::SeqCst);
+                    lc.store(pinned.capacity(), Ordering::SeqCst);
+                    Ok(pinned)
+                })
+                .on_release(move |inner, ptr| {
+                    ur1.store(st_r1.memory_telemetry().budget.used_bytes, Ordering::SeqCst);
+                    inner.release(ptr)
+                })
+                .on_release_batch(move |inner, ptrs| {
+                    ur2.store(st_r2.memory_telemetry().budget.used_bytes, Ordering::SeqCst);
+                    inner.release_batch(ptrs)
+                }),
+        );
         Self {
-            inner,
-            store,
-            pin_calls: Arc::new(AtomicUsize::new(0)),
-            pinned_extents: Arc::new(AtomicUsize::new(0)),
-            released_extents: Arc::new(AtomicUsize::new(0)),
-            used_at_pin: Arc::new(AtomicU64::new(0)),
-            used_at_release: Arc::new(AtomicU64::new(0)),
-            last_pin_ptr: Arc::new(AtomicUsize::new(0)),
-            last_pin_cap: Arc::new(AtomicUsize::new(0)),
+            slab,
+            pin_calls,
+            used_at_pin,
+            used_at_release,
+            last_pin_ptr,
+            last_pin_cap,
         }
     }
 
     fn reset_observations(&self) {
+        self.slab.reset_counters();
         self.pin_calls.store(0, Ordering::SeqCst);
-        self.pinned_extents.store(0, Ordering::SeqCst);
-        self.released_extents.store(0, Ordering::SeqCst);
         self.used_at_pin.store(0, Ordering::SeqCst);
         self.used_at_release.store(0, Ordering::SeqCst);
         self.last_pin_ptr.store(0, Ordering::SeqCst);
         self.last_pin_cap.store(0, Ordering::SeqCst);
-    }
-}
-
-impl SlabPort for ObservingSlab {
-    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        self.inner.put(raw)
-    }
-
-    fn put_batch(&self, chunks: &[(&[u8], model::cdc::Sketch)]) -> Result<Vec<ExtentPtr>> {
-        self.inner.put_batch(chunks)
-    }
-
-    fn put_stream(&self, input: &mut dyn std::io::Read) -> Result<Vec<ExtentPtr>> {
-        self.inner.put_stream(input)
-    }
-
-    fn put_aligned(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-        self.inner.put_aligned(raw, frame_bytes)
-    }
-
-    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        let pinned = self.inner.pin(ptr)?;
-        self.pinned_extents.fetch_add(1, Ordering::SeqCst);
-        Ok(pinned)
-    }
-
-    fn pin_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<ExtentPtr>> {
-        self.pin_calls.fetch_add(1, Ordering::SeqCst);
-        self.used_at_pin.store(
-            self.store.memory_telemetry().budget.used_bytes,
-            Ordering::SeqCst,
-        );
-        let pinned = self.inner.pin_batch(ptrs)?;
-        self.last_pin_ptr
-            .store(pinned.as_ptr() as usize, Ordering::SeqCst);
-        self.last_pin_cap.store(pinned.capacity(), Ordering::SeqCst);
-        self.pinned_extents
-            .fetch_add(pinned.len(), Ordering::SeqCst);
-        Ok(pinned)
-    }
-
-    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.inner.get(ptr)
-    }
-
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        self.inner.get_batch(ptrs)
-    }
-
-    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-        self.used_at_release.store(
-            self.store.memory_telemetry().budget.used_bytes,
-            Ordering::SeqCst,
-        );
-        self.inner.release(ptr)?;
-        self.released_extents.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn release_batch(&self, ptrs: &[ExtentPtr]) -> Result<()> {
-        self.used_at_release.store(
-            self.store.memory_telemetry().budget.used_bytes,
-            Ordering::SeqCst,
-        );
-        self.inner.release_batch(ptrs)?;
-        self.released_extents
-            .fetch_add(ptrs.len(), Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn compact(&self) -> Result<CompactReport> {
-        self.inner.compact()
     }
 }
 
@@ -170,7 +128,7 @@ fn compose_receipts_budgets_capacity_pin_scratch_ownership_transfer_and_rollback
     let base = NativeBlob::initialize(store.clone())?;
     let fabric = base.fabric().cloned().expect("native blob has SlabFabric");
     let observer = Arc::new(ObservingSlab::new(base.slab().clone(), store.clone()));
-    let blob = NativeBlob::open_with_slab(store.clone(), observer.clone(), Some(fabric))?;
+    let blob = NativeBlob::open_with_slab(store.clone(), observer.slab.clone(), Some(fabric))?;
 
     let dataset = DatasetId(41);
     let body_a = pseudo_bytes(11, 256 * 1024);
@@ -193,10 +151,7 @@ fn compose_receipts_budgets_capacity_pin_scratch_ownership_transfer_and_rollback
     assert!(total_extents >= 6, "expected multi-extent compose");
     let ptr_bytes = std::mem::size_of::<ExtentPtr>();
     assert_eq!(observer.pin_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        observer.pinned_extents.load(Ordering::SeqCst),
-        total_extents
-    );
+    assert_eq!(observer.slab.pins(), total_extents);
     // Zero-copy transfer: `ComposedPins` owns the exact Vec allocation returned by `pin_batch`.
     assert_eq!(
         pins.ptrs().as_ptr() as usize,
@@ -256,7 +211,7 @@ fn compose_receipts_budgets_capacity_pin_scratch_ownership_transfer_and_rollback
             0,
             "must reject before calling pin_batch"
         );
-        assert_eq!(observer.pinned_extents.load(Ordering::SeqCst), 0);
+        assert_eq!(observer.slab.pins(), 0);
         assert!(pins.is_empty());
         assert_eq!(pins.leased_bytes(), 0);
         tx.abort()?;
@@ -279,8 +234,8 @@ fn compose_receipts_budgets_capacity_pin_scratch_ownership_transfer_and_rollback
             "MemoryLease must remain live while rollback releases pinned extents"
         );
         assert_eq!(
-            observer.released_extents.load(Ordering::SeqCst),
-            observer.pinned_extents.load(Ordering::SeqCst),
+            observer.slab.releases(),
+            observer.slab.pins(),
             "rollback must release every pinned extent"
         );
         drop(pins);

@@ -45,17 +45,14 @@ use k8s_openapi::api::{
 use kube::{Client, client::Body as KubeBody};
 use model::{
     Result,
-    time::{Clock, now_ms, now_secs},
+    time::{now_ms, now_secs},
 };
 use parking_lot::Mutex;
 use serde_json::json;
 use std::{
     future::pending,
     net::{Ipv4Addr, SocketAddr},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -65,24 +62,7 @@ use tokio::{
 use tower_test::mock;
 use transport::http_client::{HttpClient, HttpClientConfig, HttpRequest, TlsMode};
 
-struct FakeClock(AtomicU64);
-
-impl FakeClock {
-    fn new_ms(ms: u64) -> Arc<Self> {
-        Arc::new(Self(AtomicU64::new(ms)))
-    }
-
-    fn advance_secs(&self, secs: u64) {
-        self.0
-            .fetch_add(secs.saturating_mul(1000), Ordering::SeqCst);
-    }
-}
-
-impl Clock for FakeClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+use model::time::ManualClock;
 
 struct MockLeaseStore {
     lease: Option<Lease>,
@@ -325,7 +305,7 @@ async fn assert_failover(observation_latency: Duration) {
         client_a,
         config.clone(),
         HttpClient::new(HttpClientConfig::default()).expect("client"),
-        FakeClock::new_ms(1_700_000_000_000),
+        ManualClock::arc(1_700_000_000_000),
     );
     let runtime_b = OperatorRuntime::with_clock(
         client_b,
@@ -334,7 +314,7 @@ async fn assert_failover(observation_latency: Duration) {
             ..config
         },
         HttpClient::new(HttpClientConfig::default()).expect("client"),
-        FakeClock::new_ms(1_800_000_000_000),
+        ManualClock::arc(1_800_000_000_000),
     );
 
     let stop_a = stop_rx.clone();
@@ -441,7 +421,7 @@ async fn leader_election_recovers_after_committed_write_times_out_past_combined_
         client_a,
         config.clone(),
         HttpClient::new(HttpClientConfig::default()).expect("client"),
-        FakeClock::new_ms(1_700_000_000_000),
+        ManualClock::arc(1_700_000_000_000),
     );
     let runtime_b = OperatorRuntime::with_clock(
         client_b,
@@ -450,7 +430,7 @@ async fn leader_election_recovers_after_committed_write_times_out_past_combined_
             ..config
         },
         HttpClient::new(HttpClientConfig::default()).expect("client"),
-        FakeClock::new_ms(1_800_000_000_000),
+        ManualClock::arc(1_800_000_000_000),
     );
 
     let started = Instant::now();
@@ -579,7 +559,7 @@ async fn leader_election_does_not_extend_unadoptable_lease_without_active_leader
         client_a,
         config.clone(),
         HttpClient::new(HttpClientConfig::default()).expect("client"),
-        FakeClock::new_ms(1_700_000_000_000),
+        ManualClock::arc(1_700_000_000_000),
     );
     let runtime_b = OperatorRuntime::with_clock(
         client_b,
@@ -588,7 +568,7 @@ async fn leader_election_does_not_extend_unadoptable_lease_without_active_leader
             ..config
         },
         HttpClient::new(HttpClientConfig::default()).expect("client"),
-        FakeClock::new_ms(1_800_000_000_000),
+        ManualClock::arc(1_800_000_000_000),
     );
 
     let stop_a = stop_rx.clone();
@@ -726,7 +706,7 @@ async fn token_request_targets_gamja_stack_with_audience_and_maps_errors() {
         },
     ));
 
-    let clock = FakeClock::new_ms(1_700_000_000_000);
+    let clock = ManualClock::arc(1_700_000_000_000);
     let creds = NamespaceCredentials::with_clock(
         kube_client,
         HttpClient::new(HttpClientConfig::default()).expect("http client"),
@@ -1496,7 +1476,7 @@ fn scrape_escapes_counter_and_cumulative_histogram_labels() {
 #[tokio::test]
 async fn identity_cache_refreshes_ties_and_expires_at_one_hour() -> Result<()> {
     let (service, _handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
-    let clock = FakeClock::new_ms(0);
+    let clock = ManualClock::arc(0);
     let cache = NamespaceCredentials::with_clock(
         Client::new(service, "gamja-system"),
         HttpClient::new(HttpClientConfig::default())?,

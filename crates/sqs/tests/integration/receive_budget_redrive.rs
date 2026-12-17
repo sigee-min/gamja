@@ -22,10 +22,7 @@ use sqs::{
 };
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 use table::engine::TableEngine;
 use transport::{
@@ -35,24 +32,7 @@ use volume::{Limits, Store, device::Group};
 
 use contracts::test_support::ContentSlab;
 
-struct ManualClock(AtomicU64);
-
-impl ManualClock {
-    fn new(start_ms: u64) -> Self {
-        Self(AtomicU64::new(start_ms))
-    }
-
-    fn advance_secs(&self, secs: u64) {
-        self.0
-            .fetch_add(secs.saturating_mul(1_000), Ordering::SeqCst);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+use model::time::ManualClock;
 
 fn start_real_sqs_rpc_harness() -> (
     tempfile::TempDir,

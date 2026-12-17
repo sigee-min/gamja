@@ -25,6 +25,7 @@ serde = { workspace = true, features = ["derive"] }
 zstd = { workspace = true, features = ["rust-backend"], optional = true }
 
 [dev-dependencies]
+model = { path = "../model", features = ["test-support"] }
 serde_json.workspace = true
 tempfile.workspace = true
 volume = { path = "../volume", features = ["test-fast-sync"] }

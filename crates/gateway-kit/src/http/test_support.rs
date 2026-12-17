@@ -15,10 +15,9 @@ use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop};
+use pki::{PeerRole, test_support::TestPki};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::net::TcpStream;
 
 /// Serve a case-local HTTP/1 peer. Handlers receive the bound address for discovery URLs.
@@ -63,11 +62,7 @@ where
     (addr, task)
 }
 /// Throwaway cluster CA issuing role-specific leaves (`localhost` / `127.0.0.1` SANs).
-pub struct ClusterTestPki {
-    ca: CaAuthority,
-    ca_pem: String,
-    serial: AtomicU64,
-}
+pub struct ClusterTestPki(TestPki);
 
 impl Default for ClusterTestPki {
     fn default() -> Self {
@@ -77,48 +72,28 @@ impl Default for ClusterTestPki {
 
 impl ClusterTestPki {
     pub fn new() -> Self {
-        let (mat, ca) = CaAuthority::generate("gateway-kit-test", model::time::now_secs()).unwrap();
-        Self {
-            ca,
-            ca_pem: mat.cert_pem,
-            serial: AtomicU64::new(100),
-        }
+        Self(TestPki::generate("gateway-kit-test").unwrap())
     }
 
     /// The cluster CA certificate (PEM).
     pub fn ca_pem(&self) -> &str {
-        &self.ca_pem
+        self.0.ca_pem()
     }
 
     /// Issue a `role` leaf `(cert_pem, key_pem)` with `localhost` / `127.0.0.1` SANs.
     pub fn leaf(&self, role: PeerRole, node_id: &str) -> (String, String) {
-        let kp = generate_keypair_and_pop(|_| b"gateway-kit-test-pop".to_vec()).unwrap();
-        let leaf = self
-            .ca
-            .sign_leaf(&LeafCertSpec {
-                serial: self.serial.fetch_add(1, Ordering::Relaxed),
-                role,
-                node_id,
-                dns_names: &["localhost".to_owned()],
-                ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-                pubkey_sec1: &kp.pubkey_sec1,
-                ttl_secs: LEAF_CERT_TTL_SECS,
-                now_unix_secs: model::time::now_secs(),
-            })
-            .unwrap();
-        (leaf.cert_pem, kp.key_pem.to_string())
+        self.0.issue(role, node_id).unwrap()
     }
 
     pub fn leaf_bytes(&self, role: PeerRole, node_id: &str) -> (Vec<u8>, Vec<u8>) {
-        let (cert, key) = self.leaf(role, node_id);
-        (cert.into_bytes(), key.into_bytes())
+        self.0.issue_bytes(role, node_id).unwrap()
     }
 
     /// A [`ClusterTlsSlot`] (listener acceptor + client connector) presenting a `role` leaf.
     pub fn slot(&self, role: PeerRole, node_id: &str) -> ClusterTlsSlot {
         let (cert, key) = self.leaf(role, node_id);
         super::ClusterTlsReloader::new()
-            .install_material(cert.as_bytes(), key.as_bytes(), self.ca_pem.as_bytes())
+            .install_material(cert.as_bytes(), key.as_bytes(), self.0.ca_bytes())
             .unwrap()
     }
 }
@@ -141,6 +116,24 @@ pub fn cluster_peer_http_client(
         ..Default::default()
     })
     .unwrap()
+}
+
+/// Issue a `role` leaf on `pki` and return an HTTP/1.1 cluster-peer client for it.
+pub fn peer_http_client(
+    pki: &TestPki,
+    role: PeerRole,
+    node_id: &str,
+) -> transport::http_client::HttpClient {
+    let (cert, key) = pki.issue_bytes(role, node_id).unwrap();
+    cluster_peer_http_client(&cert, &key, pki.ca_bytes())
+}
+
+/// Issue a `role` leaf on `pki` and install it into a [`ClusterTlsSlot`].
+pub fn peer_tls_slot(pki: &TestPki, role: PeerRole, node_id: &str) -> ClusterTlsSlot {
+    let (cert, key) = pki.issue_bytes(role, node_id).unwrap();
+    super::ClusterTlsReloader::new()
+        .install_material(&cert, &key, pki.ca_bytes())
+        .unwrap()
 }
 
 /// Dial one HTTP/2 mTLS connection with `client` (SNI `localhost`, ALPN `h2` asserted).

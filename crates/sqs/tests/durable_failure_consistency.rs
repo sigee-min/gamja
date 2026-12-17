@@ -19,14 +19,7 @@ use sqs::{
         wheel::TimingWheel,
     },
 };
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::Notify;
 use volume::{KvOp, Limits, Store, device::Group};
 
@@ -34,13 +27,7 @@ const VIS_SECS: u32 = 30;
 /// Large enough to spill to `SlabPort`, so payload release and read failures are observable.
 const BODY_BYTES: usize = 5 * 1024;
 
-struct ManualClock(AtomicU64);
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+use model::time::ManualClock;
 
 /// Refcounted slab whose reads can be failed on demand.
 use contracts::test_support::ContentSlab;
@@ -72,7 +59,7 @@ impl Harness {
             store,
             slab: Arc::new(ContentSlab::tracking_attempts()),
             writes: Arc::new(LocalDurability::default()),
-            clock: Arc::new(ManualClock(AtomicU64::new(now))),
+            clock: ManualClock::arc(now),
             queue: make_queue(name, fifo, now),
         }
     }
@@ -125,7 +112,7 @@ impl Harness {
     }
 
     fn advance_secs(&self, secs: u64) {
-        self.clock.0.fetch_add(secs * 1000, Ordering::SeqCst);
+        self.clock.advance_secs(secs);
     }
 
     /// Fire every due timer of `wheel` against `rt`, returning how many fired.

@@ -10,10 +10,13 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::{MockClock, RealKvTable};
-use contracts::table::{AttributeValue, QueryReq, QueryResp, TableId, TablePort};
+use contracts::{
+    table::{AttributeValue, TableId, TablePort},
+    test_support::HookedTable,
+};
 use kvstore::pubsub::{PubSubBroker, PubSubConfig, PubSubScope, channel_stripe, pubsub_pk};
 use kvstore::resp::RespValue;
-use model::{Error, Result};
+use model::Error;
 use tokio::sync::oneshot;
 
 const TABLE_ID: TableId = TableId(9004);
@@ -27,7 +30,7 @@ const MODE_INVALID_ARG: u8 = 4;
 const MODE_MIXED_STRIPES: u8 = 5;
 
 struct FaultingTablePort {
-    inner: RealKvTable,
+    inner: Arc<RealKvTable>,
     mode: AtomicU8,
     fail_remaining: AtomicUsize,
     query_attempts: AtomicUsize,
@@ -37,7 +40,7 @@ struct FaultingTablePort {
 impl FaultingTablePort {
     fn new(mode: u8, fail_count: usize) -> Self {
         Self {
-            inner: RealKvTable::new(),
+            inner: Arc::new(RealKvTable::new()),
             mode: AtomicU8::new(mode),
             fail_remaining: AtomicUsize::new(fail_count),
             query_attempts: AtomicUsize::new(0),
@@ -53,57 +56,60 @@ impl FaultingTablePort {
     fn query_attempts(&self) -> usize {
         self.query_attempts.load(Ordering::SeqCst)
     }
-}
 
-impl contracts::test_support::TestTablePort for FaultingTablePort {
-    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-        Some(&self.inner)
-    }
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        let previous = self.query_attempts.fetch_add(1, Ordering::SeqCst);
-        if previous > 0
-            && let Some(gate) = &self.query_gate
-        {
-            let (release, wait) = oneshot::channel();
-            if gate.blocking_send(release).is_ok() {
-                let _ = wait.blocking_recv();
-            }
-        }
-        let mode = match self.mode.load(Ordering::SeqCst) {
-            MODE_MIXED_STRIPES => {
-                let pk = req.key_condition.expr_attr_values.get(":pk");
-                if pk == Some(&AttributeValue::S(pubsub_pk("tenant-a", "default", 0, 0))) {
-                    MODE_ALWAYS_RESOURCE_EXHAUSTED
-                } else if pk == Some(&AttributeValue::S(pubsub_pk("tenant-a", "default", 0, 1))) {
-                    MODE_BACKEND_ERROR
-                } else {
-                    MODE_OK
+    fn table_port(self: &Arc<Self>) -> Arc<dyn TablePort> {
+        let s = Arc::clone(self);
+        Arc::new(
+            HookedTable::new(self.inner.clone()).on_query(move |port, req| {
+                let previous = s.query_attempts.fetch_add(1, Ordering::SeqCst);
+                if previous > 0
+                    && let Some(gate) = &s.query_gate
+                {
+                    let (release, wait) = oneshot::channel();
+                    if gate.blocking_send(release).is_ok() {
+                        let _ = wait.blocking_recv();
+                    }
                 }
-            }
-            mode => mode,
-        };
-        match mode {
-            MODE_OK => TablePort::query(&self.inner, req),
-            MODE_RESOURCE_EXHAUSTED_N => {
-                let prev =
-                    self.fail_remaining
-                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1));
-                if prev.is_ok() {
-                    Err(Error::ResourceExhausted("RPC workers are busy".into()))
-                } else {
-                    TablePort::query(&self.inner, req)
+                let mode = match s.mode.load(Ordering::SeqCst) {
+                    MODE_MIXED_STRIPES => {
+                        let pk = req.key_condition.expr_attr_values.get(":pk");
+                        if pk == Some(&AttributeValue::S(pubsub_pk("tenant-a", "default", 0, 0))) {
+                            MODE_ALWAYS_RESOURCE_EXHAUSTED
+                        } else if pk
+                            == Some(&AttributeValue::S(pubsub_pk("tenant-a", "default", 0, 1)))
+                        {
+                            MODE_BACKEND_ERROR
+                        } else {
+                            MODE_OK
+                        }
+                    }
+                    mode => mode,
+                };
+                match mode {
+                    MODE_OK => port.query(req),
+                    MODE_RESOURCE_EXHAUSTED_N => {
+                        let prev =
+                            s.fail_remaining
+                                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                                    v.checked_sub(1)
+                                });
+                        if prev.is_ok() {
+                            Err(Error::ResourceExhausted("RPC workers are busy".into()))
+                        } else {
+                            port.query(req)
+                        }
+                    }
+                    MODE_ALWAYS_RESOURCE_EXHAUSTED => {
+                        Err(Error::ResourceExhausted("RPC workers are busy".into()))
+                    }
+                    MODE_BACKEND_ERROR => Err(Error::backend_message("storage engine failure")),
+                    MODE_INVALID_ARG => Err(Error::InvalidArgument("bad key expression".into())),
+                    _ => port.query(req),
                 }
-            }
-            MODE_ALWAYS_RESOURCE_EXHAUSTED => {
-                Err(Error::ResourceExhausted("RPC workers are busy".into()))
-            }
-            MODE_BACKEND_ERROR => Err(Error::backend_message("storage engine failure")),
-            MODE_INVALID_ARG => Err(Error::InvalidArgument("bad key expression".into())),
-            _ => TablePort::query(&self.inner, req),
-        }
+            }),
+        )
     }
 }
-contracts::test_support::impl_table_port!(FaultingTablePort);
 
 fn broker_with(
     table: &Arc<FaultingTablePort>,
@@ -114,7 +120,7 @@ fn broker_with(
     cfg.poll_interval = Duration::from_millis(20);
     cfg.poll_jitter_bps = 2_000;
     tune(&mut cfg);
-    PubSubBroker::new(cfg, Arc::clone(table) as _, Arc::clone(clock) as _)
+    PubSubBroker::new(cfg, table.table_port(), Arc::clone(clock) as _)
 }
 
 #[tokio::test]

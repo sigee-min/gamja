@@ -146,7 +146,7 @@ pub(crate) fn canonical_key_bytes(key: &TableKey) -> Result<Vec<u8>, DynamoError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{MapCluster, TestTablePort, impl_table_port, make_schema, split_dir};
+    use crate::test_support::{MapCluster, make_schema, split_dir};
     use contracts::table::{
         AttributeValue, BatchGetResp, BatchGetTableItems, CompactVectorsReq, CompactVectorsResp,
         HybridQueryReq, HybridQueryResp, KeyScalar, MultiVectorQueryReq, MultiVectorQueryResp,
@@ -299,51 +299,42 @@ mod tests {
         assert!(err.message.contains("scatter-gather worker panicked"));
     }
 
-    struct LargeWinners {
-        payload: usize,
-        grants: parking_lot::Mutex<Vec<usize>>,
-    }
-
-    impl TestTablePort for LargeWinners {
-        fn batch_get(&self, req: &BatchGetReq) -> ModelResult<BatchGetResp> {
-            use contracts::table::{MAX_ITEM_BYTES, codec::BatchGetBudget};
-            self.grants.lock().push(req.page_bytes.unwrap() as usize);
-            let mut budget = BatchGetBudget::new(req, MAX_ITEM_BYTES, usize::MAX)?;
-            let mut row = mk_item("winner");
-            row.insert("body".into(), AttributeValue::B(vec![7; self.payload]));
-            let cost = BatchGetBudget::item_bytes(&row)?;
-            let mut tables = Vec::new();
-            for entry in &req.tables {
-                let admitted = !budget.stopped() && budget.admit(cost)?;
-                tables.push(BatchGetTableItems {
-                    table_id: entry.table_id,
-                    items: if admitted { vec![row.clone()] } else { vec![] },
-                    unprocessed_keys: if admitted { vec![] } else { entry.keys.clone() },
-                });
-            }
-            Ok(BatchGetResp { tables })
-        }
-    }
-    impl_table_port!(LargeWinners, scan);
-
     #[test]
     fn large_hydration_pages_exhaust_shared_result_budget() {
         let schema = make_schema(1, "docs", false, 0, 0);
         for (count, payload) in [(100, 300 * 1024), (140, 200 * 1024)] {
-            let port = Arc::new(LargeWinners {
-                payload,
-                grants: Default::default(),
-            });
+            let grants = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let grants_hook = Arc::clone(&grants);
+            let port = Arc::new(
+                contracts::test_support::HookedTable::default().on_batch_get(move |_, req| {
+                    use contracts::table::{MAX_ITEM_BYTES, codec::BatchGetBudget};
+                    grants_hook.lock().push(req.page_bytes.unwrap() as usize);
+                    let mut budget = BatchGetBudget::new(req, MAX_ITEM_BYTES, usize::MAX)?;
+                    let mut row = mk_item("winner");
+                    row.insert("body".into(), AttributeValue::B(vec![7; payload]));
+                    let cost = BatchGetBudget::item_bytes(&row)?;
+                    let mut tables = Vec::new();
+                    for entry in &req.tables {
+                        let admitted = !budget.stopped() && budget.admit(cost)?;
+                        tables.push(BatchGetTableItems {
+                            table_id: entry.table_id,
+                            items: if admitted { vec![row.clone()] } else { vec![] },
+                            unprocessed_keys: if admitted { vec![] } else { entry.keys.clone() },
+                        });
+                    }
+                    Ok(BatchGetResp { tables })
+                }),
+            );
             let exec = MapCluster::with_ports(
                 Some(schema.clone()),
                 Some(split_dir(schema.id, 1, &[])),
-                BTreeMap::from([(PartitionId(1), port.clone())]),
+                BTreeMap::from([(PartitionId(1), port)]),
             );
             let keys: Vec<_> = (0..count).map(|n| pk_key(&format!("winner-{n}"))).collect();
             let err = hydrate_missing_items(&schema, &keys, true, Some("vec"), exec.as_ref())
                 .unwrap_err();
             assert!(err.message.contains("size limit"), "{err:?}");
-            let grants = port.grants.lock();
+            let grants = grants.lock();
             assert!(
                 grants
                     .iter()
@@ -355,41 +346,41 @@ mod tests {
         }
     }
 
-    struct MockHydratePort {
+    fn hydrate_port(
         items: BTreeMap<String, Item>,
-        fail_moved_once: AtomicBool,
+        fail_moved_once: bool,
         panic_batch: bool,
+    ) -> Arc<contracts::test_support::HookedTable> {
+        let fail_moved_once = AtomicBool::new(fail_moved_once);
+        Arc::new(
+            contracts::test_support::HookedTable::default().on_batch_get(move |_, req| {
+                if panic_batch {
+                    panic!("simulated hydration worker panic");
+                }
+                if fail_moved_once.swap(false, Ordering::AcqRel) {
+                    return Err(partition_out_of_split_range(TableId(1), 1));
+                }
+                Ok(BatchGetResp {
+                    tables: req
+                        .tables
+                        .iter()
+                        .map(|t| BatchGetTableItems {
+                            table_id: t.table_id,
+                            items: t
+                                .keys
+                                .iter()
+                                .filter_map(|k| match &k.pk {
+                                    KeyScalar::String(pk) => items.get(pk).cloned(),
+                                    _ => None,
+                                })
+                                .collect(),
+                            unprocessed_keys: Vec::new(),
+                        })
+                        .collect(),
+                })
+            }),
+        )
     }
-
-    impl TestTablePort for MockHydratePort {
-        fn batch_get(&self, req: &BatchGetReq) -> ModelResult<BatchGetResp> {
-            if self.panic_batch {
-                panic!("simulated hydration worker panic");
-            }
-            if self.fail_moved_once.swap(false, Ordering::AcqRel) {
-                return Err(partition_out_of_split_range(TableId(1), 1));
-            }
-            Ok(BatchGetResp {
-                tables: req
-                    .tables
-                    .iter()
-                    .map(|t| BatchGetTableItems {
-                        table_id: t.table_id,
-                        items: t
-                            .keys
-                            .iter()
-                            .filter_map(|k| match &k.pk {
-                                KeyScalar::String(pk) => self.items.get(pk).cloned(),
-                                _ => None,
-                            })
-                            .collect(),
-                        unprocessed_keys: Vec::new(),
-                    })
-                    .collect(),
-            })
-        }
-    }
-    impl_table_port!(MockHydratePort, scan);
 
     fn mk_item(pk: &str) -> Item {
         BTreeMap::from([
@@ -410,16 +401,16 @@ mod tests {
     fn hydrate_missing_items_handles_parallel_move_and_panic() {
         let schema = make_schema(1, "docs", false, 0, 0);
         let dir = split_dir(TableId(1), 1, &["m"]);
-        let p1 = Arc::new(MockHydratePort {
-            items: BTreeMap::from([("alpha".into(), mk_item("alpha"))]),
-            fail_moved_once: AtomicBool::new(false),
-            panic_batch: false,
-        });
-        let p2 = Arc::new(MockHydratePort {
-            items: BTreeMap::from([("zeta".into(), mk_item("zeta"))]),
-            fail_moved_once: AtomicBool::new(true),
-            panic_batch: false,
-        });
+        let p1 = hydrate_port(
+            BTreeMap::from([("alpha".into(), mk_item("alpha"))]),
+            false,
+            false,
+        );
+        let p2 = hydrate_port(
+            BTreeMap::from([("zeta".into(), mk_item("zeta"))]),
+            true,
+            false,
+        );
         let exec = MapCluster::with_ports(
             Some(schema.clone()),
             Some(dir.clone()),
@@ -438,16 +429,12 @@ mod tests {
         assert!(!zeta.contains_key("vec"));
 
         // Panic during parallel hydration maps to InternalServerError.
-        let p_ok = Arc::new(MockHydratePort {
-            items: BTreeMap::from([("alpha".into(), mk_item("alpha"))]),
-            fail_moved_once: AtomicBool::new(false),
-            panic_batch: false,
-        });
-        let p_panic = Arc::new(MockHydratePort {
-            items: BTreeMap::new(),
-            fail_moved_once: AtomicBool::new(false),
-            panic_batch: true,
-        });
+        let p_ok = hydrate_port(
+            BTreeMap::from([("alpha".into(), mk_item("alpha"))]),
+            false,
+            false,
+        );
+        let p_panic = hydrate_port(BTreeMap::new(), false, true);
         let panic_exec = MapCluster::with_ports(
             Some(schema.clone()),
             Some(dir),

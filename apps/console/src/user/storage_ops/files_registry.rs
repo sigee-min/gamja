@@ -182,10 +182,9 @@ mod tests {
     };
     use contracts::{
         authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind},
-        containers::{Container, Create, Directory as ContainerDirectory, Kind as CK},
+        containers::{Container, Kind as CK},
         test_support::MemFiles,
     };
-    use model::DatasetId;
     use serde_json::json;
     use std::{
         collections::BTreeMap,
@@ -193,27 +192,8 @@ mod tests {
     };
     use transport::{AgentEndpoint, AgentPool};
 
-    struct SingleShareCatalog(Container);
-
-    impl ContainerDirectory for SingleShareCatalog {
-        fn containers(&self, kind: CK) -> model::Result<Vec<Container>> {
-            Ok(if kind == CK::Share {
-                vec![self.0.clone()]
-            } else {
-                Vec::new()
-            })
-        }
-        fn create(&self, _: Create) -> model::Result<Container> {
-            Err(Error::Unauthorized)
-        }
-        fn delete(&self, _: CK, _: &str, _: u64) -> model::Result<()> {
-            Err(Error::Unauthorized)
-        }
-        fn enter(&self, ds: DatasetId) -> model::Result<Box<dyn Send + Sync>> {
-            (ds.0 == self.0.dataset)
-                .then(|| Box::new(()) as Box<dyn Send + Sync>)
-                .ok_or(Error::NotFound)
-        }
+    fn single_share_catalog(container: Container) -> contracts::test_support::MemCatalog {
+        contracts::test_support::MemCatalog::read_only(vec![container]).with_strict_enter(true)
     }
 
     fn seed_role(auth: &Authority, name: &str, policy_json: &str) -> String {
@@ -302,7 +282,7 @@ mod tests {
             .unwrap();
         let _public_dir = files.seed_dir(1, "public").unwrap();
 
-        let share_catalog = Arc::new(SingleShareCatalog(Container {
+        let share_catalog = Arc::new(single_share_catalog(Container {
             kind: CK::Share,
             name: "share-a".into(),
             id: "share-a".into(),

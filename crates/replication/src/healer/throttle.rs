@@ -168,30 +168,12 @@ impl RebalanceThrottle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
-
-    struct ManualClock(AtomicU64);
-
-    impl ManualClock {
-        fn new(ms: u64) -> Arc<Self> {
-            Arc::new(Self(AtomicU64::new(ms)))
-        }
-
-        fn advance_ms(&self, delta: u64) {
-            self.0.fetch_add(delta, Ordering::AcqRel);
-        }
-    }
-
-    impl Clock for ManualClock {
-        fn now_ms(&self) -> u64 {
-            self.0.load(Ordering::Acquire)
-        }
-    }
+    use model::time::ManualClock;
 
     #[test]
     fn rebalance_throttle_uncapped_when_zero_and_enforces_mbps_when_nonzero() -> Result<()> {
         let limit = Arc::new(AtomicU32::new(0));
-        let clock = ManualClock::new(1_000);
+        let clock = ManualClock::arc(1_000);
         let throttle = RebalanceThrottle::new(Arc::clone(&limit), clock.clone());
 
         assert_eq!(throttle.rate_bytes_per_sec(), None);
@@ -222,7 +204,7 @@ mod tests {
     #[test]
     fn rebalance_throttle_rebuilds_bucket_on_live_rate_change_and_honors_stop() -> Result<()> {
         let limit = Arc::new(AtomicU32::new(1));
-        let clock = ManualClock::new(5_000);
+        let clock = ManualClock::arc(5_000);
         let throttle = RebalanceThrottle::new(Arc::clone(&limit), clock.clone());
 
         assert!(throttle.can_spend(1_000_000));

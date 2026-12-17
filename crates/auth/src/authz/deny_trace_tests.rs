@@ -21,7 +21,7 @@ use contracts::{
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, body::Bytes};
-use model::{Result, time::Clock};
+use model::Result;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
@@ -29,25 +29,12 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-struct MockClock(AtomicU64);
-impl MockClock {
-    fn new(ms: u64) -> Self {
-        Self(AtomicU64::new(ms))
-    }
-    fn set_ms(&self, ms: u64) {
-        self.0.store(ms, Ordering::Release);
-    }
-}
-impl Clock for MockClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
-    }
-}
+use model::time::ManualClock as MockClock;
 
 fn trust_all() -> String {
     json!({

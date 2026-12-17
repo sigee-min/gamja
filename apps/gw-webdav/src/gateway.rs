@@ -311,8 +311,8 @@ mod tests {
         },
         table::{
             AttributeValue, EnsurePlatformTablesRequest, KeyCondition, MAX_QUERY_LIMIT,
-            PartitionDirectoryPort, PlatformTableEnsurePort, PutItemReq, QueryReq, QueryResp,
-            ReturnValues, TablePort,
+            PartitionDirectoryPort, PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues,
+            TablePort,
             platform_specs::{auth_sessions_spec, shield_quarantine_spec},
         },
         test_support::MemTable,
@@ -331,37 +331,40 @@ mod tests {
     type TestMtlsPems = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
 
     fn test_mtls_pems() -> Result<TestMtlsPems> {
-        let now = pki::now_secs();
-        let (mat, ca) = pki::CaAuthority::generate("gw-webdav-sec-test", now)?;
-        let dns = ["localhost".to_owned()];
-        let ips = [std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
-        let issue =
-            |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
-                let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
-                let signed = ca.sign_leaf(&pki::LeafCertSpec {
-                    serial,
-                    role,
-                    node_id,
-                    dns_names: &dns,
-                    ip_addrs: &ips,
-                    pubkey_sec1: &kp.pubkey_sec1,
-                    now_unix_secs: now,
-                    ttl_secs: 3600,
-                })?;
-                Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
-            };
-        let (sc, sk) = issue(10, pki::PeerRole::Agent, "agent-1")?;
-        let (cc, ck) = issue(11, pki::PeerRole::GatewayWebdav, "gw-webdav-1")?;
-        Ok((mat.cert_pem.into_bytes(), sc, sk, cc, ck))
+        let pki = pki::test_support::TestPki::generate("gw-webdav-sec-test")?;
+        let (sc, sk) = pki.issue_bytes(pki::PeerRole::Agent, "agent-1")?;
+        let (cc, ck) = pki.issue_bytes(pki::PeerRole::GatewayWebdav, "gw-webdav-1")?;
+        Ok((pki.ca_bytes().to_vec(), sc, sk, cc, ck))
     }
 
     #[derive(Default)]
     struct ToggleTables {
-        inner: MemTable,
+        inner: Arc<MemTable>,
         fail_quarantine: AtomicBool,
     }
 
     impl ToggleTables {
+        fn table_services(self: &Arc<Self>) -> TableServices {
+            let s = Arc::clone(self);
+            let hooked = Arc::new(
+                contracts::test_support::HookedTable::new(self.inner.clone()).on_query(
+                    move |port, req| {
+                        if s.fail_quarantine.load(Ordering::Acquire)
+                            && s.inner
+                                .get_table_schema(req.table_id)
+                                .is_ok_and(|schema| schema.name == "_gamja.shield.quarantine")
+                        {
+                            return Err(Error::backend_message("transient state failure"));
+                        }
+                        port.query(req)
+                    },
+                ),
+            );
+            let mut svc = TableServices::new(hooked);
+            svc.directory = Some(self.inner.clone());
+            svc.platform_ensure = Some(self.inner.clone());
+            svc
+        }
         fn set_quarantine_list(&self, records: &[QuarantinedPrincipal]) -> Result<()> {
             let tid = self
                 .inner
@@ -434,32 +437,10 @@ mod tests {
         }
     }
 
-    impl contracts::test_support::TestTablePort for ToggleTables {
-        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-            Some(&self.inner)
-        }
-        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-            if self.fail_quarantine.load(Ordering::Acquire)
-                && self
-                    .inner
-                    .get_table_schema(req.table_id)
-                    .is_ok_and(|s| s.name == "_gamja.shield.quarantine")
-            {
-                return Err(Error::backend_message("transient state failure"));
-            }
-            self.inner.query(req)
-        }
-    }
-    contracts::test_support::impl_table_port!(ToggleTables);
-
-    contracts::delegate_table_metadata!(ToggleTables, inner);
-
     #[tokio::test]
     async fn sync_security_state_updates_resiliently() -> Result<()> {
         let tables = Arc::new(ToggleTables::default());
-        let mut table_svc = TableServices::new(Arc::clone(&tables) as Arc<dyn TablePort>);
-        table_svc.directory = Some(Arc::clone(&tables) as Arc<dyn PartitionDirectoryPort>);
-        table_svc.platform_ensure = Some(Arc::clone(&tables) as Arc<dyn PlatformTableEnsurePort>);
+        let table_svc = tables.table_services();
         let (ca, sc, sk, cc, ck) = test_mtls_pems()?;
         let agent = start_multiplex_tls(
             ServerConfig::mtls(std::net::SocketAddr::from((
@@ -484,7 +465,7 @@ mod tests {
             Ok(cfg)
         };
         let owner = auth::Authority::new(
-            contracts::table::PlatformTableClient::from_unified(Arc::clone(&tables)),
+            contracts::table::PlatformTableClient::from_unified(Arc::clone(&tables.inner)),
             config()?,
         )
         .await?;

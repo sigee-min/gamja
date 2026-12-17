@@ -2,21 +2,14 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::{ColdConfig, NativeBlockShard, Scope};
 use crate::{Pool, branch::BranchStore, test_support::create_image};
-use bytes::Bytes;
 use contracts::{
     block::{Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
     branch::{BranchId, BranchScope, CreateBranchReq},
     routing::{OwnerEpoch, ShardId},
-    slab::{CompactReport, ExtentPtr, SlabPort},
+    slab::SlabPort,
 };
-use model::{Result, cdc::Sketch};
-use std::{
-    io::Read,
-    sync::{
-        Arc,
-        atomic::{AtomicI64, Ordering},
-    },
-};
+use model::Result;
+use std::sync::{Arc, atomic::Ordering};
 use volume::Limits;
 
 const STRIPES: u32 = 4;
@@ -30,83 +23,34 @@ const ATTACHMENT: Attachment = Attachment {
 
 /// Exact live-reference accounting over a real [`SlabPort`]: `+n` per acquired extent, `-n` per release.
 struct RefCountingSlab {
-    inner: Arc<dyn SlabPort>,
-    live: AtomicI64,
-    applied_tokens: parking_lot::Mutex<std::collections::HashSet<[u8; 32]>>,
-    fail_idempotent: std::sync::atomic::AtomicBool,
+    slab: Arc<contracts::test_support::HookedSlab>,
+    fail_idempotent: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RefCountingSlab {
-    fn acquired(&self, count: usize) {
-        self.live.fetch_add(count as i64, Ordering::SeqCst);
+    fn new(inner: Arc<dyn SlabPort>) -> Self {
+        let fail_idempotent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail = Arc::clone(&fail_idempotent);
+        let slab = Arc::new(
+            contracts::test_support::HookedSlab::new(inner).on_release_idempotent_batch(
+                move |inner, items| {
+                    if fail.load(Ordering::SeqCst) {
+                        return Err(model::Error::OutcomeUnknown(
+                            "injected crash before draining block delete release intents".into(),
+                        ));
+                    }
+                    inner.release_idempotent_batch(items)
+                },
+            ),
+        );
+        Self {
+            slab,
+            fail_idempotent,
+        }
     }
 
     fn live(&self) -> i64 {
-        self.live.load(Ordering::SeqCst)
-    }
-}
-
-impl SlabPort for RefCountingSlab {
-    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        let ptr = self.inner.put(raw)?;
-        self.acquired(1);
-        Ok(ptr)
-    }
-    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        let ptrs = self.inner.put_batch(chunks)?;
-        self.acquired(ptrs.len());
-        Ok(ptrs)
-    }
-    fn put_stream(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        let ptrs = self.inner.put_stream(input)?;
-        self.acquired(ptrs.len());
-        Ok(ptrs)
-    }
-    fn put_aligned(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-        let ptrs = self.inner.put_aligned(raw, frame_bytes)?;
-        self.acquired(ptrs.len());
-        Ok(ptrs)
-    }
-    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        let pinned = self.inner.pin(ptr)?;
-        self.acquired(1);
-        Ok(pinned)
-    }
-    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.inner.get(ptr)
-    }
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        self.inner.get_batch(ptrs)
-    }
-    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-        self.inner.release(ptr)?;
-        self.live.fetch_sub(1, Ordering::SeqCst);
-        Ok(())
-    }
-    fn release_batch(&self, ptrs: &[ExtentPtr]) -> Result<()> {
-        self.inner.release_batch(ptrs)?;
-        self.live.fetch_sub(ptrs.len() as i64, Ordering::SeqCst);
-        Ok(())
-    }
-    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
-        if self.fail_idempotent.load(Ordering::SeqCst) {
-            return Err(model::Error::OutcomeUnknown(
-                "injected crash before draining block delete release intents".into(),
-            ));
-        }
-        self.inner.release_idempotent_batch(items)?;
-        let mut seen = self.applied_tokens.lock();
-        let mut applied_here = 0i64;
-        for &(tok, _) in items {
-            if seen.insert(tok) {
-                applied_here += 1;
-            }
-        }
-        self.live.fetch_sub(applied_here, Ordering::SeqCst);
-        Ok(())
-    }
-    fn compact(&self) -> Result<CompactReport> {
-        self.inner.compact()
+        self.slab.live()
     }
 }
 
@@ -122,7 +66,7 @@ fn tiered_stripes(pool: &Pool, slab: &Arc<RefCountingSlab>) -> Result<Vec<Native
     for stripe in 0..STRIPES {
         let owner = pool
             .block_owner(ShardId(stripe))
-            .with_slab_port(Arc::clone(slab) as Arc<dyn SlabPort>)
+            .with_slab_port(Arc::clone(&slab.slab) as Arc<dyn SlabPort>)
             .with_cold_storage(ColdConfig::new(FRAME, 0)?)?;
         let vol = volume(stripe);
         owner.create_volume(vol, EPOCH, (FRAME * FRAMES_PER_VOLUME) as u64)?;
@@ -172,12 +116,9 @@ fn scope_keys(pool: &Pool, stripe: u32) -> Result<usize> {
 fn open_pool(dir: &tempfile::TempDir) -> Result<(Pool, Arc<RefCountingSlab>)> {
     let img = create_image(dir.path(), "reclaim", 768 << 20, Limits::default())?;
     let pool = Pool::open(&[img], Limits::default())?;
-    let slab = Arc::new(RefCountingSlab {
-        inner: super::tier::test_slab_port_for_store(&pool.raw_store()),
-        live: AtomicI64::new(0),
-        applied_tokens: parking_lot::Mutex::new(std::collections::HashSet::new()),
-        fail_idempotent: std::sync::atomic::AtomicBool::new(false),
-    });
+    let slab = Arc::new(RefCountingSlab::new(super::tier::test_slab_port_for_store(
+        &pool.raw_store(),
+    )));
     Ok((pool, slab))
 }
 
@@ -325,7 +266,7 @@ fn interrupted_cold_frame_reclamation_replays_durable_release_intent_after_resta
     };
     let open_owner = || -> Result<NativeBlockShard> {
         pool.block_owner(shard)
-            .with_slab_port(Arc::clone(&slab) as Arc<dyn SlabPort>)
+            .with_slab_port(slab.slab.clone())
             .with_cold_storage(ColdConfig::new(FRAME, 0)?)
     };
     let owner = open_owner()?;

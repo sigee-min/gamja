@@ -751,36 +751,6 @@ async fn role_change_after_read_keeps_invocation_and_dispatch_pinned() {
 mod checkpoint_failure {
     use super::*;
     use contracts::table::*;
-    use model::Result;
-
-    struct Fault {
-        inner: Arc<MemTable>,
-        writes: Mutex<Vec<String>>,
-        fail_at: usize,
-    }
-
-    impl contracts::test_support::TestTablePort for Fault {
-        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-            Some(self.inner.as_ref())
-        }
-        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-            for action in &req.items {
-                if let TransactWriteAction::Put { item, .. } = action.as_ref()
-                    && let Some(AttributeValue::S(next)) = item.get("next_sequence_number")
-                {
-                    let mut writes = self.writes.lock();
-                    writes.push(next.clone());
-                    if writes.len() == self.fail_at {
-                        return Err(model::Error::backend_message(
-                            "transient checkpoint failure",
-                        ));
-                    }
-                }
-            }
-            self.inner.transact_write(req)
-        }
-    }
-    contracts::test_support::impl_table_port!(Fault);
 
     #[tokio::test]
     async fn bisected_partial_failure_resumes_only_uncommitted_work() {
@@ -788,11 +758,29 @@ mod checkpoint_failure {
             let b = Arc::new(Bridge::default());
             b.0.lock().high[0] = 4;
             let inner = Arc::new(MemTable::new());
-            let fault = Arc::new(Fault {
-                inner: inner.clone(),
-                writes: Mutex::default(),
-                fail_at,
-            });
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let writes_hook = Arc::clone(&writes);
+            let fault = Arc::new(
+                contracts::test_support::HookedTable::new(inner.clone()).on_transact_write(
+                    move |port, req| {
+                        for action in &req.items {
+                            if let TransactWriteAction::Put { item, .. } = action.as_ref()
+                                && let Some(AttributeValue::S(next)) =
+                                    item.get("next_sequence_number")
+                            {
+                                let mut w = writes_hook.lock();
+                                w.push(next.clone());
+                                if w.len() == fail_at {
+                                    return Err(model::Error::backend_message(
+                                        "transient checkpoint failure",
+                                    ));
+                                }
+                            }
+                        }
+                        port.transact_write(req)
+                    },
+                ),
+            );
             let s = service(&b, PlatformTableClient::new(fault.clone(), inner));
             let id = create(
                 &s,
@@ -823,7 +811,7 @@ mod checkpoint_failure {
                 matches!(result, PollOutcome::Processed { .. }),
                 "{result:?}"
             );
-            assert_eq!(*fault.writes.lock(), expected);
+            assert_eq!(*writes.lock(), expected);
             assert_eq!(poll(&s, &id, "one").await, PollOutcome::Idle);
             assert_eq!(
                 events(&s),

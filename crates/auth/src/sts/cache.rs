@@ -399,23 +399,7 @@ mod tests {
     use contracts::authz::{AuthMethod, AuthenticatedPrincipalSpec, PrincipalKind};
     use model::cache::DEFAULT_SHARDS;
 
-    struct AtomicClock(AtomicU64);
-
-    impl AtomicClock {
-        fn new(ms: u64) -> Arc<Self> {
-            Arc::new(Self(AtomicU64::new(ms)))
-        }
-
-        fn advance(&self, delta_ms: u64) {
-            self.0.fetch_add(delta_ms, Ordering::AcqRel);
-        }
-    }
-
-    impl Clock for AtomicClock {
-        fn now_ms(&self) -> u64 {
-            self.0.load(Ordering::Acquire)
-        }
-    }
+    use model::time::ManualClock;
 
     fn session_with_payload(
         ak: &str,
@@ -492,7 +476,7 @@ mod tests {
 
     #[test]
     fn signing_session_cache_weights_policy_identity_and_principal_payload() {
-        let clock = AtomicClock::new(10_000);
+        let clock = ManualClock::arc(10_000);
         let cache = StsSessionCache::with_ttl_and_clock(
             MAX_STS_SESSION_CACHE_CAPACITY as u64,
             STS_SESSION_CACHE_TTL,
@@ -550,7 +534,7 @@ mod tests {
     #[test]
     fn signing_session_cache_count_and_oversized_admission_boundaries() {
         let role = "arn:aws:iam::123456789012:role/a";
-        let clock = AtomicClock::new(10_000);
+        let clock = ManualClock::arc(10_000);
         let cache = StsSessionCache::with_ttl_and_clock(1, STS_SESSION_CACHE_TTL, clock.clone());
         for i in 0..256 {
             let access = format!("AKIA{i:016X}");
@@ -602,7 +586,7 @@ mod tests {
         assert!(cache.get(access).is_none());
         assert_eq!(cache.cache.used_bytes(), 0);
         cache.insert_if_epoch(access, Arc::new(session(access, role)), cache.epoch());
-        clock.advance(STS_SESSION_CACHE_TTL.as_millis() as u64);
+        clock.advance_ms(STS_SESSION_CACHE_TTL.as_millis() as u64);
         assert!(cache.get(access).is_none());
         assert_eq!(cache.cache.used_bytes(), 0);
         cache.insert_if_epoch(access, Arc::new(session(access, role)), cache.epoch());
@@ -676,15 +660,15 @@ mod tests {
         assert!(cache.len() <= cache.capacity());
 
         // Deterministic TTL expiration backed by the injected clock.
-        let clock = AtomicClock::new(10_000);
+        let clock = ManualClock::arc(10_000);
         let ttl_cache =
             StsSessionCache::with_ttl_and_clock(64, Duration::from_millis(500), clock.clone());
         let ak = "ASIA00000000000000FF";
         ttl_cache.insert_if_epoch(ak, mk(ak, role_a), ttl_cache.epoch());
         assert!(ttl_cache.get(ak).is_some());
-        clock.advance(499);
+        clock.advance_ms(499);
         assert!(ttl_cache.get(ak).is_some());
-        clock.advance(1);
+        clock.advance_ms(1);
         assert!(ttl_cache.get(ak).is_none());
     }
 }

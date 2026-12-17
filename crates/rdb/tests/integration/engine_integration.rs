@@ -1000,24 +1000,7 @@ impl rdb::RdbStoreRouter for MultiShardRouter {
     }
 }
 
-struct AtomicTestClock(std::sync::atomic::AtomicU64);
-
-impl AtomicTestClock {
-    fn new(ms: u64) -> Self {
-        Self(std::sync::atomic::AtomicU64::new(ms))
-    }
-
-    fn advance(&self, delta_ms: u64) {
-        self.0
-            .fetch_add(delta_ms, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-impl model::time::Clock for AtomicTestClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
-    }
-}
+use model::time::ManualClock;
 
 #[tokio::test]
 async fn tx_manager_commit_seq_survives_restart_monotonically_across_four_shards() {
@@ -1135,7 +1118,7 @@ async fn tx_manager_reaps_abandoned_idle_txs_releasing_locks_and_toast_and_caps_
     ));
     let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
     let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
-    let clock = Arc::new(AtomicTestClock::new(10_000));
+    let clock = ManualClock::arc(10_000);
     let cfg = RdbConfig {
         max_active_txs: 2,
         idle_in_transaction_timeout_ms: 5_000,
@@ -1215,7 +1198,7 @@ async fn tx_manager_reaps_abandoned_idle_txs_releasing_locks_and_toast_and_caps_
     );
 
     // Advance deterministic clock past idle_in_transaction_timeout_ms (5s): reap releases tx1 & tx2!
-    clock.advance(6_000);
+    clock.advance_ms(6_000);
     let reaped = engine.reap_idle_transactions();
     assert_eq!(reaped, 2);
     assert_eq!(engine.tx_manager().active_tx_count(), 0);

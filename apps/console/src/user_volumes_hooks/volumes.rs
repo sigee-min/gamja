@@ -1034,28 +1034,7 @@ mod tests {
 
     #[tokio::test]
     async fn owner_table_storage_errors_remain_observable_on_console_volume_paths() {
-        use contracts::{
-            table::{GetItemReq, GetItemResp, PlatformTableClient, QueryReq, QueryResp},
-            test_support::MemTable,
-        };
-
-        struct FailingReadOwnerTable {
-            inner: MemTable,
-            make_err: fn() -> Error,
-        }
-        contracts::delegate_platform_ensure!(FailingReadOwnerTable, inner);
-        impl contracts::test_support::TestTablePort for FailingReadOwnerTable {
-            fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-                Some(&self.inner)
-            }
-            fn query(&self, _req: &QueryReq) -> Result<QueryResp> {
-                Err((self.make_err)())
-            }
-            fn get_item(&self, _req: &GetItemReq) -> Result<GetItemResp> {
-                Err((self.make_err)())
-            }
-        }
-        contracts::test_support::impl_table_port!(FailingReadOwnerTable);
+        use contracts::test_support::{HookedTable, MemTable};
 
         let vol_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
         for (label, make_err, expected_status) in [
@@ -1070,11 +1049,11 @@ mod tests {
                 http::StatusCode::TOO_MANY_REQUESTS,
             ),
         ] {
-            let table = Arc::new(FailingReadOwnerTable {
-                inner: MemTable::new(),
-                make_err,
-            });
-            let tables = PlatformTableClient::new(table.clone(), table);
+            let mem = Arc::new(MemTable::new());
+            let tables = HookedTable::new(mem.clone())
+                .on_query(move |_, _| Err(make_err()))
+                .on_get(move |_, _| Err(make_err()))
+                .platform_client(mem);
             let backend = Arc::new(MockBlockBranchStore {
                 volumes: Mutex::new(BTreeMap::new()),
                 branches: Mutex::new(Vec::new()),

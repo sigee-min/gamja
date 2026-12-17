@@ -3,9 +3,9 @@ use crate::support::{
 };
 use contracts::{
     table::{
-        AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, GetItemReq, GetItemResp,
-        KeyCondition, KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, PutItemReq, QueryReq,
-        ReturnValues, TableId, TableKey, TablePort,
+        AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, GetItemReq, KeyCondition,
+        KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, PutItemReq, QueryReq, ReturnValues,
+        TableId, TableKey,
         platform_specs::{registry_manifests_spec, registry_tags_spec},
     },
     test_support::{MemObjects, MemTable},
@@ -1204,32 +1204,25 @@ async fn ecr_force_delete_preserves_ambiguous_uploads_beyond_max_query_limit() {
     srv.stop().await;
 }
 
-#[derive(Default)]
-struct FaultTables {
-    inner: MemTable,
-    fail_get_table: parking_lot::Mutex<Option<TableId>>,
-}
-
-impl contracts::test_support::TestTablePort for FaultTables {
-    fn delegate(&self) -> Option<&dyn TablePort> {
-        Some(&self.inner)
-    }
-
-    fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
-        if *self.fail_get_table.lock() == Some(req.table_id) {
-            return Err(model::Error::backend_message(
-                "injected-secret-table-read-failure",
-            ));
-        }
-        self.inner.get_item(req)
-    }
-}
-contracts::test_support::impl_table_port!(FaultTables);
-contracts::delegate_table_metadata!(FaultTables, inner);
-
-async fn seed_fault_repo() -> (Running, Arc<FaultTables>, String, Vec<u8>) {
-    let tables = Arc::new(FaultTables::default());
-    let client = PlatformTableClient::from_unified(Arc::clone(&tables));
+async fn seed_fault_repo() -> (
+    Running,
+    Arc<parking_lot::Mutex<Option<TableId>>>,
+    String,
+    Vec<u8>,
+) {
+    let mem = Arc::new(MemTable::new());
+    let fail_get_table = Arc::new(parking_lot::Mutex::new(None));
+    let fail = Arc::clone(&fail_get_table);
+    let client = contracts::test_support::HookedTable::new(mem.clone())
+        .on_get(move |port, req| {
+            if *fail.lock() == Some(req.table_id) {
+                return Err(model::Error::backend_message(
+                    "injected-secret-table-read-failure",
+                ));
+            }
+            port.get_item(req)
+        })
+        .platform_client(mem);
     let srv = Running::with_stores(Arc::new(MemObjects::new()), client, |_| {}).await;
     let (status, _, _) = ecr_call(
         &srv,
@@ -1249,7 +1242,7 @@ async fn seed_fault_repo() -> (Running, Arc<FaultTables>, String, Vec<u8>) {
         srv.put_manifest("fault/app", "v1", &manifest).await.status,
         201
     );
-    (srv, tables, digest, manifest)
+    (srv, fail_get_table, digest, manifest)
 }
 
 fn assert_server_exception(
@@ -1311,7 +1304,7 @@ async fn ecr_image_lookups_propagate_injected_storage_errors() {
         for (action, actor) in ops {
             for &(id_kind, id) in fault.ids {
                 let case = format!("{}/{action}/{id_kind}", fault.name);
-                *tables.fail_get_table.lock() = Some(fault.table_id);
+                *tables.lock() = Some(fault.table_id);
                 let (status, ct, body) = ecr_call(
                     &srv,
                     action,
@@ -1319,7 +1312,7 @@ async fn ecr_image_lookups_propagate_injected_storage_errors() {
                     Some(actor),
                 )
                 .await;
-                *tables.fail_get_table.lock() = None;
+                *tables.lock() = None;
                 assert_server_exception(
                     &case,
                     status,

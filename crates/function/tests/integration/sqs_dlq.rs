@@ -8,10 +8,7 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 
 use contracts::sqs::{
@@ -73,17 +70,7 @@ mod real_storage {
     // Test messages fit inline; a slab allocation would indicate the fixture is no longer small.
     use contracts::test_support::InlineOnly;
 
-    struct ManualClock(AtomicU64);
-    impl Clock for ManualClock {
-        fn now_ms(&self) -> u64 {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
-    impl ManualClock {
-        fn advance(&self, delta: u64) {
-            self.0.fetch_add(delta, Ordering::SeqCst);
-        }
-    }
+    use model::time::ManualClock;
 
     type Gate = (tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>);
     #[derive(Default)]
@@ -134,39 +121,19 @@ mod real_storage {
         }
     }
 
-    struct NotifyingTable {
+    fn notifying_table(
         inner: Arc<TableEngine>,
         move_task_updated: Arc<tokio::sync::Notify>,
-    }
-    impl contracts::test_support::TestTablePort for NotifyingTable {
-        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-            Some(self.inner.as_ref())
-        }
-        fn put_item(
-            &self,
-            req: &contracts::table::PutItemReq,
-        ) -> Result<contracts::table::PutItemResp> {
-            let resp = contracts::table::TablePort::put_item(self.inner.as_ref(), req)?;
-            if req.item.contains_key("task_handle") {
-                self.move_task_updated.notify_waiters();
-            }
-            Ok(resp)
-        }
-    }
-    impl contracts::table::TablePort for NotifyingTable {
-        contracts::impl_table_port!();
-        fn get_settled_item(
-            &self,
-            req: &contracts::table::GetItemReq,
-        ) -> Result<contracts::table::GetItemResp> {
-            self.inner.get_settled_item(req)
-        }
-        fn query_settled(
-            &self,
-            req: &contracts::table::QueryReq,
-        ) -> Result<contracts::table::QueryResp> {
-            self.inner.query_settled(req)
-        }
+    ) -> Arc<dyn contracts::table::TablePort> {
+        Arc::new(
+            contracts::test_support::HookedTable::new(inner).on_put(move |port, req| {
+                let resp = port.put_item(req)?;
+                if req.item.contains_key("task_handle") {
+                    move_task_updated.notify_waiters();
+                }
+                Ok(resp)
+            }),
+        )
     }
 
     async fn wait_move_task_completed(
@@ -266,10 +233,7 @@ mod real_storage {
         });
         let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
         let tables = Arc::new(TableEngine::new(router.stores[0].clone(), slab.clone()));
-        let observed_tables = Arc::new(NotifyingTable {
-            inner: tables.clone(),
-            move_task_updated,
-        });
+        let observed_tables = notifying_table(tables.clone(), move_task_updated);
         let engine = SqsEngine::open_with_router_and_clock(
             router.clone(),
             slab,
@@ -320,7 +284,7 @@ mod real_storage {
     #[tokio::test]
     async fn ensure_upgrades_preexisting_async_queue_in_place_on_queue_name_exists() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = Arc::new(ManualClock(AtomicU64::new(1_000_000)));
+        let clock = ManualClock::arc(1_000_000);
         let (sqs, _router) = open(dir.path(), clock);
         let mut legacy_attrs = BTreeMap::new();
         legacy_attrs.insert("MaximumMessageSize".into(), "1048576".into());
@@ -372,7 +336,7 @@ mod real_storage {
     #[tokio::test]
     async fn safety_net_dlq_demuxes_into_isolated_account_dlqs_with_failure_metadata() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = Arc::new(ManualClock(AtomicU64::new(2_000_000)));
+        let clock = ManualClock::arc(2_000_000);
         let (sqs, router) = open(dir.path(), clock);
         let queue = SqsAsyncInvocationQueue::ensure(sqs.clone(), REGION)
             .await
@@ -432,7 +396,7 @@ mod real_storage {
     #[tokio::test]
     async fn filtered_list_and_redrive_beyond_1000_messages_never_truncate_or_mutate_visibility() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = Arc::new(ManualClock(AtomicU64::new(3_000_000)));
+        let clock = ManualClock::arc(3_000_000);
         let (sqs, router) = open(dir.path(), clock);
         let queue = SqsAsyncInvocationQueue::ensure(sqs.clone(), REGION)
             .await
@@ -549,7 +513,7 @@ mod real_storage {
     #[tokio::test]
     async fn unclaimed_receives_and_fresh_redrive_have_no_execution_timestamp() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = Arc::new(ManualClock(AtomicU64::new(5_000_000)));
+        let clock = ManualClock::arc(5_000_000);
         let (sqs, _router) = open(dir.path(), clock.clone());
         let queue = SqsAsyncInvocationQueue::ensure(sqs.clone(), REGION)
             .await
@@ -559,7 +523,7 @@ mod real_storage {
         env.enqueued_at_ms = 5_000_000;
         queue.enqueue(env).await.unwrap();
 
-        clock.advance(30_000);
+        clock.advance_ms(30_000);
         let first = queue.poll(1, 0, 30).await.unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].envelope.attempt, 0);
@@ -569,7 +533,7 @@ mod real_storage {
             .nack_with_delay(&first[0].receipt_handle, 0)
             .await
             .unwrap();
-        clock.advance(15_000);
+        clock.advance_ms(15_000);
         let second = queue.poll(1, 0, 30).await.unwrap();
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].envelope.attempt, 0);
@@ -586,12 +550,12 @@ mod real_storage {
             source: FailureSource::Async,
         });
         queue.enqueue_dead_letter("acct-ts", dlq_env).await.unwrap();
-        clock.advance(60_000);
+        clock.advance_ms(60_000);
         queue
             .redrive_dead_letters("acct-ts", Some("fn-ts"), Some(1), None)
             .await
             .unwrap();
-        clock.advance(5_000);
+        clock.advance_ms(5_000);
         let redriven = queue.poll(1, 0, 30).await.unwrap();
         assert_eq!(redriven.len(), 1);
         assert_eq!(redriven[0].envelope.attempt, 0);
@@ -602,7 +566,7 @@ mod real_storage {
     #[tokio::test]
     async fn expired_empty_peek_page_does_not_hide_live_messages() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = Arc::new(ManualClock(AtomicU64::new(1_000_000)));
+        let clock = ManualClock::arc(1_000_000);
         let (engine, router) = open(dir.path(), clock.clone());
         let queue = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
             .await
@@ -623,7 +587,7 @@ mod real_storage {
                 .await
                 .unwrap();
         }
-        clock.advance(61_000);
+        clock.advance_ms(61_000);
         queue
             .enqueue_dead_letter(ns, failed(ns, "target", "live"))
             .await
@@ -678,7 +642,7 @@ mod real_storage {
     #[cfg(test)]
     async fn filtered_redrive(noise: usize, limit: Option<usize>) {
         let dir = tempfile::tempdir().unwrap();
-        let clock = Arc::new(ManualClock(AtomicU64::new(2_000_000)));
+        let clock = ManualClock::arc(2_000_000);
         let (engine, router) = open(dir.path(), clock);
         let queue = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
             .await
@@ -726,7 +690,7 @@ mod real_storage {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn held_destination_activation_allows_concurrent_open_and_drains_on_rejection() {
         let dir = tempfile::tempdir().unwrap();
-        let (engine, router) = open(dir.path(), Arc::new(ManualClock(AtomicU64::new(3_000_000))));
+        let (engine, router) = open(dir.path(), ManualClock::arc(3_000_000));
         let queue = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
             .await
             .unwrap();
@@ -765,7 +729,7 @@ mod real_storage {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn overlapping_filtered_and_unfiltered_redrives_have_one_durable_move() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = Arc::new(ManualClock(AtomicU64::new(3_000_000)));
+        let clock = ManualClock::arc(3_000_000);
         let (engine, router) = open(dir.path(), clock.clone());
         let queue_a = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
             .await
@@ -928,7 +892,7 @@ mod real_storage {
             .expect("unfiltered redrive starts move task");
         // Retained: execute_move_loop parks on private QueueRuntime::waiters without an external hook.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        clock.advance(31_000);
+        clock.advance_ms(31_000);
         engine.drive_wheel_once();
         wait_task_completed(task_handle, 1).await;
         assert_empty(&engine, &router, &function_account_dlq_queue_name(ns));
@@ -943,7 +907,7 @@ mod real_storage {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cursor_claim_waits_for_durable_standard_send_publication() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = Arc::new(ManualClock(AtomicU64::new(3_500_000)));
+        let clock = ManualClock::arc(3_500_000);
         let (engine, router) = open(dir.path(), clock);
         let ns = "publication-race";
         let sender = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
@@ -1031,7 +995,7 @@ mod real_storage {
     #[tokio::test]
     async fn execution_claim_survives_unknown_commit_restart_and_receipt_race() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = Arc::new(ManualClock(AtomicU64::new(4_000_000)));
+        let clock = ManualClock::arc(4_000_000);
         let stale;
         {
             let (engine, router) = open(dir.path(), clock.clone());
@@ -1069,14 +1033,14 @@ mod real_storage {
             stale = queue.poll(1, 0, 1).await.unwrap().remove(0);
             assert_eq!(stale.envelope.attempt, 0);
             assert_eq!(stale.envelope.first_attempt_ms, None);
-            clock.advance(100);
+            clock.advance_ms(100);
             router
                 .destination_gate
                 .lose_reply
                 .store(true, Ordering::SeqCst);
             assert!(queue.claim_execution(&stale, u64::MAX, 2, 4).await.is_err());
             assert!(queue.claim_execution(&stale, u64::MAX, 2, 4).await.is_err());
-            clock.advance(1500);
+            clock.advance_ms(1500);
             engine.drive_wheel_once();
             assert!(queue.poll(1, 0, 1).await.unwrap().is_empty());
             engine.shutdown().await;
@@ -1085,9 +1049,9 @@ mod real_storage {
         let queue = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
             .await
             .unwrap();
-        clock.advance(500);
+        clock.advance_ms(500);
         assert!(queue.poll(1, 0, 1).await.unwrap().is_empty());
-        clock.advance(3000);
+        clock.advance_ms(3000);
         engine.drive_wheel_once();
         let current = queue.poll(1, 0, 1).await.unwrap().remove(0);
         assert_eq!(current.envelope.attempt, 1);
@@ -1114,7 +1078,7 @@ mod real_storage {
             (wins[0].ordinal, wins[0].first_ms, wins[0].last_ms),
             (2, 4_000_100, clock.now_ms())
         );
-        clock.advance(2000);
+        clock.advance_ms(2000);
         assert!(
             queue
                 .claim_execution(&current, u64::MAX, 3, 1)
@@ -1138,7 +1102,7 @@ mod real_storage {
     #[tokio::test]
     async fn automatic_sqs_transfer_preserves_exact_attempts_after_restart_and_delayed_drain() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = Arc::new(ManualClock(AtomicU64::new(4_000_000)));
+        let clock = ManualClock::arc(4_000_000);
         let ns = "auto-transfer";
         let first_attempt;
         let last_attempt;
@@ -1152,7 +1116,7 @@ mod real_storage {
                 .enqueue(sample_env(ns, "target", "auto"))
                 .await
                 .unwrap();
-            clock.advance(1_000);
+            clock.advance_ms(1_000);
             first_attempt = clock.now_ms();
             let delivery = queue.poll(1, 0, 1).await.unwrap().remove(0);
             assert_eq!(
@@ -1163,7 +1127,7 @@ mod real_storage {
                     .ordinal,
                 1
             );
-            clock.advance(2_000);
+            clock.advance_ms(2_000);
             engine.drive_wheel_once();
             last_attempt = clock.now_ms();
             let delivery = queue.poll(1, 0, 1).await.unwrap().remove(0);
@@ -1190,7 +1154,7 @@ mod real_storage {
             })
             .await
             .unwrap();
-        clock.advance(2_000);
+        clock.advance_ms(2_000);
         engine.drive_wheel_once();
         assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
         let raw = engine
@@ -1206,7 +1170,7 @@ mod real_storage {
             1,
             "actual automatic redrive must have completed"
         );
-        clock.advance(3_600_000);
+        clock.advance_ms(3_600_000);
         assert_eq!(queue.drain_safety_net_dlq(10).await.unwrap(), 1);
         let listed = queue.list_dead_letters(ns, None, None, 10).await.unwrap();
         let failure = listed.dead_letters[0].failure.as_ref().unwrap();
@@ -1326,7 +1290,7 @@ mod real_storage {
         let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
         let catalog = Arc::new(TableEngine::new(open_store("catalog.img"), slab.clone()));
-        let clock = Arc::new(ManualClock(AtomicU64::new(5_000_000)));
+        let clock = ManualClock::arc(5_000_000);
         let engine_for = |replica| {
             SqsEngine::open_with_router_and_clock(
                 Arc::new(MirroredRouter {
@@ -1355,7 +1319,7 @@ mod real_storage {
             .enqueue(sample_env(ns, "target", "failover"))
             .await
             .unwrap();
-        clock.advance(1_000);
+        clock.advance_ms(1_000);
         let first_ms = clock.now_ms();
         let delivery = before.poll(1, 0, 1).await.unwrap().remove(0);
         assert_eq!(
@@ -1366,7 +1330,7 @@ mod real_storage {
                 .ordinal,
             1
         );
-        clock.advance(2_000);
+        clock.advance_ms(2_000);
         primary.drive_wheel_once();
         let last_ms = clock.now_ms();
         let delivery = before.poll(1, 0, 1).await.unwrap().remove(0);
@@ -1399,9 +1363,9 @@ mod real_storage {
             })
             .await
             .unwrap();
-        clock.advance(2_000);
+        clock.advance_ms(2_000);
         promoted.drive_wheel_once();
-        clock.advance(3_600_000);
+        clock.advance_ms(3_600_000);
         assert_eq!(after.drain_safety_net_dlq(10).await.unwrap(), 1);
         let page = after
             .list_dead_letters(ns, Some("target"), None, 10)
@@ -1597,7 +1561,7 @@ mod real_storage {
                 catalog.clone(),
                 catalog.clone(),
                 SqsConfig::default(),
-                Arc::new(ManualClock(AtomicU64::new(6_000_000))),
+                ManualClock::arc(6_000_000),
             )
         });
 
@@ -1927,7 +1891,7 @@ mod real_storage {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let clock = Arc::new(ManualClock(AtomicU64::new(7_000_000)));
+        let clock = ManualClock::arc(7_000_000);
         let (engine, router) = open(dir.path(), clock.clone());
         let ns = "retry-safety";
         let dlq_name = function_account_dlq_queue_name(ns);
@@ -2010,7 +1974,7 @@ mod real_storage {
         assert_eq!(durable_count(FUNCTION_ASYNC_QUEUE_NAME), 1);
 
         // Move past the destination's 24h retention while the 14d DLQ row is still retryable.
-        clock.advance(86_401_000);
+        clock.advance_ms(86_401_000);
         assert!(queue.poll(10, 0, 30).await.unwrap().is_empty());
         assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
         assert_eq!(durable_count(&dlq_name), 1);
@@ -2242,11 +2206,8 @@ mod real_storage {
         let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
         let catalog = Arc::new(TableEngine::new(open_store("catalog.img"), slab.clone()));
         let move_task_updated = Arc::new(tokio::sync::Notify::new());
-        let observed_catalog = Arc::new(NotifyingTable {
-            inner: catalog.clone(),
-            move_task_updated: move_task_updated.clone(),
-        });
-        let clock = Arc::new(ManualClock(AtomicU64::new(8_000_000)));
+        let observed_catalog = notifying_table(catalog.clone(), move_task_updated.clone());
+        let clock = ManualClock::arc(8_000_000);
         let engine_for = |replica, gate: Option<Arc<WriteGate>>| {
             SqsEngine::open_with_router_and_clock(
                 Arc::new(GatedMirroredRouter {
@@ -2315,7 +2276,7 @@ mod real_storage {
         assert_eq!(attrs["ApproximateNumberOfMessagesNotVisible"], "1");
         assert_eq!(attrs["ApproximateNumberOfMessagesDelayed"], "0");
 
-        clock.advance(15_000);
+        clock.advance_ms(15_000);
         promoted
             .change_message_visibility(&ChangeMessageVisibilityReq {
                 execution: None,
@@ -2327,7 +2288,7 @@ mod real_storage {
             .expect("renewing recovered external claim on promoted leader must succeed");
 
         // Advancing past the original 30s deadline (now +35s < renewed +45s) keeps claim active.
-        clock.advance(20_000);
+        clock.advance_ms(20_000);
         promoted.drive_wheel_once();
 
         // 4. An unfiltered StartMessageMoveTask on the promoted source leader must stay RUNNING

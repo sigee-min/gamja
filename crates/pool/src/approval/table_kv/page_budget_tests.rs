@@ -751,14 +751,9 @@ mod exclusive_deadline {
     };
     use model::OperationId;
 
-    struct TestClock(AtomicU64);
-    impl model::time::Clock for TestClock {
-        fn now_ms(&self) -> u64 {
-            self.0.load(Ordering::Acquire)
-        }
-    }
+    use model::time::ManualClock;
     fn set_time(now: u64) {
-        DeadlineReceipt::set_test_clock(Arc::new(TestClock(AtomicU64::new(now))));
+        DeadlineReceipt::set_test_clock(ManualClock::arc(now));
     }
 
     #[test]
@@ -767,7 +762,7 @@ mod exclusive_deadline {
         let cluster = RoutedCluster::open(dir.path())?;
         let store = cluster.writers[0].pool().raw_store();
         let writer = store.begin_write()?;
-        let clock = Arc::new(TestClock(AtomicU64::new(99)));
+        let clock = ManualClock::arc(99);
         let guarded = store.clone();
         let delayed = clock.clone();
         let pending = std::thread::spawn(move || {
@@ -788,7 +783,7 @@ mod exclusive_deadline {
             assert!(!pending.is_finished() && !neighbor.is_finished());
             std::thread::yield_now();
         }
-        clock.0.store(101, Ordering::Release);
+        clock.set_ms(101);
         drop(writer);
         assert!(!pending.join().unwrap()?);
         neighbor.join().unwrap()?;
@@ -1002,7 +997,7 @@ mod exclusive_deadline {
         intent.blocking_wait()?;
         let guarded = queue(deadline::DeadlinePhase::Decide(bound(31)))?;
         let ordinary = submit(rt, 2, encode(&[TableKvOp::Put(RIGHT, b"ordinary")]))?;
-        let clock = Arc::new(TestClock(AtomicU64::new(99)));
+        let clock = ManualClock::arc(99);
         armed.store(true, Ordering::Release);
         let dispatcher = rt.clone();
         let delayed = clock.clone();
@@ -1013,7 +1008,7 @@ mod exclusive_deadline {
         // Neither peer can confirm authority until the exclusive bound has passed.
         let releases = [(); 2].map(|_| fences.recv_timeout(Duration::from_secs(3)).unwrap());
         armed.store(false, Ordering::Release);
-        clock.0.store(100, Ordering::Release);
+        clock.set_ms(100);
         for release in releases {
             release.send(()).unwrap();
         }

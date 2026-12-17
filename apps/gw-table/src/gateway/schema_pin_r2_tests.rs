@@ -13,8 +13,8 @@ use crate::{
 use contracts::{
     replication::ReplicaGroupId,
     table::{
-        PartitionDirectorySnapshot, PartitionId, PartitionRange, PutItemReq, PutItemResp, ScanReq,
-        ScanResp, TableId, TablePort, TableScanPort, TableSchema,
+        PartitionDirectorySnapshot, PartitionId, PartitionRange, PutItemResp, ScanResp, TableId,
+        TablePort, TableScanPort, TableSchema,
     },
 };
 use serde_json::json;
@@ -107,29 +107,9 @@ fn stale_table_id_retry_rejects_changed_key_schema_under_authz_lock() {
     assert!(storage_sk.rows.lock().is_empty());
 }
 
-struct UnfencedPort {
-    calls: AtomicUsize,
-}
-
-impl crate::test_support::TestTablePort for UnfencedPort {
-    fn put_item(&self, _: &PutItemReq) -> model::Result<PutItemResp> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(PutItemResp { attributes: None })
-    }
-    fn scan(&self, _: &ScanReq) -> model::Result<ScanResp> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(ScanResp {
-            items: Vec::new(),
-            scanned_count: 0,
-            last_evaluated_key: None,
-        })
-    }
-}
-crate::test_support::impl_table_port!(UnfencedPort, scan);
-
 struct UnfencedExecutor {
     schema: Arc<TableSchema>,
-    port: Arc<UnfencedPort>,
+    port: Arc<contracts::test_support::HookedTable>,
 }
 
 impl PartitionExecutor for UnfencedExecutor {
@@ -195,13 +175,28 @@ impl PartitionExecutor for UnfencedExecutor {
 /// `TableScanPort` returns `None` from `with_schema_fences`, instead of falling back unfenced.
 #[test]
 fn pinned_executor_fails_closed_when_table_or_scan_port_does_not_support_fencing() {
-    let port = Arc::new(UnfencedPort {
-        calls: AtomicUsize::new(0),
-    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c_put = Arc::clone(&calls);
+    let c_scan = Arc::clone(&calls);
+    let port = Arc::new(
+        contracts::test_support::HookedTable::default()
+            .on_put(move |_, _| {
+                c_put.fetch_add(1, Ordering::SeqCst);
+                Ok(PutItemResp { attributes: None })
+            })
+            .on_scan(move |_, _| {
+                c_scan.fetch_add(1, Ordering::SeqCst);
+                Ok(ScanResp {
+                    items: Vec::new(),
+                    scanned_count: 0,
+                    last_evaluated_key: None,
+                })
+            }),
+    );
     let schema = Arc::new(schema_with_keys(55, "orders", "pk", None, 1_000));
     let inner = Arc::new(UnfencedExecutor {
         schema: Arc::clone(&schema),
-        port: Arc::clone(&port),
+        port,
     });
     let pinned = Arc::new(PinnedSchemaExecutor::new(inner, 4));
     assert!(Arc::ptr_eq(
@@ -249,7 +244,7 @@ fn pinned_executor_fails_closed_when_table_or_scan_port_does_not_support_fencing
     )
     .expect_err("Scan must fail closed on non-fencing TableScanPort");
     assert_eq!(scan_err.code, DynamoErrorCode::InternalServerError);
-    assert_eq!(port.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]

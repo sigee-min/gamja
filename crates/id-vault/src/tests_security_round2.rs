@@ -260,27 +260,6 @@ mod round2_tests {
             },
         };
 
-        struct UserReads {
-            inner: Arc<dyn TablePort>,
-            directory: TableId,
-            reads: AtomicUsize,
-        }
-
-        impl contracts::test_support::TestTablePort for UserReads {
-            fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-                Some(self.inner.as_ref())
-            }
-            fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-                if req.table_id == self.directory
-                    && matches!(&req.key.pk, KeyScalar::String(pk) if pk.starts_with("USER#"))
-                {
-                    self.reads.fetch_add(1, Ordering::Relaxed);
-                }
-                self.inner.get_item(req)
-            }
-        }
-        contracts::test_support::impl_table_port!(UserReads);
-
         #[tokio::test]
         async fn one_read_requires_an_active_matching_subject() -> Result<()> {
             let h = open_vault(None).await?;
@@ -299,15 +278,23 @@ mod round2_tests {
             let mut idp = (*svc.idp).clone();
             let store = &svc.dir.store;
             let directory = store.ids.idp_directory;
-            let counter = Arc::new(UserReads {
-                inner: store.table.clone(),
-                directory,
-                reads: AtomicUsize::new(0),
-            });
-            idp.dir.store.table = counter.clone();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let reads_hook = Arc::clone(&reads);
+            idp.dir.store.table = Arc::new(
+                contracts::test_support::HookedTable::new(store.table.clone()).on_get(
+                    move |port, req| {
+                        if req.table_id == directory
+                            && matches!(&req.key.pk, KeyScalar::String(pk) if pk.starts_with("USER#"))
+                        {
+                            reads_hook.fetch_add(1, Ordering::Relaxed);
+                        }
+                        port.get_item(req)
+                    },
+                ),
+            );
             let exchange = || {
                 let result = idp.token_exchange(&token, "web-app", Some("openid"));
-                assert_eq!(counter.reads.swap(0, Ordering::Relaxed), 1);
+                assert_eq!(reads.swap(0, Ordering::Relaxed), 1);
                 result
             };
             let issued = exchange()?;
@@ -1288,73 +1275,51 @@ mod round2_tests {
         //    + reactivation advance user to Active@gen=2 right BEFORE credential persistence commits):
         //    post-persistence linearization MUST revoke the in-flight credential and fail closed,
         //    AND even after reactivation the intercepted key must remain permanently unusable.
-        struct OnCredWriteIntercept {
-            inner: Arc<dyn contracts::table::TablePort>,
-            ensure: Arc<dyn contracts::table::PlatformTableEnsurePort>,
-            fired: std::sync::atomic::AtomicBool,
-            captured_ak: parking_lot::Mutex<Option<String>>,
-            hook: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-        }
-
-        impl contracts::test_support::TestTablePort for OnCredWriteIntercept {
-            fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-                Some(self.inner.as_ref())
-            }
-            fn transact_write(
-                &self,
-                req: &contracts::table::TransactWriteReq,
-            ) -> Result<contracts::table::TransactWriteResp> {
-                let mut cred_ak = None;
-                for action in &req.items {
-                    if let contracts::table::TransactWriteAction::Put { item, .. } = action.as_ref()
-                        && let Some(AttributeValue::S(fk)) = item.get("full_key")
-                        && let Some(ak) = fk.strip_prefix("auth/v1/credential/")
-                    {
-                        cred_ak = Some(ak.to_owned());
-                    }
-                }
-                if let Some(ak) = cred_ak
-                    && !self.fired.swap(true, std::sync::atomic::Ordering::AcqRel)
-                {
-                    *self.captured_ak.lock() = Some(ak);
-                    if let Some(hook) = self.hook.lock().take() {
-                        hook();
-                    }
-                }
-                self.inner.transact_write(req)
-            }
-        }
-        contracts::test_support::impl_table_port!(OnCredWriteIntercept);
-
-        impl contracts::table::PlatformTableEnsurePort for OnCredWriteIntercept {
-            fn ensure_platform_tables(
-                &self,
-                req: &contracts::table::EnsurePlatformTablesRequest,
-            ) -> Result<contracts::table::EnsurePlatformTablesReply> {
-                self.ensure.ensure_platform_tables(req)
-            }
-        }
-
         // Fire BOTH Suspend AND Reactivate while `issue_verified_web_identity` is in flight
         // between its pre-check (`Active, gen=1`) and `create_counted`!
         let dir_for_hook = svc.dir.clone();
-        let intercept = Arc::new(OnCredWriteIntercept {
-            inner: h.platform_tables.tables().clone(),
-            ensure: h.platform_tables.ensure().clone(),
-            fired: std::sync::atomic::AtomicBool::new(false),
-            captured_ak: parking_lot::Mutex::new(None),
-            hook: parking_lot::Mutex::new(Some(Box::new(move || {
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let captured_ak = Arc::new(parking_lot::Mutex::new(None));
+        type HookFn = Box<dyn FnOnce() + Send>;
+        let hook: Arc<parking_lot::Mutex<Option<HookFn>>> =
+            Arc::new(parking_lot::Mutex::new(Some(Box::new(move || {
                 dir_for_hook
                     .set_user_status("acme", "carol", crate::idp::types::UserStatus::Suspended)
                     .expect("in-flight suspend");
                 dir_for_hook
                     .set_user_status("acme", "carol", crate::idp::types::UserStatus::Active)
                     .expect("in-flight reactivate");
-            }))),
-        });
+            }))));
+        let fired_hook = Arc::clone(&fired);
+        let captured_hook = Arc::clone(&captured_ak);
+        let run_hook = Arc::clone(&hook);
+        let intercept = Arc::new(
+            contracts::test_support::HookedTable::new(h.platform_tables.tables().clone())
+                .on_transact_write(move |port, req| {
+                    let mut cred_ak = None;
+                    for action in &req.items {
+                        if let contracts::table::TransactWriteAction::Put { item, .. } =
+                            action.as_ref()
+                            && let Some(AttributeValue::S(fk)) = item.get("full_key")
+                            && let Some(ak) = fk.strip_prefix("auth/v1/credential/")
+                        {
+                            cred_ak = Some(ak.to_owned());
+                        }
+                    }
+                    if let Some(ak) = cred_ak
+                        && !fired_hook.swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        *captured_hook.lock() = Some(ak);
+                        if let Some(run) = run_hook.lock().take() {
+                            run();
+                        }
+                    }
+                    port.transact_write(req)
+                }),
+        );
         let racing_tables = contracts::table::PlatformTableClient::new(
-            Arc::clone(&intercept) as Arc<dyn contracts::table::TablePort>,
-            Arc::clone(&intercept) as Arc<dyn contracts::table::PlatformTableEnsurePort>,
+            intercept,
+            h.platform_tables.ensure().clone(),
         );
         let mut racing_cfg = auth::Config::new("https://id.gamja.test")?;
         racing_cfg.authz.security_max_staleness_secs = 3600;
@@ -1385,8 +1350,7 @@ mod round2_tests {
             matches!(inflight_res, Err(Error::Unauthorized)),
             "in-flight issuance crossing suspension+reactivation must fail closed, got: {inflight_res:?}"
         );
-        let leaked_ak = intercept
-            .captured_ak
+        let leaked_ak = captured_ak
             .lock()
             .clone()
             .expect("intercepted in-flight access key");
@@ -1424,7 +1388,7 @@ mod round2_tests {
             .await?
             .expect("current parent");
         let dir_for_hook = svc.dir.clone();
-        *intercept.hook.lock() = Some(Box::new(move || {
+        *hook.lock() = Some(Box::new(move || {
             dir_for_hook
                 .set_user_status("acme", "carol", crate::idp::types::UserStatus::Suspended)
                 .expect("chained in-flight suspend");
@@ -1432,10 +1396,8 @@ mod round2_tests {
                 .set_user_status("acme", "carol", crate::idp::types::UserStatus::Active)
                 .expect("chained in-flight reactivate");
         }));
-        *intercept.captured_ak.lock() = None;
-        intercept
-            .fired
-            .store(false, std::sync::atomic::Ordering::Release);
+        *captured_ak.lock() = None;
+        fired.store(false, std::sync::atomic::Ordering::Release);
         assert!(
             matches!(
                 racing_authority
@@ -1445,8 +1407,7 @@ mod round2_tests {
             ),
             "chained issuance crossing a suspension must fail closed"
         );
-        let chained_ak = intercept
-            .captured_ak
+        let chained_ak = captured_ak
             .lock()
             .clone()
             .expect("chained issuance reached persistence");

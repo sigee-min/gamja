@@ -396,31 +396,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering as AtomicOrdering},
     };
 
-    struct AtomicClock(AtomicU64);
-
-    impl AtomicClock {
-        fn new(ms: u64) -> Arc<Self> {
-            Arc::new(Self(AtomicU64::new(ms)))
-        }
-
-        fn advance(&self, delta_ms: u64) {
-            self.0.fetch_add(delta_ms, AtomicOrdering::AcqRel);
-        }
-
-        fn rewind(&self, delta_ms: u64) {
-            let _ = self
-                .0
-                .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
-                    Some(cur.saturating_sub(delta_ms))
-                });
-        }
-    }
-
-    impl Clock for AtomicClock {
-        fn now_ms(&self) -> u64 {
-            self.0.load(AtomicOrdering::Acquire)
-        }
-    }
+    use crate::time::ManualClock;
 
     #[test]
     fn token_bucket_validation_exact_refill_and_retry_after() {
@@ -459,7 +435,7 @@ mod tests {
 
     #[test]
     fn token_bucket_clock_debt_fractional_refill_and_rewind() {
-        let clock = AtomicClock::new(1_000);
+        let clock = ManualClock::arc(1_000);
         let bucket = AtomicTokenBucket::with_clock(1_000, 1_000, clock.clone()).unwrap();
         assert!(bucket.can_spend(2_500));
         assert!(bucket.try_acquire_with_debt_now(2_500));
@@ -469,7 +445,7 @@ mod tests {
         );
 
         // Debt pays down linearly before positive tokens appear.
-        clock.advance(1_000);
+        clock.advance_ms(1_000);
         bucket.refill();
         assert_eq!(
             (
@@ -479,7 +455,7 @@ mod tests {
             ),
             (0, 500, false)
         );
-        clock.advance(500);
+        clock.advance_ms(500);
         bucket.refill();
         assert_eq!(
             (
@@ -489,7 +465,7 @@ mod tests {
             ),
             (0, 0, false)
         );
-        clock.advance(1_000);
+        clock.advance_ms(1_000);
         bucket.refill();
         assert_eq!(
             (
@@ -502,7 +478,7 @@ mod tests {
 
         // Large single jump pays off debt AND fills burst without premature capping.
         assert!(bucket.try_acquire_with_debt_now(2_500));
-        clock.advance(2_500);
+        clock.advance_ms(2_500);
         bucket.refill();
         assert_eq!(
             (bucket.available_tokens(), bucket.debt_tokens()),
@@ -510,17 +486,17 @@ mod tests {
         );
 
         // Clock rewind never corrupts balance.
-        clock.rewind(500);
+        clock.set_ms(clock.now_ms().saturating_sub(500));
         assert_eq!(bucket.try_consume_now(250), RateLimitDecision::Allow);
         bucket.refill();
         assert_eq!(bucket.available_tokens(), 750);
 
         // Fractional sub-token accumulation: 500 tokens/sec -> 0.5 token/ms * 1000ms = 500.
-        let frac_clock = AtomicClock::new(0);
+        let frac_clock = ManualClock::arc(0);
         let frac = AtomicTokenBucket::with_clock(500, 500, frac_clock.clone()).unwrap();
         assert_eq!(frac.try_consume_now(500), RateLimitDecision::Allow);
         for _ in 0..1_000 {
-            frac_clock.advance(1);
+            frac_clock.advance_ms(1);
             frac.refill();
         }
         assert_eq!(frac.available_tokens(), 500);

@@ -21,10 +21,7 @@ use sqs::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{
-        Arc, Barrier,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Barrier},
 };
 use tokio::sync::Notify;
 use volume::{KvOp, Limits, Store, device::Group};
@@ -32,13 +29,7 @@ use volume::{KvOp, Limits, Store, device::Group};
 const VIS_SECS: u32 = 30;
 const BODY_BYTES: usize = 5 * 1024;
 
-struct ManualClock(AtomicU64);
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+use model::time::ManualClock;
 
 use contracts::test_support::ContentSlab;
 
@@ -75,7 +66,7 @@ impl Harness {
             store,
             slab: Arc::new(ContentSlab::tracking_attempts()),
             durability: Arc::new(LocalDurability::default()),
-            clock: Arc::new(ManualClock(AtomicU64::new(now))),
+            clock: ManualClock::arc(now),
             queue,
         }
     }
@@ -131,7 +122,7 @@ impl Harness {
     }
 
     fn advance_secs(&self, secs: u64) {
-        self.clock.0.fetch_add(secs * 1000, Ordering::SeqCst);
+        self.clock.advance_secs(secs);
     }
 
     fn all_durable_messages(&self, rt: &QueueRuntime) -> Vec<StoredMessageRecord> {

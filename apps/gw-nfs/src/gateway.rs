@@ -415,9 +415,9 @@ mod tests {
             put_quarantine_record_transact,
         },
         table::{
-            AttributeValue, EnsurePlatformTablesRequest, GetItemReq, GetItemResp, KeyCondition,
-            MAX_QUERY_LIMIT, PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort,
-            QueryReq, QueryResp, TablePort, platform_specs::shield_quarantine_spec,
+            AttributeValue, EnsurePlatformTablesRequest, KeyCondition, MAX_QUERY_LIMIT,
+            PlatformTableClient, PlatformTableEnsurePort, QueryReq, TablePort,
+            platform_specs::shield_quarantine_spec,
         },
         test_support::MemTable,
     };
@@ -434,38 +434,45 @@ mod tests {
     type TestMtlsPems = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
 
     fn test_mtls_pems() -> Result<TestMtlsPems> {
-        let now = pki::now_secs();
-        let (mat, ca) = pki::CaAuthority::generate("gw-nfs-sec-test", now)?;
-        let dns = ["localhost".to_owned()];
-        let ips = [std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
-        let issue =
-            |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
-                let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
-                let signed = ca.sign_leaf(&pki::LeafCertSpec {
-                    serial,
-                    role,
-                    node_id,
-                    dns_names: &dns,
-                    ip_addrs: &ips,
-                    pubkey_sec1: &kp.pubkey_sec1,
-                    now_unix_secs: now,
-                    ttl_secs: 3600,
-                })?;
-                Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
-            };
-        let (sc, sk) = issue(10, pki::PeerRole::Agent, "agent-1")?;
-        let (cc, ck) = issue(11, pki::PeerRole::GatewayNfs, "gw-nfs-1")?;
-        Ok((mat.cert_pem.into_bytes(), sc, sk, cc, ck))
+        let pki = pki::test_support::TestPki::generate("gw-nfs-sec-test")?;
+        let (sc, sk) = pki.issue_bytes(pki::PeerRole::Agent, "agent-1")?;
+        let (cc, ck) = pki.issue_bytes(pki::PeerRole::GatewayNfs, "gw-nfs-1")?;
+        Ok((pki.ca_bytes().to_vec(), sc, sk, cc, ck))
     }
 
     #[derive(Default)]
     struct ToggleShieldTable {
-        inner: MemTable,
+        inner: Arc<MemTable>,
         fail_queries: AtomicBool,
         query_calls: AtomicUsize,
     }
 
     impl ToggleShieldTable {
+        fn table_services(self: &Arc<Self>) -> TableServices {
+            let s_get = Arc::clone(self);
+            let s_q = Arc::clone(self);
+            let hooked = Arc::new(
+                contracts::test_support::HookedTable::new(self.inner.clone())
+                    .on_get(move |port, req| {
+                        s_get.query_calls.fetch_add(1, Ordering::AcqRel);
+                        if s_get.fail_queries.load(Ordering::Acquire) {
+                            return Err(Error::backend_message("transient shield store error"));
+                        }
+                        port.get_item(req)
+                    })
+                    .on_query(move |port, req| {
+                        s_q.query_calls.fetch_add(1, Ordering::AcqRel);
+                        if s_q.fail_queries.load(Ordering::Acquire) {
+                            return Err(Error::backend_message("transient shield store error"));
+                        }
+                        port.query(req)
+                    }),
+            );
+            let mut svc = TableServices::new(hooked);
+            svc.directory = Some(self.inner.clone());
+            svc.platform_ensure = Some(self.inner.clone());
+            svc
+        }
         fn set_quarantine_list(&self, list: &[QuarantinedPrincipal]) -> Result<()> {
             let platform = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
             let _ = platform;
@@ -509,29 +516,6 @@ mod tests {
         }
     }
 
-    impl contracts::test_support::TestTablePort for ToggleShieldTable {
-        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-            Some(&self.inner)
-        }
-        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-            self.query_calls.fetch_add(1, Ordering::AcqRel);
-            if self.fail_queries.load(Ordering::Acquire) {
-                return Err(Error::backend_message("transient shield store error"));
-            }
-            self.inner.get_item(req)
-        }
-        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-            self.query_calls.fetch_add(1, Ordering::AcqRel);
-            if self.fail_queries.load(Ordering::Acquire) {
-                return Err(Error::backend_message("transient shield store error"));
-            }
-            self.inner.query(req)
-        }
-    }
-    contracts::test_support::impl_table_port!(ToggleShieldTable);
-
-    contracts::delegate_table_metadata!(ToggleShieldTable, inner);
-
     #[allow(clippy::disallowed_methods)] // Synchronous test polling helper for OS-thread worker.
     fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
         let deadline = Instant::now() + timeout;
@@ -560,9 +544,7 @@ mod tests {
         }];
         shield.set_quarantine_list(&initial)?;
 
-        let mut table_svc = TableServices::new(Arc::clone(&shield) as Arc<dyn TablePort>);
-        table_svc.directory = Some(Arc::clone(&shield) as Arc<dyn PartitionDirectoryPort>);
-        table_svc.platform_ensure = Some(Arc::clone(&shield) as Arc<dyn PlatformTableEnsurePort>);
+        let table_svc = shield.table_services();
         let (ca, sc, sk, cc, ck) = test_mtls_pems()?;
         let agent = start_multiplex_tls(
             ServerConfig::mtls(std::net::SocketAddr::from((

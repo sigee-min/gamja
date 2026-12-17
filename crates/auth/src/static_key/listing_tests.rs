@@ -10,16 +10,7 @@ use crate::{
     test_support::{CountingMemTable, MockOidcIdp, loopback_cfg},
 };
 use contracts::{
-    table::{
-        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, PartitionDirectoryPort,
-        PartitionDirectorySnapshot, PartitionRange, PlatformTableClient, PlatformTableEnsurePort,
-        PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        ReturnValues, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
-        platform_specs::auth_sessions_spec,
-    },
+    table::{AttributeValue, PutItemReq, ReturnValues, platform_specs::auth_sessions_spec},
     test_support::MemTable,
 };
 use model::{Error, Result};
@@ -307,111 +298,31 @@ async fn list_static_keys_preserves_corrupt_record_error_classification() -> Res
     Ok(())
 }
 
-struct FailQueryTable {
-    inner: MemTable,
-    next_query_error: parking_lot::Mutex<Option<Error>>,
-}
-
-impl FailQueryTable {
-    fn new() -> Self {
-        Self {
-            inner: MemTable::default(),
-            next_query_error: parking_lot::Mutex::new(None),
-        }
-    }
-
-    fn fail_next_query_with(&self, err: Error) {
-        *self.next_query_error.lock() = Some(err);
-    }
-}
-
-impl TablePort for FailQueryTable {
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.inner.put_item(req)
-    }
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.inner.get_item(req)
-    }
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.inner.update_item(req)
-    }
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.inner.delete_item(req)
-    }
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        if let Some(err) = self.next_query_error.lock().take() {
-            return Err(err);
-        }
-        self.inner.query(req)
-    }
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.inner.batch_get(req)
-    }
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.inner.batch_write(req)
-    }
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        self.inner.transact_write(req)
-    }
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.inner.prepare_transact_item(req)
-    }
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.inner.commit_transact(req)
-    }
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.inner.abort_transact(req)
-    }
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.inner.table_metrics(table_id)
-    }
-}
-
-impl PartitionDirectoryPort for FailQueryTable {
-    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-        self.inner.get_table_schema(table_id)
-    }
-    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        self.inner.get_table_schema_by_name(name)
-    }
-    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
-        self.inner.get_directory(table_id)
-    }
-    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
-        self.inner.route_key(table_id, pk_bytes)
-    }
-    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
-        self.inner.is_platform_managed_table(table_id)
-    }
-}
-
-impl PlatformTableEnsurePort for FailQueryTable {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        self.inner.ensure_platform_tables(req)
-    }
-}
-
 #[tokio::test]
 async fn list_static_keys_preserves_backend_error_classification() -> Result<()> {
-    let table = Arc::new(FailQueryTable::new());
-    let auth = Authority::new(
-        PlatformTableClient::from_unified(Arc::clone(&table)),
-        test_cfg(64),
-    )
-    .await?;
+    let mem = Arc::new(MemTable::default());
+    let next_query_error: Arc<parking_lot::Mutex<Option<Error>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let slot = Arc::clone(&next_query_error);
+    let client = contracts::test_support::HookedTable::new(mem.clone())
+        .on_query(move |port, req| {
+            if let Some(err) = slot.lock().take() {
+                return Err(err);
+            }
+            port.query(req)
+        })
+        .platform_client(mem);
+    let auth = Authority::new(client, test_cfg(64)).await?;
     let admin = auth.create_session(Principal::LocalAdmin).await?;
 
-    table.fail_next_query_with(Error::backend_message("injected query backend failure"));
+    *next_query_error.lock() = Some(Error::backend_message("injected query backend failure"));
     let err = auth.list_static_keys(&admin.cookie).await.unwrap_err();
     assert!(
         matches!(err, Error::Backend(_)),
         "expected Backend error, got {err:?}"
     );
 
-    table.fail_next_query_with(Error::ResourceExhausted(
+    *next_query_error.lock() = Some(Error::ResourceExhausted(
         "injected query resource exhausted".into(),
     ));
     let err = auth.list_static_keys(&admin.cookie).await.unwrap_err();
@@ -420,7 +331,7 @@ async fn list_static_keys_preserves_backend_error_classification() -> Result<()>
         "expected ResourceExhausted error, got {err:?}"
     );
 
-    table.fail_next_query_with(Error::OutcomeUnknown("injected query timeout".into()));
+    *next_query_error.lock() = Some(Error::OutcomeUnknown("injected query timeout".into()));
     let err = auth.list_static_keys(&admin.cookie).await.unwrap_err();
     assert!(
         matches!(err, Error::OutcomeUnknown(_)),

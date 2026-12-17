@@ -509,8 +509,8 @@ mod tests {
     use super::*;
     use crate::{Config, multipart::records::read_quota};
     use contracts::{
-        table::{PlatformTableClient, TablePort, TransactWriteReq, TransactWriteResp},
-        test_support::MemTable,
+        table::PlatformTableClient,
+        test_support::{HookedTable, MemTable},
     };
     use std::{
         collections::HashSet,
@@ -519,7 +519,7 @@ mod tests {
     use tokio::{sync::Notify, task::JoinSet};
 
     struct CountingTablePort {
-        inner: MemTable,
+        inner: Arc<MemTable>,
         apply_calls: AtomicUsize,
         max_apply_len: AtomicUsize,
         gate: Mutex<Option<Arc<Notify>>>,
@@ -528,11 +528,27 @@ mod tests {
     impl CountingTablePort {
         fn new() -> Self {
             Self {
-                inner: MemTable::new(),
+                inner: Arc::new(MemTable::new()),
                 apply_calls: AtomicUsize::new(0),
                 max_apply_len: AtomicUsize::new(0),
                 gate: Mutex::new(None),
             }
+        }
+
+        fn into_client(self: &Arc<Self>) -> PlatformTableClient {
+            let s = Arc::clone(self);
+            HookedTable::new(self.inner.clone())
+                .on_transact_write(move |port, req| {
+                    if let Some(gate) = s.gate.lock().take() {
+                        let rt = tokio::runtime::Handle::current();
+                        rt.block_on(gate.notified());
+                    }
+                    s.apply_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    s.max_apply_len
+                        .fetch_max(req.items.len(), AtomicOrdering::SeqCst);
+                    port.transact_write(req)
+                })
+                .platform_client(Arc::clone(&self.inner))
         }
 
         fn set_first_apply_gate(&self, notify: Arc<Notify>) {
@@ -545,25 +561,6 @@ mod tests {
         }
     }
 
-    impl contracts::test_support::TestTablePort for CountingTablePort {
-        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-            Some(&self.inner)
-        }
-        fn transact_write(&self, req: &TransactWriteReq) -> model::Result<TransactWriteResp> {
-            if let Some(gate) = self.gate.lock().take() {
-                let rt = tokio::runtime::Handle::current();
-                rt.block_on(gate.notified());
-            }
-            self.apply_calls.fetch_add(1, AtomicOrdering::SeqCst);
-            self.max_apply_len
-                .fetch_max(req.items.len(), AtomicOrdering::SeqCst);
-            self.inner.transact_write(req)
-        }
-    }
-    contracts::test_support::impl_table_port!(CountingTablePort);
-
-    contracts::delegate_table_metadata!(CountingTablePort, inner);
-
     fn test_gateway(
         max_uploads: usize,
         max_spool_bytes: u64,
@@ -572,7 +569,7 @@ mod tests {
         let base = crate::test_support::in_memory_persistent_state();
         let counting = Arc::new(CountingTablePort::new());
         let persistent = crate::PersistentState {
-            tables: PlatformTableClient::from_unified(counting.clone()),
+            tables: counting.into_client(),
             parts: base.parts.clone(),
         };
         let mut cfg = Config::new(

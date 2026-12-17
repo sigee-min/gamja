@@ -682,23 +682,7 @@ mod tests {
         );
     }
 
-    struct AtomicClock(std::sync::atomic::AtomicU64);
-
-    impl AtomicClock {
-        fn new(ms: u64) -> Arc<Self> {
-            Arc::new(Self(std::sync::atomic::AtomicU64::new(ms)))
-        }
-
-        fn advance(&self, delta_ms: u64) {
-            self.0.fetch_add(delta_ms, Ordering::AcqRel);
-        }
-    }
-
-    impl Clock for AtomicClock {
-        fn now_ms(&self) -> u64 {
-            self.0.load(Ordering::Acquire)
-        }
-    }
+    use crate::time::ManualClock;
 
     #[test]
     fn sharded_clock_cache_alignment_capacity_concurrent_ops_and_ttl() {
@@ -768,20 +752,20 @@ mod tests {
         assert_eq!(inits.load(Ordering::Relaxed), 16);
 
         // Deterministic TTL expiration + refresh via Clock port.
-        let clock = AtomicClock::new(10_000);
+        let clock = ManualClock::arc(10_000);
         let ttl_cache: ShardedCache<String, u32> =
             ShardedCache::with_ttl_and_clock(32, Duration::from_millis(500), clock.clone());
         assert_eq!(ttl_cache.insert("k".into(), 1), None);
         assert_eq!(ttl_cache.get("k"), Some(1));
-        clock.advance(499);
+        clock.advance_ms(499);
         assert_eq!(ttl_cache.get("k"), Some(1));
-        clock.advance(1);
+        clock.advance_ms(1);
         assert_eq!(ttl_cache.get("k"), None);
         assert_eq!(ttl_cache.len(), 0);
 
         let refreshed = ttl_cache.get_or_insert_with::<str, _>("k", || 2);
         assert_eq!(refreshed, 2);
-        clock.advance(500);
+        clock.advance_ms(500);
         assert_eq!(ttl_cache.insert("k".into(), 3), None);
         assert_eq!(ttl_cache.get("k"), Some(3));
         assert_eq!(ttl_cache.remove("k"), Some(3));

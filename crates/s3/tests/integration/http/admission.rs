@@ -45,28 +45,6 @@ fn reserve_tracker() -> (Arc<AtomicU64>, Arc<streaming::MemoryReserve>) {
     (used, reserve)
 }
 
-struct PausedCleanup {
-    inner: MemTable,
-    tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    rx: Mutex<std::sync::mpsc::Receiver<()>>,
-}
-
-impl contracts::test_support::TestTablePort for PausedCleanup {
-    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-        Some(&self.inner)
-    }
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        if let Some(tx) = self.tx.lock().unwrap().take() {
-            let _ = tx.send(());
-            self.rx.lock().unwrap().recv().unwrap();
-        }
-        self.inner.query(req)
-    }
-}
-contracts::test_support::impl_table_port!(PausedCleanup);
-
-contracts::delegate_table_metadata!(PausedCleanup, inner);
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation() {
     // 1. Queued body waits without staging until active client drops (0 temp files).
@@ -140,12 +118,19 @@ async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation
     let store = Arc::new(MemObjects::new());
     let (started, ready) = tokio::sync::oneshot::channel();
     let (release, blocked) = std::sync::mpsc::channel();
+    let mem = Arc::new(MemTable::new());
+    let tx = Mutex::new(Some(started));
+    let rx = Mutex::new(blocked);
     let st = PersistentState {
-        tables: PlatformTableClient::from_unified(Arc::new(PausedCleanup {
-            inner: MemTable::new(),
-            tx: Mutex::new(Some(started)),
-            rx: Mutex::new(blocked),
-        })),
+        tables: contracts::test_support::HookedTable::new(mem.clone())
+            .on_query(move |port, req| {
+                if let Some(tx) = tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    rx.lock().unwrap().recv().unwrap();
+                }
+                port.query(req)
+            })
+            .platform_client(mem),
         parts: store.clone(),
     };
     let srv = Running::start_cfg(store, dir.path(), |c| c.multipart.persistent_state = st).await;

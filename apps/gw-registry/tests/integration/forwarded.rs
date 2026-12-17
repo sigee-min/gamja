@@ -36,7 +36,11 @@ async fn edge_forwarded_client_ip_drives_source_ip_policy_over_h1_and_h2() -> Re
     }
 
     // HTTP/2 straight to the listener as the same verified Edge peer.
-    let edge = h._mtls.edge_slot();
+    let edge = gateway_kit::http::test_support::peer_tls_slot(
+        h._mtls.pki(),
+        pki::PeerRole::Edge,
+        "edge-1",
+    );
     for (xff, want_ok) in [(INSIDE, true), (OUTSIDE, false)] {
         let mut req = ecr_request(&key, op, &json!({}));
         req.headers_mut()

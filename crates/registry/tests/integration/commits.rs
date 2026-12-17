@@ -1,13 +1,10 @@
 #![allow(clippy::disallowed_types)]
 use crate::support::*;
 use contracts::{
-    table::{
-        AttributeValue, PlatformTableClient, TablePort, TransactWriteAction, TransactWriteReq,
-        TransactWriteResp,
-    },
+    table::{AttributeValue, PlatformTableClient, TransactWriteAction},
     test_support::MemTable,
 };
-use model::{Error, Result};
+use model::Error;
 use std::{
     sync::{
         Arc, Condvar, Mutex,
@@ -37,60 +34,55 @@ impl Drop for ReleaseOnDrop {
 
 #[derive(Default)]
 struct LostReplies {
-    inner: MemTable,
+    inner: Arc<MemTable>,
     remaining: AtomicUsize,
 }
 impl LostReplies {
     fn client(self: &Arc<Self>) -> PlatformTableClient {
-        PlatformTableClient::from_unified(Arc::clone(self))
+        let s = Arc::clone(self);
+        contracts::test_support::HookedTable::new(self.inner.clone())
+            .on_transact_write(move |port, req| {
+                let part_add = req.items.iter().any(|a| match a.as_ref() {
+                    TransactWriteAction::Put { item, .. } => {
+                        matches!(item.get("record_kind"), Some(AttributeValue::S(k)) if k == "part")
+                    }
+                    _ => false,
+                });
+                let frozen = req.items.iter().any(|a| match a.as_ref() {
+                    TransactWriteAction::Put { item, .. } => {
+                        matches!(item.get("record_kind"), Some(AttributeValue::S(k)) if k == "upload")
+                            && matches!(item.get("val"), Some(AttributeValue::B(b)) if serde_json::from_slice::<serde_json::Value>(b).is_ok_and(|v| v["phase"] == "finalizing"))
+                    }
+                    _ => false,
+                });
+                let part_del = req.items.iter().any(|a| match a.as_ref() {
+                    TransactWriteAction::Delete { key, .. } => {
+                        matches!(&key.pk, contracts::table::KeyScalar::String(k) if k == "part")
+                    }
+                    _ => false,
+                });
+                let gc_del = req.items.iter().any(|a| match a.as_ref() {
+                    TransactWriteAction::Delete { key, .. } => {
+                        matches!(&key.pk, contracts::table::KeyScalar::String(k) if k == "gc")
+                    }
+                    _ => false,
+                });
+                let flag = if part_add && frozen {
+                    1
+                } else if part_del && gc_del {
+                    2
+                } else {
+                    0
+                };
+                let resp = port.transact_write(req)?;
+                if flag != 0 && s.remaining.fetch_and(!flag, Ordering::AcqRel) & flag != 0 {
+                    return Err(Error::OutcomeUnknown("injected state reply loss".into()));
+                }
+                Ok(resp)
+            })
+            .platform_client(Arc::clone(&self.inner))
     }
 }
-impl contracts::test_support::TestTablePort for LostReplies {
-    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-        Some(&self.inner)
-    }
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        let part_add = req.items.iter().any(|a| match a.as_ref() {
-            TransactWriteAction::Put { item, .. } => {
-                matches!(item.get("record_kind"), Some(AttributeValue::S(k)) if k == "part")
-            }
-            _ => false,
-        });
-        let frozen = req.items.iter().any(|a| match a.as_ref() {
-            TransactWriteAction::Put { item, .. } => {
-                matches!(item.get("record_kind"), Some(AttributeValue::S(k)) if k == "upload")
-                    && matches!(item.get("val"), Some(AttributeValue::B(b)) if serde_json::from_slice::<serde_json::Value>(b).is_ok_and(|v| v["phase"] == "finalizing"))
-            }
-            _ => false,
-        });
-        let part_del = req.items.iter().any(|a| match a.as_ref() {
-            TransactWriteAction::Delete { key, .. } => {
-                matches!(&key.pk, contracts::table::KeyScalar::String(k) if k == "part")
-            }
-            _ => false,
-        });
-        let gc_del = req.items.iter().any(|a| match a.as_ref() {
-            TransactWriteAction::Delete { key, .. } => {
-                matches!(&key.pk, contracts::table::KeyScalar::String(k) if k == "gc")
-            }
-            _ => false,
-        });
-        let flag = if part_add && frozen {
-            1
-        } else if part_del && gc_del {
-            2
-        } else {
-            0
-        };
-        let resp = self.inner.transact_write(req)?;
-        if flag != 0 && self.remaining.fetch_and(!flag, Ordering::AcqRel) & flag != 0 {
-            return Err(Error::OutcomeUnknown("injected state reply loss".into()));
-        }
-        Ok(resp)
-    }
-}
-contracts::test_support::impl_table_port!(LostReplies);
-contracts::delegate_table_metadata!(LostReplies, inner);
 
 #[tokio::test]
 async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_retry_commits() {
@@ -102,7 +94,7 @@ async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_ret
     let first_target;
     let recs = mem_tables();
     let frec = Arc::new(LostReplies {
-        inner: MemTable::new(),
+        inner: Arc::new(MemTable::new()),
         remaining: AtomicUsize::new(3),
     });
     let fclient = frec.client();

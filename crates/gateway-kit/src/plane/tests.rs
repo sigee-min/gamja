@@ -7,12 +7,11 @@ use crate::{
     },
     lifecycle::start_gateway_metrics_with_extra,
 };
-use model::time::Clock;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc, Barrier,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -23,27 +22,7 @@ use tokio::{
 };
 use transport::{AgentPool, AgentPoolConfig};
 
-struct ManualClock {
-    now_ms: AtomicU64,
-}
-
-impl ManualClock {
-    fn new(start_ms: u64) -> Arc<Self> {
-        Arc::new(Self {
-            now_ms: AtomicU64::new(start_ms),
-        })
-    }
-
-    fn advance_ms(&self, delta: u64) {
-        self.now_ms.fetch_add(delta, Ordering::SeqCst);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.now_ms.load(Ordering::SeqCst)
-    }
-}
+use model::time::ManualClock;
 
 fn test_agent_pool() -> AgentPool {
     let now = pki::now_secs();
@@ -102,7 +81,7 @@ fn unclassified_defaults_to_data_never_control() {
 
 #[test]
 fn exhausting_data_plane_never_starves_control_plane() {
-    let clock = ManualClock::new(10_000);
+    let clock = ManualClock::arc(10_000);
     let iso = PlaneIsolation::with_clock(
         test_limits(
             PlaneBudgetLimits {
@@ -170,7 +149,7 @@ fn exhausting_data_plane_never_starves_control_plane() {
 
 #[test]
 fn exhausting_control_plane_never_starves_data_plane() {
-    let clock = ManualClock::new(20_000);
+    let clock = ManualClock::arc(20_000);
     let iso = PlaneIsolation::with_clock(
         test_limits(
             PlaneBudgetLimits {
@@ -229,7 +208,7 @@ fn exhausting_control_plane_never_starves_data_plane() {
 
 #[test]
 fn preauth_flood_isolated_from_control_and_data_and_releases_on_rate_limit() {
-    let clock = ManualClock::new(30_000);
+    let clock = ManualClock::arc(30_000);
     let iso = PlaneIsolation::with_clock(
         test_limits(
             PlaneBudgetLimits {
@@ -295,7 +274,7 @@ fn preauth_flood_isolated_from_control_and_data_and_releases_on_rate_limit() {
 
 #[test]
 fn handoff_releases_preauth_before_post_auth_zero_double_limiting() {
-    let clock = ManualClock::new(40_000);
+    let clock = ManualClock::arc(40_000);
     let iso = PlaneIsolation::with_clock(
         test_limits(
             PlaneBudgetLimits {
@@ -584,7 +563,7 @@ fn drain_keeps_semaphore_sealed_against_delayed_acquire_after_guard() {
 
 #[tokio::test]
 async fn openmetrics_renders_exact_counts_and_serves_over_http_metrics() {
-    let clock = ManualClock::new(50_000);
+    let clock = ManualClock::arc(50_000);
     let iso = PlaneIsolation::with_clock(
         test_limits(
             PlaneBudgetLimits {

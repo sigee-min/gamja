@@ -106,34 +106,9 @@ impl AutopilotReadSnapshot {
 mod tests {
     use super::*;
     use autopilot::{
-        AlertEvent, AutopilotConfig, BoxFuture, ClusterBackend, DEFAULT_MAX_AUDIT_ENTRIES,
-        ExecutionContext, Tier0Tool, Tier1Action, Tier2Action,
+        AlertEvent, AutopilotConfig, DEFAULT_MAX_AUDIT_ENTRIES, test_support::NoopBackend,
     };
     use contracts::events::EventSeverity;
-
-    struct NoopBackend;
-    impl ClusterBackend for NoopBackend {
-        fn execute_tier0<'a>(
-            &'a self,
-            _: &'a Tier0Tool,
-        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
-        }
-        fn execute_tier1<'a>(
-            &'a self,
-            _: &'a Tier1Action,
-            _: &'a ExecutionContext,
-        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
-        }
-        fn execute_tier2_approved<'a>(
-            &'a self,
-            _: &'a Tier2Action,
-            _: &'a ExecutionContext,
-        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
-        }
-    }
 
     #[tokio::test]
     async fn snapshot_publishes_bounded_arc_tail_and_o1_summary_across_eviction() {

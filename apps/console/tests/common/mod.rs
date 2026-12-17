@@ -5,12 +5,12 @@
 )]
 use bytes::Bytes;
 use contracts::{
-    containers::{Container, Create, Directory, Kind as CK},
+    containers::Kind as CK,
     controller::{AgentRecord, PeerRole, ReplicaGroupRecord},
     events::{HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry, HookUpsertRequest},
     replication::ReplicaId,
     table::*,
-    test_support::{MemFiles, MemObjects, MemTable, StaticAgentTelemetry},
+    test_support::{MemCatalog, MemFiles, MemObjects, MemTable, StaticAgentTelemetry},
 };
 use gamja_console::{
     ConsoleAdminNode, ConsoleConfig, ConsoleUserNode,
@@ -19,7 +19,7 @@ use gamja_console::{
 use gateway_kit::http::test_support::{ClusterTestPki, cluster_peer_http_client, spawn_http};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Response};
-use model::{DatasetId, Error, Result};
+use model::{DatasetId, Result};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -99,63 +99,6 @@ pub fn json_http(st: u16, body: String) -> Response<Full<Bytes>> {
         .header("content-type", "application/json")
         .body(Full::new(Bytes::from(body)))
         .unwrap()
-}
-
-pub struct MemCatalog(pub Mutex<Vec<Container>>);
-impl MemCatalog {
-    pub fn ctr(kind: CK, name: &str, dataset: u64, slot: u32) -> Container {
-        Container {
-            kind,
-            id: name.into(),
-            name: name.into(),
-            dataset,
-            slot,
-            revision: 1,
-            read_only: false,
-            creation_token: None,
-        }
-    }
-}
-impl Default for MemCatalog {
-    fn default() -> Self {
-        Self(Mutex::new(vec![Self::ctr(CK::Bucket, "photos", 10, 1)]))
-    }
-}
-impl Directory for MemCatalog {
-    fn containers(&self, kind: CK) -> Result<Vec<Container>> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| c.kind == kind)
-            .cloned()
-            .collect())
-    }
-    fn create(&self, r: Create) -> Result<Container> {
-        let mut g = self.0.lock().unwrap();
-        let c = Container {
-            kind: r.kind,
-            id: r.name.clone(),
-            name: r.name,
-            dataset: 100 + g.len() as u64,
-            slot: g.len() as u32 + 1,
-            revision: 1,
-            read_only: r.read_only,
-            creation_token: None,
-        };
-        g.push(c.clone());
-        Ok(c)
-    }
-    fn delete(&self, kind: CK, id: &str, _: u64) -> Result<()> {
-        let mut g = self.0.lock().unwrap();
-        let n = g.len();
-        g.retain(|c| !(c.kind == kind && (c.id == id || c.name == id)));
-        (g.len() != n).then_some(()).ok_or(Error::NotFound)
-    }
-    fn enter(&self, _: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        Ok(Box::new(()))
-    }
 }
 
 pub fn seeded_docs_vec_table() -> Arc<MemTable> {
@@ -798,7 +741,10 @@ impl DirectHarness {
             .with_platform_ensure(tables);
         let svcs = MultiplexServices::default()
             .with_objects(objs)
-            .with_catalog(CatalogServices::new(Arc::new(MemCatalog::default())))
+            .with_catalog(CatalogServices::new(Arc::new(
+                MemCatalog::new(vec![MemCatalog::container(CK::Bucket, "photos", 10, 1)])
+                    .with_strict_delete(true),
+            )))
             .with_agent_admin(Arc::new(StaticAgentTelemetry::new(
                 "direct-agent-1",
                 "127.0.0.1:0",
@@ -883,12 +829,15 @@ impl TlsClusterHarness {
         write_pki_files_atomic(&pki_dir, &ca_pem, &nc, &nk)?;
 
         let (objects, tables) = (Arc::new(MemObjects::default()), Arc::new(MemTable::new()));
-        let catalog = Arc::new(MemCatalog(Mutex::new(vec![
-            MemCatalog::ctr(CK::Bucket, "bucket-a", 11, 1),
-            MemCatalog::ctr(CK::Bucket, "bucket-b", 12, 2),
-            MemCatalog::ctr(CK::Share, "share-a", 21, 3),
-            MemCatalog::ctr(CK::Share, "share-b", 22, 4),
-        ])));
+        let catalog = Arc::new(
+            MemCatalog::new(vec![
+                MemCatalog::container(CK::Bucket, "bucket-a", 11, 1),
+                MemCatalog::container(CK::Bucket, "bucket-b", 12, 2),
+                MemCatalog::container(CK::Share, "share-a", 21, 3),
+                MemCatalog::container(CK::Share, "share-b", 22, 4),
+            ])
+            .with_strict_delete(true),
+        );
         objects.put_bytes(DatasetId(11), "hello.txt", b"s3-obj")?;
         objects.put_bytes(DatasetId(21), "notes/v1.txt", b"file")?;
 

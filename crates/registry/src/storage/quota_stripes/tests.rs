@@ -1,11 +1,8 @@
 use super::*;
 use crate::{server::test_state, upload};
 use contracts::{
-    table::{
-        BatchGetResp, DeleteItemReq, GetItemReq, Item, PlatformTableClient, PutItemReq,
-        ReturnValues, TablePort,
-    },
-    test_support::{MemObjects, MemTable},
+    table::{DeleteItemReq, GetItemReq, Item, PlatformTableClient, PutItemReq, ReturnValues},
+    test_support::{HookedTable, MemObjects, MemTable},
 };
 use std::sync::Arc;
 
@@ -25,25 +22,22 @@ impl CorruptStripeTable {
     fn set_injected(&self, item: Option<Item>) {
         *self.injected.lock() = item;
     }
-}
 
-impl contracts::test_support::TestTablePort for CorruptStripeTable {
-    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-        Some(self.inner.as_ref())
-    }
-
-    fn batch_get(&self, req: &BatchGetReq) -> model::Result<BatchGetResp> {
-        let mut resp = self.inner.batch_get(req)?;
-        if let Some(item) = self.injected.lock().clone()
-            && let Some(table) = resp.tables.first_mut()
-        {
-            table.items.push(item);
-        }
-        Ok(resp)
+    fn client(self: &Arc<Self>) -> PlatformTableClient {
+        let s = Arc::clone(self);
+        HookedTable::new(self.inner.clone())
+            .on_batch_get(move |port, req| {
+                let mut resp = port.batch_get(req)?;
+                if let Some(item) = s.injected.lock().clone()
+                    && let Some(table) = resp.tables.first_mut()
+                {
+                    table.items.push(item);
+                }
+                Ok(resp)
+            })
+            .platform_client(Arc::clone(&self.inner))
     }
 }
-contracts::test_support::impl_table_port!(CorruptStripeTable);
-contracts::delegate_table_metadata!(CorruptStripeTable, inner);
 
 fn load_stripe_item(state: &State, tid: TableId, stripe: usize) -> Option<Item> {
     state
@@ -275,8 +269,7 @@ fn malformed_stripe_counters_and_missing_revision_fail_closed_with_corruption() 
     let mem = Arc::new(MemTable::new());
     let fault_table = CorruptStripeTable::new(mem);
     let mut state = test_state();
-    state.tables =
-        RegistryTables::ensure(PlatformTableClient::from_unified(fault_table.clone())).unwrap();
+    state.tables = RegistryTables::ensure(fault_table.client()).unwrap();
     state.objects = Arc::new(MemObjects::new());
     state.config.max_uploads = 4;
     state.config.max_spool_bytes = (QUOTA_STRIPES as u64) * BYTE_STRIPE_UNIT;

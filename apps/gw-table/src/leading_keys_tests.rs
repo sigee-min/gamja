@@ -618,28 +618,13 @@ fn query_alias_collision_routes_and_authorizes_same_partition_for_base_lsi_and_g
     use crate::{
         coordinator_2pc::TransactCoordinator,
         mapper::dispatch_target,
-        test_support::{MapCluster, TestTablePort, split_dir, test_adm},
+        test_support::{MapCluster, split_dir, test_adm},
     };
-    use contracts::table::{KeyScalar, LocalSecondaryIndex, QueryReq, QueryResp};
+    use contracts::{
+        table::{KeyScalar, LocalSecondaryIndex, QueryResp},
+        test_support::HookedTable,
+    };
     use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct RecordingQueryPort {
-        pid: PartitionId,
-        last_hit: Arc<AtomicU64>,
-    }
-
-    impl TestTablePort for RecordingQueryPort {
-        fn query(&self, _: &QueryReq) -> model::Result<QueryResp> {
-            self.last_hit.store(self.pid.0, Ordering::SeqCst);
-            Ok(QueryResp {
-                items: vec![],
-                last_evaluated_key: None,
-                scanned_count: 0,
-            })
-        }
-    }
-    crate::test_support::impl_table_port!(RecordingQueryPort, scan);
-    contracts::reject_vector_search!(RecordingQueryPort);
 
     let mut schema = typed_tenant_schema(AttributeType::String);
     schema.lsis = vec![LocalSecondaryIndex {
@@ -652,15 +637,20 @@ fn query_alias_collision_routes_and_authorizes_same_partition_for_base_lsi_and_g
     }];
     let dir = split_dir(schema.id, 1, &["tenant-b", "tenant-m", "tenant-t"]);
     let last_hit = Arc::new(AtomicU64::new(0));
-    let ports: BTreeMap<PartitionId, Arc<RecordingQueryPort>> = (1..=4)
+    let ports: BTreeMap<PartitionId, Arc<HookedTable>> = (1..=4)
         .map(|id| {
             let pid = PartitionId(id);
+            let hit = Arc::clone(&last_hit);
             (
                 pid,
-                Arc::new(RecordingQueryPort {
-                    pid,
-                    last_hit: Arc::clone(&last_hit),
-                }),
+                Arc::new(HookedTable::default().on_query(move |_, _| {
+                    hit.store(pid.0, Ordering::SeqCst);
+                    Ok(QueryResp {
+                        items: vec![],
+                        last_evaluated_key: None,
+                        scanned_count: 0,
+                    })
+                })),
             )
         })
         .collect();

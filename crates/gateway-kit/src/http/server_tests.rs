@@ -369,93 +369,38 @@ async fn http2_enforces_connection_flow_control_window_over_real_connection() {
 mod mtls_alpn_and_deadline_tests {
     use super::*;
     use arc_swap::ArcSwap;
-    use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop};
+    use pki::{PeerRole, test_support::TestPki};
     use rustls::pki_types::ServerName;
-    use std::{
-        net::{IpAddr, Ipv4Addr},
-        sync::atomic::{AtomicUsize, Ordering},
-    };
-    use tokio_rustls::TlsConnector;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct TestPki {
-        ca_pem: String,
-        ca: CaAuthority,
-        now: u64,
-    }
-
-    impl TestPki {
-        fn new() -> Self {
-            let now = model::time::now_secs();
-            let (mat, ca) = CaAuthority::generate("gateway-kit-alpn-test", now).unwrap();
-            Self {
-                ca_pem: mat.cert_pem,
-                ca,
-                now,
-            }
-        }
-
-        fn issue(&self, serial: u64, role: PeerRole, node_id: &str) -> (String, String) {
-            let kp = generate_keypair_and_pop(|_| b"test-pop".to_vec()).unwrap();
-            let dns = ["localhost".to_owned()];
-            let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
-            let cert_pem = self
-                .ca
-                .sign_leaf(&LeafCertSpec {
-                    serial,
-                    role,
-                    node_id,
-                    dns_names: &dns,
-                    ip_addrs: &ips,
-                    pubkey_sec1: &kp.pubkey_sec1,
-                    ttl_secs: pki::LEAF_CERT_TTL_SECS,
-                    now_unix_secs: self.now,
-                })
-                .unwrap();
-            (cert_pem.cert_pem, kp.key_pem.to_string())
-        }
-
-        fn connector(&self, cert_pem: &str, key_pem: &str, alpn: &[&[u8]]) -> TlsConnector {
-            let base = pki::tls::client(
-                self.ca_pem.as_bytes(),
-                cert_pem.as_bytes(),
-                key_pem.as_bytes(),
-            )
+    async fn send_mtls(
+        pki: &TestPki,
+        cert: &str,
+        key: &str,
+        addr: SocketAddr,
+        alpn: &[&[u8]],
+        bytes: &[u8],
+    ) -> Vec<u8> {
+        let conn = pki
+            .client_connector_with_alpn(cert.as_bytes(), key.as_bytes(), alpn)
             .unwrap();
-            let mut cfg = (*base.http_config).clone();
-            cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-            TlsConnector::from(Arc::new(cfg))
-        }
-
-        async fn send(
-            &self,
-            cert: &str,
-            key: &str,
-            addr: SocketAddr,
-            alpn: &[&[u8]],
-            bytes: &[u8],
-        ) -> Vec<u8> {
-            let conn = self.connector(cert, key, alpn);
-            let mut tls_s = conn
-                .connect(
-                    ServerName::try_from("localhost").unwrap(),
-                    TcpStream::connect(addr).await.unwrap(),
-                )
-                .await
-                .unwrap();
-            let _ = tls_s.write_all(bytes).await;
-            let mut buf = Vec::new();
-            let _ = tokio::time::timeout(Duration::from_secs(2), tls_s.read_to_end(&mut buf)).await;
-            buf
-        }
+        let mut tls_s = conn
+            .connect(
+                ServerName::try_from("localhost").unwrap(),
+                TcpStream::connect(addr).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = tls_s.write_all(bytes).await;
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), tls_s.read_to_end(&mut buf)).await;
+        buf
     }
 
     fn dual_alpn_tls(pki: &TestPki, srv_cert: &str, srv_key: &str) -> crate::http::ClusterTlsSlot {
-        let acceptor = pki::tls::cluster_http_mtls(
-            srv_cert.as_bytes(),
-            srv_key.as_bytes(),
-            pki.ca_pem.as_bytes(),
-        )
-        .unwrap();
+        let acceptor =
+            pki::tls::cluster_http_mtls(srv_cert.as_bytes(), srv_key.as_bytes(), pki.ca_bytes())
+                .unwrap();
         Arc::new(ArcSwap::from_pointee(acceptor))
     }
 
@@ -463,9 +408,9 @@ mod mtls_alpn_and_deadline_tests {
     /// sending the HTTP/2 preface must time out and release its accept-loop permit.
     #[tokio::test]
     async fn stalled_h2_alpn_connection_releases_permit_after_header_timeout() {
-        let pki = TestPki::new();
-        let (srv_cert, srv_key) = pki.issue(1, PeerRole::GatewayS3, "gw-s3-1");
-        let (cli_cert, cli_key) = pki.issue(2, PeerRole::Edge, "edge-1");
+        let pki = TestPki::generate("gateway-kit-alpn-test").unwrap();
+        let (srv_cert, srv_key) = pki.issue(PeerRole::GatewayS3, "gw-s3-1").unwrap();
+        let (cli_cert, cli_key) = pki.issue(PeerRole::Edge, "edge-1").unwrap();
         let tls = dual_alpn_tls(&pki, &srv_cert, &srv_key);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -486,7 +431,9 @@ mod mtls_alpn_and_deadline_tests {
             .unwrap();
         });
 
-        let h2_conn = pki.connector(&cli_cert, &cli_key, &[b"h2"]);
+        let h2_conn = pki
+            .client_connector_with_alpn(cli_cert.as_bytes(), cli_key.as_bytes(), &[b"h2"])
+            .unwrap();
         let _stalled_tls = h2_conn
             .connect(
                 ServerName::try_from("localhost").unwrap(),
@@ -495,15 +442,15 @@ mod mtls_alpn_and_deadline_tests {
             .await
             .unwrap();
 
-        let resp = pki
-            .send(
-                &cli_cert,
-                &cli_key,
-                addr,
-                &[b"http/1.1"],
-                b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            )
-            .await;
+        let resp = send_mtls(
+            &pki,
+            &cli_cert,
+            &cli_key,
+            addr,
+            &[b"http/1.1"],
+            b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
 
         let _ = stop_tx.send(true);
@@ -543,26 +490,24 @@ mod mtls_alpn_and_deadline_tests {
     /// never reach the handler, while clients without ALPN explicitly fall back to HTTP/1.1.
     #[tokio::test]
     async fn tls_alpn_protocol_mismatch_never_reaches_handler() {
-        let pki = TestPki::new();
-        let (srv_cert, srv_key) = pki.issue(10, PeerRole::GatewayS3, "gw-s3-1");
-        let (cli_cert, cli_key) = pki.issue(11, PeerRole::Edge, "edge-1");
+        let pki = TestPki::generate("gateway-kit-alpn-test").unwrap();
+        let (srv_cert, srv_key) = pki.issue(PeerRole::GatewayS3, "gw-s3-1").unwrap();
+        let (cli_cert, cli_key) = pki.issue(PeerRole::Edge, "edge-1").unwrap();
         let tls = dual_alpn_tls(&pki, &srv_cert, &srv_key);
         let (addr, hits, stop_tx, server) = start_counting_mtls(tls).await;
         let h1_get = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
-        let _ = pki
-            .send(&cli_cert, &cli_key, addr, &[b"http/1.1"], H2_PREFACE)
-            .await;
+        let _ = send_mtls(&pki, &cli_cert, &cli_key, addr, &[b"http/1.1"], H2_PREFACE).await;
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        let resp = pki.send(&cli_cert, &cli_key, addr, &[b"h2"], h1_get).await;
+        let resp = send_mtls(&pki, &cli_cert, &cli_key, addr, &[b"h2"], h1_get).await;
         assert!(resp.is_empty());
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        let _ = pki.send(&cli_cert, &cli_key, addr, &[], H2_PREFACE).await;
+        let _ = send_mtls(&pki, &cli_cert, &cli_key, addr, &[], H2_PREFACE).await;
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        let ok = pki.send(&cli_cert, &cli_key, addr, &[], h1_get).await;
+        let ok = send_mtls(&pki, &cli_cert, &cli_key, addr, &[], h1_get).await;
         assert!(String::from_utf8_lossy(&ok).starts_with("HTTP/1.1 200 OK"));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 

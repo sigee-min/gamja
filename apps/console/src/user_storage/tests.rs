@@ -6,8 +6,9 @@ use super::{
 use auth::user::{remote_files::SHARE_CACHE_TTL, storage::Storage};
 use contracts::{
     ObjectService,
-    containers::{Container, Create, Directory as ContainerDirectory, Kind as CK},
+    containers::{Container, Kind as CK},
     files::*,
+    test_support::MemCatalog,
 };
 use model::{
     ChunkId, DatasetId, Error, FileReference, ObjectCondition, ObjectInfo, ObjectPage, Result,
@@ -30,66 +31,31 @@ macro_rules! ret_stub {
     {$(fn $f:ident($($a:ty),*) -> $r:ty = $v:expr;)*} => { $(fn $f(&self, $(_: $a),*) -> $r { Ok($v) })* };
 }
 
-struct StubCatalog {
-    buckets: RwLock<Vec<Container>>,
-    shares: RwLock<Vec<Container>>,
-    fail_containers: RwLock<Option<&'static str>>,
-    fail_enter: RwLock<BTreeSet<u64>>,
-    conflict_enter: RwLock<BTreeSet<u64>>,
-    b_calls: AtomicUsize,
-    s_calls: AtomicUsize,
-}
-impl StubCatalog {
-    fn new(b: Vec<Container>, s: Vec<Container>) -> Self {
-        Self {
-            buckets: RwLock::new(b),
-            shares: RwLock::new(s),
-            fail_containers: RwLock::new(None),
-            fail_enter: Default::default(),
-            conflict_enter: Default::default(),
-            b_calls: 0.into(),
-            s_calls: 0.into(),
-        }
-    }
-    fn calls(&self) -> (usize, usize) {
-        (
-            self.b_calls.load(Ordering::Acquire),
-            self.s_calls.load(Ordering::Acquire),
-        )
-    }
-}
-impl ContainerDirectory for StubCatalog {
-    fn containers(&self, kind: CK) -> Result<Vec<Container>> {
-        if let Some(msg) = *self.fail_containers.read() {
-            return Err(Error::backend_message(msg));
-        }
-        Ok(match kind {
-            CK::Bucket => {
-                self.b_calls.fetch_add(1, Ordering::AcqRel);
-                self.buckets.read().clone()
-            }
-            CK::Share => {
-                self.s_calls.fetch_add(1, Ordering::AcqRel);
-                self.shares.read().clone()
-            }
-        })
-    }
-    stub_err! { Error::Unauthorized; fn create(Create) -> Result<Container>; fn delete(CK, &str, u64) -> Result<()>; }
-    fn enter(&self, ds: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        if self.fail_enter.read().contains(&ds.0) {
-            return Err(Error::ResourceExhausted("busy".into()));
-        }
-        if self.conflict_enter.read().contains(&ds.0) {
-            return Err(Error::Conflict("closing".into()));
-        }
-        self.buckets
-            .read()
-            .iter()
-            .chain(self.shares.read().iter())
-            .any(|c| c.dataset == ds.0)
-            .then(|| Box::new(()) as Box<dyn Send + Sync>)
-            .ok_or(Error::NotFound)
-    }
+fn fault_catalog(
+    containers: Vec<Container>,
+    fail_containers: Arc<RwLock<Option<&'static str>>>,
+    fail_enter: Arc<RwLock<BTreeSet<u64>>>,
+    conflict_enter: Arc<RwLock<BTreeSet<u64>>>,
+) -> Arc<MemCatalog> {
+    Arc::new(
+        MemCatalog::read_only(containers)
+            .with_strict_enter(true)
+            .on_containers(move |_| {
+                if let Some(msg) = *fail_containers.read() {
+                    return Err(Error::backend_message(msg));
+                }
+                Ok(())
+            })
+            .on_enter(move |ds| {
+                if fail_enter.read().contains(&ds.0) {
+                    return Err(Error::ResourceExhausted("busy".into()));
+                }
+                if conflict_enter.read().contains(&ds.0) {
+                    return Err(Error::Conflict("closing".into()));
+                }
+                Ok(())
+            }),
+    )
 }
 
 struct StubObjects(BTreeMap<u64, Vec<(String, u64, u64)>>);
@@ -257,10 +223,16 @@ fn ctr(kind: CK, name: &str, dataset: u64, slot: u32, read_only: bool) -> Contai
 
 #[test]
 fn bucket_cache_and_usage_scan_cap_null_vs_zero() {
-    let cat = Arc::new(StubCatalog::new(
-        vec![ctr(CK::Bucket, "alpha", 1, 0, false)],
-        vec![ctr(CK::Share, "root", 99, 0, false)],
-    ));
+    let conflict_enter = Arc::new(RwLock::new(BTreeSet::new()));
+    let cat = fault_catalog(
+        vec![
+            ctr(CK::Bucket, "alpha", 1, 0, false),
+            ctr(CK::Share, "root", 99, 0, false),
+        ],
+        Arc::default(),
+        Arc::default(),
+        Arc::clone(&conflict_enter),
+    );
     let rows = BTreeMap::from([
         (1, vec![("hello.txt".into(), 12, 10)]),
         (2, vec![("new.txt".into(), 12, 10)]),
@@ -284,25 +256,30 @@ fn bucket_cache_and_usage_scan_cap_null_vs_zero() {
     st.set_cache_ttl(Duration::ZERO);
     assert!(st.buckets().len() == 1 && cat.calls().0 == 3);
     st.set_cache_ttl(SHARE_CACHE_TTL);
-    cat.buckets
-        .write()
+    cat.containers_mut()
         .push(ctr(CK::Bucket, "beta", 2, 1, false));
     assert_eq!(st.stat("beta", "new.txt").unwrap().name, "new.txt");
-    cat.conflict_enter.write().insert(2);
-    cat.buckets.write()[1] = ctr(CK::Bucket, "beta", 3, 1, false);
+    conflict_enter.write().insert(2);
+    for c in cat.containers_mut().iter_mut() {
+        if c.kind == CK::Bucket && c.name == "beta" {
+            *c = ctr(CK::Bucket, "beta", 3, 1, false);
+        }
+    }
     assert_eq!(st.stat("beta", "moved.txt").unwrap().name, "moved.txt");
-    cat.buckets.write().retain(|b| b.name != "beta");
+    cat.containers_mut()
+        .retain(|b| !(b.kind == CK::Bucket && b.name == "beta"));
     assert!(matches!(st.stat("beta", "moved.txt"), Err(Error::NotFound)) && cat.calls().0 == 6);
 
-    let cat2 = Arc::new(StubCatalog::new(
+    let cat2 = fault_catalog(
         vec![
             ctr(CK::Bucket, "empty", 1, 0, false),
             ctr(CK::Bucket, "large", 2, 1, false),
             ctr(CK::Bucket, "offline", 3, 2, true),
         ],
-        vec![],
-    ));
-    cat2.fail_enter.write().insert(3);
+        Arc::default(),
+        Arc::new(RwLock::new(BTreeSet::from([3]))),
+        Arc::default(),
+    );
     let rows2 = BTreeMap::from([
         (1, vec![]),
         (
@@ -338,10 +315,13 @@ fn bucket_cache_and_usage_scan_cap_null_vs_zero() {
 
 #[test]
 fn share_cache_export_info_and_usage_hardlink_dedup() {
-    let cat = Arc::new(StubCatalog::new(
-        vec![],
+    let conflict_enter = Arc::new(RwLock::new(BTreeSet::new()));
+    let cat = fault_catalog(
         vec![ctr(CK::Share, "docs", 10, 1, false)],
-    ));
+        Arc::default(),
+        Arc::default(),
+        Arc::clone(&conflict_enter),
+    );
     let de = |cookie, name: &str, inode| DirEntry {
         cookie,
         name: name.into(),
@@ -401,15 +381,16 @@ fn share_cache_export_info_and_usage_hardlink_dedup() {
     st.set_cache_ttl(Duration::ZERO);
     assert_eq!(st.stat("docs", "").unwrap().kind, "directory");
     st.set_cache_ttl(SHARE_CACHE_TTL);
-    cat.shares
-        .write()
+    cat.containers_mut()
         .push(ctr(CK::Share, "media", 11, 2, false));
     assert_eq!(st.stat("media", "").unwrap().kind, "directory");
-    cat.conflict_enter.write().insert(11);
-    cat.shares.write().retain(|c| c.name != "media");
+    conflict_enter.write().insert(11);
+    cat.containers_mut()
+        .retain(|c| !(c.kind == CK::Share && c.name == "media"));
     assert!(matches!(st.stat("media", ""), Err(Error::NotFound)) && cat.calls().1 == 5);
 
-    cat.shares.write().push(ctr(CK::Share, "down", 12, 3, true));
+    cat.containers_mut()
+        .push(ctr(CK::Share, "down", 12, 3, true));
     st.invalidate_cache();
     let (full, _) = collect_share_usage(&st, None, 64, 16).unwrap();
     let (docs, down) = (
@@ -433,7 +414,13 @@ fn share_cache_export_info_and_usage_hardlink_dedup() {
 
 #[test]
 fn bucket_shares_propagates_catalog_failures_distinct_from_empty_catalog() {
-    let cat = Arc::new(StubCatalog::new(vec![], vec![]));
+    let fail_containers = Arc::new(RwLock::new(None));
+    let cat = fault_catalog(
+        vec![],
+        Arc::clone(&fail_containers),
+        Arc::default(),
+        Arc::default(),
+    );
     let st = RemoteBucketStorage::new(
         Arc::clone(&cat) as _,
         Arc::new(StubObjects(BTreeMap::new())),
@@ -444,15 +431,15 @@ fn bucket_shares_propagates_catalog_failures_distinct_from_empty_catalog() {
     assert!(matches!(st.bind("missing"), Err(Error::NotFound)));
 
     st.invalidate_cache();
-    *cat.fail_containers.write() = Some("bucket catalog unavailable");
+    *fail_containers.write() = Some("bucket catalog unavailable");
     assert!(matches!(st.shares(), Err(Error::Backend(_))));
     assert!(matches!(st.share("missing"), Err(Error::Backend(_))));
     assert!(matches!(st.bind("missing"), Err(Error::Backend(_))));
 
-    *cat.fail_containers.write() = None;
+    *fail_containers.write() = None;
     let mut bucket = ctr(CK::Bucket, "alpha", 1, 0, false);
     bucket.id = "catalog-alpha".into();
-    cat.buckets.write().push(bucket);
+    cat.containers_mut().push(bucket);
     let metadata = st.share("alpha").unwrap();
     assert_eq!(metadata.id, "alpha");
     assert_eq!(metadata.name, "alpha");

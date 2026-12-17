@@ -11,46 +11,23 @@ use contracts::{
         GetQueueAttributesReq, ReceiveMessageReq, SendMessageReq, SetQueueAttributesReq, SqsPort,
     },
     storage::{KvDurabilityPort, NoopKvDurabilityPort},
-    table::{
-        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, PlatformTableEnsurePort,
-        PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        TableId, TableMetricsSnapshot, TablePort, TransactWriteReq, TransactWriteResp,
-        UpdateItemReq, UpdateItemResp,
-    },
+    table::{GetItemReq, TablePort},
     test_support::ContentSlab,
 };
-use model::{Error as ModelError, Result as ModelResult, time::Clock};
+use model::{Error as ModelError, Result as ModelResult};
 use parking_lot::Mutex;
 use sqs::{SqsConfig, SqsEngine, SqsStoreRouter};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
 };
 use table::engine::TableEngine;
 use volume::{Limits, Store, device::Group};
 
-struct ManualClock(AtomicU64);
-
-impl ManualClock {
-    fn new(now_ms: u64) -> Arc<Self> {
-        Arc::new(Self(AtomicU64::new(now_ms)))
-    }
-
-    fn advance_ms(&self, delta_ms: u64) {
-        self.0.fetch_add(delta_ms, Ordering::SeqCst);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+use model::time::ManualClock;
 
 /// Thin `TablePort` wrapper that injects deterministic one-shot / N-shot transient I/O errors
 /// on `get_settled_item` (optionally scoped to a single `queue_name` sort key).
@@ -116,73 +93,16 @@ impl FaultTablePort {
         }
         Ok(())
     }
-}
-
-impl TablePort for FaultTablePort {
-    fn put_item(&self, req: &PutItemReq) -> ModelResult<PutItemResp> {
-        self.inner.put_item(req)
-    }
-
-    fn get_item(&self, req: &GetItemReq) -> ModelResult<GetItemResp> {
-        self.inner.get_item(req)
-    }
-
-    fn get_settled_item(&self, req: &GetItemReq) -> ModelResult<GetItemResp> {
-        self.maybe_fail_get(req)?;
-        self.inner.get_settled_item(req)
-    }
-
-    fn update_item(&self, req: &UpdateItemReq) -> ModelResult<UpdateItemResp> {
-        self.inner.update_item(req)
-    }
-
-    fn delete_item(&self, req: &DeleteItemReq) -> ModelResult<DeleteItemResp> {
-        self.inner.delete_item(req)
-    }
-
-    fn query(&self, req: &QueryReq) -> ModelResult<QueryResp> {
-        self.inner.query(req)
-    }
-
-    fn query_settled(&self, req: &QueryReq) -> ModelResult<QueryResp> {
-        self.inner.query_settled(req)
-    }
-
-    fn batch_get(&self, req: &BatchGetReq) -> ModelResult<BatchGetResp> {
-        self.inner.batch_get(req)
-    }
-
-    fn batch_write(&self, req: &BatchWriteReq) -> ModelResult<BatchWriteResp> {
-        self.inner.batch_write(req)
-    }
-
-    fn transact_write(&self, req: &TransactWriteReq) -> ModelResult<TransactWriteResp> {
-        self.inner.transact_write(req)
-    }
-
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> ModelResult<PrepareTransactResp> {
-        self.inner.prepare_transact_item(req)
-    }
-
-    fn commit_transact(&self, req: &CommitTransactReq) -> ModelResult<()> {
-        self.inner.commit_transact(req)
-    }
-
-    fn abort_transact(&self, req: &AbortTransactReq) -> ModelResult<()> {
-        self.inner.abort_transact(req)
-    }
-
-    fn table_metrics(&self, table_id: TableId) -> ModelResult<TableMetricsSnapshot> {
-        self.inner.table_metrics(table_id)
-    }
-}
-
-impl PlatformTableEnsurePort for FaultTablePort {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> ModelResult<EnsurePlatformTablesReply> {
-        self.inner.ensure_platform_tables(req)
+    fn table_port(self: &Arc<Self>) -> Arc<dyn TablePort> {
+        let s = Arc::clone(self);
+        Arc::new(
+            contracts::test_support::HookedTable::new(self.inner.clone()).on_get_settled(
+                move |port, req| {
+                    s.maybe_fail_get(req)?;
+                    port.get_settled_item(req)
+                },
+            ),
+        )
     }
 }
 
@@ -276,12 +196,12 @@ impl TestFixture {
         let raw_table = Arc::new(TableEngine::new(table_store, Arc::clone(&slab)));
         let table = FaultTablePort::new(raw_table);
         let router = FaultStoreRouter::new(cell_store);
-        let clock = ManualClock::new(10_000_000);
+        let clock = ManualClock::arc(10_000_000);
         let engine = SqsEngine::open_with_router_and_clock(
             router.clone(),
             slab,
-            table.clone(),
-            table.clone(),
+            table.table_port(),
+            table.inner.clone(),
             config,
             clock.clone(),
         );

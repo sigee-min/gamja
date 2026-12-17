@@ -203,33 +203,11 @@ impl BandwidthBucket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
-
-    struct ManualClock(AtomicU64);
-
-    impl ManualClock {
-        fn new(start_ms: u64) -> Arc<Self> {
-            Arc::new(Self(AtomicU64::new(start_ms)))
-        }
-
-        fn advance_ms(&self, delta_ms: u64) {
-            self.0.fetch_add(delta_ms, Ordering::AcqRel);
-        }
-
-        fn rewind_ms(&self, target_ms: u64) {
-            self.0.store(target_ms, Ordering::Release);
-        }
-    }
-
-    impl Clock for ManualClock {
-        fn now_ms(&self) -> u64 {
-            self.0.load(Ordering::Acquire)
-        }
-    }
+    use crate::time::ManualClock;
 
     #[test]
     fn clock_bucket_deterministic_refill_debt_fractional_and_clamping() {
-        let clock = ManualClock::new(10_000);
+        let clock = ManualClock::arc(10_000);
         let mut bucket = BandwidthBucket::with_clock(64 * 1024, 64 * 1024, clock.clone());
         assert_eq!(bucket.available_bytes(), 64 * 1024);
         assert!(
@@ -249,13 +227,13 @@ mod tests {
         clock.advance_ms(60_000);
         bucket.refill();
         assert_eq!(bucket.available_bytes(), 64 * 1024);
-        clock.rewind_ms(1_000);
+        clock.set_ms(1_000);
         assert!(bucket.try_acquire(16 * 1024));
         bucket.refill();
         assert_eq!(bucket.available_bytes(), 48 * 1024);
 
         // Overshoot debt tracking.
-        let clock = ManualClock::new(1_000);
+        let clock = ManualClock::arc(1_000);
         let mut debt = BandwidthBucket::with_clock(1000, 1000, clock.clone());
         assert!(debt.can_spend(2500) && debt.try_acquire(2500) && debt.available_bytes() == 0);
         for (dt, avail, spend) in [(1000, 0, false), (500, 0, false), (1000, 1000, true)] {
@@ -266,7 +244,7 @@ mod tests {
         assert!(debt.can_spend(2500));
 
         // Sub-millisecond fractional token accumulation + zero rate/burst clamping.
-        let clock = ManualClock::new(0);
+        let clock = ManualClock::arc(0);
         let mut frac = BandwidthBucket::with_clock(500, 500, clock.clone());
         assert!(frac.try_acquire(500));
         for _ in 0..1000 {
@@ -304,7 +282,7 @@ mod tests {
             Err(Error::ResourceExhausted(_))
         ));
 
-        let clock = ManualClock::new(1_000);
+        let clock = ManualClock::arc(1_000);
         let mbucket = Arc::new(Mutex::new(BandwidthBucket::with_clock(
             1000,
             1000,

@@ -29,7 +29,11 @@ async fn require_login_and_exact_cluster_before_execution() {
     let (_, auth, _, _, ak, sk) = make_shared_authorities().await;
     let backend = Arc::new(StubRdbPort::new());
     let missing = app(backend.clone(), auth.clone(), None);
-    let configured = app(backend.clone(), auth, Some(Arc::new(StubSecretResolver)));
+    let configured = app(
+        backend.clone(),
+        auth,
+        Some(Arc::new(StubSecretResolver::role_from_arn())),
+    );
     let send = async |app: &Arc<RdsDataApiApp>, path: &str, body: &Value| {
         app.clone()
             .handle_http_body(signed_data_api_req(path, body, &ak, &sk))

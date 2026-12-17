@@ -23,7 +23,7 @@ use gamja_edge::tls::{
 use gamja_edge::{build_proxy_server, run as run_cli, serve_with_shutdown};
 use gateway_kit::http::{ClusterTlsReloader, ClusterTlsSlot};
 use http::StatusCode;
-use pki::{CaAuthority, PeerRole};
+use pki::{PeerRole, test_support::TestPki as BaseTestPki};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -45,41 +45,46 @@ struct TestPki {
 impl TestPki {
     fn generate() -> Self {
         install_rustls_ring_provider();
-        let now = model::time::now_secs();
-        let (root, ca) = CaAuthority::generate("edge-tcp-test-ca", now).expect("ca");
+        let pki = BaseTestPki::generate("edge-tcp-test-ca").expect("ca");
         let ip = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
-        let (edge_c1, edge_k1, _) =
-            common::issue_cert(&ca, PeerRole::Edge, 10, "gamja-edge-1", &[], &[]);
-        let (edge_c2, edge_k2, _) =
-            common::issue_cert(&ca, PeerRole::Edge, 11, "gamja-edge-2", &[], &[]);
-        let ext_dns: Vec<String> = [
-            "localhost",
-            "pg-a.gamja.local",
-            "kv-a.gamja.local",
-            "kv-b.gamja.local",
-            "evil.gamja.local",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        let (ext_c, ext_k, _) =
-            common::issue_cert(&ca, PeerRole::GatewayS3, 20, "edge-ext", &ext_dns, &ip);
-        let up_dns: Vec<String> = ["gamja-gw-rdb", "gamja-gw-kvstore", "localhost"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let (up_c, up_k, _) =
-            common::issue_cert(&ca, PeerRole::GatewayS3, 30, "gamja-gw-up", &up_dns, &ip);
+        let (edge_cert_pem, edge_key_pem) = pki
+            .issue_bytes_with_sans(PeerRole::Edge, "gamja-edge-1", &[], &[])
+            .expect("edge1");
+        let (edge_cert_gen2_pem, edge_key_gen2_pem) = pki
+            .issue_bytes_with_sans(PeerRole::Edge, "gamja-edge-2", &[], &[])
+            .expect("edge2");
+        let (ext_cert_pem, ext_key_pem) = pki
+            .issue_bytes_with_sans(
+                PeerRole::GatewayS3,
+                "edge-ext",
+                &[
+                    "localhost",
+                    "pg-a.gamja.local",
+                    "kv-a.gamja.local",
+                    "kv-b.gamja.local",
+                    "evil.gamja.local",
+                ],
+                &ip,
+            )
+            .expect("ext");
+        let (upstream_cert_pem, upstream_key_pem) = pki
+            .issue_bytes_with_sans(
+                PeerRole::GatewayS3,
+                "gamja-gw-up",
+                &["gamja-gw-rdb", "gamja-gw-kvstore", "localhost"],
+                &ip,
+            )
+            .expect("upstream");
         Self {
-            ca_pem: root.cert_pem.into_bytes(),
-            edge_cert_pem: edge_c1.into_bytes(),
-            edge_key_pem: edge_k1.into_bytes(),
-            edge_cert_gen2_pem: edge_c2.into_bytes(),
-            edge_key_gen2_pem: edge_k2.into_bytes(),
-            ext_cert_pem: ext_c.into_bytes(),
-            ext_key_pem: ext_k.into_bytes(),
-            upstream_cert_pem: up_c.into_bytes(),
-            upstream_key_pem: up_k.into_bytes(),
+            ca_pem: pki.ca_bytes().to_vec(),
+            edge_cert_pem,
+            edge_key_pem,
+            edge_cert_gen2_pem,
+            edge_key_gen2_pem,
+            ext_cert_pem,
+            ext_key_pem,
+            upstream_cert_pem,
+            upstream_key_pem,
         }
     }
 

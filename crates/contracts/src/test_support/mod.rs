@@ -11,10 +11,12 @@ pub use rdb::NoopRdbPort;
 mod content_slab;
 mod durability;
 pub mod k4;
+mod mem_catalog;
 pub use content_slab::ContentSlab;
 pub use durability::{Fault, LocalDurability, Spy};
+pub use mem_catalog::MemCatalog;
 mod mem_slab;
-pub use mem_slab::{InlineOnly, MemSlab, ReadSpy};
+pub use mem_slab::{HookedSlab, InlineOnly, MemSlab, ReadSpy};
 #[cfg(feature = "sqs")]
 mod recording_sqs;
 #[cfg(feature = "sqs")]
@@ -49,6 +51,7 @@ pub use mem_objects::MemObjects;
 pub use mem_projection::MemProjection;
 #[cfg(feature = "table")]
 pub use mem_table::MemTable;
+pub use model::time::ManualClock;
 pub use prop::{
     DEFAULT_PROP_SEED, PropRng, assert_no_panic, prop_cases, prop_seed, run_prop, splitmix64,
 };

@@ -11,10 +11,8 @@ use crate::{
 };
 use contracts::{
     authz::LAMBDA_SERVICE_PRINCIPAL,
-    table::{
-        AttributeValue, DeleteItemReq, DeleteItemResp, PutItemReq, PutItemResp, QueryReq,
-        QueryResp, TableId, TablePort, UpdateItemReq, UpdateItemResp,
-    },
+    table::{AttributeValue, QueryReq, TableId, TablePort},
+    test_support::HookedTable,
 };
 use model::{Error, Result};
 use parking_lot::Mutex;
@@ -49,6 +47,49 @@ struct FailingTable {
 }
 
 impl FailingTable {
+    fn table_port(self: &Arc<Self>) -> Arc<dyn TablePort> {
+        let s_put = Arc::clone(self);
+        let s_upd = Arc::clone(self);
+        let s_del = Arc::clone(self);
+        let s_q = Arc::clone(self);
+        Arc::new(
+            HookedTable::new(Arc::clone(&self.inner))
+                .on_put(move |port, req| {
+                    s_put.check(req.table_id)?;
+                    if req.table_id == s_put.table {
+                        s_put.pause_once(PauseAt::BeforePut);
+                    }
+                    let result = port.put_item(req);
+                    if req.table_id == s_put.table {
+                        s_put.pause_once(PauseAt::AfterPut);
+                    }
+                    result
+                })
+                .on_update(move |port, req| {
+                    s_upd.check(req.table_id)?;
+                    port.update_item(req)
+                })
+                .on_delete(move |port, req| {
+                    s_del.check(req.table_id)?;
+                    port.delete_item(req)
+                })
+                .on_query(move |port, req| {
+                    if req.table_id == s_q.table {
+                        s_q.pause_once(PauseAt::TailRead);
+                        s_q.reads.lock().push(req.clone());
+                        if req.exclusive_start_key.is_some()
+                            && s_q.fail_continuation.load(Ordering::Acquire)
+                        {
+                            return Err(Error::backend_message(
+                                "injected audit continuation failure",
+                            ));
+                        }
+                    }
+                    port.query(req)
+                }),
+        )
+    }
+
     fn pause_once(&self, at: PauseAt) {
         let pause = self.pause.lock().take_if(|p| p.at == at);
         if let Some(pause) = pause {
@@ -67,44 +108,6 @@ impl FailingTable {
         Ok(())
     }
 }
-
-impl contracts::test_support::TestTablePort for FailingTable {
-    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-        Some(self.inner.as_ref())
-    }
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.check(req.table_id)?;
-        if req.table_id == self.table {
-            self.pause_once(PauseAt::BeforePut);
-        }
-        let result = self.inner.put_item(req);
-        if req.table_id == self.table {
-            self.pause_once(PauseAt::AfterPut);
-        }
-        result
-    }
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.check(req.table_id)?;
-        self.inner.update_item(req)
-    }
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.check(req.table_id)?;
-        self.inner.delete_item(req)
-    }
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        if req.table_id == self.table {
-            self.pause_once(PauseAt::TailRead);
-            self.reads.lock().push(req.clone());
-            if req.exclusive_start_key.is_some() && self.fail_continuation.load(Ordering::Acquire) {
-                return Err(Error::backend_message(
-                    "injected audit continuation failure",
-                ));
-            }
-        }
-        self.inner.query(req)
-    }
-}
-contracts::test_support::impl_table_port!(FailingTable);
 
 struct Replicas {
     a: TestVaultHandle,
@@ -131,7 +134,7 @@ async fn replicas(max_credentials: u64) -> Replicas {
         fail_continuation: AtomicBool::new(false),
     });
     let b = IdVaultService::new(
-        VaultStore::new(b_table.clone(), a.svc.store.ids),
+        VaultStore::new(b_table.table_port(), a.svc.store.ids),
         Arc::clone(&a.svc.authority),
         unseal,
         IdVaultConfig {

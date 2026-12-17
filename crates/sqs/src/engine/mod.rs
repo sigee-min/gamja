@@ -567,29 +567,13 @@ mod timer_recovery_tests {
     use model::{Error as ModelError, Result as ModelResult};
     use std::{
         collections::BTreeMap,
-        sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+        sync::atomic::{AtomicUsize, Ordering},
         task::{Context, Poll, Waker},
     };
     use table::engine::TableEngine;
     use volume::{Limits, device::Group};
 
-    struct ManualClock(AtomicU64);
-
-    impl ManualClock {
-        fn new(now_ms: u64) -> Arc<Self> {
-            Arc::new(Self(AtomicU64::new(now_ms)))
-        }
-
-        fn advance_ms(&self, delta_ms: u64) {
-            self.0.fetch_add(delta_ms, Ordering::SeqCst);
-        }
-    }
-
-    impl Clock for ManualClock {
-        fn now_ms(&self) -> u64 {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
+    use model::time::ManualClock;
 
     struct FaultRouter {
         store: Arc<Store>,
@@ -654,7 +638,7 @@ mod timer_recovery_tests {
         let slab: Arc<dyn SlabPort> = Arc::new(ContentSlab::default());
         let table = Arc::new(TableEngine::new(table_store, Arc::clone(&slab)));
         let router = FaultRouter::new(cell_store);
-        let clock = ManualClock::new(20_000_000);
+        let clock = ManualClock::arc(20_000_000);
         let engine = SqsEngine::open_with_router_and_clock(
             router.clone(),
             slab,
@@ -751,7 +735,7 @@ mod timer_recovery_tests {
         let slab: Arc<dyn SlabPort> = Arc::new(ContentSlab::default());
         let table = Arc::new(TableEngine::new(table_store, Arc::clone(&slab)));
         let router = FaultRouter::new(Arc::clone(&cell_store));
-        let clock = ManualClock::new(30_000_000);
+        let clock = ManualClock::arc(30_000_000);
         let engine = SqsEngine::open_with_router_and_clock(
             router,
             slab,
@@ -873,7 +857,7 @@ mod timer_recovery_tests {
         let slab: Arc<dyn SlabPort> = Arc::new(ContentSlab::default());
         let table = Arc::new(TableEngine::new(table_store, Arc::clone(&slab)));
         let router = FaultRouter::new(Arc::clone(&cell_store));
-        let clock = ManualClock::new(35_000_000);
+        let clock = ManualClock::arc(35_000_000);
         let engine = SqsEngine::open_with_router_and_clock(
             router,
             slab,
@@ -960,7 +944,7 @@ mod timer_recovery_tests {
         );
         let slab: Arc<dyn SlabPort> = Arc::new(ContentSlab::default());
         let table = Arc::new(TableEngine::new(table_store, Arc::clone(&slab)));
-        let clock = ManualClock::new(40_000_000);
+        let clock = ManualClock::arc(40_000_000);
         let engine_a = SqsEngine::open_with_clock(
             Arc::clone(&cell_store),
             Arc::clone(&slab),

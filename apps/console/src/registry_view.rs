@@ -285,10 +285,7 @@ impl ConsoleUserRegistry for RemoteRegistryView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::{
-        table::{AttributeValue, QueryReq, QueryResp, TablePort},
-        test_support::MemTable,
-    };
+    use contracts::{table::AttributeValue, test_support::MemTable};
     use model::{Error, ObjectCondition, ObjectInfo, ObjectPage};
     use parking_lot::{Condvar, Mutex};
     use std::{
@@ -335,66 +332,40 @@ mod tests {
         }
     }
 
-    struct StubTables {
-        inner: MemTable,
-        fail_repos: BTreeSet<String>,
-        barrier_repos: BTreeSet<String>,
-        arrived: Mutex<usize>,
-        cv: Condvar,
-    }
-
-    impl StubTables {
-        fn new(fail_repos: BTreeSet<String>, barrier_repos: BTreeSet<String>) -> Self {
-            Self {
-                inner: MemTable::new(),
-                fail_repos,
-                barrier_repos,
-                arrived: Mutex::new(0),
-                cv: Condvar::new(),
-            }
-        }
-    }
-
-    contracts::delegate_platform_ensure!(StubTables, inner);
-
-    impl contracts::test_support::TestTablePort for StubTables {
-        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-            Some(&self.inner)
-        }
-        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-            if req.index_name.is_none()
-                && let Some(AttributeValue::S(repo)) = req.key_condition.expr_attr_values.get(":r")
-            {
-                if self.barrier_repos.contains(repo.as_str()) {
-                    let mut guard = self.arrived.lock();
-                    *guard += 1;
-                    self.cv.notify_all();
-                    while *guard < self.barrier_repos.len() {
-                        let res = self.cv.wait_for(&mut guard, Duration::from_secs(5));
-                        assert!(
-                            !res.timed_out(),
-                            "expected {} parallel registry tasks, got {}",
-                            self.barrier_repos.len(),
-                            *guard
-                        );
-                    }
-                }
-                if self.fail_repos.contains(repo.as_str()) {
-                    return Err(Error::Io(std::io::Error::other("injected query failure")));
-                }
-            }
-            self.inner.query(req)
-        }
-    }
-    contracts::test_support::impl_table_port!(StubTables);
-
     #[test]
     fn collect_usage_parallel_preserves_order_and_partial_errors() -> Result<()> {
-        let tables = Arc::new(StubTables::new(
-            BTreeSet::from(["repo-bad".to_owned()]),
-            BTreeSet::from(["repo-a".to_owned(), "repo-c".to_owned()]),
-        ));
-        let client = PlatformTableClient::new(tables.clone(), tables);
+        let mem = Arc::new(MemTable::new());
+        let fail_repos = BTreeSet::from(["repo-bad".to_owned()]);
+        let barrier_repos = BTreeSet::from(["repo-a".to_owned(), "repo-c".to_owned()]);
+        let arrived = Mutex::new(0usize);
+        let cv = Condvar::new();
+        let client = contracts::test_support::HookedTable::new(mem.clone())
+            .on_query(move |port, req| {
+                if req.index_name.is_none()
+                    && let Some(AttributeValue::S(repo)) =
+                        req.key_condition.expr_attr_values.get(":r")
+                {
+                    if barrier_repos.contains(repo.as_str()) {
+                        let mut guard = arrived.lock();
+                        *guard += 1;
+                        cv.notify_all();
+                        while *guard < barrier_repos.len() {
+                            let res = cv.wait_for(&mut guard, Duration::from_secs(5));
+                            assert!(
+                                !res.timed_out(),
+                                "expected {} parallel registry tasks, got {}",
+                                barrier_repos.len(),
+                                *guard
+                            );
+                        }
+                    }
+                    if fail_repos.contains(repo.as_str()) {
+                        return Err(Error::Io(std::io::Error::other("injected query failure")));
+                    }
+                }
+                port.query(req)
+            })
+            .platform_client(mem);
         let view = RemoteRegistryView::new(
             Arc::new(EmptyObjects),
             client,

@@ -2,14 +2,14 @@
 #![allow(clippy::disallowed_types)]
 use auth::user::storage::{PropertyChange, PropertyStorage, Storage};
 use contracts::{
-    containers::{Container, Create, Directory, Kind as ContainerKind},
+    containers::{Container, Kind as ContainerKind},
     files::{FileProperty, FilesPort},
     table::{
         Item, PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, ScanReq,
         TablePort, TableScanPort,
         platform_specs::{auth_sessions_spec, shield_quarantine_spec},
     },
-    test_support::{MemFiles, MemTable},
+    test_support::{MemCatalog, MemFiles, MemTable},
 };
 use gamja_gw_webdav::{
     RemoteFilesStorage, WebdavGatewayConfig, WebdavGatewayNode, config::BootstrapSettings,
@@ -54,77 +54,20 @@ fn auth_session_rows(platform: &PlatformTableClient, mem: &MemTable) -> Vec<Item
     }
 }
 
-struct TestMtls {
-    _dir: tempfile::TempDir,
-    ca: Vec<u8>,
-    srv_cert: Vec<u8>,
-    srv_key: Vec<u8>,
-    cli_cert: Vec<u8>,
-    cli_key: Vec<u8>,
-    edge_cert: Vec<u8>,
-    edge_key: Vec<u8>,
-    vault_tls: gateway_kit::http::ClusterTlsSlot,
-    client_tls_dir: std::path::PathBuf,
-}
-
-impl TestMtls {
-    /// `PeerRole::Edge` client for the gateway's cluster mTLS `:8081` listener.
-    fn edge_client(&self) -> transport::http_client::HttpClient {
-        gateway_kit::http::test_support::cluster_peer_http_client(
-            &self.edge_cert,
-            &self.edge_key,
-            &self.ca,
-        )
-    }
-}
-
-fn test_mtls() -> Result<TestMtls> {
+fn test_mtls() -> Result<(
+    tempfile::TempDir,
+    pki::test_support::TestMtls,
+    std::path::PathBuf,
+)> {
     let dir = tempfile::tempdir().map_err(Error::backend)?;
-    let now = pki::now_secs();
-    let (mat, ca_auth) = pki::CaAuthority::generate("gw-webdav-int-test", now)?;
-    let ca = mat.cert_pem.into_bytes();
-    let dns = ["localhost".to_owned()];
-    let ips = [std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)];
-    let issue = |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
-        let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
-        let signed = ca_auth.sign_leaf(&pki::LeafCertSpec {
-            serial,
-            role,
-            node_id,
-            dns_names: &dns,
-            ip_addrs: &ips,
-            pubkey_sec1: &kp.pubkey_sec1,
-            now_unix_secs: now,
-            ttl_secs: 3600,
-        })?;
-        Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
-    };
-    let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
-    let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayWebdav, "gw-webdav-1")?;
-    let (edge_cert, edge_key) = issue(12, pki::PeerRole::Edge, "edge-1")?;
-    let (cert, key) = issue(13, pki::PeerRole::IdVault, "vault-1")?;
-    let vault_tls =
-        gateway_kit::http::ClusterTlsReloader::new().install_material(&cert, &key, &ca)?;
+    let mtls = pki::test_support::TestMtls::new(
+        "gw-webdav-int-test",
+        pki::PeerRole::GatewayWebdav,
+        "gw-webdav-1",
+    )?;
     let client_tls_dir = dir.path().join("client-tls");
-    write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
-    Ok(TestMtls {
-        _dir: dir,
-        ca,
-        srv_cert,
-        srv_key,
-        cli_cert,
-        cli_key,
-        edge_cert,
-        edge_key,
-        vault_tls,
-        client_tls_dir,
-    })
-}
-
-macro_rules! stubs {
-    ($(fn $n:ident($($a:ty),*) -> $r:ty = $e:expr;)*) => {
-        $(fn $n(&self, $(_: $a),*) -> $r { $e })*
-    };
+    write_pki_files_atomic(&client_tls_dir, &mtls.ca, &mtls.cli_cert, &mtls.cli_key)?;
+    Ok((dir, mtls, client_tls_dir))
 }
 
 fn mount_tables(mem: &Arc<MemTable>) -> TableServices {
@@ -132,18 +75,6 @@ fn mount_tables(mem: &Arc<MemTable>) -> TableServices {
     svc.directory = Some(Arc::clone(mem) as Arc<dyn PartitionDirectoryPort>);
     svc.platform_ensure = Some(Arc::clone(mem) as Arc<dyn PlatformTableEnsurePort>);
     svc
-}
-
-struct MemCatalog(Vec<Container>);
-impl Directory for MemCatalog {
-    fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
-        Ok(self.0.iter().filter(|c| c.kind == kind).cloned().collect())
-    }
-    stubs! {
-        fn create(Create) -> Result<Container> = Err(Error::Unauthorized);
-        fn delete(ContainerKind, &str, u64) -> Result<()> = Err(Error::Unauthorized);
-        fn enter(DatasetId) -> Result<Box<dyn Send + Sync>> = Ok(Box::new(()));
-    }
 }
 
 /// The credential authority (`gamja-id` in production) initializes `_gamja.auth.*`; gw-webdav
@@ -178,8 +109,10 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
     let svcs = MultiplexServices::default()
         .with_files(FilesServices::new().with_dataset(DatasetId(30), files))
         .with_table(mount_tables(&mem_tables))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
-    let mtls = test_mtls()?;
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
+            share,
+        ]))));
+    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         svcs,
@@ -239,7 +172,7 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
                 pki_dir: None,
                 node_id: None,
                 agent_addr: Some(agent.address().to_string()),
-                tls_dir: Some(mtls.client_tls_dir.clone()),
+                tls_dir: Some(client_tls_dir.clone()),
                 cert_dns: Vec::new(),
                 cert_ips: Vec::new(),
             }),
@@ -258,7 +191,11 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
     probe.read_to_string(&mut raw)?;
     assert!(raw.starts_with("HTTP/1.1 200"));
 
-    let client = mtls.edge_client();
+    let client = gateway_kit::http::test_support::peer_http_client(
+        mtls.pki(),
+        pki::PeerRole::Edge,
+        "edge-1",
+    );
     let req = transport::http_client::HttpRequest::new(
         transport::http_client::Method::from_bytes(b"PROPFIND").unwrap(),
         format!("https://{}/dav/docs/", gw.webdav_addr()),
@@ -318,10 +255,10 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
                 ),
         )
         .with_table(mount_tables(&mem_tables))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
             acme_share, beta_share,
         ]))));
-    let mtls = test_mtls()?;
+    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         svcs,
@@ -344,7 +281,7 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
                 pki_dir: None,
                 node_id: None,
                 agent_addr: Some(agent.address().to_string()),
-                tls_dir: Some(mtls.client_tls_dir.clone()),
+                tls_dir: Some(client_tls_dir.clone()),
                 cert_dns: Vec::new(),
                 cert_ips: Vec::new(),
             }),
@@ -367,7 +304,11 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
     .await?;
     let vault = gateway_kit::http::test_support::id_vault::MockIdVault::spawn(
         authority,
-        mtls.vault_tls.clone(),
+        gateway_kit::http::test_support::peer_tls_slot(
+            mtls.pki(),
+            pki::PeerRole::IdVault,
+            "vault-1",
+        ),
     )
     .await;
     cfg.id_vault_url = vault.url();
@@ -428,7 +369,11 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
     let bearer = format!("Bearer {jwt}");
 
     // The verified Edge hop must explicitly describe the HTTPS client transport.
-    let client = mtls.edge_client();
+    let client = gateway_kit::http::test_support::peer_http_client(
+        mtls.pki(),
+        pki::PeerRole::Edge,
+        "edge-1",
+    );
     let base = format!("https://{}", gw.webdav_addr());
     vault.set_offline(true);
     let unavailable = client
@@ -582,8 +527,10 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
     let svcs = MultiplexServices::default()
         .with_files(FilesServices::new().with_dataset(DatasetId(31), files))
         .with_table(mount_tables(&mem_tables))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
-    let mtls = test_mtls()?;
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
+            share,
+        ]))));
+    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         svcs,
@@ -602,7 +549,7 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
                 pki_dir: None,
                 node_id: None,
                 agent_addr: Some(agent.address().to_string()),
-                tls_dir: Some(mtls.client_tls_dir.clone()),
+                tls_dir: Some(client_tls_dir.clone()),
                 cert_dns: Vec::new(),
                 cert_ips: Vec::new(),
             }),
@@ -615,7 +562,11 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
     .await?;
 
     // The verified Edge hop must explicitly describe the HTTPS client transport.
-    let client = mtls.edge_client();
+    let client = gateway_kit::http::test_support::peer_http_client(
+        mtls.pki(),
+        pki::PeerRole::Edge,
+        "edge-1",
+    );
     let base = format!("https://{}", gw.webdav_addr());
 
     // gw-webdav is not an auth HTTP front door: every former `/auth/*` route fails closed with

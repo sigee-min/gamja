@@ -39,14 +39,14 @@ use function::{
         SqsPollerConfig, SqsPollerRuntime,
     },
     ports::{
-        AsyncInvocationDelivery, AsyncInvocationQueue, CodeBundleStore, EsmLeaseRequest,
-        EsmListQuery, EventSourceMappingStore, FunctionMetadataStore, FunctionRuntime,
-        InternalCallRequest, InternalCallResponse, InternalPlatformBridge, InvocationOutcome,
-        InvocationRequest, Page, RuntimePolicyConfig, StoredBundleMeta,
+        CodeBundleStore, EsmLeaseRequest, EsmListQuery, EventSourceMappingStore,
+        FunctionMetadataStore, FunctionRuntime, InternalCallRequest, InternalCallResponse,
+        InternalPlatformBridge, InvocationOutcome, InvocationRequest, Page, RuntimePolicyConfig,
+        StoredBundleMeta,
     },
     record::{
-        AliasRecord, AsyncInvocationEnvelope, CodeArtifact, ConfigurationUpdate, FunctionRecord,
-        FunctionSettings, VersionPublish, VersionRef,
+        AliasRecord, CodeArtifact, ConfigurationUpdate, FunctionRecord, FunctionSettings,
+        VersionPublish, VersionRef,
     },
     store::PlatformFunctionMetadataStore,
 };
@@ -126,57 +126,7 @@ impl CodeBundleStore for MemBundles {
     }
 }
 
-struct NoopAsyncQueue;
-
-#[async_trait]
-impl function::dlq::DeadLetterQueue for NoopAsyncQueue {
-    async fn enqueue_dead_letter(&self, _: &str, _: AsyncInvocationEnvelope) -> FunctionResult<()> {
-        Ok(())
-    }
-
-    async fn list_dead_letters(
-        &self,
-        _: &str,
-        _: Option<&str>,
-        _: Option<&str>,
-        _: usize,
-    ) -> FunctionResult<function::dlq::ListDeadLettersResponse> {
-        Ok(function::dlq::ListDeadLettersResponse {
-            dead_letters: Vec::new(),
-            next_page: None,
-        })
-    }
-
-    async fn redrive_dead_letters(
-        &self,
-        _: &str,
-        _: Option<&str>,
-        _: Option<usize>,
-        _page: Option<&str>,
-    ) -> FunctionResult<function::dlq::RedriveDeadLettersResponse> {
-        Ok(function::dlq::RedriveDeadLettersResponse {
-            task_handle: None,
-            redriven_count: Some(0),
-            next_page: None,
-        })
-    }
-}
-
-#[async_trait]
-impl AsyncInvocationQueue for NoopAsyncQueue {
-    async fn enqueue(&self, _: AsyncInvocationEnvelope) -> FunctionResult<()> {
-        Ok(())
-    }
-    async fn poll(&self, _: usize, _: u32, _: u32) -> FunctionResult<Vec<AsyncInvocationDelivery>> {
-        Ok(Vec::new())
-    }
-    async fn ack(&self, _: &str) -> FunctionResult<()> {
-        Ok(())
-    }
-    async fn nack_with_delay(&self, _: &str, _: u32) -> FunctionResult<()> {
-        Ok(())
-    }
-}
+use crate::NoopAsyncQueue;
 
 fn sample_fn_record(name: &str, role_arn: &str, timeout_secs: u32) -> FunctionRecord {
     FunctionRecord {

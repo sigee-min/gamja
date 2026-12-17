@@ -14,30 +14,11 @@ use sqs::{
 };
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 use volume::{Limits, Store, device::Group};
 
-struct ManualClock(AtomicU64);
-
-impl ManualClock {
-    fn new(now_ms: u64) -> Arc<Self> {
-        Arc::new(Self(AtomicU64::new(now_ms)))
-    }
-
-    fn advance_ms(&self, delta: u64) {
-        self.0.fetch_add(delta, Ordering::SeqCst);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+use model::time::ManualClock;
 
 use contracts::test_support::ContentSlab;
 
@@ -88,7 +69,7 @@ async fn immediately_visible_standard_message_behind_full_delayed_working_set() 
     let dir = tempfile::tempdir().unwrap();
     let store = open_test_store(&dir, "delayed-head-of-line.img");
     let slab = Arc::new(ContentSlab::default());
-    let clock = ManualClock::new(1_000_000);
+    let clock = ManualClock::arc(1_000_000);
     let clock_dyn: Arc<dyn Clock> = clock.clone();
     let queue = make_queue("std-delayed-hol", false, 3600, clock.now_ms());
     let wheel = Arc::new(Mutex::new(TimingWheel::new(clock.now_ms())));
@@ -243,7 +224,7 @@ async fn refill_expiry_partial_chunk_failure_releases_confirmed_chunk_only() {
     let store = open_test_store(&dir, "refill-expiry-partial-chunk.img");
     let slab = Arc::new(ContentSlab::default());
     let durability = Arc::new(LocalDurability::default());
-    let clock = ManualClock::new(1_000_000);
+    let clock = ManualClock::arc(1_000_000);
     let clock_dyn: Arc<dyn Clock> = clock.clone();
     let queue = make_queue("refill-partial-chunk.fifo", true, 60, clock.now_ms());
     let wheel = Arc::new(Mutex::new(TimingWheel::new(clock.now_ms())));
@@ -344,7 +325,7 @@ async fn refill_expiry_failed_delete_preserves_slab_and_retry_state() {
     let store = open_test_store(&dir, "refill-expiry-fail.img");
     let slab = Arc::new(ContentSlab::default());
     let durability = Arc::new(LocalDurability::default());
-    let clock = ManualClock::new(1_000_000);
+    let clock = ManualClock::arc(1_000_000);
     let clock_dyn: Arc<dyn Clock> = clock.clone();
     let queue = make_queue("refill-fail.fifo", true, 60, clock.now_ms());
     let wheel = Arc::new(Mutex::new(TimingWheel::new(clock.now_ms())));
@@ -443,7 +424,7 @@ async fn cold_open_expiry_failed_delete_preserves_slab_and_retry_state() {
     let store = open_test_store(&dir, "cold-open-expiry-fail.img");
     let slab = Arc::new(ContentSlab::default());
     let durability = Arc::new(LocalDurability::default());
-    let clock = ManualClock::new(1_000_000);
+    let clock = ManualClock::arc(1_000_000);
     let clock_dyn: Arc<dyn Clock> = clock.clone();
     let queue = make_queue("cold-open-fail.fifo", true, 60, clock.now_ms());
     let wheel = Arc::new(Mutex::new(TimingWheel::new(clock.now_ms())));
@@ -521,7 +502,7 @@ async fn receive_expiry_failed_delete_preserves_slab_and_retry_state() {
     let store = open_test_store(&dir, "receive-expiry-fail.img");
     let slab = Arc::new(ContentSlab::default());
     let durability = Arc::new(LocalDurability::default());
-    let clock = ManualClock::new(1_000_000);
+    let clock = ManualClock::arc(1_000_000);
     let clock_dyn: Arc<dyn Clock> = clock.clone();
     let queue = make_queue("recv-fail.fifo", true, 60, clock.now_ms());
     let wheel = Arc::new(Mutex::new(TimingWheel::new(clock.now_ms())));

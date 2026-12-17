@@ -1,14 +1,14 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::disallowed_types)]
 use contracts::{
-    containers::{Container, Create, Directory, Kind as ContainerKind},
+    containers::{Container, Kind as ContainerKind},
     files::{FileKind, FileSetAttributes, FilesNamespaceReadPort, FilesNamespaceWritePort},
     security_shield::QuarantinedPrincipal,
     table::{
         PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, TablePort,
         platform_specs::shield_quarantine_spec,
     },
-    test_support::{MemFiles, MemProjection, MemTable},
+    test_support::{MemCatalog, MemFiles, MemProjection, MemTable},
     unified_view::{
         CreateProjectionReq, MountProjectionSpec, ProjectedChunkSpan, ProjectionActor,
         ProjectionId, ProjectionMode, ProjectionPort, ProjectionRbacScope, ProjectionSource,
@@ -38,52 +38,17 @@ use transport::{
     bootstrap::write_pki_files_atomic, start_multiplex_tls,
 };
 
-struct TestMtls {
-    _dir: tempfile::TempDir,
-    ca: Vec<u8>,
-    srv_cert: Vec<u8>,
-    srv_key: Vec<u8>,
-    client_tls_dir: std::path::PathBuf,
-}
-
-fn test_mtls() -> Result<TestMtls> {
+fn test_mtls() -> Result<(
+    tempfile::TempDir,
+    pki::test_support::TestMtls,
+    std::path::PathBuf,
+)> {
     let dir = tempfile::tempdir().map_err(Error::backend)?;
-    let now = pki::now_secs();
-    let (mat, ca_auth) = pki::CaAuthority::generate("gw-nfs-int-test", now)?;
-    let ca = mat.cert_pem.into_bytes();
-    let dns = ["localhost".to_owned()];
-    let ips = [std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)];
-    let issue = |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
-        let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
-        let signed = ca_auth.sign_leaf(&pki::LeafCertSpec {
-            serial,
-            role,
-            node_id,
-            dns_names: &dns,
-            ip_addrs: &ips,
-            pubkey_sec1: &kp.pubkey_sec1,
-            now_unix_secs: now,
-            ttl_secs: 3600,
-        })?;
-        Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
-    };
-    let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
-    let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayNfs, "gw-nfs-1")?;
+    let mtls =
+        pki::test_support::TestMtls::new("gw-nfs-int-test", pki::PeerRole::GatewayNfs, "gw-nfs-1")?;
     let client_tls_dir = dir.path().join("client-tls");
-    write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
-    Ok(TestMtls {
-        _dir: dir,
-        ca,
-        srv_cert,
-        srv_key,
-        client_tls_dir,
-    })
-}
-
-macro_rules! stubs {
-    ($(fn $n:ident($($a:ty),*) -> $r:ty = $e:expr;)*) => {
-        $(fn $n(&self, $(_: $a),*) -> $r { $e })*
-    };
+    write_pki_files_atomic(&client_tls_dir, &mtls.ca, &mtls.cli_cert, &mtls.cli_key)?;
+    Ok((dir, mtls, client_tls_dir))
 }
 
 fn mem_files(dataset: u64) -> Arc<MemFiles> {
@@ -100,18 +65,6 @@ fn mount_tables(mem: &Arc<MemTable>) -> TableServices {
     svc.directory = Some(Arc::clone(mem) as Arc<dyn PartitionDirectoryPort>);
     svc.platform_ensure = Some(Arc::clone(mem) as Arc<dyn PlatformTableEnsurePort>);
     svc
-}
-
-struct MemCatalog(Vec<Container>);
-impl Directory for MemCatalog {
-    fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
-        Ok(self.0.iter().filter(|c| c.kind == kind).cloned().collect())
-    }
-    stubs! {
-        fn create(Create) -> Result<Container> = Err(Error::Unauthorized);
-        fn delete(ContainerKind, &str, u64) -> Result<()> = Err(Error::Unauthorized);
-        fn enter(DatasetId) -> Result<Box<dyn Send + Sync>> = Ok(Box::new(()));
-    }
 }
 
 fn sb(id: nfs_v4::Stateid4) -> [u8; 16] {
@@ -272,8 +225,10 @@ fn nfs_gateway_enforces_cidr_allowlist_and_serves_nfsv4_over_remote_agent() -> R
     let svcs = MultiplexServices::default()
         .with_files(FilesServices::new().with_dataset(DatasetId(20), mem_files(20)))
         .with_table(mount_tables(&mem_tables))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
-    let mtls = test_mtls()?;
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
+            share,
+        ]))));
+    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         svcs,
@@ -284,7 +239,7 @@ fn nfs_gateway_enforces_cidr_allowlist_and_serves_nfsv4_over_remote_agent() -> R
     let gw = NfsGatewayNode::start(
         gw_cfg(
             agent.address(),
-            &mtls.client_tls_dir,
+            &client_tls_dir,
             20,
             Some(20),
             "127.0.0.0/8",
@@ -332,7 +287,7 @@ fn nfs_gateway_enforces_cidr_allowlist_and_serves_nfsv4_over_remote_agent() -> R
     let denied = NfsGatewayNode::start(
         gw_cfg(
             agent.address(),
-            &mtls.client_tls_dir,
+            &client_tls_dir,
             20,
             Some(20),
             "10.250.0.0/16",
@@ -356,8 +311,10 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
     let svcs = MultiplexServices::default()
         .with_files(FilesServices::new().with_default(mem_files(30)))
         .with_table(mount_tables(&mem_tables))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![]))));
-    let mtls = test_mtls()?;
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(
+            vec![],
+        ))));
+    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         svcs,
@@ -416,7 +373,7 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
     let gw = NfsGatewayNode::start_with_projections(
         gw_cfg(
             agent.address(),
-            &mtls.client_tls_dir,
+            &client_tls_dir,
             30,
             None,
             "127.0.0.1/32",
@@ -629,8 +586,10 @@ fn check_projection_mountpoint_collision(catalog_collision: bool) -> Result<()> 
                 .with_dataset(DatasetId(51), mem_files(51)),
         )
         .with_table(mount_tables(&Arc::new(MemTable::new())))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(shares))));
-    let mtls = test_mtls()?;
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(
+            shares,
+        ))));
+    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         svcs,
@@ -642,7 +601,7 @@ fn check_projection_mountpoint_collision(catalog_collision: bool) -> Result<()> 
     let gw = NfsGatewayNode::start_with_projections(
         gw_cfg(
             agent.address(),
-            &mtls.client_tls_dir,
+            &client_tls_dir,
             50,
             Some(50),
             "127.0.0.1/32",
@@ -786,8 +745,10 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
                 .with_dataset(DatasetId(41), mem_files(41)),
         )
         .with_table(mount_tables(&mem_tables))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![team_share]))));
-    let mtls = test_mtls()?;
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
+            team_share,
+        ]))));
+    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         svcs,
@@ -798,7 +759,7 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
     let gw = NfsGatewayNode::start(
         gw_cfg(
             agent.address(),
-            &mtls.client_tls_dir,
+            &client_tls_dir,
             40,
             Some(40),
             "127.0.0.0/8",
@@ -973,41 +934,6 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
     Ok(())
 }
 
-struct FailingShieldTable {
-    inner: Arc<MemTable>,
-    shield_table_id: contracts::table::TableId,
-    fail_queries: std::sync::atomic::AtomicBool,
-}
-
-impl contracts::test_support::TestTablePort for FailingShieldTable {
-    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-        Some(self.inner.as_ref())
-    }
-    fn get_item(
-        &self,
-        req: &contracts::table::GetItemReq,
-    ) -> Result<contracts::table::GetItemResp> {
-        if req.table_id == self.shield_table_id
-            && self.fail_queries.load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(Error::backend_message("simulated shield get_item outage"));
-        }
-        self.inner.get_item(req)
-    }
-
-    fn query(&self, req: &contracts::table::QueryReq) -> Result<contracts::table::QueryResp> {
-        if req.table_id == self.shield_table_id
-            && self.fail_queries.load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(Error::backend_message("simulated shield query outage"));
-        }
-        self.inner.query(req)
-    }
-}
-contracts::test_support::impl_table_port!(FailingShieldTable);
-
-contracts::delegate_table_metadata!(FailingShieldTable, inner);
-
 #[test]
 fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()> {
     let mem_tables = Arc::new(MemTable::new());
@@ -1032,14 +958,30 @@ fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()>
     )?)?;
 
     // Make shield-table queries fail during startup so the initial sync cannot succeed.
-    let shield_table = Arc::new(FailingShieldTable {
-        inner: mem_tables.clone(),
-        shield_table_id: quarantine_tid,
-        fail_queries: std::sync::atomic::AtomicBool::new(true),
-    });
-    let mut table_svc = TableServices::new(shield_table.clone() as Arc<dyn TablePort>);
-    table_svc.directory = Some(shield_table.clone() as Arc<dyn PartitionDirectoryPort>);
-    table_svc.platform_ensure = Some(shield_table.clone() as Arc<dyn PlatformTableEnsurePort>);
+    let fail_queries = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fq_get = Arc::clone(&fail_queries);
+    let fq_q = Arc::clone(&fail_queries);
+    let hooked = Arc::new(
+        contracts::test_support::HookedTable::new(mem_tables.clone())
+            .on_get(move |port, req| {
+                if req.table_id == quarantine_tid
+                    && fq_get.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Err(Error::backend_message("simulated shield get_item outage"));
+                }
+                port.get_item(req)
+            })
+            .on_query(move |port, req| {
+                if req.table_id == quarantine_tid && fq_q.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Err(Error::backend_message("simulated shield query outage"));
+                }
+                port.query(req)
+            }),
+    );
+    let mut table_svc = TableServices::new(hooked);
+    table_svc.directory = Some(mem_tables.clone());
+    table_svc.platform_ensure = Some(mem_tables.clone());
 
     let root_files = mem_files(50);
     let existing_ino = root_files
@@ -1070,8 +1012,10 @@ fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()>
                 .with_dataset(DatasetId(51), mem_files(51)),
         )
         .with_table(table_svc)
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
-    let mtls = test_mtls()?;
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
+            share,
+        ]))));
+    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         svcs,
@@ -1083,7 +1027,7 @@ fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()>
     let gw = NfsGatewayNode::start(
         gw_cfg(
             agent.address(),
-            &mtls.client_tls_dir,
+            &client_tls_dir,
             50,
             Some(50),
             "127.0.0.0/8",
@@ -1129,9 +1073,7 @@ fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()>
 
     // 2. Restore shield table and complete the first sync: pre-quarantined `nfs:default`
     //    is now enforced (writes remain rejected, non-blocked reads succeed).
-    shield_table
-        .fail_queries
-        .store(false, std::sync::atomic::Ordering::Release);
+    fail_queries.store(false, std::sync::atomic::Ordering::Release);
     gw.sync_quarantine_now()?;
     assert!(gw.security_synced());
     assert!(gw.is_quarantined(gamja_gw_nfs::DEFAULT_NFS_PRINCIPAL));

@@ -310,6 +310,42 @@ impl Clock for SystemClock {
     }
 }
 
+/// Deterministic test [`Clock`] backed by an `AtomicU64` millisecond counter.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Default)]
+pub struct ManualClock(std::sync::atomic::AtomicU64);
+
+#[cfg(any(test, feature = "test-support"))]
+impl ManualClock {
+    pub fn new(start_ms: u64) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(start_ms))
+    }
+
+    pub fn arc(start_ms: u64) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::new(start_ms))
+    }
+
+    pub fn set_ms(&self, ms: u64) {
+        self.0.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn advance_ms(&self, delta_ms: u64) {
+        self.0
+            .fetch_add(delta_ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn advance_secs(&self, secs: u64) {
+        self.advance_ms(secs.saturating_mul(1_000));
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

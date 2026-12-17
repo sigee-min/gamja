@@ -53,7 +53,8 @@ struct Harness {
     quarantine_tid: contracts::table::TableId,
     client: HttpClient,
     _agent: transport::ServerHandle,
-    _mtls: super::TestMtls,
+    _mtls_dir: tempfile::TempDir,
+    _mtls: pki::test_support::TestMtls,
 }
 
 impl Harness {
@@ -69,7 +70,7 @@ impl Harness {
         let services = MultiplexServices::default()
             .with_objects(ObjectServices::scoped().with_scope("protocol:registry", objs))
             .with_table(mount_tables(&mem));
-        let mtls = test_mtls()?;
+        let (mtls_dir, mtls, client_tls_dir) = test_mtls()?;
         let agent = start_multiplex_tls(
             ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             services,
@@ -89,7 +90,7 @@ impl Harness {
             pki_dir: None,
             node_id: None,
             agent_addr: Some(agent.address().to_string()),
-            tls_dir: Some(mtls.client_tls_dir.clone()),
+            tls_dir: Some(client_tls_dir),
             cert_dns: Vec::new(),
             cert_ips: Vec::new(),
         });
@@ -100,8 +101,13 @@ impl Harness {
             gw,
             mem,
             quarantine_tid,
-            client: mtls.edge_client(),
+            client: gateway_kit::http::test_support::peer_http_client(
+                mtls.pki(),
+                pki::PeerRole::Edge,
+                "edge-1",
+            ),
             _agent: agent,
+            _mtls_dir: mtls_dir,
             _mtls: mtls,
         })
     }

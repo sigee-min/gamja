@@ -28,15 +28,14 @@ use gamja_agent::{
     runtime::s3_events::{FunctionEventInvoker, FunctionInvocation},
 };
 use model::{
-    ChunkId, DatasetId, Error, ObjectCondition, OperationId, PreparedReceipt, Result,
-    time::{Clock, now_ms},
+    ChunkId, DatasetId, Error, ObjectCondition, OperationId, PreparedReceipt, Result, time::now_ms,
 };
 use parking_lot::Mutex;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -104,23 +103,7 @@ impl FunctionEventInvoker for BurstInvoker {
     }
 }
 
-struct AdjustableClock(AtomicU64);
-
-impl AdjustableClock {
-    fn new(ms: u64) -> Self {
-        Self(AtomicU64::new(ms))
-    }
-
-    fn advance(&self, delta_ms: u64) {
-        self.0.fetch_add(delta_ms, Ordering::AcqRel);
-    }
-}
-
-impl Clock for AdjustableClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
-    }
-}
+use model::time::ManualClock;
 
 fn platform(node: &AgentNode) -> Result<PlatformTableClient> {
     Ok(PlatformTableClient::from_unified(Arc::new(
@@ -450,7 +433,7 @@ fn outbox_24h_retention_expires_undelivered_events_and_exposes_openmetrics() -> 
     let metrics_addr = node.metrics_addr().expect("metrics server bound");
     let dispatcher = node.s3_event_dispatcher().unwrap();
 
-    let clock = Arc::new(AdjustableClock::new(now_ms()));
+    let clock = ManualClock::arc(now_ms());
     dispatcher.set_clock(clock.clone());
     // Permanently failing invoker holds the function-trigger cursor at 0.
     dispatcher.set_function_invoker(Some(Arc::new(FailAfterNInvoker::new(0))));
@@ -487,7 +470,7 @@ fn outbox_24h_retention_expires_undelivered_events_and_exposes_openmetrics() -> 
     assert_eq!(dispatcher.metrics().snapshot().expired_function, 0);
 
     // Advance clock past the 24-hour retention window and drain.
-    clock.advance(S3_EVENT_RETENTION_MS + 1_000);
+    clock.advance_ms(S3_EVENT_RETENTION_MS + 1_000);
     assert!(
         wait_until(Duration::from_secs(10), || {
             let _ = dispatcher.drain_all_shards_once();

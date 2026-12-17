@@ -202,7 +202,7 @@ fn self_healer_bitrot_immediate_heal_relocation_and_orphan_gc() -> Result<()> {
             max_deletes_per_sweep: 64,
         },
     )?);
-    let clock = ManualClock::new(10_000);
+    let clock = ManualClock::arc(10_000);
     let healer = SelfHealer::new(
         Arc::clone(&fabric),
         Arc::clone(&orphan_gc),
@@ -333,7 +333,7 @@ fn self_healer_safety_brakes_down_ratio_grace_and_bandwidth_budget() -> Result<(
         Arc::new(ReplState::new(store)),
         OrphanShardGcConfig::default(),
     )?);
-    let clock = ManualClock::new(10_000);
+    let clock = ManualClock::arc(10_000);
 
     // Brake #1: unhealthy node ratio exceeds max_unhealthy_node_bps (1/3 = 3333 bps > 2500 bps).
     let mut down_targets = targets.clone();
@@ -417,7 +417,7 @@ fn self_healer_grace_tracker_prunes_retired_and_stays_bounded() -> Result<()> {
         repl_state,
         OrphanShardGcConfig::default(),
     )?);
-    let clock = ManualClock::new(10_000);
+    let clock = ManualClock::arc(10_000);
     let healer = SelfHealer::new(
         Arc::clone(&fabric),
         Arc::clone(&orphan_gc),
@@ -450,7 +450,7 @@ fn self_healer_grace_tracker_prunes_retired_and_stays_bounded() -> Result<()> {
     healer.seed_stale_grace_entries_for_test(4096, 1_000);
     assert_eq!(healer.tracked_grace_count(), 4096);
 
-    clock.0.store(20_000, std::sync::atomic::Ordering::Release);
+    clock.set_ms(20_000);
     let _ = healer.sweep()?;
     assert!(healer.tracked_grace_count() <= 4096);
     Ok(())

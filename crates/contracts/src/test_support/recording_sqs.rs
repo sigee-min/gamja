@@ -21,6 +21,12 @@ impl RecordingSqs {
     pub fn messages(&self) -> Vec<SendMessageReq> {
         self.sent.lock().clone()
     }
+    pub fn record_message(&self, req: SendMessageReq) -> model::Result<usize> {
+        self.before_send.check()?;
+        let mut sent = self.sent.lock();
+        sent.push(req);
+        Ok(sent.len())
+    }
 }
 
 #[macro_export]
@@ -71,14 +77,9 @@ impl SqsPort for RecordingSqs {
     }
     fn send_message<'a>(&'a self, req: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
         Box::pin(async move {
-            self.before_send
-                .check()
+            let n = self
+                .record_message(req.clone())
                 .map_err(|e| SqsError::internal(e.to_string()))?;
-            let n = {
-                let mut sent = self.sent.lock();
-                sent.push(req.clone());
-                sent.len()
-            };
             if let Some(f) = &self.after_send {
                 f().await?;
             }

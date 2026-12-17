@@ -445,25 +445,56 @@ fn seed_cold_index_bytes(store: &Store, slab: &dyn SlabPort) -> Result<SeedColdR
 mod tests {
     use super::*;
     use crate::engine::{codec::ROW_TAG_SLAB, vector_tiering::ColdListExtent};
-    use bytes::Bytes;
-    use contracts::slab::{CompactReport, ExtentPtr};
-    use model::cdc::Sketch;
-    use std::{io::Read, time::Duration};
+    use contracts::slab::ExtentPtr;
+    use std::time::Duration;
     use tempfile::TempDir;
     use volume::{Limits, device::Group};
 
+    type ReadHookSlot = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
     struct FailingGetSlabPort {
-        inner: Arc<dyn SlabPort>,
-        fail_get: AtomicBool,
-        on_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        slab: Arc<contracts::test_support::HookedSlab>,
+        fail_get: Arc<AtomicBool>,
+        on_read: ReadHookSlot,
     }
 
     impl FailingGetSlabPort {
         fn new(inner: Arc<dyn SlabPort>) -> Self {
+            let fail_get = Arc::new(AtomicBool::new(false));
+            let on_read: ReadHookSlot = Arc::default();
+            let before_read = {
+                let fail_get = Arc::clone(&fail_get);
+                let on_read = Arc::clone(&on_read);
+                move || -> Result<()> {
+                    let hook = on_read.lock().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                    if fail_get.load(Ordering::Acquire) {
+                        return Err(Error::ResourceExhausted(
+                            "injected transient slab read exhaustion".into(),
+                        ));
+                    }
+                    Ok(())
+                }
+            };
+            let b_get = before_read.clone();
+            let b_batch = before_read;
+            let slab = Arc::new(
+                contracts::test_support::HookedSlab::new(inner)
+                    .on_get(move |inner, ptr| {
+                        b_get()?;
+                        inner.get(ptr)
+                    })
+                    .on_get_batch(move |inner, ptrs| {
+                        b_batch()?;
+                        inner.get_batch(ptrs)
+                    }),
+            );
             Self {
-                inner,
-                fail_get: AtomicBool::new(false),
-                on_read: Mutex::default(),
+                slab,
+                fail_get,
+                on_read,
             }
         }
 
@@ -471,57 +502,8 @@ mod tests {
             self.fail_get.store(fail, Ordering::Release);
         }
 
-        fn before_read(&self) -> Result<()> {
-            let hook = self.on_read.lock().take();
-            if let Some(hook) = hook {
-                hook();
-            }
-            if self.fail_get.load(Ordering::Acquire) {
-                return Err(Error::ResourceExhausted(
-                    "injected transient slab read exhaustion".into(),
-                ));
-            }
-            Ok(())
-        }
-    }
-
-    impl SlabPort for FailingGetSlabPort {
-        fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-            self.inner.put(raw)
-        }
-
-        fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-            self.inner.put_batch(chunks)
-        }
-
-        fn put_stream(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-            self.inner.put_stream(input)
-        }
-
-        fn put_aligned(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-            self.inner.put_aligned(raw, frame_bytes)
-        }
-
-        fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-            self.inner.pin(ptr)
-        }
-
-        fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-            self.before_read()?;
-            self.inner.get(ptr)
-        }
-
-        fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-            self.before_read()?;
-            self.inner.get_batch(ptrs)
-        }
-
-        fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-            self.inner.release(ptr)
-        }
-
-        fn compact(&self) -> Result<CompactReport> {
-            self.inner.compact()
+        fn port(&self) -> Arc<dyn SlabPort> {
+            Arc::clone(&self.slab) as Arc<dyn SlabPort>
         }
     }
 
@@ -565,13 +547,13 @@ mod tests {
     #[test]
     fn startup_and_pending_reload_publish_only_current_snapshots() -> Result<()> {
         let (_dir, store) = open_test_store(4)?;
-        let slab = Arc::new(FailingGetSlabPort::new(test_slab_port_for_store(&store)));
+        let slab = FailingGetSlabPort::new(test_slab_port_for_store(&store));
         let id = TableId(12);
         let directory = crate::engine::schema_cache::global_table_id_key(id)?;
         let good = ColdVectorManifest::meta_key(id, 1)?;
         let failed = ColdVectorManifest::meta_key(id, 2)?;
         let inline = encode_manifest(1024)?;
-        let spilled = encode_slab_manifest(slab.as_ref(), 2048)?;
+        let spilled = encode_slab_manifest(slab.slab.as_ref(), 2048)?;
         store.commit_kv_ops(
             &[
                 KvOp::Put(&directory, b"table"),
@@ -583,7 +565,7 @@ mod tests {
 
         for pending in [false, true] {
             for stale in [false, true] {
-                let runtime = Arc::new(ColdTierRuntime::new(&store, slab.clone()));
+                let runtime = Arc::new(ColdTierRuntime::new(&store, slab.port()));
                 assert_eq!(runtime.perf().snapshot().cold_lrc_segment_bytes, 3072);
                 if pending {
                     let mut state = runtime.reconcile.state.lock();
@@ -685,11 +667,11 @@ mod tests {
     fn failed_put_refresh_is_retained_and_reconciled_after_transient_exhaustion() -> Result<()> {
         let (_dir, store) = open_test_store(4)?;
         let base_slab = test_slab_port_for_store(&store);
-        let slab = Arc::new(FailingGetSlabPort::new(base_slab));
-        let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&slab) as Arc<dyn SlabPort>);
+        let slab = FailingGetSlabPort::new(base_slab);
+        let engine = TableEngine::new(Arc::clone(&store), slab.port());
 
         let key = ColdVectorManifest::meta_key(TableId(9), 1)?;
-        let raw = encode_slab_manifest(slab.as_ref(), 8192)?;
+        let raw = encode_slab_manifest(slab.slab.as_ref(), 8192)?;
         store.commit_kv_ops(&[KvOp::Put(&key, &raw)], Duration::from_secs(5))?;
 
         // Inject transient slab read exhaustion when the projected Put arrives.
@@ -707,7 +689,7 @@ mod tests {
         assert!(!engine.cold_runtime.reconcile.has_pending());
 
         // A subsequent Delete supersedes any failed Put without resurrecting stale bytes.
-        let raw2 = encode_slab_manifest(slab.as_ref(), 16384)?;
+        let raw2 = encode_slab_manifest(slab.slab.as_ref(), 16384)?;
         store.commit_kv_ops(&[KvOp::Put(&key, &raw2)], Duration::from_secs(5))?;
         slab.set_fail_get(true);
         assert!(matches!(
@@ -728,10 +710,10 @@ mod tests {
     fn pending_reconciliation_set_is_bounded_and_falls_back_to_full_reload() -> Result<()> {
         let (_dir, store) = open_test_store(4)?;
         let base_slab = test_slab_port_for_store(&store);
-        let slab = Arc::new(FailingGetSlabPort::new(base_slab));
-        let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&slab) as Arc<dyn SlabPort>);
+        let slab = FailingGetSlabPort::new(base_slab);
+        let engine = TableEngine::new(Arc::clone(&store), slab.port());
 
-        let raw = encode_slab_manifest(slab.as_ref(), 1024)?;
+        let raw = encode_slab_manifest(slab.slab.as_ref(), 1024)?;
         slab.set_fail_get(true);
         for vidx_id in 0..=(MAX_PENDING_COLD_MANIFEST_RECONCILE as u32) {
             let key = ColdVectorManifest::meta_key(TableId(11), vidx_id)?;

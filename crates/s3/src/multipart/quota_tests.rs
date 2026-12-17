@@ -8,10 +8,7 @@ use std::{
 
 use contracts::{
     ObjectService,
-    table::{
-        AttributeValue, BatchGetReq, BatchGetResp, MAX_TRANSACT_WRITE_ITEMS, PlatformTableClient,
-        TablePort, TransactWriteAction, TransactWriteReq, TransactWriteResp,
-    },
+    table::{AttributeValue, MAX_TRANSACT_WRITE_ITEMS, PlatformTableClient, TransactWriteAction},
     test_support::MemTable,
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
@@ -86,68 +83,65 @@ impl CrashInjectTable {
     fn pause_after_next_batch_get(&self, reached: Arc<Barrier>, resume: Arc<Barrier>) {
         *self.pause_on_batch_get.lock() = Some((reached, resume));
     }
+
+    fn into_client(self: &Arc<Self>) -> PlatformTableClient {
+        let s_bg = Arc::clone(self);
+        let s_tx = Arc::clone(self);
+        contracts::test_support::HookedTable::new(self.inner.clone())
+            .on_batch_get(move |port, req| {
+                let limit = s_bg.batch_get_limit.load(Ordering::SeqCst);
+                let resp = if limit == usize::MAX {
+                    port.batch_get(req)?
+                } else {
+                    let mut partial_req = req.clone();
+                    let mut deferred = Vec::with_capacity(partial_req.tables.len());
+                    for entry in &mut partial_req.tables {
+                        let split = limit.min(entry.keys.len());
+                        deferred.push(entry.keys.split_off(split));
+                    }
+                    let mut resp = port.batch_get(&partial_req)?;
+                    for (table, unprocessed) in resp.tables.iter_mut().zip(deferred) {
+                        table.unprocessed_keys.extend(unprocessed);
+                    }
+                    resp
+                };
+                let pause = s_bg.pause_on_batch_get.lock().take();
+                if let Some((reached, resume)) = pause {
+                    reached.wait();
+                    resume.wait();
+                }
+                Ok(resp)
+            })
+            .on_transact_write(move |port, req| {
+                assert!(
+                    req.items.len() <= s_tx.max_tx_items,
+                    "transact_write exceeded tx item budget: {} > {}",
+                    req.items.len(),
+                    s_tx.max_tx_items
+                );
+                let cur = s_tx.committed_txs.load(Ordering::SeqCst);
+                if cur >= s_tx.fail_from_tx.load(Ordering::SeqCst) {
+                    return Err(Error::backend_message("simulated crash"));
+                }
+                let resp = port.transact_write(req)?;
+                let committed = s_tx.committed_txs.fetch_add(1, Ordering::SeqCst) + 1;
+                let pause = {
+                    let mut guard = s_tx.pause_on_commit.lock();
+                    if guard.as_ref().is_some_and(|p| p.commit == committed) {
+                        guard.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(pause) = pause {
+                    pause.reached.wait();
+                    pause.resume.wait();
+                }
+                Ok(resp)
+            })
+            .platform_client(Arc::clone(&self.inner))
+    }
 }
-
-impl contracts::test_support::TestTablePort for CrashInjectTable {
-    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-        Some(self.inner.as_ref())
-    }
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        let limit = self.batch_get_limit.load(Ordering::SeqCst);
-        let resp = if limit == usize::MAX {
-            self.inner.batch_get(req)?
-        } else {
-            let mut partial_req = req.clone();
-            let mut deferred = Vec::with_capacity(partial_req.tables.len());
-            for entry in &mut partial_req.tables {
-                let split = limit.min(entry.keys.len());
-                deferred.push(entry.keys.split_off(split));
-            }
-            let mut resp = self.inner.batch_get(&partial_req)?;
-            for (table, unprocessed) in resp.tables.iter_mut().zip(deferred) {
-                table.unprocessed_keys.extend(unprocessed);
-            }
-            resp
-        };
-        let pause = self.pause_on_batch_get.lock().take();
-        if let Some((reached, resume)) = pause {
-            reached.wait();
-            resume.wait();
-        }
-        Ok(resp)
-    }
-
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        assert!(
-            req.items.len() <= self.max_tx_items,
-            "transact_write exceeded tx item budget: {} > {}",
-            req.items.len(),
-            self.max_tx_items
-        );
-        let cur = self.committed_txs.load(Ordering::SeqCst);
-        if cur >= self.fail_from_tx.load(Ordering::SeqCst) {
-            return Err(Error::backend_message("simulated crash"));
-        }
-        let resp = self.inner.transact_write(req)?;
-        let committed = self.committed_txs.fetch_add(1, Ordering::SeqCst) + 1;
-        let pause = {
-            let mut guard = self.pause_on_commit.lock();
-            if guard.as_ref().is_some_and(|p| p.commit == committed) {
-                guard.take()
-            } else {
-                None
-            }
-        };
-        if let Some(pause) = pause {
-            pause.reached.wait();
-            pause.resume.wait();
-        }
-        Ok(resp)
-    }
-}
-contracts::test_support::impl_table_port!(CrashInjectTable);
-
-contracts::delegate_table_metadata!(CrashInjectTable, inner);
 
 fn build_gateway_with_directory(
     table: Arc<CrashInjectTable>,
@@ -157,7 +151,7 @@ fn build_gateway_with_directory(
     max_uploads: usize,
 ) -> Gateway {
     let persistent = PersistentState {
-        tables: PlatformTableClient::from_unified(table),
+        tables: table.into_client(),
         parts: parts.clone(),
     };
     let mut cfg = Config::new(persistent, directory);

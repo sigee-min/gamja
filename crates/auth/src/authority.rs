@@ -748,7 +748,7 @@ mod tests {
 
     #[derive(Default)]
     struct GatedMemTable {
-        inner: contracts::test_support::MemTable,
+        inner: Arc<contracts::test_support::MemTable>,
         query_gate: Mutex<Option<BlockingGate>>,
         commit_gate: Mutex<Option<BlockingGate>>,
         deny_ensure: AtomicBool,
@@ -758,7 +758,28 @@ mod tests {
 
     impl GatedMemTable {
         fn into_client(self: &Arc<Self>) -> PlatformTableClient {
-            PlatformTableClient::from_unified(Arc::clone(self))
+            let s_q = Arc::clone(self);
+            let s_tx = Arc::clone(self);
+            let hooked = contracts::test_support::HookedTable::new(self.inner.clone())
+                .on_query(move |port, req| {
+                    let mut req = req.clone();
+                    if s_q.single_page_item.load(Ordering::Acquire) {
+                        req.limit = 1;
+                    }
+                    let result = port.query(&req);
+                    Self::wait_gate(&s_q.query_gate)?;
+                    result
+                })
+                .on_transact_write(move |port, req| {
+                    Self::wait_gate(&s_tx.commit_gate)?;
+                    let reply = port.transact_write(req)?;
+                    if s_tx.lose_reply.swap(false, Ordering::AcqRel) {
+                        return Err(Error::OutcomeUnknown("lost transaction response".into()));
+                    }
+                    Ok(reply)
+                });
+            PlatformTableClient::new(Arc::new(hooked), self.clone())
+                .with_directory(self.inner.clone())
         }
 
         fn arm_gate(
@@ -805,114 +826,6 @@ mod tests {
                 Ok(outcome) => outcome,
                 Err(_) => Ok(()),
             }
-        }
-    }
-
-    impl contracts::table::TablePort for GatedMemTable {
-        fn put_item(
-            &self,
-            req: &contracts::table::PutItemReq,
-        ) -> Result<contracts::table::PutItemResp> {
-            self.inner.put_item(req)
-        }
-        fn get_item(
-            &self,
-            req: &contracts::table::GetItemReq,
-        ) -> Result<contracts::table::GetItemResp> {
-            self.inner.get_item(req)
-        }
-        fn update_item(
-            &self,
-            req: &contracts::table::UpdateItemReq,
-        ) -> Result<contracts::table::UpdateItemResp> {
-            self.inner.update_item(req)
-        }
-        fn delete_item(
-            &self,
-            req: &contracts::table::DeleteItemReq,
-        ) -> Result<contracts::table::DeleteItemResp> {
-            self.inner.delete_item(req)
-        }
-        fn query(&self, req: &contracts::table::QueryReq) -> Result<contracts::table::QueryResp> {
-            let mut req = req.clone();
-            if self.single_page_item.load(Ordering::Acquire) {
-                req.limit = 1;
-            }
-            let result = self.inner.query(&req);
-            Self::wait_gate(&self.query_gate)?;
-            result
-        }
-        fn batch_get(
-            &self,
-            req: &contracts::table::BatchGetReq,
-        ) -> Result<contracts::table::BatchGetResp> {
-            self.inner.batch_get(req)
-        }
-        fn batch_write(
-            &self,
-            req: &contracts::table::BatchWriteReq,
-        ) -> Result<contracts::table::BatchWriteResp> {
-            self.inner.batch_write(req)
-        }
-        fn transact_write(
-            &self,
-            req: &contracts::table::TransactWriteReq,
-        ) -> Result<contracts::table::TransactWriteResp> {
-            Self::wait_gate(&self.commit_gate)?;
-            let reply = self.inner.transact_write(req)?;
-            if self.lose_reply.swap(false, Ordering::AcqRel) {
-                return Err(Error::OutcomeUnknown("lost transaction response".into()));
-            }
-            Ok(reply)
-        }
-        fn prepare_transact_item(
-            &self,
-            req: &contracts::table::PrepareTransactReq,
-        ) -> Result<contracts::table::PrepareTransactResp> {
-            self.inner.prepare_transact_item(req)
-        }
-        fn commit_transact(&self, req: &contracts::table::CommitTransactReq) -> Result<()> {
-            self.inner.commit_transact(req)
-        }
-        fn abort_transact(&self, req: &contracts::table::AbortTransactReq) -> Result<()> {
-            self.inner.abort_transact(req)
-        }
-        fn table_metrics(
-            &self,
-            table_id: contracts::table::TableId,
-        ) -> Result<contracts::table::TableMetricsSnapshot> {
-            self.inner.table_metrics(table_id)
-        }
-    }
-
-    impl contracts::table::PartitionDirectoryPort for GatedMemTable {
-        fn get_table_schema(
-            &self,
-            table_id: contracts::table::TableId,
-        ) -> Result<contracts::table::TableSchema> {
-            self.inner.get_table_schema(table_id)
-        }
-        fn get_table_schema_by_name(
-            &self,
-            name: &contracts::table::TableName,
-        ) -> Result<contracts::table::TableSchema> {
-            self.inner.get_table_schema_by_name(name)
-        }
-        fn get_directory(
-            &self,
-            table_id: contracts::table::TableId,
-        ) -> Result<contracts::table::PartitionDirectorySnapshot> {
-            self.inner.get_directory(table_id)
-        }
-        fn route_key(
-            &self,
-            table_id: contracts::table::TableId,
-            pk_bytes: &[u8],
-        ) -> Result<contracts::table::PartitionRange> {
-            self.inner.route_key(table_id, pk_bytes)
-        }
-        fn is_platform_managed_table(&self, table_id: contracts::table::TableId) -> Option<bool> {
-            self.inner.is_platform_managed_table(table_id)
         }
     }
 

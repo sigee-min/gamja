@@ -362,96 +362,58 @@ fn multichunk_parallel_blake3_and_zstd_matches_sequential_encoding_byte_for_byte
 /// fires after the `fail_on`-th idempotent release batch was already applied by the fabric.
 struct AbortSlab {
     inner: Arc<replication::slab::SlabFabric>,
-    live: std::sync::atomic::AtomicI64,
-    applied: parking_lot::Mutex<std::collections::HashSet<[u8; 32]>>,
-    idempotent_calls: std::sync::atomic::AtomicUsize,
-    fail_before: std::sync::atomic::AtomicBool,
-    fail_on: std::sync::atomic::AtomicUsize,
+    slab: Arc<contracts::test_support::HookedSlab>,
+    idempotent_calls: Arc<std::sync::atomic::AtomicUsize>,
+    fail_before: Arc<std::sync::atomic::AtomicBool>,
+    fail_on: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl AbortSlab {
-    fn acquired(&self, count: usize) {
-        self.live
-            .fetch_add(count as i64, std::sync::atomic::Ordering::SeqCst);
+    fn new(inner: Arc<replication::slab::SlabFabric>) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let idempotent_calls = Arc::new(AtomicUsize::new(0));
+        let fail_before = Arc::new(AtomicBool::new(false));
+        let fail_on = Arc::new(AtomicUsize::new(usize::MAX));
+        let calls_h = Arc::clone(&idempotent_calls);
+        let before_h = Arc::clone(&fail_before);
+        let on_h = Arc::clone(&fail_on);
+        let inner_port: Arc<dyn contracts::slab::SlabPort> = inner.clone();
+        let slab = Arc::new_cyclic(
+            |weak: &std::sync::Weak<contracts::test_support::HookedSlab>| {
+                let weak = weak.clone();
+                contracts::test_support::HookedSlab::new(inner_port).on_release_idempotent_batch(
+                    move |inner, items| {
+                        if before_h.load(Ordering::SeqCst) {
+                            return Err(Error::OutcomeUnknown(
+                                "injected crash before release".into(),
+                            ));
+                        }
+                        inner.release_idempotent_batch(items)?;
+                        let call = calls_h.fetch_add(1, Ordering::SeqCst) + 1;
+                        if call == on_h.load(Ordering::SeqCst) {
+                            if let Some(hooked) = weak.upgrade() {
+                                hooked.record_idempotent_release(items);
+                            }
+                            return Err(Error::OutcomeUnknown(
+                                "injected crash after releasing abort extents".into(),
+                            ));
+                        }
+                        Ok(())
+                    },
+                )
+            },
+        );
+        Self {
+            inner,
+            slab,
+            idempotent_calls,
+            fail_before,
+            fail_on,
+        }
     }
 
     fn live(&self) -> i64 {
-        self.live.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-impl contracts::slab::SlabPort for AbortSlab {
-    fn put(&self, raw: &[u8]) -> Result<contracts::slab::ExtentPtr> {
-        let ptr = self.inner.put(raw)?;
-        self.acquired(1);
-        Ok(ptr)
-    }
-    fn put_batch(
-        &self,
-        chunks: &[(&[u8], model::cdc::Sketch)],
-    ) -> Result<Vec<contracts::slab::ExtentPtr>> {
-        let ptrs = self.inner.put_batch(chunks)?;
-        self.acquired(ptrs.len());
-        Ok(ptrs)
-    }
-    fn put_stream(&self, input: &mut dyn Read) -> Result<Vec<contracts::slab::ExtentPtr>> {
-        let ptrs = self.inner.put_stream(input)?;
-        self.acquired(ptrs.len());
-        Ok(ptrs)
-    }
-    fn put_aligned(
-        &self,
-        raw: &[u8],
-        frame_bytes: usize,
-    ) -> Result<Vec<contracts::slab::ExtentPtr>> {
-        let ptrs = self.inner.put_aligned(raw, frame_bytes)?;
-        self.acquired(ptrs.len());
-        Ok(ptrs)
-    }
-    fn pin(&self, ptr: &contracts::slab::ExtentPtr) -> Result<contracts::slab::ExtentPtr> {
-        let pinned = self.inner.pin(ptr)?;
-        self.acquired(1);
-        Ok(pinned)
-    }
-    fn get(&self, ptr: &contracts::slab::ExtentPtr) -> Result<bytes::Bytes> {
-        self.inner.get(ptr)
-    }
-    fn get_batch(&self, ptrs: &[contracts::slab::ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
-        self.inner.get_batch(ptrs)
-    }
-    fn release(&self, ptr: &contracts::slab::ExtentPtr) -> Result<()> {
-        self.inner.release(ptr)?;
-        self.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
-    }
-    fn release_idempotent_batch(
-        &self,
-        items: &[([u8; 32], contracts::slab::ExtentPtr)],
-    ) -> Result<()> {
-        use std::sync::atomic::Ordering;
-        if self.fail_before.load(Ordering::SeqCst) {
-            return Err(Error::OutcomeUnknown(
-                "injected crash before release".into(),
-            ));
-        }
-        self.inner.release_idempotent_batch(items)?;
-        let mut seen = self.applied.lock();
-        let fresh = items
-            .iter()
-            .filter(|(token, _)| seen.insert(*token))
-            .count();
-        drop(seen);
-        self.live.fetch_sub(fresh as i64, Ordering::SeqCst);
-        let call = self.idempotent_calls.fetch_add(1, Ordering::SeqCst) + 1;
-        if call == self.fail_on.load(Ordering::SeqCst) {
-            return Err(Error::OutcomeUnknown(
-                "injected crash after releasing abort extents".into(),
-            ));
-        }
-        Ok(())
-    }
-    fn compact(&self) -> Result<contracts::slab::CompactReport> {
-        self.inner.compact()
+        self.slab.live()
     }
 }
 
@@ -473,17 +435,10 @@ fn abort_fixture(dataset: DatasetId, operation: OperationId) -> Result<AbortFixt
         Group::create_image(dir.path().join("abort.img"), 32 << 20)?,
         Limits::default(),
     )?);
-    let slab = Arc::new(AbortSlab {
-        inner: test_support::default_local_slab(&store)?,
-        live: 0.into(),
-        applied: parking_lot::Mutex::new(std::collections::HashSet::new()),
-        idempotent_calls: 0.into(),
-        fail_before: false.into(),
-        fail_on: usize::MAX.into(),
-    });
+    let slab = Arc::new(AbortSlab::new(test_support::default_local_slab(&store)?));
     let blob = NativeBlob::initialize_with_slab(
         store.clone(),
-        slab.clone(),
+        slab.slab.clone(),
         Some(Arc::clone(&slab.inner)),
     )?;
     let raws: Vec<Vec<u8>> = (0..ABORT_BLOCKS)
@@ -493,7 +448,7 @@ fn abort_fixture(dataset: DatasetId, operation: OperationId) -> Result<AbortFixt
         .iter()
         .map(|raw| (raw.as_slice(), model::cdc::Sketch::ZERO))
         .collect();
-    let ptrs = contracts::slab::SlabPort::put_batch(slab.as_ref(), &batch)?;
+    let ptrs = contracts::slab::SlabPort::put_batch(slab.slab.as_ref(), &batch)?;
     blob.claim(dataset, operation)?;
     let mut tx = store.begin_write_wait(WRITER_WAIT)?;
     let mut offset = 0u64;
@@ -580,7 +535,7 @@ fn interrupted_abort_replays_durable_release_intent_without_leak_or_double_relea
     let f = abort_fixture(dataset, operation)?;
     // A second, independent reference to an extent released by the interrupted second batch.
     let shared = f.ptrs[stage::MAX_CLEANUP_BLOCKS + 1];
-    let survivor = contracts::slab::SlabPort::pin(f.slab.as_ref(), &shared)?;
+    let survivor = contracts::slab::SlabPort::pin(f.slab.slab.as_ref(), &shared)?;
     f.slab.fail_on.store(2, Ordering::SeqCst);
 
     assert!(matches!(
@@ -604,12 +559,12 @@ fn interrupted_abort_replays_durable_release_intent_without_leak_or_double_relea
     assert_eq!(f.slab.live(), 1);
     assert!(is_live(&f, &shared));
     assert_eq!(
-        contracts::slab::SlabPort::get(f.slab.as_ref(), &survivor)?.as_ref(),
+        contracts::slab::SlabPort::get(f.slab.slab.as_ref(), &survivor)?.as_ref(),
         format!("abort-chunk-{:04}-", stage::MAX_CLEANUP_BLOCKS + 1)
             .repeat(8)
             .as_bytes()
     );
-    contracts::slab::SlabPort::release(f.slab.as_ref(), &survivor)?;
+    contracts::slab::SlabPort::release(f.slab.slab.as_ref(), &survivor)?;
     assert_eq!(f.slab.live(), 0);
     assert!(f.ptrs.iter().all(|ptr| !is_live(&f, ptr)));
     Ok(())
@@ -730,7 +685,7 @@ fn dataset_purge_recovers_before_and_after_slab_release() -> Result<()> {
     for before in [true, false] {
         let (dataset, operation) = (DatasetId(21), OperationId(71));
         let f = abort_fixture(dataset, operation)?;
-        let survivor = f.slab.pin(&f.ptrs[0])?;
+        let survivor = f.slab.slab.pin(&f.ptrs[0])?;
         f.slab.fail_before.store(before, Ordering::SeqCst);
         f.slab.fail_on.store(1, Ordering::SeqCst);
         assert!(matches!(
@@ -792,7 +747,7 @@ fn dataset_purge_resumes_after_gc_acknowledges_a_partial_batch() -> Result<()> {
     assert_eq!(manifest_rows(&f, dataset, operation)?, ABORT_BLOCKS - 8);
     f.slab.fail_before.store(false, Ordering::SeqCst);
     assert_eq!(
-        crate::gc::drain_slab_release_intents(&f.store, f.slab.as_ref())?,
+        crate::gc::drain_slab_release_intents(&f.store, f.slab.slab.as_ref())?,
         8
     );
     assert_eq!(intent_rows(&f)?, 0);

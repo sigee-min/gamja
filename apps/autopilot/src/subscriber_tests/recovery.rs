@@ -561,7 +561,6 @@ async fn same_leader_fences_delayed_mode_write_before_acknowledging_new_selectio
         AutopilotDurabilityPort,
         Tier2ApprovalMode::{Advisory, AutoApprove, ManualOnly},
     };
-    use contracts::table::TablePort;
     let table = FaultInjectingPlatformTable::new();
     let (store, leader, mut state) = polling_leader(&table).await;
     *table.mode_fault.lock() = Some(ModeWriteFault::Delay);
@@ -585,7 +584,9 @@ async fn same_leader_fences_delayed_mode_write_before_acknowledging_new_selectio
     let reply = leader.set_mode(select(Advisory)).await.unwrap();
     assert_eq!(reply.tier2_approval_mode, Advisory);
     assert!(matches!(
-        table.transact_write_before(&delayed.0, delayed.1),
+        table
+            .table_port()
+            .transact_write_before(&delayed.0, delayed.1),
         Err(model::Error::Conflict(_))
     ));
     assert_eq!(store.load_mode().unwrap(), Some(Advisory));
@@ -720,7 +721,7 @@ async fn standby_skips_fetch_and_mutation_until_state_and_cursor_are_restored() 
         Arc::new(PlatformTableAutopilotStore::open(table.client(), "standby", 15_000).unwrap());
     let service = mode_service(store.clone());
     let mut state = SubscriberState::default();
-    let before = table.items.lock().clone();
+    let before = table.snapshot_rows();
     poll_subscriber_once(
         &mut state,
         &service,
@@ -740,7 +741,7 @@ async fn standby_skips_fetch_and_mutation_until_state_and_cursor_are_restored() 
         service.ingest_alert(degraded_alert("ignored")).await,
         Err(model::Error::ResourceExhausted(_))
     ));
-    assert_eq!(*table.items.lock(), before);
+    assert_eq!(table.snapshot_rows(), before);
     assert_eq!(
         service
             .metrics()

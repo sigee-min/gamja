@@ -10,7 +10,6 @@ use crate::{
 };
 use contracts::table::{
     AttributeValue, DeleteItemReq, KeyScalar, MAX_BATCH_GET_ITEMS, ReturnValues, TableKey,
-    TablePort,
 };
 use http_body_util::BodyExt;
 use model::{DatasetId, ErrorKind};
@@ -153,6 +152,8 @@ fn seed_referrer(gateway: &Gateway, subject: &str, i: usize, artifact: &str) {
 
 fn remove_manifest_only(tables: &Arc<CountingTables>, gateway: &Gateway, i: usize) {
     tables
+        .client()
+        .tables()
         .delete_item(&DeleteItemReq {
             table_id: gateway.state.tables.manifests().unwrap(),
             key: TableKey {

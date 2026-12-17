@@ -68,6 +68,7 @@ allocation-counter.workspace = true
 gamja-edge = { path = "../edge", features = ["test-support"] }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
+pki = { path = "../../crates/pki", features = ["test-support"] }
 ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 tempfile.workspace = true

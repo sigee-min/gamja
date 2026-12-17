@@ -5,6 +5,7 @@ use contracts::replication::{
     ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch,
 };
 use model::{Error, Result};
+use parking_lot::Mutex;
 use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
 use pool::approval::{Owner, Runtime};
 use replication::*;
@@ -12,7 +13,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -124,27 +125,7 @@ impl DispatchWorkers {
     }
 }
 
-#[allow(dead_code)]
-pub struct ManualClock(pub AtomicU64);
-
-#[allow(dead_code)]
-impl ManualClock {
-    pub fn new(start_ms: u64) -> Arc<Self> {
-        Arc::new(Self(AtomicU64::new(start_ms)))
-    }
-
-    pub fn advance_secs(&self, secs: u64) {
-        self.0.fetch_add(secs * 1000, Ordering::AcqRel);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
-pub fn sim_offline(msg: &str) -> Error {
+fn sim_offline(msg: &str) -> Error {
     Error::Io(std::io::Error::new(
         std::io::ErrorKind::ConnectionRefused,
         msg,
@@ -172,13 +153,12 @@ impl FaultyQuorumPeer {
 
     pub fn detach(&self) {
         self.set_offline(true);
-        *self.inner.lock().unwrap() = None;
+        *self.inner.lock() = None;
     }
 
     fn inner_arc(&self) -> Result<Arc<dyn QuorumReplica>> {
         self.inner
             .lock()
-            .unwrap()
             .clone()
             .ok_or_else(|| sim_offline("simulated peer crashed/detached"))
     }
@@ -204,6 +184,7 @@ impl FaultyQuorumPeer {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl QuorumReplica for FaultyQuorumPeer {
     fn replica_id(&self) -> ReplicaId {
         self.replica

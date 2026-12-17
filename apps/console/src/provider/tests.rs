@@ -13,7 +13,7 @@ use contracts::{
     replication::{AuthorityTerm, ReconcileReport, ReplicaGroupId, ReplicaId, ReplicationStatus},
 };
 use model::{Error, ErrorKind, Result};
-use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs};
+use pki::{PeerRole, now_secs};
 use serde_json::json;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
@@ -43,32 +43,12 @@ struct TestPki {
 }
 
 fn generate_test_pki(ca_name: &str) -> Result<TestPki> {
-    let (ca_mat, ca) = CaAuthority::generate(ca_name, now_secs())?;
-    let ca_pem = ca_mat.cert_pem.into_bytes();
-    let mut serial = 100u64;
-    let mut sign = |role: PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
-        let kp = generate_keypair_and_pop(|_| b"pop".to_vec())?;
-        serial += 1;
-        let spec = LeafCertSpec {
-            serial,
-            role,
-            node_id,
-            dns_names: &["localhost".into()],
-            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            pubkey_sec1: &kp.pubkey_sec1,
-            now_unix_secs: now_secs(),
-            ttl_secs: 3600,
-        };
-        Ok((
-            ca.sign_leaf(&spec)?.cert_pem.into_bytes(),
-            kp.key_pem.as_bytes().to_vec(),
-        ))
-    };
-    let (ctrl_cert, ctrl_key) = sign(PeerRole::Controller, "ctrl-test")?;
-    let (agent_cert, agent_key) = sign(PeerRole::Agent, "agent-test")?;
-    let (console_cert, console_key) = sign(PeerRole::Console, "console-test")?;
+    let pki = pki::test_support::TestPki::generate(ca_name)?;
+    let (ctrl_cert, ctrl_key) = pki.issue_bytes(PeerRole::Controller, "ctrl-test")?;
+    let (agent_cert, agent_key) = pki.issue_bytes(PeerRole::Agent, "agent-test")?;
+    let (console_cert, console_key) = pki.issue_bytes(PeerRole::Console, "console-test")?;
     Ok(TestPki {
-        ca_pem,
+        ca_pem: pki.ca_bytes().to_vec(),
         ctrl_cert,
         ctrl_key,
         agent_cert,

@@ -1,55 +1,9 @@
 use super::*;
 use crate::http::{HttpServerConfig, serve_http_mtls};
 use arc_swap::ArcSwap;
-use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop};
-use std::{
-    net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
-};
+use pki::{PeerRole, test_support::TestPki};
+use std::{net::SocketAddr, sync::Arc};
 use tokio::{net::TcpListener, sync::watch};
-
-struct TestPki {
-    ca_pem: String,
-    ca: CaAuthority,
-    now: u64,
-}
-
-impl TestPki {
-    fn new() -> Self {
-        let now = model::time::now_secs();
-        let (mat, ca) = CaAuthority::generate("gateway-kit-client-test", now).unwrap();
-        Self {
-            ca_pem: mat.cert_pem,
-            ca,
-            now,
-        }
-    }
-
-    fn pair(&self, serial: u64, role: PeerRole, node_id: &str) -> pki::tls::ClusterHttpTls {
-        let kp = generate_keypair_and_pop(|_| b"test-pop".to_vec()).unwrap();
-        let dns = ["localhost".to_owned()];
-        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
-        let leaf = self
-            .ca
-            .sign_leaf(&LeafCertSpec {
-                serial,
-                role,
-                node_id,
-                dns_names: &dns,
-                ip_addrs: &ips,
-                pubkey_sec1: &kp.pubkey_sec1,
-                ttl_secs: pki::LEAF_CERT_TTL_SECS,
-                now_unix_secs: self.now,
-            })
-            .unwrap();
-        pki::tls::cluster_http_mtls(
-            leaf.cert_pem.as_bytes(),
-            kp.key_pem.as_bytes(),
-            self.ca_pem.as_bytes(),
-        )
-        .unwrap()
-    }
-}
 
 /// Echo `node_id|version|host-header-present` of the verified client principal.
 async fn spawn_echo(tls: ClusterTlsSlot) -> (SocketAddr, watch::Sender<bool>) {
@@ -84,20 +38,18 @@ async fn get(client: &ClusterHttpClient, addr: SocketAddr) -> Result<String> {
 
 #[tokio::test]
 async fn client_negotiates_h2_and_presents_rotated_leaf_on_new_connections() {
-    let pki = TestPki::new();
-    let server: ClusterTlsSlot = Arc::new(ArcSwap::from_pointee(pki.pair(
-        1,
-        PeerRole::GatewayTable,
-        "gw-table-1",
-    )));
+    let pki = TestPki::generate("gateway-kit-client-test").unwrap();
+    let server: ClusterTlsSlot = Arc::new(ArcSwap::from_pointee(
+        pki.cluster_http_tls(PeerRole::GatewayTable, "gw-table-1")
+            .unwrap(),
+    ));
     let (addr_a, _stop_a) = spawn_echo(Arc::clone(&server)).await;
     let (addr_b, _stop_b) = spawn_echo(server).await;
 
-    let caller: ClusterTlsSlot = Arc::new(ArcSwap::from_pointee(pki.pair(
-        2,
-        PeerRole::GatewayFunction,
-        "fn-gen1",
-    )));
+    let caller: ClusterTlsSlot = Arc::new(ArcSwap::from_pointee(
+        pki.cluster_http_tls(PeerRole::GatewayFunction, "fn-gen1")
+            .unwrap(),
+    ));
     let client = ClusterHttpClient::new(
         Some(Arc::clone(&caller)),
         ClusterHttpClientConfig::default(),
@@ -105,17 +57,18 @@ async fn client_negotiates_h2_and_presents_rotated_leaf_on_new_connections() {
     assert_eq!(get(&client, addr_a).await.unwrap(), "fn-gen1|HTTP/2.0");
 
     // Rotation swaps the shared slot in place; the client is not rebuilt.
-    caller.store(Arc::new(pki.pair(3, PeerRole::GatewayFunction, "fn-gen2")));
+    caller.store(Arc::new(
+        pki.cluster_http_tls(PeerRole::GatewayFunction, "fn-gen2")
+            .unwrap(),
+    ));
     // A new connection (new origin) presents the rotated leaf.
     assert_eq!(get(&client, addr_b).await.unwrap(), "fn-gen2|HTTP/2.0");
 
     // A peer whose role is not allowlisted is rejected with 403 by the listener.
     let rogue = ClusterHttpClient::new(
-        Some(Arc::new(ArcSwap::from_pointee(pki.pair(
-            4,
-            PeerRole::Agent,
-            "agent-1",
-        )))),
+        Some(Arc::new(ArcSwap::from_pointee(
+            pki.cluster_http_tls(PeerRole::Agent, "agent-1").unwrap(),
+        ))),
         ClusterHttpClientConfig::default(),
     );
     let uri: Uri = format!("https://localhost:{}/probe", addr_b.port())
@@ -130,19 +83,18 @@ async fn client_negotiates_h2_and_presents_rotated_leaf_on_new_connections() {
 
 #[tokio::test]
 async fn client_rejects_peer_from_foreign_cluster_ca() {
-    let pki = TestPki::new();
-    let foreign = TestPki::new();
-    let server: ClusterTlsSlot = Arc::new(ArcSwap::from_pointee(foreign.pair(
-        1,
-        PeerRole::GatewayTable,
-        "gw-table-x",
-    )));
+    let pki = TestPki::generate("gateway-kit-client-test").unwrap();
+    let foreign = TestPki::generate("gateway-kit-client-foreign").unwrap();
+    let server: ClusterTlsSlot = Arc::new(ArcSwap::from_pointee(
+        foreign
+            .cluster_http_tls(PeerRole::GatewayTable, "gw-table-x")
+            .unwrap(),
+    ));
     let (addr, _stop) = spawn_echo(server).await;
-    let caller = Arc::new(ArcSwap::from_pointee(pki.pair(
-        2,
-        PeerRole::GatewayFunction,
-        "fn-1",
-    )));
+    let caller = Arc::new(ArcSwap::from_pointee(
+        pki.cluster_http_tls(PeerRole::GatewayFunction, "fn-1")
+            .unwrap(),
+    ));
     let client = ClusterHttpClient::new(Some(caller), ClusterHttpClientConfig::default());
     assert!(get(&client, addr).await.is_err());
 }

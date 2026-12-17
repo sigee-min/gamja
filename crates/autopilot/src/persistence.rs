@@ -586,7 +586,7 @@ mod tests {
     };
     use contracts::{
         events::EventSeverity,
-        table::{DeleteItemReq, PutItemResp, ScanReq, TablePort, TableScanPort, TransactWriteReq},
+        table::{DeleteItemReq, ScanReq, TablePort, TableScanPort, TransactWriteReq},
     };
     use std::sync::{
         Arc,
@@ -598,12 +598,7 @@ mod tests {
         LoseReply,
     }
 
-    struct ManualClock(AtomicU64);
-    impl model::time::Clock for ManualClock {
-        fn now_ms(&self) -> u64 {
-            self.0.load(Ordering::Acquire)
-        }
-    }
+    use model::time::ManualClock;
 
     /// Thin fault-injection adapter over the canonical `TableEngine` + `volume::Store`.
     struct AutopilotTableFixture {
@@ -622,7 +617,7 @@ mod tests {
     impl AutopilotTableFixture {
         fn new() -> Arc<Self> {
             let dir = tempfile::tempdir().expect("tempdir");
-            let clock = Arc::new(ManualClock(AtomicU64::new(1)));
+            let clock = ManualClock::arc(1);
             let limits = volume::Limits::default();
             let mut profile = volume::StoreRuntimeProfile::from_limits(&limits);
             profile.decision_clock = Arc::clone(&clock) as Arc<dyn model::time::Clock>;
@@ -638,7 +633,7 @@ mod tests {
             let clk = Arc::clone(&clock);
             let engine = Arc::new(
                 table::engine::TableEngine::new(store, slab)
-                    .with_clock(Arc::new(move || clk.0.load(Ordering::Acquire))),
+                    .with_clock(Arc::new(move || model::time::Clock::now_ms(clk.as_ref()))),
             );
             Arc::new(Self {
                 _dir: dir,
@@ -655,11 +650,65 @@ mod tests {
         }
 
         fn set_decision_ms(&self, ms: u64) {
-            self.clock.0.store(ms, Ordering::Release);
+            self.clock.set_ms(ms);
+        }
+
+        fn table_port(self: &Arc<Self>) -> Arc<dyn TablePort> {
+            let s_put = Arc::clone(self);
+            let s_tx = Arc::clone(self);
+            Arc::new(
+                contracts::test_support::HookedTable::new(self.engine.clone())
+                    .on_put(move |port, req| {
+                        if let Ok(seq) = parse_u64_attr(&req.item, AUDIT_SK_ATTR)
+                            && s_put
+                                .fail_audit_once
+                                .compare_exchange(seq, 0, Ordering::Relaxed, Ordering::Relaxed)
+                                .is_ok()
+                        {
+                            return Err(Error::backend_message("transient audit failure"));
+                        }
+                        port.put_item(req)
+                    })
+                    .on_transact_write_before(move |port, req, before| {
+                        let contracts::table::TransactWriteAction::Put { item, .. } =
+                            req.items.last().unwrap().as_ref()
+                        else {
+                            panic!()
+                        };
+                        let pause = s_tx.before_decision.lock().take();
+                        if let Some(pause) = pause {
+                            pause()
+                        }
+                        let mut lose_reply = false;
+                        if item.contains_key("mode") {
+                            let fault = s_tx.policy_fault.lock().take();
+                            lose_reply = matches!(fault, Some(PolicyFault::LoseReply));
+                            if matches!(fault, Some(PolicyFault::Delay)) {
+                                *s_tx.delayed_policy.lock() = Some((req.clone(), before));
+                                return Err(Error::backend_message("interrupted policy write"));
+                            }
+                            let pause = s_tx.before_policy_put.lock().take();
+                            if let Some(pause) = pause {
+                                pause();
+                            }
+                        }
+                        if s_tx.deny_ask.swap(false, Ordering::AcqRel) {
+                            return Err(Error::backend_message("rejected decision"));
+                        }
+                        port.transact_write_before(req, before)?;
+                        if lose_reply {
+                            return Err(Error::backend_message("policy reply lost"));
+                        }
+                        if s_tx.lose_ack.swap(false, Ordering::AcqRel) {
+                            return Err(Error::backend_message("lost decision acknowledgment"));
+                        }
+                        Ok(())
+                    }),
+            )
         }
 
         fn client(self: &Arc<Self>) -> PlatformTableClient {
-            PlatformTableClient::new(Arc::clone(self) as Arc<dyn TablePort>, self.engine.clone())
+            PlatformTableClient::new(self.table_port(), self.engine.clone())
         }
 
         fn get_state_row(&self, table_id: TableId, pk: &str) -> Option<Item> {
@@ -752,67 +801,6 @@ mod tests {
                 }
             }
             out
-        }
-    }
-
-    impl contracts::test_support::TestTablePort for AutopilotTableFixture {
-        fn delegate(&self) -> Option<&dyn TablePort> {
-            Some(self.engine.as_ref())
-        }
-
-        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-            if let Ok(seq) = parse_u64_attr(&req.item, AUDIT_SK_ATTR)
-                && self
-                    .fail_audit_once
-                    .compare_exchange(seq, 0, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-            {
-                return Err(Error::backend_message("transient audit failure"));
-            }
-            self.engine.put_item(req)
-        }
-    }
-
-    impl TablePort for AutopilotTableFixture {
-        contracts::impl_table_port!();
-        fn transact_write_before(
-            &self,
-            req: &contracts::table::TransactWriteReq,
-            before: u64,
-        ) -> model::Result<()> {
-            let contracts::table::TransactWriteAction::Put { item, .. } =
-                req.items.last().unwrap().as_ref()
-            else {
-                panic!()
-            };
-            let pause = self.before_decision.lock().take();
-            if let Some(pause) = pause {
-                pause()
-            }
-            let mut lose_reply = false;
-            if item.contains_key("mode") {
-                let fault = self.policy_fault.lock().take();
-                lose_reply = matches!(fault, Some(PolicyFault::LoseReply));
-                if matches!(fault, Some(PolicyFault::Delay)) {
-                    *self.delayed_policy.lock() = Some((req.clone(), before));
-                    return Err(Error::backend_message("interrupted policy write"));
-                }
-                let pause = self.before_policy_put.lock().take();
-                if let Some(pause) = pause {
-                    pause();
-                }
-            }
-            if self.deny_ask.swap(false, Ordering::AcqRel) {
-                return Err(Error::backend_message("rejected decision"));
-            }
-            self.engine.transact_write_before(req, before)?;
-            if lose_reply {
-                return Err(Error::backend_message("policy reply lost"));
-            }
-            if self.lose_ack.swap(false, Ordering::AcqRel) {
-                return Err(Error::backend_message("lost decision acknowledgment"));
-            }
-            Ok(())
         }
     }
 
@@ -1264,29 +1252,7 @@ mod tests {
         assert_eq!(backend.calls.load(AtomicOrdering::Acquire), 1);
     }
 
-    struct NoopBackend;
-    impl ClusterBackend for NoopBackend {
-        fn execute_tier0<'a>(
-            &'a self,
-            _: &'a Tier0Tool,
-        ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
-        }
-        fn execute_tier1<'a>(
-            &'a self,
-            _: &'a Tier1Action,
-            _: &'a ExecutionContext,
-        ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
-        }
-        fn execute_tier2_approved<'a>(
-            &'a self,
-            _: &'a Tier2Action,
-            _: &'a ExecutionContext,
-        ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
-        }
-    }
+    use crate::engine::test_support::NoopBackend;
 
     fn durable_engine(store: &Arc<PlatformTableAutopilotStore>) -> AutopilotEngine {
         AutopilotEngine::with_durability(
@@ -2159,7 +2125,9 @@ mod tests {
         assert_eq!(engine.tier2_approval_mode(), ManualOnly);
         engine.set_tier2_approval_mode(Advisory).unwrap();
         assert!(matches!(
-            table.transact_write_before(&delayed.0, delayed.1),
+            table
+                .table_port()
+                .transact_write_before(&delayed.0, delayed.1),
             Err(Error::Conflict(_))
         ));
         assert_eq!(store.load_mode().unwrap(), Some(Advisory));

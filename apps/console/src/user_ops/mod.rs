@@ -263,10 +263,7 @@ pub(crate) fn fixture_user_ops(
 }
 
 #[cfg(test)]
-mod failing_write_table;
-#[cfg(test)]
 pub(crate) mod tests {
-    use super::failing_write_table::test_failing_write_tables;
     use super::*;
     use crate::{
         shared::error_mapper::ConsoleErrorMapper, shared::tests::test_tables,
@@ -276,6 +273,18 @@ pub(crate) mod tests {
     use model::Error;
     use std::net::{Ipv4Addr, SocketAddr};
     use transport::AgentEndpoint;
+
+    fn test_failing_write_tables() -> PlatformTableClient {
+        let fail = || Error::Io(std::io::Error::other("injected write failure"));
+        let mem = Arc::new(contracts::test_support::MemTable::new());
+        contracts::test_support::HookedTable::new(mem.clone())
+            .on_put(move |_, _| Err(fail()))
+            .on_update(move |_, _| Err(fail()))
+            .on_delete(move |_, _| Err(fail()))
+            .on_batch_write(move |_, _| Err(fail()))
+            .on_transact_write(move |_, _| Err(fail()))
+            .platform_client(mem)
+    }
 
     pub(crate) async fn test_user_ops(tables: Option<PlatformTableClient>) -> UserOpsService {
         let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();

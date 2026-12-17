@@ -194,7 +194,7 @@ fn reverse_scrub_preserves_bitrot_shard_for_healer_and_fails_closed_on_corrupt_p
             verify_checksums_on_scrub: true,
             ..ReconcilePolicy::default()
         },
-        ManualClock::new(10_000),
+        ManualClock::arc(10_000),
     )?;
 
     // Corrupt a referenced shard's data payload on disk.

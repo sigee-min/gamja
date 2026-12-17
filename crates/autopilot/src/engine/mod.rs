@@ -630,34 +630,34 @@ fn format_prescription_summary(rx: &DecisionPrescription) -> String {
 /// Current UNIX timestamp in milliseconds.
 pub use model::time::now_ms;
 
-#[cfg(test)]
-mod test_support {
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
     use crate::{
         playbooks::{BoxFuture, ClusterBackend},
         policy::{Tier0Tool, Tier1Action, Tier2Action},
     };
 
-    pub(super) struct NoopBackend;
+    pub struct NoopBackend;
     impl ClusterBackend for NoopBackend {
         fn execute_tier0<'a>(
             &'a self,
             _: &'a Tier0Tool,
         ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({})) })
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
         }
         fn execute_tier1<'a>(
             &'a self,
             _: &'a Tier1Action,
             _: &'a crate::playbooks::ExecutionContext,
         ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({})) })
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
         }
         fn execute_tier2_approved<'a>(
             &'a self,
             _: &'a Tier2Action,
             _: &'a crate::playbooks::ExecutionContext,
         ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({})) })
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
         }
     }
 }

@@ -8,14 +8,14 @@ use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use contracts::{
     ObjectService,
     auto_rag::rpc::{AutoRagRpcReq, AutoRagRpcResp},
-    containers::{Container, Create, Directory, Kind as ContainerKind},
+    containers::{Directory, Kind as ContainerKind},
     events::CloudEvent,
     stack_rpc::mutation::{ServiceCall, ServiceOwner, ServiceReply},
     table::{
         PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, TablePort,
         platform_specs::shield_quarantine_spec,
     },
-    test_support::{MemObjects, MemTable},
+    test_support::{MemCatalog, MemObjects, MemTable},
 };
 use model::{DatasetId, Error, Result};
 use std::{
@@ -30,93 +30,7 @@ use transport::{
     start_multiplex_tls,
 };
 
-struct TestMtls {
-    ca: Vec<u8>,
-    srv_cert: Vec<u8>,
-    srv_key: Vec<u8>,
-    edge_cert: Vec<u8>,
-    edge_key: Vec<u8>,
-    function_cert: Vec<u8>,
-    function_key: Vec<u8>,
-    client_tls_dir: std::path::PathBuf,
-    console_cert: Vec<u8>,
-    console_key: Vec<u8>,
-}
-
-impl TestMtls {
-    /// `PeerRole::Edge` client for the gateway's cluster mTLS `:9000` listener.
-    fn edge_client(&self) -> transport::http_client::HttpClient {
-        gateway_kit::http::test_support::cluster_peer_http_client(
-            &self.edge_cert,
-            &self.edge_key,
-            &self.ca,
-        )
-    }
-
-    /// `PeerRole::Edge` cluster TLS slot a live `gamja-edge` dials the gateway with.
-    fn edge_slot(&self) -> gateway_kit::http::ClusterTlsSlot {
-        gateway_kit::http::ClusterTlsReloader::new()
-            .install_material(&self.edge_cert, &self.edge_key, &self.ca)
-            .unwrap()
-    }
-
-    /// Admitted non-Edge `PeerRole::GatewayFunction` HTTP/1.1 client (`gw-function` -> `gw-s3`).
-    fn function_client(&self) -> transport::http_client::HttpClient {
-        gateway_kit::http::test_support::cluster_peer_http_client(
-            &self.function_cert,
-            &self.function_key,
-            &self.ca,
-        )
-    }
-
-    /// Admitted non-Edge `PeerRole::GatewayFunction` cluster TLS slot for HTTP/2 connections.
-    fn function_slot(&self) -> gateway_kit::http::ClusterTlsSlot {
-        gateway_kit::http::ClusterTlsReloader::new()
-            .install_material(&self.function_cert, &self.function_key, &self.ca)
-            .unwrap()
-    }
-}
-
-fn test_mtls_bundle(dir: &std::path::Path) -> Result<TestMtls> {
-    let now = pki::now_secs();
-    let (mat, ca_auth) = pki::CaAuthority::generate("gw-s3-int-test", now)?;
-    let ca = mat.cert_pem.into_bytes();
-    let dns = ["localhost".to_owned()];
-    let ips = [std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)];
-    let issue = |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
-        let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
-        let signed = ca_auth.sign_leaf(&pki::LeafCertSpec {
-            serial,
-            role,
-            node_id,
-            dns_names: &dns,
-            ip_addrs: &ips,
-            pubkey_sec1: &kp.pubkey_sec1,
-            now_unix_secs: now,
-            ttl_secs: 3600,
-        })?;
-        Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
-    };
-    let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
-    let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayS3, "gw-s3-1")?;
-    let (edge_cert, edge_key) = issue(12, pki::PeerRole::Edge, "edge-1")?;
-    let (function_cert, function_key) = issue(13, pki::PeerRole::GatewayFunction, "gw-function-1")?;
-    let (console_cert, console_key) = issue(14, pki::PeerRole::Console, "console-1")?;
-    let client_tls_dir = dir.join("client-tls");
-    write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
-    Ok(TestMtls {
-        ca,
-        srv_cert,
-        srv_key,
-        edge_cert,
-        edge_key,
-        function_cert,
-        function_key,
-        client_tls_dir,
-        console_cert,
-        console_key,
-    })
-}
+use pki::test_support::TestMtls;
 
 async fn create_test_sa(
     authority: &auth::Authority,
@@ -182,67 +96,6 @@ impl AutoRagRpcHandler for MemAutoRag {
             }
             _ => Err(Error::InvalidArgument("unsupported test autorag op".into())),
         }
-    }
-}
-
-struct MemCatalog(Mutex<Vec<Container>>, std::sync::atomic::AtomicUsize);
-
-impl MemCatalog {
-    fn buckets(names: &[&str]) -> Arc<Self> {
-        let list = names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| Container {
-                kind: ContainerKind::Bucket,
-                name: (*n).into(),
-                id: (*n).into(),
-                dataset: 10 + i as u64,
-                revision: 1,
-                slot: i as u32,
-                read_only: false,
-                creation_token: Some(contracts::containers::bucket_creation_token(n, 1, 1)),
-            })
-            .collect();
-        Arc::new(Self(Mutex::new(list), Default::default()))
-    }
-}
-
-impl Directory for MemCatalog {
-    fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
-        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| c.kind == kind)
-            .cloned()
-            .collect())
-    }
-    fn create(&self, r: Create) -> Result<Container> {
-        let mut g = self.0.lock().unwrap();
-        let c = Container {
-            kind: r.kind,
-            name: r.name.clone(),
-            id: r.name,
-            dataset: 100 + g.len() as u64,
-            revision: 1,
-            slot: 0,
-            read_only: r.read_only,
-            creation_token: r.creation_token,
-        };
-        g.push(c.clone());
-        Ok(c)
-    }
-    fn delete(&self, kind: ContainerKind, name: &str, _: u64) -> Result<()> {
-        self.0
-            .lock()
-            .unwrap()
-            .retain(|c| !(c.kind == kind && c.name == name));
-        Ok(())
-    }
-    fn enter(&self, _: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        Ok(Box::new(()))
     }
 }
 
@@ -516,12 +369,15 @@ impl Harness {
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"arn:aws:s3:::*"}]}"#,
         )
         .await;
-        let mtls = test_mtls_bundle(dir.path())?;
+        let mtls = TestMtls::new("gw-s3-int-test", pki::PeerRole::GatewayS3, "gw-s3-1")?;
+        let client_tls_dir = dir.path().join("client-tls");
+        write_pki_files_atomic(&client_tls_dir, &mtls.ca, &mtls.cli_cert, &mtls.cli_key)?;
+        let (console_cert, console_key) = mtls.issue_bytes(pki::PeerRole::Console, "console-1")?;
         let boundary = gateway_kit::http::test_support::stack::Boundary::new(
             seed_auth.clone(),
             PlatformTableClient::from_unified(tables.clone()),
         );
-        let catalog = MemCatalog::buckets(buckets);
+        let catalog = Arc::new(MemCatalog::buckets(buckets));
         let agent = start_agent_with_tables(
             catalog.clone(),
             Arc::clone(&tables),
@@ -530,19 +386,16 @@ impl Harness {
             &mtls,
             wrap(boundary.clone()),
         )?;
-        let mut cfg = base_cfg(
-            &dir.path().join("spool"),
-            agent.address(),
-            &mtls.client_tls_dir,
-        );
+        let mut cfg = base_cfg(&dir.path().join("spool"), agent.address(), &client_tls_dir);
         adjust(&mut cfg);
         let gw = S3GatewayNode::start_with_clock(cfg, clock).await?;
         let console_tables = transport::AgentPool::direct(
             transport::AgentEndpoint::direct(agent.address()),
-            transport::AgentPoolConfig::mtls(&mtls.ca, &mtls.console_cert, &mtls.console_key)?,
+            transport::AgentPoolConfig::mtls(&mtls.ca, &console_cert, &console_key)?,
         )?
         .platform_tables();
         let principal = format!("static:{ak}");
+        let pki = mtls.pki();
         Ok(Self {
             _dir: dir,
             catalog,
@@ -551,10 +404,26 @@ impl Harness {
             seed_auth,
             boundary,
             console_tables,
-            client: mtls.edge_client(),
-            edge_tls: mtls.edge_slot(),
-            function_client: mtls.function_client(),
-            function_tls: mtls.function_slot(),
+            client: gateway_kit::http::test_support::peer_http_client(
+                pki,
+                pki::PeerRole::Edge,
+                "edge-1",
+            ),
+            edge_tls: gateway_kit::http::test_support::peer_tls_slot(
+                pki,
+                pki::PeerRole::Edge,
+                "edge-1",
+            ),
+            function_client: gateway_kit::http::test_support::peer_http_client(
+                pki,
+                pki::PeerRole::GatewayFunction,
+                "gw-function-1",
+            ),
+            function_tls: gateway_kit::http::test_support::peer_tls_slot(
+                pki,
+                pki::PeerRole::GatewayFunction,
+                "gw-function-1",
+            ),
             outbox,
             objects,
             tables,
@@ -815,7 +684,7 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
         clock.now_ms()
     );
     let plane = h.gw.plane();
-    let reads = || h.catalog.1.load(SeqCst);
+    let reads = || h.catalog.list_calls();
     h.boundary.prepare()?;
     let session = h
         .seed_auth
@@ -1160,9 +1029,9 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
     h.catalog.delete(ContainerKind::Bucket, "orders", 1)?;
     for recreated in [false, true] {
         if recreated {
-            let mut bucket = MemCatalog::buckets(&["orders"]).0.lock().unwrap()[0].clone();
+            let mut bucket = MemCatalog::buckets(&["orders"]).containers_mut().remove(0);
             bucket.dataset = 11;
-            h.catalog.0.lock().unwrap().push(bucket);
+            h.catalog.containers_mut().push(bucket);
         }
         let replay = delete("10:1", 5).await;
         assert!(replay.status().is_success(), "{replay:?}");
@@ -1184,7 +1053,6 @@ async fn streaming_plane_isolation() -> Result<()> {
         PlaneClass,
         http::test_support::{assert_stream_metrics, single_slot_planes},
     };
-    use std::sync::atomic::Ordering;
     let h = Harness::start(&["demo"], Duration::ZERO, |cfg| {
         cfg.base.metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
         cfg.base.plane_isolation = Some(single_slot_planes());
@@ -1192,7 +1060,7 @@ async fn streaming_plane_isolation() -> Result<()> {
     .await?;
     let plane = h.gw.plane();
     let pre = plane.try_acquire_preauth().unwrap();
-    let reads = h.catalog.1.load(Ordering::Relaxed);
+    let reads = h.catalog.list_calls();
     let denied = h.call("GET", "/demo/a", "", b"", &[]).await;
     assert_eq!(denied.status, 503);
     assert_eq!(denied.headers["retry-after"], "3");
@@ -1214,13 +1082,13 @@ async fn streaming_plane_isolation() -> Result<()> {
         .unwrap();
     assert_eq!(anon.status, 503);
     assert_eq!(plane.snapshot().control.admitted_total, 0);
-    assert_eq!(h.catalog.1.load(Ordering::Relaxed), reads);
+    assert_eq!(h.catalog.list_calls(), reads);
     assert_eq!(h.call("HEAD", "/demo", "", b"", &[]).await.status, 200);
     drop(dp);
     let cp = plane.try_acquire_post_auth(PlaneClass::Control).unwrap();
-    let reads = h.catalog.1.load(Ordering::Relaxed);
+    let reads = h.catalog.list_calls();
     assert_eq!(h.del_status("/demo").await, 503);
-    assert_eq!(h.catalog.1.load(Ordering::Relaxed), reads);
+    assert_eq!(h.catalog.list_calls(), reads);
     h.put_ok("/demo/a", b"x").await;
     drop(cp);
     let (ak, sk) = create_test_sa(

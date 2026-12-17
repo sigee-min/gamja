@@ -8,42 +8,30 @@ pub use auth::user::remote_files::RemoteFilesStorage;
 mod tests {
     use super::*;
     use auth::user::storage::Storage;
-    use contracts::containers::{
-        Container, Create, Directory as CatalogDirectory, Kind as ContainerKind,
+    use contracts::{
+        containers::{Container, Kind as ContainerKind},
+        test_support::MemCatalog,
     };
-    use model::{DatasetId, Error, Result};
+    use model::Error;
     use std::sync::{Arc, atomic::AtomicBool};
 
-    struct SingleShareCatalog;
-
-    impl CatalogDirectory for SingleShareCatalog {
-        fn containers(&self, _: ContainerKind) -> Result<Vec<Container>> {
-            Ok(vec![Container {
-                kind: ContainerKind::Share,
-                name: "docs".into(),
-                id: "share-docs".into(),
-                dataset: 30,
-                revision: 1,
-                slot: 1,
-                read_only: false,
-                creation_token: None,
-            }])
-        }
-        fn enter(&self, _: DatasetId) -> Result<Box<dyn Send + Sync>> {
-            Ok(Box::new(()))
-        }
-        fn create(&self, _: Create) -> Result<Container> {
-            Err(Error::Unauthorized)
-        }
-        fn delete(&self, _: ContainerKind, _: &str, _: u64) -> Result<()> {
-            Err(Error::Unauthorized)
-        }
+    fn single_share_catalog() -> Arc<MemCatalog> {
+        Arc::new(MemCatalog::read_only(vec![Container {
+            kind: ContainerKind::Share,
+            name: "docs".into(),
+            id: "share-docs".into(),
+            dataset: 30,
+            revision: 1,
+            slot: 1,
+            read_only: false,
+            creation_token: None,
+        }]))
     }
 
     #[test]
     fn webdav_policy_applies_read_only_and_cross_share_messages() {
         let storage = RemoteFilesStorage::new(
-            Arc::new(SingleShareCatalog),
+            single_share_catalog(),
             Arc::new(|_| unreachable!("not invoked by shares or cross-share checks")),
             "localhost".into(),
             2049,

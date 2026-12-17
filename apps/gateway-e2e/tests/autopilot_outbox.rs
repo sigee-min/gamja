@@ -14,12 +14,8 @@ use contracts::{
     controller::{JoinTokenSpec, PeerRole},
     events::{CloudEvent, EventSeverity},
     replication::{ReplicaGroupId, ReplicaId},
-    table::{
-        AbortTransactReq, AttributeValue, CommitTransactReq, GetItemReq, GetItemResp,
-        PlatformTableClient, PutItemReq, PutItemResp, TableId, TableMetricsSnapshot, TablePort,
-        TransactWriteAction, TransactWriteReq,
-    },
-    test_support::{MemTable, TestTablePort},
+    table::{AttributeValue, PlatformTableClient, TransactWriteAction},
+    test_support::MemTable,
 };
 use gamja_autopilot::{AutopilotService, ControllerBackend, EventSubscriberHandle, SetModeRequest};
 use gamja_controller::{
@@ -57,55 +53,23 @@ impl FaultableMemTable {
     }
 
     fn client(self: &Arc<Self>) -> PlatformTableClient {
-        PlatformTableClient::new(Arc::clone(self) as Arc<dyn TablePort>, self.inner.clone())
-    }
-}
-
-impl TestTablePort for FaultableMemTable {
-    fn unexpected_call(&self) -> Error {
-        Error::NotFound
-    }
-
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.inner.put_item(req)
-    }
-
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.inner.get_item(req)
-    }
-
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.inner.commit_transact(req)
-    }
-
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.inner.abort_transact(req)
-    }
-
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.inner.table_metrics(table_id)
-    }
-}
-
-impl TablePort for FaultableMemTable {
-    contracts::test_support::impl_table_port!();
-
-    fn transact_write_before(&self, req: &TransactWriteReq, before: u64) -> Result<()> {
-        if self.fail_cursor_write.load(Ordering::Acquire)
-            && req.items.iter().any(|action| {
-                matches!(
-                    action.as_ref(),
-                    TransactWriteAction::Put { item, .. }
-                        if matches!(item.get("state_key"), Some(AttributeValue::S(k)) if k == "outbox-cursor")
-                )
-            })
-        {
-            return Err(Error::backend_message("injected cursor write failure"));
-        }
-        if now_ms() >= before {
-            return Err(Error::Conflict("decision expired".into()));
-        }
-        self.inner.transact_write(req).map(|_| ())
+        let s = Arc::clone(self);
+        let hooked = contracts::test_support::HookedTable::new(self.inner.clone())
+            .on_transact_write_before(move |port, req, before| {
+                if s.fail_cursor_write.load(Ordering::Acquire)
+                    && req.items.iter().any(|action| {
+                        matches!(
+                            action.as_ref(),
+                            TransactWriteAction::Put { item, .. }
+                                if matches!(item.get("state_key"), Some(AttributeValue::S(k)) if k == "outbox-cursor")
+                        )
+                    })
+                {
+                    return Err(Error::backend_message("injected cursor write failure"));
+                }
+                port.transact_write_before(req, before)
+            });
+        PlatformTableClient::new(Arc::new(hooked), self.inner.clone())
     }
 }
 

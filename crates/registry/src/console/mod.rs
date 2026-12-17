@@ -254,9 +254,8 @@ pub(crate) mod tests {
     use super::*;
     use contracts::{
         table::{
-            AttributeValue, BatchGetReq, BatchGetResp, DeleteItemReq, DeleteItemResp, GetItemReq,
-            GetItemResp, KeyScalar, PlatformTableClient, PutItemReq, PutItemResp, QueryReq,
-            QueryResp, ReturnValues, TableId, TableKey, TablePort,
+            AttributeValue, BatchGetReq, BatchGetResp, KeyScalar, PlatformTableClient, PutItemReq,
+            ReturnValues, TableId, TableKey, TablePort,
             platform_specs::{registry_manifests_spec, registry_tags_spec},
         },
         test_support::MemTable,
@@ -322,7 +321,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct CountingTables {
         pub(crate) next_batch: Mutex<Option<BatchRead>>,
-        inner: MemTable,
+        inner: Arc<MemTable>,
         pub(crate) fail_write_after: Mutex<Option<usize>>,
         pub(crate) get_calls: Mutex<Vec<String>>,
         pub(crate) query_calls: Mutex<usize>,
@@ -350,7 +349,115 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn client(self: &Arc<Self>) -> PlatformTableClient {
-            PlatformTableClient::from_unified(Arc::clone(self))
+            let s_put = Arc::clone(self);
+            let s_get = Arc::clone(self);
+            let s_del = Arc::clone(self);
+            let s_q = Arc::clone(self);
+            let s_bg = Arc::clone(self);
+            contracts::test_support::HookedTable::new(self.inner.clone())
+                .on_put(move |port, req| {
+                    s_put.check_write()?;
+                    port.put_item(req)
+                })
+                .on_get(move |port, req| {
+                    s_get.get_calls.lock().push(format!("{:?}", req.key.sk));
+                    port.get_item(req)
+                })
+                .on_delete(move |port, req| {
+                    s_del.check_write()?;
+                    port.delete_item(req)
+                })
+                .on_query(move |port, req| {
+                    *s_q.query_calls.lock() += 1;
+                    port.query(req)
+                })
+                .on_batch_get(move |port, req| {
+                    let total: usize = req.tables.iter().map(|t| t.keys.len()).sum();
+                    s_bg.batch_calls.lock().push(total);
+                    s_bg.batch_keys
+                        .lock()
+                        .extend(req.tables.iter().flat_map(|t| t.keys.iter().cloned()));
+                    let read = s_bg.next_batch.lock().take();
+                    if let Some(read) = read {
+                        return read(&s_bg.inner, req);
+                    }
+                    let mut fault = s_bg.batch_fault.lock();
+                    match &mut *fault {
+                        BatchGetFault::None => port.batch_get(req),
+                        BatchGetFault::ResourceExhausted => {
+                            Err(Error::ResourceExhausted("table busy".into()))
+                        }
+                        BatchGetFault::ScriptedUnprocessed {
+                            trailing_attempts,
+                            final_keys,
+                        } => {
+                            if *trailing_attempts == 0 {
+                                if let Some(keys) = final_keys.take() {
+                                    assert_eq!(req.tables.len(), 1);
+                                    return Ok(BatchGetResp {
+                                        tables: vec![contracts::table::BatchGetTableItems {
+                                            table_id: req.tables[0].table_id,
+                                            items: Vec::new(),
+                                            unprocessed_keys: keys,
+                                        }],
+                                    });
+                                }
+                                return port.batch_get(req);
+                            }
+                            *trailing_attempts -= 1;
+                            let mut partial_req = req.clone();
+                            let mut held = Vec::new();
+                            for table in &mut partial_req.tables {
+                                if let Some(last) = table.keys.pop() {
+                                    held.push((table.table_id, last));
+                                }
+                            }
+                            let mut resp = if partial_req.tables.iter().any(|t| !t.keys.is_empty())
+                            {
+                                port.batch_get(&partial_req)?
+                            } else {
+                                BatchGetResp {
+                                    tables: req
+                                        .tables
+                                        .iter()
+                                        .map(|t| contracts::table::BatchGetTableItems {
+                                            table_id: t.table_id,
+                                            items: Vec::new(),
+                                            unprocessed_keys: Vec::new(),
+                                        })
+                                        .collect(),
+                                }
+                            };
+                            for (tid, key) in held {
+                                if let Some(entry) =
+                                    resp.tables.iter_mut().find(|e| e.table_id == tid)
+                                {
+                                    entry.unprocessed_keys.push(key);
+                                }
+                            }
+                            Ok(resp)
+                        }
+                        BatchGetFault::AlwaysUnprocessed => Ok(BatchGetResp {
+                            tables: req
+                                .tables
+                                .iter()
+                                .map(|t| contracts::table::BatchGetTableItems {
+                                    table_id: t.table_id,
+                                    items: Vec::new(),
+                                    unprocessed_keys: t.keys.clone(),
+                                })
+                                .collect(),
+                        }),
+                        BatchGetFault::UnexpectedTableId => {
+                            let mut resp = port.batch_get(req)?;
+                            for entry in &mut resp.tables {
+                                entry.table_id = TableId(entry.table_id.0.wrapping_add(1));
+                            }
+                            Ok(resp)
+                        }
+                    }
+                })
+                .platform_client(Arc::clone(&self.inner))
         }
         pub(crate) fn reset_counts(&self) {
             self.get_calls.lock().clear();
@@ -362,114 +469,6 @@ pub(crate) mod tests {
             *self.batch_fault.lock() = fault;
         }
     }
-
-    impl contracts::test_support::TestTablePort for CountingTables {
-        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-            Some(&self.inner)
-        }
-        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-            self.check_write()?;
-            self.inner.put_item(req)
-        }
-        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-            self.get_calls.lock().push(format!("{:?}", req.key.sk));
-            self.inner.get_item(req)
-        }
-        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-            self.check_write()?;
-            self.inner.delete_item(req)
-        }
-        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-            *self.query_calls.lock() += 1;
-            self.inner.query(req)
-        }
-        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-            let total: usize = req.tables.iter().map(|t| t.keys.len()).sum();
-            self.batch_calls.lock().push(total);
-            self.batch_keys
-                .lock()
-                .extend(req.tables.iter().flat_map(|t| t.keys.iter().cloned()));
-            let read = self.next_batch.lock().take();
-            if let Some(read) = read {
-                return read(&self.inner, req);
-            }
-            let mut fault = self.batch_fault.lock();
-            match &mut *fault {
-                BatchGetFault::None => self.inner.batch_get(req),
-                BatchGetFault::ResourceExhausted => {
-                    Err(Error::ResourceExhausted("table busy".into()))
-                }
-                BatchGetFault::ScriptedUnprocessed {
-                    trailing_attempts,
-                    final_keys,
-                } => {
-                    if *trailing_attempts == 0 {
-                        if let Some(keys) = final_keys.take() {
-                            assert_eq!(req.tables.len(), 1);
-                            return Ok(BatchGetResp {
-                                tables: vec![contracts::table::BatchGetTableItems {
-                                    table_id: req.tables[0].table_id,
-                                    items: Vec::new(),
-                                    unprocessed_keys: keys,
-                                }],
-                            });
-                        }
-                        return self.inner.batch_get(req);
-                    }
-                    *trailing_attempts -= 1;
-                    let mut partial_req = req.clone();
-                    let mut held = Vec::new();
-                    for table in &mut partial_req.tables {
-                        if let Some(last) = table.keys.pop() {
-                            held.push((table.table_id, last));
-                        }
-                    }
-                    let mut resp = if partial_req.tables.iter().any(|t| !t.keys.is_empty()) {
-                        self.inner.batch_get(&partial_req)?
-                    } else {
-                        BatchGetResp {
-                            tables: req
-                                .tables
-                                .iter()
-                                .map(|t| contracts::table::BatchGetTableItems {
-                                    table_id: t.table_id,
-                                    items: Vec::new(),
-                                    unprocessed_keys: Vec::new(),
-                                })
-                                .collect(),
-                        }
-                    };
-                    for (tid, key) in held {
-                        if let Some(entry) = resp.tables.iter_mut().find(|e| e.table_id == tid) {
-                            entry.unprocessed_keys.push(key);
-                        }
-                    }
-                    Ok(resp)
-                }
-                BatchGetFault::AlwaysUnprocessed => Ok(BatchGetResp {
-                    tables: req
-                        .tables
-                        .iter()
-                        .map(|t| contracts::table::BatchGetTableItems {
-                            table_id: t.table_id,
-                            items: Vec::new(),
-                            unprocessed_keys: t.keys.clone(),
-                        })
-                        .collect(),
-                }),
-                BatchGetFault::UnexpectedTableId => {
-                    let mut resp = self.inner.batch_get(req)?;
-                    for entry in &mut resp.tables {
-                        entry.table_id = TableId(entry.table_id.0.wrapping_add(1));
-                    }
-                    Ok(resp)
-                }
-            }
-        }
-    }
-    contracts::test_support::impl_table_port!(CountingTables);
-
-    contracts::delegate_table_metadata!(CountingTables, inner);
 
     #[test]
     fn standalone_console_operates_without_gateway() {
@@ -554,7 +553,7 @@ pub(crate) mod tests {
             .client()
             .ensure_table(&contracts::table::platform_specs::registry_repos_spec())
             .unwrap();
-        let item = storage::repos::tests::tag_fixture(&tables.inner, repos, repo, &tag);
+        let item = storage::repos::tests::tag_fixture(tables.inner.as_ref(), repos, repo, &tag);
         tables
             .inner
             .put_item(&PutItemReq {
