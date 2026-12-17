@@ -12,6 +12,8 @@ mod crd;
 pub mod identity;
 mod leader;
 pub mod metrics;
+pub mod preview_controller;
+pub mod reconcile;
 pub mod runtime;
 pub mod secret_resolver;
 pub mod server;
@@ -65,9 +67,12 @@ fn serve_blocking(config: OperatorConfig) -> Result<()> {
             .map_err(|_| Error::InvalidArgument("GAMJA_CLUSTER_UID is required".into()))?;
         contracts::validation::validate_segment_id(&cluster_uid)?;
         runtime
-            .run(vec![Box::new(stack_controller::StackController {
-                cluster_uid,
-            })])
+            .run(vec![
+                Box::new(stack_controller::StackController {
+                    cluster_uid: cluster_uid.clone(),
+                }),
+                Box::new(preview_controller::PreviewController::new(cluster_uid)),
+            ])
             .await
     })
 }
