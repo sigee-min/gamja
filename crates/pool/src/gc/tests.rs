@@ -290,22 +290,14 @@ fn indexed_sweep_rejects_malformed_reference_rows_before_publishing() -> Result<
 #[test]
 fn online_gc_preserves_mixed_live_block_files_and_object_lanes_across_reopen() -> Result<()> {
     use crate::{
-        approval::Footprint,
-        block::approval as block,
-        files_approval as files, object_approval as objects,
+        approval::{Outcome, Runtime},
         test_support::{create_file_inode, setup_block_vol},
     };
     use bytes::Bytes;
-    use contracts::routing::ShardId;
+    use contracts::{admission::Credits, block::BlockOwner, routing::ShardId};
     use filesystem::BLOCK_BYTES;
+    use model::io::Class;
     use std::{sync::mpsc, thread};
-    use volume::journal::approval::{BatchOutcomes, BatchRecord, Work};
-
-    enum Command {
-        Block(block::Mutation),
-        Files(Box<files::Mutation>),
-        Object(Box<objects::Mutation>),
-    }
 
     let dir = tempfile::tempdir()?;
     let paths = [dir.path().join("pool.img")];
@@ -326,193 +318,90 @@ fn online_gc_preserves_mixed_live_block_files_and_object_lanes_across_reopen() -
         (inode, access)
     };
 
-    let bound = Pool::open_shared::<Command, 4>(&paths, limits.clone())?;
-    let (pool, shared) = (&bound.pool, &bound.shared);
-    let executor = &shared.executor;
-    let files = pool.filesystem(dataset, false)?;
-    let block_owner = crate::block::NativeBlockShard::new_for_test(pool.raw_store(), access.shard);
+    let rt = Runtime::open(&paths, limits.clone())?;
+    let block = rt.block_owner(access.shard);
+    let credits = Credits::new(16, 4 << 20, 4 << 20, [true; 3])?;
 
-    let b_req = block::Request::new(access, 0, contracts::block::SECTOR_BYTES)?;
-    let r = executor.register(b_req.footprint())?;
-    executor.prepared(
-        r,
-        Command::Block(b_req.prepare(
-            &block_owner,
-            Some(Bytes::from_static(&[7; contracts::block::SECTOR_BYTES])),
-        )?),
-    )?;
+    let b_done = block
+        .admit_write(
+            access,
+            0,
+            contracts::block::SECTOR_BYTES,
+            credits.acquire(Class::Block, 1, contracts::block::SECTOR_BYTES)?,
+        )?
+        .submit(Bytes::from_static(&[7; contracts::block::SECTOR_BYTES]))?;
 
-    let prepare_s3 = |cond, body: &Bytes| -> Result<(Footprint, Command)> {
-        let req = objects::Request::new(pool, bucket, "replace".into(), cond, vec![])?;
-        let fp = req.footprint();
-        Ok((fp, Command::Object(Box::new(req.prepare(pool, body)?))))
-    };
-    let dispatch_obj = |work: Work<'_, Command>| {
-        let Work::Mutations(items, pub_) = work else {
-            unreachable!()
-        };
-        let (rec, Command::Object(m)) = items.into_iter().next().unwrap() else {
-            unreachable!()
-        };
-        let out = m
-            .prepare_batch(pool, &shared.objects, &pub_, 0, || Ok(1))
-            .and_then(|(mut st, mut ctx)| {
-                let (ep, enc, desc, it) = st.batch_parts();
-                let frames: Vec<_> = it.collect();
-                let mut records = [BatchRecord {
-                    batch_index: 0,
-                    epoch: ep,
-                    encoded: enc,
-                    descriptor: desc,
-                    frames: &frames,
-                }];
-                pub_.commit_batch(&mut records, |_, p, record| {
-                    ctx.project(&shared.objects, p, record)
-                })
-                .and_then(|_| ctx.take_object().map(model::PutOutcome::into_info))
-            });
-        BatchOutcomes::single((rec, out))
-    };
-
-    let obsolete = thread::scope(|scope| -> Result<_> {
-        let ((ready, held), (release, resume)) = (mpsc::channel(), mpsc::channel());
-        let first = scope.spawn({
-            let (executor, block_owner, shared) = (&executor, &block_owner, &shared);
-            move || {
-                executor.dispatch_batch(Duration::ZERO, |work| {
-                    let Work::Mutations(items, pub_) = work else {
-                        unreachable!()
-                    };
-                    let (rec, Command::Block(m)) = items.into_iter().next().unwrap() else {
-                        unreachable!()
-                    };
-                    let out = m.prepare_batch(block_owner, &shared.block, &pub_).and_then(
-                        |(mut st, ctx)| {
-                            let (ep, enc, body) = st.batch_parts();
-                            let frames = [body];
-                            let mut records = [BatchRecord {
-                                batch_index: 0,
-                                epoch: ep,
-                                encoded: enc,
-                                descriptor: &[],
-                                frames: &frames,
-                            }];
-                            pub_.commit_batch(&mut records, |_, p, record| {
-                                ctx.project(&shared.block, p, record)
-                            })?;
-                            ctx.record_access(block_owner);
-                            ready.send(()).unwrap();
-                            resume.recv_timeout(Duration::from_secs(3)).unwrap();
-                            Ok(())
-                        },
-                    );
-                    BatchOutcomes::single((rec, out))
-                })
-            }
-        });
-        held.recv_timeout(Duration::from_secs(3)).unwrap();
-        let (fp, old) = prepare_s3(
+    let (ready, held) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let p_old = rt
+        .admit_put(
+            bucket,
+            "replace".into(),
             ObjectCondition::Missing,
-            &Bytes::from_static(&[2; 64 * 1024]),
-        )?;
-        let r = executor.register(fp)?;
-        executor.prepared(r, old)?;
-        let res = executor.dispatch_batch(Duration::ZERO, dispatch_obj);
+            vec![],
+            credits.acquire(Class::S3, 1, 64 * 1024)?,
+        )?
+        .submit(&Bytes::from_static(&[2; 64 * 1024]), move || {
+            ready.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(3)).unwrap();
+            Ok(1)
+        })?;
+    let obsolete = thread::scope(|scope| -> Result<_> {
+        let first = scope.spawn(|| rt.dispatch_batch(Duration::ZERO));
+        held.recv_timeout(Duration::from_secs(3)).unwrap();
         release.send(()).unwrap();
-        first
-            .join()
-            .unwrap()?
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap()
-            .1?;
-        res?.unwrap().into_iter().next().unwrap().1
+        assert_eq!(first.join().unwrap()?, 2);
+        assert!(matches!(b_done.blocking_wait_raw()?, Outcome::Complete));
+        let Outcome::Object(obj) = p_old.blocking_wait_raw()? else {
+            unreachable!()
+        };
+        Ok(obj.into_info())
     })?;
 
-    let (fp, new) = prepare_s3(
-        ObjectCondition::Version(obsolete.version),
-        &Bytes::from_static(b"new"),
-    )?;
-    let r = executor.register(fp)?;
-    executor.prepared(r, new)?;
-    let current = executor
-        .dispatch_batch(Duration::ZERO, dispatch_obj)?
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap()
-        .1?;
+    let p_new = rt
+        .admit_put(
+            bucket,
+            "replace".into(),
+            ObjectCondition::Version(obsolete.version),
+            vec![],
+            credits.acquire(Class::S3, 1, 3)?,
+        )?
+        .submit(&Bytes::from_static(b"new"), || Ok(1))?;
+    let f_done = rt
+        .admit_file(
+            dataset,
+            inode,
+            0,
+            BLOCK_BYTES,
+            credits.acquire(Class::Nfs, 1, BLOCK_BYTES)?,
+        )?
+        .submit(Bytes::from_static(&[3; BLOCK_BYTES]), |_| Ok(()))?;
+    assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 2);
+    let Outcome::Object(obj) = p_new.blocking_wait_raw()? else {
+        unreachable!()
+    };
+    let current = obj.into_info();
+    assert!(matches!(f_done.blocking_wait_raw()?, Outcome::Complete));
 
-    let fw = files::Request::new(dataset, inode, 0, BLOCK_BYTES)?;
-    let r = executor.register(fw.footprint())?;
-    executor.prepared(
-        r,
-        Command::Files(Box::new(fw.prepare(Bytes::from_static(&[3; BLOCK_BYTES]))?)),
-    )?;
-    executor
-        .dispatch_batch(Duration::ZERO, |work| {
-            let Work::Mutations(items, pub_) = work else {
-                unreachable!()
-            };
-            let (rec, Command::Files(m)) = items.into_iter().next().unwrap() else {
-                unreachable!()
-            };
-            let out = m
-                .prepare_batch(pool, &files, &shared.files, &pub_, |_| Ok(()))
-                .and_then(|(mut st, mut ctx)| {
-                    let (ep, enc, body) = st.batch_parts();
-                    let frames = [body];
-                    let mut records = [BatchRecord {
-                        batch_index: 0,
-                        epoch: ep,
-                        encoded: enc,
-                        descriptor: &[],
-                        frames: &frames,
-                    }];
-                    pub_.commit_batch(&mut records, |_, p, record| {
-                        ctx.project(&shared.files, p, record)
-                    })
-                    .map(|_| ())
-                });
-            BatchOutcomes::single((rec, out))
-        })?
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap()
-        .1?;
-    drop((block_owner, files));
+    assert_eq!(rt.checkpoint(4)?, 4);
+    assert!(run_online_gc(rt.pool())?.ran);
+    drop((block, rt));
 
-    assert_eq!(bound.checkpoint(4)?.count(), 4);
-    assert!(run_online_gc(&bound.pool)?.ran);
-    drop(bound);
-
-    let bound = Pool::open_shared::<Command, 4>(&paths, limits)?;
-    let owner = crate::block::NativeBlockShard::new_for_test(bound.pool.raw_store(), access.shard);
+    let rt = Runtime::open(&paths, limits)?;
+    let owner = rt.block_owner(access.shard);
     let (mut sec, mut fdata, mut odata) = (
         [0; contracts::block::SECTOR_BYTES],
         [0; BLOCK_BYTES],
         Vec::new(),
     );
-    bound.shared.block.read(&owner, access, 0, &mut sec)?;
+    owner.read(access, 0, &mut sec)?;
     assert_eq!(sec, [7; contracts::block::SECTOR_BYTES]);
-    let files = bound.pool.filesystem(dataset, false)?;
     assert_eq!(
-        bound
-            .shared
-            .files
-            .read(&files, inode, 0, &mut fdata, |_| Ok(()))?,
+        rt.read_file(dataset, inode, 0, &mut fdata, |_| Ok(()))?,
         BLOCK_BYTES
     );
     assert_eq!(fdata, [3; BLOCK_BYTES]);
-    assert_eq!(
-        bound
-            .shared
-            .objects
-            .copy(&bound.pool, bucket, "replace", &mut odata)?,
-        current
-    );
+    assert_eq!(rt.copy_object(bucket, "replace", &mut odata)?, current);
     assert_eq!(odata, b"new");
     Ok(())
 }

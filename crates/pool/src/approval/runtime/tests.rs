@@ -182,8 +182,7 @@ fn group_commit_batches_mixed_block_files_and_s3_with_single_proof_barrier() -> 
     let before_d = rt.barrier_counts();
     let mut discards = Vec::new();
     for s in 1u64..=3 {
-        let req = block_approval::Request::new(access, s * SECTOR_BYTES as u64, SECTOR_BYTES)?;
-        discards.push(owner.submit(rt.admit(req.footprint(), None, 0)?, req, None)?);
+        discards.push(owner.submit_range(access, s * SECTOR_BYTES as u64, SECTOR_BYTES, None)?);
     }
     assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 3);
     let after_d = rt.barrier_counts();

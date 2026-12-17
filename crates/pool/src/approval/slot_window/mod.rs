@@ -3,9 +3,7 @@
 
 mod window;
 
-pub(crate) use window::{
-    LANES, SlotEntry, SlotWindow, WINDOW, lane_of, record_lane_reader, resolve_lane_cuts,
-};
+pub(crate) use window::{LANES, SlotEntry, SlotWindow, WINDOW, lane_of};
 
 #[cfg(test)]
 mod tests;

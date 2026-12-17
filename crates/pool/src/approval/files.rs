@@ -71,20 +71,24 @@ impl FilesApproval for RuntimeFilesApproval {
     ) -> FsResult<ApprovedWriteOutcome> {
         let runtime = self.upgrade()?;
         runtime.require_healthy()?;
-        let request = files_approval::Request::new(self.dataset, inode, offset, body.len())?;
-        let pending = runtime.admit(request.footprint(), None, body.len())?;
+        files_approval::validate_write(self.dataset, inode, offset, body.len())?;
+        let footprint = files_approval::write_footprint(self.dataset, inode, offset, body.len());
+        let pending = runtime.admit(footprint, None, body.len())?;
         let files = runtime.bound.pool.filesystem(self.dataset, false)?;
-        let mutation = request.prepare(Bytes::copy_from_slice(body))?;
-        let completion =
-            pending.submit(Action::Files(files, Box::new(mutation), check, true), 0)?;
+        let staged = files_approval::stage_write(
+            self.dataset,
+            inode,
+            offset,
+            body.len(),
+            Bytes::copy_from_slice(body),
+        )?;
+        let completion = pending.submit(Action::Files(files, Box::new(staged), check, true), 0)?;
         match completion.blocking_wait_raw() {
             Ok(Outcome::Complete) => Ok(ApprovedWriteOutcome::Written(body.len())),
+            Ok(Outcome::FallbackCow) => Ok(ApprovedWriteOutcome::FallbackCow),
             Ok(Outcome::Object(_)) => Err(filesystem::model::Error::Storage(Error::Corruption(
                 "unexpected S3 response for Files write".into(),
             ))),
-            Err(Error::Backend(inner)) if inner.is::<files_approval::ApprovedWriteFallback>() => {
-                Ok(ApprovedWriteOutcome::FallbackCow)
-            }
             Err(error) => Err(error.into()),
         }
     }

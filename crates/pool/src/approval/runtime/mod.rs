@@ -8,24 +8,37 @@ mod quorum;
 mod quota;
 #[cfg(test)]
 mod tests;
-mod types;
 
 pub use block::{Block, BlockWrite};
+pub(crate) use dispatch::{EncodedDecision, PreparedPayload, PreparedWrite};
 pub use handles::{Completion, FileWrite, Put};
-pub use types::{DrainedShared, Outcome};
 
 use super::Footprint;
-use crate::{Files, Pool, SharedPool, block as pool_block};
+use crate::{
+    Files, Pool, SharedPool, block as pool_block, files_approval as files, object_approval as s3,
+};
 use checkpoint::CheckpointSync;
 #[cfg(test)]
 use contracts::block::BlockAdmin;
-use contracts::routing::ShardId;
+use contracts::{
+    admission::Credit,
+    block::{Access, Attachment, VolumeId},
+    files::FileAttributes,
+    routing::{OwnerEpoch, ShardId},
+};
 #[cfg(test)]
 use model::ObjectCondition;
-use model::{DatasetId, Error, OrderedMutex, OrderedRwLock, Result};
+use model::{
+    DatasetId, Error, OrderedMutex, OrderedRwLock, PutOutcome, Result,
+    io::{
+        Class,
+        trace::{Span, Trace},
+    },
+};
 #[allow(clippy::disallowed_types)]
 // Paired with std::sync::Condvar + fail-closed checkpoint poison fence.
 use std::{
+    ops::Deref,
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
@@ -33,16 +46,115 @@ use std::{
     },
     time::Duration,
 };
-pub(super) use types::Action;
-pub(crate) use types::Job;
-use types::{Control, QuorumMode, Reply, SLOTS};
+use tokio::sync::oneshot;
 use volume::{
     Limits,
+    budget::MemoryLease,
     journal::approval::{
         ApprovalJournal, BarrierGuard, LogRead, LogReadCursor, LogReadLimit, PendingStatus,
         ProjectionOrigin, ReplicatedRecord,
     },
 };
+
+const SLOTS: usize = 64;
+type FileCheck = Box<dyn Fn(&FileAttributes) -> filesystem::model::Result<()> + Send>;
+type EpochCheck = Box<dyn FnOnce() -> Result<u64> + Send>;
+
+pub enum Outcome {
+    Complete,
+    Object(Box<PutOutcome>),
+    FallbackCow,
+}
+
+pub(in crate::approval) enum Action {
+    Block(pool_block::approval::StagedWrite),
+    Flush(Arc<pool_block::NativeBlockShard>, Access),
+    Control(
+        Arc<pool_block::NativeBlockShard>,
+        VolumeId,
+        OwnerEpoch,
+        Control,
+    ),
+    Files(Arc<Files>, Box<files::StagedFileWrite>, FileCheck, bool),
+    FileCommit(Arc<Files>, u64, u64, u32),
+    Put(Box<s3::StagedPut>, EpochCheck),
+    Merge(Box<crate::approval::object_merge::Stage>),
+    TableKvBatch(
+        u64,
+        crate::approval::table_kv::ValidatedTableKvBatch,
+        Arc<std::sync::OnceLock<Option<u64>>>,
+    ),
+}
+
+pub(in crate::approval) enum Control {
+    Create(u64),
+    Grant(Attachment),
+    Revoke(Attachment),
+    Delete,
+}
+
+impl Action {
+    fn class(&self) -> Class {
+        match self {
+            Self::Block(..) | Self::Flush(..) => Class::Block,
+            Self::Control(..) => Class::Control,
+            Self::Files(..) | Self::FileCommit(..) => Class::Nfs,
+            Self::Merge(..) | Self::Put(..) | Self::TableKvBatch(..) => Class::S3,
+        }
+    }
+}
+
+struct Reply {
+    sender: oneshot::Sender<Result<Outcome>>,
+    _credit: Option<Credit>,
+    _memory: MemoryLease,
+}
+
+pub(crate) struct Job {
+    action: Action,
+    trace: Option<Arc<Trace>>,
+    queued: Option<Span>,
+    reply: Reply,
+}
+
+/// Guard keeping a drained bound Pool and its journal segment readers alive
+/// until offline maintenance (`replace_device` / `evacuation::remove`) finishes.
+pub struct DrainedShared {
+    bound: SharedPool<Job, SLOTS>,
+    generation: u64,
+}
+
+impl DrainedShared {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn pool(&self) -> &Pool {
+        &self.bound.pool
+    }
+}
+
+impl Deref for DrainedShared {
+    type Target = Pool;
+
+    fn deref(&self) -> &Pool {
+        &self.bound.pool
+    }
+}
+
+/// Active Tier 1 replication mode attached to a [`Runtime`].
+#[derive(Clone, Default)]
+enum QuorumMode {
+    /// Standalone single-node mode (zero replication overhead).
+    #[default]
+    Standalone,
+    /// Replicated Tier 1 Follower: rejects local client writes fail-closed (`Conflict`)
+    /// while permitting [`Runtime::append_replicated_batch`] and
+    /// [`Runtime::project_through`] driven by the Primary.
+    Follower,
+    /// Active Tier 1 Primary routing write batches through the attached [`replication::QuorumCoordinator`].
+    Primary(Arc<replication::QuorumCoordinator>),
+}
 
 /// Decoded payload and identity of a committed `GJS1` secondary-shard decision forwarded from Shard 0.
 pub struct RoutedShardEntry<'a> {
