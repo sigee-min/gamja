@@ -8,63 +8,6 @@
 use super::ActionTier;
 use serde_json::json;
 
-/// Exhaustive identifier for every Autopilot Tier-0, Tier-1, and Tier-2 action.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ActionId {
-    // Tier-0 read-only metadata tools
-    GetClusterHealth,
-    GetNodeMetrics,
-    GetScrubStatus,
-    ExplainPlacement,
-    ListLogMetadata,
-    // Tier-1 bounded autonomous operational actions
-    AdjustScrubIops,
-    SetRebalanceThrottle,
-    PromoteHealthyStandby,
-    AcknowledgeResolvedAlert,
-    SealWormSnapshot,
-    QuarantinePrincipal,
-    // Tier-2 human-approval-required high-impact actions
-    DecommissionNode,
-    ForceFailover,
-    DeleteBucketOrVolume,
-    ChangeErasurePolicy,
-    DrainRack,
-    UpgradeCommit,
-    RestoreWormSnapshot,
-    UnrecognizedAction,
-}
-
-impl ActionId {
-    /// Complete ordered list of every [`ActionId`] variant.
-    pub const ALL: &'static [Self] = &[
-        Self::GetClusterHealth,
-        Self::GetNodeMetrics,
-        Self::GetScrubStatus,
-        Self::ExplainPlacement,
-        Self::ListLogMetadata,
-        Self::AdjustScrubIops,
-        Self::SetRebalanceThrottle,
-        Self::PromoteHealthyStandby,
-        Self::AcknowledgeResolvedAlert,
-        Self::SealWormSnapshot,
-        Self::QuarantinePrincipal,
-        Self::DecommissionNode,
-        Self::ForceFailover,
-        Self::DeleteBucketOrVolume,
-        Self::ChangeErasurePolicy,
-        Self::DrainRack,
-        Self::UpgradeCommit,
-        Self::RestoreWormSnapshot,
-        Self::UnrecognizedAction,
-    ];
-
-    /// Return the canonical [`ActionDescriptor`] for this action.
-    pub const fn descriptor(self) -> &'static ActionDescriptor {
-        descriptor(self)
-    }
-}
-
 /// Scope of `in_flight_maintenance` conflict checks required before execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaintenanceScopeKind {
@@ -106,13 +49,18 @@ pub struct ActionDescriptor {
     pub description: &'static str,
 }
 
-const fn build_descriptor(id: ActionId) -> ActionDescriptor {
-    match id {
-        ActionId::GetClusterHealth => ActionDescriptor {
+impl ActionDescriptor {
+    const fn tier0(
+        id: ActionId,
+        name: &'static str,
+        iam_action: &'static str,
+        description: &'static str,
+    ) -> Self {
+        Self {
             id,
-            wire_name: "get_cluster_health",
-            normalized_name: "get_cluster_health",
-            iam_action: "system:Health",
+            wire_name: name,
+            normalized_name: name,
+            iam_action,
             tier: ActionTier::Tier0ReadOnly,
             is_mutating_cluster_op: false,
             is_security_containment: false,
@@ -121,178 +69,46 @@ const fn build_descriptor(id: ActionId) -> ActionDescriptor {
             supports_post_verification: false,
             automated_execution_supported: true,
             backend_dispatch: BackendDispatchKind::Tier0,
-            description: "Read cluster health summary and quorum status (metadata only).",
-        },
-        ActionId::GetNodeMetrics => ActionDescriptor {
+            description,
+        }
+    }
+
+    const fn tier1(
+        id: ActionId,
+        wire_name: &'static str,
+        normalized_name: &'static str,
+        iam_action: &'static str,
+        description: &'static str,
+    ) -> Self {
+        Self {
             id,
-            wire_name: "get_node_metrics",
-            normalized_name: "get_node_metrics",
-            iam_action: "system:Metrics",
-            tier: ActionTier::Tier0ReadOnly,
-            is_mutating_cluster_op: false,
-            is_security_containment: false,
-            requires_maintenance_guard: false,
-            maintenance_scope: MaintenanceScopeKind::None,
-            supports_post_verification: false,
-            automated_execution_supported: true,
-            backend_dispatch: BackendDispatchKind::Tier0,
-            description: "Read node CPU/RAM/NVMe latency/IOPS metrics (metadata only).",
-        },
-        ActionId::GetScrubStatus => ActionDescriptor {
-            id,
-            wire_name: "get_scrub_status",
-            normalized_name: "get_scrub_status",
-            iam_action: "replication:Status",
-            tier: ActionTier::Tier0ReadOnly,
-            is_mutating_cluster_op: false,
-            is_security_containment: false,
-            requires_maintenance_guard: false,
-            maintenance_scope: MaintenanceScopeKind::None,
-            supports_post_verification: false,
-            automated_execution_supported: true,
-            backend_dispatch: BackendDispatchKind::Tier0,
-            description: "Read background bit-rot scrub status and mismatch counts (metadata only).",
-        },
-        ActionId::ExplainPlacement => ActionDescriptor {
-            id,
-            wire_name: "explain_placement",
-            normalized_name: "explain_placement",
-            iam_action: "cluster:Topology",
-            tier: ActionTier::Tier0ReadOnly,
-            is_mutating_cluster_op: false,
-            is_security_containment: false,
-            requires_maintenance_guard: false,
-            maintenance_scope: MaintenanceScopeKind::None,
-            supports_post_verification: false,
-            automated_execution_supported: true,
-            backend_dispatch: BackendDispatchKind::Tier0,
-            description: "Explain shard/replica placement for a key or replica group (metadata only).",
-        },
-        ActionId::ListLogMetadata => ActionDescriptor {
-            id,
-            wire_name: "list_log_metadata",
-            normalized_name: "list_log_metadata",
-            iam_action: "cluster:EventsRead",
-            tier: ActionTier::Tier0ReadOnly,
-            is_mutating_cluster_op: false,
-            is_security_containment: false,
-            requires_maintenance_guard: false,
-            maintenance_scope: MaintenanceScopeKind::None,
-            supports_post_verification: false,
-            automated_execution_supported: true,
-            backend_dispatch: BackendDispatchKind::Tier0,
-            description: "List scrubbed event/log metadata summaries (no object/table payloads).",
-        },
-        ActionId::AdjustScrubIops => ActionDescriptor {
-            id,
-            wire_name: "AdjustScrubIops",
-            normalized_name: "adjust_scrub_iops",
-            iam_action: "replication:ScrubIops",
+            wire_name,
+            normalized_name,
+            iam_action,
             tier: ActionTier::Tier1SafeAutonomous,
             is_mutating_cluster_op: true,
-            is_security_containment: false,
-            requires_maintenance_guard: true,
-            maintenance_scope: MaintenanceScopeKind::TargetNode,
-            supports_post_verification: true,
-            automated_execution_supported: true,
-            backend_dispatch: BackendDispatchKind::Tier1Generic,
-            description: "Safely adjust background scrub IOPS within bounds (100..=50000).",
-        },
-        ActionId::SetRebalanceThrottle => ActionDescriptor {
-            id,
-            wire_name: "SetRebalanceThrottle",
-            normalized_name: "set_rebalance_throttle",
-            iam_action: "replication:RebalanceThrottle",
-            tier: ActionTier::Tier1SafeAutonomous,
-            is_mutating_cluster_op: true,
-            is_security_containment: false,
-            requires_maintenance_guard: true,
-            maintenance_scope: MaintenanceScopeKind::TargetNode,
-            supports_post_verification: true,
-            automated_execution_supported: true,
-            backend_dispatch: BackendDispatchKind::Tier1Generic,
-            description: "Safely adjust cluster/zone rebalance bandwidth limit in MB/s (10..=1000).",
-        },
-        ActionId::PromoteHealthyStandby => ActionDescriptor {
-            id,
-            wire_name: "PromoteHealthyStandby",
-            normalized_name: "promote_healthy_standby",
-            iam_action: "replication:Promote",
-            tier: ActionTier::Tier1SafeAutonomous,
-            is_mutating_cluster_op: true,
-            is_security_containment: false,
-            requires_maintenance_guard: true,
-            maintenance_scope: MaintenanceScopeKind::ClusterWide,
-            supports_post_verification: true,
-            automated_execution_supported: true,
-            backend_dispatch: BackendDispatchKind::Tier1Generic,
-            description: "Promote a verified healthy standby replica in a group when no maintenance is active.",
-        },
-        ActionId::AcknowledgeResolvedAlert => ActionDescriptor {
-            id,
-            wire_name: "AcknowledgeResolvedAlert",
-            normalized_name: "acknowledge_resolved_alert",
-            iam_action: "autopilot:Ingest",
-            tier: ActionTier::Tier1SafeAutonomous,
-            is_mutating_cluster_op: false,
             is_security_containment: false,
             requires_maintenance_guard: false,
             maintenance_scope: MaintenanceScopeKind::None,
             supports_post_verification: false,
             automated_execution_supported: true,
             backend_dispatch: BackendDispatchKind::Tier1Generic,
-            description: "Acknowledge an already-resolved alert with an operational note.",
-        },
-        ActionId::SealWormSnapshot => ActionDescriptor {
+            description,
+        }
+    }
+
+    const fn tier2(
+        id: ActionId,
+        wire_name: &'static str,
+        normalized_name: &'static str,
+        iam_action: &'static str,
+        description: &'static str,
+    ) -> Self {
+        Self {
             id,
-            wire_name: "SealWormSnapshot",
-            normalized_name: "seal_worm_snapshot",
-            iam_action: "shield:WormSeal",
-            tier: ActionTier::Tier1SafeAutonomous,
-            is_mutating_cluster_op: true,
-            is_security_containment: true,
-            requires_maintenance_guard: false,
-            maintenance_scope: MaintenanceScopeKind::None,
-            supports_post_verification: false,
-            automated_execution_supported: true,
-            backend_dispatch: BackendDispatchKind::Tier1SealWorm,
-            description: "Seal a fail-closed immutable WORM retention lock over a pre-infection snapshot.",
-        },
-        ActionId::QuarantinePrincipal => ActionDescriptor {
-            id,
-            wire_name: "QuarantinePrincipal",
-            normalized_name: "quarantine_principal",
-            iam_action: "shield:Quarantine",
-            tier: ActionTier::Tier1SafeAutonomous,
-            is_mutating_cluster_op: true,
-            is_security_containment: true,
-            requires_maintenance_guard: false,
-            maintenance_scope: MaintenanceScopeKind::None,
-            supports_post_verification: false,
-            automated_execution_supported: true,
-            backend_dispatch: BackendDispatchKind::Tier1QuarantinePrincipal,
-            description: "Quarantine a principal in the wait-free auth quarantine set.",
-        },
-        ActionId::DecommissionNode => ActionDescriptor {
-            id,
-            wire_name: "DecommissionNode",
-            normalized_name: "decommission_node",
-            iam_action: "nodes:Decommission",
-            tier: ActionTier::Tier2HumanApprovalRequired,
-            is_mutating_cluster_op: true,
-            is_security_containment: false,
-            requires_maintenance_guard: true,
-            maintenance_scope: MaintenanceScopeKind::TargetNode,
-            supports_post_verification: false,
-            automated_execution_supported: true,
-            backend_dispatch: BackendDispatchKind::Tier2Generic,
-            description: "Decommission and evacuate a node after human operator approval.",
-        },
-        ActionId::ForceFailover => ActionDescriptor {
-            id,
-            wire_name: "ForceFailover",
-            normalized_name: "force_failover",
-            iam_action: "replication:ForceRecover",
+            wire_name,
+            normalized_name,
+            iam_action,
             tier: ActionTier::Tier2HumanApprovalRequired,
             is_mutating_cluster_op: true,
             is_security_containment: false,
@@ -301,123 +117,191 @@ const fn build_descriptor(id: ActionId) -> ActionDescriptor {
             supports_post_verification: false,
             automated_execution_supported: true,
             backend_dispatch: BackendDispatchKind::Tier2Generic,
-            description: "Force Raft leadership failover on a degraded group after human approval.",
-        },
-        ActionId::DeleteBucketOrVolume => ActionDescriptor {
-            id,
-            wire_name: "DeleteBucketOrVolume",
-            normalized_name: "delete_bucket_or_volume",
-            iam_action: "storage:DeleteShare",
-            tier: ActionTier::Tier2HumanApprovalRequired,
-            is_mutating_cluster_op: true,
-            is_security_containment: false,
-            requires_maintenance_guard: true,
-            maintenance_scope: MaintenanceScopeKind::ClusterWide,
-            supports_post_verification: false,
-            automated_execution_supported: false,
-            backend_dispatch: BackendDispatchKind::Tier2Unsupported,
-            description: "Irreversible namespace/volume deletion (manual execution only).",
-        },
-        ActionId::ChangeErasurePolicy => ActionDescriptor {
-            id,
-            wire_name: "ChangeErasurePolicy",
-            normalized_name: "change_erasure_policy",
-            iam_action: "replication:ChangeErasurePolicy",
-            tier: ActionTier::Tier2HumanApprovalRequired,
-            is_mutating_cluster_op: true,
-            is_security_containment: false,
-            requires_maintenance_guard: true,
-            maintenance_scope: MaintenanceScopeKind::ClusterWide,
-            supports_post_verification: false,
-            automated_execution_supported: true,
-            backend_dispatch: BackendDispatchKind::Tier2Generic,
-            description: "Change cluster erasure coding policy after human approval.",
-        },
-        ActionId::DrainRack => ActionDescriptor {
-            id,
-            wire_name: "DrainRack",
-            normalized_name: "drain_rack",
-            iam_action: "cluster:RackDrain",
-            tier: ActionTier::Tier2HumanApprovalRequired,
-            is_mutating_cluster_op: true,
-            is_security_containment: false,
-            requires_maintenance_guard: true,
-            maintenance_scope: MaintenanceScopeKind::ClusterWide,
-            supports_post_verification: false,
-            automated_execution_supported: true,
-            backend_dispatch: BackendDispatchKind::Tier2Generic,
-            description: "Drain all nodes in a rack after human approval.",
-        },
-        ActionId::UpgradeCommit => ActionDescriptor {
-            id,
-            wire_name: "UpgradeCommit",
-            normalized_name: "upgrade_commit",
-            iam_action: "system:Upgrade",
-            tier: ActionTier::Tier2HumanApprovalRequired,
-            is_mutating_cluster_op: true,
-            is_security_containment: false,
-            requires_maintenance_guard: true,
-            maintenance_scope: MaintenanceScopeKind::ClusterWide,
-            supports_post_verification: false,
-            automated_execution_supported: false,
-            backend_dispatch: BackendDispatchKind::Tier2Unsupported,
-            description: "Commit cluster upgrade feature gate (manual execution only).",
-        },
-        ActionId::RestoreWormSnapshot => ActionDescriptor {
-            id,
-            wire_name: "RestoreWormSnapshot",
-            normalized_name: "restore_worm_snapshot",
-            iam_action: "shield:WormRestore",
-            tier: ActionTier::Tier2HumanApprovalRequired,
-            is_mutating_cluster_op: true,
-            is_security_containment: true,
-            requires_maintenance_guard: false,
-            maintenance_scope: MaintenanceScopeKind::None,
-            supports_post_verification: false,
-            automated_execution_supported: true,
-            backend_dispatch: BackendDispatchKind::Tier2RestoreWorm,
-            description: "Restore cluster/bucket state from a sealed WORM snapshot lock.",
-        },
-        ActionId::UnrecognizedAction => ActionDescriptor {
-            id,
-            wire_name: "UnrecognizedAction",
-            normalized_name: "unrecognized_action",
-            iam_action: "autopilot:Approve",
-            tier: ActionTier::Tier2HumanApprovalRequired,
-            is_mutating_cluster_op: true,
-            is_security_containment: false,
-            requires_maintenance_guard: true,
-            maintenance_scope: MaintenanceScopeKind::ClusterWide,
-            supports_post_verification: false,
-            automated_execution_supported: false,
-            backend_dispatch: BackendDispatchKind::Tier2Unsupported,
-            description: "Unrecognized or malformed action escalated fail-closed for human review.",
-        },
+            description,
+        }
+    }
+
+    const fn maintenance(mut self, scope: MaintenanceScopeKind) -> Self {
+        self.maintenance_scope = scope;
+        self.requires_maintenance_guard = !matches!(scope, MaintenanceScopeKind::None);
+        self
+    }
+
+    const fn post_verifiable(mut self) -> Self {
+        self.supports_post_verification = true;
+        self
+    }
+
+    const fn non_mutating(mut self) -> Self {
+        self.is_mutating_cluster_op = false;
+        self
+    }
+
+    const fn security_containment(mut self, dispatch: BackendDispatchKind) -> Self {
+        self.is_security_containment = true;
+        self.requires_maintenance_guard = false;
+        self.maintenance_scope = MaintenanceScopeKind::None;
+        self.backend_dispatch = dispatch;
+        self
+    }
+
+    const fn manual_only(mut self) -> Self {
+        self.automated_execution_supported = false;
+        self.backend_dispatch = BackendDispatchKind::Tier2Unsupported;
+        self
     }
 }
 
-/// Canonical table of every Autopilot action descriptor, indexed in [`ActionId::ALL`] order.
-pub const ACTION_DESCRIPTORS: [ActionDescriptor; 19] = [
-    build_descriptor(ActionId::GetClusterHealth),
-    build_descriptor(ActionId::GetNodeMetrics),
-    build_descriptor(ActionId::GetScrubStatus),
-    build_descriptor(ActionId::ExplainPlacement),
-    build_descriptor(ActionId::ListLogMetadata),
-    build_descriptor(ActionId::AdjustScrubIops),
-    build_descriptor(ActionId::SetRebalanceThrottle),
-    build_descriptor(ActionId::PromoteHealthyStandby),
-    build_descriptor(ActionId::AcknowledgeResolvedAlert),
-    build_descriptor(ActionId::SealWormSnapshot),
-    build_descriptor(ActionId::QuarantinePrincipal),
-    build_descriptor(ActionId::DecommissionNode),
-    build_descriptor(ActionId::ForceFailover),
-    build_descriptor(ActionId::DeleteBucketOrVolume),
-    build_descriptor(ActionId::ChangeErasurePolicy),
-    build_descriptor(ActionId::DrainRack),
-    build_descriptor(ActionId::UpgradeCommit),
-    build_descriptor(ActionId::RestoreWormSnapshot),
-    build_descriptor(ActionId::UnrecognizedAction),
-];
+macro_rules! define_actions {
+    (@build $variant:ident, tier0($name:expr, $iam:expr, $desc:expr $(,)?)) => {
+        ActionDescriptor::tier0(ActionId::$variant, $name, $iam, $desc)
+    };
+    (@build $variant:ident, $tier:ident($norm:expr, $iam:expr, $desc:expr $(,)?)) => {
+        ActionDescriptor::$tier(ActionId::$variant, stringify!($variant), $norm, $iam, $desc)
+    };
+    ($(
+        $variant:ident => $ctor:ident($($arg:tt)*) $(.$mod_fn:ident($($mod_arg:expr),*))*
+    ),+ $(,)?) => {
+        /// Exhaustive identifier for every Autopilot Tier-0, Tier-1, and Tier-2 action.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum ActionId {
+            $($variant,)+
+        }
+
+        impl ActionId {
+            /// Complete ordered list of every [`ActionId`] variant.
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
+
+            /// Return the canonical [`ActionDescriptor`] for this action.
+            pub const fn descriptor(self) -> &'static ActionDescriptor {
+                descriptor(self)
+            }
+        }
+
+        /// Canonical table of every Autopilot action descriptor, indexed in [`ActionId::ALL`] order.
+        pub const ACTION_DESCRIPTORS: [ActionDescriptor; ActionId::ALL.len()] = [
+            $(
+                define_actions!(@build $variant, $ctor($($arg)*))
+                    $(.$mod_fn($($mod_arg),*))*
+            ),+
+        ];
+    };
+}
+
+define_actions! {
+    // Tier-0 read-only metadata tools
+    GetClusterHealth => tier0(
+        "get_cluster_health",
+        "system:Health",
+        "Read cluster health summary and quorum status (metadata only).",
+    ),
+    GetNodeMetrics => tier0(
+        "get_node_metrics",
+        "system:Metrics",
+        "Read node CPU/RAM/NVMe latency/IOPS metrics (metadata only).",
+    ),
+    GetScrubStatus => tier0(
+        "get_scrub_status",
+        "replication:Status",
+        "Read background bit-rot scrub status and mismatch counts (metadata only).",
+    ),
+    ExplainPlacement => tier0(
+        "explain_placement",
+        "cluster:Topology",
+        "Explain shard/replica placement for a key or replica group (metadata only).",
+    ),
+    ListLogMetadata => tier0(
+        "list_log_metadata",
+        "cluster:EventsRead",
+        "List scrubbed event/log metadata summaries (no object/table payloads).",
+    ),
+    // Tier-1 bounded autonomous operational actions
+    AdjustScrubIops => tier1(
+        "adjust_scrub_iops",
+        "replication:ScrubIops",
+        "Safely adjust background scrub IOPS within bounds (100..=50000).",
+    )
+    .maintenance(MaintenanceScopeKind::TargetNode)
+    .post_verifiable(),
+    SetRebalanceThrottle => tier1(
+        "set_rebalance_throttle",
+        "replication:RebalanceThrottle",
+        "Safely adjust cluster/zone rebalance bandwidth limit in MB/s (10..=1000).",
+    )
+    .maintenance(MaintenanceScopeKind::TargetNode)
+    .post_verifiable(),
+    PromoteHealthyStandby => tier1(
+        "promote_healthy_standby",
+        "replication:Promote",
+        "Promote a verified healthy standby replica in a group when no maintenance is active.",
+    )
+    .maintenance(MaintenanceScopeKind::ClusterWide)
+    .post_verifiable(),
+    AcknowledgeResolvedAlert => tier1(
+        "acknowledge_resolved_alert",
+        "autopilot:Ingest",
+        "Acknowledge an already-resolved alert with an operational note.",
+    )
+    .non_mutating(),
+    SealWormSnapshot => tier1(
+        "seal_worm_snapshot",
+        "shield:WormSeal",
+        "Seal a fail-closed immutable WORM retention lock over a pre-infection snapshot.",
+    )
+    .security_containment(BackendDispatchKind::Tier1SealWorm),
+    QuarantinePrincipal => tier1(
+        "quarantine_principal",
+        "shield:Quarantine",
+        "Quarantine a principal in the wait-free auth quarantine set.",
+    )
+    .security_containment(BackendDispatchKind::Tier1QuarantinePrincipal),
+    // Tier-2 human-approval-required high-impact actions
+    DecommissionNode => tier2(
+        "decommission_node",
+        "nodes:Decommission",
+        "Decommission and evacuate a node after human operator approval.",
+    )
+    .maintenance(MaintenanceScopeKind::TargetNode),
+    ForceFailover => tier2(
+        "force_failover",
+        "replication:ForceRecover",
+        "Force Raft leadership failover on a degraded group after human approval.",
+    ),
+    DeleteBucketOrVolume => tier2(
+        "delete_bucket_or_volume",
+        "storage:DeleteShare",
+        "Irreversible namespace/volume deletion (manual execution only).",
+    )
+    .manual_only(),
+    ChangeErasurePolicy => tier2(
+        "change_erasure_policy",
+        "replication:ChangeErasurePolicy",
+        "Change cluster erasure coding policy after human approval.",
+    ),
+    DrainRack => tier2(
+        "drain_rack",
+        "cluster:RackDrain",
+        "Drain all nodes in a rack after human approval.",
+    ),
+    UpgradeCommit => tier2(
+        "upgrade_commit",
+        "system:Upgrade",
+        "Commit cluster upgrade feature gate (manual execution only).",
+    )
+    .manual_only(),
+    RestoreWormSnapshot => tier2(
+        "restore_worm_snapshot",
+        "shield:WormRestore",
+        "Restore cluster/bucket state from a sealed WORM snapshot lock.",
+    )
+    .security_containment(BackendDispatchKind::Tier2RestoreWorm),
+    UnrecognizedAction => tier2(
+        "unrecognized_action",
+        "autopilot:Approve",
+        "Unrecognized or malformed action escalated fail-closed for human review.",
+    )
+    .manual_only(),
+}
 
 const fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -434,11 +318,10 @@ const fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 const _: () = {
-    assert!(ACTION_DESCRIPTORS.len() == ActionId::ALL.len());
     let mut i = 0;
     while i < ACTION_DESCRIPTORS.len() {
         let d = &ACTION_DESCRIPTORS[i];
-        assert!(d.id as usize == ActionId::ALL[i] as usize);
+        assert!(d.id as usize == i);
         assert!(!d.wire_name.is_empty());
         assert!(!d.normalized_name.is_empty());
         assert!(!d.iam_action.is_empty());

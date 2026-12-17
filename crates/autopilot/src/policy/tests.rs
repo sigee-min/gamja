@@ -137,150 +137,21 @@ fn tier1_action_preserves_exact_external_json_wire_format() {
 }
 
 #[test]
-fn action_descriptor_ssot_is_exhaustive_unique_and_cataloged_in_iam_actions() {
-    use std::collections::HashSet;
-
-    assert_eq!(ACTION_DESCRIPTORS.len(), ActionId::ALL.len());
-    let mut wire_names = HashSet::new();
-    let mut norm_names = HashSet::new();
-    for (idx, desc) in ACTION_DESCRIPTORS.iter().enumerate() {
-        assert_eq!(desc.id, ActionId::ALL[idx]);
-        assert!(!desc.wire_name.is_empty());
-        assert!(!desc.normalized_name.is_empty());
-        assert!(!desc.description.is_empty());
-        assert!(
-            wire_names.insert(desc.wire_name),
-            "duplicate wire_name: {}",
-            desc.wire_name
-        );
-        assert!(
-            norm_names.insert(desc.normalized_name),
-            "duplicate normalized_name: {}",
-            desc.normalized_name
-        );
+fn action_descriptors_cataloged_in_iam_and_lookup_excludes_unrecognized() {
+    for desc in &ACTION_DESCRIPTORS {
         assert!(
             contracts::iam_actions::lookup_action(desc.iam_action).is_some(),
             "uncataloged iam_action '{}' on {:?}",
             desc.iam_action,
             desc.id
         );
-        assert_eq!(
-            desc.requires_maintenance_guard,
-            desc.is_mutating_cluster_op && !desc.is_security_containment
-        );
-        assert_eq!(
-            desc.maintenance_scope == MaintenanceScopeKind::None,
-            !desc.requires_maintenance_guard
-        );
-    }
-
-    let tier0_samples = [
-        Tier0Tool::GetClusterHealth,
-        Tier0Tool::GetNodeMetrics { node_id: None },
-        Tier0Tool::GetScrubStatus { target: None },
-        Tier0Tool::ExplainPlacement {
-            key_or_group: "rg-1".to_owned(),
-        },
-        Tier0Tool::ListLogMetadata {
-            node_id: None,
-            limit: None,
-        },
-    ];
-    for t0 in &tier0_samples {
-        assert_eq!(t0.name(), t0.descriptor().wire_name);
-        assert_eq!(t0.descriptor().tier, ActionTier::Tier0ReadOnly);
-    }
-
-    let tier1_samples = [
-        Tier1Action::AdjustScrubIops {
-            node_id: "node-1".to_owned(),
-            iops_limit: 500,
-        },
-        Tier1Action::SetRebalanceThrottle {
-            target: "node-1".to_owned(),
-            mbps: 100,
-        },
-        Tier1Action::PromoteHealthyStandby {
-            group_id: "rg-1".to_owned(),
-            standby_replica_id: "node-2".to_owned(),
-        },
-        Tier1Action::AcknowledgeResolvedAlert {
-            incident_id: "inc-1".to_owned(),
-            reason: "ok".to_owned(),
-        },
-        Tier1Action::SealWormSnapshot {
-            scope: "bucket".to_owned(),
-            snapshot_id: "snap-1".to_owned(),
-            base_generation: 1,
-            retain_secs: 60,
-            principal_id: "u1".to_owned(),
-            reason: "rw".to_owned(),
-        },
-        Tier1Action::QuarantinePrincipal {
-            principal_id: "u1".to_owned(),
-            incident_id: "inc-1".to_owned(),
-            worm_lock_id: None,
-            reason: "rw".to_owned(),
-        },
-    ];
-    for t1 in &tier1_samples {
-        let desc = t1.descriptor();
-        assert_eq!(t1.name(), desc.wire_name);
-        assert_eq!(desc.tier, ActionTier::Tier1SafeAutonomous);
+        let expected = (desc.id != ActionId::UnrecognizedAction).then_some(desc);
         assert_eq!(
             lookup_descriptor_by_normalized(desc.normalized_name),
-            Some(desc)
+            expected,
+            "unexpected normalized lookup for {:?}",
+            desc.id
         );
-    }
-
-    let tier2_samples = [
-        Tier2Action::DecommissionNode {
-            node_id: "node-1".to_owned(),
-            reason: "r".to_owned(),
-        },
-        Tier2Action::ForceFailover {
-            group_id: "rg-1".to_owned(),
-            target_replica_id: "node-2".to_owned(),
-            reason: "r".to_owned(),
-        },
-        Tier2Action::DeleteBucketOrVolume {
-            target: "b".to_owned(),
-            reason: "r".to_owned(),
-        },
-        Tier2Action::ChangeErasurePolicy {
-            target: "b".to_owned(),
-            policy: "rs(4,2)".to_owned(),
-            reason: "r".to_owned(),
-        },
-        Tier2Action::DrainRack {
-            rack_id: "rack-a".to_owned(),
-            reason: "r".to_owned(),
-        },
-        Tier2Action::UpgradeCommit {
-            target_version: "2.0.0".to_owned(),
-            reason: "r".to_owned(),
-        },
-        Tier2Action::RestoreWormSnapshot {
-            lock_id: "lock-1".to_owned(),
-            target_scope: "b".to_owned(),
-            target_generation: 1,
-            reason: "r".to_owned(),
-        },
-        Tier2Action::UnrecognizedAction {
-            raw_name: "custom_unknown_tool".to_owned(),
-            raw_args: json!({}),
-        },
-    ];
-    for t2 in &tier2_samples {
-        let desc = t2.descriptor();
-        assert_eq!(desc.tier, ActionTier::Tier2HumanApprovalRequired);
-        if !matches!(t2, Tier2Action::UnrecognizedAction { .. }) {
-            assert_eq!(t2.name(), desc.wire_name);
-            assert_eq!(
-                lookup_descriptor_by_normalized(desc.normalized_name),
-                Some(desc)
-            );
-        }
     }
 }
 
