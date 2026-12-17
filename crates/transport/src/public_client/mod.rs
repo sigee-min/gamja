@@ -9,7 +9,8 @@ pub use contracts::public_api::ServiceId;
 pub use errors::{AwsErrorCode, PublicApiError, TransportFailure};
 
 use crate::http_client::{
-    HttpClient, HttpRequest, HttpResponse, method_is_idempotent, parse_http_url,
+    HttpClient, HttpClientConfig, HttpRequest, HttpResponse, TlsMode, method_is_idempotent,
+    parse_http_url,
 };
 use bytes::Bytes;
 use contracts::{headers::amz, public_api::STS_PATH};
@@ -60,6 +61,45 @@ pub fn endpoint_origin(endpoint: &str) -> Result<String, PublicApiError> {
         ));
     }
     Ok(parsed.origin)
+}
+
+/// Build the canonical [`HttpClient`] for a public Gamja origin.
+///
+/// Uses Mozilla WebPKI roots by default. When `ca_file` is provided, reads and
+/// validates the PEM CA bundle up front and adds it on top of WebPKI roots
+/// strictly for `endpoint`'s HTTPS origin (host and port). Unreadable, empty, or
+/// invalid CA files fail immediately before any request is attempted.
+pub fn public_http_client(
+    endpoint: &str,
+    ca_file: Option<&std::path::Path>,
+) -> model::Result<HttpClient> {
+    let origin = endpoint_origin(endpoint)
+        .map_err(|err| model::Error::InvalidArgument(err.to_string().into()))?;
+    let tls = match ca_file {
+        Some(path) => {
+            if path.as_os_str().is_empty() {
+                return Err(model::Error::InvalidArgument(
+                    "CA file path must not be empty".into(),
+                ));
+            }
+            let pem = model::fs::read_bounded(path, contracts::validation::MAX_PEM_BYTES)?;
+            let config = pki::client_tls_webpki_with_extra_ca(&pem)?;
+            let parsed = parse_http_url(&origin)?;
+            if parsed.is_https {
+                TlsMode::WebPkiWithOriginCa {
+                    origin,
+                    tls: config,
+                }
+            } else {
+                TlsMode::WebPki
+            }
+        }
+        None => TlsMode::WebPki,
+    };
+    HttpClient::new(HttpClientConfig {
+        tls,
+        ..HttpClientConfig::default()
+    })
 }
 
 impl PublicClient {

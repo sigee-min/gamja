@@ -145,30 +145,29 @@ pub(crate) use model::hex::{decode_array as decode_hex, encode as encode_hex};
 
 pub(crate) use model::text::split_csv;
 
-fn edge_client(endpoint: &str) -> Result<transport::public_client::PublicClient> {
-    edge_client_for(endpoint, None)
+fn edge_client(
+    endpoint: &str,
+    ca_file: Option<&Path>,
+) -> Result<transport::public_client::PublicClient> {
+    edge_client_for(endpoint, None, ca_file)
 }
 
 fn edge_client_for(
     endpoint: &str,
     context: Option<&str>,
+    ca_file: Option<&Path>,
 ) -> Result<transport::public_client::PublicClient> {
     use auth::sigv4::SigV4Signer;
     use std::{env, sync::Arc};
-    use transport::{
-        http_client::{HttpClient, HttpClientConfig, TlsMode},
-        public_client::{
-            PublicClient,
-            credentials::{ProfileProvider, default_provider},
-        },
+    use transport::public_client::{
+        PublicClient,
+        credentials::{ProfileProvider, default_provider},
+        public_http_client,
     };
     let region = env::var("AWS_REGION")
         .or_else(|_| env::var("AWS_DEFAULT_REGION"))
         .unwrap_or_else(|_| "us-east-1".into());
-    let client = HttpClient::new(HttpClientConfig {
-        tls: TlsMode::WebPki,
-        ..HttpClientConfig::default()
-    })?;
+    let client = public_http_client(endpoint, ca_file)?;
     let credentials = default_provider(
         client.clone(),
         endpoint,
@@ -206,10 +205,20 @@ pub fn run_args(args: &[OsString]) -> Result<ExitCode> {
 
     match spec.dispatch {
         CommandDispatch::Local(local @ (LocalCommand::Stack | LocalCommand::Deploy)) => {
-            return stack_cmd::run(local, rest, global.context.as_deref(), format);
+            return stack_cmd::run(
+                local,
+                rest,
+                global.context.as_deref(),
+                global.ca_file.as_deref(),
+                format,
+            );
         }
-        CommandDispatch::Local(LocalCommand::Branch) => branch::run(rest, format),
-        CommandDispatch::Local(LocalCommand::Function) => function_schedule::run(rest, format),
+        CommandDispatch::Local(LocalCommand::Branch) => {
+            branch::run(rest, global.ca_file.as_deref(), format)
+        }
+        CommandDispatch::Local(LocalCommand::Function) => {
+            function_schedule::run(rest, global.ca_file.as_deref(), format)
+        }
         CommandDispatch::Local(LocalCommand::Completions) => match rest {
             [shell] => completions::run(text(shell)?),
             _ => Err(Error::InvalidArgument(command_spec::usage_text().into())),

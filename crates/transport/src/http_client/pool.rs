@@ -41,8 +41,16 @@ fn origin_shard(origin: &str) -> usize {
 }
 
 #[derive(Clone)]
+struct ScopedTls {
+    host: String,
+    port: u16,
+    connector: TlsConnector,
+}
+
+#[derive(Clone)]
 pub(super) struct ConnectionPool {
     tls: Option<TlsConnector>,
+    scoped_tls: Option<ScopedTls>,
     resolver: Option<Arc<dyn HostResolver>>,
     idle_timeout: Duration,
     max_idle_per_host: usize,
@@ -53,13 +61,30 @@ pub(super) struct ConnectionPool {
 
 impl ConnectionPool {
     pub(super) fn new(cfg: &HttpClientConfig) -> model::Result<Self> {
-        let tls = match &cfg.tls {
-            TlsMode::WebPki => Some(TlsConnector::from(pki::client_tls_webpki()?)),
-            TlsMode::Custom(client_cfg) => Some(TlsConnector::from(Arc::clone(client_cfg))),
-            TlsMode::PlaintextOnly => None,
+        let (tls, scoped_tls) = match &cfg.tls {
+            TlsMode::WebPki => (Some(TlsConnector::from(pki::client_tls_webpki()?)), None),
+            TlsMode::WebPkiWithOriginCa { origin, tls } => {
+                let parsed = super::parse_http_url(origin)?;
+                if !parsed.is_https || parsed.path_and_query != "/" {
+                    return Err(model::Error::InvalidArgument(
+                        "origin-scoped CA requires an https:// origin".into(),
+                    ));
+                }
+                (
+                    Some(TlsConnector::from(pki::client_tls_webpki()?)),
+                    Some(ScopedTls {
+                        host: parsed.host,
+                        port: parsed.port,
+                        connector: TlsConnector::from(Arc::clone(tls)),
+                    }),
+                )
+            }
+            TlsMode::Custom(client_cfg) => (Some(TlsConnector::from(Arc::clone(client_cfg))), None),
+            TlsMode::PlaintextOnly => (None, None),
         };
         Ok(Self {
             tls,
+            scoped_tls,
             resolver: cfg.resolver.clone(),
             idle_timeout: cfg.pool_idle_timeout,
             max_idle_per_host: cfg.pool_max_idle_per_host,
@@ -101,9 +126,18 @@ impl ConnectionPool {
         connect_timeout: Duration,
     ) -> std::result::Result<SendRequest<Full<Bytes>>, HttpClientError> {
         let tls = if parsed.is_https {
-            Some(self.tls.as_ref().ok_or_else(|| {
-                HttpClientError::Tls("HTTPS requested on plaintext-only HTTP client".into())
-            })?)
+            let connector = match &self.scoped_tls {
+                Some(scoped)
+                    if parsed.host.eq_ignore_ascii_case(&scoped.host)
+                        && parsed.port == scoped.port =>
+                {
+                    &scoped.connector
+                }
+                _ => self.tls.as_ref().ok_or_else(|| {
+                    HttpClientError::Tls("HTTPS requested on plaintext-only HTTP client".into())
+                })?,
+            };
+            Some(connector)
         } else {
             None
         };

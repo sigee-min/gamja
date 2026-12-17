@@ -56,7 +56,11 @@ fn timestamp(s: &str) -> Result<Option<u64>> {
     ))
 }
 
-pub(crate) fn run(args: &[OsString], mut format: OutputFormat) -> Result<()> {
+pub(crate) fn run(
+    args: &[OsString],
+    ca_file: Option<&std::path::Path>,
+    mut format: OutputFormat,
+) -> Result<()> {
     let mut args = args.iter().map(text).collect::<Result<Vec<_>>>()?;
     if matches!(args.as_slice(), ["help" | "--help" | "-h"]) {
         for line in USAGE {
@@ -75,7 +79,7 @@ pub(crate) fn run(args: &[OsString], mut format: OutputFormat) -> Result<()> {
         format = OutputFormat::parse(args.get(pos).ok_or_else(usage)?)?;
         args.remove(pos);
     }
-    let client = crate::edge_client(endpoint)?;
+    let client = crate::edge_client(endpoint, ca_file)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

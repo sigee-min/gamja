@@ -30,7 +30,7 @@ pub use runtime::{ControllerContext, ControllerSpec, OperatorRuntime};
 use gateway_kit::CliSpec;
 use model::{Error, Result};
 use std::ffi::OsString;
-use transport::http_client::{HttpClient, HttpClientConfig};
+use transport::public_client::public_http_client;
 
 const USAGE: &str = "Usage:
   gamja-operator serve [config.toml]
@@ -53,6 +53,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
 }
 
 fn serve_blocking(config: OperatorConfig) -> Result<()> {
+    let http_client = public_http_client(&config.gamja_endpoint, config.gamja_ca_file.as_deref())?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -61,7 +62,6 @@ fn serve_blocking(config: OperatorConfig) -> Result<()> {
         let client = kube::Client::try_default().await.map_err(|err| {
             Error::backend_message(format!("failed to initialize Kubernetes client: {err}"))
         })?;
-        let http_client = HttpClient::new(HttpClientConfig::default())?;
         let runtime = OperatorRuntime::new(client, config, http_client);
         let cluster_uid = std::env::var("GAMJA_CLUSTER_UID")
             .map_err(|_| Error::InvalidArgument("GAMJA_CLUSTER_UID is required".into()))?;
@@ -75,4 +75,24 @@ fn serve_blocking(config: OperatorConfig) -> Result<()> {
             ])
             .await
     })
+}
+
+#[cfg(test)]
+#[test]
+fn startup_rejects_unreadable_or_invalid_gamja_ca_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bad_ca = dir.path().join("bad.crt");
+    model::fs::atomic_write(&bad_ca, b"not-a-cert", None).expect("write");
+
+    for path in [dir.path().join("missing.crt"), bad_ca] {
+        let cfg = OperatorConfig::from_toml_str(&format!(
+            "gamja_endpoint = 'https://127.0.0.1:18443'\ngamja_ca_file = '{}'\n",
+            path.display()
+        ))
+        .expect("parse config");
+        assert!(
+            serve_blocking(cfg).is_err(),
+            "startup must reject invalid CA file {path:?}"
+        );
+    }
 }

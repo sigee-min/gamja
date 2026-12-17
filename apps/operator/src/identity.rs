@@ -217,6 +217,10 @@ impl NamespaceCredentials {
         Arc::clone(&self.clock)
     }
 
+    pub(crate) fn http_client(&self) -> HttpClient {
+        self.http_client.clone()
+    }
+
     /// Return (or build and cache) a [`CachingProvider`] scoped to `(ns, role_arn)`.
     pub fn for_namespace(
         &self,

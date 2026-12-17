@@ -625,7 +625,28 @@ def check_operator_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
         extra=("--kube-version", "1.33.0"),
     )
     assert "duplicates" in bad_ns
-    return 2 + len(bad_origins)
+
+    ca_docs = render(
+        {"config": {"clusterUID": "cluster-a", "gamjaEndpoint": endpoint, "gamjaCaConfigMap": "edge-ca"}},
+        extra=kube_133,
+        chart=OPERATOR_CHART,
+    )
+    ca_dep = one(ca_docs, "Deployment", suffix="-operator")
+    ca_mounts = ca_dep["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+    assert any(m["name"] == "gamja-ca" and m["mountPath"] == "/etc/gamja-ca" and m["readOnly"] for m in ca_mounts), ca_mounts
+    ca_vols = ca_dep["spec"]["template"]["spec"]["volumes"]
+    assert any(v["name"] == "gamja-ca" and v["configMap"]["name"] == "edge-ca" for v in ca_vols), ca_vols
+    ca_cm = one(ca_docs, "ConfigMap", suffix=None)["data"]
+    assert tomllib.loads(ca_cm["operator.toml"])["gamja_ca_file"] == "/etc/gamja-ca/ca.crt"
+
+    bad_ca_key = render(
+        {"config": {"clusterUID": "cluster-a", "gamjaEndpoint": endpoint, "gamjaCaConfigMap": "edge-ca", "gamjaCaKey": "../ca.crt"}},
+        ok=False,
+        extra=kube_133,
+        chart=OPERATOR_CHART,
+    )
+    assert "gamjaCaKey" in bad_ca_key, bad_ca_key
+    return 3 + len(bad_origins)
 
 
 def assert_installer_script(script: str):

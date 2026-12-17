@@ -23,12 +23,13 @@ ARGOCD_VERSION="${GAMJA_E2E_ARGOCD_VERSION:-v2.14.11}"
 GITEA_IMAGE="${GAMJA_E2E_GITEA_IMAGE:-gitea/gitea:1.23.6}"
 GAMJA_REGION="${GAMJA_E2E_REGION:-us-east-1}"
 GAMJA_ADMIN_PASSWORD="${GAMJA_E2E_ADMIN_PASSWORD:-Gamja-E2E-Admin-Pass-2026!}"
-GAMJA_DATA_HOST="${GAMJA_E2E_DATA_HOST:-ingress-nginx-controller.ingress-nginx.svc.cluster.local}"
-GAMJA_ADMIN_HOST="${GAMJA_E2E_ADMIN_HOST:-admin.gamja.e2e.local}"
-GAMJA_S3_HOST="${GAMJA_E2E_S3_HOST:-s3.gamja.e2e.local}"
+GAMJA_DATA_HOST="${GAMJA_E2E_DATA_HOST:-data.gamja.localhost}"
+GAMJA_ADMIN_HOST="${GAMJA_E2E_ADMIN_HOST:-admin.gamja.localhost}"
+GAMJA_S3_HOST="${GAMJA_E2E_S3_HOST:-s3.gamja.localhost}"
 INGRESS_LOCAL_PORT="${GAMJA_E2E_INGRESS_LOCAL_PORT:-18443}"
 INGRESS_LOCAL_IP=""
 INGRESS_CA=""
+INGRESS_CA_CONFIGMAP=""
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gamja-k8s-preview.XXXXXX")"
 BIN_DIR="${TMP_DIR}/bin"
 PF_PIDS_FILE="${TMP_DIR}/pf.pids"
@@ -419,6 +420,41 @@ if [ -z "${GAMJA_ENDPOINT}" ]; then
   kubectl -n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=180s
   wait_for_endpoints ingress-nginx ingress-nginx-controller-admission 120
 
+  echo "==> Configuring kind CoreDNS to resolve Ingress hosts to ingress-nginx-controller"
+  COREDNS_COREFILE="$(kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}')"
+  UPDATED_COREFILE="$(COREDNS_COREFILE="${COREDNS_COREFILE}" \
+    GAMJA_DATA_HOST="${GAMJA_DATA_HOST}" \
+    GAMJA_ADMIN_HOST="${GAMJA_ADMIN_HOST}" \
+    GAMJA_S3_HOST="${GAMJA_S3_HOST}" \
+    python3 - <<'PY'
+import os, sys
+
+corefile = os.environ["COREDNS_COREFILE"]
+target = "ingress-nginx-controller.ingress-nginx.svc.cluster.local"
+hosts = [
+    os.environ["GAMJA_DATA_HOST"],
+    os.environ["GAMJA_ADMIN_HOST"],
+    os.environ["GAMJA_S3_HOST"],
+]
+rules = "\n".join(
+    f"    rewrite name exact {host} {target}"
+    for host in dict.fromkeys(hosts)
+    if host and host != target
+)
+if not rules:
+    sys.stdout.write(corefile)
+    sys.exit(0)
+if "    ready\n" not in corefile:
+    sys.stderr.write("unexpected kind CoreDNS Corefile format: missing ready plugin\n")
+    sys.exit(1)
+sys.stdout.write(corefile.replace("    ready\n", f"    ready\n{rules}\n", 1))
+PY
+  )"
+  PATCH_PAYLOAD="$(jq -n --arg corefile "${UPDATED_COREFILE}" '{data:{Corefile:$corefile}}')"
+  kubectl -n kube-system patch configmap coredns --type merge -p "${PATCH_PAYLOAD}" >/dev/null
+  kubectl -n kube-system rollout restart deployment/coredns >/dev/null
+  kubectl -n kube-system rollout status deployment/coredns --timeout=120s
+
   echo "==> Installing local Gamja stack into gamja-system behind HTTPS Ingress"
   for pair in \
     "gamja-agent:gamja-agent" \
@@ -434,15 +470,37 @@ if [ -z "${GAMJA_ENDPOINT}" ]; then
     build_local_image "$(find_binary "${bin_name}")" "${bin_name}" "${img_name}:e2e"
   done
 
-  INGRESS_CA="${TMP_DIR}/ingress.crt"
+  # Issue a short-lived matching-SAN server leaf from a test-only kind CA; distribute only the public CA.
+  INGRESS_CA="${TMP_DIR}/ca.crt"
   openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
-    -subj "/CN=${GAMJA_DATA_HOST}" \
-    -addext "subjectAltName=DNS:${GAMJA_DATA_HOST},DNS:${GAMJA_ADMIN_HOST},DNS:${GAMJA_S3_HOST}" \
-    -keyout "${TMP_DIR}/ingress.key" \
+    -subj "/CN=gamja-e2e-test-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -keyout "${TMP_DIR}/ca.key" \
     -out "${INGRESS_CA}" >/dev/null 2>&1
+  cat > "${TMP_DIR}/ingress.ext" <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:${GAMJA_DATA_HOST},DNS:${GAMJA_ADMIN_HOST},DNS:${GAMJA_S3_HOST}
+EOF
+  openssl req -new -newkey rsa:2048 -nodes \
+    -subj "/CN=${GAMJA_DATA_HOST}" \
+    -keyout "${TMP_DIR}/ingress.key" \
+    -out "${TMP_DIR}/ingress.csr" >/dev/null 2>&1
+  openssl x509 -req -days 1 \
+    -in "${TMP_DIR}/ingress.csr" \
+    -CA "${INGRESS_CA}" \
+    -CAkey "${TMP_DIR}/ca.key" \
+    -CAcreateserial \
+    -extfile "${TMP_DIR}/ingress.ext" \
+    -out "${TMP_DIR}/ingress.crt" >/dev/null 2>&1
   kubectl -n gamja-system create secret tls gamja-e2e-tls \
-    --cert="${INGRESS_CA}" \
+    --cert="${TMP_DIR}/ingress.crt" \
     --key="${TMP_DIR}/ingress.key"
+  kubectl -n gamja-system create configmap gamja-e2e-ca \
+    --from-file=ca.crt="${INGRESS_CA}"
+  INGRESS_CA_CONFIGMAP="gamja-e2e-ca"
   kubectl -n gamja-system create secret generic gamja-e2e-admin \
     --from-literal=password="${GAMJA_ADMIN_PASSWORD}"
 
@@ -503,6 +561,12 @@ if [ -z "${GAMJA_ENDPOINT}" ]; then
   GAMJA_HOST_ENDPOINT="${GAMJA_E2E_HOST_ENDPOINT:-https://${GAMJA_DATA_HOST}:${INGRESS_LOCAL_PORT}}"
   GAMJA_ADMIN_HOST_ENDPOINT="${GAMJA_ADMIN_HOST_ENDPOINT:-https://${GAMJA_ADMIN_HOST}:${INGRESS_LOCAL_PORT}}"
 
+  # Verify host-side resolution of GAMJA_DATA_HOST to loopback without modifying /etc/hosts.
+  if ! python3 -c 'import ipaddress, socket, sys; infos = socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), type=socket.SOCK_STREAM); assert infos and all(ipaddress.ip_address(i[4][0]).is_loopback for i in infos)' "${GAMJA_DATA_HOST}" "${INGRESS_LOCAL_PORT}" 2>/dev/null; then
+    echo "host CLI requires ${GAMJA_DATA_HOST} to resolve to loopback (default *.localhost satisfies RFC 6761)" >&2
+    exit 1
+  fi
+
   # Wait on real HTTP readiness signals through the Ingress TLS front door (matching smoke_edge.sh):
   # data host /console/ -> 303 (/console/user/) via edge-data; admin host /console/ -> 200 via edge-control.
   wait_for_http_code "Ingress data front door (${GAMJA_DATA_HOST})" "303" 90 \
@@ -529,6 +593,7 @@ helm upgrade --install gamja-operator "${ROOT}/tools/deploy/helm/charts/operator
   --set replicaCount=1 \
   --set podDisruptionBudget.enabled=false \
   --set config.gamjaEndpoint="${GAMJA_ENDPOINT}" \
+  --set config.gamjaCaConfigMap="${INGRESS_CA_CONFIGMAP}" \
   --set config.clusterUID="${CLUSTER_UID}" \
   --set installCRDs=true \
   --wait --timeout 180s
@@ -733,6 +798,9 @@ if [ -z "${AWS_ACCESS_KEY_ID}" ] || [ "${AWS_ACCESS_KEY_ID}" = "null" ] \
   exit 1
 fi
 export GAMJA_ENDPOINT="${GAMJA_HOST_ENDPOINT}"
+if [ -n "${INGRESS_CA}" ]; then
+  export GAMJA_CA_FILE="${INGRESS_CA}"
+fi
 export AWS_REGION="${GAMJA_REGION}"
 export AWS_ACCESS_KEY_ID
 export AWS_SECRET_ACCESS_KEY
@@ -925,18 +993,33 @@ printf '%s\n' "${POD_ENV}" | grep -q '^GAMJA_TABLE_ITEMS_BRANCH_ID=.'
 
 # Exercise STS AssumeRoleWithWebIdentity and a real write/read round-trip against the isolated
 # preview branch table using only the projected KSA web-identity credentials (POSIX sh / dash).
-kubectl -n "${PREVIEW_NS}" exec "${APP_POD}" -- sh -ceu '
+PREVIEW_CA_IN_POD=""
+if [ -n "${INGRESS_CA}" ]; then
+  PREVIEW_CA_IN_POD="/tmp/gamja-e2e-ca.crt"
+  kubectl -n "${PREVIEW_NS}" exec -i "${APP_POD}" -- sh -ceu 'cat > /tmp/gamja-e2e-ca.crt' < "${INGRESS_CA}"
+fi
+kubectl -n "${PREVIEW_NS}" exec "${APP_POD}" -- env PREVIEW_CA_FILE="${PREVIEW_CA_IN_POD}" sh -ceu '
+  trap '\''rm -f /tmp/gamja-e2e-ca.crt'\'' EXIT
   TOKEN="$(cat "${AWS_WEB_IDENTITY_TOKEN_FILE}")"
   test -n "${TOKEN}"
   test -n "${GAMJA_ENDPOINT}"
   test -n "${GAMJA_TABLE_ITEMS}"
   test -n "${GAMJA_TABLE_ITEMS_BRANCH_ID}"
-  CREDS="$(curl -fsSk -X POST "${GAMJA_ENDPOINT}/" \
-    --data-urlencode "Action=AssumeRoleWithWebIdentity" \
-    --data-urlencode "Version=2011-06-15" \
-    --data-urlencode "RoleArn=${AWS_ROLE_ARN}" \
-    --data-urlencode "RoleSessionName=preview-e2e" \
-    --data-urlencode "WebIdentityToken=${TOKEN}")"
+  if [ -n "${PREVIEW_CA_FILE:-}" ]; then
+    CREDS="$(curl -fsS --cacert "${PREVIEW_CA_FILE}" -X POST "${GAMJA_ENDPOINT}/" \
+      --data-urlencode "Action=AssumeRoleWithWebIdentity" \
+      --data-urlencode "Version=2011-06-15" \
+      --data-urlencode "RoleArn=${AWS_ROLE_ARN}" \
+      --data-urlencode "RoleSessionName=preview-e2e" \
+      --data-urlencode "WebIdentityToken=${TOKEN}")"
+  else
+    CREDS="$(curl -fsS -X POST "${GAMJA_ENDPOINT}/" \
+      --data-urlencode "Action=AssumeRoleWithWebIdentity" \
+      --data-urlencode "Version=2011-06-15" \
+      --data-urlencode "RoleArn=${AWS_ROLE_ARN}" \
+      --data-urlencode "RoleSessionName=preview-e2e" \
+      --data-urlencode "WebIdentityToken=${TOKEN}")"
+  fi
   printf "%s\n" "${CREDS}" | grep -q "<AccessKeyId>"
   STS_CREDS_XML="${CREDS}" python3 - <<'"'"'PY'"'"'
 import datetime, hashlib, hmac, json, os, ssl, sys, urllib.parse, urllib.request
@@ -1012,7 +1095,12 @@ def ddb(target, body_obj):
         ),
     }
     req = urllib.request.Request(endpoint, data=payload, headers=req_headers, method="POST")
-    ctx = ssl._create_unverified_context() if endpoint.startswith("https://") else None
+    ca_file = os.environ.get("PREVIEW_CA_FILE", "")
+    ctx = (
+        ssl.create_default_context(cafile=ca_file)
+        if ca_file
+        else ssl.create_default_context()
+    ) if endpoint.startswith("https://") else None
     with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8"))
         if resp.status != 200:

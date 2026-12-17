@@ -32,10 +32,7 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use transport::{
-    http_client::{HttpClient, HttpClientConfig},
-    public_client::{PublicApiError, PublicClient, ServiceId},
-};
+use transport::public_client::{PublicApiError, PublicClient, ServiceId};
 
 pub const GROUP: &str = "stack.gamja.io";
 pub const VERSION: &str = "v1alpha1";
@@ -151,7 +148,7 @@ pub async fn build_public_client(
             .for_namespace(ns, role)
             .map_err(|_| DENIED)?,
         Arc::new(auth::sigv4::SigV4Signer),
-        HttpClient::new(HttpClientConfig::default()).map_err(|_| DENIED)?,
+        ctx.credentials.http_client(),
     )
     .map_err(|_| DENIED)?
     .with_clock(ctx.credentials.clock());

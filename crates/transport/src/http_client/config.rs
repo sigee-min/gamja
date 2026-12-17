@@ -20,6 +20,12 @@ pub enum TlsMode {
     /// Public Mozilla WebPKI roots via `pki::client_tls_webpki()`.
     #[default]
     WebPki,
+    /// Public Mozilla WebPKI roots, plus an additive CA `rustls::ClientConfig`
+    /// applied only to the exact configured HTTPS origin (`https://host[:port]`).
+    WebPkiWithOriginCa {
+        origin: String,
+        tls: Arc<rustls::ClientConfig>,
+    },
     /// Caller-supplied `rustls::ClientConfig` (custom CA PEM, custom verifier, or mTLS).
     Custom(Arc<rustls::ClientConfig>),
     /// Plaintext HTTP only (`https://` URLs are rejected).

@@ -179,6 +179,12 @@ pub const GLOBAL_FLAGS: &[GlobalFlagSpec] = &[
         value: FlagValueKind::Text("context"),
     },
     GlobalFlagSpec {
+        long: "--ca-file",
+        short: None,
+        description: "Extra PEM CA bundle for configured Gamja HTTPS origin (or GAMJA_CA_FILE)",
+        value: FlagValueKind::Text("path"),
+    },
+    GlobalFlagSpec {
         long: "--controller",
         short: None,
         description: "Controller seed URLs",
@@ -668,8 +674,7 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
     },
 ];
 
-const USAGE_HEADER: &str =
-    "Usage:\n  gamja [--output table|json|yaml] [--context <name>] <command> [args...]";
+const USAGE_HEADER: &str = "Usage:\n  gamja [--output table|json|yaml] [--context <name>] [--ca-file <path>] <command> [args...]";
 
 const USAGE_FOOTER: &str = "Note: `gamja native serve` and `gamja native check-config` have been hard-cut removed;
 deploy standalone MSA binaries (`gamja-controller`, `gamja-agent`, `gamja-gw-*`,

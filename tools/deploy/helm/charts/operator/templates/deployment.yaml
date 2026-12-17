@@ -117,6 +117,11 @@ spec:
             - name: config
               mountPath: /etc/gamja
               readOnly: true
+            {{- if .Values.config.gamjaCaConfigMap }}
+            - name: gamja-ca
+              mountPath: /etc/gamja-ca
+              readOnly: true
+            {{- end }}
           {{- with .Values.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -129,6 +134,15 @@ spec:
         - name: config
           configMap:
             name: {{ include "gamja-operator.configName" . }}
+        {{- if .Values.config.gamjaCaConfigMap }}
+        - name: gamja-ca
+          configMap:
+            name: {{ .Values.config.gamjaCaConfigMap | quote }}
+            items:
+              - key: {{ default "ca.crt" .Values.config.gamjaCaKey | quote }}
+                path: {{ default "ca.crt" .Values.config.gamjaCaKey | quote }}
+            defaultMode: 0444
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

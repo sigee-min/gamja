@@ -22,7 +22,7 @@ use std::{
     env,
     ffi::OsString,
     io::{self, IsTerminal, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
 };
@@ -178,6 +178,7 @@ pub(super) fn run(
     command: LocalCommand,
     args: &[OsString],
     context: Option<&str>,
+    ca_file: Option<&Path>,
     format: OutputFormat,
 ) -> Result<ExitCode> {
     let args = Args::parse(command, args, format)?;
@@ -186,13 +187,13 @@ pub(super) fn run(
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(execute(args, spec, context))
+        .block_on(execute(args, spec, context, ca_file))
 }
 
-fn client(context: Option<&str>) -> Result<Arc<PublicClient>> {
+fn client(context: Option<&str>, ca_file: Option<&Path>) -> Result<Arc<PublicClient>> {
     let endpoint = env::var("GAMJA_ENDPOINT")
         .map_err(|_| invalid("set GAMJA_ENDPOINT to the public edge origin"))?;
-    crate::edge_client_for(&endpoint, context).map(Arc::new)
+    crate::edge_client_for(&endpoint, context, ca_file).map(Arc::new)
 }
 
 fn validate(spec: &StackSpec) -> Result<spec::ValidatedStack> {
@@ -308,6 +309,7 @@ async fn execute_branch(
     mut input: StackSpec,
     branch: BranchName,
     context: Option<&str>,
+    ca_file: Option<&Path>,
 ) -> Result<ExitCode> {
     use Action::*;
     let account = input.account.as_deref().unwrap_or("root").to_owned();
@@ -328,7 +330,7 @@ async fn execute_branch(
         Some(valid)
     };
 
-    let api = client(context)?;
+    let api = client(context, ca_file)?;
     let target = StackTarget::new(&account, &stack_name, branch.registry_target());
     if args.action == Status {
         let (summary, record, _) = StackRegistryClient::public(api, vec![])
@@ -455,16 +457,21 @@ async fn execute_branch(
     Ok(ExitCode::SUCCESS)
 }
 
-async fn execute(args: Args, mut input: StackSpec, context: Option<&str>) -> Result<ExitCode> {
+async fn execute(
+    args: Args,
+    mut input: StackSpec,
+    context: Option<&str>,
+    ca_file: Option<&Path>,
+) -> Result<ExitCode> {
     use Action::*;
     if args.action == Export {
-        return args.export.emit(input, &args.file, context).await;
+        return args.export.emit(input, &args.file, context, ca_file).await;
     }
     if let Target::Branch(branch) = args.target.clone() {
-        return execute_branch(args, input, branch, context).await;
+        return execute_branch(args, input, branch, context, ca_file).await;
     }
     let mut validated = validate(&input)?;
-    let api = client(context)?;
+    let api = client(context, ca_file)?;
     if args.action == Deploy && export::has_local_code(&input) {
         let bucket = input
             .code_bucket

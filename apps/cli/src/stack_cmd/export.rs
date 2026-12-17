@@ -59,6 +59,7 @@ impl Options {
         mut input: StackSpec,
         file: &Path,
         context: Option<&str>,
+        ca_file: Option<&Path>,
     ) -> Result<ExitCode> {
         if self.kind == Kind::Stack
             && (self.base.is_some()
@@ -92,7 +93,7 @@ impl Options {
             if self.check.is_some() {
                 package_offline(&mut input, file, bucket)?;
             } else {
-                package(&mut input, file, bucket, client(context)?.as_ref()).await?;
+                package(&mut input, file, bucket, client(context, ca_file)?.as_ref()).await?;
             }
         }
         let doc = match self.kind {
