@@ -985,11 +985,13 @@ if [ "${ADMIN_CSRF}" = "${USER_CSRF}" ]; then
   exit 1
 fi
 
+# Non-root static keys must bind a role_arn (bare `iam::<ns>:static/<key>` ARNs are valid only in
+# `root`, matching tools/ci/smoke_edge.sh provision_portals).
 MAIN_KEY_PAYLOAD="$(jq -n '{
   name: "e2e-main-deployer",
   description: "E2E main stack deploy and seed",
   namespace: "acme",
-  policy_json: "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"*\"],\"Resource\":\"*\"}]}"
+  role_arn: "arn:gamja:iam::acme:role/GamjaPreviewDeployer"
 }')"
 MAIN_KEY_RESP="$(ingress_curl -b "${USER_COOKIE_JAR}" -X POST \
   -H "Origin: ${GAMJA_DATA_ORIGIN}" \
