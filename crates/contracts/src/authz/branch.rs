@@ -311,6 +311,77 @@ mod tests {
         compile_policy(&multi, PolicyKind::Inline)
             .expect("multi-value exact StringEquals must compile");
 
+        let branch_policy = |kind: PolicyKind, effect: &str, with_branch: bool| {
+            let mut stmt = match kind {
+                PolicyKind::RoleTrust => json!({
+                    "Effect": effect,
+                    "Principal": { "Gamja": "root" },
+                    "Action": "sts:AssumeRole",
+                }),
+                PolicyKind::Resource => json!({
+                    "Effect": effect,
+                    "Principal": { "Gamja": "root" },
+                    "Action": "s3:GetObject",
+                    "Resource": "arn:gamja:s3:::orders/*",
+                }),
+                PolicyKind::Managed
+                | PolicyKind::Inline
+                | PolicyKind::Boundary
+                | PolicyKind::Session => json!({
+                    "Effect": effect,
+                    "Action": "s3:GetObject",
+                    "Resource": "arn:gamja:s3:::orders/*",
+                }),
+            };
+            if with_branch {
+                stmt["Condition"] = json!({
+                    "StringEquals": { "gamja:BranchId": "stk/01JABCDEF/s3/00" }
+                });
+            }
+            json!({
+                "Version": "2012-10-17",
+                "Statement": [stmt]
+            })
+            .to_string()
+        };
+
+        for (kind, allow_supported) in [
+            (PolicyKind::Managed, true),
+            (PolicyKind::Inline, true),
+            (PolicyKind::Boundary, true),
+            (PolicyKind::Session, true),
+            (PolicyKind::Resource, true),
+            (PolicyKind::RoleTrust, false),
+        ] {
+            compile_policy(&branch_policy(kind, "Allow", false), kind)
+                .expect("baseline Allow must compile");
+            compile_policy(&branch_policy(kind, "Deny", false), kind)
+                .expect("baseline Deny must compile");
+
+            let allow_res = compile_policy(&branch_policy(kind, "Allow", true), kind);
+            if allow_supported {
+                allow_res.unwrap_or_else(|e| {
+                    panic!("Allow with gamja:BranchId must compile for {kind:?}: {e}")
+                });
+            } else {
+                let err = allow_res.expect_err(&format!(
+                    "Allow with gamja:BranchId must be rejected for {kind:?}"
+                ));
+                assert!(
+                    err.to_string().contains(CONDITION_KEY_BRANCH_ID),
+                    "expected gamja:BranchId error for Allow in {kind:?}, got: {err}"
+                );
+            }
+
+            let deny_err = compile_policy(&branch_policy(kind, "Deny", true), kind).expect_err(
+                &format!("Deny with gamja:BranchId must be rejected for {kind:?}"),
+            );
+            assert!(
+                deny_err.to_string().contains(CONDITION_KEY_BRANCH_ID),
+                "expected gamja:BranchId error for Deny in {kind:?}, got: {deny_err}"
+            );
+        }
+
         for op in [
             "StringLike",
             "StringNotLike",

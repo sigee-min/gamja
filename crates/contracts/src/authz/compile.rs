@@ -195,7 +195,7 @@ fn compile_statement(
         compile_principal_fields(raw.principal, raw.not_principal, raw.effect, kind)?;
 
     let conditions = match raw.condition {
-        Some(cond_map) => compile_conditions(cond_map, bounds)?,
+        Some(cond_map) => compile_conditions(cond_map, raw.effect, kind, bounds)?,
         None => Vec::new(),
     };
 
@@ -392,6 +392,8 @@ fn compile_principal_spec(raw: RawPrincipal) -> Result<PrincipalMatcher> {
 
 fn compile_conditions(
     cond_map: RawConditionMap,
+    effect: Effect,
+    kind: PolicyKind,
     bounds: PolicyBounds,
 ) -> Result<Vec<CompiledCondition>> {
     let mut compiled = Vec::new();
@@ -409,20 +411,44 @@ fn compile_conditions(
                 ));
             }
             let key = ConditionKey::parse(&key_raw)?;
-            if key == ConditionKey::GamjaBranchId
-                && op
+            if key == ConditionKey::GamjaBranchId {
+                match kind {
+                    PolicyKind::Managed
+                    | PolicyKind::Inline
+                    | PolicyKind::Boundary
+                    | PolicyKind::Resource
+                    | PolicyKind::Session => {}
+                    PolicyKind::RoleTrust => {
+                        return Err(Error::InvalidArgument(
+                            format!(
+                                "{CONDITION_KEY_BRANCH_ID} is not permitted in RoleTrust policies"
+                            )
+                            .into(),
+                        ));
+                    }
+                }
+                if effect != Effect::Allow {
+                    return Err(Error::InvalidArgument(
+                        format!(
+                            "{CONDITION_KEY_BRANCH_ID} is only permitted in Effect: Allow statements (the key is absent on unsigned, historical, and unsupported requests)"
+                        )
+                        .into(),
+                    ));
+                }
+                if op
                     != (ConditionOp {
                         base: BaseOp::StringEquals,
                         set: SetQualifier::Single,
                         if_exists: false,
                     })
-            {
-                return Err(Error::InvalidArgument(
-                    format!(
-                        "{CONDITION_KEY_BRANCH_ID} requires exact StringEquals without wildcards, negation, set qualifiers, or IfExists"
-                    )
-                    .into(),
-                ));
+                {
+                    return Err(Error::InvalidArgument(
+                        format!(
+                            "{CONDITION_KEY_BRANCH_ID} requires exact StringEquals without wildcards, negation, set qualifiers, or IfExists"
+                        )
+                        .into(),
+                    ));
+                }
             }
             let scalars = values_raw.into_vec();
             if scalars.is_empty() || scalars.len() > bounds.max_values_per_op {
