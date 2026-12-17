@@ -494,6 +494,7 @@ impl TableEngine {
         for &(table_id, op) in items {
             let schema = self.batch_write_schema(tx, schemas, table_id)?;
             tx.probe_empty_overlay(|probe| {
+                probe.record_table_schema(schema);
                 self.apply_batch_write_op(probe, schema, op, now_ms)?;
                 self.validate_batch_write_bytes(probe, &mut preimage_sizes, false)
             })?;
@@ -508,8 +509,14 @@ impl TableEngine {
         schemas: &mut BTreeMap<TableId, Arc<TableSchema>>,
         validated_limits: &BTreeMap<TableId, usize>,
     ) -> Result<usize> {
-        let table_ids: Vec<TableId> = items.iter().map(|&(table_id, _)| table_id).collect();
-        self.limit_table_write_ops(tx, &table_ids)?;
+        let mut chunk_tables = Vec::new();
+        for &(table_id, _) in items {
+            if !chunk_tables.contains(&table_id) {
+                self.batch_write_schema(tx, schemas, table_id)?;
+                chunk_tables.push(table_id);
+            }
+        }
+        self.limit_table_write_ops(tx, chunk_tables.iter().map(|id| schemas[id].as_ref()))?;
         let now_ms = (self.now_ms)();
         let mut preimage_sizes = BTreeMap::new();
         for (idx, &(table_id, op)) in items.iter().enumerate() {

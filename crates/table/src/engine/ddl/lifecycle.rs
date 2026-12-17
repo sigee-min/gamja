@@ -260,6 +260,7 @@ impl TableEngine {
                     .ok_or(Error::NotFound)?;
                 unchanged(before, &now, &global_table_name_key(&schema.name)?)?;
             }
+            tx.clear_history_classes();
             tx.drop_snapshot();
             return Ok(now);
         }
@@ -269,8 +270,18 @@ impl TableEngine {
         // even when every other permit is occupied by concurrent callers.
         let capture = |id| -> Result<_> {
             let key = keys::meta_key(id, b"schema")?;
-            let digest = before.get_with(&key, |raw| Ok(blake3::hash(raw)))?;
-            let schema = self.schema_catalog.verified_schema(id, digest);
+            let mut schema_and_class = None;
+            let digest = before.get_with(&key, |raw| {
+                let digest = blake3::hash(raw);
+                let cached = self.schema_catalog.verified_schema(id, Some(digest));
+                let history_class = cached
+                    .as_ref()
+                    .map(|s| s.history_class())
+                    .or_else(|| decode_table_schema(raw).ok().map(|s| s.history_class()));
+                schema_and_class = Some((cached, history_class));
+                Ok(digest)
+            })?;
+            let (schema, history_class) = schema_and_class.unwrap_or((None, None));
             let split = if schema.as_ref().is_none_or(|s| s.has_async_gsi()) {
                 let state = keys::meta_key(id, gsi::STATE)?;
                 let generation = before.get(&state)?;
@@ -278,7 +289,7 @@ impl TableEngine {
             } else {
                 None
             };
-            Ok((id, key, digest, split))
+            Ok((id, key, digest, history_class, split))
         };
         let primary = (ctx.table_id.get() != 0)
             .then(|| capture(ctx.table_id))
@@ -320,7 +331,8 @@ impl TableEngine {
                 "split ownership changed before commit".into(),
             ));
         }
-        for (id, key, expected, split) in primary.into_iter().chain(secondary) {
+        tx.clear_history_classes();
+        for (id, key, expected, history_class, split) in primary.into_iter().chain(secondary) {
             if let Some((state, generation)) = split {
                 if now.get(&state)?.as_deref() != generation.as_deref() {
                     return Err(Error::conflict("GSI generation changed before commit"));
@@ -341,6 +353,9 @@ impl TableEngine {
                 return Err(Error::Conflict(
                     "table lifecycle changed before commit".into(),
                 ));
+            }
+            if let Some(class) = history_class {
+                tx.record_history_class(id, class);
             }
         }
         Ok(now)

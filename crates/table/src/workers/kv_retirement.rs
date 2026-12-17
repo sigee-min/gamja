@@ -92,7 +92,7 @@ impl TableEngine {
                 if !owns(&schema) {
                     return Err(Error::corruption("unexpected KVStore work owner"));
                 }
-                self.limit_table_write_ops(tx, &[id])?;
+                self.limit_table_write_ops(tx, [schema.as_ref()])?;
                 let mut count = 0;
                 if released > 0 {
                     for (key, raw) in work.entries.iter().take(released.min(limit)) {

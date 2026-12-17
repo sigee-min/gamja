@@ -109,6 +109,7 @@ fn project_transition(
     kind: TransitionKind,
 ) -> Result<()> {
     let schema = transition.schema;
+    tx.record_table_schema(schema);
     let key = transition.key;
     let old_item = transition.old.item.as_ref();
     let old_logical_bytes = transition.old.logical_bytes;

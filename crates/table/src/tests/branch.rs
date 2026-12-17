@@ -1001,6 +1001,59 @@ fn platform_table_deadline_tx_succeeds_alongside_active_user_branch() -> model::
         },
     )?;
 
+    // A cold-cache TableEngine handle (empty SchemaCatalog) must also resolve the
+    // non-branchable class without extra snapshot reads or CoW history pollution.
+    let cold_engine = TableEngine::new_for_test(store.clone());
+    let hist_before = store
+        .snapshot()?
+        .scan_prefix(branch::keys::HIST, None, 128)?
+        .entries
+        .len();
+    let mut cold_row = Item::new();
+    cold_row.insert(
+        "pk".into(),
+        AttributeValue::S("dep/shop/branch/pr-cold".into()),
+    );
+    cold_row.insert("sk".into(), AttributeValue::S("header".into()));
+    cold_engine.transact_write_before(
+        &TransactWriteReq {
+            items: vec![Arc::new(TransactWriteAction::Put {
+                table_id: plat_tid,
+                item: cold_row,
+                condition: None,
+            })],
+            client_request_token: Some("plat-tx-cold".into()),
+        },
+        u64::MAX,
+    )?;
+    assert_eq!(
+        store
+            .snapshot()?
+            .scan_prefix(branch::keys::HIST, None, 128)?
+            .entries
+            .len(),
+        hist_before,
+        "cold-cache non-branchable write must not stage CoW history"
+    );
+
+    // Unresolved table IDs in a staged TableWriteTx must fail closed without snapshot reads.
+    let mut unresolved_tx = crate::engine::write_tx::TableWriteTx::new(
+        store.snapshot()?,
+        Arc::clone(cold_engine.slab_port()),
+    );
+    let unresolved_key = crate::keys::row_key(
+        TableId(99_999),
+        &TableKey {
+            pk: KeyScalar::String("k".into()),
+            sk: None,
+        },
+    )?;
+    unresolved_tx.put(&unresolved_key, b"v")?;
+    assert!(
+        TableEngine::write_targets_require_cow_history(&unresolved_tx),
+        "unresolved table id must fail closed to requiring CoW history"
+    );
+
     // Historical/branch reads against a non-branchable table must be rejected instead
     // of silently serving unversioned latest rows.
     let as_of_ctx = branch_ctx("main", Some(1_000));
