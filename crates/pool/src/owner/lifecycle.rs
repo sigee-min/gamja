@@ -3,7 +3,7 @@
 use crate::blob::NativeBlob;
 use arc_swap::ArcSwapOption;
 use contracts::replication::ReplicaId;
-use metadata::MetadataStore;
+use filesystem::metadata::MetadataStore;
 use model::{CachePadded, Error, ExponentialBackoff, Result};
 use replication::slab::{BlockTransport, ShardTransport, SlabConfig, SlabFabric};
 use std::{
@@ -45,11 +45,11 @@ impl PoolMetadataStores {
     fn open_with(
         store: &Arc<Store>,
         blob: &Arc<NativeBlob>,
-        mut open_store: impl FnMut(kv::Database) -> Result<MetadataStore>,
+        mut open_store: impl FnMut(volume::kv::Database) -> Result<MetadataStore>,
     ) -> Result<Self> {
         let allocator = Arc::clone(blob) as Arc<dyn contracts::OperationAllocator>;
         let mut attach = |role: MetadataRole| -> Result<Arc<MetadataStore>> {
-            let db = kv::Database::raw(Arc::clone(store), role.namespace())?;
+            let db = volume::kv::Database::raw(Arc::clone(store), role.namespace())?;
             Ok(Arc::new(
                 open_store(db)?
                     .with_operation_allocator(Arc::clone(&allocator))
@@ -420,7 +420,7 @@ mod tests {
         let pool = Pool::create_image(&path, 32 << 20, Limits::default()).unwrap();
         let raw = pool.raw_store();
         for expected in [b"metadata".as_slice(), b"system_metadata".as_slice()] {
-            let db = kv::Database::raw(Arc::clone(&raw), expected).unwrap();
+            let db = volume::kv::Database::raw(Arc::clone(&raw), expected).unwrap();
             MetadataStore::open_database(db)
                 .expect("pinned metadata namespace must be initialized on disk");
         }

@@ -10,17 +10,17 @@
 use super::common;
 
 use common::{
-    LiveRdbStack, PgTestClient, generate_rds_auth_token, mint_akia_key, mint_asia_sts_creds,
-    send_rds_data_request,
+    DataApiClient, LiveRdbStack, PgTestClient, generate_rds_auth_token, mint_akia_key,
+    mint_asia_sts_creds, send_rds_data_request,
 };
 use contracts::sqs::{CreateQueueReq, ReceiveMessageReq};
-use gamja_gw_rdb::{PgTlsMode, RdbGatewayConfig};
+use gamja_gateway::rdb::{PgTlsMode, RdbGatewayConfig};
 use pki::now_secs;
 use serde_json::json;
 
 #[test]
 fn sql_markers_ignore_protected_text_across_protocols() {
-    use gamja_gw_rdb::{
+    use gamja_gateway::rdb::{
         data_api::params::rewrite_named_sql,
         pgwire::sql_util::{count_positional_params, split_sql_statements},
     };
@@ -35,11 +35,14 @@ fn sql_markers_ignore_protected_text_across_protocols() {
     ] {
         let first = format!("SELECT :z::text, {protected} :_a2, :z, x:=:z, $3");
         let sql = format!(" ; {first} ; ; SELECT :_a2; ");
-        let (rewritten, names) = rewrite_named_sql(&sql);
+        assert!(rewrite_named_sql(&sql).is_err());
+        let named_sql =
+            format!(" ; SELECT :z::text, {protected} :_a2, :z, x:=:z ; ; SELECT :_a2; ");
+        let (rewritten, names) = rewrite_named_sql(&named_sql).unwrap();
         assert_eq!(names, ["z", "_a2"]);
         assert_eq!(
             rewritten,
-            format!(" ; SELECT $1::text, {protected} $2, $1, x:=$1, $3 ; ; SELECT $2; ")
+            format!(" ; SELECT $1::text, {protected} $2, $1, x:=$1 ; ; SELECT $2; ")
         );
         assert_eq!(count_positional_params(&sql).unwrap(), 3);
         assert_eq!(split_sql_statements(&sql), [first.as_str(), "SELECT :_a2"]);
@@ -48,7 +51,7 @@ fn sql_markers_ignore_protected_text_across_protocols() {
     for opener in ["'", "\"", "--", "/*", "/* nested /* */", "$$", "$tag$"] {
         for tail in ["한", ";"] {
             let sql = format!("SELECT {opener}:hidden $9 ; {tail}");
-            assert_eq!(rewrite_named_sql(&sql), (sql.clone(), vec![]));
+            assert_eq!(rewrite_named_sql(&sql).unwrap(), (sql.clone(), vec![]));
             assert_eq!(count_positional_params(&sql).unwrap(), 0);
             assert_eq!(split_sql_statements(&sql), [sql.as_str()]);
         }
@@ -57,12 +60,10 @@ fn sql_markers_ignore_protected_text_across_protocols() {
         let first = format!("SELECT {ident}, :param");
         let sql = format!("{first}; SELECT $1");
         assert_eq!(
-            rewrite_named_sql(&sql),
-            (
-                format!("SELECT {ident}, $1; SELECT $1"),
-                vec!["param".to_owned()]
-            )
+            rewrite_named_sql(&first).unwrap(),
+            (format!("SELECT {ident}, $1"), vec!["param".to_owned()])
         );
+        assert!(rewrite_named_sql(&sql).is_err());
         assert_eq!(count_positional_params(&first).unwrap(), 0);
         assert_eq!(count_positional_params(&sql).unwrap(), 1);
         assert_eq!(split_sql_statements(&sql), [first.as_str(), "SELECT $1"]);
@@ -73,7 +74,7 @@ fn sql_markers_ignore_protected_text_across_protocols() {
 #[test]
 fn sql_markers_keep_binding_order_and_validate_before_parse_allocation() {
     use contracts::rdb::RdbValue;
-    use gamja_gw_rdb::{
+    use gamja_gateway::rdb::{
         data_api::{
             params::{bind_parameters, rewrite_named_sql},
             types::SqlParameter,
@@ -85,7 +86,7 @@ fn sql_markers_keep_binding_order_and_validate_before_parse_allocation() {
         {"name":"a","value":{"longValue":1}}
     ]))
     .unwrap();
-    let (_, names) = rewrite_named_sql("SELECT :a,:b,:a");
+    let (_, names) = rewrite_named_sql("SELECT :a,:b,:a").unwrap();
     assert_eq!(
         bind_parameters(&names, &params).unwrap(),
         [RdbValue::Int8(1), RdbValue::Int8(2)]
@@ -96,7 +97,7 @@ fn sql_markers_keep_binding_order_and_validate_before_parse_allocation() {
             .message
             .contains(":a")
     );
-    let (_, positional) = rewrite_named_sql("SELECT $1,$2");
+    let (_, positional) = rewrite_named_sql("SELECT $1,$2").unwrap();
     assert_eq!(
         bind_parameters(&positional, &params).unwrap(),
         [RdbValue::Int8(2), RdbValue::Int8(1)]
@@ -112,75 +113,64 @@ fn sql_markers_keep_binding_order_and_validate_before_parse_allocation() {
 }
 
 #[tokio::test]
-async fn pgwire_scram_and_rds_iam_auth_conformance() {
+async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
     let stack = LiveRdbStack::start().await;
     let pg_addr = stack.gw.pg_addr();
-
-    // 0a. Edge mTLS listener rejects plaintext startup before database authentication.
-    let plain_err = PgTestClient::connect_plain(pg_addr, "postgres", "postgres", None)
+    let connect_tls = async |user: &str, pw: Option<&str>| {
+        PgTestClient::connect_tls(
+            pg_addr,
+            &stack.ca_pem,
+            &stack.edge_cert_pem,
+            &stack.edge_key_pem,
+            user,
+            "postgres",
+            pw,
+        )
         .await
-        .err()
-        .expect("plaintext startup must fail closed in edge_mtls mode");
-    assert_eq!(plain_err.0, "28000");
+    };
 
-    // 0b. Passwordless loopback bypass is permanently deleted: zero-password postgres MUST fail closed!
-    let no_pw_err = PgTestClient::connect_tls(
-        pg_addr,
-        &stack.ca_pem,
-        &stack.edge_cert_pem,
-        &stack.edge_key_pem,
-        "postgres",
-        "postgres",
-        None,
-    )
-    .await
-    .err()
-    .expect("passwordless loopback postgres login must fail closed");
-    assert_eq!(no_pw_err.0, "28P01");
+    // 0. Plaintext startup & passwordless loopback fail closed; SCRAM-SHA-256 + RDS IAM Auth.
+    assert_eq!(
+        PgTestClient::connect_plain(pg_addr, "postgres", "postgres", None)
+            .await
+            .err()
+            .expect("plaintext startup must fail closed in edge_mtls mode")
+            .0,
+        "28000"
+    );
+    assert_eq!(
+        connect_tls("postgres", None)
+            .await
+            .err()
+            .expect("passwordless loopback postgres login must fail closed")
+            .0,
+        "28P01"
+    );
 
-    // Bootstrap roles via authenticated IAM SigV4 `postgres` superuser over TLS.
-    let mut admin = stack.connect_postgres_iam("postgres").await;
-    let r1 = admin
-        .simple_query(
+    let mut client = stack.connect_postgres_iam("postgres").await;
+    client
+        .query_ok(
             "CREATE ROLE scram_user WITH LOGIN PASSWORD 'super-secret-pw'; \
              CREATE ROLE iam_user WITH LOGIN; \
              GRANT rds_iam TO iam_user;",
         )
         .await;
-    assert!(r1.error_sqlstate.is_none(), "setup failed: {r1:?}");
+    let mut scram_ok = connect_tls("scram_user", Some("super-secret-pw"))
+        .await
+        .expect("SCRAM-SHA-256 valid login");
+    assert_eq!(
+        scram_ok.query_ok("SELECT 42 AS answer").await.rows,
+        vec![vec![Some("42".into())]]
+    );
+    assert_eq!(
+        connect_tls("scram_user", Some("wrong-pw"))
+            .await
+            .err()
+            .expect("wrong SCRAM password must fail")
+            .0,
+        "28P01"
+    );
 
-    // 1. SCRAM-SHA-256 valid password succeeds over Edge mTLS TCP :5432.
-    let mut scram_ok = PgTestClient::connect_tls(
-        pg_addr,
-        &stack.ca_pem,
-        &stack.edge_cert_pem,
-        &stack.edge_key_pem,
-        "scram_user",
-        "postgres",
-        Some("super-secret-pw"),
-    )
-    .await
-    .expect("SCRAM-SHA-256 valid login");
-    let ping = scram_ok.simple_query("SELECT 42 AS answer").await;
-    assert_eq!(ping.rows, vec![vec![Some("42".into())]]);
-
-    // 2. SCRAM-SHA-256 invalid password fails closed with SQLSTATE 28P01.
-    let bad_pw = PgTestClient::connect_tls(
-        pg_addr,
-        &stack.ca_pem,
-        &stack.edge_cert_pem,
-        &stack.edge_key_pem,
-        "scram_user",
-        "postgres",
-        Some("wrong-pw"),
-    )
-    .await
-    .err()
-    .expect("wrong SCRAM password must fail");
-    assert_eq!(bad_pw.0, "28P01");
-
-    // 3. AWS RDS IAM Auth (`rds-db:connect`) over TLS (`SSLRequest` -> 'S'):
-    //    (a) AKIA... static IAM key authorized for rds-db:connect
     let authority = stack.authority();
     let allow_connect_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"rds-db:connect","Resource":"arn:aws:rds-db:us-east-1:root:dbuser:default/iam_user"}]}"#;
     let (akia, akia_secret) = mint_akia_key(&authority, "rds-iam-akia", allow_connect_policy).await;
@@ -196,23 +186,14 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
         now,
         900,
     );
-    let mut iam_akia = PgTestClient::connect_tls(
-        pg_addr,
-        &stack.ca_pem,
-        &stack.edge_cert_pem,
-        &stack.edge_key_pem,
-        "iam_user",
-        "postgres",
-        Some(&akia_tok),
-    )
-    .await
-    .expect("AKIA rds-db:connect over TLS must succeed");
-    let res = iam_akia.simple_query("SELECT 7 AS lucky").await;
-    assert_eq!(res.rows, vec![vec![Some("7".into())]]);
+    let mut iam_akia = connect_tls("iam_user", Some(&akia_tok))
+        .await
+        .expect("AKIA rds-db:connect over TLS must succeed");
+    assert_eq!(
+        iam_akia.query_ok("SELECT 7 AS lucky").await.rows,
+        vec![vec![Some("7".into())]]
+    );
 
-    //    (b) ASIA... STS temporary credentials with X-Amz-Security-Token
-    //        The role policy uses the canonical `arn:gamja:` spelling with the AWS account alias:
-    //        the gateway authorizes the canonical `arn:gamja:rds-db:` resource for both spellings.
     let gamja_connect_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"rds-db:connect","Resource":"arn:gamja:rds-db:us-east-1:000000000000:dbuser:default/iam_user"}]}"#;
     let (asia, asia_secret, asia_session_tok) =
         mint_asia_sts_creds(&authority, "rds-iam-sts-role", gamja_connect_policy).await;
@@ -227,200 +208,127 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
         now,
         600,
     );
-    let mut iam_asia = PgTestClient::connect_tls(
-        pg_addr,
-        &stack.ca_pem,
-        &stack.edge_cert_pem,
-        &stack.edge_key_pem,
-        "iam_user",
-        "postgres",
-        Some(&asia_tok),
-    )
-    .await
-    .expect("ASIA STS rds-db:connect over TLS must succeed");
+    let mut iam_asia = connect_tls("iam_user", Some(&asia_tok))
+        .await
+        .expect("ASIA STS rds-db:connect over TLS must succeed");
     assert_eq!(
-        iam_asia.simple_query("SELECT 'sts-ok'").await.rows,
+        iam_asia.query_ok("SELECT 'sts-ok'").await.rows,
         vec![vec![Some("sts-ok".into())]]
     );
-
-    //    (c) Fail-closed checks: expires > 900s, already-expired token, wrong DBUser, invalid sig, denied IAM caller.
-    let over_900 = generate_rds_auth_token(
-        &host_port,
-        "us-east-1",
-        "iam_user",
-        &akia,
-        &akia_secret,
-        None,
-        now,
-        901,
-    );
-    let err_over = PgTestClient::connect_tls(
-        pg_addr,
-        &stack.ca_pem,
-        &stack.edge_cert_pem,
-        &stack.edge_key_pem,
-        "iam_user",
-        "postgres",
-        Some(&over_900),
-    )
-    .await
-    .err()
-    .unwrap();
-    assert_eq!(err_over.0, "28P01");
-
-    let expired = generate_rds_auth_token(
-        &host_port,
-        "us-east-1",
-        "iam_user",
-        &akia,
-        &akia_secret,
-        None,
-        now.saturating_sub(1200),
-        300,
-    );
-    let err_exp = PgTestClient::connect_tls(
-        pg_addr,
-        &stack.ca_pem,
-        &stack.edge_cert_pem,
-        &stack.edge_key_pem,
-        "iam_user",
-        "postgres",
-        Some(&expired),
-    )
-    .await
-    .err()
-    .unwrap();
-    assert_eq!(err_exp.0, "28P01");
-
-    let wrong_user = generate_rds_auth_token(
-        &host_port,
-        "us-east-1",
-        "other_user",
-        &akia,
-        &akia_secret,
-        None,
-        now,
-        300,
-    );
-    let err_user = PgTestClient::connect_tls(
-        pg_addr,
-        &stack.ca_pem,
-        &stack.edge_cert_pem,
-        &stack.edge_key_pem,
-        "iam_user",
-        "postgres",
-        Some(&wrong_user),
-    )
-    .await
-    .err()
-    .unwrap();
-    assert_eq!(err_user.0, "28P01");
 
     let mut tampered = akia_tok.clone();
     tampered.pop();
     tampered.push(if akia_tok.ends_with('a') { 'b' } else { 'a' });
-    let err_sig = PgTestClient::connect_tls(
-        pg_addr,
-        &stack.ca_pem,
-        &stack.edge_cert_pem,
-        &stack.edge_key_pem,
-        "iam_user",
-        "postgres",
-        Some(&tampered),
-    )
-    .await
-    .err()
-    .unwrap();
-    assert_eq!(err_sig.0, "28P01");
-
     let deny_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#;
     let (denied_ak, denied_sk) = mint_akia_key(&authority, "rds-iam-denied", deny_policy).await;
-    let denied_tok = generate_rds_auth_token(
-        &host_port,
-        "us-east-1",
-        "iam_user",
-        &denied_ak,
-        &denied_sk,
-        None,
-        now,
-        300,
-    );
-    let err_authz = PgTestClient::connect_tls(
-        pg_addr,
-        &stack.ca_pem,
-        &stack.edge_cert_pem,
-        &stack.edge_key_pem,
-        "iam_user",
-        "postgres",
-        Some(&denied_tok),
-    )
-    .await
-    .err()
-    .unwrap();
-    assert_eq!(err_authz.0, "28000");
-
-    stack.shutdown().await;
-}
-
-#[tokio::test]
-async fn pgwire_extended_mvcc_pgvector_outbox_branch_and_copy() {
-    let stack = LiveRdbStack::start().await;
-
-    let mut client = stack.connect_postgres_iam("postgres").await;
+    for (tok, want) in [
+        (
+            generate_rds_auth_token(
+                &host_port,
+                "us-east-1",
+                "iam_user",
+                &akia,
+                &akia_secret,
+                None,
+                now,
+                901,
+            ),
+            "28P01",
+        ),
+        (
+            generate_rds_auth_token(
+                &host_port,
+                "us-east-1",
+                "iam_user",
+                &akia,
+                &akia_secret,
+                None,
+                now.saturating_sub(1200),
+                300,
+            ),
+            "28P01",
+        ),
+        (
+            generate_rds_auth_token(
+                &host_port,
+                "us-east-1",
+                "other_user",
+                &akia,
+                &akia_secret,
+                None,
+                now,
+                300,
+            ),
+            "28P01",
+        ),
+        (tampered, "28P01"),
+        (
+            generate_rds_auth_token(
+                &host_port,
+                "us-east-1",
+                "iam_user",
+                &denied_ak,
+                &denied_sk,
+                None,
+                now,
+                300,
+            ),
+            "28000",
+        ),
+    ] {
+        assert_eq!(
+            connect_tls("iam_user", Some(&tok)).await.err().unwrap().0,
+            want
+        );
+    }
 
     // 1. Create database, extensions, table, and pgvector HNSW index.
-    let ddl = client
-        .simple_query(
-            "CREATE DATABASE prod; \
-             CREATE EXTENSION IF NOT EXISTS vector; \
-             CREATE EXTENSION IF NOT EXISTS aws_sqs;",
-        )
+    client
+        .query_ok("CREATE DATABASE prod; CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS aws_sqs;")
         .await;
-    assert!(ddl.error_sqlstate.is_none(), "{ddl:?}");
-
     let mut prod = stack.connect_postgres_iam("prod").await;
-    let tbl = prod
-        .simple_query(
-            "CREATE TABLE items (id INT PRIMARY KEY, label TEXT NOT NULL, emb vector(3)); \
-             CREATE INDEX items_emb_hnsw ON items USING hnsw (emb vector_l2_ops);",
-        )
+    prod.query_ok("CREATE TABLE items (id INT PRIMARY KEY, label TEXT NOT NULL, emb vector(3)); CREATE INDEX items_emb_hnsw ON items USING hnsw (emb vector_l2_ops);")
         .await;
-    assert!(tbl.error_sqlstate.is_none(), "{tbl:?}");
 
     // 2. pg_catalog & information_schema introspection.
-    let cat = prod
-        .simple_query("SELECT relname FROM pg_catalog.pg_class WHERE relname = 'items'")
-        .await;
-    assert!(cat.error_sqlstate.is_none(), "{cat:?}");
-    assert_eq!(cat.rows, vec![vec![Some("items".into())]]);
-
-    let info_tbl = prod
-        .simple_query("SELECT table_name FROM information_schema.tables WHERE table_name = 'items'")
-        .await;
-    assert!(info_tbl.error_sqlstate.is_none(), "{info_tbl:?}");
-    assert_eq!(info_tbl.rows, vec![vec![Some("items".into())]]);
-
-    let info = prod
-        .simple_query(
-            "SELECT column_name FROM information_schema.columns WHERE table_name = 'items'",
+    assert_eq!(
+        prod.query_ok("SELECT relname FROM pg_catalog.pg_class WHERE relname = 'items'")
+            .await
+            .rows,
+        vec![vec![Some("items".into())]]
+    );
+    assert_eq!(
+        prod.query_ok(
+            "SELECT table_name FROM information_schema.tables WHERE table_name = 'items'"
         )
-        .await;
-    assert!(info.error_sqlstate.is_none(), "{info:?}");
-    assert!(info.rows.len() >= 3);
+        .await
+        .rows,
+        vec![vec![Some("items".into())]]
+    );
+    assert!(
+        prod.query_ok(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'items'"
+        )
+        .await
+        .rows
+        .len()
+            >= 3
+    );
 
     // 3. Extended Query (Parse/Bind/Describe/Execute/Sync) with $1, $2 parameters + binary int4!
     let id1 = 1i32.to_be_bytes();
-    let ext_ins = prod
-        .extended_query(
+    assert!(
+        prod.extended_query(
             "INSERT INTO items (id, label, emb) VALUES ($1, $2, '[1.0, 0.0, 0.0]'::vector(3))",
             &[23, 25],
             &[Some(&id1), Some(b"alpha")],
             &[1, 0],
-            &[0],
+            &[0]
         )
-        .await;
-    assert!(ext_ins.error_sqlstate.is_none(), "{ext_ins:?}");
-
+        .await
+        .error_sqlstate
+        .is_none()
+    );
     let ext_sel = prod
         .extended_query(
             "SELECT id, label FROM items WHERE id = $1",
@@ -430,10 +338,9 @@ async fn pgwire_extended_mvcc_pgvector_outbox_branch_and_copy() {
             &[0],
         )
         .await;
-    assert!(ext_sel.error_sqlstate.is_none(), "{ext_sel:?}");
     assert_eq!(
-        ext_sel.rows,
-        vec![vec![Some("1".into()), Some("alpha".into())]]
+        (ext_sel.error_sqlstate, ext_sel.rows),
+        (None, vec![vec![Some("1".into()), Some("alpha".into())]])
     );
 
     // 4. Interactive MVCC (BEGIN / SAVEPOINT / ROLLBACK TO / COMMIT) + aws_sqs outbox!
@@ -445,47 +352,17 @@ async fn pgwire_extended_mvcc_pgvector_outbox_branch_and_copy() {
         })
         .await
         .unwrap();
-
-    assert_eq!(prod.simple_query("BEGIN").await.tx_status, b'T');
-    assert!(
-        prod.simple_query(
-            "INSERT INTO items (id, label, emb) VALUES (2, 'beta', '[0.0, 1.0, 0.0]'::vector(3))"
-        )
-        .await
-        .error_sqlstate
-        .is_none()
-    );
-    assert!(
-        prod.simple_query("SAVEPOINT sp1")
-            .await
-            .error_sqlstate
-            .is_none()
-    );
-    assert!(
-        prod.simple_query(
-            "INSERT INTO items (id, label, emb) VALUES (99, 'rolled-back', '[0.0, 0.0, 1.0]'::vector(3))"
-        )
-        .await
-        .error_sqlstate
-        .is_none()
-    );
-    assert!(
-        prod.simple_query("ROLLBACK TO SAVEPOINT sp1")
-            .await
-            .error_sqlstate
-            .is_none()
-    );
-    let outbox_sql = format!(
-        "SELECT aws_sqs.send_message('{}', 'pgwire-tx-event')",
-        q.queue_url
-    );
-    assert!(
-        prod.simple_query(&outbox_sql)
-            .await
-            .error_sqlstate
-            .is_none()
-    );
-    assert_eq!(prod.simple_query("COMMIT").await.tx_status, b'I');
+    assert_eq!(prod.query_ok("BEGIN").await.tx_status, b'T');
+    for sql in [
+        "INSERT INTO items (id, label, emb) VALUES (2, 'beta', '[0.0, 1.0, 0.0]'::vector(3))".to_owned(),
+        "SAVEPOINT sp1".to_owned(),
+        "INSERT INTO items (id, label, emb) VALUES (99, 'rolled-back', '[0.0, 0.0, 1.0]'::vector(3))".to_owned(),
+        "ROLLBACK TO SAVEPOINT sp1".to_owned(),
+        format!("SELECT aws_sqs.send_message('{}', 'pgwire-tx-event')", q.queue_url),
+    ] {
+        prod.query_ok(&sql).await;
+    }
+    assert_eq!(prod.query_ok("COMMIT").await.tx_status, b'I');
 
     let recv = sqs
         .receive_message(&ReceiveMessageReq {
@@ -495,69 +372,45 @@ async fn pgwire_extended_mvcc_pgvector_outbox_branch_and_copy() {
         })
         .await
         .unwrap();
-    assert_eq!(recv.messages.len(), 1);
-    assert_eq!(recv.messages[0].body, "pgwire-tx-event");
-
-    // Verify rolled-back savepoint row 99 does NOT exist, while 1 and 2 DO exist.
-    let all_rows = prod
-        .simple_query("SELECT id, label FROM items ORDER BY id ASC")
-        .await;
     assert_eq!(
-        all_rows.rows,
+        (recv.messages.len(), recv.messages[0].body.as_str()),
+        (1, "pgwire-tx-event")
+    );
+    assert_eq!(
+        prod.query_ok("SELECT id, label FROM items ORDER BY id ASC")
+            .await
+            .rows,
         vec![
             vec![Some("1".into()), Some("alpha".into())],
-            vec![Some("2".into()), Some("beta".into())],
+            vec![Some("2".into()), Some("beta".into())]
         ]
     );
 
     // 5. pgvector `<->` (L2) and `<=>` (cosine) nearest-neighbor ordering.
-    let nn = prod
-        .simple_query(
-            "SELECT id, emb <-> '[0.9, 0.1, 0.0]'::vector(3) AS l2, \
-             emb <=> '[0.9, 0.1, 0.0]'::vector(3) AS cos \
-             FROM items ORDER BY emb <-> '[0.9, 0.1, 0.0]'::vector(3) ASC LIMIT 1",
-        )
-        .await;
-    assert!(nn.error_sqlstate.is_none(), "{nn:?}");
+    let nn = prod.query_ok("SELECT id, emb <-> '[0.9, 0.1, 0.0]'::vector(3) AS l2, emb <=> '[0.9, 0.1, 0.0]'::vector(3) AS cos FROM items ORDER BY emb <-> '[0.9, 0.1, 0.0]'::vector(3) ASC LIMIT 1").await;
     assert_eq!(nn.rows[0][0], Some("1".into()));
 
     // 6. 0ms COW SQL branching (`CREATE DATABASE pr_123 TEMPLATE prod`) + AS OF SYSTEM TIME!
-    let branch_ddl = prod
-        .simple_query("CREATE DATABASE pr_123 TEMPLATE prod")
-        .await;
-    assert!(branch_ddl.error_sqlstate.is_none(), "{branch_ddl:?}");
-
+    prod.query_ok("CREATE DATABASE pr_123 TEMPLATE prod").await;
     let mut pr_branch = stack.connect_postgres_iam("pr_123").await;
-    assert!(
-        pr_branch
-            .simple_query(
-                "INSERT INTO items (id, label, emb) VALUES (3, 'branch-only', '[0.0, 0.0, 1.0]'::vector(3))"
-            )
-            .await
-            .error_sqlstate
-            .is_none()
-    );
+    pr_branch.query_ok("INSERT INTO items (id, label, emb) VALUES (3, 'branch-only', '[0.0, 0.0, 1.0]'::vector(3))").await;
     assert_eq!(
         pr_branch
-            .simple_query("SELECT id FROM items ORDER BY id ASC")
+            .query_ok("SELECT id FROM items ORDER BY id ASC")
             .await
             .rows
             .len(),
         3
     );
-    // `prod` remains untouched (2 rows)!
     assert_eq!(
-        prod.simple_query("SELECT id FROM items ORDER BY id ASC")
+        prod.query_ok("SELECT id FROM items ORDER BY id ASC")
             .await
             .rows
             .len(),
         2
     );
-    // Time-travel `AS OF SYSTEM TIME 0` syntax executes cleanly.
-    let as_of = prod
-        .simple_query("SELECT id FROM items AS OF SYSTEM TIME 1000000")
+    prod.query_ok("SELECT id FROM items AS OF SYSTEM TIME 1000000")
         .await;
-    assert!(as_of.error_sqlstate.is_none(), "{as_of:?}");
 
     // 7. COPY IN / COPY OUT full PostgreSQL wire round-trip.
     let copy_in = prod
@@ -566,15 +419,17 @@ async fn pgwire_extended_mvcc_pgvector_outbox_branch_and_copy() {
             b"10\tgamma\n11\tdelta\n\\.\n",
         )
         .await;
-    assert!(copy_in.error_sqlstate.is_none(), "{copy_in:?}");
-    assert_eq!(copy_in.tags, vec!["COPY 2".to_owned()]);
-
+    assert_eq!(
+        (copy_in.error_sqlstate, copy_in.tags),
+        (None, vec!["COPY 2".to_owned()])
+    );
     let (copy_out_bytes, copy_out_resp) = prod.copy_out("COPY items (id, label) TO STDOUT").await;
-    assert!(copy_out_resp.error_sqlstate.is_none(), "{copy_out_resp:?}");
-    assert_eq!(copy_out_resp.tags, vec!["COPY 4".to_owned()]);
+    assert_eq!(
+        (copy_out_resp.error_sqlstate, copy_out_resp.tags),
+        (None, vec!["COPY 4".to_owned()])
+    );
     let exported = String::from_utf8(copy_out_bytes).unwrap();
-    assert!(exported.contains("10\tgamma\n"));
-    assert!(exported.contains("11\tdelta\n"));
+    assert!(exported.contains("10\tgamma\n") && exported.contains("11\tdelta\n"));
 
     stack.shutdown().await;
 }
@@ -595,246 +450,152 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
         mint_asia_sts_creds(&authority, "rds-data-sts-role", &allow_data_policy).await;
     stack.sync_gw_authz();
 
-    // 1. Create table via ExecuteStatement.
-    let (st, _, _) = send_rds_data_request(
+    let akia_cli = DataApiClient::new(&stack, resource_arn, secret_arn, &akia, &akia_sk, None);
+    let asia_cli = DataApiClient::new(
         &stack,
-        stack.gw.data_api_addr(),
-        "/Execute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "postgres",
-            "sql": "CREATE TABLE accounts (id INT PRIMARY KEY, owner TEXT NOT NULL, balance INT NOT NULL)"
-        }),
-        &akia,
-        &akia_sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 200);
-
-    // 2. BeginTransaction -> ExecuteStatement (named params + includeResultMetadata) -> BatchExecuteStatement -> CommitTransaction.
-    let (st, _, begin_json) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/BeginTransaction",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "postgres"
-        }),
+        resource_arn,
+        secret_arn,
         &asia,
         &asia_sk,
         Some(&asia_tok),
-    )
-    .await;
+    );
+
+    // 1. Create table via ExecuteStatement.
+    akia_cli
+        .exec_ok(
+            "CREATE TABLE accounts (id INT PRIMARY KEY, owner TEXT NOT NULL, balance INT NOT NULL)",
+        )
+        .await;
+
+    // 2. BeginTransaction -> ExecuteStatement (named params) -> BatchExecuteStatement -> CommitTransaction.
+    let (st, _, begin_json) = asia_cli.begin_tx().await;
     assert_eq!(st, 200);
     let tx_id = begin_json["transactionId"].as_str().unwrap().to_owned();
     assert!(tx_id.starts_with("tx-"));
 
-    let (st, _, ins_json) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/Execute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "postgres",
-            "transactionId": tx_id,
-            "sql": "INSERT INTO accounts (id, owner, balance) VALUES (:id, :owner, :bal)",
-            "parameters": [
-                {"name": "id", "value": {"longValue": 1}},
-                {"name": "owner", "value": {"stringValue": "alice"}},
-                {"name": "bal", "value": {"longValue": 500}}
-            ]
-        }),
-        &asia,
-        &asia_sk,
-        Some(&asia_tok),
-    )
-    .await;
-    assert_eq!(st, 200);
-    assert_eq!(ins_json["numberOfRecordsUpdated"], 1);
-
-    let (st, _, batch_json) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/BatchExecute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "postgres",
-            "transactionId": tx_id,
-            "sql": "INSERT INTO accounts (id, owner, balance) VALUES (:id, :owner, :bal)",
-            "parameterSets": [
-                [
-                    {"name": "id", "value": {"longValue": 2}},
-                    {"name": "owner", "value": {"stringValue": "bob"}},
-                    {"name": "bal", "value": {"longValue": 300}}
-                ],
-                [
-                    {"name": "id", "value": {"longValue": 3}},
-                    {"name": "owner", "value": {"stringValue": "carol"}},
-                    {"name": "bal", "value": {"longValue": 700}}
+    let (st, _, ins_json) = asia_cli
+        .execute(
+            "INSERT INTO accounts (id, owner, balance) VALUES (:id, :owner, :bal)",
+            json!({
+                "transactionId": tx_id,
+                "parameters": [
+                    {"name": "id", "value": {"longValue": 1}},
+                    {"name": "owner", "value": {"stringValue": "alice"}},
+                    {"name": "bal", "value": {"longValue": 500}}
                 ]
-            ]
-        }),
-        &asia,
-        &asia_sk,
-        Some(&asia_tok),
-    )
-    .await;
-    assert_eq!(st, 200);
-    assert_eq!(batch_json["updateResults"].as_array().unwrap().len(), 2);
+            }),
+        )
+        .await;
+    assert_eq!((st, &ins_json["numberOfRecordsUpdated"]), (200, &json!(1)));
 
-    let (st, _, commit_json) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/CommitTransaction",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "transactionId": tx_id
-        }),
-        &asia,
-        &asia_sk,
-        Some(&asia_tok),
-    )
-    .await;
-    assert_eq!(st, 200);
-    assert_eq!(commit_json["transactionStatus"], "Transaction Committed");
+    let (st, _, batch_json) = asia_cli
+        .call(
+            "/BatchExecute",
+            &json!({
+                "resourceArn": resource_arn, "secretArn": secret_arn, "database": "postgres",
+                "transactionId": tx_id,
+                "sql": "INSERT INTO accounts (id, owner, balance) VALUES (:id, :owner, :bal)",
+                "parameterSets": [
+                    [{"name": "id", "value": {"longValue": 2}}, {"name": "owner", "value": {"stringValue": "bob"}}, {"name": "bal", "value": {"longValue": 300}}],
+                    [{"name": "id", "value": {"longValue": 3}}, {"name": "owner", "value": {"stringValue": "carol"}}, {"name": "bal", "value": {"longValue": 700}}]
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(
+        (st, batch_json["updateResults"].as_array().unwrap().len()),
+        (200, 2)
+    );
+
+    let (st, _, commit_json) = asia_cli.finish_tx("/CommitTransaction", &tx_id).await;
+    assert_eq!(
+        (st, &commit_json["transactionStatus"]),
+        (200, &json!("Transaction Committed"))
+    );
 
     // 3. Query with includeResultMetadata + AWS Field records AND formatRecordsAs: "JSON".
-    let (st, _, sel_records) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/Execute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "postgres",
-            "includeResultMetadata": true,
-            "sql": "SELECT id, owner, balance FROM accounts WHERE balance >= :min_bal ORDER BY id ASC",
-            "parameters": [{"name": "min_bal", "value": {"longValue": 500}}]
-        }),
-        &akia,
-        &akia_sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 200);
-    assert_eq!(sel_records["columnMetadata"].as_array().unwrap().len(), 3);
+    let (st, _, sel_records) = akia_cli
+        .execute(
+            "SELECT id, owner, balance FROM accounts WHERE balance >= :min_bal ORDER BY id ASC",
+            json!({"includeResultMetadata": true, "parameters": [{"name": "min_bal", "value": {"longValue": 500}}]}),
+        )
+        .await;
+    assert_eq!(
+        (st, sel_records["columnMetadata"].as_array().unwrap().len()),
+        (200, 3)
+    );
     let recs = sel_records["records"].as_array().unwrap();
-    assert_eq!(recs.len(), 2);
-    assert_eq!(recs[0][1]["stringValue"], "alice");
-    assert_eq!(recs[1][1]["stringValue"], "carol");
+    assert_eq!(
+        (
+            recs.len(),
+            &recs[0][1]["stringValue"],
+            &recs[1][1]["stringValue"]
+        ),
+        (2, &json!("alice"), &json!("carol"))
+    );
 
-    let (st, _, sel_json_fmt) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/Execute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "postgres",
-            "formatRecordsAs": "JSON",
-            "sql": "SELECT id, owner, balance FROM accounts ORDER BY id ASC"
-        }),
-        &akia,
-        &akia_sk,
-        None,
-    )
-    .await;
+    let (st, _, sel_json_fmt) = akia_cli
+        .execute(
+            "SELECT id, owner, balance FROM accounts ORDER BY id ASC",
+            json!({"formatRecordsAs": "JSON"}),
+        )
+        .await;
     assert_eq!(st, 200);
     let parsed_rows: serde_json::Value =
         serde_json::from_str(sel_json_fmt["formattedRecords"].as_str().unwrap()).unwrap();
-    assert_eq!(parsed_rows.as_array().unwrap().len(), 3);
-    assert_eq!(parsed_rows[1]["owner"], "bob");
-    assert_eq!(parsed_rows[1]["balance"], 300);
+    assert_eq!(
+        (
+            parsed_rows.as_array().unwrap().len(),
+            &parsed_rows[1]["owner"],
+            &parsed_rows[1]["balance"]
+        ),
+        (3, &json!("bob"), &json!(300))
+    );
 
     // 4. BeginTransaction -> INSERT -> RollbackTransaction verifies rollback.
-    let (st, _, rb_begin) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/BeginTransaction",
-        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "database": "postgres"}),
-        &akia,
-        &akia_sk,
-        None,
-    )
-    .await;
+    let (st, _, rb_begin) = akia_cli.begin_tx().await;
     assert_eq!(st, 200);
     let rb_tx = rb_begin["transactionId"].as_str().unwrap();
-    let (st, _, _) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/Execute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "postgres",
-            "transactionId": rb_tx,
-            "sql": "INSERT INTO accounts (id, owner, balance) VALUES (99, 'ghost', 0)"
-        }),
-        &akia,
-        &akia_sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 200);
-    let (st, _, rb_done) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/RollbackTransaction",
-        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": rb_tx}),
-        &akia,
-        &akia_sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 200);
-    assert_eq!(rb_done["transactionStatus"], "Rollback Complete");
-
-    let (st, _, after_rb) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/Execute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "postgres",
-            "formatRecordsAs": "JSON",
-            "sql": "SELECT id FROM accounts WHERE id = 99"
-        }),
-        &akia,
-        &akia_sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 200);
-    assert_eq!(after_rb["formattedRecords"], "[]");
+    assert_eq!(
+        akia_cli
+            .execute(
+                "INSERT INTO accounts (id, owner, balance) VALUES (99, 'ghost', 0)",
+                json!({"transactionId": rb_tx})
+            )
+            .await
+            .0,
+        200
+    );
+    let (st, _, rb_done) = akia_cli.finish_tx("/RollbackTransaction", rb_tx).await;
+    assert_eq!(
+        (st, &rb_done["transactionStatus"]),
+        (200, &json!("Rollback Complete"))
+    );
+    let (st, _, after_rb) = akia_cli
+        .execute(
+            "SELECT id FROM accounts WHERE id = 99",
+            json!({"formatRecordsAs": "JSON"}),
+        )
+        .await;
+    assert_eq!((st, &after_rb["formattedRecords"]), (200, &json!("[]")));
 
     // 5. Missing rds-data:* IAM permission fails closed with HTTP 403 AccessDeniedException.
     let deny_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#;
     let (denied_ak, denied_sk) = mint_akia_key(&authority, "rds-data-denied", deny_policy).await;
     stack.sync_gw_authz();
-    let (st, err_type, _) = send_rds_data_request(
+    let denied_cli = DataApiClient::new(
         &stack,
-        stack.gw.data_api_addr(),
-        "/Execute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "postgres",
-            "sql": "SELECT 1"
-        }),
+        resource_arn,
+        secret_arn,
         &denied_ak,
         &denied_sk,
         None,
-    )
-    .await;
-    assert_eq!(st, 403);
-    assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
+    );
+    let (st, err_type, _) = denied_cli.execute("SELECT 1", json!({})).await;
+    assert_eq!(
+        (st, err_type.as_deref()),
+        (403, Some("AccessDeniedException"))
+    );
 
     use gateway_kit::http::{
         ClusterTlsReloader,
@@ -1019,6 +780,7 @@ async fn rds_data_api_resolves_secret_arn_and_binds_db_user() {
 
 #[test]
 fn config_env_overrides_and_validation_rules() {
+    use gateway_kit::GatewayConfigSpec as _;
     let cfg = RdbGatewayConfig::from_env_with(|k| match k {
         "GAMJA_RDB_BIND" => Some("0.0.0.0:5432".into()),
         "GAMJA_RDB_DATA_API_BIND" => Some("0.0.0.0:8086".into()),
@@ -1088,7 +850,6 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
     )
     .await;
     let gw_b = stack.start_replica_gw().await;
-    let pod_a_addr = stack.gw.data_api_addr();
     let pod_b_addr = gw_b.data_api_addr();
     let authority = stack.authority();
 
@@ -1122,307 +883,185 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
         auth_b.authorizer().record_security_sync();
     }
 
-    // 1. BeginTransaction on Pod A targeting `database = "crosspod"`.
-    let (st, _, begin_json) = send_rds_data_request(
-        &stack,
-        pod_a_addr,
-        "/BeginTransaction",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "crosspod"
-        }),
-        &ak,
-        &sk,
-        None,
-    )
-    .await;
+    let mut pod_a = DataApiClient::new(&stack, resource_arn, secret_arn, &ak, &sk, None);
+    pod_a.database = "crosspod";
+    let mut pod_b = DataApiClient::new(&stack, resource_arn, secret_arn, &ak, &sk, None);
+    pod_b.addr = pod_b_addr;
+    pod_b.database = "crosspod";
+
+    // 1. BeginTransaction on Pod A -> Execute/Batch/Commit on Pod B without passing `database`.
+    let (st, _, begin_json) = pod_a.begin_tx().await;
     assert_eq!(st, 200, "begin on Pod A failed: {begin_json}");
     let tx_token = begin_json["transactionId"].as_str().unwrap().to_owned();
     assert!(tx_token.starts_with("tx-"));
 
-    // 2. ExecuteStatement on Pod B WITHOUT passing `database`: Pod B recovers `crosspod` from HMAC token!
-    let (st, _, exec_json) = send_rds_data_request(
-        &stack,
-        pod_b_addr,
-        "/Execute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "transactionId": tx_token,
-            "sql": "INSERT INTO ledger (id, label) VALUES (:id, :label)",
-            "parameters": [
-                {"name": "id", "value": {"longValue": 1}},
-                {"name": "label", "value": {"stringValue": "via-pod-b"}}
-            ]
-        }),
-        &ak,
-        &sk,
-        None,
-    )
-    .await;
+    let (st, _, exec_json) = pod_b
+        .call(
+            "/Execute",
+            &json!({
+                "resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": tx_token,
+                "sql": "INSERT INTO ledger (id, label) VALUES (:id, :label)",
+                "parameters": [{"name":"id","value":{"longValue":1}},{"name":"label","value":{"stringValue":"via-pod-b"}}]
+            }),
+        )
+        .await;
     assert_eq!(st, 200, "execute on Pod B failed: {exec_json}");
-
-    // 3. BatchExecuteStatement on Pod B within the same cross-pod transaction.
-    let (st, _, batch_json) = send_rds_data_request(
-        &stack,
-        pod_b_addr,
-        "/BatchExecute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "transactionId": tx_token,
-            "sql": "INSERT INTO ledger (id, label) VALUES (:id, :label)",
-            "parameterSets": [
-                [{"name": "id", "value": {"longValue": 2}}, {"name": "label", "value": {"stringValue": "batch-b1"}}],
-                [{"name": "id", "value": {"longValue": 3}}, {"name": "label", "value": {"stringValue": "batch-b2"}}]
-            ]
-        }),
-        &ak,
-        &sk,
-        None,
-    )
-    .await;
+    let (st, _, batch_json) = pod_b
+        .call(
+            "/BatchExecute",
+            &json!({
+                "resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": tx_token,
+                "sql": "INSERT INTO ledger (id, label) VALUES (:id, :label)",
+                "parameterSets": [
+                    [{"name":"id","value":{"longValue":2}},{"name":"label","value":{"stringValue":"batch-b1"}}],
+                    [{"name":"id","value":{"longValue":3}},{"name":"label","value":{"stringValue":"batch-b2"}}]
+                ]
+            }),
+        )
+        .await;
     assert_eq!(st, 200, "batch execute on Pod B failed: {batch_json}");
-
-    // 4. CommitTransaction on Pod B!
-    let (st, _, commit_json) = send_rds_data_request(
-        &stack,
-        pod_b_addr,
-        "/CommitTransaction",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "transactionId": tx_token
-        }),
-        &ak,
-        &sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 200, "commit on Pod B failed: {commit_json}");
-
-    // Verify all 3 rows are durably visible on Pod A!
-    let (st, _, sel_json) = send_rds_data_request(
-        &stack,
-        pod_a_addr,
-        "/Execute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "crosspod",
-            "sql": "SELECT id, label FROM ledger ORDER BY id ASC"
-        }),
-        &ak,
-        &sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 200, "select on Pod A failed: {sel_json}");
+    assert_eq!(
+        pod_b.finish_tx("/CommitTransaction", &tx_token).await.0,
+        200
+    );
+    let sel_json = pod_a
+        .exec_ok("SELECT id, label FROM ledger ORDER BY id ASC")
+        .await;
     assert_eq!(sel_json["records"].as_array().unwrap().len(), 3);
 
-    // 5. Cross-pod rollback (Begin on Pod B -> Insert on Pod A -> Rollback on Pod A).
-    let (st, _, rb_begin) = send_rds_data_request(
-        &stack,
-        pod_b_addr,
-        "/BeginTransaction",
-        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "database": "crosspod"}),
-        &ak,
-        &sk,
-        None,
-    )
-    .await;
+    // 2. Cross-pod rollback (Begin on Pod B -> Insert & Rollback on Pod A).
+    let (st, _, rb_begin) = pod_b.begin_tx().await;
     assert_eq!(st, 200);
     let rb_tok = rb_begin["transactionId"].as_str().unwrap();
-    let (st, _, _) = send_rds_data_request(
-        &stack,
-        pod_a_addr,
-        "/Execute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "transactionId": rb_tok,
-            "sql": "INSERT INTO ledger (id, label) VALUES (99, 'rolled-back')"
-        }),
-        &ak,
-        &sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 200);
-    let (st, _, _) = send_rds_data_request(
-        &stack,
-        pod_a_addr,
-        "/RollbackTransaction",
-        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": rb_tok}),
-        &ak,
-        &sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 200);
+    assert_eq!(
+        pod_a.call("/Execute", &json!({"resourceArn":resource_arn,"secretArn":secret_arn,"transactionId":rb_tok,"sql":"INSERT INTO ledger (id, label) VALUES (99, 'rolled-back')"})).await.0,
+        200
+    );
+    assert_eq!(pod_a.finish_tx("/RollbackTransaction", rb_tok).await.0, 200);
 
-    // Engine-owned settings must follow the transactionId across stateless gateways.
-    let (st, _, readonly_begin) = send_rds_data_request(
-        &stack,
-        pod_a_addr,
-        "/BeginTransaction",
-        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "database": "crosspod"}),
-        &ak,
-        &sk,
-        None,
-    )
-    .await;
+    // 3. Engine-owned settings follow transactionId across stateless gateways.
+    let (st, _, readonly_begin) = pod_a.begin_tx().await;
     assert_eq!(st, 200, "{readonly_begin}");
     let readonly = readonly_begin["transactionId"].as_str().unwrap();
-    for (addr, sql) in [
-        (pod_a_addr, "SET TRANSACTION READ ONLY"),
-        (pod_b_addr, "SET LOCAL statement_timeout = '1s'"),
+    for (cli, sql) in [
+        (&pod_a, "SET TRANSACTION READ ONLY"),
+        (&pod_b, "SET LOCAL statement_timeout = '1s'"),
     ] {
-        let (st, _, response) = send_rds_data_request(
-            &stack, addr, "/Execute",
-            &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": readonly, "sql": sql}),
-            &ak, &sk, None,
-        ).await;
-        assert_eq!(st, 200, "{sql}: {response}");
+        let (st, _, resp) = cli.call("/Execute", &json!({"resourceArn":resource_arn,"secretArn":secret_arn,"transactionId":readonly,"sql":sql})).await;
+        assert_eq!(st, 200, "{sql}: {resp}");
     }
-    let (st, _, response) = send_rds_data_request(
-        &stack, pod_a_addr, "/Execute",
-        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": readonly, "sql": "SHOW statement_timeout"}),
-        &ak, &sk, None,
-    ).await;
-    assert_eq!(st, 200, "{response}");
-    assert_eq!(response["records"][0][0]["stringValue"], "1000");
-    let (st, kind, response) = send_rds_data_request(
-        &stack, pod_b_addr, "/Execute",
-        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": readonly, "sql": "DELETE FROM ledger"}),
-        &ak, &sk, None,
-    ).await;
-    assert_eq!(st, 400, "{response}");
-    assert_eq!(kind.as_deref(), Some("DatabaseErrorException"));
-    assert!(response.to_string().contains("25006"), "{response}");
-    let (st, _, response) = send_rds_data_request(
-        &stack,
-        pod_b_addr,
-        "/RollbackTransaction",
-        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": readonly}),
-        &ak,
-        &sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 200, "{response}");
-    let read = cp_conn.simple_query("SELECT count(*) FROM ledger").await;
-    assert_eq!(read.rows, vec![vec![Some("3".into())]]);
+    let (st, _, resp) = pod_a.call("/Execute", &json!({"resourceArn":resource_arn,"secretArn":secret_arn,"transactionId":readonly,"sql":"SHOW statement_timeout"})).await;
+    assert_eq!(
+        (st, &resp["records"][0][0]["stringValue"]),
+        (200, &json!("1000"))
+    );
+    let (st, kind, resp) = pod_b.call("/Execute", &json!({"resourceArn":resource_arn,"secretArn":secret_arn,"transactionId":readonly,"sql":"DELETE FROM ledger"})).await;
+    assert_eq!((st, kind.as_deref()), (400, Some("DatabaseErrorException")));
+    assert!(resp.to_string().contains("25006"), "{resp}");
+    assert_eq!(
+        pod_b.finish_tx("/RollbackTransaction", readonly).await.0,
+        200
+    );
+    assert_eq!(
+        cp_conn
+            .simple_query("SELECT count(*) FROM ledger")
+            .await
+            .rows,
+        vec![vec![Some("3".into())]]
+    );
 
-    // PG wire applies only the engine's validated connection setting; LOCAL is not
-    // leaked into the connection and a plain SET in a rolled-back transaction is discarded.
-    let res = cp_conn.simple_query("SET statement_timeout = '2s'; BEGIN; SET LOCAL statement_timeout = 0; SHOW statement_timeout").await;
-    assert_eq!(res.rows, vec![vec![Some("0".into())]], "{res:?}");
-    let res = cp_conn
-        .simple_query("ROLLBACK; SHOW statement_timeout")
-        .await;
-    assert_eq!(res.rows, vec![vec![Some("2000".into())]], "{res:?}");
-    let res = cp_conn
-        .simple_query("BEGIN; SET statement_timeout = '3s'; COMMIT; SHOW statement_timeout")
-        .await;
-    assert_eq!(res.rows, vec![vec![Some("3000".into())]], "{res:?}");
-    let res = cp_conn
-        .simple_query("BEGIN; SET statement_timeout = '4s'; ROLLBACK; SHOW statement_timeout")
-        .await;
-    assert_eq!(res.rows, vec![vec![Some("3000".into())]], "{res:?}");
+    // 4. PG wire connection vs LOCAL setting scoping.
+    for (sql, want) in [
+        (
+            "SET statement_timeout = '2s'; BEGIN; SET LOCAL statement_timeout = 0; SHOW statement_timeout",
+            "0",
+        ),
+        ("ROLLBACK; SHOW statement_timeout", "2000"),
+        (
+            "BEGIN; SET statement_timeout = '3s'; COMMIT; SHOW statement_timeout",
+            "3000",
+        ),
+        (
+            "BEGIN; SET statement_timeout = '4s'; ROLLBACK; SHOW statement_timeout",
+            "3000",
+        ),
+    ] {
+        assert_eq!(
+            cp_conn.simple_query(sql).await.rows,
+            vec![vec![Some(want.into())]],
+            "{sql}"
+        );
+    }
 
-    // Tampered transactionId MUST fail closed with 400 BadRequestException.
+    // 5. Tampered transactionId fails closed with 400 BadRequestException.
     let mut tampered = tx_token.clone();
     let last = tampered.pop().unwrap();
     tampered.push(if last == 'a' { 'b' } else { 'a' });
-    let (st, err_type, _) = send_rds_data_request(
-        &stack,
-        pod_b_addr,
-        "/Execute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "transactionId": tampered,
-            "sql": "SELECT 1"
-        }),
-        &ak,
-        &sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 400);
-    assert_eq!(err_type.as_deref(), Some("BadRequestException"));
+    let (st, err_type, _) = pod_b.call("/Execute", &json!({"resourceArn":resource_arn,"secretArn":secret_arn,"transactionId":tampered,"sql":"SELECT 1"})).await;
+    assert_eq!(
+        (st, err_type.as_deref()),
+        (400, Some("BadRequestException"))
+    );
 
-    gw_b.shutdown().await.unwrap();
-    stack.shutdown().await;
-}
-
-#[tokio::test]
-async fn pgwire_statement_describe_cancellation_enters_failed_transaction() {
-    let stack = LiveRdbStack::start_with_shards(None, 4).await;
-    let mut client = stack.connect_postgres_iam("postgres").await;
-    let ddl = client
-        .simple_query("CREATE TABLE cancellation_docs (id INT PRIMARY KEY)")
-        .await;
-    assert!(ddl.error_sqlstate.is_none(), "{ddl:?}");
+    // 6. Statement describe cancellation enters failed transaction (57014 -> 25P02 -> ROLLBACK).
+    assert!(
+        su.simple_query("CREATE TABLE cancellation_docs (id INT PRIMARY KEY)")
+            .await
+            .error_sqlstate
+            .is_none()
+    );
     let values = (1..=512)
         .map(|id| format!("({id})"))
         .collect::<Vec<_>>()
         .join(",");
-    let insert = client
-        .simple_query(&format!("INSERT INTO cancellation_docs VALUES {values}"))
-        .await;
-    assert!(insert.error_sqlstate.is_none(), "{insert:?}");
-    let begin = client
+    assert!(
+        su.simple_query(&format!("INSERT INTO cancellation_docs VALUES {values}"))
+            .await
+            .error_sqlstate
+            .is_none()
+    );
+    let begin = su
         .simple_query(
             "BEGIN; INSERT INTO cancellation_docs VALUES (999); SET LOCAL statement_timeout = 1",
         )
         .await;
-    assert!(begin.error_sqlstate.is_none(), "{begin:?}");
-    assert_eq!(begin.tx_status, b'T');
-
-    // No pair can satisfy the non-indexable predicate. Its quadratic
-    // candidate evaluation crosses the 1 ms deadline without large output.
-    let canceled = client
+    assert_eq!(
+        (begin.error_sqlstate.as_deref(), begin.tx_status),
+        (None, b'T')
+    );
+    let canceled = su
         .describe_statement_pipeline(
             "SELECT a.id FROM cancellation_docs a JOIN cancellation_docs b ON a.id + b.id = 0",
         )
         .await;
     assert_eq!(
-        canceled.error_sqlstate.as_deref(),
-        Some("57014"),
-        "{canceled:?}"
+        (canceled.error_sqlstate.as_deref(), canceled.tx_status),
+        (Some("57014"), b'E')
     );
-    assert_eq!(canceled.tx_status, b'E');
     assert!(canceled.columns.is_empty() && canceled.rows.is_empty() && canceled.tags.is_empty());
-    let failed = client.extended_query("SELECT 1", &[], &[], &[], &[]).await;
+    let failed = su.extended_query("SELECT 1", &[], &[], &[], &[]).await;
     assert_eq!(
-        failed.error_sqlstate.as_deref(),
-        Some("25P02"),
-        "{failed:?}"
+        (failed.error_sqlstate.as_deref(), failed.tx_status),
+        (Some("25P02"), b'E')
     );
-    assert_eq!(failed.tx_status, b'E');
-    let rolled_back = client.simple_query("ROLLBACK").await;
-    assert!(rolled_back.error_sqlstate.is_none(), "{rolled_back:?}");
-    assert_eq!(rolled_back.tx_status, b'I');
-    let recovered = client
+    assert_eq!(su.simple_query("ROLLBACK").await.tx_status, b'I');
+    let recovered = su
         .simple_query("SELECT count(*) FROM cancellation_docs")
         .await;
-    assert!(recovered.error_sqlstate.is_none(), "{recovered:?}");
-    assert_eq!(recovered.rows, vec![vec![Some("512".into())]]);
-    assert_eq!(recovered.tx_status, b'I');
-    let dropped = client.simple_query("DROP TABLE cancellation_docs").await;
-    assert!(dropped.error_sqlstate.is_none(), "{dropped:?}");
-    drop(client);
-    stack.shutdown().await;
-}
+    assert_eq!(
+        (recovered.rows, recovered.tx_status),
+        (vec![vec![Some("512".into())]], b'I')
+    );
+    assert!(
+        su.simple_query("DROP TABLE cancellation_docs")
+            .await
+            .error_sqlstate
+            .is_none()
+    );
+    drop((cp_conn, su));
 
-#[tokio::test]
-async fn pg_tls_gateway_uses_bootstrapped_identity_and_admits_only_edge() {
-    let stack = LiveRdbStack::start().await;
-    let edge_gw = stack.start_replica_gw().await;
-    let edge_addr = edge_gw.pg_addr();
+    // 7. Edge mTLS gateway admits only PeerRole::Edge client certificates.
+    let edge_addr = gw_b.pg_addr();
     let edge_tok = stack.superuser_iam_token(edge_addr.port());
     let mut edge_client = PgTestClient::connect_tls(
         edge_addr,
@@ -1435,25 +1074,23 @@ async fn pg_tls_gateway_uses_bootstrapped_identity_and_admits_only_edge() {
     )
     .await
     .expect("PeerRole::Edge client must authenticate");
-    let resp = edge_client.simple_query("SELECT 1").await;
-    assert!(resp.error_message.is_none(), "{resp:?}");
-    assert_eq!(resp.rows, vec![vec![Some("1".to_string())]]);
+    assert_eq!(
+        edge_client.simple_query("SELECT 1").await.rows,
+        vec![vec![Some("1".into())]]
+    );
     drop(edge_client);
-
     assert!(
         PgTestClient::try_ssl_upgrade(edge_addr, &stack.ca_pem, None)
             .await
-            .is_err(),
-        "edge_mtls gateway must reject direct TLS client without client cert"
+            .is_err()
     );
     let (wrong_cert, wrong_key) = stack.wrong_role_client_pems();
     assert!(
-        PgTestClient::try_ssl_upgrade(edge_addr, &stack.ca_pem, Some((&wrong_cert, &wrong_key)),)
+        PgTestClient::try_ssl_upgrade(edge_addr, &stack.ca_pem, Some((&wrong_cert, &wrong_key)))
             .await
-            .is_err(),
-        "edge_mtls gateway must reject non-Edge client certificate"
+            .is_err()
     );
 
-    edge_gw.shutdown().await.unwrap();
+    gw_b.shutdown().await.unwrap();
     stack.shutdown().await;
 }

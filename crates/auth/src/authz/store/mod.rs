@@ -11,11 +11,11 @@ pub(crate) mod publication;
 mod resource;
 pub use resource::PolicyCondition;
 mod external_roles;
-mod listing;
 
 use super::types::{
-    ActorAuthority, MAX_AUTHZ_RECORD_BYTES, NamespaceCounts, NamespaceRecord, PolicyInput,
-    UpsertNamespaceInput, validate_optional_text,
+    ActorAuthority, MAX_AUTHZ_RECORD_BYTES, ManagedPolicyRecord, NamespaceCounts, NamespaceRecord,
+    PageResult, PolicyInput, ResourcePolicyRecord, RoleRecord, UpsertNamespaceInput,
+    validate_optional_text,
 };
 use crate::{
     cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate},
@@ -23,7 +23,7 @@ use crate::{
 };
 use contracts::{
     authz::{AuthzQuotas, MAX_AUTHZ_LIST_PAGE_SIZE, PolicyKind, validate_namespace},
-    table::PlatformTableClient,
+    table::{MAX_QUERY_LIMIT, PlatformTableClient},
 };
 use model::{ChunkId, Error, Result, time::now_secs};
 use serde::{Serialize, de::DeserializeOwned};
@@ -101,10 +101,23 @@ pub(super) fn load_u64_counter(store: &AuthTable, key: &str) -> Result<(u64, Opt
 }
 
 pub(super) fn condition_for(raw: Option<&Vec<u8>>) -> RecordCondition {
-    match raw {
-        Some(bytes) => RecordCondition::Revision(ChunkId::from_bytes(bytes)),
-        None => RecordCondition::Missing,
-    }
+    RecordCondition::from_raw(raw.map(Vec::as_slice))
+}
+
+pub(super) fn put_json<T: Serialize>(
+    key: impl Into<String>,
+    raw: Option<&[u8]>,
+    value: &T,
+) -> Result<AuthRecordMutation> {
+    Ok(AuthRecordMutation::put(
+        key,
+        RecordCondition::from_raw(raw),
+        encode_json(value)?,
+    ))
+}
+
+pub(super) fn delete_rev(key: impl Into<String>, raw: &[u8]) -> AuthRecordMutation {
+    AuthRecordMutation::delete(key, RecordCondition::Revision(ChunkId::from_bytes(raw)))
 }
 
 /// Fail-closed startup guard refusing legacy `auth/v1/rbac/policy` or `auth/v1/mapping/*` keys.
@@ -393,12 +406,7 @@ impl AuthzStore {
                 prev.updated_at = now;
                 return Ok(CasStep::Apply {
                     changes: vec![
-                        AuthRecordMutation::put(
-                            nkey.clone(),
-                            RecordCondition::Revision(ChunkId::from_bytes(&prev_raw)),
-                            encode_json(&prev)?,
-                        )
-                        .with_epoch(next_epoch),
+                        put_json(nkey.clone(), Some(&prev_raw), &prev)?.with_epoch(next_epoch),
                         epoch_mut,
                     ],
                     output: (prev, next_epoch),
@@ -429,17 +437,8 @@ impl AuthzStore {
                         condition_for(count_raw.as_ref()),
                         next_count.to_be_bytes().to_vec(),
                     ),
-                    AuthRecordMutation::put(
-                        nkey.clone(),
-                        RecordCondition::Missing,
-                        encode_json(&record)?,
-                    )
-                    .with_epoch(next_epoch),
-                    AuthRecordMutation::put(
-                        ckey.clone(),
-                        RecordCondition::Missing,
-                        encode_json(&NamespaceCounts::default())?,
-                    ),
+                    put_json(nkey.clone(), None, &record)?.with_epoch(next_epoch),
+                    put_json(ckey.clone(), None, &NamespaceCounts::default())?,
                     epoch_mut,
                 ],
                 output: (record, next_epoch),
@@ -487,12 +486,7 @@ impl AuthzStore {
             let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
             Ok(CasStep::Apply {
                 changes: vec![
-                    AuthRecordMutation::put(
-                        nkey.clone(),
-                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-                        encode_json(&record)?,
-                    )
-                    .with_epoch(next_epoch),
+                    put_json(nkey.clone(), Some(&raw), &record)?.with_epoch(next_epoch),
                     epoch_mut,
                 ],
                 output: (record, next_epoch),
@@ -545,18 +539,112 @@ impl AuthzStore {
                         condition_for(ns_count_raw.as_ref()),
                         next_count.to_be_bytes().to_vec(),
                     ),
-                    AuthRecordMutation::delete(
-                        nkey.clone(),
-                        RecordCondition::Revision(ChunkId::from_bytes(&ns_raw)),
-                    ),
-                    AuthRecordMutation::delete(
-                        ckey.clone(),
-                        RecordCondition::Revision(ChunkId::from_bytes(&counts_raw)),
-                    ),
+                    delete_rev(nkey.clone(), &ns_raw),
+                    delete_rev(ckey.clone(), &counts_raw),
                     epoch_mut,
                 ],
                 output: next_epoch,
             })
         })
+    }
+
+    pub fn list_namespaces(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<PageResult<NamespaceRecord>> {
+        self.list_prefixed(
+            &self.authz,
+            NS_PREFIX,
+            cursor.map(ns_key),
+            limit,
+            |rec: &NamespaceRecord| rec.namespace.clone(),
+        )
+    }
+
+    pub fn list_policies(
+        &self,
+        ns: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<PageResult<ManagedPolicyRecord>> {
+        validate_namespace(ns)?;
+        let prefix = format!("{NS_PREFIX}{ns}/policy/");
+        self.list_prefixed(
+            &self.authz,
+            &prefix,
+            cursor.map(|c| format!("{prefix}{c}")),
+            limit,
+            |rec: &ManagedPolicyRecord| rec.name.clone(),
+        )
+    }
+
+    pub fn list_roles(
+        &self,
+        ns: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<PageResult<RoleRecord>> {
+        validate_namespace(ns)?;
+        let prefix = format!("{NS_PREFIX}{ns}/role/");
+        self.list_prefixed(
+            &self.authz,
+            &prefix,
+            cursor.map(|c| format!("{prefix}{c}")),
+            limit,
+            |rec: &RoleRecord| rec.name.clone(),
+        )
+    }
+
+    pub fn list_resource_policies(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<PageResult<ResourcePolicyRecord>> {
+        self.list_prefixed(
+            &self.resources,
+            RESOURCE_S3_PREFIX,
+            cursor.map(|c| format!("{RESOURCE_S3_PREFIX}{c}")),
+            limit,
+            |rec: &ResourcePolicyRecord| rec.bucket.clone(),
+        )
+    }
+
+    pub fn list_policy_changes_since_epoch(
+        &self,
+        after_epoch: u64,
+        limit: usize,
+    ) -> Result<Vec<(String, u64)>> {
+        let rows = self.authz.list_since_epoch(after_epoch, limit)?;
+        Ok(rows.into_iter().map(|r| (r.key, r.epoch)).collect())
+    }
+
+    fn list_prefixed<T: DeserializeOwned>(
+        &self,
+        store: &AuthTable,
+        prefix: &str,
+        mut after: Option<String>,
+        limit: usize,
+        cursor_of: impl Fn(&T) -> String,
+    ) -> Result<PageResult<T>> {
+        let cap = self.effective_page_limit(limit);
+        let mut items = Vec::with_capacity(cap + 1);
+        while items.len() <= cap {
+            let batch_limit = (cap + 1 - items.len()).min(MAX_QUERY_LIMIT);
+            let (batch, next_cursor) =
+                store.list_records(prefix, after.as_deref(), batch_limit, decode_json::<T>)?;
+            items.extend(batch);
+            after = next_cursor;
+            if after.is_none() {
+                break;
+            }
+        }
+        let next_cursor = if items.len() > cap {
+            items.pop();
+            items.last().map(cursor_of)
+        } else {
+            None
+        };
+        Ok(PageResult { items, next_cursor })
     }
 }

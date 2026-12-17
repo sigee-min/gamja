@@ -7,7 +7,6 @@ mod cold_boot_blackout;
 mod common;
 mod console_auth_e2e;
 mod console_e2e;
-mod console_stateful;
 mod data_gateways;
 mod enrolled;
 mod native;
@@ -17,5 +16,6 @@ mod postgres;
 mod resp;
 mod signed_outbox;
 mod sqs_gateway;
+mod stack_bootstrap;
 
 pub(crate) use common::{cluster, stack_support};

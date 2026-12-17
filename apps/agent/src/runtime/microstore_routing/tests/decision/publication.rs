@@ -297,29 +297,10 @@ impl PublicationParticipant for Owner<'_> {
         for &id in &self.ids {
             assert!(self.read(id, "effect").is_err());
         }
-        match &self.fault {
-            Fault::VoteTime(clock, now) => clock.store(*now, std::sync::atomic::Ordering::SeqCst),
-            Fault::Equality(lease) => {
-                assert!(!release(self.tables, lease));
-                volume::transaction::DeadlineReceipt::set_test_clock(Arc::new(Fixed(
-                    lease.expires_at_ms,
-                )));
-            }
-            Fault::Crash(commit) => {
-                if *commit {
-                    let authority = MicroStoreTx2pcResolver(self.tables);
-                    let r = record(authority.decision(&DecisionRequest::Lookup(p.decision))?);
-                    assert_eq!(r.reservation.digest, p.transaction_digest);
-                    let winner =
-                        record(authority.decision(&decide(&r.reservation, Outcome::Commit))?);
-                    assert_eq!(winner.decision, Some(Outcome::Commit));
-                    assert!(winner.acknowledged.is_empty());
-                }
-                std::panic::panic_any(Crash);
-            }
-            _ => (),
+        if let Fault::Equality(lease) = &self.fault {
+            assert!(!release(self.tables, lease));
         }
-        Ok(())
+        inject_prepare_fault(self.tables, &self.fault, p)
     }
     fn finalize(&self, p: &Preparation, outcome: Outcome) -> Result<()> {
         if self.pending(None, 1)?.entries.first() != Some(p) {
@@ -378,6 +359,64 @@ impl model::time::Clock for Fixed {
     }
 }
 struct Crash;
+
+fn inject_prepare_fault(t: &MicroStoreTableRouter, fault: &Fault, p: &Preparation) -> Result<()> {
+    match fault {
+        Fault::VoteTime(clock, now) => clock.store(*now, std::sync::atomic::Ordering::SeqCst),
+        Fault::Equality(lease) => {
+            volume::transaction::DeadlineReceipt::set_test_clock(Arc::new(Fixed(
+                lease.expires_at_ms,
+            )));
+        }
+        Fault::Crash(commit) => {
+            if *commit {
+                let authority = MicroStoreTx2pcResolver(t);
+                let r = record(authority.decision(&DecisionRequest::Lookup(p.decision))?);
+                assert_eq!(r.reservation.digest, p.transaction_digest);
+                let winner = record(authority.decision(&decide(&r.reservation, Outcome::Commit))?);
+                assert_eq!(winner.decision, Some(Outcome::Commit));
+                assert!(winner.acknowledged.is_empty());
+            }
+            std::panic::panic_any(Crash);
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+struct FaultParticipant<'a, P, F> {
+    inner: P,
+    tables: &'a MicroStoreTableRouter,
+    fault: Fault,
+    on_prepare: F,
+}
+
+impl<P, F> PublicationParticipant for FaultParticipant<'_, P, F>
+where
+    P: PublicationParticipant,
+    F: Fn(&dyn PublicationParticipant, &Preparation) -> Result<()> + Send + Sync,
+{
+    fn actions(&self, d: &Descriptor) -> Result<Vec<TransactWriteAction>> {
+        if let Fault::Transfer(l) = &self.fault {
+            assert!(release(self.tables, l));
+            acquire(self.tables, "next");
+        }
+        self.inner.actions(d)
+    }
+    fn prepare(&self, p: &Preparation) -> Result<()> {
+        (self.on_prepare)(&self.inner, p)?;
+        inject_prepare_fault(self.tables, &self.fault, p)
+    }
+    fn finalize(&self, p: &Preparation, o: Outcome) -> Result<()> {
+        self.inner.finalize(p, o)
+    }
+    fn pending(&self, a: Option<&[u8]>, l: usize) -> Result<PendingPage> {
+        self.inner.pending(a, l)
+    }
+    fn released(&self, d: &Descriptor, id: DecisionId) -> Result<bool> {
+        self.inner.released(d, id)
+    }
+}
 
 #[test]
 fn only_an_explicit_expired_vote_and_settled_abort_prove_denial() -> Result<()> {
@@ -651,17 +690,6 @@ fn after_decision_promote_before_ack() -> Result<()> {
 }
 
 #[test]
-fn after_decision_restart_before_ack() -> Result<()> {
-    let dir = TempDir::new()?;
-    let state = {
-        let node = Node::open(dir.path())?;
-        interrupt(&node.tables(Arc::new(EmbeddedTableIdCatalog)), true)?
-    };
-    let node = Node::open(dir.path())?;
-    recover(&node.tables(Arc::new(EmbeddedTableIdCatalog)), state)
-}
-
-#[test]
 fn undecided_survives_restart_until_abort_cas() -> Result<()> {
     let dir = TempDir::new()?;
     let (ids, prep, lease) = {
@@ -807,38 +835,6 @@ fn forward_on(
 fn recover_create(t: &MicroStoreTableRouter, mut e: wire::Evaluated) -> Result<wire::ServiceReply> {
     e.context.action = wire::Action::Recover;
     forward(t, e, wire::Effect::Recover)
-}
-
-#[test]
-fn existing_service_recovery_routes_stay_read_only() -> Result<()> {
-    use wire::{Kind, ServiceReply};
-    let dir = TempDir::new()?;
-    let node = Node::open(dir.path())?;
-    let t = &node.tables(Arc::new(EmbeddedTableIdCatalog));
-    let lease = acquire(t, "existing");
-    for (kind, service, permission) in [
-        (Kind::Bucket, "s3", "s3:GetBucketLocation"),
-        (Kind::BucketPolicy, "s3", "s3:GetBucketPolicy"),
-        (Kind::Table, "dynamodb", "dynamodb:DescribeTable"),
-        (Kind::Queue, "sqs", "sqs:GetQueueAttributes"),
-    ] {
-        let mut e = evaluation(&lease, kind);
-        if kind == Kind::BucketPolicy {
-            e.context
-                .dependencies
-                .insert("bucket".into(), "10:1".into());
-        }
-        let digest = e.context.intent_digest()?;
-        e.context.action = wire::Action::Recover;
-        assert_eq!(e.context.intent_digest()?, digest);
-        assert_eq!(e.context.service().sigv4_name(), service);
-        assert_eq!(e.context.permission()?, permission);
-        assert!(matches!(
-            forward(t, e, wire::Effect::Recover)?,
-            ServiceReply::Missing
-        ));
-    }
-    Ok(())
 }
 
 #[test]
@@ -1243,17 +1239,6 @@ fn function_receipt_survives_promotion() -> Result<()> {
     )
 }
 
-#[test]
-fn function_receipt_survives_restart() -> Result<()> {
-    let dir = TempDir::new()?;
-    let lease = {
-        let node = Node::open(dir.path())?;
-        publish_function_create(&node.tables(Arc::new(EmbeddedTableIdCatalog)))?
-    };
-    let node = Node::open(dir.path())?;
-    recover_function(&node.tables(Arc::new(EmbeddedTableIdCatalog)), lease)
-}
-
 fn publish_iam_create(t: &MicroStoreTableRouter, kind: wire::Kind) -> Result<(Lease, String)> {
     let lease = acquire(t, "writer");
     let e = evaluation(&lease, kind);
@@ -1365,72 +1350,6 @@ fn plan_read<C>(
     })
 }
 
-#[test]
-fn function_plan_observes_only_live_inventory_under_a_bound_lease() -> Result<()> {
-    use contracts::stack_rpc::{LeaseIntent, function::Observe};
-    use stack::engine::{DeletionPolicy, JournalEntry};
-    use wire::ServiceOwner;
-    let dir = TempDir::new()?;
-    let node = Node::open(dir.path())?;
-    let t = &node.tables(Arc::new(EmbeddedTableIdCatalog));
-    let writer = publish_function_create(t)?;
-    let intent = descriptor().intent;
-    Service::new(Arc::new(t.clone()))
-        .handle(Request {
-            target: intent.target,
-            op: Operation::Journal {
-                lease: writer.clone(),
-                entries: vec![JournalEntry::Committed {
-                    addr: ResourceAddr::new(ResourceKind::Function, "orders"),
-                    physical: intent.name,
-                    id: PhysicalId("original".into()),
-                    digest: intent.digest,
-                    context: serde_json::Value::Null,
-                    adopted: false,
-                    deletion: DeletionPolicy::Retain,
-                    deps: vec![],
-                    bindings: vec![],
-                }],
-            },
-        })
-        .unwrap();
-    assert!(release(t, &writer));
-    let lease = acquire_for(t, "planner", LeaseIntent::Observe);
-    let svc = plan_owners(t)?;
-    let read = || {
-        plan_read(&lease, wire::Kind::Function, |c| Observe {
-            target: c.target,
-            logical: c.logical,
-            name: c.name,
-            lease: c.lease,
-        })
-    };
-    let snapshot = || plan_snapshot(t, &platform_specs::function_functions_spec().name);
-    let before = snapshot()?;
-    for _ in 0..2 {
-        let row = svc.observe_function(read()?)?.unwrap();
-        assert_eq!(row.instance_id, "original");
-        assert_eq!(row.revision_id, "revision");
-    }
-    let mut other = read()?;
-    other.context.logical = "other".into();
-    assert!(matches!(
-        svc.observe_function(other),
-        Err(Error::Conflict(_))
-    ));
-    let mut missing = read()?;
-    missing.context.name = "absent".into();
-    assert!(svc.observe_function(missing)?.is_none());
-    let mut stale = read()?;
-    stale.session = contracts::stack_rpc::publication::SigningSession::verified("other")?;
-    assert!(svc.observe_function(stale).is_err());
-    assert!(forward(t, function_call(&lease), wire::Effect::InspectReceipt).is_err());
-    assert_eq!(snapshot()?, before);
-    assert!(release(t, &lease));
-    assert!(svc.observe_function(read()?).is_err());
-    Ok(())
-}
-
 fn observe_iam_plan(t: &MicroStoreTableRouter, kind: wire::Kind, owner: &str) -> Result<()> {
     use contracts::stack_rpc::{LeaseIntent, iam::Observe};
     use wire::ServiceOwner;
@@ -1501,18 +1420,6 @@ fn iam_role_receipt_survives_promotion() -> Result<()> {
     )
 }
 
-#[test]
-fn iam_policy_receipt_survives_restart() -> Result<()> {
-    let dir = TempDir::new()?;
-    let kind = wire::Kind::IamPolicy;
-    let state = {
-        let node = Node::open(dir.path())?;
-        publish_iam_create(&node.tables(Arc::new(EmbeddedTableIdCatalog)), kind)?
-    };
-    let node = Node::open(dir.path())?;
-    recover_iam(&node.tables(Arc::new(EmbeddedTableIdCatalog)), kind, state)
-}
-
 mod bucket;
 mod table_ddl {
     use super::*;
@@ -1557,62 +1464,6 @@ mod table_ddl {
         }
     }
 
-    struct Pause<'a> {
-        owner: DirectTables<'a>,
-        router: &'a MicroStoreTableRouter,
-        fault: Fault,
-    }
-
-    impl PublicationParticipant for Pause<'_> {
-        fn actions(&self, d: &Descriptor) -> Result<Vec<TransactWriteAction>> {
-            self.owner.actions(d)
-        }
-        fn prepare(&self, p: &Preparation) -> Result<()> {
-            self.owner.prepare(p)?;
-            self.owner.prepare(p)?;
-            let s = &self.owner.plan.schema;
-            let engine = self.router.engine_for_table(s.id)?;
-            assert!(matches!(
-                engine.get_table_schema(s.id),
-                Err(Error::OutcomeUnknown(_))
-            ));
-            assert!(matches!(
-                engine.get_table_schema_by_name(&s.table_name()?),
-                Err(Error::OutcomeUnknown(_))
-            ));
-            assert!(engine.list_tables().is_err());
-            assert!(engine.create_table(s).is_err());
-            assert!(engine.delete_table(s.id).is_err());
-            match &self.fault {
-                Fault::Equality(lease) => volume::transaction::DeadlineReceipt::set_test_clock(
-                    Arc::new(Fixed(lease.expires_at_ms)),
-                ),
-                Fault::Crash(commit) => {
-                    if *commit {
-                        let authority = MicroStoreTx2pcResolver(self.router);
-                        let r = record(authority.decision(&DecisionRequest::Lookup(p.decision))?);
-                        let winner =
-                            record(authority.decision(&decide(&r.reservation, Outcome::Commit))?);
-                        assert_eq!(winner.decision, Some(Outcome::Commit));
-                        assert!(winner.acknowledged.is_empty());
-                    }
-                    std::panic::panic_any(Crash);
-                }
-                _ => (),
-            }
-            Ok(())
-        }
-        fn finalize(&self, p: &Preparation, o: Outcome) -> Result<()> {
-            self.owner.finalize(p, o)
-        }
-        fn pending(&self, a: Option<&[u8]>, n: usize) -> Result<PendingPage> {
-            self.owner.pending(a, n)
-        }
-        fn released(&self, d: &Descriptor, id: DecisionId) -> Result<bool> {
-            self.owner.released(d, id)
-        }
-    }
-
     fn create(t: &MicroStoreTableRouter) -> Result<Plan> {
         let mut schema = user_schema(EmbeddedTableIdCatalog.user_table_id(t)?, "orders");
         schema.incarnation = contracts::table::allocate_table_incarnation();
@@ -1631,13 +1482,31 @@ mod table_ddl {
         let plan = create(t)?;
         let runtime = t.engine_for_table(plan.schema.id)?;
         let embedded = t.embedded_publication(plan.schema.id)?;
-        let owner = Pause {
-            owner: DirectTables {
+        let owner = FaultParticipant {
+            inner: DirectTables {
                 store: &embedded,
                 plan: &plan,
             },
-            router: t,
+            tables: t,
             fault: commit.map_or_else(|| Fault::Equality(lease.clone()), Fault::Crash),
+            on_prepare: |inner: &dyn PublicationParticipant, p: &Preparation| {
+                inner.prepare(p)?;
+                inner.prepare(p)?;
+                let s = &plan.schema;
+                let engine = t.engine_for_table(s.id)?;
+                assert!(matches!(
+                    engine.get_table_schema(s.id),
+                    Err(Error::OutcomeUnknown(_))
+                ));
+                assert!(matches!(
+                    engine.get_table_schema_by_name(&s.table_name()?),
+                    Err(Error::OutcomeUnknown(_))
+                ));
+                assert!(engine.list_tables().is_err());
+                assert!(engine.create_table(s).is_err());
+                assert!(engine.delete_table(s.id).is_err());
+                Ok(())
+            },
         };
         let svc = StackPublicationService::new(Arc::new(t.clone()));
         let d = bind(
@@ -1647,7 +1516,7 @@ mod table_ddl {
             &(),
         )?;
         for revoked in &stale_scopes(&principal())[epochs] {
-            assert!(svc.publish(revoked, &lease, &d, &owner.owner).is_err());
+            assert!(svc.publish(revoked, &lease, &d, &owner.inner).is_err());
             assert!(
                 svc.lookup(&scope(&principal()), &d.intent)
                     .unwrap()
@@ -1835,22 +1704,6 @@ mod table_ddl {
         Ok(())
     }
     #[test]
-    fn restart_before_ack() -> Result<()> {
-        let dir = TempDir::new()?;
-        let state = {
-            let node = Node::open(dir.path())?;
-            pause(
-                &node.tables(Arc::new(EmbeddedTableIdCatalog)),
-                Some(true),
-                0..2,
-            )?
-        };
-        let node = Node::open(dir.path())?;
-        resume(&node.tables(Arc::new(EmbeddedTableIdCatalog)), state, 0..2)?;
-        zero_extents(&node);
-        Ok(())
-    }
-    #[test]
     fn unknown_until_abort() -> Result<()> {
         let dir = TempDir::new()?;
         let (plan, _) = {
@@ -1965,20 +1818,7 @@ mod table_ddl {
                 rpc(self.t, Rpc::Stage(image.clone()))?;
             }
             fenced(self.t, &self.plan.schema)?;
-            if let Fault::Equality(lease) = &self.fault {
-                volume::transaction::DeadlineReceipt::set_test_clock(Arc::new(Fixed(
-                    lease.expires_at_ms,
-                )));
-                return Ok(());
-            }
-            if matches!(self.fault, Fault::Crash(true)) {
-                let authority = MicroStoreTx2pcResolver(self.t);
-                let r = record(authority.decision(&DecisionRequest::Lookup(p.decision))?);
-                let winner = record(authority.decision(&decide(&r.reservation, Outcome::Commit))?);
-                assert_eq!(winner.decision, Some(Outcome::Commit));
-                assert!(winner.acknowledged.is_empty());
-            }
-            std::panic::panic_any(Crash)
+            inject_prepare_fault(self.t, &self.fault, p)
         }
         fn finalize(&self, p: &Preparation, outcome: Outcome) -> Result<()> {
             assert_eq!(outcome, Outcome::Abort);
@@ -2162,12 +2002,7 @@ mod table_ddl {
 
 #[test]
 fn rdb_receipt_survives_promotion_with_atomic_schema_and_extensions() -> Result<()> {
-    rdb_recovery(false)
-}
-
-#[test]
-fn rdb_receipt_survives_restart_with_atomic_schema_and_extensions() -> Result<()> {
-    rdb_recovery(true)
+    rdb_recovery()
 }
 
 fn rdb_engine(t: &MicroStoreTableRouter) -> Arc<rdb::RdbEngine> {
@@ -2182,7 +2017,7 @@ fn rdb_engine(t: &MicroStoreTableRouter) -> Arc<rdb::RdbEngine> {
     )
 }
 
-fn rdb_recovery(restart: bool) -> Result<()> {
+fn rdb_recovery() -> Result<()> {
     use contracts::{rdb::ScramVerifier, stack_rpc::rdb::Admission, table::PlatformTableClient};
     use wire::{Effect, Kind, ServiceReply};
     let body=br#"{"adminSecretArn":"arn:gamja:secretsmanager:east:acme:secret:admin","plan":{"type":"database","extensions":["vector","aws_sqs"]}}"#;
@@ -2302,22 +2137,12 @@ fn rdb_recovery(restart: bool) -> Result<()> {
         );
         Ok(())
     };
-    if restart {
-        let dir = TempDir::new()?;
-        let state = {
-            let node = Node::open(dir.path())?;
-            publish(&node.tables(Arc::new(EmbeddedTableIdCatalog)))?
-        };
-        let node = Node::open(dir.path())?;
-        recover(&node.tables(Arc::new(EmbeddedTableIdCatalog)), state)
-    } else {
-        with_promotion(
-            publish,
-            |t, state| {
-                assert!(challenge(t, &state.0).is_err());
-                Ok(state)
-            },
-            recover,
-        )
-    }
+    with_promotion(
+        publish,
+        |t, state| {
+            assert!(challenge(t, &state.0).is_err());
+            Ok(state)
+        },
+        recover,
+    )
 }

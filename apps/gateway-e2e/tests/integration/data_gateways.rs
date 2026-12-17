@@ -1,8 +1,6 @@
 //! Signed operations through the ordinary gateway and agent constructors.
 #![cfg(test)]
 
-mod adopted;
-mod kv;
 mod notification;
 use crate::cluster::{self, LeafIssuer};
 use crate::stack_support::{
@@ -17,9 +15,9 @@ use contracts::{
     table::PlatformTableClient,
 };
 use gamja_edge::{config::UpstreamTarget, router::EdgeRole, test_support::EdgeUnderTest};
-use gamja_gw_s3::{S3GatewayConfig, S3GatewayNode};
-use gamja_gw_sqs::{SqsGatewayConfig, SqsGatewayNode};
-use gamja_gw_table::{TableGatewayConfig, TableGatewayNode};
+use gamja_gateway::s3::{S3GatewayConfig, S3GatewayNode};
+use gamja_gateway::sqs::{SqsGatewayConfig, SqsGatewayNode};
+use gamja_gateway::table::{TableGatewayConfig, TableGatewayNode};
 use gateway_kit::http::PeerRole;
 use model::time::{Clock, now_ms};
 use parking_lot::Mutex;
@@ -104,6 +102,11 @@ pub(crate) fn graph(text: &str) -> ResourceGraph {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_data_lifecycle() -> TestResult {
     Box::pin(exercise(None, None)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retained_bucket_auto_index() -> TestResult {
+    Box::pin(exercise(None, Some(Standalone::Adopted))).await
 }
 
 const CHILD: &str = "STACK_TEST_REPLICA_ROOT";
@@ -224,12 +227,7 @@ pki_dir={pki_agent:?}"
     let mut table = TableGatewayConfig::default();
     let mut sqs = SqsGatewayConfig::default();
     for (base, auth, role, name) in [
-        (
-            &mut s3.base,
-            &mut s3.access.auth,
-            PeerRole::GatewayS3,
-            "gw-s3-1",
-        ),
+        (&mut s3.base, &mut s3.auth, PeerRole::GatewayS3, "gw-s3-1"),
         (
             &mut table.base,
             &mut table.auth,
@@ -385,7 +383,7 @@ pki_dir={pki_agent:?}"
     let state = registry_server.client.clone();
     if restart.is_none() && standalone.is_none() {
         let tls = pki.tls_slot(PeerRole::Edge, "edge-control")?;
-        let mut cfg = gamja_gw_kvstore::KvGatewayConfig {
+        let mut cfg = gamja_gateway::kvstore::KvGatewayConfig {
             api_bind: bind,
             public_endpoint_host: "127.0.0.1".into(),
             public_endpoint_port: 6379,
@@ -400,7 +398,7 @@ pki_dir={pki_agent:?}"
         });
         cfg.auth.public_origin = origin.into();
         cfg.auth.allow_insecure_loopback = true;
-        Box::pin(kv::lifecycle(cfg, tls, gateway.clone(), caller, &state)).await?;
+        Box::pin(kv_lifecycle(cfg, tls, gateway.clone(), caller, &state)).await?;
     }
     let target = StackTarget::new("root", "shop", "main");
     let shop = graph(&spec);
@@ -449,7 +447,7 @@ pki_dir={pki_agent:?}"
     };
     if let Some(case) = standalone {
         if matches!(case, Standalone::Adopted) {
-            Box::pin(adopted::lifecycle(&api, &state, &drivers, &target)).await?;
+            Box::pin(adopted_lifecycle(&api, &state, &drivers, &target)).await?;
         }
         return shutdown(pair).await;
     }
@@ -1087,5 +1085,306 @@ fn concurrent_volume_decisions_use_their_own_clock() -> TestResult {
     assert!(b.get(b"key")?.is_none());
     assert_eq!(a.get(b"key")?.unwrap().as_slice(), b"value");
     assert_eq!(early.now_ms(), 99);
+    Ok(())
+}
+
+async fn adopted_lifecycle(
+    api: &PublicClient,
+    state: &StackRegistryClient,
+    drivers: &DriverRegistry,
+    target: &StackTarget,
+) -> TestResult {
+    use contracts::{
+        auto_rag::{BucketAutoIndexStatus, PutBucketAutoIndexReq},
+        stack_rpc::mutation::Kind,
+    };
+    const PATH: &str = "/shop-docs?gamja-auto-index";
+    let desired = graph(
+        r#"apiVersion="stack.gamja.io/v1alpha1"
+name="shop"
+[buckets.docs]
+name="shop-docs"
+adopt=true
+deletionPolicy="retain"
+"#,
+    );
+    let status = async || -> TestResult<BucketAutoIndexStatus> {
+        Ok(serde_json::from_slice(
+            &api.call(ServiceId::S3, http::Request::get(PATH).body(Bytes::new())?)
+                .await?
+                .body,
+        )?)
+    };
+    let put = async |c: &MutationContext, body: &Bytes| {
+        api.stack_resource(c, http::Request::put(PATH).body(body.clone()).unwrap())
+            .await
+    };
+    api.call(
+        ServiceId::S3,
+        http::Request::put("/shop-docs").body(Bytes::new())?,
+    )
+    .await?;
+    let object = "/shop-docs/kept";
+    api.call(
+        ServiceId::S3,
+        http::Request::put(object).body(Bytes::from_static(b"retained"))?,
+    )
+    .await?;
+    let head = api
+        .call(
+            ServiceId::S3,
+            http::Request::head("/shop-docs").body(Bytes::new())?,
+        )
+        .await?;
+    let id = head.headers[headers::RESOURCE_INCARNATION]
+        .to_str()?
+        .to_owned();
+    let generation = head.headers[headers::BUCKET_OWNER_GENERATION]
+        .to_str()?
+        .to_owned();
+    let mut req: PutBucketAutoIndexReq =
+        serde_json::from_str(r#"{"bucket":"shop-docs","enabled":true}"#)?;
+    let body = Bytes::from(serde_json::to_vec(&req)?);
+    let acquire = async || {
+        state
+            .acquire_lease(target, "index", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+            .await
+    };
+    let mut c = MutationContext {
+        target: target.clone(),
+        lease: acquire().await?,
+        kind: Kind::AutoIndex,
+        logical: "docs".into(),
+        name: "shop-docs".into(),
+        action: Action::Create,
+        expected_revision: None,
+        operation_id: "12".repeat(32),
+        dependencies: [
+            ("bucket".into(), id.clone()),
+            ("bucketGeneration".into(), generation.clone()),
+        ]
+        .into(),
+        payload: model::ChunkId::from_bytes(&body).0,
+    };
+    let res = put(&c, &body).await;
+    assert!(
+        matches!(
+            res,
+            Err(PublicApiError::Response {
+                status: http::StatusCode::FORBIDDEN,
+                ..
+            })
+        ),
+        "unexpected pre-adopt put: {res:?}"
+    );
+    assert_eq!(status().await?.revision, 0);
+    state.release_lease(target, &c.lease).await?;
+    let opts = ApplyOptions::default();
+    let report = apply(target, &desired, state, drivers, &opts).await?;
+    assert!(report.is_success(), "{report:?}");
+    let record = state.load(target).await?;
+    let item = &record.inventory()[&ResourceAddr::new(ResourceKind::Bucket, "docs")];
+    assert!(item.adopted && item.id.as_str() == id);
+    c.lease = acquire().await?;
+    let mut foreign = c.clone();
+    foreign.target.account = "other".into();
+    assert!(matches!(
+        put(&foreign, &body).await,
+        Err(PublicApiError::Response {
+            status: http::StatusCode::FORBIDDEN,
+            ..
+        })
+    ));
+    c.dependencies.insert(
+        "bucketGeneration".into(),
+        (generation.parse::<u64>()? + 1).to_string(),
+    );
+    let res = put(&c, &body).await;
+    assert!(
+        matches!(
+            res,
+            Err(PublicApiError::Response {
+                status: http::StatusCode::FORBIDDEN,
+                ..
+            })
+        ),
+        "unexpected pre-adopt put: {res:?}"
+    );
+    c.dependencies.insert("bucketGeneration".into(), generation);
+    assert_eq!(status().await?.revision, 0);
+    let (a, b) = tokio::join!(put(&c, &body), put(&c, &body));
+    assert!(a.is_ok() || b.is_ok(), "{a:?} {b:?}");
+    put(&c, &body).await?;
+    let mut live = status().await?;
+    assert!(live.revision == 1 && live.enabled);
+    for (op, enabled) in [("13", true), ("14", false)] {
+        req.include_prefixes = Some(vec!["docs/".into()]);
+        req.enabled = enabled;
+        let body = Bytes::from(serde_json::to_vec(&req)?);
+        c.action = Action::Update(id.clone());
+        c.operation_id = op.repeat(32);
+        c.expected_revision = Some(live.revision);
+        c.dependencies
+            .insert("incarnation".into(), live.incarnation.unwrap().to_string());
+        c.payload = model::ChunkId::from_bytes(&body).0;
+        put(&c, &body).await?;
+        live = status().await?;
+        assert_eq!(
+            (live.enabled, live.revision),
+            (enabled, c.expected_revision.unwrap() + 1)
+        );
+    }
+    state.release_lease(target, &c.lease).await?;
+    assert!(
+        apply(target, &ResourceGraph::new(vec![])?, state, drivers, &opts)
+            .await?
+            .is_success()
+    );
+    assert!(state.load(target).await?.inventory().is_empty());
+    assert_eq!(
+        api.call(
+            ServiceId::S3,
+            http::Request::get(object).body(Bytes::new())?
+        )
+        .await?
+        .body
+        .as_ref(),
+        b"retained"
+    );
+    assert_eq!(status().await?.revision, 3);
+    for p in [PATH, object, "/shop-docs"] {
+        api.call(ServiceId::S3, http::Request::delete(p).body(Bytes::new())?)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn kv_lifecycle(
+    cfg: gamja_gateway::kvstore::KvGatewayConfig,
+    tls: gateway_kit::http::ClusterTlsSlot,
+    clock: Arc<FixtureTime>,
+    caller: Arc<Caller>,
+    state: &StackRegistryClient,
+) -> TestResult {
+    const SPEC: &str = r#"apiVersion="stack.gamja.io/v1alpha1"
+name="cache"
+[kv.orders]
+engine="redis"
+port=6379
+tls=false
+tags={tier="session"}
+deletionPolicy="delete"
+"#;
+    let gateway = gamja_gateway::kvstore::KvGatewayNode::start_with_clock(cfg, clock).await?;
+    let edge = EdgeUnderTest::start_with_router(
+        EdgeRole::Control,
+        tls,
+        gamja_edge::router::RouterConfig {
+            kvstore_enabled: true,
+            ..Default::default()
+        },
+        |up| {
+            up.gw_kvstore = Some(UpstreamTarget::new(
+                gateway.api_addr().to_string(),
+                "localhost",
+            ));
+        },
+    )
+    .await;
+    let log = Arc::new(Log::default());
+    let api = Arc::new(PublicClient::new(
+        &format!("http://{}", edge.addr),
+        REGION,
+        caller,
+        log.clone(),
+        HttpClient::new(HttpClientConfig::default())?,
+    )?);
+    let drivers = DriverSet::standard(api.clone());
+    let (target, opts) = (
+        StackTarget::new("root", "cache", "main"),
+        ApplyOptions::default(),
+    );
+    let desired = graph(SPEC);
+    let tls_graph = graph(
+        &SPEC
+            .replace("tls=false", "tls=true")
+            .replace("session", "updated"),
+    );
+    let empty = ResourceGraph::new(vec![])?;
+    let first = apply(&target, &desired, state, &drivers, &opts).await?;
+    assert!(first.is_success(), "{first:?}");
+    let original = first.applied[0].id.clone().unwrap();
+    let patch = apply(&target, &tls_graph, state, &drivers, &opts).await?;
+    assert!(
+        patch.is_success()
+            && patch.applied.len() == 1
+            && patch.applied[0].id.as_ref() == Some(&original)
+    );
+    let mut stale = log
+        .0
+        .lock()
+        .iter()
+        .find_map(|(op, c)| (op == "PATCH").then(|| c.clone()).flatten())
+        .unwrap();
+    assert!(
+        stale.action == Action::Update(original.0.clone()) && stale.expected_revision == Some(1)
+    );
+    let unchanged = apply(&target, &tls_graph, state, &drivers, &opts).await?;
+    assert!(unchanged.is_success() && unchanged.applied.is_empty());
+    for changed in [
+        SPEC.replace("redis", "valkey"),
+        SPEC.replace("6379", "6380"),
+    ] {
+        let review = plan(
+            &target,
+            &graph(&changed),
+            state,
+            &drivers,
+            &PlanOptions::default(),
+        )
+        .await?;
+        assert!(matches!(
+            review.errors.as_slice(),
+            [PlanError::ImmutableChange { .. }]
+        ));
+    }
+    assert!(
+        apply(&target, &empty, state, &drivers, &opts)
+            .await?
+            .is_success()
+    );
+    let replacement = apply(&target, &desired, state, &drivers, &opts).await?;
+    assert!(replacement.is_success() && replacement.applied[0].id.as_ref() != Some(&original));
+    stale.lease = state
+        .acquire_lease(&target, "stale", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await?;
+    stale.operation_id = "dc".repeat(32);
+    let body =
+        canonical_json_bytes(&serde_json::json!({"tls_enabled":true,"tags":{"tier":"updated"}}))?;
+    assert_eq!(stale.payload, model::ChunkId::from_bytes(&body).0);
+    let request = http::Request::patch("/v1/kvstore/clusters/orders")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(body.into())?;
+    assert!(matches!(
+        api.stack_resource(&stale, request).await,
+        Err(PublicApiError::Response {
+            status: http::StatusCode::CONFLICT,
+            ..
+        })
+    ));
+    state.release_lease(&target, &stale.lease).await?;
+    assert!(
+        !plan(&target, &desired, state, &drivers, &PlanOptions::default())
+            .await?
+            .has_changes()
+    );
+    assert!(
+        apply(&target, &empty, state, &drivers, &opts)
+            .await?
+            .is_success()
+    );
+    state.delete(&target).await?;
+    edge.stop().await;
+    gateway.shutdown().await?;
     Ok(())
 }

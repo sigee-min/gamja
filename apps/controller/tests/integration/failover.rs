@@ -1,13 +1,12 @@
 use super::common::{
-    ApiCaller, EnrolledMockAgent, MockAgentAdmin, audit_verified, build_single_node_cluster,
-    group_id, mk_admin, replica_id, topology, watch_req,
+    EnrolledMockAgent, MockAgentAdmin, SingleNode, audit_verified, group_id, replica_id, topology,
+    watch_req,
 };
 use contracts::{
     agent::{AgentAdmin, NodeState, PromoteTermRequest},
     controller::{ClusterSnapshot, ForceRecoverRequest, PeerRole},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaRole},
 };
-use gamja_controller::ControllerNode;
 use model::{Error, Result};
 use pki::now_ms;
 use std::{
@@ -89,28 +88,29 @@ fn wait_snap<T>(
 
 #[test]
 fn auto_failover_promotes_highest_log_survivor_and_env_overrides_validate() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (mut cfg, init) = build_single_node_cluster(dir.path(), "auto-failover-cluster")?;
-    cfg.apply_env_with(|k| match k {
-        "GAMJA_CTRL_FAILOVER_GRACE_MS" => Some("1000".into()),
-        "GAMJA_CTRL_FAILOVER_CHECK_MS" => Some("250".into()),
-        _ => None,
+    let c = SingleNode::start_with("auto-failover-cluster", |cfg| {
+        cfg.apply_env_with(|k| match k {
+            "GAMJA_CTRL_FAILOVER_GRACE_MS" => Some("1000".into()),
+            "GAMJA_CTRL_FAILOVER_CHECK_MS" => Some("250".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(
+            cfg.failover_grace_ms == 1_000
+                && cfg.failover_check_interval_ms == 250
+                && matches!(
+                    cfg.apply_env_with(
+                        |k| (k == "GAMJA_CTRL_FAILOVER_GRACE_MS").then(|| "50".into())
+                    ),
+                    Err(Error::InvalidArgument(_))
+                )
+        );
+        (cfg.failover_grace_ms, cfg.failover_check_interval_ms) = (500, 150);
     })?;
-    assert!(
-        cfg.failover_grace_ms == 1_000
-            && cfg.failover_check_interval_ms == 250
-            && matches!(
-                cfg.apply_env_with(|k| (k == "GAMJA_CTRL_FAILOVER_GRACE_MS").then(|| "50".into())),
-                Err(Error::InvalidArgument(_))
-            )
-    );
-    (cfg.failover_grace_ms, cfg.failover_check_interval_ms) = (500, 150);
-    let seeds = vec![cfg.advertise_addr.clone()];
-    let node = ControllerNode::start(cfg)?;
-    let (admin, grp) = (mk_admin(seeds.clone(), &init)?, group_id(5));
+    let grp = group_id(5);
     let (mut ag, initial) = start_group_agents(
-        &admin,
-        &seeds,
+        &c.admin,
+        &c.seeds,
         grp,
         &[
             (10, "agent-1", ReplicaRole::Primary, 50),
@@ -126,7 +126,7 @@ fn auto_failover_promotes_highest_log_survivor_and_env_overrides_validate() -> R
     );
 
     ag[0].stop_server();
-    wait_snap(&admin, &[&ag[1], &ag[2]], |s| {
+    wait_snap(&c.admin, &[&ag[1], &ag[2]], |s| {
         (s.agents
             .iter()
             .any(|a| a.replica_id == replica_id(10) && a.node_state == NodeState::Fenced)
@@ -154,9 +154,9 @@ fn auto_failover_promotes_highest_log_survivor_and_env_overrides_validate() -> R
         }],
     })?;
     let (snap2, disc, audit) = (
-        admin.cluster_snapshot()?,
-        topology(&admin)?,
-        audit_verified(&admin)?,
+        c.admin.cluster_snapshot()?,
+        topology(&c.admin)?,
+        audit_verified(&c.admin)?,
     );
     let eps = agents_to_endpoints_with_groups(&disc.agents, &disc.replica_groups);
     assert!(
@@ -178,21 +178,19 @@ fn auto_failover_promotes_highest_log_survivor_and_env_overrides_validate() -> R
             && audit.entries.iter().any(|e| e.action == "promotion_audit")
     );
     drop(ag);
-    node.shutdown()
+    c.shutdown()
 }
 
 #[test]
 fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_glass() -> Result<()>
 {
-    let dir = tempfile::tempdir()?;
-    let (mut cfg, init) = build_single_node_cluster(dir.path(), "subquorum-cluster")?;
-    (cfg.failover_grace_ms, cfg.failover_check_interval_ms) = (400, 150);
-    let seeds = vec![cfg.advertise_addr.clone()];
-    let node = ControllerNode::start(cfg)?;
-    let (admin, grp) = (mk_admin(seeds.clone(), &init)?, group_id(6));
+    let c = SingleNode::start_with("subquorum-cluster", |cfg| {
+        (cfg.failover_grace_ms, cfg.failover_check_interval_ms) = (400, 150);
+    })?;
+    let grp = group_id(6);
     let (mut ag, _) = start_group_agents(
-        &admin,
-        &seeds,
+        &c.admin,
+        &c.seeds,
         grp,
         &[
             (20, "agent-1", ReplicaRole::Primary, 30),
@@ -203,13 +201,13 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
 
     ag[0].stop_server();
     ag[1].stop_server();
-    let term_sq = wait_snap(&admin, &[&ag[2]], |s| {
+    let term_sq = wait_snap(&c.admin, &[&ag[2]], |s| {
         s.replica_groups[0]
             .sub_quorum_fail_closed
             .then_some(s.replica_groups[0].term)
     })?;
     let count_adv = || -> Result<usize> {
-        Ok(audit_verified(&admin)?
+        Ok(audit_verified(&c.admin)?
             .entries
             .iter()
             .filter(|e| e.action == "cluster_epoch_advance")
@@ -220,7 +218,7 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
         let _ = ag[2].heartbeat();
         thread::sleep(Duration::from_millis(150));
     }
-    let (snap, disc) = (admin.cluster_snapshot()?, topology(&admin)?);
+    let (snap, disc) = (c.admin.cluster_snapshot()?, topology(&c.admin)?);
     assert!(
         adv0 >= 1
             && count_adv()? == adv0
@@ -240,9 +238,9 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
         actor: "ops@gamja".into(),
         reason: reason.into(),
     };
-    assert!(admin.force_recover(&fr(false, "no")).is_err());
+    assert!(c.admin.force_recover(&fr(false, "no")).is_err());
     let request = fr(true, "double-node outage break-glass");
-    let api = ApiCaller::new(&node);
+    let api = c.api();
     for (role, path, status) in [
         (PeerRole::CliAdmin, "/v1/ctrl/force-recover", 404),
         (PeerRole::Agent, "/v1/ctrl/admin/force-recover", 403),
@@ -254,8 +252,8 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
         );
         assert!(ag[2].mock.promote_requests().is_empty());
     }
-    let rec = admin.force_recover(&request)?;
-    let (reqs, aud) = (ag[2].mock.promote_requests(), audit_verified(&admin)?);
+    let rec = c.admin.force_recover(&request)?;
+    let (reqs, aud) = (ag[2].mock.promote_requests(), audit_verified(&c.admin)?);
     assert!(
         rec.ok
             && rec.group.leader_replica == replica_id(22)
@@ -272,5 +270,5 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
             })
     );
     drop(ag);
-    node.shutdown()
+    c.shutdown()
 }

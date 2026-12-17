@@ -139,7 +139,7 @@ async fn replay_request(consensus: &Arc<ConsensusEngine>, id: &str, expected: u1
         entry_id: id.into(),
     };
     assert_eq!(request.validate().is_ok(), expected != 400, "{id}");
-    let response = crate::ops_api::handle_request(
+    let response = crate::api::dispatch_route_for_test(
         consensus,
         transport::ControllerHttpRequest {
             path: "/v1/ctrl/hooks/dlq/replay".into(),

@@ -1,0 +1,1147 @@
+#![cfg(feature = "nfs")]
+#![allow(clippy::unwrap_used)]
+#![allow(clippy::disallowed_types)]
+use contracts::{
+    containers::{Container, Kind as ContainerKind},
+    files::{FileKind, FileSetAttributes, FilesNamespaceReadPort, FilesNamespaceWritePort},
+    security_shield::QuarantinedPrincipal,
+    table::{
+        PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, TablePort,
+        platform_specs::shield_quarantine_spec,
+    },
+    test_support::{MemCatalog, MemFiles, MemProjection, MemTable},
+    unified_view::{
+        CreateProjectionReq, MountProjectionSpec, ProjectedChunkSpan, ProjectionActor,
+        ProjectionId, ProjectionMode, ProjectionPort, ProjectionRbacScope, ProjectionSource,
+    },
+};
+use gamja_gateway::nfs::{
+    NfsGatewayConfig, NfsGatewayNode, ProjectionMountContext, config::BootstrapSettings,
+};
+use model::{DatasetId, Error, Result};
+use nfs::{
+    filesystem::routing::EXPORT_ROOT,
+    wire::{EXIST, ROFS},
+};
+use nfs_v4::{
+    ArgOp, AttrRequest, CompoundArgs, CompoundRes, CreateMode4, CreateType4, Fattr4, OpenClaim4,
+    OpenFlag4, OpenOwner4, ResOpData,
+};
+use onc_xdr::{Pack, Unpack};
+use std::{
+    io::{Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpStream},
+    sync::Arc,
+    time::Duration,
+};
+use transport::{
+    CatalogServices, FilesServices, MultiplexServices, ServerConfig, TableServices,
+    bootstrap::write_pki_files_atomic, start_multiplex_tls,
+};
+
+fn test_mtls() -> Result<(
+    tempfile::TempDir,
+    pki::test_support::TestMtls,
+    std::path::PathBuf,
+)> {
+    let dir = tempfile::tempdir().map_err(Error::backend)?;
+    let mtls =
+        pki::test_support::TestMtls::new("gw-nfs-int-test", pki::PeerRole::GatewayNfs, "gw-nfs-1")?;
+    let client_tls_dir = dir.path().join("client-tls");
+    write_pki_files_atomic(&client_tls_dir, &mtls.ca, &mtls.cli_cert, &mtls.cli_key)?;
+    Ok((dir, mtls, client_tls_dir))
+}
+
+fn mem_files(dataset: u64) -> Arc<MemFiles> {
+    Arc::new(
+        MemFiles::new(dataset)
+            .with_export_id([0x22; 16])
+            .with_write_batch_limit(Some(8))
+            .with_root_mode(0o777),
+    )
+}
+
+fn mount_tables(mem: &Arc<MemTable>) -> TableServices {
+    let mut svc = TableServices::new(Arc::clone(mem) as Arc<dyn TablePort>);
+    svc.directory = Some(Arc::clone(mem) as Arc<dyn PartitionDirectoryPort>);
+    svc.platform_ensure = Some(Arc::clone(mem) as Arc<dyn PlatformTableEnsurePort>);
+    svc
+}
+
+fn sb(id: nfs_v4::Stateid4) -> [u8; 16] {
+    let mut b = Vec::new();
+    id.pack(&mut b).unwrap();
+    b.try_into().unwrap()
+}
+
+struct Rpc(TcpStream, u32);
+impl Rpc {
+    fn connect(addr: SocketAddr) -> Self {
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        Self(s, 0)
+    }
+    fn call(&mut self, ops: Vec<ArgOp>) -> CompoundRes {
+        self.1 += 1;
+        let mut body = Vec::new();
+        CompoundArgs {
+            tag: String::new(),
+            minorversion: 0,
+            ops,
+        }
+        .pack(&mut body)
+        .unwrap();
+        let mut call = Vec::new();
+        let host = u32::from_be_bytes(*b"test");
+        for w in [self.1, 0, 2, 100003, 4, 1, 1, 24, 0, 4, host, 0, 0, 0, 0, 0] {
+            call.extend_from_slice(&w.to_be_bytes());
+        }
+        call.extend_from_slice(&body);
+        self.0
+            .write_all(&(0x8000_0000u32 | call.len() as u32).to_be_bytes())
+            .unwrap();
+        self.0.write_all(&call).unwrap();
+        let mut hdr = [0u8; 4];
+        self.0.read_exact(&mut hdr).unwrap();
+        let mut resp = vec![0u8; (u32::from_be_bytes(hdr) & 0x7fff_ffff) as usize];
+        self.0.read_exact(&mut resp).unwrap();
+        CompoundRes::unpack(&mut &resp[24..]).unwrap().0
+    }
+    fn handshake(&mut self, id: &[u8]) -> u64 {
+        let r = self.call(vec![ArgOp::Setclientid {
+            client_verifier: [1u8; 8],
+            client_id: id.to_vec(),
+            cb_program: 0,
+            cb_netid: "tcp".into(),
+            cb_addr: "127.0.0.1.0.0".into(),
+            callback_ident: 0,
+        }]);
+        let ResOpData::Setclientid {
+            clientid,
+            confirm_verifier: verifier,
+        } = r.results[0].data
+        else {
+            panic!()
+        };
+        assert_eq!(
+            self.call(vec![ArgOp::SetclientidConfirm { clientid, verifier }])
+                .status,
+            0
+        );
+        clientid
+    }
+    fn open_ok(
+        &mut self,
+        mut pfx: Vec<ArgOp>,
+        cid: u64,
+        owner: &[u8],
+        name: &str,
+        openhow: OpenFlag4,
+    ) -> (Vec<u8>, [u8; 16]) {
+        let idx = pfx.len();
+        let share_access = if matches!(openhow, OpenFlag4::NoCreate) && owner == b"ro" {
+            1
+        } else {
+            3
+        };
+        pfx.push(ArgOp::Open {
+            seqid: 1,
+            share_access,
+            share_deny: 0,
+            owner: OpenOwner4 {
+                clientid: cid,
+                owner: owner.to_vec(),
+            },
+            openhow,
+            claim: OpenClaim4::Null(name.into()),
+        });
+        pfx.push(ArgOp::Getfh);
+        let r = self.call(pfx);
+        assert_eq!(r.status, 0, "{r:?}");
+        let ResOpData::Open { stateid, .. } = r.results[idx].data else {
+            panic!()
+        };
+        let ResOpData::Fh(fh) = r.results[idx + 1].data.clone() else {
+            panic!()
+        };
+        let c = self.call(vec![
+            ArgOp::Putfh(fh.clone()),
+            ArgOp::OpenConfirm {
+                stateid: sb(stateid),
+                seqid: 2,
+            },
+        ]);
+        let ResOpData::Stateid(ok) = c.results[1].data else {
+            panic!()
+        };
+        (fh, sb(ok))
+    }
+}
+
+fn gw_cfg(
+    addr: SocketAddr,
+    tls_dir: &std::path::Path,
+    ds: u64,
+    root: Option<u64>,
+    peer: &str,
+    metrics: bool,
+) -> NfsGatewayConfig {
+    let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    NfsGatewayConfig {
+        base: gateway_kit::BaseConfig {
+            metrics_bind: metrics.then_some(lo),
+            bootstrap: Some(BootstrapSettings {
+                controller_seeds: vec![],
+                join_token: None,
+                pki_dir: None,
+                node_id: None,
+                agent_addr: Some(addr.to_string()),
+                tls_dir: Some(tls_dir.to_path_buf()),
+                cert_dns: Vec::new(),
+                cert_ips: Vec::new(),
+            }),
+            ..gateway_kit::BaseConfig::with_bind(lo)
+        },
+        state_dataset: ds,
+        root_dataset: root,
+        allowed_peers: vec![peer.into()],
+        root_squash: false,
+        ..NfsGatewayConfig::default()
+    }
+}
+
+#[test]
+fn nfs_gateway_enforces_cidr_allowlist_and_serves_nfsv4_over_remote_agent() -> Result<()> {
+    let share = Container {
+        kind: ContainerKind::Share,
+        name: "dataset-20".into(),
+        id: "dataset-20".into(),
+        dataset: 20,
+        revision: 1,
+        slot: 0,
+        read_only: false,
+        creation_token: None,
+    };
+    let mem_tables = Arc::new(MemTable::new());
+    let svcs = MultiplexServices::default()
+        .with_files(FilesServices::new().with_dataset(DatasetId(20), mem_files(20)))
+        .with_table(mount_tables(&mem_tables))
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
+            share,
+        ]))));
+    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        svcs,
+        &mtls.srv_cert,
+        &mtls.srv_key,
+        &mtls.ca,
+    )?;
+    let gw = NfsGatewayNode::start(
+        gw_cfg(
+            agent.address(),
+            &client_tls_dir,
+            20,
+            Some(20),
+            "127.0.0.0/8",
+            true,
+        ),
+        None,
+    )?;
+
+    let mut probe = TcpStream::connect(gw.metrics_addr().unwrap())?;
+    probe.write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut text = String::new();
+    probe.read_to_string(&mut text)?;
+    assert!(text.starts_with("HTTP/1.1 200"));
+
+    let mut rpc = Rpc::connect(gw.nfs_addr());
+    let cid = rpc.handshake(b"gw-nfs-test-client");
+    let mut empty = nfs::wire::Encoder::default();
+    empty.bitmap(0);
+    empty.opaque(&[]);
+    let how = OpenFlag4::Create {
+        mode: CreateMode4::Unchecked,
+        attrs: empty.bytes,
+    };
+    let (fh, st) = rpc.open_ok(vec![ArgOp::Putrootfh], cid, b"o1", "hello.txt", how);
+    let rw = rpc.call(vec![
+        ArgOp::Putfh(fh),
+        ArgOp::Write {
+            stateid: st,
+            offset: 0,
+            stable: 2,
+            data: b"nfs-over-msa".to_vec(),
+        },
+        ArgOp::Read {
+            stateid: st,
+            offset: 0,
+            count: 12,
+        },
+    ]);
+    assert!(
+        rw.status == 0
+            && matches!(&rw.results[2].data, ResOpData::Read { data, .. } if data == b"nfs-over-msa")
+    );
+    let _handoff = gw.freeze_and_shutdown()?;
+
+    let denied = NfsGatewayNode::start(
+        gw_cfg(
+            agent.address(),
+            &client_tls_dir,
+            20,
+            Some(20),
+            "10.250.0.0/16",
+            false,
+        ),
+        None,
+    )?;
+    let mut blk = TcpStream::connect(denied.nfs_addr())?;
+    blk.set_read_timeout(Some(Duration::from_secs(2)))?;
+    assert_eq!(blk.read(&mut [0u8; 1]).unwrap_or(0), 0);
+    denied.shutdown()?;
+    agent.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() -> Result<()> {
+    let mem_tables = Arc::new(MemTable::new());
+    let quarantine_tid = PlatformTableClient::from_unified(Arc::clone(&mem_tables))
+        .ensure_table(&shield_quarantine_spec())?;
+    let svcs = MultiplexServices::default()
+        .with_files(FilesServices::new().with_default(mem_files(30)))
+        .with_table(mount_tables(&mem_tables))
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(
+            vec![],
+        ))));
+    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        svcs,
+        &mtls.srv_cert,
+        &mtls.srv_key,
+        &mtls.ca,
+    )?;
+
+    let proj = Arc::new(MemProjection::new());
+    let c0: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+    let c1: Vec<u8> = (0..4096).map(|i| ((i + 53) % 251) as u8).collect();
+    let (r0, r1) = (proj.put_chunk(&c0), proj.put_chunk(&c1));
+    let (ro_id, cow_id, sec_id) = (
+        ProjectionId::parse("ro-weights")?,
+        ProjectionId::parse("cow-weights")?,
+        ProjectionId::parse("secret-weights")?,
+    );
+    let cow = ProjectionMode::CowBranchOverlay {
+        branch_id: contracts::BranchId::parse("exp-nfs")?,
+    };
+    for (id, mode, owner) in [
+        (&ro_id, ProjectionMode::ReadOnly, "alice"),
+        (&cow_id, cow, "alice"),
+        (&sec_id, ProjectionMode::ReadOnly, "other"),
+    ] {
+        let obj = contracts::unified_view::ProjectedSourceObject {
+            logical_path: "model.safetensors".into(),
+            size_bytes: 8192,
+            chunks: vec![
+                ProjectedChunkSpan::from_receipt(0, 4096, &r0),
+                ProjectedChunkSpan::from_receipt(4096, 4096, &r1),
+            ],
+        };
+        let rbac = ProjectionRbacScope {
+            owner_principal: owner.into(),
+            allowed_principals: vec![],
+            allow_read_roles: vec![],
+            allow_write_roles: vec![],
+            read_only_for_non_owners: true,
+        };
+        let source = ProjectionSource::OciRepositoryTag {
+            repository: "m/q".into(),
+            reference: "v1".into(),
+        };
+        proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
+            projection_id: id.clone(),
+            export_path: format!("/proj/{id}"),
+            source,
+            mode,
+            rbac,
+            entries: vec![obj],
+        }))?;
+    }
+
+    let ctx = ProjectionMountContext::new(proj.clone(), "alice", vec![]);
+    let gw = NfsGatewayNode::start_with_projections(
+        gw_cfg(
+            agent.address(),
+            &client_tls_dir,
+            30,
+            None,
+            "127.0.0.1/32",
+            false,
+        ),
+        None,
+        Some(ctx),
+    )?;
+    let mut rpc = Rpc::connect(gw.nfs_addr());
+    let cid = rpc.handshake(b"gw-nfs-proj-client");
+
+    let dir = rpc.call(vec![
+        ArgOp::Putrootfh,
+        ArgOp::Lookup("proj".into()),
+        ArgOp::Getfh,
+        ArgOp::Readdir {
+            cookie: 0,
+            cookieverf: 0,
+            dircount: 4096,
+            maxcount: 8192,
+            attr_request: AttrRequest::empty(),
+        },
+    ]);
+    let ResOpData::Fh(pfh) = dir.results[2].data.clone() else {
+        panic!()
+    };
+    let ResOpData::Readdir { entries, .. } = &dir.results[3].data else {
+        panic!()
+    };
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert!(
+        names.contains(&"ro-weights")
+            && names.contains(&"cow-weights")
+            && !names.contains(&"secret-weights")
+    );
+    assert_ne!(
+        rpc.call(vec![
+            ArgOp::Putfh(pfh.clone()),
+            ArgOp::Lookup("secret-weights".into())
+        ])
+        .status,
+        0
+    );
+
+    let (ro_fh, ro_st) = rpc.open_ok(
+        vec![
+            ArgOp::Putfh(pfh.clone()),
+            ArgOp::Lookup("ro-weights".into()),
+        ],
+        cid,
+        b"ro",
+        "model.safetensors",
+        OpenFlag4::NoCreate,
+    );
+    let rd = rpc.call(vec![
+        ArgOp::Putfh(ro_fh.clone()),
+        ArgOp::Read {
+            stateid: ro_st,
+            offset: 3900,
+            count: 400,
+        },
+    ]);
+    let ResOpData::Read { data, .. } = &rd.results[1].data else {
+        panic!()
+    };
+    assert_eq!(
+        (data.as_slice(), proj.reads()),
+        (
+            [&c0[3900..4096], &c1[0..204]].concat().as_slice(),
+            vec![(0, 3900, 196), (4096, 0, 204)]
+        )
+    );
+    assert_ne!(
+        rpc.call(vec![
+            ArgOp::Putfh(ro_fh),
+            ArgOp::Write {
+                stateid: ro_st,
+                offset: 0,
+                stable: 2,
+                data: b"reject".to_vec()
+            }
+        ])
+        .status,
+        0
+    );
+
+    let (cow_fh, cow_st) = rpc.open_ok(
+        vec![ArgOp::Putfh(pfh), ArgOp::Lookup("cow-weights".into())],
+        cid,
+        b"cow",
+        "model.safetensors",
+        OpenFlag4::NoCreate,
+    );
+    let rw = rpc.call(vec![
+        ArgOp::Putfh(cow_fh.clone()),
+        ArgOp::Write {
+            stateid: cow_st,
+            offset: 10,
+            stable: 2,
+            data: b"COW_OVERLAY".to_vec(),
+        },
+        ArgOp::Read {
+            stateid: cow_st,
+            offset: 10,
+            count: 11,
+        },
+    ]);
+    assert!(
+        rw.status == 0
+            && matches!(&rw.results[2].data, ResOpData::Read { data, .. } if data == b"COW_OVERLAY")
+    );
+    let mut ro_check = Vec::new();
+    proj.read_range(
+        &ro_id,
+        2,
+        10,
+        11,
+        ProjectionActor::new("alice", &[]),
+        &mut ro_check,
+    )?;
+    assert_eq!(ro_check, &c0[10..21]);
+
+    let q = QuarantinedPrincipal {
+        target: contracts::security_shield::QuarantineTarget {
+            principal_id: "alice".into(),
+            reason: "ransomware".into(),
+            worm_lock_id: None,
+        },
+        incident_id: "inc-1".into(),
+        quarantined_at_ms: 1,
+        quarantined_by: "engine".into(),
+    };
+    mem_tables.transact_write(&contracts::shield::put_quarantine_record_transact(
+        quarantine_tid,
+        &q,
+        None,
+    )?)?;
+    gw.sync_quarantine_now()?;
+    assert!(gw.is_quarantined("alice"));
+    let w_op = |d: &[u8]| ArgOp::Write {
+        stateid: cow_st,
+        offset: 0,
+        stable: 2,
+        data: d.to_vec(),
+    };
+    assert_eq!(
+        rpc.call(vec![ArgOp::Putfh(cow_fh.clone()), w_op(b"LOCKED")])
+            .status,
+        1
+    );
+    assert!(gw.unquarantine_principal("alice").is_some());
+    assert_eq!(rpc.call(vec![ArgOp::Putfh(cow_fh), w_op(b"OK")]).status, 0);
+
+    gw.shutdown()?;
+    agent.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn projection_mountpoint_reserves_catalog_share_name() -> Result<()> {
+    check_projection_mountpoint_collision(true)
+}
+
+#[test]
+fn projection_mountpoint_reserves_root_export_child_name() -> Result<()> {
+    check_projection_mountpoint_collision(false)
+}
+
+fn check_projection_mountpoint_collision(catalog_collision: bool) -> Result<()> {
+    let root_files = mem_files(50);
+    let backing_child = if catalog_collision {
+        None
+    } else {
+        Some(root_files.create(
+            EXPORT_ROOT,
+            "proj",
+            FileKind::Directory,
+            &FileSetAttributes {
+                mode: Some(0o777),
+                ..Default::default()
+            },
+            None,
+        )?)
+    };
+    let kept = root_files.create(
+        EXPORT_ROOT,
+        "kept",
+        FileKind::File,
+        &FileSetAttributes::default(),
+        None,
+    )?;
+    let shares = if catalog_collision {
+        vec![Container {
+            kind: ContainerKind::Share,
+            name: "proj".into(),
+            id: "proj".into(),
+            dataset: 51,
+            revision: 1,
+            slot: 1,
+            read_only: false,
+            creation_token: None,
+        }]
+    } else {
+        Vec::new()
+    };
+    let svcs = MultiplexServices::default()
+        .with_files(
+            FilesServices::new()
+                .with_dataset(DatasetId(50), root_files.clone())
+                .with_dataset(DatasetId(51), mem_files(51)),
+        )
+        .with_table(mount_tables(&Arc::new(MemTable::new())))
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(
+            shares,
+        ))));
+    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        svcs,
+        &mtls.srv_cert,
+        &mtls.srv_key,
+        &mtls.ca,
+    )?;
+    let projection = ProjectionMountContext::new(Arc::new(MemProjection::new()), "alice", vec![]);
+    let gw = NfsGatewayNode::start_with_projections(
+        gw_cfg(
+            agent.address(),
+            &client_tls_dir,
+            50,
+            Some(50),
+            "127.0.0.1/32",
+            false,
+        ),
+        None,
+        Some(projection),
+    )?;
+    let mut rpc = Rpc::connect(gw.nfs_addr());
+
+    let lookup = rpc.call(vec![
+        ArgOp::Putrootfh,
+        ArgOp::Lookup("proj".into()),
+        ArgOp::Getattr(AttrRequest::shell_attrs()),
+    ]);
+    let ResOpData::Getattr(attrs) = &lookup.results.last().unwrap().data else {
+        panic!("{lookup:?}");
+    };
+    assert_eq!(attrs.mode, Some(0o555));
+    let projection_inode = attrs.fileid.unwrap();
+
+    // Only one entry with FILEID fits in a 64-byte reply, so the client must resume by cookie.
+    let readdir = |cookie, cookieverf| ArgOp::Readdir {
+        cookie,
+        cookieverf,
+        dircount: 64,
+        maxcount: 64,
+        attr_request: AttrRequest {
+            words: vec![1 << 20],
+        },
+    };
+    let mut cookie = 0;
+    let mut verifier = 0;
+    for (name, inode, expected_eof) in [("kept", kept, false), ("proj", projection_inode, true)] {
+        let listing = rpc.call(vec![ArgOp::Putrootfh, readdir(cookie, verifier)]);
+        let ResOpData::Readdir {
+            entries,
+            cookieverf,
+            eof,
+        } = &listing.results.last().unwrap().data
+        else {
+            panic!("{listing:?}");
+        };
+        assert_eq!(entries.len(), 1, "{listing:?}");
+        assert_eq!(entries[0].name, name);
+        assert_eq!(entries[0].attrs.as_ref().unwrap().fileid, Some(inode));
+        assert_eq!(*eof, expected_eof);
+        cookie = entries[0].cookie;
+        verifier = u64::from_be_bytes(*cookieverf);
+    }
+    let end = rpc.call(vec![ArgOp::Putrootfh, readdir(cookie, verifier)]);
+    assert!(matches!(&end.results.last().unwrap().data,
+        ResOpData::Readdir { entries, eof: true, .. } if entries.is_empty()));
+
+    for (ops, status) in [
+        (
+            vec![
+                ArgOp::Putrootfh,
+                ArgOp::Create {
+                    objtype: CreateType4::Dir,
+                    objname: "proj".into(),
+                    createattrs: Fattr4::default(),
+                },
+            ],
+            EXIST,
+        ),
+        (
+            vec![
+                ArgOp::Putrootfh,
+                ArgOp::Remove {
+                    target: "proj".into(),
+                },
+            ],
+            ROFS,
+        ),
+        (
+            vec![
+                ArgOp::Putrootfh,
+                ArgOp::Savefh,
+                ArgOp::Rename {
+                    oldname: "proj".into(),
+                    newname: "moved".into(),
+                },
+            ],
+            ROFS,
+        ),
+        (
+            vec![
+                ArgOp::Putrootfh,
+                ArgOp::Savefh,
+                ArgOp::Rename {
+                    oldname: "kept".into(),
+                    newname: "proj".into(),
+                },
+            ],
+            ROFS,
+        ),
+        (
+            vec![
+                ArgOp::Putrootfh,
+                ArgOp::Lookup("kept".into()),
+                ArgOp::Savefh,
+                ArgOp::Putrootfh,
+                ArgOp::Link {
+                    newname: "proj".into(),
+                },
+            ],
+            EXIST,
+        ),
+    ] {
+        let response = rpc.call(ops);
+        assert_eq!(response.status, status, "{response:?}");
+    }
+    assert_eq!(root_files.lookup(EXPORT_ROOT, "proj").ok(), backing_child);
+    assert_eq!(root_files.lookup(EXPORT_ROOT, "kept")?, kept);
+
+    gw.shutdown()?;
+    agent.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Result<()> {
+    let mem_tables = Arc::new(MemTable::new());
+    let quarantine_tid = PlatformTableClient::from_unified(Arc::clone(&mem_tables))
+        .ensure_table(&shield_quarantine_spec())?;
+    let team_share = Container {
+        kind: ContainerKind::Share,
+        name: "team-share".into(),
+        id: "team-share".into(),
+        dataset: 41,
+        revision: 1,
+        slot: 1,
+        read_only: false,
+        creation_token: None,
+    };
+    let svcs = MultiplexServices::default()
+        .with_files(
+            FilesServices::new()
+                .with_dataset(DatasetId(40), mem_files(40))
+                .with_dataset(DatasetId(41), mem_files(41)),
+        )
+        .with_table(mount_tables(&mem_tables))
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
+            team_share,
+        ]))));
+    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        svcs,
+        &mtls.srv_cert,
+        &mtls.srv_key,
+        &mtls.ca,
+    )?;
+    let gw = NfsGatewayNode::start(
+        gw_cfg(
+            agent.address(),
+            &client_tls_dir,
+            40,
+            Some(40),
+            "127.0.0.0/8",
+            false,
+        ),
+        None,
+    )?;
+
+    let mut rpc = Rpc::connect(gw.nfs_addr());
+    let cid = rpc.handshake(b"gw-nfs-standard-quarantine");
+    let mut empty = nfs::wire::Encoder::default();
+    empty.bitmap(0);
+    empty.opaque(&[]);
+    let create_how = || OpenFlag4::Create {
+        mode: CreateMode4::Unchecked,
+        attrs: empty.bytes.clone(),
+    };
+
+    // Open a file on the standard catalog share (/team-share/notes.txt) and on root export (/root.txt).
+    let (share_fh, share_st) = rpc.open_ok(
+        vec![ArgOp::Putrootfh, ArgOp::Lookup("team-share".into())],
+        cid,
+        b"sh1",
+        "notes.txt",
+        create_how(),
+    );
+    let (root_fh, root_st) = rpc.open_ok(
+        vec![ArgOp::Putrootfh],
+        cid,
+        b"rt1",
+        "root.txt",
+        create_how(),
+    );
+    let write_op = |stateid, data: &[u8]| ArgOp::Write {
+        stateid,
+        offset: 0,
+        stable: 2,
+        data: data.to_vec(),
+    };
+    let read_op = |stateid| ArgOp::Read {
+        stateid,
+        offset: 0,
+        count: 16,
+    };
+
+    // 1. Before quarantine: writes & reads succeed on both standard share and root export.
+    assert_eq!(
+        rpc.call(vec![
+            ArgOp::Putfh(share_fh.clone()),
+            write_op(share_st, b"share-clean")
+        ])
+        .status,
+        0
+    );
+    assert_eq!(
+        rpc.call(vec![
+            ArgOp::Putfh(root_fh.clone()),
+            write_op(root_st, b"root-clean")
+        ])
+        .status,
+        0
+    );
+
+    let set_quarantine = |principals: &[&str]| -> Result<()> {
+        for key in [
+            "nfs:share:team-share",
+            gamja_gateway::nfs::DEFAULT_NFS_PRINCIPAL,
+        ] {
+            let _ = mem_tables.transact_write(
+                &contracts::shield::delete_quarantine_record_transact(quarantine_tid, key),
+            );
+        }
+        for p in principals {
+            let rec = QuarantinedPrincipal {
+                target: contracts::security_shield::QuarantineTarget {
+                    principal_id: (*p).into(),
+                    reason: "ransomware".into(),
+                    worm_lock_id: None,
+                },
+                incident_id: "inc-std-1".into(),
+                quarantined_at_ms: 1,
+                quarantined_by: "engine".into(),
+            };
+            mem_tables.transact_write(&contracts::shield::put_quarantine_record_transact(
+                quarantine_tid,
+                &rec,
+                None,
+            )?)?;
+        }
+        gw.sync_quarantine_now()
+    };
+
+    // 2. Quarantine standard share principal ("nfs:share:team-share"):
+    //    writes fail with NFS4ERR_PERM (1), reads still work until block_reads is enabled.
+    set_quarantine(&["nfs:share:team-share"])?;
+    assert!(gw.is_quarantined("nfs:share:team-share"));
+    assert_eq!(
+        rpc.call(vec![
+            ArgOp::Putfh(share_fh.clone()),
+            write_op(share_st, b"blocked")
+        ])
+        .status,
+        nfs::wire::PERM
+    );
+    assert_eq!(
+        rpc.call(vec![ArgOp::Putfh(share_fh.clone()), read_op(share_st)])
+            .status,
+        0
+    );
+    // Root export is unaffected by share-specific quarantine.
+    assert_eq!(
+        rpc.call(vec![
+            ArgOp::Putfh(root_fh.clone()),
+            write_op(root_st, b"root-still-ok")
+        ])
+        .status,
+        0
+    );
+
+    // 3. When block_reads() is true, reads on the quarantined standard share also return NFS4ERR_PERM.
+    gw.set_quarantine_block_reads(true);
+    assert_eq!(
+        rpc.call(vec![ArgOp::Putfh(share_fh.clone()), read_op(share_st)])
+            .status,
+        nfs::wire::PERM
+    );
+    gw.set_quarantine_block_reads(false);
+
+    // 4. Unquarantine restores standard share writes immediately.
+    set_quarantine(&[])?;
+    assert_eq!(
+        rpc.call(vec![
+            ArgOp::Putfh(share_fh.clone()),
+            write_op(share_st, b"restored")
+        ])
+        .status,
+        0
+    );
+
+    // 5. Gateway-wide default principal ("nfs:default") blocks BOTH root_files AND standard shares.
+    set_quarantine(&[gamja_gateway::nfs::DEFAULT_NFS_PRINCIPAL])?;
+    assert_eq!(
+        rpc.call(vec![
+            ArgOp::Putfh(root_fh.clone()),
+            write_op(root_st, b"blocked-root")
+        ])
+        .status,
+        nfs::wire::PERM
+    );
+    assert_eq!(
+        rpc.call(vec![
+            ArgOp::Putfh(share_fh.clone()),
+            write_op(share_st, b"blocked-share")
+        ])
+        .status,
+        nfs::wire::PERM
+    );
+    set_quarantine(&[])?;
+    assert_eq!(
+        rpc.call(vec![ArgOp::Putfh(root_fh), write_op(root_st, b"root-ok")])
+            .status,
+        0
+    );
+    assert_eq!(
+        rpc.call(vec![
+            ArgOp::Putfh(share_fh),
+            write_op(share_st, b"share-ok")
+        ])
+        .status,
+        0
+    );
+
+    gw.shutdown()?;
+    agent.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()> {
+    let mem_tables = Arc::new(MemTable::new());
+    let platform = PlatformTableClient::from_unified(mem_tables.clone());
+    let quarantine_tid = platform.ensure_table(&shield_quarantine_spec())?;
+
+    // Seed a pre-existing quarantine record for `nfs:default` before gateway startup.
+    let pre_quarantined = QuarantinedPrincipal {
+        target: contracts::security_shield::QuarantineTarget {
+            principal_id: gamja_gateway::nfs::DEFAULT_NFS_PRINCIPAL.into(),
+            reason: "pre-startup-ransomware".into(),
+            worm_lock_id: None,
+        },
+        incident_id: "inc-startup-1".into(),
+        quarantined_at_ms: 1,
+        quarantined_by: "engine".into(),
+    };
+    mem_tables.transact_write(&contracts::shield::put_quarantine_record_transact(
+        quarantine_tid,
+        &pre_quarantined,
+        None,
+    )?)?;
+
+    // Make shield-table queries fail during startup so the initial sync cannot succeed.
+    let fail_queries = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fq_get = Arc::clone(&fail_queries);
+    let fq_q = Arc::clone(&fail_queries);
+    let hooked = Arc::new(
+        contracts::test_support::HookedTable::new(mem_tables.clone())
+            .on_get(move |port, req| {
+                if req.table_id == quarantine_tid
+                    && fq_get.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Err(Error::backend_message("simulated shield get_item outage"));
+                }
+                port.get_item(req)
+            })
+            .on_query(move |port, req| {
+                if req.table_id == quarantine_tid && fq_q.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Err(Error::backend_message("simulated shield query outage"));
+                }
+                port.query(req)
+            }),
+    );
+    let mut table_svc = TableServices::new(hooked);
+    table_svc.directory = Some(mem_tables.clone());
+    table_svc.platform_ensure = Some(mem_tables.clone());
+
+    let root_files = mem_files(50);
+    let existing_ino = root_files
+        .create(
+            contracts::files::ROOT_INODE,
+            "existing.txt",
+            FileKind::File,
+            &FileSetAttributes::default(),
+            None,
+        )
+        .unwrap();
+    contracts::files::FilesWriteIoPort::write(&*root_files, existing_ino, 0, b"seed-data").unwrap();
+
+    let share = Container {
+        kind: ContainerKind::Share,
+        name: "team-share".into(),
+        id: "team-share".into(),
+        dataset: 51,
+        revision: 1,
+        slot: 1,
+        read_only: false,
+        creation_token: None,
+    };
+    let svcs = MultiplexServices::default()
+        .with_files(
+            FilesServices::new()
+                .with_dataset(DatasetId(50), root_files)
+                .with_dataset(DatasetId(51), mem_files(51)),
+        )
+        .with_table(table_svc)
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
+            share,
+        ]))));
+    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        svcs,
+        &mtls.srv_cert,
+        &mtls.srv_key,
+        &mtls.ca,
+    )?;
+
+    let gw = NfsGatewayNode::start(
+        gw_cfg(
+            agent.address(),
+            &client_tls_dir,
+            50,
+            Some(50),
+            "127.0.0.0/8",
+            false,
+        ),
+        None,
+    )?;
+    assert!(!gw.security_synced());
+
+    let mut rpc = Rpc::connect(gw.nfs_addr());
+    let cid = rpc.handshake(b"gw-nfs-startup-fail-closed");
+    let mut empty = nfs::wire::Encoder::default();
+    empty.bitmap(0);
+    empty.opaque(&[]);
+    let create_how = || OpenFlag4::Create {
+        mode: CreateMode4::Unchecked,
+        attrs: empty.bytes.clone(),
+    };
+
+    // 1. Before any sync succeeds, BOTH writes and reads MUST fail closed with NFS4ERR_PERM.
+    let write_attempt = rpc.call(vec![
+        ArgOp::Putrootfh,
+        ArgOp::Open {
+            seqid: 1,
+            share_access: 3,
+            share_deny: 0,
+            owner: OpenOwner4 {
+                clientid: cid,
+                owner: b"w1".to_vec(),
+            },
+            openhow: create_how(),
+            claim: OpenClaim4::Null("blocked.txt".into()),
+        },
+    ]);
+    assert_eq!(write_attempt.status, nfs::wire::PERM);
+
+    let read_lookup_attempt =
+        rpc.call(vec![ArgOp::Putrootfh, ArgOp::Lookup("existing.txt".into())]);
+    assert_eq!(read_lookup_attempt.status, nfs::wire::PERM);
+
+    let share_lookup_attempt = rpc.call(vec![ArgOp::Putrootfh, ArgOp::Lookup("team-share".into())]);
+    assert_eq!(share_lookup_attempt.status, nfs::wire::PERM);
+
+    // 2. Restore shield table and complete the first sync: pre-quarantined `nfs:default`
+    //    is now enforced (writes remain rejected, non-blocked reads succeed).
+    fail_queries.store(false, std::sync::atomic::Ordering::Release);
+    gw.sync_quarantine_now()?;
+    assert!(gw.security_synced());
+    assert!(gw.is_quarantined(gamja_gateway::nfs::DEFAULT_NFS_PRINCIPAL));
+
+    let still_blocked_write = rpc.call(vec![
+        ArgOp::Putrootfh,
+        ArgOp::Open {
+            seqid: 2,
+            share_access: 3,
+            share_deny: 0,
+            owner: OpenOwner4 {
+                clientid: cid,
+                owner: b"w2".to_vec(),
+            },
+            openhow: create_how(),
+            claim: OpenClaim4::Null("still-blocked.txt".into()),
+        },
+    ]);
+    assert_eq!(still_blocked_write.status, nfs::wire::PERM);
+
+    let (existing_fh, existing_st) = rpc.open_ok(
+        vec![ArgOp::Putrootfh],
+        cid,
+        b"ro",
+        "existing.txt",
+        OpenFlag4::NoCreate,
+    );
+    let read_res = rpc.call(vec![
+        ArgOp::Putfh(existing_fh),
+        ArgOp::Read {
+            stateid: existing_st,
+            offset: 0,
+            count: 16,
+        },
+    ]);
+    assert_eq!(read_res.status, 0);
+
+    // 3. Unquarantine `nfs:default` and sync: writes recover immediately.
+    mem_tables.transact_write(&contracts::shield::delete_quarantine_record_transact(
+        quarantine_tid,
+        gamja_gateway::nfs::DEFAULT_NFS_PRINCIPAL,
+    ))?;
+    gw.sync_quarantine_now()?;
+    assert!(!gw.is_quarantined(gamja_gateway::nfs::DEFAULT_NFS_PRINCIPAL));
+
+    let (new_fh, new_st) = rpc.open_ok(
+        vec![ArgOp::Putrootfh],
+        cid,
+        b"w3",
+        "allowed.txt",
+        create_how(),
+    );
+    let write_res = rpc.call(vec![
+        ArgOp::Putfh(new_fh),
+        ArgOp::Write {
+            stateid: new_st,
+            offset: 0,
+            stable: 2,
+            data: b"recovered".to_vec(),
+        },
+    ]);
+    assert_eq!(write_res.status, 0);
+
+    gw.shutdown()?;
+    agent.shutdown()?;
+    Ok(())
+}

@@ -163,7 +163,8 @@ impl Pool {
         acknowledgement: impl FnOnce(usize) -> Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<usize> {
         self.files.remove(dataset_shard(dataset), &dataset);
-        let prefix = kv::Database::native_namespace_prefix(&crate::filesystem::namespace(dataset))?;
+        let prefix =
+            volume::kv::Database::native_namespace_prefix(&crate::filesystem::namespace(dataset))?;
         let snap = self.store.snapshot()?;
         let page = snap.scan_prefix(&prefix, None, limit.clamp(1, 128))?;
         let mut ops: Vec<_> = page
@@ -189,7 +190,7 @@ impl Pool {
         let metadata_keys = self.metadata.dataset_key_count(dataset)?;
         let blob_keys = self.blob.dataset_key_count(dataset)?;
         let ns = crate::filesystem::namespace(dataset);
-        let prefix = kv::Database::native_namespace_prefix(&ns)?;
+        let prefix = volume::kv::Database::native_namespace_prefix(&ns)?;
         let snap = self.store.snapshot()?;
         let mut filesystem_keys = 0usize;
         let mut after: Option<Vec<u8>> = None;

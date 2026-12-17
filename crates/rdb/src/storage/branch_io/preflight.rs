@@ -87,7 +87,7 @@ pub(super) fn after_unpin(snap: &Snapshot, pin: &[u8]) -> Result<Option<u64>> {
     // Equal-generation anchors, including dataset pins, still protect history.
     let mut remove = snap
         .get(pin)?
-        .map(|_| bkeys::decode_branch_pin_key(pin).map(|p| p.0))
+        .map(|value| contracts::branch_cow::pins::decode(pin, &value).map(|p| p.generation))
         .transpose()?;
     let mut floor: Option<u64> = None;
     branch::history_pins::visit_history_pins(snap, now_ms(), |generation| {

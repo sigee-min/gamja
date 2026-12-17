@@ -186,7 +186,12 @@ fn retire_history_reopens_after_each_stage_and_drains_racing_pin() -> Result<()>
             );
             assert!(
                 new.snapshot()?
-                    .get(&pins::key(generation, dataset, retention, &pin_id))?
+                    .get(&pins::key(
+                        generation,
+                        pins::HistoryPinScope::Dataset(dataset),
+                        retention,
+                        &pin_id,
+                    ))?
                     .is_some()
             );
             assert_eq!(fixture.slab.cas_index().live_bytes(), before);
@@ -201,7 +206,10 @@ fn retire_history_reopens_after_each_stage_and_drains_racing_pin() -> Result<()>
                 let rows = shard.snapshot()?.scan_prefix(pins::PREFIX, None, 16)?;
                 assert_eq!(rows.entries.len(), 1);
                 let (key, value) = &rows.entries[0];
-                assert_eq!(pins::decode(key, value)?.dataset, other);
+                assert_eq!(
+                    pins::decode(key, value)?.scope,
+                    pins::HistoryPinScope::Dataset(other)
+                );
             }
         }
         assert!(fixture.catalog.retire_step_once()?);
@@ -240,7 +248,10 @@ fn retire_history_reopens_after_each_stage_and_drains_racing_pin() -> Result<()>
         let rows = snapshot.scan_prefix(pins::PREFIX, None, 16)?;
         assert_eq!(rows.entries.len(), 1);
         let (key, value) = &rows.entries[0];
-        assert_eq!(pins::decode(key, value)?.dataset, other);
+        assert_eq!(
+            pins::decode(key, value)?.scope,
+            pins::HistoryPinScope::Dataset(other)
+        );
         assert!(shard.pool().dataset_residual_counts(dataset)?.is_zero());
     }
     assert_eq!(fixture.slab.cas_index().live_bytes(), 0);

@@ -3,8 +3,6 @@ mod copy;
 mod retire;
 mod usage;
 pub use usage::LinkBytePrecondition;
-#[cfg(test)]
-pub(crate) use usage::snapshot_visible_file_bytes;
 pub(crate) use usage::{
     retired_directory_in, staged_tree_bytes_at, visible_file_at, visible_file_in,
 };
@@ -12,7 +10,7 @@ pub(crate) const ABORTED: u64 = 1 << 63;
 const OWNER_CLEANUP_BATCH: usize = 64;
 use crate::{FileSystem, format::*, model::*};
 use contracts::{BlobPort, NamespacePort};
-use kv::WriteTransaction;
+use volume::kv::WriteTransaction;
 
 pub(crate) fn clear_tree_owners_in(tx: &WriteTransaction, root: u64) -> Result<()> {
     let mut owners = tx.open_table(TREE_OWNERS).map_err(backend)?;
@@ -80,7 +78,7 @@ pub(crate) fn epoch_in(tx: &WriteTransaction) -> Result<u64> {
         .map_err(backend)?
         .map_or(0, |v| v.value()))
 }
-pub(crate) fn epoch_at(tx: &kv::ReadTransaction) -> Result<u64> {
+pub(crate) fn epoch_at(tx: &volume::kv::ReadTransaction) -> Result<u64> {
     Ok(tx
         .open_table(SYSTEM)
         .map_err(backend)?
@@ -135,12 +133,16 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         }
         Ok(())
     }
-    pub(crate) fn hidden_tree_node(&self, tx: &kv::ReadTransaction, node: &Node) -> Result<bool> {
+    pub(crate) fn hidden_tree_node(
+        &self,
+        tx: &volume::kv::ReadTransaction,
+        node: &Node,
+    ) -> Result<bool> {
         private_at(tx, node)
     }
 }
 
-pub(crate) fn private_at(tx: &kv::ReadTransaction, node: &Node) -> Result<bool> {
+pub(crate) fn private_at(tx: &volume::kv::ReadTransaction, node: &Node) -> Result<bool> {
     let owners = tx.open_table(TREE_OWNERS).map_err(backend)?;
     private(
         node,

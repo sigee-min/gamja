@@ -56,6 +56,13 @@ impl AuthzSettings {
         }
         Ok(())
     }
+
+    /// Copy bootstrap file and staleness settings into `auth::Config`.
+    #[cfg(feature = "authority")]
+    pub fn apply_to_auth_config(&self, cfg: &mut auth::Config) {
+        cfg.authz.bootstrap_file = self.bootstrap_file.clone();
+        cfg.authz.security_max_staleness_secs = self.security_max_staleness_secs;
+    }
 }
 
 /// Shared declarative authz bootstrap, security staleness, and Role-First JWT claim settings
@@ -112,6 +119,29 @@ impl RoleClaimAuthzSettings {
         }
         Ok(())
     }
+
+    /// Copy bootstrap file and staleness settings into `auth::Config`.
+    #[cfg(feature = "authority")]
+    pub fn apply_to_auth_config(&self, cfg: &mut auth::Config) {
+        cfg.authz.bootstrap_file = self.bootstrap_file.clone();
+        cfg.authz.security_max_staleness_secs = self.security_max_staleness_secs;
+    }
+}
+
+/// Apply `GAMJA_PUBLIC_ORIGIN` and `GAMJA_ALLOW_INSECURE_LOOPBACK` overrides to `auth`
+/// (configured proxy IPs/CIDRs fail closed).
+#[cfg(feature = "authority")]
+pub fn apply_origin_auth_env<F: Fn(&str) -> Option<String>>(
+    env: &EnvReader<F>,
+    auth: &mut auth::OriginAuthFileSettings,
+) -> Result<()> {
+    env.apply_edge_origin_env(
+        &[model::env::PUBLIC_ORIGIN],
+        &mut auth.public_origin,
+        &mut auth.allow_insecure_loopback,
+        &auth.trusted_proxy_ips,
+        &auth.trusted_proxy_cidrs,
+    )
 }
 
 /// Shared public-origin and loopback-override settings composed by the edge-fronted streaming

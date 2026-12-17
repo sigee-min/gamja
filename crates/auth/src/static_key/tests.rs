@@ -452,6 +452,24 @@ async fn static_key_provisioning_entrypoints_share_validation_and_normalization(
             "invalid_argument",
         ),
         (
+            "non_root_without_role_arn",
+            CreateStaticKeyRequest {
+                name: "valid".into(),
+                namespace: Some("  finance  ".into()),
+                ..Default::default()
+            },
+            "invalid_argument",
+        ),
+        (
+            "root_account_alias_without_role_arn",
+            CreateStaticKeyRequest {
+                name: "valid".into(),
+                namespace: Some(contracts::authz::AWS_ROOT_ACCOUNT_ALIAS.into()),
+                ..Default::default()
+            },
+            "invalid_argument",
+        ),
+        (
             "non_future_expires_at",
             req_key("valid", None, None, Some(now)),
             "invalid_argument",
@@ -569,7 +587,7 @@ async fn static_key_console_provisioning_enforces_create_and_pass_role_permissio
         })
     };
 
-    // Without iam:CreateAccessKey, unauthorized fails before role_arn syntax validation.
+    // Without iam:CreateAccessKey, unauthorized fails before role_arn and bare-static validation.
     let denied = mk_session("denied", "no-create-perms").await?;
     let err = auth
         .create_static_key(
@@ -579,6 +597,19 @@ async fn static_key_console_provisioning_enforces_create_and_pass_role_permissio
         )
         .await
         .expect_err("missing iam:CreateAccessKey must return Unauthorized");
+    assert!(matches!(err, Error::Unauthorized));
+    let err = auth
+        .create_static_key(
+            &denied.cookie,
+            &denied.csrf_token,
+            CreateStaticKeyRequest {
+                name: "denied-acme".into(),
+                namespace: Some("acme".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("missing iam:CreateAccessKey must return Unauthorized for roleless non-root");
     assert!(matches!(err, Error::Unauthorized));
 
     // With iam:CreateAccessKey but without iam:PassRole, binding a role is rejected.
@@ -604,6 +635,176 @@ async fn static_key_console_provisioning_enforces_create_and_pass_role_permissio
         .await?;
     assert_eq!(created.name, "delegated");
     assert_eq!(created.role_arn.as_deref(), Some(ROLE));
+
+    Ok(())
+}
+
+const ACME_ROLE: &str = "arn:gamja:iam::acme:role/acme-reader";
+
+async fn non_root_static_key_fixture()
+-> Result<(std::sync::Arc<Authority>, crate::session::ConsoleSession)> {
+    let mut cfg = loopback_cfg();
+    cfg.providers.bootstrap_admin_password =
+        Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
+    cfg.limits.max_static_keys = 2;
+    let auth = Authority::new(mem_tables(), cfg).await?;
+
+    let actor = ActorAuthority::root();
+    for ns in ["root", "acme"] {
+        auth.authz_store().upsert_namespace(
+            &actor,
+            UpsertNamespaceInput {
+                namespace: ns.into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        )?;
+    }
+    auth.authz_store().upsert_role(
+        &actor,
+        UpsertRoleInput {
+            namespace: "acme".into(),
+            name: "acme-reader".into(),
+            description: None,
+            trust_policy_json: json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Principal": "*",
+                    "Action": ["sts:AssumeRoleWithWebIdentity", "sts:AssumeRole"]
+                }]
+            })
+            .to_string(),
+            attached_policies: vec![],
+            inline_policy_json: Some(
+                json!({
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                        "Effect": "Allow",
+                        "Action": "s3:GetObject",
+                        "Resource": "arn:aws:s3:::acme/*"
+                    }]
+                })
+                .to_string(),
+            ),
+            permission_boundary: None,
+            max_session_secs: 3600,
+            allow_console_admin: false,
+            enabled: true,
+        },
+    )?;
+
+    let admin = auth.create_session(Principal::LocalAdmin).await?;
+    Ok((auth, admin))
+}
+
+#[tokio::test]
+async fn create_static_key_rejects_roleless_non_root_before_persistence() -> Result<()> {
+    let (auth, admin) = non_root_static_key_fixture().await?;
+
+    let err = auth
+        .create_static_key(
+            &admin.cookie,
+            &admin.csrf_token,
+            CreateStaticKeyRequest {
+                name: "acme-bare".into(),
+                namespace: Some("  acme  ".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("roleless non-root static key must be rejected");
+    assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+    assert!(
+        auth.list_static_keys(&admin.cookie).await?.is_empty(),
+        "rejected creation must not persist any static key"
+    );
+
+    let acme_bound = auth
+        .create_static_key(
+            &admin.cookie,
+            &admin.csrf_token,
+            CreateStaticKeyRequest {
+                name: "acme-bound".into(),
+                namespace: Some("acme".into()),
+                role_arn: Some(ACME_ROLE.into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(acme_bound.namespace, "acme");
+    assert_eq!(acme_bound.role_arn.as_deref(), Some(ACME_ROLE));
+    let acme_sess = auth
+        .signing_session(&acme_bound.access_key)
+        .await?
+        .expect("role-bound acme signing session");
+    assert!(acme_sess.allows(s3_actions::GET_OBJECT, "arn:aws:s3:::acme/report.csv")?);
+
+    // max_static_keys == 2: succeeding here also proves the rejected call left quota unchanged.
+    let root_bare = auth
+        .create_static_key(
+            &admin.cookie,
+            &admin.csrf_token,
+            CreateStaticKeyRequest {
+                name: "team/root-bare".into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(root_bare.namespace, "root");
+    assert_eq!(root_bare.role_arn, None);
+    assert!(auth.signing_session(&root_bare.access_key).await?.is_some());
+    assert_eq!(auth.list_static_keys(&admin.cookie).await?.len(), 2);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_static_key_as_root_rejects_roleless_non_root_before_persistence() -> Result<()> {
+    let (auth, admin) = non_root_static_key_fixture().await?;
+
+    let err = auth
+        .create_static_key_as_root(CreateStaticKeyRequest {
+            name: "acme-bare".into(),
+            namespace: Some("  acme  ".into()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("roleless non-root static key must be rejected");
+    assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+    assert!(
+        auth.list_static_keys(&admin.cookie).await?.is_empty(),
+        "rejected creation must not persist any static key"
+    );
+
+    let acme_bound = auth
+        .create_static_key_as_root(CreateStaticKeyRequest {
+            name: "acme-bound".into(),
+            namespace: Some("acme".into()),
+            role_arn: Some(ACME_ROLE.into()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(acme_bound.namespace, "acme");
+    assert_eq!(acme_bound.role_arn.as_deref(), Some(ACME_ROLE));
+    let acme_sess = auth
+        .signing_session(&acme_bound.access_key)
+        .await?
+        .expect("role-bound acme signing session");
+    assert!(acme_sess.allows(s3_actions::GET_OBJECT, "arn:aws:s3:::acme/report.csv")?);
+
+    // max_static_keys == 2: succeeding here also proves the rejected call left quota unchanged.
+    let root_bare = auth
+        .create_static_key_as_root(CreateStaticKeyRequest {
+            name: "team/root-bare".into(),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(root_bare.namespace, "root");
+    assert_eq!(root_bare.role_arn, None);
+    assert!(auth.signing_session(&root_bare.access_key).await?.is_some());
+    assert_eq!(auth.list_static_keys(&admin.cookie).await?.len(), 2);
 
     Ok(())
 }

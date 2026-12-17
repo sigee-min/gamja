@@ -197,7 +197,10 @@ async fn main_writes_zero_history_keys_when_zero_branches_active() {
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::TS), 0);
-    assert_eq!(f.count_keys_with_prefix(bkeys::PIN), 0);
+    assert_eq!(
+        f.count_keys_with_prefix(contracts::branch_cow::pins::PREFIX),
+        0
+    );
     assert_eq!(f.count_keys_with_prefix(bkeys::OVERLAY), 0);
 
     f.engine
@@ -324,7 +327,10 @@ async fn branched_toast_survives_main_update_delete_and_slab_compact_then_reclai
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::TS), 0);
-    assert_eq!(f.count_keys_with_prefix(bkeys::PIN), 0);
+    assert_eq!(
+        f.count_keys_with_prefix(contracts::branch_cow::pins::PREFIX),
+        0
+    );
     assert_eq!(f.count_keys_with_prefix(bkeys::OVERLAY), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::META), 0);
 
@@ -598,7 +604,10 @@ async fn ddl_truncate_and_drop_table_preserve_active_branch_toast_until_branch_d
     let _ = f.slab.compact().unwrap();
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 0);
-    assert_eq!(f.count_keys_with_prefix(bkeys::PIN), 0);
+    assert_eq!(
+        f.count_keys_with_prefix(contracts::branch_cow::pins::PREFIX),
+        0
+    );
     assert_eq!(f.slab.live_refcounts(), 0);
 }
 
@@ -867,7 +876,7 @@ async fn maintenance_lock_serializes_rdb_history_gc_on_shared_shard_leaves_zero_
     assert_eq!(f.slab.live_refcounts(), 2);
 
     let shard = find_store_with_rdb_history(&f);
-    delete_all_prefix(&shard, bkeys::PIN);
+    delete_all_prefix(&shard, contracts::branch_cow::pins::PREFIX);
     // Hold the same lock as a pruning pass on the shared store.
     let (commit_entered_tx, commit_entered_rx) = std::sync::mpsc::channel();
     let shard_gc = Arc::clone(&shard);
@@ -989,7 +998,7 @@ async fn pool_gc_before_rdb_gc_on_shared_shard_preserves_rdb_toast_release_inten
             volume::DEFAULT_KV_COMMIT_TIMEOUT,
         )
         .unwrap();
-    delete_all_prefix(&shard, bkeys::PIN);
+    delete_all_prefix(&shard, contracts::branch_cow::pins::PREFIX);
 
     // Order A: Pool GC runs BEFORE RDB GC on the shared shard.
     // Pool GC must delete ONLY Pool entries and leave the RDB pre-image + index intact so RDB GC
@@ -1051,7 +1060,7 @@ async fn pool_gc_before_rdb_gc_on_shared_shard_preserves_rdb_toast_release_inten
             volume::DEFAULT_KV_COMMIT_TIMEOUT,
         )
         .unwrap();
-    delete_all_prefix(&shard, bkeys::PIN);
+    delete_all_prefix(&shard, contracts::branch_cow::pins::PREFIX);
 
     let rdb_pruned_2 =
         rdb::storage::branch_io::prune_unpinned_rdb_history(&shard, f.slab.as_ref()).unwrap();
@@ -1283,7 +1292,10 @@ async fn last_pin_conflict_preserves_history_and_branch_across_all_shards() {
     let (key, original) = history();
     replace(&key, &bkeys::encode_live_value(&legacy.bytes).unwrap());
     let image = shard_images(&f);
-    assert_eq!(f.count_keys_with_prefix(bkeys::PIN), 4);
+    assert_eq!(
+        f.count_keys_with_prefix(contracts::branch_cow::pins::PREFIX),
+        4
+    );
     let err = f.engine.unpin_time_travel("last", seq).unwrap_err();
     assert!(format!("{err:?}").contains("legacy TOAST"));
     assert_eq!(shard_images(&f), image);
@@ -1291,7 +1303,11 @@ async fn last_pin_conflict_preserves_history_and_branch_across_all_shards() {
     replace(&key, &original);
     f.slab.release_batch(&legacy.allocated_toast_ptrs).unwrap();
     f.engine.unpin_time_travel("last", seq).unwrap();
-    for prefix in [bkeys::PIN, bkeys::HIST, bkeys::HIST_GEN] {
+    for prefix in [
+        contracts::branch_cow::pins::PREFIX,
+        bkeys::HIST,
+        bkeys::HIST_GEN,
+    ] {
         assert_eq!(f.count_keys_with_prefix(prefix), 0);
     }
     assert_eq!(f.slab.live_refcounts(), 0);

@@ -32,7 +32,6 @@ replication = { path = "../replication" }
 contracts = { path = "../contracts", features = ["test-support"] }
 pool = { path = "../pool", features = ["test-raw-store"] }
 volume = { path = "../volume", features = ["test-fast-sync"] }
-metadata = { path = "../metadata" }
 tempfile.workspace = true
 
 [lints]

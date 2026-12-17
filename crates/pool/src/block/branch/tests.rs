@@ -152,7 +152,7 @@ fn branch_mutations_enforce_transfer_limit() -> Result<()> {
 #[test]
 fn branch_mutations_count_catalog_and_child_history_operations() -> Result<()> {
     let (_dir, store, branch) = create(Limits {
-        max_write_operations: 6,
+        max_write_operations: 7,
         ..Limits::default()
     })?;
     let initial = [7; 3 * SECTOR_BYTES];

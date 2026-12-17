@@ -36,7 +36,7 @@ pub(crate) fn check_condition(condition: EntryCondition, current: Option<&Node>)
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     fn materialize_staged(
         &self,
-        tx: &kv::WriteTransaction<'_>,
+        tx: &volume::kv::WriteTransaction<'_>,
         staged: &StagedContent,
     ) -> Result<(Node, ChunkId)> {
         match staged {

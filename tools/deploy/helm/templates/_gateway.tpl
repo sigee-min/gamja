@@ -74,8 +74,8 @@ spec:
         - name: {{ $component }}
           image: {{ include "gamja.imageRef" (list $root $image) | quote }}
           imagePullPolicy: {{ $image.pullPolicy }}
-          command: [{{ printf "/usr/local/bin/gamja-%s" $component }}]
-          args: [serve, {{ printf "/etc/gamja/%s.toml" $component }}]
+          command: ["/usr/local/bin/gamja-gateway"]
+          args: ["--role", {{ trimPrefix "gw-" $component | quote }}, "serve", {{ printf "/etc/gamja/%s.toml" $component }}]
           securityContext:
             {{- include "gamja.containerSecurity" $root | nindent 12 }}
           ports:

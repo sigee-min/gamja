@@ -1208,13 +1208,8 @@ mod tests {
         let req = Bytes::from_static(b"{}");
         for decl in [Some(req.len() as u64), None] {
             assert_eq!(
-                rpc.send(
-                    "/v1/ctrl/enroll",
-                    &hdrs,
-                    RpcRequestBody::Owned(req.clone()),
-                    decl
-                )?
-                .status,
+                rpc.send("/v1/ctrl/enroll", &hdrs, RpcRequestBody::Bytes(&req), decl)?
+                    .status,
                 200
             );
         }

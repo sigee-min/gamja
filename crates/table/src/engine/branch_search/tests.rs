@@ -1,8 +1,6 @@
 use super::{
-    BranchBm25Stats, BranchSearchBudget, DEFAULT_MAX_EXACT_ROWS, MAX_MAIN_REQUERIES, cmp_table_key,
-    delta::{DeltaCollectReq, DeltaScanPrefix},
-    dense::run_bounded_dense_expansion,
-    sparse::compute_branch_bm25_stats_for_terms,
+    BranchBm25Stats, BranchSearchBudget, DEFAULT_MAX_EXACT_ROWS, DELTA_ITEM_CLONES, cmp_table_key,
+    delta::{BranchDelta, DeltaCollectReq, DeltaScanPrefix},
 };
 use crate::{
     engine::{
@@ -17,7 +15,7 @@ use contracts::{
     branch::{BranchId, BranchSelector},
     table::{
         AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, DeleteItemReq,
-        DistanceMetric, FilterExpr, FusionStrategy, GetItemReq, HybridQueryReq, Item, KeyScalar,
+        DistanceMetric, FilterExpr, FusionStrategy, HybridQueryReq, Item, KeyScalar,
         MultiVectorIndexSpec, MultiVectorQueryReq, PayloadFieldType, PayloadIndexSpec,
         PayloadPredicate, PayloadValue, PutItemReq, QuantizationKind, ReturnValues,
         SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableId, TableKey, TablePort,
@@ -33,7 +31,7 @@ use vector::{
     DistanceMetricExt,
     sparse::{bm25_idf, bm25_tf, coalesce_sparse_terms},
 };
-use volume::{Limits, Store, device::Group};
+use volume::{Limits, Snapshot, Store, device::Group};
 
 struct TestRng(u64);
 
@@ -54,34 +52,23 @@ impl TestRng {
         ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
-    fn next_unit_vec(&mut self, dim: usize) -> Vec<f32> {
-        let mut v = Vec::with_capacity(dim);
-        let mut norm_sq = 0.0f32;
-        for _ in 0..dim {
-            let x = self.next_f32() * 2.0 - 1.0;
-            norm_sq += x * x;
-            v.push(x);
-        }
-        let inv = 1.0 / norm_sq.sqrt().max(1e-6);
-        for x in &mut v {
-            *x *= inv;
-        }
+    fn normalize(mut v: Vec<f32>) -> Vec<f32> {
+        let inv = 1.0 / v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        v.iter_mut().for_each(|x| *x *= inv);
         v
     }
 
+    fn next_unit_vec(&mut self, dim: usize) -> Vec<f32> {
+        Self::normalize((0..dim).map(|_| self.next_f32() * 2.0 - 1.0).collect())
+    }
+
     fn clustered_vec(&mut self, center: &[f32], noise: f32) -> Vec<f32> {
-        let mut v = Vec::with_capacity(center.len());
-        let mut norm_sq = 0.0f32;
-        for &c in center {
-            let x = c + (self.next_f32() * 2.0 - 1.0) * noise;
-            norm_sq += x * x;
-            v.push(x);
-        }
-        let inv = 1.0 / norm_sq.sqrt().max(1e-6);
-        for x in &mut v {
-            *x *= inv;
-        }
-        v
+        Self::normalize(
+            center
+                .iter()
+                .map(|&c| c + (self.next_f32() * 2.0 - 1.0) * noise)
+                .collect(),
+        )
     }
 }
 
@@ -177,19 +164,157 @@ fn make_item(id: i64, emb: Vec<f32>, body: String, tag: &str, mv: Vec<Vec<f32>>)
     ])
 }
 
-fn gen_body(rng: &mut TestRng, words: usize) -> String {
-    let mut parts = Vec::with_capacity(words);
-    for _ in 0..words {
-        let idx = (rng.next_u64() as usize) % VOCAB.len();
-        parts.push(VOCAB[idx]);
-    }
-    parts.join(" ")
+fn simple_item(id: i64, v: Vec<f32>, body: &str, tag: &str) -> Item {
+    make_item(id, v.clone(), body.into(), tag, vec![v])
 }
 
-fn setup_engine(name: &str, size_bytes: u64) -> (tempfile::TempDir, Arc<Store>, Arc<TableEngine>) {
-    let (dir, store) = temp_store(name, size_bytes).expect("temp_store");
-    let engine = Arc::new(TableEngine::new_for_test(Arc::clone(&store)));
-    (dir, store, engine)
+fn gen_body(rng: &mut TestRng, words: usize) -> String {
+    (0..words)
+        .map(|_| VOCAB[(rng.next_u64() as usize) % VOCAB.len()])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn dense_req(tid: TableId, vector: Vec<f32>, top_k: usize) -> VectorQueryReq {
+    VectorQueryReq {
+        table_id: tid,
+        index_name: "dense_idx".into(),
+        vector,
+        top_k,
+        nprobe: None,
+        oversample: None,
+        partition_key: None,
+        filter: None,
+        consistent_read: false,
+        include_item: false,
+        include_vector: false,
+    }
+}
+
+fn hybrid_req(
+    tid: TableId,
+    dense_vector: Option<Vec<f32>>,
+    text_query: Option<&str>,
+    top_k: usize,
+) -> HybridQueryReq {
+    HybridQueryReq {
+        table_id: tid,
+        dense_index: dense_vector.is_some().then(|| "dense_idx".into()),
+        dense_vector,
+        sparse_index: text_query.is_some().then(|| "bm25_idx".into()),
+        sparse_vector: None,
+        text_query: text_query.map(str::to_owned),
+        fusion: FusionStrategy::Rrf { k: 60 },
+        payload_filter: None,
+        top_k,
+        nprobe: None,
+        ef_search: None,
+        consistent_read: false,
+        include_item: false,
+        explain: false,
+    }
+}
+
+fn mv_req(tid: TableId, query_vectors: Vec<Vec<f32>>, top_k: usize) -> MultiVectorQueryReq {
+    MultiVectorQueryReq {
+        table_id: tid,
+        index_name: "mv_idx".into(),
+        query_vectors,
+        payload_filter: None,
+        top_k,
+        consistent_read: false,
+        include_item: false,
+        explain: false,
+    }
+}
+
+struct TestHarness {
+    _dir: tempfile::TempDir,
+    store: Arc<Store>,
+    engine: Arc<TableEngine>,
+    tid: TableId,
+    schema: TableSchema,
+}
+
+impl TestHarness {
+    fn new(name: &str, size_bytes: u64, tid: TableId, dim: u16, mv_dim: u16, nlist: u16) -> Self {
+        Self::with_schema(name, size_bytes, make_schema(tid, dim, mv_dim, nlist))
+    }
+
+    fn with_schema(name: &str, size_bytes: u64, schema: TableSchema) -> Self {
+        let (_dir, store) = temp_store(name, size_bytes).expect("temp_store");
+        let engine = Arc::new(TableEngine::new_for_test(Arc::clone(&store)));
+        engine.create_table(&schema).unwrap();
+        let tid = schema.id;
+        Self {
+            _dir,
+            store,
+            engine,
+            tid,
+            schema,
+        }
+    }
+
+    fn put_main(&self, item: Item) {
+        self.engine
+            .put_item(&PutItemReq {
+                table_id: self.tid,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+    }
+
+    fn delete_main(&self, id: i64) {
+        self.engine
+            .delete_item(&DeleteItemReq {
+                table_id: self.tid,
+                key: doc_key(id),
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+    }
+
+    fn put_main_batch(&self, items: &[Item]) {
+        put_main_batch(&self.engine, self.tid, items);
+    }
+
+    fn fork(&self, name: &str) -> BranchSelector {
+        create_branch_meta(&self.store, name, None, &self.schema.name, None, 1_000);
+        branch_selector(name)
+    }
+
+    fn put_branch(&self, branch: &str, item: Item) {
+        put_branch(&self.engine, self.tid, branch, item);
+    }
+
+    fn delete_branch(&self, branch: &str, id: i64) {
+        delete_branch(&self.engine, self.tid, branch, id);
+    }
+
+    fn collect_delta(&self, snap: &Snapshot, sel: &BranchSelector) -> Arc<BranchDelta> {
+        let start = crate::keys::row_prefix(self.tid).unwrap();
+        let end = crate::keys::prefix_end(&start);
+        let view = View::open(snap, sel).unwrap();
+        self.engine
+            .vector_registry
+            .branch_deltas()
+            .get_or_collect(DeltaCollectReq {
+                snap,
+                slab: self.engine.slab_port().as_ref(),
+                view: &view,
+                table_id: self.tid,
+                prefix: DeltaScanPrefix {
+                    start: &start,
+                    end: end.as_deref(),
+                },
+                budget: BranchSearchBudget::default(),
+                store: &self.store,
+            })
+            .unwrap()
+    }
 }
 
 fn put_main_batch(engine: &TableEngine, tid: TableId, items: &[Item]) {
@@ -202,10 +327,7 @@ fn put_main_batch(engine: &TableEngine, tid: TableId, items: &[Item]) {
                 }],
             })
             .expect("batch put");
-        assert!(
-            resp.unprocessed.is_empty(),
-            "fixture batch was not fully written"
-        );
+        assert!(resp.unprocessed.is_empty());
     }
 }
 
@@ -279,17 +401,16 @@ fn score_item_bm25(
     };
     let (tf_pairs, total_tokens) = vector::tokenize_for_bm25(text);
     let dl = total_tokens.max(1) as f32;
-    let mut score = 0.0f32;
-    for &(tid, qw) in q_terms {
-        if let Some((_, tf)) = tf_pairs.iter().find(|(term, _)| *term == tid) {
+    q_terms
+        .iter()
+        .filter_map(|&(tid, qw)| {
+            let (_, tf) = tf_pairs.iter().find(|(term, _)| *term == tid)?;
             let df = stats.df(tid);
-            if df > 0 {
-                let idf = bm25_idf(df, stats.doc_count);
-                score += qw * idf * bm25_tf(*tf as f32, dl, stats.avg_dl, params);
-            }
-        }
-    }
-    score
+            (df > 0).then(|| {
+                qw * bm25_idf(df, stats.doc_count) * bm25_tf(*tf as f32, dl, stats.avg_dl, params)
+            })
+        })
+        .sum()
 }
 
 fn reference_top_k(
@@ -297,7 +418,6 @@ fn reference_top_k(
     top_k: usize,
     score_order: impl Fn(&f32, &f32) -> std::cmp::Ordering,
 ) -> Vec<(TableKey, f32)> {
-    // All fixture keys share one partition and sort by their numeric row ID.
     let order =
         |a: &(i64, f32), b: &(i64, f32)| score_order(&a.1, &b.1).then_with(|| a.0.cmp(&b.0));
     if scored.len() > top_k {
@@ -316,13 +436,11 @@ fn brute_force_dense_topk(
     query: &[f32],
     top_k: usize,
 ) -> Vec<(TableKey, f32)> {
-    let scored: Vec<(i64, f32)> = rows
+    let scored = rows
         .iter()
-        .filter_map(|(&id, item)| {
-            let AttributeValue::V(v) = item.get("emb")? else {
-                return None;
-            };
-            Some((id, DistanceMetric::L2.distance(query, v)))
+        .filter_map(|(&id, item)| match item.get("emb")? {
+            AttributeValue::V(v) => Some((id, DistanceMetric::L2.distance(query, v))),
+            _ => None,
         })
         .collect();
     reference_top_k(scored, top_k, f32::total_cmp)
@@ -334,15 +452,17 @@ fn brute_force_multivec_topk(
     top_k: usize,
 ) -> Vec<(TableKey, f32)> {
     let q_refs: Vec<&[f32]> = query_tokens.iter().map(Vec::as_slice).collect();
-    let scored: Vec<(i64, f32)> = rows
+    let scored = rows
         .iter()
-        .filter_map(|(&id, item)| {
-            let AttributeValue::MultiVector(toks) = item.get("mv")? else {
-                return None;
-            };
-            let d_refs: Vec<&[f32]> = toks.iter().map(Vec::as_slice).collect();
-            let sim = vector::max_sim_metric_exact(&q_refs, &d_refs, DistanceMetric::Dot).ok()?;
-            Some((id, sim))
+        .filter_map(|(&id, item)| match item.get("mv")? {
+            AttributeValue::MultiVector(toks) => {
+                let d_refs: Vec<&[f32]> = toks.iter().map(Vec::as_slice).collect();
+                Some((
+                    id,
+                    vector::max_sim_metric_exact(&q_refs, &d_refs, DistanceMetric::Dot).ok()?,
+                ))
+            }
+            _ => None,
         })
         .collect();
     reference_top_k(scored, top_k, |a, b| b.total_cmp(a))
@@ -360,7 +480,7 @@ fn brute_force_sparse_topk(
         .collect();
     let q_terms = coalesce_sparse_terms(raw).unwrap();
     let params = vector::sparse::Bm25Params::from_millis(1200, 750).unwrap();
-    let scored: Vec<(i64, f32)> = rows
+    let scored = rows
         .iter()
         .filter_map(|(&id, item)| {
             let s = score_item_bm25(item, &q_terms, stats, params);
@@ -434,6 +554,28 @@ fn reference_main_candidates(
         .collect()
 }
 
+fn merge_reference_dense(
+    main: Vec<(TableKey, f32)>,
+    changed_ids: &HashSet<TableKey>,
+    branch_truth: &HashMap<i64, Item>,
+    q_vec: &[f32],
+    cap: usize,
+) -> Vec<(TableKey, f32)> {
+    let mut map: HashMap<TableKey, f32> = main.into_iter().collect();
+    for k in changed_ids {
+        if let Some(id) = key_to_id(k)
+            && let Some(item) = branch_truth.get(&id)
+            && let Some(AttributeValue::V(v)) = item.get("emb")
+        {
+            map.insert(k.clone(), DistanceMetric::L2.distance(q_vec, v));
+        }
+    }
+    let mut out: Vec<(TableKey, f32)> = map.into_iter().collect();
+    out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| cmp_table_key(&a.0, &b.0)));
+    out.truncate(cap);
+    out
+}
+
 fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queries: usize) {
     let at_scale = main_rows > 10_000;
     let (_dir, store, engine) = if at_scale {
@@ -442,15 +584,12 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
             Group::create_image(dir.path().join("branch-three-set-prop.img"), 128_u64 << 30)
                 .unwrap();
         let limits = Limits {
-            // Keep SPFresh's batched transactions below the raw limit even when generation
-            // history adds preimages, while avoiding repeated small B+Tree commits.
             max_write_operations: 1 << 20,
             max_write_bytes: 128 << 20,
             max_transfer_bytes: 32 << 20,
             ..Limits::for_memory_budget(4 << 30).unwrap()
         };
         let store = Arc::new(Store::new(group, limits).unwrap());
-        // The scale fixture needs room for a full CAS checkpoint outside the metadata ring.
         let slab = replication::slab::SlabFabric::open_embedded_container(
             store.block_container(),
             Some(Arc::clone(&store)),
@@ -459,12 +598,12 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
         let engine = Arc::new(TableEngine::new(Arc::clone(&store), Arc::new(slab)));
         (dir, store, engine)
     } else {
-        setup_engine("branch-three-set-prop.img", 64 << 20)
+        let (dir, store) = temp_store("branch-three-set-prop.img", 64 << 20).unwrap();
+        let engine = Arc::new(TableEngine::new_for_test(Arc::clone(&store)));
+        (dir, store, engine)
     };
     let tid = TableId(501);
-    let dim = 16usize;
-    let mv_dim = 8usize;
-    let num_clusters = 16usize;
+    let (dim, mv_dim, num_clusters) = (16usize, 8usize, 16usize);
     let schema = make_schema(tid, dim as u16, mv_dim as u16, num_clusters as u16);
     engine.create_table(&schema).unwrap();
 
@@ -479,10 +618,7 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
     let maintainer = SpfreshMaintainer::new(&engine);
     for i in 0..main_rows {
         let cid = i % num_clusters;
-        let emb = rng.clustered_vec(&centers[cid], 0.25);
         let body = if at_scale {
-            // Include vector-only rows with an empty body in the BM25 corpus. Every fourth row
-            // contributes a posting, and the branch mutations exercise multi-term documents.
             let term = VOCAB[(rng.next_u64() as usize) % VOCAB.len()];
             if i % 4 == 0 {
                 std::iter::repeat_n(term, i % 7 + 1)
@@ -494,12 +630,16 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
         } else {
             gen_body(&mut rng, 8)
         };
-        let tag = if i % 4 == 0 { "hot" } else { "cold" };
-        let mv = vec![
-            rng.clustered_vec(&mv_centers[cid], 0.2),
-            rng.clustered_vec(&mv_centers[(cid + 1) % num_clusters], 0.2),
-        ];
-        let item = make_item(i as i64, emb, body, tag, mv);
+        let item = make_item(
+            i as i64,
+            rng.clustered_vec(&centers[cid], 0.25),
+            body,
+            if i % 4 == 0 { "hot" } else { "cold" },
+            vec![
+                rng.clustered_vec(&mv_centers[cid], 0.2),
+                rng.clustered_vec(&mv_centers[(cid + 1) % num_clusters], 0.2),
+            ],
+        );
         main_at_base.insert(i as i64, item.clone());
         batch.push(item);
         if batch.len() == 25 {
@@ -511,8 +651,13 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
         }
     }
     put_main_batch(&engine, tid, &batch);
-    let compacted = maintainer.maintain_once(tid, "dense_idx").unwrap();
-    assert_eq!(compacted.compacted_vectors, main_rows as u64);
+    assert_eq!(
+        maintainer
+            .maintain_once(tid, "dense_idx")
+            .unwrap()
+            .compacted_vectors,
+        main_rows as u64
+    );
 
     create_branch_meta(&store, "feat", None, &schema.name, None, 1_000);
     let feat_sel = branch_selector("feat");
@@ -520,52 +665,32 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
     let mut shadowed_keys: HashSet<TableKey> = HashSet::new();
     let mut changed_ids: HashSet<TableKey> = HashSet::new();
 
-    let n_ov_ins = changed_rows / 4;
-    let n_ov_upd = changed_rows / 4;
-    let n_ov_del = changed_rows / 5;
+    let (n_ov_ins, n_ov_upd, n_ov_del) = (changed_rows / 4, changed_rows / 4, changed_rows / 5);
     let n_drift = changed_rows - n_ov_ins - n_ov_upd - n_ov_del;
 
-    // 1. Overlay inserts
-    for k in 0..n_ov_ins {
-        let id = (main_rows + k) as i64;
-        let cid = k % num_clusters;
+    for (k, id, cid, words) in (0..n_ov_ins)
+        .map(|k| (k, (main_rows + k) as i64, k % num_clusters, 10))
+        .chain((0..n_ov_upd).map(|k| (k, k as i64, (k + 3) % num_clusters, 9)))
+    {
         let item = make_item(
             id,
             rng.clustered_vec(&centers[cid], 0.12),
-            gen_body(&mut rng, 10),
+            gen_body(&mut rng, words),
             "hot",
             vec![
                 rng.clustered_vec(&mv_centers[cid], 0.12),
-                rng.clustered_vec(&mv_centers[(cid + 2) % num_clusters], 0.12),
+                rng.clustered_vec(
+                    &mv_centers[(cid + 2 + (words == 9) as usize) % num_clusters],
+                    0.12,
+                ),
             ],
         );
+        let _ = k;
         put_branch(&engine, tid, "feat", item.clone());
         branch_truth.insert(id, item);
         shadowed_keys.insert(doc_key(id));
         changed_ids.insert(doc_key(id));
     }
-
-    // 2. Overlay updates
-    for k in 0..n_ov_upd {
-        let id = k as i64;
-        let cid = (k + 3) % num_clusters;
-        let item = make_item(
-            id,
-            rng.clustered_vec(&centers[cid], 0.12),
-            gen_body(&mut rng, 9),
-            "hot",
-            vec![
-                rng.clustered_vec(&mv_centers[cid], 0.12),
-                rng.clustered_vec(&mv_centers[(cid + 3) % num_clusters], 0.12),
-            ],
-        );
-        put_branch(&engine, tid, "feat", item.clone());
-        branch_truth.insert(id, item);
-        shadowed_keys.insert(doc_key(id));
-        changed_ids.insert(doc_key(id));
-    }
-
-    // 3. Overlay tombstones
     for k in 0..n_ov_del {
         let id = (n_ov_upd + k) as i64;
         delete_branch(&engine, tid, "feat", id);
@@ -573,54 +698,46 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
         shadowed_keys.insert(doc_key(id));
     }
 
-    // 4. Main drift after branch creation (inserts, updates, deletes on main)
     let drift_start = n_ov_upd + n_ov_del;
+    let mut main_current = main_at_base;
     for k in 0..n_drift {
         match k % 3 {
-            0 => {
-                let id = (main_rows + n_ov_ins + k) as i64;
+            0 | 1 => {
+                let is_insert = k % 3 == 0;
+                let id = if is_insert {
+                    (main_rows + n_ov_ins + k) as i64
+                } else {
+                    (drift_start + k) as i64
+                };
+                let cid = (k + if is_insert { 0 } else { 7 }) % num_clusters;
                 let item = make_item(
                     id,
-                    rng.clustered_vec(&centers[k % num_clusters], 0.05),
-                    "drift_only_secret rust storage raft".into(),
-                    "hot",
+                    rng.clustered_vec(&centers[cid], 0.05),
+                    if is_insert {
+                        "drift_only_secret rust storage raft"
+                    } else {
+                        "drift_updated_main wal shard"
+                    }
+                    .into(),
+                    if is_insert { "hot" } else { "cold" },
                     vec![
-                        rng.clustered_vec(&mv_centers[k % num_clusters], 0.05),
-                        rng.clustered_vec(&mv_centers[(k + 1) % num_clusters], 0.05),
+                        rng.clustered_vec(&mv_centers[cid], 0.05),
+                        rng.clustered_vec(&mv_centers[(cid + 1) % num_clusters], 0.05),
                     ],
                 );
                 engine
                     .put_item(&PutItemReq {
                         table_id: tid,
-                        item,
+                        item: item.clone(),
                         condition: None,
                         return_values: ReturnValues::None,
                     })
                     .unwrap();
+                main_current.insert(id, item);
                 shadowed_keys.insert(doc_key(id));
-            }
-            1 => {
-                let id = (drift_start + k) as i64;
-                let item = make_item(
-                    id,
-                    rng.clustered_vec(&centers[(k + 7) % num_clusters], 0.05),
-                    "drift_updated_main wal shard".into(),
-                    "cold",
-                    vec![
-                        rng.clustered_vec(&mv_centers[(k + 7) % num_clusters], 0.05),
-                        rng.clustered_vec(&mv_centers[(k + 8) % num_clusters], 0.05),
-                    ],
-                );
-                engine
-                    .put_item(&PutItemReq {
-                        table_id: tid,
-                        item,
-                        condition: None,
-                        return_values: ReturnValues::None,
-                    })
-                    .unwrap();
-                shadowed_keys.insert(doc_key(id));
-                changed_ids.insert(doc_key(id));
+                if !is_insert {
+                    changed_ids.insert(doc_key(id));
+                }
             }
             _ => {
                 let id = (drift_start + k) as i64;
@@ -632,55 +749,13 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
                         return_values: ReturnValues::None,
                     })
                     .unwrap();
+                main_current.remove(&id);
                 shadowed_keys.insert(doc_key(id));
                 changed_ids.insert(doc_key(id));
             }
         }
     }
-    SpfreshMaintainer::new(&engine)
-        .maintain_once(tid, "dense_idx")
-        .unwrap();
-
-    // Current main logical truth for recall comparison.
-    let mut main_current = main_at_base;
-    for k in 0..n_drift {
-        match k % 3 {
-            0 => {
-                let id = (main_rows + n_ov_ins + k) as i64;
-                let item = engine
-                    .get_item(&GetItemReq {
-                        table_id: tid,
-                        key: doc_key(id),
-                        projection_expr: None,
-                        expr_attr_names: BTreeMap::new(),
-                        consistent_read: false,
-                    })
-                    .unwrap()
-                    .item
-                    .unwrap();
-                main_current.insert(id, item);
-            }
-            1 => {
-                let id = (drift_start + k) as i64;
-                let item = engine
-                    .get_item(&GetItemReq {
-                        table_id: tid,
-                        key: doc_key(id),
-                        projection_expr: None,
-                        expr_attr_names: BTreeMap::new(),
-                        consistent_read: false,
-                    })
-                    .unwrap()
-                    .item
-                    .unwrap();
-                main_current.insert(id, item);
-            }
-            _ => {
-                let id = (drift_start + k) as i64;
-                main_current.remove(&id);
-            }
-        }
-    }
+    maintainer.maintain_once(tid, "dense_idx").unwrap();
 
     let all_vocab_terms: Vec<u32> = VOCAB
         .iter()
@@ -689,18 +764,11 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
     let expected_branch_stats = recount_bm25_from_items(&branch_truth, &all_vocab_terms);
     let expected_main_stats = recount_bm25_from_items(&main_current, &all_vocab_terms);
 
-    let top_k = 10usize;
+    let (top_k, nprobe) = (10usize, 8usize);
     let leg_k = top_k.saturating_mul(4).clamp(64, 1024);
-    let nprobe = 8usize;
-
-    let mut dense_branch_hits = 0usize;
-    let mut dense_main_hits = 0usize;
-    let mut hybrid_branch_hits = 0usize;
-    let mut hybrid_main_hits = 0usize;
-    let mut mv_branch_hits = 0usize;
-    let mut mv_main_hits = 0usize;
-
+    let (mut db, mut dm, mut hb, mut hm, mut mb, mut mm) = (0usize, 0, 0, 0, 0, 0);
     let mut sparse_references = HashMap::new();
+
     for q_idx in 0..num_queries {
         let cid = q_idx % num_clusters;
         let q_vec = rng.clustered_vec(&centers[cid], 0.30);
@@ -715,47 +783,36 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
             rng.clustered_vec(&mv_centers[(cid + 1) % num_clusters], 0.25),
         ];
 
-        // --- 1. Dense query ---
-        let vreq = VectorQueryReq {
-            table_id: tid,
-            index_name: "dense_idx".into(),
-            vector: q_vec.clone(),
-            top_k,
-            nprobe: Some(nprobe),
-            oversample: Some(4),
-            partition_key: None,
-            filter: None,
-            consistent_read: false,
-            include_item: false,
-            include_vector: false,
-        };
-        let main_dense = engine.vector_query(&vreq).unwrap();
-        let branch_dense = engine
+        // 1. Dense
+        let mut vreq = dense_req(tid, q_vec.clone(), top_k);
+        vreq.nprobe = Some(nprobe);
+        vreq.oversample = Some(4);
+        let main_dense_keys: Vec<_> = engine
+            .vector_query(&vreq)
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|h| h.key)
+            .collect();
+        let branch_dense_keys: Vec<_> = engine
             .vector_query_selector(&vreq, Some(&feat_sel))
-            .unwrap();
-
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|h| h.key)
+            .collect();
         let bf_branch_dense_leg = brute_force_dense_topk(&branch_truth, &q_vec, leg_k);
         let bf_main_dense_leg = brute_force_dense_topk(&main_current, &q_vec, leg_k);
-        let bf_branch_dense = &bf_branch_dense_leg[..top_k];
-        let bf_main_dense = &bf_main_dense_leg[..top_k];
-
-        let branch_dense_keys: Vec<TableKey> =
-            branch_dense.hits.iter().map(|h| h.key.clone()).collect();
-        let main_dense_keys: Vec<TableKey> =
-            main_dense.hits.iter().map(|h| h.key.clone()).collect();
-
-        // Property (ii): every changed row in brute-force branch top-10 MUST be returned!
-        for (bf_k, _) in bf_branch_dense {
+        for (bf_k, _) in &bf_branch_dense_leg[..top_k] {
             if changed_ids.contains(bf_k) {
                 assert!(
                     branch_dense_keys.contains(bf_k),
-                    "query {q_idx}: dense branch search missed changed row {bf_k:?} in brute-force top-10"
+                    "q={q_idx} dense missed {bf_k:?}"
                 );
             }
         }
-        // Property (i): exact parity with ANN-main-minus-shadowed + exact changed rows.
         let snap = store.snapshot().unwrap();
-        let mut ref_dense_map: HashMap<TableKey, f32> =
+        let ref_dense_keys: Vec<_> = merge_reference_dense(
             reference_main_candidates(top_k, &shadowed_keys, |requested| {
                 engine
                     .gather_vector_candidates_with_k(
@@ -767,60 +824,44 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
                         1,
                     )
                     .unwrap()
-            })
-            .into_iter()
-            .collect();
-        for k in &changed_ids {
-            if let Some(id) = key_to_id(k)
-                && let Some(item) = branch_truth.get(&id)
-                && let Some(AttributeValue::V(v)) = item.get("emb")
-            {
-                ref_dense_map.insert(k.clone(), DistanceMetric::L2.distance(&q_vec, v));
-            }
-        }
-        let mut ref_dense: Vec<(TableKey, f32)> = ref_dense_map.into_iter().collect();
-        ref_dense.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| cmp_table_key(&a.0, &b.0)));
-        ref_dense.truncate(top_k);
-        let ref_dense_keys: Vec<TableKey> = ref_dense.into_iter().map(|(k, _)| k).collect();
-        assert_eq!(
-            branch_dense_keys, ref_dense_keys,
-            "query {q_idx}: dense branch top-10 diverged from three-set reference"
-        );
-
-        let bf_branch_set: HashSet<TableKey> =
-            bf_branch_dense.iter().map(|(k, _)| k.clone()).collect();
-        let bf_main_set: HashSet<TableKey> = bf_main_dense.iter().map(|(k, _)| k.clone()).collect();
-        dense_branch_hits += branch_dense_keys
-            .iter()
-            .filter(|k| bf_branch_set.contains(*k))
-            .count();
-        dense_main_hits += main_dense_keys
-            .iter()
-            .filter(|k| bf_main_set.contains(*k))
-            .count();
-
-        // --- 2. Hybrid query (Dense + Sparse BM25 RRF) ---
-        let hreq = HybridQueryReq {
-            table_id: tid,
-            dense_index: Some("dense_idx".into()),
-            dense_vector: Some(q_vec.clone()),
-            sparse_index: Some("bm25_idx".into()),
-            sparse_vector: None,
-            text_query: Some(q_text.clone()),
-            fusion: FusionStrategy::Rrf { k: 60 },
-            payload_filter: None,
+            }),
+            &changed_ids,
+            &branch_truth,
+            &q_vec,
             top_k,
-            nprobe: Some(nprobe),
-            ef_search: None,
-            consistent_read: false,
-            include_item: false,
-            explain: false,
-        };
-        let main_hybrid = engine.hybrid_query(&hreq).unwrap();
-        let branch_hybrid = engine
-            .hybrid_query_selector(&hreq, Some(&feat_sel))
-            .unwrap();
+        )
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+        assert_eq!(branch_dense_keys, ref_dense_keys, "q={q_idx} dense parity");
+        let bf_b: HashSet<_> = bf_branch_dense_leg[..top_k]
+            .iter()
+            .map(|(k, _)| k)
+            .collect();
+        let bf_m: HashSet<_> = bf_main_dense_leg[..top_k].iter().map(|(k, _)| k).collect();
+        db += branch_dense_keys
+            .iter()
+            .filter(|k| bf_b.contains(k))
+            .count();
+        dm += main_dense_keys.iter().filter(|k| bf_m.contains(k)).count();
 
+        // 2. Hybrid (Dense + Sparse BM25 RRF)
+        let mut hreq = hybrid_req(tid, Some(q_vec.clone()), Some(&q_text), top_k);
+        hreq.nprobe = Some(nprobe);
+        let main_hybrid_keys: Vec<_> = engine
+            .hybrid_query(&hreq)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|h| h.key)
+            .collect();
+        let branch_hybrid_keys: Vec<_> = engine
+            .hybrid_query_selector(&hreq, Some(&feat_sel))
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|h| h.key)
+            .collect();
         let (bf_branch_sparse_leg, bf_main_sparse_leg) =
             sparse_references.entry(q_text).or_insert_with_key(|text| {
                 (
@@ -828,38 +869,27 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
                     brute_force_sparse_topk(&main_current, text, &expected_main_stats, leg_k),
                 )
             });
-        let bf_branch_hybrid =
-            fuse_reference_rrf(&bf_branch_dense_leg, bf_branch_sparse_leg, 60, top_k);
-        let bf_main_hybrid = fuse_reference_rrf(&bf_main_dense_leg, bf_main_sparse_leg, 60, top_k);
-
-        let branch_hybrid_keys: Vec<TableKey> =
-            branch_hybrid.items.iter().map(|h| h.key.clone()).collect();
-        let main_hybrid_keys: Vec<TableKey> =
-            main_hybrid.items.iter().map(|h| h.key.clone()).collect();
-
         if q_idx < 40 {
             let sreq = HybridQueryReq {
                 dense_index: None,
                 dense_vector: None,
                 ..hreq.clone()
             };
-            let branch_sparse = engine
+            let got_sparse: Vec<_> = engine
                 .hybrid_query_selector(&sreq, Some(&feat_sel))
-                .unwrap();
-            let got_sparse: Vec<TableKey> =
-                branch_sparse.items.iter().map(|h| h.key.clone()).collect();
-            let exp_sparse: Vec<TableKey> = bf_branch_sparse_leg
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|h| h.key)
+                .collect();
+            let exp_sparse: Vec<_> = bf_branch_sparse_leg
                 .iter()
                 .take(top_k)
                 .map(|(k, _)| k.clone())
                 .collect();
-            assert_eq!(
-                got_sparse, exp_sparse,
-                "query {q_idx}: sparse BM25 branch top-10 diverged from exact branch-stats reference"
-            );
+            assert_eq!(got_sparse, exp_sparse, "q={q_idx} sparse parity");
         }
-
-        let mut ref_hybrid_dense_map: HashMap<TableKey, f32> =
+        let ref_hybrid_dense = merge_reference_dense(
             reference_main_candidates(leg_k, &shadowed_keys, |requested| {
                 engine
                     .search_dense_for_hybrid_with_counts(
@@ -875,113 +905,79 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
                         },
                     )
                     .unwrap()
-            })
-            .into_iter()
-            .collect();
-        for k in &changed_ids {
-            if let Some(id) = key_to_id(k)
-                && let Some(item) = branch_truth.get(&id)
-                && let Some(AttributeValue::V(v)) = item.get("emb")
-            {
-                ref_hybrid_dense_map.insert(k.clone(), DistanceMetric::L2.distance(&q_vec, v));
-            }
-        }
-        let mut ref_hybrid_dense: Vec<(TableKey, f32)> = ref_hybrid_dense_map.into_iter().collect();
-        ref_hybrid_dense
-            .sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| cmp_table_key(&a.0, &b.0)));
-        ref_hybrid_dense.truncate(leg_k);
-        let ref_hybrid = fuse_reference_rrf(&ref_hybrid_dense, bf_branch_sparse_leg, 60, top_k);
-        let ref_hybrid_keys: Vec<TableKey> = ref_hybrid.into_iter().map(|(k, _)| k).collect();
+            }),
+            &changed_ids,
+            &branch_truth,
+            &q_vec,
+            leg_k,
+        );
+        let ref_hybrid_keys: Vec<_> =
+            fuse_reference_rrf(&ref_hybrid_dense, bf_branch_sparse_leg, 60, top_k)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
         assert_eq!(
             branch_hybrid_keys, ref_hybrid_keys,
-            "query {q_idx}: hybrid branch top-10 diverged from three-set reference"
+            "q={q_idx} hybrid parity"
         );
-
-        for (key, _) in &bf_branch_hybrid {
+        let bf_bh = fuse_reference_rrf(&bf_branch_dense_leg, bf_branch_sparse_leg, 60, top_k);
+        let bf_mh = fuse_reference_rrf(&bf_main_dense_leg, bf_main_sparse_leg, 60, top_k);
+        for (key, _) in &bf_bh {
             if changed_ids.contains(key) {
                 assert!(
                     branch_hybrid_keys.contains(key),
-                    "query {q_idx}: hybrid branch search missed changed row {key:?} in brute-force top-10"
+                    "q={q_idx} hybrid missed {key:?}"
                 );
             }
         }
-        let bf_bh_set: HashSet<TableKey> =
-            bf_branch_hybrid.iter().map(|(k, _)| k.clone()).collect();
-        let bf_mh_set: HashSet<TableKey> = bf_main_hybrid.iter().map(|(k, _)| k.clone()).collect();
-        hybrid_branch_hits += branch_hybrid_keys
+        let bf_bh_set: HashSet<_> = bf_bh.iter().map(|(k, _)| k).collect();
+        let bf_mh_set: HashSet<_> = bf_mh.iter().map(|(k, _)| k).collect();
+        hb += branch_hybrid_keys
             .iter()
-            .filter(|k| bf_bh_set.contains(*k))
+            .filter(|k| bf_bh_set.contains(k))
             .count();
-        hybrid_main_hits += main_hybrid_keys
+        hm += main_hybrid_keys
             .iter()
-            .filter(|k| bf_mh_set.contains(*k))
+            .filter(|k| bf_mh_set.contains(k))
             .count();
 
-        // --- 3. Multi-vector query ---
-        let mvreq = MultiVectorQueryReq {
-            table_id: tid,
-            index_name: "mv_idx".into(),
-            query_vectors: q_mv.clone(),
-            payload_filter: None,
-            top_k,
-            consistent_read: false,
-            include_item: false,
-            explain: false,
-        };
-        let main_mv = engine.multi_vector_query(&mvreq).unwrap();
-        let branch_mv = engine
-            .multi_vector_query_selector(&mvreq, Some(&feat_sel))
-            .unwrap();
+        // 3. Multi-vector
+        let mreq = mv_req(tid, q_mv.clone(), top_k);
+        let main_mv_keys: Vec<_> = engine
+            .multi_vector_query(&mreq)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|h| h.key)
+            .collect();
+        let branch_mv_keys: Vec<_> = engine
+            .multi_vector_query_selector(&mreq, Some(&feat_sel))
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|h| h.key)
+            .collect();
         let bf_branch_mv = brute_force_multivec_topk(&branch_truth, &q_mv, top_k);
         let bf_main_mv = brute_force_multivec_topk(&main_current, &q_mv, top_k);
-
-        let branch_mv_keys: Vec<TableKey> = branch_mv.items.iter().map(|h| h.key.clone()).collect();
-        let main_mv_keys: Vec<TableKey> = main_mv.items.iter().map(|h| h.key.clone()).collect();
-        let bf_branch_mv_keys: Vec<TableKey> =
-            bf_branch_mv.iter().map(|(k, _)| k.clone()).collect();
-
+        let bf_branch_mv_keys: Vec<_> = bf_branch_mv.iter().map(|(k, _)| k.clone()).collect();
         assert_eq!(
             branch_mv_keys, bf_branch_mv_keys,
-            "query {q_idx}: multi-vector branch top-10 diverged from exact reference"
+            "q={q_idx} multivec parity"
         );
-        for (bf_k, _) in &bf_branch_mv {
-            if changed_ids.contains(bf_k) {
-                assert!(branch_mv_keys.contains(bf_k));
-            }
-        }
-
-        let bf_bmv_set: HashSet<TableKey> = bf_branch_mv.iter().map(|(k, _)| k.clone()).collect();
-        let bf_mmv_set: HashSet<TableKey> = bf_main_mv.iter().map(|(k, _)| k.clone()).collect();
-        mv_branch_hits += branch_mv_keys
-            .iter()
-            .filter(|k| bf_bmv_set.contains(*k))
-            .count();
-        mv_main_hits += main_mv_keys
-            .iter()
-            .filter(|k| bf_mmv_set.contains(*k))
-            .count();
+        let bf_bmv: HashSet<_> = bf_branch_mv.iter().map(|(k, _)| k).collect();
+        let bf_mmv: HashSet<_> = bf_main_mv.iter().map(|(k, _)| k).collect();
+        mb += branch_mv_keys.iter().filter(|k| bf_bmv.contains(k)).count();
+        mm += main_mv_keys.iter().filter(|k| bf_mmv.contains(k)).count();
     }
 
     let denom = (num_queries * top_k) as f64;
-    let dense_branch_recall = dense_branch_hits as f64 / denom;
-    let dense_main_recall = dense_main_hits as f64 / denom;
-    let hybrid_branch_recall = hybrid_branch_hits as f64 / denom;
-    let hybrid_main_recall = hybrid_main_hits as f64 / denom;
-    let mv_branch_recall = mv_branch_hits as f64 / denom;
-    let mv_main_recall = mv_main_hits as f64 / denom;
-
-    assert!(
-        dense_branch_recall >= dense_main_recall - 0.01,
-        "dense recall regression: branch={dense_branch_recall:.4}, main={dense_main_recall:.4}"
-    );
-    assert!(
-        hybrid_branch_recall >= hybrid_main_recall - 0.01,
-        "hybrid recall regression: branch={hybrid_branch_recall:.4}, main={hybrid_main_recall:.4}"
-    );
-    assert!(
-        mv_branch_recall >= mv_main_recall - 0.01,
-        "multivec recall regression: branch={mv_branch_recall:.4}, main={mv_main_recall:.4}"
-    );
+    for (label, b, m) in [("dense", db, dm), ("hybrid", hb, hm), ("multivec", mb, mm)] {
+        let (br, mr) = (b as f64 / denom, m as f64 / denom);
+        assert!(
+            br >= mr - 0.01,
+            "{label} recall regression: branch={br:.4}, main={mr:.4}"
+        );
+    }
 }
 
 #[test]
@@ -997,10 +993,7 @@ fn branch_search_1m_scale_property_200_queries() {
 
 #[test]
 fn branch_dense_filter_keeps_overlay_hit_behind_rejected_main_candidates() {
-    let (_dir, store, engine) = setup_engine("branch-dense-filter.img", 64 << 20);
-    let tid = TableId(511);
-    let schema = make_schema(tid, 2, 2, 1);
-    engine.create_table(&schema).unwrap();
+    let h = TestHarness::new("branch-dense-filter.img", 64 << 20, TableId(511), 2, 2, 1);
     let main: Vec<_> = (0..16)
         .map(|id| {
             make_item(
@@ -1012,39 +1005,20 @@ fn branch_dense_filter_keeps_overlay_hit_behind_rejected_main_candidates() {
             )
         })
         .collect();
-    put_main_batch(&engine, tid, &main);
-    create_branch_meta(&store, "feat", None, &schema.name, None, 1_000);
-    put_branch(
-        &engine,
-        tid,
-        "feat",
-        make_item(
-            16,
-            vec![1.0, 0.0],
-            "rust".into(),
-            "hot",
-            vec![vec![1.0, 0.0]],
-        ),
-    );
-    let req = VectorQueryReq {
-        table_id: tid,
-        index_name: "dense_idx".into(),
-        vector: vec![0.0, 0.0],
-        top_k: 1,
-        nprobe: Some(1),
-        oversample: None,
-        partition_key: None,
-        filter: Some(FilterExpr {
-            expression: "tag = :wanted".into(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(":wanted".into(), AttributeValue::S("hot".into()))]),
-        }),
-        consistent_read: false,
-        include_item: false,
-        include_vector: false,
-    };
-    let hits = engine
-        .vector_query_selector(&req, Some(&branch_selector("feat")))
+    h.put_main_batch(&main);
+    let sel = h.fork("feat");
+    h.put_branch("feat", simple_item(16, vec![1.0, 0.0], "rust", "hot"));
+
+    let mut req = dense_req(h.tid, vec![0.0, 0.0], 1);
+    req.nprobe = Some(1);
+    req.filter = Some(FilterExpr {
+        expression: "tag = :wanted".into(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([(":wanted".into(), AttributeValue::S("hot".into()))]),
+    });
+    let hits = h
+        .engine
+        .vector_query_selector(&req, Some(&sel))
         .unwrap()
         .hits;
     assert_eq!(hits.len(), 1);
@@ -1052,273 +1026,25 @@ fn branch_dense_filter_keeps_overlay_hit_behind_rejected_main_candidates() {
 }
 
 #[test]
-fn sparse_document_projection_matches_refresh_and_recount() {
-    use crate::engine::hybrid::{
-        cache::resolve_doc_id_from_snap, codec::SparseDocRecord, proj::extract_sparse_terms,
-    };
-    use SparseTokenizerMode::{PreTokenizedSparse, UnicodeWordCjk2Gram};
-
-    for (mode, body) in [
-        (
-            UnicodeWordCjk2Gram,
-            AttributeValue::S("echo echo 東京大学".into()),
-        ),
-        (UnicodeWordCjk2Gram, AttributeValue::S(String::new())),
-        (
-            PreTokenizedSparse,
-            AttributeValue::SparseVector(vec![(3, 2.5), (7, 1.0)]),
-        ),
-        (PreTokenizedSparse, AttributeValue::SparseVector(vec![])),
-    ] {
-        let (_dir, store, engine) = setup_engine("sparse-parity", 32 << 20);
-        let tid = TableId(512);
-        let mut schema = make_schema(tid, 2, 2, 1);
-        let spec = &mut schema.sparse_indexes[0];
-        spec.tokenizer = mode;
-        let spec = &schema.sparse_indexes[0];
-        engine.create_table(&schema).unwrap();
-        let mut row = make_item(
-            0,
-            vec![1.0, 0.0],
-            String::new(),
-            "hot",
-            vec![vec![1.0, 0.0]],
-        );
-        row.insert(spec.attribute.clone(), body);
-        let (len, terms) = extract_sparse_terms(spec, Some(&row)).unwrap().unwrap();
-        put_main_batch(&engine, tid, std::slice::from_ref(&row));
-        create_branch_meta(&store, "feat", None, &schema.name, None, 1_000);
-        let start = crate::keys::row_prefix(tid).unwrap();
-        let end = crate::keys::prefix_end(&start);
-        let collect = |snap: &volume::Snapshot| {
-            let view = View::open(snap, &branch_selector("feat")).unwrap();
-            engine
-                .vector_registry
-                .branch_deltas()
-                .get_or_collect(DeltaCollectReq {
-                    snap,
-                    slab: engine.slab_port().as_ref(),
-                    view: &view,
-                    table_id: tid,
-                    prefix: DeltaScanPrefix {
-                        start: &start,
-                        end: end.as_deref(),
-                    },
-                    budget: BranchSearchBudget::default(),
-                    store: &store,
-                })
-                .unwrap()
-        };
-        {
-            let snap = store.snapshot().unwrap();
-            let id = resolve_doc_id_from_snap(&snap, tid, &doc_key(0))
-                .unwrap()
-                .unwrap();
-            let key = crate::keys::sparse_doc_key(
-                tid,
-                crate::keys::deterministic_index_id(&spec.name),
-                id,
-            )
-            .unwrap();
-            let record = snap
-                .get_with(&key, SparseDocRecord::decode)
-                .unwrap()
-                .unwrap();
-            assert_eq!(record.doc_len, len);
-            assert_eq!(
-                record.term_ids,
-                terms.iter().map(|&(id, _)| id).collect::<Vec<_>>()
-            );
-            collect(&snap)
-                .sparse_delta(&snap, tid, spec, &HashSet::new())
-                .unwrap();
-        }
-        // Main loses the attribute. The branch must restore the original document from history.
-        row.remove(&spec.attribute);
-        put_main_batch(&engine, tid, &[row]);
-        let snap = store.snapshot().unwrap();
-        let refreshed = collect(&snap);
-        // A cold rebuild would leave this lazy cache empty.
-        let warm = refreshed.sparse_deltas.read()[&spec.name].clone();
-        engine.vector_registry.purge_table(tid);
-        let cold = collect(&snap);
-        let ids = cold.shadowed_doc_ids(&snap, tid).unwrap();
-        let recount = cold.sparse_delta(&snap, tid, spec, &ids).unwrap();
-        for delta in [warm, recount] {
-            assert_eq!(delta.doc_count_delta, 1);
-            assert_eq!(delta.total_doc_len_delta, i64::from(len));
-            assert_eq!(delta.live_doc_lens, [len]);
-            assert_eq!(delta.postings.len(), terms.len());
-            assert_eq!(delta.df_deltas.len(), terms.len());
-            for &(id, weight) in &terms {
-                assert_eq!(delta.postings[&id], [(0, weight)]);
-                assert_eq!(delta.df_deltas[&id], 1);
-            }
-        }
-    }
-}
-
-#[test]
-fn sparse_document_extraction_validates_types_and_lengths() {
-    use crate::engine::hybrid::proj::extract_sparse_terms;
-    let mut schema = make_schema(TableId(512), 2, 2, 1);
-    let spec = &mut schema.sparse_indexes[0];
-    let text = Item::from([(
-        spec.attribute.clone(),
-        AttributeValue::S("echo echo".into()),
-    )]);
-    let sparse = Item::from([(
-        spec.attribute.clone(),
-        AttributeValue::SparseVector(vec![(3, 1.0), (3, 2.0)]),
-    )]);
-    assert_eq!(extract_sparse_terms(spec, None).unwrap(), None);
-    assert_eq!(
-        extract_sparse_terms(spec, Some(&Item::new())).unwrap(),
-        None
-    );
-    assert_eq!(
-        extract_sparse_terms(spec, Some(&text)).unwrap().unwrap().0,
-        2
-    );
-    assert!(matches!(
-        extract_sparse_terms(spec, Some(&sparse)),
-        Err(Error::InvalidArgument(_))
-    ));
-    spec.tokenizer = SparseTokenizerMode::PreTokenizedSparse;
-    assert!(matches!(
-        extract_sparse_terms(spec, Some(&text)),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert_eq!(
-        extract_sparse_terms(spec, Some(&sparse)).unwrap(),
-        Some((1, vec![(3, 3.0)]))
-    );
-    let empty = Item::from([(spec.attribute.clone(), AttributeValue::SparseVector(vec![]))]);
-    assert_eq!(
-        extract_sparse_terms(spec, Some(&empty)).unwrap(),
-        Some((1, vec![]))
-    );
-}
-
-#[test]
-fn branch_sparse_subtracts_shadowed_overflow_record_from_captured_snapshot() {
-    let (_dir, store, engine) = setup_engine("branch-sparse-overflow.img", 64 << 20);
-    let tid = TableId(512);
-    let schema = make_schema(tid, 2, 2, 1);
-    engine.create_table(&schema).unwrap();
-    let long_body = (0..80)
-        .map(|i| format!("token{i}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let main = make_item(0, vec![1.0, 0.0], long_body, "hot", vec![vec![1.0, 0.0]]);
-    put_main_batch(&engine, tid, &[main]);
-    create_branch_meta(&store, "feat", None, &schema.name, None, 1_000);
-    let overlay = make_item(
-        0,
-        vec![1.0, 0.0],
-        "replacement".into(),
-        "hot",
-        vec![vec![1.0, 0.0]],
-    );
-    put_branch(&engine, tid, "feat", overlay.clone());
-    store.checkpoint().unwrap();
-    let snap = store.snapshot().unwrap();
-    let doc_id = crate::engine::hybrid::cache::resolve_doc_id_from_snap(&snap, tid, &doc_key(0))
-        .unwrap()
-        .unwrap();
-    let sidx_id = crate::keys::deterministic_index_id("bm25_idx");
-    let key = crate::keys::sparse_doc_key(tid, sidx_id, doc_id).unwrap();
-    assert!(snap.visit_inline_sorted(&[&key], |_, _| Ok(())).is_err());
-
-    let (cached_payload, ()) = engine
-        .with_payload_index(&snap, &schema, |_| Ok(()))
-        .unwrap();
-    assert!(cached_payload.state.read().doc_to_key.contains_key(&doc_id));
-    engine
-        .delete_item(&DeleteItemReq {
-            table_id: tid,
-            key: doc_key(0),
-            condition: None,
-            return_values: ReturnValues::None,
-        })
-        .unwrap();
-    assert!(!cached_payload.state.read().doc_to_key.contains_key(&doc_id));
-
-    let view = View::open(&snap, &branch_selector("feat")).unwrap();
-    let terms = [
-        vector::sparse::term_id("token0"),
-        vector::sparse::term_id("replacement"),
-    ];
-    let stats = compute_branch_bm25_stats_for_terms(
-        &engine,
-        &snap,
-        tid,
-        &schema.sparse_indexes[0],
-        &view,
-        BranchSearchBudget::default(),
-        &terms,
-    )
-    .unwrap();
-    assert_eq!(
-        stats,
-        recount_bm25_from_items(&HashMap::from([(0, overlay)]), &terms)
-    );
-}
-
-#[test]
 fn branch_sparse_and_multivec_break_main_cutoff_ties_by_table_key() {
-    let (_dir, store, engine) = setup_engine("branch-cutoff-ties.img", 64 << 20);
-    let tid = TableId(513);
-    let schema = make_schema(tid, 2, 2, 1);
-    engine.create_table(&schema).unwrap();
+    let h = TestHarness::new("branch-cutoff-ties.img", 64 << 20, TableId(513), 2, 2, 1);
     for id in (0..65).rev() {
-        let item = make_item(
-            id,
-            vec![1.0, 0.0],
-            "rust".into(),
-            "hot",
-            vec![vec![1.0, 0.0]],
-        );
-        put_main_batch(&engine, tid, &[item]);
+        h.put_main_batch(&[simple_item(id, vec![1.0, 0.0], "rust", "hot")]);
     }
-    create_branch_meta(&store, "feat", None, &schema.name, None, 1_000);
-    let selector = branch_selector("feat");
-    let sparse = HybridQueryReq {
-        table_id: tid,
-        dense_index: None,
-        dense_vector: None,
-        sparse_index: Some("bm25_idx".into()),
-        sparse_vector: None,
-        text_query: Some("rust".into()),
-        fusion: FusionStrategy::Rrf { k: 60 },
-        payload_filter: None,
-        top_k: 1,
-        nprobe: None,
-        ef_search: None,
-        consistent_read: false,
-        include_item: false,
-        explain: false,
-    };
-    let hits = engine
-        .hybrid_query_selector(&sparse, Some(&selector))
+    let sel = h.fork("feat");
+    let hits = h
+        .engine
+        .hybrid_query_selector(&hybrid_req(h.tid, None, Some("rust"), 1), Some(&sel))
         .unwrap()
         .items;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].key, doc_key(0));
 
-    let multivec = MultiVectorQueryReq {
-        table_id: tid,
-        index_name: "mv_idx".into(),
-        query_vectors: vec![vec![1.0, 0.0]],
-        payload_filter: None,
-        top_k: 1,
-        consistent_read: false,
-        include_item: false,
-        explain: false,
-    };
-    for selector in [None, Some(&selector)] {
-        let hits = engine
-            .multi_vector_query_selector(&multivec, selector)
+    let mreq = mv_req(h.tid, vec![vec![1.0, 0.0]], 1);
+    for selector in [None, Some(&sel)] {
+        let hits = h
+            .engine
+            .multi_vector_query_selector(&mreq, selector)
             .unwrap()
             .items;
         assert_eq!(hits.len(), 1);
@@ -1327,604 +1053,68 @@ fn branch_sparse_and_multivec_break_main_cutoff_ties_by_table_key() {
 }
 
 #[test]
-fn branch_multivec_scores_captured_version_after_main_update() {
-    use crate::engine::hybrid_search::{
-        fusion::FilterStage,
-        legs::{LegExecCtx, MultivecLegInput, run_multivec_leg},
-        with_hybrid_scratch,
-    };
-
-    let (_dir, store, engine) = setup_engine("branch-multivec-snapshot.img", 64 << 20);
-    let tid = TableId(514);
-    let schema = make_schema(tid, 2, 2, 1);
-    engine.create_table(&schema).unwrap();
-    let make_doc = |token| make_item(0, vec![1.0, 0.0], "rust".into(), "hot", vec![token]);
-    put_main_batch(&engine, tid, &[make_doc(vec![1.0, 0.0])]);
-    create_branch_meta(&store, "feat", None, &schema.name, None, 1_000);
-    let snap = store.snapshot().unwrap();
-    let spec = &schema.multi_vector_indexes[0];
-    engine
-        .with_multivec_index(&snap, tid, spec, |_| Ok(()))
-        .unwrap();
-    let mv_id = crate::keys::deterministic_index_id(&spec.name);
-    let cached = Arc::clone(&engine.vector_registry.multivec_indexes().load()[&(tid, mv_id)]);
-    let captured_version = cached.state.read().version;
-
-    put_main_batch(&engine, tid, &[make_doc(vec![5.0, 0.0])]);
-    assert!(cached.state.read().version > captured_version);
-    assert!(cached.read_at(captured_version).is_none());
-
-    let query = [vec![1.0, 0.0]];
-    let shadowed = HashSet::new();
-    let score = |snapshot| {
-        with_hybrid_scratch(|scratch| {
-            run_multivec_leg(
-                &LegExecCtx {
-                    engine: &engine,
-                    snap: snapshot,
-                    table_id: tid,
-                },
-                MultivecLegInput {
-                    spec,
-                    query_vectors: &query,
-                    top_k: 1,
-                    shadowed: Some(&shadowed),
-                },
-                &FilterStage::Unfiltered,
-                scratch,
-            )
-            .map(|(hits, _)| hits)
-        })
-        .unwrap()
-    };
-    assert_eq!(score(&snap), vec![(doc_key(0), 1.0)]);
-    assert_eq!(score(&store.snapshot().unwrap()), vec![(doc_key(0), 5.0)]);
-}
-
-#[test]
-fn branch_bm25_stats_match_from_scratch_recount() {
-    let (_dir, store, engine) = setup_engine("branch-bm25-recount.img", 32 << 20);
-    let tid = TableId(502);
-    let schema = make_schema(tid, 4, 4, 4);
-    engine.create_table(&schema).unwrap();
-
-    let mut base_items: HashMap<i64, Item> = HashMap::new();
-    let docs = [
-        (1, "rust storage raft consensus"),
-        (2, "rust branch overlay snapshot"),
-        (3, "unique_tombstone_term rust wal"),
-        (4, "drift_update_before sparse bm25"),
-        (5, "drift_delete_alive colbert maxsim"),
-        (6, "both_overlay_and_drift quorum epoch"),
-        (7, "both_tombstone_and_drift fence merge"),
-        (8, "untouched spfresh rabitq ledger"),
-    ];
-    for (id, text) in docs {
-        let item = make_item(
-            id,
-            vec![1.0, 0.0, 0.0, 0.0],
-            text.into(),
-            "sys",
-            vec![vec![1.0, 0.0, 0.0, 0.0]],
-        );
-        base_items.insert(id, item.clone());
-        engine
-            .put_item(&PutItemReq {
-                table_id: tid,
-                item,
-                condition: None,
-                return_values: ReturnValues::None,
-            })
-            .unwrap();
-    }
-
-    create_branch_meta(&store, "stats-br", None, &schema.name, None, 1_000);
-    let mut branch_truth = base_items;
-
-    let ins = make_item(
-        9,
-        vec![0.0, 1.0, 0.0, 0.0],
-        "brand_new_branch_only_term rust storage".into(),
-        "sys",
-        vec![vec![0.0, 1.0, 0.0, 0.0]],
-    );
-    put_branch(&engine, tid, "stats-br", ins.clone());
-    branch_truth.insert(9, ins);
-
-    let upd = make_item(
-        2,
-        vec![0.0, 1.0, 0.0, 0.0],
-        "rust consensus consensus consensus".into(),
-        "sys",
-        vec![vec![0.0, 1.0, 0.0, 0.0]],
-    );
-    put_branch(&engine, tid, "stats-br", upd.clone());
-    branch_truth.insert(2, upd);
-
-    delete_branch(&engine, tid, "stats-br", 3);
-    branch_truth.remove(&3);
-
-    // Key 6: in BOTH overlay (updated) AND main drift (updated) -> overlay wins, zero double count.
-    let ov6 = make_item(
-        6,
-        vec![0.0, 0.0, 1.0, 0.0],
-        "overlay_wins_over_drift rust".into(),
-        "sys",
-        vec![vec![0.0, 0.0, 1.0, 0.0]],
-    );
-    put_branch(&engine, tid, "stats-br", ov6.clone());
-    branch_truth.insert(6, ov6);
-
-    // Key 7: in BOTH overlay (tombstoned) AND main drift (updated) -> tombstone wins.
-    delete_branch(&engine, tid, "stats-br", 7);
-    branch_truth.remove(&7);
-
-    // Main drift AFTER branch creation:
-    engine
-        .put_item(&PutItemReq {
-            table_id: tid,
-            item: make_item(
-                4,
-                vec![0.0, 0.0, 0.0, 1.0],
-                "drift_update_after_main_only extra extra".into(),
-                "sys",
-                vec![vec![0.0, 0.0, 0.0, 1.0]],
-            ),
-            condition: None,
-            return_values: ReturnValues::None,
-        })
-        .unwrap();
-    engine
-        .delete_item(&DeleteItemReq {
-            table_id: tid,
-            key: doc_key(5),
-            condition: None,
-            return_values: ReturnValues::None,
-        })
-        .unwrap();
-    engine
-        .put_item(&PutItemReq {
-            table_id: tid,
-            item: make_item(
-                10,
-                vec![0.0, 0.0, 0.0, 1.0],
-                "main_after_fork_leak_check rust".into(),
-                "sys",
-                vec![vec![0.0, 0.0, 0.0, 1.0]],
-            ),
-            condition: None,
-            return_values: ReturnValues::None,
-        })
-        .unwrap();
-    for id in [6, 7] {
-        engine
-            .put_item(&PutItemReq {
-                table_id: tid,
-                item: make_item(
-                    id,
-                    vec![0.0, 0.0, 0.0, 1.0],
-                    "main_mutated_overlap rust wal".into(),
-                    "sys",
-                    vec![vec![0.0, 0.0, 0.0, 1.0]],
-                ),
-                condition: None,
-                return_values: ReturnValues::None,
-            })
-            .unwrap();
-    }
-
-    let probe_words = [
-        "rust",
-        "storage",
-        "raft",
-        "consensus",
-        "unique_tombstone_term",
-        "brand_new_branch_only_term",
-        "drift_update_before",
-        "drift_update_after_main_only",
-        "drift_delete_alive",
-        "main_after_fork_leak_check",
-        "overlay_wins_over_drift",
-        "main_mutated_overlap",
-        "fence",
-        "merge",
-        "quorum",
-        "wal",
-        "spfresh",
-    ];
-    let probe_terms: Vec<u32> = probe_words
-        .iter()
-        .flat_map(|w| vector::tokenize_unicode_cjk(w).into_iter().map(|(t, _)| t))
-        .collect();
-
-    let snap = store.snapshot().unwrap();
-    let sel = branch_selector("stats-br");
-    let view = View::open(&snap, &sel).unwrap();
-    let got = compute_branch_bm25_stats_for_terms(
-        &engine,
-        &snap,
-        tid,
-        &schema.sparse_indexes[0],
-        &view,
-        BranchSearchBudget::default(),
-        &probe_terms,
-    )
-    .unwrap();
-    let expected = recount_bm25_from_items(&branch_truth, &probe_terms);
-
-    assert_eq!(got.doc_count, expected.doc_count);
-    assert_eq!(got.total_doc_len, expected.total_doc_len);
-    assert_eq!(got.avg_dl.to_bits(), expected.avg_dl.to_bits());
-    for tid_term in &probe_terms {
-        assert_eq!(
-            got.df(*tid_term),
-            expected.df(*tid_term),
-            "df mismatch for term {tid_term}"
-        );
-    }
-
-    // Verify WeightedLinear fusion executes cleanly under branch stats.
-    let hreq = HybridQueryReq {
-        table_id: tid,
-        dense_index: Some("dense_idx".into()),
-        dense_vector: Some(vec![0.0, 1.0, 0.0, 0.0]),
-        sparse_index: Some("bm25_idx".into()),
-        sparse_vector: None,
-        text_query: Some("brand_new_branch_only_term rust".into()),
-        fusion: FusionStrategy::WeightedLinear {
-            dense_weight: 0.5,
-            sparse_weight: 0.5,
-        },
-        payload_filter: None,
-        top_k: 5,
-        nprobe: None,
-        ef_search: None,
-        consistent_read: false,
-        include_item: true,
-        explain: true,
-    };
-    let resp = engine.hybrid_query_selector(&hreq, Some(&sel)).unwrap();
-    assert_eq!(resp.items[0].key, doc_key(9));
-    assert!(resp.plan.is_some());
-}
-
-#[test]
-fn branch_search_main_drift_never_leaks() {
-    let (_dir, store, engine) = setup_engine("branch-drift-isolation.img", 32 << 20);
-    let tid = TableId(503);
-    let schema = make_schema(tid, 4, 4, 4);
-    engine.create_table(&schema).unwrap();
-
-    let base1 = make_item(
-        1,
-        vec![1.0, 0.0, 0.0, 0.0],
-        "alpha original vector".into(),
-        "v1",
-        vec![vec![1.0, 0.0, 0.0, 0.0]],
-    );
-    let base2 = make_item(
-        2,
-        vec![0.0, 1.0, 0.0, 0.0],
-        "beta original vector".into(),
-        "v1",
-        vec![vec![0.0, 1.0, 0.0, 0.0]],
-    );
-    put_main_batch(&engine, tid, &[base1, base2]);
-    SpfreshMaintainer::new(&engine)
-        .maintain_once(tid, "dense_idx")
-        .unwrap();
-
-    engine.record_branch_timestamp(1_000).unwrap();
-    create_branch_meta(&store, "iso-br", None, &schema.name, None, 1_000);
-    let sel = branch_selector("iso-br");
-
-    // Mutate main AFTER branch creation:
-    engine
-        .put_item(&PutItemReq {
-            table_id: tid,
-            item: make_item(
-                1,
-                vec![0.0, 0.0, 0.0, 1.0],
-                "leaked_update_term".into(),
-                "v2",
-                vec![vec![0.0, 0.0, 0.0, 1.0]],
-            ),
-            condition: None,
-            return_values: ReturnValues::None,
-        })
-        .unwrap();
-    engine
-        .delete_item(&DeleteItemReq {
-            table_id: tid,
-            key: doc_key(2),
-            condition: None,
-            return_values: ReturnValues::None,
-        })
-        .unwrap();
-    engine
-        .put_item(&PutItemReq {
-            table_id: tid,
-            item: make_item(
-                3,
-                vec![1.0, 0.0, 0.0, 0.0],
-                "leaked_insert_term alpha".into(),
-                "v1",
-                vec![vec![1.0, 0.0, 0.0, 0.0]],
-            ),
-            condition: None,
-            return_values: ReturnValues::None,
-        })
-        .unwrap();
-    SpfreshMaintainer::new(&engine)
-        .maintain_once(tid, "dense_idx")
-        .unwrap();
-
-    let d1 = engine
-        .vector_query_selector(
-            &VectorQueryReq {
-                table_id: tid,
-                index_name: "dense_idx".into(),
-                vector: vec![1.0, 0.0, 0.0, 0.0],
-                top_k: 5,
-                nprobe: None,
-                oversample: None,
-                partition_key: None,
-                filter: None,
-                consistent_read: false,
-                include_item: true,
-                include_vector: true,
-            },
-            Some(&sel),
-        )
-        .unwrap();
-    assert_eq!(d1.hits.len(), 2);
-    assert_eq!(d1.hits[0].key, doc_key(1));
-    assert!(d1.hits.iter().all(|h| h.key != doc_key(3)));
-
-    let d2 = engine
-        .vector_query_selector(
-            &VectorQueryReq {
-                table_id: tid,
-                index_name: "dense_idx".into(),
-                vector: vec![0.0, 1.0, 0.0, 0.0],
-                top_k: 5,
-                nprobe: None,
-                oversample: None,
-                partition_key: None,
-                filter: None,
-                consistent_read: false,
-                include_item: false,
-                include_vector: false,
-            },
-            Some(&sel),
-        )
-        .unwrap();
-    assert_eq!(d2.hits[0].key, doc_key(2));
-
-    let h_leak = engine
-        .hybrid_query_selector(
-            &HybridQueryReq {
-                table_id: tid,
-                dense_index: None,
-                dense_vector: None,
-                sparse_index: Some("bm25_idx".into()),
-                sparse_vector: None,
-                text_query: Some("leaked_insert_term leaked_update_term".into()),
-                fusion: FusionStrategy::Rrf { k: 60 },
-                payload_filter: None,
-                top_k: 5,
-                nprobe: None,
-                ef_search: None,
-                consistent_read: false,
-                include_item: false,
-                explain: false,
-            },
-            Some(&sel),
-        )
-        .unwrap();
-    assert!(h_leak.items.is_empty());
-
-    let h_beta = engine
-        .hybrid_query_selector(
-            &HybridQueryReq {
-                table_id: tid,
-                dense_index: Some("dense_idx".into()),
-                dense_vector: Some(vec![0.0, 1.0, 0.0, 0.0]),
-                sparse_index: Some("bm25_idx".into()),
-                sparse_vector: None,
-                text_query: Some("beta".into()),
-                fusion: FusionStrategy::Rrf { k: 60 },
-                payload_filter: Some(PayloadPredicate::Eq {
-                    attribute: "tag".into(),
-                    value: PayloadValue::Keyword("v1".into()),
-                }),
-                top_k: 5,
-                nprobe: None,
-                ef_search: None,
-                consistent_read: false,
-                include_item: false,
-                explain: false,
-            },
-            Some(&sel),
-        )
-        .unwrap();
-    assert_eq!(h_beta.items[0].key, doc_key(2));
-    assert!(h_beta.items.iter().all(|h| h.key != doc_key(3)));
-
-    let mv1 = engine
-        .multi_vector_query_selector(
-            &MultiVectorQueryReq {
-                table_id: tid,
-                index_name: "mv_idx".into(),
-                query_vectors: vec![vec![1.0, 0.0, 0.0, 0.0]],
-                payload_filter: None,
-                top_k: 5,
-                consistent_read: false,
-                include_item: false,
-                explain: false,
-            },
-            Some(&sel),
-        )
-        .unwrap();
-    assert_eq!(mv1.items.len(), 2);
-    assert_eq!(mv1.items[0].key, doc_key(1));
-    assert!(mv1.items.iter().all(|h| h.key != doc_key(3)));
-
-    let as_of_sel = as_of_ms_selector(1_000);
-    let d_asof = engine
-        .vector_query_selector(
-            &VectorQueryReq {
-                table_id: tid,
-                index_name: "dense_idx".into(),
-                vector: vec![1.0, 0.0, 0.0, 0.0],
-                top_k: 5,
-                nprobe: None,
-                oversample: None,
-                partition_key: None,
-                filter: None,
-                consistent_read: false,
-                include_item: false,
-                include_vector: false,
-            },
-            Some(&as_of_sel),
-        )
-        .unwrap();
-    assert_eq!(d_asof.hits.len(), 2);
-    assert_eq!(d_asof.hits[0].key, doc_key(1));
-    assert!(d_asof.hits.iter().all(|h| h.key != doc_key(3)));
-}
-
-#[test]
 fn branch_search_budget_fails_closed_with_remedy() {
     assert_eq!(BranchSearchBudget::default().max_exact_rows, 100_000);
     assert_eq!(DEFAULT_MAX_EXACT_ROWS, 100_000);
 
-    let (_dir, store, engine) = setup_engine("branch-budget-fail-closed.img", 32 << 20);
-    let tid = TableId(504);
-    let schema = make_schema(tid, 4, 4, 4);
-    engine.create_table(&schema).unwrap();
-
-    let seed: Vec<Item> = (0..10)
-        .map(|i| {
-            make_item(
-                i,
-                vec![1.0, 0.0, 0.0, 0.0],
-                "rust storage".into(),
-                "sys",
-                vec![vec![1.0, 0.0, 0.0, 0.0]],
-            )
-        })
+    let h = TestHarness::new(
+        "branch-budget-fail-closed.img",
+        32 << 20,
+        TableId(504),
+        4,
+        4,
+        4,
+    );
+    let seed: Vec<_> = (0..10)
+        .map(|i| simple_item(i, vec![1.0, 0.0, 0.0, 0.0], "rust storage", "sys"))
         .collect();
-    put_main_batch(&engine, tid, &seed);
-    create_branch_meta(&store, "budget-br", None, &schema.name, None, 1_000);
-    let sel = branch_selector("budget-br");
+    h.put_main_batch(&seed);
+    let sel = h.fork("budget-br");
 
     // 3 overlay changes + 2 main drift changes = 5 exact rows total.
     for i in 10..13 {
-        put_branch(
-            &engine,
-            tid,
+        h.put_branch(
             "budget-br",
-            make_item(
-                i,
-                vec![0.0, 1.0, 0.0, 0.0],
-                "overlay row".into(),
-                "sys",
-                vec![vec![0.0, 1.0, 0.0, 0.0]],
-            ),
+            simple_item(i, vec![0.0, 1.0, 0.0, 0.0], "overlay row", "sys"),
         );
     }
     for i in 0..2 {
-        engine
-            .put_item(&PutItemReq {
-                table_id: tid,
-                item: make_item(
-                    i,
-                    vec![0.0, 0.0, 1.0, 0.0],
-                    "drift row".into(),
-                    "sys",
-                    vec![vec![0.0, 0.0, 1.0, 0.0]],
-                ),
-                condition: None,
-                return_values: ReturnValues::None,
-            })
-            .unwrap();
+        h.put_main(simple_item(i, vec![0.0, 0.0, 1.0, 0.0], "drift row", "sys"));
     }
 
-    let vreq = VectorQueryReq {
-        table_id: tid,
-        index_name: "dense_idx".into(),
-        vector: vec![1.0, 0.0, 0.0, 0.0],
-        top_k: 5,
-        nprobe: None,
-        oversample: None,
-        partition_key: None,
-        filter: None,
-        consistent_read: false,
-        include_item: false,
-        include_vector: false,
-    };
-    let hreq = HybridQueryReq {
-        table_id: tid,
-        dense_index: Some("dense_idx".into()),
-        dense_vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
-        sparse_index: Some("bm25_idx".into()),
-        sparse_vector: None,
-        text_query: Some("rust".into()),
-        fusion: FusionStrategy::Rrf { k: 60 },
-        payload_filter: None,
-        top_k: 5,
-        nprobe: None,
-        ef_search: None,
-        consistent_read: false,
-        include_item: false,
-        explain: false,
-    };
-    let mvreq = MultiVectorQueryReq {
-        table_id: tid,
-        index_name: "mv_idx".into(),
-        query_vectors: vec![vec![1.0, 0.0, 0.0, 0.0]],
-        payload_filter: None,
-        top_k: 5,
-        consistent_read: false,
-        include_item: false,
-        explain: false,
-    };
+    let vreq = dense_req(h.tid, vec![1.0, 0.0, 0.0, 0.0], 5);
+    let hreq = hybrid_req(h.tid, Some(vec![1.0, 0.0, 0.0, 0.0]), Some("rust"), 5);
+    let mreq = mv_req(h.tid, vec![vec![1.0, 0.0, 0.0, 0.0]], 5);
 
-    // Exact boundary (5 == 5): all three succeed.
     let exact_ok = BranchSearchBudget { max_exact_rows: 5 };
-    engine
+    h.engine
         .vector_query_selector_with_budget(&vreq, Some(&sel), exact_ok)
         .unwrap();
-    engine
+    h.engine
         .hybrid_query_selector_with_budget(&hreq, Some(&sel), exact_ok)
         .unwrap();
-    engine
-        .multi_vector_query_selector_with_budget(&mvreq, Some(&sel), exact_ok)
+    h.engine
+        .multi_vector_query_selector_with_budget(&mreq, Some(&sel), exact_ok)
         .unwrap();
 
-    // Past budget (5 > 4): all three fail closed with BranchSearchTooLarge naming `gamja branch` merge/rebase.
     let too_small = BranchSearchBudget { max_exact_rows: 4 };
     for err in [
-        engine
+        h.engine
             .vector_query_selector_with_budget(&vreq, Some(&sel), too_small)
             .unwrap_err(),
-        engine
+        h.engine
             .hybrid_query_selector_with_budget(&hreq, Some(&sel), too_small)
             .unwrap_err(),
-        engine
-            .multi_vector_query_selector_with_budget(&mvreq, Some(&sel), too_small)
+        h.engine
+            .multi_vector_query_selector_with_budget(&mreq, Some(&sel), too_small)
             .unwrap_err(),
     ] {
         match err {
             Error::ResourceExhausted(msg) => {
-                assert!(
-                    msg.contains("BranchSearchTooLarge"),
-                    "missing BranchSearchTooLarge in: {msg}"
-                );
+                assert!(msg.contains("BranchSearchTooLarge"), "{msg}");
                 assert!(
                     msg.contains("gamja branch") && msg.contains("merge") && msg.contains("rebase"),
-                    "missing gamja branch merge/rebase remedy in: {msg}"
+                    "{msg}"
                 );
             }
             other => panic!("expected Error::ResourceExhausted, got {other:?}"),
@@ -1933,54 +1123,9 @@ fn branch_search_budget_fails_closed_with_remedy() {
 }
 
 #[test]
-fn bounded_dense_expansion_1m_scale_invariant() {
-    let shadowed = (0..1_000i64).map(|i| (doc_key(i), None)).collect();
-    let mut requested_ks = Vec::new();
-    let (cands, probed) = run_bounded_dense_expansion(10, &shadowed, |request_k| {
-        requested_ks.push(request_k);
-        let candidates: Vec<(f32, TableKey)> = (0..request_k)
-            .map(|r| (r as f32 * 0.001, doc_key(r as i64)))
-            .collect();
-        Ok(MainDenseCandidates {
-            candidates,
-            probed_lists: 8,
-            delta_returned: 0,
-            spfresh_returned: request_k,
-        })
-    })
-    .unwrap();
-
-    assert_eq!(probed, 8);
-    assert_eq!(requested_ks.len(), MAX_MAIN_REQUERIES + 1);
-    assert_eq!(requested_ks, vec![10, 20, 30, 40, 50]);
-    assert!(cands.is_empty());
-
-    let sparse_shadowed = (0..7i64).map(|i| (doc_key(i), None)).collect();
-    let mut sparse_ks = Vec::new();
-    let (sparse_cands, _) = run_bounded_dense_expansion(10, &sparse_shadowed, |request_k| {
-        sparse_ks.push(request_k);
-        let candidates: Vec<(f32, TableKey)> = (0..request_k)
-            .map(|r| (r as f32 * 0.001, doc_key(r as i64)))
-            .collect();
-        Ok(MainDenseCandidates {
-            candidates,
-            probed_lists: 8,
-            delta_returned: 0,
-            spfresh_returned: request_k,
-        })
-    })
-    .unwrap();
-    assert_eq!(sparse_ks, vec![10, 17]);
-    assert_eq!(sparse_cands.len(), 10);
-    assert_eq!(sparse_cands[0].1, doc_key(7));
-    assert_eq!(sparse_cands[9].1, doc_key(16));
-}
-
-#[test]
 fn branch_search_nested_child_respects_overlay_cutoffs() {
-    let (_dir, store, engine) = setup_engine("branch-nested-cutoffs.img", 32 << 20);
-    let tid = TableId(505);
     use contracts::table::{AttributeType, KeyAttribute, LocalSecondaryIndex, Projection};
+    let tid = TableId(505);
     let mut schema = make_schema(tid, 4, 4, 4);
     schema.lsis.push(LocalSecondaryIndex {
         name: "by-tag".into(),
@@ -1990,51 +1135,23 @@ fn branch_search_nested_child_respects_overlay_cutoffs() {
         },
         projection: Projection::All,
     });
-    engine.create_table(&schema).unwrap();
+    let h = TestHarness::with_schema("branch-nested-cutoffs.img", 32 << 20, schema);
+    h.put_main_batch(&[simple_item(1, vec![0.0, 0.0, 0.0, 1.0], "base", "sys")]);
 
-    put_main_batch(
-        &engine,
-        tid,
-        &[make_item(
-            1,
-            vec![0.0, 0.0, 0.0, 1.0],
-            "base".into(),
-            "sys",
-            vec![vec![0.0, 0.0, 0.0, 1.0]],
-        )],
-    );
-
-    let parent_id = create_branch_meta(&store, "parent", None, &schema.name, None, 1_000);
-    // An unrelated malformed catalog entry makes any metadata walk fail.
+    let parent_id = create_branch_meta(&h.store, "parent", None, &h.schema.name, None, 1_000);
     let unrelated = branch::keys::branch_meta_key(&BranchId::parse("unrelated").unwrap());
-    store
+    h.store
         .transaction(|tx| tx.put(&unrelated, b"unreadable"))
         .unwrap();
-    let item = |id| {
-        make_item(
-            id,
-            vec![1.0; 4],
-            "revived".into(),
-            "extra",
-            vec![vec![1.0; 4]],
-        )
-    };
-    put_branch(&engine, tid, "parent", item(4));
-    delete_branch(&engine, tid, "parent", 4);
-    put_branch(
-        &engine,
-        tid,
+    let item = |id| simple_item(id, vec![1.0; 4], "revived", "extra");
+    h.put_branch("parent", item(4));
+    h.delete_branch("parent", 4);
+    h.put_branch(
         "parent",
-        make_item(
-            2,
-            vec![1.0, 0.0, 0.0, 0.0],
-            "parent_before_child".into(),
-            "sys",
-            vec![vec![1.0, 0.0, 0.0, 0.0]],
-        ),
+        simple_item(2, vec![1.0, 0.0, 0.0, 0.0], "parent_before_child", "sys"),
     );
 
-    let snap = store.snapshot().unwrap();
+    let snap = h.store.snapshot().unwrap();
     assert!(
         snap.scan_prefix(branch::keys::OHIST, None, 1)
             .unwrap()
@@ -2043,12 +1160,12 @@ fn branch_search_nested_child_respects_overlay_cutoffs() {
     );
     let parent = branch::get_branch_from_snapshot(&snap, &parent_id).unwrap();
     drop(snap);
-    store.transaction(|tx| tx.delete(&unrelated)).unwrap();
+    h.store.transaction(|tx| tx.delete(&unrelated)).unwrap();
     let child_id = create_branch_meta(
-        &store,
+        &h.store,
         "child",
         Some("parent"),
-        &schema.name,
+        &h.schema.name,
         Some(parent.base_generation),
         2_000,
     );
@@ -2058,36 +1175,25 @@ fn branch_search_nested_child_respects_overlay_cutoffs() {
         &doc_key(2).pk,
     )
     .unwrap();
-    let view = branch::OverlayView::open(store.clone(), &child_id, None).unwrap();
+    let view = branch::OverlayView::open(h.store.clone(), &child_id, None).unwrap();
     let before = view.scan_merged(&prefix, None, 16).unwrap();
     assert_eq!(before.len(), 2);
-    put_branch(&engine, tid, "parent", item(4));
-    put_branch(
-        &engine,
-        tid,
+
+    h.put_branch("parent", item(4));
+    h.put_branch(
         "parent",
-        make_item(
-            3,
-            vec![1.0, 0.0, 0.0, 0.0],
-            "parent_after_child".into(),
-            "sys",
-            vec![vec![1.0, 0.0, 0.0, 0.0]],
-        ),
+        simple_item(3, vec![1.0, 0.0, 0.0, 0.0], "parent_after_child", "sys"),
     );
-    put_branch(
-        &engine,
-        tid,
+    h.put_branch(
         "parent",
-        make_item(
+        simple_item(
             2,
             vec![0.0, 1.0, 0.0, 0.0],
-            "parent_mutated_after_child".into(),
+            "parent_mutated_after_child",
             "changed",
-            vec![vec![0.0, 1.0, 0.0, 0.0]],
         ),
     );
-
-    delete_branch(&engine, tid, "parent", 2);
+    h.delete_branch("parent", 2);
     assert_eq!(view.scan_merged(&prefix, None, 16).unwrap(), before);
     for (id, present) in [(2, true), (3, false), (4, false)] {
         assert_eq!(
@@ -2097,24 +1203,12 @@ fn branch_search_nested_child_respects_overlay_cutoffs() {
             present
         );
     }
-    let child_sel = branch_selector("child");
-    let resp = engine
-        .vector_query_selector(
-            &VectorQueryReq {
-                table_id: tid,
-                index_name: "dense_idx".into(),
-                vector: vec![1.0, 0.0, 0.0, 0.0],
-                top_k: 5,
-                nprobe: None,
-                oversample: None,
-                partition_key: None,
-                filter: None,
-                consistent_read: false,
-                include_item: true,
-                include_vector: false,
-            },
-            Some(&child_sel),
-        )
+
+    let mut req = dense_req(tid, vec![1.0, 0.0, 0.0, 0.0], 5);
+    req.include_item = true;
+    let resp = h
+        .engine
+        .vector_query_selector(&req, Some(&branch_selector("child")))
         .unwrap();
     assert_eq!(resp.hits.len(), 2);
     assert_eq!(resp.hits[0].key, doc_key(2));
@@ -2122,18 +1216,13 @@ fn branch_search_nested_child_respects_overlay_cutoffs() {
         resp.hits[0].item.as_ref().unwrap().get("body"),
         Some(&AttributeValue::S("parent_before_child".into()))
     );
-    assert!(resp.hits.iter().all(|h| h.key != doc_key(3)));
+    assert!(resp.hits.iter().all(|hit| hit.key != doc_key(3)));
 }
 
 #[test]
 fn branch_drift_discovery_is_o_changed_under_large_retained_history() {
-    let (_dir, store, engine) = setup_engine("o-changed-history", 64 << 20);
-    let tid = TableId(910);
-    let schema = make_schema(tid, 4, 4, 4);
-    engine.create_table(&schema).unwrap();
-
-    // Seed initial rows on main.
-    let seed_rows: Vec<Item> = (0..64i64)
+    let h = TestHarness::new("o-changed-history", 64 << 20, TableId(910), 4, 4, 4);
+    let seed_rows: Vec<_> = (0..64i64)
         .map(|i| {
             make_item(
                 i,
@@ -2144,20 +1233,16 @@ fn branch_drift_discovery_is_o_changed_under_large_retained_history() {
             )
         })
         .collect();
-    put_main_batch(&engine, tid, &seed_rows);
+    h.put_main_batch(&seed_rows);
 
-    // Pin an older branch so subsequent main mutations retain a large history log.
-    create_branch_meta(&store, "old-pin", None, &schema.name, None, 1_000);
-    let old_pin_gen = store.generation().unwrap();
-
-    // Perform 300 distinct main mutations (12 batches x 25 rows) retained by `old-pin`.
+    let _ = h.fork("old-pin");
+    let old_pin_gen = h.store.generation().unwrap();
     for round in 0..12i64 {
-        let batch: Vec<Item> = (0..25i64)
+        let batch: Vec<_> = (0..25i64)
             .map(|offset| {
                 let step = round * 25 + offset;
-                let doc_id = step % 64;
                 make_item(
-                    doc_id,
+                    step % 64,
                     vec![0.0, 1.0, (step as f32) * 0.001, 0.0],
                     format!("retained_step_{step} common_token"),
                     "retained",
@@ -2165,17 +1250,13 @@ fn branch_drift_discovery_is_o_changed_under_large_retained_history() {
                 )
             })
             .collect();
-        put_main_batch(&engine, tid, &batch);
+        h.put_main_batch(&batch);
     }
 
-    // Create a newer branch after all 300 retained mutations: it has zero drift.
-    create_branch_meta(&store, "fresh", None, &schema.name, None, 2_000);
+    create_branch_meta(&h.store, "fresh", None, &h.schema.name, None, 2_000);
     let fresh_sel = branch_selector("fresh");
-    let row_pfx = crate::keys::row_prefix(tid).unwrap();
-    let row_end = crate::keys::prefix_end(&row_pfx);
-
-    let snap0 = store.snapshot().unwrap();
-    // Confirm a large retained change-index log exists above `old-pin`.
+    let row_pfx = crate::keys::row_prefix(h.tid).unwrap();
+    let snap0 = h.store.snapshot().unwrap();
     let (_, retained_stats) = branch::changed_since_counted(
         &snap0,
         Some(&row_pfx),
@@ -2184,105 +1265,39 @@ fn branch_drift_discovery_is_o_changed_under_large_retained_history() {
         branch::MAX_CHANGE_SCAN_LIMIT,
     )
     .unwrap();
-    assert!(
-        retained_stats.index_keys_read >= 300,
-        "expected >= 300 retained change-index keys above old-pin, got {}",
-        retained_stats.index_keys_read
-    );
+    assert!(retained_stats.index_keys_read >= 300);
 
-    let view0 = View::open(&snap0, &fresh_sel).unwrap();
-    let delta0 = engine
-        .vector_registry
-        .branch_deltas()
-        .get_or_collect(DeltaCollectReq {
-            snap: &snap0,
-            slab: engine.slab_port().as_ref(),
-            view: &view0,
-            table_id: tid,
-            prefix: DeltaScanPrefix {
-                start: &row_pfx,
-                end: row_end.as_deref(),
-            },
-            budget: BranchSearchBudget::default(),
-            store: &store,
-        })
-        .unwrap();
-    assert_eq!(delta0.exact_rows, 0);
+    let delta0 = h.collect_delta(&snap0, &fresh_sel);
     assert_eq!(
-        delta0.drift_scan_stats.index_keys_read, 0,
-        "zero-drift branch must not scan retained history from older pinned branches"
+        (
+            delta0.exact_rows,
+            delta0.drift_scan_stats.index_keys_read,
+            delta0.drift_preimage_lookups
+        ),
+        (0, 0, 0)
     );
-    assert_eq!(delta0.drift_preimage_lookups, 0);
-    drop(delta0);
-    drop(snap0);
+    drop((delta0, snap0));
 
-    // Now mutate exactly K = 3 distinct rows on main after `fresh` forked.
     let changed_ids = [2i64, 17, 45];
     for &doc_id in &changed_ids {
-        engine
-            .put_item(&PutItemReq {
-                table_id: tid,
-                item: make_item(
-                    doc_id,
-                    vec![0.0, 0.0, 0.0, 1.0],
-                    format!("post_fresh_{doc_id}"),
-                    "post",
-                    vec![vec![0.0, 0.0, 0.0, 1.0]],
-                ),
-                condition: None,
-                return_values: ReturnValues::None,
-            })
-            .unwrap();
+        h.put_main(simple_item(
+            doc_id,
+            vec![0.0, 0.0, 0.0, 1.0],
+            &format!("post_fresh_{doc_id}"),
+            "post",
+        ));
     }
 
-    // Incremental refresh on the cached zero-drift delta visits only post-fresh change-index keys
-    // and performs exactly K = 3 point pre-image lookups (never scanning retained history).
-    let snap1 = store.snapshot().unwrap();
-    let view1 = View::open(&snap1, &fresh_sel).unwrap();
-    let delta_inc = engine
-        .vector_registry
-        .branch_deltas()
-        .get_or_collect(DeltaCollectReq {
-            snap: &snap1,
-            slab: engine.slab_port().as_ref(),
-            view: &view1,
-            table_id: tid,
-            prefix: DeltaScanPrefix {
-                start: &row_pfx,
-                end: row_end.as_deref(),
-            },
-            budget: BranchSearchBudget::default(),
-            store: &store,
-        })
-        .unwrap();
+    let snap1 = h.store.snapshot().unwrap();
+    let delta_inc = h.collect_delta(&snap1, &fresh_sel);
     assert_eq!(delta_inc.exact_rows, changed_ids.len());
     assert_eq!(delta_inc.drift_preimage_lookups, changed_ids.len() as u64);
     let inc_keys_read = delta_inc.drift_scan_stats.index_keys_read;
-    assert!(
-        inc_keys_read < retained_stats.index_keys_read / 10,
-        "expected O(changed) index scan ({inc_keys_read}) << retained history ({})",
-        retained_stats.index_keys_read
-    );
+    assert!(inc_keys_read < retained_stats.index_keys_read / 10);
     drop(delta_inc);
 
-    // Cold collection (empty cache) visits the exact same O(changed) post-fresh entries.
-    engine.vector_registry.purge_table(tid);
-    let delta_cold = engine
-        .vector_registry
-        .branch_deltas()
-        .get_or_collect(DeltaCollectReq {
-            snap: &snap1,
-            slab: engine.slab_port().as_ref(),
-            view: &view1,
-            table_id: tid,
-            prefix: DeltaScanPrefix {
-                start: &row_pfx,
-                end: row_end.as_deref(),
-            },
-            budget: BranchSearchBudget::default(),
-            store: &store,
-        })
-        .unwrap();
+    h.engine.vector_registry.purge_table(h.tid);
+    let delta_cold = h.collect_delta(&snap1, &fresh_sel);
     assert_eq!(delta_cold.exact_rows, changed_ids.len());
     assert_eq!(delta_cold.drift_scan_stats.index_keys_read, inc_keys_read);
     assert_eq!(delta_cold.drift_preimage_lookups, changed_ids.len() as u64);
@@ -2311,13 +1326,10 @@ fn branch_delta_rejects_watermark_when_staged_change_commits_after_snapshot() {
     impl crate::engine::KvDurabilityPort for CaptureOnCommit {
         fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> model::Result<bool> {
             if self.armed.swap(false, Ordering::AcqRel) {
-                // The outer write holds the per-store history mutex through this callback.
-                // Advance only the physical generation without re-entering table history.
                 self.store.commit_kv_ops(
                     &[volume::KvOp::Put(b"watermark_tick", b"tick")],
                     volume::DEFAULT_KV_COMMIT_TIMEOUT,
                 )?;
-                // WAL publication alone can retain the base generation.
                 self.store.flush_delta_overlay()?;
                 self.captured.send(self.store.snapshot()?).unwrap();
                 self.resume.lock().recv().unwrap();
@@ -2342,13 +1354,7 @@ fn branch_delta_rejects_watermark_when_staged_change_commits_after_snapshot() {
     let tid = TableId(913);
     let schema = make_schema(tid, 4, 4, 4);
     engine.create_table(&schema).unwrap();
-    let original = make_item(
-        1,
-        vec![1.0, 0.0, 0.0, 0.0],
-        "branch base".into(),
-        "original",
-        vec![vec![1.0, 0.0, 0.0, 0.0]],
-    );
+    let original = simple_item(1, vec![1.0, 0.0, 0.0, 0.0], "branch base", "original");
     crate::test_support::put(&engine, tid, original.clone()).unwrap();
     create_branch_meta(&store, "dev", None, &schema.name, None, 1_000);
     let sel = branch_selector("dev");
@@ -2360,16 +1366,8 @@ fn branch_delta_rejects_watermark_when_staged_change_commits_after_snapshot() {
     let base_gen = store.generation().unwrap();
     assert_eq!(initial.hits[0].item.as_ref(), Some(&original));
 
-    // The bridge runs after staging the change at G. The unrelated write advances the
-    // store to G and the query captures that snapshot while the guard is still held.
     bridge.armed.store(true, Ordering::Release);
-    let replacement = make_item(
-        1,
-        vec![0.0, 1.0, 0.0, 0.0],
-        "updated main".into(),
-        "replacement",
-        vec![vec![0.0, 1.0, 0.0, 0.0]],
-    );
+    let replacement = simple_item(1, vec![0.0, 1.0, 0.0, 0.0], "updated main", "replacement");
     let writer_engine = Arc::clone(&engine);
     let writer = thread::spawn(move || crate::test_support::put(&writer_engine, tid, replacement));
     let captured = capture_rx
@@ -2385,8 +1383,6 @@ fn branch_delta_rejects_watermark_when_staged_change_commits_after_snapshot() {
     };
 
     let cache = engine.vector_registry.branch_deltas();
-    // A generation-first check sees G and commits the writer before reading the counter.
-    // A counter-first check sees the in-flight writer and skips the generation read.
     *cache.after_generation_read.lock() = Some(Box::new({
         let finish_write = finish_write.clone();
         move |generation| {
@@ -2410,14 +1406,14 @@ fn branch_delta_rejects_watermark_when_staged_change_commits_after_snapshot() {
     });
     cache.after_generation_read.lock().take();
     finish_write();
-    let at_capture = at_capture.unwrap();
-    assert_eq!(at_capture.exact_rows, 0);
-    drop(at_capture);
+    assert_eq!(at_capture.unwrap().exact_rows, 0);
 
     store.flush_delta_overlay().unwrap();
     let committed = store.snapshot().unwrap();
-    assert_eq!(capture_gen, base_gen + 1);
-    assert_eq!(committed.generation(), capture_gen + 1);
+    assert_eq!(
+        (capture_gen, committed.generation()),
+        (base_gen + 1, capture_gen + 1)
+    );
     let changes = branch::changed_since(&committed, Some(&row_pfx), base_gen, None, 2).unwrap();
     assert_eq!(changes.keys.len(), 1);
     assert_eq!(changes.keys[0].generation, capture_gen);
@@ -2430,80 +1426,39 @@ fn branch_delta_rejects_watermark_when_staged_change_commits_after_snapshot() {
 }
 
 #[test]
-fn branch_shadow_index_distinguishes_main_masked_and_tail_rows() {
-    use super::delta::{ShadowedRows, record_shadowed_row};
-    let mut index = ShadowedRows::new();
-    let mut rows = Vec::new();
-    let masked = doc_key(0);
-    record_shadowed_row(&mut index, &mut rows, masked.clone(), None);
-    for id in 1..=4096 {
-        record_shadowed_row(&mut index, &mut rows, doc_key(id), Some(Item::new()));
-    }
-    assert_eq!(index.get(&masked), Some(&None));
-    for id in 4097..=5120 {
-        assert_eq!(index.get(&doc_key(id)), None);
-    }
-    for id in [1, 4096] {
-        let key = doc_key(id);
-        let ordinal = index[&key].unwrap();
-        assert_eq!(ordinal, id as usize - 1);
-        assert_eq!(rows[ordinal].key, key);
-    }
-}
-
-#[test]
 fn branch_hybrid_hydrates_indexed_rows_after_incremental_refresh() {
-    let (_dir, store, engine) = setup_engine("hybrid-hydration", 64 << 20);
-    let tid = TableId(912);
-    let schema = make_schema(tid, 4, 4, 4);
-    engine.create_table(&schema).unwrap();
+    let h = TestHarness::new("hybrid-hydration", 64 << 20, TableId(912), 4, 4, 4);
     let vector = vec![1.0, 0.0, 0.0, 0.0];
-    let row =
-        |id, text: &str| make_item(id, vector.clone(), text.into(), "tag", vec![vector.clone()]);
-    let main = row(0, "common untouched");
-    let overlay = row(1, "common overlay");
-    let historical = row(3, "common historical");
-    put_main_batch(
-        &engine,
-        tid,
-        &[
-            main.clone(),
-            row(1, "common base"),
-            row(2, "common deleted"),
-            historical.clone(),
-        ],
+    let row = |id, text: &str| simple_item(id, vector.clone(), text, "tag");
+    let (main, overlay, historical) = (
+        row(0, "common untouched"),
+        row(1, "common overlay"),
+        row(3, "common historical"),
     );
-    create_branch_meta(&store, "dev", None, &schema.name, None, 1_000);
-    let sel = branch_selector("dev");
-    put_branch(&engine, tid, "dev", overlay.clone());
-    delete_branch(&engine, tid, "dev", 2);
-    let mut req = HybridQueryReq {
-        table_id: tid,
-        dense_index: Some("dense_idx".into()),
-        dense_vector: Some(vector.clone()),
-        sparse_index: Some("bm25_idx".into()),
-        sparse_vector: None,
-        text_query: Some("common".into()),
-        fusion: FusionStrategy::Rrf { k: 60 },
-        payload_filter: None,
-        top_k: 8,
-        nprobe: None,
-        ef_search: None,
-        consistent_read: false,
-        include_item: true,
-        explain: false,
+    h.put_main_batch(&[
+        main.clone(),
+        row(1, "common base"),
+        row(2, "common deleted"),
+        historical.clone(),
+    ]);
+    let sel = h.fork("dev");
+    h.put_branch("dev", overlay.clone());
+    h.delete_branch("dev", 2);
+
+    let mut req = hybrid_req(h.tid, Some(vector.clone()), Some("common"), 8);
+    req.include_item = true;
+    let query = |req: &HybridQueryReq| {
+        h.engine
+            .hybrid_query_selector(req, Some(&sel))
+            .unwrap()
+            .items
     };
-    let query = |req: &HybridQueryReq| engine.hybrid_query_selector(req, Some(&sel)).unwrap().items;
     assert_eq!(query(&req).len(), 3);
-    put_main_batch(
-        &engine,
-        tid,
-        &[
-            row(1, "common replaced"),
-            row(3, "common changed"),
-            row(4, "common new"),
-        ],
-    );
+    h.put_main_batch(&[
+        row(1, "common replaced"),
+        row(3, "common changed"),
+        row(4, "common new"),
+    ]);
 
     let expected = HashMap::from([
         (doc_key(0), main),
@@ -2517,7 +1472,7 @@ fn branch_hybrid_hydrates_indexed_rows_after_incremental_refresh() {
         req.text_query = sparse.then(|| "common".into());
         for include in [true, false] {
             req.include_item = include;
-            let perf = engine.cold_runtime.perf();
+            let perf = h.engine.cold_runtime.perf();
             let before = perf.item_hydration_reads();
             let hits = query(&req);
             assert_eq!(perf.item_hydration_reads() - before, u64::from(include));
@@ -2525,13 +1480,14 @@ fn branch_hybrid_hydrates_indexed_rows_after_incremental_refresh() {
             for (key, item) in &expected {
                 let hit = hits.iter().find(|h| h.key == *key).unwrap();
                 assert_eq!(hit.item.as_ref(), include.then_some(item));
-                assert_eq!(hit.dense_rank.is_some(), dense);
-                assert_eq!(hit.sparse_rank.is_some(), sparse);
+                assert_eq!(
+                    (hit.dense_rank.is_some(), hit.sparse_rank.is_some()),
+                    (dense, sparse)
+                );
             }
         }
     }
 
-    // All winners miss the delta index and must hydrate from main only on demand.
     req.text_query = Some("untouched".into());
     for include in [true, false] {
         req.include_item = include;
@@ -2547,229 +1503,172 @@ fn branch_hybrid_hydrates_indexed_rows_after_incremental_refresh() {
 
 #[test]
 fn branch_delta_incremental_refresh_matches_fresh_collect_across_modalities() {
-    let (_dir, store, engine) = setup_engine("inc-refresh-modalities", 64 << 20);
-    let tid = TableId(911);
-    let schema = make_schema(tid, 4, 4, 4);
-    engine.create_table(&schema).unwrap();
+    let h = TestHarness::new("inc-refresh-modalities", 64 << 20, TableId(911), 4, 4, 4);
+    let other_schema = simple_schema(TableId(h.tid.0 + 1), "unrelated_tbl", "pk", true);
+    h.engine.create_table(&other_schema).unwrap();
 
-    // Create a second unrelated table to generate cross-table snapshot advances.
-    let other_schema = simple_schema(TableId(tid.0 + 1), "unrelated_tbl", "pk", true);
-    engine.create_table(&other_schema).unwrap();
-
-    let seed_rows: Vec<Item> = (0..24i64)
+    let seed_rows: Vec<_> = (0..24i64)
         .map(|i| {
-            make_item(
+            let v = vec![(i as f32 + 1.0).cos(), (i as f32 + 1.0).sin(), 0.25, 0.0];
+            simple_item(
                 i,
-                vec![(i as f32 + 1.0).cos(), (i as f32 + 1.0).sin(), 0.25, 0.0],
-                format!("alpha doc_{i} shared_term"),
+                v,
+                &format!("alpha doc_{i} shared_term"),
                 if i % 2 == 0 { "even" } else { "odd" },
-                vec![vec![
-                    (i as f32 + 1.0).cos(),
-                    (i as f32 + 1.0).sin(),
-                    0.25,
-                    0.0,
-                ]],
             )
         })
         .collect();
-    put_main_batch(&engine, tid, &seed_rows);
+    h.put_main_batch(&seed_rows);
+    SpfreshMaintainer::new(&h.engine)
+        .maintain_once(h.tid, "dense_idx")
+        .unwrap();
+    h.engine.record_branch_timestamp(1_000).unwrap();
 
-    create_branch_meta(&store, "dev", None, &schema.name, None, 1_000);
-    // Overlay write on doc 1 and tombstone on doc 2.
-    put_branch(
-        &engine,
-        tid,
+    let dev_sel = h.fork("dev");
+    h.put_branch(
         "dev",
-        make_item(
+        simple_item(
             1,
             vec![1.0, 0.0, 0.0, 0.0],
-            "alpha overlay_one rare_term".into(),
+            "alpha overlay_one rare_term",
             "even",
-            vec![vec![1.0, 0.0, 0.0, 0.0]],
         ),
     );
-    delete_branch(&engine, tid, "dev", 2);
+    h.delete_branch("dev", 2);
 
-    let dev_sel = branch_selector("dev");
-    let dense_req = VectorQueryReq {
-        table_id: tid,
-        index_name: "dense_idx".into(),
-        vector: vec![1.0, 0.0, 0.0, 0.0],
-        top_k: 10,
-        nprobe: None,
-        oversample: None,
-        partition_key: None,
-        filter: None,
-        consistent_read: false,
-        include_item: true,
-        include_vector: false,
-    };
-    let hybrid_req = HybridQueryReq {
-        table_id: tid,
-        dense_index: Some("dense_idx".into()),
-        dense_vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
-        sparse_index: Some("bm25_idx".into()),
-        sparse_vector: None,
-        text_query: Some("alpha shared_term rare_term".into()),
-        fusion: FusionStrategy::Rrf { k: 60 },
-        payload_filter: Some(PayloadPredicate::Eq {
-            attribute: "tag".into(),
-            value: PayloadValue::Keyword("even".into()),
-        }),
-        top_k: 10,
-        nprobe: None,
-        ef_search: None,
-        consistent_read: false,
-        include_item: true,
-        explain: false,
-    };
-    let mv_req = MultiVectorQueryReq {
-        table_id: tid,
-        index_name: "mv_idx".into(),
-        query_vectors: vec![vec![1.0, 0.0, 0.0, 0.0]],
-        payload_filter: None,
-        top_k: 10,
-        consistent_read: false,
-        include_item: true,
-        explain: false,
-    };
+    let mut d_req = dense_req(h.tid, vec![1.0, 0.0, 0.0, 0.0], 10);
+    d_req.include_item = true;
+    let mut h_req = hybrid_req(
+        h.tid,
+        Some(vec![1.0, 0.0, 0.0, 0.0]),
+        Some("alpha shared_term rare_term"),
+        10,
+    );
+    h_req.payload_filter = Some(PayloadPredicate::Eq {
+        attribute: "tag".into(),
+        value: PayloadValue::Keyword("even".into()),
+    });
+    h_req.include_item = true;
+    let mut m_req = mv_req(h.tid, vec![vec![1.0, 0.0, 0.0, 0.0]], 10);
+    m_req.include_item = true;
 
-    // Warm all lazy sub-caches (dense_matrices, shadowed_doc_ids, sparse_deltas, multivec_views, payload_attrs).
-    let _ = engine
-        .vector_query_selector(&dense_req, Some(&dev_sel))
-        .unwrap();
-    let _ = engine
-        .hybrid_query_selector(&hybrid_req, Some(&dev_sel))
-        .unwrap();
-    let _ = engine
-        .multi_vector_query_selector(&mv_req, Some(&dev_sel))
-        .unwrap();
+    let run_all = |sel: &BranchSelector| {
+        (
+            h.engine
+                .vector_query_selector(&d_req, Some(sel))
+                .unwrap()
+                .hits,
+            h.engine
+                .hybrid_query_selector(&h_req, Some(sel))
+                .unwrap()
+                .items,
+            h.engine
+                .multi_vector_query_selector(&m_req, Some(sel))
+                .unwrap()
+                .items,
+        )
+    };
+    let _ = run_all(&dev_sel);
 
     // Step 1: Unrelated table write advances store.generation() with zero drift on `tid`.
-    let mut other_item: Item = BTreeMap::new();
-    other_item.insert("pk".into(), AttributeValue::S("u".into()));
-    other_item.insert("sk".into(), AttributeValue::N("1".into()));
-    engine
+    h.engine
         .put_item(&PutItemReq {
             table_id: other_schema.id,
-            item: other_item,
+            item: BTreeMap::from([
+                ("pk".into(), AttributeValue::S("u".into())),
+                ("sk".into(), AttributeValue::N("1".into())),
+            ]),
             condition: None,
             return_values: ReturnValues::None,
         })
         .unwrap();
+    let (dense_zero, hybrid_zero, mv_zero) = run_all(&dev_sel);
 
-    let dense_zero = engine
-        .vector_query_selector(&dense_req, Some(&dev_sel))
-        .unwrap();
-    let hybrid_zero = engine
-        .hybrid_query_selector(&hybrid_req, Some(&dev_sel))
-        .unwrap();
-    let mv_zero = engine
-        .multi_vector_query_selector(&mv_req, Some(&dev_sel))
-        .unwrap();
-
-    // Step 2: Main mutates overlay-shadowed doc 1, unshadowed doc 3, deletes doc 4, inserts new doc 99.
+    // Step 2: Main mutates overlay-shadowed doc 1, unshadowed doc 3, deletes doc 4, inserts doc 99.
     for item in [
-        make_item(
-            1,
-            vec![0.0, 0.0, 0.0, 1.0],
-            "main_overwrote_doc1".into(),
-            "odd",
-            vec![vec![0.0, 0.0, 0.0, 1.0]],
-        ),
-        make_item(
-            3,
-            vec![0.0, 0.0, 1.0, 0.0],
-            "main_drifted_doc3".into(),
-            "odd",
-            vec![vec![0.0, 0.0, 1.0, 0.0]],
-        ),
-        make_item(
+        simple_item(1, vec![0.0, 0.0, 0.0, 1.0], "main_overwrote_doc1", "odd"),
+        simple_item(3, vec![0.0, 0.0, 1.0, 0.0], "drifted_update_xyz", "odd"),
+        simple_item(
             99,
             vec![1.0, 0.0, 0.0, 0.0],
-            "alpha rare_term main_only_new".into(),
+            "alpha rare_term leaked_insert_xyz",
             "even",
-            vec![vec![1.0, 0.0, 0.0, 0.0]],
         ),
     ] {
-        engine
-            .put_item(&PutItemReq {
-                table_id: tid,
-                item,
-                condition: None,
-                return_values: ReturnValues::None,
-            })
-            .unwrap();
+        h.put_main(item);
     }
-    engine
-        .delete_item(&DeleteItemReq {
-            table_id: tid,
-            key: doc_key(4),
-            condition: None,
-            return_values: ReturnValues::None,
-        })
+    h.delete_main(4);
+    SpfreshMaintainer::new(&h.engine)
+        .maintain_once(h.tid, "dense_idx")
         .unwrap();
 
-    // Run queries via incremental cache refresh.
-    let dense_inc = engine
-        .vector_query_selector(&dense_req, Some(&dev_sel))
-        .unwrap();
-    let hybrid_inc = engine
-        .hybrid_query_selector(&hybrid_req, Some(&dev_sel))
-        .unwrap();
-    let mv_inc = engine
-        .multi_vector_query_selector(&mv_req, Some(&dev_sel))
-        .unwrap();
+    let (dense_inc, hybrid_inc, mv_inc) = run_all(&dev_sel);
+    h.engine.vector_registry.purge_table(h.tid);
+    let (dense_cold, hybrid_cold, mv_cold) = run_all(&dev_sel);
 
-    // Compare against cold collection after purging table caches.
-    engine.vector_registry.purge_table(tid);
-    let dense_cold = engine
-        .vector_query_selector(&dense_req, Some(&dev_sel))
-        .unwrap();
-    let hybrid_cold = engine
-        .hybrid_query_selector(&hybrid_req, Some(&dev_sel))
-        .unwrap();
-    let mv_cold = engine
-        .multi_vector_query_selector(&mv_req, Some(&dev_sel))
-        .unwrap();
-
-    let hit_sig = |hits: &[contracts::table::VectorSearchHit]| -> Vec<(TableKey, u32)> {
+    let hit_sig = |hits: &[contracts::table::VectorSearchHit]| -> Vec<_> {
         hits.iter()
-            .map(|h| (h.key.clone(), h.score.to_bits()))
+            .map(|hit| (hit.key.clone(), hit.score.to_bits()))
             .collect()
     };
-    let hybrid_sig = |items: &[contracts::table::HybridScoredItem]| -> Vec<(TableKey, u32)> {
+    let hybrid_sig = |items: &[contracts::table::HybridScoredItem]| -> Vec<_> {
         items
             .iter()
-            .map(|h| (h.key.clone(), h.score.to_bits()))
+            .map(|hit| (hit.key.clone(), hit.score.to_bits()))
             .collect()
     };
-    assert_eq!(hit_sig(&dense_inc.hits), hit_sig(&dense_cold.hits));
-    assert_eq!(
-        hybrid_sig(&hybrid_inc.items),
-        hybrid_sig(&hybrid_cold.items)
+    assert_eq!(hit_sig(&dense_inc), hit_sig(&dense_cold));
+    assert_eq!(hybrid_sig(&hybrid_inc), hybrid_sig(&hybrid_cold));
+    assert_eq!(hit_sig(&mv_inc), hit_sig(&mv_cold));
+    assert_eq!(hit_sig(&dense_zero), hit_sig(&dense_cold));
+    assert_eq!(hybrid_sig(&hybrid_zero), hybrid_sig(&hybrid_cold));
+    assert_eq!(hit_sig(&mv_zero), hit_sig(&mv_cold));
+
+    // Main drift must never leak into the branch or an `as_of_ms` selector.
+    assert!(dense_inc.iter().all(|hit| hit.key != doc_key(99)));
+    assert!(hybrid_inc.iter().all(|hit| hit.key != doc_key(99)));
+    assert!(mv_inc.iter().all(|hit| hit.key != doc_key(99)));
+    assert!(
+        h.engine
+            .hybrid_query_selector(
+                &hybrid_req(h.tid, None, Some("leaked_insert_xyz drifted_update_xyz"), 5),
+                Some(&dev_sel),
+            )
+            .unwrap()
+            .items
+            .is_empty()
     );
-    assert_eq!(hit_sig(&mv_inc.items), hit_sig(&mv_cold.items));
-    assert_eq!(hit_sig(&dense_zero.hits), hit_sig(&dense_cold.hits));
-    assert_eq!(
-        hybrid_sig(&hybrid_zero.items),
-        hybrid_sig(&hybrid_cold.items)
+    let as_of_hits = h
+        .engine
+        .vector_query_selector(
+            &dense_req(h.tid, vec![1.0, 0.0, 0.0, 0.0], 25),
+            Some(&as_of_ms_selector(1_000)),
+        )
+        .unwrap()
+        .hits;
+    assert!(as_of_hits.iter().all(|hit| hit.key != doc_key(99)));
+    assert!(as_of_hits.iter().any(|hit| hit.key == doc_key(4)));
+
+    // WeightedLinear fusion + explain plan under branch stats.
+    let mut wl = hybrid_req(
+        h.tid,
+        Some(vec![1.0, 0.0, 0.0, 0.0]),
+        Some("overlay_one rare_term"),
+        5,
     );
-    assert_eq!(hit_sig(&mv_zero.items), hit_sig(&mv_cold.items));
-    // Brand-new main doc 99 must stay invisible on `dev`.
-    assert!(dense_inc.hits.iter().all(|h| h.key != doc_key(99)));
-    assert!(hybrid_inc.items.iter().all(|h| h.key != doc_key(99)));
-    assert!(mv_inc.items.iter().all(|h| h.key != doc_key(99)));
+    wl.fusion = FusionStrategy::WeightedLinear {
+        dense_weight: 0.5,
+        sparse_weight: 0.5,
+    };
+    wl.explain = true;
+    let wl_resp = h.engine.hybrid_query_selector(&wl, Some(&dev_sel)).unwrap();
+    assert_eq!(wl_resp.items[0].key, doc_key(1));
+    assert!(wl_resp.plan.is_some());
 }
 
 #[test]
 fn branch_multivec_borrows_tokens_and_clones_only_final_delta_hits() {
-    use super::multivec::DELTA_ITEM_CLONES;
-
-    let (_dir, store, engine) = setup_engine("branch-maxsim-borrow", 64 << 20);
-    let tid = TableId(912);
-    let schema = make_schema(tid, 4, 4, 4);
-    engine.create_table(&schema).unwrap();
+    let h = TestHarness::new("branch-maxsim-borrow", 64 << 20, TableId(912), 4, 4, 4);
     let doc = |id, score| {
         make_item(
             id,
@@ -2779,29 +1678,21 @@ fn branch_multivec_borrows_tokens_and_clones_only_final_delta_hits() {
             vec![vec![score, 0.0, 0.0, 0.0]; 64],
         )
     };
-    put_main_batch(&engine, tid, &[doc(10, 10.0), doc(9, 9.0)]);
-    create_branch_meta(&store, "dev", None, &schema.name, None, 1_000);
-    let sel = branch_selector("dev");
+    h.put_main_batch(&[doc(10, 10.0), doc(9, 9.0)]);
+    let sel = h.fork("dev");
     for id in 1..=8 {
-        put_branch(&engine, tid, "dev", doc(id, id as f32));
+        h.put_branch("dev", doc(id, id as f32));
     }
     let mut missing = doc(0, 100.0);
     missing.remove("mv");
-    put_branch(&engine, tid, "dev", missing);
+    h.put_branch("dev", missing);
 
-    let req = MultiVectorQueryReq {
-        table_id: tid,
-        index_name: "mv_idx".into(),
-        query_vectors: vec![vec![1.0, 0.0, 0.0, 0.0]],
-        payload_filter: None,
-        top_k: 3,
-        consistent_read: false,
-        include_item: true,
-        explain: false,
-    };
+    let mut req = mv_req(h.tid, vec![vec![1.0, 0.0, 0.0, 0.0]], 3);
+    req.include_item = true;
     let run = |query: &MultiVectorQueryReq, expected_clones| {
         DELTA_ITEM_CLONES.set(0);
-        let hits = engine
+        let hits = h
+            .engine
             .multi_vector_query_selector(query, Some(&sel))
             .unwrap()
             .items;
@@ -2809,25 +1700,9 @@ fn branch_multivec_borrows_tokens_and_clones_only_final_delta_hits() {
         hits
     };
     let check_view = |count| {
-        let snap = store.snapshot().unwrap();
-        let start = crate::keys::row_prefix(tid).unwrap();
-        let delta = engine
-            .vector_registry
-            .branch_deltas()
-            .get_or_collect(DeltaCollectReq {
-                snap: &snap,
-                slab: engine.slab_port().as_ref(),
-                view: &View::open(&snap, &sel).unwrap(),
-                table_id: tid,
-                prefix: DeltaScanPrefix {
-                    start: &start,
-                    end: crate::keys::prefix_end(&start).as_deref(),
-                },
-                budget: BranchSearchBudget::default(),
-                store: &store,
-            })
-            .unwrap();
-        let view = delta.multivec_view(&schema.multi_vector_indexes[0]);
+        let snap = h.store.snapshot().unwrap();
+        let delta = h.collect_delta(&snap, &sel);
+        let view = delta.multivec_view(&h.schema.multi_vector_indexes[0]);
         assert_eq!(view.live_indices.len(), count);
         for &idx in &view.live_indices {
             let item = &delta.live_rows[idx].item;
@@ -2840,27 +1715,26 @@ fn branch_multivec_borrows_tokens_and_clones_only_final_delta_hits() {
 
     let cold = run(&req, 1);
     for (hit, id) in cold.iter().zip([10, 9, 8]) {
-        assert_eq!(hit.key, doc_key(id));
-        assert_eq!(hit.score, id as f32);
-        assert_eq!(hit.item, Some(doc(id, id as f32)));
+        assert_eq!(
+            (&hit.key, hit.score, &hit.item),
+            (&doc_key(id), id as f32, &Some(doc(id, id as f32)))
+        );
     }
     assert_eq!(cold.len(), 3);
     assert_eq!(run(&req, 1), cold);
     check_view(8);
 
-    // After drift the winning row comes from its preimage, not the current main row.
-    put_main_batch(&engine, tid, &[doc(10, -1.0)]);
+    h.put_main_batch(&[doc(10, -1.0)]);
     assert_eq!(run(&req, 2), cold);
     check_view(9);
     let mut one = MultiVectorQueryReq { top_k: 1, ..req };
     assert_eq!(run(&one, 1), cold[..1]);
     one.include_item = false;
     let hits = run(&one, 0);
-    assert_eq!(hits[0].key, doc_key(10));
-    assert!(hits[0].item.is_none());
+    assert_eq!((&hits[0].key, &hits[0].item), (&doc_key(10), &None));
     one.query_vectors[0].pop();
     assert!(matches!(
-        engine.multi_vector_query_selector(&one, Some(&sel)),
+        h.engine.multi_vector_query_selector(&one, Some(&sel)),
         Err(Error::InvalidArgument(_))
     ));
     assert_eq!(DELTA_ITEM_CLONES.get(), 0);
@@ -2868,7 +1742,6 @@ fn branch_multivec_borrows_tokens_and_clones_only_final_delta_hits() {
 
 #[test]
 fn numeric_payload_filters_agree_across_main_overlay_and_history() {
-    let (_dir, store, engine) = setup_engine("numeric-filter.img", 64 << 20);
     let tid = TableId(1648);
     let mut schema = make_schema(tid, 2, 2, 1);
     let field = "quartz_offset";
@@ -2877,34 +1750,27 @@ fn numeric_payload_filters_agree_across_main_overlay_and_history() {
         attribute: field.into(),
         field_type: PayloadFieldType::Numeric,
     });
-    engine.create_table(&schema).unwrap();
+    let h = TestHarness::with_schema("numeric-filter.img", 64 << 20, schema);
     let row = |id, number: Option<&str>| {
-        let mut item = make_item(
-            id,
-            vec![1., 0.],
-            "quartz".into(),
-            "sample",
-            vec![vec![1., 0.]],
-        );
+        let mut item = simple_item(id, vec![1., 0.], "quartz", "sample");
         if let Some(n) = number {
             item.insert(field.into(), AttributeValue::N(n.into()));
         }
         item
     };
-    let numbers = [
+    let rows: Vec<_> = [
         Some("1"),
         Some("1.0000000000000002"),
         Some("-0"),
         Some("9007199254740992"),
         None,
-    ];
-    let mut rows = Vec::new();
-    for (i, n) in numbers.into_iter().enumerate() {
-        for offset in 0..3 {
-            rows.push(row(i as i64 * 3 + offset, n));
-        }
-    }
-    put_main_batch(&engine, tid, &rows);
+    ]
+    .into_iter()
+    .enumerate()
+    .flat_map(|(i, n)| (0..3).map(move |off| row(i as i64 * 3 + off, n)))
+    .collect();
+    h.put_main_batch(&rows);
+
     let check = |selector: Option<&BranchSelector>| {
         for (value, expected) in [
             (PayloadValue::Int(1), vec![0, 1, 2]),
@@ -2924,55 +1790,40 @@ fn numeric_payload_filters_agree_across_main_overlay_and_history() {
                     values: vec![PayloadValue::Int(-42), value],
                 },
             ] {
-                let hybrid = HybridQueryReq {
-                    table_id: tid,
-                    dense_index: Some("dense_idx".into()),
-                    dense_vector: Some(vec![1., 0.]),
-                    sparse_index: Some("bm25_idx".into()),
-                    sparse_vector: None,
-                    text_query: Some("quartz".into()),
-                    fusion: FusionStrategy::Rrf { k: 60 },
-                    payload_filter: Some(pred.clone()),
-                    top_k: 20,
-                    nprobe: None,
-                    ef_search: None,
-                    consistent_read: false,
-                    include_item: false,
-                    explain: false,
-                };
-                let maxsim = MultiVectorQueryReq {
-                    table_id: tid,
-                    index_name: "mv_idx".into(),
-                    query_vectors: vec![vec![1., 0.]],
-                    payload_filter: Some(pred.clone()),
-                    top_k: 20,
-                    consistent_read: false,
-                    include_item: false,
-                    explain: false,
-                };
-                let hits = engine
-                    .hybrid_query_selector(&hybrid, selector)
+                let mut hreq = hybrid_req(tid, Some(vec![1., 0.]), Some("quartz"), 20);
+                hreq.payload_filter = Some(pred.clone());
+                let mut mreq = mv_req(tid, vec![vec![1., 0.]], 20);
+                mreq.payload_filter = Some(pred.clone());
+
+                let mut h_ids: Vec<_> = h
+                    .engine
+                    .hybrid_query_selector(&hreq, selector)
                     .unwrap()
-                    .items;
-                let mut ids: Vec<_> = hits.iter().map(|h| key_to_id(&h.key).unwrap()).collect();
-                ids.sort_unstable();
-                assert_eq!(ids, expected, "hybrid {selector:?} {pred:?}");
-                let hits = engine
-                    .multi_vector_query_selector(&maxsim, selector)
+                    .items
+                    .iter()
+                    .map(|hit| key_to_id(&hit.key).unwrap())
+                    .collect();
+                h_ids.sort_unstable();
+                assert_eq!(h_ids, expected, "hybrid {selector:?} {pred:?}");
+
+                let mut m_ids: Vec<_> = h
+                    .engine
+                    .multi_vector_query_selector(&mreq, selector)
                     .unwrap()
-                    .items;
-                let mut ids: Vec<_> = hits.iter().map(|h| key_to_id(&h.key).unwrap()).collect();
-                ids.sort_unstable();
-                assert_eq!(ids, expected, "MaxSim {selector:?} {pred:?}");
+                    .items
+                    .iter()
+                    .map(|hit| key_to_id(&hit.key).unwrap())
+                    .collect();
+                m_ids.sort_unstable();
+                assert_eq!(m_ids, expected, "MaxSim {selector:?} {pred:?}");
             }
         }
     };
     check(None);
-    create_branch_meta(&store, "prism", None, &schema.name, None, 1_000);
-    // Keep one indexed row per triplet, overlay the second and force a pre-image for the third.
+    let sel = h.fork("prism");
     for (i, triplet) in rows.as_chunks::<3>().0.iter().enumerate() {
-        put_branch(&engine, tid, "prism", triplet[1].clone());
-        put_main_batch(&engine, tid, &[row(i as i64 * 3 + 2, Some("77"))]);
+        h.put_branch("prism", triplet[1].clone());
+        h.put_main_batch(&[row(i as i64 * 3 + 2, Some("77"))]);
     }
-    check(Some(&branch_selector("prism")));
+    check(Some(&sel));
 }

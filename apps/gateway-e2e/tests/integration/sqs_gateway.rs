@@ -19,7 +19,7 @@ use contracts::{
     },
     test_support::{MemSlab, MemTable},
 };
-use gamja_gw_sqs::{
+use gamja_gateway::sqs::{
     SqsGatewayConfig,
     auth_sigv4::SigV4Verifier,
     gateway::router::{SqsGatewayApp, SqsGatewayLimits, serve_http},
@@ -438,285 +438,6 @@ async fn make_sqs_test_authority_with_tables(
 }
 
 #[tokio::test]
-async fn dual_wire_json_and_query_xml_conformance_over_http() {
-    let backend: Arc<dyn SqsPort> = Arc::new(RealSqsBackend::new());
-    let (authority, ak, sk) = make_sqs_test_authority().await;
-    let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
-    let plane = PlaneIsolation::new(PlaneIsolationLimits::default_for_max_active(32)).unwrap();
-    let app = SqsGatewayApp::new(
-        backend,
-        verifier,
-        plane,
-        SqsGatewayLimits {
-            max_body_bytes: 4 * 1024 * 1024,
-            max_inflight_body_bytes: 16 * 1024 * 1024,
-            max_inflight_response_bytes: default_max_inflight_response_bytes(),
-            body_read_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(10),
-        },
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let srv = tokio::spawn(serve_http(
-        listener,
-        None,
-        app,
-        16,
-        Duration::from_secs(5),
-        Duration::from_secs(1),
-        stop_rx,
-    ));
-
-    // 1. awsJson1_0: CreateQueue -> SendMessage -> ReceiveMessage -> Missing Queue error
-    let (st, _, body) = send_signed_http(
-        addr,
-        &ak,
-        &sk,
-        "/",
-        &[
-            ("X-Amz-Target", "AmazonSQS.CreateQueue"),
-            ("Content-Type", SQS_JSON_CONTENT_TYPE),
-        ],
-        br#"{"QueueName":"dual-wire-q","tags":{"env":"prod"}}"#,
-    )
-    .await;
-    assert_eq!(st, 200, "body={body}");
-    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let q_url = created["QueueUrl"].as_str().unwrap().to_owned();
-
-    let (st, _, body) = send_signed_http(
-        addr,
-        &ak,
-        &sk,
-        "/",
-        &[
-            ("X-Amz-Target", "AmazonSQS.SendMessage"),
-            ("Content-Type", SQS_JSON_CONTENT_TYPE),
-        ],
-        serde_json::json!({
-            "QueueUrl": q_url,
-            "MessageBody": "hello",
-            "MessageAttributes": {
-                "trace": { "DataType": "String", "StringValue": "t1" }
-            }
-        })
-        .to_string()
-        .as_bytes(),
-    )
-    .await;
-    assert_eq!(st, 200, "body={body}");
-
-    // 2. Legacy 2012-11-05 Query XML: ReceiveMessage via QueueUrl inferred from URL path
-    let (st, _, xml_body) = send_signed_http(
-        addr,
-        &ak,
-        &sk,
-        "/000000000000/dual-wire-q",
-        &[("Content-Type", FORM)],
-        b"Action=ReceiveMessage&Version=2012-11-05&MaxNumberOfMessages=1&MessageAttributeName.1=All",
-    )
-    .await;
-    assert_eq!(st, 200, "xml={xml_body}");
-    let doc = xmltree::Element::parse(xml_body.as_bytes()).unwrap();
-    assert_eq!(doc.name, "ReceiveMessageResponse");
-    let rec_res = doc.get_child("ReceiveMessageResult").unwrap();
-    let msg = rec_res.get_child("Message").unwrap();
-    assert_eq!(
-        msg.get_child("Body").unwrap().get_text().as_deref(),
-        Some("hello")
-    );
-
-    // 3. Exact AWS error code on both protocols
-    let (st, head, err_json) = send_signed_http(
-        addr,
-        &ak,
-        &sk,
-        "/",
-        &[
-            ("X-Amz-Target", "AmazonSQS.GetQueueUrl"),
-            ("Content-Type", SQS_JSON_CONTENT_TYPE),
-        ],
-        br#"{"QueueName":"no-such-q"}"#,
-    )
-    .await;
-    assert_eq!(st, 400);
-    assert!(head.contains("AWS.SimpleQueueService.NonExistentQueue;Sender"));
-    assert!(err_json.contains("QueueDoesNotExist"));
-
-    let (st, _, err_xml) = send_signed_http(
-        addr,
-        &ak,
-        &sk,
-        "/",
-        &[("Content-Type", FORM)],
-        b"Action=GetQueueUrl&Version=2012-11-05&QueueName=no-such-q",
-    )
-    .await;
-    assert_eq!(st, 400);
-    let edoc = xmltree::Element::parse(err_xml.as_bytes()).unwrap();
-    assert_eq!(edoc.name, "ErrorResponse");
-    assert_eq!(
-        edoc.get_child("Error")
-            .unwrap()
-            .get_child("Code")
-            .unwrap()
-            .get_text()
-            .as_deref(),
-        Some("AWS.SimpleQueueService.NonExistentQueue")
-    );
-
-    let _ = stop_tx.send(true);
-    srv.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn delete_message_batch_authorized_with_sqs_delete_message_only() {
-    let backend = Arc::new(RealSqsBackend::new());
-    let created = backend
-        .create_queue(&CreateQueueReq {
-            namespace: "root".into(),
-            queue_name: "orders".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    backend
-        .send_message(&SendMessageReq {
-            queue_url: created.queue_url.clone(),
-            message_body: "order-1".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let received = backend
-        .receive_message(&ReceiveMessageReq {
-            queue_url: created.queue_url.clone(),
-            max_number_of_messages: Some(1),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let receipt_handle = received.messages[0].receipt_handle.clone();
-
-    let (authority, _, _) = make_sqs_test_authority().await;
-    let sess = authority
-        .local_login(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            "admin",
-            "GwSqs-Test-Admin-1234!".to_owned().into(),
-        )
-        .await
-        .unwrap();
-    let allow_key = authority
-        .create_static_key(
-            &sess.cookie,
-            &sess.csrf_token,
-            auth::static_key::CreateStaticKeyRequest {
-                name: "sqs-delete-only".into(),
-                description: "scoped DeleteMessage grant".into(),
-                namespace: None,
-                role_arn: None,
-                policy_json: Some(
-                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:DeleteMessage","Resource":"arn:aws:sqs:us-east-1:root:orders"}]}"#
-                        .to_owned(),
-                ),
-                expires_at: None,
-            },
-        )
-        .await
-        .unwrap();
-    let deny_key = authority
-        .create_static_key(
-            &sess.cookie,
-            &sess.csrf_token,
-            auth::static_key::CreateStaticKeyRequest {
-                name: "sqs-receive-only".into(),
-                description: "no DeleteMessage grant".into(),
-                namespace: None,
-                role_arn: None,
-                policy_json: Some(
-                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:ReceiveMessage","Resource":"arn:aws:sqs:us-east-1:root:orders"}]}"#
-                        .to_owned(),
-                ),
-                expires_at: None,
-            },
-        )
-        .await
-        .unwrap();
-
-    let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
-    let plane = PlaneIsolation::new(PlaneIsolationLimits::default_for_max_active(8)).unwrap();
-    let app = SqsGatewayApp::new(
-        backend,
-        verifier,
-        plane,
-        SqsGatewayLimits {
-            max_body_bytes: 4096,
-            max_inflight_body_bytes: 8192,
-            max_inflight_response_bytes: default_max_inflight_response_bytes(),
-            body_read_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(5),
-        },
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let srv = tokio::spawn(serve_http(
-        listener,
-        None,
-        Arc::clone(&app),
-        16,
-        Duration::from_secs(5),
-        Duration::from_secs(1),
-        stop_rx,
-    ));
-
-    let payload = serde_json::json!({
-        "QueueUrl": created.queue_url,
-        "Entries": [{"Id": "0", "ReceiptHandle": receipt_handle}],
-    })
-    .to_string();
-    let (st_ok, _, body_ok) = send_signed_http(
-        addr,
-        &allow_key.access_key,
-        allow_key.secret_access_key.expose_secret(),
-        "/",
-        &[
-            ("X-Amz-Target", "AmazonSQS.DeleteMessageBatch"),
-            ("Content-Type", SQS_JSON_CONTENT_TYPE),
-        ],
-        payload.as_bytes(),
-    )
-    .await;
-    assert_eq!(
-        st_ok, 200,
-        "expected 200 with sqs:DeleteMessage grant: {body_ok}"
-    );
-    assert!(body_ok.contains("\"Successful\""), "body={body_ok}");
-
-    let (st_denied, _, body_denied) = send_signed_http(
-        addr,
-        &deny_key.access_key,
-        deny_key.secret_access_key.expose_secret(),
-        "/",
-        &[
-            ("X-Amz-Target", "AmazonSQS.DeleteMessageBatch"),
-            ("Content-Type", SQS_JSON_CONTENT_TYPE),
-        ],
-        payload.as_bytes(),
-    )
-    .await;
-    assert_eq!(
-        st_denied, 403,
-        "expected 403 without sqs:DeleteMessage grant: {body_denied}"
-    );
-
-    let _ = stop_tx.send(true);
-    srv.await.unwrap().unwrap();
-}
-
-#[tokio::test]
 async fn cluster_h2_listener_contract() {
     let (authority, ak, sk) = static_key_authority(
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:*","Resource":"*"},{"Effect":"Deny","Action":"sqs:CreateQueue","Resource":"*"}]}"#,
@@ -1131,98 +852,100 @@ impl AuthzHarness {
 }
 
 #[tokio::test]
-async fn json_create_queue_authorizes_caller_namespace_arn() {
-    let h = AuthzHarness::start().await;
-    let create = |name: &str| serde_json::json!({ "QueueName": name });
-
-    let (st, body) = h
-        .json(&h.other_scoped, "CreateQueue", create("j-other"))
-        .await;
-    assert_eq!(st, 403, "other-namespace grant must be denied: {body}");
-    assert!(!h.queue_exists("root", "j-other").await);
-    assert!(!h.queue_exists("tenant-b", "j-other").await);
-
-    let (st, body) = h.json(&h.root_scoped, "CreateQueue", create("j-ok")).await;
-    assert_eq!(st, 200, "caller-namespace grant must be allowed: {body}");
-    assert!(h.queue_exists("root", "j-ok").await);
-    h.stop().await;
-}
-
-#[tokio::test]
-async fn query_create_queue_authorizes_caller_namespace_arn() {
-    let h = AuthzHarness::start().await;
-    let (st, body) = h
-        .query(&h.other_scoped, "/", "Action=CreateQueue&QueueName=q-other")
-        .await;
-    assert_eq!(st, 403, "other-namespace grant must be denied: {body}");
-    assert!(!h.queue_exists("root", "q-other").await);
-    assert!(!h.queue_exists("tenant-b", "q-other").await);
-
-    let (st, body) = h
-        .query(&h.root_scoped, "/", "Action=CreateQueue&QueueName=q-ok")
-        .await;
-    assert_eq!(st, 200, "caller-namespace grant must be allowed: {body}");
-    assert!(h.queue_exists("root", "q-ok").await);
-    h.stop().await;
-}
-
-#[tokio::test]
-async fn tenant_sts_session_create_and_get_queue_url_authorize_tenant_arn() {
+async fn sqs_namespace_sts_cross_namespace_and_queue_policy_authz() {
     let h = AuthzHarness::start().await;
     let create = |name: &str| serde_json::json!({ "QueueName": name });
     let existing = serde_json::json!({ "QueueName": "existing" });
+    let send = |url: &str| serde_json::json!({ "QueueUrl": url, "MessageBody": "m" });
 
-    let (st, body) = h
-        .json(&h.tenant_root_scoped, "CreateQueue", create("tj-root"))
-        .await;
-    assert_eq!(st, 403, "JSON CreateQueue root-scoped grant: {body}");
-    let (st, body) = h
-        .query(
+    // 1. JSON & Query CreateQueue authorize caller namespace ARN.
+    for (key, name, expected) in [
+        (&h.other_scoped, "j-other", 403),
+        (&h.root_scoped, "j-ok", 200),
+    ] {
+        let (st, body) = h.json(key, "CreateQueue", create(name)).await;
+        assert_eq!(st, expected, "JSON CreateQueue {name}: {body}");
+    }
+    for (key, name, expected) in [
+        (&h.other_scoped, "q-other", 403),
+        (&h.root_scoped, "q-ok", 200),
+    ] {
+        let (st, body) = h
+            .query(key, "/", &format!("Action=CreateQueue&QueueName={name}"))
+            .await;
+        assert_eq!(st, expected, "Query CreateQueue {name}: {body}");
+    }
+    assert!(
+        !h.queue_exists("root", "j-other").await && !h.queue_exists("tenant-b", "j-other").await
+    );
+    assert!(
+        !h.queue_exists("root", "q-other").await && !h.queue_exists("tenant-b", "q-other").await
+    );
+    assert!(h.queue_exists("root", "j-ok").await && h.queue_exists("root", "q-ok").await);
+
+    // 2. Tenant STS session CreateQueue & GetQueueUrl authorize tenant ARN in JSON & Query.
+    assert_eq!(
+        h.json(&h.tenant_root_scoped, "CreateQueue", create("tj-root"))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        h.query(
             &h.tenant_root_scoped,
             "/",
-            "Action=CreateQueue&QueueName=tq-root",
+            "Action=CreateQueue&QueueName=tq-root"
         )
-        .await;
-    assert_eq!(st, 403, "Query CreateQueue root-scoped grant: {body}");
+        .await
+        .0,
+        403
+    );
     for (ns, name) in [
         ("root", "tj-root"),
         ("tenant-a", "tj-root"),
         ("root", "tq-root"),
         ("tenant-a", "tq-root"),
     ] {
-        assert!(
-            !h.queue_exists(ns, name).await,
-            "{ns}/{name} must not exist"
-        );
+        assert!(!h.queue_exists(ns, name).await, "{ns}/{name}");
     }
-    let (st, body) = h
-        .json(&h.tenant_root_scoped, "GetQueueUrl", existing.clone())
-        .await;
-    assert_eq!(st, 403, "JSON GetQueueUrl root-scoped grant: {body}");
-    let (st, body) = h
-        .query(
+    assert_eq!(
+        h.json(&h.tenant_root_scoped, "GetQueueUrl", existing.clone())
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        h.query(
             &h.tenant_root_scoped,
             "/",
-            "Action=GetQueueUrl&QueueName=existing",
+            "Action=GetQueueUrl&QueueName=existing"
         )
-        .await;
-    assert_eq!(st, 403, "Query GetQueueUrl root-scoped grant: {body}");
+        .await
+        .0,
+        403
+    );
 
+    assert_eq!(
+        h.json(&h.tenant_scoped, "CreateQueue", create("tj-ok"))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        h.query(&h.tenant_scoped, "/", "Action=CreateQueue&QueueName=tq-ok")
+            .await
+            .0,
+        200
+    );
+    assert!(h.queue_exists("tenant-a", "tj-ok").await && h.queue_exists("tenant-a", "tq-ok").await);
+    assert!(!h.queue_exists("root", "tj-ok").await && !h.queue_exists("root", "tq-ok").await);
     let (st, body) = h
-        .json(&h.tenant_scoped, "CreateQueue", create("tj-ok"))
+        .json(&h.tenant_scoped, "GetQueueUrl", existing.clone())
         .await;
-    assert_eq!(st, 200, "JSON CreateQueue tenant grant: {body}");
-    let (st, body) = h
-        .query(&h.tenant_scoped, "/", "Action=CreateQueue&QueueName=tq-ok")
-        .await;
-    assert_eq!(st, 200, "Query CreateQueue tenant grant: {body}");
-    assert!(h.queue_exists("tenant-a", "tj-ok").await);
-    assert!(h.queue_exists("tenant-a", "tq-ok").await);
-    assert!(!h.queue_exists("root", "tj-ok").await);
-    assert!(!h.queue_exists("root", "tq-ok").await);
-    let (st, body) = h.json(&h.tenant_scoped, "GetQueueUrl", existing).await;
-    assert_eq!(st, 200, "JSON GetQueueUrl tenant grant: {body}");
-    assert!(body.contains("tenant-a/existing"), "{body}");
+    assert!(
+        st == 200 && body.contains("tenant-a/existing"),
+        "{st} {body}"
+    );
     let (st, body) = h
         .query(
             &h.tenant_scoped,
@@ -1230,88 +953,61 @@ async fn tenant_sts_session_create_and_get_queue_url_authorize_tenant_arn() {
             "Action=GetQueueUrl&QueueName=existing",
         )
         .await;
-    assert_eq!(st, 200, "Query GetQueueUrl tenant grant: {body}");
-    assert!(body.contains("tenant-a/existing"), "{body}");
-    h.stop().await;
-}
-
-#[tokio::test]
-async fn json_get_queue_url_and_send_message_deny_cross_namespace() {
-    let h = AuthzHarness::start().await;
-    let get = |owner: Option<&str>| match owner {
-        Some(owner) => {
-            serde_json::json!({ "QueueName": "existing", "QueueOwnerAWSAccountId": owner })
-        }
-        None => serde_json::json!({ "QueueName": "existing" }),
-    };
-    let (st, body) = h.json(&h.root_scoped, "GetQueueUrl", get(None)).await;
-    assert_eq!(st, 200, "same-namespace GetQueueUrl: {body}");
-    let (st, body) = h.json(&h.all, "GetQueueUrl", get(Some("tenant-b"))).await;
-    assert_eq!(
-        st, 403,
-        "cross-namespace GetQueueUrl must be denied: {body}"
-    );
-    let (st, body) = h.json(&h.other_scoped, "GetQueueUrl", get(None)).await;
-    assert_eq!(
-        st, 403,
-        "other-namespace grant must not resolve caller queue: {body}"
+    assert!(
+        st == 200 && body.contains("tenant-a/existing"),
+        "{st} {body}"
     );
 
-    let send = |url: &str| serde_json::json!({ "QueueUrl": url, "MessageBody": "m" });
-    let (st, body) = h.json(&h.all, "SendMessage", send("/root/existing")).await;
-    assert_eq!(st, 200, "same-namespace SendMessage: {body}");
-    let (st, body) = h
-        .json(&h.all, "SendMessage", send("/tenant-b/existing"))
-        .await;
-    assert_eq!(
-        st, 403,
-        "cross-namespace SendMessage must be denied: {body}"
-    );
-    let (st, body) = h
-        .json(&h.all, "SendMessage", send("/tenant-b/missing"))
-        .await;
-    assert_eq!(
-        st, 403,
-        "cross-namespace missing queue must be denied: {body}"
-    );
-    h.stop().await;
-}
-
-#[tokio::test]
-async fn query_get_queue_url_and_send_message_deny_cross_namespace() {
-    let h = AuthzHarness::start().await;
-    let (st, body) = h
-        .query(&h.root_scoped, "/", "Action=GetQueueUrl&QueueName=existing")
-        .await;
-    assert_eq!(st, 200, "same-namespace GetQueueUrl: {body}");
-    let (st, body) = h
-        .query(
+    // 3. JSON & Query GetQueueUrl and SendMessage deny cross-namespace access.
+    for (key, op, payload, expected) in [
+        (&h.root_scoped, "GetQueueUrl", existing.clone(), 200),
+        (
+            &h.all,
+            "GetQueueUrl",
+            serde_json::json!({ "QueueName": "existing", "QueueOwnerAWSAccountId": "tenant-b" }),
+            403,
+        ),
+        (&h.other_scoped, "GetQueueUrl", existing, 403),
+        (&h.all, "SendMessage", send("/root/existing"), 200),
+        (&h.all, "SendMessage", send("/tenant-b/existing"), 403),
+        (&h.all, "SendMessage", send("/tenant-b/missing"), 403),
+    ] {
+        let (st, body) = h.json(key, op, payload).await;
+        assert_eq!(st, expected, "JSON {op}: {body}");
+    }
+    for (key, path, form, expected) in [
+        (
+            &h.root_scoped,
+            "/",
+            "Action=GetQueueUrl&QueueName=existing",
+            200,
+        ),
+        (
             &h.all,
             "/",
             "Action=GetQueueUrl&QueueName=existing&QueueOwnerAWSAccountId=tenant-b",
-        )
-        .await;
-    assert_eq!(
-        st, 403,
-        "cross-namespace GetQueueUrl must be denied: {body}"
-    );
+            403,
+        ),
+        (
+            &h.all,
+            "/root/existing",
+            "Action=SendMessage&MessageBody=m",
+            200,
+        ),
+        (
+            &h.all,
+            "/tenant-b/existing",
+            "Action=SendMessage&MessageBody=m",
+            403,
+        ),
+    ] {
+        let (st, body) = h.query(key, path, form).await;
+        assert_eq!(st, expected, "Query {path} {form}: {body}");
+    }
 
-    let send = "Action=SendMessage&MessageBody=m";
-    let (st, body) = h.query(&h.all, "/root/existing", send).await;
-    assert_eq!(st, 200, "same-namespace SendMessage: {body}");
-    let (st, body) = h.query(&h.all, "/tenant-b/existing", send).await;
-    assert_eq!(
-        st, 403,
-        "cross-namespace SendMessage must be denied: {body}"
-    );
-    h.stop().await;
-}
-
-#[tokio::test]
-async fn queue_policy_and_lookup_failures_gate_dispatch() {
-    let h = AuthzHarness::start().await;
-    let sends = || h.backend.sends.load(Ordering::Relaxed);
-    let send = |name: &str| serde_json::json!({"QueueUrl": format!("/root/{name}"), "MessageBody": "test"});
+    // 4. Queue policy Deny and lookup backend failures gate dispatch.
+    let base_sends = h.backend.sends.load(Ordering::Relaxed);
+    let sends = || h.backend.sends.load(Ordering::Relaxed) - base_sends;
     for (name, action) in [
         ("blocked", "sqs:SendMessage"),
         ("permitted", "sqs:DeleteQueue"),
@@ -1335,93 +1031,212 @@ async fn queue_policy_and_lookup_failures_gate_dispatch() {
         (SqsError::access_denied("lookup denied"), 403),
     ] {
         *h.backend.lookup_error.lock() = Some(err);
-        let (st, body) = h.json(&h.all, "SendMessage", send("permitted")).await;
-        assert_eq!(st, status, "{body}");
+        assert_eq!(
+            h.json(&h.all, "SendMessage", send("/root/permitted"))
+                .await
+                .0,
+            status
+        );
         assert_eq!(sends(), 0);
     }
-    let (st, body) = h.json(&h.all, "SendMessage", send("blocked")).await;
-    assert_eq!(st, 403, "{body}");
+    assert_eq!(
+        h.json(&h.all, "SendMessage", send("/root/blocked")).await.0,
+        403
+    );
     assert_eq!(sends(), 0);
-    let (st, body) = h.json(&h.all, "SendMessage", send("missing")).await;
-    assert_eq!(st, 400, "{body}");
-    assert!(body.contains("QueueDoesNotExist"), "{body}");
-    assert_eq!(sends(), 1);
-    let (st, body) = h.json(&h.all, "SendMessage", send("permitted")).await;
+    let (st, body) = h.json(&h.all, "SendMessage", send("/root/missing")).await;
+    assert!(
+        st == 400 && body.contains("QueueDoesNotExist") && sends() == 1,
+        "{st} {body}"
+    );
+    assert_eq!(
+        h.json(&h.all, "SendMessage", send("/root/permitted"))
+            .await
+            .0,
+        200
+    );
+    // 5. Dual-wire JSON + Query XML conformance and DeleteMessageBatch scoped IAM.
+    let (st, body) = h
+        .json(
+            &h.all,
+            "CreateQueue",
+            serde_json::json!({"QueueName":"dual-wire-q","tags":{"env":"prod"}}),
+        )
+        .await;
     assert_eq!(st, 200, "{body}");
-    assert_eq!(sends(), 2);
-    h.stop().await;
-}
+    let q_url = serde_json::from_str::<serde_json::Value>(&body).unwrap()["QueueUrl"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        h.json(&h.all, "SendMessage", serde_json::json!({"QueueUrl": q_url, "MessageBody": "hello", "MessageAttributes": {"trace": {"DataType":"String","StringValue":"t1"}}})).await.0,
+        200
+    );
+    let (st, xml_body) = h
+        .query(&h.all, "/root/dual-wire-q", "Action=ReceiveMessage&Version=2012-11-05&MaxNumberOfMessages=1&MessageAttributeName.1=All")
+        .await;
+    assert_eq!(st, 200, "{xml_body}");
+    let doc = xmltree::Element::parse(xml_body.as_bytes()).unwrap();
+    assert_eq!(doc.name, "ReceiveMessageResponse");
+    assert_eq!(
+        doc.get_child("ReceiveMessageResult")
+            .unwrap()
+            .get_child("Message")
+            .unwrap()
+            .get_child("Body")
+            .unwrap()
+            .get_text()
+            .as_deref(),
+        Some("hello")
+    );
+    let (st, head, err_json) = h
+        .json_full(
+            &h.all,
+            "GetQueueUrl",
+            serde_json::json!({"QueueName":"no-such-q"}),
+        )
+        .await;
+    assert!(
+        st == 400
+            && head.contains("AWS.SimpleQueueService.NonExistentQueue;Sender")
+            && err_json.contains("QueueDoesNotExist")
+    );
+    let (st, err_xml) = h
+        .query(
+            &h.all,
+            "/",
+            "Action=GetQueueUrl&Version=2012-11-05&QueueName=no-such-q",
+        )
+        .await;
+    assert_eq!(st, 400);
+    let edoc = xmltree::Element::parse(err_xml.as_bytes()).unwrap();
+    assert_eq!(
+        (
+            edoc.name.as_str(),
+            edoc.get_child("Error")
+                .unwrap()
+                .get_child("Code")
+                .unwrap()
+                .get_text()
+                .as_deref()
+        ),
+        (
+            "ErrorResponse",
+            Some("AWS.SimpleQueueService.NonExistentQueue")
+        )
+    );
 
-#[tokio::test]
-async fn get_queue_url_reports_retryable_5xx_on_authz_backend_failure_and_keeps_explicit_deny() {
-    let h = AuthzHarness::start().await;
+    let orders = h
+        .backend
+        .create_queue(&CreateQueueReq {
+            namespace: "root".into(),
+            queue_name: "orders".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.backend
+        .send_message(&SendMessageReq {
+            queue_url: orders.queue_url.clone(),
+            message_body: "order-1".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let rh = h
+        .backend
+        .receive_message(&ReceiveMessageReq {
+            queue_url: orders.queue_url.clone(),
+            max_number_of_messages: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .messages[0]
+        .receipt_handle
+        .clone();
+    let sess = h
+        .authority
+        .local_login(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            "admin",
+            "GwSqs-Test-Admin-1234!".to_owned().into(),
+        )
+        .await
+        .unwrap();
+    let del_payload = serde_json::json!({"QueueUrl": orders.queue_url, "Entries": [{"Id": "0", "ReceiptHandle": rh}]});
+    for (name, action, want) in [
+        ("sqs-delete-only", "sqs:DeleteMessage", 200),
+        ("sqs-receive-only", "sqs:ReceiveMessage", 403),
+    ] {
+        let k = h.authority.create_static_key(&sess.cookie, &sess.csrf_token, auth::static_key::CreateStaticKeyRequest {
+            name: name.into(), description: name.into(), namespace: None, role_arn: None,
+            policy_json: Some(format!(r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"{action}","Resource":"arn:aws:sqs:us-east-1:root:orders"}}]}}"#)),
+            expires_at: None,
+        }).await.unwrap();
+        let key = Key {
+            ak: k.access_key,
+            sk: k.secret_access_key.expose_secret().to_owned(),
+            token: None,
+        };
+        let (st, body) = h
+            .json(&key, "DeleteMessageBatch", del_payload.clone())
+            .await;
+        assert_eq!(st, want, "{name}: {body}");
+        if want == 200 {
+            assert!(body.contains("\"Successful\""), "{body}");
+        }
+    }
+
+    // 6. Authz backend failure returns retryable 500 InternalError without leaking detail;
+    //    explicit policy deny remains 403 AccessDeniedException; healthy allowed succeeds.
     let calls = || h.backend.get_queue_url_calls.load(Ordering::Relaxed);
+    let base_calls = calls();
     let secret = "injected-sqs-authz-rpc-saturation-detail";
     let capture = model::log::LogCapture::new(model::log::LogLevel::Error);
-
-    // 1. Authorization backend failure on GetQueueUrl returns retryable 500 InternalError
-    //    (Receiver fault) with a fixed safe message and never executes the SQS backend.
+    let existing = serde_json::json!({ "QueueName": "existing" });
     *h.auth_table.fail_authz_detail.lock() = Some(secret);
     h.authority.authorizer().invalidate_cache();
     let (st, head, body) = h
-        .json_full(
-            &h.root_scoped,
-            "GetQueueUrl",
-            serde_json::json!({ "QueueName": "existing" }),
-        )
+        .json_full(&h.root_scoped, "GetQueueUrl", existing.clone())
         .await;
-    assert_eq!(st, 500, "JSON GetQueueUrl backend failure: {head}\n{body}");
     assert!(
-        head.to_ascii_lowercase()
-            .contains("x-amzn-query-error: internalerror;receiver"),
-        "expected retryable Receiver header, got: {head}"
+        st == 500
+            && head
+                .to_ascii_lowercase()
+                .contains("x-amzn-query-error: internalerror;receiver")
+            && body.contains("InternalError")
+            && body.contains("SQS authorization temporarily unavailable")
+            && !body.contains(secret)
+            && calls() == base_calls,
+        "JSON backend failure: {st} {head}\n{body}"
     );
-    assert!(body.contains("InternalError"), "{body}");
-    assert!(
-        body.contains("SQS authorization temporarily unavailable"),
-        "{body}"
-    );
-    assert!(
-        !body.contains(secret),
-        "wire response must not leak internal detail: {body}"
-    );
-    assert_eq!(calls(), 0);
-
     h.authority.authorizer().invalidate_cache();
     let (st, _, body) = h
         .query_full(&h.root_scoped, "/", "Action=GetQueueUrl&QueueName=existing")
         .await;
-    assert_eq!(st, 500, "Query GetQueueUrl backend failure: {body}");
-    assert!(body.contains("<Type>Receiver</Type>"), "{body}");
-    assert!(body.contains("<Code>InternalError</Code>"), "{body}");
     assert!(
-        body.contains("SQS authorization temporarily unavailable"),
-        "{body}"
+        st == 500
+            && body.contains("<Type>Receiver</Type>")
+            && body.contains("<Code>InternalError</Code>")
+            && body.contains("SQS authorization temporarily unavailable")
+            && !body.contains(secret)
+            && capture.snapshot().contains(secret)
+            && calls() == base_calls,
+        "Query backend failure: {st} {body}"
     );
-    assert!(
-        !body.contains(secret),
-        "wire response must not leak internal detail: {body}"
-    );
-    assert!(
-        capture.snapshot().contains(secret),
-        "internal backend error detail must be logged"
-    );
-    assert_eq!(calls(), 0);
-
-    // 2. With backend healthy, explicit policy denial remains 403 AccessDeniedException (no work),
-    //    while an allowed caller succeeds with 200.
     *h.auth_table.fail_authz_detail.lock() = None;
     let (st, body) = h
         .json(
             &h.explicit_deny_get_queue_url,
             "GetQueueUrl",
-            serde_json::json!({ "QueueName": "existing" }),
+            existing.clone(),
         )
         .await;
-    assert_eq!(st, 403, "JSON explicit deny GetQueueUrl: {body}");
-    assert!(body.contains("AccessDeniedException"), "{body}");
-    assert_eq!(calls(), 0);
-
+    assert!(
+        st == 403 && body.contains("AccessDeniedException") && calls() == base_calls,
+        "{st} {body}"
+    );
     let (st, body) = h
         .query(
             &h.explicit_deny_get_queue_url,
@@ -1429,22 +1244,13 @@ async fn get_queue_url_reports_retryable_5xx_on_authz_backend_failure_and_keeps_
             "Action=GetQueueUrl&QueueName=existing",
         )
         .await;
-    assert_eq!(st, 403, "Query explicit deny GetQueueUrl: {body}");
     assert!(
-        body.contains("<Code>AccessDeniedException</Code>"),
-        "{body}"
+        st == 403 && body.contains("<Code>AccessDeniedException</Code>") && calls() == base_calls,
+        "{st} {body}"
     );
-    assert_eq!(calls(), 0);
+    assert_eq!(h.json(&h.root_scoped, "GetQueueUrl", existing).await.0, 200);
+    assert_eq!(calls(), base_calls + 1);
 
-    let (st, body) = h
-        .json(
-            &h.root_scoped,
-            "GetQueueUrl",
-            serde_json::json!({ "QueueName": "existing" }),
-        )
-        .await;
-    assert_eq!(st, 200, "healthy allowed GetQueueUrl: {body}");
-    assert_eq!(calls(), 1);
     h.stop().await;
 }
 
@@ -1484,8 +1290,14 @@ impl Body for ControlledBody {
     }
 }
 
-fn signed_sqs_json_req(action: &str, body: &[u8], ak: &str, sk: &str) -> Request<Full<Bytes>> {
-    let target = format!("AmazonSQS.{action}");
+fn signed_sqs_req(
+    path: &str,
+    action: Option<&str>,
+    body: &[u8],
+    ak: &str,
+    sk: &str,
+) -> Request<Full<Bytes>> {
+    let target = action.map(|a| format!("AmazonSQS.{a}"));
     let dt = model::time::format_amz_date(model::time::now_secs());
     let az = sign_v4(
         SigV4Credentials {
@@ -1495,23 +1307,67 @@ fn signed_sqs_json_req(action: &str, body: &[u8], ak: &str, sk: &str) -> Request
             service: "sqs",
         },
         "POST",
-        "/",
+        path,
         "127.0.0.1",
         &dt,
-        Some(&target),
+        target.as_deref(),
         body,
     );
-    Request::builder()
+    let mut b = Request::builder()
         .method(Method::POST)
-        .uri("/")
+        .uri(path)
         .header(header::HOST, "127.0.0.1")
-        .header(header::CONTENT_TYPE, SQS_JSON_CONTENT_TYPE)
-        .header("x-amz-target", target)
+        .header(
+            header::CONTENT_TYPE,
+            if target.is_some() {
+                SQS_JSON_CONTENT_TYPE
+            } else {
+                FORM
+            },
+        )
         .header("x-amz-date", dt)
         .header("x-amz-content-sha256", auth::sigv4::sha256_hex(body))
-        .header(header::AUTHORIZATION, az)
-        .body(Full::new(Bytes::copy_from_slice(body)))
+        .header(header::AUTHORIZATION, az);
+    if let Some(t) = target {
+        b = b.header("x-amz-target", t);
+    }
+    b.body(Full::new(Bytes::copy_from_slice(body))).unwrap()
+}
+
+fn signed_sqs_json_req(action: &str, body: &[u8], ak: &str, sk: &str) -> Request<Full<Bytes>> {
+    signed_sqs_req("/", Some(action), body, ak, sk)
+}
+
+fn make_sqs_app(
+    backend: Arc<dyn SqsPort>,
+    authority: Arc<auth::Authority>,
+    plane: Arc<PlaneIsolation>,
+) -> Arc<SqsGatewayApp> {
+    let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
+    SqsGatewayApp::new(
+        backend,
+        verifier,
+        plane,
+        SqsGatewayLimits {
+            max_body_bytes: 4 << 20,
+            max_inflight_body_bytes: 16 << 20,
+            max_inflight_response_bytes: default_max_inflight_response_bytes(),
+            body_read_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(30),
+        },
+    )
+}
+
+async fn seed_queue(backend: &dyn SqsPort, name: &str) -> String {
+    backend
+        .create_queue(&CreateQueueReq {
+            namespace: "root".into(),
+            queue_name: name.into(),
+            ..Default::default()
+        })
+        .await
         .unwrap()
+        .queue_url
 }
 
 async fn make_shared_authorities() -> (
@@ -1570,102 +1426,67 @@ async fn make_shared_authorities() -> (
 
 #[tokio::test]
 async fn cp_dp_preauth_isolation_metrics_and_drain() {
-    let dp_gate = Arc::new(AsyncGate::new());
-    let cp_gate = Arc::new(AsyncGate::new());
+    let (dp_gate, cp_gate) = (Arc::new(AsyncGate::new()), Arc::new(AsyncGate::new()));
     let backend: Arc<dyn SqsPort> = Arc::new(RealSqsBackend::with_gates(
         Arc::clone(&dp_gate),
         Arc::clone(&cp_gate),
     ));
-    let created_q = backend
-        .create_queue(&CreateQueueReq {
-            namespace: "root".into(),
-            queue_name: "orders".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-
+    let q_url = seed_queue(backend.as_ref(), "orders").await;
     let (_admin, gw_auth, _cookie, _csrf, ak, sk) = make_shared_authorities().await;
-    let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(gw_auth)).unwrap());
+    let lim = PlaneBudgetLimits {
+        max_concurrent: 1,
+        rate_limit_rps: 1_000,
+        burst: 1_000,
+    };
     let plane = PlaneIsolation::new(PlaneIsolationLimits {
-        preauth: PlaneBudgetLimits {
-            max_concurrent: 1,
-            rate_limit_rps: 1_000,
-            burst: 1_000,
-        },
-        control: PlaneBudgetLimits {
-            max_concurrent: 1,
-            rate_limit_rps: 1_000,
-            burst: 1_000,
-        },
-        data: PlaneBudgetLimits {
-            max_concurrent: 1,
-            rate_limit_rps: 1_000,
-            burst: 1_000,
-        },
+        preauth: lim,
+        control: lim,
+        data: lim,
         concurrency_retry_after_secs: 2,
     })
     .unwrap();
-    let app = SqsGatewayApp::new(
-        backend,
-        verifier,
-        Arc::clone(&plane),
-        SqsGatewayLimits {
-            max_body_bytes: 1 << 20,
-            max_inflight_body_bytes: 4 << 20,
-            max_inflight_response_bytes: 4 << 20,
-            body_read_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(5),
-        },
-    );
+    let app = make_sqs_app(backend, gw_auth, Arc::clone(&plane));
+    let send_body =
+        serde_json::to_vec(&serde_json::json!({"QueueUrl": q_url, "MessageBody": "hello"}))
+            .unwrap();
+    let call = |op: &str, body: &[u8]| {
+        Arc::clone(&app).handle_http_body(signed_sqs_json_req(op, body, &ak, &sk))
+    };
 
-    let send_body = serde_json::to_vec(&serde_json::json!({
-        "QueueUrl": created_q.queue_url,
-        "MessageBody": "hello",
-    }))
-    .unwrap();
-
-    // 1. Saturate DP -> second DP gets 429 + Retry-After, CP gets 200.
-    let dp_release = dp_gate.arm();
-    let app_dp = Arc::clone(&app);
-    let dp_req = signed_sqs_json_req("SendMessage", &send_body, &ak, &sk);
-    let dp_task = tokio::spawn(async move { app_dp.handle_http_body(dp_req).await });
-    dp_gate.wait_entered().await;
-
-    let dp_overflow = Arc::clone(&app)
-        .handle_http_body(signed_sqs_json_req("SendMessage", &send_body, &ak, &sk))
-        .await;
-    assert_eq!(dp_overflow.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(dp_overflow.headers().get(header::RETRY_AFTER).unwrap(), "2");
-
-    let cp_during_dp = Arc::clone(&app)
-        .handle_http_body(signed_sqs_json_req("ListQueues", b"{}", &ak, &sk))
-        .await;
-    assert_eq!(cp_during_dp.status(), StatusCode::OK);
-
-    let _ = dp_release.send(());
-    assert_eq!(dp_task.await.unwrap().status(), StatusCode::OK);
-
-    // 2. Saturate CP -> second CP gets 429 + Retry-After, DP gets 200.
-    let cp_release = cp_gate.arm();
-    let app_cp = Arc::clone(&app);
-    let cp_req = signed_sqs_json_req("ListQueues", b"{}", &ak, &sk);
-    let cp_task = tokio::spawn(async move { app_cp.handle_http_body(cp_req).await });
-    cp_gate.wait_entered().await;
-
-    let cp_overflow = Arc::clone(&app)
-        .handle_http_body(signed_sqs_json_req("ListQueues", b"{}", &ak, &sk))
-        .await;
-    assert_eq!(cp_overflow.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(cp_overflow.headers().get(header::RETRY_AFTER).unwrap(), "2");
-
-    let dp_during_cp = Arc::clone(&app)
-        .handle_http_body(signed_sqs_json_req("SendMessage", &send_body, &ak, &sk))
-        .await;
-    assert_eq!(dp_during_cp.status(), StatusCode::OK);
-
-    let _ = cp_release.send(());
-    assert_eq!(cp_task.await.unwrap().status(), StatusCode::OK);
+    // 1-2. Saturate DP then CP -> same plane gets 429 + Retry-After, opposite plane gets 200.
+    for (gate, sat_op, sat_body, opp_op, opp_body) in [
+        (
+            &dp_gate,
+            "SendMessage",
+            send_body.as_slice(),
+            "ListQueues",
+            &b"{}"[..],
+        ),
+        (
+            &cp_gate,
+            "ListQueues",
+            &b"{}"[..],
+            "SendMessage",
+            send_body.as_slice(),
+        ),
+    ] {
+        let release = gate.arm();
+        let req = signed_sqs_json_req(sat_op, sat_body, &ak, &sk);
+        let app_bg = Arc::clone(&app);
+        let task = tokio::spawn(async move { app_bg.handle_http_body(req).await });
+        gate.wait_entered().await;
+        let overflow = call(sat_op, sat_body).await;
+        assert_eq!(
+            (
+                overflow.status(),
+                overflow.headers()[header::RETRY_AFTER].as_bytes()
+            ),
+            (StatusCode::TOO_MANY_REQUESTS, b"2".as_slice())
+        );
+        assert_eq!(call(opp_op, opp_body).await.status(), StatusCode::OK);
+        let _ = release.send(());
+        assert_eq!(task.await.unwrap().status(), StatusCode::OK);
+    }
 
     // 3. Unauthenticated pre-auth flood rejected by PreAuthGate while CP slots stay free.
     let (tx, body) = ControlledBody::channel(Some(16));
@@ -1686,11 +1507,8 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
     })
     .await
     .expect("unauthenticated request should occupy preauth slot");
-
     let snap = plane.snapshot();
-    assert_eq!(snap.preauth.inflight, 1);
-    assert_eq!(snap.control.inflight, 0);
-
+    assert_eq!((snap.preauth.inflight, snap.control.inflight), (1, 0));
     let flood_reject = Arc::clone(&app)
         .handle_http_body(
             Request::builder()
@@ -1702,112 +1520,50 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(flood_reject.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
-        flood_reject.headers().get(header::RETRY_AFTER).unwrap(),
-        "2"
+        (
+            flood_reject.status(),
+            flood_reject.headers()[header::RETRY_AFTER].as_bytes()
+        ),
+        (StatusCode::TOO_MANY_REQUESTS, b"2".as_slice())
     );
-
     flood_task.abort();
     let _ = flood_task.await;
     drop(tx);
 
-    let snap = plane.snapshot();
-    assert_eq!(snap.control.admitted_total, 2);
-    assert_eq!(snap.data.admitted_total, 2);
-    assert_eq!(snap.preauth.rejected_concurrency_total, 1);
-    assert_eq!(snap.control.rejected_concurrency_total, 1);
-    assert_eq!(snap.data.rejected_concurrency_total, 1);
-
-    plane.drain().await;
-    assert!(plane.is_draining());
-    let final_snap = plane.snapshot();
-    assert_eq!(final_snap.preauth.inflight, 0);
-    assert_eq!(final_snap.control.inflight, 0);
-    assert_eq!(final_snap.data.inflight, 0);
-}
-
-#[tokio::test]
-async fn live_cp_revocation_rejects_delete_queue_immediately_at_t0() {
-    let backend: Arc<dyn SqsPort> = Arc::new(RealSqsBackend::new());
-    let created_q = backend
-        .create_queue(&CreateQueueReq {
-            namespace: "root".into(),
-            queue_name: "doomed-q".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-
-    let (admin, gw_auth, cookie, csrf, ak, sk) = make_shared_authorities().await;
-    let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(gw_auth)).unwrap());
-    let plane = PlaneIsolation::new(PlaneIsolationLimits::default()).unwrap();
-    let app = SqsGatewayApp::new(
-        backend,
-        verifier,
-        plane,
-        SqsGatewayLimits {
-            max_body_bytes: 1 << 20,
-            max_inflight_body_bytes: 4 << 20,
-            max_inflight_response_bytes: 4 << 20,
-            body_read_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(5),
-        },
-    );
-
-    let warm = Arc::clone(&app)
-        .handle_http_body(signed_sqs_json_req("ListQueues", b"{}", &ak, &sk))
-        .await;
-    assert_eq!(warm.status(), StatusCode::OK);
-
-    admin.revoke_static_key(&cookie, &csrf, &ak).await.unwrap();
-
-    let del_body = serde_json::to_vec(&serde_json::json!({
-        "QueueUrl": created_q.queue_url,
-    }))
-    .unwrap();
-    let del = Arc::clone(&app)
-        .handle_http_body(signed_sqs_json_req("DeleteQueue", &del_body, &ak, &sk))
-        .await;
+    let s = plane.snapshot();
     assert_eq!(
-        del.status(),
-        StatusCode::FORBIDDEN,
-        "revoked key must fail DeleteQueue at t=0ms"
+        (
+            s.control.admitted_total,
+            s.data.admitted_total,
+            s.preauth.rejected_concurrency_total,
+            s.control.rejected_concurrency_total,
+            s.data.rejected_concurrency_total
+        ),
+        (2, 2, 1, 1, 1)
+    );
+    plane.drain().await;
+    let f = plane.snapshot();
+    assert!(
+        plane.is_draining()
+            && (f.preauth.inflight, f.control.inflight, f.data.inflight) == (0, 0, 0)
     );
 }
 
-struct FixedClock(u64);
-
-impl model::time::Clock for FixedClock {
-    fn now_ms(&self) -> u64 {
-        self.0
-    }
-}
-
 #[tokio::test]
-async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
+async fn live_cp_revocation_and_plane_rate_exhaustion() {
     let backend: Arc<dyn SqsPort> = Arc::new(RealSqsBackend::new());
-    let created_q = backend
-        .create_queue(&CreateQueueReq {
-            namespace: "root".into(),
-            queue_name: "rate-orders".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let send_body = serde_json::to_vec(&serde_json::json!({
-        "QueueUrl": created_q.queue_url,
-        "MessageBody": "hello",
-    }))
-    .unwrap();
+    let doomed_url = seed_queue(backend.as_ref(), "doomed-q").await;
+    let rate_url = seed_queue(backend.as_ref(), "rate-orders").await;
+    let send_body =
+        serde_json::to_vec(&serde_json::json!({"QueueUrl": rate_url, "MessageBody": "hello"}))
+            .unwrap();
 
-    let (_admin, gw_auth, _cookie, _csrf, ak, sk) = make_shared_authorities().await;
-
+    // 1. CP and DP rate exhaustion never starve the opposite plane.
+    let (admin, gw_auth, cookie, csrf, ak, sk) = make_shared_authorities().await;
     for (dp_rps, dp_burst, cp_rps, cp_burst, exhaust_dp) in
         [(1, 1, 1_000, 1_000, true), (1_000, 1_000, 1, 1, false)]
     {
-        let verifier =
-            Arc::new(SigV4Verifier::new("us-east-1", 300, Some(Arc::clone(&gw_auth))).unwrap());
         let plane = PlaneIsolation::with_clock(
             PlaneIsolationLimits {
                 preauth: PlaneBudgetLimits {
@@ -1830,20 +1586,12 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
             Arc::new(FixedClock(1_000)),
         )
         .unwrap();
-        let app = SqsGatewayApp::new(
+        let app = make_sqs_app(
             Arc::clone(&backend),
-            verifier,
+            Arc::clone(&gw_auth),
             Arc::clone(&plane),
-            SqsGatewayLimits {
-                max_body_bytes: 1 << 20,
-                max_inflight_body_bytes: 4 << 20,
-                max_inflight_response_bytes: 4 << 20,
-                body_read_timeout: Duration::from_secs(5),
-                request_timeout: Duration::from_secs(5),
-            },
         );
-
-        let (exhaust_op, exhaust_body, opp_op, opp_body) = if exhaust_dp {
+        let (ex_op, ex_body, opp_op, opp_body) = if exhaust_dp {
             (
                 "SendMessage",
                 send_body.as_slice(),
@@ -1858,59 +1606,77 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
                 send_body.as_slice(),
             )
         };
-
-        let r1 = Arc::clone(&app)
-            .handle_http_body(signed_sqs_json_req(exhaust_op, exhaust_body, &ak, &sk))
-            .await;
-        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            Arc::clone(&app)
+                .handle_http_body(signed_sqs_json_req(ex_op, ex_body, &ak, &sk))
+                .await
+                .status(),
+            StatusCode::OK
+        );
         let r2 = Arc::clone(&app)
-            .handle_http_body(signed_sqs_json_req(exhaust_op, exhaust_body, &ak, &sk))
+            .handle_http_body(signed_sqs_json_req(ex_op, ex_body, &ak, &sk))
             .await;
-        assert_eq!(r2.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert!(r2.headers().contains_key(header::RETRY_AFTER));
-
-        let opp = Arc::clone(&app)
-            .handle_http_body(signed_sqs_json_req(opp_op, opp_body, &ak, &sk))
-            .await;
-        assert_eq!(opp.status(), StatusCode::OK);
-
+        assert!(
+            r2.status() == StatusCode::TOO_MANY_REQUESTS
+                && r2.headers().contains_key(header::RETRY_AFTER)
+        );
+        assert_eq!(
+            Arc::clone(&app)
+                .handle_http_body(signed_sqs_json_req(opp_op, opp_body, &ak, &sk))
+                .await
+                .status(),
+            StatusCode::OK
+        );
         let snap = plane.snapshot();
         if exhaust_dp {
-            assert_eq!(snap.data.rejected_rate_limit_total, 1);
-            assert_eq!(snap.control.admitted_total, 1);
+            assert_eq!(
+                (
+                    snap.data.rejected_rate_limit_total,
+                    snap.control.admitted_total
+                ),
+                (1, 1)
+            );
         } else {
-            assert_eq!(snap.control.rejected_rate_limit_total, 1);
-            assert_eq!(snap.data.admitted_total, 1);
+            assert_eq!(
+                (
+                    snap.control.rejected_rate_limit_total,
+                    snap.data.admitted_total
+                ),
+                (1, 1)
+            );
         }
     }
+
+    // 2. Live CP revocation rejects DeleteQueue immediately at t=0ms.
+    let app = make_sqs_app(
+        backend,
+        gw_auth,
+        PlaneIsolation::new(PlaneIsolationLimits::default()).unwrap(),
+    );
+    assert_eq!(
+        Arc::clone(&app)
+            .handle_http_body(signed_sqs_json_req("ListQueues", b"{}", &ak, &sk))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    admin.revoke_static_key(&cookie, &csrf, &ak).await.unwrap();
+    let del_body = serde_json::to_vec(&serde_json::json!({"QueueUrl": doomed_url})).unwrap();
+    assert_eq!(
+        app.handle_http_body(signed_sqs_json_req("DeleteQueue", &del_body, &ak, &sk))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN,
+        "revoked key must fail DeleteQueue at t=0ms"
+    );
 }
 
-fn signed_sqs_query_req(path: &str, body: &[u8], ak: &str, sk: &str) -> Request<Full<Bytes>> {
-    let dt = model::time::format_amz_date(model::time::now_secs());
-    let az = sign_v4(
-        SigV4Credentials {
-            access_key: ak,
-            secret_key: sk,
-            region: "us-east-1",
-            service: "sqs",
-        },
-        "POST",
-        path,
-        "127.0.0.1",
-        &dt,
-        None,
-        body,
-    );
-    Request::builder()
-        .method(Method::POST)
-        .uri(path)
-        .header(header::HOST, "127.0.0.1")
-        .header(header::CONTENT_TYPE, FORM)
-        .header("x-amz-date", dt)
-        .header("x-amz-content-sha256", auth::sigv4::sha256_hex(body))
-        .header(header::AUTHORIZATION, az)
-        .body(Full::new(Bytes::copy_from_slice(body)))
-        .unwrap()
+struct FixedClock(u64);
+
+impl model::time::Clock for FixedClock {
+    fn now_ms(&self) -> u64 {
+        self.0
+    }
 }
 
 async fn resp_bytes(resp: http::Response<Full<Bytes>>) -> (StatusCode, Vec<u8>) {
@@ -1925,26 +1691,14 @@ async fn fifo_receive_request_attempt_id_json_and_query_through_gateway() {
     let clock = model::time::ManualClock::arc(200_000_000);
     let backend = Arc::new(RealSqsBackend::with_clock(clock));
     backend.engine.shutdown().await;
-
     let (authority, ak, sk) = make_sqs_test_authority().await;
-    let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
-    let plane = PlaneIsolation::new(PlaneIsolationLimits::default_for_max_active(32)).unwrap();
-    let app = SqsGatewayApp::new(
+    let app = make_sqs_app(
         Arc::clone(&backend) as Arc<dyn SqsPort>,
-        verifier,
-        plane,
-        SqsGatewayLimits {
-            max_body_bytes: 4 * 1024 * 1024,
-            max_inflight_body_bytes: 16 * 1024 * 1024,
-            max_inflight_response_bytes: default_max_inflight_response_bytes(),
-            body_read_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(30),
-        },
+        authority,
+        PlaneIsolation::new(PlaneIsolationLimits::default_for_max_active(32)).unwrap(),
     );
-
     let json_call = |op: &'static str, body: Vec<u8>| {
-        let app = Arc::clone(&app);
-        let (ak, sk) = (ak.clone(), sk.clone());
+        let (app, ak, sk) = (Arc::clone(&app), ak.clone(), sk.clone());
         async move {
             resp_bytes(
                 app.handle_http_body(signed_sqs_json_req(op, &body, &ak, &sk))
@@ -1954,11 +1708,10 @@ async fn fifo_receive_request_attempt_id_json_and_query_through_gateway() {
         }
     };
     let query_call = |path: &'static str, body: &'static [u8]| {
-        let app = Arc::clone(&app);
-        let (ak, sk) = (ak.clone(), sk.clone());
+        let (app, ak, sk) = (Arc::clone(&app), ak.clone(), sk.clone());
         async move {
             resp_bytes(
-                app.handle_http_body(signed_sqs_query_req(path, body, &ak, &sk))
+                app.handle_http_body(signed_sqs_req(path, None, body, &ak, &sk))
                     .await,
             )
             .await

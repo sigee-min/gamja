@@ -19,7 +19,7 @@ use std::{
 };
 use transport::TableClient;
 use transport::table_2pc::{
-    ResolvedTxAction, Table2pcCoordinator, Tx2pcError, Tx2pcResolver, extract_transact_action_key,
+    ResolvedTxAction, Tx2pcError, Tx2pcResolver, extract_transact_action_key,
 };
 
 #[derive(Default)]
@@ -156,22 +156,51 @@ impl DecisionPort for MicroStoreTx2pcResolver<'_> {
     }
 }
 
-pub(super) fn unique_action_key(
-    action: &TransactWriteAction,
-    schema: &TableSchema,
-    seen_keys: &mut BTreeSet<(TableId, Vec<u8>)>,
-) -> std::result::Result<TableKey, Tx2pcError> {
-    let key = extract_transact_action_key(action, schema)
-        .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
-    let composite = key
-        .encode_composite_key()
-        .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
-    if !seen_keys.insert((action.table_id(), composite)) {
-        return Err(Tx2pcError::Validation(
-            "Transaction request cannot include multiple operations on one item".into(),
-        ));
+pub(super) fn resolve_tx_actions(
+    req: &TransactWriteReq,
+    mut resolve: impl FnMut(
+        usize,
+        TableId,
+        &mut dyn FnMut(&TableSchema) -> std::result::Result<TableKey, Tx2pcError>,
+    ) -> std::result::Result<
+        (
+            PartitionId,
+            Option<ReplicaGroupId>,
+            (u64, u64),
+            Arc<dyn TablePort>,
+        ),
+        Tx2pcError,
+    >,
+) -> std::result::Result<Vec<ResolvedTxAction>, Tx2pcError> {
+    let mut seen_keys: BTreeSet<(TableId, Vec<u8>)> = BTreeSet::new();
+    let mut out = Vec::with_capacity(req.items.len());
+    for (index, action) in req.items.iter().enumerate() {
+        let table_id = action.table_id();
+        let mut extract_key = |schema: &TableSchema| {
+            let key = extract_transact_action_key(action, schema)
+                .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
+            let composite = key
+                .encode_composite_key()
+                .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
+            if !seen_keys.insert((table_id, composite)) {
+                return Err(Tx2pcError::Validation(
+                    "Transaction request cannot include multiple operations on one item".into(),
+                ));
+            }
+            Ok(key)
+        };
+        let (partition_id, group, participant_key, port) =
+            resolve(index, table_id, &mut extract_key)?;
+        out.push(ResolvedTxAction {
+            group,
+            index,
+            table_id,
+            partition_id,
+            participant_key,
+            port,
+        });
     }
-    Ok(key)
+    Ok(out)
 }
 
 impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
@@ -179,12 +208,8 @@ impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
         &self,
         req: &TransactWriteReq,
     ) -> std::result::Result<Vec<ResolvedTxAction>, Tx2pcError> {
-        let mut seen_keys: BTreeSet<(TableId, Vec<u8>)> = BTreeSet::new();
         let mut checked = BTreeMap::new();
-        let mut out = Vec::with_capacity(req.items.len());
-
-        for (index, action) in req.items.iter().enumerate() {
-            let table_id = action.table_id();
+        resolve_tx_actions(req, |_index, table_id, extract_key| {
             let shard = self
                 .0
                 .shard_for_table(table_id)
@@ -196,7 +221,7 @@ impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
             let schema = eng
                 .get_table_schema(table_id)
                 .map_err(Tx2pcError::Request)?;
-            let key = unique_action_key(action, &schema, &mut seen_keys)?;
+            let key = extract_key(&schema)?;
             // Preflight every key before the first prepare. Persist the same
             // checked partition for redelivery from a remote decision primary.
             let mut partition_id = self.0.config.partition_id;
@@ -216,17 +241,13 @@ impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
                 }
                 partition_id = part.id;
             }
-            let port: Arc<dyn TablePort> = self.0.table_port_for_runtime(eng);
-            out.push(ResolvedTxAction {
-                group: self.0.config.enrolled.then_some(self.0.config.group_id),
-                index,
-                table_id,
+            Ok((
                 partition_id,
-                participant_key: (shard.shard_id as u64, 0),
-                port,
-            });
-        }
-        Ok(out)
+                self.0.config.enrolled.then_some(self.0.config.group_id),
+                (shard.shard_id as u64, 0),
+                self.0.select_runtime_port(eng).into_table_port(),
+            ))
+        })
     }
 }
 
@@ -243,7 +264,10 @@ impl MicroStoreTableRouter {
             if let std::collections::btree_map::Entry::Vacant(port) =
                 routes.ports.entry(shard.shard_id)
             {
-                port.insert(self.table_port_for_runtime(self.resolve_shard_engine(&shard)?));
+                port.insert(
+                    self.select_runtime_port(self.resolve_shard_engine(&shard)?)
+                        .into_table_port(),
+                );
             }
         }
         if routes.ports.len() == 1
@@ -273,46 +297,16 @@ impl MicroStoreTableRouter {
         if by_shard.len() == 1
             && let Some((eng, _)) = by_shard.values().next()
         {
-            return self
-                .table_port_for_runtime(Arc::clone(eng))
-                .batch_write(req);
+            return self.select_runtime_port(Arc::clone(eng)).batch_write(req);
         }
         let mut unprocessed = Vec::new();
         for (_, (eng, tables)) in by_shard {
             let sub_resp = self
-                .table_port_for_runtime(eng)
+                .select_runtime_port(eng)
                 .batch_write(&BatchWriteReq { tables })?;
             unprocessed.extend(sub_resp.unprocessed);
         }
         Ok(BatchWriteResp { unprocessed })
-    }
-
-    pub(super) fn transact_write_sharded(
-        &self,
-        req: &TransactWriteReq,
-    ) -> Result<TransactWriteResp> {
-        let resolver = MicroStoreTx2pcResolver(self);
-        Table2pcCoordinator::execute_with_limit(&resolver, req, MAX_PLATFORM_ITEM_BYTES)
-            .map_err(Tx2pcError::into_model_error)
-    }
-
-    pub(super) fn prepare_transact_sharded(
-        &self,
-        req: &PrepareTransactReq,
-    ) -> Result<PrepareTransactResp> {
-        self.table_port_for_table(req.action.table_id())?
-            .prepare_transact_item(req)
-    }
-
-    pub(super) fn commit_transact_sharded(&self, req: &CommitTransactReq) -> Result<()> {
-        req.validate()?;
-        self.table_port_for_table(req.table_id)?
-            .commit_transact(req)
-    }
-
-    pub(super) fn abort_transact_sharded(&self, req: &AbortTransactReq) -> Result<()> {
-        req.validate()?;
-        self.table_port_for_table(req.table_id)?.abort_transact(req)
     }
 }
 

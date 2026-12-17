@@ -2,7 +2,7 @@ use super::{NativeBlob, WRITER_WAIT, format::Stage, keys};
 use contracts::OperationAllocator;
 use model::{DatasetId, Error, OperationId, Result};
 
-pub(super) fn counter(tx: &mut dyn kv::RawKv) -> Result<u128> {
+pub(super) fn counter(tx: &mut dyn volume::kv::RawKv) -> Result<u128> {
     match tx.get(&keys::operation_counter())? {
         Some(value) if value.len() == 16 => model::binary::read_u128_be(value.as_ref()),
         Some(_) => Err(Error::corruption("invalid native operation counter")),
@@ -10,7 +10,7 @@ pub(super) fn counter(tx: &mut dyn kv::RawKv) -> Result<u128> {
     }
 }
 pub(super) fn choose(
-    tx: &mut dyn kv::RawKv,
+    tx: &mut dyn volume::kv::RawKv,
     dataset: DatasetId,
     next: &mut u128,
 ) -> Result<OperationId> {

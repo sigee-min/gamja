@@ -27,6 +27,7 @@ use contracts::{
         VectorSearchPort,
     },
 };
+use filesystem::objects::encode_branch_object_key;
 use gamja_agent::{
     AgentConfig, AgentNode,
     config::{BlockConfig, MemoryLimits, MicroStoreDiskSettings, resolve_zero_knob_limits_from},
@@ -35,7 +36,6 @@ use gamja_agent::{
 };
 use model::cdc::FastCdcParams;
 use model::{DatasetId, Error, ObjectCondition, Result};
-use objects::encode_branch_object_key;
 use parking_lot::Mutex;
 use placement::MediaClass;
 use pool::{DiskSpec, Pool, TELEMETRY_RING_CAPACITY_BYTES};

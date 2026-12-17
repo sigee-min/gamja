@@ -189,9 +189,11 @@ pub(super) fn commit_conditional_branch_ops(
     guards: &[KvGuard<'_>],
     ops: &[KvOp<'_>],
 ) -> Result<bool> {
-    // Guarded catalog changes still need a CoW generation for branch pins.
+    // Guarded catalog changes still need a CoW generation for history pins.
     let needs_cow = ops.iter().any(|op| match op {
-        KvOp::Put(key, _) | KvOp::Delete(key) => key.starts_with(branch::keys::PIN),
+        KvOp::Put(key, _) | KvOp::Delete(key) => {
+            key.starts_with(contracts::branch_cow::pins::PREFIX)
+        }
     });
     commit_routed_kv_ops(store, durability, guards, ops.len(), needs_cow, || {
         (Cow::Borrowed(ops), true)

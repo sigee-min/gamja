@@ -3,7 +3,7 @@ use super::*;
 use contracts::files::{FileAttributes, FileKind, FileTime};
 use std::ops::Range;
 
-fn eligible_inode(tx: &kv::ReadTransaction, node: &Node) -> Result<bool> {
+fn eligible_inode(tx: &volume::kv::ReadTransaction, node: &Node) -> Result<bool> {
     if !crate::trees::visible_file_at(tx, node)? {
         return Ok(false);
     }
@@ -21,7 +21,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// pending `TRUNCATES` cleanup and should fall back to barriered COW.
     pub fn describe_approved_write(
         &self,
-        snapshot: kv::Snapshot,
+        snapshot: volume::kv::Snapshot,
         pending: Option<ApprovedView>,
         inode: u64,
         range: Range<u64>,
@@ -36,7 +36,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// Like [`Self::describe_approved_write`], also returning the projected pre-write file size.
     pub fn describe_approved_write_with_size(
         &self,
-        snapshot: kv::Snapshot,
+        snapshot: volume::kv::Snapshot,
         pending: Option<ApprovedView>,
         inode: u64,
         range: Range<u64>,
@@ -79,7 +79,11 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 
     /// Return the committed size of `inode` at `snapshot` if it is a live regular file
     /// (reachable from the live namespace), or `None` otherwise.
-    pub fn live_file_size_at(&self, snapshot: &kv::Snapshot, inode: u64) -> Result<Option<u64>> {
+    pub fn live_file_size_at(
+        &self,
+        snapshot: &volume::kv::Snapshot,
+        inode: u64,
+    ) -> Result<Option<u64>> {
         let tx = self
             .database
             .begin_read_at(snapshot.try_clone().map_err(backend)?)

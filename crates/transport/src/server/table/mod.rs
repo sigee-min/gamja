@@ -1,8 +1,6 @@
 //! Server handlers for `/v1/table/op`, `/v1/table/admin`, and `/v1/table/split`
 //! using strict `GJTB01` / `GJTBS1` binary framing bounded by `MemoryReserve`.
 
-mod admin;
-mod decision;
 mod op;
 mod platform;
 mod split;
@@ -15,8 +13,7 @@ use contracts::table::{
 use model::{Error, Result};
 use std::{sync::Arc, time::Instant};
 
-pub(super) use admin::admin;
-pub(super) use op::op;
+pub(super) use op::{admin, op};
 pub(super) use platform::{platform_ensure, platform_op};
 pub(super) use split::split;
 

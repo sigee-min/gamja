@@ -8,7 +8,7 @@ use crate::store::{
 use contracts::table::{TableId, TableSchema, TableSchemaUpdate, directory_epoch_mismatch_message};
 
 pub(super) fn find_table_schema_by_id(
-    tbl: &kv::Table<'_, '_, &[u8], &[u8]>,
+    tbl: &volume::kv::Table<'_, '_, &[u8], &[u8]>,
     table_id: TableId,
 ) -> ApplyResult<TableSchema> {
     for row in tbl.iter()? {
@@ -22,7 +22,7 @@ pub(super) fn find_table_schema_by_id(
 }
 
 pub(super) fn ensure_no_pending_schema_publication(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     table_id: TableId,
 ) -> ApplyResult<()> {
     let key = table_id.get().to_be_bytes();
@@ -38,7 +38,7 @@ pub(super) fn ensure_no_pending_schema_publication(
 }
 
 pub(super) fn ensure_schema_version_for_split(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     table_id: TableId,
     expected_schema_version: u64,
     phase: &str,
@@ -69,7 +69,7 @@ fn same_pending_schema_target(existing: &TableSchema, candidate: &TableSchema) -
 }
 
 pub(super) fn apply_update_table_schema(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     table_id: TableId,
     expected_schema_version: u64,
@@ -168,7 +168,7 @@ pub(super) fn apply_update_table_schema(
 }
 
 pub(super) fn apply_complete_table_schema_publication(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     table_id: TableId,
     schema_version: u64,

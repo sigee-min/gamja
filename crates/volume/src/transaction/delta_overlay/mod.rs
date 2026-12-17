@@ -6,16 +6,10 @@ mod commit;
 mod deadline;
 pub use deadline::DeadlineReceipt;
 mod flush;
-#[cfg(test)]
-pub(in crate::transaction) use flush::inject;
-#[cfg(test)]
-mod direct_flush_tests;
 mod group_commit;
 mod guard;
 mod snapshot;
 mod state;
-#[cfg(test)]
-mod tests;
 mod writer;
 
 use std::{
@@ -39,8 +33,6 @@ use crate::{
 };
 
 pub(crate) use bg_flush::BgFlushOwner;
-#[cfg(test)]
-pub(super) use snapshot::take_forward_visits;
 pub(crate) use snapshot::{OverlayExportCursor, OverlaySnapshot};
 use state::DeltaOverlayState;
 

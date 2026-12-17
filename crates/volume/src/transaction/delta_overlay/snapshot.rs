@@ -248,8 +248,6 @@ impl<'a> OverlayRangeIter<'a> {
 
     fn next_raw_forward(&mut self) -> Option<OverlayEntry<'a>> {
         let min_key = self.tiers.iter().filter_map(TierCursor::peek_front).min()?;
-        #[cfg(test)]
-        FORWARD_VISITS.with(|visits| visits.set(visits.get() + 1));
         let mut chosen: Option<OverlayEntry<'a>> = None;
         for tier in &mut self.tiers {
             if tier.peek_front() == Some(min_key) {
@@ -288,16 +286,6 @@ impl<'a> OverlayRangeIter<'a> {
             }
         }
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    static FORWARD_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(in crate::transaction) fn take_forward_visits() -> usize {
-    FORWARD_VISITS.with(|visits| visits.replace(0))
 }
 
 impl<'a> Iterator for OverlayRangeIter<'a> {

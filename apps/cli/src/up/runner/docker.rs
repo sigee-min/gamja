@@ -2,15 +2,13 @@
 
 use super::{
     BOOTSTRAP_OWNER_LABEL, ComposeContext, ComposeRunner, ContainerStatus, JoinTokenIssueParams,
-    ProjectContainer, ProjectVolume, VolumeInitState,
+    ProjectContainer, ProjectVolume, VolumeInitState, is_compose_v2_version,
+    parse_compose_node_ids, parse_compose_ps_json, parse_container_ls_output,
+    parse_issued_join_token, parse_pki_verification_output, parse_volume_ls_output,
+    parse_volume_probe_report, sanitize_docker_env, summarize_failure,
 };
 use crate::up::{
-    pki_check::PkiVerification,
-    runner_parse::{
-        is_compose_v2_version, parse_compose_node_ids, parse_compose_ps_json,
-        parse_container_ls_output, parse_issued_join_token, parse_pki_verification_output,
-        parse_volume_ls_output, parse_volume_probe_report, sanitize_docker_env, summarize_failure,
-    },
+    bootstrap::PkiVerification,
     spec::{InitTargetKind, ServiceSpec},
     state::absolutize_path,
     volume_probe::{build_internal_probe_args, build_stub_cleanup_args},

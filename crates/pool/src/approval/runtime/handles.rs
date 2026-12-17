@@ -85,12 +85,19 @@ impl Runtime {
         bytes: usize,
         credit: Credit,
     ) -> Result<FileWrite<'_>> {
-        let request = files::Request::new(dataset, inode, offset, bytes)?;
-        let pending = self.admit(request.footprint(), Some(credit), 0)?;
+        files::validate_write(dataset, inode, offset, bytes)?;
+        let pending = self.admit(
+            files::write_footprint(dataset, inode, offset, bytes),
+            Some(credit),
+            0,
+        )?;
         let files = self.bound.pool.filesystem(dataset, false)?;
         Ok(FileWrite {
             pending,
-            request,
+            dataset,
+            inode,
+            offset,
+            bytes,
             files,
         })
     }
@@ -116,9 +123,10 @@ impl Runtime {
         metadata: Vec<u8>,
         credit: Credit,
     ) -> Result<Put<'_>> {
-        let request = s3::Request::new(&self.bound.pool, dataset, key, condition, metadata)?;
-        let pending = self.admit(request.footprint(), Some(credit), 0)?;
-        Ok(Put { pending, request })
+        let target =
+            s3::PutTarget::new(&self.bound.pool, dataset, key, condition, metadata, false)?;
+        let pending = self.admit(target.footprint(), Some(credit), 0)?;
+        Ok(Put { pending, target })
     }
 
     pub(crate) fn admit_put_internal(
@@ -130,9 +138,9 @@ impl Runtime {
         credit: Option<Credit>,
         copied_bytes: usize,
     ) -> Result<Put<'_>> {
-        let request = s3::Request::scoped(&self.bound.pool, dataset, key, condition, metadata)?;
-        let pending = self.admit(request.footprint(), credit, copied_bytes)?;
-        Ok(Put { pending, request })
+        let target = s3::PutTarget::new(&self.bound.pool, dataset, key, condition, metadata, true)?;
+        let pending = self.admit(target.footprint(), credit, copied_bytes)?;
+        Ok(Put { pending, target })
     }
 
     pub fn read_file(
@@ -267,8 +275,8 @@ impl Completion {
     pub(crate) fn blocking_wait(self) -> Result<()> {
         match self.blocking_wait_raw()? {
             Outcome::Complete => Ok(()),
-            Outcome::Object(_) => Err(Error::Corruption(
-                "unexpected S3 response for non-object request".into(),
+            Outcome::Object(_) | Outcome::FallbackCow => Err(Error::Corruption(
+                "unexpected approval response for non-object request".into(),
             )),
         }
     }
@@ -276,7 +284,7 @@ impl Completion {
     pub(crate) fn blocking_wait_object(self) -> Result<model::PutOutcome> {
         match self.blocking_wait_raw()? {
             Outcome::Object(object) => Ok(*object),
-            Outcome::Complete => Err(Error::Corruption(
+            Outcome::Complete | Outcome::FallbackCow => Err(Error::Corruption(
                 "unexpected non-object response for S3 request".into(),
             )),
         }
@@ -289,7 +297,10 @@ fn result_lost() -> Error {
 
 pub struct FileWrite<'a> {
     pending: Pending<'a>,
-    request: files::Request,
+    dataset: DatasetId,
+    inode: u64,
+    offset: u64,
+    bytes: usize,
     files: Arc<Files>,
 }
 
@@ -299,14 +310,10 @@ impl FileWrite<'_> {
         body: Bytes,
         check: impl Fn(&FileAttributes) -> filesystem::model::Result<()> + Send + 'static,
     ) -> Result<Completion> {
+        let staged = files::stage_write(self.dataset, self.inode, self.offset, self.bytes, body)?;
         let validator_bytes = size_of_val(&check);
         self.pending.submit(
-            Action::Files(
-                self.files,
-                Box::new(self.request.prepare(body)?),
-                Box::new(check),
-                false,
-            ),
+            Action::Files(self.files, Box::new(staged), Box::new(check), false),
             validator_bytes,
         )
     }
@@ -314,7 +321,7 @@ impl FileWrite<'_> {
 
 pub struct Put<'a> {
     pending: Pending<'a>,
-    request: s3::Request,
+    target: s3::PutTarget,
 }
 
 impl Put<'_> {
@@ -323,12 +330,10 @@ impl Put<'_> {
         body: &Bytes,
         epoch: impl FnOnce() -> Result<u64> + Send + 'static,
     ) -> Result<Completion> {
-        let mutation = self
-            .request
-            .prepare(&self.pending.runtime.bound.pool, body)?;
+        let staged = self.target.stage(&self.pending.runtime.bound.pool, body)?;
         let validator_bytes = size_of_val(&epoch);
         self.pending.submit(
-            Action::Put(Box::new(mutation), Box::new(epoch)),
+            Action::Put(Box::new(staged), Box::new(epoch)),
             validator_bytes,
         )
     }

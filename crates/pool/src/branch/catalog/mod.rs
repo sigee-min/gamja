@@ -8,20 +8,20 @@ pub(super) use history_pins::matching_history_pin_keys;
 mod main_history;
 mod merge;
 mod mutate;
-mod pin_cache;
 mod query;
 
 pub use anchor::{AnchorPhase, ShardSnapshotAnchor, StackCutSample};
-pub(crate) use main_history::{
-    allocate_main_generation, record_main_preimage, record_main_preimage_ops,
-};
-pub(crate) use pin_cache::{
+pub(crate) use branch::pin_cache::{
     BranchPinPresenceCache, for_store as pin_cache_for_store,
     has_any_pins_cached_tx as has_any_branch_pins_cached_tx,
 };
 #[cfg(test)]
-pub(crate) use pin_cache::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
-pub(crate) use query::{has_scoped_branch_snap, read_main_last_write_gen_snap};
+pub(crate) use branch::pin_cache::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
+pub(crate) use branch::view::main_last_write_gen as read_main_last_write_gen_snap;
+pub(crate) use main_history::{
+    allocate_main_generation, record_main_preimage, record_main_preimage_ops,
+};
+pub(crate) use query::has_scoped_branch_snap;
 
 use super::overlay::BranchOverlayView;
 use super::registry::MergeApplierRegistry;
@@ -85,7 +85,7 @@ impl BranchStore {
     /// Open a branch store wired to `pool::approval::Runtime` for Tier-1 fencing, replication,
     /// and pre-snapshot approval-journal settlement.
     pub fn with_runtime(store: Arc<Store>, runtime: Arc<Runtime>) -> Self {
-        let pin_cache = pin_cache::for_store(store.id());
+        let pin_cache = pin_cache_for_store(store.id());
         let bridge: Arc<dyn KvDurabilityPort> = Arc::clone(&runtime) as Arc<dyn KvDurabilityPort>;
         Self {
             store,
@@ -100,7 +100,7 @@ impl BranchStore {
 
     /// Open a branch store with an explicit [`KvDurabilityPort`].
     pub fn with_bridge(store: Arc<Store>, bridge: Arc<dyn KvDurabilityPort>) -> Self {
-        let pin_cache = pin_cache::for_store(store.id());
+        let pin_cache = pin_cache_for_store(store.id());
         Self {
             store,
             pin_cache,
@@ -114,7 +114,7 @@ impl BranchStore {
 
     /// Open a branch store with an explicit deterministic millisecond clock (useful for tests).
     pub fn with_clock(store: Arc<Store>, clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
-        let pin_cache = pin_cache::for_store(store.id());
+        let pin_cache = pin_cache_for_store(store.id());
         Self {
             store,
             pin_cache,
@@ -164,7 +164,7 @@ impl BranchStore {
     }
 
     /// Current timestamp in milliseconds from this store's clock.
-    pub(super) fn now_ms(&self) -> u64 {
+    pub(in crate::branch) fn now_ms(&self) -> u64 {
         (self.clock_ms)()
     }
 

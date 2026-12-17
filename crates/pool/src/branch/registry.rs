@@ -30,7 +30,6 @@ pub trait TableBranchDecoder: Send + Sync {
 /// and typed diff decoders.
 #[derive(Clone, Default)]
 pub struct MergeApplierRegistry {
-    pub(super) history: Arc<super::diff_history::CandidateCache>,
     appliers: BTreeMap<MemberService, Arc<dyn BranchMergeApplier>>,
     table_decoder: Option<Arc<dyn TableBranchDecoder>>,
     s3_objects: Option<Arc<dyn ObjectService>>,

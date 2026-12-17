@@ -421,8 +421,14 @@ fn ac2_property_changed_since_matches_full_hist_scan_across_random_histories() {
             // Periodically run partial GC on older generations to test post-GC consistency.
             if step % 9 == 0 {
                 let cutoff = (rng.gen_range(step) as u64).max(1);
-                prune_history_through(&store, PruneOwner::Pool, Some(cutoff))
-                    .expect("prune_history_through");
+                prune_history_through_with(
+                    &store,
+                    PruneOwner::Pool,
+                    Some(cutoff),
+                    DEFAULT_PRUNE_BATCH,
+                    |del_keys| store.commit_kv_ops(del_keys, DEFAULT_KV_COMMIT_TIMEOUT),
+                )
+                .expect("prune_history_through_with");
                 expected_changes.retain(|(g, _), _| *g > cutoff);
                 assert_hist_and_hist_gen_exact_bijection(&store);
             }
@@ -518,22 +524,19 @@ fn ac4_gc_prunes_hist_and_hist_gen_together_zero_residual() {
 
     // Pin branch at generation 12: unpinned GC must prune generations 1..=12 only.
     let bid = BranchId::parse("pin-12").unwrap();
-    let pin_key = keys::branch_pin_key(12, &bid);
-    let state = codec::State {
-        base_main_write_gen: 12,
-        base_target_overlay_gen: 0,
-        last_overlay_gen: 0,
-    };
+    let pin_key = contracts::branch_cow::pins::key(
+        12,
+        contracts::branch_cow::pins::HistoryPinScope::Global,
+        contracts::branch_cow::pins::HistoryPinKind::Branch,
+        &bid,
+    );
     store
-        .commit_kv_ops(
-            &[KvOp::Put(&pin_key, &state.encode())],
-            DEFAULT_KV_COMMIT_TIMEOUT,
-        )
+        .commit_kv_ops(&[KvOp::Put(&pin_key, &[])], DEFAULT_KV_COMMIT_TIMEOUT)
         .unwrap();
 
     // Inject a commit failure on the 2nd GC batch to prove partial GC keeps exact 1:1 parity.
     let mut batch_no = 0usize;
-    let partial_err = prune_unpinned_history_with(&store, PruneOwner::Pool, 5, |del_keys| {
+    let partial_err = prune_history_through_with(&store, PruneOwner::Pool, None, 5, |del_keys| {
         batch_no += 1;
         if batch_no == 2 {
             return Err(Error::OutcomeUnknown("injected GC crash".into()));
@@ -817,7 +820,7 @@ fn prune_owner_scopes_deletions_and_paginates_past_foreign_owner_keys() {
     }
 
     // Pool GC with small batch size must prune ONLY the 10 Pool entries.
-    let pruned_pool = prune_unpinned_history_with(&store, PruneOwner::Pool, 3, |del_keys| {
+    let pruned_pool = prune_history_through_with(&store, PruneOwner::Pool, None, 3, |del_keys| {
         store.commit_kv_ops(del_keys, DEFAULT_KV_COMMIT_TIMEOUT)
     })
     .unwrap();
@@ -826,7 +829,7 @@ fn prune_owner_scopes_deletions_and_paginates_past_foreign_owner_keys() {
     assert_eq!(scan_all_prefix(&store, keys::HIST).len(), 85);
 
     // Table GC must prune ONLY the 10 Table entries, leaving all 75 RDB entries intact.
-    let pruned_tbl = prune_unpinned_history_with(&store, PruneOwner::Table, 4, |del_keys| {
+    let pruned_tbl = prune_history_through_with(&store, PruneOwner::Table, None, 4, |del_keys| {
         store.commit_kv_ops(del_keys, DEFAULT_KV_COMMIT_TIMEOUT)
     })
     .unwrap();
@@ -866,17 +869,14 @@ fn min_active_pin_generation_requires_live_pins() {
 
     // Adding a lower active pin tightens the retention watermark further to gen 3.
     let bid = BranchId::parse("pin-3").unwrap();
-    let pin_key = keys::branch_pin_key(3, &bid);
-    let state = codec::State {
-        base_main_write_gen: 3,
-        base_target_overlay_gen: 0,
-        last_overlay_gen: 0,
-    };
+    let pin_key = contracts::branch_cow::pins::key(
+        3,
+        contracts::branch_cow::pins::HistoryPinScope::Global,
+        contracts::branch_cow::pins::HistoryPinKind::Branch,
+        &bid,
+    );
     store
-        .commit_kv_ops(
-            &[KvOp::Put(&pin_key, &state.encode())],
-            DEFAULT_KV_COMMIT_TIMEOUT,
-        )
+        .commit_kv_ops(&[KvOp::Put(&pin_key, &[])], DEFAULT_KV_COMMIT_TIMEOUT)
         .unwrap();
     let snap = store.snapshot().unwrap();
     assert_eq!(min_active_pin_generation(&snap).unwrap(), Some(3));

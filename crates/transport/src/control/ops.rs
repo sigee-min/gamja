@@ -183,28 +183,12 @@ impl ControllerClient {
             newest: true,
         };
         req.validate()?;
-        self.query_json("/v1/ctrl/events/outbox", &req, None)
+        self.call_json(ctrl_route!(EventsOutbox), &req, None)
     }
 
     fn query_outbox(&self, req: OutboxListRequest) -> Result<Vec<OutboxEventRecord>> {
         req.validate()?;
-        self.query_json("/v1/ctrl/events/outbox", &req, None)
-    }
-
-    pub fn replay_outbox(&self, request: &OutboxReplayRequest) -> Result<Vec<OutboxEventRecord>> {
-        request.validate()?;
-        self.post_json("/v1/ctrl/events/replay", request, None)
-    }
-
-    /// Persist a data-plane or security-shield `CloudEvent` into Controller `OUTBOX_EVENTS_TABLE`
-    /// so SSE subscribers and registered tenant/admin webhooks fire end-to-end.
-    pub fn ingest_outbox_event(&self, event: &CloudEvent) -> Result<OutboxEventRecord> {
-        event.validate()?;
-        self.post_json(contracts::events::OUTBOX_INGEST_PATH, event, None)
-    }
-
-    pub fn list_hooks(&self) -> Result<Vec<HookConfig>> {
-        self.query_json("/v1/ctrl/hooks/list", &serde_json::json!({}), None)
+        self.call_json(ctrl_route!(EventsOutbox), &req, None)
     }
 
     pub fn upsert_hook(&self, request: &HookUpsertRequest) -> Result<HookConfig> {
@@ -217,7 +201,7 @@ impl ControllerClient {
         allow_loopback: bool,
     ) -> Result<HookConfig> {
         request.validate_with_loopback(allow_loopback)?;
-        self.post_json("/v1/ctrl/hooks/upsert", request, None)
+        self.call_json(ctrl_route!(HooksUpsert), request, None)
     }
 
     pub fn delete_hook(&self, hook_id: &str) -> Result<()> {
@@ -225,12 +209,12 @@ impl ControllerClient {
             hook_id: hook_id.to_owned(),
         };
         req.validate()?;
-        let _: serde_json::Value = self.post_json("/v1/ctrl/hooks/delete", &req, None)?;
+        let _: serde_json::Value = self.call_json(ctrl_route!(HooksDelete), &req, None)?;
         Ok(())
     }
 
     pub fn list_hook_dlq(&self, query: HookDlqQuery) -> Result<HookDlqPage> {
-        self.query_json("/v1/ctrl/hooks/dlq/list", &query, None)
+        self.call_json(ctrl_route!(HooksDlqList), &query, None)
     }
 
     pub fn replay_hook_dlq(&self, entry_id: &str) -> Result<HookDeliveryRecord> {
@@ -238,7 +222,7 @@ impl ControllerClient {
             entry_id: entry_id.to_owned(),
         };
         req.validate()?;
-        self.post_json("/v1/ctrl/hooks/dlq/replay", &req, None)
+        self.call_json(ctrl_route!(HooksDlqReplay), &req, None)
     }
 
     pub fn test_hook(&self, hook_id: &str) -> Result<HookDeliveryRecord> {
@@ -258,52 +242,13 @@ impl ControllerClient {
             hook_id: id.hook_id,
             event,
         };
-        self.post_json("/v1/ctrl/hooks/test", &req, None)
+        self.call_json(ctrl_route!(HooksTest), &req, None)
     }
 
     pub fn cluster_telemetry(&self, window: RollupWindow) -> Result<ClusterTelemetrySummary> {
-        let req = TelemetryQueryRequest { window };
-        self.query_json("/v1/ctrl/ops/telemetry", &req, None)
-    }
-
-    pub fn doctor_report(&self) -> Result<DoctorReport> {
-        self.query_json("/v1/ctrl/ops/doctor", &serde_json::json!({}), None)
-    }
-
-    pub fn preflight_report(&self) -> Result<PreflightReport> {
-        self.query_json("/v1/ctrl/ops/preflight", &serde_json::json!({}), None)
-    }
-
-    pub fn upsert_tenant_quota(&self, quota: &TenantQuota) -> Result<TenantQuota> {
-        quota.validate()?;
-        self.post_json("/v1/ctrl/ops/quotas/upsert", quota, None)
-    }
-
-    pub fn list_tenant_quotas(&self) -> Result<Vec<TenantQuota>> {
-        self.query_json("/v1/ctrl/ops/quotas/list", &serde_json::json!({}), None)
-    }
-
-    pub fn upsert_ilm_policy(&self, policy: &IlmPolicy) -> Result<IlmPolicy> {
-        policy.validate()?;
-        self.post_json("/v1/ctrl/ops/ilm/upsert", policy, None)
-    }
-
-    pub fn list_ilm_policies(&self) -> Result<Vec<IlmPolicy>> {
-        self.query_json("/v1/ctrl/ops/ilm/list", &serde_json::json!({}), None)
-    }
-
-    pub fn upsert_snapshot_schedule(
-        &self,
-        schedule: &SnapshotSchedule,
-    ) -> Result<SnapshotSchedule> {
-        schedule.validate()?;
-        self.post_json("/v1/ctrl/ops/backups/schedule/upsert", schedule, None)
-    }
-
-    pub fn list_snapshot_schedules(&self) -> Result<Vec<SnapshotSchedule>> {
-        self.query_json(
-            "/v1/ctrl/ops/backups/schedule/list",
-            &serde_json::json!({}),
+        self.call_json(
+            ctrl_route!(OpsTelemetry),
+            &TelemetryQueryRequest { window },
             None,
         )
     }
@@ -313,7 +258,7 @@ impl ControllerClient {
             target_version: target_version.to_owned(),
         };
         req.validate()?;
-        self.query_json("/v1/ctrl/ops/upgrade/plan", &req, None)
+        self.call_json(ctrl_route!(OpsUpgradePlan), &req, None)
     }
 
     pub fn upgrade_verify(&self, target_version: &str) -> Result<UpgradeVerifyReport> {
@@ -321,40 +266,30 @@ impl ControllerClient {
             target_version: target_version.to_owned(),
         };
         req.validate()?;
-        self.post_json("/v1/ctrl/ops/upgrade/verify", &req, None)
+        self.call_json(ctrl_route!(OpsUpgradeVerify), &req, None)
     }
+}
 
-    pub fn topology_plan(&self) -> Result<TopologyPlanReport> {
-        self.query_json("/v1/ctrl/ops/topology/plan", &serde_json::json!({}), None)
-    }
-
-    pub fn get_external_auth(&self) -> Result<ExternalAuthConfig> {
-        self.query_json("/v1/ctrl/ops/auth/get", &serde_json::json!({}), None)
-    }
-
-    pub fn get_external_auth_runtime(&self) -> Result<ExternalAuthRuntimeConfig> {
-        self.query_json("/v1/ctrl/ops/auth/runtime", &serde_json::json!({}), None)
-    }
-
-    pub fn upsert_external_auth(
-        &self,
-        request: &ControllerExternalAuthUpsertReq,
-    ) -> Result<ExternalAuthConfig> {
-        request.validate()?;
-        self.post_json("/v1/ctrl/ops/auth/upsert", request, None)
-    }
-
-    pub fn rotate_scim_token(&self) -> Result<ScimRotateTokenResp> {
-        self.post_json(
-            "/v1/ctrl/ops/auth/scim/rotate",
-            &serde_json::json!({}),
-            None,
-        )
-    }
-
-    pub fn get_runtime_limits(&self) -> Result<RuntimeLimitsReply> {
-        self.query_json("/v1/ctrl/ops/runtime-limits", &serde_json::json!({}), None)
-    }
+ctrl_json_methods! {
+    validated replay_outbox(OutboxReplayRequest) => EventsReplay -> Vec<OutboxEventRecord>;
+    /// Persist a data-plane or security-shield `CloudEvent` into Controller `OUTBOX_EVENTS_TABLE`
+    /// so SSE subscribers and registered tenant/admin webhooks fire end-to-end.
+    validated ingest_outbox_event(CloudEvent) => EventsIngest -> OutboxEventRecord;
+    empty list_hooks => HooksList -> Vec<HookConfig>;
+    empty doctor_report => OpsDoctor -> DoctorReport;
+    empty preflight_report => OpsPreflight -> PreflightReport;
+    validated upsert_tenant_quota(TenantQuota) => OpsQuotasUpsert -> TenantQuota;
+    empty list_tenant_quotas => OpsQuotasList -> Vec<TenantQuota>;
+    validated upsert_ilm_policy(IlmPolicy) => OpsIlmUpsert -> IlmPolicy;
+    empty list_ilm_policies => OpsIlmList -> Vec<IlmPolicy>;
+    validated upsert_snapshot_schedule(SnapshotSchedule) => OpsBackupsScheduleUpsert -> SnapshotSchedule;
+    empty list_snapshot_schedules => OpsBackupsScheduleList -> Vec<SnapshotSchedule>;
+    empty topology_plan => OpsTopologyPlan -> TopologyPlanReport;
+    empty get_external_auth => OpsAuthGet -> ExternalAuthConfig;
+    empty get_external_auth_runtime => OpsAuthRuntime -> ExternalAuthRuntimeConfig;
+    validated upsert_external_auth(ControllerExternalAuthUpsertReq) => OpsAuthUpsert -> ExternalAuthConfig;
+    empty rotate_scim_token => OpsAuthScimRotate -> ScimRotateTokenResp;
+    empty get_runtime_limits => OpsRuntimeLimits -> RuntimeLimitsReply;
 }
 
 #[cfg(test)]

@@ -153,17 +153,6 @@ impl SlotList {
     };
 }
 
-#[cfg(test)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ShardCounts {
-    pub(super) total: usize,
-    pub(super) small: usize,
-    pub(super) main: usize,
-    pub(super) branches: usize,
-    pub(super) regulars: usize,
-    pub(super) ghost: usize,
-}
-
 #[derive(Default)]
 pub(super) struct ShardCounters {
     pub(super) hits: AtomicU64,
@@ -450,28 +439,5 @@ impl Shard {
 
     pub(super) fn queue_counts(&self) -> (usize, usize, usize) {
         (self.small.len, self.main.len, self.ghost.len())
-    }
-
-    #[cfg(test)]
-    pub(super) fn counts(&self) -> ShardCounts {
-        let mut branches = 0usize;
-        let mut regulars = 0usize;
-        for slot in &self.slots {
-            if let Some(page) = &slot.page {
-                if page.is_branch() {
-                    branches += 1;
-                } else {
-                    regulars += 1;
-                }
-            }
-        }
-        ShardCounts {
-            total: self.small.len + self.main.len,
-            small: self.small.len,
-            main: self.main.len,
-            branches,
-            regulars,
-            ghost: self.ghost.len(),
-        }
     }
 }

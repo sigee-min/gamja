@@ -11,8 +11,7 @@ use contracts::{
     branch::{BranchId, BranchRef},
     branch_cow::{
         BRANCH_ANCHOR_PREFIX, BRANCH_HIST_PREFIX, BRANCH_MAIN_LAST_GEN, BRANCH_META_PREFIX,
-        BRANCH_OHIST_PREFIX, BRANCH_OVERLAY_PREFIX, BRANCH_PIN_PREFIX, BRANCH_STATE_PREFIX,
-        BRANCH_TS_PREFIX,
+        BRANCH_OHIST_PREFIX, BRANCH_OVERLAY_PREFIX, BRANCH_STATE_PREFIX, BRANCH_TS_PREFIX,
     },
 };
 use model::{CachePadded, Error, Result};
@@ -21,8 +20,6 @@ use volume::Value;
 
 /// Catalog metadata key prefix: `\x82branch/<branch_id>`.
 pub const META: &[u8] = BRANCH_META_PREFIX;
-/// Active generation pin prefix: `\x82branch_pin/<gen_u64_be>/<branch_id>`.
-pub const PIN: &[u8] = BRANCH_PIN_PREFIX;
 /// Timestamp-to-generation index prefix: `\x82branch_ts/<ts_ms_u64_be><gen_u64_be>`.
 pub const TS: &[u8] = BRANCH_TS_PREFIX;
 /// Per-branch overlay key prefix: `\x82br/<branch_id>\0<user_key>`.
@@ -120,16 +117,16 @@ pub enum OverlayHistoryEntry<'a> {
 }
 
 // Reserve obsolete namespaces so user writes cannot create unreadable history.
-pub(crate) const UNSUPPORTED_HISTORY: [&[u8]; 3] = [
+pub(crate) const UNSUPPORTED_HISTORY: [&[u8]; 4] = [
     b"\x82branch_hist/",
     b"\x82branch_ohist/",
     b"\x82branch_hgen_meta/cursor",
+    b"\x82branch_pin/",
 ];
 
 /// Returns `true` if `key` belongs to internal branch catalog/overlay metadata.
 pub fn is_internal_branch_key(key: &[u8]) -> bool {
     key.starts_with(META)
-        || key.starts_with(PIN)
         || key.starts_with(TS)
         || key.starts_with(FORK_TS)
         || key.starts_with(FORK_WRITE_TS)
@@ -247,30 +244,6 @@ pub fn branch_state_key(branch_id: &BranchId) -> Vec<u8> {
     key.extend_from_slice(STATE);
     key.extend_from_slice(branch_id.as_bytes());
     key
-}
-
-/// Encode generation pin key: `\x82branch_pin/<gen_u64_be>/<branch_id>`.
-pub fn branch_pin_key(generation: u64, branch_id: &BranchId) -> Vec<u8> {
-    let mut key = Vec::with_capacity(PIN.len() + 8 + 1 + branch_id.as_bytes().len());
-    key.extend_from_slice(PIN);
-    key.extend_from_slice(&generation.to_be_bytes());
-    key.push(b'/');
-    key.extend_from_slice(branch_id.as_bytes());
-    key
-}
-
-/// Decode `\x82branch_pin/<gen_u64_be>/<branch_id>`.
-pub fn decode_branch_pin_key(key: &[u8]) -> Result<(u64, BranchId)> {
-    let rest = key
-        .strip_prefix(PIN)
-        .filter(|r| r.len() >= 10 && r[8] == b'/')
-        .ok_or_else(|| Error::Corruption("invalid branch pin key".into()))?;
-    let generation = model::binary::read_u64_be(&rest[..8])?;
-    let id_str = std::str::from_utf8(&rest[9..])
-        .map_err(|_| Error::Corruption("non-UTF8 branch_id in pin key".into()))?;
-    let branch_id = BranchId::parse(id_str)
-        .map_err(|_| Error::Corruption("invalid branch_id in pin key".into()))?;
-    Ok((generation, branch_id))
 }
 
 /// Encode timestamp-to-generation index key: `\x82branch_ts/<ts_ms_u64_be><gen_u64_be>`.
@@ -507,22 +480,20 @@ pub fn member_key(meta: &BranchRef) -> Vec<u8> {
 
 const MEMBER_TAG: &[u8] = b"MEM1";
 
-/// Ordinary scoped branches own one dataset. Managed branches also carry
-/// a tagged digest, including SQL and global members with no dataset.
-pub fn branch_pin_datasets(raw: &[u8]) -> Result<&[u8]> {
-    if raw.len() == 8 {
-        return Ok(raw);
-    }
-    if let Some(body) = raw.strip_prefix(MEMBER_TAG)
-        && matches!(body.len(), 32 | 40)
-    {
-        return Ok(&body[32..]);
-    }
-    Err(Error::corruption("invalid dataset pin ownership"))
+/// Extract the encoded scope list from a branch pin owner record, stripping the
+/// managed stack member digest when present.
+pub fn branch_pin_scopes(raw: &[u8]) -> Result<&[u8]> {
+    let scopes = match raw.strip_prefix(MEMBER_TAG) {
+        Some(body) if body.len() > 32 => &body[32..],
+        Some(_) => return Err(Error::corruption("invalid history pin ownership")),
+        None => raw,
+    };
+    contracts::branch_cow::pins::decode_scopes(scopes)?;
+    Ok(scopes)
 }
 
 /// Bind the owner and immutable creation facts, excluding mutable status and overlay size.
-pub fn member_identity(stack: &str, meta: &BranchRef, datasets: &[u8]) -> Result<Vec<u8>> {
+pub fn member_identity(stack: &str, meta: &BranchRef, scopes: &[u8]) -> Result<Vec<u8>> {
     let mut initial = meta.clone();
     initial.status = contracts::branch::BranchStatus::Active;
     initial.overlay_key_count = 0;
@@ -531,13 +502,13 @@ pub fn member_identity(stack: &str, meta: &BranchRef, datasets: &[u8]) -> Result
     hash.update(stack.as_bytes())
         .update(b"\0")
         .update(&encoded)
-        .update(datasets);
-    Ok([MEMBER_TAG, hash.finalize().as_bytes(), datasets].concat())
+        .update(scopes);
+    Ok([MEMBER_TAG, hash.finalize().as_bytes(), scopes].concat())
 }
 
 pub fn verify_member(snap: &volume::Snapshot, stack: &str, meta: &BranchRef) -> Result<()> {
     if snap.get_with(&member_key(meta), |raw| {
-        Ok(raw == member_identity(stack, meta, branch_pin_datasets(raw)?)?)
+        Ok(raw == member_identity(stack, meta, branch_pin_scopes(raw)?)?)
     })? != Some(true)
     {
         return Err(Error::conflict("stack member incarnation mismatch"));

@@ -26,7 +26,6 @@ use parking_lot::Mutex;
 use s3::{Config, Gateway, PersistentState};
 
 use s3::test_support::http::*;
-mod web;
 struct PoolTables {
     inner: MemTable,
     objects: Arc<dyn ObjectService>,
@@ -536,7 +535,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
         let open_be = |p: &pool::Pool, init: bool| -> Arc<dyn ObjectService> {
             if shared {
                 let fs = p.filesystem(DatasetId(1), init).unwrap();
-                Arc::new(objects::FileObjects::new(fs).unwrap())
+                Arc::new(filesystem::objects::FileObjects::new(fs).unwrap())
             } else {
                 p.offline_user_objects()
             }
@@ -596,7 +595,7 @@ async fn real_filesystem_shared_namespace_is_visible_in_both_directions() {
     let img = dir.path().join("pool.img");
     let pool = pool::Pool::create_image(img, 32 << 20, volume::Limits::default()).unwrap();
     let fs = pool.filesystem(DatasetId(1), true).unwrap();
-    let objs = Arc::new(objects::FileObjects::new(fs.clone()).unwrap());
+    let objs = Arc::new(filesystem::objects::FileObjects::new(fs.clone()).unwrap());
     let srv = Running::start(objs.clone(), &dir.path().join("gateway")).await;
 
     let h = [("content-type", "text/plain"), ("x-amz-meta-source", "s3")];
@@ -739,4 +738,262 @@ async fn multipart_renewal() {
     let get = srv.call("GET", "/test-bucket/joined", &[], &tok).await;
     assert!(get.status == 200 && get.body == b"renewed");
     srv.stop().await;
+}
+
+#[tokio::test]
+async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use contracts::uploads::Source;
+    use s3::multipart::web::{StreamingBlob, Target, Uploads};
+    use sha2::{Digest, Sha256};
+
+    let ck = |b: &[u8]| STANDARD.encode(Sha256::digest(b));
+    let tgt = |owner: &str, key: &str| Target {
+        namespace: "web:bucket:data:1".into(),
+        dataset: 1,
+        key: key.into(),
+        owner: owner.into(),
+        lease: None,
+    };
+    let cfg = |p: &pool::Pool| {
+        let mut c = Config::new(
+            s3::PersistentState {
+                tables: contracts::table::PlatformTableClient::from_unified(PoolTables::open(p)),
+                parts: p.tenant_protocol_objects("web-multipart-parts").unwrap(),
+            },
+            s3::test_support::StaticBucketDirectory::empty(),
+        );
+        (c.limits.max_object_bytes, c.limits.max_spool_bytes) = (20 << 20, 50 << 20);
+        c
+    };
+    let src = |name: &str, size: u64| Source {
+        name: name.into(),
+        size,
+        modified: 1,
+        fingerprint: "ab".repeat(32),
+        content_type: "application/octet-stream".into(),
+    };
+    async fn put_part(
+        w: &Uploads,
+        o: &str,
+        k: &str,
+        id: &str,
+        n: i32,
+        b: &[u8],
+        sha: String,
+    ) -> std::result::Result<contracts::uploads::Part, s3::multipart::web::UploadError> {
+        let blob = StreamingBlob::from_bytes(bytes::Bytes::copy_from_slice(b));
+        w.part(
+            Target {
+                namespace: "web:bucket:data:1".into(),
+                dataset: 1,
+                key: k.into(),
+                owner: o.into(),
+                lease: None,
+            },
+            id,
+            n,
+            b.len() as u64,
+            sha,
+            blob,
+        )
+        .await
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (path, data) = (dir.path().join("pool"), vec![42u8; 9 << 20]);
+    let full_ck = ck(&data);
+    let p = pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap();
+    let g = Gateway::native_uploads(p.offline_user_objects(), cfg(&p)).unwrap();
+    let web = g.uploads();
+    let s = web
+        .begin(
+            tgt("issuer:one", "large.bin"),
+            src("large.bin", data.len() as u64),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(s.part_bytes, 8 << 20);
+    assert!(
+        web.status(tgt("issuer:other", "large.bin"), &s.id, 0)
+            .await
+            .is_err()
+    );
+
+    let head = &data[..8 << 20];
+    assert!(
+        put_part(
+            &web,
+            "issuer:one",
+            "large.bin",
+            &s.id,
+            1,
+            head,
+            ck(b"wrong")
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        web.status(tgt("issuer:one", "large.bin"), &s.id, 0)
+            .await
+            .unwrap()
+            .parts
+            .is_empty()
+    );
+    put_part(&web, "issuer:one", "large.bin", &s.id, 1, head, ck(head))
+        .await
+        .unwrap();
+    drop((web, g, p));
+
+    let p = pool::Pool::open(std::slice::from_ref(&path), volume::Limits::default()).unwrap();
+    let config = cfg(&p);
+    let persistent = config.multipart.persistent_state.clone();
+    let g = Gateway::native_uploads(p.offline_user_objects(), config).unwrap();
+    let web = g.uploads();
+    let saved = web
+        .status(tgt("issuer:one", "large.bin"), &s.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        (saved.parts.len(), saved.parts[0].sha256.as_str()),
+        (1, ck(head).as_str())
+    );
+
+    let tail = &data[8 << 20..];
+    put_part(&web, "issuer:one", "large.bin", &s.id, 2, tail, ck(tail))
+        .await
+        .unwrap();
+    assert!(
+        s3::multipart::web::finish_now(&web, tgt("issuer:one", "large.bin"), &s.id, ck(b"mixed"))
+            .await
+            .is_err()
+    );
+    assert!(
+        p.offline_user_objects()
+            .head_object(model::DatasetId(1), "large.bin")
+            .is_err()
+    );
+    s3::multipart::web::finish_now(&web, tgt("issuer:one", "large.bin"), &s.id, full_ck.clone())
+        .await
+        .unwrap();
+    {
+        let objs = p.offline_user_objects();
+        let o = objs.head_object(model::DatasetId(1), "large.bin").unwrap();
+        let mut actual = Vec::new();
+        objs.get_range(&o, 0, o.size, &mut actual).unwrap();
+        assert_eq!((o.size, actual), (data.len() as u64, data));
+    }
+    s3::multipart::web::finish_now(&web, tgt("issuer:one", "large.bin"), &s.id, full_ck)
+        .await
+        .unwrap();
+
+    let small = b"new bytes";
+    let s2 = web
+        .begin(
+            tgt("owner", "cond.bin"),
+            src("cond.bin", small.len() as u64),
+            None,
+        )
+        .await
+        .unwrap();
+    put_part(&web, "owner", "cond.bin", &s2.id, 1, small, ck(small))
+        .await
+        .unwrap();
+    let act = s3::multipart::web::activity(persistent.clone()).unwrap();
+    assert!(
+        act.has_pending(model::DatasetId(1)).unwrap()
+            && !act.has_pending(model::DatasetId(2)).unwrap()
+    );
+    drop((web, g));
+
+    let mut c = cfg(&p);
+    c.multipart.persistent_state = persistent;
+    c.multipart.multipart_ttl = std::time::Duration::from_secs(1);
+    let g = Gateway::native_uploads(p.offline_user_objects(), c).unwrap();
+    let web = g.uploads();
+    let prior = p
+        .offline_user_objects()
+        .put_object(
+            model::DatasetId(1),
+            "cond.bin",
+            &mut &b"concurrent"[..],
+            model::ObjectCondition::Missing,
+            &[],
+        )
+        .unwrap()
+        .into_info();
+    assert!(
+        s3::multipart::web::finish_now(&web, tgt("owner", "cond.bin"), &s2.id, ck(small))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        p.offline_user_objects()
+            .head_object(model::DatasetId(1), "cond.bin")
+            .unwrap()
+            .version,
+        prior.version
+    );
+    web.abort(tgt("owner", "cond.bin"), &s2.id).await.unwrap();
+    assert!(!act.has_pending(model::DatasetId(1)).unwrap());
+
+    let dur = b"queued publication";
+    let d = web
+        .begin(
+            tgt("owner", "durable.bin"),
+            src("durable.bin", dur.len() as u64),
+            None,
+        )
+        .await
+        .unwrap();
+    put_part(&web, "owner", "durable.bin", &d.id, 1, dur, ck(dur))
+        .await
+        .unwrap();
+    s3::multipart::web::queue_completion(&g, &d.id, ck(dur));
+    web.cleanup().await.unwrap();
+    assert_eq!(
+        web.status(tgt("owner", "durable.bin"), &d.id, 0)
+            .await
+            .unwrap()
+            .session
+            .status,
+        "completing"
+    );
+    g.quiesce(std::time::Duration::from_secs(5)).await.unwrap();
+    drop((act, web, g, p));
+
+    let p = pool::Pool::open(&[path], volume::Limits::default()).unwrap();
+    let g = Gateway::native_uploads(p.offline_user_objects(), cfg(&p)).unwrap();
+    let web = g.uploads();
+    web.kick().await.unwrap();
+    let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let st = web
+            .status(tgt("owner", "durable.bin"), &d.id, 0)
+            .await
+            .unwrap()
+            .session
+            .status;
+        if st == "done" {
+            break;
+        }
+        assert!(st == "completing" && tokio::time::Instant::now() < dl);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        p.offline_user_objects()
+            .head_object(model::DatasetId(1), "durable.bin")
+            .unwrap()
+            .size,
+        dur.len() as u64
+    );
+    g.quiesce(std::time::Duration::from_secs(5)).await.unwrap();
+    drop(g);
+    assert!(
+        web.status(tgt("owner", "durable.bin"), &d.id, 0)
+            .await
+            .is_err()
+    );
 }

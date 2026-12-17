@@ -1,24 +1,6 @@
 //! Sealed binary wire codec (`GJSQ01`) for internal `:7000` `/v1/sqs/*` RPC frames.
 
-use super::{
-    SendMessageByIdReq, SendRedrivenMessageReq,
-    budget_de::from_json_slice_budgeted,
-    error::SqsError,
-    types::{
-        AddPermissionReq, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
-        ChangeMessageVisibilityBatchReq, ChangeMessageVisibilityBatchResp,
-        ChangeMessageVisibilityReq, ClaimMessageByCursorReq, ClaimMessageByCursorResp,
-        CreateQueueReq, CreateQueueResp, DeleteMessageBatchReq, DeleteMessageBatchResp,
-        DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq, GetQueueAttributesResp,
-        GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq,
-        ListDeadLetterSourceQueuesResp, ListMessageMoveTasksReq, ListMessageMoveTasksResp,
-        ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp, PeekMessagesReq,
-        PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo, ReceiveMessageReq, ReceiveMessageResp,
-        RemovePermissionReq, SendMessageBatchReq, SendMessageBatchResp, SendMessageReq,
-        SendMessageResp, SetQueueAttributesReq, SqsMessage, SqsMessageAttributeValue,
-        StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq,
-    },
-};
+use super::{SqsOperation, budget_de::from_json_slice_budgeted, error::SqsError, types::*};
 use model::{
     Error, Result,
     binary::{Endian, Magic, open_sealed_frame, seal_versioned_frame},
@@ -235,61 +217,83 @@ impl ReceiveResponseBudget {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SqsRpcRequest {
-    CreateQueue(CreateQueueReq),
-    DeleteQueue(DeleteQueueReq),
-    GetQueueUrl(GetQueueUrlReq),
-    GetQueueAttributes(GetQueueAttributesReq),
-    SetQueueAttributes(SetQueueAttributesReq),
-    ListQueues(ListQueuesReq),
-    PurgeQueue(PurgeQueueReq),
-    SendMessage(SendMessageReq),
-    SendMessageBatch(SendMessageBatchReq),
-    ReceiveMessage(ReceiveMessageReq),
-    DeleteMessage(DeleteMessageReq),
-    DeleteMessageBatch(DeleteMessageBatchReq),
-    ChangeMessageVisibility(ChangeMessageVisibilityReq),
-    ChangeMessageVisibilityBatch(ChangeMessageVisibilityBatchReq),
-    AddPermission(AddPermissionReq),
-    RemovePermission(RemovePermissionReq),
-    TagQueue(TagQueueReq),
-    UntagQueue(UntagQueueReq),
-    ListQueueTags(ListQueueTagsReq),
-    ListDeadLetterSourceQueues(ListDeadLetterSourceQueuesReq),
-    StartMessageMoveTask(StartMessageMoveTaskReq),
-    CancelMessageMoveTask(CancelMessageMoveTaskReq),
-    ListMessageMoveTasks(ListMessageMoveTasksReq),
-    PeekMessages(PeekMessagesReq),
-    ClaimMessageByCursor(ClaimMessageByCursorReq),
-    SendRedrivenMessage(SendRedrivenMessageReq),
-    SendMessageById(SendMessageByIdReq),
-    GetQueueAuthzInfo { queue_url: String },
+macro_rules! extract_queue_url {
+    (url, $r:ident) => {
+        Some($r.queue_url.as_str())
+    };
+    (msg_url, $r:ident) => {
+        Some($r.message.queue_url.as_str())
+    };
+    (none, $r:ident) => {{
+        let _ = $r;
+        None
+    }};
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SqsRpcResponse {
-    Ack,
-    CreateQueue(CreateQueueResp),
-    GetQueueUrl(GetQueueUrlResp),
-    GetQueueAttributes(GetQueueAttributesResp),
-    ListQueues(ListQueuesResp),
-    SendMessage(SendMessageResp),
-    SendMessageBatch(SendMessageBatchResp),
-    ReceiveMessage(ReceiveMessageResp),
-    DeleteMessageBatch(DeleteMessageBatchResp),
-    ChangeMessageVisibilityBatch(ChangeMessageVisibilityBatchResp),
-    ListQueueTags(ListQueueTagsResp),
-    ListDeadLetterSourceQueues(ListDeadLetterSourceQueuesResp),
-    StartMessageMoveTask(StartMessageMoveTaskResp),
-    CancelMessageMoveTask(CancelMessageMoveTaskResp),
-    ListMessageMoveTasks(ListMessageMoveTasksResp),
-    PeekMessages(PeekMessagesResp),
-    ClaimMessageByCursor(ClaimMessageByCursorResp),
-    GetQueueAuthzInfo(QueueAuthzInfo),
-    ExecutionAdmitted(super::ExecutionAdmission),
-    SqsErr(SqsError),
+macro_rules! collect_resp_variants {
+    (
+        @acc [$($out:tt)*]
+        ($variant:ident, ()) $($rest:tt)*
+    ) => {
+        collect_resp_variants!(@acc [$($out)*] $($rest)*);
+    };
+    (
+        @acc [$($out:tt)*]
+        ($variant:ident, $resp:ty) $($rest:tt)*
+    ) => {
+        collect_resp_variants!(@acc [$($out)* $variant($resp),] $($rest)*);
+    };
+    (@acc [$($out:tt)*]) => {
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum SqsRpcResponse {
+            Ack,
+            $($out)*
+            GetQueueAuthzInfo(QueueAuthzInfo),
+            ExecutionAdmitted(super::ExecutionAdmission),
+            SqsErr(SqsError),
+        }
+    };
 }
+
+macro_rules! define_sqs_rpc_enums {
+    ($(($variant:ident, $method:ident, $req:ty, $resp:tt, $path:literal, $owns_path:literal, $vis:ident, $iam:ident, $is_write:literal, $is_cp:literal, $url_kind:ident, $client_mode:ident),)+) => {
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum SqsRpcRequest {
+            $($variant($req),)+
+            GetQueueAuthzInfo { queue_url: String },
+        }
+
+        impl SqsRpcRequest {
+            /// Exhaustive [`SqsOperation`] tag for this request.
+            #[must_use]
+            pub const fn op(&self) -> SqsOperation {
+                match self {
+                    $(Self::$variant(_) => SqsOperation::$variant,)+
+                    Self::GetQueueAuthzInfo { .. } => SqsOperation::GetQueueAuthzInfo,
+                }
+            }
+
+            /// Internal `:7000` `/v1/sqs/*` RPC route path for this request.
+            #[must_use]
+            pub const fn rpc_path(&self) -> &'static str {
+                self.op().rpc_path()
+            }
+
+            /// Target queue URL when this operation addresses a queue directly by URL.
+            #[must_use]
+            pub fn queue_url(&self) -> Option<&str> {
+                match self {
+                    $(Self::$variant(r) => extract_queue_url!($url_kind, r),)+
+                    Self::GetQueueAuthzInfo { queue_url } => Some(queue_url.as_str()),
+                }
+            }
+        }
+
+        collect_resp_variants!(@acc [] $(($variant, $resp))+);
+    };
+}
+
+crate::for_each_sqs_op!(define_sqs_rpc_enums);
 
 fn encode_sealed<T: Serialize>(kind: u8, value: &T) -> Result<Vec<u8>> {
     let payload = serde_json::to_vec(value)

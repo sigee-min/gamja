@@ -1,10 +1,12 @@
 //! Strongly typed KV table and codec abstractions for `gamja-controller` state.
 
 use super::snapshot::PersistentMap;
-use kv::{AccessGuard, ReadOnlyTable, ReadTransaction, Table, TableDefinition, WriteTransaction};
 use model::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{marker::PhantomData, sync::Arc};
+use volume::kv::{
+    AccessGuard, ReadOnlyTable, ReadTransaction, Table, TableDefinition, WriteTransaction,
+};
 
 #[cfg(test)]
 thread_local! {
@@ -133,7 +135,7 @@ impl<T> TypedKvCodec<T> {
     }
 }
 
-/// Typed descriptor binding a `kv::TableDefinition` name to its [`TypedKvCodec<T>`].
+/// Typed descriptor binding a `volume::kv::TableDefinition` name to its [`TypedKvCodec<T>`].
 pub(crate) struct TypedStoreTable<T> {
     table_name: &'static str,
     codec: TypedKvCodec<T>,
@@ -156,7 +158,7 @@ impl<T> TypedStoreTable<T> {
         }
     }
 
-    /// Underlying `kv::TableDefinition` for raw table registration and range queries.
+    /// Underlying `volume::kv::TableDefinition` for raw table registration and range queries.
     pub(crate) const fn def(&self) -> TableDefinition<'static, &'static [u8], &'static [u8]> {
         TableDefinition::new(self.table_name)
     }
@@ -307,7 +309,7 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let store_path = dir.path().join("typed-test.img");
-        let db = kv::Database::raw(
+        let db = volume::kv::Database::raw(
             open_or_create_store(&store_path, crate::config::MIN_STATE_CAPACITY_BYTES).unwrap(),
             NAMESPACE,
         )

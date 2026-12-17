@@ -1,6 +1,6 @@
 use crate::{format::*, model::*};
 use contracts::files::FileKind;
-use kv::WriteTransaction;
+use volume::kv::WriteTransaction;
 
 pub(crate) fn node_in(tx: &WriteTransaction, inode: u64) -> Result<Node> {
     let table = tx.open_table(NODES).map_err(backend)?;

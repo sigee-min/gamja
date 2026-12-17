@@ -8,15 +8,11 @@ use crate::{
 use model::OrderedMutexGuard;
 mod admission;
 mod commit;
-mod geometry;
-mod mutation;
 mod overlay;
-mod payload;
 mod read;
-mod writer;
 
 pub(super) use admission::KvPageBudget;
-pub use writer::AppendedPageBudgetExceeded;
+pub use commit::AppendedPageBudgetExceeded;
 
 /// RAII resource guard bound to an uncommitted KV transaction's commit boundary.
 ///
@@ -177,5 +173,73 @@ impl Transaction<'_> {
     /// Deterministic recovery-test hook, matching the underlying Group's fault interface.
     pub fn inject_fault(&mut self, fault: Option<FaultInjection>) -> Result<()> {
         self.group.inject_fault(fault)
+    }
+
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.put_if_changed(key, value)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Stage a value and let the tree determine whether it changes the durable root.
+    pub fn put_if_changed(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        let bytes = key
+            .len()
+            .checked_add(value.len())
+            .ok_or(Error::InvalidArgument(
+                "raw mutation length overflow".into(),
+            ))?;
+        self.run(bytes, |transaction| {
+            transaction.overlay.set(transaction.inner, key, Some(value))
+        })
+    }
+
+    pub fn delete(&mut self, key: &[u8]) -> Result<()> {
+        self.run(key.len(), |transaction| {
+            transaction.overlay.set(transaction.inner, key, None)
+        })
+    }
+
+    pub fn append_bytes(&mut self, bytes: &[u8]) -> Result<Address> {
+        self.run(bytes.len(), |transaction| {
+            if bytes.len() > transaction.inner.budget.limits().max_transfer_bytes {
+                return Err(Error::InvalidArgument(
+                    "raw append transfer exceeds configured bound".into(),
+                ));
+            }
+            commit::count_append(
+                &mut transaction.appended_bytes,
+                bytes.len(),
+                transaction.inner.budget.limits().max_write_bytes,
+                commit::appended_budget_exhausted,
+            )?;
+            let address = transaction.group.append_bytes(bytes)?;
+            transaction.dirty = true;
+            Ok(address)
+        })
+    }
+
+    pub fn read_bytes(&mut self, address: Address, output: &mut [u8]) -> Result<()> {
+        self.run(output.len(), |transaction| {
+            if output.len() > transaction.inner.budget.limits().max_transfer_bytes {
+                return Err(Error::InvalidArgument(
+                    "raw read transfer exceeds configured bound".into(),
+                ));
+            }
+            if crate::journal::is_segment_address(address) {
+                return transaction.inner.read_journal_segment(address, output);
+            }
+            transaction.group.read_at(address, output)
+        })
+    }
+
+    /// Read from the published root or an approved journal extent while this writer owns the Store.
+    /// The callback borrows the writer's protection without admitting another read view.
+    pub fn with_committed_payload_reader<T>(
+        &self,
+        read: impl FnOnce(&mut dyn FnMut(Address, &mut [u8]) -> Result<()>) -> Result<T>,
+    ) -> Result<T> {
+        let reader = self.inner.published_reader()?;
+        read(&mut |address, output| super::read::read_payload(self.inner, &reader, address, output))
     }
 }

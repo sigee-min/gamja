@@ -12,8 +12,6 @@ use model::{DatasetId, Error, PreparedReceipt, Result};
 
 /// Catalog metadata key prefix: `\x82branch/<branch_id>`.
 pub const BRANCH_META_PREFIX: &[u8] = b"\x82branch/";
-/// Active generation pin prefix: `\x82branch_pin/<gen_u64_be>/<branch_id>`.
-pub const BRANCH_PIN_PREFIX: &[u8] = b"\x82branch_pin/";
 /// Timestamp-to-generation index prefix: `\x82branch_ts/<ts_ms_u64_be><gen_u64_be>`.
 pub const BRANCH_TS_PREFIX: &[u8] = b"\x82branch_ts/";
 /// Live main forks. Only their generation pins own retention.

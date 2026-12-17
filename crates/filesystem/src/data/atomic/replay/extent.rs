@@ -107,7 +107,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// partial block reads the value selected by this writer's current overlay.
     pub fn stage_approved_write(
         &self,
-        tx: &kv::WriteTransaction<'_>,
+        tx: &volume::kv::WriteTransaction<'_>,
         write: ApprovedWrite,
         mut materialize: impl FnMut(WriteFragment, Option<WriteSource>) -> Result<PreparedReceipt>,
     ) -> Result<()> {
@@ -143,7 +143,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 }
 
 fn write_source(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     node: &Node,
     fragment: &WriteFragment,
     dataset: ::model::DatasetId,

@@ -69,7 +69,7 @@ impl Pool {
         let ready = key(READY, dataset);
         let catalogue = catalogue_key(dataset);
         let names = namespace(dataset);
-        let prefix = kv::Database::native_namespace_prefix(&names)?;
+        let prefix = volume::kv::Database::native_namespace_prefix(&names)?;
         let fence = self.store.get(&outgoing)?;
         if fence.as_deref().is_some_and(|value| value != to) {
             return Err(Error::conflict(
@@ -138,7 +138,7 @@ impl Pool {
         boundary()?;
 
         let source = self.store.snapshot()?;
-        let filesystem = kv::Database::read_from_snapshot(source.try_clone()?, &names)?;
+        let filesystem = volume::kv::Database::read_from_snapshot(source.try_clone()?, &names)?;
         let mut newest = model::OperationId(0);
         filesystem::roots::visit_snapshot_receipts(&filesystem, dataset, &mut |root| {
             newest = newest.max(root.receipt.operation_id);

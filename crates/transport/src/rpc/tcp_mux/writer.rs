@@ -290,7 +290,7 @@ mod tests {
                 Arc::new(QosScheduler::<FrameParts>::new()),
                 Arc::new(CreditGate::new(8192, None)),
             );
-            assert!(gate.try_consume_send_credit(8192) && gate.send_window_bytes() == 0);
+            assert!(gate.try_consume_send_credit(8192) && !gate.try_consume_send_credit(1));
             if !coalesced {
                 sched
                     .push(

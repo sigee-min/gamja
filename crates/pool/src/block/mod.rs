@@ -264,13 +264,13 @@ impl NativeBlockShard {
     /// Store-wide generation pin presence. Only selects the COW write route (pinned generations
     /// need copy-on-write transactions); never a retention root for cold-extent reclamation.
     fn has_any_pins(&self, snap: &volume::Snapshot) -> Result<bool> {
-        self.pin_cache.has_any_pins_with(|| snap_has_pins(snap))
+        self.pin_cache.has_any_pins_snap(snap)
     }
 
     fn store_generation_pinned(&self) -> Result<bool> {
         self.pin_cache.has_any_pins_with(|| {
             let snap = self.store.snapshot()?;
-            snap_has_pins(&snap)
+            ::branch::has_any_branch_pins_snap(&snap)
         })
     }
 
@@ -379,14 +379,6 @@ pub fn active_block_shards(store: &Store) -> Result<Vec<ShardId>> {
         cursor = Some(skip);
     }
     Ok(out)
-}
-
-fn snap_has_pins(snap: &volume::Snapshot) -> Result<bool> {
-    if !snap.may_contain_prefix(::branch::keys::PIN) {
-        return Ok(false);
-    }
-    let scan = snap.scan_prefix(::branch::keys::PIN, None, 1)?;
-    Ok(!scan.entries.is_empty())
 }
 
 #[cfg(test)]

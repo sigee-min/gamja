@@ -4,6 +4,7 @@ use super::{
     ControllerClient, MAX_CTRL_REPLY_BYTES,
     delivery::{Replay, SeedEvent, deliver},
 };
+use crate::control::RouteTarget;
 use crate::{
     bootstrap::parse_https_origin,
     rpc::{http_ctrl::HttpCtrlClient, http_json::decode_domain_error},
@@ -43,7 +44,7 @@ impl ConsensusPeerClient {
         req: &VoteRequest,
         timeout: Duration,
     ) -> Result<VoteReply> {
-        self.post_json(peer_origin, "/v1/ctrl/consensus/vote", req, timeout)
+        self.post_json(peer_origin, ctrl_route!(ConsensusVote), req, timeout)
     }
 
     /// Direct single-peer consensus heartbeat RPC used between `gamja-controller` peers.
@@ -53,7 +54,7 @@ impl ConsensusPeerClient {
         req: &ConsensusHeartbeat,
         timeout: Duration,
     ) -> Result<ConsensusHeartbeatReply> {
-        self.post_json(peer_origin, "/v1/ctrl/consensus/heartbeat", req, timeout)
+        self.post_json(peer_origin, ctrl_route!(ConsensusHeartbeat), req, timeout)
     }
 
     /// Direct follower-to-leader ReadIndex RPC using the same keep-alive peer client.
@@ -63,7 +64,7 @@ impl ConsensusPeerClient {
         req: &ReadIndexRequest,
         timeout: Duration,
     ) -> Result<ReadIndexReply> {
-        self.post_json(peer_origin, "/v1/ctrl/consensus/read-index", req, timeout)
+        self.post_json(peer_origin, ctrl_route!(ConsensusReadIndex), req, timeout)
     }
 
     /// Direct single-peer controller quorum log replication RPC over `:7443` HTTPS mTLS.
@@ -73,21 +74,21 @@ impl ConsensusPeerClient {
         batch: &ReplicatedBatch,
         timeout: Duration,
     ) -> Result<ReplicateReply> {
-        self.post_json(peer_origin, "/v1/ctrl/consensus/replicate", batch, timeout)
+        self.post_json(peer_origin, ctrl_route!(ConsensusReplicate), batch, timeout)
     }
 
     fn post_json<Req: Serialize, Resp: DeserializeOwned>(
         &self,
         peer_origin: &str,
-        path: &str,
+        route: RouteTarget,
         req: &Req,
         timeout: Duration,
     ) -> Result<Resp> {
         let origin = normalize_origin(peer_origin)?;
         let payload = serde_json::to_vec(req).map_err(Error::backend)?;
-        let resp = self
-            .http
-            .post_json(&origin, path, payload, MAX_CTRL_REPLY_BYTES, timeout)?;
+        let resp =
+            self.http
+                .post_json(&origin, route.path, payload, MAX_CTRL_REPLY_BYTES, timeout)?;
         if resp.status != 200 {
             return Err(decode_domain_error(resp.status, &resp.body));
         }
@@ -97,21 +98,28 @@ impl ConsensusPeerClient {
 }
 
 impl ControllerClient {
-    /// Mutating controller request: replayed on another seed only after a
-    /// definite non-delivery ([`Replay::AtMostOnce`]).
-    pub(crate) fn post_json<Req: Serialize, Resp: DeserializeOwned>(
+    /// JSON controller request using the route's canonical path and replay semantics.
+    pub(crate) fn call_json<Req: Serialize, Resp: DeserializeOwned>(
         &self,
-        path: &str,
+        route: RouteTarget,
         req: &Req,
         timeout_override: Option<Duration>,
     ) -> Result<Resp> {
-        self.request_json(path, req, timeout_override, Replay::AtMostOnce)
+        self.request_json(route.path, req, timeout_override, route.replay)
+    }
+
+    /// Empty-body JSON controller request (`{}`) using the route's canonical path and replay semantics.
+    pub(crate) fn call_json_empty<Resp: DeserializeOwned>(
+        &self,
+        route: RouteTarget,
+    ) -> Result<Resp> {
+        self.call_json(route, &serde_json::json!({}), None)
     }
 
     /// Mutating controller request carrying an explicit client idempotency `request_id`.
-    pub(crate) fn post_json_with_request_id<Req: Serialize, Resp: DeserializeOwned>(
+    pub(crate) fn call_json_with_request_id<Req: Serialize, Resp: DeserializeOwned>(
         &self,
-        path: &str,
+        route: RouteTarget,
         req: &Req,
         request_id: &str,
         timeout_override: Option<Duration>,
@@ -126,17 +134,7 @@ impl ControllerClient {
             serde_json::Value::String(request_id.to_owned()),
         );
         let payload = serde_json::to_vec(&val).map_err(Error::backend)?;
-        self.request_payload(path, payload, timeout_override, Replay::AtMostOnce)
-    }
-
-    /// Read-only or convergent controller request ([`Replay::Idempotent`]).
-    pub(crate) fn query_json<Req: Serialize, Resp: DeserializeOwned>(
-        &self,
-        path: &str,
-        req: &Req,
-        timeout_override: Option<Duration>,
-    ) -> Result<Resp> {
-        self.request_json(path, req, timeout_override, Replay::Idempotent)
+        self.request_payload(route.path, payload, timeout_override, route.replay)
     }
 
     fn request_json<Req: Serialize, Resp: DeserializeOwned>(
@@ -562,10 +560,11 @@ mod tests {
             &pair.cli_key,
         )?;
         let err = client
-            .post_json::<_, serde_json::Value>(
+            .request_json::<_, serde_json::Value>(
                 "/v1/ctrl/mutate",
                 &serde_json::json!({"op": 1}),
                 None,
+                Replay::AtMostOnce,
             )
             .expect_err("503 OutcomeUnknown must stay sticky and never fail over");
         assert!(matches!(err, Error::OutcomeUnknown(_)), "{err:?}");
@@ -589,10 +588,11 @@ mod tests {
             &pair.cli_key,
         )?;
         let err = client_drop
-            .post_json::<_, serde_json::Value>(
+            .request_json::<_, serde_json::Value>(
                 "/v1/ctrl/mutate",
                 &serde_json::json!({"op": 2}),
                 None,
+                Replay::AtMostOnce,
             )
             .expect_err("post-send drop must stay OutcomeUnknown and never fail over");
         assert!(matches!(err, Error::OutcomeUnknown(_)), "{err:?}");
@@ -615,8 +615,12 @@ mod tests {
             &pair.cli_cert,
             &pair.cli_key,
         )?;
-        let ok: serde_json::Value =
-            client_redir.post_json("/v1/ctrl/mutate", &serde_json::json!({"op": 3}), None)?;
+        let ok: serde_json::Value = client_redir.request_json(
+            "/v1/ctrl/mutate",
+            &serde_json::json!({"op": 3}),
+            None,
+            Replay::AtMostOnce,
+        )?;
         assert_eq!(ok["ok"], true);
         assert_eq!(hits_redir.load(Ordering::SeqCst), 1);
         assert_eq!(hits_r2.load(Ordering::SeqCst), 1);
@@ -632,8 +636,8 @@ mod tests {
             &pair.cli_cert,
             &pair.cli_key,
         )?;
-        let ok2: serde_json::Value = client_refused.post_json_with_request_id(
-            "/v1/ctrl/mutate",
+        let ok2: serde_json::Value = client_refused.call_json_with_request_id(
+            ctrl_route!(AdminExecute),
             &serde_json::json!({"op": 4}),
             "req-failover-4",
             None,

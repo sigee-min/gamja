@@ -7,27 +7,26 @@
 //! - Groups: `pk = "GROUP#root#{id}"`, `sk = "META"`, `entity_kind = "GROUP"`, `entity_sk = "root#{id}"`,
 //!   `gsi_tenant_group_pk = "root#{display_name}"`, JSON `payload` compatible with `GroupRecord`.
 //! - SCIM Tokens: `pk = "SCIM_TOKEN"`, `sk = stable slot key`, JSON `payload` (`ScimTokenRecord`).
-//!
-//! Zero `ScanReq` operations and zero `"__*"` magic keys: all list operations run indexed
-//! `QueryReq`s (`gsi_kind` for users/groups and base PK `SCIM_TOKEN` for tokens).
 
-#[cfg(any(feature = "scim-admin", test))]
-mod creation;
 mod rows;
-mod users;
 
 #[cfg(any(feature = "scim-admin", test))]
-use self::rows::{IdpGroupRow, IdpUserRow};
-use self::rows::{absent_condition, decode_payload, extract_rev, rev_condition};
+use self::rows::IdpGroupRow;
+use self::rows::{
+    DirectoryState, IdpUserRow, absent_condition, decode_payload, directory_state, extract_rev,
+    rev_condition, scim_enrichment_from_user, scim_lookup_pks,
+};
 pub use self::rows::{
     append_scim_lookup_actions, ensure_scim_lookup_index_ready, next_user_revocation_gen,
     scim_lookup_pks_for, user_row_condition,
 };
 #[cfg(any(feature = "scim-admin", test))]
 use super::types::ScimGroupRecord;
-use super::types::ScimTokenRecord;
-#[cfg(test)]
-use super::types::ScimUserRecord;
+use super::{
+    directory::matches_scim_user,
+    types::{ScimEnrichment, ScimTokenRecord, ScimUserRecord},
+};
+use crate::identity::Identity;
 #[cfg(any(feature = "scim-admin", test))]
 use contracts::table::DeleteItemReq;
 use contracts::table::{
@@ -37,9 +36,9 @@ use contracts::table::{
 };
 use model::{ChunkId, Error, Result};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -106,6 +105,226 @@ impl IdpDirectoryStore {
         Ok(Some(tid))
     }
 
+    fn get_user_row(&self, id: &str) -> Result<Option<(IdpUserRow, String)>> {
+        let Some(tid) = self.resolve_table_id_for_read()? else {
+            return Ok(None);
+        };
+        let pk = contracts::directory::primary_key("USER", SCIM_TENANT, id);
+        let Some(item) = self.get_item(tid, &pk, SK_META)? else {
+            return Ok(None);
+        };
+        let Some(AttributeValue::S(payload)) = item.get("payload") else {
+            return Err(Error::Corruption("missing user payload".into()));
+        };
+        Ok(Some((decode_payload(&item)?, payload.clone())))
+    }
+
+    pub(crate) fn get_user(&self, id: &str) -> Result<Option<(ScimUserRecord, String)>> {
+        Ok(self
+            .get_user_row(id)?
+            .map(|(row, raw)| (row.into_scim(), raw)))
+    }
+
+    pub(crate) fn list_users(&self, max_items: usize) -> Result<Vec<ScimUserRecord>> {
+        let mut users = Vec::new();
+        self.visit_users(max_items, |page| users.extend(page))?;
+        Ok(users)
+    }
+
+    pub(in crate::scim) fn visit_users(
+        &self,
+        limit: usize,
+        visit: impl FnMut(Vec<ScimUserRecord>),
+    ) -> Result<()> {
+        self.visit_kind(
+            KIND_USER,
+            limit,
+            |r: IdpUserRow| (r.tenant == SCIM_TENANT).then(|| r.into_scim()),
+            visit,
+        )
+    }
+
+    #[cfg(any(feature = "scim-admin", test))]
+    pub(in crate::scim) fn create_user(
+        &self,
+        user_name: &str,
+        quota: u64,
+        build: impl FnOnce() -> Result<ScimUserRecord>,
+    ) -> Result<Option<ScimUserRecord>> {
+        create_record(
+            self.list_users(4096)?,
+            |u| u.user_name == user_name,
+            quota,
+            build,
+            |user| self.put_user_row(&IdpUserRow::from_scim(user, None)?, None),
+        )
+    }
+
+    pub(crate) fn update_user(&self, user: &ScimUserRecord, expected_payload: &str) -> Result<()> {
+        let (existing, raw) = self.get_user_row(&user.id)?.ok_or(Error::NotFound)?;
+        if raw != expected_payload {
+            return Err(Error::Conflict("concurrent user update conflict".into()));
+        }
+        let row = IdpUserRow::from_scim(user, Some(existing.clone()))?;
+        self.put_user_row(&row, Some((&existing, &raw)))
+    }
+
+    #[cfg(any(feature = "scim-admin", test))]
+    pub(crate) fn delete_user(&self, id: &str, expected_payload: &str) -> Result<()> {
+        let tid = self.table_id()?;
+        let (existing, raw) = self.get_user_row(id)?.ok_or(Error::NotFound)?;
+        if raw != expected_payload {
+            return Err(Error::Conflict("concurrent user delete conflict".into()));
+        }
+        let pk = contracts::directory::primary_key("USER", SCIM_TENANT, id);
+        let mut actions = vec![Arc::new(TransactWriteAction::Delete {
+            table_id: tid,
+            key: TableKey {
+                pk: KeyScalar::String(pk),
+                sk: Some(KeyScalar::String(SK_META.to_owned())),
+            },
+            condition: Some(user_row_condition(Some(&raw))),
+        })];
+        append_scim_lookup_actions(
+            tid,
+            &existing.user_id,
+            &BTreeSet::new(),
+            &scim_lookup_pks(&existing),
+            &mut actions,
+        )?;
+        self.tables.tables().transact_write(&TransactWriteReq {
+            client_request_token: None,
+            items: actions,
+        })?;
+        Ok(())
+    }
+
+    fn put_user_row(&self, row: &IdpUserRow, prev: Option<(&IdpUserRow, &str)>) -> Result<()> {
+        let tid = self.table_id()?;
+        let condition = Some(user_row_condition(prev.map(|(_, raw)| raw)));
+        let payload = serde_json::to_string(row).map_err(Error::backend)?;
+        let pk = contracts::directory::primary_key("USER", &row.tenant, &row.user_id);
+        let mut item = BTreeMap::from([
+            ("pk".to_owned(), AttributeValue::S(pk)),
+            ("sk".to_owned(), AttributeValue::S(SK_META.to_owned())),
+            (
+                "entity_kind".to_owned(),
+                AttributeValue::S(KIND_USER.to_owned()),
+            ),
+            (
+                "entity_sk".to_owned(),
+                AttributeValue::S(contracts::directory::index_key(&row.tenant, &row.user_id)),
+            ),
+            ("payload".to_owned(), AttributeValue::S(payload)),
+        ]);
+        if !row.email.is_empty() {
+            item.insert(
+                "gsi_email_pk".to_owned(),
+                AttributeValue::S(contracts::directory::index_key(&row.tenant, &row.email)),
+            );
+        }
+        PutItemReq {
+            table_id: tid,
+            item: item.clone(),
+            condition: condition.clone(),
+            return_values: ReturnValues::None,
+        }
+        .validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
+
+        let old_pks = prev
+            .map(|(row, _)| scim_lookup_pks(row))
+            .unwrap_or_default();
+        let new_pks = scim_lookup_pks(row);
+        let mut actions = Vec::with_capacity(1 + new_pks.len() + old_pks.len());
+        actions.push(Arc::new(TransactWriteAction::Put {
+            table_id: tid,
+            item,
+            condition,
+        }));
+        append_scim_lookup_actions(tid, &row.user_id, &new_pks, &old_pks, &mut actions)?;
+        self.tables.tables().transact_write(&TransactWriteReq {
+            client_request_token: None,
+            items: actions,
+        })?;
+        Ok(())
+    }
+
+    /// Strongly consistent (`consistent_read: true`) authoritative user status lookup.
+    pub(crate) fn lookup_user_live(&self, identity: &Identity) -> Result<Option<ScimEnrichment>> {
+        let inactive_stub = || ScimEnrichment {
+            user_id: identity.subject.clone(),
+            active: false,
+            revocation_gen: 0,
+            display_name: None,
+            email: None,
+            groups: Vec::new(),
+            roles: Vec::new(),
+        };
+        let Some(tid) = self.resolve_table_id_for_read()? else {
+            return Ok(identity.tenant.is_some().then(inactive_stub));
+        };
+
+        if let Some(tenant) = identity.tenant.as_deref() {
+            let pk = contracts::directory::primary_key("USER", tenant, &identity.subject);
+            let Some(item) = self.get_item(tid, &pk, SK_META)? else {
+                return Ok(Some(inactive_stub()));
+            };
+            let row: IdpUserRow = decode_payload(&item)?;
+            return Ok(Some(scim_enrichment_from_user(&row.into_scim())));
+        }
+
+        if directory_state(self.tables.tables().as_ref(), tid)? == DirectoryState::Empty {
+            return Ok(None);
+        }
+
+        let mut candidate_ids = BTreeSet::new();
+        let mut lookup_pks = vec![
+            contracts::directory::lookup_external(&identity.subject),
+            contracts::directory::lookup_name(&identity.subject),
+        ];
+        if let Some(email) = identity.email.as_deref().filter(|e| !e.is_empty()) {
+            lookup_pks.push(contracts::directory::lookup_email(email));
+        }
+        for pk in &lookup_pks {
+            self.query_pk(tid, pk, usize::MAX, 64, |item| {
+                if let Some(AttributeValue::S(uid)) = item.get("sk")
+                    && !uid.is_empty()
+                {
+                    candidate_ids.insert(uid.clone());
+                }
+                Ok(())
+            })?;
+        }
+        candidate_ids.insert(identity.subject.clone());
+
+        let mut active_match: Option<ScimEnrichment> = None;
+        for user_id in candidate_ids {
+            let pk = contracts::directory::primary_key("USER", SCIM_TENANT, &user_id);
+            let Some(item) = self.get_item(tid, &pk, SK_META)? else {
+                continue;
+            };
+            let row: IdpUserRow = decode_payload(&item)?;
+            if row.tenant != SCIM_TENANT {
+                continue;
+            }
+            let rec = row.into_scim();
+            if !matches_scim_user(&rec, identity) && rec.id != identity.subject {
+                continue;
+            }
+            let enrichment = scim_enrichment_from_user(&rec);
+            if !enrichment.active {
+                return Ok(Some(enrichment));
+            }
+            match &mut active_match {
+                Some(best) => {
+                    best.revocation_gen = best.revocation_gen.max(enrichment.revocation_gen)
+                }
+                None => active_match = Some(enrichment),
+            }
+        }
+        Ok(active_match)
+    }
+
     #[cfg(any(feature = "scim-admin", test))]
     pub(crate) fn get_group(&self, id: &str) -> Result<Option<(ScimGroupRecord, Option<Vec<u8>>)>> {
         let Some((row, rev)) = self.get_row::<IdpGroupRow>(KIND_GROUP, id)? else {
@@ -133,6 +352,25 @@ impl IdpDirectoryStore {
             |r: IdpGroupRow| (r.tenant == SCIM_TENANT).then(|| r.into_scim()),
             visit,
         )
+    }
+
+    #[cfg(any(feature = "scim-admin", test))]
+    pub(in crate::scim) fn create_group(
+        &self,
+        group: &ScimGroupRecord,
+        quota: u64,
+    ) -> Result<bool> {
+        create_record(
+            self.list_groups(512)?,
+            |g| g.display_name == group.display_name,
+            quota,
+            || Ok(()),
+            |()| {
+                let row = IdpGroupRow::from_scim(group, None);
+                self.put_group_row(&group.id, &row, Some(absent_condition()))
+            },
+        )
+        .map(|created| created.is_some())
     }
 
     #[cfg(any(feature = "scim-admin", test))]
@@ -193,43 +431,18 @@ impl IdpDirectoryStore {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
-        let mut cursor = None;
-        loop {
-            let resp = self.tables.tables().query(&QueryReq {
-                table_id: tid,
-                index_name: None,
-                key_condition: KeyCondition {
-                    expression: "pk = :pk".to_owned(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([(
-                        ":pk".to_owned(),
-                        AttributeValue::S(PK_SCIM_TOKEN.to_owned()),
-                    )]),
-                },
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                scan_index_forward: true,
-                limit: max_items.saturating_sub(out.len()).clamp(1, 128),
-                exclusive_start_key: cursor,
-            })?;
-            for item in resp.items {
-                let Some(AttributeValue::S(key)) = item.get("sk") else {
-                    return Err(Error::Corruption("missing SCIM token key".into()));
-                };
-                out.push(TokenSlot {
-                    key: key.clone(),
-                    record: decode_payload(&item)?,
-                    rev: extract_rev(&item)
-                        .ok_or_else(|| Error::Corruption("missing SCIM token revision".into()))?,
-                });
-            }
-            if resp.last_evaluated_key.is_none() || out.len() >= max_items {
-                break;
-            }
-            cursor = resp.last_evaluated_key;
-        }
+        self.query_pk(tid, PK_SCIM_TOKEN, max_items, 128, |item| {
+            let Some(AttributeValue::S(key)) = item.get("sk") else {
+                return Err(Error::Corruption("missing SCIM token key".into()));
+            };
+            out.push(TokenSlot {
+                key: key.clone(),
+                record: decode_payload(&item)?,
+                rev: extract_rev(&item)
+                    .ok_or_else(|| Error::Corruption("missing SCIM token revision".into()))?,
+            });
+            Ok(())
+        })?;
         Ok(out)
     }
 
@@ -285,6 +498,48 @@ impl IdpDirectoryStore {
             ("rev".to_owned(), AttributeValue::B(rev)),
         ]);
         self.put_item(tid, item, condition)
+    }
+
+    fn query_pk(
+        &self,
+        table_id: TableId,
+        pk: &str,
+        max_items: usize,
+        page_size: usize,
+        mut on_item: impl FnMut(Item) -> Result<()>,
+    ) -> Result<()> {
+        let mut cursor = None;
+        let mut seen = 0usize;
+        while seen < max_items {
+            let resp = self.tables.tables().query(&QueryReq {
+                table_id,
+                index_name: None,
+                key_condition: KeyCondition {
+                    expression: "pk = :pk".to_owned(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([(
+                        ":pk".to_owned(),
+                        AttributeValue::S(pk.to_owned()),
+                    )]),
+                },
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: true,
+                scan_index_forward: true,
+                limit: max_items.saturating_sub(seen).clamp(1, page_size),
+                exclusive_start_key: cursor,
+            })?;
+            for item in resp.items {
+                seen += 1;
+                on_item(item)?;
+            }
+            if resp.last_evaluated_key.is_none() {
+                break;
+            }
+            cursor = resp.last_evaluated_key;
+        }
+        Ok(())
     }
 
     #[cfg(any(feature = "scim-admin", test))]
@@ -411,7 +666,26 @@ impl IdpDirectoryStore {
     }
 }
 
-#[cfg(test)]
-mod pagination;
+/// A single listing supplies duplicate and quota checks in order:
+/// duplicate (`Ok(None)`) -> build/validate record -> quota -> write (`Ok(Some(record))`).
+#[cfg(any(feature = "scim-admin", test))]
+fn create_record<T, R>(
+    current: Vec<T>,
+    duplicate: impl FnMut(&T) -> bool,
+    quota: u64,
+    build: impl FnOnce() -> Result<R>,
+    write: impl FnOnce(&R) -> Result<()>,
+) -> Result<Option<R>> {
+    if current.iter().any(duplicate) {
+        return Ok(None);
+    }
+    let record = build()?;
+    if current.len() as u64 >= quota {
+        return Err(Error::resource_exhausted("authority record quota reached"));
+    }
+    write(&record)?;
+    Ok(Some(record))
+}
+
 #[cfg(test)]
 mod tests;

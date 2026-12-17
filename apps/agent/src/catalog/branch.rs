@@ -8,13 +8,13 @@ use contracts::{
     puts::VerifiedBufferedPut,
     shard::ReadReply,
 };
+use filesystem::objects::{
+    BranchedObjectService, ObjectBranchStore, ObjectBranchView, decode_branch_object_key,
+    encode_branch_object_key,
+};
 use model::{
     DatasetId, Error, ObjectCondition, ObjectInfo, ObjectMutation, ObjectPage, PreparedReceipt,
     Result,
-};
-use objects::{
-    BranchedObjectService, ObjectBranchStore, ObjectBranchView, decode_branch_object_key,
-    encode_branch_object_key,
 };
 use parking_lot::Mutex;
 use pool::{

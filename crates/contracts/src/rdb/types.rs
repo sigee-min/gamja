@@ -37,7 +37,7 @@ impl RdbIsolationLevel {
     }
 }
 
-pub use crate::sql_value::{RdbColumnType, RdbValue, format_uuid};
+pub use crate::sql_value::{RdbColumnType, RdbValue, format_uuid, parse_timestamp_text};
 
 /// Result column metadata matching PostgreSQL `RowDescription` fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -208,33 +208,19 @@ impl Authority {
         counters: Vec<CounterStripeUpdate>,
         changes: Vec<AuthRecordMutation>,
     ) -> Result<()> {
-        let permit = self
-            .state_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::ResourceExhausted("authority state workers busy".into()))?;
         let store = self.records.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+        self.run_state_blocking("authority state worker failed", move || {
             store.apply_with_counters(&counters, &changes)
         })
         .await
-        .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))?
     }
 
     async fn load_stripes(&self, kind: Kind) -> Result<[CounterStripeState; COUNTER_STRIPES]> {
-        let permit = self
-            .state_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::ResourceExhausted("authority state workers busy".into()))?;
         let store = self.records.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+        self.run_state_blocking("authority state worker failed", move || {
             load_kind_stripes(&store, kind)
         })
         .await
-        .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))?
     }
 
     pub(crate) fn policy_generation(&self) -> u64 {
@@ -253,6 +239,40 @@ impl Authority {
             return Ok(());
         }
         self.apply_with_counters(updates, Vec::new()).await
+    }
+
+    async fn try_create_on_stripe(
+        &self,
+        counter: CounterStripeUpdate,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<bool> {
+        match self
+            .apply_with_counters(
+                vec![counter],
+                vec![AuthRecordMutation::put(
+                    key.to_owned(),
+                    RecordCondition::Missing,
+                    bytes.to_vec(),
+                )],
+            )
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(Error::Conflict(_)) => {
+                if self.load(key.to_owned(), MAX_RECORD).await?.is_some() {
+                    return Err(Error::Conflict("authority record already exists".into()));
+                }
+                Ok(false)
+            }
+            Err(error @ Error::OutcomeUnknown(_)) => {
+                if self.load(key.to_owned(), MAX_RECORD).await?.as_deref() == Some(bytes) {
+                    return Ok(true);
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) async fn create_counted<T: Serialize>(
@@ -279,44 +299,24 @@ impl Authority {
         let preferred = stripe_for_key(kind, &key, active);
         let mut pruned_expired = false;
 
-        // Fast path: 0-read single-stripe conditional update within static fair-share bounds.
-        // Enforces `cnt <= fast_cap - 1 AND lim = limit AND draining = 0 AND policy_gen = expected_gen`.
-        let fast_cap = stripe_cap(limit, active, preferred);
-        match self
-            .apply_with_counters(
-                vec![CounterStripeUpdate::increment(
-                    stripe_pk(kind, preferred),
-                    fast_cap - 1,
-                    limit,
-                    expected_gen,
-                )],
-                vec![AuthRecordMutation::put(
-                    key.clone(),
-                    RecordCondition::Missing,
-                    bytes.clone(),
-                )],
+        let increment = |stripe: usize| {
+            CounterStripeUpdate::increment(
+                stripe_pk(kind, stripe),
+                stripe_cap(limit, active, stripe) - 1,
+                limit,
+                expected_gen,
             )
-            .await
+        };
+
+        // Fast path: 0-read single-stripe conditional update within static fair-share bounds.
+        if self
+            .try_create_on_stripe(increment(preferred), &key, &bytes)
+            .await?
         {
-            Ok(()) => return Ok(()),
-            Err(Error::Conflict(_)) => {
-                if self.load(key.clone(), MAX_RECORD).await?.is_some() {
-                    return Err(Error::Conflict("authority record already exists".into()));
-                }
-            }
-            Err(error @ Error::OutcomeUnknown(_)) => {
-                if self.load(key.clone(), MAX_RECORD).await?.as_deref() == Some(bytes.as_slice()) {
-                    return Ok(());
-                }
-                return Err(error);
-            }
-            Err(error) => return Err(error),
+            return Ok(());
         }
 
-        // Slow/contention/drain-exit path: read all stripes for `kind` in one consistent BatchGet,
-        // verify our policy generation is still authoritative (rejecting stale writers fail-closed),
-        // enforce exact total capacity, prune expired records once if full, atomically exit
-        // draining state while preserving `(limit, expected_gen)`, and charge a free stripe.
+        // Slow/contention/drain-exit path: read all stripes for `kind` in one consistent BatchGet.
         for attempt in 0..MAX_COUNTER_RETRIES {
             let stripes = self.load_stripes(kind).await?;
             let Some(policy) = durable_policy(&stripes)? else {
@@ -362,43 +362,46 @@ impl Authority {
                     "authority record limit reached".into(),
                 ));
             };
-            let cap = stripe_cap(limit, active, chosen);
-            match self
-                .apply_with_counters(
-                    vec![CounterStripeUpdate::increment(
-                        stripe_pk(kind, chosen),
-                        cap - 1,
-                        limit,
-                        expected_gen,
-                    )],
-                    vec![AuthRecordMutation::put(
-                        key.clone(),
-                        RecordCondition::Missing,
-                        bytes.clone(),
-                    )],
-                )
-                .await
+            if self
+                .try_create_on_stripe(increment(chosen), &key, &bytes)
+                .await?
             {
-                Ok(()) => return Ok(()),
-                Err(Error::Conflict(_)) => {
-                    if self.load(key.clone(), MAX_RECORD).await?.is_some() {
-                        return Err(Error::Conflict("authority record already exists".into()));
-                    }
-                }
-                Err(error @ Error::OutcomeUnknown(_)) => {
-                    if self.load(key.clone(), MAX_RECORD).await?.as_deref()
-                        == Some(bytes.as_slice())
-                    {
-                        return Ok(());
-                    }
-                    return Err(error);
-                }
-                Err(error) => return Err(error),
+                return Ok(());
             }
         }
         Err(Error::ResourceExhausted(
             "authority counter contention".into(),
         ))
+    }
+
+    async fn try_delete_on_stripe(
+        &self,
+        kind: Kind,
+        stripe: usize,
+        key: &str,
+        raw: &[u8],
+        rev: ChunkId,
+    ) -> Result<bool> {
+        match self
+            .apply_with_counters(
+                vec![CounterStripeUpdate::decrement(stripe_pk(kind, stripe))],
+                vec![AuthRecordMutation::delete(
+                    key,
+                    RecordCondition::Revision(rev),
+                )],
+            )
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(Error::Conflict(_)) => match self.load(key.into(), MAX_RECORD).await? {
+                None => Err(Error::Conflict("authority record already consumed".into())),
+                Some(current) if current.as_slice() != raw => {
+                    Err(Error::Conflict("authority record modified".into()))
+                }
+                Some(_) => Ok(false),
+            },
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) async fn delete_counted(&self, kind: Kind, key: &str, raw: &[u8]) -> Result<()> {
@@ -407,27 +410,11 @@ impl Authority {
         let rev = ChunkId::from_bytes(raw);
 
         // Fast path: 0-read single-stripe decrement paired atomically with the record delete.
-        match self
-            .apply_with_counters(
-                vec![CounterStripeUpdate::decrement(stripe_pk(kind, preferred))],
-                vec![AuthRecordMutation::delete(
-                    key,
-                    RecordCondition::Revision(rev),
-                )],
-            )
-            .await
+        if self
+            .try_delete_on_stripe(kind, preferred, key, raw, rev)
+            .await?
         {
-            Ok(()) => return Ok(()),
-            Err(Error::Conflict(_)) => match self.load(key.into(), MAX_RECORD).await? {
-                None => {
-                    return Err(Error::Conflict("authority record already consumed".into()));
-                }
-                Some(current) if current.as_slice() != raw => {
-                    return Err(Error::Conflict("authority record modified".into()));
-                }
-                Some(_) => {}
-            },
-            Err(error) => return Err(error),
+            return Ok(());
         }
 
         // Slow path: find any non-zero stripe across all stripes (draining out-of-range stripes first).
@@ -446,27 +433,11 @@ impl Authority {
                 }
                 return Err(Error::Corruption("authority count underflow".into()));
             };
-            match self
-                .apply_with_counters(
-                    vec![CounterStripeUpdate::decrement(stripe_pk(kind, chosen))],
-                    vec![AuthRecordMutation::delete(
-                        key,
-                        RecordCondition::Revision(rev),
-                    )],
-                )
-                .await
+            if self
+                .try_delete_on_stripe(kind, chosen, key, raw, rev)
+                .await?
             {
-                Ok(()) => return Ok(()),
-                Err(Error::Conflict(_)) => match self.load(key.into(), MAX_RECORD).await? {
-                    None => {
-                        return Err(Error::Conflict("authority record already consumed".into()));
-                    }
-                    Some(current) if current.as_slice() != raw => {
-                        return Err(Error::Conflict("authority record modified".into()));
-                    }
-                    Some(_) => {}
-                },
-                Err(error) => return Err(error),
+                return Ok(());
             }
         }
         Err(Error::ResourceExhausted(
@@ -480,19 +451,12 @@ impl Authority {
         after: Option<String>,
         limit: usize,
     ) -> Result<crate::table_store::AuthKeyPage> {
-        let permit = self
-            .state_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::ResourceExhausted("authority state workers busy".into()))?;
         let store = self.records.clone();
         let prefix = prefix.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+        self.run_state_blocking("authority list worker failed", move || {
             store.list(&prefix, after.as_deref(), limit)
         })
         .await
-        .map_err(|_| Error::ResourceExhausted("authority list worker failed".into()))?
     }
 
     pub(crate) async fn list_records<T: DeserializeOwned + Send + 'static>(

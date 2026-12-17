@@ -1,12 +1,129 @@
 //! Init-volume readiness verification and workload PKI enrollment checks for `gamja up`.
 
 use super::{
-    pki_check::PkiVerification,
     runner::{ComposeContext, ComposeRunner, ProjectVolume, VolumeInitState},
     spec::{InitSpec, InitTargetKind, ServiceSpec, StackProfile},
 };
+use contracts::controller::PeerRole;
 use model::{Error, Result, crypto::ct_eq_32};
-use std::collections::BTreeMap;
+use pki::{cert_not_after_unix_secs, cert_pem_sha256_pin, parse_cert_chain, peer_principal};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs, path::Path};
+
+/// Result of validating a PKI triplet against an expected cluster CA pin, role, and `node_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "detail", rename_all = "snake_case")]
+pub enum PkiVerification {
+    Valid,
+    Unusable(String),
+    Mismatched(String),
+}
+
+/// Validate a PKI triplet (`ca.crt`, `tls.crt`, `tls.key`) against an expected Root CA SHA-256
+/// pin, `PeerRole`, and `node_id`, aligned with `transport::bootstrap::load_committed_pki`.
+pub fn verify_pki_identity(
+    ca_pem: &[u8],
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    expected_ca_pin: &[u8; 32],
+    expected_role: PeerRole,
+    expected_node_id: &str,
+) -> PkiVerification {
+    let Ok(certs) = parse_cert_chain(cert_pem) else {
+        return PkiVerification::Unusable("leaf certificate chain PEM is invalid".to_owned());
+    };
+    let Some(leaf) = certs.first() else {
+        return PkiVerification::Unusable("leaf certificate chain is empty".to_owned());
+    };
+    if cert_not_after_unix_secs(leaf.as_ref()).is_err() {
+        return PkiVerification::Unusable("leaf certificate expiry could not be parsed".to_owned());
+    }
+    if pki::tls::client(ca_pem, cert_pem, key_pem).is_err() {
+        return PkiVerification::Unusable(
+            "certificate, private key, or CA bundle cannot form a valid mTLS identity".to_owned(),
+        );
+    }
+    if let Err(err) = pki::tls::verify_pinned_client_cert_chain(
+        ca_pem,
+        expected_ca_pin,
+        cert_pem,
+        model::time::now_secs(),
+    ) {
+        return PkiVerification::Mismatched(format!(
+            "leaf certificate failed cryptographic chain or validity verification: {err}"
+        ));
+    }
+    let Ok(principal) = peer_principal(cert_pem) else {
+        return PkiVerification::Mismatched(
+            "leaf certificate is missing a valid Gamja SPIFFE principal".to_owned(),
+        );
+    };
+    if principal.role != expected_role || principal.node_id != expected_node_id {
+        return PkiVerification::Mismatched(format!(
+            "leaf certificate identity `{}:{}` does not match expected `{}:{}`",
+            principal.role.as_str(),
+            principal.node_id,
+            expected_role.as_str(),
+            expected_node_id
+        ));
+    }
+    PkiVerification::Valid
+}
+
+pub fn verify_committed_pki_dir(
+    pki_dir: &Path,
+    expected_ca_pin: &[u8; 32],
+    expected_role: PeerRole,
+    expected_node_id: &str,
+) -> Result<PkiVerification> {
+    let Some(material) = transport::bootstrap::load_committed_pki(pki_dir)? else {
+        return Ok(PkiVerification::Unusable(
+            "no committed usable PKI generation".to_owned(),
+        ));
+    };
+    Ok(verify_pki_identity(
+        &material.ca_pem,
+        &material.cert_pem,
+        &material.key_pem,
+        expected_ca_pin,
+        expected_role,
+        expected_node_id,
+    ))
+}
+
+pub fn verify_controller_volume_dir(dir: &Path) -> Result<VolumeInitState> {
+    if fs::read_dir(dir)?.next().is_none() {
+        return Ok(VolumeInitState::Empty);
+    }
+    let pki_dir = dir.join("pki");
+    let seed_ok = fs::symlink_metadata(pki_dir.join("ca-seed.json"))
+        .map(|m| m.file_type().is_file() && m.len() > 0)
+        .unwrap_or(false);
+    if !seed_ok {
+        return Ok(VolumeInitState::PartialOrCorrupt(
+            "controller volume is missing non-empty pki/ca-seed.json".to_owned(),
+        ));
+    }
+    let Some(material) = transport::bootstrap::load_committed_pki(&pki_dir)? else {
+        return Ok(VolumeInitState::PartialOrCorrupt(
+            "controller volume has incomplete or unusable committed PKI generation".to_owned(),
+        ));
+    };
+    if let Err(err) = pki::tls::verify_client_cert_chain(
+        &material.ca_pem,
+        &material.cert_pem,
+        model::time::now_secs(),
+    ) {
+        return Ok(VolumeInitState::PartialOrCorrupt(format!(
+            "controller committed PKI failed chain/validity verification: {err}"
+        )));
+    }
+    let ca_pin = cert_pem_sha256_pin(&material.ca_pem)
+        .map_err(|_| Error::InvalidArgument("controller ca.crt PEM is invalid".into()))?;
+    Ok(VolumeInitState::Initialized {
+        ca_pin: Some(ca_pin),
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EnrollmentState {

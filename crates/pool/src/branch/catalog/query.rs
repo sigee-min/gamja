@@ -3,7 +3,7 @@
 
 use super::BranchStore;
 use branch::{
-    codec::{State, decode_ref},
+    codec::decode_ref,
     keys,
     view::{get_branch_from_snapshot, resolve_as_of_snapshot},
 };
@@ -64,26 +64,6 @@ pub(crate) fn has_scoped_branch_snap(
         Ok(())
     })?;
     Ok(found)
-}
-
-pub(in crate::branch) fn read_internal_state_snap(
-    snap: &Snapshot,
-    branch_id: &BranchId,
-    base_generation: u64,
-) -> Result<State> {
-    Ok(branch::view::read_branch_state_snap(snap, branch_id, base_generation)?.unwrap_or_default())
-}
-
-pub(crate) fn read_main_last_write_gen_snap(snap: &Snapshot) -> Result<u64> {
-    Ok(snap
-        .get_with(keys::MAIN_LAST_GEN, |raw| {
-            if raw.len() == 8 {
-                model::binary::read_u64_be(raw)
-            } else {
-                Err(Error::Corruption("invalid main last_write_gen".into()))
-            }
-        })?
-        .unwrap_or(0))
 }
 
 fn resolve_table_schema_snap(

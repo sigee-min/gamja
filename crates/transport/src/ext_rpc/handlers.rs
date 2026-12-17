@@ -1,10 +1,10 @@
 //! `:7000` `RpcServiceExtension` handlers for `/v1/branch/*`, `/v1/projection/*`,
-//! `/v1/autorag/*`, and `/v1/shield/*`.
+//! `/v1/autorag/*`, `/v1/shield/*`, `/v1/events/*`, `/v1/rdb/*`, and `/v1/stack/*`.
 
 use super::{
-    PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ, PATH_SHIELD_ADMIN,
-    PATH_SHIELD_EVENT, PATH_SHIELD_READ, ShieldRpcReq, ShieldRpcResp, decode_shield_rpc_req,
-    encode_shield_rpc_resp,
+    AutoRagService, BranchService, BranchTableService, ExtRpcBinding, PATH_AUTORAG_ADMIN,
+    PATH_AUTORAG_EVENT, PATH_AUTORAG_READ, PATH_SHIELD_ADMIN, PATH_SHIELD_EVENT, PATH_SHIELD_READ,
+    ProjectionService, ShieldRpcReq, ShieldRpcResp, ShieldService, StackBranchService,
 };
 use crate::{
     rpc::frame::QosTier,
@@ -16,35 +16,81 @@ use crate::{
 };
 use bytes::Bytes;
 use contracts::{
-    auto_rag::rpc::{
-        AutoRagRpcReq, AutoRagRpcResp, decode_autorag_rpc_req, encode_autorag_rpc_resp,
-    },
+    auto_rag::rpc::{AutoRagRpcReq, AutoRagRpcResp},
     branch_rpc::{
         BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, PATH_BRANCH_STACK, StackBranchRpcReq,
-        StackBranchRpcResp, decode_branch_rpc_req, decode_stack_branch_rpc_req,
-        encode_branch_rpc_resp, encode_stack_branch_rpc_resp,
+        StackBranchRpcResp,
     },
     projection_rpc::{
         PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq, ProjectionRpcResp,
-        decode_projection_rpc_req, encode_projection_rpc_resp,
     },
-    table::{
-        BranchTableRpcReq, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL, decode_branch_table_rpc_req,
-        encode_branch_table_rpc_resp,
-    },
+    table::{BranchTableRpcReq, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL},
 };
 use model::{Error, Result, io::Class};
 use pki::PeerRole;
 use std::sync::Arc;
 
-async fn run_blocking<F>(f: F) -> Result<Bytes>
-where
-    F: FnOnce() -> Result<Vec<u8>> + Send + 'static,
-{
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|_| Error::OutcomeUnknown("extension RPC blocking task panicked".into()))?
-        .map(Bytes::from)
+pub(super) const CONTROL_ROLES: [PeerRole; 3] =
+    [PeerRole::Agent, PeerRole::Controller, PeerRole::Console];
+
+pub(super) const ADMIN_ROLES: [PeerRole; 4] = [
+    PeerRole::Agent,
+    PeerRole::Controller,
+    PeerRole::Console,
+    PeerRole::CliAdmin,
+];
+
+const AUTORAG_ROLES: [PeerRole; 5] = [
+    PeerRole::Agent,
+    PeerRole::Controller,
+    PeerRole::Console,
+    PeerRole::CliAdmin,
+    PeerRole::GatewayS3,
+];
+
+const ALL_GATEWAY_AND_CONTROL_ROLES: [PeerRole; 12] = [
+    PeerRole::Agent,
+    PeerRole::Controller,
+    PeerRole::Console,
+    PeerRole::GatewayS3,
+    PeerRole::GatewayNfs,
+    PeerRole::GatewayRegistry,
+    PeerRole::GatewayWebdav,
+    PeerRole::GatewayTable,
+    PeerRole::GatewaySqs,
+    PeerRole::GatewayRdb,
+    PeerRole::GatewayFunction,
+    PeerRole::GatewayKvstore,
+];
+
+/// Generic `:7000` [`RpcServiceExtension`] backed by a service handler `Arc<H>`.
+pub struct ServiceExtension<H: ?Sized>(pub Arc<H>);
+
+impl<H: ?Sized> Clone for ServiceExtension<H> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<H: ?Sized> ServiceExtension<H> {
+    pub fn new(handler: Arc<H>) -> Self {
+        Self(handler)
+    }
+}
+
+pub(super) trait ExtService: Send + Sync + 'static {
+    const NAME: &'static str;
+    fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()>;
+}
+
+impl<H: ExtService + ?Sized> RpcServiceExtension for ServiceExtension<H> {
+    fn name(&self) -> &str {
+        H::NAME
+    }
+
+    fn register(&self, router: &mut MultiplexRouter) -> Result<()> {
+        H::register_routes(&self.0, router)
+    }
 }
 
 pub(super) fn wire_route<Req, Resp, F>(
@@ -65,16 +111,58 @@ where
     let custom: Arc<dyn CustomRouteHandler> =
         Arc::new(move |ctx: ExtensionContext| -> CustomRouteFuture {
             let h = Arc::clone(&handler);
-            Box::pin(run_blocking(move || {
-                let req = decode(&ctx.body)?;
-                let resp = h(ctx.peer.map(|peer| peer.role), req)?;
-                encode(&resp)
-            }))
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    let req = decode(&ctx.body)?;
+                    encode(&h(ctx.peer.map(|peer| peer.role), req)?)
+                })
+                .await
+                .map_err(|_| Error::OutcomeUnknown("extension RPC blocking task panicked".into()))?
+                .map(Bytes::from)
+            })
         });
     ExtensionRoute::new(path, rbac, custom)
         .with_qos(qos)
         .with_io_class(io_class)
         .with_max_body_bytes(MAX_MESSAGE)
+}
+
+pub(super) type SyncRouteSpec<Req> = (
+    &'static str,
+    QosTier,
+    Class,
+    &'static [PeerRole],
+    fn(Option<PeerRole>, &Req) -> bool,
+);
+
+pub(super) fn register_sync_routes<B, H>(
+    router: &mut MultiplexRouter,
+    handler: &Arc<H>,
+    call: fn(&H, B::Req) -> Result<B::Resp>,
+    routes: &[SyncRouteSpec<B::Req>],
+) -> Result<()>
+where
+    B: ExtRpcBinding,
+    H: Send + Sync + ?Sized + 'static,
+{
+    for &(path, qos, io_class, roles, allow) in routes {
+        let h = Arc::clone(handler);
+        router.register(wire_route(
+            path,
+            qos,
+            io_class,
+            ExtensionRbacPolicy::roles(roles.iter().copied()),
+            B::decode_req,
+            B::encode_resp,
+            move |role, req| {
+                if B::rpc_path(&req) != path || !allow(role, &req) {
+                    return Err(Error::Unauthorized);
+                }
+                call(h.as_ref(), req)
+            },
+        ))?;
+    }
+    Ok(())
 }
 
 /// Sync handler implemented by `gamja-agent` for `/v1/branch/*`.
@@ -85,81 +173,66 @@ pub trait BranchRpcHandler: Send + Sync + 'static {
 }
 
 /// `:7000` extension mounting `/v1/branch/call`, `/v1/branch/table`, and `/v1/branch/stack`.
-pub struct BranchRpcExtension {
-    handler: Arc<dyn BranchRpcHandler>,
-}
+pub type BranchRpcExtension = ServiceExtension<dyn BranchRpcHandler>;
 
-impl BranchRpcExtension {
-    pub fn new(handler: Arc<dyn BranchRpcHandler>) -> Self {
-        Self { handler }
-    }
-}
+impl ExtService for dyn BranchRpcHandler {
+    const NAME: &'static str = "branch-rpc";
 
-impl RpcServiceExtension for BranchRpcExtension {
-    fn name(&self) -> &str {
-        "branch-rpc"
-    }
-
-    fn register(&self, router: &mut MultiplexRouter) -> Result<()> {
-        let h = Arc::clone(&self.handler);
-        router.register(wire_route(
-            PATH_BRANCH_CALL,
-            QosTier::P0,
-            Class::Control,
-            ExtensionRbacPolicy::roles([
-                PeerRole::Agent,
-                PeerRole::Controller,
-                PeerRole::Console,
-                PeerRole::CliAdmin,
-                PeerRole::GatewayS3,
-                PeerRole::GatewayTable,
-            ]),
-            decode_branch_rpc_req,
-            encode_branch_rpc_resp,
-            move |role, req| {
-                if matches!(&req, BranchRpcReq::CreateBranch(create) if create.owner.is_some())
-                    && role != Some(PeerRole::Console)
-                {
-                    return Err(Error::Unauthorized);
-                }
-                h.handle_branch(req)
-            },
-        ))?;
-
-        let ht = Arc::clone(&self.handler);
-        router.register(wire_route(
-            PATH_BRANCH_TABLE_CALL,
-            QosTier::P1,
-            Class::Other,
-            ExtensionRbacPolicy::roles([
-                PeerRole::Agent,
-                PeerRole::Controller,
-                PeerRole::Console,
-                PeerRole::GatewayTable,
-            ]),
-            decode_branch_table_rpc_req,
-            encode_branch_table_rpc_resp,
-            move |role, req| {
-                if matches!(req, BranchTableRpcReq::Gsi(_) | BranchTableRpcReq::Fork(_))
-                    && role != Some(PeerRole::Agent)
-                {
-                    return Err(Error::Unauthorized);
-                }
-                ht.handle_table_branch(req)
-            },
-        ))?;
-
-        let hs = Arc::clone(&self.handler);
-        router.register(wire_route(
-            PATH_BRANCH_STACK,
-            QosTier::P0,
-            Class::Control,
-            ExtensionRbacPolicy::roles([PeerRole::Console, PeerRole::CliAdmin]),
-            decode_stack_branch_rpc_req,
-            encode_stack_branch_rpc_resp,
-            move |_, req| hs.handle_stack_branch(req),
-        ))?;
-        Ok(())
+    fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
+        register_sync_routes::<BranchService, _>(
+            router,
+            handler,
+            BranchRpcHandler::handle_branch,
+            &[(
+                PATH_BRANCH_CALL,
+                QosTier::P0,
+                Class::Control,
+                &[
+                    PeerRole::Agent,
+                    PeerRole::Controller,
+                    PeerRole::Console,
+                    PeerRole::CliAdmin,
+                    PeerRole::GatewayS3,
+                    PeerRole::GatewayTable,
+                ],
+                |role, req| {
+                    !(matches!(req, BranchRpcReq::CreateBranch(c) if c.owner.is_some())
+                        && role != Some(PeerRole::Console))
+                },
+            )],
+        )?;
+        register_sync_routes::<BranchTableService, _>(
+            router,
+            handler,
+            BranchRpcHandler::handle_table_branch,
+            &[(
+                PATH_BRANCH_TABLE_CALL,
+                QosTier::P1,
+                Class::Other,
+                &[
+                    PeerRole::Agent,
+                    PeerRole::Controller,
+                    PeerRole::Console,
+                    PeerRole::GatewayTable,
+                ],
+                |role, req| {
+                    !(matches!(req, BranchTableRpcReq::Gsi(_) | BranchTableRpcReq::Fork(_))
+                        && role != Some(PeerRole::Agent))
+                },
+            )],
+        )?;
+        register_sync_routes::<StackBranchService, _>(
+            router,
+            handler,
+            BranchRpcHandler::handle_stack_branch,
+            &[(
+                PATH_BRANCH_STACK,
+                QosTier::P0,
+                Class::Control,
+                &[PeerRole::Console, PeerRole::CliAdmin],
+                |_, _| true,
+            )],
+        )
     }
 }
 
@@ -169,86 +242,52 @@ pub trait ProjectionRpcHandler: Send + Sync + 'static {
 }
 
 /// `:7000` extension mounting `/v1/projection/read` and `/v1/projection/write`.
-pub struct ProjectionRpcExtension {
-    handler: Arc<dyn ProjectionRpcHandler>,
-}
+pub type ProjectionRpcExtension = ServiceExtension<dyn ProjectionRpcHandler>;
 
-impl ProjectionRpcExtension {
-    pub fn new(handler: Arc<dyn ProjectionRpcHandler>) -> Self {
-        Self { handler }
-    }
-}
+impl ExtService for dyn ProjectionRpcHandler {
+    const NAME: &'static str = "projection-rpc";
 
-impl RpcServiceExtension for ProjectionRpcExtension {
-    fn name(&self) -> &str {
-        "projection-rpc"
-    }
-
-    fn register(&self, router: &mut MultiplexRouter) -> Result<()> {
-        let hr = Arc::clone(&self.handler);
-        router.register(wire_route(
-            PATH_PROJECTION_READ,
-            QosTier::P0,
-            Class::Control,
-            ExtensionRbacPolicy::roles([
-                PeerRole::Agent,
-                PeerRole::Controller,
-                PeerRole::Console,
-                PeerRole::CliAdmin,
-                PeerRole::GatewayNfs,
-            ]),
-            decode_projection_rpc_req,
-            encode_projection_rpc_resp,
-            move |role, req| match req {
-                ProjectionRpcReq::Origin(_)
-                    if matches!(role, Some(PeerRole::Console | PeerRole::CliAdmin)) =>
-                {
-                    hr.handle(req)
-                }
-                ProjectionRpcReq::Inspect(_)
-                    if matches!(
-                        role,
-                        Some(
-                            PeerRole::Console
-                                | PeerRole::CliAdmin
-                                | PeerRole::Agent
-                                | PeerRole::Controller
-                        )
-                    ) =>
-                {
-                    hr.handle(req)
-                }
-                ProjectionRpcReq::List | ProjectionRpcReq::Get(_) => hr.handle(req),
-                _ => Err(Error::Unauthorized),
-            },
-        ))?;
-
-        let hw = Arc::clone(&self.handler);
-        router.register(wire_route(
-            PATH_PROJECTION_WRITE,
-            QosTier::P0,
-            Class::Control,
-            ExtensionRbacPolicy::roles([
-                PeerRole::Agent,
-                PeerRole::Controller,
-                PeerRole::Console,
-                PeerRole::CliAdmin,
-            ]),
-            decode_projection_rpc_req,
-            encode_projection_rpc_resp,
-            move |role, req| match req {
-                ProjectionRpcReq::CreateOverlay(..)
-                    if matches!(role, Some(PeerRole::Console | PeerRole::CliAdmin)) =>
-                {
-                    hw.handle(req)
-                }
-                ProjectionRpcReq::Create(_)
-                | ProjectionRpcReq::Delete(_)
-                | ProjectionRpcReq::DeleteBound(..) => hw.handle(req),
-                _ => Err(Error::Unauthorized),
-            },
-        ))?;
-        Ok(())
+    fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
+        register_sync_routes::<ProjectionService, _>(
+            router,
+            handler,
+            ProjectionRpcHandler::handle,
+            &[
+                (
+                    PATH_PROJECTION_READ,
+                    QosTier::P0,
+                    Class::Control,
+                    &[
+                        PeerRole::Agent,
+                        PeerRole::Controller,
+                        PeerRole::Console,
+                        PeerRole::CliAdmin,
+                        PeerRole::GatewayNfs,
+                    ],
+                    |role, req| match req {
+                        ProjectionRpcReq::Origin(_) => {
+                            matches!(role, Some(PeerRole::Console | PeerRole::CliAdmin))
+                        }
+                        ProjectionRpcReq::Inspect(_) => {
+                            role.is_some_and(|r| ADMIN_ROLES.contains(&r))
+                        }
+                        _ => true,
+                    },
+                ),
+                (
+                    PATH_PROJECTION_WRITE,
+                    QosTier::P0,
+                    Class::Control,
+                    &ADMIN_ROLES,
+                    |role, req| match req {
+                        ProjectionRpcReq::CreateOverlay(..) => {
+                            matches!(role, Some(PeerRole::Console | PeerRole::CliAdmin))
+                        }
+                        _ => true,
+                    },
+                ),
+            ],
+        )
     }
 }
 
@@ -258,101 +297,57 @@ pub trait AutoRagRpcHandler: Send + Sync + 'static {
 }
 
 /// `:7000` extension mounting `/v1/autorag/{read,event,admin}`.
-pub struct AutoRagRpcExtension {
-    handler: Arc<dyn AutoRagRpcHandler>,
-}
+pub type AutoRagRpcExtension = ServiceExtension<dyn AutoRagRpcHandler>;
 
-impl AutoRagRpcExtension {
-    pub fn new(handler: Arc<dyn AutoRagRpcHandler>) -> Self {
-        Self { handler }
-    }
-}
+impl ExtService for dyn AutoRagRpcHandler {
+    const NAME: &'static str = "autorag-rpc";
 
-impl RpcServiceExtension for AutoRagRpcExtension {
-    fn name(&self) -> &str {
-        "autorag-rpc"
-    }
-
-    fn register(&self, router: &mut MultiplexRouter) -> Result<()> {
-        let hr = Arc::clone(&self.handler);
-        router.register(wire_route(
-            PATH_AUTORAG_READ,
-            QosTier::P0,
-            Class::Control,
-            ExtensionRbacPolicy::roles([
-                PeerRole::Agent,
-                PeerRole::Controller,
-                PeerRole::Console,
-                PeerRole::CliAdmin,
-                PeerRole::GatewayS3,
-            ]),
-            decode_autorag_rpc_req,
-            encode_autorag_rpc_resp,
-            move |role, req| match req {
-                AutoRagRpcReq::GetBucketAutoIndex { .. } => hr.handle(req),
-                _ if role == Some(PeerRole::GatewayS3) => Err(Error::Unauthorized),
-                AutoRagRpcReq::ListPolicies
-                | AutoRagRpcReq::GetStatus { .. }
-                | AutoRagRpcReq::GetStatuses { .. }
-                | AutoRagRpcReq::ListAllDlq { .. }
-                | AutoRagRpcReq::ListPolicyDlq { .. }
-                | AutoRagRpcReq::QueueStats => hr.handle(req),
-                _ => Err(Error::Unauthorized),
-            },
-        ))?;
-
-        let he = Arc::clone(&self.handler);
-        router.register(wire_route(
-            PATH_AUTORAG_EVENT,
-            QosTier::P2,
-            Class::Background,
-            ExtensionRbacPolicy::roles([
-                PeerRole::Agent,
-                PeerRole::Controller,
-                PeerRole::Console,
-                PeerRole::GatewayS3,
-            ]),
-            decode_autorag_rpc_req,
-            encode_autorag_rpc_resp,
-            move |_, req| match req {
-                AutoRagRpcReq::EnqueueEvent { .. } => he.handle(req),
-                _ => Err(Error::Unauthorized),
-            },
-        ))?;
-
-        let ha = Arc::clone(&self.handler);
-        router.register(wire_route(
-            PATH_AUTORAG_ADMIN,
-            QosTier::P0,
-            Class::Control,
-            ExtensionRbacPolicy::roles([
-                PeerRole::Agent,
-                PeerRole::Controller,
-                PeerRole::Console,
-                PeerRole::CliAdmin,
-                PeerRole::GatewayS3,
-            ]),
-            decode_autorag_rpc_req,
-            encode_autorag_rpc_resp,
-            move |role, req| match req {
-                AutoRagRpcReq::PutBucketAutoIndex(_)
-                | AutoRagRpcReq::ReconcileBucketAutoIndex { .. }
-                | AutoRagRpcReq::DeleteBucketAutoIndex { .. } => ha.handle(req),
-                _ if role == Some(PeerRole::GatewayS3) => Err(Error::Unauthorized),
-                AutoRagRpcReq::Mutate { .. } | AutoRagRpcReq::Provider { .. }
-                    if role == Some(PeerRole::Console) =>
-                {
-                    ha.handle(req)
-                }
-                AutoRagRpcReq::UpsertPolicy(_)
-                | AutoRagRpcReq::EnsureTableAndUpsertPolicy { .. }
-                | AutoRagRpcReq::DeletePolicy { .. }
-                | AutoRagRpcReq::ReplayDlq { .. }
-                | AutoRagRpcReq::DrainNow => ha.handle(req),
-                _ => Err(Error::Unauthorized),
-            },
-        ))?;
-        Ok(())
+    fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
+        register_sync_routes::<AutoRagService, _>(
+            router,
+            handler,
+            AutoRagRpcHandler::handle,
+            &[
+                (
+                    PATH_AUTORAG_READ,
+                    QosTier::P0,
+                    Class::Control,
+                    &AUTORAG_ROLES,
+                    |role, req| {
+                        role != Some(PeerRole::GatewayS3)
+                            || matches!(req, AutoRagRpcReq::GetBucketAutoIndex { .. })
+                    },
+                ),
+                (
+                    PATH_AUTORAG_EVENT,
+                    QosTier::P2,
+                    Class::Background,
+                    &[
+                        PeerRole::Agent,
+                        PeerRole::Controller,
+                        PeerRole::Console,
+                        PeerRole::GatewayS3,
+                    ],
+                    |_, _| true,
+                ),
+                (
+                    PATH_AUTORAG_ADMIN,
+                    QosTier::P0,
+                    Class::Control,
+                    &AUTORAG_ROLES,
+                    |role, req| match req {
+                        AutoRagRpcReq::PutBucketAutoIndex(_)
+                        | AutoRagRpcReq::ReconcileBucketAutoIndex { .. }
+                        | AutoRagRpcReq::DeleteBucketAutoIndex { .. } => true,
+                        _ if role == Some(PeerRole::GatewayS3) => false,
+                        AutoRagRpcReq::Mutate { .. } | AutoRagRpcReq::Provider { .. } => {
+                            role == Some(PeerRole::Console)
+                        }
+                        _ => true,
+                    },
+                ),
+            ],
+        )
     }
 }
 
@@ -362,88 +357,40 @@ pub trait ShieldRpcHandler: Send + Sync + 'static {
 }
 
 /// `:7000` extension mounting `/v1/shield/{read,event,admin}`.
-pub struct ShieldRpcExtension {
-    handler: Arc<dyn ShieldRpcHandler>,
-}
+pub type ShieldRpcExtension = ServiceExtension<dyn ShieldRpcHandler>;
 
-impl ShieldRpcExtension {
-    pub fn new(handler: Arc<dyn ShieldRpcHandler>) -> Self {
-        Self { handler }
-    }
-}
+impl ExtService for dyn ShieldRpcHandler {
+    const NAME: &'static str = "shield-rpc";
 
-const ALL_GATEWAY_AND_CONTROL_ROLES: [PeerRole; 12] = [
-    PeerRole::Agent,
-    PeerRole::Controller,
-    PeerRole::Console,
-    PeerRole::GatewayS3,
-    PeerRole::GatewayNfs,
-    PeerRole::GatewayRegistry,
-    PeerRole::GatewayWebdav,
-    PeerRole::GatewayTable,
-    PeerRole::GatewaySqs,
-    PeerRole::GatewayRdb,
-    PeerRole::GatewayFunction,
-    PeerRole::GatewayKvstore,
-];
-
-impl RpcServiceExtension for ShieldRpcExtension {
-    fn name(&self) -> &str {
-        "shield-rpc"
-    }
-
-    fn register(&self, router: &mut MultiplexRouter) -> Result<()> {
-        let hr = Arc::clone(&self.handler);
-        router.register(wire_route(
-            PATH_SHIELD_READ,
-            QosTier::P0,
-            Class::Control,
-            ExtensionRbacPolicy::roles(ALL_GATEWAY_AND_CONTROL_ROLES),
-            decode_shield_rpc_req,
-            encode_shield_rpc_resp,
-            move |_, req| match req {
-                ShieldRpcReq::Status
-                | ShieldRpcReq::GetPolicy
-                | ShieldRpcReq::ListQuarantine
-                | ShieldRpcReq::ListEvents => hr.handle(req),
-                _ => Err(Error::Unauthorized),
-            },
-        ))?;
-
-        let he = Arc::clone(&self.handler);
-        router.register(wire_route(
-            PATH_SHIELD_EVENT,
-            QosTier::P0,
-            Class::Control,
-            ExtensionRbacPolicy::roles(ALL_GATEWAY_AND_CONTROL_ROLES),
-            decode_shield_rpc_req,
-            encode_shield_rpc_resp,
-            move |_, req| match req {
-                ShieldRpcReq::RecordEvent(_) => he.handle(req),
-                _ => Err(Error::Unauthorized),
-            },
-        ))?;
-
-        let ha = Arc::clone(&self.handler);
-        router.register(wire_route(
-            PATH_SHIELD_ADMIN,
-            QosTier::P0,
-            Class::Control,
-            ExtensionRbacPolicy::roles([PeerRole::Agent, PeerRole::Controller, PeerRole::Console]),
-            decode_shield_rpc_req,
-            encode_shield_rpc_resp,
-            move |_, req| match req {
-                ShieldRpcReq::UpdatePolicy(_)
-                | ShieldRpcReq::Quarantine(_)
-                | ShieldRpcReq::Unquarantine { .. }
-                | ShieldRpcReq::ReplaceQuarantineList(_)
-                | ShieldRpcReq::WormSeal(_)
-                | ShieldRpcReq::WormRestore(_)
-                | ShieldRpcReq::WormDelete { .. } => ha.handle(req),
-                _ => Err(Error::Unauthorized),
-            },
-        ))?;
-        Ok(())
+    fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
+        register_sync_routes::<ShieldService, _>(
+            router,
+            handler,
+            ShieldRpcHandler::handle,
+            &[
+                (
+                    PATH_SHIELD_READ,
+                    QosTier::P0,
+                    Class::Control,
+                    &ALL_GATEWAY_AND_CONTROL_ROLES,
+                    |_, _| true,
+                ),
+                (
+                    PATH_SHIELD_EVENT,
+                    QosTier::P0,
+                    Class::Control,
+                    &ALL_GATEWAY_AND_CONTROL_ROLES,
+                    |_, _| true,
+                ),
+                (
+                    PATH_SHIELD_ADMIN,
+                    QosTier::P0,
+                    Class::Control,
+                    &CONTROL_ROLES,
+                    |_, _| true,
+                ),
+            ],
+        )
     }
 }
 
@@ -553,5 +500,79 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    struct ProjectionStub {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ProjectionRpcHandler for ProjectionStub {
+        fn handle(&self, req: ProjectionRpcReq) -> Result<ProjectionRpcResp> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match req {
+                ProjectionRpcReq::List => Ok(ProjectionRpcResp::List(Vec::new())),
+                _ => Ok(ProjectionRpcResp::Unit),
+            }
+        }
+    }
+
+    fn start_projection_mtls(
+        name: &str,
+    ) -> Result<(Arc<ProjectionStub>, crate::ServerHandle, crate::AgentPool)> {
+        use std::net::{Ipv4Addr, SocketAddr};
+        let stub = Arc::new(ProjectionStub {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let pair = crate::tests::mtls_pair(name, PeerRole::Agent, PeerRole::Console)?;
+        let services = crate::MultiplexServices::default()
+            .with_extension(&ProjectionRpcExtension::new(stub.clone()))?;
+        let server = crate::start_multiplex_tls(
+            crate::ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            services,
+            &pair.srv_cert,
+            &pair.srv_key,
+            &pair.ca_pem,
+        )?;
+        let pool = crate::AgentPool::direct(
+            crate::AgentEndpoint::direct(server.address()),
+            crate::AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
+        )?;
+        Ok((stub, server, pool))
+    }
+
+    #[test]
+    fn projection_rpc_succeeds_over_mtls_peer() -> Result<()> {
+        let (stub, server, pool) = start_projection_mtls("ext-rpc-proj-ok")?;
+        let client = super::super::ProjectionClient::from_pool(pool);
+        assert_eq!(
+            client.call(&ProjectionRpcReq::List)?,
+            ProjectionRpcResp::List(Vec::new())
+        );
+        assert_eq!(stub.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.shutdown()
+    }
+
+    #[test]
+    fn projection_rpc_rejects_wrong_path_before_handler() -> Result<()> {
+        let (stub, server, pool) = start_projection_mtls("ext-rpc-proj-wrong-path")?;
+        let conn = pool.primary_connection()?;
+        let body = contracts::projection_rpc::encode_projection_rpc_req(&ProjectionRpcReq::List)?;
+        let err = conn
+            .raw_binary(
+                "/v1/projection/write",
+                body,
+                contracts::rpc_wire::MAX_EXT_RPC_WIRE_BYTES,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Unauthorized),
+            "expected Unauthorized for wrong path, got {err:?}"
+        );
+        assert_eq!(
+            stub.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "wrong path must reject before invoking handler"
+        );
+        server.shutdown()
     }
 }

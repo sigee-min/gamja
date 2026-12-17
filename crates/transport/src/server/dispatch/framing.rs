@@ -211,16 +211,7 @@ pub(super) fn validate_rpc_envelope(
 }
 
 pub(crate) fn is_controller_json_path(path: &str) -> bool {
-    path.starts_with("/v1/ctrl/")
-}
-
-/// Internal control-plane hot paths hard-cut exclusively to compact binary wire
-/// (`application/vnd.gamja.ctrl+bin`) with zero JSON fallback.
-pub(crate) fn is_controller_binary_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/v1/ctrl/heartbeat" | "/v1/ctrl/watch-delta" | "/v1/ctrl/liveness-delta"
-    )
+    path.starts_with(contracts::controller::CTRL_PATH_PREFIX)
 }
 
 /// A dispatch-level refusal that the endpoint states as a bare status and text:
@@ -263,13 +254,27 @@ pub(super) async fn dispatch_controller_json(
         body,
     } = request;
 
-    let binary_route = is_controller_binary_path(&path);
+    use contracts::controller::{
+        CTRL_CONSENSUS_PREFIX, ControllerFramingClass, ControllerRoute, ControllerWireMode,
+    };
+    let route = ControllerRoute::from_path(&path);
+    let wire = route.map_or(ControllerWireMode::Json, ControllerRoute::wire_mode);
+    let framing = route.map_or_else(
+        || {
+            if path.starts_with(CTRL_CONSENSUS_PREFIX) {
+                ControllerFramingClass::Consensus
+            } else {
+                ControllerFramingClass::Standard
+            }
+        },
+        ControllerRoute::framing_class,
+    );
     let raw_content_type = headers
         .get(hyper::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let media = raw_content_type.split(';').next().unwrap_or("").trim();
-    if binary_route {
+    if wire.is_binary() {
         if !media.eq_ignore_ascii_case(contracts::controller::CTRL_BINARY_CONTENT_TYPE) {
             return reject_pre_body(
                 body,
@@ -287,7 +292,7 @@ pub(super) async fn dispatch_controller_json(
         )
         .await;
     }
-    let content_type = if path == "/v1/ctrl/watch-delta" {
+    let content_type = if wire.preserves_content_type_params() {
         raw_content_type
     } else {
         media
@@ -297,9 +302,7 @@ pub(super) async fn dispatch_controller_json(
     let peer = peer.map(|p| {
         Arc::try_unwrap(p).map_or_else(|arc| arc.identity.clone(), |owned| owned.identity)
     });
-    if state.config.enforces_role_rbac()
-        && !matches!(path.as_str(), "/v1/ctrl/enroll" | "/v1/ctrl/enroll-k8s")
-    {
+    if state.config.enforces_role_rbac() && framing != ControllerFramingClass::Enrollment {
         let Some(ref peer_id) = peer else {
             return reject_pre_body(
                 body,
@@ -307,7 +310,7 @@ pub(super) async fn dispatch_controller_json(
             )
             .await;
         };
-        if path.starts_with("/v1/ctrl/consensus/")
+        if framing == ControllerFramingClass::Consensus
             && peer_id.principal.role != pki::PeerRole::Controller
         {
             return reject_pre_body(
@@ -318,7 +321,7 @@ pub(super) async fn dispatch_controller_json(
         }
     }
 
-    let max_body = if binary_route {
+    let max_body = if wire.is_binary() {
         contracts::controller::MAX_CTRL_FRAME_BYTES
     } else {
         MAX_CONTROLLER_JSON_BODY

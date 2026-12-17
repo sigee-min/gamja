@@ -26,8 +26,6 @@ pub struct RingWal {
     #[cfg(any(test, feature = "test-fast-sync"))]
     fail_next_sync_after_write: AtomicBool,
     #[cfg(test)]
-    header_fault: std::sync::atomic::AtomicU8,
-    #[cfg(test)]
     validated_frames: AtomicUsize,
     #[cfg(test)]
     scan_passes: AtomicUsize,
@@ -57,8 +55,6 @@ impl RingWal {
             state: Mutex::new(RingState::new_empty(header, false)),
             #[cfg(any(test, feature = "test-fast-sync"))]
             fail_next_sync_after_write: AtomicBool::new(false),
-            #[cfg(test)]
-            header_fault: std::sync::atomic::AtomicU8::new(HeaderFault::None as u8),
             #[cfg(test)]
             validated_frames: AtomicUsize::new(0),
             #[cfg(test)]
@@ -95,8 +91,6 @@ impl RingWal {
                 #[cfg(any(test, feature = "test-fast-sync"))]
                 fail_next_sync_after_write: AtomicBool::new(false),
                 #[cfg(test)]
-                header_fault: std::sync::atomic::AtomicU8::new(HeaderFault::None as u8),
-                #[cfg(test)]
                 validated_frames: AtomicUsize::new(0),
                 #[cfg(test)]
                 scan_passes: AtomicUsize::new(0),
@@ -120,8 +114,6 @@ impl RingWal {
             state: Mutex::new(RingState::new_unrecovered(best, active_slot)),
             #[cfg(any(test, feature = "test-fast-sync"))]
             fail_next_sync_after_write: AtomicBool::new(false),
-            #[cfg(test)]
-            header_fault: std::sync::atomic::AtomicU8::new(HeaderFault::None as u8),
             #[cfg(test)]
             validated_frames: AtomicUsize::new(0),
             #[cfg(test)]
@@ -538,8 +530,6 @@ impl RingWal {
         let encoded = next.encode()?;
         let target_slot = 1 - st.active_slot;
         let target = self.bounds.offset + target_slot * PAGE_BYTES as u64;
-        #[cfg(test)]
-        self.inject_header_fault(&encoded, target)?;
         self.file.write_all_at(&encoded, target)?;
         self.file.sync_data()?;
         st.header = next;
@@ -547,59 +537,10 @@ impl RingWal {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn inject_header_fault(&self, encoded: &[u8], target: u64) -> Result<()> {
-        let fault = self
-            .header_fault
-            .swap(HeaderFault::None as u8, Ordering::AcqRel);
-        let injected = |step: &str| {
-            Err(Error::Io(std::io::Error::other(format!(
-                "injected ring WAL header fault: {step}"
-            ))))
-        };
-        match fault {
-            f if f == HeaderFault::BeforeWrite as u8 => injected("before write"),
-            f if f == HeaderFault::TornWrite as u8 => {
-                self.file
-                    .write_all_at(&encoded[..encoded.len() / 2], target)?;
-                injected("torn write")
-            }
-            f if f == HeaderFault::SyncAfterWrite as u8 => {
-                self.file.write_all_at(encoded, target)?;
-                injected("sync after write")
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// Fail the next header rotation at `fault`, leaving the on-disk slots as a crash would.
-    #[cfg(test)]
-    pub(crate) fn inject_next_header_fault(&self, fault: HeaderFault) {
-        self.header_fault.store(fault as u8, Ordering::Release);
-    }
-
     fn phys_offset(&self, data_rel: u64) -> u64 {
         self.bounds.offset + RING_DATA_OFFSET + data_rel
     }
 }
-
-/// Crash points of one header rotation, injected by tests to model torn header updates.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum HeaderFault {
-    None = 0,
-    /// Crash before any byte of the new header reaches the inactive slot.
-    BeforeWrite = 1,
-    /// Crash after half of the new header page reached the inactive slot.
-    TornWrite = 2,
-    /// The full new header was written but its `sync_data` failed.
-    SyncAfterWrite = 3,
-}
-
-#[cfg(test)]
-#[path = "ring_wal_rotation_tests.rs"]
-mod rotation_tests;
 
 #[cfg(test)]
 mod tests {

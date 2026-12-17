@@ -31,16 +31,16 @@ use gamja_agent::{AgentNode, test_support::replicated_pair};
 use gamja_console::{ConsoleAdminNode, ConsoleConfig, ConsoleUserNode};
 use gamja_controller::ControllerNode;
 use gamja_edge::{config::UpstreamTarget, router::EdgeRole, test_support::EdgeUnderTest};
-use gamja_gw_function::{
+use gamja_gateway::function::{
     FunctionGatewayConfig,
     gateway::{
         AsyncWorkerConfig, AsyncWorkerPool, FunctionGatewayApp, GatewayService, IdVaultRoleAssumer,
         build_service, serve_http,
     },
 };
-use gamja_gw_s3::{S3GatewayConfig, S3GatewayNode};
-use gamja_gw_sqs::{SqsGatewayConfig, SqsGatewayNode};
-use gamja_gw_table::{TableGatewayConfig, TableGatewayNode};
+use gamja_gateway::s3::{S3GatewayConfig, S3GatewayNode};
+use gamja_gateway::sqs::{SqsGatewayConfig, SqsGatewayNode};
+use gamja_gateway::table::{TableGatewayConfig, TableGatewayNode};
 use gateway_kit::{
     http::{
         ClusterTlsReloader, PeerRole, function_events::HttpFunctionEventInvoker,
@@ -313,7 +313,7 @@ impl StackHarness {
             ),
             (
                 &mut s3_cfg.base,
-                &mut s3_cfg.access.auth,
+                &mut s3_cfg.auth,
                 PeerRole::GatewayS3,
                 "gw-s3-1",
             ),

@@ -307,7 +307,7 @@ fn promote_after_initial_publication() -> Result<()> {
     use super::replicated_pair::{K4ReplicatedAgentPair, assert_zero_residual_storage};
     use contracts::{
         branch::AsOfPoint,
-        branch_cow::{BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX},
+        branch_cow::{BRANCH_MAIN_LAST_GEN, pins},
         storage::TABLE_KEY_PREFIX,
     };
 
@@ -473,7 +473,7 @@ fn promote_after_initial_publication() -> Result<()> {
             .read_fence()?;
     }
     for node in [pair.primary(), pair.follower()] {
-        assert_zero_residual_storage(node, &[BRANCH_PIN_PREFIX])?;
+        assert_zero_residual_storage(node, &[pins::PREFIX])?;
         for shard in node.microstore_router().shards().iter() {
             assert_eq!(
                 shard
@@ -760,13 +760,13 @@ fn check_cut_writes(node: &AgentNode, expected: Vec<CutWrite>) -> Result<()> {
 #[test]
 fn table_and_rdb_writers_crossing_publication_preserve_the_cut() -> Result<()> {
     use super::replicated_pair::{K4ReplicatedAgentPair, assert_zero_residual_storage};
-    use contracts::branch_cow::BRANCH_PIN_PREFIX;
+    use contracts::branch_cow::pins;
     let mut pair = K4ReplicatedAgentPair::start("cut-writers", 95)?;
     let expected = cross_publication(pair.primary(), false)?;
     pair.restart(true)?;
     check_cut_writes(pair.primary(), expected)?;
     for node in [pair.primary(), pair.follower()] {
-        assert_zero_residual_storage(node, &[BRANCH_PIN_PREFIX])?;
+        assert_zero_residual_storage(node, &[pins::PREFIX])?;
     }
     pair.shutdown()
 }
@@ -789,7 +789,7 @@ fn standalone_table_and_rdb_writers_crossing_publication_preserve_the_cut() -> R
     check_cut_writes(&node, expected)?;
     super::replicated_pair::assert_zero_residual_storage(
         &node,
-        &[contracts::branch_cow::BRANCH_PIN_PREFIX],
+        &[contracts::branch_cow::pins::PREFIX],
     )?;
     node.shutdown()
 }
@@ -800,7 +800,7 @@ fn pinned_block_checkpoint_after_promotion_preserves_the_cut() -> Result<()> {
     use contracts::{
         block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
         branch::AsOfPoint,
-        branch_cow::BRANCH_PIN_PREFIX,
+        branch_cow::pins,
         routing::{OwnerEpoch, ShardId},
         storage::BLOCK_KEY_PREFIX,
     };
@@ -908,7 +908,7 @@ fn pinned_block_checkpoint_after_promotion_preserves_the_cut() -> Result<()> {
         shard.runtime().read_fence()?;
     }
     for node in [pair.primary(), pair.follower()] {
-        assert_zero_residual_storage(node, &[BRANCH_PIN_PREFIX])?;
+        assert_zero_residual_storage(node, &[pins::PREFIX])?;
     }
     pair.shutdown()
 }
@@ -919,9 +919,7 @@ mod competing_writers {
     };
     use super::*;
     use contracts::{
-        branch_cow::{
-            BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX, branch_hist_pair_keys, branch_hist_prefix,
-        },
+        branch_cow::{BRANCH_MAIN_LAST_GEN, branch_hist_pair_keys, branch_hist_prefix, pins},
         storage::{KvBatchOp, KvDurabilityPort, NoopKvDurabilityPort},
         table::{
             AttributeValue, KeyScalar, PutItemReq, ReturnValues, TableId, TableKey, TablePort,
@@ -961,10 +959,7 @@ mod competing_writers {
         {
             let snap = shard.snapshot()?;
             assert!(snap.generation() < 100);
-            assert_eq!(
-                snap.scan_prefix(BRANCH_PIN_PREFIX, None, 2)?.entries.len(),
-                1
-            );
+            assert_eq!(snap.scan_prefix(pins::PREFIX, None, 2)?.entries.len(), 1);
             assert_eq!(
                 snap.get(BRANCH_MAIN_LAST_GEN)?.unwrap().as_slice(),
                 &100u64.to_be_bytes()
@@ -1052,7 +1047,7 @@ mod competing_writers {
         shard.branch_store().release_snapshot_anchor(PIN, 1)?;
         shard.runtime().read_fence()?;
         for node in [pair.primary(), pair.follower()] {
-            assert_zero_residual_storage(node, &[BRANCH_PIN_PREFIX])?;
+            assert_zero_residual_storage(node, &[pins::PREFIX])?;
         }
         pair.shutdown()
     }
@@ -1078,7 +1073,7 @@ mod competing_writers {
             .unwrap()
             .branch_store()
             .release_snapshot_anchor(PIN, 1)?;
-        assert_zero_residual_storage(&node, &[BRANCH_PIN_PREFIX])?;
+        assert_zero_residual_storage(&node, &[pins::PREFIX])?;
         node.shutdown()
     }
 }
@@ -1087,7 +1082,7 @@ mod owned_pins {
     use super::*;
     use contracts::{
         branch::{AsOfPoint, DeleteBranchReq},
-        branch_cow::pins::{self, HistoryPinKind as Kind},
+        branch_cow::pins::{self, HistoryPinKind as Kind, HistoryPinScope as Scope},
         branch_stack::stack_anchor_branch_id,
         table::decision::BranchPhase,
     };
@@ -1169,7 +1164,7 @@ mod owned_pins {
                 for i in 0..unrelated {
                     let key = pins::key(
                         generation,
-                        DatasetId(1000 + i),
+                        Scope::Dataset(DatasetId(1000 + i)),
                         Kind::PitSaga,
                         &BranchId::parse("other")?,
                     );
@@ -1198,15 +1193,30 @@ mod owned_pins {
         let unrelated_keys = expected.clone();
         for (i, &dataset) in ids.iter().enumerate() {
             create(&store, i)?;
-            expected.insert(pins::key(generation, dataset, Kind::PitSaga, &anchor));
-            expected.insert(pins::key(generation, dataset, Kind::Branch, &member(i)?));
+            expected.insert(pins::key(
+                generation,
+                Scope::Dataset(dataset),
+                Kind::PitSaga,
+                &anchor,
+            ));
+            expected.insert(pins::key(
+                generation,
+                Scope::Dataset(dataset),
+                Kind::Branch,
+                &member(i)?,
+            ));
         }
         assert_eq!(remaining(&store)?, expected);
         store.fence_snapshot_anchor(STACK, 2, phase)?;
         let start = raw.logical_key_reads();
         for (i, &dataset) in ids.iter().enumerate().take(n / 2) {
             remove(&store, i, phase)?;
-            expected.remove(&pins::key(generation, dataset, Kind::Branch, &member(i)?));
+            expected.remove(&pins::key(
+                generation,
+                Scope::Dataset(dataset),
+                Kind::Branch,
+                &member(i)?,
+            ));
         }
         let first = raw.logical_key_reads() - start;
         drop((store, raw));
@@ -1248,7 +1258,7 @@ mod owned_pins {
                 // Reservation shift, member cleanup across reopen, anchor release.
                 // Each member also verifies its incarnation and reservation stamp,
                 // guards the frame and anchor, and checks the final tombstone.
-                assert_eq!(baseline, [11 + 4 * count, 12 * count, count + 2]);
+                assert_eq!(baseline, [10 + 4 * count, 11 * count, count + 2]);
                 assert_eq!(baseline, populated);
             }
         }
@@ -1256,7 +1266,7 @@ mod owned_pins {
     }
 
     #[test]
-    fn empty_fence_skips_discovery_and_old_anchors_remain_releasable() -> Result<()> {
+    fn empty_fence_skips_discovery_and_missing_owner_fails_closed() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let image = dir.path().join("compat");
         let raw = Arc::new(Store::new(
@@ -1265,7 +1275,12 @@ mod owned_pins {
         )?);
         let store = BranchStore::new(raw.clone());
         let anchor = stack_anchor_branch_id(STACK)?;
-        let foreign = pins::key(0, DatasetId(9), Kind::PitSaga, &BranchId::parse("other")?);
+        let foreign = pins::key(
+            0,
+            Scope::Dataset(DatasetId(9)),
+            Kind::PitSaga,
+            &BranchId::parse("other")?,
+        );
         raw.transaction(|tx| {
             tx.put(&foreign, b"invalid")?;
             Ok(())
@@ -1292,6 +1307,12 @@ mod owned_pins {
         )?;
         let old = stack_anchor_branch_id("legacy")?;
         let owner = pins::owner_key(cut.base_generation, Kind::PitSaga, &old);
+        let owned_pin = pins::key(
+            cut.base_generation,
+            Scope::Dataset(DatasetId(7)),
+            Kind::PitSaga,
+            &old,
+        );
         raw.transaction(|tx| {
             tx.put(&owner, b"bad")?;
             Ok(())
@@ -1300,19 +1321,17 @@ mod owned_pins {
             store.release_snapshot_anchor("legacy", 1),
             Err(model::Error::Corruption(_))
         ));
-        assert!(remaining(&store)?.contains(&pins::key(
-            cut.base_generation,
-            DatasetId(7),
-            Kind::PitSaga,
-            &old
-        )));
-        // Simulate an anchor written before exact identities were persisted.
+        assert!(remaining(&store)?.contains(&owned_pin));
+        // Missing required ownership must stop destructive release before mutation.
         raw.transaction(|tx| {
             tx.delete(&owner)?;
             Ok(())
         })?;
-        store.release_snapshot_anchor("legacy", 1)?;
-        assert_eq!(remaining(&store)?, BTreeSet::from([foreign]));
+        assert!(matches!(
+            store.release_snapshot_anchor("legacy", 1),
+            Err(model::Error::Corruption(_))
+        ));
+        assert_eq!(remaining(&store)?, BTreeSet::from([foreign, owned_pin]));
         assert!(
             raw.snapshot()?
                 .get(&pins::owner_key(0, Kind::PitSaga, &anchor))?
@@ -1341,7 +1360,7 @@ mod owned_pins {
             store.pin_history(DatasetId(9), cut.base_generation, Kind::Branch, &foreign)?;
             expected.push(pins::key(
                 cut.base_generation,
-                DatasetId(9),
+                Scope::Dataset(DatasetId(9)),
                 Kind::Branch,
                 &foreign,
             ));

@@ -169,18 +169,7 @@ pub fn to_timestamp_us(val: &RdbValue) -> RdbResult<i64> {
         RdbValue::Timestamp(us) | RdbValue::Timestamptz(us) => Ok(*us),
         RdbValue::Int8(n) => Ok(*n),
         RdbValue::Int4(n) => Ok(*n as i64),
-        RdbValue::Text(s) => {
-            let trimmed = s.trim();
-            if let Ok(n) = trimmed.parse::<i64>() {
-                return Ok(n);
-            }
-            let secs = model::time::parse_rfc3339_utc(trimmed).map_err(|_| {
-                RdbError::invalid_text_rep(format!(
-                    "invalid input syntax for type timestamp: \"{s}\""
-                ))
-            })?;
-            Ok((secs as i64).saturating_mul(1_000_000))
-        }
+        RdbValue::Text(s) => contracts::rdb::parse_timestamp_text(s),
         _ => Err(RdbError::datatype_mismatch("expected timestamp value")),
     }
 }
@@ -264,4 +253,46 @@ pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sql_timestamp_casts_preserve_signed_microseconds_and_reject_out_of_range() {
+        for (target, ctor) in [
+            (
+                RdbColumnType::Timestamp,
+                RdbValue::Timestamp as fn(i64) -> RdbValue,
+            ),
+            (RdbColumnType::Timestamptz, RdbValue::Timestamptz),
+        ] {
+            for (text, expected_us) in [
+                ("1969-12-31T23:59:59.999999Z", -1_i64),
+                ("1970-01-01T00:00:00Z", 0),
+                ("1970-01-01T00:00:00.123456Z", 123_456),
+                ("-1", -1),
+                ("123456", 123_456),
+            ] {
+                let casted = cast_value(&RdbValue::Text(text.into()), &target).unwrap();
+                assert_eq!(casted, ctor(expected_us), "target={target:?} text={text}");
+            }
+            assert_eq!(
+                cast_value(&ctor(-1), &RdbColumnType::Text).unwrap(),
+                RdbValue::Text("1969-12-31T23:59:59.999999Z".into())
+            );
+            assert_eq!(
+                cast_value(&ctor(123_456), &RdbColumnType::Text).unwrap(),
+                RdbValue::Text("1970-01-01T00:00:00.123456Z".into())
+            );
+            assert!(
+                cast_value(
+                    &RdbValue::Text("294247-01-10T04:00:54.775808Z".into()),
+                    &target,
+                )
+                .is_err()
+            );
+        }
+    }
 }

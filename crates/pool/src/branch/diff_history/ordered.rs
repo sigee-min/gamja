@@ -1,70 +1,13 @@
-//! A disposable run, shared across short-lived service registries. Only
-//! generation-index records in (lower, upper] can enter the run. A restart
-//! or eviction rebuilds that window once, then seeks past the portable key.
-//! Anonymous files keep both keys and the sort permutation off the heap.
-use super::{ScanCtx, Window};
-use branch::keys;
-use model::{Result, cache::ShardedTtlClockCache};
-use parking_lot::Mutex;
+//! Anonymous-tempfile ordered run for spilled history candidate windows.
+//! Both keys and the sort permutation stay off the heap so peak memory is O(1).
+use model::Result;
 use std::{
     cmp::Ordering,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    sync::{Arc, LazyLock, Weak},
-    time::Duration,
 };
 
-type Shared = Arc<Mutex<Run>>;
-static RUNS: LazyLock<ShardedTtlClockCache<Window, Shared>> =
-    LazyLock::new(|| ShardedTtlClockCache::new(32, Duration::from_secs(300)));
-
-pub(super) fn release(window: &Window) {
-    RUNS.remove(window);
-}
-
-pub(super) fn open(ctx: &mut ScanCtx<'_>, window: Window, prefix: &[u8]) -> Result<Shared> {
-    let store = ctx.catalog.store();
-    if let Some(run) = RUNS.get(&window)
-        && run.lock().owner.ptr_eq(&Arc::downgrade(store))
-    {
-        return Ok(run);
-    }
-    RUNS.purge_expired();
-    let mut run = Run {
-        owner: Arc::downgrade(store),
-        data: tempfile::tempfile()?,
-        offsets: tempfile::tempfile()?,
-        count: 0,
-    };
-    let end = keys::branch_hist_gen_seek_after(window.upper);
-    let mut cursor = keys::branch_hist_gen_seek_after(window.lower).map(Vec::from);
-    while let Some(start) = cursor {
-        let page = ctx.snap.scan_prefix_until(
-            keys::HIST_GEN,
-            Some(&start),
-            end.as_ref().map(|v| v.as_slice()),
-            1,
-        )?;
-        ctx.history_index_visits += page.entries.len() as u64;
-        ctx.peak_history_keys = ctx.peak_history_keys.max(page.entries.len());
-        for (raw, value) in &page.entries {
-            let (_, key) = keys::decode_branch_hist_gen_key(raw)?;
-            keys::decode_history_change_kind(value)?;
-            if key.starts_with(prefix) {
-                run.push(key)?;
-            }
-        }
-        cursor = page.next_cursor.clone();
-    }
-    run.sort()?;
-    let run = Arc::new(Mutex::new(run));
-    RUNS.insert(window, run.clone());
-    Ok(run)
-}
-
 pub(super) struct Run {
-    // A reopened or cloned volume can have the same on-disk UUID.
-    owner: Weak<volume::Store>,
     data: File,
     offsets: File,
     count: u64,
@@ -78,7 +21,15 @@ fn number(file: &mut File, offset: u64) -> Result<u64> {
 }
 
 impl Run {
-    fn push(&mut self, key: &[u8]) -> Result<()> {
+    pub(super) fn new() -> Result<Self> {
+        Ok(Self {
+            data: tempfile::tempfile()?,
+            offsets: tempfile::tempfile()?,
+            count: 0,
+        })
+    }
+
+    pub(super) fn push(&mut self, key: &[u8]) -> Result<()> {
         self.offsets
             .write_all(&self.data.stream_position()?.to_le_bytes())?;
         self.data.write_all(&(key.len() as u64).to_le_bytes())?;
@@ -114,7 +65,7 @@ impl Run {
     }
 
     // Bottom-up merge sort only moves fixed-width offsets.
-    fn sort(&mut self) -> Result<()> {
+    pub(super) fn sort(&mut self) -> Result<()> {
         let mut width = 1;
         while width < self.count {
             let mut output = tempfile::tempfile()?;
@@ -192,12 +143,7 @@ impl Run {
 
 #[test]
 fn spill_orders_binary_prefixes_and_seeks_past_all_versions() -> Result<()> {
-    let mut run = Run {
-        owner: Weak::new(),
-        data: tempfile::tempfile()?,
-        offsets: tempfile::tempfile()?,
-        count: 0,
-    };
+    let mut run = Run::new()?;
     let base = vec![0xff; 512];
     let low = [base.as_slice(), &[0]].concat();
     let high = [base.as_slice(), &[0xff]].concat();

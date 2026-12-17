@@ -16,8 +16,8 @@ use contracts::{
 };
 use gamja_agent::test_support::replicated_pair;
 use gamja_edge::{config::UpstreamTarget, router::EdgeRole, test_support::EdgeUnderTest};
-use gamja_gw_s3::{S3GatewayConfig, S3GatewayNode};
-use gamja_gw_table::{TableGatewayConfig, TableGatewayNode};
+use gamja_gateway::s3::{S3GatewayConfig, S3GatewayNode};
+use gamja_gateway::table::{TableGatewayConfig, TableGatewayNode};
 use gateway_kit::http::PeerRole;
 use http::{HeaderMap, HeaderName, HeaderValue, Request};
 use model::time::{format_amz_date_utc, now_ms, now_secs};
@@ -420,7 +420,7 @@ async fn gateway_enforces_exact_member_branch_identity_for_s3_and_table() -> Tes
     for (base, auth_set, role, name) in [
         (
             &mut s3_cfg.base,
-            &mut s3_cfg.access.auth,
+            &mut s3_cfg.auth,
             PeerRole::GatewayS3,
             "gw-s3-1",
         ),
@@ -472,65 +472,54 @@ async fn gateway_enforces_exact_member_branch_identity_for_s3_and_table() -> Tes
     )
     .await?;
 
-    // --- Seed physical buckets and tables on `main` via unscoped role ---
-    for bucket in ["orders-assets", "other-assets"] {
-        let path = format!("/{bucket}");
-        let (st, _) = send_signed_s3(
-            &http,
-            edge_addr,
-            &unscoped,
-            S3Req {
-                method: "PUT",
-                path: &path,
-                body: &[],
-                signed: &[],
-                unsigned: &[],
-            },
-        )
-        .await?;
-        assert_eq!(st, 200, "create bucket {bucket}");
-    }
-    assert_eq!(
+    let s3_call = async |creds: &Credentials,
+                         method: &str,
+                         path: &str,
+                         body: &[u8],
+                         signed: &[(&str, &str)],
+                         unsigned: &[(&str, &str)]| {
         send_signed_s3(
             &http,
             edge_addr,
-            &unscoped,
+            creds,
             S3Req {
-                method: "PUT",
-                path: "/orders-assets/seed.txt",
-                body: b"main-seed",
-                signed: &[],
-                unsigned: &[],
+                method,
+                path,
+                body,
+                signed,
+                unsigned,
             },
         )
-        .await?
-        .0,
-        200
-    );
-    assert_eq!(
-        send_signed_s3(
+        .await
+    };
+    let ddb_call = async |creds: &Credentials, op: &str, body: &serde_json::Value| {
+        send_signed_ddb(
             &http,
             edge_addr,
-            &unscoped,
-            S3Req {
-                method: "PUT",
-                path: "/other-assets/secret.txt",
-                body: b"other-main-secret",
-                signed: &[],
-                unsigned: &[],
-            },
+            creds,
+            &format!("DynamoDB_20120810.{op}"),
+            body,
         )
-        .await?
-        .0,
-        200
-    );
+        .await
+    };
 
+    // --- Seed physical buckets and tables on `main` via unscoped role ---
+    for (method, path, body) in [
+        ("PUT", "/orders-assets", b"".as_slice()),
+        ("PUT", "/other-assets", b""),
+        ("PUT", "/orders-assets/seed.txt", b"main-seed"),
+        ("PUT", "/other-assets/secret.txt", b"other-main-secret"),
+    ] {
+        assert_eq!(
+            s3_call(&unscoped, method, path, body, &[], &[]).await?.0,
+            200,
+            "{path}"
+        );
+    }
     for tbl in ["orders", "audit"] {
-        let (st, resp) = send_signed_ddb(
-            &http,
-            edge_addr,
+        let (st, resp) = ddb_call(
             &unscoped,
-            "DynamoDB_20120810.CreateTable",
+            "CreateTable",
             &json!({
                 "TableName": tbl,
                 "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
@@ -541,30 +530,18 @@ async fn gateway_enforces_exact_member_branch_identity_for_s3_and_table() -> Tes
         .await?;
         assert_eq!(st, 200, "create table {tbl}: {resp}");
     }
-    assert_eq!(
-        send_signed_ddb(
-            &http,
-            edge_addr,
-            &unscoped,
-            "DynamoDB_20120810.PutItem",
-            &json!({"TableName": "orders", "Item": {"pk": {"S": "o1"}, "val": {"S": "main-v1"}}}),
-        )
-        .await?
-        .0,
-        200
-    );
-    assert_eq!(
-        send_signed_ddb(
-            &http,
-            edge_addr,
-            &unscoped,
-            "DynamoDB_20120810.PutItem",
-            &json!({"TableName": "audit", "Item": {"pk": {"S": "a1"}, "val": {"S": "audit-main"}}}),
-        )
-        .await?
-        .0,
-        200
-    );
+    for (tbl, pk, val) in [("orders", "o1", "main-v1"), ("audit", "a1", "audit-main")] {
+        assert_eq!(
+            ddb_call(
+                &unscoped,
+                "PutItem",
+                &json!({"TableName": tbl, "Item": {"pk": {"S": pk}, "val": {"S": val}}})
+            )
+            .await?
+            .0,
+            200
+        );
+    }
 
     // Record a real as-of timestamp before creating branches.
     let as_of_ts = now_ms();
@@ -577,8 +554,7 @@ async fn gateway_enforces_exact_member_branch_identity_for_s3_and_table() -> Tes
     })
     .await??;
 
-    // Create real CoW stack branches via the production StackBranch saga so member BranchIds
-    // match the exact `stk/<stack_id>/<service>/<idx>` contract used by branch deploy.
+    // Create real CoW stack branches via the production StackBranch saga.
     let (console_cert, console_key) = pki.material(PeerRole::Console, "console-1")?;
     let console_pool =
         transport::DirectPeerPool::new_mtls(pki.ca_bytes(), &console_cert, &console_key)?;
@@ -628,16 +604,17 @@ async fn gateway_enforces_exact_member_branch_identity_for_s3_and_table() -> Tes
     let tbl_branch_other_owned = member_id(&stack_a, MemberService::Table, "audit");
     let s3_branch_sib_owned = member_id(&stack_sib, MemberService::S3, "orders-assets");
     let tbl_branch_sib_owned = member_id(&stack_sib, MemberService::Table, "orders");
-    let s3_branch_a = s3_branch_a_owned.as_str();
-    let s3_branch_other = s3_branch_other_owned.as_str();
-    let tbl_branch_a = tbl_branch_a_owned.as_str();
-    let tbl_branch_other = tbl_branch_other_owned.as_str();
-    let s3_branch_sib = s3_branch_sib_owned.as_str();
-    let tbl_branch_sib = tbl_branch_sib_owned.as_str();
+    let (s3_branch_a, s3_branch_other, s3_branch_sib) = (
+        s3_branch_a_owned.as_str(),
+        s3_branch_other_owned.as_str(),
+        s3_branch_sib_owned.as_str(),
+    );
+    let (tbl_branch_a, tbl_branch_other, tbl_branch_sib) = (
+        tbl_branch_a_owned.as_str(),
+        tbl_branch_other_owned.as_str(),
+        tbl_branch_sib_owned.as_str(),
+    );
 
-    // Intentionally grant wildcard Action:"*" constrained ONLY by exact gamja:BranchId to prove
-    // that unsupported actions, multi-resource ops, historical reads, and foreign branches are
-    // denied by the gateway authorization boundary itself.
     let scoped = assume_role_creds(
         &authority,
         &admin.cookie,
@@ -647,160 +624,103 @@ async fn gateway_enforces_exact_member_branch_identity_for_s3_and_table() -> Tes
             "Version": "2012-10-17",
             "Statement": [
                 {
-                    "Effect": "Allow",
-                    "Action": "*",
+                    "Effect": "Allow", "Action": "*",
                     "Resource": [
-                        "arn:gamja:s3:::orders-assets",
-                        "arn:gamja:s3:::orders-assets/*",
-                        "arn:gamja:s3:::other-assets",
-                        "arn:gamja:s3:::other-assets/*"
+                        "arn:gamja:s3:::orders-assets", "arn:gamja:s3:::orders-assets/*",
+                        "arn:gamja:s3:::other-assets", "arn:gamja:s3:::other-assets/*"
                     ],
-                    "Condition": {
-                        "StringEquals": { "gamja:BranchId": s3_branch_a }
-                    }
+                    "Condition": { "StringEquals": { "gamja:BranchId": s3_branch_a } }
                 },
                 {
-                    "Effect": "Allow",
-                    "Action": "*",
-                    "Resource": [
-                        "arn:gamja:dynamodb:*:root:table/orders",
-                        "arn:gamja:dynamodb:*:root:table/audit"
-                    ],
-                    "Condition": {
-                        "StringEquals": { "gamja:BranchId": tbl_branch_a }
-                    }
+                    "Effect": "Allow", "Action": "*",
+                    "Resource": ["arn:gamja:dynamodb:*:root:table/orders", "arn:gamja:dynamodb:*:root:table/audit"],
+                    "Condition": { "StringEquals": { "gamja:BranchId": tbl_branch_a } }
                 }
             ]
         }),
     )
     .await?;
 
-    // Seed sibling branch data via unscoped role so we can prove zero sibling leakage/mutation.
+    // Seed sibling branch data via unscoped role.
     assert_eq!(
-        send_signed_s3(
-            &http,
-            edge_addr,
+        s3_call(
             &unscoped,
-            S3Req {
-                method: "PUT",
-                path: "/orders-assets/sibling.txt",
-                body: b"sibling-s3-data",
-                signed: &[(headers::BRANCH, s3_branch_sib)],
-                unsigned: &[],
-            },
+            "PUT",
+            "/orders-assets/sibling.txt",
+            b"sibling-s3-data",
+            &[(headers::BRANCH, s3_branch_sib)],
+            &[]
         )
         .await?
         .0,
         200
     );
     assert_eq!(
-        send_signed_ddb(
-            &http,
-            edge_addr,
-            &unscoped,
-            "DynamoDB_20120810.PutItem",
-            &json!({
-                "TableName": "orders",
-                "BranchName": tbl_branch_sib,
-                "Item": {"pk": {"S": "sib"}, "val": {"S": "sibling-tbl-data"}}
-            }),
-        )
-        .await?
-        .0,
+        ddb_call(&unscoped, "PutItem", &json!({"TableName":"orders","BranchName":tbl_branch_sib,"Item":{"pk":{"S":"sib"},"val":{"S":"sibling-tbl-data"}}})).await?.0,
         200
     );
 
-    // =========================================================================
     // PART 1: S3 GATEWAY ENFORCEMENT
-    // =========================================================================
-
-    // 1.1 Matching branch allowed (PUT, GET, HEAD, LIST, DELETE, bulk DeleteObjects, presigned GET).
+    let br_a = [(headers::BRANCH, s3_branch_a)];
     assert_eq!(
-        send_signed_s3(
-            &http,
-            edge_addr,
+        s3_call(
             &scoped,
-            S3Req {
-                method: "PUT",
-                path: "/orders-assets/branch-only.txt",
-                body: b"branch-a-payload",
-                signed: &[(headers::BRANCH, s3_branch_a)],
-                unsigned: &[],
-            },
+            "PUT",
+            "/orders-assets/branch-only.txt",
+            b"branch-a-payload",
+            &br_a,
+            &[]
         )
         .await?
         .0,
         200
     );
-    let (st, body) = send_signed_s3(
-        &http,
-        edge_addr,
-        &scoped,
-        S3Req {
-            method: "GET",
-            path: "/orders-assets/branch-only.txt",
-            body: &[],
-            signed: &[(headers::BRANCH, s3_branch_a)],
-            unsigned: &[],
-        },
-    )
-    .await?;
-    assert_eq!(st, 200);
-    assert_eq!(body, b"branch-a-payload");
-
-    let (st, seed_body) = send_signed_s3(
-        &http,
-        edge_addr,
-        &scoped,
-        S3Req {
-            method: "GET",
-            path: "/orders-assets/seed.txt",
-            body: &[],
-            signed: &[(headers::BRANCH, s3_branch_a)],
-            unsigned: &[],
-        },
-    )
-    .await?;
-    assert_eq!(st, 200);
-    assert_eq!(seed_body, b"main-seed");
-
     assert_eq!(
-        send_signed_s3(
-            &http,
-            edge_addr,
+        s3_call(
             &scoped,
-            S3Req {
-                method: "HEAD",
-                path: "/orders-assets/branch-only.txt",
-                body: &[],
-                signed: &[(headers::BRANCH, s3_branch_a)],
-                unsigned: &[],
-            },
+            "GET",
+            "/orders-assets/branch-only.txt",
+            &[],
+            &br_a,
+            &[]
+        )
+        .await?,
+        (200, b"branch-a-payload".to_vec())
+    );
+    assert_eq!(
+        s3_call(&scoped, "GET", "/orders-assets/seed.txt", &[], &br_a, &[]).await?,
+        (200, b"main-seed".to_vec())
+    );
+    assert_eq!(
+        s3_call(
+            &scoped,
+            "HEAD",
+            "/orders-assets/branch-only.txt",
+            &[],
+            &br_a,
+            &[]
         )
         .await?
         .0,
         200
     );
-    let (st, list_xml) = send_signed_s3(
-        &http,
-        edge_addr,
+    let (st, list_xml) = s3_call(
         &scoped,
-        S3Req {
-            method: "GET",
-            path: "/orders-assets?list-type=2",
-            body: &[],
-            signed: &[(headers::BRANCH, s3_branch_a)],
-            unsigned: &[],
-        },
+        "GET",
+        "/orders-assets?list-type=2",
+        &[],
+        &br_a,
+        &[],
     )
     .await?;
-    assert_eq!(st, 200);
     let list_text = String::from_utf8_lossy(&list_xml);
-    assert!(list_text.contains("<Key>branch-only.txt</Key>"));
-    assert!(list_text.contains("<Key>seed.txt</Key>"));
-    assert!(!list_text.contains("sibling.txt"));
+    assert!(
+        st == 200
+            && list_text.contains("<Key>branch-only.txt</Key>")
+            && list_text.contains("<Key>seed.txt</Key>")
+            && !list_text.contains("sibling.txt")
+    );
 
-    // Presigned GET with x-gamja-branch signed -> allowed on matching branch.
     let presigned_ok = presigned_s3_get(
         &edge_addr.to_string(),
         "/orders-assets/branch-only.txt",
@@ -808,312 +728,116 @@ async fn gateway_enforces_exact_member_branch_identity_for_s3_and_table() -> Tes
         Some(s3_branch_a),
         now_secs(),
     );
-    let (st, pre_body) = send_presigned_s3_get(
-        &http,
-        edge_addr,
-        &presigned_ok,
-        &[(headers::BRANCH, s3_branch_a)],
-    )
-    .await?;
-    assert_eq!(st, 200);
-    assert_eq!(pre_body, b"branch-a-payload");
-
-    // Bulk DeleteObjects on matching branch deletes only branch overlay entries, leaving main intact.
     assert_eq!(
-        send_signed_s3(
-            &http,
-            edge_addr,
+        send_presigned_s3_get(&http, edge_addr, &presigned_ok, &br_a).await?,
+        (200, b"branch-a-payload".to_vec())
+    );
+
+    assert_eq!(
+        s3_call(
             &scoped,
-            S3Req {
-                method: "PUT",
-                path: "/orders-assets/bulk-1.txt",
-                body: b"b1",
-                signed: &[(headers::BRANCH, s3_branch_a)],
-                unsigned: &[],
-            },
+            "PUT",
+            "/orders-assets/bulk-1.txt",
+            b"b1",
+            &br_a,
+            &[]
         )
         .await?
         .0,
         200
     );
     let del_xml = b"<Delete><Object><Key>bulk-1.txt</Key></Object><Object><Key>seed.txt</Key></Object></Delete>";
-    let (st, del_resp) = send_signed_s3(
-        &http,
-        edge_addr,
+    let (st, del_resp) = s3_call(
         &scoped,
-        S3Req {
-            method: "POST",
-            path: "/orders-assets?delete=",
-            body: del_xml,
-            signed: &[(headers::BRANCH, s3_branch_a)],
-            unsigned: &[],
-        },
+        "POST",
+        "/orders-assets?delete=",
+        del_xml,
+        &br_a,
+        &[],
     )
     .await?;
-    assert_eq!(
-        st,
-        200,
-        "bulk delete on branch: {}",
-        String::from_utf8_lossy(&del_resp)
-    );
     let del_text = String::from_utf8_lossy(&del_resp);
-    assert!(del_text.contains("<Key>bulk-1.txt</Key>"), "{del_text}");
-    assert!(del_text.contains("<Key>seed.txt</Key>"), "{del_text}");
-    assert!(!del_text.contains("<Error>"), "{del_text}");
-
+    assert!(
+        st == 200
+            && del_text.contains("<Key>bulk-1.txt</Key>")
+            && del_text.contains("<Key>seed.txt</Key>")
+            && !del_text.contains("<Error>"),
+        "{del_text}"
+    );
     assert_eq!(
-        send_signed_s3(
-            &http,
-            edge_addr,
+        s3_call(
             &scoped,
-            S3Req {
-                method: "DELETE",
-                path: "/orders-assets/branch-only.txt",
-                body: &[],
-                signed: &[(headers::BRANCH, s3_branch_a)],
-                unsigned: &[],
-            },
+            "DELETE",
+            "/orders-assets/branch-only.txt",
+            &[],
+            &br_a,
+            &[]
         )
         .await?
         .0,
         204
     );
 
-    // 1.2 Warm-cache denials: missing, main, sibling, foreign, unknown, malformed, unsigned,
-    // presigned unsigned/tampered, historical as-of, copy mixing, and unsupported control ops.
-    for (label, method, path, body, signed_hdrs, unsigned_hdrs, expected_status) in [
-        (
-            "missing selector GET",
-            "GET",
-            "/orders-assets/seed.txt",
-            b"".as_slice(),
-            &[][..],
-            &[][..],
-            403,
-        ),
-        (
-            "missing selector PUT",
-            "PUT",
-            "/orders-assets/leak.txt",
-            b"leak",
-            &[][..],
-            &[][..],
-            403,
-        ),
-        (
-            "main selector GET",
-            "GET",
-            "/orders-assets/seed.txt",
-            b"",
-            &[(headers::BRANCH, "main")][..],
-            &[][..],
-            403,
-        ),
-        (
-            "main selector PUT",
-            "PUT",
-            "/orders-assets/leak.txt",
-            b"leak",
-            &[(headers::BRANCH, "main")][..],
-            &[][..],
-            403,
-        ),
-        (
-            "sibling selector GET",
-            "GET",
-            "/orders-assets/sibling.txt",
-            b"",
-            &[(headers::BRANCH, s3_branch_sib)][..],
-            &[][..],
-            403,
-        ),
-        (
-            "sibling selector PUT",
-            "PUT",
-            "/orders-assets/sibling-leak.txt",
-            b"leak",
-            &[(headers::BRANCH, s3_branch_sib)][..],
-            &[][..],
-            403,
-        ),
-        (
-            "foreign bucket with s3_branch_a",
-            "GET",
-            "/other-assets/secret.txt",
-            b"",
-            &[(headers::BRANCH, s3_branch_a)][..],
-            &[][..],
-            403,
-        ),
-        (
-            "foreign branch on orders-assets",
-            "GET",
-            "/orders-assets/seed.txt",
-            b"",
-            &[(headers::BRANCH, s3_branch_other)][..],
-            &[][..],
-            403,
-        ),
-        (
-            "table branch sent to S3",
-            "GET",
-            "/orders-assets/seed.txt",
-            b"",
-            &[(headers::BRANCH, tbl_branch_a)][..],
-            &[][..],
-            403,
-        ),
-        (
-            "unknown branch",
-            "GET",
-            "/orders-assets/seed.txt",
-            b"",
-            &[(headers::BRANCH, "stk/unknown/s3/99")][..],
-            &[][..],
-            403,
-        ),
-        (
-            "malformed branch",
-            "GET",
-            "/orders-assets/seed.txt",
-            b"",
-            &[(headers::BRANCH, "bad branch")][..],
-            &[][..],
-            400,
-        ),
-        (
-            "duplicate branch header",
-            "GET",
-            "/orders-assets/seed.txt",
-            b"",
-            &[
-                (headers::BRANCH, s3_branch_a),
-                (headers::BRANCH, s3_branch_a),
-            ][..],
-            &[][..],
-            400,
-        ),
-        (
-            "unsigned branch header GET",
-            "GET",
-            "/orders-assets/seed.txt",
-            b"",
-            &[][..],
-            &[(headers::BRANCH, s3_branch_a)][..],
-            403,
-        ),
-        (
-            "unsigned branch header PUT",
-            "PUT",
-            "/orders-assets/unsigned-leak.txt",
-            b"leak",
-            &[][..],
-            &[(headers::BRANCH, s3_branch_a)][..],
-            403,
-        ),
-        (
-            "cross-bucket copy mixing main into branch",
-            "PUT",
-            "/orders-assets/copied.txt",
-            b"",
-            &[
-                (headers::BRANCH, s3_branch_a),
-                (headers::amz::COPY_SOURCE, "/other-assets/secret.txt"),
-            ][..],
-            &[][..],
-            403,
-        ),
-        (
-            "same-bucket copy unsupported under branch grant",
-            "PUT",
-            "/orders-assets/copied.txt",
-            b"",
-            &[
-                (headers::BRANCH, s3_branch_a),
-                (headers::amz::COPY_SOURCE, "/orders-assets/seed.txt"),
-            ][..],
-            &[][..],
-            403,
-        ),
-        (
-            "HeadBucket unsupported even though s3:ListBucket",
-            "HEAD",
-            "/orders-assets",
-            b"",
-            &[(headers::BRANCH, s3_branch_a)][..],
-            &[][..],
-            403,
-        ),
-        (
-            "DeleteBucket unsupported",
-            "DELETE",
-            "/orders-assets",
-            b"",
-            &[(headers::BRANCH, s3_branch_a)][..],
-            &[][..],
-            403,
-        ),
-        (
-            "GetBucketPolicy unsupported",
-            "GET",
-            "/orders-assets?policy=",
-            b"",
-            &[(headers::BRANCH, s3_branch_a)][..],
-            &[][..],
-            403,
-        ),
-        (
-            "ListMultipartUploads unsupported",
-            "GET",
-            "/orders-assets?uploads=",
-            b"",
-            &[(headers::BRANCH, s3_branch_a)][..],
-            &[][..],
-            403,
-        ),
-    ] {
-        let (st, resp) = send_signed_s3(
-            &http,
-            edge_addr,
-            &scoped,
-            S3Req {
-                method,
-                path,
-                body,
-                signed: signed_hdrs,
-                unsigned: unsigned_hdrs,
-            },
-        )
-        .await?;
+    let as_of_str = as_of_ts.to_string();
+    let s3_denial_spec = format!(
+        r#"
+missing selector GET | GET | /orders-assets/seed.txt | - | - | - | 403
+missing selector PUT | PUT | /orders-assets/leak.txt | leak | - | - | 403
+main selector GET | GET | /orders-assets/seed.txt | - | {b}=main | - | 403
+main selector PUT | PUT | /orders-assets/leak.txt | leak | {b}=main | - | 403
+sibling selector GET | GET | /orders-assets/sibling.txt | - | {b}={s3_branch_sib} | - | 403
+sibling selector PUT | PUT | /orders-assets/sibling-leak.txt | leak | {b}={s3_branch_sib} | - | 403
+foreign bucket | GET | /other-assets/secret.txt | - | {b}={s3_branch_a} | - | 403
+foreign branch | GET | /orders-assets/seed.txt | - | {b}={s3_branch_other} | - | 403
+table branch to S3 | GET | /orders-assets/seed.txt | - | {b}={tbl_branch_a} | - | 403
+unknown branch | GET | /orders-assets/seed.txt | - | {b}=stk/unknown/s3/99 | - | 403
+malformed branch | GET | /orders-assets/seed.txt | - | {b}=bad branch | - | 400
+duplicate branch header | GET | /orders-assets/seed.txt | - | {b}={s3_branch_a};{b}={s3_branch_a} | - | 400
+unsigned branch GET | GET | /orders-assets/seed.txt | - | - | {b}={s3_branch_a} | 403
+unsigned branch PUT | PUT | /orders-assets/unsigned-leak.txt | leak | - | {b}={s3_branch_a} | 403
+cross-bucket copy | PUT | /orders-assets/copied.txt | - | {b}={s3_branch_a};{cp}=/other-assets/secret.txt | - | 403
+same-bucket copy | PUT | /orders-assets/copied.txt | - | {b}={s3_branch_a};{cp}=/orders-assets/seed.txt | - | 403
+HeadBucket unsupported | HEAD | /orders-assets | - | {b}={s3_branch_a} | - | 403
+DeleteBucket unsupported | DELETE | /orders-assets | - | {b}={s3_branch_a} | - | 403
+GetBucketPolicy unsupported | GET | /orders-assets?policy= | - | {b}={s3_branch_a} | - | 403
+ListMultipartUploads unsupported | GET | /orders-assets?uploads= | - | {b}={s3_branch_a} | - | 403
+historical as-of read | GET | /orders-assets/seed.txt | - | {b}={s3_branch_a};{ao}={as_of_str} | - | 403
+"#,
+        b = headers::BRANCH,
+        cp = headers::amz::COPY_SOURCE,
+        ao = headers::AS_OF,
+    );
+    fn parse_hdrs(raw: &str) -> Vec<(&str, &str)> {
+        if raw == "-" {
+            Vec::new()
+        } else {
+            raw.split(';').map(|h| h.split_once('=').unwrap()).collect()
+        }
+    }
+    for line in s3_denial_spec
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        let p: Vec<&str> = line.split(" | ").collect();
+        let body = if p[3] == "-" {
+            b"".as_slice()
+        } else {
+            p[3].as_bytes()
+        };
+        let signed = parse_hdrs(p[4]);
+        let unsigned = parse_hdrs(p[5]);
+        let expected: u16 = p[6].parse().unwrap();
+        let (st, resp) = s3_call(&scoped, p[1], p[2], body, &signed, &unsigned).await?;
         assert_eq!(
             st,
-            expected_status,
-            "S3 case '{label}': {}",
+            expected,
+            "S3 case '{}': {}",
+            p[0],
             String::from_utf8_lossy(&resp)
         );
     }
 
-    // Historical as-of read on matching branch denied.
-    let as_of_str = as_of_ts.to_string();
-    let (st, _) = send_signed_s3(
-        &http,
-        edge_addr,
-        &scoped,
-        S3Req {
-            method: "GET",
-            path: "/orders-assets/seed.txt",
-            body: &[],
-            signed: &[
-                (headers::BRANCH, s3_branch_a),
-                (headers::AS_OF, as_of_str.as_str()),
-            ],
-            unsigned: &[],
-        },
-    )
-    .await?;
-    assert_eq!(st, 403, "S3 historical as-of read must be denied");
-
-    // Presigned GET with unsigned x-gamja-branch -> denied (403).
     let presigned_unsigned = presigned_s3_get(
         &edge_addr.to_string(),
         "/orders-assets/seed.txt",
@@ -1121,481 +845,225 @@ async fn gateway_enforces_exact_member_branch_identity_for_s3_and_table() -> Tes
         None,
         now_secs(),
     );
-    let (st, _) = send_presigned_s3_get(
-        &http,
-        edge_addr,
-        &presigned_unsigned,
-        &[(headers::BRANCH, s3_branch_a)],
-    )
-    .await?;
     assert_eq!(
-        st, 403,
-        "presigned GET with unsigned x-gamja-branch must be denied"
+        send_presigned_s3_get(&http, edge_addr, &presigned_unsigned, &br_a)
+            .await?
+            .0,
+        403
     );
-
-    // Presigned GET with tampered x-gamja-branch -> rejected by signature check (403).
-    let (st, _) = send_presigned_s3_get(
-        &http,
-        edge_addr,
-        &presigned_ok,
-        &[(headers::BRANCH, s3_branch_sib)],
-    )
-    .await?;
     assert_eq!(
-        st, 403,
-        "presigned GET with tampered x-gamja-branch must be denied"
-    );
-
-    // 1.3 Unscoped role behaves identically to before (main, unsigned branch header, HeadBucket, CopyObject).
-    assert_eq!(
-        send_signed_s3(
+        send_presigned_s3_get(
             &http,
             edge_addr,
+            &presigned_ok,
+            &[(headers::BRANCH, s3_branch_sib)]
+        )
+        .await?
+        .0,
+        403
+    );
+
+    // Unscoped role preserves baseline behavior; main and sibling S3 data remain unchanged.
+    assert_eq!(
+        s3_call(&unscoped, "HEAD", "/orders-assets", &[], &[], &[])
+            .await?
+            .0,
+        200
+    );
+    assert_eq!(
+        s3_call(
             &unscoped,
-            S3Req {
-                method: "HEAD",
-                path: "/orders-assets",
-                body: &[],
-                signed: &[],
-                unsigned: &[],
-            },
+            "GET",
+            "/orders-assets/sibling.txt",
+            &[],
+            &[],
+            &[(headers::BRANCH, s3_branch_sib)]
+        )
+        .await?,
+        (200, b"sibling-s3-data".to_vec())
+    );
+    assert_eq!(
+        s3_call(
+            &unscoped,
+            "PUT",
+            "/orders-assets/unscoped-copy.txt",
+            &[],
+            &[(headers::amz::COPY_SOURCE, "/other-assets/secret.txt")],
+            &[]
         )
         .await?
         .0,
         200
     );
-    let (st, unsigned_unscoped) = send_signed_s3(
-        &http,
-        edge_addr,
-        &unscoped,
-        S3Req {
-            method: "GET",
-            path: "/orders-assets/sibling.txt",
-            body: &[],
-            signed: &[],
-            unsigned: &[(headers::BRANCH, s3_branch_sib)],
-        },
-    )
-    .await?;
-    assert_eq!(st, 200);
-    assert_eq!(unsigned_unscoped, b"sibling-s3-data");
     assert_eq!(
-        send_signed_s3(
-            &http,
-            edge_addr,
-            &unscoped,
-            S3Req {
-                method: "PUT",
-                path: "/orders-assets/unscoped-copy.txt",
-                body: &[],
-                signed: &[(headers::amz::COPY_SOURCE, "/other-assets/secret.txt")],
-                unsigned: &[],
-            },
-        )
-        .await?
-        .0,
-        200
+        s3_call(&unscoped, "GET", "/orders-assets/seed.txt", &[], &[], &[]).await?,
+        (200, b"main-seed".to_vec())
     );
-
-    // 1.4 Main and sibling S3 data remain completely unchanged.
-    let (st, main_seed) = send_signed_s3(
-        &http,
-        edge_addr,
-        &unscoped,
-        S3Req {
-            method: "GET",
-            path: "/orders-assets/seed.txt",
-            body: &[],
-            signed: &[],
-            unsigned: &[],
-        },
-    )
-    .await?;
-    assert_eq!(st, 200);
-    assert_eq!(main_seed, b"main-seed");
     for absent in [
         "/orders-assets/leak.txt",
         "/orders-assets/copied.txt",
         "/orders-assets/unsigned-leak.txt",
     ] {
         assert_eq!(
-            send_signed_s3(
-                &http,
-                edge_addr,
-                &unscoped,
-                S3Req {
-                    method: "GET",
-                    path: absent,
-                    body: &[],
-                    signed: &[],
-                    unsigned: &[],
-                },
-            )
-            .await?
-            .0,
+            s3_call(&unscoped, "GET", absent, &[], &[], &[]).await?.0,
             404,
-            "{absent} must not exist on main"
+            "{absent}"
         );
     }
     assert_eq!(
-        send_signed_s3(
-            &http,
-            edge_addr,
+        s3_call(
             &unscoped,
-            S3Req {
-                method: "GET",
-                path: "/orders-assets/sibling-leak.txt",
-                body: &[],
-                signed: &[(headers::BRANCH, s3_branch_sib)],
-                unsigned: &[],
-            },
+            "GET",
+            "/orders-assets/sibling-leak.txt",
+            &[],
+            &[(headers::BRANCH, s3_branch_sib)],
+            &[]
         )
         .await?
         .0,
         404
     );
 
-    // =========================================================================
     // PART 2: TABLE GATEWAY ENFORCEMENT
-    // =========================================================================
-
-    // 2.1 Matching branch allowed (PutItem, GetItem, UpdateItem, Query, Scan, DeleteItem).
-    let (st, resp) = send_signed_ddb(
-        &http,
-        edge_addr,
+    assert_eq!(ddb_call(&scoped, "PutItem", &json!({"TableName":"orders","BranchName":tbl_branch_a,"Item":{"pk":{"S":"b1"},"val":{"S":"branch-a"}}})).await?.0, 200);
+    let (st, got) = ddb_call(
         &scoped,
-        "DynamoDB_20120810.PutItem",
-        &json!({
-            "TableName": "orders",
-            "BranchName": tbl_branch_a,
-            "Item": {"pk": {"S": "b1"}, "val": {"S": "branch-a"}}
-        }),
+        "GetItem",
+        &json!({"TableName":"orders","BranchName":tbl_branch_a,"Key":{"pk":{"S":"b1"}}}),
     )
     .await?;
-    assert_eq!(st, 200, "PutItem matching branch: {resp}");
-
-    let (st, got) = send_signed_ddb(
-        &http,
-        edge_addr,
-        &scoped,
-        "DynamoDB_20120810.GetItem",
-        &json!({
-            "TableName": "orders",
-            "BranchName": tbl_branch_a,
-            "Key": {"pk": {"S": "b1"}}
-        }),
-    )
-    .await?;
-    assert_eq!(st, 200);
-    assert_eq!(got["Item"]["val"]["S"], "branch-a");
-
-    let (st, upd) = send_signed_ddb(
-        &http,
-        edge_addr,
-        &scoped,
-        "DynamoDB_20120810.UpdateItem",
-        &json!({
-            "TableName": "orders",
-            "BranchName": tbl_branch_a,
-            "Key": {"pk": {"S": "b1"}},
-            "UpdateExpression": "SET val = :v",
-            "ExpressionAttributeValues": {":v": {"S": "branch-a-v2"}},
-            "ReturnValues": "ALL_NEW"
-        }),
-    )
-    .await?;
-    assert_eq!(st, 200, "UpdateItem matching branch: {upd}");
-    assert_eq!(upd["Attributes"]["val"]["S"], "branch-a-v2");
-
-    let (st, q) = send_signed_ddb(
-        &http,
-        edge_addr,
-        &scoped,
-        "DynamoDB_20120810.Query",
-        &json!({
-            "TableName": "orders",
-            "BranchName": tbl_branch_a,
-            "KeyConditionExpression": "pk = :p",
-            "ExpressionAttributeValues": {":p": {"S": "b1"}}
-        }),
-    )
-    .await?;
-    assert_eq!(st, 200);
-    assert_eq!(q["Count"], 1);
-
-    let (st, sc) = send_signed_ddb(
-        &http,
-        edge_addr,
-        &scoped,
-        "DynamoDB_20120810.Scan",
-        &json!({"TableName": "orders", "BranchName": tbl_branch_a}),
-    )
-    .await?;
-    assert_eq!(st, 200);
-    let scan_str = sc.to_string();
-    assert!(scan_str.contains("branch-a-v2"));
-    assert!(!scan_str.contains("sibling-tbl-data"));
-
+    assert_eq!((st, &got["Item"]["val"]["S"]), (200, &json!("branch-a")));
+    let (st, upd) = ddb_call(&scoped, "UpdateItem", &json!({"TableName":"orders","BranchName":tbl_branch_a,"Key":{"pk":{"S":"b1"}},"UpdateExpression":"SET val = :v","ExpressionAttributeValues":{":v":{"S":"branch-a-v2"}},"ReturnValues":"ALL_NEW"})).await?;
     assert_eq!(
-        send_signed_ddb(
-            &http,
-            edge_addr,
+        (st, &upd["Attributes"]["val"]["S"]),
+        (200, &json!("branch-a-v2"))
+    );
+    let (st, q) = ddb_call(&scoped, "Query", &json!({"TableName":"orders","BranchName":tbl_branch_a,"KeyConditionExpression":"pk = :p","ExpressionAttributeValues":{":p":{"S":"b1"}}})).await?;
+    assert_eq!((st, &q["Count"]), (200, &json!(1)));
+    let (st, sc) = ddb_call(
+        &scoped,
+        "Scan",
+        &json!({"TableName":"orders","BranchName":tbl_branch_a}),
+    )
+    .await?;
+    let scan_str = sc.to_string();
+    assert!(
+        st == 200 && scan_str.contains("branch-a-v2") && !scan_str.contains("sibling-tbl-data")
+    );
+    assert_eq!(
+        ddb_call(
             &scoped,
-            "DynamoDB_20120810.DeleteItem",
-            &json!({
-                "TableName": "orders",
-                "BranchName": tbl_branch_a,
-                "Key": {"pk": {"S": "b1"}}
-            }),
+            "DeleteItem",
+            &json!({"TableName":"orders","BranchName":tbl_branch_a,"Key":{"pk":{"S":"b1"}}})
         )
         .await?
         .0,
         200
     );
 
-    // 2.2 Warm-cache denials: missing, main, sibling, foreign, unknown, malformed, historical,
-    // multi-table batch/transact mixing, and unsupported DDL/control ops.
-    // AWS DynamoDB JSON 1.0 returns HTTP 400 with `__type` distinguishing AccessDeniedException
-    // from ValidationException.
-    for (label, target, body, expected_type) in [
-        (
-            "missing BranchName GetItem",
-            "DynamoDB_20120810.GetItem",
-            json!({"TableName": "orders", "Key": {"pk": {"S": "o1"}}}),
-            "AccessDeniedException",
-        ),
-        (
-            "missing BranchName PutItem",
-            "DynamoDB_20120810.PutItem",
-            json!({"TableName": "orders", "Item": {"pk": {"S": "leak"}, "val": {"S": "x"}}}),
-            "AccessDeniedException",
-        ),
-        (
-            "main BranchName GetItem",
-            "DynamoDB_20120810.GetItem",
-            json!({"TableName": "orders", "BranchName": "main", "Key": {"pk": {"S": "o1"}}}),
-            "AccessDeniedException",
-        ),
-        (
-            "main BranchName PutItem",
-            "DynamoDB_20120810.PutItem",
-            json!({"TableName": "orders", "BranchName": "main", "Item": {"pk": {"S": "leak"}, "val": {"S": "x"}}}),
-            "AccessDeniedException",
-        ),
-        (
-            "sibling BranchName GetItem",
-            "DynamoDB_20120810.GetItem",
-            json!({"TableName": "orders", "BranchName": tbl_branch_sib, "Key": {"pk": {"S": "sib"}}}),
-            "AccessDeniedException",
-        ),
-        (
-            "sibling BranchName PutItem",
-            "DynamoDB_20120810.PutItem",
-            json!({"TableName": "orders", "BranchName": tbl_branch_sib, "Item": {"pk": {"S": "sib-leak"}, "val": {"S": "x"}}}),
-            "AccessDeniedException",
-        ),
-        (
-            "foreign table with tbl_branch_a",
-            "DynamoDB_20120810.GetItem",
-            json!({"TableName": "audit", "BranchName": tbl_branch_a, "Key": {"pk": {"S": "a1"}}}),
-            "AccessDeniedException",
-        ),
-        (
-            "foreign branch on orders",
-            "DynamoDB_20120810.GetItem",
-            json!({"TableName": "orders", "BranchName": tbl_branch_other, "Key": {"pk": {"S": "o1"}}}),
-            "AccessDeniedException",
-        ),
-        (
-            "S3 branch sent to Table",
-            "DynamoDB_20120810.GetItem",
-            json!({"TableName": "orders", "BranchName": s3_branch_a, "Key": {"pk": {"S": "o1"}}}),
-            "AccessDeniedException",
-        ),
-        (
-            "unknown branch",
-            "DynamoDB_20120810.GetItem",
-            json!({"TableName": "orders", "BranchName": "stk/unknown/table/99", "Key": {"pk": {"S": "o1"}}}),
-            "AccessDeniedException",
-        ),
-        (
-            "malformed branch",
-            "DynamoDB_20120810.GetItem",
-            json!({"TableName": "orders", "BranchName": "bad branch", "Key": {"pk": {"S": "o1"}}}),
-            "ValidationException",
-        ),
-        (
-            "historical AsOfMs read",
-            "DynamoDB_20120810.GetItem",
-            json!({"TableName": "orders", "BranchName": tbl_branch_a, "AsOfMs": as_of_ts, "Key": {"pk": {"S": "o1"}}}),
-            "AccessDeniedException",
-        ),
-        (
-            "BatchGetItem mixing orders and audit",
-            "DynamoDB_20120810.BatchGetItem",
-            json!({"BranchName": tbl_branch_a, "RequestItems": {"orders": {"Keys": [{"pk": {"S": "o1"}}]}, "audit": {"Keys": [{"pk": {"S": "a1"}}]}}}),
-            "AccessDeniedException",
-        ),
-        (
-            "BatchWriteItem mixing orders and audit",
-            "DynamoDB_20120810.BatchWriteItem",
-            json!({"BranchName": tbl_branch_a, "RequestItems": {"orders": [{"PutRequest": {"Item": {"pk": {"S": "batch-leak"}}}}], "audit": [{"PutRequest": {"Item": {"pk": {"S": "batch-leak"}}}}]}}),
-            "AccessDeniedException",
-        ),
-        (
-            "TransactGetItems mixing orders and audit",
-            "DynamoDB_20120810.TransactGetItems",
-            json!({"BranchName": tbl_branch_a, "TransactItems": [{"Get": {"TableName": "orders", "Key": {"pk": {"S": "o1"}}}}, {"Get": {"TableName": "audit", "Key": {"pk": {"S": "a1"}}}}]}),
-            "AccessDeniedException",
-        ),
-        (
-            "TransactWriteItems mixing orders and audit",
-            "DynamoDB_20120810.TransactWriteItems",
-            json!({"BranchName": tbl_branch_a, "TransactItems": [{"Put": {"TableName": "orders", "Item": {"pk": {"S": "tx-leak"}}}}, {"Put": {"TableName": "audit", "Item": {"pk": {"S": "tx-leak"}}}}]}),
-            "AccessDeniedException",
-        ),
-        (
-            "DescribeTable unsupported",
-            "DynamoDB_20120810.DescribeTable",
-            json!({"TableName": "orders", "BranchName": tbl_branch_a}),
-            "AccessDeniedException",
-        ),
-        (
-            "DeleteTable unsupported",
-            "DynamoDB_20120810.DeleteTable",
-            json!({"TableName": "orders", "BranchName": tbl_branch_a}),
-            "AccessDeniedException",
-        ),
-        (
-            "UpdateTable unsupported",
-            "DynamoDB_20120810.UpdateTable",
-            json!({"TableName": "orders", "BranchName": tbl_branch_a, "StreamSpecification": {"StreamEnabled": false}}),
-            "AccessDeniedException",
-        ),
-    ] {
-        let (st, resp) = send_signed_ddb(&http, edge_addr, &scoped, target, &body).await?;
-        assert_eq!(st, 400, "Table case '{label}': {resp}");
-        let err_type = resp["__type"].as_str().unwrap_or("");
+    let ddb_denial_spec = format!(
+        r#"
+missing BranchName GetItem | GetItem | AccessDeniedException | {{"TableName":"orders","Key":{{"pk":{{"S":"o1"}}}}}}
+missing BranchName PutItem | PutItem | AccessDeniedException | {{"TableName":"orders","Item":{{"pk":{{"S":"leak"}},"val":{{"S":"x"}}}}}}
+main BranchName GetItem | GetItem | AccessDeniedException | {{"TableName":"orders","BranchName":"main","Key":{{"pk":{{"S":"o1"}}}}}}
+main BranchName PutItem | PutItem | AccessDeniedException | {{"TableName":"orders","BranchName":"main","Item":{{"pk":{{"S":"leak"}},"val":{{"S":"x"}}}}}}
+sibling BranchName GetItem | GetItem | AccessDeniedException | {{"TableName":"orders","BranchName":"{tbl_branch_sib}","Key":{{"pk":{{"S":"sib"}}}}}}
+sibling BranchName PutItem | PutItem | AccessDeniedException | {{"TableName":"orders","BranchName":"{tbl_branch_sib}","Item":{{"pk":{{"S":"sib-leak"}},"val":{{"S":"x"}}}}}}
+foreign table | GetItem | AccessDeniedException | {{"TableName":"audit","BranchName":"{tbl_branch_a}","Key":{{"pk":{{"S":"a1"}}}}}}
+foreign branch | GetItem | AccessDeniedException | {{"TableName":"orders","BranchName":"{tbl_branch_other}","Key":{{"pk":{{"S":"o1"}}}}}}
+S3 branch to Table | GetItem | AccessDeniedException | {{"TableName":"orders","BranchName":"{s3_branch_a}","Key":{{"pk":{{"S":"o1"}}}}}}
+unknown branch | GetItem | AccessDeniedException | {{"TableName":"orders","BranchName":"stk/unknown/table/99","Key":{{"pk":{{"S":"o1"}}}}}}
+malformed branch | GetItem | ValidationException | {{"TableName":"orders","BranchName":"bad branch","Key":{{"pk":{{"S":"o1"}}}}}}
+historical AsOfMs | GetItem | AccessDeniedException | {{"TableName":"orders","BranchName":"{tbl_branch_a}","AsOfMs":{as_of_ts},"Key":{{"pk":{{"S":"o1"}}}}}}
+BatchGetItem mix | BatchGetItem | AccessDeniedException | {{"BranchName":"{tbl_branch_a}","RequestItems":{{"orders":{{"Keys":[{{"pk":{{"S":"o1"}}}}]}},"audit":{{"Keys":[{{"pk":{{"S":"a1"}}}}]}}}}}}
+BatchWriteItem mix | BatchWriteItem | AccessDeniedException | {{"BranchName":"{tbl_branch_a}","RequestItems":{{"orders":[{{"PutRequest":{{"Item":{{"pk":{{"S":"batch-leak"}}}}}}}}],"audit":[{{"PutRequest":{{"Item":{{"pk":{{"S":"batch-leak"}}}}}}}}]}}}}
+TransactGetItems mix | TransactGetItems | AccessDeniedException | {{"BranchName":"{tbl_branch_a}","TransactItems":[{{"Get":{{"TableName":"orders","Key":{{"pk":{{"S":"o1"}}}}}}}},{{"Get":{{"TableName":"audit","Key":{{"pk":{{"S":"a1"}}}}}}}}]}}
+TransactWriteItems mix | TransactWriteItems | AccessDeniedException | {{"BranchName":"{tbl_branch_a}","TransactItems":[{{"Put":{{"TableName":"orders","Item":{{"pk":{{"S":"tx-leak"}}}}}}}},{{"Put":{{"TableName":"audit","Item":{{"pk":{{"S":"tx-leak"}}}}}}}}]}}
+DescribeTable unsupported | DescribeTable | AccessDeniedException | {{"TableName":"orders","BranchName":"{tbl_branch_a}"}}
+DeleteTable unsupported | DeleteTable | AccessDeniedException | {{"TableName":"orders","BranchName":"{tbl_branch_a}"}}
+UpdateTable unsupported | UpdateTable | AccessDeniedException | {{"TableName":"orders","BranchName":"{tbl_branch_a}","StreamSpecification":{{"StreamEnabled":false}}}}
+"#
+    );
+    for line in ddb_denial_spec
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        let p: Vec<&str> = line.split(" | ").collect();
+        let body: serde_json::Value = serde_json::from_str(p[3]).unwrap();
+        let (st, resp) = ddb_call(&scoped, p[1], &body).await?;
         assert!(
-            err_type.ends_with(expected_type),
-            "Table case '{label}': expected {expected_type}, got {resp}"
+            st == 400 && resp["__type"].as_str().unwrap_or("").ends_with(p[2]),
+            "Table case '{}': {st} {resp}",
+            p[0]
         );
     }
 
-    // Unsigned payload (x-amz-content-sha256: UNSIGNED-PAYLOAD) must NOT satisfy gamja:BranchId.
-    let (st, resp) = send_custom_sigv4_ddb(
-        &http,
-        edge_addr,
-        &scoped,
-        "DynamoDB_20120810.GetItem",
-        &json!({"TableName": "orders", "BranchName": tbl_branch_a, "Key": {"pk": {"S": "o1"}}}),
-        true,
-        true,
-    )
-    .await?;
-    assert_eq!(st, 400, "Table UNSIGNED-PAYLOAD must be denied: {resp}");
-    assert!(
-        resp["__type"]
-            .as_str()
-            .unwrap_or("")
-            .ends_with("AccessDeniedException"),
-        "Table UNSIGNED-PAYLOAD expected AccessDeniedException: {resp}"
-    );
-
-    // Unsigned X-Amz-Target header must NOT satisfy gamja:BranchId.
-    let (st, resp) = send_custom_sigv4_ddb(
-        &http,
-        edge_addr,
-        &scoped,
-        "DynamoDB_20120810.GetItem",
-        &json!({"TableName": "orders", "BranchName": tbl_branch_a, "Key": {"pk": {"S": "o1"}}}),
-        false,
-        false,
-    )
-    .await?;
-    assert_eq!(
-        st, 400,
-        "Table unsigned X-Amz-Target must be denied: {resp}"
-    );
-    assert!(
-        resp["__type"]
-            .as_str()
-            .unwrap_or("")
-            .ends_with("AccessDeniedException"),
-        "Table unsigned X-Amz-Target expected AccessDeniedException: {resp}"
-    );
-
-    // 2.3 Unscoped role still works with UNSIGNED-PAYLOAD, DescribeTable, and TransactGetItems.
-    let (st, resp) = send_custom_sigv4_ddb(
-        &http,
-        edge_addr,
-        &unscoped,
-        "DynamoDB_20120810.GetItem",
-        &json!({"TableName": "orders", "BranchName": tbl_branch_sib, "Key": {"pk": {"S": "sib"}}}),
-        true,
-        true,
-    )
-    .await?;
-    assert_eq!(st, 200, "unscoped UNSIGNED-PAYLOAD still allowed: {resp}");
-    assert_eq!(resp["Item"]["val"]["S"], "sibling-tbl-data");
-
-    assert_eq!(
-        send_signed_ddb(
+    for (unsigned_payload, sign_target) in [(true, true), (false, false)] {
+        let (st, resp) = send_custom_sigv4_ddb(
             &http,
             edge_addr,
-            &unscoped,
-            "DynamoDB_20120810.DescribeTable",
-            &json!({"TableName": "orders"}),
+            &scoped,
+            "DynamoDB_20120810.GetItem",
+            &json!({"TableName":"orders","BranchName":tbl_branch_a,"Key":{"pk":{"S":"o1"}}}),
+            unsigned_payload,
+            sign_target,
         )
-        .await?
-        .0,
-        200
-    );
+        .await?;
+        assert!(
+            st == 400
+                && resp["__type"]
+                    .as_str()
+                    .unwrap_or("")
+                    .ends_with("AccessDeniedException"),
+            "{st} {resp}"
+        );
+    }
 
-    // 2.4 Main and sibling Table data remain completely unchanged.
-    let (st, main_orders) = send_signed_ddb(
-        &http,
-        edge_addr,
-        &unscoped,
-        "DynamoDB_20120810.Scan",
-        &json!({"TableName": "orders"}),
-    )
-    .await?;
-    assert_eq!(st, 200);
-    assert_eq!(
-        main_orders["Count"], 1,
-        "main orders unchanged: {main_orders}"
-    );
-    assert_eq!(main_orders["Items"][0]["pk"]["S"], "o1");
-    assert_eq!(main_orders["Items"][0]["val"]["S"], "main-v1");
-
-    let (st, main_audit) = send_signed_ddb(
-        &http,
-        edge_addr,
-        &unscoped,
-        "DynamoDB_20120810.Scan",
-        &json!({"TableName": "audit"}),
-    )
-    .await?;
-    assert_eq!(st, 200);
-    assert_eq!(main_audit["Count"], 1, "main audit unchanged: {main_audit}");
-    assert_eq!(main_audit["Items"][0]["pk"]["S"], "a1");
-
-    let (st, sib_orders) = send_signed_ddb(
+    // Unscoped role preserves baseline; main & sibling tables remain unchanged.
+    let (st, resp) = send_custom_sigv4_ddb(
         &http,
         edge_addr,
         &unscoped,
         "DynamoDB_20120810.GetItem",
-        &json!({"TableName": "orders", "BranchName": tbl_branch_sib, "Key": {"pk": {"S": "sib-leak"}}}),
+        &json!({"TableName":"orders","BranchName":tbl_branch_sib,"Key":{"pk":{"S":"sib"}}}),
+        true,
+        true,
     )
     .await?;
-    assert_eq!(st, 200);
-    assert!(
-        sib_orders.get("Item").is_none(),
-        "sibling must not contain leaked item"
+    assert_eq!(
+        (st, &resp["Item"]["val"]["S"]),
+        (200, &json!("sibling-tbl-data"))
     );
+    assert_eq!(
+        ddb_call(&unscoped, "DescribeTable", &json!({"TableName":"orders"}))
+            .await?
+            .0,
+        200
+    );
+    let (st, main_orders) = ddb_call(&unscoped, "Scan", &json!({"TableName":"orders"})).await?;
+    assert_eq!(
+        (
+            st,
+            &main_orders["Count"],
+            &main_orders["Items"][0]["pk"]["S"],
+            &main_orders["Items"][0]["val"]["S"]
+        ),
+        (200, &json!(1), &json!("o1"), &json!("main-v1"))
+    );
+    let (st, main_audit) = ddb_call(&unscoped, "Scan", &json!({"TableName":"audit"})).await?;
+    assert_eq!(
+        (st, &main_audit["Count"], &main_audit["Items"][0]["pk"]["S"]),
+        (200, &json!(1), &json!("a1"))
+    );
+    let (st, sib_orders) = ddb_call(
+        &unscoped,
+        "GetItem",
+        &json!({"TableName":"orders","BranchName":tbl_branch_sib,"Key":{"pk":{"S":"sib-leak"}}}),
+    )
+    .await?;
+    assert!(st == 200 && sib_orders.get("Item").is_none());
 
-    // Clean shutdown.
     edge.stop().await;
     s3.shutdown().await?;
     table.shutdown().await?;

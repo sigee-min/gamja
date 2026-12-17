@@ -137,11 +137,6 @@ impl TableDirectoryCache {
         self.schemas.len()
     }
 
-    #[cfg(test)]
-    pub(super) fn schema_name_len(&self) -> usize {
-        self.schema_ids_by_name.len()
-    }
-
     pub(super) fn get_directory(
         &self,
         table_id: TableId,
@@ -305,14 +300,14 @@ mod tests {
         cache.put_schema(test_schema(10, "orders"));
         cache.put_directory(test_dir(10));
         assert_eq!(cache.schema_len(), 1);
-        assert_eq!(cache.schema_name_len(), 1);
+        assert_eq!(cache.schema_ids_by_name.len(), 1);
         assert_eq!(cache.get_schema(TableId(10)).unwrap().name, "orders");
         assert_eq!(cache.get_schema_by_name("orders").unwrap().id, TableId(10));
 
         // Re-created table reusing the same name with a new TableId evicts old id & directory.
         cache.put_schema(test_schema(20, "orders"));
         assert_eq!(cache.schema_len(), 1);
-        assert_eq!(cache.schema_name_len(), 1);
+        assert_eq!(cache.schema_ids_by_name.len(), 1);
         assert!(cache.get_schema(TableId(10)).is_none());
         assert!(cache.get_directory(TableId(10)).is_none());
         assert_eq!(cache.get_schema(TableId(20)).unwrap().name, "orders");
@@ -320,7 +315,7 @@ mod tests {
 
         // invalidate_schema removes both id and name entries.
         cache.invalidate_schema(TableId(20));
-        assert_eq!((cache.schema_len(), cache.schema_name_len()), (0, 0));
+        assert_eq!((cache.schema_len(), cache.schema_ids_by_name.len()), (0, 0));
         assert!(cache.get_schema_by_name("orders").is_none());
 
         // invalidate_by_name removes name, schema, and directory entries.
@@ -330,7 +325,7 @@ mod tests {
         assert_eq!(
             (
                 cache.schema_len(),
-                cache.schema_name_len(),
+                cache.schema_ids_by_name.len(),
                 cache.directory_len()
             ),
             (0, 0, 0)
@@ -343,7 +338,7 @@ mod tests {
         assert_eq!(
             (
                 cache.schema_len(),
-                cache.schema_name_len(),
+                cache.schema_ids_by_name.len(),
                 cache.directory_len()
             ),
             (0, 0, 0)

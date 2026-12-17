@@ -7,15 +7,23 @@ mod tests;
 
 pub use lease::SharedDatasetLease;
 
-use super::{ClientConfig, Connection};
-use crate::wire::{Encoder, catalog as cat_wire};
+use super::{AgentPool, ClientConfig, Connection, Target};
+use crate::{server::catalog as cat, wire::Encoder};
 use cache::ResolutionCache;
 use contracts::containers::{
-    BucketAdmission, BucketInstance, Container, Create, Directory, Kind, UploadActivity,
+    BucketAdmission, BucketInstance, BucketLifecycle, Container, Create, Directory, Kind,
+    UploadActivity,
 };
 use lease::SharedLeaseManager;
 use model::{DatasetId, Error, Result};
-use std::{sync::Arc, time::Duration};
+use serde::{Serialize, de::DeserializeOwned};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 const DEFAULT_RESOLVE_TTL: Duration = Duration::from_secs(3);
 const DEFAULT_LEASE_GRACE: Duration = Duration::from_secs(2);
@@ -31,7 +39,7 @@ impl Default for CatalogTimings {
     fn default() -> Self {
         Self {
             resolve_ttl: DEFAULT_RESOLVE_TTL,
-            lease_ttl_ms: cat_wire::DEFAULT_LEASE_TTL_MS,
+            lease_ttl_ms: cat::DEFAULT_LEASE_TTL_MS,
             grace_period: DEFAULT_LEASE_GRACE,
         }
     }
@@ -39,19 +47,31 @@ impl Default for CatalogTimings {
 
 #[derive(Clone)]
 pub struct CatalogClient {
-    connection: Connection,
+    target: Target,
     shared: Arc<CatalogClientShared>,
 }
 
 struct CatalogClientShared {
+    generation: AtomicU64,
     resolution: ResolutionCache,
     leases: Arc<SharedLeaseManager>,
+}
+
+fn call_op<Req: Serialize, Resp: DeserializeOwned>(
+    connection: &Connection,
+    cmd: u8,
+    req: &Req,
+) -> Result<Resp> {
+    connection.message(cat::PATH, Encoder::json_request(cmd, req)?, |d| {
+        d.json_response()
+    })
 }
 
 impl CatalogClient {
     /// Retire the cached grant before an exclusive catalog mutation. In-flight
     /// requests keep their leases until their last guard drops.
-    pub(super) fn release_cached_admission(&self, kind: Kind, name: &str) -> Result<()> {
+    pub fn release_cached_admission(&self, kind: Kind, name: &str) -> Result<()> {
+        self.sync_generation();
         if let Some(dataset) = self.shared.resolution.invalidate(kind, name) {
             self.shared.leases.invalidate_and_release(dataset);
         } else {
@@ -82,7 +102,11 @@ impl CatalogClient {
     }
 
     pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self::from_connection_with_timings(connection, CatalogTimings::default())
+        Self::from_target(Target::Direct(connection), CatalogTimings::default())
+    }
+
+    pub(crate) fn from_pool(pool: AgentPool) -> Self {
+        Self::from_target(Target::Pooled(pool), CatalogTimings::default())
     }
 
     pub(super) fn with_timings(
@@ -90,16 +114,32 @@ impl CatalogClient {
         tls: Option<pki::tls::ClientTlsConfig>,
         timings: CatalogTimings,
     ) -> Result<Self> {
-        let connection = Connection::peer(config, tls)?;
-        Ok(Self::from_connection_with_timings(connection, timings))
+        Ok(Self::from_target(
+            Target::Direct(Connection::peer(config, tls)?),
+            timings,
+        ))
     }
 
-    fn from_connection_with_timings(connection: Connection, timings: CatalogTimings) -> Self {
+    fn from_target(target: Target, timings: CatalogTimings) -> Self {
         let shared = Arc::new(CatalogClientShared {
+            generation: AtomicU64::new(target.generation()),
             resolution: ResolutionCache::new(timings.resolve_ttl),
             leases: Arc::new(SharedLeaseManager::new(timings)),
         });
-        Self { connection, shared }
+        Self { target, shared }
+    }
+
+    fn sync_generation(&self) {
+        let generation = self.target.generation();
+        if self.shared.generation.swap(generation, Ordering::AcqRel) != generation {
+            self.shared.resolution.clear();
+            self.shared.leases.retire_all();
+        }
+    }
+
+    fn connection(&self) -> Result<Connection> {
+        self.sync_generation();
+        self.target.primary()
     }
 
     /// Resolve a container name (`Bucket` or `Share`) to its authoritative `DatasetId`,
@@ -107,25 +147,14 @@ impl CatalogClient {
     pub fn resolve(&self, kind: Kind, name: &str) -> Result<DatasetId> {
         Ok(self.resolve_instance(kind, name)?.dataset)
     }
-    fn resolve_instance(
-        &self,
-        kind: Kind,
-        name: &str,
-    ) -> Result<contracts::containers::BucketInstance> {
+
+    fn resolve_instance(&self, kind: Kind, name: &str) -> Result<BucketInstance> {
+        self.sync_generation();
         if let Some(dataset) = self.shared.resolution.get(kind, name) {
             return Ok(dataset);
         }
-        let mut enc = Encoder::request(cat_wire::CMD_RESOLVE);
-        cat_wire::encode_kind(&mut enc, kind);
-        enc.string(name)?;
-        enc.u32(0); // resolve only
-        match self.connection.message(cat_wire::PATH, enc, |d| {
-            Ok(contracts::containers::BucketInstance {
-                dataset: cat_wire::decode_dataset(d)?,
-                revision: d.u64()?,
-                owner_generation: d.u64()?,
-            })
-        }) {
+        let conn = self.target.primary()?;
+        match call_op(&conn, cat::CMD_RESOLVE, &(kind, name, 0u32)) {
             Ok(dataset) => {
                 self.shared.resolution.insert(kind, name, dataset);
                 Ok(dataset)
@@ -140,13 +169,15 @@ impl CatalogClient {
 
     /// Acquire a TTL-bounded server lease (`CMD 84`) with an explicit TTL in milliseconds.
     pub fn enter_with_ttl(&self, dataset: DatasetId, ttl_ms: u32) -> Result<RemoteCatalogLease> {
-        acquire_remote_lease(&self.connection, dataset, ttl_ms).map(|(lease, _)| lease)
+        let conn = self.connection()?;
+        acquire_remote_lease(&conn, dataset, ttl_ms).map(|(lease, _)| lease)
     }
 
     /// Acquire a coalesced gateway-side shared dataset lease (`AtomicUsize` refcounted,
     /// renewed in background while active, and asynchronously released after short grace).
     pub fn enter_shared(&self, dataset: DatasetId) -> Result<SharedDatasetLease> {
-        self.shared.leases.enter(&self.connection, dataset)
+        let conn = self.connection()?;
+        self.shared.leases.enter(&conn, dataset)
     }
 }
 
@@ -155,12 +186,8 @@ pub(super) fn acquire_remote_lease(
     dataset: DatasetId,
     ttl_ms: u32,
 ) -> Result<(RemoteCatalogLease, u32)> {
-    let mut enc = Encoder::request(cat_wire::CMD_LEASE_ENTER);
-    cat_wire::encode_dataset(&mut enc, dataset);
-    enc.u32(ttl_ms);
     let requested_at = std::time::Instant::now();
-    let (lease_id, granted_ttl) =
-        connection.message(cat_wire::PATH, enc, |d| Ok((d.u64()?, d.u32()?)))?;
+    let (lease_id, granted_ttl) = call_op(connection, cat::CMD_LEASE_ENTER, &(dataset.0, ttl_ms))?;
     Ok((
         RemoteCatalogLease {
             connection: connection.clone(),
@@ -211,43 +238,29 @@ impl Drop for RemoteCatalogLease {
 }
 
 fn send_lease_release(connection: &Connection, lease_id: u64) -> Result<()> {
-    let mut enc = Encoder::request(cat_wire::CMD_LEASE_RELEASE);
-    enc.u64(lease_id);
-    connection.message(cat_wire::PATH, enc, |_| Ok(()))
+    call_op(connection, cat::CMD_LEASE_RELEASE, &lease_id)
 }
 
 impl Directory for CatalogClient {
-    fn bucket_lifecycle(&self, name: &str) -> Result<contracts::containers::BucketLifecycle> {
-        let mut enc = Encoder::request(cat_wire::CMD_LIST);
-        cat_wire::encode_kind(&mut enc, Kind::Bucket);
-        cat_wire::encode_opt_string(&mut enc, Some(name))?;
-        let state = self
-            .connection
-            .message(cat_wire::PATH, enc, cat_wire::decode_lifecycle)?;
-        if let contracts::containers::BucketLifecycle::Active(c) = &state {
+    fn bucket_lifecycle(&self, name: &str) -> Result<BucketLifecycle> {
+        let conn = self.connection()?;
+        let state = call_op(&conn, cat::CMD_LIST, &(Kind::Bucket, Some(name)))?;
+        if let BucketLifecycle::Active(c) = &state {
             self.shared
                 .resolution
                 .record_containers(Kind::Bucket, std::slice::from_ref(c));
         }
         Ok(state)
     }
+
     fn containers(&self, kind: Kind) -> Result<Vec<Container>> {
-        let mut enc = Encoder::request(cat_wire::CMD_LIST);
-        cat_wire::encode_kind(&mut enc, kind);
-        cat_wire::encode_opt_string(&mut enc, None)?;
-        let list = self.connection.message(cat_wire::PATH, enc, |d| {
-            let count = d.u32()? as usize;
-            if count > cat_wire::MAX_CATALOG_CONTAINERS {
-                return Err(Error::Corruption(
-                    "remote catalog container list exceeds limit".into(),
-                ));
-            }
-            let mut out = Vec::with_capacity(count);
-            for _ in 0..count {
-                out.push(cat_wire::decode_container(d)?);
-            }
-            Ok(out)
-        })?;
+        let conn = self.connection()?;
+        let list: Vec<Container> = call_op(&conn, cat::CMD_LIST, &(kind, None::<&str>))?;
+        if list.len() > cat::MAX_CATALOG_CONTAINERS {
+            return Err(Error::Corruption(
+                "remote catalog container list exceeds limit".into(),
+            ));
+        }
         self.shared.resolution.record_containers(kind, &list);
         Ok(list)
     }
@@ -255,34 +268,34 @@ impl Directory for CatalogClient {
     fn create(&self, request: Create) -> Result<Container> {
         let kind = request.kind;
         let name = request.name.clone();
-        let mut enc = Encoder::request(cat_wire::CMD_CREATE);
-        cat_wire::encode_create(&mut enc, &request)?;
-        let created = self
-            .connection
-            .message(cat_wire::PATH, enc, cat_wire::decode_container)?;
+        let conn = self.connection()?;
+        let created = call_op(&conn, cat::CMD_CREATE, &request)?;
         self.shared.resolution.invalidate(kind, &name);
         Ok(created)
     }
 
     fn delete(&self, kind: Kind, name: &str, revision: u64) -> Result<()> {
         self.release_cached_admission(kind, name)?;
-        let mut enc = Encoder::request(cat_wire::CMD_DELETE);
-        cat_wire::encode_kind(&mut enc, kind);
-        enc.string(name)?;
-        enc.u64(revision);
-        let res = self.connection.message(cat_wire::PATH, enc, |_| Ok(()));
+        let conn = self.connection()?;
+        let res = call_op(&conn, cat::CMD_DELETE, &(kind, name, revision));
         self.shared.resolution.invalidate(kind, name);
         res
     }
 
     fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        let lease = self.enter_with_ttl(dataset, cat_wire::DEFAULT_LEASE_TTL_MS)?;
-        Ok(Box::new(lease))
+        if matches!(self.target, Target::Pooled(_)) {
+            Ok(Box::new(self.enter_shared(dataset)?))
+        } else {
+            Ok(Box::new(
+                self.enter_with_ttl(dataset, cat::DEFAULT_LEASE_TTL_MS)?,
+            ))
+        }
     }
 
     fn admit_bucket(&self, name: &str) -> Result<BucketAdmission> {
         // A resolution alone is never an admission. Reuse only a live slot,
         // otherwise obtain both fields from the same peer in one round trip.
+        self.sync_generation();
         let leases = &self.shared.leases;
         if let Some(instance) = self.shared.resolution.get(Kind::Bucket, name)
             && let Some(guard) = leases.try_fast_enter(instance.dataset)
@@ -292,27 +305,20 @@ impl Directory for CatalogClient {
                 guard: Box::new(guard),
             });
         }
-        let mut enc = Encoder::request(cat_wire::CMD_RESOLVE);
-        cat_wire::encode_kind(&mut enc, Kind::Bucket);
-        enc.string(name)?;
-        enc.u32(cat_wire::DEFAULT_LEASE_TTL_MS);
+        let conn = self.target.primary()?;
         let requested_at = std::time::Instant::now();
-        let (instance, lease_id, ttl) = self.connection.message(cat_wire::PATH, enc, |d| {
-            let instance = BucketInstance {
-                dataset: cat_wire::decode_dataset(d)?,
-                revision: d.u64()?,
-                owner_generation: d.u64()?,
-            };
-            Ok((instance, d.u64()?, d.u32()?))
-        })?;
+        let (instance, lease_id, ttl): (BucketInstance, u64, u32) = call_op(
+            &conn,
+            cat::CMD_RESOLVE,
+            &(Kind::Bucket, name, cat::DEFAULT_LEASE_TTL_MS),
+        )?;
         let lease = RemoteCatalogLease {
-            connection: self.connection.clone(),
+            connection: conn.clone(),
             requested_at,
             lease_id,
             released: false,
         };
-        let guard =
-            leases.enter_with_grant(&self.connection, instance.dataset, Some((lease, ttl)))?;
+        let guard = leases.enter_with_grant(&conn, instance.dataset, Some((lease, ttl)))?;
         self.shared.resolution.insert(Kind::Bucket, name, instance);
         Ok(BucketAdmission {
             instance,
@@ -320,9 +326,10 @@ impl Directory for CatalogClient {
         })
     }
 
-    fn bucket_instance(&self, name: &str) -> Result<contracts::containers::BucketInstance> {
+    fn bucket_instance(&self, name: &str) -> Result<BucketInstance> {
         self.resolve_instance(Kind::Bucket, name)
     }
+
     fn bucket(&self, name: &str) -> Result<DatasetId> {
         self.resolve(Kind::Bucket, name)
     }
@@ -330,15 +337,7 @@ impl Directory for CatalogClient {
 
 impl UploadActivity for CatalogClient {
     fn has_pending(&self, dataset: DatasetId) -> Result<bool> {
-        let mut enc = Encoder::request(cat_wire::CMD_UPLOAD_ACTIVITY);
-        cat_wire::encode_dataset(&mut enc, dataset);
-        self.connection
-            .message(cat_wire::PATH, enc, |d| match d.u8()? {
-                0 => Ok(false),
-                1 => Ok(true),
-                _ => Err(Error::Corruption(
-                    "invalid remote upload activity boolean".into(),
-                )),
-            })
+        let conn = self.connection()?;
+        call_op(&conn, cat::CMD_UPLOAD_ACTIVITY, &dataset.0)
     }
 }

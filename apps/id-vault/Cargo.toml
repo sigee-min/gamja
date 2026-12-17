@@ -29,7 +29,7 @@ zeroize.workspace = true
 pki = { path = "../../crates/pki" }
 base64.workspace = true
 gamja-edge = { path = "../edge", features = ["test-support"] }
-gamja-gw-webdav = { path = "../gw-webdav" }
+gamja-gateway = { path = "../gateway", default-features = false, features = ["webdav"] }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 tempfile.workspace = true

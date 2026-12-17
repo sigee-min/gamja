@@ -65,9 +65,7 @@ CONSOLE_AUDIT_SCRIPT = "tools/ci/console_binary_audit.sh"
 SPAWN_BINARIES = {
     "gamja": (
         "gamja", "gamja-agent", "gamja-console-admin", "gamja-console-user",
-        "gamja-controller", "gamja-gw-function", "gamja-gw-kvstore", "gamja-gw-nfs",
-        "gamja-gw-rdb", "gamja-gw-registry", "gamja-gw-s3", "gamja-gw-sqs",
-        "gamja-gw-table", "gamja-gw-webdav", "gamja-id",
+        "gamja-controller", "gamja-gateway", "gamja-id",
     ),
 }
 BINARY_PACKAGES = {c["binary"]: c["package"] for c in MANIFEST["components"]}
@@ -117,9 +115,9 @@ NON_RUST_PACKAGE_INPUTS = {
     CONSOLE_AUDIT_SCRIPT: InputOwner(units=("workflow",)),
     "apps/website/app/components/docs/InstallTabs.tsx": InputOwner(units=("docker",)),
     "apps/website/content/docs/tables-vector-rag.mdx": InputOwner(
-        runtime_tests=("gamja", "gamja-gw-table", "table"),
+        runtime_tests=("gamja", "gamja-gateway", "table"),
     ),
-    "apps/website/tests/rag-guide.json": InputOwner(runtime_tests=("gamja", "gamja-gw-table", "table")),
+    "apps/website/tests/rag-guide.json": InputOwner(runtime_tests=("gamja", "gamja-gateway", "table")),
     "apps/website/": InputOwner(),
     "apps/csi/drivers/": InputOwner(packages=("gamja-csi",)),
     "docs/examples/": InputOwner(),

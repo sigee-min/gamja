@@ -2,8 +2,9 @@
 
 use super::{
     ControllerClient, MAX_CTRL_REPLY_BYTES,
-    delivery::{Replay, SeedEvent, deliver_with_content_type},
+    delivery::{SeedEvent, deliver_with_content_type},
 };
+use crate::control::RouteTarget;
 use contracts::controller::{
     CTRL_BINARY_CONTENT_TYPE, HeartbeatBatchRequest, HeartbeatItem, HeartbeatRequest,
     NodeDescriptor, maintenance_kinds_to_mask,
@@ -12,32 +13,29 @@ use model::Result;
 use std::time::Duration;
 
 impl ControllerClient {
-    /// Read-only or convergent binary controller request (`Replay::Idempotent`).
-    pub(super) fn query_binary<Resp>(
+    /// Binary controller request using the route's canonical path and replay semantics.
+    pub(super) fn call_binary<Resp>(
         &self,
-        path: &str,
+        route: RouteTarget,
         payload: Vec<u8>,
         timeout_override: Option<Duration>,
-        decode: fn(&[u8]) -> Result<Resp>,
-    ) -> Result<Resp> {
-        self.request_binary_payload(path, payload, timeout_override, Replay::Idempotent, decode)
-    }
-
-    fn request_binary_payload<Resp>(
-        &self,
-        path: &str,
-        payload: Vec<u8>,
-        timeout_override: Option<Duration>,
-        replay: Replay,
         decode: fn(&[u8]) -> Result<Resp>,
     ) -> Result<Resp> {
         let (http, order, base_timeout) = self.ordered_seeds_and_http();
         let timeout = timeout_override.unwrap_or(base_timeout);
         let body = deliver_with_content_type(
             order,
-            replay,
+            route.replay,
             Some(CTRL_BINARY_CONTENT_TYPE),
-            |origin| http.post_binary(origin, path, payload.clone(), MAX_CTRL_REPLY_BYTES, timeout),
+            |origin| {
+                http.post_binary(
+                    origin,
+                    route.path,
+                    payload.clone(),
+                    MAX_CTRL_REPLY_BYTES,
+                    timeout,
+                )
+            },
             |event| match event {
                 SeedEvent::Answered(origin) | SeedEvent::Redirected(origin) => {
                     self.set_preferred(origin.to_owned())

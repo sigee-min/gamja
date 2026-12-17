@@ -18,14 +18,29 @@ pub use limits::{
     MIN_STREAM_BUFFER_BYTES, MIN_STREAM_BUFFER_COUNT, PlaneBudgetLimits, PlaneBudgetLimitsWire,
     PlaneIsolationLimits, PlaneIsolationLimitsWire, RuntimeLimits, TransferBounds, TransferLimits,
 };
+#[cfg(feature = "authority")]
+pub use security::apply_origin_auth_env;
 pub use security::{
     AuthzSettings, OriginSecurity, OriginSecurityView, OriginSecurityViewMut,
     RoleClaimAuthzSettings,
 };
 
+use crate::EnvReader;
 use contracts::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
+use serde::de::DeserializeOwned;
 use std::path::Path;
+
+/// Parse a gateway TOML document, preserving unknown-field diagnostics without leaking values.
+pub fn parse_toml_config<C: DeserializeOwned>(text: &str, spec: &BaseSpec) -> Result<C> {
+    toml::from_str(text).map_err(|err| {
+        if err.message().starts_with("unknown field ") {
+            Error::invalid_input(spec.invalid_toml_err, err.message())
+        } else {
+            Error::InvalidArgument(spec.invalid_toml_err.into())
+        }
+    })
+}
 
 /// Read a bounded UTF-8 gateway config file, parse it, run post-parse path normalization,
 /// apply environment overrides, and validate the resulting config.
@@ -76,4 +91,82 @@ pub trait GatewayConfig: Sized {
 
     /// Validate configuration invariants before starting listeners or pools.
     fn validate(&self) -> Result<()>;
+}
+
+/// Boxed process environment lookup closure for [`GatewayConfigSpec::process_env_get`].
+pub type EnvLookup = Box<dyn Fn(&str) -> Option<String>>;
+
+/// Single-authority declarative configuration pipeline for stateless protocol gateways.
+///
+/// Implementors provide only their [`BaseSpec`], base accessor, service-specific relative path
+/// resolution, service-specific environment bindings, and domain validations.
+pub trait GatewayConfigSpec: Default + DeserializeOwned {
+    const SPEC: BaseSpec;
+    const HAS_PLANES: bool = true;
+
+    fn base(&self) -> &BaseConfig;
+    fn base_mut(&mut self) -> &mut BaseConfig;
+
+    fn resolve_paths(&mut self, _base_dir: &Path) {}
+
+    fn apply_service_env<F>(&mut self, _env: &EnvReader<F>) -> Result<()>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Ok(())
+    }
+
+    fn validate_config(&self) -> Result<()>;
+
+    /// Process environment lookup hook; override only when raw OS-string inspection is required.
+    fn process_env_get() -> Result<EnvLookup> {
+        Ok(Box::new(|key| std::env::var(key).ok()))
+    }
+
+    /// Apply base + service-specific environment overrides via `get`.
+    fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
+        let env = EnvReader::new(get);
+        if Self::HAS_PLANES {
+            self.base_mut().apply_env(&env, &Self::SPEC)?;
+        } else {
+            self.base_mut()
+                .apply_env_without_planes(&env, &Self::SPEC)?;
+        }
+        self.apply_service_env(&env)
+    }
+
+    /// Load from defaults, apply overrides via `get`, and validate.
+    fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        load_env(get, Self::apply_env_with, Self::validate_config)
+    }
+
+    /// Resolve cluster or direct transport bootstrap settings for this gateway.
+    fn build_bootstrap_config(&self) -> Result<transport::BootstrapConfig> {
+        self.base().build_bootstrap_config(Self::SPEC.service_name)
+    }
+}
+
+impl<C: GatewayConfigSpec> GatewayConfig for C {
+    fn read(path: &Path) -> Result<Self> {
+        read_config(
+            path,
+            &Self::SPEC,
+            |text| parse_toml_config(text, &Self::SPEC),
+            |base, cfg| cfg.resolve_paths(base),
+            |cfg| {
+                let get = Self::process_env_get()?;
+                cfg.apply_env_with(&*get)
+            },
+            Self::validate_config,
+        )
+    }
+
+    fn from_env() -> Result<Self> {
+        let get = Self::process_env_get()?;
+        Self::from_env_with(&*get)
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.validate_config()
+    }
 }

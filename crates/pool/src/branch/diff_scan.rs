@@ -19,8 +19,8 @@ use contracts::{
     },
     table::TABLE_KEY_PREFIX,
 };
+use filesystem::objects::{BranchObjectEntry, decode_branch_entry, parse_dataset_obj_key};
 use model::{Error, Result};
-use objects::{BranchObjectEntry, decode_branch_entry, parse_dataset_obj_key};
 use volume::Snapshot;
 
 pub(super) struct ScannedPage {
@@ -47,6 +47,29 @@ pub(super) struct ScanCtx<'a> {
     pub(super) decode_payload: bool,
     pub(super) merge_candidates: bool,
     pub(super) restore_cut: Option<u64>,
+}
+
+impl<'a> ScanCtx<'a> {
+    pub(super) fn new(
+        catalog: &'a super::BranchStore,
+        snap: &'a Snapshot,
+        registry: &'a MergeApplierRegistry,
+        source_ref: &'a BranchRef,
+    ) -> Self {
+        Self {
+            history_index_visits: 0,
+            peak_history_keys: 0,
+            catalog,
+            snap,
+            registry,
+            source_ref,
+            detail: false,
+            read_only: true,
+            decode_payload: false,
+            merge_candidates: false,
+            restore_cut: None,
+        }
+    }
 }
 
 pub(super) fn scan_typed_page(
@@ -91,13 +114,17 @@ pub(super) fn scan_typed_page(
                     "bucket diff requires one scoped history pin".into(),
                 ));
             };
-            let dataset = pins::decode(pin, &[])?.dataset;
+            let Some(dataset) = pins::decode(pin, &[])?.scope.dataset() else {
+                return Err(Error::Conflict(
+                    "bucket diff requires one scoped history pin".into(),
+                ));
+            };
             if !ctx.source_ref.branch_id.is_main()
                 && ctx
                     .snap
                     .get(&pins::key(
                         ctx.source_ref.base_generation,
-                        dataset,
+                        pins::HistoryPinScope::Dataset(dataset),
                         pins::HistoryPinKind::Branch,
                         &ctx.source_ref.branch_id,
                     ))?
@@ -312,7 +339,7 @@ pub(super) fn scan_typed_page(
     }
     for scanner in extra {
         if let ExtraScanner::Changed(history) = scanner {
-            history.finish(&ctx.registry.history, has_more);
+            history.finish(has_more);
         }
     }
     let last_raw_key = changes.last().map(|change| {
@@ -406,12 +433,20 @@ fn classify_typed_change(
         // Absence of a post-cut change establishes an unchanged HEAD only
         // while this fork still owns retention for the object's history.
         if ctx.merge_candidates && !history_changed && ctx.restore_cut.is_none() && main.is_some() {
-            use contracts::branch_cow::pins::{self, HistoryPinKind};
+            use contracts::branch_cow::pins::{self, HistoryPinKind, HistoryPinScope};
             let source = ctx.source_ref;
-            let id = &source.branch_id;
-            let cut = source.base_generation;
-            let scoped = pins::key(cut, dataset_id, HistoryPinKind::Branch, id);
-            if snap.get(&scoped)?.is_none() && snap.get(&keys::branch_pin_key(cut, id))?.is_none() {
+            let pin_scope = if matches!(scope, BranchScope::Bucket(_)) {
+                HistoryPinScope::Dataset(dataset_id)
+            } else {
+                HistoryPinScope::Global
+            };
+            let pin = pins::key(
+                source.base_generation,
+                pin_scope,
+                HistoryPinKind::Branch,
+                &source.branch_id,
+            );
+            if snap.get(&pin)?.is_none() {
                 return Err(Error::conflict("object merge lost its fork history pin"));
             }
         }
@@ -464,6 +499,9 @@ fn classify_s3_change(
     };
     let main_etag = main_info.as_ref().map(object_info_etag);
     let main_version = main_info.as_ref().map(|info| info.version);
+    let main_metadata = main_info
+        .as_ref()
+        .map(|info| info.application_metadata.as_slice());
 
     let resolved = src_val.or_else(|| base.map(Some));
     let (branch_etag, receipt, app_meta) = match resolved {
@@ -482,41 +520,21 @@ fn classify_s3_change(
         Some(None) => (None, None, Vec::new()),
         None => (main_etag.clone(), None, Vec::new()),
     };
-
-    let main_metadata = main_info
-        .as_ref()
-        .map(|info| info.application_metadata.as_slice());
     let branch_metadata = match resolved {
         Some(_) => receipt.as_ref().map(|_| app_meta.as_slice()),
         None => main_metadata,
     };
+
     let dst_entry = target.map(decode_branch_entry).transpose()?;
-    let (target_etag, target_metadata) = match &dst_entry {
-        Some(BranchObjectEntry::LiveReceipt {
-            receipt,
-            application_metadata,
-            ..
-        }) => (
-            Some(model::hex::encode(&receipt.content_hash.0)),
-            Some(application_metadata.as_slice()),
-        ),
-        Some(BranchObjectEntry::Deleted) => (None, None),
-
-        None => (main_etag.clone(), main_metadata),
-    };
-
+    let (target_etag, target_metadata, _) =
+        summarize_s3_entry(dst_entry.as_ref(), &main_etag, main_metadata, &main_info);
     let base_entry = base.map(decode_branch_entry).transpose()?;
+    let (base_etag, _, base_image) =
+        summarize_s3_entry(base_entry.as_ref(), &main_etag, main_metadata, &main_info);
     let detail = ctx.detail.then(|| {
         let main = main_info
             .as_ref()
             .map_or(DiffImage::Absent, |info| DiffImage::S3Bytes(info.size));
-        let base = match &base_entry {
-            Some(BranchObjectEntry::LiveReceipt { receipt, .. }) => {
-                DiffImage::S3Bytes(receipt.logical_bytes)
-            }
-            Some(BranchObjectEntry::Deleted) => DiffImage::Absent,
-            None => main.clone(),
-        };
         let branch = if resolved.is_none() {
             main.clone()
         } else {
@@ -524,15 +542,12 @@ fn classify_s3_change(
                 .as_ref()
                 .map_or(DiffImage::Absent, |r| DiffImage::S3Bytes(r.logical_bytes))
         };
-        DiffImages { main, base, branch }
-    });
-    let base_etag = match base_entry {
-        Some(BranchObjectEntry::LiveReceipt { receipt, .. }) => {
-            Some(model::hex::encode(&receipt.content_hash.0))
+        DiffImages {
+            main,
+            base: base_image,
+            branch,
         }
-        Some(BranchObjectEntry::Deleted) => None,
-        None => main_etag.clone(),
-    };
+    });
     let change = match diff_kind(branch_etag.as_deref(), target_etag.as_deref()) {
         Some(kind) => kind,
         None if branch_metadata != target_metadata => BranchDiffKind::Modified,
@@ -572,6 +587,33 @@ fn classify_s3_change(
             main_version,
         },
     }))
+}
+
+fn summarize_s3_entry<'a>(
+    entry: Option<&'a BranchObjectEntry>,
+    main_etag: &Option<String>,
+    main_metadata: Option<&'a [u8]>,
+    main_info: &Option<model::ObjectInfo>,
+) -> (Option<String>, Option<&'a [u8]>, DiffImage) {
+    match entry {
+        Some(BranchObjectEntry::LiveReceipt {
+            receipt,
+            application_metadata,
+            ..
+        }) => (
+            Some(model::hex::encode(&receipt.content_hash.0)),
+            Some(application_metadata.as_slice()),
+            DiffImage::S3Bytes(receipt.logical_bytes),
+        ),
+        Some(BranchObjectEntry::Deleted) => (None, None, DiffImage::Absent),
+        None => (
+            main_etag.clone(),
+            main_metadata,
+            main_info
+                .as_ref()
+                .map_or(DiffImage::Absent, |info| DiffImage::S3Bytes(info.size)),
+        ),
+    }
 }
 
 fn table_decoder<'a>(ctx: &ScanCtx<'a>) -> Result<&'a dyn super::registry::TableBranchDecoder> {

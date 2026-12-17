@@ -1,5 +1,5 @@
-use super::meta::dispatch;
-use crate::wire::{Decoder, files as files_wire};
+use super::dispatch;
+use crate::wire::{Decoder, Encoder, files as files_wire};
 use contracts::files::{
     DirEntry, DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
     FileTime, FilesError, FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort,
@@ -8,7 +8,6 @@ use contracts::files::{
 };
 use parking_lot::Mutex;
 use std::{
-    borrow::Cow,
     io::Read,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
@@ -241,7 +240,7 @@ fn cmd_readdir_wire_round_trip_and_dispatch_include_attrs() {
             limit: 128,
             include_attrs,
         };
-        let encoded = files_wire::encode_json_request(files_wire::CMD_READDIR, &req)
+        let encoded = Encoder::json_request(files_wire::CMD_READDIR, &req)
             .unwrap()
             .finish()
             .unwrap();
@@ -249,14 +248,15 @@ fn cmd_readdir_wire_round_trip_and_dispatch_include_attrs() {
         // Verify raw wire decode round-trip.
         let (cmd, mut dec) = Decoder::request(&encoded).unwrap();
         assert_eq!(cmd, files_wire::CMD_READDIR);
-        let decoded: files_wire::ReaddirReq = files_wire::decode_json_payload(&mut dec).unwrap();
+        let decoded: files_wire::ReaddirReq = dec.json_request().unwrap();
         dec.finish().unwrap();
         assert_eq!(decoded, req);
 
         // Verify server dispatch routes to readdir vs readdir_plus and preserves attrs.
         let reply_bytes = dispatch(&port, &encoded).unwrap();
         let mut reply_dec = Decoder::response(&reply_bytes).unwrap();
-        let page: DirPage = files_wire::decode_files_result(&mut reply_dec)
+        let page: DirPage = reply_dec
+            .json_response::<FilesResult<DirPage>>()
             .unwrap()
             .unwrap();
         reply_dec.finish().unwrap();
@@ -269,7 +269,7 @@ fn cmd_readdir_wire_round_trip_and_dispatch_include_attrs() {
         }
     }
     let missing = serde_json::json!({"directory":1,"after_cookie":0,"after_name":null,"limit":64});
-    let encoded = files_wire::encode_json_request(files_wire::CMD_READDIR, &missing)
+    let encoded = Encoder::json_request(files_wire::CMD_READDIR, &missing)
         .unwrap()
         .finish()
         .unwrap();
@@ -293,14 +293,15 @@ fn cmd_readdir_names_wire_returns_directory_version_and_child_attrs() {
         include_attrs: true,
     };
     let encode = |req: &files_wire::ReaddirReq| {
-        files_wire::encode_json_request(files_wire::CMD_READDIR, req)
+        Encoder::json_request(files_wire::CMD_READDIR, req)
             .unwrap()
             .finish()
             .unwrap()
     };
     let response = dispatch(&port, &encode(&req)).unwrap();
     let mut decoder = Decoder::response(&response).unwrap();
-    let page: NameDirPage = files_wire::decode_files_result(&mut decoder)
+    let page: NameDirPage = decoder
+        .json_response::<FilesResult<NameDirPage>>()
         .unwrap()
         .unwrap();
     decoder.finish().unwrap();
@@ -352,29 +353,28 @@ fn cmd_properties_patch_borrowed_wire_round_trip_and_dispatch() {
         generation: 3,
         change: 7,
     };
-    let req = files_wire::PropertiesPatchReq {
-        parent: 10,
-        name: Cow::Borrowed("doc.txt"),
-        condition,
-        changes: Cow::Borrowed(changes.as_slice()),
-    };
-
     // Borrowed wire request must serialize byte-identically to the owned JSON layout.
-    let encoded = files_wire::encode_json_request(files_wire::CMD_PROPERTIES_PATCH, &req)
-        .unwrap()
-        .finish()
-        .unwrap();
+    let encoded = Encoder::json_request(
+        files_wire::CMD_PROPERTIES_PATCH,
+        &(10u64, "doc.txt", condition, changes.as_slice()),
+    )
+    .unwrap()
+    .finish()
+    .unwrap();
     let (cmd, mut dec) = Decoder::request(&encoded).unwrap();
     assert_eq!(cmd, files_wire::CMD_PROPERTIES_PATCH);
-    let decoded: files_wire::PropertiesPatchReq<'static> =
-        files_wire::decode_json_payload(&mut dec).unwrap();
+    let decoded: (u64, String, EntryCondition, Vec<PropertyChange>) = dec.json_request().unwrap();
     dec.finish().unwrap();
-    assert_eq!(decoded, req);
+    assert_eq!(
+        decoded,
+        (10, "doc.txt".to_owned(), condition, changes.clone())
+    );
 
     // Server dispatch decodes into owned request and forwards exact changes to FilesPropertyPort.
     let reply_bytes = dispatch(&port, &encoded).unwrap();
     let mut reply_dec = Decoder::response(&reply_bytes).unwrap();
-    let attrs: FileAttributes = files_wire::decode_files_result(&mut reply_dec)
+    let attrs: FileAttributes = reply_dec
+        .json_response::<FilesResult<FileAttributes>>()
         .unwrap()
         .unwrap();
     reply_dec.finish().unwrap();

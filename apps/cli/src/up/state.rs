@@ -2,24 +2,16 @@
 //! Compose-compatible dotenv resolution, and secret redaction for `gamja up` / `down` / `status`.
 
 mod dotenv;
-mod endpoints;
 mod owned_files;
 
 pub use dotenv::EnvFile;
 #[cfg(test)]
 pub(crate) use dotenv::interpolate_env_str;
-pub use endpoints::{StackEndpoints, derive_endpoints};
 pub(crate) use owned_files::{
     OWNER_OVERRIDE_FILE_NAME, StagedWritePhase, discard_staged_file, owned_override_path,
     publish_owner_override, replace_staged_file, validate_owner_override_path,
 };
 pub use owned_files::{StagingJournal, purge_state_dir};
-#[cfg(test)]
-pub(crate) use owned_files::{
-    StagingOwnershipLossReason, StagingOwnershipLost, discard_staged_file_reporting,
-    publish_owner_override_with_hook, purge_state_dir_reporting_staging, stage_owned_file,
-    stage_owned_file_with_hooks, write_owner_override,
-};
 
 use super::{
     direct_tls::reconcile_direct_tls_material,
@@ -514,4 +506,69 @@ pub(crate) fn canonicalize_best_effort(path: &Path) -> PathBuf {
         resolved.push(seg);
     }
     resolved
+}
+
+/// Public endpoints and credential file location printed after `gamja up` / `gamja status`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StackEndpoints {
+    pub user_console_url: String,
+    pub admin_console_url: String,
+    pub s3_endpoint: String,
+    pub admin_login_user: String,
+    pub admin_password_file: PathBuf,
+}
+
+/// Derive the printed User Console URL, Admin Console URL, S3 endpoint, and admin password path
+/// from `.env` (never reading or exposing the secret password content).
+pub fn derive_endpoints(env_file: &EnvFile, admin_password_file: &Path) -> StackEndpoints {
+    let get = |key: &str, default: &str| {
+        env_file
+            .get(key)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| default.to_owned())
+    };
+    let public_host = get("GAMJA_PUBLIC_HOST", "localhost");
+    let https_port = get("GAMJA_HTTPS_PORT", "443");
+    let configured_public_origin = env_file
+        .get("GAMJA_PUBLIC_ORIGIN")
+        .filter(|v| !v.is_empty());
+
+    let s3_endpoint = match configured_public_origin {
+        Some(origin) if https_port == "443" || origin_has_explicit_port(&origin) => {
+            origin.trim_end_matches('/').to_owned()
+        }
+        _ => format_https_origin(&public_host, &https_port),
+    };
+
+    let admin_host = get("GAMJA_ADMIN_HOST", "admin.localhost");
+    let admin_port = get(model::env::EDGE_CONTROL_HTTPS_PORT, "8445");
+    let admin_origin = env_file
+        .get("GAMJA_ADMIN_ORIGIN")
+        .filter(|v| !v.is_empty())
+        .map(|v| v.trim_end_matches('/').to_owned())
+        .unwrap_or_else(|| format_https_origin(&admin_host, &admin_port));
+
+    StackEndpoints {
+        user_console_url: format!("{s3_endpoint}/console/"),
+        admin_console_url: format!("{admin_origin}/console/"),
+        s3_endpoint,
+        admin_login_user: "admin".to_owned(),
+        admin_password_file: admin_password_file.to_path_buf(),
+    }
+}
+
+fn format_https_origin(host: &str, port: &str) -> String {
+    if port == "443" {
+        format!("https://{host}")
+    } else {
+        format!("https://{host}:{port}")
+    }
+}
+
+fn origin_has_explicit_port(origin: &str) -> bool {
+    let rest = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .unwrap_or(origin);
+    rest.split('/').next().unwrap_or("").contains(':')
 }

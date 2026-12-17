@@ -35,26 +35,6 @@ pub(crate) fn batch_workspace_bytes(
         .checked_add(BATCH_FIXED_WORKSPACE_BYTES)
 }
 
-#[cfg(test)]
-thread_local! {
-    static BATCH_OBSERVED_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static BATCH_OBSERVED_MAX_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn reset_batch_read_stats() {
-    BATCH_OBSERVED_FLUSHES.with(|c| c.set(0));
-    BATCH_OBSERVED_MAX_REQUESTS.with(|c| c.set(0));
-}
-
-#[cfg(test)]
-pub(crate) fn batch_read_stats() -> (usize, usize) {
-    (
-        BATCH_OBSERVED_FLUSHES.with(std::cell::Cell::get),
-        BATCH_OBSERVED_MAX_REQUESTS.with(std::cell::Cell::get),
-    )
-}
-
 struct ValidatedReq {
     orig_idx: usize,
     device_idx: usize,
@@ -80,11 +60,6 @@ pub(super) fn read_batch(
     if requests.is_empty() {
         return Ok(());
     }
-    #[cfg(test)]
-    {
-        BATCH_OBSERVED_FLUSHES.with(|c| c.set(c.get().saturating_add(1)));
-        BATCH_OBSERVED_MAX_REQUESTS.with(|c| c.set(c.get().max(requests.len())));
-    }
     let non_empty_count = requests
         .iter()
         .filter(|(_, output)| !output.is_empty())
@@ -105,20 +80,7 @@ pub(super) fn read_batch(
             .ok_or_else(|| {
                 Error::Corruption("snapshot address references missing device".into())
             })?;
-        let access = Access {
-            file: &device.file,
-            header: &device.header,
-            capacity: device.capacity,
-            tail: device.tail,
-            cache: &device.cache,
-            bank: device.bank,
-            free_cursor: device.free_cursor,
-            data: device.data.as_ref(),
-            metadata: device.metadata.as_ref(),
-            epoch: reader.inner.root.generation,
-            bank_digest: device.bank_digest,
-            inventory: &device.inventory,
-        };
+        let access = Access::snapshot(device, reader.inner.root.generation);
         validate_range(&access, *address, output.len())?;
         check_header(&access, *address)?;
         if output.is_empty() {

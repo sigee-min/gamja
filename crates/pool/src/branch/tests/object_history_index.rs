@@ -332,8 +332,13 @@ fn missing_marker_blocks_release_of_pins_and_timestamp_cuts() -> model::Result<(
     assert_eq!(generation, raw.generation()?);
     let snap = raw.snapshot()?;
     assert!(
-        snap.get(&contracts::branch_cow::pins::key(base, ds, kind, &id))?
-            .is_some()
+        snap.get(&contracts::branch_cow::pins::key(
+            base,
+            contracts::branch_cow::pins::HistoryPinScope::Dataset(ds),
+            kind,
+            &id,
+        ))?
+        .is_some()
     );
     assert!(snap.get(&branch::keys::branch_ts_key(100, base))?.is_some());
     assert_eq!(snap.scan_prefix(HIST_GEN, None, 8)?.entries.len(), 1);
@@ -377,7 +382,8 @@ fn guide_history_reads_main_at_the_live_fork_timestamp() -> model::Result<()> {
     let raw = view
         .get(&branch_obj_key(ds, key)?)?
         .ok_or(model::Error::NotFound)?;
-    let receipt = objects::decode_branch_receipt(&raw)?.ok_or(model::Error::NotFound)?;
+    let receipt =
+        filesystem::objects::decode_branch_receipt(&raw)?.ok_or(model::Error::NotFound)?;
     let mut body = Vec::new();
     pool.blob()
         .read_range(&receipt, 0, receipt.logical_bytes, &mut body)?;

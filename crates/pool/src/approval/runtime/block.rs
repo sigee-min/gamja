@@ -26,12 +26,14 @@ pub struct Block {
 pub struct BlockWrite<'a> {
     block: &'a Block,
     pending: Pending<'a>,
-    request: block::approval::Request,
+    access: Access,
+    span: block::approval::Range,
 }
 
 impl BlockWrite<'_> {
     pub fn submit(self, body: Bytes) -> Result<Completion> {
-        self.block.submit(self.pending, self.request, Some(body))
+        self.block
+            .submit(self.pending, self.access, self.span, Some(body))
     }
 }
 
@@ -90,23 +92,44 @@ impl Block {
         bytes: usize,
         credit: Credit,
     ) -> Result<BlockWrite<'_>> {
-        let request = block::approval::Request::new(access, offset, bytes)?;
-        let pending = self.runtime.admit(request.footprint(), Some(credit), 0)?;
+        let span = block::approval::validate_range(access, offset, bytes)?;
+        let pending = self.runtime.admit(
+            block::approval::range_footprint(access, span),
+            Some(credit),
+            0,
+        )?;
         Ok(BlockWrite {
             block: self,
             pending,
-            request,
+            access,
+            span,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_range(
+        &self,
+        access: Access,
+        offset: u64,
+        bytes: usize,
+        body: Option<Bytes>,
+    ) -> Result<Completion> {
+        let span = block::approval::validate_range(access, offset, bytes)?;
+        let pending =
+            self.runtime
+                .admit(block::approval::range_footprint(access, span), None, 0)?;
+        self.submit(pending, access, span, body)
     }
 
     pub(super) fn submit(
         &self,
         pending: Pending<'_>,
-        request: block::approval::Request,
+        access: Access,
+        span: block::approval::Range,
         body: Option<Bytes>,
     ) -> Result<Completion> {
-        let mutation = request.prepare(&self.owner, body)?;
-        pending.submit(Action::Block(self.owner.clone(), mutation), 0)
+        let staged = block::approval::stage_write(self.owner.clone(), access, span, body)?;
+        pending.submit(Action::Block(staged), 0)
     }
 
     fn control(&self, volume: VolumeId, epoch: OwnerEpoch, control: Control) -> Result<()> {
@@ -121,6 +144,24 @@ impl Block {
                 0,
             )?
             .blocking_wait()
+    }
+    fn submit_sync(
+        &self,
+        access: Access,
+        offset: u64,
+        bytes: usize,
+        flush: bool,
+        body: Option<Bytes>,
+        copied: usize,
+    ) -> Result<()> {
+        let span = block::approval::validate_range(access, offset, bytes)?;
+        let footprint = if flush {
+            block::approval::barrier(access)
+        } else {
+            block::approval::range_footprint(access, span)
+        };
+        let pending = self.runtime.admit(footprint, None, copied)?;
+        self.submit(pending, access, span, body)?.blocking_wait()
     }
 }
 
@@ -152,42 +193,42 @@ impl BlockOwner for Block {
     }
 
     fn write(&self, access: Access, offset: u64, input: &[u8]) -> Result<()> {
-        let request = block::approval::Request::new(access, offset, input.len())?;
-        let pending = self.runtime.admit(request.footprint(), None, input.len())?;
-        self.submit(pending, request, Some(Bytes::copy_from_slice(input)))?
-            .blocking_wait()
+        self.submit_sync(
+            access,
+            offset,
+            input.len(),
+            false,
+            Some(Bytes::copy_from_slice(input)),
+            input.len(),
+        )
     }
 
     fn write_buffered(&self, access: Access, offset: u64, input: Bytes) -> Result<()> {
-        let request = block::approval::Request::new(access, offset, input.len())?;
-        let pending = self.runtime.admit(request.footprint(), None, 0)?;
-        self.submit(pending, request, Some(input))?.blocking_wait()
+        let len = input.len();
+        self.submit_sync(access, offset, len, false, Some(input), 0)
     }
 
     /// Single durable round-trip using a volume-wide footprint so any earlier
     /// in-flight writes on other ranges of this volume settle before this write
     /// is published and acknowledged.
     fn write_and_flush(&self, access: Access, offset: u64, input: &[u8]) -> Result<()> {
-        let request = block::approval::Request::new(access, offset, input.len())?;
-        let pending = self
-            .runtime
-            .admit(block::approval::barrier(access), None, input.len())?;
-        self.submit(pending, request, Some(Bytes::copy_from_slice(input)))?
-            .blocking_wait()
+        self.submit_sync(
+            access,
+            offset,
+            input.len(),
+            true,
+            Some(Bytes::copy_from_slice(input)),
+            input.len(),
+        )
     }
 
     fn write_buffered_and_flush(&self, access: Access, offset: u64, input: Bytes) -> Result<()> {
-        let request = block::approval::Request::new(access, offset, input.len())?;
-        let pending = self
-            .runtime
-            .admit(block::approval::barrier(access), None, 0)?;
-        self.submit(pending, request, Some(input))?.blocking_wait()
+        let len = input.len();
+        self.submit_sync(access, offset, len, true, Some(input), 0)
     }
 
     fn discard(&self, access: Access, offset: u64, bytes: usize) -> Result<()> {
-        let request = block::approval::Request::new(access, offset, bytes)?;
-        let pending = self.runtime.admit(request.footprint(), None, 0)?;
-        self.submit(pending, request, None)?.blocking_wait()
+        self.submit_sync(access, offset, bytes, false, None, 0)
     }
 
     fn flush(&self, access: Access) -> Result<()> {

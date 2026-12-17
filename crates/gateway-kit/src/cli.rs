@@ -159,12 +159,6 @@ macro_rules! gateway_entrypoint {
         $crate::gateway_entrypoint!(@cli $config, $node, serve_sync_gateway);
     };
     (@cli $config:ident, $node:ident, $serve:ident) => {
-        impl $crate::GatewayConfig for $config {
-            fn read(path: &std::path::Path) -> model::Result<Self> { Self::read(path) }
-            fn from_env() -> model::Result<Self> { Self::from_env() }
-            fn validate(&self) -> model::Result<()> { self.validate() }
-        }
-
         /// Execute serve, check-config or probe.
         pub fn run(args: &[std::ffi::OsString]) -> model::Result<()> {
             const SPEC: $crate::CliSpec = $crate::CliSpec::new(

@@ -19,7 +19,7 @@ fn success(meta: &RaftMeta) -> (ApplyOutcome, SnapshotDelta) {
 
 // Consult transaction state, including earlier commands in a coalesced batch.
 pub(super) fn check_conflicts(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     cmd: &ControllerCommand,
 ) -> ApplyResult<()> {
     use ControllerCommand::*;
@@ -68,7 +68,11 @@ pub(super) fn check_conflicts(
     Ok(())
 }
 
-fn record(tx: &kv::WriteTransaction<'_>, meta: &mut RaftMeta, work: Pending) -> ApplyResult {
+fn record(
+    tx: &volume::kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    work: Pending,
+) -> ApplyResult {
     let id = work.image.plan.schema.id;
     PENDING.put(tx, &id.get().to_be_bytes(), &work)?;
     meta.revision = meta.revision.saturating_add(1);
@@ -77,7 +81,11 @@ fn record(tx: &kv::WriteTransaction<'_>, meta: &mut RaftMeta, work: Pending) -> 
     Ok((result, delta))
 }
 
-fn prepare(tx: &kv::WriteTransaction<'_>, meta: &mut RaftMeta, image: Image) -> ApplyResult {
+fn prepare(
+    tx: &volume::kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    image: Image,
+) -> ApplyResult {
     let s = &image.plan.schema;
     let key = s.id.get().to_be_bytes();
     if tx
@@ -161,7 +169,7 @@ fn prepare(tx: &kv::WriteTransaction<'_>, meta: &mut RaftMeta, image: Image) -> 
 }
 
 fn resolve(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     p: Preparation,
     outcome: Outcome,
@@ -210,7 +218,7 @@ fn resolve(
 }
 
 fn activate(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     id: TableId,
     digest: [u8; 32],
@@ -253,7 +261,11 @@ fn activate(
     Ok((result, delta))
 }
 
-pub(super) fn apply(tx: &kv::WriteTransaction<'_>, meta: &mut RaftMeta, step: Step) -> ApplyResult {
+pub(super) fn apply(
+    tx: &volume::kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    step: Step,
+) -> ApplyResult {
     match step {
         Step::Prepare(image) => prepare(tx, meta, *image),
         Step::Resolve { reference, outcome } => resolve(tx, meta, *reference, outcome),

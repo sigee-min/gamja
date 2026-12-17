@@ -583,10 +583,15 @@ fn routed_origin_survives_guard_failure_checkpoint_and_truncation() -> Result<()
     let deliver = |writer: &Runtime, lane: u8, sequence, term, ops: &[TableKvOp<'_>]| {
         let store = writer.pool().raw_store();
         let batch = ValidatedTableKvBatch::new(&store, encode(ops))?;
-        let (mut stage, _context) = prepare_batch(&store, 1, batch, Arc::new(OnceLock::new()))?;
-        let (epoch, header, payload) = stage.batch_parts();
+        let mut prepared = prepare_batch(&store, 1, batch, Arc::new(OnceLock::new()))?;
+        let header = prepared.encoded.as_mut_slice();
+        let crate::approval::runtime::PreparedPayload::TableKv { ref payload, .. } =
+            prepared.payload
+        else {
+            unreachable!()
+        };
         writer.apply_routed_entry(RoutedShardEntry {
-            epoch,
+            epoch: prepared.epoch,
             term,
             origin_incarnation: [lane; 16],
             origin_sequence: sequence,

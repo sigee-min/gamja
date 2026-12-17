@@ -17,7 +17,7 @@ use pki::{PeerPrincipal, PeerRole};
 use transport::{ControllerHttpResponse, control::HookIdRequest};
 use zeroize::Zeroizing;
 
-pub(super) fn handle_ingest_outbox_event(
+pub(crate) fn handle_ingest_outbox_event(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     event: CloudEvent,
@@ -72,7 +72,7 @@ pub(super) fn handle_ingest_outbox_event(
     ok_json(&record)
 }
 
-pub(super) fn handle_upsert_hook(
+pub(crate) fn handle_upsert_hook(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     req: HookUpsertRequest,
@@ -108,7 +108,7 @@ pub(super) fn handle_upsert_hook(
     }
 }
 
-pub(super) fn handle_delete_hook(
+pub(crate) fn handle_delete_hook(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     req: HookIdRequest,
@@ -143,7 +143,7 @@ pub(super) fn handle_delete_hook(
     )
 }
 
-pub(super) fn handle_upsert_quota(
+pub(crate) fn handle_upsert_quota(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     quota: TenantQuota,
@@ -171,7 +171,7 @@ pub(super) fn handle_upsert_quota(
     )
 }
 
-pub(super) fn handle_upsert_external_auth(
+pub(crate) fn handle_upsert_external_auth(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     req: ControllerExternalAuthUpsertReq,
@@ -217,7 +217,7 @@ pub(super) fn handle_upsert_external_auth(
     ok_json(&consensus.store().external_auth_config())
 }
 
-pub(super) fn handle_rotate_scim_token(
+pub(crate) fn handle_rotate_scim_token(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
 ) -> ControllerHttpResponse {
@@ -262,7 +262,7 @@ pub(super) fn handle_rotate_scim_token(
     )
 }
 
-pub(super) fn handle_upsert_ilm(
+pub(crate) fn handle_upsert_ilm(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     policy: IlmPolicy,
@@ -293,7 +293,7 @@ pub(super) fn handle_upsert_ilm(
     )
 }
 
-pub(super) fn handle_upsert_schedule(
+pub(crate) fn handle_upsert_schedule(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     schedule: SnapshotSchedule,

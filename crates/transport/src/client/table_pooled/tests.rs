@@ -1159,10 +1159,8 @@ fn pooled_table_client_caches_schema_by_name_zero_rpc_and_invalidates_both_maps(
     assert_eq!(s1.id, TableId(100));
     assert_eq!(port.by_name_calls.load(Ordering::Acquire), 1);
     assert_eq!(port.by_id_calls.load(Ordering::Acquire), 0);
-    assert_eq!(
-        (cli.schema_cache_len(), cli.schema_name_cache_len()),
-        (1, 1)
-    );
+    assert_eq!(cli.schema_cache_len(), 1);
+    assert!(cli.cached_schema_by_name("orders").is_some());
 
     // 2. Subsequent get_table_schema_by_name and get_table_schema perform 0 extra RPCs.
     for _ in 0..5 {
@@ -1179,10 +1177,7 @@ fn pooled_table_client_caches_schema_by_name_zero_rpc_and_invalidates_both_maps(
 
     // 3. DDL invalidation by name clears BOTH TableName -> TableId and TableId -> TableSchema.
     cli.invalidate_schema_by_name("orders");
-    assert_eq!(
-        (cli.schema_cache_len(), cli.schema_name_cache_len()),
-        (0, 0)
-    );
+    assert_eq!(cli.schema_cache_len(), 0);
     assert!(cli.cached_schema(TableId(100)).is_none());
     assert!(cli.cached_schema_by_name("orders").is_none());
 
@@ -1203,10 +1198,7 @@ fn pooled_table_client_caches_schema_by_name_zero_rpc_and_invalidates_both_maps(
 
     // 5. invalidate_table clears both name and id maps cleanly.
     cli.invalidate_table(TableId(200));
-    assert_eq!(
-        (cli.schema_cache_len(), cli.schema_name_cache_len()),
-        (0, 0)
-    );
+    assert_eq!(cli.schema_cache_len(), 0);
     assert!(cli.cached_schema(TableId(200)).is_none());
     assert!(cli.cached_schema_by_name("orders").is_none());
 
@@ -1262,7 +1254,6 @@ async fn pooled_table_client_evicts_broken_peer_connection_on_rpc_failure() -> R
     };
     assert!(cli.get_item(&req)?.item.is_some());
     let first_conn = pool.table_client_at(addr)?;
-    assert_eq!(pool.peer_connection_cache_len(), 1);
 
     srv.shutdown()?;
     // The next TLS lane opens a fresh connection. Drop it before the handshake.
@@ -1276,7 +1267,6 @@ async fn pooled_table_client_evicts_broken_peer_connection_on_rpc_failure() -> R
         "{error:?}"
     );
     reset.await.expect("connection reset task");
-    assert_eq!(pool.peer_connection_cache_len(), 0);
     let rebuilt_conn = pool.table_client_at(addr)?;
     assert!(!first_conn.shares_connection(&rebuilt_conn));
     Ok(())

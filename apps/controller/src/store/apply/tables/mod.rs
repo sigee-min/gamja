@@ -29,7 +29,7 @@ use contracts::{
 };
 
 pub(super) fn apply_create_table(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     schema: TableSchema,
     directory: PartitionDirectorySnapshot,
@@ -130,7 +130,7 @@ pub(super) fn apply_create_table(
 }
 
 pub(super) fn apply_delete_table(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     table_name: String,
     audit: Option<AuditInput>,
@@ -191,7 +191,7 @@ pub(super) fn apply_delete_table(
 }
 
 pub(super) fn validate_partition_groups(
-    grp_tbl: &kv::Table<'_, '_, &[u8], &[u8]>,
+    grp_tbl: &volume::kv::Table<'_, '_, &[u8], &[u8]>,
     directory: &PartitionDirectorySnapshot,
     replica_groups: &[ReplicaGroupRecord],
 ) -> std::result::Result<(), ApplyError> {
@@ -222,7 +222,7 @@ pub(super) fn advance_table_counters(
 }
 
 pub(super) fn apply_tables_command(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
 ) -> ApplyResult {

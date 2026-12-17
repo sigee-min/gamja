@@ -1,20 +1,89 @@
+//! Platform ownership fencing and cross-group 2PC resolution.
 //! A platform caller submits one authorized request to the first key's
 //! primary. Only agents resolve and contact the other participants.
 use super::{
     MicroStoreTableRouter,
-    table_batch::{MicroStoreTx2pcResolver, unique_action_key},
+    table_batch::{MicroStoreTx2pcResolver, resolve_tx_actions},
 };
 use contracts::table::{decision::*, *};
 use model::{Error, Result};
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, btree_map::Entry},
     sync::Arc,
 };
 use transport::table_2pc::{ResolvedTxAction, Table2pcCoordinator, Tx2pcError, Tx2pcResolver};
 
 pub(crate) struct PlatformTx<'a>(pub(crate) &'a MicroStoreTableRouter);
 
+fn unavailable() -> Error {
+    Error::resource_exhausted("platform placement unavailable")
+}
+
 impl MicroStoreTableRouter {
+    pub(super) fn platform_range(
+        &self,
+        id: TableId,
+        partition: Option<PartitionId>,
+    ) -> Result<Option<PartitionRange>> {
+        if !self.config.enrolled {
+            return Ok(None);
+        }
+        let schema = self.get_table_schema(id)?;
+        schema
+            .is_platform_managed()
+            .then(|| self.confirm_owner(&schema, partition, true))
+            .transpose()
+    }
+
+    pub(super) fn confirm_owner(
+        &self,
+        schema: &TableSchema,
+        partition: Option<PartitionId>,
+        installed: bool,
+    ) -> Result<PartitionRange> {
+        let view = self.config.platform_directory(schema)?;
+        let (_, replica) = self
+            .config
+            .platform_authority
+            .as_ref()
+            .ok_or_else(unavailable)?;
+        let dir = view.directory;
+        let moved = || partition_out_of_split_range(schema.id, dir.epoch);
+        let mut local = dir
+            .partitions
+            .iter()
+            .filter(|p| p.group_id == self.config.group_id);
+        let part = local.next().ok_or_else(moved)?;
+        if local.next().is_some() || partition.is_some_and(|pid| pid != part.id) {
+            return Err(moved());
+        }
+        let group = view
+            .groups
+            .iter()
+            .find(|g| g.group_id == part.group_id)
+            .ok_or_else(unavailable)?;
+        self.require_platform_leader(schema.id, group, *replica)?;
+        if installed {
+            let eng = self.engine_for_table(schema.id)?;
+            let fence = eng.engine().split_state(schema.id)?;
+            // The local seal counter advances on acquisition AND retirement.
+            // It is not a directory revision. Only compare settled bounds.
+            if fence.owner_token != 0
+                || matches!(
+                    fence.role,
+                    SplitSealRole::TargetAbort | SplitSealRole::SourceAcquire
+                )
+                || part.start_key != fence.start_pk
+                || part.end_key != fence.end_pk
+            {
+                return Err(moved());
+            }
+        } else if dir.epoch != 1 || dir.partitions.len() != 1 {
+            return Err(unavailable());
+        }
+        Ok(part.clone())
+    }
+
     // Authorization needs the actual schema even for tables installed only
     // on another owner. A by-name lookup terminates locally on that peer.
     pub(super) fn remote_platform_schema(&self, id: TableId) -> Result<TableSchema> {
@@ -151,10 +220,7 @@ impl Tx2pcResolver for PlatformTx<'_> {
         }
         let mut tables = BTreeMap::new();
         let mut ports = BTreeMap::new();
-        let mut keys = BTreeSet::new();
-        let mut actions = Vec::with_capacity(req.items.len());
-        for (index, action) in req.items.iter().enumerate() {
-            let table_id = action.table_id();
+        resolve_tx_actions(req, |index, table_id, extract_key| {
             let (schema, directory) = match tables.entry(table_id) {
                 Entry::Occupied(e) => e.into_mut(),
                 Entry::Vacant(e) => {
@@ -171,7 +237,7 @@ impl Tx2pcResolver for PlatformTx<'_> {
                     e.insert((schema, view.directory))
                 }
             };
-            let key = unique_action_key(action, schema, &mut keys)?;
+            let key = extract_key(schema)?;
             let pk = key.encode_partition_key().map_err(Tx2pcError::Request)?;
             let part = directory.locate(&pk).map_err(Tx2pcError::Request)?;
             if index == 0 && part.group_id != self.0.config.group_id {
@@ -188,15 +254,12 @@ impl Tx2pcResolver for PlatformTx<'_> {
                         .map_err(Tx2pcError::Request)?,
                 ),
             };
-            actions.push(ResolvedTxAction {
-                index,
-                table_id,
-                partition_id: part.id,
-                group: Some(part.group_id),
-                participant_key: (table_id.get(), part.id.get()),
-                port: port.clone(),
-            });
-        }
-        Ok(actions)
+            Ok((
+                part.id,
+                Some(part.group_id),
+                (table_id.get(), part.id.get()),
+                port.clone(),
+            ))
+        })
     }
 }

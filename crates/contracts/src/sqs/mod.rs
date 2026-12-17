@@ -17,7 +17,7 @@ pub use codec::{
     estimate_sqs_message_decoded_bytes,
 };
 pub use error::{SqsError, SqsErrorCode, SqsResult};
-pub use ports::{SqsFuture, SqsPort};
+pub use ports::{SqsFuture, SqsOperation, SqsPort, dispatch_sqs_port};
 pub use redrive::{RedriveAllowPolicy, RedrivePolicy};
 pub use types::*;
 pub use validation::{

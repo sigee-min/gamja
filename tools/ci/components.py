@@ -18,7 +18,8 @@ def load_components_manifest() -> dict:
 
 MANIFEST = load_components_manifest()
 MSA_COMPONENTS = tuple(c["id"] for c in MANIFEST["components"])
-REQUIRED_BINARIES = tuple(c["binary"] for c in MANIFEST["components"])
+REQUIRED_BINARIES = tuple(dict.fromkeys(c["binary"] for c in MANIFEST["components"]))
+GATEWAY_ROLES = {c["composeService"]: c["role"] for c in MANIFEST["components"] if "role" in c}
 
 
 def run(arguments, *, cwd=ROOT, environment=None):

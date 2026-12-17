@@ -1267,7 +1267,7 @@ mod branch_port {
         let snap = c.store_for_db("postgres").snapshot().unwrap();
         for p in [
             branch::keys::META,
-            branch::keys::PIN,
+            contracts::branch_cow::pins::PREFIX,
             branch::keys::HIST,
             &branch::keys::branch_overlay_prefix(&delete.branch_id),
         ] {
@@ -1623,7 +1623,7 @@ mod branch_port {
         let snap = c.store_for_db("postgres").snapshot().unwrap();
         for prefix in [
             keys::META,
-            keys::PIN,
+            contracts::branch_cow::pins::PREFIX,
             keys::HIST,
             &keys::branch_state_key(id),
             &keys::branch_overlay_prefix(id),

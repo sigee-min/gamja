@@ -65,6 +65,100 @@ pub async fn bootstrap_gateway_mtls_async(
     Ok((handle, tls))
 }
 
+/// Bootstrapped cluster transport, mTLS slot, probes, and read-only authority handles
+/// shared by stateless async gateways.
+#[cfg(all(feature = "authority", feature = "http-mtls"))]
+pub struct BootstrappedGateway {
+    pub bootstrap: BootstrapHandle,
+    pub pool: AgentPool,
+    pub tls: Option<crate::http::ClusterTlsSlot>,
+    pub probes: GatewayProbes,
+    pub authority: Arc<auth::Authority>,
+    pub authorizer: crate::security::GatewayAuthorizer,
+    pub sync_tracker: Arc<crate::SecuritySyncTracker>,
+}
+
+#[cfg(all(feature = "authority", feature = "http-mtls"))]
+impl BootstrappedGateway {
+    /// Bootstrap cluster transport + mTLS, bind probes, and open the read-only gateway authority.
+    pub async fn start(
+        base: &crate::BaseConfig,
+        service_name: &str,
+        auth_cfg: auth::Config,
+        clock: Arc<dyn model::time::Clock>,
+    ) -> Result<Self> {
+        let boot_cfg = base.build_bootstrap_config(service_name)?;
+        Self::start_with(boot_cfg, base, clock, |_| Ok(auth_cfg)).await
+    }
+
+    /// Bootstrap with origin-auth + authz settings applied into `auth::Config`.
+    pub async fn start_origin_auth(
+        base: &crate::BaseConfig,
+        service_name: &str,
+        auth: &auth::OriginAuthFileSettings,
+        authz: &crate::AuthzSettings,
+        clock: Arc<dyn model::time::Clock>,
+    ) -> Result<Self> {
+        let mut auth_cfg = auth.to_auth_config()?;
+        authz.apply_to_auth_config(&mut auth_cfg);
+        Self::start(base, service_name, auth_cfg, clock).await
+    }
+
+    /// Build a [`crate::sigv4::GatewaySigV4Authorizer`] wired to this gateway's authority,
+    /// security sync tracker, and agent pool.
+    #[cfg(feature = "sigv4")]
+    pub fn sigv4_authorizer(
+        &self,
+        region: impl Into<String>,
+        allowed_services: &'static [&'static str],
+        max_clock_skew_secs: u64,
+    ) -> crate::sigv4::GatewaySigV4Authorizer {
+        let mut verifier = crate::sigv4::GatewaySigV4Authorizer::new(
+            region,
+            allowed_services,
+            max_clock_skew_secs,
+            Some(Arc::clone(&self.authority)),
+        )
+        .with_sync_tracker(Arc::clone(&self.sync_tracker));
+        verifier.stack_pool = Some(self.pool.clone());
+        verifier
+    }
+
+    /// Bootstrap with a pre-built `boot_cfg` and a `build_auth` closure that can wire pool-backed
+    /// ports into `auth::Config` before opening the read-only authority.
+    pub async fn start_with(
+        boot_cfg: BootstrapConfig,
+        base: &crate::BaseConfig,
+        clock: Arc<dyn model::time::Clock>,
+        build_auth: impl FnOnce(&AgentPool) -> Result<auth::Config>,
+    ) -> Result<Self> {
+        let (bootstrap, tls) =
+            bootstrap_gateway_mtls_async(boot_cfg, Duration::from_secs(base.agent_wait_seconds))
+                .await?;
+        let pool = bootstrap.agent_pool().clone();
+        let auth_cfg = build_auth(&pool)?;
+        let staleness = auth_cfg.authz.security_max_staleness_secs;
+        let (probes, start_authority) =
+            crate::security::open_readonly_gateway_authority_with_tables(
+                &pool,
+                base.metrics_bind,
+                staleness,
+                auth_cfg,
+                clock,
+            )?;
+        let (authority, authorizer, sync_tracker) = start_authority.await?;
+        Ok(Self {
+            bootstrap,
+            pool,
+            tls,
+            probes,
+            authority,
+            authorizer,
+            sync_tracker,
+        })
+    }
+}
+
 /// Optional callback supplying additional Prometheus/OpenMetrics lines appended to `/metrics`.
 pub type ExtraMetricsProvider = Arc<dyn Fn() -> String + Send + Sync>;
 
@@ -292,6 +386,22 @@ where
     failure.map_or(Ok(()), Err)
 }
 
+/// Custom quarantine applier invoked during periodic security sync.
+#[cfg(feature = "authority")]
+pub type QuarantineApplier = Box<
+    dyn Fn(&auth::Authority, Vec<contracts::security_shield::QuarantinedPrincipal>) -> Result<()>
+        + Send
+        + Sync,
+>;
+
+/// Optional customizations for [`GatewayProbes::start_with`].
+#[cfg(feature = "authority")]
+#[derive(Default)]
+pub struct LifecycleOptions {
+    pub extra_metrics: Option<ExtraMetricsProvider>,
+    pub apply_quarantine: Option<QuarantineApplier>,
+}
+
 /// Running gateway with security sync and ordered plane and authority shutdown.
 #[cfg(feature = "authority")]
 pub struct GatewayLifecycle {
@@ -307,24 +417,54 @@ impl GatewayProbes {
     /// Start security sync and the bound listener, then publish readiness.
     pub fn start<F>(
         self,
+        labels: (&'static str, &'static str),
+        drain_timeout: Duration,
+        bootstrap: BootstrapHandle,
+        plane: Arc<crate::PlaneIsolation>,
+        security: (Arc<auth::Authority>, Arc<crate::SecuritySyncTracker>),
+        serve: impl FnOnce(tokio::sync::watch::Receiver<bool>) -> F,
+    ) -> GatewayLifecycle
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.start_with(
+            labels,
+            drain_timeout,
+            bootstrap,
+            plane,
+            security,
+            LifecycleOptions::default(),
+            serve,
+        )
+    }
+
+    /// Start security sync and the bound listener with optional custom metrics or quarantine
+    /// applier, then publish readiness.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with<F>(
+        self,
         (component, listener_label): (&'static str, &'static str),
         drain_timeout: Duration,
         bootstrap: BootstrapHandle,
         plane: Arc<crate::PlaneIsolation>,
         (authority, tracker): (Arc<auth::Authority>, Arc<crate::SecuritySyncTracker>),
+        options: LifecycleOptions,
         serve: impl FnOnce(tokio::sync::watch::Receiver<bool>) -> F,
     ) -> GatewayLifecycle
     where
         F: Future<Output = Result<()>> + Send + 'static,
     {
         let (stop, stopping) = tokio::sync::watch::channel(false);
+        let apply_quarantine = options
+            .apply_quarantine
+            .unwrap_or_else(|| Box::new(auth::Authority::replace_quarantine_list));
         let sync_task = crate::security::spawn_authority_security_sync(
             component,
             stop.subscribe(),
             tracker,
             bootstrap.agent_pool().clone(),
             Arc::clone(&authority),
-            auth::Authority::replace_quarantine_list,
+            move |auth, records| apply_quarantine(auth, records),
         );
         let (exit, exited) = tokio::sync::oneshot::channel();
         let listener = serve(stopping);
@@ -333,9 +473,11 @@ impl GatewayProbes {
             let _ = exit.send(());
             result
         });
-        let metrics_plane = Arc::clone(&plane);
-        let (ready, metrics, metrics_addr) =
-            self.into_handles(Some(Arc::new(move || metrics_plane.render_openmetrics())));
+        let extra_metrics = options.extra_metrics.unwrap_or_else(|| {
+            let metrics_plane = Arc::clone(&plane);
+            Arc::new(move || metrics_plane.render_openmetrics())
+        });
+        let (ready, metrics, metrics_addr) = self.into_handles(Some(extra_metrics));
         ready.store(true, Ordering::Release);
         GatewayLifecycle {
             drain: GatewayDrainSpec {
@@ -362,12 +504,34 @@ impl GatewayLifecycle {
         &self.authority
     }
 
+    pub fn plane(&self) -> &Arc<crate::PlaneIsolation> {
+        &self.plane
+    }
+
+    pub fn stop_receiver(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.drain.stop.subscribe()
+    }
+
     #[cfg(feature = "test-support")]
     pub fn agent_pool(&self) -> Option<&AgentPool> {
         self.drain
             .bootstrap
             .as_ref()
             .map(BootstrapHandle::agent_pool)
+    }
+
+    pub fn sync_quarantine_now(&self) -> Result<()> {
+        self.sync_quarantine_now_with(|records| self.authority.replace_quarantine_list(records))
+    }
+
+    pub fn sync_quarantine_now_with(
+        &self,
+        apply: impl FnOnce(Vec<contracts::security_shield::QuarantinedPrincipal>) -> Result<()>,
+    ) -> Result<()> {
+        let Some(boot) = &self.drain.bootstrap else {
+            return Ok(());
+        };
+        crate::security::sync_security_state(boot.agent_pool(), apply, || Ok(()), || Ok(()))
     }
 
     pub fn exit_future(
@@ -378,11 +542,39 @@ impl GatewayLifecycle {
     }
 
     pub async fn shutdown(self) -> Result<()> {
+        self.shutdown_with_quiesce(|_| std::future::ready(Ok(())))
+            .await
+    }
+
+    /// Drain listener and plane permits, run `quiesce`, then quiesce `Authority`, capturing the
+    /// first error without short-circuiting authority shutdown.
+    pub async fn shutdown_with_quiesce<Q, QFut>(self, quiesce: Q) -> Result<()>
+    where
+        Q: FnOnce(Instant) -> QFut,
+        QFut: Future<Output = Result<()>>,
+    {
         drain_async_gateway(self.drain, |deadline| async move {
             let _ = tokio::time::timeout(remaining_drain(deadline), self.plane.drain()).await;
-            self.authority.quiesce(remaining_drain(deadline)).await
+            let mut err = None;
+            capture_error(&mut err, quiesce(deadline).await);
+            capture_error(
+                &mut err,
+                self.authority.quiesce(remaining_drain(deadline)).await,
+            );
+            err.map_or(Ok(()), Err)
         })
         .await
+    }
+
+    /// Run a custom post-listener quiesce sequence (for services with ordered worker/app drain
+    /// before authority quiesce).
+    pub async fn shutdown_custom<Q, QFut>(self, quiesce: Q) -> Result<()>
+    where
+        Q: FnOnce(Instant, Arc<auth::Authority>) -> QFut,
+        QFut: Future<Output = Result<()>>,
+    {
+        let authority = self.authority;
+        drain_async_gateway(self.drain, |deadline| quiesce(deadline, authority)).await
     }
 }
 

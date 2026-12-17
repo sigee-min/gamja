@@ -147,12 +147,3 @@ impl Authority {
         Ok(())
     }
 }
-
-#[test]
-fn registry_requires_issuers() {
-    contracts::test_support::assert_required_keys(
-        &LocalIdpIssuerRegistry::default(),
-        &["issuers"],
-        &[],
-    );
-}

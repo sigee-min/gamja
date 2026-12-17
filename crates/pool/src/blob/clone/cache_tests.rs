@@ -202,7 +202,7 @@ fn raw_manifest_enumeration_crosses_pages_and_releases_scan_memory() -> Result<(
     stage.chunks = rows;
     stage.logical = rows * u64::from(expected_ptr.raw_len);
     let receipt = stage.receipt(dataset, original.operation_id)?;
-    let db = kv::Database::raw(store.clone(), b"manifest-lease")?;
+    let db = volume::kv::Database::raw(store.clone(), b"manifest-lease")?;
     for native in [false, true] {
         let tx = if native {
             db.begin_native_write()?

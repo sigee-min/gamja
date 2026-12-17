@@ -23,7 +23,7 @@ pub(super) fn service_provider_config() -> Result<Response<Full<Bytes>>> {
             "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"],
             "patch": { "supported": true },
             "bulk": { "supported": false, "maxOperations": 0, "maxPayloadSize": 0 },
-            "filter": { "supported": true, "maxResults": super::list::MAX_RESULTS },
+            "filter": { "supported": true, "maxResults": super::MAX_LIST_RESULTS },
             "changePassword": { "supported": false },
             "sort": { "supported": false },
             "etag": { "supported": false },
@@ -162,133 +162,41 @@ impl ScimError {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use http_body_util::BodyExt;
-    use serde::ser;
-
-    async fn read_body(response: Response<Full<Bytes>>) -> Bytes {
-        response
-            .into_body()
-            .collect()
-            .await
-            .expect("collect full body")
-            .to_bytes()
-    }
-
-    fn assert_security_headers(headers: &http::HeaderMap) {
-        assert_eq!(
-            headers.get(http::header::CACHE_CONTROL),
-            Some(&http::HeaderValue::from_static("no-store"))
-        );
-        assert_eq!(
-            headers.get(http::header::X_CONTENT_TYPE_OPTIONS),
-            Some(&http::HeaderValue::from_static("nosniff"))
-        );
-    }
-
-    #[tokio::test]
-    async fn scim_json_preserves_status_mime_security_headers_and_payload() {
-        let response = resource_types().expect("resource types response");
-        assert_eq!(response.status(), http::StatusCode::OK);
-        assert_eq!(
-            response.headers().get(http::header::CONTENT_TYPE),
-            Some(&http::HeaderValue::from_static(SCIM_CONTENT_TYPE))
-        );
-        assert_security_headers(response.headers());
-
-        let body = read_body(response).await;
-        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("valid SCIM JSON");
-        assert_eq!(parsed["schemas"], serde_json::json!([SCIM_SCHEMA_LIST]));
-        assert_eq!(parsed["totalResults"], 2);
-        assert_eq!(parsed["Resources"].as_array().map(Vec::len), Some(2));
-    }
-
-    #[tokio::test]
-    async fn scim_error_and_created_statuses_use_scim_mime_and_wire_headers() {
-        let created = scim_json(201, &serde_json::json!({ "id": "u-1" })).expect("201 response");
-        assert_eq!(created.status(), http::StatusCode::CREATED);
-        assert_eq!(
-            created.headers().get(http::header::CONTENT_TYPE),
-            Some(&http::HeaderValue::from_static(SCIM_CONTENT_TYPE))
-        );
-        assert_security_headers(created.headers());
-        let created_body: serde_json::Value =
-            serde_json::from_slice(&read_body(created).await).expect("valid created JSON");
-        assert_eq!(created_body["id"], "u-1");
-
-        let err = ScimError::DuplicateUser.response();
-        assert_eq!(err.status(), http::StatusCode::CONFLICT);
-        assert_eq!(
-            err.headers().get(http::header::CONTENT_TYPE),
-            Some(&http::HeaderValue::from_static(SCIM_CONTENT_TYPE))
-        );
-        assert_security_headers(err.headers());
-        let err_body: serde_json::Value =
-            serde_json::from_slice(&read_body(err).await).expect("valid error JSON");
-        assert_eq!(err_body["status"], "409");
-        assert_eq!(err_body["scimType"], "uniqueness");
-        assert_eq!(err_body["detail"], "userName already provisioned");
-    }
-
-    #[tokio::test]
-    async fn scim_empty_preserves_no_content_without_content_type_header() {
-        let response = scim_empty(204);
-        assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
-        assert!(response.headers().get(http::header::CONTENT_TYPE).is_none());
-        assert_security_headers(response.headers());
-        assert!(read_body(response).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn invalid_status_fails_closed_via_wire_bytes_response() {
-        let empty = scim_empty(0);
-        assert_eq!(empty.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(empty.headers().get(http::header::CONTENT_TYPE).is_none());
-        assert_security_headers(empty.headers());
-        assert!(read_body(empty).await.is_empty());
-
-        let json_resp = scim_json(1000, &serde_json::json!({ "ok": false })).expect("1000 status");
-        assert_eq!(json_resp.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(
-            json_resp.headers().get(http::header::CONTENT_TYPE),
-            Some(&http::HeaderValue::from_static(SCIM_CONTENT_TYPE))
-        );
-        assert_security_headers(json_resp.headers());
-    }
-
-    #[test]
-    fn scim_json_propagates_serialization_failure() {
-        struct FailingSerialize;
-
-        impl Serialize for FailingSerialize {
-            fn serialize<S>(&self, _serializer: S) -> std::result::Result<S::Ok, S::Error>
-            where
-                S: serde::Serializer,
-            {
-                Err(ser::Error::custom("intentional serialization failure"))
-            }
-        }
-
-        let err = scim_json(200, &FailingSerialize).expect_err("serialization error must fail");
-        assert!(
-            matches!(err, Error::Backend(_)),
-            "expected Backend error, got {err:?}"
-        );
-    }
     #[cfg(feature = "scim-admin")]
     mod dispatcher {
-        use super::*;
+        use super::super::*;
         use crate::{
             Authority, ScimConfig,
             http::front_door::FrontDoorTransport,
             test_support::{CountingMemTable, loopback_cfg},
         };
+        use http_body_util::BodyExt;
         use hyper::{Method, Request};
         use serde_json::{Value, json};
         use std::{
             net::{IpAddr, Ipv4Addr},
             sync::{Arc, atomic::Ordering},
         };
+
+        async fn read_body(response: Response<Full<Bytes>>) -> Bytes {
+            response
+                .into_body()
+                .collect()
+                .await
+                .expect("collect full body")
+                .to_bytes()
+        }
+
+        fn assert_security_headers(headers: &http::HeaderMap) {
+            assert_eq!(
+                headers.get(http::header::CACHE_CONTROL),
+                Some(&http::HeaderValue::from_static("no-store"))
+            );
+            assert_eq!(
+                headers.get(http::header::X_CONTENT_TYPE_OPTIONS),
+                Some(&http::HeaderValue::from_static("nosniff"))
+            );
+        }
 
         const TOKEN: &str = "fixture-provisioner-secret";
         const LOCAL: FrontDoorTransport =

@@ -15,16 +15,7 @@ use crate::{
 use contracts::controller::LeaderRedirect;
 use model::{Error, ErrorKind, Result};
 
-/// Whether a controller request may be sent again after an attempt whose
-/// outcome is unknown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Replay {
-    /// Reads and convergent state reports: a duplicate cannot change the result.
-    Idempotent,
-    /// Mutations without an idempotency key: replayed only after a definite
-    /// non-delivery.
-    AtMostOnce,
-}
+pub(crate) use contracts::controller::ControllerReplay as Replay;
 
 /// Seed bookkeeping reported to the caller while the policy runs.
 pub(super) enum SeedEvent<'a> {

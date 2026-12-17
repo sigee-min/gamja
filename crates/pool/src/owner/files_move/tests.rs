@@ -13,7 +13,7 @@ fn cold_files_move_preserves_inode_slots_and_receipts_across_interruption() -> R
     let dataset = DatasetId(7);
     let files = source.filesystem(dataset, true)?;
     let identity = filesystem::read_export_identity(
-        &kv::Database::raw(source.raw_store(), &namespace(dataset))?,
+        &volume::kv::Database::raw(source.raw_store(), &namespace(dataset))?,
         dataset,
     )?;
     let inode = files.create_node(
@@ -51,7 +51,7 @@ fn cold_files_move_preserves_inode_slots_and_receipts_across_interruption() -> R
     let target = Pool::open(&[b], Limits::default())?;
     source.move_cow_files_to(&target, dataset)?;
     let actual = filesystem::read_export_identity(
-        &kv::Database::raw(target.raw_store(), &namespace(dataset))?,
+        &volume::kv::Database::raw(target.raw_store(), &namespace(dataset))?,
         dataset,
     )?;
     assert_eq!(actual, identity);

@@ -21,7 +21,7 @@ use contracts::{
 };
 
 pub(super) fn apply_create_generation_table(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     schema: TableSchema,
     generation: TableGeneration,
@@ -124,7 +124,7 @@ pub(super) fn apply_create_generation_table(
 }
 
 pub(super) fn apply_swap_table_generation(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     table_name: String,
     expected_old_table_id: TableId,
@@ -242,7 +242,7 @@ pub(super) fn apply_swap_table_generation(
 }
 
 pub(super) fn apply_drop_generation_table(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     table_id: TableId,
     audit: Option<AuditInput>,

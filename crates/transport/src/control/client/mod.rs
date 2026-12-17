@@ -113,21 +113,12 @@ impl ControllerClient {
     pub fn heartbeat_batch(&self, request: &HeartbeatBatchRequest) -> Result<HeartbeatBatchReply> {
         request.validate()?;
         let payload = binary_codec::encode_heartbeat_batch_request(request)?;
-        self.query_binary(
-            "/v1/ctrl/heartbeat",
+        self.call_binary(
+            ctrl_route!(Heartbeat),
             payload,
             None,
             binary_codec::decode_heartbeat_batch_reply,
         )
-    }
-
-    pub fn cluster_snapshot(&self) -> Result<ClusterSnapshot> {
-        self.query_json("/v1/ctrl/cluster/snapshot", &serde_json::json!({}), None)
-    }
-
-    pub fn issue_join_token(&self, spec: &JoinTokenSpec) -> Result<IssuedJoinToken> {
-        spec.validate()?;
-        self.post_json("/v1/ctrl/tokens/issue", spec, None)
     }
 
     pub fn issue_join_token_with_request_id(
@@ -136,31 +127,14 @@ impl ControllerClient {
         request_id: &str,
     ) -> Result<IssuedJoinToken> {
         spec.validate()?;
-        self.post_json_with_request_id("/v1/ctrl/tokens/issue", spec, request_id, None)
-    }
-
-    pub fn list_join_tokens(&self) -> Result<Vec<JoinTokenSummary>> {
-        self.query_json("/v1/ctrl/tokens/list", &serde_json::json!({}), None)
+        self.call_json_with_request_id(ctrl_route!(TokensIssue), spec, request_id, None)
     }
 
     pub fn revoke_join_token(&self, token_id: [u8; 16]) -> Result<()> {
         let req = RevokeJoinTokenRequest { token_id };
         req.validate()?;
-        let _: serde_json::Value = self.post_json("/v1/ctrl/tokens/revoke", &req, None)?;
+        let _: serde_json::Value = self.call_json(ctrl_route!(TokensRevoke), &req, None)?;
         Ok(())
-    }
-
-    pub fn list_issued_certs(
-        &self,
-        request: &IssuedCertListRequest,
-    ) -> Result<IssuedCertListReply> {
-        request.validate()?;
-        self.query_json("/v1/ctrl/certs/list", request, None)
-    }
-
-    pub fn revoke_cert(&self, request: &RevokeCertRequest) -> Result<RevokeCertReply> {
-        request.validate()?;
-        self.post_json("/v1/ctrl/certs/revoke", request, None)
     }
 
     pub fn revoke_cert_with_request_id(
@@ -169,21 +143,7 @@ impl ControllerClient {
         request_id: &str,
     ) -> Result<RevokeCertReply> {
         request.validate()?;
-        self.post_json_with_request_id("/v1/ctrl/certs/revoke", request, request_id, None)
-    }
-
-    pub fn list_audit(&self, request: &AuditListRequest) -> Result<AuditListReply> {
-        request.validate()?;
-        self.query_json("/v1/ctrl/audit", request, None)
-    }
-
-    pub fn admin_execute(&self, request: &AdminOpRequest) -> Result<AdminOpReply> {
-        request.validate()?;
-        self.post_json(
-            "/v1/ctrl/admin/execute",
-            request,
-            Some(Duration::from_secs(30)),
-        )
+        self.call_json_with_request_id(ctrl_route!(CertsRevoke), request, request_id, None)
     }
 
     pub fn admin_execute_with_request_id(
@@ -192,19 +152,10 @@ impl ControllerClient {
         request_id: &str,
     ) -> Result<AdminOpReply> {
         request.validate()?;
-        self.post_json_with_request_id(
-            "/v1/ctrl/admin/execute",
+        self.call_json_with_request_id(
+            ctrl_route!(AdminExecute),
             request,
             request_id,
-            Some(Duration::from_secs(30)),
-        )
-    }
-
-    pub fn force_recover(&self, request: &ForceRecoverRequest) -> Result<ForceRecoverReply> {
-        request.validate()?;
-        self.post_json(
-            "/v1/ctrl/admin/force-recover",
-            request,
             Some(Duration::from_secs(30)),
         )
     }
@@ -227,8 +178,8 @@ impl ControllerClient {
     ) -> Result<WatchTopologyDeltaReply> {
         let extra = Duration::from_millis(request.wait_timeout_ms.saturating_add(5_000));
         let payload = binary_codec::encode_watch_topology_delta_request(request)?;
-        self.query_binary(
-            "/v1/ctrl/watch-delta",
+        self.call_binary(
+            ctrl_route!(WatchDelta),
             payload,
             Some(extra),
             binary_codec::decode_watch_topology_delta_reply,
@@ -328,53 +279,19 @@ impl ControllerClient {
     ) -> Result<LivenessDeltaReply> {
         request.validate()?;
         let payload = binary_codec::encode_liveness_delta_request(request)?;
-        self.query_binary(
-            "/v1/ctrl/liveness-delta",
+        self.call_binary(
+            ctrl_route!(LivenessDelta),
             payload,
             None,
             binary_codec::decode_liveness_delta_reply,
         )
     }
 
-    pub fn advance_drain(&self, request: &DrainNodeRequest) -> Result<DrainNodeReply> {
-        request.validate()?;
-        self.post_json("/v1/ctrl/drain", request, Some(Duration::from_secs(30)))
-    }
-
-    pub fn get_erasure_status(&self) -> Result<ErasureStatusReply> {
-        self.query_json("/v1/ctrl/erasure-status", &serde_json::json!({}), None)
-    }
-
-    pub fn upsert_placement_policy(
-        &self,
-        policy: &PlacementPolicyRecord,
-    ) -> Result<PlacementPolicyRecord> {
-        policy.validate()?;
-        self.post_json("/v1/ctrl/placement-policy", policy, None)
-    }
-
-    /// Returns this command's merged record at apply time, even if superseded before delivery.
-    pub fn update_erasure_policy(
-        &self,
-        update: &ErasurePolicyUpdate,
-    ) -> Result<PlacementPolicyRecord> {
-        update.validate()?;
-        self.post_json("/v1/ctrl/placement-policy/erasure", update, None)
-    }
-
     pub fn get_placement_policy(&self, policy_id: Option<&str>) -> Result<PlacementPolicyRecord> {
         let req = PlacementPolicyGetRequest {
             policy_id: policy_id.map(str::to_owned),
         };
-        self.query_json("/v1/ctrl/placement-policy/get", &req, None)
-    }
-
-    pub fn report_promotion_audit(
-        &self,
-        request: &PromotionAuditRequest,
-    ) -> Result<PromotionAuditReply> {
-        request.validate()?;
-        self.post_json("/v1/ctrl/promotion-audit", request, None)
+        self.call_json(ctrl_route!(PlacementPolicyGet), &req, None)
     }
 
     pub fn tree_position(&self, node_id: Option<&str>) -> Result<TreePositionReply> {
@@ -384,10 +301,24 @@ impl ControllerClient {
         let req = TreePositionRequest {
             node_id: node_id.map(str::to_owned),
         };
-        self.query_json("/v1/ctrl/tree-position", &req, None)
+        self.call_json(ctrl_route!(TreePosition), &req, None)
     }
+}
 
-    pub fn list_events(&self) -> Result<Vec<CloudEvent>> {
-        self.query_json("/v1/ctrl/events", &serde_json::json!({}), None)
-    }
+ctrl_json_methods! {
+    empty cluster_snapshot => ClusterSnapshot -> ClusterSnapshot;
+    validated issue_join_token(JoinTokenSpec) => TokensIssue -> IssuedJoinToken;
+    empty list_join_tokens => TokensList -> Vec<JoinTokenSummary>;
+    validated list_issued_certs(IssuedCertListRequest) => CertsList -> IssuedCertListReply;
+    validated revoke_cert(RevokeCertRequest) => CertsRevoke -> RevokeCertReply;
+    validated list_audit(AuditListRequest) => AuditList -> AuditListReply;
+    validated admin_execute(AdminOpRequest) => AdminExecute -> AdminOpReply, timeout = Duration::from_secs(30);
+    validated force_recover(ForceRecoverRequest) => AdminForceRecover -> ForceRecoverReply, timeout = Duration::from_secs(30);
+    validated advance_drain(DrainNodeRequest) => Drain -> DrainNodeReply, timeout = Duration::from_secs(30);
+    empty get_erasure_status => ErasureStatus -> ErasureStatusReply;
+    validated upsert_placement_policy(PlacementPolicyRecord) => PlacementPolicyUpsert -> PlacementPolicyRecord;
+    /// Returns this command's merged record at apply time, even if superseded before delivery.
+    validated update_erasure_policy(ErasurePolicyUpdate) => PlacementPolicyErasure -> PlacementPolicyRecord;
+    validated report_promotion_audit(PromotionAuditRequest) => PromotionAudit -> PromotionAuditReply;
+    empty list_events => EventsList -> Vec<CloudEvent>;
 }

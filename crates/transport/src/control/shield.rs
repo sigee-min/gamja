@@ -198,28 +198,9 @@ pub struct UnquarantineReply {
 }
 
 impl ControllerClient {
-    pub fn shield_status(&self) -> Result<ShieldStatusReply> {
-        self.query_json("/v1/ctrl/ops/shield/status", &serde_json::json!({}), None)
-    }
-
     pub fn shield_update_policy(&self, update: &ShieldPolicyUpdate) -> Result<ShieldPolicyReply> {
         update.policy.validate()?;
-        self.post_json("/v1/ctrl/ops/shield/policy", update, None)
-    }
-
-    pub fn shield_seal_worm(&self, req: &SealWormRequest) -> Result<WormLockRecord> {
-        req.validate()?;
-        self.post_json("/v1/ctrl/ops/shield/worm/seal", req, None)
-    }
-
-    pub fn shield_restore_worm(&self, req: &RestoreWormRequest) -> Result<RestoreWormReply> {
-        req.validate()?;
-        self.post_json("/v1/ctrl/ops/shield/worm/restore", req, None)
-    }
-
-    pub fn shield_quarantine(&self, req: &QuarantineRequest) -> Result<QuarantinedPrincipal> {
-        req.validate()?;
-        self.post_json("/v1/ctrl/ops/shield/quarantine", req, None)
+        self.call_json(ctrl_route!(OpsShieldPolicy), update, None)
     }
 
     pub fn shield_unquarantine(&self, principal_id: &str) -> Result<UnquarantineReply> {
@@ -227,8 +208,15 @@ impl ControllerClient {
             principal_id: principal_id.to_owned(),
         };
         req.validate()?;
-        self.post_json("/v1/ctrl/ops/shield/unquarantine", &req, None)
+        self.call_json(ctrl_route!(OpsShieldUnquarantine), &req, None)
     }
+}
+
+ctrl_json_methods! {
+    empty shield_status => OpsShieldStatus -> ShieldStatusReply;
+    validated shield_seal_worm(SealWormRequest) => OpsShieldWormSeal -> WormLockRecord;
+    validated shield_restore_worm(RestoreWormRequest) => OpsShieldWormRestore -> RestoreWormReply;
+    validated shield_quarantine(QuarantineRequest) => OpsShieldQuarantine -> QuarantinedPrincipal;
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     approval::Runtime,
-    branch::{BranchStore, S3MergeApplier},
+    branch::{BranchStore, MergeApplierRegistry, S3MergeApplier},
     test_support::{DispatchWorkers, create_image},
 };
 use contracts::{
@@ -201,13 +201,16 @@ fn paged_conflicts_and_prefer_main_skips_survive_checkpoint_interruptions() -> R
             for key in ["a", "b", "c"] {
                 objects.put_object_bytes(DATASET, key, b"base", ObjectCondition::Any, &[])?;
             }
-            branches.create_branch(&CreateBranchReq {
-                branch_id: req.source_branch.clone(),
-                parent_branch: None,
-                scope: BranchScope::Bucket("photos".into()),
-                as_of: None,
-                owner: None,
-            })?;
+            branches.create_branch_for_dataset(
+                &CreateBranchReq {
+                    branch_id: req.source_branch.clone(),
+                    parent_branch: None,
+                    scope: BranchScope::Bucket("photos".into()),
+                    as_of: None,
+                    owner: None,
+                },
+                DATASET,
+            )?;
             let view = branches.open_view(&req.source_branch, None)?;
             for key in ["a", "b", "c"] {
                 view.delete(&branch_obj_key(DATASET, key)?)?;
@@ -306,13 +309,16 @@ fn long_conflict_keys_overflow_across_pages_before_fencing() -> Result<()> {
     for key in &keys {
         objects.put_object_bytes(DATASET, key, b"base", ObjectCondition::Any, &[])?;
     }
-    branches.create_branch(&CreateBranchReq {
-        branch_id: source.clone(),
-        parent_branch: None,
-        scope: BranchScope::Bucket("photos".into()),
-        as_of: None,
-        owner: None,
-    })?;
+    branches.create_branch_for_dataset(
+        &CreateBranchReq {
+            branch_id: source.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket("photos".into()),
+            as_of: None,
+            owner: None,
+        },
+        DATASET,
+    )?;
     let view = branches.open_view(&source, None)?;
     for key in &keys {
         view.delete(&branch_obj_key(DATASET, key)?)?;

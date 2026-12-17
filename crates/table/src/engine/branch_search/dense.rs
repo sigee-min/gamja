@@ -5,9 +5,9 @@
 //! - Set 3: main drift rows since base via `\x82branch_hgen/` + `\x82branch_hist/` pre-images.
 
 use super::{
-    BranchSearchBudget, MAX_MAIN_REQUERIES, cmp_table_key,
-    delta::{BranchDelta, DeltaCollectReq, DeltaScanPrefix, ShadowedRows},
-    hydrate_main_row_optional,
+    BranchSearchBudget, MAX_MAIN_REQUERIES, TopKEntry, collect_branch_delta,
+    delta::{BranchDelta, ShadowedRows},
+    find_vidx, hydrate_main_row_optional, open_branch_snapshot, push_top_k,
 };
 use crate::{
     engine::{
@@ -16,58 +16,19 @@ use crate::{
         vector_search::MainDenseCandidates,
     },
     expr::CompiledFilter,
-    keys,
 };
-use branch::View;
 use contracts::{
     branch::BranchSelector,
-    table::{
-        Item, KeyScalar, TableKey, TableSchema, VectorIndexSpec, VectorQueryReq, VectorQueryResp,
-        VectorSearchHit,
-    },
+    table::{Item, TableKey, VectorIndexSpec, VectorQueryReq, VectorQueryResp, VectorSearchHit},
 };
 use model::{Error, Result};
-use std::{cmp::Ordering, collections::BinaryHeap};
+use std::collections::BinaryHeap;
 use vector::DistanceMetricExt;
 use volume::Snapshot;
 
 enum HitOrigin {
     Main(Option<Item>),
     Delta(usize),
-}
-
-struct DenseMergedEntry {
-    score: f32,
-    key: TableKey,
-    origin: HitOrigin,
-}
-
-impl DenseMergedEntry {
-    fn cmp_rank(&self, other: &Self) -> Ordering {
-        self.score
-            .total_cmp(&other.score)
-            .then_with(|| cmp_table_key(&self.key, &other.key))
-    }
-}
-
-impl PartialEq for DenseMergedEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp_rank(other) == Ordering::Equal
-    }
-}
-
-impl Eq for DenseMergedEntry {}
-
-impl PartialOrd for DenseMergedEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for DenseMergedEntry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.cmp_rank(other)
-    }
 }
 
 pub(super) fn execute_dense_branch_query(
@@ -78,61 +39,59 @@ pub(super) fn execute_dense_branch_query(
 ) -> Result<VectorQueryResp> {
     req.validate()?;
     let _generation = engine.read_posting_generation(req.table_id)?;
-    let (schema, snap, target_pk) = resolve_dense_snapshot(engine, req)?;
+    let (schema, snap) =
+        open_branch_snapshot(engine, req.table_id, req.consistent_read, |schema| {
+            let vidx = find_vidx(schema, &req.index_name)?;
+            if req.vector.len() != vidx.dimension as usize {
+                return Err(Error::InvalidArgument(
+                    "query vector dimension mismatches vector index".into(),
+                ));
+            }
+            req.partition_key
+                .as_ref()
+                .map(|pk| {
+                    pk.as_key_scalar(schema.key_schema.partition_key.kind)?
+                        .encode_order_key()
+                })
+                .transpose()
+        })?;
+    let target_pk = req
+        .partition_key
+        .as_ref()
+        .map(|pk| pk.as_key_scalar(schema.key_schema.partition_key.kind))
+        .transpose()?;
+    if let Some(pk) = target_pk.as_ref() {
+        enforce_split_range_snapshot(&snap, req.table_id, pk)?;
+    }
+
     let vidx = find_vidx(&schema, &req.index_name)?;
     let filter = req
         .filter
         .as_ref()
         .map(CompiledFilter::compile)
         .transpose()?;
-
-    let (scan_start, scan_end) = match &target_pk {
-        Some(pk) => {
-            let p = keys::row_pk_prefix(req.table_id, pk)?;
-            let e = keys::prefix_end(&p);
-            (p, e)
-        }
-        None => {
-            let p = keys::row_prefix(req.table_id)?;
-            let e = keys::prefix_end(&p);
-            (p, e)
-        }
-    };
-
-    let view = View::open(&snap, sel)?;
-    let delta = engine
-        .vector_registry
-        .branch_deltas()
-        .get_or_collect(DeltaCollectReq {
-            snap: &snap,
-            slab: engine.slab_port().as_ref(),
-            view: &view,
-            table_id: req.table_id,
-            prefix: DeltaScanPrefix {
-                start: &scan_start,
-                end: scan_end.as_deref(),
-            },
-            budget,
-            store: &engine.store,
-        })?;
+    let delta = collect_branch_delta(engine, &snap, sel, req.table_id, target_pk.as_ref(), budget)?;
 
     let filter_multiplier = if filter.is_some() { 16 } else { 1 };
     let base_k = req.top_k.saturating_mul(filter_multiplier).max(1);
 
     // Set 1: Main ANN candidates with bounded candidate expansion (at most 4 re-queries).
-    let (main_candidates, probed_lists) = query_main_dense_bounded(
-        engine,
-        &snap,
-        req,
-        vidx,
-        target_pk.as_ref(),
-        base_k,
-        &delta.shadowed,
-    )?;
+    let (main_candidates, probed_lists) =
+        run_bounded_dense_expansion(base_k, &delta.shadowed, |request_k| {
+            engine.gather_vector_candidates_with_k(
+                &snap,
+                req,
+                vidx,
+                target_pk.as_ref(),
+                request_k,
+                1,
+            )
+        })?;
 
     // Merge Set 1 + Set 2 + Set 3 deterministically by (score ASC, key ASC).
     let merge_cap = req.top_k;
-    let mut heap: BinaryHeap<DenseMergedEntry> = BinaryHeap::with_capacity(merge_cap.min(1024));
+    let mut heap: BinaryHeap<TopKEntry<false, HitOrigin>> =
+        BinaryHeap::with_capacity(merge_cap.min(1024));
     for (score, key) in main_candidates {
         if let Some(pk_filter) = &req.partition_key
             && !key_matches_partition(&key.pk, pk_filter, schema.key_schema.partition_key.kind)?
@@ -150,85 +109,26 @@ pub(super) fn execute_dense_branch_query(
         } else {
             None
         };
-        push_dense_entry(&mut heap, merge_cap, score, key, HitOrigin::Main(item));
+        push_top_k(
+            &mut heap,
+            merge_cap,
+            score,
+            || key,
+            || HitOrigin::Main(item),
+        );
     }
 
     // Set 2 + Set 3: Exact SIMD scoring over contiguous delta vector matrix.
     score_dense_delta(req, vidx, &delta, filter.as_ref(), merge_cap, &mut heap)?;
 
-    let merged = heap.into_sorted_vec();
-    let hits = hydrate_dense_hits(
-        HydrateDenseCtx {
-            engine,
-            snap: &snap,
-            req,
-            vidx,
-            delta: &delta,
-        },
-        merged,
-    )?;
+    let hits = hydrate_dense_hits(engine, &snap, req, vidx, &delta, heap.into_sorted_vec())?;
     engine.record_vector_query(req.table_id);
     Ok(VectorQueryResp { hits, probed_lists })
-}
-
-fn resolve_dense_snapshot(
-    engine: &TableEngine,
-    req: &VectorQueryReq,
-) -> Result<(std::sync::Arc<TableSchema>, Snapshot, Option<KeyScalar>)> {
-    let (schema, snap) = if req.consistent_read {
-        let schema = engine.get_table_schema(req.table_id)?;
-        schema.require_branchable()?;
-        let vidx = find_vidx(&schema, &req.index_name)?;
-        validate_dim(&req.vector, vidx)?;
-        let pk_bytes = req
-            .partition_key
-            .as_ref()
-            .map(|pk| {
-                pk.as_key_scalar(schema.key_schema.partition_key.kind)?
-                    .encode_order_key()
-            })
-            .transpose()?;
-        engine
-            .bridge
-            .read_fence(req.table_id, pk_bytes.as_deref())?;
-        let snap = engine.store.snapshot()?;
-        (schema, snap)
-    } else {
-        let snap = engine.store.snapshot()?;
-        let schema = engine.get_table_schema_from_snap(&snap, req.table_id)?;
-        schema.require_branchable()?;
-        let vidx = find_vidx(&schema, &req.index_name)?;
-        validate_dim(&req.vector, vidx)?;
-        (schema, snap)
-    };
-    let target_pk = req
-        .partition_key
-        .as_ref()
-        .map(|pk| pk.as_key_scalar(schema.key_schema.partition_key.kind))
-        .transpose()?;
-    if let Some(pk) = target_pk.as_ref() {
-        enforce_split_range_snapshot(&snap, req.table_id, pk)?;
-    }
-    Ok((schema, snap, target_pk))
 }
 
 /// Queries main's dense ANN index with identical `nprobe` and bounded candidate expansion:
 /// starts at `base_k`, expands to `base_k + shadowed_in_candidates`, at most [`MAX_MAIN_REQUERIES`]
 /// re-queries.
-pub(super) fn query_main_dense_bounded(
-    engine: &TableEngine,
-    snap: &Snapshot,
-    req: &VectorQueryReq,
-    vidx: &VectorIndexSpec,
-    target_pk: Option<&KeyScalar>,
-    base_k: usize,
-    shadowed: &ShadowedRows,
-) -> Result<(Vec<(f32, TableKey)>, usize)> {
-    run_bounded_dense_expansion(base_k, shadowed, |request_k| {
-        engine.gather_vector_candidates_with_k(snap, req, vidx, target_pk, request_k, 1)
-    })
-}
-
 pub(super) fn run_bounded_dense_expansion<F>(
     base_k: usize,
     shadowed: &ShadowedRows,
@@ -256,8 +156,13 @@ where
                 .count()
         };
         let unshadowed_in_window = window.saturating_sub(shadowed_in_window);
+        let next_k = base_k.saturating_add(shadowed_in_window);
 
-        if !saturated || unshadowed_in_window >= base_k || attempt == MAX_MAIN_REQUERIES {
+        if !saturated
+            || unshadowed_in_window >= base_k
+            || attempt == MAX_MAIN_REQUERIES
+            || next_k <= request_k
+        {
             final_candidates = if shadowed.is_empty() {
                 res.candidates
             } else {
@@ -266,16 +171,6 @@ where
                     .filter(|(_, k)| !shadowed.contains_key(k))
                     .collect()
             };
-            break;
-        }
-
-        let next_k = base_k.saturating_add(shadowed_in_window);
-        if next_k <= request_k {
-            final_candidates = res
-                .candidates
-                .into_iter()
-                .filter(|(_, k)| !shadowed.contains_key(k))
-                .collect();
             break;
         }
         request_k = next_k;
@@ -290,106 +185,58 @@ fn score_dense_delta(
     delta: &BranchDelta,
     filter: Option<&CompiledFilter<'_>>,
     cap: usize,
-    heap: &mut BinaryHeap<DenseMergedEntry>,
+    heap: &mut BinaryHeap<TopKEntry<false, HitOrigin>>,
 ) -> Result<()> {
     if delta.live_rows.is_empty() || cap == 0 {
         return Ok(());
     }
     let matrix = delta.dense_matrix(vidx);
     let metric = vidx.metric;
-    let dim = matrix.dim;
     for (&live_idx, vec_slice) in matrix
         .live_indices
         .iter()
-        .zip(matrix.vectors.chunks_exact(dim))
+        .zip(matrix.vectors.chunks_exact(matrix.dim))
     {
-        if let Some(f) = filter {
-            let row = &delta.live_rows[live_idx];
-            if !f.eval(&row.item)? {
-                continue;
-            }
-        }
-        let score = metric.distance(&req.vector, vec_slice);
-        if heap.len() == cap
-            && heap
-                .peek()
-                .is_some_and(|worst| score.total_cmp(&worst.score).is_gt())
+        let row = &delta.live_rows[live_idx];
+        if let Some(f) = filter
+            && !f.eval(&row.item)?
         {
             continue;
         }
-        let row = &delta.live_rows[live_idx];
-        push_dense_entry(
+        let score = metric.distance(&req.vector, vec_slice);
+        push_top_k(
             heap,
             cap,
             score,
-            row.key.clone(),
-            HitOrigin::Delta(live_idx),
+            || row.key.clone(),
+            || HitOrigin::Delta(live_idx),
         );
     }
     Ok(())
 }
 
-fn push_dense_entry(
-    heap: &mut BinaryHeap<DenseMergedEntry>,
-    cap: usize,
-    score: f32,
-    key: TableKey,
-    origin: HitOrigin,
-) {
-    if cap == 0 {
-        return;
-    }
-    if heap.len() < cap {
-        heap.push(DenseMergedEntry { score, key, origin });
-        return;
-    }
-    let replace = heap.peek().is_some_and(|worst| {
-        score
-            .total_cmp(&worst.score)
-            .then_with(|| cmp_table_key(&key, &worst.key))
-            .is_lt()
-    });
-    if replace {
-        heap.pop();
-        heap.push(DenseMergedEntry { score, key, origin });
-    }
-}
-
-struct HydrateDenseCtx<'a> {
-    engine: &'a TableEngine,
-    snap: &'a Snapshot,
-    req: &'a VectorQueryReq,
-    vidx: &'a VectorIndexSpec,
-    delta: &'a BranchDelta,
-}
-
 fn hydrate_dense_hits(
-    ctx: HydrateDenseCtx<'_>,
-    merged: Vec<DenseMergedEntry>,
+    engine: &TableEngine,
+    snap: &Snapshot,
+    req: &VectorQueryReq,
+    vidx: &VectorIndexSpec,
+    delta: &BranchDelta,
+    merged: Vec<TopKEntry<false, HitOrigin>>,
 ) -> Result<Vec<VectorSearchHit>> {
-    let mut hits = Vec::with_capacity(ctx.req.top_k);
+    let mut hits = Vec::with_capacity(req.top_k);
     for entry in merged {
-        let out_item = match entry.origin {
-            HitOrigin::Delta(live_idx) => {
-                // Filter was already evaluated during delta scoring.
-                if ctx.req.include_item {
-                    let mut item = ctx.delta.live_rows[live_idx].item.clone();
-                    if !ctx.req.include_vector {
-                        item.remove(&ctx.vidx.vector_attr);
-                    }
-                    Some(item)
-                } else {
-                    None
-                }
-            }
-            HitOrigin::Main(item) if item.is_some() || !ctx.req.include_item => item,
+        let out_item = match entry.payload {
+            HitOrigin::Delta(live_idx) => req
+                .include_item
+                .then(|| delta.live_rows[live_idx].item.clone())
+                .and_then(|item| format_dense_item(item, req, vidx)),
+            HitOrigin::Main(item) if item.is_some() || !req.include_item => item,
             HitOrigin::Main(_) => {
-                let Some(item) =
-                    hydrate_main_row_optional(ctx.engine, ctx.snap, ctx.req.table_id, &entry.key)?
+                let Some(item) = hydrate_main_row_optional(engine, snap, req.table_id, &entry.key)?
                 else {
                     continue;
                 };
-                format_dense_item(item, ctx.req, ctx.vidx)
+                format_dense_item(item, req, vidx)
             }
         };
         hits.push(VectorSearchHit {
@@ -397,7 +244,7 @@ fn hydrate_dense_hits(
             item: out_item,
             score: entry.score,
         });
-        if hits.len() >= ctx.req.top_k {
+        if hits.len() >= req.top_k {
             break;
         }
     }
@@ -405,31 +252,11 @@ fn hydrate_dense_hits(
 }
 
 fn format_dense_item(mut item: Item, req: &VectorQueryReq, vidx: &VectorIndexSpec) -> Option<Item> {
-    if req.include_item {
-        if !req.include_vector {
-            item.remove(&vidx.vector_attr);
-        }
-        Some(item)
-    } else {
-        None
+    if !req.include_item {
+        return None;
     }
-}
-
-fn find_vidx<'a>(schema: &'a TableSchema, index_name: &str) -> Result<&'a VectorIndexSpec> {
-    schema
-        .vector_indexes
-        .iter()
-        .find(|v| v.name == index_name)
-        .ok_or(Error::InvalidArgument(
-            "vector index not found in table".into(),
-        ))
-}
-
-fn validate_dim(query: &[f32], vidx: &VectorIndexSpec) -> Result<()> {
-    if query.len() != vidx.dimension as usize {
-        return Err(Error::InvalidArgument(
-            "query vector dimension mismatches vector index".into(),
-        ));
+    if !req.include_vector {
+        item.remove(&vidx.vector_attr);
     }
-    Ok(())
+    Some(item)
 }

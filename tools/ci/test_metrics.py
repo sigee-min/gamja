@@ -94,7 +94,7 @@ def write_mock_cargo_lock(path: Path, package_count: int = 42) -> None:
 class CollectMetricsTests(unittest.TestCase):
     def test_ssot_required_binaries_imported_from_deploy(self) -> None:
         self.assertIs(metrics.REQUIRED_BINARIES, components.REQUIRED_BINARIES)
-        self.assertGreaterEqual(len(metrics.REQUIRED_BINARIES), 14)
+        self.assertGreaterEqual(len(metrics.REQUIRED_BINARIES), 11)
 
     def test_collect_merges_hotpath_binaries_and_cargo_lock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -190,7 +190,7 @@ class CollectMetricsTests(unittest.TestCase):
                 hotpath_path=hotpath, bin_dir=baseline_bin, cargo_lock_path=lock,
                 commit="main", out_path=baseline_path,
             )
-            selected = "gamja-gw-sqs"
+            selected = "gamja-gateway"
             leaf_dir = root / "leaf"
             leaf_dir.mkdir()
             (leaf_dir / selected).write_bytes(b"x" * (sizes[selected] + 1))
@@ -219,7 +219,7 @@ class CollectMetricsTests(unittest.TestCase):
             root = Path(tmp)
             lock = root / "Cargo.lock"
             write_mock_cargo_lock(lock)
-            selected = "gamja-gw-sqs"
+            selected = "gamja-gateway"
             (root / selected).write_bytes(b"x" * 123)
             current_path = root / "current.json"
             current = measurements.collect_metrics(
@@ -245,8 +245,8 @@ class CollectMetricsTests(unittest.TestCase):
             with self.assertRaisesRegex(measurements.MetricsError, "binary total"):
                 measurements.validate_metrics_snapshot(invalid, "invalid")
             # A selected binary may never be carried or silently omitted if it is missing.
-            with self.assertRaisesRegex(measurements.MetricsError, "gamja-gw-s3"):
-                measurements.collect_binary_sizes(root, ("gamja-gw-s3",))
+            with self.assertRaisesRegex(measurements.MetricsError, "gamja-agent"):
+                measurements.collect_binary_sizes(root, ("gamja-agent",))
 
     def test_metrics_own_input_can_collect_without_any_binary_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -289,11 +289,11 @@ class CollectMetricsTests(unittest.TestCase):
             hotpath_path = root / "hotpath.json"
             hotpath_path.write_text(json.dumps(make_hotpath_doc()), encoding="utf-8")
             bin_dir = root / "bin"
-            populate_mock_binaries(bin_dir, omit={"gamja-gw-s3", "gamja"})
+            populate_mock_binaries(bin_dir, omit={"gamja-gateway", "gamja"})
             cargo_lock = root / "Cargo.lock"
             write_mock_cargo_lock(cargo_lock)
 
-            with self.assertRaisesRegex(measurements.MetricsError, "gamja-gw-s3.*gamja"):
+            with self.assertRaisesRegex(measurements.MetricsError, "gamja-gateway.*gamja"):
                 measurements.collect_metrics(
                     hotpath_path=hotpath_path,
                     bin_dir=bin_dir,

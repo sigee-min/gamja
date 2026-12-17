@@ -669,9 +669,11 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
         TableRpcResponse::Decision(crate::table::decision::DecisionReply::Absent),
     ];
     assert_eq!(responses.len(), RESPONSES_V4.lines().count());
+    let mut seen_resp_tags = std::collections::BTreeSet::new();
     for (resp, fixture) in responses.into_iter().zip(RESPONSES_V4.lines()) {
         let (name, hex) = fixture.split_once(' ').unwrap();
         let frame = model::hex::decode_vec(hex).unwrap();
+        assert!(seen_resp_tags.insert(frame[7]), "{name}");
         assert_eq!(decode_rpc_response(&frame).unwrap(), resp, "{name}");
         assert_eq!(encode_rpc_response(&resp).unwrap(), frame, "{name}");
         assert!(
@@ -679,6 +681,19 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
             "{name}"
         );
     }
+    for tag in (0..=u8::MAX).filter(|t| !seen_resp_tags.contains(t)) {
+        let mut frame = b"GJTB01\x06".to_vec();
+        frame.push(tag);
+        assert!(matches!(
+            decode_rpc_response(&frame),
+            Err(model::Error::Corruption(m)) if m == "unknown table RPC response tag"
+        ));
+    }
+    assert!(decode_rpc_response(b"GJTB01\x06\x0a\x00").is_err());
+    let put_resp = TableRpcResponse::PutItem(PutItemResp { attributes: None });
+    assert!(GetItemResp::try_from(put_resp.clone()).is_err());
+    assert!(<()>::try_from(put_resp).is_err());
+    assert!(PutItemResp::try_from(TableRpcResponse::Ack).is_err());
 
     assert!(j::<ScanReq>(r#"{"table_id":1,"index_name":null,"filter":null,"projection_expr":null,"consistent_read":false,"segment":4,"total_segments":4,"limit":10,"exclusive_start_key":null}"#).validate().is_err());
     assert!(

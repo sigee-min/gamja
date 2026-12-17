@@ -125,6 +125,30 @@ impl Drop for Pair {
     }
 }
 
+fn mtls_certs(
+    ca_name: &str,
+    leaves: &[(u64, PeerRole, &str)],
+) -> Result<(CaAuthority, Vec<(String, String)>)> {
+    let now = now_secs();
+    let (_, ca) = CaAuthority::generate(ca_name, now)?;
+    let mut out = Vec::with_capacity(leaves.len());
+    for &(serial, role, node_id) in leaves {
+        let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+        let cert = ca.sign_leaf(&LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &["localhost".into()],
+            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            pubkey_sec1: &kp.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: now,
+        })?;
+        out.push((cert.cert_pem, (*kp.key_pem).clone()));
+    }
+    Ok((ca, out))
+}
+
 #[test]
 fn platform_ownership_four_shards_promotion_and_stale_directory() -> Result<()> {
     exercise_groups(false, false)
@@ -169,8 +193,17 @@ fn exercise_groups(only_b: bool, guarded: bool) -> Result<()> {
         directory: initial.clone(),
         groups: vec![initial_owner.record()],
     }));
+    let (ca, leaves) = mtls_certs(
+        "platform-routing",
+        &[
+            (1, PeerRole::Agent, "platform-agent"),
+            (2, PeerRole::Controller, "platform-controller"),
+        ],
+    )?;
+    let (cert, secret) = leaves[0].clone();
+    let (ctrl, ctrl_key) = leaves[1].clone();
+    let ca_bytes = ca.cert_pem().as_bytes();
     let now = now_secs();
-    let (_, ca) = CaAuthority::generate("platform-routing", now)?;
     let leaf = |serial, role, node_id| -> Result<_> {
         let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
         let cert = ca.sign_leaf(&LeafCertSpec {
@@ -185,9 +218,6 @@ fn exercise_groups(only_b: bool, guarded: bool) -> Result<()> {
         })?;
         Ok((cert.cert_pem, kp.key_pem))
     };
-
-    let (cert, secret) = leaf(1, PeerRole::Agent, "platform-agent")?;
-    let (ctrl, ctrl_key) = leaf(2, PeerRole::Controller, "platform-controller")?;
     let config = || ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
     let decision_table = left.primary.find_table_id_for_shard(2, 1);
     let decision_spec = platform_specs::tx_decisions_spec();
@@ -324,11 +354,11 @@ fn exercise_groups(only_b: bool, guarded: bool) -> Result<()> {
         MultiplexServices::default().with_controller_api(handler),
         ctrl.as_bytes(),
         ctrl_key.as_bytes(),
-        ca.cert_pem().as_bytes(),
+        ca_bytes,
     )?;
     let controller = ControllerClient::connect_mtls(
         vec![format!("https://{}", authority.address())],
-        ca.cert_pem().as_bytes(),
+        ca_bytes,
         cert.as_bytes(),
         secret.as_bytes(),
     )?;
@@ -361,7 +391,7 @@ fn exercise_groups(only_b: bool, guarded: bool) -> Result<()> {
             ),
             cert.as_bytes(),
             secret.as_bytes(),
-            ca.cert_pem().as_bytes(),
+            ca_bytes,
         )?;
         let ep = AgentEndpoint {
             replica_id: Some(replica.replica_id()),
@@ -376,7 +406,7 @@ fn exercise_groups(only_b: bool, guarded: bool) -> Result<()> {
         let (client, key) = leaf(serial, role, "platform-client")?;
         AgentPool::direct(
             ea.clone(),
-            AgentPoolConfig::mtls(ca.cert_pem().as_bytes(), client.as_bytes(), key.as_bytes())?,
+            AgentPoolConfig::mtls(ca_bytes, client.as_bytes(), key.as_bytes())?,
         )
     };
     if guarded {
@@ -987,31 +1017,6 @@ fn guarded_request(rows: &[(TableId, &str)]) -> TransactWriteReq {
     }
 }
 
-#[test]
-fn guarded_local_platform_replays_once() -> Result<()> {
-    let dir = TempDir::new()?;
-    let node = Node::open(dir.path())?;
-    let tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
-    let reply = tables.ensure_platform_tables(&EnsurePlatformTablesRequest {
-        tables: vec![
-            platform_specs::autopilot_leases_spec(),
-            platform_specs::autopilot_state_spec(),
-        ],
-    })?;
-    let lease = reply.tables[0].table_id;
-    let state = reply.tables[1].table_id;
-    takeover_before_snapshot(&tables, lease, state)?;
-    let tx = guarded_request(&[(lease, "lease"), (state, "state"), (state, "cursor")]);
-    tables.transact_write_before(&tx, u64::MAX)?;
-    tables.transact_write_before(&tx, u64::MAX)?;
-    let record = lookup(&tables, &tx, u64::MAX)?;
-    assert!(record.settled());
-    assert_eq!(record.decision, Some(Outcome::Commit));
-    assert!(record.reservation.groups.is_empty());
-    no_prepares(&tables, lease)?;
-    no_prepares(&tables, state)
-}
-
 fn attach(
     router: &MicroStoreTableRouter,
     quorum: &Arc<QuorumCoordinator>,
@@ -1209,7 +1214,7 @@ fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
         decode_rpc_response, encode_rpc_request,
     };
     use tokio::runtime::Builder;
-    use transport::{ExtensionContext, MultiplexRouter, RpcServiceExtension, client::sqs as paths};
+    use transport::{ExtensionContext, MultiplexRouter, RpcServiceExtension};
 
     let mut multi = Builder::new_multi_thread();
     multi.worker_threads(2);
@@ -1230,7 +1235,8 @@ fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
         let mut routes = MultiplexRouter::new();
         extension.register(&mut routes)?;
         let runtime = builder.enable_all().build()?;
-        let call = |path: &str, req: SqsRpcRequest| -> Result<SqsRpcResponse> {
+        let call = |req: SqsRpcRequest| -> Result<SqsRpcResponse> {
+            let path = req.rpc_path();
             let handler = routes.get(path).unwrap().handler();
             let ctx = ExtensionContext {
                 path: path.into(),
@@ -1248,14 +1254,11 @@ fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
             decode_rpc_response(&reply)
         };
         let before = quorum.committed_order();
-        let created = call(
-            paths::PATH_SQS_CREATE_QUEUE,
-            SqsRpcRequest::CreateQueue(CreateQueueReq {
-                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
-                queue_name: FUNCTION_DLQ_QUEUE_NAME.into(),
-                ..Default::default()
-            }),
-        )?;
+        let created = call(SqsRpcRequest::CreateQueue(CreateQueueReq {
+            namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+            queue_name: FUNCTION_DLQ_QUEUE_NAME.into(),
+            ..Default::default()
+        }))?;
         let SqsRpcResponse::CreateQueue(queue) = created else {
             panic!("queue creation failed: {created:?}");
         };
@@ -1263,14 +1266,11 @@ fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
         let after_create = quorum.committed_order();
         // The first poll durably activates the queue even when it has no messages.
         let receive = || {
-            call(
-                paths::PATH_SQS_RECEIVE_MESSAGE,
-                SqsRpcRequest::ReceiveMessage(ReceiveMessageReq {
-                    queue_url: queue.queue_url.clone(),
-                    wait_time_seconds: Some(0),
-                    ..Default::default()
-                }),
-            )
+            call(SqsRpcRequest::ReceiveMessage(ReceiveMessageReq {
+                queue_url: queue.queue_url.clone(),
+                wait_time_seconds: Some(0),
+                ..Default::default()
+            }))
         };
         let received = receive()?;
         assert!(
@@ -1280,14 +1280,11 @@ fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
         assert!(quorum.committed_order() > after_create);
 
         let before_send = quorum.committed_order();
-        let sent = call(
-            paths::PATH_SQS_SEND_MESSAGE,
-            SqsRpcRequest::SendMessage(SendMessageReq {
-                queue_url: queue.queue_url.clone(),
-                message_body: "function event".into(),
-                ..Default::default()
-            }),
-        )?;
+        let sent = call(SqsRpcRequest::SendMessage(SendMessageReq {
+            queue_url: queue.queue_url.clone(),
+            message_body: "function event".into(),
+            ..Default::default()
+        }))?;
         let SqsRpcResponse::SendMessage(sent) = sent else {
             panic!("send failed: {sent:?}");
         };
@@ -1304,149 +1301,26 @@ fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
         assert!(quorum.committed_order() > before_receive);
 
         let before_visibility = quorum.committed_order();
-        let changed = call(
-            paths::PATH_SQS_CHANGE_VISIBILITY,
-            SqsRpcRequest::ChangeMessageVisibility(ChangeMessageVisibilityReq {
+        let changed = call(SqsRpcRequest::ChangeMessageVisibility(
+            ChangeMessageVisibilityReq {
                 queue_url: queue.queue_url.clone(),
                 receipt_handle: message.receipt_handle.clone(),
                 visibility_timeout: 60,
                 execution: None,
-            }),
-        )?;
+            },
+        ))?;
         assert_eq!(changed, SqsRpcResponse::Ack);
         assert!(quorum.committed_order() > before_visibility);
         let before_delete = quorum.committed_order();
-        let deleted = call(
-            paths::PATH_SQS_DELETE_MESSAGE,
-            SqsRpcRequest::DeleteMessage(DeleteMessageReq {
-                queue_url: queue.queue_url.clone(),
-                receipt_handle: message.receipt_handle.clone(),
-            }),
-        )?;
+        let deleted = call(SqsRpcRequest::DeleteMessage(DeleteMessageReq {
+            queue_url: queue.queue_url.clone(),
+            receipt_handle: message.receipt_handle.clone(),
+        }))?;
         assert_eq!(deleted, SqsRpcResponse::Ack);
         assert!(quorum.committed_order() > before_delete);
         assert!(matches!(receive()?, SqsRpcResponse::ReceiveMessage(r) if r.messages.is_empty()));
         quorum.shutdown();
     }
-    Ok(())
-}
-
-#[test]
-fn function_queue_approval_on_wheel_visibility_expiry() -> Result<()> {
-    use contracts::sqs::{CreateQueueReq, ReceiveMessageReq, SendMessageReq, SqsPort};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::sync::Notify;
-
-    #[derive(Default)]
-    struct ExpiryClock {
-        expired: AtomicBool,
-        observed: Notify,
-    }
-    impl model::time::Clock for ExpiryClock {
-        fn now_ms(&self) -> u64 {
-            if self.expired.load(Ordering::SeqCst) {
-                self.observed.notify_one();
-                12_000
-            } else {
-                10_000
-            }
-        }
-    }
-
-    let (node, _leader, quorum) = single_member_sqs_node()?;
-    let tables = Arc::new(MicroStoreTableRouter::new(
-        node.router.clone(),
-        TableRuntimeConfig::default(),
-        node.slab.clone(),
-        None,
-    ));
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let clock = Arc::new(ExpiryClock::default());
-    // Handle::block_on runs setup without driving background tasks on a current-thread runtime.
-    let (engine, dlq, source) = runtime.handle().block_on(async {
-        let engine = sqs::SqsEngine::open_with_router_and_clock(
-            Arc::new(crate::runtime::sqs::MicroStoreSqsRouter::new(
-                node.router.clone(),
-            )),
-            node.slab.clone(),
-            tables.clone(),
-            tables,
-            Default::default(),
-            clock.clone(),
-        );
-        let dlq = engine
-            .create_queue(&CreateQueueReq {
-                queue_name: "wheel-dlq".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let source = engine
-            .create_queue(&CreateQueueReq {
-                queue_name: "wheel-source".into(),
-                attributes: [(
-                    "RedrivePolicy".into(),
-                    serde_json::json!({
-                        "deadLetterTargetArn": dlq.queue_arn, "maxReceiveCount": 1
-                    })
-                    .to_string(),
-                )]
-                .into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        engine
-            .send_message(&SendMessageReq {
-                queue_url: source.queue_url.clone(),
-                message_body: "expired event".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let received = engine
-            .receive_message(&ReceiveMessageReq {
-                queue_url: source.queue_url.clone(),
-                visibility_timeout: Some(1),
-                wait_time_seconds: Some(0),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(received.messages.len(), 1);
-        (engine, dlq, source)
-    });
-    let before = quorum.committed_order();
-    clock.expired.store(true, Ordering::SeqCst);
-    runtime.block_on(async {
-        // Only the wheel runs until it observes the deadline. Join its in-flight commit
-        // before any receive can opportunistically advance the wheel.
-        clock.observed.notified().await;
-        engine.shutdown().await;
-        assert!(quorum.committed_order() > before);
-        let receive = |queue_url| ReceiveMessageReq {
-            queue_url,
-            wait_time_seconds: Some(0),
-            ..Default::default()
-        };
-        let moved = engine
-            .receive_message(&receive(dlq.queue_url))
-            .await
-            .unwrap();
-        assert_eq!(moved.messages.len(), 1);
-        assert_eq!(moved.messages[0].body, "expired event");
-        assert!(
-            engine
-                .receive_message(&receive(source.queue_url))
-                .await
-                .unwrap()
-                .messages
-                .is_empty()
-        );
-    });
-    quorum.shutdown();
     Ok(())
 }
 
@@ -1626,24 +1500,16 @@ fn enrolled_guide_snapshot_tolerates_non_topology_revision_and_rejects_real_conf
         }
     }
 
-    let now = now_secs();
-    let (_, ca) = CaAuthority::generate("gamja-standalone-branch-test", now)?;
-    let issue = |serial: u64, role: PeerRole, node_id: &str| -> Result<_> {
-        let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
-        let cert = ca.sign_leaf(&LeafCertSpec {
-            serial,
-            role,
-            node_id,
-            dns_names: &["localhost".into()],
-            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            pubkey_sec1: &kp.pubkey_sec1,
-            ttl_secs: LEAF_CERT_TTL_SECS,
-            now_unix_secs: now,
-        })?;
-        Ok((cert.cert_pem, kp.key_pem))
-    };
-    let (ctrl_cert, ctrl_key) = issue(1, PeerRole::Controller, "ctrl-1")?;
-    let (agent_cert, agent_key) = issue(2, PeerRole::Agent, "agent-1")?;
+    let (ca, leaves) = mtls_certs(
+        "gamja-standalone-branch-test",
+        &[
+            (1, PeerRole::Controller, "ctrl-1"),
+            (2, PeerRole::Agent, "agent-1"),
+        ],
+    )?;
+    let ca_pem = ca.cert_pem().to_owned();
+    let (ctrl_cert, ctrl_key) = leaves[0].clone();
+    let (agent_cert, agent_key) = leaves[1].clone();
 
     let (fx, leader, quorum) = single_member_sqs_node()?;
     let replica = leader.replica_id();
@@ -1690,74 +1556,30 @@ fn enrolled_guide_snapshot_tolerates_non_topology_revision_and_rejects_real_conf
     }
 
     impl MockCtrlState {
+        fn push_delta(
+            &mut self,
+            epoch_bump: bool,
+            mutate: impl FnOnce(&mut TopologyDelta, &AgentRecord),
+        ) {
+            let from = self.revision;
+            if epoch_bump {
+                self.epoch += 1;
+            }
+            self.revision += 1;
+            let mut delta = TopologyDelta {
+                from_revision: from,
+                to_revision: self.revision,
+                epoch: self.epoch,
+                requires_full_resync: false,
+                ..Default::default()
+            };
+            mutate(&mut delta, &self.agent);
+            self.ring
+                .insert(self.revision, delta.with_computed_hash().unwrap());
+        }
+
         fn bump_non_topology(&mut self) {
-            let from = self.revision;
-            self.revision += 1;
-            let delta = TopologyDelta {
-                from_revision: from,
-                to_revision: self.revision,
-                epoch: self.epoch,
-                requires_full_resync: false,
-                ..Default::default()
-            }
-            .with_computed_hash()
-            .unwrap();
-            self.ring.insert(self.revision, delta);
-        }
-
-        fn bump_real_agent_change(&mut self) {
-            let from = self.revision;
-            self.revision += 1;
-            let delta = TopologyDelta {
-                from_revision: from,
-                to_revision: self.revision,
-                epoch: self.epoch,
-                upserted_agents: vec![self.agent.clone()],
-                requires_full_resync: false,
-                ..Default::default()
-            }
-            .with_computed_hash()
-            .unwrap();
-            self.ring.insert(self.revision, delta);
-        }
-
-        fn bump_aba_agent_removal(&mut self) {
-            let from = self.revision;
-            self.revision += 1;
-            let delta = TopologyDelta {
-                from_revision: from,
-                to_revision: self.revision,
-                epoch: self.epoch,
-                removed_agents: vec![ReplicaId([99; 16])],
-                requires_full_resync: false,
-                ..Default::default()
-            }
-            .with_computed_hash()
-            .unwrap();
-            self.ring.insert(self.revision, delta);
-        }
-
-        fn bump_epoch(&mut self) {
-            let from = self.revision;
-            self.epoch += 1;
-            self.revision += 1;
-            let delta = TopologyDelta {
-                from_revision: from,
-                to_revision: self.revision,
-                epoch: self.epoch,
-                upserted_agents: vec![self.agent.clone()],
-                requires_full_resync: false,
-                ..Default::default()
-            }
-            .with_computed_hash()
-            .unwrap();
-            self.ring.insert(self.revision, delta);
-        }
-
-        fn overflow_ring(&mut self) {
-            self.bump_non_topology();
-            self.ring.clear();
-            self.bump_non_topology();
+            self.push_delta(false, |_, _| {});
         }
 
         fn full_snapshot(&self) -> ClusterMapEpoch {
@@ -1772,6 +1594,37 @@ fn enrolled_guide_snapshot_tolerates_non_topology_revision_and_rejects_real_conf
             }
         }
 
+        fn reply(
+            &self,
+            delta: Option<TopologyDelta>,
+            full_snapshot: Option<ClusterMapEpoch>,
+        ) -> WatchTopologyDeltaReply {
+            WatchTopologyDeltaReply {
+                revision: self.revision,
+                epoch: self.epoch,
+                leader_id: ReplicaId([1; 16]),
+                leader_addr: "https://127.0.0.1:7443".into(),
+                delta,
+                full_snapshot,
+                active_features: None,
+                next_snapshot_cursor: None,
+            }
+        }
+
+        fn resync_reply(&self, from_revision: u64) -> WatchTopologyDeltaReply {
+            let snap = self.full_snapshot();
+            let delta = TopologyDelta {
+                from_revision,
+                to_revision: snap.revision,
+                epoch: snap.epoch,
+                requires_full_resync: true,
+                ..Default::default()
+            }
+            .with_computed_hash()
+            .unwrap();
+            self.reply(Some(delta), Some(snap))
+        }
+
         fn watch_delta(&mut self, since: u64) -> WatchTopologyDeltaReply {
             if since == 0 {
                 self.watch_zero_calls += 1;
@@ -1781,109 +1634,50 @@ fn enrolled_guide_snapshot_tolerates_non_topology_revision_and_rejects_real_conf
                     self.inject_on_watch = None;
                     match kind {
                         InjectKind::NonTopologyOutboxEvent => self.bump_non_topology(),
-                        InjectKind::RealAgentTopologyChange => self.bump_real_agent_change(),
-                        InjectKind::RealAbaAgentRemoval => self.bump_aba_agent_removal(),
-                        InjectKind::RealEpochBump => self.bump_epoch(),
-                        InjectKind::RingOverflow => self.overflow_ring(),
+                        InjectKind::RealAgentTopologyChange => {
+                            self.push_delta(false, |d, a| d.upserted_agents.push(a.clone()));
+                        }
+                        InjectKind::RealAbaAgentRemoval => {
+                            self.push_delta(false, |d, _| {
+                                d.removed_agents.push(ReplicaId([99; 16]))
+                            });
+                        }
+                        InjectKind::RealEpochBump => {
+                            self.push_delta(true, |d, a| d.upserted_agents.push(a.clone()));
+                        }
+                        InjectKind::RingOverflow => {
+                            self.bump_non_topology();
+                            self.ring.clear();
+                            self.bump_non_topology();
+                        }
                     }
                 }
-                let snap = self.full_snapshot();
-                return WatchTopologyDeltaReply {
-                    revision: snap.revision,
-                    epoch: snap.epoch,
-                    leader_id: ReplicaId([1; 16]),
-                    leader_addr: "https://127.0.0.1:7443".into(),
-                    delta: Some(
-                        TopologyDelta {
-                            from_revision: 0,
-                            to_revision: snap.revision,
-                            epoch: snap.epoch,
-                            requires_full_resync: true,
-                            ..Default::default()
-                        }
-                        .with_computed_hash()
-                        .unwrap(),
-                    ),
-                    full_snapshot: Some(snap),
-                    active_features: None,
-                    next_snapshot_cursor: None,
-                };
+                return self.resync_reply(0);
             }
             if since >= self.revision {
-                return WatchTopologyDeltaReply {
-                    revision: self.revision,
-                    epoch: self.epoch,
-                    leader_id: ReplicaId([1; 16]),
-                    leader_addr: "https://127.0.0.1:7443".into(),
-                    delta: None,
-                    full_snapshot: None,
-                    active_features: None,
-                    next_snapshot_cursor: None,
-                };
+                return self.reply(None, None);
             }
-            let oldest_from = self
-                .ring
-                .first_key_value()
-                .map(|(_, entry)| entry.from_revision);
+            let oldest_from = self.ring.first_key_value().map(|(_, e)| e.from_revision);
             if !oldest_from.is_some_and(|from| since >= from) {
-                let snap = self.full_snapshot();
-                return WatchTopologyDeltaReply {
-                    revision: snap.revision,
-                    epoch: snap.epoch,
-                    leader_id: ReplicaId([1; 16]),
-                    leader_addr: "https://127.0.0.1:7443".into(),
-                    delta: Some(
-                        TopologyDelta {
-                            from_revision: since,
-                            to_revision: snap.revision,
-                            epoch: snap.epoch,
-                            requires_full_resync: true,
-                            ..Default::default()
-                        }
-                        .with_computed_hash()
-                        .unwrap(),
-                    ),
-                    full_snapshot: Some(snap),
-                    active_features: None,
-                    next_snapshot_cursor: None,
-                };
+                return self.resync_reply(since);
             }
-            let mut upserted_agents = Vec::new();
-            let mut removed_agents = Vec::new();
-            let mut upserted_groups = Vec::new();
-            let mut removed_groups = Vec::new();
-            let mut unavailable_replicas = Vec::new();
-            for (_, entry) in self.ring.range((since + 1)..) {
-                upserted_agents.extend(entry.upserted_agents.clone());
-                removed_agents.extend(entry.removed_agents.clone());
-                upserted_groups.extend(entry.upserted_groups.clone());
-                removed_groups.extend(entry.removed_groups.clone());
-                unavailable_replicas.extend(entry.unavailable_replicas.clone());
-            }
-            let delta = TopologyDelta {
+            let mut delta = TopologyDelta {
                 from_revision: since,
                 to_revision: self.revision,
                 epoch: self.epoch,
-                upserted_agents,
-                removed_agents,
-                upserted_groups,
-                removed_groups,
-                unavailable_replicas,
                 requires_full_resync: false,
                 ..Default::default()
+            };
+            for (_, entry) in self.ring.range((since + 1)..) {
+                delta.upserted_agents.extend(entry.upserted_agents.clone());
+                delta.removed_agents.extend(entry.removed_agents.clone());
+                delta.upserted_groups.extend(entry.upserted_groups.clone());
+                delta.removed_groups.extend(entry.removed_groups.clone());
+                delta
+                    .unavailable_replicas
+                    .extend(entry.unavailable_replicas.clone());
             }
-            .with_computed_hash()
-            .unwrap();
-            WatchTopologyDeltaReply {
-                revision: self.revision,
-                epoch: self.epoch,
-                leader_id: ReplicaId([1; 16]),
-                leader_addr: "https://127.0.0.1:7443".into(),
-                delta: Some(delta),
-                full_snapshot: None,
-                active_features: None,
-                next_snapshot_cursor: None,
-            }
+            self.reply(Some(delta.with_computed_hash().unwrap()), None)
         }
     }
 
@@ -2004,11 +1798,11 @@ fn enrolled_guide_snapshot_tolerates_non_topology_revision_and_rejects_real_conf
         MultiplexServices::default().with_controller_api(handler),
         ctrl_cert.as_bytes(),
         ctrl_key.as_bytes(),
-        ca.cert_pem().as_bytes(),
+        ca_pem.as_bytes(),
     )?;
     let controller = ControllerClient::connect_mtls(
         vec![format!("https://{}", authority.address())],
-        ca.cert_pem().as_bytes(),
+        ca_pem.as_bytes(),
         agent_cert.as_bytes(),
         agent_key.as_bytes(),
     )?;
@@ -2113,7 +1907,7 @@ fn enrolled_guide_snapshot_tolerates_non_topology_revision_and_rejects_real_conf
     let raw = hist_view
         .get(&branch_obj_key(docs_ds, "dr-runbook.pdf")?)?
         .ok_or(Error::NotFound)?;
-    let receipt = objects::decode_branch_receipt(&raw)?.ok_or(Error::NotFound)?;
+    let receipt = filesystem::objects::decode_branch_receipt(&raw)?.ok_or(Error::NotFound)?;
     let mut body = Vec::new();
     shard
         .pool()

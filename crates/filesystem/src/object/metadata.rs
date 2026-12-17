@@ -31,7 +31,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 }
 
 pub(super) fn metadata_at(
-    tx: &kv::ReadTransaction,
+    tx: &volume::kv::ReadTransaction,
     node: &Node,
 ) -> Result<(Option<ChunkId>, Vec<u8>)> {
     let table = tx.open_table(OBJECT_META).map_err(backend)?;

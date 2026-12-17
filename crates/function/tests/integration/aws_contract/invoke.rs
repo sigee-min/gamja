@@ -71,19 +71,20 @@ async fn request_response_passes_the_resolved_function_to_the_runtime() {
 async fn qualifiers_select_the_code_that_runs() {
     let h = Harness::new();
     h.create("fn").await;
-    h.call(
-        Method::POST,
-        &format!("{FUNCTIONS}/fn/versions"),
-        json!({}),
+    h.post(&format!("{FUNCTIONS}/fn/versions"), json!({}), 201)
+        .await;
+    h.post(
+        &format!("{FUNCTIONS}/fn/aliases"),
+        json!({"Name": "prod", "FunctionVersion": "1"}),
         201,
     )
     .await;
-    let alias = json!({"Name": "prod", "FunctionVersion": "1"});
-    h.call(Method::POST, &format!("{FUNCTIONS}/fn/aliases"), alias, 201)
-        .await;
-    let code = json!({"ZipFile": zip("v2")});
-    h.call(Method::PUT, &format!("{FUNCTIONS}/fn/code"), code, 200)
-        .await;
+    h.put(
+        &format!("{FUNCTIONS}/fn/code"),
+        json!({"ZipFile": zip("v2")}),
+        200,
+    )
+    .await;
 
     for (query, version, code, arn_suffix) in [
         ("", "$LATEST", "v2", ""),
@@ -295,40 +296,40 @@ async fn dlq_route_and_redrive_iam_and_control_plane_classification() {
     let h = Harness::new();
     h.create("fn").await;
 
-    let list_req = with_header(
-        request(Method::POST, "/", json!({"function": "fn"})),
-        "x-amz-target",
-        "GamjaFunction_20260101.ListDeadLetters",
-    );
+    let rpc = |op: &str, body: serde_json::Value| {
+        with_header(
+            request(Method::POST, "/", body),
+            "x-amz-target",
+            &format!("GamjaFunction_20260101.{op}"),
+        )
+    };
+    let list_req = rpc("ListDeadLetters", json!({"function": "fn"}));
     let parsed_list = classify_request(&list_req, REGION, NS).unwrap();
     assert!(matches!(
         parsed_list.route(),
         LambdaRoute::ListDeadLetters(_)
     ));
-    assert!(parsed_list.route().is_control_plane());
-    assert!(!parsed_list.route().is_mutation());
+    assert!(parsed_list.route().is_control_plane() && !parsed_list.route().is_mutation());
     assert_eq!(parsed_list.authorization().action, "lambda:ListDeadLetters");
     assert_eq!(
         parsed_list.authorization().resource_arn,
         "arn:gamja:function:us-east-1:acme:function:fn"
     );
 
-    let redrive_req = with_header(
-        request(
-            Method::POST,
-            "/",
+    let parsed_redrive = classify_request(
+        &rpc(
+            "RedriveDeadLetters",
             json!({"function": "fn", "max_messages": 5}),
         ),
-        "x-amz-target",
-        "GamjaFunction_20260101.RedriveDeadLetters",
-    );
-    let parsed_redrive = classify_request(&redrive_req, REGION, NS).unwrap();
+        REGION,
+        NS,
+    )
+    .unwrap();
     assert!(matches!(
         parsed_redrive.route(),
         LambdaRoute::RedriveDeadLetters(_)
     ));
-    assert!(parsed_redrive.route().is_control_plane());
-    assert!(parsed_redrive.route().is_mutation());
+    assert!(parsed_redrive.route().is_control_plane() && parsed_redrive.route().is_mutation());
     assert_eq!(
         parsed_redrive.authorization().action,
         "lambda:RedriveDeadLetters"
@@ -339,32 +340,26 @@ async fn dlq_route_and_redrive_iam_and_control_plane_classification() {
     );
 
     // Unfiltered request targets wildcard function ARN in caller namespace.
-    let unfiltered = with_header(
-        request(Method::POST, "/", json!({})),
-        "x-amz-target",
-        "GamjaFunction_20260101.RedriveDeadLetters",
-    );
-    let parsed_unfiltered = classify_request(&unfiltered, REGION, NS).unwrap();
+    let parsed_unfiltered =
+        classify_request(&rpc("RedriveDeadLetters", json!({})), REGION, NS).unwrap();
     assert_eq!(
         parsed_unfiltered.authorization().resource_arn,
         "arn:gamja:function:us-east-1:acme:function:*"
     );
 
     // Unknown target fails closed with 404, and max_messages == 0 fails closed with 400.
-    let bad_target = with_header(
-        request(Method::POST, "/", json!({})),
-        "x-amz-target",
-        "GamjaFunction_20260101.DeleteEverything",
-    );
-    h.expect_error(bad_target, 404, "ResourceNotFoundException")
-        .await;
-    let zero_max = with_header(
-        request(Method::POST, "/", json!({"max_messages": 0})),
-        "x-amz-target",
-        "GamjaFunction_20260101.RedriveDeadLetters",
-    );
-    h.expect_error(zero_max, 400, "InvalidParameterValueException")
-        .await;
+    h.expect_error(
+        rpc("DeleteEverything", json!({})),
+        404,
+        "ResourceNotFoundException",
+    )
+    .await;
+    h.expect_error(
+        rpc("RedriveDeadLetters", json!({"max_messages": 0})),
+        400,
+        "InvalidParameterValueException",
+    )
+    .await;
 
     // Valid HTTP dispatch succeeds.
     let resp = h.send(list_req).await;
@@ -398,19 +393,21 @@ async fn failure_routing_ssot_handles_on_failure_fallback_truncation_and_dlq_los
         failure: None,
     };
 
+    let dl_failure = |err_type: &str, msg: String, source: FailureSource| DeadLetterFailure {
+        attempts: 3,
+        last_error_type: err_type.into(),
+        last_error_message: msg,
+        first_attempt_ms: 1_100,
+        last_attempt_ms: 1_500,
+        source,
+    };
+
     // 1. When OnFailure already succeeded, default DLQ is NOT written.
     let delivered = h
         .service
         .route_failed_event(
             &base_env,
-            DeadLetterFailure {
-                attempts: 3,
-                last_error_type: "Error".into(),
-                last_error_message: "boom".into(),
-                first_attempt_ms: 1_100,
-                last_attempt_ms: 1_500,
-                source: FailureSource::Async,
-            },
+            dl_failure("Error", "boom".into(), FailureSource::Async),
             Some(|| async { true }),
         )
         .await;
@@ -432,16 +429,13 @@ async fn failure_routing_ssot_handles_on_failure_fallback_truncation_and_dlq_los
         .service
         .route_failed_event(
             &base_env,
-            DeadLetterFailure {
-                attempts: 3,
-                last_error_type: "Unhandled".into(),
-                last_error_message: oversized_utf8,
-                first_attempt_ms: 1_100,
-                last_attempt_ms: 1_500,
-                source: FailureSource::Esm {
+            dl_failure(
+                "Unhandled",
+                oversized_utf8,
+                FailureSource::Esm {
                     mapping_id: "esm-1".into(),
                 },
-            },
+            ),
             Some(|| async { false }),
         )
         .await;
@@ -454,8 +448,10 @@ async fn failure_routing_ssot_handles_on_failure_fallback_truncation_and_dlq_los
         .dead_letters;
     assert_eq!(dlq.len(), 1);
     let failure = dlq[0].failure.as_ref().expect("failure metadata");
-    assert_eq!(failure.attempts, 3);
-    assert_eq!(failure.last_error_type, "Unhandled");
+    assert_eq!(
+        (failure.attempts, failure.last_error_type.as_str()),
+        (3, "Unhandled")
+    );
     assert!(failure.last_error_message.len() <= MAX_FAILURE_ERROR_MESSAGE_BYTES);
     assert_eq!(
         failure.source,
@@ -472,14 +468,7 @@ async fn failure_routing_ssot_handles_on_failure_fallback_truncation_and_dlq_los
         .service
         .route_failed_event(
             &base_env,
-            DeadLetterFailure {
-                attempts: 3,
-                last_error_type: "Error".into(),
-                last_error_message: "boom".into(),
-                first_attempt_ms: 1_100,
-                last_attempt_ms: 1_500,
-                source: FailureSource::Async,
-            },
+            dl_failure("Error", "boom".into(), FailureSource::Async),
             None::<fn() -> std::future::Ready<bool>>,
         )
         .await;
@@ -495,37 +484,14 @@ async fn failure_routing_ssot_handles_on_failure_fallback_truncation_and_dlq_los
 
 #[tokio::test]
 async fn saturated_invocation_writer_never_blocks_and_increments_dropped_counter() {
-    use function::{
-        FunctionService, invocations::BoundedInvocationWriter, metrics::FunctionMetrics,
-    };
+    use function::{invocations::BoundedInvocationWriter, metrics::FunctionMetrics};
     use std::sync::Arc;
 
-    let metadata = FaultingMetadata::default();
-    let bundles = ObservedBundles::default();
-    let runtime = FakeRuntime::default();
-    let async_queue = Arc::new(FaultingAsyncQueue::default());
     let metrics = Arc::new(FunctionMetrics::new());
-    // Capacity 4 with a detached (undrained) writer so it saturates deterministically.
     let writer = BoundedInvocationWriter::detached_for_test(4, 3600, Arc::clone(&metrics));
-    let service = Arc::new(
-        FunctionService::new(
-            REGION,
-            RuntimePolicyConfig::default(),
-            metadata.clone(),
-            bundles.clone(),
-            runtime.clone(),
-            async_queue.clone(),
-        )
-        .unwrap()
-        .with_invocation_writer(writer),
-    );
-    let h = Harness {
-        metadata,
-        bundles,
-        runtime,
-        async_queue,
-        service,
-    };
+    let h = Harness::with_service(RuntimePolicyConfig::default(), |svc| {
+        svc.with_invocation_writer(writer)
+    });
     h.create("fn").await;
 
     const CALLS: u64 = 200;
@@ -552,7 +518,6 @@ async fn invoke_publishes_lifecycle_events_without_runtime_controlled_metadata()
         LiveEventRing, LiveEventsPollRequest, TraceCloudEvent, TraceEventPublisher, TraceEventType,
         payload_digest_sha256,
     };
-    use function::FunctionService;
     use std::sync::Arc;
 
     struct RingPublisher(Arc<LiveEventRing>);
@@ -563,29 +528,9 @@ async fn invoke_publishes_lifecycle_events_without_runtime_controlled_metadata()
     }
 
     let ring = Arc::new(LiveEventRing::new(16));
-    let metadata = FaultingMetadata::default();
-    let bundles = ObservedBundles::default();
-    let runtime = FakeRuntime::default();
-    let async_queue = Arc::new(FaultingAsyncQueue::default());
-    let service = Arc::new(
-        FunctionService::new(
-            REGION,
-            RuntimePolicyConfig::default(),
-            metadata.clone(),
-            bundles.clone(),
-            runtime.clone(),
-            async_queue.clone(),
-        )
-        .unwrap()
-        .with_event_publisher(Arc::new(RingPublisher(Arc::clone(&ring)))),
-    );
-    let h = Harness {
-        metadata,
-        bundles,
-        runtime,
-        async_queue,
-        service,
-    };
+    let h = Harness::with_service(RuntimePolicyConfig::default(), |svc| {
+        svc.with_event_publisher(Arc::new(RingPublisher(Arc::clone(&ring))))
+    });
     h.create("fn").await;
 
     let body = json!({"secret": "super-sensitive-payload"});

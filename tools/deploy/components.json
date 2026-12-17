@@ -16,7 +16,10 @@
         "rpc": 7443,
         "metrics": 9090
       },
-      "exposePorts": [7443, 9090]
+      "exposePorts": [
+        7443,
+        9090
+      ]
     },
     {
       "id": "agent",
@@ -37,7 +40,10 @@
         "rpc": 7000,
         "metrics": 9090
       },
-      "exposePorts": [7000, 9090]
+      "exposePorts": [
+        7000,
+        9090
+      ]
     },
     {
       "id": "console-user",
@@ -58,7 +64,10 @@
         "http": 8080,
         "metrics": 9090
       },
-      "exposePorts": [8080, 9090]
+      "exposePorts": [
+        8080,
+        9090
+      ]
     },
     {
       "id": "console-admin",
@@ -79,7 +88,10 @@
         "http": 8080,
         "metrics": 9090
       },
-      "exposePorts": [8080, 9090]
+      "exposePorts": [
+        8080,
+        9090
+      ]
     },
     {
       "id": "autopilot",
@@ -100,12 +112,15 @@
         "http": 8082,
         "metrics": 9090
       },
-      "exposePorts": [8082, 9090]
+      "exposePorts": [
+        8082,
+        9090
+      ]
     },
     {
       "id": "gw-s3",
-      "package": "gamja-gw-s3",
-      "binary": "gamja-gw-s3",
+      "package": "gamja-gateway",
+      "binary": "gamja-gateway",
       "image": "gamja-gw-s3",
       "envVar": "GAMJA_GW_S3_IMAGE",
       "dockerfile": "tools/deploy/docker/gw-s3/Dockerfile",
@@ -121,12 +136,16 @@
         "http": 9000,
         "metrics": 9090
       },
-      "exposePorts": [9000, 9090]
+      "exposePorts": [
+        9000,
+        9090
+      ],
+      "role": "s3"
     },
     {
       "id": "gw-nfs",
-      "package": "gamja-gw-nfs",
-      "binary": "gamja-gw-nfs",
+      "package": "gamja-gateway",
+      "binary": "gamja-gateway",
       "image": "gamja-gw-nfs",
       "envVar": "GAMJA_GW_NFS_IMAGE",
       "dockerfile": "tools/deploy/docker/gw-nfs/Dockerfile",
@@ -142,12 +161,16 @@
         "nfs": 2049,
         "metrics": 9090
       },
-      "exposePorts": [2049, 9090]
+      "exposePorts": [
+        2049,
+        9090
+      ],
+      "role": "nfs"
     },
     {
       "id": "gw-registry",
-      "package": "gamja-gw-registry",
-      "binary": "gamja-gw-registry",
+      "package": "gamja-gateway",
+      "binary": "gamja-gateway",
       "image": "gamja-gw-registry",
       "envVar": "GAMJA_GW_REGISTRY_IMAGE",
       "dockerfile": "tools/deploy/docker/gw-registry/Dockerfile",
@@ -163,12 +186,16 @@
         "http": 5000,
         "metrics": 9090
       },
-      "exposePorts": [5000, 9090]
+      "exposePorts": [
+        5000,
+        9090
+      ],
+      "role": "registry"
     },
     {
       "id": "gw-webdav",
-      "package": "gamja-gw-webdav",
-      "binary": "gamja-gw-webdav",
+      "package": "gamja-gateway",
+      "binary": "gamja-gateway",
       "image": "gamja-gw-webdav",
       "envVar": "GAMJA_GW_WEBDAV_IMAGE",
       "dockerfile": "tools/deploy/docker/gw-webdav/Dockerfile",
@@ -184,12 +211,16 @@
         "http": 8081,
         "metrics": 9090
       },
-      "exposePorts": [8081, 9090]
+      "exposePorts": [
+        8081,
+        9090
+      ],
+      "role": "webdav"
     },
     {
       "id": "gw-table",
-      "package": "gamja-gw-table",
-      "binary": "gamja-gw-table",
+      "package": "gamja-gateway",
+      "binary": "gamja-gateway",
       "image": "gamja-gw-table",
       "envVar": "GAMJA_GW_TABLE_IMAGE",
       "dockerfile": "tools/deploy/docker/gw-table/Dockerfile",
@@ -205,12 +236,16 @@
         "http": 8000,
         "metrics": 9090
       },
-      "exposePorts": [8000, 9090]
+      "exposePorts": [
+        8000,
+        9090
+      ],
+      "role": "table"
     },
     {
       "id": "gw-sqs",
-      "package": "gamja-gw-sqs",
-      "binary": "gamja-gw-sqs",
+      "package": "gamja-gateway",
+      "binary": "gamja-gateway",
       "image": "gamja-gw-sqs",
       "envVar": "GAMJA_GW_SQS_IMAGE",
       "dockerfile": "tools/deploy/docker/gw-sqs/Dockerfile",
@@ -226,12 +261,16 @@
         "http": 8085,
         "metrics": 9090
       },
-      "exposePorts": [8085, 9090]
+      "exposePorts": [
+        8085,
+        9090
+      ],
+      "role": "sqs"
     },
     {
       "id": "gw-function",
-      "package": "gamja-gw-function",
-      "binary": "gamja-gw-function",
+      "package": "gamja-gateway",
+      "binary": "gamja-gateway",
       "image": "gamja-gw-function",
       "envVar": "GAMJA_GW_FUNCTION_IMAGE",
       "dockerfile": "tools/deploy/docker/gw-function/Dockerfile",
@@ -247,12 +286,16 @@
         "http": 8087,
         "metrics": 9090
       },
-      "exposePorts": [8087, 9090]
+      "exposePorts": [
+        8087,
+        9090
+      ],
+      "role": "function"
     },
     {
       "id": "gw-rdb",
-      "package": "gamja-gw-rdb",
-      "binary": "gamja-gw-rdb",
+      "package": "gamja-gateway",
+      "binary": "gamja-gateway",
       "image": "gamja-gw-rdb",
       "envVar": "GAMJA_GW_RDB_IMAGE",
       "dockerfile": "tools/deploy/docker/gw-rdb/Dockerfile",
@@ -270,12 +313,17 @@
         "dataApi": 8086,
         "metrics": 9090
       },
-      "exposePorts": [5432, 8086, 9090]
+      "exposePorts": [
+        5432,
+        8086,
+        9090
+      ],
+      "role": "rdb"
     },
     {
       "id": "gw-kvstore",
-      "package": "gamja-gw-kvstore",
-      "binary": "gamja-gw-kvstore",
+      "package": "gamja-gateway",
+      "binary": "gamja-gateway",
       "image": "gamja-gw-kvstore",
       "envVar": "GAMJA_GW_KVSTORE_IMAGE",
       "dockerfile": "tools/deploy/docker/gw-kvstore/Dockerfile",
@@ -293,7 +341,12 @@
         "api": 8088,
         "metrics": 9090
       },
-      "exposePorts": [6379, 8088, 9090]
+      "exposePorts": [
+        6379,
+        8088,
+        9090
+      ],
+      "role": "kvstore"
     },
     {
       "id": "id-vault",
@@ -314,7 +367,10 @@
         "http": 8084,
         "metrics": 9090
       },
-      "exposePorts": [8084, 9090]
+      "exposePorts": [
+        8084,
+        9090
+      ]
     },
     {
       "id": "edge",
@@ -331,7 +387,10 @@
         "https": 8443,
         "metrics": 9090
       },
-      "exposePorts": [8443, 9090]
+      "exposePorts": [
+        8443,
+        9090
+      ]
     },
     {
       "id": "csi",
@@ -345,7 +404,9 @@
       "ports": {
         "metrics": 9090
       },
-      "exposePorts": [9090]
+      "exposePorts": [
+        9090
+      ]
     },
     {
       "id": "operator",
@@ -359,7 +420,9 @@
       "ports": {
         "metrics": 8080
       },
-      "exposePorts": [8080]
+      "exposePorts": [
+        8080
+      ]
     },
     {
       "id": "cli",

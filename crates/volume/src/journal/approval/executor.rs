@@ -1,31 +1,55 @@
 //! Bounded batched dispatch from admission through durable group commit and projection.
 
-mod barrier;
 mod dispatch;
 mod publication;
 #[cfg(test)]
 mod tests;
 
-pub use barrier::BarrierGuard;
 pub use publication::{BatchOutcomes, BatchPublication, Work};
 
 use super::{
-    Access, ApprovalJournal, Checkpoint, Decision, LogRead, LogReadCursor, LogReadLimit, Payload,
-    PendingStatus, Receipt, ReplicatedRecord, Schedule, check_footprint,
+    Access, ApprovalJournal, Checkpoint, Decision, Payload, Receipt, ReplicatedRecord, Schedule,
+    check_footprint,
 };
 #[cfg(test)]
 use super::{BatchRecord, MAX_BATCH};
-use crate::{
-    Error, Result, Transaction,
-    budget::MemoryLease,
-    journal::{BarrierCounts, Record},
-};
+use crate::{Error, Result, Transaction, budget::MemoryLease, journal::Record};
 #[allow(clippy::disallowed_types)]
 // Paired with std::sync::Condvar + fail-closed poison fence for approval executor.
 use std::{
+    ops::Deref,
     sync::{Condvar, Mutex, MutexGuard},
     time::Duration,
 };
+
+const BARRIER_POLL: Duration = Duration::from_millis(50);
+
+/// An inline barrier that holds its registered footprint until dropped without
+/// occupying a physical approval lane or dispatch worker.
+pub struct BarrierGuard<'a, F, D, const SLOTS: usize> {
+    executor: &'a Executor<F, D, SLOTS>,
+    receipt: Receipt,
+}
+
+impl<F, D, const SLOTS: usize> BarrierGuard<'_, F, D, SLOTS> {
+    pub fn receipt(&self) -> Receipt {
+        self.receipt
+    }
+}
+
+impl<F, D, const SLOTS: usize> Drop for BarrierGuard<'_, F, D, SLOTS> {
+    fn drop(&mut self) {
+        let Ok(mut schedule) = self.executor.schedule.lock() else {
+            self.executor.journal.fence();
+            self.executor.notify_all();
+            return;
+        };
+        let footprint = schedule.finish(self.receipt);
+        self.executor.notify_all();
+        drop(schedule);
+        drop(footprint);
+    }
+}
 
 /// Fixed worker storage is charged to the Store. Deep footprint and payload
 /// storage remains covered by the ingress request credits carried by F and D.
@@ -37,6 +61,14 @@ pub struct Executor<F, D, const SLOTS: usize> {
     changed: Condvar,
     barrier_changed: Condvar,
     _memory: MemoryLease,
+}
+
+impl<F, D, const SLOTS: usize> Deref for Executor<F, D, SLOTS> {
+    type Target = ApprovalJournal;
+
+    fn deref(&self) -> &Self::Target {
+        &self.journal
+    }
 }
 
 impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
@@ -108,42 +140,41 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         Ok(schedule.closed && schedule.active == 0)
     }
 
-    /// First cause retained by this owner, independent of caller-facing errors.
-    pub fn journal_failure(&self) -> Option<&crate::journal::JournalFailure> {
-        self.journal.lanes[0].sync.first_failure.get()
-    }
-
-    pub fn require_healthy(&self) -> Result<()> {
-        self.journal.healthy()
-    }
-
-    pub fn pending_status(&self) -> Result<PendingStatus> {
-        self.journal.pending_status()
-    }
-
-    pub fn barrier_counts(&self) -> [BarrierCounts; 2] {
-        self.journal.barrier_counts()
-    }
-
-    /// Cumulative proof records read across both physical journal lanes.
-    pub fn proof_read_count(&self) -> u64 {
-        self.journal.proof_read_count()
-    }
-
-    pub fn last_order(&self) -> u64 {
-        self.journal.last_order()
-    }
-
-    pub fn last_term(&self) -> u64 {
-        self.journal.last_term()
-    }
-
-    pub fn has_origin(&self, origin: super::ProjectionOrigin) -> Result<bool> {
-        self.journal.has_origin(origin)
-    }
-
-    pub fn visible_sequences(&self) -> [u64; 2] {
-        self.journal.visible_sequences()
+    /// Register a canonical footprint and wait inline until all conflicting
+    /// predecessors settle, then hold the footprint until the guard drops.
+    pub fn enter_barrier<R: Ord>(&self, footprint: F) -> Result<BarrierGuard<'_, F, D, SLOTS>>
+    where
+        F: AsRef<[Access<R>]>,
+    {
+        check_footprint(footprint.as_ref())?;
+        let mut schedule = self.lock()?;
+        self.journal.healthy()?;
+        if schedule.closed || self.journal.store().is_draining() {
+            return Err(Error::ResourceExhausted(
+                "approval Store admission is closed".into(),
+            ));
+        }
+        let receipt = schedule.register_barrier_waiting(footprint)?;
+        loop {
+            if let Err(error) = self.journal.healthy() {
+                let canceled = schedule.cancel(receipt);
+                self.notify_all();
+                drop(schedule);
+                drop(canceled);
+                return Err(error);
+            }
+            if schedule.try_activate_barrier(receipt)? {
+                return Ok(BarrierGuard {
+                    executor: self,
+                    receipt,
+                });
+            }
+            schedule = self
+                .barrier_changed
+                .wait_timeout(schedule, BARRIER_POLL)
+                .map_err(|_| self.poisoned())?
+                .0;
+        }
     }
 
     /// Durably append a pre-ordered Tier 1 replicated batch onto lane 0 without projecting it
@@ -156,17 +187,6 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
             self.notify_all();
         }
         result
-    }
-
-    /// Durably append a leadership barrier in `term` onto lane 0, returning its order
-    /// (see [`ApprovalJournal::append_barrier`]).
-    pub fn append_barrier(&self, term: u64) -> Result<u64> {
-        self.journal.append_barrier(term)
-    }
-
-    /// Highest order projected into read views (see [`ApprovalJournal::projected_order`]).
-    pub fn projected_order(&self) -> u64 {
-        self.journal.projected_order()
     }
 
     /// Project committed records through `order` (see [`ApprovalJournal::project_through`]).
@@ -182,39 +202,6 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
             self.notify_all();
         }
         result
-    }
-
-    /// Read durable replicated entries after `after_order` (see [`ApprovalJournal::read_log`]).
-    pub fn read_log(
-        &self,
-        after_order: u64,
-        cursor: Option<LogReadCursor>,
-        max_entries: impl Into<LogReadLimit>,
-        max_payload_bytes: usize,
-        with_payload: bool,
-    ) -> Result<LogRead> {
-        self.journal.read_log(
-            after_order,
-            cursor,
-            max_entries,
-            max_payload_bytes,
-            with_payload,
-        )
-    }
-
-    /// Creation term of the held entry at `order` (see [`ApprovalJournal::term_at`]).
-    pub fn term_at(&self, order: u64) -> Result<Option<u64>> {
-        self.journal.term_at(order)
-    }
-
-    /// Remove the uncommitted suffix after `order` (see [`ApprovalJournal::truncate_after`]).
-    pub fn truncate_after(&self, order: u64) -> Result<()> {
-        self.journal.truncate_after(order)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn inject_proof_write_failure(&self, lane: usize) {
-        self.journal.inject_proof_write_failure(lane);
     }
 
     /// A fenced owner cannot execute more work. Return commands that never

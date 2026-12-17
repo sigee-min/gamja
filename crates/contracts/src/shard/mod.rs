@@ -90,7 +90,7 @@ pub trait ShardService: Send + Sync {
 /// Local capability/fallback resolution. No namespace lookup is repeated by the returned body.
 ///
 /// Backends that do not override [`crate::ObjectService::open_read`] (such as remote
-/// `transport::ObjectClient` / `PooledObjectClient`, generic `pool::storage::Storage`, and test fakes)
+/// `transport::ObjectClient`, generic `pool::storage::Storage`, and test fakes)
 /// resolve metadata once via `head_object` and stream ranges via `RangeFallbackBody`.
 pub fn open_local(
     objects: &std::sync::Arc<dyn crate::ObjectService>,
@@ -147,7 +147,7 @@ pub fn read(
 }
 
 /// Range-based [`ReadBody`] adapter for [`crate::ObjectService`] backends that return `None` from
-/// `open_read` (e.g. remote `ObjectClient` / `PooledObjectClient` using `get_range`, and
+/// `open_read` (e.g. remote `ObjectClient` using `get_range`, and
 /// `pool::storage::Storage` exposing `verified_frames` without a single-shot `open_read` handle).
 struct RangeFallbackBody {
     objects: std::sync::Arc<dyn crate::ObjectService>,

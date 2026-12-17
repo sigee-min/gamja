@@ -282,7 +282,8 @@ pub(in crate::runtime) fn build_user_object_router(
         Arc::new(MicroStoreObjectRouter::new(Arc::clone(microstore_router)));
     let shared_root = root_files
         .map(|files| -> Result<_> {
-            let svc: Arc<dyn ObjectService> = Arc::new(objects::FileObjects::new(files.clone())?);
+            let svc: Arc<dyn ObjectService> =
+                Arc::new(filesystem::objects::FileObjects::new(files.clone())?);
             Ok((files.dataset_id(), svc))
         })
         .transpose()?;

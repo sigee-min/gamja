@@ -44,7 +44,7 @@ fn next_hook_revision(meta: &RaftMeta) -> Result<u64, ApplyRejection> {
 }
 
 pub(super) fn apply_upsert_hook(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     mut hook: HookUpsertRequest,
     audit: AuditInput,
@@ -90,7 +90,7 @@ pub(super) fn apply_upsert_hook(
 }
 
 pub(super) fn apply_delete_hook(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     hook_id: String,
     audit: AuditInput,
@@ -117,7 +117,7 @@ const MAX_DLQ_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) fn apply_upsert_hook_dlq(
     ctx: crate::store::apply::ApplyContext<'_>,
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     entry: HookDlqEntry,
 ) -> ApplyResult {
@@ -164,7 +164,7 @@ pub(super) fn apply_upsert_hook_dlq(
 
 pub(super) fn apply_remove_hook_dlq(
     ctx: crate::store::apply::ApplyContext<'_>,
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     entry_id: String,
 ) -> ApplyResult {
@@ -196,7 +196,7 @@ pub(super) fn apply_remove_hook_dlq(
 }
 
 pub(super) fn apply_upsert_tenant_quota(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     quota: TenantQuota,
     audit: AuditInput,
@@ -239,7 +239,7 @@ pub(super) fn apply_upsert_tenant_quota(
 }
 
 pub(super) fn apply_upsert_ilm_policy(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     policy: IlmPolicy,
     audit: AuditInput,
@@ -258,7 +258,7 @@ pub(super) fn apply_upsert_ilm_policy(
 }
 
 pub(super) fn apply_upsert_snapshot_schedule(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     schedule: SnapshotSchedule,
     audit: AuditInput,

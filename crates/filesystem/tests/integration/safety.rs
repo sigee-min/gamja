@@ -1,8 +1,8 @@
 use crate::support::{self, *};
 use contracts::BlobPort;
 use contracts::files::{FileKind, FileSetAttributes};
+use filesystem::metadata::MetadataStore;
 use filesystem::{AtomicBlockPlan, AtomicBlockWriter, FileSystem, model::Error};
-use metadata::MetadataStore;
 use model::{DatasetId, OperationDecision, OperationId, PreparedReceipt, Result};
 use std::{
     io::{self, Cursor, Read, Write},
@@ -69,7 +69,8 @@ fn fault_fs(
 ) {
     let store = create_store(root);
     let meta = Arc::new(
-        MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata").unwrap()).unwrap(),
+        MetadataStore::initialize(volume::kv::Database::raw(store.clone(), b"metadata").unwrap())
+            .unwrap(),
     );
     let blob = Arc::new(FaultBlob {
         inner: TestBlob::new(root),
@@ -81,7 +82,7 @@ fn fault_fs(
         wrong_receipt: false.into(),
     });
     let fs = FileSystem::initialize(
-        kv::Database::raw(store.clone(), b"filesystem").unwrap(),
+        volume::kv::Database::raw(store.clone(), b"filesystem").unwrap(),
         DATASET,
         meta,
         blob.clone(),
@@ -269,12 +270,13 @@ fn concurrent_disjoint_writes_and_atomic_batch_rollback() {
         max_blocks: AtomicUsize,
         obs: Mutex<Obs>,
     }
-    const BAD_TABLE: kv::TableDefinition<u64, u64> = kv::TableDefinition::new("bad-pair-publisher");
+    const BAD_TABLE: volume::kv::TableDefinition<u64, u64> =
+        volume::kv::TableDefinition::new("bad-pair-publisher");
     struct Plan(Vec<PreparedReceipt>, bool);
     impl AtomicBlockPlan for Plan {
         fn publish(
             &self,
-            tx: &kv::WriteTransaction<'_>,
+            tx: &volume::kv::WriteTransaction<'_>,
         ) -> filesystem::model::Result<Vec<PreparedReceipt>> {
             if self.1 {
                 tx.open_table(BAD_TABLE)
@@ -338,12 +340,14 @@ fn concurrent_disjoint_writes_and_atomic_batch_rollback() {
         let grp = volume::device::Group::create_image(root.join("raw.img"), 64 << 20).unwrap();
         let store = Arc::new(volume::Store::new(grp, lim).unwrap());
         let meta = Arc::new(
-            MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata").unwrap())
-                .unwrap(),
+            MetadataStore::initialize(
+                volume::kv::Database::raw(store.clone(), b"metadata").unwrap(),
+            )
+            .unwrap(),
         );
         let blob = Arc::new(TestBlob::create(root.join("blob.img")));
         let fs = FileSystem::initialize(
-            kv::Database::raw(store.clone(), b"filesystem-test").unwrap(),
+            volume::kv::Database::raw(store.clone(), b"filesystem-test").unwrap(),
             DATASET,
             meta,
             blob.clone(),
@@ -486,7 +490,7 @@ fn concurrent_disjoint_writes_and_atomic_batch_rollback() {
         );
     }
     assert!(
-        kv::Database::raw(store.clone(), b"filesystem-test")
+        volume::kv::Database::raw(store.clone(), b"filesystem-test")
             .unwrap()
             .begin_read()
             .unwrap()

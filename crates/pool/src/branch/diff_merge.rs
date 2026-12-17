@@ -1,12 +1,7 @@
 #![forbid(unsafe_code)]
 //! Typed branch diff and resumable per-service write-path merge. Main-target scans are delta-only.
-
 mod conflicts;
-#[cfg(test)]
-mod tests;
 
-#[cfg(test)]
-use super::registry::MergeApplierRegistry;
 use super::{
     commit::{OwnedKvOp, commit_branch_ops},
     diff_scan::{ScanCtx, scan_typed_page},
@@ -16,7 +11,6 @@ use branch::{
     keys,
     view::{get_branch_from_snapshot, stored_branch_from_snapshot},
 };
-use conflicts::Conflicts;
 use contracts::{
     branch::{
         ApplyOutcome, ApplyReport, BranchDiffEntry, BranchDiffKind, BranchScope, BranchStatus,
@@ -43,6 +37,7 @@ impl DiffReadStats {
         self.logical_key_reads
     }
 }
+
 /// Scan the source overlay for main-target diffs, and effective historical table candidates
 /// for branch-to-branch diffs; return one bounded typed page.
 pub(super) fn diff_branches(
@@ -61,19 +56,8 @@ pub(super) fn diff_branches(
         .limit
         .unwrap_or(MAX_BRANCH_DIFF_LIMIT)
         .min(MAX_BRANCH_DIFF_LIMIT);
-    let mut scan_ctx = ScanCtx {
-        history_index_visits: 0,
-        peak_history_keys: 0,
-        catalog,
-        snap: &snap,
-        registry,
-        source_ref: &source_ref,
-        detail: details.is_some(),
-        read_only: true,
-        decode_payload: false,
-        restore_cut: None,
-        merge_candidates: false,
-    };
+    let mut scan_ctx = ScanCtx::new(catalog, &snap, registry, &source_ref);
+    scan_ctx.detail = details.is_some();
     let page = scan_typed_page(&mut scan_ctx, &req.target_branch, after.as_deref(), limit)?;
     let next_cursor = if page.has_more {
         page.last_raw_key.as_deref().map(encode_cursor)
@@ -211,22 +195,13 @@ pub(super) fn merge_branch_with_page_size(
         // The binding and Merging fence are committed only after admission.
         // Check-only calls still need a live conflict report.
         if source.status == BranchStatus::Active || pass.checking() {
-            let mut conflicts = Conflicts::default();
+            let mut conflicts = conflicts::Conflicts::default();
             let mut cursor = progress.next_cursor.clone();
             let overflow = 'pages: loop {
-                let mut scan_ctx = ScanCtx {
-                    history_index_visits: 0,
-                    peak_history_keys: 0,
-                    catalog,
-                    snap: &snap,
-                    registry,
-                    source_ref: &source,
-                    detail: false,
-                    read_only: pass.checking(),
-                    decode_payload: false,
-                    restore_cut: pass.restore_cut(),
-                    merge_candidates: true,
-                };
+                let mut scan_ctx = ScanCtx::new(catalog, &snap, registry, &source);
+                scan_ctx.read_only = pass.checking();
+                scan_ctx.restore_cut = pass.restore_cut();
+                scan_ctx.merge_candidates = true;
                 let page = scan_typed_page(
                     &mut scan_ctx,
                     &req.target_branch,
@@ -340,19 +315,11 @@ pub(super) fn merge_branch_with_page_size(
     loop {
         check_lease()?;
         let snap = store.snapshot()?;
-        let mut scan_ctx = ScanCtx {
-            history_index_visits: 0,
-            peak_history_keys: 0,
-            catalog,
-            snap: &snap,
-            registry,
-            source_ref: &source_ref,
-            detail: false,
-            read_only: pass.checking(),
-            decode_payload: true,
-            restore_cut: pass.restore_cut(),
-            merge_candidates: true,
-        };
+        let mut scan_ctx = ScanCtx::new(catalog, &snap, registry, &source_ref);
+        scan_ctx.read_only = pass.checking();
+        scan_ctx.decode_payload = true;
+        scan_ctx.restore_cut = pass.restore_cut();
+        scan_ctx.merge_candidates = true;
         let page = scan_typed_page(
             &mut scan_ctx,
             &req.target_branch,
@@ -535,16 +502,6 @@ fn unfence_zero_effect_merge(
         ));
     }
     drop(snap);
-    unfence_zero_effect_merge_locked(store, bridge, &mut source, binding_key, merge_key)
-}
-
-fn unfence_zero_effect_merge_locked(
-    store: &Arc<Store>,
-    bridge: &dyn KvDurabilityPort,
-    source: &mut contracts::branch::BranchRef,
-    binding_key: &[u8],
-    merge_key: &[u8],
-) -> Result<()> {
     source.status = BranchStatus::Active;
     commit_branch_ops(
         store,
@@ -552,7 +509,7 @@ fn unfence_zero_effect_merge_locked(
         &[
             OwnedKvOp::Put(
                 keys::branch_meta_key(&source.branch_id),
-                encode_branch_ref(source)?,
+                encode_branch_ref(&source)?,
             ),
             OwnedKvOp::Delete(binding_key.to_vec()),
             OwnedKvOp::Delete(merge_key.to_vec()),
@@ -644,3 +601,6 @@ fn decode_cursor(s: &str) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests;

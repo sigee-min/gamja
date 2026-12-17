@@ -320,6 +320,15 @@ impl SharedLeaseManager {
         }
     }
 
+    pub(super) fn retire_all(&self) {
+        for shard in &self.shards {
+            let slots = std::mem::take(&mut *shard.write());
+            for slot in slots.into_values() {
+                retire_and_release_slot(&slot);
+            }
+        }
+    }
+
     fn remove_if_same(&self, dataset: DatasetId, slot: &Arc<SharedLeaseSlot>) {
         let mut guard = self.shards[shard_index(dataset)].write();
         if guard

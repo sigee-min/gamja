@@ -5,15 +5,16 @@ use std::ops::Bound;
 use super::{
     ALLOCATION_OVERHEAD, Scan,
     cursor::{
-        PrefixScanState, finalize_scan, is_bounded_range_empty, materialize_candidate, next_row,
-        next_row_where, prefix_overlay_iter, push_scan_row, reserve_scan_lease, retain_row,
+        PrefixScanState, finalize_scan, is_bounded_range_empty, materialize_candidate,
+        merge_scan_rows, next_row, next_row_where, prefix_overlay_iter, push_scan_row,
+        reserve_scan_lease, retain_row, validate_scan_bounds,
     },
 };
 use crate::{
-    Error, Result,
+    Result,
     budget::Class,
     page::PageRead,
-    transaction::{Inner, delta_overlay::OverlaySnapshot, read::Snapshot},
+    transaction::{Inner, Row, delta_overlay::OverlaySnapshot, read::Snapshot},
     tree::{self, Tree},
 };
 
@@ -28,20 +29,13 @@ pub(in crate::transaction) fn collect_scan_prefix(
     let filter = &snapshot.filter;
     let overlay = &snapshot.overlay;
     let inner = &snapshot.inner;
-    let opposite_key = match opposite {
-        Bound::Included(key) | Bound::Excluded(key) => Some(key),
-        Bound::Unbounded => None,
-    };
-    if limit == 0
-        || limit > tree::MAX_SCAN
-        || prefix.len() > tree::MAX_KEY_BYTES
-        || cursor.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
-        || opposite_key.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
-    {
-        return Err(Error::InvalidArgument(
-            "raw scan must contain 1..=128 entries".into(),
-        ));
-    }
+    validate_scan_bounds(
+        prefix,
+        cursor,
+        opposite,
+        limit,
+        "raw scan must contain 1..=128 entries",
+    )?;
     let tree_may_have = if prefix.is_empty() {
         !filter.is_empty()
     } else {
@@ -140,55 +134,31 @@ fn scan_prefix_merged(snapshot: &Snapshot, state: &mut PrefixScanState<'_>) -> R
     } else {
         snapshot.tree.cursor_prefix(state.prefix, state.cursor)?
     };
-    let mut overlay_iter = prefix_overlay_iter(
+    let overlay_iter = prefix_overlay_iter(
         overlay,
         state.prefix,
         state.cursor,
         state.opposite,
         state.reverse,
     );
-    let mut overlay_next = overlay_iter.next();
-    let mut stored: Option<tree::RowCandidate> = None;
     let next_stored = |cur: &mut tree::Cursor| -> Result<Option<tree::RowCandidate>> {
         cur.next_bounded_candidate_where(snapshot, state.prefix, state.opposite, |key| {
             !overlay.contains_key(key)
         })
     };
-
-    while state.entries.len() < state.limit {
-        if stored.is_none() {
-            stored = next_stored(&mut cursor)?;
-        }
-        let row = match (overlay_next, stored.take()) {
-            (Some((key, value)), Some(stored_candidate)) => {
-                let take_overlay = if state.reverse {
-                    key > stored_candidate.key.as_slice()
-                } else {
-                    key < stored_candidate.key.as_slice()
-                };
-                if take_overlay {
-                    stored = Some(stored_candidate);
-                    let row = retain_row(inner, key, value)?;
-                    overlay_next = overlay_iter.next();
-                    row
-                } else {
-                    materialize_candidate(snapshot, inner, stored_candidate)?
-                }
-            }
-            (Some((key, value)), None) => {
-                let row = retain_row(inner, key, value)?;
-                overlay_next = overlay_iter.next();
-                row
-            }
-            (None, Some(stored_candidate)) => {
-                materialize_candidate(snapshot, inner, stored_candidate)?
-            }
-            (None, None) => break,
-        };
-        push_scan_row(state.lease, state.entries, row, state.max_result_bytes)?;
-    }
-    Ok(state.entries.len() == state.limit
-        && (overlay_next.is_some() || stored.is_some() || next_stored(&mut cursor)?.is_some()))
+    let already_more = merge_scan_rows(
+        inner,
+        overlay_iter,
+        || next_stored(&mut cursor),
+        |c| c.key.as_slice(),
+        |c| materialize_candidate(snapshot, inner, c),
+        state.reverse,
+        state.limit,
+        state.max_result_bytes,
+        state.lease,
+        state.entries,
+    )?;
+    Ok(already_more || (state.entries.len() == state.limit && next_stored(&mut cursor)?.is_some()))
 }
 
 pub(in crate::transaction) fn collect_scan(
@@ -200,14 +170,13 @@ pub(in crate::transaction) fn collect_scan(
     limit: usize,
     reverse: bool,
 ) -> Result<Scan> {
-    if limit == 0
-        || limit > tree::MAX_SCAN
-        || after.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
-    {
-        return Err(Error::InvalidArgument(
-            "raw scan must contain 1..=128 entries".into(),
-        ));
-    }
+    validate_scan_bounds(
+        &[],
+        after,
+        Bound::Unbounded,
+        limit,
+        "raw scan must contain 1..=128 entries",
+    )?;
     let max_result_bytes = inner.budget.limits().max_result_bytes;
     let mut lease = reserve_scan_lease(inner, limit)?;
     let mut entries = Vec::with_capacity(limit);
@@ -225,44 +194,21 @@ pub(in crate::transaction) fn collect_scan(
         }
         entries.len() == limit && next_row(reader, inner, &mut cursor)?.is_some()
     } else {
-        let mut overlay_iter = overlay.range_scan(after, reverse);
-        let mut overlay_next = overlay_iter.next();
-        let mut stored = None;
-        while entries.len() < limit {
-            if stored.is_none() {
-                stored =
-                    next_row_where(reader, inner, &mut cursor, |key| !overlay.contains_key(key))?;
-            }
-            let row = match (overlay_next, stored.take()) {
-                (Some((key, value)), Some(stored_row)) => {
-                    let take_overlay = if reverse {
-                        key > stored_row.key.as_slice()
-                    } else {
-                        key < stored_row.key.as_slice()
-                    };
-                    if take_overlay {
-                        stored = Some(stored_row);
-                        let row = retain_row(inner, key, value)?;
-                        overlay_next = overlay_iter.next();
-                        row
-                    } else {
-                        stored_row
-                    }
-                }
-                (Some((key, value)), None) => {
-                    let row = retain_row(inner, key, value)?;
-                    overlay_next = overlay_iter.next();
-                    row
-                }
-                (None, Some(stored_row)) => stored_row,
-                (None, None) => break,
-            };
-            push_scan_row(&mut lease, &mut entries, row, max_result_bytes)?;
-        }
-        entries.len() == limit
-            && (overlay_next.is_some()
-                || stored.is_some()
-                || next_row_where(reader, inner, &mut cursor, |key| !overlay.contains_key(key))?
+        let already_more = merge_scan_rows(
+            inner,
+            overlay.range_scan(after, reverse),
+            || next_row_where(reader, inner, &mut cursor, |key| !overlay.contains_key(key)),
+            Row::key,
+            Ok,
+            reverse,
+            limit,
+            max_result_bytes,
+            &mut lease,
+            &mut entries,
+        )?;
+        already_more
+            || (entries.len() == limit
+                && next_row_where(reader, inner, &mut cursor, |key| !overlay.contains_key(key))?
                     .is_some())
     };
     finalize_scan(lease, entries, more, max_result_bytes)

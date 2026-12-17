@@ -2,7 +2,7 @@
 
 use super::{
     ControllerClient, ControllerClientInner, DEFAULT_CTRL_TIMEOUT,
-    delivery::{Replay, deliver},
+    delivery::deliver,
     rpc::{build_mtls_http_client, normalize_seeds},
 };
 use crate::bootstrap::pinned_https_post_json;
@@ -48,13 +48,14 @@ impl ControllerClient {
 
         // Enrollment consumes a join-token use, so it is never replayed after
         // an attempt that may have reached the controller.
+        let route = ctrl_route!(Enroll);
         let reply = deliver(
             seeds,
-            Replay::AtMostOnce,
+            route.replay,
             |origin| {
                 pinned_https_post_json(
                     origin,
-                    "/v1/ctrl/enroll",
+                    route.path,
                     token.ca_sha256_pin,
                     &body,
                     DEFAULT_CTRL_TIMEOUT,
@@ -105,13 +106,14 @@ impl ControllerClient {
         req.validate()?;
         let body = serde_json::to_vec(&req).map_err(Error::backend)?;
 
+        let route = ctrl_route!(EnrollK8s);
         let reply = deliver(
             seeds,
-            Replay::Idempotent,
+            route.replay,
             |origin| {
                 pinned_https_post_json(
                     origin,
-                    "/v1/ctrl/enroll-k8s",
+                    route.path,
                     ca_sha256_pin,
                     &body,
                     DEFAULT_CTRL_TIMEOUT,
@@ -213,7 +215,7 @@ impl ControllerClient {
             pop_signature: keypair.pop_signature.clone(),
         };
         req.validate()?;
-        let reply: RenewReply = self.post_json("/v1/ctrl/renew", &req, None)?;
+        let reply: RenewReply = self.call_json(ctrl_route!(Renew), &req, None)?;
         Ok((reply, keypair))
     }
 }

@@ -1,7 +1,7 @@
 //! Protocol and service view constructors over a shared Pool owner.
 
 use crate::blob::NativeBlob;
-use metadata::MetadataStore;
+use filesystem::metadata::MetadataStore;
 use model::{DatasetId, Error, Result};
 use std::sync::Arc;
 
@@ -136,7 +136,7 @@ impl Pool {
                 if !exists && !create {
                     return Err(Error::NotFound);
                 }
-                let database = kv::Database::raw(Arc::clone(&self.store), &namespace)?;
+                let database = volume::kv::Database::raw(Arc::clone(&self.store), &namespace)?;
                 let filesystem = if exists {
                     Files::open_database(
                         database,

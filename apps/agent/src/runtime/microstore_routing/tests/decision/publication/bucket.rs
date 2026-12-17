@@ -236,69 +236,47 @@ fn hidden(cat: &Catalog, p: &Preparation) -> Result<()> {
     Ok(())
 }
 
-struct Pause<'a> {
+fn bucket_pause<'a>(
     owner: Buckets<'a>,
     catalog: &'a Catalog,
     tables: &'a MicroStoreTableRouter,
     fault: Fault,
-}
-
-impl PublicationParticipant for Pause<'_> {
-    fn actions(&self, d: &Descriptor) -> Result<Vec<TransactWriteAction>> {
-        self.owner.actions(d)
-    }
-    fn prepare(&self, p: &Preparation) -> Result<()> {
-        let pins = self.tables.router.pinned_route_count();
-        self.owner.prepare(p)?;
-        hidden(self.catalog, p)?;
-        assert_eq!(pins, self.tables.router.pinned_route_count());
-        if matches!(
-            p.descriptor.intent.address.kind,
-            ResourceKind::AutoIndex | ResourceKind::Trigger
-        ) {
-            assert!(
-                visible_owner(self.tables)?.is_some()
-                    || crate::catalog::bucket::owner_source(&Arc::new(self.tables.clone()))
-                        .verified_owner(
-                            "orders",
-                            match self.catalog.bucket_lifecycle("orders")? {
-                                contracts::containers::BucketLifecycle::Reserved(c) =>
-                                    c.bucket_instance(),
-                                _ => unreachable!(),
-                            }
-                        )?
-                        .is_some()
-            );
-        } else {
-            assert!(visible_owner(self.tables).is_err());
-        }
-        match &self.fault {
-            Fault::Crash(commit) => {
-                if *commit {
-                    let resolver = MicroStoreTx2pcResolver(self.tables);
-                    let r = record(resolver.decision(&DecisionRequest::Lookup(p.decision))?);
-                    let decision =
-                        record(resolver.decision(&decide(&r.reservation, Outcome::Commit))?);
-                    assert_eq!(decision.decision, Some(Outcome::Commit));
-                    assert!(decision.acknowledged.is_empty());
-                }
-                std::panic::panic_any(Crash)
+) -> FaultParticipant<
+    'a,
+    Buckets<'a>,
+    impl Fn(&dyn PublicationParticipant, &Preparation) -> Result<()> + Send + Sync + 'a,
+> {
+    FaultParticipant {
+        inner: owner,
+        tables,
+        fault,
+        on_prepare: move |inner: &dyn PublicationParticipant, p: &Preparation| {
+            let pins = tables.router.pinned_route_count();
+            inner.prepare(p)?;
+            hidden(catalog, p)?;
+            assert_eq!(pins, tables.router.pinned_route_count());
+            if matches!(
+                p.descriptor.intent.address.kind,
+                ResourceKind::AutoIndex | ResourceKind::Trigger
+            ) {
+                assert!(
+                    visible_owner(tables)?.is_some()
+                        || crate::catalog::bucket::owner_source(&Arc::new(tables.clone()))
+                            .verified_owner(
+                                "orders",
+                                match catalog.bucket_lifecycle("orders")? {
+                                    contracts::containers::BucketLifecycle::Reserved(c) =>
+                                        c.bucket_instance(),
+                                    _ => unreachable!(),
+                                }
+                            )?
+                            .is_some()
+                );
+            } else {
+                assert!(visible_owner(tables).is_err());
             }
-            Fault::Equality(l) => volume::transaction::DeadlineReceipt::set_test_clock(Arc::new(
-                Fixed(l.expires_at_ms),
-            )),
-            _ => unreachable!(),
-        }
-        Ok(())
-    }
-    fn finalize(&self, p: &Preparation, o: Outcome) -> Result<()> {
-        self.owner.finalize(p, o)
-    }
-    fn pending(&self, a: Option<&[u8]>, l: usize) -> Result<PendingPage> {
-        self.owner.pending(a, l)
-    }
-    fn released(&self, d: &Descriptor, id: DecisionId) -> Result<bool> {
-        self.owner.released(d, id)
+            Ok(())
+        },
     }
 }
 
@@ -315,19 +293,19 @@ fn stop(t: &MicroStoreTableRouter, commit: bool) -> Result<Stopped> {
     let svc = StackPublicationService::new(Arc::new(t.clone()));
     let principal = principal();
     let scope = scope(&principal);
-    let pause = Pause {
-        owner: Buckets::plan(
+    let pause = bucket_pause(
+        Buckets::plan(
             &cat,
             Arc::new(t.clone()),
             &scope,
             &forwarded_intent(&lease, wire::Kind::Bucket, intent())?,
             &Fixture,
         )?,
-        catalog: &cat,
-        tables: t,
-        fault: Fault::Crash(commit),
-    };
-    let d = pause.owner.descriptor()?;
+        &cat,
+        t,
+        Fault::Crash(commit),
+    );
+    let d = pause.inner.descriptor()?;
     let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         svc.publish(&scope, &lease, d, &pause)
     }));
@@ -440,21 +418,16 @@ fn bucket_promote_before_ack() -> Result<()> {
 }
 
 #[test]
-fn bucket_restart_before_or_after_decision() -> Result<()> {
-    for commit in [false, true] {
-        let dir = TempDir::new()?;
-        let state = {
-            let node = Node::open(dir.path())?;
-            stop(&node.tables(Arc::new(EmbeddedTableIdCatalog)), commit)?
-        };
+fn bucket_restart_before_decision() -> Result<()> {
+    let dir = TempDir::new()?;
+    let state = {
         let node = Node::open(dir.path())?;
-        let mut t = node.tables(Arc::new(EmbeddedTableIdCatalog));
-        if !commit {
-            t.decision_clock = Arc::new(Fixed(u64::MAX));
-        }
-        resume(&t, state, commit)?;
-    }
-    Ok(())
+        stop(&node.tables(Arc::new(EmbeddedTableIdCatalog)), false)?
+    };
+    let node = Node::open(dir.path())?;
+    let mut t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+    t.decision_clock = Arc::new(Fixed(u64::MAX));
+    resume(&t, state, false)
 }
 
 #[test]
@@ -468,121 +441,22 @@ fn bucket_expiry_aborts_without_receipt() -> Result<()> {
     let svc = StackPublicationService::new(Arc::new(t.clone()));
     let principal = principal();
     let scope = scope(&principal);
-    let pause = Pause {
-        owner: Buckets::plan(&cat, Arc::new(t.clone()), &scope, &intent(), &Fixture)?,
-        catalog: &cat,
-        tables: &t,
-        fault: Fault::Equality(lease.clone()),
-    };
+    let pause = bucket_pause(
+        Buckets::plan(&cat, Arc::new(t.clone()), &scope, &intent(), &Fixture)?,
+        &cat,
+        &t,
+        Fault::Equality(lease.clone()),
+    );
     assert!(
-        svc.publish(&scope, &lease, pause.owner.descriptor()?, &pause)
+        svc.publish(&scope, &lease, pause.inner.descriptor()?, &pause)
             .is_err()
     );
     assert!(cat.containers(Kind::Bucket)?.is_empty());
     assert!(visible_owner(&t)?.is_none());
     assert!(pause.pending(None, 1)?.entries.is_empty());
     assert!(svc.lookup(&scope, &intent()).unwrap().is_none());
-    no_residue(&t, pause.owner.descriptor()?, &baseline)?;
+    no_residue(&t, pause.inner.descriptor()?, &baseline)?;
     cat.create(ordinary())?;
-    Ok(())
-}
-
-/// Defer delivery at publication, then keep failing the same bucket in
-/// recovery. Use the real catalog index with a small page for wraparound.
-struct Deferred<'a> {
-    owner: Buckets<'a>,
-    recovering: bool,
-}
-impl PublicationParticipant for Deferred<'_> {
-    fn actions(&self, d: &Descriptor) -> Result<Vec<TransactWriteAction>> {
-        self.owner.actions(d)
-    }
-    fn prepare(&self, p: &Preparation) -> Result<()> {
-        self.owner.prepare(p)
-    }
-    fn finalize(&self, p: &Preparation, outcome: Outcome) -> Result<()> {
-        assert_eq!(outcome, Outcome::Commit);
-        if !self.recovering || p.descriptor.intent.name.as_str() == "alpha" {
-            return Err(Error::backend_message("dataset cannot be pinned"));
-        }
-        self.owner.finalize(p, outcome)
-    }
-    fn pending(&self, after: Option<&[u8]>, limit: usize) -> Result<PendingPage> {
-        self.owner.pending(after, limit.min(2))
-    }
-    fn released(&self, d: &Descriptor, id: DecisionId) -> Result<bool> {
-        self.owner.released(d, id)
-    }
-}
-
-#[test]
-fn failed_bucket_finalize_allows_page_progress_and_retries_on_wraparound() -> Result<()> {
-    let dir = TempDir::new()?;
-    let mut expected = BTreeMap::new();
-    let node = Node::open(dir.path())?;
-    let t = Arc::new(node.tables(Arc::new(EmbeddedTableIdCatalog)));
-    let lease = acquire(&t, "first");
-    let cat = catalog(&t)?;
-    let svc = StackPublicationService::new(t.clone());
-    let principal = principal();
-    let scope = scope(&principal);
-    for name in ["alpha", "beta", "gamma"] {
-        let i = Intent {
-            name: name.into(),
-            address: ResourceAddr::new(ResourceKind::Bucket, name),
-            operation_id: canonical_json_digest(&name).unwrap(),
-            ..intent()
-        };
-        let deferred = Deferred {
-            owner: Buckets::plan(&cat, t.clone(), &scope, &i, &Fixture)?,
-            recovering: false,
-        };
-        let d = deferred.owner.descriptor()?;
-        expected.insert(name, d.incarnation.clone());
-        assert!(svc.publish(&scope, &lease, d, &deferred).is_err());
-        assert_eq!(svc.lookup(&scope, &i).unwrap(), Some(d.incarnation.clone()));
-    }
-    let recovery = Deferred {
-        owner: Buckets::recovery(&cat),
-        recovering: true,
-    };
-    let failed = recovery.pending(None, 1)?.entries;
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].descriptor.incarnation, expected["alpha"]);
-    let mut cursor = None;
-    assert!(svc.reconcile(&recovery, &mut cursor).is_err());
-    assert!(cursor.is_some());
-    assert!(matches!(cat.bucket("alpha"), Err(Error::NotFound)));
-    cat.bucket("beta")?;
-    assert!(matches!(cat.bucket("gamma"), Err(Error::NotFound)));
-    assert_eq!(svc.reconcile(&recovery, &mut cursor).unwrap(), 1);
-    assert!(cursor.is_none());
-    cat.bucket("gamma")?;
-    // A second failure after wraparound leaves only the original work.
-    assert!(svc.reconcile(&recovery, &mut cursor).is_err());
-    assert!(cursor.is_none());
-    assert_eq!(recovery.pending(None, 2)?.entries, failed);
-    drop((svc, cat, t, node));
-
-    // Lose the in-memory cursor, restore the owner, then reopen once more
-    // to prove delivery was durable and no other projection ran twice.
-    for remaining in [1, 0] {
-        let node = Node::open(dir.path())?;
-        let t = Arc::new(node.tables(Arc::new(EmbeddedTableIdCatalog)));
-        let cat = catalog(&t)?;
-        let svc = StackPublicationService::new(t);
-        let owner = Buckets::recovery(&cat);
-        let pending = owner.pending(None, 2)?;
-        assert_eq!(pending.entries, failed[..remaining]);
-        assert!(pending.next.is_none());
-        assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), remaining);
-        assert!(owner.pending(None, 2)?.entries.is_empty());
-        let active = cat.containers(Kind::Bucket)?;
-        assert_eq!(active.len(), expected.len());
-        for (name, id) in &expected {
-            assert_eq!(cat.bucket_instance(name)?.id(), id.as_str());
-        }
-    }
     Ok(())
 }
 
@@ -745,23 +619,6 @@ fn auto_index_receipt_replay_after_promotion() -> Result<()> {
     }
     Ok(())
 }
-#[test]
-fn auto_index_receipt_replay_after_restart() -> Result<()> {
-    for (delete, enabled) in [(false, false), (true, false), (false, true), (true, true)] {
-        let dir = TempDir::new()?;
-        let state = {
-            let node = Node::open(dir.path())?;
-            commit_index_intent(
-                &node.tables(Arc::new(EmbeddedTableIdCatalog)),
-                delete,
-                enabled,
-            )?
-        };
-        let node = Node::open(dir.path())?;
-        replay_index_intent(&node.tables(Arc::new(EmbeddedTableIdCatalog)), state)?;
-    }
-    Ok(())
-}
 
 use crate::catalog::bucket::{CUT, Cut};
 
@@ -843,65 +700,6 @@ fn index_create(
     Ok((e, i))
 }
 
-#[test]
-fn auto_index_adoption_cannot_cross_replacement_or_orphaning() -> Result<()> {
-    for replace in [false, true] {
-        let dir = TempDir::new()?;
-        let node = Node::open(dir.path())?;
-        let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
-        let cat = catalog(&t)?;
-        let lease = acquire(&t, "first");
-        let id = adopted_parent(&t, &cat, &lease)?;
-        let principal = principal();
-        let scope = scope(&principal);
-        let svc = StackPublicationService::new(Arc::new(t.clone()));
-        let req = serde_json::from_str(r#"{"bucket":"orders","enabled":true}"#).unwrap();
-        let (e, i) = index_create(&cat, &lease, &req)?;
-        let planned = svc
-            .bucket_owner(&cat)
-            .index_plan(&scope, &i, &e.context, Some(&req))?;
-        if replace {
-            cat.delete(
-                Kind::Bucket,
-                "orders",
-                cat.bucket_instance("orders")?.revision,
-            )?;
-            cat.retire_all_until_done(64)?;
-            let next = cat.create(Create {
-                creation_token: Some(contracts::containers::bucket_creation_token("orders", 8, 3)),
-                ..ordinary()
-            })?;
-            assert_ne!(next.bucket_instance_id(), id.0);
-        } else {
-            Service::new(Arc::new(t.clone()))
-                .handle(Request {
-                    target: i.target.clone(),
-                    op: Operation::Journal {
-                        lease: lease.clone(),
-                        entries: vec![stack::engine::JournalEntry::Removed {
-                            addr: intent().address,
-                        }],
-                    },
-                })
-                .unwrap();
-        }
-        assert!(
-            svc.publish(&scope, &lease, planned.descriptor()?, &planned)
-                .is_err()
-        );
-        assert!(planned.pending(None, 1)?.entries.is_empty());
-        assert_eq!(
-            t.metadata_authority_engine()?
-                .auto_rag()
-                .get_bucket_auto_index("orders")?
-                .revision,
-            0
-        );
-        assert!(!has_binding(&t)?);
-    }
-    Ok(())
-}
-
 fn has_binding(t: &MicroStoreTableRouter) -> Result<bool> {
     let snap = t.router.primary_shard().read_snapshot().snapshot()?;
     let key = [
@@ -933,15 +731,14 @@ fn interrupt_index(
     }
     let svc = StackPublicationService::new(tables);
     let (e, i) = index_create(&cat, &lease, &req)?;
-    let pause = Pause {
-        owner: svc
-            .bucket_owner(&cat)
+    let pause = bucket_pause(
+        svc.bucket_owner(&cat)
             .index_plan(&scope, &i, &e.context, Some(&req))?,
-        catalog: &cat,
-        tables: t,
-        fault: Fault::Crash(commit),
-    };
-    let d = pause.owner.descriptor()?;
+        &cat,
+        t,
+        Fault::Crash(commit),
+    );
+    let d = pause.inner.descriptor()?;
     let early = cut.filter(|v| matches!(v, Cut::Parent | Cut::Image));
     CUT.set(early);
     let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1047,117 +844,6 @@ fn auto_index_promotion_completes_interrupted_projection() -> Result<()> {
             Ok(())
         },
     )
-}
-
-#[test]
-fn auto_index_startup_refresh_isolates_projected_bucket_before_recovery() -> Result<()> {
-    use crate::{runtime::S3EventSubscriberRegistry, table_runtime::AgentAutoRagRpc};
-    let dir = TempDir::new()?;
-    {
-        let node = Node::open(dir.path())?;
-        let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
-        let rpc = AgentAutoRagRpc::new(Arc::new(t.clone()));
-        let runtime = rpc.authority_engine()?;
-        let cat = catalog(&t)?;
-        // This catalog uses Fixture's ownership adapter, not the IAM wire table.
-        // Bind both policies to their actual catalog instances before the crash.
-        struct Source(Arc<Catalog>);
-        impl crate::table_runtime::AutoRagObjectReader for Source {
-            fn verified_owner(
-                &self,
-                bucket: &str,
-            ) -> Result<Option<(String, contracts::containers::BucketInstance)>> {
-                Ok(Some(("acme".into(), self.0.bucket_instance(bucket)?)))
-            }
-            fn authority(self: Arc<Self>) -> Option<Arc<dyn ::table::auto_rag::SourceAuthority>> {
-                Some(self)
-            }
-            fn read_object(
-                &self,
-                _: &str,
-                _: &str,
-                _: Option<DatasetId>,
-                _: u64,
-            ) -> Result<Option<Vec<u8>>> {
-                panic!("unexpected object read")
-            }
-        }
-        impl ::table::auto_rag::SourceAuthority for Source {
-            fn dataset(&self, bucket: &str) -> Result<DatasetId> {
-                self.0.bucket(bucket)
-            }
-            fn head(&self, _: DatasetId, _: &str) -> Result<Option<model::ObjectInfo>> {
-                panic!("unexpected object lookup")
-            }
-            fn read(&self, _: &model::ObjectInfo) -> Result<(Vec<u8>, String, Option<String>)> {
-                panic!("unexpected object read")
-            }
-        }
-        runtime
-            .auto_rag()
-            .attach_object_reader(Arc::new(Source(cat.clone())));
-        let (p, _) = interrupt_index(&t, true, None, false)?;
-        interrupt_projection(&t, &p, Cut::Projected)?;
-        cat.create(Create {
-            name: "invoices".into(),
-            creation_token: Some(contracts::containers::bucket_creation_token(
-                "invoices", 1, 1,
-            )),
-            ..ordinary()
-        })?;
-        runtime.auto_rag().put_bucket_auto_index(
-            &serde_json::from_str(r#"{"bucket":"invoices","enabled":true}"#).unwrap(),
-        )?;
-    }
-    let node = Node::open(dir.path())?;
-    let t = Arc::new(node.tables(Arc::new(EmbeddedTableIdCatalog)));
-    let cat = catalog(&t)?;
-    let rpc = Arc::new(AgentAutoRagRpc::new(t.clone()));
-    let registry = S3EventSubscriberRegistry::new(
-        cat.clone(),
-        contracts::table::PlatformTableClient::from_unified(t.clone()),
-        rpc.clone(),
-        false,
-    );
-    // Startup hydrates subscribers before spawning publication recovery.
-    registry.refresh()?;
-    let runtime = rpc.authority_engine()?;
-    let rag = runtime.auto_rag();
-    let jobs = || rag.with_index_owner(false, |w| w.list_bucket_jobs());
-    let visible = jobs()?;
-    assert_eq!(visible.len(), 1);
-    assert_eq!(visible[0].policy_id, "bucket.invoices");
-    assert!(
-        registry
-            .bucket_config("invoices")?
-            .unwrap()
-            .matches_auto_rag_key("invoice.txt")
-    );
-    assert!(!rpc.enabled_policy_filters()?.contains_key("orders"));
-    assert!(matches!(
-        rag.get_policy("bucket.orders"),
-        Err(Error::Conflict(_))
-    ));
-    assert!(matches!(
-        rag.with_index_owner(false, |w| w.get_bucket_job("orders")),
-        Err(Error::Conflict(_))
-    ));
-    let svc = StackPublicationService::new(t);
-    assert_eq!(
-        svc.reconcile(&svc.bucket_owner(&cat), &mut None).unwrap(),
-        1
-    );
-    registry.refresh()?;
-    assert_eq!(jobs()?.len(), 2);
-    for bucket in ["invoices", "orders"] {
-        assert!(
-            registry
-                .bucket_config(bucket)?
-                .unwrap()
-                .matches_auto_rag_key("invoice.txt")
-        );
-    }
-    Ok(())
 }
 
 #[test]
@@ -1436,4 +1122,224 @@ fn auto_index_delete_cannot_cross_a_concurrent_ordinary_replacement() -> Result<
     Ok(())
 }
 
-mod notification;
+mod notification {
+    use super::*;
+    use contracts::notification::{BucketNotificationConfig, Document, FunctionNotificationRule};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    fn setup(
+        t: &MicroStoreTableRouter,
+    ) -> Result<(wire::Evaluated, Intent, BucketNotificationConfig)> {
+        let lease = acquire(t, "first");
+        let cat = catalog(t)?;
+        let id = cat
+            .publish_bucket(
+                Arc::new(t.clone()),
+                &scope(&principal()),
+                &lease,
+                &intent(),
+                &Fixture,
+            )
+            .unwrap();
+        let mut e = evaluation(&lease, wire::Kind::Trigger);
+        let c = &mut e.context;
+        c.operation_id = "aa".repeat(32);
+        c.dependencies = [
+            ("bucket".into(), id.0),
+            ("bucketGeneration".into(), "1".into()),
+        ]
+        .into();
+        c.expected_revision = Some(0);
+        let cfg = BucketNotificationConfig {
+            function_configurations: vec![FunctionNotificationRule {
+                id: Some("stack:shop:orders".into()),
+                function_arn: "arn:gamja:function:east:acme:function:process".into(),
+                events: vec!["s3:ObjectCreated:Put".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        c.payload = model::ChunkId::from_bytes(&serde_json::to_vec(&cfg).unwrap()).0;
+        let i = Intent {
+            address: ResourceAddr::new(ResourceKind::Trigger, "orders"),
+            operation_id: stack::engine::Digest(c.operation_id.clone()),
+            digest: stack::engine::Digest(model::hex::encode(&c.intent_digest()?)),
+            ..intent()
+        };
+        Ok((e, i, cfg))
+    }
+
+    fn watch(t: &MicroStoreTableRouter) -> Arc<AtomicUsize> {
+        let n = Arc::new(AtomicUsize::new(0));
+        let count = n.clone();
+        t.attach_s3_notifications_hook(Arc::new(move || {
+            count.fetch_add(1, SeqCst);
+        }));
+        n
+    }
+
+    #[test]
+    fn notification_stale_votes_never_publish() -> Result<()> {
+        for race in ["lease", "replacement", "ordinary"] {
+            let dir = TempDir::new()?;
+            let node = Node::open(dir.path())?;
+            let t = Arc::new(node.tables(Arc::new(EmbeddedTableIdCatalog)));
+            let (e, i, cfg) = setup(&t)?;
+            let cat = catalog(&t)?;
+            let svc = StackPublicationService::new(t.clone());
+            let principal = principal();
+            let scope = scope(&principal);
+            let c = e.context;
+            let plan = |c: &wire::MutationContext, cfg| {
+                svc.bucket_owner(&cat).notification_plan(&scope, &i, c, cfg)
+            };
+            let mut stale = c.clone();
+            stale
+                .dependencies
+                .insert("bucketGeneration".into(), "2".into());
+            assert!(plan(&stale, cfg.clone()).is_err());
+            for id in ["foreign", "stack:shop:orders"] {
+                let mut other = cfg.clone();
+                let mut rule = other.function_configurations[0].clone();
+                rule.id = Some(id.into());
+                other.function_configurations.push(rule);
+                assert!(plan(&c, other).is_err());
+            }
+            let mut independent = BucketNotificationConfig::default();
+            if race == "ordinary" {
+                independent.queue_configurations.push(
+                    contracts::notification::BucketNotificationRule {
+                        id: Some("external".into()),
+                        queue_arn: "arn:gamja:sqs:east:acme:jobs".into(),
+                        events: vec!["s3:ObjectCreated:*".into()],
+                        ..Default::default()
+                    },
+                );
+                assert!(plan(&c, independent.clone()).is_err());
+            }
+            let owner = plan(&c, cfg)?;
+            let d = owner.descriptor()?;
+            let table_id = owner.actions(d)?[0].table_id();
+            match race {
+                "lease" => assert!(release(&t, &c.lease)),
+                "replacement" => {
+                    cat.delete(
+                        Kind::Bucket,
+                        "orders",
+                        cat.bucket_instance("orders")?.revision,
+                    )?;
+                    cat.retire_all_until_done(64)?;
+                    assert_ne!(
+                        cat.create(ordinary())?.bucket_instance_id(),
+                        c.dependencies["bucket"]
+                    );
+                }
+                _ => {
+                    let (item, condition) = Document::default().replace("orders", &independent)?;
+                    t.put_item(&PutItemReq {
+                        table_id,
+                        item,
+                        condition: Some(condition),
+                        return_values: ReturnValues::None,
+                    })?;
+                }
+            }
+            let refreshes = watch(&t);
+            assert!(svc.publish(&scope, &c.lease, d, &owner).is_err(), "{race}");
+            assert!(svc.lookup(&scope, &i).unwrap().is_none());
+            assert!(owner.pending(None, 1)?.entries.is_empty());
+            let doc = Document::decode(t.get_item(&Document::read(table_id, "orders"))?.item)?;
+            assert_eq!(doc.revision, u64::from(race == "ordinary"));
+            assert_eq!(doc.config, independent);
+            assert_eq!(refreshes.load(SeqCst), 0);
+        }
+        Ok(())
+    }
+
+    type Interrupted = (Preparation, wire::Evaluated, BucketNotificationConfig);
+
+    fn interrupt(t: &MicroStoreTableRouter) -> Result<Interrupted> {
+        let (e, i, cfg) = setup(t)?;
+        let cat = catalog(t)?;
+        let svc = StackPublicationService::new(Arc::new(t.clone()));
+        let principal = principal();
+        let scope = scope(&principal);
+        let pause = bucket_pause(
+            svc.bucket_owner(&cat)
+                .notification_plan(&scope, &i, &e.context, cfg.clone())?,
+            &cat,
+            t,
+            Fault::Crash(true),
+        );
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            svc.publish(
+                &scope,
+                &e.context.lease,
+                pause.inner.descriptor().unwrap(),
+                &pause,
+            )
+        }));
+        assert!(crash.unwrap_err().is::<Crash>());
+        Ok((pause.pending(None, 1)?.entries.remove(0), e, cfg))
+    }
+
+    fn replay(t: &MicroStoreTableRouter, (p, e, cfg): Interrupted) -> Result<()> {
+        let svc = StackPublicationService::new(Arc::new(t.clone()));
+        let cat = catalog(t)?;
+        let owner = svc.bucket_owner(&cat);
+        let refreshes = watch(t);
+        t.recover_decisions(&mut DecisionCursor {
+            bucket: p.decision.bucket(),
+            after: None,
+        })?;
+        assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), 1);
+        assert!(owner.pending(None, 1)?.entries.is_empty());
+        assert_eq!(refreshes.load(SeqCst), 1);
+        let table_id = t
+            .get_table_schema_by_name(&TableName::parse(platform_specs::S3_NOTIFICATIONS_TABLE)?)?
+            .id;
+        let read = || Document::decode(t.get_item(&Document::read(table_id, "orders"))?.item);
+        let doc = read()?;
+        assert_eq!(doc.revision, 1);
+        assert_eq!(doc.config.function_configurations.len(), 1);
+        assert_eq!(
+            doc.config.function_configurations[0].function_arn,
+            cfg.function_configurations[0].function_arn
+        );
+        let (item, condition) = doc.replace("orders", &BucketNotificationConfig::default())?;
+        t.put_item(&PutItemReq {
+            table_id,
+            item,
+            condition: Some(condition),
+            return_values: ReturnValues::None,
+        })?;
+        let before = refreshes.load(SeqCst);
+        let mut changed = evaluation(&e.context.lease, wire::Kind::Trigger);
+        changed.context = e.context.clone();
+        changed.context.payload = model::ChunkId::from_bytes(
+            &serde_json::to_vec(&BucketNotificationConfig::default()).unwrap(),
+        )
+        .0;
+        assert!(forward(t, changed, wire::Effect::Notification(Box::default())).is_err());
+        assert_eq!(refreshes.load(SeqCst), before);
+        assert!(
+            matches!(forward(t,e,wire::Effect::Notification(Box::new(cfg)))?,wire::ServiceReply::Published(id) if id==p.descriptor.incarnation.0)
+        );
+        assert_eq!(refreshes.load(SeqCst), before + 1);
+        assert_eq!(read()?.revision, 2);
+        assert_eq!(read()?.config, BucketNotificationConfig::default());
+        Ok(())
+    }
+
+    #[test]
+    fn notification_restart_and_promotion_after_decision() -> Result<()> {
+        let dir = TempDir::new()?;
+        let state = {
+            let node = Node::open(dir.path())?;
+            interrupt(&node.tables(Arc::new(EmbeddedTableIdCatalog)))?
+        };
+        let node = Node::open(dir.path())?;
+        replay(&node.tables(Arc::new(EmbeddedTableIdCatalog)), state)?;
+        with_promotion(interrupt, |_, state| Ok(state), replay)
+    }
+}

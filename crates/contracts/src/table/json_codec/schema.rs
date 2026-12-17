@@ -1,14 +1,14 @@
-//! DynamoDB JSON 1.0 schema codec (`CreateTable`) and shared enum parsers.
+//! DynamoDB JSON 1.0 schema codec (`CreateTable`, `TableDescription`) and shared enum parsers.
 
-use super::schema_ext::{decode_multi_vector_index, decode_payload_index, decode_sparse_index};
 use crate::table::{
     AttributeType, DistanceMetric, GlobalSecondaryIndex, KeyAttribute, KeySchema,
-    LocalSecondaryIndex, PayloadFieldType, Projection, ProvisionedThroughput, QuantizationKind,
-    SparseMetric, SparseTokenizerMode, StreamSpecification, StreamViewType, TableName,
-    TableOwnership, TableSpec, TtlSpec, VectorIndexSpec,
+    LocalSecondaryIndex, MultiVectorIndexSpec, PayloadFieldType, PayloadIndexSpec, Projection,
+    ProvisionedThroughput, QuantizationKind, SparseIndexSpec, SparseMetric, SparseTokenizerMode,
+    StreamSpecification, StreamViewType, TableName, TableOwnership, TableSchema, TableSpec,
+    TtlSpec, VectorIndexSpec,
 };
 use model::{Error, Result};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 /// Parse a key attribute type string (`"S"`/`"STRING"`, `"N"`/`"NUMBER"`, `"B"`/`"BINARY"`).
@@ -76,15 +76,34 @@ pub fn parse_multi_vector_metric(raw: &str) -> Result<DistanceMetric> {
     }
 }
 
-/// Parse DynamoDB JSON 1.0 `CreateTable` payload into an id-less `(TableSpec, initial_partitions)`.
-///
-/// The table catalog assigns the [`TableId`](crate::table::TableId); a caller-supplied `TableId`
-/// is rejected (#889).
-/// Decode the closed AWS StreamSpecification shape.
+fn req_obj<'a>(val: &'a Value, ctx: &str) -> Result<&'a Map<String, Value>> {
+    val.as_object()
+        .ok_or_else(|| Error::InvalidArgument(format!("{ctx} must be an object").into()))
+}
+
+fn first_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+}
+
+fn req_str<'a>(obj: &'a Map<String, Value>, keys: &[&str], ctx: &str) -> Result<&'a str> {
+    first_str(obj, keys)
+        .ok_or_else(|| Error::InvalidArgument(format!("{ctx} requires {}", keys[0]).into()))
+}
+
+fn first_u64(obj: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_u64))
+}
+
+fn u16_checked(val: u64, ctx: &str, field: &str) -> Result<u16> {
+    u16::try_from(val)
+        .map_err(|_| Error::InvalidArgument(format!("{ctx} {field} exceeds u16").into()))
+}
+
+/// Decode the closed AWS `StreamSpecification` shape.
 pub fn decode_stream_specification(value: &Value, now_ms: u64) -> Result<StreamSpecification> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| Error::InvalidArgument("StreamSpecification must be an object".into()))?;
+    let object = req_obj(value, "StreamSpecification")?;
     if object
         .keys()
         .any(|key| !matches!(key.as_str(), "StreamEnabled" | "StreamViewType"))
@@ -113,27 +132,32 @@ pub fn decode_stream_specification(value: &Value, now_ms: u64) -> Result<StreamS
     Ok(stream)
 }
 
+/// Parse DynamoDB JSON 1.0 `CreateTable` payload into an id-less `(TableSpec, initial_partitions)`.
 pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSpec, usize)> {
-    let obj = val.as_object().ok_or_else(|| {
-        Error::InvalidArgument("CreateTable request must be a JSON object".into())
-    })?;
-    let table_name = obj
-        .get("TableName")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::InvalidArgument("CreateTable requires TableName".into()))?;
+    let obj = req_obj(val, "CreateTable request")?;
+    let table_name = req_str(obj, &["TableName"], "CreateTable")?;
     TableName::validate_str(table_name)?;
-
     if obj.contains_key("TableId") {
         return Err(Error::InvalidArgument(
             "CreateTable does not accept TableId: the table catalog assigns it".into(),
         ));
     }
+    let ttl = obj
+        .get("TimeToLiveSpecification")
+        .map(|raw| {
+            let t = req_obj(raw, "TimeToLiveSpecification")?;
+            Ok::<_, Error>(TtlSpec {
+                attr_name: req_str(t, &["AttributeName"], "TTL")?.to_owned(),
+                enabled: t.get("Enabled").and_then(Value::as_bool).unwrap_or(true),
+            })
+        })
+        .transpose()?;
     let spec = decode_definition(
         obj,
         table_name,
         now_ms,
         super::super::allocate_table_incarnation(),
-        decode_ttl(obj.get("TimeToLiveSpecification"))?,
+        ttl,
     )?;
     let initial_partitions = obj
         .get("InitialPartitions")
@@ -179,40 +203,75 @@ fn decode_definition(
             .ok_or_else(|| Error::InvalidArgument("CreateTable requires KeySchema".into()))?,
         &attr_defs,
     )?;
-
-    let lsis = decode_lsis(obj.get("LocalSecondaryIndexes"), &attr_defs)?;
-    let gsis = decode_gsis(obj.get("GlobalSecondaryIndexes"), &attr_defs)?;
-    let vector_indexes = decode_index_array(
-        obj.get("VectorIndexes"),
-        "VectorIndexes",
-        decode_vector_index,
+    let lsis = decode_array(
+        obj.get("LocalSecondaryIndexes"),
+        "LocalSecondaryIndexes",
+        |v| {
+            let (name, ks, projection) = decode_secondary_entry(v, "LSI", &attr_defs)?;
+            let sort_key = ks.sort_key.ok_or_else(|| {
+                Error::InvalidArgument("LSI KeySchema requires RANGE sort key".into())
+            })?;
+            Ok(LocalSecondaryIndex {
+                name,
+                sort_key,
+                projection,
+            })
+        },
     )?;
-    let sparse_indexes = decode_index_array(
-        obj.get("SparseIndexes"),
-        "SparseIndexes",
-        decode_sparse_index,
+    let gsis = decode_array(
+        obj.get("GlobalSecondaryIndexes"),
+        "GlobalSecondaryIndexes",
+        |v| {
+            let (name, key_schema, projection) = decode_secondary_entry(v, "GSI", &attr_defs)?;
+            Ok(GlobalSecondaryIndex {
+                name,
+                key_schema,
+                projection,
+            })
+        },
     )?;
-    let payload_indexes = decode_index_array(
-        obj.get("PayloadIndexes"),
-        "PayloadIndexes",
-        decode_payload_index,
-    )?;
-    let multi_vector_indexes = decode_index_array(
-        obj.get("MultiVectorIndexes"),
-        "MultiVectorIndexes",
-        decode_multi_vector_index,
-    )?;
-    let throughput = decode_throughput(obj.get("ProvisionedThroughput"))?;
+    let throughput = match obj.get("ProvisionedThroughput") {
+        None => ProvisionedThroughput::default(),
+        Some(raw) => {
+            let p = req_obj(raw, "ProvisionedThroughput")?;
+            ProvisionedThroughput {
+                read_capacity_units: p
+                    .get("ReadCapacityUnits")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                write_capacity_units: p
+                    .get("WriteCapacityUnits")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            }
+        }
+    };
     let spec = TableSpec {
         name: table_name.to_owned(),
         ownership: TableOwnership::default(),
         key_schema,
         lsis,
         gsis,
-        vector_indexes,
-        sparse_indexes,
-        payload_indexes,
-        multi_vector_indexes,
+        vector_indexes: decode_array(
+            obj.get("VectorIndexes"),
+            "VectorIndexes",
+            decode_vector_index,
+        )?,
+        sparse_indexes: decode_array(
+            obj.get("SparseIndexes"),
+            "SparseIndexes",
+            decode_sparse_index,
+        )?,
+        payload_indexes: decode_array(
+            obj.get("PayloadIndexes"),
+            "PayloadIndexes",
+            decode_payload_index,
+        )?,
+        multi_vector_indexes: decode_array(
+            obj.get("MultiVectorIndexes"),
+            "MultiVectorIndexes",
+            decode_multi_vector_index,
+        )?,
         ttl,
         throughput,
         created_at_ms: now_ms,
@@ -226,137 +285,41 @@ fn decode_definition(
     Ok(spec)
 }
 
-fn decode_lsis(
+fn decode_array<T>(
     raw: Option<&Value>,
-    attr_defs: &BTreeMap<String, AttributeType>,
-) -> Result<Vec<LocalSecondaryIndex>> {
-    let Some(raw_lsis) = raw else {
+    field: &str,
+    mut decode: impl FnMut(&Value) -> Result<T>,
+) -> Result<Vec<T>> {
+    let Some(val) = raw else {
         return Ok(Vec::new());
     };
-    let arr = raw_lsis
+    let arr = val
         .as_array()
-        .ok_or_else(|| Error::InvalidArgument("LocalSecondaryIndexes must be an array".into()))?;
-    let mut lsis = Vec::with_capacity(arr.len());
-    for entry in arr {
-        let e = entry
-            .as_object()
-            .ok_or_else(|| Error::InvalidArgument("LSI entry must be an object".into()))?;
-        let name = e
-            .get("IndexName")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::InvalidArgument("LSI requires IndexName".into()))?;
-        let lsi_ks = decode_key_schema(
-            e.get("KeySchema")
-                .ok_or_else(|| Error::InvalidArgument("LSI requires KeySchema".into()))?,
-            attr_defs,
-        )?;
-        let sort_key = lsi_ks.sort_key.ok_or_else(|| {
-            Error::InvalidArgument("LSI KeySchema requires RANGE sort key".into())
-        })?;
-        lsis.push(LocalSecondaryIndex {
-            name: name.to_owned(),
-            sort_key,
-            projection: decode_projection(e.get("Projection"))?,
-        });
-    }
-    Ok(lsis)
+        .ok_or_else(|| Error::InvalidArgument(format!("{field} must be an array").into()))?;
+    arr.iter().map(&mut decode).collect()
 }
 
-fn decode_gsis(
-    raw: Option<&Value>,
+fn decode_secondary_entry(
+    entry: &Value,
+    label: &str,
     attr_defs: &BTreeMap<String, AttributeType>,
-) -> Result<Vec<GlobalSecondaryIndex>> {
-    let Some(raw_gsis) = raw else {
-        return Ok(Vec::new());
-    };
-    let arr = raw_gsis
-        .as_array()
-        .ok_or_else(|| Error::InvalidArgument("GlobalSecondaryIndexes must be an array".into()))?;
-    let mut gsis = Vec::with_capacity(arr.len());
-    for entry in arr {
-        let e = entry
-            .as_object()
-            .ok_or_else(|| Error::InvalidArgument("GSI entry must be an object".into()))?;
-        let name = e
-            .get("IndexName")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::InvalidArgument("GSI requires IndexName".into()))?;
-        let ks = decode_key_schema(
-            e.get("KeySchema")
-                .ok_or_else(|| Error::InvalidArgument("GSI requires KeySchema".into()))?,
-            attr_defs,
-        )?;
-        gsis.push(GlobalSecondaryIndex {
-            name: name.to_owned(),
-            key_schema: ks,
-            projection: decode_projection(e.get("Projection"))?,
-        });
-    }
-    Ok(gsis)
-}
-
-fn decode_ttl(raw: Option<&Value>) -> Result<Option<TtlSpec>> {
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    let t = raw.as_object().ok_or_else(|| {
-        Error::InvalidArgument("TimeToLiveSpecification must be an object".into())
-    })?;
-    let attr_name = t
-        .get("AttributeName")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::InvalidArgument("TTL requires AttributeName".into()))?;
-    let enabled = t.get("Enabled").and_then(Value::as_bool).unwrap_or(true);
-    Ok(Some(TtlSpec {
-        attr_name: attr_name.to_owned(),
-        enabled,
-    }))
-}
-
-fn decode_throughput(raw: Option<&Value>) -> Result<ProvisionedThroughput> {
-    let Some(raw) = raw else {
-        return Ok(ProvisionedThroughput::default());
-    };
-    let p = raw
-        .as_object()
-        .ok_or_else(|| Error::InvalidArgument("ProvisionedThroughput must be an object".into()))?;
-    Ok(ProvisionedThroughput {
-        read_capacity_units: p
-            .get("ReadCapacityUnits")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        write_capacity_units: p
-            .get("WriteCapacityUnits")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-    })
+) -> Result<(String, KeySchema, Projection)> {
+    let e = req_obj(entry, &format!("{label} entry"))?;
+    let name = req_str(e, &["IndexName"], label)?.to_owned();
+    let ks = decode_key_schema(
+        e.get("KeySchema")
+            .ok_or_else(|| Error::InvalidArgument(format!("{label} requires KeySchema").into()))?,
+        attr_defs,
+    )?;
+    Ok((name, ks, decode_projection(e.get("Projection"))?))
 }
 
 fn decode_attr_definitions(val: Option<&Value>) -> Result<BTreeMap<String, AttributeType>> {
     let mut defs = BTreeMap::new();
-    let Some(raw) = val else {
-        return Ok(defs);
-    };
-    let arr = raw
-        .as_array()
-        .ok_or_else(|| Error::InvalidArgument("AttributeDefinitions must be an array".into()))?;
-    for entry in arr {
-        let obj = entry.as_object().ok_or_else(|| {
-            Error::InvalidArgument("AttributeDefinition must be an object".into())
-        })?;
-        let name = obj
-            .get("AttributeName")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::InvalidArgument("AttributeDefinition requires AttributeName".into())
-            })?;
-        let kind_str = obj
-            .get("AttributeType")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::InvalidArgument("AttributeDefinition requires AttributeType".into())
-            })?;
-        let kind = match kind_str {
+    for entry in decode_array(val, "AttributeDefinitions", |v| {
+        let obj = req_obj(v, "AttributeDefinition")?;
+        let name = req_str(obj, &["AttributeName"], "AttributeDefinition")?.to_owned();
+        let kind = match req_str(obj, &["AttributeType"], "AttributeDefinition")? {
             "S" => AttributeType::String,
             "N" => AttributeType::Number,
             "B" => AttributeType::Binary,
@@ -366,7 +329,9 @@ fn decode_attr_definitions(val: Option<&Value>) -> Result<BTreeMap<String, Attri
                 ));
             }
         };
-        defs.insert(name.to_owned(), kind);
+        Ok((name, kind))
+    })? {
+        defs.insert(entry.0, entry.1);
     }
     Ok(defs)
 }
@@ -375,26 +340,14 @@ fn decode_key_schema(val: &Value, defs: &BTreeMap<String, AttributeType>) -> Res
     let arr = val
         .as_array()
         .ok_or_else(|| Error::InvalidArgument("KeySchema must be an array".into()))?;
-    let mut hash_attr = None;
-    let mut range_attr = None;
+    let (mut hash_attr, mut range_attr) = (None, None);
     for entry in arr {
-        let obj = entry
-            .as_object()
-            .ok_or_else(|| Error::InvalidArgument("KeySchemaElement must be an object".into()))?;
-        let name = obj
-            .get("AttributeName")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::InvalidArgument("KeySchemaElement requires AttributeName".into())
-            })?;
-        let key_type = obj
-            .get("KeyType")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::InvalidArgument("KeySchemaElement requires KeyType".into()))?;
-        let kind = defs.get(name).copied().unwrap_or(AttributeType::String);
+        let obj = req_obj(entry, "KeySchemaElement")?;
+        let name = req_str(obj, &["AttributeName"], "KeySchemaElement")?;
+        let key_type = req_str(obj, &["KeyType"], "KeySchemaElement")?;
         let attr = KeyAttribute {
             name: name.to_owned(),
-            kind,
+            kind: defs.get(name).copied().unwrap_or(AttributeType::String),
         };
         match key_type {
             "HASH" => hash_attr = Some(attr),
@@ -418,14 +371,8 @@ fn decode_projection(val: Option<&Value>) -> Result<Projection> {
     let Some(raw) = val else {
         return Ok(Projection::All);
     };
-    let obj = raw
-        .as_object()
-        .ok_or_else(|| Error::InvalidArgument("Projection must be an object".into()))?;
-    match obj
-        .get("ProjectionType")
-        .and_then(Value::as_str)
-        .unwrap_or("ALL")
-    {
+    let obj = req_obj(raw, "Projection")?;
+    match first_str(obj, &["ProjectionType"]).unwrap_or("ALL") {
         "ALL" => Ok(Projection::All),
         "KEYS_ONLY" => Ok(Projection::KeysOnly),
         "INCLUDE" => {
@@ -450,64 +397,323 @@ fn decode_projection(val: Option<&Value>) -> Result<Projection> {
     }
 }
 
-fn decode_index_array<T>(
-    raw: Option<&Value>,
-    field: &str,
-    decode: fn(&Value) -> Result<T>,
-) -> Result<Vec<T>> {
-    let Some(val) = raw else {
-        return Ok(Vec::new());
-    };
-    let arr = val
-        .as_array()
-        .ok_or_else(|| Error::InvalidArgument(format!("{field} must be an array").into()))?;
-    arr.iter().map(decode).collect()
-}
-
-pub(super) fn first_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|k| obj.get(*k).and_then(Value::as_str))
-}
-
 fn decode_vector_index(val: &Value) -> Result<VectorIndexSpec> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| Error::InvalidArgument("VectorIndex must be an object".into()))?;
-    let name = obj
-        .get("IndexName")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::InvalidArgument("VectorIndex requires IndexName".into()))?;
-    let vector_attr = obj
-        .get("VectorAttribute")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::InvalidArgument("VectorIndex requires VectorAttribute".into()))?;
-    let dim_u64 = obj
-        .get("Dimension")
-        .and_then(Value::as_u64)
+    let obj = req_obj(val, "VectorIndex")?;
+    let dim_u64 = first_u64(obj, &["Dimension"])
         .ok_or_else(|| Error::InvalidArgument("VectorIndex requires Dimension".into()))?;
-    let dimension = u16::try_from(dim_u64)
-        .map_err(|_| Error::InvalidArgument("VectorIndex Dimension exceeds u16".into()))?;
-    let metric = obj
-        .get("DistanceMetric")
-        .and_then(Value::as_str)
-        .map(str::parse::<DistanceMetric>)
-        .transpose()?
-        .unwrap_or(DistanceMetric::Cosine);
-    let quantization = obj
-        .get("Quantization")
-        .and_then(Value::as_str)
-        .map(str::parse::<QuantizationKind>)
-        .transpose()?
-        .unwrap_or(QuantizationKind::Float32);
-    let nlist_u64 = obj.get("Nlist").and_then(Value::as_u64).unwrap_or(16);
-    let nlist = u16::try_from(nlist_u64)
-        .map_err(|_| Error::InvalidArgument("VectorIndex Nlist exceeds u16".into()))?;
     Ok(VectorIndexSpec {
-        name: name.to_owned(),
-        vector_attr: vector_attr.to_owned(),
-        dimension,
-        metric,
-        quantization,
-        nlist,
+        name: req_str(obj, &["IndexName"], "VectorIndex")?.to_owned(),
+        vector_attr: req_str(obj, &["VectorAttribute"], "VectorIndex")?.to_owned(),
+        dimension: u16_checked(dim_u64, "VectorIndex", "Dimension")?,
+        metric: first_str(obj, &["DistanceMetric"])
+            .map(str::parse::<DistanceMetric>)
+            .transpose()?
+            .unwrap_or(DistanceMetric::Cosine),
+        quantization: first_str(obj, &["Quantization"])
+            .map(str::parse::<QuantizationKind>)
+            .transpose()?
+            .unwrap_or(QuantizationKind::Float32),
+        nlist: u16_checked(
+            first_u64(obj, &["Nlist"]).unwrap_or(16),
+            "VectorIndex",
+            "Nlist",
+        )?,
     })
+}
+
+fn decode_sparse_index(val: &Value) -> Result<SparseIndexSpec> {
+    let obj = req_obj(val, "SparseIndex")?;
+    let metric = if let Some(m_obj) = obj.get("Metric").and_then(Value::as_object) {
+        if let Some(bm25) = m_obj
+            .get("Bm25")
+            .or_else(|| m_obj.get("BM25"))
+            .and_then(Value::as_object)
+        {
+            parse_bm25_params(bm25)?
+        } else if m_obj.contains_key("DotProduct") || m_obj.contains_key("DOT_PRODUCT") {
+            SparseMetric::DotProduct
+        } else {
+            return Err(Error::InvalidArgument(
+                "unsupported SparseIndex Metric object".into(),
+            ));
+        }
+    } else {
+        let tag = first_str(obj, &["Metric", "SparseMetric", "metric"]).unwrap_or("BM25");
+        match parse_sparse_metric_tag(tag)? {
+            SparseMetric::Bm25 { .. } => parse_bm25_params(obj)?,
+            SparseMetric::DotProduct => SparseMetric::DotProduct,
+        }
+    };
+    let tok_raw = first_str(obj, &["Tokenizer", "TokenizerMode", "tokenizer"])
+        .unwrap_or("UNICODE_WORD_CJK_2GRAM");
+    Ok(SparseIndexSpec {
+        name: req_str(obj, &["IndexName", "index_name"], "SparseIndex")?.to_owned(),
+        attribute: req_str(
+            obj,
+            &["Attribute", "SparseAttribute", "AttributeName", "attribute"],
+            "SparseIndex",
+        )?
+        .to_owned(),
+        metric,
+        tokenizer: parse_sparse_tokenizer(tok_raw)?,
+    })
+}
+
+fn parse_bm25_params(obj: &Map<String, Value>) -> Result<SparseMetric> {
+    Ok(SparseMetric::Bm25 {
+        k1_millis: u16_checked(
+            first_u64(obj, &["K1Millis", "k1_millis"]).unwrap_or(1200),
+            "SparseIndex",
+            "K1Millis",
+        )?,
+        b_millis: u16_checked(
+            first_u64(obj, &["BMillis", "b_millis"]).unwrap_or(750),
+            "SparseIndex",
+            "BMillis",
+        )?,
+    })
+}
+
+fn decode_payload_index(val: &Value) -> Result<PayloadIndexSpec> {
+    let obj = req_obj(val, "PayloadIndex")?;
+    Ok(PayloadIndexSpec {
+        name: req_str(obj, &["IndexName", "index_name"], "PayloadIndex")?.to_owned(),
+        attribute: req_str(
+            obj,
+            &[
+                "Attribute",
+                "PayloadAttribute",
+                "AttributeName",
+                "attribute",
+            ],
+            "PayloadIndex",
+        )?
+        .to_owned(),
+        field_type: parse_payload_field_type(req_str(
+            obj,
+            &["FieldType", "field_type"],
+            "PayloadIndex",
+        )?)?,
+    })
+}
+
+fn decode_multi_vector_index(val: &Value) -> Result<MultiVectorIndexSpec> {
+    let obj = req_obj(val, "MultiVectorIndex")?;
+    let dim_u64 = first_u64(obj, &["Dimensions", "Dimension", "dimensions"])
+        .ok_or_else(|| Error::InvalidArgument("MultiVectorIndex requires Dimensions".into()))?;
+    Ok(MultiVectorIndexSpec {
+        name: req_str(obj, &["IndexName", "index_name"], "MultiVectorIndex")?.to_owned(),
+        attribute: req_str(
+            obj,
+            &[
+                "Attribute",
+                "MultiVectorAttribute",
+                "VectorAttribute",
+                "AttributeName",
+                "attribute",
+            ],
+            "MultiVectorIndex",
+        )?
+        .to_owned(),
+        dimensions: u16_checked(dim_u64, "MultiVectorIndex", "Dimensions")?,
+        metric: first_str(obj, &["DistanceMetric", "metric"])
+            .map(parse_multi_vector_metric)
+            .transpose()?
+            .unwrap_or(DistanceMetric::Cosine),
+        compression: first_str(obj, &["Compression", "Quantization", "compression"])
+            .map(str::parse::<QuantizationKind>)
+            .transpose()?
+            .unwrap_or(QuantizationKind::Float32),
+    })
+}
+
+// -- Encoders (`TableDescription` & `CreateTable`) ---------------------------
+
+const fn attr_type_tag(kind: AttributeType) -> &'static str {
+    match kind {
+        AttributeType::String => "S",
+        AttributeType::Number => "N",
+        AttributeType::Binary => "B",
+    }
+}
+
+fn encode_key_schema(pk_name: &str, sk_name: Option<&str>) -> Vec<Value> {
+    let mut out = vec![json!({ "AttributeName": pk_name, "KeyType": "HASH" })];
+    if let Some(sk) = sk_name {
+        out.push(json!({ "AttributeName": sk, "KeyType": "RANGE" }));
+    }
+    out
+}
+
+fn encode_projection(proj: &Projection) -> Value {
+    match proj {
+        Projection::All => json!({ "ProjectionType": "ALL" }),
+        Projection::KeysOnly => json!({ "ProjectionType": "KEYS_ONLY" }),
+        Projection::Include(attrs) => {
+            json!({ "ProjectionType": "INCLUDE", "NonKeyAttributes": attrs })
+        }
+    }
+}
+
+fn set_if_nonempty<T>(desc: &mut Value, key: &str, items: &[T], encode: impl Fn(&T) -> Value) {
+    if !items.is_empty() {
+        desc[key] = Value::Array(items.iter().map(encode).collect());
+    }
+}
+
+/// Encode a `TableSchema` as a DynamoDB JSON 1.0 `TableDescription` payload.
+pub fn encode_table_description(
+    schema: &TableSchema,
+    partition_count: usize,
+    status: &str,
+    region: &str,
+) -> Value {
+    let mut desc = encode_definition(&schema.clone().into());
+    desc["TableId"] = json!(schema.id.get());
+    desc["TableStatus"] = json!(status);
+    desc["CreationDateTime"] = json!((schema.created_at_ms as f64) / 1000.0);
+    desc["PartitionCount"] = json!(partition_count);
+    if let Some(stream) = &schema.stream_specification {
+        let mut spec = json!({ "StreamEnabled": stream.enabled });
+        if let Some(view_type) = stream.view_type {
+            spec["StreamViewType"] = json!(view_type);
+        }
+        desc["StreamSpecification"] = spec;
+        if stream.enabled {
+            let label = stream.label();
+            let arn = crate::authz::Arn::table(region, "root", &schema.name).to_aws_arn();
+            desc["LatestStreamArn"] = json!(format!("{arn}/stream/{label}"));
+            desc["LatestStreamLabel"] = json!(label);
+        }
+    } else {
+        desc["StreamSpecification"] = json!({ "StreamEnabled": false });
+    }
+    if let Some(ttl) = &schema.ttl {
+        desc["TimeToLiveDescription"] = json!({
+            "AttributeName": ttl.attr_name,
+            "TimeToLiveStatus": if ttl.enabled { "ENABLED" } else { "DISABLED" },
+        });
+    }
+    desc
+}
+
+/// Shared id-less DynamoDB request fields, without catalog-assigned identity.
+pub fn encode_create_table(schema: &TableSpec) -> Value {
+    let mut desc = encode_definition(schema);
+    if let Some(ttl) = &schema.ttl {
+        desc["TimeToLiveSpecification"] =
+            json!({ "AttributeName": ttl.attr_name, "Enabled": ttl.enabled });
+    }
+    if let Some(stream) = &schema.stream_specification {
+        desc["StreamSpecification"] = json!({ "StreamEnabled": stream.enabled });
+        if let Some(view) = stream.view_type {
+            desc["StreamSpecification"]["StreamViewType"] = json!(view);
+        }
+    }
+    desc
+}
+
+fn encode_definition(schema: &TableSpec) -> Value {
+    let mut defs: BTreeMap<&str, &'static str> = BTreeMap::new();
+    let key_attrs = std::iter::once(&schema.key_schema.partition_key)
+        .chain(&schema.key_schema.sort_key)
+        .chain(schema.lsis.iter().map(|l| &l.sort_key))
+        .chain(schema.gsis.iter().flat_map(|g| {
+            std::iter::once(&g.key_schema.partition_key).chain(&g.key_schema.sort_key)
+        }));
+    for attr in key_attrs {
+        defs.insert(attr.name.as_str(), attr_type_tag(attr.kind));
+    }
+    let attr_defs_json: Vec<Value> = defs
+        .into_iter()
+        .map(|(name, kind)| json!({ "AttributeName": name, "AttributeType": kind }))
+        .collect();
+    let mut desc = json!({
+        "TableName": schema.name,
+        "KeySchema": encode_key_schema(
+            &schema.key_schema.partition_key.name,
+            schema.key_schema.sort_key.as_ref().map(|s| s.name.as_str()),
+        ),
+        "AttributeDefinitions": attr_defs_json,
+        "ProvisionedThroughput": {
+            "ReadCapacityUnits": schema.throughput.read_capacity_units,
+            "WriteCapacityUnits": schema.throughput.write_capacity_units,
+        },
+    });
+    set_if_nonempty(&mut desc, "LocalSecondaryIndexes", &schema.lsis, |l| {
+        json!({
+            "IndexName": l.name,
+            "KeySchema": encode_key_schema(&schema.key_schema.partition_key.name, Some(l.sort_key.name.as_str())),
+            "Projection": encode_projection(&l.projection),
+        })
+    });
+    set_if_nonempty(&mut desc, "GlobalSecondaryIndexes", &schema.gsis, |g| {
+        json!({
+            "IndexName": g.name,
+            "KeySchema": encode_key_schema(
+                &g.key_schema.partition_key.name,
+                g.key_schema.sort_key.as_ref().map(|s| s.name.as_str()),
+            ),
+            "Projection": encode_projection(&g.projection),
+        })
+    });
+    set_if_nonempty(&mut desc, "VectorIndexes", &schema.vector_indexes, |v| {
+        json!({
+            "IndexName": v.name,
+            "VectorAttribute": v.vector_attr,
+            "Dimension": v.dimension,
+            "DistanceMetric": format!("{:?}", v.metric).to_ascii_uppercase(),
+            "Quantization": format!("{:?}", v.quantization),
+            "Nlist": v.nlist,
+        })
+    });
+    set_if_nonempty(&mut desc, "SparseIndexes", &schema.sparse_indexes, |s| {
+        let mut item = json!({
+            "IndexName": s.name,
+            "Attribute": s.attribute,
+            "Tokenizer": match s.tokenizer {
+                SparseTokenizerMode::UnicodeWordCjk2Gram => "UNICODE_WORD_CJK_2GRAM",
+                SparseTokenizerMode::PreTokenizedSparse => "PRE_TOKENIZED_SPARSE",
+            },
+        });
+        match s.metric {
+            SparseMetric::Bm25 {
+                k1_millis,
+                b_millis,
+            } => {
+                item["Metric"] = Value::String("BM25".into());
+                item["K1Millis"] = Value::from(k1_millis);
+                item["BMillis"] = Value::from(b_millis);
+            }
+            SparseMetric::DotProduct => item["Metric"] = Value::String("DOT_PRODUCT".into()),
+        }
+        item
+    });
+    set_if_nonempty(&mut desc, "PayloadIndexes", &schema.payload_indexes, |p| {
+        json!({
+            "IndexName": p.name,
+            "Attribute": p.attribute,
+            "FieldType": match p.field_type {
+                PayloadFieldType::Keyword => "KEYWORD",
+                PayloadFieldType::Numeric => "NUMERIC",
+                PayloadFieldType::Bool => "BOOL",
+                PayloadFieldType::TagSet => "TAG_SET",
+            },
+        })
+    });
+    set_if_nonempty(
+        &mut desc,
+        "MultiVectorIndexes",
+        &schema.multi_vector_indexes,
+        |m| {
+            json!({
+                "IndexName": m.name,
+                "Attribute": m.attribute,
+                "Dimensions": m.dimensions,
+                "DistanceMetric": format!("{:?}", m.metric).to_ascii_uppercase(),
+                "Compression": format!("{:?}", m.compression),
+            })
+        },
+    );
+    desc
 }

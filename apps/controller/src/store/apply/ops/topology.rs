@@ -18,7 +18,7 @@ use contracts::{
 // Read through the write transaction so earlier commands in the same Raft
 // batch are visible. A published snapshot can still predate those commands.
 fn validate_activation(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     gate: &ClusterFeatureGate,
 ) -> ApplyResult<()> {
     let floor = semver::Version::parse(&gate.min_node_version)
@@ -65,7 +65,7 @@ fn validate_activation(
 }
 
 pub(super) fn apply_update_feature_gate(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     gate: ClusterFeatureGate,
     audit: AuditInput,
@@ -103,7 +103,7 @@ pub(super) fn apply_update_feature_gate(
 }
 
 pub(super) fn apply_upsert_external_auth(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     request: contracts::ops::ControllerExternalAuthUpsertReq,
     audit: AuditInput,
@@ -128,7 +128,7 @@ pub(super) fn apply_upsert_external_auth(
 }
 
 pub(super) fn apply_rotate_scim_token(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: RotateScimTokenCmd,
 ) -> ApplyResult {
@@ -154,7 +154,7 @@ pub(super) fn apply_rotate_scim_token(
 }
 
 fn save_external_auth(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     config: crate::store::StoredExternalAuthConfig,
     audit: AuditInput,

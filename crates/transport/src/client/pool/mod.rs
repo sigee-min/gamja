@@ -5,12 +5,9 @@
 //! - Dynamic topology/TLS updates pushed by the Slice 5B `gamja-controller` discovery watcher
 //!   and background certificate renewal loop without restarting gateways or `gamja-console`.
 //!
-//! Also provides [`PooledObjectClient`], [`PooledFilesClient`],
-//! [`PooledCatalogClient`], [`PooledAgentClient`], and [`PooledTableClient`] wrappers that
-//! cache active HTTP/1.1 keep-alive clients per pool generation and transparently rebuild on
-//! endpoint failover, partition split, or live mTLS certificate renewal.
+//! Clients bound to an [`AgentPool`] resolve live keep-alive peer connections per invocation
+//! and transparently follow endpoint failover, partition split, or live mTLS certificate renewal.
 
-mod cache;
 mod clients;
 mod direct;
 #[cfg(test)]
@@ -32,10 +29,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub use super::pool_wrappers::{
-    PooledAgentClient, PooledCatalogClient, PooledFilesClient, PooledObjectClient,
-};
-pub(super) use cache::{CachedClient, resolve_cached};
 pub use direct::DirectPeerPool;
 
 /// Discovered or statically pinned `gamja-agent:7000` endpoint descriptor.
@@ -482,11 +475,6 @@ impl AgentPool {
                 .insert(address, (generation, Arc::clone(&conn)));
         }
         Ok((*conn).clone())
-    }
-
-    #[cfg(test)]
-    pub(in crate::client) fn peer_connection_cache_len(&self) -> usize {
-        self.inner.peer_connections.len()
     }
 }
 

@@ -4,7 +4,7 @@ use contracts::{BlobPort, NamespacePort};
 use std::io::Cursor;
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    pub(crate) fn admit_intent(tx: &kv::WriteTransaction<'_>) -> Result<()> {
+    pub(crate) fn admit_intent(tx: &volume::kv::WriteTransaction<'_>) -> Result<()> {
         let pending = tx
             .open_table(PREPARING)
             .map_err(backend)?

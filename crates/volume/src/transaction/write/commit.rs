@@ -1,14 +1,137 @@
-use super::{
-    Transaction,
-    writer::{AppendedPageBudgetExceeded, Writer},
-};
+use super::super::read::CommittedPageReader;
+use super::Transaction;
 use crate::{
-    Error, Result,
+    Address, Error, PAGE_BYTES, Result, Store,
+    device::Group,
     fault::{WritePhase, must_fence},
+    page::{PageRead, PageWrite},
     telemetry::Stage,
     tree::Mutation,
 };
-use std::sync::atomic::Ordering;
+use std::{path::Path, sync::atomic::Ordering, time::Duration};
+
+/// Definite rejection before durable approval or after rolling back local CoW.
+/// `pages_needed` is the first rejected page count for local CoW and the
+/// layout-independent upper bound for replicated approval.
+#[derive(Debug)]
+pub struct AppendedPageBudgetExceeded {
+    pub pages_needed: usize,
+    pub limit: usize,
+}
+
+impl std::fmt::Display for AppendedPageBudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "raw write batch exceeds appended-page budget (checked {} pages against limit {})",
+            self.pages_needed, self.limit
+        )
+    }
+}
+
+impl std::error::Error for AppendedPageBudgetExceeded {}
+
+impl AppendedPageBudgetExceeded {
+    pub fn from_error(error: &Error) -> Option<&Self> {
+        match error {
+            Error::Backend(cause) => cause.downcast_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn into_resource_exhausted(error: Error) -> Error {
+        if let Some(budget) = Self::from_error(&error) {
+            Error::resource_exhausted(budget.to_string())
+        } else {
+            error
+        }
+    }
+}
+
+pub(super) fn appended_budget_exhausted() -> Error {
+    Error::resource_exhausted("raw write payload exceeds appended-byte budget")
+}
+
+pub(super) fn count_append(
+    current: &mut usize,
+    bytes: usize,
+    limit: usize,
+    rejected: impl FnOnce() -> Error,
+) -> Result<()> {
+    let next = current
+        .checked_add(bytes)
+        .filter(|bytes| *bytes <= limit)
+        .ok_or_else(rejected)?;
+    *current = next;
+    Ok(())
+}
+
+pub(super) struct Writer<'a> {
+    pub group: &'a mut Group,
+    pub committed: CommittedPageReader<'a>,
+    pub appended: &'a mut usize,
+    pub limit: usize,
+}
+
+impl PageRead for Writer<'_> {
+    fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
+        if self.committed.reader.committed_page_candidate(address)? {
+            self.committed.read_page(address)
+        } else {
+            // New pages can be read during root collapse/key comparison, but remain unACKed.
+            self.group.read_page(address)
+        }
+    }
+
+    fn read_verified_page(&self, address: Address) -> Result<crate::page::VerifiedPage> {
+        if self.committed.reader.committed_page_candidate(address)? {
+            self.committed.read_verified_page(address)
+        } else {
+            self.group.read_verified_page(address)
+        }
+    }
+}
+
+impl PageWrite for Writer<'_> {
+    fn append_page(&mut self, page: &[u8; PAGE_BYTES]) -> Result<Address> {
+        let pages_needed = *self.appended / PAGE_BYTES + 1;
+        count_append(self.appended, PAGE_BYTES, self.limit, || {
+            Error::backend(AppendedPageBudgetExceeded {
+                pages_needed,
+                limit: self.limit / PAGE_BYTES,
+            })
+        })?;
+        self.group.append_page(page)
+    }
+}
+
+impl Store {
+    pub fn join_online_image(&self, path: impl AsRef<Path>, capacity: u64) -> Result<u32> {
+        self.begin_write_wait(Duration::from_secs(2))?
+            .geometry(|group| group.join_image(path, capacity))
+    }
+
+    pub fn join_online_blank_device(&self, path: impl AsRef<Path>) -> Result<u32> {
+        if self.inner.lock_group()?.member_at(path.as_ref())?.is_some() {
+            return self
+                .begin_write_wait(Duration::from_secs(2))?
+                .geometry(|group| group.join_blank_device(path));
+        }
+        let device = Group::verify_blank_device(path.as_ref())?;
+        self.begin_write_wait(Duration::from_secs(2))?
+            .geometry(|group| group.join_verified_device(device))
+    }
+
+    pub fn grow_online_device(&self, id: u32) -> Result<u64> {
+        self.begin_write_wait(Duration::from_secs(2))?
+            .geometry(|group| group.grow_device(id))
+    }
+
+    pub fn grow_online_image(&self, id: u32, capacity: u64) -> Result<u64> {
+        self.begin_write_wait(Duration::from_secs(2))?
+            .geometry(|group| group.grow_image(id, capacity))
+    }
+}
 
 impl Transaction<'_> {
     fn apply_mutations(&mut self, borrowed: Option<&[Mutation<'_>]>, limit: usize) -> Result<()> {
@@ -25,11 +148,13 @@ impl Transaction<'_> {
                 &own
             }
         };
-        let committed = self.group.snapshot_reader()?;
+        let committed = CommittedPageReader {
+            reader: self.group.snapshot_reader()?,
+            inner: self.inner,
+        };
         let mut writer = Writer {
             group: &mut self.group,
             committed,
-            inner: self.inner,
             appended: &mut self.appended_bytes,
             limit,
         };
@@ -212,6 +337,23 @@ impl Transaction<'_> {
     pub fn abort(mut self) -> Result<()> {
         self.rollback()
     }
+
+    fn geometry<T>(mut self, operation: impl FnOnce(&mut Group) -> Result<T>) -> Result<T> {
+        let root = self.group.root();
+        let id = self.group.id();
+        let result = operation(&mut self.group);
+        if self.group.is_fenced() || self.group.root() != root || self.group.id() != id {
+            self.inner.fenced.store(true, Ordering::Release);
+            return Err(Error::OutcomeUnknown(
+                "geometry expansion fenced; reopen authoritative members".into(),
+            ));
+        }
+        if result.is_ok() {
+            self.closed = true;
+            return self.inner.finish_online_commit(&self.group, result, None);
+        }
+        result
+    }
     fn rollback(&mut self) -> Result<()> {
         if self.closed {
             return Ok(());
@@ -226,8 +368,6 @@ impl Transaction<'_> {
         }
     }
 }
-#[cfg(test)]
-mod page_budget_tests;
 
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {

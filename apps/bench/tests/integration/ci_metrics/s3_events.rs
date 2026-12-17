@@ -3,10 +3,10 @@ use contracts::{
     object_meta::{ObjectMeta, S3_METADATA_VERSION, encode},
     s3_events::S3EventSubscriberLookup,
 };
-use kv::Database;
-use metadata::MetadataStore;
+use filesystem::metadata::MetadataStore;
 use model::{ChunkId, DatasetId, ObjectCondition, PreparedReceipt, PublicationRequest, Result};
 use std::sync::Arc;
+use volume::kv::Database;
 
 struct Subscribers;
 

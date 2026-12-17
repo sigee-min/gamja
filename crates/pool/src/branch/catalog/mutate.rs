@@ -4,10 +4,8 @@
 use super::{
     BranchStore,
     history_pins::{fork_timestamp_op, release_pins, stage_pins},
-    query::{
-        check_table_scope_branchable, read_internal_state_snap, read_main_last_write_gen_snap,
-    },
-    record_main_preimage_ops,
+    query::check_table_scope_branchable,
+    read_main_last_write_gen_snap, record_main_preimage_ops,
 };
 use crate::{
     SCAN_PAGE,
@@ -208,7 +206,8 @@ impl BranchStore {
             return Err(Error::conflict("table fork incarnation changed"));
         }
         let meta = get_branch_from_snapshot(&snap, &req.branch_id)?;
-        let state = read_internal_state_snap(&snap, &req.branch_id, meta.base_generation)?;
+        let state =
+            branch::view::read_branch_state_snap(&snap, &req.branch_id)?.unwrap_or_default();
         if meta.created_at_ms != created_ms
             || meta.status != BranchStatus::Active
             || meta.scope != req.scope
@@ -218,8 +217,9 @@ impl BranchStore {
             return Err(Error::conflict("table fork changed"));
         }
         if let Some(parent) = req.parent_branch.as_ref().filter(|p| !p.is_main()) {
-            let parent_meta = get_branch_from_snapshot(&snap, parent)?;
-            if read_internal_state_snap(&snap, parent, parent_meta.base_generation)?
+            let _ = get_branch_from_snapshot(&snap, parent)?;
+            if branch::view::read_branch_state_snap(&snap, parent)?
+                .unwrap_or_default()
                 .last_overlay_gen
                 != state.base_target_overlay_gen
             {
@@ -278,179 +278,162 @@ impl BranchStore {
         // and committing the pin transaction so no concurrent small PUT or block write can ever
         // observe stale `ABSENT` or bypass `MetadataStore` COW history.
         self.pin_cache.note_pin_created();
-        if let Err(err) = self.settle_pending_before_snapshot() {
-            self.pin_cache.note_pin_deleted();
-            return Err(err);
-        }
-        let _catalog_guard = lock_catalog();
-        if let Err(err) = self.check_admission(hold).and_then(|()| check_local()) {
-            self.pin_cache.note_pin_deleted();
-            return Err(err);
-        }
-        let _parent_guard = req
-            .parent_branch
-            .as_ref()
-            .filter(|parent| !parent.is_main())
-            .map(lock_overlay);
-        // Serialize fork cut + pin publication against concurrent table main writers
-        // holding `pins.table_writer()`, so no concurrent write can commit after this
-        // fork's `base_generation` without observing the new pin and staging history.
-        let _frontier = self.pin_cache.exclusive_frontier();
-        let snap = match self.store.snapshot() {
-            Ok(s) => s,
-            Err(err) => {
-                self.pin_cache.note_pin_deleted();
-                return Err(err);
-            }
-        };
-        if let Err(err) = check_table_scope_branchable(&snap, &req.scope) {
-            self.pin_cache.note_pin_deleted();
-            return Err(err);
-        }
-        let stamp_key = BranchReservation::stamp_key(&req.branch_id);
-        let previous = snap.get_with(&stamp_key, BranchReservation::decode)?;
-        if let Err(e) = BranchReservation::check_install(&req.branch_id, previous.as_ref(), hold) {
-            self.pin_cache.note_pin_deleted();
-            return Err(e);
-        }
-        let now_ms = timestamp();
-        let resolved_as_of_gen = match req.as_of {
-            Some(AsOfPoint::Generation(g)) => {
-                match resolve_as_of_snapshot(&snap, AsOfPoint::Generation(g)) {
-                    Ok(v) => Some(v),
-                    Err(err) => {
-                        self.pin_cache.note_pin_deleted();
-                        return Err(err);
-                    }
+        let result = (|| {
+            self.settle_pending_before_snapshot()?;
+            let _catalog_guard = lock_catalog();
+            self.check_admission(hold)?;
+            check_local()?;
+            let _parent_guard = req
+                .parent_branch
+                .as_ref()
+                .filter(|parent| !parent.is_main())
+                .map(lock_overlay);
+            // Serialize fork cut + pin publication against concurrent table main writers
+            // holding `pins.table_writer()`, so no concurrent write can commit after this
+            // fork's `base_generation` without observing the new pin and staging history.
+            let _frontier = self.pin_cache.exclusive_frontier();
+            let snap = self.store.snapshot()?;
+            check_table_scope_branchable(&snap, &req.scope)?;
+            let stamp_key = BranchReservation::stamp_key(&req.branch_id);
+            let previous = snap.get_with(&stamp_key, BranchReservation::decode)?;
+            BranchReservation::check_install(&req.branch_id, previous.as_ref(), hold)?;
+            let now_ms = timestamp();
+            let resolved_as_of_gen = match req.as_of {
+                Some(point @ (AsOfPoint::Generation(_) | AsOfPoint::TimestampMs(_))) => {
+                    Some(resolve_as_of_snapshot(&snap, point)?)
                 }
-            }
-            Some(AsOfPoint::TimestampMs(ts)) => {
-                match resolve_as_of_snapshot(&snap, AsOfPoint::TimestampMs(ts)) {
-                    Ok(v) => Some(v),
-                    Err(err) => {
-                        self.pin_cache.note_pin_deleted();
-                        return Err(err);
-                    }
-                }
-            }
-            Some(AsOfPoint::Latest) | None => None,
-        };
-        let meta_key = keys::branch_meta_key(&req.branch_id);
-        if snap.get_with(&meta_key, |_| Ok(()))?.is_some() {
-            self.pin_cache.note_pin_deleted();
-            return Err(Error::Conflict(
-                format!("branch '{}' already exists", req.branch_id).into(),
-            ));
-        }
-        let (parent_base_gen, base_target_overlay_gen) =
-            match validate_parent_chain_in_snap(&snap, req.parent_branch.as_ref()) {
-                Ok(v) => v,
-                Err(err) => {
-                    self.pin_cache.note_pin_deleted();
-                    return Err(err);
-                }
+                Some(AsOfPoint::Latest) | None => None,
             };
-        let initialize_children = branch::view::initialize_child_index(&snap)?;
-        let current_gen = snap.generation().max(read_main_last_write_gen_snap(&snap)?);
-        let base_generation = match resolved_as_of_gen {
-            Some(g) => g,
-            None => parent_base_gen.unwrap_or(current_gen),
-        };
-        let base_timestamp_ms = match req.as_of {
-            Some(AsOfPoint::TimestampMs(ts)) => ts,
-            _ => catalog_timestamp(&snap, now_ms)?,
-        };
-        let base_main_write_gen = read_main_last_write_gen_snap(&snap)?.min(base_generation);
-        let stamp_marker = branch::should_stamp_ready_marker(&snap)?;
-        drop(snap);
-
-        let branch_ref = BranchRef {
-            branch_id: req.branch_id.clone(),
-            parent_branch: req.parent_branch.clone(),
-            scope: req.scope.clone(),
-            base_generation,
-            base_timestamp_ms,
-            created_at_ms: now_ms,
-            overlay_key_count: 0,
-            status: BranchStatus::Active,
-            owner: req.owner.clone(),
-        };
-        let encoded_ref = encode_branch_ref(&branch_ref)?;
-        let state = State {
-            base_main_write_gen,
-            base_target_overlay_gen,
-            last_overlay_gen: 0,
-        };
-        let encoded_state = state.encode().to_vec();
-        // The branch pin owns this cut. Publishing it in the shared timestamp
-        // index would retain main history even after the branch is deleted.
-        let mut ops = Vec::with_capacity(5);
-        // Only a fresh cut of main describes main at the creation time.
-        if parent_base_gen.is_none() && resolved_as_of_gen.is_none() {
-            // A replica's physical store generation may trail this fork. Replicate
-            // the lower bound with the pin so its first checkpoint cannot land
-            // at or below the cut. COW apply takes the max with its local frontier.
-            if dataset.is_some() && self.runtime.is_some() {
-                ops.push(OwnedKvOp::Put(
-                    keys::MAIN_LAST_GEN.to_vec(),
-                    base_generation.to_be_bytes().to_vec(),
+            let meta_key = keys::branch_meta_key(&req.branch_id);
+            if snap.get_with(&meta_key, |_| Ok(()))?.is_some() {
+                return Err(Error::Conflict(
+                    format!("branch '{}' already exists", req.branch_id).into(),
                 ));
             }
-            ops.push(fork_timestamp_op(&branch_ref));
+            let (parent_base_gen, base_target_overlay_gen) =
+                validate_parent_chain_in_snap(&snap, req.parent_branch.as_ref())?;
+            let initialize_children = branch::view::initialize_child_index(&snap)?;
+            let current_gen = snap.generation().max(read_main_last_write_gen_snap(&snap)?);
+            let base_generation =
+                resolved_as_of_gen.unwrap_or_else(|| parent_base_gen.unwrap_or(current_gen));
+            let base_timestamp_ms = match req.as_of {
+                Some(AsOfPoint::TimestampMs(ts)) => ts,
+                _ => catalog_timestamp(&snap, now_ms)?,
+            };
+            let base_main_write_gen = read_main_last_write_gen_snap(&snap)?.min(base_generation);
+            let stamp_marker = branch::should_stamp_ready_marker(&snap)?;
+            drop(snap);
+
+            let branch_ref = BranchRef {
+                branch_id: req.branch_id.clone(),
+                parent_branch: req.parent_branch.clone(),
+                scope: req.scope.clone(),
+                base_generation,
+                base_timestamp_ms,
+                created_at_ms: now_ms,
+                overlay_key_count: 0,
+                status: BranchStatus::Active,
+                owner: req.owner.clone(),
+            };
+            let state = State {
+                base_main_write_gen,
+                base_target_overlay_gen,
+                last_overlay_gen: 0,
+            };
+            let mut ops = Vec::with_capacity(6);
+            // Only a fresh cut of main describes main at the creation time.
+            if parent_base_gen.is_none() && resolved_as_of_gen.is_none() {
+                if dataset.is_some() && self.runtime.is_some() {
+                    ops.push(OwnedKvOp::Put(
+                        keys::MAIN_LAST_GEN.to_vec(),
+                        base_generation.to_be_bytes().to_vec(),
+                    ));
+                }
+                ops.push(fork_timestamp_op(&branch_ref));
+            }
+            if stamp_marker {
+                ops.push(OwnedKvOp::Put(
+                    keys::HIST_GEN_MARKER.to_vec(),
+                    keys::HIST_GEN_MARKER_VALUE.to_vec(),
+                ));
+            }
+            self.stage_branch_frame(
+                &mut ops,
+                &branch_ref,
+                state,
+                dataset,
+                stack,
+                initialize_children,
+                hold,
+            )?;
+            let prior = previous
+                .as_ref()
+                .map(BranchReservation::encode)
+                .transpose()?;
+            self.commit_catalog_changes(
+                dataset.as_slice(),
+                &[
+                    KvGuard::Absent(&meta_key),
+                    prior.as_deref().map_or(KvGuard::Absent(&stamp_key), |v| {
+                        KvGuard::Equal(&stamp_key, v)
+                    }),
+                ],
+                &ops.iter().map(OwnedKvOp::as_kv_op).collect::<Vec<_>>(),
+            )?;
+            Ok(branch_ref)
+        })();
+        if result.is_err() {
+            // Commit aborted after pre-marking `PRESENT`; invalidate to `UNKNOWN` so the next
+            // write re-verifies once and avoids staying stuck in `PRESENT`.
+            self.pin_cache.note_pin_deleted();
         }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stage_branch_frame(
+        &self,
+        ops: &mut Vec<OwnedKvOp>,
+        branch_ref: &BranchRef,
+        state: State,
+        dataset: Option<DatasetId>,
+        stack: Option<&str>,
+        initialize_children: bool,
+        hold: Option<&BranchReservation>,
+    ) -> Result<()> {
         if initialize_children {
             ops.push(OwnedKvOp::Put(
                 branch::view::CHILD_READY.to_vec(),
                 Vec::new(),
             ));
         }
-        if let Some(edge) = branch::view::child_edge(&branch_ref) {
+        if let Some(edge) = branch::view::child_edge(branch_ref) {
             ops.push(OwnedKvOp::Put(edge, Vec::new()));
         }
-        ops.push(OwnedKvOp::Put(meta_key, encoded_ref));
+        ops.push(OwnedKvOp::Put(
+            keys::branch_meta_key(&branch_ref.branch_id),
+            encode_branch_ref(branch_ref)?,
+        ));
         stage_pins(
-            &mut ops,
-            base_generation,
-            &req.branch_id,
+            ops,
+            branch_ref.base_generation,
+            &branch_ref.branch_id,
             HistoryPinKind::Branch,
             dataset.as_slice(),
-            dataset.is_none().then(|| encoded_state.clone()),
-            stack.map(|stack| (stack, &branch_ref)),
+            dataset.is_none(),
+            stack.map(|s| (s, branch_ref)),
         )?;
         ops.push(OwnedKvOp::Put(
-            keys::branch_state_key(&req.branch_id),
-            encoded_state,
+            keys::branch_state_key(&branch_ref.branch_id),
+            state.encode().to_vec(),
         ));
-        if stamp_marker {
+        if let Some(hold) = hold {
             ops.push(OwnedKvOp::Put(
-                keys::HIST_GEN_MARKER.to_vec(),
-                keys::HIST_GEN_MARKER_VALUE.to_vec(),
+                BranchReservation::stamp_key(&branch_ref.branch_id),
+                hold.encode()?,
             ));
         }
-
-        let prior = previous
-            .as_ref()
-            .map(BranchReservation::encode)
-            .transpose()?;
-        if let Some(hold) = hold {
-            ops.push(OwnedKvOp::Put(stamp_key.clone(), hold.encode()?));
-        }
-        let result = self.commit_catalog_changes(
-            dataset.as_slice(),
-            &[
-                KvGuard::Absent(&keys::branch_meta_key(&req.branch_id)),
-                prior.as_deref().map_or(KvGuard::Absent(&stamp_key), |v| {
-                    KvGuard::Equal(&stamp_key, v)
-                }),
-            ],
-            &ops.iter().map(OwnedKvOp::as_kv_op).collect::<Vec<_>>(),
-        );
-        if result.is_err() {
-            // Commit aborted after pre-marking `PRESENT`; invalidate to `UNKNOWN` so the next
-            // write re-verifies once and avoids staying stuck in `PRESENT`.
-            self.pin_cache.note_pin_deleted();
-        }
-        result.map(|()| branch_ref)
+        Ok(())
     }
 
     /// Delete a branch using a durable deletion fence committed before overlay cleanup (B7).
@@ -556,7 +539,7 @@ impl BranchStore {
             keys::verify_member(&snap_check, stack, &branch_ref)?;
         } else if snap_check
             .get_with(&keys::member_key(&branch_ref), |raw| {
-                Ok(keys::branch_pin_datasets(raw)?.len() != raw.len())
+                Ok(keys::branch_pin_scopes(raw)?.len() != raw.len())
             })?
             .unwrap_or(false)
         {
@@ -814,8 +797,9 @@ fn validate_parent_chain_in_snap(
         }
         if depth == 0 {
             first_base = Some(meta.base_generation);
-            first_overlay_gen =
-                read_internal_state_snap(snap, &cur, meta.base_generation)?.last_overlay_gen;
+            first_overlay_gen = branch::view::read_branch_state_snap(snap, &cur)?
+                .unwrap_or_default()
+                .last_overlay_gen;
         }
         match meta.parent_branch {
             Some(next) if !next.is_main() => cur = next,

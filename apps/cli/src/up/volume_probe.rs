@@ -5,7 +5,7 @@
 //! stays strictly inside the probe process; stdout emits only bounded, non-secret JSON results.
 
 use super::{
-    pki_check::{PkiVerification, verify_committed_pki_dir, verify_controller_volume_dir},
+    bootstrap::{PkiVerification, verify_committed_pki_dir, verify_controller_volume_dir},
     runner::VolumeInitState,
 };
 use contracts::controller::PeerRole;

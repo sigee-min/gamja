@@ -115,11 +115,6 @@ impl PooledTableClient {
         self.cache.schema_len()
     }
 
-    #[cfg(test)]
-    pub(super) fn schema_name_cache_len(&self) -> usize {
-        self.cache.schema_name_len()
-    }
-
     pub fn cached_directory(&self, table_id: TableId) -> Option<Arc<PartitionDirectorySnapshot>> {
         self.cache.get_directory(table_id)
     }
@@ -611,7 +606,6 @@ mod sharded_cache_tests {
         let table = pool.pooled_table();
 
         let initial = table.client_at(addr1)?;
-        assert_eq!(pool.peer_connection_cache_len(), 1);
         assert!(initial.shares_connection(&*table.client_at(addr1)?));
         assert!(initial.shares_connection(&pool.table_client_at(addr1)?));
 

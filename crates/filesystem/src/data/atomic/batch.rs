@@ -169,7 +169,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 
     pub(super) fn install_atomic_blocks(
         &self,
-        transaction: &kv::WriteTransaction<'_>,
+        transaction: &volume::kv::WriteTransaction<'_>,
         plan: &dyn AtomicBlockPlan,
         targets: impl ExactSizeIterator<Item = (u64, u64)>,
         hashes: &[model::ChunkId],

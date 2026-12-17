@@ -14,8 +14,6 @@ pub use layout::{
     BlockLayout, BlockLayoutConfig, BlockSuperblock, MAX_DISK_ID_BYTES, MIN_CONTAINER_CAPACITY,
     REGION1_BYTES, RegionBounds, RingLane, compute_layout,
 };
-#[cfg(test)]
-pub(crate) use ring_wal::HeaderFault;
 pub use ring_wal::{RingFrameBuf, RingWal, RingWalHeader};
 pub use slab_region::{
     BlockSlabAppendItem, BlockSlabRegion, MAX_SLAB_INDEX_ENTRIES, SlabSlotEntry, SlabSlotIndex,

@@ -1,7 +1,7 @@
 use crate::engine::TableEngine;
 use branch::{
     codec::encode_branch_ref,
-    keys::{HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, branch_meta_key, branch_pin_key},
+    keys::{HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, branch_meta_key},
 };
 use contracts::{
     branch::{BranchId, BranchRef, BranchScope, BranchStatus},
@@ -437,8 +437,21 @@ pub fn create_branch_meta(
             };
             tx.put(&branch_meta_key(&bid), &encode_branch_ref(&meta)?)?;
             tx.put(
-                &branch_pin_key(base_generation, &bid),
-                &base_generation.to_be_bytes(),
+                &contracts::branch_cow::pins::key(
+                    base_generation,
+                    contracts::branch_cow::pins::HistoryPinScope::Global,
+                    contracts::branch_cow::pins::HistoryPinKind::Branch,
+                    &bid,
+                ),
+                &[],
+            )?;
+            tx.put(
+                &contracts::branch_cow::pins::owner_key(
+                    base_generation,
+                    contracts::branch_cow::pins::HistoryPinKind::Branch,
+                    &bid,
+                ),
+                &contracts::branch_cow::pins::encode_scopes(true, &[]),
             )?;
             if initialize_children {
                 tx.put(branch::view::CHILD_READY, &[])?;

@@ -64,12 +64,3 @@ pub(super) fn plan_geometry(cache_bytes: usize) -> CacheGeometry {
         metadata_bytes: 0,
     }
 }
-
-#[cfg(test)]
-pub(super) fn exact_cache_bytes_for_slots(slots: usize) -> usize {
-    assert!(slots > 0);
-    let shards = choose_shard_count(slots);
-    let slots_per_shard = slots.div_ceil(shards);
-    let meta = shards * (size_of::<CacheShard>() + shard::Shard::metadata_bytes(slots_per_shard));
-    meta + shards * slots_per_shard * ENTRY_BYTES
-}

@@ -8,7 +8,7 @@ METRICS_PACKAGE = "bench"
 UI_PACKAGES = {"dashboard", CONSOLE_PACKAGE, "gateway-e2e"}
 SANDBOX = {
     "function": "test:runtime_v8",
-    "gamja-gw-function": "test:e2e_function",
+    "gamja-gateway": "test:e2e_function",
     "gateway-e2e": "test:function_gateways",
 }
 # Console library tests run a sandbox worker inside an ordinary suite; they need
@@ -24,7 +24,7 @@ MAIN_ONLY = {
 }
 # Nonstandard module trees whose names differ from the Cargo target.
 FIXTURES = {
-    ("gamja-gw-s3", "suite"): {"lib"},
+    ("gamja-gateway", "s3_suite"): {"lib"},
     ("function", "support"): {"test:integration"},
 }
 CONTRACTS = {"contracts": {"test:architecture", "test:decision_evidence"}}

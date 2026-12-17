@@ -1,16 +1,6 @@
 use super::*;
-use arc_swap::ArcSwapOption;
-use model::DatasetId;
 use pki::PeerRole;
-use std::{
-    net::Ipv4Addr,
-    sync::{
-        Barrier,
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
-    thread,
-};
+use std::{net::Ipv4Addr, sync::Barrier, thread};
 
 fn ep(name: &str, r: u8, port: u16, pri: bool) -> AgentEndpoint {
     AgentEndpoint {
@@ -79,66 +69,6 @@ fn agent_pool_arcswap_topology_and_cached_client_convergence() -> Result<()> {
         ),
         (64, 65, "agent-b")
     );
-
-    let p2 = AgentPool::direct(
-        ep("agent-1", 1, 17200, true),
-        AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
-    )?;
-    assert!(
-        p2.pooled_objects(None, Some("user"))?
-            .cached
-            .load()
-            .is_none()
-    );
-    assert!(p2.pooled_files(Some(DatasetId(1))).cached.load().is_none());
-    assert!(
-        p2.pooled_catalog().cached.load().is_none() && p2.pooled_agent().cached.load().is_none()
-    );
-
-    let (cache, builds, bar2): (CachedClient<usize>, _, _) = (
-        Arc::new(ArcSwapOption::empty()),
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(Barrier::new(8)),
-    );
-    let res: Vec<Arc<usize>> = thread::scope(|s| {
-        (0..8)
-            .map(|_| {
-                let (p, c, b, cnt) = (p2.clone(), cache.clone(), bar2.clone(), builds.clone());
-                s.spawn(move || {
-                    b.wait();
-                    resolve_cached(&p, &c, || Ok(cnt.fetch_add(1, Ordering::SeqCst) + 1)).unwrap()
-                })
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|h| h.join().unwrap())
-            .collect()
-    });
-    assert!(res.iter().all(|x| Arc::ptr_eq(&res[0], x)));
-
-    let ((etx, erx), (ptx, prx)) = (mpsc::channel(), mpsc::channel());
-    cache.store(None);
-    let (cs, ps) = (cache.clone(), p2.clone());
-    let slow = thread::spawn(move || {
-        resolve_cached(&ps, &cs, || {
-            etx.send(()).unwrap();
-            prx.recv().unwrap();
-            Ok(111)
-        })
-        .unwrap()
-    });
-    erx.recv().unwrap();
-    p2.replace_endpoints(1, vec![ep("agent-2", 2, 17201, true)])?;
-    assert_eq!(*resolve_cached(&p2, &cache, || Ok(222))?, 222);
-    ptx.send(()).unwrap();
-    assert_eq!(
-        (
-            *slow.join().unwrap(),
-            cache.load().as_ref().unwrap().0,
-            *cache.load().as_ref().unwrap().1
-        ),
-        (222, 2, 222)
-    );
     Ok(())
 }
 
@@ -193,11 +123,11 @@ fn agent_pool_peer_connections_share_across_table_and_agent_and_refresh_on_gener
     assert!(!ta1.shares_connection(&tb1));
     assert!(aa1.shares_connection(&aa2));
     assert!(!aa1.shares_connection(&ab1));
-    assert_eq!(pool.peer_connection_cache_len(), 2);
+    assert_eq!(pool.inner.peer_connections.len(), 2);
 
     // Explicit eviction removes only the evicted peer and forces a fresh connection on next call.
     pool.evict_peer_connection(addr_a);
-    assert_eq!(pool.peer_connection_cache_len(), 1);
+    assert_eq!(pool.inner.peer_connections.len(), 1);
     let ta_after_evict = pool.table_client_at(addr_a)?;
     assert!(!ta1.shares_connection(&ta_after_evict));
     assert!(pool.table_client()?.shares_connection(&ta_after_evict));
@@ -213,7 +143,7 @@ fn agent_pool_peer_connections_share_across_table_and_agent_and_refresh_on_gener
         ],
     )?;
     assert!(pool.generation() > gen1);
-    assert_eq!(pool.peer_connection_cache_len(), 0);
+    assert_eq!(pool.inner.peer_connections.len(), 0);
     let ta_topo = pool.table_client_at(addr_a)?;
     let aa_topo = pool.agent_client_for("agent-a")?;
     assert!(!ta_after_evict.shares_connection(&ta_topo));
@@ -223,7 +153,7 @@ fn agent_pool_peer_connections_share_across_table_and_agent_and_refresh_on_gener
     let gen_before_tls = pool.generation();
     pool.reload_tls(&pair2.ca_pem, &pair2.cli_cert, &pair2.cli_key)?;
     assert!(pool.generation() > gen_before_tls);
-    assert_eq!(pool.peer_connection_cache_len(), 0);
+    assert_eq!(pool.inner.peer_connections.len(), 0);
     let ta_tls = pool.table_client_at(addr_a)?;
     let aa_tls = pool.agent_client_for("agent-a")?;
     assert!(!ta_topo.shares_connection(&ta_tls));
@@ -235,7 +165,7 @@ fn agent_pool_peer_connections_share_across_table_and_agent_and_refresh_on_gener
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 20_000 + offset));
         let _ = pool.table_client_at(addr)?;
     }
-    assert!(pool.peer_connection_cache_len() <= DEFAULT_PEER_CONNECTION_CACHE_CAPACITY);
+    assert!(pool.inner.peer_connections.len() <= DEFAULT_PEER_CONNECTION_CACHE_CAPACITY);
     Ok(())
 }
 

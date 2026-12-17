@@ -55,7 +55,7 @@ pub fn visit_filesystem_live_receipts(
 ) -> Result<()> {
     visit_filesystem_catalogue(source, &mut |dataset| {
         let transaction =
-            kv::Database::read_from_snapshot(source.try_clone()?, &namespace(dataset))?;
+            volume::kv::Database::read_from_snapshot(source.try_clone()?, &namespace(dataset))?;
         filesystem::roots::visit_snapshot_receipts(&transaction, dataset, &mut |root| {
             emit(RootReference {
                 receipt: root.receipt,
@@ -100,14 +100,14 @@ pub fn visit_live_receipts(
     visit_pinned_stage_receipts(source, pins, emit)?;
     visit_projection_live_receipts(source, emit)?;
     for namespace in [b"metadata".as_slice(), b"system_metadata".as_slice()] {
-        let transaction = kv::Database::read_from_snapshot(source.try_clone()?, namespace)?;
-        metadata::visit_snapshot_receipts(&transaction, &mut |receipt| {
+        let transaction = volume::kv::Database::read_from_snapshot(source.try_clone()?, namespace)?;
+        filesystem::metadata::visit_snapshot_receipts(&transaction, &mut |receipt| {
             emit(RootReference {
                 receipt,
                 reason: RootReason::Live,
             })
         })?;
-        metadata::visit_snapshot_outbox_receipts(&transaction, &mut |receipt| {
+        filesystem::metadata::visit_snapshot_outbox_receipts(&transaction, &mut |receipt| {
             emit(RootReference {
                 receipt,
                 reason: RootReason::DecisionReplay,

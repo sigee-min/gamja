@@ -32,11 +32,11 @@ use contracts::{
     ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
     table::{TableId, TableIdCatalog},
 };
-use kv::{Database, ReadTransaction};
 use model::Result;
 use replication::CatchupLog;
 use std::sync::Arc;
 use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
+use volume::kv::{Database, ReadTransaction};
 
 struct OpsStateEntries {
     scrub_iops_limits: PersistentMap<Arc<str>, Arc<ScrubIopsLimitRecord>>,

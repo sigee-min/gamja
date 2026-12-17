@@ -240,7 +240,7 @@ async fn s3_event_route_requires_agent_peer_and_verified_owner() {
 #[tokio::test]
 async fn verified_agent_s3_events_require_authority_and_never_write_sessions() {
     use contracts::table::{PlatformTableClient, platform_specs::auth_sessions_spec};
-    use gamja_gw_function::{
+    use gamja_gateway::function::{
         FunctionGatewayConfig,
         gateway::{FunctionGatewayApp, serve_http},
     };

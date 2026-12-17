@@ -1,8 +1,4 @@
-use super::{
-    TableServices,
-    op::{collect_request_targets, exec_rpc_request},
-    require_directory, require_platform_ensure,
-};
+use super::{TableServices, op::exec_rpc_request, require_directory, require_platform_ensure};
 use crate::{
     metrics::RpcMetrics,
     server::{ResponseBody, ServerState, dispatch::RpcRequest, rbac, reply_error, work},
@@ -196,7 +192,7 @@ fn authorize_platform_request(
     ) {
         return Err(Error::Unauthorized);
     }
-    let mut targets = collect_request_targets(req);
+    let mut targets = req.targets();
     if matches!(req, TableRpcRequest::TransactWriteBefore(..)) {
         // An authorized schema may live on another group. Resolve each
         // distinct permission once, keeping read and write checks separate.

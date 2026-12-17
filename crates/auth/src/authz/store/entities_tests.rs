@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
+use crate::authz::store::encode_json;
 use crate::{
     authz::{
         Authorizer, AuthzRequest, DenialEmitter, UpsertNamespaceInput,
@@ -524,5 +525,42 @@ fn two_warm_gateways_bind_event_owner_to_the_admitted_policy_revision() -> Resul
     let (decision, owner) = authorize(&gateways[0], &missing)?;
     assert!(decision.is_allow());
     assert_eq!(owner, S3EventOwner::Unverified);
+    Ok(())
+}
+
+#[test]
+fn primary_namespace_pages_decode_without_point_reads() -> Result<()> {
+    let (counting, store) = setup_store();
+    for ns in ["c", "a", "b"] {
+        let raw = format!(r#"{{"namespace":"{ns}","created_at":1,"updated_at":2}}"#);
+        store.authz.save(&ns_key(ns), raw.as_bytes())?;
+    }
+    let page = store.list_namespaces(None, 2)?;
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|r| r.namespace.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert_eq!(page.next_cursor.as_deref(), Some("b"));
+    let last = store.list_namespaces(page.next_cursor.as_deref(), 1)?;
+    assert_eq!(last.items.len(), 1);
+    assert_eq!(last.items[0].namespace, "c");
+    assert!(last.next_cursor.is_none());
+    assert_eq!(counting.read_calls(), 0);
+    assert_eq!(counting.list_calls(), 2);
+
+    for invalid in [
+        b"{}".to_vec(),
+        vec![b' '; crate::authz::types::MAX_AUTHZ_RECORD_BYTES + 1],
+    ] {
+        store.authz.save(&ns_key("d"), &invalid)?;
+        assert!(matches!(
+            store.list_namespaces(Some("c"), 1),
+            Err(Error::Corruption(_))
+        ));
+    }
+    assert_eq!(counting.read_calls(), 0);
     Ok(())
 }

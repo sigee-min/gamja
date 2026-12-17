@@ -6,18 +6,20 @@ use contracts::branch::AsOfPoint;
 use model::{Error, Result};
 use volume::Snapshot;
 
+pub fn main_last_write_gen(snap: &Snapshot) -> Result<u64> {
+    Ok(snap
+        .get_with(keys::MAIN_LAST_GEN, |raw| {
+            if raw.len() == 8 {
+                model::binary::read_u64_be(raw)
+            } else {
+                Err(Error::Corruption("invalid main last_write_gen".into()))
+            }
+        })?
+        .unwrap_or(0))
+}
+
 pub fn effective_latest_gen(snap: &Snapshot) -> Result<u64> {
-    let mut latest = snap.generation();
-    if let Some(main_last) = snap.get_with(keys::MAIN_LAST_GEN, |raw| {
-        if raw.len() == 8 {
-            model::binary::read_u64_be(raw)
-        } else {
-            Err(Error::Corruption("invalid main last_write_gen".into()))
-        }
-    })? {
-        latest = latest.max(main_last);
-    }
-    Ok(latest)
+    Ok(snap.generation().max(main_last_write_gen(snap)?))
 }
 
 pub(super) fn retained(snap: &Snapshot, generation: u64) -> Result<u64> {

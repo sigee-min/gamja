@@ -163,54 +163,6 @@ impl Store {
         self.admit_via_overflow_shard(&mut guard, skip_if_generation)
     }
 
-    #[cfg(test)]
-    pub(in crate::transaction) fn snapshot_with_admit_hooks(
-        &self,
-        on_after_stage: impl FnMut(u16, usize, u64),
-        on_before_retry: impl FnMut(u16, usize),
-        on_before_finalize: impl FnMut(u16, usize, u64),
-    ) -> Result<Snapshot> {
-        if self.is_fenced() {
-            return Err(fenced());
-        }
-        let (reader, filter, overlay, permit, pin) = self
-            .admit_published_view_with_hooks(
-                None,
-                on_after_stage,
-                on_before_retry,
-                on_before_finalize,
-            )?
-            .ok_or_else(|| Error::Corruption("missing unconditional snapshot view".into()))?;
-        let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
-        Ok(self.snapshot_from_reader(permit, memory, reader, filter, overlay, pin))
-    }
-
-    #[cfg(test)]
-    pub(in crate::transaction) fn get_if_gen_changed_with_admit_hooks(
-        &self,
-        key: &[u8],
-        generation: u64,
-        on_after_stage: impl FnMut(u16, usize, u64),
-        on_before_retry: impl FnMut(u16, usize),
-        on_before_finalize: impl FnMut(u16, usize, u64),
-    ) -> Result<Option<(u64, Option<Value>)>> {
-        if self.is_fenced() {
-            return Err(fenced());
-        }
-        let Some((reader, filter, overlay, permit, pin)) = self.admit_published_view_with_hooks(
-            Some(generation),
-            on_after_stage,
-            on_before_retry,
-            on_before_finalize,
-        )?
-        else {
-            return Ok(None);
-        };
-        let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
-        let view = self.snapshot_from_reader(permit, memory, reader, filter, overlay, pin);
-        Ok(Some((view.generation(), view.get(key)?)))
-    }
-
     fn admit_via_epoch_slot(
         &self,
         guard: &mut crate::transaction::ViewSlotGuard<'_>,

@@ -12,7 +12,7 @@ use model::{
 use std::sync::Arc;
 
 pub(crate) fn write_manifest(
-    tx: &mut dyn kv::RawKv,
+    tx: &mut dyn volume::kv::RawKv,
     dataset: DatasetId,
     operation: OperationId,
     mut offset: u64,

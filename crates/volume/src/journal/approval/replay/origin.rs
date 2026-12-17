@@ -107,10 +107,7 @@ impl ApprovalJournal {
         self.origins.lock()[lane][(sequence % SLOTS) as usize] = origin;
     }
 
-    pub(in crate::journal::approval) fn has_origin(
-        &self,
-        origin: ProjectionOrigin,
-    ) -> Result<bool> {
+    pub fn has_origin(&self, origin: ProjectionOrigin) -> Result<bool> {
         // Check the proof first. Retirement clears it only after publishing
         // the Store cursor, so racing a checkpoint cannot miss both.
         if self

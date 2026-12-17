@@ -35,25 +35,12 @@ fn pin_floor(
 
 /// Return the lowest generation referenced by any retained timestamp (`\x82branch_ts/`).
 pub fn min_retained_timestamp_generation(snap: &Snapshot) -> Result<Option<u64>> {
-    if !snap.may_contain_prefix(keys::TS) {
-        return Ok(None);
-    }
     let mut min_gen: Option<u64> = None;
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = snap.scan_prefix(keys::TS, cursor.as_deref(), MAX_SCAN)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        for (key, _) in &page.entries {
-            let (_, gen_num) = keys::decode_branch_ts_key(key)?;
-            min_gen = Some(min_gen.map_or(gen_num, |cur| cur.min(gen_num)));
-        }
-        if page.next_cursor.is_none() {
-            break;
-        }
-        cursor = page.entries.last().map(|(k, _)| k.clone());
-    }
+    snap.scan_prefix_iter(keys::TS, MAX_SCAN).visit(|key, _| {
+        let (_, gen_num) = keys::decode_branch_ts_key(key)?;
+        min_gen = Some(min_gen.map_or(gen_num, |cur| cur.min(gen_num)));
+        Ok(())
+    })?;
     Ok(min_gen)
 }
 

@@ -25,7 +25,7 @@ pub(super) enum ReceiptDomain {
 pub(super) fn receipt_domain(key: &[u8]) -> Result<ReceiptDomain> {
     use crate::projection::keys::{ProjectionRecordKey, classify_projection_record_key};
     if key.starts_with(contracts::branch_cow::BRANCH_OBJ_PREFIX) {
-        let (dataset, _) = objects::parse_dataset_obj_key(key)
+        let (dataset, _) = filesystem::objects::parse_dataset_obj_key(key)
             .ok_or_else(|| model::Error::corruption("invalid branch object key"))?;
         return Ok(ReceiptDomain::Object(dataset));
     }

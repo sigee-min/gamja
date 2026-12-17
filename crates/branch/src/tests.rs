@@ -120,16 +120,6 @@ fn keyspace_round_trips_and_internal_key_classification() {
         b"\x82branch_state/team/exp-1".as_slice()
     );
 
-    let pin = keys::branch_pin_key(42, &bid);
-    assert_eq!(
-        keys::decode_branch_pin_key(&pin).unwrap(),
-        (42, bid.clone())
-    );
-    assert!(matches!(
-        keys::decode_branch_pin_key(b"\x82branch_pin/short"),
-        Err(Error::Corruption(_))
-    ));
-
     let ts = keys::branch_ts_key(1_700_000_000_000, 99);
     assert_eq!(
         keys::decode_branch_ts_key(&ts).unwrap(),
@@ -188,7 +178,12 @@ fn keyspace_round_trips_and_internal_key_classification() {
     for internal in [
         keys::branch_meta_key(&bid),
         keys::branch_state_key(&bid),
-        pin,
+        contracts::branch_cow::pins::key(
+            42,
+            contracts::branch_cow::pins::HistoryPinScope::Global,
+            contracts::branch_cow::pins::HistoryPinKind::Branch,
+            &bid,
+        ),
         ts.to_vec(),
         okey,
         hkey,
@@ -273,15 +268,6 @@ fn gjbr02_codec_round_trips_and_rejects_corruption_and_legacy_json() {
         last_overlay_gen: 33,
     };
     assert_eq!(codec::State::decode(&state.encode()).unwrap(), state);
-    assert_eq!(
-        codec::State::decode_pin(&state.encode()).unwrap(),
-        Some(state)
-    );
-    assert_eq!(codec::State::decode_pin(&7u64.to_be_bytes()).unwrap(), None);
-    assert!(matches!(
-        codec::State::decode_pin(&[0u8; 3]),
-        Err(Error::Corruption(_))
-    ));
     assert!(matches!(
         codec::State::decode(&[0u8; 8]),
         Err(Error::Corruption(_))

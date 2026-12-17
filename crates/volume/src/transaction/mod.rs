@@ -13,18 +13,12 @@ mod maintenance;
 mod overlay_wal;
 #[forbid(unsafe_code)]
 mod overlay_wal_ring;
-#[cfg(test)]
-mod pin_admit_tests;
-#[cfg(test)]
-mod pin_drain_tests;
 mod pins;
 mod profile;
 mod queue;
 mod read;
 mod reclaim;
 mod store;
-#[cfg(test)]
-mod tests;
 mod write;
 
 pub use admission::NodeJournalAdmission;

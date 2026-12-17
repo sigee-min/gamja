@@ -18,6 +18,8 @@ pub mod format;
 #[forbid(unsafe_code)]
 pub mod journal;
 #[forbid(unsafe_code)]
+pub mod kv;
+#[forbid(unsafe_code)]
 pub mod page;
 #[forbid(unsafe_code)]
 mod release_intents;
