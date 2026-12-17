@@ -1,12 +1,12 @@
 //! Live CloudEvents `:7000` extension RPC handler, multi-node fan-in client, and non-blocking
 //! async producer publisher (`AsyncLiveEventPublisher`).
 
-use super::{RpcTarget, binary_call_on, handlers::wire_route, unexpected_rpc_reply};
-use crate::{
-    client::Connection,
-    rpc::frame::QosTier,
-    server::{ExtensionRbacPolicy, MultiplexRouter, RpcServiceExtension},
+use super::{
+    ExtRpcClient, RpcTarget, binary_call_on,
+    handlers::{ADMIN_ROLES, ExtService, ServiceExtension, register_sync_routes},
+    unexpected_rpc_reply,
 };
+use crate::{client::Connection, rpc::frame::QosTier, server::MultiplexRouter};
 use contracts::events::{
     DEFAULT_LIVE_EVENT_RING_CAPACITY, LiveEventsCursor, LiveEventsPollRequest,
     LiveEventsPollResponse, LiveEventsRpcReq, LiveEventsRpcResp, MAX_LIVE_EVENTS_PUBLISH_BATCH,
@@ -37,78 +37,51 @@ pub trait LiveEventsRpcHandler: Send + Sync + 'static {
 }
 
 /// `:7000` extension mounting `/v1/events/publish` and `/v1/events/poll`.
-pub struct LiveEventsRpcExtension {
-    handler: Arc<dyn LiveEventsRpcHandler>,
-}
+pub type LiveEventsRpcExtension = ServiceExtension<dyn LiveEventsRpcHandler>;
 
-impl LiveEventsRpcExtension {
-    pub fn new(handler: Arc<dyn LiveEventsRpcHandler>) -> Self {
-        Self { handler }
-    }
-}
+impl ExtService for dyn LiveEventsRpcHandler {
+    const NAME: &'static str = "live-events-rpc";
 
-impl RpcServiceExtension for LiveEventsRpcExtension {
-    fn name(&self) -> &str {
-        "live-events-rpc"
-    }
-
-    fn register(&self, router: &mut MultiplexRouter) -> Result<()> {
-        let hp = Arc::clone(&self.handler);
-        router.register(wire_route(
-            PATH_LIVE_EVENTS_PUBLISH,
-            QosTier::P2,
-            Class::Background,
-            ExtensionRbacPolicy::roles([
-                PeerRole::Agent,
-                PeerRole::Controller,
-                PeerRole::Console,
-                PeerRole::GatewayFunction,
-                PeerRole::GatewayS3,
-                PeerRole::GatewaySqs,
-            ]),
+    fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
+        register_sync_routes(
+            router,
+            handler,
             decode_live_events_req,
             encode_live_events_resp,
-            move |_, req| match req {
-                LiveEventsRpcReq::PublishBatch { .. } => hp.handle(req),
-                _ => Err(Error::Unauthorized),
-            },
-        ))?;
-
-        let hr = Arc::clone(&self.handler);
-        router.register(wire_route(
-            PATH_LIVE_EVENTS_POLL,
-            QosTier::P2,
-            Class::Control,
-            ExtensionRbacPolicy::roles([
-                PeerRole::Agent,
-                PeerRole::Controller,
-                PeerRole::Console,
-                PeerRole::CliAdmin,
-            ]),
-            decode_live_events_req,
-            encode_live_events_resp,
-            move |_, req| match req {
-                LiveEventsRpcReq::Poll(_) => hr.handle(req),
-                _ => Err(Error::Unauthorized),
-            },
-        ))?;
-        Ok(())
+            LiveEventsRpcHandler::handle,
+            &[
+                (
+                    PATH_LIVE_EVENTS_PUBLISH,
+                    QosTier::P2,
+                    Class::Background,
+                    &[
+                        PeerRole::Agent,
+                        PeerRole::Controller,
+                        PeerRole::Console,
+                        PeerRole::GatewayFunction,
+                        PeerRole::GatewayS3,
+                        PeerRole::GatewaySqs,
+                    ],
+                    |_, req| matches!(req, LiveEventsRpcReq::PublishBatch { .. }),
+                ),
+                (
+                    PATH_LIVE_EVENTS_POLL,
+                    QosTier::P2,
+                    Class::Control,
+                    &ADMIN_ROLES,
+                    |_, req| matches!(req, LiveEventsRpcReq::Poll(_)),
+                ),
+            ],
+        )
     }
 }
+
+pub enum LiveEventsService {}
 
 /// Keep-alive `:7000` RPC client for publishing and fanning-in live CloudEvents across agent rings.
-#[derive(Clone)]
-pub struct LiveEventsClient {
-    target: RpcTarget,
-}
+pub type LiveEventsClient = ExtRpcClient<LiveEventsService>;
 
 impl LiveEventsClient {
-    pub(crate) fn from_pool(pool: crate::AgentPool) -> Self {
-        Self {
-            target: RpcTarget::Pooled(pool),
-        }
-    }
-
     /// Publish a bounded batch of CloudEvents to the local/primary agent ring.
     pub fn publish_batch(&self, events: Vec<TraceCloudEvent>) -> Result<(u32, u64, u64)> {
         if events.is_empty() {

@@ -131,14 +131,17 @@ impl AgentPool {
         Ok(AgentClient::from_connection(self.peer_connection(addr)?))
     }
 
-    pub fn branch_client(&self) -> Result<crate::BranchClient> {
+    fn ext_client<S>(&self) -> Result<crate::ext_rpc::ExtRpcClient<S>> {
         let _ = self.primary_endpoint()?;
-        Ok(crate::BranchClient::from_pool(self.clone()))
+        Ok(crate::ext_rpc::ExtRpcClient::from_pool(self.clone()))
+    }
+
+    pub fn branch_client(&self) -> Result<crate::BranchClient> {
+        self.ext_client()
     }
 
     pub fn branch_table_client(&self) -> Result<crate::BranchTableClient> {
-        let _ = self.primary_endpoint()?;
-        Ok(crate::BranchTableClient::from_pool(self.clone()))
+        self.ext_client()
     }
 
     pub fn branch_table_client_for_group(
@@ -152,23 +155,19 @@ impl AgentPool {
     }
 
     pub fn projection_client(&self) -> Result<crate::ProjectionClient> {
-        let _ = self.primary_endpoint()?;
-        Ok(crate::ProjectionClient::from_pool(self.clone()))
+        self.ext_client()
     }
 
     pub fn autorag_client(&self) -> Result<crate::AutoRagClient> {
-        let _ = self.primary_endpoint()?;
-        Ok(crate::AutoRagClient::from_pool(self.clone()))
+        self.ext_client()
     }
 
     pub fn shield_client(&self) -> Result<crate::ShieldClient> {
-        let _ = self.primary_endpoint()?;
-        Ok(crate::ShieldClient::from_pool(self.clone()))
+        self.ext_client()
     }
 
     pub fn live_events_client(&self) -> Result<crate::LiveEventsClient> {
-        let _ = self.primary_endpoint()?;
-        Ok(crate::LiveEventsClient::from_pool(self.clone()))
+        self.ext_client()
     }
 
     /// Return keep-alive peer connections for every ready endpoint in the pool, keyed by `node_id`.
