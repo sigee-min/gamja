@@ -289,12 +289,6 @@ impl Store {
         Ok(state.wal.ring_used_bytes())
     }
 
-    #[cfg(test)]
-    pub(in crate::transaction) fn overlay_wal_sync_count(&self) -> Result<usize> {
-        let state = self.inner.delta_overlay.lock_state(&self.inner)?;
-        Ok(state.wal.syncs())
-    }
-
     pub(super) fn commit_overlay_epoch(
         &self,
         ops: &[KvOp<'_>],

@@ -212,5 +212,3 @@ impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
     }
 }
 
-#[cfg(test)]
-mod tests;

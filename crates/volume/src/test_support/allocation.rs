@@ -57,13 +57,3 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
 #[global_allocator]
 static ALLOCATOR: CountingAlloc = CountingAlloc;
-
-pub(crate) fn count_requests<T>(size: usize, run: impl FnOnce() -> T) -> (T, usize) {
-    assert!(MEASUREMENT.get().is_none());
-    MEASUREMENT.set(Some((size, 0)));
-    let result = run();
-    let Some((_, count)) = MEASUREMENT.take() else {
-        unreachable!("measurement is active until the call returns");
-    };
-    (result, count)
-}

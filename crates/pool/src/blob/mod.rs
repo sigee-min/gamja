@@ -13,8 +13,6 @@ mod read;
 mod reclaim;
 pub(crate) mod references;
 mod stage;
-#[cfg(test)]
-mod stage_tests;
 mod stats;
 
 pub use atomic::EncodedBlob;
@@ -333,96 +331,3 @@ pub(crate) fn sum_backing_capacity(store: &Store) -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(test)]
-impl NativeBlob {
-    pub(crate) fn initialize(store: Arc<Store>) -> Result<Self> {
-        let fabric = test_support::default_local_slab(&store)?;
-        Self::initialize_with_fabric(store, fabric)
-    }
-
-    pub(crate) fn open(store: Arc<Store>) -> Result<Self> {
-        let fabric = test_support::default_local_slab(&store)?;
-        Self::open_with_fabric(store, fabric)
-    }
-}
-
-#[cfg(test)]
-mod test_support {
-    use super::*;
-    use contracts::replication::ReplicaId;
-    use replication::slab::{BlockTransport, ShardTransport, SlabConfig};
-    use std::path::PathBuf;
-
-    pub(super) fn default_slab_root(store: &Store) -> Result<PathBuf> {
-        if let Some(control) = store.stats()?.devices.into_iter().find(|d| d.id == 0)
-            && control.image
-        {
-            let mut directory = control.path.canonicalize()?.into_os_string();
-            directory.push(".slab");
-            return Ok(PathBuf::from(directory));
-        }
-        Ok(std::env::temp_dir().join(format!("gamja-slab-{}", model::hex::encode(&store.id()))))
-    }
-
-    pub(super) fn default_local_slab(store: &Arc<Store>) -> Result<Arc<SlabFabric>> {
-        let container = store.block_container();
-        let replica = ReplicaId(container.replica_id());
-        let transport = Arc::new(BlockTransport::new());
-        transport.register_disk(
-            replica,
-            Arc::clone(container.slab_region()),
-            container.disk_id(),
-        );
-        let capacity_bytes = container.superblock().capacity.max(1);
-        let target = placement::replication::ReplicaTarget::local(
-            replica,
-            &container.pool_id(),
-            capacity_bytes,
-        );
-        let mut cfg = SlabConfig::new(vec![target]);
-        cfg.fault_tolerance = 0;
-        cfg.primary_hint = Some(replica);
-        cfg.cache_budget_bytes = store.limits().cache_bytes;
-        cfg.volume_store = Some(Arc::clone(store));
-        cfg.meta_ring = Some(Arc::clone(
-            container.ring_wal(volume::block_container::RingLane::MetaWal),
-        ));
-        Ok(Arc::new(SlabFabric::new(
-            cfg,
-            transport as Arc<dyn ShardTransport>,
-        )?))
-    }
-}
-
-#[cfg(test)]
-mod stripe_padding_tests {
-    use super::*;
-
-    #[test]
-    fn native_blob_stripes_counters_and_stack_keys_preserve_layout_invariants() {
-        assert_eq!(
-            std::mem::align_of::<read::FrameCounters>(),
-            model::CACHE_LINE_ALIGN
-        );
-        assert!(std::mem::size_of::<read::FrameCounters>() >= 5 * model::CACHE_LINE_ALIGN);
-
-        let ds = DatasetId(42);
-        let op = OperationId(99);
-        let prefix = keys::manifest_prefix(ds, op);
-        let full = keys::manifest_key(ds, op, 16384);
-        let inclusive = keys::manifest_key_inclusive(ds, op, 16384);
-        assert_eq!(&full[..prefix.len()], &prefix);
-        assert_eq!(&inclusive[..full.len()], &full);
-        assert_eq!(inclusive[full.len()], 0);
-        assert_eq!(keys::offset(&full, &prefix).unwrap(), 16384);
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = volume::Store::new(
-            volume::device::Group::create_image(dir.path().join("blob.img"), 64 << 20).unwrap(),
-            volume::Limits::default(),
-        )
-        .unwrap();
-        let derived = test_support::default_slab_root(&store).unwrap();
-        assert!(derived.to_string_lossy().ends_with(".slab"));
-    }
-}

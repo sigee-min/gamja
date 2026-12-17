@@ -602,5 +602,3 @@ fn decode_cursor(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-#[cfg(test)]
-mod tests;

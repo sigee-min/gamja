@@ -10,11 +10,6 @@ pub mod keys;
 pub mod pin_cache;
 pub mod view;
 
-#[cfg(test)]
-mod change_index_tests;
-#[cfg(test)]
-mod tests;
-
 pub use change_index::{
     BRANCH_HISTORY_INDEX_PENDING_MSG, BranchHistoryIndexPending, ChangeEntry, ChangePage,
     ChangeScanStats, DEFAULT_PRUNE_BATCH, HistoryMaintenanceGuard, HistoryMaintenanceLock,

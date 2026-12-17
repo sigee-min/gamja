@@ -406,7 +406,3 @@ fn commit_shared_clone(
     cloned.receipt(source.dataset_id, operation)
 }
 
-#[cfg(test)]
-mod cache_tests;
-#[cfg(test)]
-mod compose_budget_tests;

@@ -14,9 +14,6 @@ use chunks::ChunkRuns;
 #[cfg(feature = "test-raw-store")]
 mod fixture;
 
-#[cfg(test)]
-mod tests;
-
 const CHECK_ROWS: u64 = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

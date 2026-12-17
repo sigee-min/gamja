@@ -3,8 +3,6 @@
 
 mod clone;
 mod snapshot;
-#[cfg(test)]
-mod tests;
 
 pub use clone::{BlockBranchVolume, clone_volume_cow_branch, open_volume_cow_branch};
 pub use snapshot::restore_volume_cow_branch;

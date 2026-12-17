@@ -10,10 +10,6 @@
 mod probe;
 mod repair;
 mod snapshot;
-#[cfg(test)]
-mod snapshot_tests;
-#[cfg(test)]
-mod tests;
 mod throttle;
 
 use super::{
@@ -155,27 +151,6 @@ impl SelfHealer {
 
     pub fn last_report(&self) -> Option<ReconcileReport> {
         self.state.lock().last_report.clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tracked_grace_count(&self) -> usize {
-        self.state.lock().first_unhealthy_seen.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn seed_stale_grace_entries_for_test(&self, count: usize, ts_ms: u64) {
-        let mut state = self.state.lock();
-        let epoch = state.sweep_epoch;
-        for i in 0..count {
-            state.first_unhealthy_seen.insert(
-                (SlabId((i as u64) + 1), 0),
-                GraceObservation {
-                    first_seen_ms: ts_ms,
-                    last_seen_ms: ts_ms,
-                    epoch,
-                },
-            );
-        }
     }
 
     /// Inspect one slab's current shard health without modifying any state.

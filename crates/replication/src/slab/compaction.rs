@@ -280,8 +280,6 @@ impl SlabFabric {
         }
         self.slab_plans.lock().remove(&old_slab_id);
         drop(slab_pins);
-        #[cfg(test)]
-        fire_after_compaction_unpin_hook();
         self.reclaim_abandoned_slabs();
         report.relocated_extents += relocations.len();
 
@@ -487,33 +485,3 @@ impl SlabFabric {
     }
 }
 
-#[cfg(test)]
-type AfterCompactionUnpinHook = Box<dyn FnMut() + Send>;
-
-#[cfg(test)]
-static AFTER_COMPACTION_UNPIN_HOOK: parking_lot::Mutex<Option<AfterCompactionUnpinHook>> =
-    parking_lot::Mutex::new(None);
-
-#[cfg(test)]
-fn fire_after_compaction_unpin_hook() {
-    let mut guard = AFTER_COMPACTION_UNPIN_HOOK.lock();
-    if let Some(hook) = guard.as_mut() {
-        hook();
-    }
-}
-
-#[cfg(test)]
-pub(super) fn with_after_compaction_unpin_hook<R>(
-    hook: impl FnMut() + Send + 'static,
-    body: impl FnOnce() -> R,
-) -> R {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            *AFTER_COMPACTION_UNPIN_HOOK.lock() = None;
-        }
-    }
-    *AFTER_COMPACTION_UNPIN_HOOK.lock() = Some(Box::new(hook));
-    let _reset = Reset;
-    body()
-}

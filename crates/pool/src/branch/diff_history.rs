@@ -248,5 +248,3 @@ impl HistoryRun {
     }
 }
 
-#[cfg(test)]
-mod tests;

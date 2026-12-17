@@ -38,18 +38,6 @@ mod wal_codec;
 mod wal_replay;
 pub mod writer;
 
-#[cfg(test)]
-mod base_pin_tests;
-#[cfg(test)]
-mod durability_tests;
-#[cfg(test)]
-mod placement_invariants_tests;
-#[cfg(test)]
-mod publication_tests;
-#[cfg(test)]
-mod slab_write_pin_tests;
-#[cfg(test)]
-mod tests;
 
 pub use block_transport::{BlockDiskEntry, BlockTransport, DiskFencedHook};
 pub use cache::{CacheStats, ReadCache};

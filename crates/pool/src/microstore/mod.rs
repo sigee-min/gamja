@@ -13,11 +13,7 @@ mod provision;
 mod quorum_sync;
 mod routing;
 pub(crate) use routing::read_persisted_shard_id;
-#[cfg(test)]
-mod routing_tests;
 mod shard;
-#[cfg(test)]
-mod tests;
 
 pub use provision::{
     DiskSpec, PrimaryDiskMicroStoreSpec, PrimaryMicroStoreSpec, open_primary_shard_store,

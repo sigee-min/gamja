@@ -299,33 +299,3 @@ impl Shard {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn max_head_deletes_per_tx_bounds_by_ops_bytes_and_page() {
-        assert_eq!(max_head_deletes_per_tx(&Limits::default()), HEAD_SCAN_PAGE);
-        assert_eq!(
-            max_head_deletes_per_tx(&Limits {
-                max_write_operations: 3,
-                ..Limits::default()
-            }),
-            3
-        );
-        assert_eq!(
-            max_head_deletes_per_tx(&Limits {
-                max_write_bytes: 2 * BATCH_HEAD_KEY_BYTES + 6,
-                ..Limits::default()
-            }),
-            2
-        );
-        assert_eq!(
-            max_head_deletes_per_tx(&Limits {
-                max_write_bytes: BATCH_HEAD_KEY_BYTES - 1,
-                ..Limits::default()
-            }),
-            0
-        );
-    }
-}

@@ -360,10 +360,6 @@ impl Cache {
             .map(SlotLease::Reserved)
     }
 
-    #[cfg(test)]
-    pub(crate) fn page_reads(&self) -> usize {
-        self.test_metrics.page_reads.load(Ordering::Relaxed)
-    }
 }
 
 enum SlotLease {

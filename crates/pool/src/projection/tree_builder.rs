@@ -63,17 +63,6 @@ impl BuiltTree {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn materialize_path(&self, inode: u64) -> Option<String> {
-        let idx = usize::try_from(inode.checked_sub(ROOT_INODE)?).ok()?;
-        if idx >= self.nodes.len() {
-            return None;
-        }
-        let mut segments = Vec::new();
-        let mut out = String::new();
-        self.materialize_path_into(idx, &mut segments, &mut out);
-        Some(out)
-    }
 }
 
 pub(super) enum KvValue {
@@ -267,13 +256,6 @@ impl<'a> TreeKvBatchEncoder<'a> {
 
     pub(super) fn is_done(&self) -> bool {
         self.pending.is_none() && self.emitted_next_inode
-    }
-
-    #[cfg(test)]
-    pub(super) fn pending_bytes(&self) -> usize {
-        self.pending
-            .as_ref()
-            .map_or(0, |(k, v)| k.len() + v.as_slice().len())
     }
 
     fn encode_next(&mut self) -> Result<Option<(Vec<u8>, KvValue)>> {

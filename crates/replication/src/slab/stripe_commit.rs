@@ -145,8 +145,6 @@ impl SlabFabric {
             resolved,
             committed_ptrs,
         };
-        #[cfg(test)]
-        fire_before_wal_commit_hook();
         if let Some(wal) = &self.wal {
             if let Err(err) = wal.apply_committed_stripes(
                 || {
@@ -279,40 +277,3 @@ struct StripeCommitAcc<'a> {
     committed_ptrs: &'a mut Vec<(ExtentPtr, u64)>,
 }
 
-#[cfg(test)]
-type BeforeWalCommitHook = Box<dyn FnMut() + 'static>;
-
-#[cfg(test)]
-std::thread_local! {
-    static BEFORE_WAL_COMMIT_HOOK: std::cell::RefCell<Option<BeforeWalCommitHook>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn fire_before_wal_commit_hook() {
-    BEFORE_WAL_COMMIT_HOOK.with(|slot| {
-        if let Some(hook) = slot.borrow_mut().as_mut() {
-            hook();
-        }
-    });
-}
-
-#[cfg(test)]
-pub(super) fn with_before_wal_commit_hook<R>(
-    hook: impl FnMut() + 'static,
-    f: impl FnOnce() -> R,
-) -> R {
-    struct ResetGuard;
-    impl Drop for ResetGuard {
-        fn drop(&mut self) {
-            BEFORE_WAL_COMMIT_HOOK.with(|slot| {
-                *slot.borrow_mut() = None;
-            });
-        }
-    }
-    BEFORE_WAL_COMMIT_HOOK.with(|slot| {
-        *slot.borrow_mut() = Some(Box::new(hook));
-    });
-    let _guard = ResetGuard;
-    f()
-}

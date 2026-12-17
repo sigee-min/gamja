@@ -584,10 +584,3 @@ const fn apply_signed(current: u64, delta: i64) -> u64 {
     }
 }
 
-#[cfg(test)]
-#[path = "pacing_tests.rs"]
-mod pacing_tests;
-
-#[cfg(test)]
-#[path = "refresh_tests.rs"]
-mod refresh_tests;

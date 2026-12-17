@@ -411,6 +411,7 @@ impl<T> SlotWindow<T> {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn occupied_count(&self) -> usize {
         self.lane_mask
             .iter()

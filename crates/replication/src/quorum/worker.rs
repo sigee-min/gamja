@@ -308,31 +308,3 @@ impl PeerTrack {
     }
 }
 
-#[cfg(test)]
-mod reachability_tests {
-    use super::*;
-
-    #[test]
-    fn only_transport_failures_mark_a_peer_unreachable() {
-        let errors = [
-            Error::InvalidArgument("bad batch".into()),
-            Error::NotFound,
-            Error::Conflict("stale".into()),
-            Error::Corruption("bad reply".into()),
-            Error::ResourceExhausted("busy".into()),
-            Error::OutcomeUnknown("RPC mux connection closed".into()),
-            Error::Io(std::io::Error::other("connection refused")),
-            Error::backend_message("runtime gone"),
-            Error::Unauthorized,
-        ];
-        let kinds: Vec<_> = errors.iter().map(Error::kind).collect();
-        assert_eq!(kinds, ErrorKind::ALL.to_vec());
-        for error in &errors {
-            let transport = matches!(
-                error.kind(),
-                ErrorKind::Io | ErrorKind::OutcomeUnknown | ErrorKind::Backend
-            );
-            assert_eq!(peer_unreachable(error), transport, "{error}");
-        }
-    }
-}

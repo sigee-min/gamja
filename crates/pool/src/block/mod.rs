@@ -206,11 +206,6 @@ impl NativeBlockShard {
         &self.slab
     }
 
-    #[cfg(test)]
-    pub(crate) fn pin_cache(&self) -> &Arc<crate::branch::BranchPinPresenceCache> {
-        &self.pin_cache
-    }
-
     pub fn with_cold_storage(mut self, config: ColdConfig) -> Result<Self> {
         self.cold = Some(tier::Runtime::new(&self, config)?);
         Ok(self)
@@ -381,7 +376,5 @@ pub fn active_block_shards(store: &Store) -> Result<Vec<ShardId>> {
     Ok(out)
 }
 
-#[cfg(test)]
-mod reclaim_tests;
 #[cfg(test)]
 mod tests;

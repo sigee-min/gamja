@@ -592,8 +592,6 @@ pub(super) fn read_sealed(
     size: usize,
     verify: impl FnOnce(&[u8]) -> bool,
 ) -> Result<Option<Bytes>> {
-    #[cfg(test)]
-    crate::election_tests::count_overlap(0, size);
     let lease = store.reserve_memory(size)?;
     let mut body = vec![0; size];
     file.read_exact(&mut body)?;

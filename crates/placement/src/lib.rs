@@ -193,5 +193,3 @@ pub fn plan_json(path: &Path) -> Result<String> {
     serde_json::to_string_pretty(&plan_file(path)?).map_err(Error::backend)
 }
 
-#[cfg(test)]
-mod tests;

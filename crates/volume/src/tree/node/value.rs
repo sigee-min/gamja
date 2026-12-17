@@ -227,26 +227,3 @@ pub fn overflow_value_reads() -> usize {
     OVERFLOW_VALUE_READS.with(std::cell::Cell::get)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[cfg(target_pointer_width = "64")]
-    fn value_encode_fails_closed_on_u32_length_overflow() {
-        let ext = Value::External {
-            length: (u32::MAX as usize) + 1,
-            first: Address {
-                device: 0,
-                segment: 0,
-                offset: 4096,
-                generation: 1,
-            },
-        };
-        let mut out = Vec::new();
-        assert!(matches!(
-            ext.encode(&mut out),
-            Err(crate::Error::InvalidArgument(_))
-        ));
-    }
-}

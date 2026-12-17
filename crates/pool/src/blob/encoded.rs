@@ -45,13 +45,6 @@ impl Payload {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn owned_bytes_mut(&mut self) -> &mut [u8] {
-        match self {
-            Self::Owned(bytes) => bytes,
-            Self::SharedRaw(_) => panic!("fixture requires owned payload"),
-        }
-    }
 }
 
 pub(crate) struct Chunk {

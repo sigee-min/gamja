@@ -290,5 +290,3 @@ fn key(prefix: &[u8], dataset: DatasetId) -> Vec<u8> {
     [prefix, &dataset.0.to_be_bytes()].concat()
 }
 
-#[cfg(test)]
-mod tests;

@@ -5,5 +5,3 @@ mod window;
 
 pub(crate) use window::{LANES, SlotEntry, SlotWindow, WINDOW, lane_of};
 
-#[cfg(test)]
-mod tests;

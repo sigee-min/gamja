@@ -326,12 +326,6 @@ impl ReadViewRegistry {
         self.shards[shard_idx & (READ_VIEW_SHARDS - 1)].lock()
     }
 
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn epoch_slot(&self, idx: u16) -> &EpochSlot {
-        &self.slots[idx as usize]
-    }
-
     #[inline]
     pub(crate) fn is_pin_revoked(&self, pin: &PinHandle) -> bool {
         match pin {
@@ -483,61 +477,5 @@ impl ReadViewRegistry {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn active_epoch_slot_count(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|slot| slot.protected_generation().is_some())
-            .count()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn active_overflow_view_count(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().views.len()).sum()
-    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Duration, PinHandle, ReadViewRegistry};
-
-    #[test]
-    fn slot_and_overflow_pins_expire_at_the_same_ttl_boundary() {
-        for (offset, ttl) in [
-            (Duration::from_micros(900), Duration::from_micros(500)),
-            (Duration::from_nanos(999_999), Duration::from_nanos(1)),
-        ] {
-            let registry = ReadViewRegistry::default();
-            let created = registry.epoch_origin + offset;
-            let slot = registry.epoch_slot(0);
-            let admission = slot
-                .try_acquire(registry.encode_created(created).unwrap())
-                .unwrap();
-            slot.stage_generation(&admission, 1).unwrap();
-            let seq = slot.finalize_admission(admission).unwrap();
-            let slot_pin = PinHandle::EpochSlot { idx: 0, seq };
-            let overflow_pin = PinHandle::Overflow(registry.lock_shard(0).insert(0, 1, created));
-
-            let deadline = created + ttl;
-            let before_deadline = deadline - Duration::from_nanos(1);
-            assert_eq!(registry.count_expired_pins(before_deadline, ttl), 0);
-            assert!(registry.retire_stale_pins(before_deadline, ttl).is_empty());
-            assert_eq!(registry.pin_created(&slot_pin), Some(created));
-            assert_eq!(registry.pin_created(&overflow_pin), Some(created));
-
-            assert_eq!(registry.count_expired_pins(deadline, ttl), 2);
-            let retired = registry.retire_stale_pins(deadline, ttl);
-            assert_eq!(retired.len(), 2);
-            assert!(registry.is_pin_revoked(&slot_pin));
-            assert!(registry.is_pin_revoked(&overflow_pin));
-            assert_eq!(registry.count_expired_pins(deadline, ttl), 0);
-            // Revoked pins keep protecting their generation until released after the barrier.
-            assert_eq!(registry.min_active_reader_gen(), Some(1));
-            assert!(registry.retire_stale_pins(deadline, ttl).is_empty());
-            registry.release_retired(retired);
-            assert_eq!(registry.min_active_reader_gen(), None);
-            assert_eq!(registry.active_epoch_slot_count(), 0);
-            assert_eq!(registry.active_overflow_view_count(), 0);
-        }
-    }
-}

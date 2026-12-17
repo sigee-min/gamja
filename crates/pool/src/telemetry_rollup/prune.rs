@@ -222,10 +222,6 @@ impl TelemetryRollupStore {
                 }
                 (batch, count)
             };
-            #[cfg(test)]
-            if let Some(hook) = self.test_before_prune_commit.lock().take() {
-                hook();
-            }
             let _ = self.commit_kv_batch(&batch)?;
             return Ok(count);
         };
@@ -341,10 +337,6 @@ impl TelemetryRollupStore {
                 Ok((batch, deleted))
             },
             || {
-                #[cfg(test)]
-                if let Some(hook) = self.test_before_prune_commit.lock().take() {
-                    hook();
-                }
             },
         )
     }

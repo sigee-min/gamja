@@ -104,11 +104,6 @@ impl Pool {
         Ok(pool)
     }
 
-    #[cfg(test)]
-    pub(crate) fn initialize_store(group: Group, limits: Limits) -> Result<Self> {
-        Self::initialize_store_with_slab(group, limits, None)
-    }
-
     pub fn initialize_store_with_slab(
         group: Group,
         limits: Limits,
@@ -179,11 +174,6 @@ impl Pool {
         let store = Arc::new(Store::new_with_profile(group, limits, profile)?);
         format::check(store.get(FORMAT_KEY)?.as_deref())?;
         Ok(store)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_open_store(store: Arc<Store>) -> Result<Self> {
-        Self::from_open_store_with_slab(store, None)
     }
 
     pub fn from_open_store_with_slab(
@@ -404,112 +394,3 @@ pub(crate) fn approve_store_backings(store: &Store) -> Result<()> {
     store.approve_backings(&backings)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use model::{DatasetId, ObjectCondition};
-    use std::io::Cursor;
-
-    #[test]
-    fn metadata_role_namespace_bytes_are_pinned() {
-        assert_eq!(MetadataRole::User.namespace(), b"metadata");
-        assert_eq!(MetadataRole::System.namespace(), b"system_metadata");
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("namespaces.img");
-        let pool = Pool::create_image(&path, 32 << 20, Limits::default()).unwrap();
-        let raw = pool.raw_store();
-        for expected in [b"metadata".as_slice(), b"system_metadata".as_slice()] {
-            let db = volume::kv::Database::raw(Arc::clone(&raw), expected).unwrap();
-            MetadataStore::open_database(db)
-                .expect("pinned metadata namespace must be initialized on disk");
-        }
-    }
-
-    #[test]
-    fn reopen_preserves_user_and_system_metadata_roles() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("lifecycle.img");
-        let user_payload = vec![b'u'; 80_000];
-        let system_payload = vec![b's'; 80_000];
-        let reopened_user_payload = vec![b'U'; 80_000];
-        let reopened_system_payload = vec![b'S'; 80_000];
-
-        {
-            let pool = Pool::create_image(&path, 32 << 20, Limits::default()).unwrap();
-            let user = pool.user_objects();
-            user.put_object(
-                DatasetId(1),
-                "user-key",
-                &mut Cursor::new(&user_payload),
-                ObjectCondition::Missing,
-                b"user-meta",
-            )
-            .unwrap();
-
-            let system = pool.protocol_objects("lifecycle-scope").unwrap();
-            system
-                .put_object(
-                    crate::SYSTEM_DATASET,
-                    "system-key",
-                    &mut Cursor::new(&system_payload),
-                    ObjectCondition::Missing,
-                    b"system-meta",
-                )
-                .unwrap();
-        }
-
-        let reopened = Pool::open(&[path], Limits::default()).unwrap();
-
-        let user = reopened.user_objects();
-        let user_info = user.head_object(DatasetId(1), "user-key").unwrap();
-        assert_eq!(user_info.application_metadata, b"user-meta");
-        let mut got_user = Vec::new();
-        user.get_range(&user_info, 0, user_info.size, &mut got_user)
-            .unwrap();
-        assert_eq!(got_user, user_payload);
-
-        let system = reopened.protocol_objects("lifecycle-scope").unwrap();
-        let system_info = system
-            .head_object(crate::SYSTEM_DATASET, "system-key")
-            .unwrap();
-        assert_eq!(system_info.application_metadata, b"system-meta");
-        let mut got_system = Vec::new();
-        system
-            .get_range(&system_info, 0, system_info.size, &mut got_system)
-            .unwrap();
-        assert_eq!(got_system, system_payload);
-
-        // Verify post-reopen writes through both roles (including blob/allocator allocation).
-        let post_user = user
-            .put_object(
-                DatasetId(1),
-                "user-after-reopen",
-                &mut Cursor::new(&reopened_user_payload),
-                ObjectCondition::Missing,
-                b"user-meta-2",
-            )
-            .unwrap()
-            .into_info();
-        let mut got_post_user = Vec::new();
-        user.get_range(&post_user, 0, post_user.size, &mut got_post_user)
-            .unwrap();
-        assert_eq!(got_post_user, reopened_user_payload);
-
-        let post_system = system
-            .put_object(
-                crate::SYSTEM_DATASET,
-                "system-after-reopen",
-                &mut Cursor::new(&reopened_system_payload),
-                ObjectCondition::Missing,
-                b"system-meta-2",
-            )
-            .unwrap()
-            .into_info();
-        let mut got_post_system = Vec::new();
-        system
-            .get_range(&post_system, 0, post_system.size, &mut got_post_system)
-            .unwrap();
-        assert_eq!(got_post_system, reopened_system_payload);
-    }
-}

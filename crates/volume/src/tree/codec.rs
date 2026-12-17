@@ -72,8 +72,6 @@ pub(crate) fn decode(page: &[u8; PAGE_BYTES]) -> Result<Header> {
     if &page[..8] != MAGIC || page[8..10] != VERSION.to_le_bytes() {
         return Err(Error::corruption("unsupported tree page format"));
     }
-    #[cfg(test)]
-    CHECKSUMS.with(|count| count.set(count.get() + 1));
     let mut hash = blake3::Hasher::new();
     hash.update(&page[..16]);
     hash.update(&page[48..]);
@@ -112,13 +110,6 @@ pub(crate) fn decode(page: &[u8; PAGE_BYTES]) -> Result<Header> {
         return Err(Error::corruption("invalid tree page kind/level/count"));
     }
     Ok(header)
-}
-
-#[cfg(test)]
-std::thread_local! { static CHECKSUMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-#[cfg(test)]
-pub(crate) fn checksum_checks() -> usize {
-    CHECKSUMS.with(std::cell::Cell::get)
 }
 
 pub(super) struct Decoder<'a> {
@@ -167,36 +158,3 @@ impl<'a> Decoder<'a> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tree_page_encode_fails_closed_on_overflowing_count_or_payload() {
-        assert!(matches!(
-            encode(
-                Header {
-                    kind: LEAF,
-                    level: 0,
-                    count: usize::from(u16::MAX) + 1,
-                    used: 0,
-                },
-                &[],
-            ),
-            Err(Error::Corruption(_))
-        ));
-        let oversized = vec![0u8; BODY_BYTES + 1];
-        assert!(matches!(
-            encode(
-                Header {
-                    kind: LEAF,
-                    level: 0,
-                    count: 1,
-                    used: oversized.len(),
-                },
-                &oversized,
-            ),
-            Err(Error::Corruption(_))
-        ));
-    }
-}

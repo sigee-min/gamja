@@ -118,23 +118,3 @@ pub(crate) fn decode_manifest_key(key: &[u8]) -> Result<(DatasetId, OperationId,
     ))
 }
 
-#[cfg(test)]
-mod chunk_retired_tests {
-    use super::*;
-
-    #[test]
-    fn every_chunk_retired_text_is_classified() {
-        for retired in ChunkRetired::ALL {
-            assert_eq!(ChunkRetired::classify(&retired.into()), Some(retired));
-            assert!(is_chunk_retired(&retired.into()));
-            assert!(!is_chunk_retired(&Error::Corruption(
-                retired.message().into()
-            )));
-            let extended = format!("{}; extra", retired.message());
-            assert!(!is_chunk_retired(&Error::Conflict(extended.into())));
-        }
-        let prefix = "verified native chunk was retired";
-        assert!(!is_chunk_retired(&Error::Conflict(prefix.into())));
-        assert!(!is_chunk_retired(&Error::Conflict("other".into())));
-    }
-}

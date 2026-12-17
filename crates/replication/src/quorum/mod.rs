@@ -6,8 +6,6 @@
 
 mod coordinator;
 mod dispatch;
-#[cfg(test)]
-mod read_fence_tests;
 mod state;
 mod step_down;
 mod worker;

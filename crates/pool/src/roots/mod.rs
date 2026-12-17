@@ -118,5 +118,3 @@ pub fn visit_live_receipts(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests;

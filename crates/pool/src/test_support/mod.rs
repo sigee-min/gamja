@@ -2,19 +2,15 @@
 pub(crate) mod replication;
 
 use crate::{Pool, approval::Runtime, block::NativeBlockShard};
-use bytes::Bytes;
 use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{
     block::{Access, Attachment, VolumeId},
-    frames::{FrameCredit, FrameSink},
     replication::{ReplicaGroupId, ReplicaId},
     routing::{OwnerEpoch, ShardId},
 };
 
 use model::{DatasetId, Error, Result};
-use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
 use std::{
-    collections::BTreeMap,
     io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::Arc,
@@ -51,44 +47,6 @@ pub(crate) fn create_image(dir: &Path, name: &str, bytes: u64, limits: Limits) -
     let path = dir.join(name);
     drop(Pool::create_image(&path, bytes, limits)?);
     Ok(path)
-}
-
-pub(crate) fn make_target_ex(
-    idx: u8,
-    node: &str,
-    rack: Option<&str>,
-    devices: &[&str],
-    media_class: MediaClass,
-    tier_role: TierRole,
-) -> ReplicaTarget {
-    ReplicaTarget {
-        replica: rep_id(idx),
-        pool: format!("{idx:032x}"),
-        node: node.to_owned(),
-        zone: None,
-        rack: rack.map(str::to_owned),
-        backing_devices: devices.iter().map(|d| (*d).to_owned()).collect(),
-        capacity_bytes: 100 << 30,
-        unavailable_bytes: 0,
-        weight: 1,
-        media_class,
-        tier_role,
-        labels: BTreeMap::new(),
-        primary_affinity: default_primary_affinity(),
-        draining: false,
-        unhealthy: false,
-    }
-}
-
-pub(crate) fn make_target(idx: u8, rack: &str) -> ReplicaTarget {
-    make_target_ex(
-        idx,
-        &format!("node-{idx:02}"),
-        Some(rack),
-        &[&format!("nvme-{idx:02}")],
-        MediaClass::default(),
-        TierRole::default(),
-    )
 }
 
 pub(crate) struct DispatchWorkers {
@@ -142,22 +100,6 @@ impl Read for PartialRead {
         let n = self.input.read(&mut output[..max_len])?;
         self.left -= n;
         Ok(n)
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct CollectingSink(pub(crate) Vec<u8>);
-
-impl FrameSink for CollectingSink {
-    fn frame_bytes(&self) -> usize {
-        65536
-    }
-    fn reserve_credit(&mut self) -> Result<FrameCredit> {
-        Ok(Box::new(()))
-    }
-    fn push(&mut self, _: FrameCredit, frame: Bytes) -> Result<()> {
-        self.0.extend_from_slice(&frame);
-        Ok(())
     }
 }
 

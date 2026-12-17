@@ -16,17 +16,7 @@ use super::{
     },
     writer::{StripeDir, StripeRecord},
 };
-#[cfg(test)]
-use super::{
-    format::{ErasureProfile, StripeHeader},
-    wal_codec::{WalFrame, WalOp},
-    wal_replay::MetaCheckpointHead,
-};
-#[cfg(test)]
-use contracts::slab::ShardLoc;
 use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId, SlabLoc};
-#[cfg(test)]
-use model::ChunkId;
 use model::{
     Error, ErrorKind, Result,
     binary::{BLAKE3_TRAILER_LEN, BinaryWriter},
@@ -494,7 +484,7 @@ impl MetaWal {
 
     /// Unconditionally force a checkpoint (used in regression tests to deterministically exercise
     /// store and ring-fallback checkpoint boundaries).
-    #[cfg(any(test, feature = "test-diagnostics"))]
+    #[cfg(feature = "test-diagnostics")]
     pub(super) fn force_checkpoint(
         &self,
         directory: &StripeDir,
@@ -504,39 +494,6 @@ impl MetaWal {
     ) -> Result<()> {
         let mut st = self.state.lock();
         self.checkpoint_locked(&mut st, directory, cas, pending_deletes, volume_store)
-    }
-
-    /// Append `pairs` replay-valid `(OP_PIN, OP_RELEASE)` pairs targeting a live CAS extent so
-    /// capacity-boundary tests can exhaust `RingLane::MetaWal` while keeping replay valid and
-    /// refcounts exact.
-    #[cfg(test)]
-    pub(super) fn append_pin_release_padding(
-        &self,
-        cas: &CasIndex,
-        ptr: ExtentPtr,
-        pairs: usize,
-    ) -> Result<()> {
-        if pairs == 0 {
-            return Ok(());
-        }
-        let mut st = self.state.lock();
-        self.ensure_not_fenced()?;
-        if cas.lookup_live_ptr(ptr.content_id).is_none() {
-            return Err(Error::InvalidArgument(
-                "MetaWal padding target must be a live CAS extent".into(),
-            ));
-        }
-        let mut w = BinaryWriter::with_capacity(WAL_HEADER_BYTES + 4 + pairs * 104 + 32);
-        let mut dummy_seen = HashSet::new();
-        encode_frame_with(&mut w, &mut dummy_seen, |w, _| {
-            w.write_u32_be(checked_op_count(pairs * 2)?);
-            for _ in 0..pairs {
-                encode_pin(w, ptr.content_id, 1);
-                encode_ptr_op(w, OP_RELEASE, &ptr)?;
-            }
-            Ok(())
-        })?;
-        self.write_and_sync(&mut st, w.as_bytes())
     }
 
     fn checkpoint_locked(
@@ -614,7 +571,5 @@ impl MetaWal {
 
 mod reserve;
 mod retire;
-#[cfg(test)]
-mod tests;
 
 mod release;

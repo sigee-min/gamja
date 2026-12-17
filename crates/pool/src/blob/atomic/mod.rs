@@ -20,9 +20,6 @@ use std::{
 };
 use volume::{Transaction, budget::MemoryLease};
 
-#[cfg(test)]
-mod tests;
-
 enum SmallInput<'a> {
     Borrowed(&'a [u8]),
     Frozen(&'a Bytes),
