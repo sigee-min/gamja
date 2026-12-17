@@ -331,28 +331,10 @@ mod tests {
     type TestMtlsPems = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
 
     fn test_mtls_pems() -> Result<TestMtlsPems> {
-        let now = pki::now_secs();
-        let (mat, ca) = pki::CaAuthority::generate("gw-webdav-sec-test", now)?;
-        let dns = ["localhost".to_owned()];
-        let ips = [std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
-        let issue =
-            |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
-                let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
-                let signed = ca.sign_leaf(&pki::LeafCertSpec {
-                    serial,
-                    role,
-                    node_id,
-                    dns_names: &dns,
-                    ip_addrs: &ips,
-                    pubkey_sec1: &kp.pubkey_sec1,
-                    now_unix_secs: now,
-                    ttl_secs: 3600,
-                })?;
-                Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
-            };
-        let (sc, sk) = issue(10, pki::PeerRole::Agent, "agent-1")?;
-        let (cc, ck) = issue(11, pki::PeerRole::GatewayWebdav, "gw-webdav-1")?;
-        Ok((mat.cert_pem.into_bytes(), sc, sk, cc, ck))
+        let pki = pki::test_support::TestPki::generate("gw-webdav-sec-test")?;
+        let (sc, sk) = pki.issue_bytes(pki::PeerRole::Agent, "agent-1")?;
+        let (cc, ck) = pki.issue_bytes(pki::PeerRole::GatewayWebdav, "gw-webdav-1")?;
+        Ok((pki.ca_bytes().to_vec(), sc, sk, cc, ck))
     }
 
     #[derive(Default)]

@@ -16,7 +16,7 @@ use http_body_util::Empty;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use pingora_core::server::{RunArgs, ShutdownSignal, ShutdownSignalWatch};
-use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop};
+use pki::{CaAuthority, PeerRole};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
@@ -98,21 +98,17 @@ pub fn issue_cert(
     dns_names: &[String],
     ip_addrs: &[IpAddr],
 ) -> (String, String, [u8; 16]) {
-    let now = model::time::now_secs();
-    let kp = generate_keypair_and_pop(|_| b"edge-test-pop".to_vec()).expect("keypair");
-    let leaf = ca
-        .sign_leaf(&LeafCertSpec {
-            serial,
-            role,
-            node_id,
-            dns_names,
-            ip_addrs,
-            pubkey_sec1: &kp.pubkey_sec1,
-            ttl_secs: LEAF_CERT_TTL_SECS,
-            now_unix_secs: now,
-        })
-        .expect("sign leaf");
-    (leaf.cert_pem, kp.key_pem.to_string(), leaf.fingerprint)
+    let (cert, key, fp) = pki::test_support::sign_test_leaf(
+        ca,
+        serial,
+        role,
+        node_id,
+        dns_names,
+        ip_addrs,
+        model::time::now_secs(),
+    )
+    .expect("sign leaf");
+    (cert, key.to_string(), fp)
 }
 
 pub struct H1Client {

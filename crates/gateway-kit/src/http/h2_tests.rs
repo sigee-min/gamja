@@ -129,80 +129,35 @@ mod mtls_tests {
     use super::*;
     use arc_swap::ArcSwap;
     use hyper_util::rt::{TokioExecutor, TokioIo};
-    use pki::PeerRole;
-    use pki::{CaAuthority, LeafCertSpec, generate_keypair_and_pop};
+    use pki::{PeerRole, test_support::TestPki};
     use rustls::pki_types::ServerName;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
     use tokio::net::{TcpListener, TcpStream};
-    use tokio_rustls::TlsConnector;
 
-    struct TestPki {
-        ca_pem: String,
-        ca: CaAuthority,
-        now: u64,
-    }
-
-    impl TestPki {
-        fn new() -> Self {
-            let now = model::time::now_secs();
-            let (mat, ca) = CaAuthority::generate("gateway-kit-h2-test", now).unwrap();
-            Self {
-                ca_pem: mat.cert_pem,
-                ca,
-                now,
-            }
-        }
-
-        fn issue(&self, serial: u64, role: PeerRole, node_id: &str) -> (String, String) {
-            let kp = generate_keypair_and_pop(|_| b"test-pop".to_vec()).unwrap();
-            let dns = ["localhost".to_owned(), "s3.gamja.local".to_owned()];
-            let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
-            let cert_pem = self
-                .ca
-                .sign_leaf(&LeafCertSpec {
-                    serial,
-                    role,
-                    node_id,
-                    dns_names: &dns,
-                    ip_addrs: &ips,
-                    pubkey_sec1: &kp.pubkey_sec1,
-                    ttl_secs: pki::LEAF_CERT_TTL_SECS,
-                    now_unix_secs: self.now,
-                })
-                .unwrap();
-            (cert_pem.cert_pem, kp.key_pem.to_string())
-        }
-
-        fn client_connector(&self, cert_pem: &str, key_pem: &str, alpn: &[&[u8]]) -> TlsConnector {
-            let base = pki::tls::client(
-                self.ca_pem.as_bytes(),
-                cert_pem.as_bytes(),
-                key_pem.as_bytes(),
-            )
-            .unwrap();
-            let mut cfg = (*base.http_config).clone();
-            cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-            TlsConnector::from(Arc::new(cfg))
-        }
+    fn issue_h2_leaf(pki: &TestPki, role: PeerRole, node_id: &str) -> (String, String) {
+        pki.issue_with_sans(
+            role,
+            node_id,
+            &["localhost", "s3.gamja.local"],
+            &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        )
+        .unwrap()
     }
 
     #[tokio::test]
     async fn serve_http_mtls_handles_h2_multiplexing_h11_fallback_host_mismatch_and_role_allowlist()
     {
-        let pki = TestPki::new();
-        let (srv_cert, srv_key) = pki.issue(10, PeerRole::GatewayS3, "gw-s3-1");
-        let (edge_cert, edge_key) = pki.issue(11, PeerRole::Edge, "edge-1");
-        let (agent_cert, agent_key) = pki.issue(12, PeerRole::Agent, "agent-1");
+        let pki = TestPki::generate("gateway-kit-h2-test").unwrap();
+        let (srv_cert, srv_key) = issue_h2_leaf(&pki, PeerRole::GatewayS3, "gw-s3-1");
+        let (edge_cert, edge_key) = issue_h2_leaf(&pki, PeerRole::Edge, "edge-1");
+        let (agent_cert, agent_key) = issue_h2_leaf(&pki, PeerRole::Agent, "agent-1");
 
-        let acceptor = pki::tls::cluster_http_mtls(
-            srv_cert.as_bytes(),
-            srv_key.as_bytes(),
-            pki.ca_pem.as_bytes(),
-        )
-        .unwrap();
+        let acceptor =
+            pki::tls::cluster_http_mtls(srv_cert.as_bytes(), srv_key.as_bytes(), pki.ca_bytes())
+                .unwrap();
         let tls_slot = Arc::new(ArcSwap::from_pointee(acceptor));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -250,7 +205,13 @@ mod mtls_tests {
         });
 
         // A. ALPN `h2` concurrent multiplexed requests with :authority and NO Host header.
-        let h2_conn = pki.client_connector(&edge_cert, &edge_key, &[pki::tls::ALPN_H2]);
+        let h2_conn = pki
+            .client_connector_with_alpn(
+                edge_cert.as_bytes(),
+                edge_key.as_bytes(),
+                &[pki::tls::ALPN_H2],
+            )
+            .unwrap();
         let tcp = TcpStream::connect(addr).await.unwrap();
         let tls_stream = h2_conn
             .connect(ServerName::try_from("localhost").unwrap(), tcp)
@@ -298,7 +259,13 @@ mod mtls_tests {
         let _ = conn_task.await;
 
         // C. ALPN `http/1.1` fallback on the same mTLS server.
-        let h1_conn = pki.client_connector(&edge_cert, &edge_key, &[pki::tls::ALPN_HTTP11]);
+        let h1_conn = pki
+            .client_connector_with_alpn(
+                edge_cert.as_bytes(),
+                edge_key.as_bytes(),
+                &[pki::tls::ALPN_HTTP11],
+            )
+            .unwrap();
         let tcp1 = TcpStream::connect(addr).await.unwrap();
         let tls1 = h1_conn
             .connect(ServerName::try_from("localhost").unwrap(), tcp1)
@@ -326,7 +293,13 @@ mod mtls_tests {
         let _ = c1_task.await;
 
         // D. Unauthorized PeerRole (Agent) fails closed with 403 without invoking handler.
-        let agent_conn = pki.client_connector(&agent_cert, &agent_key, &[pki::tls::ALPN_H2]);
+        let agent_conn = pki
+            .client_connector_with_alpn(
+                agent_cert.as_bytes(),
+                agent_key.as_bytes(),
+                &[pki::tls::ALPN_H2],
+            )
+            .unwrap();
         let tcp_a = TcpStream::connect(addr).await.unwrap();
         let tls_a = agent_conn
             .connect(ServerName::try_from("localhost").unwrap(), tcp_a)
@@ -354,17 +327,14 @@ mod mtls_tests {
 
     #[tokio::test]
     async fn serve_http_mtls_supports_live_tls_acceptor_hot_reload() {
-        let pki = TestPki::new();
-        let (srv_cert1, srv_key1) = pki.issue(20, PeerRole::GatewayTable, "gw-table-1");
-        let (srv_cert2, srv_key2) = pki.issue(21, PeerRole::GatewayTable, "gw-table-1");
-        let (edge_cert, edge_key) = pki.issue(22, PeerRole::Edge, "edge-1");
+        let pki = TestPki::generate("gateway-kit-h2-test").unwrap();
+        let (srv_cert1, srv_key1) = issue_h2_leaf(&pki, PeerRole::GatewayTable, "gw-table-1");
+        let (srv_cert2, srv_key2) = issue_h2_leaf(&pki, PeerRole::GatewayTable, "gw-table-1");
+        let (edge_cert, edge_key) = issue_h2_leaf(&pki, PeerRole::Edge, "edge-1");
 
-        let acceptor1 = pki::tls::cluster_http_mtls(
-            srv_cert1.as_bytes(),
-            srv_key1.as_bytes(),
-            pki.ca_pem.as_bytes(),
-        )
-        .unwrap();
+        let acceptor1 =
+            pki::tls::cluster_http_mtls(srv_cert1.as_bytes(), srv_key1.as_bytes(), pki.ca_bytes())
+                .unwrap();
         let tls_slot = Arc::new(ArcSwap::from_pointee(acceptor1));
         let tls_reload = Arc::clone(&tls_slot);
 
@@ -381,7 +351,13 @@ mod mtls_tests {
             .unwrap();
         });
 
-        let connector = pki.client_connector(&edge_cert, &edge_key, &[pki::tls::ALPN_H2]);
+        let connector = pki
+            .client_connector_with_alpn(
+                edge_cert.as_bytes(),
+                edge_key.as_bytes(),
+                &[pki::tls::ALPN_H2],
+            )
+            .unwrap();
 
         // Connect before reload and record server leaf DER.
         let tls1 = connector
@@ -397,12 +373,9 @@ mod mtls_tests {
         drop(tls1);
 
         // Hot-reload TlsAcceptor with rotated server certificate.
-        let acceptor2 = pki::tls::cluster_http_mtls(
-            srv_cert2.as_bytes(),
-            srv_key2.as_bytes(),
-            pki.ca_pem.as_bytes(),
-        )
-        .unwrap();
+        let acceptor2 =
+            pki::tls::cluster_http_mtls(srv_cert2.as_bytes(), srv_key2.as_bytes(), pki.ca_bytes())
+                .unwrap();
         tls_reload.store(Arc::new(acceptor2));
 
         // New connection observes rotated server leaf cert and serves HTTP/2.
@@ -481,16 +454,13 @@ mod mtls_tests {
         ));
         let origin_guard = Arc::new(CsrfOriginGuard::new("https://s3.gamja.local").unwrap());
 
-        let pki = TestPki::new();
-        let (srv_cert, srv_key) = pki.issue(30, PeerRole::GatewayS3, "gw-s3-sigv4");
-        let (edge_cert, edge_key) = pki.issue(31, PeerRole::Edge, "edge-sigv4");
+        let pki = TestPki::generate("gateway-kit-h2-test").unwrap();
+        let (srv_cert, srv_key) = issue_h2_leaf(&pki, PeerRole::GatewayS3, "gw-s3-sigv4");
+        let (edge_cert, edge_key) = issue_h2_leaf(&pki, PeerRole::Edge, "edge-sigv4");
 
-        let acceptor = pki::tls::cluster_http_mtls(
-            srv_cert.as_bytes(),
-            srv_key.as_bytes(),
-            pki.ca_pem.as_bytes(),
-        )
-        .unwrap();
+        let acceptor =
+            pki::tls::cluster_http_mtls(srv_cert.as_bytes(), srv_key.as_bytes(), pki.ca_bytes())
+                .unwrap();
         let tls_slot = Arc::new(ArcSwap::from_pointee(acceptor));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -578,7 +548,13 @@ mod mtls_tests {
             &payload_hash,
         );
 
-        let connector = pki.client_connector(&edge_cert, &edge_key, &[pki::tls::ALPN_H2]);
+        let connector = pki
+            .client_connector_with_alpn(
+                edge_cert.as_bytes(),
+                edge_key.as_bytes(),
+                &[pki::tls::ALPN_H2],
+            )
+            .unwrap();
         let tls = connector
             .connect(
                 ServerName::try_from("localhost").unwrap(),

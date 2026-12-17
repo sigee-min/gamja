@@ -503,71 +503,12 @@ mod tests {
         start_multiplex_tls,
     };
 
-    pub(super) struct TestMtls {
-        #[cfg(feature = "authority")]
-        ca_authority: pki::CaAuthority,
-        #[cfg(feature = "authority")]
-        now: u64,
-        pub(super) ca: Vec<u8>,
-        pub(super) srv_cert: Vec<u8>,
-        pub(super) srv_key: Vec<u8>,
-        pub(super) cli_cert: Vec<u8>,
-        pub(super) cli_key: Vec<u8>,
-    }
-
-    fn issue_test_leaf(
-        ca: &pki::CaAuthority,
-        now: u64,
-        serial: u64,
-        role: pki::PeerRole,
-        node_id: &str,
-    ) -> Result<(Vec<u8>, Vec<u8>)> {
-        let dns = ["localhost".to_owned()];
-        let ips = [std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
-        let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
-        let signed = ca.sign_leaf(&pki::LeafCertSpec {
-            serial,
-            role,
-            node_id,
-            dns_names: &dns,
-            ip_addrs: &ips,
-            pubkey_sec1: &kp.pubkey_sec1,
-            now_unix_secs: now,
-            ttl_secs: 3600,
-        })?;
-        Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
-    }
-
-    impl TestMtls {
-        /// Issue an additional client leaf signed by this fixture CA for `role` / `node_id`.
-        #[cfg(feature = "authority")]
-        pub(super) fn issue_client(
-            &self,
-            serial: u64,
-            role: pki::PeerRole,
-            node_id: &str,
-        ) -> Result<(Vec<u8>, Vec<u8>)> {
-            issue_test_leaf(&self.ca_authority, self.now, serial, role, node_id)
-        }
-    }
-
-    pub(super) fn test_mtls() -> Result<TestMtls> {
-        let now = pki::now_secs();
-        let (mat, ca) = pki::CaAuthority::generate("gateway-kit-sec-test", now)?;
-        let (srv_cert, srv_key) = issue_test_leaf(&ca, now, 10, pki::PeerRole::Agent, "agent-1")?;
-        let (cli_cert, cli_key) =
-            issue_test_leaf(&ca, now, 11, pki::PeerRole::GatewayS3, "gw-s3-1")?;
-        Ok(TestMtls {
-            #[cfg(feature = "authority")]
-            ca_authority: ca,
-            #[cfg(feature = "authority")]
-            now,
-            ca: mat.cert_pem.into_bytes(),
-            srv_cert,
-            srv_key,
-            cli_cert,
-            cli_key,
-        })
+    pub(super) fn test_mtls() -> Result<pki::test_support::TestMtls> {
+        pki::test_support::TestMtls::new(
+            "gateway-kit-sec-test",
+            pki::PeerRole::GatewayS3,
+            "gw-s3-1",
+        )
     }
 
     type QueryHook = Box<dyn FnMut(&MemTable, usize) + Send>;

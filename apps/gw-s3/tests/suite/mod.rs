@@ -30,93 +30,7 @@ use transport::{
     start_multiplex_tls,
 };
 
-struct TestMtls {
-    ca: Vec<u8>,
-    srv_cert: Vec<u8>,
-    srv_key: Vec<u8>,
-    edge_cert: Vec<u8>,
-    edge_key: Vec<u8>,
-    function_cert: Vec<u8>,
-    function_key: Vec<u8>,
-    client_tls_dir: std::path::PathBuf,
-    console_cert: Vec<u8>,
-    console_key: Vec<u8>,
-}
-
-impl TestMtls {
-    /// `PeerRole::Edge` client for the gateway's cluster mTLS `:9000` listener.
-    fn edge_client(&self) -> transport::http_client::HttpClient {
-        gateway_kit::http::test_support::cluster_peer_http_client(
-            &self.edge_cert,
-            &self.edge_key,
-            &self.ca,
-        )
-    }
-
-    /// `PeerRole::Edge` cluster TLS slot a live `gamja-edge` dials the gateway with.
-    fn edge_slot(&self) -> gateway_kit::http::ClusterTlsSlot {
-        gateway_kit::http::ClusterTlsReloader::new()
-            .install_material(&self.edge_cert, &self.edge_key, &self.ca)
-            .unwrap()
-    }
-
-    /// Admitted non-Edge `PeerRole::GatewayFunction` HTTP/1.1 client (`gw-function` -> `gw-s3`).
-    fn function_client(&self) -> transport::http_client::HttpClient {
-        gateway_kit::http::test_support::cluster_peer_http_client(
-            &self.function_cert,
-            &self.function_key,
-            &self.ca,
-        )
-    }
-
-    /// Admitted non-Edge `PeerRole::GatewayFunction` cluster TLS slot for HTTP/2 connections.
-    fn function_slot(&self) -> gateway_kit::http::ClusterTlsSlot {
-        gateway_kit::http::ClusterTlsReloader::new()
-            .install_material(&self.function_cert, &self.function_key, &self.ca)
-            .unwrap()
-    }
-}
-
-fn test_mtls_bundle(dir: &std::path::Path) -> Result<TestMtls> {
-    let now = pki::now_secs();
-    let (mat, ca_auth) = pki::CaAuthority::generate("gw-s3-int-test", now)?;
-    let ca = mat.cert_pem.into_bytes();
-    let dns = ["localhost".to_owned()];
-    let ips = [std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)];
-    let issue = |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
-        let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
-        let signed = ca_auth.sign_leaf(&pki::LeafCertSpec {
-            serial,
-            role,
-            node_id,
-            dns_names: &dns,
-            ip_addrs: &ips,
-            pubkey_sec1: &kp.pubkey_sec1,
-            now_unix_secs: now,
-            ttl_secs: 3600,
-        })?;
-        Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
-    };
-    let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
-    let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayS3, "gw-s3-1")?;
-    let (edge_cert, edge_key) = issue(12, pki::PeerRole::Edge, "edge-1")?;
-    let (function_cert, function_key) = issue(13, pki::PeerRole::GatewayFunction, "gw-function-1")?;
-    let (console_cert, console_key) = issue(14, pki::PeerRole::Console, "console-1")?;
-    let client_tls_dir = dir.join("client-tls");
-    write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
-    Ok(TestMtls {
-        ca,
-        srv_cert,
-        srv_key,
-        edge_cert,
-        edge_key,
-        function_cert,
-        function_key,
-        client_tls_dir,
-        console_cert,
-        console_key,
-    })
-}
+use pki::test_support::TestMtls;
 
 async fn create_test_sa(
     authority: &auth::Authority,
@@ -516,7 +430,10 @@ impl Harness {
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"arn:aws:s3:::*"}]}"#,
         )
         .await;
-        let mtls = test_mtls_bundle(dir.path())?;
+        let mtls = TestMtls::new("gw-s3-int-test", pki::PeerRole::GatewayS3, "gw-s3-1")?;
+        let client_tls_dir = dir.path().join("client-tls");
+        write_pki_files_atomic(&client_tls_dir, &mtls.ca, &mtls.cli_cert, &mtls.cli_key)?;
+        let (console_cert, console_key) = mtls.issue_bytes(pki::PeerRole::Console, "console-1")?;
         let boundary = gateway_kit::http::test_support::stack::Boundary::new(
             seed_auth.clone(),
             PlatformTableClient::from_unified(tables.clone()),
@@ -530,19 +447,16 @@ impl Harness {
             &mtls,
             wrap(boundary.clone()),
         )?;
-        let mut cfg = base_cfg(
-            &dir.path().join("spool"),
-            agent.address(),
-            &mtls.client_tls_dir,
-        );
+        let mut cfg = base_cfg(&dir.path().join("spool"), agent.address(), &client_tls_dir);
         adjust(&mut cfg);
         let gw = S3GatewayNode::start_with_clock(cfg, clock).await?;
         let console_tables = transport::AgentPool::direct(
             transport::AgentEndpoint::direct(agent.address()),
-            transport::AgentPoolConfig::mtls(&mtls.ca, &mtls.console_cert, &mtls.console_key)?,
+            transport::AgentPoolConfig::mtls(&mtls.ca, &console_cert, &console_key)?,
         )?
         .platform_tables();
         let principal = format!("static:{ak}");
+        let pki = mtls.pki();
         Ok(Self {
             _dir: dir,
             catalog,
@@ -551,10 +465,26 @@ impl Harness {
             seed_auth,
             boundary,
             console_tables,
-            client: mtls.edge_client(),
-            edge_tls: mtls.edge_slot(),
-            function_client: mtls.function_client(),
-            function_tls: mtls.function_slot(),
+            client: gateway_kit::http::test_support::peer_http_client(
+                pki,
+                pki::PeerRole::Edge,
+                "edge-1",
+            ),
+            edge_tls: gateway_kit::http::test_support::peer_tls_slot(
+                pki,
+                pki::PeerRole::Edge,
+                "edge-1",
+            ),
+            function_client: gateway_kit::http::test_support::peer_http_client(
+                pki,
+                pki::PeerRole::GatewayFunction,
+                "gw-function-1",
+            ),
+            function_tls: gateway_kit::http::test_support::peer_tls_slot(
+                pki,
+                pki::PeerRole::GatewayFunction,
+                "gw-function-1",
+            ),
             outbox,
             objects,
             tables,

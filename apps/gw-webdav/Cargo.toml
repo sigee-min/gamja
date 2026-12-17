@@ -31,7 +31,7 @@ zeroize.workspace = true
 auth = { path = "../../crates/auth", features = ["test-support"] }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
-pki = { path = "../../crates/pki" }
+pki = { path = "../../crates/pki", features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

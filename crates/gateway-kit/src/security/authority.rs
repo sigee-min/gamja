@@ -208,8 +208,7 @@ mod tests {
         // Seed `_gamja.auth.sessions` through the Console-owned credential-authority writer
         // (`Authority::new`), then open the read-only gateway handle (`Authority::open_readonly`)
         // under the `GatewayS3` peer cert—matching the production stateless-gateway contract (#968).
-        let (console_cert, console_key) =
-            mtls.issue_client(12, pki::PeerRole::Console, "console-1")?;
+        let (console_cert, console_key) = mtls.issue_bytes(pki::PeerRole::Console, "console-1")?;
         let console_pool = AgentPool::direct(
             AgentEndpoint::direct(agent.address()),
             AgentPoolConfig::mtls(&mtls.ca, &console_cert, &console_key)?,
@@ -485,8 +484,8 @@ mod tests {
             cfg.network.allow_insecure_loopback = true;
             Ok(cfg)
         };
-        let pool_for_role = |serial: u64, role: PeerRole, node: &str| -> Result<AgentPool> {
-            let (cert, key) = mtls.issue_client(serial, role, node)?;
+        let pool_for_role = |_serial: u64, role: PeerRole, node: &str| -> Result<AgentPool> {
+            let (cert, key) = mtls.issue_bytes(role, node)?;
             AgentPool::direct(
                 AgentEndpoint::direct(agent.address()),
                 AgentPoolConfig::mtls(&mtls.ca, &cert, &key)?,

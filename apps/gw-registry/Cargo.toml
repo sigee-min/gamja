@@ -31,7 +31,7 @@ hyper.workspace = true
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 bytes.workspace = true
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
-pki = { path = "../../crates/pki" }
+pki = { path = "../../crates/pki", features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

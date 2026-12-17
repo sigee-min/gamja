@@ -2,17 +2,18 @@
 //! concurrent OCI v2 streams on it, with admission, deadlines and worker permits scoped to each
 //! request/stream rather than the TCP connection (no HTTP/1.1 `keep_alive(false)` assumption).
 
-use super::TestMtls;
 use auth::sigv4::sha256_hex;
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
+use pki::test_support::TestMtls;
 use std::net::SocketAddr;
 
 const STREAMS: usize = 16;
 
 pub(super) async fn assert_concurrent_h2_streams(mtls: &TestMtls, addr: SocketAddr) {
-    let edge = mtls.edge_slot();
+    let edge =
+        gateway_kit::http::test_support::peer_tls_slot(mtls.pki(), pki::PeerRole::Edge, "edge-1");
     let sender = gateway_kit::http::test_support::h2_connect::<Full<Bytes>>(&edge, addr).await;
     let base = format!("https://127.0.0.1:{}/v2/team/h2mux", addr.port());
     let mut tasks = tokio::task::JoinSet::new();

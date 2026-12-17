@@ -42,7 +42,7 @@ kvstore = { path = "../../crates/kvstore" }
 model = { path = "../../crates/model" }
 objects = { path = "../../crates/objects" }
 parking_lot.workspace = true
-pki = { path = "../../crates/pki" }
+pki = { path = "../../crates/pki", features = ["test-support"] }
 pool = { path = "../../crates/pool" }
 rawzip.workspace = true
 ring.workspace = true

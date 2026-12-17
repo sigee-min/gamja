@@ -423,16 +423,9 @@ mod tests {
             store::ControllerStore,
         };
         use contracts::replication::ReplicaGroupId;
-        use pki::{
-            CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop,
-            now_secs,
-        };
-        use std::{
-            net::{IpAddr, Ipv4Addr},
-            sync::Arc,
-        };
+        use pki::{PeerRole, test_support::TestPki};
+        use std::{net::Ipv4Addr, sync::Arc};
         use tempfile::tempdir;
-        use zeroize::Zeroizing;
 
         let dir = tempdir()?;
         let (gid, rid) = (ReplicaGroupId([11; 16]), ReplicaId([1; 16]));
@@ -458,34 +451,8 @@ mod tests {
             allow_loopback_hooks: false,
         };
 
-        struct TestCertBundle {
-            ca: Vec<u8>,
-            cert: Vec<u8>,
-            key: Zeroizing<Vec<u8>>,
-        }
-
-        let issue_ctrl_cert = |cluster: &str, serial: u64| -> Result<TestCertBundle> {
-            let now = now_secs();
-            let (ca_mat, ca_auth) = CaAuthority::generate(cluster, now)?;
-            let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
-            let leaf = ca_auth.sign_leaf(&LeafCertSpec {
-                serial,
-                role: PeerRole::Controller,
-                node_id: "ctrl-1",
-                dns_names: &["localhost".to_owned()],
-                ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-                pubkey_sec1: &kp.pubkey_sec1,
-                ttl_secs: LEAF_CERT_TTL_SECS,
-                now_unix_secs: now,
-            })?;
-            Ok(TestCertBundle {
-                ca: ca_mat.cert_pem.into_bytes(),
-                cert: leaf.cert_pem.into_bytes(),
-                key: Zeroizing::new(kp.key_pem.as_bytes().to_vec()),
-            })
-        };
-
-        let bundle1 = issue_ctrl_cert("peer-pool-test-1", 2)?;
+        let bundle1 =
+            TestPki::generate("peer-pool-test-1")?.issue_bundle(PeerRole::Controller, "ctrl-1")?;
         let consensus = ConsensusEngine::new(cfg, store, bundle1.ca, bundle1.cert, bundle1.key)?;
         assert_eq!(consensus.peer_pool().generation(), 1);
 
@@ -501,7 +468,8 @@ mod tests {
         assert!(s1.shares_connection(&s2));
 
         // Reloading controller TLS material must bump generation and refresh pooled clients.
-        let bundle2 = issue_ctrl_cert("peer-pool-test-2", 3)?;
+        let bundle2 =
+            TestPki::generate("peer-pool-test-2")?.issue_bundle(PeerRole::Controller, "ctrl-1")?;
         consensus.reload_tls(bundle2.ca, bundle2.cert, bundle2.key)?;
         assert_eq!(consensus.peer_pool().generation(), 2);
 

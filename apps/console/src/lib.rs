@@ -110,16 +110,18 @@ pub(crate) use model::hex::encode as encode_hex;
 
 #[cfg(test)]
 pub(crate) mod test_mtls {
-    use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::OnceLock;
+    use pki::PeerRole;
+    use std::{net::Ipv4Addr, ops::Deref, sync::OnceLock};
     use transport::{AgentPoolConfig, MultiplexServices, ServerConfig, ServerHandle};
 
-    pub(crate) struct TestMtls {
-        pub ca: Vec<u8>,
-        pub srv_cert: Vec<u8>,
-        pub srv_key: Vec<u8>,
-        pub cli_cert: Vec<u8>,
-        pub cli_key: Vec<u8>,
+    pub(crate) struct TestMtls(pki::test_support::TestMtls);
+
+    impl Deref for TestMtls {
+        type Target = pki::test_support::TestMtls;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
     }
 
     impl TestMtls {
@@ -141,35 +143,14 @@ pub(crate) mod test_mtls {
     pub(crate) fn get() -> &'static TestMtls {
         static PKI: OnceLock<TestMtls> = OnceLock::new();
         PKI.get_or_init(|| {
-            let now = pki::now_secs();
-            let (mat, ca) = pki::CaAuthority::generate("console-unit-test", now).unwrap();
-            let dns = ["localhost".to_owned()];
-            let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
-            let issue = |serial: u64, role: pki::PeerRole, node_id: &str| {
-                let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec()).unwrap();
-                let signed = ca
-                    .sign_leaf(&pki::LeafCertSpec {
-                        serial,
-                        role,
-                        node_id,
-                        dns_names: &dns,
-                        ip_addrs: &ips,
-                        pubkey_sec1: &kp.pubkey_sec1,
-                        now_unix_secs: now,
-                        ttl_secs: 3600,
-                    })
-                    .unwrap();
-                (signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec())
-            };
-            let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1");
-            let (cli_cert, cli_key) = issue(11, pki::PeerRole::Console, "console-1");
-            TestMtls {
-                ca: mat.cert_pem.into_bytes(),
-                srv_cert,
-                srv_key,
-                cli_cert,
-                cli_key,
-            }
+            TestMtls(
+                pki::test_support::TestMtls::new(
+                    "console-unit-test",
+                    PeerRole::Console,
+                    "console-1",
+                )
+                .unwrap(),
+            )
         })
     }
 }

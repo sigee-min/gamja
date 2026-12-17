@@ -624,12 +624,9 @@ mod tests {
         DEFAULT_HEARTBEAT_INTERVAL_MS,
     };
     use contracts::replication::ReplicaGroupId;
-    use pki::{
-        CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
-    };
-    use std::net::{IpAddr, Ipv4Addr};
+    use pki::{PeerRole, test_support::TestPki};
+    use std::net::Ipv4Addr;
     use tempfile::tempdir;
-    use zeroize::Zeroizing;
 
     #[test]
     fn build_table_client_reuses_direct_peer_pool_and_rebuilds_on_reload_tls() -> Result<()> {
@@ -657,34 +654,7 @@ mod tests {
             allow_loopback_hooks: false,
         };
 
-        struct TestCertBundle {
-            ca: Vec<u8>,
-            cert: Vec<u8>,
-            key: Zeroizing<Vec<u8>>,
-        }
-
-        let issue_ctrl = |cluster: &str, serial: u64| -> Result<TestCertBundle> {
-            let now = now_secs();
-            let (ca_mat, ca_auth) = CaAuthority::generate(cluster, now)?;
-            let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
-            let leaf = ca_auth.sign_leaf(&LeafCertSpec {
-                serial,
-                role: PeerRole::Controller,
-                node_id: "ctrl-1",
-                dns_names: &["localhost".to_owned()],
-                ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-                pubkey_sec1: &kp.pubkey_sec1,
-                ttl_secs: LEAF_CERT_TTL_SECS,
-                now_unix_secs: now,
-            })?;
-            Ok(TestCertBundle {
-                ca: ca_mat.cert_pem.into_bytes(),
-                cert: leaf.cert_pem.into_bytes(),
-                key: Zeroizing::new(kp.key_pem.as_bytes().to_vec()),
-            })
-        };
-
-        let b1 = issue_ctrl("split-pool-1", 2)?;
+        let b1 = TestPki::generate("split-pool-1")?.issue_bundle(PeerRole::Controller, "ctrl-1")?;
         let consensus = ConsensusEngine::new(cfg, store, b1.ca, b1.cert, b1.key)?;
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 17_700));
 
@@ -692,7 +662,7 @@ mod tests {
         let c2 = build_table_client(&consensus, addr)?;
         assert!(c1.shares_connection(&c2));
 
-        let b2 = issue_ctrl("split-pool-2", 3)?;
+        let b2 = TestPki::generate("split-pool-2")?.issue_bundle(PeerRole::Controller, "ctrl-1")?;
         consensus.reload_tls(b2.ca, b2.cert, b2.key)?;
         let c3 = build_table_client(&consensus, addr)?;
         let c4 = build_table_client(&consensus, addr)?;
