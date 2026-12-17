@@ -485,6 +485,14 @@ async fn kvstore_direct_tls_sni_routing_and_unknown_sni_and_plaintext_rejection(
     server_task.await.expect("shutdown");
 }
 
+async fn wait_permits(sem: &Semaphore, needed: u32) {
+    let permits = tokio::time::timeout(Duration::from_secs(2), sem.acquire_many(needed))
+        .await
+        .expect("connection slots must release within diagnostic timeout")
+        .expect("semaphore open");
+    drop(permits);
+}
+
 #[tokio::test]
 async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -535,7 +543,7 @@ async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
             .expect("must close before 1s");
         assert_eq!(res.unwrap_or(0), 0);
     }
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    wait_permits(&semaphore, 4).await;
     assert_eq!(per_ip.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0);
     assert_eq!(semaphore.available_permits(), 4);
 
@@ -569,15 +577,7 @@ async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
     // Release c1 -> per-IP slot frees up and a new connection is admitted
     drop(c1);
     hold.notify_one();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
-        if per_ip.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)) == 1
-            && semaphore.available_permits() == 3
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_permits(&semaphore, 3).await;
     assert_eq!(per_ip.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)), 1);
     let mut c3 = pki
         .client_connector()
@@ -592,15 +592,7 @@ async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
     drop(c2);
     drop(c3);
     hold.notify_waiters();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
-        if per_ip.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)) == 0
-            && semaphore.available_permits() == 4
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_permits(&semaphore, 4).await;
     assert_eq!(per_ip.tracked_ips(), 0);
     assert_eq!(semaphore.available_permits(), 4);
     let _ = shutdown_tx.send(true);
@@ -658,13 +650,7 @@ async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
     // Release g1 -> global permit frees up and a new connection is admitted
     drop(g1);
     hold.notify_one();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
-        if sem_b.available_permits() == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_permits(&sem_b, 1).await;
     assert_eq!(sem_b.available_permits(), 1);
     let mut g3 = pki
         .client_connector()
@@ -679,15 +665,7 @@ async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
     drop(g2);
     drop(g3);
     hold.notify_waiters();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
-        if per_ip_b.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)) == 0
-            && sem_b.available_permits() == 2
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_permits(&sem_b, 2).await;
     assert_eq!(per_ip_b.tracked_ips(), 0);
     assert_eq!(sem_b.available_permits(), 2);
     let _ = shutdown_tx_b.send(true);

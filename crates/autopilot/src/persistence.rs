@@ -577,7 +577,6 @@ fn parse_u64_attr(item: &Item, attr: &str) -> std::result::Result<u64, String> {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -829,6 +828,8 @@ mod tests {
         }
     }
 
+    const T0: u64 = u64::MAX - 10_000;
+
     fn replica(
         table: &Arc<AutopilotTableFixture>,
         id: &str,
@@ -837,6 +838,45 @@ mod tests {
         PlatformTableAutopilotStore::open(table.client(), id, 1000)
             .unwrap()
             .with_bootstrap_mode(mode)
+    }
+
+    fn leader(
+        table: &Arc<AutopilotTableFixture>,
+        id: &str,
+        mode: Tier2ApprovalMode,
+        at: u64,
+    ) -> Arc<PlatformTableAutopilotStore> {
+        let store = Arc::new(replica(table, id, mode));
+        store.try_become_leader(at).unwrap();
+        store
+    }
+
+    fn setup_leader(
+        mode: Tier2ApprovalMode,
+        at: u64,
+    ) -> (Arc<AutopilotTableFixture>, Arc<PlatformTableAutopilotStore>) {
+        let table = AutopilotTableFixture::new();
+        let store = leader(&table, "a", mode, at);
+        (table, store)
+    }
+
+    fn open_store(
+        table: &Arc<AutopilotTableFixture>,
+        id: &str,
+        ttl_ms: u64,
+    ) -> Arc<PlatformTableAutopilotStore> {
+        Arc::new(PlatformTableAutopilotStore::open(table.client(), id, ttl_ms).unwrap())
+    }
+
+    async fn first_blocked_card(
+        store: &Arc<PlatformTableAutopilotStore>,
+    ) -> crate::HumanApprovalCard {
+        durable_engine(store)
+            .decide_now(incident())
+            .await
+            .unwrap()
+            .blocked_cards
+            .remove(0)
     }
 
     #[test]
@@ -925,20 +965,17 @@ mod tests {
     #[test]
     fn missing_initialized_policy_blocks_auto_approve_on_takeover_and_retry() {
         use Tier2ApprovalMode::{AutoApprove, ManualOnly};
-        let table = AutopilotTableFixture::new();
-        let a = replica(&table, "a", AutoApprove);
-        let t = u64::MAX - 10000;
-        a.try_become_leader(t).unwrap();
+        let (table, a) = setup_leader(AutoApprove, T0);
         a.save_mode(ManualOnly).unwrap();
         assert!(table.delete_state_row(a.state_table, MODE_STATE_KEY));
         let b = replica(&table, "b", AutoApprove);
         assert!(matches!(
-            b.try_become_leader(t + 50).unwrap(),
+            b.try_become_leader(T0 + 50).unwrap(),
             LeaseAcquireOutcome::Standby { .. }
         ));
         assert!(matches!(b.read_policy(), Err(Error::Corruption(_))));
         a.release_lease().unwrap();
-        for at in [t + 100, t + 101] {
+        for at in [T0 + 100, T0 + 101] {
             assert!(matches!(b.try_become_leader(at), Err(Error::Corruption(_))));
             assert_eq!(b.held_epoch(), None);
             assert!(b.load_mode().is_err());
@@ -949,9 +986,7 @@ mod tests {
     #[test]
     fn malformed_policy_cannot_be_reinitialized() {
         use Tier2ApprovalMode::{AutoApprove, ManualOnly};
-        let table = AutopilotTableFixture::new();
-        let a = replica(&table, "a", ManualOnly);
-        a.try_become_leader(100).unwrap();
+        let (table, a) = setup_leader(ManualOnly, 100);
         let mut malformed = table.get_state_row(a.state_table, MODE_STATE_KEY).unwrap();
         malformed.insert("mode".into(), AttributeValue::Null);
         table.put_row(a.state_table, malformed);
@@ -971,8 +1006,8 @@ mod tests {
     fn takeover_fences_verified_policy_write_before_put() {
         use Tier2ApprovalMode::{AutoApprove, ManualOnly};
         let table = AutopilotTableFixture::new();
-        let a = PlatformTableAutopilotStore::open(table.client(), "a", 1000).unwrap();
-        let b = Arc::new(PlatformTableAutopilotStore::open(table.client(), "b", 1000).unwrap());
+        let a = open_store(&table, "a", 1000);
+        let b = open_store(&table, "b", 1000);
         a.try_become_leader(now_ms()).unwrap();
         a.save_mode(AutoApprove).unwrap();
         let successor = b.clone();
@@ -993,8 +1028,8 @@ mod tests {
     fn takeover_cannot_restore_selection_over_a_concurrent_acknowledged_write() {
         use Tier2ApprovalMode::{AutoApprove, ManualOnly};
         let table = AutopilotTableFixture::new();
-        let a = PlatformTableAutopilotStore::open(table.client(), "a", 1000).unwrap();
-        let b = Arc::new(PlatformTableAutopilotStore::open(table.client(), "b", 1000).unwrap());
+        let a = open_store(&table, "a", 1000);
+        let b = open_store(&table, "b", 1000);
         a.try_become_leader(now_ms()).unwrap();
         a.save_mode(AutoApprove).unwrap();
         // The verified writer lands between B's read and CAS. Simulate the
@@ -1016,7 +1051,7 @@ mod tests {
     #[test]
     fn audit_mirror_retries_from_first_failed_put_without_failing_snapshot() {
         let mock = AutopilotTableFixture::new();
-        let store = PlatformTableAutopilotStore::open(mock.client(), "ap", 1000).unwrap();
+        let store = open_store(&mock, "ap", 1000);
         store.try_become_leader(now_ms()).unwrap();
         let state = audit_state(1, 3);
         let mirrored = |seq| mock.has_audit_row(store.audit_table, DEFAULT_AUDIT_STREAM, seq);
@@ -1052,7 +1087,7 @@ mod tests {
     #[test]
     fn audit_mirror_reports_eviction_even_if_first_retained_put_fails() {
         let mock = AutopilotTableFixture::new();
-        let store = PlatformTableAutopilotStore::open(mock.client(), "ap", 1000).unwrap();
+        let store = open_store(&mock, "ap", 1000);
         store.try_become_leader(now_ms()).unwrap();
         mock.fail_audit_once.store(1, Ordering::Relaxed);
         commit_snapshot(&store, &audit_state(1, 3));
@@ -1085,8 +1120,8 @@ mod tests {
     #[test]
     fn a6_platform_store_cas_lease_fences_standby_and_stale_leader_and_persists_cursor() {
         let mock = AutopilotTableFixture::new();
-        let r1 = PlatformTableAutopilotStore::open(mock.client(), "replica-1", 1_000).unwrap();
-        let r2 = PlatformTableAutopilotStore::open(mock.client(), "replica-2", 1_000).unwrap();
+        let r1 = open_store(&mock, "replica-1", 1_000);
+        let r2 = open_store(&mock, "replica-2", 1_000);
 
         let at = now_ms();
         r1.try_become_leader(at).unwrap();
@@ -1151,22 +1186,30 @@ mod tests {
         }
     }
 
+    impl MidRpcInspectBackend {
+        fn new(
+            store: Arc<PlatformTableAutopilotStore>,
+            takeover: Option<Arc<PlatformTableAutopilotStore>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                store,
+                calls: AtomicUsize::new(0),
+                captured_status_mid_rpc: Mutex::new(None),
+                captured_rx_mid_rpc: Mutex::new(None),
+                takeover,
+            })
+        }
+    }
+
     #[tokio::test]
     async fn a24_in_flight_ticket_persisted_before_tier2_rpc_prevents_reexecution_after_crash() {
         let mock = AutopilotTableFixture::new();
-        let store1 =
-            Arc::new(PlatformTableAutopilotStore::open(mock.client(), "ap-1", 10_000).unwrap());
+        let store1 = open_store(&mock, "ap-1", 10_000);
         assert_eq!(
             store1.try_become_leader(now_ms()).unwrap(),
             LeaseAcquireOutcome::Leader { fence_epoch: 1 }
         );
-        let backend = Arc::new(MidRpcInspectBackend {
-            store: Arc::clone(&store1),
-            calls: AtomicUsize::new(0),
-            captured_status_mid_rpc: Mutex::new(None),
-            captured_rx_mid_rpc: Mutex::new(None),
-            takeover: None,
-        });
+        let backend = MidRpcInspectBackend::new(Arc::clone(&store1), None);
         let mut eng = AutopilotEngine::with_durability(
             AutopilotConfig::default(),
             backend.clone(),
@@ -1175,17 +1218,7 @@ mod tests {
         .unwrap();
 
         let eval = eng
-            .decide_now(AlertEvent {
-                event_id: "a24-evt".into(),
-                cluster: "prod".into(),
-                zone: "az-a".into(),
-                subject: "node-01".into(),
-                event_type: "io.gamja.cluster.node_degraded".into(),
-                severity: EventSeverity::Critical,
-                timestamp_ms: 1_700_000_000_000,
-                summary: "node-01 degraded".into(),
-                details: serde_json::json!({ "offline_nodes": 1 }),
-            })
+            .decide_now(incident_for("a24-evt", "node-01", 1_700_000_000_000))
             .await
             .unwrap();
         let card_id = eval.blocked_cards[0].card_id.clone();
@@ -1208,8 +1241,7 @@ mod tests {
         store1.release_lease().unwrap();
 
         // Simulate process restart recovering from `_gamja.autopilot.state`: card stays InFlight.
-        let store2 =
-            Arc::new(PlatformTableAutopilotStore::open(mock.client(), "ap-2", 10_000).unwrap());
+        let store2 = open_store(&mock, "ap-2", 10_000);
         store2.try_become_leader(now_ms()).unwrap();
         let mut restarted =
             AutopilotEngine::with_durability(AutopilotConfig::default(), backend.clone(), store2)
@@ -1273,10 +1305,7 @@ mod tests {
         };
         let op = key("a", None);
         for assisted in [false, true] {
-            let table = AutopilotTableFixture::new();
-            let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
-            let t = u64::MAX - 10000;
-            a.try_become_leader(t).unwrap();
+            let (table, a) = setup_leader(Tier2ApprovalMode::ManualOnly, T0);
             let mut engine = durable_engine(&a);
             let run = |engine: &mut AutopilotEngine, op: AskOperation| {
                 engine.require_leader()?;
@@ -1307,9 +1336,8 @@ mod tests {
             assert_eq!(run(&mut restarted, op.clone()).unwrap(), answer);
             assert!(run(&mut restarted, key("a", Some(""))).is_err());
             let fence = restarted.test_ask_completion(key("b", None));
-            table.set_decision_ms(t + 1000);
-            let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
-            b.try_become_leader(t + 1000).unwrap();
+            table.set_decision_ms(T0 + 1000);
+            let b = leader(&table, "b", Tier2ApprovalMode::ManualOnly, T0 + 1000);
             assert!(restarted.commit_ask(fence).is_err());
             assert!(run(&mut restarted, op.clone()).is_err());
             let mut successor = durable_engine(&b);
@@ -1328,18 +1356,22 @@ mod tests {
         }
     }
 
-    fn incident() -> AlertEvent {
+    fn incident_for(id: &str, subject: &str, timestamp_ms: u64) -> AlertEvent {
         AlertEvent {
-            event_id: "fenced".into(),
+            event_id: id.into(),
             cluster: "prod".into(),
             zone: "az-1".into(),
-            subject: "node-1".into(),
+            subject: subject.into(),
             event_type: "io.gamja.cluster.node_degraded".into(),
             severity: EventSeverity::Critical,
-            timestamp_ms: 1_700_000_000_000,
-            summary: "node degraded".into(),
+            timestamp_ms,
+            summary: format!("{subject} degraded"),
             details: serde_json::json!({"offline_nodes":1}),
         }
+    }
+
+    fn incident() -> AlertEvent {
+        incident_for("fenced", "node-1", 1_700_000_000_000)
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1423,10 +1455,7 @@ mod tests {
             Fault::Terminal,
             Fault::Cursor,
         ] {
-            let table = AutopilotTableFixture::new();
-            let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
-            let t = u64::MAX - 10000;
-            a.try_become_leader(t).unwrap();
+            let (table, a) = setup_leader(Tier2ApprovalMode::ManualOnly, T0);
             a.commit(&a.capture_cursor(None).unwrap(), StateWrite::Cursor(42))
                 .unwrap();
             let backend = Arc::new(InspectEffect {
@@ -1450,14 +1479,13 @@ mod tests {
             let result = engine.prepare_event(alert.clone(), Some((42, 43))).await;
             assert_eq!(result.is_ok(), fault == Fault::Cursor, "{fault:?}");
             if fault == Fault::Cursor {
-                table.set_decision_ms(t + 1000);
+                table.set_decision_ms(T0 + 1000);
                 assert!(
                     a.commit(&a.capture_cursor(Some(42)).unwrap(), StateWrite::Cursor(43))
                         .is_err()
                 );
             }
-            let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
-            b.try_become_leader(t + 1000).unwrap();
+            let b = leader(&table, "b", Tier2ApprovalMode::ManualOnly, T0 + 1000);
             let mut successor = AutopilotEngine::with_durability(
                 AutopilotConfig::default(),
                 backend.clone(),
@@ -1499,12 +1527,10 @@ mod tests {
     #[tokio::test]
     async fn failed_event_and_rejection_writes_do_not_suppress_redelivery() {
         let table = AutopilotTableFixture::new();
-        let t = u64::MAX - 10000;
         let mut last = String::new();
         for (i, holder) in ["a", "b", "c"].iter().enumerate() {
-            let store = Arc::new(replica(&table, holder, Tier2ApprovalMode::ManualOnly));
-            let at = t + i as u64 * 1000;
-            store.try_become_leader(at).unwrap();
+            let at = T0 + i as u64 * 1000;
+            let store = leader(&table, holder, Tier2ApprovalMode::ManualOnly, at);
             let mut engine = durable_engine(&store);
             match i {
                 0 => {
@@ -1537,15 +1563,8 @@ mod tests {
     #[tokio::test]
     async fn resolved_cards_restore_byte_capacity_oldest_first_across_restart() {
         use ApprovalCardStatus::*;
-        let table = AutopilotTableFixture::new();
-        let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
-        store.try_become_leader(u64::MAX - 10000).unwrap();
-        let mut template = durable_engine(&store)
-            .decide_now(incident())
-            .await
-            .unwrap()
-            .blocked_cards
-            .remove(0);
+        let (_table, store) = setup_leader(Tier2ApprovalMode::ManualOnly, T0);
+        let mut template = first_blocked_card(&store).await;
         template.dossier = None;
         template.evidence_summary.clear();
         let mut state = PersistedEngineState {
@@ -1595,15 +1614,8 @@ mod tests {
 
     #[tokio::test]
     async fn transitioned_card_using_reserve_allows_small_admission() {
-        let table = AutopilotTableFixture::new();
-        let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
-        store.try_become_leader(u64::MAX - 10000).unwrap();
-        let mut card = durable_engine(&store)
-            .decide_now(incident())
-            .await
-            .unwrap()
-            .blocked_cards
-            .remove(0);
+        let (_table, store) = setup_leader(Tier2ApprovalMode::ManualOnly, T0);
+        let mut card = first_blocked_card(&store).await;
         card.dossier = None;
         card.evidence_summary.clear();
         let limit = 15 * 1024 * 1024;
@@ -1636,16 +1648,9 @@ mod tests {
 
     #[tokio::test]
     async fn full_pending_backlog_rejects_admission_but_allows_resolution() {
-        let table = AutopilotTableFixture::new();
-        let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
-        store.try_become_leader(u64::MAX - 10000).unwrap();
+        let (_table, store) = setup_leader(Tier2ApprovalMode::ManualOnly, T0);
         let mut state = PersistedEngineState::default();
-        let mut card = durable_engine(&store)
-            .decide_now(incident())
-            .await
-            .unwrap()
-            .blocked_cards
-            .remove(0);
+        let mut card = first_blocked_card(&store).await;
         card.dossier = None;
         for i in 1..=crate::MAX_RETAINED_CARDS {
             card.card_id = format!("card-{i:06}");
@@ -1679,9 +1684,7 @@ mod tests {
     #[tokio::test]
     async fn checkpoint_requires_digest_on_restore_reservation_and_publish() {
         use crate::engine::outbox::{Event, Outcome};
-        let table = AutopilotTableFixture::new();
-        let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
-        store.try_become_leader(u64::MAX - 10000).unwrap();
+        let (table, store) = setup_leader(Tier2ApprovalMode::ManualOnly, T0);
         assert!(store.load_engine_state().unwrap().is_none());
         let first = durable_engine(&store).decide_now(incident()).await.unwrap();
         assert_eq!(first.blocked_cards[0].card_id, "card-000001");
@@ -1738,16 +1741,8 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_backlog_survives_crash_takeover_and_resolution() {
-        let table = AutopilotTableFixture::new();
-        let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
-        let t = u64::MAX - 10000;
-        a.try_become_leader(t).unwrap();
-        let template = durable_engine(&a)
-            .decide_now(incident())
-            .await
-            .unwrap()
-            .blocked_cards
-            .remove(0);
+        let (table, a) = setup_leader(Tier2ApprovalMode::ManualOnly, T0);
+        let template = first_blocked_card(&a).await;
         let mut state = PersistedEngineState {
             cards: vec![template],
             next_card_seq: 2,
@@ -1768,8 +1763,7 @@ mod tests {
                 .iter()
                 .any(|k| k.starts_with("record/"))
         );
-        let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
-        b.try_become_leader(t + 1000).unwrap();
+        let b = leader(&table, "b", Tier2ApprovalMode::ManualOnly, T0 + 1000);
         assert!(a.commit(&stale, StateWrite::Snapshot(&state)).is_err());
         let mut backlog = state;
         backlog.cards[0].evidence_summary = "z".repeat(14 * 1024 * 1024);
@@ -1791,8 +1785,7 @@ mod tests {
         );
         let initial = allocation_counter::measure(|| commit_snapshot(&b, &backlog));
         assert_eq!(b.load_engine_state().unwrap().unwrap().1, backlog);
-        let c = Arc::new(replica(&table, "c", Tier2ApprovalMode::ManualOnly));
-        c.try_become_leader(t + 2000).unwrap();
+        let c = leader(&table, "c", Tier2ApprovalMode::ManualOnly, T0 + 2000);
         let mut engine = durable_engine(&c);
         // Measure the entire public mutation including its fence, checkpoint,
         // transaction, cleanup, and audit mirror. Only the smaller card changes.
@@ -1845,39 +1838,33 @@ mod tests {
 
     #[test]
     fn paused_commit_expires_without_takeover_and_renewal_requires_fresh_capture() {
-        let table = AutopilotTableFixture::new();
-        let store = replica(&table, "a", Tier2ApprovalMode::ManualOnly);
-        let t = u64::MAX - 10000;
-        store.try_become_leader(t).unwrap();
+        let (table, store) = setup_leader(Tier2ApprovalMode::ManualOnly, T0);
         let old = store.capture(0).unwrap();
         let state = audit_state(1, 2);
         let clock = table.clone();
-        *table.before_decision.lock() = Some(Box::new(move || clock.set_decision_ms(t + 1000)));
+        *table.before_decision.lock() = Some(Box::new(move || clock.set_decision_ms(T0 + 1000)));
         assert!(store.commit(&old, StateWrite::Snapshot(&state)).is_err());
         assert_eq!(store.load_engine_state().unwrap(), None);
         assert_eq!(store.audit_mirror_diagnostics().head, 0);
         assert!(matches!(
-            store.try_become_leader(t + 900).unwrap(),
+            store.try_become_leader(T0 + 900).unwrap(),
             LeaseAcquireOutcome::Standby { .. }
         ));
         assert_eq!(store.held_epoch(), None);
         assert_eq!(
-            store.try_become_leader(t + 1000).unwrap(),
+            store.try_become_leader(T0 + 1000).unwrap(),
             LeaseAcquireOutcome::Leader { fence_epoch: 2 }
         );
         let stale = store.capture(0).unwrap();
-        store.try_become_leader(t + 1600).unwrap();
+        store.try_become_leader(T0 + 1600).unwrap();
         assert!(store.commit(&stale, StateWrite::Snapshot(&state)).is_err());
         commit_snapshot(&store, &state);
     }
 
     #[test]
     fn competing_revisions_and_takeover_before_successor_save_preserve_audit() {
-        let table = AutopilotTableFixture::new();
-        let a = replica(&table, "a", Tier2ApprovalMode::ManualOnly);
+        let (table, a) = setup_leader(Tier2ApprovalMode::ManualOnly, T0);
         let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
-        let t = u64::MAX - 10000;
-        a.try_become_leader(t).unwrap();
         let first = a.capture(0).unwrap();
         let second = a.capture(0).unwrap();
         let state = audit_state(1, 2);
@@ -1889,7 +1876,7 @@ mod tests {
         let old = a.capture(1).unwrap();
         let next = b.clone();
         *table.before_decision.lock() = Some(Box::new(move || {
-            next.try_become_leader(t + 1000).unwrap();
+            next.try_become_leader(T0 + 1000).unwrap();
         }));
         assert!(
             a.commit(&old, StateWrite::Snapshot(&audit_state(1, 4)))
@@ -1902,23 +1889,19 @@ mod tests {
 
     #[tokio::test]
     async fn lost_ack_after_timely_rejection_recovers_decision_and_chain() {
-        let table = AutopilotTableFixture::new();
-        let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
-        let t = u64::MAX - 10000;
-        a.try_become_leader(t).unwrap();
+        let (table, a) = setup_leader(Tier2ApprovalMode::ManualOnly, T0);
         let mut engine = durable_engine(&a);
         let id = engine.decide_now(incident()).await.unwrap().blocked_cards[0]
             .card_id
             .clone();
         let before = engine.audit_log().head_hash().to_owned();
-        table.set_decision_ms(t + 999);
+        table.set_decision_ms(T0 + 999);
         table.lose_ack.store(true, Ordering::Release);
         assert!(engine.reject_card(&id, "operator", "dismiss", 1).is_err());
         assert_eq!(engine.audit_log().head_hash(), before);
         assert_eq!(engine.policy_epoch(), None);
-        table.set_decision_ms(t + 1000);
-        let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
-        b.try_become_leader(t + 1000).unwrap();
+        table.set_decision_ms(T0 + 1000);
+        let b = leader(&table, "b", Tier2ApprovalMode::ManualOnly, T0 + 1000);
         let restored = durable_engine(&b);
         assert_eq!(
             restored.approval_cards()[0].status,
@@ -1935,17 +1918,9 @@ mod tests {
             Tier2ApprovalMode::ManualOnly,
             Tier2ApprovalMode::AutoApprove,
         ] {
-            let table = AutopilotTableFixture::new();
-            let a = Arc::new(replica(&table, "a", mode));
+            let (table, a) = setup_leader(mode, T0);
             let b = Arc::new(replica(&table, "b", mode));
-            a.try_become_leader(u64::MAX - 10000).unwrap();
-            let backend = Arc::new(MidRpcInspectBackend {
-                store: a.clone(),
-                calls: AtomicUsize::new(0),
-                captured_status_mid_rpc: Mutex::default(),
-                captured_rx_mid_rpc: Mutex::default(),
-                takeover: Some(b.clone()),
-            });
+            let backend = MidRpcInspectBackend::new(a.clone(), Some(b.clone()));
             let mut engine =
                 AutopilotEngine::with_durability(capped_config(), backend.clone(), a).unwrap();
             if mode == Tier2ApprovalMode::AutoApprove {
@@ -1998,10 +1973,7 @@ mod tests {
 
     #[tokio::test]
     async fn last_slot_survives_replay_restart_and_takeover() {
-        let table = AutopilotTableFixture::new();
-        let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::AutoApprove));
-        let t = u64::MAX - 10000;
-        a.try_become_leader(t).unwrap();
+        let (table, a) = setup_leader(Tier2ApprovalMode::AutoApprove, T0);
         let mut engine = capped(&a);
         let first = eligible(&mut engine, "node-1").await;
         let mut rival = capped(&a);
@@ -2042,8 +2014,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pending.blocked_cards[0].status, ApprovalCardStatus::Pending);
-        let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::AutoApprove));
-        b.try_become_leader(t + 1000).unwrap();
+        let b = leader(&table, "b", Tier2ApprovalMode::AutoApprove, T0 + 1000);
         let mut follower = capped(&b);
         let third = eligible(&mut follower, "node-3").await;
         let pending = follower
@@ -2065,9 +2036,7 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_consumption_is_unknown_until_a_full_window_passes() {
-        let table = AutopilotTableFixture::new();
-        let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::AutoApprove));
-        a.try_become_leader(u64::MAX - 10000).unwrap();
+        let (_table, a) = setup_leader(Tier2ApprovalMode::AutoApprove, T0);
         commit_snapshot(&a, &PersistedEngineState::default());
         let mut engine = capped(&a);
         assert!(engine.circuit_breaker_status().tripped);
@@ -2087,20 +2056,16 @@ mod tests {
     #[tokio::test]
     async fn reservation_follows_the_fenced_decision_even_on_lost_ack() {
         for lost_ack in [false, true] {
-            let table = AutopilotTableFixture::new();
-            let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::AutoApprove));
-            let t = u64::MAX - 10000;
-            a.try_become_leader(t).unwrap();
+            let (table, a) = setup_leader(Tier2ApprovalMode::AutoApprove, T0);
             let mut engine = capped(&a);
             let plan = eligible(&mut engine, "node-1").await;
             if lost_ack {
                 table.lose_ack.store(true, Ordering::Release);
             } else {
-                table.set_decision_ms(t + 1000);
+                table.set_decision_ms(T0 + 1000);
             }
             assert!(engine.commit_decide(plan.approving_review()).await.is_err());
-            let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::AutoApprove));
-            b.try_become_leader(t + 1000).unwrap();
+            let b = leader(&table, "b", Tier2ApprovalMode::AutoApprove, T0 + 1000);
             let recovered = capped(&b);
             assert_eq!(
                 recovered.circuit_breaker_status().count,
@@ -2119,10 +2084,7 @@ mod tests {
 
     #[tokio::test]
     async fn delayed_review_cannot_follow_same_holder_into_reacquired_epoch() {
-        let table = AutopilotTableFixture::new();
-        let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::AutoApprove));
-        let t = u64::MAX - 10000;
-        store.try_become_leader(t).unwrap();
+        let (_table, store) = setup_leader(Tier2ApprovalMode::AutoApprove, T0);
         let cfg = AutopilotConfig {
             api_key: Some(crate::config::SecretString::new("test")),
             ..Default::default()
@@ -2135,7 +2097,7 @@ mod tests {
             panic!()
         };
         let committed = store.load_engine_state().unwrap();
-        store.try_become_leader(t + 1000).unwrap();
+        store.try_become_leader(T0 + 1000).unwrap();
         assert!(
             engine
                 .reject_card("card-1", "operator", "later", 1)
@@ -2150,9 +2112,7 @@ mod tests {
     #[tokio::test]
     async fn lost_policy_reply_blocks_auto_review_until_same_holder_reacquires_and_reloads() {
         use Tier2ApprovalMode::{AutoApprove, ManualOnly};
-        let table = AutopilotTableFixture::new();
-        let store = Arc::new(replica(&table, "a", AutoApprove));
-        store.try_become_leader(now_ms()).unwrap();
+        let (table, store) = setup_leader(AutoApprove, now_ms());
         let mut engine = durable_engine(&store);
         assert_eq!(engine.tier2_approval_mode(), AutoApprove);
         *table.policy_fault.lock() = Some(PolicyFault::LoseReply);
@@ -2160,17 +2120,7 @@ mod tests {
         assert_eq!(engine.policy_epoch(), None);
         assert_eq!(engine.tier2_approval_mode(), ManualOnly);
         assert!(store.verify_replica_fence().is_err());
-        let alert = AlertEvent {
-            event_id: "uncertain-policy".into(),
-            cluster: "prod".into(),
-            zone: "az-a".into(),
-            subject: "node-01".into(),
-            event_type: "io.gamja.cluster.node_degraded".into(),
-            severity: EventSeverity::Critical,
-            timestamp_ms: now_ms(),
-            summary: "node degraded".into(),
-            details: serde_json::json!({ "offline_nodes": 1 }),
-        };
+        let alert = incident_for("uncertain-policy", "node-01", now_ms());
         assert!(engine.decide_now(alert.clone()).await.is_err());
         assert!(engine.approval_cards().is_empty());
         assert!(engine.reload_from_durability().is_err());
@@ -2191,17 +2141,14 @@ mod tests {
         );
         assert!(decision.blocked_cards[0].ai_review.is_none());
         store.release_lease().unwrap();
-        let restarted = Arc::new(replica(&table, "b", AutoApprove));
-        restarted.try_become_leader(now_ms()).unwrap();
+        let restarted = leader(&table, "b", AutoApprove, now_ms());
         assert_eq!(durable_engine(&restarted).tier2_approval_mode(), ManualOnly);
     }
 
     #[test]
     fn delayed_policy_write_cannot_overwrite_later_acknowledged_selection() {
         use Tier2ApprovalMode::{Advisory, AutoApprove, ManualOnly};
-        let table = AutopilotTableFixture::new();
-        let store = Arc::new(replica(&table, "a", ManualOnly));
-        store.try_become_leader(now_ms()).unwrap();
+        let (table, store) = setup_leader(ManualOnly, now_ms());
         let mut engine = durable_engine(&store);
         *table.policy_fault.lock() = Some(PolicyFault::Delay);
         assert!(engine.set_tier2_approval_mode(AutoApprove).is_err());
@@ -2222,31 +2169,18 @@ mod tests {
     #[tokio::test]
     async fn audit_checkpoint_persists_across_eviction_and_rejects_tamper_on_restart() {
         let mock = AutopilotTableFixture::new();
-        let store1 =
-            Arc::new(PlatformTableAutopilotStore::open(mock.client(), "ap-1", 10_000).unwrap());
+        let store1 = open_store(&mock, "ap-1", 10_000);
         store1.try_become_leader(now_ms()).unwrap();
-        let backend = Arc::new(NoopBackend);
-        let mut eng = AutopilotEngine::with_durability(
-            AutopilotConfig::default(),
-            backend.clone(),
-            store1.clone(),
-        )
-        .unwrap();
+        let mut eng = durable_engine(&store1);
         eng.set_audit_max_entries(2);
 
         for i in 1..=5u64 {
             let eval = eng
-                .decide_now(AlertEvent {
-                    event_id: format!("ev-ckpt-{i}"),
-                    cluster: "prod".into(),
-                    zone: "az-a".into(),
-                    subject: format!("node-{i:02}"),
-                    event_type: "io.gamja.cluster.node_degraded".into(),
-                    severity: EventSeverity::Critical,
-                    timestamp_ms: 1_700_000_000_000 + i * 1_000,
-                    summary: format!("node-{i:02} degraded"),
-                    details: serde_json::json!({ "offline_nodes": 1 }),
-                })
+                .decide_now(incident_for(
+                    &format!("ev-ckpt-{i}"),
+                    &format!("node-{i:02}"),
+                    1_700_000_000_000 + i * 1_000,
+                ))
                 .await
                 .unwrap();
             let card_id = eval.blocked_cards[0].card_id.clone();
@@ -2263,15 +2197,9 @@ mod tests {
         store1.release_lease().unwrap();
 
         // Clean restart verifies retained window against persisted AuditCheckpoint.
-        let store2 =
-            Arc::new(PlatformTableAutopilotStore::open(mock.client(), "ap-2", 10_000).unwrap());
+        let store2 = open_store(&mock, "ap-2", 10_000);
         store2.try_become_leader(now_ms()).unwrap();
-        let restarted = AutopilotEngine::with_durability(
-            AutopilotConfig::default(),
-            backend.clone(),
-            store2.clone(),
-        )
-        .unwrap();
+        let restarted = durable_engine(&store2);
         assert_eq!(restarted.audit_log().checkpoint(), expected_ckpt);
         assert_eq!(restarted.audit_log().head_hash(), expected_head);
         assert_eq!(restarted.audit_log().head_seq(), expected_head_seq);
@@ -2282,9 +2210,13 @@ mod tests {
         let mut tampered_state = store2.load_engine_state().unwrap().unwrap().1;
         tampered_state.audit_checkpoint.anchor_hash[0] ^= 0x01;
         commit_snapshot(&store2, &tampered_state);
-        let err = AutopilotEngine::with_durability(AutopilotConfig::default(), backend, store2)
-            .err()
-            .expect("tampered persisted checkpoint must fail restart");
+        let err = AutopilotEngine::with_durability(
+            AutopilotConfig::default(),
+            Arc::new(NoopBackend),
+            store2,
+        )
+        .err()
+        .expect("tampered persisted checkpoint must fail restart");
         assert!(
             err.to_string().contains("corrupt persisted audit log"),
             "unexpected error: {err}"

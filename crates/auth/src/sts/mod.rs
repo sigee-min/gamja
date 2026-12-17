@@ -662,52 +662,86 @@ mod tests {
     const ISS: &str = "https://idp.example.test";
     const ROLE: &str = "arn:gamja:iam::root:role/data-writer";
 
+    fn seed_role_in(
+        auth: &Authority,
+        namespace: &str,
+        name: &str,
+        trust_policy_json: &str,
+        inline_policy_json: Option<String>,
+        enabled: bool,
+    ) {
+        let actor = ActorAuthority::root();
+        if auth
+            .authz_store()
+            .get_namespace(namespace)
+            .unwrap()
+            .is_none()
+        {
+            auth.authz_store()
+                .upsert_namespace(
+                    &actor,
+                    UpsertNamespaceInput {
+                        namespace: namespace.into(),
+                        display_name: None,
+                        description: None,
+                        boundary_policy_json: None,
+                    },
+                )
+                .unwrap();
+        }
+        auth.authz_store()
+            .upsert_role(
+                &actor,
+                UpsertRoleInput {
+                    namespace: namespace.into(),
+                    name: name.into(),
+                    description: None,
+                    trust_policy_json: trust_policy_json.into(),
+                    attached_policies: vec![],
+                    inline_policy_json,
+                    permission_boundary: None,
+                    max_session_secs: 3600,
+                    allow_console_admin: false,
+                    enabled,
+                },
+            )
+            .unwrap();
+    }
+
+    const WEB_ID_TRUST: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#;
+
     fn seed_writer_role(auth: &Authority, allow_write: bool) {
         let act = if allow_write {
             r#"["s3:GetObject","s3:PutObject"]"#
         } else {
             r#""s3:GetObject""#
         };
-        auth.authz_store()
-            .upsert_namespace(
-                &ActorAuthority::root(),
-                UpsertNamespaceInput {
-                    namespace: "root".into(),
-                    display_name: None,
-                    description: None,
-                    boundary_policy_json: None,
-                },
-            )
-            .unwrap();
-        auth.authz_store()
-            .upsert_role(
-                &ActorAuthority::root(),
-                UpsertRoleInput {
-                    namespace: "root".into(),
-                    name: "data-writer".into(),
-                    description: None,
-                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
-                    attached_policies: vec![],
-                    inline_policy_json: Some(format!(
-                        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":{act},"Resource":"arn:aws:s3:::finance/*"}}]}}"#
-                    )),
-                    permission_boundary: None,
-                    max_session_secs: 3600,
-                    allow_console_admin: false,
-                    enabled: true,
-                },
-            )
-            .unwrap();
+        seed_role_in(
+            auth,
+            "root",
+            "data-writer",
+            WEB_ID_TRUST,
+            Some(format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":{act},"Resource":"arn:aws:s3:::finance/*"}}]}}"#
+            )),
+            true,
+        );
     }
 
-    async fn test_auth(store: Arc<CountingMemTable>) -> Arc<Authority> {
+    async fn test_auth_with_client(
+        client: contracts::table::PlatformTableClient,
+    ) -> Arc<Authority> {
         let mut cfg = Config::new("https://auth.example.test").unwrap();
         cfg.providers.oidc = Some(OidcConfig::new(ISS, "console"));
         cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
-        let auth = Authority::new(store.into_client(), cfg).await.unwrap();
+        let auth = Authority::new(client, cfg).await.unwrap();
         seed_writer_role(&auth, true);
         auth
+    }
+
+    async fn test_auth(store: Arc<CountingMemTable>) -> Arc<Authority> {
+        test_auth_with_client(store.into_client()).await
     }
 
     fn seed_issued(auth: &Authority, idx: u8, sub: &str, expires: u64) -> String {
@@ -958,179 +992,164 @@ mod tests {
         let valid_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#;
         let max_ext_id = "e".repeat(MAX_EXTERNAL_ID_LEN);
         let too_long_ext_id = "e".repeat(MAX_EXTERNAL_ID_LEN + 1);
+        let assume_req = |role_arn, role_session_name| assume::AssumeRoleRequest {
+            role_arn,
+            role_session_name,
+            ..assume::AssumeRoleRequest::default()
+        };
+        let web_req = |role_arn, session_name, session_policy_json| VerifiedWebIdentityInput {
+            identity: Identity::default(),
+            token_exp: 9999,
+            email_verified: None,
+            role_arn,
+            session_name,
+            duration_seconds: None,
+            session_policy_json,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
+        };
+        let assert_invalid = |err: Error, expected: &str| {
+            assert!(
+                matches!(err, Error::InvalidArgument(ref msg) if msg == expected),
+                "expected {expected:?}, got {err:?}"
+            );
+        };
+        let dur_err = "invalid STS duration or role session name";
 
         let ok = ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
-            role_arn: ROLE,
-            role_session_name: "ab",
             duration_seconds: Some(MIN_SESSION_SECS),
             policy_json: Some(valid_policy),
             external_id: Some(&max_ext_id),
-            ..assume::AssumeRoleRequest::default()
+            ..assume_req(ROLE, "ab")
         })
         .unwrap();
-        assert_eq!(ok.role_arn, ROLE);
-        assert_eq!(ok.role_session_name, "ab");
-        assert_eq!(ok.external_id, Some(max_ext_id.as_str()));
-
-        let bad_role = ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
-            role_arn: "not-a-role-arn",
-            role_session_name: "sess-1",
-            ..assume::AssumeRoleRequest::default()
-        })
-        .unwrap_err();
-        assert!(
-            matches!(bad_role, Error::InvalidArgument(ref msg) if msg == "invalid STS RoleArn")
+        assert_eq!(
+            (ok.role_arn, ok.role_session_name, ok.external_id),
+            (ROLE, "ab", Some(max_ext_id.as_str()))
         );
-
-        for bad_session in ["a", &"s".repeat(65), "bad/name", "bad name"] {
-            let err = ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
-                role_arn: ROLE,
-                role_session_name: bad_session,
-                ..assume::AssumeRoleRequest::default()
-            })
-            .unwrap_err();
-            assert!(
-                matches!(err, Error::InvalidArgument(ref msg) if msg == "invalid STS duration or role session name"),
-                "expected InvalidArgument for session name {bad_session:?}, got {err:?}"
-            );
-        }
-
-        let bad_policy = ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
-            role_arn: ROLE,
-            role_session_name: "sess-1",
-            policy_json: Some("{invalid json"),
-            ..assume::AssumeRoleRequest::default()
-        })
-        .unwrap_err();
-        assert!(matches!(bad_policy, Error::InvalidArgument(_)));
-
-        for bad_ext in ["", too_long_ext_id.as_str(), "bad\nid", "bad\0id"] {
-            let err = ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
-                role_arn: ROLE,
-                role_session_name: "sess-1",
-                external_id: Some(bad_ext),
-                ..assume::AssumeRoleRequest::default()
-            })
-            .unwrap_err();
-            assert!(
-                matches!(err, Error::InvalidArgument(ref msg) if msg == "invalid STS ExternalId"),
-                "expected invalid STS ExternalId for {bad_ext:?}, got {err:?}"
-            );
-        }
 
         let expected_bad_policy_msg = match compile_policy("{invalid json", PolicyKind::Session) {
             Err(Error::InvalidArgument(msg)) => msg,
             other => panic!("expected InvalidArgument from compile_policy, got {other:?}"),
         };
 
-        for (bad_arn, expected_msg) in [
-            ("not-a-role-arn", "ARN must begin with 'arn:'"),
-            ("arn:gamja:s3:::not-a-role", "expected IAM role ARN"),
+        // Field & multi-invalid-field precedence: AssumeRole checks ARN -> session name -> policy -> ExternalId.
+        let long_session = "s".repeat(65);
+        for (req, expected) in [
+            (
+                assume_req("not-a-role-arn", "sess-1"),
+                "invalid STS RoleArn",
+            ),
+            (assume_req(ROLE, "a"), dur_err),
+            (assume_req(ROLE, &long_session), dur_err),
+            (assume_req(ROLE, "bad/name"), dur_err),
+            (assume_req(ROLE, "bad name"), dur_err),
+            (
+                assume::AssumeRoleRequest {
+                    policy_json: Some("{invalid json"),
+                    ..assume_req(ROLE, "sess-1")
+                },
+                &*expected_bad_policy_msg,
+            ),
+            (
+                assume::AssumeRoleRequest {
+                    external_id: Some(""),
+                    ..assume_req(ROLE, "sess-1")
+                },
+                "invalid STS ExternalId",
+            ),
+            (
+                assume::AssumeRoleRequest {
+                    external_id: Some(&too_long_ext_id),
+                    ..assume_req(ROLE, "sess-1")
+                },
+                "invalid STS ExternalId",
+            ),
+            (
+                assume::AssumeRoleRequest {
+                    external_id: Some("bad\nid"),
+                    ..assume_req(ROLE, "sess-1")
+                },
+                "invalid STS ExternalId",
+            ),
+            (
+                assume::AssumeRoleRequest {
+                    external_id: Some("bad\0id"),
+                    ..assume_req(ROLE, "sess-1")
+                },
+                "invalid STS ExternalId",
+            ),
+            (
+                assume::AssumeRoleRequest {
+                    policy_json: Some("{invalid json"),
+                    external_id: Some(""),
+                    ..assume_req("not-a-role-arn", "x")
+                },
+                "invalid STS RoleArn",
+            ),
+            (
+                assume::AssumeRoleRequest {
+                    policy_json: Some("{invalid json"),
+                    external_id: Some(""),
+                    ..assume_req(ROLE, "x")
+                },
+                dur_err,
+            ),
+            (
+                assume::AssumeRoleRequest {
+                    policy_json: Some("{invalid json"),
+                    external_id: Some(""),
+                    ..assume_req(ROLE, "sess-1")
+                },
+                &*expected_bad_policy_msg,
+            ),
+        ] {
+            assert_invalid(
+                ValidatedAssumeRoleInput::from_assume_role(req).unwrap_err(),
+                expected,
+            );
+        }
+
+        // WebIdentity ARN validation & precedence: session name -> policy -> ARN.
+        for (arn, sess, pol, expected) in [
+            (
+                "not-a-role-arn",
+                "sess-1",
+                None,
+                "ARN must begin with 'arn:'",
+            ),
+            (
+                "arn:gamja:s3:::not-a-role",
+                "sess-1",
+                None,
+                "expected IAM role ARN",
+            ),
             (
                 "arn:gamja:iam::root:user/alice",
+                "sess-1",
+                None,
                 "expected IAM role/<name> ARN",
             ),
             (
                 "arn:gamja:iam::root:policy/read-only",
+                "sess-1",
+                None,
                 "expected IAM role/<name> ARN",
             ),
+            ("not-a-role-arn", "x", Some("{invalid json"), dur_err),
+            (
+                "not-a-role-arn",
+                "sess-1",
+                Some("{invalid json"),
+                &*expected_bad_policy_msg,
+            ),
         ] {
-            let web_bad_role =
-                ValidatedAssumeRoleInput::from_web_identity(&VerifiedWebIdentityInput {
-                    identity: Identity::default(),
-                    token_exp: 9999,
-                    email_verified: None,
-                    role_arn: bad_arn,
-                    session_name: "sess-1",
-                    duration_seconds: None,
-                    session_policy_json: None,
-                    tags: &[],
-                    transitive_tag_keys: &[],
-                    source_identity: None,
-                })
-                .unwrap_err();
-            assert!(
-                matches!(web_bad_role, Error::InvalidArgument(ref msg) if msg == expected_msg),
-                "expected {expected_msg:?} for web-identity ARN {bad_arn:?}, got {web_bad_role:?}"
+            assert_invalid(
+                ValidatedAssumeRoleInput::from_web_identity(&web_req(arn, sess, pol)).unwrap_err(),
+                expected,
             );
         }
-
-        // Multi-invalid-field precedence: AssumeRole checks ARN -> session name -> policy -> ExternalId.
-        let assume_arn_first =
-            ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
-                role_arn: "not-a-role-arn",
-                role_session_name: "x",
-                policy_json: Some("{invalid json"),
-                external_id: Some(""),
-                ..assume::AssumeRoleRequest::default()
-            })
-            .unwrap_err();
-        assert!(
-            matches!(assume_arn_first, Error::InvalidArgument(ref msg) if msg == "invalid STS RoleArn")
-        );
-
-        let assume_session_before_policy =
-            ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
-                role_arn: ROLE,
-                role_session_name: "x",
-                policy_json: Some("{invalid json"),
-                external_id: Some(""),
-                ..assume::AssumeRoleRequest::default()
-            })
-            .unwrap_err();
-        assert!(
-            matches!(assume_session_before_policy, Error::InvalidArgument(ref msg) if msg == "invalid STS duration or role session name")
-        );
-
-        let assume_policy_before_ext =
-            ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
-                role_arn: ROLE,
-                role_session_name: "sess-1",
-                policy_json: Some("{invalid json"),
-                external_id: Some(""),
-                ..assume::AssumeRoleRequest::default()
-            })
-            .unwrap_err();
-        assert!(
-            matches!(assume_policy_before_ext, Error::InvalidArgument(ref msg) if msg == &expected_bad_policy_msg)
-        );
-
-        // Multi-invalid-field precedence: WebIdentity checks session name -> policy -> ARN.
-        let web_session_first =
-            ValidatedAssumeRoleInput::from_web_identity(&VerifiedWebIdentityInput {
-                identity: Identity::default(),
-                token_exp: 9999,
-                email_verified: None,
-                role_arn: "not-a-role-arn",
-                session_name: "x",
-                duration_seconds: None,
-                session_policy_json: Some("{invalid json"),
-                tags: &[],
-                transitive_tag_keys: &[],
-                source_identity: None,
-            })
-            .unwrap_err();
-        assert!(
-            matches!(web_session_first, Error::InvalidArgument(ref msg) if msg == "invalid STS duration or role session name")
-        );
-
-        let web_policy_before_arn =
-            ValidatedAssumeRoleInput::from_web_identity(&VerifiedWebIdentityInput {
-                identity: Identity::default(),
-                token_exp: 9999,
-                email_verified: None,
-                role_arn: "not-a-role-arn",
-                session_name: "sess-1",
-                duration_seconds: None,
-                session_policy_json: Some("{invalid json"),
-                tags: &[],
-                transitive_tag_keys: &[],
-                source_identity: None,
-            })
-            .unwrap_err();
-        assert!(
-            matches!(web_policy_before_arn, Error::InvalidArgument(ref msg) if msg == &expected_bad_policy_msg)
-        );
 
         let mut role = RoleRecord {
             namespace: "root".into(),
@@ -1147,13 +1166,8 @@ mod tests {
             updated_at: 0,
         };
 
-        let defaulted = ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
-            role_arn: ROLE,
-            role_session_name: "sess-1",
-            duration_seconds: None,
-            ..assume::AssumeRoleRequest::default()
-        })
-        .unwrap();
+        let defaulted =
+            ValidatedAssumeRoleInput::from_assume_role(assume_req(ROLE, "sess-1")).unwrap();
         assert_eq!(defaulted.effective_duration(&role).unwrap(), 1800);
         role.max_session_secs = 7200;
         assert_eq!(
@@ -1162,27 +1176,19 @@ mod tests {
         );
 
         let clamped = ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
-            role_arn: ROLE,
-            role_session_name: "sess-1",
             duration_seconds: Some(MAX_SESSION_SECS),
-            ..assume::AssumeRoleRequest::default()
+            ..assume_req(ROLE, "sess-1")
         })
         .unwrap();
         assert_eq!(clamped.effective_duration(&role).unwrap(), 7200);
 
         for invalid_dur in [MIN_SESSION_SECS - 1, MAX_SESSION_SECS + 1] {
             let input = ValidatedAssumeRoleInput::from_assume_role(assume::AssumeRoleRequest {
-                role_arn: ROLE,
-                role_session_name: "sess-1",
                 duration_seconds: Some(invalid_dur),
-                ..assume::AssumeRoleRequest::default()
+                ..assume_req(ROLE, "sess-1")
             })
             .unwrap();
-            let err = input.effective_duration(&role).unwrap_err();
-            assert!(
-                matches!(err, Error::InvalidArgument(ref msg) if msg == "invalid STS duration or role session name"),
-                "expected duration error for {invalid_dur}, got {err:?}"
-            );
+            assert_invalid(input.effective_duration(&role).unwrap_err(), dur_err);
         }
     }
 
@@ -1316,13 +1322,7 @@ mod tests {
     }
 
     async fn probed_test_auth(store: Arc<RoleLookupProbeTable>) -> Arc<Authority> {
-        let mut cfg = Config::new("https://auth.example.test").unwrap();
-        cfg.providers.oidc = Some(OidcConfig::new(ISS, "console"));
-        cfg.providers.bootstrap_admin_password =
-            Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
-        let auth = Authority::new(store.into_client(), cfg).await.unwrap();
-        seed_writer_role(&auth, true);
-        auth
+        test_auth_with_client(store.into_client()).await
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1358,33 +1358,34 @@ mod tests {
             Ok(())
         })));
 
+        let assert_cold_blocking = |label: &str, sess: &SigningSession| -> Result<()> {
+            let reads = std::mem::take(&mut *observed.lock());
+            assert_eq!(reads.len(), 1, "expected 1 role-store read for {label}");
+            assert_ne!(
+                reads[0].0, caller_thread,
+                "{label} must run off async thread"
+            );
+            assert_eq!(
+                reads[0].1,
+                initial_permits - 1,
+                "{label} must hold a state_slots permit"
+            );
+            assert_eq!(auth.state_slots.available_permits(), initial_permits);
+            assert!(sess.allows(
+                contracts::iam_actions::s3::PUT_OBJECT,
+                "arn:aws:s3:::finance/doc.csv",
+            )?);
+            observed.lock().clear();
+            Ok(())
+        };
+
         // 1. Cold STS role-backed lookup must execute role resolution in the bounded blocking lane.
         store.inner.reset_read_counts();
         let sts_cold = auth
             .signing_session(&sts_ak)
             .await?
             .expect("cold STS session");
-        let sts_reads = std::mem::take(&mut *observed.lock());
-        assert_eq!(
-            sts_reads.len(),
-            1,
-            "expected exactly one role-store read for cold STS"
-        );
-        assert_ne!(
-            sts_reads[0].0, caller_thread,
-            "cold STS role resolution must not run on the async caller thread"
-        );
-        assert_eq!(
-            sts_reads[0].1,
-            initial_permits - 1,
-            "cold STS role resolution must hold a state_slots blocking permit"
-        );
-        assert_eq!(auth.state_slots.available_permits(), initial_permits);
-        assert!(sts_cold.allows(
-            contracts::iam_actions::s3::PUT_OBJECT,
-            "arn:aws:s3:::finance/doc.csv",
-        )?);
-        observed.lock().clear();
+        assert_cold_blocking("cold STS", &sts_cold)?;
 
         // Warm STS cache hit must not touch storage or the role store.
         let reads_after_cold = store.inner.read_calls();
@@ -1401,26 +1402,7 @@ mod tests {
             .signing_session(&static_key.access_key)
             .await?
             .expect("cold static-key session");
-        let sk_reads = std::mem::take(&mut *observed.lock());
-        assert_eq!(
-            sk_reads.len(),
-            1,
-            "expected exactly one role-store read for cold static key"
-        );
-        assert_ne!(
-            sk_reads[0].0, caller_thread,
-            "cold static-key role resolution must not run on the async caller thread"
-        );
-        assert_eq!(
-            sk_reads[0].1,
-            initial_permits - 1,
-            "cold static-key role resolution must hold a state_slots blocking permit"
-        );
-        assert_eq!(auth.state_slots.available_permits(), initial_permits);
-        assert!(sk_cold.allows(
-            contracts::iam_actions::s3::PUT_OBJECT,
-            "arn:aws:s3:::finance/doc.csv",
-        )?);
+        assert_cold_blocking("cold static key", &sk_cold)?;
 
         store.set_get_item_hook(None);
         Ok(())
@@ -1471,21 +1453,7 @@ mod tests {
         drop(held);
 
         // 3. Disabled role resolves to Ok(None).
-        auth.authz_store().upsert_role(
-            &ActorAuthority::root(),
-            UpsertRoleInput {
-                namespace: "root".into(),
-                name: "data-writer".into(),
-                description: None,
-                trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
-                attached_policies: vec![],
-                inline_policy_json: None,
-                permission_boundary: None,
-                max_session_secs: 3600,
-                allow_console_admin: false,
-                enabled: false,
-            },
-        )?;
+        seed_role_in(&auth, "root", "data-writer", WEB_ID_TRUST, None, false);
         assert!(auth.signing_session(&ak).await?.is_none());
 
         // 4. Missing/deleted role resolves to Ok(None).
@@ -1603,54 +1571,14 @@ mod tests {
         cfg.providers.oidc = Some(idp.oidc_config());
         let auth = Authority::new(table.into_client(), cfg).await.unwrap();
 
-        let actor = ActorAuthority::root();
-        auth.authz_store()
-            .upsert_namespace(
-                &actor,
-                UpsertNamespaceInput {
-                    namespace: "tenant-ro".into(),
-                    display_name: None,
-                    description: None,
-                    boundary_policy_json: None,
-                },
-            )
-            .unwrap();
         let trusted_role = "arn:gamja:iam::tenant-ro:role/kv-reader";
-        auth.authz_store()
-            .upsert_role(
-                &actor,
-                UpsertRoleInput {
-                    namespace: "tenant-ro".into(),
-                    name: "kv-reader".into(),
-                    description: None,
-                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":["alice"]}}}]}"#.into(),
-                    attached_policies: vec![],
-                    inline_policy_json: None,
-                    permission_boundary: None,
-                    max_session_secs: 3600,
-                    allow_console_admin: false,
-                    enabled: true,
-                },
-            )
-            .unwrap();
         let untrusted_role = "arn:gamja:iam::tenant-ro:role/denied-role";
-        auth.authz_store()
-            .upsert_role(
-                &actor,
-                UpsertRoleInput {
-                    namespace: "tenant-ro".into(),
-                    name: "denied-role".into(),
-                    description: None,
-                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":["someone-else"]}}}]}"#.into(),
-                    attached_policies: vec![],
-                    inline_policy_json: None,
-                    permission_boundary: None,
-                    max_session_secs: 3600,
-                    allow_console_admin: false,
-                    enabled: true,
-                },
-            )
-            .unwrap();
+        for (name, sub) in [("kv-reader", "alice"), ("denied-role", "someone-else")] {
+            let trust = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{{"StringEquals":{{"gamja:sub":["{sub}"]}}}}}}]}}"#
+            );
+            seed_role_in(&auth, "tenant-ro", name, &trust, None, true);
+        }
 
         // Arm fail-on-write and fail-on-transact traps to prove zero session writes occur.
         table.fail_next_write.store(true, Ordering::Release);
@@ -1679,46 +1607,32 @@ mod tests {
         );
 
         let now = idp.now_secs();
-
-        // 2. Bad signature (signed with a different Ed25519 key) -> Unauthorized.
         let wrong_key = SigningKey::from_bytes(&[99u8; 32]);
         let bad_sig_jwt = sign_eddsa(
             &wrong_key,
             "k1",
             &json!({"iss": idp.issuer, "sub": "alice", "aud": "console", "iat": now - 1, "exp": now + 600}),
         );
-        assert!(matches!(
-            auth.verify_web_identity_principal(trusted_role, &bad_sig_jwt, "gw-kvstore")
-                .await,
-            Err(Error::Unauthorized)
-        ));
-
-        // 3. Wrong audience (signed with real IdP key) -> Unauthorized.
         let wrong_aud_jwt = idp.sign_claims(
             &json!({"iss": idp.issuer, "sub": "alice", "aud": "other-app", "iat": now - 1, "exp": now + 600}),
         );
-        assert!(matches!(
-            auth.verify_web_identity_principal(trusted_role, &wrong_aud_jwt, "gw-kvstore")
-                .await,
-            Err(Error::Unauthorized)
-        ));
-
-        // 4. Expired token -> Unauthorized.
         let expired_jwt = idp.sign_claims(
             &json!({"iss": idp.issuer, "sub": "alice", "aud": "console", "iat": now - 600, "exp": now - 10}),
         );
-        assert!(matches!(
-            auth.verify_web_identity_principal(trusted_role, &expired_jwt, "gw-kvstore")
-                .await,
-            Err(Error::Unauthorized)
-        ));
 
-        // 5. Untrusted role (valid JWT for alice, role trust only allows someone-else) -> Unauthorized.
-        assert!(matches!(
-            auth.verify_web_identity_principal(untrusted_role, &valid_jwt, "gw-kvstore")
-                .await,
-            Err(Error::Unauthorized)
-        ));
+        // 2-5. Bad signature, wrong audience, expired token, and untrusted role -> Unauthorized.
+        for (role, jwt) in [
+            (trusted_role, bad_sig_jwt.as_str()),
+            (trusted_role, wrong_aud_jwt.as_str()),
+            (trusted_role, expired_jwt.as_str()),
+            (untrusted_role, valid_jwt.as_str()),
+        ] {
+            assert!(matches!(
+                auth.verify_web_identity_principal(role, jwt, "gw-kvstore")
+                    .await,
+                Err(Error::Unauthorized)
+            ));
+        }
 
         // Confirm traps were never tripped across all failure paths either.
         assert!(table.fail_next_write.load(Ordering::Acquire));

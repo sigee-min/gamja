@@ -644,6 +644,78 @@ mod tests {
         }
     }
 
+    fn start_mtls_agent(
+        pems: &TestMtlsPems,
+        services: MultiplexServices,
+    ) -> transport::ServerHandle {
+        let (ca, sc, sk, _, _) = pems;
+        start_multiplex_tls(
+            ServerConfig::mtls(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))),
+            services,
+            sc,
+            sk,
+            ca,
+        )
+        .unwrap()
+    }
+
+    fn start_mtls_backend(
+        services: MultiplexServices,
+    ) -> (LiveTableBackend, transport::ServerHandle) {
+        let pems = test_mtls_pems();
+        let srv = start_mtls_agent(&pems, services);
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(srv.address()),
+            AgentPoolConfig::mtls(&pems.0, &pems.3, &pems.4).unwrap(),
+        )
+        .unwrap();
+        (
+            LiveTableBackend::with_cache_capacity(pool, None, 8, "us-east-1".into()),
+            srv,
+        )
+    }
+
+    fn start_mtls_controller(
+        pems: &TestMtlsPems,
+        handler: Arc<transport::ControllerHandler>,
+    ) -> (transport::ControllerClient, transport::ServerHandle) {
+        let (ca, sc, sk, cc, ck) = pems;
+        let srv = transport::start_controller_tls(
+            ServerConfig::mtls(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))),
+            MultiplexServices::default().with_controller_api(handler),
+            sc,
+            sk,
+            ca,
+        )
+        .unwrap();
+        let client = transport::ControllerClient::connect_mtls(
+            vec![format!("https://{}", srv.address())],
+            ca,
+            cc,
+            ck,
+        )
+        .unwrap();
+        (client, srv)
+    }
+
+    impl SchemaProbePort {
+        fn new(next_id: u64, vector_dimension: u16) -> Arc<Self> {
+            Arc::new(Self {
+                next_id: AtomicU64::new(next_id),
+                by_id_calls: AtomicUsize::new(0),
+                by_name_calls: AtomicUsize::new(0),
+                vector_dimension: AtomicU16::new(vector_dimension),
+                last_vector_query: AtomicU64::new(0),
+            })
+        }
+    }
+
     fn live_probe_backend(
         port: &Arc<SchemaProbePort>,
     ) -> (LiveTableBackend, transport::ServerHandle) {
@@ -654,41 +726,17 @@ mod tests {
         port: &Arc<SchemaProbePort>,
         services: MultiplexServices,
     ) -> (LiveTableBackend, transport::ServerHandle) {
-        let (ca, sc, sk, cc, ck) = test_mtls_pems();
-        let srv = start_multiplex_tls(
-            ServerConfig::mtls(std::net::SocketAddr::from((
-                std::net::Ipv4Addr::LOCALHOST,
-                0,
-            ))),
+        start_mtls_backend(
             services.with_table(
                 TableServices::from_ports(port.clone(), port.clone(), port.clone())
                     .with_directory(port.clone()),
             ),
-            &sc,
-            &sk,
-            &ca,
-        )
-        .unwrap();
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(srv.address()),
-            AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
-        )
-        .unwrap();
-        (
-            LiveTableBackend::with_cache_capacity(pool, None, 8, "us-east-1".into()),
-            srv,
         )
     }
 
     #[test]
     fn live_backend_delegates_schema_cache_to_pooled_table_client_and_invalidates_cleanly() {
-        let port = Arc::new(SchemaProbePort {
-            next_id: AtomicU64::new(11),
-            by_id_calls: AtomicUsize::new(0),
-            by_name_calls: AtomicUsize::new(0),
-            vector_dimension: AtomicU16::new(0),
-            last_vector_query: AtomicU64::new(0),
-        });
+        let port = SchemaProbePort::new(11, 0);
         let (backend, srv) = live_probe_backend(&port);
         assert_eq!(backend.schema_cache_len(), 0);
 
@@ -735,13 +783,7 @@ mod tests {
     fn warm_gateway_vector_query_uses_the_current_generation() {
         use crate::{admission::TableAdmissionController, vector::handle_target_query_vectors};
 
-        let port = Arc::new(SchemaProbePort {
-            next_id: AtomicU64::new(11),
-            by_id_calls: AtomicUsize::new(0),
-            by_name_calls: AtomicUsize::new(0),
-            vector_dimension: AtomicU16::new(2),
-            last_vector_query: AtomicU64::new(0),
-        });
+        let port = SchemaProbePort::new(11, 2);
         let (backend, srv) = live_probe_backend(&port);
         let body = serde_json::json!({
             "TableName": "orders",
@@ -940,8 +982,8 @@ mod tests {
 
         use crate::mapper::TableControlPlane;
         use contracts::table::{
-            AttributeType, GetItemReq, KeyAttribute, KeySchema, PartitionDirectoryPort,
-            PartitionDirectorySnapshot, PartitionRange, ProvisionedThroughput, PutItemReq,
+            GetItemReq, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
+            PutItemReq,
         };
         use std::collections::BTreeMap;
 
@@ -951,32 +993,13 @@ mod tests {
             schemas: Arc::clone(&schemas),
             rows: Arc::clone(&rows),
         });
-        let (ca, sc, sk, cc, ck) = test_mtls_pems();
-        let srv = start_multiplex_tls(
-            ServerConfig::mtls(std::net::SocketAddr::from((
-                std::net::Ipv4Addr::LOCALHOST,
-                0,
-            ))),
+        let (backend, srv) = start_mtls_backend(
             MultiplexServices::default().with_table(
                 TableServices::from_ports(port.clone(), port.clone(), port.clone())
                     .with_directory(port.clone()),
             ),
-            &sc,
-            &sk,
-            &ca,
-        )
-        .unwrap();
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(srv.address()),
-            AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
-        )
-        .unwrap();
-        let backend = Arc::new(LiveTableBackend::with_cache_capacity(
-            pool,
-            None,
-            8,
-            "us-east-1".into(),
-        ));
+        );
+        let backend = Arc::new(backend);
         let control = LocalControl {
             schemas: Arc::clone(&schemas),
             rows: Arc::clone(&rows),
@@ -995,30 +1018,25 @@ mod tests {
         };
         let coord = TransactCoordinator::new(Arc::clone(&backend) as Arc<dyn PartitionExecutor>);
         let adm = TableAdmissionController::new(64 * 1024 * 1024, 100, 100, 1).unwrap();
+        let call = |b: &LiveTableBackend, target: &str, body: serde_json::Value| {
+            dispatch_target(target, &body, &control, b, b, &coord, &adm)
+        };
 
         // 1. Create table "orders" with pk: String and populate cache via PutItem + GetItem.
-        dispatch_target(
+        call(
+            &backend,
             "DynamoDB_20120810.CreateTable",
-            &json!({
+            json!({
                 "TableName": "orders",
                 "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
                 "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }]
             }),
-            &control,
-            backend.as_ref(),
-            backend.as_ref(),
-            &coord,
-            &adm,
         )
         .unwrap();
-        dispatch_target(
+        call(
+            &backend,
             "DynamoDB_20120810.PutItem",
-            &json!({ "TableName": "orders", "Item": { "pk": { "S": "old-1" } } }),
-            &control,
-            backend.as_ref(),
-            backend.as_ref(),
-            &coord,
-            &adm,
+            json!({ "TableName": "orders", "Item": { "pk": { "S": "old-1" } } }),
         )
         .unwrap();
         let old_id = backend.resolve_schema("orders").unwrap().id;
@@ -1028,23 +1046,20 @@ mod tests {
         assert_eq!(cluster.backend.resolve_schema("orders").unwrap().id, old_id);
 
         // 2. DeleteTable invalidates cache cleanly.
-        dispatch_target(
+        call(
+            &backend,
             "DynamoDB_20120810.DeleteTable",
-            &json!({ "TableName": "orders" }),
-            &control,
-            backend.as_ref(),
-            backend.as_ref(),
-            &coord,
-            &adm,
+            json!({ "TableName": "orders" }),
         )
         .unwrap();
         assert_eq!(backend.schema_cache_len(), 0);
         assert!(backend.pooled.cached_directory(old_id).is_none());
 
         // 3. Recreate "orders" with changed KeySchema (pk: Number + sk: String, same deterministic TableId).
-        dispatch_target(
+        call(
+            &backend,
             "DynamoDB_20120810.CreateTable",
-            &json!({
+            json!({
                 "TableName": "orders",
                 "AttributeDefinitions": [
                     { "AttributeName": "pk", "AttributeType": "N" },
@@ -1055,59 +1070,38 @@ mod tests {
                     { "AttributeName": "sk", "KeyType": "RANGE" }
                 ]
             }),
-            &control,
-            backend.as_ref(),
-            backend.as_ref(),
-            &coord,
-            &adm,
         )
         .unwrap();
 
         // 4. Primary gateway serves the new key schema cleanly; old String key is rejected.
-        dispatch_target(
+        call(
+            &backend,
             "DynamoDB_20120810.PutItem",
-            &json!({ "TableName": "orders", "Item": { "pk": { "N": "42" }, "sk": { "S": "item-1" } } }),
-            &control,
-            backend.as_ref(),
-            backend.as_ref(),
-            &coord,
-            &adm,
+            json!({ "TableName": "orders", "Item": { "pk": { "N": "42" }, "sk": { "S": "item-1" } } }),
         )
         .unwrap();
-        let got = dispatch_target(
+        let got = call(
+            &backend,
             "DynamoDB_20120810.GetItem",
-            &json!({ "TableName": "orders", "Key": { "pk": { "N": "42" }, "sk": { "S": "item-1" } } }),
-            &control,
-            backend.as_ref(),
-            backend.as_ref(),
-            &coord,
-            &adm,
+            json!({ "TableName": "orders", "Key": { "pk": { "N": "42" }, "sk": { "S": "item-1" } } }),
         )
         .unwrap();
         assert_eq!(got["Item"]["pk"]["N"].as_str(), Some("42"));
         assert_eq!(got["Item"]["sk"]["S"].as_str(), Some("item-1"));
         assert!(
-            dispatch_target(
+            call(
+                &backend,
                 "DynamoDB_20120810.GetItem",
-                &json!({ "TableName": "orders", "Key": { "pk": { "S": "old-1" } } }),
-                &control,
-                backend.as_ref(),
-                backend.as_ref(),
-                &coord,
-                &adm,
+                json!({ "TableName": "orders", "Key": { "pk": { "S": "old-1" } } }),
             )
             .is_err()
         );
 
         // 5. Secondary replica whose cache still held old schema invalidates on schema-mismatch RPC error.
-        let stale_err = dispatch_target(
+        let stale_err = call(
+            &cluster.backend,
             "DynamoDB_20120810.GetItem",
-            &json!({ "TableName": "orders", "Key": { "pk": { "S": "old-1" } } }),
-            &control,
-            &cluster.backend,
-            &cluster.backend,
-            &coord,
-            &adm,
+            json!({ "TableName": "orders", "Key": { "pk": { "S": "old-1" } } }),
         )
         .unwrap_err();
         assert_eq!(
@@ -1119,37 +1113,15 @@ mod tests {
             0,
             "schema-mismatch RPC error must purge stale cached schema"
         );
-        let fresh_got = dispatch_target(
+        let fresh_got = call(
+            &cluster.backend,
             "DynamoDB_20120810.GetItem",
-            &json!({ "TableName": "orders", "Key": { "pk": { "N": "42" }, "sk": { "S": "item-1" } } }),
-            &control,
-            &cluster.backend,
-            &cluster.backend,
-            &coord,
-            &adm,
+            json!({ "TableName": "orders", "Key": { "pk": { "N": "42" }, "sk": { "S": "item-1" } } }),
         )
         .unwrap();
         assert_eq!(fresh_got["Item"]["pk"]["N"].as_str(), Some("42"));
 
         let _ = (cluster.schemas.read().len(), cluster.rows.lock().len());
-        let _ = (
-            AttributeType::String,
-            KeyAttribute {
-                name: String::new(),
-                kind: AttributeType::String,
-            },
-            KeySchema {
-                partition_key: KeyAttribute {
-                    name: String::new(),
-                    kind: AttributeType::String,
-                },
-                sort_key: None,
-            },
-            ProvisionedThroughput {
-                read_capacity_units: 1,
-                write_capacity_units: 1,
-            },
-        );
         cluster.srv.shutdown().unwrap();
     }
 
@@ -1257,28 +1229,13 @@ mod tests {
         let port = Arc::new(DirectDdlPort {
             schemas: Arc::clone(&schemas),
         });
-        let (ca, sc, sk, cc, ck) = test_mtls_pems();
-        let srv = start_multiplex_tls(
-            ServerConfig::mtls(std::net::SocketAddr::from((
-                std::net::Ipv4Addr::LOCALHOST,
-                0,
-            ))),
+        let (backend, srv) = start_mtls_backend(
             MultiplexServices::default().with_table(
                 TableServices::from_ports(port.clone(), port.clone(), port.clone())
                     .with_directory(port.clone())
                     .with_ddl(port.clone()),
             ),
-            &sc,
-            &sk,
-            &ca,
-        )
-        .unwrap();
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(srv.address()),
-            AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
-        )
-        .unwrap();
-        let backend = LiveTableBackend::with_cache_capacity(pool, None, 8, "us-east-1".into());
+        );
 
         // 1. CreateTable (alpha, beta) in DirectAgent mode (controller == None).
         let alpha = make_schema(101, "alpha", false, 5, 5);
@@ -1358,9 +1315,7 @@ mod tests {
             table::{PutItemReq, PutItemResp, ReturnValues, TablePort},
         };
         use std::sync::atomic::AtomicBool;
-        use transport::{
-            ControllerClient, ControllerHandler, ControllerHttpResponse, start_controller_tls,
-        };
+        use transport::{ControllerHandler, ControllerHttpResponse};
 
         struct GroupScopedPort {
             owns_table: bool,
@@ -1384,7 +1339,7 @@ mod tests {
             }
         }
 
-        let (ca, sc, sk, cc, ck) = test_mtls_pems();
+        let pems = test_mtls_pems();
         let puts_a = Arc::new(AtomicUsize::new(0));
         let puts_b = Arc::new(AtomicUsize::new(0));
         // Primary agent-a does NOT host the newly created table; non-primary agent-b does.
@@ -1396,54 +1351,38 @@ mod tests {
             owns_table: true,
             puts: Arc::clone(&puts_b),
         });
-        let bind_zero = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
-        let srv_a = start_multiplex_tls(
-            ServerConfig::mtls(bind_zero),
+        let srv_a = start_mtls_agent(
+            &pems,
             MultiplexServices::default().with_table(TableServices::from_ports(
                 port_a.clone(),
                 port_a.clone(),
                 port_a,
             )),
-            &sc,
-            &sk,
-            &ca,
-        )
-        .unwrap();
-        let srv_b = start_multiplex_tls(
-            ServerConfig::mtls(bind_zero),
+        );
+        let srv_b = start_mtls_agent(
+            &pems,
             MultiplexServices::default().with_table(TableServices::from_ports(
                 port_b.clone(),
                 port_b.clone(),
                 port_b,
             )),
-            &sc,
-            &sk,
-            &ca,
-        )
-        .unwrap();
+        );
 
         let rep_a = ReplicaId([1; 16]);
         let rep_b = ReplicaId([2; 16]);
         let g1 = ReplicaGroupId([10; 16]);
         let g2 = ReplicaGroupId([20; 16]);
-        let g1_rec = ReplicaGroupRecord {
-            group_id: g1,
-            leader_replica: rep_a,
+        let make_group = |group_id, leader_replica, last_promotion_ms| ReplicaGroupRecord {
+            group_id,
+            leader_replica,
             term: AuthorityTerm(1),
-            members: vec![rep_a],
+            members: vec![leader_replica],
             erasure: None,
-            last_promotion_ms: 1,
+            last_promotion_ms,
             sub_quorum_fail_closed: false,
         };
-        let g2_rec = ReplicaGroupRecord {
-            group_id: g2,
-            leader_replica: rep_b,
-            term: AuthorityTerm(1),
-            members: vec![rep_b],
-            erasure: None,
-            last_promotion_ms: 2,
-            sub_quorum_fail_closed: false,
-        };
+        let g1_rec = make_group(g1, rep_a, 1);
+        let g2_rec = make_group(g2, rep_b, 2);
 
         let created = Arc::new(AtomicBool::new(false));
         let discover_calls = Arc::new(AtomicUsize::new(0));
@@ -1487,41 +1426,27 @@ mod tests {
                         discover.fetch_add(1, Ordering::AcqRel);
                         let has_g2 = created.load(Ordering::Acquire);
                         let groups = if has_g2 { vec![g1, g2] } else { vec![g1] };
+                        let make_agent =
+                            |replica_id, node_id: &str, rack: &str, rpc_addr, role| AgentRecord {
+                                replica_id,
+                                node_id: node_id.into(),
+                                pool_id: "01".repeat(16),
+                                rack: rack.into(),
+                                rpc_addr,
+                                metrics_addr: None,
+                                role,
+                                node_state: NodeState::Active,
+                                last_heartbeat_ms: 1000,
+                                last_status: None,
+                                zone: None,
+                                media_class: None,
+                                tier_role: None,
+                                labels: Default::default(),
+                                primary_affinity: None,
+                            };
                         let agents = [
-                            AgentRecord {
-                                replica_id: rep_a,
-                                node_id: "agent-a".into(),
-                                pool_id: "01".repeat(16),
-                                rack: "rack-1".into(),
-                                rpc_addr: addr_a,
-                                metrics_addr: None,
-                                role: ReplicaRole::Primary,
-                                node_state: NodeState::Active,
-                                last_heartbeat_ms: 1000,
-                                last_status: None,
-                                zone: None,
-                                media_class: None,
-                                tier_role: None,
-                                labels: Default::default(),
-                                primary_affinity: None,
-                            },
-                            AgentRecord {
-                                replica_id: rep_b,
-                                node_id: "agent-b".into(),
-                                pool_id: "01".repeat(16),
-                                rack: "rack-2".into(),
-                                rpc_addr: addr_b,
-                                metrics_addr: None,
-                                role: ReplicaRole::Follower,
-                                node_state: NodeState::Active,
-                                last_heartbeat_ms: 1000,
-                                last_status: None,
-                                zone: None,
-                                media_class: None,
-                                tier_role: None,
-                                labels: Default::default(),
-                                primary_affinity: None,
-                            },
+                            make_agent(rep_a, "agent-a", "rack-1", addr_a, ReplicaRole::Primary),
+                            make_agent(rep_b, "agent-b", "rack-2", addr_b, ReplicaRole::Follower),
                         ];
                         let body = contracts::test_support::watch_delta_snapshot_body(
                             &req.body,
@@ -1536,21 +1461,7 @@ mod tests {
                 }
             })
         });
-        let ctrl_srv = start_controller_tls(
-            ServerConfig::mtls(bind_zero),
-            MultiplexServices::default().with_controller_api(handler),
-            &sc,
-            &sk,
-            &ca,
-        )
-        .unwrap();
-        let ctrl = ControllerClient::connect_mtls(
-            vec![format!("https://{}", ctrl_srv.address())],
-            &ca,
-            &cc,
-            &ck,
-        )
-        .unwrap();
+        let (ctrl, ctrl_srv) = start_mtls_controller(&pems, handler);
 
         let ep_a = AgentEndpoint {
             node_id: "agent-a".into(),
@@ -1568,7 +1479,7 @@ mod tests {
         };
         let pool = AgentPool::new(
             vec![ep_a.clone(), ep_b.clone()],
-            AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
+            AgentPoolConfig::mtls(&pems.0, &pems.3, &pems.4).unwrap(),
         )
         .unwrap();
         pool.replace_topology(1, vec![ep_a, ep_b], &[g1_rec])
@@ -1618,9 +1529,7 @@ mod tests {
     #[test]
     fn live_backend_coalesces_resolve_schema_miss_with_inflight_refresh() {
         use std::sync::Barrier;
-        use transport::{
-            ControllerHandler, ControllerHttpResponse, DescribeTableReply, start_controller_tls,
-        };
+        use transport::{ControllerHandler, ControllerHttpResponse, DescribeTableReply};
 
         let next_id = Arc::new(AtomicU64::new(11));
         let describe_calls = Arc::new(AtomicUsize::new(0));
@@ -1657,26 +1566,11 @@ mod tests {
             })
         });
 
-        let (ca, sc, sk, cc, ck) = test_mtls_pems();
-        let bind_zero = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
-        let ctrl_srv = start_controller_tls(
-            ServerConfig::mtls(bind_zero),
-            MultiplexServices::default().with_controller_api(handler),
-            &sc,
-            &sk,
-            &ca,
-        )
-        .unwrap();
-        let ctrl = ControllerClient::connect_mtls(
-            vec![format!("https://{}", ctrl_srv.address())],
-            &ca,
-            &cc,
-            &ck,
-        )
-        .unwrap();
+        let pems = test_mtls_pems();
+        let (ctrl, ctrl_srv) = start_mtls_controller(&pems, handler);
         let pool = AgentPool::direct(
             AgentEndpoint::direct(ctrl_srv.address()),
-            AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
+            AgentPoolConfig::mtls(&pems.0, &pems.3, &pems.4).unwrap(),
         )
         .unwrap();
         let backend = Arc::new(LiveTableBackend::with_cache_capacity(

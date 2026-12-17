@@ -621,6 +621,90 @@ mod tests {
         }
     }
 
+    fn open_catalog_owner(
+        path: &std::path::Path,
+        limits: &volume::Limits,
+    ) -> Result<Arc<pool::approval::Owner>> {
+        if !path.exists() {
+            drop(pool::Pool::create_image(path, 16 << 20, limits.clone())?);
+        }
+        Ok(Arc::new(pool::approval::Owner::open_for_serving(
+            std::slice::from_ref(&path.to_path_buf()),
+            limits.clone(),
+        )?))
+    }
+
+    fn start_approval_workers(
+        cat_owner: &pool::approval::Owner,
+        router: &MicroStoreRouter,
+        include_shards: bool,
+    ) -> Result<crate::lifecycle::ApprovalWorkers> {
+        let shards_guard = router.shards();
+        let mut specs: Vec<(&pool::approval::Owner, usize)> = vec![(cat_owner, 1)];
+        if include_shards {
+            specs.extend(shards_guard.iter().map(|s| (s.owner.as_ref(), 1)));
+        }
+        crate::lifecycle::ApprovalWorkers::start(&specs)
+    }
+
+    fn open_projection_rpc(
+        cat_owner: &Arc<pool::approval::Owner>,
+        router: &Arc<MicroStoreRouter>,
+    ) -> Result<AgentProjectionRpc> {
+        let cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
+        let catalog = Catalog::open(
+            Arc::clone(cat_owner),
+            Arc::clone(router),
+            &cfg,
+            None,
+            Arc::new(NoUploads),
+        )?;
+        Ok(AgentProjectionRpc::new(Arc::clone(router), catalog))
+    }
+
+    fn create_archived_branch(
+        router: &MicroStoreRouter,
+        route_key: &[u8],
+        branch_name: &str,
+        namespace: &str,
+    ) -> Result<BranchId> {
+        let branch_id = BranchId::parse(branch_name)?;
+        let shard = router.shard_for_key_healthy(route_key)?;
+        let branches = shard.branch_store();
+        branches.create_branch(&CreateBranchReq {
+            branch_id: branch_id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Namespace(namespace.into()),
+            as_of: None,
+            owner: None,
+        })?;
+        branches.merge_branch(&MergeBranchReq {
+            source_branch: branch_id.clone(),
+            target_branch: BranchId::main(),
+            strategy: MergeStrategy::FailOnConflict,
+            merge_id: None,
+        })?;
+        Ok(branch_id)
+    }
+
+    fn assert_zero_residual(router: &MicroStoreRouter) -> Result<()> {
+        assert_eq!(router.pinned_route_count(), 0);
+        for prefix in [
+            ROUTE_KV_PREFIX,
+            pool::projection::PROJ_PREFIX,
+            pool::projection::PROJ_INODE_PREFIX,
+        ] {
+            assert_eq!(count_prefix_keys(router, prefix)?, 0);
+        }
+        Ok(())
+    }
+
+    fn delete_req(id: &ProjectionId) -> ProjectionRpcReq {
+        ProjectionRpcReq::Delete(DeleteProjectionReq {
+            projection_id: id.clone(),
+        })
+    }
+
     struct TestEnv {
         workers: crate::lifecycle::ApprovalWorkers,
         rpc: AgentProjectionRpc,
@@ -655,18 +739,7 @@ mod tests {
 
         fn open_at(dir: TempDir, shard_count: usize) -> Result<Self> {
             let limits = volume::Limits::default();
-            let primary_img = dir.path().join("primary.img");
-            if !primary_img.exists() {
-                drop(pool::Pool::create_image(
-                    &primary_img,
-                    16 << 20,
-                    limits.clone(),
-                )?);
-            }
-            let owner = Arc::new(pool::approval::Owner::open_for_serving(
-                std::slice::from_ref(&primary_img),
-                limits.clone(),
-            )?);
+            let owner = open_catalog_owner(&dir.path().join("primary.img"), &limits)?;
             let router = Arc::new(MicroStoreRouter::open_with_fabric(
                 MicroStoreConfig {
                     limits,
@@ -676,25 +749,8 @@ mod tests {
                 16 << 20,
                 None,
             )?);
-            let shards_guard = router.shards();
-            let mut specs: Vec<(&pool::approval::Owner, usize)> =
-                Vec::with_capacity(shards_guard.len() + 1);
-            specs.push((owner.as_ref(), 1));
-            for s in shards_guard.iter() {
-                specs.push((s.owner.as_ref(), 1));
-            }
-            let workers = crate::lifecycle::ApprovalWorkers::start(&specs)?;
-            drop(shards_guard);
-
-            let cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
-            let catalog = Catalog::open(
-                Arc::clone(&owner),
-                Arc::clone(&router),
-                &cfg,
-                None,
-                Arc::new(NoUploads),
-            )?;
-            let rpc = AgentProjectionRpc::new(Arc::clone(&router), catalog);
+            let workers = start_approval_workers(&owner, &router, true)?;
+            let rpc = open_projection_rpc(&owner, &router)?;
             Ok(Self {
                 workers,
                 rpc,
@@ -799,24 +855,7 @@ mod tests {
         //    through ProjectionRpcHandler::handle leaves no orphan pin.
         let cow_id = "proj-fail-inactive-branch";
         let cow_rk = projection_route_key(cow_id.as_bytes());
-        let branch_id = BranchId::parse("archived-branch")?;
-        let target_shard = env.router.shard_for_key_healthy(&cow_rk)?;
-        let branches = target_shard.branch_store();
-        branches.create_branch(&CreateBranchReq {
-            branch_id: branch_id.clone(),
-            parent_branch: None,
-            scope: BranchScope::Namespace("test".into()),
-            as_of: None,
-            owner: None,
-        })?;
-        branches.merge_branch(&MergeBranchReq {
-            source_branch: branch_id.clone(),
-            target_branch: BranchId::main(),
-            strategy: MergeStrategy::FailOnConflict,
-            merge_id: None,
-        })?;
-        drop(branches);
-        drop(target_shard);
+        let branch_id = create_archived_branch(&env.router, &cow_rk, "archived-branch", "test")?;
 
         let cow_req = make_create_req(
             cow_id,
@@ -1038,40 +1077,17 @@ mod tests {
         );
 
         // Deleting the backfilled projection unpins only the projection route, never the block pin.
-        let shards_guard = reopened.shards();
-        let specs: Vec<(&pool::approval::Owner, usize)> =
-            shards_guard.iter().map(|s| (s.owner.as_ref(), 1)).collect();
-        let mut workers = crate::lifecycle::ApprovalWorkers::start(&specs)?;
-        drop(shards_guard);
         let cat_dir = TempDir::new()?;
-        let cat_img = cat_dir.path().join("cat.img");
-        drop(pool::Pool::create_image(
-            &cat_img,
-            16 << 20,
-            volume::Limits::default(),
-        )?);
-        let cat_owner = Arc::new(pool::approval::Owner::open_for_serving(
-            std::slice::from_ref(&cat_img),
-            volume::Limits::default(),
-        )?);
-        let mut cat_workers = crate::lifecycle::ApprovalWorkers::start(&[(cat_owner.as_ref(), 1)])?;
-        let cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
-        let catalog = Catalog::open(
-            Arc::clone(&cat_owner),
-            Arc::clone(&reopened),
-            &cfg,
-            None,
-            Arc::new(NoUploads),
-        )?;
-        let reopened_rpc = AgentProjectionRpc::new(Arc::clone(&reopened), catalog);
+        let cat_owner =
+            open_catalog_owner(&cat_dir.path().join("cat.img"), &volume::Limits::default())?;
+        let mut workers = start_approval_workers(&cat_owner, &reopened, true)?;
+        let reopened_rpc = open_projection_rpc(&cat_owner, &reopened)?;
         let shared_pid = ProjectionId::parse(SHARED_ID)?;
         match reopened_rpc.handle(ProjectionRpcReq::Get(shared_pid.clone()))? {
             ProjectionRpcResp::Get(Some(proj)) => assert_eq!(proj.projection_id, shared_pid),
             other => panic!("expected backfilled projection, got {other:?}"),
         }
-        reopened_rpc.handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
-            projection_id: shared_pid,
-        }))?;
+        reopened_rpc.handle(delete_req(&shared_pid))?;
         assert!(!reopened.is_key_pinned(&proj_rk));
         assert!(reopened.is_key_pinned(&vol_id.0));
         assert_eq!(
@@ -1080,7 +1096,6 @@ mod tests {
         );
 
         let _ = workers.shutdown();
-        let _ = cat_workers.shutdown();
         Ok(())
     }
 
@@ -1104,18 +1119,7 @@ mod tests {
             let limits = volume::Limits::default();
             let node_root = root.join(tag);
             std::fs::create_dir_all(&node_root)?;
-            let cat_img = node_root.join("catalog.img");
-            if !cat_img.exists() {
-                drop(pool::Pool::create_image(
-                    &cat_img,
-                    16 << 20,
-                    limits.clone(),
-                )?);
-            }
-            let cat_owner = Arc::new(pool::approval::Owner::open_for_serving(
-                std::slice::from_ref(&cat_img),
-                limits.clone(),
-            )?);
+            let cat_owner = open_catalog_owner(&node_root.join("catalog.img"), &limits)?;
             let router = Arc::new(MicroStoreRouter::open_with_fabric(
                 MicroStoreConfig {
                     limits,
@@ -1145,31 +1149,8 @@ mod tests {
                 archive,
             )?);
 
-            let workers = if start_workers {
-                let shards_guard = router.shards();
-                let mut specs: Vec<(&pool::approval::Owner, usize)> =
-                    Vec::with_capacity(shards_guard.len() + 1);
-                specs.push((cat_owner.as_ref(), 1));
-                for s in shards_guard.iter() {
-                    specs.push((s.owner.as_ref(), 1));
-                }
-                let started = crate::lifecycle::ApprovalWorkers::start(&specs)?;
-                drop(shards_guard);
-                Some(started)
-            } else {
-                let started = crate::lifecycle::ApprovalWorkers::start(&[(cat_owner.as_ref(), 1)])?;
-                Some(started)
-            };
-
-            let cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
-            let catalog = Catalog::open(
-                Arc::clone(&cat_owner),
-                Arc::clone(&router),
-                &cfg,
-                None,
-                Arc::new(NoUploads),
-            )?;
-            let rpc = AgentProjectionRpc::new(Arc::clone(&router), catalog);
+            let workers = Some(start_approval_workers(&cat_owner, &router, start_workers)?);
+            let rpc = open_projection_rpc(&cat_owner, &router)?;
             Ok(Self {
                 workers,
                 rpc,
@@ -1181,17 +1162,12 @@ mod tests {
         }
 
         fn start_all_shard_workers(&mut self) -> Result<()> {
-            if let Some(mut w) = self.workers.take() {
-                let _ = w.shutdown();
-            }
-            let shards_guard = self.router.shards();
-            let mut specs: Vec<(&pool::approval::Owner, usize)> =
-                Vec::with_capacity(shards_guard.len() + 1);
-            specs.push((self._cat_owner.as_ref(), 1));
-            for s in shards_guard.iter() {
-                specs.push((s.owner.as_ref(), 1));
-            }
-            self.workers = Some(crate::lifecycle::ApprovalWorkers::start(&specs)?);
+            self.shutdown_workers();
+            self.workers = Some(start_approval_workers(
+                &self._cat_owner,
+                &self.router,
+                true,
+            )?);
             Ok(())
         }
 
@@ -1291,25 +1267,12 @@ mod tests {
                 .expect_err("definite rejection must propagate");
             assert!(matches!(err, Error::Conflict(_)));
 
-            let archived_branch = BranchId::parse("k4-archived-branch")?;
-            let branch_target = primary
-                .router
-                .shard_for_key_healthy(&projection_route_key(rejected_branch.as_bytes()))?;
-            branch_target
-                .branch_store()
-                .create_branch(&CreateBranchReq {
-                    branch_id: archived_branch.clone(),
-                    parent_branch: None,
-                    scope: BranchScope::Namespace("k4-failover".into()),
-                    as_of: None,
-                    owner: None,
-                })?;
-            branch_target.branch_store().merge_branch(&MergeBranchReq {
-                source_branch: archived_branch.clone(),
-                target_branch: BranchId::main(),
-                strategy: MergeStrategy::FailOnConflict,
-                merge_id: None,
-            })?;
+            let archived_branch = create_archived_branch(
+                &primary.router,
+                &projection_route_key(rejected_branch.as_bytes()),
+                "k4-archived-branch",
+                "k4-failover",
+            )?;
             let cow_req = make_create_req(
                 rejected_branch,
                 ProjectionMode::CowBranchOverlay {
@@ -1501,32 +1464,13 @@ mod tests {
 
         // Deleting the committed projection on the promoted Follower leaves exact zero residual
         // route and projection KV records across all K=4 shards.
-        restarted
-            .rpc
-            .handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
-                projection_id: indet_pid,
-            }))?;
-        assert_eq!(restarted.router.pinned_route_count(), 0);
-        assert_eq!(count_prefix_keys(&restarted.router, ROUTE_KV_PREFIX)?, 0);
-        assert_eq!(
-            count_prefix_keys(&restarted.router, pool::projection::PROJ_PREFIX)?,
-            0
-        );
-        assert_eq!(
-            count_prefix_keys(&restarted.router, pool::projection::PROJ_INODE_PREFIX)?,
-            0
-        );
+        restarted.rpc.handle(delete_req(&indet_pid))?;
+        assert_zero_residual(&restarted.router)?;
         restarted.shutdown_workers();
         drop(restarted);
 
         let final_reopen = K4ReplReplica::open(dir.path(), "follower", group, follower_id, false)?;
-        assert_eq!(final_reopen.router.pinned_route_count(), 0);
-        assert_eq!(count_prefix_keys(&final_reopen.router, ROUTE_KV_PREFIX)?, 0);
-        assert_eq!(
-            count_prefix_keys(&final_reopen.router, pool::projection::PROJ_PREFIX)?,
-            0
-        );
-        Ok(())
+        assert_zero_residual(&final_reopen.router)
     }
 
     #[test]
@@ -1568,13 +1512,7 @@ mod tests {
 
         let env = TestEnv::open(4)?;
         let multi_batch_files = volume::Limits::default().max_write_operations + 32;
-        let many_entries: Vec<ProjectedSourceObject> = (0..multi_batch_files)
-            .map(|i| ProjectedSourceObject {
-                logical_path: format!("f{i:05}.bin"),
-                size_bytes: 0,
-                chunks: Vec::new(),
-            })
-            .collect();
+        let many_entries = many_objects(multi_batch_files);
 
         let mut list_req = make_create_req("recover-via-list", ProjectionMode::ReadOnly);
         list_req.spec.entries = many_entries.clone();
@@ -1687,39 +1625,14 @@ mod tests {
             env.router
                 .is_key_pinned(&projection_route_key(get_id.as_bytes()))
         );
-        env.rpc
-            .handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
-                projection_id: get_id,
-            }))?;
-        env.rpc
-            .handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
-                projection_id: survivor_id,
-            }))?;
+        env.rpc.handle(delete_req(&get_id))?;
+        env.rpc.handle(delete_req(&survivor_id))?;
 
         // Exact zero residual catalog, inode, and route records across all shards and reopen.
-        assert_eq!(env.router.pinned_route_count(), 0);
-        assert_eq!(count_prefix_keys(&env.router, ROUTE_KV_PREFIX)?, 0);
-        assert_eq!(
-            count_prefix_keys(&env.router, pool::projection::PROJ_PREFIX)?,
-            0
-        );
-        assert_eq!(
-            count_prefix_keys(&env.router, pool::projection::PROJ_INODE_PREFIX)?,
-            0
-        );
+        assert_zero_residual(&env.router)?;
 
         let reopened = env.reopen()?;
-        assert_eq!(reopened.router.pinned_route_count(), 0);
-        assert_eq!(count_prefix_keys(&reopened.router, ROUTE_KV_PREFIX)?, 0);
-        assert_eq!(
-            count_prefix_keys(&reopened.router, pool::projection::PROJ_PREFIX)?,
-            0
-        );
-        assert_eq!(
-            count_prefix_keys(&reopened.router, pool::projection::PROJ_INODE_PREFIX)?,
-            0
-        );
-        Ok(())
+        assert_zero_residual(&reopened.router)
     }
 
     fn count_projection_rows(router: &MicroStoreRouter, id: &ProjectionId) -> Result<usize> {
@@ -1908,18 +1821,9 @@ mod tests {
 
         let env = env.reopen()?;
         assert_eq!(env.router.pinned_route_count(), 1);
-        env.rpc
-            .handle(ProjectionRpcReq::Delete(delete(&survivor_id)))?;
+        env.rpc.handle(delete_req(&survivor_id))?;
         let reopened = env.reopen()?;
-        assert_eq!(reopened.router.pinned_route_count(), 0);
-        for prefix in [
-            ROUTE_KV_PREFIX,
-            pool::projection::PROJ_PREFIX,
-            pool::projection::PROJ_INODE_PREFIX,
-        ] {
-            assert_eq!(count_prefix_keys(&reopened.router, prefix)?, 0);
-        }
-        Ok(())
+        assert_zero_residual(&reopened.router)
     }
 
     /// #992 review: `Get` and `List` must never treat catalog absence (an unknown create, a
@@ -2041,30 +1945,16 @@ mod tests {
             }
         }
         for id in [&staged, &staged_over] {
-            env.rpc
-                .handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
-                    projection_id: id.clone(),
-                }))?;
+            env.rpc.handle(delete_req(id))?;
         }
         for id in [&unknown, &existing] {
             assert!(matches!(
-                env.rpc
-                    .handle(ProjectionRpcReq::Delete(DeleteProjectionReq {
-                        projection_id: id.clone(),
-                    })),
+                env.rpc.handle(delete_req(id)),
                 Err(Error::NotFound)
             ));
         }
         let reopened = env.reopen()?;
-        assert_eq!(reopened.router.pinned_route_count(), 0);
-        for prefix in [
-            ROUTE_KV_PREFIX,
-            pool::projection::PROJ_PREFIX,
-            pool::projection::PROJ_INODE_PREFIX,
-        ] {
-            assert_eq!(count_prefix_keys(&reopened.router, prefix)?, 0);
-        }
-        Ok(())
+        assert_zero_residual(&reopened.router)
     }
 
     /// #992 review: topology expansion (`add_disk`) or startup backfill running after `unpin_key`
@@ -2142,14 +2032,6 @@ mod tests {
             ProjectionRpcResp::List(items) => assert!(items.is_empty()),
             other => panic!("expected empty List, got {other:?}"),
         }
-        assert_eq!(reopened.router.pinned_route_count(), 0);
-        for prefix in [
-            ROUTE_KV_PREFIX,
-            pool::projection::PROJ_PREFIX,
-            pool::projection::PROJ_INODE_PREFIX,
-        ] {
-            assert_eq!(count_prefix_keys(&reopened.router, prefix)?, 0);
-        }
-        Ok(())
+        assert_zero_residual(&reopened.router)
     }
 }
