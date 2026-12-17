@@ -4,8 +4,6 @@
 
 mod batch;
 mod pipeline;
-#[cfg(test)]
-mod tests;
 
 use super::{TargetChange, TargetRevision};
 

@@ -29,8 +29,6 @@ impl LireState {
         }
         if !empty.is_empty() {
             self.dir.entries.retain(|entry| {
-                #[cfg(test)]
-                super::tests::MERGE_VISITS.update(|n| n + 1);
                 !empty.contains(&entry.list_id)
             });
             for id in empty {
@@ -71,19 +69,13 @@ impl LireState {
         self.touched.remove(&small_id);
         self.dirty.remove(&small_id);
         self.dir.entries.retain(|e| {
-            #[cfg(test)]
-            super::tests::MERGE_VISITS.update(|n| n + 1);
             e.list_id != small_id
         });
 
         let metric = self.dir.config.metric;
         let mut sibling = None;
         for (index, entry) in self.dir.entries.iter().enumerate() {
-            #[cfg(test)]
-            super::tests::MERGE_VISITS.update(|n| n + 1);
             check()?;
-            #[cfg(test)]
-            super::tests::DISTANCES.update(|n| n + 1);
             let distance = metric.distance(&small.centroid, &entry.centroid);
             if sibling.is_none_or(|(best, id, _)| {
                 distance

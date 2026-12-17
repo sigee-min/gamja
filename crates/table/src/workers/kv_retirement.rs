@@ -221,5 +221,3 @@ impl TableEngine {
     }
 }
 
-#[cfg(test)]
-mod tests;

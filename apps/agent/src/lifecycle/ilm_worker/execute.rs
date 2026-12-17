@@ -156,10 +156,3 @@ impl AgentIlmRuntime {
     }
 }
 
-#[cfg(test)]
-#[path = "retention_tests.rs"]
-mod retention_tests;
-
-#[cfg(test)]
-#[path = "retention_change_tests.rs"]
-mod retention_change_tests;

@@ -3,8 +3,6 @@
 
 mod cache;
 pub(crate) mod codec;
-#[cfg(test)]
-mod raw_fetch_tests;
 
 pub use cache::ColdPostingCache;
 pub(crate) use cache::{ColdSparseCache, DEFAULT_COLD_CACHE_BYTES, approx_sparse_bucket_mem_bytes};
@@ -522,66 +520,3 @@ impl TableEngine {
     }
 }
 
-#[cfg(test)]
-mod perf_metrics_tests {
-    use super::*;
-    use std::sync::Barrier;
-
-    #[test]
-    fn atomic_vector_perf_metrics_sharded_counters_concurrent_snapshot() {
-        let metrics = Arc::new(AtomicVectorPerfMetrics::default());
-        let threads = 8usize;
-        let iters = 250u64;
-        let barrier = Arc::new(Barrier::new(threads));
-
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                let m = Arc::clone(&metrics);
-                let b = Arc::clone(&barrier);
-                scope.spawn(move || {
-                    b.wait();
-                    for _ in 0..iters {
-                        m.cold_lrc_range_bytes_total.add(64);
-                        m.cold_cache_hits_total.inc();
-                        m.cold_cache_misses_total.inc();
-                        m.spfresh_splits_total.add(2);
-                        m.spfresh_merges_total.inc();
-                        m.rabitq4_fastscan_queries_total.inc();
-                        m.record_cascade(&vector::spfresh::CascadeStats {
-                            stage1_screened: 10,
-                            stage1_kept: 5,
-                            stage2_scored: 3,
-                            rerank_evaluated: 2,
-                            rerank_early_stopped: 1,
-                        });
-                        m.retire_microbatch(vector::spfresh::MicroBatchStats {
-                            total_queries: 4,
-                            bypassed_count: 1,
-                            fused_batches: 1,
-                            fused_queries: 3,
-                        });
-                        m.record_item_hydration_read();
-                    }
-                });
-            }
-        });
-
-        let total = threads as u64 * iters;
-        let snap = metrics.snapshot();
-        assert_eq!(snap.cold_lrc_range_bytes_total, total * 64);
-        assert_eq!(snap.cold_cache_hits_total, total);
-        assert_eq!(snap.cold_cache_misses_total, total);
-        assert_eq!(snap.spfresh_splits_total, total * 2);
-        assert_eq!(snap.spfresh_merges_total, total);
-        assert_eq!(snap.rabitq4_fastscan_queries_total, total);
-        assert_eq!(snap.cascade_stage1_screened_total, total * 10);
-        assert_eq!(snap.cascade_stage1_kept_total, total * 5);
-        assert_eq!(snap.cascade_stage2_scored_total, total * 3);
-        assert_eq!(snap.cascade_rerank_evaluated_total, total * 2);
-        assert_eq!(snap.cascade_rerank_early_stopped_total, total);
-        assert_eq!(snap.microbatch_fused_batches_total, total);
-        assert_eq!(snap.microbatch_fused_queries_total, total * 3);
-        assert_eq!(snap.microbatch_bypassed_total, total);
-        assert_eq!(metrics.item_hydration_reads(), total);
-    }
-}

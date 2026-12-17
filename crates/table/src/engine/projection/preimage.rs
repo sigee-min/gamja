@@ -31,14 +31,6 @@ impl RowPreimage {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_cdc(item: Option<Item>) -> Self {
-        Self {
-            item,
-            ..Self::default()
-        }
-    }
-
     pub(crate) fn logical_item(&self) -> Option<&Item> {
         if self.expired {
             None

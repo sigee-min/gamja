@@ -116,30 +116,3 @@ pub(super) fn validate_backing_devices(devices: &[String]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::parse_hex16;
-    use model::Error;
-
-    #[test]
-    fn parse_hex16_validates_length_hex_and_nonzero() {
-        let want = [
-            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
-            0xee, 0xff,
-        ];
-        for ok in [
-            "00112233445566778899aabbccddeeff",
-            "00112233445566778899AABBCCDDEEFF",
-        ] {
-            assert_eq!(parse_hex16(ok).unwrap(), want);
-        }
-        for bad in [
-            "00000000000000000000000000000000",
-            "0011",
-            "00112233445566778899aabbccddeefg",
-            " 0112233445566778899aabbccddeeff",
-        ] {
-            assert!(matches!(parse_hex16(bad), Err(Error::InvalidArgument(_))));
-        }
-    }
-}

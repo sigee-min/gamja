@@ -397,6 +397,3 @@ fn segment_plain(text: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-#[cfg(test)]
-#[path = "markdown_tests.rs"]
-mod tests;

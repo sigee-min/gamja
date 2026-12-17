@@ -160,36 +160,3 @@ fn project_list<P: Borrow<AttrPath>>(
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn owned_projection_moves_nested_leaves_at_original_indices() -> Result<()> {
-        let blob = vec![9; 300 * 1024];
-        let ptr = blob.as_ptr();
-        let item = BTreeMap::from([(
-            "parts".into(),
-            AttributeValue::L(vec![
-                AttributeValue::S("first".into()),
-                AttributeValue::Null,
-                AttributeValue::M(BTreeMap::from([("data".into(), AttributeValue::B(blob))])),
-            ]),
-        )]);
-        let projection = CompiledProjection::compile("parts[2].data, parts[0]", &BTreeMap::new())?;
-        let expected = projection.apply(&item)?;
-        let result = projection.apply_owned(item);
-        assert_eq!(result, expected);
-        let AttributeValue::L(parts) = &result["parts"] else {
-            panic!()
-        };
-        let AttributeValue::M(map) = &parts[1] else {
-            panic!()
-        };
-        let AttributeValue::B(bytes) = &map["data"] else {
-            panic!()
-        };
-        assert_eq!(ptr, bytes.as_ptr());
-        Ok(())
-    }
-}

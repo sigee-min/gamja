@@ -187,27 +187,6 @@ pub(crate) fn owner_source(tables: &Arc<MicroStoreTableRouter>) -> OwnerSource {
 }
 
 impl<'a> Buckets<'a> {
-    #[cfg(test)]
-    pub(crate) fn plan_policy(
-        catalog: &'a Catalog,
-        tables: Arc<MicroStoreTableRouter>,
-        scope: &Scope<'_>,
-        intent: &Intent,
-        write: &PolicyWrite,
-        adapter: &dyn BucketPolicy,
-    ) -> Result<Self> {
-        let parent = catalog.policy_parent(scope, intent, write, adapter, false)?;
-        let PolicyPlan::Publish(actions) = adapter.actions(
-            owner_source(&tables),
-            &parent.1.container,
-            scope.principal.local()?,
-            write,
-        )?
-        else {
-            return Err(changed());
-        };
-        Self::policy(catalog, tables, scope, intent, actions, parent)
-    }
     fn policy(
         catalog: &'a Catalog,
         tables: Arc<MicroStoreTableRouter>,

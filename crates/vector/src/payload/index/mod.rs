@@ -205,38 +205,4 @@ impl PayloadIndex {
         self.live_docs.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn assert_no_retired_docs(&self) {
-        // Exhaustively account for every place the index could retain an ID.
-        let Self {
-            fields,
-            live_docs,
-            doc_values,
-            total_postings,
-            limits: _,
-        } = self;
-        assert_eq!(live_docs, &DocBitset::new());
-        assert!(doc_values.is_empty());
-        assert_eq!(*total_postings, 0);
-        for field in fields.values() {
-            match field {
-                FieldIndex::Bool(buckets) => assert!(buckets.iter().all(Vec::is_empty)),
-                _ => assert_eq!(field.term_count(), 0),
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn field_key_arc(&self, field: &str) -> Option<&Arc<str>> {
-        self.fields.get_key_value(field).map(|(k, _)| k)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn doc_field_key_arc(&self, doc_id: u32, field: &str) -> Option<&Arc<str>> {
-        self.doc_values
-            .get(&doc_id)?
-            .iter()
-            .find(|(k, _)| k.as_ref() == field)
-            .map(|(k, _)| k)
-    }
 }

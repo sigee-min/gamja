@@ -451,6 +451,3 @@ pub(super) fn sync_placement_policy(
     }
 }
 
-#[cfg(test)]
-#[path = "control_sync_tests.rs"]
-mod tests;

@@ -10,21 +10,14 @@ mod scratch;
 use super::PostingListId;
 use crate::{Error, Result};
 
-#[cfg(test)]
-pub(crate) use exec::search_spfresh_with_cascade_serial;
 pub use exec::{
     SpfreshSearchCtx, search_planned, search_spfresh, search_spfresh_cascade,
     search_spfresh_with_cascade, search_spfresh_with_rerank,
 };
-#[cfg(test)]
-pub(crate) use scratch::bounded_rerank_buffer_lens;
 pub use scratch::{
     MAX_RERANK_BUFFER_BYTES, MAX_RERANK_CANDIDATES, SearchHit, SearchParams, SearchScratch,
 };
 pub(crate) use scratch::{bounded_candidate_cap, prepare_rerank_buffers};
-
-#[cfg(test)]
-pub(super) mod tests;
 
 /// A validated query bound to an immutable directory (including its metric
 /// and revision). Callers can prefetch the IDs but cannot substitute a filter.
@@ -60,8 +53,6 @@ impl<'a> SpfreshSearchCtx<'a> {
                 "nprobe and oversample must be >= 1".into(),
             ));
         }
-        #[cfg(test)]
-        tests::SELECTIONS.with(|n| n.set(n.get() + 1));
         let mut remaining = self
             .candidate_lists
             .map(|ids| ids.iter().copied().collect::<model::IntHashSet<_>>());

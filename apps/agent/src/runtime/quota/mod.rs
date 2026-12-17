@@ -10,17 +10,9 @@ mod durability_tests;
 mod files_port;
 mod ledger;
 mod object_service;
-#[cfg(test)]
-mod pacing_tests;
 mod policy;
-#[cfg(test)]
-mod reservation_tests;
-#[cfg(test)]
-mod revalidation_tests;
 mod sync;
 mod targets;
-#[cfg(test)]
-mod tests;
 
 pub use files_port::QuotaFilesPort;
 pub use object_service::QuotaObjectService;

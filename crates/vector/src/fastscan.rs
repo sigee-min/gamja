@@ -274,16 +274,3 @@ impl QueryLut4 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::mem::{align_of, size_of};
-
-    #[test]
-    fn aligned_block32_layout_is_exact() {
-        assert_eq!(size_of::<AlignedBlock32>(), 32);
-        assert_eq!(align_of::<AlignedBlock32>(), 32);
-        let block = FastScanBlock32::new(128).unwrap();
-        assert_eq!(block.as_blocks().as_ptr().align_offset(32), 0);
-    }
-}

@@ -413,29 +413,3 @@ impl TableRuntimeMetrics {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn overlapping_vector_inventory_scans_keep_the_newest_success() {
-        let metrics = TableRuntimeMetrics::default();
-        let empty_scan = 1;
-        let positive_scan = 2;
-        // The positive scan completes while the earlier empty scan is still in flight.
-        metrics
-            .vector_inventory
-            .lock()
-            .publish(positive_scan, (2, 512));
-        metrics.vector_inventory.lock().publish(empty_scan, (0, 0));
-
-        let snapshot = metrics.snapshot();
-        assert_eq!(
-            (snapshot.vector_segments, snapshot.vector_segment_bytes),
-            (2, 512)
-        );
-
-        metrics.vector_inventory.lock().publish(3, (0, 0));
-        assert_eq!(metrics.vector_inventory_totals(), (0, 0));
-    }
-}

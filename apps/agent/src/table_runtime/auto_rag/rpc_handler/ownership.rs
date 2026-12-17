@@ -46,13 +46,6 @@ impl AgentAutoRagRpc {
                 UpsertPrecondition::Any
             }
         };
-        #[cfg(test)]
-        {
-            let hook = self.after_policy_read.lock().take();
-            if let Some(hook) = hook {
-                hook(self)?;
-            }
-        }
 
         authority.auto_rag().check_binding(policy)?;
         authority

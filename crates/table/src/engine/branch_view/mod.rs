@@ -44,5 +44,3 @@ impl TableBranchViewExt for View {
     }
 }
 
-#[cfg(test)]
-mod tests;

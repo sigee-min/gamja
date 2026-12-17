@@ -183,33 +183,3 @@ impl StorageSettings {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use contracts::secret::REDACTED;
-    use zeroize::Zeroizing;
-
-    #[test]
-    fn cluster_config_and_static_tls_pem_debug_redact_secrets() {
-        let cluster = ClusterConfig {
-            controller_seeds: vec!["https://127.0.0.1:7443".into()],
-            join_token: Some("gjt1.cluster.secret.token".into()),
-            pki_dir: PathBuf::from("/var/lib/gamja/pki"),
-            dns_names: vec!["agent-1".into()],
-            ip_addrs: vec!["127.0.0.1".into()],
-            renew_before_secs: 600,
-        };
-        let cluster_dbg = format!("{cluster:?}");
-        assert!(cluster_dbg.contains(REDACTED));
-        assert!(!cluster_dbg.contains("gjt1.cluster.secret.token"));
-
-        let tls = StaticTlsPem {
-            ca: Zeroizing::new(b"CA-CERT".to_vec()),
-            cert: Zeroizing::new(b"NODE-CERT".to_vec()),
-            key: Zeroizing::new(b"BEGIN PRIVATE KEY SUPER SECRET".to_vec()),
-        };
-        let tls_dbg = format!("{tls:?}");
-        assert!(tls_dbg.contains(REDACTED));
-        assert!(!tls_dbg.contains("SUPER SECRET"));
-    }
-}

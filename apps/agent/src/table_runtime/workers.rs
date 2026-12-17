@@ -245,28 +245,6 @@ impl TableRuntime {
         Ok(self.gsi_apply_step_inner()?.applied)
     }
 
-    #[cfg(test)]
-    pub(crate) fn gsi_apply_single_wake(&self) -> Result<Vec<usize>> {
-        let signal = ShutdownSignal::new();
-        let lease = self
-            .engine
-            .store()
-            .reserve_memory(TABLE_WORKER_STATE_BYTES)?;
-        let mut batches = Vec::new();
-        signal.wake();
-        gsi_worker_loop(signal.clone(), Duration::from_secs(60), lease, || {
-            let outcome = self.gsi_apply_step_inner();
-            if let Ok(step) = &outcome {
-                batches.push(step.applied);
-            }
-            if !matches!(&outcome, Ok(step) if step.has_more && step.applied > 0) {
-                signal.notify_shutdown();
-            }
-            outcome
-        })?;
-        Ok(batches)
-    }
-
     /// Executes one round-robin bounded pass across all tables (at most one GSI batch and one
     /// retention reclaim batch per table) and reports whether eligible backlog remains.
     fn gsi_apply_step_inner(&self) -> Result<GsiMaintenanceOutcome> {

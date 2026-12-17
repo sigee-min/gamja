@@ -30,8 +30,6 @@ use stack::{
 use std::sync::Arc;
 
 mod index;
-#[cfg(test)]
-pub(crate) use index::{CUT, Cut};
 mod notification;
 mod policy;
 pub(crate) use policy::owner_source;
@@ -204,24 +202,6 @@ impl Catalog {
 }
 
 impl<'a> Buckets<'a> {
-    #[cfg(test)]
-    pub(super) fn planned(
-        catalog: &'a Catalog,
-        descriptor: Descriptor,
-        record: ContainerRecord,
-        epoch: u64,
-    ) -> Self {
-        Self {
-            catalog,
-            services: None,
-            plan: Some(Plan {
-                descriptor,
-                record,
-                epoch,
-                actions: vec![],
-            }),
-        }
-    }
 
     pub(crate) fn with_services(mut self, tables: Arc<MicroStoreTableRouter>) -> Self {
         self.services = Some(BucketServices {

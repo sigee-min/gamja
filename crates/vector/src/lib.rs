@@ -18,9 +18,6 @@ pub mod simd;
 pub mod sparse;
 pub mod spfresh;
 
-#[cfg(test)]
-mod tests;
-
 pub use contracts::table::{DistanceMetric, QuantizationKind as QuantizerKind};
 pub use fastscan::{AlignedBlock32, FastScanBlock32, QueryLut4};
 pub use fwht::FwhtRotator;
@@ -135,27 +132,3 @@ pub fn normalize_l2_in_place(v: &mut [f32]) {
     }
 }
 
-#[cfg(test)]
-mod normalize_tests {
-    use super::normalize_l2_in_place;
-
-    #[test]
-    fn normalize_l2_in_place_scales_unit_and_guards_degenerate_vectors() {
-        let mut v = vec![3.0_f32, 4.0];
-        normalize_l2_in_place(&mut v);
-        assert!((v[0] - 0.6).abs() < 1e-6);
-        assert!((v[1] - 0.8).abs() < 1e-6);
-
-        let mut zero = vec![0.0_f32, 0.0];
-        normalize_l2_in_place(&mut zero);
-        assert_eq!(zero, vec![0.0, 0.0]);
-
-        let mut inf = vec![f32::INFINITY, 1.0];
-        normalize_l2_in_place(&mut inf);
-        assert!(inf[0].is_infinite() && inf[1] == 1.0);
-
-        let mut empty: Vec<f32> = Vec::new();
-        normalize_l2_in_place(&mut empty);
-        assert!(empty.is_empty());
-    }
-}

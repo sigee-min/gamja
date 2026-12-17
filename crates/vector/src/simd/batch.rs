@@ -52,27 +52,6 @@ impl FastScan32Backend {
         Self(FastScan32Kernel::Scalar)
     }
 
-    #[cfg(test)]
-    pub(crate) fn available_for_current_cpu() -> Vec<Self> {
-        let mut backends = vec![Self(FastScan32Kernel::Scalar)];
-        #[cfg(target_arch = "aarch64")]
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            backends.push(Self(FastScan32Kernel::Neon));
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::arch::is_x86_feature_detected!("avx2") {
-                backends.push(Self(FastScan32Kernel::Avx2));
-            }
-            if std::arch::is_x86_feature_detected!("avx512f")
-                && std::arch::is_x86_feature_detected!("avx512bw")
-            {
-                backends.push(Self(FastScan32Kernel::Avx512));
-            }
-        }
-        backends
-    }
-
     #[inline]
     fn execute_single(
         self,

@@ -255,11 +255,6 @@ impl AutoRagRuntime {
         self.policy_epoch.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
-    pub(super) fn policy_gate(&self) -> &Arc<RwLock<u64>> {
-        &self.policy_gate
-    }
-
     pub fn attach_tokio_handle(&self, handle: tokio::runtime::Handle) {
         self.tokio_handle.store(Some(Arc::new(handle)));
     }

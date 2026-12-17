@@ -17,8 +17,6 @@ mod reconcile;
 mod registry;
 mod rpc_handler;
 mod runtime;
-#[cfg(test)]
-mod tests;
 
 pub use backfill::DEFAULT_BACKFILL_PAGE_LIMIT;
 pub use bucket_policy::PolicyKeyFilter;

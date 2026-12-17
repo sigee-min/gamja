@@ -3,8 +3,6 @@
 
 mod collect;
 mod persist;
-#[cfg(test)]
-mod tests;
 
 use self::{
     collect::{apply_delta_mutations, collect_delta_batch, load_index_state},

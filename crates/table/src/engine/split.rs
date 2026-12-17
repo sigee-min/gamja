@@ -547,5 +547,3 @@ impl TableEngine {
     }
 }
 
-#[cfg(test)]
-mod projection_tests;

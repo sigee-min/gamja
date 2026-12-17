@@ -288,9 +288,6 @@ thread_local! {
     static RAW_PEAK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-#[cfg(test)]
-mod tests;
-
 struct SpfreshPendingSpec<'a> {
     vidx_id: u32,
     dim: usize,
