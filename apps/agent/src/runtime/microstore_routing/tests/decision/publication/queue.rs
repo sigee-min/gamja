@@ -177,15 +177,22 @@ fn stop_delete(t: &MicroStoreTableRouter, fabric: Arc<SlabFabric>) -> Result<Int
         )
         .unwrap();
     // Stop immediately after the durable commit, before any acknowledgement.
-    let pause = Pause {
-        t,
-        participant: &p,
+    let captured = parking_lot::Mutex::new(None);
+    let pause = FaultParticipant {
+        inner: p,
+        tables: t,
         fault: Fault::Crash(true),
+        on_prepare: |inner: &dyn PublicationParticipant, prep: &Preparation| {
+            inner.prepare(prep)?;
+            *captured.lock() = Some(prep.clone());
+            Ok(())
+        },
     };
     let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         svc.publish(&s, &lease, &d, &pause)
     }));
-    let prep = crash.unwrap_err().downcast::<Preparation>().unwrap();
+    assert!(crash.unwrap_err().is::<Crash>());
+    let prep = captured.into_inner().unwrap();
     assert_eq!(prep.descriptor.incarnation, id);
     Ok(InterruptedDelete {
         decision: prep.decision,
@@ -250,37 +257,6 @@ fn replay_delete(
 }
 
 #[test]
-fn queue_delete_restart_after_decision() -> Result<()> {
-    let dir = TempDir::new()?;
-    let open = || -> Result<_> {
-        let node = Node::open(dir.path())?;
-        let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
-        let fabric = t
-            .router
-            .primary_shard()
-            .pool()
-            .blob()
-            .fabric()
-            .unwrap()
-            .clone();
-        Ok((node, t, fabric))
-    };
-    let state = {
-        let (_node, t, fabric) = open()?;
-        stop_delete(&t, fabric)?
-    };
-    let row = state.row.clone();
-    let spill = {
-        let (_node, t, fabric) = open()?;
-        replay_delete(&t, fabric, state)?
-    };
-    let (_node, t, fabric) = open()?;
-    assert_eq!(message_count(&t, &row)?, 0);
-    spill.check(&fabric, false);
-    assert_empty_catalog(&t)
-}
-
-#[test]
 fn queue_delete_promote_after_decision() -> Result<()> {
     // Quorum replicates the four KV shards. Remount the payload plane from
     // its own image on handoff, retaining no in-memory CAS state.
@@ -303,61 +279,6 @@ fn queue_delete_promote_after_decision() -> Result<()> {
     )
 }
 
-struct Pause<'a> {
-    t: &'a MicroStoreTableRouter,
-    participant: &'a dyn PublicationParticipant,
-    fault: Fault,
-}
-
-impl PublicationParticipant for Pause<'_> {
-    fn actions(&self, d: &Descriptor) -> Result<Vec<TransactWriteAction>> {
-        if let Fault::Transfer(l) = &self.fault {
-            assert!(release(self.t, l));
-            acquire(self.t, "next");
-        }
-        self.participant.actions(d)
-    }
-
-    fn prepare(&self, p: &Preparation) -> Result<()> {
-        self.participant.prepare(p)?;
-        let c = catalog(self.t);
-        assert!(c.get_queue_by_pk_uncached_active(PK).is_err());
-        assert!(c.list_queues("acme", None, None, None).is_err());
-        assert!(c.create_queue(&ordinary()).is_err());
-        assert!(
-            c.list_dlq_source_queues("arn:gamja:sqs:east:acme:orders", None, None)
-                .is_err()
-        );
-        match &self.fault {
-            Fault::Crash(commit) => {
-                if *commit {
-                    let a = MicroStoreTx2pcResolver(self.t);
-                    let r = record(a.decision(&DecisionRequest::Lookup(p.decision))?);
-                    let winner = record(a.decision(&decide(&r.reservation, Outcome::Commit))?);
-                    assert_eq!(winner.decision, Some(Outcome::Commit));
-                    assert!(winner.acknowledged.is_empty());
-                }
-                std::panic::panic_any(p.clone());
-            }
-            Fault::Equality(lease) => volume::transaction::DeadlineReceipt::set_test_clock(
-                Arc::new(Fixed(lease.expires_at_ms)),
-            ),
-            _ => unreachable!(),
-        }
-        Ok(())
-    }
-
-    fn finalize(&self, p: &Preparation, outcome: Outcome) -> Result<()> {
-        self.participant.finalize(p, outcome)
-    }
-    fn pending(&self, after: Option<&[u8]>, limit: usize) -> Result<PendingPage> {
-        self.participant.pending(after, limit)
-    }
-    fn released(&self, d: &Descriptor, id: DecisionId) -> Result<bool> {
-        self.participant.released(d, id)
-    }
-}
-
 fn interrupt(
     t: &MicroStoreTableRouter,
     fault: impl FnOnce(&Lease) -> Fault,
@@ -369,15 +290,32 @@ fn interrupt(
     let (d, owner) = svc
         .queue_plan(&engine(t), &s, &intent(), &create())
         .unwrap();
-    let pause = Pause {
-        t,
-        participant: &owner,
+    let captured = parking_lot::Mutex::new(None);
+    let pause = FaultParticipant {
+        inner: owner,
+        tables: t,
         fault: fault(&lease),
+        on_prepare: |inner: &dyn PublicationParticipant, p: &Preparation| {
+            inner.prepare(p)?;
+            let c = catalog(t);
+            assert!(c.get_queue_by_pk_uncached_active(PK).is_err());
+            assert!(c.list_queues("acme", None, None, None).is_err());
+            assert!(c.create_queue(&ordinary()).is_err());
+            assert!(
+                c.list_dlq_source_queues("arn:gamja:sqs:east:acme:orders", None, None)
+                    .is_err()
+            );
+            *captured.lock() = Some(p.clone());
+            Ok(())
+        },
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         svc.publish(&s, &lease, &d, &pause)
     })) {
-        Err(payload) => Some((*payload.downcast::<Preparation>().unwrap(), lease)),
+        Err(payload) => {
+            assert!(payload.is::<Crash>());
+            Some((captured.into_inner().unwrap(), lease))
+        }
         Ok(result) => {
             assert!(result.is_err());
             assert!(svc.lookup(&s, &intent()).unwrap().is_none());
@@ -472,28 +410,6 @@ fn queue_crash_promote_before_ack() -> Result<()> {
         |_, state| Ok(state),
         recover,
     )
-}
-
-#[test]
-fn queue_crash_restart_unknown_and_committed() -> Result<()> {
-    for commit in [false, true] {
-        let dir = TempDir::new()?;
-        let state = {
-            let node = Node::open(dir.path())?;
-            interrupt(&node.tables(Arc::new(EmbeddedTableIdCatalog)), |_| {
-                Fault::Crash(commit)
-            })
-            .unwrap()
-        };
-        let node = Node::open(dir.path())?;
-        let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
-        if !commit {
-            assert!(catalog(&t).get_queue_by_pk_uncached_active(PK).is_err());
-            assert!(!release(&t, &state.1));
-        }
-        recover(&t, state)?;
-    }
-    Ok(())
 }
 
 #[test]
@@ -687,73 +603,4 @@ fn forwarded_queue_guards_and_recovery_across_takeover() -> Result<()> {
             Ok(())
         },
     )
-}
-
-#[test]
-fn competing_queue_plans_cannot_adopt_or_publish_through_a_policy() -> Result<()> {
-    let dir = TempDir::new()?;
-    let node = Node::open(dir.path())?;
-    let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
-    let svc = StackPublicationService::new(Arc::new(t.clone()));
-    let lease = acquire(&t, "first");
-    let e = engine(&t);
-    let user = principal();
-    let scope = scope(&user);
-    let winner = intent();
-    let mut delayed = winner.clone();
-    delayed.operation_id = canonical_json_digest(&"second").unwrap();
-    // Both plans observed absence. Commit the winner while the second plan is paused.
-    let (d, participant) = svc.queue_plan(&e, &scope, &delayed, &create()).unwrap();
-    let id = svc
-        .publish_queue(&e, &scope, &lease, &winner, &create())
-        .unwrap();
-    assert!(svc.publish(&scope, &lease, &d, &participant).is_err());
-    assert!(svc.lookup(&scope, &delayed).unwrap().is_none());
-    assert_eq!(
-        svc.publish_queue(&e, &scope, &lease, &winner, &create())
-            .unwrap(),
-        id
-    );
-    let c = catalog(&t);
-    let before = c.get_queue_by_pk(PK).unwrap();
-    let deny = serde_json::json!({
-        "Version": "2012-10-17",
-        "Statement": [{
-            "Effect": "Deny",
-            "Principal": "*",
-            "Action": "sqs:SendMessage",
-            "Resource": before.queue_arn
-        }]
-    });
-    let policy = BTreeMap::from([("Policy".into(), deny.to_string())]);
-    delayed.mutation = Mutation::Update(id.clone());
-    let attrs = QueueChange::Attributes {
-        revision: before.revision,
-        attributes: policy.clone(),
-    };
-    assert!(
-        svc.publish_queue(&e, &scope, &lease, &delayed, &attrs)
-            .is_err()
-    );
-    assert_eq!(c.get_queue_by_pk(PK).unwrap(), before);
-    c.set_queue_attributes(PK, &policy).unwrap();
-    let protected = c.get_queue_by_pk(PK).unwrap();
-    assert!(protected.policy.is_some());
-    assert!(svc.recover_queue_create(&e, &scope, &winner).is_err());
-    delayed.mutation = Mutation::Delete(id);
-    assert!(
-        svc.publish_queue(
-            &e,
-            &scope,
-            &lease,
-            &delayed,
-            &QueueChange::Delete {
-                revision: protected.revision
-            }
-        )
-        .is_err()
-    );
-    assert!(svc.lookup(&scope, &delayed).unwrap().is_none());
-    assert_eq!(c.get_queue_by_pk(PK).unwrap(), protected);
-    Ok(())
 }

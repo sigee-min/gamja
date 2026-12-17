@@ -187,33 +187,6 @@ pub(crate) fn replace_staged_file(
     discard_staged_file(state_dir, stack)
 }
 
-/// Journal ownership before creating a private staging directory on the destination filesystem.
-#[cfg(test)]
-pub(crate) fn stage_owned_file(
-    state_dir: &Path,
-    stack: &mut StackState,
-    target: &Path,
-    bytes: &[u8],
-    mode: u32,
-) -> Result<PathBuf> {
-    let staged = stage_owned_handle(state_dir, stack, target, bytes, mode)?;
-    Ok(staged.path().to_path_buf())
-}
-
-#[cfg(test)]
-pub(crate) fn stage_owned_file_with_hooks(
-    state_dir: &Path,
-    stack: &mut StackState,
-    target: &Path,
-    mode: u32,
-    before_mkdir: impl FnOnce(&Path) -> Result<()>,
-    write: impl FnOnce(&mut File) -> Result<()>,
-) -> Result<PathBuf> {
-    let staged =
-        stage_owned_handle_with_hooks(state_dir, stack, target, mode, before_mkdir, write)?;
-    Ok(staged.path().to_path_buf())
-}
-
 pub(super) fn stage_owned_handle(
     state_dir: &Path,
     stack: &mut StackState,

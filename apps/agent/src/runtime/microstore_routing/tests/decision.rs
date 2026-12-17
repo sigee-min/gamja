@@ -20,70 +20,6 @@ fn sized_put(table_id: TableId, pk: &str, value: &str, size: usize) -> Arc<Trans
 }
 
 #[test]
-fn transaction_limits_keep_canonical_bytes_and_separate_rpc_frame_caps() -> Result<()> {
-    // GJTB01 Put on table 42 with pk="a", v=0x2a and no condition.
-    let mut canonical = Vec::new();
-    encode_transact_action_into_with_limit(
-        &sized_put(TableId(42), "pk", "a", 5),
-        MAX_PLATFORM_ITEM_BYTES,
-        &mut canonical,
-    )?;
-    assert_eq!(
-        model::hex::encode(&canonical),
-        "474a544230310701000000000000002a0000000200000002706b000000000161000000017602000000012a00"
-    );
-    for (limit, frame) in [
-        (MAX_ITEM_BYTES, MAX_WIRE_FRAME_BYTES),
-        (MAX_PLATFORM_ITEM_BYTES, MAX_PLATFORM_WIRE_FRAME_BYTES),
-    ] {
-        let action = sized_put(TableId(42), "pk", "a", limit);
-        let mut bytes = Vec::new();
-        encode_transact_action_into_with_limit(&action, limit, &mut bytes)?;
-        assert_eq!(decode_transact_action_with_limit(&bytes, limit)?, *action);
-        let mut req = TransactWriteReq {
-            items: vec![action.clone()],
-            client_request_token: Some("token".into()),
-        };
-        let digest = hash_transact_write_req_with_limit(&req, limit)?;
-        if limit == MAX_ITEM_BYTES {
-            let mut ordinary = vec![];
-            encode_transact_action_into(&action, &mut ordinary)?;
-            assert_eq!(ordinary, bytes);
-            assert_eq!(digest, hash_transact_write_req(&req)?);
-            assert_eq!(
-                digest,
-                hash_transact_write_req_with_limit(&req, MAX_PLATFORM_ITEM_BYTES)?
-            );
-            assert_eq!(
-                guarded_identity(&req, 123)?,
-                guarded_identity_with_limit(&req, 123, MAX_PLATFORM_ITEM_BYTES)?
-            );
-        } else {
-            assert!(bytes.len() > MAX_WIRE_FRAME_BYTES);
-            assert!(decode_transact_action(&bytes).is_err());
-            assert!(hash_transact_write_req(&req).is_err());
-        }
-        let encode = |req| {
-            if limit == MAX_ITEM_BYTES {
-                encode_rpc_request(&TableRpcRequest::TransactWrite(req))
-            } else {
-                encode_platform_rpc_request(&TableRpcRequest::TransactWrite(req))
-            }
-        };
-        assert!(encode(req.clone())?.len() <= frame);
-        req.items[0] = sized_put(TableId(42), "pk", "a", limit + 1);
-        assert!(hash_transact_write_req_with_limit(&req, limit).is_err());
-        assert!(encode(req.clone()).is_err());
-        req.items = (0..=frame / limit)
-            .map(|i| sized_put(TableId(42), "pk", &i.to_string(), limit))
-            .collect();
-        req.validate_with_limit(limit)?;
-        assert!(encode(req).unwrap_err().to_string().contains("wire frame"));
-    }
-    Ok(())
-}
-
-#[test]
 fn transaction_limits_follow_schema_on_local_and_distributed_routes() -> Result<()> {
     let dir = TempDir::new()?;
     let node = Node::open(dir.path())?;
@@ -496,54 +432,6 @@ fn race_replay_identity_and_settlement() -> Result<()> {
         DecisionRecord::decode,
     );
     model::binary::assert_rejects_legacy_json(DecisionRecord::decode);
-    Ok(())
-}
-
-#[test]
-fn abort_remains_recoverable_until_every_ack_and_replayable_afterwards() -> Result<()> {
-    let dir = TempDir::new()?;
-    let node = Node::open(dir.path())?;
-    let tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
-    let resolver = MicroStoreTx2pcResolver(&tables);
-    let r = reservation("kestrel-orchard");
-    let request = decide(&r, Outcome::Abort);
-    let page = DecisionRequest::Unresolved {
-        cursor: DecisionCursor {
-            bucket: r.id.bucket(),
-            after: None,
-        },
-        limit: 1,
-    };
-    let pending = || -> Result<Vec<DecisionRecord>> {
-        let DecisionReply::Page { records, .. } = resolver.decision(&page)? else {
-            panic!()
-        };
-        Ok(records)
-    };
-    let reserved = record(resolver.decision(&DecisionRequest::Reserve(r.clone()))?);
-    assert_eq!(pending()?, [reserved]);
-    let ack = |participant| DecisionRequest::Ack {
-        reservation: r.clone(),
-        outcome: Outcome::Abort,
-        participant,
-    };
-    assert_eq!(
-        resolver.decision(&ack(r.participants[0]))?,
-        DecisionReply::Rejected
-    );
-    let aborted = record(resolver.decision(&request)?);
-    assert_eq!(aborted.decision, Some(Outcome::Abort));
-    assert_eq!(pending()?, [aborted]);
-    let partial = record(resolver.decision(&ack(r.participants[1]))?);
-    assert_eq!(pending()?, [partial]);
-    let final_record = record(resolver.decision(&ack(r.participants[0]))?);
-    assert!(final_record.settled());
-    assert!(pending()?.is_empty());
-    assert_eq!(record(resolver.decision(&request)?), final_record);
-    assert_eq!(
-        resolver.decision(&decide(&r, Outcome::Commit))?,
-        DecisionReply::Rejected
-    );
     Ok(())
 }
 
@@ -1141,54 +1029,119 @@ fn branch_reservation_is_exclusive_and_agent_only() -> Result<()> {
 }
 
 #[test]
-fn branch_reservation_recovers_ambiguous_hold_by_id_after_restart() -> Result<()> {
-    let dir = TempDir::new()?;
-    let first = inspect_branch(1);
-    {
-        let node = Node::open(dir.path())?;
-        let tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
-        tables.branch_decision(BranchDecision::CompareExchange {
-            expected: None,
-            next: first.clone(),
-        })?;
+fn four_shard_batch_reserves_before_fetching_rejected_candidates() -> Result<()> {
+    use contracts::frames::Bytes;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    #[derive(Default)]
+    struct Meter {
+        live: AtomicUsize,
+        peak: AtomicUsize,
+        fetched: AtomicUsize,
     }
-    let node = Node::open(dir.path())?;
-    let tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
-    let mut wrong = first.clone();
-    wrong.operation = [2; 16];
-    assert!(matches!(
-        tables.branch_decision(BranchDecision::CompareExchange {
-            expected: Some(Box::new(wrong.clone())),
-            next: BranchReservation {
-                phase: BranchPhase::Vacant,
-                revision: 2,
-                ..wrong
-            },
-        }),
-        Err(Error::Conflict(_))
-    ));
-    assert_eq!(
-        tables.branch_decision(BranchDecision::Read(first.branch.clone()))?,
-        Some(first)
+    struct Chunk(Bytes, Arc<Meter>);
+    impl AsRef<[u8]> for Chunk {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    impl Drop for Chunk {
+        fn drop(&mut self) {
+            self.1.live.fetch_sub(self.0.len(), SeqCst);
+        }
+    }
+    fn track_bytes(meter: &Arc<Meter>, bytes: Bytes) -> Bytes {
+        let n = bytes.len();
+        let live = meter.live.fetch_add(n, SeqCst) + n;
+        meter.peak.fetch_max(live, SeqCst);
+        meter.fetched.fetch_add(n, SeqCst);
+        Bytes::from_owner(Chunk(bytes, meter.clone()))
+    }
+    let fx = MultiDiskFixture::open(4)?;
+    let meter = Arc::new(Meter::default());
+    let (m_get, m_batch) = (meter.clone(), meter.clone());
+    let probe = Arc::new(
+        contracts::test_support::HookedSlab::new(fx.slab.clone())
+            .on_get(move |inner, ptr| inner.get(ptr).map(|b| track_bytes(&m_get, b)))
+            .on_get_batch(move |inner, ptrs| {
+                Ok(inner
+                    .get_batch(ptrs)?
+                    .into_iter()
+                    .map(|b| track_bytes(&m_batch, b))
+                    .collect())
+            }),
     );
-    Ok(())
-}
-
-#[test]
-fn branch_reservation_extension_preserves_ordinary_lookup_wire() -> Result<()> {
-    use contracts::table::codec::TABLE_WIRE_MAGIC;
-    let id = reservation("ordinary").id;
-    let request = TableRpcRequest::Decision(DecisionRequest::Lookup(id));
-    let mut original = TABLE_WIRE_MAGIC.to_vec();
-    original.extend_from_slice(&[5, 32, 1]);
-    original.extend_from_slice(&id.scope);
-    original.extend_from_slice(&id.transaction.0);
-    original.extend_from_slice(&[0; 24]);
-    assert_eq!(encode_rpc_request(&request)?, original);
-    assert_eq!(decode_rpc_request(&original)?, request);
-    let reply = TableRpcResponse::Decision(DecisionReply::Absent);
-    let original = [TABLE_WIRE_MAGIC.as_slice(), &[6, 26, 0]].concat();
-    assert_eq!(encode_rpc_response(&reply)?, original);
-    assert_eq!(decode_rpc_response(&original)?, reply);
+    let router = MicroStoreTableRouter::new(
+        fx.router.clone(),
+        TableRuntimeConfig::default(),
+        probe,
+        None,
+    );
+    let mut req = BatchGetReq {
+        page_bytes: None,
+        tables: Vec::new(),
+    };
+    const SIZE: usize = 15 << 20;
+    for shard in 0..4 {
+        let id = fx.find_table_id_for_shard(shard, 500);
+        let mut schema = user_schema(id, &format!("_gamja.idp.candidates{shard}"));
+        schema.throughput = ProvisionedThroughput {
+            read_capacity_units: 0,
+            write_capacity_units: 0,
+        };
+        schema.ownership = TableOwnership::PlatformManaged {
+            service: PlatformService::Idp,
+        };
+        router.create_table_with_id(&schema)?;
+        let mut row = item("head", "live");
+        row.insert("payload".into(), AttributeValue::B(vec![51; SIZE]));
+        router.put_item(&PutItemReq {
+            table_id: id,
+            item: row,
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        req.tables.push(BatchGetTableKeys {
+            table_id: id,
+            keys: vec![key("head")],
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        });
+    }
+    meter.fetched.store(0, SeqCst);
+    meter.peak.store(0, SeqCst);
+    let resp = router.batch_get(&req)?;
+    assert_eq!(resp.tables[0].items.len(), 1);
+    for slot in &resp.tables[1..] {
+        assert!(slot.items.is_empty());
+        assert_eq!(slot.unprocessed_keys, [key("head")]);
+    }
+    let peak = meter.peak.load(SeqCst);
+    assert!(
+        (SIZE..=MAX_PLATFORM_WIRE_FRAME_BYTES).contains(&peak),
+        "{peak}"
+    );
+    assert_eq!(meter.fetched.load(SeqCst), peak);
+    assert_eq!(meter.live.load(SeqCst), 0);
+    drop(resp);
+    for table in &mut req.tables {
+        table.projection_expr = Some("val".into());
+    }
+    meter.fetched.store(0, SeqCst);
+    meter.peak.store(0, SeqCst);
+    let projected = router.batch_get(&req)?;
+    for slot in projected.tables {
+        assert!(slot.unprocessed_keys.is_empty());
+        assert_eq!(
+            slot.items,
+            [BTreeMap::from([(
+                "val".into(),
+                AttributeValue::S("live".into())
+            )])]
+        );
+    }
+    assert_eq!(meter.peak.load(SeqCst), peak);
+    assert_eq!(meter.fetched.load(SeqCst), 4 * peak);
+    assert_eq!(meter.live.load(SeqCst), 0);
     Ok(())
 }

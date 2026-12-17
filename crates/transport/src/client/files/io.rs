@@ -17,13 +17,12 @@ impl FilesClient {
     ) -> FilesResult<usize> {
         let prefix = files_wire::write_upload_prefix(files_wire::CMD_WRITE, header)
             .map_err(FilesError::from)?;
-        let (response, _, _) = self
-            .connection
+        let conn = self.connection()?;
+        let (response, _, _) = conn
             .upload_bytes(files_wire::PATH_WRITE, prefix, input)
             .map_err(FilesError::from)?;
-        let written: u64 = self
-            .connection
-            .decode(response, files_wire::decode_files_result)
+        let written: u64 = conn
+            .decode(response, |d| d.json_response::<FilesResult<u64>>())
             .map_err(FilesError::from)??;
         Ok(written as usize)
     }
@@ -69,20 +68,14 @@ impl FilesReadIoPort for FilesClient {
         length: u64,
         output: &mut dyn Write,
     ) -> FilesResult<u64> {
-        read_files_stream(&self.connection, inode, version, offset, length, output)
+        let conn = self.connection()?;
+        read_files_stream(&conn, inode, version, offset, length, output)
     }
 }
 
 impl FilesWriteIoPort for FilesClient {
     fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
-        self.call_json(
-            files_wire::CMD_COMMIT,
-            &files_wire::CommitReq {
-                inode,
-                offset,
-                count,
-            },
-        )
+        self.call_json(files_wire::CMD_COMMIT, &(inode, offset, count))
     }
 
     fn write(&self, inode: u64, offset: u64, input: &[u8]) -> FilesResult<usize> {
@@ -146,13 +139,14 @@ impl FilesWriteIoPort for FilesClient {
             },
         )
         .map_err(FilesError::from)?;
-        let (response, _, _) = self
-            .connection
+        let conn = self.connection()?;
+        let (response, _, _) = conn
             .upload(files_wire::PATH_WRITE, prefix, input)
             .map_err(FilesError::from)?;
-        self.connection
-            .decode(response, files_wire::decode_files_result)
-            .map_err(FilesError::from)?
+        conn.decode(response, |d| {
+            d.json_response::<FilesResult<FileAttributes>>()
+        })
+        .map_err(FilesError::from)?
     }
 
     fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
@@ -208,8 +202,11 @@ impl FilesWriteIoPort for FilesClient {
                 precondition: op.precondition.cloned(),
             });
         }
+        let conn = self
+            .connection()
+            .map_err(|error| WriteGroupError::Failed { error })?;
         if total_payload > files_wire::MAX_WRITE_GROUP_BYTES
-            || total_payload as u64 > self.connection.max_stream_bytes()
+            || total_payload as u64 > conn.max_stream_bytes()
         {
             return Err(WriteGroupError::Failed {
                 error: FilesError::resource("write_group exceeds client byte bound"),
@@ -231,16 +228,16 @@ impl FilesWriteIoPort for FilesClient {
             index: 0,
             offset: 0,
         });
-        let response = self
-            .connection
+        let response = conn
             .post_reader(files_wire::PATH_WRITE, &mut body, Some(total_len))
             .map_err(|e| WriteGroupError::Failed {
                 error: FilesError::from(e),
             })?;
-        self.connection
-            .decode(response, files_wire::decode_write_group_result)
-            .map_err(|e| WriteGroupError::Failed {
-                error: FilesError::from(e),
-            })?
+        conn.decode(response, |d| {
+            d.json_response::<std::result::Result<Vec<usize>, WriteGroupError>>()
+        })
+        .map_err(|e| WriteGroupError::Failed {
+            error: FilesError::from(e),
+        })?
     }
 }

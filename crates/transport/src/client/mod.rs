@@ -4,7 +4,6 @@ mod catalog;
 mod files;
 mod objects;
 mod pool;
-mod pool_wrappers;
 pub(crate) mod publication;
 pub mod rdb;
 pub(crate) mod slab;
@@ -17,10 +16,7 @@ pub use block::{BlockAdminClient, BlockClient};
 pub use catalog::CatalogClient;
 pub use files::FilesClient;
 pub use objects::{CloneCapabilities, ObjectClient};
-pub use pool::{
-    AgentEndpoint, AgentPool, AgentPoolConfig, DirectPeerPool, PooledAgentClient,
-    PooledCatalogClient, PooledFilesClient, PooledObjectClient,
-};
+pub use pool::{AgentEndpoint, AgentPool, AgentPoolConfig, DirectPeerPool};
 pub use rdb::RdbPeerClient;
 pub use slab::{SlabAppendItem, SlabClient};
 pub use sqs::SqsRpcClient;
@@ -82,6 +78,36 @@ impl ClientConfig {
             ));
         }
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum Target {
+    Direct(Connection),
+    Pooled(AgentPool),
+}
+
+impl Target {
+    pub(crate) fn primary(&self) -> Result<Connection> {
+        match self {
+            Self::Direct(conn) => Ok(conn.clone()),
+            Self::Pooled(pool) => pool.primary_connection(),
+        }
+    }
+
+    pub(crate) fn for_dataset(&self, dataset: Option<model::DatasetId>) -> Result<Connection> {
+        match (self, dataset) {
+            (Self::Direct(conn), _) => Ok(conn.clone()),
+            (Self::Pooled(pool), Some(ds)) => pool.connection_for_key(&ds.0.to_be_bytes()),
+            (Self::Pooled(pool), None) => pool.primary_connection(),
+        }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        match self {
+            Self::Direct(_) => 0,
+            Self::Pooled(pool) => pool.generation(),
+        }
     }
 }
 

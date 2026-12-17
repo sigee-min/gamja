@@ -2,7 +2,7 @@
 
 use super::TestAuthority;
 use crate::engine::{
-    DeploymentRecord, Digest, JournalEntry, Lease, ResourceAddr, StackBranchBinding,
+    DeploymentRecord, Digest, JournalEntry, Lease, LeaseIntent, ResourceAddr, StackBranchBinding,
     StackStatePort, StackTarget, StateError,
 };
 use async_trait::async_trait;
@@ -37,12 +37,10 @@ impl Default for InMemoryStackState {
 }
 
 impl InMemoryStackState {
-    /// Creates a store backed by [`SystemClock`].
     pub fn new() -> Self {
         Self::with_clock(Arc::new(SystemClock))
     }
 
-    /// Creates a store backed by an explicit [`Clock`].
     pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
         Self {
             clock,
@@ -76,13 +74,33 @@ impl InMemoryStackState {
     pub fn clear_target(&self, target: &StackTarget) {
         self.targets.lock().remove(target);
     }
+
+    fn with_mutable_lease<T>(
+        &self,
+        target: &StackTarget,
+        lease: &Lease,
+        allow_observe: bool,
+        f: impl FnOnce(&mut TargetState, u64) -> Result<T, StateError>,
+    ) -> Result<T, StateError> {
+        let now_ms = self.clock.now_ms();
+        let mut guard = self.targets.lock();
+        let state = guard.get_mut(target).ok_or_else(|| StateError::LeaseLost {
+            holder: lease.holder.clone(),
+        })?;
+        Self::verify_lease(state, lease, now_ms)?;
+        if !allow_observe && state.observing {
+            return Err(StateError::Storage("observation only".into()));
+        }
+        f(state, now_ms)
+    }
 }
 
 #[async_trait]
 impl StackStatePort for InMemoryStackState {
     async fn load(&self, target: &StackTarget) -> Result<DeploymentRecord, StateError> {
-        let guard = self.targets.lock();
-        Ok(guard
+        Ok(self
+            .targets
+            .lock()
             .get(target)
             .map(|s| s.record.clone())
             .unwrap_or_default())
@@ -92,13 +110,12 @@ impl StackStatePort for InMemoryStackState {
         &self,
         target: &StackTarget,
         holder: &str,
-        intent: crate::engine::LeaseIntent,
+        intent: LeaseIntent,
         ttl: Duration,
     ) -> Result<Lease, StateError> {
         let now_ms = self.clock.now_ms();
         let mut guard = self.targets.lock();
         let entry = guard.entry(target.clone()).or_default();
-
         if let Some(active) = &entry.lease
             && now_ms < active.expires_at_ms
         {
@@ -107,14 +124,13 @@ impl StackStatePort for InMemoryStackState {
                 expires_at_ms: active.expires_at_ms,
             });
         }
-
         let seq = self.next_token.fetch_add(1, Ordering::Relaxed);
         let lease = Lease {
             token: format!("lease-{seq}"),
             holder: holder.to_owned(),
             expires_at_ms: now_ms.saturating_add(Self::ttl_ms(ttl)),
         };
-        entry.observing = intent == crate::engine::LeaseIntent::Observe;
+        entry.observing = intent == LeaseIntent::Observe;
         entry.lease = Some(lease.clone());
         Ok(lease)
     }
@@ -125,20 +141,15 @@ impl StackStatePort for InMemoryStackState {
         lease: &Lease,
         ttl: Duration,
     ) -> Result<Lease, StateError> {
-        let now_ms = self.clock.now_ms();
-        let mut guard = self.targets.lock();
-        let state = guard.get_mut(target).ok_or_else(|| StateError::LeaseLost {
-            holder: lease.holder.clone(),
-        })?;
-        Self::verify_lease(state, lease, now_ms)?;
-
-        let renewed = Lease {
-            token: lease.token.clone(),
-            holder: lease.holder.clone(),
-            expires_at_ms: now_ms.saturating_add(Self::ttl_ms(ttl)),
-        };
-        state.lease = Some(renewed.clone());
-        Ok(renewed)
+        self.with_mutable_lease(target, lease, true, |state, now_ms| {
+            let renewed = Lease {
+                token: lease.token.clone(),
+                holder: lease.holder.clone(),
+                expires_at_ms: now_ms.saturating_add(Self::ttl_ms(ttl)),
+            };
+            state.lease = Some(renewed.clone());
+            Ok(renewed)
+        })
     }
 
     async fn release_lease(&self, target: &StackTarget, lease: &Lease) -> Result<(), StateError> {
@@ -191,7 +202,6 @@ impl StackStatePort for InMemoryStackState {
         if state.observing {
             return Err(StateError::Storage("observation only".into()));
         }
-
         let revoke = matches!(&entry, JournalEntry::Committed { addr, .. }
             if state.revoke_after_commit.as_ref() == Some(addr));
         state.record.apply_journal(entry)?;
@@ -209,46 +219,34 @@ impl StackStatePort for InMemoryStackState {
         generation: u64,
         spec_digest: &Digest,
     ) -> Result<DeploymentRecord, StateError> {
-        let now_ms = self.clock.now_ms();
-        let mut guard = self.targets.lock();
-        let state = guard.get_mut(target).ok_or_else(|| StateError::LeaseLost {
-            holder: lease.holder.clone(),
-        })?;
-        Self::verify_lease(state, lease, now_ms)?;
-        if state.observing {
-            return Err(StateError::Storage("observation only".into()));
-        }
-
-        let unresolved = state.record.pending().len()
-            + state.record.retiring().len()
-            + usize::from(
-                state
-                    .record
-                    .stack_branch()
-                    .is_some_and(StackBranchBinding::is_pending),
-            );
-        if unresolved > 0 {
-            return Err(StateError::PendingNotEmpty(unresolved));
-        }
-
-        let expected = state.record.generation.saturating_add(1);
-        if generation != expected {
-            return Err(StateError::GenerationConflict {
-                expected,
-                actual: generation,
-            });
-        }
-
-        state.record.generation = generation;
-        state.record.spec_digest = spec_digest.clone();
-        state.record.applied_digest = spec_digest.clone();
-        Ok(state.record.clone())
+        self.with_mutable_lease(target, lease, false, |state, _| {
+            let unresolved = state.record.pending().len()
+                + state.record.retiring().len()
+                + usize::from(
+                    state
+                        .record
+                        .stack_branch()
+                        .is_some_and(StackBranchBinding::is_pending),
+                );
+            if unresolved > 0 {
+                return Err(StateError::PendingNotEmpty(unresolved));
+            }
+            let expected = state.record.generation.saturating_add(1);
+            if generation != expected {
+                return Err(StateError::GenerationConflict {
+                    expected,
+                    actual: generation,
+                });
+            }
+            state.record.generation = generation;
+            state.record.spec_digest = spec_digest.clone();
+            state.record.applied_digest = spec_digest.clone();
+            Ok(state.record.clone())
+        })
     }
 }
 
-impl super::TestAuthority for InMemoryStackState {
-    /// Fake authoritative mutation gateway: validation and publication share the
-    /// same lock as takeover, so delayed driver completion cannot cross a fence.
+impl TestAuthority for InMemoryStackState {
     fn with_lease<T>(
         &self,
         target: &StackTarget,

@@ -19,7 +19,7 @@ pub(super) fn read_files_stream(
     if length > connection.max_stream_bytes() || offset.checked_add(length).is_none() {
         return Err(FilesError::invalid("invalid files read range"));
     }
-    let enc = files_wire::encode_json_request(
+    let enc = wire::Encoder::json_request(
         files_wire::CMD_READ,
         &files_wire::ReadReq {
             inode,

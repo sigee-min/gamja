@@ -11,8 +11,6 @@ pub(crate) use purge::purge_state_dir_reporting_staging;
 
 pub use staging::StagingJournal;
 pub(crate) use staging::{StagedWritePhase, replace_staged_file};
-#[cfg(test)]
-pub(crate) use staging::{stage_owned_file, stage_owned_file_with_hooks};
 
 use super::{ENV_FILE_MODE, STATE_FILE_NAME, StackState};
 use contracts::validation::MAX_CONFIG_BYTES;
@@ -199,17 +197,6 @@ fn checkpoint(step: &'static str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, unix))]
-impl StackState {
-    pub(crate) fn discard_staging_before_remove(
-        &mut self,
-        state_dir: &Path,
-        before_remove: impl FnOnce() -> Result<()>,
-    ) -> Result<Option<StagingOwnershipLost>> {
-        discard_staged_file_reporting_with_hook(state_dir, self, before_remove)
-    }
-}
-
 fn normal_segments(path: &Path) -> Option<Vec<&str>> {
     path.components()
         .map(|comp| match comp {
@@ -344,11 +331,6 @@ fn replace_owned_override(
         ENV_FILE_MODE,
         &mut |_, _, _| Ok(()),
     )
-}
-
-#[cfg(test)]
-pub(crate) fn write_owner_override(path: &Path, yaml: &str) -> Result<()> {
-    model::fs::atomic_write(path, yaml.as_bytes(), Some(ENV_FILE_MODE))
 }
 
 pub(crate) fn validate_owner_override_path(

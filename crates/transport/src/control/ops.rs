@@ -4,7 +4,6 @@
 
 use crate::control::ControllerClient;
 use contracts::{
-    controller::ControllerRoute,
     events::{
         CloudEvent, HookConfig, HookDeliveryRecord, HookDlqPage, HookDlqQuery, HookUpsertRequest,
         OutboxEventRecord, OutboxReplayRequest,
@@ -184,12 +183,12 @@ impl ControllerClient {
             newest: true,
         };
         req.validate()?;
-        self.call_json(ControllerRoute::EventsOutbox, &req, None)
+        self.call_json(ctrl_route!(EventsOutbox), &req, None)
     }
 
     fn query_outbox(&self, req: OutboxListRequest) -> Result<Vec<OutboxEventRecord>> {
         req.validate()?;
-        self.call_json(ControllerRoute::EventsOutbox, &req, None)
+        self.call_json(ctrl_route!(EventsOutbox), &req, None)
     }
 
     pub fn upsert_hook(&self, request: &HookUpsertRequest) -> Result<HookConfig> {
@@ -202,7 +201,7 @@ impl ControllerClient {
         allow_loopback: bool,
     ) -> Result<HookConfig> {
         request.validate_with_loopback(allow_loopback)?;
-        self.call_json(ControllerRoute::HooksUpsert, request, None)
+        self.call_json(ctrl_route!(HooksUpsert), request, None)
     }
 
     pub fn delete_hook(&self, hook_id: &str) -> Result<()> {
@@ -210,12 +209,12 @@ impl ControllerClient {
             hook_id: hook_id.to_owned(),
         };
         req.validate()?;
-        let _: serde_json::Value = self.call_json(ControllerRoute::HooksDelete, &req, None)?;
+        let _: serde_json::Value = self.call_json(ctrl_route!(HooksDelete), &req, None)?;
         Ok(())
     }
 
     pub fn list_hook_dlq(&self, query: HookDlqQuery) -> Result<HookDlqPage> {
-        self.call_json(ControllerRoute::HooksDlqList, &query, None)
+        self.call_json(ctrl_route!(HooksDlqList), &query, None)
     }
 
     pub fn replay_hook_dlq(&self, entry_id: &str) -> Result<HookDeliveryRecord> {
@@ -223,7 +222,7 @@ impl ControllerClient {
             entry_id: entry_id.to_owned(),
         };
         req.validate()?;
-        self.call_json(ControllerRoute::HooksDlqReplay, &req, None)
+        self.call_json(ctrl_route!(HooksDlqReplay), &req, None)
     }
 
     pub fn test_hook(&self, hook_id: &str) -> Result<HookDeliveryRecord> {
@@ -243,12 +242,12 @@ impl ControllerClient {
             hook_id: id.hook_id,
             event,
         };
-        self.call_json(ControllerRoute::HooksTest, &req, None)
+        self.call_json(ctrl_route!(HooksTest), &req, None)
     }
 
     pub fn cluster_telemetry(&self, window: RollupWindow) -> Result<ClusterTelemetrySummary> {
         self.call_json(
-            ControllerRoute::OpsTelemetry,
+            ctrl_route!(OpsTelemetry),
             &TelemetryQueryRequest { window },
             None,
         )
@@ -259,7 +258,7 @@ impl ControllerClient {
             target_version: target_version.to_owned(),
         };
         req.validate()?;
-        self.call_json(ControllerRoute::OpsUpgradePlan, &req, None)
+        self.call_json(ctrl_route!(OpsUpgradePlan), &req, None)
     }
 
     pub fn upgrade_verify(&self, target_version: &str) -> Result<UpgradeVerifyReport> {
@@ -267,7 +266,7 @@ impl ControllerClient {
             target_version: target_version.to_owned(),
         };
         req.validate()?;
-        self.call_json(ControllerRoute::OpsUpgradeVerify, &req, None)
+        self.call_json(ctrl_route!(OpsUpgradeVerify), &req, None)
     }
 }
 

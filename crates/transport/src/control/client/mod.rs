@@ -17,12 +17,12 @@ use crate::rpc::http_ctrl::HttpCtrlClient;
 use contracts::{
     controller::{
         AdminOpReply, AdminOpRequest, AggregatedLivenessReport, AuditListReply, AuditListRequest,
-        ClusterSnapshot, ControllerRoute, DrainNodeReply, DrainNodeRequest, ErasurePolicyUpdate,
-        ForceRecoverReply, ForceRecoverRequest, HeartbeatBatchReply, HeartbeatBatchRequest,
-        HeartbeatReply, HeartbeatRequest, IssuedCertListReply, IssuedCertListRequest,
-        IssuedJoinToken, JoinTokenSpec, JoinTokenSummary, PlacementPolicyRecord, RevokeCertReply,
-        RevokeCertRequest, RevokeJoinTokenRequest, WatchTopologyDeltaReply,
-        WatchTopologyDeltaRequest, binary_codec, validate_node_id,
+        ClusterSnapshot, DrainNodeReply, DrainNodeRequest, ErasurePolicyUpdate, ForceRecoverReply,
+        ForceRecoverRequest, HeartbeatBatchReply, HeartbeatBatchRequest, HeartbeatReply,
+        HeartbeatRequest, IssuedCertListReply, IssuedCertListRequest, IssuedJoinToken,
+        JoinTokenSpec, JoinTokenSummary, PlacementPolicyRecord, RevokeCertReply, RevokeCertRequest,
+        RevokeJoinTokenRequest, WatchTopologyDeltaReply, WatchTopologyDeltaRequest, binary_codec,
+        validate_node_id,
     },
     events::CloudEvent,
     replication::ReplicaId,
@@ -114,7 +114,7 @@ impl ControllerClient {
         request.validate()?;
         let payload = binary_codec::encode_heartbeat_batch_request(request)?;
         self.call_binary(
-            ControllerRoute::Heartbeat,
+            ctrl_route!(Heartbeat),
             payload,
             None,
             binary_codec::decode_heartbeat_batch_reply,
@@ -127,13 +127,13 @@ impl ControllerClient {
         request_id: &str,
     ) -> Result<IssuedJoinToken> {
         spec.validate()?;
-        self.call_json_with_request_id(ControllerRoute::TokensIssue, spec, request_id, None)
+        self.call_json_with_request_id(ctrl_route!(TokensIssue), spec, request_id, None)
     }
 
     pub fn revoke_join_token(&self, token_id: [u8; 16]) -> Result<()> {
         let req = RevokeJoinTokenRequest { token_id };
         req.validate()?;
-        let _: serde_json::Value = self.call_json(ControllerRoute::TokensRevoke, &req, None)?;
+        let _: serde_json::Value = self.call_json(ctrl_route!(TokensRevoke), &req, None)?;
         Ok(())
     }
 
@@ -143,7 +143,7 @@ impl ControllerClient {
         request_id: &str,
     ) -> Result<RevokeCertReply> {
         request.validate()?;
-        self.call_json_with_request_id(ControllerRoute::CertsRevoke, request, request_id, None)
+        self.call_json_with_request_id(ctrl_route!(CertsRevoke), request, request_id, None)
     }
 
     pub fn admin_execute_with_request_id(
@@ -153,7 +153,7 @@ impl ControllerClient {
     ) -> Result<AdminOpReply> {
         request.validate()?;
         self.call_json_with_request_id(
-            ControllerRoute::AdminExecute,
+            ctrl_route!(AdminExecute),
             request,
             request_id,
             Some(Duration::from_secs(30)),
@@ -179,7 +179,7 @@ impl ControllerClient {
         let extra = Duration::from_millis(request.wait_timeout_ms.saturating_add(5_000));
         let payload = binary_codec::encode_watch_topology_delta_request(request)?;
         self.call_binary(
-            ControllerRoute::WatchDelta,
+            ctrl_route!(WatchDelta),
             payload,
             Some(extra),
             binary_codec::decode_watch_topology_delta_reply,
@@ -280,7 +280,7 @@ impl ControllerClient {
         request.validate()?;
         let payload = binary_codec::encode_liveness_delta_request(request)?;
         self.call_binary(
-            ControllerRoute::LivenessDelta,
+            ctrl_route!(LivenessDelta),
             payload,
             None,
             binary_codec::decode_liveness_delta_reply,
@@ -291,7 +291,7 @@ impl ControllerClient {
         let req = PlacementPolicyGetRequest {
             policy_id: policy_id.map(str::to_owned),
         };
-        self.call_json(ControllerRoute::PlacementPolicyGet, &req, None)
+        self.call_json(ctrl_route!(PlacementPolicyGet), &req, None)
     }
 
     pub fn tree_position(&self, node_id: Option<&str>) -> Result<TreePositionReply> {
@@ -301,7 +301,7 @@ impl ControllerClient {
         let req = TreePositionRequest {
             node_id: node_id.map(str::to_owned),
         };
-        self.call_json(ControllerRoute::TreePosition, &req, None)
+        self.call_json(ctrl_route!(TreePosition), &req, None)
     }
 }
 

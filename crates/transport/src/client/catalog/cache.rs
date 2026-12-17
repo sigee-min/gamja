@@ -75,6 +75,13 @@ impl ResolutionCache {
             known.insert(c.name.clone(), DatasetId(c.dataset));
         }
     }
+
+    pub(super) fn clear(&self) {
+        self.entries.buckets.clear();
+        self.entries.shares.clear();
+        self.known_datasets.buckets.clear();
+        self.known_datasets.shares.clear();
+    }
 }
 
 #[cfg(test)]

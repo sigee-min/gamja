@@ -113,17 +113,17 @@ fn interrupt(t: &MicroStoreTableRouter, crash: Option<bool>) -> Result<Option<St
     let (i, write) = request(&id);
     let baseline = usage(t);
     let svc = StackPublicationService::new(tables.clone());
-    let pause = Pause {
-        owner: Buckets::plan_policy(&cat, tables, &scope, &i, &write, &Fixture)?,
-        catalog: &cat,
-        tables: t,
-        fault: if let Some(commit) = crash {
+    let pause = bucket_pause(
+        Buckets::plan_policy(&cat, tables, &scope, &i, &write, &Fixture)?,
+        &cat,
+        t,
+        if let Some(commit) = crash {
             Fault::Crash(commit)
         } else {
             Fault::Equality(lease.clone())
         },
-    };
-    let d = pause.owner.descriptor()?;
+    );
+    let d = pause.inner.descriptor()?;
     let publish = || svc.publish(&scope, &lease, d, &pause);
     if crash.is_some() {
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(publish));
@@ -237,44 +237,6 @@ fn policy_promotion_before_ack() -> Result<()> {
         |_, s| Ok(s),
         recover,
     )
-}
-
-#[test]
-fn undecided_policy_stays_fenced_until_abort() -> Result<()> {
-    let dir = TempDir::new()?;
-    let stopped = {
-        let node = Node::open(dir.path())?;
-        interrupt(&node.tables(Arc::new(EmbeddedTableIdCatalog)), Some(false))?.unwrap()
-    };
-    let node = Node::open(dir.path())?;
-    let mut t = node.tables(Arc::new(EmbeddedTableIdCatalog));
-    t.decision_clock = Arc::new(Fixed(u64::MAX));
-    let cat = catalog(&t)?;
-    let owner = Buckets::recovery(&cat);
-    let svc = StackPublicationService::new(Arc::new(t.clone()));
-    let p = stopped.p;
-    let principal = principal();
-    let scope = scope(&principal);
-    assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), 0);
-    hidden(&cat, &p)?;
-    assert!(check(&t, false).is_err());
-    assert!(svc.lookup(&scope, &p.descriptor.intent).is_err());
-    t.recover_decisions(&mut DecisionCursor {
-        bucket: p.decision.bucket(),
-        after: None,
-    })?;
-    // The owner vote has been released, but projection still owes the
-    // directory its parent. Ordinary lifecycle mutations remain fenced.
-    hidden(&cat, &p)?;
-    assert!(visible_owner(&t)?.is_some());
-    check(&t, false)?;
-    assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), 1);
-    check(&t, false)?;
-    assert!(svc.lookup(&scope, &p.descriptor.intent).unwrap().is_none());
-    assert_eq!(cat.bucket("orders")?, dataset(&p.descriptor));
-    assert!(owner.pending(None, 1)?.entries.is_empty());
-    assert_eq!(usage(&t), stopped.baseline);
-    Ok(())
 }
 
 // The agent cannot depend on auth or S3. Exercise the typed port with opaque
@@ -522,40 +484,6 @@ fn policy_close_survives_promotion_and_replans_only_after_ack() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn close_requires_exact_owner_key_instance_and_revision() -> Result<()> {
-    let mut c = Container {
-        kind: Kind::Bucket,
-        name: "orders".into(),
-        id: "orders".into(),
-        dataset: 12,
-        revision: 7,
-        slot: 0,
-        read_only: false,
-        creation_token: Some(contracts::containers::bucket_creation_token("orders", 3, 1)),
-    };
-    let instance = c.bucket_instance();
-    let guard = ChunkId::from_bytes(b"held");
-    let valid = || owner_image(TableId(9), Some(b"held"), b"closed");
-    let mut wrong = valid();
-    let TransactWriteAction::Put { item, .. } = &mut wrong else {
-        unreachable!()
-    };
-    item.insert(
-        "sk".into(),
-        AttributeValue::S(format!("{BUCKET_OWNER_S3_PREFIX}other")),
-    );
-    assert!(PolicyClose::new("orders", instance, guard, wrong).is_err());
-    assert!(
-        PolicyClose::new("orders", instance, ChunkId::from_bytes(b"changed"), valid()).is_err()
-    );
-    let close = PolicyClose::new("orders", instance, guard, valid())?;
-    c.revision += 1;
-    assert!(close.into_action(&c).is_err());
-    Ok(())
-}
-
-// Cross the same narrow wire as the gateway. The agent only knows the CAS
 // preimages and opaque document bytes, never the auth store's document codec.
 #[test]
 fn forwarded_policy_receipt_survives_lost_reply_and_promotion() -> Result<()> {

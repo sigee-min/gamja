@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 pub(crate) struct StackS3 {
     pub pool: transport::AgentPool,
-    pub catalog: Arc<transport::PooledCatalogClient>,
+    pub catalog: Arc<transport::CatalogClient>,
     pub authority: Arc<Authority>,
     pub verifier: GatewaySigV4Authorizer,
     pub quarantine: Arc<contracts::QuarantineSet>,

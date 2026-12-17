@@ -260,18 +260,43 @@ impl MicroStoreTableRouter {
         self.table_ids.owns_local_ddl()
     }
 
-    /// Creates a user table from an id-less `spec`; the id comes from the router's
-    /// [`TableIdAuthorityPort`] (#889). Enrolled agents fail closed: user DDL goes to the controller.
-    pub fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
+    pub(super) fn with_fences(&self, fences: &[(TableId, u64)]) -> Self {
+        let mut cloned = self.clone();
+        cloned.schema_fences = Arc::from(fences);
+        cloned
+    }
+
+    pub(super) fn select_runtime_port(&self, rt: Arc<TableRuntime>) -> SelectedTablePort {
+        if self.schema_fences.is_empty() {
+            SelectedTablePort::Runtime(rt)
+        } else {
+            SelectedTablePort::Fenced(Box::new(
+                rt.engine().with_schema_fences(&self.schema_fences),
+            ))
+        }
+    }
+
+    fn select_table_port(&self, table_id: TableId) -> Result<SelectedTablePort> {
+        Ok(self.select_runtime_port(self.engine_for_table(table_id)?))
+    }
+
+    pub(super) fn allocate_user_schema(&self, spec: &TableSpec) -> Result<TableSchema> {
         spec.validate()?;
-        let _ddl = self.ddl_lock.lock();
         let mut schema = spec
             .clone()
             .into_schema(self.table_ids.user_table_id(self)?);
         if schema.incarnation == 0 {
             schema.incarnation = allocate_table_incarnation();
         }
-        self.install_table(&schema)?;
+        Ok(schema)
+    }
+
+    /// Creates a user table from an id-less `spec`; the id comes from the router's
+    /// [`TableIdAuthorityPort`] (#889). Enrolled agents fail closed: user DDL goes to the controller.
+    pub fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
+        let _ddl = self.ddl_lock.lock();
+        let schema = self.allocate_user_schema(spec)?;
+        self.install_table_with_generation(&schema, None)?;
         Ok(schema)
     }
 
@@ -279,10 +304,6 @@ impl MicroStoreTableRouter {
     #[cfg(test)]
     pub(crate) fn create_table_with_id(&self, schema: &TableSchema) -> Result<()> {
         let _ddl = self.ddl_lock.lock();
-        self.install_table(schema)
-    }
-
-    pub(super) fn install_table(&self, schema: &TableSchema) -> Result<()> {
         self.install_table_with_generation(schema, None)
     }
 
@@ -308,10 +329,6 @@ impl MicroStoreTableRouter {
             Err(err) => return Err(err),
         }
         self.install_table_on_shard_with_generation(schema, generation)
-    }
-
-    pub(super) fn install_table_on_shard(&self, schema: &TableSchema) -> Result<()> {
-        self.install_table_on_shard_with_generation(schema, None)
     }
 
     fn install_table_on_shard_with_generation(
@@ -468,6 +485,33 @@ impl MicroStoreTableRouter {
     }
 }
 
+pub(super) enum SelectedTablePort {
+    Runtime(Arc<TableRuntime>),
+    Fenced(Box<::table::engine::TableEngine>),
+}
+
+macro_rules! dispatch_selected {
+    ($port:expr, $method:ident($($arg:expr),* $(,)?)) => {
+        match $port {
+            SelectedTablePort::Runtime(rt) => rt.$method($($arg),*),
+            SelectedTablePort::Fenced(eng) => eng.$method($($arg),*),
+        }
+    };
+}
+
+impl SelectedTablePort {
+    pub(super) fn into_table_port(self) -> Arc<dyn TablePort> {
+        match self {
+            Self::Runtime(rt) => rt,
+            Self::Fenced(eng) => Arc::new(*eng),
+        }
+    }
+
+    pub(super) fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+        dispatch_selected!(self, batch_write(req))
+    }
+}
+
 macro_rules! delegate_table_tid {
     ($($method:ident($req:ty) -> $resp:ty);* $(;)?) => {
         $(fn $method(&self, req: &$req) -> Result<$resp> {
@@ -476,60 +520,65 @@ macro_rules! delegate_table_tid {
     };
 }
 
+macro_rules! delegate_selected_tid {
+    ($($method:ident($req:ty) -> $resp:ty);* $(;)?) => {
+        $(fn $method(&self, req: &$req) -> Result<$resp> {
+            dispatch_selected!(self.select_table_port(req.table_id)?, $method(req))
+        })*
+    };
+}
+
 impl TablePort for MicroStoreTableRouter {
     fn kv_branches(&self) -> Option<Arc<dyn kv_branch::KvBranchPort>> {
         Some(self.kv_branches.get()?.upgrade()?)
     }
+
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.fence_table(req.table_id, None)?;
-        let resp = self.table_port_for_table(req.table_id)?.put_item(req)?;
+        self.platform_range(req.table_id, None)?;
+        let resp = dispatch_selected!(self.select_table_port(req.table_id)?, put_item(req))?;
         self.maybe_notify_s3_notifications(req.table_id);
         Ok(resp)
     }
 
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.fence_table(req.table_id, None)?;
-        self.table_port_for_table(req.table_id)?.get_item(req)
+        self.platform_range(req.table_id, None)?;
+        dispatch_selected!(self.select_table_port(req.table_id)?, get_item(req))
     }
 
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.fence_table(req.table_id, None)?;
-        let resp = self.table_port_for_table(req.table_id)?.update_item(req)?;
+        self.platform_range(req.table_id, None)?;
+        let resp = dispatch_selected!(self.select_table_port(req.table_id)?, update_item(req))?;
         self.maybe_notify_s3_notifications(req.table_id);
         Ok(resp)
     }
 
     fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.fence_table(req.table_id, None)?;
-        let resp = self.table_port_for_table(req.table_id)?.delete_item(req)?;
+        self.platform_range(req.table_id, None)?;
+        let resp = dispatch_selected!(self.select_table_port(req.table_id)?, delete_item(req))?;
         self.maybe_notify_s3_notifications(req.table_id);
         Ok(resp)
     }
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.fence_table(req.table_id, None)?;
-        self.table_port_for_table(req.table_id)?.query(req)
+        self.platform_range(req.table_id, None)?;
+        dispatch_selected!(self.select_table_port(req.table_id)?, query(req))
     }
 
-    fn get_settled_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.table_port_for_table(req.table_id)?
-            .get_settled_item(req)
-    }
-
-    fn query_settled(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.table_port_for_table(req.table_id)?.query_settled(req)
-    }
+    delegate_selected_tid!(
+        get_settled_item(GetItemReq) -> GetItemResp;
+        query_settled(QueryReq) -> QueryResp;
+    );
 
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         for entry in &req.tables {
-            self.fence_table(entry.table_id, None)?;
+            self.platform_range(entry.table_id, None)?;
         }
         self.batch_get_sharded(req)
     }
 
     fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
         for entry in &req.tables {
-            if let Some(part) = self.platform_range(entry.table_id)? {
+            if let Some(part) = self.platform_range(entry.table_id, None)? {
                 let schema = self.get_table_schema(entry.table_id)?;
                 for op in &entry.ops {
                     let pk = match op {
@@ -548,7 +597,12 @@ impl TablePort for MicroStoreTableRouter {
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        self.transact_write_sharded(req)
+        transport::table_2pc::Table2pcCoordinator::execute_with_limit(
+            &super::table_batch::MicroStoreTx2pcResolver(self),
+            req,
+            MAX_PLATFORM_ITEM_BYTES,
+        )
+        .map_err(transport::table_2pc::Tx2pcError::into_model_error)
     }
 
     fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
@@ -573,32 +627,207 @@ impl TablePort for MicroStoreTableRouter {
         req: &PutItemReq,
         deadline: model::KvCommitDeadline,
     ) -> Result<()> {
-        self.fence_table(req.table_id, None)?;
-        self.table_port_for_table(req.table_id)?
-            .put_decision_before(req, deadline)
+        self.platform_range(req.table_id, None)?;
+        dispatch_selected!(
+            self.select_table_port(req.table_id)?,
+            put_decision_before(req, deadline)
+        )
     }
 
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.fence_table(req.action.table_id(), Some(req.partition_id))?;
-        self.prepare_transact_sharded(req)
+        let table_id = req.action.table_id();
+        self.platform_range(table_id, Some(req.partition_id))?;
+        dispatch_selected!(
+            self.select_table_port(table_id)?,
+            prepare_transact_item(req)
+        )
     }
 
     fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.fence_table(req.table_id, Some(req.partition_id))?;
-        self.commit_transact_sharded(req)
+        self.platform_range(req.table_id, Some(req.partition_id))?;
+        req.validate()?;
+        dispatch_selected!(self.select_table_port(req.table_id)?, commit_transact(req))
     }
 
     fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.fence_table(req.table_id, Some(req.partition_id))?;
-        self.abort_transact_sharded(req)
+        self.platform_range(req.table_id, Some(req.partition_id))?;
+        req.validate()?;
+        dispatch_selected!(self.select_table_port(req.table_id)?, abort_transact(req))
     }
 
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.table_port_for_table(table_id)?.table_metrics(table_id)
+        dispatch_selected!(self.select_table_port(table_id)?, table_metrics(table_id))
     }
 
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
         Some(Arc::new(self.with_fences(fences)))
+    }
+}
+
+impl TableScanPort for MicroStoreTableRouter {
+    delegate_selected_tid!(scan(ScanReq) -> ScanResp);
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
+        Some(Arc::new(self.with_fences(fences)))
+    }
+}
+
+impl VectorSearchPort for MicroStoreTableRouter {
+    delegate_selected_tid!(
+        vector_query(VectorQueryReq) -> VectorQueryResp;
+        compact_vectors(CompactVectorsReq) -> CompactVectorsResp;
+        hybrid_query(HybridQueryReq) -> HybridQueryResp;
+        multi_vector_query(MultiVectorQueryReq) -> MultiVectorQueryResp;
+    );
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
+        Some(Arc::new(self.with_fences(fences)))
+    }
+}
+
+impl transport::TableSplitPort for MicroStoreTableRouter {
+    fn table_publication(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let request = serde_json::from_slice(bytes).map_err(Error::backend)?;
+        serde_json::to_vec(&self.apply_partition_request(request)?).map_err(Error::backend)
+    }
+
+    fn find_median_split_key(
+        &self,
+        table_id: TableId,
+        start_pk: &[u8],
+        end_pk: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
+        self.engine_for_table(table_id)?
+            .find_median_split_key(table_id, start_pk, end_pk)
+    }
+
+    fn export_range_snapshot(
+        &self,
+        table_id: TableId,
+        start_pk: &[u8],
+        end_pk: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        self.engine_for_table(table_id)?
+            .export_range_snapshot(table_id, start_pk, end_pk)
+    }
+
+    fn export_range_snapshot_page(
+        &self,
+        table_id: TableId,
+        start_pk: &[u8],
+        end_pk: Option<&[u8]>,
+        after_key: Option<&[u8]>,
+        max_page_bytes: usize,
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        self.engine_for_table(table_id)?.export_range_snapshot_page(
+            table_id,
+            start_pk,
+            end_pk,
+            after_key,
+            max_page_bytes,
+        )
+    }
+
+    fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
+        let header = table::engine::split::SplitSnapshotHeader::read(bytes)?;
+        let table_id = header.table_id();
+        // A split snapshot carries the fenced source schema and owns target
+        // installation, including when that schema is no longer revision zero.
+        let _ddl = self.ddl_lock.lock();
+        let key = table_id.0.to_be_bytes();
+        let shard = self.shard_for_table(table_id)?;
+        let eng = self.resolve_shard_engine(&shard)?;
+        let mut created = false;
+        let res = eng.import_routed_snapshot(header, op_id, || {
+            let (pinned, new) = self.router.pin_key_healthy_with_status(&key)?;
+            created = new;
+            if pinned.shard_id != shard.shard_id {
+                if created {
+                    self.router.unpin_key(&key)?;
+                    created = false;
+                }
+                return Err(Error::Conflict("split target route changed".into()));
+            }
+            Ok(())
+        });
+        if res.is_ok() {
+            self.cache_local_name(&eng.get_table_schema(table_id)?);
+        } else if created
+            && !matches!(res, Err(Error::OutcomeUnknown(_)))
+            && matches!(eng.get_table_schema(table_id), Err(Error::NotFound))
+        {
+            // Retain pre-existing pins and pins with uncertain publication.
+            self.router.unpin_key(&key)?;
+        }
+        res
+    }
+
+    delegate_table_tid!(
+        split_gsi(SplitGsiRequest) -> SplitGsiReply;
+        seal_split_range(SplitSealReq) -> u64;
+        purge_fenced_out_split_range(SplitPurgeReq) -> SplitPurgePage;
+    );
+
+    fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
+        schema.validate()?;
+        let _ddl = self.ddl_lock.lock();
+        let eng = self.engine_for_table(schema.id)?;
+        match eng.get_table_schema(schema.id) {
+            Ok(_) => {
+                eng.sync_table_schema(schema)?;
+                self.cache_local_name(schema);
+                Ok(())
+            }
+            Err(Error::NotFound) => {
+                // A primary may have missed CreateTable, regardless of the
+                // current revision. Only a still-live catalog incarnation may
+                // install a missing schema. Check before allocating a pin,
+                // under the same DDL lock as drop_table_schema.
+                self.schema_authority.authorize_schema_install(schema)?;
+                if self.table_ids.owns_local_ddl() {
+                    return self.install_table_with_generation(schema, None);
+                }
+                // The controller owns name uniqueness across shards. A missed drop on
+                // another shard must not block installation of a new catalog id.
+                self.install_table_on_shard_with_generation(schema, None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
+        match self.delete_table(table_id) {
+            Ok(()) | Err(Error::NotFound) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl TableDdlPort for MicroStoreTableRouter {
+    fn update_table_schema(
+        &self,
+        table_id: TableId,
+        expected: u64,
+        update: &TableSchemaUpdate,
+    ) -> Result<TableSchema> {
+        if !self.table_ids.owns_local_ddl() {
+            return Err(Error::Unauthorized);
+        }
+        let _ddl = self.ddl_lock.lock();
+        self.engine_for_table(table_id)?
+            .update_table_schema(table_id, expected, update)
+    }
+
+    fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
+        MicroStoreTableRouter::create_table(self, spec)
+    }
+
+    fn list_tables(&self) -> Result<Vec<TableSchema>> {
+        MicroStoreTableRouter::list_tables(self)
+    }
+
+    fn delete_table(&self, table_id: TableId) -> Result<()> {
+        MicroStoreTableRouter::delete_table(self, table_id)
     }
 }
 

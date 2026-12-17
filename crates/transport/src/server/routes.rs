@@ -199,7 +199,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
     },
     RpcRoute {
         id: RouteId::AgentStatus,
-        path: wire::agent::PATH_STATUS,
+        path: super::agent::PATH_STATUS,
         opcode: opcode::AGENT_STATUS,
         qos: QosTier::P0,
         rbac: RouteRbacPolicy::Rpc,
@@ -207,7 +207,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
     },
     RpcRoute {
         id: RouteId::AgentAdmin,
-        path: wire::agent::PATH_ADMIN,
+        path: super::agent::PATH_ADMIN,
         opcode: opcode::AGENT_ADMIN,
         qos: QosTier::P0,
         rbac: RouteRbacPolicy::AgentAdmin,
@@ -320,7 +320,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
     },
     RpcRoute {
         id: RouteId::Catalog,
-        path: wire::catalog::PATH,
+        path: super::catalog::PATH,
         opcode: opcode::CATALOG,
         qos: QosTier::P1,
         rbac: RouteRbacPolicy::Catalog,
@@ -345,7 +345,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
     // P2: Background scrub / GC / telemetry / table admin
     RpcRoute {
         id: RouteId::AgentTelemetry,
-        path: wire::agent::PATH_TELEMETRY,
+        path: super::agent::PATH_TELEMETRY,
         opcode: opcode::AGENT_TELEMETRY,
         qos: QosTier::P2,
         rbac: RouteRbacPolicy::Rpc,
@@ -768,7 +768,7 @@ mod tests {
         let console = principal(PeerRole::Console);
         assert!(matches!(
             rbac::authorize_route(
-                wire::agent::PATH_ADMIN,
+                crate::server::agent::PATH_ADMIN,
                 &HeaderMap::new(),
                 true,
                 Some(&console),
