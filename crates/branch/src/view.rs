@@ -37,7 +37,9 @@ pub fn is_main_latest_selector(selector: Option<&BranchSelector>) -> bool {
 }
 
 mod as_of;
-pub use as_of::{catalog_timestamp, effective_latest_gen, resolve_as_of_snapshot};
+pub use as_of::{
+    catalog_timestamp, effective_latest_gen, main_last_write_gen, resolve_as_of_snapshot,
+};
 
 /// Read a base-layer key as of `as_of_gen`, using `base_snapshot` if pinned or `\x82branch_hi2/`.
 pub fn read_base_at(

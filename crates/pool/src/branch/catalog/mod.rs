@@ -17,10 +17,11 @@ pub(crate) use branch::pin_cache::{
 };
 #[cfg(test)]
 pub(crate) use branch::pin_cache::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
+pub(crate) use branch::view::main_last_write_gen as read_main_last_write_gen_snap;
 pub(crate) use main_history::{
     allocate_main_generation, record_main_preimage, record_main_preimage_ops,
 };
-pub(crate) use query::{has_scoped_branch_snap, read_main_last_write_gen_snap};
+pub(crate) use query::has_scoped_branch_snap;
 
 use super::overlay::BranchOverlayView;
 use super::registry::MergeApplierRegistry;
@@ -163,7 +164,7 @@ impl BranchStore {
     }
 
     /// Current timestamp in milliseconds from this store's clock.
-    pub(super) fn now_ms(&self) -> u64 {
+    pub(in crate::branch) fn now_ms(&self) -> u64 {
         (self.clock_ms)()
     }
 

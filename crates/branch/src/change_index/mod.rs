@@ -18,8 +18,8 @@ pub use maintenance::{
 };
 pub use prune::{
     DEFAULT_PRUNE_BATCH, PruneOwner, PrunePlan, is_rdb_owned_history_key, plan_prune_history_batch,
-    prune_history_through, prune_history_through_with, prune_history_with, prune_unpinned_history,
-    prune_unpinned_history_with, prune_unretained_history, prune_unretained_history_with,
+    prune_history_through_with, prune_history_with, prune_unpinned_history,
+    prune_unretained_history_with,
 };
 
 /// Canonical retryable error detail for [`BranchHistoryIndexPending`].

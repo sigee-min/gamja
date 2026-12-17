@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     approval::Runtime,
-    branch::{BranchStore, S3MergeApplier},
+    branch::{BranchStore, MergeApplierRegistry, S3MergeApplier},
     test_support::{DispatchWorkers, create_image},
 };
 use contracts::{

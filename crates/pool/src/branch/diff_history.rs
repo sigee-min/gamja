@@ -1,11 +1,19 @@
 #![forbid(unsafe_code)]
-//! Small generation windows use a bounded probe. Spill larger windows and
-//! cold continuations in user-key order from the same generation index.
+//! Ordered main-history candidate traversal over `branch::changed_since_counted`.
+//!
+//! Small generation windows stay in a bounded, memory-leased vector; larger windows
+//! or cold continuations spill to [`ordered::Run`] so peak heap stays O(1).
+
 mod ordered;
+
 use super::diff_scan::ScanCtx;
 use contracts::branch::BranchRef;
 use model::{Result, cache::ShardedTtlClockCache};
-use std::{sync::Arc, time::Duration};
+use parking_lot::Mutex;
+use std::{
+    sync::{Arc, LazyLock, Weak},
+    time::Duration,
+};
 use volume::budget::MemoryLease;
 
 pub(super) type Binding = [u8; 32];
@@ -13,7 +21,6 @@ pub(super) type Binding = [u8; 32];
 pub(super) fn binding(source: &BranchRef, target: Option<&BranchRef>, prefix: &[u8]) -> Binding {
     let mut hash = blake3::Hasher::new();
     for member in std::iter::once(source).chain(target) {
-        // Branch and scope identifiers reject NUL.
         for part in [
             member.branch_id.as_bytes(),
             member.scope.kind_str().as_bytes(),
@@ -38,49 +45,50 @@ struct Window {
     upper: u64,
 }
 
-struct Candidates {
-    keys: Vec<Vec<u8>>,
-    _memory: MemoryLease,
+type SharedRun = Arc<Mutex<HistoryRun>>;
+static RUNS: LazyLock<ShardedTtlClockCache<Window, SharedRun>> =
+    LazyLock::new(|| ShardedTtlClockCache::new(64, Duration::from_secs(300)));
+
+struct HistoryRun {
+    // A reopened or cloned volume can have the same on-disk UUID.
+    owner: Weak<volume::Store>,
+    storage: RunStorage,
 }
 
-pub(super) struct CandidateCache(ShardedTtlClockCache<Window, Arc<Candidates>>);
-impl Default for CandidateCache {
-    fn default() -> Self {
-        Self(ShardedTtlClockCache::new(64, Duration::from_secs(300)))
-    }
+enum RunStorage {
+    Small {
+        keys: Vec<Vec<u8>>,
+        _memory: MemoryLease,
+    },
+    Spilled(ordered::Run),
 }
 
-impl CandidateCache {
-    fn get_or_collect(
-        &self,
-        window: Window,
-        collect: impl FnOnce() -> Result<Option<Candidates>>,
-    ) -> Result<Option<Arc<Candidates>>> {
-        if let Some(keys) = self.0.get(&window) {
-            return Ok(Some(keys));
-        }
-        // A different window can hold the entire budget. Drop expired cache
-        // references before even fetching the first page. Readers retain theirs.
-        self.0.purge_expired();
-        Ok(collect()?.map(Arc::new))
+fn get_or_collect_run(
+    cache: &ShardedTtlClockCache<Window, SharedRun>,
+    window: Window,
+    owner: &Weak<volume::Store>,
+    collect: impl FnOnce() -> Result<RunStorage>,
+) -> Result<(SharedRun, bool)> {
+    if let Some(cached) = cache.get(&window)
+        && cached.lock().owner.ptr_eq(owner)
+    {
+        return Ok((cached, true));
     }
+    // A different window can hold the entire budget. Drop expired cache
+    // references before even fetching the first page. Readers retain theirs.
+    cache.purge_expired();
+    let run = Arc::new(Mutex::new(HistoryRun {
+        owner: owner.clone(),
+        storage: collect()?,
+    }));
+    Ok((run, false))
 }
 
 pub(super) struct HistoryScan {
     window: Window,
-    run: Run,
-}
-
-enum Run {
-    Small {
-        sorted: Arc<Candidates>,
-        position: usize,
-    },
-    Ordered {
-        run: Arc<parking_lot::Mutex<ordered::Run>>,
-        position: u64,
-        head: Option<Vec<u8>>,
-    },
+    run: SharedRun,
+    position: u64,
+    head: Option<Vec<u8>>,
 }
 
 impl HistoryScan {
@@ -102,107 +110,140 @@ impl HistoryScan {
             },
         };
         branch::change_index::require_history_index(ctx.snap)?;
-        let cache = &ctx.registry.history;
-        let sorted = cache.get_or_collect(window, || {
-            const PROBE: usize = 64;
-            if after.is_some() || window.upper.saturating_sub(lower) > PROBE as u64 {
-                return Ok(None);
-            }
-            // Bound both unrelated records visited and distinct keys held.
-            // Stop at the upper generation even if later writes fill the tail.
-            let mut keys = Vec::new();
-            let mut cursor = None;
-            for _ in 0..3 {
-                let (page, stats) =
-                    branch::changed_since_counted(ctx.snap, None, lower, cursor.as_deref(), PROBE)?;
-                ctx.history_index_visits += stats.index_keys_read;
-                ctx.peak_history_keys = ctx.peak_history_keys.max(keys.len() + page.keys.len());
-                let finished = page.next_cursor.is_none()
-                    || page
-                        .keys
-                        .last()
-                        .is_some_and(|k| k.generation > window.upper);
-                keys.extend(
-                    page.keys
-                        .into_iter()
-                        .take_while(|k| k.generation <= window.upper)
-                        .filter(|k| k.key.starts_with(prefix))
-                        .map(|k| k.key),
-                );
-                keys.sort_unstable();
-                keys.dedup();
-                if keys.len() > PROBE {
-                    return Ok(None);
-                }
-                cursor = if finished { None } else { page.next_cursor };
-                if cursor.is_none() {
-                    break;
-                }
-            }
-            if cursor.is_some() {
-                return Ok(None);
-            }
-            let bytes = keys.capacity() * size_of::<Vec<u8>>()
-                + keys.iter().map(Vec::capacity).sum::<usize>();
-            Ok(Some(Candidates {
-                keys,
-                _memory: ctx.snap.reserve_memory(bytes)?,
-            }))
+        let owner = Arc::downgrade(ctx.catalog.store());
+        let (run, cached) = get_or_collect_run(&RUNS, window, &owner, || {
+            collect_run(ctx, window, prefix, after)
         })?;
-        let run = if let Some(sorted) = sorted {
-            ctx.peak_history_keys = ctx.peak_history_keys.max(sorted.keys.len());
-            let position = after.map_or(0, |key| {
-                sorted.keys.partition_point(|k| k.as_slice() <= key)
-            });
-            Run::Small { sorted, position }
-        } else {
-            let run = ordered::open(ctx, window, prefix)?;
-            let position = run.lock().seek(after)?;
-            Run::Ordered {
-                run,
-                position,
-                head: None,
-            }
-        };
-        Ok(Self { window, run })
+        let mut guard = run.lock();
+        if cached && let RunStorage::Small { keys, .. } = &guard.storage {
+            ctx.peak_history_keys = ctx.peak_history_keys.max(keys.len());
+        }
+        let position = guard.seek(after)?;
+        drop(guard);
+        Ok(Self {
+            window,
+            run,
+            position,
+            head: None,
+        })
     }
 
     pub(super) fn ensure_buffered(&mut self, ctx: &mut ScanCtx<'_>) -> Result<()> {
-        if let Run::Ordered {
-            run,
-            position,
-            head,
-        } = &mut self.run
-            && head.is_none()
-        {
-            *head = run.lock().next(position)?;
-            if head.is_some() {
+        if self.head.is_none() {
+            let mut guard = self.run.lock();
+            self.head = guard.next(&mut self.position)?;
+            if self.head.is_some() && matches!(guard.storage, RunStorage::Spilled(_)) {
                 ctx.peak_history_keys = ctx.peak_history_keys.max(1);
             }
         }
         Ok(())
     }
+
     pub(super) fn head(&self) -> Option<&[u8]> {
-        match &self.run {
-            Run::Small { sorted, position } => sorted.keys.get(*position).map(Vec::as_slice),
-            Run::Ordered { head, .. } => head.as_deref(),
-        }
+        self.head.as_deref()
     }
+
     pub(super) fn advance(&mut self) {
-        match &mut self.run {
-            Run::Small { position, .. } => *position += 1,
-            Run::Ordered { head, .. } => *head = None,
+        self.head = None;
+    }
+
+    pub(super) fn finish(self, more: bool) {
+        if more {
+            RUNS.insert(self.window, self.run);
+        } else {
+            RUNS.remove(&self.window);
         }
     }
-    pub(super) fn finish(self, cache: &CandidateCache, more: bool) {
-        if let Run::Small { sorted, .. } = self.run {
-            if more {
-                cache.0.insert(self.window, sorted);
-            } else {
-                cache.0.remove(&self.window);
+}
+
+fn collect_run(
+    ctx: &mut ScanCtx<'_>,
+    window: Window,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+) -> Result<RunStorage> {
+    const PROBE: usize = 64;
+    const MAX_PROBE_PAGES: usize = 3;
+
+    let mut spilled = (after.is_some() || window.upper.saturating_sub(window.lower) > PROBE as u64)
+        .then(ordered::Run::new)
+        .transpose()?;
+    let mut keys = Vec::new();
+    let mut probe_pages = 0usize;
+    let mut cursor = None;
+    loop {
+        let limit = if spilled.is_some() { 1 } else { PROBE };
+        let (page, stats) =
+            branch::changed_since_counted(ctx.snap, None, window.lower, cursor.as_deref(), limit)?;
+        ctx.history_index_visits += stats.index_keys_read;
+        ctx.peak_history_keys = ctx.peak_history_keys.max(keys.len() + page.keys.len());
+        let finished = page.next_cursor.is_none()
+            || page
+                .keys
+                .last()
+                .is_some_and(|k| k.generation > window.upper);
+        let mut qualifying = page
+            .keys
+            .into_iter()
+            .take_while(|k| k.generation <= window.upper)
+            .filter(|k| k.key.starts_with(prefix))
+            .map(|k| k.key);
+
+        if let Some(run) = spilled.as_mut() {
+            qualifying.try_for_each(|k| run.push(&k))?;
+        } else {
+            probe_pages += 1;
+            keys.extend(qualifying);
+            keys.sort_unstable();
+            keys.dedup();
+            if keys.len() > PROBE || (probe_pages >= MAX_PROBE_PAGES && !finished) {
+                let mut run = ordered::Run::new()?;
+                std::mem::take(&mut keys)
+                    .iter()
+                    .try_for_each(|k| run.push(k))?;
+                spilled = Some(run);
             }
-        } else if !more {
-            ordered::release(&self.window);
+        }
+
+        if finished {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+
+    if let Some(mut run) = spilled {
+        run.sort()?;
+        return Ok(RunStorage::Spilled(run));
+    }
+    let bytes =
+        keys.capacity() * size_of::<Vec<u8>>() + keys.iter().map(Vec::capacity).sum::<usize>();
+    Ok(RunStorage::Small {
+        keys,
+        _memory: ctx.snap.reserve_memory(bytes)?,
+    })
+}
+
+impl HistoryRun {
+    fn seek(&mut self, after: Option<&[u8]>) -> Result<u64> {
+        match &mut self.storage {
+            RunStorage::Small { keys, .. } => Ok(after.map_or(0, |key| {
+                keys.partition_point(|k| k.as_slice() <= key) as u64
+            })),
+            RunStorage::Spilled(run) => run.seek(after),
+        }
+    }
+
+    fn next(&mut self, position: &mut u64) -> Result<Option<Vec<u8>>> {
+        match &mut self.storage {
+            RunStorage::Small { keys, .. } => {
+                let idx = *position as usize;
+                let Some(key) = keys.get(idx).cloned() else {
+                    return Ok(None);
+                };
+                *position += 1;
+                Ok(Some(key))
+            }
+            RunStorage::Spilled(run) => run.next(position),
         }
     }
 }

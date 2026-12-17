@@ -1,7 +1,5 @@
 use super::{
-    maintenance::{
-        history_maintenance_lock, min_active_pin_generation, min_retained_history_generation,
-    },
+    history_maintenance_lock, min_active_pin_generation, min_retained_history_generation,
     require_history_index,
 };
 use crate::keys;
@@ -242,18 +240,6 @@ pub fn prune_history_through_with(
     )
 }
 
-/// Prune unpinned `owner`-owned history entries (`write_gen <= min_active_pin_generation`, or all
-/// entries for `owner` when no active branch pins remain), removing `_hist` and `hist_gen/`
-/// atomically together via `commit`.
-pub fn prune_unpinned_history_with(
-    store: &Store,
-    owner: PruneOwner,
-    batch_limit: usize,
-    commit: impl FnMut(&[KvOp<'_>]) -> Result<()>,
-) -> Result<usize> {
-    prune_history_through_with(store, owner, None, batch_limit, commit)
-}
-
 /// Prune `owner`-owned history entries not retained by live pins or recorded timestamps,
 /// removing pre-image and index pairs atomically.
 pub fn prune_unretained_history_with(
@@ -271,32 +257,9 @@ pub fn prune_unretained_history_with(
     )
 }
 
-/// Prune unpinned history through the requested ceiling on a local `Store`.
-pub fn prune_history_through(
-    store: &Store,
-    owner: PruneOwner,
-    max_gen_inclusive: Option<u64>,
-) -> Result<usize> {
-    prune_history_through_with(
-        store,
-        owner,
-        max_gen_inclusive,
-        DEFAULT_PRUNE_BATCH,
-        |keys| store.commit_kv_ops(keys, DEFAULT_KV_COMMIT_TIMEOUT),
-    )
-}
-
 /// Prune all unpinned `owner`-owned history entries directly on a local `Store`.
 pub fn prune_unpinned_history(store: &Store, owner: PruneOwner) -> Result<usize> {
-    prune_unpinned_history_with(store, owner, DEFAULT_PRUNE_BATCH, |keys| {
-        store.commit_kv_ops(keys, DEFAULT_KV_COMMIT_TIMEOUT)
-    })
-}
-
-/// Prune all `owner`-owned history entries not retained by live pins or timestamps directly on a
-/// local `Store`.
-pub fn prune_unretained_history(store: &Store, owner: PruneOwner) -> Result<usize> {
-    prune_unretained_history_with(store, owner, DEFAULT_PRUNE_BATCH, |keys| {
+    prune_history_through_with(store, owner, None, DEFAULT_PRUNE_BATCH, |keys| {
         store.commit_kv_ops(keys, DEFAULT_KV_COMMIT_TIMEOUT)
     })
 }
@@ -382,7 +345,12 @@ mod tests {
         );
         drop(snap);
         store.commit_kv_ops(&[KvOp::Delete(&late)], DEFAULT_KV_COMMIT_TIMEOUT)?;
-        assert_eq!(prune_unretained_history(&store, PruneOwner::Pool)?, 1);
+        assert_eq!(
+            prune_unretained_history_with(&store, PruneOwner::Pool, DEFAULT_PRUNE_BATCH, |keys| {
+                store.commit_kv_ops(keys, DEFAULT_KV_COMMIT_TIMEOUT)
+            })?,
+            1
+        );
         for prefix in [
             keys::HIST,
             keys::HIST_GEN,

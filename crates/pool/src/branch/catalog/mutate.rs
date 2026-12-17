@@ -4,8 +4,8 @@
 use super::{
     BranchStore,
     history_pins::{fork_timestamp_op, release_pins, stage_pins},
-    query::{check_table_scope_branchable, read_main_last_write_gen_snap},
-    record_main_preimage_ops,
+    query::check_table_scope_branchable,
+    read_main_last_write_gen_snap, record_main_preimage_ops,
 };
 use crate::{
     SCAN_PAGE,

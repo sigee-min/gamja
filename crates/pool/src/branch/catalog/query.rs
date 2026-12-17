@@ -66,18 +66,6 @@ pub(crate) fn has_scoped_branch_snap(
     Ok(found)
 }
 
-pub(crate) fn read_main_last_write_gen_snap(snap: &Snapshot) -> Result<u64> {
-    Ok(snap
-        .get_with(keys::MAIN_LAST_GEN, |raw| {
-            if raw.len() == 8 {
-                model::binary::read_u64_be(raw)
-            } else {
-                Err(Error::Corruption("invalid main last_write_gen".into()))
-            }
-        })?
-        .unwrap_or(0))
-}
-
 fn resolve_table_schema_snap(
     snap: &Snapshot,
     target: &str,
