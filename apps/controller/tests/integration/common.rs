@@ -8,16 +8,20 @@ use contracts::{
     replication::{
         AuthorityTerm, ReconcileReport, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus,
     },
+    table::*,
+    test_support::TestTablePort,
 };
 use gamja_controller::{
     ControllerNode, api,
     config::{ClusterInitOutput, ControllerConfig, ControllerPeerConfig, init_cluster},
+    store::ControllerCommand,
 };
-use model::Result;
+use model::{Error, Result};
 use parking_lot::Mutex;
 use pki::{CaAuthority, GeneratedKeypair, JoinToken, LeafCertIdentity, now_ms};
 use serde_json::Value;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
@@ -28,7 +32,7 @@ use std::{
 use transport::{
     ControllerClient, ControllerHandler, ControllerHttpRequest, ControllerHttpResponse,
     MultiplexServices, PreboundListener, RpcServiceExtension, ServerConfig, ServerHandle,
-    start_multiplex_tls,
+    TableServices, TableSplitPort, start_multiplex_tls,
 };
 
 pub fn de<T: serde::de::DeserializeOwned>(s: &str) -> T {
@@ -103,7 +107,7 @@ pub fn assert_subset(actual: &Value, expected: &Value) {
     }
 }
 
-fn base_cfg(
+pub fn base_cfg(
     root: &Path,
     cid: &str,
     gid: ReplicaGroupId,
@@ -356,6 +360,15 @@ impl ApiCaller {
             content_type: "application/json".into(),
             body,
             peer: Some(p.clone()),
+            remote_addr: None,
+        }))
+    }
+    pub fn call_unauth(&self, path: &str, body: Vec<u8>) -> ControllerHttpResponse {
+        self.rt.block_on((self.handler)(ControllerHttpRequest {
+            path: path.into(),
+            content_type: "application/json".into(),
+            body,
+            peer: None,
             remote_addr: None,
         }))
     }
@@ -669,5 +682,475 @@ impl AgentAdmin for MockAgentAdmin {
         fn seal_segment(SealSegmentRequest) -> SealSegmentReport = Default::default();
         fn analyze_capacity() -> CapacityAnalysisDto = Default::default();
         fn device_op(DeviceOpRequest) -> DeviceOpOutcome = DeviceOpOutcome { detail: "ok".into(), analysis: None, submitted: true };
+    }
+}
+
+pub struct SingleNode {
+    _dir: tempfile::TempDir,
+    pub cfg: ControllerConfig,
+    pub init: ClusterInitOutput,
+    pub seeds: Vec<String>,
+    pub node: Option<ControllerNode>,
+    pub admin: ControllerClient,
+}
+
+impl SingleNode {
+    pub fn start(cid: &str) -> Result<Self> {
+        Self::start_with(cid, |_| {})
+    }
+
+    pub fn manual(cid: &str) -> Result<Self> {
+        Self::start_with(cid, |c| c.failover_grace_ms = 0)
+    }
+
+    pub fn start_with(cid: &str, f: impl FnOnce(&mut ControllerConfig)) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let (mut cfg, init) = build_single_node_cluster(dir.path(), cid)?;
+        f(&mut cfg);
+        let seeds = vec![cfg.advertise_addr.clone()];
+        let node = ControllerNode::start(cfg.clone())?;
+        let admin = mk_admin(seeds.clone(), &init)?;
+        Ok(Self {
+            _dir: dir,
+            cfg,
+            init,
+            seeds,
+            node: Some(node),
+            admin,
+        })
+    }
+
+    pub fn node(&self) -> &ControllerNode {
+        self.node.as_ref().expect("controller node running")
+    }
+
+    pub fn api(&self) -> ApiCaller {
+        ApiCaller::new(self.node())
+    }
+
+    pub fn admin_client(&self) -> Result<ControllerClient> {
+        mk_admin(self.seeds.clone(), &self.init)
+    }
+
+    pub fn enroll(
+        &self,
+        role: PeerRole,
+        node_id: &str,
+    ) -> Result<(EnrollReply, GeneratedKeypair, ControllerClient)> {
+        enroll_peer(&self.admin, &self.seeds, role, node_id)
+    }
+
+    pub fn propose_ok(&self, cmd: ControllerCommand) -> Result<()> {
+        self.node()
+            .consensus()
+            .propose(cmd)
+            .map_err(|e| Error::OutcomeUnknown(format!("propose: {e:?}").into()))?
+            .into_result()?;
+        Ok(())
+    }
+
+    pub fn restart(&mut self) -> Result<()> {
+        if let Some(n) = self.node.take() {
+            n.shutdown()?;
+        }
+        self.node = Some(ControllerNode::start(self.cfg.clone())?);
+        self.admin = mk_admin(self.seeds.clone(), &self.init)?;
+        Ok(())
+    }
+
+    pub fn spawn_table_agent(
+        &self,
+        name: &str,
+        rep: ReplicaId,
+    ) -> Result<(Arc<TestTableAgent>, ServerHandle)> {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
+        let (cert, kp, cli) = self.enroll(PeerRole::Agent, name)?;
+        let mut st =
+            sample_agent_status(rep, name, addr, ReplicaRole::Standalone, NodeState::Active);
+        st.group_id = None;
+        cli.heartbeat(&sample_heartbeat(st))?;
+        let agent = Arc::new(TestTableAgent(Mutex::new(TableAgentState::default()), cli));
+        let mut scfg = ServerConfig::mtls(addr);
+        (scfg.max_connections, scfg.max_workers) = (64, 4);
+        let svcs = MultiplexServices::default().with_table(
+            TableServices::new(agent.clone())
+                .with_vector(agent.clone())
+                .with_split(agent.clone()),
+        );
+        Ok((
+            agent,
+            start_multiplex_tls(
+                scfg,
+                svcs,
+                cert.cert_pem.as_bytes(),
+                kp.key_pem.as_bytes(),
+                cert.ca_cert_pem.as_bytes(),
+            )?,
+        ))
+    }
+
+    pub fn shutdown(mut self) -> Result<()> {
+        if let Some(n) = self.node.take() {
+            n.shutdown()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SingleNode {
+    fn drop(&mut self) {
+        if let Some(n) = self.node.take() {
+            let _ = n.shutdown();
+        }
+    }
+}
+
+pub struct ThreeNode {
+    _dir: tempfile::TempDir,
+    pub configs: Vec<ControllerConfig>,
+    pub init: ClusterInitOutput,
+    pub nodes: Vec<Option<ControllerNode>>,
+    pub leader: usize,
+    pub seeds: Vec<String>,
+    pub follower_first: Vec<String>,
+    pub admin: ControllerClient,
+}
+
+impl ThreeNode {
+    pub fn start(cid: &str) -> Result<Self> {
+        Self::start_with(cid, |_| {})
+    }
+
+    pub fn start_with(cid: &str, mut f: impl FnMut(&mut ControllerConfig)) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let (mut configs, listeners, init) = build_three_node_cluster(dir.path(), cid)?;
+        for c in &mut configs {
+            f(c);
+        }
+        let (nodes, leader, seeds, follower_first) = start_three_nodes(&configs, listeners)?;
+        let admin = mk_admin(seeds.clone(), &init)?;
+        Ok(Self {
+            _dir: dir,
+            configs,
+            init,
+            nodes,
+            leader,
+            seeds,
+            follower_first,
+            admin,
+        })
+    }
+
+    pub fn shutdown(mut self) -> Result<()> {
+        for n in self.nodes.drain(..).flatten() {
+            n.shutdown()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ThreeNode {
+    fn drop(&mut self) {
+        for n in self.nodes.drain(..).flatten() {
+            let _ = n.shutdown();
+        }
+    }
+}
+
+pub type SealedRange = (TableId, Vec<u8>, Option<Vec<u8>>);
+pub type KeyRange = (Vec<u8>, Option<Vec<u8>>);
+pub type TableFence = (u64, u64, Option<KeyRange>);
+
+#[derive(Default)]
+pub struct TableAgentState {
+    pub pks: Vec<Vec<u8>>,
+    pub synced: Vec<TableId>,
+    pub schemas: BTreeMap<TableId, TableSchema>,
+    pub cdc_emitted: Vec<(TableId, String)>,
+    pub dropped: Vec<TableId>,
+    pub imported: usize,
+    pub sealed: Vec<SealedRange>,
+    pub purged: Vec<SealedRange>,
+    pub purge_pages_remaining: usize,
+    pub compactions: Vec<CompactVectorsReq>,
+    pub fail_seal_tables: BTreeSet<TableId>,
+    pub fail_sync_schema_tables: BTreeSet<TableId>,
+    pub on_find_median: Option<Box<dyn FnMut() + Send>>,
+    pub on_export: Option<Box<dyn FnMut() + Send>>,
+    pub on_sync_schema: Option<Box<dyn FnOnce() + Send>>,
+    pub epoch: u64,
+    pub table_fences: BTreeMap<TableId, TableFence>,
+}
+
+impl TableAgentState {
+    pub fn fence(&self, tid: TableId) -> TableFence {
+        self.table_fences.get(&tid).cloned().unwrap_or((0, 0, None))
+    }
+}
+
+/// Shared observation and fault-injection table boundary replacing both `SyncTracker` and
+/// `MockTableAgent`. Unused `TablePort` operations inherit `TestTablePort` defaults.
+pub struct TestTableAgent(pub Mutex<TableAgentState>, pub ControllerClient);
+
+impl TestTablePort for TestTableAgent {
+    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        let mut g = self.0.lock();
+        if g.schemas
+            .get(&req.table_id)
+            .is_some_and(TableSchema::stream_enabled)
+        {
+            let pk = match req.item.get("pk") {
+                Some(AttributeValue::S(s)) => s.clone(),
+                _ => String::new(),
+            };
+            g.cdc_emitted.push((req.table_id, pk));
+        }
+        Ok(PutItemResp { attributes: None })
+    }
+}
+contracts::impl_table_port!(TestTableAgent);
+
+impl VectorSearchPort for TestTableAgent {
+    fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {
+        Ok(VectorQueryResp {
+            hits: vec![],
+            probed_lists: 0,
+        })
+    }
+    fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
+        self.0.lock().compactions.push(req.clone());
+        Ok(CompactVectorsResp {
+            compacted_vectors: 12,
+            segment_bytes: 4096,
+        })
+    }
+}
+
+impl TableSplitPort for TestTableAgent {
+    fn find_median_split_key(
+        &self,
+        _: TableId,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
+        let hook = self.0.lock().on_find_median.take();
+        if let Some(mut cb) = hook {
+            cb();
+        }
+        let g = self.0.lock();
+        let sorted: Vec<_> = g
+            .pks
+            .iter()
+            .filter(|k| k.as_slice() >= start && end.is_none_or(|e| k.as_slice() < e))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Ok((sorted.len() >= 2).then(|| sorted[sorted.len() / 2].clone()))
+    }
+    fn export_range_snapshot(
+        &self,
+        table_id: TableId,
+        _: &[u8],
+        _: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        encode_table_schema(
+            self.0
+                .lock()
+                .schemas
+                .get(&table_id)
+                .ok_or(Error::NotFound)?,
+        )
+    }
+    fn export_range_snapshot_page(
+        &self,
+        table_id: TableId,
+        _: &[u8],
+        _: Option<&[u8]>,
+        after: Option<&[u8]>,
+        _: usize,
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        let hook = self.0.lock().on_export.take();
+        if let Some(mut cb) = hook {
+            cb();
+        }
+        let snapshot = encode_table_schema(
+            self.0
+                .lock()
+                .schemas
+                .get(&table_id)
+                .ok_or(Error::NotFound)?,
+        )?;
+        Ok((snapshot, after.is_none().then(|| b"cursor-1".to_vec())))
+    }
+    fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
+        let schema = decode_table_schema(bytes)?;
+        let mut g = self.0.lock();
+        if op_id > 0 {
+            let (owner, retired, range) = g.fence(schema.id);
+            if op_id <= retired {
+                return Err(split_fence_token_mismatch_error(op_id, retired));
+            }
+            if owner > op_id {
+                return Err(split_fence_token_mismatch_error(op_id, owner));
+            }
+            let next_retired = if owner != 0 && owner < op_id {
+                retired.max(owner)
+            } else {
+                retired
+            };
+            g.table_fences
+                .insert(schema.id, (op_id, next_retired, range));
+        }
+        g.schemas.insert(schema.id, schema);
+        g.imported += 1;
+        Ok(2)
+    }
+    fn seal_split_range(&self, req: &SplitSealReq) -> Result<u64> {
+        let mut g = self.0.lock();
+        if g.fail_seal_tables.contains(&req.table_id) {
+            return Err(Error::Conflict("simulated seal failure".into()));
+        }
+        let (owner, retired, range) = g
+            .table_fences
+            .get(&req.table_id)
+            .cloned()
+            .unwrap_or((0, 0, None));
+        let same_range = |r: &Option<KeyRange>| {
+            r.as_ref()
+                .is_some_and(|(s, e)| s == &req.start_pk && e == &req.end_pk)
+        };
+        let new_fence = if req.op_id == 0 {
+            if let Some(exp) = req.expected_owner_token
+                && !(owner == req.owner_token && same_range(&range))
+                && owner != exp
+            {
+                return Err(split_fence_token_mismatch_error(exp, owner));
+            }
+            (
+                req.owner_token,
+                retired,
+                Some((req.start_pk.clone(), req.end_pk.clone())),
+            )
+        } else if req.owner_token == 0 {
+            if owner == 0 && retired == req.op_id && same_range(&range) {
+                return Ok(g.epoch + 1);
+            }
+            if req.op_id <= retired {
+                return Err(split_fence_token_mismatch_error(req.op_id, retired));
+            }
+            let exp = req.expected_owner_token.unwrap_or(0);
+            let unsealed_same = req.role == SplitSealRole::SourceAbort
+                && owner == 0
+                && range
+                    .as_ref()
+                    .map_or(req.start_pk.is_empty() && req.end_pk.is_none(), |(s, e)| {
+                        s == &req.start_pk && e == &req.end_pk
+                    });
+            if owner != exp && !unsealed_same {
+                return Err(split_fence_token_mismatch_error(exp, owner));
+            }
+            (
+                0,
+                retired.max(req.op_id),
+                Some((req.start_pk.clone(), req.end_pk.clone())),
+            )
+        } else {
+            if req.op_id <= retired {
+                return Err(split_fence_token_mismatch_error(req.op_id, retired));
+            }
+            if owner == req.owner_token && same_range(&range) {
+                return Ok(g.epoch + 1);
+            }
+            if let Some(exp) = req.expected_owner_token
+                && owner != exp
+            {
+                return Err(split_fence_token_mismatch_error(exp, owner));
+            }
+            (
+                req.owner_token,
+                retired,
+                Some((req.start_pk.clone(), req.end_pk.clone())),
+            )
+        };
+        g.table_fences.insert(req.table_id, new_fence);
+        g.sealed
+            .push((req.table_id, req.start_pk.clone(), req.end_pk.clone()));
+        g.epoch += 1;
+        Ok(g.epoch + 1)
+    }
+    fn purge_fenced_out_split_range(&self, req: &SplitPurgeReq) -> Result<SplitPurgePage> {
+        let mut g = self.0.lock();
+        if req.op_id > 0 {
+            let (owner, retired, range) = g
+                .table_fences
+                .get(&req.table_id)
+                .cloned()
+                .unwrap_or((0, 0, None));
+            if owner == 0
+                && retired == req.op_id
+                && range
+                    .as_ref()
+                    .is_some_and(|(s, e)| s == &req.keep_start_pk && e == &req.keep_end_pk)
+            {
+                return Ok(SplitPurgePage {
+                    purged: 0,
+                    next_cursor: None,
+                    complete: true,
+                });
+            }
+            if !(owner == req.op_id && req.op_id > retired) {
+                return Err(split_fence_token_mismatch_error(
+                    req.op_id,
+                    if owner != 0 { owner } else { retired },
+                ));
+            }
+        }
+        g.purged.push((
+            req.table_id,
+            req.keep_start_pk.clone(),
+            req.keep_end_pk.clone(),
+        ));
+        if g.purge_pages_remaining > 0 {
+            g.purge_pages_remaining -= 1;
+            return Ok(SplitPurgePage {
+                purged: 1,
+                next_cursor: Some(format!("purge-cursor-{}", g.purge_pages_remaining).into_bytes()),
+                complete: false,
+            });
+        }
+        Ok(SplitPurgePage {
+            purged: 1,
+            next_cursor: None,
+            complete: true,
+        })
+    }
+    fn sync_table_schema(&self, s: &TableSchema) -> Result<()> {
+        let hook = self.0.lock().on_sync_schema.take();
+        if let Some(cb) = hook {
+            cb();
+        }
+        let mut g = self.0.lock();
+        if g.fail_sync_schema_tables.contains(&s.id) {
+            return Err(Error::Io(std::io::Error::other(
+                "simulated primary schema sync failure",
+            )));
+        }
+        if let Some(current) = g.schemas.get(&s.id) {
+            current.validate_schema_revision(s)?;
+        } else {
+            self.1.authorize_schema_install(s)?;
+        }
+        g.synced.push(s.id);
+        g.schemas.insert(s.id, s.clone());
+        Ok(())
+    }
+    fn drop_table_schema(&self, id: TableId) -> Result<()> {
+        let mut g = self.0.lock();
+        g.dropped.push(id);
+        g.schemas.remove(&id);
+        g.cdc_emitted.retain(|(tid, _)| *tid != id);
+        g.table_fences.remove(&id);
+        Ok(())
     }
 }
