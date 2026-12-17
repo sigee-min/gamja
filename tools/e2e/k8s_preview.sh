@@ -194,7 +194,10 @@ wait_for_http_code() {
   _deadline=$(( $(date +%s) + _timeout ))
   _code="000"
   while [ "$(date +%s)" -lt "${_deadline}" ]; do
-    _code="$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 5 "$@" 2>/dev/null || printf '000')"
+    _code="$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 5 "$@" 2>/dev/null || true)"
+    if [ -z "${_code}" ]; then
+      _code="000"
+    fi
     if [ "${_code}" = "${_expected}" ]; then
       return 0
     fi
@@ -719,15 +722,25 @@ spec:
     metadata:
       labels: { app: gitea }
     spec:
+      enableServiceLinks: false
       containers:
         - name: gitea
           image: ${GITEA_IMAGE}
           env:
+            - { name: GITEA__database__DB_TYPE, value: "sqlite3" }
             - { name: GITEA__security__INSTALL_LOCK, value: "true" }
             - { name: GITEA__server__ROOT_URL, value: "http://gitea.gitea.svc.cluster.local:3000/" }
             - { name: GITEA__server__HTTP_PORT, value: "3000" }
           ports:
             - containerPort: 3000
+          readinessProbe:
+            httpGet:
+              path: /api/v1/version
+              port: 3000
+            initialDelaySeconds: 2
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 30
 ---
 apiVersion: v1
 kind: Service
@@ -740,21 +753,29 @@ spec:
       targetPort: 3000
 EOF
 kubectl -n gitea rollout status deployment/gitea --timeout=180s
-
-kubectl -n gitea port-forward svc/gitea 13000:3000 >/dev/null 2>&1 &
-printf '%s\n' "$!" >> "${PF_PIDS_FILE}"
-wait_for_http_code "Gitea port-forward" "200" 60 http://127.0.0.1:13000/api/v1/version
+wait_for_endpoints gitea gitea 120
 
 GITEA_POD="$(kubectl -n gitea get pod -l app=gitea -o jsonpath='{.items[0].metadata.name}')"
+GITEA_PF_LOG="${TMP_DIR}/gitea-pf.log"
+kubectl -n gitea port-forward --address 127.0.0.1 "pod/${GITEA_POD}" 13000:3000 >"${GITEA_PF_LOG}" 2>&1 &
+printf '%s\n' "$!" >> "${PF_PIDS_FILE}"
+if ! wait_for_http_code "Gitea port-forward" "200" 60 http://127.0.0.1:13000/api/v1/version; then
+  echo "--- gitea port-forward log ---" >&2
+  cat "${GITEA_PF_LOG}" >&2 || true
+  echo "--- kubectl -n gitea logs pod/${GITEA_POD} --tail=100 ---" >&2
+  kubectl -n gitea logs "pod/${GITEA_POD}" --tail=100 >&2 || true
+  exit 1
+fi
+
 kubectl -n gitea exec "${GITEA_POD}" -- su -s /bin/sh git -c \
   "gitea admin user create --username gamja --password gamja-e2e-pass --email e2e@gamja.local --admin --must-change-password=false" >/dev/null
 
-GITEA_TOKEN="$(curl -fsS -u gamja:gamja-e2e-pass -X POST \
+GITEA_TOKEN="$(curl -fsS --noproxy '*' -u gamja:gamja-e2e-pass -X POST \
   -H 'Content-Type: application/json' \
   -d '{"name":"argocd-e2e","scopes":["write:repository","write:issue"]}' \
   http://127.0.0.1:13000/api/v1/users/gamja/tokens | jq -r .sha1)"
 
-curl -fsS -H "Authorization: token ${GITEA_TOKEN}" -H 'Content-Type: application/json' \
+curl -fsS --noproxy '*' -H "Authorization: token ${GITEA_TOKEN}" -H 'Content-Type: application/json' \
   -d '{"name":"shop","auto_init":false,"private":false}' \
   http://127.0.0.1:13000/api/v1/user/repos >/dev/null
 
@@ -1090,6 +1111,13 @@ spec:
                 name: pr-preview
               patch: |
                 - op: replace
+                  path: /metadata/namespace
+                  value: preview-{{.number}}
+                - op: add
+                  path: /metadata/annotations
+                  value:
+                    argocd.argoproj.io/sync-wave: "-1"
+                - op: replace
                   path: /spec/branch
                   value: pr-{{.number}}
       destination:
@@ -1110,7 +1138,7 @@ git -C "${REPO_DIR}" add README.md
 git -C "${REPO_DIR}" commit -m "feat: preview e2e branch" >/dev/null
 git -C "${REPO_DIR}" push -u origin feat/preview-test >/dev/null
 
-PR_NUM="$(curl -fsS -H "Authorization: token ${GITEA_TOKEN}" -H 'Content-Type: application/json' \
+PR_NUM="$(curl -fsS --noproxy '*' -H "Authorization: token ${GITEA_TOKEN}" -H 'Content-Type: application/json' \
   -d '{"title":"Preview E2E","head":"feat/preview-test","base":"main"}' \
   http://127.0.0.1:13000/api/v1/repos/gamja/shop/pulls | jq -r .number)"
 echo "    opened PR #${PR_NUM}"
@@ -1291,7 +1319,7 @@ if [ "${MAIN_SEED_STILL}" != "from-main" ]; then
 fi
 
 echo "==> Closing PR #${PR_NUM} and verifying prune + finalizer cleanup + main invariance"
-curl -fsS -H "Authorization: token ${GITEA_TOKEN}" -H 'Content-Type: application/json' \
+curl -fsS --noproxy '*' -H "Authorization: token ${GITEA_TOKEN}" -H 'Content-Type: application/json' \
   -X PATCH -d '{"state":"closed"}' \
   "http://127.0.0.1:13000/api/v1/repos/gamja/shop/pulls/${PR_NUM}" >/dev/null
 
