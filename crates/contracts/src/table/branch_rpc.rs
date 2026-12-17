@@ -471,199 +471,167 @@ mod tests {
         };
 
         let table_name = String::from("orders");
-        let cases: [(BranchTableRpcReqRef<'_>, BranchTableRpcReq); 10] = [
-            (
-                BranchTableRpcReqRef::PutItem {
-                    req: &put_req,
-                    ctx: &ctx,
-                },
-                BranchTableRpcReq::PutItem {
-                    req: put_req.clone(),
-                    ctx: ctx.clone(),
-                },
-            ),
-            (
-                BranchTableRpcReqRef::GetItem {
-                    req: &get_req,
-                    ctx: &ctx,
-                },
-                BranchTableRpcReq::GetItem {
-                    req: get_req.clone(),
-                    ctx: ctx.clone(),
-                },
-            ),
-            (
-                BranchTableRpcReqRef::UpdateItem {
-                    req: &update_req,
-                    ctx: &ctx,
-                },
-                BranchTableRpcReq::UpdateItem {
-                    req: update_req.clone(),
-                    ctx: ctx.clone(),
-                },
-            ),
-            (
-                BranchTableRpcReqRef::DeleteItem {
-                    req: &delete_req,
-                    ctx: &ctx,
-                },
-                BranchTableRpcReq::DeleteItem {
-                    req: delete_req.clone(),
-                    ctx: ctx.clone(),
-                },
-            ),
-            (
-                BranchTableRpcReqRef::Query {
-                    req: &query_req,
-                    ctx: &ctx,
-                },
-                BranchTableRpcReq::Query {
-                    req: query_req.clone(),
-                    ctx: ctx.clone(),
-                },
-            ),
-            (
-                BranchTableRpcReqRef::Scan {
-                    req: &scan_req,
-                    ctx: &ctx,
-                },
-                BranchTableRpcReq::Scan {
-                    req: scan_req.clone(),
-                    ctx: ctx.clone(),
-                },
-            ),
-            (
-                BranchTableRpcReqRef::VectorQuery {
-                    req: &vector_req,
-                    ctx: &ctx,
-                },
-                BranchTableRpcReq::VectorQuery {
-                    req: vector_req.clone(),
-                    ctx: ctx.clone(),
-                },
-            ),
-            (
-                BranchTableRpcReqRef::HybridQuery {
-                    req: &hybrid_req,
-                    ctx: &ctx,
-                },
-                BranchTableRpcReq::HybridQuery {
-                    req: hybrid_req.clone(),
-                    ctx: ctx.clone(),
-                },
-            ),
-            (
-                BranchTableRpcReqRef::MultiVectorQuery {
-                    req: &multi_vector_req,
-                    ctx: &ctx,
-                },
-                BranchTableRpcReq::MultiVectorQuery {
-                    req: multi_vector_req.clone(),
-                    ctx: ctx.clone(),
-                },
-            ),
-            (
-                BranchTableRpcReqRef::DescribeTable {
-                    ctx: &ctx,
-                    table_name: &table_name,
-                },
-                BranchTableRpcReq::DescribeTable {
-                    ctx: ctx.clone(),
-                    table_name: table_name.clone(),
-                },
-            ),
-        ];
+        use BranchTableRpcReq as O;
+        use BranchTableRpcReqRef as R;
+        let c = &ctx;
+        let check = |label: &str, borrowed: R<'_>, owned: O| -> model::Result<()> {
+            let ptr_ok = match borrowed {
+                R::PutItem { req, ctx } => std::ptr::eq(req, &put_req) && std::ptr::eq(ctx, c),
+                R::GetItem { req, ctx } => std::ptr::eq(req, &get_req) && std::ptr::eq(ctx, c),
+                R::UpdateItem { req, ctx } => {
+                    std::ptr::eq(req, &update_req) && std::ptr::eq(ctx, c)
+                }
+                R::DeleteItem { req, ctx } => {
+                    std::ptr::eq(req, &delete_req) && std::ptr::eq(ctx, c)
+                }
+                R::Query { req, ctx } => std::ptr::eq(req, &query_req) && std::ptr::eq(ctx, c),
+                R::Scan { req, ctx } => std::ptr::eq(req, &scan_req) && std::ptr::eq(ctx, c),
+                R::VectorQuery { req, ctx } => {
+                    std::ptr::eq(req, &vector_req) && std::ptr::eq(ctx, c)
+                }
+                R::HybridQuery { req, ctx } => {
+                    std::ptr::eq(req, &hybrid_req) && std::ptr::eq(ctx, c)
+                }
+                R::MultiVectorQuery { req, ctx } => {
+                    std::ptr::eq(req, &multi_vector_req) && std::ptr::eq(ctx, c)
+                }
+                R::DescribeTable { ctx, table_name: n } => {
+                    std::ptr::eq(ctx, c) && std::ptr::eq(n, &table_name)
+                }
+                R::Gsi(_) | R::Fork(_) => unreachable!(),
+            };
+            assert!(ptr_ok, "{label}: borrowed view must alias caller inputs");
+            let direct = encode_rpc_wire(Magic::BranchTableRpcWire, &owned)?;
+            let wire = encode_branch_table_rpc_req(borrowed)?;
+            assert_eq!(wire, direct, "{label}: borrowed vs direct");
+            assert_eq!(
+                encode_branch_table_rpc_req(&owned)?,
+                direct,
+                "{label}: &owned"
+            );
+            assert_eq!(
+                encode_branch_table_rpc_req(owned.as_ref())?,
+                direct,
+                "{label}: as_ref"
+            );
+            assert_eq!(
+                decode_branch_table_rpc_req(&wire)?,
+                owned,
+                "{label}: decode"
+            );
+            Ok(())
+        };
 
-        // Verify pointer identity: every borrowed view points directly at the caller's
-        // original request & context without copying any request-owned collections.
-        match cases[0].0 {
-            BranchTableRpcReqRef::PutItem { req, ctx: c } => {
-                assert!(std::ptr::eq(req, &put_req));
-                assert!(std::ptr::eq(c, &ctx));
-            }
-            _ => unreachable!(),
-        }
-        match cases[1].0 {
-            BranchTableRpcReqRef::GetItem { req, ctx: c } => {
-                assert!(std::ptr::eq(req, &get_req));
-                assert!(std::ptr::eq(c, &ctx));
-            }
-            _ => unreachable!(),
-        }
-        match cases[2].0 {
-            BranchTableRpcReqRef::UpdateItem { req, ctx: c } => {
-                assert!(std::ptr::eq(req, &update_req));
-                assert!(std::ptr::eq(c, &ctx));
-            }
-            _ => unreachable!(),
-        }
-        match cases[3].0 {
-            BranchTableRpcReqRef::DeleteItem { req, ctx: c } => {
-                assert!(std::ptr::eq(req, &delete_req));
-                assert!(std::ptr::eq(c, &ctx));
-            }
-            _ => unreachable!(),
-        }
-        match cases[4].0 {
-            BranchTableRpcReqRef::Query { req, ctx: c } => {
-                assert!(std::ptr::eq(req, &query_req));
-                assert!(std::ptr::eq(c, &ctx));
-            }
-            _ => unreachable!(),
-        }
-        match cases[5].0 {
-            BranchTableRpcReqRef::Scan { req, ctx: c } => {
-                assert!(std::ptr::eq(req, &scan_req));
-                assert!(std::ptr::eq(c, &ctx));
-            }
-            _ => unreachable!(),
-        }
-        match cases[6].0 {
-            BranchTableRpcReqRef::VectorQuery { req, ctx: c } => {
-                assert!(std::ptr::eq(req, &vector_req));
-                assert!(std::ptr::eq(c, &ctx));
-            }
-            _ => unreachable!(),
-        }
-        match cases[7].0 {
-            BranchTableRpcReqRef::HybridQuery { req, ctx: c } => {
-                assert!(std::ptr::eq(req, &hybrid_req));
-                assert!(std::ptr::eq(c, &ctx));
-            }
-            _ => unreachable!(),
-        }
-        match cases[8].0 {
-            BranchTableRpcReqRef::MultiVectorQuery { req, ctx: c } => {
-                assert!(std::ptr::eq(req, &multi_vector_req));
-                assert!(std::ptr::eq(c, &ctx));
-            }
-            _ => unreachable!(),
-        }
-
-        match cases[9].0 {
-            BranchTableRpcReqRef::DescribeTable {
+        check(
+            "PutItem",
+            R::PutItem {
+                req: &put_req,
                 ctx: c,
-                table_name: n,
-            } => {
-                assert!(std::ptr::eq(c, &ctx));
-                assert!(std::ptr::eq(n, &table_name));
-            }
-            _ => unreachable!(),
-        }
-
-        for (borrowed, owned) in cases {
-            let direct_owned_wire = encode_rpc_wire(Magic::BranchTableRpcWire, &owned)?;
-            let borrowed_wire = encode_branch_table_rpc_req(borrowed)?;
-            let from_owned_ref_wire = encode_branch_table_rpc_req(&owned)?;
-            let as_ref_wire = encode_branch_table_rpc_req(owned.as_ref())?;
-
-            assert_eq!(borrowed_wire, direct_owned_wire);
-            assert_eq!(from_owned_ref_wire, direct_owned_wire);
-            assert_eq!(as_ref_wire, direct_owned_wire);
-
-            let decoded = decode_branch_table_rpc_req(&borrowed_wire)?;
-            assert_eq!(decoded, owned);
-        }
+            },
+            O::PutItem {
+                req: put_req.clone(),
+                ctx: c.clone(),
+            },
+        )?;
+        check(
+            "GetItem",
+            R::GetItem {
+                req: &get_req,
+                ctx: c,
+            },
+            O::GetItem {
+                req: get_req.clone(),
+                ctx: c.clone(),
+            },
+        )?;
+        check(
+            "UpdateItem",
+            R::UpdateItem {
+                req: &update_req,
+                ctx: c,
+            },
+            O::UpdateItem {
+                req: update_req.clone(),
+                ctx: c.clone(),
+            },
+        )?;
+        check(
+            "DeleteItem",
+            R::DeleteItem {
+                req: &delete_req,
+                ctx: c,
+            },
+            O::DeleteItem {
+                req: delete_req.clone(),
+                ctx: c.clone(),
+            },
+        )?;
+        check(
+            "Query",
+            R::Query {
+                req: &query_req,
+                ctx: c,
+            },
+            O::Query {
+                req: query_req.clone(),
+                ctx: c.clone(),
+            },
+        )?;
+        check(
+            "Scan",
+            R::Scan {
+                req: &scan_req,
+                ctx: c,
+            },
+            O::Scan {
+                req: scan_req.clone(),
+                ctx: c.clone(),
+            },
+        )?;
+        check(
+            "VectorQuery",
+            R::VectorQuery {
+                req: &vector_req,
+                ctx: c,
+            },
+            O::VectorQuery {
+                req: vector_req.clone(),
+                ctx: c.clone(),
+            },
+        )?;
+        check(
+            "HybridQuery",
+            R::HybridQuery {
+                req: &hybrid_req,
+                ctx: c,
+            },
+            O::HybridQuery {
+                req: hybrid_req.clone(),
+                ctx: c.clone(),
+            },
+        )?;
+        check(
+            "MultiVectorQuery",
+            R::MultiVectorQuery {
+                req: &multi_vector_req,
+                ctx: c,
+            },
+            O::MultiVectorQuery {
+                req: multi_vector_req.clone(),
+                ctx: c.clone(),
+            },
+        )?;
+        check(
+            "DescribeTable",
+            R::DescribeTable {
+                ctx: c,
+                table_name: &table_name,
+            },
+            O::DescribeTable {
+                ctx: c.clone(),
+                table_name: table_name.clone(),
+            },
+        )?;
         let schema =
             crate::table::platform_specs::csi_volumes_spec().to_table_schema(TableId(7), 1)?;
         let response = BranchTableRpcResp::TableSchema(Box::new(schema));

@@ -1780,37 +1780,24 @@ fn table_schema_requires_all_persisted_keys_denies_unknown_fields_and_distinguis
     let decoded_stream: TableSchema = serde_json::from_str(&stream_wire).unwrap();
     assert_eq!(decoded_stream, with_stream);
 
-    // Every one of the 7 listed persisted fields must be required independently.
-    let full_val = serde_json::to_value(&base).unwrap();
-    assert_eq!(full_val["stream_specification"], serde_json::Value::Null);
-    for required_key in [
-        "ownership",
-        "sparse_indexes",
-        "payload_indexes",
-        "multi_vector_indexes",
-        "incarnation",
-        "stream_specification",
-        "schema_version",
-    ] {
-        let mut partial = full_val.clone();
-        partial
-            .as_object_mut()
-            .unwrap()
-            .remove(required_key)
-            .expect("key present in serialized TableSchema");
-        let err = serde_json::from_value::<TableSchema>(partial).unwrap_err();
-        assert!(
-            err.to_string().contains(required_key),
-            "omitting {required_key} produced unexpected error: {err}"
-        );
-    }
+    // Every one of the 7 listed persisted fields must be required (stream_specification nullable).
+    crate::test_support::assert_required_keys(
+        &base,
+        &[
+            "ownership",
+            "sparse_indexes",
+            "payload_indexes",
+            "multi_vector_indexes",
+            "incarnation",
+            "schema_version",
+        ],
+        &["stream_specification"],
+    );
 
     // Unknown fields must be rejected.
-    let mut extra = full_val.clone();
-    extra
-        .as_object_mut()
-        .unwrap()
-        .insert("unknown_extra_field".into(), serde_json::json!(true));
+    let mut extra = serde_json::to_value(&base).unwrap();
+    assert_eq!(extra["stream_specification"], serde_json::Value::Null);
+    extra["unknown_extra_field"] = serde_json::json!(true);
     assert!(serde_json::from_value::<TableSchema>(extra).is_err());
 
     // Public TableSpec request semantics remain separate (optional fields may be omitted).

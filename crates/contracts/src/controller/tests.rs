@@ -572,25 +572,21 @@ fn base_version_json_dto_compatibility() {
     assert_eq!(decoded_reply.delta.as_ref(), Some(delta_ref));
 
     // Omission, explicit null, malformed hex hashes and omitted collection fields must fail.
+    crate::test_support::assert_required_keys(
+        delta_ref,
+        &[
+            "delta_hash",
+            "upserted_agents",
+            "removed_agents",
+            "upserted_groups",
+            "removed_groups",
+            "unavailable_replicas",
+            "requires_full_resync",
+        ],
+        &[],
+    );
     let delta_val: serde_json::Value = serde_json::from_str(&delta_json).unwrap();
-    for missing in [
-        "delta_hash",
-        "upserted_agents",
-        "removed_agents",
-        "upserted_groups",
-        "removed_groups",
-        "unavailable_replicas",
-        "requires_full_resync",
-    ] {
-        let mut omitted = delta_val.clone();
-        omitted.as_object_mut().unwrap().remove(missing);
-        assert!(
-            serde_json::from_value::<TopologyDelta>(omitted).is_err(),
-            "omitted {missing} must fail decode"
-        );
-    }
     for bad_hash in [
-        serde_json::Value::Null,
         serde_json::json!(""),
         serde_json::json!("abcd"),
         serde_json::json!("A".repeat(64)),
