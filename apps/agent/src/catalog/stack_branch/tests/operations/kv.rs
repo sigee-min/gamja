@@ -400,7 +400,11 @@ fn kv_stack_restart_and_cleanup() -> Result<()> {
                 .is_none()
         );
         let snap = shard.raw_store().snapshot()?;
-        for prefix in [BRANCH_OVERLAY_PREFIX, BRANCH_META_PREFIX, BRANCH_PIN_PREFIX] {
+        for prefix in [
+            BRANCH_OVERLAY_PREFIX,
+            BRANCH_META_PREFIX,
+            contracts::branch_cow::pins::PREFIX,
+        ] {
             assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
         }
     }

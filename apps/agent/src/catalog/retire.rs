@@ -7,7 +7,6 @@ use super::{
     kv_store::{KvCondition, KvMutation, put_kv},
 };
 use contracts::{
-    branch::BranchScope,
     containers::{RETIRE_RECORD_PREFIX, RetireKind},
     ops::quota_dataset_bytes_key,
 };
@@ -286,14 +285,6 @@ impl Catalog {
                 self.commit_retire(vec![put_kv(key.to_owned(), encode(&retired)?), cursor_kv()])?;
             }
             RetirePhase::DropHistoryPins => {
-                let legacy_scope = retired.container_key.as_deref().and_then(|container| {
-                    let (_, name) = container.split_once('/')?;
-                    match retired.kind {
-                        RetireKind::Bucket => Some(BranchScope::Bucket(name.to_owned())),
-                        RetireKind::Share => Some(BranchScope::Namespace(name.to_owned())),
-                        RetireKind::Registry => None,
-                    }
-                });
                 // Reinstall all fences before any shard drops pins, including after a restart.
                 let shards = self.microstore_router.shards();
                 for shard in &*shards {
@@ -302,11 +293,9 @@ impl Catalog {
                         .fence_dataset_history(ds, retired.kind)?;
                 }
                 for shard in &*shards {
-                    shard.branch_store().drop_dataset_history(
-                        ds,
-                        retired.kind,
-                        legacy_scope.as_ref(),
-                    )?;
+                    shard
+                        .branch_store()
+                        .drop_dataset_history(ds, retired.kind)?;
                 }
                 retired.history_shard = None;
                 retired.phase = RetirePhase::DrainPayload;

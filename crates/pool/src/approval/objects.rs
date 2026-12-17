@@ -85,11 +85,8 @@ impl SharedObjects {
         if pin_cache.is_present() {
             return Ok(true);
         }
-        let snap = store.snapshot()?;
-        if pin_cache.has_any_pins_snap(&snap)? {
-            return Ok(true);
-        }
-        branch::history_pins::has_active_dataset_pin(&snap, model::time::now_ms())
+        pin_cache
+            .has_any_pins_with(|| branch::pin_cache::has_any_branch_pins_snap(&store.snapshot()?))
     }
 
     fn put_small(

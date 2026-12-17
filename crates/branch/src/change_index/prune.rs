@@ -312,7 +312,12 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("stable.img");
         let store = Store::new(Group::create_image(&path, 32 << 20)?, Limits::default())?;
-        let pin = keys::branch_pin_key(64, &BranchId::parse("keep")?);
+        let pin = contracts::branch_cow::pins::key(
+            64,
+            contracts::branch_cow::pins::HistoryPinScope::Global,
+            contracts::branch_cow::pins::HistoryPinKind::Branch,
+            &BranchId::parse("keep")?,
+        );
         let ts = keys::branch_ts_key(1, 48);
         store.transaction(|tx| {
             tx.put(keys::HIST_GEN_MARKER, &keys::HIST_GEN_MARKER_VALUE)?;
@@ -378,7 +383,12 @@ mod tests {
         drop(snap);
         store.commit_kv_ops(&[KvOp::Delete(&late)], DEFAULT_KV_COMMIT_TIMEOUT)?;
         assert_eq!(prune_unretained_history(&store, PruneOwner::Pool)?, 1);
-        for prefix in [keys::HIST, keys::HIST_GEN, keys::TS, keys::PIN] {
+        for prefix in [
+            keys::HIST,
+            keys::HIST_GEN,
+            keys::TS,
+            contracts::branch_cow::pins::PREFIX,
+        ] {
             assert!(
                 store
                     .snapshot()?

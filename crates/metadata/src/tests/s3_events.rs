@@ -264,8 +264,14 @@ fn crash_before_and_after_commit_publication_yields_both_object_and_event_or_nei
                 let grp = volume::device::Group::create_image(&path, 64 << 20)?;
                 let raw = Arc::new(volume::Store::new(grp, volume::Limits::default())?);
                 // Insert a branch pin key so `commit_native_publication` takes the native page-commit path.
+                let pin = contracts::branch_cow::pins::key(
+                    1,
+                    contracts::branch_cow::pins::HistoryPinScope::Global,
+                    contracts::branch_cow::pins::HistoryPinKind::Branch,
+                    &contracts::branch::BranchId::parse("test")?,
+                );
                 raw.commit_kv_ops(
-                    &[volume::KvOp::Put(b"\x82branch_pin/test", b"1")],
+                    &[volume::KvOp::Put(&pin, &[])],
                     std::time::Duration::from_secs(5),
                 )?;
                 let meta =

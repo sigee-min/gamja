@@ -7,9 +7,8 @@
 
 use crate::{MetadataStore, format::OperationRecord};
 use contracts::branch_cow::{
-    BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX, BRANCH_TS_PREFIX, FORK_TS, HistoryChangeKind,
-    branch_hist_pair_keys, branch_obj_key, branch_ts_key, encode_live_object_preimage,
-    fork_write_timestamp_key, pins,
+    BRANCH_MAIN_LAST_GEN, BRANCH_TS_PREFIX, FORK_TS, HistoryChangeKind, branch_hist_pair_keys,
+    branch_obj_key, branch_ts_key, encode_live_object_preimage, fork_write_timestamp_key, pins,
 };
 use model::{DatasetId, Error, PreparedReceipt, Result, binary, time::now_ms};
 
@@ -47,23 +46,8 @@ impl ObjectPreimage {
     }
 }
 
-const HISTORY_FAMILY: &[u8] = b"\x82branch_";
-
 /// Check whether live pins or recorded timestamps require native object COW.
 pub(crate) fn has_branch_history_demand_snapshot(snapshot: &volume::Snapshot) -> Result<bool> {
-    // One seek from just before branch_pin/ covers branch_ts/ and
-    // branch_ts_pin/ too, even when the prefix filter saturates. Other
-    // branch state may intervene, so only an empty suffix proves absence.
-    if snapshot.may_contain_prefix(BRANCH_PIN_PREFIX) {
-        let lower = &BRANCH_PIN_PREFIX[..BRANCH_PIN_PREFIX.len() - 1];
-        let first = snapshot.scan_prefix(HISTORY_FAMILY, Some(lower), 1)?;
-        let Some((key, _)) = first.entries.first() else {
-            return Ok(false);
-        };
-        if key.starts_with(BRANCH_PIN_PREFIX) || key.starts_with(BRANCH_TS_PREFIX) {
-            return Ok(true);
-        }
-    }
     if snapshot.may_contain_prefix(BRANCH_TS_PREFIX)
         && !snapshot
             .scan_prefix(BRANCH_TS_PREFIX, None, 1)?
@@ -104,9 +88,6 @@ fn has_raw_prefix(raw: &mut dyn kv::RawKv, prefix: &[u8]) -> Result<bool> {
 }
 
 fn has_active_pin_raw(raw: &mut dyn kv::RawKv) -> Result<bool> {
-    if has_raw_prefix(raw, BRANCH_PIN_PREFIX)? {
-        return Ok(true);
-    }
     let mut cursor = pins::PREFIX.to_vec();
     let now_ms = now_ms();
     loop {
@@ -210,14 +191,6 @@ impl MetadataStore {
             }
             Ok(())
         })
-    }
-}
-
-#[test]
-fn history_probe_includes_all_demand_prefixes() {
-    for prefix in [BRANCH_PIN_PREFIX, BRANCH_TS_PREFIX, pins::PREFIX] {
-        assert!(prefix.starts_with(HISTORY_FAMILY));
-        assert!(prefix >= BRANCH_PIN_PREFIX);
     }
 }
 

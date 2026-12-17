@@ -36,7 +36,7 @@ impl<'a, K: AsRef<[u8]> + Eq + Hash> OverlayWrite<'a, K> {
         if meta.status != BranchStatus::Active {
             return Err(inactive());
         }
-        let mut state = read_branch_state_snap(snap, id, meta.base_generation)?.unwrap_or_default();
+        let mut state = read_branch_state_snap(snap, id)?.unwrap_or_default();
         state.last_overlay_gen = contracts::branch_cow::next_history_generation(
             effective_latest_gen(snap)?,
             state.last_overlay_gen,

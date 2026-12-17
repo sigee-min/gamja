@@ -91,13 +91,17 @@ pub(super) fn scan_typed_page(
                     "bucket diff requires one scoped history pin".into(),
                 ));
             };
-            let dataset = pins::decode(pin, &[])?.dataset;
+            let Some(dataset) = pins::decode(pin, &[])?.scope.dataset() else {
+                return Err(Error::Conflict(
+                    "bucket diff requires one scoped history pin".into(),
+                ));
+            };
             if !ctx.source_ref.branch_id.is_main()
                 && ctx
                     .snap
                     .get(&pins::key(
                         ctx.source_ref.base_generation,
-                        dataset,
+                        pins::HistoryPinScope::Dataset(dataset),
                         pins::HistoryPinKind::Branch,
                         &ctx.source_ref.branch_id,
                     ))?
@@ -406,12 +410,20 @@ fn classify_typed_change(
         // Absence of a post-cut change establishes an unchanged HEAD only
         // while this fork still owns retention for the object's history.
         if ctx.merge_candidates && !history_changed && ctx.restore_cut.is_none() && main.is_some() {
-            use contracts::branch_cow::pins::{self, HistoryPinKind};
+            use contracts::branch_cow::pins::{self, HistoryPinKind, HistoryPinScope};
             let source = ctx.source_ref;
-            let id = &source.branch_id;
-            let cut = source.base_generation;
-            let scoped = pins::key(cut, dataset_id, HistoryPinKind::Branch, id);
-            if snap.get(&scoped)?.is_none() && snap.get(&keys::branch_pin_key(cut, id))?.is_none() {
+            let pin_scope = if matches!(scope, BranchScope::Bucket(_)) {
+                HistoryPinScope::Dataset(dataset_id)
+            } else {
+                HistoryPinScope::Global
+            };
+            let pin = pins::key(
+                source.base_generation,
+                pin_scope,
+                HistoryPinKind::Branch,
+                &source.branch_id,
+            );
+            if snap.get(&pin)?.is_none() {
                 return Err(Error::conflict("object merge lost its fork history pin"));
             }
         }

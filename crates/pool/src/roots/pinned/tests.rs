@@ -6,7 +6,6 @@ use crate::{
     gc::{OnlineGcConfig, OnlineGcEngine, trace_snapshot_extent_roots},
     roots::visit_live_receipts,
 };
-use branch::keys as branch_keys;
 use contracts::{
     BlobPort,
     agent::OnlineGcRequest,
@@ -78,8 +77,12 @@ fn fixture_with_body(body_len: usize) -> Fixture {
 }
 
 fn pin_both_domains(pool: &Pool, generation: u64) {
-    let branch_pin =
-        branch_keys::branch_pin_key(generation, &BranchId::parse("pinned-branch").unwrap());
+    let branch_pin = contracts::branch_cow::pins::key(
+        generation,
+        contracts::branch_cow::pins::HistoryPinScope::Global,
+        contracts::branch_cow::pins::HistoryPinKind::Branch,
+        &BranchId::parse("pinned-branch").unwrap(),
+    );
     let mut worm_pin = WORM_PIN_PREFIX.to_vec();
     worm_pin.extend_from_slice(&generation.to_be_bytes());
     worm_pin.extend_from_slice(b"/pinned-lock");

@@ -20,7 +20,7 @@ pub(super) fn is_cow_gen_key(key: &[u8]) -> bool {
     is_ddl_schema_key(key)
         || key.starts_with(branch::keys::HIST)
         || key.starts_with(branch::keys::HIST_GEN)
-        || key.starts_with(branch::keys::PIN)
+        || key.starts_with(contracts::branch_cow::pins::PREFIX)
         || key == branch::keys::MAIN_LAST_GEN
 }
 
@@ -30,12 +30,12 @@ pub(super) fn apply_cow_kv_ops_to_store(
     ops: &[KvOp<'_>],
     mode: ApplyMode,
 ) -> Result<Option<u64>> {
-    let puts_pin = ops
-        .iter()
-        .any(|op| matches!(op, KvOp::Put(k, _) if k.starts_with(branch::keys::PIN)));
-    let deletes_pin = ops
-        .iter()
-        .any(|op| matches!(op, KvOp::Delete(k) if k.starts_with(branch::keys::PIN)));
+    let puts_pin = ops.iter().any(
+        |op| matches!(op, KvOp::Put(k, _) if k.starts_with(contracts::branch_cow::pins::PREFIX)),
+    );
+    let deletes_pin = ops.iter().any(
+        |op| matches!(op, KvOp::Delete(k) if k.starts_with(contracts::branch_cow::pins::PREFIX)),
+    );
     if puts_pin {
         crate::branch::pin_cache_for_store(store.id()).note_pin_created();
     }

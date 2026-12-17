@@ -3,23 +3,28 @@ use crate::{
     NativeCommit,
     cow::{arm_next_history_stage_failure, disarm_history_stage_failure},
 };
-use contracts::branch_cow::{
-    BRANCH_HIST_PREFIX, BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX, HIST_GEN, HistoryChangeKind,
-    branch_hist_gen_key, branch_obj_key,
+use contracts::{
+    branch::BranchId,
+    branch_cow::{
+        BRANCH_HIST_PREFIX, BRANCH_MAIN_LAST_GEN, HIST_GEN, HistoryChangeKind, branch_hist_gen_key,
+        branch_obj_key,
+        pins::{self, HistoryPinKind, HistoryPinScope},
+    },
 };
 use std::thread;
 
 fn seed_branch_pin(store: &MetadataStore, generation: u64, branch_id: &str) {
-    let mut key = Vec::new();
-    key.extend_from_slice(BRANCH_PIN_PREFIX);
-    key.extend_from_slice(&generation.to_be_bytes());
-    key.push(b'/');
-    key.extend_from_slice(branch_id.as_bytes());
+    let key = pins::key(
+        generation,
+        HistoryPinScope::Global,
+        HistoryPinKind::Branch,
+        &BranchId::parse(branch_id).unwrap(),
+    );
     store
         .database
         .raw_store()
         .commit_kv_ops(
-            &[volume::KvOp::Put(&key, b"pin")],
+            &[volume::KvOp::Put(&key, &[])],
             std::time::Duration::from_secs(5),
         )
         .expect("seed branch pin");

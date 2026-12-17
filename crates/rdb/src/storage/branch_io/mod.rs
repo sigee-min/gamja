@@ -23,8 +23,12 @@ pub(crate) use ops::{CommitMode, commit_at, superseded_intra_tx_toast};
 use super::keys::{RDB_NS_PREFIX, is_rdb_row_key};
 use crate::storage::commit_rdb_kv_ops_durable;
 use branch::{codec::State, keys as bkeys, pin_cache_for_store};
-use contracts::storage::{KvDurabilityPort, NoopKvDurabilityPort};
-use contracts::{branch::BranchId, slab::SlabPort};
+use contracts::{
+    branch::BranchId,
+    branch_cow::pins::{self, HistoryPinKind, HistoryPinScope},
+    slab::SlabPort,
+    storage::{KvDurabilityPort, NoopKvDurabilityPort},
+};
 use model::{Error, Result, time::now_ms};
 use std::sync::Arc;
 use volume::{KvOp, Snapshot, Store};
@@ -82,11 +86,10 @@ pub(crate) fn read_main_last_gen_snap(snap: &Snapshot) -> Result<u64> {
 }
 
 pub(super) fn read_branch_state_snap(snap: &Snapshot, branch_id: &BranchId) -> Result<State> {
-    snap.get_with(&bkeys::branch_state_key(branch_id), State::decode)
-        .map(|opt| opt.unwrap_or_default())
+    Ok(branch::view::read_branch_state_snap(snap, branch_id)?.unwrap_or_default())
 }
 
-/// Pin an explicit `AS OF SYSTEM TIME` generation in `store` via canonical `\x82branch_pin/`
+/// Pin an explicit `AS OF SYSTEM TIME` generation in `store` via `contracts::branch_cow::pins`
 /// so subsequent mutations on `main` retain pre-images until unpinned.
 pub fn pin_time_travel_point(
     store: &Arc<Store>,
@@ -103,13 +106,12 @@ pub fn pin_time_travel_point(
     drop(pre_snap);
 
     let now = now_ms();
-    let pin_key = bkeys::branch_pin_key(commit_seq, &bid);
-    let state = State {
-        base_main_write_gen: commit_seq,
-        base_target_overlay_gen: 0,
-        last_overlay_gen: 0,
-    };
-    let encoded_state = state.encode();
+    let pin_key = pins::key(
+        commit_seq,
+        HistoryPinScope::Global,
+        HistoryPinKind::TimeTravelPoint,
+        &bid,
+    );
     let ts_key = timestamp_key(now, commit_seq);
     let seq_be = commit_seq.to_be_bytes();
     let main_last_be = main_last_gen.to_be_bytes();
@@ -117,7 +119,7 @@ pub fn pin_time_travel_point(
     let pin_cache = pin_cache_for_store(store.id());
     pin_cache.note_pin_created();
     let mut ops = vec![
-        KvOp::Put(&pin_key, &encoded_state),
+        KvOp::Put(&pin_key, &[]),
         KvOp::Put(&ts_key, &seq_be),
         KvOp::Put(bkeys::MAIN_LAST_GEN, &main_last_be),
     ];
@@ -143,7 +145,12 @@ pub(crate) fn unpin_time_travel_point(
     commit_seq: u64,
     slab: &dyn SlabPort,
 ) -> Result<usize> {
-    let pin_key = bkeys::branch_pin_key(commit_seq, &BranchId::parse(pin_name)?);
+    let pin_key = pins::key(
+        commit_seq,
+        HistoryPinScope::Global,
+        HistoryPinKind::TimeTravelPoint,
+        &BranchId::parse(pin_name)?,
+    );
     // One time-travel pin spans all mounted stores. Lock in stable order and
     // check every shard before removing the first copy.
     let mut stores = router.all_stores();

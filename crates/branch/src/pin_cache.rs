@@ -7,7 +7,7 @@
 //! exist while remaining strictly fail-closed and ABA-free under concurrent branch creation
 //! and deletion.
 
-use crate::keys;
+use contracts::branch_cow::pins;
 use model::{CachePadded, Result};
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 use std::{
@@ -48,23 +48,19 @@ const fn unpack_epoch(packed: u64) -> u64 {
     packed >> EPOCH_SHIFT
 }
 
-/// Direct scan-backed check for any active `\x82branch_pin/` entry inside a write `Transaction`.
+/// Direct scan-backed check for any history pin entry inside a write `Transaction`.
 pub fn has_any_branch_pins_tx(tx: &mut Transaction<'_>) -> Result<bool> {
-    let scan = tx.scan(Some(keys::PIN), 1)?;
+    let scan = tx.scan(Some(pins::PREFIX), 1)?;
     Ok(scan
         .entries
         .first()
-        .is_some_and(|(k, _)| k.starts_with(keys::PIN)))
+        .is_some_and(|(k, _)| k.starts_with(pins::PREFIX)))
 }
 
-/// Direct scan-backed check for any active `\x82branch_pin/` entry inside a `Snapshot`
+/// Direct scan-backed check for any active history pin entry inside a `Snapshot`
 /// (uses `PrefixFilter::may_contain_prefix` for an O(1) fast path when absent).
 pub fn has_any_branch_pins_snap(snap: &Snapshot) -> Result<bool> {
-    if !snap.may_contain_prefix(keys::PIN) {
-        return Ok(false);
-    }
-    let page = snap.scan_prefix(keys::PIN, None, 1)?;
-    Ok(!page.entries.is_empty())
+    crate::history_pins::has_active_history_pin(snap, model::time::now_ms())
 }
 
 /// Epoch-guarded tri-state atomic cache tracking whether any `\x82branch_pin/` entries
@@ -549,10 +545,15 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = store(&dir, 0);
         let _history = history_maintenance_lock(&store);
-        let key = keys::branch_pin_key(1, &contracts::branch::BranchId::parse("orders")?);
+        let key = pins::key(
+            1,
+            pins::HistoryPinScope::Global,
+            pins::HistoryPinKind::Branch,
+            &contracts::branch::BranchId::parse("orders")?,
+        );
         store.transaction(|tx| {
             assert!(!has_any_pins_cached_tx(tx)?);
-            tx.put(&key, b"pin")?;
+            tx.put(&key, &[])?;
             assert!(has_any_pins_cached_tx(tx)?);
             Ok(())
         })?;

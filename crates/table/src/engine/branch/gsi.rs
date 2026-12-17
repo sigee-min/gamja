@@ -44,7 +44,7 @@ fn pin(snap: &volume::Snapshot, view: &View, selector: &BranchSelector) -> Resul
         let meta = branch::get_branch_from_snapshot(snap, id)?;
         pin.created_ms = meta.created_at_ms;
         pin.fork_ms = meta.base_timestamp_ms;
-        pin.overlay = branch::view::read_branch_state_snap(snap, id, meta.base_generation)?
+        pin.overlay = branch::view::read_branch_state_snap(snap, id)?
             .unwrap_or_default()
             .last_overlay_gen;
     }

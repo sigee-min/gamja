@@ -781,7 +781,9 @@ fn table_timestamp_only_as_of_read_survives_prune_and_reopen() -> model::Result<
         let ts_gen = engine.record_branch_timestamp(1_000)?;
         assert!(ts_gen > 1);
         assert!(
-            !store.snapshot()?.may_contain_prefix(branch::keys::PIN),
+            !store
+                .snapshot()?
+                .may_contain_prefix(contracts::branch_cow::pins::PREFIX),
             "test requires timestamp-only retention with zero branch pins"
         );
 

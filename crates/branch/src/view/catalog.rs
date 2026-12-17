@@ -99,10 +99,14 @@ fn indexed_child(snap: &Snapshot, parent: &BranchId) -> Result<bool> {
         .is_empty())
 }
 
-/// Exact lifecycle check, including stores opened before index maintenance.
-/// A fenced SQL clone still owns its edge until its reservation is removed.
+/// Exact lifecycle check. Non-main parents require the atomic child index and
+/// fail closed if the index marker is missing. Main has no child edges and
+/// scans catalog metadata, including pending SQL clones.
 pub fn has_live_child(snap: &Snapshot, parent: &BranchId) -> Result<bool> {
-    if child_index_ready(snap)? && !parent.is_main() {
+    if !parent.is_main() {
+        if !child_index_ready(snap)? {
+            return Err(Error::corruption("missing branch child index marker"));
+        }
         return indexed_child(snap, parent);
     }
     let found = snap

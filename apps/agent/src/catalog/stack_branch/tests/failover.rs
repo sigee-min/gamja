@@ -265,7 +265,6 @@ fn stack_publication_and_compensation_survive_promotion() -> Result<()> {
         &rows,
         &indexes,
         BRANCH_META_PREFIX,
-        BRANCH_PIN_PREFIX,
         BRANCH_HIST_PREFIX,
         contracts::branch_cow::FORK_TS,
         contracts::branch_cow::HIST_GEN,
@@ -481,7 +480,11 @@ fn children_survive_member_cleanup_and_takeover() -> Result<()> {
     for node in [pair.primary(), pair.follower()] {
         k4::assert_zero_residual_storage(
             node,
-            &[BRANCH_PIN_PREFIX, BRANCH_META_PREFIX, BRANCH_OVERLAY_PREFIX],
+            &[
+                contracts::branch_cow::pins::PREFIX,
+                BRANCH_META_PREFIX,
+                BRANCH_OVERLAY_PREFIX,
+            ],
         )?;
         assert_no_member_state(node)?;
     }

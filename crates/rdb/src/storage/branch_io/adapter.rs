@@ -402,7 +402,12 @@ impl<'a> RdbBranchAdapter<'a> {
         let key = bkeys::branch_meta_key(id);
         let lock = store_commit_lock(&store);
         let writer = lock.lock();
-        let pin = bkeys::branch_pin_key(meta.base_generation, id);
+        let pin = pins::key(
+            meta.base_generation,
+            HistoryPinScope::Global,
+            HistoryPinKind::Branch,
+            id,
+        );
         let floor;
         let tombstone;
         {
@@ -598,18 +603,18 @@ impl<'a> RdbBranchAdapter<'a> {
             last_overlay_gen: 0,
         }
         .encode();
-        let pin = bkeys::branch_pin_key(base, id);
+        let pin = pins::key(base, HistoryPinScope::Global, HistoryPinKind::Branch, id);
         let sk = bkeys::branch_state_key(id);
         let mut ops = vec![
             KvOp::Put(&key, &encoded),
             KvOp::Put(&sk, &state),
-            KvOp::Put(&pin, &state),
+            KvOp::Put(&pin, &[]),
             KvOp::Put(intent, &record),
         ];
         let member_key = bkeys::member_key(&meta);
         let identity;
         if let Some(stack) = self.stack {
-            identity = bkeys::member_identity(stack, &meta, &[])?;
+            identity = bkeys::member_identity(stack, &meta, &pins::encode_scopes(true, &[]))?;
             ops.push(KvOp::Put(&member_key, &identity));
         }
         let edge = view::child_edge(&meta);

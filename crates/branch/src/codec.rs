@@ -395,15 +395,4 @@ impl State {
             last_overlay_gen: model::binary::read_u64_be(&bytes[16..])?,
         })
     }
-
-    /// Decode an optional [`State`] stored on a `\x82branch_pin/` record.
-    ///
-    /// Callers storing only an 8-byte `base_generation` pin marker decode as `Ok(None)`.
-    pub fn decode_pin(bytes: &[u8]) -> Result<Option<Self>> {
-        if bytes.len() == size_of::<u64>() {
-            let _ = model::binary::read_u64_be(bytes)?;
-            return Ok(None);
-        }
-        Self::decode(bytes).map(Some)
-    }
 }

@@ -32,7 +32,7 @@ pub(crate) fn survey_snapshot(source: &Snapshot, check: &dyn Fn() -> Result<()>)
         if crate::block::approval::checkpointed_reference(row.key(), row.value())?.is_some() {
             add(&mut survey.block_references, 1)?;
         }
-        if row.key().starts_with(branch::keys::PIN)
+        if row.key().starts_with(contracts::branch_cow::pins::PREFIX)
             || row.key().starts_with(crate::backup::WORM_PIN_PREFIX)
         {
             add(&mut survey.branch_pins, 1)?;

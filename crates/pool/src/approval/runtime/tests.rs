@@ -965,7 +965,7 @@ fn s3_outbox_promotion_incorporates_replicated_cursor_and_pending_event() -> Res
 fn approved_put_stops_at_first_live_dataset_pin() -> Result<()> {
     use contracts::{
         branch::BranchId,
-        branch_cow::pins::{self, HistoryPinKind},
+        branch_cow::pins::{self, HistoryPinKind, HistoryPinScope},
     };
     use volume::tree::MAX_SCAN;
     let dir = tempfile::tempdir()?;
@@ -985,7 +985,12 @@ fn approved_put_stops_at_first_live_dataset_pin() -> Result<()> {
                 for i in 0..MAX_SCAN {
                     let generation = (page * MAX_SCAN + i + 1) as u64;
                     tx.put(
-                        &pins::key(generation, DatasetId(9), kind, &owner),
+                        &pins::key(
+                            generation,
+                            HistoryPinScope::Dataset(DatasetId(9)),
+                            kind,
+                            &owner,
+                        ),
                         &kind.value(),
                     )?;
                 }
@@ -1000,7 +1005,7 @@ fn approved_put_stops_at_first_live_dataset_pin() -> Result<()> {
         assert_eq!(active, expired_pages < 3);
         let start = store.logical_key_reads();
         assert_eq!(
-            branch::history_pins::has_active_dataset_pin(&snap, model::time::now_ms())?,
+            branch::history_pins::has_active_history_pin(&snap, model::time::now_ms())?,
             active
         );
         // Each page is full. The store charges one logical read per materialized row.
@@ -1025,7 +1030,7 @@ fn approved_put_stops_at_first_live_dataset_pin() -> Result<()> {
 fn approved_put_stops_before_later_corruption_and_reports_earlier_corruption() -> Result<()> {
     use contracts::{
         branch::BranchId,
-        branch_cow::pins::{self, HistoryPinKind},
+        branch_cow::pins::{self, HistoryPinKind, HistoryPinScope},
     };
     let dir = tempfile::tempdir()?;
     let (_, rt) = open_rt(dir.path(), "corrupt-pins", 128 << 20, Limits::default())?;
@@ -1034,14 +1039,21 @@ fn approved_put_stops_before_later_corruption_and_reports_earlier_corruption() -
     let live = HistoryPinKind::Retention {
         expires_at_ms: u64::MAX,
     };
-    let key = |generation| pins::key(generation, DatasetId(9), live, &owner);
+    let key = |generation| {
+        pins::key(
+            generation,
+            HistoryPinScope::Dataset(DatasetId(9)),
+            live,
+            &owner,
+        )
+    };
     store.transaction(|tx| {
         tx.put(&key(1), &live.value())?;
         tx.put(&key(2), b"bad")?;
         Ok(())
     })?;
     let snap = store.snapshot()?;
-    assert!(branch::history_pins::has_active_dataset_pin(&snap, 0)?);
+    assert!(branch::history_pins::has_active_history_pin(&snap, 0)?);
     assert!(matches!(
         branch::min_active_pin_generation(&snap),
         Err(Error::Corruption(_))
@@ -1065,7 +1077,7 @@ fn approved_put_stops_before_later_corruption_and_reports_earlier_corruption() -
         Ok(())
     })?;
     assert!(matches!(
-        branch::history_pins::has_active_dataset_pin(&store.snapshot()?, 0),
+        branch::history_pins::has_active_history_pin(&store.snapshot()?, 0),
         Err(Error::Corruption(_))
     ));
     let outcome = put("expired-prefix");
