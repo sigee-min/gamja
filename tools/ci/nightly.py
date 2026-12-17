@@ -36,6 +36,12 @@ def run(plan):
             if actual != selected:
                 raise ValueError(f"{profile} discovery and execution differ: {actual ^ selected}")
             print(f"{profile} executed {len(actual)} cases")
+    for script in plan.get("e2e_scripts", []):
+        path = Path(script)
+        if not path.is_file():
+            raise ValueError(f"missing scheduled e2e script {script}")
+        subprocess.run(["bash", str(path)], env=dict(os.environ), check=True)
+        print(f"e2e executed {script}")
 
 
 

@@ -43,6 +43,9 @@ def expected(scope, plan):
     }
 
 
+NIGHTLY_E2E_SCRIPTS = ("tools/e2e/k8s_preview.sh",)
+
+
 def scheduled(scope):
     if not scope["full"]:
         raise SystemExit("Nightly requires full workspace scope")
@@ -53,6 +56,7 @@ def scheduled(scope):
         "scope": scope, "tier": "nightly", "version": 1,
         "active_jobs": [1], "expected": {"heavy-nightly": True},
         "assignments": [["heavy", "durability"]],
+        "e2e_scripts": list(NIGHTLY_E2E_SCRIPTS),
         "budgets": budgets,
         "cache_inputs": {"profile": "dev", "rustflags": os.getenv("RUSTFLAGS", ""),
                          "incremental": os.getenv("CARGO_INCREMENTAL", "")},
