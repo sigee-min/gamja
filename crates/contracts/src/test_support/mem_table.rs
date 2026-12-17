@@ -94,6 +94,15 @@ impl MemTable {
         self.state.lock().schemas.values().cloned().collect()
     }
 
+    pub fn snapshot_rows(&self) -> BTreeMap<TableId, Vec<Item>> {
+        self.state
+            .lock()
+            .rows
+            .iter()
+            .map(|(&id, rows)| (id, rows.values().cloned().collect()))
+            .collect()
+    }
+
     pub fn delete_table(&self, table_id: TableId) -> Result<TableSchema> {
         let mut st = self.state.lock();
         let schema = st.schemas.remove(&table_id).ok_or(Error::NotFound)?;
@@ -905,6 +914,13 @@ impl TablePort for MemTable {
         Ok(TransactWriteResp {
             committed_at_ms: now_ms(),
         })
+    }
+
+    fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
+        if now_ms() >= before_ms {
+            return Err(Error::Conflict("decision expired".into()));
+        }
+        self.transact_write(req).map(drop)
     }
 
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {

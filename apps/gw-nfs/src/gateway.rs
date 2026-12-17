@@ -415,9 +415,9 @@ mod tests {
             put_quarantine_record_transact,
         },
         table::{
-            AttributeValue, EnsurePlatformTablesRequest, GetItemReq, GetItemResp, KeyCondition,
-            MAX_QUERY_LIMIT, PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort,
-            QueryReq, QueryResp, TablePort, platform_specs::shield_quarantine_spec,
+            AttributeValue, EnsurePlatformTablesRequest, KeyCondition, MAX_QUERY_LIMIT,
+            PlatformTableClient, PlatformTableEnsurePort, QueryReq, TablePort,
+            platform_specs::shield_quarantine_spec,
         },
         test_support::MemTable,
     };
@@ -460,12 +460,37 @@ mod tests {
 
     #[derive(Default)]
     struct ToggleShieldTable {
-        inner: MemTable,
+        inner: Arc<MemTable>,
         fail_queries: AtomicBool,
         query_calls: AtomicUsize,
     }
 
     impl ToggleShieldTable {
+        fn table_services(self: &Arc<Self>) -> TableServices {
+            let s_get = Arc::clone(self);
+            let s_q = Arc::clone(self);
+            let hooked = Arc::new(
+                contracts::test_support::HookedTable::new(self.inner.clone())
+                    .on_get(move |port, req| {
+                        s_get.query_calls.fetch_add(1, Ordering::AcqRel);
+                        if s_get.fail_queries.load(Ordering::Acquire) {
+                            return Err(Error::backend_message("transient shield store error"));
+                        }
+                        port.get_item(req)
+                    })
+                    .on_query(move |port, req| {
+                        s_q.query_calls.fetch_add(1, Ordering::AcqRel);
+                        if s_q.fail_queries.load(Ordering::Acquire) {
+                            return Err(Error::backend_message("transient shield store error"));
+                        }
+                        port.query(req)
+                    }),
+            );
+            let mut svc = TableServices::new(hooked);
+            svc.directory = Some(self.inner.clone());
+            svc.platform_ensure = Some(self.inner.clone());
+            svc
+        }
         fn set_quarantine_list(&self, list: &[QuarantinedPrincipal]) -> Result<()> {
             let platform = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
             let _ = platform;
@@ -509,29 +534,6 @@ mod tests {
         }
     }
 
-    impl contracts::test_support::TestTablePort for ToggleShieldTable {
-        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-            Some(&self.inner)
-        }
-        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-            self.query_calls.fetch_add(1, Ordering::AcqRel);
-            if self.fail_queries.load(Ordering::Acquire) {
-                return Err(Error::backend_message("transient shield store error"));
-            }
-            self.inner.get_item(req)
-        }
-        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-            self.query_calls.fetch_add(1, Ordering::AcqRel);
-            if self.fail_queries.load(Ordering::Acquire) {
-                return Err(Error::backend_message("transient shield store error"));
-            }
-            self.inner.query(req)
-        }
-    }
-    contracts::test_support::impl_table_port!(ToggleShieldTable);
-
-    contracts::delegate_table_metadata!(ToggleShieldTable, inner);
-
     #[allow(clippy::disallowed_methods)] // Synchronous test polling helper for OS-thread worker.
     fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
         let deadline = Instant::now() + timeout;
@@ -560,9 +562,7 @@ mod tests {
         }];
         shield.set_quarantine_list(&initial)?;
 
-        let mut table_svc = TableServices::new(Arc::clone(&shield) as Arc<dyn TablePort>);
-        table_svc.directory = Some(Arc::clone(&shield) as Arc<dyn PartitionDirectoryPort>);
-        table_svc.platform_ensure = Some(Arc::clone(&shield) as Arc<dyn PlatformTableEnsurePort>);
+        let table_svc = shield.table_services();
         let (ca, sc, sk, cc, ck) = test_mtls_pems()?;
         let agent = start_multiplex_tls(
             ServerConfig::mtls(std::net::SocketAddr::from((

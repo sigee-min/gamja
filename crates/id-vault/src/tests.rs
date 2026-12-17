@@ -1882,7 +1882,6 @@ mod aws_compat {
     use super::{StaticAutoUnseal, VaultStore, call_sigv4, open_test_vault};
     use crate::audit::AuditLog;
     use auth::static_key::CreateStaticKeyRequest;
-    use contracts::table::*;
     use http::StatusCode;
     use model::{Error, Result};
     use parking_lot::Mutex;
@@ -1893,35 +1892,6 @@ mod aws_compat {
         time::Duration,
     };
     use tokio::sync::oneshot;
-
-    struct AuditGate {
-        inner: Arc<dyn TablePort>,
-        reactor: thread::ThreadId,
-        entered: Mutex<Option<oneshot::Sender<()>>>,
-        release: Mutex<mpsc::Receiver<()>>,
-    }
-
-    impl contracts::test_support::TestTablePort for AuditGate {
-        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-            Some(self.inner.as_ref())
-        }
-        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-            // Fail immediately on the old inline path instead of deadlocking the test.
-            if thread::current().id() == self.reactor {
-                return Err(Error::backend_message("audit write ran on the reactor"));
-            }
-            let Some(entered) = self.entered.lock().take() else {
-                return Err(Error::backend_message("injected audit failure"));
-            };
-            entered.send(()).unwrap();
-            self.release
-                .lock()
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap();
-            self.inner.put_item(req)
-        }
-    }
-    contracts::test_support::impl_table_port!(AuditGate);
 
     #[tokio::test(flavor = "current_thread")]
     async fn signed_kms_waits_for_audit_without_holding_the_reactor() -> Result<()> {
@@ -1950,12 +1920,28 @@ mod aws_compat {
         let before = svc.audit.verify_chain()?;
         let (entered, waiting) = oneshot::channel();
         let (release, gate) = mpsc::channel();
-        let table = Arc::new(AuditGate {
-            inner: svc.store.table.clone(),
-            reactor: thread::current().id(),
-            entered: Mutex::new(Some(entered)),
-            release: Mutex::new(gate),
-        });
+        let reactor = thread::current().id();
+        let entered = Mutex::new(Some(entered));
+        let release_rx = Mutex::new(gate);
+        let table = Arc::new(
+            contracts::test_support::HookedTable::new(svc.store.table.clone()).on_put(
+                move |port, req| {
+                    // Fail immediately on the old inline path instead of deadlocking the test.
+                    if thread::current().id() == reactor {
+                        return Err(Error::backend_message("audit write ran on the reactor"));
+                    }
+                    let Some(entered) = entered.lock().take() else {
+                        return Err(Error::backend_message("injected audit failure"));
+                    };
+                    entered.send(()).unwrap();
+                    release_rx
+                        .lock()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                    port.put_item(req)
+                },
+            ),
+        );
         Arc::make_mut(&mut svc.kms).audit =
             Arc::new(AuditLog::new(VaultStore::new(table, svc.store.ids)));
         let request = |body: Vec<u8>| {

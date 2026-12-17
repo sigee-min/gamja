@@ -973,41 +973,6 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
     Ok(())
 }
 
-struct FailingShieldTable {
-    inner: Arc<MemTable>,
-    shield_table_id: contracts::table::TableId,
-    fail_queries: std::sync::atomic::AtomicBool,
-}
-
-impl contracts::test_support::TestTablePort for FailingShieldTable {
-    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-        Some(self.inner.as_ref())
-    }
-    fn get_item(
-        &self,
-        req: &contracts::table::GetItemReq,
-    ) -> Result<contracts::table::GetItemResp> {
-        if req.table_id == self.shield_table_id
-            && self.fail_queries.load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(Error::backend_message("simulated shield get_item outage"));
-        }
-        self.inner.get_item(req)
-    }
-
-    fn query(&self, req: &contracts::table::QueryReq) -> Result<contracts::table::QueryResp> {
-        if req.table_id == self.shield_table_id
-            && self.fail_queries.load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(Error::backend_message("simulated shield query outage"));
-        }
-        self.inner.query(req)
-    }
-}
-contracts::test_support::impl_table_port!(FailingShieldTable);
-
-contracts::delegate_table_metadata!(FailingShieldTable, inner);
-
 #[test]
 fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()> {
     let mem_tables = Arc::new(MemTable::new());
@@ -1032,14 +997,30 @@ fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()>
     )?)?;
 
     // Make shield-table queries fail during startup so the initial sync cannot succeed.
-    let shield_table = Arc::new(FailingShieldTable {
-        inner: mem_tables.clone(),
-        shield_table_id: quarantine_tid,
-        fail_queries: std::sync::atomic::AtomicBool::new(true),
-    });
-    let mut table_svc = TableServices::new(shield_table.clone() as Arc<dyn TablePort>);
-    table_svc.directory = Some(shield_table.clone() as Arc<dyn PartitionDirectoryPort>);
-    table_svc.platform_ensure = Some(shield_table.clone() as Arc<dyn PlatformTableEnsurePort>);
+    let fail_queries = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fq_get = Arc::clone(&fail_queries);
+    let fq_q = Arc::clone(&fail_queries);
+    let hooked = Arc::new(
+        contracts::test_support::HookedTable::new(mem_tables.clone())
+            .on_get(move |port, req| {
+                if req.table_id == quarantine_tid
+                    && fq_get.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Err(Error::backend_message("simulated shield get_item outage"));
+                }
+                port.get_item(req)
+            })
+            .on_query(move |port, req| {
+                if req.table_id == quarantine_tid && fq_q.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Err(Error::backend_message("simulated shield query outage"));
+                }
+                port.query(req)
+            }),
+    );
+    let mut table_svc = TableServices::new(hooked);
+    table_svc.directory = Some(mem_tables.clone());
+    table_svc.platform_ensure = Some(mem_tables.clone());
 
     let root_files = mem_files(50);
     let existing_ino = root_files
@@ -1129,9 +1110,7 @@ fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()>
 
     // 2. Restore shield table and complete the first sync: pre-quarantined `nfs:default`
     //    is now enforced (writes remain rejected, non-blocked reads succeed).
-    shield_table
-        .fail_queries
-        .store(false, std::sync::atomic::Ordering::Release);
+    fail_queries.store(false, std::sync::atomic::Ordering::Release);
     gw.sync_quarantine_now()?;
     assert!(gw.security_synced());
     assert!(gw.is_quarantined(gamja_gw_nfs::DEFAULT_NFS_PRINCIPAL));

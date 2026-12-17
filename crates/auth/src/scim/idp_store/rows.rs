@@ -411,17 +411,18 @@ fn directory_generation_covers_initialization_failed_writes_and_recreation() -> 
     let table = Arc::new(CountingMemTable::default());
     let client = table.into_client();
     let tid = client.ensure_table(&contracts::table::platform_specs::idp_directory_spec())?;
+    let port = client.tables().clone();
     let store = IdpDirectoryStore::new(client);
     let revision = || store.get_item(tid, SCIM_LOOKUP_META_PK, DIRECTORY_REVISION);
     table.fail_next_transact.store(true, Ordering::Release);
-    assert!(ensure_scim_lookup_index_ready(table.as_ref(), tid).is_err());
+    assert!(ensure_scim_lookup_index_ready(port.as_ref(), tid).is_err());
     assert!(revision()?.is_none());
     assert!(
         store
             .get_item(tid, SCIM_LOOKUP_META_PK, SCIM_LOOKUP_META_SK)?
             .is_none()
     );
-    ensure_scim_lookup_index_ready(table.as_ref(), tid)?;
+    ensure_scim_lookup_index_ready(port.as_ref(), tid)?;
     let ready = revision()?.ok_or(Error::NotFound)?;
     let row = user_fixture("one", "operator");
     table.fail_next_transact.store(true, Ordering::Release);
@@ -431,7 +432,7 @@ fn directory_generation_covers_initialization_failed_writes_and_recreation() -> 
     store.put_user_row(&row, None)?;
     let created = revision()?.ok_or(Error::NotFound)?;
     assert_ne!(created, ready);
-    ensure_scim_lookup_index_ready(table.as_ref(), tid)?;
+    ensure_scim_lookup_index_ready(port.as_ref(), tid)?;
     let reopened = revision()?.ok_or(Error::NotFound)?;
     assert_eq!(reopened, created);
     let (_, raw) = store.get_user("one")?.ok_or(Error::NotFound)?;
@@ -464,8 +465,9 @@ fn concurrent_first_writers_publish_one_index_and_both_users() -> Result<()> {
         write("second")?;
         first.join().unwrap()
     })?;
+    let port = client.tables().clone();
     let store = IdpDirectoryStore::new(client);
-    assert!(directory_state(table.as_ref(), tid)? == DirectoryState::Indexed);
+    assert!(directory_state(port.as_ref(), tid)? == DirectoryState::Indexed);
     for id in ["first", "second"] {
         let identity = crate::identity::Identity {
             subject: id.into(),
@@ -502,7 +504,7 @@ fn incomplete_readiness_never_authorizes_lookup_or_initialization() -> Result<()
         (SCIM_LOOKUP_META_SK, "v", "2"),
         (DIRECTORY_REVISION, "payload", "generation"),
     ] {
-        table.put_item(&PutItemReq {
+        table.inner.put_item(&PutItemReq {
             table_id: tid,
             item: BTreeMap::from([
                 ("pk".into(), AttributeValue::S(SCIM_LOOKUP_META_PK.into())),
@@ -513,7 +515,7 @@ fn incomplete_readiness_never_authorizes_lookup_or_initialization() -> Result<()
             return_values: ReturnValues::None,
         })?;
         assert!(store.lookup_user_live(&identity).is_err());
-        assert!(ensure_scim_lookup_index_ready(table.as_ref(), tid).is_err());
+        assert!(ensure_scim_lookup_index_ready(&table.table_port(), tid).is_err());
     }
     assert_eq!(table.transact_calls.load(Ordering::Acquire), 0);
     assert_eq!(table.query_calls.load(Ordering::Acquire), 0);

@@ -328,6 +328,7 @@ fn user_update_rejects_a_stale_exact_payload_and_preserves_suspension_generation
         AttributeValue::S(serde_json::to_string(&row).unwrap()),
     );
     table
+        .inner
         .put_item(&PutItemReq {
             table_id: tid,
             item,

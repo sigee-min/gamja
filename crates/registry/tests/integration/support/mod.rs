@@ -2,11 +2,9 @@ use bytes::Bytes;
 use contracts::{
     ObjectCloning, ObjectService,
     table::{
-        AttributeValue, BatchWriteReq, BatchWriteResp, DeleteItemReq, DeleteItemResp,
-        EnsurePlatformTablesRequest, GetItemReq, KeyScalar, MAX_QUERY_LIMIT,
-        PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, PutItemReq,
-        PutItemResp, QueryReq, ReturnValues, ScanReq, TableKey, TableName, TablePort,
-        TableScanPort, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        AttributeValue, EnsurePlatformTablesRequest, GetItemReq, KeyScalar, MAX_QUERY_LIMIT,
+        PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, PutItemReq, QueryReq,
+        ReturnValues, ScanReq, TableKey, TableName, TablePort, TableScanPort,
         platform_specs::{
             registry_gc_spec, registry_manifests_spec, registry_repos_spec, registry_tags_spec,
             registry_uploads_spec,
@@ -235,7 +233,7 @@ pub fn mem_tables() -> PlatformTableClient {
 }
 
 struct PoolTables {
-    inner: MemTable,
+    inner: Arc<MemTable>,
     objects: Arc<dyn ObjectService>,
     flush_lock: parking_lot::Mutex<()>,
 }
@@ -243,7 +241,7 @@ struct PoolTables {
 impl PoolTables {
     fn open(p: &pool::Pool) -> Arc<Self> {
         let objects = p.tenant_protocol_objects("registry-test-tables").unwrap();
-        let inner = MemTable::new();
+        let inner = Arc::new(MemTable::new());
         let specs = [
             registry_manifests_spec(),
             registry_tags_spec(),
@@ -336,47 +334,45 @@ impl PoolTables {
     }
 }
 
-impl contracts::test_support::TestTablePort for PoolTables {
-    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-        Some(&self.inner)
-    }
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        let _g = self.flush_lock.lock();
-        let res = self.inner.put_item(req)?;
-        self.flush();
-        Ok(res)
-    }
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        let _g = self.flush_lock.lock();
-        let res = self.inner.update_item(req)?;
-        self.flush();
-        Ok(res)
-    }
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        let _g = self.flush_lock.lock();
-        let res = self.inner.delete_item(req)?;
-        self.flush();
-        Ok(res)
-    }
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        let _g = self.flush_lock.lock();
-        let res = self.inner.batch_write(req)?;
-        self.flush();
-        Ok(res)
-    }
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        let _g = self.flush_lock.lock();
-        let res = self.inner.transact_write(req)?;
-        self.flush();
-        Ok(res)
-    }
-}
-contracts::test_support::impl_table_port!(PoolTables);
-
-contracts::delegate_table_metadata!(PoolTables, inner);
-
 pub fn pool_tables(p: &pool::Pool) -> PlatformTableClient {
-    PlatformTableClient::from_unified(PoolTables::open(p))
+    let pt = PoolTables::open(p);
+    let p_put = Arc::clone(&pt);
+    let p_upd = Arc::clone(&pt);
+    let p_del = Arc::clone(&pt);
+    let p_bw = Arc::clone(&pt);
+    let p_tx = Arc::clone(&pt);
+    contracts::test_support::HookedTable::new(pt.inner.clone())
+        .on_put(move |port, req| {
+            let _g = p_put.flush_lock.lock();
+            let res = port.put_item(req)?;
+            p_put.flush();
+            Ok(res)
+        })
+        .on_update(move |port, req| {
+            let _g = p_upd.flush_lock.lock();
+            let res = port.update_item(req)?;
+            p_upd.flush();
+            Ok(res)
+        })
+        .on_delete(move |port, req| {
+            let _g = p_del.flush_lock.lock();
+            let res = port.delete_item(req)?;
+            p_del.flush();
+            Ok(res)
+        })
+        .on_batch_write(move |port, req| {
+            let _g = p_bw.flush_lock.lock();
+            let res = port.batch_write(req)?;
+            p_bw.flush();
+            Ok(res)
+        })
+        .on_transact_write(move |port, req| {
+            let _g = p_tx.flush_lock.lock();
+            let res = port.transact_write(req)?;
+            p_tx.flush();
+            Ok(res)
+        })
+        .platform_client(Arc::clone(&pt.inner))
 }
 
 pub fn ctl(t: &PlatformTableClient) -> (u64, u64) {

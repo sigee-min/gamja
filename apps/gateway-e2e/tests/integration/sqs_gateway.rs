@@ -904,25 +904,21 @@ struct FaultableAuthTable {
     fail_authz_detail: Mutex<Option<&'static str>>,
 }
 
-impl contracts::test_support::TestTablePort for FaultableAuthTable {
-    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-        Some(self.inner.as_ref())
-    }
-
-    fn get_item(
-        &self,
-        req: &contracts::table::GetItemReq,
-    ) -> model::Result<contracts::table::GetItemResp> {
-        if let Some(detail) = *self.fail_authz_detail.lock()
-            && *self.sessions_table.lock() != Some(req.table_id)
-        {
-            return Err(model::Error::ResourceExhausted(detail.into()));
-        }
-        contracts::table::TablePort::get_item(self.inner.as_ref(), req)
+impl FaultableAuthTable {
+    fn client(self: &Arc<Self>) -> contracts::table::PlatformTableClient {
+        let s = Arc::clone(self);
+        contracts::test_support::HookedTable::new(self.inner.clone())
+            .on_get(move |port, req| {
+                if let Some(detail) = *s.fail_authz_detail.lock()
+                    && *s.sessions_table.lock() != Some(req.table_id)
+                {
+                    return Err(model::Error::ResourceExhausted(detail.into()));
+                }
+                port.get_item(req)
+            })
+            .platform_client(Arc::clone(&self.inner))
     }
 }
-contracts::impl_table_port!(FaultableAuthTable);
-contracts::reject_vector_search!(FaultableAuthTable);
 
 struct AuthzHarness {
     backend: Arc<RealSqsBackend>,
@@ -958,8 +954,7 @@ impl AuthzHarness {
             sessions_table: Mutex::new(None),
             fail_authz_detail: Mutex::new(None),
         });
-        let tables = contracts::table::PlatformTableClient::new(auth_table.clone(), inner.clone())
-            .with_directory(inner);
+        let tables = auth_table.client();
         let (authority, all_ak, all_sk) = make_sqs_test_authority_with_tables(tables.clone()).await;
         let sessions_tid = tables
             .ensure_table(&contracts::table::platform_specs::auth_sessions_spec())

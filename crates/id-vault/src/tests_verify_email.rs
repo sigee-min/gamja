@@ -12,9 +12,9 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use contracts::table::{
-    GetItemReq, GetItemResp, PutItemReq, PutItemResp, TableId, TablePort, TransactWriteReq,
-    TransactWriteResp,
+use contracts::{
+    table::{TableId, TablePort},
+    test_support::HookedTable,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
@@ -93,64 +93,65 @@ impl BarrierTablePort {
     fn put_conflicts(&self) -> usize {
         self.put_conflicts.load(Ordering::SeqCst)
     }
-}
 
-impl contracts::test_support::TestTablePort for BarrierTablePort {
-    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-        Some(self.inner.as_ref())
-    }
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        if req.table_id == self.target_table {
-            self.pause_before_write();
-        }
-        let res = self.inner.put_item(req);
-        if req.table_id == self.target_table && matches!(res, Err(Error::Conflict(_))) {
-            self.put_conflicts.fetch_add(1, Ordering::SeqCst);
-        }
-        res
-    }
-
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        let res = self.inner.get_item(req);
-        if req.table_id == self.target_table {
-            let barriers = {
-                let mut guard = self.get_barrier.lock();
-                if let Some(gb) = guard.as_mut() {
-                    let pair = (Arc::clone(&gb.first), gb.release.clone());
-                    gb.remaining -= 1;
-                    if gb.remaining == 0 {
-                        *guard = None;
+    fn table_port(self: &Arc<Self>) -> Arc<dyn TablePort> {
+        let s_put = Arc::clone(self);
+        let s_get = Arc::clone(self);
+        let s_tx = Arc::clone(self);
+        Arc::new(
+            HookedTable::new(Arc::clone(&self.inner))
+                .on_put(move |port, req| {
+                    if req.table_id == s_put.target_table {
+                        s_put.pause_before_write();
                     }
-                    Some(pair)
-                } else {
-                    None
-                }
-            };
-            if let Some((b1, b2)) = barriers {
-                b1.wait();
-                if let Some(release) = b2 {
-                    release.wait();
-                }
-            }
-        }
-        res
-    }
-
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        if req
-            .items
-            .iter()
-            .any(|action| action.table_id() == self.target_table)
-        {
-            self.pause_before_write();
-            if let Some(err) = self.transaction_failure.lock().take() {
-                return Err(err);
-            }
-        }
-        self.inner.transact_write(req)
+                    let res = port.put_item(req);
+                    if req.table_id == s_put.target_table && matches!(res, Err(Error::Conflict(_)))
+                    {
+                        s_put.put_conflicts.fetch_add(1, Ordering::SeqCst);
+                    }
+                    res
+                })
+                .on_get(move |port, req| {
+                    let res = port.get_item(req);
+                    if req.table_id == s_get.target_table {
+                        let barriers = {
+                            let mut guard = s_get.get_barrier.lock();
+                            if let Some(gb) = guard.as_mut() {
+                                let pair = (Arc::clone(&gb.first), gb.release.clone());
+                                gb.remaining -= 1;
+                                if gb.remaining == 0 {
+                                    *guard = None;
+                                }
+                                Some(pair)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((b1, b2)) = barriers {
+                            b1.wait();
+                            if let Some(release) = b2 {
+                                release.wait();
+                            }
+                        }
+                    }
+                    res
+                })
+                .on_transact_write(move |port, req| {
+                    if req
+                        .items
+                        .iter()
+                        .any(|action| action.table_id() == s_tx.target_table)
+                    {
+                        s_tx.pause_before_write();
+                        if let Some(err) = s_tx.transaction_failure.lock().take() {
+                            return Err(err);
+                        }
+                    }
+                    port.transact_write(req)
+                }),
+        )
     }
 }
-contracts::test_support::impl_table_port!(BarrierTablePort);
 
 fn extract_otp(mail_body: &str) -> String {
     mail_body
@@ -210,10 +211,7 @@ async fn concurrent_invalid_attempts_enforce_attempt_limit_under_cas_conflicts()
         Arc::clone(&h.engine) as Arc<dyn TablePort>,
         h.svc.store.ids.idp_tokens,
     ));
-    let vstore = VaultStore::new(
-        Arc::clone(&barrier_port) as Arc<dyn TablePort>,
-        h.svc.store.ids,
-    );
+    let vstore = VaultStore::new(barrier_port.table_port(), h.svc.store.ids);
     let verifier = Arc::new(EmailVerifier::new(
         vstore,
         h.svc.dir.clone(),
@@ -294,10 +292,7 @@ async fn stale_invalid_attempt_stops_when_challenge_is_replaced() -> Result<()> 
         Arc::clone(&h.engine) as Arc<dyn TablePort>,
         h.svc.store.ids.idp_tokens,
     ));
-    let vstore = VaultStore::new(
-        Arc::clone(&barrier_port) as Arc<dyn TablePort>,
-        h.svc.store.ids,
-    );
+    let vstore = VaultStore::new(barrier_port.table_port(), h.svc.store.ids);
     let verifier = Arc::new(EmailVerifier::new(
         vstore,
         h.svc.dir.clone(),
@@ -598,7 +593,7 @@ async fn paused_send_cannot_overwrite_a_newer_challenge() -> Result<()> {
     let (ready, paused) = mpsc::channel();
     let (resume, release) = mpsc::channel();
     *port.before_write.lock() = Some((ready, release));
-    let store = VaultStore::new(port, h.svc.store.ids);
+    let store = VaultStore::new(port.table_port(), h.svc.store.ids);
     let mut dir = h.svc.dir.clone();
     dir.store = store.clone();
     let verifier = EmailVerifier::new(

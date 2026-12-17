@@ -30,10 +30,7 @@ use std::{
 use bytes::Bytes;
 use contracts::{
     ObjectPublication, ObjectService,
-    table::{
-        AttributeValue, BatchGetReq, BatchGetResp, GetItemReq, GetItemResp, PlatformTableClient,
-        QueryReq, QueryResp, TablePort, TransactWriteAction, TransactWriteReq,
-    },
+    table::{AttributeValue, PlatformTableClient, TransactWriteAction, TransactWriteReq},
     test_support::{MemObjects, MemTable},
 };
 use http_body_util::{BodyExt, Full};
@@ -140,53 +137,51 @@ struct ReadPause {
 struct CountingTable {
     policy_pause: Mutex<Option<ReadPause>>,
     reads: AtomicU64,
-    inner: MemTable,
-}
-impl contracts::test_support::TestTablePort for CountingTable {
-    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-        Some(&self.inner)
-    }
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        self.inner.get_item(req)
-    }
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        self.inner.query(req)
-    }
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        self.inner.batch_get(req)
-    }
-}
-impl TablePort for CountingTable {
-    contracts::test_support::impl_table_port!();
-    fn batch_get_snapshot(
-        &self,
-        entry: &contracts::table::BatchGetTableKeys,
-    ) -> Result<BatchGetResp> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        let response = self.inner.batch_get_snapshot(entry)?;
-        if response
-            .tables
-            .iter()
-            .flat_map(|table| &table.items)
-            .any(|row| {
-                matches!(row.get("val"), Some(AttributeValue::B(raw))
-                if serde_json::from_slice::<auth::authz::ResourcePolicyRecord>(raw).is_ok())
-            })
-        {
-            let pause = self.policy_pause.lock().unwrap().take();
-            if let Some(pause) = pause {
-                pause.started.send(()).unwrap();
-                pause.resume.recv().unwrap();
-            }
-        }
-        Ok(response)
-    }
+    inner: Arc<MemTable>,
 }
 
-contracts::delegate_table_metadata!(CountingTable, inner);
+impl CountingTable {
+    fn into_client(self: &Arc<Self>) -> PlatformTableClient {
+        let s_get = Arc::clone(self);
+        let s_q = Arc::clone(self);
+        let s_bg = Arc::clone(self);
+        let s_snap = Arc::clone(self);
+        contracts::test_support::HookedTable::new(self.inner.clone())
+            .on_get(move |port, req| {
+                s_get.reads.fetch_add(1, Ordering::SeqCst);
+                port.get_item(req)
+            })
+            .on_query(move |port, req| {
+                s_q.reads.fetch_add(1, Ordering::SeqCst);
+                port.query(req)
+            })
+            .on_batch_get(move |port, req| {
+                s_bg.reads.fetch_add(1, Ordering::SeqCst);
+                port.batch_get(req)
+            })
+            .on_batch_get_snapshot(move |port, entry| {
+                s_snap.reads.fetch_add(1, Ordering::SeqCst);
+                let response = port.batch_get_snapshot(entry)?;
+                if response
+                    .tables
+                    .iter()
+                    .flat_map(|table| &table.items)
+                    .any(|row| {
+                        matches!(row.get("val"), Some(AttributeValue::B(raw))
+                        if serde_json::from_slice::<auth::authz::ResourcePolicyRecord>(raw).is_ok())
+                    })
+                {
+                    let pause = s_snap.policy_pause.lock().unwrap().take();
+                    if let Some(pause) = pause {
+                        pause.started.send(()).unwrap();
+                        pause.resume.recv().unwrap();
+                    }
+                }
+                Ok(response)
+            })
+            .platform_client(Arc::clone(&self.inner))
+    }
+}
 
 fn memory_persistent_state() -> PersistentState {
     PersistentState {

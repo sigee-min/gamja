@@ -1196,128 +1196,27 @@ mod tests {
 
     #[derive(Default)]
     struct RoleLookupProbeTable {
-        inner: CountingMemTable,
+        inner: Arc<CountingMemTable>,
         on_get_item: parking_lot::Mutex<Option<GetItemHook>>,
     }
 
     impl RoleLookupProbeTable {
         fn into_client(self: &Arc<Self>) -> contracts::table::PlatformTableClient {
-            contracts::table::PlatformTableClient::from_unified(Arc::clone(self))
+            let probe = Arc::clone(self);
+            contracts::test_support::HookedTable::new(Arc::new(self.inner.table_port()))
+                .on_get(move |port, req| {
+                    let hook = probe.on_get_item.lock().clone();
+                    if let Some(hook) = hook {
+                        let key_repr = format!("{:?}", req.key);
+                        hook(&key_repr)?;
+                    }
+                    port.get_item(req)
+                })
+                .platform_client(Arc::clone(&self.inner.inner))
         }
 
         fn set_get_item_hook(&self, hook: Option<GetItemHook>) {
             *self.on_get_item.lock() = hook;
-        }
-    }
-
-    impl contracts::table::TablePort for RoleLookupProbeTable {
-        fn put_item(
-            &self,
-            req: &contracts::table::PutItemReq,
-        ) -> Result<contracts::table::PutItemResp> {
-            self.inner.put_item(req)
-        }
-        fn get_item(
-            &self,
-            req: &contracts::table::GetItemReq,
-        ) -> Result<contracts::table::GetItemResp> {
-            let hook = self.on_get_item.lock().clone();
-            if let Some(hook) = hook {
-                let key_repr = format!("{:?}", req.key);
-                hook(&key_repr)?;
-            }
-            self.inner.get_item(req)
-        }
-        fn update_item(
-            &self,
-            req: &contracts::table::UpdateItemReq,
-        ) -> Result<contracts::table::UpdateItemResp> {
-            self.inner.update_item(req)
-        }
-        fn delete_item(
-            &self,
-            req: &contracts::table::DeleteItemReq,
-        ) -> Result<contracts::table::DeleteItemResp> {
-            self.inner.delete_item(req)
-        }
-        fn query(&self, req: &contracts::table::QueryReq) -> Result<contracts::table::QueryResp> {
-            self.inner.query(req)
-        }
-        fn batch_get(
-            &self,
-            req: &contracts::table::BatchGetReq,
-        ) -> Result<contracts::table::BatchGetResp> {
-            self.inner.batch_get(req)
-        }
-        fn batch_write(
-            &self,
-            req: &contracts::table::BatchWriteReq,
-        ) -> Result<contracts::table::BatchWriteResp> {
-            self.inner.batch_write(req)
-        }
-        fn transact_write(
-            &self,
-            req: &contracts::table::TransactWriteReq,
-        ) -> Result<contracts::table::TransactWriteResp> {
-            self.inner.transact_write(req)
-        }
-        fn prepare_transact_item(
-            &self,
-            req: &contracts::table::PrepareTransactReq,
-        ) -> Result<contracts::table::PrepareTransactResp> {
-            self.inner.prepare_transact_item(req)
-        }
-        fn commit_transact(&self, req: &contracts::table::CommitTransactReq) -> Result<()> {
-            self.inner.commit_transact(req)
-        }
-        fn abort_transact(&self, req: &contracts::table::AbortTransactReq) -> Result<()> {
-            self.inner.abort_transact(req)
-        }
-        fn table_metrics(
-            &self,
-            table_id: contracts::table::TableId,
-        ) -> Result<contracts::table::TableMetricsSnapshot> {
-            self.inner.table_metrics(table_id)
-        }
-    }
-
-    impl contracts::table::PartitionDirectoryPort for RoleLookupProbeTable {
-        fn get_table_schema(
-            &self,
-            table_id: contracts::table::TableId,
-        ) -> Result<contracts::table::TableSchema> {
-            self.inner.get_table_schema(table_id)
-        }
-        fn get_table_schema_by_name(
-            &self,
-            name: &contracts::table::TableName,
-        ) -> Result<contracts::table::TableSchema> {
-            self.inner.get_table_schema_by_name(name)
-        }
-        fn get_directory(
-            &self,
-            table_id: contracts::table::TableId,
-        ) -> Result<contracts::table::PartitionDirectorySnapshot> {
-            self.inner.get_directory(table_id)
-        }
-        fn route_key(
-            &self,
-            table_id: contracts::table::TableId,
-            pk_bytes: &[u8],
-        ) -> Result<contracts::table::PartitionRange> {
-            self.inner.route_key(table_id, pk_bytes)
-        }
-        fn is_platform_managed_table(&self, table_id: contracts::table::TableId) -> Option<bool> {
-            self.inner.is_platform_managed_table(table_id)
-        }
-    }
-
-    impl contracts::table::PlatformTableEnsurePort for RoleLookupProbeTable {
-        fn ensure_platform_tables(
-            &self,
-            req: &contracts::table::EnsurePlatformTablesRequest,
-        ) -> Result<contracts::table::EnsurePlatformTablesReply> {
-            self.inner.ensure_platform_tables(req)
         }
     }
 

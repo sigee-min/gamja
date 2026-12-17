@@ -707,11 +707,7 @@ mod tests {
         let fx = setup_fixture().await?;
         let mut seed_cfg = auth::Config::new("http://127.0.0.1:8080")?;
         seed_cfg.network.allow_insecure_loopback = true;
-        let seeder = Authority::new(
-            PlatformTableClient::from_unified(Arc::clone(&fx.shield_table)),
-            seed_cfg,
-        )
-        .await?;
+        let seeder = Authority::new(fx.shield_table.into_client(), seed_cfg).await?;
         let allow_policy = r#"{
             "Version": "2012-10-17",
             "Statement": [

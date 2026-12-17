@@ -1,7 +1,7 @@
 use crate::support::*;
 use contracts::{
     ObjectService,
-    table::{KeyScalar, PlatformTableClient, TablePort, UpdateItemReq, UpdateItemResp},
+    table::{KeyScalar, PlatformTableClient},
     test_support::MemTable,
 };
 use model::*;
@@ -361,32 +361,22 @@ async fn multi_chunk_patch_compose_reads_zero_payload_bytes_and_rejects_bad_dige
 
 #[tokio::test]
 async fn concurrent_patch_appends_across_repos_batch_control_cas() {
-    #[derive(Default)]
-    struct CountingTables {
-        inner: MemTable,
-        control_applies: AtomicUsize,
-    }
-    impl contracts::test_support::TestTablePort for CountingTables {
-        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-            Some(&self.inner)
-        }
-        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-            if matches!(&req.key.pk, KeyScalar::String(k) if k.starts_with("quota#")) {
-                self.control_applies.fetch_add(1, Ordering::Relaxed);
-            }
-            self.inner.update_item(req)
-        }
-    }
-    contracts::test_support::impl_table_port!(CountingTables);
-    contracts::delegate_table_metadata!(CountingTables, inner);
-
     let dir = tempfile::tempdir().unwrap();
     let p = pool(&dir.path().join("spool-cas.img"));
     let objs: Arc<dyn ObjectService> = Arc::new(HookObjects::new(
         p.tenant_protocol_objects("spool-cas-blobs").unwrap(),
     ));
-    let recs = Arc::new(CountingTables::default());
-    let client = PlatformTableClient::from_unified(Arc::clone(&recs));
+    let mem = Arc::new(MemTable::new());
+    let control_applies = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&control_applies);
+    let client = contracts::test_support::HookedTable::new(mem.clone())
+        .on_update(move |port, req| {
+            if matches!(&req.key.pk, KeyScalar::String(k) if k.starts_with("quota#")) {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            port.update_item(req)
+        })
+        .platform_client(mem);
     let srv = Running::with_stores(objs, client.clone(), |_| {}).await;
 
     let mut uploads = Vec::new();
@@ -395,7 +385,7 @@ async fn concurrent_patch_appends_across_repos_batch_control_cas() {
         let body = pattern(256 * 1024, 100 + i);
         uploads.push((i, loc, body));
     }
-    let baseline_control_applies = recs.control_applies.load(Ordering::Relaxed);
+    let baseline_control_applies = control_applies.load(Ordering::Relaxed);
 
     let mut patch_futs = Vec::new();
     let addr = srv.address;
@@ -422,8 +412,7 @@ async fn concurrent_patch_appends_across_repos_batch_control_cas() {
     }
     futures_util::future::join_all(patch_futs).await;
 
-    let patch_control_applies =
-        recs.control_applies.load(Ordering::Relaxed) - baseline_control_applies;
+    let patch_control_applies = control_applies.load(Ordering::Relaxed) - baseline_control_applies;
     assert!(
         patch_control_applies <= 2,
         "expected batched spool lease to issue <= 2 control CAS ops across 32 PATCH chunks, got {patch_control_applies}"

@@ -298,8 +298,8 @@ mod tests {
     use crate::data_api::error::DataApiErrorKind;
     use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
     use contracts::{
-        table::{GetItemReq, GetItemResp, PlatformTableClient, TableId, TablePort, platform_specs},
-        test_support::{MemTable, TestTablePort},
+        table::{TableId, platform_specs},
+        test_support::MemTable,
     };
     use http::{HeaderMap, HeaderValue, StatusCode};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -377,41 +377,27 @@ mod tests {
             DataApiErrorKind::AccessDeniedException
         );
 
-        struct FaultableAuthTable {
-            inner: Arc<MemTable>,
-            sessions_table: parking_lot::Mutex<Option<TableId>>,
-            fail_authz_reads: AtomicBool,
-        }
-        impl TestTablePort for FaultableAuthTable {
-            fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-                Some(self.inner.as_ref())
-            }
-            fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
-                if self.fail_authz_reads.load(Ordering::Acquire)
-                    && *self.sessions_table.lock() != Some(req.table_id)
-                {
+        let inner = Arc::new(MemTable::new());
+        let sessions_table: Arc<parking_lot::Mutex<Option<TableId>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let fail_authz_reads = Arc::new(AtomicBool::new(false));
+        let sess_hook = Arc::clone(&sessions_table);
+        let fail_hook = Arc::clone(&fail_authz_reads);
+        let tables = contracts::test_support::HookedTable::new(inner.clone())
+            .on_get(move |port, req| {
+                if fail_hook.load(Ordering::Acquire) && *sess_hook.lock() != Some(req.table_id) {
                     return Err(model::Error::ResourceExhausted(SECRET.into()));
                 }
-                self.inner.get_item(req)
-            }
-        }
-        contracts::impl_table_port!(FaultableAuthTable);
-        contracts::reject_vector_search!(FaultableAuthTable);
-
-        let inner = Arc::new(MemTable::new());
-        let raw = Arc::new(FaultableAuthTable {
-            inner: Arc::clone(&inner),
-            sessions_table: parking_lot::Mutex::new(None),
-            fail_authz_reads: AtomicBool::new(false),
-        });
-        let tables = PlatformTableClient::new(raw.clone(), inner.clone()).with_directory(inner);
+                port.get_item(req)
+            })
+            .platform_client(inner);
         let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
         cfg.network.allow_insecure_loopback = true;
         let authority = auth::Authority::new(tables.clone(), cfg).await.unwrap();
         let sessions_tid = tables
             .ensure_table(&platform_specs::auth_sessions_spec())
             .unwrap();
-        *raw.sessions_table.lock() = Some(sessions_tid);
+        *sessions_table.lock() = Some(sessions_tid);
 
         let allow_key = authority
             .create_static_key_as_root(auth::static_key::CreateStaticKeyRequest {
@@ -450,7 +436,7 @@ mod tests {
         );
         let resource_arn = "arn:gamja:rdb:us-east-1:root:cluster:default";
 
-        raw.fail_authz_reads.store(true, Ordering::Release);
+        fail_authz_reads.store(true, Ordering::Release);
         authority.authorizer().invalidate_cache();
         let backend_err = verifier
             .verify_and_authorize_outcome(
@@ -477,7 +463,7 @@ mod tests {
         assert_eq!(backend_err.message, AUTHZ_BACKEND_ERROR_MSG);
         assert!(!backend_err.message.contains(SECRET));
 
-        raw.fail_authz_reads.store(false, Ordering::Release);
+        fail_authz_reads.store(false, Ordering::Release);
         let outcome = verifier
             .verify_and_authorize_outcome(
                 SigV4Request {

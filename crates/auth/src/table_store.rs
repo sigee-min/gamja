@@ -11,7 +11,7 @@ use contracts::table::{
     platform_specs::{auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec},
 };
 #[cfg(test)]
-use contracts::table::{PutItemReq, ReturnValues, TransactWriteReq};
+use contracts::table::{PutItemReq, ReturnValues};
 use model::{ChunkId, Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 

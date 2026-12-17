@@ -103,11 +103,11 @@ const NEW: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Pri
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recreation_before_epoch_sync_fences_hits_fills_and_delayed_writes() -> Result<()> {
     let counted = Arc::new(CountingTable {
-        inner: MemTable::new(),
+        inner: Arc::new(MemTable::new()),
         policy_pause: Mutex::default(),
         reads: AtomicU64::default(),
     });
-    let tables = PlatformTableClient::from_unified(counted.clone());
+    let tables = counted.into_client();
     let a = gateway_auth(&tables);
     let b = gateway_auth(&tables);
     let dir = Arc::new(Catalog::default());

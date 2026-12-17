@@ -260,108 +260,35 @@ impl ExpiringTablePort {
     fn snapshot_rows(
         &self,
     ) -> std::collections::BTreeMap<contracts::table::TableId, Vec<contracts::table::Item>> {
-        use contracts::table::TableScanPort as _;
-        self.table
-            .list_tables()
-            .into_iter()
-            .map(|schema| {
-                let mut items = Vec::new();
-                let mut cursor = None;
-                loop {
-                    let resp = self
-                        .table
-                        .scan(&contracts::table::ScanReq {
-                            table_id: schema.id,
-                            index_name: None,
-                            filter: None,
-                            projection_expr: None,
-                            expr_attr_names: Default::default(),
-                            consistent_read: true,
-                            limit: 1024,
-                            exclusive_start_key: cursor,
-                            segment: 0,
-                            total_segments: 1,
-                        })
-                        .unwrap();
-                    items.extend(resp.items);
-                    cursor = resp.last_evaluated_key;
-                    if cursor.is_none() {
-                        break;
+        self.table.snapshot_rows()
+    }
+
+    fn table_port(self: &Arc<Self>) -> Arc<dyn contracts::table::TablePort> {
+        let s = Arc::clone(self);
+        Arc::new(
+            contracts::test_support::HookedTable::new(self.table.clone()).on_transact_write_before(
+                move |port, req, before| {
+                    let mut decision_ms = model::time::now_ms();
+                    let is_engine_state = matches!(
+                        req.items.last().map(Arc::as_ref),
+                        Some(contracts::table::TransactWriteAction::Put { item, .. })
+                            if matches!(
+                                item.get("state_key"),
+                                Some(contracts::table::AttributeValue::S(k)) if k == "engine-state"
+                            )
+                    );
+                    if is_engine_state && s.expire_snapshot.swap(false, Ordering::AcqRel) {
+                        assert!(decision_ms < before);
+                        decision_ms = before;
                     }
-                }
-                (schema.id, items)
-            })
-            .collect()
-    }
-}
-
-impl contracts::test_support::TestTablePort for ExpiringTablePort {
-    fn unexpected_call(&self) -> model::Error {
-        model::Error::NotFound
-    }
-    fn put_item(
-        &self,
-        req: &contracts::table::PutItemReq,
-    ) -> Result<contracts::table::PutItemResp> {
-        contracts::table::TablePort::put_item(self.table.as_ref(), req)
-    }
-    fn get_item(
-        &self,
-        req: &contracts::table::GetItemReq,
-    ) -> Result<contracts::table::GetItemResp> {
-        contracts::table::TablePort::get_item(self.table.as_ref(), req)
-    }
-    fn delete_item(
-        &self,
-        req: &contracts::table::DeleteItemReq,
-    ) -> Result<contracts::table::DeleteItemResp> {
-        contracts::table::TablePort::delete_item(self.table.as_ref(), req)
-    }
-    fn transact_write(
-        &self,
-        req: &contracts::table::TransactWriteReq,
-    ) -> Result<contracts::table::TransactWriteResp> {
-        contracts::table::TablePort::transact_write(self.table.as_ref(), req)
-    }
-    fn commit_transact(&self, req: &contracts::table::CommitTransactReq) -> Result<()> {
-        contracts::table::TablePort::commit_transact(self.table.as_ref(), req)
-    }
-    fn abort_transact(&self, req: &contracts::table::AbortTransactReq) -> Result<()> {
-        contracts::table::TablePort::abort_transact(self.table.as_ref(), req)
-    }
-    fn table_metrics(
-        &self,
-        table_id: contracts::table::TableId,
-    ) -> Result<contracts::table::TableMetricsSnapshot> {
-        contracts::table::TablePort::table_metrics(self.table.as_ref(), table_id)
-    }
-}
-
-impl contracts::table::TablePort for ExpiringTablePort {
-    contracts::test_support::impl_table_port!();
-    fn transact_write_before(
-        &self,
-        req: &contracts::table::TransactWriteReq,
-        before: u64,
-    ) -> Result<()> {
-        let mut decision_ms = model::time::now_ms();
-        let is_engine_state = matches!(
-            req.items.last().map(Arc::as_ref),
-            Some(contracts::table::TransactWriteAction::Put { item, .. })
-                if matches!(
-                    item.get("state_key"),
-                    Some(contracts::table::AttributeValue::S(k)) if k == "engine-state"
-                )
-        );
-        if is_engine_state && self.expire_snapshot.swap(false, Ordering::AcqRel) {
-            assert!(decision_ms < before);
-            decision_ms = before;
-        }
-        if decision_ms >= before {
-            return Err(model::Error::Conflict("decision expired".into()));
-        }
-        contracts::table::TablePort::transact_write(self.table.as_ref(), req)?;
-        Ok(())
+                    if decision_ms >= before {
+                        return Err(model::Error::Conflict("decision expired".into()));
+                    }
+                    port.transact_write(req)?;
+                    Ok(())
+                },
+            ),
+        )
     }
 }
 
@@ -467,7 +394,7 @@ fn start_mock_controller(
     let agent_srv = start_multiplex_tls(
         ServerConfig::mtls(lo0()),
         MultiplexServices::default().with_table(
-            TableServices::new(table_agent.clone())
+            TableServices::new(table_agent.table_port())
                 .with_directory(table_agent.table.clone())
                 .with_platform_ensure(table_agent.table.clone()),
         ),

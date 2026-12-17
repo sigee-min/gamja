@@ -9,15 +9,10 @@ use crate::{
 };
 use contracts::{
     table::{
-        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, KeyScalar, PartitionDirectoryPort,
-        PartitionDirectorySnapshot, PartitionRange, PlatformTableClient, PlatformTableEnsurePort,
-        PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteAction,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        DeleteItemReq, EnsurePlatformTablesRequest, KeyScalar, PlatformTableClient,
+        PlatformTableEnsurePort, PutItemReq, TableId, TablePort, TransactWriteAction,
     },
-    test_support::MemTable,
+    test_support::{HookedTable, MemTable},
 };
 use http::Method;
 use http_body_util::BodyExt;
@@ -354,115 +349,60 @@ type BeforeCredential = (String, Box<dyn FnOnce() + Send>);
 
 struct ConflictInjectingTable {
     before_credential: parking_lot::Mutex<Option<BeforeCredential>>,
-    inner: MemTable,
+    inner: Arc<MemTable>,
     conflicts_remaining: AtomicUsize,
 }
 
 impl ConflictInjectingTable {
     fn new(conflicts: usize) -> Self {
         Self {
-            inner: MemTable::new(),
+            inner: Arc::new(MemTable::new()),
             conflicts_remaining: AtomicUsize::new(conflicts),
             before_credential: parking_lot::Mutex::new(None),
         }
     }
-}
 
-impl TablePort for ConflictInjectingTable {
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.inner.put_item(req)
-    }
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.inner.get_item(req)
-    }
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.inner.update_item(req)
-    }
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.inner.delete_item(req)
-    }
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.inner.query(req)
-    }
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.inner.batch_get(req)
-    }
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.inner.batch_write(req)
-    }
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        let touches_epoch = req.items.iter().any(|action| match action.as_ref() {
-            TransactWriteAction::Put { item, .. } => {
-                matches!(item.get("sk"), Some(contracts::table::AttributeValue::S(s)) if s == "revocation_epoch")
-            }
-            TransactWriteAction::Delete { key, .. } => {
-                matches!(key.sk, Some(KeyScalar::String(ref s)) if s == "revocation_epoch")
-            }
-            _ => false,
-        });
-        for action in &req.items {
-            if let TransactWriteAction::Put { item, .. } = action.as_ref()
-                && let Some(contracts::table::AttributeValue::S(key)) = item.get("full_key")
-                && key.starts_with(crate::sts::CREDENTIAL_PREFIX)
-            {
-                assert!(touches_epoch, "credential and epoch must commit together");
-                let hook = self
-                    .before_credential
-                    .lock()
-                    .take_if(|(target, _)| target == key);
-                if let Some((_, run)) = hook {
-                    run();
+    fn into_client(self: &Arc<Self>) -> PlatformTableClient {
+        let s = Arc::clone(self);
+        HookedTable::new(self.inner.clone())
+            .on_transact_write(move |port, req| {
+                let touches_epoch = req.items.iter().any(|action| match action.as_ref() {
+                    TransactWriteAction::Put { item, .. } => {
+                        matches!(item.get("sk"), Some(contracts::table::AttributeValue::S(s)) if s == "revocation_epoch")
+                    }
+                    TransactWriteAction::Delete { key, .. } => {
+                        matches!(key.sk, Some(KeyScalar::String(ref s)) if s == "revocation_epoch")
+                    }
+                    _ => false,
+                });
+                for action in &req.items {
+                    if let TransactWriteAction::Put { item, .. } = action.as_ref()
+                        && let Some(contracts::table::AttributeValue::S(key)) = item.get("full_key")
+                        && key.starts_with(crate::sts::CREDENTIAL_PREFIX)
+                    {
+                        assert!(touches_epoch, "credential and epoch must commit together");
+                        let hook = s
+                            .before_credential
+                            .lock()
+                            .take_if(|(target, _)| target == key);
+                        if let Some((_, run)) = hook {
+                            run();
+                        }
+                    }
                 }
-            }
-        }
-        if touches_epoch {
-            let prev = self.conflicts_remaining.load(Ordering::Acquire);
-            if prev > 0
-                && self
-                    .conflicts_remaining
-                    .compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                return Err(Error::Conflict("injected epoch CAS conflict".into()));
-            }
-        }
-        self.inner.transact_write(req)
-    }
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.inner.prepare_transact_item(req)
-    }
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.inner.commit_transact(req)
-    }
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.inner.abort_transact(req)
-    }
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.inner.table_metrics(table_id)
-    }
-}
-
-impl PartitionDirectoryPort for ConflictInjectingTable {
-    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-        self.inner.get_table_schema(table_id)
-    }
-    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        self.inner.get_table_schema_by_name(name)
-    }
-    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
-        self.inner.get_directory(table_id)
-    }
-    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
-        self.inner.route_key(table_id, pk_bytes)
-    }
-}
-
-impl PlatformTableEnsurePort for ConflictInjectingTable {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        self.inner.ensure_platform_tables(req)
+                if touches_epoch {
+                    let prev = s.conflicts_remaining.load(Ordering::Acquire);
+                    if prev > 0
+                        && s.conflicts_remaining
+                            .compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        return Err(Error::Conflict("injected epoch CAS conflict".into()));
+                    }
+                }
+                port.transact_write(req)
+            })
+            .platform_client(Arc::clone(&self.inner))
     }
 }
 
@@ -471,10 +411,7 @@ fn bump_revocation_epoch_fails_closed_on_cas_exhaustion_without_regressing_epoch
     use crate::table_store::AuthTableKind;
     // Bounded CAS retry succeeds when conflicts < DEFAULT_CAS_RETRIES.
     let raw_retry = Arc::new(ConflictInjectingTable::new(3));
-    let store_retry = AuthTable::new(
-        PlatformTableClient::from_unified(Arc::clone(&raw_retry)),
-        AuthTableKind::Sessions,
-    );
+    let store_retry = AuthTable::new(raw_retry.into_client(), AuthTableKind::Sessions);
     let next = bump_revocation_epoch_in_store(&store_retry, 0)?;
     assert_eq!(next, 1);
     assert_eq!(raw_retry.conflicts_remaining.load(Ordering::Acquire), 0);
@@ -482,10 +419,7 @@ fn bump_revocation_epoch_fails_closed_on_cas_exhaustion_without_regressing_epoch
     // When CAS conflicts exhaust DEFAULT_CAS_RETRIES, fail closed with ResourceExhausted
     // and never overwrite or regress an already-higher remote epoch.
     let raw_exhausted = Arc::new(ConflictInjectingTable::new(DEFAULT_CAS_RETRIES + 2));
-    let store_exhausted = AuthTable::new(
-        PlatformTableClient::from_unified(raw_exhausted),
-        AuthTableKind::Sessions,
-    );
+    let store_exhausted = AuthTable::new(raw_exhausted.into_client(), AuthTableKind::Sessions);
     store_exhausted.save(AUTH_REVOCATION_EPOCH_KEY, &20u64.to_be_bytes())?;
     assert!(matches!(
         bump_revocation_epoch_in_store(&store_exhausted, 12),
@@ -507,7 +441,7 @@ fn bump_revocation_epoch_fails_closed_on_cas_exhaustion_without_regressing_epoch
 /// Toggleable failing `TablePort` wrapper for deterministic fail-closed tests.
 struct ToggleFailTable {
     after_read: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    inner: MemTable,
+    inner: Arc<MemTable>,
     fail_reads: std::sync::atomic::AtomicBool,
     fail_table_reads: parking_lot::Mutex<Option<TableId>>,
     fail_inventory: std::sync::atomic::AtomicBool,
@@ -519,7 +453,7 @@ struct ToggleFailTable {
 impl ToggleFailTable {
     fn new() -> Self {
         Self {
-            inner: MemTable::new(),
+            inner: Arc::new(MemTable::new()),
             after_read: parking_lot::Mutex::new(None),
             fail_reads: std::sync::atomic::AtomicBool::new(false),
             fail_table_reads: parking_lot::Mutex::new(None),
@@ -528,6 +462,62 @@ impl ToggleFailTable {
             fail_delete_transact: std::sync::atomic::AtomicBool::new(false),
             non_consistent_or_gsi_queries: AtomicUsize::new(0),
         }
+    }
+
+    fn into_client(self: &Arc<Self>) -> PlatformTableClient {
+        let s_get = Arc::clone(self);
+        let s_q = Arc::clone(self);
+        let s_tx = Arc::clone(self);
+        let s_m = Arc::clone(self);
+        HookedTable::new(self.inner.clone())
+            .on_get(move |port, req| {
+                if s_get.should_fail_read(req.table_id)
+                    || (s_get.fail_registry_reads.load(Ordering::Acquire)
+                        && req.key.pk == KeyScalar::String("meta".into())
+                        && req.key.sk == Some(KeyScalar::String("local_idp_issuers".into())))
+                {
+                    return Err(Error::backend_message("injected live read outage"));
+                }
+                if !req.consistent_read {
+                    s_get
+                        .non_consistent_or_gsi_queries
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+                let reply = port.get_item(req)?;
+                let hook = s_get.after_read.lock().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+                Ok(reply)
+            })
+            .on_query(move |port, req| {
+                if s_q.should_fail_read(req.table_id) {
+                    return Err(Error::backend_message("injected live query outage"));
+                }
+                if !req.consistent_read || req.index_name.is_some() {
+                    s_q.non_consistent_or_gsi_queries
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+                port.query(req)
+            })
+            .on_transact_write(move |port, req| {
+                if s_tx.fail_delete_transact.load(Ordering::Acquire)
+                    && req
+                        .items
+                        .iter()
+                        .any(|item| matches!(item.as_ref(), TransactWriteAction::Delete { .. }))
+                {
+                    return Err(Error::backend_message("injected delete transact failure"));
+                }
+                port.transact_write(req)
+            })
+            .on_table_metrics(move |port, table_id| {
+                if s_m.fail_inventory.load(Ordering::Acquire) {
+                    return Err(Error::corruption("missing table counters"));
+                }
+                port.table_metrics(table_id)
+            })
+            .platform_client(Arc::clone(&self.inner))
     }
 
     fn set_fail_reads(&self, fail: bool) {
@@ -553,103 +543,6 @@ impl ToggleFailTable {
 
     fn should_fail_read(&self, table_id: TableId) -> bool {
         self.fail_reads.load(Ordering::Acquire) || *self.fail_table_reads.lock() == Some(table_id)
-    }
-}
-
-impl TablePort for ToggleFailTable {
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.inner.put_item(req)
-    }
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        if self.should_fail_read(req.table_id)
-            || (self.fail_registry_reads.load(Ordering::Acquire)
-                && req.key.pk == KeyScalar::String("meta".into())
-                && req.key.sk == Some(KeyScalar::String("local_idp_issuers".into())))
-        {
-            return Err(Error::backend_message("injected live read outage"));
-        }
-        if !req.consistent_read {
-            self.non_consistent_or_gsi_queries
-                .fetch_add(1, Ordering::AcqRel);
-        }
-        let reply = self.inner.get_item(req)?;
-        let hook = self.after_read.lock().take();
-        if let Some(hook) = hook {
-            hook();
-        }
-        Ok(reply)
-    }
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.inner.update_item(req)
-    }
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.inner.delete_item(req)
-    }
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        if self.should_fail_read(req.table_id) {
-            return Err(Error::backend_message("injected live query outage"));
-        }
-        if !req.consistent_read || req.index_name.is_some() {
-            self.non_consistent_or_gsi_queries
-                .fetch_add(1, Ordering::AcqRel);
-        }
-        self.inner.query(req)
-    }
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.inner.batch_get(req)
-    }
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.inner.batch_write(req)
-    }
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        if self.fail_delete_transact.load(Ordering::Acquire)
-            && req
-                .items
-                .iter()
-                .any(|item| matches!(item.as_ref(), TransactWriteAction::Delete { .. }))
-        {
-            return Err(Error::backend_message("injected delete transact failure"));
-        }
-        self.inner.transact_write(req)
-    }
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.inner.prepare_transact_item(req)
-    }
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.inner.commit_transact(req)
-    }
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.inner.abort_transact(req)
-    }
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        if self.fail_inventory.load(Ordering::Acquire) {
-            return Err(Error::corruption("missing table counters"));
-        }
-        self.inner.table_metrics(table_id)
-    }
-}
-
-impl PartitionDirectoryPort for ToggleFailTable {
-    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-        self.inner.get_table_schema(table_id)
-    }
-    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        self.inner.get_table_schema_by_name(name)
-    }
-    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
-        self.inner.get_directory(table_id)
-    }
-    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
-        self.inner.route_key(table_id, pk_bytes)
-    }
-}
-
-impl PlatformTableEnsurePort for ToggleFailTable {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        self.inner.ensure_platform_tables(req)
     }
 }
 
@@ -770,7 +663,7 @@ async fn live_control_plane_rejects_revoked_static_key_sts_and_quarantine_at_t0(
 async fn live_control_plane_fails_closed_on_store_error() -> Result<()> {
     let idp = MockOidcIdp::start().await;
     let raw = Arc::new(ToggleFailTable::new());
-    let client = PlatformTableClient::from_unified(Arc::clone(&raw));
+    let client = raw.into_client();
     let auth = build_authority(client.clone(), &idp).await;
     seed_revocation_role(&auth);
 
@@ -795,9 +688,10 @@ async fn live_control_plane_fails_closed_on_store_error() -> Result<()> {
         .access_key_id;
 
     // Ensure `_gamja.shield.quarantine` exists so `check_quarantine_live` reaches `get_item`.
-    raw.ensure_platform_tables(&EnsurePlatformTablesRequest {
-        tables: vec![contracts::table::platform_specs::shield_quarantine_spec()],
-    })?;
+    raw.inner
+        .ensure_platform_tables(&EnsurePlatformTablesRequest {
+            tables: vec![contracts::table::platform_specs::shield_quarantine_spec()],
+        })?;
 
     // Warm cache, then inject read failure.
     assert!(
@@ -826,7 +720,7 @@ async fn live_control_plane_fails_closed_on_store_error() -> Result<()> {
 async fn sync_fences_cold_oidc_loader_after_final_revision_read() -> Result<()> {
     let idp = MockOidcIdp::start().await;
     let table = Arc::new(ToggleFailTable::new());
-    let client = PlatformTableClient::from_unified(table.clone());
+    let client = table.into_client();
     let auth = build_authority(client.clone(), &idp).await;
     auth.sync_revocation_epoch()?;
     auth.idp_oidc.invalidate();
@@ -1054,7 +948,7 @@ async fn live_scim_directory_check_is_strongly_consistent_and_fails_closed_indep
 -> Result<()> {
     let idp = MockOidcIdp::start().await;
     let raw = Arc::new(ToggleFailTable::new());
-    let client = PlatformTableClient::from_unified(Arc::clone(&raw));
+    let client = raw.into_client();
     let console = build_authority(client.clone(), &idp).await;
     seed_revocation_role(&console);
     let gateway = build_authority(client.clone(), &idp).await;
@@ -1345,7 +1239,7 @@ async fn authz_epoch_monotonic_under_concurrent_mutation_and_sync_and_live_bypas
 async fn revoke_service_sts_credential_atomic_boundary_under_concurrent_refresh() -> Result<()> {
     let idp = MockOidcIdp::start().await;
     let raw = Arc::new(ToggleFailTable::new());
-    let client = PlatformTableClient::from_unified(Arc::clone(&raw));
+    let client = raw.into_client();
     let console = build_authority(client.clone(), &idp).await;
     let actor = ActorAuthority::root();
     console.authz_store().upsert_namespace(
@@ -1449,7 +1343,7 @@ async fn public_live_verify_sigv4_and_authorizer_enforce_live_quarantine_and_fai
 
     let idp = MockOidcIdp::start().await;
     let raw = Arc::new(ToggleFailTable::new());
-    let client = PlatformTableClient::from_unified(Arc::clone(&raw));
+    let client = raw.into_client();
     let console = build_authority(client.clone(), &idp).await;
     seed_revocation_role(&console);
     let gateway = build_authority(client.clone(), &idp).await;
@@ -1543,6 +1437,7 @@ async fn public_live_verify_sigv4_and_authorizer_enforce_live_quarantine_and_fai
     // gateway's local QuarantineSet.
     let q_spec = contracts::table::platform_specs::shield_quarantine_spec();
     let q_tid = raw
+        .inner
         .ensure_platform_tables(&EnsurePlatformTablesRequest {
             tables: vec![q_spec],
         })?
@@ -1557,9 +1452,10 @@ async fn public_live_verify_sigv4_and_authorizer_enforce_live_quarantine_and_fai
         "quarantined_by": "controller",
     }))
     .expect("valid quarantine record");
-    raw.transact_write(&contracts::shield::put_quarantine_record_transact(
-        q_tid, &rec, None,
-    )?)?;
+    raw.inner
+        .transact_write(&contracts::shield::put_quarantine_record_transact(
+            q_tid, &rec, None,
+        )?)?;
     assert!(!gateway.is_quarantined(principal.arn()));
 
     // 1. Public `verify_sigv4_session_live_at` MUST reject the quarantined identity at t = 0ms.
@@ -1638,7 +1534,7 @@ async fn live_scim_directory_lookup_rejects_unindexed_users_without_writes() -> 
 
     let idp = MockOidcIdp::start().await;
     let raw = Arc::new(ToggleFailTable::new());
-    let client = PlatformTableClient::from_unified(Arc::clone(&raw));
+    let client = raw.into_client();
 
     let dir_tid = client.ensure_table(&idp_directory_spec())?;
     let initial_console = build_authority(client.clone(), &idp).await;
@@ -1663,7 +1559,7 @@ async fn live_scim_directory_lookup_rejects_unindexed_users_without_writes() -> 
         .credentials
         .access_key_id;
 
-    assert_eq!(raw.table_metrics(dir_tid)?.item_count, 0);
+    assert_eq!(raw.inner.table_metrics(dir_tid)?.item_count, 0);
     raw.fail_inventory.store(true, Ordering::Release);
     assert!(matches!(
         initial_console
@@ -1672,11 +1568,11 @@ async fn live_scim_directory_lookup_rejects_unindexed_users_without_writes() -> 
         Err(Error::Corruption(_))
     ));
     assert!(matches!(
-        crate::scim::ensure_scim_lookup_index_ready(raw.as_ref(), dir_tid),
+        crate::scim::ensure_scim_lookup_index_ready(client.tables().as_ref(), dir_tid),
         Err(Error::Corruption(_))
     ));
     raw.fail_inventory.store(false, Ordering::Release);
-    assert_eq!(raw.table_metrics(dir_tid)?.item_count, 0);
+    assert_eq!(raw.inner.table_metrics(dir_tid)?.item_count, 0);
     // The next lookup must not reuse the previous empty inventory.
     let legacy_payload = serde_json::json!({
         "tenant": "root",
@@ -1689,7 +1585,7 @@ async fn live_scim_directory_lookup_rejects_unindexed_users_without_writes() -> 
         "updated_at_ms": 1000
     })
     .to_string();
-    raw.put_item(&PutItemReq {
+    raw.inner.put_item(&PutItemReq {
         table_id: dir_tid,
         item: BTreeMap::from([
             (
@@ -1723,7 +1619,7 @@ async fn live_scim_directory_lookup_rejects_unindexed_users_without_writes() -> 
     );
 
     raw.reset_query_audit();
-    let restarted = build_authority(client, &idp).await;
+    let restarted = build_authority(client.clone(), &idp).await;
     for authority in [&initial_console, &ro_gateway, &restarted] {
         assert!(
             authority
@@ -1732,9 +1628,11 @@ async fn live_scim_directory_lookup_rejects_unindexed_users_without_writes() -> 
                 .is_err()
         );
     }
-    assert!(crate::scim::ensure_scim_lookup_index_ready(raw.as_ref(), dir_tid).is_err());
+    assert!(
+        crate::scim::ensure_scim_lookup_index_ready(client.tables().as_ref(), dir_tid).is_err()
+    );
     assert_eq!(raw.non_consistent_or_gsi_queries(), 0);
-    assert_eq!(raw.table_metrics(dir_tid)?.item_count, 1);
+    assert_eq!(raw.inner.table_metrics(dir_tid)?.item_count, 1);
     Ok(())
 }
 
@@ -1743,7 +1641,7 @@ async fn current_directory_survives_restart_and_transactional_updates() -> Resul
     use contracts::table::{ReturnValues, TableKey, platform_specs::idp_directory_spec};
     let idp = MockOidcIdp::start().await;
     let raw = Arc::new(ToggleFailTable::new());
-    let client = PlatformTableClient::from_unified(raw.clone());
+    let client = raw.into_client();
     let console = build_authority(client.clone(), &idp).await;
     let (status, created) = scim_call(
         &console,
@@ -1762,12 +1660,12 @@ async fn current_directory_survives_restart_and_transactional_updates() -> Resul
         ..Default::default()
     };
     raw.reset_query_audit();
-    let restarted = build_authority(client, &idp).await;
+    let restarted = build_authority(client.clone(), &idp).await;
     let directory = &restarted.idp_directory;
     assert!(directory.lookup_user_live(&identity)?.unwrap().active);
     assert_eq!(raw.non_consistent_or_gsi_queries(), 0);
     // Ordinary updates still write every current key in the user transaction.
-    raw.delete_item(&DeleteItemReq {
+    raw.inner.delete_item(&DeleteItemReq {
         table_id: dir_tid,
         key: TableKey {
             pk: KeyScalar::String("SCIM_LOOKUP#EXT#alice".into()),
@@ -1790,7 +1688,7 @@ async fn current_directory_survives_restart_and_transactional_updates() -> Resul
 #[tokio::test]
 async fn revocation_sync_retries_registry_failure_at_the_same_epoch() -> Result<()> {
     let table = Arc::new(ToggleFailTable::new());
-    let client = PlatformTableClient::from_unified(Arc::clone(&table));
+    let client = table.into_client();
     let idp = MockOidcIdp::start().await;
     let writer = build_authority(client.clone(), &idp).await;
     let reader = build_authority(client, &idp).await;
@@ -1917,7 +1815,7 @@ mod bulk {
     #[tokio::test]
     async fn revision_conflicts_recheck_generation_issuer_and_missing_rows() -> Result<()> {
         let table = Arc::new(ConflictInjectingTable::new(0));
-        let client = PlatformTableClient::from_unified(table.clone());
+        let client = table.into_client();
         let auth = Authority::new(client, Config::new(ISSUER)?).await?;
         let original = records::encode(&alice())?;
         let epoch = auth.local_revocation_epoch();

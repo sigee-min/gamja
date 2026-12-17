@@ -279,88 +279,30 @@ pub(crate) mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    struct PaginatedOwnerTable {
-        inner: MemTable,
-        pages: usize,
-        trailing_cursor: bool,
-        queries: Arc<AtomicUsize>,
-    }
-
-    contracts::delegate_platform_ensure!(PaginatedOwnerTable, inner);
-
-    impl contracts::test_support::TestTablePort for PaginatedOwnerTable {
-        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-            Some(&self.inner)
-        }
-        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-            let kind = match req.key_condition.expr_attr_values.get(":k") {
-                Some(AttributeValue::S(k)) => k.as_str(),
-                _ => "unknown",
-            };
-            let page_idx = self.queries.fetch_add(1, Ordering::SeqCst);
-            let resource_id = format!("res-{page_idx:03}");
-            let mut item = Item::new();
-            item.insert("resource_kind".into(), AttributeValue::S(kind.into()));
-            item.insert("resource_id".into(), AttributeValue::S(resource_id.clone()));
-            let val = if kind == KIND_VOLUME_OWNER {
-                br#"{"owner":"owner-a"}"#.to_vec()
-            } else {
-                b"owner-a".to_vec()
-            };
-            item.insert("val".into(), AttributeValue::B(val));
-            let has_more = page_idx + 1 < self.pages || self.trailing_cursor;
-            let last_evaluated_key =
-                has_more.then(|| TableOwnerStateBackend::key(kind, &resource_id));
-            Ok(QueryResp {
-                items: vec![item],
-                last_evaluated_key,
-                scanned_count: 1,
-            })
-        }
-    }
-    contracts::test_support::impl_table_port!(PaginatedOwnerTable);
-
-    struct ScriptedOwnerTable {
-        inner: MemTable,
-        query_pages: Mutex<VecDeque<Result<QueryResp>>>,
-        get_responses: Mutex<VecDeque<Result<GetItemResp>>>,
-        queries: Arc<AtomicUsize>,
-    }
-
-    contracts::delegate_platform_ensure!(ScriptedOwnerTable, inner);
-
-    impl contracts::test_support::TestTablePort for ScriptedOwnerTable {
-        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-            Some(&self.inner)
-        }
-        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-            self.queries.fetch_add(1, Ordering::SeqCst);
-            if let Some(next) = self.query_pages.lock().pop_front() {
-                return next;
-            }
-            contracts::table::TablePort::query(&self.inner, req)
-        }
-        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-            if let Some(next) = self.get_responses.lock().pop_front() {
-                return next;
-            }
-            contracts::table::TablePort::get_item(&self.inner, req)
-        }
-    }
-    contracts::test_support::impl_table_port!(ScriptedOwnerTable);
-
     fn scripted_owner_backend(
         query_pages: Vec<Result<QueryResp>>,
         get_responses: Vec<Result<GetItemResp>>,
     ) -> (TableOwnerStateBackend, Arc<AtomicUsize>) {
         let queries = Arc::new(AtomicUsize::new(0));
-        let table = Arc::new(ScriptedOwnerTable {
-            inner: MemTable::new(),
-            query_pages: Mutex::new(query_pages.into()),
-            get_responses: Mutex::new(get_responses.into()),
-            queries: queries.clone(),
-        });
-        let client = PlatformTableClient::new(table.clone(), table);
+        let q_count = Arc::clone(&queries);
+        let query_pages = Mutex::new(VecDeque::from(query_pages));
+        let get_responses = Mutex::new(VecDeque::from(get_responses));
+        let mem = Arc::new(MemTable::new());
+        let client = contracts::test_support::HookedTable::new(mem.clone())
+            .on_query(move |port, req| {
+                q_count.fetch_add(1, Ordering::SeqCst);
+                if let Some(next) = query_pages.lock().pop_front() {
+                    return next;
+                }
+                port.query(req)
+            })
+            .on_get(move |port, req| {
+                if let Some(next) = get_responses.lock().pop_front() {
+                    return next;
+                }
+                port.get_item(req)
+            })
+            .platform_client(mem);
         (TableOwnerStateBackend::new(client), queries)
     }
 
@@ -393,13 +335,36 @@ pub(crate) mod tests {
         trailing_cursor: bool,
     ) -> (PlatformTableClient, Arc<AtomicUsize>) {
         let queries = Arc::new(AtomicUsize::new(0));
-        let table = Arc::new(PaginatedOwnerTable {
-            inner: MemTable::new(),
-            pages,
-            trailing_cursor,
-            queries: queries.clone(),
-        });
-        (PlatformTableClient::new(table.clone(), table), queries)
+        let q_count = Arc::clone(&queries);
+        let mem = Arc::new(MemTable::new());
+        let client = contracts::test_support::HookedTable::new(mem.clone())
+            .on_query(move |_, req| {
+                let kind = match req.key_condition.expr_attr_values.get(":k") {
+                    Some(AttributeValue::S(k)) => k.as_str(),
+                    _ => "unknown",
+                };
+                let page_idx = q_count.fetch_add(1, Ordering::SeqCst);
+                let resource_id = format!("res-{page_idx:03}");
+                let mut item = Item::new();
+                item.insert("resource_kind".into(), AttributeValue::S(kind.into()));
+                item.insert("resource_id".into(), AttributeValue::S(resource_id.clone()));
+                let val = if kind == KIND_VOLUME_OWNER {
+                    br#"{"owner":"owner-a"}"#.to_vec()
+                } else {
+                    b"owner-a".to_vec()
+                };
+                item.insert("val".into(), AttributeValue::B(val));
+                let has_more = page_idx + 1 < pages || trailing_cursor;
+                let last_evaluated_key =
+                    has_more.then(|| TableOwnerStateBackend::key(kind, &resource_id));
+                Ok(QueryResp {
+                    items: vec![item],
+                    last_evaluated_key,
+                    scanned_count: 1,
+                })
+            })
+            .platform_client(mem);
+        (client, queries)
     }
 
     #[test]

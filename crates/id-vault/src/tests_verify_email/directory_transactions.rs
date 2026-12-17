@@ -61,7 +61,7 @@ fn intercepted(h: &crate::tests::TestVaultHandle) -> (OidcIdp, Arc<BarrierTableP
         h.engine.clone(),
         h.svc.store.ids.idp_directory,
     ));
-    idp.store.table = port.clone();
+    idp.store.table = port.table_port();
     idp.dir.store = idp.store.clone();
     (idp, port)
 }
@@ -277,7 +277,7 @@ async fn competing_confirmations_commit_once() -> Result<()> {
         h.engine.clone(),
         h.svc.store.ids.idp_tokens,
     ));
-    let store = VaultStore::new(port.clone(), h.svc.store.ids);
+    let store = VaultStore::new(port.table_port(), h.svc.store.ids);
     let verifier = EmailVerifier::new(
         store,
         h.svc.dir.clone(),

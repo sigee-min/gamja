@@ -433,19 +433,19 @@ fn query_cursor_schema<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{
-        MapCluster, TestTablePort, impl_table_port, make_schema, split_dir, test_adm,
-    };
-    use contracts::table::{
-        AttributeType, AttributeValue, GlobalSecondaryIndex, KeyAttribute, KeyScalar, KeySchema,
-        PartitionId, Projection, QueryResp,
+    use crate::test_support::{MapCluster, make_schema, split_dir, test_adm};
+    use contracts::{
+        table::{
+            AttributeType, AttributeValue, GlobalSecondaryIndex, KeyAttribute, KeyScalar,
+            KeySchema, PartitionId, Projection, QueryResp,
+        },
+        test_support::HookedTable,
     };
     use serde_json::json;
     use std::collections::BTreeMap;
 
-    struct Index;
-    impl TestTablePort for Index {
-        fn query(&self, req: &QueryReq) -> model::Result<QueryResp> {
+    fn index_port() -> Arc<HookedTable> {
+        Arc::new(HookedTable::default().on_query(|_, req| {
             let ids = if req.scan_index_forward {
                 [1, 2, 3]
             } else {
@@ -468,9 +468,8 @@ mod tests {
                 last_evaluated_key: (page < 2).then(|| cursor(id)),
                 scanned_count: 1,
             })
-        }
+        }))
     }
-    impl_table_port!(Index, scan);
 
     #[test]
     fn query_round_trips_secondary_positions() {
@@ -504,7 +503,7 @@ mod tests {
             let exec = MapCluster::with_ports(
                 Some(schema),
                 Some(dir),
-                BTreeMap::from([(PartitionId(1), Arc::new(Index))]),
+                BTreeMap::from([(PartitionId(1), index_port())]),
             );
             for forward in [true, false] {
                 let mut body = json!({"TableName":"docs","IndexName":"by-orbit","Limit":1,

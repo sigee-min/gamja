@@ -760,27 +760,19 @@ mod tests {
         );
     }
 
-    struct ScriptedBatchPort {
-        responses: parking_lot::Mutex<std::collections::VecDeque<ModelResult<BatchWriteResp>>>,
+    fn scripted_batch_port(
+        responses: Vec<ModelResult<BatchWriteResp>>,
+    ) -> Arc<contracts::test_support::HookedTable> {
+        let queue = parking_lot::Mutex::new(std::collections::VecDeque::from(responses));
+        Arc::new(
+            contracts::test_support::HookedTable::default().on_batch_write(move |_, _| {
+                queue
+                    .lock()
+                    .pop_front()
+                    .expect("scripted batch_write response")
+            }),
+        )
     }
-
-    impl ScriptedBatchPort {
-        fn new(responses: Vec<ModelResult<BatchWriteResp>>) -> Self {
-            Self {
-                responses: parking_lot::Mutex::new(responses.into()),
-            }
-        }
-    }
-
-    impl TestTablePort for ScriptedBatchPort {
-        fn batch_write(&self, _req: &BatchWriteReq) -> ModelResult<BatchWriteResp> {
-            self.responses
-                .lock()
-                .pop_front()
-                .expect("scripted batch_write response")
-        }
-    }
-    impl_table_port!(ScriptedBatchPort, scan);
 
     fn put_op(pk: &str) -> BatchWriteOp {
         BatchWriteOp::Put(BTreeMap::from([(
@@ -798,7 +790,7 @@ mod tests {
             epoch: 1,
             partitions: vec![make_range(1, schema.id, vec![], None, 1)],
         };
-        let port = Arc::new(ScriptedBatchPort::new(vec![
+        let port = scripted_batch_port(vec![
             // (a) Oversized row-00 rejected + neighbor row-01 committed + suffix [row-02, row-03]
             Ok(BatchWriteResp {
                 unprocessed: vec![BatchWriteTableOps {
@@ -826,7 +818,7 @@ mod tests {
             }),
             // (c) Capacity rejection before any commit -> ProvisionedThroughputExceededException
             Err(ModelError::segment_reserve_exhausted()),
-        ]));
+        ]);
         let ex = MapCluster::with_ports(
             Some(schema),
             Some(dir),
@@ -884,15 +876,15 @@ mod tests {
     fn scripted_split(
         left: Vec<ModelResult<BatchWriteResp>>,
         right: Vec<ModelResult<BatchWriteResp>>,
-    ) -> Arc<MapCluster<ScriptedBatchPort>> {
+    ) -> Arc<MapCluster<contracts::test_support::HookedTable>> {
         let schema = make_schema(42, "batch_tbl", false, 0, 0);
         let dir = split_dir(schema.id, 1, &["m"]);
         MapCluster::with_ports(
             Some(schema),
             Some(dir),
             BTreeMap::from([
-                (PartitionId(1), Arc::new(ScriptedBatchPort::new(left))),
-                (PartitionId(2), Arc::new(ScriptedBatchPort::new(right))),
+                (PartitionId(1), scripted_batch_port(left)),
+                (PartitionId(2), scripted_batch_port(right)),
             ]),
         )
     }

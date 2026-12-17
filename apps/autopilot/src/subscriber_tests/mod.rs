@@ -14,8 +14,6 @@ enum ModeWriteFault {
 #[derive(Default)]
 pub(super) struct FaultInjectingPlatformTable {
     tables: Arc<contracts::test_support::MemTable>,
-    items:
-        parking_lot::Mutex<BTreeMap<(contracts::table::TableId, String), contracts::table::Item>>,
     pub(super) fail_engine_read: AtomicBool,
     mode_fault: parking_lot::Mutex<Option<ModeWriteFault>>,
     delayed_mode: parking_lot::Mutex<Option<(contracts::table::TransactWriteReq, u64)>>,
@@ -28,11 +26,98 @@ impl FaultInjectingPlatformTable {
         Arc::default()
     }
 
-    pub(super) fn client(self: &Arc<Self>) -> contracts::table::PlatformTableClient {
-        contracts::table::PlatformTableClient::new(
-            Arc::clone(self) as Arc<dyn contracts::table::TablePort>,
-            self.tables.clone(),
+    pub(super) fn snapshot_rows(
+        &self,
+    ) -> BTreeMap<contracts::table::TableId, Vec<contracts::table::Item>> {
+        self.tables.snapshot_rows()
+    }
+
+    pub(super) fn table_port(self: &Arc<Self>) -> Arc<dyn contracts::table::TablePort> {
+        let s_get = Arc::clone(self);
+        let s_tx = Arc::clone(self);
+        Arc::new(
+            contracts::test_support::HookedTable::new(self.tables.clone())
+                .on_get(move |port, req| {
+                    let pk = match &req.key.pk {
+                        contracts::table::KeyScalar::String(s) => s.as_str(),
+                        _ => "",
+                    };
+                    if pk == "engine-state" && s_get.fail_engine_read.load(Ordering::Acquire) {
+                        return Err(model::Error::backend_message(
+                            "injected engine reload failure",
+                        ));
+                    }
+                    if pk == "outbox-cursor" && s_get.fail_cursor_read.load(Ordering::Acquire) {
+                        return Err(model::Error::backend_message(
+                            "injected cursor read failure",
+                        ));
+                    }
+                    port.get_item(req)
+                })
+                .on_transact_write_before(move |port, req, before| {
+                    assert!(req.client_request_token.is_some());
+                    let contracts::table::TransactWriteAction::Put { item, .. } =
+                        req.items.last().unwrap().as_ref()
+                    else {
+                        panic!()
+                    };
+                    let key_str = Self::item_key_str(item);
+                    let fault = if item.contains_key("mode") {
+                        s_tx.mode_fault.lock().take()
+                    } else {
+                        None
+                    };
+                    match fault {
+                        Some(ModeWriteFault::Reject) => {
+                            return Err(model::Error::backend_message(
+                                "injected mode write failure",
+                            ));
+                        }
+                        Some(ModeWriteFault::Delay) => {
+                            *s_tx.delayed_mode.lock() = Some((req.clone(), before));
+                            return Err(model::Error::backend_message("delayed mode write"));
+                        }
+                        _ => {}
+                    }
+                    if key_str == "outbox-cursor" && s_tx.fail_cursor_write.load(Ordering::Acquire)
+                    {
+                        return Err(model::Error::backend_message(
+                            "injected cursor write failure",
+                        ));
+                    }
+                    if let Some(contracts::table::TransactWriteAction::ConditionCheck {
+                        condition,
+                        ..
+                    }) = req.items.first().map(Arc::as_ref)
+                    {
+                        assert_eq!(
+                            condition.expr_attr_values[":expiry"],
+                            contracts::table::AttributeValue::N(before.to_string())
+                        );
+                    }
+                    if req.items.iter().any(|a| {
+                        matches!(
+                            a.as_ref(),
+                            contracts::table::TransactWriteAction::Put { item, .. }
+                                if item.contains_key("state_key")
+                        )
+                    }) {
+                        assert!(matches!(
+                            req.items[0].as_ref(),
+                            contracts::table::TransactWriteAction::ConditionCheck { .. }
+                        ));
+                    }
+                    port.transact_write_before(req, before)?;
+                    if matches!(fault, Some(ModeWriteFault::LoseReply)) {
+                        return Err(model::Error::backend_message("lost mode write reply"));
+                    }
+                    Ok(())
+                }),
         )
+    }
+
+    pub(super) fn client(self: &Arc<Self>) -> contracts::table::PlatformTableClient {
+        contracts::table::PlatformTableClient::new(self.table_port(), self.tables.clone())
     }
 
     fn item_key_str(item: &contracts::table::Item) -> String {
@@ -45,144 +130,6 @@ impl FaultInjectingPlatformTable {
             }
         }
         String::new()
-    }
-
-    fn eval_condition(
-        cond: &contracts::table::ConditionExpr,
-        existing: Option<&contracts::table::Item>,
-    ) -> bool {
-        let expr = cond.expression.as_str();
-        if matches!(
-            expr,
-            "attribute_not_exists(lease_key)" | "attribute_not_exists(state_key)"
-        ) {
-            return existing.is_none();
-        }
-        if expr
-            == "holder_id = :prev_holder AND fence_epoch = :prev_epoch AND expires_at_ms = :prev_exp AND policy_init_epoch = :init"
-        {
-            let Some(ex) = existing else { return false };
-            return ex.get("holder_id") == cond.expr_attr_values.get(":prev_holder")
-                && ex.get("fence_epoch") == cond.expr_attr_values.get(":prev_epoch")
-                && ex.get("expires_at_ms") == cond.expr_attr_values.get(":prev_exp")
-                && ex.get("policy_init_epoch") == cond.expr_attr_values.get(":init");
-        }
-        if expr == "holder_id = :me AND fence_epoch = :epoch" {
-            let Some(ex) = existing else { return false };
-            return ex.get("holder_id") == cond.expr_attr_values.get(":me")
-                && ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch");
-        }
-        deadline::condition(cond, existing)
-    }
-}
-
-#[path = "../../../../crates/autopilot/tests/support/deadline.rs"]
-mod deadline;
-
-impl contracts::test_support::TestTablePort for FaultInjectingPlatformTable {
-    fn unexpected_call(&self) -> model::Error {
-        model::Error::NotFound
-    }
-    fn put_item(
-        &self,
-        req: &contracts::table::PutItemReq,
-    ) -> model::Result<contracts::table::PutItemResp> {
-        let key_str = Self::item_key_str(&req.item);
-        let mut guard = self.items.lock();
-        let k = (req.table_id, key_str);
-        if let Some(cond) = &req.condition
-            && !Self::eval_condition(cond, guard.get(&k))
-        {
-            return Err(model::Error::Conflict(
-                "ConditionalCheckFailedException".into(),
-            ));
-        }
-        guard.insert(k, req.item.clone());
-        Ok(contracts::table::PutItemResp { attributes: None })
-    }
-
-    fn get_item(
-        &self,
-        req: &contracts::table::GetItemReq,
-    ) -> model::Result<contracts::table::GetItemResp> {
-        let pk = match &req.key.pk {
-            contracts::table::KeyScalar::String(s) => s.clone(),
-            _ => String::new(),
-        };
-        if pk == "engine-state" && self.fail_engine_read.load(Ordering::Acquire) {
-            return Err(model::Error::backend_message(
-                "injected engine reload failure",
-            ));
-        }
-        if pk == "outbox-cursor" && self.fail_cursor_read.load(Ordering::Acquire) {
-            return Err(model::Error::backend_message(
-                "injected cursor read failure",
-            ));
-        }
-        let item = self.items.lock().get(&(req.table_id, pk)).cloned();
-        Ok(contracts::table::GetItemResp { item })
-    }
-
-    fn commit_transact(&self, _: &contracts::table::CommitTransactReq) -> model::Result<()> {
-        Ok(())
-    }
-
-    fn abort_transact(&self, _: &contracts::table::AbortTransactReq) -> model::Result<()> {
-        Ok(())
-    }
-
-    fn table_metrics(
-        &self,
-        _: contracts::table::TableId,
-    ) -> model::Result<contracts::table::TableMetricsSnapshot> {
-        Err(model::Error::NotFound)
-    }
-}
-impl contracts::table::TablePort for FaultInjectingPlatformTable {
-    contracts::test_support::impl_table_port!();
-    fn transact_write_before(
-        &self,
-        req: &contracts::table::TransactWriteReq,
-        before: u64,
-    ) -> model::Result<()> {
-        let contracts::table::TransactWriteAction::Put { item, .. } =
-            req.items.last().unwrap().as_ref()
-        else {
-            panic!()
-        };
-        let key_str = Self::item_key_str(item);
-        let fault = if item.contains_key("mode") {
-            self.mode_fault.lock().take()
-        } else {
-            None
-        };
-        match fault {
-            Some(ModeWriteFault::Reject) => {
-                return Err(model::Error::backend_message("injected mode write failure"));
-            }
-            Some(ModeWriteFault::Delay) => {
-                *self.delayed_mode.lock() = Some((req.clone(), before));
-                return Err(model::Error::backend_message("delayed mode write"));
-            }
-            _ => {}
-        }
-        if key_str == "outbox-cursor" && self.fail_cursor_write.load(Ordering::Acquire) {
-            return Err(model::Error::backend_message(
-                "injected cursor write failure",
-            ));
-        }
-        deadline::decide(
-            &mut self.items.lock(),
-            req,
-            before,
-            model::time::now_ms(),
-            Self::item_key_str,
-            Self::eval_condition,
-        )?;
-        if matches!(fault, Some(ModeWriteFault::LoseReply)) {
-            return Err(model::Error::backend_message("lost mode write reply"));
-        }
-        Ok(())
     }
 }
 

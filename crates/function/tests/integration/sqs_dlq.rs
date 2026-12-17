@@ -134,39 +134,19 @@ mod real_storage {
         }
     }
 
-    struct NotifyingTable {
+    fn notifying_table(
         inner: Arc<TableEngine>,
         move_task_updated: Arc<tokio::sync::Notify>,
-    }
-    impl contracts::test_support::TestTablePort for NotifyingTable {
-        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-            Some(self.inner.as_ref())
-        }
-        fn put_item(
-            &self,
-            req: &contracts::table::PutItemReq,
-        ) -> Result<contracts::table::PutItemResp> {
-            let resp = contracts::table::TablePort::put_item(self.inner.as_ref(), req)?;
-            if req.item.contains_key("task_handle") {
-                self.move_task_updated.notify_waiters();
-            }
-            Ok(resp)
-        }
-    }
-    impl contracts::table::TablePort for NotifyingTable {
-        contracts::impl_table_port!();
-        fn get_settled_item(
-            &self,
-            req: &contracts::table::GetItemReq,
-        ) -> Result<contracts::table::GetItemResp> {
-            self.inner.get_settled_item(req)
-        }
-        fn query_settled(
-            &self,
-            req: &contracts::table::QueryReq,
-        ) -> Result<contracts::table::QueryResp> {
-            self.inner.query_settled(req)
-        }
+    ) -> Arc<dyn contracts::table::TablePort> {
+        Arc::new(
+            contracts::test_support::HookedTable::new(inner).on_put(move |port, req| {
+                let resp = port.put_item(req)?;
+                if req.item.contains_key("task_handle") {
+                    move_task_updated.notify_waiters();
+                }
+                Ok(resp)
+            }),
+        )
     }
 
     async fn wait_move_task_completed(
@@ -266,10 +246,7 @@ mod real_storage {
         });
         let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
         let tables = Arc::new(TableEngine::new(router.stores[0].clone(), slab.clone()));
-        let observed_tables = Arc::new(NotifyingTable {
-            inner: tables.clone(),
-            move_task_updated,
-        });
+        let observed_tables = notifying_table(tables.clone(), move_task_updated);
         let engine = SqsEngine::open_with_router_and_clock(
             router.clone(),
             slab,
@@ -2242,10 +2219,7 @@ mod real_storage {
         let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
         let catalog = Arc::new(TableEngine::new(open_store("catalog.img"), slab.clone()));
         let move_task_updated = Arc::new(tokio::sync::Notify::new());
-        let observed_catalog = Arc::new(NotifyingTable {
-            inner: catalog.clone(),
-            move_task_updated: move_task_updated.clone(),
-        });
+        let observed_catalog = notifying_table(catalog.clone(), move_task_updated.clone());
         let clock = Arc::new(ManualClock(AtomicU64::new(8_000_000)));
         let engine_for = |replica, gate: Option<Arc<WriteGate>>| {
             SqsEngine::open_with_router_and_clock(

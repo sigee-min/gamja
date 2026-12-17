@@ -487,9 +487,9 @@ mod tests {
             put_quarantine_record_transact, quarantine_record_item, quarantine_record_key,
         },
         table::{
-            AttributeValue, DeleteItemReq, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
-            KeyCondition, PartitionDirectoryPort, PlatformTableEnsurePort, PutItemReq, QueryReq,
-            QueryResp, TablePort, TransactWriteReq, platform_specs::shield_quarantine_spec,
+            AttributeValue, DeleteItemReq, EnsurePlatformTablesRequest, KeyCondition,
+            PlatformTableEnsurePort, PutItemReq, QueryReq, TablePort, TransactWriteReq,
+            platform_specs::shield_quarantine_spec,
         },
         test_support::MemTable,
     };
@@ -574,7 +574,7 @@ mod tests {
 
     #[derive(Default)]
     pub(super) struct ToggleShieldTable {
-        inner: MemTable,
+        inner: Arc<MemTable>,
         pub(super) fail_queries: AtomicBool,
         #[cfg_attr(not(feature = "authority"), allow(dead_code))]
         pub(super) get_item_error_mode: AtomicU8,
@@ -626,69 +626,70 @@ mod tests {
             }
             Ok(())
         }
-    }
-
-    impl contracts::test_support::TestTablePort for ToggleShieldTable {
-        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-            Some(&self.inner)
-        }
-        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-            self.get_item_calls.fetch_add(1, Ordering::AcqRel);
-            if !req.consistent_read {
-                self.saw_non_consistent_read.store(true, Ordering::Release);
-            }
-            match self.get_item_error_mode.load(Ordering::Acquire) {
-                0 => {
-                    let response = self.inner.get_item(req)?;
-                    #[cfg(feature = "authority")]
-                    if response.item.is_none() {
-                        self.missing_item_read.notify_one();
+        pub(super) fn table_port(self: &Arc<Self>) -> contracts::test_support::HookedTable {
+            let s_get = Arc::clone(self);
+            let s_q = Arc::clone(self);
+            contracts::test_support::HookedTable::new(self.inner.clone())
+                .on_get(move |port, req| {
+                    s_get.get_item_calls.fetch_add(1, Ordering::AcqRel);
+                    if !req.consistent_read {
+                        s_get.saw_non_consistent_read.store(true, Ordering::Release);
                     }
-                    Ok(response)
-                }
-                1 => Err(Error::backend_message(
-                    "transient authority backend failure",
-                )),
-                2 => Err(Error::Conflict(
-                    "follower cannot serve consistent read".into(),
-                )),
-                #[cfg(feature = "authority")]
-                4 => Err(Error::Unauthorized),
-                _ => Err(Error::ResourceExhausted(
-                    "authority backend unavailable".into(),
-                )),
-            }
+                    match s_get.get_item_error_mode.load(Ordering::Acquire) {
+                        0 => {
+                            let response = port.get_item(req)?;
+                            #[cfg(feature = "authority")]
+                            if response.item.is_none() {
+                                s_get.missing_item_read.notify_one();
+                            }
+                            Ok(response)
+                        }
+                        1 => Err(Error::backend_message(
+                            "transient authority backend failure",
+                        )),
+                        2 => Err(Error::Conflict(
+                            "follower cannot serve consistent read".into(),
+                        )),
+                        #[cfg(feature = "authority")]
+                        4 => Err(Error::Unauthorized),
+                        _ => Err(Error::ResourceExhausted(
+                            "authority backend unavailable".into(),
+                        )),
+                    }
+                })
+                .on_query(move |port, req| {
+                    let call_no = s_q.query_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                    if !req.consistent_read {
+                        s_q.saw_non_consistent_read.store(true, Ordering::Release);
+                    }
+                    if s_q.fail_queries.load(Ordering::Acquire) {
+                        return Err(Error::backend_message("transient shield table failure"));
+                    }
+                    let cap = s_q.max_page_size.load(Ordering::Acquire);
+                    let resp = if cap > 0 && req.limit > cap {
+                        let mut capped = req.clone();
+                        capped.limit = cap;
+                        port.query(&capped)?
+                    } else {
+                        port.query(req)?
+                    };
+                    if let Some(hook) = s_q.on_query_hook.lock().as_mut() {
+                        hook(&s_q.inner, call_no);
+                    }
+                    Ok(resp)
+                })
         }
-        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-            let call_no = self.query_calls.fetch_add(1, Ordering::AcqRel) + 1;
-            if !req.consistent_read {
-                self.saw_non_consistent_read.store(true, Ordering::Release);
-            }
-            if self.fail_queries.load(Ordering::Acquire) {
-                return Err(Error::backend_message("transient shield table failure"));
-            }
-            let cap = self.max_page_size.load(Ordering::Acquire);
-            let resp = if cap > 0 && req.limit > cap {
-                let mut capped = req.clone();
-                capped.limit = cap;
-                self.inner.query(&capped)?
-            } else {
-                self.inner.query(req)?
-            };
-            if let Some(hook) = self.on_query_hook.lock().as_mut() {
-                hook(&self.inner, call_no);
-            }
-            Ok(resp)
+
+        #[cfg(feature = "authority")]
+        pub(super) fn into_client(self: &Arc<Self>) -> contracts::table::PlatformTableClient {
+            self.table_port().platform_client(Arc::clone(&self.inner))
         }
     }
-    contracts::test_support::impl_table_port!(ToggleShieldTable);
-
-    contracts::delegate_table_metadata!(ToggleShieldTable, inner);
 
     pub(super) fn mount_shield_table(shield_table: Arc<ToggleShieldTable>) -> TableServices {
-        let mut svc = TableServices::new(Arc::clone(&shield_table) as Arc<dyn TablePort>);
-        svc.directory = Some(Arc::clone(&shield_table) as Arc<dyn PartitionDirectoryPort>);
-        svc.platform_ensure = Some(shield_table as Arc<dyn PlatformTableEnsurePort>);
+        let mut svc = TableServices::new(Arc::new(shield_table.table_port()));
+        svc.directory = Some(shield_table.inner.clone());
+        svc.platform_ensure = Some(shield_table.inner.clone());
         svc
     }
 
