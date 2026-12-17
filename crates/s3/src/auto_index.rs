@@ -267,6 +267,7 @@ async fn authorize_request(
         s3_prefix: None,
         s3_delimiter: None,
         s3_max_keys: None,
+        branch_id: None,
         tag_loader: None,
         request_id: Some(input.req_id),
     };

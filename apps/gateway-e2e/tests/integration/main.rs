@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+mod branch_authz;
 mod cluster;
 mod cold_boot_blackout;
 mod console_auth_e2e;

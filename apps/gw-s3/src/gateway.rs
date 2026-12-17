@@ -42,6 +42,27 @@ pub struct S3GatewayNode {
     bootstrap: Option<BootstrapHandle>,
 }
 
+struct AgentBranchResolver {
+    pool: transport::AgentPool,
+}
+
+impl s3::BranchResolver for AgentBranchResolver {
+    fn get_branch(
+        &self,
+        branch_id: &contracts::branch::BranchId,
+    ) -> Result<Option<contracts::branch::BranchRef>> {
+        let client = self.pool.branch_client()?;
+        match client.call(&contracts::branch_rpc::BranchRpcReq::GetBranch(
+            branch_id.clone(),
+        ))? {
+            contracts::branch_rpc::BranchRpcResp::Branch(branch) => Ok(branch),
+            _ => Err(model::Error::Corruption(
+                "unexpected branch RPC reply for GetBranch".into(),
+            )),
+        }
+    }
+}
+
 struct AutoRagBucketAutoIndexAdapter {
     client: transport::AutoRagClient,
 }
@@ -269,6 +290,8 @@ impl S3GatewayNode {
         s3_cfg.security.auto_index = Some(Arc::new(AutoRagBucketAutoIndexAdapter {
             client: pool.autorag_client()?,
         }));
+        s3_cfg.security.branch_resolver =
+            Some(Arc::new(AgentBranchResolver { pool: pool.clone() }));
         if let Some(ref endpoint) = config.function_endpoint {
             let dispatcher = crate::function_trigger::HttpFunctionEventDispatcher::new(
                 endpoint,

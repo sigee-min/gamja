@@ -86,6 +86,7 @@ pub struct DispatchContext<'a> {
     pub coordinator: &'a TransactCoordinator,
     pub admission: &'a TableAdmissionController,
     pub streams: Option<&'a StreamDispatchContext<'a>>,
+    pub branch_ctx: Option<&'a TableBranchContext>,
 }
 
 /// Canonical operation identifier for DynamoDB JSON 1.0 and GamjaVector targets.
@@ -210,9 +211,11 @@ pub struct TargetAuthMeta<'a> {
     pub access_mode: AccessMode,
     pub table_names: Vec<&'a str>,
     pub table_scoped: bool,
+    pub branch_ctx: Option<TableBranchContext>,
 }
 
-/// Extract IAM action, referenced table names, and read/write classification from `X-Amz-Target` + JSON.
+/// Extract IAM action, referenced table names, read/write classification, and single parsed branch
+/// selector from `X-Amz-Target` + JSON.
 pub fn inspect_target_auth<'a>(
     target: &str,
     body: &'a Value,
@@ -224,6 +227,7 @@ pub fn inspect_target_auth<'a>(
             "table-scoped request requires at least one TableName",
         ));
     }
+    let branch_ctx = crate::branch::parse_table_branch_context(body, spec.access_mode.is_write())?;
 
     Ok(TargetAuthMeta {
         op: spec.op,
@@ -231,6 +235,7 @@ pub fn inspect_target_auth<'a>(
         access_mode: spec.access_mode,
         table_names,
         table_scoped: spec.is_table_scoped(),
+        branch_ctx,
     })
 }
 
@@ -245,6 +250,8 @@ pub fn dispatch_target(
     coordinator: &TransactCoordinator,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
+    let spec = TargetSpec::parse(target)?;
+    let branch_ctx = crate::branch::parse_table_branch_context(body, spec.access_mode.is_write())?;
     let ctx = DispatchContext {
         control,
         executor,
@@ -252,8 +259,9 @@ pub fn dispatch_target(
         coordinator,
         admission,
         streams: None,
+        branch_ctx: branch_ctx.as_ref(),
     };
-    dispatch_target_with_context(target, body, &ctx)
+    spec.execute(&ctx, body)
 }
 
 /// Dispatch one parsed DynamoDB JSON 1.0, DynamoDB Streams, or GamjaVector operation.

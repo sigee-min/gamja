@@ -1,16 +1,37 @@
 //! Typed [`ActionSpec`] catalog of every canonical non-wildcard IAM action (SSOT).
 
 use super::{ActionSpec, defs::*};
+use crate::authz::CONDITION_KEY_BRANCH_ID;
 
+const BRANCH_ONLY_KEYS: &[&str] = &[CONDITION_KEY_BRANCH_ID];
 const S3_OBJ_TAG_KEYS: &[&str] = &["s3:ExistingObjectTag/*", "aws:ResourceTag/*"];
+const S3_OBJ_BRANCH_KEYS: &[&str] = &[
+    "s3:ExistingObjectTag/*",
+    "aws:ResourceTag/*",
+    CONDITION_KEY_BRANCH_ID,
+];
 const S3_PUT_TAG_KEYS: &[&str] = &[
     "aws:RequestTag/*",
     "aws:TagKeys",
     "s3:ExistingObjectTag/*",
     "aws:ResourceTag/*",
 ];
+const S3_PUT_BRANCH_KEYS: &[&str] = &[
+    "aws:RequestTag/*",
+    "aws:TagKeys",
+    "s3:ExistingObjectTag/*",
+    "aws:ResourceTag/*",
+    CONDITION_KEY_BRANCH_ID,
+];
 const S3_LIST_KEYS: &[&str] = &["s3:prefix", "s3:delimiter", "s3:max-keys"];
+const S3_LIST_BRANCH_KEYS: &[&str] = &[
+    "s3:prefix",
+    "s3:delimiter",
+    "s3:max-keys",
+    CONDITION_KEY_BRANCH_ID,
+];
 const DDB_ITEM_KEYS: &[&str] = &["dynamodb:LeadingKeys"];
+const DDB_ITEM_BRANCH_KEYS: &[&str] = &["dynamodb:LeadingKeys", CONDITION_KEY_BRANCH_ID];
 const TAG_REQ_KEYS: &[&str] = &["aws:RequestTag/*", "aws:TagKeys"];
 const STS_ASSUME_KEYS: &[&str] = &[
     "sts:ExternalId",
@@ -55,19 +76,24 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(rag::LIST, "provider", true, &[]),
     spec(rag::DELETE, "provider", false, &[]),
     // s3
-    spec(s3::GET_OBJECT, "object", true, S3_OBJ_TAG_KEYS),
+    spec(s3::GET_OBJECT, "object", true, S3_OBJ_BRANCH_KEYS),
     spec(s3::GET_OBJECT_VERSION, "object", true, S3_OBJ_TAG_KEYS),
     spec(s3::GET_OBJECT_ATTRIBUTES, "object", true, S3_OBJ_TAG_KEYS),
     spec(s3::GET_OBJECT_TAGGING, "object", true, S3_OBJ_TAG_KEYS),
     spec(s3::HEAD_OBJECT, "object", true, S3_OBJ_TAG_KEYS),
-    spec(s3::PUT_OBJECT, "object", false, S3_PUT_TAG_KEYS),
+    spec(s3::PUT_OBJECT, "object", false, S3_PUT_BRANCH_KEYS),
     spec(s3::PUT_OBJECT_TAGGING, "object", false, S3_PUT_TAG_KEYS),
-    spec(s3::DELETE_OBJECT, "object", false, S3_OBJ_TAG_KEYS),
-    spec(s3::DELETE_OBJECTS, "bucket", false, &[]),
+    spec(s3::DELETE_OBJECT, "object", false, S3_OBJ_BRANCH_KEYS),
+    spec(s3::DELETE_OBJECTS, "bucket", false, BRANCH_ONLY_KEYS),
     spec(s3::DELETE_OBJECT_TAGGING, "object", false, S3_OBJ_TAG_KEYS),
-    spec(s3::ABORT_MULTIPART_UPLOAD, "object", false, &[]),
+    spec(
+        s3::ABORT_MULTIPART_UPLOAD,
+        "object",
+        false,
+        BRANCH_ONLY_KEYS,
+    ),
     spec(s3::LIST_ALL_MY_BUCKETS, "account", true, &[]),
-    spec(s3::LIST_BUCKET, "bucket", true, S3_LIST_KEYS),
+    spec(s3::LIST_BUCKET, "bucket", true, S3_LIST_BRANCH_KEYS),
     spec(s3::LIST_BUCKET_VERSIONS, "bucket", true, S3_LIST_KEYS),
     spec(
         s3::LIST_BUCKET_MULTIPART_UPLOADS,
@@ -75,7 +101,12 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
         true,
         S3_LIST_KEYS,
     ),
-    spec(s3::LIST_MULTIPART_UPLOAD_PARTS, "object", true, &[]),
+    spec(
+        s3::LIST_MULTIPART_UPLOAD_PARTS,
+        "object",
+        true,
+        BRANCH_ONLY_KEYS,
+    ),
     spec(s3::GET_BUCKET_LOCATION, "bucket", true, &[]),
     spec(s3::HEAD_BUCKET, "bucket", true, &[]),
     spec(s3::CREATE_BUCKET, "bucket", false, TAG_REQ_KEYS),
@@ -183,12 +214,12 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(dynamodb::LIST_TABLES, "account", true, &[]),
     spec(dynamodb::UPDATE_TABLE, "table", false, &[]),
     spec(dynamodb::DELETE_TABLE, "table", false, &[]),
-    spec(dynamodb::GET_ITEM, "table", true, DDB_ITEM_KEYS),
-    spec(dynamodb::PUT_ITEM, "table", false, DDB_ITEM_KEYS),
-    spec(dynamodb::UPDATE_ITEM, "table", false, DDB_ITEM_KEYS),
-    spec(dynamodb::DELETE_ITEM, "table", false, DDB_ITEM_KEYS),
-    spec(dynamodb::QUERY, "table", true, DDB_ITEM_KEYS),
-    spec(dynamodb::SCAN, "table", true, &[]),
+    spec(dynamodb::GET_ITEM, "table", true, DDB_ITEM_BRANCH_KEYS),
+    spec(dynamodb::PUT_ITEM, "table", false, DDB_ITEM_BRANCH_KEYS),
+    spec(dynamodb::UPDATE_ITEM, "table", false, DDB_ITEM_BRANCH_KEYS),
+    spec(dynamodb::DELETE_ITEM, "table", false, DDB_ITEM_BRANCH_KEYS),
+    spec(dynamodb::QUERY, "table", true, DDB_ITEM_BRANCH_KEYS),
+    spec(dynamodb::SCAN, "table", true, BRANCH_ONLY_KEYS),
     spec(dynamodb::BATCH_GET_ITEM, "table", true, DDB_ITEM_KEYS),
     spec(dynamodb::BATCH_WRITE_ITEM, "table", false, DDB_ITEM_KEYS),
     spec(dynamodb::TRANSACT_GET_ITEMS, "table", true, DDB_ITEM_KEYS),
@@ -219,9 +250,14 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(vector::DELETE_VECTORS, "index", false, &[]),
     spec(vector::DELETE_INDEX, "index", false, &[]),
     spec(gamjavector::QUERY, "index", true, &[]),
-    spec(gamjavector::QUERY_VECTORS, "index", true, &[]),
-    spec(gamjavector::HYBRID_SEARCH, "index", true, &[]),
-    spec(gamjavector::MULTI_VECTOR_SEARCH, "index", true, &[]),
+    spec(gamjavector::QUERY_VECTORS, "index", true, BRANCH_ONLY_KEYS),
+    spec(gamjavector::HYBRID_SEARCH, "index", true, BRANCH_ONLY_KEYS),
+    spec(
+        gamjavector::MULTI_VECTOR_SEARCH,
+        "index",
+        true,
+        BRANCH_ONLY_KEYS,
+    ),
     spec(gamjavector::SEARCH, "index", true, &[]),
     spec(gamjavector::GET_VECTORS, "index", true, &[]),
     spec(gamjavector::DESCRIBE_INDEX, "index", true, &[]),

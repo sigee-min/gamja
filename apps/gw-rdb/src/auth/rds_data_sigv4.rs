@@ -184,6 +184,7 @@ impl RdsDataVerifier {
                     transport,
                     deny_message: "caller policy denies requested RDS Data API operation",
                     request_id,
+                    branch_id: None,
                 },
                 freshness,
             )
@@ -215,6 +216,7 @@ impl RdsDataVerifier {
                         transport,
                         deny_message: "caller policy denies secretsmanager:GetSecretValue for secretArn",
                         request_id,
+                        branch_id: None,
                     },
                     freshness,
                 )

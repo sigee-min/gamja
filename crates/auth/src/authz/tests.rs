@@ -2018,3 +2018,111 @@ fn denial_emitter_invokes_sink_without_holding_cache_lock() -> Result<()> {
     assert_eq!(sink_calls.load(Ordering::Acquire), 1);
     Ok(())
 }
+
+#[test]
+fn authorizer_branch_id_isolation_holds_across_warm_effective_cache() -> Result<()> {
+    let tables = mem_tables();
+    let store = Arc::new(AuthzStore::new(tables, AuthzQuotas::default())?);
+    let actor = ActorAuthority::root();
+    store.upsert_namespace(
+        &actor,
+        UpsertNamespaceInput {
+            namespace: "root".into(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    let branch_a = "stk/01JBRANCH/s3/00";
+    let branch_b = "stk/01JBRANCH/s3/01";
+    let policy = json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": ["s3:GetObject", "s3:PutObject"],
+            "Resource": "arn:gamja:s3:::orders/*",
+            "Condition": {
+                "StringEquals": { "gamja:BranchId": branch_a }
+            }
+        }]
+    })
+    .to_string();
+    store.upsert_role(
+        &actor,
+        UpsertRoleInput {
+            namespace: "root".into(),
+            name: "branch-reader".into(),
+            description: None,
+            trust_policy_json: trust_all_web(false),
+            inline_policy_json: Some(policy),
+            attached_policies: Vec::new(),
+            permission_boundary: None,
+            max_session_secs: 3600,
+            allow_console_admin: false,
+            enabled: true,
+        },
+    )?;
+
+    let clock = Arc::new(MockClock::new(1_700_000_000_000));
+    let authorizer = Authorizer::new(
+        Arc::clone(&store),
+        Arc::new(contracts::QuarantineSet::new()),
+        Arc::new(DenialEmitter::with_clock(
+            Duration::from_secs(60),
+            None,
+            clock.clone(),
+        )),
+        120_000,
+        1024 * 1024,
+    )
+    .with_clock(clock);
+
+    let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::RoleSession,
+        arn: "arn:gamja:sts::root:assumed-role/branch-reader/s1".into(),
+        namespace: "root".into(),
+        userid: "branch-reader:s1".into(),
+        role_name: Some("branch-reader".into()),
+        role_session_name: Some("s1".into()),
+        source_identity: None,
+        issuer: None,
+        sub: None,
+        aud: Vec::new(),
+        tags: BTreeMap::new(),
+        transitive_tag_keys: Vec::new(),
+        claims: BTreeMap::new(),
+        auth_method: AuthMethod::SigV4,
+        expires_at: Some(2_000_000_000),
+        revocation_epoch: Some(0),
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    })?;
+
+    // Warm the EffectiveSetCache with a matching branch Allow.
+    let mut req_allow = AuthzRequest::new("s3:GetObject", "arn:gamja:s3:::orders/doc.json");
+    req_allow.branch_id = Some(branch_a);
+    assert_eq!(
+        authorizer.authorize(&principal, &req_allow)?,
+        Decision::Allow
+    );
+    assert!(authorizer.cache().effective_len() >= 1);
+
+    // On the warm cache, absent, main, sibling, and malformed values must all deny.
+    for candidate in [None, Some("main"), Some(branch_b), Some("bad branch")] {
+        let mut req = AuthzRequest::new("s3:GetObject", "arn:gamja:s3:::orders/doc.json");
+        req.branch_id = candidate;
+        assert!(
+            !authorizer.authorize(&principal, &req)?.is_allow(),
+            "warm cache must deny branch_id={candidate:?}"
+        );
+    }
+
+    // Matching branch continues to allow on the warm cache.
+    assert_eq!(
+        authorizer.authorize(&principal, &req_allow)?,
+        Decision::Allow
+    );
+    Ok(())
+}

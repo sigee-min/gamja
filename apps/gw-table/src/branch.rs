@@ -6,7 +6,7 @@ use crate::{
 };
 pub use contracts::table::{BranchTableRpcReqRef, BranchTableRpcResp};
 use contracts::{
-    branch::{BranchId, BranchStatus},
+    branch::{BranchId, BranchRef, BranchScope, BranchStatus},
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     table::{
         DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
@@ -104,6 +104,11 @@ pub fn parse_table_branch_context(
 
 /// Extension port for executing branch-qualified table & vector operations.
 pub trait TableBranchPort: Send + Sync {
+    /// Look up live branch catalog metadata (`GetBranch`) for exact resource-scope binding.
+    fn get_branch(&self, _branch_id: &BranchId) -> Result<Option<BranchRef>, DynamoError> {
+        Ok(None)
+    }
+
     fn describe_table_branch(
         &self,
         table_name: &str,
@@ -205,31 +210,44 @@ impl BranchSchemaCache {
 }
 
 impl LiveTableBackend {
-    fn read_branch_fork(&self, branch_id: &BranchId) -> Result<BranchFork, DynamoError> {
+    fn lookup_branch(&self, branch_id: &BranchId) -> Result<Option<BranchRef>, DynamoError> {
         let reply = self
             .pool
             .branch_client()
             .and_then(|client| client.call(&BranchRpcReq::GetBranch(branch_id.clone())))
             .map_err(DynamoErrorMapper::from_model_error);
         match reply {
-            Ok(BranchRpcResp::Branch(Some(branch))) if branch.status != BranchStatus::Deleted => {
+            Ok(BranchRpcResp::Branch(branch)) => Ok(branch),
+            Err(err) if err.code == DynamoErrorCode::ResourceNotFoundException => {
+                self.branch_schemas.invalidate_branch(branch_id);
+                Ok(None)
+            }
+            Err(err) => Err(err),
+            Ok(_) => Err(internal_err("unexpected GetBranch response")),
+        }
+    }
+
+    fn read_branch_fork(
+        &self,
+        branch_id: &BranchId,
+        table_name: &TableName,
+    ) -> Result<BranchFork, DynamoError> {
+        match self.lookup_branch(branch_id)? {
+            Some(branch)
+                if branch.status != BranchStatus::Deleted
+                    && matches!(&branch.scope, BranchScope::Table(name) if name == table_name.as_str()) =>
+            {
                 Ok(BranchFork {
                     base_generation: branch.base_generation,
                     created_at_ms: branch.created_at_ms,
                 })
             }
-            Ok(BranchRpcResp::Branch(_)) => {
+            _ => {
                 self.branch_schemas.invalidate_branch(branch_id);
                 Err(DynamoError::not_found(format!(
                     "branch '{branch_id}' not found"
                 )))
             }
-            Err(err) if err.code == DynamoErrorCode::ResourceNotFoundException => {
-                self.branch_schemas.invalidate_branch(branch_id);
-                Err(err)
-            }
-            Err(err) => Err(err),
-            Ok(_) => Err(internal_err("unexpected GetBranch response")),
         }
     }
 
@@ -276,6 +294,10 @@ impl LiveTableBackend {
 }
 
 impl TableBranchPort for LiveTableBackend {
+    fn get_branch(&self, branch_id: &BranchId) -> Result<Option<BranchRef>, DynamoError> {
+        self.lookup_branch(branch_id)
+    }
+
     fn describe_table_branch(
         &self,
         table_name: &str,
@@ -300,7 +322,7 @@ impl TableBranchPort for LiveTableBackend {
 
         // Branch deletion goes through the separate lifecycle API. Check the fork identity
         // before reusing a schema so deletion or name reuse is visible on the next request.
-        let fork = self.read_branch_fork(&branch_id)?;
+        let fork = self.read_branch_fork(&branch_id, &name)?;
         let key = (branch_id, name);
         if let Some(cached) = self.branch_schemas.0.get(&key) {
             if cached.fork == fork {

@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     admission::{TableAdmissionController, read_cost_rcu},
-    branch::{TableBranchPort, ensure_branch_port, parse_table_branch_context},
+    branch::{TableBranchPort, ensure_branch_port},
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorMapper},
     mapper::require_table_name,
@@ -104,25 +104,23 @@ impl<Q: QueryPlan> VectorSearchPipeline<Q> {
     pub(crate) fn dispatch_http(
         table_override: Option<&str>,
         body: &Value,
+        branch_ctx: Option<&TableBranchContext>,
         executor: &dyn PartitionExecutor,
         vector_backend: &dyn VectorGatewayBackend,
         admission: &TableAdmissionController,
         pascal_case: bool,
     ) -> Result<Value, DynamoError> {
-        let branch_ctx = parse_table_branch_context(body, false)?;
         let table_name = match table_override {
             Some(t) => t,
             None => require_table_name(body)?,
         };
-        let (schema, (req, decoded_hint)) = crate::mapper::resolve_schema_and_extract(
-            executor,
-            table_name,
-            branch_ctx.as_ref(),
-            |s| Q::decode(body, s),
-        )?;
+        let (schema, (req, decoded_hint)) =
+            crate::mapper::resolve_schema_and_extract(executor, table_name, branch_ctx, |s| {
+                Q::decode(body, s)
+            })?;
         let rcu = read_cost_rcu(Q::consistent_read(&req), 4096 * Q::top_k(&req).max(1));
         admission.admit_read(schema.id, schema.throughput, rcu)?;
-        let (resp, pushdown, active_schema) = match &branch_ctx {
+        let (resp, pushdown, active_schema) = match branch_ctx {
             Some(ctx) => {
                 let r = Q::execute_branch(
                     ensure_branch_port(vector_backend.branch_vector_port())?,

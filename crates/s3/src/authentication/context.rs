@@ -133,6 +133,7 @@ pub(super) struct S3BatchAuthMeta {
     pub instance: Option<contracts::containers::BucketInstance>,
     pub transport: crate::server::ClientTransportMeta,
     pub request_id: Option<contracts::RequestId>,
+    pub branch_id: Option<String>,
 }
 
 pub(super) fn evaluate_authorizer_batch(
@@ -173,6 +174,7 @@ pub(super) fn evaluate_authorizer_batch(
                 req.source_ip = meta.transport.source_ip;
                 req.secure_transport = meta.transport.secure_transport;
                 req.request_id = meta.request_id;
+                req.branch_id = meta.branch_id.as_deref();
                 req.tag_loader = Some(loader as auth::authz::LazyTagLoader<'_>);
                 req
             })

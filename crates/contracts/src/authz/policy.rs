@@ -398,6 +398,7 @@ fn condition_heap_bytes(condition: &CompiledCondition) -> usize {
         | ConditionKey::GamjaAuthMethod
         | ConditionKey::GamjaAllowConsoleAdmin
         | ConditionKey::GamjaEmailVerified
+        | ConditionKey::GamjaBranchId
         | ConditionKey::S3Prefix
         | ConditionKey::S3Delimiter
         | ConditionKey::S3MaxKeys

@@ -425,6 +425,7 @@ pub fn format_condition_key(key: &ConditionKey) -> String {
         ConditionKey::GamjaAuthMethod => "gamja:AuthMethod".to_owned(),
         ConditionKey::GamjaAllowConsoleAdmin => "gamja:allow_console_admin".to_owned(),
         ConditionKey::GamjaEmailVerified => "gamja:email_verified".to_owned(),
+        ConditionKey::GamjaBranchId => super::branch::CONDITION_KEY_BRANCH_ID.to_owned(),
         ConditionKey::S3Prefix => "s3:prefix".to_owned(),
         ConditionKey::S3Delimiter => "s3:delimiter".to_owned(),
         ConditionKey::S3MaxKeys => "s3:max-keys".to_owned(),

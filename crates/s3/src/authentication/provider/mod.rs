@@ -24,6 +24,7 @@ pub struct S3AuthContext<'a> {
     pub s3_prefix: Option<&'a str>,
     pub s3_delimiter: Option<&'a str>,
     pub s3_max_keys: Option<u64>,
+    pub branch_id: Option<&'a str>,
     pub tag_loader: Option<S3LazyTagLoader<'a>>,
     pub request_id: Option<contracts::RequestId>,
 }
@@ -39,6 +40,7 @@ impl<'a> S3AuthContext<'a> {
             s3_prefix: None,
             s3_delimiter: None,
             s3_max_keys: None,
+            branch_id: None,
             tag_loader: None,
             request_id: None,
         }
@@ -56,6 +58,7 @@ impl<'a> S3AuthContext<'a> {
         req.s3_prefix = self.s3_prefix;
         req.s3_delimiter = self.s3_delimiter;
         req.s3_max_keys = self.s3_max_keys;
+        req.branch_id = self.branch_id;
         req.session_policy_json = session_policy_json;
         req.request_id = self.request_id;
         if let Some(loader) = self.tag_loader {
