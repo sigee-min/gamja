@@ -334,7 +334,19 @@ fn gw(r: &Arc<Records>) -> Gateway {
 fn bound(g: &Gateway, owner: &str, id: &str) -> Locks {
     Locks::new(request::test_scope_with_binding(g.0.clone(), owner, id))
 }
-async fn acq(l: &Locks, path: &str, owner: &str, ttl: Option<u64>, deep: bool) -> DavLock {
+fn setup_scope(id: &str) -> (Arc<Records>, Gateway, Locks) {
+    let r = Arc::new(Records::default());
+    let g = gw(&r);
+    let l = bound(&g, "owner", id);
+    (r, g, l)
+}
+async fn try_lock(
+    l: &Locks,
+    path: &str,
+    owner: &str,
+    ttl: Option<u64>,
+    deep: bool,
+) -> std::result::Result<DavLock, DavLock> {
     l.lock(
         &DavPath::new(path).unwrap(),
         Some(owner),
@@ -344,7 +356,9 @@ async fn acq(l: &Locks, path: &str, owner: &str, ttl: Option<u64>, deep: bool) -
         deep,
     )
     .await
-    .unwrap()
+}
+async fn acq(l: &Locks, path: &str, owner: &str, ttl: Option<u64>, deep: bool) -> DavLock {
+    try_lock(l, path, owner, ttl, deep).await.unwrap()
 }
 fn seed(r: &Arc<Records>, l: &Locks, idx: usize, path: &str, expires: u64) -> String {
     let token = format!("urn:uuid:00000000-0000-4000-8000-{idx:012x}");
@@ -648,28 +662,10 @@ async fn distributed_locks_enforce_cas_fencing_across_replicas_and_restarts() {
     let l2 = bound(&gw_2, "bob", "share-1");
     *r.race_barrier.lock().unwrap() = Some(OneShotBarrier::new(2));
 
-    let t1 = tokio::spawn(async move {
-        l1.lock(
-            &DavPath::new("/race/doc.txt").unwrap(),
-            Some("alice"),
-            None,
-            Some(Duration::from_secs(60)),
-            false,
-            false,
-        )
-        .await
-    });
-    let t2 = tokio::spawn(async move {
-        l2.lock(
-            &DavPath::new("/race/doc.txt").unwrap(),
-            Some("bob"),
-            None,
-            Some(Duration::from_secs(60)),
-            false,
-            false,
-        )
-        .await
-    });
+    let t1 =
+        tokio::spawn(async move { try_lock(&l1, "/race/doc.txt", "alice", Some(60), false).await });
+    let t2 =
+        tokio::spawn(async move { try_lock(&l2, "/race/doc.txt", "bob", Some(60), false).await });
     let (res1, res2) = tokio::join!(t1, t2);
     *r.race_barrier.lock().unwrap() = None;
     let won = usize::from(res1.unwrap().is_ok()) + usize::from(res2.unwrap().is_ok());
@@ -680,28 +676,10 @@ async fn distributed_locks_enforce_cas_fencing_across_replicas_and_restarts() {
     let l1 = bound(&gw_1, "alice", "share-1");
     let l2 = bound(&gw_2, "bob", "share-1");
     *r.race_barrier.lock().unwrap() = Some(OneShotBarrier::new(2));
-    let d1 = tokio::spawn(async move {
-        l1.lock(
-            &DavPath::new("/disjoint/a").unwrap(),
-            Some("alice"),
-            None,
-            Some(Duration::from_secs(60)),
-            false,
-            false,
-        )
-        .await
-    });
-    let d2 = tokio::spawn(async move {
-        l2.lock(
-            &DavPath::new("/disjoint/b").unwrap(),
-            Some("bob"),
-            None,
-            Some(Duration::from_secs(60)),
-            false,
-            false,
-        )
-        .await
-    });
+    let d1 =
+        tokio::spawn(async move { try_lock(&l1, "/disjoint/a", "alice", Some(60), false).await });
+    let d2 =
+        tokio::spawn(async move { try_lock(&l2, "/disjoint/b", "bob", Some(60), false).await });
     let (dr1, dr2) = tokio::join!(d1, d2);
     *r.race_barrier.lock().unwrap() = None;
     assert!(dr1.unwrap().is_ok() && dr2.unwrap().is_ok());
@@ -714,9 +692,7 @@ async fn distributed_locks_enforce_cas_fencing_across_replicas_and_restarts() {
 
 #[tokio::test]
 async fn expired_lock_pruning_reuses_observed_revisions_without_point_reads() {
-    let r = Arc::new(Records::default());
-    let g = gw(&r);
-    let l = bound(&g, "owner", "prune-rev");
+    let (r, g, l) = setup_scope("prune-rev");
     let past = now().saturating_sub(10);
     let future = now() + 600;
     let tid = store::table_id(&r.client()).unwrap();
@@ -826,9 +802,7 @@ async fn expired_lock_pruning_reuses_observed_revisions_without_point_reads() {
 
 #[tokio::test]
 async fn nested_discovery_and_checks_overlap_consistent_prefix_reads() {
-    let r = Arc::new(Records::default());
-    let g = gw(&r);
-    let l = bound(&g, "owner", "fanout");
+    let (r, g, l) = setup_scope("fanout");
     let path = DavPath::new("/a/b/c/d/e/f").unwrap();
     let mut expected: Vec<_> = [
         "",
@@ -874,9 +848,7 @@ async fn nested_discovery_and_checks_overlap_consistent_prefix_reads() {
 
 #[tokio::test]
 async fn parallel_prefix_results_preserve_applicability_pagination_and_prune_budget() {
-    let r = Arc::new(Records::default());
-    let g = gw(&r);
-    let l = bound(&g, "owner", "fanout-mixed");
+    let (r, g, l) = setup_scope("fanout-mixed");
     let other = bound(&g, "owner", "fanout-other");
     let future = now() + 600;
     let past = now().saturating_sub(10);
@@ -966,9 +938,7 @@ async fn parallel_prefix_results_preserve_applicability_pagination_and_prune_bud
 
 #[tokio::test]
 async fn parallel_prefix_prune_is_atomic_when_an_observed_revision_changes() {
-    let r = Arc::new(Records::default());
-    let g = gw(&r);
-    let l = bound(&g, "owner", "fanout-prune-race");
+    let (r, g, l) = setup_scope("fanout-prune-race");
     let past = now().saturating_sub(10);
     let future = now() + 600;
     let root = seed(&r, &l, 1, "", past);
@@ -1007,9 +977,7 @@ async fn parallel_prefix_prune_is_atomic_when_an_observed_revision_changes() {
 
 #[tokio::test]
 async fn parallel_prefix_failure_never_returns_or_prunes_partial_results() {
-    let r = Arc::new(Records::default());
-    let g = gw(&r);
-    let l = bound(&g, "owner", "fanout-error");
+    let (r, g, l) = setup_scope("fanout-error");
     let active = seed(&r, &l, 1, "a/b/c", now() + 600);
     let expired = seed(&r, &l, 2, "", now().saturating_sub(10));
     let probe = r.probe(QueryProbe {
@@ -1048,9 +1016,7 @@ async fn parallel_prefix_failure_never_returns_or_prunes_partial_results() {
 
 #[tokio::test]
 async fn parallel_prefix_depth_root_and_aggregate_count_boundaries() {
-    let r = Arc::new(Records::default());
-    let g = gw(&r);
-    let l = bound(&g, "owner", "fanout-bounds");
+    let (r, g, l) = setup_scope("fanout-bounds");
     let tables = r.client();
     let tid = store::table_id(&tables).unwrap();
     let path = vec!["a"; store::MAX_PATH_DEPTH - 1].join("/");
@@ -1127,11 +1093,46 @@ fn put_raw_item(r: &Arc<Records>, tid: TableId, item: Item) {
         .unwrap();
 }
 
+fn assert_fence_put(
+    actions: &[Arc<TransactWriteAction>],
+    path: &str,
+    epoch: u64,
+    expected_cond: &contracts::table::ConditionExpr,
+) {
+    let expected_sk = AttributeValue::S(store::fence_sk(path));
+    let expected_epoch = AttributeValue::N(epoch.to_string());
+    assert!(
+        actions.iter().any(|action| matches!(
+            action.as_ref(),
+            TransactWriteAction::Put { item, condition, .. }
+                if item.get("path_token") == Some(&expected_sk)
+                    && item.get("epoch") == Some(&expected_epoch)
+                    && condition.as_ref() == Some(expected_cond)
+        )),
+        "expected fence Put for '{path}' epoch={epoch}"
+    );
+}
+
+fn assert_fence_check(
+    actions: &[Arc<TransactWriteAction>],
+    scope_key: &str,
+    path: &str,
+    expected_cond: &contracts::table::ConditionExpr,
+) {
+    let expected_key = store::path_key(scope_key, &store::fence_sk(path));
+    assert!(
+        actions.iter().any(|action| matches!(
+            action.as_ref(),
+            TransactWriteAction::ConditionCheck { key, condition, .. }
+                if *key == expected_key && condition == expected_cond
+        )),
+        "expected fence ConditionCheck for '{path}'"
+    );
+}
+
 #[tokio::test]
 async fn partial_ancestor_fence_batch_rejects_lock_and_complete_batch_uses_revisions() {
-    let r = Arc::new(Records::default());
-    let g = gw(&r);
-    let l = bound(&g, "owner", "fence-partial");
+    let (r, g, l) = setup_scope("fence-partial");
     let tables = r.client();
     let tid = store::table_id(&tables).unwrap();
     let ttl = now() + 600;
@@ -1143,9 +1144,8 @@ async fn partial_ancestor_fence_batch_rejects_lock_and_complete_batch_uses_revis
     let ancestors = store::ancestor_paths("dir/sub").unwrap();
     assert_eq!(ancestors, vec!["", "dir", "dir/sub"]);
 
-    let unprocessed_key = store::path_key(l.scope_key(), &store::fence_sk("dir"));
     let unprocessed_sk = store::fence_sk("dir");
-    let expected_unprocessed = unprocessed_key.clone();
+    let expected_unprocessed = store::path_key(l.scope_key(), &unprocessed_sk);
     r.set_batch_get_hook(Some(move |_req: &BatchGetReq, mut resp: BatchGetResp| {
         let table = &mut resp.tables[0];
         table.items.retain(|item| {
@@ -1157,51 +1157,37 @@ async fn partial_ancestor_fence_batch_rejects_lock_and_complete_batch_uses_revis
         assert_eq!(
             table.items.len(),
             1,
-            "partial batch must still contain the valid returned root fence"
+            "partial batch must keep returned root fence"
         );
         table.unprocessed_keys.push(expected_unprocessed.clone());
         Ok(resp)
     }));
 
-    // Direct fence load fails with the retryable busy error.
+    // Direct fence load fails with the retryable busy error; lock() fails closed with 0 writes.
     let err = store::load_fences(&tables, tid, l.scope_key(), &ancestors)
         .expect_err("partial batch with unprocessed_keys must fail");
     assert!(
         matches!(err, Error::ResourceExhausted(_)) && err.is_backpressure(),
-        "expected retryable busy error, got: {err:?}"
+        "{err:?}"
     );
 
-    // Lock acquisition must fail closed and attempt zero conditional lock writes.
     r.transact_write_calls.store(0, Ordering::Release);
     r.take_recorded_transact_writes();
-    let rejected = l
-        .lock(
-            &DavPath::new("/dir/sub").unwrap(),
-            Some("owner"),
-            None,
-            Some(Duration::from_secs(60)),
-            false,
-            false,
-        )
+    let rejected = try_lock(&l, "/dir/sub", "owner", Some(60), false)
         .await
         .expect_err("partial ancestor fence batch must abort lock acquisition");
     assert!(rejected.token.is_empty(), "read failure must fail closed");
-    assert_eq!(
-        r.transact_write_calls.load(Ordering::Acquire),
-        0,
-        "no conditional lock write may be attempted after an incomplete fence read"
-    );
+    assert_eq!(r.transact_write_calls.load(Ordering::Acquire), 0);
     assert!(r.take_recorded_transact_writes().is_empty());
     assert_eq!(r.lock_count_in(Some(l.scope_key())), 0);
 
     // Clear the partial-batch hook and repeat with a complete response.
     r.set_batch_get_hook(None::<fn(&BatchGetReq, BatchGetResp) -> Result<BatchGetResp>>);
-    let loaded = store::load_fences(&tables, tid, l.scope_key(), &ancestors).unwrap();
     assert_eq!(
-        loaded,
+        store::load_fences(&tables, tid, l.scope_key(), &ancestors).unwrap(),
         BTreeMap::from([
             (String::new(), (2, rev_root)),
-            ("dir".to_owned(), (5, rev_dir)),
+            ("dir".to_owned(), (5, rev_dir))
         ])
     );
 
@@ -1209,30 +1195,20 @@ async fn partial_ancestor_fence_batch_rejects_lock_and_complete_batch_uses_revis
     assert_eq!(r.transact_write_calls.load(Ordering::Acquire), 1);
     let writes = r.take_recorded_transact_writes();
     assert_eq!(writes.len(), 1);
-    let actions = &writes[0].items;
-    assert_eq!(actions.len(), 4);
-
-    // Target fence ("dir/sub") was genuinely absent -> attribute_not_exists(scope_key), epoch 1.
-    assert!(actions.iter().any(|action| matches!(
-        action.as_ref(),
-        TransactWriteAction::Put { item, condition, .. }
-            if item.get("path_token") == Some(&AttributeValue::S(store::fence_sk("dir/sub")))
-                && item.get("epoch") == Some(&AttributeValue::N("1".to_owned()))
-                && condition.as_ref() == Some(&store::missing_condition())
-    )));
-    // Ancestor fences ("", "dir") must check the exact revisions returned by batch_get.
-    for (anc, expected_rev) in [("", rev_root), ("dir", rev_dir)] {
-        let expected_key = store::path_key(l.scope_key(), &store::fence_sk(anc));
-        let expected_cond = store::rev_condition(expected_rev);
-        assert!(
-            actions.iter().any(|action| matches!(
-                action.as_ref(),
-                TransactWriteAction::ConditionCheck { key, condition, .. }
-                    if *key == expected_key && *condition == expected_cond
-            )),
-            "expected rev condition for ancestor '{anc}'"
-        );
-    }
+    assert_eq!(writes[0].items.len(), 4);
+    assert_fence_put(&writes[0].items, "dir/sub", 1, &store::missing_condition());
+    assert_fence_check(
+        &writes[0].items,
+        l.scope_key(),
+        "",
+        &store::rev_condition(rev_root),
+    );
+    assert_fence_check(
+        &writes[0].items,
+        l.scope_key(),
+        "dir",
+        &store::rev_condition(rev_dir),
+    );
 
     // Subsequent lock on a child observes the newly created "dir/sub" fence revision as well.
     let rev_sub_1 = ChunkId::from_bytes(&1u64.to_be_bytes());
@@ -1240,151 +1216,124 @@ async fn partial_ancestor_fence_batch_rejects_lock_and_complete_batch_uses_revis
     let _child = acq(&l, "/dir/sub/leaf", "owner", Some(60), false).await;
     let writes = r.take_recorded_transact_writes();
     assert_eq!(writes.len(), 1);
-    let sub_key = store::path_key(l.scope_key(), &store::fence_sk("dir/sub"));
-    assert!(writes[0].items.iter().any(|action| matches!(
-        action.as_ref(),
-        TransactWriteAction::ConditionCheck { key, condition, .. }
-            if *key == sub_key && *condition == store::rev_condition(rev_sub_1)
-    )));
+    assert_fence_check(
+        &writes[0].items,
+        l.scope_key(),
+        "dir/sub",
+        &store::rev_condition(rev_sub_1),
+    );
     assert!(r.load_rec(&l, &created.token).is_some());
     g.quiesce(Duration::from_secs(3)).await.unwrap();
 }
 
 #[tokio::test]
 async fn malformed_ancestor_fence_rows_return_corruption_even_with_valid_rows() {
-    let r = Arc::new(Records::default());
-    let g = gw(&r);
-    let l = bound(&g, "owner", "fence-corrupt");
+    let (r, g, l) = setup_scope("fence-corrupt");
     let tables = r.client();
     let tid = store::table_id(&tables).unwrap();
     let scope_key = l.scope_key().to_owned();
     let ttl = now() + 600;
-    let valid_root = fence_item(
-        &scope_key,
-        "",
-        3,
-        ChunkId::from_bytes(&3u64.to_be_bytes()),
-        ttl,
-    );
-    let valid_sub = fence_item(
-        &scope_key,
-        "dir/sub",
-        7,
-        ChunkId::from_bytes(&7u64.to_be_bytes()),
-        ttl,
-    );
-    let base_dir = || {
+    let mk_fence = |path, epoch: u64| {
         fence_item(
             &scope_key,
-            "dir",
-            4,
-            ChunkId::from_bytes(&4u64.to_be_bytes()),
+            path,
+            epoch,
+            ChunkId::from_bytes(&epoch.to_be_bytes()),
             ttl,
         )
     };
+    let valid_root = mk_fence("", 3);
+    let valid_sub = mk_fence("dir/sub", 7);
+    let base_dir = mk_fence("dir", 4);
     let ancestors = store::ancestor_paths("dir/sub").unwrap();
 
-    let mut cases: Vec<(&str, Item, Option<&str>)> = Vec::new();
-
-    // Missing and malformed path_token.
-    let mut item = base_dir();
-    item.remove("path_token");
-    cases.push(("missing path_token", item, None));
-
-    let mut item = base_dir();
-    item.insert("path_token".to_owned(), AttributeValue::N("42".to_owned()));
-    cases.push(("wrong path_token type (N)", item, Some("42")));
-
-    let mut item = base_dir();
-    item.insert(
-        "path_token".to_owned(),
-        AttributeValue::B(b"f/dir".to_vec()),
-    );
-    cases.push(("wrong path_token type (B)", item, None));
-
-    for (label, bad_sk) in [
-        ("path_token without prefix", "dir"),
-        ("path_token lock prefix", "l/dir\0secret-tok"),
-        ("empty path_token", ""),
-        ("truncated fence prefix", "f"),
-        ("unexpected path_token not requested", "f/other-secret"),
-    ] {
-        let mut item = base_dir();
-        item.insert(
-            "path_token".to_owned(),
-            AttributeValue::S(bad_sk.to_owned()),
-        );
-        let secret = bad_sk.contains("secret").then_some(bad_sk);
-        cases.push((label, item, secret));
-    }
-
-    // Missing, wrong type, invalid text, and overflowing epoch.
-    let mut item = base_dir();
-    item.remove("epoch");
-    cases.push(("missing epoch", item, None));
-
-    for (label, bad_val) in [
-        ("epoch wrong type (S)", AttributeValue::S("4".to_owned())),
-        ("epoch wrong type (B)", AttributeValue::B(vec![4])),
-        ("epoch wrong type (Bool)", AttributeValue::Bool(true)),
-        ("epoch wrong type (Null)", AttributeValue::Null),
-    ] {
-        let mut item = base_dir();
-        item.insert("epoch".to_owned(), bad_val);
-        cases.push((label, item, None));
-    }
-
-    for (label, bad_num) in [
-        ("epoch empty text", ""),
-        ("epoch negative", "-1"),
-        ("epoch leading plus", "+1"),
-        ("epoch decimal", "1.5"),
-        ("epoch scientific", "1e2"),
-        ("epoch non-numeric text", "not-a-number-secret"),
-        ("epoch whitespace", " 1 "),
-        ("epoch u64 overflow", "18446744073709551616"),
-    ] {
-        let mut item = base_dir();
-        item.insert("epoch".to_owned(), AttributeValue::N(bad_num.to_owned()));
-        let secret =
-            (bad_num.contains("secret") || bad_num == "18446744073709551616").then_some(bad_num);
-        cases.push((label, item, secret));
-    }
-
-    // Missing, wrong type, and wrong length rev.
-    let mut item = base_dir();
-    item.remove("rev");
-    cases.push(("missing rev", item, None));
-
-    for (label, bad_rev) in [
+    use AttributeValue as V;
+    let s = |v: &str| Some(V::S(v.into()));
+    let n = |v: &str| Some(V::N(v.into()));
+    let b = |v: &[u8]| Some(V::B(v.to_vec()));
+    // (label, attribute_name, None = remove | Some(bad_val), optional secret marker)
+    let mutations: [(&str, &str, Option<V>, Option<&str>); 29] = [
+        ("missing path_token", "path_token", None, None),
+        (
+            "wrong path_token type (N)",
+            "path_token",
+            n("42"),
+            Some("42"),
+        ),
+        ("wrong path_token type (B)", "path_token", b(b"f/dir"), None),
+        ("path_token without prefix", "path_token", s("dir"), None),
+        (
+            "path_token lock prefix",
+            "path_token",
+            s("l/dir\0secret-tok"),
+            Some("l/dir\0secret-tok"),
+        ),
+        ("empty path_token", "path_token", s(""), None),
+        ("truncated fence prefix", "path_token", s("f"), None),
+        (
+            "unexpected path_token",
+            "path_token",
+            s("f/other-secret"),
+            Some("f/other-secret"),
+        ),
+        ("missing epoch", "epoch", None, None),
+        ("epoch wrong type (S)", "epoch", s("4"), None),
+        ("epoch wrong type (B)", "epoch", b(&[4]), None),
+        (
+            "epoch wrong type (Bool)",
+            "epoch",
+            Some(V::Bool(true)),
+            None,
+        ),
+        ("epoch wrong type (Null)", "epoch", Some(V::Null), None),
+        ("epoch empty text", "epoch", n(""), None),
+        ("epoch negative", "epoch", n("-1"), None),
+        ("epoch leading plus", "epoch", n("+1"), None),
+        ("epoch decimal", "epoch", n("1.5"), None),
+        ("epoch scientific", "epoch", n("1e2"), None),
+        (
+            "epoch non-numeric",
+            "epoch",
+            n("not-a-number-secret"),
+            Some("not-a-number-secret"),
+        ),
+        ("epoch whitespace", "epoch", n(" 1 "), None),
+        (
+            "epoch u64 overflow",
+            "epoch",
+            n("18446744073709551616"),
+            Some("18446744073709551616"),
+        ),
+        ("missing rev", "rev", None, None),
         (
             "rev wrong type (S)",
-            AttributeValue::S("secret-rev".to_owned()),
+            "rev",
+            s("secret-rev"),
+            Some("secret-rev"),
         ),
-        ("rev wrong type (N)", AttributeValue::N("1".to_owned())),
-        ("rev wrong type (Null)", AttributeValue::Null),
-        ("rev empty bytes", AttributeValue::B(Vec::new())),
+        ("rev wrong type (N)", "rev", n("1"), None),
+        ("rev wrong type (Null)", "rev", Some(V::Null), None),
+        ("rev empty bytes", "rev", b(&[]), None),
+        ("rev too short (31 bytes)", "rev", b(&[0xab; 31]), None),
+        ("rev too long (33 bytes)", "rev", b(&[0xab; 33]), None),
         (
-            "rev too short (31 bytes)",
-            AttributeValue::B(vec![0xab; 31]),
+            "mismatched scope_key",
+            "scope_key",
+            s("other-scope-secret"),
+            Some("other-scope-secret"),
         ),
-        ("rev too long (33 bytes)", AttributeValue::B(vec![0xab; 33])),
-    ] {
-        let mut item = base_dir();
-        item.insert("rev".to_owned(), bad_rev);
-        let secret = (label == "rev wrong type (S)").then_some("secret-rev");
-        cases.push((label, item, secret));
-    }
+    ];
 
-    // Mismatched scope_key.
-    let mut item = base_dir();
-    item.insert(
-        "scope_key".to_owned(),
-        AttributeValue::S("other-scope-secret".to_owned()),
-    );
-    cases.push(("mismatched scope_key", item, Some("other-scope-secret")));
-
-    for (label, corrupt_item, secret) in cases {
+    for (label, field, replacement, secret) in mutations {
+        let mut corrupt_item = base_dir.clone();
+        match replacement {
+            Some(val) => {
+                corrupt_item.insert(field.to_owned(), val);
+            }
+            None => {
+                corrupt_item.remove(field);
+            }
+        }
         let items = vec![valid_root.clone(), corrupt_item, valid_sub.clone()];
         r.set_batch_get_hook(Some(move |_req: &BatchGetReq, _resp: BatchGetResp| {
             Ok(BatchGetResp {
@@ -1400,74 +1349,62 @@ async fn malformed_ancestor_fence_rows_return_corruption_even_with_valid_rows() 
             .expect_err(&format!("case '{label}' must fail with Corruption"));
         assert!(
             matches!(err, Error::Corruption(_)),
-            "case '{label}' expected Error::Corruption, got: {err:?}"
+            "case '{label}': {err:?}"
         );
         if let Some(secret) = secret {
             assert!(
                 !err.to_string().contains(secret),
-                "case '{label}' must not leak raw payload in error: {err}"
+                "case '{label}' leaked raw payload: {err}"
             );
         }
 
         // Also verify lock() fails closed with zero transactional writes.
         r.transact_write_calls.store(0, Ordering::Release);
-        let rejected = l
-            .lock(
-                &DavPath::new("/dir/sub").unwrap(),
-                Some("owner"),
-                None,
-                Some(Duration::from_secs(60)),
-                false,
-                false,
-            )
+        let rejected = try_lock(&l, "/dir/sub", "owner", Some(60), false)
             .await
             .expect_err(&format!("case '{label}' must abort lock()"));
         assert!(rejected.token.is_empty(), "case '{label}' must fail closed");
         assert_eq!(
             r.transact_write_calls.load(Ordering::Acquire),
             0,
-            "case '{label}' must not attempt transact_write"
+            "case '{label}'"
         );
     }
 
-    // Duplicate path_token in the same batch must also fail with Corruption.
-    let dup_items = vec![valid_root.clone(), base_dir(), base_dir()];
-    r.set_batch_get_hook(Some(move |_req: &BatchGetReq, _resp: BatchGetResp| {
-        Ok(BatchGetResp {
-            tables: vec![BatchGetTableItems {
+    // Batch-envelope corruption cases: duplicate path_token, wrong table count, mismatched table_id.
+    let envelope_cases = [
+        (
+            "duplicate path_token",
+            vec![BatchGetTableItems {
                 table_id: tid,
-                items: dup_items.clone(),
+                items: vec![valid_root.clone(), base_dir.clone(), base_dir],
                 unprocessed_keys: Vec::new(),
             }],
-        })
-    }));
-    assert!(matches!(
-        store::load_fences(&tables, tid, &scope_key, &ancestors),
-        Err(Error::Corruption(_))
-    ));
-
-    // Wrong table count and mismatched table_id must fail with Corruption.
-    r.set_batch_get_hook(Some(move |_req: &BatchGetReq, _resp: BatchGetResp| {
-        Ok(BatchGetResp { tables: Vec::new() })
-    }));
-    assert!(matches!(
-        store::load_fences(&tables, tid, &scope_key, &ancestors),
-        Err(Error::Corruption(_))
-    ));
-
-    r.set_batch_get_hook(Some(move |_req: &BatchGetReq, _resp: BatchGetResp| {
-        Ok(BatchGetResp {
-            tables: vec![BatchGetTableItems {
+        ),
+        ("empty batch tables", Vec::new()),
+        (
+            "mismatched table_id",
+            vec![BatchGetTableItems {
                 table_id: TableId(tid.0.wrapping_add(1)),
-                items: vec![valid_root.clone()],
+                items: vec![valid_root],
                 unprocessed_keys: Vec::new(),
             }],
-        })
-    }));
-    assert!(matches!(
-        store::load_fences(&tables, tid, &scope_key, &ancestors),
-        Err(Error::Corruption(_))
-    ));
+        ),
+    ];
+    for (label, batch_tables) in envelope_cases {
+        r.set_batch_get_hook(Some(move |_req: &BatchGetReq, _resp: BatchGetResp| {
+            Ok(BatchGetResp {
+                tables: batch_tables.clone(),
+            })
+        }));
+        assert!(
+            matches!(
+                store::load_fences(&tables, tid, &scope_key, &ancestors),
+                Err(Error::Corruption(_))
+            ),
+            "{label}: expected Corruption"
+        );
+    }
 
     r.set_batch_get_hook(None::<fn(&BatchGetReq, BatchGetResp) -> Result<BatchGetResp>>);
     g.quiesce(Duration::from_secs(3)).await.unwrap();
@@ -1475,36 +1412,40 @@ async fn malformed_ancestor_fence_rows_return_corruption_even_with_valid_rows() 
 
 #[tokio::test]
 async fn fence_reads_preserve_empty_input_absent_fences_and_valid_zero_epoch() {
-    let r = Arc::new(Records::default());
-    let g = gw(&r);
-    let l = bound(&g, "owner", "fence-valid-boundaries");
+    let (r, g, l) = setup_scope("fence-valid-boundaries");
     let tables = r.client();
     let tid = store::table_id(&tables).unwrap();
 
     // 1. Empty input returns an empty map without issuing a batch_get.
     r.batch_get_calls.store(0, Ordering::Release);
-    let empty = store::load_fences(&tables, tid, l.scope_key(), &[]).unwrap();
-    assert!(empty.is_empty());
+    assert!(
+        store::load_fences(&tables, tid, l.scope_key(), &[])
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(r.batch_get_calls.load(Ordering::Acquire), 0);
 
     // 2. Complete read where no fences exist returns an empty map (genuinely absent).
     let absent_paths = store::ancestor_paths("fresh/path").unwrap();
-    let absent = store::load_fences(&tables, tid, l.scope_key(), &absent_paths).unwrap();
-    assert!(absent.is_empty());
+    assert!(
+        store::load_fences(&tables, tid, l.scope_key(), &absent_paths)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(r.batch_get_calls.load(Ordering::Acquire), 1);
 
     // 3. Valid zero epoch (e.g., produced when u64::MAX wraps to 0) is accepted and preserved.
     let ttl = now() + 600;
     let rev_max = ChunkId::from_bytes(&u64::MAX.to_be_bytes());
+    let rev_zero = ChunkId::from_bytes(&0u64.to_be_bytes());
     put_raw_item(
         &r,
         tid,
         fence_item(l.scope_key(), "wrap", u64::MAX, rev_max, ttl),
     );
     let wrap_ancestors = store::ancestor_paths("wrap").unwrap();
-    let before_wrap = store::load_fences(&tables, tid, l.scope_key(), &wrap_ancestors).unwrap();
     assert_eq!(
-        before_wrap,
+        store::load_fences(&tables, tid, l.scope_key(), &wrap_ancestors).unwrap(),
         BTreeMap::from([("wrap".to_owned(), (u64::MAX, rev_max))])
     );
 
@@ -1513,22 +1454,14 @@ async fn fence_reads_preserve_empty_input_absent_fences_and_valid_zero_epoch() {
     let wrap_lock = acq(&l, "/wrap", "owner", Some(60), false).await;
     let writes = r.take_recorded_transact_writes();
     assert_eq!(writes.len(), 1);
-    assert!(writes[0].items.iter().any(|action| matches!(
-        action.as_ref(),
-        TransactWriteAction::Put { item, condition, .. }
-            if item.get("path_token") == Some(&AttributeValue::S(store::fence_sk("wrap")))
-                && item.get("epoch") == Some(&AttributeValue::N("0".to_owned()))
-                && condition.as_ref() == Some(&store::rev_condition(rev_max))
-    )));
+    assert_fence_put(&writes[0].items, "wrap", 0, &store::rev_condition(rev_max));
     l.unlock(&DavPath::new("/wrap").unwrap(), &wrap_lock.token)
         .await
         .unwrap();
 
     // Reading the wrapped zero-epoch fence succeeds and returns (0, rev_zero).
-    let rev_zero = ChunkId::from_bytes(&0u64.to_be_bytes());
-    let after_wrap = store::load_fences(&tables, tid, l.scope_key(), &wrap_ancestors).unwrap();
     assert_eq!(
-        after_wrap,
+        store::load_fences(&tables, tid, l.scope_key(), &wrap_ancestors).unwrap(),
         BTreeMap::from([("wrap".to_owned(), (0, rev_zero))])
     );
 
@@ -1537,38 +1470,30 @@ async fn fence_reads_preserve_empty_input_absent_fences_and_valid_zero_epoch() {
     let _re_locked = acq(&l, "/wrap", "owner", Some(60), false).await;
     let writes = r.take_recorded_transact_writes();
     assert_eq!(writes.len(), 1);
-    assert!(writes[0].items.iter().any(|action| matches!(
-        action.as_ref(),
-        TransactWriteAction::Put { item, condition, .. }
-            if item.get("path_token") == Some(&AttributeValue::S(store::fence_sk("wrap")))
-                && item.get("epoch") == Some(&AttributeValue::N("1".to_owned()))
-                && condition.as_ref() == Some(&store::rev_condition(rev_zero))
-    )));
+    assert_fence_put(&writes[0].items, "wrap", 1, &store::rev_condition(rev_zero));
 
-    // And an explicit zero-epoch ancestor fence is checked by revision (not missing) when locking a child.
-    let zero_child_rev = ChunkId::from_bytes(&0u64.to_be_bytes());
+    // Explicit zero-epoch ancestor fence is checked by revision while genuinely absent root uses missing_condition.
     put_raw_item(
         &r,
         tid,
-        fence_item(l.scope_key(), "zero-anc", 0, zero_child_rev, ttl),
+        fence_item(l.scope_key(), "zero-anc", 0, rev_zero, ttl),
     );
     r.take_recorded_transact_writes();
     let _child_lock = acq(&l, "/zero-anc/doc", "owner", Some(60), false).await;
     let writes = r.take_recorded_transact_writes();
     assert_eq!(writes.len(), 1);
-    let zero_anc_key = store::path_key(l.scope_key(), &store::fence_sk("zero-anc"));
-    assert!(writes[0].items.iter().any(|action| matches!(
-        action.as_ref(),
-        TransactWriteAction::ConditionCheck { key, condition, .. }
-            if *key == zero_anc_key && *condition == store::rev_condition(zero_child_rev)
-    )));
-    // Root "" was genuinely absent -> checked with missing_condition().
-    let root_key = store::path_key(l.scope_key(), &store::fence_sk(""));
-    assert!(writes[0].items.iter().any(|action| matches!(
-        action.as_ref(),
-        TransactWriteAction::ConditionCheck { key, condition, .. }
-            if *key == root_key && *condition == store::missing_condition()
-    )));
+    assert_fence_check(
+        &writes[0].items,
+        l.scope_key(),
+        "zero-anc",
+        &store::rev_condition(rev_zero),
+    );
+    assert_fence_check(
+        &writes[0].items,
+        l.scope_key(),
+        "",
+        &store::missing_condition(),
+    );
 
     g.quiesce(Duration::from_secs(3)).await.unwrap();
 }
