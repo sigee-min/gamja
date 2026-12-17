@@ -99,6 +99,82 @@ async fn ecr_call(
     (res.status, ct, json)
 }
 
+async fn ecr_ok(srv: &Running, action: &str, payload: Value, who: Option<&str>) -> Value {
+    let (status, ct, body) = ecr_call(srv, action, payload, who).await;
+    assert_eq!(status, 200, "{action}: body={body}");
+    assert_eq!(ct, ECR_CONTENT_TYPE, "{action}");
+    body
+}
+
+async fn ecr_err(
+    srv: &Running,
+    action: &str,
+    payload: Value,
+    who: Option<&str>,
+    expected_type: &str,
+) -> Value {
+    let (status, ct, body) = ecr_call(srv, action, payload, who).await;
+    assert_eq!(status, 400, "{action}: body={body}");
+    assert_eq!(ct, ECR_CONTENT_TYPE, "{action}");
+    assert_eq!(body["__type"], expected_type, "{action}: body={body}");
+    body
+}
+
+fn raw_get_item(
+    tables: &PlatformTableClient,
+    table_id: TableId,
+    pk: &str,
+    sk: &str,
+) -> Option<BTreeMap<String, AttributeValue>> {
+    tables
+        .tables()
+        .get_item(&GetItemReq {
+            table_id,
+            key: TableKey {
+                pk: KeyScalar::String(pk.to_owned()),
+                sk: Some(KeyScalar::String(sk.to_owned())),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .unwrap()
+        .item
+}
+
+fn raw_put_item(
+    tables: &PlatformTableClient,
+    table_id: TableId,
+    item: BTreeMap<String, AttributeValue>,
+) {
+    tables
+        .tables()
+        .put_item(&PutItemReq {
+            table_id,
+            item,
+            condition: None,
+            return_values: ReturnValues::None,
+        })
+        .unwrap();
+}
+
+fn content_digest(headers: &http::HeaderMap) -> &str {
+    headers
+        .get("docker-content-digest")
+        .unwrap()
+        .to_str()
+        .unwrap()
+}
+
+fn failure_codes(body: &Value) -> Vec<&str> {
+    body["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["failureCode"].as_str().unwrap())
+        .collect()
+}
+
 fn manifest_json(
     config_digest: &str,
     config_len: usize,
@@ -177,27 +253,26 @@ async fn ecr_repository_lifecycle_pagination_and_auth() {
     })
     .await;
 
-    // Unauthenticated fails closed with UnrecognizedClientException.
-    let (status, ct, body) = ecr_call(&srv, "DescribeRepositories", json!({}), None).await;
-    assert_eq!(status, 400);
-    assert_eq!(ct, ECR_CONTENT_TYPE);
-    assert_eq!(body["__type"], "UnrecognizedClientException");
-
-    // Reader cannot create repositories.
-    let (status, _, body) = ecr_call(
+    // Unauthenticated fails closed with UnrecognizedClientException; reader cannot create repos.
+    ecr_err(
+        &srv,
+        "DescribeRepositories",
+        json!({}),
+        None,
+        "UnrecognizedClientException",
+    )
+    .await;
+    ecr_err(
         &srv,
         "CreateRepository",
         json!({"repositoryName": "team/app"}),
         Some("reader"),
+        "AccessDeniedException",
     )
     .await;
-    assert_eq!(status, 400);
-    assert_eq!(body["__type"], "AccessDeniedException");
 
     // GetAuthorizationToken delegates to injected EcrHook.
-    let (status, _, body) =
-        ecr_call(&srv, "GetAuthorizationToken", json!({}), Some("reader")).await;
-    assert_eq!(status, 200);
+    let body = ecr_ok(&srv, "GetAuthorizationToken", json!({}), Some("reader")).await;
     assert_eq!(
         body["authorizationData"][0]["authorizationToken"],
         "dXNlcjpwYXNz"
@@ -213,88 +288,82 @@ async fn ecr_repository_lifecycle_pagination_and_auth() {
         ("beta/svc", "IMMUTABLE"),
         ("gamma/svc", "MUTABLE"),
     ] {
-        let (status, ct, body) = ecr_call(
+        let body = ecr_ok(
             &srv,
             "CreateRepository",
             json!({"repositoryName": name, "imageTagMutability": mutability}),
             Some("writer"),
         )
         .await;
-        assert_eq!(status, 200);
-        assert_eq!(ct, ECR_CONTENT_TYPE);
-        assert_eq!(body["repository"]["registryId"], "123456789012");
-        assert_eq!(body["repository"]["repositoryName"], name);
+        let repo = &body["repository"];
+        assert_eq!(repo["registryId"], "123456789012");
+        assert_eq!(repo["repositoryName"], name);
         assert_eq!(
-            body["repository"]["repositoryUri"],
+            repo["repositoryUri"],
             format!("registry.example.test/{name}")
         );
         assert_eq!(
-            body["repository"]["repositoryArn"],
+            repo["repositoryArn"],
             format!("custom:ecr:us-east-1:123456789012:repository/{name}")
         );
-        assert_eq!(body["repository"]["imageTagMutability"], mutability);
-        assert!(body["repository"]["createdAt"].as_u64().unwrap() > 0);
+        assert_eq!(repo["imageTagMutability"], mutability);
+        assert!(repo["createdAt"].as_u64().unwrap() > 0);
     }
 
-    let (status, _, body) = ecr_call(
+    ecr_err(
         &srv,
         "CreateRepository",
         json!({"repositoryName": "alpha/svc"}),
         Some("writer"),
+        "RepositoryAlreadyExistsException",
     )
     .await;
-    assert_eq!(status, 400);
-    assert_eq!(body["__type"], "RepositoryAlreadyExistsException");
 
     // DescribeRepositories pagination (maxResults=2 -> nextToken -> page 2).
-    let (status, _, p1) = ecr_call(
+    let p1 = ecr_ok(
         &srv,
         "DescribeRepositories",
         json!({"maxResults": 2}),
         Some("writer"),
     )
     .await;
-    assert_eq!(status, 200);
     assert_eq!(p1["repositories"].as_array().unwrap().len(), 2);
     assert_eq!(p1["repositories"][0]["repositoryName"], "alpha/svc");
     assert_eq!(p1["repositories"][1]["repositoryName"], "beta/svc");
     let token = p1["nextToken"].as_str().unwrap().to_owned();
 
-    let (status, _, p2) = ecr_call(
+    let p2 = ecr_ok(
         &srv,
         "DescribeRepositories",
         json!({"maxResults": 2, "nextToken": token}),
         Some("writer"),
     )
     .await;
-    assert_eq!(status, 200);
     assert_eq!(p2["repositories"].as_array().unwrap().len(), 1);
     assert_eq!(p2["repositories"][0]["repositoryName"], "gamma/svc");
     assert!(p2.get("nextToken").is_none());
 
     // DescribeRepositories by name + missing repo error.
-    let (status, _, by_name) = ecr_call(
+    let by_name = ecr_ok(
         &srv,
         "DescribeRepositories",
         json!({"repositoryNames": ["beta/svc"]}),
         Some("reader"),
     )
     .await;
-    assert_eq!(status, 200);
     assert_eq!(
         by_name["repositories"][0]["imageTagMutability"],
         "IMMUTABLE"
     );
 
-    let (status, _, missing) = ecr_call(
+    ecr_err(
         &srv,
         "DescribeRepositories",
         json!({"repositoryNames": ["does/not-exist"]}),
         Some("writer"),
+        "RepositoryNotFoundException",
     )
     .await;
-    assert_eq!(status, 400);
-    assert_eq!(missing["__type"], "RepositoryNotFoundException");
 
     srv.stop().await;
 }
@@ -305,11 +374,14 @@ async fn ecr_standalone_get_authorization_token_fails_closed() {
     let p = pool(&dir.path().join("ecr-no-hook.img"));
     let srv = Running::start(&p).await;
 
-    let (status, ct, body) =
-        ecr_call(&srv, "GetAuthorizationToken", json!({}), Some("writer")).await;
-    assert_eq!(status, 400);
-    assert_eq!(ct, ECR_CONTENT_TYPE);
-    assert_eq!(body["__type"], "AccessDeniedException");
+    ecr_err(
+        &srv,
+        "GetAuthorizationToken",
+        json!({}),
+        Some("writer"),
+        "AccessDeniedException",
+    )
+    .await;
 
     srv.stop().await;
 }
@@ -320,14 +392,13 @@ async fn ecr_delete_repository_reclaims_catalog_and_staging() {
     let p = pool(&dir.path().join("ecr-delete.img"));
     let srv = Running::start(&p).await;
 
-    let (status, _, _) = ecr_call(
+    ecr_ok(
         &srv,
         "CreateRepository",
         json!({"repositoryName": "cleanup/app"}),
         Some("writer"),
     )
     .await;
-    assert_eq!(status, 200);
 
     // Push blobs + 2 tagged manifests via OCI v2.
     let cfg = b"{\"architecture\":\"amd64\"}";
@@ -337,13 +408,7 @@ async fn ecr_delete_repository_reclaims_catalog_and_staging() {
     let m1 = manifest_json(&cfg_d, cfg.len(), &layer_d, layer.len());
     let put1 = srv.put_manifest("cleanup/app", "v1", &m1).await;
     assert_eq!(put1.status, 201);
-    let m1_digest = put1
-        .headers
-        .get("docker-content-digest")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
+    let m1_digest = content_digest(&put1.headers).to_owned();
 
     // Also attach a referrer manifest targeting m1.
     let ref_m = serde_json::to_vec(&json!({
@@ -368,8 +433,10 @@ async fn ecr_delete_repository_reclaims_catalog_and_staging() {
     }))
     .unwrap();
     let ref_d = sha(&ref_m);
-    let put_ref = srv.put_manifest("cleanup/app", &ref_d, &ref_m).await;
-    assert_eq!(put_ref.status, 201);
+    assert_eq!(
+        srv.put_manifest("cleanup/app", &ref_d, &ref_m).await.status,
+        201
+    );
 
     // Also stage an upload session and a manifest-gc marker to distinguish private ownership from catalog cleanup.
     let upload_loc = srv.begin("cleanup/app").await;
@@ -388,93 +455,76 @@ async fn ecr_delete_repository_reclaims_catalog_and_staging() {
     }))
     .unwrap();
     let orphan_rev = model::ChunkId::from_bytes(&orphan_val);
-    srv.tables
-        .tables()
-        .put_item(&PutItemReq {
-            table_id: gc_tid,
-            item: BTreeMap::from([
-                (
-                    "gc_kind".to_owned(),
-                    AttributeValue::S("manifest".to_owned()),
-                ),
-                (
-                    "task_key".to_owned(),
-                    AttributeValue::S("manifest-gc/00000000009999999999/test-orphan".to_owned()),
-                ),
-                ("val".to_owned(), AttributeValue::B(orphan_val)),
-                ("rev".to_owned(), AttributeValue::B(orphan_rev.0.to_vec())),
-            ]),
-            condition: None,
-            return_values: ReturnValues::None,
-        })
-        .unwrap();
+    raw_put_item(
+        &srv.tables,
+        gc_tid,
+        BTreeMap::from([
+            (
+                "gc_kind".to_owned(),
+                AttributeValue::S("manifest".to_owned()),
+            ),
+            (
+                "task_key".to_owned(),
+                AttributeValue::S("manifest-gc/00000000009999999999/test-orphan".to_owned()),
+            ),
+            ("val".to_owned(), AttributeValue::B(orphan_val)),
+            ("rev".to_owned(), AttributeValue::B(orphan_rev.0.to_vec())),
+        ]),
+    );
 
     // Non-force delete fails closed with RepositoryNotEmptyException.
-    let (status, _, body) = ecr_call(
+    ecr_err(
         &srv,
         "DeleteRepository",
         json!({"repositoryName": "cleanup/app", "force": false}),
         Some("writer"),
+        "RepositoryNotEmptyException",
     )
     .await;
-    assert_eq!(status, 400);
-    assert_eq!(body["__type"], "RepositoryNotEmptyException");
 
     // Force delete succeeds and leaves ZERO residual rows in repos, tags, manifests, and gc.
-    let (status, _, body) = ecr_call(
+    let body = ecr_ok(
         &srv,
         "DeleteRepository",
         json!({"repositoryName": "cleanup/app", "force": true}),
         Some("writer"),
     )
     .await;
-    assert_eq!(status, 200);
     assert_eq!(body["repository"]["repositoryName"], "cleanup/app");
 
-    assert_eq!(
-        count_repo_rows(
-            &srv.tables,
-            srv.tables
-                .ensure_or_resolve(&contracts::table::platform_specs::registry_tags_spec())
-                .unwrap(),
+    for (spec, pk_attr, pk_val) in [
+        (
+            contracts::table::platform_specs::registry_tags_spec(),
             "repo",
             "cleanup/app",
         ),
-        0
-    );
-    assert_eq!(
-        count_repo_rows(
-            &srv.tables,
-            srv.tables
-                .ensure_or_resolve(&contracts::table::platform_specs::registry_manifests_spec())
-                .unwrap(),
+        (
+            contracts::table::platform_specs::registry_manifests_spec(),
             "repo",
             "cleanup/app",
         ),
-        0
-    );
-    assert_eq!(
-        count_repo_rows(
-            &srv.tables,
-            srv.tables
-                .ensure_or_resolve(&contracts::table::platform_specs::registry_repos_spec())
-                .unwrap(),
+        (
+            contracts::table::platform_specs::registry_repos_spec(),
             "catalog",
             "repos",
         ),
-        0
-    );
-    assert_eq!(
-        count_repo_rows(
-            &srv.tables,
-            srv.tables
-                .ensure_or_resolve(&contracts::table::platform_specs::registry_gc_spec())
-                .unwrap(),
+        (
+            contracts::table::platform_specs::registry_gc_spec(),
             "gc_kind",
             "manifest",
         ),
-        0
-    );
+    ] {
+        assert_eq!(
+            count_repo_rows(
+                &srv.tables,
+                srv.tables.ensure_or_resolve(&spec).unwrap(),
+                pk_attr,
+                pk_val
+            ),
+            0,
+            "{pk_attr}={pk_val}"
+        );
+    }
     assert!(load_upload_val(&srv.tables, &key).is_none());
     assert_eq!(srv.gateway.durable_spool_counters().unwrap(), (0, 0));
     for prefix in ["upload/", "part/", "gc/", "expiry/", "intent/"] {
@@ -482,15 +532,14 @@ async fn ecr_delete_repository_reclaims_catalog_and_staging() {
     }
 
     // Deleting again returns RepositoryNotFoundException.
-    let (status, _, body) = ecr_call(
+    ecr_err(
         &srv,
         "DeleteRepository",
         json!({"repositoryName": "cleanup/app", "force": true}),
         Some("writer"),
+        "RepositoryNotFoundException",
     )
     .await;
-    assert_eq!(status, 400);
-    assert_eq!(body["__type"], "RepositoryNotFoundException");
 
     srv.stop().await;
 }
@@ -581,19 +630,16 @@ async fn ecr_images_batch_ops_and_oci_cross_protocol_roundtrip() {
     let p = pool(&dir.path().join("ecr-roundtrip.img"));
     let srv = Running::start(&p).await;
 
-    let (status, _, _) = ecr_call(
+    // 1. Push blobs + tagged & untagged manifests via OCI v2.
+    ecr_ok(
         &srv,
         "CreateRepository",
         json!({"repositoryName": "cross/app", "imageTagMutability": "IMMUTABLE"}),
         Some("writer"),
     )
     .await;
-    assert_eq!(status, 200);
-
-    // 1. Push blobs + tagged & untagged manifests via OCI v2.
     let cfg = b"{\"os\":\"linux\"}";
-    let layer1 = b"layer-one";
-    let layer2 = b"layer-two";
+    let (layer1, layer2) = (b"layer-one", b"layer-two");
     let cfg_d = srv.blob("cross/app", cfg).await;
     let layer1_d = srv.blob("cross/app", layer1).await;
     let layer2_d = srv.blob("cross/app", layer2).await;
@@ -608,82 +654,69 @@ async fn ecr_images_batch_ops_and_oci_cross_protocol_roundtrip() {
 
     // 2. Verify OCI v2 push is visible via ECR BatchCheckLayerAvailability (with partial failures).
     let missing_d = format!("sha256:{}", "f".repeat(64));
-    let (status, _, layers_resp) = ecr_call(
+    let layers_resp = ecr_ok(
         &srv,
         "BatchCheckLayerAvailability",
-        json!({
-            "repositoryName": "cross/app",
-            "layerDigests": [layer1_d, missing_d, "not-a-digest"]
-        }),
+        json!({"repositoryName": "cross/app", "layerDigests": [layer1_d, missing_d, "not-a-digest"]}),
         Some("reader"),
     )
     .await;
-    assert_eq!(status, 200);
     assert_eq!(layers_resp["layers"].as_array().unwrap().len(), 2);
     assert_eq!(layers_resp["layers"][0]["layerAvailability"], "AVAILABLE");
     assert_eq!(layers_resp["layers"][0]["layerSize"], layer1.len() as u64);
     assert_eq!(layers_resp["layers"][1]["layerAvailability"], "UNAVAILABLE");
-    assert_eq!(layers_resp["failures"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        layers_resp["failures"][0]["failureCode"],
-        "InvalidLayerDigest"
-    );
+    assert_eq!(failure_codes(&layers_resp), vec!["InvalidLayerDigest"]);
 
     // 3. ListImages with tagStatus filters (TAGGED, UNTAGGED, ALL) + pagination.
-    let (status, _, tagged) = ecr_call(
+    let tagged = ecr_ok(
         &srv,
         "ListImages",
         json!({"repositoryName": "cross/app", "filter": {"tagStatus": "TAGGED"}}),
         Some("reader"),
     )
     .await;
-    assert_eq!(status, 200);
     assert_eq!(tagged["imageIds"].as_array().unwrap().len(), 1);
     assert_eq!(tagged["imageIds"][0]["imageTag"], "v1");
     assert_eq!(tagged["imageIds"][0]["imageDigest"], m1_d);
 
-    let (status, _, untagged) = ecr_call(
+    let untagged = ecr_ok(
         &srv,
         "ListImages",
         json!({"repositoryName": "cross/app", "filter": {"tagStatus": "UNTAGGED"}}),
         Some("reader"),
     )
     .await;
-    assert_eq!(status, 200);
     assert_eq!(untagged["imageIds"].as_array().unwrap().len(), 1);
     assert_eq!(untagged["imageIds"][0]["imageDigest"], m2_d);
     assert!(untagged["imageIds"][0].get("imageTag").is_none());
 
-    let (status, _, page1) = ecr_call(
+    let page1 = ecr_ok(
         &srv,
         "ListImages",
         json!({"repositoryName": "cross/app", "filter": {"tagStatus": "ALL"}, "maxResults": 1}),
         Some("reader"),
     )
     .await;
-    assert_eq!(status, 200);
     assert_eq!(page1["imageIds"].as_array().unwrap().len(), 1);
     let tok = page1["nextToken"].as_str().unwrap().to_owned();
-    let (status, _, page2) = ecr_call(
+    let page2 = ecr_ok(
         &srv,
         "ListImages",
         json!({"repositoryName": "cross/app", "maxResults": 1, "nextToken": tok}),
         Some("reader"),
     )
     .await;
-    assert_eq!(status, 200);
     assert_eq!(page2["imageIds"].as_array().unwrap().len(), 1);
     assert!(page2.get("nextToken").is_none());
 
-    // 4. DescribeImages returns full metadata and supports pagination.
-    let (status, _, desc) = ecr_call(
+    // 4. DescribeImages returns full metadata.
+    let desc = ecr_ok(
         &srv,
         "DescribeImages",
         json!({"repositoryName": "cross/app", "imageIds": [{"imageTag": "v1"}]}),
         Some("reader"),
     )
     .await;
-    assert_eq!(status, 200);
     assert_eq!(desc["imageDetails"].as_array().unwrap().len(), 1);
     assert_eq!(desc["imageDetails"][0]["imageDigest"], m1_d);
     assert_eq!(desc["imageDetails"][0]["imageTags"], json!(["v1"]));
@@ -692,7 +725,7 @@ async fn ecr_images_batch_ops_and_oci_cross_protocol_roundtrip() {
     assert!(desc["imageDetails"][0]["imagePushedAt"].as_u64().unwrap() > 0);
 
     // 5. BatchGetImage returns manifests + per-item failures.
-    let (status, _, batch_get) = ecr_call(
+    let batch_get = ecr_ok(
         &srv,
         "BatchGetImage",
         json!({
@@ -707,37 +740,29 @@ async fn ecr_images_batch_ops_and_oci_cross_protocol_roundtrip() {
         Some("reader"),
     )
     .await;
-    assert_eq!(status, 200);
     assert_eq!(batch_get["images"].as_array().unwrap().len(), 1);
     assert_eq!(
         batch_get["images"][0]["imageManifest"].as_str().unwrap(),
         std::str::from_utf8(&m1).unwrap()
     );
-    let failures = batch_get["failures"].as_array().unwrap();
-    assert_eq!(failures.len(), 3);
-    assert_eq!(failures[0]["failureCode"], "ImageNotFound");
-    assert_eq!(failures[1]["failureCode"], "InvalidImageTag");
-    assert_eq!(failures[2]["failureCode"], "InvalidImageDigest");
+    assert_eq!(
+        failure_codes(&batch_get),
+        vec!["ImageNotFound", "InvalidImageTag", "InvalidImageDigest"]
+    );
 
     // 6. PutImage via ECR (immutable repo rejects overwriting v1 with different digest).
     let m2_str = std::str::from_utf8(&m2).unwrap();
-    let (status, _, imm_err) = ecr_call(
+    ecr_err(
         &srv,
         "PutImage",
-        json!({
-            "repositoryName": "cross/app",
-            "imageManifest": m2_str,
-            "imageManifestMediaType": IMAGE,
-            "imageTag": "v1"
-        }),
+        json!({"repositoryName": "cross/app", "imageManifest": m2_str, "imageManifestMediaType": IMAGE, "imageTag": "v1"}),
         Some("writer"),
+        "ImageTagAlreadyExistsException",
     )
     .await;
-    assert_eq!(status, 400);
-    assert_eq!(imm_err["__type"], "ImageTagAlreadyExistsException");
 
     // PutImage with new tag "ecr-v2" succeeds and is pullable via OCI v2!
-    let (status, _, put_resp) = ecr_call(
+    let put_resp = ecr_ok(
         &srv,
         "PutImage",
         json!({
@@ -750,25 +775,16 @@ async fn ecr_images_batch_ops_and_oci_cross_protocol_roundtrip() {
         Some("writer"),
     )
     .await;
-    assert_eq!(status, 200);
     assert_eq!(put_resp["image"]["imageId"]["imageDigest"], m2_d);
     assert_eq!(put_resp["image"]["imageId"]["imageTag"], "ecr-v2");
 
     let oci_get = srv.get("/v2/cross/app/manifests/ecr-v2").await;
     assert_eq!(oci_get.status, 200);
     assert_eq!(oci_get.body, m2);
-    assert_eq!(
-        oci_get
-            .headers
-            .get("docker-content-digest")
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        m2_d
-    );
+    assert_eq!(content_digest(&oci_get.headers), m2_d);
 
     // 7. BatchDeleteImage deletes tag + digest and reports partial failures.
-    let (status, _, batch_del) = ecr_call(
+    let batch_del = ecr_ok(
         &srv,
         "BatchDeleteImage",
         json!({
@@ -783,13 +799,10 @@ async fn ecr_images_batch_ops_and_oci_cross_protocol_roundtrip() {
         Some("writer"),
     )
     .await;
-    assert_eq!(status, 200);
     assert!(batch_del["imageIds"].as_array().unwrap().len() >= 2);
-    assert_eq!(batch_del["failures"].as_array().unwrap().len(), 2);
-    assert_eq!(batch_del["failures"][0]["failureCode"], "ImageNotFound");
     assert_eq!(
-        batch_del["failures"][1]["failureCode"],
-        "InvalidImageDigest"
+        failure_codes(&batch_del),
+        vec!["ImageNotFound", "InvalidImageDigest"]
     );
 
     // Verify OCI v2 sees deleted tag & manifest as 404.
@@ -817,58 +830,37 @@ async fn ecr_rejects_legacy_repo_marker_rows() {
         .unwrap();
     let legacy_val = b"legacy/repo".to_vec();
     let rev = model::ChunkId::from_bytes(&legacy_val);
-    srv.tables
-        .tables()
-        .put_item(&PutItemReq {
-            table_id: tid,
-            item: BTreeMap::from([
-                ("catalog".to_owned(), AttributeValue::S("repos".to_owned())),
-                (
-                    "repo".to_owned(),
-                    AttributeValue::S("legacy/repo".to_owned()),
-                ),
-                ("val".to_owned(), AttributeValue::B(legacy_val)),
-                ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
-            ]),
-            condition: None,
-            return_values: ReturnValues::None,
-        })
-        .unwrap();
+    raw_put_item(
+        &srv.tables,
+        tid,
+        BTreeMap::from([
+            ("catalog".to_owned(), AttributeValue::S("repos".to_owned())),
+            (
+                "repo".to_owned(),
+                AttributeValue::S("legacy/repo".to_owned()),
+            ),
+            ("val".to_owned(), AttributeValue::B(legacy_val)),
+            ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
+        ]),
+    );
 
-    let (status, _, body) = ecr_call(
+    ecr_err(
         &srv,
         "DescribeRepositories",
         json!({"repositoryNames": ["legacy/repo"]}),
         Some("reader"),
+        "InvalidParameterException",
     )
     .await;
-    assert_eq!(status, 400);
-    assert_eq!(body["__type"], "InvalidParameterException");
-    let (status, _, del) = ecr_call(
+    ecr_err(
         &srv,
         "DeleteRepository",
         json!({"repositoryName": "legacy/repo"}),
         Some("writer"),
+        "InvalidParameterException",
     )
     .await;
-    assert_eq!(status, 400);
-    assert_eq!(del["__type"], "InvalidParameterException");
-    let row = srv
-        .tables
-        .tables()
-        .get_item(&GetItemReq {
-            table_id: tid,
-            key: TableKey {
-                pk: KeyScalar::String("repos".into()),
-                sk: Some(KeyScalar::String("legacy/repo".into())),
-            },
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })
-        .unwrap()
-        .item
-        .unwrap();
+    let row = raw_get_item(&srv.tables, tid, "repos", "legacy/repo").unwrap();
     assert_eq!(row["val"], AttributeValue::B(b"legacy/repo".to_vec()));
     assert_eq!(row["rev"], AttributeValue::B(rev.0.to_vec()));
 
@@ -881,14 +873,13 @@ async fn ecr_and_oci_immutable_tag_enforcement_cross_protocol_and_concurrent() {
     let p = pool(&dir.path().join("ecr-immutable.img"));
     let srv = Running::start(&p).await;
 
-    let (status, _, _) = ecr_call(
+    ecr_ok(
         &srv,
         "CreateRepository",
         json!({"repositoryName": "imm/app", "imageTagMutability": "IMMUTABLE"}),
         Some("writer"),
     )
     .await;
-    assert_eq!(status, 200);
 
     let cfg = srv.blob("imm/app", b"{}").await;
     let l1 = srv.blob("imm/app", b"layer-imm-1").await;
@@ -899,92 +890,71 @@ async fn ecr_and_oci_immutable_tag_enforcement_cross_protocol_and_concurrent() {
     let m2_d = crate::support::digest(&m2);
     let m1_str = std::str::from_utf8(&m1).unwrap().to_owned();
     let m2_str = std::str::from_utf8(&m2).unwrap().to_owned();
-
-    // 1. ECR PutImage -> OCI v2 overwrite rejected, idempotent re-push allowed.
-    let (status, _, _) = ecr_call(
-        &srv,
-        "PutImage",
+    let put_payload = |manifest: &str, tag: &str| {
         json!({
             "repositoryName": "imm/app",
-            "imageManifest": m1_str,
+            "imageManifest": manifest,
             "imageManifestMediaType": IMAGE,
-            "imageTag": "ecr-first"
-        }),
+            "imageTag": tag
+        })
+    };
+
+    // 1. ECR PutImage -> OCI v2 overwrite rejected, idempotent re-push allowed.
+    ecr_ok(
+        &srv,
+        "PutImage",
+        put_payload(&m1_str, "ecr-first"),
         Some("writer"),
     )
     .await;
-    assert_eq!(status, 200);
-
     let oci_overwrite = srv.put_manifest("imm/app", "ecr-first", &m2).await;
     assert_eq!(oci_overwrite.status, 400);
-    let oci_err: Value = serde_json::from_slice(&oci_overwrite.body).unwrap();
-    assert_eq!(oci_err["errors"][0]["code"], "DENIED");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&oci_overwrite.body).unwrap()["errors"][0]["code"],
+        "DENIED"
+    );
 
-    // Idempotent OCI push with identical digest succeeds.
     assert_eq!(
         srv.put_manifest("imm/app", "ecr-first", &m1).await.status,
         201
     );
     let get = srv.get("/v2/imm/app/manifests/ecr-first").await;
     assert_eq!(get.status, 200);
-    assert_eq!(
-        get.headers
-            .get("docker-content-digest")
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        m1_d
-    );
+    assert_eq!(content_digest(&get.headers), m1_d);
 
     // 2. OCI v2 push -> ECR PutImage and OCI v2 overwrites both rejected.
     assert_eq!(
         srv.put_manifest("imm/app", "oci-first", &m1).await.status,
         201
     );
-
-    let (status, _, ecr_err) = ecr_call(
+    ecr_err(
         &srv,
         "PutImage",
-        json!({
-            "repositoryName": "imm/app",
-            "imageManifest": m2_str,
-            "imageManifestMediaType": IMAGE,
-            "imageTag": "oci-first"
-        }),
+        put_payload(&m2_str, "oci-first"),
         Some("writer"),
+        "ImageTagAlreadyExistsException",
     )
     .await;
-    assert_eq!(status, 400);
-    assert_eq!(ecr_err["__type"], "ImageTagAlreadyExistsException");
-
     let oci_overwrite2 = srv.put_manifest("imm/app", "oci-first", &m2).await;
     assert_eq!(oci_overwrite2.status, 400);
-    let oci_err2: Value = serde_json::from_slice(&oci_overwrite2.body).unwrap();
-    assert_eq!(oci_err2["errors"][0]["code"], "DENIED");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&oci_overwrite2.body).unwrap()["errors"][0]["code"],
+        "DENIED"
+    );
 
     // 3. Concurrent ECR vs ECR writes to the same immutable tag: exactly one wins.
     let (r1, r2) = tokio::join!(
         ecr_call(
             &srv,
             "PutImage",
-            json!({
-                "repositoryName": "imm/app",
-                "imageManifest": m1_str,
-                "imageManifestMediaType": IMAGE,
-                "imageTag": "race-ecr"
-            }),
-            Some("writer"),
+            put_payload(&m1_str, "race-ecr"),
+            Some("writer")
         ),
         ecr_call(
             &srv,
             "PutImage",
-            json!({
-                "repositoryName": "imm/app",
-                "imageManifest": m2_str,
-                "imageManifestMediaType": IMAGE,
-                "imageTag": "race-ecr"
-            }),
-            Some("writer"),
+            put_payload(&m2_str, "race-ecr"),
+            Some("writer")
         ),
     );
     let winner_digest = match (r1.0, r2.0) {
@@ -1000,35 +970,24 @@ async fn ecr_and_oci_immutable_tag_enforcement_cross_protocol_and_concurrent() {
     };
     let get_race = srv.get("/v2/imm/app/manifests/race-ecr").await;
     assert_eq!(get_race.status, 200);
-    assert_eq!(
-        get_race
-            .headers
-            .get("docker-content-digest")
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        winner_digest
-    );
+    assert_eq!(content_digest(&get_race.headers), winner_digest);
 
     // 4. Concurrent ECR vs OCI v2 writes to the same immutable tag: exactly one wins.
     let (ecr_res, oci_res) = tokio::join!(
         ecr_call(
             &srv,
             "PutImage",
-            json!({
-                "repositoryName": "imm/app",
-                "imageManifest": m1_str,
-                "imageManifestMediaType": IMAGE,
-                "imageTag": "race-cross"
-            }),
-            Some("writer"),
+            put_payload(&m1_str, "race-cross"),
+            Some("writer")
         ),
         srv.put_manifest("imm/app", "race-cross", &m2),
     );
     let cross_winner = match (ecr_res.0, oci_res.status) {
         (200, 400) => {
-            let err: Value = serde_json::from_slice(&oci_res.body).unwrap();
-            assert_eq!(err["errors"][0]["code"], "DENIED");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&oci_res.body).unwrap()["errors"][0]["code"],
+                "DENIED"
+            );
             m1_d.as_str()
         }
         (400, 201) => {
@@ -1041,15 +1000,7 @@ async fn ecr_and_oci_immutable_tag_enforcement_cross_protocol_and_concurrent() {
     };
     let get_cross = srv.get("/v2/imm/app/manifests/race-cross").await;
     assert_eq!(get_cross.status, 200);
-    assert_eq!(
-        get_cross
-            .headers
-            .get("docker-content-digest")
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        cross_winner
-    );
+    assert_eq!(content_digest(&get_cross.headers), cross_winner);
 
     srv.stop().await;
 }
@@ -1158,31 +1109,16 @@ async fn ecr_force_delete_preserves_ambiguous_uploads_beyond_max_query_limit() {
             .unwrap();
     }
 
-    let (status, _, _) = ecr_call(
+    ecr_ok(
         &srv,
         "DeleteRepository",
         json!({"repositoryName": "target/app", "force": true}),
         Some("writer"),
     )
     .await;
-    assert_eq!(status, 200);
 
     let has_row = |kind: &str, item_key: &str| {
-        srv.tables
-            .tables()
-            .get_item(&GetItemReq {
-                table_id: uploads_tid,
-                key: TableKey {
-                    pk: KeyScalar::String(kind.to_owned()),
-                    sk: Some(KeyScalar::String(item_key.to_owned())),
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })
-            .unwrap()
-            .item
-            .is_some()
+        raw_get_item(&srv.tables, uploads_tid, kind, item_key).is_some()
     };
 
     assert!(!has_row("upload", &live_id));
@@ -1204,12 +1140,8 @@ async fn ecr_force_delete_preserves_ambiguous_uploads_beyond_max_query_limit() {
     srv.stop().await;
 }
 
-async fn seed_fault_repo() -> (
-    Running,
-    Arc<parking_lot::Mutex<Option<TableId>>>,
-    String,
-    Vec<u8>,
-) {
+#[tokio::test]
+async fn ecr_image_lookups_propagate_storage_and_corruption_errors() {
     let mem = Arc::new(MemTable::new());
     let fail_get_table = Arc::new(parking_lot::Mutex::new(None));
     let fail = Arc::clone(&fail_get_table);
@@ -1224,14 +1156,14 @@ async fn seed_fault_repo() -> (
         })
         .platform_client(mem);
     let srv = Running::with_stores(Arc::new(MemObjects::new()), client, |_| {}).await;
-    let (status, _, _) = ecr_call(
+    ecr_ok(
         &srv,
         "CreateRepository",
         json!({"repositoryName": "fault/app"}),
         Some("writer"),
     )
     .await;
-    assert_eq!(status, 200);
+
     let cfg = b"{\"os\":\"linux\"}";
     let layer = b"fault-layer";
     let cfg_d = srv.blob("fault/app", cfg).await;
@@ -1242,174 +1174,68 @@ async fn seed_fault_repo() -> (
         srv.put_manifest("fault/app", "v1", &manifest).await.status,
         201
     );
-    (srv, fail_get_table, digest, manifest)
-}
 
-fn assert_server_exception(
-    case: &str,
-    status: u16,
-    ct: &str,
-    body: &Value,
-    forbidden_substring: &str,
-) {
-    assert_eq!(status, 500, "{case}: body={body}");
-    assert_eq!(ct, ECR_CONTENT_TYPE, "{case}");
-    assert_eq!(body["__type"], "ServerException", "{case}: body={body}");
-    let message = body["message"].as_str().unwrap_or("");
-    assert!(
-        !message.contains(forbidden_substring),
-        "{case}: leaked raw detail in message={message}"
-    );
-}
-
-#[tokio::test]
-async fn ecr_image_lookups_propagate_injected_storage_errors() {
-    let (srv, tables, digest, manifest) = seed_fault_repo().await;
     let tags_tid = srv.tables.ensure_table(&registry_tags_spec()).unwrap();
     let manifests_tid = srv.tables.ensure_table(&registry_manifests_spec()).unwrap();
+    let manifest_sk = format!("m/{}", digest.strip_prefix("sha256:").unwrap());
 
     let tag_id = json!({"imageTag": "v1"});
     let digest_id = json!({"imageDigest": digest});
     let combined_id = json!({"imageTag": "v1", "imageDigest": digest});
-
-    struct FaultCase<'a> {
-        name: &'a str,
-        table_id: TableId,
-        ids: &'a [(&'a str, &'a Value)],
-    }
-
-    let fault_cases = [
-        FaultCase {
-            name: "tag-read",
-            table_id: tags_tid,
-            ids: &[("tag", &tag_id), ("combined", &combined_id)],
-        },
-        FaultCase {
-            name: "manifest-read",
-            table_id: manifests_tid,
-            ids: &[
-                ("tag", &tag_id),
-                ("digest", &digest_id),
-                ("combined", &combined_id),
-            ],
-        },
-    ];
-    let ops = [
-        ("DescribeImages", "reader"),
-        ("BatchGetImage", "reader"),
-        ("BatchDeleteImage", "writer"),
+    let tag_and_combined = [("tag", &tag_id), ("combined", &combined_id)];
+    let all_ids = [
+        ("tag", &tag_id),
+        ("digest", &digest_id),
+        ("combined", &combined_id),
     ];
 
-    for fault in &fault_cases {
-        for (action, actor) in ops {
-            for &(id_kind, id) in fault.ids {
-                let case = format!("{}/{action}/{id_kind}", fault.name);
-                *tables.lock() = Some(fault.table_id);
-                let (status, ct, body) = ecr_call(
-                    &srv,
-                    action,
-                    json!({"repositoryName": "fault/app", "imageIds": [id]}),
-                    Some(actor),
-                )
-                .await;
-                *tables.lock() = None;
-                assert_server_exception(
-                    &case,
-                    status,
-                    &ct,
-                    &body,
-                    "injected-secret-table-read-failure",
-                );
-                if action == "BatchDeleteImage" {
-                    let by_tag = srv.get("/v2/fault/app/manifests/v1").await;
-                    assert_eq!(by_tag.status, 200, "{case}: tag must remain intact");
-                    assert_eq!(by_tag.body, manifest, "{case}: manifest bytes changed");
-                    let by_digest = srv.get(&format!("/v2/fault/app/manifests/{digest}")).await;
-                    assert_eq!(by_digest.status, 200, "{case}: manifest must remain intact");
-                }
-            }
-        }
+    enum Fault<'a> {
+        InjectedRead(TableId),
+        CorruptRow {
+            table_id: TableId,
+            sk: &'a str,
+            bad_bytes: &'a [u8],
+        },
     }
-
-    srv.stop().await;
-}
-
-#[tokio::test]
-async fn ecr_image_lookups_propagate_malformed_stored_records() {
-    let (srv, _tables, digest, manifest) = seed_fault_repo().await;
-    let tags_tid = srv.tables.ensure_table(&registry_tags_spec()).unwrap();
-    let manifests_tid = srv.tables.ensure_table(&registry_manifests_spec()).unwrap();
-
-    let tag_key = TableKey {
-        pk: KeyScalar::String("fault/app".into()),
-        sk: Some(KeyScalar::String("v1!v1".into())),
-    };
-    let manifest_key = TableKey {
-        pk: KeyScalar::String("fault/app".into()),
-        sk: Some(KeyScalar::String(format!(
-            "m/{}",
-            digest.strip_prefix("sha256:").unwrap()
-        ))),
-    };
-
-    let get_row = |tid: TableId, key: &TableKey| {
-        srv.tables
-            .tables()
-            .get_item(&GetItemReq {
-                table_id: tid,
-                key: key.clone(),
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })
-            .unwrap()
-            .item
-    };
-    let put_row = |tid: TableId, item: BTreeMap<String, AttributeValue>| {
-        srv.tables
-            .tables()
-            .put_item(&PutItemReq {
-                table_id: tid,
-                item,
-                condition: None,
-                return_values: ReturnValues::None,
-            })
-            .unwrap();
-    };
-
-    let tag_id = json!({"imageTag": "v1"});
-    let digest_id = json!({"imageDigest": digest});
-    let combined_id = json!({"imageTag": "v1", "imageDigest": digest});
-
-    struct CorruptCase<'a> {
+    struct FaultRow<'a> {
         name: &'a str,
-        table_id: TableId,
-        key: &'a TableKey,
-        bad_bytes: &'a [u8],
+        fault: Fault<'a>,
         secret_marker: &'a str,
         ids: &'a [(&'a str, &'a Value)],
     }
 
-    let corrupt_cases = [
-        CorruptCase {
-            name: "malformed-tag",
-            table_id: tags_tid,
-            key: &tag_key,
-            bad_bytes: b"{corrupt-tag-payload",
-            secret_marker: "corrupt-tag-payload",
-            ids: &[("tag", &tag_id), ("combined", &combined_id)],
+    let cases = [
+        FaultRow {
+            name: "tag-read",
+            fault: Fault::InjectedRead(tags_tid),
+            secret_marker: "injected-secret-table-read-failure",
+            ids: &tag_and_combined,
         },
-        CorruptCase {
+        FaultRow {
+            name: "manifest-read",
+            fault: Fault::InjectedRead(manifests_tid),
+            secret_marker: "injected-secret-table-read-failure",
+            ids: &all_ids,
+        },
+        FaultRow {
+            name: "malformed-tag",
+            fault: Fault::CorruptRow {
+                table_id: tags_tid,
+                sk: "v1!v1",
+                bad_bytes: b"{corrupt-tag-payload",
+            },
+            secret_marker: "corrupt-tag-payload",
+            ids: &tag_and_combined,
+        },
+        FaultRow {
             name: "malformed-manifest",
-            table_id: manifests_tid,
-            key: &manifest_key,
-            bad_bytes: b"{corrupt-manifest-payload",
+            fault: Fault::CorruptRow {
+                table_id: manifests_tid,
+                sk: &manifest_sk,
+                bad_bytes: b"{corrupt-manifest-payload",
+            },
             secret_marker: "corrupt-manifest-payload",
-            ids: &[
-                ("tag", &tag_id),
-                ("digest", &digest_id),
-                ("combined", &combined_id),
-            ],
+            ids: &all_ids,
         },
     ];
     let ops = [
@@ -1418,17 +1244,31 @@ async fn ecr_image_lookups_propagate_malformed_stored_records() {
         ("BatchDeleteImage", "writer"),
     ];
 
-    for corrupt in &corrupt_cases {
-        let saved = get_row(corrupt.table_id, corrupt.key).expect("seeded row must exist");
-        let mut corrupted = saved.clone();
-        let bad_rev = model::ChunkId::from_bytes(corrupt.bad_bytes);
-        corrupted.insert("val".into(), AttributeValue::B(corrupt.bad_bytes.to_vec()));
-        corrupted.insert("rev".into(), AttributeValue::B(bad_rev.0.to_vec()));
-        put_row(corrupt.table_id, corrupted);
+    for row in &cases {
+        let saved = match row.fault {
+            Fault::InjectedRead(tid) => {
+                *fail_get_table.lock() = Some(tid);
+                None
+            }
+            Fault::CorruptRow {
+                table_id,
+                sk,
+                bad_bytes,
+            } => {
+                let orig = raw_get_item(&srv.tables, table_id, "fault/app", sk)
+                    .expect("seeded row must exist");
+                let mut corrupted = orig.clone();
+                let bad_rev = model::ChunkId::from_bytes(bad_bytes);
+                corrupted.insert("val".into(), AttributeValue::B(bad_bytes.to_vec()));
+                corrupted.insert("rev".into(), AttributeValue::B(bad_rev.0.to_vec()));
+                raw_put_item(&srv.tables, table_id, corrupted);
+                Some((table_id, orig))
+            }
+        };
 
         for (action, actor) in ops {
-            for &(id_kind, id) in corrupt.ids {
-                let case = format!("{}/{action}/{id_kind}", corrupt.name);
+            for &(id_kind, id) in row.ids {
+                let case = format!("{}/{action}/{id_kind}", row.name);
                 let (status, ct, body) = ecr_call(
                     &srv,
                     action,
@@ -1436,33 +1276,53 @@ async fn ecr_image_lookups_propagate_malformed_stored_records() {
                     Some(actor),
                 )
                 .await;
-                assert_server_exception(&case, status, &ct, &body, corrupt.secret_marker);
+                assert_eq!(status, 500, "{case}: body={body}");
+                assert_eq!(ct, ECR_CONTENT_TYPE, "{case}");
+                assert_eq!(body["__type"], "ServerException", "{case}: body={body}");
+                let message = body["message"].as_str().unwrap_or("");
+                assert!(
+                    !message.contains(row.secret_marker),
+                    "{case}: leaked raw detail in message={message}"
+                );
+
                 if action == "BatchDeleteImage" {
+                    let prev_fault = fail_get_table.lock().take();
                     assert!(
-                        get_row(tags_tid, &tag_key).is_some(),
+                        raw_get_item(&srv.tables, tags_tid, "fault/app", "v1!v1").is_some(),
                         "{case}: tag row must remain intact"
                     );
                     assert!(
-                        get_row(manifests_tid, &manifest_key).is_some(),
+                        raw_get_item(&srv.tables, manifests_tid, "fault/app", &manifest_sk)
+                            .is_some(),
                         "{case}: manifest row must remain intact"
                     );
+                    *fail_get_table.lock() = prev_fault;
                 }
             }
         }
 
-        put_row(corrupt.table_id, saved);
+        *fail_get_table.lock() = None;
+        if let Some((table_id, orig)) = saved {
+            raw_put_item(&srv.tables, table_id, orig);
+        }
         let by_tag = srv.get("/v2/fault/app/manifests/v1").await;
         assert_eq!(
             by_tag.status, 200,
-            "{}: restored tag must resolve",
-            corrupt.name
+            "{}: tag must resolve after fault clears",
+            row.name
         );
-        assert_eq!(by_tag.body, manifest);
-        let by_digest = srv.get(&format!("/v2/fault/app/manifests/{digest}")).await;
         assert_eq!(
-            by_digest.status, 200,
-            "{}: restored manifest must resolve",
-            corrupt.name
+            by_tag.body, manifest,
+            "{}: manifest bytes changed",
+            row.name
+        );
+        assert_eq!(
+            srv.get(&format!("/v2/fault/app/manifests/{digest}"))
+                .await
+                .status,
+            200,
+            "{}: digest must resolve",
+            row.name
         );
     }
 
@@ -1473,26 +1333,22 @@ async fn ecr_image_lookups_propagate_malformed_stored_records() {
 async fn ecr_image_lookups_preserve_genuine_absence_validation_and_filtering() {
     let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
     let srv = Running::with_stores(Arc::new(MemObjects::new()), tables, |_| {}).await;
-
-    let (status, _, _) = ecr_call(
+    ecr_ok(
         &srv,
         "CreateRepository",
         json!({"repositoryName": "compat/app"}),
         Some("writer"),
     )
     .await;
-    assert_eq!(status, 200);
 
     let cfg = b"{\"os\":\"linux\"}";
-    let l1 = b"compat-layer-1";
-    let l2 = b"compat-layer-2";
+    let (l1, l2) = (b"compat-layer-1", b"compat-layer-2");
     let cfg_d = srv.blob("compat/app", cfg).await;
     let l1_d = srv.blob("compat/app", l1).await;
     let l2_d = srv.blob("compat/app", l2).await;
     let m1 = manifest_json(&cfg_d, cfg.len(), &l1_d, l1.len());
     let m2 = manifest_json(&cfg_d, cfg.len(), &l2_d, l2.len());
-    let m1_d = sha(&m1);
-    let m2_d = sha(&m2);
+    let (m1_d, m2_d) = (sha(&m1), sha(&m2));
     assert_eq!(srv.put_manifest("compat/app", "v1", &m1).await.status, 201);
     assert_eq!(srv.put_manifest("compat/app", "v2", &m2).await.status, 201);
 
@@ -1504,15 +1360,14 @@ async fn ecr_image_lookups_preserve_genuine_absence_validation_and_filtering() {
         ("BatchGetImage", "reader"),
         ("BatchDeleteImage", "writer"),
     ] {
-        let (status, _, body) = ecr_call(
+        ecr_err(
             &srv,
             action,
             json!({"repositoryName": "compat/missing", "imageIds": [{"imageTag": "v1"}]}),
             Some(actor),
+            "RepositoryNotFoundException",
         )
         .await;
-        assert_eq!(status, 400, "{action}");
-        assert_eq!(body["__type"], "RepositoryNotFoundException", "{action}");
     }
 
     // Explicit-ID DescribeImages: genuine misses & mismatches -> ImageNotFoundException;
@@ -1531,19 +1386,27 @@ async fn ecr_image_lookups_preserve_genuine_absence_validation_and_filtering() {
         ),
         (json!({}), "InvalidParameterException"),
     ] {
-        let (status, _, body) = ecr_call(
+        ecr_err(
             &srv,
             "DescribeImages",
             json!({"repositoryName": "compat/app", "imageIds": [id]}),
             Some("reader"),
+            expected,
         )
         .await;
-        assert_eq!(status, 400, "{id}: body={body}");
-        assert_eq!(body["__type"], expected, "{id}: body={body}");
     }
 
+    let expected_failures = vec![
+        "ImageNotFound",
+        "ImageNotFound",
+        "ImageNotFound",
+        "InvalidImageTag",
+        "InvalidImageDigest",
+        "MissingDigestAndTag",
+    ];
+
     // BatchGetImage: mixed success/missing/mismatch/malformed batch + media filtering.
-    let (status, _, get_resp) = ecr_call(
+    let get_resp = ecr_ok(
         &srv,
         "BatchGetImage",
         json!({
@@ -1561,28 +1424,11 @@ async fn ecr_image_lookups_preserve_genuine_absence_validation_and_filtering() {
         Some("reader"),
     )
     .await;
-    assert_eq!(status, 200);
     assert_eq!(get_resp["images"].as_array().unwrap().len(), 1);
     assert_eq!(get_resp["images"][0]["imageId"]["imageDigest"], m1_d);
-    let get_codes: Vec<&str> = get_resp["failures"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["failureCode"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        get_codes,
-        vec![
-            "ImageNotFound",
-            "ImageNotFound",
-            "ImageNotFound",
-            "InvalidImageTag",
-            "InvalidImageDigest",
-            "MissingDigestAndTag",
-        ]
-    );
+    assert_eq!(failure_codes(&get_resp), expected_failures);
 
-    let (status, _, filtered) = ecr_call(
+    let filtered = ecr_ok(
         &srv,
         "BatchGetImage",
         json!({
@@ -1593,13 +1439,11 @@ async fn ecr_image_lookups_preserve_genuine_absence_validation_and_filtering() {
         Some("reader"),
     )
     .await;
-    assert_eq!(status, 200);
     assert!(filtered["images"].as_array().unwrap().is_empty());
-    assert_eq!(filtered["failures"].as_array().unwrap().len(), 1);
-    assert_eq!(filtered["failures"][0]["failureCode"], "ImageNotFound");
+    assert_eq!(failure_codes(&filtered), vec!["ImageNotFound"]);
 
     // BatchDeleteImage: mixed success/missing/mismatch/malformed batch.
-    let (status, _, del_resp) = ecr_call(
+    let del_resp = ecr_ok(
         &srv,
         "BatchDeleteImage",
         json!({
@@ -1617,27 +1461,10 @@ async fn ecr_image_lookups_preserve_genuine_absence_validation_and_filtering() {
         Some("writer"),
     )
     .await;
-    assert_eq!(status, 200);
     assert_eq!(del_resp["imageIds"].as_array().unwrap().len(), 1);
     assert_eq!(del_resp["imageIds"][0]["imageTag"], "v2");
     assert_eq!(del_resp["imageIds"][0]["imageDigest"], m2_d);
-    let del_codes: Vec<&str> = del_resp["failures"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["failureCode"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        del_codes,
-        vec![
-            "ImageNotFound",
-            "ImageNotFound",
-            "ImageNotFound",
-            "InvalidImageTag",
-            "InvalidImageDigest",
-            "MissingDigestAndTag",
-        ]
-    );
+    assert_eq!(failure_codes(&del_resp), expected_failures);
     assert_eq!(srv.get("/v2/compat/app/manifests/v1").await.status, 200);
     assert_eq!(srv.get("/v2/compat/app/manifests/v2").await.status, 404);
 
