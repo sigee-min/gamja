@@ -72,7 +72,13 @@ dump_k8s_diagnostics() {
     done
   fi
 
+  if kubectl -n gamja-system get ingress >/dev/null 2>&1; then
+    echo "--- kubectl -n gamja-system get ingress -o yaml ---" >&2
+    kubectl -n gamja-system get ingress -o yaml >&2 || true
+  fi
+
   for _pair in \
+    "ingress-nginx:deployment/ingress-nginx-controller" \
     "gamja-control:statefulset/gamja-controller" \
     "gamja-system:deployment/gamja-edge-control" \
     "gamja-system:deployment/gamja-edge-data" \
