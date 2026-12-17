@@ -148,64 +148,33 @@ impl Authority {
         self.local_revocation_epoch.load(Ordering::Acquire)
     }
 
+    fn finish_epoch_result(&self, result: Result<u64>) -> Result<u64> {
+        if let Ok(next) = result {
+            self.local_revocation_epoch
+                .fetch_max(next, Ordering::AcqRel);
+        }
+        // Fail closed locally even if remote epoch propagation encounters a transient error.
+        self.apply_local_invalidation(LocalInvalidation::All);
+        result
+    }
+
     /// Monotonically advance [`AUTH_REVOCATION_EPOCH_KEY`] in the shared `identity` `StateStore`
     /// and immediately invalidate this instance's local STS session cache.
     pub fn bump_revocation_epoch(&self) -> Result<u64> {
         let local = self.local_revocation_epoch.load(Ordering::Acquire);
-        let result = bump_revocation_epoch_in_store(&self.records, local);
-        match result {
-            Ok(next) => {
-                self.local_revocation_epoch
-                    .fetch_max(next, Ordering::AcqRel);
-                self.apply_local_invalidation(LocalInvalidation::All);
-                Ok(next)
-            }
-            Err(err) => {
-                // Fail closed locally even if remote epoch propagation encounters a transient error.
-                self.apply_local_invalidation(LocalInvalidation::All);
-                Err(err)
-            }
-        }
-    }
-
-    async fn bump_revocation_epoch_with_invalidation(
-        &self,
-        scope: LocalInvalidation<'_>,
-    ) -> Result<u64> {
-        let Ok(permit) = self.state_slots.clone().try_acquire_owned() else {
-            self.apply_local_invalidation(scope);
-            return Err(Error::ResourceExhausted(
-                "authority state workers busy".into(),
-            ));
-        };
-        let store = self.records.clone();
-        let local = self.local_revocation_epoch.load(Ordering::Acquire);
-        let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            bump_revocation_epoch_in_store(&store, local)
-        })
-        .await
-        .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))
-        .and_then(|inner| inner);
-
-        match result {
-            Ok(next) => {
-                self.local_revocation_epoch
-                    .fetch_max(next, Ordering::AcqRel);
-                self.apply_local_invalidation(scope);
-                Ok(next)
-            }
-            Err(err) => {
-                self.apply_local_invalidation(scope);
-                Err(err)
-            }
-        }
+        self.finish_epoch_result(bump_revocation_epoch_in_store(&self.records, local))
     }
 
     /// Offload a full-cache revocation epoch bump onto Tokio's blocking pool under `state_slots`.
     pub(crate) async fn bump_revocation_epoch_async(&self) -> Result<u64> {
-        self.bump_revocation_epoch_with_invalidation(LocalInvalidation::All)
-            .await
+        let store = self.records.clone();
+        let local = self.local_revocation_epoch.load(Ordering::Acquire);
+        let result = self
+            .run_state_blocking("authority state worker failed", move || {
+                bump_revocation_epoch_in_store(&store, local)
+            })
+            .await;
+        self.finish_epoch_result(result)
     }
 
     /// Poll [`AUTH_REVOCATION_EPOCH_KEY`] and invalidate the local STS session cache if another

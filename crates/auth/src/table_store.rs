@@ -1,13 +1,10 @@
 //! Platform-table persistence adapter for `_gamja.auth.{policies, resource_policies, sessions}`.
 
-mod counters;
-
-pub(crate) use counters::{CounterStripeState, CounterStripeUpdate, INITIAL_POLICY_GENERATION};
-
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, EnsurePlatformTableSpec,
     FilterExpr, GetItemReq, Item, KeyCondition, KeyScalar, MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT,
-    PlatformTableClient, QueryReq, TableId, TableKey,
+    PlatformTableClient, QueryReq, TableId, TableKey, TransactWriteAction, TransactWriteReq,
+    UpdateExpr,
     platform_specs::{auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec},
 };
 #[cfg(test)]
@@ -16,6 +13,13 @@ use model::{ChunkId, Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_BATCH_GET_RETRIES: usize = 4;
+const COUNTER_SK: &str = "v1";
+const COUNTER_ATTR: &str = "cnt";
+const LIMIT_ATTR: &str = "lim";
+const DRAINING_ATTR: &str = "draining";
+const POLICY_GEN_ATTR: &str = "policy_gen";
+
+pub(crate) const INITIAL_POLICY_GENERATION: u64 = 1;
 
 pub(crate) type RecordLoader<'a> = &'a dyn Fn(&str) -> Result<Option<Vec<u8>>>;
 pub(crate) type RecordVisitor<'a> = dyn FnMut(RecordLoader<'_>) -> Result<()> + 'a;
@@ -25,6 +29,15 @@ pub(crate) type RecordVisitor<'a> = dyn FnMut(RecordLoader<'_>) -> Result<()> + 
 pub(crate) enum RecordCondition {
     Missing,
     Revision(ChunkId),
+}
+
+impl RecordCondition {
+    pub(crate) fn from_raw(raw: Option<&[u8]>) -> Self {
+        match raw {
+            Some(bytes) => Self::Revision(ChunkId::from_bytes(bytes)),
+            None => Self::Missing,
+        }
+    }
 }
 
 /// Conditional write/delete mutation against an [`AuthTable`].
@@ -61,6 +74,88 @@ impl AuthRecordMutation {
     pub(crate) fn with_epoch(mut self, epoch: u64) -> Self {
         self.epoch = Some(epoch);
         self
+    }
+}
+
+/// Durable per-stripe counter and quota-transition state stored on `(pk, sk = "v1")`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CounterStripeState {
+    pub count: u64,
+    pub limit: u64,
+    pub draining: bool,
+    pub generation: u64,
+}
+
+impl CounterStripeState {
+    fn draining_num(self) -> &'static str {
+        if self.draining { "1" } else { "0" }
+    }
+}
+
+/// Atomic conditional update against a single striped counter row (`pk`, `sk = "v1"`).
+///
+/// Counter rows omit `key_bucket`/`full_key` so stripe updates never write-amplify
+/// the `by_key` GSI partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CounterStripeUpdate {
+    Init {
+        pk: String,
+        limit: u64,
+        generation: u64,
+    },
+    Increment {
+        pk: String,
+        max_pre: u64,
+        limit: u64,
+        generation: u64,
+    },
+    Decrement {
+        pk: String,
+    },
+    Reconcile {
+        pk: String,
+        expected: CounterStripeState,
+        target: CounterStripeState,
+    },
+}
+
+impl CounterStripeUpdate {
+    pub(crate) fn init(pk: impl Into<String>, limit: u64, generation: u64) -> Self {
+        Self::Init {
+            pk: pk.into(),
+            limit,
+            generation,
+        }
+    }
+
+    pub(crate) fn increment(
+        pk: impl Into<String>,
+        max_pre: u64,
+        limit: u64,
+        generation: u64,
+    ) -> Self {
+        Self::Increment {
+            pk: pk.into(),
+            max_pre,
+            limit,
+            generation,
+        }
+    }
+
+    pub(crate) fn decrement(pk: impl Into<String>) -> Self {
+        Self::Decrement { pk: pk.into() }
+    }
+
+    pub(crate) fn reconcile(
+        pk: impl Into<String>,
+        expected: CounterStripeState,
+        target: CounterStripeState,
+    ) -> Self {
+        Self::Reconcile {
+            pk: pk.into(),
+            expected,
+            target,
+        }
     }
 }
 
@@ -238,6 +333,13 @@ impl AuthTable {
         }
     }
 
+    fn counter_key(pk: &str) -> TableKey {
+        TableKey {
+            pk: KeyScalar::String(pk.to_owned()),
+            sk: Some(KeyScalar::String(COUNTER_SK.to_owned())),
+        }
+    }
+
     fn build_item(
         &self,
         key: &str,
@@ -330,37 +432,38 @@ impl AuthTable {
         Ok(rows)
     }
 
-    /// Fetch deduplicated keys via bounded, strongly consistent `BatchGet` chunks.
-    ///
-    /// Retries `unprocessed_keys` up to [`MAX_BATCH_GET_RETRIES`] times and fails closed if any
-    /// remain unprocessed or if any returned item is missing `full_key` or binary `val`.
-    pub(crate) fn load_batch(&self, keys: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
+    fn batch_get_dedup<V>(
+        &self,
+        keys: &[String],
+        to_key: impl Fn(&str) -> TableKey,
+        projection: String,
+        label: &str,
+        decode_row: impl Fn(Item) -> Result<(String, V)>,
+    ) -> Result<BTreeMap<String, V>> {
         if keys.is_empty() {
             return Ok(BTreeMap::new());
         }
         let Some(table_id) = self.resolve_ro()? else {
             return Ok(BTreeMap::new());
         };
-
         let mut seen = BTreeSet::new();
         let mut unique_keys = Vec::with_capacity(keys.len());
         for key in keys {
             if seen.insert(key.as_str()) {
-                unique_keys.push(self.table_key(key));
+                unique_keys.push(to_key(key));
             }
         }
-
         let mut out = BTreeMap::new();
         for chunk in unique_keys.chunks(MAX_BATCH_GET_ITEMS) {
             let mut pending = chunk.to_vec();
-            for _attempt in 0..=MAX_BATCH_GET_RETRIES {
+            for _ in 0..=MAX_BATCH_GET_RETRIES {
                 let resp = self.client.tables().batch_get(&BatchGetReq {
                     page_bytes: None,
                     tables: vec![BatchGetTableKeys {
                         table_id,
                         keys: pending,
                         consistent_read: true,
-                        projection_expr: Some("full_key, val".to_owned()),
+                        projection_expr: Some(projection.clone()),
                         expr_attr_names: BTreeMap::new(),
                     }],
                 })?;
@@ -368,12 +471,12 @@ impl AuthTable {
                 for table in resp.tables {
                     if table.table_id != table_id {
                         return Err(Error::Corruption(
-                            "auth table batch_get returned unexpected table_id".into(),
+                            format!("{label} batch_get returned unexpected table_id").into(),
                         ));
                     }
                     for item in table.items {
-                        let (full_key, val) = Self::take_key_and_value(item)?;
-                        out.insert(full_key, val);
+                        let (k, v) = decode_row(item)?;
+                        out.insert(k, v);
                     }
                     next_pending.extend(table.unprocessed_keys);
                 }
@@ -384,12 +487,37 @@ impl AuthTable {
                 pending = next_pending;
             }
             if !pending.is_empty() {
-                return Err(Error::backend_message(
-                    "auth table batch_get left unprocessed keys",
-                ));
+                return Err(Error::backend_message(format!(
+                    "{label} batch_get left unprocessed keys"
+                )));
             }
         }
         Ok(out)
+    }
+
+    /// Fetch deduplicated keys via bounded, strongly consistent `BatchGet` chunks.
+    pub(crate) fn load_batch(&self, keys: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
+        self.batch_get_dedup(
+            keys,
+            |k| self.table_key(k),
+            "full_key, val".to_owned(),
+            "auth table",
+            Self::take_key_and_value,
+        )
+    }
+
+    /// Fetch counter stripe state via strongly-consistent `BatchGet` chunks.
+    pub(crate) fn load_counter_stripes(
+        &self,
+        pks: &[String],
+    ) -> Result<BTreeMap<String, CounterStripeState>> {
+        self.batch_get_dedup(
+            pks,
+            Self::counter_key,
+            format!("pk, {COUNTER_ATTR}, {LIMIT_ATTR}, {DRAINING_ATTR}, {POLICY_GEN_ATTR}"),
+            "auth counter",
+            Self::take_counter_row,
+        )
     }
 
     fn take_key_and_value(mut item: Item) -> Result<(String, Vec<u8>)> {
@@ -401,8 +529,7 @@ impl AuthTable {
                 ));
             }
         };
-        let val = Self::take_value(item)?;
-        Ok((key, val))
+        Ok((key, Self::take_value(item)?))
     }
 
     fn take_value(mut item: Item) -> Result<Vec<u8>> {
@@ -411,6 +538,204 @@ impl AuthTable {
             _ => Err(Error::Corruption(
                 "auth table item missing binary 'val'".into(),
             )),
+        }
+    }
+
+    fn take_counter_row(mut item: Item) -> Result<(String, CounterStripeState)> {
+        let pk = match item.remove("pk") {
+            Some(AttributeValue::S(pk)) => pk,
+            _ => {
+                return Err(Error::Corruption(
+                    "auth counter stripe missing string 'pk'".into(),
+                ));
+            }
+        };
+        let count = Self::take_u64_attr(&mut item, COUNTER_ATTR)?;
+        let limit = Self::take_u64_attr(&mut item, LIMIT_ATTR)?;
+        let draining = match Self::take_u64_attr(&mut item, DRAINING_ATTR)? {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(Error::Corruption(
+                    "auth counter stripe has invalid 'draining' state".into(),
+                ));
+            }
+        };
+        let generation = Self::take_u64_attr(&mut item, POLICY_GEN_ATTR)?;
+        if generation < INITIAL_POLICY_GENERATION {
+            return Err(Error::Corruption(
+                "auth counter stripe has invalid 'policy_gen' state".into(),
+            ));
+        }
+        Ok((
+            pk,
+            CounterStripeState {
+                count,
+                limit,
+                draining,
+                generation,
+            },
+        ))
+    }
+
+    fn take_u64_attr(item: &mut Item, attr: &str) -> Result<u64> {
+        match item.remove(attr) {
+            Some(AttributeValue::N(raw)) => raw.parse::<u64>().map_err(|_| {
+                Error::Corruption(
+                    format!("auth counter stripe has invalid numeric '{attr}'").into(),
+                )
+            }),
+            _ => Err(Error::Corruption(
+                format!("auth counter stripe missing numeric '{attr}'").into(),
+            )),
+        }
+    }
+
+    fn build_counter_action(
+        &self,
+        table_id: TableId,
+        update: &CounterStripeUpdate,
+    ) -> TransactWriteAction {
+        match update {
+            CounterStripeUpdate::Init {
+                pk,
+                limit,
+                generation,
+            } => TransactWriteAction::Put {
+                table_id,
+                item: BTreeMap::from([
+                    ("pk".to_owned(), AttributeValue::S(pk.clone())),
+                    ("sk".to_owned(), AttributeValue::S(COUNTER_SK.to_owned())),
+                    (COUNTER_ATTR.to_owned(), AttributeValue::N("0".to_owned())),
+                    (LIMIT_ATTR.to_owned(), AttributeValue::N(limit.to_string())),
+                    (DRAINING_ATTR.to_owned(), AttributeValue::N("0".to_owned())),
+                    (
+                        POLICY_GEN_ATTR.to_owned(),
+                        AttributeValue::N(generation.to_string()),
+                    ),
+                ]),
+                condition: Some(ConditionExpr {
+                    expression: "attribute_not_exists(pk)".to_owned(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::new(),
+                }),
+            },
+            CounterStripeUpdate::Increment {
+                pk,
+                max_pre,
+                limit,
+                generation,
+            } => TransactWriteAction::Update {
+                table_id,
+                key: Self::counter_key(pk),
+                update: UpdateExpr {
+                    expression: format!("ADD {COUNTER_ATTR} :delta"),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([(
+                        ":delta".to_owned(),
+                        AttributeValue::N("1".to_owned()),
+                    )]),
+                },
+                condition: Some(ConditionExpr {
+                    expression: format!(
+                        "{COUNTER_ATTR} <= :max AND {LIMIT_ATTR} = :lim AND {DRAINING_ATTR} = :zero AND {POLICY_GEN_ATTR} = :gen"
+                    ),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([
+                        (":max".to_owned(), AttributeValue::N(max_pre.to_string())),
+                        (":lim".to_owned(), AttributeValue::N(limit.to_string())),
+                        (":zero".to_owned(), AttributeValue::N("0".to_owned())),
+                        (":gen".to_owned(), AttributeValue::N(generation.to_string())),
+                    ]),
+                }),
+            },
+            CounterStripeUpdate::Decrement { pk } => TransactWriteAction::Update {
+                table_id,
+                key: Self::counter_key(pk),
+                update: UpdateExpr {
+                    expression: format!("ADD {COUNTER_ATTR} :delta"),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([(
+                        ":delta".to_owned(),
+                        AttributeValue::N("-1".to_owned()),
+                    )]),
+                },
+                condition: Some(ConditionExpr {
+                    expression: format!("{COUNTER_ATTR} >= :min"),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([(
+                        ":min".to_owned(),
+                        AttributeValue::N("1".to_owned()),
+                    )]),
+                }),
+            },
+            CounterStripeUpdate::Reconcile {
+                pk,
+                expected,
+                target,
+            } => {
+                let condition = ConditionExpr {
+                    expression: format!(
+                        "{COUNTER_ATTR} = :exp_cnt AND {LIMIT_ATTR} = :exp_lim AND {DRAINING_ATTR} = :exp_drain AND {POLICY_GEN_ATTR} = :exp_gen"
+                    ),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([
+                        (
+                            ":exp_cnt".to_owned(),
+                            AttributeValue::N(expected.count.to_string()),
+                        ),
+                        (
+                            ":exp_lim".to_owned(),
+                            AttributeValue::N(expected.limit.to_string()),
+                        ),
+                        (
+                            ":exp_drain".to_owned(),
+                            AttributeValue::N(expected.draining_num().to_owned()),
+                        ),
+                        (
+                            ":exp_gen".to_owned(),
+                            AttributeValue::N(expected.generation.to_string()),
+                        ),
+                    ]),
+                };
+                if expected == target {
+                    TransactWriteAction::ConditionCheck {
+                        table_id,
+                        key: Self::counter_key(pk),
+                        condition,
+                    }
+                } else {
+                    TransactWriteAction::Update {
+                        table_id,
+                        key: Self::counter_key(pk),
+                        update: UpdateExpr {
+                            expression: format!(
+                                "SET {COUNTER_ATTR} = :cnt, {LIMIT_ATTR} = :lim, {DRAINING_ATTR} = :drain, {POLICY_GEN_ATTR} = :gen"
+                            ),
+                            expr_attr_names: BTreeMap::new(),
+                            expr_attr_values: BTreeMap::from([
+                                (
+                                    ":cnt".to_owned(),
+                                    AttributeValue::N(target.count.to_string()),
+                                ),
+                                (
+                                    ":lim".to_owned(),
+                                    AttributeValue::N(target.limit.to_string()),
+                                ),
+                                (
+                                    ":drain".to_owned(),
+                                    AttributeValue::N(target.draining_num().to_owned()),
+                                ),
+                                (
+                                    ":gen".to_owned(),
+                                    AttributeValue::N(target.generation.to_string()),
+                                ),
+                            ]),
+                        },
+                        condition: Some(condition),
+                    }
+                }
+            }
         }
     }
 
@@ -436,6 +761,50 @@ impl AuthTable {
 
     pub(crate) fn apply(&self, changes: &[AuthRecordMutation]) -> Result<()> {
         self.apply_with_counters(&[], changes)
+    }
+
+    /// Atomically apply counter stripe updates and record mutations in one `TransactWriteReq`.
+    pub(crate) fn apply_with_counters(
+        &self,
+        counters: &[CounterStripeUpdate],
+        changes: &[AuthRecordMutation],
+    ) -> Result<()> {
+        if counters.is_empty() && changes.is_empty() {
+            return Ok(());
+        }
+        let table_id = self.ensure_rw()?;
+        let mut actions = Vec::with_capacity(counters.len() + changes.len());
+        for counter in counters {
+            actions.push(self.build_counter_action(table_id, counter).into());
+        }
+        for change in changes {
+            actions.push(self.record_action(table_id, change).into());
+        }
+        self.client.tables().transact_write(&TransactWriteReq {
+            client_request_token: None,
+            items: actions,
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn record_action(
+        &self,
+        table_id: TableId,
+        change: &AuthRecordMutation,
+    ) -> TransactWriteAction {
+        let condition = self.build_condition(&change.condition);
+        match &change.value {
+            Some(bytes) => TransactWriteAction::Put {
+                table_id,
+                item: self.build_item(&change.key, bytes, change.ttl_secs, change.epoch),
+                condition,
+            },
+            None => TransactWriteAction::Delete {
+                table_id,
+                key: self.table_key(&change.key),
+                condition,
+            },
+        }
     }
 
     pub(crate) fn list(
@@ -572,8 +941,6 @@ impl AuthTable {
                     (":ep".to_owned(), AttributeValue::N(after_epoch.to_string())),
                 ]),
             },
-            // Preserve binary-payload eligibility before projecting metadata. Query's
-            // limit counts evaluated rows, including those rejected by this filter.
             filter: Some(FilterExpr {
                 expression: "attribute_type(val, :binary_type)".to_owned(),
                 expr_attr_names: BTreeMap::new(),

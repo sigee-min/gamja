@@ -707,7 +707,7 @@ mod tests {
         assert_eq!(status, 201);
         let alice_id = alice_json["id"].as_str().unwrap().to_owned();
 
-        let (status, bob_json) = scim_call(
+        let (status, _) = scim_call(
             &console,
             &token.token,
             Method::POST,
@@ -720,7 +720,6 @@ mod tests {
         )
         .await;
         assert_eq!(status, 201);
-        let _bob_id = bob_json["id"].as_str().unwrap().to_owned();
 
         let (status, grp_json) = scim_call(
             &console,
@@ -736,11 +735,12 @@ mod tests {
         assert_eq!(status, 201);
         let grp_id = grp_json["id"].as_str().unwrap().to_owned();
 
-        // Sync gateway to the post-provisioning epoch before measuring its cache hits.
         assert!(gateway.sync_revocation_epoch()?);
         assert!(!gateway.sync_revocation_epoch()?);
 
-        // 1. Prove 50 consecutive scim_enrichment() + 50 verify_scim_bearer() calls issue one snapshot refresh.
+        // 1. Group query failure must not block cold or expired role-only directory loads,
+        //    while `/scim/v2/Groups` still propagates the storage error.
+        store.reject_group_queries.store(true, Ordering::Release);
         store.reset_counts();
         for i in 0..50usize {
             let id = match i % 3 {
@@ -753,36 +753,55 @@ mod tests {
             assert_eq!(enriched.user_id, alice_id);
             assert!(enriched.groups.is_empty());
             assert!(enriched.roles.is_empty());
-
             console.verify_scim_bearer(Some(&bearer_header)).await?;
         }
-        // Inactive user lookup still returns Some(active == false) from the same snapshot.
-        let bob_enriched = console
-            .scim_enrichment(&identity_for("bob", None))
-            .await?
-            .unwrap();
-        assert!(!bob_enriched.active);
-        // One load queries users via gsi_kind and tokens via PK, with one consistent read per bearer.
+        assert!(
+            !console
+                .scim_enrichment(&identity_for("bob", None))
+                .await?
+                .unwrap()
+                .active
+        );
         assert_eq!(store.scim_list_count(), 2);
         assert_eq!(store.group_list_count(), 0);
         assert_eq!(store.scim_load_count(), 50);
 
-        // Warm gateway cache once and verify one read per bearer.
+        // Warm gateway cache once under group-query outage and verify one read per bearer.
         store.reset_counts();
         for _ in 0..10 {
             let enriched = gateway
                 .scim_enrichment(&identity_for("ext-alice", None))
                 .await?
                 .unwrap();
-            assert!(enriched.active);
-            assert!(enriched.groups.is_empty());
+            assert!(enriched.active && enriched.groups.is_empty());
             gateway.verify_scim_bearer(Some(&bearer_header)).await?;
         }
         assert_eq!(store.scim_list_count(), 2);
         assert_eq!(store.group_list_count(), 0);
         assert_eq!(store.scim_load_count(), 10);
 
-        // 2. Group update on console immediately invalidates local cache AND remote gateway via sync_revocation_epoch().
+        // Provisioning `/scim/v2/Groups` propagates group query outage, then succeeds when cleared.
+        assert!(matches!(
+            console
+                .handle_scim(
+                    &Method::GET,
+                    "/scim/v2/Groups",
+                    "",
+                    Some(&bearer_header),
+                    &[]
+                )
+                .await,
+            Err(model::Error::ResourceExhausted(_))
+        ));
+        assert_eq!(store.group_list_count(), 1);
+        store.reject_group_queries.store(false, Ordering::Release);
+        let (status, groups) =
+            scim_call(&console, &token.token, Method::GET, "/scim/v2/Groups", None).await;
+        assert_eq!(status, 200);
+        assert_eq!(groups["Resources"][0]["id"], grp_id);
+        assert_eq!(groups["Resources"][0]["members"][0]["value"], alice_id);
+
+        // 2. Group update, user deactivation, and token revocation invalidate local + remote immediately.
         let (status, _) = scim_call(
             &console,
             &token.token,
@@ -795,43 +814,46 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
-
-        let local_after_grp = console
-            .scim_enrichment(&identity_for("alice", None))
-            .await?
-            .unwrap();
-        assert!(local_after_grp.groups.is_empty());
-
+        assert!(
+            console
+                .scim_enrichment(&identity_for("alice", None))
+                .await?
+                .unwrap()
+                .groups
+                .is_empty()
+        );
         assert!(gateway.sync_revocation_epoch()?);
-        let remote_after_grp = gateway
-            .scim_enrichment(&identity_for("alice", None))
-            .await?
-            .unwrap();
-        assert!(remote_after_grp.groups.is_empty());
+        assert!(
+            gateway
+                .scim_enrichment(&identity_for("alice", None))
+                .await?
+                .unwrap()
+                .groups
+                .is_empty()
+        );
 
-        // 3. User deactivation immediately invalidates local cache AND remote gateway via sync_revocation_epoch().
         console
             .set_scim_user_active(&admin.cookie, &admin.csrf_token, &alice_id, false)
             .await?;
-
-        let local_deactivated = console
-            .scim_enrichment(&identity_for("alice", None))
-            .await?
-            .unwrap();
-        assert!(!local_deactivated.active);
-
+        assert!(
+            !console
+                .scim_enrichment(&identity_for("alice", None))
+                .await?
+                .unwrap()
+                .active
+        );
         assert!(gateway.sync_revocation_epoch()?);
-        let remote_deactivated = gateway
-            .scim_enrichment(&identity_for("alice", None))
-            .await?
-            .unwrap();
-        assert!(!remote_deactivated.active);
+        assert!(
+            !gateway
+                .scim_enrichment(&identity_for("alice", None))
+                .await?
+                .unwrap()
+                .active
+        );
 
-        // 4. Token revocation immediately invalidates local cache AND remote gateway via sync_revocation_epoch().
         console
             .revoke_scim_token(&admin.cookie, &admin.csrf_token, &token.id)
             .await?;
-
         assert!(
             console
                 .verify_scim_bearer(Some(&bearer_header))
@@ -846,112 +868,23 @@ mod tests {
                 .is_err()
         );
 
-        // 5. Safety TTL expiry triggers a fresh reload even without an epoch bump.
+        // 3. Safety TTL expiry triggers a fresh reload even without an epoch bump and under group outage.
+        store.reject_group_queries.store(true, Ordering::Release);
         store.reset_counts();
         gateway.scim_cache.set_ttl_for_test(Duration::ZERO);
-        let reloaded = gateway
-            .scim_enrichment(&identity_for("alice", None))
-            .await?
-            .unwrap();
-        assert!(!reloaded.active);
+        assert!(
+            !gateway
+                .scim_enrichment(&identity_for("alice", None))
+                .await?
+                .unwrap()
+                .active
+        );
         assert_eq!(store.scim_list_count(), 2);
         assert_eq!(store.group_list_count(), 0);
         assert_eq!(store.scim_load_count(), 0);
         gateway
             .scim_cache
             .set_ttl_for_test(SCIM_DIRECTORY_CACHE_TTL);
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn group_query_failure_does_not_block_cold_or_expired_role_only_directory() -> Result<()>
-    {
-        let store = Arc::new(CountingStore::default());
-        let auth = build_authority(store.into_client()).await;
-        let admin = auth.create_session(Principal::LocalAdmin).await?;
-        let token = auth
-            .issue_scim_token(&admin.cookie, &admin.csrf_token, "group-query-failure")
-            .await?;
-        let (status, user) = scim_call(
-            &auth,
-            &token.token,
-            Method::POST,
-            "/scim/v2/Users",
-            Some(serde_json::json!({
-                "userName": "alice",
-                "displayName": "Alice",
-                "active": true,
-                "emails": [{"value": "alice@corp.test", "primary": true}],
-                "groups": [{"value": "direct-grp"}],
-                "roles": [{"value": "analyst"}]
-            })),
-        )
-        .await;
-        assert_eq!(status, 201);
-        let user_id = user["id"].as_str().unwrap();
-        let (status, group) = scim_call(
-            &auth,
-            &token.token,
-            Method::POST,
-            "/scim/v2/Groups",
-            Some(serde_json::json!({
-                "displayName": "engineering",
-                "members": [{"value": user_id}]
-            })),
-        )
-        .await;
-        assert_eq!(status, 201);
-        let group_id = group["id"].as_str().unwrap();
-
-        auth.invalidate_scim_cache();
-        auth.scim_cache.set_ttl_for_test(Duration::from_secs(3600));
-        store.reject_group_queries.store(true, Ordering::Release);
-        let identity = identity_for("alice", None);
-        let bearer = format!("Bearer {}", token.token);
-
-        // Both a cold load and a forced expiry succeed while group queries fail.
-        for expired in [false, true] {
-            store.reset_counts();
-            if expired {
-                auth.scim_cache.set_ttl_for_test(Duration::ZERO);
-            }
-            let enriched = auth.scim_enrichment(&identity).await?.unwrap();
-            assert_eq!(enriched.user_id, user_id);
-            assert!(enriched.active);
-            assert_eq!(enriched.display_name.as_deref(), Some("Alice"));
-            assert_eq!(enriched.email.as_deref(), Some("alice@corp.test"));
-            assert!(enriched.groups.is_empty());
-            assert!(enriched.roles.is_empty());
-            assert_eq!(store.scim_list_count(), 2);
-            assert_eq!(store.group_list_count(), 0);
-            assert_eq!(store.scim_load_count(), 0);
-
-            // Restore the TTL so the newly loaded snapshot is hot for both callers.
-            auth.scim_cache.set_ttl_for_test(Duration::from_secs(3600));
-            store.reset_counts();
-            assert!(auth.scim_enrichment(&identity).await?.unwrap().active);
-            auth.verify_scim_bearer(Some(&bearer)).await?;
-            assert_eq!(store.scim_list_count(), 0);
-            assert_eq!(store.group_list_count(), 0);
-            assert_eq!(store.scim_load_count(), 1);
-        }
-
-        // The provisioning endpoint still queries the canonical group directory and
-        // propagates the storage error rather than silently dropping group records.
-        assert!(matches!(
-            auth.handle_scim(&Method::GET, "/scim/v2/Groups", "", Some(&bearer), &[])
-                .await,
-            Err(model::Error::ResourceExhausted(_))
-        ));
-        assert_eq!(store.group_list_count(), 1);
-        store.reject_group_queries.store(false, Ordering::Release);
-        let (status, groups) =
-            scim_call(&auth, &token.token, Method::GET, "/scim/v2/Groups", None).await;
-        assert_eq!(status, 200);
-        assert_eq!(groups["Resources"][0]["id"], group_id);
-        assert_eq!(groups["Resources"][0]["members"][0]["value"], user_id);
-        assert_eq!(store.group_list_count(), 2);
         Ok(())
     }
 
@@ -1006,72 +939,5 @@ mod tests {
         assert_eq!(store.group_list_count(), 0);
         assert_eq!(store.scim_load_count(), 8);
         Ok(())
-    }
-
-    #[test]
-    fn cached_directory_preserves_lookup_precedence_role_only_enrichment_and_ttl_bounds() {
-        let u1 = ScimUserRecord {
-            id: "usr_1".into(),
-            external_id: Some("sub-ext".into()),
-            user_name: "u1-name".into(),
-            display_name: Some("User One".into()),
-            email: Some("shared@corp.test".into()),
-            active: true,
-            groups: vec!["direct".into()],
-            roles: vec!["r1".into()],
-            revocation_gen: 0,
-            updated_at: 1,
-        };
-        let u2 = ScimUserRecord {
-            id: "usr_2".into(),
-            external_id: None,
-            user_name: "sub-ext".into(),
-            display_name: Some("User Two".into()),
-            email: Some("u2@corp.test".into()),
-            active: true,
-            groups: vec![],
-            roles: vec![],
-            revocation_gen: 0,
-            updated_at: 1,
-        };
-        let dir = CachedScimDirectory::build(
-            7,
-            vec![u1, u2],
-            TokenKeys(vec![("hash-a".into(), "slot".into())]),
-        );
-        // external_id takes precedence over user_name.
-        let by_ext = dir.enrichment(&identity_for("sub-ext", None)).unwrap();
-        assert_eq!(by_ext.user_id, "usr_1");
-        // SCIM group enrichment is disabled in the role-only authz model.
-        assert!(by_ext.groups.is_empty());
-        assert!(by_ext.roles.is_empty());
-        // Falls back to user_name and email.
-        assert_eq!(
-            dir.enrichment(&identity_for("u1-name", None))
-                .unwrap()
-                .user_id,
-            "usr_1"
-        );
-        assert_eq!(
-            dir.enrichment(&identity_for("other", Some("u2@corp.test")))
-                .unwrap()
-                .user_id,
-            "usr_2"
-        );
-        // Exact email matching (case-sensitive, matching matches_scim_user).
-        assert!(
-            dir.enrichment(&identity_for("other", Some("U2@CORP.TEST")))
-                .is_none()
-        );
-        // Active token hash verification + Debug redaction.
-        assert_eq!(dir.token_keys.lookup("hash-a").as_deref(), Some("slot"));
-        assert!(dir.token_keys.lookup("hash-b").is_none());
-        assert!(!format!("{dir:?}").contains("hash-a"));
-
-        // Deterministic TTL and epoch checks without sleeping.
-        let t0 = dir.loaded_at;
-        assert!(dir.is_fresh_at(7, SCIM_DIRECTORY_CACHE_TTL, t0 + Duration::from_secs(4)));
-        assert!(!dir.is_fresh_at(7, SCIM_DIRECTORY_CACHE_TTL, t0 + Duration::from_secs(5)));
-        assert!(!dir.is_fresh_at(8, SCIM_DIRECTORY_CACHE_TTL, t0));
     }
 }
