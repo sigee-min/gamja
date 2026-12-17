@@ -73,7 +73,14 @@ pub(super) async fn handle(svc: &IdVaultService, ctx: HttpReqCtx<'_>) -> HttpRep
     .await
     {
         Ok(reply) => reply,
-        Err(e) => amz_error_resp(&e),
+        Err(e) => {
+            model::log::warn(
+                "id-vault.stack-registry",
+                "stack registry request failed",
+                &[model::log::Field::display("error", &e)],
+            );
+            amz_error_resp(&e)
+        }
     }
 }
 
@@ -331,7 +338,14 @@ impl Boundary<'_> {
                     *cursor = self.seal(&scope, cursor)?;
                 }
             }
-            Err(StackError::Storage(message)) => *message = "registry operation failed".into(),
+            Err(StackError::Storage(message)) => {
+                model::log::warn(
+                    "id-vault.stack-registry",
+                    "stack registry storage error",
+                    &[model::log::Field::str("detail", message)],
+                );
+                *message = "registry operation failed".into();
+            }
             _ => {}
         }
         response(reply)

@@ -71,6 +71,21 @@ dump_k8s_diagnostics() {
       kubectl -n "${_ns}" logs "pod/${_pod}" --all-containers --previous --tail=100 >&2 || true
     done
   fi
+
+  for _pair in \
+    "gamja-control:statefulset/gamja-controller" \
+    "gamja-system:deployment/gamja-edge-control" \
+    "gamja-system:deployment/gamja-edge-data" \
+    "gamja-system:deployment/gamja-id-vault" \
+    "gamja-system:statefulset/gamja-agent" \
+    "gamja-system:deployment/gamja-operator-operator"; do
+    _ns="${_pair%%:*}"
+    _res="${_pair##*:}"
+    if kubectl -n "${_ns}" get "${_res}" >/dev/null 2>&1; then
+      echo "--- kubectl -n ${_ns} logs ${_res} --all-containers --tail=100 ---" >&2
+      kubectl -n "${_ns}" logs "${_res}" --all-containers --tail=100 >&2 || true
+    fi
+  done
 }
 
 cleanup() {

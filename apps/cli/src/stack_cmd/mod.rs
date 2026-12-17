@@ -210,6 +210,9 @@ fn state_error(error: StateError) -> Error {
         StateError::ManagedElsewhere { .. } => {
             invalid("ManagedElsewhere (apply --take-over requires confirmation)")
         }
+        StateError::Storage(msg) if !msg.is_empty() => {
+            Error::InvalidArgument(format!("stack registry request failed: {msg}").into())
+        }
         StateError::Storage(_) => invalid("stack registry request failed"),
         _ => Error::backend(error),
     }
