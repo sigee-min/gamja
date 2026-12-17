@@ -450,12 +450,12 @@ where
         .with_table(TableServices::new(tables));
     let kind = match role {
         PeerRole::GatewaySqs => {
-            for path in [
-                transport::client::sqs::PATH_SQS_CREATE_QUEUE,
-                transport::client::sqs::PATH_SQS_GET_QUEUE_ATTRIBUTES,
+            for op in [
+                contracts::sqs::SqsOperation::CreateQueue,
+                contracts::sqs::SqsOperation::GetQueueAttributes,
             ] {
                 services = services.with_route(ExtensionRoute::new(
-                    path,
+                    op.rpc_path(),
                     ExtensionRbacPolicy::roles([role]),
                     Arc::new(|_: transport::ExtensionContext| async {
                         panic!("stack request reached ordinary queue dispatch")

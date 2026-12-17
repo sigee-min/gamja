@@ -1,10 +1,13 @@
 //! Service-specific publication frames reuse the ordinary mTLS routes.
-use super::{AgentPool, sqs::*};
+use super::{AgentPool, sqs::format_sqs_shard_key};
 use crate::wire;
-use contracts::stack_rpc::{
-    self,
-    iam::{Observation, Observe},
-    mutation::{Action, Evaluated, Kind, PublicationRequest, ServiceCall, ServiceReply},
+use contracts::{
+    sqs::SqsOperation,
+    stack_rpc::{
+        self,
+        iam::{Observation, Observe},
+        mutation::{Action, Evaluated, Kind, PublicationRequest, ServiceCall, ServiceReply},
+    },
 };
 use model::Result;
 use pki::PeerRole;
@@ -28,10 +31,10 @@ pub(crate) fn destination<P: std::borrow::Borrow<ServiceCall>>(
         Kind::Queue => (
             PeerRole::GatewaySqs,
             match c.action {
-                Action::Create => PATH_SQS_CREATE_QUEUE,
-                Action::Update(_) => PATH_SQS_SET_QUEUE_ATTRIBUTES,
-                Action::Delete(_) => PATH_SQS_DELETE_QUEUE,
-                Action::Recover => PATH_SQS_GET_QUEUE_ATTRIBUTES,
+                Action::Create => SqsOperation::CreateQueue.rpc_path(),
+                Action::Update(_) => SqsOperation::SetQueueAttributes.rpc_path(),
+                Action::Delete(_) => SqsOperation::DeleteQueue.rpc_path(),
+                Action::Recover => SqsOperation::GetQueueAttributes.rpc_path(),
             },
         ),
         Kind::Bucket | Kind::BucketPolicy | Kind::Trigger | Kind::AutoIndex => {

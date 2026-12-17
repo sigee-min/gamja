@@ -130,8 +130,13 @@ fn authorize_gateway_function(req: &SqsRpcRequest) -> Result<()> {
                 effective_get_queue_url_ns(&r.namespace, r.queue_owner_aws_account_id.as_deref());
             require_function_queue(&ns, &r.queue_name)
         }
-        SqsRpcRequest::SendMessage(r) => {
-            let (ns, name) = parse_url_identity(&r.queue_url)?;
+        SqsRpcRequest::SendMessage(_)
+        | SqsRpcRequest::ReceiveMessage(_)
+        | SqsRpcRequest::DeleteMessage(_)
+        | SqsRpcRequest::ChangeMessageVisibility(_)
+        | SqsRpcRequest::PeekMessages(_)
+        | SqsRpcRequest::ClaimMessageByCursor(_) => {
+            let (ns, name) = parse_url_identity(req.queue_url().ok_or(Error::Unauthorized)?)?;
             require_function_queue(&ns, &name)
         }
         SqsRpcRequest::SendMessageById(r) => {
@@ -141,18 +146,6 @@ fn authorize_gateway_function(req: &SqsRpcRequest) -> Result<()> {
             } else {
                 Err(Error::Unauthorized)
             }
-        }
-        SqsRpcRequest::ReceiveMessage(r) => {
-            let (ns, name) = parse_url_identity(&r.queue_url)?;
-            require_function_queue(&ns, &name)
-        }
-        SqsRpcRequest::DeleteMessage(r) => {
-            let (ns, name) = parse_url_identity(&r.queue_url)?;
-            require_function_queue(&ns, &name)
-        }
-        SqsRpcRequest::ChangeMessageVisibility(r) => {
-            let (ns, name) = parse_url_identity(&r.queue_url)?;
-            require_function_queue(&ns, &name)
         }
         SqsRpcRequest::StartMessageMoveTask(r) => {
             let (src_ns, src_name) = parse_arn_identity(&r.source_arn)?;
@@ -168,14 +161,6 @@ fn authorize_gateway_function(req: &SqsRpcRequest) -> Result<()> {
                 require_function_queue(&assoc_ns, &assoc_name)?;
             }
             Ok(())
-        }
-        SqsRpcRequest::PeekMessages(r) => {
-            let (ns, name) = parse_url_identity(&r.queue_url)?;
-            require_function_queue(&ns, &name)
-        }
-        SqsRpcRequest::ClaimMessageByCursor(r) => {
-            let (ns, name) = parse_url_identity(&r.queue_url)?;
-            require_function_queue(&ns, &name)
         }
         SqsRpcRequest::SendRedrivenMessage(r) => {
             let (src_ns, src_name) = parse_url_identity(&r.source_queue_url)?;
@@ -236,23 +221,10 @@ pub(crate) fn authorize_tenant_gateway(engine: &SqsEngine, req: &SqsRpcRequest) 
             }
             Ok(())
         }
-        SqsRpcRequest::DeleteQueue(r) => check_tenant_url(&r.queue_url),
-        SqsRpcRequest::GetQueueAttributes(r) => check_tenant_url(&r.queue_url),
-        SqsRpcRequest::PurgeQueue(r) => check_tenant_url(&r.queue_url),
-        SqsRpcRequest::SendMessage(r) => check_tenant_url(&r.queue_url),
-        SqsRpcRequest::SendMessageBatch(r) => check_tenant_url(&r.queue_url),
-        SqsRpcRequest::ReceiveMessage(r) => check_tenant_url(&r.queue_url),
-        SqsRpcRequest::DeleteMessage(r) => check_tenant_url(&r.queue_url),
-        SqsRpcRequest::DeleteMessageBatch(r) => check_tenant_url(&r.queue_url),
-        SqsRpcRequest::ChangeMessageVisibility(r) => check_tenant_url(&r.queue_url),
-        SqsRpcRequest::ChangeMessageVisibilityBatch(r) => check_tenant_url(&r.queue_url),
-        SqsRpcRequest::AddPermission(r) => check_tenant_url(&r.queue_url),
-        SqsRpcRequest::RemovePermission(r) => check_tenant_url(&r.queue_url),
-        SqsRpcRequest::TagQueue(r) => check_tenant_url(&r.queue_url),
-        SqsRpcRequest::UntagQueue(r) => check_tenant_url(&r.queue_url),
-        SqsRpcRequest::ListQueueTags(r) => check_tenant_url(&r.queue_url),
-        SqsRpcRequest::ListDeadLetterSourceQueues(r) => check_tenant_url(&r.queue_url),
-        SqsRpcRequest::GetQueueAuthzInfo { queue_url } => check_tenant_url(queue_url),
+        SqsRpcRequest::PeekMessages(_)
+        | SqsRpcRequest::ClaimMessageByCursor(_)
+        | SqsRpcRequest::SendRedrivenMessage(_)
+        | SqsRpcRequest::SendMessageById(_) => Err(Error::Unauthorized),
         SqsRpcRequest::StartMessageMoveTask(r) => {
             let (src_ns, src_name) = parse_arn_identity(&r.source_arn)?;
             require_tenant_queue(&src_ns, &src_name)?;
@@ -290,10 +262,7 @@ pub(crate) fn authorize_tenant_gateway(engine: &SqsEngine, req: &SqsRpcRequest) 
             }
             Ok(())
         }
-        SqsRpcRequest::PeekMessages(_)
-        | SqsRpcRequest::ClaimMessageByCursor(_)
-        | SqsRpcRequest::SendRedrivenMessage(_)
-        | SqsRpcRequest::SendMessageById(_) => Err(Error::Unauthorized),
+        other => check_tenant_url(other.queue_url().ok_or(Error::Unauthorized)?),
     }
 }
 

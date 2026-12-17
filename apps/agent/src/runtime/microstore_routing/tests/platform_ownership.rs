@@ -1209,7 +1209,7 @@ fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
         decode_rpc_response, encode_rpc_request,
     };
     use tokio::runtime::Builder;
-    use transport::{ExtensionContext, MultiplexRouter, RpcServiceExtension, client::sqs as paths};
+    use transport::{ExtensionContext, MultiplexRouter, RpcServiceExtension};
 
     let mut multi = Builder::new_multi_thread();
     multi.worker_threads(2);
@@ -1230,7 +1230,8 @@ fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
         let mut routes = MultiplexRouter::new();
         extension.register(&mut routes)?;
         let runtime = builder.enable_all().build()?;
-        let call = |path: &str, req: SqsRpcRequest| -> Result<SqsRpcResponse> {
+        let call = |req: SqsRpcRequest| -> Result<SqsRpcResponse> {
+            let path = req.rpc_path();
             let handler = routes.get(path).unwrap().handler();
             let ctx = ExtensionContext {
                 path: path.into(),
@@ -1248,14 +1249,11 @@ fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
             decode_rpc_response(&reply)
         };
         let before = quorum.committed_order();
-        let created = call(
-            paths::PATH_SQS_CREATE_QUEUE,
-            SqsRpcRequest::CreateQueue(CreateQueueReq {
-                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
-                queue_name: FUNCTION_DLQ_QUEUE_NAME.into(),
-                ..Default::default()
-            }),
-        )?;
+        let created = call(SqsRpcRequest::CreateQueue(CreateQueueReq {
+            namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+            queue_name: FUNCTION_DLQ_QUEUE_NAME.into(),
+            ..Default::default()
+        }))?;
         let SqsRpcResponse::CreateQueue(queue) = created else {
             panic!("queue creation failed: {created:?}");
         };
@@ -1263,14 +1261,11 @@ fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
         let after_create = quorum.committed_order();
         // The first poll durably activates the queue even when it has no messages.
         let receive = || {
-            call(
-                paths::PATH_SQS_RECEIVE_MESSAGE,
-                SqsRpcRequest::ReceiveMessage(ReceiveMessageReq {
-                    queue_url: queue.queue_url.clone(),
-                    wait_time_seconds: Some(0),
-                    ..Default::default()
-                }),
-            )
+            call(SqsRpcRequest::ReceiveMessage(ReceiveMessageReq {
+                queue_url: queue.queue_url.clone(),
+                wait_time_seconds: Some(0),
+                ..Default::default()
+            }))
         };
         let received = receive()?;
         assert!(
@@ -1280,14 +1275,11 @@ fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
         assert!(quorum.committed_order() > after_create);
 
         let before_send = quorum.committed_order();
-        let sent = call(
-            paths::PATH_SQS_SEND_MESSAGE,
-            SqsRpcRequest::SendMessage(SendMessageReq {
-                queue_url: queue.queue_url.clone(),
-                message_body: "function event".into(),
-                ..Default::default()
-            }),
-        )?;
+        let sent = call(SqsRpcRequest::SendMessage(SendMessageReq {
+            queue_url: queue.queue_url.clone(),
+            message_body: "function event".into(),
+            ..Default::default()
+        }))?;
         let SqsRpcResponse::SendMessage(sent) = sent else {
             panic!("send failed: {sent:?}");
         };
@@ -1304,25 +1296,21 @@ fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
         assert!(quorum.committed_order() > before_receive);
 
         let before_visibility = quorum.committed_order();
-        let changed = call(
-            paths::PATH_SQS_CHANGE_VISIBILITY,
-            SqsRpcRequest::ChangeMessageVisibility(ChangeMessageVisibilityReq {
+        let changed = call(SqsRpcRequest::ChangeMessageVisibility(
+            ChangeMessageVisibilityReq {
                 queue_url: queue.queue_url.clone(),
                 receipt_handle: message.receipt_handle.clone(),
                 visibility_timeout: 60,
                 execution: None,
-            }),
-        )?;
+            },
+        ))?;
         assert_eq!(changed, SqsRpcResponse::Ack);
         assert!(quorum.committed_order() > before_visibility);
         let before_delete = quorum.committed_order();
-        let deleted = call(
-            paths::PATH_SQS_DELETE_MESSAGE,
-            SqsRpcRequest::DeleteMessage(DeleteMessageReq {
-                queue_url: queue.queue_url.clone(),
-                receipt_handle: message.receipt_handle.clone(),
-            }),
-        )?;
+        let deleted = call(SqsRpcRequest::DeleteMessage(DeleteMessageReq {
+            queue_url: queue.queue_url.clone(),
+            receipt_handle: message.receipt_handle.clone(),
+        }))?;
         assert_eq!(deleted, SqsRpcResponse::Ack);
         assert!(quorum.committed_order() > before_delete);
         assert!(matches!(receive()?, SqsRpcResponse::ReceiveMessage(r) if r.messages.is_empty()));

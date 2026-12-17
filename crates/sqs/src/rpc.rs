@@ -3,14 +3,14 @@
 use crate::{SqsEngine, rpc_authz::authorize_sqs_rpc_request};
 use bytes::Bytes;
 use contracts::sqs::{
-    SqsPort, SqsRpcRequest, SqsRpcResponse, decode_rpc_request, encode_rpc_response,
+    SqsOperation, SqsRpcResponse, decode_rpc_request, dispatch_sqs_port, encode_rpc_response,
 };
 use model::{Result, io::Class};
 use pki::PeerRole;
 use std::sync::Arc;
 use transport::{
     CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute, MultiplexRouter,
-    QosTier, RpcServiceExtension, client::sqs as paths,
+    QosTier, RpcServiceExtension,
 };
 
 /// Allowed SPIFFE peer roles for internal `:7000` `/v1/sqs/*` RPC endpoints.
@@ -49,82 +49,39 @@ impl RpcServiceExtension for SqsRpcExtension {
         });
         let rbac = ExtensionRbacPolicy::roles(SQS_RPC_ALLOWED_ROLES);
 
-        for (path, qos, io_class) in SQS_ROUTE_TABLE {
+        for &op in SqsOperation::ALL {
+            if !op.owns_rpc_path() {
+                continue;
+            }
+            let (qos, io_class) = route_policy(op);
             router.register(
-                ExtensionRoute::new(*path, rbac.clone(), Arc::clone(&handler))
-                    .with_qos(*qos)
-                    .with_io_class(*io_class),
+                ExtensionRoute::new(op.rpc_path(), rbac.clone(), Arc::clone(&handler))
+                    .with_qos(qos)
+                    .with_io_class(io_class),
             )?;
         }
         Ok(())
     }
 }
 
-const SQS_ROUTE_TABLE: &[(&str, QosTier, Class)] = &[
-    (paths::PATH_SQS_CREATE_QUEUE, QosTier::P1, Class::Control),
-    (paths::PATH_SQS_DELETE_QUEUE, QosTier::P1, Class::Control),
-    (paths::PATH_SQS_GET_QUEUE_URL, QosTier::P1, Class::Control),
-    (
-        paths::PATH_SQS_GET_QUEUE_ATTRIBUTES,
-        QosTier::P1,
-        Class::Control,
-    ),
-    (
-        paths::PATH_SQS_SET_QUEUE_ATTRIBUTES,
-        QosTier::P1,
-        Class::Control,
-    ),
-    (paths::PATH_SQS_LIST_QUEUES, QosTier::P1, Class::Control),
-    (paths::PATH_SQS_PURGE_QUEUE, QosTier::P1, Class::Other),
-    (paths::PATH_SQS_SEND_MESSAGE, QosTier::P0, Class::Other),
-    (
-        paths::PATH_SQS_SEND_REDRIVEN_MESSAGE,
-        QosTier::P0,
-        Class::Other,
-    ),
-    (
-        paths::PATH_SQS_SEND_MESSAGE_BATCH,
-        QosTier::P0,
-        Class::Other,
-    ),
-    (paths::PATH_SQS_RECEIVE_MESSAGE, QosTier::P0, Class::Other),
-    (paths::PATH_SQS_DELETE_MESSAGE, QosTier::P0, Class::Other),
-    (
-        paths::PATH_SQS_DELETE_MESSAGE_BATCH,
-        QosTier::P0,
-        Class::Other,
-    ),
-    (paths::PATH_SQS_CHANGE_VISIBILITY, QosTier::P0, Class::Other),
-    (
-        paths::PATH_SQS_CHANGE_VISIBILITY_BATCH,
-        QosTier::P0,
-        Class::Other,
-    ),
-    (paths::PATH_SQS_ADD_PERMISSION, QosTier::P1, Class::Control),
-    (
-        paths::PATH_SQS_REMOVE_PERMISSION,
-        QosTier::P1,
-        Class::Control,
-    ),
-    (paths::PATH_SQS_TAG_QUEUE, QosTier::P1, Class::Control),
-    (paths::PATH_SQS_UNTAG_QUEUE, QosTier::P1, Class::Control),
-    (paths::PATH_SQS_LIST_QUEUE_TAGS, QosTier::P1, Class::Control),
-    (
-        paths::PATH_SQS_LIST_DLQ_SOURCES,
-        QosTier::P1,
-        Class::Control,
-    ),
-    (paths::PATH_SQS_START_MOVE_TASK, QosTier::P1, Class::Other),
-    (paths::PATH_SQS_CANCEL_MOVE_TASK, QosTier::P1, Class::Other),
-    (paths::PATH_SQS_LIST_MOVE_TASKS, QosTier::P1, Class::Control),
-    (paths::PATH_SQS_PEEK_MESSAGES, QosTier::P1, Class::Other),
-    (
-        paths::PATH_SQS_CLAIM_MESSAGE_BY_CURSOR,
-        QosTier::P1,
-        Class::Other,
-    ),
-    (paths::PATH_SQS_AUTHZ_INFO, QosTier::P0, Class::Control),
-];
+fn route_policy(op: SqsOperation) -> (QosTier, Class) {
+    let qos = match op {
+        SqsOperation::GetQueueAuthzInfo
+        | SqsOperation::SendRedrivenMessage
+        | SqsOperation::SendMessageById => QosTier::P0,
+        _ if op.is_public() && !op.is_control_plane() => QosTier::P0,
+        _ => QosTier::P1,
+    };
+    let io_class = match op {
+        SqsOperation::PurgeQueue
+        | SqsOperation::StartMessageMoveTask
+        | SqsOperation::CancelMessageMoveTask => Class::Other,
+        SqsOperation::GetQueueAuthzInfo => Class::Control,
+        _ if op.is_control_plane() => Class::Control,
+        _ => Class::Other,
+    };
+    (qos, io_class)
+}
 
 struct SqsRouteHandler {
     engine: Arc<SqsEngine>,
@@ -136,136 +93,14 @@ impl CustomRouteHandler for SqsRouteHandler {
         Box::pin(async move {
             let req = decode_rpc_request(&ctx.body)?;
             authorize_sqs_rpc_request(&engine, ctx.peer.as_ref(), &req).await?;
-            let resp = dispatch_request(&engine, &ctx.path, req).await?;
+            let resp = match dispatch_sqs_port(engine.as_ref(), req).await {
+                Ok(resp) => resp,
+                Err(err) => SqsRpcResponse::SqsErr(err),
+            };
             let encoded = encode_rpc_response(&resp)?;
             Ok(Bytes::from(encoded))
         })
     }
-}
-
-fn map_res<T>(
-    res: contracts::sqs::SqsResult<T>,
-    ok: impl FnOnce(T) -> SqsRpcResponse,
-) -> SqsRpcResponse {
-    match res {
-        Ok(v) => ok(v),
-        Err(e) => SqsRpcResponse::SqsErr(e),
-    }
-}
-
-async fn dispatch_request(
-    engine: &SqsEngine,
-    path: &str,
-    req: SqsRpcRequest,
-) -> Result<SqsRpcResponse> {
-    let resp = match req {
-        SqsRpcRequest::CreateQueue(r) => {
-            map_res(engine.create_queue(&r).await, SqsRpcResponse::CreateQueue)
-        }
-        SqsRpcRequest::DeleteQueue(r) => {
-            map_res(engine.delete_queue(&r).await, |()| SqsRpcResponse::Ack)
-        }
-        SqsRpcRequest::GetQueueUrl(r) => {
-            map_res(engine.get_queue_url(&r).await, SqsRpcResponse::GetQueueUrl)
-        }
-        SqsRpcRequest::GetQueueAttributes(r) => map_res(
-            engine.get_queue_attributes(&r).await,
-            SqsRpcResponse::GetQueueAttributes,
-        ),
-        SqsRpcRequest::SetQueueAttributes(r) => {
-            map_res(engine.set_queue_attributes(&r).await, |()| {
-                SqsRpcResponse::Ack
-            })
-        }
-        SqsRpcRequest::ListQueues(r) => {
-            map_res(engine.list_queues(&r).await, SqsRpcResponse::ListQueues)
-        }
-        SqsRpcRequest::PurgeQueue(r) => {
-            map_res(engine.purge_queue(&r).await, |()| SqsRpcResponse::Ack)
-        }
-        SqsRpcRequest::SendMessage(r) => {
-            map_res(engine.send_message(&r).await, SqsRpcResponse::SendMessage)
-        }
-        SqsRpcRequest::SendMessageById(r) => map_res(engine.send_message_by_id(&r).await, |()| {
-            SqsRpcResponse::Ack
-        }),
-        SqsRpcRequest::SendRedrivenMessage(r) => {
-            map_res(engine.send_redriven_message(&r).await, |()| {
-                SqsRpcResponse::Ack
-            })
-        }
-        SqsRpcRequest::SendMessageBatch(r) => map_res(
-            engine.send_message_batch(&r).await,
-            SqsRpcResponse::SendMessageBatch,
-        ),
-        SqsRpcRequest::ReceiveMessage(r) => map_res(
-            engine.receive_message(&r).await,
-            SqsRpcResponse::ReceiveMessage,
-        ),
-        SqsRpcRequest::DeleteMessage(r) => {
-            map_res(engine.delete_message(&r).await, |()| SqsRpcResponse::Ack)
-        }
-        SqsRpcRequest::DeleteMessageBatch(r) => map_res(
-            engine.delete_message_batch(&r).await,
-            SqsRpcResponse::DeleteMessageBatch,
-        ),
-        SqsRpcRequest::ChangeMessageVisibility(r) if r.execution.is_some() => map_res(
-            engine.claim_execution(&r).await,
-            SqsRpcResponse::ExecutionAdmitted,
-        ),
-        SqsRpcRequest::ChangeMessageVisibility(r) => {
-            map_res(engine.change_message_visibility(&r).await, |()| {
-                SqsRpcResponse::Ack
-            })
-        }
-        SqsRpcRequest::ChangeMessageVisibilityBatch(r) => map_res(
-            engine.change_message_visibility_batch(&r).await,
-            SqsRpcResponse::ChangeMessageVisibilityBatch,
-        ),
-        SqsRpcRequest::AddPermission(r) => {
-            map_res(engine.add_permission(&r).await, |()| SqsRpcResponse::Ack)
-        }
-        SqsRpcRequest::RemovePermission(r) => {
-            map_res(engine.remove_permission(&r).await, |()| SqsRpcResponse::Ack)
-        }
-        SqsRpcRequest::TagQueue(r) => map_res(engine.tag_queue(&r).await, |()| SqsRpcResponse::Ack),
-        SqsRpcRequest::UntagQueue(r) => {
-            map_res(engine.untag_queue(&r).await, |()| SqsRpcResponse::Ack)
-        }
-        SqsRpcRequest::ListQueueTags(r) => map_res(
-            engine.list_queue_tags(&r).await,
-            SqsRpcResponse::ListQueueTags,
-        ),
-        SqsRpcRequest::ListDeadLetterSourceQueues(r) => map_res(
-            engine.list_dead_letter_source_queues(&r).await,
-            SqsRpcResponse::ListDeadLetterSourceQueues,
-        ),
-        SqsRpcRequest::StartMessageMoveTask(r) => map_res(
-            engine.start_message_move_task(&r).await,
-            SqsRpcResponse::StartMessageMoveTask,
-        ),
-        SqsRpcRequest::CancelMessageMoveTask(r) => map_res(
-            engine.cancel_message_move_task(&r).await,
-            SqsRpcResponse::CancelMessageMoveTask,
-        ),
-        SqsRpcRequest::ListMessageMoveTasks(r) => map_res(
-            engine.list_message_move_tasks(&r).await,
-            SqsRpcResponse::ListMessageMoveTasks,
-        ),
-        SqsRpcRequest::PeekMessages(r) => {
-            map_res(engine.peek_messages(&r).await, SqsRpcResponse::PeekMessages)
-        }
-        SqsRpcRequest::ClaimMessageByCursor(r) => map_res(
-            engine.claim_message_by_cursor(&r).await,
-            SqsRpcResponse::ClaimMessageByCursor,
-        ),
-        SqsRpcRequest::GetQueueAuthzInfo { queue_url } => map_res(
-            engine.get_queue_authz_info(&queue_url).await,
-            SqsRpcResponse::GetQueueAuthzInfo,
-        ),
-    };
-    let _ = path;
-    Ok(resp)
 }
 
 #[cfg(test)]
@@ -281,9 +116,9 @@ mod tests {
             GetQueueAttributesReq, GetQueueUrlReq, ListDeadLetterSourceQueuesReq,
             ListMessageMoveTasksReq, ListQueueTagsReq, ListQueuesReq, PeekMessagesReq,
             PurgeQueueReq, ReceiveMessageReq, RemovePermissionReq, SYSTEM_QUEUE_NAMESPACE,
-            SendMessageBatchReq, SendMessageReq, SetQueueAttributesReq, StartMessageMoveTaskReq,
-            TagQueueReq, UntagQueueReq, decode_rpc_response, encode_rpc_request,
-            function_account_dlq_queue_name, queue_aws_arn, queue_gamja_arn,
+            SendMessageBatchReq, SendMessageReq, SetQueueAttributesReq, SqsPort, SqsRpcRequest,
+            StartMessageMoveTaskReq, TagQueueReq, UntagQueueReq, decode_rpc_response,
+            encode_rpc_request, function_account_dlq_queue_name, queue_aws_arn, queue_gamja_arn,
         },
     };
     use model::Error;
