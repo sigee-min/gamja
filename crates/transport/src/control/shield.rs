@@ -3,14 +3,11 @@
 //! for `gamja-controller:7443/v1/ctrl/ops/shield/*`.
 
 use crate::control::ControllerClient;
-use contracts::{
-    controller::ControllerRoute,
-    security_shield::{
-        MAX_SHIELD_ID_BYTES, MAX_SHIELD_TEXT_BYTES, MAX_WORM_RETAIN_SECS, QuarantineTarget,
-        QuarantinedPrincipal, ShieldPolicyReply, ShieldPolicyUpdate, ShieldStatusReply,
-        WormLockRecord, WormLockTarget, validate_identifier,
-        validate_non_empty_text as validate_text, validate_path_safe_id,
-    },
+use contracts::security_shield::{
+    MAX_SHIELD_ID_BYTES, MAX_SHIELD_TEXT_BYTES, MAX_WORM_RETAIN_SECS, QuarantineTarget,
+    QuarantinedPrincipal, ShieldPolicyReply, ShieldPolicyUpdate, ShieldStatusReply, WormLockRecord,
+    WormLockTarget, validate_identifier, validate_non_empty_text as validate_text,
+    validate_path_safe_id,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -203,7 +200,7 @@ pub struct UnquarantineReply {
 impl ControllerClient {
     pub fn shield_update_policy(&self, update: &ShieldPolicyUpdate) -> Result<ShieldPolicyReply> {
         update.policy.validate()?;
-        self.call_json(ControllerRoute::OpsShieldPolicy, update, None)
+        self.call_json(ctrl_route!(OpsShieldPolicy), update, None)
     }
 
     pub fn shield_unquarantine(&self, principal_id: &str) -> Result<UnquarantineReply> {
@@ -211,7 +208,7 @@ impl ControllerClient {
             principal_id: principal_id.to_owned(),
         };
         req.validate()?;
-        self.call_json(ControllerRoute::OpsShieldUnquarantine, &req, None)
+        self.call_json(ctrl_route!(OpsShieldUnquarantine), &req, None)
     }
 }
 

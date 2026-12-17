@@ -61,7 +61,7 @@ impl ControllerClient {
         &self,
         request: &impl Serialize,
     ) -> Result<R> {
-        self.call_json(ControllerRoute::TablePublication, request, None)
+        self.call_json(ctrl_route!(TablePublication), request, None)
     }
 }
 
@@ -349,7 +349,7 @@ impl ControllerClient {
     pub fn platform_directory(&self, id: TableId) -> Result<PlatformDirectoryReply> {
         id.validate()?;
         let reply: PlatformDirectoryReply = self.call_json(
-            ControllerRoute::TablesDirectory,
+            ctrl_route!(TablesDirectory),
             &TableDirectoryRequest::by_id(id),
             None,
         )?;

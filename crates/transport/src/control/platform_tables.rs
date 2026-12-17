@@ -126,7 +126,7 @@ impl TableIdAuthorityPort for ControllerClient {
     ) -> Result<TableId> {
         spec.validate()?;
         let reply: EnsuredPlatformTable = self.call_json(
-            ControllerRoute::TablesPlatformEnsure,
+            ctrl_route!(TablesPlatformEnsure),
             &CreatePlatformTableRequest { create: spec },
             None,
         )?;

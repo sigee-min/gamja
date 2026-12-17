@@ -4,9 +4,10 @@ use super::{
     ControllerClient, MAX_CTRL_REPLY_BYTES,
     delivery::{SeedEvent, deliver_with_content_type},
 };
+use crate::control::RouteTarget;
 use contracts::controller::{
-    CTRL_BINARY_CONTENT_TYPE, ControllerRoute, HeartbeatBatchRequest, HeartbeatItem,
-    HeartbeatRequest, NodeDescriptor, maintenance_kinds_to_mask,
+    CTRL_BINARY_CONTENT_TYPE, HeartbeatBatchRequest, HeartbeatItem, HeartbeatRequest,
+    NodeDescriptor, maintenance_kinds_to_mask,
 };
 use model::Result;
 use std::time::Duration;
@@ -15,7 +16,7 @@ impl ControllerClient {
     /// Binary controller request using the route's canonical path and replay semantics.
     pub(super) fn call_binary<Resp>(
         &self,
-        route: ControllerRoute,
+        route: RouteTarget,
         payload: Vec<u8>,
         timeout_override: Option<Duration>,
         decode: fn(&[u8]) -> Result<Resp>,
@@ -24,12 +25,12 @@ impl ControllerClient {
         let timeout = timeout_override.unwrap_or(base_timeout);
         let body = deliver_with_content_type(
             order,
-            route.replay(),
+            route.replay,
             Some(CTRL_BINARY_CONTENT_TYPE),
             |origin| {
                 http.post_binary(
                     origin,
-                    route.path(),
+                    route.path,
                     payload.clone(),
                     MAX_CTRL_REPLY_BYTES,
                     timeout,
