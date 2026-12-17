@@ -119,13 +119,56 @@ impl InternalPlatformBridge for MockBridge {
     }
 }
 
-pub fn runtime(policy: RuntimePolicyConfig, bridge: Arc<MockBridge>) -> V8FunctionRuntime {
+pub fn runtime(
+    policy: RuntimePolicyConfig,
+    bridge: Arc<dyn InternalPlatformBridge>,
+) -> V8FunctionRuntime {
     runtime_with_worker(policy, bridge, sandbox_worker())
+}
+
+pub fn default_runtime() -> V8FunctionRuntime {
+    runtime(
+        RuntimePolicyConfig::default(),
+        Arc::new(MockBridge::default()),
+    )
+}
+
+pub fn runtime_with_bridge(egress_enabled: bool) -> (V8FunctionRuntime, Arc<MockBridge>) {
+    let bridge = Arc::new(MockBridge::default());
+    let policy = RuntimePolicyConfig {
+        egress_enabled,
+        ..RuntimePolicyConfig::default()
+    };
+    (runtime(policy, bridge.clone()), bridge)
+}
+
+pub fn runtime_with_assumer(assumer: Arc<dyn RoleAssumer>) -> (V8FunctionRuntime, Arc<MockBridge>) {
+    let bridge = Arc::new(MockBridge::default());
+    let rt = V8FunctionRuntime::new(
+        "us-east-1".into(),
+        RuntimePolicyConfig::default(),
+        assumer,
+        bridge.clone(),
+        sandbox_worker(),
+    )
+    .unwrap();
+    (rt, bridge)
+}
+
+pub fn runtime_for_worker(
+    max_isolates: Option<usize>,
+    worker: SandboxWorkerSpec,
+) -> V8FunctionRuntime {
+    let mut policy = RuntimePolicyConfig::default();
+    if let Some(max) = max_isolates {
+        policy.max_isolates = max;
+    }
+    runtime_with_worker(policy, Arc::new(MockBridge::default()), worker)
 }
 
 pub fn runtime_with_worker(
     policy: RuntimePolicyConfig,
-    bridge: Arc<MockBridge>,
+    bridge: Arc<dyn InternalPlatformBridge>,
     worker: SandboxWorkerSpec,
 ) -> V8FunctionRuntime {
     V8FunctionRuntime::new(
@@ -160,6 +203,10 @@ pub fn sandboxed(egress_enabled: bool, bridge: Arc<MockBridge>) -> V8FunctionRun
         ..RuntimePolicyConfig::default()
     };
     runtime(policy, bridge)
+}
+
+pub fn sandboxed_default() -> V8FunctionRuntime {
+    sandboxed(false, Arc::default())
 }
 
 pub fn bundle(files: &[(&str, &str)]) -> Bytes {

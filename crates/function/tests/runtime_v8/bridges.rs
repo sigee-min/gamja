@@ -1,16 +1,13 @@
 use super::support::{
-    IdVaultSessions, MockBridge, TEST_SECRET, TEST_TOKEN, TestAssumer, authority, credentials,
-    request, runtime, sandbox_worker, value,
+    IdVaultSessions, TEST_SECRET, TEST_TOKEN, authority, credentials, default_runtime, request,
+    runtime, runtime_with_assumer, runtime_with_bridge, value,
 };
 use auth::sigv4::{SigV4Request, SigV4Verifier};
 use bytes::Bytes;
 use function::{
     FunctionError,
-    ports::{
-        FunctionRuntime, InternalCallRequest, InternalPlatformBridge, InternalService,
-        RuntimePolicyConfig,
-    },
-    runtime::{HttpInternalPlatformBridge, InternalGatewayEndpoint, V8FunctionRuntime},
+    ports::{FunctionRuntime, InternalCallRequest, InternalPlatformBridge, InternalService},
+    runtime::{HttpInternalPlatformBridge, InternalGatewayEndpoint},
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use serde_json::json;
@@ -23,14 +20,7 @@ use transport::http_client::{HttpClient, HttpClientConfig};
 
 #[tokio::test]
 async fn external_egress_rejects_plaintext_private_hosts_and_other_ports() {
-    let bridge = Arc::new(MockBridge::default());
-    let runtime = runtime(
-        RuntimePolicyConfig {
-            egress_enabled: true,
-            ..RuntimePolicyConfig::default()
-        },
-        bridge.clone(),
-    );
+    let (runtime, bridge) = runtime_with_bridge(true);
     let outcome = runtime
         .invoke(request(
             r#"
@@ -55,10 +45,7 @@ async fn external_egress_rejects_plaintext_private_hosts_and_other_ports() {
 
 #[tokio::test]
 async fn disabled_egress_rejects_before_request_construction() {
-    let runtime = runtime(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-    );
+    let runtime = default_runtime();
     let outcome = runtime.invoke(request(r#"
         exports.handler = async () => {
           try { await fetch("https://example.com/", {get headers() { throw Error("unexpected"); }}); }
@@ -71,15 +58,7 @@ async fn disabled_egress_rejects_before_request_construction() {
 
 #[tokio::test]
 async fn internal_bridge_passes_role_target_and_fetch_like_response() {
-    let bridge = Arc::new(MockBridge::default());
-    let runtime = V8FunctionRuntime::new(
-        "us-east-1".into(),
-        RuntimePolicyConfig::default(),
-        Arc::new(IdVaultSessions(authority().await)),
-        bridge.clone(),
-        sandbox_worker(),
-    )
-    .unwrap();
+    let (runtime, bridge) = runtime_with_assumer(Arc::new(IdVaultSessions(authority().await)));
     let outcome = runtime.invoke(request(r#"
         exports.handler = async () => {
           const response = await gamja.fetchInternal("s3", "/bucket/file?x=1&x=%2F", {
@@ -123,8 +102,7 @@ async fn internal_bridge_passes_role_target_and_fetch_like_response() {
 
 #[tokio::test]
 async fn internal_rejects_unknown_services_and_non_origin_form_targets() {
-    let bridge = Arc::new(MockBridge::default());
-    let runtime = runtime(RuntimePolicyConfig::default(), bridge.clone());
+    let (runtime, bridge) = runtime_with_bridge(false);
     let outcome = runtime
         .invoke(request(
             r#"
@@ -329,14 +307,10 @@ async fn function_cannot_spoof_forwarding_headers_at_an_internal_gateway() {
         4096,
     )
     .unwrap();
-    let runtime = V8FunctionRuntime::new(
-        "us-east-1".into(),
-        RuntimePolicyConfig::default(),
-        Arc::new(TestAssumer),
+    let runtime = runtime(
+        function::ports::RuntimePolicyConfig::default(),
         Arc::new(bridge),
-        sandbox_worker(),
-    )
-    .unwrap();
+    );
     let outcome = runtime
         .invoke(request(
             r#"exports.handler = async () => (await gamja.fetchInternal("s3", "/bucket/key", {headers: {

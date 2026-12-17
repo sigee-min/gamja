@@ -7,431 +7,34 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use contracts::{
     ObjectService,
-    table::PlatformTableClient,
     test_support::{MemObjects, MemSlab, MemTable},
 };
 use function::{
     FunctionError, FunctionResult, FunctionService,
     aws::{LambdaHttpRequest, LambdaHttpResponse, dispatch},
-    esm::record::{EventSourceMappingRecord, LeasedEventSourceMapping},
-    history::{
-        GetInvocationRequest, InvocationSummary, ListInvocationsRequest, ListInvocationsResponse,
-    },
-    invocations::InvocationRecordStore,
     ports::{
-        AsyncInvocationDelivery, AsyncInvocationQueue, CleanupIntent, CodeBundleStore,
-        EsmLeaseRequest, EsmListQuery, EventSourceMappingStore, FunctionMetadataStore,
-        FunctionPolicyStore, FunctionRuntime, InvocationOutcome, InvocationRequest, Page,
-        RuntimePolicyConfig, StoredBundleMeta,
+        AsyncInvocationDelivery, AsyncInvocationQueue, CodeBundleStore, FunctionMetadataStore,
+        FunctionRuntime, InvocationOutcome, InvocationRequest, RuntimePolicyConfig,
+        StoredBundleMeta,
     },
-    record::{
-        AliasRecord, AsyncInvocationEnvelope, CodeUpdate, ConfigurationUpdate,
-        EventInvokeConfigRecord, FunctionPolicyRecord, FunctionRecord, FunctionVersionRecord,
-        InvocationRecord, VersionPublish, VersionRef,
-    },
-    store::{ObjectCodeBundleStore, PlatformFunctionMetadataStore, SqsAsyncInvocationQueue},
+    record::{AsyncInvocationEnvelope, FunctionRecord, FunctionVersionRecord},
+    store::{ObjectCodeBundleStore, SqsAsyncInvocationQueue},
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use model::DatasetId;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+
+pub use crate::{FaultingMetadataStore as FaultingMetadata, TestPause};
 
 pub const REGION: &str = "us-east-1";
 pub const NS: &str = "acme";
 pub const ROLE: &str = "arn:aws:iam::acme:role/lambda-exec";
 pub const FUNCTIONS: &str = "/2015-03-31/functions";
-
-#[derive(Default)]
-pub struct FaultState {
-    /// Number of upcoming function commits that lose a race to a concurrent configuration change.
-    pub lose_races: usize,
-    /// Commit the next code update, then report an ambiguous failure.
-    pub ambiguous_code_commit: bool,
-    pub pause_after_commit: Option<Arc<TestPause>>,
-}
-
-/// Thin deterministic fault wrapper over the real `PlatformFunctionMetadataStore`.
-#[derive(Clone)]
-pub struct FaultingMetadata {
-    inner: PlatformFunctionMetadataStore,
-    pub table: Arc<MemTable>,
-    pub faults: Arc<Mutex<FaultState>>,
-}
-
-impl Default for FaultingMetadata {
-    fn default() -> Self {
-        let table = Arc::new(MemTable::new());
-        let inner =
-            PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(table.clone()))
-                .expect("initialize PlatformFunctionMetadataStore");
-        Self {
-            inner,
-            table,
-            faults: Arc::new(Mutex::new(FaultState::default())),
-        }
-    }
-}
-
-impl FaultingMetadata {
-    fn take_lost_race(&self) -> FunctionResult<()> {
-        let mut f = self.faults.lock();
-        if f.lose_races > 0 {
-            f.lose_races = f.lose_races.saturating_sub(1);
-            return Err(FunctionError::PreconditionFailed(
-                "concurrent revision conflict".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl InvocationRecordStore for FaultingMetadata {
-    async fn insert_missing_invocation(&self, record: InvocationRecord) -> FunctionResult<bool> {
-        self.inner.insert_missing_invocation(record).await
-    }
-    async fn put_invocation_record(&self, record: InvocationRecord) -> FunctionResult<()> {
-        self.inner.put_invocation_record(record).await
-    }
-    async fn list_invocations(
-        &self,
-        namespace: &str,
-        request: ListInvocationsRequest,
-    ) -> FunctionResult<ListInvocationsResponse> {
-        self.inner.list_invocations(namespace, request).await
-    }
-    async fn get_invocation(
-        &self,
-        namespace: &str,
-        request: GetInvocationRequest,
-    ) -> FunctionResult<InvocationSummary> {
-        self.inner.get_invocation(namespace, request).await
-    }
-}
-
-#[async_trait]
-impl EventSourceMappingStore for FaultingMetadata {
-    async fn create_event_source_mapping(
-        &self,
-        record: EventSourceMappingRecord,
-    ) -> FunctionResult<EventSourceMappingRecord> {
-        self.inner.create_event_source_mapping(record).await
-    }
-    async fn get_event_source_mapping(
-        &self,
-        namespace: &str,
-        uuid: &str,
-    ) -> FunctionResult<Option<EventSourceMappingRecord>> {
-        self.inner.get_event_source_mapping(namespace, uuid).await
-    }
-    async fn update_event_source_mapping(
-        &self,
-        record: EventSourceMappingRecord,
-        expected_revision_id: &str,
-    ) -> FunctionResult<EventSourceMappingRecord> {
-        self.inner
-            .update_event_source_mapping(record, expected_revision_id)
-            .await
-    }
-    async fn delete_event_source_mapping(
-        &self,
-        namespace: &str,
-        uuid: &str,
-    ) -> FunctionResult<EventSourceMappingRecord> {
-        self.inner
-            .delete_event_source_mapping(namespace, uuid)
-            .await
-    }
-    async fn list_event_source_mappings(
-        &self,
-        query: EsmListQuery<'_>,
-    ) -> FunctionResult<Page<EventSourceMappingRecord>> {
-        self.inner.list_event_source_mappings(query).await
-    }
-    async fn list_enabled_event_source_mappings(
-        &self,
-        marker: Option<&str>,
-        max_items: usize,
-    ) -> FunctionResult<Page<LeasedEventSourceMapping>> {
-        self.inner
-            .list_enabled_event_source_mappings(marker, max_items)
-            .await
-    }
-    async fn acquire_or_renew_esm_lease(
-        &self,
-        req: EsmLeaseRequest<'_>,
-    ) -> FunctionResult<Option<EventSourceMappingRecord>> {
-        self.inner.acquire_or_renew_esm_lease(req).await
-    }
-    async fn release_esm_lease(
-        &self,
-        namespace: &str,
-        uuid: &str,
-        owner: &str,
-    ) -> FunctionResult<()> {
-        self.inner.release_esm_lease(namespace, uuid, owner).await
-    }
-    async fn update_esm_processing_result(
-        &self,
-        namespace: &str,
-        uuid: &str,
-        result: &str,
-        now_ms: u64,
-    ) -> FunctionResult<()> {
-        self.inner
-            .update_esm_processing_result(namespace, uuid, result, now_ms)
-            .await
-    }
-}
-
-#[async_trait]
-impl FunctionPolicyStore for FaultingMetadata {
-    async fn get_function_policy(
-        &self,
-        namespace: &str,
-        function_name: &str,
-        qualifier: &str,
-    ) -> FunctionResult<Option<FunctionPolicyRecord>> {
-        self.inner
-            .get_function_policy(namespace, function_name, qualifier)
-            .await
-    }
-    async fn put_function_policy(
-        &self,
-        record: FunctionPolicyRecord,
-        expected_revision_id: Option<&str>,
-    ) -> FunctionResult<FunctionPolicyRecord> {
-        self.inner
-            .put_function_policy(record, expected_revision_id)
-            .await
-    }
-    async fn delete_function_policy(
-        &self,
-        namespace: &str,
-        function_name: &str,
-        qualifier: &str,
-        expected_revision_id: &str,
-    ) -> FunctionResult<()> {
-        self.inner
-            .delete_function_policy(namespace, function_name, qualifier, expected_revision_id)
-            .await
-    }
-}
-
-#[async_trait]
-impl FunctionMetadataStore for FaultingMetadata {
-    async fn create_function(&self, record: FunctionRecord) -> FunctionResult<()> {
-        self.inner.create_function(record).await?;
-        let pause = self.faults.lock().pause_after_commit.take();
-        if let Some(pause) = pause {
-            pause.wait().await;
-        }
-        Ok(())
-    }
-    async fn get_function(&self, ns: &str, name: &str) -> FunctionResult<Option<FunctionRecord>> {
-        self.inner.get_function(ns, name).await
-    }
-    async fn list_functions(
-        &self,
-        ns: &str,
-        marker: Option<&str>,
-        max_items: usize,
-    ) -> FunctionResult<Page<FunctionRecord>> {
-        self.inner.list_functions(ns, marker, max_items).await
-    }
-    async fn update_function_code(
-        &self,
-        ns: &str,
-        name: &str,
-        update: CodeUpdate,
-        expected: &str,
-    ) -> FunctionResult<FunctionRecord> {
-        self.take_lost_race()?;
-        let record = self
-            .inner
-            .update_function_code(ns, name, update, expected)
-            .await?;
-        let (ambiguous, pause) = {
-            let mut f = self.faults.lock();
-            (
-                std::mem::take(&mut f.ambiguous_code_commit),
-                f.pause_after_commit.take(),
-            )
-        };
-        if ambiguous {
-            return Err(FunctionError::Service(
-                "connection reset after commit".into(),
-            ));
-        }
-        if let Some(pause) = pause {
-            pause.wait().await;
-        }
-        Ok(record)
-    }
-    async fn update_function_configuration(
-        &self,
-        ns: &str,
-        name: &str,
-        update: ConfigurationUpdate,
-        expected: &str,
-    ) -> FunctionResult<FunctionRecord> {
-        self.take_lost_race()?;
-        self.inner
-            .update_function_configuration(ns, name, update, expected)
-            .await
-    }
-    async fn publish_version(
-        &self,
-        ns: &str,
-        name: &str,
-        publish: VersionPublish,
-        expected: &str,
-    ) -> FunctionResult<FunctionVersionRecord> {
-        self.take_lost_race()?;
-        self.inner
-            .publish_version(ns, name, publish, expected)
-            .await
-    }
-    async fn get_version(
-        &self,
-        ns: &str,
-        name: &str,
-        version: u64,
-    ) -> FunctionResult<Option<FunctionVersionRecord>> {
-        self.inner.get_version(ns, name, version).await
-    }
-    async fn list_versions(
-        &self,
-        ns: &str,
-        name: &str,
-        marker: Option<u64>,
-        max_items: usize,
-    ) -> FunctionResult<Page<FunctionVersionRecord>> {
-        self.inner.list_versions(ns, name, marker, max_items).await
-    }
-    async fn create_alias(&self, record: AliasRecord) -> FunctionResult<()> {
-        self.inner.create_alias(record).await
-    }
-    async fn get_alias(
-        &self,
-        ns: &str,
-        function_name: &str,
-        alias: &str,
-    ) -> FunctionResult<Option<AliasRecord>> {
-        self.inner.get_alias(ns, function_name, alias).await
-    }
-    async fn list_aliases(
-        &self,
-        ns: &str,
-        function_name: &str,
-        target: Option<VersionRef>,
-        marker: Option<&str>,
-        max_items: usize,
-    ) -> FunctionResult<Page<AliasRecord>> {
-        self.inner
-            .list_aliases(ns, function_name, target, marker, max_items)
-            .await
-    }
-    async fn update_alias(&self, record: AliasRecord, expected: &str) -> FunctionResult<()> {
-        self.inner.update_alias(record, expected).await
-    }
-    async fn delete_alias(&self, ns: &str, function_name: &str, alias: &str) -> FunctionResult<()> {
-        self.inner.delete_alias(ns, function_name, alias).await
-    }
-    async fn tag_resource(
-        &self,
-        ns: &str,
-        name: &str,
-        tags: BTreeMap<String, String>,
-    ) -> FunctionResult<()> {
-        self.inner.tag_resource(ns, name, tags).await
-    }
-    async fn untag_resource(
-        &self,
-        ns: &str,
-        name: &str,
-        tag_keys: &[String],
-    ) -> FunctionResult<()> {
-        self.inner.untag_resource(ns, name, tag_keys).await
-    }
-    async fn list_tags(&self, ns: &str, name: &str) -> FunctionResult<BTreeMap<String, String>> {
-        self.inner.list_tags(ns, name).await
-    }
-    async fn delete_function(
-        &self,
-        ns: &str,
-        name: &str,
-        version: Option<u64>,
-    ) -> FunctionResult<CleanupIntent> {
-        self.inner.delete_function(ns, name, version).await
-    }
-    async fn list_pending_cleanups(
-        &self,
-        marker: Option<&str>,
-        max_items: usize,
-    ) -> FunctionResult<Page<CleanupIntent>> {
-        self.inner.list_pending_cleanups(marker, max_items).await
-    }
-    async fn cleanup_ready(&self, intent: &CleanupIntent) -> FunctionResult<bool> {
-        self.inner.cleanup_ready(intent).await
-    }
-    async fn ack_cleanup(&self, id: &str) -> FunctionResult<()> {
-        self.inner.ack_cleanup(id).await
-    }
-    async fn put_event_invoke_config(
-        &self,
-        record: EventInvokeConfigRecord,
-    ) -> FunctionResult<EventInvokeConfigRecord> {
-        self.inner.put_event_invoke_config(record).await
-    }
-    async fn get_event_invoke_config(
-        &self,
-        namespace: &str,
-        function_name: &str,
-        qualifier: &str,
-    ) -> FunctionResult<Option<EventInvokeConfigRecord>> {
-        self.inner
-            .get_event_invoke_config(namespace, function_name, qualifier)
-            .await
-    }
-    async fn update_event_invoke_config(
-        &self,
-        record: EventInvokeConfigRecord,
-        expected_revision_id: &str,
-    ) -> FunctionResult<EventInvokeConfigRecord> {
-        self.inner
-            .update_event_invoke_config(record, expected_revision_id)
-            .await
-    }
-    async fn delete_event_invoke_config(
-        &self,
-        namespace: &str,
-        function_name: &str,
-        qualifier: &str,
-    ) -> FunctionResult<()> {
-        self.inner
-            .delete_event_invoke_config(namespace, function_name, qualifier)
-            .await
-    }
-    async fn list_event_invoke_configs(
-        &self,
-        namespace: &str,
-        function_name: &str,
-        marker: Option<&str>,
-        max_items: usize,
-    ) -> FunctionResult<Page<EventInvokeConfigRecord>> {
-        self.inner
-            .list_event_invoke_configs(namespace, function_name, marker, max_items)
-            .await
-    }
-}
 
 /// Thin observation wrapper over the real `ObjectCodeBundleStore` backed by `MemObjects`.
 #[derive(Clone)]
@@ -489,19 +92,6 @@ impl ObservedBundles {
 pub struct BundleObservation {
     pub reads: AtomicUsize,
     pub pause: Mutex<Option<Arc<TestPause>>>,
-}
-
-#[derive(Default)]
-pub struct TestPause {
-    pub entered: tokio::sync::Notify,
-    pub release: tokio::sync::Notify,
-}
-
-impl TestPause {
-    async fn wait(&self) {
-        self.entered.notify_one();
-        self.release.notified().await;
-    }
 }
 
 #[async_trait]
@@ -615,8 +205,25 @@ impl FaultingAsyncQueue {
     }
 }
 
-#[async_trait]
-impl function::dlq::DeadLetterQueue for FaultingAsyncQueue {
+macro_rules! delegate_queue {
+    ($trait:path { delegate { $(fn $name:ident(&self $(, $arg:ident : $ty:ty)* $(,)?) -> $ret:ty;)* } $($extra:item)* }) => {
+        #[async_trait]
+        impl $trait for FaultingAsyncQueue {
+            $(
+                async fn $name(&self $(, $arg: $ty)*) -> $ret {
+                    self.queue().await?.$name($($arg),*).await
+                }
+            )*
+            $($extra)*
+        }
+    };
+}
+
+delegate_queue!(function::dlq::DeadLetterQueue {
+    delegate {
+        fn list_dead_letters(&self, namespace: &str, function: Option<&str>, page: Option<&str>, page_size: usize) -> FunctionResult<function::dlq::ListDeadLettersResponse>;
+        fn redrive_dead_letters(&self, namespace: &str, function: Option<&str>, max_messages: Option<usize>, page: Option<&str>) -> FunctionResult<function::dlq::RedriveDeadLettersResponse>;
+    }
     async fn enqueue_dead_letter(
         &self,
         namespace: &str,
@@ -630,71 +237,17 @@ impl function::dlq::DeadLetterQueue for FaultingAsyncQueue {
             .enqueue_dead_letter(namespace, envelope)
             .await
     }
+});
 
-    async fn list_dead_letters(
-        &self,
-        namespace: &str,
-        function: Option<&str>,
-        page: Option<&str>,
-        page_size: usize,
-    ) -> FunctionResult<function::dlq::ListDeadLettersResponse> {
-        self.queue()
-            .await?
-            .list_dead_letters(namespace, function, page, page_size)
-            .await
+delegate_queue!(AsyncInvocationQueue {
+    delegate {
+        fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()>;
+        fn enqueue_by_id(&self, envelope: AsyncInvocationEnvelope, dedup_id: &str) -> FunctionResult<()>;
+        fn poll(&self, max_messages: usize, wait_time_secs: u32, visibility_timeout_secs: u32) -> FunctionResult<Vec<AsyncInvocationDelivery>>;
+        fn ack(&self, receipt_handle: &str) -> FunctionResult<()>;
+        fn nack_with_delay(&self, receipt_handle: &str, delay_secs: u32) -> FunctionResult<()>;
     }
-
-    async fn redrive_dead_letters(
-        &self,
-        namespace: &str,
-        function: Option<&str>,
-        max_messages: Option<usize>,
-        page: Option<&str>,
-    ) -> FunctionResult<function::dlq::RedriveDeadLettersResponse> {
-        self.queue()
-            .await?
-            .redrive_dead_letters(namespace, function, max_messages, page)
-            .await
-    }
-}
-
-#[async_trait]
-impl AsyncInvocationQueue for FaultingAsyncQueue {
-    async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()> {
-        self.queue().await?.enqueue(envelope).await
-    }
-
-    async fn enqueue_by_id(
-        &self,
-        envelope: AsyncInvocationEnvelope,
-        dedup_id: &str,
-    ) -> FunctionResult<()> {
-        self.queue().await?.enqueue_by_id(envelope, dedup_id).await
-    }
-
-    async fn poll(
-        &self,
-        max_messages: usize,
-        wait_time_secs: u32,
-        visibility_timeout_secs: u32,
-    ) -> FunctionResult<Vec<AsyncInvocationDelivery>> {
-        self.queue()
-            .await?
-            .poll(max_messages, wait_time_secs, visibility_timeout_secs)
-            .await
-    }
-
-    async fn ack(&self, receipt_handle: &str) -> FunctionResult<()> {
-        self.queue().await?.ack(receipt_handle).await
-    }
-
-    async fn nack_with_delay(&self, receipt_handle: &str, delay_secs: u32) -> FunctionResult<()> {
-        self.queue()
-            .await?
-            .nack_with_delay(receipt_handle, delay_secs)
-            .await
-    }
-}
+});
 
 pub struct Harness {
     pub metadata: FaultingMetadata,
@@ -710,6 +263,16 @@ impl Harness {
     }
 
     pub fn with_policy(policy: RuntimePolicyConfig) -> Self {
+        Self::with_service(policy, |svc| svc)
+    }
+
+    pub fn with_service(
+        policy: RuntimePolicyConfig,
+        configure: impl FnOnce(
+            FunctionService<FaultingMetadata, ObservedBundles, FakeRuntime>,
+        )
+            -> FunctionService<FaultingMetadata, ObservedBundles, FakeRuntime>,
+    ) -> Self {
         let metadata = FaultingMetadata::default();
         let bundles = ObservedBundles::default();
         let runtime = FakeRuntime {
@@ -717,15 +280,17 @@ impl Harness {
             ..FakeRuntime::default()
         };
         let async_queue = Arc::new(FaultingAsyncQueue::default());
-        let service = FunctionService::new(
-            REGION,
-            policy,
-            metadata.clone(),
-            bundles.clone(),
-            runtime.clone(),
-            async_queue.clone(),
-        )
-        .unwrap();
+        let service = configure(
+            FunctionService::new(
+                REGION,
+                policy,
+                metadata.clone(),
+                bundles.clone(),
+                runtime.clone(),
+                async_queue.clone(),
+            )
+            .unwrap(),
+        );
         Self {
             metadata,
             bundles,
@@ -756,15 +321,41 @@ impl Harness {
         self.call(Method::GET, uri, Value::Null, 200).await
     }
 
+    pub async fn post(&self, uri: &str, body: Value, status: u16) -> Value {
+        self.call(Method::POST, uri, body, status).await
+    }
+
+    pub async fn put(&self, uri: &str, body: Value, status: u16) -> Value {
+        self.call(Method::PUT, uri, body, status).await
+    }
+
+    pub async fn delete(&self, uri: &str, status: u16) -> Value {
+        self.call(Method::DELETE, uri, Value::Null, status).await
+    }
+
     pub async fn create(&self, name: &str) -> Value {
-        let body = create_body(name, "v1");
-        self.call(Method::POST, FUNCTIONS, body, 201).await
+        self.post(FUNCTIONS, create_body(name, "v1"), 201).await
     }
 
     /// Assert an error's status, `x-amzn-errortype`, and JSON shape, returning its message.
     pub async fn expect_error(&self, req: LambdaHttpRequest, status: u16, code: &str) -> String {
         let uri = req.path.clone();
         assert_error(&self.send(req).await, status, code, &uri)
+    }
+
+    pub async fn err(&self, method: Method, uri: &str, body: Value, status: u16) -> String {
+        let code = match status {
+            400 => "InvalidParameterValueException",
+            404 => "ResourceNotFoundException",
+            409 => "ResourceConflictException",
+            412 => "PreconditionFailedException",
+            413 => "RequestTooLargeException",
+            429 => "TooManyRequestsException",
+            500 => "ServiceException",
+            other => panic!("unmapped AWS error status {other}"),
+        };
+        self.expect_error(request(method, uri, body), status, code)
+            .await
     }
 
     pub async fn all_functions(&self) -> Vec<FunctionRecord> {
@@ -843,11 +434,11 @@ pub fn request(method: Method, uri: &str, body: Value) -> LambdaHttpRequest {
 pub fn with_header(
     mut req: LambdaHttpRequest,
     name: &'static str,
-    value: &'static str,
+    value: &str,
 ) -> LambdaHttpRequest {
     req.headers.insert(
         HeaderName::from_static(name),
-        HeaderValue::from_static(value),
+        HeaderValue::from_str(value).unwrap(),
     );
     req
 }

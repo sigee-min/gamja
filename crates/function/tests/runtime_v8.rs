@@ -20,12 +20,8 @@ use function::{
 };
 use rawzip::{CompressionMethod, ZipArchiveWriter, path::EntryPath};
 use serde_json::json;
-use std::{
-    io::Write,
-    sync::Arc,
-    time::{Duration, Instant},
-};
-use support::{MockBridge, SANDBOX_WORKER_ENV, bundle, request, runtime, value};
+use std::{io::Write, sync::Arc, time::Duration};
+use support::{MockBridge, SANDBOX_WORKER_ENV, bundle, default_runtime, request, runtime, value};
 
 /// Not a test: `support::sandbox_worker` re-executes this binary to run only this function. It is
 /// a no-op in an ordinary test run.
@@ -46,10 +42,7 @@ fn failed(outcome: InvocationOutcome, kind: &str) -> serde_json::Value {
 
 #[tokio::test]
 async fn sync_context_environment_and_fresh_globals() {
-    let runtime = runtime(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-    );
+    let runtime = default_runtime();
     let req = request(
         r#"
         exports.handler = (event, context) => {
@@ -90,10 +83,7 @@ async fn sync_context_environment_and_fresh_globals() {
 
 #[tokio::test]
 async fn nested_async_handler_and_circular_jail() {
-    let runtime = runtime(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-    );
+    let runtime = default_runtime();
     let mut req = request("");
     req.handler = "src/app.run".into();
     req.code_bytes = bundle(&[
@@ -129,10 +119,7 @@ async fn nested_async_handler_and_circular_jail() {
 
 #[tokio::test]
 async fn direct_function_export_returns_undefined_as_null() {
-    let runtime = runtime(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-    );
+    let runtime = default_runtime();
     let outcome = runtime
         .invoke(request("module.exports = () => undefined;"))
         .await
@@ -143,10 +130,7 @@ async fn direct_function_export_returns_undefined_as_null() {
 
 #[tokio::test]
 async fn standard_web_utilities() {
-    let runtime = runtime(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-    );
+    let runtime = default_runtime();
     let outcome = runtime
         .invoke(request(
             r#"
@@ -178,12 +162,46 @@ async fn standard_web_utilities() {
     );
 }
 
+fn write_deflated_entry(
+    archive: &mut ZipArchiveWriter<Vec<u8>>,
+    name: &str,
+    blocks: usize,
+    byte: u8,
+) {
+    let block = [byte; 64 << 10];
+    let (mut entry, config) = archive
+        .new_file(name)
+        .compression_method(CompressionMethod::DEFLATE)
+        .start()
+        .unwrap();
+    let mut writer = config.wrap(DeflateEncoder::new(&mut entry, Compression::fast()));
+    for _ in 0..blocks {
+        writer.write_all(&block).unwrap();
+    }
+    let (encoder, descriptor) = writer.finish().unwrap();
+    encoder.finish().unwrap();
+    entry.finish(descriptor).unwrap();
+}
+
+async fn assert_invalid_bundle(
+    runtime: &function::runtime::V8FunctionRuntime,
+    code: Bytes,
+    needle: Option<&str>,
+) {
+    let mut req = request("");
+    req.code_bytes = code;
+    let output = failed(runtime.invoke(req).await.unwrap(), "Runtime.InvalidBundle");
+    if let Some(needle) = needle {
+        assert!(
+            output["errorMessage"].as_str().unwrap().contains(needle),
+            "{output}"
+        );
+    }
+}
+
 #[tokio::test]
-async fn zip_rejects_unsafe_paths() {
-    let runtime = runtime(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-    );
+async fn zip_rejects_unsafe_paths_corrupt_crc_and_size_or_entry_bombs() {
+    let runtime = default_runtime();
     for path in [
         b"../evil.js".as_slice(),
         b"/evil.js",
@@ -196,78 +214,73 @@ async fn zip_rejects_unsafe_paths() {
         writer.write_all(b"module.exports = () => true").unwrap();
         let (_, descriptor) = writer.finish().unwrap();
         entry.finish(descriptor).unwrap();
-        let mut req = request("");
-        req.code_bytes = archive.finish().unwrap().into();
-        failed(runtime.invoke(req).await.unwrap(), "Runtime.InvalidBundle");
+        assert_invalid_bundle(&runtime, archive.finish().unwrap().into(), None).await;
     }
-}
 
-#[tokio::test]
-async fn zip_rejects_oversized_deflate_and_forged_size() {
-    let runtime = runtime(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-    );
-    let block = [b'x'; 64 << 10];
+    // Oversized single entry and forged central-directory size
     for forged in [false, true] {
         let mut archive = ZipArchiveWriter::new(Vec::new());
-        let (mut entry, config) = archive
-            .new_file("index.js")
-            .compression_method(CompressionMethod::DEFLATE)
-            .start()
-            .unwrap();
-        let mut writer = config.wrap(DeflateEncoder::new(&mut entry, Compression::fast()));
-        for _ in 0..513 {
-            writer.write_all(&block).unwrap();
-        }
-        let (encoder, descriptor) = writer.finish().unwrap();
-        encoder.finish().unwrap();
-        entry.finish(descriptor).unwrap();
+        write_deflated_entry(&mut archive, "index.js", 513, b'x');
         let mut code = archive.finish().unwrap();
         assert!(code.len() < 1 << 20);
         if forged {
-            let archive = rawzip::ZipArchive::from_slice(&code).unwrap();
-            let offset = archive
+            let parsed = rawzip::ZipArchive::from_slice(&code).unwrap();
+            let offset = parsed
                 .entries()
                 .next_entry()
                 .unwrap()
                 .unwrap()
                 .central_directory_offset() as usize;
-            // ZIP central directory uncompressed-size field.
             code[offset + 24..offset + 28].copy_from_slice(&1_u32.to_le_bytes());
         }
-        let mut req = request("");
-        req.code_bytes = code.into();
-        failed(runtime.invoke(req).await.unwrap(), "Runtime.InvalidBundle");
+        assert_invalid_bundle(&runtime, code.into(), None).await;
     }
-}
 
-#[tokio::test]
-async fn zip_rejects_corrupt_crc() {
-    let runtime = runtime(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-    );
-    let mut req = request("exports.handler = () => 10;");
-    let mut code = req.code_bytes.to_vec();
-    let archive = rawzip::ZipArchive::from_slice(&code).unwrap();
-    let header = archive.entries().next_entry().unwrap().unwrap();
-    let offset = archive
+    // Corrupt CRC
+    let mut code = request("exports.handler = () => 10;").code_bytes.to_vec();
+    let parsed = rawzip::ZipArchive::from_slice(&code).unwrap();
+    let header = parsed.entries().next_entry().unwrap().unwrap();
+    let offset = parsed
         .get_entry(header.wayfinder())
         .unwrap()
         .compressed_data_range()
         .0 as usize;
     code[offset] ^= 1;
-    req.code_bytes = Bytes::from(code);
-    failed(runtime.invoke(req).await.unwrap(), "Runtime.InvalidBundle");
+    assert_invalid_bundle(&runtime, Bytes::from(code), None).await;
+
+    // Excess entries
+    let mut archive = ZipArchiveWriter::new(Vec::new());
+    for i in 0..4097 {
+        archive.new_dir(format!("d{i}/").as_str()).create().unwrap();
+    }
+    assert_invalid_bundle(
+        &runtime,
+        archive.finish().unwrap().into(),
+        Some("too many entries"),
+    )
+    .await;
+
+    // Aggregate uncompressed size across individually bounded entries
+    let mut archive = ZipArchiveWriter::new(Vec::new());
+    for index in 0..5 {
+        write_deflated_entry(
+            &mut archive,
+            &format!("entry-{index}.bin"),
+            if index == 4 { 1 } else { 512 },
+            0,
+        );
+    }
+    assert_invalid_bundle(
+        &runtime,
+        archive.finish().unwrap().into(),
+        Some("uncompressed size limit exceeded"),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn console_capture_and_tail_bound() {
-    let runtime = runtime(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-    );
+    let runtime = default_runtime();
     let mut req = request(
         r#"exports.handler = () => {
         console.log("old");
@@ -291,10 +304,7 @@ async fn console_capture_and_tail_bound() {
 
 #[tokio::test]
 async fn thrown_error_and_missing_export_are_function_errors() {
-    let runtime = runtime(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-    );
+    let runtime = default_runtime();
     let mut req = request(
         r#"exports.handler = () => { console.error("before throw"); throw new TypeError("broken"); };"#,
     );
@@ -312,43 +322,6 @@ async fn thrown_error_and_missing_export_are_function_errors() {
             .unwrap()
             .contains("Handler export")
     );
-}
-
-#[tokio::test]
-async fn timeout_recovers_on_same_runtime() {
-    let runtime = runtime(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-    );
-    let mut req = request("exports.handler = () => { while (true) {} };");
-    req.deadline = Instant::now() + Duration::from_millis(250);
-    failed(runtime.invoke(req).await.unwrap(), "Sandbox.Timedout");
-    let next = runtime
-        .invoke(request("exports.handler = () => true;"))
-        .await
-        .unwrap();
-    assert_eq!(next.function_error, None);
-    assert_eq!(value(&next), true);
-}
-
-#[tokio::test]
-async fn heap_exhaustion_recovers_on_same_runtime() {
-    let runtime = runtime(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-    );
-    let mut req = request(
-        r#"exports.handler = () => { const keep = [];
-        while (true) keep.push(new Array(10000).fill("retained")); };"#,
-    );
-    req.memory_mb = 16;
-    failed(runtime.invoke(req).await.unwrap(), "Sandbox.OutOfMemory");
-    let next = runtime
-        .invoke(request("exports.handler = () => true;"))
-        .await
-        .unwrap();
-    assert_eq!(next.function_error, None);
-    assert_eq!(value(&next), true);
 }
 
 #[tokio::test]
@@ -379,70 +352,4 @@ async fn saturation_fails_immediately_while_first_invocation_is_active() {
     ));
     bridge.gate.as_ref().unwrap().notify_one();
     assert_eq!(value(&first.await.unwrap().unwrap()), true);
-}
-
-#[tokio::test]
-async fn zip_rejects_excess_entries() {
-    let runtime = runtime(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-    );
-    let mut req = request("");
-    let mut archive = ZipArchiveWriter::new(Vec::new());
-    for i in 0..4097 {
-        archive.new_dir(format!("d{i}/").as_str()).create().unwrap();
-    }
-    req.code_bytes = archive.finish().unwrap().into();
-    let output = failed(runtime.invoke(req).await.unwrap(), "Runtime.InvalidBundle");
-    assert!(
-        output["errorMessage"]
-            .as_str()
-            .unwrap()
-            .contains("too many entries")
-    );
-}
-
-#[tokio::test]
-async fn zip_rejects_aggregate_size_across_individually_bounded_entries() {
-    let runtime = runtime(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-    );
-    let mut archive = ZipArchiveWriter::new(Vec::new());
-    let block = [0; 64 << 10];
-    for index in 0..5 {
-        let name = format!("entry-{index}.bin");
-        let (mut entry, config) = archive
-            .new_file(name.as_str())
-            .compression_method(CompressionMethod::DEFLATE)
-            .start()
-            .unwrap();
-        let mut writer = config.wrap(DeflateEncoder::new(&mut entry, Compression::fast()));
-        for _ in 0..(if index == 4 { 1 } else { 512 }) {
-            writer.write_all(&block).unwrap();
-        }
-        let (encoder, descriptor) = writer.finish().unwrap();
-        encoder.finish().unwrap();
-        entry.finish(descriptor).unwrap();
-    }
-    let mut req = request("");
-    req.code_bytes = archive.finish().unwrap().into();
-    let output = failed(runtime.invoke(req).await.unwrap(), "Runtime.InvalidBundle");
-    assert!(
-        output["errorMessage"]
-            .as_str()
-            .unwrap()
-            .contains("uncompressed size limit exceeded")
-    );
-}
-
-#[tokio::test]
-async fn unsettled_handler_promise_times_out() {
-    let runtime = runtime(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-    );
-    let mut req = request("exports.handler = () => new Promise(() => {});");
-    req.deadline = Instant::now() + Duration::from_millis(100);
-    failed(runtime.invoke(req).await.unwrap(), "Sandbox.Timedout");
 }
