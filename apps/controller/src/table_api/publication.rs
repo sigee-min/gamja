@@ -282,7 +282,7 @@ fn handle(
     }
 }
 
-pub(super) fn dispatch(
+pub(crate) fn dispatch(
     c: &ConsensusEngine,
     peer: pki::PeerPrincipal,
     req: CatalogRequest,

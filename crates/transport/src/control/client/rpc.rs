@@ -10,8 +10,8 @@ use crate::{
 };
 use contracts::{
     controller::{
-        ConsensusHeartbeat, ConsensusHeartbeatReply, LeaderRedirect, ReadIndexReply,
-        ReadIndexRequest, VoteReply, VoteRequest,
+        ConsensusHeartbeat, ConsensusHeartbeatReply, ControllerRoute, LeaderRedirect,
+        ReadIndexReply, ReadIndexRequest, VoteReply, VoteRequest,
     },
     replication::{ReplicateReply, ReplicatedBatch},
 };
@@ -43,7 +43,7 @@ impl ConsensusPeerClient {
         req: &VoteRequest,
         timeout: Duration,
     ) -> Result<VoteReply> {
-        self.post_json(peer_origin, "/v1/ctrl/consensus/vote", req, timeout)
+        self.post_json(peer_origin, ControllerRoute::ConsensusVote, req, timeout)
     }
 
     /// Direct single-peer consensus heartbeat RPC used between `gamja-controller` peers.
@@ -53,7 +53,12 @@ impl ConsensusPeerClient {
         req: &ConsensusHeartbeat,
         timeout: Duration,
     ) -> Result<ConsensusHeartbeatReply> {
-        self.post_json(peer_origin, "/v1/ctrl/consensus/heartbeat", req, timeout)
+        self.post_json(
+            peer_origin,
+            ControllerRoute::ConsensusHeartbeat,
+            req,
+            timeout,
+        )
     }
 
     /// Direct follower-to-leader ReadIndex RPC using the same keep-alive peer client.
@@ -63,7 +68,12 @@ impl ConsensusPeerClient {
         req: &ReadIndexRequest,
         timeout: Duration,
     ) -> Result<ReadIndexReply> {
-        self.post_json(peer_origin, "/v1/ctrl/consensus/read-index", req, timeout)
+        self.post_json(
+            peer_origin,
+            ControllerRoute::ConsensusReadIndex,
+            req,
+            timeout,
+        )
     }
 
     /// Direct single-peer controller quorum log replication RPC over `:7443` HTTPS mTLS.
@@ -73,21 +83,30 @@ impl ConsensusPeerClient {
         batch: &ReplicatedBatch,
         timeout: Duration,
     ) -> Result<ReplicateReply> {
-        self.post_json(peer_origin, "/v1/ctrl/consensus/replicate", batch, timeout)
+        self.post_json(
+            peer_origin,
+            ControllerRoute::ConsensusReplicate,
+            batch,
+            timeout,
+        )
     }
 
     fn post_json<Req: Serialize, Resp: DeserializeOwned>(
         &self,
         peer_origin: &str,
-        path: &str,
+        route: ControllerRoute,
         req: &Req,
         timeout: Duration,
     ) -> Result<Resp> {
         let origin = normalize_origin(peer_origin)?;
         let payload = serde_json::to_vec(req).map_err(Error::backend)?;
-        let resp = self
-            .http
-            .post_json(&origin, path, payload, MAX_CTRL_REPLY_BYTES, timeout)?;
+        let resp = self.http.post_json(
+            &origin,
+            route.path(),
+            payload,
+            MAX_CTRL_REPLY_BYTES,
+            timeout,
+        )?;
         if resp.status != 200 {
             return Err(decode_domain_error(resp.status, &resp.body));
         }
@@ -97,21 +116,28 @@ impl ConsensusPeerClient {
 }
 
 impl ControllerClient {
-    /// Mutating controller request: replayed on another seed only after a
-    /// definite non-delivery ([`Replay::AtMostOnce`]).
-    pub(crate) fn post_json<Req: Serialize, Resp: DeserializeOwned>(
+    /// JSON controller request using the route's canonical path and replay semantics.
+    pub(crate) fn call_json<Req: Serialize, Resp: DeserializeOwned>(
         &self,
-        path: &str,
+        route: ControllerRoute,
         req: &Req,
         timeout_override: Option<Duration>,
     ) -> Result<Resp> {
-        self.request_json(path, req, timeout_override, Replay::AtMostOnce)
+        self.request_json(route.path(), req, timeout_override, route.replay())
+    }
+
+    /// Empty-body JSON controller request (`{}`) using the route's canonical path and replay semantics.
+    pub(crate) fn call_json_empty<Resp: DeserializeOwned>(
+        &self,
+        route: ControllerRoute,
+    ) -> Result<Resp> {
+        self.call_json(route, &serde_json::json!({}), None)
     }
 
     /// Mutating controller request carrying an explicit client idempotency `request_id`.
-    pub(crate) fn post_json_with_request_id<Req: Serialize, Resp: DeserializeOwned>(
+    pub(crate) fn call_json_with_request_id<Req: Serialize, Resp: DeserializeOwned>(
         &self,
-        path: &str,
+        route: ControllerRoute,
         req: &Req,
         request_id: &str,
         timeout_override: Option<Duration>,
@@ -126,17 +152,17 @@ impl ControllerClient {
             serde_json::Value::String(request_id.to_owned()),
         );
         let payload = serde_json::to_vec(&val).map_err(Error::backend)?;
-        self.request_payload(path, payload, timeout_override, Replay::AtMostOnce)
+        self.request_payload(route.path(), payload, timeout_override, route.replay())
     }
 
-    /// Read-only or convergent controller request ([`Replay::Idempotent`]).
-    pub(crate) fn query_json<Req: Serialize, Resp: DeserializeOwned>(
+    #[cfg(test)]
+    pub(crate) fn post_json<Req: Serialize, Resp: DeserializeOwned>(
         &self,
         path: &str,
         req: &Req,
         timeout_override: Option<Duration>,
     ) -> Result<Resp> {
-        self.request_json(path, req, timeout_override, Replay::Idempotent)
+        self.request_json(path, req, timeout_override, Replay::AtMostOnce)
     }
 
     fn request_json<Req: Serialize, Resp: DeserializeOwned>(
@@ -632,8 +658,8 @@ mod tests {
             &pair.cli_cert,
             &pair.cli_key,
         )?;
-        let ok2: serde_json::Value = client_refused.post_json_with_request_id(
-            "/v1/ctrl/mutate",
+        let ok2: serde_json::Value = client_refused.call_json_with_request_id(
+            ControllerRoute::AdminExecute,
             &serde_json::json!({"op": 4}),
             "req-failover-4",
             None,

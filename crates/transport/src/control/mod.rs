@@ -1,6 +1,38 @@
 //! Off-path admission for placement and writer changes, plus Slice 5B `ControllerClient`
 //! for `gamja-controller:7443` multi-seed quorum HA, enrollment, discovery, tokens, and audit.
 
+macro_rules! ctrl_json_methods {
+    (@items) => {};
+    (@items $(#[$meta:meta])* empty $method:ident => $route:ident -> $resp:ty; $($rest:tt)*) => {
+        $(#[$meta])*
+        pub fn $method(&self) -> model::Result<$resp> {
+            self.call_json_empty(contracts::controller::ControllerRoute::$route)
+        }
+        ctrl_json_methods!(@items $($rest)*);
+    };
+    (@items $(#[$meta:meta])* validated $method:ident($req:ty) => $route:ident -> $resp:ty $(, timeout = $timeout:expr)?; $($rest:tt)*) => {
+        $(#[$meta])*
+        pub fn $method(&self, request: &$req) -> model::Result<$resp> {
+            request.validate()?;
+            let timeout: Option<std::time::Duration> = None $(.or(Some($timeout)))?;
+            self.call_json(contracts::controller::ControllerRoute::$route, request, timeout)
+        }
+        ctrl_json_methods!(@items $($rest)*);
+    };
+    (@items $(#[$meta:meta])* raw $method:ident($req:ty) => $route:ident -> $resp:ty; $($rest:tt)*) => {
+        $(#[$meta])*
+        pub fn $method(&self, request: &$req) -> model::Result<$resp> {
+            self.call_json(contracts::controller::ControllerRoute::$route, request, None)
+        }
+        ctrl_json_methods!(@items $($rest)*);
+    };
+    ($($item:tt)*) => {
+        impl crate::control::ControllerClient {
+            ctrl_json_methods!(@items $($item)*);
+        }
+    };
+}
+
 mod client;
 mod ops;
 mod platform_tables;
@@ -30,7 +62,7 @@ pub use tables::{
     DropGenerationTableRequest, ListTablesReply, ListTablesRequest, ListTablesScope,
     PlatformDirectoryReply, RagTableReply, SWAP_TABLE_GENERATION_PATH, SplitPartitionReply,
     SplitPartitionRequest, SwapTableGenerationReply, SwapTableGenerationRequest,
-    TABLE_PUBLICATION_PATH, TableDirectoryRequest, UpdateTableSchemaRequest,
+    TABLE_PUBLICATION_PATH, TableDirectoryRequest, TableSelectorRequest, UpdateTableSchemaRequest,
 };
 pub use types::{
     ErasureStatusReply, GroupPromotionResult, LivenessDeltaReply, PlacementPolicyGetRequest,

@@ -6,18 +6,21 @@
 //! ids, failing closed with `TableIdConflict` instead of renumbering.
 
 use crate::control::ControllerClient;
-use contracts::table::{
-    EnsurePlatformTableSpec, EnsuredPlatformTable, LocalTableIds, MAX_ENSURE_PLATFORM_TABLES,
-    TableId, TableIdAuthorityPort, TableSchema,
+use contracts::{
+    controller::ControllerRoute,
+    table::{
+        EnsurePlatformTableSpec, EnsuredPlatformTable, LocalTableIds, MAX_ENSURE_PLATFORM_TABLES,
+        TableId, TableIdAuthorityPort, TableSchema,
+    },
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 /// Controller route binding one platform-table name to a catalog-allocated `TableId`.
-pub const ENSURE_PLATFORM_TABLE_PATH: &str = "/v1/ctrl/tables/platform/ensure";
+pub const ENSURE_PLATFORM_TABLE_PATH: &str = ControllerRoute::TablesPlatformEnsure.path();
 /// Controller route adopting existing on-disk platform tables at their current ids.
-pub const ADOPT_PLATFORM_TABLES_PATH: &str = "/v1/ctrl/tables/platform/adopt";
+pub const ADOPT_PLATFORM_TABLES_PATH: &str = ControllerRoute::TablesPlatformAdopt.path();
 
 /// Request for [`ControllerClient::ensure_platform_table`]. Carries no id: the catalog assigns it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,24 +84,11 @@ pub struct AdoptPlatformTablesReply {
     pub tables: Vec<EnsuredPlatformTable>,
 }
 
-impl ControllerClient {
+ctrl_json_methods! {
     /// Bind `request.spec.name` to its catalog `TableId`, allocating one on first use.
-    pub fn ensure_platform_table(
-        &self,
-        request: &EnsurePlatformTableRequest,
-    ) -> Result<EnsuredPlatformTable> {
-        request.validate()?;
-        self.query_json(ENSURE_PLATFORM_TABLE_PATH, request, None)
-    }
-
+    validated ensure_platform_table(EnsurePlatformTableRequest) => TablesPlatformEnsure -> EnsuredPlatformTable;
     /// Record existing on-disk platform tables at their current ids (idempotent).
-    pub fn adopt_platform_tables(
-        &self,
-        request: &AdoptPlatformTablesRequest,
-    ) -> Result<AdoptPlatformTablesReply> {
-        request.validate()?;
-        self.query_json(ADOPT_PLATFORM_TABLES_PATH, request, None)
-    }
+    validated adopt_platform_tables(AdoptPlatformTablesRequest) => TablesPlatformAdopt -> AdoptPlatformTablesReply;
 }
 
 fn checked_id(spec: &EnsurePlatformTableSpec, reply: EnsuredPlatformTable) -> Result<TableId> {
@@ -135,8 +125,8 @@ impl TableIdAuthorityPort for ControllerClient {
         _local: &dyn LocalTableIds,
     ) -> Result<TableId> {
         spec.validate()?;
-        let reply: EnsuredPlatformTable = self.query_json(
-            ENSURE_PLATFORM_TABLE_PATH,
+        let reply: EnsuredPlatformTable = self.call_json(
+            ControllerRoute::TablesPlatformEnsure,
             &CreatePlatformTableRequest { create: spec },
             None,
         )?;

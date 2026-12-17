@@ -29,9 +29,9 @@ use transport::{
 };
 
 /// Only the generation owner (`Agent` or `Controller`) may create/swap/drop hidden generations.
-pub(super) const GENERATION_OWNER_ROLES: &[PeerRole] = &[PeerRole::Agent, PeerRole::Controller];
+pub(crate) const GENERATION_OWNER_ROLES: &[PeerRole] = &[PeerRole::Agent, PeerRole::Controller];
 
-pub(super) fn handle_create_generation_table(
+pub(crate) fn handle_create_generation_table(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     req: CreateGenerationTableRequest,
@@ -39,7 +39,7 @@ pub(super) fn handle_create_generation_table(
     create_generation(consensus, peer, req, None)
 }
 
-pub(super) fn create_bound(
+pub(crate) fn create_bound(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     req: transport::CreateBoundRagGeneration,
@@ -61,7 +61,7 @@ pub(super) fn create_bound(
     )
 }
 
-pub(super) fn drop_bound(
+pub(crate) fn drop_bound(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     req: transport::DropBoundRagGeneration,
@@ -270,7 +270,7 @@ fn bound_reply(
     }
 }
 
-pub(super) fn handle_swap_table_generation(
+pub(crate) fn handle_swap_table_generation(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     req: SwapTableGenerationRequest,
@@ -323,7 +323,7 @@ pub(super) fn handle_swap_table_generation(
     })
 }
 
-pub(super) fn handle_drop_generation_table(
+pub(crate) fn handle_drop_generation_table(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     req: DropGenerationTableRequest,

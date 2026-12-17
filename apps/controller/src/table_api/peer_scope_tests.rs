@@ -1,6 +1,5 @@
 //! Per-`PeerRole` isolation of `/v1/ctrl/tables/{list,compact}` (#797).
 
-use super::handle_request;
 use crate::{
     config::{ControllerConfig, DEFAULT_FAILOVER_CHECK_INTERVAL_MS, DEFAULT_STATE_CAPACITY_BYTES},
     consensus::ConsensusEngine,
@@ -107,7 +106,7 @@ async fn call(
     path: &str,
     body: serde_json::Value,
 ) -> ControllerHttpResponse {
-    handle_request(
+    crate::api::dispatch_route_for_test(
         consensus,
         ControllerHttpRequest {
             path: path.into(),

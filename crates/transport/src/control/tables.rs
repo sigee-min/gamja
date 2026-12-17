@@ -1,10 +1,14 @@
 //! Table & Partition JSON-over-mTLS client methods and DTOs for `gamja-controller:7443`.
 
 use crate::control::ControllerClient;
-use contracts::table::{
-    CompactVectorsReq, CompactVectorsResp, MAX_PARTITIONS_PER_TABLE, PartitionDirectorySnapshot,
-    PartitionId, PartitionRange, TableGeneration, TableId, TableName, TableSchema,
-    TableSchemaAuthority, TableSchemaUpdate, TableSpec, validate_table_selector,
+use contracts::{
+    controller::ControllerRoute,
+    table::{
+        CompactVectorsReq, CompactVectorsResp, MAX_PARTITIONS_PER_TABLE,
+        PartitionDirectorySnapshot, PartitionId, PartitionRange, TableGeneration, TableId,
+        TableName, TableSchema, TableSchemaAuthority, TableSchemaUpdate, TableSpec,
+        validate_table_selector,
+    },
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -19,8 +23,12 @@ pub struct PlatformDirectoryReply {
     pub groups: Vec<contracts::controller::ReplicaGroupRecord>,
 }
 
-pub const CREATE_BOUND_RAG_PATH: &str = "/v1/ctrl/tables/generation/bound/create";
-pub const DROP_BOUND_RAG_PATH: &str = "/v1/ctrl/tables/generation/bound/drop";
+pub const CREATE_BOUND_RAG_PATH: &str = ControllerRoute::TablesBoundRagCreate.path();
+pub const DROP_BOUND_RAG_PATH: &str = ControllerRoute::TablesBoundRagDrop.path();
+pub const TABLE_PUBLICATION_PATH: &str = ControllerRoute::TablePublication.path();
+pub const CREATE_GENERATION_TABLE_PATH: &str = ControllerRoute::TablesGenerationCreate.path();
+pub const SWAP_TABLE_GENERATION_PATH: &str = ControllerRoute::TablesGenerationSwap.path();
+pub const DROP_GENERATION_TABLE_PATH: &str = ControllerRoute::TablesGenerationDrop.path();
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,30 +56,12 @@ pub struct RagTableReply {
 }
 
 impl ControllerClient {
-    pub fn create_bound_rag_generation(
-        &self,
-        req: &CreateBoundRagGeneration,
-    ) -> Result<RagTableReply> {
-        self.post_json(CREATE_BOUND_RAG_PATH, req, None)
-    }
-    pub fn drop_bound_rag_generation(&self, req: &DropBoundRagGeneration) -> Result<()> {
-        self.post_json(DROP_BOUND_RAG_PATH, req, None)
-    }
-    pub fn describe_rag_table(&self, request: &DescribeTableRequest) -> Result<RagTableReply> {
-        request.validate()?;
-        self.query_json("/v1/ctrl/tables/describe", request, None)
-    }
-}
-
-pub const TABLE_PUBLICATION_PATH: &str = "/v1/ctrl/tables/publication";
-
-impl ControllerClient {
     /// The owner types live in stack, above the transport layer.
     pub fn table_publication<R: serde::de::DeserializeOwned>(
         &self,
         request: &impl Serialize,
     ) -> Result<R> {
-        self.post_json(TABLE_PUBLICATION_PATH, request, None)
+        self.call_json(ControllerRoute::TablePublication, request, None)
     }
 }
 
@@ -113,16 +103,17 @@ pub struct CreateTableReply {
     pub directory: PartitionDirectorySnapshot,
 }
 
+/// Shared table selector identifying a table by either `table_id` or `table_name`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DescribeTableRequest {
+pub struct TableSelectorRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_id: Option<TableId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_name: Option<String>,
 }
 
-impl DescribeTableRequest {
+impl TableSelectorRequest {
     pub fn by_id(table_id: TableId) -> Self {
         Self {
             table_id: Some(table_id),
@@ -141,6 +132,10 @@ impl DescribeTableRequest {
         validate_table_selector(self.table_id, self.table_name.as_deref())
     }
 }
+
+pub type DescribeTableRequest = TableSelectorRequest;
+pub type DeleteTableRequest = TableSelectorRequest;
+pub type TableDirectoryRequest = TableSelectorRequest;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -202,70 +197,12 @@ pub struct ListTablesReply {
     pub last_evaluated_table_name: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeleteTableRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub table_id: Option<TableId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub table_name: Option<String>,
-}
-
-impl DeleteTableRequest {
-    pub fn by_id(table_id: TableId) -> Self {
-        Self {
-            table_id: Some(table_id),
-            table_name: None,
-        }
-    }
-
-    pub fn by_name(table_name: impl Into<String>) -> Self {
-        Self {
-            table_id: None,
-            table_name: Some(table_name.into()),
-        }
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        validate_table_selector(self.table_id, self.table_name.as_deref())
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteTableReply {
     pub deleted: bool,
     pub table_id: TableId,
     pub table_name: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TableDirectoryRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub table_id: Option<TableId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub table_name: Option<String>,
-}
-
-impl TableDirectoryRequest {
-    pub fn by_id(table_id: TableId) -> Self {
-        Self {
-            table_id: Some(table_id),
-            table_name: None,
-        }
-    }
-
-    pub fn by_name(table_name: impl Into<String>) -> Self {
-        Self {
-            table_id: None,
-            table_name: Some(table_name.into()),
-        }
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        validate_table_selector(self.table_id, self.table_name.as_deref())
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,23 +338,7 @@ pub struct DropGenerationTableReply {
     pub dropped: bool,
 }
 
-pub const CREATE_GENERATION_TABLE_PATH: &str = "/v1/ctrl/tables/generation/create";
-pub const SWAP_TABLE_GENERATION_PATH: &str = "/v1/ctrl/tables/generation/swap";
-pub const DROP_GENERATION_TABLE_PATH: &str = "/v1/ctrl/tables/generation/drop";
 impl ControllerClient {
-    pub fn update_table_schema(
-        &self,
-        req: &UpdateTableSchemaRequest,
-    ) -> Result<DescribeTableReply> {
-        req.validate()?;
-        self.post_json("/v1/ctrl/tables/update", req, None)
-    }
-
-    pub fn create_table(&self, request: &CreateTableRequest) -> Result<CreateTableReply> {
-        request.validate()?;
-        self.post_json("/v1/ctrl/tables/create", request, None)
-    }
-
     pub fn describe_table(&self, request: &DescribeTableRequest) -> Result<DescribeTableReply> {
         let RagTableReply {
             schema, directory, ..
@@ -425,20 +346,10 @@ impl ControllerClient {
         Ok(DescribeTableReply { schema, directory })
     }
 
-    pub fn list_tables(&self, request: &ListTablesRequest) -> Result<ListTablesReply> {
-        request.validate()?;
-        self.query_json("/v1/ctrl/tables/list", request, None)
-    }
-
-    pub fn delete_table(&self, request: &DeleteTableRequest) -> Result<DeleteTableReply> {
-        request.validate()?;
-        self.post_json("/v1/ctrl/tables/delete", request, None)
-    }
-
     pub fn platform_directory(&self, id: TableId) -> Result<PlatformDirectoryReply> {
         id.validate()?;
-        let reply: PlatformDirectoryReply = self.query_json(
-            "/v1/ctrl/tables/directory",
+        let reply: PlatformDirectoryReply = self.call_json(
+            ControllerRoute::TablesDirectory,
             &TableDirectoryRequest::by_id(id),
             None,
         )?;
@@ -464,56 +375,22 @@ impl ControllerClient {
         }
         Ok(reply)
     }
+}
 
-    pub fn table_directory(
-        &self,
-        request: &TableDirectoryRequest,
-    ) -> Result<PartitionDirectorySnapshot> {
-        request.validate()?;
-        self.query_json("/v1/ctrl/tables/directory", request, None)
-    }
-
-    pub fn split_partition(&self, request: &SplitPartitionRequest) -> Result<SplitPartitionReply> {
-        request.validate()?;
-        self.post_json(
-            "/v1/ctrl/tables/split",
-            request,
-            Some(Duration::from_secs(30)),
-        )
-    }
-
-    pub fn compact_table_vectors(&self, request: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-        request.validate()?;
-        self.post_json(
-            "/v1/ctrl/tables/compact",
-            request,
-            Some(Duration::from_secs(30)),
-        )
-    }
-
-    pub fn create_generation_table(
-        &self,
-        request: &CreateGenerationTableRequest,
-    ) -> Result<CreateTableReply> {
-        request.validate()?;
-        self.post_json(CREATE_GENERATION_TABLE_PATH, request, None)
-    }
-
-    pub fn swap_table_generation(
-        &self,
-        request: &SwapTableGenerationRequest,
-    ) -> Result<SwapTableGenerationReply> {
-        request.validate()?;
-        self.post_json(SWAP_TABLE_GENERATION_PATH, request, None)
-    }
-
-    pub fn drop_generation_table(
-        &self,
-        request: &DropGenerationTableRequest,
-    ) -> Result<DropGenerationTableReply> {
-        request.validate()?;
-        self.post_json(DROP_GENERATION_TABLE_PATH, request, None)
-    }
+ctrl_json_methods! {
+    raw create_bound_rag_generation(CreateBoundRagGeneration) => TablesBoundRagCreate -> RagTableReply;
+    raw drop_bound_rag_generation(DropBoundRagGeneration) => TablesBoundRagDrop -> ();
+    validated describe_rag_table(DescribeTableRequest) => TablesDescribe -> RagTableReply;
+    validated update_table_schema(UpdateTableSchemaRequest) => TablesUpdate -> DescribeTableReply;
+    validated create_table(CreateTableRequest) => TablesCreate -> CreateTableReply;
+    validated list_tables(ListTablesRequest) => TablesList -> ListTablesReply;
+    validated delete_table(DeleteTableRequest) => TablesDelete -> DeleteTableReply;
+    validated table_directory(TableDirectoryRequest) => TablesDirectory -> PartitionDirectorySnapshot;
+    validated split_partition(SplitPartitionRequest) => TablesSplit -> SplitPartitionReply, timeout = Duration::from_secs(30);
+    validated compact_table_vectors(CompactVectorsReq) => TablesCompact -> CompactVectorsResp, timeout = Duration::from_secs(30);
+    validated create_generation_table(CreateGenerationTableRequest) => TablesGenerationCreate -> CreateTableReply;
+    validated swap_table_generation(SwapTableGenerationRequest) => TablesGenerationSwap -> SwapTableGenerationReply;
+    validated drop_generation_table(DropGenerationTableRequest) => TablesGenerationDrop -> DropGenerationTableReply;
 }
 
 impl TableSchemaAuthority for ControllerClient {
