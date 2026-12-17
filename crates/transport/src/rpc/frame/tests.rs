@@ -67,16 +67,18 @@ fn gjrpc01_header_and_heads_roundtrip_and_tamper_rejection() {
     let mut h = HeaderMap::new();
     h.insert("authorization", "Bearer secret".parse().unwrap());
     h.insert(contracts::headers::OWNER_EPOCH, "7".parse().unwrap());
-    let req = RequestHead::from_parts("/v1/objects/write", Some(12345), &h).unwrap();
-    let enc = req.encode().unwrap();
-    assert_eq!(RequestHead::decode(&enc).unwrap(), (req.clone(), enc.len()));
+    let enc = RequestHead::encode_parts("/v1/objects/write", Some(12345), &h).unwrap();
+    let (req, consumed) = RequestHead::decode(&enc).unwrap();
+    assert_eq!(consumed, enc.len());
+    assert_eq!(req.encode().unwrap(), enc.as_ref());
     let mut bad_req = req;
     bad_req.path = "/v1/objects?bad=1".into();
     assert!(bad_req.encode().is_err());
 
     let mut rh = HeaderMap::new();
     rh.insert("x-gamja-trace-id", "99".parse().unwrap());
-    let resp = ResponseHead::from_parts(200, &rh).unwrap();
-    let er = resp.encode().unwrap();
-    assert_eq!(ResponseHead::decode(&er).unwrap(), (resp, er.len()));
+    let er = ResponseHead::encode_parts(200, &rh).unwrap();
+    let (resp, consumed) = ResponseHead::decode(&er).unwrap();
+    assert_eq!(consumed, er.len());
+    assert_eq!(resp.encode().unwrap(), er.as_ref());
 }

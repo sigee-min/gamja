@@ -123,11 +123,11 @@ fn agent_pool_peer_connections_share_across_table_and_agent_and_refresh_on_gener
     assert!(!ta1.shares_connection(&tb1));
     assert!(aa1.shares_connection(&aa2));
     assert!(!aa1.shares_connection(&ab1));
-    assert_eq!(pool.peer_connection_cache_len(), 2);
+    assert_eq!(pool.inner.peer_connections.len(), 2);
 
     // Explicit eviction removes only the evicted peer and forces a fresh connection on next call.
     pool.evict_peer_connection(addr_a);
-    assert_eq!(pool.peer_connection_cache_len(), 1);
+    assert_eq!(pool.inner.peer_connections.len(), 1);
     let ta_after_evict = pool.table_client_at(addr_a)?;
     assert!(!ta1.shares_connection(&ta_after_evict));
     assert!(pool.table_client()?.shares_connection(&ta_after_evict));
@@ -143,7 +143,7 @@ fn agent_pool_peer_connections_share_across_table_and_agent_and_refresh_on_gener
         ],
     )?;
     assert!(pool.generation() > gen1);
-    assert_eq!(pool.peer_connection_cache_len(), 0);
+    assert_eq!(pool.inner.peer_connections.len(), 0);
     let ta_topo = pool.table_client_at(addr_a)?;
     let aa_topo = pool.agent_client_for("agent-a")?;
     assert!(!ta_after_evict.shares_connection(&ta_topo));
@@ -153,7 +153,7 @@ fn agent_pool_peer_connections_share_across_table_and_agent_and_refresh_on_gener
     let gen_before_tls = pool.generation();
     pool.reload_tls(&pair2.ca_pem, &pair2.cli_cert, &pair2.cli_key)?;
     assert!(pool.generation() > gen_before_tls);
-    assert_eq!(pool.peer_connection_cache_len(), 0);
+    assert_eq!(pool.inner.peer_connections.len(), 0);
     let ta_tls = pool.table_client_at(addr_a)?;
     let aa_tls = pool.agent_client_for("agent-a")?;
     assert!(!ta_topo.shares_connection(&ta_tls));
@@ -165,7 +165,7 @@ fn agent_pool_peer_connections_share_across_table_and_agent_and_refresh_on_gener
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 20_000 + offset));
         let _ = pool.table_client_at(addr)?;
     }
-    assert!(pool.peer_connection_cache_len() <= DEFAULT_PEER_CONNECTION_CACHE_CAPACITY);
+    assert!(pool.inner.peer_connections.len() <= DEFAULT_PEER_CONNECTION_CACHE_CAPACITY);
     Ok(())
 }
 

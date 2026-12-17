@@ -6,6 +6,7 @@ pub mod live_events;
 pub mod rdb;
 pub mod stack;
 
+pub use contracts::auto_rag::rpc::{PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ};
 pub use live_events::{
     AsyncLiveEventPublisher, LiveEventsClient, LiveEventsRpcExtension, LiveEventsRpcHandler,
     PATH_LIVE_EVENTS_POLL, PATH_LIVE_EVENTS_PUBLISH,
@@ -20,14 +21,16 @@ use contracts::{
         AutoRagDlqPage, AutoRagStatusReply, BUCKET_AUTO_INDEX_POLICY_PREFIX, DLQ_PAGE_SIZE,
         rpc::{
             AutoRagDlqReplayReport, AutoRagQueueStats, AutoRagRpcReq, AutoRagRpcResp,
-            MAX_AUTORAG_STATUS_BATCH, decode_autorag_rpc_resp, encode_autorag_rpc_req,
+            MAX_AUTORAG_STATUS_BATCH, decode_autorag_rpc_req, decode_autorag_rpc_resp,
+            encode_autorag_rpc_req, encode_autorag_rpc_resp,
         },
         validate_policy_id,
     },
     branch_rpc::{
-        BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, PATH_BRANCH_STACK, StackBranchRpcReq,
-        StackBranchRpcResp, decode_branch_rpc_resp, decode_stack_branch_rpc_resp,
-        encode_branch_rpc_req, encode_stack_branch_rpc_req,
+        BranchRpcReq, BranchRpcResp, StackBranchRpcReq, StackBranchRpcResp, decode_branch_rpc_req,
+        decode_branch_rpc_resp, decode_stack_branch_rpc_req, decode_stack_branch_rpc_resp,
+        encode_branch_rpc_req, encode_branch_rpc_resp, encode_stack_branch_rpc_req,
+        encode_stack_branch_rpc_resp,
     },
     branch_stack::{
         Admitted, CreateRestorePoint, CreateStackReq, DeleteRestorePoint, DeleteStackReq,
@@ -38,14 +41,15 @@ use contracts::{
     },
     events::CloudEvent,
     projection_rpc::{
-        PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq, ProjectionRpcResp,
-        decode_projection_rpc_resp, encode_projection_rpc_req,
+        ProjectionRpcReq, ProjectionRpcResp, decode_projection_rpc_req, decode_projection_rpc_resp,
+        encode_projection_rpc_req, encode_projection_rpc_resp,
     },
-    rpc_wire::{MAX_EXT_RPC_WIRE_BYTES, decode_rpc_wire, encode_rpc_wire},
+    rpc_wire::MAX_EXT_RPC_WIRE_BYTES,
     security_shield::{QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply},
     table::{
-        BranchTableRpcReqRef, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL,
-        decode_branch_table_rpc_resp, encode_branch_table_rpc_req,
+        BranchTableRpcReq, BranchTableRpcReqRef, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL,
+        decode_branch_table_rpc_req, decode_branch_table_rpc_resp, encode_branch_table_rpc_req,
+        encode_branch_table_rpc_resp,
     },
 };
 use model::{Error, Result, binary::Magic};
@@ -54,10 +58,6 @@ use std::{
     collections::{BTreeMap, btree_map::Entry},
     marker::PhantomData,
 };
-
-pub const PATH_AUTORAG_READ: &str = "/v1/autorag/read";
-pub const PATH_AUTORAG_EVENT: &str = "/v1/autorag/event";
-pub const PATH_AUTORAG_ADMIN: &str = "/v1/autorag/admin";
 
 pub const PATH_SHIELD_READ: &str = "/v1/shield/read";
 pub const PATH_SHIELD_EVENT: &str = "/v1/shield/event";
@@ -108,20 +108,10 @@ pub enum ShieldRpcResp {
     Unit,
 }
 
-pub fn encode_shield_rpc_req(req: &ShieldRpcReq) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::ShieldRpcWire, req)
-}
-
-pub fn decode_shield_rpc_req(bytes: &[u8]) -> Result<ShieldRpcReq> {
-    decode_rpc_wire(Magic::ShieldRpcWire, bytes)
-}
-
-pub fn encode_shield_rpc_resp(resp: &ShieldRpcResp) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::ShieldRpcWire, resp)
-}
-
-pub fn decode_shield_rpc_resp(bytes: &[u8]) -> Result<ShieldRpcResp> {
-    decode_rpc_wire(Magic::ShieldRpcWire, bytes)
+contracts::define_rpc_wire_codec! {
+    magic: Magic::ShieldRpcWire,
+    req: ShieldRpcReq => (encode_shield_rpc_req, decode_shield_rpc_req),
+    resp: ShieldRpcResp => (encode_shield_rpc_resp, decode_shield_rpc_resp),
 }
 
 #[derive(Clone)]
@@ -259,57 +249,122 @@ impl<S> ExtRpcClient<S> {
     }
 }
 
-trait ExtRpcCodec {
-    type Req;
+pub(super) trait ExtRpcBinding {
+    type Req: Send + 'static;
     type Resp: Send + 'static;
-    fn encode(req: &Self::Req) -> Result<Vec<u8>>;
-    fn decode(bytes: &[u8]) -> Result<Self::Resp>;
 
-    fn call_path(target: &RpcTarget, path: &str, req: &Self::Req) -> Result<Self::Resp> {
-        binary_call(target, path, req, Self::encode, Self::decode)
+    fn encode_req(req: &Self::Req) -> Result<Vec<u8>>;
+    fn decode_req(bytes: &[u8]) -> Result<Self::Req>;
+    fn encode_resp(resp: &Self::Resp) -> Result<Vec<u8>>;
+    fn decode_resp(bytes: &[u8]) -> Result<Self::Resp>;
+    fn rpc_path(req: &Self::Req) -> &'static str;
+
+    fn call(target: &RpcTarget, req: &Self::Req) -> Result<Self::Resp> {
+        binary_call(
+            target,
+            Self::rpc_path(req),
+            req,
+            Self::encode_req,
+            Self::decode_resp,
+        )
     }
 
-    fn call_keyed(
-        target: &RpcTarget,
-        key: &[u8],
-        path: &str,
-        req: &Self::Req,
-    ) -> Result<Self::Resp> {
-        binary_call_keyed(target, key, path, req, Self::encode, Self::decode)
+    fn call_on(connection: &Connection, req: &Self::Req) -> Result<Self::Resp> {
+        binary_call_on(
+            connection,
+            Self::rpc_path(req),
+            Self::encode_req(req)?,
+            Self::decode_resp,
+        )
     }
 
-    fn fanout(target: &RpcTarget, path: &'static str, req: &Self::Req) -> Result<Vec<Self::Resp>> {
-        fanout_binary_call(target, path, req, Self::encode, Self::decode)
+    fn call_keyed(target: &RpcTarget, key: &[u8], req: &Self::Req) -> Result<Self::Resp> {
+        binary_call_keyed(
+            target,
+            key,
+            Self::rpc_path(req),
+            req,
+            Self::encode_req,
+            Self::decode_resp,
+        )
+    }
+
+    fn fanout(target: &RpcTarget, req: &Self::Req) -> Result<Vec<Self::Resp>> {
+        fanout_binary_call(
+            target,
+            Self::rpc_path(req),
+            req,
+            Self::encode_req,
+            Self::decode_resp,
+        )
     }
 }
 
 macro_rules! ext_rpc_service {
-    ($alias:ident, $marker:ident, $req:ty, $resp:ty, $enc:path, $dec:path) => {
-        pub enum $marker {}
-        pub type $alias = ExtRpcClient<$marker>;
-        impl ExtRpcCodec for $marker {
+    (
+        $vis:vis $marker:ident, $req:ty, $resp:ty,
+        $enc_req:expr, $dec_req:path, $enc_resp:path, $dec_resp:path
+    ) => {
+        $vis enum $marker {}
+        impl ExtRpcBinding for $marker {
             type Req = $req;
             type Resp = $resp;
-            fn encode(req: &$req) -> Result<Vec<u8>> {
-                $enc(req)
+            fn encode_req(req: &$req) -> Result<Vec<u8>> {
+                ($enc_req)(req)
             }
-            fn decode(bytes: &[u8]) -> Result<$resp> {
-                $dec(bytes)
+            fn decode_req(bytes: &[u8]) -> Result<$req> {
+                $dec_req(bytes)
+            }
+            fn encode_resp(resp: &$resp) -> Result<Vec<u8>> {
+                $enc_resp(resp)
+            }
+            fn decode_resp(bytes: &[u8]) -> Result<$resp> {
+                $dec_resp(bytes)
+            }
+            fn rpc_path(req: &$req) -> &'static str {
+                req.rpc_path()
             }
         }
     };
+    (
+        $(#[$meta:meta])*
+        $alias:ident, $marker:ident, $req:ty, $resp:ty,
+        $enc_req:expr, $dec_req:path, $enc_resp:path, $dec_resp:path
+    ) => {
+        ext_rpc_service!(pub $marker, $req, $resp, $enc_req, $dec_req, $enc_resp, $dec_resp);
+        $(#[$meta])*
+        pub type $alias = ExtRpcClient<$marker>;
+    };
 }
 
-pub enum BranchTableService {}
-/// Keep-alive binary RPC client for `/v1/branch/table`.
-pub type BranchTableClient = ExtRpcClient<BranchTableService>;
-
+ext_rpc_service!(
+    /// Keep-alive binary RPC client for `/v1/branch/table`.
+    BranchTableClient,
+    BranchTableService,
+    BranchTableRpcReq,
+    BranchTableRpcResp,
+    |r: &BranchTableRpcReq| encode_branch_table_rpc_req(r.as_ref()),
+    decode_branch_table_rpc_req,
+    encode_branch_table_rpc_resp,
+    decode_branch_table_rpc_resp
+);
+ext_rpc_service!(
+    pub(super) StackBranchService,
+    StackBranchRpcReq,
+    StackBranchRpcResp,
+    encode_stack_branch_rpc_req,
+    decode_stack_branch_rpc_req,
+    encode_stack_branch_rpc_resp,
+    decode_stack_branch_rpc_resp
+);
 ext_rpc_service!(
     ShieldClient,
     ShieldService,
     ShieldRpcReq,
     ShieldRpcResp,
     encode_shield_rpc_req,
+    decode_shield_rpc_req,
+    encode_shield_rpc_resp,
     decode_shield_rpc_resp
 );
 ext_rpc_service!(
@@ -318,6 +373,8 @@ ext_rpc_service!(
     BranchRpcReq,
     BranchRpcResp,
     encode_branch_rpc_req,
+    decode_branch_rpc_req,
+    encode_branch_rpc_resp,
     decode_branch_rpc_resp
 );
 ext_rpc_service!(
@@ -326,6 +383,8 @@ ext_rpc_service!(
     ProjectionRpcReq,
     ProjectionRpcResp,
     encode_projection_rpc_req,
+    decode_projection_rpc_req,
+    encode_projection_rpc_resp,
     decode_projection_rpc_resp
 );
 ext_rpc_service!(
@@ -334,6 +393,8 @@ ext_rpc_service!(
     AutoRagRpcReq,
     AutoRagRpcResp,
     encode_autorag_rpc_req,
+    decode_autorag_rpc_req,
+    encode_autorag_rpc_resp,
     decode_autorag_rpc_resp
 );
 
@@ -345,14 +406,14 @@ impl BranchTableClient {
             PATH_BRANCH_TABLE_CALL,
             &req,
             |r| encode_branch_table_rpc_req(*r),
-            decode_branch_table_rpc_resp,
+            BranchTableService::decode_resp,
         )
     }
 }
 
 impl ShieldClient {
     pub fn call(&self, req: &ShieldRpcReq) -> Result<ShieldRpcResp> {
-        ShieldService::call_path(&self.target, req.rpc_path(), req)
+        ShieldService::call(&self.target, req)
     }
 }
 
@@ -361,7 +422,7 @@ impl BranchClient {
         match req {
             BranchRpcReq::ListBranches { .. } => {
                 let mut by_id = BTreeMap::new();
-                for page in BranchService::fanout(&self.target, PATH_BRANCH_CALL, req)? {
+                for page in BranchService::fanout(&self.target, req)? {
                     let BranchRpcResp::Branches(items) = page else {
                         return Err(unexpected_rpc_reply("Branches"));
                     };
@@ -390,7 +451,7 @@ impl BranchClient {
             }
             BranchRpcReq::ListBlockVolumes => {
                 let mut by_key = BTreeMap::new();
-                for page in BranchService::fanout(&self.target, PATH_BRANCH_CALL, req)? {
+                for page in BranchService::fanout(&self.target, req)? {
                     let BranchRpcResp::BlockVolumes(items) = page else {
                         return Err(unexpected_rpc_reply("BlockVolumes"));
                     };
@@ -402,26 +463,13 @@ impl BranchClient {
                 }
                 Ok(BranchRpcResp::BlockVolumes(by_key.into_values().collect()))
             }
-            BranchRpcReq::ResolveAsOf(_) => {
-                BranchService::call_path(&self.target, PATH_BRANCH_CALL, req)
-            }
-            other => BranchService::call_keyed(
-                &self.target,
-                &branch_shard_key(other),
-                PATH_BRANCH_CALL,
-                req,
-            ),
+            BranchRpcReq::ResolveAsOf(_) => BranchService::call(&self.target, req),
+            other => BranchService::call_keyed(&self.target, &branch_shard_key(other), req),
         }
     }
 
     pub fn stack_call(&self, req: &StackBranchRpcReq) -> Result<StackBranchRpcResp> {
-        binary_call(
-            &self.target,
-            PATH_BRANCH_STACK,
-            req,
-            encode_stack_branch_rpc_req,
-            decode_stack_branch_rpc_resp,
-        )
+        StackBranchService::call(&self.target, req)
     }
 
     fn stack_rpc<T>(
@@ -513,15 +561,12 @@ impl ProjectionClient {
         connections: Vec<Connection>,
         request: &ProjectionRpcReq,
     ) -> Result<(Connection, ProjectionRpcResp)> {
-        let bytes = encode_projection_rpc_req(request)?;
+        let path = ProjectionService::rpc_path(request);
+        let bytes = ProjectionService::encode_req(request)?;
         let mut result = None;
         for conn in connections {
-            let response = binary_call_on(
-                &conn,
-                PATH_PROJECTION_READ,
-                bytes.clone(),
-                decode_projection_rpc_resp,
-            )?;
+            let response =
+                binary_call_on(&conn, path, bytes.clone(), ProjectionService::decode_resp)?;
             match (request, &response) {
                 (ProjectionRpcReq::Origin(_), ProjectionRpcResp::Origin(None))
                 | (ProjectionRpcReq::Inspect(_), ProjectionRpcResp::Inspect(None))
@@ -545,7 +590,7 @@ impl ProjectionClient {
         match req {
             ProjectionRpcReq::List => {
                 let mut by_id = BTreeMap::new();
-                for page in ProjectionService::fanout(&self.target, PATH_PROJECTION_READ, req)? {
+                for page in ProjectionService::fanout(&self.target, req)? {
                     let ProjectionRpcResp::List(items) = page else {
                         return Err(unexpected_rpc_reply("ProjectionList"));
                     };
@@ -575,12 +620,7 @@ impl ProjectionClient {
                 if observed != ProjectionRpcResp::Origin(Some(proof.clone())) {
                     return Err(Error::conflict("projection origin changed"));
                 }
-                binary_call_on(
-                    &conn,
-                    PATH_PROJECTION_WRITE,
-                    encode_projection_rpc_req(req)?,
-                    decode_projection_rpc_resp,
-                )
+                ProjectionService::call_on(&conn, req)
             }
             ProjectionRpcReq::DeleteBound(delete, expected) => {
                 let (conn, observed) = Self::locate(
@@ -591,29 +631,21 @@ impl ProjectionClient {
                 {
                     return Err(Error::conflict("projection replaced"));
                 }
-                binary_call_on(
-                    &conn,
-                    PATH_PROJECTION_WRITE,
-                    encode_projection_rpc_req(req)?,
-                    decode_projection_rpc_resp,
-                )
+                ProjectionService::call_on(&conn, req)
             }
             ProjectionRpcReq::Get(id) => ProjectionService::call_keyed(
                 &self.target,
                 &keyed_bytes(b"projection\0", id.as_str().as_bytes()),
-                PATH_PROJECTION_READ,
                 req,
             ),
             ProjectionRpcReq::Create(r) => ProjectionService::call_keyed(
                 &self.target,
                 &keyed_bytes(b"projection\0", r.spec.projection_id.as_str().as_bytes()),
-                PATH_PROJECTION_WRITE,
                 req,
             ),
             ProjectionRpcReq::Delete(r) => ProjectionService::call_keyed(
                 &self.target,
                 &keyed_bytes(b"projection\0", r.projection_id.as_str().as_bytes()),
-                PATH_PROJECTION_WRITE,
                 req,
             ),
         }
@@ -625,7 +657,7 @@ impl AutoRagClient {
         match req {
             AutoRagRpcReq::ListPolicies => {
                 let mut by_id = BTreeMap::new();
-                for page in AutoRagService::fanout(&self.target, PATH_AUTORAG_READ, req)? {
+                for page in AutoRagService::fanout(&self.target, req)? {
                     let AutoRagRpcResp::Policies(items) = page else {
                         return Err(unexpected_rpc_reply("Policies"));
                     };
@@ -652,7 +684,7 @@ impl AutoRagClient {
                 let limit = limit.unwrap_or(DLQ_PAGE_SIZE);
                 let mut by_cursor = BTreeMap::new();
                 let mut has_more = false;
-                for page in AutoRagService::fanout(&self.target, PATH_AUTORAG_READ, req)? {
+                for page in AutoRagService::fanout(&self.target, req)? {
                     let AutoRagRpcResp::Dlq(page) = page else {
                         return Err(unexpected_rpc_reply("Dlq"));
                     };
@@ -677,7 +709,7 @@ impl AutoRagClient {
             }
             AutoRagRpcReq::QueueStats => {
                 let mut total = AutoRagQueueStats::default();
-                for page in AutoRagService::fanout(&self.target, PATH_AUTORAG_READ, req)? {
+                for page in AutoRagService::fanout(&self.target, req)? {
                     let AutoRagRpcResp::QueueStats(s) = page else {
                         return Err(unexpected_rpc_reply("QueueStats"));
                     };
@@ -697,7 +729,7 @@ impl AutoRagClient {
             }
             AutoRagRpcReq::DrainNow => {
                 let mut drained = 0usize;
-                for page in AutoRagService::fanout(&self.target, PATH_AUTORAG_ADMIN, req)? {
+                for page in AutoRagService::fanout(&self.target, req)? {
                     let AutoRagRpcResp::Drained(n) = page else {
                         return Err(unexpected_rpc_reply("Drained"));
                     };
@@ -709,7 +741,7 @@ impl AutoRagClient {
                 policy_id: None, ..
             } => {
                 let mut report = AutoRagDlqReplayReport::default();
-                for page in AutoRagService::fanout(&self.target, PATH_AUTORAG_ADMIN, req)? {
+                for page in AutoRagService::fanout(&self.target, req)? {
                     let AutoRagRpcResp::ReplayReport(r) = page else {
                         return Err(unexpected_rpc_reply("ReplayReport"));
                     };
@@ -720,10 +752,7 @@ impl AutoRagClient {
                 }
                 Ok(AutoRagRpcResp::ReplayReport(report))
             }
-            other => {
-                let (path, key) = autorag_route(other);
-                AutoRagService::call_keyed(&self.target, &key, path, req)
-            }
+            other => AutoRagService::call_keyed(&self.target, &autorag_shard_key(other), req),
         }
     }
 
@@ -766,12 +795,7 @@ fn read_statuses_on(
         let req = AutoRagRpcReq::GetStatuses {
             policy_ids: batch.iter().map(|(_, id)| (*id).to_owned()).collect(),
         };
-        let reply = binary_call_on(
-            connection,
-            PATH_AUTORAG_READ,
-            encode_autorag_rpc_req(&req)?,
-            decode_autorag_rpc_resp,
-        )?;
+        let reply = AutoRagService::call_on(connection, &req)?;
         let page = match reply {
             AutoRagRpcResp::Statuses(page) if !page.is_empty() && page.len() <= batch.len() => page,
             AutoRagRpcResp::Status(Some(status)) => vec![Some(status)],
@@ -800,59 +824,47 @@ fn autorag_bucket_key(bucket: &str) -> Vec<u8> {
     autorag_policy_key(&format!("{BUCKET_AUTO_INDEX_POLICY_PREFIX}{bucket}"))
 }
 
-fn autorag_route(req: &AutoRagRpcReq) -> (&'static str, Vec<u8>) {
+fn autorag_shard_key(req: &AutoRagRpcReq) -> Vec<u8> {
     match req {
-        AutoRagRpcReq::GetStatus { policy_id } | AutoRagRpcReq::ListPolicyDlq { policy_id, .. } => {
-            (PATH_AUTORAG_READ, autorag_policy_key(policy_id))
-        }
-        AutoRagRpcReq::Provider { account, .. } => {
-            (PATH_AUTORAG_ADMIN, autorag_policy_key(account))
-        }
-        AutoRagRpcReq::UpsertPolicy(p) => (PATH_AUTORAG_ADMIN, autorag_policy_key(&p.policy_id)),
-        AutoRagRpcReq::EnsureTableAndUpsertPolicy { policy, .. } => {
-            (PATH_AUTORAG_ADMIN, autorag_policy_key(&policy.policy_id))
-        }
-        AutoRagRpcReq::Mutate { policy_id, .. }
+        AutoRagRpcReq::GetStatus { policy_id }
+        | AutoRagRpcReq::ListPolicyDlq { policy_id, .. }
+        | AutoRagRpcReq::Mutate { policy_id, .. }
         | AutoRagRpcReq::DeletePolicy { policy_id }
         | AutoRagRpcReq::ReplayDlq {
             policy_id: Some(policy_id),
             ..
-        } => (PATH_AUTORAG_ADMIN, autorag_policy_key(policy_id)),
+        } => autorag_policy_key(policy_id),
+        AutoRagRpcReq::Provider { account, .. } => autorag_policy_key(account),
+        AutoRagRpcReq::UpsertPolicy(p) => autorag_policy_key(&p.policy_id),
+        AutoRagRpcReq::EnsureTableAndUpsertPolicy { policy, .. } => {
+            autorag_policy_key(&policy.policy_id)
+        }
         AutoRagRpcReq::EnqueueEvent {
             event,
             dataset_hint_id,
-        } => {
-            let key = match dataset_hint_id {
-                Some(ds) => ds.to_be_bytes().to_vec(),
-                None => keyed_bytes(
-                    b"autorag-event\0",
-                    if event.subject.is_empty() {
-                        event.source.as_bytes()
-                    } else {
-                        event.subject.as_bytes()
-                    },
-                ),
-            };
-            (PATH_AUTORAG_EVENT, key)
-        }
+        } => match dataset_hint_id {
+            Some(ds) => ds.to_be_bytes().to_vec(),
+            None => keyed_bytes(
+                b"autorag-event\0",
+                if event.subject.is_empty() {
+                    event.source.as_bytes()
+                } else {
+                    event.subject.as_bytes()
+                },
+            ),
+        },
+        AutoRagRpcReq::GetBucketAutoIndex { bucket }
+        | AutoRagRpcReq::ReconcileBucketAutoIndex { bucket }
+        | AutoRagRpcReq::DeleteBucketAutoIndex { bucket } => autorag_bucket_key(bucket),
+        AutoRagRpcReq::PutBucketAutoIndex(req) => autorag_bucket_key(&req.bucket),
         AutoRagRpcReq::ListPolicies
         | AutoRagRpcReq::GetStatuses { .. }
         | AutoRagRpcReq::ListAllDlq { .. }
-        | AutoRagRpcReq::QueueStats => (PATH_AUTORAG_READ, Vec::new()),
-        AutoRagRpcReq::ReplayDlq {
+        | AutoRagRpcReq::QueueStats
+        | AutoRagRpcReq::ReplayDlq {
             policy_id: None, ..
         }
-        | AutoRagRpcReq::DrainNow => (PATH_AUTORAG_ADMIN, Vec::new()),
-        AutoRagRpcReq::GetBucketAutoIndex { bucket } => {
-            (PATH_AUTORAG_READ, autorag_bucket_key(bucket))
-        }
-        AutoRagRpcReq::PutBucketAutoIndex(req) => {
-            (PATH_AUTORAG_ADMIN, autorag_bucket_key(&req.bucket))
-        }
-        AutoRagRpcReq::ReconcileBucketAutoIndex { bucket }
-        | AutoRagRpcReq::DeleteBucketAutoIndex { bucket } => {
-            (PATH_AUTORAG_ADMIN, autorag_bucket_key(bucket))
-        }
+        | AutoRagRpcReq::DrainNow => Vec::new(),
     }
 }
 

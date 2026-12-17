@@ -2,9 +2,9 @@
 //! `/v1/autorag/*`, `/v1/shield/*`, `/v1/events/*`, `/v1/rdb/*`, and `/v1/stack/*`.
 
 use super::{
-    PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ, PATH_SHIELD_ADMIN,
-    PATH_SHIELD_EVENT, PATH_SHIELD_READ, ShieldRpcReq, ShieldRpcResp, decode_shield_rpc_req,
-    encode_shield_rpc_resp,
+    AutoRagService, BranchService, BranchTableService, ExtRpcBinding, PATH_AUTORAG_ADMIN,
+    PATH_AUTORAG_EVENT, PATH_AUTORAG_READ, PATH_SHIELD_ADMIN, PATH_SHIELD_EVENT, PATH_SHIELD_READ,
+    ProjectionService, ShieldRpcReq, ShieldRpcResp, ShieldService, StackBranchService,
 };
 use crate::{
     rpc::frame::QosTier,
@@ -16,22 +16,15 @@ use crate::{
 };
 use bytes::Bytes;
 use contracts::{
-    auto_rag::rpc::{
-        AutoRagRpcReq, AutoRagRpcResp, decode_autorag_rpc_req, encode_autorag_rpc_resp,
-    },
+    auto_rag::rpc::{AutoRagRpcReq, AutoRagRpcResp},
     branch_rpc::{
         BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, PATH_BRANCH_STACK, StackBranchRpcReq,
-        StackBranchRpcResp, decode_branch_rpc_req, decode_stack_branch_rpc_req,
-        encode_branch_rpc_resp, encode_stack_branch_rpc_resp,
+        StackBranchRpcResp,
     },
     projection_rpc::{
         PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq, ProjectionRpcResp,
-        decode_projection_rpc_req, encode_projection_rpc_resp,
     },
-    table::{
-        BranchTableRpcReq, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL, decode_branch_table_rpc_req,
-        encode_branch_table_rpc_resp,
-    },
+    table::{BranchTableRpcReq, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL},
 };
 use model::{Error, Result, io::Class};
 use pki::PeerRole;
@@ -142,18 +135,15 @@ pub(super) type SyncRouteSpec<Req> = (
     fn(Option<PeerRole>, &Req) -> bool,
 );
 
-pub(super) fn register_sync_routes<H, Req, Resp>(
+pub(super) fn register_sync_routes<B, H>(
     router: &mut MultiplexRouter,
     handler: &Arc<H>,
-    decode: fn(&[u8]) -> Result<Req>,
-    encode: fn(&Resp) -> Result<Vec<u8>>,
-    call: fn(&H, Req) -> Result<Resp>,
-    routes: &[SyncRouteSpec<Req>],
+    call: fn(&H, B::Req) -> Result<B::Resp>,
+    routes: &[SyncRouteSpec<B::Req>],
 ) -> Result<()>
 where
+    B: ExtRpcBinding,
     H: Send + Sync + ?Sized + 'static,
-    Req: Send + 'static,
-    Resp: Send + 'static,
 {
     for &(path, qos, io_class, roles, allow) in routes {
         let h = Arc::clone(handler);
@@ -162,10 +152,10 @@ where
             qos,
             io_class,
             ExtensionRbacPolicy::roles(roles.iter().copied()),
-            decode,
-            encode,
+            B::decode_req,
+            B::encode_resp,
             move |role, req| {
-                if !allow(role, &req) {
+                if B::rpc_path(&req) != path || !allow(role, &req) {
                     return Err(Error::Unauthorized);
                 }
                 call(h.as_ref(), req)
@@ -189,11 +179,9 @@ impl ExtService for dyn BranchRpcHandler {
     const NAME: &'static str = "branch-rpc";
 
     fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
-        register_sync_routes(
+        register_sync_routes::<BranchService, _>(
             router,
             handler,
-            decode_branch_rpc_req,
-            encode_branch_rpc_resp,
             BranchRpcHandler::handle_branch,
             &[(
                 PATH_BRANCH_CALL,
@@ -213,11 +201,9 @@ impl ExtService for dyn BranchRpcHandler {
                 },
             )],
         )?;
-        register_sync_routes(
+        register_sync_routes::<BranchTableService, _>(
             router,
             handler,
-            decode_branch_table_rpc_req,
-            encode_branch_table_rpc_resp,
             BranchRpcHandler::handle_table_branch,
             &[(
                 PATH_BRANCH_TABLE_CALL,
@@ -235,11 +221,9 @@ impl ExtService for dyn BranchRpcHandler {
                 },
             )],
         )?;
-        register_sync_routes(
+        register_sync_routes::<StackBranchService, _>(
             router,
             handler,
-            decode_stack_branch_rpc_req,
-            encode_stack_branch_rpc_resp,
             BranchRpcHandler::handle_stack_branch,
             &[(
                 PATH_BRANCH_STACK,
@@ -264,11 +248,9 @@ impl ExtService for dyn ProjectionRpcHandler {
     const NAME: &'static str = "projection-rpc";
 
     fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
-        register_sync_routes(
+        register_sync_routes::<ProjectionService, _>(
             router,
             handler,
-            decode_projection_rpc_req,
-            encode_projection_rpc_resp,
             ProjectionRpcHandler::handle,
             &[
                 (
@@ -289,8 +271,7 @@ impl ExtService for dyn ProjectionRpcHandler {
                         ProjectionRpcReq::Inspect(_) => {
                             role.is_some_and(|r| ADMIN_ROLES.contains(&r))
                         }
-                        ProjectionRpcReq::List | ProjectionRpcReq::Get(_) => true,
-                        _ => false,
+                        _ => true,
                     },
                 ),
                 (
@@ -302,10 +283,7 @@ impl ExtService for dyn ProjectionRpcHandler {
                         ProjectionRpcReq::CreateOverlay(..) => {
                             matches!(role, Some(PeerRole::Console | PeerRole::CliAdmin))
                         }
-                        ProjectionRpcReq::Create(_)
-                        | ProjectionRpcReq::Delete(_)
-                        | ProjectionRpcReq::DeleteBound(..) => true,
-                        _ => false,
+                        _ => true,
                     },
                 ),
             ],
@@ -325,11 +303,9 @@ impl ExtService for dyn AutoRagRpcHandler {
     const NAME: &'static str = "autorag-rpc";
 
     fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
-        register_sync_routes(
+        register_sync_routes::<AutoRagService, _>(
             router,
             handler,
-            decode_autorag_rpc_req,
-            encode_autorag_rpc_resp,
             AutoRagRpcHandler::handle,
             &[
                 (
@@ -337,16 +313,9 @@ impl ExtService for dyn AutoRagRpcHandler {
                     QosTier::P0,
                     Class::Control,
                     &AUTORAG_ROLES,
-                    |role, req| match req {
-                        AutoRagRpcReq::GetBucketAutoIndex { .. } => true,
-                        _ if role == Some(PeerRole::GatewayS3) => false,
-                        AutoRagRpcReq::ListPolicies
-                        | AutoRagRpcReq::GetStatus { .. }
-                        | AutoRagRpcReq::GetStatuses { .. }
-                        | AutoRagRpcReq::ListAllDlq { .. }
-                        | AutoRagRpcReq::ListPolicyDlq { .. }
-                        | AutoRagRpcReq::QueueStats => true,
-                        _ => false,
+                    |role, req| {
+                        role != Some(PeerRole::GatewayS3)
+                            || matches!(req, AutoRagRpcReq::GetBucketAutoIndex { .. })
                     },
                 ),
                 (
@@ -359,7 +328,7 @@ impl ExtService for dyn AutoRagRpcHandler {
                         PeerRole::Console,
                         PeerRole::GatewayS3,
                     ],
-                    |_, req| matches!(req, AutoRagRpcReq::EnqueueEvent { .. }),
+                    |_, _| true,
                 ),
                 (
                     PATH_AUTORAG_ADMIN,
@@ -374,12 +343,7 @@ impl ExtService for dyn AutoRagRpcHandler {
                         AutoRagRpcReq::Mutate { .. } | AutoRagRpcReq::Provider { .. } => {
                             role == Some(PeerRole::Console)
                         }
-                        AutoRagRpcReq::UpsertPolicy(_)
-                        | AutoRagRpcReq::EnsureTableAndUpsertPolicy { .. }
-                        | AutoRagRpcReq::DeletePolicy { .. }
-                        | AutoRagRpcReq::ReplayDlq { .. }
-                        | AutoRagRpcReq::DrainNow => true,
-                        _ => false,
+                        _ => true,
                     },
                 ),
             ],
@@ -399,11 +363,9 @@ impl ExtService for dyn ShieldRpcHandler {
     const NAME: &'static str = "shield-rpc";
 
     fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
-        register_sync_routes(
+        register_sync_routes::<ShieldService, _>(
             router,
             handler,
-            decode_shield_rpc_req,
-            encode_shield_rpc_resp,
             ShieldRpcHandler::handle,
             &[
                 (
@@ -411,21 +373,21 @@ impl ExtService for dyn ShieldRpcHandler {
                     QosTier::P0,
                     Class::Control,
                     &ALL_GATEWAY_AND_CONTROL_ROLES,
-                    |_, req| req.rpc_path() == PATH_SHIELD_READ,
+                    |_, _| true,
                 ),
                 (
                     PATH_SHIELD_EVENT,
                     QosTier::P0,
                     Class::Control,
                     &ALL_GATEWAY_AND_CONTROL_ROLES,
-                    |_, req| req.rpc_path() == PATH_SHIELD_EVENT,
+                    |_, _| true,
                 ),
                 (
                     PATH_SHIELD_ADMIN,
                     QosTier::P0,
                     Class::Control,
                     &CONTROL_ROLES,
-                    |_, req| req.rpc_path() == PATH_SHIELD_ADMIN,
+                    |_, _| true,
                 ),
             ],
         )
@@ -538,5 +500,79 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    struct ProjectionStub {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ProjectionRpcHandler for ProjectionStub {
+        fn handle(&self, req: ProjectionRpcReq) -> Result<ProjectionRpcResp> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match req {
+                ProjectionRpcReq::List => Ok(ProjectionRpcResp::List(Vec::new())),
+                _ => Ok(ProjectionRpcResp::Unit),
+            }
+        }
+    }
+
+    fn start_projection_mtls(
+        name: &str,
+    ) -> Result<(Arc<ProjectionStub>, crate::ServerHandle, crate::AgentPool)> {
+        use std::net::{Ipv4Addr, SocketAddr};
+        let stub = Arc::new(ProjectionStub {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let pair = crate::tests::mtls_pair(name, PeerRole::Agent, PeerRole::Console)?;
+        let services = crate::MultiplexServices::default()
+            .with_extension(&ProjectionRpcExtension::new(stub.clone()))?;
+        let server = crate::start_multiplex_tls(
+            crate::ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            services,
+            &pair.srv_cert,
+            &pair.srv_key,
+            &pair.ca_pem,
+        )?;
+        let pool = crate::AgentPool::direct(
+            crate::AgentEndpoint::direct(server.address()),
+            crate::AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
+        )?;
+        Ok((stub, server, pool))
+    }
+
+    #[test]
+    fn projection_rpc_succeeds_over_mtls_peer() -> Result<()> {
+        let (stub, server, pool) = start_projection_mtls("ext-rpc-proj-ok")?;
+        let client = super::super::ProjectionClient::from_pool(pool);
+        assert_eq!(
+            client.call(&ProjectionRpcReq::List)?,
+            ProjectionRpcResp::List(Vec::new())
+        );
+        assert_eq!(stub.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.shutdown()
+    }
+
+    #[test]
+    fn projection_rpc_rejects_wrong_path_before_handler() -> Result<()> {
+        let (stub, server, pool) = start_projection_mtls("ext-rpc-proj-wrong-path")?;
+        let conn = pool.primary_connection()?;
+        let body = contracts::projection_rpc::encode_projection_rpc_req(&ProjectionRpcReq::List)?;
+        let err = conn
+            .raw_binary(
+                "/v1/projection/write",
+                body,
+                contracts::rpc_wire::MAX_EXT_RPC_WIRE_BYTES,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Unauthorized),
+            "expected Unauthorized for wrong path, got {err:?}"
+        );
+        assert_eq!(
+            stub.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "wrong path must reject before invoking handler"
+        );
+        server.shutdown()
     }
 }

@@ -15,8 +15,8 @@ pub use live_ring::{
     DEFAULT_LIVE_EVENT_RING_CAPACITY, EVENTS_RING_DROPPED_TOTAL_METRIC, LiveEventRing,
     LiveEventsCursor, LiveEventsPollRequest, LiveEventsPollResponse, LiveEventsRpcReq,
     LiveEventsRpcResp, MAX_LIVE_EVENTS_POLL_LIMIT, MAX_LIVE_EVENTS_PUBLISH_BATCH,
-    SequencedTraceEvent, decode_live_events_req, decode_live_events_resp, encode_live_events_req,
-    encode_live_events_resp,
+    PATH_LIVE_EVENTS_POLL, PATH_LIVE_EVENTS_PUBLISH, SequencedTraceEvent, decode_live_events_req,
+    decode_live_events_resp, encode_live_events_req, encode_live_events_resp,
 };
 pub use types::{
     ADMIN_RESERVED_SUBJECT_PREFIXES, CLOUD_EVENT_SPEC_VERSION, CloudEvent, EventSeverity,

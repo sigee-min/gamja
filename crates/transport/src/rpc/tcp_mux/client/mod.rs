@@ -113,15 +113,6 @@ impl TcpMuxClient {
         io::fail_all_in_flight(&self.inner, "GJRPC01 TCP mux peer evicted");
     }
 
-    #[cfg(test)]
-    pub(crate) fn in_flight_len(&self) -> usize {
-        self.inner
-            .in_flight
-            .iter()
-            .map(|shard| shard.lock().len())
-            .sum()
-    }
-
     pub(crate) async fn execute(
         self: &Arc<Self>,
         opcode: u8,
@@ -154,6 +145,14 @@ mod tests {
     use bytes::BytesMut;
     use model::Error;
     use tokio::io::AsyncWriteExt;
+
+    fn in_flight_len(cli: &TcpMuxClient) -> usize {
+        cli.inner
+            .in_flight
+            .iter()
+            .map(|shard| shard.lock().len())
+            .sum()
+    }
 
     fn req_head(path: &str, decl: u64) -> Bytes {
         Bytes::from(
@@ -255,7 +254,7 @@ mod tests {
             .unwrap(),
         );
         tokio::time::timeout(Duration::from_millis(200), async {
-            while cli.in_flight_len() > 0 {
+            while in_flight_len(&cli) > 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -267,7 +266,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(cli.in_flight_len(), 0);
+        assert_eq!(in_flight_len(&cli), 0);
         srv.await.unwrap();
     }
 
@@ -334,7 +333,7 @@ mod tests {
         )
         .await;
         assert!(matches!(res, Err(Error::OutcomeUnknown(_))));
-        assert!(t0.elapsed() < Duration::from_millis(500) && cli.in_flight_len() == 0);
+        assert!(t0.elapsed() < Duration::from_millis(500) && in_flight_len(&cli) == 0);
 
         let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
         let (mut sr, mut sw) = tokio::io::split(srv_io);
@@ -368,7 +367,7 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(200), up_tx.closed())
             .await
             .unwrap();
-        assert_eq!(cli.in_flight_len(), 0);
+        assert_eq!(in_flight_len(&cli), 0);
         srv.await.unwrap();
     }
 
@@ -491,7 +490,7 @@ mod tests {
         for h in hs {
             assert_eq!(h.await.unwrap().unwrap().status, 200);
         }
-        assert_eq!(cli.in_flight_len(), 0);
+        assert_eq!(in_flight_len(&cli), 0);
         let (mut sr, sw) = srv.await.unwrap();
 
         let ((seen_tx, seen_rx), (close_tx, close_rx)) = (
@@ -518,7 +517,7 @@ mod tests {
             })
             .collect();
         seen_rx.await.unwrap();
-        assert_eq!(cli.in_flight_len(), N);
+        assert_eq!(in_flight_len(&cli), N);
         assert!(cli.inner.in_flight.iter().all(|s| !s.lock().is_empty()));
         let _ = close_tx.send(());
         drain.await.unwrap();
@@ -531,7 +530,7 @@ mod tests {
                 Err(Error::OutcomeUnknown(_))
             ));
         }
-        assert_eq!(cli.in_flight_len(), 0);
+        assert_eq!(in_flight_len(&cli), 0);
         assert!(cli.inner.in_flight.iter().all(|s| s.lock().is_empty()));
     }
 

@@ -54,3 +54,26 @@ pub fn decode_rpc_wire<T: DeserializeOwned>(magic: Magic, bytes: &[u8]) -> Resul
     serde_json::from_slice(payload)
         .map_err(|_| Error::Corruption("invalid RPC wire payload".into()))
 }
+
+/// Bind typed request/response encode/decode functions to one `Magic` tag.
+#[macro_export]
+macro_rules! define_rpc_wire_codec {
+    (
+        magic: $magic:expr,
+        req: $req:ty => ($enc_req:ident, $dec_req:ident),
+        resp: $resp:ty => ($enc_resp:ident, $dec_resp:ident) $(,)?
+    ) => {
+        pub fn $enc_req(req: &$req) -> model::Result<Vec<u8>> {
+            $crate::rpc_wire::encode_rpc_wire($magic, req)
+        }
+        pub fn $dec_req(bytes: &[u8]) -> model::Result<$req> {
+            $crate::rpc_wire::decode_rpc_wire($magic, bytes)
+        }
+        pub fn $enc_resp(resp: &$resp) -> model::Result<Vec<u8>> {
+            $crate::rpc_wire::encode_rpc_wire($magic, resp)
+        }
+        pub fn $dec_resp(bytes: &[u8]) -> model::Result<$resp> {
+            $crate::rpc_wire::decode_rpc_wire($magic, bytes)
+        }
+    };
+}

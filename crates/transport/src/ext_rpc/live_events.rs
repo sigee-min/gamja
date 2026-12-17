@@ -1,8 +1,10 @@
 //! Live CloudEvents `:7000` extension RPC handler, multi-node fan-in client, and non-blocking
 //! async producer publisher (`AsyncLiveEventPublisher`).
 
+pub use contracts::events::{PATH_LIVE_EVENTS_POLL, PATH_LIVE_EVENTS_PUBLISH};
+
 use super::{
-    ExtRpcClient, RpcTarget, binary_call_on,
+    ExtRpcBinding, ExtRpcClient, RpcTarget, binary_call_on,
     handlers::{ADMIN_ROLES, ExtService, ServiceExtension, register_sync_routes},
     unexpected_rpc_reply,
 };
@@ -26,9 +28,6 @@ use std::{
 };
 use tokio::sync::Notify;
 
-pub const PATH_LIVE_EVENTS_PUBLISH: &str = "/v1/events/publish";
-pub const PATH_LIVE_EVENTS_POLL: &str = "/v1/events/poll";
-
 const PUBLISHER_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Sync handler implemented by `gamja-agent` for `/v1/events/{publish,poll}`.
@@ -43,11 +42,9 @@ impl ExtService for dyn LiveEventsRpcHandler {
     const NAME: &'static str = "live-events-rpc";
 
     fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
-        register_sync_routes(
+        register_sync_routes::<LiveEventsService, _>(
             router,
             handler,
-            decode_live_events_req,
-            encode_live_events_resp,
             LiveEventsRpcHandler::handle,
             &[
                 (
@@ -62,14 +59,14 @@ impl ExtService for dyn LiveEventsRpcHandler {
                         PeerRole::GatewayS3,
                         PeerRole::GatewaySqs,
                     ],
-                    |_, req| matches!(req, LiveEventsRpcReq::PublishBatch { .. }),
+                    |_, _| true,
                 ),
                 (
                     PATH_LIVE_EVENTS_POLL,
                     QosTier::P2,
                     Class::Control,
                     &ADMIN_ROLES,
-                    |_, req| matches!(req, LiveEventsRpcReq::Poll(_)),
+                    |_, _| true,
                 ),
             ],
         )
@@ -77,6 +74,31 @@ impl ExtService for dyn LiveEventsRpcHandler {
 }
 
 pub enum LiveEventsService {}
+
+impl ExtRpcBinding for LiveEventsService {
+    type Req = LiveEventsRpcReq;
+    type Resp = LiveEventsRpcResp;
+
+    fn encode_req(req: &LiveEventsRpcReq) -> Result<Vec<u8>> {
+        encode_live_events_req(req)
+    }
+
+    fn decode_req(bytes: &[u8]) -> Result<LiveEventsRpcReq> {
+        decode_live_events_req(bytes)
+    }
+
+    fn encode_resp(resp: &LiveEventsRpcResp) -> Result<Vec<u8>> {
+        encode_live_events_resp(resp)
+    }
+
+    fn decode_resp(bytes: &[u8]) -> Result<LiveEventsRpcResp> {
+        decode_live_events_resp(bytes)
+    }
+
+    fn rpc_path(req: &LiveEventsRpcReq) -> &'static str {
+        req.rpc_path()
+    }
+}
 
 /// Keep-alive `:7000` RPC client for publishing and fanning-in live CloudEvents across agent rings.
 pub type LiveEventsClient = ExtRpcClient<LiveEventsService>;
@@ -87,14 +109,7 @@ impl LiveEventsClient {
         if events.is_empty() {
             return Ok((0, 0, 0));
         }
-        let body = encode_live_events_req(&LiveEventsRpcReq::PublishBatch { events })?;
-        let conn = self.target.connection()?;
-        match binary_call_on(
-            &conn,
-            PATH_LIVE_EVENTS_PUBLISH,
-            body,
-            decode_live_events_resp,
-        )? {
+        match LiveEventsService::call(&self.target, &LiveEventsRpcReq::PublishBatch { events })? {
             LiveEventsRpcResp::Published {
                 accepted,
                 latest_seq,

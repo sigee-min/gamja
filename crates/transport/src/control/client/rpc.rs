@@ -137,16 +137,6 @@ impl ControllerClient {
         self.request_payload(route.path, payload, timeout_override, route.replay)
     }
 
-    #[cfg(test)]
-    pub(crate) fn post_json<Req: Serialize, Resp: DeserializeOwned>(
-        &self,
-        path: &str,
-        req: &Req,
-        timeout_override: Option<Duration>,
-    ) -> Result<Resp> {
-        self.request_json(path, req, timeout_override, Replay::AtMostOnce)
-    }
-
     fn request_json<Req: Serialize, Resp: DeserializeOwned>(
         &self,
         path: &str,
@@ -570,10 +560,11 @@ mod tests {
             &pair.cli_key,
         )?;
         let err = client
-            .post_json::<_, serde_json::Value>(
+            .request_json::<_, serde_json::Value>(
                 "/v1/ctrl/mutate",
                 &serde_json::json!({"op": 1}),
                 None,
+                Replay::AtMostOnce,
             )
             .expect_err("503 OutcomeUnknown must stay sticky and never fail over");
         assert!(matches!(err, Error::OutcomeUnknown(_)), "{err:?}");
@@ -597,10 +588,11 @@ mod tests {
             &pair.cli_key,
         )?;
         let err = client_drop
-            .post_json::<_, serde_json::Value>(
+            .request_json::<_, serde_json::Value>(
                 "/v1/ctrl/mutate",
                 &serde_json::json!({"op": 2}),
                 None,
+                Replay::AtMostOnce,
             )
             .expect_err("post-send drop must stay OutcomeUnknown and never fail over");
         assert!(matches!(err, Error::OutcomeUnknown(_)), "{err:?}");
@@ -623,8 +615,12 @@ mod tests {
             &pair.cli_cert,
             &pair.cli_key,
         )?;
-        let ok: serde_json::Value =
-            client_redir.post_json("/v1/ctrl/mutate", &serde_json::json!({"op": 3}), None)?;
+        let ok: serde_json::Value = client_redir.request_json(
+            "/v1/ctrl/mutate",
+            &serde_json::json!({"op": 3}),
+            None,
+            Replay::AtMostOnce,
+        )?;
         assert_eq!(ok["ok"], true);
         assert_eq!(hits_redir.load(Ordering::SeqCst), 1);
         assert_eq!(hits_r2.load(Ordering::SeqCst), 1);

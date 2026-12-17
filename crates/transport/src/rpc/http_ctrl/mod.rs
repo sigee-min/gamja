@@ -93,51 +93,6 @@ impl HttpCtrlClient {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn get(
-        &self,
-        origin: &str,
-        path: &str,
-        max_reply_bytes: usize,
-        timeout: Duration,
-    ) -> std::result::Result<HttpCtrlResponse, HttpClientError> {
-        self.request(
-            Method::GET,
-            origin,
-            path,
-            Vec::new(),
-            max_reply_bytes,
-            timeout,
-        )
-    }
-
-    /// Send one request to `origin`.
-    ///
-    /// Failures stay typed so callers can tell a request that was never sent
-    /// from one that may have reached the controller
-    /// ([`HttpClientError::maybe_delivered`]); `?` converts them through the
-    /// single `From<HttpClientError>` authority.
-    #[cfg(test)]
-    pub(crate) fn request(
-        &self,
-        method: Method,
-        origin: &str,
-        path: &str,
-        body: Vec<u8>,
-        max_reply_bytes: usize,
-        timeout: Duration,
-    ) -> std::result::Result<HttpCtrlResponse, HttpClientError> {
-        self.send_request(CtrlRequest {
-            method,
-            origin,
-            path,
-            content_type: "application/json",
-            body,
-            max_reply_bytes,
-            timeout,
-        })
-    }
-
     fn send_request(
         &self,
         params: CtrlRequest<'_>,
@@ -199,6 +154,24 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    fn ctrl_get(
+        cli: &HttpCtrlClient,
+        origin: &str,
+        path: &str,
+        max_reply_bytes: usize,
+        timeout: Duration,
+    ) -> std::result::Result<HttpCtrlResponse, HttpClientError> {
+        cli.send_request(CtrlRequest {
+            method: Method::GET,
+            origin,
+            path,
+            content_type: "application/json",
+            body: Vec::new(),
+            max_reply_bytes,
+            timeout,
+        })
+    }
 
     fn test_mtls() -> Result<(tokio_rustls::TlsAcceptor, Arc<rustls::ClientConfig>)> {
         let p =
@@ -313,7 +286,10 @@ mod tests {
                 .body,
             b"pong"
         );
-        assert_eq!(cli.get(&o1, "/v1/ctrl/ping", 4096, t)?.body, b"pong-fresh");
+        assert_eq!(
+            ctrl_get(&cli, &o1, "/v1/ctrl/ping", 4096, t)?.body,
+            b"pong-fresh"
+        );
         assert_eq!(ac1.load(Ordering::SeqCst), 2);
         let replay = cli
             .post_json(&o1, "/v1/ctrl/ping", b"req-3".to_vec(), 4096, t)
@@ -366,9 +342,9 @@ mod tests {
             let _ = (tls.flush().await, tls.shutdown().await);
         });
         let o3 = format!("https://127.0.0.1:{p3}");
-        assert_eq!(cli.get(&o3, "/v1/ctrl/ping", 4096, t)?.body, b"ok");
+        assert_eq!(ctrl_get(&cli, &o3, "/v1/ctrl/ping", 4096, t)?.body, b"ok");
         assert!(matches!(
-            cli.get(&o3, "/v1/ctrl/ping", 4096, t).map_err(Error::from),
+            ctrl_get(&cli, &o3, "/v1/ctrl/ping", 4096, t).map_err(Error::from),
             Err(Error::OutcomeUnknown(_))
         ));
         assert_eq!(ac3.load(Ordering::SeqCst), 1);
@@ -388,9 +364,14 @@ mod tests {
                 .await;
         });
         let o4 = format!("https://localhost:{p4}");
-        assert_eq!(cli.get(&o4, "/v1/ctrl/snapshot", 4096, t)?.body.len(), 1024);
+        assert_eq!(
+            ctrl_get(&cli, &o4, "/v1/ctrl/snapshot", 4096, t)?
+                .body
+                .len(),
+            1024
+        );
         assert!(matches!(
-            cli.get(&o4, "/v1/ctrl/snapshot", 512, t),
+            ctrl_get(&cli, &o4, "/v1/ctrl/snapshot", 512, t),
             Err(HttpClientError::BodyTooLarge(512))
         ));
 
@@ -410,7 +391,7 @@ mod tests {
             let mut set = tokio::task::JoinSet::new();
             for _ in 0..4 {
                 let (c, o) = (cli_mt.clone(), o4_mt.clone());
-                set.spawn(async move { c.get(&o, "/v1/ctrl/snapshot", 4096, t) });
+                set.spawn(async move { ctrl_get(&c, &o, "/v1/ctrl/snapshot", 4096, t) });
             }
             while let Some(res) = set.join_next().await {
                 assert_eq!(res.unwrap().unwrap().body.len(), 1024);
@@ -422,7 +403,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rt_ct
-                .block_on(async { cli.get(&o4, "/v1/ctrl/snapshot", 4096, t) })?
+                .block_on(async { ctrl_get(&cli, &o4, "/v1/ctrl/snapshot", 4096, t) })?
                 .body
                 .len(),
             1024

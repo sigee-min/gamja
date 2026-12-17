@@ -214,7 +214,7 @@ fn jump_consistent_hash(mut key: u64, num_buckets: usize) -> usize {
 }
 
 /// Stable wire and durable fence tags. Target ownership starts with import.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum SplitSealRole {
     Local = 0,
@@ -243,7 +243,7 @@ impl TryFrom<u8> for SplitSealRole {
 
 /// Request to seal/fence a table partition range with optional conditional owner-token CAS
 /// and monotonic split operation identity guard.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SplitSealReq {
     pub role: SplitSealRole,
     pub table_id: TableId,
@@ -391,7 +391,7 @@ impl SplitSealReq {
 }
 
 /// Request to purge one bounded write-budget batch of out-of-range rows after a partition split.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SplitPurgeReq {
     pub table_id: TableId,
     pub keep_start_pk: Vec<u8>,
@@ -403,7 +403,7 @@ pub struct SplitPurgeReq {
 }
 
 /// Result of one bounded write-budget batch of split range purge.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SplitPurgePage {
     pub purged: u64,
     pub next_cursor: Option<Vec<u8>>,

@@ -13,9 +13,8 @@ use crate::{
         CreateStackReq, DeleteStackReq, ListStackReq, Page, StackAuthContext, StackBranchResult,
         StackRef,
     },
-    rpc_wire::{decode_rpc_wire, encode_rpc_wire},
 };
-use model::{Result, binary::Magic};
+use model::binary::Magic;
 use serde::{Deserialize, Serialize};
 
 /// Canonical `:7000` multiplexed RPC path for store & block branch operations.
@@ -40,6 +39,13 @@ pub enum BranchRpcReq {
     RestoreBlockSnapshot(BlockVolumeRestoreReq),
 }
 
+impl BranchRpcReq {
+    /// Canonical `:7000` RPC route path for store and block branch operations.
+    pub const fn rpc_path(&self) -> &'static str {
+        PATH_BRANCH_CALL
+    }
+}
+
 /// Typed binary-framed reply returned by `/v1/branch/call`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BranchRpcResp {
@@ -56,20 +62,10 @@ pub enum BranchRpcResp {
     BlockRestore(BlockVolumeRestoreResp),
 }
 
-pub fn encode_branch_rpc_req(req: &BranchRpcReq) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::BranchRpcWire, req)
-}
-
-pub fn decode_branch_rpc_req(bytes: &[u8]) -> Result<BranchRpcReq> {
-    decode_rpc_wire(Magic::BranchRpcWire, bytes)
-}
-
-pub fn encode_branch_rpc_resp(resp: &BranchRpcResp) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::BranchRpcWire, resp)
-}
-
-pub fn decode_branch_rpc_resp(bytes: &[u8]) -> Result<BranchRpcResp> {
-    decode_rpc_wire(Magic::BranchRpcWire, bytes)
+crate::define_rpc_wire_codec! {
+    magic: Magic::BranchRpcWire,
+    req: BranchRpcReq => (encode_branch_rpc_req, decode_branch_rpc_req),
+    resp: BranchRpcResp => (encode_branch_rpc_resp, decode_branch_rpc_resp),
 }
 
 /// Typed binary-framed request routed to `/v1/branch/stack`.
@@ -103,6 +99,13 @@ pub enum StackBranchRpcReq {
     ForkRestorePoint(crate::branch_stack::Admitted<crate::branch_stack::ForkRestorePoint>),
 }
 
+impl StackBranchRpcReq {
+    /// Canonical `:7000` RPC route path for stack branch operations.
+    pub const fn rpc_path(&self) -> &'static str {
+        PATH_BRANCH_STACK
+    }
+}
+
 /// Typed binary-framed reply returned by `/v1/branch/stack`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum StackBranchRpcResp {
@@ -116,26 +119,17 @@ pub enum StackBranchRpcResp {
     RestorePoints(StackBranchResult<Page<crate::branch_stack::RestorePoint>>),
 }
 
-pub fn encode_stack_branch_rpc_req(req: &StackBranchRpcReq) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::BranchStackRpcWire, req)
-}
-
-pub fn decode_stack_branch_rpc_req(bytes: &[u8]) -> Result<StackBranchRpcReq> {
-    decode_rpc_wire(Magic::BranchStackRpcWire, bytes)
-}
-
-pub fn encode_stack_branch_rpc_resp(resp: &StackBranchRpcResp) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::BranchStackRpcWire, resp)
-}
-
-pub fn decode_stack_branch_rpc_resp(bytes: &[u8]) -> Result<StackBranchRpcResp> {
-    decode_rpc_wire(Magic::BranchStackRpcWire, bytes)
+crate::define_rpc_wire_codec! {
+    magic: Magic::BranchStackRpcWire,
+    req: StackBranchRpcReq => (encode_stack_branch_rpc_req, decode_stack_branch_rpc_req),
+    resp: StackBranchRpcResp => (encode_stack_branch_rpc_resp, decode_stack_branch_rpc_resp),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::branch_stack::{MemberService, MemberSpec, StackBranchError, StackState};
+    use crate::rpc_wire::encode_rpc_wire;
     use model::binary::contract::assert_codec_contract;
 
     #[test]

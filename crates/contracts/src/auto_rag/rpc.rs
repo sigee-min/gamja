@@ -4,13 +4,14 @@ use super::{
     AutoRagDlqPage, AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStatusReply, BucketAutoIndexStatus,
     PutBucketAutoIndexReq, ReconcileBucketAutoIndexResp,
 };
-use crate::{
-    events::CloudEvent,
-    rpc_wire::{decode_rpc_wire, encode_rpc_wire},
-    table::TableId,
-};
-use model::{Result, binary::Magic};
+use crate::{events::CloudEvent, table::TableId};
+use model::binary::Magic;
 use serde::{Deserialize, Serialize};
+
+/// Canonical `:7000` RPC paths for Auto-RAG read, event, and admin operations.
+pub const PATH_AUTORAG_READ: &str = "/v1/autorag/read";
+pub const PATH_AUTORAG_EVENT: &str = "/v1/autorag/event";
+pub const PATH_AUTORAG_ADMIN: &str = "/v1/autorag/admin";
 
 /// Maximum number of policy IDs in one status batch on the wire.
 pub const MAX_AUTORAG_STATUS_BATCH: usize = 32;
@@ -123,6 +124,32 @@ pub enum AutoRagRpcReq {
     },
 }
 
+impl AutoRagRpcReq {
+    /// Canonical `:7000` RPC route path for this operation.
+    pub const fn rpc_path(&self) -> &'static str {
+        match self {
+            Self::ListPolicies
+            | Self::GetStatus { .. }
+            | Self::GetStatuses { .. }
+            | Self::ListAllDlq { .. }
+            | Self::ListPolicyDlq { .. }
+            | Self::QueueStats
+            | Self::GetBucketAutoIndex { .. } => PATH_AUTORAG_READ,
+            Self::EnqueueEvent { .. } => PATH_AUTORAG_EVENT,
+            Self::Provider { .. }
+            | Self::Mutate { .. }
+            | Self::UpsertPolicy(_)
+            | Self::EnsureTableAndUpsertPolicy { .. }
+            | Self::DeletePolicy { .. }
+            | Self::ReplayDlq { .. }
+            | Self::DrainNow
+            | Self::PutBucketAutoIndex(_)
+            | Self::ReconcileBucketAutoIndex { .. }
+            | Self::DeleteBucketAutoIndex { .. } => PATH_AUTORAG_ADMIN,
+        }
+    }
+}
+
 /// Typed binary-framed Auto-RAG reply.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AutoRagRpcResp {
@@ -143,25 +170,17 @@ pub enum AutoRagRpcResp {
     ReconcileBucketAutoIndex(ReconcileBucketAutoIndexResp),
 }
 
-pub fn encode_autorag_rpc_req(req: &AutoRagRpcReq) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::AutoRagRpcWire, req)
-}
-
-pub fn decode_autorag_rpc_req(bytes: &[u8]) -> Result<AutoRagRpcReq> {
-    decode_rpc_wire(Magic::AutoRagRpcWire, bytes)
-}
-
-pub fn encode_autorag_rpc_resp(resp: &AutoRagRpcResp) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::AutoRagRpcWire, resp)
-}
-
-pub fn decode_autorag_rpc_resp(bytes: &[u8]) -> Result<AutoRagRpcResp> {
-    decode_rpc_wire(Magic::AutoRagRpcWire, bytes)
+crate::define_rpc_wire_codec! {
+    magic: Magic::AutoRagRpcWire,
+    req: AutoRagRpcReq => (encode_autorag_rpc_req, decode_autorag_rpc_req),
+    resp: AutoRagRpcResp => (encode_autorag_rpc_resp, decode_autorag_rpc_resp),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpc_wire::encode_rpc_wire;
+    use model::Result;
     use model::binary::contract::assert_codec_contract;
 
     #[test]

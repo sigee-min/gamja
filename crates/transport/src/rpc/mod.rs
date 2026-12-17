@@ -224,21 +224,6 @@ impl RpcClient {
                     inline,
                 )
             }
-            #[cfg(test)]
-            RpcRequestBody::Owned(inline) => {
-                let qos = tier_for_request(path, &inline);
-                self.send_inline(
-                    SendSpec {
-                        lane_idx,
-                        session,
-                        opcode,
-                        qos,
-                        head_bytes,
-                        timeout,
-                    },
-                    inline,
-                )
-            }
             RpcRequestBody::Reader(reader) => {
                 let qos = qos::tier_for_route(path);
                 self.send_reader(
@@ -637,7 +622,7 @@ mod tests {
             let r1 = rpc.send(
                 "/v1/objects/write",
                 &h,
-                RpcRequestBody::Owned(Bytes::from(exp.clone())),
+                RpcRequestBody::Bytes(&exp),
                 Some(len as u64),
             )?;
             assert_eq!((r1.status, read_all(r1)), (200, exp.clone()));

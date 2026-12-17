@@ -6,8 +6,6 @@ use crate::server::{MemoryReserve, agent as agent_srv, routes};
 use crate::wire;
 use model::{CachePadded, Error, Result};
 use parking_lot::Mutex;
-#[cfg(test)]
-use std::time::Duration;
 use std::{
     collections::VecDeque,
     sync::{
@@ -242,16 +240,6 @@ impl<T> QosScheduler<T> {
         item
     }
 
-    #[cfg(test)]
-    pub fn try_pop_p0(&self) -> Option<T> {
-        let bit = 1u8 << (QosTier::P0 as usize);
-        if (self.non_empty_mask.load(Ordering::SeqCst) & bit) == 0 {
-            return None;
-        }
-        let mut queue = self.queues[QosTier::P0 as usize].lock();
-        self.pop_front(QosTier::P0, &mut queue)
-    }
-
     pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.notify.notified()
     }
@@ -317,20 +305,15 @@ impl CreditGate {
         }
     }
 
-    #[cfg(test)]
-    pub fn available_bytes(&self) -> usize {
-        self.available_bytes.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    pub fn send_window_bytes(&self) -> usize {
-        self.send_window_bytes.load(Ordering::Acquire)
-    }
-
     /// Current receive credit window in 4 KiB units (clamped to `u16::MAX`).
     pub fn window_units(&self) -> u16 {
         let bytes = self.available_bytes.load(Ordering::Acquire);
         (bytes / CREDIT_UNIT_BYTES).min(usize::from(u16::MAX)) as u16
+    }
+
+    #[cfg(test)]
+    pub fn available_bytes(&self) -> usize {
+        self.available_bytes.load(Ordering::Acquire)
     }
 
     /// Whether a nonempty receive lease still holds window space.
@@ -421,28 +404,6 @@ impl CreditGate {
         self.send_notify.notified()
     }
 
-    /// Consume `bytes` from the peer's advertised send credit window (backpressure when 0).
-    #[cfg(test)]
-    pub async fn consume_send_credit(&self, bytes: usize, timeout: Duration) -> Result<()> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let notified = self.send_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.try_consume_send_credit(bytes) {
-                return Ok(());
-            }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return Err(Error::OutcomeUnknown(
-                    "GJRPC01 peer send credit window remained 0".into(),
-                ));
-            }
-        }
-    }
-
     /// Apply a peer's absolute `credit_window` advertisement (4 KiB units, clamped to `max_window_bytes`).
     pub fn grant_send_credit(&self, units: u16) {
         let advertised = usize::from(units)
@@ -527,6 +488,40 @@ impl Drop for CreditLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    fn try_pop_p0<T>(sched: &QosScheduler<T>) -> Option<T> {
+        let bit = 1u8 << (QosTier::P0 as usize);
+        if (sched.non_empty_mask.load(Ordering::SeqCst) & bit) == 0 {
+            return None;
+        }
+        let mut queue = sched.queues[QosTier::P0 as usize].lock();
+        sched.pop_front(QosTier::P0, &mut queue)
+    }
+
+    fn send_window_bytes(gate: &CreditGate) -> usize {
+        gate.send_window_bytes.load(Ordering::Acquire)
+    }
+
+    async fn consume_send_credit(gate: &CreditGate, bytes: usize, timeout: Duration) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = gate.send_credit_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if gate.try_consume_send_credit(bytes) {
+                return Ok(());
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Err(Error::OutcomeUnknown(
+                    "GJRPC01 peer send credit window remained 0".into(),
+                ));
+            }
+        }
+    }
 
     #[test]
     fn route_tier_scheduler_bounds_and_bitmask_invariants() {
@@ -559,9 +554,9 @@ mod tests {
             s.push(t, v).unwrap();
         }
         assert_eq!(s.non_empty_mask.load(Ordering::SeqCst), 0b111);
-        assert_eq!(s.try_pop_p0(), Some("p0-a"));
-        assert_eq!(s.try_pop_p0(), Some("p0-b"));
-        assert_eq!(s.try_pop_p0(), None);
+        assert_eq!(try_pop_p0(&s), Some("p0-a"));
+        assert_eq!(try_pop_p0(&s), Some("p0-b"));
+        assert_eq!(try_pop_p0(&s), None);
         assert_eq!(s.non_empty_mask.load(Ordering::SeqCst), 0b110);
         let rest: Vec<_> = std::iter::from_fn(|| s.try_pop()).collect();
         assert_eq!(rest, vec!["p1-a", "p1-b", "p2-a", "p2-b"]);
@@ -583,8 +578,8 @@ mod tests {
         for i in 0..16 {
             sb.push(QosTier::P0, i).unwrap();
         }
-        assert_eq!(sb.try_pop_p0(), Some(0));
-        while sb.try_pop_p0().is_some() {}
+        assert_eq!(try_pop_p0(&sb), Some(0));
+        while try_pop_p0(&sb).is_some() {}
         assert_eq!(sb.try_pop(), Some(0));
         sb.push(QosTier::P1, 9999).unwrap();
     }
@@ -671,10 +666,12 @@ mod tests {
 
         assert!(gate.try_consume_send_credit(0) && gate.try_consume_send_credit(4096));
         assert!(!gate.try_consume_send_credit(8192) && gate.try_consume_send_credit(4096));
-        assert!(!gate.try_consume_send_credit(1) && gate.send_window_bytes() == 0);
+        assert!(!gate.try_consume_send_credit(1) && send_window_bytes(&gate) == 0);
         let gs = gate.clone();
         let s =
-            tokio::spawn(async move { gs.consume_send_credit(4096, Duration::from_secs(2)).await });
+            tokio::spawn(
+                async move { consume_send_credit(&gs, 4096, Duration::from_secs(2)).await },
+            );
         tokio::time::sleep(Duration::from_millis(20)).await;
         gate.grant_send_credit(1);
         s.await.unwrap().unwrap();
@@ -722,7 +719,7 @@ mod tests {
                 scope.spawn(move || {
                     b.wait();
                     loop {
-                        if let Some(id) = if c == 2 { s.try_pop_p0() } else { s.try_pop() } {
+                        if let Some(id) = if c == 2 { try_pop_p0(&s) } else { s.try_pop() } {
                             assert!(!sr[id].swap(true, Ordering::AcqRel));
                             cnt.fetch_add(1, Ordering::AcqRel);
                         } else if d.load(Ordering::Acquire) == 6 {
@@ -748,22 +745,22 @@ mod tests {
     #[test]
     fn a54_absolute_credit_window_prevents_drift_handles_zero_and_clamps_saturation() {
         let gate = Arc::new(CreditGate::new(CREDIT_UNIT_BYTES * 8, None));
-        assert_eq!(gate.send_window_bytes(), CREDIT_UNIT_BYTES * 8);
+        assert_eq!(send_window_bytes(&gate), CREDIT_UNIT_BYTES * 8);
 
         // Repeatedly advertising 1 unit must hold the send window at 4 KiB (no additive drift).
         for _ in 0..32 {
             gate.grant_send_credit(1);
-            assert_eq!(gate.send_window_bytes(), CREDIT_UNIT_BYTES);
+            assert_eq!(send_window_bytes(&gate), CREDIT_UNIT_BYTES);
         }
 
         // Zero advertisement throttles send window to 0 immediately.
         gate.grant_send_credit(0);
-        assert_eq!(gate.send_window_bytes(), 0);
+        assert_eq!(send_window_bytes(&gate), 0);
         assert!(!gate.try_consume_send_credit(1));
 
         // Oversized advertisement clamps cleanly to max_window_bytes without wrap/overflow.
         gate.grant_send_credit(u16::MAX);
-        assert_eq!(gate.send_window_bytes(), CREDIT_UNIT_BYTES * 8);
+        assert_eq!(send_window_bytes(&gate), CREDIT_UNIT_BYTES * 8);
 
         // Releasing receive credit never exceeds max_window_bytes.
         let lease = gate.try_reserve(CREDIT_UNIT_BYTES).unwrap();

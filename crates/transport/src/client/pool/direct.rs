@@ -261,11 +261,6 @@ impl DirectPeerPool {
         }
         true
     }
-
-    #[cfg(test)]
-    fn cache_len(&self, kind: PeerClientKind) -> usize {
-        self.inner.caches[kind as usize].len()
-    }
 }
 
 macro_rules! direct_client_accessors {
@@ -331,6 +326,10 @@ mod tests {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
     }
 
+    fn cache_len(pool: &DirectPeerPool, kind: PeerClientKind) -> usize {
+        pool.inner.caches[kind as usize].len()
+    }
+
     #[test]
     fn cache_reuse_and_policy_separation_by_kind_addr_and_timeout() -> Result<()> {
         let pool = DirectPeerPool::new_plaintext();
@@ -346,7 +345,7 @@ mod tests {
         assert!(a1.shares_connection(&a2));
         assert!(!a1.shares_connection(&a_diff_timeout));
         assert!(!a1.shares_connection(&a_diff_addr));
-        assert_eq!(pool.cache_len(PeerClientKind::Agent), 3);
+        assert_eq!(cache_len(&pool, PeerClientKind::Agent), 3);
 
         // Extension clients reuse the cached Agent connection, while Table/Slab/Replication keep
         // independent channels and policies.
@@ -361,8 +360,8 @@ mod tests {
         assert!(!a_conn.shares_transport(&r_conn));
         assert!(!t_conn.shares_transport(&r_conn));
         assert_eq!(r_conn.max_stream_bytes(), MAX_SEGMENT_BYTES);
-        assert_eq!(pool.cache_len(PeerClientKind::Table), 1);
-        assert_eq!(pool.cache_len(PeerClientKind::Replication), 1);
+        assert_eq!(cache_len(&pool, PeerClientKind::Table), 1);
+        assert_eq!(cache_len(&pool, PeerClientKind::Replication), 1);
         Ok(())
     }
 
@@ -439,8 +438,8 @@ mod tests {
         // Valid reload bumps generation, clears every kind, and serves fresh connections.
         pool.reload_mtls(&pair2.ca_pem, &pair2.cli_cert, &pair2.cli_key)?;
         assert_eq!(pool.generation(), 2);
-        assert_eq!(pool.cache_len(PeerClientKind::Agent), 0);
-        assert_eq!(pool.cache_len(PeerClientKind::Table), 0);
+        assert_eq!(cache_len(&pool, PeerClientKind::Agent), 0);
+        assert_eq!(cache_len(&pool, PeerClientKind::Table), 0);
 
         let agent_v2 = pool.agent_client(hot, timeout)?;
         let table_v2 = pool.table_client(hot, timeout)?;
@@ -462,7 +461,7 @@ mod tests {
         // Touch a1 so CLOCK second-chance retains a1 and evicts cold a2 without touching Table.
         assert!(c1.shares_connection(&small.agent_client(a1, timeout)?));
         let _c3 = small.agent_client(a3, timeout)?;
-        assert_eq!(small.cache_len(PeerClientKind::Agent), 2);
+        assert_eq!(cache_len(&small, PeerClientKind::Agent), 2);
         assert!(c1.shares_connection(&small.agent_client(a1, timeout)?));
         assert!(!c2.shares_connection(&small.agent_client(a2, timeout)?));
         assert!(t1.shares_connection(&small.table_client(a1, timeout)?));
@@ -478,7 +477,7 @@ mod tests {
         for idx in 0..model::cache::DEFAULT_SHARDS {
             assert!(agent_cache.shard_len(idx).unwrap() <= per_shard);
         }
-        let agent_count = default_pool.cache_len(PeerClientKind::Agent);
+        let agent_count = cache_len(&default_pool, PeerClientKind::Agent);
         assert!(agent_count > 0 && agent_count <= DEFAULT_PEER_CACHE_CAPACITY);
         Ok(())
     }
@@ -497,8 +496,8 @@ mod tests {
         let other_t5 = pool.table_client(other, t5)?;
 
         pool.evict_endpoint(target);
-        assert_eq!(pool.cache_len(PeerClientKind::Agent), 1);
-        assert_eq!(pool.cache_len(PeerClientKind::Table), 1);
+        assert_eq!(cache_len(&pool, PeerClientKind::Agent), 1);
+        assert_eq!(cache_len(&pool, PeerClientKind::Table), 1);
 
         assert!(other_a5.shares_connection(&pool.agent_client(other, t5)?));
         assert!(other_t5.shares_connection(&pool.table_client(other, t5)?));
@@ -518,7 +517,7 @@ mod tests {
         assert!(pool.agent_client(remote, Duration::from_secs(5)).is_err());
         assert!(pool.table_client(local, Duration::ZERO).is_err());
         assert!(pool.table_client(remote, Duration::from_secs(5)).is_err());
-        assert_eq!(pool.cache_len(PeerClientKind::Agent), 0);
-        assert_eq!(pool.cache_len(PeerClientKind::Table), 0);
+        assert_eq!(cache_len(&pool, PeerClientKind::Agent), 0);
+        assert_eq!(cache_len(&pool, PeerClientKind::Table), 0);
     }
 }

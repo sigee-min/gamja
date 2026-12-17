@@ -476,11 +476,6 @@ impl AgentPool {
         }
         Ok((*conn).clone())
     }
-
-    #[cfg(test)]
-    pub(in crate::client) fn peer_connection_cache_len(&self) -> usize {
-        self.inner.peer_connections.len()
-    }
 }
 
 fn select_primary(endpoints: &[AgentEndpoint]) -> Result<&AgentEndpoint> {

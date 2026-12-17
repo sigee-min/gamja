@@ -2,11 +2,10 @@
 
 use crate::{
     branch::{BranchId, BranchRef},
-    rpc_wire::{decode_rpc_wire, encode_rpc_wire},
     table::decision::BranchPlacement,
     unified_view::{CreateProjectionReq, DeleteProjectionReq, ProjectionId, ProjectionRef},
 };
-use model::{Result, binary::Magic};
+use model::binary::Magic;
 use serde::{Deserialize, Serialize};
 
 /// Canonical `:7000` RPC paths for read-only and read-write unified projection operations.
@@ -41,6 +40,18 @@ pub enum ProjectionRpcReq {
     DeleteBound(DeleteProjectionReq, u64),
 }
 
+impl ProjectionRpcReq {
+    /// Canonical `:7000` RPC route path for this operation.
+    pub const fn rpc_path(&self) -> &'static str {
+        match self {
+            Self::List | Self::Get(_) | Self::Origin(_) | Self::Inspect(_) => PATH_PROJECTION_READ,
+            Self::Create(_) | Self::Delete(_) | Self::CreateOverlay(..) | Self::DeleteBound(..) => {
+                PATH_PROJECTION_WRITE
+            }
+        }
+    }
+}
+
 /// Typed binary-framed reply returned by `/v1/projection/*`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ProjectionRpcResp {
@@ -52,20 +63,10 @@ pub enum ProjectionRpcResp {
     Inspect(Option<Box<MountedProjection>>),
 }
 
-pub fn encode_projection_rpc_req(req: &ProjectionRpcReq) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::ProjectionRpcWire, req)
-}
-
-pub fn decode_projection_rpc_req(bytes: &[u8]) -> Result<ProjectionRpcReq> {
-    decode_rpc_wire(Magic::ProjectionRpcWire, bytes)
-}
-
-pub fn encode_projection_rpc_resp(resp: &ProjectionRpcResp) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::ProjectionRpcWire, resp)
-}
-
-pub fn decode_projection_rpc_resp(bytes: &[u8]) -> Result<ProjectionRpcResp> {
-    decode_rpc_wire(Magic::ProjectionRpcWire, bytes)
+crate::define_rpc_wire_codec! {
+    magic: Magic::ProjectionRpcWire,
+    req: ProjectionRpcReq => (encode_projection_rpc_req, decode_projection_rpc_req),
+    resp: ProjectionRpcResp => (encode_projection_rpc_resp, decode_projection_rpc_resp),
 }
 
 #[cfg(test)]
