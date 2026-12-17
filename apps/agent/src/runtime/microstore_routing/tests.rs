@@ -863,7 +863,7 @@ fn multidisk_s3_cow_branch_object_router_resolves_per_dataset_shard() -> Result<
         branch_name: Some(branch_id.as_str().to_owned()),
         as_of_ms: None,
     };
-    let br_key = objects::encode_branch_object_key(&sel, "doc.txt")?;
+    let br_key = filesystem::objects::encode_branch_object_key(&sel, "doc.txt")?;
     branched.put_object_bytes(ds1, &br_key, b"branch-v2", ObjectCondition::Any, b"b2")?;
 
     // Main still reads main-v1; branch reads branch-v2.

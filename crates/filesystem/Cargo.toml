@@ -8,14 +8,13 @@ publish.workspace = true
 [dependencies]
 model = { path = "../model" }
 contracts = { path = "../contracts", features = ["object", "files"] }
-kv = { path="../kv" }
+volume = { path = "../volume" }
 getrandom.workspace = true
 blake3.workspace = true
 
 [dev-dependencies]
 contracts = { path = "../contracts", features = ["test-support"] }
 tempfile.workspace = true
-metadata = { path = "../metadata" }
 volume = { path = "../volume", features = ["test-fast-sync"] }
 
 [lints]

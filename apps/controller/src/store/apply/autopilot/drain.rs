@@ -55,7 +55,7 @@ fn format_epoch_advance_audit_detail(
 }
 
 pub(in crate::store::apply) fn apply_advance_cluster_epoch(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     failed_agents: Vec<ReplicaId>,
     reason: String,
@@ -203,7 +203,7 @@ pub(in crate::store::apply) fn apply_advance_cluster_epoch(
 }
 
 pub(in crate::store::apply) fn apply_record_promotion_audit(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     epoch: u64,
     promotions: Vec<GroupPromotionResult>,

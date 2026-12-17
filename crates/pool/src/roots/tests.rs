@@ -14,10 +14,10 @@ fn collect(source: &volume::Snapshot) -> Vec<RootReference> {
     roots
 }
 
-fn fs_db(pool: &Pool, dataset: DatasetId) -> kv::Database {
+fn fs_db(pool: &Pool, dataset: DatasetId) -> volume::kv::Database {
     let mut ns = b"filesystem/".to_vec();
     ns.extend(dataset.0.to_be_bytes());
-    kv::Database::raw(pool.raw_store(), &ns).unwrap()
+    volume::kv::Database::raw(pool.raw_store(), &ns).unwrap()
 }
 
 #[test]
@@ -74,9 +74,9 @@ fn fixed_roots_cover_namespaces_state_pointers_orphans_stages_decisions_and_page
     fs.remove(1, "file").unwrap();
     let db = fs_db(&pool, DatasetId(2));
     let (nodes, stages, decisions) = (
-        kv::TableDefinition::<u64, &[u8]>::new("nodes"),
-        kv::TableDefinition::<u64, &[u8]>::new("stages"),
-        kv::TableDefinition::<&[u8], &[u8]>::new("decisions"),
+        volume::kv::TableDefinition::<u64, &[u8]>::new("nodes"),
+        volume::kv::TableDefinition::<u64, &[u8]>::new("stages"),
+        volume::kv::TableDefinition::<&[u8], &[u8]>::new("decisions"),
     );
     let mut detached = db
         .begin_read()
@@ -248,7 +248,7 @@ fn root_visitor_stops_on_callback_error_and_fails_closed_on_corrupt_nodes_or_cat
     pool.filesystem(dataset, true).unwrap();
     let db999 = fs_db(&pool, dataset);
     let tx = db999.begin_write().unwrap();
-    tx.open_table(kv::TableDefinition::<&str, u64>::new("system"))
+    tx.open_table(volume::kv::TableDefinition::<&str, u64>::new("system"))
         .unwrap()
         .remove("export_lo")
         .unwrap();
@@ -259,7 +259,7 @@ fn root_visitor_stops_on_callback_error_and_fails_closed_on_corrupt_nodes_or_cat
 
     let db2 = fs_db(&pool, DatasetId(2));
     let tx = db2.begin_write().unwrap();
-    tx.open_table(kv::TableDefinition::<u64, &[u8]>::new("nodes"))
+    tx.open_table(volume::kv::TableDefinition::<u64, &[u8]>::new("nodes"))
         .unwrap()
         .insert(attrs, &vec![0; 4301][..])
         .unwrap();

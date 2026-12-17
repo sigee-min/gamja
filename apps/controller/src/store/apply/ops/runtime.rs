@@ -28,7 +28,7 @@ fn rebalance_throttle_ops_key(target: &str) -> Vec<u8> {
 }
 
 pub(super) fn apply_record_outbox_event(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     event: CloudEvent,
     created_at_ms: u64,
@@ -50,7 +50,7 @@ pub(super) fn apply_record_outbox_event(
 }
 
 pub(super) fn apply_set_scrub_iops(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     config: ScrubIopsLimitRecord,
     audit: AuditInput,
@@ -95,7 +95,7 @@ pub(super) fn apply_set_scrub_iops(
 }
 
 pub(super) fn apply_set_rebalance_throttle(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     config: RebalanceThrottleRecord,
     audit: AuditInput,

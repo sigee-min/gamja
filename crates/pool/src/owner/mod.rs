@@ -1,6 +1,6 @@
 use crate::blob::NativeBlob;
 use arc_swap::ArcSwapOption;
-use metadata::MetadataStore;
+use filesystem::metadata::MetadataStore;
 use model::{CachePadded, DatasetId, Error, Result};
 use parking_lot::RwLock;
 use std::{

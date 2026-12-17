@@ -66,4 +66,4 @@ pub use telemetry_ring::{
 };
 
 #[doc(hidden)]
-pub use kv::{clear_guarded_counter_failures, inject_next_guarded_counter_failure};
+pub use volume::kv::{clear_guarded_counter_failures, inject_next_guarded_counter_failure};

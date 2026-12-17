@@ -9,12 +9,24 @@ use std::{
     sync::Arc,
 };
 
-type CopyRange<B> =
-    fn(&B, &kv::Snapshot, &PreparedReceipt, u64, u64, &mut dyn Write) -> ::model::Result<()>;
+type CopyRange<B> = fn(
+    &B,
+    &volume::kv::Snapshot,
+    &PreparedReceipt,
+    u64,
+    u64,
+    &mut dyn Write,
+) -> ::model::Result<()>;
 type WholeBody<B> =
-    fn(&Arc<B>, kv::Snapshot, PreparedReceipt) -> ::model::Result<Box<dyn ReadBody>>;
-type FrameRange<B> =
-    fn(&B, &kv::Snapshot, &PreparedReceipt, u64, u64, &mut dyn FrameSink) -> ::model::Result<()>;
+    fn(&Arc<B>, volume::kv::Snapshot, PreparedReceipt) -> ::model::Result<Box<dyn ReadBody>>;
+type FrameRange<B> = fn(
+    &B,
+    &volume::kv::Snapshot,
+    &PreparedReceipt,
+    u64,
+    u64,
+    &mut dyn FrameSink,
+) -> ::model::Result<()>;
 
 pub(crate) struct NativeReads<B> {
     copy: CopyRange<B>,
@@ -31,7 +43,7 @@ pub struct PinnedObject {
 pub type NativeObjectHead = (FileAttributes, Option<ChunkId>, Vec<u8>);
 
 struct Body<B> {
-    transaction: kv::ReadTransaction,
+    transaction: volume::kv::ReadTransaction,
     blob: Arc<B>,
     copy: CopyRange<B>,
     frames: Option<FrameRange<B>>,
@@ -48,7 +60,7 @@ struct Body<B> {
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub(crate) fn projected_node_at(
         &self,
-        transaction: &kv::ReadTransaction,
+        transaction: &volume::kv::ReadTransaction,
         inode: u64,
         pending: Option<ApprovedView>,
     ) -> Result<(Node, Option<ApprovedView>)> {
@@ -59,7 +71,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 
     pub(crate) fn projected_node_ref_at(
         &self,
-        transaction: &kv::ReadTransaction,
+        transaction: &volume::kv::ReadTransaction,
         inode: u64,
         pending: Option<&ApprovedView>,
     ) -> Result<Node> {
@@ -71,7 +83,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// Read the file state supplied by the shared approval owner.
     pub fn read_approved_at(
         &self,
-        snapshot: kv::Snapshot,
+        snapshot: volume::kv::Snapshot,
         pending: Option<ApprovedView>,
         inode: u64,
         offset: u64,
@@ -86,7 +98,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 
     pub(crate) fn read_projected(
         &self,
-        transaction: kv::ReadTransaction,
+        transaction: volume::kv::ReadTransaction,
         node: Node,
         pending: Option<ApprovedView>,
         offset: u64,
@@ -185,7 +197,7 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
 
     fn object_node_at(
         &self,
-        transaction: &kv::ReadTransaction,
+        transaction: &volume::kv::ReadTransaction,
         validated_key: &str,
         pending: Option<ApprovedView>,
     ) -> Result<(Node, Option<ApprovedView>)> {
@@ -206,7 +218,7 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
 
     fn pin_body(
         &self,
-        transaction: kv::ReadTransaction,
+        transaction: volume::kv::ReadTransaction,
         node: &Node,
         native: &NativeReads<B>,
         pending: Option<ApprovedView>,
@@ -260,7 +272,7 @@ impl<B> Body<B> {
             ))
     }
 
-    fn snapshot(&self) -> &kv::Snapshot {
+    fn snapshot(&self) -> &volume::kv::Snapshot {
         self.transaction.native_snapshot()
     }
 

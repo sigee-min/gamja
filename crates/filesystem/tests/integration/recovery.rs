@@ -2,7 +2,7 @@ use crate::support::*;
 use contracts::BlobPort;
 use contracts::files::{FileKind, FileSetAttributes};
 use filesystem::FileSystem;
-use metadata::MetadataStore;
+use filesystem::metadata::MetadataStore;
 use model::{DatasetId, OperationDecision, OperationId, PreparedReceipt, Result};
 use std::{
     env, fs,
@@ -66,8 +66,10 @@ fn crash_worker() {
     let point = env::var("GAMJA_FS_CRASH_POINT").unwrap();
     let store = open_store(&root);
     let meta = Arc::new(
-        MetadataStore::open_database(kv::Database::raw(store.clone(), b"metadata").unwrap())
-            .unwrap(),
+        MetadataStore::open_database(
+            volume::kv::Database::raw(store.clone(), b"metadata").unwrap(),
+        )
+        .unwrap(),
     );
     let blob = Arc::new(BoundaryBlob {
         inner: TestBlob::new(&root),
@@ -75,7 +77,7 @@ fn crash_worker() {
         ready: root.join("ready"),
     });
     let fs = FileSystem::open_database(
-        kv::Database::raw(store, b"filesystem").unwrap(),
+        volume::kv::Database::raw(store, b"filesystem").unwrap(),
         DATASET,
         meta,
         blob,

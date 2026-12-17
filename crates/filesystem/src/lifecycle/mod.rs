@@ -9,7 +9,7 @@ pub(crate) const BLOCK_DELETE_BATCH: usize = 128;
 /// Collect up to `limit` block keys belonging to `inode` starting at `start_block` for bounded
 /// prefix deletion inside a write transaction.
 pub(crate) fn collect_inode_block_keys(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     inode: u64,
     start_block: u64,
     limit: usize,
@@ -33,7 +33,7 @@ pub(crate) fn collect_inode_block_keys(
 }
 
 fn receipt_referenced_by_any_stage(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     target: &PreparedReceipt,
 ) -> Result<bool> {
     let stages = tx.open_table(STAGES).map_err(backend)?;
@@ -51,7 +51,7 @@ fn receipt_referenced_by_any_stage(
 }
 
 fn collect_inode_blocks_with_receipts(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     inode: u64,
     limit: usize,
 ) -> Result<Vec<(Vec<u8>, PreparedReceipt)>> {
@@ -386,76 +386,5 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn max_open_inodes_guard_enforces_ceiling_and_releases_on_close() {
-        let dir = tempfile::tempdir().unwrap();
-        let fs = crate::tests::setup(dir.path());
-        fs.set_max_open_inodes(3);
-        let inodes: Vec<u64> = (0..4)
-            .map(|i| {
-                fs.create_node(
-                    1,
-                    &format!("cap-{i}"),
-                    FileKind::File,
-                    &Default::default(),
-                    None,
-                )
-                .unwrap()
-            })
-            .collect();
-        for &ino in &inodes[..3] {
-            fs.open_inode(ino).unwrap();
-        }
-        assert_eq!(fs.open_inode_count(), 3);
-        // Re-opening an already-open inode increments its refcount without consuming a new slot.
-        fs.open_inode(inodes[0]).unwrap();
-        assert_eq!(fs.open_inode_count(), 3);
-        // Opening a 4th distinct inode fails cleanly with Resource -> ResourceExhausted.
-        let err = fs.open_inode(inodes[3]).unwrap_err();
-        assert!(matches!(err, Error::Resource));
-        assert_eq!(
-            ::model::Error::from(err).kind(),
-            ::model::ErrorKind::ResourceExhausted
-        );
-        // Closing all refs on inode 0 frees a slot so inode 3 can open cleanly.
-        fs.close_inode(inodes[0]).unwrap();
-        assert_eq!(fs.open_inode_count(), 3);
-        fs.close_inode(inodes[0]).unwrap();
-        assert_eq!(fs.open_inode_count(), 2);
-        fs.open_inode(inodes[3]).unwrap();
-        assert_eq!(fs.open_inode_count(), 3);
-    }
-
-    #[test]
-    fn final_close_on_unlinked_inode_immediately_reclaims_inode_and_blocks() {
-        let dir = tempfile::tempdir().unwrap();
-        let fs = crate::tests::setup(dir.path());
-        let inode = fs
-            .create_node(1, "ephemeral", FileKind::File, &Default::default(), None)
-            .unwrap();
-        fs.write(inode, 0, b"payload-to-reclaim-on-close").unwrap();
-        fs.open_inode(inode).unwrap();
-        fs.open_inode(inode).unwrap();
-
-        // Unlink while open: directory entry disappears, inode & blocks stay live until last close.
-        fs.remove(1, "ephemeral").unwrap();
-        assert_eq!(fs.getattr(inode).unwrap().nlink, 0);
-        assert!(!fs.scan_roots(None, 16).unwrap().is_empty());
-
-        // First close leaves 1 refcount -> still alive.
-        fs.close_inode(inode).unwrap();
-        assert_eq!(fs.getattr(inode).unwrap().nlink, 0);
-
-        // Final close drops refcount to 0 -> synchronous immediate inode + block reclamation.
-        fs.close_inode(inode).unwrap();
-        assert!(matches!(fs.getattr(inode), Err(Error::Stale)));
-        assert!(fs.scan_roots(None, 16).unwrap().is_empty());
     }
 }

@@ -535,7 +535,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
         let open_be = |p: &pool::Pool, init: bool| -> Arc<dyn ObjectService> {
             if shared {
                 let fs = p.filesystem(DatasetId(1), init).unwrap();
-                Arc::new(objects::FileObjects::new(fs).unwrap())
+                Arc::new(filesystem::objects::FileObjects::new(fs).unwrap())
             } else {
                 p.offline_user_objects()
             }
@@ -595,7 +595,7 @@ async fn real_filesystem_shared_namespace_is_visible_in_both_directions() {
     let img = dir.path().join("pool.img");
     let pool = pool::Pool::create_image(img, 32 << 20, volume::Limits::default()).unwrap();
     let fs = pool.filesystem(DatasetId(1), true).unwrap();
-    let objs = Arc::new(objects::FileObjects::new(fs.clone()).unwrap());
+    let objs = Arc::new(filesystem::objects::FileObjects::new(fs.clone()).unwrap());
     let srv = Running::start(objs.clone(), &dir.path().join("gateway")).await;
 
     let h = [("content-type", "text/plain"), ("x-amz-meta-source", "s3")];

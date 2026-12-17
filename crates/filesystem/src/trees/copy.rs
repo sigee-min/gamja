@@ -389,11 +389,4 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             Ok(node.attrs)
         })
     }
-
-    #[cfg(test)]
-    pub(crate) fn stage_and_populate_for_test(&self, edit: &TreeEdit<'_>) -> Result<u64> {
-        let (root, source_attrs) = self.stage_copy_root(edit)?;
-        self.populate_staged_tree(root, &source_attrs, edit.recursive, &AtomicBool::new(false))?;
-        Ok(root)
-    }
 }

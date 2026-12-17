@@ -36,7 +36,7 @@ pub(in crate::store) fn quarantine_ops_key(principal_id: &str) -> Vec<u8> {
 }
 
 fn finalize_shield_tx(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     mut delta: SnapshotDelta,
     evt: CloudEvent,
@@ -64,7 +64,7 @@ fn finalize_shield_tx(
 }
 
 pub(super) fn increment_suspected_alerts_in_tx(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     delta: &mut SnapshotDelta,
 ) -> Result<()> {
     let mut tbl = tx.open_table(OPS_STATE)?;
@@ -81,7 +81,7 @@ pub(super) fn increment_suspected_alerts_in_tx(
 }
 
 pub(super) fn apply_shield_command(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
 ) -> ApplyResult {
@@ -113,7 +113,7 @@ pub(super) fn apply_shield_command(
 }
 
 fn apply_upsert_shield_policy(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     expected_policy_revision: u64,
     policy: ShieldPolicy,
@@ -163,7 +163,7 @@ fn apply_upsert_shield_policy(
 }
 
 fn apply_seal_worm_snapshot(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     lock: WormLockRecord,
     audit: AuditInput,
@@ -210,7 +210,7 @@ fn apply_seal_worm_snapshot(
 }
 
 fn apply_delete_worm_snapshot(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     lock_id: String,
     now_ms: u64,
@@ -258,7 +258,7 @@ fn apply_delete_worm_snapshot(
 }
 
 fn apply_restore_worm_snapshot(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     params: crate::store::commands::RestoreWormSnapshotCmd,
 ) -> ApplyResult {
@@ -303,7 +303,7 @@ fn apply_restore_worm_snapshot(
 }
 
 fn apply_quarantine_principal(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     record: QuarantinedPrincipal,
     audit: AuditInput,
@@ -341,7 +341,7 @@ fn apply_quarantine_principal(
 }
 
 fn apply_unquarantine_principal(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     principal_id: String,
     now_ms: u64,

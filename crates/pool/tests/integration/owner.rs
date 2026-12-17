@@ -120,7 +120,7 @@ fn drained_local_expansion_retains_identity_without_rehashing_existing_objects()
         (b"filesystem/".to_vec(), b"\x80pool/filesystem/".to_vec());
     namespace.extend(dataset.0.to_be_bytes());
     catalogue.extend(dataset.0.to_be_bytes());
-    let db = kv::Database::raw(
+    let db = volume::kv::Database::raw(
         pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
         &namespace,
     )
@@ -155,7 +155,7 @@ fn drained_local_expansion_retains_identity_without_rehashing_existing_objects()
         .unwrap();
     files.write(inode, 0, b"do not reset").unwrap();
     let export = files.export_id().unwrap();
-    let db = kv::Database::raw(
+    let db = volume::kv::Database::raw(
         pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
         &namespace,
     )

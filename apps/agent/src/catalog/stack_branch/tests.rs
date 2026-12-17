@@ -479,8 +479,8 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
         branch_name: Some(s3_member.branch_id.to_string()),
         as_of_ms: None,
     };
-    let br_doc = objects::encode_branch_object_key(&s3_sel, "doc.txt").unwrap();
-    let br_after = objects::encode_branch_object_key(&s3_sel, "after.txt").unwrap();
+    let br_doc = filesystem::objects::encode_branch_object_key(&s3_sel, "doc.txt").unwrap();
+    let br_after = filesystem::objects::encode_branch_object_key(&s3_sel, "after.txt").unwrap();
     assert_eq!(
         fx.read_object_bytes(bucket_ds, &br_doc).unwrap(),
         b"v1-before"
@@ -489,7 +489,7 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
         fx.objects.head_object(bucket_ds, &br_after),
         Err(Error::NotFound)
     ));
-    let br_prefix = objects::encode_branch_object_key(&s3_sel, "").unwrap();
+    let br_prefix = filesystem::objects::encode_branch_object_key(&s3_sel, "").unwrap();
     let br_list = fx
         .objects
         .list_objects(bucket_ds, &br_prefix, None, 32)
@@ -1261,7 +1261,7 @@ fn finding2_all_production_object_publication_paths_isolated_on_stack_branch() {
         as_of_ms: None,
     };
     let read_branch = |key: &str| {
-        let env = objects::encode_branch_object_key(&sel, key).unwrap();
+        let env = filesystem::objects::encode_branch_object_key(&sel, key).unwrap();
         fx.read_object_bytes(ds, &env).unwrap()
     };
     assert_eq!(read_branch("prep.txt"), b"prep-v1");
@@ -1410,7 +1410,7 @@ fn finding3_partial_anchor_crash_and_concurrent_main_writes_preserve_immutable_c
         checked_unanchored |= member.shard_id != anchored_shard_id;
         match member.service {
             MemberService::S3 => {
-                let key = objects::encode_branch_object_key(
+                let key = filesystem::objects::encode_branch_object_key(
                     &BranchSelector {
                         branch_name: Some(member.branch_id.to_string()),
                         as_of_ms: None,

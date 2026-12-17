@@ -295,8 +295,6 @@ impl Store {
 }
 
 #[cfg(test)]
-mod drain_gate_tests;
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{

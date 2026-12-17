@@ -87,7 +87,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
     pub(crate) fn lookup_at(
         &self,
-        tx: &kv::ReadTransaction,
+        tx: &volume::kv::ReadTransaction,
         parent: u64,
         name: &str,
     ) -> Result<u64> {

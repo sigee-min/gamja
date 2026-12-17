@@ -20,7 +20,7 @@ fn unchanged(meta: &RaftMeta) -> ApplyResult {
 // Resolve sequences from Raft state, never from a caller-supplied payload.
 // A lost reply or a new leader must resume the same batch before admitting more.
 pub(super) fn pin(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &RaftMeta,
     first: u64,
     ctx: ApplyContext<'_>,
@@ -65,7 +65,7 @@ pub(super) fn pin(
 }
 
 pub(super) fn complete(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     target: HookTarget,
     entry: Option<Box<HookDlqEntry<PinnedEvent>>>,
@@ -122,7 +122,7 @@ pub(super) fn complete(
 }
 
 pub(super) fn advance(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     seq: u64,
     ctx: ApplyContext<'_>,

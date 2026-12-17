@@ -32,7 +32,7 @@ impl PromotionRejection {
 /// Validates every promotion of a batch and returns the current group record of each one in
 /// request order, or the first rejection. Read-only: performs no writes.
 pub(super) fn validate_promotion_batch(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &RaftMeta,
     epoch: u64,
     promotions: &[GroupPromotionResult],

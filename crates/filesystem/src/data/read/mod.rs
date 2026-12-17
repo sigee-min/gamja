@@ -83,7 +83,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
     pub(crate) fn read_from_snapshot(
         &self,
-        tx: kv::ReadTransaction,
+        tx: volume::kv::ReadTransaction,
         node: Node,
         offset: u64,
         output: &mut [u8],
@@ -155,7 +155,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 }
 
 pub(crate) fn block_receipt(
-    table: &kv::ReadOnlyTable<&[u8], &[u8]>,
+    table: &volume::kv::ReadOnlyTable<&[u8], &[u8]>,
     inode: u64,
     block: u64,
 ) -> Result<Option<PreparedReceipt>> {

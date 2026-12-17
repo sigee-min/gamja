@@ -34,7 +34,7 @@ fn node_state_event_meta(state: NodeState) -> (EventSeverity, &'static str) {
 }
 
 pub(in crate::store::apply) fn apply_update_erasure_policy(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     update: ErasurePolicyUpdate,
     audit: AuditInput,
@@ -63,7 +63,7 @@ pub(in crate::store::apply) fn apply_update_erasure_policy(
 }
 
 pub(in crate::store::apply) fn apply_upsert_placement_policy(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     policy: PlacementPolicyRecord,
     audit: AuditInput,
@@ -79,7 +79,7 @@ pub(in crate::store::apply) fn apply_upsert_placement_policy(
 }
 
 fn persist_placement(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     policy: PlacementPolicyRecord,
     audit: AuditInput,
@@ -107,7 +107,7 @@ fn persist_placement(
 }
 
 pub(in crate::store::apply) fn apply_set_agents_state(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     updates: Vec<(ReplicaId, NodeState)>,
     audit: Option<AuditInput>,
@@ -182,7 +182,7 @@ pub(in crate::store::apply) fn apply_set_agents_state(
 }
 
 pub(in crate::store::apply) fn apply_admin_audit_and_state(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     audit: AuditInput,
     agent_state_update: Option<(ReplicaId, NodeState)>,

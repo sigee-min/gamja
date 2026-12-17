@@ -15,7 +15,7 @@ pub(super) fn command_digest(command: &ControllerCommand) -> Result<[u8; 32]> {
 }
 
 pub(super) fn apply_deduplicated_command(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     dedup: DeduplicatedCommand,
     ctx: ApplyContext<'_>,

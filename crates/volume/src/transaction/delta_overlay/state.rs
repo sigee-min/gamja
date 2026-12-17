@@ -271,11 +271,6 @@ impl DeltaOverlayState {
         self.active_charged + self.flushing.as_ref().map_or(0, |f| f.charged)
     }
 
-    #[cfg(test)]
-    pub(super) fn leased_bytes(&self) -> usize {
-        self.charged() + self.staging_lease.bytes()
-    }
-
     pub(super) fn pending_ops(&self) -> usize {
         self.active_unique_entries + self.flushing.as_ref().map_or(0, |f| f.unique_entries)
     }

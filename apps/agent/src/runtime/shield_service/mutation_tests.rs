@@ -378,7 +378,7 @@ fn production_stack_reports_quota_replays_shared_files_and_branch_writes() -> Re
         branch_name: Some("mutation/branch".into()),
         as_of_ms: None,
     };
-    let branch_key = objects::encode_branch_object_key(&branch, "branch-only")?;
+    let branch_key = filesystem::objects::encode_branch_object_key(&branch, "branch-only")?;
     let branch_created = put(
         objects,
         ds,
@@ -446,7 +446,7 @@ fn production_stack_classifies_branch_writes_by_visible_objects() -> Result<()> 
         branch_name: Some("mutation/inherited".into()),
         as_of_ms: None,
     };
-    let branch_key = objects::encode_branch_object_key(&branch, main_key)?;
+    let branch_key = filesystem::objects::encode_branch_object_key(&branch, main_key)?;
     assert_eq!(objects.head_object(ds, &branch_key)?.version, main.version);
     assert_eq!((fx.destructive_windows(), fx.alerts()), (0, 0));
 

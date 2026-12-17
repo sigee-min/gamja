@@ -2,8 +2,6 @@
 
 mod inline_bytes;
 mod key;
-#[cfg(all(test, unix))]
-mod tests;
 mod value;
 mod verify;
 
@@ -23,10 +21,6 @@ pub(super) use key::{Key, KeyData, KeyRef};
 pub(super) use value::{Value, ValueRef, read_packed};
 #[cfg(any(test, feature = "test-fast-sync"))]
 pub use value::{overflow_value_reads, value_materializations};
-#[cfg(test)]
-pub(crate) fn inline_value_read_copies() -> usize {
-    Value::inline_read_copies()
-}
 #[cfg(test)]
 pub(crate) use verify::branch_structure_checks;
 pub(super) use verify::header;

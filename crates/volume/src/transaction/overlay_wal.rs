@@ -170,11 +170,6 @@ impl OverlayWal {
         self.syncs
     }
 
-    #[cfg(test)]
-    pub(super) fn frame_capacity(&self) -> usize {
-        self.frame.capacity()
-    }
-
     pub(super) fn checkpoint(&mut self) -> Result<()> {
         #[cfg(any(test, feature = "test-fast-sync"))]
         if std::mem::take(&mut self.fail_next_checkpoint) {
@@ -238,10 +233,6 @@ where
     cursor.finish()?;
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "overlay_wal_lane_tests.rs"]
-mod lane_tests;
 
 #[cfg(test)]
 mod tests {

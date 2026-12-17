@@ -98,7 +98,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 }
 
 pub(super) fn whole_base(
-    tx: &kv::ReadTransaction,
+    tx: &volume::kv::ReadTransaction,
     node: &Node,
     dataset: DatasetId,
 ) -> Result<Option<::model::PreparedReceipt>> {
@@ -115,7 +115,7 @@ pub(super) fn whole_base(
     Ok(Some(receipt.clone()))
 }
 
-fn has_overlays(tx: &kv::ReadTransaction, inode: u64) -> Result<bool> {
+fn has_overlays(tx: &volume::kv::ReadTransaction, inode: u64) -> Result<bool> {
     use crate::format::{BLOCKS, backend, block_key};
     let table = tx.open_table(BLOCKS).map_err(backend)?;
     let from = block_key(inode, 0);

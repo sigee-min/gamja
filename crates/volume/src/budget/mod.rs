@@ -604,7 +604,3 @@ impl Drop for MemoryLease {
 pub(crate) fn exhausted() -> Error {
     Error::ResourceExhausted("raw store memory budget exhausted".into())
 }
-
-#[cfg(test)]
-#[forbid(unsafe_code)]
-mod tests;

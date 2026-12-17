@@ -2092,8 +2092,8 @@ fn verify_bucket_prefix(
     assert!(snap.get(&index)?.is_some());
     let raw = snap.get(&history)?.expect("retained preimage");
     assert_eq!(raw[0], contracts::branch_cow::OVERLAY_LIVE);
-    let objects::BranchObjectEntry::LiveReceipt { receipt, .. } =
-        objects::decode_branch_entry(&raw[1..])?
+    let filesystem::objects::BranchObjectEntry::LiveReceipt { receipt, .. } =
+        filesystem::objects::decode_branch_entry(&raw[1..])?
     else {
         panic!("missing retained object")
     };

@@ -40,19 +40,19 @@ impl FilesApproval for RuntimeFilesApproval {
         self.upgrade()?.require_healthy()
     }
 
-    fn capture_inode(&self, inode: u64) -> Result<(kv::Snapshot, Option<ApprovedView>)> {
+    fn capture_inode(&self, inode: u64) -> Result<(volume::kv::Snapshot, Option<ApprovedView>)> {
         let runtime = self.upgrade()?;
         runtime.require_healthy()?;
         runtime.bound.shared.files.capture(self.dataset, inode)
     }
 
-    fn capture_dataset(&self) -> Result<(kv::Snapshot, Option<ApprovedView>)> {
+    fn capture_dataset(&self) -> Result<(volume::kv::Snapshot, Option<ApprovedView>)> {
         let runtime = self.upgrade()?;
         runtime.require_healthy()?;
         runtime.bound.shared.files.capture_dataset(self.dataset)
     }
 
-    fn pending_dataset_count(&self) -> Result<(kv::Snapshot, u64)> {
+    fn pending_dataset_count(&self) -> Result<(volume::kv::Snapshot, u64)> {
         let runtime = self.upgrade()?;
         runtime.require_healthy()?;
         runtime

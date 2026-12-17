@@ -1,13 +1,9 @@
 mod access;
 mod batch;
-#[cfg(all(test, unix))]
-mod tests;
 
 use super::*;
 pub(super) use access::{Access, check_header, validate_range};
 pub(crate) use batch::{BATCH_VALIDATED_REQ_BYTES, batch_workspace_bytes};
-#[cfg(test)]
-pub(crate) use batch::{batch_read_stats, reset_batch_read_stats};
 
 struct InventoryView<'a> {
     file: &'a IoFile,

@@ -382,7 +382,8 @@ fn guide_history_reads_main_at_the_live_fork_timestamp() -> model::Result<()> {
     let raw = view
         .get(&branch_obj_key(ds, key)?)?
         .ok_or(model::Error::NotFound)?;
-    let receipt = objects::decode_branch_receipt(&raw)?.ok_or(model::Error::NotFound)?;
+    let receipt =
+        filesystem::objects::decode_branch_receipt(&raw)?.ok_or(model::Error::NotFound)?;
     let mut body = Vec::new();
     pool.blob()
         .read_range(&receipt, 0, receipt.logical_bytes, &mut body)?;

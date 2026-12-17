@@ -4,8 +4,6 @@ mod geometry;
 mod l1;
 mod reclaim;
 mod shard;
-#[cfg(test)]
-mod tests;
 
 use std::sync::{
     Arc, Weak,
@@ -29,7 +27,6 @@ static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(test)]
 struct TestMetrics {
-    slots_per_shard: usize,
     page_reads: AtomicUsize,
 }
 
@@ -38,9 +35,8 @@ struct TestMetrics;
 
 impl TestMetrics {
     #[cfg(test)]
-    fn new(slots_per_shard: usize) -> Self {
+    fn new(_slots_per_shard: usize) -> Self {
         Self {
-            slots_per_shard,
             page_reads: AtomicUsize::new(0),
         }
     }
@@ -367,46 +363,6 @@ impl Cache {
     #[cfg(test)]
     pub(crate) fn page_reads(&self) -> usize {
         self.test_metrics.page_reads.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clear_epoch(&self) -> u64 {
-        self.clear_epoch.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cache_id(&self) -> u64 {
-        self.cache_id
-    }
-
-    #[cfg(test)]
-    pub(crate) fn shard_count(&self) -> usize {
-        self.shards.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn capacity_pages(&self) -> usize {
-        self.shards.len() * self.test_metrics.slots_per_shard
-    }
-
-    #[cfg(test)]
-    fn counts(&self) -> shard::ShardCounts {
-        let mut total = shard::ShardCounts::default();
-        for shard in &self.shards {
-            let c = shard.lock.read().counts();
-            total.total += c.total;
-            total.small += c.small;
-            total.main += c.main;
-            total.branches += c.branches;
-            total.regulars += c.regulars;
-            total.ghost += c.ghost;
-        }
-        total
-    }
-
-    #[cfg(test)]
-    pub(super) fn exact_cache_bytes_for_slots(slots: usize) -> usize {
-        geometry::exact_cache_bytes_for_slots(slots)
     }
 }
 

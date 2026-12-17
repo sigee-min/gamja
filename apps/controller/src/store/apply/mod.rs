@@ -33,9 +33,9 @@ use super::{
 };
 use arc_swap::ArcSwap;
 use contracts::events::OutboxEventRecord;
-use kv::Database;
 use model::{Error, Result};
 use std::sync::Arc;
+use volume::kv::Database;
 
 impl ApplyOutcome {
     pub(super) fn rejected(
@@ -218,7 +218,7 @@ pub(super) fn apply_locked(
 }
 
 fn apply_command_in_tx(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
     ctx: ApplyContext<'_>,
@@ -247,7 +247,7 @@ fn apply_command_in_tx(
 }
 
 fn apply_control_command(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
     ctx: ApplyContext<'_>,
@@ -276,7 +276,7 @@ fn apply_control_command(
 }
 
 fn apply_topology_command(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
 ) -> ApplyResult {

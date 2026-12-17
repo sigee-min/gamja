@@ -59,8 +59,8 @@ pub fn visit_objects_extent_roots(source: &Snapshot, sink: &mut dyn ExtentRootSi
         emit_receipt_extents(source, ExtentRootDomain::Objects, root, sink)
     })?;
     for ns in [b"metadata".as_slice(), b"system_metadata".as_slice()] {
-        let tx = kv::Database::read_from_snapshot(source.try_clone()?, ns)?;
-        metadata::visit_snapshot_receipts(&tx, &mut |receipt| {
+        let tx = volume::kv::Database::read_from_snapshot(source.try_clone()?, ns)?;
+        filesystem::metadata::visit_snapshot_receipts(&tx, &mut |receipt| {
             emit_receipt_extents(
                 source,
                 ExtentRootDomain::Objects,
@@ -71,7 +71,7 @@ pub fn visit_objects_extent_roots(source: &Snapshot, sink: &mut dyn ExtentRootSi
                 sink,
             )
         })?;
-        metadata::visit_snapshot_outbox_receipts(&tx, &mut |receipt| {
+        filesystem::metadata::visit_snapshot_outbox_receipts(&tx, &mut |receipt| {
             emit_receipt_extents(
                 source,
                 ExtentRootDomain::Objects,

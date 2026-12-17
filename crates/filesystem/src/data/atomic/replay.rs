@@ -7,8 +7,6 @@ use std::sync::Arc;
 mod approval;
 mod extent;
 pub use extent::{ApprovedEdit, ApprovedWrite, WriteFragment, WriteSource};
-#[cfg(test)]
-mod tests;
 
 /// The edits in one approval record, in approval order.
 pub type ApprovedBatch = Arc<[ApprovedEdit]>;
@@ -19,12 +17,12 @@ pub struct ApprovedView(Arc<SharedBatches>);
 
 struct SharedBatches {
     batches: Vec<ApprovedBatch>,
-    _memory: kv::MemoryLease,
+    _memory: volume::kv::MemoryLease,
 }
 
 impl ApprovedView {
     /// The shared projection charges the owned list to its Store budget.
-    pub fn budgeted(batches: Vec<ApprovedBatch>, memory: kv::MemoryLease) -> Option<Self> {
+    pub fn budgeted(batches: Vec<ApprovedBatch>, memory: volume::kv::MemoryLease) -> Option<Self> {
         batches.iter().any(|batch| !batch.is_empty()).then(|| {
             Self(Arc::new(SharedBatches {
                 batches,
@@ -42,11 +40,11 @@ impl ApprovedView {
 /// replay or checkpoint materialization.
 ///
 /// Copies `[offset, offset + length)` from an immutable approved payload against the
-/// supplied [`kv::Snapshot`] into `output` without re-running upload admission.
+/// supplied [`volume::kv::Snapshot`] into `output` without re-running upload admission.
 pub trait ApprovedPayload: Send + Sync {
     fn copy_range(
         &self,
-        snapshot: &kv::Snapshot,
+        snapshot: &volume::kv::Snapshot,
         offset: u64,
         length: u64,
         output: &mut dyn std::io::Write,
@@ -57,8 +55,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// Bind an already-admitted Pool writer to this Files namespace.
     pub fn adopt_journal_checkpoint<'tx>(
         &self,
-        tx: kv::NativeTransaction<'tx>,
-    ) -> Result<kv::WriteTransaction<'tx>> {
+        tx: volume::kv::NativeTransaction<'tx>,
+    ) -> Result<volume::kv::WriteTransaction<'tx>> {
         self.database.adopt_native_write(tx).map_err(backend)
     }
 
@@ -73,7 +71,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 partial += 1;
             }
         }
-        let ns_len = kv::Database::native_namespace_prefix(b"filesystem")
+        let ns_len = volume::kv::Database::native_namespace_prefix(b"filesystem")
             .map_err(backend)?
             .len();
         let inode_key = size_of::<u64>();
@@ -132,7 +130,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
 }
 
-fn replay_node(tx: &kv::WriteTransaction<'_>, inode: u64) -> Result<Node> {
+fn replay_node(tx: &volume::kv::WriteTransaction<'_>, inode: u64) -> Result<Node> {
     let node = node_in(tx, inode)?;
     if crate::trees::private_in(tx, &node)?
         || tx

@@ -8,15 +8,15 @@ use std::ops::Bound;
 /// Directory names and object metadata selected from one native root.
 pub struct NativeListing<'a, M, B> {
     files: &'a FileSystem<M, B>,
-    transaction: kv::ReadTransaction,
-    entries: kv::ReadOnlyTable<&'static [u8], &'static [u8]>,
+    transaction: volume::kv::ReadTransaction,
+    entries: volume::kv::ReadOnlyTable<&'static [u8], &'static [u8]>,
     pending: Option<ApprovedView>,
 }
 
 /// An inode selected from a listing view. Its metadata uses that same root.
 pub struct NativeListingNode<'a> {
     node: Node,
-    transaction: &'a kv::ReadTransaction,
+    transaction: &'a volume::kv::ReadTransaction,
 }
 
 impl NativeListingNode<'_> {

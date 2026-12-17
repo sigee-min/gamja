@@ -82,27 +82,6 @@ impl IoFile {
         }
     }
 
-    #[cfg(test)]
-    pub fn from_directory(file: File, directory: &Self) -> Result<Self> {
-        let backing_id = backing_id(&file);
-        let queue = if backing_id.is_some() && backing_id == directory.backing_id {
-            directory.queue.clone()
-        } else {
-            let queue = DeviceQueue::for_domain(domain(backing_id));
-            if let Some(limits) = directory.queue.limits() {
-                queue.enable(limits)?;
-            }
-            queue
-        };
-        Ok(Self {
-            file: Arc::new(file),
-            queue,
-            lock_guard: None,
-            window: None,
-            backing_id,
-        })
-    }
-
     pub(crate) fn with_window(&self, base_offset: u64, window_len: u64) -> Result<Self> {
         if window_len == 0 || base_offset.checked_add(window_len).is_none() {
             return Err(crate::Error::InvalidArgument(

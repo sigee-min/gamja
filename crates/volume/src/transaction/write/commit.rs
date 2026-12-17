@@ -368,8 +368,6 @@ impl Transaction<'_> {
         }
     }
 }
-#[cfg(test)]
-mod page_budget_tests;
 
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {

@@ -128,7 +128,7 @@ enum ReplaceTargetOutcome {
 /// Returns `Ok(None)` for no-op renames (same entry or same inode) that need no commit,
 /// or `Ok(Some((replaced_inode, freed_bytes)))` when `tx` must be committed.
 fn apply_rename_tx(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     spec: &RenameSpec<'_>,
     retired_bytes: u64,
 ) -> Result<Option<(Option<u64>, u64)>> {
@@ -164,7 +164,7 @@ fn apply_rename_tx(
 }
 
 fn ensure_not_descendant_dir(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     target_parent: u64,
     inode: u64,
 ) -> Result<()> {
@@ -185,7 +185,7 @@ fn ensure_not_descendant_dir(
 }
 
 fn ensure_source_not_under_target(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     source_parent: u64,
     other: u64,
 ) -> Result<()> {
@@ -204,7 +204,7 @@ fn ensure_source_not_under_target(
 }
 
 fn replace_existing_target(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     spec: &RenameSpec<'_>,
     node: &Node,
     to: &mut Node,
@@ -258,7 +258,7 @@ fn replace_existing_target(
 }
 
 fn move_entry_and_save_dirs(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     spec: &RenameSpec<'_>,
     cookie: u64,
     node: &mut Node,

@@ -24,7 +24,7 @@ pub(super) struct FlipDirectoryInput {
 }
 
 fn split_groups(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     op: &TableSplitOp,
     dir: &PartitionDirectorySnapshot,
 ) -> ApplyResult<Option<[ReplicaGroupRecord; 2]>> {
@@ -99,7 +99,7 @@ fn split_groups(
 }
 
 pub(super) fn apply_begin_table_split(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     op: TableSplitOp,
 ) -> ApplyResult {
@@ -183,7 +183,7 @@ pub(super) fn apply_begin_table_split(
 }
 
 pub(super) fn apply_split_transition(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     table_id: TableId,
     op_id: u64,
@@ -269,7 +269,7 @@ pub(super) fn apply_split_transition(
 }
 
 pub(super) fn apply_complete_table_split(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     table_id: TableId,
     op_id: u64,
@@ -325,7 +325,7 @@ pub(super) fn apply_complete_table_split(
 }
 
 pub(super) fn apply_flip_partition_directory(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     input: FlipDirectoryInput,
 ) -> ApplyResult {

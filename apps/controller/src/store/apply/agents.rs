@@ -30,7 +30,7 @@ fn agent_record_limit() -> u64 {
 }
 
 pub(super) fn apply_upsert_agent(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     mut record: Box<AgentRecord>,
     clear_fence: bool,
@@ -95,7 +95,7 @@ pub(super) fn apply_upsert_agent(
 }
 
 pub(super) fn apply_commit_failover_update(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     group_update: Option<ReplicaGroupRecord>,
     agent_updates: Vec<AgentRoleUpdate>,
@@ -126,7 +126,7 @@ pub(super) fn apply_commit_failover_update(
 }
 
 pub(super) fn apply_restore_group_quorum(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: RestoreGroupQuorumCmd,
 ) -> ApplyResult {
@@ -184,7 +184,7 @@ pub(super) fn apply_restore_group_quorum(
 
 /// Reconcile Tier 1 replica group registration and prevent stale-term Primary hijack.
 fn reconcile_agent_replica_group(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     record: &mut AgentRecord,
     delta: &mut SnapshotDelta,
 ) -> model::Result<()> {
@@ -216,7 +216,7 @@ fn reconcile_agent_replica_group(
 }
 
 fn load_replica_group(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     gid: ReplicaGroupId,
 ) -> model::Result<Option<ReplicaGroupRecord>> {
     let grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
@@ -224,7 +224,7 @@ fn load_replica_group(
 }
 
 fn persist_replica_group(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     delta: &mut SnapshotDelta,
     group: ReplicaGroupRecord,
 ) -> model::Result<()> {
@@ -234,7 +234,7 @@ fn persist_replica_group(
 }
 
 fn reconcile_existing_replica_group(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     mut grp: ReplicaGroupRecord,
     reported_term: AuthorityTerm,
     record: &mut AgentRecord,
@@ -260,7 +260,7 @@ fn ensure_group_member(grp: &mut ReplicaGroupRecord, replica_id: ReplicaId) -> b
 }
 
 fn reconcile_primary_claim(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     grp: &mut ReplicaGroupRecord,
     reported_term: AuthorityTerm,
     record: &mut AgentRecord,
@@ -304,7 +304,10 @@ fn fence_stale_primary(record: &mut AgentRecord) {
     record.node_state = NodeState::Fenced;
 }
 
-fn is_agent_follower(tx: &kv::WriteTransaction<'_>, replica_id: ReplicaId) -> model::Result<bool> {
+fn is_agent_follower(
+    tx: &volume::kv::WriteTransaction<'_>,
+    replica_id: ReplicaId,
+) -> model::Result<bool> {
     let agents_tbl = tx.open_table(AGENTS_TABLE.def())?;
     Ok(AGENTS_TABLE
         .get_from(&agents_tbl, replica_id.as_bytes().as_slice())?
@@ -312,7 +315,7 @@ fn is_agent_follower(tx: &kv::WriteTransaction<'_>, replica_id: ReplicaId) -> mo
 }
 
 fn bootstrap_replica_group(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     gid: ReplicaGroupId,
     reported_term: AuthorityTerm,
     record: &AgentRecord,
@@ -334,7 +337,7 @@ fn bootstrap_replica_group(
 
 /// Gather any Followers for `gid` that already sent heartbeats before the Primary finished booting.
 fn collect_group_members(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     gid: ReplicaGroupId,
     leader_id: ReplicaId,
 ) -> model::Result<Vec<ReplicaId>> {
@@ -358,7 +361,7 @@ fn collect_group_members(
 }
 
 fn emit_agent_state_change_event(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     delta: &mut SnapshotDelta,
     prev: NodeState,
@@ -401,7 +404,7 @@ fn emit_agent_state_change_event(
 }
 
 fn apply_agent_role_updates(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     delta: &mut SnapshotDelta,
     agent_updates: Vec<AgentRoleUpdate>,
 ) -> model::Result<()> {
@@ -448,7 +451,7 @@ fn apply_role_update_to_record(rec: &mut AgentRecord, upd: &AgentRoleUpdate) {
 }
 
 fn record_failover_audit(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     delta: &mut SnapshotDelta,
     failover_group: Option<&ReplicaGroupRecord>,

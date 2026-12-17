@@ -7,7 +7,7 @@ use crate::store::{
 use contracts::controller::ReplicaGroupRecord;
 
 pub(super) fn apply_upsert_replica_group(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     record: ReplicaGroupRecord,
 ) -> ApplyResult {

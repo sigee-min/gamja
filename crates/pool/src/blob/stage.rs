@@ -24,7 +24,7 @@ pub struct Cleanup {
 }
 
 pub(crate) fn transaction_stage(
-    tx: &mut dyn kv::RawKv,
+    tx: &mut dyn volume::kv::RawKv,
     dataset: DatasetId,
     operation: OperationId,
 ) -> Result<Option<Stage>> {

@@ -295,12 +295,6 @@ impl Store {
         Ok(state.wal.syncs())
     }
 
-    #[cfg(test)]
-    pub(in crate::transaction) fn overlay_wal_frame_capacity(&self) -> Result<usize> {
-        let state = self.inner.delta_overlay.lock_state(&self.inner)?;
-        Ok(state.wal.frame_capacity())
-    }
-
     pub(super) fn commit_overlay_epoch(
         &self,
         ops: &[KvOp<'_>],

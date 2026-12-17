@@ -116,14 +116,14 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
             .0;
         let mut namespace = b"filesystem/".to_vec();
         namespace.extend(2u64.to_be_bytes());
-        let db = kv::Database::raw(
+        let db = volume::kv::Database::raw(
             pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
             &namespace,
         )
         .unwrap();
         let (nodes, stages) = (
-            kv::TableDefinition::<u64, &[u8]>::new("nodes"),
-            kv::TableDefinition::<u64, &[u8]>::new("stages"),
+            volume::kv::TableDefinition::<u64, &[u8]>::new("nodes"),
+            volume::kv::TableDefinition::<u64, &[u8]>::new("stages"),
         );
         let mut found = None;
         filesystem::roots::visit_snapshot_receipts(

@@ -16,9 +16,9 @@ use crate::store::{
 use contracts::table::{
     MAX_PLATFORM_TABLE_IDS, PlatformTableIdRecord, TableId, TableIdCatalog, TableIdReservation,
 };
-use kv::Table;
 use model::Error;
 use std::collections::BTreeMap;
+use volume::kv::Table;
 
 type KvTable<'a, 'b> = Table<'a, 'b, &'static [u8], &'static [u8]>;
 
@@ -96,7 +96,7 @@ fn decide_batch(
 }
 
 pub(super) fn apply_reserve_platform_table_ids(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     records: Vec<PlatformTableIdRecord>,
     audit: Option<AuditInput>,
