@@ -165,8 +165,9 @@ impl TableEngine {
         let frontier = pins.table_writer();
         let merge_preimage = wtx.merge_preimage.take();
         let mut current = self.validate_and_release_snapshot(ctx, &mut wtx)?;
-        let capture = current.may_contain_prefix(branch::keys::PIN)
-            || current.may_contain_prefix(branch::keys::TS);
+        let capture = Self::write_targets_require_cow_history(&wtx)
+            && (current.may_contain_prefix(branch::keys::PIN)
+                || current.may_contain_prefix(branch::keys::TS));
         let history = if capture {
             // A peer may have advanced the floor since validation. Release
             // the read permit before waiting, retaining both publication

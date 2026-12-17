@@ -30,11 +30,11 @@ use crate::{
 };
 use contracts::table::{
     AbortTransactReq, CommitTransactReq, MAX_PLATFORM_ITEM_BYTES, PartitionId, PrepareTransactReq,
-    PrepareTransactResp, TableConflict, TableId, TransactId, TransactWriteReq, TransactWriteResp,
-    hash_transact_write_req_with_limit,
+    PrepareTransactResp, TableConflict, TableId, TableSchema, TransactId, TransactWriteReq,
+    TransactWriteResp, hash_transact_write_req_with_limit,
 };
 use model::{Error, Result};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// Default 2PC prepared-item lock lease TTL (30 seconds).
 pub const DEFAULT_2PC_LOCK_TTL_MS: u64 = 30_000;
@@ -189,8 +189,8 @@ impl TableEngine {
         let table_ids: Vec<TableId> = req.items.iter().map(|action| action.table_id()).collect();
         let result = self
             .execute_write_tx_multi(&table_ids, primary_tid, &primary_ctx, |tx| {
-                self.limit_table_write_ops(tx)?;
                 let now_ms = (self.now_ms)();
+                let mut expired_gc_token = None;
                 if let Some((token, tk, req_digest)) = &token_entry
                     && let Some((stored_digest, ts)) = tx.with_value(tk, decode_token_record)?
                 {
@@ -200,14 +200,23 @@ impl TableEngine {
                         return Ok(ts);
                     }
                     // Token window (10 minutes) elapsed: retire stale GC key and allow clean reuse.
-                    tx.delete(&gc_token_key(expires_at_ms, token)?)?;
+                    expired_gc_token = Some(gc_token_key(expires_at_ms, token)?);
+                }
+
+                let schemas: Vec<Arc<TableSchema>> = req
+                    .items
+                    .iter()
+                    .map(|action| self.get_table_schema_for_write(tx, action.table_id()))
+                    .collect::<Result<_>>()?;
+                self.limit_table_write_ops(tx, schemas.iter().map(Arc::as_ref))?;
+                if let Some(gc_key) = expired_gc_token {
+                    tx.delete(&gc_key)?;
                 }
 
                 let mut seen_row_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
-                for action in &req.items {
+                for (action, schema) in req.items.iter().zip(&schemas) {
                     let table_id = action.table_id();
-                    let schema = self.get_table_schema_for_write(tx, table_id)?;
-                    let key = extract_action_key(action, &schema)?;
+                    let key = extract_action_key(action, schema)?;
                     let r_key = keys::row_key(table_id, &key)?;
                     if seen_row_keys.contains(&r_key) {
                         return Err(Error::InvalidArgument(
@@ -221,14 +230,14 @@ impl TableEngine {
                         tx.guard_before(deadline, &r_key)?;
                     }
                     seen_row_keys.insert(r_key);
-                    let image = plan_action(action, &schema, &key, old.logical_item())?;
+                    let image = plan_action(action, schema, &key, old.logical_item())?;
                     PlannedAction {
                         action,
                         update_image: image.as_ref(),
                         key: &key,
                         old: &old,
                     }
-                    .project(tx, &schema, self.default_partition_id, now_ms)?;
+                    .project(tx, schema, self.default_partition_id, now_ms)?;
                 }
 
                 if let Some((token, tk, req_digest)) = &token_entry {
@@ -376,9 +385,9 @@ impl TableEngine {
             )?;
             // At commit the lock, record and GC entry are live, even though
             // the prepare snapshot still sees absence for all three keys.
-            let mut sizes = self.prepare_history_sizes(tx)?;
+            let mut sizes = self.prepare_history_sizes(tx, [schema.as_ref()])?;
             tx.probe_empty_overlay(|probe| {
-                self.limit_table_write_ops(probe)?;
+                self.limit_table_write_ops(probe, [schema.as_ref()])?;
                 plan.project(probe, &schema, req.partition_id, now_ms)?;
                 stage_decision(probe, &record, &rec_key, true, now_ms)?;
                 self.validate_batch_write_bytes(probe, &mut sizes, false)

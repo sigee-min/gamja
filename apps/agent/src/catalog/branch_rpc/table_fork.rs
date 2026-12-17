@@ -95,6 +95,7 @@ impl AgentBranchRpc {
         req: &CreateBranchReq,
         table: &str,
     ) -> Result<BranchRef> {
+        self.branch_router.check_table_branchable(table)?;
         let Some(binding) = self.fork_binding(table)? else {
             return self.branch_router.create_branch(req);
         };
@@ -256,6 +257,7 @@ impl AgentBranchRpc {
         let store = rt.branch_store();
         match (&req.op, hold.phase) {
             (TableForkOp::Create(create) | TableForkOp::Verify(create), BranchPhase::Creating) => {
+                schema.require_branchable()?;
                 if create.branch_id.as_str() != hold.branch
                     || !matches!(&create.scope,BranchScope::Table(name) if *name==schema.name)
                     || self

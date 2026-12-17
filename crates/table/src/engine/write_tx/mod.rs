@@ -30,7 +30,7 @@ use crate::engine::hybrid::{
 };
 use contracts::{
     slab::{ExtentPtr, SlabPort, StagedExtents},
-    table::{TABLE_KEY_PREFIX, TableConflict, TableId},
+    table::{TABLE_KEY_PREFIX, TableConflict, TableHistoryClass, TableId, TableSchema},
 };
 use model::{Error, Result};
 #[cfg(test)]
@@ -68,6 +68,49 @@ impl StagedValue {
     }
 }
 
+/// Resolved [`TableHistoryClass`] entries observed on this transaction's snapshot.
+/// Uses an inline slot for the common single-table case so no heap allocation occurs.
+#[derive(Clone, Default)]
+struct TxHistoryClasses {
+    first: Option<(TableId, TableHistoryClass)>,
+    rest: Vec<(TableId, TableHistoryClass)>,
+}
+
+impl TxHistoryClasses {
+    fn clear(&mut self) {
+        self.first = None;
+        self.rest.clear();
+    }
+
+    fn record(&mut self, table_id: TableId, class: TableHistoryClass) {
+        if let Some((id, existing)) = &mut self.first {
+            if *id == table_id {
+                *existing = class;
+                return;
+            }
+        } else {
+            self.first = Some((table_id, class));
+            return;
+        }
+        if let Some((_, existing)) = self.rest.iter_mut().find(|(id, _)| *id == table_id) {
+            *existing = class;
+        } else {
+            self.rest.push((table_id, class));
+        }
+    }
+
+    fn get(&self, table_id: TableId) -> Option<TableHistoryClass> {
+        if let Some((id, class)) = self.first
+            && id == table_id
+        {
+            return Some(class);
+        }
+        self.rest
+            .iter()
+            .find_map(|&(id, class)| (id == table_id).then_some(class))
+    }
+}
+
 /// In-transaction KV overlay reading from an immutable `volume::Snapshot` and staging
 /// `\x82tbl/` puts and deletes for atomic commit via `DurabilityBridge::commit_kv_ops`
 /// or `Store::commit_kv_ops`.
@@ -84,6 +127,7 @@ pub struct TableWriteTx {
     tx_ops: usize,
     table_op_limit: Option<usize>,
     sizing_only: bool,
+    history_classes: TxHistoryClasses,
     hybrid_extent_added: u64,
     hybrid_extent_removed: u64,
     touched_vec_deltas: Vec<(TableId, u32)>,
@@ -134,6 +178,7 @@ impl TableWriteTx {
             tx_ops: 0,
             table_op_limit: None,
             sizing_only: false,
+            history_classes: TxHistoryClasses::default(),
             hybrid_extent_added: 0,
             hybrid_extent_removed: 0,
             touched_vec_deltas: Vec::new(),
@@ -266,6 +311,7 @@ impl TableWriteTx {
         let mut probe = Self::new(snapshot, Arc::clone(&self.slab_port));
         probe.table_op_limit = self.table_op_limit;
         probe.sizing_only = true;
+        probe.history_classes = self.history_classes.clone();
         probe.staged_extents.bridge = self.staged_extents.bridge.clone();
         let result = f(&mut probe);
         self.snapshot = probe.snapshot.take();
@@ -512,6 +558,30 @@ impl TableWriteTx {
     pub(crate) fn delete_owned(&mut self, key: Vec<u8>) -> Result<()> {
         validate_table_key(&key)?;
         self.stage_entry_owned(key, StagedValue::Delete, None)
+    }
+
+    pub(in crate::engine) fn clear_history_classes(&mut self) {
+        self.history_classes.clear();
+    }
+
+    pub(in crate::engine) fn record_history_class(
+        &mut self,
+        table_id: TableId,
+        class: TableHistoryClass,
+    ) {
+        self.history_classes.record(table_id, class);
+    }
+
+    pub(in crate::engine) fn record_table_schema(&mut self, schema: &TableSchema) {
+        self.history_classes
+            .record(schema.id, schema.history_class());
+    }
+
+    pub(in crate::engine) fn table_history_class(
+        &self,
+        table_id: TableId,
+    ) -> Option<TableHistoryClass> {
+        self.history_classes.get(table_id)
     }
 
     pub(crate) fn set_table_op_limit(&mut self, limit: usize) {

@@ -15,8 +15,19 @@ pub const PLATFORM_TABLE_PREFIX: &str = "_gamja.";
 /// Maximum number of tables accepted by a single `EnsurePlatformTables` request.
 pub const MAX_ENSURE_PLATFORM_TABLES: usize = 64;
 
+/// CoW branching and historical view eligibility class for a table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TableHistoryClass {
+    /// Table participates in CoW branches, forks, and `as_of` historical views.
+    Branchable,
+    /// Control-plane coordination/registry/decision table: forks and `as_of`
+    /// historical views are rejected, so main writes targeting only this class
+    /// incur no CoW history obligation.
+    NonBranchable,
+}
+
 macro_rules! services {
-    ($($variant:ident $name:literal $tag:literal $batch:tt $rows:tt)*) => {
+    ($($variant:ident $name:literal $tag:literal $history:ident $batch:tt $rows:tt)*) => {
         /// Canonical owning platform service for a platform-managed system table.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         pub enum PlatformService {
@@ -30,6 +41,10 @@ macro_rules! services {
                 match self { $(Self::$variant => $name,)* }
             }
 
+            pub const fn history_class(self) -> TableHistoryClass {
+                match self { $(Self::$variant => TableHistoryClass::$history,)* }
+            }
+
             pub fn parse(raw: &str) -> Result<Self> {
                 match raw {
                     $($name => Ok(Self::$variant),)*
@@ -37,6 +52,15 @@ macro_rules! services {
                         format!("unknown platform service '{raw}'").into(),
                     )),
                 }
+            }
+
+            pub fn from_platform_table_name(name: &str) -> Option<Self> {
+                let rest = name.strip_prefix(PLATFORM_TABLE_PREFIX)?;
+                let (service, suffix) = rest.split_once('.')?;
+                if suffix.is_empty() {
+                    return None;
+                }
+                Self::parse(service).ok()
             }
 
             pub(crate) const fn to_tag(self) -> u8 {
@@ -69,6 +93,37 @@ pub enum TableOwnership {
     PlatformManaged {
         service: PlatformService,
     },
+}
+
+impl TableOwnership {
+    /// Returns the authoritative CoW history/branching class for tables with this ownership.
+    #[inline]
+    pub const fn history_class(self) -> TableHistoryClass {
+        match self {
+            Self::User => TableHistoryClass::Branchable,
+            Self::PlatformManaged { service } => service.history_class(),
+        }
+    }
+}
+
+/// Enforce the canonical branchability rule for a `BranchScope::Table(target)` fork.
+///
+/// When `schema` is resolved, its typed [`TableSchema::history_class`] is authoritative.
+/// When no schema exists yet, reject reserved platform table targets whose owning
+/// service is [`TableHistoryClass::NonBranchable`] so a fork cannot be pre-created
+/// before `ensure_platform_tables`.
+pub fn require_branchable_table_target(schema: Option<&TableSchema>, target: &str) -> Result<()> {
+    if let Some(schema) = schema {
+        return schema.require_branchable();
+    }
+    if let Some(service) = PlatformService::from_platform_table_name(target)
+        && service.history_class() != TableHistoryClass::Branchable
+    {
+        return Err(Error::InvalidArgument(
+            format!("table '{target}' does not support branching or historical views").into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Returns `true` when `name` uses the reserved `_gamja.` platform table namespace prefix.

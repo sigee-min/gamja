@@ -848,3 +848,456 @@ fn table_timestamp_only_as_of_read_survives_prune_and_reopen() -> model::Result<
     );
     Ok(())
 }
+
+#[test]
+fn platform_table_deadline_tx_succeeds_alongside_active_user_branch() -> model::Result<()> {
+    use contracts::table::{
+        ConditionExpr, GetItemReq, KeyScalar, PlatformTableEnsurePort, PutItemReq, QueryReq,
+        ReturnValues, ScanReq, TableKey, TablePort, TransactWriteAction, TransactWriteReq,
+        platform_specs::{TX_PENDING_ID, stack_registry_spec, tx_decisions_spec},
+    };
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = open_store(&dir.path().join("platform_branch.img"));
+    let engine = TableEngine::new_for_test(store.clone());
+
+    let user_tid = TableId(701);
+    engine.create_table(&simple_schema(user_tid, "orders", "pk", true))?;
+    let mut seed = Item::new();
+    seed.insert("pk".into(), AttributeValue::S("p1".into()));
+    seed.insert("sk".into(), AttributeValue::N("1".into()));
+    seed.insert("body".into(), AttributeValue::S("seed".into()));
+    put(&engine, user_tid, seed)?;
+
+    let ensured =
+        engine.ensure_platform_tables(&contracts::table::EnsurePlatformTablesRequest {
+            tables: vec![stack_registry_spec(), tx_decisions_spec()],
+        })?;
+    let plat_tid = ensured.tables[0].table_id;
+    let decision_tid = ensured.tables[1].table_id;
+
+    // Creating a branch on the user table installs a branch pin in the shared store.
+    create_branch_meta(&store, "pr-1", None, "orders", None, 1_000);
+
+    // Deadline-guarded conditional writes to a non-branchable platform table on the same
+    // store must succeed without capturing CoW branch history.
+    let mut row = Item::new();
+    row.insert(
+        "pk".into(),
+        AttributeValue::S("dep/shop/branch/pr-1".into()),
+    );
+    row.insert("sk".into(), AttributeValue::S("header".into()));
+    row.insert("etag".into(), AttributeValue::S("e1".into()));
+    let absent_cond = ConditionExpr {
+        expression: "attribute_not_exists(pk)".into(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::new(),
+    };
+    engine.transact_write_before(
+        &TransactWriteReq {
+            items: vec![Arc::new(TransactWriteAction::Put {
+                table_id: plat_tid,
+                item: row.clone(),
+                condition: Some(absent_cond.clone()),
+            })],
+            client_request_token: Some("plat-tx-1".into()),
+        },
+        u64::MAX,
+    )?;
+
+    let snap = store.snapshot()?;
+    assert!(
+        snap.scan_prefix(branch::keys::HIST, None, 1)?
+            .entries
+            .is_empty(),
+        "non-branchable platform table write must not stage CoW branch history"
+    );
+
+    // Condition checks remain enforced on deadline-bound platform commits.
+    let cond_err = engine
+        .transact_write_before(
+            &TransactWriteReq {
+                items: vec![Arc::new(TransactWriteAction::Put {
+                    table_id: plat_tid,
+                    item: row.clone(),
+                    condition: Some(absent_cond),
+                })],
+                client_request_token: Some("plat-tx-2".into()),
+            },
+            u64::MAX,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(cond_err, model::Error::Conflict(_)),
+        "expected conditional conflict, got {cond_err:?}"
+    );
+
+    // Deadlines remain enforced: an already-expired deadline must be rejected.
+    let mut row2 = Item::new();
+    row2.insert(
+        "pk".into(),
+        AttributeValue::S("dep/shop/branch/pr-2".into()),
+    );
+    row2.insert("sk".into(), AttributeValue::S("header".into()));
+    let expired_err = engine
+        .transact_write_before(
+            &TransactWriteReq {
+                items: vec![Arc::new(TransactWriteAction::Put {
+                    table_id: plat_tid,
+                    item: row2,
+                    condition: None,
+                })],
+                client_request_token: Some("plat-tx-expired".into()),
+            },
+            1,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(expired_err, model::Error::Conflict(_)),
+        "expected expired deadline conflict, got {expired_err:?}"
+    );
+
+    // Mutate the branched user table on `main` (which also populates `\x82branch_ts/`)
+    // and verify the branch reader still sees the original value.
+    let mut updated = Item::new();
+    updated.insert("pk".into(), AttributeValue::S("p1".into()));
+    updated.insert("sk".into(), AttributeValue::N("1".into()));
+    updated.insert("body".into(), AttributeValue::S("main-v2".into()));
+    put(&engine, user_tid, updated)?;
+
+    assert_eq!(
+        get_br(&engine, user_tid, "p1", 1, Some(&branch_ctx("pr-1", None)))
+            .expect("branched row must exist")
+            .get("body"),
+        Some(&AttributeValue::S("seed".into()))
+    );
+    assert_eq!(
+        get_br(&engine, user_tid, "p1", 1, None)
+            .expect("main row must exist")
+            .get("body"),
+        Some(&AttributeValue::S("main-v2".into()))
+    );
+
+    // `put_decision_before` on `tx_decisions` must also succeed once both PIN and TS exist.
+    let mut decision = Item::new();
+    decision.insert("bucket".into(), AttributeValue::B(b"b0".to_vec()));
+    decision.insert("logical_id".into(), AttributeValue::B(b"dec-1".to_vec()));
+    decision.insert(TX_PENDING_ID.into(), AttributeValue::B(b"p0".to_vec()));
+    engine.put_decision_before(
+        &PutItemReq {
+            table_id: decision_tid,
+            item: decision,
+            condition: Some(ConditionExpr {
+                expression: "attribute_not_exists(logical_id)".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::new(),
+            }),
+            return_values: ReturnValues::None,
+        },
+        model::KvCommitDeadline {
+            operation: model::OperationId(42),
+            before_ms: u64::MAX,
+        },
+    )?;
+
+    // A cold-cache TableEngine handle (empty SchemaCatalog) must also resolve the
+    // non-branchable class without extra snapshot reads or CoW history pollution.
+    let cold_engine = TableEngine::new_for_test(store.clone());
+    let hist_before = store
+        .snapshot()?
+        .scan_prefix(branch::keys::HIST, None, 128)?
+        .entries
+        .len();
+    let mut cold_row = Item::new();
+    cold_row.insert(
+        "pk".into(),
+        AttributeValue::S("dep/shop/branch/pr-cold".into()),
+    );
+    cold_row.insert("sk".into(), AttributeValue::S("header".into()));
+    cold_engine.transact_write_before(
+        &TransactWriteReq {
+            items: vec![Arc::new(TransactWriteAction::Put {
+                table_id: plat_tid,
+                item: cold_row,
+                condition: None,
+            })],
+            client_request_token: Some("plat-tx-cold".into()),
+        },
+        u64::MAX,
+    )?;
+    assert_eq!(
+        store
+            .snapshot()?
+            .scan_prefix(branch::keys::HIST, None, 128)?
+            .entries
+            .len(),
+        hist_before,
+        "cold-cache non-branchable write must not stage CoW history"
+    );
+
+    // Unresolved table IDs in a staged TableWriteTx must fail closed without snapshot reads.
+    let mut unresolved_tx = crate::engine::write_tx::TableWriteTx::new(
+        store.snapshot()?,
+        Arc::clone(cold_engine.slab_port()),
+    );
+    let unresolved_key = crate::keys::row_key(
+        TableId(99_999),
+        &TableKey {
+            pk: KeyScalar::String("k".into()),
+            sk: None,
+        },
+    )?;
+    unresolved_tx.put(&unresolved_key, b"v")?;
+    assert!(
+        TableEngine::write_targets_require_cow_history(&unresolved_tx),
+        "unresolved table id must fail closed to requiring CoW history"
+    );
+
+    // Historical/branch reads against a non-branchable table must be rejected instead
+    // of silently serving unversioned latest rows.
+    let as_of_ctx = branch_ctx("main", Some(1_000));
+    assert!(matches!(
+        engine.get_item_branch(
+            &GetItemReq {
+                table_id: plat_tid,
+                key: TableKey {
+                    pk: KeyScalar::String("dep/shop/branch/pr-1".into()),
+                    sk: Some(KeyScalar::String("header".into())),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            },
+            Some(&as_of_ctx),
+        ),
+        Err(model::Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        engine.query_branch(
+            &QueryReq {
+                table_id: plat_tid,
+                index_name: None,
+                key_condition: contracts::table::KeyCondition {
+                    expression: "pk = :p".into(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([(
+                        ":p".into(),
+                        AttributeValue::S("dep/shop/branch/pr-1".into()),
+                    )]),
+                },
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                limit: 10,
+                scan_index_forward: true,
+                exclusive_start_key: None,
+                consistent_read: true,
+            },
+            Some(&as_of_ctx),
+        ),
+        Err(model::Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        engine.scan_branch(
+            &ScanReq {
+                table_id: plat_tid,
+                index_name: None,
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                limit: 10,
+                exclusive_start_key: None,
+                segment: 0,
+                total_segments: 1,
+                consistent_read: true,
+            },
+            Some(&as_of_ctx),
+        ),
+        Err(model::Error::InvalidArgument(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn mixed_platform_and_user_write_and_branchable_platform_table_preserve_cow_history()
+-> model::Result<()> {
+    use contracts::table::{
+        GetItemReq, KeyScalar, PlatformTableEnsurePort, TableKey, TablePort, TransactWriteAction,
+        TransactWriteReq,
+        platform_specs::{
+            KVSTORE_DATA_TABLE, idp_directory_spec, kvstore_data_spec, stack_registry_spec,
+        },
+    };
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = open_store(&dir.path().join("mixed_branch.img"));
+    let engine = TableEngine::new_for_test(store.clone());
+
+    let user_tid = TableId(702);
+    engine.create_table(&simple_schema(user_tid, "orders", "pk", true))?;
+    let mut seed = Item::new();
+    seed.insert("pk".into(), AttributeValue::S("p1".into()));
+    seed.insert("sk".into(), AttributeValue::N("1".into()));
+    seed.insert("body".into(), AttributeValue::S("orig".into()));
+    put(&engine, user_tid, seed)?;
+
+    let ensured =
+        engine.ensure_platform_tables(&contracts::table::EnsurePlatformTablesRequest {
+            tables: vec![
+                stack_registry_spec(),
+                kvstore_data_spec(),
+                idp_directory_spec(),
+            ],
+        })?;
+    let stack_tid = ensured.tables[0].table_id;
+    let kv_tid = ensured.tables[1].table_id;
+    let idp_tid = ensured.tables[2].table_id;
+
+    let mut kv_seed = Item::new();
+    kv_seed.insert("pk".into(), AttributeValue::S("d:acct:c1:0:a2V5".into()));
+    kv_seed.insert("sk".into(), AttributeValue::S("R".into()));
+    kv_seed.insert("t".into(), AttributeValue::S("S".into()));
+    kv_seed.insert("v".into(), AttributeValue::N("1".into()));
+    kv_seed.insert(
+        "inc".into(),
+        AttributeValue::S("00000000000000000000000000000001".into()),
+    );
+    kv_seed.insert("val".into(), AttributeValue::S("kv-v1".into()));
+    put(&engine, kv_tid, kv_seed)?;
+
+    let mut idp_seed = Item::new();
+    idp_seed.insert("pk".into(), AttributeValue::S("user/1".into()));
+    idp_seed.insert("sk".into(), AttributeValue::S("meta".into()));
+    idp_seed.insert("val".into(), AttributeValue::S("idp-v1".into()));
+    put(&engine, idp_tid, idp_seed)?;
+
+    create_branch_meta(&store, "user-br", None, "orders", None, 1_000);
+    create_branch_meta(&store, "kv-br", None, KVSTORE_DATA_TABLE, None, 1_000);
+    create_branch_meta(
+        &store,
+        "idp-br",
+        None,
+        &idp_directory_spec().name,
+        None,
+        1_000,
+    );
+
+    // A mixed transaction touching a non-branchable platform table AND a branchable user table
+    // must fail closed: record CoW history and keep the deadline codec guard active.
+    let mut stack_row = Item::new();
+    stack_row.insert("pk".into(), AttributeValue::S("dep/mixed".into()));
+    stack_row.insert("sk".into(), AttributeValue::S("header".into()));
+    let mut user_row = Item::new();
+    user_row.insert("pk".into(), AttributeValue::S("p1".into()));
+    user_row.insert("sk".into(), AttributeValue::N("1".into()));
+    user_row.insert("body".into(), AttributeValue::S("mixed-v2".into()));
+
+    let mixed_req = TransactWriteReq {
+        items: vec![
+            Arc::new(TransactWriteAction::Put {
+                table_id: stack_tid,
+                item: stack_row,
+                condition: None,
+            }),
+            Arc::new(TransactWriteAction::Put {
+                table_id: user_tid,
+                item: user_row,
+                condition: None,
+            }),
+        ],
+        client_request_token: Some("mixed-tx-1".into()),
+    };
+
+    assert!(
+        matches!(
+            engine.transact_write_before(&mixed_req, u64::MAX),
+            Err(model::Error::FeatureNotActive)
+        ),
+        "mixed non-branchable + branchable deadline write must keep CoW history and codec guard"
+    );
+
+    engine.transact_write(&mixed_req)?;
+    assert_eq!(
+        get_br(
+            &engine,
+            user_tid,
+            "p1",
+            1,
+            Some(&branch_ctx("user-br", None))
+        )
+        .expect("user branch row must exist")
+        .get("body"),
+        Some(&AttributeValue::S("orig".into()))
+    );
+    assert_eq!(
+        get_br(&engine, user_tid, "p1", 1, None)
+            .expect("main user row must exist")
+            .get("body"),
+        Some(&AttributeValue::S("mixed-v2".into()))
+    );
+
+    // Branchable platform tables (KVSTORE_DATA_TABLE and non-excluded platform services
+    // such as IDP directory) must continue recording CoW history.
+    let mut kv_v2 = Item::new();
+    kv_v2.insert("pk".into(), AttributeValue::S("d:acct:c1:0:a2V5".into()));
+    kv_v2.insert("sk".into(), AttributeValue::S("R".into()));
+    kv_v2.insert("t".into(), AttributeValue::S("S".into()));
+    kv_v2.insert("v".into(), AttributeValue::N("2".into()));
+    kv_v2.insert(
+        "inc".into(),
+        AttributeValue::S("00000000000000000000000000000001".into()),
+    );
+    kv_v2.insert("val".into(), AttributeValue::S("kv-v2".into()));
+    put(&engine, kv_tid, kv_v2)?;
+
+    let kv_branch_item = engine
+        .get_item_branch(
+            &GetItemReq {
+                table_id: kv_tid,
+                key: TableKey {
+                    pk: KeyScalar::String("d:acct:c1:0:a2V5".into()),
+                    sk: Some(KeyScalar::String("R".into())),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            },
+            Some(&branch_ctx("kv-br", None)),
+        )?
+        .item
+        .expect("kv branch item must exist");
+    assert_eq!(
+        kv_branch_item.get("val"),
+        Some(&AttributeValue::S("kv-v1".into()))
+    );
+
+    let mut idp_v2 = Item::new();
+    idp_v2.insert("pk".into(), AttributeValue::S("user/1".into()));
+    idp_v2.insert("sk".into(), AttributeValue::S("meta".into()));
+    idp_v2.insert("val".into(), AttributeValue::S("idp-v2".into()));
+    put(&engine, idp_tid, idp_v2)?;
+
+    let idp_branch_item = engine
+        .get_item_branch(
+            &GetItemReq {
+                table_id: idp_tid,
+                key: TableKey {
+                    pk: KeyScalar::String("user/1".into()),
+                    sk: Some(KeyScalar::String("meta".into())),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            },
+            Some(&branch_ctx("idp-br", None)),
+        )?
+        .item
+        .expect("idp branch item must exist");
+    assert_eq!(
+        idp_branch_item.get("val"),
+        Some(&AttributeValue::S("idp-v1".into()))
+    );
+    Ok(())
+}

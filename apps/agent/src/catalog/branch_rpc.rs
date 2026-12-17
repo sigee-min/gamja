@@ -95,6 +95,7 @@ impl AgentBranchRpc {
     fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
         req.validate()?;
         if let BranchScope::Table(table) = &req.scope {
+            self.branch_router.check_table_branchable(table)?;
             let as_of = match req.as_of {
                 Some(AsOfPoint::TimestampMs(timestamp)) => Some(timestamp),
                 _ => None,

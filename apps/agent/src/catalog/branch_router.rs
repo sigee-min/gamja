@@ -197,6 +197,26 @@ impl MicroStoreBranchRouter {
             .ok_or(Error::NotFound)
     }
 
+    pub(super) fn check_table_branchable(&self, target: &str) -> Result<()> {
+        let schema = if let Ok(table_name) = TableName::parse(target) {
+            lookup_or_missing(self.table_router.get_table_schema_by_name(&table_name))?
+        } else {
+            None
+        };
+        let schema = match schema {
+            Some(schema) => Some(schema),
+            None => target
+                .parse::<u64>()
+                .ok()
+                .map(TableId)
+                .filter(|id| id.validate().is_ok())
+                .map(|id| lookup_or_missing(self.table_router.get_table_schema(id)))
+                .transpose()?
+                .flatten(),
+        };
+        contracts::table::require_branchable_table_target(schema.as_ref(), target)
+    }
+
     /// Pin a generation fork on the shard that owns the resolved table incarnation.
     pub(super) fn create_generation_branch(
         &self,
@@ -206,6 +226,9 @@ impl MicroStoreBranchRouter {
         if matches!(req.scope, BranchScope::Database(_)) {
             return self.database_port(&Default::default())?.create_branch(req);
         }
+        self.table_router
+            .get_table_schema(table_id)?
+            .require_branchable()?;
 
         let owner = self
             .router
@@ -366,9 +389,11 @@ impl MicroStoreBranchRouter {
             // AsOfMs on the data operation selects which rows to read.
             selector.as_of_ms = None;
             let shard = self.shard_for_branch(&branch_id)?;
-            return self
+            let schema = self
                 .table_router
-                .get_table_schema_on_shard(&shard, &name, &selector);
+                .get_table_schema_on_shard(&shard, &name, &selector)?;
+            schema.require_branchable()?;
+            return Ok(schema);
         }
         if selector.is_main_latest() {
             return Err(Error::InvalidArgument(
@@ -380,6 +405,7 @@ impl MicroStoreBranchRouter {
                 self.table_router
                     .get_table_schema_on_shard(&shard, &name, &selector),
             )? {
+                schema.require_branchable()?;
                 return Ok(schema);
             }
         }
@@ -436,6 +462,9 @@ impl MicroStoreBranchRouter {
 
     pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
         req.validate()?;
+        if let BranchScope::Table(table) = &req.scope {
+            self.check_table_branchable(table)?;
+        }
 
         let dataset = self.dataset_for_branch_create(&req.scope)?;
         let target_shard = match req.parent_branch.as_ref() {

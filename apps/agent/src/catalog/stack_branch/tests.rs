@@ -1189,9 +1189,6 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
         let snap = home.snapshot().unwrap();
         let mut stamps = BTreeSet::new();
         let mut rows = BTreeSet::new();
-        let mut generations = BTreeSet::new();
-        let mut history = BTreeSet::new();
-        let counters = table::keys::meta_key(decisions, b"counters").unwrap();
         for member in &created.members {
             let id = &member.branch_id;
             let key = BranchReservation::stamp_key(id);
@@ -1219,79 +1216,21 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
             .unwrap();
             let live = fx.tables().branch_decision(query).unwrap().unwrap();
             assert_eq!(stamp.successor(BranchPhase::Live).unwrap(), live);
-            // Each generation has its own preimage. Verify the transitions
-            // before attributing any timestamp to the reservation protocol.
+            // Non-branchable decision writes must not stage CoW history entries.
             let prefix = contracts::branch_cow::branch_hist_prefix(&row).unwrap();
-            let page = snap.scan_prefix(&prefix, None, 4).unwrap();
-            assert_eq!(page.entries.len(), 3);
-            assert!(page.next_cursor.is_none());
-            let mut previous = None;
-            for ((key, value), phase) in page.entries.iter().zip([
-                None,
-                Some(BranchPhase::Inspect),
-                Some(BranchPhase::Creating),
-            ]) {
-                let generation = u64::from_be_bytes(
-                    key.strip_prefix(prefix.as_slice())
-                        .unwrap()
-                        .try_into()
-                        .unwrap(),
-                );
-                assert!(generations.insert(generation));
-                history.insert(key.clone());
-                history
-                    .insert(contracts::branch_cow::branch_hist_key(&counters, generation).unwrap());
-                match value.as_slice() {
-                    [contracts::branch_cow::OVERLAY_TOMBSTONE] => assert!(phase.is_none()),
-                    [contracts::branch_cow::OVERLAY_LIVE, raw @ ..] => {
-                        let item = table::engine::codec::decode_row_from_snapshot(
-                            &snap,
-                            fx.slab.as_ref(),
-                            raw,
-                        )
-                        .unwrap();
-                        let AttributeValue::B(bytes) = &item["evidence"] else {
-                            panic!("missing decision evidence")
-                        };
-                        let record = BranchReservation::decode(bytes).unwrap();
-                        assert_eq!(Some(record.phase), phase);
-                        assert!(record.follows(previous.as_ref()));
-                        previous = Some(record);
-                    }
-                    _ => panic!("invalid decision preimage"),
-                }
-            }
-            assert_eq!(previous, Some(stamp));
+            let page = snap.scan_prefix(&prefix, None, 1).unwrap();
+            assert!(page.entries.is_empty());
             assert!(rows.insert(row));
         }
-        let cost = (stamps.len(), generations.len(), rows.len(), history.len());
-        assert_eq!(cost, (5, 15, 5, 30));
+        let cost = (stamps.len(), rows.len());
+        assert_eq!(cost, (5, 5));
         let mut member_data_copies = 0usize;
-        let mut timestamps = BTreeSet::new();
         for entry @ (shard, k) in after.difference(&before) {
             if stamps.remove(entry) {
                 continue;
             }
-            if *shard == home.shard_id {
-                if let Some(cut) = k.strip_prefix(BRANCH_TS_PREFIX) {
-                    let (time, encoded) = cut.split_at(8);
-                    let generation = u64::from_be_bytes(encoded.try_into().unwrap());
-                    if generations.contains(&generation) {
-                        assert!(timestamps.insert(generation));
-                        assert_eq!(
-                            k,
-                            &contracts::branch_cow::branch_ts_key(
-                                u64::from_be_bytes(time.try_into().unwrap()),
-                                generation
-                            )
-                        );
-                        assert_eq!(snap.get(k).unwrap().unwrap().as_slice(), encoded);
-                        continue;
-                    }
-                }
-                if history.remove(k) || rows.remove(k) {
-                    continue;
-                }
+            if *shard == home.shard_id && rows.remove(k) {
+                continue;
             }
             assert!(!k.starts_with(&p_decisions));
             assert!(!k.starts_with(&[BRANCH_STATE_PREFIX, b"\0reservation/"].concat()));
@@ -1305,10 +1244,6 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
             } else if k.starts_with(&p_stacks) {
                 stack_rows += 1;
             } else if k.starts_with(BRANCH_HIST_PREFIX) {
-                assert!(
-                    k.starts_with(&contracts::branch_cow::history_namespace(&p_stacks)),
-                    "stack creation wrote history outside the registry: {k:?}"
-                );
                 branch_hist += 1;
             } else if k.starts_with(BRANCH_OVERLAY_PREFIX)
                 || k.starts_with(BRANCH_OBJ_PREFIX)
@@ -1319,12 +1254,11 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
                 member_data_copies += 1;
             }
         }
-        assert_eq!(timestamps, generations);
-        assert!(stamps.is_empty() && rows.is_empty() && history.is_empty());
+        assert!(stamps.is_empty() && rows.is_empty());
         eprintln!(
             "items={items_per_member} raw_meta={} raw_history={} reservation={cost:?}",
-            branch_meta + cost.0 + cost.1,
-            branch_hist + cost.3
+            branch_meta + cost.0,
+            branch_hist
         );
         let branch_core = after
             .difference(&before)
@@ -1361,14 +1295,14 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
         meta_s <= 35 && meta_l <= 35,
         "branch metadata keys must be O(members) <= 35 (small={meta_s}, large={meta_l})"
     );
-    // Retention on the registry shard preserves saga row, index, and counter pre-images.
+    // Non-branchable stack registry and decision tables emit zero CoW history entries.
     assert_eq!(
-        hist_s, hist_l,
-        "history must be independent of member data volume"
+        hist_s, 0,
+        "non-branchable control tables must emit zero CoW history"
     );
-    assert!(
-        hist_l <= 45,
-        "stack-row history must stay bounded for five members: {hist_l}"
+    assert_eq!(
+        hist_l, 0,
+        "non-branchable control tables must emit zero CoW history"
     );
 }
 

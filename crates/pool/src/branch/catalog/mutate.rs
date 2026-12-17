@@ -4,7 +4,9 @@
 use super::{
     BranchStore,
     history_pins::{fork_timestamp_op, release_pins, stage_pins},
-    query::{read_internal_state_snap, read_main_last_write_gen_snap},
+    query::{
+        check_table_scope_branchable, read_internal_state_snap, read_main_last_write_gen_snap,
+    },
     record_main_preimage_ops,
 };
 use crate::{
@@ -31,6 +33,7 @@ impl BranchStore {
     /// Record a timestamp-to-generation index entry for `AsOfPoint::TimestampMs` time-travel.
     pub fn record_timestamp(&self, timestamp_ms: u64) -> Result<u64> {
         let _catalog_guard = lock_catalog();
+        let _frontier = self.pin_cache.exclusive_frontier();
         let snap = self.store.snapshot()?;
         let gen_num = snap.generation().max(read_main_last_write_gen_snap(&snap)?);
         let stamp_marker = branch::should_stamp_ready_marker(&snap)?;
@@ -131,6 +134,7 @@ impl BranchStore {
         dataset: Option<DatasetId>,
     ) -> Result<BranchRef> {
         keys::require_unmanaged(&req.branch_id)?;
+        check_table_scope_branchable(&self.store.snapshot()?, &req.scope)?;
         let writer = self.mounted_writer()?;
         let hold = writer
             .as_ref()
@@ -269,6 +273,7 @@ impl BranchStore {
                 "database branches require the RDB owner".into(),
             ));
         }
+        check_table_scope_branchable(&self.store.snapshot()?, &req.scope)?;
         // Write-through fail-closed transition BEFORE settling pending approval-journal objects
         // and committing the pin transaction so no concurrent small PUT or block write can ever
         // observe stale `ABSENT` or bypass `MetadataStore` COW history.
@@ -287,6 +292,10 @@ impl BranchStore {
             .as_ref()
             .filter(|parent| !parent.is_main())
             .map(lock_overlay);
+        // Serialize fork cut + pin publication against concurrent table main writers
+        // holding `pins.table_writer()`, so no concurrent write can commit after this
+        // fork's `base_generation` without observing the new pin and staging history.
+        let _frontier = self.pin_cache.exclusive_frontier();
         let snap = match self.store.snapshot() {
             Ok(s) => s,
             Err(err) => {
@@ -294,6 +303,10 @@ impl BranchStore {
                 return Err(err);
             }
         };
+        if let Err(err) = check_table_scope_branchable(&snap, &req.scope) {
+            self.pin_cache.note_pin_deleted();
+            return Err(err);
+        }
         let stamp_key = BranchReservation::stamp_key(&req.branch_id);
         let previous = snap.get_with(&stamp_key, BranchReservation::decode)?;
         if let Err(e) = BranchReservation::check_install(&req.branch_id, previous.as_ref(), hold) {
