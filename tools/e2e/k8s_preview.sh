@@ -139,7 +139,8 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl jq python3 && rm -rf /var/lib/apt/lists/* \\
     && groupadd --gid 10001 gamja \\
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /run/gamja --shell /usr/sbin/nologin gamja \\
-    && install -d -m 0755 /etc/gamja
+    && install -d -o 10001 -g 10001 -m 0750 /var/lib/gamja/controller /run/gamja \\
+    && install -d -m 0755 /etc/gamja /etc/gamja-controller
 COPY ${_bin_name} /usr/local/bin/${_bin_name}
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/${_bin_name}"]
@@ -455,8 +456,21 @@ PY
   kubectl -n kube-system rollout restart deployment/coredns >/dev/null
   kubectl -n kube-system rollout status deployment/coredns --timeout=120s
 
-  echo "==> Installing local Gamja stack into gamja-system behind HTTPS Ingress"
+  echo "==> Discovering Kubernetes OIDC issuer and JWKS for gamja-controller K8s SA enrollment"
+  OIDC_DISCOVERY="$(kubectl get --raw /.well-known/openid-configuration)"
+  OIDC_ISSUER="$(printf '%s\n' "${OIDC_DISCOVERY}" | jq -r '.issuer')"
+  OIDC_JWKS_URI="$(printf '%s\n' "${OIDC_DISCOVERY}" | jq -r '.jwks_uri')"
+  OIDC_JWKS_JSON="$(kubectl get --raw /openid/v1/jwks)"
+  if [ -z "${OIDC_ISSUER}" ] || [ "${OIDC_ISSUER}" = "null" ] \
+     || [ -z "${OIDC_JWKS_URI}" ] || [ "${OIDC_JWKS_URI}" = "null" ] \
+     || [ -z "${OIDC_JWKS_JSON}" ]; then
+    echo "failed to discover Kubernetes OIDC issuer/JWKS" >&2
+    exit 1
+  fi
+
+  echo "==> Installing local Gamja controller and stack into gamja-control / gamja-system behind HTTPS Ingress"
   for pair in \
+    "gamja-controller:gamja-controller" \
     "gamja-agent:gamja-agent" \
     "gamja-id:gamja-id" \
     "gamja-console-admin:gamja-console-admin" \
@@ -469,6 +483,36 @@ PY
     img_name="${pair##*:}"
     build_local_image "$(find_binary "${bin_name}")" "${bin_name}" "${img_name}:e2e"
   done
+
+  kubectl create namespace gamja-control
+  kubectl -n gamja-control create configmap k8s-oidc-jwks \
+    --from-literal="jwks.json=${OIDC_JWKS_JSON}"
+
+  # Single-node controller auto-generates its internal Root CA on first startup and serves
+  # POST /v1/ctrl/enroll-k8s for zero-touch K8s SA enrollment of gamja-system workloads.
+  helm upgrade --install gamja-controller "${ROOT}/tools/deploy/controller" \
+    --namespace gamja-control \
+    --set fullnameOverride=gamja-controller \
+    --set replicas=1 \
+    --set image.repository=gamja-controller \
+    --set image.tag=e2e \
+    --set image.pullPolicy=IfNotPresent \
+    --set k8sEnroll.enabled=true \
+    --set k8sEnroll.namespace=gamja-system \
+    --set k8sEnroll.fullnamePrefix=gamja \
+    --set k8sEnroll.audience=gamja-enroll \
+    --set "k8sEnroll.issuers[0]=${OIDC_ISSUER}" \
+    --set k8sEnroll.jwksConfigMap=k8s-oidc-jwks \
+    --set 'networkPolicy.ingressClients[0].namespace=gamja-system' \
+    --set 'networkPolicy.ingressClients[0].podLabels.app\.kubernetes\.io/part-of=gamja' \
+    --wait --timeout 180s
+
+  CONTROLLER_CA_PIN="$(kubectl -n gamja-control exec gamja-controller-0 -- cat /var/lib/gamja/controller/pki/ca.crt \
+    | openssl x509 -outform DER | openssl dgst -sha256 -r | awk '{print $1}')"
+  if ! printf '%s\n' "${CONTROLLER_CA_PIN}" | grep -qE '^[0-9a-f]{64}$'; then
+    echo "failed to compute 64-hex controller Root CA SHA-256 pin (got '${CONTROLLER_CA_PIN}')" >&2
+    exit 1
+  fi
 
   # Issue a short-lived matching-SAN server leaf from a test-only kind CA; distribute only the public CA.
   INGRESS_CA="${TMP_DIR}/ca.crt"
@@ -503,6 +547,8 @@ EOF
   INGRESS_CA_CONFIGMAP="gamja-e2e-ca"
   kubectl -n gamja-system create secret generic gamja-e2e-admin \
     --from-literal=password="${GAMJA_ADMIN_PASSWORD}"
+  kubectl -n gamja-system create secret generic gamja-e2e-id-unseal \
+    --from-literal="unseal-key=$(openssl rand -base64 32)"
 
   INGRESS_OUTER_CIDR="$(kubectl get nodes -o jsonpath='{.items[0].spec.podCIDR}' 2>/dev/null || true)"
   if [ -z "${INGRESS_OUTER_CIDR}" ]; then
@@ -512,12 +558,34 @@ EOF
   GAMJA_DATA_ORIGIN="https://${GAMJA_DATA_HOST}"
   GAMJA_ADMIN_ORIGIN="https://${GAMJA_ADMIN_HOST}"
 
-  # Render both edge roles behind Ingress (ingress.enabled=true) matching tools/ci/deploy_edge.py
-  # and tools/deploy/helm/templates/{_edge.tpl,ingress.yaml}: Ingress terminates TLS on :443 and
-  # forwards plaintext h2c to gamja-edge-data:8443 and gamja-edge-control:8443.
+  # Step 1 (per tools/deploy/helm/README.md): initialize the retained Filesystem PVC via formatJob
+  # using profiles/filesystem.yaml (kind's rancher.io/local-path does not support Block volumes).
   helm upgrade --install gamja "${ROOT}/tools/deploy/helm" \
     --namespace gamja-system \
+    -f "${ROOT}/tools/deploy/helm/profiles/filesystem.yaml" \
     --set fullnameOverride=gamja \
+    --set storage.capacity=2Gi \
+    --set storage.imageCapacityBytes=1073741824 \
+    --set daemon.enabled=false \
+    --set formatJob.enabled=true \
+    --set formatJob.acknowledgeDataDestruction=true \
+    --set formatJob.operationId=init01 \
+    --set images.cli.repository=gamja-cli \
+    --set images.cli.tag=e2e \
+    --wait --timeout 180s
+  kubectl -n gamja-system wait --for=condition=complete job/gamja-fmt-init01 --timeout=180s
+
+  # Step 2: start cluster workloads behind Ingress (ingress.enabled=true) matching tools/ci/deploy_edge.py
+  # and tools/deploy/helm/templates/{_edge.tpl,ingress.yaml}: Ingress terminates TLS on :443 and
+  # forwards plaintext h2c to gamja-edge-data:8443 and gamja-edge-control:8443.
+  helm upgrade gamja "${ROOT}/tools/deploy/helm" \
+    --namespace gamja-system \
+    --reset-values \
+    -f "${ROOT}/tools/deploy/helm/profiles/filesystem.yaml" \
+    --set fullnameOverride=gamja \
+    --set storage.capacity=2Gi \
+    --set storage.imageCapacityBytes=1073741824 \
+    --set "connection.controllerCaPin=${CONTROLLER_CA_PIN}" \
     --set auth.oidc.enabled=false \
     --set auth.bootstrapAdminPasswordEnv=GAMJA_BOOTSTRAP_ADMIN_PASSWORD \
     --set "auth.publicOrigin=${GAMJA_DATA_ORIGIN}" \
@@ -534,6 +602,8 @@ EOF
     --set table.enabled=true \
     --set sqs.enabled=true \
     --set idVault.enabled=true \
+    --set idVault.unsealKeySecret.name=gamja-e2e-id-unseal \
+    --set idVault.unsealKeySecret.key=unseal-key \
     --set edgeData.replicaCount=1 \
     --set edgeControl.replicaCount=1 \
     --set images.agent.repository=gamja-agent --set images.agent.tag=e2e \
@@ -655,12 +725,14 @@ curl -fsS -H "Authorization: token ${GITEA_TOKEN}" -H 'Content-Type: application
 kubectl -n argocd create secret generic gitea-token --from-literal=token="${GITEA_TOKEN}"
 
 echo "==> Registering cluster OIDC issuer and GamjaPreviewDeployer role"
-OIDC_DISCOVERY="$(kubectl get --raw /.well-known/openid-configuration)"
-OIDC_ISSUER="$(printf '%s\n' "${OIDC_DISCOVERY}" | jq -r '.issuer')"
-OIDC_JWKS_URI="$(printf '%s\n' "${OIDC_DISCOVERY}" | jq -r '.jwks_uri')"
-if [ -z "${OIDC_ISSUER}" ] || [ "${OIDC_ISSUER}" = "null" ] || [ -z "${OIDC_JWKS_URI}" ] || [ "${OIDC_JWKS_URI}" = "null" ]; then
-  echo "failed to discover Kubernetes OIDC issuer/JWKS URI" >&2
-  exit 1
+if [ -z "${OIDC_ISSUER:-}" ] || [ -z "${OIDC_JWKS_URI:-}" ]; then
+  OIDC_DISCOVERY="$(kubectl get --raw /.well-known/openid-configuration)"
+  OIDC_ISSUER="$(printf '%s\n' "${OIDC_DISCOVERY}" | jq -r '.issuer')"
+  OIDC_JWKS_URI="$(printf '%s\n' "${OIDC_DISCOVERY}" | jq -r '.jwks_uri')"
+  if [ -z "${OIDC_ISSUER}" ] || [ "${OIDC_ISSUER}" = "null" ] || [ -z "${OIDC_JWKS_URI}" ] || [ "${OIDC_JWKS_URI}" = "null" ]; then
+    echo "failed to discover Kubernetes OIDC issuer/JWKS URI" >&2
+    exit 1
+  fi
 fi
 
 ADMIN_COOKIE_JAR="${TMP_DIR}/admin.cookies"
@@ -676,6 +748,18 @@ ADMIN_CSRF="$(printf '%s\n' "${ADMIN_LOGIN_RESP}" | jq -r '.csrf_token')"
 if [ -z "${ADMIN_CSRF}" ] || [ "${ADMIN_CSRF}" = "null" ]; then
   echo "admin console login did not return a csrf_token" >&2
   exit 1
+fi
+
+# Workload issuer enrollment with operator_bindings requires a non-zero Controller primary auth revision.
+AUTH_CONFIG_REV="$(ingress_curl -b "${ADMIN_COOKIE_JAR}" \
+  "${GAMJA_ADMIN_HOST_ENDPOINT}/console/api/admin/auth/config" | jq -r '.revision // 0')"
+if [ "${AUTH_CONFIG_REV}" = "0" ]; then
+  ingress_curl -b "${ADMIN_COOKIE_JAR}" -X PUT \
+    -H "Origin: ${GAMJA_ADMIN_ORIGIN}" \
+    -H "X-CSRF-Token: ${ADMIN_CSRF}" \
+    -H "Content-Type: application/json" \
+    -d '{"settings":{"expected_revision":0,"change":{"oidc":{"enabled":false}}}}' \
+    "${GAMJA_ADMIN_HOST_ENDPOINT}/console/api/admin/auth/config" >/dev/null
 fi
 
 OIDC_CONFIG_PAYLOAD="$(jq -n \
@@ -829,7 +913,9 @@ appRole = "app"
 EOF
 
 cp "${ROOT}/tools/deploy/argocd/preview/overlay/kustomization.yaml" "${REPO_DIR}/deploy/preview/overlay/"
-cp "${ROOT}/tools/deploy/argocd/preview/overlay/enrollment.yaml" "${REPO_DIR}/deploy/preview/overlay/"
+# Standalone release `gamja-operator` renders ServiceAccount `gamja-operator-operator` (`<release>-operator`).
+sed 's/name: gamja-operator$/name: gamja-operator-operator/' \
+  "${ROOT}/tools/deploy/argocd/preview/overlay/enrollment.yaml" > "${REPO_DIR}/deploy/preview/overlay/enrollment.yaml"
 
 cat > "${REPO_DIR}/deploy/preview/overlay/app.yaml" <<'EOF'
 apiVersion: apps/v1
@@ -1006,14 +1092,14 @@ kubectl -n "${PREVIEW_NS}" exec "${APP_POD}" -- env PREVIEW_CA_FILE="${PREVIEW_C
   test -n "${GAMJA_TABLE_ITEMS}"
   test -n "${GAMJA_TABLE_ITEMS_BRANCH_ID}"
   if [ -n "${PREVIEW_CA_FILE:-}" ]; then
-    CREDS="$(curl -fsS --cacert "${PREVIEW_CA_FILE}" -X POST "${GAMJA_ENDPOINT}/" \
+    CREDS="$(curl -fsS --cacert "${PREVIEW_CA_FILE}" -X POST "${GAMJA_ENDPOINT}/sts" \
       --data-urlencode "Action=AssumeRoleWithWebIdentity" \
       --data-urlencode "Version=2011-06-15" \
       --data-urlencode "RoleArn=${AWS_ROLE_ARN}" \
       --data-urlencode "RoleSessionName=preview-e2e" \
       --data-urlencode "WebIdentityToken=${TOKEN}")"
   else
-    CREDS="$(curl -fsS -X POST "${GAMJA_ENDPOINT}/" \
+    CREDS="$(curl -fsS -X POST "${GAMJA_ENDPOINT}/sts" \
       --data-urlencode "Action=AssumeRoleWithWebIdentity" \
       --data-urlencode "Version=2011-06-15" \
       --data-urlencode "RoleArn=${AWS_ROLE_ARN}" \
