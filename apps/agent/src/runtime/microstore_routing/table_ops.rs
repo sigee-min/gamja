@@ -10,10 +10,7 @@ use crate::{
 use contracts::{
     ObjectService,
     branch::BranchSelector,
-    table::{
-        TableGeneration, TableId, TableName, TableSchema, TableSpec, TableTelemetrySummary,
-        allocate_table_incarnation,
-    },
+    table::{TableGeneration, TableId, TableName, TableSchema, TableSpec, TableTelemetrySummary},
 };
 use gateway_kit::{ShutdownSignal, SupervisedWorker, TaskSupervisor};
 use model::{Error, Result};
@@ -84,12 +81,6 @@ impl MicroStoreTableRouter {
             out.push(self.resolve_shard_engine(&shard)?);
         }
         Ok(out)
-    }
-
-    /// Deterministically resolve the healthy shard engine for an arbitrary routing key.
-    pub fn engine_for_key(&self, key: &[u8]) -> Result<Arc<TableRuntime>> {
-        let shard = self.router.shard_for_key_healthy(key)?;
-        self.resolve_shard_engine(&shard)
     }
 
     pub(crate) fn get_table_schema_on_shard(
@@ -190,15 +181,9 @@ impl MicroStoreTableRouter {
         generation: &TableGeneration,
         clock: &dyn Fn() -> u64,
     ) -> Result<TableSchema> {
-        spec.validate()?;
         generation.validate()?;
         let _ddl = self.ddl_lock.lock();
-        let mut schema = spec
-            .clone()
-            .into_schema(self.table_ids.user_table_id(self)?);
-        if schema.incarnation == 0 {
-            schema.incarnation = allocate_table_incarnation();
-        }
+        let schema = self.allocate_user_schema(spec)?;
         self.install_table_with_generation(&schema, Some((generation, clock)))?;
         Ok(schema)
     }
@@ -210,15 +195,9 @@ impl MicroStoreTableRouter {
         spec: &TableSpec,
         generation: &TableGeneration,
     ) -> Result<TableSchema> {
-        spec.validate()?;
         generation.validate()?;
         let _ddl = self.ddl_lock.lock();
-        let mut schema = spec
-            .clone()
-            .into_schema(self.table_ids.user_table_id(self)?);
-        if schema.incarnation == 0 {
-            schema.incarnation = allocate_table_incarnation();
-        }
+        let schema = self.allocate_user_schema(spec)?;
         schema.validate()?;
         let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
         let eng = self.resolve_shard_engine(&shard)?;
@@ -456,67 +435,70 @@ impl MicroStoreTableRouter {
         let lease_shard = self.router.shards().first().cloned().ok_or_else(|| {
             model::Error::ResourceExhausted("no micro-store shard available".into())
         })?;
+        type WorkerStep = Box<dyn FnMut(&Arc<MicroStoreTableRouter>) -> Result<usize> + Send>;
+        let spawn = |name: &'static str, interval: Duration, step: WorkerStep| -> Result<()> {
+            let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
+            let router = Arc::clone(self);
+            let mut step = step;
+            supervisor.register(SupervisedWorker::spawn(name, move |signal| {
+                run_sharded_loop(signal, interval, lease, || step(&router))
+            })?);
+            Ok(())
+        };
 
         let ttl_interval = self.config.ttl_reap_interval;
-        {
-            // Decision delivery and partition release must run with TTL disabled.
-            let interval = if ttl_interval.is_zero() {
+        // Decision delivery and partition release must run with TTL disabled.
+        let mut ddl_cursor = (0, None);
+        spawn(
+            "gamja-tbl-ttl",
+            if ttl_interval.is_zero() {
                 Duration::from_secs(1)
             } else {
                 ttl_interval
-            };
-            let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
-            let router = Arc::clone(self);
-            let worker = SupervisedWorker::spawn("gamja-tbl-ttl", move |signal| {
-                let mut ddl_cursor = (0, None);
-                run_sharded_loop(signal, interval, lease, || {
-                    let recovered = router.recover_decision_tick();
-                    // Visit one shard page per tick even if ordinary decision
-                    // delivery stalls. A promotion starts with the same durable index.
-                    let projected = router.recover_table_publications(&mut ddl_cursor);
-                    let swept = if ttl_interval.is_zero() {
-                        0usize
-                    } else {
-                        router.step_all_shards(|rt| rt.ttl_reap_step())?
-                    };
-                    Ok(swept.saturating_add(recovered?).saturating_add(projected?))
-                })
-            })?;
-            supervisor.register(worker);
-        }
+            },
+            Box::new(move |router| {
+                let recovered = router.recover_decision_tick();
+                // Visit one shard page per tick even if ordinary decision
+                // delivery stalls. A promotion starts with the same durable index.
+                let projected = router.recover_table_publications(&mut ddl_cursor);
+                let swept = if ttl_interval.is_zero() {
+                    0usize
+                } else {
+                    router.step_all_shards(|rt| rt.ttl_reap_step())?
+                };
+                Ok(swept.saturating_add(recovered?).saturating_add(projected?))
+            }),
+        )?;
 
-        let vec_interval = self.config.vector_compact_interval;
-        if !vec_interval.is_zero() {
-            let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
-            let router = Arc::clone(self);
-            let worker = SupervisedWorker::spawn("gamja-tbl-vec", move |signal| {
-                run_sharded_loop(signal, vec_interval, lease, || {
+        if !self.config.vector_compact_interval.is_zero() {
+            spawn(
+                "gamja-tbl-vec",
+                self.config.vector_compact_interval,
+                Box::new(|router| {
                     router.step_all_shards(|rt| rt.vector_compact_step().map(|n| n as usize))
-                })
-            })?;
-            supervisor.register(worker);
+                }),
+            )?;
         }
 
-        let gsi_interval = self.config.gsi_apply_interval;
-        if !gsi_interval.is_zero() {
-            let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
-            let router = Arc::clone(self);
-            let worker = SupervisedWorker::spawn("gamja-tbl-gsi", move |signal| {
-                run_sharded_loop(signal, gsi_interval, lease, || {
-                    router.step_all_shards(|rt| rt.gsi_apply_step())
-                })
-            })?;
-            supervisor.register(worker);
+        if !self.config.gsi_apply_interval.is_zero() {
+            spawn(
+                "gamja-tbl-gsi",
+                self.config.gsi_apply_interval,
+                Box::new(|router| router.step_all_shards(|rt| rt.gsi_apply_step())),
+            )?;
         }
 
         let rag_interval = auto_rag_interval(self.config.auto_rag_poll_interval);
         if !rag_interval.is_zero() {
             let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
             let router = Arc::clone(self);
-            let wake_signal = self.auto_rag_wake.clone();
-            supervisor.spawn_with_signal("gamja-tbl-rag", wake_signal, move |signal| {
-                run_sharded_loop(signal, rag_interval, lease, || router.step_auto_rag())
-            })?;
+            supervisor.spawn_with_signal(
+                "gamja-tbl-rag",
+                self.auto_rag_wake.clone(),
+                move |signal| {
+                    run_sharded_loop(signal, rag_interval, lease, || router.step_auto_rag())
+                },
+            )?;
         }
         Ok(())
     }
@@ -527,19 +509,10 @@ impl MicroStoreTableRouter {
     /// unavailable (`Conflict` / `ResourceExhausted`), without consuming or acknowledging any
     /// queued item.
     pub fn step_auto_rag(&self) -> Result<usize> {
-        self.step_primary_shard(|rt| rt.auto_rag_step())
-    }
-
-    fn step_primary_shard(
-        &self,
-        mut f: impl FnMut(&TableRuntime) -> Result<usize>,
-    ) -> Result<usize> {
-        let rt = match self.metadata_authority_engine() {
-            Ok(rt) => rt,
-            Err(model::Error::Conflict(_) | model::Error::ResourceExhausted(_)) => return Ok(0),
-            Err(err) => return Err(err),
-        };
-        match f(&rt) {
+        match self
+            .metadata_authority_engine()
+            .and_then(|rt| rt.auto_rag_step())
+        {
             Ok(n) => Ok(n),
             Err(model::Error::Conflict(_) | model::Error::ResourceExhausted(_)) => Ok(0),
             Err(err) => Err(err),

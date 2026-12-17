@@ -4,20 +4,15 @@
 mod block;
 mod object;
 mod platform_ids;
-mod platform_ownership;
 mod platform_tx;
 pub(crate) use platform_tx::PlatformTx;
 mod table;
 mod table_batch;
-mod table_data_ports;
 mod table_ops;
 mod table_publication;
-mod table_split;
 
 #[cfg(test)]
 mod pinning_tests;
-#[cfg(test)]
-mod platform_adoption_tests;
 #[cfg(test)]
 mod platform_id_tests;
 #[cfg(test)]
