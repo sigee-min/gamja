@@ -207,6 +207,48 @@ wait_for_http_code() {
   return 1
 }
 
+gitea_api() {
+  _method="$1"
+  _path="$2"
+  _auth_mode="$3"
+  _body="$4"
+  _resp_file="${TMP_DIR}/gitea-api-resp.$$"
+  _url="http://127.0.0.1:13000${_path}"
+  _code="000"
+  if [ "${_auth_mode}" = "basic" ]; then
+    _code="$(curl -sS --noproxy '*' -u gamja:gamja-e2e-pass -X "${_method}" \
+      -H 'Content-Type: application/json' \
+      -d "${_body}" \
+      -o "${_resp_file}" -w '%{http_code}' "${_url}" || true)"
+  else
+    _code="$(curl -sS --noproxy '*' -H "Authorization: token ${GITEA_TOKEN}" -X "${_method}" \
+      -H 'Content-Type: application/json' \
+      -d "${_body}" \
+      -o "${_resp_file}" -w '%{http_code}' "${_url}" || true)"
+  fi
+  case "${_code}" in
+    2??)
+      cat "${_resp_file}"
+      rm -f "${_resp_file}"
+      return 0
+      ;;
+    *)
+      echo "Gitea API request failed: ${_method} ${_path} (HTTP ${_code})" >&2
+      if [ -s "${_resp_file}" ]; then
+        echo "--- Gitea response body ---" >&2
+        cat "${_resp_file}" >&2
+        echo "" >&2
+      fi
+      rm -f "${_resp_file}"
+      if [ -n "${GITEA_POD:-}" ]; then
+        echo "--- kubectl -n gitea logs pod/${GITEA_POD} --tail=100 ---" >&2
+        kubectl -n gitea logs "pod/${GITEA_POD}" --tail=100 >&2 || true
+      fi
+      return 1
+      ;;
+  esac
+}
+
 ingress_curl() {
   if [ -n "${INGRESS_LOCAL_IP}" ]; then
     curl -fsS --noproxy '*' \
@@ -770,14 +812,17 @@ fi
 kubectl -n gitea exec "${GITEA_POD}" -- su -s /bin/sh git -c \
   "gitea admin user create --username gamja --password gamja-e2e-pass --email e2e@gamja.local --admin --must-change-password=false" >/dev/null
 
-GITEA_TOKEN="$(curl -fsS --noproxy '*' -u gamja:gamja-e2e-pass -X POST \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"argocd-e2e","scopes":["write:repository","write:issue"]}' \
-  http://127.0.0.1:13000/api/v1/users/gamja/tokens | jq -r .sha1)"
+# Gitea 1.23 mounts POST /api/v1/user/repos under the /user group (write:user) and /repos (write:repository).
+GITEA_TOKEN_RESP="$(gitea_api POST /api/v1/users/gamja/tokens basic \
+  '{"name":"argocd-e2e","scopes":["write:user","write:repository","write:issue"]}')"
+GITEA_TOKEN="$(printf '%s\n' "${GITEA_TOKEN_RESP}" | jq -r .sha1)"
+if [ -z "${GITEA_TOKEN}" ] || [ "${GITEA_TOKEN}" = "null" ]; then
+  echo "Gitea token creation response did not include sha1" >&2
+  exit 1
+fi
 
-curl -fsS --noproxy '*' -H "Authorization: token ${GITEA_TOKEN}" -H 'Content-Type: application/json' \
-  -d '{"name":"shop","auto_init":false,"private":false}' \
-  http://127.0.0.1:13000/api/v1/user/repos >/dev/null
+gitea_api POST /api/v1/user/repos token \
+  '{"name":"shop","auto_init":false,"private":false}' >/dev/null
 
 kubectl -n argocd create secret generic gitea-token --from-literal=token="${GITEA_TOKEN}"
 
@@ -1138,9 +1183,13 @@ git -C "${REPO_DIR}" add README.md
 git -C "${REPO_DIR}" commit -m "feat: preview e2e branch" >/dev/null
 git -C "${REPO_DIR}" push -u origin feat/preview-test >/dev/null
 
-PR_NUM="$(curl -fsS --noproxy '*' -H "Authorization: token ${GITEA_TOKEN}" -H 'Content-Type: application/json' \
-  -d '{"title":"Preview E2E","head":"feat/preview-test","base":"main"}' \
-  http://127.0.0.1:13000/api/v1/repos/gamja/shop/pulls | jq -r .number)"
+PR_RESP="$(gitea_api POST /api/v1/repos/gamja/shop/pulls token \
+  '{"title":"Preview E2E","head":"feat/preview-test","base":"main"}')"
+PR_NUM="$(printf '%s\n' "${PR_RESP}" | jq -r .number)"
+if [ -z "${PR_NUM}" ] || [ "${PR_NUM}" = "null" ]; then
+  echo "Gitea pull request creation response did not include number" >&2
+  exit 1
+fi
 echo "    opened PR #${PR_NUM}"
 
 echo "==> Waiting for Argo CD Application pr-${PR_NUM} to reach Synced and Healthy"
@@ -1319,9 +1368,7 @@ if [ "${MAIN_SEED_STILL}" != "from-main" ]; then
 fi
 
 echo "==> Closing PR #${PR_NUM} and verifying prune + finalizer cleanup + main invariance"
-curl -fsS --noproxy '*' -H "Authorization: token ${GITEA_TOKEN}" -H 'Content-Type: application/json' \
-  -X PATCH -d '{"state":"closed"}' \
-  "http://127.0.0.1:13000/api/v1/repos/gamja/shop/pulls/${PR_NUM}" >/dev/null
+gitea_api PATCH "/api/v1/repos/gamja/shop/pulls/${PR_NUM}" token '{"state":"closed"}' >/dev/null
 
 _deadline=$(( $(date +%s) + 240 ))
 while [ "$(date +%s)" -lt "${_deadline}" ]; do
