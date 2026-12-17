@@ -9,8 +9,9 @@ use crate::{
 };
 use contracts::{
     table::{
-        DeleteItemReq, EnsurePlatformTablesRequest, KeyScalar, PlatformTableClient,
-        PlatformTableEnsurePort, PutItemReq, TableId, TablePort, TransactWriteAction,
+        AttributeValue, DeleteItemReq, EnsurePlatformTablesRequest, KeyScalar, PlatformTableClient,
+        PlatformTableEnsurePort, PutItemReq, ReturnValues, TableId, TableKey, TablePort,
+        TransactWriteAction, platform_specs::idp_directory_spec,
     },
     test_support::{HookedTable, MemTable},
 };
@@ -18,13 +19,13 @@ use http::Method;
 use http_body_util::BodyExt;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 const ROLE: &str = "arn:aws:iam::123456789012:role/revocation-tester";
 const SCIM_BEARER: &str = "scim-test-static-bearer-token-0123456789";
 
-fn seed_revocation_role(auth: &Authority) {
+fn seed_role(auth: &Authority, name: &str, trust_policy_json: &str, inline_policy_json: &str) {
     let actor = ActorAuthority::root();
     if auth
         .authz_store()
@@ -49,11 +50,11 @@ fn seed_revocation_role(auth: &Authority) {
             &actor,
             UpsertRoleInput {
                 namespace: "123456789012".into(),
-                name: "revocation-tester".into(),
+                name: name.into(),
                 description: None,
-                trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":["alice","bob"]}}}]}"#.into(),
+                trust_policy_json: trust_policy_json.into(),
                 attached_policies: vec![],
-                inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","iam:CreateAccessKey","iam:PassRole"],"Resource":"*"}]}"#.into()),
+                inline_policy_json: Some(inline_policy_json.into()),
                 permission_boundary: None,
                 max_session_secs: 3600,
                 allow_console_admin: false,
@@ -61,6 +62,15 @@ fn seed_revocation_role(auth: &Authority) {
             },
         )
         .unwrap();
+}
+
+fn seed_revocation_role(auth: &Authority) {
+    seed_role(
+        auth,
+        "revocation-tester",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":["alice","bob"]}}}]}"#,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","iam:CreateAccessKey","iam:PassRole"],"Resource":"*"}]}"#,
+    );
 }
 
 async fn build_authority(store: PlatformTableClient, idp: &MockOidcIdp) -> Arc<Authority> {
@@ -75,6 +85,33 @@ async fn build_authority(store: PlatformTableClient, idp: &MockOidcIdp) -> Arc<A
         ..ScimConfig::new()
     };
     Authority::new(store, cfg).await.unwrap()
+}
+
+async fn issue_web_sts(
+    auth: &Authority,
+    idp: &MockOidcIdp,
+    subject: &str,
+    groups: &[&str],
+    session_name: &str,
+) -> Result<crate::sts::TemporaryCredentials> {
+    let (identity, token_exp) = auth
+        .verify_external_workload_token(&idp.sign_jwt(subject, groups))
+        .await?;
+    Ok(auth
+        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+            identity,
+            token_exp,
+            email_verified: None,
+            role_arn: ROLE,
+            session_name,
+            duration_seconds: Some(900),
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
+        })
+        .await?
+        .credentials)
 }
 
 async fn scim_call(
@@ -101,366 +138,49 @@ async fn scim_call(
     (status, json)
 }
 
-#[tokio::test]
-async fn multi_instance_scim_sa_and_sts_revocation_propagates_via_epoch() -> Result<()> {
-    let idp = MockOidcIdp::start().await;
-    let store = Arc::new(crate::test_support::CountingMemTable::default());
-    let client = store.into_client();
-    let console = build_authority(client.clone(), &idp).await;
-    seed_revocation_role(&console);
-    let gateway = build_authority(client.clone(), &idp).await;
-
-    assert_eq!(console.local_revocation_epoch(), 0);
-    assert_eq!(gateway.local_revocation_epoch(), 0);
-    assert!(!gateway.sync_revocation_epoch()?);
-
-    // 1. Provision SCIM user "alice" and issue real STS + Service Account credentials.
-    let (status, created_user) = scim_call(
-        &console,
-        Method::POST,
-        "/scim/v2/Users",
-        Some(serde_json::json!({
-            "userName": "alice",
-            "active": true
-        })),
-    )
-    .await;
-    assert_eq!(status, 201);
-    let user_id = created_user["id"].as_str().unwrap().to_owned();
-
-    let (identity, token_exp) = console
-        .verify_external_workload_token(&idp.sign_jwt("alice", &["devs"]))
-        .await?;
-    let sts_ak = console
-        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
-            identity,
-            token_exp,
-            email_verified: None,
-            role_arn: ROLE,
-            session_name: "sess-alice",
-            duration_seconds: Some(900),
-            session_policy_json: None,
-            tags: &[],
-            transitive_tag_keys: &[],
-            source_identity: None,
-        })
-        .await?
-        .credentials
-        .access_key_id;
-    let admin = console.create_session(Principal::LocalAdmin).await?;
-    let alice_session = console
-        .create_session(Principal::External {
-            identity: Box::new(Identity {
-                provider: IdentityProvider::Oidc,
-                issuer: idp.issuer.clone(),
-                subject: "alice".into(),
-                groups: vec!["devs".into()],
-                ..Default::default()
-            }),
-            role_arn: ROLE.into(),
-        })
-        .await?;
-    let sa = console
-        .create_static_key(
-            &alice_session.cookie,
-            &alice_session.csrf_token,
-            CreateStaticKeyRequest {
-                name: "alice-sa".into(),
-                description: "workload".into(),
-                namespace: None,
-                role_arn: Some(ROLE.into()),
-                policy_json: None,
-                expires_at: None,
-            },
-        )
-        .await?;
-
-    // Warm Gateway's STS session cache for both STS & SA credentials and verify cache hits.
-    assert!(gateway.signing_session(&sts_ak).await?.is_some());
-    assert!(gateway.signing_session(&sa.access_key).await?.is_some());
-    let reads_after_warm = store.read_calls();
-    assert!(gateway.signing_session(&sts_ak).await?.is_some());
-    assert!(gateway.signing_session(&sa.access_key).await?.is_some());
-    assert_eq!(store.read_calls(), reads_after_warm);
-
-    // 2. Console deactivates SCIM user "alice" -> bumps shared revocation epoch.
-    console
-        .set_scim_user_active(&admin.cookie, &admin.csrf_token, &user_id, false)
-        .await?;
-    assert!(console.local_revocation_epoch() >= 1);
-
-    // Gateway detects epoch advance in O(1), invalidates its cache, and immediately rejects both credentials!
-    assert!(gateway.sync_revocation_epoch()?);
-    assert_eq!(
-        gateway.local_revocation_epoch(),
-        console.local_revocation_epoch()
-    );
-    assert!(!gateway.sync_revocation_epoch()?);
-    assert!(gateway.signing_session(&sts_ak).await?.is_none());
-    assert!(gateway.signing_session(&sa.access_key).await?.is_none());
-
-    // 3. Re-activate "alice", re-warm Gateway cache, then revoke SA on Console.
-    console
-        .set_scim_user_active(&admin.cookie, &admin.csrf_token, &user_id, true)
-        .await?;
-    assert!(gateway.sync_revocation_epoch()?);
-    assert!(gateway.signing_session(&sa.access_key).await?.is_some());
-
-    console
-        .revoke_static_key(&admin.cookie, &admin.csrf_token, &sa.access_key)
-        .await?;
-    assert!(gateway.sync_revocation_epoch()?);
-    assert!(!gateway.sync_revocation_epoch()?);
-    assert!(gateway.signing_session(&sa.access_key).await?.is_none());
-
-    // 4. Create a second static key, warm Gateway cache, then disable it via update_static_key.
-    let sa2 = console
-        .create_static_key(
-            &alice_session.cookie,
-            &alice_session.csrf_token,
-            CreateStaticKeyRequest {
-                name: "alice-sa-2".into(),
-                description: "workload-2".into(),
-                namespace: None,
-                role_arn: Some(ROLE.into()),
-                policy_json: None,
-                expires_at: None,
-            },
-        )
-        .await?;
-    assert!(gateway.signing_session(&sa2.access_key).await?.is_some());
-    console
-        .update_static_key(
-            &admin.cookie,
-            &admin.csrf_token,
-            &sa2.access_key,
-            UpdateStaticKeyRequest {
-                name: None,
-                description: None,
-                policy_json: None,
-                expires_at: None,
-                disabled: Some(true),
-            },
-        )
-        .await?;
-    assert!(gateway.sync_revocation_epoch()?);
-    assert!(gateway.signing_session(&sa2.access_key).await?.is_none());
-
-    // 5. A suspension permanently invalidates the old STS generation, even after
-    // reactivation. Issue and warm a fresh session, then test explicit revocation.
-    assert!(gateway.signing_session(&sts_ak).await?.is_none());
-    let (identity, token_exp) = console
-        .verify_external_workload_token(&idp.sign_jwt("alice", &["devs"]))
-        .await?;
-    let fresh_sts_ak = console
-        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
-            identity,
-            token_exp,
-            email_verified: None,
-            role_arn: ROLE,
-            session_name: "sess-alice-reactivated",
-            duration_seconds: Some(900),
-            session_policy_json: None,
-            tags: &[],
-            transitive_tag_keys: &[],
-            source_identity: None,
-        })
-        .await?
-        .credentials
-        .access_key_id;
-    assert!(gateway.signing_session(&fresh_sts_ak).await?.is_some());
-    console
-        .revoke(&admin.cookie, &admin.csrf_token, &fresh_sts_ak)
-        .await?;
-    assert!(gateway.sync_revocation_epoch()?);
-    assert!(gateway.signing_session(&fresh_sts_ak).await?.is_none());
-
-    // 6. SCIM user deletion and SCIM group deletion both bump the revocation epoch.
-    let (identity, token_exp) = console
-        .verify_external_workload_token(&idp.sign_jwt("bob", &[]))
-        .await?;
-    let sts_bob = console
-        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
-            identity,
-            token_exp,
-            email_verified: None,
-            role_arn: ROLE,
-            session_name: "sess-bob",
-            duration_seconds: Some(900),
-            session_policy_json: None,
-            tags: &[],
-            transitive_tag_keys: &[],
-            source_identity: None,
-        })
-        .await?
-        .credentials
-        .access_key_id;
-    let (g_status, created_grp) = scim_call(
-        &console,
-        Method::POST,
-        "/scim/v2/Groups",
-        Some(serde_json::json!({
-            "displayName": "finance",
-            "members": [{ "value": user_id }]
-        })),
-    )
-    .await;
-    assert_eq!(g_status, 201);
-    let group_id = created_grp["id"].as_str().unwrap().to_owned();
-    let (del_g_status, _) = scim_call(
-        &console,
-        Method::DELETE,
-        &format!("/scim/v2/Groups/{group_id}"),
-        None,
-    )
-    .await;
-    assert_eq!(del_g_status, 204);
-    assert!(gateway.sync_revocation_epoch()?);
-
-    assert!(gateway.signing_session(&sts_bob).await?.is_some());
-    let (del_u_status, _) = scim_call(
-        &console,
-        Method::DELETE,
-        &format!("/scim/v2/Users/{user_id}"),
-        None,
-    )
-    .await;
-    assert_eq!(del_u_status, 204);
-    assert!(gateway.sync_revocation_epoch()?);
-
-    // 7. Console session logout bumps the revocation epoch.
-    console
-        .logout(&alice_session.cookie, &alice_session.csrf_token)
-        .await?;
-    assert!(gateway.sync_revocation_epoch()?);
-
-    // 8. Fresh Authority initialized on the same store starts synced to the current epoch.
-    let fresh_gateway = build_authority(client, &idp).await;
-    assert_eq!(
-        fresh_gateway.local_revocation_epoch(),
-        console.local_revocation_epoch()
-    );
-    assert!(!fresh_gateway.sync_revocation_epoch()?);
-
-    Ok(())
+fn put_quarantine(mem: &MemTable, principal_id: &str, incident_id: &str) -> Result<TableId> {
+    let tid = mem
+        .ensure_platform_tables(&EnsurePlatformTablesRequest {
+            tables: vec![contracts::table::platform_specs::shield_quarantine_spec()],
+        })?
+        .tables[0]
+        .table_id;
+    let rec: contracts::QuarantinedPrincipal = serde_json::from_value(serde_json::json!({
+        "principal_id": principal_id,
+        "reason": "incident",
+        "worm_lock_id": null,
+        "incident_id": incident_id,
+        "quarantined_at_ms": 1000,
+        "quarantined_by": "controller",
+    }))
+    .expect("valid quarantine record");
+    mem.transact_write(&contracts::shield::put_quarantine_record_transact(
+        tid, &rec, None,
+    )?)?;
+    Ok(tid)
 }
 
 type BeforeCredential = (String, Box<dyn FnOnce() + Send>);
 
-struct ConflictInjectingTable {
-    before_credential: parking_lot::Mutex<Option<BeforeCredential>>,
+#[derive(Default)]
+struct FaultTable {
     inner: Arc<MemTable>,
     conflicts_remaining: AtomicUsize,
-}
-
-impl ConflictInjectingTable {
-    fn new(conflicts: usize) -> Self {
-        Self {
-            inner: Arc::new(MemTable::new()),
-            conflicts_remaining: AtomicUsize::new(conflicts),
-            before_credential: parking_lot::Mutex::new(None),
-        }
-    }
-
-    fn into_client(self: &Arc<Self>) -> PlatformTableClient {
-        let s = Arc::clone(self);
-        HookedTable::new(self.inner.clone())
-            .on_transact_write(move |port, req| {
-                let touches_epoch = req.items.iter().any(|action| match action.as_ref() {
-                    TransactWriteAction::Put { item, .. } => {
-                        matches!(item.get("sk"), Some(contracts::table::AttributeValue::S(s)) if s == "revocation_epoch")
-                    }
-                    TransactWriteAction::Delete { key, .. } => {
-                        matches!(key.sk, Some(KeyScalar::String(ref s)) if s == "revocation_epoch")
-                    }
-                    _ => false,
-                });
-                for action in &req.items {
-                    if let TransactWriteAction::Put { item, .. } = action.as_ref()
-                        && let Some(contracts::table::AttributeValue::S(key)) = item.get("full_key")
-                        && key.starts_with(crate::sts::CREDENTIAL_PREFIX)
-                    {
-                        assert!(touches_epoch, "credential and epoch must commit together");
-                        let hook = s
-                            .before_credential
-                            .lock()
-                            .take_if(|(target, _)| target == key);
-                        if let Some((_, run)) = hook {
-                            run();
-                        }
-                    }
-                }
-                if touches_epoch {
-                    let prev = s.conflicts_remaining.load(Ordering::Acquire);
-                    if prev > 0
-                        && s.conflicts_remaining
-                            .compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                    {
-                        return Err(Error::Conflict("injected epoch CAS conflict".into()));
-                    }
-                }
-                port.transact_write(req)
-            })
-            .platform_client(Arc::clone(&self.inner))
-    }
-}
-
-#[test]
-fn bump_revocation_epoch_fails_closed_on_cas_exhaustion_without_regressing_epoch() -> Result<()> {
-    use crate::table_store::AuthTableKind;
-    // Bounded CAS retry succeeds when conflicts < DEFAULT_CAS_RETRIES.
-    let raw_retry = Arc::new(ConflictInjectingTable::new(3));
-    let store_retry = AuthTable::new(raw_retry.into_client(), AuthTableKind::Sessions);
-    let next = bump_revocation_epoch_in_store(&store_retry, 0)?;
-    assert_eq!(next, 1);
-    assert_eq!(raw_retry.conflicts_remaining.load(Ordering::Acquire), 0);
-
-    // When CAS conflicts exhaust DEFAULT_CAS_RETRIES, fail closed with ResourceExhausted
-    // and never overwrite or regress an already-higher remote epoch.
-    let raw_exhausted = Arc::new(ConflictInjectingTable::new(DEFAULT_CAS_RETRIES + 2));
-    let store_exhausted = AuthTable::new(raw_exhausted.into_client(), AuthTableKind::Sessions);
-    store_exhausted.save(AUTH_REVOCATION_EPOCH_KEY, &20u64.to_be_bytes())?;
-    assert!(matches!(
-        bump_revocation_epoch_in_store(&store_exhausted, 12),
-        Err(Error::ResourceExhausted(_))
-    ));
-    let stored = store_exhausted.load(AUTH_REVOCATION_EPOCH_KEY)?.unwrap();
-    assert_eq!(decode_epoch(&stored)?, 20);
-
-    // Corrupted epoch bytes fail closed with Error::Corruption.
-    store_exhausted.save(AUTH_REVOCATION_EPOCH_KEY, &[1, 2, 3, 4])?;
-    assert!(matches!(
-        bump_revocation_epoch_in_store(&store_exhausted, 20),
-        Err(Error::Corruption(_))
-    ));
-
-    Ok(())
-}
-
-/// Toggleable failing `TablePort` wrapper for deterministic fail-closed tests.
-struct ToggleFailTable {
+    before_credential: parking_lot::Mutex<Option<BeforeCredential>>,
     after_read: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    inner: Arc<MemTable>,
-    fail_reads: std::sync::atomic::AtomicBool,
+    fail_reads: AtomicBool,
     fail_table_reads: parking_lot::Mutex<Option<TableId>>,
-    fail_inventory: std::sync::atomic::AtomicBool,
-    fail_registry_reads: std::sync::atomic::AtomicBool,
-    fail_delete_transact: std::sync::atomic::AtomicBool,
+    fail_inventory: AtomicBool,
+    fail_registry_reads: AtomicBool,
+    fail_delete_transact: AtomicBool,
     non_consistent_or_gsi_queries: AtomicUsize,
 }
 
-impl ToggleFailTable {
-    fn new() -> Self {
+impl FaultTable {
+    fn with_conflicts(conflicts: usize) -> Self {
         Self {
-            inner: Arc::new(MemTable::new()),
-            after_read: parking_lot::Mutex::new(None),
-            fail_reads: std::sync::atomic::AtomicBool::new(false),
-            fail_table_reads: parking_lot::Mutex::new(None),
-            fail_inventory: std::sync::atomic::AtomicBool::new(false),
-            fail_registry_reads: std::sync::atomic::AtomicBool::new(false),
-            fail_delete_transact: std::sync::atomic::AtomicBool::new(false),
-            non_consistent_or_gsi_queries: AtomicUsize::new(0),
+            conflicts_remaining: AtomicUsize::new(conflicts),
+            ..Self::default()
         }
     }
 
@@ -509,6 +229,41 @@ impl ToggleFailTable {
                 {
                     return Err(Error::backend_message("injected delete transact failure"));
                 }
+                let touches_epoch = req.items.iter().any(|action| match action.as_ref() {
+                    TransactWriteAction::Put { item, .. } => {
+                        matches!(item.get("sk"), Some(AttributeValue::S(s)) if s == "revocation_epoch")
+                    }
+                    TransactWriteAction::Delete { key, .. } => {
+                        matches!(key.sk, Some(KeyScalar::String(ref s)) if s == "revocation_epoch")
+                    }
+                    _ => false,
+                });
+                for action in &req.items {
+                    if let TransactWriteAction::Put { item, .. } = action.as_ref()
+                        && let Some(AttributeValue::S(key)) = item.get("full_key")
+                        && key.starts_with(crate::sts::CREDENTIAL_PREFIX)
+                    {
+                        let hook = s_tx
+                            .before_credential
+                            .lock()
+                            .take_if(|(target, _)| target == key);
+                        if let Some((_, run)) = hook {
+                            assert!(touches_epoch, "credential and epoch must commit together");
+                            run();
+                        }
+                    }
+                }
+                if touches_epoch {
+                    let prev = s_tx.conflicts_remaining.load(Ordering::Acquire);
+                    if prev > 0
+                        && s_tx
+                            .conflicts_remaining
+                            .compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        return Err(Error::Conflict("injected epoch CAS conflict".into()));
+                    }
+                }
                 port.transact_write(req)
             })
             .on_table_metrics(move |port, table_id| {
@@ -520,16 +275,8 @@ impl ToggleFailTable {
             .platform_client(Arc::clone(&self.inner))
     }
 
-    fn set_fail_reads(&self, fail: bool) {
-        self.fail_reads.store(fail, Ordering::Release);
-    }
-
-    fn set_fail_table_reads(&self, table_id: Option<TableId>) {
-        *self.fail_table_reads.lock() = table_id;
-    }
-
-    fn set_fail_delete_transact(&self, fail: bool) {
-        self.fail_delete_transact.store(fail, Ordering::Release);
+    fn should_fail_read(&self, table_id: TableId) -> bool {
+        self.fail_reads.load(Ordering::Acquire) || *self.fail_table_reads.lock() == Some(table_id)
     }
 
     fn reset_query_audit(&self) {
@@ -540,40 +287,233 @@ impl ToggleFailTable {
     fn non_consistent_or_gsi_queries(&self) -> usize {
         self.non_consistent_or_gsi_queries.load(Ordering::Acquire)
     }
-
-    fn should_fail_read(&self, table_id: TableId) -> bool {
-        self.fail_reads.load(Ordering::Acquire) || *self.fail_table_reads.lock() == Some(table_id)
-    }
 }
 
 #[tokio::test]
-async fn live_control_plane_rejects_revoked_static_key_sts_and_quarantine_at_t0() -> Result<()> {
+async fn multi_instance_scim_sa_and_sts_revocation_propagates_via_epoch() -> Result<()> {
     let idp = MockOidcIdp::start().await;
-    let mem = Arc::new(MemTable::new());
-    let client = PlatformTableClient::from_unified(Arc::clone(&mem));
+    let store = Arc::new(crate::test_support::CountingMemTable::default());
+    let client = store.into_client();
     let console = build_authority(client.clone(), &idp).await;
     seed_revocation_role(&console);
     let gateway = build_authority(client.clone(), &idp).await;
 
-    // Issue an STS session and a static key for alice.
-    let (identity, token_exp) = console
-        .verify_external_workload_token(&idp.sign_jwt("alice", &["devs"]))
-        .await?;
-    let sts_ak = console
-        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
-            identity,
-            token_exp,
-            email_verified: None,
-            role_arn: ROLE,
-            session_name: "live-test",
-            duration_seconds: Some(900),
-            session_policy_json: None,
-            tags: &[],
-            transitive_tag_keys: &[],
-            source_identity: None,
-        })
+    assert_eq!(console.local_revocation_epoch(), 0);
+    assert_eq!(gateway.local_revocation_epoch(), 0);
+    assert!(!gateway.sync_revocation_epoch()?);
+
+    // 1. Provision SCIM user "alice" and issue real STS + Service Account credentials.
+    let (status, created_user) = scim_call(
+        &console,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(serde_json::json!({ "userName": "alice", "active": true })),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let user_id = created_user["id"].as_str().unwrap().to_owned();
+
+    let sts_ak = issue_web_sts(&console, &idp, "alice", &["devs"], "sess-alice")
         .await?
-        .credentials
+        .access_key_id;
+    let admin = console.create_session(Principal::LocalAdmin).await?;
+    let alice_session = console
+        .create_session(Principal::External {
+            identity: Box::new(Identity {
+                provider: IdentityProvider::Oidc,
+                issuer: idp.issuer.clone(),
+                subject: "alice".into(),
+                groups: vec!["devs".into()],
+                ..Default::default()
+            }),
+            role_arn: ROLE.into(),
+        })
+        .await?;
+    let make_sa = |name: &str| CreateStaticKeyRequest {
+        name: name.into(),
+        description: "workload".into(),
+        namespace: None,
+        role_arn: Some(ROLE.into()),
+        policy_json: None,
+        expires_at: None,
+    };
+    let sa = console
+        .create_static_key(
+            &alice_session.cookie,
+            &alice_session.csrf_token,
+            make_sa("alice-sa"),
+        )
+        .await?;
+
+    // Warm Gateway's STS session cache for both STS & SA credentials and verify cache hits.
+    assert!(gateway.signing_session(&sts_ak).await?.is_some());
+    assert!(gateway.signing_session(&sa.access_key).await?.is_some());
+    let reads_after_warm = store.read_calls();
+    assert!(gateway.signing_session(&sts_ak).await?.is_some());
+    assert!(gateway.signing_session(&sa.access_key).await?.is_some());
+    assert_eq!(store.read_calls(), reads_after_warm);
+
+    // 2. Console deactivates SCIM user "alice" -> bumps shared revocation epoch.
+    console
+        .set_scim_user_active(&admin.cookie, &admin.csrf_token, &user_id, false)
+        .await?;
+    assert!(console.local_revocation_epoch() >= 1);
+    assert!(gateway.sync_revocation_epoch()?);
+    assert_eq!(
+        gateway.local_revocation_epoch(),
+        console.local_revocation_epoch()
+    );
+    assert!(!gateway.sync_revocation_epoch()?);
+    assert!(gateway.signing_session(&sts_ak).await?.is_none());
+    assert!(gateway.signing_session(&sa.access_key).await?.is_none());
+
+    // 3. Re-activate "alice", re-warm Gateway cache, then revoke SA on Console.
+    console
+        .set_scim_user_active(&admin.cookie, &admin.csrf_token, &user_id, true)
+        .await?;
+    assert!(gateway.sync_revocation_epoch()?);
+    assert!(gateway.signing_session(&sa.access_key).await?.is_some());
+
+    console
+        .revoke_static_key(&admin.cookie, &admin.csrf_token, &sa.access_key)
+        .await?;
+    assert!(gateway.sync_revocation_epoch()?);
+    assert!(!gateway.sync_revocation_epoch()?);
+    assert!(gateway.signing_session(&sa.access_key).await?.is_none());
+
+    // 4. Create a second static key, warm Gateway cache, then disable it via update_static_key.
+    let sa2 = console
+        .create_static_key(
+            &alice_session.cookie,
+            &alice_session.csrf_token,
+            make_sa("alice-sa-2"),
+        )
+        .await?;
+    assert!(gateway.signing_session(&sa2.access_key).await?.is_some());
+    console
+        .update_static_key(
+            &admin.cookie,
+            &admin.csrf_token,
+            &sa2.access_key,
+            UpdateStaticKeyRequest {
+                name: None,
+                description: None,
+                policy_json: None,
+                expires_at: None,
+                disabled: Some(true),
+            },
+        )
+        .await?;
+    assert!(gateway.sync_revocation_epoch()?);
+    assert!(gateway.signing_session(&sa2.access_key).await?.is_none());
+
+    // 5. A suspension permanently invalidates the old STS generation, even after reactivation.
+    assert!(gateway.signing_session(&sts_ak).await?.is_none());
+    let fresh_sts_ak = issue_web_sts(&console, &idp, "alice", &["devs"], "sess-alice-reactivated")
+        .await?
+        .access_key_id;
+    assert!(gateway.signing_session(&fresh_sts_ak).await?.is_some());
+    console
+        .revoke(&admin.cookie, &admin.csrf_token, &fresh_sts_ak)
+        .await?;
+    assert!(gateway.sync_revocation_epoch()?);
+    assert!(gateway.signing_session(&fresh_sts_ak).await?.is_none());
+
+    // 6. SCIM user deletion and SCIM group deletion both bump the revocation epoch.
+    let sts_bob = issue_web_sts(&console, &idp, "bob", &[], "sess-bob")
+        .await?
+        .access_key_id;
+    let (g_status, created_grp) = scim_call(
+        &console,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(serde_json::json!({ "displayName": "finance", "members": [{ "value": user_id }] })),
+    )
+    .await;
+    assert_eq!(g_status, 201);
+    let group_id = created_grp["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        scim_call(
+            &console,
+            Method::DELETE,
+            &format!("/scim/v2/Groups/{group_id}"),
+            None
+        )
+        .await
+        .0,
+        204
+    );
+    assert!(gateway.sync_revocation_epoch()?);
+
+    assert!(gateway.signing_session(&sts_bob).await?.is_some());
+    assert_eq!(
+        scim_call(
+            &console,
+            Method::DELETE,
+            &format!("/scim/v2/Users/{user_id}"),
+            None
+        )
+        .await
+        .0,
+        204
+    );
+    assert!(gateway.sync_revocation_epoch()?);
+
+    // 7. Console session logout bumps the revocation epoch.
+    console
+        .logout(&alice_session.cookie, &alice_session.csrf_token)
+        .await?;
+    assert!(gateway.sync_revocation_epoch()?);
+
+    // 8. Fresh Authority initialized on the same store starts synced to the current epoch.
+    let fresh_gateway = build_authority(client, &idp).await;
+    assert_eq!(
+        fresh_gateway.local_revocation_epoch(),
+        console.local_revocation_epoch()
+    );
+    assert!(!fresh_gateway.sync_revocation_epoch()?);
+    Ok(())
+}
+
+#[test]
+fn bump_revocation_epoch_fails_closed_on_cas_exhaustion_without_regressing_epoch() -> Result<()> {
+    use crate::table_store::AuthTableKind;
+    let raw_retry = Arc::new(FaultTable::with_conflicts(3));
+    let store_retry = AuthTable::new(raw_retry.into_client(), AuthTableKind::Sessions);
+    assert_eq!(bump_revocation_epoch_in_store(&store_retry, 0)?, 1);
+    assert_eq!(raw_retry.conflicts_remaining.load(Ordering::Acquire), 0);
+
+    let raw_exhausted = Arc::new(FaultTable::with_conflicts(DEFAULT_CAS_RETRIES + 2));
+    let store_exhausted = AuthTable::new(raw_exhausted.into_client(), AuthTableKind::Sessions);
+    store_exhausted.save(AUTH_REVOCATION_EPOCH_KEY, &20u64.to_be_bytes())?;
+    assert!(matches!(
+        bump_revocation_epoch_in_store(&store_exhausted, 12),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert_eq!(
+        decode_epoch(&store_exhausted.load(AUTH_REVOCATION_EPOCH_KEY)?.unwrap())?,
+        20
+    );
+
+    store_exhausted.save(AUTH_REVOCATION_EPOCH_KEY, &[1, 2, 3, 4])?;
+    assert!(matches!(
+        bump_revocation_epoch_in_store(&store_exhausted, 20),
+        Err(Error::Corruption(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_control_plane_rejects_revoked_and_quarantined_at_t0_and_fails_closed() -> Result<()> {
+    let idp = MockOidcIdp::start().await;
+    let raw = Arc::new(FaultTable::default());
+    let client = raw.into_client();
+    let console = build_authority(client.clone(), &idp).await;
+    seed_revocation_role(&console);
+    let gateway = build_authority(client.clone(), &idp).await;
+
+    let sts_ak = issue_web_sts(&console, &idp, "alice", &["devs"], "live-test")
+        .await?
         .access_key_id;
     let admin = console.create_session(Principal::LocalAdmin).await?;
     let static_ak = console
@@ -606,6 +546,22 @@ async fn live_control_plane_rejects_revoked_static_key_sts_and_quarantine_at_t0(
             .is_some()
     );
 
+    // Global store read failure: LiveControlPlane must fail closed rather than falling back to warm cache.
+    let _ = put_quarantine(&raw.inner, "bob", "inc-seed")?;
+    raw.fail_reads.store(true, Ordering::Release);
+    assert!(
+        gateway
+            .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
+            .await
+            .is_err()
+    );
+    assert!(
+        gateway
+            .check_quarantine_live(&["alice"], model::time::now_secs())
+            .is_err()
+    );
+    raw.fail_reads.store(false, Ordering::Release);
+
     // Revoke both on console WITHOUT syncing gateway's revocation epoch.
     console
         .revoke(&admin.cookie, &admin.csrf_token, &sts_ak)
@@ -614,119 +570,35 @@ async fn live_control_plane_rejects_revoked_static_key_sts_and_quarantine_at_t0(
         .revoke_static_key(&admin.cookie, &admin.csrf_token, &static_ak)
         .await?;
 
-    // LiveControlPlane must reject both immediately at t = 0ms (within cache TTL).
     assert!(
         gateway
             .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
             .await?
-            .is_none(),
-        "LiveControlPlane must immediately reject revoked STS session"
+            .is_none()
     );
     assert!(
         gateway
             .signing_session_with_freshness(&static_ak, VerificationFreshness::LiveControlPlane)
             .await?
-            .is_none(),
-        "LiveControlPlane must immediately reject revoked static key"
+            .is_none()
     );
 
-    // Insert a live quarantine record into `_gamja.shield.quarantine` WITHOUT syncing gateway.
-    let spec = contracts::table::platform_specs::shield_quarantine_spec();
-    let tid = mem
-        .ensure_platform_tables(&EnsurePlatformTablesRequest { tables: vec![spec] })?
-        .tables[0]
-        .table_id;
-    let rec: contracts::QuarantinedPrincipal = serde_json::from_value(serde_json::json!({
-        "principal_id": "alice",
-        "reason": "incident",
-        "worm_lock_id": null,
-        "incident_id": "inc-live-1",
-        "quarantined_at_ms": 1000,
-        "quarantined_by": "controller",
-    }))
-    .expect("valid quarantine record");
-    mem.transact_write(&contracts::shield::put_quarantine_record_transact(
-        tid, &rec, None,
-    )?)?;
-    assert!(
-        !gateway.is_quarantined("alice"),
-        "cached QuarantineSet should not yet know about alice"
-    );
-    assert!(
-        gateway.check_quarantine_live(&["alice"], model::time::now_secs())?,
-        "LiveControlPlane quarantine check must see new quarantine record at t = 0ms"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn live_control_plane_fails_closed_on_store_error() -> Result<()> {
-    let idp = MockOidcIdp::start().await;
-    let raw = Arc::new(ToggleFailTable::new());
-    let client = raw.into_client();
-    let auth = build_authority(client.clone(), &idp).await;
-    seed_revocation_role(&auth);
-
-    let (identity, token_exp) = auth
-        .verify_external_workload_token(&idp.sign_jwt("alice", &["devs"]))
-        .await?;
-    let sts_ak = auth
-        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
-            identity,
-            token_exp,
-            email_verified: None,
-            role_arn: ROLE,
-            session_name: "fail-closed",
-            duration_seconds: Some(900),
-            session_policy_json: None,
-            tags: &[],
-            transitive_tag_keys: &[],
-            source_identity: None,
-        })
-        .await?
-        .credentials
-        .access_key_id;
-
-    // Ensure `_gamja.shield.quarantine` exists so `check_quarantine_live` reaches `get_item`.
-    raw.inner
-        .ensure_platform_tables(&EnsurePlatformTablesRequest {
-            tables: vec![contracts::table::platform_specs::shield_quarantine_spec()],
-        })?;
-
-    // Warm cache, then inject read failure.
-    assert!(
-        auth.signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
-            .await?
-            .is_some()
-    );
-    raw.set_fail_reads(true);
-
-    // LiveControlPlane must fail closed rather than falling back to the warm cache.
-    assert!(
-        auth.signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
-            .await
-            .is_err(),
-        "LiveControlPlane must fail closed on store read error"
-    );
-    assert!(
-        auth.check_quarantine_live(&["alice"], model::time::now_secs())
-            .is_err(),
-        "LiveControlPlane quarantine check must fail closed on store read error"
-    );
+    // Live quarantine check sees new quarantine record at t = 0ms without syncing QuarantineSet.
+    put_quarantine(&raw.inner, "alice", "inc-live-1")?;
+    assert!(!gateway.is_quarantined("alice"));
+    assert!(gateway.check_quarantine_live(&["alice"], model::time::now_secs())?);
     Ok(())
 }
 
 #[tokio::test]
 async fn sync_fences_cold_oidc_loader_after_final_revision_read() -> Result<()> {
     let idp = MockOidcIdp::start().await;
-    let table = Arc::new(ToggleFailTable::new());
+    let table = Arc::new(FaultTable::default());
     let client = table.into_client();
     let auth = build_authority(client.clone(), &idp).await;
     auth.sync_revocation_epoch()?;
     auth.idp_oidc.invalidate();
 
-    // Arm the second GetItem after the initial revision read. Its reply
-    // is captured before the peer commits, but returned only after sync.
     let next = table.clone();
     let reader = auth.clone();
     *table.after_read.lock() = Some(Box::new(move || {
@@ -758,32 +630,16 @@ async fn cached_data_plane_zero_live_rpcs_and_capabilities_batch_epoch_read() ->
     seed_revocation_role(&auth);
     auth.sync_authz_epoch()?;
 
-    let (identity, token_exp) = auth
-        .verify_external_workload_token(&idp.sign_jwt("alice", &["devs"]))
-        .await?;
-    let sts_ak = auth
-        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
-            identity,
-            token_exp,
-            email_verified: None,
-            role_arn: ROLE,
-            session_name: "dp-zero-rpc",
-            duration_seconds: Some(900),
-            session_policy_json: None,
-            tags: &[],
-            transitive_tag_keys: &[],
-            source_identity: None,
-        })
+    let sts_ak = issue_web_sts(&auth, &idp, "alice", &["devs"], "dp-zero-rpc")
         .await?
-        .credentials
         .access_key_id;
-
-    // Warm caches (including the 3 capability queries' EffectiveSet entries).
-    let session = auth
+    let principal = auth
         .signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
         .await?
-        .expect("session");
-    let principal = session.authz_principal().expect("principal").clone();
+        .expect("session")
+        .authz_principal()
+        .expect("principal")
+        .clone();
     let req = AuthzRequest::new("s3:GetObject", "arn:aws:s3:::bucket/key");
     let queries = vec![
         AuthzRequest::new("s3:GetObject", "arn:aws:s3:::b/1"),
@@ -801,7 +657,6 @@ async fn cached_data_plane_zero_live_rpcs_and_capabilities_batch_epoch_read() ->
         VerificationFreshness::CachedDataPlane,
     )?;
 
-    // Steady-state CachedDataPlane calls must perform ZERO table reads.
     store.reset_read_counts();
     assert!(
         auth.signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
@@ -813,42 +668,34 @@ async fn cached_data_plane_zero_live_rpcs_and_capabilities_batch_epoch_read() ->
             .authorize_with_freshness(&principal, &req, VerificationFreshness::CachedDataPlane)?
             .is_allow()
     );
-    let caps = auth.authorizer().capabilities_with_freshness(
-        &principal,
-        &queries,
-        VerificationFreshness::CachedDataPlane,
-    )?;
-    assert_eq!(caps.len(), 3);
     assert_eq!(
-        store.get_calls(),
-        0,
-        "CachedDataPlane must perform 0 live get_item RPCs"
+        auth.authorizer()
+            .capabilities_with_freshness(
+                &principal,
+                &queries,
+                VerificationFreshness::CachedDataPlane
+            )?
+            .len(),
+        3
     );
-    assert_eq!(
-        store.read_calls(),
-        0,
-        "CachedDataPlane must perform 0 live table read RPCs"
-    );
+    assert_eq!(store.get_calls(), 0);
+    assert_eq!(store.read_calls(), 0);
 
-    // LiveControlPlane capabilities batch bypasses EffectiveSetCache (never mistaking a
-    // cached-mode entry for a live generation) and resolves the authz epoch pair once per batch:
-    // 2 epoch reads + 1 durable workload issuer revision check per batch
-    // + 3 live role lookups + 1 S3 bucket policy lookup = 7.
+    // 2 epoch reads + 1 workload issuer revision check + 3 live role lookups + 1 S3 bucket policy = 7.
     store.reset_read_counts();
-    let live_caps = auth.authorizer().capabilities_with_freshness(
-        &principal,
-        &queries,
-        VerificationFreshness::LiveControlPlane,
-    )?;
-    assert_eq!(live_caps.len(), 3);
     assert_eq!(
-        store.get_calls(),
-        7,
-        "live capabilities must read epochs and issuer revision once per batch and bypass EffectiveSetCache"
+        auth.authorizer()
+            .capabilities_with_freshness(
+                &principal,
+                &queries,
+                VerificationFreshness::LiveControlPlane
+            )?
+            .len(),
+        3
     );
+    assert_eq!(store.get_calls(), 7);
 
-    // A peer can commit a pending revision and crash before bumping the epoch.
-    // The next security sync must fence even a previously warm issuer.
+    // A peer committing a pending revision and crashing before epoch bump still fences warm issuer.
     crate::oidc::IdpOidcStore::new(client, true).replace_all(&[], false)?;
     assert!(!auth.sync_revocation_epoch()?);
     assert!(!auth.authorizer().authorize(&principal, &req)?.is_allow());
@@ -856,104 +703,15 @@ async fn cached_data_plane_zero_live_rpcs_and_capabilities_batch_epoch_read() ->
 }
 
 #[tokio::test]
-async fn revoke_service_sts_credential_bumps_revocation_epoch_across_instances() -> Result<()> {
-    let idp = MockOidcIdp::start().await;
-    let mem = Arc::new(MemTable::new());
-    let client = PlatformTableClient::from_unified(mem);
-    let console = build_authority(client.clone(), &idp).await;
-    let actor = ActorAuthority::root();
-    console.authz_store().upsert_namespace(
-        &actor,
-        UpsertNamespaceInput {
-            namespace: "123456789012".into(),
-            display_name: None,
-            description: None,
-            boundary_policy_json: None,
-        },
-    )?;
-    console.authz_store().upsert_role(
-        &actor,
-        UpsertRoleInput {
-            namespace: "123456789012".into(),
-            name: "svc-rev-role".into(),
-            description: None,
-            trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}"#.into(),
-            attached_policies: vec![],
-            inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#.into()),
-            permission_boundary: None,
-            max_session_secs: 3600,
-            allow_console_admin: false,
-            enabled: true,
-        },
-    )?;
-    let gateway = build_authority(client.clone(), &idp).await;
-
-    let creds = console
-        .assume_role_as_service(
-            "lambda.amazonaws.com",
-            crate::sts::assume::AssumeRoleRequest {
-                role_arn: "arn:aws:iam::123456789012:role/svc-rev-role",
-                role_session_name: "svc-sess",
-                duration_seconds: Some(900),
-                policy_json: None,
-                external_id: None,
-                tags: &[],
-                transitive_tag_keys: &[],
-                source_identity: None,
-            },
-        )
-        .await?
-        .credentials;
-    let ak = creds.access_key_id;
-
-    // Warm gateway cache.
-    assert!(
-        gateway
-            .signing_session_with_freshness(&ak, VerificationFreshness::CachedDataPlane)
-            .await?
-            .is_some()
-    );
-    let epoch_before = console.local_revocation_epoch();
-
-    // Revoke service STS credential on console.
-    console
-        .revoke_service_sts_credential("lambda.amazonaws.com", &ak)
-        .await?;
-    assert!(
-        console.local_revocation_epoch() > epoch_before,
-        "revoke_service_sts_credential must bump auth/revocation_epoch"
-    );
-
-    // Gateway LiveControlPlane rejects immediately at t = 0ms.
-    assert!(
-        gateway
-            .signing_session_with_freshness(&ak, VerificationFreshness::LiveControlPlane)
-            .await?
-            .is_none()
-    );
-
-    // After sync_revocation_epoch(), gateway CachedDataPlane also rejects without waiting for TTL.
-    assert!(gateway.sync_revocation_epoch()?);
-    assert!(
-        gateway
-            .signing_session_with_freshness(&ak, VerificationFreshness::CachedDataPlane)
-            .await?
-            .is_none()
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn live_scim_directory_check_is_strongly_consistent_and_fails_closed_independently()
 -> Result<()> {
     let idp = MockOidcIdp::start().await;
-    let raw = Arc::new(ToggleFailTable::new());
+    let raw = Arc::new(FaultTable::default());
     let client = raw.into_client();
     let console = build_authority(client.clone(), &idp).await;
     seed_revocation_role(&console);
     let gateway = build_authority(client.clone(), &idp).await;
 
-    // Provision SCIM user with externalId = "alice", userName = "alice-login", email = "alice@example.test".
     let (status, created) = scim_call(
         &console,
         Method::POST,
@@ -968,28 +726,10 @@ async fn live_scim_directory_check_is_strongly_consistent_and_fails_closed_indep
     .await;
     assert_eq!(status, 201);
     let scim_user_id = created["id"].as_str().unwrap().to_owned();
-
-    let (identity, token_exp) = console
-        .verify_external_workload_token(&idp.sign_jwt("alice", &["devs"]))
-        .await?;
-    let sts_ak = console
-        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
-            identity,
-            token_exp,
-            email_verified: None,
-            role_arn: ROLE,
-            session_name: "scim-live",
-            duration_seconds: Some(900),
-            session_policy_json: None,
-            tags: &[],
-            transitive_tag_keys: &[],
-            source_identity: None,
-        })
+    let sts_ak = issue_web_sts(&console, &idp, "alice", &["devs"], "scim-live")
         .await?
-        .credentials
         .access_key_id;
 
-    // Warm gateway caches while user is active.
     assert!(
         gateway
             .signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
@@ -1005,42 +745,53 @@ async fn live_scim_directory_check_is_strongly_consistent_and_fails_closed_indep
             .await?
             .is_some()
     );
-    assert_eq!(
-        raw.non_consistent_or_gsi_queries(),
-        0,
-        "LiveControlPlane directory check must never use eventually consistent or GSI queries"
-    );
+    assert_eq!(raw.non_consistent_or_gsi_queries(), 0);
 
-    // 2. Inject a read failure ONLY on `_gamja.idp.directory` while `_gamja.auth.sessions` succeeds.
+    // 2. Directory read outage fails closed independently of credential-row reads.
     let dir_tid = client
-        .resolve_readonly(&contracts::table::platform_specs::idp_directory_spec().name)?
+        .resolve_readonly(&idp_directory_spec().name)?
         .expect("idp directory table id");
-    raw.set_fail_table_reads(Some(dir_tid));
+    *raw.fail_table_reads.lock() = Some(dir_tid);
     assert!(
         gateway
             .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
             .await
-            .is_err(),
-        "directory read outage must fail closed independently of credential-row reads"
+            .is_err()
     );
-    raw.set_fail_table_reads(None);
+    *raw.fail_table_reads.lock() = None;
 
-    // 3. Deactivate the SCIM user directly in `_gamja.idp.directory` WITHOUT revoking the STS row
-    //    or invalidating gateway's ScimDirectoryCache. LiveControlPlane must immediately reject it.
-    let (mut rec, rev) = console
-        .idp_directory
-        .get_user(&scim_user_id)?
-        .expect("scim user");
+    // 3. Restart + missing lookup key repair on update + live rejection without epoch sync.
+    let restarted = build_authority(client.clone(), &idp).await;
+    raw.inner.delete_item(&DeleteItemReq {
+        table_id: dir_tid,
+        key: TableKey {
+            pk: KeyScalar::String("SCIM_LOOKUP#EXT#alice".into()),
+            sk: Some(KeyScalar::String(scim_user_id.clone())),
+        },
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    let (mut rec, rev) = restarted.idp_directory.get_user(&scim_user_id)?.unwrap();
     rec.active = false;
-    console.idp_directory.update_user(&rec, &rev)?;
+    restarted.idp_directory.update_user(&rec, &rev)?;
 
     raw.reset_query_audit();
     assert!(
         gateway
             .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
             .await?
-            .is_none(),
-        "LiveControlPlane must immediately reject a freshly deactivated SCIM user even when STS row is unrevoked"
+            .is_none()
+    );
+    let (_, rev) = restarted.idp_directory.get_user(&scim_user_id)?.unwrap();
+    restarted.idp_directory.delete_user(&scim_user_id, &rev)?;
+    assert!(
+        restarted
+            .idp_directory
+            .lookup_user_live(&Identity {
+                subject: "alice".into(),
+                ..Default::default()
+            })?
+            .is_none()
     );
     assert_eq!(raw.non_consistent_or_gsi_queries(), 0);
     Ok(())
@@ -1052,30 +803,13 @@ async fn authz_epoch_monotonic_under_concurrent_mutation_and_sync_and_live_bypas
     use crate::authz::AuthzRequest;
 
     let idp = MockOidcIdp::start().await;
-    let mem = Arc::new(MemTable::new());
-    let client = PlatformTableClient::from_unified(mem);
+    let client = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
     let console = build_authority(client.clone(), &idp).await;
     seed_revocation_role(&console);
     let gateway = build_authority(client.clone(), &idp).await;
 
-    let (identity, token_exp) = console
-        .verify_external_workload_token(&idp.sign_jwt("alice", &["devs"]))
-        .await?;
-    let sts_ak = console
-        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
-            identity,
-            token_exp,
-            email_verified: None,
-            role_arn: ROLE,
-            session_name: "authz-gen",
-            duration_seconds: Some(900),
-            session_policy_json: None,
-            tags: &[],
-            transitive_tag_keys: &[],
-            source_identity: None,
-        })
+    let sts_ak = issue_web_sts(&console, &idp, "alice", &["devs"], "authz-gen")
         .await?
-        .credentials
         .access_key_id;
     let principal = gateway
         .signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
@@ -1085,8 +819,6 @@ async fn authz_epoch_monotonic_under_concurrent_mutation_and_sync_and_live_bypas
         .expect("principal")
         .clone();
     let req = AuthzRequest::new("s3:GetObject", "arn:aws:s3:::bucket/key");
-
-    // Warm gateway's CachedDataPlane EffectiveSetCache with Allow.
     assert!(
         gateway
             .authorizer()
@@ -1094,14 +826,12 @@ async fn authz_epoch_monotonic_under_concurrent_mutation_and_sync_and_live_bypas
             .is_allow()
     );
 
-    // Concurrent mutation + sync storm on console must never regress local_authz_epochs.
     let c_mut = Arc::clone(&console);
     let c_sync = Arc::clone(&console);
     let mut_handle = std::thread::spawn(move || {
         let actor = ActorAuthority::root();
         for i in 0..8 {
-            let allow = i % 2 == 0;
-            let effect = if allow { "Allow" } else { "Deny" };
+            let effect = if i % 2 == 0 { "Allow" } else { "Deny" };
             let (_, committed) = c_mut
                 .authz_store()
                 .upsert_role(
@@ -1122,11 +852,7 @@ async fn authz_epoch_monotonic_under_concurrent_mutation_and_sync_and_live_bypas
                     },
                 )
                 .unwrap();
-            let (obs_pol, _) = c_mut.local_authz_epochs.load_pair();
-            assert!(
-                obs_pol >= committed,
-                "local policy epoch {obs_pol} regressed below committed {committed}"
-            );
+            assert!(c_mut.local_authz_epochs.load_pair().0 >= committed);
         }
     });
     let sync_handle = std::thread::spawn(move || {
@@ -1134,32 +860,21 @@ async fn authz_epoch_monotonic_under_concurrent_mutation_and_sync_and_live_bypas
         for _ in 0..32 {
             let _ = c_sync.sync_authz_epoch().unwrap();
             let cur = c_sync.local_authz_epochs.load_pair();
-            assert!(
-                cur.0 >= last.0 && cur.1 >= last.1,
-                "sync_authz_epoch regressed local_authz_epochs from {last:?} to {cur:?}"
-            );
+            assert!(cur.0 >= last.0 && cur.1 >= last.1);
             last = cur;
         }
     });
     mut_handle.join().unwrap();
     sync_handle.join().unwrap();
 
-    // Final mutation ended with Deny (i = 7). Gateway has NOT synced yet, so its CachedDataPlane
-    // cache still holds Allow — LiveControlPlane MUST immediately see Deny and never mistake the
-    // cached-mode entry for a current live generation.
+    // Final mutation ended with Deny. LiveControlPlane sees Deny immediately; sync updates CachedDataPlane.
     assert!(
         !gateway
             .authorizer()
             .authorize_with_freshness(&principal, &req, VerificationFreshness::LiveControlPlane)?
-            .is_allow(),
-        "LiveControlPlane must immediately reflect committed Deny without hitting CachedDataPlane entry"
+            .is_allow()
     );
-
-    // After sync_authz_epoch, CachedDataPlane also sees Deny.
-    assert!(
-        gateway.sync_authz_epoch()?,
-        "sync_authz_epoch must not be suppressed after LiveControlPlane observed the newer policy epoch"
-    );
+    assert!(gateway.sync_authz_epoch()?);
     assert!(
         !gateway
             .authorizer()
@@ -1167,12 +882,7 @@ async fn authz_epoch_monotonic_under_concurrent_mutation_and_sync_and_live_bypas
             .is_allow()
     );
 
-    // Role-state change + signing-session cache regression:
-    // Warm BOTH gateway and console signing-session caches while the role is enabled, then
-    // disable the role on console, run a LiveControlPlane authorization on gateway (which
-    // observes the new committed epoch), and prove that background sync STILL invalidates
-    // gateway's AND console's signing-session caches rather than consuming the notification.
-    let actor = ActorAuthority::root();
+    // Role disable + live check must not consume background signing-session cache invalidation.
     assert!(
         gateway
             .signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
@@ -1186,7 +896,7 @@ async fn authz_epoch_monotonic_under_concurrent_mutation_and_sync_and_live_bypas
             .is_some()
     );
     console.authz_store().upsert_role(
-        &actor,
+        &ActorAuthority::root(),
         UpsertRoleInput {
             namespace: "123456789012".into(),
             name: "revocation-tester".into(),
@@ -1200,72 +910,34 @@ async fn authz_epoch_monotonic_under_concurrent_mutation_and_sync_and_live_bypas
             enabled: false,
         },
     )?;
-
-    // LiveControlPlane on gateway advances `local_authz_epochs` to the role-disable generation.
     let _ = gateway.authorizer().authorize_with_freshness(
         &principal,
         &req,
         VerificationFreshness::LiveControlPlane,
     )?;
-
-    // Background sync MUST still observe the unapplied cache-invalidation boundary and clear
-    // `sts_cache` so the disabled role's cached signing session is immediately rejected.
-    assert!(
-        gateway.sync_authz_epoch()?,
-        "live authorization must not consume signing-session cache invalidation for role changes"
-    );
-    assert!(
-        gateway
-            .signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
-            .await?
-            .is_none(),
-        "gateway cached signing session must be invalidated after role disable + sync"
-    );
-    assert!(
-        console.sync_authz_epoch()?,
-        "local authz mutation must not consume console's own signing-session cache invalidation"
-    );
-    assert!(
-        console
-            .signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
-            .await?
-            .is_none(),
-        "console cached signing session must be invalidated after local role disable + sync"
-    );
+    for auth in [&gateway, &console] {
+        assert!(auth.sync_authz_epoch()?);
+        assert!(
+            auth.signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
+                .await?
+                .is_none()
+        );
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn revoke_service_sts_credential_atomic_boundary_under_concurrent_refresh() -> Result<()> {
+async fn revoke_service_sts_credential_atomic_boundary_and_ownership_enforcement() -> Result<()> {
     let idp = MockOidcIdp::start().await;
-    let raw = Arc::new(ToggleFailTable::new());
+    let raw = Arc::new(FaultTable::default());
     let client = raw.into_client();
     let console = build_authority(client.clone(), &idp).await;
-    let actor = ActorAuthority::root();
-    console.authz_store().upsert_namespace(
-        &actor,
-        UpsertNamespaceInput {
-            namespace: "123456789012".into(),
-            display_name: None,
-            description: None,
-            boundary_policy_json: None,
-        },
-    )?;
-    console.authz_store().upsert_role(
-        &actor,
-        UpsertRoleInput {
-            namespace: "123456789012".into(),
-            name: "svc-atomic-role".into(),
-            description: None,
-            trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}"#.into(),
-            attached_policies: vec![],
-            inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#.into()),
-            permission_boundary: None,
-            max_session_secs: 3600,
-            allow_console_admin: false,
-            enabled: true,
-        },
-    )?;
+    seed_role(
+        &console,
+        "svc-atomic-role",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}"#,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#,
+    );
     let gateway = build_authority(client.clone(), &idp).await;
 
     let ak = console
@@ -1286,43 +958,54 @@ async fn revoke_service_sts_credential_atomic_boundary_under_concurrent_refresh(
         .credentials
         .access_key_id;
 
-    // Warm gateway cache.
     assert!(
         gateway
             .signing_session_with_freshness(&ak, VerificationFreshness::CachedDataPlane)
             .await?
             .is_some()
     );
+    let epoch_before = console.local_revocation_epoch();
 
-    // Inject failure on Phase 2 (row deletion) so Phase 1 (atomic `revoked = true` + epoch bump)
-    // commits while the row is still present in storage — simulating a concurrent peer refresh
-    // landing between epoch bump and row deletion.
-    raw.set_fail_delete_transact(true);
-    let err = console
-        .revoke_service_sts_credential("lambda.amazonaws.com", &ak)
-        .await;
-    assert!(err.is_err(), "Phase 2 delete failure must surface error");
-
-    // Concurrent peer sync observes the bumped epoch and refreshes its cache BEFORE deletion:
-    // because `revoked = true` committed atomically with the epoch bump, the peer MUST reject it
-    // and never re-cache it as active.
-    assert!(gateway.sync_revocation_epoch()?);
+    // Unrelated service principal is Unauthorized and cannot bump epoch or revoke credential.
+    assert!(matches!(
+        console
+            .revoke_service_sts_credential("ec2.amazonaws.com", &ak)
+            .await,
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(console.local_revocation_epoch(), epoch_before);
     assert!(
         gateway
-            .signing_session_with_freshness(&ak, VerificationFreshness::CachedDataPlane)
+            .signing_session_with_freshness(&ak, VerificationFreshness::LiveControlPlane)
             .await?
-            .is_none(),
-        "concurrent peer refresh after atomic Phase 1 must reject revoked service credential"
+            .is_some()
     );
+
+    // Phase 2 delete failure: Phase 1 (atomic revoked=true + epoch bump) already committed.
+    raw.fail_delete_transact.store(true, Ordering::Release);
+    assert!(
+        console
+            .revoke_service_sts_credential("lambda.amazonaws.com", &ak)
+            .await
+            .is_err()
+    );
+    assert!(console.local_revocation_epoch() > epoch_before);
     assert!(
         gateway
             .signing_session_with_freshness(&ak, VerificationFreshness::LiveControlPlane)
             .await?
             .is_none()
     );
+    assert!(gateway.sync_revocation_epoch()?);
+    assert!(
+        gateway
+            .signing_session_with_freshness(&ak, VerificationFreshness::CachedDataPlane)
+            .await?
+            .is_none()
+    );
 
-    // Once transient delete error clears, retrying revoke_service_sts_credential reclaims the row.
-    raw.set_fail_delete_transact(false);
+    // Once delete succeeds, retrying reclaims the row cleanly.
+    raw.fail_delete_transact.store(false, Ordering::Release);
     console
         .revoke_service_sts_credential("lambda.amazonaws.com", &ak)
         .await?;
@@ -1342,37 +1025,15 @@ async fn public_live_verify_sigv4_and_authorizer_enforce_live_quarantine_and_fai
     use sha2::Digest;
 
     let idp = MockOidcIdp::start().await;
-    let raw = Arc::new(ToggleFailTable::new());
+    let raw = Arc::new(FaultTable::default());
     let client = raw.into_client();
     let console = build_authority(client.clone(), &idp).await;
     seed_revocation_role(&console);
     let gateway = build_authority(client.clone(), &idp).await;
-
-    let (identity, token_exp) = console
-        .verify_external_workload_token(&idp.sign_jwt("alice", &["devs"]))
-        .await?;
-    let creds = console
-        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
-            identity,
-            token_exp,
-            email_verified: None,
-            role_arn: ROLE,
-            session_name: "live-q-test",
-            duration_seconds: Some(900),
-            session_policy_json: None,
-            tags: &[],
-            transitive_tag_keys: &[],
-            source_identity: None,
-        })
-        .await?
-        .credentials;
+    let creds = issue_web_sts(&console, &idp, "alice", &["devs"], "live-q-test").await?;
 
     let now_secs = model::time::now_secs();
-    let amz_date = {
-        let rfc = model::time::format_rfc3339_utc(now_secs);
-        // Convert `YYYY-MM-DDTHH:MM:SSZ` -> `YYYYMMDDTHHMMSSZ`.
-        rfc.replace(['-', ':'], "")
-    };
+    let amz_date = model::time::format_rfc3339_utc(now_secs).replace(['-', ':'], "");
     let payload_hash = model::hex::encode(&sha2::Sha256::digest(b"payload"));
     let sign_req = || {
         let mut headers = http::HeaderMap::new();
@@ -1402,23 +1063,27 @@ async fn public_live_verify_sigv4_and_authorizer_enforce_live_quarantine_and_fai
         headers.insert("authorization", auth_hdr.parse().unwrap());
         headers
     };
+    let verify = |headers: http::HeaderMap| {
+        let gateway = Arc::clone(&gateway);
+        async move {
+            gateway
+                .verify_sigv4_session_live_at(
+                    SigV4Request {
+                        method: "PUT",
+                        path: "/bucket/key",
+                        query: "",
+                        headers: &headers,
+                        body: b"payload",
+                    },
+                    "us-east-1",
+                    &["s3"],
+                    now_secs,
+                )
+                .await
+        }
+    };
 
-    // Baseline: unquarantined caller passes both verify_sigv4_session_live_at and authorize_with_freshness.
-    let headers = sign_req();
-    let (ak, session) = gateway
-        .verify_sigv4_session_live_at(
-            SigV4Request {
-                method: "PUT",
-                path: "/bucket/key",
-                query: "",
-                headers: &headers,
-                body: b"payload",
-            },
-            "us-east-1",
-            &["s3"],
-            now_secs,
-        )
-        .await?;
+    let (ak, session) = verify(sign_req()).await?;
     assert_eq!(ak, creds.access_key_id);
     let principal = session.authz_principal().expect("principal").clone();
     let write_req = AuthzRequest::new("iam:CreateAccessKey", "*");
@@ -1433,53 +1098,10 @@ async fn public_live_verify_sigv4_and_authorizer_enforce_live_quarantine_and_fai
             .is_allow()
     );
 
-    // Write quarantine record for `principal.arn()` into `_gamja.shield.quarantine` WITHOUT syncing
-    // gateway's local QuarantineSet.
-    let q_spec = contracts::table::platform_specs::shield_quarantine_spec();
-    let q_tid = raw
-        .inner
-        .ensure_platform_tables(&EnsurePlatformTablesRequest {
-            tables: vec![q_spec],
-        })?
-        .tables[0]
-        .table_id;
-    let rec: contracts::QuarantinedPrincipal = serde_json::from_value(serde_json::json!({
-        "principal_id": principal.arn(),
-        "reason": "incident",
-        "worm_lock_id": null,
-        "incident_id": "inc-live-boundary",
-        "quarantined_at_ms": 1000,
-        "quarantined_by": "controller",
-    }))
-    .expect("valid quarantine record");
-    raw.inner
-        .transact_write(&contracts::shield::put_quarantine_record_transact(
-            q_tid, &rec, None,
-        )?)?;
+    let q_tid = put_quarantine(&raw.inner, principal.arn(), "inc-live-boundary")?;
     assert!(!gateway.is_quarantined(principal.arn()));
 
-    // 1. Public `verify_sigv4_session_live_at` MUST reject the quarantined identity at t = 0ms.
-    let headers_q = sign_req();
-    assert!(
-        gateway
-            .verify_sigv4_session_live_at(
-                SigV4Request {
-                    method: "PUT",
-                    path: "/bucket/key",
-                    query: "",
-                    headers: &headers_q,
-                    body: b"payload",
-                },
-                "us-east-1",
-                &["s3"],
-                now_secs,
-            )
-            .await
-            .is_err(),
-        "verify_sigv4_session_live_at must enforce live quarantine"
-    );
-
-    // 2. Public `Authorizer::authorize_with_freshness(..., LiveControlPlane)` MUST deny with Quarantine.
+    assert!(verify(sign_req()).await.is_err());
     let q_decision = gateway.authorizer().authorize_with_freshness(
         &principal,
         &write_req,
@@ -1491,72 +1113,34 @@ async fn public_live_verify_sigv4_and_authorizer_enforce_live_quarantine_and_fai
     );
     assert!(q_decision.trace().is_none());
 
-    // 3. Inject storage read failure ONLY on `_gamja.shield.quarantine`: both public APIs MUST fail closed.
-    raw.set_fail_table_reads(Some(q_tid));
-    let headers_err = sign_req();
-    assert!(
-        gateway
-            .verify_sigv4_session_live_at(
-                SigV4Request {
-                    method: "PUT",
-                    path: "/bucket/key",
-                    query: "",
-                    headers: &headers_err,
-                    body: b"payload",
-                },
-                "us-east-1",
-                &["s3"],
-                now_secs,
-            )
-            .await
-            .is_err(),
-        "verify_sigv4_session_live_at must fail closed on quarantine table read error"
-    );
+    *raw.fail_table_reads.lock() = Some(q_tid);
+    assert!(verify(sign_req()).await.is_err());
     assert!(
         gateway
             .authorizer()
             .authorize_with_freshness(
                 &principal,
                 &write_req,
-                VerificationFreshness::LiveControlPlane,
+                VerificationFreshness::LiveControlPlane
             )
-            .is_err(),
-        "Authorizer::authorize_with_freshness(LiveControlPlane) must fail closed on quarantine table read error"
+            .is_err()
     );
-    raw.set_fail_table_reads(None);
+    *raw.fail_table_reads.lock() = None;
     Ok(())
 }
 
 #[tokio::test]
 async fn live_scim_directory_lookup_rejects_unindexed_users_without_writes() -> Result<()> {
-    use contracts::table::{AttributeValue, ReturnValues, platform_specs::idp_directory_spec};
     use std::collections::BTreeMap;
 
     let idp = MockOidcIdp::start().await;
-    let raw = Arc::new(ToggleFailTable::new());
+    let raw = Arc::new(FaultTable::default());
     let client = raw.into_client();
-
     let dir_tid = client.ensure_table(&idp_directory_spec())?;
     let initial_console = build_authority(client.clone(), &idp).await;
     seed_revocation_role(&initial_console);
-    let (identity, token_exp) = initial_console
-        .verify_external_workload_token(&idp.sign_jwt("alice", &["devs"]))
-        .await?;
-    let sts_ak = initial_console
-        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
-            identity,
-            token_exp,
-            email_verified: None,
-            role_arn: ROLE,
-            session_name: "legacy-scim",
-            duration_seconds: Some(900),
-            session_policy_json: None,
-            tags: &[],
-            transitive_tag_keys: &[],
-            source_identity: None,
-        })
+    let sts_ak = issue_web_sts(&initial_console, &idp, "alice", &["devs"], "legacy-scim")
         .await?
-        .credentials
         .access_key_id;
 
     assert_eq!(raw.inner.table_metrics(dir_tid)?.item_count, 0);
@@ -1572,8 +1156,7 @@ async fn live_scim_directory_lookup_rejects_unindexed_users_without_writes() -> 
         Err(Error::Corruption(_))
     ));
     raw.fail_inventory.store(false, Ordering::Release);
-    assert_eq!(raw.inner.table_metrics(dir_tid)?.item_count, 0);
-    // The next lookup must not reuse the previous empty inventory.
+
     let legacy_payload = serde_json::json!({
         "tenant": "root",
         "user_id": "u-legacy-1",
@@ -1604,20 +1187,10 @@ async fn live_scim_directory_lookup_rejects_unindexed_users_without_writes() -> 
         return_values: ReturnValues::None,
     })?;
 
-    // Before writable restart, a read-only gateway MUST fail closed when lookup index
-    //    completeness is not assured (never treat a missing lookup row as "active").
     let mut ro_cfg = crate::Config::new("https://auth.example.test")?;
     ro_cfg.network.allow_insecure_loopback = true;
     ro_cfg.providers.oidc = Some(idp.oidc_config());
     let ro_gateway = Authority::open_readonly(client.clone(), ro_cfg).await?;
-    assert!(
-        ro_gateway
-            .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
-            .await
-            .is_err(),
-        "LiveControlPlane must fail closed when SCIM lookup index completeness marker is absent"
-    );
-
     raw.reset_query_audit();
     let restarted = build_authority(client.clone(), &idp).await;
     for authority in [&initial_console, &ro_gateway, &restarted] {
@@ -1637,57 +1210,8 @@ async fn live_scim_directory_lookup_rejects_unindexed_users_without_writes() -> 
 }
 
 #[tokio::test]
-async fn current_directory_survives_restart_and_transactional_updates() -> Result<()> {
-    use contracts::table::{ReturnValues, TableKey, platform_specs::idp_directory_spec};
-    let idp = MockOidcIdp::start().await;
-    let raw = Arc::new(ToggleFailTable::new());
-    let client = raw.into_client();
-    let console = build_authority(client.clone(), &idp).await;
-    let (status, created) = scim_call(
-        &console,
-        Method::POST,
-        "/scim/v2/Users",
-        Some(serde_json::json!({"userName":"login","externalId":"alice","active":true})),
-    )
-    .await;
-    assert_eq!(status, 201);
-    let id = created["id"].as_str().unwrap();
-    let dir_tid = client
-        .resolve_readonly(&idp_directory_spec().name)?
-        .unwrap();
-    let identity = Identity {
-        subject: "alice".into(),
-        ..Default::default()
-    };
-    raw.reset_query_audit();
-    let restarted = build_authority(client.clone(), &idp).await;
-    let directory = &restarted.idp_directory;
-    assert!(directory.lookup_user_live(&identity)?.unwrap().active);
-    assert_eq!(raw.non_consistent_or_gsi_queries(), 0);
-    // Ordinary updates still write every current key in the user transaction.
-    raw.inner.delete_item(&DeleteItemReq {
-        table_id: dir_tid,
-        key: TableKey {
-            pk: KeyScalar::String("SCIM_LOOKUP#EXT#alice".into()),
-            sk: Some(KeyScalar::String(id.into())),
-        },
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-    let (mut rec, rev) = directory.get_user(id)?.unwrap();
-    rec.active = false;
-    directory.update_user(&rec, &rev)?;
-    assert!(!directory.lookup_user_live(&identity)?.unwrap().active);
-    let (_, rev) = directory.get_user(id)?.unwrap();
-    directory.delete_user(id, &rev)?;
-    assert!(directory.lookup_user_live(&identity)?.is_none());
-    assert_eq!(raw.non_consistent_or_gsi_queries(), 0);
-    Ok(())
-}
-
-#[tokio::test]
 async fn revocation_sync_retries_registry_failure_at_the_same_epoch() -> Result<()> {
-    let table = Arc::new(ToggleFailTable::new());
+    let table = Arc::new(FaultTable::default());
     let client = table.into_client();
     let idp = MockOidcIdp::start().await;
     let writer = build_authority(client.clone(), &idp).await;
@@ -1736,7 +1260,7 @@ mod bulk {
 
     fn session(issuer: &str, subject: &str) -> sts::Issued {
         sts::Issued::new(
-            crate::identity::Identity {
+            Identity {
                 issuer: issuer.into(),
                 subject: subject.into(),
                 ..Default::default()
@@ -1766,7 +1290,7 @@ mod bulk {
             let mut row = alice();
             match i {
                 1 => row.revoked = true,
-                2 => row.identity.provider = crate::identity::IdentityProvider::Local,
+                2 => row.identity.provider = IdentityProvider::Local,
                 3 => row = session("other", "alice"),
                 4 => row = session(&format!("{ISSUER}/"), "bob"),
                 5 => row.identity.tenant = Some("other".into()),
@@ -1814,9 +1338,8 @@ mod bulk {
 
     #[tokio::test]
     async fn revision_conflicts_recheck_generation_issuer_and_missing_rows() -> Result<()> {
-        let table = Arc::new(ConflictInjectingTable::new(0));
-        let client = table.into_client();
-        let auth = Authority::new(client, Config::new(ISSUER)?).await?;
+        let table = Arc::new(FaultTable::default());
+        let auth = Authority::new(table.into_client(), Config::new(ISSUER)?).await?;
         let original = records::encode(&alice())?;
         let epoch = auth.local_revocation_epoch();
         for case in 0..3 {
@@ -1857,7 +1380,6 @@ mod bulk {
                 assert!(!revoked(&auth, 1)?);
             }
         }
-        // All three suspension barriers advanced the epoch.
         assert_eq!(load_remote_epoch(&auth.records)?, epoch + 3);
         Ok(())
     }

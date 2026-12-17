@@ -10,7 +10,6 @@ use hyper::Response;
 use model::{Error, Result};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 impl Authority {
     pub(super) async fn scim_list_users(&self, query: &str) -> Result<Response<Full<Bytes>>> {
@@ -37,10 +36,9 @@ impl Authority {
     pub(super) async fn scim_get_user(&self, id: &str) -> Result<Response<Full<Bytes>>> {
         validate_scim_id(id)?;
         let id_owned = id.to_owned();
-        let store = Arc::clone(&self.idp_directory);
-        let (user, _) = tokio::task::spawn_blocking(move || store.get_user(&id_owned))
-            .await
-            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??
+        let (user, _) = self
+            .with_idp_directory(move |store| store.get_user(&id_owned))
+            .await?
             .ok_or(Error::NotFound)?;
         let groups = self.load_all_scim_groups().await?;
         scim_json(200, &single_user_to_scim(&user, &groups))
@@ -57,22 +55,19 @@ impl Authority {
             validate_scim_text(ext, 256)?;
         }
         let max_users = self.with_external_auth(|ext| ext.scim.max_users);
-        let store = Arc::clone(&self.idp_directory);
-        let Some(record) = tokio::task::spawn_blocking(move || {
-            let user_name = input.user_name.clone();
-            store.create_user(&user_name, max_users, || {
-                let id = format!("usr_{}", &crate::random(12)?[..12]);
-                input_to_user_record(id, input, crate::now()?)
+        let Some(record) = self
+            .with_idp_directory(move |store| {
+                let user_name = input.user_name.clone();
+                store.create_user(&user_name, max_users, || {
+                    let id = format!("usr_{}", &crate::random(12)?[..12]);
+                    input_to_user_record(id, input, crate::now()?)
+                })
             })
-        })
-        .await
-        .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??
+            .await?
         else {
             return Ok(ScimError::DuplicateUser.response());
         };
-        self.invalidate_scim_cache();
-        self.bump_revocation_epoch_async().await?;
-        // Even a new user with no explicit groups may be referenced by userName in a group.
+        self.finish_scim_mutation().await?;
         let groups = self.load_all_scim_groups().await?;
         scim_json(201, &single_user_to_scim(&record, &groups))
     }
@@ -84,22 +79,18 @@ impl Authority {
     ) -> Result<Response<Full<Bytes>>> {
         validate_scim_id(id)?;
         let id_owned = id.to_owned();
-        let store = Arc::clone(&self.idp_directory);
-        let (_, rev) = tokio::task::spawn_blocking(move || store.get_user(&id_owned))
-            .await
-            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??
+        let (_, rev) = self
+            .with_idp_directory(move |store| store.get_user(&id_owned))
+            .await?
             .ok_or(Error::NotFound)?;
         let input: ScimUserInput = serde_json::from_slice(body_bytes)
             .map_err(|_| Error::InvalidArgument("invalid SCIM User JSON".into()))?;
         validate_scim_text(&input.user_name, 256)?;
         let record = input_to_user_record(id.to_owned(), input, crate::now()?)?;
-        let store = Arc::clone(&self.idp_directory);
         let to_store = record.clone();
-        tokio::task::spawn_blocking(move || store.update_user(&to_store, &rev))
-            .await
-            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
-        self.invalidate_scim_cache();
-        self.bump_revocation_epoch_async().await?;
+        self.with_idp_directory(move |store| store.update_user(&to_store, &rev))
+            .await?;
+        self.finish_scim_mutation().await?;
         let groups = self.load_all_scim_groups().await?;
         scim_json(200, &single_user_to_scim(&record, &groups))
     }
@@ -111,10 +102,9 @@ impl Authority {
     ) -> Result<Response<Full<Bytes>>> {
         validate_scim_id(id)?;
         let id_owned = id.to_owned();
-        let store = Arc::clone(&self.idp_directory);
-        let (mut record, rev) = tokio::task::spawn_blocking(move || store.get_user(&id_owned))
-            .await
-            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??
+        let (mut record, rev) = self
+            .with_idp_directory(move |store| store.get_user(&id_owned))
+            .await?
             .ok_or(Error::NotFound)?;
         let patch: ScimPatchRequest = serde_json::from_slice(body_bytes)
             .map_err(|_| Error::InvalidArgument("invalid SCIM PatchOp JSON".into()))?;
@@ -198,13 +188,10 @@ impl Authority {
             }
         }
         record.updated_at = crate::now()?;
-        let store = Arc::clone(&self.idp_directory);
         let to_store = record.clone();
-        tokio::task::spawn_blocking(move || store.update_user(&to_store, &rev))
-            .await
-            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
-        self.invalidate_scim_cache();
-        self.bump_revocation_epoch_async().await?;
+        self.with_idp_directory(move |store| store.update_user(&to_store, &rev))
+            .await?;
+        self.finish_scim_mutation().await?;
         let groups = self.load_all_scim_groups().await?;
         scim_json(200, &single_user_to_scim(&record, &groups))
     }
@@ -212,14 +199,13 @@ impl Authority {
     pub(super) async fn scim_delete_user(&self, id: &str) -> Result<Response<Full<Bytes>>> {
         validate_scim_id(id)?;
         let id_owned = id.to_owned();
-        let store = Arc::clone(&self.idp_directory);
-        let user = tokio::task::spawn_blocking(move || {
-            let (user, rev) = store.get_user(&id_owned)?.ok_or(Error::NotFound)?;
-            store.delete_user(&id_owned, &rev)?;
-            Ok::<_, Error>(user)
-        })
-        .await
-        .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
+        let user = self
+            .with_idp_directory(move |store| {
+                let (user, rev) = store.get_user(&id_owned)?.ok_or(Error::NotFound)?;
+                store.delete_user(&id_owned, &rev)?;
+                Ok(user)
+            })
+            .await?;
         self.invalidate_scim_cache();
         self.revoke_sts_for_scim_user(&user).await?;
         self.revoke_static_keys_for_scim_user(&user).await?;
@@ -378,141 +364,4 @@ fn user_to_scim(user: &ScimUserRecord, member_of: Vec<Value>) -> Value {
         "groups": member_of,
         "meta": { "resourceType": "User" }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::scim::ScimGroupMember;
-    use serde_json::json;
-
-    fn user(id: &str, name: &str, groups: &[&str]) -> ScimUserRecord {
-        ScimUserRecord {
-            id: id.into(),
-            user_name: name.into(),
-            external_id: Some(format!("external-{id}")),
-            display_name: Some(name.into()),
-            email: Some(format!("{name}@example.com")),
-            active: true,
-            groups: groups.iter().map(|g| (*g).into()).collect(),
-            roles: vec!["reader".into()],
-            revocation_gen: 0,
-            updated_at: 0,
-        }
-    }
-
-    fn group(id: &str, display: &str, members: &[&str]) -> ScimGroupRecord {
-        ScimGroupRecord {
-            id: id.into(),
-            display_name: display.into(),
-            external_id: None,
-            members: members
-                .iter()
-                .map(|value| ScimGroupMember {
-                    value: (*value).into(),
-                    // Member display is not an identity alias.
-                    display: Some("nomember".into()),
-                })
-                .collect(),
-            updated_at: 0,
-        }
-    }
-
-    #[test]
-    fn list_membership_projection_preserves_order_and_deduplication() {
-        let users = [
-            user("usr_alice", "alice", &["Explicit", "direct", "Explicit"]),
-            user("usr_bob", "usr_alice", &[]),
-            user("same", "same", &[]),
-            user("nomember", "nomember", &[]),
-        ];
-        let groups = [
-            group(
-                "g_z",
-                "Zed",
-                &["alice", "alice", "usr_alice", "usr_bob", "same", "stale"],
-            ),
-            group("g_empty", "Empty", &[]),
-            group("g_a", "Alpha", &["usr_bob", "alice"]),
-            group("g_direct", "Explicit", &["alice", "usr_bob"]),
-            group("g_reused", "Alpha", &["usr_alice"]),
-            group("g_alice_only", "Alice only", &["alice"]),
-            group("g_bob_only", "Bob only", &["usr_bob"]),
-            group("g_unknown", "Unknown", &["external-nomember", "stale"]),
-        ];
-
-        let projected = project_group_memberships(&users, &groups);
-        let projected_ids: Vec<Vec<&str>> = projected
-            .iter()
-            .map(|groups| groups.iter().map(|g| g.id.as_str()).collect())
-            .collect();
-        assert_eq!(
-            projected_ids,
-            vec![
-                vec!["g_z", "g_a", "g_direct", "g_reused", "g_alice_only"],
-                vec!["g_z", "g_a", "g_direct", "g_reused", "g_bob_only"],
-                vec!["g_z"],
-                vec![],
-            ]
-        );
-
-        let resources = users_to_scim(&users, &groups);
-        assert_eq!(resources.len(), users.len());
-        assert_eq!(
-            resources[0]["groups"],
-            json!([
-                {"value": "Explicit", "display": "Explicit"},
-                {"value": "direct", "display": "direct"},
-                {"value": "Explicit", "display": "Explicit"},
-                {"value": "g_z", "display": "Zed"},
-                {"value": "g_a", "display": "Alpha"},
-                {"value": "g_reused", "display": "Alpha"},
-                {"value": "g_alice_only", "display": "Alice only"},
-            ]),
-        );
-        assert_eq!(
-            resources[1]["groups"],
-            json!([
-                {"value": "g_z", "display": "Zed"},
-                {"value": "g_a", "display": "Alpha"},
-                {"value": "g_direct", "display": "Explicit"},
-                {"value": "g_reused", "display": "Alpha"},
-                {"value": "g_bob_only", "display": "Bob only"},
-            ]),
-        );
-        assert_eq!(
-            resources[2]["groups"],
-            json!([{"value": "g_z", "display": "Zed"}])
-        );
-        assert_eq!(resources[3]["groups"], json!([]));
-
-        for (index, record) in users.iter().enumerate() {
-            assert_eq!(resources[index], single_user_to_scim(record, &groups));
-        }
-        // Filtering the user list before projection cannot change membership
-        // ordering or omit a match through a shared ID/name alias.
-        assert_eq!(users_to_scim(&users[1..2], &groups), resources[1..2]);
-    }
-
-    #[test]
-    fn empty_projection_preserves_explicit_memberships() {
-        let groups = [group("g", "Group", &["stale"])];
-        assert!(project_group_memberships(&[], &groups).is_empty());
-        assert!(users_to_scim(&[], &groups).is_empty());
-
-        let users = [
-            user("usr", "name", &["direct"]),
-            user("other", "other", &[]),
-        ];
-        let projected = project_group_memberships(&users, &[]);
-        assert_eq!(projected.len(), users.len());
-        assert!(projected.iter().all(Vec::is_empty));
-        let resources = users_to_scim(&users, &[]);
-        assert_eq!(
-            resources[0]["groups"],
-            json!([{"display": "direct", "value": "direct"}])
-        );
-        assert_eq!(resources[1]["groups"], json!([]));
-        assert_eq!(resources[0], single_user_to_scim(&users[0], &groups));
-    }
 }

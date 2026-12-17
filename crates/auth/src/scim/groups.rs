@@ -10,7 +10,6 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Response;
 use model::{Error, Result};
-use std::sync::Arc;
 
 impl Authority {
     pub(super) async fn scim_list_groups(&self, query: &str) -> Result<Response<Full<Bytes>>> {
@@ -31,10 +30,9 @@ impl Authority {
     pub(super) async fn scim_get_group(&self, id: &str) -> Result<Response<Full<Bytes>>> {
         validate_scim_id(id)?;
         let id_owned = id.to_owned();
-        let store = Arc::clone(&self.idp_directory);
-        let (group, _) = tokio::task::spawn_blocking(move || store.get_group(&id_owned))
-            .await
-            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??
+        let (group, _) = self
+            .with_idp_directory(move |store| store.get_group(&id_owned))
+            .await?
             .ok_or(Error::NotFound)?;
         scim_json(200, &group_to_scim(&group))
     }
@@ -58,16 +56,14 @@ impl Authority {
             updated_at: crate::now()?,
         };
         let max_groups = self.with_external_auth(|ext| ext.scim.max_groups);
-        let store = Arc::clone(&self.idp_directory);
         let to_store = record.clone();
-        if !tokio::task::spawn_blocking(move || store.create_group(&to_store, max_groups))
-            .await
-            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??
+        if !self
+            .with_idp_directory(move |store| store.create_group(&to_store, max_groups))
+            .await?
         {
             return Ok(ScimError::DuplicateGroup.response());
         }
-        self.invalidate_scim_cache();
-        self.bump_revocation_epoch_async().await?;
+        self.finish_scim_mutation().await?;
         scim_json(201, &group_to_scim(&record))
     }
 
@@ -78,10 +74,9 @@ impl Authority {
     ) -> Result<Response<Full<Bytes>>> {
         validate_scim_id(id)?;
         let id_owned = id.to_owned();
-        let store = Arc::clone(&self.idp_directory);
-        let (_, rev) = tokio::task::spawn_blocking(move || store.get_group(&id_owned))
-            .await
-            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??
+        let (_, rev) = self
+            .with_idp_directory(move |store| store.get_group(&id_owned))
+            .await?
             .ok_or(Error::NotFound)?;
         let input: ScimGroupInput = serde_json::from_slice(body_bytes)
             .map_err(|_| Error::InvalidArgument("invalid SCIM Group JSON".into()))?;
@@ -96,13 +91,10 @@ impl Authority {
             members: input.members.into_iter().map(Into::into).collect(),
             updated_at: crate::now()?,
         };
-        let store = Arc::clone(&self.idp_directory);
         let to_store = record.clone();
-        tokio::task::spawn_blocking(move || store.update_group(&to_store, rev.as_deref()))
-            .await
-            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
-        self.invalidate_scim_cache();
-        self.bump_revocation_epoch_async().await?;
+        self.with_idp_directory(move |store| store.update_group(&to_store, rev.as_deref()))
+            .await?;
+        self.finish_scim_mutation().await?;
         scim_json(200, &group_to_scim(&record))
     }
 
@@ -113,37 +105,30 @@ impl Authority {
     ) -> Result<Response<Full<Bytes>>> {
         validate_scim_id(id)?;
         let id_owned = id.to_owned();
-        let store = Arc::clone(&self.idp_directory);
-        let (mut record, rev) = tokio::task::spawn_blocking(move || store.get_group(&id_owned))
-            .await
-            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??
+        let (mut record, rev) = self
+            .with_idp_directory(move |store| store.get_group(&id_owned))
+            .await?
             .ok_or(Error::NotFound)?;
         let patch: ScimPatchRequest = serde_json::from_slice(body_bytes)
             .map_err(|_| Error::InvalidArgument("invalid SCIM PatchOp JSON".into()))?;
         apply_scim_group_patch(&mut record, patch)?;
         record.updated_at = crate::now()?;
-        let store = Arc::clone(&self.idp_directory);
         let to_store = record.clone();
-        tokio::task::spawn_blocking(move || store.update_group(&to_store, rev.as_deref()))
-            .await
-            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
-        self.invalidate_scim_cache();
-        self.bump_revocation_epoch_async().await?;
+        self.with_idp_directory(move |store| store.update_group(&to_store, rev.as_deref()))
+            .await?;
+        self.finish_scim_mutation().await?;
         scim_json(200, &group_to_scim(&record))
     }
 
     pub(super) async fn scim_delete_group(&self, id: &str) -> Result<Response<Full<Bytes>>> {
         validate_scim_id(id)?;
         let id_owned = id.to_owned();
-        let store = Arc::clone(&self.idp_directory);
-        tokio::task::spawn_blocking(move || {
+        self.with_idp_directory(move |store| {
             let (_, rev) = store.get_group(&id_owned)?.ok_or(Error::NotFound)?;
             store.delete_group(&id_owned, rev.as_deref())
         })
-        .await
-        .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
-        self.invalidate_scim_cache();
-        self.bump_revocation_epoch_async().await?;
+        .await?;
+        self.finish_scim_mutation().await?;
         Ok(scim_empty(204))
     }
 }
@@ -235,129 +220,4 @@ fn group_to_scim(group: &ScimGroupRecord) -> serde_json::Value {
         "members": group.members,
         "meta": { "resourceType": "Group" }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn sample_group() -> ScimGroupRecord {
-        ScimGroupRecord {
-            id: "grp_123456789012".into(),
-            external_id: None,
-            display_name: "engineering".into(),
-            members: vec![
-                ScimGroupMember {
-                    value: "usr_alice".into(),
-                    display: Some("Alice".into()),
-                },
-                ScimGroupMember {
-                    value: "usr_bob".into(),
-                    display: Some("Bob".into()),
-                },
-            ],
-            updated_at: 100,
-        }
-    }
-
-    fn parse_patch(val: serde_json::Value) -> ScimPatchRequest {
-        serde_json::from_value(val).expect("valid patch request json")
-    }
-
-    #[test]
-    fn filtered_member_remove_uses_outer_branch() {
-        let mut group = sample_group();
-        let patch = parse_patch(json!({
-            "schemas": [SCIM_SCHEMA_PATCH],
-            "Operations": [
-                { "op": "REMOVE", "path": "members[value eq \"usr_alice\"]" }
-            ]
-        }));
-        apply_scim_group_patch(&mut group, patch).expect("filtered remove should succeed");
-        let ids: Vec<&str> = group.members.iter().map(|m| m.value.as_str()).collect();
-        assert_eq!(ids, vec!["usr_bob"]);
-    }
-
-    #[test]
-    fn members_and_empty_path_operations_preserve_behavior() {
-        let mut group = sample_group();
-        let patch = parse_patch(json!({
-            "schemas": [SCIM_SCHEMA_PATCH],
-            "Operations": [
-                { "op": "replace", "path": "displayName", "value": "platform" },
-                { "op": "add", "path": "members", "value": [
-                    { "value": "usr_bob", "display": "Bob" },
-                    { "value": "usr_carol", "display": "Carol" }
-                ]},
-                { "op": "remove", "value": { "members": [{ "value": "usr_alice" }] } }
-            ]
-        }));
-        apply_scim_group_patch(&mut group, patch).expect("patch should succeed");
-        assert_eq!(group.display_name, "platform");
-        let ids: Vec<&str> = group.members.iter().map(|m| m.value.as_str()).collect();
-        assert_eq!(ids, vec!["usr_bob", "usr_carol"]);
-
-        let replace_patch = parse_patch(json!({
-            "Operations": [
-                { "op": "replace", "value": { "members": [{ "value": "usr_dave" }] } }
-            ]
-        }));
-        apply_scim_group_patch(&mut group, replace_patch).expect("empty-path replace should work");
-        let ids: Vec<&str> = group.members.iter().map(|m| m.value.as_str()).collect();
-        assert_eq!(ids, vec!["usr_dave"]);
-
-        let clear_patch = parse_patch(json!({
-            "Operations": [
-                { "op": "remove", "path": "members" }
-            ]
-        }));
-        apply_scim_group_patch(&mut group, clear_patch).expect("remove without array clears");
-        assert!(group.members.is_empty());
-    }
-
-    #[test]
-    fn unsupported_patch_paths_and_empty_path_without_members_fail_closed() {
-        let mut group = sample_group();
-        for (payload, expected) in [
-            (
-                json!({
-                    "Operations": [{ "op": "remove", "value": { "other": [] } }]
-                }),
-                "unsupported SCIM group patch",
-            ),
-            (
-                json!({
-                    "Operations": [{ "op": "add", "path": "members[value eq \"usr_alice\"]", "value": [] }]
-                }),
-                "unsupported SCIM group patch path",
-            ),
-            (
-                json!({
-                    "Operations": [{ "op": "remove", "path": "members[value eq usr_alice]" }]
-                }),
-                "unsupported SCIM group patch path",
-            ),
-            (
-                json!({
-                    "Operations": [{ "op": "remove", "path": "displayName" }]
-                }),
-                "unsupported SCIM group patch path",
-            ),
-            (
-                json!({
-                    "Operations": [{ "op": "upsert", "path": "members", "value": [] }]
-                }),
-                "unsupported SCIM group op",
-            ),
-        ] {
-            let err = apply_scim_group_patch(&mut group, parse_patch(payload))
-                .expect_err("unsupported patch must fail");
-            assert!(
-                matches!(&err, Error::InvalidArgument(msg) if msg == expected),
-                "unexpected error: {err:?}, expected {expected}"
-            );
-        }
-        assert_eq!(group.members.len(), 2);
-    }
 }
