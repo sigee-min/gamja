@@ -33,11 +33,6 @@ impl PreboundListener {
         self.addr
     }
 
-    #[cfg(test)]
-    pub(crate) fn duplicate_listener(&self) -> Result<TcpListener> {
-        Ok(self.tcp.try_clone()?)
-    }
-
     pub(super) fn into_listener(self) -> TcpListener {
         self.tcp
     }

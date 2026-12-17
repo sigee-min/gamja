@@ -55,7 +55,7 @@ pub mod object_condition;
 pub mod object_meta;
 pub mod ops;
 #[cfg(feature = "files")]
-pub mod projection;
+pub use unified_view as projection;
 #[cfg(feature = "table")]
 mod projection_id;
 #[cfg(feature = "files")]

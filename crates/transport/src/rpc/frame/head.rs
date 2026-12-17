@@ -18,25 +18,6 @@ pub struct RequestHead {
 }
 
 impl RequestHead {
-    #[cfg(test)]
-    pub fn from_parts(path: &str, declared_len: Option<u64>, headers: &HeaderMap) -> Result<Self> {
-        validate_path(path)?;
-        if headers.len() > limits::HEADER_COUNT {
-            return Err(Error::InvalidArgument(
-                "too many RPC request headers".into(),
-            ));
-        }
-        let mut out = Vec::with_capacity(headers.len());
-        for (name, val) in headers {
-            out.push((name.as_str().to_owned(), val.as_bytes().to_vec()));
-        }
-        Ok(Self {
-            path: path.to_owned(),
-            declared_len,
-            headers: out,
-        })
-    }
-
     /// Encode a request head directly from borrowed parts into a single `Bytes` allocation
     /// without materializing intermediate `String`/`Vec<u8>` header pairs.
     pub fn encode_parts(
@@ -180,24 +161,6 @@ pub struct ResponseHead {
 }
 
 impl ResponseHead {
-    #[cfg(test)]
-    pub fn from_parts(status: u16, headers: &HeaderMap) -> Result<Self> {
-        if headers.len() > limits::HEADER_COUNT {
-            return Err(Error::Corruption("too many RPC response headers".into()));
-        }
-        let mut out = Vec::with_capacity(headers.len());
-        for (name, val) in headers {
-            if name.as_str().eq_ignore_ascii_case("content-type") {
-                continue;
-            }
-            out.push((name.as_str().to_owned(), val.as_bytes().to_vec()));
-        }
-        Ok(Self {
-            status,
-            headers: out,
-        })
-    }
-
     /// Encode a response head directly from borrowed parts into a single `Bytes` allocation
     /// without materializing intermediate `String`/`Vec<u8>` header pairs.
     pub fn encode_parts(status: u16, headers: &HeaderMap) -> Result<Bytes> {

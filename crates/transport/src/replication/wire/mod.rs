@@ -9,14 +9,10 @@ pub(crate) use stream::read_fetch_log_reply_stream;
 use crate::wire::{Decoder, Encoder, REQUEST_MAGIC, VERSION};
 use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
-    AuthorityTerm, FetchLogReply, FetchLogRequest, MAX_BATCH_ENTRIES, MAX_ENTRY_BYTES,
-    MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES, ReadFenceReply, ReadFenceRequest, ReplicaGroupId,
-    ReplicaId, ReplicateReply,
+    FetchLogReply, FetchLogRequest, MAX_BATCH_ENTRIES, MAX_ENTRY_BYTES, MAX_FETCH_LOG_BYTES,
+    MAX_FETCH_LOG_ENTRIES, ReadFenceReply, ReadFenceRequest, ReplicateReply,
 };
-use model::{
-    Error, Result,
-    binary::{read_bytes, read_u16_le},
-};
+use model::{Error, Result, binary::read_u16_le};
 use std::io::Write;
 
 pub(crate) const PATH_QUORUM_REPLICATE: &str = "/v1/repl/quorum/replicate";
@@ -76,169 +72,58 @@ pub(crate) fn verify_request_header(
 // ---------------------------------------------------------------------------
 
 pub(crate) fn encode_replicate_reply(reply: ReplicateReply) -> Result<Vec<u8>> {
-    let mut e = Encoder::response();
-    match reply {
-        ReplicateReply::Accepted {
-            term,
-            durable_order,
-        } => {
-            e.u8(0);
-            e.u64(term.0);
-            e.u64(durable_order);
-        }
-        ReplicateReply::StaleTerm { current_term } => {
-            e.u8(1);
-            e.u64(current_term.0);
-        }
-        ReplicateReply::LogGap {
-            term,
-            last_durable_order,
-            last_durable_term,
-        } => {
-            e.u8(2);
-            e.u64(term.0);
-            e.u64(last_durable_order);
-            e.u64(last_durable_term.0);
-        }
-    }
-    e.finish()
+    Encoder::json_response(&reply)
 }
 
 pub(crate) fn decode_replicate_reply(d: &mut Decoder<'_>) -> Result<ReplicateReply> {
-    match d.u8()? {
-        0 => Ok(ReplicateReply::Accepted {
-            term: AuthorityTerm(d.u64()?),
-            durable_order: d.u64()?,
-        }),
-        1 => Ok(ReplicateReply::StaleTerm {
-            current_term: AuthorityTerm(d.u64()?),
-        }),
-        2 => Ok(ReplicateReply::LogGap {
-            term: AuthorityTerm(d.u64()?),
-            last_durable_order: d.u64()?,
-            last_durable_term: AuthorityTerm(d.u64()?),
-        }),
-        _ => Err(Error::Corruption("invalid ReplicateReply tag".into())),
-    }
+    d.json_response()
 }
 
 pub(crate) fn encode_read_fence_request(req: ReadFenceRequest) -> Result<Encoder> {
     req.validate()?;
-    let mut e = Encoder::request(CMD_READ_FENCE);
-    e.fixed(&req.group.0);
-    e.u64(req.term.0);
-    e.fixed(&req.leader.0);
-    e.u64(req.read_order);
-    Ok(e)
+    Encoder::json_request(CMD_READ_FENCE, &req)
 }
 
 pub(crate) fn decode_read_fence_request(d: &mut Decoder<'_>) -> Result<ReadFenceRequest> {
-    let req = ReadFenceRequest {
-        group: ReplicaGroupId(read_bytes(d.take(16)?)?),
-        term: AuthorityTerm(d.u64()?),
-        leader: ReplicaId(read_bytes(d.take(16)?)?),
-        read_order: d.u64()?,
-    };
+    let req: ReadFenceRequest = d.json_request()?;
     req.validate()?;
     Ok(req)
 }
 
 pub(crate) fn encode_read_fence_reply(reply: ReadFenceReply) -> Result<Vec<u8>> {
-    let mut e = Encoder::response();
-    match reply {
-        ReadFenceReply::Confirmed {
-            term,
-            durable_order,
-            durable_term,
-        } => {
-            e.u8(0);
-            e.u64(term.0);
-            e.u64(durable_order);
-            e.u64(durable_term.0);
-        }
-        ReadFenceReply::StaleTerm { current_term } => {
-            e.u8(1);
-            e.u64(current_term.0);
-        }
-    }
-    e.finish()
+    Encoder::json_response(&reply)
 }
 
 pub(crate) fn decode_read_fence_reply(d: &mut Decoder<'_>) -> Result<ReadFenceReply> {
-    match d.u8()? {
-        0 => Ok(ReadFenceReply::Confirmed {
-            term: AuthorityTerm(d.u64()?),
-            durable_order: d.u64()?,
-            durable_term: AuthorityTerm(d.u64()?),
-        }),
-        1 => Ok(ReadFenceReply::StaleTerm {
-            current_term: AuthorityTerm(d.u64()?),
-        }),
-        _ => Err(Error::Corruption("invalid ReadFenceReply tag".into())),
-    }
+    d.json_response()
 }
 
 pub(crate) fn encode_vote_request(req: VoteRequest) -> Result<Encoder> {
     req.validate()?;
-    let mut e = Encoder::request(CMD_REQUEST_VOTE);
-    e.fixed(&req.group.0);
-    e.u64(req.term.0);
-    e.fixed(&req.candidate.0);
-    e.u64(req.last_order);
-    e.u64(req.last_term.0);
-    Ok(e)
+    Encoder::json_request(CMD_REQUEST_VOTE, &req)
 }
 
 pub(crate) fn decode_vote_request(d: &mut Decoder<'_>) -> Result<VoteRequest> {
-    let req = VoteRequest {
-        group: ReplicaGroupId(read_bytes(d.take(16)?)?),
-        term: AuthorityTerm(d.u64()?),
-        candidate: ReplicaId(read_bytes(d.take(16)?)?),
-        last_order: d.u64()?,
-        last_term: AuthorityTerm(d.u64()?),
-    };
+    let req: VoteRequest = d.json_request()?;
     req.validate()?;
     Ok(req)
 }
 
 pub(crate) fn encode_vote_reply(reply: VoteReply) -> Result<Vec<u8>> {
-    let mut e = Encoder::response();
-    e.u64(reply.term.0);
-    e.u8(u8::from(reply.granted));
-    e.finish()
+    Encoder::json_response(&reply)
 }
 
 pub(crate) fn decode_vote_reply(d: &mut Decoder<'_>) -> Result<VoteReply> {
-    let term = AuthorityTerm(d.u64()?);
-    let granted = match d.u8()? {
-        0 => false,
-        1 => true,
-        _ => return Err(Error::Corruption("invalid VoteReply granted flag".into())),
-    };
-    Ok(VoteReply { term, granted })
+    d.json_response()
 }
 
 pub(crate) fn encode_fetch_log_request(req: FetchLogRequest) -> Result<Encoder> {
     req.validate()?;
-    let mut e = Encoder::request(CMD_FETCH_LOG);
-    e.fixed(&req.group.0);
-    e.fixed(&req.requester.0);
-    e.u64(req.min_term.0);
-    e.u64(req.after_order);
-    e.u32(req.max_entries);
-    e.u32(req.max_bytes);
-    Ok(e)
+    Encoder::json_request(CMD_FETCH_LOG, &req)
 }
 
 pub(crate) fn decode_fetch_log_request(d: &mut Decoder<'_>) -> Result<FetchLogRequest> {
-    let req = FetchLogRequest {
-        group: ReplicaGroupId(read_bytes(d.take(16)?)?),
-        requester: ReplicaId(read_bytes(d.take(16)?)?),
-        min_term: AuthorityTerm(d.u64()?),
-        after_order: d.u64()?,
-        max_entries: d.u32()?,
-        max_bytes: d.u32()?,
-    };
+    let req: FetchLogRequest = d.json_request()?;
     req.validate()?;
     Ok(req)
 }

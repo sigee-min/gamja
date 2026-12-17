@@ -10,8 +10,6 @@
 
 mod clients;
 mod direct;
-#[cfg(test)]
-mod tests;
 
 use super::ClientConfig;
 use arc_swap::ArcSwap;
@@ -475,11 +473,6 @@ impl AgentPool {
                 .insert(address, (generation, Arc::clone(&conn)));
         }
         Ok((*conn).clone())
-    }
-
-    #[cfg(test)]
-    pub(in crate::client) fn peer_connection_cache_len(&self) -> usize {
-        self.inner.peer_connections.len()
     }
 }
 

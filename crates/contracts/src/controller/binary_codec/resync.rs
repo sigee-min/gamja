@@ -305,3 +305,113 @@ impl FullResyncAssembler {
         Ok(Some(finished))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::NodeState;
+    use crate::controller::{
+        AgentRecord, ClusterMapEpoch, NodeDescriptor, TopologyDelta, WatchTopologyDeltaReply,
+        binary_codec::{decode_watch_topology_delta_reply, encode_watch_topology_delta_reply},
+    };
+    use crate::replication::{ReplicaGroupId, ReplicaId, ReplicaRole};
+    use model::binary::{Magic, assert_sealed_codec_contract};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn controller_hashing_and_resync_contract() {
+        let mut d1 = NodeDescriptor {
+            group_id: Some(ReplicaGroupId([1; 16])),
+            node_id: "agent-1".into(),
+            pool_id: "pool-1".into(),
+            rack: "r1".into(),
+            rpc_addr: "10.0.0.1:7000".into(),
+            metrics_addr: None,
+            zone: Some("z1".into()),
+            media_class: None,
+            tier_role: None,
+            labels: BTreeMap::new(),
+            primary_affinity: Some(10),
+            version: "0.1.0".into(),
+        };
+        let h1 = d1.descriptor_hash().unwrap();
+        assert_eq!(h1, d1.descriptor_hash().unwrap());
+        d1.rpc_addr = "10.0.0.2:7000".into();
+        assert_ne!(h1, d1.descriptor_hash().unwrap());
+
+        let mut delta = TopologyDelta {
+            from_revision: 1,
+            to_revision: 2,
+            epoch: 1,
+            upserted_agents: vec![],
+            removed_agents: vec![ReplicaId([4; 16])],
+            upserted_groups: vec![],
+            removed_groups: vec![],
+            unavailable_replicas: vec![],
+            requires_full_resync: false,
+            delta_hash: [0; 32],
+        };
+        let dh = delta.compute_delta_hash().unwrap();
+        delta.delta_hash = dh;
+        delta.verify_delta_hash().unwrap();
+        delta.removed_agents.push(ReplicaId([5; 16]));
+        assert!(delta.verify_delta_hash().is_err());
+
+        let full = ClusterMapEpoch {
+            epoch: 3,
+            revision: 7,
+            min_term: 2,
+            decision_group: None,
+            agents: (1u8..=3)
+                .map(|i| AgentRecord {
+                    replica_id: ReplicaId([i; 16]),
+                    node_id: format!("agent-{i}"),
+                    pool_id: "pool-1".into(),
+                    rack: "r1".into(),
+                    rpc_addr: format!("10.0.0.{i}:7000"),
+                    metrics_addr: None,
+                    role: ReplicaRole::Primary,
+                    node_state: NodeState::Active,
+                    last_heartbeat_ms: 100,
+                    last_status: None,
+                    zone: None,
+                    media_class: None,
+                    tier_role: None,
+                    labels: BTreeMap::new(),
+                    primary_affinity: None,
+                })
+                .collect(),
+            replica_groups: vec![],
+            unavailable_replicas: vec![ReplicaId([9; 16])],
+        };
+        let mut cursor = None;
+        let mut assembler = FullResyncAssembler::new();
+        let assembled = loop {
+            let reply = WatchTopologyDeltaReply {
+                revision: full.revision,
+                epoch: full.epoch,
+                leader_id: ReplicaId([1; 16]),
+                leader_addr: "10.0.0.1:7443".into(),
+                delta: None,
+                full_snapshot: Some(full.clone()),
+                active_features: None,
+                next_snapshot_cursor: None,
+            };
+            let (encoded, next) = encode_full_resync_page(&reply, cursor).unwrap();
+            let decoded = decode_watch_topology_delta_reply(&encoded).unwrap();
+            assert_eq!(decoded.next_snapshot_cursor, next);
+            assert_sealed_codec_contract(
+                &decoded,
+                Magic::CtrlWatchDeltaRep,
+                encode_watch_topology_delta_reply,
+                decode_watch_topology_delta_reply,
+            );
+            cursor = next;
+            if let Some(done) = assembler.push_reply(decoded).unwrap() {
+                break done;
+            }
+        };
+        assert_eq!(assembled.agents.len(), full.agents.len());
+        assert_eq!(assembled.unavailable_replicas, full.unavailable_replicas);
+    }
+}

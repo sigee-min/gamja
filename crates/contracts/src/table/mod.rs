@@ -33,7 +33,9 @@ pub mod platform_client;
 pub mod platform_specs;
 pub mod ports;
 pub mod schema;
-pub mod telemetry;
+pub mod telemetry {
+    pub use crate::ops::table_telemetry::TableTelemetrySummary;
+}
 pub mod tkv1;
 
 /// 4-byte binary framing magic for Tier 1 Approval Journal `TKV1` table KV batches.
@@ -84,9 +86,6 @@ pub fn global_table_name_meta_key(name: &str) -> Vec<u8> {
     out.extend_from_slice(name.as_bytes());
     out
 }
-
-#[cfg(test)]
-mod tests;
 
 #[cfg(feature = "object")]
 pub use branch_rpc::{

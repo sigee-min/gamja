@@ -49,6 +49,3 @@ impl<
 > FilesPort for T
 {
 }
-
-#[cfg(test)]
-mod tests;

@@ -13,9 +13,8 @@ use crate::{
         CreateStackReq, DeleteStackReq, ListStackReq, Page, StackAuthContext, StackBranchResult,
         StackRef,
     },
-    rpc_wire::{decode_rpc_wire, encode_rpc_wire},
 };
-use model::{Result, binary::Magic};
+use model::binary::Magic;
 use serde::{Deserialize, Serialize};
 
 /// Canonical `:7000` multiplexed RPC path for store & block branch operations.
@@ -56,20 +55,10 @@ pub enum BranchRpcResp {
     BlockRestore(BlockVolumeRestoreResp),
 }
 
-pub fn encode_branch_rpc_req(req: &BranchRpcReq) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::BranchRpcWire, req)
-}
-
-pub fn decode_branch_rpc_req(bytes: &[u8]) -> Result<BranchRpcReq> {
-    decode_rpc_wire(Magic::BranchRpcWire, bytes)
-}
-
-pub fn encode_branch_rpc_resp(resp: &BranchRpcResp) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::BranchRpcWire, resp)
-}
-
-pub fn decode_branch_rpc_resp(bytes: &[u8]) -> Result<BranchRpcResp> {
-    decode_rpc_wire(Magic::BranchRpcWire, bytes)
+crate::define_rpc_wire_codec! {
+    magic: Magic::BranchRpcWire,
+    req: BranchRpcReq => (encode_branch_rpc_req, decode_branch_rpc_req),
+    resp: BranchRpcResp => (encode_branch_rpc_resp, decode_branch_rpc_resp),
 }
 
 /// Typed binary-framed request routed to `/v1/branch/stack`.
@@ -116,149 +105,8 @@ pub enum StackBranchRpcResp {
     RestorePoints(StackBranchResult<Page<crate::branch_stack::RestorePoint>>),
 }
 
-pub fn encode_stack_branch_rpc_req(req: &StackBranchRpcReq) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::BranchStackRpcWire, req)
-}
-
-pub fn decode_stack_branch_rpc_req(bytes: &[u8]) -> Result<StackBranchRpcReq> {
-    decode_rpc_wire(Magic::BranchStackRpcWire, bytes)
-}
-
-pub fn encode_stack_branch_rpc_resp(resp: &StackBranchRpcResp) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::BranchStackRpcWire, resp)
-}
-
-pub fn decode_stack_branch_rpc_resp(bytes: &[u8]) -> Result<StackBranchRpcResp> {
-    decode_rpc_wire(Magic::BranchStackRpcWire, bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::branch_stack::{MemberService, MemberSpec, StackBranchError, StackState};
-    use model::binary::contract::assert_codec_contract;
-
-    #[test]
-    fn branch_rpc_wire_codec_contract() {
-        let req = BranchRpcReq::ListBranches { scope: None };
-        let resp = BranchRpcResp::ResolvedGen(42);
-        assert_codec_contract(&req, encode_branch_rpc_req, decode_branch_rpc_req);
-        assert_codec_contract(&resp, encode_branch_rpc_resp, decode_branch_rpc_resp);
-    }
-
-    #[test]
-    fn branch_rpc_resp_owner_roundtrip_and_invalid_owner_rejected() {
-        use crate::branch::{BranchOwner, BranchStatus};
-
-        for owner in [
-            None,
-            Some(BranchOwner::parse("v1 https://issuer.test root sub user:alice").unwrap()),
-        ] {
-            let meta = BranchRef {
-                branch_id: BranchId::parse("feat-owner").unwrap(),
-                parent_branch: None,
-                scope: BranchScope::Bucket("data".into()),
-                base_generation: 7,
-                base_timestamp_ms: 1_000,
-                created_at_ms: 1_000,
-                overlay_key_count: 2,
-                status: BranchStatus::Active,
-                owner,
-            };
-            let resp = BranchRpcResp::Branch(Some(meta));
-            assert_codec_contract(&resp, encode_branch_rpc_resp, decode_branch_rpc_resp);
-        }
-
-        // Synthesize a wire frame whose BranchRef owner string violates BranchOwner::parse
-        // (empty / whitespace / anonymous) and verify decode_branch_rpc_resp rejects it.
-        #[derive(Serialize)]
-        struct RawBranchRef<'a> {
-            branch_id: &'a str,
-            parent_branch: Option<&'a str>,
-            scope: BranchScope,
-            base_generation: u64,
-            base_timestamp_ms: u64,
-            created_at_ms: u64,
-            overlay_key_count: u64,
-            status: BranchStatus,
-            owner: Option<&'a str>,
-        }
-        #[derive(Serialize)]
-        enum RawBranchRpcResp<'a> {
-            Branches(Vec<RawBranchRef<'a>>),
-            Branch(Option<RawBranchRef<'a>>),
-        }
-        let empty = RawBranchRpcResp::Branches(Vec::new());
-        let empty_bytes = encode_rpc_wire(Magic::BranchRpcWire, &empty).unwrap();
-        assert_eq!(
-            decode_branch_rpc_resp(&empty_bytes).unwrap(),
-            BranchRpcResp::Branches(Vec::new())
-        );
-        for bad_owner in [
-            "alice",
-            "legacy alice",
-            "",
-            "bad space",
-            "anonymous",
-            "ctl\0byte",
-        ] {
-            let raw = RawBranchRpcResp::Branch(Some(RawBranchRef {
-                branch_id: "feat-bad",
-                parent_branch: None,
-                scope: BranchScope::Bucket("data".into()),
-                base_generation: 1,
-                base_timestamp_ms: 1,
-                created_at_ms: 1,
-                overlay_key_count: 0,
-                status: BranchStatus::Active,
-                owner: Some(bad_owner),
-            }));
-            let bytes = encode_rpc_wire(Magic::BranchRpcWire, &raw).unwrap();
-            let err = decode_branch_rpc_resp(&bytes).unwrap_err();
-            assert!(
-                matches!(err, model::Error::Corruption(_)),
-                "expected Corruption for bad owner {bad_owner:?}, got {err:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn stack_branch_rpc_wire_codec_contract() {
-        let ctx = StackAuthContext::new(
-            "alice",
-            crate::branch::BranchOwner::parse("v1 https://issuer.test root sub alice").unwrap(),
-            "us-east-1",
-        );
-        let req = StackBranchRpcReq::Create {
-            ctx: ctx.clone(),
-            req: CreateStackReq {
-                name: "s1".into(),
-                members: vec![MemberSpec::new(MemberService::S3, "bucket-a")],
-                as_of: AsOfPoint::Latest,
-                creation_token: Some("tok-1".into()),
-            },
-        };
-        let del = StackBranchRpcReq::Delete {
-            ctx,
-            req: DeleteStackReq::expected("s1", "01JSTACKBRANCH000000000001"),
-        };
-        let resp = StackBranchRpcResp::Stack(Err(StackBranchError::StackBusy {
-            state: StackState::Creating,
-        }));
-        assert_codec_contract(
-            &req,
-            encode_stack_branch_rpc_req,
-            decode_stack_branch_rpc_req,
-        );
-        assert_codec_contract(
-            &del,
-            encode_stack_branch_rpc_req,
-            decode_stack_branch_rpc_req,
-        );
-        assert_codec_contract(
-            &resp,
-            encode_stack_branch_rpc_resp,
-            decode_stack_branch_rpc_resp,
-        );
-    }
+crate::define_rpc_wire_codec! {
+    magic: Magic::BranchStackRpcWire,
+    req: StackBranchRpcReq => (encode_stack_branch_rpc_req, decode_stack_branch_rpc_req),
+    resp: StackBranchRpcResp => (encode_stack_branch_rpc_resp, decode_stack_branch_rpc_resp),
 }

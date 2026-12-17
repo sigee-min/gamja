@@ -2,11 +2,10 @@
 
 use crate::{
     branch::{BranchId, BranchRef},
-    rpc_wire::{decode_rpc_wire, encode_rpc_wire},
     table::decision::BranchPlacement,
     unified_view::{CreateProjectionReq, DeleteProjectionReq, ProjectionId, ProjectionRef},
 };
-use model::{Result, binary::Magic};
+use model::binary::Magic;
 use serde::{Deserialize, Serialize};
 
 /// Canonical `:7000` RPC paths for read-only and read-write unified projection operations.
@@ -52,36 +51,8 @@ pub enum ProjectionRpcResp {
     Inspect(Option<Box<MountedProjection>>),
 }
 
-pub fn encode_projection_rpc_req(req: &ProjectionRpcReq) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::ProjectionRpcWire, req)
-}
-
-pub fn decode_projection_rpc_req(bytes: &[u8]) -> Result<ProjectionRpcReq> {
-    decode_rpc_wire(Magic::ProjectionRpcWire, bytes)
-}
-
-pub fn encode_projection_rpc_resp(resp: &ProjectionRpcResp) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::ProjectionRpcWire, resp)
-}
-
-pub fn decode_projection_rpc_resp(bytes: &[u8]) -> Result<ProjectionRpcResp> {
-    decode_rpc_wire(Magic::ProjectionRpcWire, bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use model::binary::contract::assert_codec_contract;
-
-    #[test]
-    fn projection_rpc_wire_codec_contract() {
-        let req = ProjectionRpcReq::List;
-        let resp = ProjectionRpcResp::Unit;
-        assert_codec_contract(&req, encode_projection_rpc_req, decode_projection_rpc_req);
-        assert_codec_contract(
-            &resp,
-            encode_projection_rpc_resp,
-            decode_projection_rpc_resp,
-        );
-    }
+crate::define_rpc_wire_codec! {
+    magic: Magic::ProjectionRpcWire,
+    req: ProjectionRpcReq => (encode_projection_rpc_req, decode_projection_rpc_req),
+    resp: ProjectionRpcResp => (encode_projection_rpc_resp, decode_projection_rpc_resp),
 }

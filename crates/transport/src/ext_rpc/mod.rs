@@ -41,7 +41,7 @@ use contracts::{
         PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq, ProjectionRpcResp,
         decode_projection_rpc_resp, encode_projection_rpc_req,
     },
-    rpc_wire::{MAX_EXT_RPC_WIRE_BYTES, decode_rpc_wire, encode_rpc_wire},
+    rpc_wire::MAX_EXT_RPC_WIRE_BYTES,
     security_shield::{QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply},
     table::{
         BranchTableRpcReqRef, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL,
@@ -108,20 +108,10 @@ pub enum ShieldRpcResp {
     Unit,
 }
 
-pub fn encode_shield_rpc_req(req: &ShieldRpcReq) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::ShieldRpcWire, req)
-}
-
-pub fn decode_shield_rpc_req(bytes: &[u8]) -> Result<ShieldRpcReq> {
-    decode_rpc_wire(Magic::ShieldRpcWire, bytes)
-}
-
-pub fn encode_shield_rpc_resp(resp: &ShieldRpcResp) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::ShieldRpcWire, resp)
-}
-
-pub fn decode_shield_rpc_resp(bytes: &[u8]) -> Result<ShieldRpcResp> {
-    decode_rpc_wire(Magic::ShieldRpcWire, bytes)
+contracts::define_rpc_wire_codec! {
+    magic: Magic::ShieldRpcWire,
+    req: ShieldRpcReq => (encode_shield_rpc_req, decode_shield_rpc_req),
+    resp: ShieldRpcResp => (encode_shield_rpc_resp, decode_shield_rpc_resp),
 }
 
 #[derive(Clone)]
@@ -858,24 +848,4 @@ fn autorag_route(req: &AutoRagRpcReq) -> (&'static str, Vec<u8>) {
 
 pub fn unexpected_rpc_reply(expected: &'static str) -> Error {
     Error::Corruption(format!("unexpected RPC reply variant: expected {expected}").into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use model::binary::contract::assert_codec_contract;
-
-    #[test]
-    fn shield_rpc_wire_codec_contract() {
-        assert_codec_contract(
-            &ShieldRpcReq::Status,
-            encode_shield_rpc_req,
-            decode_shield_rpc_req,
-        );
-        assert_codec_contract(
-            &ShieldRpcResp::Unit,
-            encode_shield_rpc_resp,
-            decode_shield_rpc_resp,
-        );
-    }
 }

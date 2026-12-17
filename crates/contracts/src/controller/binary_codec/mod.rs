@@ -5,8 +5,6 @@
 //! framing, and trailing 32-byte BLAKE3 seals.
 
 mod resync;
-#[cfg(test)]
-mod tests;
 
 pub use resync::{FullResyncAssembler, encode_full_resync_page};
 

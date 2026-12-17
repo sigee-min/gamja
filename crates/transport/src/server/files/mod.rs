@@ -2,8 +2,6 @@
 //! (`contracts::files::FilesPort`, commands `60..=79`).
 
 mod io;
-#[cfg(test)]
-mod tests;
 
 pub(super) use io::{read, write};
 
