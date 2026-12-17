@@ -955,6 +955,165 @@ fn promote_rejects_concurrent_writer_before_claim() {
 }
 
 #[test]
+fn checkpoint_of_pending_tkv1_approval_keeps_preflight_and_diff_stable() {
+    use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
+    use replication::{
+        ApprovalApplyPort, CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator,
+        ReplState, ReplicatedLog,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (fx, ds, tid) = setup();
+    let original = fork(&fx.stack, scope());
+
+    let table_member = original
+        .members
+        .iter()
+        .find(|m| m.service == MemberService::Table)
+        .unwrap();
+    let shard = fx.router.shard_by_id(table_member.shard_id).unwrap();
+    let shard_rt = shard.runtime().clone();
+    let group = ReplicaGroupId([1; 16]);
+    let replica = ReplicaId([1; 16]);
+    let log = ReplicatedLog::new(
+        group,
+        replica,
+        &(shard_rt.clone() as Arc<dyn ApprovalApplyPort>),
+        Arc::new(
+            CatchupLog::open(
+                fx.root.join("repro-catchup"),
+                shard.raw_store(),
+                DEFAULT_MAX_CATCHUP_BYTES,
+            )
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    let coord = QuorumCoordinator::new(
+        QuorumConfig::new(group, replica, AuthorityTerm(1)),
+        Vec::new(),
+        Arc::new(ReplState::new(shard.raw_store())),
+        log,
+    )
+    .unwrap();
+    shard_rt.attach_quorum(coord.clone()).unwrap();
+
+    let branch_ctx = TableBranchContext {
+        branch_name: Some(table_member.branch_id.to_string()),
+        as_of_ms: None,
+    };
+    let stage_table_key = |pk: &str, val: &str| {
+        fx.table_router
+            .engine_for_table(tid)
+            .unwrap()
+            .put_item_branch(
+                &PutItemReq {
+                    table_id: tid,
+                    item: Item::from([
+                        ("pk".into(), AttributeValue::S(pk.into())),
+                        ("val".into(), AttributeValue::S(val.into())),
+                    ]),
+                    condition: None,
+                    return_values: ReturnValues::None,
+                },
+                Some(&branch_ctx),
+            )
+            .unwrap();
+    };
+
+    // Stage the branch write with quorum attached so it leaves a pending,
+    // already-visible TKV1 approval on the table member shard.
+    stage(&fx, ds, tid, &original);
+    assert!(shard_rt.pending_status().unwrap().total >= 1);
+
+    let checkpointed = Arc::new(AtomicUsize::new(0));
+    let ck_count = Arc::clone(&checkpointed);
+    let ck_rt = Arc::clone(&shard_rt);
+    let svc = StackBranchService::new(StackBranchDeps {
+        branch_router: fx.branch_router.clone(),
+        catalog: fx.catalog.clone(),
+        table_router: fx.tables(),
+        table_port: fx.tables(),
+        ensure_port: fx.tables(),
+    })
+    .with_clock(fx.clock.clone())
+    .with_fault_hook(Arc::new(move |phase| {
+        if matches!(phase, SagaFaultPoint::Checked) {
+            let n = ck_rt.checkpoint(64).unwrap();
+            ck_count.fetch_add(n, Ordering::SeqCst);
+        }
+        SagaFaultAction::Continue
+    }));
+
+    // 1. Preflight settles before its first observation, so checkpointing at
+    //    SagaFaultPoint::Checked makes no extra progress and keeps the cut stable.
+    let preview = svc
+        .preview(
+            rt.block_on(PreviewReq::Promote.authorize(alice_ctx(), scope(), &ALLOW))
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(preview.eligible);
+    assert_eq!(checkpointed.load(Ordering::SeqCst), 0);
+    assert!(shard_rt.pending_status().unwrap().is_empty());
+
+    // 2. Diff settles at start of collection so continuation cursors stay valid
+    //    across checkpoint ticks when no new logical write occurs.
+    stage_table_key("order-2", "after-2");
+    assert!(shard_rt.pending_status().unwrap().total >= 1);
+    let page1 = svc
+        .diff(
+            rt.block_on(
+                StackDiffReq {
+                    member: 1,
+                    cursor: None,
+                    limit: Some(1),
+                    detail: false,
+                }
+                .authorize(alice_ctx(), scope(), &ALLOW),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let next_req = page1.next.expect("second diff page cursor");
+    assert_eq!(shard_rt.checkpoint(64).unwrap(), 0);
+    let page2 = svc
+        .diff(
+            rt.block_on(next_req.clone().authorize(alice_ctx(), scope(), &ALLOW))
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(page2.page.entries.len(), 1);
+
+    // 3. A real logical write on main still invalidates the previous diff cursor.
+    fx.put_table_str(tid, "unrelated-main", "mutated");
+    assert_eq!(
+        svc.diff(
+            rt.block_on(next_req.authorize(alice_ctx(), scope(), &ALLOW))
+                .unwrap(),
+        ),
+        Err(StackBranchError::StaleCut)
+    );
+
+    // 4. Promote also remains stable with a fresh pending TKV1 approval and
+    //    checkpointing at SagaFaultPoint::Checked.
+    stage_table_key("order-3", "after-3");
+    assert!(shard_rt.pending_status().unwrap().total >= 1);
+    svc.promote(
+        rt.block_on(Promote.authorize(alice_ctx(), scope(), &ALLOW))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(checkpointed.load(Ordering::SeqCst), 0);
+    verify(&fx, ds, tid, "after");
+    coord.shutdown();
+}
+
+#[test]
 fn restart_drains_remaining_temporary_pins_without_reapplying() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
