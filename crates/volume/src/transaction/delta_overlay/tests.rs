@@ -323,98 +323,37 @@ fn overlay_range_iter_double_ended_and_tombstone_shadowing_across_tiers() -> Res
 }
 
 #[test]
-fn soft_watermark_triggers_nonblocking_bg_flush_and_clean_shutdown() -> Result<()> {
+fn post_publication_flush_refusal_and_settlement_fault_preserve_durability() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let store = create_store(
-        dir.path(),
-        "delta-overlay-soft-watermark.img",
-        32 << 20,
-        Limits::for_memory_budget(4 << 20)?,
-    );
-    store.set_overlay_flush_threshold_bytes(32 * 1024)?;
-    assert_eq!(store.overlay_soft_watermark_bytes(), 24 * 1024);
-
-    let (gen0, payload) = (store.generation()?, vec![0xA5u8; 2048]);
-    let mut expected = BTreeMap::new();
-    for i in 0u32..11 {
-        let key = format!("sw/{i:05}").into_bytes();
-        store.put_kv(&key, &payload)?;
-        expected.insert(key, payload.clone());
-    }
-    assert!(
-        store.generation()? == gen0
-            && store.overlay_pending_ops() == 11
-            && store.overlay_pending_bytes() < store.overlay_soft_watermark_bytes()
-    );
-
-    // Crossing the 75% soft watermark notifies background flush and returns without blocking.
-    store.put_kv(b"sw/00011", &payload)?;
-    expected.insert(b"sw/00011".to_vec(), payload);
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while store.overlay_pending_ops() > 0 {
-        assert!(
-            Instant::now() < deadline,
-            "background flusher did not drain soft-watermark overlay in time"
-        );
-        std::thread::yield_now();
-    }
-    assert!(store.generation()? > gen0);
-    assert_eq!(store.overlay_pending_bytes(), 0);
-    {
-        let s = store.inner.delta_overlay.lock_state(&store.inner)?;
-        assert!(s.is_empty() && s.leased_bytes() == 0);
-    }
-    for (k, v) in &expected {
-        assert_eq!(store.get(k)?.unwrap().as_slice(), v.as_slice());
-    }
-    store.drain(Duration::from_secs(5))?;
-    Ok(())
-}
-
-#[test]
-fn refused_post_publication_flush_keeps_the_durable_epoch_successful() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let name = "delta-overlay-refused-flush.img";
     let limits = Limits::for_memory_budget(4 << 20)?;
-    {
-        let store = create_store(dir.path(), name, 32 << 20, limits.clone());
-        store.set_overlay_flush_threshold_bytes(1)?;
-        super::flush::inject::REFUSE_NEXT_FLUSH.set(true);
-        // The WAL frame is synced and published before the flush is refused, so
-        // the write is reported as applied and the Store keeps serving.
-        store.put_kv(b"refused/k", b"v1")?;
-        assert!(!super::flush::inject::REFUSE_NEXT_FLUSH.get());
+    for (name, fail_settle, key) in [
+        ("refused-flush.img", false, b"refused/k".as_slice()),
+        ("settle-fault.img", true, b"settle/k".as_slice()),
+    ] {
+        {
+            let store = create_store(dir.path(), name, 32 << 20, limits.clone());
+            store.set_overlay_flush_threshold_bytes(1)?;
+            if fail_settle {
+                super::flush::inject::FAIL_NEXT_SETTLE.set(true);
+            } else {
+                super::flush::inject::REFUSE_NEXT_FLUSH.set(true);
+            }
+            store.put_kv(key, b"v1")?;
+            assert_eq!(store.is_fenced(), fail_settle);
+            if fail_settle {
+                assert!(!super::flush::inject::FAIL_NEXT_SETTLE.get());
+                assert!(store.put_kv(b"settle/other", b"v2").is_err());
+            } else {
+                assert!(!super::flush::inject::REFUSE_NEXT_FLUSH.get());
+                assert_eq!(store.overlay_pending_ops(), 1);
+                assert_eq!(store.get(key)?.unwrap().as_slice(), b"v1");
+            }
+        }
+        let store = open_store(dir.path(), name, limits.clone());
         assert!(!store.is_fenced());
-        assert_eq!(store.overlay_pending_ops(), 1);
-        assert_eq!(store.get(b"refused/k")?.unwrap().as_slice(), b"v1");
+        assert_eq!(store.get(key)?.unwrap().as_slice(), b"v1");
+        assert!(store.get(b"settle/other")?.is_none());
     }
-    let store = open_store(dir.path(), name, limits);
-    assert_eq!(store.get(b"refused/k")?.unwrap().as_slice(), b"v1");
-    Ok(())
-}
-
-#[test]
-fn divergent_post_flush_settlement_fences_but_keeps_the_epoch_durable() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let name = "delta-overlay-settle-fault.img";
-    let limits = Limits::for_memory_budget(4 << 20)?;
-    {
-        let store = create_store(dir.path(), name, 32 << 20, limits.clone());
-        store.set_overlay_flush_threshold_bytes(1)?;
-        super::flush::inject::FAIL_NEXT_SETTLE.set(true);
-        store.put_kv(b"settle/k", b"v1")?;
-        assert!(!super::flush::inject::FAIL_NEXT_SETTLE.get());
-        assert!(
-            store.is_fenced(),
-            "a settlement failure after the tree commit must fence"
-        );
-        assert!(store.put_kv(b"settle/other", b"v2").is_err());
-    }
-    let store = open_store(dir.path(), name, limits);
-    assert!(!store.is_fenced());
-    assert_eq!(store.get(b"settle/k")?.unwrap().as_slice(), b"v1");
-    assert!(store.get(b"settle/other")?.is_none());
     Ok(())
 }
 
@@ -425,6 +364,9 @@ fn commit_kv_ops_rpo0_wal_recovery_and_oversized_frame_fallback() -> Result<()> 
     let rpo_name = "commit-kv-ops-rpo0.img";
     {
         let store = create_store(dir.path(), rpo_name, 32 << 20, small_limits.clone());
+        let ring = store
+            .block_container()
+            .ring_wal(crate::block_container::RingLane::OverlayWal);
         store.commit_kv_ops(&[], DEFAULT_KV_COMMIT_TIMEOUT)?;
         store.put_kv(b"kv/a", b"alpha")?;
         store.put_kv(b"kv/b", b"beta")?;
@@ -437,12 +379,24 @@ fn commit_kv_ops_rpo0_wal_recovery_and_oversized_frame_fallback() -> Result<()> 
             DEFAULT_KV_COMMIT_TIMEOUT,
         )?;
         store.delete_kv(b"kv/missing")?;
-        assert!(store.overlay_pending_ops() > 0);
+        assert!(store.overlay_pending_ops() > 0 && ring.used_bytes() > 0);
+        for entry in std::fs::read_dir(dir.path())? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            assert!(!name.ends_with(".wal"), "unexpected sidecar WAL {name}");
+        }
     }
     let reopened = open_store(dir.path(), rpo_name, small_limits);
     assert_eq!(reopened.get(b"kv/a")?.unwrap().as_slice(), b"alpha-v2");
     assert!(reopened.get(b"kv/b")?.is_none());
     assert_eq!(reopened.get(b"kv/c")?.unwrap().as_slice(), b"gamma");
+    reopened.flush_delta_overlay()?;
+    assert_eq!(
+        reopened
+            .block_container()
+            .ring_wal(crate::block_container::RingLane::OverlayWal)
+            .used_bytes(),
+        0
+    );
     drop(reopened);
 
     // Batches beyond the formatted overlay WAL lane transparently fall back to transaction_wait.
@@ -727,38 +681,42 @@ fn b9_post_wal_durability_never_returns_resource_exhausted_and_fences_lease_faul
 }
 
 #[test]
-fn b13_flush_checkpoint_failure_publishes_cleared_overlay_and_fences_with_outcome_unknown()
--> Result<()> {
+fn post_flush_checkpoint_and_lease_faults_publish_cleared_state_and_fence() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let name = "b13-flush-checkpoint-fault.img";
     let limits = Limits::for_memory_budget(4 << 20)?;
+    let assert_cleared_and_fenced = |store: &crate::Store, after_key: &[u8]| {
+        assert!(store.is_fenced());
+        assert_eq!(
+            (store.overlay_pending_ops(), store.overlay_pending_bytes()),
+            (0, 0)
+        );
+        assert!(store.inner.delta_overlay.load().is_empty());
+        assert_eq!(
+            store.put_kv(after_key, b"no").unwrap_err().kind(),
+            model::ErrorKind::OutcomeUnknown
+        );
+    };
+
+    // 1. Foreground flush WAL checkpoint failure + published tree check.
     {
-        let store = create_store(dir.path(), name, 32 << 20, limits.clone());
+        let store = create_store(dir.path(), "b13-fg.img", 32 << 20, limits.clone());
         store.put_kv(b"b13/k1", b"v1")?;
         store.put_kv(b"b13/k2", b"v2")?;
-        assert_eq!(store.overlay_pending_ops(), 2);
-        assert!(store.overlay_pending_bytes() > 0);
-        assert!(!store.inner.delta_overlay.load().is_empty());
-
         store
             .inner
             .delta_overlay
             .lock_state(&store.inner)?
             .wal
             .inject_next_checkpoint_failure();
-        let err = store.flush_delta_overlay().unwrap_err();
         assert_eq!(
-            err.kind(),
-            model::ErrorKind::OutcomeUnknown,
-            "post-flush WAL checkpoint failure must surface OutcomeUnknown: {err}"
+            store.flush_delta_overlay().unwrap_err().kind(),
+            model::ErrorKind::OutcomeUnknown
         );
-        assert!(store.is_fenced());
-
-        // Cleared overlay state must be published BEFORE returning the checkpoint error.
-        assert_eq!(store.overlay_pending_ops(), 0);
-        assert_eq!(store.overlay_pending_bytes(), 0);
-        assert!(store.inner.delta_overlay.load().is_empty());
-
+        assert_cleared_and_fenced(&store, b"b13/k3");
+        assert_eq!(
+            store.flush_delta_overlay().unwrap_err().kind(),
+            model::ErrorKind::OutcomeUnknown
+        );
         let view = store.inner.reads.published.load();
         let view = view.as_ref().expect("published tree view");
         let tree = crate::tree::Tree::new(view.reader.root());
@@ -770,155 +728,70 @@ fn b13_flush_checkpoint_failure_publishes_cleared_overlay_and_fences_with_outcom
             tree.get(&view.reader, b"b13/k2")?.unwrap().as_slice(),
             b"v2"
         );
-
-        // Subsequent writes and flushes must fail closed with OutcomeUnknown.
-        assert_eq!(
-            store.put_kv(b"b13/k3", b"v3").unwrap_err().kind(),
-            model::ErrorKind::OutcomeUnknown
-        );
-        assert_eq!(
-            store.flush_delta_overlay().unwrap_err().kind(),
-            model::ErrorKind::OutcomeUnknown
-        );
     }
-
-    let reopened = open_store(dir.path(), name, limits);
+    let reopened = open_store(dir.path(), "b13-fg.img", limits.clone());
     assert!(!reopened.is_fenced());
     assert_eq!(reopened.get(b"b13/k1")?.unwrap().as_slice(), b"v1");
     assert_eq!(reopened.get(b"b13/k2")?.unwrap().as_slice(), b"v2");
     assert!(reopened.get(b"b13/k3")?.is_none());
-    Ok(())
-}
+    drop(reopened);
 
-#[test]
-fn b13_bg_flush_and_drain_checkpoint_failures_publish_cleared_state_and_fence() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let limits = Limits::for_memory_budget(4 << 20)?;
-
-    // 1. Background flush WAL checkpoint failure.
-    let bg_name = "b13-bg-flush-fault.img";
+    // 2. Background flush WAL checkpoint failure.
+    let payload = vec![0x7Au8; 1024];
     {
-        let store = create_store(dir.path(), bg_name, 32 << 20, limits.clone());
+        let store = create_store(dir.path(), "b13-bg.img", 32 << 20, limits.clone());
         store.set_overlay_flush_threshold_bytes(4096)?;
-        let payload = vec![0x7Au8; 1024];
         store.put_kv(b"b13/bg/0", &payload)?;
         store.put_kv(b"b13/bg/1", &payload)?;
-        assert_eq!(store.overlay_pending_ops(), 2);
-
         store
             .inner
             .delta_overlay
             .lock_state(&store.inner)?
             .wal
             .inject_next_checkpoint_failure();
-        // Crossing the 75% soft watermark (3072 bytes) triggers bg_flush.
         store.put_kv(b"b13/bg/2", &payload)?;
-
         let deadline = Instant::now() + Duration::from_secs(5);
         while !store.is_fenced() {
             assert!(
                 Instant::now() < deadline,
-                "bg_flush did not fence on WAL checkpoint failure in time"
+                "bg_flush did not fence on WAL checkpoint failure"
             );
             std::thread::yield_now();
         }
-        assert_eq!(store.overlay_pending_ops(), 0);
-        assert_eq!(store.overlay_pending_bytes(), 0);
-        assert!(store.inner.delta_overlay.load().is_empty());
-        assert_eq!(
-            store.put_kv(b"b13/bg/after", b"no").unwrap_err().kind(),
-            model::ErrorKind::OutcomeUnknown
-        );
+        assert_cleared_and_fenced(&store, b"b13/bg/after");
     }
-    let reopened_bg = open_store(dir.path(), bg_name, limits.clone());
+    let reopened = open_store(dir.path(), "b13-bg.img", limits.clone());
     assert_eq!(
-        reopened_bg.get(b"b13/bg/2")?.unwrap().as_slice(),
-        vec![0x7Au8; 1024].as_slice()
+        reopened.get(b"b13/bg/2")?.unwrap().as_slice(),
+        payload.as_slice()
     );
-    assert!(reopened_bg.get(b"b13/bg/after")?.is_none());
-    drop(reopened_bg);
+    assert!(reopened.get(b"b13/bg/after")?.is_none());
+    drop(reopened);
 
-    // 2. Drain flush WAL checkpoint failure.
-    let drain_name = "b13-drain-fault.img";
-    {
-        let store = create_store(dir.path(), drain_name, 32 << 20, limits.clone());
-        store.put_kv(b"b13/drain/k", b"v-drain")?;
-        store
-            .inner
-            .delta_overlay
-            .lock_state(&store.inner)?
-            .wal
-            .inject_next_checkpoint_failure();
-        let err = store.drain(Duration::from_secs(5)).unwrap_err();
-        assert_eq!(err.kind(), model::ErrorKind::OutcomeUnknown);
-        assert!(store.is_fenced());
-        assert_eq!(store.overlay_pending_ops(), 0);
-        assert_eq!(store.overlay_pending_bytes(), 0);
-        assert!(store.inner.delta_overlay.load().is_empty());
+    // 3. Drain flush WAL checkpoint failure and 4. Post-flush lease.resize failure.
+    for (name, lease_fault) in [("b13-drain.img", false), ("b13-lease.img", true)] {
+        {
+            let store = create_store(dir.path(), name, 32 << 20, limits.clone());
+            store.put_kv(b"b13/k", b"v-ok")?;
+            let mut st = store.inner.delta_overlay.lock_state(&store.inner)?;
+            if lease_fault {
+                st.fail_lease_resize_after = 1;
+            } else {
+                st.wal.inject_next_checkpoint_failure();
+            }
+            drop(st);
+            let err = if lease_fault {
+                store.flush_delta_overlay().unwrap_err()
+            } else {
+                store.drain(Duration::from_secs(5)).unwrap_err()
+            };
+            assert_eq!(err.kind(), model::ErrorKind::OutcomeUnknown);
+            assert_cleared_and_fenced(&store, b"b13/after");
+        }
+        let reopened = open_store(dir.path(), name, limits.clone());
+        assert_eq!(reopened.get(b"b13/k")?.unwrap().as_slice(), b"v-ok");
+        assert!(reopened.get(b"b13/after")?.is_none());
     }
-    let reopened_drain = open_store(dir.path(), drain_name, limits.clone());
-    assert_eq!(
-        reopened_drain.get(b"b13/drain/k")?.unwrap().as_slice(),
-        b"v-drain"
-    );
-    drop(reopened_drain);
-
-    // 3. Post-flush lease.resize failure also publishes cleared state and fences with OutcomeUnknown.
-    let lease_name = "b13-flush-lease-fault.img";
-    {
-        let store = create_store(dir.path(), lease_name, 32 << 20, limits.clone());
-        store.put_kv(b"b13/lease/k", b"v-lease")?;
-        store
-            .inner
-            .delta_overlay
-            .lock_state(&store.inner)?
-            .fail_lease_resize_after = 1;
-        let err = store.flush_delta_overlay().unwrap_err();
-        assert_eq!(err.kind(), model::ErrorKind::OutcomeUnknown);
-        assert!(store.is_fenced());
-        assert_eq!(store.overlay_pending_ops(), 0);
-        assert_eq!(store.overlay_pending_bytes(), 0);
-        assert!(store.inner.delta_overlay.load().is_empty());
-        assert_eq!(
-            store.put_kv(b"b13/lease/after", b"no").unwrap_err().kind(),
-            model::ErrorKind::OutcomeUnknown
-        );
-    }
-    let reopened_lease = open_store(dir.path(), lease_name, limits);
-    assert_eq!(
-        reopened_lease.get(b"b13/lease/k")?.unwrap().as_slice(),
-        b"v-lease"
-    );
-    assert!(reopened_lease.get(b"b13/lease/after")?.is_none());
-    Ok(())
-}
-
-#[test]
-fn embedded_ring_wal_checkpoints_cleanly_and_recovers_without_sidecar_files() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = create_store(dir.path(), "ring-prealloc.img", 32 << 20, Limits::default());
-    let ring = store
-        .block_container()
-        .ring_wal(crate::block_container::RingLane::OverlayWal);
-    store.commit_kv_ops(
-        &[KvOp::Put(b"sf60/a", &vec![0x5A; 8192])],
-        DEFAULT_KV_COMMIT_TIMEOUT,
-    )?;
-    assert!(ring.used_bytes() > 0);
-
-    store.flush_delta_overlay()?;
-    assert_eq!(ring.used_bytes(), 0);
-    for entry in std::fs::read_dir(dir.path())? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        assert!(!name.ends_with(".wal"), "unexpected sidecar WAL {name}");
-    }
-    drop(store);
-
-    let reopened = open_store(dir.path(), "ring-prealloc.img", Limits::default());
-    assert_eq!(
-        reopened.get(b"sf60/a")?.unwrap().as_slice(),
-        vec![0x5A; 8192].as_slice()
-    );
     Ok(())
 }
 

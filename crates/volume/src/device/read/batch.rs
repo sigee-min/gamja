@@ -105,20 +105,7 @@ pub(super) fn read_batch(
             .ok_or_else(|| {
                 Error::Corruption("snapshot address references missing device".into())
             })?;
-        let access = Access {
-            file: &device.file,
-            header: &device.header,
-            capacity: device.capacity,
-            tail: device.tail,
-            cache: &device.cache,
-            bank: device.bank,
-            free_cursor: device.free_cursor,
-            data: device.data.as_ref(),
-            metadata: device.metadata.as_ref(),
-            epoch: reader.inner.root.generation,
-            bank_digest: device.bank_digest,
-            inventory: &device.inventory,
-        };
+        let access = Access::snapshot(device, reader.inner.root.generation);
         validate_range(&access, *address, output.len())?;
         check_header(&access, *address)?;
         if output.is_empty() {

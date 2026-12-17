@@ -6,7 +6,6 @@ use super::{
 use crate::{
     Address, Error, PAGE_BYTES, Result, SegmentRef,
     budget::{Budget, Limits},
-    device::Group,
     test_support::{create_store, open_store},
 };
 use std::{
@@ -121,10 +120,7 @@ fn high_concurrency_lock_free_reads_hot_cache_writes_and_elastic_reclaim() -> Re
     let dir = tempfile::tempdir()?;
     let mut limits = Limits::for_memory_budget(4 * 1024 * 1024)?;
     limits.max_read_views = 64;
-    let store = Store::new(
-        Group::create_image(dir.path().join("stress.img"), 64 << 20)?,
-        limits.clone(),
-    )?;
+    let store = create_store(dir.path(), "stress.img", 64 << 20, limits.clone());
 
     // Seed enough keys to create a multi-level B+Tree with hot branch/root pages.
     for chunk in 0..15u32 {
@@ -969,10 +965,7 @@ fn sharded_read_view_registry_contention_limits_and_drain_wakeup() -> Result<()>
     let dir = tempfile::tempdir()?;
     let mut limits = Limits::for_memory_budget(4 * 1024 * 1024)?;
     limits.max_read_views = 8;
-    let store = Store::new(
-        Group::create_image(dir.path().join("sharded-views.img"), 32 << 20)?,
-        limits,
-    )?;
+    let store = create_store(dir.path(), "sharded-views.img", 32 << 20, limits);
     store.transaction(|tx| tx.put(b"k1", b"v1"))?;
     let gen_v1 = store.generation()?;
 
@@ -1026,10 +1019,12 @@ fn sharded_read_view_registry_contention_limits_and_drain_wakeup() -> Result<()>
     // 2. Concurrent drain wakeup regression: drain waits on last active view drop across shards
     //    even without holding Admission on normal reads, and wakes immediately once views drop.
     for round in 0..8usize {
-        let drain_store = Store::new(
-            Group::create_image(dir.path().join(format!("drain-{round}.img")), 16 << 20)?,
+        let drain_store = create_store(
+            dir.path(),
+            &format!("drain-{round}.img"),
+            16 << 20,
             Limits::for_memory_budget(4 * 1024 * 1024)?,
-        )?;
+        );
         drain_store.transaction(|tx| tx.put(b"k", b"v"))?;
 
         let mut snaps = Vec::new();
@@ -1069,10 +1064,7 @@ fn epoch_slot_table_overflow_nested_and_gt_256_concurrent_views() -> Result<()> 
         max_read_views: 320,
         ..Limits::default()
     };
-    let store = Store::new(
-        Group::create_image(dir.path().join("overflow-256.img"), 32 << 20)?,
-        limits,
-    )?;
+    let store = create_store(dir.path(), "overflow-256.img", 32 << 20, limits);
     store.transaction(|tx| tx.put(b"k", b"v1"))?;
     let gen_v1 = store.generation()?;
 
@@ -1274,10 +1266,12 @@ fn epoch_slot_table_expire_slot_reuse_seq_and_linearizability() -> Result<()> {
     const IMAGE_CAPACITY: u64 = 8 * 1024 * 1024 * 1024;
 
     let dir = tempfile::tempdir()?;
-    let store = Store::new(
-        Group::create_image(dir.path().join("expire-seq.img"), IMAGE_CAPACITY)?,
+    let store = create_store(
+        dir.path(),
+        "expire-seq.img",
+        IMAGE_CAPACITY,
         Limits::default(),
-    )?;
+    );
     let (_, btree_len) = store.block_container().btree_window();
     let full_btree_segments = (btree_len - crate::format::DATA_START) / crate::SEGMENT_BYTES;
     let required_full_segments =

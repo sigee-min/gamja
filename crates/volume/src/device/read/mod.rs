@@ -9,6 +9,109 @@ pub(crate) use batch::{BATCH_VALIDATED_REQ_BYTES, batch_workspace_bytes};
 #[cfg(test)]
 pub(crate) use batch::{batch_read_stats, reset_batch_read_stats};
 
+struct InventoryView<'a> {
+    file: &'a IoFile,
+    device_id: u32,
+    tail: u64,
+    bank: u8,
+    bank_digest: [u8; 32],
+    free_cursor: u64,
+    inventory: &'a crate::space::BankCache,
+}
+
+#[inline]
+fn segment_high(tail: u64) -> u64 {
+    (tail - format::DATA_START).div_ceil(SEGMENT_BYTES)
+}
+
+fn count_pending_free<'a>(views: impl IntoIterator<Item = InventoryView<'a>>) -> Result<u64> {
+    let mut total = 0u64;
+    for v in views {
+        let free = v.inventory.count_free_segments(
+            v.file,
+            v.device_id,
+            v.bank,
+            v.bank_digest,
+            v.free_cursor,
+            segment_high(v.tail),
+        )?;
+        total = total.saturating_add(free);
+    }
+    Ok(total)
+}
+
+fn collect_active_cursors<'a>(
+    views: impl IntoIterator<Item = (u32, Option<&'a Cursor>, Option<&'a Cursor>)>,
+) -> Vec<SegmentRef> {
+    let mut active = Vec::new();
+    for (device, data, metadata) in views {
+        for cursor in [data, metadata].into_iter().flatten() {
+            active.push(SegmentRef {
+                device,
+                segment: cursor.segment,
+                generation: cursor.generation,
+            });
+        }
+    }
+    active
+}
+
+fn is_active_cursor(device: &ReadDevice, segment: u64) -> bool {
+    device.data.as_ref().is_some_and(|c| c.segment == segment)
+        || device
+            .metadata
+            .as_ref()
+            .is_some_and(|c| c.segment == segment)
+}
+
+struct CachedInventoryReader<'a> {
+    device: &'a ReadDevice,
+    page: Option<(usize, [u8; PAGE_BYTES])>,
+}
+
+impl<'a> CachedInventoryReader<'a> {
+    fn new(device: &'a ReadDevice) -> Self {
+        Self { device, page: None }
+    }
+
+    fn is_free(&mut self, segment: u64) -> Result<bool> {
+        if segment < self.device.free_cursor {
+            return Ok(false);
+        }
+        let ordinal = (segment / crate::space::BITS_PER_PAGE) as usize;
+        let cached = match self.page.as_ref() {
+            Some((i, bytes)) if *i == ordinal => bytes,
+            _ => {
+                let bytes = self.device.inventory.read(
+                    &self.device.file,
+                    self.device.header.id,
+                    self.device.bank,
+                    self.device.bank_digest,
+                    ordinal,
+                )?;
+                &self.page.insert((ordinal, bytes)).1
+            }
+        };
+        Ok(crate::space::bit(
+            cached,
+            segment % crate::space::BITS_PER_PAGE,
+        ))
+    }
+}
+
+fn read_aligned_page(
+    address: Address,
+    unaligned_msg: &'static str,
+    read_at: impl FnOnce(Address, &mut [u8]) -> Result<()>,
+) -> Result<[u8; PAGE_BYTES]> {
+    if !(address.offset as usize).is_multiple_of(PAGE_BYTES) {
+        return Err(Error::Corruption(unaligned_msg.into()));
+    }
+    let mut page = AlignedPage::zeroed();
+    read_at(address, page.as_mut_slice())?;
+    Ok(page.into_inner())
+}
+
 impl Group {
     pub fn probe_stats(&self) -> Stats {
         let mut stats = self.stats();
@@ -98,38 +201,27 @@ impl Group {
 
     /// Count committed free segments across all devices without mutating I/O fault counters.
     pub fn pending_free_segments(&self) -> Result<u64> {
-        let mut total = 0u64;
-        for m in &self.committed.members {
-            let Some(d) = self.devices.iter().find(|d| d.header.id == m.id) else {
-                continue;
-            };
-            let high = (m.tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
-            let free = d.inventory.count_free_segments(
-                &d.physical.file,
-                m.id,
-                m.bank,
-                m.bank_digest,
-                m.free_cursor,
-                high,
-            )?;
-            total = total.saturating_add(free);
-        }
-        Ok(total)
+        count_pending_free(self.committed.members.iter().filter_map(|m| {
+            let d = self.devices.iter().find(|d| d.header.id == m.id)?;
+            Some(InventoryView {
+                file: &d.physical.file,
+                device_id: m.id,
+                tail: m.tail,
+                bank: m.bank,
+                bank_digest: m.bank_digest,
+                free_cursor: m.free_cursor,
+                inventory: &d.inventory,
+            })
+        }))
     }
 
     /// Active append cursor segments (both data and metadata) currently open across all devices.
     pub fn active_cursor_segments(&self) -> Vec<SegmentRef> {
-        let mut active = Vec::new();
-        for d in &self.devices {
-            for cursor in [d.data.as_ref(), d.metadata.as_ref()].into_iter().flatten() {
-                active.push(SegmentRef {
-                    device: d.header.id,
-                    segment: cursor.segment,
-                    generation: cursor.generation,
-                });
-            }
-        }
-        active
+        collect_active_cursors(
+            self.devices
+                .iter()
+                .map(|d| (d.header.id, d.data.as_ref(), d.metadata.as_ref())),
+        )
     }
 
     pub(crate) fn last_bank_swap_gen(&self) -> u64 {
@@ -146,38 +238,27 @@ impl Group {
 }
 
 impl SnapshotReader {
+    fn device(&self, id: u32, missing_msg: &'static str) -> Result<&ReadDevice> {
+        self.inner
+            .devices
+            .iter()
+            .find(|d| d.header.id == id)
+            .ok_or_else(|| Error::Corruption(missing_msg.into()))
+    }
+
     /// Explicit analysis only. Streams fixed inventory pages from this protected generation.
     pub fn space_stats(&self) -> Result<SpaceStats> {
         let mut stats = SpaceStats::default();
         for d in &self.inner.devices {
             stats.reserved_bytes += format::DATA_START;
-            let high = (d.tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
+            let high = segment_high(d.tail);
             let allocated_end = (format::DATA_START + high * SEGMENT_BYTES).min(d.capacity);
             stats.unallocated_extent_bytes += d.capacity - allocated_end;
-            let mut page: Option<(usize, [u8; PAGE_BYTES])> = None;
+            let mut inventory = CachedInventoryReader::new(d);
             for segment in 0..high {
                 let base = format::DATA_START + segment * SEGMENT_BYTES;
                 let length = SEGMENT_BYTES.min(d.capacity - base);
-                let free = if segment < d.free_cursor {
-                    false
-                } else {
-                    let ordinal = (segment / crate::space::BITS_PER_PAGE) as usize;
-                    let cached = match page.as_ref() {
-                        Some((i, bytes)) if *i == ordinal => bytes,
-                        _ => {
-                            let bytes = d.inventory.read(
-                                &d.file,
-                                d.header.id,
-                                d.bank,
-                                d.bank_digest,
-                                ordinal,
-                            )?;
-                            &page.insert((ordinal, bytes)).1
-                        }
-                    };
-                    crate::space::bit(cached, segment % crate::space::BITS_PER_PAGE)
-                };
-                if free {
+                if inventory.is_free(segment)? {
                     stats.reusable_extent_bytes += length;
                 } else {
                     stats.allocated_extent_bytes += length;
@@ -186,37 +267,28 @@ impl SnapshotReader {
         }
         Ok(stats)
     }
+
     /// Count previously allocated segments currently available for reuse across all devices.
     pub fn pending_free_segments(&self) -> Result<u64> {
-        let mut total = 0u64;
-        for d in &self.inner.devices {
-            let high = (d.tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
-            let free = d.inventory.count_free_segments(
-                &d.file,
-                d.header.id,
-                d.bank,
-                d.bank_digest,
-                d.free_cursor,
-                high,
-            )?;
-            total = total.saturating_add(free);
-        }
-        Ok(total)
+        count_pending_free(self.inner.devices.iter().map(|d| InventoryView {
+            file: &d.file,
+            device_id: d.header.id,
+            tail: d.tail,
+            bank: d.bank,
+            bank_digest: d.bank_digest,
+            free_cursor: d.free_cursor,
+            inventory: &d.inventory,
+        }))
     }
 
     /// Active append cursor segments (both data and metadata) captured by this immutable snapshot.
     pub fn active_cursor_segments(&self) -> Vec<SegmentRef> {
-        let mut active = Vec::new();
-        for d in &self.inner.devices {
-            for cursor in [d.data.as_ref(), d.metadata.as_ref()].into_iter().flatten() {
-                active.push(SegmentRef {
-                    device: d.header.id,
-                    segment: cursor.segment,
-                    generation: cursor.generation,
-                });
-            }
-        }
-        active
+        collect_active_cursors(
+            self.inner
+                .devices
+                .iter()
+                .map(|d| (d.header.id, d.data.as_ref(), d.metadata.as_ref())),
+        )
     }
 
     /// Enumerate up to `max_batch` allocated, non-free, closed physical segments whose on-disk
@@ -241,47 +313,24 @@ impl SnapshotReader {
         let mut header_page = AlignedPage::zeroed();
         while cursor.device_index < self.inner.devices.len() {
             let d = &self.inner.devices[cursor.device_index];
-            let high = (d.tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
-            let mut page_cache: Option<(usize, [u8; PAGE_BYTES])> = None;
+            let high = segment_high(d.tail);
+            let mut inventory = CachedInventoryReader::new(d);
             while cursor.next_segment < high {
                 if out.len() >= max_batch {
                     return Ok(true);
                 }
                 let segment = cursor.next_segment;
-                let is_active = d.data.as_ref().is_some_and(|c| c.segment == segment)
-                    || d.metadata.as_ref().is_some_and(|c| c.segment == segment);
-                if !is_active {
-                    let is_free = if segment >= d.free_cursor {
-                        let ordinal = (segment / crate::space::BITS_PER_PAGE) as usize;
-                        let cached = match page_cache.as_ref() {
-                            Some((i, bytes)) if *i == ordinal => bytes,
-                            _ => {
-                                let bytes = d.inventory.read(
-                                    &d.file,
-                                    d.header.id,
-                                    d.bank,
-                                    d.bank_digest,
-                                    ordinal,
-                                )?;
-                                &page_cache.insert((ordinal, bytes)).1
-                            }
-                        };
-                        crate::space::bit(cached, segment % crate::space::BITS_PER_PAGE)
-                    } else {
-                        false
-                    };
-                    if !is_free {
-                        let base = format::DATA_START + segment * SEGMENT_BYTES;
-                        io::read(&d.file, base, header_page.as_mut_slice())?;
-                        let generation =
-                            format::decode_segment_generation(&header_page, &d.header, segment)?;
-                        if generation < allocated_before_gen {
-                            out.push(SegmentRef {
-                                device: d.header.id,
-                                segment,
-                                generation,
-                            });
-                        }
+                if !is_active_cursor(d, segment) && !inventory.is_free(segment)? {
+                    let base = format::DATA_START + segment * SEGMENT_BYTES;
+                    io::read(&d.file, base, header_page.as_mut_slice())?;
+                    let generation =
+                        format::decode_segment_generation(&header_page, &d.header, segment)?;
+                    if generation < allocated_before_gen {
+                        out.push(SegmentRef {
+                            device: d.header.id,
+                            segment,
+                            generation,
+                        });
                     }
                 }
                 cursor.next_segment = segment + 1;
@@ -301,50 +350,18 @@ impl SnapshotReader {
             .iter()
             .find(|d| d.header.id == seg.device)
             .ok_or(Error::NotFound)?;
-        let high = (device.tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
-        if seg.segment >= high {
+        if seg.segment >= segment_high(device.tail) {
             return Err(Error::NotFound);
         }
-        if device
-            .data
-            .as_ref()
-            .is_some_and(|c| c.segment == seg.segment)
-            || device
-                .metadata
-                .as_ref()
-                .is_some_and(|c| c.segment == seg.segment)
-        {
+        if is_active_cursor(device, seg.segment) {
             return Err(Error::Conflict(
                 "segment is still an active append cursor".into(),
             ));
         }
-        if seg.segment >= device.free_cursor {
-            let ordinal = (seg.segment / crate::space::BITS_PER_PAGE) as usize;
-            let page = device.inventory.read(
-                &device.file,
-                device.header.id,
-                device.bank,
-                device.bank_digest,
-                ordinal,
-            )?;
-            if crate::space::bit(&page, seg.segment % crate::space::BITS_PER_PAGE) {
-                return Err(Error::NotFound);
-            }
+        if CachedInventoryReader::new(device).is_free(seg.segment)? {
+            return Err(Error::NotFound);
         }
-        let access = Access {
-            file: &device.file,
-            header: &device.header,
-            capacity: device.capacity,
-            tail: device.tail,
-            cache: &device.cache,
-            bank: device.bank,
-            free_cursor: device.free_cursor,
-            data: device.data.as_ref(),
-            metadata: device.metadata.as_ref(),
-            epoch: self.inner.root.generation,
-            bank_digest: device.bank_digest,
-            inventory: &device.inventory,
-        };
+        let access = Access::snapshot(device, self.inner.root.generation);
         let header_addr = Address {
             device: seg.device,
             segment: seg.segment,
@@ -378,12 +395,7 @@ impl SnapshotReader {
     /// Geometry classification only; candidates still require validate_read and page checks.
     /// Outside the captured append bounds may be a pending page, never a cache entry.
     pub(crate) fn committed_page_candidate(&self, address: Address) -> Result<bool> {
-        let device = self
-            .inner
-            .devices
-            .iter()
-            .find(|device| device.header.id == address.device)
-            .ok_or_else(|| Error::Corruption("page references missing snapshot device".into()))?;
+        let device = self.device(address.device, "page references missing snapshot device")?;
         let offset = format::physical(address)?;
         let end = offset
             .checked_add(PAGE_BYTES as u64)
@@ -416,54 +428,14 @@ impl SnapshotReader {
         Ok(true)
     }
     pub fn validate_read(&self, address: Address, length: usize) -> Result<()> {
-        let device = self
-            .inner
-            .devices
-            .iter()
-            .find(|d| d.header.id == address.device)
-            .ok_or_else(|| {
-                Error::Corruption("snapshot address references missing device".into())
-            })?;
-        let access = Access {
-            file: &device.file,
-            header: &device.header,
-            capacity: device.capacity,
-            tail: device.tail,
-            cache: &device.cache,
-            bank: device.bank,
-            free_cursor: device.free_cursor,
-            data: device.data.as_ref(),
-            metadata: device.metadata.as_ref(),
-            epoch: self.inner.root.generation,
-            bank_digest: device.bank_digest,
-            inventory: &device.inventory,
-        };
+        let device = self.device(address.device, "snapshot address references missing device")?;
+        let access = Access::snapshot(device, self.inner.root.generation);
         validate_range(&access, address, length)?;
         check_header(&access, address)
     }
     pub fn read_at(&self, address: Address, output: &mut [u8]) -> Result<()> {
-        let device = self
-            .inner
-            .devices
-            .iter()
-            .find(|d| d.header.id == address.device)
-            .ok_or_else(|| {
-                Error::Corruption("snapshot address references missing device".into())
-            })?;
-        let access = Access {
-            file: &device.file,
-            header: &device.header,
-            capacity: device.capacity,
-            tail: device.tail,
-            cache: &device.cache,
-            bank: device.bank,
-            free_cursor: device.free_cursor,
-            data: device.data.as_ref(),
-            metadata: device.metadata.as_ref(),
-            epoch: self.inner.root.generation,
-            bank_digest: device.bank_digest,
-            inventory: &device.inventory,
-        };
+        let device = self.device(address.device, "snapshot address references missing device")?;
+        let access = Access::snapshot(device, self.inner.root.generation);
         validate_range(&access, address, output.len())?;
         check_header(&access, address)?;
         io::read(access.file, format::physical(address)?, output)
@@ -475,12 +447,9 @@ impl SnapshotReader {
 }
 impl PageRead for Group {
     fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
-        if !(address.offset as usize).is_multiple_of(PAGE_BYTES) {
-            return Err(Error::Corruption("unaligned metadata page".into()));
-        }
-        let mut page = AlignedPage::zeroed();
-        self.read_at(address, page.as_mut_slice())?;
-        Ok(page.into_inner())
+        read_aligned_page(address, "unaligned metadata page", |addr, buf| {
+            self.read_at(addr, buf)
+        })
     }
 }
 impl PageWrite for Group {
@@ -490,11 +459,8 @@ impl PageWrite for Group {
 }
 impl PageRead for SnapshotReader {
     fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
-        if !(address.offset as usize).is_multiple_of(PAGE_BYTES) {
-            return Err(Error::Corruption("unaligned snapshot page".into()));
-        }
-        let mut page = AlignedPage::zeroed();
-        self.read_at(address, page.as_mut_slice())?;
-        Ok(page.into_inner())
+        read_aligned_page(address, "unaligned snapshot page", |addr, buf| {
+            self.read_at(addr, buf)
+        })
     }
 }

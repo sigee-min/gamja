@@ -1,6 +1,9 @@
-use super::super::{Scan, Value, read};
+use super::super::{
+    Scan, Value,
+    read::{self, CommittedPageReader},
+};
 use super::Transaction;
-use crate::{Address, Error, PAGE_BYTES, Result, device::SnapshotReader, page::PageRead, tree};
+use crate::{Error, Result, tree};
 use std::ops::Bound;
 
 /// Native writer scan bounds, independent of the committed tree and its overlay.
@@ -12,27 +15,10 @@ pub(super) struct ScanRange<'a> {
     pub(super) reverse: bool,
 }
 
-/// The base tree stays committed until apply_overlay; pending bytes are never cache entries.
-struct CommittedReader<'a> {
-    reader: SnapshotReader,
-    inner: &'a super::super::Inner,
-}
-impl PageRead for CommittedReader<'_> {
-    fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
-        self.inner
-            .cache
-            .read(&self.reader, &self.inner.budget, address)
-    }
-    fn read_verified_page(&self, address: Address) -> Result<crate::page::VerifiedPage> {
-        self.inner
-            .cache
-            .read_verified(&self.reader, &self.inner.budget, address)
-    }
-}
 impl Transaction<'_> {
-    fn committed_reader(&self) -> Result<CommittedReader<'_>> {
+    fn committed_reader(&self) -> Result<CommittedPageReader<'_>> {
         // Use our existing Group guard, never re-enter Store admission or its group mutex.
-        Ok(CommittedReader {
+        Ok(CommittedPageReader {
             reader: self.group.snapshot_reader()?,
             inner: self.inner,
         })
@@ -128,38 +114,41 @@ impl Transaction<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Limits, Store, device::Group};
     use crate::{
-        PAGE_BYTES, Transaction,
+        Limits, PAGE_BYTES, Store, Transaction,
         page::{PageRead, PageWrite},
+        test_support::create_store,
     };
 
-    fn batch_writer<'a>(tx: &'a mut Transaction<'_>) -> super::super::writer::Writer<'a> {
-        let committed = tx.group.snapshot_reader().unwrap();
-        super::super::writer::Writer {
-            committed,
+    fn batch_writer<'a>(tx: &'a mut Transaction<'_>) -> super::super::commit::Writer<'a> {
+        let committed = super::CommittedPageReader {
+            reader: tx.group.snapshot_reader().unwrap(),
             inner: tx.inner,
+        };
+        super::super::commit::Writer {
+            committed,
             limit: tx.inner.budget.limits().max_write_bytes,
             group: &mut tx.group,
             appended: &mut tx.appended_bytes,
         }
     }
 
-    fn store(path: &std::path::Path, cache_bytes: usize) -> Store {
-        Store::new(
-            Group::create_image(path, 32 << 20).unwrap(),
+    fn store(dir: &std::path::Path, name: &str, cache_bytes: usize) -> std::sync::Arc<Store> {
+        create_store(
+            dir,
+            name,
+            32 << 20,
             Limits {
                 cache_bytes,
                 ..Limits::default()
             },
         )
-        .unwrap()
     }
 
     #[test]
     fn logical_key_read_counter_includes_points_misses_and_scan_materializations() {
         let dir = tempfile::tempdir().unwrap();
-        let store = store(&dir.path().join("key-read-counter"), 2 << 20);
+        let store = store(dir.path(), "key-read-counter", 2 << 20);
         store
             .transaction(|tx| {
                 tx.put(b"p:a", b"a")?;
@@ -197,11 +186,7 @@ mod tests {
             cache_bytes: 0,
             ..Limits::for_memory_budget(4 << 20).unwrap()
         };
-        let store = Store::new(
-            Group::create_image(directory.path().join("scan-admission"), 32 << 20).unwrap(),
-            limits,
-        )
-        .unwrap();
+        let store = create_store(directory.path(), "scan-admission", 32 << 20, limits);
         store
             .transaction(|tx| tx.put(b"prefix:key", b"value"))
             .unwrap();
@@ -262,7 +247,7 @@ mod tests {
         use std::ops::Bound;
 
         let directory = tempfile::tempdir().unwrap();
-        let store = store(&directory.path().join("bounded-mat"), 2 << 20);
+        let store = store(directory.path(), "bounded-mat", 2 << 20);
         let overflow = vec![0xCDu8; 40 * 1024];
 
         // Seed B+Tree with oversized overflow neighbors and small inline in-range rows.
@@ -395,7 +380,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let mut counts = Vec::new();
             for cache_bytes in [0, 2 << 20] {
-                let store = store(&directory.path().join(cache_bytes.to_string()), cache_bytes);
+                let store = store(directory.path(), &cache_bytes.to_string(), cache_bytes);
                 store.transaction(|tx| tx.put(b"key", b"value")).unwrap();
                 let mut tx = store.begin_write().unwrap();
                 let before = store.inner.cache.page_reads();
@@ -414,15 +399,16 @@ mod tests {
             }
             assert_eq!(counts, [64, 1]);
 
-            let store = Store::new(
-                Group::create_image(directory.path().join("committed-pay"), 16 << 20).unwrap(),
+            let store = create_store(
+                directory.path(),
+                "committed-pay",
+                16 << 20,
                 Limits {
                     max_transfer_bytes: PAGE_BYTES,
                     max_read_views: 1,
                     ..Limits::default()
                 },
-            )
-            .unwrap();
+            );
             let published = store
                 .transaction(|tx| tx.append_bytes(&[7; PAGE_BYTES]))
                 .unwrap();
@@ -459,7 +445,7 @@ mod tests {
         // 2. Overlay isolation, pending page cache bypass, and aborted address reuse.
         {
             let directory = tempfile::tempdir().unwrap();
-            let store = store(&directory.path().join("pool"), 2 << 20);
+            let store = store(directory.path(), "pool", 2 << 20);
             store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
             let old = store.snapshot().unwrap();
             assert_eq!(old.get(b"key").unwrap().unwrap().as_ref(), b"old");
@@ -473,7 +459,13 @@ mod tests {
                 let address = {
                     let mut writer = batch_writer(&mut tx);
                     let address = writer.append_page(&[7; PAGE_BYTES]).unwrap();
-                    assert!(!writer.committed.committed_page_candidate(address).unwrap());
+                    assert!(
+                        !writer
+                            .committed
+                            .reader
+                            .committed_page_candidate(address)
+                            .unwrap()
+                    );
                     assert_eq!(writer.read_page(address).unwrap(), [7; PAGE_BYTES]);
                     address
                 };
@@ -500,10 +492,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let mut calls = Vec::new();
             for cache_bytes in [0, 2 << 20] {
-                let store = store(
-                    &directory.path().join(format!("c{cache_bytes}")),
-                    cache_bytes,
-                );
+                let store = store(directory.path(), &format!("c{cache_bytes}"), cache_bytes);
                 store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
                 let mut tx = store.begin_write().unwrap();
                 let root = tx.root().unwrap();
@@ -525,7 +514,7 @@ mod tests {
             assert_eq!(calls, [2, 1]);
 
             let path = directory.path().join("corrupt-hdr");
-            let store = store(&path, 16 << 20);
+            let store = store(directory.path(), "corrupt-hdr", 16 << 20);
             let btree_base = store.block_container().btree_window().0;
             store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
             assert_eq!(store.get(b"key").unwrap().unwrap().as_ref(), b"old");
@@ -558,7 +547,7 @@ mod tests {
         // 1. Checksum proof is shared across snapshot/writer/batch reads, never inherited by pending pages.
         {
             let directory = tempfile::tempdir().unwrap();
-            let store = store(&directory.path().join("proof"), 2 << 20);
+            let store = store(directory.path(), "proof", 2 << 20);
             store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
             let snapshot = store.snapshot().unwrap();
             let before = crate::tree::codec::checksum_checks();
@@ -602,7 +591,7 @@ mod tests {
 
         // 2. Concurrent readers share one checksum proof for the same immutable cached bytes.
         let directory = tempfile::tempdir().unwrap();
-        let store = store(&directory.path().join("concurrent-proof"), 2 << 20);
+        let store = store(directory.path(), "concurrent-proof", 2 << 20);
         store.transaction(|tx| tx.put(b"key", b"value")).unwrap();
         let snapshot = std::sync::Arc::new(store.snapshot().unwrap());
         snapshot.read_page(snapshot.root().unwrap()).unwrap();
