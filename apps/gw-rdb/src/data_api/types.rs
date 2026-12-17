@@ -2,56 +2,13 @@
 
 use super::error::DataApiError;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
+pub use contracts::rdb::{
+    AwsArrayValue, AwsField, BatchExecuteStatementResponse, BeginTransactionResponse,
+    RollbackTransactionRequest, RollbackTransactionResponse, SqlParameter, UpdateResult,
+};
 use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbRow, RdbValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
-
-/// Official AWS RDS Data API `Field` tagged JSON value.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AwsField {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_null: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub boolean_value: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub long_value: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub double_value: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub string_value: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub blob_value: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub array_value: Option<AwsArrayValue>,
-}
-
-/// Official AWS RDS Data API `ArrayValue` union.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AwsArrayValue {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub boolean_values: Option<Vec<bool>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub long_values: Option<Vec<i64>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub double_values: Option<Vec<f64>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub string_values: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub array_values: Option<Vec<AwsArrayValue>>,
-}
-
-/// Official AWS RDS Data API `SqlParameter`.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlParameter {
-    pub name: String,
-    #[serde(default)]
-    pub value: AwsField,
-    #[serde(default)]
-    pub type_hint: Option<String>,
-}
 
 /// `POST /Execute` (`ExecuteStatement`) request payload.
 #[derive(Clone, Debug, Deserialize)]
@@ -135,18 +92,6 @@ pub struct BatchExecuteStatementRequest {
     pub transaction_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateResult {
-    pub generated_fields: Vec<AwsField>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BatchExecuteStatementResponse {
-    pub update_results: Vec<UpdateResult>,
-}
-
 /// `POST /BeginTransaction` request payload.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -158,12 +103,6 @@ pub struct BeginTransactionRequest {
     pub database: Option<String>,
     #[serde(default)]
     pub schema: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BeginTransactionResponse {
-    pub transaction_id: String,
 }
 
 /// `POST /CommitTransaction` request payload.
@@ -182,189 +121,93 @@ pub struct CommitTransactionResponse {
     pub transaction_status: String,
 }
 
-/// `POST /RollbackTransaction` request payload.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RollbackTransactionRequest {
-    pub resource_arn: String,
-    #[serde(default)]
-    pub secret_arn: Option<String>,
-    pub transaction_id: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RollbackTransactionResponse {
-    pub transaction_status: String,
-}
-
-impl AwsField {
-    /// Convert an [`RdbValue`] into an official AWS `RDSDataService` [`AwsField`].
-    pub fn from_rdb(val: &RdbValue) -> Self {
-        match val {
-            RdbValue::Null => Self {
-                is_null: Some(true),
-                ..Default::default()
-            },
-            RdbValue::Bool(b) => Self {
-                boolean_value: Some(*b),
-                ..Default::default()
-            },
-            RdbValue::Int2(v) => Self {
-                long_value: Some(i64::from(*v)),
-                ..Default::default()
-            },
-            RdbValue::Int4(v) => Self {
-                long_value: Some(i64::from(*v)),
-                ..Default::default()
-            },
-            RdbValue::Int8(v) => Self {
-                long_value: Some(*v),
-                ..Default::default()
-            },
-            RdbValue::Float4(v) => Self {
-                double_value: Some(f64::from(*v)),
-                ..Default::default()
-            },
-            RdbValue::Float8(v) => Self {
-                double_value: Some(*v),
-                ..Default::default()
-            },
-            RdbValue::Bytea(b) => Self {
-                blob_value: Some(B64.encode(b)),
-                ..Default::default()
-            },
-            RdbValue::Array(elems) => Self {
-                array_value: Some(array_from_rdb(elems)),
-                ..Default::default()
-            },
-            other => Self {
-                string_value: other.to_pg_text(),
-                ..Default::default()
-            },
-        }
+/// Convert an [`RdbValue`] into an official AWS `RDSDataService` [`AwsField`].
+pub fn field_from_rdb(val: &RdbValue) -> AwsField {
+    match val {
+        RdbValue::Null => AwsField::Null,
+        RdbValue::Bool(b) => AwsField::Bool(*b),
+        RdbValue::Int2(v) => AwsField::Long(i64::from(*v)),
+        RdbValue::Int4(v) => AwsField::Long(i64::from(*v)),
+        RdbValue::Int8(v) => AwsField::Long(*v),
+        RdbValue::Float4(v) => AwsField::Double(f64::from(*v)),
+        RdbValue::Float8(v) => AwsField::Double(*v),
+        RdbValue::Bytea(b) => AwsField::Blob(b.clone()),
+        RdbValue::Array(elems) => AwsField::Array(array_from_rdb(elems)),
+        other => AwsField::String(other.to_pg_text().unwrap_or_default()),
     }
+}
 
-    /// Decode an incoming AWS [`AwsField`] into an [`RdbValue`].
-    pub fn to_rdb(&self, type_hint: Option<&str>) -> Result<RdbValue, DataApiError> {
-        if self.is_null == Some(true) {
-            return Ok(RdbValue::Null);
-        }
-        if let Some(b) = self.boolean_value {
-            return Ok(RdbValue::Bool(b));
-        }
-        if let Some(n) = self.long_value {
-            return Ok(RdbValue::Int8(n));
-        }
-        if let Some(f) = self.double_value {
-            return Ok(RdbValue::Float8(f));
-        }
-        if let Some(ref b64) = self.blob_value {
-            let decoded = B64
-                .decode(b64)
-                .map_err(|_| DataApiError::bad_request("invalid base64 blobValue"))?;
-            return Ok(RdbValue::Bytea(decoded));
-        }
-        if let Some(ref arr) = self.array_value {
-            return Ok(RdbValue::Array(array_to_rdb(arr)?));
-        }
-        if let Some(ref s) = self.string_value {
-            return Ok(match type_hint.map(str::to_ascii_uppercase).as_deref() {
-                Some("JSON") => RdbValue::Jsonb(s.clone()),
-                Some("DECIMAL") => RdbValue::Numeric(s.clone()),
-                _ => RdbValue::Text(s.clone()),
-            });
-        }
-        Ok(RdbValue::Null)
+/// Convert a validated AWS [`AwsField`] into an [`RdbValue`].
+pub fn field_to_rdb(field: &AwsField, type_hint: Option<&str>) -> RdbValue {
+    match field {
+        AwsField::Null => RdbValue::Null,
+        AwsField::Bool(b) => RdbValue::Bool(*b),
+        AwsField::Long(n) => RdbValue::Int8(*n),
+        AwsField::Double(f) => RdbValue::Float8(*f),
+        AwsField::Blob(bytes) => RdbValue::Bytea(bytes.clone()),
+        AwsField::Array(arr) => RdbValue::Array(array_to_rdb(arr)),
+        AwsField::String(s) => match type_hint.map(str::to_ascii_uppercase).as_deref() {
+            Some("JSON") => RdbValue::Jsonb(s.clone()),
+            Some("DECIMAL") => RdbValue::Numeric(s.clone()),
+            _ => RdbValue::Text(s.clone()),
+        },
     }
 }
 
 fn array_from_rdb(elems: &[RdbValue]) -> AwsArrayValue {
-    if elems.iter().all(|e| matches!(e, RdbValue::Bool(_))) && !elems.is_empty() {
-        return AwsArrayValue {
-            boolean_values: Some(
-                elems
-                    .iter()
-                    .filter_map(|e| match e {
-                        RdbValue::Bool(b) => Some(*b),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            ..Default::default()
-        };
+    if !elems.is_empty() {
+        if let Some(v) = elems
+            .iter()
+            .map(|e| match e {
+                RdbValue::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .collect()
+        {
+            return AwsArrayValue::BooleanValues(v);
+        }
+        if let Some(v) = elems
+            .iter()
+            .map(|e| match e {
+                RdbValue::Int2(v) => Some(i64::from(*v)),
+                RdbValue::Int4(v) => Some(i64::from(*v)),
+                RdbValue::Int8(v) => Some(*v),
+                _ => None,
+            })
+            .collect()
+        {
+            return AwsArrayValue::LongValues(v);
+        }
+        if let Some(v) = elems
+            .iter()
+            .map(|e| match e {
+                RdbValue::Float4(v) => Some(f64::from(*v)),
+                RdbValue::Float8(v) => Some(*v),
+                _ => None,
+            })
+            .collect()
+        {
+            return AwsArrayValue::DoubleValues(v);
+        }
     }
-    if elems
-        .iter()
-        .all(|e| matches!(e, RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_)))
-        && !elems.is_empty()
-    {
-        return AwsArrayValue {
-            long_values: Some(
-                elems
-                    .iter()
-                    .filter_map(|e| match e {
-                        RdbValue::Int2(v) => Some(i64::from(*v)),
-                        RdbValue::Int4(v) => Some(i64::from(*v)),
-                        RdbValue::Int8(v) => Some(*v),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            ..Default::default()
-        };
-    }
-    if elems
-        .iter()
-        .all(|e| matches!(e, RdbValue::Float4(_) | RdbValue::Float8(_)))
-        && !elems.is_empty()
-    {
-        return AwsArrayValue {
-            double_values: Some(
-                elems
-                    .iter()
-                    .filter_map(|e| match e {
-                        RdbValue::Float4(v) => Some(f64::from(*v)),
-                        RdbValue::Float8(v) => Some(*v),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            ..Default::default()
-        };
-    }
-    AwsArrayValue {
-        string_values: Some(
-            elems
-                .iter()
-                .map(|e| e.to_pg_text().unwrap_or_default())
-                .collect(),
-        ),
-        ..Default::default()
-    }
+    AwsArrayValue::StringValues(
+        elems
+            .iter()
+            .map(|e| e.to_pg_text().unwrap_or_default())
+            .collect(),
+    )
 }
 
-fn array_to_rdb(arr: &AwsArrayValue) -> Result<Vec<RdbValue>, DataApiError> {
-    if let Some(ref v) = arr.boolean_values {
-        return Ok(v.iter().copied().map(RdbValue::Bool).collect());
-    }
-    if let Some(ref v) = arr.long_values {
-        return Ok(v.iter().copied().map(RdbValue::Int8).collect());
-    }
-    if let Some(ref v) = arr.double_values {
-        return Ok(v.iter().copied().map(RdbValue::Float8).collect());
-    }
-    if let Some(ref v) = arr.string_values {
-        return Ok(v.iter().cloned().map(RdbValue::Text).collect());
-    }
-    if let Some(ref nested) = arr.array_values {
-        let mut out = Vec::with_capacity(nested.len());
-        for sub in nested {
-            out.push(RdbValue::Array(array_to_rdb(sub)?));
+fn array_to_rdb(arr: &AwsArrayValue) -> Vec<RdbValue> {
+    match arr {
+        AwsArrayValue::BooleanValues(v) => v.iter().copied().map(RdbValue::Bool).collect(),
+        AwsArrayValue::LongValues(v) => v.iter().copied().map(RdbValue::Int8).collect(),
+        AwsArrayValue::DoubleValues(v) => v.iter().copied().map(RdbValue::Float8).collect(),
+        AwsArrayValue::StringValues(v) => v.iter().cloned().map(RdbValue::Text).collect(),
+        AwsArrayValue::ArrayValues(v) => {
+            v.iter().map(|a| RdbValue::Array(array_to_rdb(a))).collect()
         }
-        return Ok(out);
     }
-    Ok(Vec::new())
 }
 
 /// Convert [`RdbColumnMeta`] into official AWS [`ColumnMetadata`].

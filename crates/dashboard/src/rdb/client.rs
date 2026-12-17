@@ -4,9 +4,15 @@ use super::RdbSigningCredential;
 use crate::data_source::{DataSourceError, Value};
 use async_trait::async_trait;
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
-use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use contracts::headers::{
     AMZN_REQUEST_ID, RDB_RESULT_MAX_BYTES, RDB_RESULT_MAX_ROWS, RDB_RESULT_TRUNCATED, amz,
+};
+pub use contracts::rdb::{
+    AwsArrayValue, AwsField, BatchExecuteStatementResponse as DataApiBatchExecuteResponse,
+    BeginTransactionResponse as DataApiBeginTxResponse,
+    RollbackTransactionRequest as DataApiRollbackTxRequest,
+    RollbackTransactionResponse as DataApiRollbackTxResponse, SqlParameter as DataApiSqlParameter,
+    UpdateResult as DataApiBatchUpdateResult,
 };
 use model::time::{format_amz_date_utc, now_secs};
 use serde::{Deserialize, Serialize};
@@ -18,141 +24,47 @@ const AMZN_ERROR_TYPE: &str = "x-amzn-errortype";
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 35;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Official AWS RDS Data API `Field` union.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AwsField {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_null: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub boolean_value: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub long_value: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub double_value: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub string_value: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub blob_value: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub array_value: Option<AwsArrayValue>,
-}
-
-/// Official AWS RDS Data API `ArrayValue` union.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AwsArrayValue {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub boolean_values: Option<Vec<bool>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub long_values: Option<Vec<i64>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub double_values: Option<Vec<f64>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub string_values: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub array_values: Option<Vec<AwsArrayValue>>,
-}
-
-impl AwsField {
-    /// Convert an [`AwsField`] into a source-neutral [`Value`].
-    pub fn to_value(&self) -> Value {
-        if self.is_null == Some(true) {
-            return Value::Null;
-        }
-        if let Some(b) = self.boolean_value {
-            return Value::Bool(b);
-        }
-        if let Some(n) = self.long_value {
-            return Value::Int(n);
-        }
-        if let Some(f) = self.double_value {
-            return Value::Float(f);
-        }
-        if let Some(s) = &self.string_value {
-            return Value::String(s.clone());
-        }
-        if let Some(b64) = &self.blob_value {
-            return match B64.decode(b64) {
-                Ok(bytes) => Value::Bytes(bytes),
-                Err(_) => Value::String(b64.clone()),
-            };
-        }
-        if let Some(arr) = &self.array_value {
-            return Value::Array(arr.to_values());
-        }
-        Value::Null
-    }
-
-    /// Convert a source-neutral [`Value`] into an [`AwsField`] for SQL parameter binding.
-    pub fn from_value(value: &Value) -> Result<Self, DataSourceError> {
-        Ok(match value {
-            Value::Null => Self {
-                is_null: Some(true),
-                ..Default::default()
-            },
-            Value::Bool(b) => Self {
-                boolean_value: Some(*b),
-                ..Default::default()
-            },
-            Value::Int(n) => Self {
-                long_value: Some(*n),
-                ..Default::default()
-            },
-            Value::Float(f) => Self {
-                double_value: Some(*f),
-                ..Default::default()
-            },
-            Value::String(s) => Self {
-                string_value: Some(s.clone()),
-                ..Default::default()
-            },
-            Value::Bytes(bytes) => Self {
-                blob_value: Some(B64.encode(bytes)),
-                ..Default::default()
-            },
-            Value::Json(v) => Self {
-                string_value: Some(v.to_string()),
-                ..Default::default()
-            },
-            Value::Array(_) => {
-                return Err(DataSourceError::InvalidArgument(
-                    "array values are not supported as keyset cursor parameters".into(),
-                ));
-            }
-        })
+/// Convert a validated [`AwsField`] into a source-neutral [`Value`].
+pub fn field_to_value(field: &AwsField) -> Value {
+    match field {
+        AwsField::Null => Value::Null,
+        AwsField::Bool(b) => Value::Bool(*b),
+        AwsField::Long(n) => Value::Int(*n),
+        AwsField::Double(f) => Value::Float(*f),
+        AwsField::String(s) => Value::String(s.clone()),
+        AwsField::Blob(bytes) => Value::Bytes(bytes.clone()),
+        AwsField::Array(arr) => Value::Array(array_to_values(arr)),
     }
 }
 
-impl AwsArrayValue {
-    fn to_values(&self) -> Vec<Value> {
-        if let Some(v) = &self.boolean_values {
-            return v.iter().copied().map(Value::Bool).collect();
+fn array_to_values(arr: &AwsArrayValue) -> Vec<Value> {
+    match arr {
+        AwsArrayValue::BooleanValues(v) => v.iter().copied().map(Value::Bool).collect(),
+        AwsArrayValue::LongValues(v) => v.iter().copied().map(Value::Int).collect(),
+        AwsArrayValue::DoubleValues(v) => v.iter().copied().map(Value::Float).collect(),
+        AwsArrayValue::StringValues(v) => v.iter().cloned().map(Value::String).collect(),
+        AwsArrayValue::ArrayValues(v) => {
+            v.iter().map(|a| Value::Array(array_to_values(a))).collect()
         }
-        if let Some(v) = &self.long_values {
-            return v.iter().copied().map(Value::Int).collect();
-        }
-        if let Some(v) = &self.double_values {
-            return v.iter().copied().map(Value::Float).collect();
-        }
-        if let Some(v) = &self.string_values {
-            return v.iter().cloned().map(Value::String).collect();
-        }
-        if let Some(v) = &self.array_values {
-            return v.iter().map(|a| Value::Array(a.to_values())).collect();
-        }
-        Vec::new()
     }
 }
 
-/// Named SQL parameter (`:name`) sent to `ExecuteStatement` / `BatchExecuteStatement`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DataApiSqlParameter {
-    pub name: String,
-    pub value: AwsField,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub type_hint: Option<String>,
+/// Convert a source-neutral [`Value`] into an [`AwsField`] for SQL parameter binding.
+pub fn field_from_value(value: &Value) -> Result<AwsField, DataSourceError> {
+    Ok(match value {
+        Value::Null => AwsField::Null,
+        Value::Bool(b) => AwsField::Bool(*b),
+        Value::Int(n) => AwsField::Long(*n),
+        Value::Float(f) => AwsField::Double(*f),
+        Value::String(s) => AwsField::String(s.clone()),
+        Value::Bytes(bytes) => AwsField::Blob(bytes.clone()),
+        Value::Json(v) => AwsField::String(v.to_string()),
+        Value::Array(_) => {
+            return Err(DataSourceError::InvalidArgument(
+                "array values are not supported as keyset cursor parameters".into(),
+            ));
+        }
+    })
 }
 
 /// Optional Gamja Data API result bounds (`x-gamja-result-max-rows`, `x-gamja-result-max-bytes`).
@@ -225,20 +137,6 @@ pub struct DataApiBatchExecuteRequest {
     pub transaction_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DataApiBatchUpdateResult {
-    #[serde(default)]
-    pub generated_fields: Vec<AwsField>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DataApiBatchExecuteResponse {
-    #[serde(default)]
-    pub update_results: Vec<DataApiBatchUpdateResult>,
-}
-
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DataApiBeginTxRequest {
@@ -248,27 +146,6 @@ pub struct DataApiBeginTxRequest {
     pub database: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DataApiBeginTxResponse {
-    pub transaction_id: String,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DataApiRollbackTxRequest {
-    pub resource_arn: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub secret_arn: Option<String>,
-    pub transaction_id: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DataApiRollbackTxResponse {
-    pub transaction_status: String,
 }
 
 /// Transport port for AWS RDS Data API calls (`gw-rdb` `/Execute`, `/BatchExecute`,

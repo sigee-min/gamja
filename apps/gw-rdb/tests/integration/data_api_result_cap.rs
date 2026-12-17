@@ -27,17 +27,23 @@ use zeroize::Zeroizing;
 /// Records cap forwarding for the small request validation fixture.
 struct HeaderTestBackend {
     last_cap_received: Mutex<Option<RdbResultCap>>,
+    last_params: Mutex<Vec<RdbValue>>,
 }
 
 impl HeaderTestBackend {
     fn new() -> Self {
         Self {
             last_cap_received: Mutex::new(None),
+            last_params: Mutex::new(Vec::new()),
         }
     }
 
     fn last_cap_received(&self) -> Option<RdbResultCap> {
         *self.last_cap_received.lock()
+    }
+
+    fn last_params(&self) -> Vec<RdbValue> {
+        self.last_params.lock().clone()
     }
 }
 
@@ -57,12 +63,16 @@ impl RdbPort for HeaderTestBackend {
         })
         .expect("encode request");
         let RdbRequest::ExecuteStatement {
-            sql, result_cap, ..
+            sql,
+            params,
+            result_cap,
+            ..
         } = decode_rdb_request(&req_wire).expect("decode request")
         else {
             unreachable!();
         };
         *self.last_cap_received.lock() = result_cap;
+        *self.last_params.lock() = params;
 
         Box::pin(async move {
             if let Some(cap) = result_cap {
@@ -314,6 +324,56 @@ async fn data_api_no_headers_unchanged_invalid_headers_400_and_update_never_trun
             StatusCode::BAD_REQUEST,
             "expected 400 for headers {hdr_case:?}, got {status}: {}",
             String::from_utf8_lossy(&body)
+        );
+    }
+
+    // Valid scalar, blob, explicit null, empty/nested array, and typeHint parity.
+    let mut valid_params = execute_body("SELECT * FROM small_table");
+    valid_params["parameters"] = serde_json::from_str(
+        r#"[{"name":"p1","value":{"isNull":true}},{"name":"p2","value":{"booleanValue":true}},{"name":"p3","value":{"longValue":42}},{"name":"p4","value":{"doubleValue":3.5}},{"name":"p5","value":{"stringValue":"hello"}},{"name":"p6","value":{"blobValue":"AQID"}},{"name":"p7","value":{"arrayValue":{"stringValues":[]}}},{"name":"p8","value":{"arrayValue":{"arrayValues":[{"longValues":[1,2]},{"booleanValues":[true,false]}]}}},{"name":"p9","value":{"stringValue":"{\"a\":1}"},"typeHint":"JSON"}]"#,
+    )
+    .unwrap();
+    let (status, _, body) = post_execute(&app, &ak, &sk, valid_params, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        backend.last_params(),
+        [
+            RdbValue::Null,
+            RdbValue::Bool(true),
+            RdbValue::Int8(42),
+            RdbValue::Float8(3.5),
+            RdbValue::Text("hello".into()),
+            RdbValue::Bytea(vec![1, 2, 3]),
+            RdbValue::Array(vec![]),
+            RdbValue::Array(vec![
+                RdbValue::Array(vec![RdbValue::Int8(1), RdbValue::Int8(2)]),
+                RdbValue::Array(vec![RdbValue::Bool(true), RdbValue::Bool(false)]),
+            ]),
+            RdbValue::Jsonb("{\"a\":1}".into()),
+        ]
+    );
+    // Malformed parameter unions and invalid base64 blobs return 400 BadRequestException.
+    for (raw, expected) in [
+        (r#"{"blobValue":"!!!bad"}"#, "invalid base64 blobValue"),
+        (
+            r#"{"stringValue":"x","blobValue":"!!!bad"}"#,
+            "multiple contradictory",
+        ),
+        (r#"{"isNull":true,"longValue":1}"#, "multiple contradictory"),
+        (r#"{}"#, "exactly one value member"),
+        (r#"{"arrayValue":{}}"#, "expected"),
+        (
+            r#"{"arrayValue":{"longValues":[1],"stringValues":["a"]}}"#,
+            "invalid",
+        ),
+    ] {
+        let mut req_body = execute_body("SELECT * FROM small_table WHERE id = :p");
+        req_body["parameters"] = serde_json::json!([{"name": "p", "value": serde_json::from_str::<Value>(raw).unwrap()}]);
+        let (status, _, body) = post_execute(&app, &ak, &sk, req_body, &[]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "raw={raw}");
+        assert!(
+            String::from_utf8_lossy(&body).contains(expected),
+            "raw={raw}"
         );
     }
 }

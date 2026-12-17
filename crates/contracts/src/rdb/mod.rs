@@ -2,6 +2,7 @@
 //! `RdbPort` trait, and `GJRDB1` BLAKE3-sealed binary RPC codec.
 
 pub mod codec;
+pub mod data_api;
 pub mod error;
 pub mod ports;
 pub mod scram;
@@ -13,6 +14,10 @@ pub use codec::{
     decode_rdb_response, encode_rdb_request, encode_rdb_response, rdb_query_result_envelope_bytes,
     rdb_query_result_frame_bytes, rdb_query_result_prefix_frame_bytes, rdb_row_encoded_bytes,
     rdb_row_values_iter_encoded_bytes,
+};
+pub use data_api::{
+    AwsArrayValue, AwsField, BatchExecuteStatementResponse, BeginTransactionResponse,
+    RollbackTransactionRequest, RollbackTransactionResponse, SqlParameter, UpdateResult,
 };
 pub use error::{RdbError, RdbErrorCode, RdbResult};
 pub use ports::{RdbFuture, RdbPort};
