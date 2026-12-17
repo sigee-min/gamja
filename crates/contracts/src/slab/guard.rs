@@ -277,4 +277,3 @@ impl Drop for StagedExtents {
         }
     }
 }
-

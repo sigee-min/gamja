@@ -333,4 +333,3 @@ fn parse_deny_kind(raw: &str) -> Result<DenyKind> {
         )),
     }
 }
-

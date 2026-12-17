@@ -103,4 +103,3 @@ pub enum ProviderRequest {
     ListEmbeddingProviders,
     DeleteEmbeddingProvider { provider_id: String },
 }
-

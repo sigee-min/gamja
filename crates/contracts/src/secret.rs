@@ -146,4 +146,3 @@ where
         None => serializer.serialize_none(),
     }
 }
-

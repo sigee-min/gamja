@@ -358,8 +358,6 @@ impl ControllerMaintenance {
 pub struct MaintenanceConflictGuard {
     local: Vec<MaintenanceMarker>,
     controller: Option<ControllerMaintenance>,
-    #[cfg(test)]
-    lookups: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl MaintenanceConflictGuard {
@@ -425,9 +423,6 @@ impl MaintenanceConflictGuard {
         subject: Option<&str>,
         now_ms: u64,
     ) -> Option<&MaintenanceMarker> {
-        #[cfg(test)]
-        self.lookups
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.active_markers(now_ms)
             .find(|m| m.matches_scope(cluster, zone, subject))
     }

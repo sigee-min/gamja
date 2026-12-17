@@ -680,4 +680,3 @@ pub const fn frame_cap_for_item_limit(max_item_bytes: usize) -> usize {
         MAX_PLATFORM_WIRE_FRAME_BYTES
     }
 }
-

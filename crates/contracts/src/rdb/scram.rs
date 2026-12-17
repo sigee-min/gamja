@@ -232,4 +232,3 @@ fn decode_key_32(b64: &str) -> RdbResult<[u8; 32]> {
     raw.try_into()
         .map_err(|_| RdbError::new(RdbErrorCode::InvalidPassword, "invalid SCRAM key length"))
 }
-

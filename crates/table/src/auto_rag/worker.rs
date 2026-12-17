@@ -26,8 +26,6 @@ use contracts::auto_rag::{
     codec::{AutoRagDlqRecord, DlqSource, bound_dlq_error, decode_policy},
     is_bucket_auto_index_policy_id,
 };
-#[cfg(test)]
-use contracts::events::CloudEvent;
 use model::{
     CachePadded, Error, Result,
     cdc::FastCdcParams,
@@ -357,26 +355,6 @@ impl AutoRagWorker {
             bucket,
             object_key,
         )
-    }
-
-    /// Process a canonical [`CloudEvent`] asynchronously under `io::Class::Background` (`P2`)
-    /// for every matching policy using this worker's configured embedder (single-embedder tests).
-    #[cfg(test)]
-    pub fn process_cloud_event(
-        &self,
-        event: &CloudEvent,
-        payload: Option<&[u8]>,
-    ) -> Result<Vec<AutoRagProcessOutcome>> {
-        let obj_evt = AutoRagObjectEvent::from_cloud_event(event, payload.map(<[u8]>::to_vec))?;
-        obj_evt.validate()?;
-        let policies = self.list_policies()?;
-        let mut outcomes = Vec::new();
-        for policy in &policies {
-            if let Some(outcome) = self.process_event_for_policy(policy, &obj_evt)? {
-                outcomes.push(outcome);
-            }
-        }
-        Ok(outcomes)
     }
 
     /// Process an [`AutoRagObjectEvent`] for a single [`AutoRagPolicy`] under

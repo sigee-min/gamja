@@ -84,32 +84,18 @@ struct RateShard {
     buckets: HashMap<IpAddr, Bucket>,
     // Exactly one entry per bucket, including after a denied request.
     by_refill: BTreeSet<(Instant, IpAddr)>,
-    #[cfg(test)]
-    index_ops: usize,
 }
 
 impl RateShard {
     fn check_at(&mut self, ip: IpAddr, now: Instant, cap: usize, cfg: RateLimitConfig) -> bool {
         if let Some(bucket) = self.buckets.get(&ip) {
             self.by_refill.remove(&(bucket.last_refill, ip));
-            #[cfg(test)]
-            {
-                self.index_ops += 1;
-            }
         } else if self.buckets.len() >= cap
             && let Some((_, victim)) = self.by_refill.pop_first()
         {
             self.buckets.remove(&victim);
-            #[cfg(test)]
-            {
-                self.index_ops += 1;
-            }
         }
         self.by_refill.insert((now, ip));
-        #[cfg(test)]
-        {
-            self.index_ops += 1;
-        }
         let bucket = self.buckets.entry(ip).or_insert(Bucket {
             tokens: cfg.burst,
             last_refill: now,

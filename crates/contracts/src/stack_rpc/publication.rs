@@ -122,4 +122,3 @@ impl Publication<'_> {
         Ok(())
     }
 }
-

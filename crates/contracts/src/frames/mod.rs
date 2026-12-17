@@ -77,4 +77,3 @@ pub trait VerifiedBlobSource: Send + Sync {
         sink: &mut dyn FrameSink,
     ) -> Result<()>;
 }
-

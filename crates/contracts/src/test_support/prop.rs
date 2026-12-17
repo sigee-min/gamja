@@ -570,4 +570,3 @@ fn panic_payload_message(payload: &Box<dyn Any + Send>) -> String {
         "non-string panic payload".to_owned()
     }
 }
-

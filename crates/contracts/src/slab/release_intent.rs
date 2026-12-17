@@ -325,4 +325,3 @@ pub fn directory_release_items(
     }
     Ok(items)
 }
-

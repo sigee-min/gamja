@@ -126,4 +126,3 @@ pub fn parse_authorization_header(raw: &str) -> Result<SigV4Authorization<'_>, S
         signature,
     })
 }
-

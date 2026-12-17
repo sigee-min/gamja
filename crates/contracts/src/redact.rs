@@ -307,4 +307,3 @@ fn scan_b64url(bytes: &[u8], mut pos: usize) -> usize {
     }
     pos
 }
-

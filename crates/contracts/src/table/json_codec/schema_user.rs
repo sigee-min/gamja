@@ -192,4 +192,3 @@ pub fn build_user_table_spec(req: CreateUserTableRequest, now_ms: u64) -> Result
     spec.validate()?;
     Ok(spec)
 }
-

@@ -98,40 +98,6 @@ impl<'a> ShieldService<'a> {
         }
     }
 
-    /// Construct a [`ShieldService`] with an explicit [`WormStorageExecutor`] port.
-    #[cfg(test)]
-    pub fn with_worm_executor(
-        consensus: &'a ConsensusEngine,
-        actor: impl Into<String>,
-        actor_role: PeerRole,
-        worm_executor: Arc<dyn WormStorageExecutor>,
-    ) -> Self {
-        Self::with_worm_executor_and_clock(
-            consensus,
-            actor,
-            actor_role,
-            worm_executor,
-            Arc::new(SystemClock),
-        )
-    }
-
-    /// Construct a [`ShieldService`] with explicit [`WormStorageExecutor`] and [`Clock`] ports.
-    #[cfg(test)]
-    pub fn with_worm_executor_and_clock(
-        consensus: &'a ConsensusEngine,
-        actor: impl Into<String>,
-        actor_role: PeerRole,
-        worm_executor: Arc<dyn WormStorageExecutor>,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
-        Self {
-            ctx: ControllerServiceCtx::new(consensus, actor, actor_role),
-            consensus,
-            worm_executor: Some(worm_executor),
-            clock,
-        }
-    }
-
     fn now_ms(&self) -> u64 {
         self.clock.now_ms()
     }

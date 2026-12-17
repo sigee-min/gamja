@@ -386,4 +386,3 @@ pub fn decode_rpc_response_with_limit(
 ) -> Result<SqsRpcResponse> {
     decode_sealed_with_limit(bytes, 2, max_decoded_bytes)
 }
-

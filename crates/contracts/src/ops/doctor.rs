@@ -169,4 +169,3 @@ pub struct TopologyPlanReport {
     #[serde(default)]
     pub recommendations: Vec<String>,
 }
-

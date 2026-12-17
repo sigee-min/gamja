@@ -124,4 +124,3 @@ crate::define_rpc_wire_codec! {
     req: StackBranchRpcReq => (encode_stack_branch_rpc_req, decode_stack_branch_rpc_req),
     resp: StackBranchRpcResp => (encode_stack_branch_rpc_resp, decode_stack_branch_rpc_resp),
 }
-

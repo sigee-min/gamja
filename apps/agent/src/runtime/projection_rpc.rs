@@ -46,16 +46,6 @@ impl AgentProjectionRpc {
         }
     }
 
-    #[cfg(test)]
-    pub fn new(router: Arc<MicroStoreRouter>, catalog: Arc<Catalog>) -> Self {
-        Self {
-            router,
-            catalog,
-            decisions: None,
-            mutation_lock: Mutex::new(()),
-        }
-    }
-
     fn authority(&self) -> Result<&MicroStoreTableRouter> {
         self.decisions.as_deref().ok_or(Error::FeatureNotActive)
     }
@@ -230,24 +220,6 @@ impl AgentProjectionRpc {
         Ok(mounted)
     }
 
-    #[cfg(test)]
-    fn delete_unbound(&self, req: DeleteProjectionReq) -> Result<ProjectionRpcResp> {
-        req.validate()?;
-        let _guard = self.mutation_lock.lock();
-        let route_key = Self::route_key(&req.projection_id);
-        let shard = self.router.shard_for_key_healthy(&route_key)?;
-        // `NotFound` also discards unpublished staging, so the unpin cannot strand
-        // an indeterminate create's inode rows on this shard.
-        let outcome = match Self::store_for_shard(&shard).delete_projection(&req) {
-            Ok(()) => Ok(ProjectionRpcResp::Unit),
-            Err(Error::NotFound) => Err(Error::NotFound),
-            Err(err) => return Err(err),
-        };
-        self.router.unpin_key(&route_key)?;
-        Self::store_for_shard(&shard).release_reclaimed_projection(&req.projection_id)?;
-        outcome
-    }
-
     fn inspect(&self, id: &ProjectionId) -> Result<Option<Box<MountedProjection>>> {
         let tables = self.authority()?;
         let Some(pin) = ProjectionClaim::lookup(tables, id)? else {
@@ -351,136 +323,6 @@ impl AgentProjectionRpc {
     }
 }
 
-#[cfg(test)]
-impl AgentProjectionRpc {
-    fn is_definite_create_rejection(err: &Error) -> bool {
-        matches!(
-            err,
-            Error::InvalidArgument(_)
-                | Error::NotFound
-                | Error::Unauthorized
-                | Error::Conflict(_)
-                | Error::ResourceExhausted(_)
-        )
-    }
-
-    /// Reconcile a newly reserved route pin after `create_projection` fails, while still holding
-    /// [`Self::mutation_lock`]. Only definite rejections with confirmed absence on the shard
-    /// remove the newly reserved pin; pre-existing pins, unknown outcomes, and committed outcomes
-    /// preserve routing.
-    fn reconcile_failed_create(
-        &self,
-        shard: &MicroStoreShard,
-        projection_id: &ProjectionId,
-        route_key: &[u8],
-        newly_pinned: bool,
-        cause: Error,
-    ) -> Error {
-        if !newly_pinned || !Self::is_definite_create_rejection(&cause) {
-            return cause;
-        }
-        match Self::store_for_shard(shard).has_catalog_entry(projection_id) {
-            Ok(false) => match self.router.unpin_key(route_key) {
-                Ok(()) => cause,
-                Err(unpin_err) => {
-                    model::log::warn(
-                        "gamja-agent",
-                        "failed to unpin projection route after definite create failure",
-                        &[
-                            model::log::Field::display("projection_id", projection_id),
-                            model::log::Field::display("cause", &cause),
-                            model::log::Field::display("error", &unpin_err),
-                        ],
-                    );
-                    Error::OutcomeUnknown(
-                        format!(
-                            "projection '{projection_id}' create failed ({cause}) and route unpin failed ({unpin_err})"
-                        )
-                        .into(),
-                    )
-                }
-            },
-            Ok(true) | Err(_) => cause,
-        }
-    }
-
-    /// Release the route of a projection whose deletion is durably reclaimed on `shard`, then
-    /// remove that reclaimed marker, while holding [`Self::mutation_lock`].
-    ///
-    /// Only a confirmed completed deletion qualifies ([`ProjectionStore::is_deletion_reclaimed`]):
-    /// catalog absence, an unpublished create, or a create staged over the marker keep the pin
-    /// on the original owner. The pin is released only while it still targets `shard`, so a
-    /// same-id create already routed elsewhere keeps its pin. The marker is removed after the
-    /// unpin, so an interrupted or failed step is retried from durable evidence by a later
-    /// `List` across all healthy shards; router backfill ignores confirmed empty reclaimed
-    /// markers so concurrent expansion or restart never resurrects a released pin or consumes
-    /// route capacity.
-    fn release_reclaimed_route(
-        &self,
-        shard: &MicroStoreShard,
-        projection_id: &ProjectionId,
-    ) -> Result<()> {
-        let store = Self::store_for_shard(shard);
-        if !store.is_deletion_reclaimed(projection_id)? {
-            return Ok(());
-        }
-        let route_key = Self::route_key(projection_id);
-        if self.router.is_key_pinned(&route_key) {
-            let owner = self.router.shard_for_key_healthy(&route_key)?;
-            if owner.shard_id != shard.shard_id {
-                return store.release_reclaimed_projection(projection_id).map(drop);
-            }
-            self.router.unpin_key(&route_key)?;
-        }
-        store.release_reclaimed_projection(projection_id).map(drop)
-    }
-
-    /// Best-effort [`Self::release_reclaimed_route`] for read paths: failures are logged and
-    /// retried from the durable reclaimed marker by a later `List`.
-    fn reconcile_reclaimed_route(&self, shard: &MicroStoreShard, projection_id: &ProjectionId) {
-        let _guard = self.mutation_lock.lock();
-        if let Err(err) = self.release_reclaimed_route(shard, projection_id) {
-            model::log::warn(
-                "gamja-agent",
-                "failed to release projection route after reclaimed deletion",
-                &[
-                    model::log::Field::display("projection_id", projection_id),
-                    model::log::Field::display("shard_id", &shard.shard_id),
-                    model::log::Field::display("error", &err),
-                ],
-            );
-        }
-    }
-
-    fn create_projection_with<F>(
-        &self,
-        req: &CreateProjectionReq,
-        create_on_shard: F,
-    ) -> Result<ProjectionRef>
-    where
-        F: FnOnce(
-            &MicroStoreShard,
-            contracts::unified_view::ValidatedMountProjectionSpec<'_>,
-        ) -> Result<ProjectionRef>,
-    {
-        let validated = req.spec.validated()?;
-        self.validate_source(&req.spec.source)?;
-        let _guard = self.mutation_lock.lock();
-        let route_key = Self::route_key(&req.spec.projection_id);
-        let (shard, newly_pinned) = self.router.pin_key_healthy_with_status(&route_key)?;
-        match create_on_shard(&shard, validated) {
-            Ok(proj) => Ok(proj),
-            Err(cause) => Err(self.reconcile_failed_create(
-                &shard,
-                &req.spec.projection_id,
-                &route_key,
-                newly_pinned,
-                cause,
-            )),
-        }
-    }
-}
-
 impl ProjectionRpcHandler for AgentProjectionRpc {
     fn handle(&self, req: ProjectionRpcReq) -> Result<ProjectionRpcResp> {
         match req {
@@ -508,26 +350,6 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
             ProjectionRpcReq::CreateOverlay(req, proof) => self
                 .create_claimed(&req, Some(&proof))
                 .map(ProjectionRpcResp::Create),
-            #[cfg(test)]
-            ProjectionRpcReq::Get(id) if self.decisions.is_none() => {
-                let shard = self.shard_for_projection(&id)?;
-                match Self::store_for_shard(&shard).get_projection(&id) {
-                    Ok(proj) => Ok(ProjectionRpcResp::Get(Some(proj))),
-                    Err(Error::NotFound) => {
-                        self.reconcile_reclaimed_route(&shard, &id);
-                        Ok(ProjectionRpcResp::Get(None))
-                    }
-                    Err(err) => Err(err),
-                }
-            }
-            #[cfg(test)]
-            ProjectionRpcReq::Create(req) if self.decisions.is_none() => {
-                let proj = self.create_projection_with(&req, |shard, validated| {
-                    let store = Self::store_for_shard(shard);
-                    store.create_validated_projection(validated)
-                })?;
-                Ok(ProjectionRpcResp::Create(proj))
-            }
             ProjectionRpcReq::Create(req) => self
                 .create_claimed(&req, None)
                 .map(ProjectionRpcResp::Create),
@@ -555,18 +377,11 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
                         }
                     }
                     for id in reclaimed {
-                        #[cfg(test)]
-                        if self.decisions.is_none() {
-                            self.reconcile_reclaimed_route(&shard, &id);
-                            continue;
-                        }
                         self.inspect(&id)?;
                     }
                 }
                 Ok(ProjectionRpcResp::List(by_id.into_values().collect()))
             }
-            #[cfg(test)]
-            ProjectionRpcReq::Delete(req) if self.decisions.is_none() => self.delete_unbound(req),
             ProjectionRpcReq::Delete(_) => {
                 Err(Error::conflict("projection delete requires incarnation"))
             }

@@ -601,4 +601,3 @@ impl fmt::Debug for ScimRotateTokenResp {
             .finish()
     }
 }
-

@@ -241,7 +241,6 @@ pub(crate) async fn require_authorized(
 #[derive(Default)]
 pub(crate) struct AuthorizationTrace {
     pub cookie_resolutions: usize,
-    pub branch_sessions: usize,
     pub submissions: usize,
     pub checks: Vec<(String, String, Option<contracts::RequestId>)>,
 }

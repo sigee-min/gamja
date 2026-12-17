@@ -355,4 +355,3 @@ pub fn encode_live_object_preimage(
 ) -> Result<Vec<u8>> {
     object_preimage(&[OVERLAY_LIVE], previous, limit)
 }
-

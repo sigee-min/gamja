@@ -533,4 +533,3 @@ fn estimate_attr_bytes(val: &AttributeValue) -> usize {
         ),
     }
 }
-

@@ -277,11 +277,6 @@ fn device_path_from_output(operation: &str, output: Output) -> io::Result<PathBu
 }
 
 impl Device {
-    #[cfg(test)]
-    pub(super) fn for_test(path: PathBuf, rdev: u64) -> Self {
-        Self { path, rdev }
-    }
-
     pub(super) fn open(
         root: &Path,
         volume: VolumeId,

@@ -230,4 +230,3 @@ impl VectorIndexSpec {
         Ok(())
     }
 }
-

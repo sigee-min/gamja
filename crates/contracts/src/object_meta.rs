@@ -220,4 +220,3 @@ pub fn encode_upload_metadata(content_type: &str) -> Result<Vec<u8>> {
     };
     encode(&meta)
 }
-

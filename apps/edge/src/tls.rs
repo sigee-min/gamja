@@ -167,8 +167,6 @@ fn required_downstream_names(hosts: &[String]) -> Result<Vec<ServerName<'static>
     let mut seen: HashSet<_> = names.iter().cloned().collect();
     for host in hosts.iter().map(|h| h.trim()).filter(|h| !h.is_empty()) {
         let name = pki::tls::parse_server_name(host)?;
-        #[cfg(test)]
-        NAME_INSERTS.set(NAME_INSERTS.get() + 1);
         if seen.insert(name.clone()) {
             names.push(name);
         }
@@ -230,6 +228,3 @@ fn generate_and_persist_self_signed(
     model::fs::atomic_write(key_file, kp.key_pem.as_bytes(), Some(0o600))?;
     Ok(())
 }
-
-#[cfg(test)]
-thread_local! { static NAME_INSERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }

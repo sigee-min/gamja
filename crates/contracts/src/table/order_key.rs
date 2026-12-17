@@ -36,4 +36,3 @@ pub fn ordered_f64(value: f64) -> u64 {
         bits ^ (1u64 << 63)
     }
 }
-

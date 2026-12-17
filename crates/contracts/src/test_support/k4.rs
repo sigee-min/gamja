@@ -79,4 +79,3 @@ impl<F: Fixture> Drop for K4<F> {
         }
     }
 }
-

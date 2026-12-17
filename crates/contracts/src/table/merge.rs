@@ -195,4 +195,3 @@ fn canonical_key_bytes(key: &TableKey) -> Vec<u8> {
     key.encode_composite_key()
         .unwrap_or_else(|_| format!("{key:?}").into_bytes())
 }
-

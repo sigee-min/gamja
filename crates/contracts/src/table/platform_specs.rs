@@ -344,4 +344,3 @@ macro_rules! accessors {
 }
 
 catalog!(accessors);
-

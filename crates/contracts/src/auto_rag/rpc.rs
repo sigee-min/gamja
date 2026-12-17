@@ -175,4 +175,3 @@ crate::define_rpc_wire_codec! {
     req: AutoRagRpcReq => (encode_autorag_rpc_req, decode_autorag_rpc_req),
     resp: AutoRagRpcResp => (encode_autorag_rpc_resp, decode_autorag_rpc_resp),
 }
-

@@ -249,4 +249,3 @@ pub fn validate_external_url(url: &str, allow_loopback: bool) -> Result<()> {
     }
     Ok(())
 }
-

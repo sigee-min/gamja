@@ -123,4 +123,3 @@ pub struct LeaderRedirect {
     pub term: AuthorityTerm,
     pub message: String,
 }
-

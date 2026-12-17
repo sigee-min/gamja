@@ -38,8 +38,6 @@ impl<'a> ManifestReader<'a> {
             if bytes.len() != ptr.raw_len as usize {
                 return Err(Error::corruption("cold manifest chunk length mismatch"));
             }
-            #[cfg(test)]
-            PEAK_CHUNK.set(PEAK_CHUNK.get().max(bytes.len()));
             Ok(bytes)
         });
         Self {
@@ -141,11 +139,6 @@ impl<'a> ManifestReader<'a> {
         }
         Ok(())
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static PEAK_CHUNK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The owner and all nested pointers are authoritative only on success.

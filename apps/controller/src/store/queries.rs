@@ -179,13 +179,6 @@ impl ControllerStore {
         CLIENT_DEDUP_TABLE.get_read(&tx, request_id.as_bytes())
     }
 
-    #[cfg(test)]
-    pub fn client_dedup_count(&self) -> Result<u64> {
-        let tx = self.db.begin_read()?;
-        let tbl = tx.open_table(CLIENT_DEDUP_TABLE.def())?;
-        tbl.len()
-    }
-
     pub fn get_join_token(&self, token_id: &[u8; 16]) -> Result<Option<Arc<JoinTokenRecord>>> {
         Ok(self
             .snapshot
@@ -204,18 +197,6 @@ impl ControllerStore {
             .join_token_summaries
             .values()
             .cloned()
-            .collect())
-    }
-
-    #[cfg(test)]
-    pub fn list_agents(&self) -> Result<Vec<AgentRecord>> {
-        Ok(self
-            .snapshot
-            .load()
-            .topology
-            .agents_sorted
-            .values()
-            .map(|a| (**a).clone())
             .collect())
     }
 
@@ -288,18 +269,6 @@ impl ControllerStore {
             .values()
             .find(|grp| grp.leader_replica == replica_id || grp.members.contains(&replica_id))
             .cloned()
-    }
-
-    #[cfg(test)]
-    pub fn list_replica_groups(&self) -> Result<Vec<ReplicaGroupRecord>> {
-        Ok(self
-            .snapshot
-            .load()
-            .topology
-            .replica_groups
-            .values()
-            .map(|g| (**g).clone())
-            .collect())
     }
 
     pub fn list_replica_groups_arc(&self) -> Result<Vec<Arc<ReplicaGroupRecord>>> {

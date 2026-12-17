@@ -475,4 +475,3 @@ pub struct RevokeCertReply {
     )]
     pub audit_hash: Option<[u8; 32]>,
 }
-

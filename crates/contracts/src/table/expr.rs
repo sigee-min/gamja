@@ -476,4 +476,3 @@ pub struct ScanResp {
     pub last_evaluated_key: Option<TableKey>,
     pub scanned_count: usize,
 }
-

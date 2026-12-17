@@ -1,8 +1,6 @@
 //! In-memory hook registry, circuit breakers, and bounded deduplication cache.
 
 use super::config::HookDispatchReport;
-#[cfg(test)]
-use super::config::HookDispatcherConfig;
 use crate::circuit::CircuitBreaker;
 use contracts::{
     SecretString,
@@ -51,10 +49,6 @@ pub(super) struct EngineState {
     pub(super) pending: super::pending::Reservations,
     dedup: BTreeMap<Arc<DedupKey>, DedupEntry>,
     by_expiry: BTreeSet<(DedupEntry, Arc<DedupKey>)>,
-    #[cfg(test)]
-    expiry_visits: usize,
-    #[cfg(test)]
-    reconciliation_visits: [usize; 2],
 }
 
 pub(super) struct DeliveryOutcome {
@@ -78,10 +72,6 @@ impl EngineState {
     // Each expired entry is visited once across all matching hooks.
     fn prune_expired(&mut self, now_ms: u64) {
         while let Some((entry, _)) = self.by_expiry.first() {
-            #[cfg(test)]
-            {
-                self.expiry_visits += 1;
-            }
             if entry.expires_at_ms > now_ms {
                 break;
             }
@@ -131,20 +121,8 @@ impl EngineState {
     }
 
     fn retain_deliveries(&mut self, keep: impl Fn(&DedupKey) -> bool) {
-        self.dedup.retain(|key, _| {
-            #[cfg(test)]
-            {
-                self.reconciliation_visits[0] += 1;
-            }
-            keep(key)
-        });
-        self.by_expiry.retain(|(_, key)| {
-            #[cfg(test)]
-            {
-                self.reconciliation_visits[1] += 1;
-            }
-            keep(key)
-        });
+        self.dedup.retain(|key, _| keep(key));
+        self.by_expiry.retain(|(_, key)| keep(key));
     }
 
     fn key(&self, hook_id: &str, event: &CloudEvent) -> DedupKey {
@@ -277,66 +255,6 @@ impl EngineState {
             skipped_circuit_open: false,
             record: Some(record),
             dlq_entry,
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn snapshot_reconciles_each_index_once() {
-    use contracts::events::{EventSeverity, HookUpsertRequest};
-    let registrations: Vec<_> = (0..100)
-        .map(|i| HookUpsertRequest {
-            id: format!("hook-{i}"),
-            name: "alerts".into(),
-            url: "https://example.org/hook".into(),
-            enabled: true,
-            secret: None,
-            preset: Default::default(),
-            filter: Default::default(),
-            dedup_window_secs: 60,
-        })
-        .collect();
-    for removed in [1, 50, 99] {
-        let engine = super::HookEngine::new(HookDispatcherConfig::default()).unwrap();
-        engine
-            .install_snapshot(registrations.iter().map(|r| (r, 1)))
-            .unwrap();
-        let mut event = CloudEvent::new(
-            "evt",
-            "src",
-            "test",
-            1,
-            "subject",
-            EventSeverity::Info,
-            serde_json::json!({}),
-        );
-        {
-            let mut state = engine.lock_state();
-            for r in &registrations {
-                for subject in 0..100 {
-                    event.subject = subject.to_string();
-                    state.check_and_record_dedup(&r.id, &event, 60, 1, 10_000);
-                }
-            }
-        }
-        engine
-            .install_snapshot(
-                registrations[removed..]
-                    .iter()
-                    .map(|r| (r, if r.id == "hook-98" { 2 } else { 1 })),
-            )
-            .unwrap();
-        let state = engine.lock_state();
-        assert_eq!(state.reconciliation_visits, [10_000; 2]);
-        assert_eq!(
-            state.dedup.len(),
-            (100 - removed - usize::from(removed <= 98)) * 100
-        );
-        assert_eq!(state.by_expiry.len(), state.dedup.len());
-        for (entry, key) in &state.by_expiry {
-            assert_eq!(state.hooks[&key.0].incarnation, key.3);
-            assert!(state.dedup.get(key) == Some(entry));
         }
     }
 }

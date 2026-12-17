@@ -233,8 +233,6 @@ pub(in crate::store) struct StoreInner {
     pub(in crate::store) log: CatchupLog,
     pub(in crate::store) allow_loopback_hooks: bool,
     pub(in crate::store) max_dedup_entries: usize,
-    #[cfg(test)]
-    pub(in crate::store) stage_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ControllerStore {
@@ -317,8 +315,6 @@ impl ControllerStore {
                 log,
                 allow_loopback_hooks: false,
                 max_dedup_entries: MAX_CLIENT_DEDUP_ENTRIES,
-                #[cfg(test)]
-                stage_hook: None,
             }),
             snapshot: ArcSwap::from_pointee(initial_snapshot),
             outbox_tx,

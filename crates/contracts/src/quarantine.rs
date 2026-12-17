@@ -104,4 +104,3 @@ impl QuarantineSet {
         matches!(error, Error::Conflict(msg) if msg == QUARANTINED_MSG)
     }
 }
-

@@ -171,4 +171,3 @@ impl Iterator for Segments<'_> {
         Some(span)
     }
 }
-

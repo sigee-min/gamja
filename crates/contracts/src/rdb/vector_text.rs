@@ -35,4 +35,3 @@ pub fn parse_vector_text(raw: &str) -> RdbResult<Vec<f32>> {
     }
     Ok(out)
 }
-

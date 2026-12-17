@@ -100,4 +100,3 @@ pub(crate) fn is_replicated_ops_key(key: &[u8]) -> bool {
         || key.starts_with(ILM_COLD_MARKER_PREFIX)
         || key.starts_with(QUOTA_DATASET_BYTES_PREFIX)
 }
-

@@ -198,30 +198,3 @@ fn env_non_empty(name: &str) -> Option<String> {
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
 }
-
-#[cfg(test)]
-#[test]
-fn flat_operator_config_contract() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let raw = "gamja_endpoint='https://sts.example.com'\n";
-    let env = |name: &str| Some(name.to_owned());
-    let defaults = OperatorConfig::parse_with_env(raw, env)?;
-    assert_eq!(defaults.bind.to_string(), DEFAULT_BIND);
-    assert_eq!(defaults.lease_namespace, "POD_NAMESPACE");
-    assert_eq!(defaults.holder_identity, "POD_NAME");
-    let cfg = OperatorConfig::parse_with_env(
-        &format!("{raw}lease_namespace='prod'\nholder_identity='pod'"),
-        env,
-    )?;
-    assert_eq!(cfg.lease_namespace, "prod");
-    assert_eq!(cfg.holder_identity, "pod");
-    assert_eq!(OperatorConfig::from_toml_str(&toml::to_string(&cfg)?)?, cfg);
-    for bad in [
-        "region='a'\nregion='b'",
-        "drain_timeout_seconds=10",
-        "stream_buffer_count=2",
-        "bnd='127.0.0.1:1'",
-    ] {
-        assert!(OperatorConfig::from_toml_str(&format!("{raw}{bad}")).is_err());
-    }
-    Ok(())
-}

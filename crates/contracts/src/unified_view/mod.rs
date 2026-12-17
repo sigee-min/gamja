@@ -433,4 +433,3 @@ impl MountProjectionSpec {
         Ok(ValidatedMountProjectionSpec(self))
     }
 }
-

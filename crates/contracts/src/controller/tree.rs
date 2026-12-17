@@ -164,4 +164,3 @@ pub fn compute_tree_position(
         cur_cap = prev_cap.saturating_mul(TREE_FANOUT);
     }
 }
-

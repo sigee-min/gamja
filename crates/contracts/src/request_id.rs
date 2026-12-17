@@ -252,4 +252,3 @@ impl<'de> Deserialize<'de> for RequestId {
         Ulid::deserialize(deserializer).map(Self)
     }
 }
-

@@ -55,4 +55,3 @@ impl<T> OwnerMap<T> {
         self.owners.get(shard.0 as usize)?.as_ref()
     }
 }
-

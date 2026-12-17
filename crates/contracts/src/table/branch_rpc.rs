@@ -276,4 +276,3 @@ pub fn encode_branch_table_rpc_resp(resp: &BranchTableRpcResp) -> Result<Vec<u8>
 pub fn decode_branch_table_rpc_resp(bytes: &[u8]) -> Result<BranchTableRpcResp> {
     decode_rpc_wire(Magic::BranchTableRpcWire, bytes)
 }
-

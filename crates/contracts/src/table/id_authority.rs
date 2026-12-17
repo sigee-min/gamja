@@ -144,4 +144,3 @@ impl TableSchemaAuthority for UnreachableTableIdAuthority {
         Err(Error::backend_message(UNREACHABLE))
     }
 }
-

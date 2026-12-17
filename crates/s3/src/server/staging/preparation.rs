@@ -26,8 +26,6 @@ pub(super) struct Preparation {
     inline: Option<Box<dyn PreparingPut>>,
     task: Option<Task>,
     control: UploadControl,
-    #[cfg(test)]
-    used_task: bool,
 }
 
 impl Preparation {
@@ -40,8 +38,6 @@ impl Preparation {
             inline: None,
             task: None,
             control: control.clone(),
-            #[cfg(test)]
-            used_task: false,
         };
         if let Some(charge) = charge {
             let (sender, mut receiver) = mpsc::channel::<Bytes>(1);
@@ -64,10 +60,6 @@ impl Preparation {
                 sender: Some(sender),
                 result,
             });
-            #[cfg(test)]
-            {
-                preparation.used_task = true;
-            }
         } else {
             preparation.inline = Some(input);
         }

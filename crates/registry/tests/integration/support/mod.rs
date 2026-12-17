@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use contracts::{
-    ObjectCloning, ObjectService,
+    ObjectService,
     table::{
         AttributeValue, EnsurePlatformTablesRequest, GetItemReq, KeyScalar, MAX_QUERY_LIMIT,
         PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, PutItemReq, QueryReq,
@@ -16,14 +16,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use model::*;
 use registry::{Action, Authorizer, Config, Gateway, PersistentState};
 use sha2::Digest;
-use std::{
-    collections::BTreeMap,
-    io::{Read, Write},
-    net::SocketAddr,
-    path::Path,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 pub const DATASET: DatasetId = DatasetId(7);
 pub const IMAGE: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -57,149 +50,6 @@ impl Authorizer for TestAuth {
     }
     fn challenge(&self, _: Option<&str>, _: Action) -> String {
         "Basic realm=\"registry-test\", charset=\"UTF-8\"".into()
-    }
-}
-
-type RangeHook = Box<dyn Fn(&ObjectInfo, u64) -> Result<()> + Send + Sync>;
-type KeyHook = Box<dyn Fn(&str, u64) + Send + Sync>;
-type DelHook = Box<dyn Fn(&str) -> Result<bool> + Send + Sync>;
-type CloneHook = Box<dyn Fn() -> Result<()> + Send + Sync>;
-
-pub struct HookObjects {
-    pub inner: Arc<dyn ObjectService>,
-    pub allow_clone: bool,
-    pub on_put: Option<KeyHook>,
-    pub on_read_before: Option<RangeHook>,
-    pub on_read_after: Option<RangeHook>,
-    pub on_delete: Option<DelHook>,
-    pub on_clone_after: Option<CloneHook>,
-}
-
-impl HookObjects {
-    pub fn new(inner: Arc<dyn ObjectService>) -> Self {
-        Self {
-            inner,
-            allow_clone: true,
-            on_put: None,
-            on_read_before: None,
-            on_read_after: None,
-            on_delete: None,
-            on_clone_after: None,
-        }
-    }
-}
-
-impl ObjectCloning for HookObjects {
-    fn domain_id(&self) -> [u8; 16] {
-        self.inner.cloning().unwrap().domain_id()
-    }
-    fn max_bytes(&self) -> u64 {
-        self.inner.cloning().unwrap().max_bytes()
-    }
-    fn clone_object(
-        &self,
-        d: [u8; 16],
-        s: &ObjectInfo,
-        t: &str,
-        c: ObjectCondition,
-        m: &[u8],
-    ) -> Result<ObjectInfo> {
-        let obj = self.inner.cloning().unwrap().clone_object(d, s, t, c, m)?;
-        if let Some(h) = &self.on_clone_after {
-            h()?;
-        }
-        Ok(obj)
-    }
-    fn compose_objects(
-        &self,
-        d: [u8; 16],
-        s: &[ObjectInfo],
-        t: &str,
-        c: ObjectCondition,
-        m: &[u8],
-    ) -> Result<ObjectInfo> {
-        let obj = self
-            .inner
-            .cloning()
-            .unwrap()
-            .compose_objects(d, s, t, c, m)?;
-        if let Some(h) = &self.on_clone_after {
-            h()?;
-        }
-        Ok(obj)
-    }
-}
-
-impl ObjectService for HookObjects {
-    fn durable_cloning(&self) -> Option<&dyn contracts::ObjectCloning> {
-        self.inner.durable_cloning().and_then(|_| self.cloning())
-    }
-
-    fn cloning(&self) -> Option<&dyn ObjectCloning> {
-        if self.on_clone_after.is_some() {
-            Some(self)
-        } else if self.allow_clone {
-            self.inner.cloning()
-        } else {
-            None
-        }
-    }
-    fn publication(&self) -> Option<&dyn contracts::ObjectPublication> {
-        self.inner.publication()
-    }
-    fn head_object(&self, d: DatasetId, k: &str) -> Result<ObjectInfo> {
-        self.inner.head_object(d, k)
-    }
-    fn put_object(
-        &self,
-        d: DatasetId,
-        k: &str,
-        r: &mut dyn Read,
-        c: ObjectCondition,
-        m: &[u8],
-    ) -> Result<model::PutOutcome> {
-        let info = self.inner.put_object(d, k, r, c, m)?;
-        if let Some(h) = &self.on_put {
-            h(k, info.info().size);
-        }
-        Ok(info)
-    }
-    fn put_object_bytes(
-        &self,
-        d: DatasetId,
-        k: &str,
-        b: &[u8],
-        c: ObjectCondition,
-        m: &[u8],
-    ) -> Result<model::PutOutcome> {
-        if let Some(h) = &self.on_put {
-            h(k, b.len() as u64);
-        }
-        self.inner.put_object_bytes(d, k, b, c, m)
-    }
-    fn get_range(&self, o: &ObjectInfo, p: u64, n: u64, w: &mut dyn Write) -> Result<()> {
-        if let Some(h) = &self.on_read_before {
-            h(o, n)?;
-        }
-        self.inner.get_range(o, p, n, w)?;
-        if let Some(h) = &self.on_read_after {
-            h(o, n)?;
-        }
-        Ok(())
-    }
-    fn delete_object(&self, d: DatasetId, k: &str, c: ObjectCondition) -> Result<()> {
-        if let Some(h) = &self.on_delete
-            && h(k)?
-        {
-            return Ok(());
-        }
-        self.inner.delete_object(d, k, c)
-    }
-    fn list_objects(&self, d: DatasetId, p: &str, a: Option<&str>, l: usize) -> Result<ObjectPage> {
-        self.inner.list_objects(d, p, a, l)
-    }
-    fn rename_object(&self, d: DatasetId, s: &str, t: &str) -> Result<()> {
-        self.inner.rename_object(d, s, t)
     }
 }
 

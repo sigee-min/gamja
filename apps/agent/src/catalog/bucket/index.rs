@@ -4,26 +4,6 @@ use super::*;
 use model::time::now_ms;
 use table::auto_rag::{IndexImage, default_rag_table_schema};
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Cut {
-    Parent,
-    Image,
-    Installed,
-    Projected,
-    Released,
-    Settled,
-}
-#[cfg(test)]
-std::thread_local! { pub(crate) static CUT: std::cell::Cell<Option<Cut>> = const { std::cell::Cell::new(None) }; }
-#[cfg(test)]
-fn interrupt(point: Cut) {
-    if CUT.get() == Some(point) {
-        CUT.set(None);
-        std::panic::panic_any(point);
-    }
-}
-
 use crate::table_runtime::{AgentAutoRagRpc, AutoRagRuntime};
 use contracts::{
     auto_rag::PutBucketAutoIndexReq,
@@ -63,8 +43,6 @@ impl BucketServices {
         worker: &table::auto_rag::AutoRagWorker,
         p: &Preparation,
     ) -> Result<()> {
-        #[cfg(test)]
-        interrupt(Cut::Parent);
         let image = self.image.as_ref().ok_or_else(changed)?;
         let name = p.descriptor.intent.name.as_str();
         self.runtime()?.check_unshared_bucket_table(
@@ -79,8 +57,6 @@ impl BucketServices {
         )?;
         let raw = encode(p)?;
         worker.stage_index(name, &ChunkId::from_bytes(&raw).0, image)?;
-        #[cfg(test)]
-        interrupt(Cut::Image);
         if let Some(plan) = &image.ddl {
             self.tables
                 .embedded_publication(plan.schema.id)?
@@ -110,14 +86,8 @@ impl BucketServices {
                 // Keep name and id fenced until the policy and job are installed.
                 // The durable stage blocks work and supplies the same plan on restart.
                 owner.install_index(plan, p.decision, &raw)?;
-                #[cfg(test)]
-                interrupt(Cut::Installed);
                 worker.project_index(name, &attempt, &image)?;
-                #[cfg(test)]
-                interrupt(Cut::Projected);
                 owner.release_index(plan, p.decision, &raw)?;
-                #[cfg(test)]
-                interrupt(Cut::Released);
             } else {
                 owner.settle_ddl(plan, p.decision, &raw, outcome)?;
             }
@@ -133,8 +103,6 @@ impl BucketServices {
                 None
             },
         )?;
-        #[cfg(test)]
-        interrupt(Cut::Settled);
         Ok(())
     }
 

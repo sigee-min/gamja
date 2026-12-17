@@ -467,4 +467,3 @@ fn validate_opt_field(field: &str, value: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
-

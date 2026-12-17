@@ -280,4 +280,3 @@ pub fn apply_rdb_result_cap(res: &mut RdbQueryResult, cap: RdbResultCap) -> RdbR
     }
     Ok(())
 }
-

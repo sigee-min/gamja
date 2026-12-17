@@ -206,4 +206,3 @@ pub fn sort_spaces(spaces: &mut [StorageSpaceUsage]) {
             .then_with(|| a.kind.cmp(&b.kind))
     });
 }
-

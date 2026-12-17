@@ -250,4 +250,3 @@ pub fn platform_table_specs() -> EnsurePlatformTablesRequest {
         tables: sqs_platform_table_specs(),
     }
 }
-

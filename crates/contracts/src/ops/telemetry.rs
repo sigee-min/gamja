@@ -410,4 +410,3 @@ pub(crate) mod latency_histogram_serde {
         deserializer.deserialize_tuple(64, Visitor)
     }
 }
-

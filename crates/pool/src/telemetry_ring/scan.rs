@@ -15,11 +15,6 @@ use std::{
 
 const SCAN_CHUNK_BYTES: usize = 64 * 1024;
 
-#[cfg(test)]
-thread_local! {
-    pub(super) static SCAN_WINDOW_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
 pub(super) fn scan_ring_metadata(
     file: &mut File,
     file_len: u64,
@@ -77,9 +72,6 @@ pub(super) fn scan_ring_records(
         let to_read = (effective_len - pos).min(buf.len() as u64) as usize;
         file.seek(SeekFrom::Start(pos))?;
         file.read_exact(&mut buf[..to_read])?;
-
-        #[cfg(test)]
-        SCAN_WINDOW_BYTES_READ.with(|bytes| bytes.set(bytes.get() + to_read as u64));
 
         let window_end = pos + to_read as u64;
         let mut cursor = pos;

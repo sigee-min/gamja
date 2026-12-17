@@ -75,30 +75,6 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
         self.inner.get(key).map(|entry| &entry.value)
     }
 
-    /// Inserts or updates `(key, value)` with weight `weight_bytes`.
-    ///
-    /// Returns `Err(value)` if the entry exceeds `max_bytes` (or `max_bytes == 0`); if `key`
-    /// previously existed, the stale entry is still removed so stale data is never served.
-    /// Otherwise returns `Ok(previous_value)`.
-    #[cfg(test)]
-    pub fn try_insert(
-        &mut self,
-        key: K,
-        value: V,
-        weight_bytes: usize,
-    ) -> std::result::Result<Option<V>, V>
-    where
-        K: Clone,
-    {
-        let prev = self.invalidate(&key);
-        if !self.fits(weight_bytes) {
-            return Err(value);
-        }
-        let referenced = prev.is_some();
-        self.insert_fresh(key, value, weight_bytes, referenced);
-        Ok(prev)
-    }
-
     /// Inserts or updates `(key, value)` with weight `weight_bytes`, returning the previous
     /// value if `key` existed. Oversized entries are rejected (and any stale entry for `key`
     /// is invalidated).

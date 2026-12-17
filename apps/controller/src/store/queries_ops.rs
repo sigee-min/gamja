@@ -11,8 +11,6 @@ use contracts::{
 use model::{Error, Result};
 use std::sync::Arc;
 use transport::control::RuntimeLimitsReply;
-#[cfg(test)]
-use transport::control::ScrubIopsLimitRecord;
 
 impl ControllerStore {
     pub fn subscribe_outbox(&self) -> tokio::sync::broadcast::Receiver<u64> {
@@ -104,34 +102,6 @@ impl ControllerStore {
             .collect())
     }
 
-    #[cfg(test)]
-    pub fn retained_hook_bytes(&self) -> usize {
-        self.snapshot.load().ops.dlq_bytes
-    }
-
-    #[cfg(test)]
-    pub fn assert_hook_progress_drained(&self) {
-        let ops = &self.snapshot.load().ops;
-        assert!(ops.hook_batch.is_empty() && ops.hook_outcomes.is_empty());
-        assert!(ops.hook_dlq.is_empty() && ops.dlq_order.is_empty());
-        assert_eq!(ops.dlq_bytes, 0);
-        let tx = self.db.begin_read().unwrap();
-        for table in [
-            super::HOOK_BATCH.def(),
-            super::HOOK_OUTCOMES.def(),
-            super::HOOK_DLQ_TABLE.def(),
-        ] {
-            assert!(
-                tx.open_table(table)
-                    .unwrap()
-                    .iter()
-                    .unwrap()
-                    .next()
-                    .is_none()
-            );
-        }
-    }
-
     pub fn hook_dlq_count(&self) -> usize {
         self.snapshot.load().ops.hook_dlq.len()
     }
@@ -191,17 +161,6 @@ impl ControllerStore {
         Ok(page)
     }
 
-    #[cfg(test)]
-    pub fn test_dlq_payloads(&self) -> Result<Vec<Arc<HookDlqEntry>>> {
-        self.snapshot
-            .load()
-            .ops
-            .hook_dlq
-            .values()
-            .map(|e| self.get_hook_dlq(&e.entry_id)?.ok_or(Error::NotFound))
-            .collect()
-    }
-
     pub fn get_hook_dlq(&self, entry_id: &str) -> Result<Option<Arc<HookDlqEntry>>> {
         Ok(super::HOOK_DLQ_TABLE
             .get_read(&self.db.begin_read()?, entry_id.as_bytes())?
@@ -244,11 +203,6 @@ impl ControllerStore {
 
     pub fn feature_gate(&self) -> Arc<ClusterFeatureGate> {
         Arc::clone(&self.snapshot.load().topology.feature_gate)
-    }
-
-    #[cfg(test)]
-    pub fn external_auth_internal(&self) -> Arc<super::commands::StoredExternalAuthConfig> {
-        Arc::clone(&self.snapshot.load().security.external_auth)
     }
 
     pub fn external_auth_config(&self) -> ExternalAuthConfig {
@@ -312,16 +266,6 @@ impl ControllerStore {
                 .collect(),
             suspected_alerts_total: snap.security.shield_suspected_alerts_total,
         }
-    }
-
-    #[cfg(test)]
-    pub fn get_scrub_iops_limit(&self, target_node_id: &str) -> Option<Arc<ScrubIopsLimitRecord>> {
-        self.snapshot
-            .load()
-            .ops
-            .scrub_iops_limits
-            .get(target_node_id)
-            .cloned()
     }
 
     pub fn runtime_limits(&self) -> RuntimeLimitsReply {

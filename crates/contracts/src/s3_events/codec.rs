@@ -248,4 +248,3 @@ pub fn decode_s3_object_event(raw: &[u8]) -> Result<S3ObjectEvent> {
         at_ms,
     })
 }
-

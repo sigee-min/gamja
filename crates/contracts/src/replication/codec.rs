@@ -149,4 +149,3 @@ pub fn decode_batch_prefix(bytes: Bytes, through: u64) -> Result<ReplicatedBatch
     batch.validate()?;
     Ok(batch)
 }
-

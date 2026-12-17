@@ -170,4 +170,3 @@ pub fn is_read_only_s3_action(action: &str) -> bool {
             | s3::HEAD_BUCKET
     )
 }
-

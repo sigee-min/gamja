@@ -194,4 +194,3 @@ impl BucketOwnerRecord {
         Some((self.owner_namespace, expected))
     }
 }
-

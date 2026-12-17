@@ -208,4 +208,3 @@ pub fn is_supported_branch_member_action(service: MemberService, action: &str) -
         .iter()
         .any(|supported| supported.eq_ignore_ascii_case(action))
 }
-

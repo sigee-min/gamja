@@ -122,4 +122,3 @@ impl ServiceId {
         Some(format!("{prefix}{operation}"))
     }
 }
-

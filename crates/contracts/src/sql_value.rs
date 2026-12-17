@@ -217,4 +217,3 @@ pub fn format_uuid(bytes: [u8; 16]) -> String {
         &hex[20..32]
     )
 }
-

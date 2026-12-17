@@ -44,9 +44,6 @@ impl UserOpsService {
         }
 
         if !auth.cookie.is_empty() {
-            #[cfg(test)]
-            let _ = crate::shared::auth_gate::AUTHORIZATION_TRACE
-                .try_with(|trace| trace.lock().branch_sessions += 1);
             let (owner, is_admin) = self
                 .authority
                 .checked_branch_owner(&auth.cookie)

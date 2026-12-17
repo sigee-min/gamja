@@ -184,4 +184,3 @@ pub fn retire_fence_key(dataset: DatasetId, kind: RetireKind) -> Vec<u8> {
 pub fn retire_fence_keys(dataset: DatasetId) -> [Vec<u8>; RetireKind::ALL.len()] {
     RetireKind::ALL.map(|kind| retire_fence_key(dataset, kind))
 }
-

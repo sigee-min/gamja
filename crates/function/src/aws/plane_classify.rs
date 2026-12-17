@@ -122,8 +122,6 @@ fn decode_segments(path: &str, prefix: &str) -> FunctionResult<Option<Vec<String
     let Some(rest) = rest.strip_prefix('/') else {
         return Ok(None);
     };
-    #[cfg(test)]
-    DECODE_PASSES.set(DECODE_PASSES.get() + 1);
     let segments = rest
         .split('/')
         .map(|seg| percent_decode_utf8(seg).map_err(FunctionError::from))
@@ -237,16 +235,8 @@ fn plane_kind(matched: &FunctionResult<RouteMatch>) -> RoutePlaneKind {
         .unwrap_or(RoutePlaneKind::Unknown)
 }
 
-#[cfg(test)]
-std::thread_local! {
-    static MATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static DECODE_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// Match a Lambda HTTP request against the canonical method+segment route table.
 fn match_route(method: &Method, path: &str, headers: &HeaderMap) -> FunctionResult<RouteMatch> {
-    #[cfg(test)]
-    MATCHES.set(MATCHES.get() + 1);
     let path = normalize_path(path);
     if let Some(target) = header_str(headers, &X_AMZ_TARGET)?
         && let Some(op) = target.strip_prefix(GAMJA_FUNCTION_TARGET_PREFIX)

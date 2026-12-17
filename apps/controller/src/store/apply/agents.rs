@@ -16,16 +16,7 @@ use contracts::{
 };
 use std::collections::HashSet;
 
-#[cfg(test)]
-std::thread_local! {
-    static TEST_AGENT_RECORD_LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
 fn agent_record_limit() -> u64 {
-    #[cfg(test)]
-    if let Some(limit) = TEST_AGENT_RECORD_LIMIT.with(std::cell::Cell::get) {
-        return limit;
-    }
     MAX_RECORDS
 }
 

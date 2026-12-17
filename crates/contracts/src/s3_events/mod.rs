@@ -426,4 +426,3 @@ impl Drop for S3EventSeqGuard {
         self.sequencer.state.lock().in_flight.remove(&self.seq);
     }
 }
-

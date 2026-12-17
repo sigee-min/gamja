@@ -225,4 +225,3 @@ pub fn delete_quarantine_record_transact(
         client_request_token: None,
     }
 }
-

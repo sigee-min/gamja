@@ -424,4 +424,3 @@ fn register_unique_index<'a>(index_names: &mut HashSet<&'a str>, name: &'a str) 
     }
     Ok(())
 }
-

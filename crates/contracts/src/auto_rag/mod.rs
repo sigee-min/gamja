@@ -109,4 +109,3 @@ pub const AUTO_RAG_DLQ_PREFIX: &[u8] = b"\x82rag_dlq/";
 fn validate_rag_id(id: &str, err: &'static str) -> Result<()> {
     validate_identifier(id, MAX_AUTO_RAG_ID_BYTES, err)
 }
-

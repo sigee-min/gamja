@@ -671,4 +671,3 @@ pub trait BranchPort: Send + Sync {
     fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport>;
     fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64>;
 }
-

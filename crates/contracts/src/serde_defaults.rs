@@ -11,4 +11,3 @@ pub const fn default_true() -> bool {
 pub fn default_public_origin() -> String {
     "https://gamja.local".to_owned()
 }
-

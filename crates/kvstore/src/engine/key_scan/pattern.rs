@@ -18,19 +18,13 @@ impl Class {
     }
 
     fn contains(&self, byte: u8) -> bool {
-        #[cfg(test)]
-        PROBES.update(|n| n + 1);
         self.0[usize::from(byte / 64)] & (1 << (byte % 64)) != 0
     }
 
     // Consume the closing bracket only on success. An unmatched '[' is literal.
     fn parse<'a>(mut rest: &'a [u8], failed: &mut FailedPaths<'a>) -> Option<(Self, &'a [u8])> {
-        #[cfg(test)]
-        PARSES.update(|n| n + 1);
         let negate = rest.starts_with(b"^");
         rest = &rest[usize::from(negate)..];
-        #[cfg(test)]
-        VISITS.update(|n| n + usize::from(negate));
         failed.advance_to(rest);
         let mut probe = *failed;
         let mut mask = Self::default();
@@ -40,8 +34,6 @@ impl Class {
                 break;
             }
             if let [b']', tail @ ..] = rest {
-                #[cfg(test)]
-                VISITS.update(|n| n + 1);
                 if negate {
                     for word in &mut mask.0 {
                         *word = !*word;
@@ -65,13 +57,10 @@ impl Class {
             [b'\\', _, ..] => &rest[1..],
             _ => rest,
         };
-        let item = match bytes {
+        match bytes {
             [start, b'-', end, tail @ ..] if *end != b']' => (*start..=*end, tail),
             _ => (bytes[0]..=bytes[0], &bytes[1..]),
-        };
-        #[cfg(test)]
-        VISITS.update(|n| n + rest.len() - item.1.len());
-        item
+        }
     }
 }
 
@@ -118,8 +107,6 @@ impl ScanPattern {
         let mut pattern = Self::default();
         let mut failed = FailedPaths::default();
         while let Some((&byte, tail)) = rest.split_first() {
-            #[cfg(test)]
-            VISITS.update(|n| n + 1);
             rest = tail;
             if byte == b'*' {
                 if !matches!(pattern.tokens.last(), Some(Token::Star)) {
@@ -136,8 +123,6 @@ impl ScanPattern {
             let token = match byte {
                 b'?' => Token::Any,
                 b'\\' if !rest.is_empty() => {
-                    #[cfg(test)]
-                    VISITS.update(|n| n + 1);
                     let literal = rest[0];
                     rest = &rest[1..];
                     Token::Literal(literal)
@@ -192,11 +177,4 @@ impl ScanPattern {
         }
         matches!(&self.tokens[p..], [] | [Token::Star])
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

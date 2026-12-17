@@ -10,8 +10,6 @@ use crate::{
     time::Clock,
     token_bucket::{AtomicTokenBucket, MonotonicClock, RateLimitDecision},
 };
-#[cfg(test)]
-use parking_lot::Mutex;
 use std::{
     fmt,
     sync::{
@@ -184,18 +182,5 @@ impl BandwidthBucket {
             }
         }
         Ok(true)
-    }
-
-    /// Acquire `bytes` from a `Mutex`-guarded [`BandwidthBucket`], dropping the lock between
-    /// interruptible sleep slices and returning `Ok(false)` cleanly if `stop` is signalled.
-    #[cfg(test)]
-    pub fn acquire_mutex_interruptible(
-        bucket: &Mutex<Self>,
-        bytes: u64,
-        stop: &AtomicBool,
-    ) -> Result<bool> {
-        Self::acquire_interruptible_with(bytes, stop, |rem| {
-            Ok(bucket.lock().try_consume_bounded(rem))
-        })
     }
 }

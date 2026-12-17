@@ -319,4 +319,3 @@ impl<'de> serde::Deserialize<'de> for RejectUnknownFields {
         deserializer.deserialize_map(Visitor)
     }
 }
-

@@ -284,4 +284,3 @@ pub trait TableAcquisitions: Send + Sync {
     fn term(&self) -> crate::replication::AuthorityTerm;
     fn mark_published(&mut self);
 }
-

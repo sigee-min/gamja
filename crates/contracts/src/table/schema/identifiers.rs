@@ -158,4 +158,3 @@ pub(crate) fn validate_schema_attr_name(name: &str, err: &'static str) -> Result
     }
     Ok(())
 }
-

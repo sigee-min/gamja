@@ -173,4 +173,3 @@ impl fmt::Display for BranchOwner {
         f.write_str(&self.encode())
     }
 }
-

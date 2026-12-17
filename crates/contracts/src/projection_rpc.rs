@@ -68,4 +68,3 @@ crate::define_rpc_wire_codec! {
     req: ProjectionRpcReq => (encode_projection_rpc_req, decode_projection_rpc_req),
     resp: ProjectionRpcResp => (encode_projection_rpc_resp, decode_projection_rpc_resp),
 }
-

@@ -263,4 +263,3 @@ pub fn validate_entry_name(name: &str) -> Result<()> {
     }
     Ok(())
 }
-
