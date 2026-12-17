@@ -7,9 +7,7 @@
 use super::{KIND, PreviewController};
 use crate::{
     ControllerContext,
-    reconcile::{
-        api_resource, build_public_client, parse_operator_manager, validate_role_arn,
-    },
+    reconcile::{api_resource, build_public_client, parse_operator_manager, validate_role_arn},
 };
 use kube::{
     Api, ResourceExt,
@@ -99,14 +97,16 @@ impl PreviewController {
         let mut destroyed = 0usize;
 
         for (account, scopes) in scopes_by_account {
-            let Some((listing_client, items)) = list_account_deployments(ctx, &account, &scopes).await
+            let Some((listing_client, items)) =
+                list_account_deployments(ctx, &account, &scopes).await
             else {
                 continue;
             };
             listed_accounts.insert(account.clone());
 
             for (key, summary) in items {
-                let Some(cand) = orphan_candidate(&self.cluster_uid, &key, summary.manager.as_deref())
+                let Some(cand) =
+                    orphan_candidate(&self.cluster_uid, &key, summary.manager.as_deref())
                 else {
                     continue;
                 };
@@ -142,12 +142,11 @@ impl PreviewController {
                 let destroy_client = self
                     .client_for_orphan(ctx, &cand.manager, listing_client.clone())
                     .await;
-                let deploy_client = StackDeployClient::public(destroy_client).with_apply_options(
-                    ApplyOptions {
+                let deploy_client =
+                    StackDeployClient::public(destroy_client).with_apply_options(ApplyOptions {
                         holder: format!("orphan-sweep-{}", self.cluster_uid),
                         ..Default::default()
-                    },
-                );
+                    });
                 let started = std::time::Instant::now();
                 match destroy_branch(
                     &deploy_client,
@@ -188,9 +187,9 @@ impl PreviewController {
         }
 
         // Prune first_missing entries for accounts we listed where the deployment is already gone.
-        self.first_missing
-            .lock()
-            .retain(|target, _| !listed_accounts.contains(&target.account) || seen_targets.contains(target));
+        self.first_missing.lock().retain(|target, _| {
+            !listed_accounts.contains(&target.account) || seen_targets.contains(target)
+        });
 
         destroyed
     }
@@ -255,7 +254,10 @@ async fn list_account_deployments(
     ctx: &ControllerContext,
     account: &str,
     scopes: &[SweepScope],
-) -> Option<(Arc<PublicClient>, Vec<(String, contracts::stack_rpc::Summary)>)> {
+) -> Option<(
+    Arc<PublicClient>,
+    Vec<(String, contracts::stack_rpc::Summary)>,
+)> {
     for scope in scopes {
         let Ok(client) = build_public_client(ctx, &scope.namespace, &scope.role_arn).await else {
             continue;

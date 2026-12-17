@@ -58,8 +58,7 @@ pub(crate) fn reserved_keys(addr: &ResourceAddr) -> Vec<String> {
 }
 
 /// Projected Kubernetes ServiceAccount token path emitted for preview targets.
-pub const PREVIEW_WEB_IDENTITY_TOKEN_FILE: &str =
-    "/var/run/secrets/gamja.io/serviceaccount/token";
+pub const PREVIEW_WEB_IDENTITY_TOKEN_FILE: &str = "/var/run/secrets/gamja.io/serviceaccount/token";
 
 pub struct Outputs;
 

@@ -39,7 +39,8 @@ impl StackController {
         let started = std::time::Instant::now();
         let result = execute(&mut cr).await;
         let reason = result.err().unwrap_or(READY);
-        ctx.metrics.record_reconcile(KIND, reason, started.elapsed());
+        ctx.metrics
+            .record_reconcile(KIND, reason, started.elapsed());
         if let Err(reason) = result {
             cr.set_outcome_condition(reason, reason).await?;
             cr.emit_event(reason, reason, true).await;
@@ -72,8 +73,7 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
     } else {
         let spec: StackSpec =
             serde_json::from_value(cr.obj.data["spec"].clone()).map_err(|_| INVALID)?;
-        let (role, account) =
-            validate_role_arn(spec.role_arn.as_deref(), spec.account.as_deref())?;
+        let (role, account) = validate_role_arn(spec.role_arn.as_deref(), spec.account.as_deref())?;
         let validated = spec::validate(&spec).map_err(|_| INVALID)?;
         (spec.name.clone(), role, account, Some(validated))
     };
@@ -132,7 +132,8 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
         return Err(PLAN);
     }
     let digest = format!("sha256:{}", graph.spec_digest().0);
-    let mut counts = json!({"total": graph.len(), "create": 0, "update": 0, "delete": 0, "orphan": 0});
+    let mut counts =
+        json!({"total": graph.len(), "create": 0, "update": 0, "delete": 0, "orphan": 0});
     for change in &plan.changes {
         let key = match change.action {
             ChangeAction::Create => "create",
@@ -143,9 +144,8 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
         };
         counts[key] = json!(counts[key].as_u64().unwrap_or_default() + 1);
     }
-    let drift = !cr.deleting
-        && plan.has_changes()
-        && cr.obj.data["status"]["lastAppliedDigest"] == digest;
+    let drift =
+        !cr.deleting && plan.has_changes() && cr.obj.data["status"]["lastAppliedDigest"] == digest;
     cr.save_status(json!({"resources": counts})).await?;
     if drift {
         cr.set_outcome_condition(DRIFTED, DRIFTED).await?;

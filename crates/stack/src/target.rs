@@ -33,7 +33,9 @@ impl std::error::Error for TargetError {}
 
 /// Validated branch target name matching `[a-z0-9-]{1,20}` with no leading/trailing `-`,
 /// no `--`, and excluding `"main"`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(transparent)]
 pub struct BranchName(String);
 

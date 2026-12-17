@@ -2905,8 +2905,7 @@ appRole = "app"
         .node(&ResourceAddr::new(ResourceKind::IamRole, "app"))
         .unwrap();
     assert_eq!(
-        main_app.desired["trust"]["document"]["Statement"][0]["Condition"]["StringEquals"]
-            ["gamja:sub"],
+        main_app.desired["trust"]["document"]["Statement"][0]["Condition"]["StringEquals"]["gamja:sub"],
         json!("system:serviceaccount:prod:prod-app")
     );
 
@@ -2919,8 +2918,15 @@ appRole = "app"
         }),
         base_stack: None,
     };
-    let resolver =
-        BranchTarget::resolve_with_options(&stack, &main_record, &branch, REGION, ACCOUNT, None, &opts);
+    let resolver = BranchTarget::resolve_with_options(
+        &stack,
+        &main_record,
+        &branch,
+        REGION,
+        ACCOUNT,
+        None,
+        &opts,
+    );
     let branch_graph = lower(&stack, &resolver).unwrap();
 
     // Branch copy of outputs.appRole gets the preview KSA trust override.
@@ -2929,8 +2935,7 @@ appRole = "app"
         .unwrap();
     assert_eq!(branch_app.physical.as_str(), "app--pr-99");
     assert_eq!(
-        branch_app.desired["trust"]["document"]["Statement"][0]["Condition"]["StringEquals"]
-            ["gamja:sub"],
+        branch_app.desired["trust"]["document"]["Statement"][0]["Condition"]["StringEquals"]["gamja:sub"],
         json!("system:serviceaccount:preview-99:preview-app")
     );
 

@@ -56,7 +56,8 @@ impl ControllerSpec for StackController {
             let remove = matches!(event, Event::Delete(_));
             let secrets = if remove {
                 Vec::new()
-            } else if let Ok(mut spec) = serde_json::from_value::<StackSpec>(obj.data["spec"].clone())
+            } else if let Ok(mut spec) =
+                serde_json::from_value::<StackSpec>(obj.data["spec"].clone())
                 && let Ok(groups) = crate::secret_resolver::grouped(&mut spec)
             {
                 groups.into_keys().collect()

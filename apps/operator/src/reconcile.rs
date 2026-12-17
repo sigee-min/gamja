@@ -147,7 +147,9 @@ pub async fn build_public_client(
     let client = PublicClient::new(
         &cfg.gamja_endpoint,
         &cfg.region,
-        ctx.credentials.for_namespace(ns, role).map_err(|_| DENIED)?,
+        ctx.credentials
+            .for_namespace(ns, role)
+            .map_err(|_| DENIED)?,
         Arc::new(auth::sigv4::SigV4Signer),
         HttpClient::new(HttpClientConfig::default()).map_err(|_| DENIED)?,
     )
@@ -195,13 +197,13 @@ pub fn deploy_error(err: DeployError) -> ReconcileError {
         }
         DeployError::Engine(ref engine) => {
             let reason = engine_error_reason(engine, APPLY);
-            ReconcileError::new(reason, reason)
+            ReconcileError::new(reason, engine.to_string())
         }
         DeployError::State(StateError::ManagedElsewhere { .. }) => {
             ReconcileError::from_reason(FOREIGN)
         }
         DeployError::State(StateError::StackBusy { .. }) => ReconcileError::from_reason(STACK_BUSY),
-        DeployError::State(_) => ReconcileError::from_reason(APPLY),
+        DeployError::State(ref state) => ReconcileError::new(APPLY, state.to_string()),
         DeployError::Branch(contracts::branch_stack::StackBranchError::Unauthorized(_)) => {
             ReconcileError::from_reason(DENIED)
         }
@@ -529,10 +531,8 @@ impl<'a> CrRun<'a> {
     ) -> Result<(), &'static str> {
         let api = Api::<Secret>::namespaced(self.ctx.client.clone(), &self.ns);
         let owner = self.obj.controller_owner_ref(&self.gvk).ok_or(API)?;
-        let encoded: BTreeMap<String, ByteString> = data
-            .into_iter()
-            .map(|(k, v)| (k, ByteString(v)))
-            .collect();
+        let encoded: BTreeMap<String, ByteString> =
+            data.into_iter().map(|(k, v)| (k, ByteString(v))).collect();
         let pp = PostParams::default();
         if let Some(mut secret) = api.get_opt(name).await.map_err(|_| API)? {
             if !is_owned_by_controller(secret.owner_references(), &self.uid) {

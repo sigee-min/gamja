@@ -83,7 +83,8 @@ impl PreviewController {
             Ok(_) => READY,
             Err(err) => err.reason,
         };
-        ctx.metrics.record_reconcile(KIND, reason, started.elapsed());
+        ctx.metrics
+            .record_reconcile(KIND, reason, started.elapsed());
         if let Err(err) = &result {
             cr.set_outcome_condition(err.reason, &err.message).await?;
             cr.emit_event(err.reason, &err.message, true).await;
@@ -126,12 +127,11 @@ impl PreviewController {
         let branch = BranchName::parse(branch_str).map_err(|_| INVALID)?;
         let client = build_public_client(cr.ctx, &cr.ns, &role).await?;
         let manager = manager_id(cr.cluster, &cr.ns, &cr.name);
-        let deploy_client = StackDeployClient::public(client.clone()).with_apply_options(
-            ApplyOptions {
+        let deploy_client =
+            StackDeployClient::public(client.clone()).with_apply_options(ApplyOptions {
                 holder: cr.uid.clone(),
                 ..Default::default()
-            },
-        );
+            });
         destroy_branch(&deploy_client, &account, &base, &branch, &manager)
             .await
             .map_err(deploy_error)?;
@@ -150,10 +150,8 @@ impl PreviewController {
         cr: &mut CrRun<'_>,
         prior: &Value,
     ) -> Result<Option<Duration>, ReconcileError> {
-        let mut preview_spec: PreviewSpec =
-            serde_json::from_value(cr.obj.data["spec"].clone()).map_err(|e| {
-                ReconcileError::new(INVALID, format!("invalid preview spec: {e}"))
-            })?;
+        let mut preview_spec: PreviewSpec = serde_json::from_value(cr.obj.data["spec"].clone())
+            .map_err(|e| ReconcileError::new(INVALID, format!("invalid preview spec: {e}")))?;
         let (role, account) = validate_role_arn(
             preview_spec.stack.role_arn.as_deref(),
             preview_spec.stack.account.as_deref(),
@@ -229,12 +227,11 @@ impl PreviewController {
             .await?;
         }
 
-        let deploy_client = StackDeployClient::public(client.clone()).with_apply_options(
-            ApplyOptions {
+        let deploy_client =
+            StackDeployClient::public(client.clone()).with_apply_options(ApplyOptions {
                 holder: cr.uid.clone(),
                 ..Default::default()
-            },
-        );
+            });
         let output_name = format!("{}-gamja", cr.name);
         let now_ms = self.clock.now_ms();
 
@@ -246,9 +243,15 @@ impl PreviewController {
             if already_expired {
                 return Ok(None);
             }
-            destroy_branch(&deploy_client, &account, &validated.base, &validated.branch, &manager)
-                .await
-                .map_err(deploy_error)?;
+            destroy_branch(
+                &deploy_client,
+                &account,
+                &validated.base,
+                &validated.branch,
+                &manager,
+            )
+            .await
+            .map_err(deploy_error)?;
             let journal = cr.load_secret_journal()?;
             cr.cleanup_secrets(&client, journal).await?;
             cr.delete_owned_config_map(&output_name).await?;
