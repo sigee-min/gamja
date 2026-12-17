@@ -27,8 +27,6 @@ pub(crate) use catalog::{
     has_scoped_branch_snap, pin_cache_for_store, read_main_last_write_gen_snap,
     record_main_preimage, record_main_preimage_ops,
 };
-#[cfg(test)]
-pub(crate) use catalog::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
 pub(crate) use commit::{OwnedKvOp, lock_catalog, lock_overlay};
 pub use diff_merge::DiffReadStats;
 pub(crate) use gc_roots::visit_branch_owned_receipts;

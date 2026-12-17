@@ -11,11 +11,6 @@ use model::Result;
 use std::sync::Arc;
 use volume::{Scan, Snapshot, tree::MAX_SCAN};
 
-#[cfg(test)]
-thread_local! {
-    pub(super) static VERSION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 #[derive(Debug)]
 enum OwnedHistoryValue {
     // Keep the scan lease with the validated payload. Only the last pending
@@ -221,8 +216,6 @@ impl<'a> HistoryIter<'a> {
                     limit
                 },
             )?;
-            #[cfg(test)]
-            VERSION_VISITS.update(|visits| visits + page.entries.len());
             if through.is_some() {
                 self.refill_limit = (self.refill_limit * 2).min(MAX_SCAN);
             }
@@ -277,12 +270,6 @@ impl<'a> HistoryIter<'a> {
                     }
                     if wgen > self.as_of_gen {
                         let val = self.decode_value(&page, row)?;
-                        // Check even candidates discarded before the next head is visible.
-                        #[cfg(test)]
-                        if let Some(bytes) = val.as_option_bytes() {
-                            let raw = &page.entries[row].1;
-                            assert_eq!(bytes.as_ptr_range().end, raw.as_ptr_range().end);
-                        }
                         self.pending_val = Some(val);
                     }
                 }

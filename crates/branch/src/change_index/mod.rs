@@ -3,24 +3,81 @@
 //! - Single canonical drift enumeration API ([`changed_since`] / [`changed_since_counted`])
 //! - Atomic `_hist` + `hist_gen/` GC pruning in lockstep
 
-mod maintenance;
 mod prune;
 
 use crate::keys::{self, HistoryChangeKind};
+pub use crate::pin_cache::{
+    HistoryMaintenanceGuard, HistoryMaintenanceLock, history_maintenance_lock,
+};
 use model::{Error, Result};
 use std::borrow::Cow;
 use volume::{Snapshot, tree::MAX_SCAN};
 
-pub use maintenance::{
-    HistoryMaintenanceGuard, HistoryMaintenanceLock, history_maintenance_lock,
-    min_active_pin_generation, min_active_pin_generation_at, min_retained_history_generation,
-    retained_history_floor,
-};
 pub use prune::{
     DEFAULT_PRUNE_BATCH, PruneOwner, PrunePlan, is_rdb_owned_history_key, plan_prune_history_batch,
-    prune_history_through, prune_history_through_with, prune_history_with, prune_unpinned_history,
-    prune_unpinned_history_with, prune_unretained_history, prune_unretained_history_with,
+    prune_history_through_with, prune_history_with, prune_unpinned_history,
+    prune_unretained_history_with,
 };
+
+/// Return the lowest generation retained by a live history pin.
+pub fn min_active_pin_generation(snap: &Snapshot) -> Result<Option<u64>> {
+    min_active_pin_generation_at(snap, model::time::now_ms())
+}
+
+/// Use the catalog's expiry instant throughout a maintenance pass.
+pub fn min_active_pin_generation_at(snap: &Snapshot, now_ms: u64) -> Result<Option<u64>> {
+    pin_floor(snap, now_ms, |_| Ok(()))
+}
+
+fn pin_floor(
+    snap: &Snapshot,
+    now_ms: u64,
+    expired: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<Option<u64>> {
+    let mut min: Option<u64> = None;
+    crate::history_pins::visit_history_pins_with_expiry(
+        snap,
+        now_ms,
+        |generation| {
+            min = Some(min.map_or(generation, |current| current.min(generation)));
+            Ok(())
+        },
+        expired,
+    )?;
+    Ok(min)
+}
+
+/// Return the lowest generation referenced by any retained timestamp (`\x82branch_ts/`).
+pub fn min_retained_timestamp_generation(snap: &Snapshot) -> Result<Option<u64>> {
+    let mut min_gen: Option<u64> = None;
+    snap.scan_prefix_iter(keys::TS, MAX_SCAN).visit(|key, _| {
+        let (_, gen_num) = keys::decode_branch_ts_key(key)?;
+        min_gen = Some(min_gen.map_or(gen_num, |cur| cur.min(gen_num)));
+        Ok(())
+    })?;
+    Ok(min_gen)
+}
+
+/// Return the lowest generation retained by a live history pin or a recorded timestamp.
+pub fn min_retained_history_generation(snap: &Snapshot, now_ms: u64) -> Result<Option<u64>> {
+    retained_history_floor(snap, now_ms, |_| Ok(()))
+}
+
+/// Resolve the same floor while collecting expired keys for the catalog owner.
+pub fn retained_history_floor(
+    snap: &Snapshot,
+    now_ms: u64,
+    expired: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<Option<u64>> {
+    let min_pin = pin_floor(snap, now_ms, expired)?;
+    let min_ts = min_retained_timestamp_generation(snap)?;
+    Ok(match (min_pin, min_ts) {
+        (Some(p), Some(t)) => Some(p.min(t)),
+        (Some(p), None) => Some(p),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    })
+}
 
 /// Canonical retryable error detail for [`BranchHistoryIndexPending`].
 pub const BRANCH_HISTORY_INDEX_PENDING_MSG: &str =

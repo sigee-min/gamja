@@ -2,25 +2,17 @@
 //! O(1) COW Branch Catalog backed by `volume::Store`.
 
 mod anchor;
-mod history_index;
 mod history_pins;
 pub(super) use history_pins::matching_history_pin_keys;
-mod main_history;
-mod merge;
 mod mutate;
-mod query;
 
 pub use anchor::{AnchorPhase, ShardSnapshotAnchor, StackCutSample};
 pub(crate) use branch::pin_cache::{
     BranchPinPresenceCache, for_store as pin_cache_for_store,
     has_any_pins_cached_tx as has_any_branch_pins_cached_tx,
 };
-#[cfg(test)]
-pub(crate) use branch::pin_cache::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
-pub(crate) use main_history::{
-    allocate_main_generation, record_main_preimage, record_main_preimage_ops,
-};
-pub(crate) use query::{has_scoped_branch_snap, read_main_last_write_gen_snap};
+pub(crate) use branch::view::main_last_write_gen as read_main_last_write_gen_snap;
+pub(crate) use mutate::{allocate_main_generation, record_main_preimage, record_main_preimage_ops};
 
 use super::overlay::BranchOverlayView;
 use super::registry::MergeApplierRegistry;
@@ -163,7 +155,7 @@ impl BranchStore {
     }
 
     /// Current timestamp in milliseconds from this store's clock.
-    pub(super) fn now_ms(&self) -> u64 {
+    pub(in crate::branch) fn now_ms(&self) -> u64 {
         (self.clock_ms)()
     }
 
@@ -189,6 +181,136 @@ impl BranchStore {
                 .with_bridge(Arc::clone(&self.bridge)),
         )
     }
+
+    pub(in crate::branch) fn merge_snapshot(
+        &self,
+        dataset: model::DatasetId,
+        key: &str,
+        read_only: bool,
+    ) -> Result<volume::Snapshot> {
+        if let Some(runtime) = &self.runtime {
+            return runtime.settled_object_snapshot(dataset, key, read_only);
+        }
+        self.store.snapshot()
+    }
+
+    /// Fetch branch metadata (`"main"` synthesizes a live trunk descriptor).
+    pub fn get_branch(&self, branch_id: &BranchId) -> Result<BranchRef> {
+        branch::view::get_branch_from_snapshot(&self.store.snapshot()?, branch_id)
+    }
+
+    /// Read placement evidence and the origin from a single pinned generation.
+    pub fn stamped_branch(
+        &self,
+        id: &BranchId,
+    ) -> Result<(BranchRef, contracts::table::decision::BranchReservation)> {
+        use contracts::table::decision::BranchReservation;
+        let snap = self.store.snapshot()?;
+        let stamp = snap
+            .get_with(&BranchReservation::stamp_key(id), BranchReservation::decode)?
+            .ok_or(model::Error::NotFound)?;
+        Ok((branch::view::get_branch_from_snapshot(&snap, id)?, stamp))
+    }
+
+    /// List all branches in the catalog, optionally filtered by [`BranchScope`].
+    pub fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
+        branch::view::list_branches_from_snapshot(&self.store.snapshot()?, scope)
+    }
+
+    /// Resolve an [`AsOfPoint`] into an exact store generation.
+    pub fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
+        branch::view::resolve_as_of_snapshot(&self.store.snapshot()?, as_of)
+    }
+
+    /// Enumerate main-trunk keys changed strictly after `base_generation` via `\x82branch_hgen/`.
+    pub fn changed_since(
+        &self,
+        key_prefix: Option<&[u8]>,
+        base_generation: u64,
+        cursor: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<branch::ChangePage> {
+        branch::changed_since(
+            &self.store.snapshot()?,
+            key_prefix,
+            base_generation,
+            cursor,
+            limit,
+        )
+    }
+
+    /// Identical to [`Self::changed_since`], also returning seek and index-key read counters.
+    pub fn changed_since_counted(
+        &self,
+        key_prefix: Option<&[u8]>,
+        base_generation: u64,
+        cursor: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(branch::ChangePage, branch::ChangeScanStats)> {
+        branch::changed_since_counted(
+            &self.store.snapshot()?,
+            key_prefix,
+            base_generation,
+            cursor,
+            limit,
+        )
+    }
+}
+
+/// Return `true` when `snap` holds at least one branch whose [`BranchScope`] satisfies `matches`.
+pub(crate) fn has_scoped_branch_snap(
+    snap: &volume::Snapshot,
+    matches: impl Fn(&BranchScope) -> bool,
+) -> Result<bool> {
+    if !snap.may_contain_prefix(branch::keys::META) {
+        return Ok(false);
+    }
+    let mut found = false;
+    crate::scan_prefix_paged(snap, branch::keys::META).visit(|_, value| {
+        if !found && matches(&branch::codec::decode_ref(value)?.scope) {
+            found = true;
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// Enforce the canonical typed branchability contract before publishing any table fork or pin.
+pub(super) fn check_table_scope_branchable(
+    snap: &volume::Snapshot,
+    scope: &BranchScope,
+) -> Result<()> {
+    use contracts::table::{
+        TableId, decode_table_schema, global_table_name_meta_key, table_schema_meta_key,
+    };
+    let BranchScope::Table(target) = scope else {
+        return Ok(());
+    };
+    let name_key = global_table_name_meta_key(target);
+    let table_id = if name_key.len() <= volume::tree::MAX_KEY_BYTES {
+        snap.get_with(&name_key, |raw| {
+            if raw.len() != 8 {
+                return Err(model::Error::corruption("invalid table_name id pointer"));
+            }
+            let id = TableId(model::binary::read_u64_be(raw)?);
+            id.validate()?;
+            Ok(id)
+        })?
+    } else {
+        None
+    }
+    .or_else(|| {
+        target
+            .parse::<u64>()
+            .ok()
+            .map(TableId)
+            .filter(|id| id.validate().is_ok())
+    });
+    let schema = match table_id {
+        Some(id) => snap.get_with(&table_schema_meta_key(id)?, decode_table_schema)?,
+        None => None,
+    };
+    contracts::table::require_branchable_table_target(schema.as_ref(), target)
 }
 
 impl BranchPort for BranchStore {

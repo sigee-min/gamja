@@ -1,6 +1,6 @@
 //! Dataset-scoped COW pin mutations and durable retirement fences.
 
-use super::{BranchStore, query::read_main_last_write_gen_snap};
+use super::{BranchStore, read_main_last_write_gen_snap};
 use crate::branch::commit::{
     OwnedKvOp, commit_branch_ops, commit_conditional_branch_ops, commit_kv_ops, lock_catalog,
 };

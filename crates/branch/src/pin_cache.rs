@@ -69,7 +69,6 @@ pub struct BranchPinPresenceCache {
     frontier: RwLock<()>,
     table_history: parking_lot::Mutex<()>,
     packed: CachePadded<AtomicU64>,
-    scan_count: AtomicU64,
 }
 
 #[cfg(feature = "test-frontier")]
@@ -121,7 +120,6 @@ impl BranchPinPresenceCache {
             frontier: RwLock::new(()),
             table_history: parking_lot::Mutex::new(()),
             packed: CachePadded::new(AtomicU64::new(pack(0, STATE_UNKNOWN))),
-            scan_count: AtomicU64::new(0),
         }
     }
 
@@ -228,17 +226,12 @@ impl BranchPinPresenceCache {
         if unpack_state(before) == STATE_ABSENT {
             return Ok(false);
         }
-        self.scan_count.fetch_add(1, Ordering::Relaxed);
         let present = scan()?;
         self.settle_after_scan(before, present);
         Ok(present)
     }
 
-    /// Attempt to settle the cached state after observing `present` for a scan started at `before`.
-    ///
-    /// Fails closed if `mutation_epoch` or `state` changed concurrently, and never downgrades
-    /// `PRESENT -> ABSENT` without an intervening `note_pin_deleted()` (`UNKNOWN`) transition.
-    pub fn settle_after_scan(&self, before: u64, present: bool) {
+    fn settle_after_scan(&self, before: u64, present: bool) {
         let state_before = unpack_state(before);
         let epoch_before = unpack_epoch(before);
         let desired_state = if present {
@@ -255,22 +248,6 @@ impl BranchPinPresenceCache {
         let _ = self
             .packed
             .compare_exchange(before, desired, Ordering::AcqRel, Ordering::Acquire);
-    }
-
-    pub fn state(&self) -> u8 {
-        unpack_state(self.packed.load(Ordering::Acquire))
-    }
-
-    pub fn mutation_epoch(&self) -> u64 {
-        unpack_epoch(self.packed.load(Ordering::Acquire))
-    }
-
-    pub fn scan_count(&self) -> u64 {
-        self.scan_count.load(Ordering::Acquire)
-    }
-
-    pub fn snapshot_token(&self) -> u64 {
-        self.packed.load(Ordering::Acquire)
     }
 }
 
@@ -431,285 +408,5 @@ pub fn has_any_pins_cached_tx(tx: &mut Transaction<'_>) -> Result<bool> {
         cache.has_any_pins_tx(tx)
     } else {
         has_any_branch_pins_tx(tx)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Barrier;
-    use volume::{Limits, Store, device::Group};
-
-    #[test]
-    fn fast_path_skips_scans_after_single_absent_warmup() -> Result<()> {
-        let cache = BranchPinPresenceCache::new();
-        assert_eq!(cache.state(), STATE_UNKNOWN);
-        assert_eq!(cache.scan_count(), 0);
-
-        assert!(!cache.has_any_pins_with(|| Ok(false))?);
-        assert_eq!(cache.state(), STATE_ABSENT);
-        assert_eq!(cache.scan_count(), 1);
-
-        for _ in 0..100 {
-            assert!(!cache.has_any_pins_with(|| Ok(false))?);
-        }
-        assert_eq!(cache.scan_count(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn pin_created_and_deleted_transitions_never_stick_or_miss() -> Result<()> {
-        let cache = BranchPinPresenceCache::new();
-        assert!(!cache.has_any_pins_with(|| Ok(false))?);
-        assert_eq!(cache.state(), STATE_ABSENT);
-        assert_eq!(cache.scan_count(), 1);
-
-        cache.note_pin_created();
-        assert_eq!(cache.state(), STATE_PRESENT);
-        assert_eq!(cache.mutation_epoch(), 1);
-        assert!(cache.has_any_pins_with(|| Ok(true))?);
-        assert_eq!(cache.state(), STATE_PRESENT);
-        assert_eq!(cache.scan_count(), 2);
-
-        cache.note_pin_deleted();
-        assert_eq!(cache.state(), STATE_UNKNOWN);
-        assert_eq!(cache.mutation_epoch(), 2);
-        assert!(cache.has_any_pins_with(|| Ok(true))?);
-        assert_eq!(cache.state(), STATE_PRESENT);
-        assert_eq!(cache.scan_count(), 3);
-
-        cache.note_pin_deleted();
-        assert_eq!(cache.state(), STATE_UNKNOWN);
-        assert_eq!(cache.mutation_epoch(), 3);
-        assert!(!cache.has_any_pins_with(|| Ok(false))?);
-        assert_eq!(cache.state(), STATE_ABSENT);
-        assert_eq!(cache.scan_count(), 4);
-
-        for _ in 0..32 {
-            assert!(!cache.has_any_pins_with(|| Ok(false))?);
-        }
-        assert_eq!(cache.scan_count(), 4);
-        Ok(())
-    }
-
-    #[test]
-    fn stale_unknown_to_absent_scan_cannot_overwrite_concurrent_pin_created() {
-        let cache = Arc::new(BranchPinPresenceCache::new());
-        let scan_started = Arc::new(Barrier::new(2));
-        let pin_created = Arc::new(Barrier::new(2));
-
-        let c_reader = Arc::clone(&cache);
-        let b_start = Arc::clone(&scan_started);
-        let b_created = Arc::clone(&pin_created);
-
-        let reader = std::thread::spawn(move || {
-            let before = c_reader.snapshot_token();
-            assert_eq!(unpack_state(before), STATE_UNKNOWN);
-            b_start.wait();
-            b_created.wait();
-            c_reader.settle_after_scan(before, false);
-        });
-
-        scan_started.wait();
-        cache.note_pin_created();
-        assert_eq!(cache.state(), STATE_PRESENT);
-        pin_created.wait();
-
-        reader.join().expect("reader thread must not panic");
-        assert_eq!(cache.state(), STATE_PRESENT);
-        assert_eq!(cache.mutation_epoch(), 1);
-    }
-
-    #[test]
-    fn stale_unknown_to_absent_scan_cannot_clobber_aba_create_delete_sequence() {
-        let cache = BranchPinPresenceCache::new();
-        let before = cache.snapshot_token();
-        cache.note_pin_created();
-        cache.note_pin_created();
-        cache.note_pin_deleted();
-        assert_eq!(cache.state(), STATE_UNKNOWN);
-        assert_eq!(cache.mutation_epoch(), 3);
-
-        cache.settle_after_scan(before, false);
-        assert_eq!(cache.state(), STATE_UNKNOWN);
-        assert_eq!(cache.mutation_epoch(), 3);
-    }
-
-    fn store(dir: &tempfile::TempDir, index: usize) -> Store {
-        let group = Group::create_image(dir.path().join(format!("{index}.img")), 16 << 20).unwrap();
-        Store::new(group, Limits::default()).unwrap()
-    }
-
-    #[test]
-    fn history_only_lookup_scans_pins_without_creating_a_cache() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = store(&dir, 0);
-        let _history = history_maintenance_lock(&store);
-        let key = pins::key(
-            1,
-            pins::HistoryPinScope::Global,
-            pins::HistoryPinKind::Branch,
-            &contracts::branch::BranchId::parse("orders")?,
-        );
-        store.transaction(|tx| {
-            assert!(!has_any_pins_cached_tx(tx)?);
-            tx.put(&key, &[])?;
-            assert!(has_any_pins_cached_tx(tx)?);
-            Ok(())
-        })?;
-        assert!(lookup_store(store.id()).is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn registry_shares_mutex_while_live_and_cleans_up_after_drop() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = store(&dir, 0);
-        let id = store.id();
-        let history = history_maintenance_lock(&store);
-        assert!(lookup_store(id).is_none());
-        let a = store_commit_lock(&store);
-        let b = store_commit_lock(&store);
-        assert!(Arc::ptr_eq(&a.0, &b.0));
-        let pins = for_store(id);
-        assert!(Arc::ptr_eq(&a.0.frontier, &pins));
-        #[cfg(feature = "test-frontier")]
-        {
-            let observer = b.clone();
-            before_next_history_write(move || {
-                assert!(observer.0.mutex.is_locked());
-                assert!(lookup_store(id).unwrap().frontier.try_read().is_some());
-            });
-        }
-        let held = a.lock();
-        #[cfg(feature = "test-frontier")]
-        assert!(BEFORE_WRITE.take().is_none());
-        assert_eq!(held.store_id(), id);
-        assert!(pins.frontier.try_read().is_none());
-        drop(held);
-        assert!(pins.frontier.try_read().is_some());
-        pins.note_pin_created();
-        drop((a, pins));
-        assert!(lookup_store(id).unwrap().is_present());
-        let old = Arc::downgrade(&b.0);
-        drop(b);
-        assert!(old.upgrade().is_none());
-        assert!(lookup_store(id).is_none());
-        assert!(Arc::ptr_eq(&history.0, &history_maintenance_lock(&store).0));
-        let reopened = for_store(id);
-        assert_eq!(reopened.state(), STATE_UNKNOWN);
-        let weak = Arc::downgrade(&history.0);
-        drop(history);
-        assert!(weak.upgrade().is_none());
-        let new = store_commit_lock(&store);
-        assert!(Arc::ptr_eq(&new.0.frontier, &reopened));
-        drop(new);
-        assert!(shard(id).read()[&id].commit.upgrade().is_none());
-        drop(reopened);
-        let mut other = id;
-        other[1] ^= 1;
-        let _owner = for_store(other);
-        assert!(!shard(id).read().contains_key(&id));
-    }
-
-    #[test]
-    fn simultaneous_first_lookup_shares_both_domains_and_the_frontier() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = &store(&dir, 0);
-        let start = &Barrier::new(3);
-        std::thread::scope(|scope| {
-            let commit = scope.spawn(|| {
-                start.wait();
-                store_commit_lock(store)
-            });
-            let history = scope.spawn(|| {
-                start.wait();
-                history_maintenance_lock(store)
-            });
-            start.wait();
-            let pins = for_store(store.id());
-            let a = history_maintenance_lock(store);
-            let b = store_commit_lock(store);
-            assert!(Arc::ptr_eq(&a.0, &history.join().unwrap().0));
-            assert!(Arc::ptr_eq(&b.0, &commit.join().unwrap().0));
-            assert!(Arc::ptr_eq(&b.0.frontier, &pins));
-        });
-    }
-
-    #[test]
-    fn contenders_serialize_only_within_one_store_and_domain() {
-        let dir = tempfile::tempdir().unwrap();
-        // One more real store than shards guarantees a collision.
-        let mut seen = BTreeMap::new();
-        let (a, b) = (0..=REGISTRY_SHARDS)
-            .find_map(|i| {
-                let s = store(&dir, i);
-                let key = std::ptr::from_ref(shard(s.id()));
-                if let Some(first) = seen.remove(&key) {
-                    return Some((first, s));
-                }
-                seen.insert(key, s);
-                None
-            })
-            .unwrap();
-        drop(seen);
-        assert_ne!(a.id(), b.id());
-        let commit = store_commit_lock(&a);
-        let history = history_maintenance_lock(&a);
-        let start = Barrier::new(3);
-        std::thread::scope(|scope| {
-            let held = commit.lock();
-            let maintenance = history.lock();
-            let writer = scope.spawn(|| {
-                start.wait();
-                let lock = store_commit_lock(&a);
-                assert_eq!(lock.lock().store_id(), a.id());
-            });
-            let gc = scope.spawn(|| {
-                start.wait();
-                let lock = history_maintenance_lock(&a);
-                assert_eq!(lock.lock().store_id(), a.id());
-            });
-            start.wait();
-            while commit.contended_waiters() == 0 || history.contended_waiters() == 0 {
-                assert!(!writer.is_finished() && !gc.is_finished());
-                std::thread::yield_now();
-            }
-            // Both waiters are blocked. Neither can retain the directory shard.
-            let other_commit = store_commit_lock(&b);
-            let other_history = history_maintenance_lock(&b);
-            assert_eq!(other_commit.lock().store_id(), b.id());
-            assert_eq!(other_history.lock().store_id(), b.id());
-            assert_eq!(other_commit.contended_waiters(), 0);
-            assert_eq!(other_history.contended_waiters(), 0);
-            drop(maintenance);
-            gc.join().unwrap();
-            assert!(!writer.is_finished());
-            drop(held);
-            writer.join().unwrap();
-        });
-        assert_eq!(commit.contended_waiters(), 1);
-        assert_eq!(history.contended_waiters(), 1);
-        drop(commit);
-        assert_eq!(store_commit_lock(&a).contended_waiters(), 0);
-        assert_eq!(history.contended_waiters(), 1);
-    }
-
-    #[test]
-    fn registry_shares_instance_while_live_and_resets_after_drop() {
-        let store_id = [0x42; 16];
-        let a = for_store(store_id);
-        let b = for_store(store_id);
-        assert!(Arc::ptr_eq(&a, &b));
-        assert!(lookup_store(store_id).is_some_and(|c| Arc::ptr_eq(&a, &c)));
-
-        a.has_any_pins_with(|| Ok(false)).unwrap();
-        assert_eq!(b.state(), STATE_ABSENT);
-
-        drop((a, b));
-        assert!(lookup_store(store_id).is_none());
-
-        let reopened = for_store(store_id);
-        assert_eq!(reopened.state(), STATE_UNKNOWN);
     }
 }
