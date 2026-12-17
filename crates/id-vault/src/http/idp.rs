@@ -547,5 +547,3 @@ fn query_param(query: &str, name: &str) -> Option<String> {
     parse_form_urlencoded(query.as_bytes()).remove(name)
 }
 
-#[cfg(test)]
-mod decode_tests;

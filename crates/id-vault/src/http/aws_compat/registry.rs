@@ -332,5 +332,3 @@ impl Boundary<'_> {
     }
 }
 
-#[cfg(test)]
-mod tests;

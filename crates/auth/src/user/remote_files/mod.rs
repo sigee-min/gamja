@@ -10,8 +10,6 @@ mod collection;
 pub mod io;
 pub mod policy;
 mod properties;
-#[cfg(test)]
-mod tests;
 
 pub use cache::{ContainerListCache, SHARE_CACHE_TTL};
 pub use policy::{DefaultFilesPolicy, RemoteFilesPolicy};

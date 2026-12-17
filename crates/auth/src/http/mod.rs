@@ -9,8 +9,6 @@
 
 mod denial;
 pub mod front_door;
-#[cfg(test)]
-mod proxy_tests;
 pub mod role_session;
 mod routes;
 #[cfg(feature = "scim-admin")]

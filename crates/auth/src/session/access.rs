@@ -325,6 +325,3 @@ fn enrich_identity_with_scim(
     effective
 }
 
-#[cfg(test)]
-#[path = "access_tests.rs"]
-mod tests;

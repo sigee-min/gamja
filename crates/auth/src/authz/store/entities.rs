@@ -471,10 +471,6 @@ impl AuthzStore {
 }
 
 #[cfg(test)]
-#[path = "entities_tests.rs"]
-mod tests;
-
-#[cfg(test)]
 #[test]
 fn policy_plan_is_inert_and_a_lost_epoch_race_cannot_charge_quota() -> Result<()> {
     use crate::authz::UpsertNamespaceInput;

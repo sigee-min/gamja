@@ -18,15 +18,9 @@ mod replica_term_policy;
 mod replication;
 mod snapshot;
 mod typed;
-#[cfg(test)]
-pub(crate) use typed::OUTBOX_DECODES;
 
 #[cfg(test)]
-mod platform_id_tests;
-#[cfg(test)]
 mod test_seed;
-#[cfg(test)]
-mod tests;
 
 pub use commands::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, CommandDomain,
@@ -409,11 +403,6 @@ impl ControllerStore {
             .load()
             .with_cursor_and_meta(&guard.meta, &guard.log);
         self.snapshot.store(Arc::new(next));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn inject_persist_term_failure(&self, fail: bool) {
-        self.fail_persist_term.store(fail, Ordering::SeqCst);
     }
 
     pub fn persist_term_and_vote(

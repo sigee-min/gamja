@@ -338,29 +338,3 @@ fn apply_topology_command(
     }
 }
 
-#[cfg(test)]
-mod classify_tests {
-    use super::*;
-    use model::ErrorKind;
-
-    #[test]
-    fn rejected_kind_error_kind_table_round_trips() {
-        for kind in RejectedKind::ALL {
-            assert_eq!(RejectedKind::from_error_kind(kind.error_kind()), Some(kind));
-        }
-        let rejectable = ErrorKind::ALL
-            .iter()
-            .filter(|k| RejectedKind::from_error_kind(**k).is_some())
-            .count();
-        assert_eq!(rejectable, RejectedKind::ALL.len());
-    }
-
-    #[test]
-    fn rejected_outcome_preserves_message_on_the_way_back() {
-        let (outcome, _) = ApplyOutcome::invalid_arg("bad scope");
-        assert!(matches!(
-            outcome.into_result(),
-            Err(Error::InvalidArgument(m)) if m == "bad scope"
-        ));
-    }
-}

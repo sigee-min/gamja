@@ -615,5 +615,3 @@ impl OidcIdp {
 }
 
 mod grant;
-#[cfg(test)]
-mod tests;

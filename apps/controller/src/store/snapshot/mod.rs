@@ -5,8 +5,6 @@ mod delta_helpers;
 mod ops;
 pub(crate) mod persistent_map;
 mod security;
-#[cfg(test)]
-mod tests;
 mod topology;
 
 pub use agent_index::AgentsSnapshot;

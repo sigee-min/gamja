@@ -359,15 +359,6 @@ impl KeyCache {
         (keys, bytes)
     }
 
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.issuers.load().len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn contains_key(&self, issuer: &str) -> bool {
-        self.issuers.load().contains_key(issuer)
-    }
 }
 
 pub(super) fn issuer_slot(issuer: &str) -> usize {
@@ -391,18 +382,6 @@ impl Client {
     pub fn new(allow_loopback: bool) -> Result<Self> {
         let resolver = Arc::new(transport::http_client::SsrfSafeResolver::new(
             allow_loopback,
-        ));
-        Self::build(allow_loopback, resolver)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_resolver(
-        allow_loopback: bool,
-        inner: Arc<dyn transport::http_client::HostResolver>,
-    ) -> Result<Self> {
-        let resolver = Arc::new(transport::http_client::SsrfSafeResolver::with_inner(
-            allow_loopback,
-            inner,
         ));
         Self::build(allow_loopback, resolver)
     }

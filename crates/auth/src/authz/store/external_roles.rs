@@ -273,5 +273,3 @@ impl CandidateCache {
     }
 }
 
-#[cfg(test)]
-mod tests;

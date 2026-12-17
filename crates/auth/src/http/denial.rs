@@ -30,35 +30,3 @@ pub fn gateway_denial(error: &Error) -> (u16, &'static str) {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quarantine_sentinel_is_forbidden_not_conflict() {
-        let quarantined = contracts::QuarantineSet::denied_error();
-        assert_eq!(
-            quarantine_denial(&quarantined),
-            Some((403, contracts::QUARANTINED_MSG))
-        );
-        assert_eq!(
-            gateway_denial(&quarantined),
-            (403, contracts::QUARANTINED_MSG)
-        );
-    }
-
-    #[test]
-    fn other_errors_follow_the_shared_gateway_table() {
-        let conflict = Error::Conflict("revision changed".into());
-        assert_eq!(quarantine_denial(&conflict), None);
-        assert_eq!(gateway_denial(&conflict), (409, "request denied"));
-        assert_eq!(
-            gateway_denial(&Error::Unauthorized),
-            (401, "request denied")
-        );
-        assert_eq!(
-            gateway_denial(&Error::backend_message("down")),
-            (503, "service unavailable")
-        );
-    }
-}

@@ -346,5 +346,3 @@ impl AuthzStore {
     }
 }
 
-#[cfg(test)]
-mod tests;

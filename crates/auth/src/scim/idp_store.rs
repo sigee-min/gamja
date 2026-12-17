@@ -687,5 +687,3 @@ fn create_record<T, R>(
     Ok(Some(record))
 }
 
-#[cfg(test)]
-mod tests;

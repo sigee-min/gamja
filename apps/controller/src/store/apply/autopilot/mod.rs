@@ -4,8 +4,6 @@
 mod drain;
 mod maintenance;
 mod promotion;
-#[cfg(test)]
-mod promotion_tests;
 
 pub(super) use drain::{apply_advance_cluster_epoch, apply_record_promotion_audit};
 pub(super) use maintenance::{

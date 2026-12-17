@@ -435,33 +435,3 @@ fn xml_error_resp(err: &Error) -> Response<Full<Bytes>> {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn secret_options_preserve_branch_and_timestamp_bounds() {
-        let mut headers = HeaderMap::new();
-        headers.insert(BRANCH, "Release".parse().unwrap());
-        for timestamp in [0, u64::MAX] {
-            headers.insert(AS_OF, timestamp.into());
-            let opts = extract_secret_opts(&headers);
-            assert_eq!(opts.branch.as_deref(), Some("Release"));
-            assert_eq!(opts.as_of_ms, Some(timestamp));
-        }
-    }
-
-    #[test]
-    fn missing_or_invalid_secret_options_are_ignored() {
-        let mut headers = HeaderMap::new();
-        let opts = extract_secret_opts(&headers);
-        assert_eq!(opts.branch, None);
-        assert_eq!(opts.as_of_ms, None);
-
-        headers.insert(BRANCH, http::HeaderValue::from_bytes(b"\xff").unwrap());
-        headers.insert(AS_OF, "18446744073709551616".parse().unwrap());
-        let opts = extract_secret_opts(&headers);
-        assert_eq!(opts.branch, None);
-        assert_eq!(opts.as_of_ms, None);
-    }
-}

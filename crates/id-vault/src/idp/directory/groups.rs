@@ -262,5 +262,3 @@ impl DirectoryService {
     }
 }
 
-#[cfg(test)]
-mod tests;

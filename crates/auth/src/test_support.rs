@@ -132,10 +132,6 @@ mod internal {
             self.get_calls.load(Ordering::Acquire)
         }
 
-        pub fn batch_get_calls(&self) -> usize {
-            self.batch_get_calls.load(Ordering::Acquire)
-        }
-
         pub fn reset_read_counts(&self) {
             self.get_calls.store(0, Ordering::Release);
             self.batch_get_calls.store(0, Ordering::Release);
@@ -149,26 +145,6 @@ mod internal {
                 .iter()
                 .filter(|key| key.contains(needle))
                 .count()
-        }
-
-        pub fn batch_get_key_counts(&self) -> Vec<usize> {
-            self.batch_get_key_counts.lock().clone()
-        }
-
-        pub fn last_batch_get_consistent(&self) -> Option<bool> {
-            *self.last_batch_get_consistent.lock()
-        }
-
-        pub fn last_batch_get_projection(&self) -> Option<String> {
-            self.last_batch_get_projection.lock().clone()
-        }
-
-        pub fn list_calls(&self) -> usize {
-            self.query_calls.load(Ordering::Acquire) + self.scan_calls.load(Ordering::Acquire)
-        }
-
-        pub fn last_get_projection(&self) -> Option<String> {
-            self.last_get_projection.lock().clone()
         }
 
         pub fn last_query_projection(&self) -> Option<String> {

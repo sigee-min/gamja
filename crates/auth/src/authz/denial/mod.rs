@@ -169,15 +169,6 @@ impl DenialEmitter {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn limiter_len(&self) -> usize {
-        self.limiter.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clear_limiter(&self) {
-        self.limiter.clear();
-    }
 }
 
 /// Bundled access-denial store and bounded async writer owned by [`crate::Authority`].

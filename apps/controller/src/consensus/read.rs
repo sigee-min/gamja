@@ -32,16 +32,6 @@ type ReadBatch = Arc<Mutex<Option<ReadResult<ReadIndexReply>>>>;
 #[derive(Default)]
 pub(super) struct PendingReads(Mutex<Option<ReadBatch>>);
 
-#[cfg(test)]
-impl PendingReads {
-    pub(super) fn waiting_count(&self) -> usize {
-        self.0
-            .lock()
-            .as_ref()
-            .map_or(0, |batch| Arc::strong_count(batch) - 1)
-    }
-}
-
 impl ConsensusEngine {
     pub fn require_read(&self, consistency: ReadConsistency) -> ReadResult<ReadLeader> {
         match consistency {
@@ -144,14 +134,6 @@ impl ConsensusEngine {
             drop(st);
             self.wait_read_progress(deadline)?;
         }
-    }
-
-    /// This handler never forwards recursively: a follower must redirect the requesting peer.
-    #[cfg(test)]
-    pub(crate) fn handle_read_index(&self, req: ReadIndexRequest) -> ReadResult<ReadIndexReply> {
-        self.validate_read_index_request(&req)?;
-        let permit = self.executor.try_acquire_linearizable_read()?;
-        self.handle_read_index_admitted(req, permit)
     }
 
     /// Async entry point for `/v1/ctrl/consensus/read-index`: validates the request and

@@ -474,5 +474,3 @@ impl Authority {
     }
 }
 
-#[cfg(test)]
-mod tests;

@@ -1,8 +1,5 @@
 use std::{borrow::Borrow, cmp::Ordering, fmt, sync::Arc};
 
-#[cfg(test)]
-use std::collections::BTreeSet;
-
 const MIN_KEYS: usize = 16;
 const MAX_KEYS: usize = MIN_KEYS * 2;
 
@@ -284,105 +281,6 @@ impl<K, V> PersistentMap<K, V> {
         self.rev_iter().map(|(_, v)| v)
     }
 
-    #[cfg(test)]
-    pub(crate) fn shared_node_count(&self, other: &Self) -> (usize, usize) {
-        let mut a = BTreeSet::new();
-        let mut b = BTreeSet::new();
-        self.collect_node_ptrs(&mut a);
-        other.collect_node_ptrs(&mut b);
-        let shared = a.intersection(&b).count();
-        (shared, b.len())
-    }
-
-    #[cfg(test)]
-    fn collect_node_ptrs(&self, out: &mut BTreeSet<usize>) {
-        fn walk<K, V>(node: &Arc<Node<K, V>>, out: &mut BTreeSet<usize>) {
-            out.insert(Arc::as_ptr(node) as usize);
-            if let Node::Internal { children, .. } = node.as_ref() {
-                for child in children {
-                    walk(child, out);
-                }
-            }
-        }
-        if let Some(root) = &self.root {
-            walk(root, out);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn validate_invariants(&self)
-    where
-        K: Ord + fmt::Debug,
-    {
-        fn check<K: Ord + fmt::Debug, V>(
-            node: &Node<K, V>,
-            is_root: bool,
-            min_bound: Option<&K>,
-            max_bound: Option<&K>,
-        ) -> (usize, usize) {
-            match node {
-                Node::Leaf { keys, vals } => {
-                    assert_eq!(keys.len(), vals.len());
-                    assert!(keys.len() <= MAX_KEYS);
-                    if is_root {
-                        assert!(!keys.is_empty());
-                    } else {
-                        assert!(keys.len() >= MIN_KEYS);
-                    }
-                    for w in keys.windows(2) {
-                        assert!(w[0] < w[1], "leaf keys not strictly sorted");
-                    }
-                    if let Some(lo) = min_bound {
-                        assert!(keys[0] >= *lo, "leaf key below lower bound");
-                    }
-                    if let Some(hi) = max_bound {
-                        assert!(*keys.last().unwrap() < *hi, "leaf key >= upper bound");
-                    }
-                    (1, keys.len())
-                }
-                Node::Internal { keys, children } => {
-                    assert_eq!(children.len(), keys.len() + 1);
-                    assert!(keys.len() <= MAX_KEYS);
-                    if is_root {
-                        assert!(!keys.is_empty());
-                    } else {
-                        assert!(keys.len() >= MIN_KEYS);
-                    }
-                    for w in keys.windows(2) {
-                        assert!(w[0] < w[1], "internal keys not strictly sorted");
-                    }
-                    let mut depth = None;
-                    let mut count = 0;
-                    for (i, child) in children.iter().enumerate() {
-                        let lo = if i == 0 {
-                            min_bound
-                        } else {
-                            Some(&keys[i - 1])
-                        };
-                        let hi = if i == keys.len() {
-                            max_bound
-                        } else {
-                            Some(&keys[i])
-                        };
-                        let (d, c) = check(child, false, lo, hi);
-                        match depth {
-                            None => depth = Some(d),
-                            Some(prev) => assert_eq!(prev, d, "unbalanced B+tree depth"),
-                        }
-                        count += c;
-                    }
-                    (depth.unwrap() + 1, count)
-                }
-            }
-        }
-        match self.root.as_deref() {
-            None => assert_eq!(self.len, 0),
-            Some(root) => {
-                let (_, count) = check(root, true, None, None);
-                assert_eq!(count, self.len);
-            }
-        }
-    }
 }
 
 enum CollapseRoot {

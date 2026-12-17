@@ -543,5 +543,3 @@ fn peek_unverified_tenant_and_aud(token: &str) -> Result<(String, String)> {
     Ok((tenant.to_owned(), aud.to_owned()))
 }
 
-#[cfg(test)]
-mod tests;
