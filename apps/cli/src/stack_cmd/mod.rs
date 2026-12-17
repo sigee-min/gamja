@@ -123,6 +123,13 @@ impl Args {
                 (Apply | Destroy | Deploy, "--yes") => opts.yes = true,
                 (Apply, "--take-over") => opts.takeover = true,
                 (Export, "--format") if cursor.next_str(VALUE)? == "k8s" => k8s = true,
+                (Export, "--kind") => {
+                    opts.export.kind = match cursor.next_str(VALUE)? {
+                        "stack" => export::Kind::Stack,
+                        "preview" => export::Kind::Preview,
+                        _ => return Err(invalid("expected --kind stack or preview")),
+                    };
+                }
                 (Export, "--name") => opts.export.name = Some(cursor.next_string(VALUE)?),
                 (Export, "--k8s-namespace") => {
                     opts.export.namespace = Some(cursor.next_string(VALUE)?)
@@ -131,6 +138,21 @@ impl Args {
                 (Export, "--package-bucket") => {
                     opts.export.bucket = Some(cursor.next_string(VALUE)?)
                 }
+                (Export, "--base") => opts.export.base = Some(cursor.next_string(VALUE)?),
+                (Export, "--branch") => {
+                    let branch = BranchName::parse(cursor.next_str(VALUE)?)
+                        .map_err(|e| Error::InvalidArgument(e.to_string().into()))?;
+                    opts.export.branch = Some(branch);
+                }
+                (Export, "--app-service-account") => {
+                    opts.export.app_service_account = Some(cursor.next_string(VALUE)?);
+                }
+                (Export, "--ttl") => {
+                    let ttl = spec::PreviewDuration::parse(cursor.next_str(VALUE)?)
+                        .map_err(|e| Error::InvalidArgument(e.into()))?;
+                    opts.export.ttl = Some(ttl);
+                }
+                (Export, "--check") => opts.export.check = Some(cursor.next_path(VALUE)?),
                 _ => return Err(invalid("unsupported stack option or target")),
             }
         }

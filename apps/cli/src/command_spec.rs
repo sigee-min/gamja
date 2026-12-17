@@ -234,7 +234,7 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
             "stack drift [-f gamja.toml] [--target main|branch/<name>] [--format text|json]",
             "stack destroy [-f gamja.toml] [--target main|branch/<name>] [--yes]",
             "stack status [-f gamja.toml] [--target main|branch/<name>]",
-            "stack export [-f gamja.toml] --format k8s [--name NAME] [--k8s-namespace NS] [--role-arn ARN] [--package-bucket BUCKET]",
+            "stack export [-f gamja.toml] --format k8s [--kind stack|preview] [--name NAME] [--k8s-namespace NS] [--role-arn ARN] [--package-bucket BUCKET] [--base STACK] [--branch BRANCH] [--app-service-account SA] [--ttl DURATION] [--check FILE]",
         ],
         subcommands: &["plan", "apply", "drift", "destroy", "status", "export"],
         default_output: OutputFormat::Table,

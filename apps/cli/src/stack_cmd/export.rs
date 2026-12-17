@@ -5,20 +5,38 @@ use model::{Error, Result, fs::read_bounded};
 use serde_json::json;
 use stack::{
     package::pack,
-    spec::{CodeSource, StackSpec},
+    spec::{CodeSource, PreviewDuration, PreviewSpec, StackSpec, validate_preview},
+    target::BranchName,
 };
-use std::{fs, path::Path, process::ExitCode};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 use transport::{
     http_client::Bytes,
     public_client::{PublicApiError, PublicClient, ServiceId},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Kind {
+    #[default]
+    Stack,
+    Preview,
+}
+
 #[derive(Default)]
 pub(super) struct Options {
+    pub kind: Kind,
     pub name: Option<String>,
     pub namespace: Option<String>,
     pub role: Option<String>,
     pub bucket: Option<String>,
+    pub base: Option<String>,
+    pub branch: Option<BranchName>,
+    pub app_service_account: Option<String>,
+    pub ttl: Option<PreviewDuration>,
+    pub check: Option<PathBuf>,
 }
 
 fn label(s: &str) -> bool {
@@ -42,6 +60,14 @@ impl Options {
         file: &Path,
         context: Option<&str>,
     ) -> Result<ExitCode> {
+        if self.kind == Kind::Stack
+            && (self.base.is_some()
+                || self.branch.is_some()
+                || self.app_service_account.is_some()
+                || self.ttl.is_some())
+        {
+            return Err(invalid("preview export options require --kind preview"));
+        }
         let name = self.name.unwrap_or_else(|| input.name.clone());
         let namespace = self.namespace.as_deref().unwrap_or("default");
         if name.len() > 253 || !name.split('.').all(label) || !label(namespace) {
@@ -63,18 +89,90 @@ impl Options {
                 .as_deref()
                 .ok_or_else(|| invalid("local function code requires --package-bucket"))?;
             validate(&input)?;
-            package(&mut input, file, bucket, client(context)?.as_ref()).await?;
+            if self.check.is_some() {
+                package_offline(&mut input, file, bucket)?;
+            } else {
+                package(&mut input, file, bucket, client(context)?.as_ref()).await?;
+            }
         }
-        let stack = validate(&input)?;
-        let doc = json!({
-            "apiVersion": stack.as_spec().api_version,
-            "kind": "GamjaStack",
-            "metadata": {"name": name, "namespace": namespace},
-            "spec": stack.as_spec()
-        });
-        print!("{}", contracts::yaml::emit_yaml(&doc));
+        let doc = match self.kind {
+            Kind::Stack => {
+                let stack = validate(&input)?;
+                json!({
+                    "apiVersion": stack.as_spec().api_version,
+                    "kind": "GamjaStack",
+                    "metadata": {"name": name, "namespace": namespace},
+                    "spec": stack.as_spec()
+                })
+            }
+            Kind::Preview => {
+                let app_service_account = self
+                    .app_service_account
+                    .unwrap_or_else(|| input.name.clone());
+                let preview = PreviewSpec {
+                    stack: input,
+                    base: self.base,
+                    branch: self.branch,
+                    app_service_account,
+                    ttl: self.ttl,
+                };
+                let validated = validate_preview(&preview, &name).map_err(|errors| {
+                    Error::InvalidArgument(format!("invalid preview ({:?})", errors[0].kind).into())
+                })?;
+                json!({
+                    "apiVersion": validated.stack.as_spec().api_version,
+                    "kind": "GamjaPreview",
+                    "metadata": {"name": name, "namespace": namespace},
+                    "spec": preview
+                })
+            }
+        };
+        let rendered = contracts::yaml::emit_yaml(&doc);
+        if let Some(check_path) = self.check {
+            let existing = match read_bounded(&check_path, 4 << 20) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    eprintln!("stale exported manifest: {}", check_path.display());
+                    return Ok(ExitCode::from(1));
+                }
+            };
+            if existing != rendered.as_bytes() {
+                eprintln!("stale exported manifest: {}", check_path.display());
+                return Ok(ExitCode::from(1));
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        print!("{rendered}");
         Ok(ExitCode::SUCCESS)
     }
+}
+
+fn pack_local_function(file: &Path, path: &str) -> Result<stack::package::Package> {
+    let root = file.parent().unwrap_or(Path::new(".")).join(path);
+    let mut files = Vec::new();
+    collect(&root, &root, &mut files, &mut (50 << 20))?;
+    pack(
+        files
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+    )
+    .map_err(Into::into)
+}
+
+fn package_offline(input: &mut StackSpec, file: &Path, bucket: &str) -> Result<()> {
+    validate_bucket_name(bucket)?;
+    for function in input.functions.values_mut() {
+        let CodeSource::Path { path } = &function.code else {
+            continue;
+        };
+        let archive = pack_local_function(file, path)?;
+        let key = format!("gamja/functions/{}.zip", archive.sha256);
+        function.code = CodeSource::S3 {
+            bucket: bucket.into(),
+            key,
+        };
+    }
+    Ok(())
 }
 
 pub(super) async fn package(
@@ -88,14 +186,7 @@ pub(super) async fn package(
         let CodeSource::Path { path } = &function.code else {
             continue;
         };
-        let root = file.parent().unwrap_or(Path::new(".")).join(path);
-        let mut files = Vec::new();
-        collect(&root, &root, &mut files, &mut (50 << 20))?;
-        let archive = pack(
-            files
-                .iter()
-                .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
-        )?;
+        let archive = pack_local_function(file, path)?;
         let key = format!("gamja/functions/{}.zip", archive.sha256);
         let uri = format!("/{bucket}/{key}");
         let head = Request::head(&uri)

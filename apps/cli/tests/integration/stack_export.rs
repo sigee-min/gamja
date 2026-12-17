@@ -5,6 +5,8 @@ use std::{fs, process::Command};
 const SHOP: &str = include_str!("../../../../crates/stack/tests/fixtures/shop.toml");
 const CRD: &str =
     include_str!("../../../../tools/deploy/helm/charts/operator/templates/crds/gamjastacks.yaml");
+const PREVIEW_CRD: &str =
+    include_str!("../../../../tools/deploy/helm/charts/operator/templates/crds/gamjapreviews.yaml");
 const SECRET: &str = "example-only-secret-value";
 
 #[test]
@@ -231,4 +233,200 @@ code={path="index.js"}
         String::from_utf8_lossy(&out.stderr)
     );
     server.join().unwrap();
+}
+
+#[test]
+fn preview_export_matches_crd_and_check_detects_staleness() {
+    let dir = tempfile::tempdir().unwrap();
+    let fn_dir = dir.path().join("functions/ingest");
+    fs::create_dir_all(&fn_dir).unwrap();
+    let code = b"export const handler = () => 'preview';";
+    fs::write(fn_dir.join("index.js"), code).unwrap();
+    let preview_toml = r#"apiVersion = "stack.gamja.io/v1alpha1"
+name = "shop"
+
+[tables.items]
+partitionKey = { name = "pk", type = "S" }
+
+[iam.policies]
+app-read = '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:GetItem","dynamodb:PutItem"],"Resource":["ref:table.items"]}]}'
+
+[iam.roles.app]
+policies = ["app-read"]
+trust = { document = '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Gamja":"acme"},"Action":"sts:AssumeRole"}]}' }
+
+[functions.ingest]
+runtime = "js"
+handler = "index.handler"
+code = { path = "functions/ingest" }
+role = "app"
+
+[outputs]
+appRole = "app"
+"#;
+    let file = dir.path().join("gamja.toml");
+    fs::write(&file, preview_toml).unwrap();
+
+    let package = stack::package::pack([("index.js", code.as_slice())]).unwrap();
+    let key = format!("gamja/functions/{}.zip", package.sha256);
+    let object = format!("/packages/{key}");
+    let mut step = 0usize;
+    let (addr, requests) = mock_http(2, move |raw, _| {
+        step += 1;
+        let method = if step == 1 { "HEAD" } else { "PUT" };
+        assert!(raw.starts_with(&format!("{method} {object} HTTP/1.1")));
+        (
+            if step == 1 { 404 } else { 200 },
+            "application/octet-stream",
+            String::new(),
+        )
+    });
+
+    let base_args = [
+        "stack",
+        "export",
+        "--format",
+        "k8s",
+        "--kind",
+        "preview",
+        "--name",
+        "pr-42",
+        "--k8s-namespace",
+        "preview-42",
+        "--role-arn",
+        "arn:gamja:iam::acme:role/Stack",
+        "--package-bucket",
+        "packages",
+        "--base",
+        "shop",
+        "--branch",
+        "pr-42",
+        "--app-service-account",
+        "shop-app",
+        "--ttl",
+        "72h",
+        "-f",
+    ];
+    let exported = Command::new(env!("CARGO_BIN_EXE_gamja"))
+        .env_clear()
+        .env("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE123456789")
+        .env("AWS_SECRET_ACCESS_KEY", SECRET)
+        .env("GAMJA_ENDPOINT", format!("http://{addr}"))
+        .args(base_args)
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    requests.join().unwrap();
+
+    let doc: Value = serde_yaml_ng::from_slice(&exported.stdout).unwrap();
+    let crd: Value = serde_yaml_ng::from_str(
+        &PREVIEW_CRD
+            .lines()
+            .filter(|line| !line.starts_with("{{"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let version = &crd["spec"]["versions"][0];
+    assert_eq!(doc["apiVersion"], "stack.gamja.io/v1alpha1");
+    assert_eq!(doc["kind"], "GamjaPreview");
+    assert_eq!(
+        doc["metadata"],
+        json!({"name": "pr-42", "namespace": "preview-42"})
+    );
+    assert_eq!(doc["spec"]["base"], "shop");
+    assert_eq!(doc["spec"]["branch"], "pr-42");
+    assert_eq!(doc["spec"]["appServiceAccount"], "shop-app");
+    assert_eq!(doc["spec"]["ttl"], "72h");
+    assert_eq!(
+        doc["spec"]["stack"]["roleArn"],
+        "arn:gamja:iam::acme:role/Stack"
+    );
+    assert_eq!(
+        doc["spec"]["stack"]["functions"]["ingest"]["code"],
+        json!({"bucket": "packages", "key": key})
+    );
+    jsonschema::validate(&version["schema"]["openAPIV3Schema"], &doc).unwrap();
+
+    // --check passes offline (no credentials or endpoint) when the file is fresh.
+    let manifest = dir.path().join("preview.yaml");
+    fs::write(&manifest, &exported.stdout).unwrap();
+    let fresh = Command::new(env!("CARGO_BIN_EXE_gamja"))
+        .env_clear()
+        .args(base_args)
+        .arg(&file)
+        .arg("--check")
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    assert!(
+        fresh.status.success(),
+        "fresh --check failed: {}",
+        String::from_utf8_lossy(&fresh.stderr)
+    );
+    assert!(fresh.stdout.is_empty());
+
+    // Editing the exported file makes --check exit 1.
+    let mut drifted = exported.stdout.clone();
+    drifted.extend_from_slice(b"# stale\n");
+    fs::write(&manifest, &drifted).unwrap();
+    let stale_manifest = Command::new(env!("CARGO_BIN_EXE_gamja"))
+        .env_clear()
+        .args(base_args)
+        .arg(&file)
+        .arg("--check")
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    assert_eq!(stale_manifest.status.code(), Some(1));
+    assert!(stale_manifest.stdout.is_empty());
+
+    // Restoring manifest and changing gamja.toml also makes --check exit 1.
+    fs::write(&manifest, &exported.stdout).unwrap();
+    fs::write(
+        fn_dir.join("index.js"),
+        b"export const handler = () => 'v2';",
+    )
+    .unwrap();
+    let stale_code = Command::new(env!("CARGO_BIN_EXE_gamja"))
+        .env_clear()
+        .args(base_args)
+        .arg(&file)
+        .arg("--check")
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    assert_eq!(stale_code.status.code(), Some(1));
+
+    // Missing check file exits 1.
+    let missing = Command::new(env!("CARGO_BIN_EXE_gamja"))
+        .env_clear()
+        .args(base_args)
+        .arg(&file)
+        .arg("--check")
+        .arg(dir.path().join("does-not-exist.yaml"))
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+
+    // Preview-only flags are rejected for --kind stack.
+    let bad_kind = Command::new(env!("CARGO_BIN_EXE_gamja"))
+        .env_clear()
+        .args([
+            "stack", "export", "--format", "k8s", "--branch", "pr-42", "-f",
+        ])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert_eq!(bad_kind.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_kind.stderr).contains("--kind preview"),
+        "{}",
+        String::from_utf8_lossy(&bad_kind.stderr)
+    );
 }
