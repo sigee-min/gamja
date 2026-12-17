@@ -134,7 +134,7 @@ impl PlatformTableEnsurePort for MicroStoreTableRouter {
             let mut ensured = Vec::with_capacity(req.tables.len());
             for spec in &req.tables {
                 if let Some(found) = local.get(&spec.name) {
-                    self.fence_table(found.id, None)?;
+                    self.platform_range(found.id, None)?;
                     let eng = self.engine_for_table(found.id)?;
                     let name = TableName::parse(&spec.name)?;
                     if &eng.get_table_schema_by_name(&name)? != found {
