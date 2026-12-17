@@ -32,7 +32,7 @@ pki = { path = "../pki" }
 sqs = { path = "../sqs" }
 table = { path = "../table" }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
 volume = { path = "../volume", features = ["test-fast-sync"] }
 
 [lints]

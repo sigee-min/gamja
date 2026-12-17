@@ -692,29 +692,100 @@ mod tests {
         svc
     }
 
+    struct ShieldHarness {
+        shield_table: Arc<ToggleShieldTable>,
+        agent: Option<transport::ServerHandle>,
+        pool: AgentPool,
+    }
+
+    impl ShieldHarness {
+        fn start() -> Result<Self> {
+            let shield_table = Arc::new(ToggleShieldTable::default());
+            let mtls = test_mtls()?;
+            let agent = start_multiplex_tls(
+                ServerConfig::mtls(std::net::SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    0,
+                ))),
+                MultiplexServices::default()
+                    .with_table(mount_shield_table(Arc::clone(&shield_table))),
+                &mtls.srv_cert,
+                &mtls.srv_key,
+                &mtls.ca,
+            )?;
+            let pool = AgentPool::direct(
+                AgentEndpoint::direct(agent.address()),
+                AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
+            )?;
+            Ok(Self {
+                shield_table,
+                agent: Some(agent),
+                pool,
+            })
+        }
+
+        fn ensure_table_id(&self) -> Result<contracts::table::TableId> {
+            Ok(self
+                .shield_table
+                .inner
+                .ensure_platform_tables(&EnsurePlatformTablesRequest {
+                    tables: vec![shield_quarantine_spec()],
+                })?
+                .tables[0]
+                .table_id)
+        }
+
+        fn put_record(
+            &self,
+            tid: contracts::table::TableId,
+            rec: &QuarantinedPrincipal,
+            ttl_secs: Option<u64>,
+        ) -> Result<()> {
+            self.shield_table
+                .inner
+                .transact_write(&put_quarantine_record_transact(tid, rec, ttl_secs)?)?;
+            Ok(())
+        }
+
+        fn sync_quarantine_at(
+            &self,
+            tracker: &SecuritySyncTracker,
+            now_ms: u64,
+            quarantine: &QuarantineSet,
+            apply_calls: Option<&AtomicUsize>,
+        ) -> (SecuritySyncStatus, Result<()>) {
+            sync_security_state_tracked_at(
+                tracker,
+                &self.pool,
+                now_ms,
+                |records| {
+                    if let Some(counter) = apply_calls {
+                        counter.fetch_add(1, Ordering::AcqRel);
+                    }
+                    quarantine.replace_list(records)
+                },
+                || Ok(()),
+                || Ok(()),
+            )
+        }
+    }
+
+    impl Drop for ShieldHarness {
+        fn drop(&mut self) {
+            if let Some(agent) = self.agent.take() {
+                let _ = agent.shutdown();
+            }
+        }
+    }
+
     #[test]
     fn sync_security_state_updates_and_preserves_state_resiliently() -> Result<()> {
-        let shield_table = Arc::new(ToggleShieldTable::default());
-        let mtls = test_mtls()?;
-        let agent = start_multiplex_tls(
-            ServerConfig::mtls(std::net::SocketAddr::from((
-                std::net::Ipv4Addr::LOCALHOST,
-                0,
-            ))),
-            MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
-            &mtls.srv_cert,
-            &mtls.srv_key,
-            &mtls.ca,
-        )?;
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(agent.address()),
-            AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
-        )?;
+        let h = ShieldHarness::start()?;
         let quarantine = QuarantineSet::new();
 
         // 1. Absent quarantine table is a clean no-op.
         sync_security_state(
-            &pool,
+            &h.pool,
             |records| quarantine.replace_list(records),
             || Ok(()),
             || Ok(()),
@@ -723,11 +794,12 @@ mod tests {
 
         // 2. Populated quarantine row updates target via sync_security_state and revocation hook runs.
         let payload = br#"[{"principal_id":"alice","reason":"ransomware","worm_lock_id":null,"incident_id":"inc-gk-1","quarantined_at_ms":10,"quarantined_by":"controller"}]"#;
-        shield_table.set_quarantine_list(serde_json::from_slice(payload).unwrap())?;
+        h.shield_table
+            .set_quarantine_list(serde_json::from_slice(payload).unwrap())?;
 
         let revocations = AtomicUsize::new(0);
         sync_security_state(
-            &pool,
+            &h.pool,
             |records| quarantine.replace_list(records),
             || {
                 revocations.fetch_add(1, Ordering::AcqRel);
@@ -739,9 +811,9 @@ mod tests {
         assert_eq!(revocations.load(Ordering::Acquire), 1);
 
         // 3. Transient quarantine failure preserves last-known quarantine AND still runs revocation.
-        shield_table.fail_queries.store(true, Ordering::Release);
+        h.shield_table.fail_queries.store(true, Ordering::Release);
         let err = sync_security_state(
-            &pool,
+            &h.pool,
             |records| quarantine.replace_list(records),
             || {
                 revocations.fetch_add(1, Ordering::AcqRel);
@@ -754,18 +826,16 @@ mod tests {
         assert_eq!(revocations.load(Ordering::Acquire), 2);
 
         // 4. Revocation failure still lets quarantine update succeed and returns Err.
-        shield_table.set_quarantine_list(Vec::new())?;
-        shield_table.fail_queries.store(false, Ordering::Release);
+        h.shield_table.set_quarantine_list(Vec::new())?;
+        h.shield_table.fail_queries.store(false, Ordering::Release);
         let rev_err = sync_security_state(
-            &pool,
+            &h.pool,
             |records| quarantine.replace_list(records),
             || Err(Error::backend_message("transient identity state failure")),
             || Ok(()),
         );
         assert!(rev_err.is_err());
         assert!(!quarantine.is_quarantined("alice"));
-
-        agent.shutdown()?;
         Ok(())
     }
 
@@ -780,33 +850,19 @@ mod tests {
         assert!(!tracker.is_stale(130_000, DEFAULT_SECURITY_MAX_STALENESS_MS));
         assert!(tracker.is_stale(130_001, DEFAULT_SECURITY_MAX_STALENESS_MS));
 
-        let shield_table = Arc::new(ToggleShieldTable::default());
-        let mtls = test_mtls()?;
-        let agent = start_multiplex_tls(
-            ServerConfig::mtls(std::net::SocketAddr::from((
-                std::net::Ipv4Addr::LOCALHOST,
-                0,
-            ))),
-            MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
-            &mtls.srv_cert,
-            &mtls.srv_key,
-            &mtls.ca,
-        )?;
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(agent.address()),
-            AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
-        )?;
+        let h = ShieldHarness::start()?;
         let payload = br#"[{"principal_id":"bob","reason":"anomaly","worm_lock_id":null,"incident_id":"inc-gk-2","quarantined_at_ms":1,"quarantined_by":"controller"}]"#;
-        shield_table.set_quarantine_list(serde_json::from_slice(payload).unwrap())?;
+        h.shield_table
+            .set_quarantine_list(serde_json::from_slice(payload).unwrap())?;
         let quarantine = QuarantineSet::new();
         let revocations = AtomicUsize::new(0);
         let authz_syncs = AtomicUsize::new(0);
 
         // Fail quarantine load: revocation and authz_epoch still execute unconditionally.
-        shield_table.fail_queries.store(true, Ordering::Release);
+        h.shield_table.fail_queries.store(true, Ordering::Release);
         let (status, err) = sync_security_state_tracked(
             &tracker,
-            &pool,
+            &h.pool,
             |records| quarantine.replace_list(records),
             || {
                 revocations.fetch_add(1, Ordering::AcqRel);
@@ -827,9 +883,9 @@ mod tests {
         assert_eq!(tracker.last_sync_at_ms(), 10_000);
 
         // Fail authz_epoch: quarantine still updates cleanly.
-        shield_table.fail_queries.store(false, Ordering::Release);
+        h.shield_table.fail_queries.store(false, Ordering::Release);
         let err = sync_security_state(
-            &pool,
+            &h.pool,
             |records| quarantine.replace_list(records),
             || {
                 revocations.fetch_add(1, Ordering::AcqRel);
@@ -848,7 +904,7 @@ mod tests {
         // All succeed -> tracker updates timestamp.
         let (status, ok) = sync_security_state_tracked(
             &tracker,
-            &pool,
+            &h.pool,
             |records| quarantine.replace_list(records),
             || {
                 revocations.fetch_add(1, Ordering::AcqRel);
@@ -862,74 +918,32 @@ mod tests {
         ok?;
         assert!(status.all_ok());
         assert!(tracker.last_sync_at_ms() >= 10_000);
-
-        agent.shutdown()?;
         Ok(())
     }
 
     #[test]
     fn sync_quarantine_uses_indexed_binary_codec_filters_expired_and_rejects_legacy_json()
     -> Result<()> {
-        let shield_table = Arc::new(ToggleShieldTable::default());
-        let mtls = test_mtls()?;
-        let agent = start_multiplex_tls(
-            ServerConfig::mtls(std::net::SocketAddr::from((
-                std::net::Ipv4Addr::LOCALHOST,
-                0,
-            ))),
-            MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
-            &mtls.srv_cert,
-            &mtls.srv_key,
-            &mtls.ca,
-        )?;
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(agent.address()),
-            AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
-        )?;
-        let tid = shield_table
-            .inner
-            .ensure_platform_tables(&EnsurePlatformTablesRequest {
-                tables: vec![shield_quarantine_spec()],
-            })?
-            .tables[0]
-            .table_id;
+        let h = ShieldHarness::start()?;
+        let tid = h.ensure_table_id()?;
 
-        let active = QuarantinedPrincipal {
-            target: contracts::security_shield::QuarantineTarget {
-                principal_id: "active-user".into(),
-                reason: "ransomware".into(),
-                worm_lock_id: None,
-            },
-            incident_id: "inc-active".into(),
-            quarantined_at_ms: 100,
-            quarantined_by: "controller".into(),
-        };
-        let expired = QuarantinedPrincipal {
-            target: contracts::security_shield::QuarantineTarget {
-                principal_id: "expired-user".into(),
-                reason: "old".into(),
-                worm_lock_id: None,
-            },
-            incident_id: "inc-expired".into(),
-            quarantined_at_ms: 50,
-            quarantined_by: "controller".into(),
-        };
-        shield_table.inner.put_item(&PutItemReq {
-            table_id: tid,
-            item: quarantine_record_item(&active, Some(now_secs().saturating_add(3600)))?,
-            condition: None,
-            return_values: contracts::table::ReturnValues::None,
-        })?;
-        shield_table.inner.put_item(&PutItemReq {
-            table_id: tid,
-            item: quarantine_record_item(&expired, Some(1))?,
-            condition: None,
-            return_values: contracts::table::ReturnValues::None,
-        })?;
+        let active = sample_quarantine("active-user", "inc-active");
+        let expired = sample_quarantine("expired-user", "inc-expired");
+        for (rec, ttl) in [
+            (&active, Some(now_secs().saturating_add(3600))),
+            (&expired, Some(1)),
+        ] {
+            h.shield_table.inner.put_item(&PutItemReq {
+                table_id: tid,
+                item: quarantine_record_item(rec, ttl)?,
+                condition: None,
+                return_values: contracts::table::ReturnValues::None,
+            })?;
+        }
 
         let quarantine = QuarantineSet::new();
         sync_security_state(
-            &pool,
+            &h.pool,
             |records| quarantine.replace_list(records),
             || Ok(()),
             || Ok(()),
@@ -938,7 +952,7 @@ mod tests {
         assert!(!quarantine.is_quarantined("expired-user"));
 
         // Legacy JSON row payload must fail closed with Error::Corruption(_).
-        shield_table.inner.put_item(&PutItemReq {
+        h.shield_table.inner.put_item(&PutItemReq {
             table_id: tid,
             item: BTreeMap::from([
                 (
@@ -958,7 +972,7 @@ mod tests {
             return_values: contracts::table::ReturnValues::None,
         })?;
         let err = sync_security_state(
-            &pool,
+            &h.pool,
             |records| quarantine.replace_list(records),
             || Ok(()),
             || Ok(()),
@@ -969,8 +983,6 @@ mod tests {
             "expected Corruption for legacy JSON quarantine row, got {err:?}"
         );
         assert!(quarantine.is_quarantined("active-user"));
-
-        agent.shutdown()?;
         Ok(())
     }
 
@@ -990,35 +1002,12 @@ mod tests {
     #[test]
     fn sync_quarantine_multi_page_record_and_byte_overflow_fails_closed_preserving_last_known_set()
     -> Result<()> {
-        let shield_table = Arc::new(ToggleShieldTable::default());
-        let mtls = test_mtls()?;
-        let agent = start_multiplex_tls(
-            ServerConfig::mtls(std::net::SocketAddr::from((
-                std::net::Ipv4Addr::LOCALHOST,
-                0,
-            ))),
-            MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
-            &mtls.srv_cert,
-            &mtls.srv_key,
-            &mtls.ca,
-        )?;
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(agent.address()),
-            AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
-        )?;
-        let tid = shield_table
-            .inner
-            .ensure_platform_tables(&EnsurePlatformTablesRequest {
-                tables: vec![shield_quarantine_spec()],
-            })?
-            .tables[0]
-            .table_id;
+        let h = ShieldHarness::start()?;
+        let tid = h.ensure_table_id()?;
 
         // Seed initial valid quarantine state ("keep-alice").
         let keep_alice = sample_quarantine("keep-alice", "inc-keep");
-        shield_table
-            .inner
-            .transact_write(&put_quarantine_record_transact(tid, &keep_alice, None)?)?;
+        h.put_record(tid, &keep_alice, None)?;
         let quarantine = QuarantineSet::new();
         let rec_tracker = SecuritySyncTracker::with_default_staleness(10_000)
             .with_quarantine_budget(QuarantineSyncBudget {
@@ -1026,44 +1015,26 @@ mod tests {
                 max_bytes: MAX_QUARANTINE_BYTES,
                 ..QuarantineSyncBudget::default()
             });
-        let (status, res) = sync_security_state_tracked_at(
-            &rec_tracker,
-            &pool,
-            20_000,
-            |records| quarantine.replace_list(records),
-            || Ok(()),
-            || Ok(()),
-        );
+        let (status, res) = h.sync_quarantine_at(&rec_tracker, 20_000, &quarantine, None);
         res?;
         assert!(status.all_ok());
         assert!(quarantine.is_quarantined("keep-alice"));
         assert_eq!(rec_tracker.last_sync_at_ms(), 20_000);
 
         // Populate 6 more active records (7 total across 4 pages at 2 items/page) to force multi-page pagination.
-        shield_table.max_page_size.store(2, Ordering::Release);
+        h.shield_table.max_page_size.store(2, Ordering::Release);
         let page1_bytes = encode_quarantined_principal(&keep_alice)?.len()
             + encode_quarantined_principal(&sample_quarantine("p-01", "inc-01"))?.len();
         for idx in 1..=6 {
             let rec = sample_quarantine(&format!("p-{idx:02}"), &format!("inc-{idx:02}"));
-            shield_table
-                .inner
-                .transact_write(&put_quarantine_record_transact(tid, &rec, None)?)?;
+            h.put_record(tid, &rec, None)?;
         }
 
         // 1. Multi-page record-count overflow: max_records=3 stops on page 2 (never reads page 3).
-        shield_table.query_calls.store(0, Ordering::Release);
+        h.shield_table.query_calls.store(0, Ordering::Release);
         let apply_calls = AtomicUsize::new(0);
-        let (status, err) = sync_security_state_tracked_at(
-            &rec_tracker,
-            &pool,
-            30_000,
-            |records| {
-                apply_calls.fetch_add(1, Ordering::AcqRel);
-                quarantine.replace_list(records)
-            },
-            || Ok(()),
-            || Ok(()),
-        );
+        let (status, err) =
+            h.sync_quarantine_at(&rec_tracker, 30_000, &quarantine, Some(&apply_calls));
         assert!(
             matches!(err, Err(Error::ResourceExhausted(_))),
             "expected ResourceExhausted on record overflow, got {err:?}"
@@ -1071,7 +1042,7 @@ mod tests {
         assert!(!status.quarantine_ok && !status.all_ok());
         assert_eq!(apply_calls.load(Ordering::Acquire), 0);
         assert_eq!(
-            shield_table.query_calls.load(Ordering::Acquire),
+            h.shield_table.query_calls.load(Ordering::Acquire),
             2,
             "pagination must stop immediately on the overflowing page"
         );
@@ -1086,18 +1057,9 @@ mod tests {
                 max_bytes: page1_bytes + 1,
                 ..QuarantineSyncBudget::default()
             });
-        shield_table.query_calls.store(0, Ordering::Release);
-        let (status, err) = sync_security_state_tracked_at(
-            &byte_tracker,
-            &pool,
-            40_000,
-            |records| {
-                apply_calls.fetch_add(1, Ordering::AcqRel);
-                quarantine.replace_list(records)
-            },
-            || Ok(()),
-            || Ok(()),
-        );
+        h.shield_table.query_calls.store(0, Ordering::Release);
+        let (status, err) =
+            h.sync_quarantine_at(&byte_tracker, 40_000, &quarantine, Some(&apply_calls));
         assert!(
             matches!(err, Err(Error::ResourceExhausted(_))),
             "expected ResourceExhausted on byte overflow, got {err:?}"
@@ -1105,72 +1067,30 @@ mod tests {
         assert!(!status.quarantine_ok && !status.all_ok());
         assert_eq!(apply_calls.load(Ordering::Acquire), 0);
         assert_eq!(
-            shield_table.query_calls.load(Ordering::Acquire),
+            h.shield_table.query_calls.load(Ordering::Acquire),
             2,
             "byte overflow must stop immediately on page 2"
         );
         assert!(quarantine.is_quarantined("keep-alice"));
         assert!(!quarantine.is_quarantined("p-01"));
         assert_eq!(byte_tracker.last_sync_at_ms(), 15_000);
-
-        agent.shutdown()?;
         Ok(())
     }
 
     #[test]
     fn sync_quarantine_skips_unchanged_rebuilds_and_handles_ttl_expiry_and_updates() -> Result<()> {
-        let shield_table = Arc::new(ToggleShieldTable::default());
-        let mtls = test_mtls()?;
-        let agent = start_multiplex_tls(
-            ServerConfig::mtls(std::net::SocketAddr::from((
-                std::net::Ipv4Addr::LOCALHOST,
-                0,
-            ))),
-            MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
-            &mtls.srv_cert,
-            &mtls.srv_key,
-            &mtls.ca,
-        )?;
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(agent.address()),
-            AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
-        )?;
-        let tid = shield_table
-            .inner
-            .ensure_platform_tables(&EnsurePlatformTablesRequest {
-                tables: vec![shield_quarantine_spec()],
-            })?
-            .tables[0]
-            .table_id;
+        let h = ShieldHarness::start()?;
+        let tid = h.ensure_table_id()?;
 
-        let ttl_user = sample_quarantine("ttl-user", "inc-ttl");
-        let perm_user = sample_quarantine("perm-user", "inc-perm");
-        shield_table
-            .inner
-            .transact_write(&put_quarantine_record_transact(
-                tid,
-                &ttl_user,
-                Some(2_000),
-            )?)?;
-        shield_table
-            .inner
-            .transact_write(&put_quarantine_record_transact(tid, &perm_user, None)?)?;
+        h.put_record(tid, &sample_quarantine("ttl-user", "inc-ttl"), Some(2_000))?;
+        h.put_record(tid, &sample_quarantine("perm-user", "inc-perm"), None)?;
 
         let quarantine = QuarantineSet::new();
         let tracker = SecuritySyncTracker::with_default_staleness(900_000);
         let apply_calls = AtomicUsize::new(0);
         let run_at = |now_secs: u64| -> Result<()> {
-            let (status, res) = sync_security_state_tracked_at(
-                &tracker,
-                &pool,
-                now_secs * 1_000,
-                |records| {
-                    apply_calls.fetch_add(1, Ordering::AcqRel);
-                    quarantine.replace_list(records)
-                },
-                || Ok(()),
-                || Ok(()),
-            );
+            let (status, res) =
+                h.sync_quarantine_at(&tracker, now_secs * 1_000, &quarantine, Some(&apply_calls));
             res?;
             assert!(status.all_ok());
             Ok(())
@@ -1178,7 +1098,7 @@ mod tests {
 
         // 1. Initial sync loads both records.
         run_at(1_000)?;
-        assert_eq!(shield_table.query_calls.load(Ordering::Acquire), 1);
+        assert_eq!(h.shield_table.query_calls.load(Ordering::Acquire), 1);
         assert_eq!(apply_calls.load(Ordering::Acquire), 1);
         assert!(quarantine.is_quarantined("ttl-user"));
         assert!(quarantine.is_quarantined("perm-user"));
@@ -1186,76 +1106,50 @@ mod tests {
         // 2. Repeated unchanged syncs before TTL expiry hit the O(1) revision fast path.
         run_at(1_500)?;
         run_at(1_999)?;
-        assert_eq!(shield_table.query_calls.load(Ordering::Acquire), 1);
+        assert_eq!(h.shield_table.query_calls.load(Ordering::Acquire), 1);
         assert_eq!(apply_calls.load(Ordering::Acquire), 1);
         assert_eq!(tracker.last_sync_at_ms(), 1_999_000);
 
         // 3. Once TTL expires (with zero table writes), sync refreshes and evicts ttl-user.
         run_at(2_000)?;
-        assert_eq!(shield_table.query_calls.load(Ordering::Acquire), 2);
+        assert_eq!(h.shield_table.query_calls.load(Ordering::Acquire), 2);
         assert_eq!(apply_calls.load(Ordering::Acquire), 2);
         assert!(!quarantine.is_quarantined("ttl-user"));
         assert!(quarantine.is_quarantined("perm-user"));
 
         // 4. Subsequent unchanged sync with no remaining TTLs returns to O(1) fast path.
         run_at(2_001)?;
-        assert_eq!(shield_table.query_calls.load(Ordering::Acquire), 2);
+        assert_eq!(h.shield_table.query_calls.load(Ordering::Acquire), 2);
         assert_eq!(apply_calls.load(Ordering::Acquire), 2);
 
         // 5. Adding a new record bumps revision and is picked up promptly.
-        let new_user = sample_quarantine("new-user", "inc-new");
-        shield_table
-            .inner
-            .transact_write(&put_quarantine_record_transact(tid, &new_user, None)?)?;
+        h.put_record(tid, &sample_quarantine("new-user", "inc-new"), None)?;
         run_at(2_002)?;
-        assert_eq!(shield_table.query_calls.load(Ordering::Acquire), 3);
+        assert_eq!(h.shield_table.query_calls.load(Ordering::Acquire), 3);
         assert_eq!(apply_calls.load(Ordering::Acquire), 3);
         assert!(quarantine.is_quarantined("perm-user"));
         assert!(quarantine.is_quarantined("new-user"));
 
         // 6. Deleting a record bumps revision and removes it promptly.
-        shield_table
+        h.shield_table
             .inner
             .transact_write(&delete_quarantine_record_transact(tid, "perm-user"))?;
         run_at(2_003)?;
-        assert_eq!(shield_table.query_calls.load(Ordering::Acquire), 4);
+        assert_eq!(h.shield_table.query_calls.load(Ordering::Acquire), 4);
         assert_eq!(apply_calls.load(Ordering::Acquire), 4);
         assert!(!quarantine.is_quarantined("perm-user"));
         assert!(quarantine.is_quarantined("new-user"));
-
-        agent.shutdown()?;
         Ok(())
     }
 
     #[test]
     fn sync_quarantine_without_revision_row_skips_unchanged_rebuilds_via_digest() -> Result<()> {
-        let shield_table = Arc::new(ToggleShieldTable::default());
-        let mtls = test_mtls()?;
-        let agent = start_multiplex_tls(
-            ServerConfig::mtls(std::net::SocketAddr::from((
-                std::net::Ipv4Addr::LOCALHOST,
-                0,
-            ))),
-            MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
-            &mtls.srv_cert,
-            &mtls.srv_key,
-            &mtls.ca,
-        )?;
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(agent.address()),
-            AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
-        )?;
-        let tid = shield_table
-            .inner
-            .ensure_platform_tables(&EnsurePlatformTablesRequest {
-                tables: vec![shield_quarantine_spec()],
-            })?
-            .tables[0]
-            .table_id;
+        let h = ShieldHarness::start()?;
+        let tid = h.ensure_table_id()?;
 
         // Direct put_item without revision row still skips rebuilds on unchanged snapshots.
         let rec = sample_quarantine("direct-user", "inc-direct");
-        shield_table.inner.put_item(&PutItemReq {
+        h.shield_table.inner.put_item(&PutItemReq {
             table_id: tid,
             item: quarantine_record_item(&rec, None)?,
             condition: None,
@@ -1266,17 +1160,8 @@ mod tests {
         let apply_calls = AtomicUsize::new(0);
 
         for tick_ms in [2_000, 3_000, 4_000] {
-            let (status, res) = sync_security_state_tracked_at(
-                &tracker,
-                &pool,
-                tick_ms,
-                |records| {
-                    apply_calls.fetch_add(1, Ordering::AcqRel);
-                    quarantine.replace_list(records)
-                },
-                || Ok(()),
-                || Ok(()),
-            );
+            let (status, res) =
+                h.sync_quarantine_at(&tracker, tick_ms, &quarantine, Some(&apply_calls));
             res?;
             assert!(status.all_ok());
         }
@@ -1284,96 +1169,48 @@ mod tests {
         assert!(quarantine.is_quarantined("direct-user"));
 
         // Direct delete_item changes the digest and updates QuarantineSet.
-        shield_table.inner.delete_item(&DeleteItemReq {
+        h.shield_table.inner.delete_item(&DeleteItemReq {
             table_id: tid,
             key: quarantine_record_key("direct-user"),
             condition: None,
             return_values: contracts::table::ReturnValues::None,
         })?;
-        let (status, res) = sync_security_state_tracked_at(
-            &tracker,
-            &pool,
-            5_000,
-            |records| {
-                apply_calls.fetch_add(1, Ordering::AcqRel);
-                quarantine.replace_list(records)
-            },
-            || Ok(()),
-            || Ok(()),
-        );
+        let (status, res) = h.sync_quarantine_at(&tracker, 5_000, &quarantine, Some(&apply_calls));
         res?;
         assert!(status.all_ok());
         assert_eq!(apply_calls.load(Ordering::Acquire), 2);
         assert!(!quarantine.is_quarantined("direct-user"));
-
-        agent.shutdown()?;
         Ok(())
     }
 
     #[test]
     fn sync_quarantine_uses_authoritative_reads_and_rejects_mid_scan_revision_change() -> Result<()>
     {
-        let shield_table = Arc::new(ToggleShieldTable::default());
-        let mtls = test_mtls()?;
-        let agent = start_multiplex_tls(
-            ServerConfig::mtls(std::net::SocketAddr::from((
-                std::net::Ipv4Addr::LOCALHOST,
-                0,
-            ))),
-            MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
-            &mtls.srv_cert,
-            &mtls.srv_key,
-            &mtls.ca,
-        )?;
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(agent.address()),
-            AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
-        )?;
-        let tid = shield_table
-            .inner
-            .ensure_platform_tables(&EnsurePlatformTablesRequest {
-                tables: vec![shield_quarantine_spec()],
-            })?
-            .tables[0]
-            .table_id;
+        let h = ShieldHarness::start()?;
+        let tid = h.ensure_table_id()?;
 
         // 1. Seed initial valid state ("keep-alice") and establish cached revision 1.
-        shield_table
-            .inner
-            .transact_write(&put_quarantine_record_transact(
-                tid,
-                &sample_quarantine("keep-alice", "inc-keep"),
-                None,
-            )?)?;
+        h.put_record(tid, &sample_quarantine("keep-alice", "inc-keep"), None)?;
         let quarantine = QuarantineSet::new();
         let tracker = SecuritySyncTracker::with_default_staleness(5_000);
-        let (status, res) = sync_security_state_tracked_at(
-            &tracker,
-            &pool,
-            10_000,
-            |records| quarantine.replace_list(records),
-            || Ok(()),
-            || Ok(()),
-        );
+        let (status, res) = h.sync_quarantine_at(&tracker, 10_000, &quarantine, None);
         res?;
         assert!(status.all_ok());
         assert!(quarantine.is_quarantined("keep-alice"));
-        assert!(!shield_table.saw_non_consistent_read.load(Ordering::Acquire));
+        assert!(
+            !h.shield_table
+                .saw_non_consistent_read
+                .load(Ordering::Acquire)
+        );
 
         // 2. Commit p-01 and p-02 (rev 3) and force 1-row pages; inject a concurrent write (p-03, rev 4)
         //    after page 1 so the paginated scan is torn across revisions.
         for (p, inc) in [("p-01", "inc-01"), ("p-02", "inc-02")] {
-            shield_table
-                .inner
-                .transact_write(&put_quarantine_record_transact(
-                    tid,
-                    &sample_quarantine(p, inc),
-                    None,
-                )?)?;
+            h.put_record(tid, &sample_quarantine(p, inc), None)?;
         }
-        shield_table.max_page_size.store(1, Ordering::Release);
-        shield_table.query_calls.store(0, Ordering::Release);
-        *shield_table.on_query_hook.lock() = Some(Box::new(move |inner, call_no| {
+        h.shield_table.max_page_size.store(1, Ordering::Release);
+        h.shield_table.query_calls.store(0, Ordering::Release);
+        *h.shield_table.on_query_hook.lock() = Some(Box::new(move |inner, call_no| {
             if call_no == 1 {
                 let _ = inner.transact_write(
                     &put_quarantine_record_transact(
@@ -1387,17 +1224,7 @@ mod tests {
         }));
 
         let apply_calls = AtomicUsize::new(0);
-        let (status, err) = sync_security_state_tracked_at(
-            &tracker,
-            &pool,
-            20_000,
-            |records| {
-                apply_calls.fetch_add(1, Ordering::AcqRel);
-                quarantine.replace_list(records)
-            },
-            || Ok(()),
-            || Ok(()),
-        );
+        let (status, err) = h.sync_quarantine_at(&tracker, 20_000, &quarantine, Some(&apply_calls));
         assert!(
             matches!(err, Err(Error::Conflict(_))),
             "expected Conflict when revision changes mid-scan, got {err:?}"
@@ -1410,18 +1237,8 @@ mod tests {
         assert_eq!(tracker.last_sync_at_ms(), 10_000);
 
         // 3. Subsequent sync with stable revision 4 applies the complete authoritative snapshot.
-        *shield_table.on_query_hook.lock() = None;
-        let (status, res) = sync_security_state_tracked_at(
-            &tracker,
-            &pool,
-            30_000,
-            |records| {
-                apply_calls.fetch_add(1, Ordering::AcqRel);
-                quarantine.replace_list(records)
-            },
-            || Ok(()),
-            || Ok(()),
-        );
+        *h.shield_table.on_query_hook.lock() = None;
+        let (status, res) = h.sync_quarantine_at(&tracker, 30_000, &quarantine, Some(&apply_calls));
         res?;
         assert!(status.all_ok());
         assert_eq!(apply_calls.load(Ordering::Acquire), 1);
@@ -1430,127 +1247,68 @@ mod tests {
         }
         assert_eq!(tracker.last_sync_at_ms(), 30_000);
         assert!(
-            !shield_table.saw_non_consistent_read.load(Ordering::Acquire),
+            !h.shield_table
+                .saw_non_consistent_read
+                .load(Ordering::Acquire),
             "every revision get_item and data query must use consistent_read=true"
         );
-
-        agent.shutdown()?;
         Ok(())
     }
 
     #[test]
     fn sync_quarantine_fails_closed_on_malformed_record_and_ttl_attributes() -> Result<()> {
-        let shield_table = Arc::new(ToggleShieldTable::default());
-        let mtls = test_mtls()?;
-        let agent = start_multiplex_tls(
-            ServerConfig::mtls(std::net::SocketAddr::from((
-                std::net::Ipv4Addr::LOCALHOST,
-                0,
-            ))),
-            MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
-            &mtls.srv_cert,
-            &mtls.srv_key,
-            &mtls.ca,
-        )?;
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(agent.address()),
-            AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
-        )?;
-        let tid = shield_table
-            .inner
-            .ensure_platform_tables(&EnsurePlatformTablesRequest {
-                tables: vec![shield_quarantine_spec()],
-            })?
-            .tables[0]
-            .table_id;
+        let h = ShieldHarness::start()?;
+        let tid = h.ensure_table_id()?;
 
-        let keep = sample_quarantine("keep-alice", "inc-keep");
-        shield_table
-            .inner
-            .transact_write(&put_quarantine_record_transact(tid, &keep, None)?)?;
+        h.put_record(tid, &sample_quarantine("keep-alice", "inc-keep"), None)?;
         let quarantine = QuarantineSet::new();
         let tracker = SecuritySyncTracker::with_default_staleness(5_000);
-        let (status, res) = sync_security_state_tracked_at(
-            &tracker,
-            &pool,
-            10_000,
-            |records| quarantine.replace_list(records),
-            || Ok(()),
-            || Ok(()),
-        );
+        let (status, res) = h.sync_quarantine_at(&tracker, 10_000, &quarantine, None);
         res?;
         assert!(status.all_ok());
         assert!(quarantine.is_quarantined("keep-alice"));
 
         let valid_raw = encode_quarantined_principal(&sample_quarantine("bad-row", "inc-bad"))?;
-        let malformed_cases: Vec<(&str, BTreeMap<String, AttributeValue>)> = vec![
-            (
-                "missing record attribute",
-                BTreeMap::from([
-                    (
-                        "scope".to_owned(),
-                        AttributeValue::S(SHIELD_QUARANTINE_SCOPE.to_owned()),
-                    ),
-                    (
-                        "principal_id".to_owned(),
-                        AttributeValue::S("bad-row".to_owned()),
-                    ),
-                ]),
-            ),
+        let bad_row = |extra: &[(&str, AttributeValue)]| {
+            let mut item = BTreeMap::from([
+                (
+                    "scope".to_owned(),
+                    AttributeValue::S(SHIELD_QUARANTINE_SCOPE.to_owned()),
+                ),
+                (
+                    "principal_id".to_owned(),
+                    AttributeValue::S("bad-row".to_owned()),
+                ),
+            ]);
+            for (k, v) in extra {
+                item.insert((*k).to_owned(), v.clone());
+            }
+            item
+        };
+        let malformed_cases = [
+            ("missing record attribute", bad_row(&[])),
             (
                 "wrong-type record attribute",
-                BTreeMap::from([
-                    (
-                        "scope".to_owned(),
-                        AttributeValue::S(SHIELD_QUARANTINE_SCOPE.to_owned()),
-                    ),
-                    (
-                        "principal_id".to_owned(),
-                        AttributeValue::S("bad-row".to_owned()),
-                    ),
-                    (
-                        "record".to_owned(),
-                        AttributeValue::S("not-binary".to_owned()),
-                    ),
-                ]),
+                bad_row(&[("record", AttributeValue::S("not-binary".to_owned()))]),
             ),
             (
                 "wrong-type ttl_secs attribute",
-                BTreeMap::from([
-                    (
-                        "scope".to_owned(),
-                        AttributeValue::S(SHIELD_QUARANTINE_SCOPE.to_owned()),
-                    ),
-                    (
-                        "principal_id".to_owned(),
-                        AttributeValue::S("bad-row".to_owned()),
-                    ),
-                    ("record".to_owned(), AttributeValue::B(valid_raw.clone())),
-                    (
-                        "ttl_secs".to_owned(),
-                        AttributeValue::S("9999999999".to_owned()),
-                    ),
+                bad_row(&[
+                    ("record", AttributeValue::B(valid_raw.clone())),
+                    ("ttl_secs", AttributeValue::S("9999999999".to_owned())),
                 ]),
             ),
             (
                 "unparseable numeric ttl_secs attribute",
-                BTreeMap::from([
-                    (
-                        "scope".to_owned(),
-                        AttributeValue::S(SHIELD_QUARANTINE_SCOPE.to_owned()),
-                    ),
-                    (
-                        "principal_id".to_owned(),
-                        AttributeValue::S("bad-row".to_owned()),
-                    ),
-                    ("record".to_owned(), AttributeValue::B(valid_raw)),
-                    ("ttl_secs".to_owned(), AttributeValue::N("-5".to_owned())),
+                bad_row(&[
+                    ("record", AttributeValue::B(valid_raw)),
+                    ("ttl_secs", AttributeValue::N("-5".to_owned())),
                 ]),
             ),
         ];
 
         for (label, bad_item) in malformed_cases {
-            shield_table.inner.transact_write(&TransactWriteReq {
+            h.shield_table.inner.transact_write(&TransactWriteReq {
                 items: vec![
                     contracts::table::TransactWriteAction::Put {
                         table_id: tid,
@@ -1563,17 +1321,8 @@ mod tests {
                 client_request_token: None,
             })?;
             let apply_calls = AtomicUsize::new(0);
-            let (status, err) = sync_security_state_tracked_at(
-                &tracker,
-                &pool,
-                20_000,
-                |records| {
-                    apply_calls.fetch_add(1, Ordering::AcqRel);
-                    quarantine.replace_list(records)
-                },
-                || Ok(()),
-                || Ok(()),
-            );
+            let (status, err) =
+                h.sync_quarantine_at(&tracker, 20_000, &quarantine, Some(&apply_calls));
             assert!(
                 matches!(err, Err(Error::Corruption(_))),
                 "{label}: expected Corruption, got {err:?}"
@@ -1586,60 +1335,24 @@ mod tests {
         }
 
         // Removing the malformed row allows sync to succeed cleanly again.
-        shield_table
+        h.shield_table
             .inner
             .transact_write(&delete_quarantine_record_transact(tid, "bad-row"))?;
-        let (status, res) = sync_security_state_tracked_at(
-            &tracker,
-            &pool,
-            30_000,
-            |records| quarantine.replace_list(records),
-            || Ok(()),
-            || Ok(()),
-        );
+        let (status, res) = h.sync_quarantine_at(&tracker, 30_000, &quarantine, None);
         res?;
         assert!(status.all_ok());
         assert!(quarantine.is_quarantined("keep-alice"));
         assert_eq!(tracker.last_sync_at_ms(), 30_000);
-
-        agent.shutdown()?;
         Ok(())
     }
 
     #[test]
     fn sync_quarantine_enforces_scanned_row_and_page_budgets_on_expired_rows() -> Result<()> {
-        let shield_table = Arc::new(ToggleShieldTable::default());
-        let mtls = test_mtls()?;
-        let agent = start_multiplex_tls(
-            ServerConfig::mtls(std::net::SocketAddr::from((
-                std::net::Ipv4Addr::LOCALHOST,
-                0,
-            ))),
-            MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
-            &mtls.srv_cert,
-            &mtls.srv_key,
-            &mtls.ca,
-        )?;
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(agent.address()),
-            AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
-        )?;
-        let tid = shield_table
-            .inner
-            .ensure_platform_tables(&EnsurePlatformTablesRequest {
-                tables: vec![shield_quarantine_spec()],
-            })?
-            .tables[0]
-            .table_id;
+        let h = ShieldHarness::start()?;
+        let tid = h.ensure_table_id()?;
 
         // Seed 1 active record ("keep-alice").
-        shield_table
-            .inner
-            .transact_write(&put_quarantine_record_transact(
-                tid,
-                &sample_quarantine("keep-alice", "inc-keep"),
-                None,
-            )?)?;
+        h.put_record(tid, &sample_quarantine("keep-alice", "inc-keep"), None)?;
         let quarantine = QuarantineSet::new();
         let row_tracker = SecuritySyncTracker::with_default_staleness(5_000)
             .with_quarantine_budget(QuarantineSyncBudget {
@@ -1648,49 +1361,31 @@ mod tests {
                 max_scanned_rows: 5,
                 max_scan_pages: 100,
             });
-        let (status, res) = sync_security_state_tracked_at(
-            &row_tracker,
-            &pool,
-            10_000,
-            |records| quarantine.replace_list(records),
-            || Ok(()),
-            || Ok(()),
-        );
+        let (status, res) = h.sync_quarantine_at(&row_tracker, 10_000, &quarantine, None);
         res?;
         assert!(status.all_ok());
         assert!(quarantine.is_quarantined("keep-alice"));
 
         // Populate 8 expired rows (ttl_secs = 1) at 2 rows/page so retained count stays 1,
         // while total scanned rows = 9 across 5 pages.
-        shield_table.max_page_size.store(2, Ordering::Release);
+        h.shield_table.max_page_size.store(2, Ordering::Release);
         for idx in 1..=8 {
             let rec = sample_quarantine(&format!("exp-{idx:02}"), &format!("inc-exp-{idx:02}"));
-            shield_table
-                .inner
-                .transact_write(&put_quarantine_record_transact(tid, &rec, Some(1))?)?;
+            h.put_record(tid, &rec, Some(1))?;
         }
 
         // 1. Scanned-row budget (5) stops immediately on page 3 even though rows are expired.
-        shield_table.query_calls.store(0, Ordering::Release);
+        h.shield_table.query_calls.store(0, Ordering::Release);
         let apply_calls = AtomicUsize::new(0);
-        let (status, err) = sync_security_state_tracked_at(
-            &row_tracker,
-            &pool,
-            20_000,
-            |records| {
-                apply_calls.fetch_add(1, Ordering::AcqRel);
-                quarantine.replace_list(records)
-            },
-            || Ok(()),
-            || Ok(()),
-        );
+        let (status, err) =
+            h.sync_quarantine_at(&row_tracker, 20_000, &quarantine, Some(&apply_calls));
         assert!(
             matches!(err, Err(Error::ResourceExhausted(_))),
             "expected ResourceExhausted on expired-row scan budget, got {err:?}"
         );
         assert!(!status.quarantine_ok && !status.all_ok());
         assert_eq!(apply_calls.load(Ordering::Acquire), 0);
-        assert_eq!(shield_table.query_calls.load(Ordering::Acquire), 3);
+        assert_eq!(h.shield_table.query_calls.load(Ordering::Acquire), 3);
         assert!(quarantine.is_quarantined("keep-alice"));
         assert_eq!(row_tracker.last_sync_at_ms(), 10_000);
 
@@ -1702,29 +1397,18 @@ mod tests {
                 max_scanned_rows: 100,
                 max_scan_pages: 2,
             });
-        shield_table.query_calls.store(0, Ordering::Release);
-        let (status, err) = sync_security_state_tracked_at(
-            &page_tracker,
-            &pool,
-            30_000,
-            |records| {
-                apply_calls.fetch_add(1, Ordering::AcqRel);
-                quarantine.replace_list(records)
-            },
-            || Ok(()),
-            || Ok(()),
-        );
+        h.shield_table.query_calls.store(0, Ordering::Release);
+        let (status, err) =
+            h.sync_quarantine_at(&page_tracker, 30_000, &quarantine, Some(&apply_calls));
         assert!(
             matches!(err, Err(Error::ResourceExhausted(_))),
             "expected ResourceExhausted on scan-page budget, got {err:?}"
         );
         assert!(!status.quarantine_ok && !status.all_ok());
         assert_eq!(apply_calls.load(Ordering::Acquire), 0);
-        assert_eq!(shield_table.query_calls.load(Ordering::Acquire), 2);
+        assert_eq!(h.shield_table.query_calls.load(Ordering::Acquire), 2);
         assert!(quarantine.is_quarantined("keep-alice"));
         assert_eq!(page_tracker.last_sync_at_ms(), 15_000);
-
-        agent.shutdown()?;
         Ok(())
     }
 

@@ -445,90 +445,72 @@ mod tests {
         }
     }
 
+    fn check_move(
+        allowed: &[(&str, &str, &str)],
+        subtrees: &[(&str, &str, &str)],
+        path: &str,
+        target: &Node,
+    ) -> Option<http::StatusCode> {
+        let ctx = context(allowed, subtrees);
+        authorize_source_request(
+            &ctx,
+            "s1",
+            path,
+            DavMethod::Move,
+            Some(target),
+            &http::HeaderMap::new(),
+        )
+        .map(|reply| reply.status())
+    }
+
     #[test]
     fn move_file_requires_source_read_and_delete() {
-        let headers = http::HeaderMap::new();
         let file = node("file");
-
-        let delete_only = context(&[("s1", "private/secret.txt", "delete")], &[]);
-        let denied = authorize_source_request(
-            &delete_only,
-            "s1",
-            "private/secret.txt",
-            DavMethod::Move,
-            Some(&file),
-            &headers,
+        let path = "private/secret.txt";
+        assert_eq!(
+            check_move(&[("s1", path, "delete")], &[], path, &file),
+            Some(http::StatusCode::FORBIDDEN)
         );
-        assert_eq!(denied.unwrap().status(), http::StatusCode::FORBIDDEN);
-
-        let read_only = context(&[("s1", "private/secret.txt", "get")], &[]);
-        let denied = authorize_source_request(
-            &read_only,
-            "s1",
-            "private/secret.txt",
-            DavMethod::Move,
-            Some(&file),
-            &headers,
+        assert_eq!(
+            check_move(&[("s1", path, "get")], &[], path, &file),
+            Some(http::StatusCode::FORBIDDEN)
         );
-        assert_eq!(denied.unwrap().status(), http::StatusCode::FORBIDDEN);
-
-        let read_and_delete = context(
-            &[
-                ("s1", "private/secret.txt", "get"),
-                ("s1", "private/secret.txt", "delete"),
-            ],
-            &[],
-        );
-        assert!(
-            authorize_source_request(
-                &read_and_delete,
-                "s1",
-                "private/secret.txt",
-                DavMethod::Move,
-                Some(&file),
-                &headers,
-            )
-            .is_none()
+        assert_eq!(
+            check_move(
+                &[("s1", path, "get"), ("s1", path, "delete")],
+                &[],
+                path,
+                &file
+            ),
+            None
         );
     }
 
     #[test]
     fn move_directory_requires_subtree_read_list_and_delete() {
-        let headers = http::HeaderMap::new();
         let dir = node("directory");
-
-        let missing_subtree_read = context(
-            &[("s1", "private", "get"), ("s1", "private", "delete")],
-            &[("s1", "private", "delete"), ("s1", "private", "list")],
-        );
-        let denied = authorize_source_request(
-            &missing_subtree_read,
-            "s1",
-            "private",
-            DavMethod::Move,
-            Some(&dir),
-            &headers,
-        );
-        assert_eq!(denied.unwrap().status(), http::StatusCode::FORBIDDEN);
-
-        let full_subtree = context(
-            &[("s1", "private", "get"), ("s1", "private", "delete")],
-            &[
-                ("s1", "private", "get"),
-                ("s1", "private", "list"),
-                ("s1", "private", "delete"),
-            ],
-        );
-        assert!(
-            authorize_source_request(
-                &full_subtree,
-                "s1",
+        let base = [("s1", "private", "get"), ("s1", "private", "delete")];
+        assert_eq!(
+            check_move(
+                &base,
+                &[("s1", "private", "delete"), ("s1", "private", "list")],
                 "private",
-                DavMethod::Move,
-                Some(&dir),
-                &headers,
-            )
-            .is_none()
+                &dir,
+            ),
+            Some(http::StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            check_move(
+                &base,
+                &[
+                    ("s1", "private", "get"),
+                    ("s1", "private", "list"),
+                    ("s1", "private", "delete"),
+                ],
+                "private",
+                &dir,
+            ),
+            None
         );
     }
 
@@ -724,16 +706,33 @@ mod tests {
             .expect("handler should be invoked once")
     }
 
+    fn dav_request(method: &str, path: &str, depth: Option<&str>, body: &str) -> String {
+        let mut req =
+            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+        if let Some(depth) = depth {
+            req.push_str(&format!("Depth: {depth}\r\n"));
+        }
+        if !body.is_empty() || method == "PUT" {
+            req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        req
+    }
+
+    async fn reply_bytes(reply: auth::webdav::Reply) -> Bytes {
+        use http_body_util::BodyExt;
+        reply.into_body().collect().await.unwrap().to_bytes()
+    }
+
     #[tokio::test]
     async fn virtual_root_only_admits_options_and_propfind() {
-        use http_body_util::BodyExt;
-
         let unavailable = || StubStorage {
             shares: Err(Error::backend_message("catalog down")),
         };
         let options = run_handle(
             unavailable(),
-            "OPTIONS /dav HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            &dav_request("OPTIONS", "/dav", None, ""),
             &[],
         )
         .await
@@ -744,7 +743,7 @@ mod tests {
 
         let propfind = run_handle(
             unavailable(),
-            "PROPFIND /dav HTTP/1.1\r\nHost: localhost\r\nDepth: 0\r\nConnection: close\r\n\r\n",
+            &dav_request("PROPFIND", "/dav", Some("0"), ""),
             &[],
         )
         .await
@@ -755,11 +754,13 @@ mod tests {
             .iter()
             .filter(|descriptor| descriptor.root.is_none())
         {
-            let raw = format!(
-                "{} /dav HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                descriptor.name
-            );
-            let reply = run_handle(unavailable(), &raw, &[]).await.unwrap();
+            let reply = run_handle(
+                unavailable(),
+                &dav_request(descriptor.name, "/dav", None, ""),
+                &[],
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 reply.status(),
                 http::StatusCode::METHOD_NOT_ALLOWED,
@@ -768,32 +769,17 @@ mod tests {
             );
             assert!(!reply.headers().contains_key("allow"));
             assert_eq!(
-                reply
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap()
-                    .to_bytes()
-                    .as_ref(),
+                reply_bytes(reply).await.as_ref(),
                 b"mount an individual share under /dav/SHARE/"
             );
         }
         for path in ["/dav", "/dav/docs/file"] {
-            let raw =
-                format!("PATCH {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-            let reply = run_handle(unavailable(), &raw, &[]).await.unwrap();
+            let reply = run_handle(unavailable(), &dav_request("PATCH", path, None, ""), &[])
+                .await
+                .unwrap();
             assert_eq!(reply.status(), http::StatusCode::METHOD_NOT_ALLOWED);
             assert!(!reply.headers().contains_key("allow"));
-            assert_eq!(
-                reply
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap()
-                    .to_bytes()
-                    .as_ref(),
-                b"unsupported DAV method"
-            );
+            assert_eq!(reply_bytes(reply).await.as_ref(), b"unsupported DAV method");
         }
     }
 
@@ -868,9 +854,7 @@ mod tests {
             ("directory", "OPTIONS,PROPFIND,COPY,MOVE,DELETE,LOCK,UNLOCK"),
             ("missing", "OPTIONS,MKCOL,PUT,LOCK"),
         ] {
-            let raw = format!(
-                "OPTIONS /dav/docs/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-            );
+            let raw = dav_request("OPTIONS", &format!("/dav/docs/{path}"), None, "");
             let reply = run_handle(storage(), &raw, &allowed).await.unwrap();
             assert_eq!(reply.status(), http::StatusCode::OK, "{path}");
             assert_eq!(reply.headers()["allow"], expected, "{path}");
@@ -1002,16 +986,7 @@ mod tests {
     }
 
     async fn parity_reply(path: &str, depth: Option<&str>, body: &str) -> (u16, Bytes) {
-        use http_body_util::BodyExt;
-        let mut request = format!(
-            "PROPFIND {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
-            body.len()
-        );
-        if let Some(depth) = depth {
-            request.push_str(&format!("Depth: {depth}\r\n"));
-        }
-        request.push_str("\r\n");
-        request.push_str(body);
+        let request = dav_request("PROPFIND", path, depth, body);
         let allowed = [
             ("docs", "", "share"),
             ("docs", "directory/", "list"),
@@ -1020,10 +995,7 @@ mod tests {
             ("docs", "directory/child", "get"),
         ];
         match run_handle(parity_storage(), &request, &allowed).await {
-            Ok(reply) => (
-                reply.status().as_u16(),
-                reply.into_body().collect().await.unwrap().to_bytes(),
-            ),
+            Ok(reply) => (reply.status().as_u16(), reply_bytes(reply).await),
             // This is the same external status authority used by the gateway
             // for body-boundary failures before the DAV dispatcher runs.
             Err(error) => (error.http_status(), Bytes::new()),
@@ -1183,9 +1155,8 @@ mod tests {
 
     #[tokio::test]
     async fn webdav_share_discovery_distinguishes_backend_failure_from_empty_and_missing() {
-        let root_req =
-            "PROPFIND /dav HTTP/1.1\r\nHost: localhost\r\nDepth: 1\r\nConnection: close\r\n\r\n";
-        let empty_root = run_handle(StubStorage { shares: Ok(vec![]) }, root_req, &[])
+        let root_req = dav_request("PROPFIND", "/dav", Some("1"), "");
+        let empty_root = run_handle(StubStorage { shares: Ok(vec![]) }, &root_req, &[])
             .await
             .unwrap();
         assert_eq!(empty_root.status(), http::StatusCode::MULTI_STATUS);
@@ -1194,16 +1165,16 @@ mod tests {
             StubStorage {
                 shares: Err(Error::backend_message("catalog down")),
             },
-            root_req,
+            &root_req,
             &[],
         )
         .await;
         assert!(matches!(failed_root, Err(Error::Backend(_))));
 
-        let share_req = "PROPFIND /dav/docs/ HTTP/1.1\r\nHost: localhost\r\nDepth: 1\r\nConnection: close\r\n\r\n";
+        let share_req = dav_request("PROPFIND", "/dav/docs/", Some("1"), "");
         let missing_share = run_handle(
             StubStorage { shares: Ok(vec![]) },
-            share_req,
+            &share_req,
             &[("docs", "", "share")],
         )
         .await;
@@ -1213,7 +1184,7 @@ mod tests {
             StubStorage {
                 shares: Err(Error::backend_message("catalog down")),
             },
-            share_req,
+            &share_req,
             &[("docs", "", "share")],
         )
         .await;
@@ -1386,7 +1357,6 @@ mod tests {
             files::{EntryCondition, FilesPropertyPort, PropertyChange, ROOT_INODE},
             test_support::MemFiles,
         };
-        use http_body_util::BodyExt;
         use parking_lot::Mutex;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1501,17 +1471,42 @@ mod tests {
             body: &str,
             access: &[(&str, &str, &str)],
         ) -> auth::webdav::Reply {
-            let raw = format!(
-                "{method} /dav/docs/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nDepth: {depth}\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
+            let raw = dav_request(method, &format!("/dav/docs/{path}"), Some(depth), body);
             run_gateway_handle(gateway, &raw, access).await.unwrap()
         }
 
         async fn multistatus(reply: auth::webdav::Reply) -> Element {
             assert_eq!(reply.status(), StatusCode::MULTI_STATUS);
-            let body = reply.into_body().collect().await.unwrap().to_bytes();
+            let body = reply_bytes(reply).await;
             Element::parse(body.as_ref()).unwrap()
+        }
+
+        fn fixture_with_file(
+            data: &[u8],
+            props: &[(&str, &str, &str)],
+        ) -> (crate::Gateway, Arc<CountingFiles>, u64) {
+            let (gateway, files) = fixture();
+            let inode = files
+                .inner
+                .seed_file(ROOT_INODE, "file", data)
+                .unwrap()
+                .inode;
+            if !props.is_empty() {
+                files.seed_properties(ROOT_INODE, "file", props);
+            }
+            (gateway, files, inode)
+        }
+
+        async fn propfind_file(
+            gateway: &crate::Gateway,
+            files: &CountingFiles,
+            inode: u64,
+            body: &str,
+        ) -> Element {
+            let xml =
+                multistatus(send(gateway, "PROPFIND", "file", "0", body, FILE_ACCESS).await).await;
+            files.assert_reads([inode]);
+            xml
         }
 
         fn resources(xml: &Element) -> impl Iterator<Item = &Element> {
@@ -1548,15 +1543,8 @@ mod tests {
 
         #[tokio::test]
         async fn named_allprop_propname_read_one_native_record_and_preserve_xml() {
-            let (gateway, files) = fixture();
-            let inode = files
-                .inner
-                .seed_file(ROOT_INODE, "file", b"data")
-                .unwrap()
-                .inode;
-            files.seed_properties(
-                ROOT_INODE,
-                "file",
+            let (gateway, files, inode) = fixture_with_file(
+                b"data",
                 &[
                     ("urn:one", "label", "one"),
                     ("urn:two", "label", "two"),
@@ -1579,10 +1567,7 @@ mod tests {
                     1,
                 ),
             ] {
-                let xml =
-                    multistatus(send(&gateway, "PROPFIND", "file", "0", body, FILE_ACCESS).await)
-                        .await;
-                files.assert_reads([inode]);
+                let xml = propfind_file(&gateway, &files, inode, body).await;
                 let resource = resources(&xml).next().unwrap();
                 for (namespace, name, value) in [
                     ("urn:one", "label", "one"),
@@ -1617,12 +1602,7 @@ mod tests {
 
         #[tokio::test]
         async fn native_record_at_property_count_and_byte_limits_is_read_once() {
-            let (gateway, files) = fixture();
-            let inode = files
-                .inner
-                .seed_file(ROOT_INODE, "file", b"")
-                .unwrap()
-                .inode;
+            let (gateway, files, inode) = fixture_with_file(b"", &[]);
             let count = contracts::files::MAX_PROPERTY_CHANGES;
             let namespace = "urn:one";
             let names = (0..count).map(|i| format!("p{i:02}")).collect::<Vec<_>>();
@@ -1655,10 +1635,7 @@ mod tests {
             }
             body.push_str("</D:prop></D:propfind>");
 
-            let result =
-                multistatus(send(&gateway, "PROPFIND", "file", "0", &body, FILE_ACCESS).await)
-                    .await;
-            files.assert_reads([inode]);
+            let result = propfind_file(&gateway, &files, inode, &body).await;
             let resource = resources(&result).next().unwrap();
             for (name, value) in names.iter().zip(&values) {
                 assert_eq!(
@@ -1739,34 +1716,21 @@ mod tests {
 
         #[tokio::test]
         async fn failed_read_is_reused_for_this_node_but_next_request_is_fresh() {
-            let (gateway, files) = fixture();
-            let inode = files
-                .inner
-                .seed_file(ROOT_INODE, "file", b"")
-                .unwrap()
-                .inode;
-            files.seed_properties(
-                ROOT_INODE,
-                "file",
+            let (gateway, files, inode) = fixture_with_file(
+                b"",
                 &[("urn:one", "label", "one"), ("urn:two", "label", "two")],
             );
             let body = named_body(&[("urn:one", "label"), ("urn:two", "label")]);
             files.fail_next.store(true, Ordering::SeqCst);
 
-            let failed =
-                multistatus(send(&gateway, "PROPFIND", "file", "0", &body, FILE_ACCESS).await)
-                    .await;
-            files.assert_reads([inode]);
+            let failed = propfind_file(&gateway, &files, inode, &body).await;
             let resource = resources(&failed).next().unwrap();
             for ns in ["urn:one", "urn:two"] {
                 assert_eq!(property_values(resource, 404, "label", ns), [""]);
                 assert!(property_values(resource, 200, "label", ns).is_empty());
             }
 
-            let recovered =
-                multistatus(send(&gateway, "PROPFIND", "file", "0", &body, FILE_ACCESS).await)
-                    .await;
-            files.assert_reads([inode]);
+            let recovered = propfind_file(&gateway, &files, inode, &body).await;
             let resource = resources(&recovered).next().unwrap();
             assert_eq!(
                 property_values(resource, 200, "label", "urn:one"),
@@ -1780,15 +1744,8 @@ mod tests {
 
         #[tokio::test]
         async fn proppatch_and_external_version_changes_are_visible_to_next_propfind() {
-            let (gateway, files) = fixture();
-            let inode = files
-                .inner
-                .seed_file(ROOT_INODE, "file", b"")
-                .unwrap()
-                .inode;
-            files.seed_properties(
-                ROOT_INODE,
-                "file",
+            let (gateway, files, inode) = fixture_with_file(
+                b"",
                 &[
                     ("urn:one", "label", "before"),
                     ("urn:two", "label", "remove"),
@@ -1799,10 +1756,7 @@ mod tests {
                 ("urn:two", "label"),
                 ("DAV:", "getetag"),
             ]);
-            let before =
-                multistatus(send(&gateway, "PROPFIND", "file", "0", &body, FILE_ACCESS).await)
-                    .await;
-            files.assert_reads([inode]);
+            let before = propfind_file(&gateway, &files, inode, &body).await;
             let resource = resources(&before).next().unwrap();
             assert_eq!(
                 property_values(resource, 200, "label", "urn:one"),
@@ -1826,10 +1780,7 @@ mod tests {
             );
             files.assert_reads([]);
 
-            let after =
-                multistatus(send(&gateway, "PROPFIND", "file", "0", &body, FILE_ACCESS).await)
-                    .await;
-            files.assert_reads([inode]);
+            let after = propfind_file(&gateway, &files, inode, &body).await;
             let resource = resources(&after).next().unwrap();
             assert_eq!(
                 property_values(resource, 200, "label", "urn:one"),
@@ -1840,10 +1791,7 @@ mod tests {
             assert_ne!(old_etag, next_etag);
 
             files.seed_properties(ROOT_INODE, "file", &[("urn:one", "label", "external")]);
-            let external =
-                multistatus(send(&gateway, "PROPFIND", "file", "0", &body, FILE_ACCESS).await)
-                    .await;
-            files.assert_reads([inode]);
+            let external = propfind_file(&gateway, &files, inode, &body).await;
             let resource = resources(&external).next().unwrap();
             assert_eq!(
                 property_values(resource, 200, "label", "urn:one"),

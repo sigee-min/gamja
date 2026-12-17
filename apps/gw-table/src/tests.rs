@@ -466,7 +466,6 @@ async fn gateway_rejects_table_name_alias_and_empty_table_sets_before_authz() {
 }
 
 #[tokio::test]
-#[allow(clippy::disallowed_methods)]
 async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_throttled() {
     use crate::{
         coordinator_2pc::PartitionExecutor,
@@ -485,41 +484,75 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
         ListTablesReply, ListTablesRequest,
     };
 
+    #[derive(Default)]
+    struct BlockGate {
+        state: parking_lot::Mutex<(usize, usize, bool)>,
+        cvar: parking_lot::Condvar,
+    }
+    impl BlockGate {
+        fn wait(&self) {
+            let mut s = self.state.lock();
+            s.0 += 1;
+            let ticket = s.0;
+            while !s.2 && s.1 < ticket {
+                self.cvar.wait(&mut s);
+            }
+        }
+        fn entered(&self) -> usize {
+            self.state.lock().0
+        }
+        fn release_current(&self) {
+            let mut s = self.state.lock();
+            s.1 = s.0;
+            self.cvar.notify_all();
+        }
+        fn close(&self) {
+            self.state.lock().2 = true;
+            self.cvar.notify_all();
+        }
+    }
+    struct CloseOnDrop(Arc<BlockGate>);
+    impl Drop for CloseOnDrop {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+
     struct SlowWriteCluster {
         inner: Arc<MapCluster<SlowPort>>,
-        delay: Duration,
+        gate: Arc<BlockGate>,
     }
 
     #[derive(Clone)]
     struct SlowPort {
-        delay: Duration,
+        gate: Arc<BlockGate>,
     }
 
     impl TestTablePort for SlowPort {
         fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
-            std::thread::sleep(self.delay);
+            self.gate.wait();
             Ok(PutItemResp { attributes: None })
         }
         fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
-            std::thread::sleep(self.delay);
+            self.gate.wait();
             Ok(UpdateItemResp { attributes: None })
         }
         fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
-            std::thread::sleep(self.delay);
+            self.gate.wait();
             Ok(DeleteItemResp { attributes: None })
         }
         fn get_item(&self, _: &GetItemReq) -> Result<GetItemResp> {
-            std::thread::sleep(self.delay);
+            self.gate.wait();
             Ok(GetItemResp { item: None })
         }
         fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-            std::thread::sleep(self.delay);
+            self.gate.wait();
             Ok(BatchWriteResp {
                 unprocessed: vec![],
             })
         }
         fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
-            std::thread::sleep(self.delay);
+            self.gate.wait();
             Ok(TransactWriteResp { committed_at_ms: 1 })
         }
         fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
@@ -548,7 +581,7 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
             Err(Error::NotFound)
         }
         fn compact_vectors(&self, _: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-            std::thread::sleep(self.delay);
+            self.gate.wait();
             Ok(CompactVectorsResp {
                 compacted_vectors: 0,
                 segment_bytes: 0,
@@ -572,7 +605,7 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
             &self,
             _: &CreateTableRequest,
         ) -> std::result::Result<CreateTableReply, DynamoError> {
-            std::thread::sleep(self.delay);
+            self.gate.wait();
             Err(DynamoError::not_found("unreachable"))
         }
         fn describe_table(
@@ -588,7 +621,7 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
             self.inner.list_tables(req)
         }
         fn delete_table(&self, _: &str) -> std::result::Result<DeleteTableReply, DynamoError> {
-            std::thread::sleep(self.delay);
+            self.gate.wait();
             Err(DynamoError::not_found("unreachable"))
         }
     }
@@ -660,8 +693,10 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
 
     let schema = make_schema(30, "orders", false, 0, 0);
     let dir = split_dir(schema.id, 1, &[]);
+    let gate = Arc::new(BlockGate::default());
+    let _release_guard = CloseOnDrop(Arc::clone(&gate));
     let slow_port = Arc::new(SlowPort {
-        delay: Duration::from_millis(120),
+        gate: Arc::clone(&gate),
     });
     let inner = MapCluster::with_ports(
         Some(schema),
@@ -670,7 +705,7 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
     );
     let backend = Arc::new(SlowWriteCluster {
         inner,
-        delay: Duration::from_millis(120),
+        gate: Arc::clone(&gate),
     });
     let (verifier, ak, sk) = make_auth_verifier(None).await;
     let plane = gateway_kit::PlaneIsolation::new(
@@ -732,8 +767,10 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
         ),
     ];
 
-    for (target, body) in write_cases {
+    for (idx, (target, body)) in write_cases.into_iter().enumerate() {
         let (status, err) = http_post_json(addr, "/", Some(target), Some("dynamodb"), &body).await;
+        assert_eq!(gate.entered(), idx + 1, "write {target} must reach backend");
+        gate.release_current();
         assert_eq!(status, 500, "write timeout for {target} must return 500");
         assert!(
             err["__type"]
@@ -760,6 +797,8 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
         &json!({"TableName":"orders","Key":{"pk":{"S":"k1"}}}),
     )
     .await;
+    assert_eq!(gate.entered(), 8, "read must reach backend");
+    gate.release_current();
     assert_eq!(read_status, 400);
     assert!(
         read_err["__type"]

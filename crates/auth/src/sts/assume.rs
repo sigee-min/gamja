@@ -582,7 +582,14 @@ mod tests {
     const HOP3: &str = "arn:gamja:iam::root:role/hop-three";
     const DATA: &str = "arn:gamja:iam::root:role/multi-service";
 
-    fn seed_role(auth: &Authority, name: &str, trust_policy_json: &str, inline_policy_json: &str) {
+    fn seed_role_opts(
+        auth: &Authority,
+        name: &str,
+        trust_policy_json: &str,
+        inline_policy_json: &str,
+        max_session_secs: u64,
+        enabled: bool,
+    ) {
         let actor = ActorAuthority::root();
         if auth.authz_store().get_namespace("root").unwrap().is_none() {
             auth.authz_store()
@@ -608,15 +615,60 @@ mod tests {
                     attached_policies: vec![],
                     inline_policy_json: Some(inline_policy_json.into()),
                     permission_boundary: None,
-                    max_session_secs: 3600,
+                    max_session_secs,
                     allow_console_admin: false,
-                    enabled: true,
+                    enabled,
                 },
             )
             .unwrap();
     }
 
+    fn seed_role(auth: &Authority, name: &str, trust_policy_json: &str, inline_policy_json: &str) {
+        seed_role_opts(
+            auth,
+            name,
+            trust_policy_json,
+            inline_policy_json,
+            3600,
+            true,
+        );
+    }
+
+    async fn oidc_auth(with_admin: bool) -> (MockOidcIdp, Arc<Authority>) {
+        let idp = MockOidcIdp::start().await;
+        let mut cfg = loopback_cfg();
+        if with_admin {
+            cfg.providers.bootstrap_admin_password =
+                Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
+        }
+        cfg.providers.oidc = Some(idp.oidc_config());
+        let auth = Authority::new(mem_tables(), cfg).await.unwrap();
+        seed_role(
+            &auth,
+            "entry-app",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":"alice"}}}]}"#,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","sts:AssumeRole"],"Resource":"*"}]}"#,
+        );
+        (idp, auth)
+    }
+
     type Creds<'a> = (&'a str, &'a str, Option<&'a str>);
+
+    fn creds(c: &TemporaryCredentials) -> Creds<'_> {
+        (
+            c.access_key_id.as_str(),
+            c.secret_access_key.expose_secret(),
+            Some(c.session_token.as_str()),
+        )
+    }
+
+    fn assume_req<'a>(role_arn: &'a str, role_session_name: &'a str) -> AssumeRoleRequest<'a> {
+        AssumeRoleRequest {
+            role_arn,
+            role_session_name,
+            ..Default::default()
+        }
+    }
 
     async fn call_assume(
         auth: &Authority,
@@ -687,19 +739,7 @@ mod tests {
 
     #[tokio::test]
     async fn sts_assumerole_chaining_session_policy_external_id_quarantine_and_caller_id() {
-        let idp = MockOidcIdp::start().await;
-        let mut cfg = loopback_cfg();
-        cfg.providers.bootstrap_admin_password =
-            Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
-        cfg.providers.oidc = Some(idp.oidc_config());
-        let store = mem_tables();
-        let auth = Authority::new(store.clone(), cfg).await.unwrap();
-        seed_role(
-            &auth,
-            "entry-app",
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":"alice"}}}]}"#,
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","sts:AssumeRole"],"Resource":"*"}]}"#,
-        );
+        let (idp, auth) = oidc_auth(true).await;
         let hop1_trust = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:gamja:sts::root:assumed-role/entry-app/*"},"Action":"sts:AssumeRole","Condition":{"StringEquals":{"sts:ExternalId":"ext-123"}}}]}"#;
         let hop1_pol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","sts:AssumeRole"],"Resource":"*"}]}"#;
         seed_role(&auth, "hop-one", hop1_trust, hop1_pol);
@@ -747,13 +787,12 @@ mod tests {
             .await
             .unwrap();
         assert!(crate::sts::is_sts_access_key(&w0.access_key_id));
-        let (ak0, sk0, tok0) = (
-            w0.access_key_id.clone(),
-            w0.secret_access_key.expose_secret().to_owned(),
-            w0.session_token.clone(),
-        );
-        let c0 = (ak0.as_str(), sk0.as_str(), Some(tok0.as_str()));
-        let s0 = auth.signing_session(&ak0).await.unwrap().unwrap();
+        let c0 = creds(&w0);
+        let s0 = auth
+            .signing_session(&w0.access_key_id)
+            .await
+            .unwrap()
+            .unwrap();
         use contracts::iam_actions::s3 as s3_actions;
         assert!(
             s0.chain_depth() == 0
@@ -766,8 +805,8 @@ mod tests {
         );
         assert!(
             auth.authorize(
-                &ak0,
-                Some(&tok0),
+                &w0.access_key_id,
+                Some(&w0.session_token),
                 s3_actions::GET_OBJECT,
                 "arn:aws:s3:::f/r"
             )
@@ -775,8 +814,8 @@ mod tests {
             .unwrap()
                 && !auth
                     .authorize(
-                        &ak0,
-                        Some(&tok0),
+                        &w0.access_key_id,
+                        Some(&w0.session_token),
                         s3_actions::PUT_OBJECT,
                         "arn:aws:s3:::f/r"
                     )
@@ -795,66 +834,37 @@ mod tests {
             (
                 "root",
                 "arn:gamja:sts::root:assumed-role/entry-app/web-entry",
-                format!("{ak0}:web-entry").as_str()
+                format!("{}:web-entry", w0.access_key_id).as_str()
             )
         );
 
         // 3. ExternalId missing/wrong (Unauthorized), bad TTL (InvalidArgument), untrusted caller (Unauthorized).
-        assert!(matches!(
-            call_assume(
-                &auth,
-                c0,
+        for (req, is_invalid_arg) in [
+            (assume_req(HOP1, "h1"), false),
+            (
                 AssumeRoleRequest {
-                    role_arn: HOP1,
-                    role_session_name: "h1",
-                    ..Default::default()
-                }
-            )
-            .await,
-            Err(Error::Unauthorized)
-        ));
-        assert!(matches!(
-            call_assume(
-                &auth,
-                c0,
-                AssumeRoleRequest {
-                    role_arn: HOP1,
-                    role_session_name: "h1",
                     external_id: Some("wrong"),
-                    ..Default::default()
-                }
-            )
-            .await,
-            Err(Error::Unauthorized)
-        ));
-        assert!(matches!(
-            call_assume(
-                &auth,
-                c0,
+                    ..assume_req(HOP1, "h1")
+                },
+                false,
+            ),
+            (
                 AssumeRoleRequest {
-                    role_arn: HOP1,
-                    role_session_name: "h1",
                     external_id: Some("ext-123"),
                     duration_seconds: Some(43201),
-                    ..Default::default()
-                }
-            )
-            .await,
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            call_assume(
-                &auth,
-                c0,
-                AssumeRoleRequest {
-                    role_arn: HOP2,
-                    role_session_name: "h1",
-                    ..Default::default()
-                }
-            )
-            .await,
-            Err(Error::Unauthorized)
-        ));
+                    ..assume_req(HOP1, "h1")
+                },
+                true,
+            ),
+            (assume_req(HOP2, "h1"), false),
+        ] {
+            let err = call_assume(&auth, c0, req).await.unwrap_err();
+            if is_invalid_arg {
+                assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+            } else {
+                assert!(matches!(err, Error::Unauthorized), "got {err:?}");
+            }
+        }
 
         // 4. Hop 0->1 narrowing + non-escalation, hop 1->2, hop 2->3 denied (depth >= 2).
         let h1_pol = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:DeleteObject","sts:AssumeRole"],"Resource":"*"}]}).to_string();
@@ -862,12 +872,10 @@ mod tests {
             &auth,
             c0,
             AssumeRoleRequest {
-                role_arn: HOP1,
-                role_session_name: "hop1-sess",
                 duration_seconds: Some(3600),
                 policy_json: Some(&h1_pol),
                 external_id: Some("ext-123"),
-                ..Default::default()
+                ..assume_req(HOP1, "hop1-sess")
             },
         )
         .await
@@ -876,13 +884,12 @@ mod tests {
             h1.assumed_role_arn,
             "arn:gamja:sts::root:assumed-role/hop-one/hop1-sess"
         );
-        let (ak1, sk1, tok1) = (
-            h1.credentials.access_key_id.clone(),
-            h1.credentials.secret_access_key.expose_secret().to_owned(),
-            h1.credentials.session_token.clone(),
-        );
-        let c1 = (ak1.as_str(), sk1.as_str(), Some(tok1.as_str()));
-        let s1 = auth.signing_session(&ak1).await.unwrap().unwrap();
+        let c1 = creds(&h1.credentials);
+        let s1 = auth
+            .signing_session(&h1.credentials.access_key_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
             s1.chain_depth() == 1
                 && s1
@@ -900,22 +907,15 @@ mod tests {
             &auth,
             c1,
             AssumeRoleRequest {
-                role_arn: HOP2,
-                role_session_name: "hop2-sess",
                 duration_seconds: Some(900),
-                ..Default::default()
+                ..assume_req(HOP2, "hop2-sess")
             },
         )
         .await
         .unwrap();
-        let (ak2, sk2, tok2) = (
-            h2.credentials.access_key_id.clone(),
-            h2.credentials.secret_access_key.expose_secret().to_owned(),
-            h2.credentials.session_token.clone(),
-        );
-        let c2 = (ak2.as_str(), sk2.as_str(), Some(tok2.as_str()));
+        let c2 = creds(&h2.credentials);
         assert_eq!(
-            auth.signing_session(&ak2)
+            auth.signing_session(&h2.credentials.access_key_id)
                 .await
                 .unwrap()
                 .unwrap()
@@ -923,16 +923,7 @@ mod tests {
             2
         );
         assert!(matches!(
-            call_assume(
-                &auth,
-                c2,
-                AssumeRoleRequest {
-                    role_arn: HOP3,
-                    role_session_name: "h3",
-                    ..Default::default()
-                }
-            )
-            .await,
+            call_assume(&auth, c2, assume_req(HOP3, "h3")).await,
             Err(Error::Unauthorized)
         ));
 
@@ -956,71 +947,44 @@ mod tests {
                 .contains(contracts::QUARANTINED_MSG)
         );
         assert!(
-            call_assume(
-                &auth,
-                c1,
-                AssumeRoleRequest {
-                    role_arn: HOP2,
-                    role_session_name: "blk",
-                    ..Default::default()
-                }
-            )
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains(contracts::QUARANTINED_MSG)
+            call_assume(&auth, c1, assume_req(HOP2, "blk"))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(contracts::QUARANTINED_MSG)
         );
         assert!(
             auth.unquarantine_principal("alice").is_some() && call_gci(&auth, c1).await.is_ok()
         );
 
         // 6. Expiry rejects GetCallerIdentity; disabling role revokes hop1.
-        let k2 = sts_key(&ak2).unwrap();
+        let k2 = sts_key(&h2.credentials.access_key_id).unwrap();
         let mut issued2: Issued =
             records::decode(&auth.records.load(&k2).unwrap().unwrap()).unwrap();
         issued2.expires = crate::now().unwrap().saturating_sub(1);
         auth.records
             .save(&k2, &records::encode(&issued2).unwrap())
             .unwrap();
-        auth.sts_cache.invalidate_access(&ak2);
+        auth.sts_cache
+            .invalidate_access(&h2.credentials.access_key_id);
         assert!(matches!(
             call_gci(&auth, c2).await,
             Err(Error::Unauthorized)
         ));
 
-        auth.authz_store()
-            .upsert_role(
-                &ActorAuthority::root(),
-                UpsertRoleInput {
-                    namespace: "root".into(),
-                    name: "hop-one".into(),
-                    description: None,
-                    trust_policy_json: hop1_trust.into(),
-                    attached_policies: vec![],
-                    inline_policy_json: Some(hop1_pol.into()),
-                    permission_boundary: None,
-                    max_session_secs: 3600,
-                    allow_console_admin: false,
-                    enabled: false,
-                },
-            )
-            .unwrap();
+        seed_role_opts(&auth, "hop-one", hop1_trust, hop1_pol, 3600, false);
         auth.sts_cache.invalidate_role(HOP1);
-        assert!(auth.signing_session(&ak1).await.unwrap().is_none());
+        assert!(
+            auth.signing_session(&h1.credentials.access_key_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
     async fn dynamodb_vector_role_intersection_and_static_session_caller_id() {
-        let idp = MockOidcIdp::start().await;
-        let mut cfg = loopback_cfg();
-        cfg.providers.oidc = Some(idp.oidc_config());
-        let auth = Authority::new(mem_tables(), cfg).await.unwrap();
-        seed_role(
-            &auth,
-            "entry-app",
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":"alice"}}}]}"#,
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","sts:AssumeRole"],"Resource":"*"}]}"#,
-        );
+        let (idp, auth) = oidc_auth(false).await;
         seed_role(
             &auth,
             "multi-service",
@@ -1040,18 +1004,11 @@ mod tests {
         let narrow = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:GetItem","dynamodb:PutItem","gamjavector:QueryVectors","gamjavector:CompactVectors"],"Resource":"*"}]}"#;
         let data = call_assume(
             &auth,
-            (
-                &entry.access_key_id,
-                entry.secret_access_key.expose_secret(),
-                Some(&entry.session_token),
-            ),
+            creds(&entry),
             AssumeRoleRequest {
-                role_arn: DATA,
-                role_session_name: "w1",
                 duration_seconds: Some(900),
                 policy_json: Some(narrow),
-                external_id: None,
-                ..Default::default()
+                ..assume_req(DATA, "w1")
             },
         )
         .await
@@ -1114,18 +1071,7 @@ mod tests {
             }),
             cached_at: Instant::now(),
         }), auth.sts_cache.epoch());
-        let gbody = b"Action=GetCallerIdentity&Version=2011-06-15";
-        let gh = signed_sts_headers(sak, ssk, None, gbody);
-        let caller = auth
-            .get_caller_identity_sigv4(SigV4Request {
-                method: "POST",
-                path: "/sts",
-                query: "",
-                headers: &gh,
-                body: gbody,
-            })
-            .await
-            .unwrap();
+        let caller = call_gci(&auth, (sak, ssk, None)).await.unwrap();
         assert_eq!(
             (
                 caller.account_id.as_str(),
@@ -1143,53 +1089,25 @@ mod tests {
     #[tokio::test]
     async fn assume_role_as_service_enforces_trust_issues_asia_and_authorizes() {
         let auth = Authority::new(mem_tables(), loopback_cfg()).await.unwrap();
-
-        let lambda_trust = r#"{
-            "Version": "2012-10-17",
-            "Statement": [{
-                "Effect": "Allow",
-                "Principal": { "Service": "lambda.amazonaws.com" },
-                "Action": "sts:AssumeRole"
-            }]
-        }"#;
-        let aws_only_trust = r#"{
-            "Version": "2012-10-17",
-            "Statement": [{
-                "Effect": "Allow",
-                "Principal": { "AWS": "*" },
-                "Action": "sts:AssumeRole"
-            }]
-        }"#;
-        let ec2_trust = r#"{
-            "Version": "2012-10-17",
-            "Statement": [{
-                "Effect": "Allow",
-                "Principal": { "Service": "ec2.amazonaws.com" },
-                "Action": "sts:AssumeRole"
-            }]
-        }"#;
-        let role_policy = r#"{
-            "Version": "2012-10-17",
-            "Statement": [{
-                "Effect": "Allow",
-                "Action": ["s3:GetObject", "s3:PutObject"],
-                "Resource": "arn:gamja:s3:::allowed-bucket/*"
-            }]
-        }"#;
-
-        seed_role(&auth, "lambda-exec", lambda_trust, role_policy);
-        seed_role(&auth, "aws-only-role", aws_only_trust, role_policy);
-        seed_role(&auth, "ec2-only-role", ec2_trust, role_policy);
+        let role_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":"arn:gamja:s3:::allowed-bucket/*"}]}"#;
+        for (name, principal) in [
+            ("lambda-exec", r#"{"Service":"lambda.amazonaws.com"}"#),
+            ("aws-only-role", r#"{"AWS":"*"}"#),
+            ("ec2-only-role", r#"{"Service":"ec2.amazonaws.com"}"#),
+        ] {
+            let trust = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{principal},"Action":"sts:AssumeRole"}}]}}"#
+            );
+            seed_role(&auth, name, &trust, role_policy);
+        }
 
         // 1. Role trusting lambda.amazonaws.com succeeds and issues ASIA... credentials
         let assumed = auth
             .assume_role_as_service(
                 "lambda.amazonaws.com",
                 AssumeRoleRequest {
-                    role_arn: "arn:gamja:iam::root:role/lambda-exec",
-                    role_session_name: "my-fn-inv-1",
                     duration_seconds: Some(900),
-                    ..AssumeRoleRequest::default()
+                    ..assume_req("arn:gamja:iam::root:role/lambda-exec", "my-fn-inv-1")
                 },
             )
             .await
@@ -1209,10 +1127,8 @@ mod tests {
                 .assume_role_as_service(
                     "lambda.amazonaws.com",
                     AssumeRoleRequest {
-                        role_arn: denied_role,
-                        role_session_name: "my-fn-inv-1",
                         duration_seconds: Some(900),
-                        ..AssumeRoleRequest::default()
+                        ..assume_req(denied_role, "my-fn-inv-1")
                     },
                 )
                 .await
@@ -1234,60 +1150,39 @@ mod tests {
             .authz_principal()
             .expect("STS session must carry authz_principal");
 
-        let allow_decision = auth
-            .authorizer()
-            .authorize(
-                principal,
-                &crate::authz::AuthzRequest::new(
-                    "s3:GetObject",
-                    "arn:gamja:s3:::allowed-bucket/item.json",
-                ),
-            )
-            .unwrap();
-        assert!(allow_decision.is_allow());
-
-        let deny_bucket = auth
-            .authorizer()
-            .authorize(
-                principal,
-                &crate::authz::AuthzRequest::new(
-                    "s3:GetObject",
-                    "arn:gamja:s3:::forbidden-bucket/secret.json",
-                ),
-            )
-            .unwrap();
-        assert!(!deny_bucket.is_allow());
-
-        let deny_action = auth
-            .authorizer()
-            .authorize(
-                principal,
-                &crate::authz::AuthzRequest::new(
-                    "s3:DeleteObject",
-                    "arn:gamja:s3:::allowed-bucket/item.json",
-                ),
-            )
-            .unwrap();
-        assert!(!deny_action.is_allow());
+        let is_allowed = |p, sp: Option<&str>, act, res| {
+            let mut req = crate::authz::AuthzRequest::new(act, res);
+            req.session_policy_json = sp;
+            auth.authorizer().authorize(p, &req).unwrap().is_allow()
+        };
+        assert!(is_allowed(
+            principal,
+            None,
+            "s3:GetObject",
+            "arn:gamja:s3:::allowed-bucket/item.json"
+        ));
+        assert!(!is_allowed(
+            principal,
+            None,
+            "s3:GetObject",
+            "arn:gamja:s3:::forbidden-bucket/secret.json"
+        ));
+        assert!(!is_allowed(
+            principal,
+            None,
+            "s3:DeleteObject",
+            "arn:gamja:s3:::allowed-bucket/item.json"
+        ));
 
         // 4. Session policy narrowing is respected
-        let narrow_policy = r#"{
-            "Version": "2012-10-17",
-            "Statement": [{
-                "Effect": "Allow",
-                "Action": "s3:GetObject",
-                "Resource": "arn:gamja:s3:::allowed-bucket/readonly/*"
-            }]
-        }"#;
+        let narrow_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:gamja:s3:::allowed-bucket/readonly/*"}]}"#;
         let narrowed = auth
             .assume_role_as_service(
                 "lambda.amazonaws.com",
                 AssumeRoleRequest {
-                    role_arn: "arn:gamja:iam::root:role/lambda-exec",
-                    role_session_name: "my-fn-narrow",
                     duration_seconds: Some(900),
                     policy_json: Some(narrow_policy),
-                    ..AssumeRoleRequest::default()
+                    ..assume_req("arn:gamja:iam::root:role/lambda-exec", "my-fn-narrow")
                 },
             )
             .await
@@ -1298,32 +1193,19 @@ mod tests {
             .unwrap()
             .unwrap();
         let narrow_principal = narrow_session.authz_principal().unwrap();
-        let session_policy = narrow_session.session_policy_json();
-
-        let mut allow_narrow_req = crate::authz::AuthzRequest::new(
+        let sp = narrow_session.session_policy_json();
+        assert!(is_allowed(
+            narrow_principal,
+            sp,
             "s3:GetObject",
-            "arn:gamja:s3:::allowed-bucket/readonly/a.txt",
-        );
-        allow_narrow_req.session_policy_json = session_policy;
-        assert!(
-            auth.authorizer()
-                .authorize(narrow_principal, &allow_narrow_req)
-                .unwrap()
-                .is_allow()
-        );
-
-        let mut deny_narrow_req = crate::authz::AuthzRequest::new(
+            "arn:gamja:s3:::allowed-bucket/readonly/a.txt"
+        ));
+        assert!(!is_allowed(
+            narrow_principal,
+            sp,
             "s3:PutObject",
-            "arn:gamja:s3:::allowed-bucket/readonly/a.txt",
-        );
-        deny_narrow_req.session_policy_json = session_policy;
-        assert!(
-            !auth
-                .authorizer()
-                .authorize(narrow_principal, &deny_narrow_req)
-                .unwrap()
-                .is_allow()
-        );
+            "arn:gamja:s3:::allowed-bucket/readonly/a.txt"
+        ));
 
         // 5. Revocation is scoped to the minting service principal and idempotent.
         let access = assumed.credentials.access_key_id.as_str();
@@ -1345,55 +1227,19 @@ mod tests {
     #[tokio::test]
     async fn shared_assume_role_input_validation_parity_across_sts_entry_points() {
         let auth = Authority::new(mem_tables(), loopback_cfg()).await.unwrap();
-        let trust = r#"{
-            "Version": "2012-10-17",
-            "Statement": [
-                {"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"},
-                {"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": "sts:AssumeRole"},
-                {"Effect": "Allow", "Principal": "*", "Action": "sts:AssumeRoleWithWebIdentity"}
-            ]
-        }"#;
-        let policy = r#"{
-            "Version": "2012-10-17",
-            "Statement": [{"Effect": "Allow", "Action": ["sts:AssumeRole", "s3:GetObject"], "Resource": "*"}]
-        }"#;
-        let actor = crate::authz::ActorAuthority::root();
-        let _ = auth.authz_store().upsert_namespace(
-            &actor,
-            crate::authz::UpsertNamespaceInput {
-                namespace: "root".into(),
-                display_name: None,
-                description: None,
-                boundary_policy_json: None,
-            },
-        );
+        let trust = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"},{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"},{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#;
+        let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sts:AssumeRole","s3:GetObject"],"Resource":"*"}]}"#;
         for (name, max_session_secs, enabled) in
             [("capped-role", 1800, true), ("disabled-role", 3600, false)]
         {
-            auth.authz_store()
-                .upsert_role(
-                    &actor,
-                    crate::authz::UpsertRoleInput {
-                        namespace: "root".into(),
-                        name: name.into(),
-                        description: None,
-                        trust_policy_json: trust.into(),
-                        attached_policies: vec![],
-                        inline_policy_json: Some(policy.into()),
-                        permission_boundary: None,
-                        max_session_secs,
-                        allow_console_admin: false,
-                        enabled,
-                    },
-                )
-                .unwrap();
+            seed_role_opts(&auth, name, trust, policy, max_session_secs, enabled);
         }
         let capped_arn = "arn:gamja:iam::root:role/capped-role";
         let disabled_arn = "arn:gamja:iam::root:role/disabled-role";
 
         let now = crate::now().unwrap();
-        let base = auth
-            .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+        let web_input = |role_arn, session_name, duration_seconds, session_policy_json| {
+            VerifiedWebIdentityInput {
                 identity: Identity {
                     provider: IdentityProvider::Oidc,
                     issuer: "https://idp.example.test".into(),
@@ -1402,14 +1248,18 @@ mod tests {
                 },
                 token_exp: now + 7200,
                 email_verified: Some(true),
-                role_arn: capped_arn,
-                session_name: "base-sess",
-                duration_seconds: Some(3600),
-                session_policy_json: None,
+                role_arn,
+                session_name,
+                duration_seconds,
+                session_policy_json,
                 tags: &[],
                 transitive_tag_keys: &[],
                 source_identity: None,
-            })
+            }
+        };
+
+        let base = auth
+            .issue_verified_web_identity(web_input(capped_arn, "base-sess", Some(3600), None))
             .await
             .unwrap();
         // Web-identity duration > role.max_session_secs is clamped to 1800s.
@@ -1421,38 +1271,37 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        async fn call_both(
+            auth: &Authority,
+            ak: &str,
+            sess: &crate::sts::SigningSession,
+            now: u64,
+            req: AssumeRoleRequest<'_>,
+        ) -> (
+            Result<AssumedRoleCredentials>,
+            Result<AssumedRoleCredentials>,
+        ) {
+            let svc = auth
+                .assume_role_as_service_at("lambda.amazonaws.com", req, now)
+                .await;
+            let signed = auth.assume_role_with_session_at(ak, sess, req, now).await;
+            (svc, signed)
+        }
 
         // Service & signed-caller duration > role.max_session_secs are clamped identically.
-        let svc_clamped = auth
-            .assume_role_as_service_at(
-                "lambda.amazonaws.com",
-                AssumeRoleRequest {
-                    role_arn: capped_arn,
-                    role_session_name: "svc-clamped",
-                    duration_seconds: Some(3600),
-                    ..AssumeRoleRequest::default()
-                },
-                now,
-            )
-            .await
-            .unwrap();
-        assert_eq!(svc_clamped.credentials.expiration, now + 1800);
-
-        let signed_clamped = auth
-            .assume_role_with_session_at(
-                &base.credentials.access_key_id,
-                &caller_session,
-                AssumeRoleRequest {
-                    role_arn: capped_arn,
-                    role_session_name: "signed-clamped",
-                    duration_seconds: Some(3600),
-                    ..AssumeRoleRequest::default()
-                },
-                now,
-            )
-            .await
-            .unwrap();
-        assert_eq!(signed_clamped.credentials.expiration, now + 1800);
+        let (svc_clamped, signed_clamped) = call_both(
+            &auth,
+            &base.credentials.access_key_id,
+            &caller_session,
+            now,
+            AssumeRoleRequest {
+                duration_seconds: Some(3600),
+                ..assume_req(capped_arn, "clamped")
+            },
+        )
+        .await;
+        assert_eq!(svc_clamped.unwrap().credentials.expiration, now + 1800);
+        assert_eq!(signed_clamped.unwrap().credentials.expiration, now + 1800);
 
         let expected_bad_policy_msg =
             match contracts::authz::compile_policy("{bad", contracts::authz::PolicyKind::Session) {
@@ -1462,170 +1311,120 @@ mod tests {
 
         // Shared field validation and path-specific error/precedence contracts across
         // service, signed-caller, and web-identity entry points.
-        struct InvalidCase<'a> {
-            role_arn: &'a str,
-            session_name: &'a str,
-            duration_seconds: Option<u64>,
-            policy_json: Option<&'a str>,
-            assume_expected_msg: &'a str,
-            web_expected_msg: &'a str,
-        }
-        let cases = [
-            InvalidCase {
-                role_arn: "not-a-role",
-                session_name: "valid-sess",
-                duration_seconds: Some(900),
-                policy_json: None,
-                assume_expected_msg: "invalid STS RoleArn",
-                web_expected_msg: "ARN must begin with 'arn:'",
-            },
-            InvalidCase {
-                role_arn: "arn:gamja:s3:::not-a-role",
-                session_name: "valid-sess",
-                duration_seconds: Some(900),
-                policy_json: None,
-                assume_expected_msg: "invalid STS RoleArn",
-                web_expected_msg: "expected IAM role ARN",
-            },
-            InvalidCase {
-                role_arn: "arn:gamja:iam::root:user/alice",
-                session_name: "valid-sess",
-                duration_seconds: Some(900),
-                policy_json: None,
-                assume_expected_msg: "invalid STS RoleArn",
-                web_expected_msg: "expected IAM role/<name> ARN",
-            },
-            InvalidCase {
-                role_arn: "arn:gamja:iam::root:policy/read-only",
-                session_name: "valid-sess",
-                duration_seconds: Some(900),
-                policy_json: None,
-                assume_expected_msg: "invalid STS RoleArn",
-                web_expected_msg: "expected IAM role/<name> ARN",
-            },
-            InvalidCase {
-                role_arn: capped_arn,
-                session_name: "x",
-                duration_seconds: Some(900),
-                policy_json: None,
-                assume_expected_msg: "invalid STS duration or role session name",
-                web_expected_msg: "invalid STS duration or role session name",
-            },
-            InvalidCase {
-                role_arn: capped_arn,
-                session_name: "valid-sess",
-                duration_seconds: Some(crate::authz::MIN_SESSION_SECS - 1),
-                policy_json: None,
-                assume_expected_msg: "invalid STS duration or role session name",
-                web_expected_msg: "invalid STS duration or role session name",
-            },
-            InvalidCase {
-                role_arn: capped_arn,
-                session_name: "valid-sess",
-                duration_seconds: Some(crate::authz::MAX_SESSION_SECS + 1),
-                policy_json: None,
-                assume_expected_msg: "invalid STS duration or role session name",
-                web_expected_msg: "invalid STS duration or role session name",
-            },
-            InvalidCase {
-                role_arn: capped_arn,
-                session_name: "valid-sess",
-                duration_seconds: Some(900),
-                policy_json: Some("{bad"),
-                assume_expected_msg: &expected_bad_policy_msg,
-                web_expected_msg: &expected_bad_policy_msg,
-            },
+        let dur_err = "invalid STS duration or role session name";
+        type InvalidCase<'a> = (
+            &'a str,
+            &'a str,
+            Option<u64>,
+            Option<&'a str>,
+            &'a str,
+            &'a str,
+        );
+        let cases: [InvalidCase<'_>; 11] = [
+            (
+                "not-a-role",
+                "valid-sess",
+                Some(900),
+                None,
+                "invalid STS RoleArn",
+                "ARN must begin with 'arn:'",
+            ),
+            (
+                "arn:gamja:s3:::not-a-role",
+                "valid-sess",
+                Some(900),
+                None,
+                "invalid STS RoleArn",
+                "expected IAM role ARN",
+            ),
+            (
+                "arn:gamja:iam::root:user/alice",
+                "valid-sess",
+                Some(900),
+                None,
+                "invalid STS RoleArn",
+                "expected IAM role/<name> ARN",
+            ),
+            (
+                "arn:gamja:iam::root:policy/read-only",
+                "valid-sess",
+                Some(900),
+                None,
+                "invalid STS RoleArn",
+                "expected IAM role/<name> ARN",
+            ),
+            (capped_arn, "x", Some(900), None, dur_err, dur_err),
+            (
+                capped_arn,
+                "valid-sess",
+                Some(crate::authz::MIN_SESSION_SECS - 1),
+                None,
+                dur_err,
+                dur_err,
+            ),
+            (
+                capped_arn,
+                "valid-sess",
+                Some(crate::authz::MAX_SESSION_SECS + 1),
+                None,
+                dur_err,
+                dur_err,
+            ),
+            (
+                capped_arn,
+                "valid-sess",
+                Some(900),
+                Some("{bad"),
+                &expected_bad_policy_msg,
+                &expected_bad_policy_msg,
+            ),
             // Multi-invalid-field precedence: AssumeRole validates ARN first, whereas
             // web-identity validates session name -> session policy -> ARN.
-            InvalidCase {
-                role_arn: "not-a-role",
-                session_name: "x",
-                duration_seconds: Some(900),
-                policy_json: Some("{bad"),
-                assume_expected_msg: "invalid STS RoleArn",
-                web_expected_msg: "invalid STS duration or role session name",
-            },
-            InvalidCase {
-                role_arn: "not-a-role",
-                session_name: "valid-sess",
-                duration_seconds: Some(900),
-                policy_json: Some("{bad"),
-                assume_expected_msg: "invalid STS RoleArn",
-                web_expected_msg: &expected_bad_policy_msg,
-            },
-            InvalidCase {
-                role_arn: capped_arn,
-                session_name: "x",
-                duration_seconds: Some(900),
-                policy_json: Some("{bad"),
-                assume_expected_msg: "invalid STS duration or role session name",
-                web_expected_msg: "invalid STS duration or role session name",
-            },
+            (
+                "not-a-role",
+                "x",
+                Some(900),
+                Some("{bad"),
+                "invalid STS RoleArn",
+                dur_err,
+            ),
+            (
+                "not-a-role",
+                "valid-sess",
+                Some(900),
+                Some("{bad"),
+                "invalid STS RoleArn",
+                &expected_bad_policy_msg,
+            ),
+            (capped_arn, "x", Some(900), Some("{bad"), dur_err, dur_err),
         ];
 
-        for InvalidCase {
-            role_arn,
-            session_name,
-            duration_seconds,
-            policy_json,
-            assume_expected_msg,
-            web_expected_msg,
-        } in cases
-        {
-            let svc_err = auth
-                .assume_role_as_service_at(
-                    "lambda.amazonaws.com",
-                    AssumeRoleRequest {
-                        role_arn,
-                        role_session_name: session_name,
-                        duration_seconds,
-                        policy_json,
-                        ..AssumeRoleRequest::default()
-                    },
-                    now,
-                )
-                .await
-                .unwrap_err();
-            let signed_err = auth
-                .assume_role_with_session_at(
-                    &base.credentials.access_key_id,
-                    &caller_session,
-                    AssumeRoleRequest {
-                        role_arn,
-                        role_session_name: session_name,
-                        duration_seconds,
-                        policy_json,
-                        ..AssumeRoleRequest::default()
-                    },
-                    now,
-                )
-                .await
-                .unwrap_err();
+        for (role_arn, session_name, duration_seconds, policy_json, assume_msg, web_msg) in cases {
+            let (svc_res, signed_res) = call_both(
+                &auth,
+                &base.credentials.access_key_id,
+                &caller_session,
+                now,
+                AssumeRoleRequest {
+                    duration_seconds,
+                    policy_json,
+                    ..assume_req(role_arn, session_name)
+                },
+            )
+            .await;
             let web_err = auth
-                .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
-                    identity: Identity {
-                        provider: IdentityProvider::Oidc,
-                        issuer: "https://idp.example.test".into(),
-                        subject: "alice".into(),
-                        ..Identity::default()
-                    },
-                    token_exp: now + 7200,
-                    email_verified: Some(true),
+                .issue_verified_web_identity(web_input(
                     role_arn,
                     session_name,
                     duration_seconds,
-                    session_policy_json: policy_json,
-                    tags: &[],
-                    transitive_tag_keys: &[],
-                    source_identity: None,
-                })
+                    policy_json,
+                ))
                 .await
                 .unwrap_err();
-
             for (label, err, expected_msg) in [
-                ("service", svc_err, assume_expected_msg),
-                ("signed-caller", signed_err, assume_expected_msg),
-                ("web-identity", web_err, web_expected_msg),
+                ("service", svc_res.unwrap_err(), assume_msg),
+                ("signed-caller", signed_res.unwrap_err(), assume_msg),
+                ("web-identity", web_err, web_msg),
             ] {
                 match err {
                     Error::InvalidArgument(msg) => {
@@ -1636,131 +1435,50 @@ mod tests {
             }
         }
 
-        // Policy validation precedes ExternalId validation for service and signed-caller paths.
-        let svc_policy_before_ext = auth
-            .assume_role_as_service_at(
-                "lambda.amazonaws.com",
-                AssumeRoleRequest {
-                    role_arn: capped_arn,
-                    role_session_name: "valid-sess",
-                    policy_json: Some("{bad"),
-                    external_id: Some(""),
-                    ..AssumeRoleRequest::default()
-                },
-                now,
-            )
-            .await
-            .unwrap_err();
-        let signed_policy_before_ext = auth
-            .assume_role_with_session_at(
+        // Policy validation precedes ExternalId validation, and ExternalId validation has parity.
+        for (policy_json, external_id, expected_msg) in [
+            (Some("{bad"), Some(""), &*expected_bad_policy_msg),
+            (None, Some(""), "invalid STS ExternalId"),
+            (None, Some("bad\nid"), "invalid STS ExternalId"),
+        ] {
+            let (svc_res, signed_res) = call_both(
+                &auth,
                 &base.credentials.access_key_id,
                 &caller_session,
-                AssumeRoleRequest {
-                    role_arn: capped_arn,
-                    role_session_name: "valid-sess",
-                    policy_json: Some("{bad"),
-                    external_id: Some(""),
-                    ..AssumeRoleRequest::default()
-                },
                 now,
+                AssumeRoleRequest {
+                    policy_json,
+                    external_id,
+                    ..assume_req(capped_arn, "valid-sess")
+                },
             )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(svc_policy_before_ext, Error::InvalidArgument(ref msg) if msg == &expected_bad_policy_msg)
-        );
-        assert!(
-            matches!(signed_policy_before_ext, Error::InvalidArgument(ref msg) if msg == &expected_bad_policy_msg)
-        );
-
-        // ExternalId validation parity between service and signed-caller paths.
-        for bad_ext in ["", "bad\nid"] {
-            let svc_err = auth
-                .assume_role_as_service_at(
-                    "lambda.amazonaws.com",
-                    AssumeRoleRequest {
-                        role_arn: capped_arn,
-                        role_session_name: "valid-sess",
-                        external_id: Some(bad_ext),
-                        ..AssumeRoleRequest::default()
-                    },
-                    now,
-                )
-                .await
-                .unwrap_err();
-            let signed_err = auth
-                .assume_role_with_session_at(
-                    &base.credentials.access_key_id,
-                    &caller_session,
-                    AssumeRoleRequest {
-                        role_arn: capped_arn,
-                        role_session_name: "valid-sess",
-                        external_id: Some(bad_ext),
-                        ..AssumeRoleRequest::default()
-                    },
-                    now,
-                )
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(svc_err, Error::InvalidArgument(ref msg) if msg == "invalid STS ExternalId")
-            );
-            assert!(
-                matches!(signed_err, Error::InvalidArgument(ref msg) if msg == "invalid STS ExternalId")
-            );
+            .await;
+            for err in [svc_res.unwrap_err(), signed_res.unwrap_err()] {
+                assert!(
+                    matches!(err, Error::InvalidArgument(ref msg) if msg == expected_msg),
+                    "expected {expected_msg:?}, got {err:?}"
+                );
+            }
         }
 
         // Disabled role returns Unauthorized across all three entry points.
-        assert!(matches!(
-            auth.assume_role_as_service_at(
-                "lambda.amazonaws.com",
-                AssumeRoleRequest {
-                    role_arn: disabled_arn,
-                    role_session_name: "valid-sess",
-                    ..AssumeRoleRequest::default()
-                },
-                now,
-            )
-            .await
-            .unwrap_err(),
-            Error::Unauthorized
-        ));
-        assert!(matches!(
-            auth.assume_role_with_session_at(
-                &base.credentials.access_key_id,
-                &caller_session,
-                AssumeRoleRequest {
-                    role_arn: disabled_arn,
-                    role_session_name: "valid-sess",
-                    ..AssumeRoleRequest::default()
-                },
-                now,
-            )
-            .await
-            .unwrap_err(),
-            Error::Unauthorized
-        ));
-        assert!(matches!(
-            auth.issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
-                identity: Identity {
-                    provider: IdentityProvider::Oidc,
-                    issuer: "https://idp.example.test".into(),
-                    subject: "alice".into(),
-                    ..Identity::default()
-                },
-                token_exp: now + 7200,
-                email_verified: Some(true),
-                role_arn: disabled_arn,
-                session_name: "valid-sess",
-                duration_seconds: Some(900),
-                session_policy_json: None,
-                tags: &[],
-                transitive_tag_keys: &[],
-                source_identity: None,
-            })
-            .await
-            .unwrap_err(),
-            Error::Unauthorized
-        ));
+        let (svc_dis, signed_dis) = call_both(
+            &auth,
+            &base.credentials.access_key_id,
+            &caller_session,
+            now,
+            assume_req(disabled_arn, "valid-sess"),
+        )
+        .await;
+        let web_dis = auth
+            .issue_verified_web_identity(web_input(disabled_arn, "valid-sess", Some(900), None))
+            .await;
+        for res in [
+            svc_dis.map(|_| ()),
+            signed_dis.map(|_| ()),
+            web_dis.map(|_| ()),
+        ] {
+            assert!(matches!(res, Err(Error::Unauthorized)));
+        }
     }
 }

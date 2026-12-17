@@ -134,11 +134,85 @@ mod real_storage {
         }
     }
 
+    struct NotifyingTable {
+        inner: Arc<TableEngine>,
+        move_task_updated: Arc<tokio::sync::Notify>,
+    }
+    impl contracts::test_support::TestTablePort for NotifyingTable {
+        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+            Some(self.inner.as_ref())
+        }
+        fn put_item(
+            &self,
+            req: &contracts::table::PutItemReq,
+        ) -> Result<contracts::table::PutItemResp> {
+            let resp = contracts::table::TablePort::put_item(self.inner.as_ref(), req)?;
+            if req.item.contains_key("task_handle") {
+                self.move_task_updated.notify_waiters();
+            }
+            Ok(resp)
+        }
+    }
+    impl contracts::table::TablePort for NotifyingTable {
+        contracts::impl_table_port!();
+        fn get_settled_item(
+            &self,
+            req: &contracts::table::GetItemReq,
+        ) -> Result<contracts::table::GetItemResp> {
+            self.inner.get_settled_item(req)
+        }
+        fn query_settled(
+            &self,
+            req: &contracts::table::QueryReq,
+        ) -> Result<contracts::table::QueryResp> {
+            self.inner.query_settled(req)
+        }
+    }
+
+    async fn wait_move_task_completed(
+        engine: &SqsEngine,
+        updated: &tokio::sync::Notify,
+        source_arn: &str,
+        expected_handle: &str,
+        expected_moved: u64,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = updated.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let tasks = engine
+                    .list_message_move_tasks(&ListMessageMoveTasksReq {
+                        source_arn: source_arn.to_owned(),
+                        max_results: Some(10),
+                    })
+                    .await
+                    .unwrap();
+                let Some(info) = tasks
+                    .results
+                    .iter()
+                    .find(|t| t.task_handle.as_deref() == Some(expected_handle))
+                else {
+                    panic!("move task listed");
+                };
+                if info.status == "COMPLETED" {
+                    assert_eq!(info.approximate_number_of_messages_moved, expected_moved);
+                    break;
+                }
+                assert_eq!(info.status, "RUNNING");
+                notified.await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     struct Router {
         stores: [Arc<Store>; 4],
         destination_gate: Arc<WriteGate>,
         source_gate: Arc<WriteGate>,
         fail_queue_pk: Mutex<Option<String>>,
+        move_task_updated: Arc<tokio::sync::Notify>,
     }
     impl SqsStoreRouter for Router {
         fn open_queue_handles(
@@ -182,18 +256,24 @@ mod real_storage {
             };
             Arc::new(Store::new(group, Limits::default()).unwrap())
         });
+        let move_task_updated = Arc::new(tokio::sync::Notify::new());
         let router = Arc::new(Router {
             stores,
             destination_gate: Default::default(),
             source_gate: Default::default(),
             fail_queue_pk: Mutex::new(None),
+            move_task_updated: move_task_updated.clone(),
         });
         let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
         let tables = Arc::new(TableEngine::new(router.stores[0].clone(), slab.clone()));
+        let observed_tables = Arc::new(NotifyingTable {
+            inner: tables.clone(),
+            move_task_updated,
+        });
         let engine = SqsEngine::open_with_router_and_clock(
             router.clone(),
             slab,
-            tables.clone(),
+            observed_tables,
             tables,
             SqsConfig::default(),
             clock,
@@ -698,32 +778,11 @@ mod real_storage {
 
         let wait_task_completed = |expected_handle: String, expected_moved: u64| {
             let engine = engine.clone();
+            let updated = router.move_task_updated.clone();
             let arn = arn.clone();
             async move {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    loop {
-                        let tasks = engine
-                            .list_message_move_tasks(&ListMessageMoveTasksReq {
-                                source_arn: arn.clone(),
-                                max_results: Some(10),
-                            })
-                            .await
-                            .unwrap();
-                        let info = tasks
-                            .results
-                            .iter()
-                            .find(|t| t.task_handle.as_deref() == Some(expected_handle.as_str()))
-                            .expect("move task listed");
-                        if info.status == "COMPLETED" {
-                            assert_eq!(info.approximate_number_of_messages_moved, expected_moved);
-                            break;
-                        }
-                        assert_eq!(info.status, "RUNNING");
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .unwrap();
+                wait_move_task_completed(&engine, &updated, &arn, &expected_handle, expected_moved)
+                    .await;
             }
         };
 
@@ -751,6 +810,7 @@ mod real_storage {
             .unwrap()
             .task_handle
             .expect("unfiltered redrive starts move task");
+        // Retained: execute_move_loop parks on private QueueRuntime::waiters without an external hook.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let running = engine
             .list_message_move_tasks(&ListMessageMoveTasksReq {
@@ -805,6 +865,7 @@ mod real_storage {
             .unwrap()
             .task_handle
             .expect("unfiltered redrive starts move task");
+        // Retained: execute_move_loop parks on private QueueRuntime::waiters without an external hook.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let running = engine
             .list_message_move_tasks(&ListMessageMoveTasksReq {
@@ -865,6 +926,7 @@ mod real_storage {
             .unwrap()
             .task_handle
             .expect("unfiltered redrive starts move task");
+        // Retained: execute_move_loop parks on private QueueRuntime::waiters without an external hook.
         tokio::time::sleep(Duration::from_millis(100)).await;
         clock.advance(31_000);
         engine.drive_wheel_once();
@@ -1983,29 +2045,14 @@ mod real_storage {
             .unwrap()
             .task_handle
             .expect("unfiltered redrive starts move task");
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let tasks = engine
-                    .list_message_move_tasks(&ListMessageMoveTasksReq {
-                        source_arn: dlq_arn.clone(),
-                        max_results: Some(10),
-                    })
-                    .await
-                    .unwrap();
-                let info = tasks
-                    .results
-                    .iter()
-                    .find(|t| t.task_handle.as_deref() == Some(task_handle.as_str()))
-                    .expect("move task listed");
-                if info.status == "COMPLETED" {
-                    assert_eq!(info.approximate_number_of_messages_moved, 1);
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_move_task_completed(
+            &engine,
+            &router.move_task_updated,
+            &dlq_arn,
+            &task_handle,
+            1,
+        )
+        .await;
         assert_empty(&engine, &router, &dlq_name);
         let deliveries = queue.poll(10, 0, 30).await.unwrap();
         assert_eq!(deliveries.len(), 1);
@@ -2194,6 +2241,11 @@ mod real_storage {
         let dest_gate = Arc::new(WriteGate::default());
         let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
         let catalog = Arc::new(TableEngine::new(open_store("catalog.img"), slab.clone()));
+        let move_task_updated = Arc::new(tokio::sync::Notify::new());
+        let observed_catalog = Arc::new(NotifyingTable {
+            inner: catalog.clone(),
+            move_task_updated: move_task_updated.clone(),
+        });
         let clock = Arc::new(ManualClock(AtomicU64::new(8_000_000)));
         let engine_for = |replica, gate: Option<Arc<WriteGate>>| {
             SqsEngine::open_with_router_and_clock(
@@ -2204,7 +2256,7 @@ mod real_storage {
                     dest_gate: gate,
                 }),
                 slab.clone(),
-                catalog.clone(),
+                observed_catalog.clone(),
                 catalog.clone(),
                 SqsConfig::default(),
                 clock.clone(),
@@ -2286,6 +2338,7 @@ mod real_storage {
             .unwrap()
             .task_handle
             .expect("unfiltered redrive starts move task");
+        // Retained: execute_move_loop parks on private QueueRuntime::waiters without an external hook.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let tasks = promoted
             .list_message_move_tasks(&ListMessageMoveTasksReq {
@@ -2316,30 +2369,7 @@ mod real_storage {
             "releasing recovered claim on promoted leader after destination rejection must succeed"
         );
 
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let tasks = promoted
-                    .list_message_move_tasks(&ListMessageMoveTasksReq {
-                        source_arn: dlq_arn.clone(),
-                        max_results: Some(10),
-                    })
-                    .await
-                    .unwrap();
-                let info = tasks
-                    .results
-                    .iter()
-                    .find(|t| t.task_handle.as_deref() == Some(task_handle.as_str()))
-                    .expect("move task listed");
-                if info.status == "COMPLETED" {
-                    assert_eq!(info.approximate_number_of_messages_moved, 1);
-                    break;
-                }
-                assert_eq!(info.status, "RUNNING");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_move_task_completed(&promoted, &move_task_updated, &dlq_arn, &task_handle, 1).await;
 
         let deliveries = queue.poll(10, 0, 30).await.unwrap();
         assert_eq!(deliveries.len(), 1);
