@@ -3,13 +3,17 @@
 pub use super::handlers::ServiceExtension as Extension;
 use super::{
     RpcTarget, binary_call,
-    handlers::{ExtService, register_sync_routes},
+    handlers::{ExtService, wire_route},
 };
-use crate::{AgentPool, rpc::frame::QosTier, server::MultiplexRouter};
+use crate::{
+    AgentPool,
+    rpc::frame::QosTier,
+    server::{ExtensionRbacPolicy, MultiplexRouter},
+};
 use contracts::stack_rpc::{
     Call, PATH_STACK, PATH_STACK_DELEGATED, Protocol, Reply, decode, encode,
 };
-use model::{Result, io::Class};
+use model::{Error, Result, io::Class};
 use pki::PeerRole;
 use std::sync::Arc;
 
@@ -47,28 +51,26 @@ impl<H: Handler> ExtService for H {
     const NAME: &'static str = "stack-registry";
 
     fn register_routes(service: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
-        register_sync_routes(
-            router,
-            service,
-            decode,
-            encode,
-            |svc, req| Ok(svc.handle(req)),
-            &[
-                (
-                    PATH_STACK,
-                    QosTier::P0,
-                    Class::Control,
-                    &[PeerRole::CliAdmin],
-                    |peer, _| peer == Some(PeerRole::CliAdmin),
-                ),
-                (
-                    PATH_STACK_DELEGATED,
-                    QosTier::P0,
-                    Class::Control,
-                    &[PeerRole::IdVault],
-                    |peer, _| peer == Some(PeerRole::IdVault),
-                ),
-            ],
-        )
+        for (path, required_role) in [
+            (PATH_STACK, PeerRole::CliAdmin),
+            (PATH_STACK_DELEGATED, PeerRole::IdVault),
+        ] {
+            let svc = Arc::clone(service);
+            router.register(wire_route(
+                path,
+                QosTier::P0,
+                Class::Control,
+                ExtensionRbacPolicy::roles([required_role]),
+                decode,
+                encode,
+                move |peer, req| {
+                    if peer != Some(required_role) {
+                        return Err(Error::Unauthorized);
+                    }
+                    Ok(svc.handle(req))
+                },
+            ))?;
+        }
+        Ok(())
     }
 }

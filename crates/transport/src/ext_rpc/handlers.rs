@@ -2,9 +2,9 @@
 //! `/v1/autorag/*`, `/v1/shield/*`, `/v1/events/*`, `/v1/rdb/*`, and `/v1/stack/*`.
 
 use super::{
-    PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ, PATH_SHIELD_ADMIN,
-    PATH_SHIELD_EVENT, PATH_SHIELD_READ, ShieldRpcReq, ShieldRpcResp, decode_shield_rpc_req,
-    encode_shield_rpc_resp,
+    AutoRagService, BranchService, BranchTableService, ExtRpcBinding, PATH_AUTORAG_ADMIN,
+    PATH_AUTORAG_EVENT, PATH_AUTORAG_READ, PATH_SHIELD_ADMIN, PATH_SHIELD_EVENT, PATH_SHIELD_READ,
+    ProjectionService, ShieldRpcReq, ShieldRpcResp, ShieldService, StackBranchService,
 };
 use crate::{
     rpc::frame::QosTier,
@@ -16,22 +16,15 @@ use crate::{
 };
 use bytes::Bytes;
 use contracts::{
-    auto_rag::rpc::{
-        AutoRagRpcReq, AutoRagRpcResp, decode_autorag_rpc_req, encode_autorag_rpc_resp,
-    },
+    auto_rag::rpc::{AutoRagRpcReq, AutoRagRpcResp},
     branch_rpc::{
         BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, PATH_BRANCH_STACK, StackBranchRpcReq,
-        StackBranchRpcResp, decode_branch_rpc_req, decode_stack_branch_rpc_req,
-        encode_branch_rpc_resp, encode_stack_branch_rpc_resp,
+        StackBranchRpcResp,
     },
     projection_rpc::{
         PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq, ProjectionRpcResp,
-        decode_projection_rpc_req, encode_projection_rpc_resp,
     },
-    table::{
-        BranchTableRpcReq, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL, decode_branch_table_rpc_req,
-        encode_branch_table_rpc_resp,
-    },
+    table::{BranchTableRpcReq, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL},
 };
 use model::{Error, Result, io::Class};
 use pki::PeerRole;
@@ -142,18 +135,15 @@ pub(super) type SyncRouteSpec<Req> = (
     fn(Option<PeerRole>, &Req) -> bool,
 );
 
-pub(super) fn register_sync_routes<H, Req, Resp>(
+pub(super) fn register_sync_routes<B, H>(
     router: &mut MultiplexRouter,
     handler: &Arc<H>,
-    decode: fn(&[u8]) -> Result<Req>,
-    encode: fn(&Resp) -> Result<Vec<u8>>,
-    call: fn(&H, Req) -> Result<Resp>,
-    routes: &[SyncRouteSpec<Req>],
+    call: fn(&H, B::Req) -> Result<B::Resp>,
+    routes: &[SyncRouteSpec<B::Req>],
 ) -> Result<()>
 where
+    B: ExtRpcBinding,
     H: Send + Sync + ?Sized + 'static,
-    Req: Send + 'static,
-    Resp: Send + 'static,
 {
     for &(path, qos, io_class, roles, allow) in routes {
         let h = Arc::clone(handler);
@@ -162,10 +152,10 @@ where
             qos,
             io_class,
             ExtensionRbacPolicy::roles(roles.iter().copied()),
-            decode,
-            encode,
+            B::decode_req,
+            B::encode_resp,
             move |role, req| {
-                if !allow(role, &req) {
+                if B::rpc_path(&req) != path || !allow(role, &req) {
                     return Err(Error::Unauthorized);
                 }
                 call(h.as_ref(), req)
@@ -189,11 +179,9 @@ impl ExtService for dyn BranchRpcHandler {
     const NAME: &'static str = "branch-rpc";
 
     fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
-        register_sync_routes(
+        register_sync_routes::<BranchService, _>(
             router,
             handler,
-            decode_branch_rpc_req,
-            encode_branch_rpc_resp,
             BranchRpcHandler::handle_branch,
             &[(
                 PATH_BRANCH_CALL,
@@ -213,11 +201,9 @@ impl ExtService for dyn BranchRpcHandler {
                 },
             )],
         )?;
-        register_sync_routes(
+        register_sync_routes::<BranchTableService, _>(
             router,
             handler,
-            decode_branch_table_rpc_req,
-            encode_branch_table_rpc_resp,
             BranchRpcHandler::handle_table_branch,
             &[(
                 PATH_BRANCH_TABLE_CALL,
@@ -235,11 +221,9 @@ impl ExtService for dyn BranchRpcHandler {
                 },
             )],
         )?;
-        register_sync_routes(
+        register_sync_routes::<StackBranchService, _>(
             router,
             handler,
-            decode_stack_branch_rpc_req,
-            encode_stack_branch_rpc_resp,
             BranchRpcHandler::handle_stack_branch,
             &[(
                 PATH_BRANCH_STACK,
@@ -264,11 +248,9 @@ impl ExtService for dyn ProjectionRpcHandler {
     const NAME: &'static str = "projection-rpc";
 
     fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
-        register_sync_routes(
+        register_sync_routes::<ProjectionService, _>(
             router,
             handler,
-            decode_projection_rpc_req,
-            encode_projection_rpc_resp,
             ProjectionRpcHandler::handle,
             &[
                 (
@@ -289,8 +271,7 @@ impl ExtService for dyn ProjectionRpcHandler {
                         ProjectionRpcReq::Inspect(_) => {
                             role.is_some_and(|r| ADMIN_ROLES.contains(&r))
                         }
-                        ProjectionRpcReq::List | ProjectionRpcReq::Get(_) => true,
-                        _ => false,
+                        _ => true,
                     },
                 ),
                 (
@@ -302,10 +283,7 @@ impl ExtService for dyn ProjectionRpcHandler {
                         ProjectionRpcReq::CreateOverlay(..) => {
                             matches!(role, Some(PeerRole::Console | PeerRole::CliAdmin))
                         }
-                        ProjectionRpcReq::Create(_)
-                        | ProjectionRpcReq::Delete(_)
-                        | ProjectionRpcReq::DeleteBound(..) => true,
-                        _ => false,
+                        _ => true,
                     },
                 ),
             ],
@@ -325,11 +303,9 @@ impl ExtService for dyn AutoRagRpcHandler {
     const NAME: &'static str = "autorag-rpc";
 
     fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
-        register_sync_routes(
+        register_sync_routes::<AutoRagService, _>(
             router,
             handler,
-            decode_autorag_rpc_req,
-            encode_autorag_rpc_resp,
             AutoRagRpcHandler::handle,
             &[
                 (
@@ -337,16 +313,9 @@ impl ExtService for dyn AutoRagRpcHandler {
                     QosTier::P0,
                     Class::Control,
                     &AUTORAG_ROLES,
-                    |role, req| match req {
-                        AutoRagRpcReq::GetBucketAutoIndex { .. } => true,
-                        _ if role == Some(PeerRole::GatewayS3) => false,
-                        AutoRagRpcReq::ListPolicies
-                        | AutoRagRpcReq::GetStatus { .. }
-                        | AutoRagRpcReq::GetStatuses { .. }
-                        | AutoRagRpcReq::ListAllDlq { .. }
-                        | AutoRagRpcReq::ListPolicyDlq { .. }
-                        | AutoRagRpcReq::QueueStats => true,
-                        _ => false,
+                    |role, req| {
+                        role != Some(PeerRole::GatewayS3)
+                            || matches!(req, AutoRagRpcReq::GetBucketAutoIndex { .. })
                     },
                 ),
                 (
@@ -359,7 +328,7 @@ impl ExtService for dyn AutoRagRpcHandler {
                         PeerRole::Console,
                         PeerRole::GatewayS3,
                     ],
-                    |_, req| matches!(req, AutoRagRpcReq::EnqueueEvent { .. }),
+                    |_, _| true,
                 ),
                 (
                     PATH_AUTORAG_ADMIN,
@@ -374,12 +343,7 @@ impl ExtService for dyn AutoRagRpcHandler {
                         AutoRagRpcReq::Mutate { .. } | AutoRagRpcReq::Provider { .. } => {
                             role == Some(PeerRole::Console)
                         }
-                        AutoRagRpcReq::UpsertPolicy(_)
-                        | AutoRagRpcReq::EnsureTableAndUpsertPolicy { .. }
-                        | AutoRagRpcReq::DeletePolicy { .. }
-                        | AutoRagRpcReq::ReplayDlq { .. }
-                        | AutoRagRpcReq::DrainNow => true,
-                        _ => false,
+                        _ => true,
                     },
                 ),
             ],
@@ -399,11 +363,9 @@ impl ExtService for dyn ShieldRpcHandler {
     const NAME: &'static str = "shield-rpc";
 
     fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
-        register_sync_routes(
+        register_sync_routes::<ShieldService, _>(
             router,
             handler,
-            decode_shield_rpc_req,
-            encode_shield_rpc_resp,
             ShieldRpcHandler::handle,
             &[
                 (
@@ -411,21 +373,21 @@ impl ExtService for dyn ShieldRpcHandler {
                     QosTier::P0,
                     Class::Control,
                     &ALL_GATEWAY_AND_CONTROL_ROLES,
-                    |_, req| req.rpc_path() == PATH_SHIELD_READ,
+                    |_, _| true,
                 ),
                 (
                     PATH_SHIELD_EVENT,
                     QosTier::P0,
                     Class::Control,
                     &ALL_GATEWAY_AND_CONTROL_ROLES,
-                    |_, req| req.rpc_path() == PATH_SHIELD_EVENT,
+                    |_, _| true,
                 ),
                 (
                     PATH_SHIELD_ADMIN,
                     QosTier::P0,
                     Class::Control,
                     &CONTROL_ROLES,
-                    |_, req| req.rpc_path() == PATH_SHIELD_ADMIN,
+                    |_, _| true,
                 ),
             ],
         )
@@ -538,5 +500,315 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn ext_rpc_end_to_end_routes_and_path_mismatch_rejection() -> Result<()> {
+        use super::super::{
+            AutoRagClient, BranchClient, BranchTableClient, LiveEventsClient,
+            LiveEventsRpcExtension, LiveEventsRpcHandler, PATH_LIVE_EVENTS_POLL,
+            PATH_LIVE_EVENTS_PUBLISH, ProjectionClient, ShieldClient,
+        };
+        use crate::{
+            AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig,
+            start_multiplex_tls,
+        };
+        use contracts::{
+            auto_rag::rpc::AutoRagQueueStats,
+            branch_stack::{StackAuthContext, StackBranchError},
+            events::{
+                CloudEvent, EventSeverity, LiveEventsPollRequest, LiveEventsPollResponse,
+                LiveEventsRpcReq, LiveEventsRpcResp, TraceCloudEvent, TraceEventData,
+                TraceEventType,
+            },
+            rpc_wire::MAX_EXT_RPC_WIRE_BYTES,
+            table::{BranchTableRpcReqRef, TableBranchContext},
+            unified_view::{DeleteProjectionReq, ProjectionId},
+        };
+        use std::{
+            collections::BTreeMap,
+            net::{Ipv4Addr, SocketAddr},
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        struct StubService {
+            calls: AtomicUsize,
+        }
+
+        impl StubService {
+            fn bump(&self) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        impl BranchRpcHandler for StubService {
+            fn handle_branch(&self, req: BranchRpcReq) -> Result<BranchRpcResp> {
+                self.bump();
+                match req {
+                    BranchRpcReq::ListBranches { .. } => Ok(BranchRpcResp::Branches(Vec::new())),
+                    _ => Ok(BranchRpcResp::Unit),
+                }
+            }
+
+            fn handle_table_branch(&self, _req: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
+                self.bump();
+                Ok(BranchTableRpcResp::GetItem(contracts::table::GetItemResp {
+                    item: None,
+                }))
+            }
+
+            fn handle_stack_branch(&self, _req: StackBranchRpcReq) -> Result<StackBranchRpcResp> {
+                self.bump();
+                Ok(StackBranchRpcResp::Stack(Err(
+                    StackBranchError::StackNotFound("none".into()),
+                )))
+            }
+        }
+
+        impl ProjectionRpcHandler for StubService {
+            fn handle(&self, req: ProjectionRpcReq) -> Result<ProjectionRpcResp> {
+                self.bump();
+                match req {
+                    ProjectionRpcReq::List => Ok(ProjectionRpcResp::List(Vec::new())),
+                    ProjectionRpcReq::Delete(_) => Ok(ProjectionRpcResp::Unit),
+                    _ => Ok(ProjectionRpcResp::Unit),
+                }
+            }
+        }
+
+        impl AutoRagRpcHandler for StubService {
+            fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
+                self.bump();
+                match req {
+                    AutoRagRpcReq::QueueStats => {
+                        Ok(AutoRagRpcResp::QueueStats(AutoRagQueueStats::default()))
+                    }
+                    AutoRagRpcReq::EnqueueEvent { .. } => Ok(AutoRagRpcResp::Unit),
+                    AutoRagRpcReq::DrainNow => Ok(AutoRagRpcResp::Drained(3)),
+                    _ => Ok(AutoRagRpcResp::Unit),
+                }
+            }
+        }
+
+        impl ShieldRpcHandler for StubService {
+            fn handle(&self, req: ShieldRpcReq) -> Result<ShieldRpcResp> {
+                self.bump();
+                match req {
+                    ShieldRpcReq::ListEvents => Ok(ShieldRpcResp::Events(Vec::new())),
+                    _ => Ok(ShieldRpcResp::Unit),
+                }
+            }
+        }
+
+        impl LiveEventsRpcHandler for StubService {
+            fn handle(&self, req: LiveEventsRpcReq) -> Result<LiveEventsRpcResp> {
+                self.bump();
+                match req {
+                    LiveEventsRpcReq::PublishBatch { events } => Ok(LiveEventsRpcResp::Published {
+                        accepted: events.len() as u32,
+                        latest_seq: 1,
+                        dropped_total: 0,
+                    }),
+                    LiveEventsRpcReq::Poll(_) => {
+                        Ok(LiveEventsRpcResp::Poll(LiveEventsPollResponse {
+                            events: Vec::new(),
+                            next_seq: 1,
+                            latest_seq: 1,
+                            ring_id: "ring-1".into(),
+                            start_after_seq: 0,
+                            resume_gap: false,
+                            dropped_total: 0,
+                        }))
+                    }
+                }
+            }
+        }
+
+        let stub = Arc::new(StubService {
+            calls: AtomicUsize::new(0),
+        });
+        let pair = crate::tests::mtls_pair("ext-rpc-contract", PeerRole::Agent, PeerRole::Console)?;
+        let services = MultiplexServices::default()
+            .with_extension(&BranchRpcExtension::new(stub.clone()))?
+            .with_extension(&ProjectionRpcExtension::new(stub.clone()))?
+            .with_extension(&AutoRagRpcExtension::new(stub.clone()))?
+            .with_extension(&ShieldRpcExtension::new(stub.clone()))?
+            .with_extension(&LiveEventsRpcExtension::new(stub.clone()))?;
+        let server = start_multiplex_tls(
+            ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            services,
+            &pair.srv_cert,
+            &pair.srv_key,
+            &pair.ca_pem,
+        )?;
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(server.address()),
+            AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
+        )?;
+        let conn = pool.primary_connection()?;
+
+        // 1. Normal successful calls across every migrated route family.
+        let branch = BranchClient::from_pool(pool.clone());
+        assert_eq!(
+            branch.call(&BranchRpcReq::ListBranches { scope: None })?,
+            BranchRpcResp::Branches(Vec::new())
+        );
+        assert!(matches!(
+            branch.stack_call(&StackBranchRpcReq::Get {
+                ctx: StackAuthContext {
+                    account: "acct".into(),
+                    owner: contracts::BranchOwner::local_admin(),
+                    principal: "console".into(),
+                    region: "us-east-1".into(),
+                },
+                name: "s1".into(),
+            })?,
+            StackBranchRpcResp::Stack(Err(StackBranchError::StackNotFound(_)))
+        ));
+        let branch_table = BranchTableClient::from_pool(pool.clone());
+        let table_ctx = TableBranchContext::default();
+        let table_name = "items".to_owned();
+        assert_eq!(
+            branch_table.call(BranchTableRpcReqRef::DescribeTable {
+                ctx: &table_ctx,
+                table_name: &table_name,
+            })?,
+            BranchTableRpcResp::GetItem(contracts::table::GetItemResp { item: None })
+        );
+
+        let projection = ProjectionClient::from_pool(pool.clone());
+        assert_eq!(
+            projection.call(&ProjectionRpcReq::List)?,
+            ProjectionRpcResp::List(Vec::new())
+        );
+        let del_proj = ProjectionRpcReq::Delete(DeleteProjectionReq {
+            projection_id: ProjectionId::parse("proj-1")?,
+        });
+        assert_eq!(projection.call(&del_proj)?, ProjectionRpcResp::Unit);
+
+        let autorag = AutoRagClient::from_pool(pool.clone());
+        assert_eq!(
+            autorag.call(&AutoRagRpcReq::QueueStats)?,
+            AutoRagRpcResp::QueueStats(AutoRagQueueStats::default())
+        );
+        let event = CloudEvent {
+            specversion: "1.0".into(),
+            id: "evt-1".into(),
+            source: "gamja://s3".into(),
+            event_type: "gamja.object.created".into(),
+            subject: "docs/a.txt".into(),
+            time_ms: 1,
+            tenant_id: Some("acct".into()),
+            severity: EventSeverity::Info,
+            data: serde_json::json!({}),
+        };
+        let enqueue_req = AutoRagRpcReq::EnqueueEvent {
+            event: event.clone(),
+            dataset_hint_id: None,
+        };
+        assert_eq!(autorag.call(&enqueue_req)?, AutoRagRpcResp::Unit);
+        assert_eq!(
+            autorag.call(&AutoRagRpcReq::DrainNow)?,
+            AutoRagRpcResp::Drained(3)
+        );
+
+        let shield = ShieldClient::from_pool(pool.clone());
+        assert_eq!(
+            shield.call(&ShieldRpcReq::ListEvents)?,
+            ShieldRpcResp::Events(Vec::new())
+        );
+        let record_event = ShieldRpcReq::RecordEvent(event);
+        assert_eq!(shield.call(&record_event)?, ShieldRpcResp::Unit);
+        let unquarantine = ShieldRpcReq::Unquarantine {
+            principal_id: "user-1".into(),
+        };
+        assert_eq!(shield.call(&unquarantine)?, ShieldRpcResp::Unit);
+
+        let live_events = LiveEventsClient::from_pool(pool.clone());
+        let trace_event = TraceCloudEvent {
+            specversion: "1.0".into(),
+            id: "tr-1".into(),
+            source: "gamja://test".into(),
+            event_type: TraceEventType::FunctionInvocationStarted,
+            subject: "k".into(),
+            time: "2026-01-01T00:00:00Z".into(),
+            datacontenttype: "application/json".into(),
+            data: TraceEventData::for_function("acct", "ns", "fn1", "ok"),
+        };
+        assert_eq!(
+            live_events.publish_batch(vec![trace_event.clone()])?,
+            (1, 1, 0)
+        );
+        let poll_req = LiveEventsPollRequest {
+            account: "acct".into(),
+            namespace: "ns".into(),
+            types_glob: None,
+            function_name: None,
+            after: None,
+            limit: 10,
+            tail_only: false,
+        };
+        assert_eq!(
+            live_events
+                .poll_all_nodes(&poll_req, &BTreeMap::new())?
+                .len(),
+            1
+        );
+
+        // 2. Real RPC path/route mismatches must be rejected with Unauthorized before handler runs.
+        let calls_before = stub.calls.load(Ordering::SeqCst);
+        let mismatches: [(&str, Vec<u8>); 9] = [
+            (
+                PATH_PROJECTION_READ,
+                ProjectionService::encode_req(&del_proj)?,
+            ),
+            (
+                PATH_PROJECTION_WRITE,
+                ProjectionService::encode_req(&ProjectionRpcReq::List)?,
+            ),
+            (
+                PATH_AUTORAG_READ,
+                AutoRagService::encode_req(&AutoRagRpcReq::DrainNow)?,
+            ),
+            (
+                PATH_AUTORAG_EVENT,
+                AutoRagService::encode_req(&AutoRagRpcReq::QueueStats)?,
+            ),
+            (
+                PATH_AUTORAG_ADMIN,
+                AutoRagService::encode_req(&enqueue_req)?,
+            ),
+            (PATH_SHIELD_READ, ShieldService::encode_req(&unquarantine)?),
+            (
+                PATH_SHIELD_ADMIN,
+                ShieldService::encode_req(&ShieldRpcReq::ListEvents)?,
+            ),
+            (
+                PATH_LIVE_EVENTS_PUBLISH,
+                contracts::events::encode_live_events_req(&LiveEventsRpcReq::Poll(poll_req))?,
+            ),
+            (
+                PATH_LIVE_EVENTS_POLL,
+                contracts::events::encode_live_events_req(&LiveEventsRpcReq::PublishBatch {
+                    events: vec![trace_event],
+                })?,
+            ),
+        ];
+        for (wrong_path, body) in mismatches {
+            let err = conn
+                .raw_binary(wrong_path, body, MAX_EXT_RPC_WIRE_BYTES)
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Unauthorized),
+                "expected Unauthorized for mismatched path {wrong_path}, got {err:?}"
+            );
+        }
+        assert_eq!(
+            stub.calls.load(Ordering::SeqCst),
+            calls_before,
+            "mismatched path must reject before invoking handler"
+        );
+
+        server.shutdown()
     }
 }

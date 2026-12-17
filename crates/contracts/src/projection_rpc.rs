@@ -40,6 +40,18 @@ pub enum ProjectionRpcReq {
     DeleteBound(DeleteProjectionReq, u64),
 }
 
+impl ProjectionRpcReq {
+    /// Canonical `:7000` RPC route path for this operation.
+    pub const fn rpc_path(&self) -> &'static str {
+        match self {
+            Self::List | Self::Get(_) | Self::Origin(_) | Self::Inspect(_) => PATH_PROJECTION_READ,
+            Self::Create(_) | Self::Delete(_) | Self::CreateOverlay(..) | Self::DeleteBound(..) => {
+                PATH_PROJECTION_WRITE
+            }
+        }
+    }
+}
+
 /// Typed binary-framed reply returned by `/v1/projection/*`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ProjectionRpcResp {

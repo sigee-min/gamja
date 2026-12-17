@@ -174,6 +174,11 @@ pub enum BranchTableRpcReqRef<'a> {
 }
 
 impl BranchTableRpcReq {
+    /// Canonical `:7000` RPC route path for branch-qualified table operations.
+    pub const fn rpc_path(&self) -> &'static str {
+        PATH_BRANCH_TABLE_CALL
+    }
+
     /// Borrow this owned wire request as a zero-copy [`BranchTableRpcReqRef`].
     pub fn as_ref(&self) -> BranchTableRpcReqRef<'_> {
         match self {

@@ -311,6 +311,11 @@ impl CreditGate {
         (bytes / CREDIT_UNIT_BYTES).min(usize::from(u16::MAX)) as u16
     }
 
+    #[cfg(test)]
+    pub fn available_bytes(&self) -> usize {
+        self.available_bytes.load(Ordering::Acquire)
+    }
+
     /// Whether a nonempty receive lease still holds window space.
     pub(crate) fn has_pending_receive(&self) -> bool {
         self.available_bytes.load(Ordering::Acquire) < self.max_window_bytes

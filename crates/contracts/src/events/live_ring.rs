@@ -5,14 +5,17 @@
 //! increments [`EVENTS_RING_DROPPED_TOTAL_METRIC`].
 
 use super::cloudevent::{TraceCloudEvent, generate_trace_event_id};
-use crate::rpc_wire::{decode_rpc_wire, encode_rpc_wire};
-use model::{BoundedRing, Result, binary::Magic};
+use model::{BoundedRing, binary::Magic};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+
+/// Canonical `:7000` RPC paths for live CloudEvents ring publish and poll.
+pub const PATH_LIVE_EVENTS_PUBLISH: &str = "/v1/events/publish";
+pub const PATH_LIVE_EVENTS_POLL: &str = "/v1/events/poll";
 
 /// Default per-node ring capacity (`16_384` CloudEvents).
 pub const DEFAULT_LIVE_EVENT_RING_CAPACITY: usize = 16_384;
@@ -85,6 +88,16 @@ pub enum LiveEventsRpcReq {
     Poll(LiveEventsPollRequest),
 }
 
+impl LiveEventsRpcReq {
+    /// Canonical `:7000` RPC route path for this operation.
+    pub const fn rpc_path(&self) -> &'static str {
+        match self {
+            Self::PublishBatch { .. } => PATH_LIVE_EVENTS_PUBLISH,
+            Self::Poll(_) => PATH_LIVE_EVENTS_POLL,
+        }
+    }
+}
+
 /// Typed `:7000` extension RPC response for live CloudEvents ring publish/poll.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LiveEventsRpcResp {
@@ -96,24 +109,10 @@ pub enum LiveEventsRpcResp {
     Poll(LiveEventsPollResponse),
 }
 
-/// Encode a [`LiveEventsRpcReq`] into a BLAKE3-sealed [`Magic::LiveEventsRpcWire`] frame.
-pub fn encode_live_events_req(req: &LiveEventsRpcReq) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::LiveEventsRpcWire, req)
-}
-
-/// Decode a [`LiveEventsRpcReq`] from a BLAKE3-sealed [`Magic::LiveEventsRpcWire`] frame.
-pub fn decode_live_events_req(bytes: &[u8]) -> Result<LiveEventsRpcReq> {
-    decode_rpc_wire(Magic::LiveEventsRpcWire, bytes)
-}
-
-/// Encode a [`LiveEventsRpcResp`] into a BLAKE3-sealed [`Magic::LiveEventsRpcWire`] frame.
-pub fn encode_live_events_resp(resp: &LiveEventsRpcResp) -> Result<Vec<u8>> {
-    encode_rpc_wire(Magic::LiveEventsRpcWire, resp)
-}
-
-/// Decode a [`LiveEventsRpcResp`] from a BLAKE3-sealed [`Magic::LiveEventsRpcWire`] frame.
-pub fn decode_live_events_resp(bytes: &[u8]) -> Result<LiveEventsRpcResp> {
-    decode_rpc_wire(Magic::LiveEventsRpcWire, bytes)
+crate::define_rpc_wire_codec! {
+    magic: Magic::LiveEventsRpcWire,
+    req: LiveEventsRpcReq => (encode_live_events_req, decode_live_events_req),
+    resp: LiveEventsRpcResp => (encode_live_events_resp, decode_live_events_resp),
 }
 
 const LIVE_EVENT_SEGMENT_SIZE: usize = 128;

@@ -6,6 +6,8 @@ mod cache;
 mod fanout;
 mod platform;
 mod ports;
+#[cfg(test)]
+mod topology_fail_closed_tests;
 
 pub use self::cache::{DEFAULT_LRU_CAP, DirectoryFetcher};
 

@@ -8,6 +8,11 @@ use crate::{events::CloudEvent, table::TableId};
 use model::binary::Magic;
 use serde::{Deserialize, Serialize};
 
+/// Canonical `:7000` RPC paths for Auto-RAG read, event, and admin operations.
+pub const PATH_AUTORAG_READ: &str = "/v1/autorag/read";
+pub const PATH_AUTORAG_EVENT: &str = "/v1/autorag/event";
+pub const PATH_AUTORAG_ADMIN: &str = "/v1/autorag/admin";
+
 /// Maximum number of policy IDs in one status batch on the wire.
 pub const MAX_AUTORAG_STATUS_BATCH: usize = 32;
 
@@ -117,6 +122,32 @@ pub enum AutoRagRpcReq {
     DeleteBucketAutoIndex {
         bucket: String,
     },
+}
+
+impl AutoRagRpcReq {
+    /// Canonical `:7000` RPC route path for this operation.
+    pub const fn rpc_path(&self) -> &'static str {
+        match self {
+            Self::ListPolicies
+            | Self::GetStatus { .. }
+            | Self::GetStatuses { .. }
+            | Self::ListAllDlq { .. }
+            | Self::ListPolicyDlq { .. }
+            | Self::QueueStats
+            | Self::GetBucketAutoIndex { .. } => PATH_AUTORAG_READ,
+            Self::EnqueueEvent { .. } => PATH_AUTORAG_EVENT,
+            Self::Provider { .. }
+            | Self::Mutate { .. }
+            | Self::UpsertPolicy(_)
+            | Self::EnsureTableAndUpsertPolicy { .. }
+            | Self::DeletePolicy { .. }
+            | Self::ReplayDlq { .. }
+            | Self::DrainNow
+            | Self::PutBucketAutoIndex(_)
+            | Self::ReconcileBucketAutoIndex { .. }
+            | Self::DeleteBucketAutoIndex { .. } => PATH_AUTORAG_ADMIN,
+        }
+    }
 }
 
 /// Typed binary-framed Auto-RAG reply.

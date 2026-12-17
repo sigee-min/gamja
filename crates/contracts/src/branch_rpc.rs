@@ -39,6 +39,13 @@ pub enum BranchRpcReq {
     RestoreBlockSnapshot(BlockVolumeRestoreReq),
 }
 
+impl BranchRpcReq {
+    /// Canonical `:7000` RPC route path for store and block branch operations.
+    pub const fn rpc_path(&self) -> &'static str {
+        PATH_BRANCH_CALL
+    }
+}
+
 /// Typed binary-framed reply returned by `/v1/branch/call`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BranchRpcResp {
@@ -90,6 +97,13 @@ pub enum StackBranchRpcReq {
     ListRestorePoints(crate::branch_stack::Admitted<crate::branch_stack::ListRestorePoints>),
     DeleteRestorePoint(crate::branch_stack::Admitted<crate::branch_stack::DeleteRestorePoint>),
     ForkRestorePoint(crate::branch_stack::Admitted<crate::branch_stack::ForkRestorePoint>),
+}
+
+impl StackBranchRpcReq {
+    /// Canonical `:7000` RPC route path for stack branch operations.
+    pub const fn rpc_path(&self) -> &'static str {
+        PATH_BRANCH_STACK
+    }
 }
 
 /// Typed binary-framed reply returned by `/v1/branch/stack`.
