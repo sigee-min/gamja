@@ -122,6 +122,17 @@ impl Authority {
                 .ok_or(Error::Unauthorized)?;
             Some(role.arn())
         } else {
+            let parsed = contracts::authz::parse_arn(&format!(
+                "arn:gamja:iam::{namespace}:static/AKIA0000000000000000"
+            ))
+            .map_err(|_| {
+                Error::InvalidArgument("non-root static access keys require role_arn".into())
+            })?;
+            if parsed.namespace != namespace {
+                return Err(Error::InvalidArgument(
+                    "non-root static access keys require role_arn".into(),
+                ));
+            }
             None
         };
 
