@@ -174,6 +174,7 @@ fn k8s_status(status: StatusCode, reason: &str, message: &str) -> Response<KubeB
 struct MockCluster {
     issuer: String,
     signing_key: OidcSigningKey,
+    clock: Arc<dyn Clock>,
     stacks: BTreeMap<(String, String), Value>,
     previews: BTreeMap<(String, String), Value>,
     configmaps: BTreeMap<(String, String), Value>,
@@ -182,10 +183,11 @@ struct MockCluster {
 }
 
 impl MockCluster {
-    fn new(issuer: String, signing_key: OidcSigningKey) -> Self {
+    fn new(issuer: String, signing_key: OidcSigningKey, clock: Arc<dyn Clock>) -> Self {
         Self {
             issuer,
             signing_key,
+            clock,
             stacks: BTreeMap::new(),
             previews: BTreeMap::new(),
             configmaps: BTreeMap::new(),
@@ -195,7 +197,7 @@ impl MockCluster {
     }
 
     fn sign_sa_jwt(&self, namespace: &str, sa_name: &str, audience: &str) -> String {
-        let now = now_secs();
+        let now = self.clock.now_secs();
         let claims = json!({
             "iss": self.issuer,
             "sub": format!("system:serviceaccount:{namespace}:{sa_name}"),
@@ -227,7 +229,7 @@ impl MockCluster {
                 .cloned()
                 .unwrap_or_else(|| "gamja-sts".into());
             let jwt = self.sign_sa_jwt(ns, sa, &aud);
-            let exp = now_secs() + 900;
+            let exp = self.clock.now_secs() + 900;
             token_req.status = Some(TokenRequestStatus {
                 token: jwt,
                 expiration_timestamp: k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
@@ -440,12 +442,8 @@ impl PreviewHarness {
             "GAMJA_TLS_DIR" => Some(tls.to_str().expect("path").into()),
             _ => None,
         })?;
-        // Keep the in-process agent and readonly authz gateways on one frozen clock
-        // (+120s within the 300s SigV4 skew window) so 1s stack-mutation deadlines
-        // never flake under CI CPU contention and 30s stack leases stay valid against
-        // id-vault's wall clock for the duration of multi-step tests.
-        let agent_clock = FakeClock::new_ms((now_secs() + 120) * 1000);
-        let node = AgentNode::start_with_clock(config, agent_clock.clone())?;
+        let clock = FakeClock::new_ms(now_secs() * 1000);
+        let node = AgentNode::start_with_clock(config, clock.clone())?;
         let peer = |role| -> Result<AgentPool> {
             let (c, k) = pki.leaf_bytes(role, "client");
             AgentPool::direct(
@@ -485,7 +483,7 @@ impl PreviewHarness {
         let mut auth_cfg = AuthConfig::new(&endpoint)?;
         auth_cfg.network.allow_insecure_loopback = true;
         auth_cfg.authz.security_max_staleness_secs = 3600;
-        let authority = Authority::new(platform_tables, auth_cfg).await?;
+        let authority = Authority::new_with_clock(platform_tables, auth_cfg, clock.clone()).await?;
         let bindings: Vec<OperatorBinding> = namespaces
             .iter()
             .map(|ns| OperatorBinding {
@@ -594,21 +592,17 @@ impl PreviewHarness {
         )?;
         svc.authority.sync_authz_epoch()?;
 
-        let auth_clock_ms = agent_clock.now_ms();
         let new_readonly_auth = || {
             let tables =
                 PlatformTableClient::from_unified(node.table_router().expect("table router"));
             let origin = endpoint.clone();
+            let clock = clock.clone();
             async move {
                 let mut cfg = AuthConfig::new(&origin)?;
                 cfg.network.allow_insecure_loopback = true;
                 cfg.authz.security_max_staleness_secs = 3600;
-                let auth::ReadonlyAuthorityOpen::Ready(auth) = Authority::open_readonly_classified(
-                    tables,
-                    Box::new(cfg),
-                    FakeClock::new_ms(auth_clock_ms),
-                )
-                .await?
+                let auth::ReadonlyAuthorityOpen::Ready(auth) =
+                    Authority::open_readonly_classified(tables, Box::new(cfg), clock).await?
                 else {
                     panic!("vault must be initialized")
                 };
@@ -637,6 +631,7 @@ impl PreviewHarness {
         let edge_branch_pool = branch_pool.clone();
         let edge_table_pool = table_pool.clone();
         let edge_iam_pool = peer(PeerRole::Console)?;
+        let edge_clock = clock.clone();
         let edge_task = tokio::spawn(serve_api_http(
             listener,
             None,
@@ -650,6 +645,7 @@ impl PreviewHarness {
                 let branch_pool = edge_branch_pool.clone();
                 let table_pool = edge_table_pool.clone();
                 let iam_pool = edge_iam_pool.clone();
+                let clock = edge_clock.clone();
                 async move {
                     let path = req.uri().path().to_owned();
                     let target = req
@@ -688,7 +684,7 @@ impl PreviewHarness {
                                 headers: &parts.headers,
                                 body: &bytes,
                             };
-                            return handle_sqs_http(&sqs_gw, sigv4).await;
+                            return handle_sqs_http(&sqs_gw, clock.as_ref(), sigv4).await;
                         }
                         if op.starts_with("DynamoDB_20120810.") {
                             let (parts, body) = req.into_parts();
@@ -700,7 +696,8 @@ impl PreviewHarness {
                                 headers: &parts.headers,
                                 body: &bytes,
                             };
-                            return handle_ddb_http(&ddb_gw, &table_pool, sigv4).await;
+                            return handle_ddb_http(&ddb_gw, &table_pool, clock.as_ref(), sigv4)
+                                .await;
                         }
                     }
                     id_vault::http::handle_hyper_request(svc, req, peer.map(|a| a.ip()), None).await
@@ -708,7 +705,11 @@ impl PreviewHarness {
             },
         ));
 
-        let cluster = Arc::new(Mutex::new(MockCluster::new(issuer, signing_key)));
+        let cluster = Arc::new(Mutex::new(MockCluster::new(
+            issuer,
+            signing_key,
+            clock.clone(),
+        )));
         let (service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
         let shared_cluster = cluster.clone();
         let k8s_task = tokio::spawn(async move {
@@ -728,11 +729,12 @@ impl PreviewHarness {
             }
         });
         let kube_client = Client::new(service, "shop");
-        let creds = Arc::new(NamespaceCredentials::new(
+        let creds = Arc::new(NamespaceCredentials::with_clock(
             kube_client.clone(),
             HttpClient::new(HttpClientConfig::default())?,
             endpoint.clone(),
             "gamja-sts",
+            clock.clone(),
         ));
         let ctx = ControllerContext {
             client: kube_client,
@@ -766,7 +768,8 @@ impl PreviewHarness {
                 Arc::new(SigV4Signer),
                 HttpClient::new(HttpClientConfig::default())?,
             )
-            .expect("cli public client"),
+            .expect("cli public client")
+            .with_clock(clock.clone()),
         );
         let deploy_provider = creds
             .for_namespace(namespaces[0], DEPLOY_ROLE)
@@ -779,7 +782,8 @@ impl PreviewHarness {
                 Arc::new(SigV4Signer),
                 HttpClient::new(HttpClientConfig::default())?,
             )
-            .expect("deploy public client"),
+            .expect("deploy public client")
+            .with_clock(clock),
         );
 
         Ok(Self {
@@ -880,7 +884,7 @@ async fn handle_iam_stack_http(
         resource,
         region: REGION.into(),
         transport,
-        sync_deadline_ms: model::time::now_ms() + 3_600_000,
+        sync_deadline_ms: authority.authorizer().clock().now_ms() + 3_600_000,
     });
     parts.extensions.insert(iam_pool);
     let rebuilt = Request::from_parts(parts, Full::new(bytes));
@@ -935,6 +939,7 @@ fn handle_branch_http(branch_pool: &AgentPool, body: &[u8]) -> Response<Full<Byt
 
 async fn handle_sqs_http(
     gateway: &GatewaySigV4Authorizer,
+    clock: &dyn Clock,
     req: SigV4Request<'_>,
 ) -> Response<Full<Bytes>> {
     let body: Value = serde_json::from_slice(req.body).expect("sqs json");
@@ -983,10 +988,6 @@ async fn handle_sqs_http(
         }
     };
     if let Some(effect) = effect {
-        let remaining = 1000 - model::time::now_ms() % 1000;
-        if remaining < 350 {
-            tokio::time::sleep(Duration::from_millis(remaining)).await;
-        }
         return match gateway
             .publish_stack(req, auth::authz::AuthzRequest::new(action, &arn), effect)
             .await
@@ -1003,7 +1004,7 @@ async fn handle_sqs_http(
         .verify_and_authorize_with_freshness(
             req,
             QuarantineMode::AlwaysBlock,
-            now_secs(),
+            clock.now_secs(),
             SigV4AuthzInput {
                 action: action.into(),
                 resource_arn: arn,
@@ -1061,6 +1062,7 @@ async fn handle_sqs_http(
 async fn handle_ddb_http(
     gateway: &GatewaySigV4Authorizer,
     table_pool: &AgentPool,
+    clock: &dyn Clock,
     req: SigV4Request<'_>,
 ) -> Response<Full<Bytes>> {
     let body: Value = serde_json::from_slice(req.body).expect("ddb json");
@@ -1115,7 +1117,7 @@ async fn handle_ddb_http(
                     ttl: None,
                     stream_specification: None,
                     throughput: ProvisionedThroughput::default(),
-                    created_at_ms: model::time::now_ms(),
+                    created_at_ms: clock.now_ms(),
                     incarnation: 0,
                 };
                 spec.validate().expect("valid table spec");

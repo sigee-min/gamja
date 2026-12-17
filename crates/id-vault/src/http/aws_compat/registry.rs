@@ -20,7 +20,7 @@ use contracts::{
 use gateway_kit::runtime::spawn_blocking_mutation;
 use http::{Method, StatusCode};
 use http_body_util::Full;
-use model::{Error, Result, time::now_secs};
+use model::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use stack::registry::Registry;
 use transport::ext_rpc::stack::{REQUEST_LIMIT, delegated_call};
@@ -196,7 +196,13 @@ impl Boundary<'_> {
             .update(body);
         let pk = format!("STACK#REQUEST#{}", digest.finalize().to_hex());
         let store = &self.svc.store;
-        let expiry = now_secs().saturating_add(601);
+        let expiry = self
+            .svc
+            .authority
+            .authorizer()
+            .clock()
+            .now_secs()
+            .saturating_add(601);
         store
             .put_json_if_absent(store.ids.idp_tokens, &pk, "sigv4", &expiry, |item| {
                 set_ttl(item, Some(expiry))
@@ -264,7 +270,7 @@ impl Boundary<'_> {
                     let (destroy, token): (bool, String) =
                         self.open(&scope, lease.sealed_token()?)?;
                     self.publication(target, destroy)?.verify(lease, &token)?;
-                    if lease.expires_at_ms <= model::time::now_ms() {
+                    if lease.expires_at_ms <= self.svc.authority.authorizer().clock().now_ms() {
                         return Err(Error::Unauthorized);
                     }
                     lease.token = token;

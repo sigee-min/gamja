@@ -13,6 +13,7 @@ use contracts::{
 };
 use gateway_kit::http::{HttpServerConfig, serve_api_http, test_support::ClusterTestPki};
 use http_body_util::BodyExt;
+use model::time::now_secs;
 use pki::PeerRole;
 use stack::engine::{StackStatePort, StateError};
 use stack_client::{StackRegistryClient, conformance};

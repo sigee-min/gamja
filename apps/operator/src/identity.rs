@@ -213,6 +213,10 @@ impl NamespaceCredentials {
         }
     }
 
+    pub(crate) fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
+    }
+
     /// Return (or build and cache) a [`CachingProvider`] scoped to `(ns, role_arn)`.
     pub fn for_namespace(
         &self,

@@ -310,7 +310,7 @@ impl Authority {
                 };
             }
         }
-        if expires <= crate::now()? {
+        if expires <= self.authorizer.clock().now_secs() {
             let _ = self.revoke_sts_access_key_internal(&access).await;
             return Err(Error::Unauthorized);
         }
@@ -342,7 +342,7 @@ impl Authority {
         };
         // Verification never writes: expired records are reclaimed by the credential authority's
         // bounded `prune_expired` maintenance.
-        if issued.expires <= crate::now()? {
+        if issued.expires <= self.authorizer.clock().now_secs() {
             return Ok(None);
         }
         if issued.revoked {

@@ -12,10 +12,7 @@ use auth::{
 };
 use contracts::authz::{Decision, Principal};
 use gateway_kit::security::SecuritySyncTracker;
-use model::{
-    Error, Result,
-    time::{now_ms, now_secs},
-};
+use model::{Error, Result};
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 
 /// Authenticated caller resolved via `Authority` (either SigV4 `ASIA...`/`AKIA...` or OIDC Bearer).
@@ -71,7 +68,7 @@ impl IamBridge {
     /// Fail closed when the wired [`SecuritySyncTracker`] has exceeded its configured staleness bound.
     pub fn check_sync_freshness(&self) -> Result<()> {
         if let Some(tracker) = &self.sync_tracker
-            && tracker.is_stale_configured(now_ms())
+            && tracker.is_stale_configured(self.authority.authorizer().clock().now_ms())
         {
             return Err(Error::Backend("security sync stale".into()));
         }
@@ -150,7 +147,7 @@ impl IamBridge {
             &TrustEvalParams {
                 action: input.action,
                 role_arn: input.role_arn,
-                now_secs: now_secs(),
+                now_secs: self.authority.authorizer().clock().now_secs(),
                 request_tags: input.req_tags,
                 external_id: input.external_id,
                 email_verified: input.email_verified,
@@ -206,7 +203,7 @@ impl IamBridge {
         resource_policy_namespace: Option<&str>,
     ) -> Result<Decision> {
         self.check_sync_freshness()?;
-        let now = now_secs();
+        let now = self.authority.authorizer().clock().now_secs();
         if caller.expires_at_sec.is_some_and(|exp| exp <= now) {
             return Err(Error::Unauthorized);
         }

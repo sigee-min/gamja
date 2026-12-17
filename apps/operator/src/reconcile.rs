@@ -153,7 +153,8 @@ pub async fn build_public_client(
         Arc::new(auth::sigv4::SigV4Signer),
         HttpClient::new(HttpClientConfig::default()).map_err(|_| DENIED)?,
     )
-    .map_err(|_| DENIED)?;
+    .map_err(|_| DENIED)?
+    .with_clock(ctx.credentials.clock());
     Ok(Arc::new(client))
 }
 

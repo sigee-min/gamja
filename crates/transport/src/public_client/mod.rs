@@ -15,6 +15,7 @@ use bytes::Bytes;
 use contracts::{headers::amz, public_api::STS_PATH};
 use credentials::{CredentialProvider, Credentials};
 use http::{HeaderValue, Request, header::HOST};
+use model::time::{Clock, SystemClock};
 use std::sync::Arc;
 
 /// Narrow dependency-inverted port; auth provides the canonical SigV4 implementation.
@@ -36,6 +37,7 @@ pub struct PublicClient {
     provider: Arc<dyn CredentialProvider>,
     signer: Arc<dyn RequestSigner>,
     client: HttpClient,
+    clock: Arc<dyn Clock>,
 }
 
 /// Validate and normalize the origin accepted by the public client and STS provider.
@@ -84,7 +86,13 @@ impl PublicClient {
             provider,
             signer,
             client,
+            clock: Arc::new(SystemClock),
         })
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn origin(&self) -> &str {
@@ -205,7 +213,7 @@ impl PublicClient {
                 .credentials()
                 .await
                 .map_err(|error| PublicApiError::Credentials(Box::new(error)))?;
-            let now = model::time::now_secs();
+            let now = self.clock.now_secs();
             credentials
                 .validate(now)
                 .map_err(|error| PublicApiError::Credentials(Box::new(error)))?;
