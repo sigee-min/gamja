@@ -360,6 +360,36 @@ compute_main_digest() {
   printf '%s\n' "${_digest}"
 }
 
+assert_cli_tls_rejected() {
+  _case="$1"
+  _endpoint="$2"
+  _ca_file="$3"
+  _err_file="${TMP_DIR}/tls-negative.err"
+  : > "${_err_file}"
+
+  if [ -n "${_ca_file}" ]; then
+    if GAMJA_ENDPOINT="${_endpoint}" GAMJA_CA_FILE="${_ca_file}" \
+      "${GAMJA_CLI}" stack status -f "${REPO_DIR}/gamja.toml" --target main \
+      >/dev/null 2>"${_err_file}"; then
+      echo "SECURITY VIOLATION: gamja CLI unexpectedly succeeded for negative TLS case (${_case})" >&2
+      return 1
+    fi
+  else
+    if (unset GAMJA_CA_FILE; GAMJA_ENDPOINT="${_endpoint}" \
+      "${GAMJA_CLI}" stack status -f "${REPO_DIR}/gamja.toml" --target main) \
+      >/dev/null 2>"${_err_file}"; then
+      echo "SECURITY VIOLATION: gamja CLI unexpectedly succeeded for negative TLS case (${_case})" >&2
+      return 1
+    fi
+  fi
+
+  if ! grep -qF 'public API transport failure: Rejected' "${_err_file}"; then
+    echo "negative TLS case (${_case}) failed without TLS certificate verification rejection:" >&2
+    cat "${_err_file}" >&2
+    return 1
+  fi
+}
+
 require_cmd docker
 require_cmd kubectl
 require_cmd helm
@@ -999,6 +1029,27 @@ fi
 echo "==> Recording main stack and data digest before opening PR"
 MAIN_DIGEST_BEFORE="$(compute_main_digest)"
 echo "    main digest before: ${MAIN_DIGEST_BEFORE}"
+
+if [ -n "${INGRESS_CA}" ]; then
+  echo "==> Verifying negative TLS rejection against kind HTTPS Ingress (missing trust, wrong CA, SAN mismatch)"
+  assert_cli_tls_rejected "missing trust (GAMJA_CA_FILE unset)" "${GAMJA_HOST_ENDPOINT}" ""
+
+  WRONG_CA="${TMP_DIR}/wrong-ca.crt"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -subj "/CN=gamja-e2e-wrong-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -keyout "${TMP_DIR}/wrong-ca.key" \
+    -out "${WRONG_CA}" >/dev/null 2>&1
+  assert_cli_tls_rejected "wrong CA" "${GAMJA_HOST_ENDPOINT}" "${WRONG_CA}"
+
+  SAN_MISMATCH_HOST="wrong-san.${GAMJA_DATA_HOST}"
+  if ! python3 -c 'import ipaddress, socket, sys; infos = socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), type=socket.SOCK_STREAM); assert infos and all(ipaddress.ip_address(i[4][0]).is_loopback for i in infos)' "${SAN_MISMATCH_HOST}" "${INGRESS_LOCAL_PORT}" 2>/dev/null; then
+    echo "negative TLS SAN mismatch check requires ${SAN_MISMATCH_HOST} to resolve to loopback" >&2
+    exit 1
+  fi
+  assert_cli_tls_rejected "SAN mismatch (${SAN_MISMATCH_HOST})" "https://${SAN_MISMATCH_HOST}:${INGRESS_LOCAL_PORT}" "${INGRESS_CA}"
+fi
 
 echo "==> Applying Argo CD Pull Request ApplicationSet (Gitea generator)"
 kubectl -n argocd apply -f - <<'EOF'
