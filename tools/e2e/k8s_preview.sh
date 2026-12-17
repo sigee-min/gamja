@@ -18,10 +18,17 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 CLUSTER_NAME="${GAMJA_E2E_CLUSTER:-gamja-preview-e2e-$$}"
 KIND_IMAGE="${GAMJA_E2E_KIND_IMAGE:-kindest/node:v1.33.1}"
+INGRESS_NGINX_VERSION="${GAMJA_E2E_INGRESS_NGINX_VERSION:-controller-v1.12.1}"
 ARGOCD_VERSION="${GAMJA_E2E_ARGOCD_VERSION:-v2.14.11}"
 GITEA_IMAGE="${GAMJA_E2E_GITEA_IMAGE:-gitea/gitea:1.23.6}"
 GAMJA_REGION="${GAMJA_E2E_REGION:-us-east-1}"
 GAMJA_ADMIN_PASSWORD="${GAMJA_E2E_ADMIN_PASSWORD:-Gamja-E2E-Admin-Pass-2026!}"
+GAMJA_DATA_HOST="${GAMJA_E2E_DATA_HOST:-ingress-nginx-controller.ingress-nginx.svc.cluster.local}"
+GAMJA_ADMIN_HOST="${GAMJA_E2E_ADMIN_HOST:-admin.gamja.e2e.local}"
+GAMJA_S3_HOST="${GAMJA_E2E_S3_HOST:-s3.gamja.e2e.local}"
+INGRESS_LOCAL_PORT="${GAMJA_E2E_INGRESS_LOCAL_PORT:-18443}"
+INGRESS_LOCAL_IP=""
+INGRESS_CA=""
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gamja-k8s-preview.XXXXXX")"
 BIN_DIR="${TMP_DIR}/bin"
 PF_PIDS_FILE="${TMP_DIR}/pf.pids"
@@ -121,18 +128,69 @@ wait_for_jsonpath() {
   return 1
 }
 
+wait_for_endpoints() {
+  _ns="$1"
+  _svc="$2"
+  _timeout="${3:-120}"
+  _deadline=$(( $(date +%s) + _timeout ))
+  while [ "$(date +%s)" -lt "${_deadline}" ]; do
+    _ip="$(kubectl -n "${_ns}" get endpoints "${_svc}" -o jsonpath='{.subsets[0].addresses[0].ip}' 2>/dev/null || true)"
+    if [ -n "${_ip}" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "timed out waiting for endpoints ${_ns}/${_svc}" >&2
+  kubectl -n "${_ns}" describe endpoints "${_svc}" >&2 || true
+  return 1
+}
+
+wait_for_http_code() {
+  _desc="$1"
+  _expected="$2"
+  _timeout="$3"
+  shift 3
+  _deadline=$(( $(date +%s) + _timeout ))
+  _code="000"
+  while [ "$(date +%s)" -lt "${_deadline}" ]; do
+    _code="$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 5 "$@" 2>/dev/null || printf '000')"
+    if [ "${_code}" = "${_expected}" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "timed out waiting for ${_desc} (want HTTP ${_expected}, last='${_code}')" >&2
+  return 1
+}
+
+ingress_curl() {
+  if [ -n "${INGRESS_LOCAL_IP}" ]; then
+    curl -fsS --noproxy '*' \
+      --cacert "${INGRESS_CA}" \
+      --resolve "${GAMJA_DATA_HOST}:${INGRESS_LOCAL_PORT}:${INGRESS_LOCAL_IP}" \
+      --resolve "${GAMJA_ADMIN_HOST}:${INGRESS_LOCAL_PORT}:${INGRESS_LOCAL_IP}" \
+      "$@"
+  else
+    curl -fsS "$@"
+  fi
+}
+
 # Signed DynamoDB JSON-RPC call using AWS SigV4 (payload SHA-256 + x-amz-target signed).
 ddb_call() {
   _target="$1"
   _payload="$2"
   DDB_ENDPOINT="${GAMJA_HOST_ENDPOINT}" \
+  DDB_CONNECT_HOST="${INGRESS_LOCAL_IP}" \
+  DDB_CA_FILE="${INGRESS_CA}" \
   DDB_REGION="${GAMJA_REGION}" \
   DDB_TARGET="${_target}" \
   DDB_PAYLOAD="${_payload}" \
   python3 - <<'PY'
-import datetime, hashlib, hmac, os, ssl, sys, urllib.parse, urllib.request
+import datetime, hashlib, hmac, http.client, os, socket, ssl, sys, urllib.parse
 
 endpoint = os.environ["DDB_ENDPOINT"].rstrip("/") + "/"
+connect_host = os.environ.get("DDB_CONNECT_HOST", "")
+ca_file = os.environ.get("DDB_CA_FILE", "")
 region = os.environ["DDB_REGION"]
 target = os.environ["DDB_TARGET"]
 payload = os.environ["DDB_PAYLOAD"].encode("utf-8")
@@ -187,6 +245,7 @@ k_signing = sign(k_service, "aws4_request")
 signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
 
 req_headers = {
+    "Host": host,
     "Content-Type": hdrs["content-type"],
     "X-Amz-Content-Sha256": payload_hash,
     "X-Amz-Date": amz_date,
@@ -199,14 +258,33 @@ req_headers = {
 if st:
     req_headers["X-Amz-Security-Token"] = st
 
-req = urllib.request.Request(endpoint, data=payload, headers=req_headers, method="POST")
-ctx = ssl._create_unverified_context() if endpoint.startswith("https://") else None
-with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
+target_host = connect_host or parsed.hostname
+if parsed.scheme == "https":
+    port = parsed.port or 443
+    ctx = ssl.create_default_context(cafile=ca_file) if ca_file else ssl.create_default_context()
+    class ResolvedHTTPSConnection(http.client.HTTPSConnection):
+        def __init__(self, dial_host, sni_host, dial_port, context, timeout):
+            super().__init__(dial_host, dial_port, timeout=timeout, context=context)
+            self._sni_host = sni_host
+        def connect(self):
+            sock = socket.create_connection((self.host, self.port), self.timeout)
+            self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_host)
+    conn = ResolvedHTTPSConnection(target_host, parsed.hostname, port, ctx, 30)
+else:
+    port = parsed.port or 80
+    conn = http.client.HTTPConnection(target_host, port, timeout=30)
+
+try:
+    path_and_query = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    conn.request("POST", path_and_query, body=payload, headers=req_headers)
+    resp = conn.getresponse()
     body = resp.read().decode("utf-8")
     if resp.status != 200:
         sys.stderr.write(f"DynamoDB {target} returned HTTP {resp.status}: {body}\n")
         sys.exit(1)
     sys.stdout.write(body)
+finally:
+    conn.close()
 PY
 }
 
@@ -247,6 +325,7 @@ require_cmd helm
 require_cmd curl
 require_cmd jq
 require_cmd git
+require_cmd openssl
 require_cmd python3
 ensure_kind
 
@@ -282,7 +361,12 @@ kubectl create namespace gamja-system
 GAMJA_ENDPOINT="${GAMJA_E2E_ENDPOINT:-}"
 GAMJA_ADMIN_HOST_ENDPOINT="${GAMJA_E2E_ADMIN_ENDPOINT:-}"
 if [ -z "${GAMJA_ENDPOINT}" ]; then
-  echo "==> Installing local Gamja stack into gamja-system"
+  echo "==> Installing ingress-nginx (${INGRESS_NGINX_VERSION}) for kind"
+  kubectl apply -f "https://raw.githubusercontent.com/kubernetes/ingress-nginx/${INGRESS_NGINX_VERSION}/deploy/static/provider/kind/deploy.yaml" >/dev/null
+  kubectl -n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=180s
+  wait_for_endpoints ingress-nginx ingress-nginx-controller-admission 120
+
+  echo "==> Installing local Gamja stack into gamja-system behind HTTPS Ingress"
   for pair in \
     "gamja-agent:gamja-agent" \
     "gamja-id:gamja-id" \
@@ -296,14 +380,51 @@ if [ -z "${GAMJA_ENDPOINT}" ]; then
     img_name="${pair##*:}"
     build_local_image "$(find_binary "${bin_name}")" "${bin_name}" "${img_name}:e2e"
   done
+
+  INGRESS_CA="${TMP_DIR}/ingress.crt"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -subj "/CN=${GAMJA_DATA_HOST}" \
+    -addext "subjectAltName=DNS:${GAMJA_DATA_HOST},DNS:${GAMJA_ADMIN_HOST},DNS:${GAMJA_S3_HOST}" \
+    -keyout "${TMP_DIR}/ingress.key" \
+    -out "${INGRESS_CA}" >/dev/null 2>&1
+  kubectl -n gamja-system create secret tls gamja-e2e-tls \
+    --cert="${INGRESS_CA}" \
+    --key="${TMP_DIR}/ingress.key"
   kubectl -n gamja-system create secret generic gamja-e2e-admin \
     --from-literal=password="${GAMJA_ADMIN_PASSWORD}"
+
+  INGRESS_OUTER_CIDR="$(kubectl get nodes -o jsonpath='{.items[0].spec.podCIDR}' 2>/dev/null || true)"
+  if [ -z "${INGRESS_OUTER_CIDR}" ]; then
+    INGRESS_OUTER_CIDR="10.244.0.0/16"
+  fi
+
+  GAMJA_DATA_ORIGIN="https://${GAMJA_DATA_HOST}"
+  GAMJA_ADMIN_ORIGIN="https://${GAMJA_ADMIN_HOST}"
+
+  # Render both edge roles behind Ingress (ingress.enabled=true) matching tools/ci/deploy_edge.py
+  # and tools/deploy/helm/templates/{_edge.tpl,ingress.yaml}: Ingress terminates TLS on :443 and
+  # forwards plaintext h2c to gamja-edge-data:8443 and gamja-edge-control:8443.
   helm upgrade --install gamja "${ROOT}/tools/deploy/helm" \
     --namespace gamja-system \
+    --set fullnameOverride=gamja \
+    --set auth.oidc.enabled=false \
     --set auth.bootstrapAdminPasswordEnv=GAMJA_BOOTSTRAP_ADMIN_PASSWORD \
-    --set secrets.environment[0].name=GAMJA_BOOTSTRAP_ADMIN_PASSWORD \
-    --set secrets.environment[0].secretName=gamja-e2e-admin \
-    --set secrets.environment[0].key=password \
+    --set "auth.publicOrigin=${GAMJA_DATA_ORIGIN}" \
+    --set 'secrets.environment[0].name=GAMJA_BOOTSTRAP_ADMIN_PASSWORD' \
+    --set 'secrets.environment[0].secretName=gamja-e2e-admin' \
+    --set 'secrets.environment[0].key=password' \
+    --set ingress.enabled=true \
+    --set ingress.className=nginx \
+    --set ingress.tlsSecretName=gamja-e2e-tls \
+    --set "ingress.consoleHost=${GAMJA_DATA_HOST}" \
+    --set "ingress.adminConsoleHost=${GAMJA_ADMIN_HOST}" \
+    --set "ingress.s3Host=${GAMJA_S3_HOST}" \
+    --set "ingress.trustedOuterCIDRs[0]=${INGRESS_OUTER_CIDR}" \
+    --set table.enabled=true \
+    --set sqs.enabled=true \
+    --set idVault.enabled=true \
+    --set edgeData.replicaCount=1 \
+    --set edgeControl.replicaCount=1 \
     --set images.agent.repository=gamja-agent --set images.agent.tag=e2e \
     --set images.idVault.repository=gamja-id --set images.idVault.tag=e2e \
     --set images.consoleAdmin.repository=gamja-console-admin --set images.consoleAdmin.tag=e2e \
@@ -314,16 +435,36 @@ if [ -z "${GAMJA_ENDPOINT}" ]; then
     --set images.edge.repository=gamja-edge --set images.edge.tag=e2e \
     --set images.cli.repository=gamja-cli --set images.cli.tag=e2e \
     --wait --timeout 240s
-  GAMJA_ENDPOINT="https://gamja-edge-data.gamja-system.svc:8443"
-  kubectl -n gamja-system port-forward svc/gamja-edge-data 18443:8443 >/dev/null 2>&1 &
+
+  kubectl -n gamja-system rollout status deployment/gamja-edge-data --timeout=180s
+  kubectl -n gamja-system rollout status deployment/gamja-edge-control --timeout=180s
+  wait_for_endpoints gamja-system gamja-edge-data 120
+  wait_for_endpoints gamja-system gamja-edge-control 120
+
+  # Point gamja-operator and preview pods at the HTTPS Ingress front door so SigV4 iam calls
+  # (/auth/v1/authz/*) route to gamja-edge-control and data calls route to gamja-edge-data.
+  GAMJA_ENDPOINT="${GAMJA_DATA_ORIGIN}"
+  INGRESS_LOCAL_IP="127.0.0.1"
+  kubectl -n ingress-nginx port-forward svc/ingress-nginx-controller "${INGRESS_LOCAL_PORT}:443" >/dev/null 2>&1 &
   printf '%s\n' "$!" >> "${PF_PIDS_FILE}"
-  kubectl -n gamja-system port-forward svc/gamja-edge-control 18444:8443 >/dev/null 2>&1 &
-  printf '%s\n' "$!" >> "${PF_PIDS_FILE}"
-  GAMJA_HOST_ENDPOINT="${GAMJA_E2E_HOST_ENDPOINT:-https://127.0.0.1:18443}"
-  GAMJA_ADMIN_HOST_ENDPOINT="${GAMJA_ADMIN_HOST_ENDPOINT:-https://127.0.0.1:18444}"
+  GAMJA_HOST_ENDPOINT="${GAMJA_E2E_HOST_ENDPOINT:-https://${GAMJA_DATA_HOST}:${INGRESS_LOCAL_PORT}}"
+  GAMJA_ADMIN_HOST_ENDPOINT="${GAMJA_ADMIN_HOST_ENDPOINT:-https://${GAMJA_ADMIN_HOST}:${INGRESS_LOCAL_PORT}}"
+
+  # Wait on real HTTP readiness signals through the Ingress TLS front door (matching smoke_edge.sh):
+  # data host /console/ -> 303 (/console/user/) via edge-data; admin host /console/ -> 200 via edge-control.
+  wait_for_http_code "Ingress data front door (${GAMJA_DATA_HOST})" "303" 90 \
+    --cacert "${INGRESS_CA}" \
+    --resolve "${GAMJA_DATA_HOST}:${INGRESS_LOCAL_PORT}:${INGRESS_LOCAL_IP}" \
+    "${GAMJA_HOST_ENDPOINT}/console/"
+  wait_for_http_code "Ingress admin front door (${GAMJA_ADMIN_HOST})" "200" 90 \
+    --cacert "${INGRESS_CA}" \
+    --resolve "${GAMJA_ADMIN_HOST}:${INGRESS_LOCAL_PORT}:${INGRESS_LOCAL_IP}" \
+    "${GAMJA_ADMIN_HOST_ENDPOINT}/console/"
 else
   GAMJA_HOST_ENDPOINT="${GAMJA_E2E_HOST_ENDPOINT:-${GAMJA_ENDPOINT}}"
   GAMJA_ADMIN_HOST_ENDPOINT="${GAMJA_ADMIN_HOST_ENDPOINT:-${GAMJA_HOST_ENDPOINT}}"
+  GAMJA_DATA_ORIGIN="${GAMJA_E2E_DATA_ORIGIN:-${GAMJA_HOST_ENDPOINT}}"
+  GAMJA_ADMIN_ORIGIN="${GAMJA_E2E_ADMIN_ORIGIN:-${GAMJA_ADMIN_HOST_ENDPOINT}}"
 fi
 
 echo "==> Installing gamja-operator Helm chart"
@@ -382,12 +523,7 @@ kubectl -n gitea exec "${GITEA_POD}" -- su -s /bin/sh git -c \
 
 kubectl -n gitea port-forward svc/gitea 13000:3000 >/dev/null 2>&1 &
 printf '%s\n' "$!" >> "${PF_PIDS_FILE}"
-_i=0
-while [ "${_i}" -lt 30 ]; do
-  curl -fsS http://127.0.0.1:13000/api/v1/version >/dev/null 2>&1 && break
-  _i=$((_i + 1))
-  sleep 1
-done
+wait_for_http_code "Gitea port-forward" "200" 60 http://127.0.0.1:13000/api/v1/version
 
 GITEA_TOKEN="$(curl -fsS -u gamja:gamja-e2e-pass -X POST \
   -H 'Content-Type: application/json' \
@@ -410,9 +546,11 @@ if [ -z "${OIDC_ISSUER}" ] || [ "${OIDC_ISSUER}" = "null" ] || [ -z "${OIDC_JWKS
 fi
 
 ADMIN_COOKIE_JAR="${TMP_DIR}/admin.cookies"
+USER_COOKIE_JAR="${TMP_DIR}/user.cookies"
 ADMIN_LOGIN_BODY="$(jq -n --arg pw "${GAMJA_ADMIN_PASSWORD}" '{username:"admin",password:$pw}')"
-ADMIN_LOGIN_RESP="$(curl -fsSk -c "${ADMIN_COOKIE_JAR}" -X POST \
-  -H "Origin: ${GAMJA_ADMIN_HOST_ENDPOINT}" \
+# Admin Console (edge-control via adminConsoleHost) owns /console/api/admin/* and /auth/v1/authz/*.
+ADMIN_LOGIN_RESP="$(ingress_curl -c "${ADMIN_COOKIE_JAR}" -X POST \
+  -H "Origin: ${GAMJA_ADMIN_ORIGIN}" \
   -H "Content-Type: application/json" \
   -d "${ADMIN_LOGIN_BODY}" \
   "${GAMJA_ADMIN_HOST_ENDPOINT}/auth/local/login")"
@@ -444,15 +582,15 @@ OIDC_CONFIG_PAYLOAD="$(jq -n \
       }]
     }]
   }')"
-curl -fsSk -b "${ADMIN_COOKIE_JAR}" -X PUT \
-  -H "Origin: ${GAMJA_ADMIN_HOST_ENDPOINT}" \
+ingress_curl -b "${ADMIN_COOKIE_JAR}" -X PUT \
+  -H "Origin: ${GAMJA_ADMIN_ORIGIN}" \
   -H "X-CSRF-Token: ${ADMIN_CSRF}" \
   -H "Content-Type: application/json" \
   -d "${OIDC_CONFIG_PAYLOAD}" \
   "${GAMJA_ADMIN_HOST_ENDPOINT}/console/api/admin/auth/config" >/dev/null
 
-curl -fsSk -b "${ADMIN_COOKIE_JAR}" -X POST \
-  -H "Origin: ${GAMJA_ADMIN_HOST_ENDPOINT}" \
+ingress_curl -b "${ADMIN_COOKIE_JAR}" -X POST \
+  -H "Origin: ${GAMJA_ADMIN_ORIGIN}" \
   -H "X-CSRF-Token: ${ADMIN_CSRF}" \
   -H "Content-Type: application/json" \
   -d '{"namespace":"acme"}' \
@@ -470,8 +608,8 @@ DEPLOYER_POLICY_PAYLOAD="$(jq -n '{
     }]
   }
 }')"
-curl -fsSk -b "${ADMIN_COOKIE_JAR}" -X POST \
-  -H "Origin: ${GAMJA_ADMIN_HOST_ENDPOINT}" \
+ingress_curl -b "${ADMIN_COOKIE_JAR}" -X POST \
+  -H "Origin: ${GAMJA_ADMIN_ORIGIN}" \
   -H "X-CSRF-Token: ${ADMIN_CSRF}" \
   -H "Content-Type: application/json" \
   -d "${DEPLOYER_POLICY_PAYLOAD}" \
@@ -497,12 +635,30 @@ DEPLOYER_ROLE_PAYLOAD="$(jq -n '{
   max_session_secs: 3600,
   enabled: true
 }')"
-curl -fsSk -b "${ADMIN_COOKIE_JAR}" -X POST \
-  -H "Origin: ${GAMJA_ADMIN_HOST_ENDPOINT}" \
+ingress_curl -b "${ADMIN_COOKIE_JAR}" -X POST \
+  -H "Origin: ${GAMJA_ADMIN_ORIGIN}" \
   -H "X-CSRF-Token: ${ADMIN_CSRF}" \
   -H "Content-Type: application/json" \
   -d "${DEPLOYER_ROLE_PAYLOAD}" \
   "${GAMJA_ADMIN_HOST_ENDPOINT}/auth/v1/authz/roles" >/dev/null
+
+# User Portal / data plane (edge-data via consoleHost) owns /auth/v1/static-keys; edge-control
+# denies data-only paths with 404. Match tools/ci/smoke_edge.sh provision_portals: log in on the
+# data-plane origin with a distinct session and POST /auth/v1/static-keys there.
+USER_LOGIN_RESP="$(ingress_curl -c "${USER_COOKIE_JAR}" -X POST \
+  -H "Origin: ${GAMJA_DATA_ORIGIN}" \
+  -H "Content-Type: application/json" \
+  -d "${ADMIN_LOGIN_BODY}" \
+  "${GAMJA_HOST_ENDPOINT}/auth/local/login")"
+USER_CSRF="$(printf '%s\n' "${USER_LOGIN_RESP}" | jq -r '.csrf_token')"
+if [ -z "${USER_CSRF}" ] || [ "${USER_CSRF}" = "null" ]; then
+  echo "user portal login did not return a csrf_token" >&2
+  exit 1
+fi
+if [ "${ADMIN_CSRF}" = "${USER_CSRF}" ]; then
+  echo "admin and user portals unexpectedly shared a session" >&2
+  exit 1
+fi
 
 MAIN_KEY_PAYLOAD="$(jq -n '{
   name: "e2e-main-deployer",
@@ -510,12 +666,12 @@ MAIN_KEY_PAYLOAD="$(jq -n '{
   namespace: "acme",
   policy_json: "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"*\"],\"Resource\":\"*\"}]}"
 }')"
-MAIN_KEY_RESP="$(curl -fsSk -b "${ADMIN_COOKIE_JAR}" -X POST \
-  -H "Origin: ${GAMJA_ADMIN_HOST_ENDPOINT}" \
-  -H "X-CSRF-Token: ${ADMIN_CSRF}" \
+MAIN_KEY_RESP="$(ingress_curl -b "${USER_COOKIE_JAR}" -X POST \
+  -H "Origin: ${GAMJA_DATA_ORIGIN}" \
+  -H "X-CSRF-Token: ${USER_CSRF}" \
   -H "Content-Type: application/json" \
   -d "${MAIN_KEY_PAYLOAD}" \
-  "${GAMJA_ADMIN_HOST_ENDPOINT}/auth/v1/static-keys")"
+  "${GAMJA_HOST_ENDPOINT}/auth/v1/static-keys")"
 AWS_ACCESS_KEY_ID="$(printf '%s\n' "${MAIN_KEY_RESP}" | jq -r '.access_key')"
 AWS_SECRET_ACCESS_KEY="$(printf '%s\n' "${MAIN_KEY_RESP}" | jq -r '.secret_access_key')"
 if [ -z "${AWS_ACCESS_KEY_ID}" ] || [ "${AWS_ACCESS_KEY_ID}" = "null" ] \
