@@ -83,15 +83,13 @@ pub(crate) const fn requires_leading_keys(op: TargetOp) -> bool {
 }
 
 /// Extract deduplicated partition key string values for `table_name` under `op`.
+#[cfg(test)]
 pub(crate) fn extract_for_table(
     op: TargetOp,
     table_name: &str,
     body: &Value,
     executor: &dyn PartitionExecutor,
 ) -> Result<Vec<String>, LeadingKeysError> {
-    if !requires_leading_keys(op) {
-        return Ok(Vec::new());
-    }
     let branch_ctx = match op {
         TargetOp::PutItem | TargetOp::UpdateItem | TargetOp::DeleteItem => {
             crate::branch::parse_table_branch_context(body, true)
@@ -102,7 +100,30 @@ pub(crate) fn extract_for_table(
         _ => Ok(None),
     }
     .map_err(|err| LeadingKeysError::request("leading key branch selector", err.message))?;
-    let resolved = match &branch_ctx {
+    extract_for_table_with_branch(op, table_name, body, branch_ctx.as_ref(), executor)
+}
+
+/// Extract deduplicated partition key string values for `table_name` under `op` using the
+/// request's single pre-parsed [`contracts::table::TableBranchContext`].
+pub(crate) fn extract_for_table_with_branch(
+    op: TargetOp,
+    table_name: &str,
+    body: &Value,
+    branch_ctx: Option<&contracts::table::TableBranchContext>,
+    executor: &dyn PartitionExecutor,
+) -> Result<Vec<String>, LeadingKeysError> {
+    if !requires_leading_keys(op) {
+        return Ok(Vec::new());
+    }
+    let branch_ctx = match op {
+        TargetOp::PutItem
+        | TargetOp::UpdateItem
+        | TargetOp::DeleteItem
+        | TargetOp::GetItem
+        | TargetOp::Query => branch_ctx,
+        _ => None,
+    };
+    let resolved = match branch_ctx {
         Some(ctx) => executor.resolve_branch_schema(table_name, ctx),
         None => executor.resolve_schema(table_name),
     };

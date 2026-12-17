@@ -30,6 +30,79 @@ pub fn authorization_access_key(headers: &HeaderMap) -> Result<Option<&str>, Sig
         .transpose()
 }
 
+/// Returns `true` when the request payload was cryptographically covered by SigV4 rather than
+/// `x-amz-content-sha256: UNSIGNED-PAYLOAD`.
+///
+/// Must be called only on requests whose SigV4 headers have already passed verification.
+pub fn is_request_payload_signed(headers: &HeaderMap) -> bool {
+    match canonical::single_header_str(headers, contracts::headers::amz::CONTENT_SHA256) {
+        Ok(Some(v)) => v != UNSIGNED_PAYLOAD,
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` when `target_header` is listed in the verified request's SigV4 `SignedHeaders`
+/// (either via a single `Authorization` header or presigned query `X-Amz-SignedHeaders`).
+///
+/// Fails closed (`false`) on missing, malformed, duplicate, or mixed header/presigned auth.
+pub fn is_sigv4_header_signed(headers: &HeaderMap, uri: &http::Uri, target_header: &str) -> bool {
+    let mut auth_iter = headers.get_all(http::header::AUTHORIZATION).iter();
+    let auth_signed = match (auth_iter.next(), auth_iter.next()) {
+        (Some(_), Some(_)) => return false,
+        (Some(val), None) => {
+            let Ok(raw) = val.to_str() else {
+                return false;
+            };
+            let Ok(parsed) = parse_authorization(raw) else {
+                return false;
+            };
+            Some(parsed.signed_headers)
+        }
+        (None, _) => None,
+    };
+
+    let mut query_signed: Option<String> = None;
+    let mut saw_query_sig = false;
+    if let Some(query) = uri.query() {
+        if query.len() > 16 * 1024 {
+            return false;
+        }
+        for (index, field) in query.split('&').enumerate() {
+            if index >= 128 {
+                return false;
+            }
+            let (raw_name, raw_val) = field.split_once('=').unwrap_or((field, ""));
+            let Ok(name) = model::encoding::percent_decode_utf8_bounded(raw_name, 256) else {
+                return false;
+            };
+            if name.eq_ignore_ascii_case("X-Amz-SignedHeaders") {
+                if query_signed.is_some() {
+                    return false;
+                }
+                let Ok(decoded) = model::encoding::percent_decode_utf8_bounded(raw_val, 4096)
+                else {
+                    return false;
+                };
+                query_signed = Some(decoded);
+            } else if name.eq_ignore_ascii_case("X-Amz-Signature") {
+                if saw_query_sig {
+                    return false;
+                }
+                saw_query_sig = true;
+            }
+        }
+    }
+
+    match (auth_signed, query_signed, saw_query_sig) {
+        (Some(signed), None, false) => signed.iter().any(|h| h.eq_ignore_ascii_case(target_header)),
+        (None, Some(signed), true) => signed
+            .split(';')
+            .any(|h| h.eq_ignore_ascii_case(target_header)),
+        _ => false,
+    }
+}
+
 /// SigV4 signing algorithm identifier.
 pub use contracts::sigv4::SIGV4_ALGORITHM;
 /// Special `x-amz-content-sha256` value indicating an unsigned payload.
@@ -344,6 +417,10 @@ impl ValidatedRequest<'_> {
 
     pub fn payload_hash(&self) -> &str {
         &self.payload_hash
+    }
+
+    pub fn is_payload_signed(&self) -> bool {
+        self.payload_hash != UNSIGNED_PAYLOAD
     }
 
     /// Derive the SigV4 signing key and verify the request signature in constant time.

@@ -21,8 +21,8 @@ pub use auto_index::{AUTO_INDEX_QUERY_KEY, BucketAutoIndexPort};
 pub use contracts::stream_admission::{PlaneAdmissionHook, PlaneThrottleError};
 pub use kms::{GeneratedDataKey, SseKmsPort};
 pub use server::{
-    Config, Gateway, HttpMiddleware, MemoryReserve, MiddlewareDecision, MiddlewareError,
-    PersistentState, RequestMeta, RequestScope, S3AdmissionConfig, S3LimitsConfig,
+    BranchResolver, Config, Gateway, HttpMiddleware, MemoryReserve, MiddlewareDecision,
+    MiddlewareError, PersistentState, RequestMeta, RequestScope, S3AdmissionConfig, S3LimitsConfig,
     S3MultipartConfig, S3SecurityConfig, current_request_scope, with_request_scope_async,
     with_request_scope_sync,
 };

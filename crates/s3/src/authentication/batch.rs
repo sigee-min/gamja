@@ -32,6 +32,11 @@ pub(crate) async fn evaluate_batch_permissions<T>(
         .extensions
         .get::<Identity>()
         .is_some_and(|identity| identity.is_anonymous);
+    let branch_id = request
+        .extensions
+        .get::<Identity>()
+        .and_then(|identity| identity.branch_id.clone());
+    let request_scope = crate::server::capture_request_scope();
 
     if let Some(authorizer) = state.config.security.authorizer.clone() {
         let principal = if is_anonymous {
@@ -60,19 +65,22 @@ pub(crate) async fn evaluate_batch_permissions<T>(
             return tokio::task::spawn_blocking(move || {
                 let key_refs: Vec<&str> = owned_keys.iter().map(String::as_str).collect();
                 let eval = || {
-                    evaluate_authorizer_batch(
-                        &eval_state,
-                        &authorizer,
-                        &principal,
-                        &action,
-                        &bucket,
-                        &key_refs,
-                        S3BatchAuthMeta {
-                            instance: binding,
-                            transport,
-                            request_id: req_id,
-                        },
-                    )
+                    crate::server::with_request_scope_sync(request_scope, || {
+                        evaluate_authorizer_batch(
+                            &eval_state,
+                            &authorizer,
+                            &principal,
+                            &action,
+                            &bucket,
+                            &key_refs,
+                            S3BatchAuthMeta {
+                                instance: binding,
+                                transport,
+                                request_id: req_id,
+                                branch_id,
+                            },
+                        )
+                    })
                 };
                 gateway_kit::with_blocking_request_id(req_id, eval)
             })
@@ -97,6 +105,7 @@ pub(crate) async fn evaluate_batch_permissions<T>(
     use futures_util::StreamExt;
     let owned_keys: Vec<String> = keys.iter().map(|&k| k.to_owned()).collect();
     let req_id = request.extensions.get::<contracts::RequestId>().copied();
+    let branch_id_ref = branch_id.as_deref();
     let mut stream = futures_util::stream::iter(owned_keys.into_iter().map(|key| async move {
         let res = resource(Some(bucket), Some(&key));
 
@@ -114,6 +123,7 @@ pub(crate) async fn evaluate_batch_permissions<T>(
             s3_prefix: None,
             s3_delimiter: None,
             s3_max_keys: None,
+            branch_id: branch_id_ref,
             tag_loader: Some(&loader as S3LazyTagLoader<'_>),
             request_id: req_id,
         };

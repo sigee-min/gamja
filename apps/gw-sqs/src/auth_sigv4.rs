@@ -173,6 +173,7 @@ impl SigV4Verifier {
             transport: FrontDoorTransport::resolved(ctx.source_ip, ctx.secure_transport),
             deny_message: "caller policy denies requested SQS operation",
             request_id: ctx.request_id,
+            branch_id: None,
         };
         match caller {
             SqsCaller::Anonymous => self.inner.authorize_anonymous(authz_input).await,

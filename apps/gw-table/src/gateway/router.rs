@@ -245,6 +245,7 @@ impl GatewayApp {
         let auth_ctx = TableAuthContext {
             op: Some(auth_meta.op),
             body: Some(&json_body),
+            branch_ctx: auth_meta.branch_ctx.as_ref(),
             executor: Some(&request_executor),
             source_ip: transport.source_ip,
             secure_transport: transport.secure_transport,
@@ -339,6 +340,7 @@ impl GatewayApp {
         };
 
         let is_write = auth_meta.access_mode.is_write();
+        let dispatch_branch_ctx = auth_meta.branch_ctx;
         let app = Arc::clone(self);
         run_blocking_request(
             self.request_timeout,
@@ -370,6 +372,7 @@ impl GatewayApp {
                     coordinator: app.coordinator.as_ref(),
                     admission: app.admission.as_ref(),
                     streams: streams_ctx.as_ref(),
+                    branch_ctx: dispatch_branch_ctx.as_ref(),
                 };
                 dispatch_target_with_context(&target, json_body.as_ref(), &dispatch_ctx)
             },
@@ -397,6 +400,30 @@ impl GatewayApp {
                 .verifier
                 .verify_and_authorize_ctx(request, action, None, is_write, auth_ctx)
                 .await?;
+            return Ok(());
+        }
+        if tables.len() > 1 {
+            let unscoped_branch_ctx = TableAuthContext {
+                branch_ctx: None,
+                ..*auth_ctx
+            };
+            for &table in tables {
+                let _ = self
+                    .verifier
+                    .verify_and_authorize_ctx(
+                        request,
+                        action,
+                        Some(table),
+                        is_write,
+                        &unscoped_branch_ctx,
+                    )
+                    .await?;
+                if contracts::table::is_platform_table_name(table) {
+                    return Err(DynamoError::access_denied(format!(
+                        "access to platform-managed table '{table}' is forbidden"
+                    )));
+                }
+            }
             return Ok(());
         }
         for &table in tables {

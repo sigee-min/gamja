@@ -148,6 +148,7 @@ where
                 req.resource_policy_json = input.resource_policy_json.as_deref();
                 req.resource_policy_namespace = input.resource_policy_namespace.as_deref();
                 req.request_id = input.request_id;
+                req.branch_id = input.branch_id.as_deref();
                 if let Some(loader) = adapted_loader.as_ref() {
                     req.tag_loader = Some(loader as LazyTagLoader<'_>);
                 }

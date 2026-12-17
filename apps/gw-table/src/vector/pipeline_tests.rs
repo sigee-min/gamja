@@ -393,7 +393,7 @@ fn dispatch_http_applies_refreshed_schema_to_multi_partition_hits_and_encoding()
     });
 
     let resp = VectorSearchPipeline::<DensePlan>::dispatch_http(
-        None, &body, &harness, &harness, &admission, true,
+        None, &body, None, &harness, &harness, &admission, true,
     )
     .expect("dispatch_http must converge onto multi-partition v2");
 

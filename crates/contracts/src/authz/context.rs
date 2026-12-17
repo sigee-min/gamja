@@ -47,6 +47,7 @@ pub struct RequestContext<'a> {
     pub passed_to_service: Option<&'a str>,
     pub allow_console_admin: Option<bool>,
     pub email_verified: Option<bool>,
+    pub branch_id: Option<&'a str>,
 }
 
 static EMPTY_MAP: BTreeMap<String, String> = BTreeMap::new();
@@ -79,6 +80,7 @@ impl<'a> RequestContext<'a> {
             passed_to_service: None,
             allow_console_admin: None,
             email_verified: None,
+            branch_id: None,
         }
     }
 
@@ -156,6 +158,11 @@ impl<'a> RequestContext<'a> {
 
     pub fn with_email_verified(mut self, verified: Option<bool>) -> Self {
         self.email_verified = verified;
+        self
+    }
+
+    pub fn with_branch_id(mut self, branch_id: Option<&'a str>) -> Self {
+        self.branch_id = branch_id;
         self
     }
 
@@ -262,6 +269,11 @@ impl<'a> RequestContext<'a> {
                         })
                         .unwrap_or_default()
                 }),
+            ConditionKey::GamjaBranchId => self
+                .branch_id
+                .filter(|id| super::branch::is_valid_non_main_branch_id(id))
+                .map(|id| vec![Cow::Borrowed(id)])
+                .unwrap_or_default(),
             ConditionKey::S3Prefix => self
                 .s3_prefix
                 .map(|v| vec![Cow::Borrowed(v)])

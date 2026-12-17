@@ -39,9 +39,10 @@ pub trait VectorGatewayBackend: Send + Sync {
     }
 }
 
-/// Handle `X-Amz-Target: GamjaVector_20260101.QueryVectors`.
-pub fn handle_target_query_vectors(
+/// Handle `X-Amz-Target: GamjaVector_20260101.QueryVectors` using a pre-parsed branch binding.
+pub(crate) fn handle_target_query_vectors_with_branch(
     body: &Value,
+    branch_ctx: Option<&TableBranchContext>,
     executor: &dyn PartitionExecutor,
     vector_backend: &dyn VectorGatewayBackend,
     admission: &TableAdmissionController,
@@ -49,10 +50,29 @@ pub fn handle_target_query_vectors(
     VectorSearchPipeline::<DensePlan>::dispatch_http(
         None,
         body,
+        branch_ctx,
         executor,
         vector_backend,
         admission,
         true,
+    )
+}
+
+/// Handle `X-Amz-Target: GamjaVector_20260101.QueryVectors`.
+#[cfg(test)]
+pub fn handle_target_query_vectors(
+    body: &Value,
+    executor: &dyn PartitionExecutor,
+    vector_backend: &dyn VectorGatewayBackend,
+    admission: &TableAdmissionController,
+) -> Result<Value, DynamoError> {
+    let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
+    handle_target_query_vectors_with_branch(
+        body,
+        branch_ctx.as_ref(),
+        executor,
+        vector_backend,
+        admission,
     )
 }
 

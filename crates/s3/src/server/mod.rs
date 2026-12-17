@@ -10,8 +10,8 @@ pub(crate) mod staging;
 pub(crate) mod util;
 
 pub use config::{
-    Config, MemoryReserve, PersistentState, PutMemoryReserve, S3AdmissionConfig, S3LimitsConfig,
-    S3MultipartConfig, S3SecurityConfig,
+    BranchResolver, Config, MemoryReserve, PersistentState, PutMemoryReserve, S3AdmissionConfig,
+    S3LimitsConfig, S3MultipartConfig, S3SecurityConfig,
 };
 pub use middleware::{
     HttpMiddleware, MiddlewareDecision, MiddlewareError, RequestMeta, RequestScope,

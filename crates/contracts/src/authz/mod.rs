@@ -5,6 +5,7 @@
 
 pub mod arn;
 mod arn_validate;
+pub mod branch;
 pub mod builtin;
 pub mod compile;
 pub mod condition;
@@ -32,6 +33,12 @@ pub use arn::{
     match_arn, normalize_account_to_namespace, parse_arn, parse_s3_arn,
 };
 pub use arn_validate::validate_sts_session_name;
+pub use branch::{
+    CONDITION_KEY_BRANCH_ID, S3_BRANCH_SUPPORTED_ACTIONS, S3BranchOp,
+    TABLE_BRANCH_SUPPORTED_ACTIONS, TableBranchOp, VECTOR_BRANCH_SUPPORTED_ACTIONS,
+};
+#[cfg(feature = "object")]
+pub use branch::{is_supported_branch_member_action, supported_branch_member_actions};
 pub use builtin::{BuiltinPeerPolicySpec, PEER_POLICIES, peer_policy_for_role_name};
 pub use compile::{compile_policy, lint_policy};
 pub use condition::{

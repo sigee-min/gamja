@@ -15,7 +15,7 @@ use crate::{
 };
 use contracts::table::{
     ConditionExpr, DeleteItemReq, FilterExpr, GetItemReq, KeyCondition, PutItemReq, QueryReq,
-    TableKey, TableSchema, UpdateExpr, UpdateItemReq, json_codec::QueryCursor,
+    TableBranchContext, TableKey, TableSchema, UpdateExpr, UpdateItemReq, json_codec::QueryCursor,
 };
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -56,10 +56,10 @@ fn exec_with_stale_table_retry<T>(
 
 pub(super) fn handle_put_item(
     body: &Value,
+    branch_ctx: Option<&TableBranchContext>,
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let branch_ctx = crate::branch::parse_table_branch_context(body, true)?;
     let obj = as_obj(body, "PutItem")?;
     let item_val = obj
         .get("Item")
@@ -68,7 +68,7 @@ pub(super) fn handle_put_item(
     let table_name = require_table_name(body)?;
     let retry_name = branch_ctx.is_none().then_some(table_name);
     let (schema, initial_key) =
-        resolve_schema_and_extract(executor, table_name, branch_ctx.as_ref(), |s| {
+        resolve_schema_and_extract(executor, table_name, branch_ctx, |s| {
             TableKey::from_item(&item, &s.key_schema)
                 .map_err(|e| DynamoError::validation(e.to_string()))
         })?;
@@ -98,7 +98,7 @@ pub(super) fn handle_put_item(
             condition: condition.clone(),
             return_values,
         };
-        match &branch_ctx {
+        match branch_ctx {
             Some(ctx) => crate::branch::ensure_branch_port(executor.branch_port())?
                 .put_item_branch(&req, ctx),
             None => exec_for_key(executor, s.id, &pk_bytes, |port| port.put_item(&req)),
@@ -109,10 +109,10 @@ pub(super) fn handle_put_item(
 
 pub(super) fn handle_get_item(
     body: &Value,
+    branch_ctx: Option<&TableBranchContext>,
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
     let obj = as_obj(body, "GetItem")?;
     let key_val = obj
         .get("Key")
@@ -120,7 +120,7 @@ pub(super) fn handle_get_item(
     let table_name = require_table_name(body)?;
     let retry_name = branch_ctx.is_none().then_some(table_name);
     let (schema, initial_key) =
-        resolve_schema_and_extract(executor, table_name, branch_ctx.as_ref(), |s| {
+        resolve_schema_and_extract(executor, table_name, branch_ctx, |s| {
             decode_key(key_val, &s.key_schema)
         })?;
     let consistent_read = obj
@@ -152,7 +152,7 @@ pub(super) fn handle_get_item(
             projection_expr: projection_expr.clone(),
             expr_attr_names: expr_attr_names.clone(),
         };
-        match &branch_ctx {
+        match branch_ctx {
             Some(ctx) => crate::branch::ensure_branch_port(executor.branch_port())?
                 .get_item_branch(&req, ctx),
             None => exec_for_key(executor, s.id, &pk_bytes, |port| port.get_item(&req)),
@@ -167,10 +167,10 @@ pub(super) fn handle_get_item(
 
 pub(super) fn handle_update_item(
     body: &Value,
+    branch_ctx: Option<&TableBranchContext>,
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let branch_ctx = crate::branch::parse_table_branch_context(body, true)?;
     let obj = as_obj(body, "UpdateItem")?;
     let key_val = obj
         .get("Key")
@@ -178,7 +178,7 @@ pub(super) fn handle_update_item(
     let table_name = require_table_name(body)?;
     let retry_name = branch_ctx.is_none().then_some(table_name);
     let (schema, initial_key) =
-        resolve_schema_and_extract(executor, table_name, branch_ctx.as_ref(), |s| {
+        resolve_schema_and_extract(executor, table_name, branch_ctx, |s| {
             decode_key(key_val, &s.key_schema)
         })?;
 
@@ -233,7 +233,7 @@ pub(super) fn handle_update_item(
             condition: condition.clone(),
             return_values,
         };
-        match &branch_ctx {
+        match branch_ctx {
             Some(ctx) => crate::branch::ensure_branch_port(executor.branch_port())?
                 .update_item_branch(&req, ctx),
             None => exec_for_key(executor, s.id, &pk_bytes, |port| port.update_item(&req)),
@@ -244,10 +244,10 @@ pub(super) fn handle_update_item(
 
 pub(super) fn handle_delete_item(
     body: &Value,
+    branch_ctx: Option<&TableBranchContext>,
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let branch_ctx = crate::branch::parse_table_branch_context(body, true)?;
     let obj = as_obj(body, "DeleteItem")?;
     let key_val = obj
         .get("Key")
@@ -255,7 +255,7 @@ pub(super) fn handle_delete_item(
     let table_name = require_table_name(body)?;
     let retry_name = branch_ctx.is_none().then_some(table_name);
     let (schema, initial_key) =
-        resolve_schema_and_extract(executor, table_name, branch_ctx.as_ref(), |s| {
+        resolve_schema_and_extract(executor, table_name, branch_ctx, |s| {
             decode_key(key_val, &s.key_schema)
         })?;
     let condition = parse_opt_condition(obj)?;
@@ -281,7 +281,7 @@ pub(super) fn handle_delete_item(
             condition: condition.clone(),
             return_values,
         };
-        match &branch_ctx {
+        match branch_ctx {
             Some(ctx) => crate::branch::ensure_branch_port(executor.branch_port())?
                 .delete_item_branch(&req, ctx),
             None => exec_for_key(executor, s.id, &pk_bytes, |port| port.delete_item(&req)),
@@ -292,14 +292,14 @@ pub(super) fn handle_delete_item(
 
 pub(super) fn handle_query(
     body: &Value,
+    branch_ctx: Option<&TableBranchContext>,
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
     let obj = as_obj(body, "Query")?;
     let table_name = require_table_name(body)?;
     let retry_name = branch_ctx.is_none().then_some(table_name);
-    let schema = match &branch_ctx {
+    let schema = match branch_ctx {
         Some(ctx) => executor.resolve_branch_schema(table_name, ctx)?,
         None => executor.resolve_schema(table_name)?,
     };
@@ -372,7 +372,7 @@ pub(super) fn handle_query(
             limit,
             exclusive_start_key,
         };
-        match &branch_ctx {
+        match branch_ctx {
             Some(ctx) => {
                 crate::branch::ensure_branch_port(executor.branch_port())?.query_branch(&req, ctx)
             }
@@ -512,7 +512,7 @@ mod tests {
                     "ExpressionAttributeValues":{":v":{"S":"orbit"}}});
                 let mut seen = Vec::new();
                 for page in 0..3 {
-                    let resp = handle_query(&body, exec.as_ref(), &test_adm()).unwrap();
+                    let resp = handle_query(&body, None, exec.as_ref(), &test_adm()).unwrap();
                     seen.push(resp["Items"][0]["pk"]["N"].as_str().unwrap().to_owned());
                     if page < 2 {
                         body["ExclusiveStartKey"] = resp["LastEvaluatedKey"].clone();

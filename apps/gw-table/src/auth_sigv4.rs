@@ -15,7 +15,11 @@ use auth::{
     authz::LazyResourceContext,
     sigv4::{SigV4Error, SigV4ErrorKind},
 };
-use contracts::authz::{Arn, ContextNeeds};
+use contracts::{
+    authz::{Arn, ContextNeeds, TableBranchOp},
+    branch::{BranchId, BranchScope, BranchStatus},
+    table::TableBranchContext,
+};
 use gateway_kit::{
     security::{FrontDoorTransport, SecuritySyncTracker},
     sigv4::{
@@ -38,10 +42,11 @@ pub struct AuthIdentity {
     pub namespace: String,
 }
 
-/// Optional per-request context passed to `SigV4Verifier` for lazy `LeadingKeys` / network conditions.
+/// Optional per-request context passed to `SigV4Verifier` for lazy `LeadingKeys` / branch / network conditions.
 pub struct TableAuthContext<'a> {
     pub op: Option<TargetOp>,
     pub body: Option<&'a Arc<Value>>,
+    pub branch_ctx: Option<&'a TableBranchContext>,
     pub executor: Option<&'a Arc<dyn PartitionExecutor>>,
     pub source_ip: Option<IpAddr>,
     pub secure_transport: Option<bool>,
@@ -54,6 +59,7 @@ impl Default for TableAuthContext<'_> {
         Self {
             op: None,
             body: None,
+            branch_ctx: None,
             executor: None,
             source_ip: None,
             secure_transport: None,
@@ -67,6 +73,7 @@ struct LeadingKeysContext {
     op: TargetOp,
     table: String,
     body: Arc<Value>,
+    branch_ctx: Option<TableBranchContext>,
     executor: Arc<dyn PartitionExecutor>,
 }
 
@@ -77,6 +84,7 @@ impl LeadingKeysContext {
                 op,
                 table: table.to_owned(),
                 body: Arc::clone(body),
+                branch_ctx: ctx.branch_ctx.cloned(),
                 executor: Arc::clone(executor),
             }),
             _ => None,
@@ -159,6 +167,21 @@ impl SigV4Verifier {
             .await
             .map_err(map_gateway_error)?;
 
+        let selector_signed = verified.is_payload_signed()
+            && auth::sigv4::is_sigv4_header_signed(
+                request.headers,
+                &http::Uri::from_static("/"),
+                contracts::headers::amz::TARGET,
+            );
+        let authz_branch_id = resolve_table_authz_branch_id(
+            selector_signed,
+            action,
+            table_name,
+            ctx.branch_ctx,
+            ctx.executor,
+        )
+        .await?;
+
         let leading_ctx = LeadingKeysContext::from_auth_ctx(table_name, ctx);
         let op_requires_leading_keys = ctx
             .op
@@ -167,10 +190,11 @@ impl SigV4Verifier {
             let mut leading_keys = Vec::new();
             if needs.needs_leading_keys {
                 if let Some(lctx) = leading_ctx.as_ref() {
-                    leading_keys = crate::leading_keys::extract_for_table(
+                    leading_keys = crate::leading_keys::extract_for_table_with_branch(
                         lctx.op,
                         &lctx.table,
                         lctx.body.as_ref(),
+                        lctx.branch_ctx.as_ref(),
                         lctx.executor.as_ref(),
                     )
                     .map_err(|err| match err {
@@ -204,6 +228,7 @@ impl SigV4Verifier {
                     transport: FrontDoorTransport::resolved(ctx.source_ip, ctx.secure_transport),
                     deny_message: "caller policy denies requested table operation",
                     request_id: ctx.request_id,
+                    branch_id: authz_branch_id,
                 },
                 Some(loader),
                 ctx.freshness,
@@ -255,6 +280,7 @@ impl SigV4Verifier {
                     transport: FrontDoorTransport::resolved(ctx.source_ip, ctx.secure_transport),
                     deny_message: "caller policy denies requested table stream operation",
                     request_id: ctx.request_id,
+                    branch_id: None,
                 },
                 ctx.freshness,
             )
@@ -302,6 +328,68 @@ impl SigV4Verifier {
             None => "*".to_owned(),
         }
     }
+}
+
+async fn resolve_table_authz_branch_id(
+    payload_signed: bool,
+    action: &str,
+    table_name: Option<&str>,
+    branch_ctx: Option<&TableBranchContext>,
+    executor: Option<&Arc<dyn PartitionExecutor>>,
+) -> Result<Option<String>, DynamoError> {
+    if !payload_signed {
+        return Ok(None);
+    }
+    if TableBranchOp::from_iam_action(action).is_none() {
+        return Ok(None);
+    }
+    let Some(table_name) = table_name else {
+        return Ok(None);
+    };
+    let Some(branch_ctx) = branch_ctx else {
+        return Ok(None);
+    };
+    // Historical AsOfMs reads can read main history outside the branch fork snapshot.
+    if branch_ctx.as_of_ms.is_some() {
+        return Ok(None);
+    }
+    let Some(raw_branch) = branch_ctx.branch_name.as_deref() else {
+        return Ok(None);
+    };
+    let Ok(branch_id) = BranchId::parse(raw_branch) else {
+        return Ok(None);
+    };
+    if branch_id.is_main() {
+        return Ok(None);
+    }
+    let Some(executor) = executor else {
+        return Ok(None);
+    };
+    if executor.branch_port().is_none() {
+        return Ok(None);
+    }
+    let executor = Arc::clone(executor);
+    let lookup_id = branch_id.clone();
+    let branch = tokio::task::spawn_blocking(move || {
+        let Some(port) = executor.branch_port() else {
+            return Ok(None);
+        };
+        port.get_branch(&lookup_id)
+    })
+    .await
+    .map_err(|_| {
+        DynamoError::new(
+            DynamoErrorCode::InternalServerError,
+            AUTHZ_BACKEND_ERROR_MSG,
+        )
+    })??;
+    let Some(branch) = branch else {
+        return Ok(None);
+    };
+    let belongs_to_table = branch.branch_id == branch_id
+        && branch.status == BranchStatus::Active
+        && matches!(&branch.scope, BranchScope::Table(name) if name == table_name);
+    Ok(belongs_to_table.then(|| branch.branch_id.as_str().to_owned()))
 }
 
 fn map_gateway_error(err: GatewaySigV4Error) -> DynamoError {

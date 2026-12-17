@@ -46,4 +46,5 @@ pub(super) fn build_request_context<'a>(
         .with_leading_keys(leading_keys)
         .with_allow_console_admin(req.allow_console_admin)
         .with_email_verified(req.email_verified)
+        .with_branch_id(req.branch_id)
 }

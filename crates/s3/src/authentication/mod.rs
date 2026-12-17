@@ -28,6 +28,7 @@ struct Identity {
     access_key: String,
     principal: String,
     session_token: Option<String>,
+    branch_id: Option<String>,
     is_anonymous: bool,
 }
 
@@ -151,6 +152,16 @@ impl S3Access for Access {
         let instance = admission.as_ref().ok().and_then(|v| v.0);
         let loader_state = self.0.clone();
 
+        let branch_id = resolve_authz_branch_id(
+            &self.0,
+            op,
+            &action,
+            bucket,
+            signed.is_some(),
+            context.headers(),
+            context.uri(),
+        )
+        .await?;
         let loader_key = key.map(str::to_owned);
         let loader =
             move |needs: &ContextNeeds| -> model::Result<auth::authz::LazyResourceContext> {
@@ -165,6 +176,7 @@ impl S3Access for Access {
             s3_prefix: s3_prefix.as_deref(),
             s3_delimiter: s3_delimiter.as_deref(),
             s3_max_keys,
+            branch_id: branch_id.as_deref(),
             tag_loader: Some(&loader as S3LazyTagLoader<'_>),
             request_id: req_id,
         };
@@ -220,6 +232,7 @@ impl S3Access for Access {
             access_key,
             principal,
             session_token,
+            branch_id,
             is_anonymous,
         };
         if let contracts::s3_events::S3EventOwner::Verified {
@@ -239,6 +252,66 @@ impl S3Access for Access {
         context.extensions_mut().insert(identity);
         Ok(())
     }
+}
+
+async fn resolve_authz_branch_id(
+    state: &State,
+    op: &str,
+    action: &str,
+    bucket: Option<&str>,
+    signed: bool,
+    headers: &http::HeaderMap,
+    uri: &http::Uri,
+) -> S3Result<Option<String>> {
+    if !signed {
+        return Ok(None);
+    }
+    let Some(bucket) = bucket else {
+        return Ok(None);
+    };
+    let Some(branch_op) = contracts::authz::S3BranchOp::from_s3_op_name(op) else {
+        return Ok(None);
+    };
+    if branch_op.iam_action() != action {
+        return Ok(None);
+    }
+    // Single parsed selector from BranchMiddleware; never re-parse x-gamja-branch here.
+    let Some(selector) =
+        crate::server::current_request_scope::<contracts::branch::BranchSelector>()
+    else {
+        return Ok(None);
+    };
+    // Historical as-of reads can read main history outside the branch fork snapshot.
+    if selector.as_of_ms.is_some() {
+        return Ok(None);
+    }
+    let Some(raw_branch) = selector.branch_name.as_deref() else {
+        return Ok(None);
+    };
+    if !auth::sigv4::is_sigv4_header_signed(headers, uri, contracts::headers::BRANCH) {
+        return Ok(None);
+    }
+    let Ok(branch_id) = contracts::branch::BranchId::parse(raw_branch) else {
+        return Ok(None);
+    };
+    if branch_id.is_main() {
+        return Ok(None);
+    }
+    let Some(resolver) = state.config.security.branch_resolver.clone() else {
+        return Ok(None);
+    };
+    let lookup_id = branch_id.clone();
+    let branch = tokio::task::spawn_blocking(move || resolver.get_branch(&lookup_id))
+        .await
+        .map_err(|_| s3s::s3_error!(ServiceUnavailable))?
+        .map_err(provider_error)?;
+    let Some(branch) = branch else {
+        return Ok(None);
+    };
+    let belongs_to_bucket = branch.branch_id == branch_id
+        && branch.status == contracts::branch::BranchStatus::Active
+        && matches!(&branch.scope, contracts::branch::BranchScope::Bucket(name) if name == bucket);
+    Ok(belongs_to_bucket.then(|| branch.branch_id.as_str().to_owned()))
 }
 
 async fn resolve_and_enter_bucket(
@@ -422,6 +495,7 @@ pub async fn authenticate_in_process<T>(
         access_key: credentials.access_key.clone(),
         principal: cred.principal,
         session_token: None,
+        branch_id: None,
         is_anonymous: false,
     });
     Ok(())
@@ -484,6 +558,7 @@ pub(crate) async fn allowed<T>(
         s3_prefix: None,
         s3_delimiter: None,
         s3_max_keys: None,
+        branch_id: None,
         tag_loader: Some(&loader as S3LazyTagLoader<'_>),
         request_id: req_id,
     };
@@ -583,6 +658,7 @@ pub(crate) fn insert_test_identity<T>(
         access_key: access_key.to_owned(),
         principal: principal.to_owned(),
         session_token: None,
+        branch_id: None,
         is_anonymous: false,
     });
 }
@@ -784,6 +860,7 @@ mod tests {
             access_key: "ak".into(),
             principal: "user:ak".into(),
             session_token: None,
+            branch_id: None,
             is_anonymous: false,
         });
         assert_eq!(

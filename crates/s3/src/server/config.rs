@@ -17,6 +17,15 @@ pub struct PersistentState {
     pub parts: Arc<dyn ObjectService>,
 }
 
+/// Port resolving a CoW branch identifier against the cluster branch catalog so S3 authorization
+/// binds `gamja:BranchId` only to an active branch scoped to the target bucket.
+pub trait BranchResolver: Send + Sync {
+    fn get_branch(
+        &self,
+        branch_id: &contracts::branch::BranchId,
+    ) -> Result<Option<contracts::branch::BranchRef>>;
+}
+
 #[derive(Clone)]
 pub struct S3SecurityConfig {
     pub plane: Option<Arc<dyn crate::PlaneAdmissionHook>>,
@@ -29,6 +38,7 @@ pub struct S3SecurityConfig {
     pub sse_kms: Option<Arc<dyn crate::SseKmsPort>>,
     pub stack: Option<Arc<dyn crate::bucket::StackPort>>,
     pub auto_index: Option<Arc<dyn crate::BucketAutoIndexPort>>,
+    pub branch_resolver: Option<Arc<dyn BranchResolver>>,
 }
 
 impl S3SecurityConfig {
@@ -44,6 +54,7 @@ impl S3SecurityConfig {
             sse_kms: None,
             stack: None,
             auto_index: None,
+            branch_resolver: None,
         }
     }
 }

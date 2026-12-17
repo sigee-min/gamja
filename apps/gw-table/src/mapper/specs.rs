@@ -12,8 +12,8 @@ use crate::{
         handle_describe_stream, handle_get_records, handle_get_shard_iterator, handle_list_streams,
     },
     vector::{
-        handle_target_compact_vectors, handle_target_hybrid_search, handle_target_multivec_search,
-        handle_target_query_vectors,
+        handle_target_compact_vectors, handle_target_hybrid_search_with_branch,
+        handle_target_multivec_search_with_branch, handle_target_query_vectors_with_branch,
     },
 };
 use contracts::{
@@ -79,7 +79,9 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         max_item_bytes: Some(MAX_ITEM_BYTES),
         validate_items: validate_put_item_size,
         leading_keys: leading_keys::extract_put_keys,
-        dispatch: |ctx, body| item::handle_put_item(body, ctx.executor, ctx.admission),
+        dispatch: |ctx, body| {
+            item::handle_put_item(body, ctx.branch_ctx, ctx.executor, ctx.admission)
+        },
     },
     TableOpSpec {
         op: TargetOp::GetItem,
@@ -90,7 +92,9 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         max_item_bytes: None,
         validate_items: no_item_size_check,
         leading_keys: leading_keys::extract_key_attr_pk,
-        dispatch: |ctx, body| item::handle_get_item(body, ctx.executor, ctx.admission),
+        dispatch: |ctx, body| {
+            item::handle_get_item(body, ctx.branch_ctx, ctx.executor, ctx.admission)
+        },
     },
     TableOpSpec {
         op: TargetOp::UpdateItem,
@@ -101,7 +105,9 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         max_item_bytes: Some(MAX_ITEM_BYTES),
         validate_items: validate_expr_values_size,
         leading_keys: leading_keys::extract_key_attr_pk,
-        dispatch: |ctx, body| item::handle_update_item(body, ctx.executor, ctx.admission),
+        dispatch: |ctx, body| {
+            item::handle_update_item(body, ctx.branch_ctx, ctx.executor, ctx.admission)
+        },
     },
     TableOpSpec {
         op: TargetOp::DeleteItem,
@@ -112,7 +118,9 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         max_item_bytes: None,
         validate_items: no_item_size_check,
         leading_keys: leading_keys::extract_key_attr_pk,
-        dispatch: |ctx, body| item::handle_delete_item(body, ctx.executor, ctx.admission),
+        dispatch: |ctx, body| {
+            item::handle_delete_item(body, ctx.branch_ctx, ctx.executor, ctx.admission)
+        },
     },
     TableOpSpec {
         op: TargetOp::Query,
@@ -123,7 +131,7 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         max_item_bytes: None,
         validate_items: no_item_size_check,
         leading_keys: leading_keys::extract_query_op_keys,
-        dispatch: |ctx, body| item::handle_query(body, ctx.executor, ctx.admission),
+        dispatch: |ctx, body| item::handle_query(body, ctx.branch_ctx, ctx.executor, ctx.admission),
     },
     TableOpSpec {
         op: TargetOp::Scan,
@@ -134,7 +142,7 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         max_item_bytes: None,
         validate_items: no_item_size_check,
         leading_keys: leading_keys::no_leading_keys,
-        dispatch: |ctx, body| scan::handle_scan(body, ctx.executor, ctx.admission),
+        dispatch: |ctx, body| scan::handle_scan(body, ctx.branch_ctx, ctx.executor, ctx.admission),
     },
     TableOpSpec {
         op: TargetOp::BatchGetItem,
@@ -192,7 +200,13 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         validate_items: no_item_size_check,
         leading_keys: leading_keys::no_leading_keys,
         dispatch: |ctx, body| {
-            handle_target_query_vectors(body, ctx.executor, ctx.vector_backend, ctx.admission)
+            handle_target_query_vectors_with_branch(
+                body,
+                ctx.branch_ctx,
+                ctx.executor,
+                ctx.vector_backend,
+                ctx.admission,
+            )
         },
     },
     TableOpSpec {
@@ -219,7 +233,13 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         validate_items: no_item_size_check,
         leading_keys: leading_keys::no_leading_keys,
         dispatch: |ctx, body| {
-            handle_target_hybrid_search(body, ctx.executor, ctx.vector_backend, ctx.admission)
+            handle_target_hybrid_search_with_branch(
+                body,
+                ctx.branch_ctx,
+                ctx.executor,
+                ctx.vector_backend,
+                ctx.admission,
+            )
         },
     },
     TableOpSpec {
@@ -235,7 +255,13 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         validate_items: no_item_size_check,
         leading_keys: leading_keys::no_leading_keys,
         dispatch: |ctx, body| {
-            handle_target_multivec_search(body, ctx.executor, ctx.vector_backend, ctx.admission)
+            handle_target_multivec_search_with_branch(
+                body,
+                ctx.branch_ctx,
+                ctx.executor,
+                ctx.vector_backend,
+                ctx.admission,
+            )
         },
     },
     TableOpSpec {

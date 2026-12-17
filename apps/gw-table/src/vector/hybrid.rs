@@ -24,9 +24,10 @@ use serde_json::Value;
 use std::collections::HashMap;
 use transport::PooledTableClient;
 
-/// Handle `X-Amz-Target: GamjaVector_20260101.HybridSearch`.
-pub fn handle_target_hybrid_search(
+/// Handle `X-Amz-Target: GamjaVector_20260101.HybridSearch` using a pre-parsed branch binding.
+pub(crate) fn handle_target_hybrid_search_with_branch(
     body: &Value,
+    branch_ctx: Option<&TableBranchContext>,
     executor: &dyn PartitionExecutor,
     vector_backend: &dyn VectorGatewayBackend,
     admission: &TableAdmissionController,
@@ -34,6 +35,7 @@ pub fn handle_target_hybrid_search(
     VectorSearchPipeline::<HybridPlan>::dispatch_http(
         None,
         body,
+        branch_ctx,
         executor,
         vector_backend,
         admission,
@@ -41,9 +43,28 @@ pub fn handle_target_hybrid_search(
     )
 }
 
-/// Handle `X-Amz-Target: GamjaVector_20260101.MultiVecSearch`.
-pub fn handle_target_multivec_search(
+/// Handle `X-Amz-Target: GamjaVector_20260101.HybridSearch`.
+#[cfg(test)]
+pub fn handle_target_hybrid_search(
     body: &Value,
+    executor: &dyn PartitionExecutor,
+    vector_backend: &dyn VectorGatewayBackend,
+    admission: &TableAdmissionController,
+) -> Result<Value, DynamoError> {
+    let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
+    handle_target_hybrid_search_with_branch(
+        body,
+        branch_ctx.as_ref(),
+        executor,
+        vector_backend,
+        admission,
+    )
+}
+
+/// Handle `X-Amz-Target: GamjaVector_20260101.MultiVecSearch` using a pre-parsed branch binding.
+pub(crate) fn handle_target_multivec_search_with_branch(
+    body: &Value,
+    branch_ctx: Option<&TableBranchContext>,
     executor: &dyn PartitionExecutor,
     vector_backend: &dyn VectorGatewayBackend,
     admission: &TableAdmissionController,
@@ -51,6 +72,7 @@ pub fn handle_target_multivec_search(
     VectorSearchPipeline::<MultiVecPlan>::dispatch_http(
         None,
         body,
+        branch_ctx,
         executor,
         vector_backend,
         admission,

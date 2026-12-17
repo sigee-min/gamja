@@ -1166,3 +1166,107 @@ fn malformed_scopes_fail_closed_for_header_and_presigned_verification() {
         SigV4ErrorKind::MalformedAuthorization
     );
 }
+
+#[test]
+fn sigv4_branch_signature_coverage_checks_headers_presign_and_payload() {
+    let sig_hex = "a".repeat(64);
+    let uri_plain: http::Uri = "/bucket/key".parse().unwrap();
+
+    // Header-signed: x-gamja-branch signed vs unsigned.
+    let mut signed_hdr = HeaderMap::new();
+    signed_hdr.insert(
+        "authorization",
+        format!(
+            "AWS4-HMAC-SHA256 Credential={AK}/20231114/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date;x-gamja-branch, Signature={sig_hex}"
+        )
+        .parse()
+        .unwrap(),
+    );
+    assert!(is_sigv4_header_signed(
+        &signed_hdr,
+        &uri_plain,
+        contracts::headers::BRANCH
+    ));
+
+    let mut unsigned_hdr = HeaderMap::new();
+    unsigned_hdr.insert(
+        "authorization",
+        format!(
+            "AWS4-HMAC-SHA256 Credential={AK}/20231114/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature={sig_hex}"
+        )
+        .parse()
+        .unwrap(),
+    );
+    assert!(!is_sigv4_header_signed(
+        &unsigned_hdr,
+        &uri_plain,
+        contracts::headers::BRANCH
+    ));
+
+    // Duplicate Authorization header fails closed.
+    let mut dup_auth = signed_hdr.clone();
+    dup_auth.append(
+        "authorization",
+        signed_hdr.get("authorization").unwrap().clone(),
+    );
+    assert!(!is_sigv4_header_signed(
+        &dup_auth,
+        &uri_plain,
+        contracts::headers::BRANCH
+    ));
+
+    // Presigned query: x-gamja-branch covered (%3B and literal ';') vs omitted, duplicate, mixed.
+    let empty_hdr = HeaderMap::new();
+    let presigned_encoded: http::Uri =
+        format!("/bucket/key?X-Amz-SignedHeaders=host%3Bx-gamja-branch&X-Amz-Signature={sig_hex}")
+            .parse()
+            .unwrap();
+    assert!(is_sigv4_header_signed(
+        &empty_hdr,
+        &presigned_encoded,
+        contracts::headers::BRANCH
+    ));
+
+    let presigned_missing: http::Uri =
+        format!("/bucket/key?X-Amz-SignedHeaders=host&X-Amz-Signature={sig_hex}")
+            .parse()
+            .unwrap();
+    assert!(!is_sigv4_header_signed(
+        &empty_hdr,
+        &presigned_missing,
+        contracts::headers::BRANCH
+    ));
+
+    let presigned_dup: http::Uri = format!(
+        "/bucket/key?X-Amz-SignedHeaders=host&X-Amz-SignedHeaders=host%3Bx-gamja-branch&X-Amz-Signature={sig_hex}"
+    )
+    .parse()
+    .unwrap();
+    assert!(!is_sigv4_header_signed(
+        &empty_hdr,
+        &presigned_dup,
+        contracts::headers::BRANCH
+    ));
+
+    // Mixed Authorization header + presigned query fails closed.
+    assert!(!is_sigv4_header_signed(
+        &signed_hdr,
+        &presigned_encoded,
+        contracts::headers::BRANCH
+    ));
+
+    // Payload signing check rejects UNSIGNED-PAYLOAD and accepts omitted or hex digest.
+    assert!(is_request_payload_signed(&empty_hdr));
+    let mut unsigned_payload = HeaderMap::new();
+    unsigned_payload.insert(
+        contracts::headers::amz::CONTENT_SHA256,
+        UNSIGNED_PAYLOAD.parse().unwrap(),
+    );
+    assert!(!is_request_payload_signed(&unsigned_payload));
+    let mut signed_payload = HeaderMap::new();
+    signed_payload.insert(
+        contracts::headers::amz::CONTENT_SHA256,
+        sha256_hex(b"{}").parse().unwrap(),
+    );
+    assert!(is_request_payload_signed(&signed_payload));
+}

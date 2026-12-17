@@ -7,18 +7,20 @@ use crate::{
     dynamo::{decode_attr_names, decode_attr_values, decode_key, encode_item, encode_key},
     error::{DynamoError, DynamoErrorMapper},
 };
-use contracts::table::{FilterExpr, PartitionId, PartitionRange, ScanReq, ScanResp};
+use contracts::table::{
+    FilterExpr, PartitionId, PartitionRange, ScanReq, ScanResp, TableBranchContext,
+};
 use serde_json::Value;
 
 pub(super) fn handle_scan(
     body: &Value,
+    branch_ctx: Option<&TableBranchContext>,
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
     let obj = as_obj(body, "Scan")?;
     let table_name = require_table_name(body)?;
-    let schema = match &branch_ctx {
+    let schema = match branch_ctx {
         Some(ctx) => executor.resolve_branch_schema(table_name, ctx)?,
         None => executor.resolve_schema(table_name)?,
     };
@@ -63,7 +65,7 @@ pub(super) fn handle_scan(
         exclusive_start_key,
     };
 
-    let resp = if let Some(ctx) = &branch_ctx {
+    let resp = if let Some(ctx) = branch_ctx {
         crate::branch::ensure_branch_port(executor.branch_port())?.scan_branch(&req, ctx)?
     } else {
         let dir = executor.directory(schema.id)?;
@@ -427,7 +429,7 @@ mod tests {
             "ExpressionAttributeNames": {"#st": "status", "#n": "name"},
             "ExpressionAttributeValues": {":pk": {"S": "u1"}}
         });
-        crate::mapper::item::handle_query(&q_body, exec.as_ref(), &adm).unwrap();
+        crate::mapper::item::handle_query(&q_body, None, exec.as_ref(), &adm).unwrap();
         let captured_q = port.last_query.lock().unwrap().take().unwrap();
         assert_eq!(captured_q.filter, None);
         assert_eq!(captured_q.projection_expr.as_deref(), Some("#st, #n"));
@@ -444,7 +446,7 @@ mod tests {
             "ProjectionExpression": "#st, #n",
             "ExpressionAttributeNames": {"#st": "status", "#n": "name"}
         });
-        handle_scan(&s_body, exec.as_ref(), &adm).unwrap();
+        handle_scan(&s_body, None, exec.as_ref(), &adm).unwrap();
         let captured_s = port.last_scan.lock().unwrap().take().unwrap();
         assert_eq!(captured_s.filter, None);
         assert_eq!(captured_s.projection_expr.as_deref(), Some("#st, #n"));

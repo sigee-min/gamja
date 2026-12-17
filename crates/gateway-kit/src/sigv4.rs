@@ -43,9 +43,16 @@ pub struct VerifiedSigV4Session {
     pub access_key: String,
     pub session: SigningSession,
     authority: Arc<auth::Authority>,
+    payload_signed: bool,
 }
 
 impl VerifiedSigV4Session {
+    /// Returns `true` when the verified SigV4 signature covered the request payload digest
+    /// (i.e. did not use `x-amz-content-sha256: UNSIGNED-PAYLOAD`).
+    pub fn is_payload_signed(&self) -> bool {
+        self.payload_signed
+    }
+
     /// Authenticated principal display identifier (e.g. `static:AKIA...` or assumed role ARN).
     pub fn principal_name(&self) -> &str {
         &self.session.credential.principal
@@ -102,6 +109,8 @@ pub struct SigV4AuthzInput {
     pub transport: FrontDoorTransport,
     pub deny_message: &'static str,
     pub request_id: Option<contracts::RequestId>,
+    /// Resolved non-main CoW member branch bound to this request's target resource, if any.
+    pub branch_id: Option<String>,
 }
 
 /// Quarantine evaluation mode for [`GatewaySigV4Authorizer::verify_session_at`].
@@ -300,11 +309,13 @@ impl GatewaySigV4Authorizer {
             freshness,
         )
         .await?;
+        let payload_signed = auth::sigv4::is_request_payload_signed(request.headers);
         Ok(VerifiedSigV4Session {
             freshness,
             access_key,
             session,
             authority: Arc::clone(authority),
+            payload_signed,
         })
     }
 
@@ -388,6 +399,7 @@ impl GatewaySigV4Authorizer {
             access_key: access_key.to_owned(),
             session,
             authority: Arc::clone(authority),
+            payload_signed: false,
         })
     }
 
