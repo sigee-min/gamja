@@ -1,6 +1,7 @@
-//! Bounded three-set branch delta collector (`overlay ∪ main drift`) and snapshot-keyed cache.
+//! Bounded three-set branch delta collector (`overlay ∪ main drift`), snapshot-keyed cache,
+//! and O(k) generation-bounded incremental refresh across snapshot advances.
 
-use super::{BranchSearchBudget, BranchSearchTooLarge, delta_refresh};
+use super::{BranchSearchBudget, BranchSearchTooLarge};
 use crate::{
     engine::{
         branch_view::TableBranchViewExt,
@@ -8,7 +9,7 @@ use crate::{
         hybrid::{
             cache::resolve_doc_id_from_snap,
             codec::{SparseDocRecord, extract_payload_attrs},
-            proj::extract_sparse_terms,
+            proj::{ExtractedSparseTerms, extract_sparse_terms},
         },
     },
     keys,
@@ -40,7 +41,7 @@ use volume::{Snapshot, Store};
 const MAX_CACHED_BRANCH_DELTAS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct BranchDeltaCacheKey {
+struct BranchDeltaCacheKey {
     table_id: TableId,
     chain: Vec<BranchId>,
     overlay_cutoffs: Vec<Option<u64>>,
@@ -87,7 +88,7 @@ impl Drop for BranchPreimageCommitGuard<'_> {
 /// Bounded CLOCK cache of snapshot-validated [`BranchDelta`] structures keyed by
 /// `(table_id, branch_view_identity, scan_prefix)`.
 pub(crate) struct BranchDeltaCache {
-    pub(super) inner: RwLock<ClockCache<BranchDeltaCacheKey, Arc<BranchDelta>>>,
+    inner: RwLock<ClockCache<BranchDeltaCacheKey, Arc<BranchDelta>>>,
     inflight_preimage_commits: AtomicUsize,
     #[cfg(test)]
     pub(super) after_generation_read: parking_lot::Mutex<Option<Box<GenerationReadHook>>>,
@@ -116,7 +117,7 @@ impl BranchDeltaCache {
         BranchPreimageCommitGuard { cache: self }
     }
 
-    pub(super) fn is_incremental_safe(&self, req: DeltaCollectReq<'_>) -> Result<bool> {
+    fn is_incremental_safe(&self, req: DeltaCollectReq<'_>) -> Result<bool> {
         // Read the live generation after checking the guard. A writer could have committed
         // a change tagged at or below the snapshot generation just before dropping its guard.
         Ok(self.inflight_preimage_commits.load(Ordering::SeqCst) == 0
@@ -152,13 +153,13 @@ impl BranchDeltaCache {
                 && snap_gen > cached.snap_gen
                 && cached.overlay_gens == overlay_gens
             {
-                return delta_refresh::advance_cached(self, &key, cached, req);
+                return self.advance_cached(&key, cached, req);
             }
         }
         self.collect_and_insert(&key, req, overlay_gens)
     }
 
-    pub(super) fn collect_and_insert(
+    fn collect_and_insert(
         &self,
         key: &BranchDeltaCacheKey,
         req: DeltaCollectReq<'_>,
@@ -175,13 +176,88 @@ impl BranchDeltaCache {
             check_budget(existing.exact_rows, req.budget)?;
             return Ok(existing);
         }
-        let should_insert = cache.get(key).is_none_or(|existing| {
+        if cache.get(key).is_none_or(|existing| {
             existing.snap_gen < snap_gen || existing.overlay_gens != collected.overlay_gens
-        });
-        if should_insert {
+        }) {
             cache.insert(key.clone(), Arc::clone(&collected));
         }
         Ok(collected)
+    }
+
+    fn advance_cached(
+        &self,
+        cache_key: &BranchDeltaCacheKey,
+        existing: Arc<BranchDelta>,
+        req: DeltaCollectReq<'_>,
+    ) -> Result<Arc<BranchDelta>> {
+        check_budget(existing.exact_rows, req.budget)?;
+        let base_gen = existing.snap_gen;
+        let snap_gen = req.snap.generation();
+        let overlay_gens = existing.overlay_gens.clone();
+
+        let (raw_touched, stats) = scan_incremental_drift(req, base_gen, &existing)?;
+        let incremental_safe = self.is_incremental_safe(req)?;
+        let plan = if raw_touched.is_empty() {
+            None
+        } else {
+            Some(prepare_drift_updates(
+                req,
+                &existing,
+                raw_touched,
+                stats,
+                incremental_safe,
+            )?)
+        };
+        drop(existing);
+
+        let mut guard = self.inner.write();
+        if let Some(current) = guard.get(cache_key).cloned()
+            && current.snap_gen == snap_gen
+            && current.overlay_gens == overlay_gens
+        {
+            check_budget(current.exact_rows, req.budget)?;
+            return Ok(current);
+        }
+
+        let matches_base = guard.get(cache_key).is_some_and(|current| {
+            current.snap_gen == base_gen && current.overlay_gens == overlay_gens
+        });
+        if matches_base && let Some(entry) = guard.remove(cache_key) {
+            match (plan, Arc::try_unwrap(entry)) {
+                (None, Ok(mut delta)) => {
+                    delta.snap_gen = snap_gen;
+                    delta.incremental_safe = incremental_safe;
+                    delta.drift_scan_stats = stats;
+                    delta.drift_preimage_lookups = 0;
+                    let updated = Arc::new(delta);
+                    guard.insert(cache_key.clone(), Arc::clone(&updated));
+                    return Ok(updated);
+                }
+                (None, Err(shared)) => {
+                    let updated =
+                        Arc::new(shared.shallow_advance(snap_gen, incremental_safe, stats));
+                    guard.insert(cache_key.clone(), Arc::clone(&updated));
+                    return Ok(updated);
+                }
+                (Some(plan), Ok(mut delta))
+                    if Arc::strong_count(&delta.shadowed) == 1
+                        && Arc::strong_count(&delta.live_rows) == 1 =>
+                {
+                    apply_prepared_updates(&mut delta, plan);
+                    let updated = Arc::new(delta);
+                    guard.insert(cache_key.clone(), Arc::clone(&updated));
+                    return Ok(updated);
+                }
+                (Some(_), Ok(delta)) => {
+                    guard.insert(cache_key.clone(), Arc::new(delta));
+                }
+                (Some(_), Err(shared)) => {
+                    guard.insert(cache_key.clone(), shared);
+                }
+            }
+        }
+        drop(guard);
+        self.collect_and_insert(cache_key, req, overlay_gens)
     }
 }
 
@@ -194,20 +270,57 @@ pub(crate) struct LiveBranchRow {
 
 /// Contiguous flat `f32` matrix of valid dense vectors across [`BranchDelta::live_rows`].
 pub(crate) struct DenseDeltaMatrix {
-    pub(super) vector_attr: String,
+    vector_attr: String,
     pub(crate) dim: usize,
     pub(crate) live_indices: Vec<usize>,
     pub(crate) vectors: Vec<f32>,
 }
 
+impl DenseDeltaMatrix {
+    fn index_row(&mut self, idx: usize, item: &Item) {
+        if let Some(AttributeValue::V(vec)) = item.get(&self.vector_attr)
+            && vec.len() == self.dim
+        {
+            self.live_indices.push(idx);
+            self.vectors.extend_from_slice(vec);
+        }
+    }
+}
+
 /// Pre-computed O(changed rows) sparse corpus delta + mini inverted index over live changed rows.
 pub(crate) struct SparseBranchDelta {
-    pub(super) spec: SparseIndexSpec,
+    spec: SparseIndexSpec,
     pub(crate) doc_count_delta: i64,
     pub(crate) total_doc_len_delta: i64,
     pub(crate) df_deltas: HashMap<u32, i64>,
     pub(crate) live_doc_lens: Vec<u32>,
     pub(crate) postings: HashMap<u32, Vec<(u32, f32)>>,
+}
+
+impl SparseBranchDelta {
+    fn add_terms(&mut self, live_idx: Option<usize>, dl: u32, terms: Vec<(u32, f32)>) {
+        self.doc_count_delta += 1;
+        self.total_doc_len_delta += i64::from(dl);
+        if let Some(idx) = live_idx {
+            self.live_doc_lens[idx] = dl;
+            for (tid, tf) in terms {
+                *self.df_deltas.entry(tid).or_insert(0) += 1;
+                self.postings.entry(tid).or_default().push((idx as u32, tf));
+            }
+        } else {
+            for (tid, _) in terms {
+                *self.df_deltas.entry(tid).or_insert(0) += 1;
+            }
+        }
+    }
+
+    fn subtract_main_doc(&mut self, rec: SparseDocRecord) {
+        self.doc_count_delta -= 1;
+        self.total_doc_len_delta -= i64::from(rec.doc_len);
+        for tid in rec.term_ids {
+            *self.df_deltas.entry(tid).or_insert(0) -= 1;
+        }
+    }
 }
 
 /// Indices of rows with token matrices owned by [`BranchDelta::live_rows`].
@@ -224,7 +337,7 @@ impl MultiVecDeltaView {
         }
     }
 
-    pub(super) fn index_row(&mut self, idx: usize, item: &Item) {
+    fn index_row(&mut self, idx: usize, item: &Item) {
         if self.tokens(item).is_some() {
             self.live_indices.push(idx);
         }
@@ -257,22 +370,22 @@ pub(super) fn record_shadowed_row(
 /// Snapshot-consistent Set 2 (overlay) + Set 3 (main drift) materialized within [`BranchSearchBudget`].
 pub(crate) struct BranchDelta {
     pub(crate) snap_gen: u64,
-    pub(super) overlay_gens: Vec<u64>,
-    pub(super) incremental_safe: bool,
+    overlay_gens: Vec<u64>,
+    incremental_safe: bool,
     pub(crate) exact_rows: usize,
     pub(crate) drift_scan_stats: ChangeScanStats,
     pub(crate) drift_preimage_lookups: u64,
     pub(crate) shadowed: Arc<ShadowedRows>,
     pub(crate) live_rows: Arc<Vec<LiveBranchRow>>,
-    pub(super) dense_matrices: RwLock<HashMap<String, Arc<DenseDeltaMatrix>>>,
-    pub(super) shadowed_doc_ids: RwLock<Option<Arc<HashSet<u32>>>>,
-    pub(super) payload_attrs: RwLock<Option<CachedPayloadAttrs>>,
-    pub(super) sparse_deltas: RwLock<HashMap<String, Arc<SparseBranchDelta>>>,
-    pub(super) multivec_views: RwLock<HashMap<String, Arc<MultiVecDeltaView>>>,
+    dense_matrices: RwLock<HashMap<String, Arc<DenseDeltaMatrix>>>,
+    shadowed_doc_ids: RwLock<Option<Arc<HashSet<u32>>>>,
+    payload_attrs: RwLock<Option<CachedPayloadAttrs>>,
+    sparse_deltas: RwLock<HashMap<String, Arc<SparseBranchDelta>>>,
+    multivec_views: RwLock<HashMap<String, Arc<MultiVecDeltaView>>>,
 }
 
 impl BranchDelta {
-    pub(super) fn collect(
+    fn collect(
         req: DeltaCollectReq<'_>,
         overlay_gens: Vec<u64>,
         incremental_safe: bool,
@@ -308,47 +421,19 @@ impl BranchDelta {
         }
 
         // Set 3: Main drift since `view.as_of_gen` via generation-ordered `\x82branch_hgen/`.
-        // Keys already in Set 2 (or already resolved at an earlier write_gen > as_of_gen) are skipped.
-        let mut drift_scan_stats = ChangeScanStats::default();
         let mut drift_preimage_lookups = 0u64;
-        let mut cursor: Option<Vec<u8>> = None;
-        loop {
-            let (page, stats) = changed_since_counted(
-                req.snap,
-                Some(req.prefix.start),
-                req.view.as_of_gen,
-                cursor.as_deref(),
-                MAX_CHANGE_SCAN_LIMIT,
-            )?;
-            drift_scan_stats.seeks = drift_scan_stats.seeks.saturating_add(stats.seeks);
-            drift_scan_stats.index_keys_read = drift_scan_stats
-                .index_keys_read
-                .saturating_add(stats.index_keys_read);
-
-            for entry in page.keys {
-                if req
-                    .prefix
-                    .end
-                    .is_some_and(|end| entry.key.as_slice() >= end)
-                {
-                    continue;
-                }
-                let key = keys::decode_row_key(req.table_id, &entry.key)?;
+        let drift_scan_stats =
+            scan_drift_since(req, req.view.as_of_gen, |key, raw_key, write_gen| {
                 if shadowed.contains_key(&key) {
-                    continue;
+                    return Ok(());
                 }
                 check_budget(shadowed.len().saturating_add(1), req.budget)?;
                 let preimage =
-                    read_hist_preimage(req.snap, req.slab, req.view, &entry.key, entry.generation)?;
+                    read_hist_preimage(req.snap, req.slab, req.view, &raw_key, write_gen)?;
                 drift_preimage_lookups = drift_preimage_lookups.saturating_add(1);
                 record_shadowed_row(&mut shadowed, &mut live_rows, key, preimage);
-            }
-
-            let Some(next) = page.next_cursor else {
-                break;
-            };
-            cursor = Some(next);
-        }
+                Ok(())
+            })?;
 
         let exact_rows = shadowed.len();
         Ok(Self {
@@ -368,27 +453,44 @@ impl BranchDelta {
         })
     }
 
+    fn shallow_advance(
+        &self,
+        snap_gen: u64,
+        incremental_safe: bool,
+        stats: ChangeScanStats,
+    ) -> Self {
+        Self {
+            snap_gen,
+            overlay_gens: self.overlay_gens.clone(),
+            incremental_safe,
+            exact_rows: self.exact_rows,
+            drift_scan_stats: stats,
+            drift_preimage_lookups: 0,
+            shadowed: Arc::clone(&self.shadowed),
+            live_rows: Arc::clone(&self.live_rows),
+            dense_matrices: RwLock::new(self.dense_matrices.read().clone()),
+            shadowed_doc_ids: RwLock::new(self.shadowed_doc_ids.read().clone()),
+            payload_attrs: RwLock::new(self.payload_attrs.read().clone()),
+            sparse_deltas: RwLock::new(self.sparse_deltas.read().clone()),
+            multivec_views: RwLock::new(self.multivec_views.read().clone()),
+        }
+    }
+
     pub(crate) fn dense_matrix(&self, vidx: &VectorIndexSpec) -> Arc<DenseDeltaMatrix> {
         if let Some(existing) = self.dense_matrices.read().get(&vidx.name) {
             return Arc::clone(existing);
         }
         let dim = vidx.dimension as usize;
-        let mut live_indices = Vec::with_capacity(self.live_rows.len());
-        let mut vectors = Vec::with_capacity(self.live_rows.len().saturating_mul(dim));
-        for (idx, row) in self.live_rows.iter().enumerate() {
-            if let Some(AttributeValue::V(vec)) = row.item.get(&vidx.vector_attr)
-                && vec.len() == dim
-            {
-                live_indices.push(idx);
-                vectors.extend_from_slice(vec);
-            }
-        }
-        let built = Arc::new(DenseDeltaMatrix {
+        let mut matrix = DenseDeltaMatrix {
             vector_attr: vidx.vector_attr.clone(),
             dim,
-            live_indices,
-            vectors,
-        });
+            live_indices: Vec::with_capacity(self.live_rows.len()),
+            vectors: Vec::with_capacity(self.live_rows.len().saturating_mul(dim)),
+        };
+        for (idx, row) in self.live_rows.iter().enumerate() {
+            matrix.index_row(idx, &row.item);
+        }
+        let built = Arc::new(matrix);
         let mut guard = self.dense_matrices.write();
         Arc::clone(guard.entry(vidx.name.clone()).or_insert(built))
     }
@@ -436,46 +538,31 @@ impl BranchDelta {
             return Ok(Arc::clone(existing));
         }
         let sidx_id = keys::deterministic_index_id(&spec.name);
-        let mut doc_count_delta = 0i64;
-        let mut total_doc_len_delta = 0i64;
-        let mut df_deltas: HashMap<u32, i64> = HashMap::new();
+        let mut sd = SparseBranchDelta {
+            spec: spec.clone(),
+            doc_count_delta: 0,
+            total_doc_len_delta: 0,
+            df_deltas: HashMap::new(),
+            live_doc_lens: vec![0u32; self.live_rows.len()],
+            postings: HashMap::new(),
+        };
 
         // Subtract main's current sparse state M(K) for every shadowed key present in main.
         for &doc_id in shadowed_doc_ids {
             let key = keys::sparse_doc_key(table_id, sidx_id, doc_id)?;
             if let Some(rec) = snap.get_with(&key, SparseDocRecord::decode)? {
-                doc_count_delta -= 1;
-                total_doc_len_delta -= i64::from(rec.doc_len);
-                for tid in rec.term_ids {
-                    *df_deltas.entry(tid).or_insert(0) -= 1;
-                }
+                sd.subtract_main_doc(rec);
             }
         }
 
         // Add branch's effective live state V(K) across Set 2 (overlay) + Set 3 (as-of-base drift).
-        let mut live_doc_lens = vec![0u32; self.live_rows.len()];
-        let mut postings: HashMap<u32, Vec<(u32, f32)>> = HashMap::new();
         for (idx, row) in self.live_rows.iter().enumerate() {
-            let Some((dl, terms)) = extract_sparse_terms(spec, Some(&row.item))? else {
-                continue;
-            };
-            doc_count_delta += 1;
-            total_doc_len_delta += i64::from(dl);
-            live_doc_lens[idx] = dl;
-            for (tid, tf) in terms {
-                *df_deltas.entry(tid).or_insert(0) += 1;
-                postings.entry(tid).or_default().push((idx as u32, tf));
+            if let Some((dl, terms)) = extract_sparse_terms(spec, Some(&row.item))? {
+                sd.add_terms(Some(idx), dl, terms);
             }
         }
 
-        let built = Arc::new(SparseBranchDelta {
-            spec: spec.clone(),
-            doc_count_delta,
-            total_doc_len_delta,
-            df_deltas,
-            live_doc_lens,
-            postings,
-        });
+        let built = Arc::new(sd);
         let mut guard = self.sparse_deltas.write();
         Ok(Arc::clone(guard.entry(spec.name.clone()).or_insert(built)))
     }
@@ -497,7 +584,257 @@ impl BranchDelta {
     }
 }
 
-pub(super) fn check_budget(exact_rows: usize, budget: BranchSearchBudget) -> Result<()> {
+struct RawTouchedKey {
+    key: TableKey,
+    raw_key: Vec<u8>,
+    first_gen: u64,
+    was_shadowed: bool,
+}
+
+struct PreparedSparseUpdate {
+    index_name: String,
+    pre_sparse: Option<ExtractedSparseTerms>,
+    cur_sparse: Option<SparseDocRecord>,
+}
+
+struct PreparedDriftUpdate {
+    key: TableKey,
+    was_shadowed: bool,
+    preimage: Option<Item>,
+    current_doc_id: Option<u32>,
+    sparse_updates: Vec<PreparedSparseUpdate>,
+}
+
+struct IncrementalRefreshPlan {
+    snap_gen: u64,
+    incremental_safe: bool,
+    stats: ChangeScanStats,
+    preimage_lookups: u64,
+    need_doc_ids: bool,
+    prepared_sparse_names: HashSet<String>,
+    updates: Vec<PreparedDriftUpdate>,
+}
+
+fn scan_drift_since(
+    req: DeltaCollectReq<'_>,
+    since_gen: u64,
+    mut on_entry: impl FnMut(TableKey, Vec<u8>, u64) -> Result<()>,
+) -> Result<ChangeScanStats> {
+    let mut stats = ChangeScanStats::default();
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let (page, page_stats) = changed_since_counted(
+            req.snap,
+            Some(req.prefix.start),
+            since_gen,
+            cursor.as_deref(),
+            MAX_CHANGE_SCAN_LIMIT,
+        )?;
+        stats.seeks = stats.seeks.saturating_add(page_stats.seeks);
+        stats.index_keys_read = stats
+            .index_keys_read
+            .saturating_add(page_stats.index_keys_read);
+
+        for entry in page.keys {
+            if req
+                .prefix
+                .end
+                .is_some_and(|end| entry.key.as_slice() >= end)
+            {
+                continue;
+            }
+            let key = keys::decode_row_key(req.table_id, &entry.key)?;
+            on_entry(key, entry.key, entry.generation)?;
+        }
+
+        let Some(next) = page.next_cursor else {
+            break;
+        };
+        cursor = Some(next);
+    }
+    Ok(stats)
+}
+
+fn scan_incremental_drift(
+    req: DeltaCollectReq<'_>,
+    base_gen: u64,
+    existing: &BranchDelta,
+) -> Result<(Vec<RawTouchedKey>, ChangeScanStats)> {
+    let mut seen: HashSet<TableKey> = HashSet::new();
+    let mut touched: Vec<RawTouchedKey> = Vec::new();
+    let mut new_shadowed = 0usize;
+    let stats = scan_drift_since(req, base_gen, |key, raw_key, first_gen| {
+        if !seen.insert(key.clone()) {
+            return Ok(());
+        }
+        let was_shadowed = existing.shadowed.contains_key(&key);
+        if !was_shadowed {
+            new_shadowed = new_shadowed.saturating_add(1);
+            check_budget(existing.exact_rows.saturating_add(new_shadowed), req.budget)?;
+        }
+        touched.push(RawTouchedKey {
+            key,
+            raw_key,
+            first_gen,
+            was_shadowed,
+        });
+        Ok(())
+    })?;
+    Ok((touched, stats))
+}
+
+fn prepare_drift_updates(
+    req: DeltaCollectReq<'_>,
+    existing: &BranchDelta,
+    raw_touched: Vec<RawTouchedKey>,
+    stats: ChangeScanStats,
+    incremental_safe: bool,
+) -> Result<IncrementalRefreshPlan> {
+    let need_doc_ids = existing.shadowed_doc_ids.read().is_some();
+    let sparse_specs: Vec<SparseIndexSpec> = existing
+        .sparse_deltas
+        .read()
+        .values()
+        .map(|s| s.spec.clone())
+        .collect();
+    let prepared_sparse_names: HashSet<String> =
+        sparse_specs.iter().map(|s| s.name.clone()).collect();
+    let resolve_doc = need_doc_ids || !sparse_specs.is_empty();
+
+    let mut preimage_lookups = 0u64;
+    let mut updates = Vec::with_capacity(raw_touched.len());
+    for item in raw_touched {
+        let preimage =
+            read_hist_preimage(req.snap, req.slab, req.view, &item.raw_key, item.first_gen)?;
+        preimage_lookups = preimage_lookups.saturating_add(1);
+
+        let current_doc_id = if resolve_doc {
+            resolve_doc_id_from_snap(req.snap, req.table_id, &item.key)?
+        } else {
+            None
+        };
+
+        let mut sparse_updates = Vec::with_capacity(sparse_specs.len());
+        for spec in &sparse_specs {
+            let pre_sparse = extract_sparse_terms(spec, preimage.as_ref())?;
+            let cur_sparse = match current_doc_id {
+                Some(doc_id) => {
+                    let sidx_id = keys::deterministic_index_id(&spec.name);
+                    let skey = keys::sparse_doc_key(req.table_id, sidx_id, doc_id)?;
+                    req.snap.get_with(&skey, SparseDocRecord::decode)?
+                }
+                None => None,
+            };
+            sparse_updates.push(PreparedSparseUpdate {
+                index_name: spec.name.clone(),
+                pre_sparse,
+                cur_sparse,
+            });
+        }
+
+        updates.push(PreparedDriftUpdate {
+            key: item.key,
+            was_shadowed: item.was_shadowed,
+            preimage,
+            current_doc_id,
+            sparse_updates,
+        });
+    }
+
+    Ok(IncrementalRefreshPlan {
+        snap_gen: req.snap.generation(),
+        incremental_safe,
+        stats,
+        preimage_lookups,
+        need_doc_ids,
+        prepared_sparse_names,
+        updates,
+    })
+}
+
+fn apply_prepared_updates(delta: &mut BranchDelta, plan: IncrementalRefreshPlan) {
+    let shadowed = Arc::make_mut(&mut delta.shadowed);
+    let live_rows = Arc::make_mut(&mut delta.live_rows);
+    let dense_matrices = delta.dense_matrices.get_mut();
+    let shadowed_doc_ids = delta.shadowed_doc_ids.get_mut();
+    let payload_attrs = delta.payload_attrs.get_mut();
+    let sparse_deltas = delta.sparse_deltas.get_mut();
+    let multivec_views = delta.multivec_views.get_mut();
+
+    if !plan.need_doc_ids
+        || shadowed_doc_ids
+            .as_mut()
+            .is_some_and(|arc| Arc::get_mut(arc).is_none())
+    {
+        *shadowed_doc_ids = None;
+    }
+    sparse_deltas.retain(|name, arc| {
+        plan.prepared_sparse_names.contains(name) && Arc::get_mut(arc).is_some()
+    });
+    dense_matrices.retain(|_, arc| Arc::get_mut(arc).is_some());
+    multivec_views.retain(|_, arc| Arc::get_mut(arc).is_some());
+
+    let mut added_live_row = false;
+    for upd in plan.updates {
+        if let Some(doc_id) = upd.current_doc_id
+            && let Some(ids_arc) = shadowed_doc_ids.as_mut()
+            && let Some(ids) = Arc::get_mut(ids_arc)
+        {
+            ids.insert(doc_id);
+        }
+
+        let new_live_idx = if upd.was_shadowed {
+            None
+        } else {
+            if let Some(item) = &upd.preimage {
+                let idx = live_rows.len();
+                for mat_arc in dense_matrices.values_mut() {
+                    if let Some(mat) = Arc::get_mut(mat_arc) {
+                        mat.index_row(idx, item);
+                    }
+                }
+                for mv_arc in multivec_views.values_mut() {
+                    if let Some(mv) = Arc::get_mut(mv_arc) {
+                        mv.index_row(idx, item);
+                    }
+                }
+                added_live_row = true;
+            }
+            record_shadowed_row(shadowed, live_rows, upd.key, upd.preimage)
+        };
+
+        for sp in upd.sparse_updates {
+            let Some(sd) = sparse_deltas.get_mut(&sp.index_name).and_then(Arc::get_mut) else {
+                continue;
+            };
+            if let Some(idx) = new_live_idx {
+                sd.live_doc_lens.push(0);
+                if let Some((dl, terms)) = sp.pre_sparse {
+                    sd.add_terms(Some(idx), dl, terms);
+                }
+            } else if upd.was_shadowed
+                && let Some((dl, terms)) = sp.pre_sparse
+            {
+                // Undo the previous `-M_{G1}(K)` subtraction before subtracting `-M_{G2}(K)`.
+                sd.add_terms(None, dl, terms);
+            }
+            if let Some(rec) = sp.cur_sparse {
+                sd.subtract_main_doc(rec);
+            }
+        }
+    }
+
+    if added_live_row {
+        *payload_attrs = None;
+    }
+    delta.snap_gen = plan.snap_gen;
+    delta.incremental_safe = plan.incremental_safe;
+    delta.exact_rows = shadowed.len();
+    delta.drift_scan_stats = plan.stats;
+    delta.drift_preimage_lookups = plan.preimage_lookups;
+}
+
+fn check_budget(exact_rows: usize, budget: BranchSearchBudget) -> Result<()> {
     if exact_rows > budget.max_exact_rows {
         return Err(BranchSearchTooLarge {
             exact_rows,
@@ -508,7 +845,7 @@ pub(super) fn check_budget(exact_rows: usize, budget: BranchSearchBudget) -> Res
     Ok(())
 }
 
-pub(super) fn read_hist_preimage(
+fn read_hist_preimage(
     snap: &Snapshot,
     slab: &dyn SlabPort,
     view: &View,

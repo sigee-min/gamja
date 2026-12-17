@@ -1,10 +1,5 @@
 //! Branch-adjusted sparse BM25/Dot statistics and three-set Block-Max WAND execution.
 
-#[cfg(test)]
-use super::{
-    BranchSearchBudget,
-    delta::{DeltaCollectReq, DeltaScanPrefix},
-};
 use super::{
     cmp_table_key,
     delta::{BranchDelta, SparseBranchDelta},
@@ -21,8 +16,6 @@ use crate::{
     },
     keys,
 };
-#[cfg(test)]
-use branch::View;
 use contracts::table::{SparseIndexSpec, SparseMetric, TableId, TableKey};
 use model::Result;
 use std::{
@@ -78,50 +71,6 @@ impl BranchBm25Stats {
             term_df,
         }
     }
-}
-
-/// Computes exact branch-adjusted BM25 statistics for `term_ids` over a branch view.
-#[cfg(test)]
-pub(crate) fn compute_branch_bm25_stats_for_terms(
-    engine: &TableEngine,
-    snap: &Snapshot,
-    table_id: TableId,
-    spec: &SparseIndexSpec,
-    view: &View,
-    budget: BranchSearchBudget,
-    term_ids: &[u32],
-) -> Result<BranchBm25Stats> {
-    let row_pfx = keys::row_prefix(table_id)?;
-    let row_end = keys::prefix_end(&row_pfx);
-    let delta = engine
-        .vector_registry
-        .branch_deltas()
-        .get_or_collect(DeltaCollectReq {
-            snap,
-            slab: engine.slab_port().as_ref(),
-            view,
-            table_id,
-            prefix: DeltaScanPrefix {
-                start: &row_pfx,
-                end: row_end.as_deref(),
-            },
-            budget,
-            store: &engine.store,
-        })?;
-    let shadowed_doc_ids = delta.shadowed_doc_ids(snap, table_id)?;
-    let sparse_delta = delta.sparse_delta(snap, table_id, spec, &shadowed_doc_ids)?;
-    let cached = engine.get_or_open_sparse_index(snap, table_id, spec)?;
-    let sidx_id = keys::deterministic_index_id(&spec.name);
-    let mut main_lists = Vec::with_capacity(term_ids.len());
-    for &tid in term_ids {
-        let list = cached.get_or_load_posting_list(engine, snap, table_id, sidx_id, tid)?;
-        main_lists.push((tid, 1.0f32, list));
-    }
-    Ok(BranchBm25Stats::compute(
-        &cached,
-        &sparse_delta,
-        &main_lists,
-    ))
 }
 
 pub(super) struct BranchSparseCtx<'a> {
@@ -228,10 +177,10 @@ pub(super) fn run_branch_sparse_leg(
 
     // Set 2 + Set 3: Exact sparse scoring over changed rows using the EXACT SAME branch stats.
     if !ctx.delta.live_rows.is_empty() && ctx.leg_k > 0 {
-        let mut heap: std::collections::BinaryHeap<super::TopKEntry<true>> =
+        let mut heap: std::collections::BinaryHeap<super::TopKEntry<true, ()>> =
             std::collections::BinaryHeap::with_capacity(ctx.leg_k.min(1024));
         for (key, score) in combined.drain(..) {
-            super::push_top_k(&mut heap, ctx.leg_k, score, key, || None);
+            super::push_top_k(&mut heap, ctx.leg_k, score, || key, || ());
         }
         let mut delta_scores = vec![0.0f32; ctx.delta.live_rows.len()];
         let mut touched_indices: Vec<u32> = Vec::new();
@@ -275,27 +224,19 @@ pub(super) fn run_branch_sparse_leg(
             if score <= 0.0 {
                 continue;
             }
-            if heap.len() == ctx.leg_k
-                && heap
-                    .peek()
-                    .is_some_and(|worst| score.total_cmp(&worst.score).is_lt())
-            {
-                continue;
-            }
             super::push_top_k(
                 &mut heap,
                 ctx.leg_k,
                 score,
-                ctx.delta.live_rows[idx].key.clone(),
-                || None,
+                || ctx.delta.live_rows[idx].key.clone(),
+                || (),
             );
         }
-        combined = heap
+        return Ok(heap
             .into_sorted_vec()
             .into_iter()
             .map(|e| (e.key, e.score))
-            .collect();
-        return Ok(combined);
+            .collect());
     }
 
     combined.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| cmp_table_key(&a.0, &b.0)));

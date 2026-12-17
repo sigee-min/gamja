@@ -13,7 +13,8 @@ use super::{
         load_idx_snap_for_generation, load_job_snap, load_stats_snap, policy_key, stats_key,
     },
     worker::{
-        AutoRagProcessOutcome, AutoRagWorker, ExecutedOutcome, WORKER_RMW_LOCKS, policy_rmw_shard,
+        AutoRagProcessOutcome, AutoRagWorker, ExecutedOutcome, NormalErrorAction, WORKER_RMW_LOCKS,
+        policy_rmw_shard,
     },
 };
 use crate::engine::{codec::release_slab_blob_tx, store_io::scan_snapshot_prefix};
@@ -26,6 +27,11 @@ use contracts::{
     table::{TableId, TableName},
 };
 use model::{Error, Result, io, time::now_ms};
+
+pub struct StagedBackfillChunk {
+    committed: Vec<ExecutedOutcome>,
+    pub failed: u64,
+}
 
 impl AutoRagWorker {
     /// Persist a new disabled bucket policy and reserve its unused table name atomically.
@@ -82,49 +88,172 @@ impl AutoRagWorker {
         record_dlq_on_error: bool,
     ) -> Result<AutoRagProcessOutcome> {
         event.validate()?;
+        let on_error = if record_dlq_on_error {
+            NormalErrorAction::RecordDlqBestEffort
+        } else {
+            NormalErrorAction::ReturnOutcome
+        };
         io::with_class(io::Class::Background, || {
-            match self.execute_policy_event_for_generation(
+            self.complete_policy_event_for_generation(
                 policy,
                 event,
                 target_table_id,
                 generation,
-                Completion::Normal,
-            ) {
-                Ok(success) => {
-                    if !self.finish_publication(&success.intent)? {
-                        return Err(Error::conflict(
-                            "Auto-RAG source changed during publication",
-                        ));
-                    }
-                    Ok(AutoRagProcessOutcome {
-                        policy_id: policy.policy_id.clone(),
-                        succeeded: true,
-                        indexed_chunks: success.indexed_chunks,
-                        skipped_unchanged_chunks: success.skipped_unchanged_chunks,
-                        deleted_chunks: success.deleted_chunks,
-                        dlq_entry_id: None,
-                        error: None,
-                    })
-                }
-                Err(err) if PolicyRevisionSuperseded::is_err(&err) => Err(err),
-                Err(err) if record_dlq_on_error => {
-                    let _guard = self.worker_lock.lock();
-                    match self.record_policy_error_locked(policy, event, &err) {
-                        Ok(outcome) => Ok(outcome),
-                        Err(_) => Err(err),
-                    }
-                }
-                Err(err) => Ok(AutoRagProcessOutcome {
-                    policy_id: policy.policy_id.clone(),
-                    succeeded: false,
-                    indexed_chunks: 0,
-                    skipped_unchanged_chunks: 0,
-                    deleted_chunks: 0,
-                    dlq_entry_id: None,
-                    error: Some(err.to_string()),
-                }),
-            }
+                on_error,
+            )
         })
+    }
+
+    pub(super) fn complete_policy_event_for_generation(
+        &self,
+        policy: &AutoRagPolicy,
+        event: &AutoRagObjectEvent,
+        target_table_id: Option<TableId>,
+        generation: u64,
+        on_error: NormalErrorAction,
+    ) -> Result<AutoRagProcessOutcome> {
+        match self.execute_policy_event_for_generation(
+            policy,
+            event,
+            target_table_id,
+            generation,
+            Completion::Normal,
+        ) {
+            Ok(success) => {
+                if !self.finish_publication(&success.intent)? {
+                    return Err(Error::conflict(
+                        "Auto-RAG source changed during publication",
+                    ));
+                }
+                Ok(AutoRagProcessOutcome::succeeded(
+                    policy.policy_id.clone(),
+                    &success,
+                ))
+            }
+            Err(err) if PolicyRevisionSuperseded::is_err(&err) => Err(err),
+            Err(err) => match on_error {
+                NormalErrorAction::RecordDlqLocked => {
+                    self.record_policy_error_locked(policy, event, &err)
+                }
+                NormalErrorAction::RecordDlqBestEffort => {
+                    let _guard = self.worker_lock.lock();
+                    self.record_policy_error_locked(policy, event, &err)
+                        .or(Err(err))
+                }
+                NormalErrorAction::ReturnOutcome => Ok(AutoRagProcessOutcome::failed(
+                    policy.policy_id.clone(),
+                    None,
+                    err.to_string(),
+                )),
+            },
+        }
+    }
+
+    /// Resolve the target schema once per page for the same derivation check as indexing.
+    pub fn backfill_can_skip<'a>(
+        &self,
+        policy: &'a AutoRagPolicy,
+        target_table_id: TableId,
+    ) -> Result<impl Fn(&DocChunkIndexRecord, Option<&str>, &str, &str, u64) -> bool + 'a> {
+        let schema = self.table_target.get_table_schema_by_id(target_table_id)?;
+        let cdc = self.fastcdc;
+        Ok(
+            move |record: &DocChunkIndexRecord,
+                  content_type: Option<&str>,
+                  key: &str,
+                  etag: &str,
+                  size: u64| {
+                let format = super::chunker::ContentFormat::detect(content_type, key);
+                let derivation = contracts::auto_rag::DerivationFingerprint::new(
+                    policy,
+                    &schema,
+                    format as u8,
+                    Some(cdc),
+                );
+                record.permits_reuse(&policy.policy_id, &policy.source_bucket, key, derivation)
+                    && size <= policy.max_object_bytes
+                    && record.source_etag.as_deref() == Some(etag)
+            },
+        )
+    }
+
+    /// Look up persisted [`DocChunkIndexRecord`]s for a batch of keys using a single snapshot.
+    pub fn get_index_records_for_generation(
+        &self,
+        policy_id: &str,
+        generation: u64,
+        bucket: &str,
+        object_keys: &[&str],
+    ) -> Result<Vec<Option<DocChunkIndexRecord>>> {
+        let snap = self.engine.store().snapshot()?;
+        let slab = self.engine.slab_port();
+        let mut out = Vec::with_capacity(object_keys.len());
+        for &key in object_keys {
+            out.push(load_idx_snap_for_generation(
+                &snap,
+                slab.as_ref(),
+                policy_id,
+                generation,
+                bucket,
+                key,
+            )?);
+        }
+        Ok(out)
+    }
+
+    pub fn stage_backfill_chunk_for_generation(
+        &self,
+        policy: &AutoRagPolicy,
+        items: Vec<(AutoRagObjectEvent, Option<DocChunkIndexRecord>)>,
+        target_table_id: TableId,
+        generation: u64,
+        record_dlq_on_error: bool,
+    ) -> Result<StagedBackfillChunk> {
+        io::with_class(io::Class::Background, || {
+            let mut result = StagedBackfillChunk {
+                committed: Vec::with_capacity(items.len()),
+                failed: 0,
+            };
+            for (event, _) in items {
+                event.validate()?;
+                match self.execute_policy_event_for_generation(
+                    policy,
+                    &event,
+                    Some(target_table_id),
+                    generation,
+                    Completion::Normal,
+                ) {
+                    Ok(success) => result.committed.push(success),
+                    Err(err) if PolicyRevisionSuperseded::is_err(&err) => return Err(err),
+                    Err(err) => {
+                        if record_dlq_on_error {
+                            self.record_policy_failure(policy, &event, &err)?;
+                        }
+                        result.failed += 1;
+                    }
+                }
+            }
+            Ok(result)
+        })
+    }
+
+    pub fn commit_backfill_meta_for_generation(
+        &self,
+        policy: &AutoRagPolicy,
+        chunks: Vec<StagedBackfillChunk>,
+        generation: u64,
+    ) -> Result<u64> {
+        let mut committed = 0;
+        for result in chunks.into_iter().flat_map(|c| c.committed) {
+            if result.intent.policy != policy.policy_id || result.intent.generation != generation {
+                return Err(Error::conflict("Auto-RAG backfill generation changed"));
+            }
+            if !self.finish_publication(&result.intent)? {
+                return Err(Error::conflict("Auto-RAG source changed during backfill"));
+            }
+            committed += 1;
+        }
+        Ok(committed)
     }
 
     pub(super) fn execute_policy_event_for_generation(
