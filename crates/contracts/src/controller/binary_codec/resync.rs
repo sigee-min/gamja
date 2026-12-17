@@ -4,10 +4,7 @@
 //! `<= MAX_CTRL_FRAME_BYTES` (8 MiB) binary frames addressed by [`SnapshotResyncCursor`],
 //! and reassembles them fail-closed on the receiver.
 
-use super::{
-    delta::{encode_watch_topology_delta_reply, write_features, write_topology_delta},
-    topology_records::{write_agent_record, write_replica_group_record},
-};
+use super::{WireCodec, encode_watch_topology_delta_reply, write_features};
 use crate::controller::{
     ClusterMapEpoch, MAX_CTRL_AGENTS_PER_FRAME, MAX_CTRL_FRAME_BYTES, MAX_CTRL_GROUPS_PER_FRAME,
     MAX_CTRL_UNAVAILABLE_PER_FRAME, MAX_FULL_RESYNC_RECORDS, SnapshotResyncCursor,
@@ -89,7 +86,7 @@ pub fn encode_full_resync_page(
         write_features(&mut w, features)?;
     }
     if let Some(delta) = &page_delta {
-        write_topology_delta(&mut w, delta)?;
+        delta.write_wire(&mut w)?;
     }
     let base_bytes = FULL_RESYNC_PAGE_FIXED_OVERHEAD
         .saturating_add(reply.leader_addr.len())
@@ -106,7 +103,7 @@ pub fn encode_full_resync_page(
     let mut next_agent = agent_start;
     while next_agent < snapshot.agents.len() && page_agents.len() < MAX_CTRL_AGENTS_PER_FRAME {
         scratch.as_mut_vec().clear();
-        write_agent_record(&mut scratch, &snapshot.agents[next_agent])?;
+        snapshot.agents[next_agent].write_wire(&mut scratch)?;
         let record_len = scratch.len();
         if record_len > remaining_bytes {
             break;
@@ -123,7 +120,7 @@ pub fn encode_full_resync_page(
             && page_groups.len() < MAX_CTRL_GROUPS_PER_FRAME
         {
             scratch.as_mut_vec().clear();
-            write_replica_group_record(&mut scratch, &snapshot.replica_groups[next_group])?;
+            snapshot.replica_groups[next_group].write_wire(&mut scratch)?;
             let record_len = scratch.len();
             if record_len > remaining_bytes {
                 break;
