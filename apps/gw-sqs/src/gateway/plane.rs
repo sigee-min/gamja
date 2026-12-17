@@ -4,6 +4,7 @@
 
 use crate::error::{SqsWireFormat, throttled_error_response};
 use bytes::Bytes;
+use contracts::sqs::SqsOperation;
 use gateway_kit::{
     plane::{PlaneClass, PlaneRejection},
     sigv4::VerificationFreshness,
@@ -17,23 +18,8 @@ use http_body_util::Full;
 /// Unknown or unclassified operations fail closed into [`PlaneClass::default_unclassified`] (`Data`).
 #[must_use]
 pub(crate) fn classify_sqs_plane(op_name: &str) -> PlaneClass {
-    match op_name {
-        "CreateQueue"
-        | "DeleteQueue"
-        | "GetQueueUrl"
-        | "GetQueueAttributes"
-        | "SetQueueAttributes"
-        | "ListQueues"
-        | "PurgeQueue"
-        | "AddPermission"
-        | "RemovePermission"
-        | "TagQueue"
-        | "UntagQueue"
-        | "ListQueueTags"
-        | "ListDeadLetterSourceQueues"
-        | "StartMessageMoveTask"
-        | "CancelMessageMoveTask"
-        | "ListMessageMoveTasks" => PlaneClass::Control,
+    match SqsOperation::from_wire_name(op_name) {
+        Some(op) if op.is_control_plane() => PlaneClass::Control,
         _ => PlaneClass::default_unclassified(),
     }
 }
@@ -43,17 +29,10 @@ pub(crate) fn classify_sqs_plane(op_name: &str) -> PlaneClass {
 /// operations remain cache-backed (`CachedDataPlane`).
 #[must_use]
 pub(crate) fn freshness_for_sqs_op(op_name: &str) -> VerificationFreshness {
-    match op_name {
-        "CreateQueue"
-        | "DeleteQueue"
-        | "PurgeQueue"
-        | "SetQueueAttributes"
-        | "AddPermission"
-        | "RemovePermission"
-        | "TagQueue"
-        | "UntagQueue"
-        | "StartMessageMoveTask"
-        | "CancelMessageMoveTask" => VerificationFreshness::LiveControlPlane,
+    match SqsOperation::from_wire_name(op_name) {
+        Some(op) if op.is_control_plane() && op.is_write() => {
+            VerificationFreshness::LiveControlPlane
+        }
         _ => VerificationFreshness::CachedDataPlane,
     }
 }

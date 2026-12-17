@@ -2,7 +2,7 @@
 //! and `2012-11-05` `AWS Query` XML (`application/x-www-form-urlencoded`).
 
 use super::{
-    authz::{authz_context, bind_caller_namespace, classify_op},
+    authz::{authz_context, bind_caller_namespace},
     plane::{classify_sqs_plane, freshness_for_sqs_op, plane_rejection_response},
     response::{encode_response, response_budget_exhausted},
 };
@@ -16,7 +16,10 @@ use crate::{
 use bytes::Bytes;
 use contracts::{
     controller::PeerRole,
-    sqs::{SqsError, SqsErrorCode, SqsPort, SqsResult, SqsRpcRequest, SqsRpcResponse},
+    sqs::{
+        SqsError, SqsErrorCode, SqsPort, SqsResult, SqsRpcRequest, SqsRpcResponse,
+        dispatch_sqs_port,
+    },
 };
 use gateway_kit::{
     http::{
@@ -162,7 +165,8 @@ impl SqsGatewayApp {
                 },
             };
 
-            let (action, is_write) = classify_op(&op_name);
+            let op = parsed.op();
+            let (action, is_write) = (op.iam_action(), op.is_write());
             let plane_class = classify_sqs_plane(&op_name);
             let freshness = freshness_for_sqs_op(&op_name);
             let sig_req = SigV4Request {
@@ -350,98 +354,13 @@ fn negotiate_wire_format(headers: &http::HeaderMap) -> SqsWireFormat {
 }
 
 async fn execute_sqs(backend: &dyn SqsPort, req: SqsRpcRequest) -> SqsResult<SqsRpcResponse> {
-    Ok(match req {
-        SqsRpcRequest::CreateQueue(r) => {
-            SqsRpcResponse::CreateQueue(backend.create_queue(&r).await?)
-        }
-        SqsRpcRequest::DeleteQueue(r) => {
-            backend.delete_queue(&r).await?;
-            SqsRpcResponse::Ack
-        }
-        SqsRpcRequest::GetQueueUrl(r) => {
-            SqsRpcResponse::GetQueueUrl(backend.get_queue_url(&r).await?)
-        }
-        SqsRpcRequest::GetQueueAttributes(r) => {
-            SqsRpcResponse::GetQueueAttributes(backend.get_queue_attributes(&r).await?)
-        }
-        SqsRpcRequest::SetQueueAttributes(r) => {
-            backend.set_queue_attributes(&r).await?;
-            SqsRpcResponse::Ack
-        }
-        SqsRpcRequest::ListQueues(r) => SqsRpcResponse::ListQueues(backend.list_queues(&r).await?),
-        SqsRpcRequest::PurgeQueue(r) => {
-            backend.purge_queue(&r).await?;
-            SqsRpcResponse::Ack
-        }
-        SqsRpcRequest::SendMessage(r) => {
-            SqsRpcResponse::SendMessage(backend.send_message(&r).await?)
-        }
-        SqsRpcRequest::SendMessageBatch(r) => {
-            SqsRpcResponse::SendMessageBatch(backend.send_message_batch(&r).await?)
-        }
-        SqsRpcRequest::ReceiveMessage(r) => {
-            SqsRpcResponse::ReceiveMessage(backend.receive_message(&r).await?)
-        }
-        SqsRpcRequest::DeleteMessage(r) => {
-            backend.delete_message(&r).await?;
-            SqsRpcResponse::Ack
-        }
-        SqsRpcRequest::DeleteMessageBatch(r) => {
-            SqsRpcResponse::DeleteMessageBatch(backend.delete_message_batch(&r).await?)
-        }
-        SqsRpcRequest::ChangeMessageVisibility(r) => {
-            backend.change_message_visibility(&r).await?;
-            SqsRpcResponse::Ack
-        }
-        SqsRpcRequest::ChangeMessageVisibilityBatch(r) => {
-            SqsRpcResponse::ChangeMessageVisibilityBatch(
-                backend.change_message_visibility_batch(&r).await?,
-            )
-        }
-        SqsRpcRequest::AddPermission(r) => {
-            backend.add_permission(&r).await?;
-            SqsRpcResponse::Ack
-        }
-        SqsRpcRequest::RemovePermission(r) => {
-            backend.remove_permission(&r).await?;
-            SqsRpcResponse::Ack
-        }
-        SqsRpcRequest::TagQueue(r) => {
-            backend.tag_queue(&r).await?;
-            SqsRpcResponse::Ack
-        }
-        SqsRpcRequest::UntagQueue(r) => {
-            backend.untag_queue(&r).await?;
-            SqsRpcResponse::Ack
-        }
-        SqsRpcRequest::ListQueueTags(r) => {
-            SqsRpcResponse::ListQueueTags(backend.list_queue_tags(&r).await?)
-        }
-        SqsRpcRequest::ListDeadLetterSourceQueues(r) => SqsRpcResponse::ListDeadLetterSourceQueues(
-            backend.list_dead_letter_source_queues(&r).await?,
-        ),
-        SqsRpcRequest::StartMessageMoveTask(r) => {
-            SqsRpcResponse::StartMessageMoveTask(backend.start_message_move_task(&r).await?)
-        }
-        SqsRpcRequest::CancelMessageMoveTask(r) => {
-            SqsRpcResponse::CancelMessageMoveTask(backend.cancel_message_move_task(&r).await?)
-        }
-        SqsRpcRequest::ListMessageMoveTasks(r) => {
-            SqsRpcResponse::ListMessageMoveTasks(backend.list_message_move_tasks(&r).await?)
-        }
-        SqsRpcRequest::PeekMessages(_)
-        | SqsRpcRequest::ClaimMessageByCursor(_)
-        | SqsRpcRequest::SendMessageById(_)
-        | SqsRpcRequest::SendRedrivenMessage(_) => {
-            return Err(SqsError::new(
-                SqsErrorCode::UnsupportedOperation,
-                "Internal SQS operations are not exposed by the AWS HTTP gateway",
-            ));
-        }
-        SqsRpcRequest::GetQueueAuthzInfo { queue_url } => {
-            SqsRpcResponse::GetQueueAuthzInfo(backend.get_queue_authz_info(&queue_url).await?)
-        }
-    })
+    if !req.op().is_public() {
+        return Err(SqsError::new(
+            SqsErrorCode::UnsupportedOperation,
+            "Internal SQS operations are not exposed by the AWS HTTP gateway",
+        ));
+    }
+    dispatch_sqs_port(backend, req).await
 }
 
 /// Serve HTTP/2 + HTTP/1.1 (mTLS allowlist: `Edge`, `GatewayFunction`) until `stopping` fires.

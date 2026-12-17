@@ -5,7 +5,6 @@
 use crate::auth_sigv4::SqsAuthContext;
 use contracts::{
     authz::arn::normalize_account_to_namespace,
-    iam_actions::sqs as iam,
     sqs::{
         SqsError, SqsErrorCode, SqsPort, SqsResult, SqsRpcRequest, parse_queue_arn,
         parse_queue_url_parts, queue_gamja_arn,
@@ -15,46 +14,6 @@ use gateway_kit::security::FrontDoorTransport;
 
 /// Namespace the SQS backend resolves for a bare `QueueUrl` / empty owner (see `crates/sqs`).
 const BACKEND_DEFAULT_NAMESPACE: &str = "root";
-
-/// IAM action and write-ness of an SQS wire operation.
-pub(crate) fn classify_op(op: &str) -> (&'static str, bool) {
-    let action = match op {
-        "CreateQueue" => iam::CREATE_QUEUE,
-        "DeleteQueue" => iam::DELETE_QUEUE,
-        "GetQueueUrl" => iam::GET_QUEUE_URL,
-        "GetQueueAttributes" => iam::GET_QUEUE_ATTRIBUTES,
-        "SetQueueAttributes" => iam::SET_QUEUE_ATTRIBUTES,
-        "ListQueues" => iam::LIST_QUEUES,
-        "PurgeQueue" => iam::PURGE_QUEUE,
-        "SendMessage" | "SendMessageBatch" => iam::SEND_MESSAGE,
-        "ReceiveMessage" => iam::RECEIVE_MESSAGE,
-        "DeleteMessage" | "DeleteMessageBatch" => iam::DELETE_MESSAGE,
-        "ChangeMessageVisibility" | "ChangeMessageVisibilityBatch" => {
-            iam::CHANGE_MESSAGE_VISIBILITY
-        }
-        "AddPermission" => iam::ADD_PERMISSION,
-        "RemovePermission" => iam::REMOVE_PERMISSION,
-        "TagQueue" => iam::TAG_QUEUE,
-        "UntagQueue" => iam::UNTAG_QUEUE,
-        "ListQueueTags" => iam::LIST_QUEUE_TAGS,
-        "ListDeadLetterSourceQueues" => iam::LIST_DEAD_LETTER_SOURCE_QUEUES,
-        "StartMessageMoveTask" => iam::START_MESSAGE_MOVE_TASK,
-        "CancelMessageMoveTask" => iam::CANCEL_MESSAGE_MOVE_TASK,
-        "ListMessageMoveTasks" => iam::LIST_MESSAGE_MOVE_TASKS,
-        _ => iam::ALL,
-    };
-    let is_write = !matches!(
-        op,
-        "GetQueueUrl"
-            | "GetQueueAttributes"
-            | "ListQueues"
-            | "ListQueueTags"
-            | "ListDeadLetterSourceQueues"
-            | "ListMessageMoveTasks"
-            | "ReceiveMessage"
-    );
-    (action, is_write)
-}
 
 /// Bind the authenticated caller namespace (`None` for anonymous callers) into namespace-scoped requests. Wire decoders emit
 /// these requests unbound; anonymous callers own no namespace and are denied fail-closed.
@@ -105,7 +64,7 @@ pub(crate) async fn authz_context(
             Some(arn_target(&r.source_arn)?)
         }
         SqsRpcRequest::ListMessageMoveTasks(r) => Some(arn_target(&r.source_arn)?),
-        _ => match queue_url(req) {
+        _ => match req.queue_url() {
             Some(url) => Some(match backend.get_queue_authz_info(url).await {
                 Ok(info) => {
                     let target = arn_target(&info.queue_arn)?;
@@ -148,27 +107,4 @@ fn get_queue_url_namespace(namespace: &str, owner: Option<&str>) -> String {
 
 fn arn_target(arn: &str) -> SqsResult<(String, String)> {
     parse_queue_arn(arn).map(|(_, namespace, queue_name)| (namespace, queue_name))
-}
-
-fn queue_url(req: &SqsRpcRequest) -> Option<&str> {
-    Some(match req {
-        SqsRpcRequest::DeleteQueue(r) => &r.queue_url,
-        SqsRpcRequest::GetQueueAttributes(r) => &r.queue_url,
-        SqsRpcRequest::SetQueueAttributes(r) => &r.queue_url,
-        SqsRpcRequest::PurgeQueue(r) => &r.queue_url,
-        SqsRpcRequest::SendMessage(r) => &r.queue_url,
-        SqsRpcRequest::SendMessageBatch(r) => &r.queue_url,
-        SqsRpcRequest::ReceiveMessage(r) => &r.queue_url,
-        SqsRpcRequest::DeleteMessage(r) => &r.queue_url,
-        SqsRpcRequest::DeleteMessageBatch(r) => &r.queue_url,
-        SqsRpcRequest::ChangeMessageVisibility(r) => &r.queue_url,
-        SqsRpcRequest::ChangeMessageVisibilityBatch(r) => &r.queue_url,
-        SqsRpcRequest::AddPermission(r) => &r.queue_url,
-        SqsRpcRequest::RemovePermission(r) => &r.queue_url,
-        SqsRpcRequest::TagQueue(r) => &r.queue_url,
-        SqsRpcRequest::UntagQueue(r) => &r.queue_url,
-        SqsRpcRequest::ListQueueTags(r) => &r.queue_url,
-        SqsRpcRequest::ListDeadLetterSourceQueues(r) => &r.queue_url,
-        _ => return None,
-    })
 }

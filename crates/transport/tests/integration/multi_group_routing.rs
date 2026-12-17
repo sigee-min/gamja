@@ -60,10 +60,6 @@ use transport::{
     AgentEndpoint, AgentPool, AgentPoolConfig, CustomRouteFuture, CustomRouteHandler,
     ExtensionContext, ExtensionRbacPolicy, ExtensionRoute, FilesServices, MultiplexRouter,
     MultiplexServices, ObjectServices, RdbRpcExtension, RpcServiceExtension, ServerConfig,
-    client::sqs::{
-        PATH_SQS_CREATE_QUEUE, PATH_SQS_GET_QUEUE_ATTRIBUTES, PATH_SQS_GET_QUEUE_URL,
-        PATH_SQS_LIST_QUEUES, PATH_SQS_SEND_MESSAGE,
-    },
     ext_rpc::{PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ},
 };
 
@@ -655,15 +651,15 @@ impl RpcServiceExtension for GroupMockExtension {
                 };
                 encode_rpc_response(&resp)
             }));
-        for path in [
-            PATH_SQS_CREATE_QUEUE,
-            PATH_SQS_GET_QUEUE_URL,
-            PATH_SQS_GET_QUEUE_ATTRIBUTES,
-            PATH_SQS_LIST_QUEUES,
-            PATH_SQS_SEND_MESSAGE,
+        for op in [
+            contracts::sqs::SqsOperation::CreateQueue,
+            contracts::sqs::SqsOperation::GetQueueUrl,
+            contracts::sqs::SqsOperation::GetQueueAttributes,
+            contracts::sqs::SqsOperation::ListQueues,
+            contracts::sqs::SqsOperation::SendMessage,
         ] {
             router.register(ExtensionRoute::new(
-                path,
+                op.rpc_path(),
                 rbac.clone(),
                 Arc::clone(&sqs_handler),
             ))?;
