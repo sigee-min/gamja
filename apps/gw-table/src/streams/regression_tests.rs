@@ -1,22 +1,20 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::{
-    tests::{ManualClock, MockStreamCluster, item_with, make_record, stream_schema},
+    tests::{
+        DEFAULT_LABEL_MS, DEFAULT_NOW_MS, MockStreamCluster, StreamHandle, assert_error_type,
+        build_authority_with_roles, build_stream_gateway, default_ctx, describe_stream,
+        expected_view_images, get_iterator, get_records, issue_role_creds, item_with, list_streams,
+        make_record, must_iterator, must_records, record_seqs, send_signed_stream_req,
+        stream_schema,
+    },
     *,
 };
 use crate::{
-    admission::TableAdmissionController,
-    auth_sigv4::{SigV4Credentials, SigV4Verifier, sign_v4},
     coordinator_2pc::PartitionExecutor,
     error::DynamoErrorCode,
-    gateway::{GatewayApp, GatewayLimits, GatewayRuntimeConfig, gateway_backend::LiveTableBackend},
+    gateway::gateway_backend::LiveTableBackend,
     test_support::{TestTablePort, impl_table_port, make_schema, split_dir},
-};
-use auth::{
-    Authority, Config as AuthConfig,
-    authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
-    identity::{Identity, IdentityProvider},
-    sts::{TemporaryCredentials, VerifiedWebIdentityInput},
 };
 use aws_sdk_dynamodbstreams::{
     Client as StreamsClient,
@@ -41,16 +39,12 @@ use aws_smithy_runtime_api::{
     http::Response as SmithyResponse,
 };
 use bytes::Bytes;
-use contracts::{
-    table::{
-        AttributeValue, CdcEventKind, Item, KeyScalar, MAX_ITEM_BYTES, PartitionDirectoryPort,
-        PartitionDirectorySnapshot, PartitionId, PartitionRange, PlatformTableClient, PollCdcReq,
-        PollCdcResp, StreamConsumerPort, StreamGeneration, StreamSpecification, StreamViewType,
-        TableId, TableKey, TableName, TableSchema, TableStreamRecord,
-    },
-    test_support::MemTable,
+use contracts::table::{
+    AttributeValue, CdcEventKind, Item, MAX_ITEM_BYTES, PartitionDirectoryPort,
+    PartitionDirectorySnapshot, PartitionId, PartitionRange, PollCdcReq, PollCdcResp,
+    StreamConsumerPort, StreamGeneration, StreamSpecification, StreamViewType, TableId, TableName,
+    TableSchema, TableStreamRecord,
 };
-use gateway_kit::{PlaneIsolation, PlaneIsolationLimits};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, service::service_fn};
@@ -59,153 +53,14 @@ use model::time::Clock;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
-    time::Duration,
 };
 use tokio::net::{TcpListener, TcpStream};
 use transport::{
     AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
     start_multiplex_tls,
 };
-use zeroize::Zeroizing;
-
-async fn build_authority_with_roles(roles: &[(&str, &str, &str)]) -> Arc<Authority> {
-    let mem_tables = Arc::new(MemTable::new());
-    let platform = PlatformTableClient::from_unified(Arc::clone(&mem_tables));
-    let mut cfg = AuthConfig::new("http://127.0.0.1:8080").unwrap();
-    cfg.network.allow_insecure_loopback = true;
-    let authority = Authority::new(platform, cfg).await.unwrap();
-    let actor = ActorAuthority::root();
-
-    authority
-        .authz_store()
-        .upsert_namespace(
-            &actor,
-            UpsertNamespaceInput {
-                namespace: "root".into(),
-                display_name: Some("root".into()),
-                description: None,
-                boundary_policy_json: None,
-            },
-        )
-        .unwrap();
-
-    for &(role_name, policy_name, policy_json) in roles {
-        authority
-            .authz_store()
-            .upsert_policy(
-                &actor,
-                UpsertPolicyInput {
-                    namespace: "root".into(),
-                    name: policy_name.into(),
-                    description: None,
-                    policy_json: policy_json.into(),
-                },
-            )
-            .unwrap();
-        authority
-            .authz_store()
-            .upsert_role(
-                &actor,
-                UpsertRoleInput {
-                    namespace: "root".into(),
-                    name: role_name.into(),
-                    description: None,
-                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
-                    attached_policies: vec![format!("root/{policy_name}")],
-                    inline_policy_json: None,
-                    permission_boundary: None,
-                    max_session_secs: 3600,
-                    allow_console_admin: false,
-                    enabled: true,
-                },
-            )
-            .unwrap();
-    }
-
-    authority
-}
-
-async fn issue_role_creds(
-    authority: &Arc<Authority>,
-    role_arn: &str,
-    sub: &str,
-) -> TemporaryCredentials {
-    let now = model::time::now_secs();
-    authority
-        .issue_verified_web_identity(VerifiedWebIdentityInput {
-            identity: Identity {
-                provider: IdentityProvider::Oidc,
-                issuer: "https://idp.gamja.test".into(),
-                tenant: None,
-                local_idp_kind: None,
-                subject: sub.into(),
-                display_name: Some(sub.into()),
-                email: None,
-                groups: Vec::new(),
-                roles: Vec::new(),
-                claims: BTreeMap::new(),
-                aud: vec!["gamja-sts".into()],
-                tags: BTreeMap::new(),
-                transitive_tag_keys: Vec::new(),
-                source_identity: None,
-            },
-            token_exp: now + 3600,
-            email_verified: Some(true),
-            role_arn,
-            session_name: "stream-regression-session",
-            duration_seconds: Some(900),
-            session_policy_json: None,
-            tags: &[],
-            transitive_tag_keys: &[],
-            source_identity: None,
-        })
-        .await
-        .unwrap()
-        .credentials
-}
-
-async fn send_signed_stream_req(
-    app: &Arc<GatewayApp>,
-    op: &str,
-    creds: &TemporaryCredentials,
-    body: Value,
-) -> (StatusCode, Value) {
-    let target = format!("DynamoDBStreams_20120810.{op}");
-    let raw = serde_json::to_vec(&body).unwrap();
-    let amz_date = model::time::format_amz_date_utc(model::time::now_secs());
-    let auth_hdr = sign_v4(
-        SigV4Credentials {
-            access_key: &creds.access_key_id,
-            secret_key: creds.secret_access_key.expose_secret(),
-            region: "us-east-1",
-            service: "dynamodb",
-        },
-        "POST",
-        "/",
-        "localhost",
-        &amz_date,
-        Some(&target),
-        &raw,
-    );
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/")
-        .header("host", "localhost")
-        .header("x-amz-date", &amz_date)
-        .header("x-amz-content-sha256", crate::auth_sigv4::sha256_hex(&raw))
-        .header("x-amz-target", &target)
-        .header("x-amz-security-token", creds.session_token.clone())
-        .header("authorization", auth_hdr)
-        .body(Full::new(Bytes::from(raw)))
-        .unwrap();
-    let resp = Arc::clone(app).handle_http_body(req).await;
-    let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice::<Value>(&bytes).unwrap())
-}
 
 // ---------------------------------------------------------------------------
 // Finding 1: Region-scoped IAM & single ARN/iterator resolver
@@ -213,18 +68,23 @@ async fn send_signed_stream_req(
 
 #[tokio::test]
 async fn region_scoped_iam_and_single_resolver_enforcement() {
-    let authority = build_authority_with_roles(&[
-        (
-            "eu-only-reader",
-            "eu-only-streams",
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:*","Resource":"arn:gamja:table:eu-west-1:root:table/orders/stream/*"}]}"#,
-        ),
-        (
-            "us-only-reader",
-            "us-only-streams",
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:*","Resource":"arn:gamja:table:us-east-1:root:table/orders/stream/*"}]}"#,
-        ),
-    ])
+    let authority = build_authority_with_roles(
+        &["root"],
+        &[
+            (
+                "root",
+                "eu-only-reader",
+                "eu-only-streams",
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:*","Resource":"arn:gamja:table:eu-west-1:root:table/orders/stream/*"}]}"#,
+            ),
+            (
+                "root",
+                "us-only-reader",
+                "us-only-streams",
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:*","Resource":"arn:gamja:table:us-east-1:root:table/orders/stream/*"}]}"#,
+            ),
+        ],
+    )
     .await;
 
     let eu_creds = issue_role_creds(
@@ -241,14 +101,7 @@ async fn region_scoped_iam_and_single_resolver_enforcement() {
     .await;
 
     let cluster = MockStreamCluster::new_in_region("us-east-1");
-    let schema = stream_schema(
-        41,
-        "orders",
-        StreamViewType::NewAndOldImages,
-        1_712_750_400_000,
-    );
-    let label = schema.stream_specification.as_ref().unwrap().label();
-    cluster.insert_table(schema, vec![1]);
+    let stream = cluster.seed_stream(41, "orders", StreamViewType::NewAndOldImages, vec![1]);
     cluster.push_record(make_record(
         41,
         1,
@@ -258,30 +111,8 @@ async fn region_scoped_iam_and_single_resolver_enforcement() {
         None,
         Some("v1"),
     ));
-
-    let clock = Arc::new(ManualClock::new(1_712_750_500_000));
-    let token_key: Zeroizing<[u8; 32]> = authority.derive_domain_key(STREAM_ITERATOR_DOMAIN);
-    let verifier =
-        Arc::new(SigV4Verifier::new("us-east-1", 300, Some(Arc::clone(&authority))).unwrap());
-    let admission = Arc::new(TableAdmissionController::new(16 * 1024 * 1024, 0, 0, 5).unwrap());
-    let plane = PlaneIsolation::new(PlaneIsolationLimits::default_for_max_active(16)).unwrap();
-    let app = GatewayApp::new_with_stream_runtime(
-        Arc::clone(&cluster) as _,
-        Arc::clone(&cluster) as _,
-        Arc::clone(&cluster) as _,
-        admission,
-        plane,
-        verifier,
-        GatewayRuntimeConfig {
-            limits: GatewayLimits::new(16 * 1024 * 1024, Duration::from_secs(5)),
-            stream_token_key: Some(token_key.clone()),
-            clock: Arc::clone(&clock) as Arc<dyn Clock>,
-        },
-    );
-
-    let us_arn = format!("arn:aws:dynamodb:us-east-1:000000000000:table/orders/stream/{label}");
-    let eu_arn = format!("arn:aws:dynamodb:eu-west-1:000000000000:table/orders/stream/{label}");
-    let shard_id = format!("shardId-00000000000000000001-{label}");
+    let (app, clock, token_key) = build_stream_gateway(&cluster, &authority, DEFAULT_NOW_MS);
+    let eu_arn = format_stream_arn("eu-west-1", "root", "orders", &stream.label);
 
     // 1. eu-only role cannot bypass region check with an eu-west-1 ARN -> ValidationException.
     let (st, body) = send_signed_stream_req(
@@ -291,38 +122,24 @@ async fn region_scoped_iam_and_single_resolver_enforcement() {
         json!({ "StreamArn": eu_arn }),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert!(
-        body["__type"]
-            .as_str()
-            .unwrap()
-            .ends_with("#ValidationException"),
-        "expected ValidationException for wrong-region ARN, got {body}"
-    );
+    assert_error_type(st, &body, "ValidationException");
 
     // 2. eu-only role presenting the real us-east-1 ARN is denied by region-scoped IAM.
     let (st, body) = send_signed_stream_req(
         &app,
         "DescribeStream",
         &eu_creds,
-        json!({ "StreamArn": us_arn }),
+        json!({ "StreamArn": stream.arn }),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert!(
-        body["__type"]
-            .as_str()
-            .unwrap()
-            .ends_with("#AccessDeniedException"),
-        "expected AccessDeniedException for eu-only role on us-east-1 stream, got {body}"
-    );
+    assert_error_type(st, &body, "AccessDeniedException");
 
     // 3. us-only role succeeds on us-east-1 DescribeStream, GetShardIterator, and GetRecords.
     let (st, desc) = send_signed_stream_req(
         &app,
         "DescribeStream",
         &us_creds,
-        json!({ "StreamArn": us_arn }),
+        json!({ "StreamArn": stream.arn }),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "desc failed: {desc}");
@@ -332,8 +149,8 @@ async fn region_scoped_iam_and_single_resolver_enforcement() {
         "GetShardIterator",
         &us_creds,
         json!({
-            "StreamArn": us_arn,
-            "ShardId": shard_id,
+            "StreamArn": stream.arn,
+            "ShardId": stream.shard(1),
             "ShardIteratorType": "TRIM_HORIZON",
         }),
     )
@@ -359,19 +176,13 @@ async fn region_scoped_iam_and_single_resolver_enforcement() {
         json!({ "ShardIterator": us_iter }),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert!(
-        denied_rec["__type"]
-            .as_str()
-            .unwrap()
-            .ends_with("#AccessDeniedException")
-    );
+    assert_error_type(st, &denied_rec, "AccessDeniedException");
 
     // 5. MAC-valid ShardIterator minted for eu-west-1 is rejected with ValidationException.
     let eu_token = StreamIteratorToken {
         table_id: TableId(41),
         partition: PartitionId(1),
-        label: label.clone(),
+        label: stream.label.clone(),
         next_seq: 1,
         issued_ms: clock.now_ms(),
         table_name: "orders".to_owned(),
@@ -386,14 +197,7 @@ async fn region_scoped_iam_and_single_resolver_enforcement() {
         json!({ "ShardIterator": eu_iter }),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert!(
-        wrong_iter["__type"]
-            .as_str()
-            .unwrap()
-            .ends_with("#ValidationException"),
-        "expected ValidationException for wrong-region iterator, got {wrong_iter}"
-    );
+    assert_error_type(st, &wrong_iter, "ValidationException");
 
     // 6. Unauthenticated request with wrong-region ARN fails authentication (no validation oracle).
     let raw = serde_json::to_vec(&json!({ "StreamArn": eu_arn })).unwrap();
@@ -423,137 +227,55 @@ async fn region_scoped_iam_and_single_resolver_enforcement() {
 
 #[test]
 fn disable_and_reenable_stream_generations_across_ongoing_internal_cdc() {
-    let key = [0x22u8; 32];
-    let sctx = StreamDispatchContext {
-        caller_namespace: "root",
-        token_key: &key,
-        now_ms: 1_712_750_600_000,
-    };
+    let sctx = default_ctx(1_712_750_600_000);
     let cluster = MockStreamCluster::new();
     // Table starts with no user stream enabled (only internal GSI/vector CDC).
-    let schema = make_schema(42, "items", false, 0, 0);
-    cluster.insert_table(schema, vec![1]);
+    cluster.insert_table(make_schema(42, "items", false, 0, 0), vec![1]);
+
+    let push = |seq, kind, pk, old_v, new_v| {
+        cluster.push_record(make_record(42, 1, seq, kind, pk, old_v, new_v));
+    };
 
     // Pre-enablement internal CDC (seqs 1, 2).
-    cluster.push_record(make_record(
-        42,
-        1,
-        1,
-        CdcEventKind::Insert,
-        "pre1",
-        None,
-        Some("v0"),
-    ));
-    cluster.push_record(make_record(
-        42,
-        1,
-        2,
-        CdcEventKind::Modify,
-        "pre1",
-        Some("v0"),
-        Some("v1"),
-    ));
+    push(1, CdcEventKind::Insert, "pre1", None, Some("v0"));
+    push(2, CdcEventKind::Modify, "pre1", Some("v0"), Some("v1"));
 
     // Enable generation 1 with OLD_IMAGE (activation_seq = 3).
-    let gen1_ms = 1_712_750_400_000u64;
-    let gen1_label = format_stream_label(gen1_ms);
-    cluster.enable_stream("items", StreamViewType::OldImage, gen1_ms);
-
-    cluster.push_record(make_record(
-        42,
-        1,
-        3,
-        CdcEventKind::Modify,
-        "k1",
-        Some("old3"),
-        Some("new3"),
-    ));
-    cluster.push_record(make_record(
-        42,
-        1,
-        4,
-        CdcEventKind::Remove,
-        "k1",
-        Some("old4"),
-        None,
-    ));
+    let gen1 = StreamHandle::new("us-east-1", "items", format_stream_label(DEFAULT_LABEL_MS));
+    cluster.enable_stream("items", StreamViewType::OldImage, DEFAULT_LABEL_MS);
+    push(3, CdcEventKind::Modify, "k1", Some("old3"), Some("new3"));
+    push(4, CdcEventKind::Remove, "k1", Some("old4"), None);
 
     // Disable generation 1 (closure_seq = 4). Ongoing GSI/vector CDC keeps advancing (seqs 5, 6).
     cluster.disable_stream("items");
-    cluster.push_record(make_record(
-        42,
-        1,
-        5,
-        CdcEventKind::Insert,
-        "gsi-only-5",
-        None,
-        Some("v5"),
-    ));
-    cluster.push_record(make_record(
-        42,
-        1,
+    push(5, CdcEventKind::Insert, "gsi-only-5", None, Some("v5"));
+    push(
         6,
         CdcEventKind::Modify,
         "gsi-only-5",
         Some("v5"),
         Some("v6"),
-    ));
+    );
 
     // Re-enable as generation 2 with NEW_IMAGE (activation_seq = 7).
-    let gen2_ms = 1_712_750_500_000u64;
-    let gen2_label = format_stream_label(gen2_ms);
+    let gen2_ms = DEFAULT_NOW_MS;
+    let gen2 = StreamHandle::new("us-east-1", "items", format_stream_label(gen2_ms));
     cluster.enable_stream("items", StreamViewType::NewImage, gen2_ms);
-
-    cluster.push_record(make_record(
-        42,
-        1,
-        7,
-        CdcEventKind::Insert,
-        "k7",
-        None,
-        Some("new7"),
-    ));
-    cluster.push_record(make_record(
-        42,
-        1,
-        8,
-        CdcEventKind::Modify,
-        "k7",
-        Some("new7"),
-        Some("new8"),
-    ));
+    push(7, CdcEventKind::Insert, "k7", None, Some("new7"));
+    push(8, CdcEventKind::Modify, "k7", Some("new7"), Some("new8"));
 
     // ListStreams returns both retained generations.
-    let listed = handle_list_streams(
-        &json!({ "TableName": "items" }),
-        cluster.as_ref(),
-        cluster.as_ref(),
-        &sctx,
-    )
-    .unwrap();
+    let listed = list_streams(cluster.as_ref(), &sctx, Some("items"));
     let labels: Vec<&str> = listed["Streams"]
         .as_array()
         .unwrap()
         .iter()
         .map(|s| s["StreamLabel"].as_str().unwrap())
         .collect();
-    assert_eq!(labels, vec![gen1_label.as_str(), gen2_label.as_str()]);
-
-    let gen1_arn =
-        format!("arn:aws:dynamodb:us-east-1:000000000000:table/items/stream/{gen1_label}");
-    let gen1_shard = format!("shardId-00000000000000000001-{gen1_label}");
-    let gen2_arn =
-        format!("arn:aws:dynamodb:us-east-1:000000000000:table/items/stream/{gen2_label}");
-    let gen2_shard = format!("shardId-00000000000000000001-{gen2_label}");
+    assert_eq!(labels, vec![gen1.label.as_str(), gen2.label.as_str()]);
 
     // Generation 1 remains resolvable as DISABLED with original OLD_IMAGE view type and [3..=4] bounds.
-    let d1 = handle_describe_stream(
-        &json!({ "StreamArn": gen1_arn }),
-        cluster.as_ref(),
-        cluster.as_ref(),
-        &sctx,
-    )
-    .unwrap();
+    let d1 = describe_stream(cluster.as_ref(), &sctx, &gen1.arn);
     assert_eq!(d1["StreamDescription"]["StreamStatus"], "DISABLED");
     assert_eq!(d1["StreamDescription"]["StreamViewType"], "OLD_IMAGE");
     assert_eq!(
@@ -565,84 +287,50 @@ fn disable_and_reenable_stream_generations_across_ongoing_internal_cdc() {
         "000000000000000000004"
     );
 
-    let it1 = handle_get_shard_iterator(
-        &json!({
-            "StreamArn": gen1_arn,
-            "ShardId": gen1_shard,
-            "ShardIteratorType": "TRIM_HORIZON",
-        }),
-        cluster.as_ref(),
+    let it1 = must_iterator(
         cluster.as_ref(),
         &sctx,
-    )
-    .unwrap();
-    let r1 = handle_get_records(
-        &json!({ "ShardIterator": it1["ShardIterator"] }),
-        cluster.as_ref(),
-        cluster.as_ref(),
-        &sctx,
-    )
-    .unwrap();
+        &gen1.arn,
+        &gen1.shard(1),
+        "TRIM_HORIZON",
+        None,
+    );
+    let r1 = must_records(cluster.as_ref(), &sctx, &it1, None);
     assert!(
         r1.get("NextShardIterator").is_none(),
         "closed generation 1 must omit NextShardIterator once seq 4 is drained"
     );
-    let recs1 = r1["Records"].as_array().unwrap();
-    let seqs1: Vec<&str> = recs1
-        .iter()
-        .map(|r| r["dynamodb"]["SequenceNumber"].as_str().unwrap())
-        .collect();
     assert_eq!(
-        seqs1,
+        record_seqs(&r1),
         vec!["000000000000000000003", "000000000000000000004"]
     );
-    for rec in recs1 {
+    for rec in r1["Records"].as_array().unwrap() {
         assert!(rec["dynamodb"].get("OldImage").is_some());
         assert!(rec["dynamodb"].get("NewImage").is_none());
     }
 
     // Generation 1 rejects pre-activation seq 1 (TrimmedDataAccessException) and post-closure seq 6 (ValidationException).
-    assert_eq!(
-        handle_get_shard_iterator(
-            &json!({
-                "StreamArn": gen1_arn,
-                "ShardId": gen1_shard,
-                "ShardIteratorType": "AT_SEQUENCE_NUMBER",
-                "SequenceNumber": "1",
-            }),
-            cluster.as_ref(),
-            cluster.as_ref(),
-            &sctx,
-        )
-        .unwrap_err()
-        .code,
-        DynamoErrorCode::TrimmedDataAccessException
-    );
-    assert_eq!(
-        handle_get_shard_iterator(
-            &json!({
-                "StreamArn": gen1_arn,
-                "ShardId": gen1_shard,
-                "ShardIteratorType": "AT_SEQUENCE_NUMBER",
-                "SequenceNumber": "6",
-            }),
-            cluster.as_ref(),
-            cluster.as_ref(),
-            &sctx,
-        )
-        .unwrap_err()
-        .code,
-        DynamoErrorCode::ValidationException
-    );
+    for (seq, expected) in [
+        ("1", DynamoErrorCode::TrimmedDataAccessException),
+        ("6", DynamoErrorCode::ValidationException),
+    ] {
+        assert_eq!(
+            get_iterator(
+                cluster.as_ref(),
+                &sctx,
+                &gen1.arn,
+                &gen1.shard(1),
+                "AT_SEQUENCE_NUMBER",
+                Some(seq),
+            )
+            .unwrap_err()
+            .code,
+            expected
+        );
+    }
 
     // Generation 2 is ENABLED with NEW_IMAGE and starts strictly at activation_seq = 7.
-    let d2 = handle_describe_stream(
-        &json!({ "StreamArn": gen2_arn }),
-        cluster.as_ref(),
-        cluster.as_ref(),
-        &sctx,
-    )
-    .unwrap();
+    let d2 = describe_stream(cluster.as_ref(), &sctx, &gen2.arn);
     assert_eq!(d2["StreamDescription"]["StreamStatus"], "ENABLED");
     assert_eq!(d2["StreamDescription"]["StreamViewType"], "NEW_IMAGE");
     assert_eq!(
@@ -655,51 +343,34 @@ fn disable_and_reenable_stream_generations_across_ongoing_internal_cdc() {
             .is_none()
     );
 
-    let it2 = handle_get_shard_iterator(
-        &json!({
-            "StreamArn": gen2_arn,
-            "ShardId": gen2_shard,
-            "ShardIteratorType": "TRIM_HORIZON",
-        }),
-        cluster.as_ref(),
+    let it2 = must_iterator(
         cluster.as_ref(),
         &sctx,
-    )
-    .unwrap();
-    let r2 = handle_get_records(
-        &json!({ "ShardIterator": it2["ShardIterator"] }),
-        cluster.as_ref(),
-        cluster.as_ref(),
-        &sctx,
-    )
-    .unwrap();
+        &gen2.arn,
+        &gen2.shard(1),
+        "TRIM_HORIZON",
+        None,
+    );
+    let r2 = must_records(cluster.as_ref(), &sctx, &it2, None);
     assert!(r2["NextShardIterator"].is_string());
-    let recs2 = r2["Records"].as_array().unwrap();
-    let seqs2: Vec<&str> = recs2
-        .iter()
-        .map(|r| r["dynamodb"]["SequenceNumber"].as_str().unwrap())
-        .collect();
     assert_eq!(
-        seqs2,
+        record_seqs(&r2),
         vec!["000000000000000000007", "000000000000000000008"]
     );
-    for rec in recs2 {
+    for rec in r2["Records"].as_array().unwrap() {
         assert!(rec["dynamodb"].get("NewImage").is_some());
         assert!(rec["dynamodb"].get("OldImage").is_none());
     }
 
     // Generation 2 rejects disabled-window internal CDC seq 6.
     assert_eq!(
-        handle_get_shard_iterator(
-            &json!({
-                "StreamArn": gen2_arn,
-                "ShardId": gen2_shard,
-                "ShardIteratorType": "AT_SEQUENCE_NUMBER",
-                "SequenceNumber": "6",
-            }),
-            cluster.as_ref(),
+        get_iterator(
             cluster.as_ref(),
             &sctx,
+            &gen2.arn,
+            &gen2.shard(1),
+            "AT_SEQUENCE_NUMBER",
+            Some("6"),
         )
         .unwrap_err()
         .code,
@@ -709,22 +380,15 @@ fn disable_and_reenable_stream_generations_across_ongoing_internal_cdc() {
 
 #[test]
 fn list_and_describe_stream_agree_after_uneven_shard_pruning() {
-    let key = [0x77; 32];
-    let sctx = StreamDispatchContext {
-        caller_namespace: "root",
-        token_key: &key,
-        now_ms: 1_712_750_500_000,
-    };
+    let sctx = default_ctx(DEFAULT_NOW_MS);
     let cluster = MockStreamCluster::new();
     let table_id = TableId(49);
-    let schema = stream_schema(
+    let stream = cluster.seed_stream(
         table_id.0,
         "uneven",
         StreamViewType::KeysOnly,
-        1_712_750_400_000,
+        vec![4, 3, 2, 1],
     );
-    let label = schema.stream_specification.as_ref().unwrap().label();
-    cluster.insert_table(schema, vec![4, 3, 2, 1]);
     for partition in [2, 4] {
         cluster.push_record(make_record(
             table_id.0,
@@ -741,33 +405,26 @@ fn list_and_describe_stream_agree_after_uneven_shard_pruning() {
         cluster.prune_closed_generations(table_id, PartitionId(partition));
     }
 
-    let arn = format_stream_arn("us-east-1", "root", "uneven", &label);
-    let listed = handle_list_streams(
-        &json!({ "TableName": "uneven" }),
-        cluster.as_ref(),
-        cluster.as_ref(),
-        &sctx,
-    )
-    .unwrap();
+    let listed = list_streams(cluster.as_ref(), &sctx, Some("uneven"));
     assert_eq!(listed["Streams"].as_array().unwrap().len(), 1);
-    assert_eq!(listed["Streams"][0]["StreamArn"], arn);
+    assert_eq!(listed["Streams"][0]["StreamArn"], stream.arn);
 
     let first = handle_describe_stream(
-        &json!({ "StreamArn": arn, "Limit": 1 }),
+        &json!({ "StreamArn": stream.arn, "Limit": 1 }),
         cluster.as_ref(),
         cluster.as_ref(),
         &sctx,
     )
     .unwrap();
     let first = &first["StreamDescription"];
-    let first_shard = format_shard_id(PartitionId(2), &label);
+    let first_shard = stream.shard(2);
     assert_eq!(first["StreamStatus"], "DISABLED");
     assert_eq!(first["Shards"].as_array().unwrap().len(), 1);
     assert_eq!(first["Shards"][0]["ShardId"], first_shard);
     assert_eq!(first["LastEvaluatedShardId"], first_shard);
 
     let last = handle_describe_stream(
-        &json!({ "StreamArn": arn, "Limit": 1, "ExclusiveStartShardId": first_shard }),
+        &json!({ "StreamArn": stream.arn, "Limit": 1, "ExclusiveStartShardId": first_shard }),
         cluster.as_ref(),
         cluster.as_ref(),
         &sctx,
@@ -775,10 +432,7 @@ fn list_and_describe_stream_agree_after_uneven_shard_pruning() {
     .unwrap();
     let last = &last["StreamDescription"];
     assert_eq!(last["Shards"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        last["Shards"][0]["ShardId"],
-        format_shard_id(PartitionId(4), &label)
-    );
+    assert_eq!(last["Shards"][0]["ShardId"], stream.shard(4));
     assert!(last.get("LastEvaluatedShardId").is_none());
 }
 
@@ -870,9 +524,8 @@ fn test_mtls_pems() -> TestMtlsPems {
 
 #[test]
 fn production_table_rpc_streams_over_eight_mib_backlog() {
-    let label_ms = 1_712_750_400_000u64;
-    let label = format_stream_label(label_ms);
-    let schema = stream_schema(50, "heavy", StreamViewType::KeysOnly, label_ms);
+    let label = format_stream_label(DEFAULT_LABEL_MS);
+    let schema = stream_schema(50, "heavy", StreamViewType::KeysOnly, DEFAULT_LABEL_MS);
     // 16 MODIFY records x (350 KiB old + 350 KiB new) = ~11.2 MiB > 8 MiB MAX_WIRE_FRAME_BYTES.
     let big_old = "a".repeat(350 * 1024);
     let big_new = "b".repeat(350 * 1024);
@@ -895,7 +548,7 @@ fn production_table_rpc_streams_over_eight_mib_backlog() {
         records,
         close_on_poll: Mutex::new(None),
         generations: Mutex::new(vec![StreamGeneration {
-            label_ms,
+            label_ms: DEFAULT_LABEL_MS,
             view_type: StreamViewType::KeysOnly,
             enabled: true,
             activation_seq: 1,
@@ -938,36 +591,21 @@ fn production_table_rpc_streams_over_eight_mib_backlog() {
         "expected Table RPC frame ceiling error on unchunked 11.2 MiB poll, got {raw_err:?}"
     );
 
-    let key = [0x55u8; 32];
-    let sctx = StreamDispatchContext {
-        caller_namespace: "root",
-        token_key: &key,
-        now_ms: 1_712_750_500_000,
-    };
-    let stream_arn = format!("arn:aws:dynamodb:us-east-1:000000000000:table/heavy/stream/{label}");
-    let shard_id = format!("shardId-00000000000000000001-{label}");
+    let sctx = default_ctx(DEFAULT_NOW_MS);
+    let stream = StreamHandle::new("us-east-1", "heavy", label);
+    let shard_id = stream.shard(1);
 
     // Mode A (KEYS_ONLY): bounded incremental RPC chunks drain all 16 records in one HTTP page without hitting 8 MiB.
-    let iter = handle_get_shard_iterator(
-        &json!({
-            "StreamArn": stream_arn,
-            "ShardId": shard_id,
-            "ShardIteratorType": "TRIM_HORIZON",
-        }),
-        &backend,
+    let iter = must_iterator(
         &backend,
         &sctx,
-    )
-    .unwrap();
-    let page = handle_get_records(
-        &json!({ "ShardIterator": iter["ShardIterator"], "Limit": 1000 }),
-        &backend,
-        &backend,
-        &sctx,
-    )
-    .unwrap();
-    let recs = page["Records"].as_array().unwrap();
-    assert_eq!(recs.len(), 16);
+        &stream.arn,
+        &shard_id,
+        "TRIM_HORIZON",
+        None,
+    );
+    let page = must_records(&backend, &sctx, &iter, Some(1000));
+    assert_eq!(page["Records"].as_array().unwrap().len(), 16);
     assert!(logical_page_bytes(&page) <= MAX_GET_RECORDS_BYTES);
 
     // Mode B (NEW_AND_OLD_IMAGES): drains all 16 records within the logical page budget.
@@ -976,52 +614,32 @@ fn production_table_rpc_streams_over_eight_mib_backlog() {
         s.stream_specification = Some(StreamSpecification {
             enabled: true,
             view_type: Some(StreamViewType::NewAndOldImages),
-            label_ms,
+            label_ms: DEFAULT_LABEL_MS,
         });
         port.generations.lock()[0].view_type = StreamViewType::NewAndOldImages;
     }
     backend.invalidate_table(TableId(50));
 
-    let mut cur = handle_get_shard_iterator(
-        &json!({
-            "StreamArn": stream_arn,
-            "ShardId": shard_id,
-            "ShardIteratorType": "TRIM_HORIZON",
-        }),
-        &backend,
+    let mut cur = must_iterator(
         &backend,
         &sctx,
-    )
-    .unwrap()["ShardIterator"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
+        &stream.arn,
+        &shard_id,
+        "TRIM_HORIZON",
+        None,
+    );
     let mut collected = Vec::new();
     let mut pages = 0usize;
     while collected.len() < 16 {
-        let resp = handle_get_records(
-            &json!({ "ShardIterator": cur, "Limit": 1000 }),
-            &backend,
-            &backend,
-            &sctx,
-        )
-        .unwrap();
+        let resp = must_records(&backend, &sctx, &cur, Some(1000));
         let logical_bytes = logical_page_bytes(&resp);
         assert!(
             logical_bytes <= MAX_GET_RECORDS_BYTES,
             "page {pages} exceeded 1 MiB logical budget: {logical_bytes}"
         );
-        let batch = resp["Records"].as_array().unwrap();
-        assert!(!batch.is_empty());
-        for rec in batch {
-            collected.push(
-                rec["dynamodb"]["SequenceNumber"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned(),
-            );
-        }
+        let seqs = record_seqs(&resp);
+        assert!(!seqs.is_empty());
+        collected.extend(seqs.into_iter().map(str::to_owned));
         cur = resp["NextShardIterator"].as_str().unwrap().to_owned();
         pages += 1;
     }
@@ -1036,31 +654,16 @@ fn production_table_rpc_streams_over_eight_mib_backlog() {
     // includes retained seq 9 plus internal CDC from after the closure.
     port.generations.lock()[0].view_type = StreamViewType::KeysOnly;
     *port.close_on_poll.lock() = Some(9);
-    let iterator = handle_get_shard_iterator(
-        &json!({
-            "StreamArn": stream_arn,
-            "ShardId": shard_id,
-            "ShardIteratorType": "TRIM_HORIZON",
-        }),
-        &backend,
+    let iterator = must_iterator(
         &backend,
         &sctx,
-    )
-    .unwrap();
-    let closed = handle_get_records(
-        &json!({ "ShardIterator": iterator["ShardIterator"] }),
-        &backend,
-        &backend,
-        &sctx,
-    )
-    .unwrap();
-    let sequences = closed["Records"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|rec| rec["dynamodb"]["SequenceNumber"].as_str().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(sequences, expected[..9]);
+        &stream.arn,
+        &shard_id,
+        "TRIM_HORIZON",
+        None,
+    );
+    let closed = must_records(&backend, &sctx, &iterator, None);
+    assert_eq!(record_seqs(&closed), expected[..9]);
     assert!(closed.get("NextShardIterator").is_none());
 
     srv.shutdown().unwrap();
@@ -1081,12 +684,7 @@ fn logical_page_bytes(page: &Value) -> usize {
 
 #[test]
 fn get_records_returns_max_size_binary_and_nul_heavy_images_on_normal_pages() {
-    let key = [0x66u8; 32];
-    let sctx = StreamDispatchContext {
-        caller_namespace: "root",
-        token_key: &key,
-        now_ms: 1_712_750_500_000,
-    };
+    let sctx = default_ctx(DEFAULT_NOW_MS);
     let pk = "blob-2";
     let payload_bytes = MAX_ITEM_BYTES - "pk".len() - pk.len() - "data".len();
 
@@ -1101,22 +699,14 @@ fn get_records_returns_max_size_binary_and_nul_heavy_images_on_normal_pages() {
         ),
     ] {
         let cluster = MockStreamCluster::new();
-        let schema = stream_schema(
-            61,
-            "blobs",
-            StreamViewType::NewAndOldImages,
-            1_712_750_400_000,
-        );
-        let label = schema.stream_specification.as_ref().unwrap().label();
-        cluster.insert_table(schema, vec![1]);
+        let stream = cluster.seed_stream(61, "blobs", StreamViewType::NewAndOldImages, vec![1]);
         let image = |payload| {
             Item::from([
                 ("pk".to_owned(), AttributeValue::S(pk.to_owned())),
                 ("data".to_owned(), payload),
             ])
         };
-        let old_image = image(old);
-        let new_image = image(new);
+        let (old_image, new_image) = (image(old), image(new));
         cluster.push_record(make_record(
             61,
             1,
@@ -1140,33 +730,22 @@ fn get_records_returns_max_size_binary_and_nul_heavy_images_on_normal_pages() {
             Some("ok"),
         ));
 
-        let it = handle_get_shard_iterator(
-            &json!({
-                "StreamArn": format!("arn:aws:dynamodb:us-east-1:000000000000:table/blobs/stream/{label}"),
-                "ShardId": format!("shardId-00000000000000000001-{label}"),
-                "ShardIteratorType": "TRIM_HORIZON",
-            }),
-            cluster.as_ref(),
+        let it = must_iterator(
             cluster.as_ref(),
             &sctx,
-        )
-        .unwrap();
-        let first = handle_get_records(
-            &json!({ "ShardIterator": it["ShardIterator"], "Limit": 2 }),
-            cluster.as_ref(),
-            cluster.as_ref(),
-            &sctx,
-        )
-        .unwrap();
+            &stream.arn,
+            &stream.shard(1),
+            "TRIM_HORIZON",
+            None,
+        );
+        let first = must_records(cluster.as_ref(), &sctx, &it, Some(2));
         let records = first["Records"].as_array().unwrap();
-        assert_eq!(records.len(), 2);
         assert_eq!(
-            records[0]["dynamodb"]["SequenceNumber"],
-            "000000000000000000001"
+            record_seqs(&first),
+            vec!["000000000000000000001", "000000000000000000002"]
         );
         assert_eq!(records[1]["eventName"], "MODIFY");
         let change = &records[1]["dynamodb"];
-        assert_eq!(change["SequenceNumber"], "000000000000000000002");
         assert_eq!(
             change["SizeBytes"],
             2 * MAX_ITEM_BYTES + "pk".len() + pk.len()
@@ -1182,33 +761,21 @@ fn get_records_returns_max_size_binary_and_nul_heavy_images_on_normal_pages() {
         assert!(logical_page_bytes(&first) <= MAX_GET_RECORDS_BYTES);
         assert!(serde_json::to_vec(&first).unwrap().len() > MAX_GET_RECORDS_BYTES);
 
-        let next = handle_get_records(
-            &json!({ "ShardIterator": first["NextShardIterator"] }),
-            cluster.as_ref(),
+        let next = must_records(
             cluster.as_ref(),
             &sctx,
-        )
-        .unwrap();
-        assert_eq!(next["Records"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            next["Records"][0]["dynamodb"]["SequenceNumber"],
-            "000000000000000000003"
+            first["NextShardIterator"].as_str().unwrap(),
+            None,
         );
+        assert_eq!(record_seqs(&next), vec!["000000000000000000003"]);
     }
 }
 
 #[test]
 fn get_records_fills_the_logical_budget_and_resumes_at_the_first_overflowing_record() {
-    let key = [0x67u8; 32];
-    let sctx = StreamDispatchContext {
-        caller_namespace: "root",
-        token_key: &key,
-        now_ms: 1_712_750_500_000,
-    };
+    let sctx = default_ctx(DEFAULT_NOW_MS);
     let cluster = MockStreamCluster::new();
-    let schema = stream_schema(62, "edge", StreamViewType::NewImage, 1_712_750_400_000);
-    let label = schema.stream_specification.as_ref().unwrap().label();
-    cluster.insert_table(schema, vec![1]);
+    let stream = cluster.seed_stream(62, "edge", StreamViewType::NewImage, vec![1]);
 
     let per_record = MAX_GET_RECORDS_BYTES / 3;
     let record_sizes = [
@@ -1234,24 +801,15 @@ fn get_records_fills_the_logical_budget_and_resumes_at_the_first_overflowing_rec
         cluster.push_record(record);
     }
 
-    let it = handle_get_shard_iterator(
-        &json!({
-            "StreamArn": format!("arn:aws:dynamodb:us-east-1:000000000000:table/edge/stream/{label}"),
-            "ShardId": format!("shardId-00000000000000000001-{label}"),
-            "ShardIteratorType": "TRIM_HORIZON",
-        }),
-        cluster.as_ref(),
+    let it = must_iterator(
         cluster.as_ref(),
         &sctx,
-    )
-    .unwrap();
-    let first = handle_get_records(
-        &json!({ "ShardIterator": it["ShardIterator"] }),
-        cluster.as_ref(),
-        cluster.as_ref(),
-        &sctx,
-    )
-    .unwrap();
+        &stream.arn,
+        &stream.shard(1),
+        "TRIM_HORIZON",
+        None,
+    );
+    let first = must_records(cluster.as_ref(), &sctx, &it, None);
     let records = first["Records"].as_array().unwrap();
     assert_eq!(records.len(), 3);
     assert_eq!(logical_page_bytes(&first), MAX_GET_RECORDS_BYTES);
@@ -1263,18 +821,13 @@ fn get_records_fills_the_logical_budget_and_resumes_at_the_first_overflowing_rec
         assert_eq!(record["dynamodb"]["SizeBytes"], record_sizes[index]);
     }
 
-    let next = handle_get_records(
-        &json!({ "ShardIterator": first["NextShardIterator"] }),
-        cluster.as_ref(),
+    let next = must_records(
         cluster.as_ref(),
         &sctx,
-    )
-    .unwrap();
-    assert_eq!(next["Records"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        next["Records"][0]["dynamodb"]["SequenceNumber"],
-        "000000000000000000004"
+        first["NextShardIterator"].as_str().unwrap(),
+        None,
     );
+    assert_eq!(record_seqs(&next), vec!["000000000000000000004"]);
     assert_eq!(logical_page_bytes(&next), record_sizes[3]);
 }
 
@@ -1284,119 +837,55 @@ fn get_records_fills_the_logical_budget_and_resumes_at_the_first_overflowing_rec
 
 #[test]
 fn get_records_chains_across_existing_holes_and_rejects_stale_positions() {
-    let key = [0x77u8; 32];
-    let sctx = StreamDispatchContext {
-        caller_namespace: "root",
-        token_key: &key,
-        now_ms: 1_712_750_500_000,
-    };
+    let sctx = default_ctx(DEFAULT_NOW_MS);
     let cluster = MockStreamCluster::new();
-    let schema = stream_schema(60, "holes", StreamViewType::NewImage, 1_712_750_400_000);
-    let label = schema.stream_specification.as_ref().unwrap().label();
-    cluster.insert_table(schema, vec![1]);
-    for seq in 1..=5 {
-        cluster.push_record(make_record(
-            60,
-            1,
-            seq,
-            CdcEventKind::Insert,
-            &format!("k{seq}"),
-            None,
-            Some("v"),
-        ));
-    }
+    let stream = cluster.seed_stream(60, "holes", StreamViewType::NewImage, vec![1]);
+    let shard = stream.shard(1);
+    cluster.push_inserts(60, 1, 1..=5, "v");
     // Simulate interior retention hole at seq 3: retained sequences are [1, 2, 4, 5].
     cluster.delete_sequence(TableId(60), PartitionId(1), 3);
 
-    let arn = format!("arn:aws:dynamodb:us-east-1:000000000000:table/holes/stream/{label}");
-    let shard = format!("shardId-00000000000000000001-{label}");
-
     // AT_SEQUENCE_NUMBER(3) and AFTER_SEQUENCE_NUMBER(2) target the missing hole -> TrimmedDataAccessException.
-    assert_eq!(
-        handle_get_shard_iterator(
-            &json!({
-                "StreamArn": arn,
-                "ShardId": shard,
-                "ShardIteratorType": "AT_SEQUENCE_NUMBER",
-                "SequenceNumber": "3",
-            }),
-            cluster.as_ref(),
-            cluster.as_ref(),
-            &sctx,
-        )
-        .unwrap_err()
-        .code,
-        DynamoErrorCode::TrimmedDataAccessException
-    );
-    assert_eq!(
-        handle_get_shard_iterator(
-            &json!({
-                "StreamArn": arn,
-                "ShardId": shard,
-                "ShardIteratorType": "AFTER_SEQUENCE_NUMBER",
-                "SequenceNumber": "2",
-            }),
-            cluster.as_ref(),
-            cluster.as_ref(),
-            &sctx,
-        )
-        .unwrap_err()
-        .code,
-        DynamoErrorCode::TrimmedDataAccessException
-    );
+    for (kind, seq) in [("AT_SEQUENCE_NUMBER", "3"), ("AFTER_SEQUENCE_NUMBER", "2")] {
+        assert_eq!(
+            get_iterator(
+                cluster.as_ref(),
+                &sctx,
+                &stream.arn,
+                &shard,
+                kind,
+                Some(seq),
+            )
+            .unwrap_err()
+            .code,
+            DynamoErrorCode::TrimmedDataAccessException
+        );
+    }
 
-    let initial = handle_get_shard_iterator(
-        &json!({
-            "StreamArn": arn,
-            "ShardId": shard,
-            "ShardIteratorType": "TRIM_HORIZON",
-        }),
-        cluster.as_ref(),
+    let initial = must_iterator(
         cluster.as_ref(),
         &sctx,
-    )
-    .unwrap();
-    let first = handle_get_records(
-        &json!({ "ShardIterator": initial["ShardIterator"], "Limit": 2 }),
-        cluster.as_ref(),
-        cluster.as_ref(),
-        &sctx,
-    )
-    .unwrap();
-    let next = handle_get_records(
-        &json!({ "ShardIterator": first["NextShardIterator"], "Limit": 2 }),
-        cluster.as_ref(),
-        cluster.as_ref(),
-        &sctx,
-    )
-    .unwrap();
-    let sequences = |page: &Value| {
-        page["Records"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["dynamodb"]["SequenceNumber"].as_str().unwrap().to_owned())
-            .collect::<Vec<_>>()
-    };
+        &stream.arn,
+        &shard,
+        "TRIM_HORIZON",
+        None,
+    );
+    let first = must_records(cluster.as_ref(), &sctx, &initial, Some(2));
+    let next_iter = first["NextShardIterator"].as_str().unwrap();
+    let next = must_records(cluster.as_ref(), &sctx, next_iter, Some(2));
     assert_eq!(
-        sequences(&first),
+        record_seqs(&first),
         ["000000000000000000001", "000000000000000000002"]
     );
     assert_eq!(
-        sequences(&next),
+        record_seqs(&next),
         ["000000000000000000004", "000000000000000000005"]
     );
 
     // Sequence 4 was retained when its iterator was issued. Trimming it afterwards
     // still surfaces an explicit error when the caller tries to resume there.
     cluster.delete_sequence(TableId(60), PartitionId(1), 4);
-    let stale = handle_get_records(
-        &json!({ "ShardIterator": first["NextShardIterator"] }),
-        cluster.as_ref(),
-        cluster.as_ref(),
-        &sctx,
-    )
-    .unwrap_err();
+    let stale = get_records(cluster.as_ref(), &sctx, next_iter, None).unwrap_err();
     assert_eq!(stale.code, DynamoErrorCode::TrimmedDataAccessException);
 }
 
@@ -1495,11 +984,15 @@ impl SmithyHttpClient for HyperLocalHttpClient {
 
 #[tokio::test]
 async fn real_aws_sdk_dynamodbstreams_reads_ordered_events_across_all_view_types() {
-    let authority = build_authority_with_roles(&[(
-        "sdk-reader",
-        "sdk-all",
-        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:*","Resource":"*"}]}"#,
-    )])
+    let authority = build_authority_with_roles(
+        &["root"],
+        &[(
+            "root",
+            "sdk-reader",
+            "sdk-all",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:*","Resource":"*"}]}"#,
+        )],
+    )
     .await;
     let creds =
         issue_role_creds(&authority, "arn:gamja:iam::root:role/sdk-reader", "sub-sdk").await;
@@ -1532,86 +1025,24 @@ async fn real_aws_sdk_dynamodbstreams_reads_ordered_events_across_all_view_types
         ),
     ];
 
-    for (name, tid, vt, _) in &cases {
-        let schema = stream_schema(*tid, name, *vt, 1_712_750_400_000);
-        cluster.insert_table(schema, vec![1]);
-
+    let raw_v1 = vec![0xDE, 0xAD, 0xBE, 0xEF];
+    let raw_v2 = vec![0xCA, 0xFE];
+    for &(name, tid, vt, _) in &cases {
+        cluster.seed_stream(tid, name, vt, vec![1]);
         let mut ins = item_with("k1", "v1");
-        ins.insert(
-            "raw".to_owned(),
-            AttributeValue::B(vec![0xDE, 0xAD, 0xBE, 0xEF]),
-        );
+        ins.insert("raw".to_owned(), AttributeValue::B(raw_v1.clone()));
         let mut upd = item_with("k1", "v2");
-        upd.insert("raw".to_owned(), AttributeValue::B(vec![0xCA, 0xFE]));
-
-        cluster.push_record(TableStreamRecord {
-            table_id: TableId(*tid),
-            partition_id: PartitionId(1),
-            sequence: 1,
-            timestamp_ms: 1_712_750_401_000,
-            kind: CdcEventKind::Insert,
-            key: TableKey {
-                pk: KeyScalar::String("k1".to_owned()),
-                sk: None,
-            },
-            old_image: None,
-            new_image: Some(ins.clone()),
-        });
-        cluster.push_record(TableStreamRecord {
-            table_id: TableId(*tid),
-            partition_id: PartitionId(1),
-            sequence: 2,
-            timestamp_ms: 1_712_750_402_000,
-            kind: CdcEventKind::Modify,
-            key: TableKey {
-                pk: KeyScalar::String("k1".to_owned()),
-                sk: None,
-            },
-            old_image: Some(ins),
-            new_image: Some(upd.clone()),
-        });
-        cluster.push_record(TableStreamRecord {
-            table_id: TableId(*tid),
-            partition_id: PartitionId(1),
-            sequence: 3,
-            timestamp_ms: 1_712_750_403_000,
-            kind: CdcEventKind::Remove,
-            key: TableKey {
-                pk: KeyScalar::String("k1".to_owned()),
-                sk: None,
-            },
-            old_image: Some(upd),
-            new_image: None,
-        });
+        upd.insert("raw".to_owned(), AttributeValue::B(raw_v2.clone()));
+        cluster.push_crud(tid, 1, "k1", ins, upd);
     }
 
-    let clock = Arc::new(ManualClock::new(1_712_750_500_000));
-    let token_key: Zeroizing<[u8; 32]> = authority.derive_domain_key(STREAM_ITERATOR_DOMAIN);
-    let verifier =
-        Arc::new(SigV4Verifier::new("us-east-1", 300, Some(Arc::clone(&authority))).unwrap());
-    let admission = Arc::new(TableAdmissionController::new(16 * 1024 * 1024, 0, 0, 5).unwrap());
-    let plane = PlaneIsolation::new(PlaneIsolationLimits::default_for_max_active(16)).unwrap();
-    let app = GatewayApp::new_with_stream_runtime(
-        Arc::clone(&cluster) as _,
-        Arc::clone(&cluster) as _,
-        Arc::clone(&cluster) as _,
-        admission,
-        plane,
-        verifier,
-        GatewayRuntimeConfig {
-            limits: GatewayLimits::new(16 * 1024 * 1024, Duration::from_secs(5)),
-            stream_token_key: Some(token_key),
-            clock: Arc::clone(&clock) as Arc<dyn Clock>,
-        },
-    );
-
+    let (app, _clock, _) = build_stream_gateway(&cluster, &authority, DEFAULT_NOW_MS);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server_app = Arc::clone(&app);
     let server_task = tokio::spawn(async move {
         loop {
             let (stream, _) = streaming::net::accept_resilient(&listener).await;
-            let app_conn = Arc::clone(&server_app);
+            let app_conn = Arc::clone(&app);
             tokio::spawn(async move {
                 let svc = service_fn(move |req: Request<Incoming>| {
                     let app_req = Arc::clone(&app_conn);
@@ -1683,6 +1114,8 @@ async fn real_aws_sdk_dynamodbstreams_reads_ordered_events_across_all_view_types
             ]
         );
 
+        let expected_old_raw = [None, Some(&raw_v1), Some(&raw_v2)];
+        let expected_new_raw = [Some(&raw_v1), Some(&raw_v2), None];
         for (idx, rec) in records.iter().enumerate() {
             let ddb = rec.dynamodb().unwrap();
             assert_eq!(
@@ -1693,71 +1126,24 @@ async fn real_aws_sdk_dynamodbstreams_reads_ordered_events_across_all_view_types
                 ddb.keys().unwrap().get("pk"),
                 Some(&SdkAttrVal::S("k1".to_owned()))
             );
-            let new_img = ddb.new_image();
-            let old_img = ddb.old_image();
-            match (view_type, idx) {
-                (StreamViewType::KeysOnly, _) => {
-                    assert!(new_img.is_none() && old_img.is_none());
-                }
-                (StreamViewType::NewImage, 0) => {
-                    assert_eq!(
-                        new_img.unwrap().get("raw"),
-                        Some(&SdkAttrVal::B(Blob::new(vec![0xDE, 0xAD, 0xBE, 0xEF])))
-                    );
-                    assert!(old_img.is_none());
-                }
-                (StreamViewType::NewImage, 1) => {
-                    assert_eq!(
-                        new_img.unwrap().get("raw"),
-                        Some(&SdkAttrVal::B(Blob::new(vec![0xCA, 0xFE])))
-                    );
-                    assert!(old_img.is_none());
-                }
-                (StreamViewType::NewImage, 2) => {
-                    assert!(new_img.is_none() && old_img.is_none());
-                }
-                (StreamViewType::OldImage, 0) => {
-                    assert!(new_img.is_none() && old_img.is_none());
-                }
-                (StreamViewType::OldImage, 1) => {
-                    assert!(new_img.is_none());
-                    assert_eq!(
-                        old_img.unwrap().get("raw"),
-                        Some(&SdkAttrVal::B(Blob::new(vec![0xDE, 0xAD, 0xBE, 0xEF])))
-                    );
-                }
-                (StreamViewType::OldImage, 2) => {
-                    assert!(new_img.is_none());
-                    assert_eq!(
-                        old_img.unwrap().get("raw"),
-                        Some(&SdkAttrVal::B(Blob::new(vec![0xCA, 0xFE])))
-                    );
-                }
-                (StreamViewType::NewAndOldImages, 0) => {
-                    assert_eq!(
-                        new_img.unwrap().get("raw"),
-                        Some(&SdkAttrVal::B(Blob::new(vec![0xDE, 0xAD, 0xBE, 0xEF])))
-                    );
-                    assert!(old_img.is_none());
-                }
-                (StreamViewType::NewAndOldImages, 1) => {
-                    assert_eq!(
-                        old_img.unwrap().get("raw"),
-                        Some(&SdkAttrVal::B(Blob::new(vec![0xDE, 0xAD, 0xBE, 0xEF])))
-                    );
-                    assert_eq!(
-                        new_img.unwrap().get("raw"),
-                        Some(&SdkAttrVal::B(Blob::new(vec![0xCA, 0xFE])))
-                    );
-                }
-                (StreamViewType::NewAndOldImages, 2) => {
-                    assert!(new_img.is_none());
-                    assert_eq!(
-                        old_img.unwrap().get("raw"),
-                        Some(&SdkAttrVal::B(Blob::new(vec![0xCA, 0xFE])))
-                    );
-                }
-                _ => unreachable!(),
+            let (want_old, want_new) = expected_view_images(view_type, idx);
+            assert_eq!(ddb.old_image().is_some(), want_old);
+            assert_eq!(ddb.new_image().is_some(), want_new);
+            if want_old {
+                assert_eq!(
+                    ddb.old_image().unwrap().get("raw"),
+                    Some(&SdkAttrVal::B(Blob::new(
+                        expected_old_raw[idx].unwrap().clone()
+                    )))
+                );
+            }
+            if want_new {
+                assert_eq!(
+                    ddb.new_image().unwrap().get("raw"),
+                    Some(&SdkAttrVal::B(Blob::new(
+                        expected_new_raw[idx].unwrap().clone()
+                    )))
+                );
             }
         }
     }
@@ -1767,44 +1153,35 @@ async fn real_aws_sdk_dynamodbstreams_reads_ordered_events_across_all_view_types
 
 #[test]
 fn iterator_positions_round_trip_across_closure() {
-    let ctx = StreamDispatchContext {
-        caller_namespace: "root",
-        token_key: &[22; 32],
-        now_ms: 1_712_750_600_000,
-    };
+    let ctx = default_ctx(1_712_750_600_000);
     let cluster = MockStreamCluster::new();
     cluster.insert_table(make_schema(42, "items", false, 0, 0), vec![1, 2, 3, 4]);
     let ms = ctx.now_ms - 1000;
-    let label = format_stream_label(ms);
+    let stream = StreamHandle::new("us-east-1", "items", format_stream_label(ms));
     cluster.enable_stream("items", StreamViewType::OldImage, ms);
+
     let iterator = |partition: u64, kind: &str, seq: Option<&str>| {
-        let mut req = json!({"StreamArn":format!("arn:aws:dynamodb:us-east-1:000000000000:table/items/stream/{label}"),"ShardId":format!("shardId-{partition:020}-{label}"),"ShardIteratorType":kind});
-        if let Some(seq) = seq {
-            req["SequenceNumber"] = json!(seq);
-        }
-        handle_get_shard_iterator(&req, cluster.as_ref(), cluster.as_ref(), &ctx).unwrap()
-    };
-    let read = |it: &serde_json::Value| {
-        handle_get_records(
-            &json!({"ShardIterator":it["ShardIterator"]}),
-            cluster.as_ref(),
+        get_iterator(
             cluster.as_ref(),
             &ctx,
+            &stream.arn,
+            &stream.shard(partition),
+            kind,
+            seq,
         )
         .unwrap()
     };
-    let latest = iterator(1, "LATEST", None);
-    for seq in 1..=2 {
-        cluster.push_record(make_record(
-            42,
-            1,
-            seq,
-            CdcEventKind::Insert,
-            "k",
+    let read = |it: &Value| {
+        must_records(
+            cluster.as_ref(),
+            &ctx,
+            it["ShardIterator"].as_str().unwrap(),
             None,
-            Some("v"),
-        ));
-    }
+        )
+    };
+
+    let latest = iterator(1, "LATEST", None);
+    cluster.push_inserts(42, 1, 1..=2, "v");
     for it in [
         latest,
         iterator(1, "TRIM_HORIZON", None),
@@ -1825,6 +1202,6 @@ fn iterator_positions_round_trip_across_closure() {
             "AT_SEQUENCE_NUMBER",
             end["SequenceNumber"].as_str(),
         );
-        assert_eq!(read(&resumed), json!({"Records":[]}));
+        assert_eq!(read(&resumed), json!({ "Records": [] }));
     }
 }
