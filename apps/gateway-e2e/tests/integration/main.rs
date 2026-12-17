@@ -16,5 +16,6 @@ mod postgres;
 mod resp;
 mod signed_outbox;
 mod sqs_gateway;
+mod stack_bootstrap;
 
 pub(crate) use common::{cluster, stack_support};

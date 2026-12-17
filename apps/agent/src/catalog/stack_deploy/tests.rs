@@ -1679,3 +1679,69 @@ async fn stack_branch_binding_blocks_commit_enforces_exclusivity_and_gates_delet
     drop(state);
     server.shutdown().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn established_registry_does_not_recreate_missing_guard_tables_after_restart() {
+    use contracts::table::{
+        TableName,
+        platform_specs::{auth_policies_spec, auth_resource_policies_spec, shield_quarantine_spec},
+    };
+    let t = target("recovery-guard");
+    for missing in [
+        auth_policies_spec(),
+        auth_resource_policies_spec(),
+        shield_quarantine_spec(),
+    ] {
+        let mut f = K4Fixture::open_new(1000);
+        let (server, pool, _) = serve(&f);
+        let client = StackRegistryClient::new(pool, gzip(32));
+        // Initial bootstrap establishes registry and all three guard tables.
+        let lease = client
+            .acquire_lease(&t, "initial", LeaseIntent::Apply, TTL)
+            .await
+            .unwrap();
+        client.release_lease(&t, &lease).await.unwrap();
+        drop(client);
+        server.shutdown().unwrap();
+
+        // Remove one guard table from the established store and reopen cleanly.
+        let tables = f.tables();
+        let schema = tables
+            .get_table_schema_by_name(&TableName::parse(&missing.name).unwrap())
+            .unwrap();
+        tokio::task::spawn_blocking(move || tables.delete_table(schema.id))
+            .await
+            .unwrap()
+            .unwrap();
+        f.reopen_clean();
+
+        // After restart, both AcquireLease and GetDeployment must fail closed
+        // without recreating the missing guard table.
+        let (server, pool, _) = serve(&f);
+        let client = StackRegistryClient::new(pool, gzip(32));
+        assert!(
+            client
+                .acquire_lease(&t, "after-restart", LeaseIntent::Apply, TTL)
+                .await
+                .is_err(),
+            "AcquireLease must fail when {} is missing on an established store",
+            missing.name
+        );
+        assert!(
+            client.get(&t).await.is_err(),
+            "GetDeployment must fail when {} is missing on an established store",
+            missing.name
+        );
+        let err = f
+            .tables()
+            .get_table_schema_by_name(&TableName::parse(&missing.name).unwrap())
+            .unwrap_err();
+        assert!(
+            matches!(err, model::Error::NotFound),
+            "missing guard table {} must not be recreated; got {err:?}",
+            missing.name
+        );
+        drop(client);
+        server.shutdown().unwrap();
+    }
+}

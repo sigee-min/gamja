@@ -12,8 +12,12 @@ use contracts::{
     request_id::Ulid,
     stack_rpc::{Call, LeaseIntent, Operation, Reply, Response, Status, Summary},
     table::{
-        EnsurePlatformTablesRequest, PlatformTableEnsurePort, TableId, TablePort,
-        platform_specs::{STACK_REGISTRY_TABLE, stack_registry_spec},
+        EnsurePlatformTableSpec, EnsurePlatformTablesRequest, PlatformTableEnsurePort, TableId,
+        TableName, TablePort,
+        platform_specs::{
+            STACK_REGISTRY_TABLE, auth_policies_spec, auth_resource_policies_spec,
+            shield_quarantine_spec, stack_registry_spec,
+        },
     },
 };
 use db::{Db, pack, payload, sk, unpack};
@@ -37,6 +41,33 @@ fn token() -> Result<String> {
     Ok(Ulid::try_new().map_err(storage)?.to_string())
 }
 
+fn bootstrap_specs() -> [EnsurePlatformTableSpec; 4] {
+    // Keep stack_registry last so a crash mid-bootstrap leaves stack_registry
+    // absent and retries idempotently; once stack_registry exists, subsequent
+    // starts validate read-only and never recreate a missing guard table.
+    [
+        auth_policies_spec(),
+        auth_resource_policies_spec(),
+        shield_quarantine_spec(),
+        stack_registry_spec(),
+    ]
+}
+
+fn validate_existing_table(
+    router: &MicroStoreTableRouter,
+    spec: &EnsurePlatformTableSpec,
+) -> Result<TableId> {
+    let name = TableName::parse(&spec.name).map_err(storage)?;
+    let schema = router.get_table_schema_by_name(&name).map_err(storage)?;
+    if !spec.matches_existing(&schema) {
+        return Err(storage(format!(
+            "platform table '{}' schema mismatch",
+            spec.name
+        )));
+    }
+    Ok(schema.id)
+}
+
 pub struct Service {
     router: Arc<MicroStoreTableRouter>,
     id: OnceLock<TableId>,
@@ -48,22 +79,113 @@ impl Service {
             id: OnceLock::new(),
         }
     }
+
+    /// Read-only resolution for an already-established store. Never creates
+    /// missing tables; fails closed if the registry exists but any required
+    /// stack authorization guard table is missing or has a mismatched schema.
+    fn existing_table_id(&self) -> Result<Option<TableId>> {
+        let name = TableName::parse(STACK_REGISTRY_TABLE).map_err(storage)?;
+        let registry = match self.router.get_table_schema_by_name(&name) {
+            Ok(schema) => schema,
+            Err(model::Error::NotFound) => return Ok(None),
+            Err(err) => return Err(storage(err)),
+        };
+        if !stack_registry_spec().matches_existing(&registry) {
+            return Err(storage("registry schema mismatch"));
+        }
+        for spec in [
+            auth_policies_spec(),
+            auth_resource_policies_spec(),
+            shield_quarantine_spec(),
+        ] {
+            validate_existing_table(&self.router, &spec)?;
+        }
+        Ok(Some(*self.id.get_or_init(|| registry.id)))
+    }
+
     fn table_id(&self) -> Result<TableId> {
         if let Some(id) = self.id.get() {
             return Ok(*id);
         }
-        let id = self
+        if let Some(id) = self.existing_table_id()? {
+            return Ok(id);
+        }
+        let specs = bootstrap_specs();
+        let reply = self
             .router
             .ensure_platform_tables(&EnsurePlatformTablesRequest {
-                tables: vec![stack_registry_spec()],
+                tables: specs.to_vec(),
             })
-            .map_err(storage)?
-            .tables
-            .into_iter()
-            .find(|t| t.name == STACK_REGISTRY_TABLE)
-            .ok_or_else(|| storage("registry missing from ensure reply"))?
-            .table_id;
+            .map_err(storage)?;
+        if reply.tables.len() != specs.len() {
+            return Err(storage("incomplete platform table ensure reply"));
+        }
+        let mut registry_id = None;
+        for spec in &specs {
+            let ensured = reply
+                .tables
+                .iter()
+                .find(|t| t.name == spec.name && t.service == spec.service)
+                .ok_or_else(|| {
+                    storage(format!(
+                        "platform table '{}' missing from ensure reply",
+                        spec.name
+                    ))
+                })?;
+            let schema = self
+                .router
+                .get_table_schema(ensured.table_id)
+                .map_err(storage)?;
+            if !spec.matches_existing(&schema) {
+                return Err(storage(format!(
+                    "platform table '{}' schema mismatch after ensure",
+                    spec.name
+                )));
+            }
+            if spec.name == STACK_REGISTRY_TABLE {
+                registry_id = Some(ensured.table_id);
+            }
+        }
+        let id = registry_id.ok_or_else(|| storage("registry missing from ensure reply"))?;
         Ok(*self.id.get_or_init(|| id))
+    }
+
+    fn handle_unprovisioned(&self, req: Call<Registry>) -> Reply<Registry> {
+        use Operation::*;
+        segment(&req.target.account)?;
+        if matches!(req.op, ListDeployments { .. }) {
+            return Ok(Response::Page {
+                items: vec![],
+                next: None,
+            });
+        }
+        req.target.validate_target().map_err(storage)?;
+        match req.op {
+            GetDeployment { cursor, etag, .. } => {
+                if etag.as_ref().is_some_and(|v| !v.is_empty()) || cursor.is_some() {
+                    return Err(storage("deployment changed during read"));
+                }
+                Ok(Response::Deployment {
+                    summary: Summary::default(),
+                    etag: String::new(),
+                    rows: vec![],
+                    next: None,
+                    spec_toml_gz: vec![],
+                })
+            }
+            DeleteDeployment => Ok(Response::Unit),
+            RenewLease { lease, .. }
+            | ReleaseLease { lease }
+            | CheckLease { lease }
+            | Journal { lease, .. }
+            | FinalizeUnchanged { lease, .. }
+            | Commit { lease, .. } => Err(StateError::LeaseLost {
+                holder: lease.holder,
+            }),
+            AcquireLease { .. } | ListDeployments { .. } => {
+                Err(storage("invalid unprovisioned dispatch"))
+            }
+        }
     }
 }
 #[cfg(feature = "stack-test-support")]
@@ -84,7 +206,16 @@ impl Handler for TestRegistry {
 impl Handler for Service {
     type Api = Registry;
     fn handle(&self, req: Call<Registry>) -> Reply<Registry> {
-        let id = self.table_id()?;
+        let id = if let Some(id) = self.id.get().copied() {
+            id
+        } else if matches!(req.op, Operation::AcquireLease { .. }) {
+            self.table_id()?
+        } else {
+            match self.existing_table_id()? {
+                Some(id) => id,
+                None => return self.handle_unprovisioned(req),
+            }
+        };
         let table = self.router.engine_for_table(id).map_err(storage)?;
         Db {
             table: table.as_ref(),
