@@ -26,7 +26,7 @@ use transport::{
 
 /// Cluster-internal service roles that may bind platform-table ids. Gateways, Console, CLI and
 /// edge callers reach platform tables only through the agent and get `403` here.
-pub(super) const PLATFORM_TABLE_ID_ROLES: &[PeerRole] = &[PeerRole::Controller, PeerRole::Agent];
+pub(crate) const PLATFORM_TABLE_ID_ROLES: &[PeerRole] = &[PeerRole::Controller, PeerRole::Agent];
 
 /// Fresh allocations retried when a concurrent commit took the allocated id first.
 pub(super) const MAX_ALLOCATION_ATTEMPTS: usize = 8;
@@ -93,7 +93,7 @@ fn ensured(record: &PlatformTableIdRecord, created: bool) -> EnsuredPlatformTabl
 /// create can atomically place a table. Adoption never authorizes placement.
 #[derive(serde::Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
-pub(super) enum PlatformRequest {
+pub(crate) enum PlatformRequest {
     Reserve(EnsurePlatformTableRequest),
     Create { create: EnsurePlatformTableSpec },
 }
@@ -156,7 +156,7 @@ fn ensure_one(
     )))
 }
 
-pub(super) fn handle_ensure_platform_table(
+pub(crate) fn handle_ensure_platform_table(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     req: PlatformRequest,
@@ -218,7 +218,7 @@ fn adopt_all(
     Ok(AdoptPlatformTablesReply { tables })
 }
 
-pub(super) fn handle_adopt_platform_tables(
+pub(crate) fn handle_adopt_platform_tables(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     req: AdoptPlatformTablesRequest,

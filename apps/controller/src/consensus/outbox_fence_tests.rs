@@ -292,7 +292,8 @@ async fn replay_with_hook_redirects_on_follower_and_dispatches_on_leader() {
     leader.send_leader_heartbeats(term);
 
     // Current leader: dispatches every replayed record, then reports success.
-    let resp = crate::ops_api::handle_request(leader, replay_request(Some("replay-hook"))).await;
+    let resp =
+        crate::api::dispatch_route_for_test(leader, replay_request(Some("replay-hook"))).await;
     assert_eq!(resp.status, 200);
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -301,7 +302,8 @@ async fn replay_with_hook_redirects_on_follower_and_dispatches_on_leader() {
     );
 
     // Follower with a readable view: a dispatching replay is redirected, never a 200.
-    let resp = crate::ops_api::handle_request(follower, replay_request(Some("replay-hook"))).await;
+    let resp =
+        crate::api::dispatch_route_for_test(follower, replay_request(Some("replay-hook"))).await;
     assert_eq!(
         resp.status, 421,
         "follower must redirect a dispatching replay"
@@ -309,7 +311,7 @@ async fn replay_with_hook_redirects_on_follower_and_dispatches_on_leader() {
     assert_eq!(hits.load(Ordering::SeqCst), 2, "follower never delivers");
 
     // Read-only replay (no hook) stays servable from the follower via ReadIndex.
-    let resp = crate::ops_api::handle_request(follower, replay_request(None)).await;
+    let resp = crate::api::dispatch_route_for_test(follower, replay_request(None)).await;
     assert_eq!(resp.status, 200);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     srv.abort();

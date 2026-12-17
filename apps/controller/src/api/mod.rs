@@ -1,16 +1,7 @@
 //! HTTP/1.1 JSON-over-mTLS `:7443` router for `gamja-controller`.
 //!
-//! Routes:
-//! - `/v1/ctrl/enroll` (public TLS + join token + PoP -> quorum commit)
-//! - `/v1/ctrl/renew` (mTLS -> PoP -> quorum commit)
-//! - `/v1/ctrl/watch-delta` (mTLS binary incremental topology long-poll up to 15s)
-//! - `/v1/ctrl/heartbeat` (mTLS `Agent|Controller` -> quorum commit)
-//! - `/v1/ctrl/cluster/snapshot` (mTLS -> `ClusterSnapshot`)
-//! - `/v1/ctrl/tokens/{issue,list,revoke}` (mTLS `Controller|Console|CliAdmin`; `CliAdmin` token issuance requires `CliAdmin`)
-//! - `/v1/ctrl/certs/{list,revoke}` (mTLS `CliAdmin` ONLY)
-//! - `/v1/ctrl/audit` (mTLS `Controller|Console|CliAdmin`, read-only immutable)
-//! - `/v1/ctrl/admin/execute` (mTLS `Controller|Console|CliAdmin` -> audited admin proxy)
-//! - `/v1/ctrl/consensus/{vote,heartbeat}` (mTLS `Controller` ONLY)
+//! Every route is decoded once via [`contracts::controller::ControllerRoute`] and
+//! dispatched exhaustively after enforcing its revocation freshness gate.
 
 mod discovery;
 pub(crate) mod guarded_op;
@@ -18,6 +9,7 @@ mod heartbeat;
 mod heartbeat_state;
 mod response;
 
+pub(crate) use contracts::controller::RevocationGate;
 pub(crate) use guarded_op::{GuardedMutation, run_guarded_op};
 pub(crate) use response::{
     dispatch_binary_with_roles, dispatch_consensus_with_roles, dispatch_optional_with_roles,
@@ -34,25 +26,39 @@ use crate::{
     consensus::{ConsensusEngine, ReadConsistency},
     enroll_k8s::{K8sEnrollConfig, handle_enroll_k8s},
     failover,
+    ops_api::{
+        self, OPS_ADMIN_ROLES, OPS_CONSOLE_ONLY_ROLES, OPS_EVENT_INGEST_ROLES, OPS_READ_ROLES,
+        lifecycle, limits, mutations, shield,
+    },
     planes::EphemeralControlPlane,
     store::PeerCertCheck,
-    svc::autopilot,
+    svc::{autopilot, ops as ops_svc, shield::ShieldService},
+    table_api::{
+        self, TABLE_ADMIN_ROLES, TABLE_MUTATE_ROLES, TABLE_READ_ROLES, crud, generations,
+        platform_ids, publication,
+    },
+    table_split::execute_split_partition,
     tree,
 };
 use contracts::{
     controller::{
-        AdminOpRequest, AuditListRequest, ConsensusHeartbeat, DrainNodeRequest, EnrollK8sRequest,
-        EnrollRequest, ForceRecoverRequest, IssuedCertListRequest, JoinTokenSpec,
+        AdminOpRequest, AuditListRequest, ConsensusHeartbeat, ControllerRoute, DrainNodeRequest,
+        EnrollK8sRequest, EnrollRequest, ForceRecoverRequest, IssuedCertListRequest, JoinTokenSpec,
         MAX_FULL_RESYNC_RECORDS, NodeDescriptor, PeerRole, PlacementPolicyRecord, ReadIndexRequest,
         RenewRequest, RevokeCertRequest, RevokeJoinTokenRequest, VoteRequest, binary_codec,
     },
     replication::{QuorumReplica, ReplicaId, ReplicatedBatch},
+    security_shield::ShieldPolicyUpdate,
 };
 use model::cache::ShardedCache;
 use parking_lot::Mutex;
+use pki::PeerPrincipal;
+use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 use transport::{
-    ControllerHandler, ControllerHttpRequest, ControllerHttpResponse,
+    ControllerHandler, ControllerHttpRequest, ControllerHttpResponse, DeleteWormRequest,
+    QuarantineRequest, RestoreWormRequest, SealWormRequest, SplitPartitionRequest,
+    UnquarantineRequest,
     control::{PlacementPolicyGetRequest, PromotionAuditRequest, TreePositionRequest},
 };
 
@@ -87,91 +93,27 @@ pub(crate) struct ApiState {
     pub(crate) descriptor_cache: ShardedCache<ReplicaId, (u64, NodeDescriptor)>,
 }
 
+impl ApiState {
+    fn new(consensus: Arc<ConsensusEngine>) -> Arc<Self> {
+        let ephemeral = Arc::clone(consensus.ephemeral());
+        let k8s_enroll = K8sEnrollConfig::load_for_state_dir(&consensus.config().state_dir);
+        Arc::new(Self {
+            consensus,
+            ephemeral,
+            k8s_enroll,
+            ca_sign_lock: Mutex::new(()),
+            descriptor_cache: ShardedCache::new(MAX_FULL_RESYNC_RECORDS),
+        })
+    }
+}
+
 /// Build the async [`ControllerHandler`] mounted on `:7443`.
 pub fn build_handler(consensus: Arc<ConsensusEngine>) -> Arc<ControllerHandler> {
-    let ephemeral = Arc::clone(consensus.ephemeral());
-    let k8s_enroll = K8sEnrollConfig::load_for_state_dir(&consensus.config().state_dir);
-    let state = Arc::new(ApiState {
-        consensus,
-        ephemeral,
-        k8s_enroll,
-        ca_sign_lock: Mutex::new(()),
-        descriptor_cache: ShardedCache::new(MAX_FULL_RESYNC_RECORDS),
-    });
+    let state = ApiState::new(consensus);
     Arc::new(move |req: ControllerHttpRequest| {
-        let state = state.clone();
+        let state = Arc::clone(&state);
         Box::pin(async move { handle_request(state, req).await })
     })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RevocationGate {
-    /// Unauthenticated enrollment routes (`/v1/ctrl/enroll`, `/v1/ctrl/enroll-k8s`).
-    Skip,
-    /// Raft consensus RPCs: verify against the local store only so Raft replication and
-    /// heartbeats are never blocked by linearizable read admission.
-    LocalOnly,
-    /// Leader-only write routes: verify local cert state and quorum-backed leadership with a
-    /// committed term barrier, without consuming a linearizable read permit so read load
-    /// cannot starve leader writes.
-    LeaderWrite,
-    /// Read routes (leader or follower): confirm linearizable Raft freshness before verifying
-    /// certificate revocation state against `ISSUED_CERTS_TABLE`.
-    LinearizableRead,
-}
-
-fn revocation_gate_for_path(raw_path: &str) -> RevocationGate {
-    let path = raw_path
-        .split_once('?')
-        .map_or(raw_path, |(prefix, _)| prefix);
-    match path {
-        "/v1/ctrl/enroll" | "/v1/ctrl/enroll-k8s" => RevocationGate::Skip,
-        "/v1/ctrl/consensus/vote"
-        | "/v1/ctrl/consensus/heartbeat"
-        | "/v1/ctrl/consensus/read-index"
-        | "/v1/ctrl/consensus/replicate" => RevocationGate::LocalOnly,
-        "/v1/ctrl/renew"
-        | "/v1/ctrl/tokens/issue"
-        | "/v1/ctrl/tokens/revoke"
-        | "/v1/ctrl/certs/revoke"
-        | "/v1/ctrl/promotion-audit"
-        | "/v1/ctrl/drain"
-        | "/v1/ctrl/placement-policy"
-        | "/v1/ctrl/placement-policy/erasure"
-        | "/v1/ctrl/heartbeat"
-        | "/v1/ctrl/admin/force-recover"
-        | "/v1/ctrl/admin/execute"
-        | transport::control::TABLE_PUBLICATION_PATH
-        | "/v1/ctrl/tables/create"
-        | "/v1/ctrl/tables/update"
-        | "/v1/ctrl/tables/delete"
-        | "/v1/ctrl/tables/split"
-        | "/v1/ctrl/tables/compact"
-        | transport::ENSURE_PLATFORM_TABLE_PATH
-        | transport::ADOPT_PLATFORM_TABLES_PATH
-        | transport::CREATE_BOUND_RAG_PATH
-        | transport::DROP_BOUND_RAG_PATH
-        | transport::CREATE_GENERATION_TABLE_PATH
-        | transport::SWAP_TABLE_GENERATION_PATH
-        | transport::DROP_GENERATION_TABLE_PATH
-        | contracts::events::OUTBOX_INGEST_PATH
-        | "/v1/ctrl/hooks/upsert"
-        | "/v1/ctrl/hooks/delete"
-        | "/v1/ctrl/hooks/dlq/replay"
-        | "/v1/ctrl/hooks/test"
-        | "/v1/ctrl/ops/quotas/upsert"
-        | "/v1/ctrl/ops/ilm/upsert"
-        | "/v1/ctrl/ops/backups/schedule/upsert"
-        | "/v1/ctrl/ops/auth/upsert"
-        | "/v1/ctrl/ops/auth/scim/rotate"
-        | "/v1/ctrl/ops/shield/policy"
-        | "/v1/ctrl/ops/shield/worm/seal"
-        | "/v1/ctrl/ops/shield/worm/restore"
-        | "/v1/ctrl/ops/shield/worm/delete"
-        | "/v1/ctrl/ops/shield/quarantine"
-        | "/v1/ctrl/ops/shield/unquarantine" => RevocationGate::LeaderWrite,
-        _ => RevocationGate::LinearizableRead,
-    }
 }
 
 pub(crate) async fn enforce_peer_cert_revocation(
@@ -246,417 +188,802 @@ async fn handle_request(
     state: Arc<ApiState>,
     req: ControllerHttpRequest,
 ) -> ControllerHttpResponse {
-    let gate = revocation_gate_for_path(&req.path);
+    let route = ControllerRoute::from_path(&req.path);
+    let gate = route.map_or(
+        RevocationGate::LinearizableRead,
+        ControllerRoute::revocation_gate,
+    );
     if let Err(resp) = enforce_peer_cert_revocation(&state.consensus, req.peer.as_ref(), gate).await
     {
         return resp;
     }
-
-    match req.path.as_str() {
-        "/v1/ctrl/consensus/vote"
-        | "/v1/ctrl/consensus/heartbeat"
-        | "/v1/ctrl/consensus/read-index"
-        | "/v1/ctrl/consensus/replicate" => handle_consensus_route(state, req).await,
-
-        "/v1/ctrl/enroll"
-        | "/v1/ctrl/enroll-k8s"
-        | "/v1/ctrl/renew"
-        | "/v1/ctrl/tokens/issue"
-        | "/v1/ctrl/tokens/list"
-        | "/v1/ctrl/tokens/revoke"
-        | "/v1/ctrl/certs/list"
-        | "/v1/ctrl/certs/revoke"
-        | "/v1/ctrl/audit" => handle_pki_and_audit_route(state, req).await,
-
-        "/v1/ctrl/watch-delta" | "/v1/ctrl/cluster/snapshot" => {
-            handle_discovery_route(state, req).await
-        }
-
-        "/v1/ctrl/tree-position"
-        | "/v1/ctrl/liveness-delta"
-        | "/v1/ctrl/promotion-audit"
-        | "/v1/ctrl/drain"
-        | "/v1/ctrl/placement-policy"
-        | "/v1/ctrl/placement-policy/erasure"
-        | "/v1/ctrl/placement-policy/get"
-        | "/v1/ctrl/erasure-status"
-        | "/v1/ctrl/events"
-        | "/v1/ctrl/heartbeat"
-        | "/v1/ctrl/admin/force-recover" => handle_topology_and_autopilot_route(state, req).await,
-
-        "/v1/ctrl/admin/execute" => handle_admin_execute_route(state, req).await,
-
-        path if path.starts_with("/v1/ctrl/tables/") => {
-            crate::table_api::handle_request(&state.consensus, req).await
-        }
-        path if is_ops_route(path) => crate::ops_api::handle_request(&state.consensus, req).await,
-        _ => error_json(404, "unknown controller API path"),
-    }
+    let Some(route) = route else {
+        return error_json(404, "unknown controller API path");
+    };
+    Dispatch { state, req }.run(route).await
 }
 
-fn is_ops_route(path: &str) -> bool {
-    path.starts_with("/v1/ctrl/events/")
-        || path.starts_with("/v1/ctrl/hooks/")
-        || path.starts_with("/v1/ctrl/ops/")
-}
-
-async fn dispatch_roles_only<F>(
-    req: ControllerHttpRequest,
-    allowed_roles: &[PeerRole],
-    worker_label: &'static str,
-    handler: F,
-) -> ControllerHttpResponse
-where
-    F: FnOnce() -> ControllerHttpResponse + Send + 'static,
-{
-    if let Err(resp) = require_roles(req.peer_principal(), allowed_roles) {
-        return resp;
-    }
-    run_blocking(worker_label, handler).await
-}
-
-async fn handle_consensus_route(
-    state: Arc<ApiState>,
+#[cfg(test)]
+pub(crate) async fn dispatch_route_for_test(
+    consensus: &Arc<ConsensusEngine>,
     req: ControllerHttpRequest,
 ) -> ControllerHttpResponse {
-    match req.path.as_str() {
-        "/v1/ctrl/consensus/vote" => {
-            let consensus = Arc::clone(&state.consensus);
-            dispatch_consensus_with_roles(
-                &state.consensus,
-                req,
-                &[PeerRole::Controller],
-                "consensus vote worker failed",
-                move |_, body: VoteRequest| match consensus.handle_vote(body) {
-                    Ok(reply) => ok_json(&reply),
-                    Err(err) => error_response(err),
-                },
-            )
-            .await
+    let Some(route) = ControllerRoute::from_path(&req.path) else {
+        return error_json(404, "unknown controller API path");
+    };
+    Dispatch {
+        state: ApiState::new(Arc::clone(consensus)),
+        req,
+    }
+    .run(route)
+    .await
+}
+
+fn json_result<T: Serialize>(res: model::Result<T>) -> ControllerHttpResponse {
+    match res {
+        Ok(val) => ok_json(&val),
+        Err(err) => error_response(err),
+    }
+}
+
+fn json_arcs_result<T: Serialize>(res: model::Result<Vec<Arc<T>>>) -> ControllerHttpResponse {
+    match res {
+        Ok(val) => ok_json_arcs(&val),
+        Err(err) => error_response(err),
+    }
+}
+
+struct Dispatch {
+    state: Arc<ApiState>,
+    req: ControllerHttpRequest,
+}
+
+impl Dispatch {
+    async fn roles_only<F>(
+        self,
+        roles: &[PeerRole],
+        label: &'static str,
+        handler: F,
+    ) -> ControllerHttpResponse
+    where
+        F: FnOnce(&ApiState) -> ControllerHttpResponse + Send + 'static,
+    {
+        if let Err(resp) = require_roles(self.req.peer_principal(), roles) {
+            return resp;
         }
-        "/v1/ctrl/consensus/heartbeat" => {
-            let consensus = Arc::clone(&state.consensus);
-            dispatch_consensus_with_roles(
-                &state.consensus,
-                req,
-                &[PeerRole::Controller],
-                "consensus heartbeat worker failed",
-                move |_, body: ConsensusHeartbeat| match consensus.handle_heartbeat(body) {
-                    Ok(reply) => ok_json(&reply),
-                    Err(err) => error_response(err),
-                },
-            )
-            .await
+        let state = self.state;
+        run_blocking(label, move || handler(&state)).await
+    }
+
+    async fn consensus_rpc<Req, F>(self, label: &'static str, handler: F) -> ControllerHttpResponse
+    where
+        Req: DeserializeOwned + Send + 'static,
+        F: FnOnce(&ConsensusEngine, Req) -> ControllerHttpResponse + Send + 'static,
+    {
+        let c = Arc::clone(&self.state.consensus);
+        dispatch_consensus_with_roles(
+            &self.state.consensus,
+            self.req,
+            &[PeerRole::Controller],
+            label,
+            move |_, body| handler(&c, body),
+        )
+        .await
+    }
+
+    async fn with_req_id<Req, F>(
+        self,
+        roles: &[PeerRole],
+        label: &'static str,
+        handler: F,
+    ) -> ControllerHttpResponse
+    where
+        Req: DeserializeOwned + Send + 'static,
+        F: FnOnce(&ApiState, PeerPrincipal, Req, Option<String>) -> ControllerHttpResponse
+            + Send
+            + 'static,
+    {
+        let state = self.state;
+        dispatch_with_roles_request_id(self.req, roles, label, move |peer, body, rid| {
+            handler(&state, peer, body, rid)
+        })
+        .await
+    }
+
+    async fn optional<Req, F>(
+        self,
+        roles: &[PeerRole],
+        label: &'static str,
+        handler: F,
+    ) -> ControllerHttpResponse
+    where
+        Req: DeserializeOwned + Default + Send + 'static,
+        F: FnOnce(&ApiState, PeerPrincipal, Req) -> ControllerHttpResponse + Send + 'static,
+    {
+        let state = self.state;
+        dispatch_optional_with_roles(self.req, roles, label, move |peer, body| {
+            handler(&state, peer, body)
+        })
+        .await
+    }
+
+    async fn write<Req, F>(
+        self,
+        roles: &[PeerRole],
+        label: &'static str,
+        handler: F,
+    ) -> ControllerHttpResponse
+    where
+        Req: DeserializeOwned + Send + 'static,
+        F: FnOnce(&ConsensusEngine, PeerPrincipal, Req) -> ControllerHttpResponse + Send + 'static,
+    {
+        let c = Arc::clone(&self.state.consensus);
+        dispatch_with_roles(self.req, roles, label, move |peer, body| {
+            handler(&c, peer, body)
+        })
+        .await
+    }
+
+    async fn read_role<Req, F>(
+        self,
+        roles: &[PeerRole],
+        label: &'static str,
+        handler: F,
+    ) -> ControllerHttpResponse
+    where
+        Req: DeserializeOwned + Send + 'static,
+        F: FnOnce(&ConsensusEngine, PeerRole, Req) -> ControllerHttpResponse + Send + 'static,
+    {
+        let c = Arc::clone(&self.state.consensus);
+        dispatch_with_roles(self.req, roles, label, move |peer, body| {
+            handler(&c, peer.role, body)
+        })
+        .await
+    }
+
+    async fn ops_read<F>(self, roles: &[PeerRole], handler: F) -> ControllerHttpResponse
+    where
+        F: FnOnce(&ConsensusEngine) -> ControllerHttpResponse,
+    {
+        if let Err(resp) = ops_api::require_readable(&self.state.consensus, &self.req, roles).await
+        {
+            return resp;
         }
-        "/v1/ctrl/consensus/read-index" => {
-            if let Err(resp) = require_roles(req.peer_principal(), &[PeerRole::Controller]) {
-                return resp;
+        handler(&self.state.consensus)
+    }
+
+    async fn ops_read_blocking<F>(
+        self,
+        roles: &[PeerRole],
+        label: &'static str,
+        handler: F,
+    ) -> ControllerHttpResponse
+    where
+        F: FnOnce(&ConsensusEngine) -> ControllerHttpResponse + Send + 'static,
+    {
+        if let Err(resp) = ops_api::require_readable(&self.state.consensus, &self.req, roles).await
+        {
+            return resp;
+        }
+        let c = Arc::clone(&self.state.consensus);
+        run_blocking(label, move || handler(&c)).await
+    }
+
+    async fn shield<Req, F>(
+        self,
+        label: &'static str,
+        validate: fn(&Req) -> model::Result<()>,
+        op: F,
+    ) -> ControllerHttpResponse
+    where
+        Req: DeserializeOwned + Send + 'static,
+        F: FnOnce(&ShieldService<'_>, Req) -> ControllerHttpResponse + Send + 'static,
+    {
+        shield::dispatch_admin_command(&self.state.consensus, self.req, label, validate, op).await
+    }
+
+    async fn run(self, route: ControllerRoute) -> ControllerHttpResponse {
+        use ControllerRoute as R;
+        match route {
+            // Consensus (4)
+            R::ConsensusVote => {
+                self.consensus_rpc("consensus vote worker failed", |c, b: VoteRequest| {
+                    json_result(c.handle_vote(b))
+                })
+                .await
             }
-            let body: ReadIndexRequest = match transport::http_json::parse_json_body(&req.body) {
-                Ok(v) => v,
-                Err(err) => return error_response(err),
-            };
-            match state.consensus.handle_read_index_async(body).await {
-                Ok(reply) => ok_json(&reply),
-                Err(err) => propose_error_response(err),
+            R::ConsensusHeartbeat => {
+                self.consensus_rpc(
+                    "consensus heartbeat worker failed",
+                    |c, b: ConsensusHeartbeat| json_result(c.handle_heartbeat(b)),
+                )
+                .await
             }
-        }
-        "/v1/ctrl/consensus/replicate" => {
-            let consensus = Arc::clone(&state.consensus);
-            dispatch_consensus_with_roles(
-                &state.consensus,
-                req,
-                &[PeerRole::Controller],
-                "consensus replicate worker failed",
-                move |_, body: ReplicatedBatch| match consensus.replicate_batch(&body) {
-                    Ok(reply) => ok_json(&reply),
-                    Err(err) => error_response(err),
-                },
-            )
-            .await
-        }
-        _ => error_json(404, "unknown controller API path"),
-    }
-}
-
-async fn handle_pki_and_audit_route(
-    state: Arc<ApiState>,
-    req: ControllerHttpRequest,
-) -> ControllerHttpResponse {
-    match req.path.as_str() {
-        "/v1/ctrl/enroll" => {
-            let body: EnrollRequest = match transport::http_json::parse_json_body(&req.body) {
-                Ok(v) => v,
-                Err(err) => return error_response(err),
-            };
-            run_blocking("enroll worker failed", move || handle_enroll(&state, body)).await
-        }
-        "/v1/ctrl/enroll-k8s" => {
-            let peer_ip = req.remote_addr.map(|addr| addr.ip());
-            let body: EnrollK8sRequest = match transport::http_json::parse_json_body(&req.body) {
-                Ok(v) => v,
-                Err(err) => return error_response(err),
-            };
-            run_blocking("enroll-k8s worker failed", move || {
-                handle_enroll_k8s(&state, body, peer_ip)
-            })
-            .await
-        }
-        "/v1/ctrl/renew" => {
-            let Some(peer) = req.peer else {
-                return error_json(401, "mTLS SPIFFE peer certificate required");
-            };
-            let body: RenewRequest = match transport::http_json::parse_json_body(&req.body) {
-                Ok(v) => v,
-                Err(err) => return error_response(err),
-            };
-            run_blocking("renew worker failed", move || {
-                handle_renew(&state, peer, body)
-            })
-            .await
-        }
-        "/v1/ctrl/tokens/issue" => {
-            dispatch_with_roles_request_id(
-                req,
-                ADMIN_ROLES,
-                "token issue worker failed",
-                move |peer, body: JoinTokenSpec, rid| handle_issue_token(&state, peer, body, rid),
-            )
-            .await
-        }
-        "/v1/ctrl/tokens/list" => {
-            dispatch_roles_only(req, ADMIN_ROLES, "token list worker failed", move || {
-                handle_list_tokens(&state)
-            })
-            .await
-        }
-        "/v1/ctrl/tokens/revoke" => {
-            dispatch_with_roles_request_id(
-                req,
-                ADMIN_ROLES,
-                "token revoke worker failed",
-                move |peer, body: RevokeJoinTokenRequest, rid| {
-                    handle_revoke_token(&state, peer, body, rid)
-                },
-            )
-            .await
-        }
-        "/v1/ctrl/certs/list" => {
-            dispatch_optional_with_roles(
-                req,
-                PKI_CERT_ADMIN_ROLES,
-                "cert list worker failed",
-                move |_, body: IssuedCertListRequest| handle_list_certs(&state, body),
-            )
-            .await
-        }
-        "/v1/ctrl/certs/revoke" => {
-            dispatch_with_roles_request_id(
-                req,
-                PKI_CERT_ADMIN_ROLES,
-                "cert revoke worker failed",
-                move |peer, body: RevokeCertRequest, rid| {
-                    handle_revoke_cert(&state, peer, body, rid)
-                },
-            )
-            .await
-        }
-        "/v1/ctrl/audit" => {
-            dispatch_optional_with_roles(
-                req,
-                ADMIN_ROLES,
-                "audit list worker failed",
-                move |_, body: AuditListRequest| handle_list_audit(&state, body),
-            )
-            .await
-        }
-        _ => error_json(404, "unknown controller API path"),
-    }
-}
-
-async fn handle_discovery_route(
-    state: Arc<ApiState>,
-    req: ControllerHttpRequest,
-) -> ControllerHttpResponse {
-    match req.path.as_str() {
-        "/v1/ctrl/watch-delta" => {
-            let Some(peer) = req.peer.clone() else {
-                return error_json(401, "mTLS SPIFFE peer certificate required");
-            };
-            match parse_binary_body(&req, binary_codec::decode_watch_topology_delta_request) {
-                Ok(body) => {
-                    discovery::handle_watch_delta(
-                        state,
-                        peer,
-                        body,
-                        req.content_type
-                            .eq_ignore_ascii_case(contracts::controller::WATCH_BINARY_CONTENT_TYPE),
-                    )
-                    .await
+            R::ConsensusReadIndex => {
+                if let Err(resp) = require_roles(self.req.peer_principal(), &[PeerRole::Controller])
+                {
+                    return resp;
                 }
-                Err(resp) => resp,
-            }
-        }
-        "/v1/ctrl/cluster/snapshot" => {
-            dispatch_roles_only(req, SNAPSHOT_ROLES, "snapshot worker failed", move || {
-                discovery::handle_cluster_snapshot(&state)
-            })
-            .await
-        }
-        _ => error_json(404, "unknown controller API path"),
-    }
-}
-
-async fn handle_topology_and_autopilot_route(
-    state: Arc<ApiState>,
-    req: ControllerHttpRequest,
-) -> ControllerHttpResponse {
-    match req.path.as_str() {
-        "/v1/ctrl/tree-position" => {
-            dispatch_optional_with_roles(
-                req,
-                READ_AND_AGENT_ROLES,
-                "tree-position worker failed",
-                move |peer, body: TreePositionRequest| {
-                    tree::handle_tree_position(&state.consensus, &peer, body)
-                },
-            )
-            .await
-        }
-        "/v1/ctrl/liveness-delta" => {
-            dispatch_binary_with_roles(
-                req,
-                &[PeerRole::Agent],
-                "liveness-delta worker failed",
-                binary_codec::decode_liveness_delta_request,
-                move |peer, body| tree::handle_liveness_delta(&state.consensus, &peer, body),
-            )
-            .await
-        }
-        "/v1/ctrl/promotion-audit" => {
-            dispatch_with_roles(
-                req,
-                &[PeerRole::Agent, PeerRole::Controller],
-                "promotion-audit worker failed",
-                move |peer, body: PromotionAuditRequest| {
-                    failover::handle_promotion_audit(&state.consensus, &peer, body)
-                },
-            )
-            .await
-        }
-        "/v1/ctrl/drain" => {
-            dispatch_with_roles(
-                req,
-                ADMIN_ROLES,
-                "drain worker failed",
-                move |peer, body: DrainNodeRequest| {
-                    autopilot::handle_drain(&state.consensus, &peer, body)
-                },
-            )
-            .await
-        }
-        "/v1/ctrl/placement-policy" => {
-            dispatch_with_roles(
-                req,
-                ADMIN_ROLES,
-                "placement-policy worker failed",
-                move |peer, body: PlacementPolicyRecord| {
-                    autopilot::handle_upsert_placement_policy(&state.consensus, &peer, body)
-                },
-            )
-            .await
-        }
-        "/v1/ctrl/placement-policy/erasure" => {
-            dispatch_with_roles(
-                req,
-                ADMIN_ROLES,
-                "erasure policy worker failed",
-                move |peer, body| {
-                    autopilot::handle_update_erasure_policy(&state.consensus, &peer, body)
-                },
-            )
-            .await
-        }
-        "/v1/ctrl/placement-policy/get" => {
-            dispatch_optional_with_roles(
-                req,
-                READ_AND_AGENT_ROLES,
-                "placement-policy get worker failed",
-                move |_, body: PlacementPolicyGetRequest| {
-                    autopilot::handle_get_placement_policy(&state.consensus, body)
-                },
-            )
-            .await
-        }
-        "/v1/ctrl/erasure-status" => {
-            dispatch_roles_only(
-                req,
-                READ_AND_AGENT_ROLES,
-                "erasure-status worker failed",
-                move || autopilot::handle_erasure_status(&state.consensus),
-            )
-            .await
-        }
-        "/v1/ctrl/events" => {
-            dispatch_roles_only(req, ADMIN_ROLES, "events worker failed", move || {
-                autopilot::handle_list_events(&state.consensus)
-            })
-            .await
-        }
-        "/v1/ctrl/heartbeat" => {
-            dispatch_binary_with_roles(
-                req,
-                &[PeerRole::Agent],
-                "heartbeat worker failed",
-                binary_codec::decode_heartbeat_batch_request,
-                move |peer, body| {
-                    heartbeat::handle_agent_heartbeat_batch(&state, peer, body, |command| {
-                        state.consensus.propose(command)
-                    })
-                },
-            )
-            .await
-        }
-        "/v1/ctrl/admin/force-recover" => {
-            dispatch_with_roles(
-                req,
-                ADMIN_ROLES,
-                "force-recover worker failed",
-                move |peer, body: ForceRecoverRequest| match failover::execute_force_recover(
-                    &state.consensus,
-                    &peer,
-                    body,
-                ) {
+                let body: ReadIndexRequest =
+                    match transport::http_json::parse_json_body(&self.req.body) {
+                        Ok(v) => v,
+                        Err(err) => return error_response(err),
+                    };
+                match self.state.consensus.handle_read_index_async(body).await {
                     Ok(reply) => ok_json(&reply),
                     Err(err) => propose_error_response(err),
-                },
-            )
-            .await
-        }
-        _ => error_json(404, "unknown controller API path"),
-    }
-}
+                }
+            }
+            R::ConsensusReplicate => {
+                self.consensus_rpc(
+                    "consensus replicate worker failed",
+                    |c, b: ReplicatedBatch| json_result(c.replicate_batch(&b)),
+                )
+                .await
+            }
 
-async fn handle_admin_execute_route(
-    state: Arc<ApiState>,
-    req: ControllerHttpRequest,
-) -> ControllerHttpResponse {
-    dispatch_with_roles_request_id(
-        req,
-        ADMIN_ROLES,
-        "admin execute worker failed",
-        move |peer, body: AdminOpRequest, rid| match admin_proxy::execute_admin_op(
-            &state.consensus,
-            &peer,
-            body,
-            rid,
-        ) {
-            Ok(reply) => ok_json(&reply),
-            Err(AdminExecuteError::Forbidden(msg)) => error_json(403, msg),
-            Err(AdminExecuteError::Propose(err)) => propose_error_response(err),
-        },
-    )
-    .await
+            // PKI & audit (9)
+            R::Enroll => {
+                let body: EnrollRequest =
+                    match transport::http_json::parse_json_body(&self.req.body) {
+                        Ok(v) => v,
+                        Err(err) => return error_response(err),
+                    };
+                run_blocking("enroll worker failed", move || {
+                    handle_enroll(&self.state, body)
+                })
+                .await
+            }
+            R::EnrollK8s => {
+                let peer_ip = self.req.remote_addr.map(|addr| addr.ip());
+                let body: EnrollK8sRequest =
+                    match transport::http_json::parse_json_body(&self.req.body) {
+                        Ok(v) => v,
+                        Err(err) => return error_response(err),
+                    };
+                run_blocking("enroll-k8s worker failed", move || {
+                    handle_enroll_k8s(&self.state, body, peer_ip)
+                })
+                .await
+            }
+            R::Renew => {
+                let Some(peer) = self.req.peer else {
+                    return error_json(401, "mTLS SPIFFE peer certificate required");
+                };
+                let body: RenewRequest = match transport::http_json::parse_json_body(&self.req.body)
+                {
+                    Ok(v) => v,
+                    Err(err) => return error_response(err),
+                };
+                run_blocking("renew worker failed", move || {
+                    handle_renew(&self.state, peer, body)
+                })
+                .await
+            }
+            R::TokensIssue => {
+                self.with_req_id(
+                    ADMIN_ROLES,
+                    "token issue worker failed",
+                    |s, p, b: JoinTokenSpec, r| handle_issue_token(s, p, b, r),
+                )
+                .await
+            }
+            R::TokensList => {
+                self.roles_only(ADMIN_ROLES, "token list worker failed", handle_list_tokens)
+                    .await
+            }
+            R::TokensRevoke => {
+                self.with_req_id(
+                    ADMIN_ROLES,
+                    "token revoke worker failed",
+                    |s, p, b: RevokeJoinTokenRequest, r| handle_revoke_token(s, p, b, r),
+                )
+                .await
+            }
+            R::CertsList => {
+                self.optional(
+                    PKI_CERT_ADMIN_ROLES,
+                    "cert list worker failed",
+                    |s, _, b: IssuedCertListRequest| handle_list_certs(s, b),
+                )
+                .await
+            }
+            R::CertsRevoke => {
+                self.with_req_id(
+                    PKI_CERT_ADMIN_ROLES,
+                    "cert revoke worker failed",
+                    |s, p, b: RevokeCertRequest, r| handle_revoke_cert(s, p, b, r),
+                )
+                .await
+            }
+            R::AuditList => {
+                self.optional(
+                    ADMIN_ROLES,
+                    "audit list worker failed",
+                    |s, _, b: AuditListRequest| handle_list_audit(s, b),
+                )
+                .await
+            }
+
+            // Discovery (2)
+            R::WatchDelta => {
+                let Some(peer) = self.req.peer.clone() else {
+                    return error_json(401, "mTLS SPIFFE peer certificate required");
+                };
+                match parse_binary_body(
+                    &self.req,
+                    binary_codec::decode_watch_topology_delta_request,
+                ) {
+                    Ok(body) => {
+                        discovery::handle_watch_delta(
+                            self.state,
+                            peer,
+                            body,
+                            self.req.content_type.eq_ignore_ascii_case(
+                                contracts::controller::WATCH_BINARY_CONTENT_TYPE,
+                            ),
+                        )
+                        .await
+                    }
+                    Err(resp) => resp,
+                }
+            }
+            R::ClusterSnapshot => {
+                self.roles_only(
+                    SNAPSHOT_ROLES,
+                    "snapshot worker failed",
+                    discovery::handle_cluster_snapshot,
+                )
+                .await
+            }
+
+            // Topology, heartbeat & autopilot (11)
+            R::TreePosition => {
+                self.optional(
+                    READ_AND_AGENT_ROLES,
+                    "tree-position worker failed",
+                    |s, p, b: TreePositionRequest| tree::handle_tree_position(&s.consensus, &p, b),
+                )
+                .await
+            }
+            R::LivenessDelta => {
+                dispatch_binary_with_roles(
+                    self.req,
+                    &[PeerRole::Agent],
+                    "liveness-delta worker failed",
+                    binary_codec::decode_liveness_delta_request,
+                    move |peer, body| {
+                        tree::handle_liveness_delta(&self.state.consensus, &peer, body)
+                    },
+                )
+                .await
+            }
+            R::PromotionAudit => {
+                self.write(
+                    &[PeerRole::Agent, PeerRole::Controller],
+                    "promotion-audit worker failed",
+                    |c, p, b: PromotionAuditRequest| failover::handle_promotion_audit(c, &p, b),
+                )
+                .await
+            }
+            R::Drain => {
+                self.write(
+                    ADMIN_ROLES,
+                    "drain worker failed",
+                    |c, p, b: DrainNodeRequest| autopilot::handle_drain(c, &p, b),
+                )
+                .await
+            }
+            R::PlacementPolicyUpsert => {
+                self.write(
+                    ADMIN_ROLES,
+                    "placement-policy worker failed",
+                    |c, p, b: PlacementPolicyRecord| {
+                        autopilot::handle_upsert_placement_policy(c, &p, b)
+                    },
+                )
+                .await
+            }
+            R::PlacementPolicyErasure => {
+                self.write(ADMIN_ROLES, "erasure policy worker failed", |c, p, b| {
+                    autopilot::handle_update_erasure_policy(c, &p, b)
+                })
+                .await
+            }
+            R::PlacementPolicyGet => {
+                self.optional(
+                    READ_AND_AGENT_ROLES,
+                    "placement-policy get worker failed",
+                    |s, _, b: PlacementPolicyGetRequest| {
+                        autopilot::handle_get_placement_policy(&s.consensus, b)
+                    },
+                )
+                .await
+            }
+            R::ErasureStatus => {
+                self.roles_only(READ_AND_AGENT_ROLES, "erasure-status worker failed", |s| {
+                    autopilot::handle_erasure_status(&s.consensus)
+                })
+                .await
+            }
+            R::EventsList => {
+                self.roles_only(ADMIN_ROLES, "events worker failed", |s| {
+                    autopilot::handle_list_events(&s.consensus)
+                })
+                .await
+            }
+            R::Heartbeat => {
+                dispatch_binary_with_roles(
+                    self.req,
+                    &[PeerRole::Agent],
+                    "heartbeat worker failed",
+                    binary_codec::decode_heartbeat_batch_request,
+                    move |peer, body| {
+                        heartbeat::handle_agent_heartbeat_batch(&self.state, peer, body, |cmd| {
+                            self.state.consensus.propose(cmd)
+                        })
+                    },
+                )
+                .await
+            }
+            R::AdminForceRecover => {
+                self.write(
+                    ADMIN_ROLES,
+                    "force-recover worker failed",
+                    |c, p, b: ForceRecoverRequest| match failover::execute_force_recover(c, &p, b) {
+                        Ok(reply) => ok_json(&reply),
+                        Err(err) => propose_error_response(err),
+                    },
+                )
+                .await
+            }
+
+            // Admin execute (1)
+            R::AdminExecute => {
+                self.with_req_id(
+                    ADMIN_ROLES,
+                    "admin execute worker failed",
+                    |s, p, b: AdminOpRequest, r| match admin_proxy::execute_admin_op(
+                        &s.consensus,
+                        &p,
+                        b,
+                        r,
+                    ) {
+                        Ok(reply) => ok_json(&reply),
+                        Err(AdminExecuteError::Forbidden(msg)) => error_json(403, msg),
+                        Err(AdminExecuteError::Propose(err)) => propose_error_response(err),
+                    },
+                )
+                .await
+            }
+
+            // Tables & generations (16)
+            R::TablePublication => {
+                self.write(
+                    &[PeerRole::Agent],
+                    "publication worker failed",
+                    publication::dispatch,
+                )
+                .await
+            }
+            R::TablesCreate => {
+                self.write(
+                    TABLE_MUTATE_ROLES,
+                    "table create worker failed",
+                    crud::handle_create_table,
+                )
+                .await
+            }
+            R::TablesUpdate => {
+                self.write(
+                    TABLE_MUTATE_ROLES,
+                    "table update worker failed",
+                    crud::handle_update_table_schema,
+                )
+                .await
+            }
+            R::TablesDescribe => {
+                self.read_role(
+                    TABLE_READ_ROLES,
+                    "table describe worker failed",
+                    crud::handle_describe_table,
+                )
+                .await
+            }
+            R::TablesList => table_api::handle_list_tables(&self.state.consensus, self.req).await,
+            R::TablesDelete => {
+                self.write(
+                    TABLE_MUTATE_ROLES,
+                    "table delete worker failed",
+                    crud::handle_delete_table,
+                )
+                .await
+            }
+            R::TablesDirectory => {
+                self.read_role(
+                    TABLE_READ_ROLES,
+                    "table directory worker failed",
+                    crud::handle_table_directory,
+                )
+                .await
+            }
+            R::TablesSplit => {
+                self.write(
+                    TABLE_ADMIN_ROLES,
+                    "table split worker failed",
+                    |c, p, b: SplitPartitionRequest| match execute_split_partition(c, &p, b) {
+                        Ok(reply) => ok_json(&reply),
+                        Err(err) => propose_error_response(err),
+                    },
+                )
+                .await
+            }
+            R::TablesCompact => {
+                self.read_role(
+                    TABLE_ADMIN_ROLES,
+                    "table compact worker failed",
+                    crud::handle_compact_vectors,
+                )
+                .await
+            }
+            R::TablesPlatformEnsure => {
+                self.write(
+                    platform_ids::PLATFORM_TABLE_ID_ROLES,
+                    "platform table ensure worker failed",
+                    platform_ids::handle_ensure_platform_table,
+                )
+                .await
+            }
+            R::TablesPlatformAdopt => {
+                self.write(
+                    platform_ids::PLATFORM_TABLE_ID_ROLES,
+                    "platform table adopt worker failed",
+                    platform_ids::handle_adopt_platform_tables,
+                )
+                .await
+            }
+            R::TablesBoundRagCreate => {
+                self.write(
+                    generations::GENERATION_OWNER_ROLES,
+                    "bound generation create failed",
+                    generations::create_bound,
+                )
+                .await
+            }
+            R::TablesBoundRagDrop => {
+                self.write(
+                    generations::GENERATION_OWNER_ROLES,
+                    "bound generation drop failed",
+                    generations::drop_bound,
+                )
+                .await
+            }
+            R::TablesGenerationCreate => {
+                self.write(
+                    generations::GENERATION_OWNER_ROLES,
+                    "table generation create worker failed",
+                    generations::handle_create_generation_table,
+                )
+                .await
+            }
+            R::TablesGenerationSwap => {
+                self.write(
+                    generations::GENERATION_OWNER_ROLES,
+                    "table generation swap worker failed",
+                    generations::handle_swap_table_generation,
+                )
+                .await
+            }
+            R::TablesGenerationDrop => {
+                self.write(
+                    generations::GENERATION_OWNER_ROLES,
+                    "table generation drop worker failed",
+                    generations::handle_drop_generation_table,
+                )
+                .await
+            }
+
+            // Ops events & hooks (9)
+            R::EventsOutbox => lifecycle::handle_outbox(&self.state.consensus, self.req).await,
+            R::EventsIngest => {
+                self.write(
+                    OPS_EVENT_INGEST_ROLES,
+                    "ingest event worker failed",
+                    mutations::handle_ingest_outbox_event,
+                )
+                .await
+            }
+            R::EventsReplay => {
+                lifecycle::handle_replay_outbox(&self.state.consensus, self.req).await
+            }
+            R::HooksList => {
+                self.ops_read(OPS_ADMIN_ROLES, |c| json_result(c.store().list_hooks()))
+                    .await
+            }
+            R::HooksUpsert => {
+                self.write(
+                    OPS_ADMIN_ROLES,
+                    "hook upsert worker failed",
+                    mutations::handle_upsert_hook,
+                )
+                .await
+            }
+            R::HooksDelete => {
+                self.write(
+                    OPS_ADMIN_ROLES,
+                    "hook delete worker failed",
+                    mutations::handle_delete_hook,
+                )
+                .await
+            }
+            R::HooksDlqList => {
+                lifecycle::handle_list_hook_dlq(&self.state.consensus, self.req).await
+            }
+            R::HooksDlqReplay => {
+                lifecycle::handle_replay_hook_dlq(&self.state.consensus, self.req).await
+            }
+            R::HooksTest => lifecycle::handle_test_hook(&self.state.consensus, self.req).await,
+
+            // Ops diagnostics, policies & auth (17)
+            R::OpsTelemetry => limits::handle_telemetry(&self.state.consensus, self.req).await,
+            R::OpsDoctor => {
+                self.ops_read_blocking(OPS_ADMIN_ROLES, "doctor worker failed", |c| {
+                    json_result(ops_svc::build_doctor_report(c))
+                })
+                .await
+            }
+            R::OpsPreflight => {
+                self.ops_read_blocking(OPS_ADMIN_ROLES, "preflight worker failed", |c| {
+                    json_result(ops_svc::build_preflight_report(c))
+                })
+                .await
+            }
+            R::OpsTopologyPlan => {
+                self.ops_read(OPS_READ_ROLES, |c| {
+                    json_result(ops_svc::build_topology_plan(c))
+                })
+                .await
+            }
+            R::OpsUpgradePlan => limits::handle_upgrade_plan(&self.state.consensus, self.req).await,
+            R::OpsUpgradeVerify => {
+                limits::handle_upgrade_verify(&self.state.consensus, self.req).await
+            }
+            R::OpsRuntimeLimits => {
+                self.ops_read(OPS_READ_ROLES, |c| ok_json(&c.store().runtime_limits()))
+                    .await
+            }
+            R::OpsQuotasUpsert => {
+                self.write(
+                    OPS_ADMIN_ROLES,
+                    "quota upsert worker failed",
+                    mutations::handle_upsert_quota,
+                )
+                .await
+            }
+            R::OpsQuotasList => {
+                self.ops_read(OPS_READ_ROLES, |c| {
+                    json_arcs_result(c.store().list_tenant_quotas())
+                })
+                .await
+            }
+            R::OpsIlmUpsert => {
+                self.write(
+                    OPS_ADMIN_ROLES,
+                    "ilm upsert worker failed",
+                    mutations::handle_upsert_ilm,
+                )
+                .await
+            }
+            R::OpsIlmList => {
+                self.ops_read(OPS_READ_ROLES, |c| {
+                    json_arcs_result(c.store().list_ilm_policies())
+                })
+                .await
+            }
+            R::OpsBackupsScheduleUpsert => {
+                self.write(
+                    OPS_ADMIN_ROLES,
+                    "backup schedule upsert worker failed",
+                    mutations::handle_upsert_schedule,
+                )
+                .await
+            }
+            R::OpsBackupsScheduleList => {
+                self.ops_read(OPS_READ_ROLES, |c| {
+                    json_arcs_result(c.store().list_snapshot_schedules())
+                })
+                .await
+            }
+            R::OpsAuthGet => {
+                self.ops_read(OPS_ADMIN_ROLES, |c| {
+                    ok_json(&c.store().external_auth_config())
+                })
+                .await
+            }
+            R::OpsAuthRuntime => {
+                self.ops_read(OPS_CONSOLE_ONLY_ROLES, |c| {
+                    ok_json(&c.store().external_auth_runtime_config())
+                })
+                .await
+            }
+            R::OpsAuthUpsert => {
+                self.write(
+                    OPS_ADMIN_ROLES,
+                    "external auth upsert worker failed",
+                    mutations::handle_upsert_external_auth,
+                )
+                .await
+            }
+            R::OpsAuthScimRotate => {
+                self.write(
+                    OPS_ADMIN_ROLES,
+                    "scim token rotate worker failed",
+                    |c, p, _: serde_json::Value| mutations::handle_rotate_scim_token(c, p),
+                )
+                .await
+            }
+
+            // Ops shield (7)
+            R::OpsShieldStatus => {
+                shield::handle_shield_status(&self.state.consensus, self.req).await
+            }
+            R::OpsShieldPolicy => {
+                self.shield(
+                    "shield policy worker failed",
+                    shield::no_pre_validation,
+                    |s, b: ShieldPolicyUpdate| shield::map_shield_result(s.update_policy(b)),
+                )
+                .await
+            }
+            R::OpsShieldWormSeal => {
+                self.shield(
+                    "shield worm seal worker failed",
+                    shield::no_pre_validation,
+                    |s, b: SealWormRequest| shield::map_shield_result(s.seal_worm_snapshot(&b)),
+                )
+                .await
+            }
+            R::OpsShieldWormRestore => {
+                self.shield(
+                    "shield worm restore worker failed",
+                    shield::no_pre_validation,
+                    |s, b: RestoreWormRequest| {
+                        shield::map_shield_result(s.restore_worm_snapshot(&b))
+                    },
+                )
+                .await
+            }
+            R::OpsShieldWormDelete => {
+                self.shield(
+                    "shield worm delete worker failed",
+                    DeleteWormRequest::validate,
+                    |s, b: DeleteWormRequest| match s.delete_worm_lock(&b.lock_id) {
+                        Ok(lock) => ok_json(&lock),
+                        Err(err) => shield::map_delete_worm_error(err),
+                    },
+                )
+                .await
+            }
+            R::OpsShieldQuarantine => {
+                self.shield(
+                    "shield quarantine worker failed",
+                    shield::no_pre_validation,
+                    |s, b: QuarantineRequest| shield::map_shield_result(s.quarantine_principal(&b)),
+                )
+                .await
+            }
+            R::OpsShieldUnquarantine => {
+                self.shield(
+                    "shield unquarantine worker failed",
+                    UnquarantineRequest::validate,
+                    |s, b: UnquarantineRequest| {
+                        shield::map_shield_result(s.unquarantine_principal(&b.principal_id))
+                    },
+                )
+                .await
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -680,16 +1007,25 @@ mod tests {
     };
     use pki::LeafCertIdentity;
     use std::net::{Ipv4Addr, SocketAddr};
-    use tempfile::tempdir;
+    use tempfile::{TempDir, tempdir};
     use zeroize::Zeroizing;
 
-    #[tokio::test]
-    async fn api_request_id_dedup_caches_admin_reply_and_prevents_duplicate_join_tokens() {
+    fn test_consensus_with_ca(
+        cluster_id: &str,
+        group_seed: u8,
+        next_serial: u64,
+    ) -> (
+        TempDir,
+        Arc<ConsensusEngine>,
+        CaRootRecord,
+        pki::CaAuthority,
+        u64,
+    ) {
         let dir = tempdir().unwrap();
-        let (gid, rid) = (ReplicaGroupId([44; 16]), ReplicaId([1; 16]));
+        let (gid, rid) = (ReplicaGroupId([group_seed; 16]), ReplicaId([1; 16]));
         let store = Arc::new(ControllerStore::open(dir.path(), gid, rid).unwrap());
         let cfg = ControllerConfig {
-            cluster_id: "api-dedup-test".into(),
+            cluster_id: cluster_id.into(),
             group_id: gid,
             replica_id: rid,
             node_id: "ctrl-1".into(),
@@ -709,20 +1045,27 @@ mod tests {
             allow_loopback_hooks: false,
         };
         let eng = ConsensusEngine::new(cfg, store, vec![], vec![], Zeroizing::new(vec![])).unwrap();
-        let (ca_mat, ca_auth) =
-            pki::CaAuthority::generate("api-dedup-test", pki::now_secs()).unwrap();
+        let now_s = pki::now_secs();
+        let (ca_mat, ca_auth) = pki::CaAuthority::generate(cluster_id, now_s).unwrap();
+        let ca_root = CaRootRecord {
+            cluster_id: ca_mat.cluster_id,
+            root_cert_pem: ca_mat.cert_pem,
+            root_key_pkcs8_der: ca_mat.key_pkcs8_der.to_vec(),
+            ski: ca_mat.ski,
+            ca_sha256_pin: ca_mat.sha256_pin,
+            next_serial,
+        };
         eng.propose(ControllerCommand::InitCa {
-            root: Box::new(CaRootRecord {
-                cluster_id: ca_mat.cluster_id,
-                root_cert_pem: ca_mat.cert_pem,
-                root_key_pkcs8_der: ca_mat.key_pkcs8_der.to_vec(),
-                ski: ca_mat.ski,
-                ca_sha256_pin: ca_mat.sha256_pin,
-                next_serial: 1,
-            }),
+            root: Box::new(ca_root.clone()),
         })
         .unwrap();
+        (dir, eng, ca_root, ca_auth, now_s)
+    }
 
+    #[tokio::test]
+    async fn api_request_id_dedup_caches_admin_reply_and_prevents_duplicate_join_tokens() {
+        let (_dir, eng, _ca_root, ca_auth, _now_s) =
+            test_consensus_with_ca("api-dedup-test", 44, 1);
         let handler = build_handler(Arc::clone(&eng));
         let peer = Some(
             pki::test_support::peer_identity(Some(&ca_auth), PeerRole::CliAdmin, "cli-1").unwrap(),
@@ -744,7 +1087,7 @@ mod tests {
             .insert("request_id".into(), serde_json::json!("admin-req-1"));
         let admin_body = serde_json::to_vec(&admin_val).unwrap();
         let r1 = handler(ControllerHttpRequest {
-            path: "/v1/ctrl/admin/execute".into(),
+            path: ControllerRoute::AdminExecute.path().into(),
             content_type: "application/json".into(),
             body: admin_body.clone(),
             peer: peer.clone(),
@@ -753,7 +1096,7 @@ mod tests {
         .await;
         assert_eq!(r1.status, 200);
         let r2 = handler(ControllerHttpRequest {
-            path: "/v1/ctrl/admin/execute".into(),
+            path: ControllerRoute::AdminExecute.path().into(),
             content_type: "application/json".into(),
             body: admin_body,
             peer: peer.clone(),
@@ -773,7 +1116,7 @@ mod tests {
         }))
         .unwrap();
         let t1 = handler(ControllerHttpRequest {
-            path: "/v1/ctrl/tokens/issue".into(),
+            path: ControllerRoute::TokensIssue.path().into(),
             content_type: "application/json".into(),
             body: tok_body.clone(),
             peer: peer.clone(),
@@ -788,7 +1131,7 @@ mod tests {
         );
 
         let t2 = handler(ControllerHttpRequest {
-            path: "/v1/ctrl/tokens/issue".into(),
+            path: ControllerRoute::TokensIssue.path().into(),
             content_type: "application/json".into(),
             body: tok_body,
             peer,
@@ -804,44 +1147,8 @@ mod tests {
 
     #[tokio::test]
     async fn cli_admin_only_cert_ops_and_cli_admin_token_issuance_guards() {
-        let dir = tempdir().unwrap();
-        let (gid, rid) = (ReplicaGroupId([45; 16]), ReplicaId([1; 16]));
-        let store = Arc::new(ControllerStore::open(dir.path(), gid, rid).unwrap());
-        let cfg = ControllerConfig {
-            cluster_id: "api-rbac-cert-test".into(),
-            group_id: gid,
-            replica_id: rid,
-            node_id: "ctrl-1".into(),
-            bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 7443)),
-            advertise_addr: "https://127.0.0.1:7443".into(),
-            metrics_bind: None,
-            state_dir: dir.path().to_path_buf(),
-            peers: vec![],
-            cert_dns_names: vec![],
-            cert_ip_addrs: vec![],
-            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
-            election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
-            election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
-            failover_grace_ms: DEFAULT_FAILOVER_GRACE_MS,
-            failover_check_interval_ms: DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
-            state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
-            allow_loopback_hooks: false,
-        };
-        let eng = ConsensusEngine::new(cfg, store, vec![], vec![], Zeroizing::new(vec![])).unwrap();
-        let now_s = pki::now_secs();
-        let (ca_mat, ca_auth) = pki::CaAuthority::generate("api-rbac-cert-test", now_s).unwrap();
-        let ca_root = CaRootRecord {
-            cluster_id: ca_mat.cluster_id.clone(),
-            root_cert_pem: ca_mat.cert_pem.clone(),
-            root_key_pkcs8_der: ca_mat.key_pkcs8_der.to_vec(),
-            ski: ca_mat.ski,
-            ca_sha256_pin: ca_mat.sha256_pin,
-            next_serial: 2,
-        };
-        eng.propose(ControllerCommand::InitCa {
-            root: Box::new(ca_root.clone()),
-        })
-        .unwrap();
+        let (_dir, eng, ca_root, ca_auth, now_s) =
+            test_consensus_with_ca("api-rbac-cert-test", 45, 2);
 
         let kp = pki::generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
         let (_, target_rec) = crate::ca::sign_workload_leaf(
@@ -878,20 +1185,20 @@ mod tests {
         let mk_peer = |role: PeerRole, node_id: &str| {
             pki::test_support::peer_identity(Some(&ca_auth), role, node_id).unwrap()
         };
-        let post = |peer: Option<LeafCertIdentity>, path: &str, body: serde_json::Value| {
-            let h = Arc::clone(&handler);
-            let path = path.to_owned();
-            async move {
-                h(ControllerHttpRequest {
-                    path,
-                    content_type: "application/json".into(),
-                    body: serde_json::to_vec(&body).unwrap(),
-                    peer,
-                    remote_addr: None,
-                })
-                .await
-            }
-        };
+        let post =
+            |peer: Option<LeafCertIdentity>, route: ControllerRoute, body: serde_json::Value| {
+                let h = Arc::clone(&handler);
+                async move {
+                    h(ControllerHttpRequest {
+                        path: route.path().into(),
+                        content_type: "application/json".into(),
+                        body: serde_json::to_vec(&body).unwrap(),
+                        peer,
+                        remote_addr: None,
+                    })
+                    .await
+                }
+            };
 
         let revoke_payload = serde_json::json!({
             "issuer_ca_sha256_pin": model::hex::encode(&ca_root.ca_sha256_pin),
@@ -904,16 +1211,14 @@ mod tests {
 
         let audit_before = eng.store().raft_meta().audit_head_seq;
 
-        // Requirement A: every non-CliAdmin role (including Controller and Console) is denied
-        // /v1/ctrl/certs/list and /v1/ctrl/certs/revoke with 403 and zero state or audit change.
         assert_eq!(
-            post(None, "/v1/ctrl/certs/list", serde_json::json!({}))
+            post(None, ControllerRoute::CertsList, serde_json::json!({}))
                 .await
                 .status,
             401
         );
         assert_eq!(
-            post(None, "/v1/ctrl/certs/revoke", revoke_payload.clone())
+            post(None, ControllerRoute::CertsRevoke, revoke_payload.clone())
                 .await
                 .status,
             401
@@ -929,7 +1234,7 @@ mod tests {
             assert_eq!(
                 post(
                     Some(p.clone()),
-                    "/v1/ctrl/certs/list",
+                    ControllerRoute::CertsList,
                     serde_json::json!({})
                 )
                 .await
@@ -938,9 +1243,13 @@ mod tests {
                 "role {role:?} must be denied /v1/ctrl/certs/list"
             );
             assert_eq!(
-                post(Some(p), "/v1/ctrl/certs/revoke", revoke_payload.clone())
-                    .await
-                    .status,
+                post(
+                    Some(p),
+                    ControllerRoute::CertsRevoke,
+                    revoke_payload.clone()
+                )
+                .await
+                .status,
                 403,
                 "role {role:?} must be denied /v1/ctrl/certs/revoke"
             );
@@ -954,7 +1263,6 @@ mod tests {
         );
         assert_eq!(eng.store().raft_meta().audit_head_seq, audit_before);
 
-        // Requirement B: CliAdmin succeeds issuing a CliAdmin token on BOTH paths (with request_id).
         let cli_peer = mk_peer(PeerRole::CliAdmin, "ops-cli");
         let ctrl_peer = mk_peer(PeerRole::Controller, "ctrl-1");
         let console_peer = mk_peer(PeerRole::Console, "console-1");
@@ -969,7 +1277,7 @@ mod tests {
         assert_eq!(
             post(
                 Some(cli_peer.clone()),
-                "/v1/ctrl/tokens/issue",
+                ControllerRoute::TokensIssue,
                 cli_tok_body.clone()
             )
             .await
@@ -992,7 +1300,7 @@ mod tests {
         assert_eq!(
             post(
                 Some(cli_peer.clone()),
-                "/v1/ctrl/admin/execute",
+                ControllerRoute::AdminExecute,
                 cli_admin_exec_body.clone()
             )
             .await
@@ -1004,9 +1312,6 @@ mod tests {
         let audit_after_cli = eng.store().raft_meta().audit_head_seq;
         assert_eq!(tokens_after_cli, 2);
 
-        // Controller and Console are denied CliAdmin tokens on BOTH paths — both with fresh
-        // request_id and when replaying CliAdmin's earlier request_id (and even with
-        // on_behalf_of="bootstrap-admin" in the body).
         for denied_peer in [&ctrl_peer, &console_peer] {
             for rid in ["fresh-denied-rid", "cli-direct-rid-1"] {
                 let body = serde_json::json!({
@@ -1017,9 +1322,13 @@ mod tests {
                     "request_id": rid
                 });
                 assert_eq!(
-                    post(Some(denied_peer.clone()), "/v1/ctrl/tokens/issue", body)
-                        .await
-                        .status,
+                    post(
+                        Some(denied_peer.clone()),
+                        ControllerRoute::TokensIssue,
+                        body
+                    )
+                    .await
+                    .status,
                     403
                 );
             }
@@ -1027,9 +1336,13 @@ mod tests {
                 let mut body = cli_admin_exec_body.clone();
                 body["request_id"] = serde_json::json!(rid);
                 assert_eq!(
-                    post(Some(denied_peer.clone()), "/v1/ctrl/admin/execute", body)
-                        .await
-                        .status,
+                    post(
+                        Some(denied_peer.clone()),
+                        ControllerRoute::AdminExecute,
+                        body
+                    )
+                    .await
+                    .status,
                     403
                 );
             }
@@ -1040,12 +1353,11 @@ mod tests {
         );
         assert_eq!(eng.store().raft_meta().audit_head_seq, audit_after_cli);
 
-        // Controller and Console STILL issue non-CliAdmin tokens on BOTH paths.
         for (i, caller) in [&ctrl_peer, &console_peer].into_iter().enumerate() {
             assert_eq!(
                 post(
                     Some(caller.clone()),
-                    "/v1/ctrl/tokens/issue",
+                    ControllerRoute::TokensIssue,
                     serde_json::json!({
                         "role": "agent",
                         "node_hint": format!("agent-ok-direct-{i}"),
@@ -1060,7 +1372,7 @@ mod tests {
             assert_eq!(
                 post(
                     Some(caller.clone()),
-                    "/v1/ctrl/admin/execute",
+                    ControllerRoute::AdminExecute,
                     serde_json::json!({
                         "on_behalf_of": "operator",
                         "confirmation_digest": "1111111111111111111111111111111111111111111111111111111111111111",
@@ -1083,10 +1395,9 @@ mod tests {
             tokens_after_cli + 4
         );
 
-        // CliAdmin succeeds on /v1/ctrl/certs/list and /v1/ctrl/certs/revoke (including dedup replay).
         let list_resp = post(
             Some(cli_peer.clone()),
-            "/v1/ctrl/certs/list",
+            ControllerRoute::CertsList,
             serde_json::json!({}),
         )
         .await;
@@ -1095,7 +1406,7 @@ mod tests {
         revoke_with_rid["request_id"] = serde_json::json!("cert-rev-dedup-1");
         let rev1 = post(
             Some(cli_peer.clone()),
-            "/v1/ctrl/certs/revoke",
+            ControllerRoute::CertsRevoke,
             revoke_with_rid.clone(),
         )
         .await;
@@ -1108,18 +1419,16 @@ mod tests {
         );
         assert!(rev1_parsed.audit_seq.is_some());
 
-        // Exact request_id replay returns identical Revoked reply without a new audit entry.
         let rev_replay = post(
             Some(cli_peer.clone()),
-            "/v1/ctrl/certs/revoke",
+            ControllerRoute::CertsRevoke,
             revoke_with_rid,
         )
         .await;
         assert_eq!(rev_replay.status, 200);
         assert_eq!(rev_replay.body, rev1.body);
 
-        // Fresh request without request_id returns AlreadyRevoked.
-        let rev2 = post(Some(cli_peer), "/v1/ctrl/certs/revoke", revoke_payload).await;
+        let rev2 = post(Some(cli_peer), ControllerRoute::CertsRevoke, revoke_payload).await;
         assert_eq!(rev2.status, 200);
         let rev2_parsed: contracts::controller::RevokeCertReply =
             serde_json::from_slice(&rev2.body).unwrap();

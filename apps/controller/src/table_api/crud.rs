@@ -143,7 +143,7 @@ fn propose_create_table(
     Ok(committed.into_result().map(|_| directory))
 }
 
-pub(super) fn handle_create_table(
+pub(crate) fn handle_create_table(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     req: transport::CreateTableRequest,
@@ -164,7 +164,7 @@ pub(super) fn handle_create_table(
     }
 }
 
-pub(super) fn handle_update_table_schema(
+pub(crate) fn handle_update_table_schema(
     consensus: &ConsensusEngine,
     _peer: PeerPrincipal,
     req: transport::control::UpdateTableSchemaRequest,
@@ -213,7 +213,7 @@ pub(super) fn handle_update_table_schema(
     ok_json(&DescribeTableReply { schema, directory })
 }
 
-pub(super) fn handle_describe_table(
+pub(crate) fn handle_describe_table(
     consensus: &ConsensusEngine,
     peer_role: PeerRole,
     req: DescribeTableRequest,
@@ -254,7 +254,7 @@ pub(super) fn handle_describe_table(
     ok_json(&DescribeTableReply { schema, directory })
 }
 
-pub(super) fn handle_list_tables(
+pub(crate) fn handle_list_tables(
     consensus: &ConsensusEngine,
     peer_role: PeerRole,
     req: ListTablesRequest,
@@ -289,7 +289,7 @@ pub(super) fn handle_list_tables(
     })
 }
 
-pub(super) fn handle_delete_table(
+pub(crate) fn handle_delete_table(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
     req: transport::DeleteTableRequest,
@@ -341,7 +341,7 @@ pub(super) fn handle_delete_table(
     })
 }
 
-pub(super) fn handle_table_directory(
+pub(crate) fn handle_table_directory(
     consensus: &ConsensusEngine,
     peer_role: PeerRole,
     req: TableDirectoryRequest,
@@ -382,7 +382,7 @@ pub(super) fn handle_table_directory(
     }
 }
 
-pub(super) fn handle_compact_vectors(
+pub(crate) fn handle_compact_vectors(
     consensus: &ConsensusEngine,
     peer_role: PeerRole,
     req: CompactVectorsReq,

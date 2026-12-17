@@ -4,34 +4,13 @@ use crate::{
     consensus::ConsensusEngine,
     svc::shield::ShieldService,
 };
-use contracts::security_shield::ShieldPolicyUpdate;
 use model::Error;
 use pki::PeerPrincipal;
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
-use transport::{
-    ControllerHttpRequest, ControllerHttpResponse, DeleteWormRequest, QuarantineRequest,
-    RestoreWormRequest, SealWormRequest, UnquarantineRequest,
-};
+use transport::{ControllerHttpRequest, ControllerHttpResponse};
 
-pub(super) async fn handle_shield_request(
-    consensus: &Arc<ConsensusEngine>,
-    route_path: &str,
-    req: ControllerHttpRequest,
-) -> ControllerHttpResponse {
-    match route_path {
-        "/v1/ctrl/ops/shield/status" => handle_shield_status(consensus, req).await,
-        "/v1/ctrl/ops/shield/policy" => handle_update_policy(consensus, req).await,
-        "/v1/ctrl/ops/shield/worm/seal" => handle_seal_worm(consensus, req).await,
-        "/v1/ctrl/ops/shield/worm/restore" => handle_restore_worm(consensus, req).await,
-        "/v1/ctrl/ops/shield/worm/delete" => handle_delete_worm(consensus, req).await,
-        "/v1/ctrl/ops/shield/quarantine" => handle_quarantine(consensus, req).await,
-        "/v1/ctrl/ops/shield/unquarantine" => handle_unquarantine(consensus, req).await,
-        _ => error_json(404, "unknown controller shield ops API path"),
-    }
-}
-
-async fn handle_shield_status(
+pub(crate) async fn handle_shield_status(
     consensus: &Arc<ConsensusEngine>,
     req: ControllerHttpRequest,
 ) -> ControllerHttpResponse {
@@ -45,100 +24,11 @@ async fn handle_shield_status(
     .await
 }
 
-async fn handle_update_policy(
-    consensus: &Arc<ConsensusEngine>,
-    req: ControllerHttpRequest,
-) -> ControllerHttpResponse {
-    dispatch_admin_command(
-        consensus,
-        req,
-        "shield policy worker failed",
-        no_pre_validation,
-        |svc, body: ShieldPolicyUpdate| map_shield_result(svc.update_policy(body)),
-    )
-    .await
-}
-
-async fn handle_seal_worm(
-    consensus: &Arc<ConsensusEngine>,
-    req: ControllerHttpRequest,
-) -> ControllerHttpResponse {
-    dispatch_admin_command(
-        consensus,
-        req,
-        "shield worm seal worker failed",
-        no_pre_validation,
-        |svc, body: SealWormRequest| map_shield_result(svc.seal_worm_snapshot(&body)),
-    )
-    .await
-}
-
-async fn handle_restore_worm(
-    consensus: &Arc<ConsensusEngine>,
-    req: ControllerHttpRequest,
-) -> ControllerHttpResponse {
-    dispatch_admin_command(
-        consensus,
-        req,
-        "shield worm restore worker failed",
-        no_pre_validation,
-        |svc, body: RestoreWormRequest| map_shield_result(svc.restore_worm_snapshot(&body)),
-    )
-    .await
-}
-
-async fn handle_delete_worm(
-    consensus: &Arc<ConsensusEngine>,
-    req: ControllerHttpRequest,
-) -> ControllerHttpResponse {
-    dispatch_admin_command(
-        consensus,
-        req,
-        "shield worm delete worker failed",
-        DeleteWormRequest::validate,
-        |svc, body: DeleteWormRequest| match svc.delete_worm_lock(&body.lock_id) {
-            Ok(lock) => ok_json(&lock),
-            Err(err) => map_delete_worm_error(err),
-        },
-    )
-    .await
-}
-
-async fn handle_quarantine(
-    consensus: &Arc<ConsensusEngine>,
-    req: ControllerHttpRequest,
-) -> ControllerHttpResponse {
-    dispatch_admin_command(
-        consensus,
-        req,
-        "shield quarantine worker failed",
-        no_pre_validation,
-        |svc, body: QuarantineRequest| map_shield_result(svc.quarantine_principal(&body)),
-    )
-    .await
-}
-
-async fn handle_unquarantine(
-    consensus: &Arc<ConsensusEngine>,
-    req: ControllerHttpRequest,
-) -> ControllerHttpResponse {
-    dispatch_admin_command(
-        consensus,
-        req,
-        "shield unquarantine worker failed",
-        UnquarantineRequest::validate,
-        |svc, body: UnquarantineRequest| {
-            map_shield_result(svc.unquarantine_principal(&body.principal_id))
-        },
-    )
-    .await
-}
-
-fn no_pre_validation<T>(_body: &T) -> model::Result<()> {
+pub(crate) fn no_pre_validation<T>(_body: &T) -> model::Result<()> {
     Ok(())
 }
 
-async fn dispatch_admin_command<Req, F>(
+pub(crate) async fn dispatch_admin_command<Req, F>(
     consensus: &Arc<ConsensusEngine>,
     req: ControllerHttpRequest,
     worker_label: &'static str,
@@ -183,14 +73,14 @@ where
     .await
 }
 
-fn map_shield_result<T: Serialize>(result: model::Result<T>) -> ControllerHttpResponse {
+pub(crate) fn map_shield_result<T: Serialize>(result: model::Result<T>) -> ControllerHttpResponse {
     match result {
         Ok(value) => ok_json(&value),
         Err(err) => error_response(err),
     }
 }
 
-fn map_delete_worm_error(err: Error) -> ControllerHttpResponse {
+pub(crate) fn map_delete_worm_error(err: Error) -> ControllerHttpResponse {
     match err {
         Error::Unauthorized => error_json(403, "WORM lock is immutable before retain_until_ms"),
         other => error_response(other),
@@ -204,7 +94,9 @@ mod tests {
 
     fn req_with_peer(peer: Option<pki::LeafCertIdentity>) -> ControllerHttpRequest {
         ControllerHttpRequest {
-            path: "/v1/ctrl/ops/shield/status".into(),
+            path: contracts::controller::ControllerRoute::OpsShieldStatus
+                .path()
+                .into(),
             content_type: "application/json".into(),
             body: Vec::new(),
             peer,
