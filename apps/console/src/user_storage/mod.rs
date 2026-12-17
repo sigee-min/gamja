@@ -1,5 +1,5 @@
 //! Stateless remote S3 bucket & POSIX file-share adapters and user-browsing ports
-//! for `gamja-console` over `PooledObjectClient`, `PooledFilesClient`, and `PooledCatalogClient`
+//! for `gamja-console` over pooled `ObjectClient`, `FilesClient`, and `CatalogClient`
 //! (zero local `pool`, `volume`, `kv`, or `filesystem` dependencies).
 
 // Shared: bucket/share adapters behind the read-only usage aggregation (`storage_usage`) the

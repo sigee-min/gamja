@@ -1,16 +1,11 @@
-use super::{
-    AgentEndpoint, AgentPool, PooledAgentClient, PooledCatalogClient, PooledFilesClient,
-    PooledObjectClient,
-};
+use super::{AgentEndpoint, AgentPool};
 use crate::{
     client::{
         AgentClient, CatalogClient, FilesClient, ObjectClient, PooledTableClient, RdbPeerClient,
         SqsRpcClient, TableClient,
     },
     control::ControllerClient,
-    server::rbac,
 };
-use arc_swap::ArcSwapOption;
 use contracts::replication::ReplicaGroupId;
 use model::{DatasetId, Result};
 use std::{net::SocketAddr, num::NonZeroU64, sync::Arc};
@@ -89,25 +84,6 @@ impl AgentPool {
             .ready_leader(home)
             .cloned()
             .ok_or_else(|| model::Error::outcome_unknown("decision group unavailable"))
-    }
-
-    pub fn object_client(
-        &self,
-        epoch: Option<NonZeroU64>,
-        scope: Option<&str>,
-    ) -> Result<ObjectClient> {
-        ObjectClient::from_connection(self.primary_connection()?, epoch, scope)
-    }
-
-    /// Build an [`ObjectClient`] deterministically routed to the `ReplicaGroup` leader owning `dataset`.
-    pub fn object_client_for_dataset(
-        &self,
-        dataset: DatasetId,
-        epoch: Option<NonZeroU64>,
-        scope: Option<&str>,
-    ) -> Result<ObjectClient> {
-        let conn = self.connection_for_key(&dataset.0.to_be_bytes())?;
-        ObjectClient::from_connection(conn, epoch, scope)
     }
 
     pub fn files_client(&self, dataset: Option<DatasetId>) -> Result<FilesClient> {
@@ -279,46 +255,28 @@ impl AgentPool {
         ))
     }
 
-    /// Build a live hot-swapping [`PooledObjectClient`] bound to this pool.
+    /// Build a live hot-swapping [`ObjectClient`] bound to this pool.
     pub fn pooled_objects(
         &self,
         epoch: Option<NonZeroU64>,
         scope: Option<&str>,
-    ) -> Result<PooledObjectClient> {
-        if let Some(s) = scope {
-            rbac::validate_object_scope(s)?;
-        }
-        Ok(PooledObjectClient {
-            pool: self.clone(),
-            epoch,
-            scope: scope.map(str::to_owned),
-            cached: Arc::new(ArcSwapOption::empty()),
-        })
+    ) -> Result<ObjectClient> {
+        ObjectClient::from_pool(self.clone(), epoch, scope)
     }
 
-    /// Build a live hot-swapping [`PooledFilesClient`] scoped to `dataset`.
-    pub fn pooled_files(&self, dataset: Option<DatasetId>) -> PooledFilesClient {
-        PooledFilesClient {
-            pool: self.clone(),
-            dataset,
-            cached: Arc::new(ArcSwapOption::empty()),
-        }
+    /// Build a live hot-swapping [`FilesClient`] scoped to `dataset`.
+    pub fn pooled_files(&self, dataset: Option<DatasetId>) -> FilesClient {
+        FilesClient::from_pool(self.clone(), dataset)
     }
 
-    /// Build a live hot-swapping [`PooledCatalogClient`] bound to this pool.
-    pub fn pooled_catalog(&self) -> PooledCatalogClient {
-        PooledCatalogClient {
-            pool: self.clone(),
-            cached: Arc::new(ArcSwapOption::empty()),
-        }
+    /// Build a live hot-swapping [`CatalogClient`] bound to this pool.
+    pub fn pooled_catalog(&self) -> CatalogClient {
+        CatalogClient::from_pool(self.clone())
     }
 
-    /// Build a live hot-swapping [`PooledAgentClient`] bound to this pool.
-    pub fn pooled_agent(&self) -> PooledAgentClient {
-        PooledAgentClient {
-            pool: self.clone(),
-            cached: Arc::new(ArcSwapOption::empty()),
-        }
+    /// Build a live hot-swapping [`AgentClient`] bound to this pool.
+    pub fn pooled_agent(&self) -> AgentClient {
+        AgentClient::from_pool(self.clone())
     }
 
     /// Build a partition-routed, directory-caching [`PooledTableClient`] bound to this pool.

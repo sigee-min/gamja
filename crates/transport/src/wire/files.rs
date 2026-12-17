@@ -1,14 +1,14 @@
-//! Wire framing for `/v1/files*` (`contracts::files::FilesPort`, commands `60..=79`).
+//! Wire framing and single typed metadata contract for `/v1/files*`
+//! (`contracts::files::FilesPort`, commands `60..=79`).
 //!
-//! Control/metadata operations serialize POD DTOs cleanly inside `GJRPCREQ`/`GJRPCRSP`
-//! envelopes while preserving exact [`FilesError`] and [`WriteGroupError`] variants.
-//! Data transfers stream over `/v1/files/read` (`GJRPCSTM`) and `/v1/files/write`
-//! (length-prefixed header + raw payload bytes) with O(64 KiB) server memory.
+//! Metadata operations bind `(cmd, payload, response, handler)` once inside
+//! `GJRPCREQ`/`GJRPCRSP` envelopes while preserving exact [`FilesError`] and
+//! [`WriteGroupError`] variants. Data transfers stream over `/v1/files/read`
+//! (`GJRPCSTM`) and `/v1/files/write` with O(64 KiB) server memory.
 
-use super::{Decoder, Encoder, MAX_ERROR, MAX_MESSAGE, MAX_METADATA};
+use super::{Encoder, MAX_ERROR, MAX_METADATA};
 use contracts::files::{
-    EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes, FilesError,
-    FilesResult, PropertyChange, TreeEditRequest, WriteGroupError, WritePrecondition,
+    EntryCondition, FileProperty, FilesError, TreeEditRequest, WritePrecondition,
 };
 use model::{
     Error, Result,
@@ -17,32 +17,19 @@ use model::{
         verify_blake3_frame,
     },
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::borrow::Cow;
+use serde::{Deserialize, Serialize};
 
 pub(crate) const PATH: &str = "/v1/files";
 pub(crate) const PATH_READ: &str = "/v1/files/read";
 pub(crate) const PATH_WRITE: &str = "/v1/files/write";
 
-pub(crate) const CMD_EXPORT_INFO: u8 = 60;
-pub(crate) const CMD_GETATTR: u8 = 61;
-pub(crate) const CMD_LOOKUP: u8 = 62;
-pub(crate) const CMD_PARENT: u8 = 63;
 pub(crate) const CMD_READDIR: u8 = 64;
-pub(crate) const CMD_CREATE: u8 = 65;
 pub(crate) const CMD_REMOVE: u8 = 66;
 pub(crate) const CMD_RENAME: u8 = 67;
-pub(crate) const CMD_SETATTR: u8 = 68;
 pub(crate) const CMD_COMMIT: u8 = 69;
-pub(crate) const CMD_READLINK: u8 = 70;
-pub(crate) const CMD_LINK: u8 = 71;
-pub(crate) const CMD_OPEN: u8 = 72;
-pub(crate) const CMD_CLOSE: u8 = 73;
 pub(crate) const CMD_READ: u8 = 74;
 pub(crate) const CMD_WRITE: u8 = 75;
 pub(crate) const CMD_WRITE_GROUP: u8 = 76;
-pub(crate) const CMD_PROPERTIES_GET: u8 = 77;
-pub(crate) const CMD_PROPERTIES_PATCH: u8 = 78;
 pub(crate) const CMD_TREE_COPY_MOVE: u8 = 79;
 
 /// Maximum serialized header bytes preceding a `/v1/files/write` streaming payload.
@@ -52,12 +39,62 @@ pub(crate) const MAX_SINGLE_WRITE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum aggregate payload bytes accepted across a `write_group` batch (8 MiB).
 pub(crate) const MAX_WRITE_GROUP_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct LookupReq {
-    pub directory: u64,
-    pub name: String,
+/// Single authority for simple `/v1/files` metadata operations (empty and single-inode `u64` ops).
+macro_rules! for_each_files_simple_op {
+    ($cb:ident) => {
+        $cb! {
+            empty 60, CMD_EXPORT_INFO, export_info => contracts::files::FilesExportInfo;
+            inode 61, CMD_GETATTR, getattr => contracts::files::FileAttributes;
+            inode 63, CMD_PARENT, parent => u64;
+            inode 70, CMD_READLINK, readlink => String;
+            inode 72, CMD_OPEN, open => ();
+            inode 73, CMD_CLOSE, close => ();
+            inode 77, CMD_PROPERTIES_GET, properties_get => Vec<contracts::files::FileProperty>;
+        }
+    };
 }
+pub(crate) use for_each_files_simple_op;
+
+/// Single authority for JSON-payload `/v1/files` metadata operations with 1:1 trait bindings.
+macro_rules! for_each_files_json_op {
+    ($cb:ident) => {
+        $cb! {
+            62, CMD_LOOKUP, lookup, (directory: u64, name: &str)
+                => (u64, String) => u64,
+                |p, (d, n)| p.lookup(d, &n);
+            65, CMD_CREATE, create, (directory: u64, name: &str, kind: contracts::files::FileKind, attributes: &contracts::files::FileSetAttributes, exclusive_verifier: Option<[u8; 8]>)
+                => (u64, String, contracts::files::FileKind, contracts::files::FileSetAttributes, Option<[u8; 8]>) => u64,
+                |p, (d, n, k, a, v)| p.create(d, &n, k, &a, v);
+            68, CMD_SETATTR, setattr, (inode: u64, attributes: &contracts::files::FileSetAttributes)
+                => (u64, contracts::files::FileSetAttributes) => (),
+                |p, (i, a)| p.setattr(i, &a);
+            71, CMD_LINK, link, (inode: u64, directory: u64, name: &str)
+                => (u64, u64, String) => (),
+                |p, (i, d, n)| p.link(i, d, &n);
+            78, CMD_PROPERTIES_PATCH, properties_patch, (parent: u64, name: &str, condition: contracts::files::EntryCondition, changes: &[contracts::files::PropertyChange])
+                => (u64, String, contracts::files::EntryCondition, Vec<contracts::files::PropertyChange>) => contracts::files::FileAttributes,
+                |p, (par, n, c, ch)| p.properties_patch(par, &n, c, &ch);
+        }
+    };
+}
+pub(crate) use for_each_files_json_op;
+
+macro_rules! define_simple_cmds {
+    (
+        $( empty $e_cmd:literal, $e_const:ident, $e_fn:ident => $e_resp:ty; )*
+        $( inode $i_cmd:literal, $i_const:ident, $i_fn:ident => $i_resp:ty; )*
+    ) => {
+        $( pub(crate) const $e_const: u8 = $e_cmd; )*
+        $( pub(crate) const $i_const: u8 = $i_cmd; )*
+    };
+}
+macro_rules! define_json_cmds {
+    ( $( $cmd:literal, $const:ident, $fn:ident, ( $( $arg:ident : $arg_ty:ty ),* ) => $wire_ty:ty => $resp:ty, |$p:ident, $pat:pat_param| $body:expr; )* ) => {
+        $( pub(crate) const $const: u8 = $cmd; )*
+    };
+}
+for_each_files_simple_op!(define_simple_cmds);
+for_each_files_json_op!(define_json_cmds);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,57 +104,6 @@ pub(crate) struct ReaddirReq {
     pub after_name: Option<String>,
     pub limit: usize,
     pub include_attrs: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct CreateReq {
-    pub directory: u64,
-    pub name: String,
-    pub kind: FileKind,
-    pub attributes: FileSetAttributes,
-    pub exclusive_verifier: Option<[u8; 8]>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RemoveReq {
-    pub directory: u64,
-    pub name: String,
-    pub condition: Option<EntryCondition>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RenameReq {
-    pub source_directory: u64,
-    pub source: String,
-    pub target_directory: u64,
-    pub target: String,
-    pub conditions: Option<(EntryCondition, EntryCondition)>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SetattrReq {
-    pub inode: u64,
-    pub attributes: FileSetAttributes,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct CommitReq {
-    pub inode: u64,
-    pub offset: u64,
-    pub count: u32,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct LinkReq {
-    pub inode: u64,
-    pub directory: u64,
-    pub name: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -162,15 +148,6 @@ pub(crate) struct WriteGroupItemHeader {
     pub precondition: Option<WritePrecondition>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PropertiesPatchReq<'a> {
-    pub parent: u64,
-    pub name: Cow<'a, str>,
-    pub condition: EntryCondition,
-    pub changes: Cow<'a, [PropertyChange]>,
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum TreeOpReq {
@@ -181,115 +158,6 @@ pub(crate) enum TreeOpReq {
         generation: u64,
         change: u64,
     },
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct MetadataForVersionReply {
-    pub digest: Option<[u8; 32]>,
-    pub metadata: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum WireFilesResult<T> {
-    Ok { value: T },
-    Err { error: FilesError },
-}
-
-impl<T> From<FilesResult<T>> for WireFilesResult<T> {
-    fn from(res: FilesResult<T>) -> Self {
-        match res {
-            Ok(value) => Self::Ok { value },
-            Err(error) => Self::Err { error },
-        }
-    }
-}
-
-impl<T> From<WireFilesResult<T>> for FilesResult<T> {
-    fn from(wire: WireFilesResult<T>) -> Self {
-        match wire {
-            WireFilesResult::Ok { value } => Ok(value),
-            WireFilesResult::Err { error } => Err(error),
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum WireWriteGroupResult {
-    Ok { counts: Vec<usize> },
-    Err { error: WriteGroupError },
-}
-
-pub(crate) fn encode_json_request<T: Serialize>(cmd: u8, payload: &T) -> Result<Encoder> {
-    let json = serde_json::to_vec(payload)
-        .map_err(|_| Error::InvalidArgument("failed to encode files RPC request".into()))?;
-    if json.len() > MAX_MESSAGE - 32 {
-        return Err(Error::InvalidArgument(
-            "files RPC request exceeds limit".into(),
-        ));
-    }
-    let mut enc = Encoder::request(cmd);
-    enc.u32(model::binary::checked_u32_len(
-        json.len(),
-        "files RPC request JSON",
-    )?);
-    // Append payload bytes directly via raw slices using Encoder helpers.
-    encode_bytes_into(&mut enc, &json);
-    Ok(enc)
-}
-
-pub(crate) fn decode_json_payload<T: DeserializeOwned>(d: &mut Decoder<'_>) -> Result<T> {
-    let len = d.u32()? as usize;
-    if len > MAX_MESSAGE - 32 {
-        return Err(Error::InvalidArgument(
-            "files RPC payload exceeds limit".into(),
-        ));
-    }
-    let raw = d.take(len)?;
-    serde_json::from_slice(raw)
-        .map_err(|_| Error::InvalidArgument("malformed files RPC JSON payload".into()))
-}
-
-pub(crate) fn encode_files_result<T: Serialize>(res: FilesResult<T>) -> Result<Vec<u8>> {
-    let wrapped = WireFilesResult::from(res);
-    encode_json_response(&wrapped)
-}
-
-pub(crate) fn encode_json_response<T: Serialize>(payload: &T) -> Result<Vec<u8>> {
-    let json = serde_json::to_vec(payload).map_err(Error::backend)?;
-    if json.len() > MAX_MESSAGE - 32 {
-        return Err(Error::ResourceExhausted(
-            "files RPC response exceeds limit".into(),
-        ));
-    }
-    let mut enc = Encoder::response();
-    enc.u32(model::binary::checked_u32_len(
-        json.len(),
-        "files RPC response JSON",
-    )?);
-    encode_bytes_into(&mut enc, &json);
-    enc.finish()
-}
-
-pub(crate) fn decode_files_result<T: DeserializeOwned>(
-    d: &mut Decoder<'_>,
-) -> Result<FilesResult<T>> {
-    let wrapped: WireFilesResult<T> = decode_json_payload(d)
-        .map_err(|_| Error::Corruption("malformed files RPC response".into()))?;
-    Ok(wrapped.into())
-}
-
-pub(crate) fn decode_write_group_result(
-    d: &mut Decoder<'_>,
-) -> Result<std::result::Result<Vec<usize>, WriteGroupError>> {
-    let wrapped: WireWriteGroupResult = decode_json_payload(d)
-        .map_err(|_| Error::Corruption("malformed write_group RPC response".into()))?;
-    Ok(match wrapped {
-        WireWriteGroupResult::Ok { counts } => Ok(counts),
-        WireWriteGroupResult::Err { error } => Err(error),
-    })
 }
 
 pub(crate) fn validate_replace_header(
@@ -312,21 +180,17 @@ pub(crate) fn validate_replace_header(
 }
 
 pub(crate) fn write_upload_prefix<T: Serialize>(cmd: u8, header_dto: &T) -> Result<Vec<u8>> {
-    let header_bytes = encode_json_request(cmd, header_dto)?.finish()?;
+    let header_bytes = Encoder::json_request(cmd, header_dto)?.finish()?;
     if header_bytes.len() > MAX_WRITE_HEADER_BYTES {
         return Err(Error::InvalidArgument(
             "files write header exceeds limit".into(),
         ));
     }
-    let header_len = model::binary::checked_u32_len(header_bytes.len(), "files write header")?;
+    let header_len = checked_u32_len(header_bytes.len(), "files write header")?;
     let mut prefix = Vec::with_capacity(4 + header_bytes.len());
     prefix.extend_from_slice(&header_len.to_le_bytes());
     prefix.extend_from_slice(&header_bytes);
     Ok(prefix)
-}
-
-pub(crate) fn encode_bytes_into(enc: &mut Encoder, bytes: &[u8]) {
-    enc.raw_slice(bytes);
 }
 
 /// Maximum byte length of a sealed `:7000` binary `FilesError` stream trailer frame.
@@ -440,10 +304,6 @@ pub(crate) fn decode_files_stream_error(frame: &[u8]) -> Result<FilesError> {
     Ok(error)
 }
 
-pub(crate) fn write_result_from_attributes(res: FilesResult<FileAttributes>) -> Result<Vec<u8>> {
-    encode_files_result(res)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,7 +332,6 @@ mod tests {
             assert_codec_contract(sample, encode_files_stream_error, decode_files_stream_error);
         }
         assert_rejects_legacy_json(decode_files_stream_error);
-        // Oversized messages are truncated on UTF-8 boundary and still decode cleanly.
         let huge = FilesError::io("가".repeat(MAX_ERROR));
         let encoded = encode_files_stream_error(&huge).unwrap();
         assert!(encoded.len() <= MAX_FILES_STREAM_ERROR_FRAME);

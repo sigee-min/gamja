@@ -1,4 +1,4 @@
-//! Remote OCI registry browser adapter over `PooledObjectClient("protocol:registry")`
+//! Remote OCI registry browser adapter over pooled `ObjectClient("protocol:registry")`
 //! and `PlatformTableClient` (`_gamja.registry.*`) (zero local storage state).
 
 #[cfg(feature = "user")]

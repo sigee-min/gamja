@@ -1,6 +1,4 @@
-pub(crate) mod agent;
 pub(crate) mod block;
-pub(crate) mod catalog;
 mod codec;
 mod error;
 pub(crate) mod files;
