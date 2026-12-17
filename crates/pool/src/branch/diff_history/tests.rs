@@ -5,9 +5,10 @@ use super::super::{
 use super::*;
 use contracts::{
     branch::{
-        BranchDiffKind, BranchId, BranchScope, CreateBranchReq, DiffBranchReq, TypedChangePayload,
+        BranchDiffKind, BranchId, BranchScope, CreateBranchReq, DiffBranchReq, DiffKey,
+        TypedChangePayload,
     },
-    table::{Item, KeyScalar, TABLE_KEY_PREFIX, TableId, TableKey},
+    table::{AttributeValue, Item, KeyScalar, TABLE_KEY_PREFIX, TableId, TableKey},
 };
 use model::Error;
 use volume::{
@@ -114,7 +115,7 @@ impl TableBranchDecoder for Rows {
                 pk: KeyScalar::String(model::hex::encode(key)),
                 sk: None,
             },
-            pk: Item::new(),
+            pk: Item::from([("id".into(), AttributeValue::S(model::hex::encode(key)))]),
             item: value.map(|_| Item::new()),
         }))
     }
@@ -133,13 +134,16 @@ fn wide_row_preflight_and_apply_agree_across_tombstone_boundary() -> Result<()> 
     for id in 1..=3 {
         branches.put_main(&key(id), b"base")?;
     }
-    let source = branches.create_branch(&CreateBranchReq {
-        branch_id: BranchId::parse("wide")?,
-        parent_branch: None,
-        scope: BranchScope::Table("rows".into()),
-        as_of: None,
-        owner: None,
-    })?;
+    let fork = |branches: &BranchStore, name: &str| {
+        branches.create_branch(&CreateBranchReq {
+            branch_id: BranchId::parse(name)?,
+            parent_branch: None,
+            scope: BranchScope::Table("rows".into()),
+            as_of: None,
+            owner: None,
+        })
+    };
+    let source = fork(&branches, "wide")?;
     let view = branches.open_view(&source.branch_id, None)?;
     view.put(&key(1), &wide)?;
     view.delete(&key(2))?;
@@ -164,7 +168,7 @@ fn wide_row_preflight_and_apply_agree_across_tombstone_boundary() -> Result<()> 
     assert_eq!(warm.next_cursor, cold.next_cursor);
     let tail = branches.diff_branches(&DiffBranchReq {
         cursor: warm.next_cursor,
-        ..req
+        ..req.clone()
     })?;
     assert_eq!(tail.entries[0].change, BranchDiffKind::Modified);
     assert!(tail.next_cursor.is_none());
@@ -246,5 +250,67 @@ fn wide_row_preflight_and_apply_agree_across_tombstone_boundary() -> Result<()> 
         assert_eq!(item.is_some(), id != 2);
         cursor = pre.last_raw_key;
     }
+    drop(snap);
+
+    // Force both small-to-spill transitions (probe-limit and page-cap) without re-walking.
+    let key16 = |id: u16| [TABLE_KEY_PREFIX, &id.to_be_bytes()].concat();
+    let hex16 = |id: u16| AttributeValue::S(model::hex::encode(&key16(id)));
+    let put_batch = |keys: Vec<Vec<u8>>| -> Result<()> {
+        store.transaction(|tx| {
+            let gen_id = crate::branch::allocate_main_generation(tx)?;
+            let put = branch::keys::HistoryChangeKind::Put;
+            for k in &keys {
+                crate::branch::record_main_preimage(tx, k, gen_id, put)?;
+                let val = if k[0] == TABLE_KEY_PREFIX[0] {
+                    &wide[..]
+                } else {
+                    b"x"
+                };
+                tx.put(k, val)?;
+            }
+            Ok(())
+        })
+    };
+    let diff_all = |target: BranchId| -> Result<(Vec<AttributeValue>, Vec<u64>)> {
+        let (mut cursor, mut out, mut visits) = (None, Vec::new(), Vec::new());
+        loop {
+            let (page, stats) = branches.diff_branches_with_stats(&DiffBranchReq {
+                target_branch: target.clone(),
+                cursor,
+                limit: Some(50),
+                ..req.clone()
+            })?;
+            visits.push(stats.history_index_visits);
+            out.extend(page.entries.into_iter().filter_map(|e| match e.key {
+                DiffKey::Table { pk, .. } => pk.get("id").cloned(),
+                _ => None,
+            }));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                return Ok((out, visits));
+            }
+        }
+    };
+
+    let probe = fork(&branches, "spill-probe")?;
+    put_batch((70u16..150).map(key16).collect())?;
+    put_batch((0u16..80).map(key16).collect())?;
+    let want_probe: Vec<_> = (0u16..150).map(hex16).collect();
+    assert_eq!(diff_all(probe.branch_id)?, (want_probe, vec![160, 0, 0]));
+
+    let cap = fork(&branches, "spill-page-cap")?;
+    for b in 0u16..3 {
+        let k = |i: u16| {
+            if !(5..205).contains(&i) {
+                key16(200 + i)
+            } else {
+                [b"o/", &i.to_be_bytes()[..]].concat()
+            }
+        };
+        put_batch((b * 70..(b + 1) * 70).map(k).collect())?;
+    }
+    let want_cap: Vec<_> = (200u16..205).chain(405u16..410).map(hex16).collect();
+    assert_eq!(diff_all(cap.branch_id)?, (want_cap, vec![210]));
+    assert!(RUNS.is_empty());
     Ok(())
 }

@@ -163,26 +163,18 @@ fn collect_run(
     after: Option<&[u8]>,
 ) -> Result<RunStorage> {
     const PROBE: usize = 64;
-    if after.is_none()
-        && window.upper.saturating_sub(window.lower) <= PROBE as u64
-        && let Some(small) = collect_small(ctx, window, prefix, PROBE)?
-    {
-        return Ok(small);
-    }
-    collect_spilled(ctx, window, prefix)
-}
+    const MAX_PROBE_PAGES: usize = 3;
 
-fn collect_small(
-    ctx: &mut ScanCtx<'_>,
-    window: Window,
-    prefix: &[u8],
-    probe: usize,
-) -> Result<Option<RunStorage>> {
+    let mut spilled = (after.is_some() || window.upper.saturating_sub(window.lower) > PROBE as u64)
+        .then(ordered::Run::new)
+        .transpose()?;
     let mut keys = Vec::new();
+    let mut probe_pages = 0usize;
     let mut cursor = None;
-    for _ in 0..3 {
+    loop {
+        let limit = if spilled.is_some() { 1 } else { PROBE };
         let (page, stats) =
-            branch::changed_since_counted(ctx.snap, None, window.lower, cursor.as_deref(), probe)?;
+            branch::changed_since_counted(ctx.snap, None, window.lower, cursor.as_deref(), limit)?;
         ctx.history_index_visits += stats.index_keys_read;
         ctx.peak_history_keys = ctx.peak_history_keys.max(keys.len() + page.keys.len());
         let finished = page.next_cursor.is_none()
@@ -190,59 +182,45 @@ fn collect_small(
                 .keys
                 .last()
                 .is_some_and(|k| k.generation > window.upper);
-        keys.extend(
-            page.keys
-                .into_iter()
-                .take_while(|k| k.generation <= window.upper)
-                .filter(|k| k.key.starts_with(prefix))
-                .map(|k| k.key),
-        );
-        keys.sort_unstable();
-        keys.dedup();
-        if keys.len() > probe {
-            return Ok(None);
-        }
-        cursor = if finished { None } else { page.next_cursor };
-        if cursor.is_none() {
-            break;
-        }
-    }
-    if cursor.is_some() {
-        return Ok(None);
-    }
-    let bytes =
-        keys.capacity() * size_of::<Vec<u8>>() + keys.iter().map(Vec::capacity).sum::<usize>();
-    Ok(Some(RunStorage::Small {
-        keys,
-        _memory: ctx.snap.reserve_memory(bytes)?,
-    }))
-}
+        let mut qualifying = page
+            .keys
+            .into_iter()
+            .take_while(|k| k.generation <= window.upper)
+            .filter(|k| k.key.starts_with(prefix))
+            .map(|k| k.key);
 
-fn collect_spilled(ctx: &mut ScanCtx<'_>, window: Window, prefix: &[u8]) -> Result<RunStorage> {
-    let mut run = ordered::Run::new()?;
-    let mut cursor = None;
-    loop {
-        let (page, stats) =
-            branch::changed_since_counted(ctx.snap, None, window.lower, cursor.as_deref(), 1)?;
-        ctx.history_index_visits += stats.index_keys_read;
-        ctx.peak_history_keys = ctx.peak_history_keys.max(page.keys.len());
-        let mut stopped = false;
-        for entry in &page.keys {
-            if entry.generation > window.upper {
-                stopped = true;
-                break;
-            }
-            if entry.key.starts_with(prefix) {
-                run.push(&entry.key)?;
+        if let Some(run) = spilled.as_mut() {
+            qualifying.try_for_each(|k| run.push(&k))?;
+        } else {
+            probe_pages += 1;
+            keys.extend(qualifying);
+            keys.sort_unstable();
+            keys.dedup();
+            if keys.len() > PROBE || (probe_pages >= MAX_PROBE_PAGES && !finished) {
+                let mut run = ordered::Run::new()?;
+                std::mem::take(&mut keys)
+                    .iter()
+                    .try_for_each(|k| run.push(k))?;
+                spilled = Some(run);
             }
         }
-        if stopped || page.next_cursor.is_none() {
+
+        if finished {
             break;
         }
         cursor = page.next_cursor;
     }
-    run.sort()?;
-    Ok(RunStorage::Spilled(run))
+
+    if let Some(mut run) = spilled {
+        run.sort()?;
+        return Ok(RunStorage::Spilled(run));
+    }
+    let bytes =
+        keys.capacity() * size_of::<Vec<u8>>() + keys.iter().map(Vec::capacity).sum::<usize>();
+    Ok(RunStorage::Small {
+        keys,
+        _memory: ctx.snap.reserve_memory(bytes)?,
+    })
 }
 
 impl HistoryRun {
