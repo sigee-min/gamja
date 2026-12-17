@@ -7,9 +7,9 @@ WORKDIR /source
 COPY Cargo.toml Cargo.lock ./
 COPY apps ./apps
 COPY crates ./crates
-RUN cargo build --locked --release --package gamja-gw-nfs \
-    && install -D -m 0755 target/release/gamja-gw-nfs /out/gamja-gw-nfs \
-    && strip /out/gamja-gw-nfs
+RUN cargo build --locked --release --package gamja-gateway --no-default-features --features nfs --bin gamja-gateway \
+    && install -D -m 0755 target/release/gamja-gateway /out/gamja-gateway \
+    && strip /out/gamja-gateway
 
 FROM ${RUNTIME_IMAGE} AS runtime
 RUN groupadd --gid 10001 gamja \
@@ -17,11 +17,11 @@ RUN groupadd --gid 10001 gamja \
     && install -d -o 10001 -g 10001 -m 0750 /run/gamja/pki \
     && install -d -m 0755 /etc/gamja
 ENV GLIBC_TUNABLES=glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=131072:glibc.malloc.trim_threshold=131072
-COPY --from=build /out/gamja-gw-nfs /usr/local/bin/gamja-gw-nfs
+COPY --from=build /out/gamja-gateway /usr/local/bin/gamja-gateway
 USER 10001:10001
 EXPOSE 2049 9090
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=3 \
-    CMD ["/usr/local/bin/gamja-gw-nfs", "probe", "http://127.0.0.1:9090/readyz"]
-ENTRYPOINT ["/usr/local/bin/gamja-gw-nfs"]
-CMD ["serve"]
+    CMD ["/usr/local/bin/gamja-gateway", "probe", "http://127.0.0.1:9090/readyz"]
+ENTRYPOINT ["/usr/local/bin/gamja-gateway"]
+CMD ["--role", "nfs", "serve"]

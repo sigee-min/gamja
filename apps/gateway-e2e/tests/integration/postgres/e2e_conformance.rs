@@ -14,13 +14,13 @@ use common::{
     mint_asia_sts_creds, send_rds_data_request,
 };
 use contracts::sqs::{CreateQueueReq, ReceiveMessageReq};
-use gamja_gw_rdb::{PgTlsMode, RdbGatewayConfig};
+use gamja_gateway::rdb::{PgTlsMode, RdbGatewayConfig};
 use pki::now_secs;
 use serde_json::json;
 
 #[test]
 fn sql_markers_ignore_protected_text_across_protocols() {
-    use gamja_gw_rdb::{
+    use gamja_gateway::rdb::{
         data_api::params::rewrite_named_sql,
         pgwire::sql_util::{count_positional_params, split_sql_statements},
     };
@@ -74,7 +74,7 @@ fn sql_markers_ignore_protected_text_across_protocols() {
 #[test]
 fn sql_markers_keep_binding_order_and_validate_before_parse_allocation() {
     use contracts::rdb::RdbValue;
-    use gamja_gw_rdb::{
+    use gamja_gateway::rdb::{
         data_api::{
             params::{bind_parameters, rewrite_named_sql},
             types::SqlParameter,

@@ -19,7 +19,7 @@ use contracts::{
     },
     test_support::{MemSlab, MemTable},
 };
-use gamja_gw_sqs::{
+use gamja_gateway::sqs::{
     SqsGatewayConfig,
     auth_sigv4::SigV4Verifier,
     gateway::router::{SqsGatewayApp, SqsGatewayLimits, serve_http},

@@ -261,7 +261,7 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_S3_INTERNAL_IP:-172.30.95.41}
     healthcheck:
-      test: [CMD, /usr/local/bin/gamja-gw-s3, probe, "http://127.0.0.1:9090/readyz"]
+      test: [CMD, /usr/local/bin/gamja-gateway, probe, "http://127.0.0.1:9090/readyz"]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -408,7 +408,7 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_NFS_INTERNAL_IP:-172.30.95.42}
     healthcheck:
-      test: [CMD, /usr/local/bin/gamja-gw-nfs, probe, "http://127.0.0.1:9090/readyz"]
+      test: [CMD, /usr/local/bin/gamja-gateway, probe, "http://127.0.0.1:9090/readyz"]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -449,7 +449,7 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_REGISTRY_INTERNAL_IP:-172.30.95.43}
     healthcheck:
-      test: [CMD, /usr/local/bin/gamja-gw-registry, probe, "http://127.0.0.1:9090/readyz"]
+      test: [CMD, /usr/local/bin/gamja-gateway, probe, "http://127.0.0.1:9090/readyz"]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -491,7 +491,7 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_WEBDAV_INTERNAL_IP:-172.30.95.44}
     healthcheck:
-      test: [CMD, /usr/local/bin/gamja-gw-webdav, probe, "http://127.0.0.1:9090/readyz"]
+      test: [CMD, /usr/local/bin/gamja-gateway, probe, "http://127.0.0.1:9090/readyz"]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -532,7 +532,7 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_TABLE_INTERNAL_IP:-172.30.95.45}
     healthcheck:
-      test: [CMD, /usr/local/bin/gamja-gw-table, probe, "http://127.0.0.1:9090/readyz"]
+      test: [CMD, /usr/local/bin/gamja-gateway, probe, "http://127.0.0.1:9090/readyz"]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -573,7 +573,7 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_SQS_INTERNAL_IP:-172.30.95.46}
     healthcheck:
-      test: [CMD, /usr/local/bin/gamja-gw-sqs, probe, "http://127.0.0.1:9090/readyz"]
+      test: [CMD, /usr/local/bin/gamja-gateway, probe, "http://127.0.0.1:9090/readyz"]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -622,7 +622,7 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_FUNCTION_INTERNAL_IP:-172.30.95.49}
     healthcheck:
-      test: [CMD, /usr/local/bin/gamja-gw-function, probe, "http://127.0.0.1:9090/readyz"]
+      test: [CMD, /usr/local/bin/gamja-gateway, probe, "http://127.0.0.1:9090/readyz"]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -707,7 +707,7 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_RDB_INTERNAL_IP:-172.30.95.48}
     healthcheck:
-      test: [CMD, /usr/local/bin/gamja-gw-rdb, probe, "http://127.0.0.1:9090/readyz"]
+      test: [CMD, /usr/local/bin/gamja-gateway, probe, "http://127.0.0.1:9090/readyz"]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -753,7 +753,7 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_KVSTORE_INTERNAL_IP:-172.30.95.53}
     healthcheck:
-      test: [CMD, /usr/local/bin/gamja-gw-kvstore, probe, "http://127.0.0.1:9090/readyz"]
+      test: [CMD, /usr/local/bin/gamja-gateway, probe, "http://127.0.0.1:9090/readyz"]
       interval: 10s
       timeout: 3s
       retries: 3

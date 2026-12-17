@@ -19,7 +19,7 @@ use gamja_edge::{
     router::{EdgeRole, RouterConfig},
     test_support::EdgeUnderTest,
 };
-use gamja_gw_webdav::{WebdavGatewayConfig, WebdavGatewayNode, config::BootstrapSettings};
+use gamja_gateway::webdav::{WebdavGatewayConfig, WebdavGatewayNode, config::BootstrapSettings};
 use gamja_id::{IdVaultNode, NodePhase, config::IdVaultAppConfig};
 use gateway_kit::http::test_support::ClusterTestPki;
 use http::{Method, Request, StatusCode, Version};

@@ -56,22 +56,25 @@ class DagTests(unittest.TestCase):
         console = packages["gamja-console"]["features"]
         console.update(default=["user", "admin"], user=["dep:s3"], admin=["dep:placement", "identity/scim-admin"])
         packages["auth"]["features"]["scim-admin"] = []
-        edge("gamja-gw-rdb", "dashboard", "dev")
         edge("gateway-e2e", "gamja-agent", "dev")
         for root in dag.PROTOCOL_TESTS:
             edge(root, "contracts", "dev")
         edge("kvstore", "model")
         edge("kvstore", "auth", "dev")
+        gw_features = packages["gamja-gateway"]["features"]
+        for role in dag.GATEWAY_ROLE_NORMAL:
+            gw_features[role] = []
         self.assertEqual(list(dag.violations(graph)), [])
 
-        edge("gamja-gw-rdb", "pool", "build")
+        edge("gamja-gateway", "pool", "build")
         edge("gamja-id", "gamja-controller", "dev", alias="fixture")
-        edge("gamja-gw-kvstore", "table", "dev")
         edge("s3", "gamja-console", "dev")
         edge("stack-client", "branch", "dev")
         edge("branch", "volume")
         console["user"].extend(["dep:placement", "identity/scim-admin"])
         console["admin"].append("dep:s3")
+        edge("gamja-gateway", "s3", optional=True)
+        gw_features["nfs"].append("dep:s3")
         edge("gamja-agent", "auth", "dev")
         edge("gamja-agent", "hooks", "build")
         edge("gamja", "metadata")
@@ -80,15 +83,15 @@ class DagTests(unittest.TestCase):
         edge("gamja-controller", "gamja-edge")
         edge("transport", "streaming")
         edge("streaming", "volume")
-        edge("gamja-gw-rdb", "dashboard")
+        edge("gamja-gateway", "dashboard")
         errors = "\n".join(dag.violations(graph))
-        for message in ("gamja-gw-rdb (all): forbidden pool", "gamja-id (all): forbidden gamja-controller",
-                        "gamja-gw-kvstore (all): forbidden table", "s3 (all): forbidden gamja-console",
+        for message in ("gamja-gateway (all): forbidden pool", "gamja-id (all): forbidden gamja-controller",
+                        "gamja-gateway/nfs (normal): forbidden dashboard, s3", "s3 (all): forbidden gamja-console",
                         "stack-client (all): forbidden volume", "gamja-console/user enables auth/scim-admin", "gamja-console/user enables placement",
                         "gamja-console/admin enables s3", "gamja-agent (all): forbidden auth, hooks",
                         "gamja (direct normal): forbidden metadata", "kvstore (direct normal): forbidden streaming",
                         "model (layer)", "gamja-controller (layer)", "transport (domain): forbidden volume",
-                        "gamja-gw-rdb (normal): forbidden dashboard"):
+                        "gamja-gateway/rdb (normal): forbidden dashboard"):
             self.assertIn(message, errors)
         graph["workspace_members"].remove("model")
         self.assertIn("stale layers", next(dag.violations(graph)))
@@ -99,8 +102,8 @@ class LayoutTests(unittest.TestCase):
         source = (layout.ROOT / "apps/cli/tests/integration/msa_e2e.rs").read_text()
         path = source.split("impl SiblingBin {", 1)[1].split("fn path(", 1)[1]
         arms = path.split("match self {", 1)[1].split("};", 1)[0]
-        names = re.findall(r'^\s*Self::\w+\s*=>\s*"([^"]+)",', arms, re.MULTILINE)
-        self.assertEqual(len(names), arms.count("=>"), "expected a literal for every sibling")
+        names = sorted(set(re.findall(r'=>\s*"([^"]+)",', arms)))
+        self.assertEqual(len(re.findall(r'=>\s*"([^"]+)",', arms)), arms.count("=>"), "expected a literal for every sibling")
         self.assertCountEqual(affected.SPAWN_BINARIES["gamja"], names)
 
     def test_tracked_inventory_and_release_inputs(self):
@@ -265,7 +268,7 @@ class CiScopeTest(unittest.TestCase):
             ("dashboard", "crates/dashboard/web/src/App.tsx"),
             ("id-vault", "tools/deploy/helm/templates/ingress.yaml"),
             ("gamja", "apps/website/content/docs/tables-vector-rag.mdx"),
-            ("gamja-gw-table", "apps/website/tests/rag-guide.json"),
+            ("gamja-gateway", "apps/website/tests/rag-guide.json"),
         ):
             metadata = affected.load_workspace_metadata()
             self.assertFalse(affected.ci_scope([path], metadata)["fallback"])
@@ -310,10 +313,12 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         cls.metadata = affected.load_workspace_metadata()
 
     def test_gateway_fixture_routing(self):
-        for path in ("apps/gw-rdb/src/lib.rs", "apps/gw-rdb/tests/integration/data_api_bounds.rs"):
-            scope = affected.ci_scope([path], self.metadata)
-            self.assertFalse(scope["build_ui"])
-            self.assertEqual(scope["test_packages"], ["gamja-gw-rdb"])
+        scope = affected.ci_scope(["apps/gateway/src/lib.rs"], self.metadata)
+        self.assertFalse(scope["build_ui"])
+        self.assertIn("gamja-gateway", scope["test_packages"])
+        scope = affected.ci_scope(["apps/gateway/tests/rdb/data_api_bounds.rs"], self.metadata)
+        self.assertFalse(scope["build_ui"])
+        self.assertEqual(scope["test_packages"], ["gamja-gateway"])
         scope = affected.ci_scope(["apps/gateway-e2e/tests/integration/data_gateways.rs"], self.metadata)
         self.assertTrue(scope["build_ui"])
         self.assertEqual(scope["targets"], {"gateway-e2e": ["test:integration"]})
@@ -373,18 +378,20 @@ class RealWorkspaceScopeTest(unittest.TestCase):
     def test_shared_integration_flags_do_not_select_isolated_siblings(self):
         scope = affected.ci_scope([
             "apps/console/tests/integration/ts_wire_contract.rs",
-            "apps/gw-rdb/tests/integration/data_api_plane_isolation.rs",
+            "apps/gateway/tests/rdb/data_api_plane_isolation.rs",
             "crates/auth/tests/integration/identity_flow.rs",
             "crates/function/tests/integration/aws_contract.rs",
             "crates/sqs/tests/integration/engine.rs",
         ], self.metadata)
-        packages = ["auth", "function", "gamja-console", "gamja-gw-rdb", "sqs"]
-        self.assertEqual(scope["targets"], {p: ["test:integration"] for p in packages})
+        packages = ["auth", "function", "gamja-console", "gamja-gateway", "sqs"]
+        expected = {p: ["test:integration"] for p in packages}
+        expected["gamja-gateway"] = ["test:rdb"]
+        self.assertEqual(scope["targets"], expected)
         self.assertEqual(targets.cargo_flags(scope), [
             arg for p in packages + ["workspace-hack"] for arg in ("-p", p)
         ] + ["--lib", "--tests"])
         self.assertEqual(targets.binary_filter(scope["targets"]),
-                         " | ".join(f"binary_id(={p}::integration)" for p in packages))
+                         " | ".join(f"binary_id(={p}::{'rdb' if p == 'gamja-gateway' else 'integration'})" for p in packages))
         self.assertFalse(targets.needs_sandbox(scope, packages))
 
     def test_feature_gated_auth_fixture(self):
@@ -471,7 +478,7 @@ class RealWorkspaceScopeTest(unittest.TestCase):
             ("tools/ci/deploy_release.py", ("deploy", "pipeline_tests"), ()),
             ("tools/ci/smoke_edge.sh", ("docker", "workflow", "affected_tests"), ()),
             ("apps/website/content/docs/guide.mdx", (), ()),
-            ("apps/website/content/docs/tables-vector-rag.mdx", (), ("gamja", "gamja-gw-table", "table")),
+            ("apps/website/content/docs/tables-vector-rag.mdx", (), ("gamja", "gamja-gateway", "table")),
         ):
             with self.subTest(path=path):
                 owner = affected.input_owner(path)
@@ -492,7 +499,7 @@ class RealWorkspaceScopeTest(unittest.TestCase):
             ("tools/ci/deploy_helm.py", ["helm"]),
             ("tools/deploy/components.json", ["docker", "helm"]),
             ("crates/function/src/lib.rs", ["sandbox"]),
-            ("apps/gw-function/src/main.rs", ["sandbox"]),
+            ("apps/gateway/src/main.rs", ["sandbox"]),
             ("apps/gateway-e2e/tests/function_gateways/stack_triggers.rs", ["sandbox"]),
             ("apps/gateway-e2e/tests/integration/autopilot_outbox.rs", []),
             ("apps/gateway-e2e/tests/common/stack_support.rs", ["sandbox"]),
@@ -525,13 +532,13 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         scope = affected.ci_scope(["Cargo.lock", "apps/console/src/user/branches.rs"], self.metadata)
         self.assertIn("lib", scope["targets"]["gamja-console"])
         self.assertTrue(targets.needs_sandbox(scope, ["gamja-console"]))
-        self.assertFalse(targets.needs_sandbox(scope, ["function", "gamja-gw-function"]))
+        self.assertFalse(targets.needs_sandbox(scope, ["function", "gamja-gateway"]))
 
     def test_stack_triggers_sandbox_follows_gateway_e2e_shard_on_broad_diff(self):
         scope = affected.ci_scope(["Cargo.lock", "apps/gateway-e2e/tests/function_gateways/stack_triggers.rs"], self.metadata)
         self.assertIn("test:function_gateways", scope["targets"]["gateway-e2e"])
         self.assertTrue(targets.needs_sandbox(scope, ["gateway-e2e"]))
-        self.assertFalse(targets.needs_sandbox(scope, ["function", "gamja-gw-function"]))
+        self.assertFalse(targets.needs_sandbox(scope, ["function", "gamja-gateway"]))
 
     def test_every_sandbox_worker_test_target_is_declared_in_sandbox_targets(self):
         ctor = re.compile(r"(?<!struct )(?<!impl )SandboxWorkerSpec\s*\{")
@@ -557,7 +564,7 @@ class RealWorkspaceScopeTest(unittest.TestCase):
 
     def test_fixture_mappings(self):
         for path, expected in (
-            ("apps/gw-s3/tests/suite/edge.rs", ["lib"]),
+            ("apps/gateway/tests/s3_suite/edge.rs", ["lib"]),
             ("crates/stack/tests/fixtures/shop.toml", ["test:integration"]),
             ("crates/function/tests/support/esm_tables.rs", ["test:integration"]),
             ("crates/contracts/tests/architecture/parity_guards.rs", ["test:architecture"]),

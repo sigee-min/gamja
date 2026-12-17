@@ -859,7 +859,7 @@ async fn check_cluster_binding(
 
 #[tokio::test]
 async fn native_page_allocations_do_not_scale_with_tag_count() {
-    use gamja_gw_kvstore::control_api::native::list_response;
+    use gamja_gateway::kvstore::control_api::native::list_response;
     use kvstore::{ClusterPage, KvstoreClusterRecord};
 
     for token in [None, Some("next")] {

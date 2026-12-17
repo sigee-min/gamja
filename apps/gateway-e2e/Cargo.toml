@@ -23,12 +23,7 @@ gamja-autopilot = { path = "../autopilot" }
 gamja-console = { path = "../console" }
 gamja-controller = { path = "../controller" }
 gamja-edge = { path = "../edge", features = ["test-support"] }
-gamja-gw-function = { path = "../gw-function" }
-gamja-gw-kvstore = { path = "../gw-kvstore" }
-gamja-gw-rdb = { path = "../gw-rdb", features = ["test-support"] }
-gamja-gw-s3 = { path = "../gw-s3" }
-gamja-gw-sqs = { path = "../gw-sqs" }
-gamja-gw-table = { path = "../gw-table" }
+gamja-gateway = { path = "../gateway", features = ["test-support"] }
 gamja-id = { path = "../id-vault" }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support", "http-mtls"] }
 hmac.workspace = true

@@ -26,8 +26,8 @@ use function::{
     record::AsyncInvocationEnvelope,
     store::SqsAsyncInvocationQueue,
 };
-use gamja_gw_s3::shield_auth::GatewayCredentialProvider;
-use gamja_gw_sqs::{
+use gamja_gateway::s3::shield_auth::GatewayCredentialProvider;
+use gamja_gateway::sqs::{
     auth_sigv4::SigV4Verifier,
     gateway::router::{SqsGatewayApp, SqsGatewayLimits},
 };

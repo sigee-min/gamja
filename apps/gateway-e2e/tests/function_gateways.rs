@@ -4,14 +4,14 @@
 #[path = "function_gateways/async_invoke.rs"]
 mod async_invoke;
 #[allow(dead_code)]
-#[path = "../../gw-function/tests/e2e_function/support.rs"]
+#[path = "../../gateway/tests/e2e_function/support.rs"]
 mod base_support;
 #[path = "function_gateways/cluster.rs"]
 mod cluster;
 mod common;
 #[path = "function_gateways/s3_code.rs"]
 mod s3_code;
-#[path = "../../gw-function/tests/e2e_function/schedule.rs"]
+#[path = "../../gateway/tests/e2e_function/schedule.rs"]
 mod schedule;
 #[path = "function_gateways/stack_triggers.rs"]
 mod stack_triggers;

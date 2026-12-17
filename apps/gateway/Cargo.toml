@@ -1,0 +1,254 @@
+[package]
+name = "gamja-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["s3", "sqs", "function", "rdb", "kvstore", "table", "nfs", "registry", "webdav"]
+test-support = []
+s3 = [
+    "dep:arc-swap",
+    "dep:async-trait",
+    "dep:auth",
+    "dep:base64",
+    "dep:bytes",
+    "dep:http",
+    "dep:parking_lot",
+    "dep:s3",
+    "dep:serde_json",
+    "dep:zeroize",
+    "contracts/object",
+    "contracts/control",
+    "contracts/table",
+    "contracts/sqs",
+    "gateway-kit/sigv4",
+    "gateway-kit/http-mtls",
+]
+sqs = [
+    "dep:auth",
+    "dep:base64",
+    "dep:bytes",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:parking_lot",
+    "dep:serde_json",
+    "dep:streaming",
+    "dep:url",
+    "dep:xmltree",
+    "contracts/object",
+    "contracts/sqs",
+    "contracts/table",
+    "contracts/control",
+    "gateway-kit/sigv4",
+    "gateway-kit/http-mtls",
+    "streaming/http",
+]
+function = [
+    "dep:async-trait",
+    "dep:auth",
+    "dep:bytes",
+    "dep:function",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:parking_lot",
+    "dep:serde_json",
+    "dep:streaming",
+    "dep:tokio-util",
+    "contracts/object",
+    "contracts/table",
+    "contracts/control",
+    "gateway-kit/sigv4",
+    "gateway-kit/http-mtls",
+    "streaming/http",
+    "serde_json/raw_value",
+]
+rdb = [
+    "dep:auth",
+    "dep:base64",
+    "dep:bytes",
+    "dep:getrandom",
+    "dep:hmac",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:parking_lot",
+    "dep:pki",
+    "dep:rustls",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:streaming",
+    "dep:tokio-rustls",
+    "dep:url",
+    "dep:zeroize",
+    "contracts/object",
+    "contracts/rdb",
+    "contracts/table",
+    "contracts/control",
+    "gateway-kit/sigv4",
+    "gateway-kit/http-mtls",
+    "streaming/http",
+]
+kvstore = [
+    "dep:auth",
+    "dep:bytes",
+    "dep:getrandom",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:kvstore",
+    "dep:pki",
+    "dep:rustls",
+    "dep:serde_json",
+    "dep:streaming",
+    "dep:tokio-rustls",
+    "dep:url",
+    "contracts/table",
+    "contracts/control",
+    "gateway-kit/sigv4",
+    "gateway-kit/http-mtls",
+]
+table = [
+    "dep:auth",
+    "dep:base64",
+    "dep:bytes",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:parking_lot",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:streaming",
+    "dep:zeroize",
+    "contracts/object",
+    "contracts/table",
+    "contracts/control",
+    "gateway-kit/sigv4",
+    "gateway-kit/http-mtls",
+    "streaming/http",
+]
+nfs = [
+    "dep:arc-swap",
+    "dep:blake3",
+    "dep:ipnet",
+    "dep:nfs",
+    "dep:parking_lot",
+    "contracts/files",
+    "contracts/control",
+]
+registry = [
+    "dep:async-trait",
+    "dep:auth",
+    "dep:base64",
+    "dep:http",
+    "dep:ipnet",
+    "dep:registry",
+    "dep:serde_json",
+    "dep:url",
+    "dep:zeroize",
+    "contracts/object",
+    "gateway-kit/sigv4",
+    "gateway-kit/http-mtls",
+]
+webdav = [
+    "dep:auth",
+    "dep:base64",
+    "dep:bytes",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:ipnet",
+    "dep:serde_json",
+    "dep:streaming",
+    "dep:url",
+    "dep:webdav",
+    "dep:zeroize",
+    "contracts/files",
+    "gateway-kit/authority",
+    "gateway-kit/http-mtls",
+]
+
+[lib]
+name = "gamja_gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gamja-gateway"
+path = "src/main.rs"
+
+[dependencies]
+contracts = { path = "../../crates/contracts" }
+gateway-kit = { path = "../../crates/gateway-kit" }
+model = { path = "../../crates/model" }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "rt-multi-thread", "net", "time", "signal", "sync", "macros"] }
+toml.workspace = true
+transport = { path = "../../crates/transport" }
+
+# Optional protocol crates (activated strictly by their matching role feature).
+auth = { path = "../../crates/auth", optional = true }
+function = { path = "../../crates/function", optional = true }
+kvstore = { path = "../../crates/kvstore", optional = true }
+nfs = { path = "../../crates/nfs", optional = true }
+pki = { path = "../../crates/pki", optional = true }
+registry = { path = "../../crates/registry", optional = true }
+s3 = { path = "../../crates/s3", optional = true }
+streaming = { path = "../../crates/streaming", optional = true }
+webdav = { path = "../../crates/webdav", optional = true }
+
+# Optional third-party protocol dependencies.
+arc-swap = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, features = ["http1", "http2", "server"], optional = true }
+hyper-util = { workspace = true, features = ["tokio"], optional = true }
+ipnet = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+xmltree = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+
+[dev-dependencies]
+async-trait.workspace = true
+auth = { path = "../../crates/auth", features = ["test-support"] }
+aws-sdk-dynamodbstreams.workspace = true
+aws-smithy-runtime-api.workspace = true
+base64.workspace = true
+bytes.workspace = true
+contracts = { path = "../../crates/contracts", features = ["object", "files", "rdb", "sqs", "table", "control", "test-support"] }
+gamja-edge = { path = "../edge", features = ["test-support"] }
+gamja-gateway = { path = ".", default-features = false, features = ["test-support"] }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support", "function-events"] }
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+nfs-v4.workspace = true
+onc-xdr.workspace = true
+parking_lot.workspace = true
+pki = { path = "../../crates/pki", features = ["test-support"] }
+rawzip.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+streaming = { path = "../../crates/streaming" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

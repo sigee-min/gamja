@@ -1222,7 +1222,7 @@ async fn scheduled_invocation_links_fired_and_sandbox_traces_to_signed_history()
 
 #[tokio::test]
 async fn paused_events_cannot_cross_a_function_recreation() {
-    use gamja_gw_function::gateway::{AsyncWorkerConfig, AsyncWorkerPool};
+    use gamja_gateway::function::gateway::{AsyncWorkerConfig, AsyncWorkerPool};
     let mut fixture = admission_fixture(2, "exports.handler = () => 1;").await;
     fixture
         .take_workers()

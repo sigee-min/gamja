@@ -259,7 +259,8 @@ def check_helm_function(bin_dir: Path, binaries: tuple[str, ...]):
         or pod["automountServiceAccountToken"] is not False
         or pod["securityContext"]["runAsUser"] != 10001
         or pod["securityContext"]["runAsNonRoot"] is not True
-        or container["command"] != ["/usr/local/bin/gamja-gw-function"]
+        or container["command"] != ["/usr/local/bin/gamja-gateway"]
+        or container["args"] != ["--role", "function", "serve", "/etc/gamja/gw-function.toml"]
         or container["securityContext"] != {
             "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
         }
@@ -282,11 +283,11 @@ def check_helm_function(bin_dir: Path, binaries: tuple[str, ...]):
     check_function_public_blocks(rules, {"0.0.0.0/0": FUNCTION_BLOCKED_IPV4})
 
     config = next(d["data"] for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
-    if "gamja-gw-function" in binaries:
+    if "gamja-gateway" in binaries:
         with tempfile.TemporaryDirectory(prefix="gamja-helm-function-") as d:
             cfg_path = Path(d) / "gw-function.toml"
             cfg_path.write_text(config["gw-function.toml"])
-            run([str(bin_dir / "gamja-gw-function"), "check-config", str(cfg_path)], environment=clean_gamja_env())
+            run([str(bin_dir / "gamja-gateway"), "--role", "function", "check-config", str(cfg_path)], environment=clean_gamja_env())
 
     # 3. Egress variants: operator exclusions per IP family, allowlist replacement, no public egress.
     dual_stack = render_helm_docs(

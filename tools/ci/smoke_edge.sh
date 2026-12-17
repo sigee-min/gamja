@@ -42,19 +42,14 @@ ADMIN_HTTPS_PORT="${GAMJA_SMOKE_ADMIN_HTTPS_PORT:-8445}"
 PGWIRE_PORT="${GAMJA_SMOKE_PGWIRE_PORT:-15432}"
 KVSTORE_PORT="${GAMJA_SMOKE_KVSTORE_PORT:-16379}"
 # component dir : cargo package : binary : image (matching compose.yaml's `*_IMAGE` defaults).
+# Non-gateway components build together; gateway roles build individually with isolated features.
 COMPONENTS=(cli:gamja:gamja:gamja-cli:local controller:gamja-controller:gamja-controller:gamja-controller:local
   agent:gamja-agent:gamja-agent:gamja-agent:local
   console-user:gamja-console:gamja-console-user:gamja-console-user:local
   console-admin:gamja-console:gamja-console-admin:gamja-console-admin:local
-  gw-s3:gamja-gw-s3:gamja-gw-s3:gamja-gw-s3:local edge:gamja-edge:gamja-edge:gamja-edge:local
-  gw-nfs:gamja-gw-nfs:gamja-gw-nfs:gamja-gw-nfs:local
-  gw-registry:gamja-gw-registry:gamja-gw-registry:gamja-gw-registry:local
-  gw-webdav:gamja-gw-webdav:gamja-gw-webdav:gamja-gw-webdav:local
-  gw-table:gamja-gw-table:gamja-gw-table:gamja-gw-table:local gw-sqs:gamja-gw-sqs:gamja-gw-sqs:gamja-gw-sqs:local
-  gw-function:gamja-gw-function:gamja-gw-function:gamja-gw-function:local
-  gw-rdb:gamja-gw-rdb:gamja-gw-rdb:gamja-gw-rdb:local
-  gw-kvstore:gamja-gw-kvstore:gamja-gw-kvstore:gamja-gw-kvstore:local
+  edge:gamja-edge:gamja-edge:gamja-edge:local
   id-vault:gamja-id:gamja-id:gamja-id:local)
+GATEWAY_ROLES=(s3 nfs registry webdav table sqs function rdb kvstore)
 
 log() { printf '[smoke-edge] %s\n' "$*" >&2; }
 fail() { log "FAIL: $*"; exit 1; }
@@ -164,6 +159,28 @@ build_images() {
     ' "${DOCKER_DIR}/${comp}/Dockerfile" >"${ctx}/Dockerfile"
     docker build --quiet -t "${image}" "${ctx}" >/dev/null
     log "image ${image}"
+  done
+  for role in "${GATEWAY_ROLES[@]}"; do
+    comp="gw-${role}"
+    image="gamja-${comp}:local"
+    docker run --rm --user "$(id -u):$(id -g)" \
+      -v "${ROOT}:/source:ro" -v "${TARGET_DIR}:/target" \
+      -v "${CARGO_HOME_DIR}:/cargo-home" \
+      -e CARGO_HOME=/cargo-home -e HOME=/cargo-home -e CARGO_TARGET_DIR=/target \
+      -w /source "${toolchain}" \
+      cargo build --locked --profile ci-smoke --package gamja-gateway --no-default-features --features "${role}" --bin gamja-gateway
+    ctx="${WORK}/img-${comp}"
+    mkdir -p "${ctx}"
+    cp "${TARGET_DIR}/ci-smoke/gamja-gateway" "${ctx}/gamja-gateway"
+    awk -v bin="gamja-gateway" '
+      /^FROM .* AS toolchain$/ { skip=1; next }
+      /^FROM .* AS build$/ { print "FROM scratch AS build"; print "COPY " bin " /out/" bin; skip=1; next }
+      /^FROM .* AS runtime$/ { skip=0 }
+      /^FROM .* AS web-build$/ { skip=1; next }
+      !skip { print }
+    ' "${DOCKER_DIR}/${comp}/Dockerfile" >"${ctx}/Dockerfile"
+    docker build --quiet -t "${image}" "${ctx}" >/dev/null
+    log "image ${image} (isolated feature: ${role})"
   done
 }
 

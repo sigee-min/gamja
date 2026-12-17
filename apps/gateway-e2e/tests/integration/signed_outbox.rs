@@ -21,7 +21,7 @@ async fn signed_s3_publications_deliver_configured_function_events() -> Result<(
         agent::{AgentAdmin, OnlineGcRequest},
         slab::SlabPort,
     };
-    use gamja_gw_s3::{S3GatewayConfig, S3GatewayNode};
+    use gamja_gateway::s3::{S3GatewayConfig, S3GatewayNode};
     use gateway_kit::http::{
         PeerRole,
         test_support::{ClusterTestPki, SignedCall, h2_send, signed_h2_request},

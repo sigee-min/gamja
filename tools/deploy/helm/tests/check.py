@@ -143,32 +143,32 @@ def validate_msa_configs(bin_dir: Path, selected: tuple[str, ...], docs):
     """Run selected standalone MSA binaries' real `check-config` against rendered ConfigMap files."""
     data = config_map(docs)
     binary_for_file = {
-        "agent.toml": "gamja-agent",
-        "console.toml": ("gamja-console-user", "gamja-console-admin"),
-        "gw-s3.toml": "gamja-gw-s3",
-        "gw-nfs.toml": "gamja-gw-nfs",
-        "gw-registry.toml": "gamja-gw-registry",
-        "gw-webdav.toml": "gamja-gw-webdav",
-        "gw-table.toml": "gamja-gw-table",
-        "gw-sqs.toml": "gamja-gw-sqs",
-        "gw-function.toml": "gamja-gw-function",
-        "gw-rdb.toml": "gamja-gw-rdb",
-        "gw-kvstore.toml": "gamja-gw-kvstore",
-        "id-vault.toml": "gamja-id",
+        "agent.toml": (("gamja-agent", ()),),
+        "console.toml": (("gamja-console-user", ()), ("gamja-console-admin", ())),
+        "gw-s3.toml": (("gamja-gateway", ("--role", "s3")),),
+        "gw-nfs.toml": (("gamja-gateway", ("--role", "nfs")),),
+        "gw-registry.toml": (("gamja-gateway", ("--role", "registry")),),
+        "gw-webdav.toml": (("gamja-gateway", ("--role", "webdav")),),
+        "gw-table.toml": (("gamja-gateway", ("--role", "table")),),
+        "gw-sqs.toml": (("gamja-gateway", ("--role", "sqs")),),
+        "gw-function.toml": (("gamja-gateway", ("--role", "function")),),
+        "gw-rdb.toml": (("gamja-gateway", ("--role", "rdb")),),
+        "gw-kvstore.toml": (("gamja-gateway", ("--role", "kvstore")),),
+        "id-vault.toml": (("gamja-id", ()),),
     }
     env = clean_gamja_env()
     with tempfile.TemporaryDirectory(prefix="gamja-msa-cfg-") as directory:
         for filename, content in data.items():
-            binaries = binary_for_file.get(filename)
-            if not binaries:
+            entries = binary_for_file.get(filename)
+            if not entries:
                 continue
-            chosen = [b for b in ((binaries,) if isinstance(binaries, str) else binaries) if b in selected]
+            chosen = [(b, args) for b, args in entries if b in selected]
             if not chosen:
                 continue
             path = Path(directory) / filename
             path.write_text(content)
-            for binary_name in chosen:
-                result = run([str(bin_dir / binary_name), "check-config", str(path)], env=env)
+            for binary_name, extra_args in chosen:
+                result = run([str(bin_dir / binary_name), *extra_args, "check-config", str(path)], env=env)
                 assert "valid" in result.stdout.lower(), (binary_name, result.stdout)
                 if filename == "agent.toml":
                     assert "no device was opened or formatted" in result.stdout.lower()
@@ -1782,8 +1782,8 @@ def check_gateway_templates():
         assert pod_spec["securityContext"]["runAsUser"] == 10001
         assert pod_spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
         c = pod_spec["containers"][0]
-        assert c["command"] == [f"/usr/local/bin/gamja-{comp}"]
-        assert c["args"] == ["serve", f"/etc/gamja/{comp}.toml"]
+        assert c["command"] == ["/usr/local/bin/gamja-gateway"]
+        assert c["args"] == ["--role", comp.removeprefix("gw-"), "serve", f"/etc/gamja/{comp}.toml"]
         assert [(p["name"], p["containerPort"]) for p in c["ports"]] == ports
         assert [(p["name"], p["port"]) for p in svc["spec"]["ports"]] == ports
         assert c["startupProbe"]["periodSeconds"] == 3 and c["startupProbe"]["failureThreshold"] == 20

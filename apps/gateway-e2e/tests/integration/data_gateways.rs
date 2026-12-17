@@ -15,9 +15,9 @@ use contracts::{
     table::PlatformTableClient,
 };
 use gamja_edge::{config::UpstreamTarget, router::EdgeRole, test_support::EdgeUnderTest};
-use gamja_gw_s3::{S3GatewayConfig, S3GatewayNode};
-use gamja_gw_sqs::{SqsGatewayConfig, SqsGatewayNode};
-use gamja_gw_table::{TableGatewayConfig, TableGatewayNode};
+use gamja_gateway::s3::{S3GatewayConfig, S3GatewayNode};
+use gamja_gateway::sqs::{SqsGatewayConfig, SqsGatewayNode};
+use gamja_gateway::table::{TableGatewayConfig, TableGatewayNode};
 use gateway_kit::http::PeerRole;
 use model::time::{Clock, now_ms};
 use parking_lot::Mutex;
@@ -383,7 +383,7 @@ pki_dir={pki_agent:?}"
     let state = registry_server.client.clone();
     if restart.is_none() && standalone.is_none() {
         let tls = pki.tls_slot(PeerRole::Edge, "edge-control")?;
-        let mut cfg = gamja_gw_kvstore::KvGatewayConfig {
+        let mut cfg = gamja_gateway::kvstore::KvGatewayConfig {
             api_bind: bind,
             public_endpoint_host: "127.0.0.1".into(),
             public_endpoint_port: 6379,
@@ -1260,7 +1260,7 @@ deletionPolicy="retain"
 }
 
 async fn kv_lifecycle(
-    cfg: gamja_gw_kvstore::KvGatewayConfig,
+    cfg: gamja_gateway::kvstore::KvGatewayConfig,
     tls: gateway_kit::http::ClusterTlsSlot,
     clock: Arc<FixtureTime>,
     caller: Arc<Caller>,
@@ -1275,7 +1275,7 @@ tls=false
 tags={tier="session"}
 deletionPolicy="delete"
 "#;
-    let gateway = gamja_gw_kvstore::KvGatewayNode::start_with_clock(cfg, clock).await?;
+    let gateway = gamja_gateway::kvstore::KvGatewayNode::start_with_clock(cfg, clock).await?;
     let edge = EdgeUnderTest::start_with_router(
         EdgeRole::Control,
         tls,
