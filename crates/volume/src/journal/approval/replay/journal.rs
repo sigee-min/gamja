@@ -400,6 +400,15 @@ impl ApprovalJournal {
         self.lanes[lane].inject_proof_write_failure();
     }
 
+    /// First cause retained by this owner, independent of caller-facing errors.
+    pub fn journal_failure(&self) -> Option<&crate::journal::JournalFailure> {
+        self.lanes[0].sync.first_failure.get()
+    }
+
+    pub fn require_healthy(&self) -> Result<()> {
+        self.healthy()
+    }
+
     pub(in crate::journal::approval) fn healthy(&self) -> Result<()> {
         if self.store().is_fenced() {
             return Err(crate::transaction::fenced());

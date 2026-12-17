@@ -154,7 +154,79 @@ pub(in crate::transaction) fn retain_row(inner: &Inner, key: &[u8], value: &[u8]
     Ok(Row { key, value, lease })
 }
 
-pub(super) fn reserve_scan_lease(inner: &Inner, limit: usize) -> Result<Lease> {
+pub(in crate::transaction) fn validate_scan_bounds(
+    prefix: &[u8],
+    cursor: Option<&[u8]>,
+    opposite: Bound<&[u8]>,
+    limit: usize,
+    err_msg: &'static str,
+) -> Result<()> {
+    let opposite_key = match opposite {
+        Bound::Included(key) | Bound::Excluded(key) => Some(key),
+        Bound::Unbounded => None,
+    };
+    if limit == 0
+        || limit > tree::MAX_SCAN
+        || prefix.len() > tree::MAX_KEY_BYTES
+        || cursor.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
+        || opposite_key.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
+    {
+        return Err(Error::InvalidArgument(err_msg.into()));
+    }
+    Ok(())
+}
+
+/// Merge an overlay iterator with a stored-row source into `entries`.
+/// Returns `Ok(true)` if `entries.len() == limit` and a buffered overlay or stored item remains.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::transaction) fn merge_scan_rows<'a, S>(
+    inner: &Inner,
+    mut overlay_iter: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    mut next_stored: impl FnMut() -> Result<Option<S>>,
+    stored_key: impl Fn(&S) -> &[u8],
+    mut materialize_stored: impl FnMut(S) -> Result<Row>,
+    reverse: bool,
+    limit: usize,
+    max_result_bytes: usize,
+    lease: &mut Lease,
+    entries: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<bool> {
+    let mut overlay_next = overlay_iter.next();
+    let mut stored: Option<S> = None;
+    while entries.len() < limit {
+        if stored.is_none() {
+            stored = next_stored()?;
+        }
+        let row = match (overlay_next, stored.take()) {
+            (Some((key, value)), Some(base)) => {
+                let take_overlay = if reverse {
+                    key > stored_key(&base)
+                } else {
+                    key < stored_key(&base)
+                };
+                if take_overlay {
+                    stored = Some(base);
+                    let row = retain_row(inner, key, value)?;
+                    overlay_next = overlay_iter.next();
+                    row
+                } else {
+                    materialize_stored(base)?
+                }
+            }
+            (Some((key, value)), None) => {
+                let row = retain_row(inner, key, value)?;
+                overlay_next = overlay_iter.next();
+                row
+            }
+            (None, Some(base)) => materialize_stored(base)?,
+            (None, None) => break,
+        };
+        push_scan_row(lease, entries, row, max_result_bytes)?;
+    }
+    Ok(entries.len() == limit && (overlay_next.is_some() || stored.is_some()))
+}
+
+pub(in crate::transaction) fn reserve_scan_lease(inner: &Inner, limit: usize) -> Result<Lease> {
     let base = size_of::<tree::ScanPage>()
         + limit * size_of::<(Vec<u8>, Vec<u8>)>()
         + tree::MAX_KEY_BYTES
@@ -181,7 +253,7 @@ pub(super) fn push_scan_row(
     Ok(())
 }
 
-pub(super) fn finalize_scan(
+pub(in crate::transaction) fn finalize_scan(
     mut lease: Lease,
     entries: Vec<(Vec<u8>, Vec<u8>)>,
     more: bool,
@@ -246,20 +318,13 @@ impl Snapshot {
         if staged.is_empty() {
             return fetch(cursor);
         }
-        let opposite_key = match opposite {
-            Bound::Included(key) | Bound::Excluded(key) => Some(key),
-            Bound::Unbounded => None,
-        };
-        if limit == 0
-            || limit > tree::MAX_SCAN
-            || prefix.len() > tree::MAX_KEY_BYTES
-            || cursor.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
-            || opposite_key.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
-        {
-            return Err(Error::InvalidArgument(
-                "invalid overlay scan bound/limit".into(),
-            ));
-        }
+        validate_scan_bounds(
+            prefix,
+            cursor,
+            opposite,
+            limit,
+            "invalid overlay scan bound/limit",
+        )?;
         self.check_pin()?;
         if is_bounded_range_empty(prefix, cursor, opposite, reverse) {
             return fetch(cursor);
@@ -275,7 +340,7 @@ impl Snapshot {
         let mut staged_range = staged.range::<[u8], _>(bounds);
         drop(successor);
         drop(bounds_memory);
-        let mut staged_live = std::iter::from_fn(|| {
+        let staged_live = std::iter::from_fn(|| {
             loop {
                 let row = if reverse {
                     staged_range.next_back()
@@ -283,13 +348,12 @@ impl Snapshot {
                     staged_range.next()
                 };
                 match row {
-                    Some((key, Some(value))) => return Some((key, value)),
+                    Some((key, Some(value))) => return Some((key.as_slice(), value.as_slice())),
                     Some((_, None)) => continue,
                     None => return None,
                 }
             }
         });
-        let mut staged_next = staged_live.next();
         let mut source = StagedScanSource {
             inner: &self.inner,
             staged,
@@ -298,38 +362,19 @@ impl Snapshot {
             initial_cursor: cursor,
             fetch,
         };
-        let mut stored = None;
-        while entries.len() < limit {
-            if stored.is_none() {
-                stored = source.next_row()?;
-            }
-            let row = match (staged_next, stored.take()) {
-                (Some((key, value)), Some(base)) => {
-                    let take_staged = if reverse {
-                        key.as_slice() > base.key()
-                    } else {
-                        key.as_slice() < base.key()
-                    };
-                    if take_staged {
-                        stored = Some(base);
-                        staged_next = staged_live.next();
-                        retain_row(&self.inner, key, value)?
-                    } else {
-                        base
-                    }
-                }
-                (Some((key, value)), None) => {
-                    staged_next = staged_live.next();
-                    retain_row(&self.inner, key, value)?
-                }
-                (None, Some(base)) => base,
-                (None, None) => break,
-            };
-            push_scan_row(&mut lease, &mut entries, row, max_result_bytes)?;
-        }
-        let more = entries.len() == limit
-            && (staged_next.is_some() || stored.is_some() || source.has_more());
-        drop(stored);
+        let already_more = merge_scan_rows(
+            &self.inner,
+            staged_live,
+            || source.next_row(),
+            Row::key,
+            Ok,
+            reverse,
+            limit,
+            max_result_bytes,
+            &mut lease,
+            &mut entries,
+        )?;
+        let more = already_more || (entries.len() == limit && source.has_more());
         drop(source);
         finalize_scan(lease, entries, more, max_result_bytes)
     }

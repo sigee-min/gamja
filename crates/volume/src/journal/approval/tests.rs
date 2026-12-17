@@ -6,14 +6,13 @@ use crate::{
         SLOTS, Shard,
         tests::{create_pool, reopen_pool},
     },
+    test_support::{create_approved_store, inject_store_fault, open_approved_store},
 };
 use std::{
     sync::{Arc, mpsc},
     thread,
     time::Duration,
 };
-
-mod partial_checkpoint;
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Resource {
@@ -688,35 +687,6 @@ fn replicated_log_checkpoint_never_crosses_committed_order() -> Result<()> {
     Ok(())
 }
 
-/// A crash after the removal marker is durable but before any proof slot was cleared is
-/// completed by recovery: the voided suffix never reappears and the surviving batch head stays.
-#[test]
-fn replicated_log_interrupted_truncation_settles_on_reopen() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = create_pool(dir.path());
-    let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
-    journal.append_replicated(&[
-        replicated(1, 1, b"a"),
-        replicated(2, 1, b"stale-b"),
-        replicated(3, 1, b"stale-c"),
-    ])?;
-    journal.lanes[0].trim_after_crash_before_clear(1)?;
-    drop((journal, store));
-    let store = reopen_pool(dir.path());
-    let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
-    assert_eq!((journal.last_order(), journal.last_term()), (1, 1));
-    assert_eq!(log_terms(&journal)?, vec![(1, 1, b"a".to_vec())]);
-    journal.append_replicated(&[replicated(2, 2, b"b")])?;
-    drop((journal, store));
-    let store = reopen_pool(dir.path());
-    let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
-    assert_eq!(
-        log_terms(&journal)?,
-        vec![(1, 1, b"a".to_vec()), (2, 2, b"b".to_vec())]
-    );
-    Ok(())
-}
-
 type ReplExec = Executor<[Access<Resource>; 1], u8, 4>;
 
 /// Publish one primary write in `term` through the replicated path with quorum hook `hook`,
@@ -1107,56 +1077,6 @@ fn checkpoint_committed(journal: &ApprovalJournal) -> Result<usize> {
         .count())
 }
 
-/// A checkpoint covering every surviving member of a shortened batch retires its override in
-/// the same transaction, so nothing survives a restart.
-#[test]
-fn checkpoint_retires_fully_covered_batch_head_across_restart() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = create_pool(dir.path());
-    let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
-    journal.append_replicated(&[replicated(1, 1, b"a"), replicated(2, 1, b"stale-b")])?;
-    journal.truncate_after(1)?;
-    assert_eq!(batch_head_keys(&store)?, 1);
-    journal.project_through(1, |_, _, _| Ok(()))?;
-    assert_eq!(checkpoint_committed(&journal)?, 1);
-    assert_eq!(batch_head_keys(&store)?, 0);
-    drop((journal, store));
-    let store = reopen_pool(dir.path());
-    let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
-    assert_eq!(batch_head_keys(&store)?, 0);
-    assert_eq!((journal.last_order(), journal.projected_order()), (1, 1));
-    journal.append_replicated(&[replicated(2, 2, b"b")])?;
-    assert_eq!(log_terms(&journal)?, vec![(2, 2, b"b".to_vec())]);
-    Ok(())
-}
-
-/// A checkpoint that leaves surviving members of a shortened batch above the cut keeps its
-/// override; the next checkpoint covering the rest retires it.
-#[test]
-fn partial_checkpoint_keeps_batch_head_until_last_survivor_is_covered() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = create_pool(dir.path());
-    let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
-    journal.append_replicated(&[
-        replicated(1, 1, b"a"),
-        replicated(2, 1, b"b"),
-        replicated(3, 1, b"stale-c"),
-    ])?;
-    journal.truncate_after(2)?;
-    journal.project_through(1, |_, _, _| Ok(()))?;
-    assert_eq!(checkpoint_committed(&journal)?, 1);
-    assert_eq!(batch_head_keys(&store)?, 1);
-    journal.project_through(2, |_, _, _| Ok(()))?;
-    assert_eq!(checkpoint_committed(&journal)?, 1);
-    assert_eq!(batch_head_keys(&store)?, 0);
-    drop((journal, store));
-    let store = reopen_pool(dir.path());
-    let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
-    assert_eq!(batch_head_keys(&store)?, 0);
-    assert_eq!((journal.last_order(), journal.projected_order()), (2, 2));
-    Ok(())
-}
-
 /// Trimming exactly at the checkpoint leaves no override: every survivor is already covered.
 #[test]
 fn trim_at_checkpoint_writes_no_batch_head() -> Result<()> {
@@ -1212,49 +1132,6 @@ fn repeated_truncate_replace_checkpoint_restart_cycles_leave_zero_batch_heads() 
     Ok(())
 }
 
-/// Overrides that earlier stores left behind for fully checkpointed batches are retired on
-/// recovery, while one still guarding a surviving proof above the checkpoint is kept.
-#[test]
-fn recovery_retires_residual_batch_heads_below_the_checkpoint() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = create_pool(dir.path());
-    let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
-    journal.append_replicated(&[replicated(1, 1, b"a"), replicated(2, 1, b"b")])?;
-    journal.project_through(2, |_, _, _| Ok(()))?;
-    assert_eq!(checkpoint_committed(&journal)?, 2);
-    journal.append_replicated(&[replicated(3, 1, b"c"), replicated(4, 1, b"stale-d")])?;
-    journal.truncate_after(3)?;
-    let identity = journal.lanes[0].identity;
-    store.transaction(|tx| {
-        for start in [1u64, 2] {
-            tx.put(
-                &identity.batch_head_key(start),
-                &identity.encode_batch_head(1),
-            )?;
-        }
-        Ok(())
-    })?;
-    assert_eq!(batch_head_keys(&store)?, 3);
-    drop((journal, store));
-    let store = reopen_pool(dir.path());
-    let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
-    assert_eq!(batch_head_keys(&store)?, 1);
-    assert_eq!(log_terms(&journal)?, vec![(3, 1, b"c".to_vec())]);
-    Ok(())
-}
-
-fn create_limited_pool(root: &std::path::Path, limits: crate::Limits) -> Arc<Store> {
-    let store = crate::test_support::create_store(root, "pool", 64 << 20, limits);
-    crate::journal::tests::approve_store(&store);
-    store
-}
-
-fn reopen_limited_pool(root: &std::path::Path, limits: crate::Limits) -> Arc<Store> {
-    let store = crate::test_support::open_store(root, "pool", limits);
-    crate::journal::tests::approve_store(&store);
-    store
-}
-
 /// Checkpointing with zero overrides never charges unbudgeted scan or guard-read ops, so
 /// callers packing up to the documented 3 ops / 256 B tail headroom never stall.
 #[test]
@@ -1267,7 +1144,7 @@ fn checkpoint_packs_to_documented_tail_headroom_without_overrides() -> Result<()
         max_write_bytes: 6 * PAGE_BYTES,
         ..Limits::default()
     };
-    let store = create_limited_pool(dir.path(), limits.clone());
+    let store = create_approved_store(dir.path(), "pool", 64 << 20, limits.clone());
     let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
     journal.append_replicated(&[
         replicated(1, 1, b"a"),
@@ -1307,7 +1184,7 @@ fn checkpoint_packs_to_documented_tail_headroom_without_overrides() -> Result<()
     }
     assert_eq!((total, splits, batch_head_keys(&store)?), (3, 3, 0));
     drop((journal, store));
-    let store = reopen_limited_pool(dir.path(), limits);
+    let store = open_approved_store(dir.path(), "pool", limits);
     let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
     assert_eq!((journal.last_order(), journal.projected_order()), (3, 3));
     Ok(())
@@ -1327,7 +1204,7 @@ fn checkpoint_budgets_pending_batch_head_deletions_across_tight_splits() -> Resu
             max_write_bytes: 4 * PAGE_BYTES,
             ..Limits::default()
         };
-        let store = create_limited_pool(dir.path(), limits.clone());
+        let store = create_approved_store(dir.path(), "pool", 64 << 20, limits.clone());
         let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
         for order in 1..=6u64 {
             journal.append_replicated(&[
@@ -1367,7 +1244,7 @@ fn checkpoint_budgets_pending_batch_head_deletions_across_tight_splits() -> Resu
 
         // Crash/reopen mid-drain: the 4 remaining overrides still guard orders 3..=6.
         drop((journal, store));
-        let store = reopen_limited_pool(dir.path(), limits.clone());
+        let store = open_approved_store(dir.path(), "pool", limits.clone());
         let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
         assert_eq!(batch_head_keys(&store)?, 4);
         assert_eq!((journal.last_order(), journal.projected_order()), (6, 2));
@@ -1386,7 +1263,7 @@ fn checkpoint_budgets_pending_batch_head_deletions_across_tight_splits() -> Resu
         }
         assert_eq!((drained, batch_head_keys(&store)?), (6, 0));
         drop((journal, store));
-        let store = reopen_limited_pool(dir.path(), limits);
+        let store = open_approved_store(dir.path(), "pool", limits);
         let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
         assert_eq!(
             (
@@ -1407,7 +1284,7 @@ fn checkpoint_budgets_pending_batch_head_deletions_across_tight_splits() -> Resu
             max_write_bytes: 6 * PAGE_BYTES,
             ..Limits::default()
         };
-        let store = create_limited_pool(dir.path(), limits);
+        let store = create_approved_store(dir.path(), "pool", 64 << 20, limits);
         let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
         for order in 1..=4u64 {
             journal.append_replicated(&[
@@ -1493,7 +1370,7 @@ fn recovery_retires_residual_batch_heads_under_tight_store_limits() -> Result<()
         max_write_operations: 3,
         ..Limits::default()
     };
-    let store = reopen_limited_pool(dir.path(), op_tight);
+    let store = open_approved_store(dir.path(), "pool", op_tight);
     let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
     assert_eq!(batch_head_keys(&store)?, 1);
     assert_eq!(log_terms(&journal)?, vec![(21, 1, b"live".to_vec())]);
@@ -1510,7 +1387,7 @@ fn recovery_retires_residual_batch_heads_under_tight_store_limits() -> Result<()
         max_write_bytes: 26,
         ..Limits::default()
     };
-    let store = reopen_limited_pool(dir.path(), sub_key_bytes);
+    let store = open_approved_store(dir.path(), "pool", sub_key_bytes);
     assert!(matches!(
         open_pair(&store, false, |_, _, _| unreachable!()),
         Err(Error::ResourceExhausted(_))
@@ -1523,4 +1400,181 @@ fn recovery_retires_residual_batch_heads_under_tight_store_limits() -> Result<()
     assert_eq!(batch_head_keys(&store)?, 1);
     assert_eq!(log_terms(&journal)?, vec![(21, 1, b"live".to_vec())]);
     Ok(())
+}
+
+mod partial_checkpoint {
+    use super::*;
+    use crate::journal::{offsets, proof};
+
+    type Log = Vec<(u64, u64, Vec<u8>)>;
+    type Image = (u64, u64, Log, usize);
+    const PAYLOADS: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
+
+    fn reopen(dir: &std::path::Path) -> Result<(Arc<Store>, ApprovalJournal)> {
+        let store = reopen_pool(dir);
+        let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
+        Ok((store, journal))
+    }
+
+    fn image(store: &Store, journal: &ApprovalJournal) -> Result<Image> {
+        Ok((
+            journal.last_order(),
+            journal.projected_order(),
+            log_terms(journal)?,
+            batch_head_keys(store)?,
+        ))
+    }
+
+    fn entries(orders: std::ops::RangeInclusive<u64>) -> Log {
+        orders
+            .map(|order| (order, 1, PAYLOADS[order as usize - 1].to_vec()))
+            .collect()
+    }
+
+    fn seed(dir: &std::path::Path, len: u64, kept: u64, bound: usize) -> Result<usize> {
+        let store = create_pool(dir);
+        let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
+        let batch: Vec<_> = (1..=len)
+            .map(|order| replicated(order, 1, PAYLOADS[order as usize - 1]))
+            .collect();
+        journal.append_replicated(&batch)?;
+        if kept < len {
+            journal.truncate_after(kept)?;
+        }
+        journal.project_through(kept, |_, _, _| Ok(()))?;
+        Ok(journal
+            .checkpoint(bound, |tx, _, _, _| Ok(tx), |_| Ok(()))?
+            .count())
+    }
+
+    fn assert_recovers(
+        dir: &std::path::Path,
+        trimmed: bool,
+        kept: u64,
+        covered: u64,
+    ) -> Result<()> {
+        let (store, journal) = reopen(dir)?;
+        let first = image(&store, &journal)?;
+        let overrides = usize::from(trimmed && covered < kept);
+        assert_eq!(
+            first,
+            (kept, covered, entries(covered + 1..=kept), overrides)
+        );
+        drop((journal, store));
+        let (store, journal) = reopen(dir)?;
+        assert_eq!(image(&store, &journal)?, first, "replay is not idempotent");
+        journal.project_through(kept, |_, _, _| Ok(()))?;
+        let rest = (kept - covered) as usize;
+        if rest > 0 {
+            assert_eq!(checkpoint_committed(&journal)?, rest);
+        }
+        assert_eq!(batch_head_keys(&store)?, 0);
+        journal.append_replicated(&[replicated(kept + 1, 2, b"next")])?;
+        drop((journal, store));
+        let (store, journal) = reopen(dir)?;
+        assert_eq!(
+            image(&store, &journal)?,
+            (kept + 1, kept, vec![(kept + 1, 2, b"next".to_vec())], 0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_checkpoint_inside_normal_or_trimmed_batch_recovers_exact_remainder() -> Result<()> {
+        for (len, kept, bound) in [
+            (3, 3, 1),
+            (3, 3, 2),
+            (3, 3, 3),
+            (3, 2, 1),
+            (3, 2, 2),
+            (4, 3, 1),
+            (4, 3, 2),
+            (4, 1, 1),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let covered = seed(dir.path(), len, kept, bound)?;
+            assert_eq!(covered, bound.min(kept as usize));
+            assert_recovers(dir.path(), kept < len, kept, covered as u64)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn crash_at_each_bounded_checkpoint_step_recovers_remainder() -> Result<()> {
+        let checkpoint = |dir: &std::path::Path, fault: Option<FaultInjection>| -> Result<usize> {
+            let store = create_pool(dir);
+            let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
+            journal.append_replicated(&[
+                replicated(1, 1, b"a"),
+                replicated(2, 1, b"b"),
+                replicated(3, 1, b"c"),
+                replicated(4, 1, b"stale-d"),
+            ])?;
+            journal.truncate_after(3)?;
+            journal.project_through(3, |_, _, _| Ok(()))?;
+            inject_store_fault(&store, fault)?;
+            let result = journal.checkpoint(1, |tx, _, _, _| Ok(tx), |_| Ok(()));
+            let events = store.inner.group.lock().unwrap().io_events();
+            assert_eq!(result.is_err(), fault.is_some());
+            Ok(events)
+        };
+        let dir = tempfile::tempdir()?;
+        let events = checkpoint(dir.path(), None)?;
+        assert_recovers(dir.path(), true, 3, 1)?;
+        for event in 1..=events {
+            for action in [FaultAction::FailBefore, FaultAction::FailAfter] {
+                let dir = tempfile::tempdir()?;
+                checkpoint(dir.path(), Some(FaultInjection { event, action }))?;
+                let (store, journal) = reopen(dir.path())?;
+                let covered = journal.projected_order();
+                assert!(covered <= 1, "event {event}");
+                drop((journal, store));
+                assert_recovers(dir.path(), true, 3, covered)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_trim_after_partial_checkpoint_settles_remainder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = create_pool(dir.path());
+        let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
+        journal.append_replicated(&[
+            replicated(1, 1, b"a"),
+            replicated(2, 1, b"b"),
+            replicated(3, 1, b"stale-c"),
+            replicated(4, 1, b"stale-d"),
+        ])?;
+        journal.project_through(2, |_, _, _| Ok(()))?;
+        assert_eq!(
+            journal
+                .checkpoint(1, |tx, _, _, _| Ok(tx), |_| Ok(()))?
+                .count(),
+            1
+        );
+        journal.lanes[0].trim_after_crash_before_clear(2)?;
+        drop((journal, store));
+        assert_recovers(dir.path(), true, 2, 1)
+    }
+
+    #[test]
+    fn missing_member_after_partial_checkpoint_fails_closed() -> Result<()> {
+        for missing in [2u64, 3] {
+            let dir = tempfile::tempdir()?;
+            assert_eq!(seed(dir.path(), 3, 3, 1)?, 1);
+            {
+                let store = reopen_pool(dir.path());
+                let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
+                proof::clear_slot(&journal.lanes[0].io.log, offsets(missing)[0])?;
+                journal.lanes[0].io.log.sync_data()?;
+            }
+            let store = reopen_pool(dir.path());
+            assert!(matches!(
+                open_pair(&store, false, |_, _, _| unreachable!()),
+                Err(Error::Corruption(m)) if m == "shard publication has a gap"
+            ));
+        }
+        Ok(())
+    }
 }

@@ -32,6 +32,23 @@ impl<'a> Access<'a> {
             inventory: &d.inventory,
         }
     }
+
+    pub(in crate::device) fn snapshot(d: &'a ReadDevice, epoch: u64) -> Self {
+        Self {
+            file: &d.file,
+            header: &d.header,
+            capacity: d.capacity,
+            tail: d.tail,
+            cache: &d.cache,
+            bank: d.bank,
+            free_cursor: d.free_cursor,
+            data: d.data.as_ref(),
+            metadata: d.metadata.as_ref(),
+            epoch,
+            bank_digest: d.bank_digest,
+            inventory: &d.inventory,
+        }
+    }
 }
 
 pub(in crate::device) fn validate_range(

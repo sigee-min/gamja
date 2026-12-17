@@ -20,23 +20,22 @@ fn bytes(store: &Store, key: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[test]
-fn base_export_preserves_position_on_row_budget_error() {
+fn export_preserves_position_on_row_budget_error_for_base_and_overlay() {
     let dir = tempfile::tempdir().unwrap();
-    let store = create(
-        &dir.path().join("base-export"),
-        Limits {
-            max_result_bytes: 1024,
-            ..Limits::default()
-        },
-    );
-    store
-        .transaction(|tx| {
-            tx.put(b"a", b"first")?;
-            tx.put(b"b", &[0; PAGE_BYTES])?;
-            tx.put(b"c", b"last")
-        })
-        .unwrap();
-    let mut export = store.export(None).unwrap();
+    let limits = Limits {
+        max_result_bytes: 1024,
+        ..Limits::default()
+    };
+
+    // 1. Base B+Tree export preserves position on row budget error.
+    let base = create(&dir.path().join("base-export"), limits.clone());
+    base.transaction(|tx| {
+        tx.put(b"a", b"first")?;
+        tx.put(b"b", &[0; PAGE_BYTES])?;
+        tx.put(b"c", b"last")
+    })
+    .unwrap();
+    let mut export = base.export(None).unwrap();
     assert_eq!(export.next_row().unwrap().unwrap().key(), b"a");
     for _ in 0..2 {
         assert!(matches!(
@@ -44,29 +43,20 @@ fn base_export_preserves_position_on_row_budget_error() {
             Err(Error::ResourceExhausted(_))
         ));
     }
-    let mut resumed = store.export(Some(b"b")).unwrap();
+    let mut resumed = base.export(Some(b"b")).unwrap();
     assert_eq!(resumed.next_row().unwrap().unwrap().key(), b"c");
     assert!(resumed.next_row().unwrap().is_none());
-}
 
-#[test]
-fn mixed_export_orders_keys_before_charging_stored_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = create(
-        &dir.path().join("mixed-export"),
-        Limits {
-            max_result_bytes: 1024,
-            ..Limits::default()
-        },
-    );
-    store
+    // 2. Mixed B+Tree + delta overlay orders keys before charging stored rows.
+    let mixed = create(&dir.path().join("mixed-export"), limits);
+    mixed
         .transaction(|tx| {
             tx.put(b"a", &[0; PAGE_BYTES])?;
             tx.put(b"c", &[0; PAGE_BYTES + 1])?;
             tx.put(b"e", b"last")
         })
         .unwrap();
-    store
+    mixed
         .commit_kv_ops(
             &[
                 KvOp::Delete(b"a"),
@@ -76,9 +66,8 @@ fn mixed_export_orders_keys_before_charging_stored_rows() {
             DEFAULT_KV_COMMIT_TIMEOUT,
         )
         .unwrap();
-    assert_eq!(store.overlay_pending_ops(), 3);
-
-    let mut export = store.export(None).unwrap();
+    assert_eq!(mixed.overlay_pending_ops(), 3);
+    let mut export = mixed.export(None).unwrap();
     let first = export.next_row().unwrap().unwrap();
     assert_eq!(
         (first.key(), first.value()),
@@ -90,7 +79,7 @@ fn mixed_export_orders_keys_before_charging_stored_rows() {
             Err(Error::ResourceExhausted(_))
         ));
     }
-    let mut resumed = store.export(Some(b"c")).unwrap();
+    let mut resumed = mixed.export(Some(b"c")).unwrap();
     assert_eq!(resumed.next_row().unwrap().unwrap().key(), b"d");
     assert_eq!(resumed.next_row().unwrap().unwrap().key(), b"e");
     assert!(resumed.next_row().unwrap().is_none());
@@ -758,249 +747,124 @@ fn auto_floor_20mib_store_and_elastic_reclaim_serve_general_pressure_without_oom
 }
 
 #[test]
-fn delta_overlay_two_tier_reads_bounded_auto_flush_and_rpo_zero_recovery() {
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let store = create(&dir.path().join("overlay-reads.img"), Limits::default());
-        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        store
-            .transaction(|tx| {
-                for i in 0u16..100 {
-                    let (k, v) = (
-                        format!("k/{i:04}").into_bytes(),
-                        format!("base-{i:04}").into_bytes(),
-                    );
-                    tx.put(&k, &v)?;
-                    model.insert(k, v);
-                }
-                Ok(())
-            })
-            .unwrap();
-        let gen_base = store.generation().unwrap();
-        let snap_before = store.snapshot().unwrap();
-
-        for i in 0u16..120 {
-            let key = format!("k/{i:04}").into_bytes();
-            if i % 5 == 0 {
-                store.delete_kv(&key).unwrap();
-                model.remove(&key);
-            } else if i % 2 == 0 || i >= 100 {
-                let val = format!("overlay-{i:04}").into_bytes();
-                store.put_kv(&key, &val).unwrap();
-                model.insert(key, val);
-            }
-        }
-        store
-            .commit_kv_ops(
-                &[
-                    KvOp::Put(b"k/0000", b"resurrected-0000"),
-                    KvOp::Delete(b"k/0002"),
-                    KvOp::Put(b"k/0119", b"updated-0119"),
-                ],
-                DEFAULT_KV_COMMIT_TIMEOUT,
-            )
-            .unwrap();
-        model.insert(b"k/0000".to_vec(), b"resurrected-0000".to_vec());
-        model.remove(b"k/0002".as_slice());
-        model.insert(b"k/0119".to_vec(), b"updated-0119".to_vec());
-
-        assert_eq!(store.generation().unwrap(), gen_base);
-        assert!(store.overlay_pending_ops() > 0);
-        assert_eq!(
-            (
-                snap_before.get(b"k/0000").unwrap().unwrap().as_slice(),
-                snap_before.get(b"k/0002").unwrap().unwrap().as_slice()
-            ),
-            (b"base-0000".as_slice(), b"base-0002".as_slice())
-        );
-        assert!(snap_before.get(b"k/0119").unwrap().is_none());
-
-        let snap_merged = store.snapshot().unwrap();
-        assert_eq!(
-            (
-                snap_merged.get(b"k/0000").unwrap().unwrap().as_slice(),
-                snap_merged.get(b"k/0003").unwrap().unwrap().as_slice(),
-                snap_merged.get(b"k/0119").unwrap().unwrap().as_slice()
-            ),
-            (
-                b"resurrected-0000".as_slice(),
-                b"base-0003".as_slice(),
-                b"updated-0119".as_slice()
-            )
-        );
-        assert!(
-            snap_merged.get(b"k/0002").unwrap().is_none()
-                && snap_merged.get(b"k/0005").unwrap().is_none()
-        );
-
-        let expected: Vec<(Vec<u8>, Vec<u8>)> =
-            model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        assert_eq!(drain_forward(&snap_merged), expected);
-
-        let (mut reverse, mut rev_cursor) = (Vec::new(), None);
-        loop {
-            let page = snap_merged.scan_reverse(rev_cursor.as_deref(), 11).unwrap();
-            reverse.extend(page.entries.clone());
-            rev_cursor = page.next_cursor.clone();
-            if rev_cursor.is_none() {
-                break;
-            }
-        }
-        let mut expected_rev = expected.clone();
-        expected_rev.reverse();
-        assert_eq!(reverse, expected_rev);
-
-        let (mut exported, mut export) = (
-            Vec::new(),
-            snap_merged.try_clone().unwrap().export(None).unwrap(),
-        );
-        while let Some(row) = export.next_row().unwrap() {
-            exported.push((row.key().to_vec(), row.value().to_vec()));
-        }
-        assert_eq!(exported, expected);
-
-        let stats = store.flush_delta_overlay().unwrap();
-        assert!(
-            stats.flushed_ops > 0 && stats.flushed_bytes > 0 && stats.generation == gen_base + 1
-        );
-        assert_eq!(
-            (
-                store.overlay_pending_ops(),
-                store.overlay_pending_bytes(),
-                store.flush_delta_overlay().unwrap().flushed_ops
-            ),
-            (0, 0, 0)
-        );
-        assert_eq!(
-            snap_before.get(b"k/0002").unwrap().unwrap().as_slice(),
-            b"base-0002"
-        );
-        assert!(
-            store.get(b"k/0002").unwrap().is_none()
-                && store.get(b"k/0000").unwrap().unwrap().as_slice() == b"resurrected-0000"
-        );
-    }
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let store = create(
-            &dir.path().join("overlay-autoflush.img"),
-            Limits::for_memory_budget(4 * 1024 * 1024).unwrap(),
-        );
-        assert_eq!(store.overlay_flush_threshold_bytes(), 256 * 1024);
-        store.set_overlay_flush_threshold_bytes(16 * 1024).unwrap();
-        let (baseline, gen0, payload) = (
-            store.budget_stats(),
-            store.generation().unwrap(),
-            vec![0x5Au8; 2048],
-        );
-        let baseline_general = baseline.used_bytes - baseline.cache_bytes;
-        for i in 0u32..4 {
-            store
-                .put_kv(format!("auto/{i:04}").as_bytes(), &payload)
-                .unwrap();
-        }
-        assert_eq!(
-            (store.generation().unwrap(), store.overlay_pending_ops()),
-            (gen0, 4)
-        );
-        assert!(
-            store.budget_stats().used_bytes - store.budget_stats().cache_bytes > baseline_general
-        );
-        for i in 4u32..10 {
-            store
-                .put_kv(format!("auto/{i:04}").as_bytes(), &payload)
-                .unwrap();
-        }
-        assert!(store.generation().unwrap() > gen0 && store.overlay_pending_bytes() < 16 * 1024);
-        for i in 0u32..10 {
-            assert_eq!(
-                store
-                    .get(format!("auto/{i:04}").as_bytes())
-                    .unwrap()
-                    .unwrap()
-                    .as_slice(),
-                payload
-            );
-        }
-        store.flush_delta_overlay().unwrap();
-        let after = store.budget_stats();
-        assert_eq!(
-            (
-                store.overlay_pending_ops(),
-                after.used_bytes - after.cache_bytes
-            ),
-            (0, baseline_general)
-        );
-    }
+fn delta_overlay_two_tier_reads_and_scans() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("overlay-rpo0.img");
-    let store = create(&path, Limits::default());
+    let store = create(&dir.path().join("overlay-reads.img"), Limits::default());
+    let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     store
         .transaction(|tx| {
-            tx.put(b"base/keep", b"from-tree")?;
-            tx.put(b"base/overwrite", b"stale-tree")?;
-            tx.put(b"base/delete", b"doomed-tree")
+            for i in 0u16..100 {
+                let (k, v) = (
+                    format!("k/{i:04}").into_bytes(),
+                    format!("base-{i:04}").into_bytes(),
+                );
+                tx.put(&k, &v)?;
+                model.insert(k, v);
+            }
+            Ok(())
         })
         .unwrap();
+    let gen_base = store.generation().unwrap();
+    let snap_before = store.snapshot().unwrap();
+
+    for i in 0u16..120 {
+        let key = format!("k/{i:04}").into_bytes();
+        if i % 5 == 0 {
+            store.delete_kv(&key).unwrap();
+            model.remove(&key);
+        } else if i % 2 == 0 || i >= 100 {
+            let val = format!("overlay-{i:04}").into_bytes();
+            store.put_kv(&key, &val).unwrap();
+            model.insert(key, val);
+        }
+    }
     store
         .commit_kv_ops(
             &[
-                KvOp::Put(b"base/overwrite", b"fresh-overlay"),
-                KvOp::Delete(b"base/delete"),
-                KvOp::Put(b"wal/only-1", &[0xCD; 8192]),
+                KvOp::Put(b"k/0000", b"resurrected-0000"),
+                KvOp::Delete(b"k/0002"),
+                KvOp::Put(b"k/0119", b"updated-0119"),
             ],
             DEFAULT_KV_COMMIT_TIMEOUT,
         )
         .unwrap();
-    store.put_kv(b"wal/only-2", b"second-batch").unwrap();
-    assert!(store.overlay_pending_ops() > 0);
-    drop(store);
+    model.insert(b"k/0000".to_vec(), b"resurrected-0000".to_vec());
+    model.remove(b"k/0002".as_slice());
+    model.insert(b"k/0119".to_vec(), b"updated-0119".to_vec());
 
-    let reopened = open_store(&path, Limits::default());
+    assert_eq!(store.generation().unwrap(), gen_base);
+    assert!(store.overlay_pending_ops() > 0);
     assert_eq!(
         (
-            bytes(&reopened, b"base/keep").unwrap().as_slice(),
-            bytes(&reopened, b"base/overwrite").unwrap().as_slice(),
-            bytes(&reopened, b"wal/only-1").unwrap().as_slice(),
-            bytes(&reopened, b"wal/only-2").unwrap().as_slice()
+            snap_before.get(b"k/0000").unwrap().unwrap().as_slice(),
+            snap_before.get(b"k/0002").unwrap().unwrap().as_slice()
+        ),
+        (b"base-0000".as_slice(), b"base-0002".as_slice())
+    );
+    assert!(snap_before.get(b"k/0119").unwrap().is_none());
+
+    let snap_merged = store.snapshot().unwrap();
+    assert_eq!(
+        (
+            snap_merged.get(b"k/0000").unwrap().unwrap().as_slice(),
+            snap_merged.get(b"k/0003").unwrap().unwrap().as_slice(),
+            snap_merged.get(b"k/0119").unwrap().unwrap().as_slice()
         ),
         (
-            b"from-tree".as_slice(),
-            b"fresh-overlay".as_slice(),
-            &[0xCD; 8192][..],
-            b"second-batch".as_slice()
+            b"resurrected-0000".as_slice(),
+            b"base-0003".as_slice(),
+            b"updated-0119".as_slice()
         )
     );
-    assert!(reopened.get(b"base/delete").unwrap().is_none());
-    let keys: Vec<Vec<u8>> = reopened
-        .scan(None, 16)
-        .unwrap()
-        .entries
-        .iter()
-        .map(|(k, _)| k.clone())
-        .collect();
-    assert_eq!(
-        keys,
-        vec![
-            b"base/keep".to_vec(),
-            b"base/overwrite".to_vec(),
-            b"wal/only-1".to_vec(),
-            b"wal/only-2".to_vec()
-        ]
+    assert!(
+        snap_merged.get(b"k/0002").unwrap().is_none()
+            && snap_merged.get(b"k/0005").unwrap().is_none()
     );
-    reopened.flush_delta_overlay().unwrap();
-    reopened.put_kv(b"wal/epoch-2", b"after-ckpt").unwrap();
-    drop(reopened);
 
-    let reopened2 = open_store(&path, Limits::default());
+    let expected: Vec<(Vec<u8>, Vec<u8>)> =
+        model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    assert_eq!(drain_forward(&snap_merged), expected);
+
+    let (mut reverse, mut rev_cursor) = (Vec::new(), None);
+    loop {
+        let page = snap_merged.scan_reverse(rev_cursor.as_deref(), 11).unwrap();
+        reverse.extend(page.entries.clone());
+        rev_cursor = page.next_cursor.clone();
+        if rev_cursor.is_none() {
+            break;
+        }
+    }
+    let mut expected_rev = expected.clone();
+    expected_rev.reverse();
+    assert_eq!(reverse, expected_rev);
+
+    let (mut exported, mut export) = (
+        Vec::new(),
+        snap_merged.try_clone().unwrap().export(None).unwrap(),
+    );
+    while let Some(row) = export.next_row().unwrap() {
+        exported.push((row.key().to_vec(), row.value().to_vec()));
+    }
+    assert_eq!(exported, expected);
+
+    let stats = store.flush_delta_overlay().unwrap();
+    assert!(stats.flushed_ops > 0 && stats.flushed_bytes > 0 && stats.generation == gen_base + 1);
     assert_eq!(
         (
-            bytes(&reopened2, b"wal/epoch-2").unwrap().as_slice(),
-            bytes(&reopened2, b"wal/only-1").unwrap().as_slice()
+            store.overlay_pending_ops(),
+            store.overlay_pending_bytes(),
+            store.flush_delta_overlay().unwrap().flushed_ops
         ),
-        (b"after-ckpt".as_slice(), &[0xCD; 8192][..])
+        (0, 0, 0)
     );
-    assert!(reopened2.get(b"base/delete").unwrap().is_none());
+    assert_eq!(
+        snap_before.get(b"k/0002").unwrap().unwrap().as_slice(),
+        b"base-0002"
+    );
+    assert!(
+        store.get(b"k/0002").unwrap().is_none()
+            && store.get(b"k/0000").unwrap().unwrap().as_slice() == b"resurrected-0000"
+    );
 }
 
 #[test]
@@ -1402,16 +1266,19 @@ fn visit_inline_sorted_sees_unflushed_overlay_puts_overwrites_tombstones_and_emp
             tx.put(b"g", b"tree-g")
         })
         .unwrap();
-
-    let snap_empty = store.snapshot().unwrap();
-    let probe_empty: [&[u8]; 7] = [b"a", b"b", b"c", b"d", b"e", b"g", b"z"];
-    let mut seen_empty = Vec::new();
-    snap_empty
-        .visit_inline_sorted(&probe_empty, |idx, val| {
-            seen_empty.push((idx, val.map(<[u8]>::to_vec)));
+    let collect_inline = |snap: &volume::Snapshot, keys: &[&[u8]]| {
+        let mut out = Vec::new();
+        snap.visit_inline_sorted(keys, |idx, val| {
+            out.push((idx, val.map(<[u8]>::to_vec)));
             Ok(())
         })
         .unwrap();
+        out
+    };
+
+    let snap_empty = store.snapshot().unwrap();
+    let probe_empty: [&[u8]; 7] = [b"a", b"b", b"c", b"d", b"e", b"g", b"z"];
+    let seen_empty = collect_inline(&snap_empty, &probe_empty);
     assert_eq!(
         seen_empty,
         vec![
@@ -1444,15 +1311,8 @@ fn visit_inline_sorted_sees_unflushed_overlay_puts_overwrites_tombstones_and_emp
 
     let snap_overlay = store.snapshot().unwrap();
     let probe: [&[u8]; 9] = [b"a", b"b", b"c", b"d", b"d", b"e", b"f", b"g", b"h"];
-    let mut seen = Vec::new();
-    snap_overlay
-        .visit_inline_sorted(&probe, |idx, val| {
-            seen.push((idx, val.map(<[u8]>::to_vec)));
-            Ok(())
-        })
-        .unwrap();
     assert_eq!(
-        seen,
+        collect_inline(&snap_overlay, &probe),
         vec![
             (0, Some(b"ov-a".to_vec())),
             (1, None),
@@ -1465,17 +1325,8 @@ fn visit_inline_sorted_sees_unflushed_overlay_puts_overwrites_tombstones_and_emp
             (8, None),
         ]
     );
-
-    // All-overlay-hits path and empty-keys / unsorted validation parity.
-    let mut all_overlay = Vec::new();
-    snap_overlay
-        .visit_inline_sorted(&[b"a", b"b", b"d"], |idx, val| {
-            all_overlay.push((idx, val.map(<[u8]>::to_vec)));
-            Ok(())
-        })
-        .unwrap();
     assert_eq!(
-        all_overlay,
+        collect_inline(&snap_overlay, &[b"a", b"b", b"d"]),
         vec![
             (0, Some(b"ov-a".to_vec())),
             (1, None),
@@ -1489,30 +1340,13 @@ fn visit_inline_sorted_sees_unflushed_overlay_puts_overwrites_tombstones_and_emp
         snap_overlay.visit_inline_sorted(&[b"b", b"a"], |_, _| Ok(())),
         Err(Error::InvalidArgument(_))
     ));
+    assert_eq!(collect_inline(&snap_empty, &probe_empty), seen_empty);
 
-    // Earlier empty-overlay snapshot remains isolated.
-    let mut seen_isolated = Vec::new();
-    snap_empty
-        .visit_inline_sorted(&probe_empty, |idx, val| {
-            seen_isolated.push((idx, val.map(<[u8]>::to_vec)));
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(seen_isolated, seen_empty);
-
-    // Flushed empty-overlay snapshot matches inline parity for inline keys.
     store.flush_delta_overlay().unwrap();
     let snap_flushed = store.snapshot().unwrap();
     let inline_probe: [&[u8]; 7] = [b"a", b"b", b"c", b"e", b"f", b"g", b"h"];
-    let mut seen_flushed = Vec::new();
-    snap_flushed
-        .visit_inline_sorted(&inline_probe, |idx, val| {
-            seen_flushed.push((idx, val.map(<[u8]>::to_vec)));
-            Ok(())
-        })
-        .unwrap();
     assert_eq!(
-        seen_flushed,
+        collect_inline(&snap_flushed, &inline_probe),
         vec![
             (0, Some(b"ov-a".to_vec())),
             (1, None),

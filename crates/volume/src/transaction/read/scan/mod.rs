@@ -4,8 +4,8 @@ mod merge;
 #[cfg(any(test, feature = "test-fast-sync"))]
 pub use cursor::overlay_row_materializations;
 pub(in crate::transaction) use cursor::{
-    bounded_overlay_bounds, is_bounded_range_empty, materialize_candidate, reserve_raw_scan_row,
-    retain_row,
+    bounded_overlay_bounds, finalize_scan, is_bounded_range_empty, materialize_candidate,
+    merge_scan_rows, reserve_raw_scan_row, reserve_scan_lease, retain_row, validate_scan_bounds,
 };
 pub(in crate::transaction) use merge::{collect_scan, collect_scan_prefix};
 
