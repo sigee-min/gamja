@@ -4,7 +4,7 @@ use crate::{
     server::{
         MemoryReserve, ResponseBody, ServerState, dispatch::RpcRequest, limits, reply_error, work,
     },
-    wire::{self, Decoder, files as files_wire},
+    wire::{self, Decoder, Encoder, files as files_wire},
 };
 use contracts::files::{FilesError, FilesPort, MAX_WRITE_GROUP_OPS, WriteOp};
 use hyper::Response;
@@ -96,7 +96,7 @@ pub(in crate::server) async fn read(
         if cmd != files_wire::CMD_READ {
             return Err(Error::InvalidArgument("invalid files read command".into()));
         }
-        let req: files_wire::ReadReq = files_wire::decode_json_payload(&mut d)?;
+        let req: files_wire::ReadReq = d.json_request()?;
         d.finish()?;
         if req.length > state.config.max_stream_bytes
             || req.offset.checked_add(req.length).is_none()
@@ -173,13 +173,12 @@ fn handle_files_write(
     let (cmd, mut d) = Decoder::request(&hdr_bytes)?;
     match cmd {
         files_wire::CMD_WRITE => {
-            let hdr: files_wire::WriteHeader = files_wire::decode_json_payload(&mut d)?;
+            let hdr: files_wire::WriteHeader = d.json_request()?;
             d.finish()?;
             handle_write_command(port, hdr, input, max_stream, memory_reserve)
         }
         files_wire::CMD_WRITE_GROUP => {
-            let headers: Vec<files_wire::WriteGroupItemHeader> =
-                files_wire::decode_json_payload(&mut d)?;
+            let headers: Vec<files_wire::WriteGroupItemHeader> = d.json_request()?;
             d.finish()?;
             handle_write_group_command(port, headers, input, max_stream, memory_reserve)
         }
@@ -235,7 +234,7 @@ fn handle_write_command(
                 "files write exceeds RPC server limit",
             )?;
             let res = port.write(inode, offset, &data).map(|n| n as u64);
-            files_wire::encode_files_result(res)
+            Encoder::json_response(&res)
         }
         files_wire::WriteHeader::WriteChecked {
             inode,
@@ -254,7 +253,7 @@ fn handle_write_command(
             let res = port
                 .write_checked(inode, generation, change, offset, &data)
                 .map(|n| n as u64);
-            files_wire::encode_files_result(res)
+            Encoder::json_response(&res)
         }
         files_wire::WriteHeader::ReplaceFile {
             parent,
@@ -273,7 +272,7 @@ fn handle_write_command(
                 properties.as_deref(),
                 &mut bounded,
             );
-            files_wire::write_result_from_attributes(res)
+            Encoder::json_response(&res)
         }
     }
 }
@@ -323,13 +322,10 @@ fn handle_write_group_command(
         });
     }
     ensure_eof(input)?;
-    let reply = match port.write_group(&ops) {
-        Ok(counts) => files_wire::WireWriteGroupResult::Ok { counts },
-        Err(error) => files_wire::WireWriteGroupResult::Err { error },
-    };
+    let reply = port.write_group(&ops);
     drop(ops);
     drop(mem_leases);
-    files_wire::encode_json_response(&reply)
+    Encoder::json_response(&reply)
 }
 
 fn ensure_eof(input: &mut dyn Read) -> Result<()> {

@@ -2,8 +2,8 @@
 //! credit flow control for `GJRPC01` connections.
 
 use super::frame::{CREDIT_UNIT_BYTES, QosTier, opcode};
-use crate::server::{MemoryReserve, routes};
-use crate::wire::{self, agent as agent_wire};
+use crate::server::{MemoryReserve, agent as agent_srv, routes};
+use crate::wire;
 use model::{CachePadded, Error, Result};
 use parking_lot::Mutex;
 #[cfg(test)]
@@ -32,18 +32,11 @@ pub fn tier_for_route(path: &str) -> QosTier {
 /// Inspects `/v1/agent/admin` command bytes so term-promotion / step-down / node-state
 /// execute at `P0`, whereas background GC / reconcile / segment-seal / capacity run at `P2`.
 pub fn tier_for_request(path: &str, wire_prefix: &[u8]) -> QosTier {
-    if path == agent_wire::PATH_ADMIN
+    if path == agent_srv::PATH_ADMIN
         && wire_prefix.len() >= wire::REQUEST_MAGIC.len() + 3
         && &wire_prefix[..wire::REQUEST_MAGIC.len()] == wire::REQUEST_MAGIC
     {
-        let cmd = wire_prefix[wire::REQUEST_MAGIC.len() + 2];
-        return match cmd {
-            agent_wire::CMD_TRIGGER_ONLINE_GC
-            | agent_wire::CMD_TRIGGER_RECONCILE
-            | agent_wire::CMD_SEAL_SEGMENT
-            | agent_wire::CMD_ANALYZE_CAPACITY => QosTier::P2,
-            _ => QosTier::P0,
-        };
+        return agent_srv::admin_qos(wire_prefix[wire::REQUEST_MAGIC.len() + 2]);
     }
     tier_for_route(path)
 }

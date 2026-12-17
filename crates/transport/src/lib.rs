@@ -37,8 +37,8 @@ pub use bootstrap::{
 pub use client::{
     AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlockAdminClient, BlockClient,
     CatalogClient, ClientConfig, CloneCapabilities, DirectPeerPool, DirectoryFetcher, FilesClient,
-    ObjectClient, PooledAgentClient, PooledCatalogClient, PooledFilesClient, PooledObjectClient,
-    PooledTableClient, RdbPeerClient, SlabAppendItem, SlabClient, SqsRpcClient, TableClient,
+    ObjectClient, PooledTableClient, RdbPeerClient, SlabAppendItem, SlabClient, SqsRpcClient,
+    TableClient,
 };
 pub use control::{
     ADOPT_PLATFORM_TABLES_PATH, AdoptPlatformTablesReply, AdoptPlatformTablesRequest,

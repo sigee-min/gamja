@@ -1,21 +1,16 @@
 //! Remote `contracts::agent::AgentAdmin` client over `/v1/agent/{status,telemetry,admin}`.
 
-use super::{ClientConfig, Connection};
-use crate::wire::agent as agent_wire;
-use contracts::{
-    agent::{
-        AgentAdmin, AgentStatus, AgentTelemetry, CapacityAnalysisDto, DeviceOpOutcome,
-        DeviceOpRequest, NodeState, NodeStateRequest, OnlineGcReport, OnlineGcRequest,
-        PromoteTermReply, PromoteTermRequest, SealSegmentReport, SealSegmentRequest, StepDownReply,
-        StepDownRequest,
-    },
-    replication::{ReconcileReport, ReplicationStatus},
+use super::{AgentPool, ClientConfig, Connection, Target};
+use crate::{
+    server::agent::{PATH_ADMIN, PATH_STATUS, PATH_TELEMETRY, for_each_agent_op},
+    wire::Encoder,
 };
+use contracts::agent::AgentAdmin;
 use model::Result;
 
 #[derive(Clone)]
 pub struct AgentClient {
-    connection: Connection,
+    target: Target,
 }
 
 impl AgentClient {
@@ -41,106 +36,71 @@ impl AgentClient {
     }
 
     pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self { connection }
+        Self {
+            target: Target::Direct(connection),
+        }
+    }
+
+    pub(crate) fn from_pool(pool: AgentPool) -> Self {
+        Self {
+            target: Target::Pooled(pool),
+        }
     }
 
     /// Returns `true` when `self` and `other` share the same underlying keep-alive transport.
     pub fn shares_connection(&self, other: &Self) -> bool {
-        self.connection.shares_transport(&other.connection)
+        match (self.target.primary(), other.target.primary()) {
+            (Ok(a), Ok(b)) => a.shares_transport(&b),
+            _ => false,
+        }
     }
 }
 
-impl AgentAdmin for AgentClient {
-    fn status(&self) -> Result<AgentStatus> {
-        self.connection.message(
-            agent_wire::PATH_STATUS,
-            agent_wire::encode_empty_request(agent_wire::CMD_STATUS),
-            agent_wire::decode_json_response,
-        )
-    }
-
-    fn telemetry(&self) -> Result<AgentTelemetry> {
-        self.connection.message(
-            agent_wire::PATH_TELEMETRY,
-            agent_wire::encode_empty_request(agent_wire::CMD_TELEMETRY),
-            agent_wire::decode_json_response,
-        )
-    }
-
-    fn replication_status(&self) -> Result<Option<ReplicationStatus>> {
-        self.connection.message(
-            agent_wire::PATH_TELEMETRY,
-            agent_wire::encode_empty_request(agent_wire::CMD_REPLICATION_STATUS),
-            agent_wire::decode_json_response,
-        )
-    }
-
-    fn trigger_online_gc(&self, request: OnlineGcRequest) -> Result<OnlineGcReport> {
-        request.validate()?;
-        self.connection.message(
-            agent_wire::PATH_ADMIN,
-            agent_wire::encode_json_request(agent_wire::CMD_TRIGGER_ONLINE_GC, &request)?,
-            agent_wire::decode_json_response,
-        )
-    }
-
-    fn trigger_reconcile(&self) -> Result<ReconcileReport> {
-        self.connection.message(
-            agent_wire::PATH_ADMIN,
-            agent_wire::encode_empty_request(agent_wire::CMD_TRIGGER_RECONCILE),
-            agent_wire::decode_json_response,
-        )
-    }
-
-    fn set_node_state(&self, request: NodeStateRequest) -> Result<NodeState> {
-        request.validate()?;
-        self.connection.message(
-            agent_wire::PATH_ADMIN,
-            agent_wire::encode_json_request(agent_wire::CMD_SET_NODE_STATE, &request)?,
-            agent_wire::decode_json_response,
-        )
-    }
-
-    fn planned_step_down(&self, request: StepDownRequest) -> Result<StepDownReply> {
-        request.validate()?;
-        self.connection.message(
-            agent_wire::PATH_ADMIN,
-            agent_wire::encode_json_request(agent_wire::CMD_PLANNED_STEP_DOWN, &request)?,
-            agent_wire::decode_json_response,
-        )
-    }
-
-    fn promote_term(&self, request: PromoteTermRequest) -> Result<PromoteTermReply> {
-        request.validate()?;
-        self.connection.message(
-            agent_wire::PATH_ADMIN,
-            agent_wire::encode_json_request(agent_wire::CMD_PROMOTE_TERM, &request)?,
-            agent_wire::decode_json_response,
-        )
-    }
-
-    fn seal_segment(&self, request: SealSegmentRequest) -> Result<SealSegmentReport> {
-        request.validate()?;
-        self.connection.message(
-            agent_wire::PATH_ADMIN,
-            agent_wire::encode_json_request(agent_wire::CMD_SEAL_SEGMENT, &request)?,
-            agent_wire::decode_json_response,
-        )
-    }
-
-    fn analyze_capacity(&self) -> Result<CapacityAnalysisDto> {
-        self.connection.message(
-            agent_wire::PATH_ADMIN,
-            agent_wire::encode_empty_request(agent_wire::CMD_ANALYZE_CAPACITY),
-            agent_wire::decode_json_response,
-        )
-    }
-
-    fn device_op(&self, request: DeviceOpRequest) -> Result<DeviceOpOutcome> {
-        self.connection.message(
-            agent_wire::PATH_ADMIN,
-            agent_wire::encode_json_request(agent_wire::CMD_DEVICE_OP, &request)?,
-            agent_wire::decode_json_response,
-        )
-    }
+macro_rules! impl_agent_client_one {
+    ($cmd:literal, $fn:ident, empty => $resp:ty) => {
+        fn $fn(&self) -> Result<$resp> {
+            self.target
+                .primary()?
+                .message(PATH_ADMIN, Encoder::request($cmd), |d| d.json_response())
+        }
+    };
+    ($cmd:literal, $fn:ident, raw $req:ty => $resp:ty) => {
+        fn $fn(&self, request: $req) -> Result<$resp> {
+            self.target.primary()?.message(
+                PATH_ADMIN,
+                Encoder::json_request($cmd, &request)?,
+                |d| d.json_response(),
+            )
+        }
+    };
+    ($cmd:literal, $fn:ident, validated $req:ty => $resp:ty) => {
+        fn $fn(&self, request: $req) -> Result<$resp> {
+            request.validate()?;
+            self.target.primary()?.message(
+                PATH_ADMIN,
+                Encoder::json_request($cmd, &request)?,
+                |d| d.json_response(),
+            )
+        }
+    };
 }
+
+macro_rules! impl_agent_client {
+    (
+        readonly { $( $ro_cmd:literal, $ro_fn:ident, $ro_path:ident, $( $ro_route:ident )|* => $ro_resp:ty; )* }
+        admin { $( $ad_cmd:literal, $ad_fn:ident, $ad_qos:ident, $ad_class:ident, $ad_mode:ident $( $ad_req:ty )? => $ad_resp:ty; )* }
+    ) => {
+        impl AgentAdmin for AgentClient {
+            $(
+                fn $ro_fn(&self) -> Result<$ro_resp> {
+                    self.target
+                        .primary()?
+                        .message($ro_path, Encoder::request($ro_cmd), |d| d.json_response())
+                }
+            )*
+            $( impl_agent_client_one!($ad_cmd, $ad_fn, $ad_mode $( $ad_req )? => $ad_resp); )*
+        }
+    };
+}
+
+for_each_agent_op!(impl_agent_client);

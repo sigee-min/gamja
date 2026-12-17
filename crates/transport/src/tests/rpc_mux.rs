@@ -155,7 +155,7 @@ fn qos_preemption_slow_consumer_isolation_and_stream_caps() -> Result<()> {
         .unwrap()
     };
     for i in 1..=5u32 {
-        let h2 = enc_h(crate::wire::agent::PATH_TELEMETRY);
+        let h2 = enc_h(crate::server::agent::PATH_TELEMETRY);
         sched.push(
             QosTier::P2,
             (

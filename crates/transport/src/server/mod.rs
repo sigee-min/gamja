@@ -1,7 +1,7 @@
-mod agent;
+pub(crate) mod agent;
 pub(crate) mod auth;
 mod block;
-mod catalog;
+pub(crate) mod catalog;
 mod config;
 pub(crate) mod dispatch;
 mod files;

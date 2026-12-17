@@ -2,6 +2,9 @@ use super::{
     MAX_MESSAGE, MAX_STRING, REQUEST_MAGIC, RESPONSE_MAGIC, RESPONSE_PREFIX_BYTES, VERSION,
 };
 use model::{ChunkId, DatasetId, Error, ObjectCondition, ObjectVersion, Result};
+use serde::{Serialize, de::DeserializeOwned};
+
+pub(crate) const MAX_JSON_PAYLOAD: usize = MAX_MESSAGE - 32;
 
 pub(crate) struct Encoder {
     bytes: Vec<u8>,
@@ -119,6 +122,37 @@ impl Encoder {
                 self.bytes.extend_from_slice(&version.0)
             }
         }
+    }
+    pub fn json_request<T: Serialize>(command: u8, payload: &T) -> Result<Self> {
+        let json = serde_json::to_vec(payload)
+            .map_err(|_| Error::InvalidArgument("failed to encode RPC JSON request".into()))?;
+        if json.len() > MAX_JSON_PAYLOAD {
+            return Err(Error::InvalidArgument(
+                "RPC JSON request exceeds limit".into(),
+            ));
+        }
+        let mut enc = Self::request(command);
+        enc.u32(model::binary::checked_u32_len(
+            json.len(),
+            "RPC JSON request",
+        )?);
+        enc.raw_slice(&json);
+        Ok(enc)
+    }
+    pub fn json_response<T: Serialize>(payload: &T) -> Result<Vec<u8>> {
+        let json = serde_json::to_vec(payload).map_err(Error::backend)?;
+        if json.len() > MAX_JSON_PAYLOAD {
+            return Err(Error::ResourceExhausted(
+                "RPC JSON response exceeds limit".into(),
+            ));
+        }
+        let mut enc = Self::response();
+        enc.u32(model::binary::checked_u32_len(
+            json.len(),
+            "RPC JSON response",
+        )?);
+        enc.raw_slice(&json);
+        enc.finish()
     }
     pub fn finish(self) -> Result<Vec<u8>> {
         if self.bytes.len() > MAX_MESSAGE {
@@ -252,7 +286,28 @@ impl<'a> Decoder<'a> {
             )),
         }
     }
+    pub fn json_request<T: DeserializeOwned>(&mut self) -> Result<T> {
+        let len = self.u32()? as usize;
+        if len > MAX_JSON_PAYLOAD {
+            return Err(Error::InvalidArgument(
+                "RPC JSON request exceeds limit".into(),
+            ));
+        }
+        serde_json::from_slice(self.take(len)?)
+            .map_err(|_| Error::InvalidArgument("malformed RPC JSON request".into()))
+    }
+    pub fn json_response<T: DeserializeOwned>(&mut self) -> Result<T> {
+        let len = self.u32()? as usize;
+        if len > MAX_JSON_PAYLOAD {
+            return Err(Error::Corruption("RPC JSON response exceeds limit".into()));
+        }
+        serde_json::from_slice(self.take(len)?)
+            .map_err(|_| Error::Corruption("malformed RPC JSON response".into()))
+    }
     pub fn finish(self) -> Result<()> {
+        self.finish_ref()
+    }
+    pub fn finish_ref(&self) -> Result<()> {
         if self.position != self.bytes.len() {
             Err(Error::InvalidArgument("trailing RPC bytes".into()))
         } else {

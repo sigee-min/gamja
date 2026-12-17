@@ -7,7 +7,7 @@ use super::{
 };
 use crate::bootstrap::pinned_https_post_json;
 use contracts::controller::{
-    ControllerRoute, EnrollK8sRequest, EnrollReply, EnrollRequest, RenewReply, RenewRequest,
+    EnrollK8sRequest, EnrollReply, EnrollRequest, RenewReply, RenewRequest,
 };
 use model::{Error, Result, crypto::ct_eq_32};
 use parking_lot::RwLock;
@@ -48,14 +48,14 @@ impl ControllerClient {
 
         // Enrollment consumes a join-token use, so it is never replayed after
         // an attempt that may have reached the controller.
-        let route = ControllerRoute::Enroll;
+        let route = ctrl_route!(Enroll);
         let reply = deliver(
             seeds,
-            route.replay(),
+            route.replay,
             |origin| {
                 pinned_https_post_json(
                     origin,
-                    route.path(),
+                    route.path,
                     token.ca_sha256_pin,
                     &body,
                     DEFAULT_CTRL_TIMEOUT,
@@ -106,14 +106,14 @@ impl ControllerClient {
         req.validate()?;
         let body = serde_json::to_vec(&req).map_err(Error::backend)?;
 
-        let route = ControllerRoute::EnrollK8s;
+        let route = ctrl_route!(EnrollK8s);
         let reply = deliver(
             seeds,
-            route.replay(),
+            route.replay,
             |origin| {
                 pinned_https_post_json(
                     origin,
-                    route.path(),
+                    route.path,
                     ca_sha256_pin,
                     &body,
                     DEFAULT_CTRL_TIMEOUT,
@@ -215,7 +215,7 @@ impl ControllerClient {
             pop_signature: keypair.pop_signature.clone(),
         };
         req.validate()?;
-        let reply: RenewReply = self.call_json(ControllerRoute::Renew, &req, None)?;
+        let reply: RenewReply = self.call_json(ctrl_route!(Renew), &req, None)?;
         Ok((reply, keypair))
     }
 }

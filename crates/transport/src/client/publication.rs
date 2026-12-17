@@ -38,7 +38,7 @@ pub(crate) fn destination<P: std::borrow::Borrow<ServiceCall>>(
             },
         ),
         Kind::Bucket | Kind::BucketPolicy | Kind::Trigger | Kind::AutoIndex => {
-            (PeerRole::GatewayS3, wire::catalog::PATH)
+            (PeerRole::GatewayS3, crate::server::catalog::PATH)
         }
     }
 }

@@ -10,9 +10,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use transport::{
-    AgentClient, AgentPool, DirectPeerPool, PkiMaterial, PooledAgentClient, TlsReloadCallback,
-};
+use transport::{AgentClient, AgentPool, DirectPeerPool, PkiMaterial, TlsReloadCallback};
 
 /// Dedicated per-agent telemetry RPC timeout so one dead node fails fast instead of stalling for 30s.
 pub(crate) const TELEMETRY_RPC_TIMEOUT: Duration = Duration::from_millis(2_000);
@@ -29,7 +27,7 @@ pub(crate) const CLUSTER_VIEW_CACHE_TTL_MS: u64 = 1_000;
 #[derive(Clone)]
 pub(super) struct TelemetryClientResolver {
     pool: AgentPool,
-    primary_agent: PooledAgentClient,
+    primary_agent: AgentClient,
     direct_peers: Option<DirectPeerPool>,
     timeout: Duration,
 }

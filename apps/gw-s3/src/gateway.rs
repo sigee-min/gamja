@@ -110,7 +110,7 @@ struct S3ObjectPipeline {
     objects: Arc<dyn ObjectService>,
     s3_parts: Arc<dyn ObjectService>,
     tables: PlatformTableClient,
-    catalog: Arc<transport::PooledCatalogClient>,
+    catalog: Arc<transport::CatalogClient>,
     quarantine: Arc<contracts::QuarantineSet>,
 }
 

@@ -55,7 +55,7 @@ pub struct Container {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation_token: Option<String>,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Create {
     pub kind: Kind,
@@ -75,7 +75,7 @@ pub struct BucketAdmission {
 }
 
 /// Lifecycle lookups must account for parents temporarily hidden from admission.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum BucketLifecycle {
     /// Only revisions at or below the observed catalog epoch are proven
     /// retired. A stale miss cannot displace a newer Deleting owner.
@@ -147,8 +147,24 @@ pub trait UploadActivity: Send + Sync {
     fn has_pending(&self, dataset: DatasetId) -> Result<bool>;
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+mod dataset_id_serde {
+    use model::DatasetId;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(id: &DatasetId, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_u64(id.0)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<DatasetId, D::Error> {
+        u64::deserialize(d).map(DatasetId)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Deserialize, Serialize)]
 pub struct BucketInstance {
+    #[serde(with = "dataset_id_serde")]
     pub dataset: DatasetId,
     pub revision: u64,
     /// Zero means admission supplied no verifiable owner token. Such an
