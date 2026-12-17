@@ -33,7 +33,7 @@ const REGION: &str = "us-east-1";
 const ROLE: &str = "arn:gamja:iam::acme:role/TenantARole";
 
 pub(super) struct Agent {
-    clock: Arc<super::FakeClock>,
+    clock: Arc<super::ManualClock>,
     _dir: tempfile::TempDir,
     config: AgentConfig,
     pub(super) node: AgentNode,
@@ -63,7 +63,7 @@ impl Agent {
             "GAMJA_TLS_DIR" => Some(tls.to_str().expect("path").into()),
             _ => None,
         })?;
-        let clock = super::FakeClock::new_ms(now_secs() * 1000);
+        let clock = super::ManualClock::arc(now_secs() * 1000);
         let node = AgentNode::start_with_clock(config.clone(), clock.clone())?;
         config.network.rpc_bind = node.rpc_addr();
         let peer = |role| {
@@ -227,7 +227,7 @@ pub(super) async fn exercise(
     let endpoint = format!("http://{}", listener.local_addr()?);
     // The in-process verifier reads the Agent's authoritative tables directly.
     // Publication still crosses the GatewaySqs mTLS boundary on every attempt.
-    let verifier = super::FakeClock::new_ms(agent.clock.now_ms());
+    let verifier = super::ManualClock::arc(agent.clock.now_ms());
     let new_gateway = |agent: &Agent| {
         let tables = contracts::table::PlatformTableClient::from_unified(
             agent.node.table_router().expect("router"),

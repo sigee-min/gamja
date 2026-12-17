@@ -125,25 +125,6 @@ impl DispatchWorkers {
 }
 
 #[allow(dead_code)]
-pub struct ManualClock(pub AtomicU64);
-
-#[allow(dead_code)]
-impl ManualClock {
-    pub fn new(start_ms: u64) -> Arc<Self> {
-        Arc::new(Self(AtomicU64::new(start_ms)))
-    }
-
-    pub fn advance_secs(&self, secs: u64) {
-        self.0.fetch_add(secs * 1000, Ordering::AcqRel);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
 pub fn sim_offline(msg: &str) -> Error {
     Error::Io(std::io::Error::new(
         std::io::ErrorKind::ConnectionRefused,

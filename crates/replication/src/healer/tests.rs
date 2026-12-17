@@ -323,7 +323,7 @@ fn sweep_fixture(
         Arc::new(ReplState::new(store)),
         OrphanShardGcConfig::default(),
     )?);
-    let healer = SelfHealer::new(fabric, orphan_gc, policy, ManualClock::new(10_000))?;
+    let healer = SelfHealer::new(fabric, orphan_gc, policy, ManualClock::arc(10_000))?;
     Ok((dir, healer, transport))
 }
 
@@ -631,7 +631,7 @@ fn repair_readback_fixture(policy_rate: u64, stripe_count: usize) -> Result<Repa
     *transport.replacement.lock() = Some(spare.replica);
     fabric.update_targets(targets, None)?;
 
-    let clock = ManualClock::new(10_000);
+    let clock = ManualClock::arc(10_000);
     let orphan_gc = Arc::new(OrphanShardGc::new(
         Arc::new(ReplState::new(store)),
         OrphanShardGcConfig::default(),

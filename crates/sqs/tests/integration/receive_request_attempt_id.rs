@@ -14,37 +14,18 @@ use contracts::{
     table::TablePort,
     test_support::ContentSlab,
 };
-use model::{Error as ModelError, time::Clock};
+use model::Error as ModelError;
 use parking_lot::Mutex;
 use sqs::{SqsConfig, SqsEngine};
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 use table::engine::TableEngine;
 use tokio::sync::Barrier;
 use volume::{Limits, Store, device::Group};
 
-struct ManualClock(AtomicU64);
-
-impl ManualClock {
-    fn new(now_ms: u64) -> Arc<Self> {
-        Arc::new(Self(AtomicU64::new(now_ms)))
-    }
-
-    fn advance_ms(&self, delta_ms: u64) {
-        self.0.fetch_add(delta_ms, Ordering::SeqCst);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+use model::time::ManualClock;
 
 struct FaultTablePort {
     inner: Arc<TableEngine>,
@@ -128,7 +109,7 @@ impl Harness {
         let slab: Arc<dyn SlabPort> = Arc::new(ContentSlab::default());
         let table_engine = Arc::new(TableEngine::new(table_store, Arc::clone(&slab)));
         let fault_table = FaultTablePort::new(table_engine);
-        let clock = ManualClock::new(100_000_000);
+        let clock = ManualClock::arc(100_000_000);
         let engine = SqsEngine::open_with_clock(
             Arc::clone(&cell_store),
             Arc::clone(&slab),

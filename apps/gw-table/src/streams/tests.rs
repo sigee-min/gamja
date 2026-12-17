@@ -33,36 +33,14 @@ use http_body_util::Full;
 use model::time::Clock;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use transport::{
     CreateTableReply, CreateTableRequest, DeleteTableReply, DescribeTableReply, ListTablesReply,
     ListTablesRequest,
 };
 use zeroize::Zeroizing;
 
-pub(super) struct ManualClock(AtomicU64);
-
-impl ManualClock {
-    pub(super) fn new(ms: u64) -> Self {
-        Self(AtomicU64::new(ms))
-    }
-    pub(super) fn advance(&self, delta_ms: u64) {
-        self.0.fetch_add(delta_ms, Ordering::SeqCst);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+pub(super) use model::time::ManualClock;
 
 pub(super) struct PartitionCdcLog {
     pub(super) records: Vec<TableStreamRecord>,
@@ -1286,7 +1264,7 @@ async fn http_gateway_iam_get_records_denied_namespace_isolation_and_expiry() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ok_recs["Records"].as_array().unwrap().len(), 1);
 
-    clock.advance(ITERATOR_TTL_MS + 1);
+    clock.advance_ms(ITERATOR_TTL_MS + 1);
     let (st, exp_body) = send_stream(
         "GetRecords",
         &root_full_creds,

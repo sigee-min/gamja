@@ -19,7 +19,7 @@ use contracts::{
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, body::Bytes};
-use model::{Error, Result, time::Clock};
+use model::{Error, Result};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
@@ -50,22 +50,7 @@ impl CountingStore {
     }
 }
 
-struct MockClock(AtomicU64);
-
-impl MockClock {
-    fn new(now_ms: u64) -> Self {
-        Self(AtomicU64::new(now_ms))
-    }
-    fn set_ms(&self, now_ms: u64) {
-        self.0.store(now_ms, Ordering::Release);
-    }
-}
-
-impl Clock for MockClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
-    }
-}
+use model::time::ManualClock as MockClock;
 
 fn s3_allow(resource: &str) -> String {
     json!({

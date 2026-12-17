@@ -35,7 +35,7 @@ use contracts::{
 };
 use http::Request;
 use http_body_util::{BodyExt, Full};
-use model::{Error, Result, time::Clock};
+use model::{Error, Result};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -47,31 +47,7 @@ use std::{
     time::Duration,
 };
 
-struct MockClock {
-    now_ms: AtomicU64,
-}
-
-impl MockClock {
-    fn new(now_ms: u64) -> Arc<Self> {
-        Arc::new(Self {
-            now_ms: AtomicU64::new(now_ms),
-        })
-    }
-
-    fn set_ms(&self, ms: u64) {
-        self.now_ms.store(ms, Ordering::Release);
-    }
-
-    fn advance_ms(&self, delta_ms: u64) {
-        self.now_ms.fetch_add(delta_ms, Ordering::AcqRel);
-    }
-}
-
-impl Clock for MockClock {
-    fn now_ms(&self) -> u64 {
-        self.now_ms.load(Ordering::Acquire)
-    }
-}
+use model::time::ManualClock;
 
 fn mem_tables() -> PlatformTableClient {
     let mem = Arc::new(MemTable::new());
@@ -374,7 +350,7 @@ async fn timed_out_drain_keeps_the_worker_for_a_second_call() -> Result<()> {
 
 #[test]
 fn full_queue_drops_without_blocking_and_increments_counter() {
-    let clock = MockClock::new(1_700_000_000_000);
+    let clock = ManualClock::arc(1_700_000_000_000);
     let (writer, mut rx) = DenialWriter::new_unpolled(DENIAL_QUEUE_CAPACITY, u32::MAX, clock);
     let principal = "arn:gamja:sts::acme:assumed-role/worker/sess-1";
 
@@ -408,7 +384,7 @@ fn full_queue_drops_without_blocking_and_increments_counter() {
 
 #[test]
 fn per_principal_rate_limit_at_100_per_sec_boundary_with_paused_clock() {
-    let clock = MockClock::new(1_700_000_000_000);
+    let clock = ManualClock::arc(1_700_000_000_000);
     let (writer, _rx) = DenialWriter::new_unpolled(
         DENIAL_QUEUE_CAPACITY,
         DENIAL_PRINCIPAL_RATE_LIMIT_PER_SEC,
@@ -481,7 +457,7 @@ async fn decision_unchanged_when_sink_fails() -> Result<()> {
         }
     }
 
-    let clock = MockClock::new(1_700_000_000_000);
+    let clock = ManualClock::arc(1_700_000_000_000);
     let tables = mem_tables();
     let store = Arc::new(AuthzStore::new(tables, AuthzQuotas::default())?);
     let root = ActorAuthority::root();
@@ -584,7 +560,7 @@ fn ttl_is_set_to_7_days_and_records_expire_after_ttl() -> Result<()> {
     let tables = mem_tables();
     let t0_secs = 1_700_000_000u64;
     let t0_ms = t0_secs * 1_000 + 500;
-    let clock = MockClock::new(t0_ms);
+    let clock = ManualClock::arc(t0_ms);
     let store = AccessDenialStore::with_clock(tables.clone(), clock.clone());
 
     let record = sample_denial("acme", "arn:gamja:sts::acme:assumed-role/dev/alice", t0_ms);
@@ -1518,7 +1494,7 @@ fn deny_moves_trace_into_sink_after_admission_and_skips_build_on_rejection() -> 
         }
     }
 
-    let clock = MockClock::new(1_700_000_000_000);
+    let clock = ManualClock::arc(1_700_000_000_000);
     let tables = mem_tables();
     let store = Arc::new(AuthzStore::new(tables, AuthzQuotas::default())?);
     let root = ActorAuthority::root();
@@ -1647,7 +1623,7 @@ async fn denial_persistence_p99_budget() -> Result<()> {
 
     const BURST: usize = 64;
     const SAMPLES: usize = 48;
-    let clock = MockClock::new(model::time::now_ms());
+    let clock = ManualClock::arc(model::time::now_ms());
     let tables = mem_tables();
     let store = Arc::new(AuthzStore::new(tables.clone(), AuthzQuotas::default())?);
     let root = ActorAuthority::root();
@@ -1772,7 +1748,7 @@ async fn denial_persistence_p99_budget() -> Result<()> {
 
 #[test]
 fn flood_100k_denials_never_blocks_and_counts_drops() -> Result<()> {
-    let clock = MockClock::new(1_700_000_000_000);
+    let clock = ManualClock::arc(1_700_000_000_000);
     let (writer, mut rx) = DenialWriter::new_unpolled(
         DENIAL_QUEUE_CAPACITY,
         DENIAL_PRINCIPAL_RATE_LIMIT_PER_SEC,

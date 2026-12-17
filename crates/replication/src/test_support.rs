@@ -234,27 +234,7 @@ pub(crate) fn dummy_batch(
     }
 }
 
-pub(crate) struct ManualClock(pub(crate) AtomicU64);
-
-impl ManualClock {
-    pub(crate) fn new(start_ms: u64) -> Arc<Self> {
-        Arc::new(Self(AtomicU64::new(start_ms)))
-    }
-
-    pub(crate) fn advance_ms(&self, delta_ms: u64) {
-        self.0.fetch_add(delta_ms, Ordering::AcqRel);
-    }
-
-    pub(crate) fn advance_secs(&self, secs: u64) {
-        self.advance_ms(secs * 1000);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
-    }
-}
+pub(crate) use model::time::ManualClock;
 
 /// Real embedded `volume::journal::approval` port backed by an on-disk [`Store`].
 pub(crate) struct RealJournalPort {

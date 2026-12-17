@@ -49,6 +49,7 @@ pub use mem_objects::MemObjects;
 pub use mem_projection::MemProjection;
 #[cfg(feature = "table")]
 pub use mem_table::MemTable;
+pub use model::time::ManualClock;
 pub use prop::{
     DEFAULT_PROP_SEED, PropRng, assert_no_panic, prop_cases, prop_seed, run_prop, splitmix64,
 };

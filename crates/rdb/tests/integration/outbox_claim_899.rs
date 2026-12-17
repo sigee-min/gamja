@@ -17,27 +17,14 @@ use rdb::mvcc::{
     outbox::{RDB_OUTBOX_CLAIM_PREFIX, RDB_OUTBOX_PREFIX, encode_outbox_key, encode_outbox_record},
     outbox_entry_id,
 };
-use std::{
-    collections::BTreeSet,
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 use tokio::sync::{Notify, oneshot};
 use volume::{KvOp, Limits, Store, device::Group};
 
 const QUEUE_URL: &str = "https://sqs.us-east-1.gamja.local/root/orders";
 const LEASE_MS: u64 = 1_000;
 
-struct ManualClock(AtomicU64);
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+use model::time::ManualClock;
 
 /// Record acceptance before blocking the first reply. Dropping the pending
 /// dispatch consumes the gate, so recovery can redeliver the same entry.
@@ -132,7 +119,7 @@ async fn race(commit_path_first: bool) {
     let key = persist_entry(&store, 1, "race-body");
     let (release, gate) = oneshot::channel();
     let (sqs, entered) = gated_send(gate);
-    let clock = Arc::new(ManualClock(AtomicU64::new(10_000)));
+    let clock = ManualClock::arc(10_000);
     let commit_delivery = delivery(&sqs, &clock);
     let drain_delivery = delivery(&sqs, &clock);
     let noop = NoopKvDurabilityPort;
@@ -191,7 +178,7 @@ async fn parallel_claimers_dispatch_each_entry_exactly_once() {
         .map(|seq| persist_entry(&store, seq, &format!("body-{seq}")))
         .collect();
     let sqs = Arc::new(RecordingSqs::default());
-    let clock = Arc::new(ManualClock(AtomicU64::new(10_000)));
+    let clock = ManualClock::arc(10_000);
     let mut tasks = Vec::new();
     for _ in 0..8 {
         let (store, keys) = (Arc::clone(&store), keys.clone());
@@ -225,7 +212,7 @@ async fn crash_between_dispatch_and_delivered_redelivers_once_after_lease_expiry
     let key = persist_entry(&store, 7, "crash-body");
     let (_hold, gate) = oneshot::channel();
     let (sqs, entered) = gated_send(gate);
-    let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+    let clock = ManualClock::arc(1_000);
     let noop = NoopKvDurabilityPort;
 
     // Worker A claims and dispatches, then dies before marking the entry `delivered`.
@@ -246,12 +233,12 @@ async fn crash_between_dispatch_and_delivered_redelivers_once_after_lease_expiry
     drop(store);
     let store = reopen_store(&img);
     let worker_b = delivery(&sqs, &clock);
-    clock.0.store(1_000 + LEASE_MS - 1, Ordering::SeqCst);
+    clock.set_ms(1_000 + LEASE_MS - 1);
     assert_eq!(worker_b.drain_store(&store, &noop).await.unwrap(), 0);
     assert_eq!(sqs.messages().len(), 1, "live lease must block redelivery");
 
     // Lease expiry: exactly one redelivery carrying the same stable entry id.
-    clock.0.store(1_000 + LEASE_MS, Ordering::SeqCst);
+    clock.set_ms(1_000 + LEASE_MS);
     assert_eq!(worker_b.drain_store(&store, &noop).await.unwrap(), 1);
     assert_eq!(worker_b.drain_store(&store, &noop).await.unwrap(), 0);
     let sent = sqs.messages();
@@ -281,7 +268,7 @@ async fn failed_dispatch_releases_the_claim_for_the_next_drain() {
     let store = create_store(&dir.path().join("fail.img"));
     let key = persist_entry(&store, 3, "retry-body");
     let sqs = Arc::new(RecordingSqs::default());
-    let clock = Arc::new(ManualClock(AtomicU64::new(5_000)));
+    let clock = ManualClock::arc(5_000);
     let worker = delivery(&sqs, &clock);
     let noop = NoopKvDurabilityPort;
 

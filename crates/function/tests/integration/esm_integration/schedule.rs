@@ -12,7 +12,7 @@ use function::esm::{
     schedule::{PendingScheduleDispatch, ScheduleEventSourcePoller, ScheduleSlotStore},
 };
 use model::time::{Clock, format_rfc3339_utc};
-use std::{collections::BTreeSet, sync::atomic::AtomicU64};
+use std::collections::BTreeSet;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use transport::{
     ClientConfig, MultiplexServices, ServerConfig, ServerHandle, TableClient, TableServices,
@@ -23,28 +23,16 @@ const ARN: &str = "arn:gamja:scheduler:us-east-1:acme:schedule/minutely";
 const MINUTE_MS: u64 = 60_000;
 const LEASE_MS: u64 = 15_000;
 
-struct FakeClock(AtomicU64);
+use model::time::ManualClock;
 
-impl Clock for FakeClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
-impl FakeClock {
-    fn set(&self, now: u64) {
-        self.0.store(now, Ordering::SeqCst);
-    }
-}
-
-fn replica(service: &Arc<TestService>, owner: &str, clock: &Arc<FakeClock>) -> EsmSupervisor {
+fn replica(service: &Arc<TestService>, owner: &str, clock: &Arc<ManualClock>) -> EsmSupervisor {
     replica_with_interval(service, owner, clock, Duration::from_millis(15))
 }
 
 fn replica_with_interval(
     service: &Arc<TestService>,
     owner: &str,
-    clock: &Arc<FakeClock>,
+    clock: &Arc<ManualClock>,
     interval: Duration,
 ) -> EsmSupervisor {
     let mut config = EsmSupervisorConfig::from_gateway(owner.into(), 4);
@@ -140,14 +128,14 @@ async fn three_replicas_fire_once_per_minute_then_take_over_and_catch_up() {
         panic!("expected schedule");
     };
     let start = schedule.start_ms;
-    let clock = Arc::new(FakeClock(AtomicU64::new(start)));
+    let clock = ManualClock::arc(start);
     let mut replicas = ["node-1", "node-2", "node-3"]
         .into_iter()
         .map(|id| (id, replica(&service, id, &clock)))
         .collect::<BTreeMap<_, _>>();
     for minute in 1..=10 {
         let slot = start + minute * MINUTE_MS;
-        clock.set(slot);
+        clock.set_ms(slot);
         received(&mut invocations, uuid, slot).await;
     }
 
@@ -155,7 +143,7 @@ async fn three_replicas_fire_once_per_minute_then_take_over_and_catch_up() {
     let owner = current_lease.owner.unwrap();
     assert_eq!(current_lease.expires_at_ms, clock.now_ms() + LEASE_MS);
     drop(replicas.remove(owner.as_str()).unwrap());
-    clock.set(current_lease.expires_at_ms - 1);
+    clock.set_ms(current_lease.expires_at_ms - 1);
     let successor = *replicas.keys().next().unwrap();
     assert!(
         store
@@ -171,7 +159,7 @@ async fn three_replicas_fire_once_per_minute_then_take_over_and_catch_up() {
             .is_none()
     );
 
-    clock.set(current_lease.expires_at_ms);
+    clock.set_ms(current_lease.expires_at_ms);
     let new_owner = tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             if let Some(next) = lease(&store).await.owner
@@ -187,7 +175,7 @@ async fn three_replicas_fire_once_per_minute_then_take_over_and_catch_up() {
     assert!(replicas.contains_key(new_owner.as_str()));
     assert!(invocations.try_recv().is_err());
     let slot = start + 11 * MINUTE_MS;
-    clock.set(slot);
+    clock.set_ms(slot);
     received(&mut invocations, uuid, slot).await;
 
     // A stale poller cannot reclaim a slot, even with the current lease owner.
@@ -205,7 +193,7 @@ async fn three_replicas_fire_once_per_minute_then_take_over_and_catch_up() {
 
     drop(replicas);
     let resumed = slot + 120 * MINUTE_MS;
-    clock.set(resumed + 1_000);
+    clock.set_ms(resumed + 1_000);
     let reopened =
         PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(table)).unwrap();
     let restarted = schedule_service(reopened, RuntimePolicyConfig::default(), queue);
@@ -293,7 +281,7 @@ async fn recover_dispatches(mappings: usize) {
         starts.insert(uuid.to_owned(), schedule.start_ms);
     }
     let now = starts.values().copied().max().unwrap() + HOUR_MS;
-    let clock = Arc::new(FakeClock(AtomicU64::new(now)));
+    let clock = ManualClock::arc(now);
     let mut expected = BTreeSet::new();
     for (uuid, start) in starts {
         expected.insert(format!("{uuid}-{}", start + HOUR_MS));
@@ -346,7 +334,7 @@ async fn recover_dispatches(mappings: usize) {
     }
 
     queue.reject_sends.store(false, Ordering::SeqCst);
-    clock.set(now + LEASE_MS);
+    clock.set_ms(now + LEASE_MS);
     let reopened = PlatformFunctionMetadataStore::new(platform).unwrap();
     let service = schedule_service(reopened, RuntimePolicyConfig::default(), queue.clone());
     let successor = replica_with_interval(&service, "successor", &clock, RECONCILE);
@@ -626,7 +614,7 @@ async fn recover_pending(interruption: Interruption) {
         panic!("expected schedule");
     };
     let slot = config.start_ms + MINUTE_MS;
-    let clock = Arc::new(FakeClock(AtomicU64::new(slot)));
+    let clock = ManualClock::arc(slot);
     let mapping = acquire(&store, uuid, "first", slot).await;
     let cancel = tokio_util::sync::CancellationToken::new();
 
@@ -692,7 +680,7 @@ async fn recover_pending(interruption: Interruption) {
         } else {
             LEASE_MS
         };
-    clock.set(resumed);
+    clock.set_ms(resumed);
     let tables = esm_tables::ShardedEsmTables::open(dir.path(), Arc::default());
     let reopened = PlatformFunctionMetadataStore::new(tables.client()).unwrap();
     let successor = acquire(&reopened, uuid, "successor", resumed).await;
@@ -730,7 +718,7 @@ async fn recover_pending(interruption: Interruption) {
     } else {
         slot + MINUTE_MS
     };
-    clock.set(resumed.max(next));
+    clock.set_ms(resumed.max(next));
     let successor = acquire(restarted.metadata(), uuid, "successor", clock.now_ms()).await;
     assert!(matches!(
         poller.poll_once(&successor, &cancel).await,
@@ -867,11 +855,8 @@ async fn capped_runtime_accepts_the_boundary_and_rejects_one_more_byte_on_create
     };
     let slot = config.start_ms + MINUTE_MS;
     let mapping = acquire(service.metadata(), uuid, "owner", slot).await;
-    let poller = ScheduleEventSourcePoller::with_clock(
-        service,
-        "owner".into(),
-        Arc::new(FakeClock(AtomicU64::new(slot))),
-    );
+    let poller =
+        ScheduleEventSourcePoller::with_clock(service, "owner".into(), ManualClock::arc(slot));
     let outcome = poller
         .poll_once(&mapping, &tokio_util::sync::CancellationToken::new())
         .await;

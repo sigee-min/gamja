@@ -636,14 +636,9 @@ mod tests {
     #[test]
     fn delayed_two_agent_worm_retry_aligns_controller_and_agent_deadlines() {
         use std::collections::BTreeMap;
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        struct ManualClock(AtomicU64);
-        impl Clock for ManualClock {
-            fn now_ms(&self) -> u64 {
-                self.0.load(Ordering::SeqCst)
-            }
-        }
+        use model::time::ManualClock;
 
         struct TwoAgentRetryExecutor {
             fail_agent2: AtomicBool,
@@ -691,7 +686,7 @@ mod tests {
         register_agent(&node, 1, "agent-1", NodeState::Active);
         register_agent(&node, 2, "agent-2", NodeState::Active);
 
-        let clock = Arc::new(ManualClock(AtomicU64::new(10_000)));
+        let clock = ManualClock::arc(10_000);
         let exec = Arc::new(TwoAgentRetryExecutor {
             fail_agent2: AtomicBool::new(true),
             agent_deadlines: Mutex::new(BTreeMap::new()),
@@ -718,7 +713,7 @@ mod tests {
         assert_eq!(exec.agent_deadlines.lock().get("agent-2").copied(), None);
 
         // Advance clock to t1 = 12_500 > t0, recover agent-2, and retry with the same lock_id + duration.
-        clock.0.store(12_500, Ordering::SeqCst);
+        clock.set_ms(12_500);
         exec.fail_agent2.store(false, Ordering::SeqCst);
         let committed = svc.seal_worm_snapshot(&req).unwrap();
         assert_eq!(committed.sealed_at_ms, 12_500);
@@ -733,12 +728,12 @@ mod tests {
         );
 
         // Early deletion at t0 + duration (3_610_000) fails closed; deletion at t1 + duration succeeds.
-        clock.0.store(3_610_000, Ordering::SeqCst);
+        clock.set_ms(3_610_000);
         assert!(matches!(
             svc.delete_worm_lock("worm-delayed-2a"),
             Err(Error::Unauthorized)
         ));
-        clock.0.store(3_612_500, Ordering::SeqCst);
+        clock.set_ms(3_612_500);
         let deleted = svc.delete_worm_lock("worm-delayed-2a").unwrap();
         assert_eq!(deleted.retain_until_ms, 3_612_500);
 

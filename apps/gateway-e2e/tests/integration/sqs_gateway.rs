@@ -1885,23 +1885,7 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
     }
 }
 
-struct GatewayManualClock(std::sync::atomic::AtomicU64);
-
-impl GatewayManualClock {
-    fn new(now_ms: u64) -> Arc<Self> {
-        Arc::new(Self(std::sync::atomic::AtomicU64::new(now_ms)))
-    }
-
-    fn advance_ms(&self, delta_ms: u64) {
-        self.0.fetch_add(delta_ms, Ordering::SeqCst);
-    }
-}
-
-impl model::time::Clock for GatewayManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+use model::time::ManualClock as GatewayManualClock;
 
 fn signed_sqs_query_req(path: &str, body: &[u8], ak: &str, sk: &str) -> Request<Full<Bytes>> {
     let dt = model::time::format_amz_date(model::time::now_secs());
@@ -1940,7 +1924,7 @@ async fn resp_bytes(resp: http::Response<Full<Bytes>>) -> (StatusCode, Vec<u8>) 
 
 #[tokio::test(start_paused = true)]
 async fn fifo_receive_request_attempt_id_json_and_query_through_gateway() {
-    let clock = GatewayManualClock::new(200_000_000);
+    let clock = GatewayManualClock::arc(200_000_000);
     let backend = Arc::new(RealSqsBackend::with_clock(clock.clone()));
     backend.engine.shutdown().await;
 

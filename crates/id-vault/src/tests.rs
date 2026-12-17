@@ -480,7 +480,7 @@ async fn exchange_projected_identity(
     use gateway_kit::http::{HttpServerConfig, serve_api_http};
     use std::{
         future::{Future, poll_fn},
-        sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+        sync::atomic::{AtomicUsize, Ordering},
         task::Poll,
         time::Duration,
     };
@@ -491,12 +491,7 @@ async fn exchange_projected_identity(
         },
     };
 
-    struct TestClock(AtomicU64);
-    impl model::time::Clock for TestClock {
-        fn now_ms(&self) -> u64 {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
+    use model::time::ManualClock;
 
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("projected-token");
@@ -541,12 +536,12 @@ async fn exchange_projected_identity(
         .map_err(Error::backend)?,
     );
     let log_capture = model::log::LogCapture::new(model::log::LogLevel::Debug);
-    let clock = Arc::new(TestClock(AtomicU64::new(now_ms())));
+    let clock = ManualClock::arc(now_ms());
     let cache = Arc::new(CachingProvider::with_clock(provider, clock.clone()));
     let first = cache.credentials().await.map_err(Error::backend)?;
     let first_expiry = first.expires_at.expect("STS expiration");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    clock.0.store((first_expiry - 301) * 1000, Ordering::SeqCst);
+    clock.set_ms((first_expiry - 301) * 1000);
     assert_eq!(
         cache
             .credentials()
@@ -556,7 +551,7 @@ async fn exchange_projected_identity(
         first.access_key_id
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    clock.0.store((first_expiry - 300) * 1000, Ordering::SeqCst);
+    clock.set_ms((first_expiry - 300) * 1000);
 
     // Poll all 50 futures once before any socket I/O can complete on this
     // current-thread test runtime. This proves single flight even when the
@@ -607,7 +602,7 @@ async fn exchange_projected_identity(
     );
     // Actual signed client call: verify the refreshed ASIA credentials are
     // accepted by the unchanged id-vault verifier at the configured edge origin.
-    clock.0.store(now_ms(), Ordering::SeqCst);
+    clock.set_ms(now_ms());
     let client = transport::public_client::PublicClient::new(
         &endpoint,
         "us-east-1",

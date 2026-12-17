@@ -14,36 +14,20 @@ use contracts::{
     table::{GetItemReq, TablePort},
     test_support::ContentSlab,
 };
-use model::{Error as ModelError, Result as ModelResult, time::Clock};
+use model::{Error as ModelError, Result as ModelResult};
 use parking_lot::Mutex;
 use sqs::{SqsConfig, SqsEngine, SqsStoreRouter};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
 };
 use table::engine::TableEngine;
 use volume::{Limits, Store, device::Group};
 
-struct ManualClock(AtomicU64);
-
-impl ManualClock {
-    fn new(now_ms: u64) -> Arc<Self> {
-        Arc::new(Self(AtomicU64::new(now_ms)))
-    }
-
-    fn advance_ms(&self, delta_ms: u64) {
-        self.0.fetch_add(delta_ms, Ordering::SeqCst);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+use model::time::ManualClock;
 
 /// Thin `TablePort` wrapper that injects deterministic one-shot / N-shot transient I/O errors
 /// on `get_settled_item` (optionally scoped to a single `queue_name` sort key).
@@ -212,7 +196,7 @@ impl TestFixture {
         let raw_table = Arc::new(TableEngine::new(table_store, Arc::clone(&slab)));
         let table = FaultTablePort::new(raw_table);
         let router = FaultStoreRouter::new(cell_store);
-        let clock = ManualClock::new(10_000_000);
+        let clock = ManualClock::arc(10_000_000);
         let engine = SqsEngine::open_with_router_and_clock(
             router.clone(),
             slab,

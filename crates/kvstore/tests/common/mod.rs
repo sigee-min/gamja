@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use contracts::table::{
@@ -16,7 +16,6 @@ use contracts::table::{
 };
 use contracts::test_support::{MemSlab, TestTablePort, impl_table_port};
 use kvstore::{KvEngine, PubSubBroker, PubSubScope, RespValue, SessionState};
-use model::time::Clock;
 use model::{Error, Result};
 use parking_lot::Mutex;
 use table::engine::TableEngine;
@@ -35,33 +34,7 @@ pub async fn publish_on_test_worker(
         .map_err(|err| RespValue::error(format!("test publish worker failed: {err}")))?
 }
 
-/// Deterministic test clock with millisecond precision (zero sleeps).
-pub struct MockClock {
-    now_ms: AtomicU64,
-}
-
-impl MockClock {
-    pub fn new(initial_ms: u64) -> Self {
-        Self {
-            now_ms: AtomicU64::new(initial_ms),
-        }
-    }
-
-    pub fn advance_ms(&self, delta: u64) {
-        self.now_ms.fetch_add(delta, Ordering::SeqCst);
-    }
-
-    #[allow(dead_code)]
-    pub fn set_ms(&self, ms: u64) {
-        self.now_ms.store(ms, Ordering::SeqCst);
-    }
-}
-
-impl Clock for MockClock {
-    fn now_ms(&self) -> u64 {
-        self.now_ms.load(Ordering::SeqCst)
-    }
-}
+pub use model::time::ManualClock as MockClock;
 
 type PrepareHook = Box<dyn FnMut(usize, usize) -> Result<()> + Send>;
 type WriteHook = Box<dyn FnOnce() + Send>;

@@ -598,12 +598,7 @@ mod tests {
         LoseReply,
     }
 
-    struct ManualClock(AtomicU64);
-    impl model::time::Clock for ManualClock {
-        fn now_ms(&self) -> u64 {
-            self.0.load(Ordering::Acquire)
-        }
-    }
+    use model::time::ManualClock;
 
     /// Thin fault-injection adapter over the canonical `TableEngine` + `volume::Store`.
     struct AutopilotTableFixture {
@@ -622,7 +617,7 @@ mod tests {
     impl AutopilotTableFixture {
         fn new() -> Arc<Self> {
             let dir = tempfile::tempdir().expect("tempdir");
-            let clock = Arc::new(ManualClock(AtomicU64::new(1)));
+            let clock = ManualClock::arc(1);
             let limits = volume::Limits::default();
             let mut profile = volume::StoreRuntimeProfile::from_limits(&limits);
             profile.decision_clock = Arc::clone(&clock) as Arc<dyn model::time::Clock>;
@@ -638,7 +633,7 @@ mod tests {
             let clk = Arc::clone(&clock);
             let engine = Arc::new(
                 table::engine::TableEngine::new(store, slab)
-                    .with_clock(Arc::new(move || clk.0.load(Ordering::Acquire))),
+                    .with_clock(Arc::new(move || model::time::Clock::now_ms(clk.as_ref()))),
             );
             Arc::new(Self {
                 _dir: dir,
@@ -655,7 +650,7 @@ mod tests {
         }
 
         fn set_decision_ms(&self, ms: u64) {
-            self.clock.0.store(ms, Ordering::Release);
+            self.clock.set_ms(ms);
         }
 
         fn table_port(self: &Arc<Self>) -> Arc<dyn TablePort> {
