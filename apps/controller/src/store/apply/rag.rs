@@ -11,7 +11,7 @@ use crate::{
 use contracts::table::{RagBinding, RagGeneration, TableId};
 
 pub(super) fn by_name(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     name: &str,
 ) -> ApplyResult<Option<RagBinding>> {
     let rows = tx.open_table(RAG_BINDINGS.def())?;
@@ -20,7 +20,7 @@ pub(super) fn by_name(
         .into_iter()
         .find(|r| r.table_name == name))
 }
-fn policy(tx: &kv::WriteTransaction<'_>, id: &str) -> ApplyResult<Option<RagBinding>> {
+fn policy(tx: &volume::kv::WriteTransaction<'_>, id: &str) -> ApplyResult<Option<RagBinding>> {
     let rows = tx.open_table(RAG_BINDINGS.def())?;
     Ok(RAG_BINDINGS.get_from(&rows, id.as_bytes())?)
 }
@@ -28,7 +28,7 @@ fn policy(tx: &kv::WriteTransaction<'_>, id: &str) -> ApplyResult<Option<RagBind
 // Verify the authenticated actor against committed placement again at apply,
 // so a stale primary cannot mutate a binding after promotion.
 fn require_primary(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     actor: &AuditInput,
     directory: &contracts::table::PartitionDirectorySnapshot,
 ) -> ApplyResult<()> {
@@ -65,7 +65,7 @@ fn require_primary(
 }
 
 pub(super) fn require_owner(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     actor: &AuditInput,
     id: TableId,
 ) -> ApplyResult<()> {
@@ -90,7 +90,7 @@ fn unchanged(meta: &RaftMeta) -> ApplyResult {
 }
 
 pub(super) fn commit(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     delta: &mut SnapshotDelta,
     row: RagBinding,
 ) -> ApplyResult<()> {
@@ -103,7 +103,7 @@ pub(super) fn commit(
 }
 
 pub(super) fn create(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: CreateGenerationTableCmd,
 ) -> ApplyResult {
@@ -223,7 +223,7 @@ pub(super) fn create(
 }
 
 pub(super) fn drop_bound(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     id: String,
     generation: u64,
@@ -264,7 +264,10 @@ pub(super) fn drop_bound(
     Ok((out, delta))
 }
 
-pub(super) fn refuse_bound_id(tx: &kv::WriteTransaction<'_>, id: TableId) -> ApplyResult<()> {
+pub(super) fn refuse_bound_id(
+    tx: &volume::kv::WriteTransaction<'_>,
+    id: TableId,
+) -> ApplyResult<()> {
     if RAG_BINDINGS
         .scan(&tx.open_table(RAG_BINDINGS.def())?)?
         .iter()

@@ -362,8 +362,8 @@ fn prepare_encoded_abort_drop_and_overlay_release_puts_and_dedup_pins() -> Resul
     );
     assert_eq!(fabric.cas_index().live_bytes(), base_live_bytes);
 
-    // 3. Overlay kv::WriteTransaction (prepare_encoded_kv) dropped without commit releases extents.
-    let db = kv::Database::raw(store.clone(), b"issue830_overlay")?;
+    // 3. Overlay volume::kv::WriteTransaction (prepare_encoded_kv) dropped without commit releases extents.
+    let db = volume::kv::Database::raw(store.clone(), b"issue830_overlay")?;
     let rel_before = tracking.releases();
     {
         let overlay_tx = db.begin_write()?;
@@ -537,7 +537,7 @@ fn overlay_commit_rejection_before_append_releases_puts_and_dedup_pins() -> Resu
         let new_content_ids: Vec<ContentId> =
             enc_new.chunks.iter().map(|c| ContentId(c.hash.0)).collect();
 
-        let db = kv::Database::raw(store.clone(), b"issue830_fenced")?;
+        let db = volume::kv::Database::raw(store.clone(), b"issue830_fenced")?;
         let (puts_before, pins_before, rel_before) =
             (tracking.puts(), tracking.pins(), tracking.releases());
         let overlay_tx = db.begin_write()?;
@@ -629,7 +629,7 @@ fn overlay_commit_rejection_before_append_releases_puts_and_dedup_pins() -> Resu
         let new_content_ids: Vec<ContentId> =
             enc_new.chunks.iter().map(|c| ContentId(c.hash.0)).collect();
 
-        let db = kv::Database::raw(store.clone(), b"issue830_preflush")?;
+        let db = volume::kv::Database::raw(store.clone(), b"issue830_preflush")?;
         let (puts_before, pins_before, rel_before) =
             (tracking.puts(), tracking.pins(), tracking.releases());
         let overlay_tx = db.begin_write()?;
@@ -703,7 +703,7 @@ fn overlay_wal_sync_failure_after_write_retains_extents_for_replayed_metadata() 
         let new_content_ids: Vec<ContentId> =
             enc_new.chunks.iter().map(|c| ContentId(c.hash.0)).collect();
 
-        let db = kv::Database::raw(store.clone(), b"issue830_sync_fail")?;
+        let db = volume::kv::Database::raw(store.clone(), b"issue830_sync_fail")?;
         let (puts_before, pins_before, rel_before) =
             (tracking.puts(), tracking.pins(), tracking.releases());
         let overlay_tx = db.begin_write()?;

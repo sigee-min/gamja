@@ -1907,7 +1907,7 @@ fn enrolled_guide_snapshot_tolerates_non_topology_revision_and_rejects_real_conf
     let raw = hist_view
         .get(&branch_obj_key(docs_ds, "dr-runbook.pdf")?)?
         .ok_or(Error::NotFound)?;
-    let receipt = objects::decode_branch_receipt(&raw)?.ok_or(Error::NotFound)?;
+    let receipt = filesystem::objects::decode_branch_receipt(&raw)?.ok_or(Error::NotFound)?;
     let mut body = Vec::new();
     shard
         .pool()

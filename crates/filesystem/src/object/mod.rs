@@ -6,7 +6,6 @@ mod read;
 mod stage;
 
 pub(crate) use pinned::NativeReads;
-pub use pinned::{NativeObjectHead, PinnedObject};
 pub(crate) use publish::check_condition;
 pub use read::VersionBaseFramesRequest;
 

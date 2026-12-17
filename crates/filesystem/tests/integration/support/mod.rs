@@ -1,10 +1,9 @@
 #![allow(clippy::disallowed_methods)]
 use filesystem::FileSystem;
-use metadata::MetadataStore;
+use filesystem::metadata::MetadataStore;
 use model::DatasetId;
 use std::{path::Path, sync::Arc};
 
-#[path = "../../../src/tests/blob.rs"]
 mod blob;
 pub use blob::TestBlob;
 
@@ -26,11 +25,12 @@ pub fn create(root: &Path) -> Fs {
 pub fn create_with_blob(root: &Path) -> (Fs, Arc<TestBlob>) {
     let store = create_store(root);
     let meta = Arc::new(
-        MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata").unwrap()).unwrap(),
+        MetadataStore::initialize(volume::kv::Database::raw(store.clone(), b"metadata").unwrap())
+            .unwrap(),
     );
     let blob = Arc::new(TestBlob::new(root));
     let fs = FileSystem::initialize(
-        kv::Database::raw(store, b"filesystem").unwrap(),
+        volume::kv::Database::raw(store, b"filesystem").unwrap(),
         DATASET,
         meta,
         blob.clone(),
@@ -41,12 +41,14 @@ pub fn create_with_blob(root: &Path) -> (Fs, Arc<TestBlob>) {
 pub fn open_with_store(root: &Path) -> (Arc<volume::Store>, Fs) {
     let store = open_store(root);
     let meta = Arc::new(
-        MetadataStore::open_database(kv::Database::raw(store.clone(), b"metadata").unwrap())
-            .unwrap(),
+        MetadataStore::open_database(
+            volume::kv::Database::raw(store.clone(), b"metadata").unwrap(),
+        )
+        .unwrap(),
     );
     let blob = Arc::new(TestBlob::new(root));
     let fs = FileSystem::open_database(
-        kv::Database::raw(store.clone(), b"filesystem").unwrap(),
+        volume::kv::Database::raw(store.clone(), b"filesystem").unwrap(),
         DATASET,
         meta,
         blob,
@@ -58,7 +60,7 @@ pub fn open(root: &Path) -> Fs {
     open_with_store(root).1
 }
 pub fn pending_decision_count(store: &Arc<volume::Store>) -> usize {
-    let db = kv::Database::raw(store.clone(), b"filesystem").unwrap();
+    let db = volume::kv::Database::raw(store.clone(), b"filesystem").unwrap();
     let tx = db.begin_read().unwrap();
     let mut count = 0usize;
     filesystem::roots::visit_snapshot_receipts(&tx, DATASET, &mut |root| {

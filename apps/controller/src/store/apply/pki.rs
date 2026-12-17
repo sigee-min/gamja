@@ -12,7 +12,7 @@ use contracts::controller::{PeerRole, RevokeCertStatus};
 use model::Error;
 
 pub(super) fn apply_init_ca(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     root: CaRootRecord,
 ) -> ApplyResult {
@@ -33,7 +33,7 @@ pub(super) fn apply_init_ca(
 }
 
 pub(super) fn apply_issue_join_token(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     record: JoinTokenRecord,
     audit: AuditInput,
@@ -85,7 +85,7 @@ pub(super) fn apply_issue_join_token(
 }
 
 pub(super) fn apply_revoke_join_token(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     token_id: [u8; 16],
     audit: AuditInput,
@@ -122,7 +122,7 @@ pub(super) fn apply_revoke_join_token(
 }
 
 pub(super) fn apply_enroll_cert(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     token_id: [u8; 16],
     now_ms: u64,
@@ -174,7 +174,7 @@ pub(super) fn apply_enroll_cert(
 }
 
 pub(super) fn apply_renew_cert(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cert_record: IssuedCertRecord,
     source_cert: Option<RenewSourceCert>,
@@ -220,7 +220,7 @@ pub(super) fn apply_renew_cert(
 }
 
 pub(super) fn apply_revoke_cert(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: RevokeCertCmd,
 ) -> ApplyResult {
@@ -323,7 +323,7 @@ pub(super) fn apply_revoke_cert(
 }
 
 fn record_issued_cert_in_tx(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cert_record: IssuedCertRecord,
     audit: AuditInput,
@@ -392,7 +392,7 @@ fn record_issued_cert_in_tx(
 }
 
 pub(super) fn apply_pki_command(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
 ) -> ApplyResult {

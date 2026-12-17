@@ -36,7 +36,7 @@ fn emit_receipt(
 /// All persisted inode bases and dirty blocks remain roots, including private stages and unlinked
 /// open/grace-protected inodes. Outstanding finalization notifications are replay-only references.
 pub fn visit_snapshot_receipts(
-    tx: &kv::ReadTransaction,
+    tx: &volume::kv::ReadTransaction,
     dataset: DatasetId,
     emit: &mut dyn FnMut(ReceiptRoot) -> Result<()>,
 ) -> Result<()> {

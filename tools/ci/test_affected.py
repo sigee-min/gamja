@@ -77,7 +77,7 @@ class DagTests(unittest.TestCase):
         gw_features["nfs"].append("dep:s3")
         edge("gamja-agent", "auth", "dev")
         edge("gamja-agent", "hooks", "build")
-        edge("gamja", "metadata")
+        edge("gamja", "filesystem")
         edge("kvstore", "streaming")
         edge("model", "contracts")
         edge("gamja-controller", "gamja-edge")
@@ -89,7 +89,7 @@ class DagTests(unittest.TestCase):
                         "gamja-gateway/nfs (normal): forbidden dashboard, s3", "s3 (all): forbidden gamja-console",
                         "stack-client (all): forbidden volume", "gamja-console/user enables auth/scim-admin", "gamja-console/user enables placement",
                         "gamja-console/admin enables s3", "gamja-agent (all): forbidden auth, hooks",
-                        "gamja (direct normal): forbidden metadata", "kvstore (direct normal): forbidden streaming",
+                        "gamja (direct normal): forbidden filesystem", "kvstore (direct normal): forbidden streaming",
                         "model (layer)", "gamja-controller (layer)", "transport (domain): forbidden volume",
                         "gamja-gateway/rdb (normal): forbidden dashboard"):
             self.assertIn(message, errors)

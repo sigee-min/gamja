@@ -1,6 +1,3 @@
-#[cfg(test)]
-mod tests;
-
 use super::{Inner, Snapshot, delta_overlay::OverlayExportCursor, read};
 use crate::{
     Error, Result,

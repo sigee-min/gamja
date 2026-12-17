@@ -20,6 +20,10 @@ mod device_queue;
 mod device_replacement;
 #[path = "integration/device_scratch.rs"]
 mod device_scratch;
+#[path = "integration/kv_native.rs"]
+mod kv_native;
+#[path = "integration/kv_tables.rs"]
+mod kv_tables;
 #[path = "integration/online_geometry.rs"]
 mod online_geometry;
 #[path = "integration/support.rs"]

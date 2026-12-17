@@ -123,7 +123,7 @@ impl NativeBlob {
         &self,
         dataset: DatasetId,
         limit: usize,
-        acknowledge: impl FnOnce(&mut dyn kv::RawKv, usize) -> Result<()>,
+        acknowledge: impl FnOnce(&mut dyn volume::kv::RawKv, usize) -> Result<()>,
     ) -> Result<usize> {
         let limit = limit.clamp(1, 64);
         let _active = self.enter()?;

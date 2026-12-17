@@ -6,9 +6,9 @@ use super::{
     keys,
 };
 use contracts::slab::{ExtentPtr, PTR_DELTA_BYTES};
-use kv::RawKv;
 use model::{DatasetId, Error, PreparedReceipt, Result, cdc};
 use std::{io::Write, ops::Range};
+use volume::kv::RawKv;
 use volume::{Transaction, budget::WriteCost};
 
 pub(crate) const MAX_FRAMES: usize = super::MAX_SMALL_BYTES.div_ceil(cdc::MIN_BYTES);

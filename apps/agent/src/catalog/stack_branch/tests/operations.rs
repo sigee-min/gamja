@@ -75,7 +75,7 @@ fn stage(fx: &K4Fixture, ds: DatasetId, tid: TableId, stack: &StackRef) {
                 .to_string(),
         )
     };
-    let key = objects::encode_branch_object_key(
+    let key = filesystem::objects::encode_branch_object_key(
         &BranchSelector {
             branch_name: id(MemberService::S3),
             as_of_ms: None,
@@ -1516,7 +1516,7 @@ fn restore_point_fork_holds_original_cut_across_restart_and_lost_reply() {
         .iter()
         .find(|m| m.service == MemberService::S3)
         .unwrap();
-    let key = objects::encode_branch_object_key(
+    let key = filesystem::objects::encode_branch_object_key(
         &BranchSelector {
             branch_name: Some(m.branch_id.to_string()),
             as_of_ms: None,
@@ -1573,7 +1573,7 @@ fn detailed_diff_uses_pinned_images_and_rejects_stale_or_substituted_pages() {
     .unwrap();
     stage(&fx, ds, tid, &source);
     fx.put_table_str(tid, "order", "main-now");
-    let key = objects::encode_branch_object_key(
+    let key = filesystem::objects::encode_branch_object_key(
         &BranchSelector {
             branch_name: Some(source.members[0].branch_id.to_string()),
             as_of_ms: None,

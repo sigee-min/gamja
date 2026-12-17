@@ -148,7 +148,7 @@ all() - (
       test(/^recovery::/)
     | test(/^safety::/)
   ))
-  | (package(kv) & binary(integration) & test(/^native::durability::/))
+  | (package(volume) & binary(integration) & test(/^kv_native::durability::/))
   | (package(transport) & binary(integration) & (
       test(/^block_import::/)
     | test(/^owner_paths::durability::/)
@@ -245,7 +245,7 @@ default-filter = """
     test(/^recovery::/)
   | test(/^safety::/)
 ))
-| (package(kv) & binary(integration) & test(/^native::durability::/))
+| (package(volume) & binary(integration) & test(/^kv_native::durability::/))
 | (package(transport) & binary(integration) & (
     test(/^block_import::/)
   | test(/^owner_paths::durability::/)

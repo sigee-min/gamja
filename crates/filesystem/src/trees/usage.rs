@@ -3,8 +3,8 @@
 //! (including hard links) even though their roots have already been detached.
 use crate::{directory::common::*, format::*, model::*};
 use contracts::{BlobPort, NamespacePort, files::FileKind};
-use kv::{ReadTransaction, WriteTransaction};
 use std::collections::BTreeMap;
+use volume::kv::{ReadTransaction, WriteTransaction};
 
 const PAGE: usize = 64;
 const MAX_DEPTH: usize = 4096;
@@ -262,7 +262,7 @@ struct MultiLinkUsage {
 struct TreeUsage {
     single_bytes: u64,
     multi: BTreeMap<u64, MultiLinkUsage>,
-    memory: kv::MemoryLease,
+    memory: volume::kv::MemoryLease,
 }
 
 fn subtree_usage_at(tx: &ReadTransaction, root: u64) -> Result<TreeUsage> {
@@ -429,21 +429,4 @@ impl<M: NamespacePort, B: BlobPort> crate::FileSystem<M, B> {
             Err(error) => Err(error),
         }
     }
-}
-
-/// Logical bytes of every distinct regular file reachable from the live root at `tx`.
-#[cfg(test)]
-pub(crate) fn snapshot_visible_file_bytes(tx: &ReadTransaction) -> ::model::Result<u64> {
-    let root = contracts::files::ROOT_INODE;
-    (|| {
-        let node = read_node(tx, root)?;
-        if node.attrs.kind != FileKind::Directory || node.attrs.nlink == 0 {
-            return Err(corrupt("invalid filesystem root"));
-        }
-        staged_tree_bytes_at(tx, root)
-    })()
-    .map_err(|error| match error {
-        Error::Storage(error) => error,
-        _ => ::model::Error::corruption("invalid filesystem snapshot record"),
-    })
 }

@@ -2,8 +2,6 @@
 
 mod io_file;
 mod scheduler;
-#[cfg(test)]
-mod tests;
 mod trace;
 
 pub(crate) use io_file::IoFile;

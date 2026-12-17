@@ -3188,9 +3188,9 @@ fn all_pool_object_publication_paths_preserve_branch_cow_history() -> model::Res
         let model::ObjectReference::Blob(receipt) = &expected.reference else {
             panic!("expected Blob reference for '{key}'");
         };
-        let objects::BranchObjectEntry::LiveReceipt {
+        let filesystem::objects::BranchObjectEntry::LiveReceipt {
             receipt: retained, ..
-        } = objects::decode_branch_entry(&raw).unwrap()
+        } = filesystem::objects::decode_branch_entry(&raw).unwrap()
         else {
             panic!("lost receipt")
         };

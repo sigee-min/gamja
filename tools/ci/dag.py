@@ -10,21 +10,21 @@ from workspace_hack_host import LINUX_TARGET, MACOS_TARGET, resolve_features
 LAYERS = (
     "model",
     "contracts pki erasure vector streaming stack",
-    "volume kv metadata placement transport",
-    "stack-client branch replication filesystem objects table rdb",
+    "volume placement transport",
+    "stack-client branch replication filesystem table rdb",
     "pool auth autopilot gateway-kit dashboard hooks sqs",
     "s3 nfs registry webdav function id-vault kvstore",
     "gateway-e2e gamja gamja-agent gamja-autopilot gamja-console gamja-controller gamja-csi gamja-operator gamja-gateway gamja-id gamja-edge bench workspace-hack",
 )
-STORAGE_ENGINES = "volume kv metadata placement branch replication filesystem objects table rdb pool".split()
+STORAGE_ENGINES = "volume placement branch replication filesystem table rdb pool".split()
 PROTOCOL_AND_CONTROL = "transport gateway-kit hooks auth autopilot dashboard s3 nfs registry webdav function id-vault kvstore".split()
 PROTOCOL_GATEWAYS = "s3 nfs registry webdav function kvstore gamja-gateway gamja-edge".split()
 
 PROTOCOL_TESTS = "gamja-gateway gamja-id s3 stack-client".split()
 TEST_BAN = "gamja-agent gamja-controller gamja-console pool table volume"
-NO_JSON = "volume kv metadata branch replication filesystem objects table rdb vector erasure".split()
+NO_JSON = "volume branch replication filesystem table rdb vector erasure".split()
 
-GATEWAY_BASE_BAN = "pool replication volume kv filesystem erasure table rdb vector dashboard tonic hooks autopilot id-vault"
+GATEWAY_BASE_BAN = "pool replication volume filesystem erasure table rdb vector dashboard tonic hooks autopilot id-vault"
 GATEWAY_ROLE_NORMAL = {
     "s3": f"{GATEWAY_BASE_BAN} nfs registry webdav function kvstore",
     "nfs": f"{GATEWAY_BASE_BAN} s3 registry webdav function kvstore auth",
@@ -32,9 +32,9 @@ GATEWAY_ROLE_NORMAL = {
     "webdav": f"{GATEWAY_BASE_BAN} s3 nfs registry function kvstore",
     "table": f"{GATEWAY_BASE_BAN} s3 nfs registry webdav function kvstore",
     "sqs": f"{GATEWAY_BASE_BAN} s3 nfs registry webdav function kvstore",
-    "function": f"{GATEWAY_BASE_BAN} metadata branch objects s3 nfs registry webdav kvstore",
-    "rdb": f"{GATEWAY_BASE_BAN} objects s3 nfs registry webdav sqs function kvstore gamja-agent",
-    "kvstore": f"{GATEWAY_BASE_BAN} objects s3 nfs registry webdav sqs function gamja-agent",
+    "function": f"{GATEWAY_BASE_BAN} branch s3 nfs registry webdav kvstore",
+    "rdb": f"{GATEWAY_BASE_BAN} s3 nfs registry webdav sqs function kvstore gamja-agent",
+    "kvstore": f"{GATEWAY_BASE_BAN} s3 nfs registry webdav sqs function gamja-agent",
 }
 GATEWAY_ROLE_ALL = {
     "s3": f"{GATEWAY_BASE_BAN} {TEST_BAN} nfs registry webdav function kvstore",
@@ -43,38 +43,38 @@ GATEWAY_ROLE_ALL = {
     "webdav": f"{GATEWAY_BASE_BAN} {TEST_BAN} s3 nfs registry function kvstore",
     "table": f"{GATEWAY_BASE_BAN} {TEST_BAN} s3 nfs registry webdav function kvstore",
     "sqs": f"{GATEWAY_BASE_BAN} {TEST_BAN} s3 nfs registry webdav function kvstore",
-    "function": f"{GATEWAY_BASE_BAN} {TEST_BAN} metadata branch objects s3 nfs registry webdav kvstore",
+    "function": f"{GATEWAY_BASE_BAN} {TEST_BAN} branch s3 nfs registry webdav kvstore",
     "rdb": f"{GATEWAY_BASE_BAN} {TEST_BAN} s3 nfs registry webdav function kvstore",
     "kvstore": f"{GATEWAY_BASE_BAN} {TEST_BAN} s3 nfs registry webdav function",
 }
 
 ALL = {
     **dict.fromkeys(PROTOCOL_TESTS, TEST_BAN),
-    "gamja-controller": "pool filesystem objects erasure table rdb vector s3 nfs registry webdav auth dashboard tonic autopilot id-vault",
-    "gamja-edge": "pool replication volume kv metadata placement branch filesystem objects erasure table rdb vector s3 nfs registry webdav sqs function dashboard tonic hooks autopilot id-vault",
+    "gamja-controller": "pool filesystem erasure table rdb vector s3 nfs registry webdav auth dashboard tonic autopilot id-vault",
+    "gamja-edge": "pool replication volume placement branch filesystem erasure table rdb vector s3 nfs registry webdav sqs function dashboard tonic hooks autopilot id-vault",
     "gamja-agent": "s3 nfs registry webdav auth dashboard tonic hooks autopilot id-vault",
-    "gamja-console": "pool replication volume kv filesystem erasure table rdb vector nfs webdav objects metadata tonic autopilot id-vault",
-    "gamja-autopilot": "pool replication volume kv filesystem erasure table rdb vector s3 nfs registry webdav auth dashboard tonic hooks id-vault",
+    "gamja-console": "pool replication volume filesystem erasure table rdb vector nfs webdav tonic autopilot id-vault",
+    "gamja-autopilot": "pool replication volume filesystem erasure table rdb vector s3 nfs registry webdav auth dashboard tonic hooks id-vault",
     "gamja": "table rdb vector s3 nfs registry webdav dashboard tonic gamja-controller hooks autopilot gateway-kit id-vault",
     "pki": "transport gateway-kit hyper quinn id-vault",
     "transport": "gateway-kit id-vault rdb",
     "replication": "pool branch rdb s3 nfs registry webdav auth dashboard tonic hooks autopilot id-vault",
-    "branch": "pool table rdb objects replication filesystem erasure vector s3 nfs registry webdav auth dashboard tonic hooks autopilot gateway-kit kv metadata placement pki streaming id-vault",
+    "branch": "pool table rdb replication filesystem erasure vector s3 nfs registry webdav auth dashboard tonic hooks autopilot gateway-kit placement pki streaming id-vault",
 }
 
 NORMAL = {
-    "gamja-id": "pool replication filesystem objects erasure s3 nfs registry webdav sqs rdb dashboard tonic gamja-controller",
+    "gamja-id": "pool replication filesystem erasure s3 nfs registry webdav sqs rdb dashboard tonic gamja-controller",
     "gamja-csi": "pool replication table rdb vector s3 nfs registry webdav auth dashboard hooks autopilot gateway-kit id-vault",
-    "gamja-operator": "pool replication volume kv metadata placement branch filesystem objects erasure table rdb vector s3 nfs registry webdav sqs function dashboard tonic hooks autopilot id-vault",
-    "function": "pool replication volume kv metadata placement branch filesystem objects erasure table rdb vector s3 nfs registry webdav sqs dashboard tonic hooks autopilot gateway-kit id-vault",
-    "kvstore": "pool replication volume kv metadata placement branch filesystem objects erasure table rdb vector s3 nfs registry webdav sqs function dashboard tonic hooks autopilot gateway-kit auth id-vault",
+    "gamja-operator": "pool replication volume placement branch filesystem erasure table rdb vector s3 nfs registry webdav sqs function dashboard tonic hooks autopilot id-vault",
+    "function": "pool replication volume placement branch filesystem erasure table rdb vector s3 nfs registry webdav sqs dashboard tonic hooks autopilot gateway-kit id-vault",
+    "kvstore": "pool replication volume placement branch filesystem erasure table rdb vector s3 nfs registry webdav sqs function dashboard tonic hooks autopilot gateway-kit auth id-vault",
 }
 
 DIRECT = {
     "kvstore": "model contracts bytes tokio thiserror serde serde_json",
     "stack": "model contracts async-trait futures-util parking_lot regex schemars serde serde_json sha2 tokio toml",
 }
-CLI_DIRECT = "table rdb vector s3 nfs registry webdav dashboard filesystem objects metadata kv erasure hooks autopilot gateway-kit replication id-vault".split()
+CLI_DIRECT = "table rdb vector s3 nfs registry webdav dashboard filesystem erasure hooks autopilot gateway-kit replication id-vault".split()
 
 
 def external_pins(manifest):
@@ -117,9 +117,9 @@ def violations(metadata):
 
     # Include even inactive optional declarations for the workspace constitution.
     domains = {
-        "replication": "pool branch filesystem objects table transport gateway-kit hooks auth autopilot dashboard s3 nfs registry webdav",
-        "table": "pool replication filesystem objects rdb transport gateway-kit hooks auth autopilot dashboard s3 nfs registry webdav",
-        "rdb": "pool replication filesystem objects table sqs transport gateway-kit hooks auth autopilot dashboard s3 nfs registry webdav id-vault",
+        "replication": "pool branch filesystem table transport gateway-kit hooks auth autopilot dashboard s3 nfs registry webdav",
+        "table": "pool replication filesystem rdb transport gateway-kit hooks auth autopilot dashboard s3 nfs registry webdav",
+        "rdb": "pool replication filesystem table sqs transport gateway-kit hooks auth autopilot dashboard s3 nfs registry webdav id-vault",
         "pki": "transport gateway-kit",
         "transport": "gateway-kit hooks auth autopilot dashboard s3 nfs registry webdav",
         "gamja-controller": "id-vault",
@@ -140,7 +140,7 @@ def violations(metadata):
         if name in STORAGE_ENGINES:
             banned.update(PROTOCOL_AND_CONTROL)
         if name in PROTOCOL_GATEWAYS:
-            banned.update("pool replication volume kv metadata filesystem objects branch erasure table rdb vector".split())
+            banned.update("pool replication volume filesystem branch erasure table rdb vector".split())
         yield from reject(name, "domain", seen & banned)
 
     target = MACOS_TARGET if sys.platform == "darwin" else LINUX_TARGET

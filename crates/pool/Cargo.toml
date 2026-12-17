@@ -16,10 +16,7 @@ contracts = { path = "../contracts", features = ["object", "files", "block", "ta
 replication = { path = "../replication" }
 placement = { path = "../placement" }
 volume = { path = "../volume" }
-kv = { path = "../kv" }
-metadata = { path = "../metadata" }
 filesystem = { path = "../filesystem" }
-objects = { path = "../objects" }
 arc-swap.workspace = true
 blake3.workspace = true
 bytes.workspace = true

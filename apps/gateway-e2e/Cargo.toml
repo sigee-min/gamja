@@ -34,8 +34,8 @@ hyper-util = { workspace = true, features = ["tokio"] }
 id-vault = { path = "../../crates/id-vault" }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 kvstore = { path = "../../crates/kvstore" }
+filesystem = { path = "../../crates/filesystem" }
 model = { path = "../../crates/model" }
-objects = { path = "../../crates/objects" }
 parking_lot.workspace = true
 pki = { path = "../../crates/pki", features = ["test-support"] }
 pool = { path = "../../crates/pool" }

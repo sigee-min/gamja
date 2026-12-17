@@ -22,8 +22,8 @@ use contracts::{
     branch_merge::ObjectMerge,
     s3_events::{ObjectRemovedKind, S3EventPublicationSource, codec::MAX_SOURCE_BYTES},
 };
+use filesystem::objects::{BranchObjectEntry, decode_branch_entry, parse_dataset_obj_key};
 use model::{CommittedObject, Error, ObjectInfo, OperationId, Result, binary};
-use objects::{BranchObjectEntry, decode_branch_entry, parse_dataset_obj_key};
 use std::sync::Arc;
 use volume::{
     Transaction,
@@ -101,7 +101,7 @@ impl Runtime {
         crate::storage::check_condition(condition, current.as_ref())?;
         if dataset != model::DatasetId::SYSTEM {
             let old_size = current.as_ref().map_or(0, |o| o.size);
-            kv::check_guarded_u64_delta_preflight(
+            volume::kv::check_guarded_u64_delta_preflight(
                 &self.bound.pool.store,
                 &contracts::ops::quota_dataset_bytes_key(dataset),
                 contracts::ops::signed_usage_delta(new_size, old_size),
@@ -420,7 +420,7 @@ impl View {
         let progress = decode_merge_progress(cursor)?;
         let (dataset, key) = target(&progress)?;
         let put = if store
-            .get(&metadata::MetadataStore::retired_key(dataset))?
+            .get(&filesystem::metadata::MetadataStore::retired_key(dataset))?
             .is_some()
         {
             None

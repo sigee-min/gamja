@@ -22,7 +22,7 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
         {
             let pool = Pool::open(std::slice::from_ref(&path), volume::Limits::default()).unwrap();
             let files = pool.filesystem(dataset, true).unwrap();
-            let shared = objects::FileObjects::new(files.clone()).unwrap();
+            let shared = filesystem::objects::FileObjects::new(files.clone()).unwrap();
             for key in ["dense/a/x", "dense/a-", "dense/a.", "dense/a0", "dense/aé"] {
                 shared
                     .put_object(
@@ -119,7 +119,7 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
             pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
             pool.filesystem(dataset, false).unwrap(),
         );
-        let shared = objects::FileObjects::new(files.clone()).unwrap();
+        let shared = filesystem::objects::FileObjects::new(files.clone()).unwrap();
 
         let before = store.telemetry().reads;
         let page = shared
@@ -245,7 +245,7 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
         );
 
         let files = pool.filesystem(dataset, true).unwrap();
-        let shared = objects::FileObjects::new(files.clone()).unwrap();
+        let shared = filesystem::objects::FileObjects::new(files.clone()).unwrap();
         let shared_obj = shared
             .put_object(
                 dataset,

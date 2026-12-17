@@ -204,12 +204,12 @@ fn discover_shard_datasets(
 ) -> Result<()> {
     // 1. Metadata namespaces (`metadata` and `system_metadata`) — covers inline & blob objects.
     for namespace in [b"metadata".as_slice(), b"system_metadata".as_slice()] {
-        let tx = match kv::Database::read_from_snapshot(snap.try_clone()?, namespace) {
+        let tx = match volume::kv::Database::read_from_snapshot(snap.try_clone()?, namespace) {
             Ok(tx) => tx,
             Err(Error::NotFound) => continue,
             Err(err) => return Err(err),
         };
-        metadata::visit_snapshot_datasets(&tx, |dataset| {
+        filesystem::metadata::visit_snapshot_datasets(&tx, |dataset| {
             record_dataset_pin(dataset, shard_id, current, discovered, budget)
         })?;
     }

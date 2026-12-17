@@ -1047,12 +1047,12 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("gamja-gateway", "\n".join(ci_workspace.validate_staged_binary_targets(metadata)))
 
     def test_lint_clippy_and_console_follow_the_affected_scope(self) -> None:
-        scope = affected.ci_scope(["crates/kv/tests/integration.rs"], _metadata())
+        scope = affected.ci_scope(["crates/volume/tests/integration.rs"], _metadata())
         commands = lint.commands(scope)
         self.assertNotIn("console", commands)
         self.assertNotIn("--workspace", commands["clippy"])
         self.assertEqual(commands["clippy"][4], "ci")
-        self.assertIn("kv", commands["clippy"])
+        self.assertIn("volume", commands["clippy"])
 
 
 class CacheReplayTests(unittest.TestCase):
@@ -1390,7 +1390,7 @@ class TierTests(unittest.TestCase):
     def test_golden_placement(self):
         metadata = _metadata()
         for path, count in (
-            ("crates/kv/tests/integration.rs", 1),
+            ("crates/volume/tests/integration.rs", 1),
             ("crates/auth/tests/integration/identity_flow.rs", 1),
             ("apps/csi/src/main.rs", 1),
             ("README.md", 0),

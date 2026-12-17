@@ -4,7 +4,7 @@
 use super::{Runtime, table_kv};
 use crate::{BlobPurgeBatch, Pool};
 use contracts::storage::{KvBatchOp, encode_tkv1_ops};
-use metadata::MetadataStore;
+use filesystem::metadata::MetadataStore;
 use model::{
     DatasetId, Error, Result,
     binary::{BinaryReader, BinaryWriter, seal_blake3_frame, verify_blake3_frame},
@@ -181,7 +181,7 @@ pub(super) fn project(
         }
         writes
     };
-    let stage = |raw: &mut dyn kv::RawKv, count: usize| -> Result<()> {
+    let stage = |raw: &mut dyn volume::kv::RawKv, count: usize| -> Result<()> {
         let before = match raw.get(&marker)? {
             Some(v) => Some(v),
             None => raw.get(key)?,

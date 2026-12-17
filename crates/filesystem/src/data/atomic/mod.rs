@@ -36,7 +36,10 @@ pub trait AtomicBlockPlan: Send {
     fn refresh(&mut self) -> Result<()> {
         Ok(())
     }
-    fn publish(&self, transaction: &kv::WriteTransaction<'_>) -> Result<Vec<PreparedReceipt>>;
+    fn publish(
+        &self,
+        transaction: &volume::kv::WriteTransaction<'_>,
+    ) -> Result<Vec<PreparedReceipt>>;
 }
 /// Embedded storage-owner hook that encodes and streams filesystem data blocks before
 /// acquiring the shared volume write transaction.
@@ -273,7 +276,7 @@ fn verify_atomic_receipts(
 }
 
 fn apply_atomic_blocks(
-    transaction: &kv::WriteTransaction<'_>,
+    transaction: &volume::kv::WriteTransaction<'_>,
     inode: u64,
     generation: Option<u64>,
     end: u64,

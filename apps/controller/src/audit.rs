@@ -10,9 +10,9 @@ use contracts::{
         verify_audit_chain,
     },
 };
-use kv::{ReadOnlyTable, Table};
 use model::{Error, Result, text::truncate_utf8_in_place};
 use serde::{Deserialize, Serialize};
+use volume::kv::{ReadOnlyTable, Table};
 
 /// Unhashed deterministic audit event input carried inside a replicated [`crate::store::ControllerCommand`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

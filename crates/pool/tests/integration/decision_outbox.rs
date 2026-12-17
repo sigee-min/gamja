@@ -1,6 +1,6 @@
 use crate::support::create_image;
 use contracts::{BlobPort, DecisionOutbox, MetadataPort, NamespacePort};
-use metadata::MetadataStore;
+use filesystem::metadata::MetadataStore;
 use model::{DatasetId, OperationId, UploadRequest};
 use pool::{Pool, SYSTEM_DATASET, blob::StageKind};
 use std::{io::Cursor, time::Duration};
@@ -15,7 +15,7 @@ fn outbox_preserved_across_maintenance_and_recovered_for_user_and_system_without
         let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
         let (blob, user) = (pool.blob(), pool.metadata());
         let system = MetadataStore::open_database(
-            kv::Database::raw(
+            volume::kv::Database::raw(
                 pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
                 b"system_metadata",
             )
@@ -69,16 +69,18 @@ fn outbox_preserved_across_maintenance_and_recovered_for_user_and_system_without
             )
             .unwrap();
         for namespace in [b"metadata".as_slice(), b"system_metadata".as_slice()] {
-            let db = kv::Database::raw(
+            let db = volume::kv::Database::raw(
                 pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
                 namespace,
             )
             .unwrap();
             let tx = db.begin_write().unwrap();
-            tx.open_table(kv::TableDefinition::<&[u8], &[u8]>::new("operations"))
-                .unwrap()
-                .insert([0; 24].as_slice(), &[255][..])
-                .unwrap();
+            tx.open_table(volume::kv::TableDefinition::<&[u8], &[u8]>::new(
+                "operations",
+            ))
+            .unwrap()
+            .insert([0; 24].as_slice(), &[255][..])
+            .unwrap();
             tx.commit().unwrap();
         }
     }
@@ -119,7 +121,7 @@ fn outbox_preserved_across_maintenance_and_recovered_for_user_and_system_without
     let (user, system) = (
         pool.metadata(),
         MetadataStore::open_database(
-            kv::Database::raw(
+            volume::kv::Database::raw(
                 pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
                 b"system_metadata",
             )

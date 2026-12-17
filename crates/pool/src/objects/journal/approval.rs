@@ -183,7 +183,7 @@ pub(crate) fn prepare_write(
     drop(current);
     let delta = contracts::ops::signed_usage_delta(staged.logical_bytes, prev_size);
     if target.dataset != DatasetId::SYSTEM {
-        kv::check_guarded_u64_delta_preflight(
+        volume::kv::check_guarded_u64_delta_preflight(
             &pool.store,
             &contracts::ops::quota_dataset_bytes_key(target.dataset),
             delta,
@@ -374,7 +374,7 @@ impl View {
         let (_, description) = describe(&self.store, &payload, record, &decision)?;
         if self
             .store
-            .get(&metadata::MetadataStore::retired_key(
+            .get(&filesystem::metadata::MetadataStore::retired_key(
                 description.object.dataset_id,
             ))?
             .is_some()
@@ -447,7 +447,7 @@ impl View {
         for row in candidates {
             let dataset = row.object.dataset_id;
             if snapshot
-                .get(&metadata::MetadataStore::retired_key(dataset))?
+                .get(&filesystem::metadata::MetadataStore::retired_key(dataset))?
                 .is_some()
             {
                 continue;
@@ -528,7 +528,7 @@ impl View {
             },
         )?;
         if snapshot
-            .get(&metadata::MetadataStore::retired_key(dataset))?
+            .get(&filesystem::metadata::MetadataStore::retired_key(dataset))?
             .is_some()
         {
             return Err(Error::NotFound);
@@ -632,7 +632,9 @@ impl View {
             },
         )?;
         if snapshot
-            .get(&metadata::MetadataStore::retired_key(object.dataset_id))?
+            .get(&filesystem::metadata::MetadataStore::retired_key(
+                object.dataset_id,
+            ))?
             .is_some()
         {
             return Err(Error::NotFound);
@@ -666,7 +668,7 @@ impl View {
             "S3 list",
         )?;
         if snapshot
-            .get(&metadata::MetadataStore::retired_key(dataset))?
+            .get(&filesystem::metadata::MetadataStore::retired_key(dataset))?
             .is_some()
         {
             return Ok(ObjectPage {

@@ -19,8 +19,8 @@ use contracts::{
     },
     table::TABLE_KEY_PREFIX,
 };
+use filesystem::objects::{BranchObjectEntry, decode_branch_entry, parse_dataset_obj_key};
 use model::{Error, Result};
-use objects::{BranchObjectEntry, decode_branch_entry, parse_dataset_obj_key};
 use volume::Snapshot;
 
 pub(super) struct ScannedPage {

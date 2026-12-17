@@ -16,8 +16,6 @@ use crate::{
 };
 
 pub use batch::PhysicalRangeBatch;
-#[cfg(test)]
-pub(super) use batch::{BATCH_QUEUE_ENTRY_BYTES, MAX_BATCH_CHUNK_REQUESTS};
 #[cfg(any(test, feature = "test-fast-sync"))]
 pub use scan::overlay_row_materializations;
 pub(super) use scan::{

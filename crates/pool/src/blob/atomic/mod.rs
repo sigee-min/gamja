@@ -352,7 +352,7 @@ impl NativeBlob {
 
     pub fn prepare_encoded_kv(
         &self,
-        tx: &mut dyn kv::RawKv,
+        tx: &mut dyn volume::kv::RawKv,
         encoded: &EncodedBlob,
     ) -> Result<PreparedReceipt> {
         let mut receipts = self.prepare_encoded_batch(tx, &[encoded], None)?;
@@ -369,7 +369,7 @@ impl NativeBlob {
     }
 
     pub(crate) fn check_named_operation(
-        tx: &mut dyn kv::RawKv,
+        tx: &mut dyn volume::kv::RawKv,
         dataset: model::DatasetId,
         operation: model::OperationId,
     ) -> Result<()> {
@@ -408,7 +408,7 @@ impl NativeBlob {
 
     fn prepare_encoded_batch(
         &self,
-        tx: &mut dyn kv::RawKv,
+        tx: &mut dyn volume::kv::RawKv,
         encoded: &[&EncodedBlob],
         names: Option<&[model::OperationId]>,
     ) -> Result<Vec<PreparedReceipt>> {

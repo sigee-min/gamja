@@ -6,7 +6,7 @@ use crate::{
     blob::{EncodedBlob, NativeBlob},
 };
 use contracts::{ObjectPublication, ObjectService, OperationAllocator};
-use metadata::{MetadataStore, NativeCommit};
+use filesystem::metadata::{MetadataStore, NativeCommit};
 use model::*;
 use std::{
     io::{Cursor, Read, Write},

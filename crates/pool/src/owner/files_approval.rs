@@ -219,7 +219,7 @@ pub(crate) fn prepare_write(
     };
     let new_size = prev_size.max(edit.offset + u64::from(edit.bytes));
     let delta = contracts::ops::signed_usage_delta(new_size, prev_size);
-    kv::check_guarded_u64_delta_preflight(
+    volume::kv::check_guarded_u64_delta_preflight(
         &pool.store,
         &contracts::ops::quota_dataset_bytes_key(staged.dataset),
         delta,
@@ -680,7 +680,7 @@ impl View {
                 .snapshot_pending(|row| row.dataset == dataset, |row| row.reader, "Files")?;
         if rows.is_empty()
             || snapshot
-                .get(&metadata::MetadataStore::retired_key(dataset))?
+                .get(&filesystem::metadata::MetadataStore::retired_key(dataset))?
                 .is_some()
         {
             return Ok((snapshot, 0));
@@ -712,7 +712,9 @@ impl View {
         let mut seen = BTreeSet::new();
         for row in rows {
             if snapshot
-                .get(&metadata::MetadataStore::retired_key(row.dataset))?
+                .get(&filesystem::metadata::MetadataStore::retired_key(
+                    row.dataset,
+                ))?
                 .is_some()
             {
                 continue;
@@ -749,7 +751,7 @@ impl View {
             self.slots
                 .snapshot_pending(predicate, |row| row.reader, "Files approval")?;
         if snapshot
-            .get(&metadata::MetadataStore::retired_key(dataset))?
+            .get(&filesystem::metadata::MetadataStore::retired_key(dataset))?
             .is_some()
         {
             return Err(Error::NotFound);

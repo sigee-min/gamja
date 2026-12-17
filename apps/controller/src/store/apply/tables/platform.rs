@@ -4,7 +4,7 @@ use super::*;
 use crate::store::{AGENTS_TABLE, platform_ownership::verify_group};
 use contracts::table::{PartitionId, PartitionRange, PlatformTableIdRecord};
 
-pub(super) fn bound(tx: &kv::WriteTransaction<'_>, id: TableId) -> ApplyResult<bool> {
+pub(super) fn bound(tx: &volume::kv::WriteTransaction<'_>, id: TableId) -> ApplyResult<bool> {
     let ids = tx.open_table(PLATFORM_TABLE_IDS_TABLE.def())?;
     Ok(PLATFORM_TABLE_IDS_TABLE
         .scan(&ids)?
@@ -13,7 +13,7 @@ pub(super) fn bound(tx: &kv::WriteTransaction<'_>, id: TableId) -> ApplyResult<b
 }
 
 pub(super) fn create(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     record: PlatformTableIdRecord,
     expected_revision: u64,
@@ -78,7 +78,7 @@ pub(super) fn create(
 }
 
 pub(super) fn verify_cover(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     directory: &PartitionDirectorySnapshot,
 ) -> ApplyResult<()> {
     let groups = tx.open_table(REPLICA_GROUPS_TABLE.def())?;

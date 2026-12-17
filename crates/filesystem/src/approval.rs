@@ -38,13 +38,16 @@ pub trait FilesApproval: Send + Sync {
     fn require_healthy(&self) -> ::model::Result<()>;
 
     /// Capture one consistent `(snapshot, pending)` view for a single inode.
-    fn capture_inode(&self, inode: u64) -> ::model::Result<(kv::Snapshot, Option<ApprovedView>)>;
+    fn capture_inode(
+        &self,
+        inode: u64,
+    ) -> ::model::Result<(volume::kv::Snapshot, Option<ApprovedView>)>;
 
     /// Capture one consistent `(snapshot, pending)` view for the whole dataset.
-    fn capture_dataset(&self) -> ::model::Result<(kv::Snapshot, Option<ApprovedView>)>;
+    fn capture_dataset(&self) -> ::model::Result<(volume::kv::Snapshot, Option<ApprovedView>)>;
 
     /// Capture one consistent `(snapshot, pending_edit_count)` for computing `live_epoch`.
-    fn pending_dataset_count(&self) -> ::model::Result<(kv::Snapshot, u64)>;
+    fn pending_dataset_count(&self) -> ::model::Result<(volume::kv::Snapshot, u64)>;
 
     /// Route a bounded regular-file write through the shared approval journal.
     ///
@@ -88,7 +91,7 @@ impl<M, B> FileSystem<M, B> {
     pub(crate) fn read_transaction_for_inode(
         &self,
         inode: u64,
-    ) -> Result<(kv::ReadTransaction, Option<ApprovedView>)> {
+    ) -> Result<(volume::kv::ReadTransaction, Option<ApprovedView>)> {
         if let Some(approval) = &self.adapters.approval {
             approval.require_healthy()?;
             let (snapshot, pending) = approval.capture_inode(inode)?;
@@ -101,7 +104,7 @@ impl<M, B> FileSystem<M, B> {
 
     pub(crate) fn read_transaction_for_dataset(
         &self,
-    ) -> Result<(kv::ReadTransaction, Option<ApprovedView>)> {
+    ) -> Result<(volume::kv::ReadTransaction, Option<ApprovedView>)> {
         if let Some(approval) = &self.adapters.approval {
             approval.require_healthy()?;
             let (snapshot, pending) = approval.capture_dataset()?;

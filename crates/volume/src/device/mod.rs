@@ -33,8 +33,6 @@ mod queue;
 #[forbid(unsafe_code)]
 mod read;
 pub(crate) use read::{BATCH_VALIDATED_REQ_BYTES, batch_workspace_bytes};
-#[cfg(test)]
-pub(crate) use read::{batch_read_stats, reset_batch_read_stats};
 #[forbid(unsafe_code)]
 mod state;
 #[forbid(unsafe_code)]

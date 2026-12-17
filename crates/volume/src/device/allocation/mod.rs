@@ -2,8 +2,6 @@
 
 mod reclaim;
 mod strategy;
-#[cfg(test)]
-mod tests;
 
 use super::*;
 use reclaim::find_reusable_free_segment;

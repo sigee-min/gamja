@@ -1,5 +1,5 @@
 //! Durable `gamja-controller` state store:
-//! - 64 MiB sparse `volume::Store` + `kv::Database` (`NAMESPACE = b"gamja-controller"`)
+//! - 64 MiB sparse `volume::Store` + `volume::kv::Database` (`NAMESPACE = b"gamja-controller"`)
 //! - Bounded 4 MiB segmented `replication::CatchupLog` (`catchup/`) for Raft quorum replication
 //! - Wait-free `ArcSwap<ControllerReadSnapshot>` read projections separated from writer/WAL I/O
 //! - Zero `pool` dependency, zero external database.
@@ -57,7 +57,6 @@ use contracts::{
     security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
     table::{PartitionDirectorySnapshot, PlatformTableIdRecord, TableSchema},
 };
-use kv::{Database, TableDefinition};
 use model::{Error, Result};
 use snapshot::{ControllerReadSnapshot, build_snapshot_from_db};
 #[allow(clippy::disallowed_types)]
@@ -71,6 +70,7 @@ use std::{
     },
 };
 use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
+use volume::kv::{Database, TableDefinition};
 use volume::{Limits, Store, device::Group};
 
 pub(crate) fn agent_version(agent: &AgentRecord) -> &str {
@@ -474,11 +474,11 @@ fn read_raft_meta(db: &Database) -> Result<RaftMeta> {
     read_raft_meta_in_read(&tx)
 }
 
-pub(super) fn read_raft_meta_in_read(tx: &kv::ReadTransaction) -> Result<RaftMeta> {
+pub(super) fn read_raft_meta_in_read(tx: &volume::kv::ReadTransaction) -> Result<RaftMeta> {
     Ok(RAFT_META_TABLE.get_read(tx, META_KEY)?.unwrap_or_default())
 }
 
-pub(super) fn save_raft_meta(tx: &kv::WriteTransaction<'_>, meta: &RaftMeta) -> Result<()> {
+pub(super) fn save_raft_meta(tx: &volume::kv::WriteTransaction<'_>, meta: &RaftMeta) -> Result<()> {
     RAFT_META_TABLE.put(tx, META_KEY, meta)
 }
 

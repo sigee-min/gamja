@@ -41,8 +41,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-kv = { path = "../../crates/kv" }
-metadata = { path = "../../crates/metadata" }
+filesystem = { path = "../../crates/filesystem" }
 gamja-agent = { path = "../agent", features = ["test-support"] }
 gamja-controller = { path = "../controller", features = ["test-support"] }
 pki = { path = "../../crates/pki" }

@@ -112,7 +112,7 @@ pub(super) struct FileEntry {
 
 impl FileEntry {
     pub(super) fn new(files: Arc<pool::Files>) -> Result<Self> {
-        let objects = Arc::new(objects::FileObjects::new(files.clone())?);
+        let objects = Arc::new(filesystem::objects::FileObjects::new(files.clone())?);
         Ok(Self { files, objects })
     }
 }

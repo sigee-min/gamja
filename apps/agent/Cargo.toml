@@ -17,9 +17,7 @@ erasure = { path = "../../crates/erasure" }
 filesystem = { path = "../../crates/filesystem" }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["function-events"] }
 kvstore = { path = "../../crates/kvstore" }
-metadata = { path = "../../crates/metadata" }
 model = { path = "../../crates/model" }
-objects = { path = "../../crates/objects" }
 pki = { path = "../../crates/pki" }
 placement = { path = "../../crates/placement" }
 pool = { path = "../../crates/pool" }

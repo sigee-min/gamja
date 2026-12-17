@@ -109,7 +109,10 @@ impl AtomicBlockPlan for Plan {
             .refresh_encoded(&mut self.encoded)
             .map_err(Error::Storage)
     }
-    fn publish(&self, transaction: &kv::WriteTransaction<'_>) -> Result<Vec<PreparedReceipt>> {
+    fn publish(
+        &self,
+        transaction: &volume::kv::WriteTransaction<'_>,
+    ) -> Result<Vec<PreparedReceipt>> {
         transaction
             .with_native(|tx| {
                 let encoded: Vec<_> = self.encoded.iter().collect();

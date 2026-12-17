@@ -21,7 +21,6 @@ use contracts::{
     security_shield::{RansomwareAlertPayload, ShieldPolicy, ShieldPolicyUpdate},
 };
 use gamja_controller::store::{ControllerCommand, ControllerStore, NAMESPACE};
-use kv::{Database, TableDefinition};
 use model::{Error, Result};
 use parking_lot::Mutex;
 use pki::{
@@ -42,6 +41,7 @@ use tokio::{
     net::TcpListener,
 };
 use transport::ControllerClient;
+use volume::kv::{Database, TableDefinition};
 use volume::{Limits, Store, device::Group};
 
 type CapturedRequests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;

@@ -16,7 +16,7 @@ use contracts::events::{CloudEvent, OutboxEventRecord};
 use model::Result;
 
 pub(super) fn append_outbox_event_in_tx(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     delta: &mut SnapshotDelta,
     event: CloudEvent,
@@ -59,7 +59,7 @@ pub(super) fn append_outbox_event_in_tx(
 
 /// Append an audit log entry, advance `meta.revision`, and package an [`ApplyResult`].
 fn finish_audited_op(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     audit: AuditInput,
     delta: SnapshotDelta,
@@ -75,7 +75,7 @@ fn finish_audited_op(
 }
 
 fn commit_audit(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     audit: AuditInput,
 ) -> model::Result<Box<contracts::controller::AuditEntry>> {
@@ -91,7 +91,7 @@ fn commit_audit(
 }
 
 pub(super) fn apply_ops_command(
-    tx: &kv::WriteTransaction<'_>,
+    tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
     ctx: super::ApplyContext<'_>,

@@ -136,7 +136,7 @@ fn visit_overlay_receipts(
                 }
             }
             super::keys::ReceiptDomain::Object(dataset) => {
-                if let Some(receipt) = objects::decode_branch_receipt(payload)? {
+                if let Some(receipt) = filesystem::objects::decode_branch_receipt(payload)? {
                     if receipt.dataset_id != dataset {
                         return Err(Error::corruption("branch receipt dataset mismatch"));
                     }

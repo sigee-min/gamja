@@ -1,7 +1,7 @@
 use crate::model::*;
 use ::model::{ChunkId, DatasetId, OperationId, PreparedReceipt};
 use contracts::files::{FileAttributes, FileKind, FileTime};
-use kv::TableDefinition;
+use volume::kv::TableDefinition;
 
 pub(crate) const TREE_OWNERS: TableDefinition<u64, u64> = TableDefinition::new("tree_owners");
 pub(crate) const TREE_STAGES: TableDefinition<u64, u64> = TableDefinition::new("tree_stages");

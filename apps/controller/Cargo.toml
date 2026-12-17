@@ -14,7 +14,6 @@ arc-swap.workspace = true
 contracts = { path = "../../crates/contracts", features = ["object", "files", "table", "control"] }
 gateway-kit = { path = "../../crates/gateway-kit" }
 hooks = { path = "../../crates/hooks" }
-kv = { path = "../../crates/kv" }
 model = { path = "../../crates/model" }
 pki = { path = "../../crates/pki" }
 placement = { path = "../../crates/placement" }

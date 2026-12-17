@@ -35,26 +35,6 @@ pub(crate) fn batch_workspace_bytes(
         .checked_add(BATCH_FIXED_WORKSPACE_BYTES)
 }
 
-#[cfg(test)]
-thread_local! {
-    static BATCH_OBSERVED_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static BATCH_OBSERVED_MAX_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn reset_batch_read_stats() {
-    BATCH_OBSERVED_FLUSHES.with(|c| c.set(0));
-    BATCH_OBSERVED_MAX_REQUESTS.with(|c| c.set(0));
-}
-
-#[cfg(test)]
-pub(crate) fn batch_read_stats() -> (usize, usize) {
-    (
-        BATCH_OBSERVED_FLUSHES.with(std::cell::Cell::get),
-        BATCH_OBSERVED_MAX_REQUESTS.with(std::cell::Cell::get),
-    )
-}
-
 struct ValidatedReq {
     orig_idx: usize,
     device_idx: usize,
@@ -79,11 +59,6 @@ pub(super) fn read_batch(
 ) -> Result<()> {
     if requests.is_empty() {
         return Ok(());
-    }
-    #[cfg(test)]
-    {
-        BATCH_OBSERVED_FLUSHES.with(|c| c.set(c.get().saturating_add(1)));
-        BATCH_OBSERVED_MAX_REQUESTS.with(|c| c.set(c.get().max(requests.len())));
     }
     let non_empty_count = requests
         .iter()

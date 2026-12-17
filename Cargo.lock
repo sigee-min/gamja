@@ -687,12 +687,11 @@ dependencies = [
  "branch",
  "bytes",
  "contracts",
+ "filesystem",
  "futures-util",
  "gamja-agent",
  "gamja-controller",
  "http",
- "kv",
- "metadata",
  "model",
  "parking_lot 0.13.0",
  "pki",
@@ -1773,8 +1772,6 @@ dependencies = [
  "blake3",
  "contracts",
  "getrandom 0.4.4",
- "kv",
- "metadata",
  "model",
  "tempfile",
  "volume",
@@ -2050,9 +2047,7 @@ dependencies = [
  "http",
  "http-body-util",
  "kvstore",
- "metadata",
  "model",
- "objects",
  "parking_lot 0.13.0",
  "pki",
  "placement",
@@ -2159,7 +2154,6 @@ dependencies = [
  "getrandom 0.4.4",
  "hooks",
  "jsonwebtoken",
- "kv",
  "model",
  "parking_lot 0.13.0",
  "pki",
@@ -2382,6 +2376,7 @@ dependencies = [
  "contracts",
  "dashboard",
  "ed25519-dalek",
+ "filesystem",
  "flate2",
  "function",
  "gamja-agent",
@@ -2401,7 +2396,6 @@ dependencies = [
  "jsonwebtoken",
  "kvstore",
  "model",
- "objects",
  "parking_lot 0.13.0",
  "pki",
  "pool",
@@ -3485,15 +3479,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kv"
-version = "0.1.0"
-dependencies = [
- "model",
- "tempfile",
- "volume",
-]
-
-[[package]]
 name = "kvstore"
 version = "0.1.0"
 dependencies = [
@@ -3656,17 +3641,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "metadata"
-version = "0.1.0"
-dependencies = [
- "contracts",
- "kv",
- "model",
- "tempfile",
- "volume",
 ]
 
 [[package]]
@@ -3960,19 +3934,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "objects"
-version = "0.1.0"
-dependencies = [
- "contracts",
- "filesystem",
- "kv",
- "metadata",
- "model",
- "tempfile",
- "volume",
 ]
 
 [[package]]
@@ -4622,10 +4583,7 @@ dependencies = [
  "fastcdc",
  "filesystem",
  "getrandom 0.4.4",
- "kv",
- "metadata",
  "model",
- "objects",
  "parking_lot 0.13.0",
  "placement",
  "replication",
@@ -5091,7 +5049,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "metadata",
  "model",
  "parking_lot 0.13.0",
  "pool",
@@ -6626,7 +6583,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "metadata",
  "model",
  "nfs",
  "parking_lot 0.13.0",

@@ -108,7 +108,7 @@ impl NativeBlob {
 
     pub fn clone_receipt_kv(
         &self,
-        tx: &mut dyn kv::RawKv,
+        tx: &mut dyn volume::kv::RawKv,
         source: &PreparedReceipt,
     ) -> Result<PreparedReceipt> {
         let stage = self.validate_clone_source(tx, source)?;
@@ -161,7 +161,7 @@ impl NativeBlob {
     /// publication commit or rollback without copying into a second array.
     pub fn compose_receipts_kv(
         &self,
-        tx: &mut dyn kv::RawKv,
+        tx: &mut dyn volume::kv::RawKv,
         receipts: &[PreparedReceipt],
         pinned_out: &mut ComposedPins,
     ) -> Result<PreparedReceipt> {
@@ -266,7 +266,7 @@ impl NativeBlob {
 
     fn validate_clone_source(
         &self,
-        tx: &mut dyn kv::RawKv,
+        tx: &mut dyn volume::kv::RawKv,
         source: &PreparedReceipt,
     ) -> Result<Stage> {
         if tx.store_id() != self.store().id() {
@@ -296,7 +296,7 @@ impl NativeBlob {
 }
 
 fn collect_clone_plan(
-    tx: &mut dyn kv::RawKv,
+    tx: &mut dyn volume::kv::RawKv,
     source: &PreparedReceipt,
     stage: &Stage,
     share: bool,
@@ -327,7 +327,7 @@ fn collect_clone_plan(
 }
 
 fn collect_manifest_ptrs(
-    tx: &mut dyn kv::RawKv,
+    tx: &mut dyn volume::kv::RawKv,
     source: &PreparedReceipt,
     stage: &Stage,
     ptrs: &mut Vec<ExtentPtr>,
@@ -380,7 +380,7 @@ fn collect_manifest_ptrs(
 }
 
 fn commit_shared_clone(
-    tx: &mut dyn kv::RawKv,
+    tx: &mut dyn volume::kv::RawKv,
     source: &PreparedReceipt,
     stage: &Stage,
     canonical: ManifestId,
