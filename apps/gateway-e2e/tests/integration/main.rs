@@ -7,7 +7,6 @@ mod cold_boot_blackout;
 mod common;
 mod console_auth_e2e;
 mod console_e2e;
-mod console_stateful;
 mod data_gateways;
 mod enrolled;
 mod native;

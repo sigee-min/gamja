@@ -22,7 +22,7 @@ pub fn enrolled_pair(
     let primary = listeners.next().unwrap();
     let follower = listeners.next().unwrap();
     let addresses = [primary.addr(), follower.addr()];
-    let start = |i: usize, listener| -> Result<AgentNode> {
+    let start = |i: usize, listener| -> Result<(AgentNode, String)> {
         let peer = 1 - i;
         let names = ["agent-1", "agent-2"];
         let racks = ["rack-a", "rack-b"];
@@ -47,15 +47,18 @@ pub fn enrolled_pair(
                 root: &dir,
             },
         );
-        AgentNode::start_with_listener(cfg, listener)
+        let media_class = cfg.storage.media_class_str().to_owned();
+        Ok((AgentNode::start_with_listener(cfg, listener)?, media_class))
     };
-    let nodes = [start(0, primary)?, start(1, follower)?];
+    let [(n0, mc0), (n1, mc1)] = [start(0, primary)?, start(1, follower)?];
+    let nodes = [n0, n1];
+    let media_classes = [mc0, mc1];
     // Placement verifies the committed peer set and reachable quorum. Compact
     // heartbeats alone do not carry the peer statuses from the replication lanes.
     for shard in nodes[0].microstore_router().shards().iter() {
         shard.runtime().read_fence()?;
     }
-    for node in &nodes {
+    for (node, media_class) in nodes.iter().zip(media_classes) {
         assert_eq!(node.microstore_router().shards().len(), 4);
         let status = node.agent_admin().status()?;
         let record = AgentRecord {
@@ -70,7 +73,7 @@ pub fn enrolled_pair(
             last_heartbeat_ms: model::time::now_ms(),
             last_status: Some(status),
             zone: None,
-            media_class: None,
+            media_class: Some(media_class),
             tier_role: None,
             labels: Default::default(),
             primary_affinity: None,

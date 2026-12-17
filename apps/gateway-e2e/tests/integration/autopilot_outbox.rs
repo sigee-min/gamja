@@ -207,90 +207,37 @@ fn mode_req(mode: Tier2ApprovalMode) -> SetModeRequest {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_controller_empty_outbox_initializes_zero_cursor_and_raw_wire_bytes() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (node, _, init, seeds) = start_real_controller(dir.path(), "ap-e2e-empty")?;
-    let admin = ControllerClient::connect_mtls(
-        seeds.clone(),
-        init.ca_cert_pem.as_bytes(),
-        init.admin_cert_pem.as_bytes(),
-        init.admin_key_pem.as_bytes(),
-    )?;
-    let (ap_cert, ap_key, ap_cli) = enroll_autopilot(&admin, &seeds, "autopilot-empty")?;
-
-    // Raw HTTPS/mTLS response bytes contain ONLY the numeric sequence `0`.
-    let (status, body) = raw_mtls_post(
-        node.address(),
-        init.ca_cert_pem.as_bytes(),
-        ap_cert.as_bytes(),
-        ap_key.as_bytes(),
-        "/v1/ctrl/events/outbox",
-        br#"{"since_seq":0,"limit":1,"newest":true}"#,
-    )
-    .await;
-    assert_eq!(status, 200);
-    assert_eq!(body, b"0");
-
-    let table = FaultableMemTable::new();
-    let store = open_store(&table, "replica-empty", 15_000);
-    assert!(matches!(
-        store.try_become_leader(now_ms()).unwrap(),
-        LeaseAcquireOutcome::Leader { .. }
-    ));
-    let service = new_service(ap_cli.clone(), Arc::clone(&store));
-    // Writes start suspended before subscriber synchronization.
-    assert!(matches!(
-        service
-            .set_mode(mode_req(Tier2ApprovalMode::Advisory))
-            .await,
-        Err(Error::ResourceExhausted(_))
-    ));
-
+async fn start_replica(
+    table: &Arc<FaultableMemTable>,
+    holder: &str,
+    cli: &ControllerClient,
+    expect_leader: bool,
+    poll_ms: u64,
+) -> (
+    Arc<PlatformTableAutopilotStore>,
+    Arc<AutopilotService>,
+    EventSubscriberHandle,
+) {
+    let store = open_store(table, holder, 15_000);
+    let outcome = store.try_become_leader(now_ms()).unwrap();
+    assert_eq!(
+        matches!(outcome, LeaseAcquireOutcome::Leader { .. }),
+        expect_leader,
+        "{holder}: {outcome:?}"
+    );
+    let svc = new_service(cli.clone(), Arc::clone(&store));
     let sub = EventSubscriberHandle::start(
-        ap_cli.clone(),
-        Arc::clone(&service),
-        Duration::from_millis(50),
+        cli.clone(),
+        Arc::clone(&svc),
+        Duration::from_millis(poll_ms),
         Arc::clone(&store),
     )
     .await;
-
-    assert_eq!(store.load_outbox_cursor().unwrap(), Some(0));
-    let mode = service
-        .set_mode(mode_req(Tier2ApprovalMode::Advisory))
-        .await?;
-    assert_eq!(mode.tier2_approval_mode, Tier2ApprovalMode::Advisory);
-
-    // Repeated reads after cursor persistence remain authorized and track new events.
-    assert_eq!(ap_cli.latest_outbox_seq()?, 0);
-    let seq1 = emit_outbox_event(&admin, 1)?;
-    assert_eq!(ap_cli.latest_outbox_seq()?, seq1);
-    let (status1, body1) = raw_mtls_post(
-        node.address(),
-        init.ca_cert_pem.as_bytes(),
-        ap_cert.as_bytes(),
-        ap_key.as_bytes(),
-        "/v1/ctrl/events/outbox",
-        br#"{"since_seq":0,"limit":1,"newest":true}"#,
-    )
-    .await;
-    assert_eq!(status1, 200);
-    assert_eq!(body1, seq1.to_string().into_bytes());
-
-    // After polling stays unauthorized and does not advance or zero the durable cursor.
-    assert!(matches!(
-        ap_cli.list_outbox_events(0, 128),
-        Err(Error::Unauthorized)
-    ));
-    assert_eq!(store.load_outbox_cursor().unwrap(), Some(0));
-
-    sub.shutdown().await;
-    node.shutdown()
+    (store, svc, sub)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_controller_populated_advancing_crash_retry_saved_cursor_and_leadership_transition()
--> Result<()> {
+async fn real_controller_outbox_cursor_crash_recovery_takeover_and_denied_sync() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (node, _, init, seeds) = start_real_controller(dir.path(), "ap-e2e-lifecycle")?;
     let admin = ControllerClient::connect_mtls(
@@ -300,47 +247,82 @@ async fn real_controller_populated_advancing_crash_retry_saved_cursor_and_leader
         init.admin_key_pem.as_bytes(),
     )?;
     let (ap_cert, ap_key, ap_cli) = enroll_autopilot(&admin, &seeds, "autopilot-lifecycle")?;
+    let raw_outbox = async |cert: &str, key: &str| {
+        raw_mtls_post(
+            node.address(),
+            init.ca_cert_pem.as_bytes(),
+            cert.as_bytes(),
+            key.as_bytes(),
+            "/v1/ctrl/events/outbox",
+            br#"{"since_seq":0,"limit":1,"newest":true}"#,
+        )
+        .await
+    };
 
-    // 1. Populated & advancing outbox with repeated reads BEFORE cursor persistence.
-    let seq1 = emit_outbox_event(&admin, 1)?;
-    let seq2 = emit_outbox_event(&admin, 2)?;
-    assert_eq!(ap_cli.latest_outbox_seq()?, seq2);
-    assert_eq!(ap_cli.latest_outbox_seq()?, seq2);
-    let seq3 = emit_outbox_event(&admin, 3)?;
-    assert_eq!(ap_cli.latest_outbox_seq()?, seq3);
-    let (status3, body3) = raw_mtls_post(
-        node.address(),
-        init.ca_cert_pem.as_bytes(),
-        ap_cert.as_bytes(),
-        ap_key.as_bytes(),
-        "/v1/ctrl/events/outbox",
-        br#"{"since_seq":0,"limit":1,"newest":true}"#,
-    )
-    .await;
-    assert_eq!(status3, 200);
-    assert_eq!(body3, seq3.to_string().into_bytes());
-    let body3_str = std::str::from_utf8(&body3).unwrap();
-    assert!(!body3_str.contains("e2e-evt-3"));
-    assert!(!body3_str.contains("secret-node-3"));
-    assert!(!body3_str.contains("do-not-leak-3"));
-
-    // 2. Crash retry: Replica 1 reads latest seq from real ControllerNode, fails to save cursor
-    //    to `_gamja.autopilot.state`, keeps writes suspended, and crashes before persisting.
-    let table = FaultableMemTable::new();
-    table.fail_cursor_write.store(true, Ordering::Release);
-    let store_r1 = open_store(&table, "replica-1", 15_000);
+    // 1. Empty outbox: raw wire bytes are ONLY `0`; cursor initializes to 0 and opens writes.
+    assert_eq!(raw_outbox(&ap_cert, &ap_key).await, (200, b"0".to_vec()));
+    let empty_table = FaultableMemTable::new();
+    let store_e = open_store(&empty_table, "replica-empty", 15_000);
     assert!(matches!(
-        store_r1.try_become_leader(now_ms()).unwrap(),
+        store_e.try_become_leader(now_ms()).unwrap(),
         LeaseAcquireOutcome::Leader { .. }
     ));
-    let svc_r1 = new_service(ap_cli.clone(), Arc::clone(&store_r1));
-    let sub_r1 = EventSubscriberHandle::start(
+    let svc_e = new_service(ap_cli.clone(), Arc::clone(&store_e));
+    assert!(matches!(
+        svc_e.set_mode(mode_req(Tier2ApprovalMode::Advisory)).await,
+        Err(Error::ResourceExhausted(_))
+    ));
+    let sub_e = EventSubscriberHandle::start(
         ap_cli.clone(),
-        Arc::clone(&svc_r1),
-        Duration::from_millis(200),
-        Arc::clone(&store_r1),
+        Arc::clone(&svc_e),
+        Duration::from_millis(50),
+        Arc::clone(&store_e),
     )
     .await;
+    assert_eq!(store_e.load_outbox_cursor().unwrap(), Some(0));
+    assert_eq!(
+        svc_e
+            .set_mode(mode_req(Tier2ApprovalMode::Advisory))
+            .await?
+            .tier2_approval_mode,
+        Tier2ApprovalMode::Advisory
+    );
+    assert_eq!(ap_cli.latest_outbox_seq()?, 0);
+    let seq1 = emit_outbox_event(&admin, 1)?;
+    assert_eq!(ap_cli.latest_outbox_seq()?, seq1);
+    assert_eq!(
+        raw_outbox(&ap_cert, &ap_key).await,
+        (200, seq1.to_string().into_bytes())
+    );
+    assert!(matches!(
+        ap_cli.list_outbox_events(0, 128),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(store_e.load_outbox_cursor().unwrap(), Some(0));
+    sub_e.shutdown().await;
+
+    // 2. Populated & advancing outbox with repeated reads BEFORE cursor persistence.
+    let seq2 = emit_outbox_event(&admin, 2)?;
+    assert_eq!(
+        (ap_cli.latest_outbox_seq()?, ap_cli.latest_outbox_seq()?),
+        (seq2, seq2)
+    );
+    let seq3 = emit_outbox_event(&admin, 3)?;
+    assert_eq!(ap_cli.latest_outbox_seq()?, seq3);
+    let (status3, body3) = raw_outbox(&ap_cert, &ap_key).await;
+    assert_eq!((status3, &body3), (200, &seq3.to_string().into_bytes()));
+    let body3_str = std::str::from_utf8(&body3).unwrap();
+    assert!(
+        !body3_str.contains("e2e-evt-3")
+            && !body3_str.contains("secret-node-3")
+            && !body3_str.contains("do-not-leak-3")
+    );
+
+    // 3. Crash retry: Replica 1 fails to save cursor, keeps writes suspended, crashes;
+    //    Replica 2 retries after fault clears, persists cursor=seq4, and opens writes.
+    let table = FaultableMemTable::new();
+    table.fail_cursor_write.store(true, Ordering::Release);
+    let (store_r1, svc_r1, sub_r1) = start_replica(&table, "replica-1", &ap_cli, true, 200).await;
     assert_eq!(store_r1.load_outbox_cursor().unwrap(), None);
     assert!(matches!(
         svc_r1.set_mode(mode_req(Tier2ApprovalMode::Advisory)).await,
@@ -349,26 +331,11 @@ async fn real_controller_populated_advancing_crash_retry_saved_cursor_and_leader
     sub_r1.shutdown().await;
     store_r1.release_lease().unwrap();
 
-    // Advance outbox while no replica holds a saved cursor, then clear the storage fault.
     let seq4 = emit_outbox_event(&admin, 4)?;
     assert!(seq4 > seq3 && seq3 > seq2 && seq2 > seq1);
     table.fail_cursor_write.store(false, Ordering::Release);
 
-    // Replica 2 retries after crash: repeated read against the SAME real ControllerNode succeeds
-    // without any controller-side initialization tracking, persists cursor=seq4, and opens writes.
-    let store_r2 = open_store(&table, "replica-2", 15_000);
-    assert!(matches!(
-        store_r2.try_become_leader(now_ms()).unwrap(),
-        LeaseAcquireOutcome::Leader { .. }
-    ));
-    let svc_r2 = new_service(ap_cli.clone(), Arc::clone(&store_r2));
-    let sub_r2 = EventSubscriberHandle::start(
-        ap_cli.clone(),
-        Arc::clone(&svc_r2),
-        Duration::from_millis(50),
-        Arc::clone(&store_r2),
-    )
-    .await;
+    let (store_r2, svc_r2, sub_r2) = start_replica(&table, "replica-2", &ap_cli, true, 50).await;
     assert_eq!(store_r2.load_outbox_cursor().unwrap(), Some(seq4));
     assert_eq!(
         svc_r2
@@ -377,32 +344,19 @@ async fn real_controller_populated_advancing_crash_retry_saved_cursor_and_leader
             .tier2_approval_mode,
         Tier2ApprovalMode::Advisory
     );
-
-    // Repeated reads AFTER cursor persistence remain authorized and reflect newly committed events.
     let seq5 = emit_outbox_event(&admin, 5)?;
-    assert_eq!(ap_cli.latest_outbox_seq()?, seq5);
-    assert_eq!(ap_cli.latest_outbox_seq()?, seq5);
+    assert_eq!(
+        (ap_cli.latest_outbox_seq()?, ap_cli.latest_outbox_seq()?),
+        (seq5, seq5)
+    );
 
-    // 3. Saved cursor reuse across restart: new events advance outbox to seq6, yet restarted
-    //    Replica 3 preserves saved cursor=seq4 instead of overwriting it with seq6.
+    // 4. Saved cursor reuse across restart & standby leadership takeover.
     sub_r2.shutdown().await;
     store_r2.release_lease().unwrap();
     let seq6 = emit_outbox_event(&admin, 6)?;
     assert_eq!(ap_cli.latest_outbox_seq()?, seq6);
 
-    let store_r3 = open_store(&table, "replica-3", 15_000);
-    assert!(matches!(
-        store_r3.try_become_leader(now_ms()).unwrap(),
-        LeaseAcquireOutcome::Leader { .. }
-    ));
-    let svc_r3 = new_service(ap_cli.clone(), Arc::clone(&store_r3));
-    let sub_r3 = EventSubscriberHandle::start(
-        ap_cli.clone(),
-        Arc::clone(&svc_r3),
-        Duration::from_millis(30),
-        Arc::clone(&store_r3),
-    )
-    .await;
+    let (store_r3, svc_r3, sub_r3) = start_replica(&table, "replica-3", &ap_cli, true, 30).await;
     assert_eq!(store_r3.load_outbox_cursor().unwrap(), Some(seq4));
     assert_eq!(
         svc_r3
@@ -412,39 +366,21 @@ async fn real_controller_populated_advancing_crash_retry_saved_cursor_and_leader
         Tier2ApprovalMode::ManualOnly
     );
 
-    // 4. Autopilot replica leadership transition: Replica 4 starts as standby (writes suspended),
-    //    Replica 3 steps down, and Replica 4 takes over with saved cursor=seq4 and opens writes.
-    let store_r4 = open_store(&table, "replica-4", 15_000);
-    assert!(matches!(
-        store_r4.try_become_leader(now_ms()).unwrap(),
-        LeaseAcquireOutcome::Standby { .. }
-    ));
-    let svc_r4 = new_service(ap_cli.clone(), Arc::clone(&store_r4));
-    let sub_r4 = EventSubscriberHandle::start(
-        ap_cli.clone(),
-        Arc::clone(&svc_r4),
-        Duration::from_millis(25),
-        Arc::clone(&store_r4),
-    )
-    .await;
+    let (store_r4, svc_r4, sub_r4) = start_replica(&table, "replica-4", &ap_cli, false, 25).await;
     assert!(matches!(
         svc_r4.set_mode(mode_req(Tier2ApprovalMode::Advisory)).await,
         Err(Error::ResourceExhausted(_))
     ));
-
     let seq7 = emit_outbox_event(&admin, 7)?;
     sub_r3.shutdown().await;
     store_r3.release_lease().unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if svc_r4
-            .set_mode(mode_req(Tier2ApprovalMode::Advisory))
-            .await
-            .is_ok()
-        {
-            break;
-        }
+    while svc_r4
+        .set_mode(mode_req(Tier2ApprovalMode::Advisory))
+        .await
+        .is_err()
+    {
         assert!(
             Instant::now() < deadline,
             "standby replica failed to take over leadership and open writes"
@@ -453,25 +389,9 @@ async fn real_controller_populated_advancing_crash_retry_saved_cursor_and_leader
     }
     assert_eq!(store_r4.load_outbox_cursor().unwrap(), Some(seq4));
     assert_eq!(ap_cli.latest_outbox_seq()?, seq7);
-
     sub_r4.shutdown().await;
-    node.shutdown()
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_or_denied_synchronization_never_becomes_zero_and_keeps_writes_suspended()
--> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (node, _, init, seeds) = start_real_controller(dir.path(), "ap-e2e-denied-sync")?;
-    let admin = ControllerClient::connect_mtls(
-        seeds.clone(),
-        init.ca_cert_pem.as_bytes(),
-        init.admin_cert_pem.as_bytes(),
-        init.admin_key_pem.as_bytes(),
-    )?;
-    let _ = emit_outbox_event(&admin, 1)?;
-
-    // 1. Unregistered Autopilot mTLS peer (cluster-CA-signed, never enrolled) gets 403.
+    // 5. Unregistered Autopilot mTLS peer gets 403 / Err(Unauthorized) and keeps writes suspended.
     let ca_auth = node.store().get_ca_root()?.unwrap().authority()?;
     let unreg_kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
     let unreg_leaf = ca_auth.sign_leaf(&LeafCertSpec {
@@ -490,74 +410,35 @@ async fn failed_or_denied_synchronization_never_becomes_zero_and_keeps_writes_su
         unreg_leaf.cert_pem.as_bytes(),
         unreg_kp.key_pem.as_bytes(),
     )?;
-
-    // Denied read must return Err(Unauthorized), never 0.
     assert!(matches!(
         unreg_cli.latest_outbox_seq(),
         Err(Error::Unauthorized)
     ));
-    let (raw_status, _) = raw_mtls_post(
-        node.address(),
-        init.ca_cert_pem.as_bytes(),
-        unreg_leaf.cert_pem.as_bytes(),
-        unreg_kp.key_pem.as_bytes(),
-        "/v1/ctrl/events/outbox",
-        br#"{"since_seq":0,"limit":1,"newest":true}"#,
-    )
-    .await;
-    assert_eq!(raw_status, 403);
-
-    let table = FaultableMemTable::new();
-    let store = open_store(&table, "replica-unreg", 15_000);
+    assert_eq!(
+        raw_outbox(&unreg_leaf.cert_pem, &unreg_kp.key_pem).await.0,
+        403
+    );
+    let denied_table = FaultableMemTable::new();
+    let (store_u, svc_u, sub_u) =
+        start_replica(&denied_table, "replica-unreg", &unreg_cli, true, 100).await;
+    assert_eq!(store_u.load_outbox_cursor().unwrap(), None);
     assert!(matches!(
-        store.try_become_leader(now_ms()).unwrap(),
-        LeaseAcquireOutcome::Leader { .. }
-    ));
-    let service = new_service(unreg_cli.clone(), Arc::clone(&store));
-    let sub = EventSubscriberHandle::start(
-        unreg_cli,
-        Arc::clone(&service),
-        Duration::from_millis(100),
-        Arc::clone(&store),
-    )
-    .await;
-    assert_eq!(store.load_outbox_cursor().unwrap(), None);
-    assert!(matches!(
-        service
-            .set_mode(mode_req(Tier2ApprovalMode::Advisory))
-            .await,
+        svc_u.set_mode(mode_req(Tier2ApprovalMode::Advisory)).await,
         Err(Error::ResourceExhausted(_))
     ));
-    sub.shutdown().await;
-    store.release_lease().unwrap();
+    sub_u.shutdown().await;
+    store_u.release_lease().unwrap();
 
-    // 2. Shut-down / unreachable ControllerNode with a registered Autopilot peer:
-    //    failed read must never become 0 and writes must stay suspended.
-    let (_, _, reg_cli) = enroll_autopilot(&admin, &seeds, "autopilot-down")?;
-    assert_eq!(reg_cli.latest_outbox_seq()?, 1);
+    // 6. Shut-down ControllerNode with a registered peer: failed read never becomes 0.
     node.shutdown()?;
-
-    assert!(reg_cli.latest_outbox_seq().is_err());
-    let store_down = open_store(&table, "replica-down", 15_000);
+    assert!(ap_cli.latest_outbox_seq().is_err());
+    let (store_d, svc_d, sub_d) =
+        start_replica(&denied_table, "replica-down", &ap_cli, true, 100).await;
+    assert_eq!(store_d.load_outbox_cursor().unwrap(), None);
     assert!(matches!(
-        store_down.try_become_leader(now_ms()).unwrap(),
-        LeaseAcquireOutcome::Leader { .. }
-    ));
-    let svc_down = new_service(reg_cli.clone(), Arc::clone(&store_down));
-    let sub_down = EventSubscriberHandle::start(
-        reg_cli,
-        Arc::clone(&svc_down),
-        Duration::from_millis(100),
-        Arc::clone(&store_down),
-    )
-    .await;
-    assert_eq!(store_down.load_outbox_cursor().unwrap(), None);
-    assert!(matches!(
-        svc_down
-            .set_mode(mode_req(Tier2ApprovalMode::Advisory))
-            .await,
+        svc_d.set_mode(mode_req(Tier2ApprovalMode::Advisory)).await,
         Err(Error::ResourceExhausted(_))
     ));
-    sub_down.shutdown().await;
+    sub_d.shutdown().await;
     Ok(())
 }

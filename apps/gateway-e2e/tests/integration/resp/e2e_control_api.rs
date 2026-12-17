@@ -294,12 +294,6 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
         );
     }
 
-    // 2. Create cluster via Gamja native POST /v1/kvstore/clusters using Bearer OIDC JWT over H2+mTLS.
-    let create_body = serde_json::to_vec(&json!({
-        "cluster_id": "native-c1",
-        "tags": { "env": "prod" }
-    }))
-    .unwrap();
     let mut bearer_hdrs = HeaderMap::new();
     bearer_hdrs.insert(
         header::AUTHORIZATION,
@@ -309,13 +303,19 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    let (st, raw) = send_h2_mtls(
+    let native = async |addr: SocketAddr, method: Method, path: &str, body: Option<Value>| {
+        let raw = body
+            .map(|v| serde_json::to_vec(&v).unwrap())
+            .unwrap_or_default();
+        send_h2_mtls(addr, &edge_tls, method, path, bearer_hdrs.clone(), raw).await
+    };
+
+    // 2. Create cluster via Gamja native POST /v1/kvstore/clusters using Bearer OIDC JWT over H2+mTLS.
+    let (st, raw) = native(
         api_addr,
-        &edge_tls,
         Method::POST,
         "/v1/kvstore/clusters",
-        bearer_hdrs.clone(),
-        create_body,
+        Some(json!({"cluster_id":"native-c1","tags":{"env":"prod"}})),
     )
     .await;
     assert_eq!(
@@ -326,10 +326,12 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     );
     let created: Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(
-        created["arn"],
-        "arn:gamja:kvstore:us-east-1:acme:cluster:native-c1"
+        (&created["arn"], &created["engine"]),
+        (
+            &json!("arn:gamja:kvstore:us-east-1:acme:cluster:native-c1"),
+            &json!("kvstore")
+        )
     );
-    assert_eq!(created["engine"], "kvstore");
     let advertised = SocketAddr::new(
         created["endpoint_host"].as_str().unwrap().parse().unwrap(),
         created["endpoint_port"]
@@ -338,42 +340,32 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
             .try_into()
             .unwrap(),
     );
-    assert_eq!(advertised, stack.public_resp_addr());
-    assert_ne!(advertised, stack.pod_a.resp_addr());
-    assert_ne!(advertised, stack.pod_b.resp_addr());
+    assert!(
+        advertised == stack.public_resp_addr()
+            && advertised != stack.pod_a.resp_addr()
+            && advertised != stack.pod_b.resp_addr()
+    );
 
     // 3. Immediately visible via AWS ElastiCache Query XML DescribeCacheClusters (SigV4 "elasticache").
-    let query_body = b"Action=DescribeCacheClusters&CacheClusterId=native-c1".to_vec();
-    let (st, xml_bytes) = elasticache(&acme_ec, query_body, None).await;
-    assert_eq!(
-        st,
-        StatusCode::OK,
-        "xml={}",
-        String::from_utf8_lossy(&xml_bytes)
-    );
+    let (st, xml_bytes) = elasticache(
+        &acme_ec,
+        b"Action=DescribeCacheClusters&CacheClusterId=native-c1".to_vec(),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
     let xml = String::from_utf8(xml_bytes).unwrap();
     let expected_aws_arn = Arn::kvstore_cluster("us-east-1", "acme", "native-c1").to_aws_arn();
     assert!(
-        xml.contains(&format!("<ARN>{expected_aws_arn}</ARN>")),
-        "xml={xml}"
+        xml.contains(&format!("<ARN>{expected_aws_arn}</ARN>"))
+            && xml.contains("<Engine>valkey</Engine>"),
+        "{xml}"
     );
-    assert!(xml.contains("<Engine>valkey</Engine>"), "xml={xml}");
 
     // 4. Create cluster via AWS ElastiCache X-Amz-Target JSON (SigV4 "kvstore" against AWS policy).
-    let ec_create = serde_json::to_vec(&json!({
-        "CacheClusterId": "ec-c2",
-        "Engine": "valkey",
-        "TransitEncryptionEnabled": true,
-        "Tags": [{ "Key": "tier", "Value": "gold" }]
-    }))
-    .unwrap();
+    let ec_create = serde_json::to_vec(&json!({"CacheClusterId":"ec-c2","Engine":"valkey","TransitEncryptionEnabled":true,"Tags":[{"Key":"tier","Value":"gold"}]})).unwrap();
     let (st, ec_raw) = elasticache(&acme_kv, ec_create, Some("CreateCacheCluster")).await;
-    assert_eq!(
-        st,
-        StatusCode::OK,
-        "body={}",
-        String::from_utf8_lossy(&ec_raw)
-    );
+    assert_eq!(st, StatusCode::OK);
     let ec_json: Value = serde_json::from_slice(&ec_raw).unwrap();
     let ec_c2_aws_arn = ec_json["CacheCluster"]["ARN"].as_str().unwrap().to_owned();
     assert_eq!(
@@ -382,73 +374,70 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     );
 
     // 5. Immediately visible via Gamja native GET /v1/kvstore/clusters/ec-c2 with canonical ARN.
-    let (st, get_raw) = send_h2_mtls(
-        api_addr,
-        &edge_tls,
-        Method::GET,
-        "/v1/kvstore/clusters/ec-c2",
-        bearer_hdrs.clone(),
-        Vec::new(),
-    )
-    .await;
+    let (st, get_raw) = native(api_addr, Method::GET, "/v1/kvstore/clusters/ec-c2", None).await;
     assert_eq!(st, StatusCode::OK);
     let get_json: Value = serde_json::from_slice(&get_raw).unwrap();
     assert_eq!(
-        get_json["arn"],
-        "arn:gamja:kvstore:us-east-1:acme:cluster:ec-c2"
-    );
-    assert_eq!(get_json["tags"]["tier"], "gold");
-    assert_eq!(get_json["endpoint_host"], created["endpoint_host"]);
-    assert_eq!(get_json["endpoint_port"], created["endpoint_port"]);
-    assert_eq!(
-        ec_json["CacheCluster"]["ConfigurationEndpoint"]["Address"],
-        created["endpoint_host"]
-    );
-    assert_eq!(
-        ec_json["CacheCluster"]["ConfigurationEndpoint"]["Port"],
-        created["endpoint_port"]
+        (
+            &get_json["arn"],
+            &get_json["tags"]["tier"],
+            &get_json["endpoint_host"],
+            &get_json["endpoint_port"],
+            &ec_json["CacheCluster"]["ConfigurationEndpoint"]["Address"],
+            &ec_json["CacheCluster"]["ConfigurationEndpoint"]["Port"]
+        ),
+        (
+            &json!("arn:gamja:kvstore:us-east-1:acme:cluster:ec-c2"),
+            &json!("gold"),
+            &created["endpoint_host"],
+            &created["endpoint_port"],
+            &created["endpoint_host"],
+            &created["endpoint_port"]
+        )
     );
 
     // Bounded continuations work across pods and all three wire formats.
-    let (st, page) = send_h2_mtls(
-        api_addr,
-        &edge_tls,
-        Method::GET,
-        "/v1/kvstore/clusters?limit=1",
-        bearer_hdrs.clone(),
-        Vec::new(),
-    )
-    .await;
+    let (st, page) = native(api_addr, Method::GET, "/v1/kvstore/clusters?limit=1", None).await;
     assert_eq!(st, StatusCode::OK);
     let page: Value = serde_json::from_slice(&page).unwrap();
     let next = page["next_token"].as_str().unwrap();
-    assert!(!next.is_empty());
-    assert_eq!(page, json!({"clusters":[get_json],"next_token":next}));
-    let (st, page) = send_h2_mtls(
+    assert!(!next.is_empty() && page == json!({"clusters":[get_json],"next_token":next}));
+    let (st, page) = native(
         stack.pod_b.api_addr(),
-        &edge_tls,
         Method::GET,
         &format!("/v1/kvstore/clusters?limit=1&next_token={next}"),
-        bearer_hdrs.clone(),
-        Vec::new(),
+        None,
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let page: Value = serde_json::from_slice(&page).unwrap();
-    assert_eq!(page, json!({"clusters":[created],"next_token":null}));
+    assert_eq!(
+        (st, serde_json::from_slice::<Value>(&page).unwrap()),
+        (
+            StatusCode::OK,
+            json!({"clusters":[created],"next_token":null})
+        )
+    );
 
     let mut marker = None;
     for expected in ["ec-c2", "native-c1"] {
         let mut payload = json!({"MaxRecords":1});
-        if let Some(marker) = marker.as_ref() {
-            payload["Marker"] = json!(marker);
+        if let Some(m) = marker.as_ref() {
+            payload["Marker"] = json!(m);
         }
-        let body = serde_json::to_vec(&payload).unwrap();
-        let (st, raw) = elasticache(&acme_ec, body, Some("DescribeCacheClusters")).await;
-        assert_eq!(st, StatusCode::OK);
+        let (st, raw) = elasticache(
+            &acme_ec,
+            serde_json::to_vec(&payload).unwrap(),
+            Some("DescribeCacheClusters"),
+        )
+        .await;
         let page: Value = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(page["CacheClusters"].as_array().unwrap().len(), 1);
-        assert_eq!(page["CacheClusters"][0]["CacheClusterId"], expected);
+        assert_eq!(
+            (
+                st,
+                page["CacheClusters"].as_array().unwrap().len(),
+                &page["CacheClusters"][0]["CacheClusterId"]
+            ),
+            (StatusCode::OK, 1, &json!(expected))
+        );
         marker = page["Marker"].as_str().map(str::to_owned);
         if expected == "ec-c2" {
             assert_eq!(marker.as_deref(), Some("ec-c2"));
@@ -458,75 +447,88 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
 
     let mut marker = String::new();
     for expected in ["ec-c2", "native-c1"] {
-        let body = format!("Action=DescribeCacheClusters&MaxRecords=1{marker}").into_bytes();
-        let (st, raw) = elasticache(&acme_ec, body, None).await;
-        assert_eq!(st, StatusCode::OK);
+        let (st, raw) = elasticache(
+            &acme_ec,
+            format!("Action=DescribeCacheClusters&MaxRecords=1{marker}").into_bytes(),
+            None,
+        )
+        .await;
         let xml = String::from_utf8(raw).unwrap();
-        assert_eq!(xml.matches("<CacheClusterId>").count(), 1);
-        assert!(xml.contains(&format!("<CacheClusterId>{expected}</CacheClusterId>")));
+        assert!(
+            st == StatusCode::OK
+                && xml.matches("<CacheClusterId>").count() == 1
+                && xml.contains(&format!("<CacheClusterId>{expected}</CacheClusterId>"))
+        );
         if expected == "ec-c2" {
-            let next = xml
-                .split_once("<Marker>")
-                .unwrap()
-                .1
-                .split_once("</Marker>")
-                .unwrap()
-                .0;
-            marker = format!("&Marker={next}");
+            marker = format!(
+                "&Marker={}",
+                xml.split_once("<Marker>")
+                    .unwrap()
+                    .1
+                    .split_once("</Marker>")
+                    .unwrap()
+                    .0
+            );
         } else {
             assert!(!xml.contains("<Marker>"));
         }
     }
 
     // Per-request endpoint overrides cannot replace the configured Edge address.
-    let invalid =
-        serde_json::to_vec(&json!({"cluster_id":"bad-endpoint", "endpoint_host":"pod.local"}))
-            .unwrap();
-    let (st, _) = send_h2_mtls(
-        api_addr,
-        &edge_tls,
-        Method::POST,
-        "/v1/kvstore/clusters",
-        bearer_hdrs.clone(),
-        invalid,
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-
+    assert_eq!(
+        native(
+            api_addr,
+            Method::POST,
+            "/v1/kvstore/clusters",
+            Some(json!({"cluster_id":"bad-endpoint","endpoint_host":"pod.local"}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
     let invalid_port = if advertised.port() == 6379 {
         6380
     } else {
         6379
     };
-    let body = format!("Action=CreateCacheCluster&CacheClusterId=bad-port&Port={invalid_port}")
-        .into_bytes();
-    let (st, raw) = elasticache(&acme_ec, body, None).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert!(String::from_utf8_lossy(&raw).contains("InvalidParameterValueException"));
-
-    // 6. Modify via PATCH /v1/kvstore/clusters/native-c1 and ElastiCache ModifyCacheCluster.
-    let patch_body = serde_json::to_vec(&json!({ "tls_enabled": false })).unwrap();
-    let (st, patch_raw) = send_h2_mtls(
-        api_addr,
-        &edge_tls,
-        Method::PATCH,
-        "/v1/kvstore/clusters/native-c1",
-        bearer_hdrs.clone(),
-        patch_body,
+    let (st, raw) = elasticache(
+        &acme_ec,
+        format!("Action=CreateCacheCluster&CacheClusterId=bad-port&Port={invalid_port}")
+            .into_bytes(),
+        None,
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let patch_json: Value = serde_json::from_slice(&patch_raw).unwrap();
-    assert_eq!(patch_json["tls_enabled"], false);
-
-    let mod_ec =
-        b"Action=ModifyCacheCluster&CacheClusterId=native-c1&TransitEncryptionEnabled=true"
-            .to_vec();
-    let (st, mod_raw) = elasticache(&acme_ec, mod_ec, None).await;
-    assert_eq!(st, StatusCode::OK);
     assert!(
-        String::from_utf8_lossy(&mod_raw)
-            .contains("<TransitEncryptionEnabled>true</TransitEncryptionEnabled>")
+        st == StatusCode::BAD_REQUEST
+            && String::from_utf8_lossy(&raw).contains("InvalidParameterValueException")
+    );
+
+    // 6. Modify via PATCH /v1/kvstore/clusters/native-c1 and ElastiCache ModifyCacheCluster.
+    let (st, patch_raw) = native(
+        api_addr,
+        Method::PATCH,
+        "/v1/kvstore/clusters/native-c1",
+        Some(json!({"tls_enabled":false})),
+    )
+    .await;
+    assert_eq!(
+        (
+            st,
+            &serde_json::from_slice::<Value>(&patch_raw).unwrap()["tls_enabled"]
+        ),
+        (StatusCode::OK, &json!(false))
+    );
+    let (st, mod_raw) = elasticache(
+        &acme_ec,
+        b"Action=ModifyCacheCluster&CacheClusterId=native-c1&TransitEncryptionEnabled=true"
+            .to_vec(),
+        None,
+    )
+    .await;
+    assert!(
+        st == StatusCode::OK
+            && String::from_utf8_lossy(&mod_raw)
+                .contains("<TransitEncryptionEnabled>true</TransitEncryptionEnabled>")
     );
 
     // 7. ElastiCache Tag lifecycle: AddTagsToResource, ListTagsForResource, RemoveTagsFromResource.
@@ -547,40 +549,62 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
             1,
         ),
     ] {
-        let body = serde_json::to_vec(&payload).unwrap();
-        let (st, raw) = elasticache(&acme_ec, body, Some(action)).await;
-        assert_eq!(st, StatusCode::OK, "{action}");
-        let tags: Value = serde_json::from_slice(&raw).unwrap_or_else(|e| panic!("{action}: {e}"));
-        assert_eq!(tags["TagList"].as_array().unwrap().len(), count, "{action}");
+        let (st, raw) = elasticache(
+            &acme_ec,
+            serde_json::to_vec(&payload).unwrap(),
+            Some(action),
+        )
+        .await;
+        let tags: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            (st, tags["TagList"].as_array().unwrap().len()),
+            (StatusCode::OK, count),
+            "{action}"
+        );
         if action == "RemoveTagsFromResource" {
-            assert_eq!(tags["TagList"][0]["Key"], "owner", "{action}");
+            assert_eq!(tags["TagList"][0]["Key"], "owner");
         }
     }
 
-    // 8. Unsupported ElastiCache action fails closed with UnsupportedOperation.
-    let unsup = b"Action=CreateSnapshot&CacheClusterId=ec-c2".to_vec();
-    let (st, unsup_raw) = elasticache(&acme_ec, unsup, None).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert!(String::from_utf8_lossy(&unsup_raw).contains("<Code>UnsupportedOperation</Code>"));
+    // 8. Unsupported ElastiCache action & cross-tenant isolation.
+    let (st, unsup_raw) = elasticache(
+        &acme_ec,
+        b"Action=CreateSnapshot&CacheClusterId=ec-c2".to_vec(),
+        None,
+    )
+    .await;
+    assert!(
+        st == StatusCode::BAD_REQUEST
+            && String::from_utf8_lossy(&unsup_raw).contains("<Code>UnsupportedOperation</Code>")
+    );
+    let (st, beta_raw) = elasticache(
+        &beta_ec,
+        b"Action=DescribeCacheClusters&CacheClusterId=ec-c2".to_vec(),
+        None,
+    )
+    .await;
+    assert!(
+        st == StatusCode::NOT_FOUND
+            && String::from_utf8_lossy(&beta_raw).contains("CacheClusterNotFoundFault")
+    );
+    assert_eq!(
+        elasticache(
+            &beta_ec,
+            serde_json::to_vec(&json!({"ResourceName":ec_c2_aws_arn})).unwrap(),
+            Some("ListTagsForResource")
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
 
-    // 9. Cross-tenant isolation: Tenant B cannot see or tag Tenant A's clusters.
-    let beta_desc = b"Action=DescribeCacheClusters&CacheClusterId=ec-c2".to_vec();
-    let (st, beta_raw) = elasticache(&beta_ec, beta_desc, None).await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-    assert!(String::from_utf8_lossy(&beta_raw).contains("CacheClusterNotFoundFault"));
-
-    let beta_tags = serde_json::to_vec(&json!({ "ResourceName": ec_c2_aws_arn })).unwrap();
-    let (st, _) = elasticache(&beta_ec, beta_tags, Some("ListTagsForResource")).await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    // 10. Connect through the endpoint returned by CreateCluster in RESP2 and
-    // RESP3. The signed host selects a catalog entry independently of the socket.
+    // 10. Connect through the endpoint returned by CreateCluster in RESP2 and RESP3.
     stack.create_cluster("beta", "native-c1");
-    let token = |cluster: &str, user: &str, ak: &str, sk: &str| {
+    let token = |cluster: &str, service: &str, user: &str, ak: &str, sk: &str| {
         generate_kvstore_auth_token(&PresignTokenParams {
             host_port: cluster,
             region: "us-east-1",
-            service: "elasticache",
+            service,
             user,
             access_key: ak,
             secret_key: sk,
@@ -589,27 +613,17 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
             expires_secs: 300,
         })
     };
-    let acme = |id: &str| token(id, "app-a", &acme_ak, &acme_sk);
+    let acme = |id: &str| token(id, "elasticache", "app-a", &acme_ak, &acme_sk);
     let acme_tok = acme("native-c1");
-    let beta_tok = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: "native-c1",
-        region: "us-east-1",
-        service: "kvstore",
-        user: "app-b",
-        access_key: &beta_ak,
-        secret_key: &beta_sk,
-        session_token: None,
-        epoch_secs: now_secs(),
-        expires_secs: 300,
-    });
+    let beta_tok = token("native-c1", "kvstore", "app-b", &beta_ak, &beta_sk);
     let mut cli_a = RespTestClient::connect_server_tls(advertised, &stack.ca_pem).await;
     assert_eq!(
         cli_a.cmd(&["AUTH", "app-a", &acme_tok]).await,
-        RespValue::SimpleString(Bytes::from_static(b"OK"))
+        RespValue::ok()
     );
     assert_eq!(
         cli_a.cmd(&["SET", "shared-key", "acme-secret"]).await,
-        RespValue::SimpleString(Bytes::from_static(b"OK"))
+        RespValue::ok()
     );
     let mut cli_a3 = RespTestClient::connect_server_tls(advertised, &stack.ca_pem).await;
     assert!(matches!(
@@ -625,7 +639,7 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     let mut cli_b = RespTestClient::connect_server_tls(advertised, &stack.ca_pem).await;
     assert_eq!(
         cli_b.cmd(&["AUTH", "app-b", &beta_tok]).await,
-        RespValue::SimpleString(Bytes::from_static(b"OK"))
+        RespValue::ok()
     );
     assert_eq!(cli_b.cmd(&["GET", "shared-key"]).await, RespValue::Null);
     assert!(matches!(
@@ -635,7 +649,7 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     assert_eq!(cli_b.cmd(&["GET", "shared-key"]).await, RespValue::Null);
     assert_eq!(
         cli_b.cmd(&["SET", "shared-key", "beta-only"]).await,
-        RespValue::SimpleString(Bytes::from_static(b"OK"))
+        RespValue::ok()
     );
     assert_eq!(
         cli_a.cmd(&["GET", "shared-key"]).await,
@@ -675,26 +689,33 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
         &acme_tok,
         &ec,
         &acme_jwt,
-        token("native-c1", "app-a", &denied_ak, &denied_sk),
+        token("native-c1", "elasticache", "app-a", &denied_ak, &denied_sk),
     ))
     .await;
     drop((cli_a, cli_a3, cli_b));
+
     // 11. Delete clusters via DeleteCacheCluster and native DELETE /v1/kvstore/clusters/{id}.
-    let del_ec = b"Action=DeleteCacheCluster&CacheClusterId=ec-c2".to_vec();
-    let (st, _) = elasticache(&acme_ec, del_ec, None).await;
-    assert_eq!(st, StatusCode::OK);
-
-    let (st, _) = send_h2_mtls(
-        api_addr,
-        &edge_tls,
-        Method::DELETE,
-        "/v1/kvstore/clusters/native-c1",
-        bearer_hdrs.clone(),
-        Vec::new(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-
+    assert_eq!(
+        elasticache(
+            &acme_ec,
+            b"Action=DeleteCacheCluster&CacheClusterId=ec-c2".to_vec(),
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        native(
+            api_addr,
+            Method::DELETE,
+            "/v1/kvstore/clusters/native-c1",
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
     assert_eq!(ec2.cmd(&["GET", "shared-key"]).await, RespValue::bulk("ec"));
     let mut fresh = stack.connect_pod_a_tls().await;
     assert!(matches!(
@@ -702,18 +723,17 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
         RespValue::SimpleError(_)
     ));
     drop((fresh, ec2, ec3));
-    let (st, list_raw) = send_h2_mtls(
-        api_addr,
-        &edge_tls,
-        Method::GET,
-        "/v1/kvstore/clusters",
-        bearer_hdrs,
-        Vec::new(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let list_json: Value = serde_json::from_slice(&list_raw).unwrap();
-    assert_eq!(list_json["clusters"].as_array().unwrap().len(), 0);
+    let (st, list_raw) = native(api_addr, Method::GET, "/v1/kvstore/clusters", None).await;
+    assert_eq!(
+        (
+            st,
+            serde_json::from_slice::<Value>(&list_raw).unwrap()["clusters"]
+                .as_array()
+                .unwrap()
+                .len()
+        ),
+        (StatusCode::OK, 0)
+    );
 
     stack.shutdown().await;
 }
