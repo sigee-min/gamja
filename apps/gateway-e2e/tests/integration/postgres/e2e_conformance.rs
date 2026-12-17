@@ -35,11 +35,14 @@ fn sql_markers_ignore_protected_text_across_protocols() {
     ] {
         let first = format!("SELECT :z::text, {protected} :_a2, :z, x:=:z, $3");
         let sql = format!(" ; {first} ; ; SELECT :_a2; ");
-        let (rewritten, names) = rewrite_named_sql(&sql);
+        assert!(rewrite_named_sql(&sql).is_err());
+        let named_sql =
+            format!(" ; SELECT :z::text, {protected} :_a2, :z, x:=:z ; ; SELECT :_a2; ");
+        let (rewritten, names) = rewrite_named_sql(&named_sql).unwrap();
         assert_eq!(names, ["z", "_a2"]);
         assert_eq!(
             rewritten,
-            format!(" ; SELECT $1::text, {protected} $2, $1, x:=$1, $3 ; ; SELECT $2; ")
+            format!(" ; SELECT $1::text, {protected} $2, $1, x:=$1 ; ; SELECT $2; ")
         );
         assert_eq!(count_positional_params(&sql).unwrap(), 3);
         assert_eq!(split_sql_statements(&sql), [first.as_str(), "SELECT :_a2"]);
@@ -48,7 +51,7 @@ fn sql_markers_ignore_protected_text_across_protocols() {
     for opener in ["'", "\"", "--", "/*", "/* nested /* */", "$$", "$tag$"] {
         for tail in ["한", ";"] {
             let sql = format!("SELECT {opener}:hidden $9 ; {tail}");
-            assert_eq!(rewrite_named_sql(&sql), (sql.clone(), vec![]));
+            assert_eq!(rewrite_named_sql(&sql).unwrap(), (sql.clone(), vec![]));
             assert_eq!(count_positional_params(&sql).unwrap(), 0);
             assert_eq!(split_sql_statements(&sql), [sql.as_str()]);
         }
@@ -57,12 +60,10 @@ fn sql_markers_ignore_protected_text_across_protocols() {
         let first = format!("SELECT {ident}, :param");
         let sql = format!("{first}; SELECT $1");
         assert_eq!(
-            rewrite_named_sql(&sql),
-            (
-                format!("SELECT {ident}, $1; SELECT $1"),
-                vec!["param".to_owned()]
-            )
+            rewrite_named_sql(&first).unwrap(),
+            (format!("SELECT {ident}, $1"), vec!["param".to_owned()])
         );
+        assert!(rewrite_named_sql(&sql).is_err());
         assert_eq!(count_positional_params(&first).unwrap(), 0);
         assert_eq!(count_positional_params(&sql).unwrap(), 1);
         assert_eq!(split_sql_statements(&sql), [first.as_str(), "SELECT $1"]);
@@ -85,7 +86,7 @@ fn sql_markers_keep_binding_order_and_validate_before_parse_allocation() {
         {"name":"a","value":{"longValue":1}}
     ]))
     .unwrap();
-    let (_, names) = rewrite_named_sql("SELECT :a,:b,:a");
+    let (_, names) = rewrite_named_sql("SELECT :a,:b,:a").unwrap();
     assert_eq!(
         bind_parameters(&names, &params).unwrap(),
         [RdbValue::Int8(1), RdbValue::Int8(2)]
@@ -96,7 +97,7 @@ fn sql_markers_keep_binding_order_and_validate_before_parse_allocation() {
             .message
             .contains(":a")
     );
-    let (_, positional) = rewrite_named_sql("SELECT $1,$2");
+    let (_, positional) = rewrite_named_sql("SELECT $1,$2").unwrap();
     assert_eq!(
         bind_parameters(&positional, &params).unwrap(),
         [RdbValue::Int8(2), RdbValue::Int8(1)]

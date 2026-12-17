@@ -21,13 +21,21 @@ use http_body_util::{BodyExt, Full};
 use model::time::now_secs;
 use parking_lot::Mutex;
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use zeroize::Zeroizing;
 
-/// Records cap forwarding for the small request validation fixture.
+/// Records cap forwarding and SQL dispatches for the request validation fixture.
 struct HeaderTestBackend {
     last_cap_received: Mutex<Option<RdbResultCap>>,
     last_params: Mutex<Vec<RdbValue>>,
+    execute_calls: AtomicUsize,
+    batch_calls: AtomicUsize,
 }
 
 impl HeaderTestBackend {
@@ -35,6 +43,8 @@ impl HeaderTestBackend {
         Self {
             last_cap_received: Mutex::new(None),
             last_params: Mutex::new(Vec::new()),
+            execute_calls: AtomicUsize::new(0),
+            batch_calls: AtomicUsize::new(0),
         }
     }
 
@@ -44,6 +54,10 @@ impl HeaderTestBackend {
 
     fn last_params(&self) -> Vec<RdbValue> {
         self.last_params.lock().clone()
+    }
+
+    fn total_sql_dispatches(&self) -> usize {
+        self.execute_calls.load(Ordering::SeqCst) + self.batch_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -55,6 +69,7 @@ impl RdbPort for HeaderTestBackend {
         params: &'a [RdbValue],
         result_cap: Option<RdbResultCap>,
     ) -> RdbFuture<'a, RdbQueryResult> {
+        self.execute_calls.fetch_add(1, Ordering::SeqCst);
         let req_wire = encode_rdb_request(&RdbRequest::ExecuteStatement {
             session: session.clone(),
             sql: sql.to_owned(),
@@ -130,6 +145,7 @@ impl RdbPort for HeaderTestBackend {
         _sql: &'a str,
         _param_sets: &'a [Vec<RdbValue>],
     ) -> RdbFuture<'a, RdbBatchExecuteResp> {
+        self.batch_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Err(RdbError::internal("unused")) })
     }
 
@@ -218,8 +234,9 @@ fn build_app(
     )
 }
 
-async fn post_execute(
+async fn post_data_api(
     app: &Arc<RdsDataApiApp>,
+    path: &str,
     ak: &str,
     sk: &str,
     body: Value,
@@ -227,7 +244,7 @@ async fn post_execute(
 ) -> (StatusCode, http::HeaderMap, Bytes) {
     let raw = serde_json::to_vec(&body).unwrap();
     let mut builder = gateway_kit::http::test_support::data_request(
-        "/Execute",
+        path,
         &raw,
         "127.0.0.1:8086",
         ak,
@@ -245,6 +262,16 @@ async fn post_execute(
     let hdrs = resp.headers().clone();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     (status, hdrs, bytes)
+}
+
+async fn post_execute(
+    app: &Arc<RdsDataApiApp>,
+    ak: &str,
+    sk: &str,
+    body: Value,
+    extra_headers: &[(&str, &str)],
+) -> (StatusCode, http::HeaderMap, Bytes) {
+    post_data_api(app, "/Execute", ak, sk, body, extra_headers).await
 }
 
 use gateway_kit::http::test_support::{DATA_API_ALLOW_POLICY, execute_body};
@@ -376,4 +403,88 @@ async fn data_api_no_headers_unchanged_invalid_headers_400_and_update_never_trun
             "raw={raw}"
         );
     }
+}
+
+#[tokio::test]
+async fn data_api_rejects_invalid_options_and_mixed_markers_before_dispatch() {
+    let (authority, ak, sk) =
+        gateway_kit::http::test_support::static_key_authority(DATA_API_ALLOW_POLICY).await;
+    authority.authorizer().record_security_sync();
+
+    let backend = Arc::new(HeaderTestBackend::new());
+    let app = build_app(Arc::clone(&backend), authority);
+
+    // Invalid formatRecordsAs and unsupported continueAfterTimeout=true must fail with 400
+    // BadRequestException and zero SQL dispatches.
+    let mut bad_format = execute_body("UPDATE small_table SET name = 'mutated'");
+    bad_format["formatRecordsAs"] = serde_json::json!("CSV");
+    let mut bad_continue = execute_body("UPDATE small_table SET name = 'mutated'");
+    bad_continue["continueAfterTimeout"] = serde_json::json!(true);
+    for (req_body, expected) in [
+        (bad_format, "unsupported formatRecordsAs value 'CSV'"),
+        (bad_continue, "continueAfterTimeout=true is not supported"),
+    ] {
+        let (status, hdrs, body) = post_execute(&app, &ak, &sk, req_body, &[]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            hdrs.get("x-amzn-errortype").and_then(|v| v.to_str().ok()),
+            Some("BadRequestException")
+        );
+        assert!(
+            String::from_utf8_lossy(&body).contains(expected),
+            "body={}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(backend.total_sql_dispatches(), 0);
+    }
+
+    // Mixing executable named (:param) and positional ($N) markers must fail before dispatch on
+    // both /Execute and /BatchExecute.
+    for sql in [
+        "UPDATE small_table SET name = :value WHERE id = $1",
+        "UPDATE small_table SET name = $1 WHERE id = :value",
+    ] {
+        let mut single = execute_body(sql);
+        single["parameters"] =
+            serde_json::json!([{"name": "value", "value": {"stringValue": "x"}}]);
+        let (status, hdrs, body) = post_execute(&app, &ak, &sk, single, &[]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "sql={sql}");
+        assert_eq!(
+            hdrs.get("x-amzn-errortype").and_then(|v| v.to_str().ok()),
+            Some("BadRequestException")
+        );
+        assert!(
+            String::from_utf8_lossy(&body).contains("cannot mix"),
+            "sql={sql} body={}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(backend.total_sql_dispatches(), 0);
+
+        let mut batch = execute_body(sql);
+        batch["parameterSets"] =
+            serde_json::json!([[{"name": "value", "value": {"stringValue": "x"}}]]);
+        let (status, hdrs, body) = post_data_api(&app, "/BatchExecute", &ak, &sk, batch, &[]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "sql={sql}");
+        assert_eq!(
+            hdrs.get("x-amzn-errortype").and_then(|v| v.to_str().ok()),
+            Some("BadRequestException")
+        );
+        assert!(
+            String::from_utf8_lossy(&body).contains("cannot mix"),
+            "sql={sql} body={}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(backend.total_sql_dispatches(), 0);
+    }
+
+    // Pure positional fallback, protected spans containing opposite markers, and valid options
+    // continue to dispatch normally.
+    let mut positional = execute_body("SELECT * FROM small_table WHERE id = $1 AND name <> ':lit'");
+    positional["parameters"] = serde_json::json!([{"name": "ignored", "value": {"longValue": 1}}]);
+    positional["formatRecordsAs"] = serde_json::json!("JSON");
+    positional["continueAfterTimeout"] = serde_json::json!(false);
+    let (status, _, body) = post_execute(&app, &ak, &sk, positional, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(backend.total_sql_dispatches(), 1);
+    assert_eq!(backend.last_params(), [RdbValue::Int8(1)]);
 }

@@ -94,26 +94,42 @@ pub(super) fn attach_truncated_header(resp: &mut Response<Full<Bytes>>) {
     );
 }
 
+/// Validated `formatRecordsAs` mode for `ExecuteStatement`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecordFormat {
+    None,
+    Json,
+}
+
+/// Validate `ExecuteStatement` execution options before dispatching SQL to the backend.
+pub(super) fn validate_execute_options(
+    req: &ExecuteStatementRequest,
+) -> Result<RecordFormat, DataApiError> {
+    if req.continue_after_timeout {
+        return Err(DataApiError::bad_request(
+            "continueAfterTimeout=true is not supported",
+        ));
+    }
+    match req.format_records_as.as_deref() {
+        None => Ok(RecordFormat::None),
+        Some(fmt) if fmt.eq_ignore_ascii_case("NONE") => Ok(RecordFormat::None),
+        Some(fmt) if fmt.eq_ignore_ascii_case("JSON") => Ok(RecordFormat::Json),
+        Some(fmt) => Err(DataApiError::bad_request(format!(
+            "unsupported formatRecordsAs value '{fmt}'"
+        ))),
+    }
+}
+
 /// Serialize `res` into an AWS-shaped `ExecuteStatementResponse`, enforcing any `result_cap`
 /// byte bound on whole-row prefixes for cappable reads (`SELECT`, `SHOW`, `EXPLAIN`).
 pub(super) fn encode_execute_response(
     req: &ExecuteStatementRequest,
+    format: RecordFormat,
     schema: &str,
     res: &RdbQueryResult,
     result_cap: Option<RdbResultCap>,
 ) -> Result<ExecuteHttpPayload, DataApiError> {
-    let format_json = req
-        .format_records_as
-        .as_deref()
-        .is_some_and(|f| f.eq_ignore_ascii_case("JSON"));
-    if let Some(ref fmt) = req.format_records_as
-        && !fmt.eq_ignore_ascii_case("NONE")
-        && !fmt.eq_ignore_ascii_case("JSON")
-    {
-        return Err(DataApiError::bad_request(format!(
-            "unsupported formatRecordsAs value '{fmt}'"
-        )));
-    }
+    let format_json = format == RecordFormat::Json;
 
     let cappable = res.command_tag.is_cappable_read();
     let active_cap = if cappable { result_cap } else { None };
@@ -247,7 +263,8 @@ mod tests {
             non_empty.rows.push(RdbRow {
                 values: vec![RdbValue::Text("x".into())],
             });
-            let envelope = encode_execute_response(&req, "public", &empty, None)
+            let record_format = validate_execute_options(&req).expect("valid options");
+            let envelope = encode_execute_response(&req, record_format, "public", &empty, None)
                 .expect("uncapped empty result")
                 .body;
             for result in [&empty, &non_empty] {
@@ -256,7 +273,8 @@ mod tests {
                         max_rows: None,
                         max_bytes: Some(budget),
                     };
-                    let Err(err) = encode_execute_response(&req, "public", result, Some(cap))
+                    let Err(err) =
+                        encode_execute_response(&req, record_format, "public", result, Some(cap))
                     else {
                         panic!("response exceeded the byte cap");
                     };
@@ -268,8 +286,9 @@ mod tests {
                 max_rows: None,
                 max_bytes: Some(envelope.len()),
             };
-            let capped = encode_execute_response(&req, "public", &non_empty, Some(cap))
-                .expect("exact empty envelope fits");
+            let capped =
+                encode_execute_response(&req, record_format, "public", &non_empty, Some(cap))
+                    .expect("exact empty envelope fits");
             assert!(capped.truncated);
             assert_eq!(capped.body, envelope);
         }
