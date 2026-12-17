@@ -25,19 +25,29 @@ struct TestHarness {
     engine: Arc<RdbEngine>,
 }
 
-fn new_harness() -> TestHarness {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let img = dir.path().join("rdb-test.img");
-    let group = Group::create_image(&img, 32 << 20).expect("image");
-    let store = Arc::new(Store::new(group, Limits::default()).expect("store"));
-    let slab = Arc::new(MemSlab::default());
+fn open_store(path: &std::path::Path, create: bool) -> Arc<Store> {
+    let group = if create {
+        Group::create_image(path, 32 << 20).expect("create image")
+    } else {
+        Group::open(std::slice::from_ref(&path.to_path_buf())).expect("reopen image")
+    };
+    Arc::new(Store::new(group, Limits::default()).expect("store"))
+}
+
+fn new_platform_client(store: &Arc<Store>, slab: &Arc<MemSlab>) -> PlatformTableClient {
     let tbl_engine = Arc::new(TableEngine::new(
-        Arc::clone(&store),
-        Arc::clone(&slab) as Arc<dyn SlabPort>,
+        Arc::clone(store),
+        Arc::clone(slab) as Arc<dyn SlabPort>,
     ));
     let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
-    let table_port: Arc<dyn TablePort> = tbl_engine;
-    let platform = PlatformTableClient::new(table_port, ensure);
+    PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure)
+}
+
+fn new_harness() -> TestHarness {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = open_store(&dir.path().join("rdb-test.img"), true);
+    let slab = Arc::new(MemSlab::default());
+    let platform = new_platform_client(&store, &slab);
     let sqs = Arc::new(RecordingSqs::with_lookup(
         "https://sqs.us-east-1.gamja.local",
     ));
@@ -221,6 +231,33 @@ async fn sql_ddl_dml_joins_aggregates_upsert_returning_jsonb_and_copy() {
         .await
         .unwrap();
     assert_eq!(exported.rows_exported, 5);
+
+    // UPDATE ... RETURNING sees new rows; DELETE ... RETURNING sees old rows; affected counts match.
+    let upd = h
+        .engine
+        .execute_statement(
+            &s,
+            "UPDATE orders SET amount = amount + 10 WHERE user_id = 1 RETURNING amount",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(upd.rows_affected, 2);
+    assert_eq!(upd.rows[0].values, vec![RdbValue::Int4(50)]);
+    assert_eq!(upd.rows[1].values, vec![RdbValue::Int4(70)]);
+
+    let del = h
+        .engine
+        .execute_statement(
+            &s,
+            "DELETE FROM orders WHERE user_id = 1 RETURNING amount",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(del.rows_affected, 2);
+    assert_eq!(del.rows[0].values, vec![RdbValue::Int4(50)]);
+    assert_eq!(del.rows[1].values, vec![RdbValue::Int4(70)]);
 }
 
 #[tokio::test]
@@ -821,19 +858,8 @@ async fn pgvector_indexes_survive_full_engine_reopen_with_zero_leaked_slab_exten
     ));
 
     let open_engine = |create: bool| -> Arc<RdbEngine> {
-        let group = if create {
-            Group::create_image(&img, 32 << 20).expect("create image")
-        } else {
-            Group::open(std::slice::from_ref(&img)).expect("reopen image")
-        };
-        let store = Arc::new(Store::new(group, Limits::default()).expect("store"));
-        let tbl_engine = Arc::new(TableEngine::new(
-            Arc::clone(&store),
-            Arc::clone(&slab) as Arc<dyn SlabPort>,
-        ));
-        let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
-        let table_port: Arc<dyn TablePort> = tbl_engine;
-        let platform = PlatformTableClient::new(table_port, ensure);
+        let store = open_store(&img, create);
+        let platform = new_platform_client(&store, &slab);
         let router = Arc::new(SingleStoreRouter::new(Arc::clone(&store)));
         RdbEngine::open(
             router,
@@ -1016,21 +1042,9 @@ async fn tx_manager_commit_seq_survives_restart_monotonically_across_four_shards
     let open_four_shard_engine = |create: bool| -> Arc<RdbEngine> {
         let mut stores = Vec::with_capacity(4);
         for path in &shard_paths {
-            let group = if create {
-                Group::create_image(path, 32 << 20).expect("create shard image")
-            } else {
-                Group::open(std::slice::from_ref(path)).expect("reopen shard image")
-            };
-            stores.push(Arc::new(
-                Store::new(group, Limits::default()).expect("store"),
-            ));
+            stores.push(open_store(path, create));
         }
-        let tbl_engine = Arc::new(TableEngine::new(
-            Arc::clone(&stores[0]),
-            Arc::clone(&slab) as Arc<dyn SlabPort>,
-        ));
-        let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
-        let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
+        let platform = new_platform_client(&stores[0], &slab);
         let router: Arc<dyn rdb::RdbStoreRouter> = Arc::new(MultiShardRouter { stores });
         RdbEngine::open(
             router,
@@ -1108,16 +1122,9 @@ async fn tx_manager_commit_seq_survives_restart_monotonically_across_four_shards
 #[tokio::test]
 async fn tx_manager_reaps_abandoned_idle_txs_releasing_locks_and_toast_and_caps_active_txs() {
     let dir = tempfile::tempdir().unwrap();
-    let img = dir.path().join("reaper.img");
-    let group = Group::create_image(&img, 32 << 20).unwrap();
-    let store = Arc::new(Store::new(group, Limits::default()).unwrap());
+    let store = open_store(&dir.path().join("reaper.img"), true);
     let slab = Arc::new(MemSlab::default());
-    let tbl_engine = Arc::new(TableEngine::new(
-        Arc::clone(&store),
-        Arc::clone(&slab) as Arc<dyn SlabPort>,
-    ));
-    let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
-    let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
+    let platform = new_platform_client(&store, &slab);
     let clock = ManualClock::arc(10_000);
     let cfg = RdbConfig {
         max_active_txs: 2,
@@ -1234,18 +1241,8 @@ async fn tx_manager_atomic_kv_outbox_survives_sqs_outage_and_restart_drain_with_
         .arm(|| Err(model::Error::OutcomeUnknown("simulated SQS outage".into())));
 
     let open_engine = |create: bool| -> (Arc<Store>, Arc<RdbEngine>) {
-        let group = if create {
-            Group::create_image(&img, 32 << 20).unwrap()
-        } else {
-            Group::open(std::slice::from_ref(&img)).unwrap()
-        };
-        let store = Arc::new(Store::new(group, Limits::default()).unwrap());
-        let tbl_engine = Arc::new(TableEngine::new(
-            Arc::clone(&store),
-            Arc::clone(&slab) as Arc<dyn SlabPort>,
-        ));
-        let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
-        let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
+        let store = open_store(&img, create);
+        let platform = new_platform_client(&store, &slab);
         let engine = RdbEngine::open(
             Arc::new(SingleStoreRouter::new(Arc::clone(&store))),
             Arc::clone(&slab) as Arc<dyn SlabPort>,
@@ -1320,16 +1317,9 @@ async fn tx_manager_atomic_kv_outbox_survives_sqs_outage_and_restart_drain_with_
 #[test]
 fn rdb_catalog_cas_alloc_oid_concurrent_and_cross_node_epoch_invalidation() {
     let dir = tempfile::tempdir().unwrap();
-    let img = dir.path().join("catalog-cas.img");
-    let group = Group::create_image(&img, 32 << 20).unwrap();
-    let store = Arc::new(Store::new(group, Limits::default()).unwrap());
+    let store = open_store(&dir.path().join("catalog-cas.img"), true);
     let slab = Arc::new(MemSlab::default());
-    let tbl_engine = Arc::new(TableEngine::new(
-        Arc::clone(&store),
-        Arc::clone(&slab) as Arc<dyn SlabPort>,
-    ));
-    let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
-    let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
+    let platform = new_platform_client(&store, &slab);
 
     // Two distinct RdbCatalog instances (simulating two nodes sharing _gamja.rdb.*).
     let cat_a = Arc::new(rdb::RdbCatalog::new(platform.clone()));
@@ -1445,9 +1435,7 @@ async fn postgres_bootstrap_role_has_rds_iam_and_optional_scram_from_day_zero() 
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let img = dir.path().join("bootstrap-role.img");
-    let group = Group::create_image(&img, 32 << 20).unwrap();
-    let store = Arc::new(Store::new(group, Limits::default()).unwrap());
+    let store = open_store(&dir.path().join("bootstrap-role.img"), true);
     let slab = Arc::new(MemSlab::default());
     let tbl_engine = Arc::new(TableEngine::new(
         Arc::clone(&store),
