@@ -90,7 +90,7 @@ impl StackBranchPort for StackBranchService {
         if req.detail && member.service == MemberService::Vector {
             return Err(StackBranchError::UnsupportedService(member.service));
         }
-        let before = self.sample(&ctx, &row)?;
+        let before = self.begin_sample(&ctx, &row)?;
         // Bind even transitions to another member to the original stack-wide cut.
         let bind = |index: u32, raw: &str| {
             let mut hash = blake3::Hasher::new();
@@ -546,6 +546,30 @@ impl StackBranchService {
         Ok(())
     }
 
+    /// Settle relevant pool shards before starting a double-collect, never
+    /// between its two observations.
+    fn begin_sample(
+        &self,
+        ctx: &StackAuthContext,
+        row: &StackRow,
+    ) -> StackBranchResult<blake3::Hash> {
+        for cut in row.shard_cuts.iter().rev() {
+            if row
+                .stack
+                .members
+                .iter()
+                .any(|m| m.shard_id == cut.shard_id && m.service != MemberService::Rdb)
+            {
+                self.healthy_shard_by_id(cut.shard_id)
+                    .map_err(internal)?
+                    .branch_store()
+                    .settle_stack_cut()
+                    .map_err(internal)?;
+            }
+        }
+        self.sample(ctx, row)
+    }
+
     fn sample(&self, ctx: &StackAuthContext, row: &StackRow) -> StackBranchResult<blake3::Hash> {
         let current = self
             .registry
@@ -611,7 +635,7 @@ impl StackBranchService {
         row: &StackRow,
         req: &MergeReq,
     ) -> StackBranchResult<MergePreview> {
-        let before = self.sample(ctx, row)?;
+        let before = self.begin_sample(ctx, row)?;
         let mut conflicts = Vec::new();
         let mut conflict_count = 0;
         let mut bytes = 32 * 1024usize;
