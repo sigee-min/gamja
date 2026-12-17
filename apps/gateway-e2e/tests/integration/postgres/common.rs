@@ -893,6 +893,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgTestClient<S> {
         self.collect_until_ready().await
     }
 
+    pub async fn query_ok(&mut self, sql: &str) -> PgQueryResp {
+        let resp = self.simple_query(sql).await;
+        assert!(resp.error_sqlstate.is_none(), "{sql}: {resp:?}");
+        resp
+    }
+
     pub async fn extended_query(
         &mut self,
         sql: &str,
@@ -1232,4 +1238,96 @@ pub async fn live_data_request(
         })
         .collect();
     (status, resp_headers, raw[split + 4..].to_vec())
+}
+
+/// Shared SigV4 Data API client eliminating repeated resourceArn/secretArn/database request builders.
+pub struct DataApiClient<'a> {
+    pub stack: &'a LiveRdbStack,
+    pub addr: SocketAddr,
+    pub resource_arn: &'a str,
+    pub secret_arn: &'a str,
+    pub database: &'a str,
+    pub ak: &'a str,
+    pub sk: &'a str,
+    pub session_token: Option<&'a str>,
+}
+
+impl<'a> DataApiClient<'a> {
+    pub fn new(
+        stack: &'a LiveRdbStack,
+        resource_arn: &'a str,
+        secret_arn: &'a str,
+        ak: &'a str,
+        sk: &'a str,
+        session_token: Option<&'a str>,
+    ) -> Self {
+        Self {
+            stack,
+            addr: stack.gw.data_api_addr(),
+            resource_arn,
+            secret_arn,
+            database: "postgres",
+            ak,
+            sk,
+            session_token,
+        }
+    }
+
+    pub async fn call(&self, path: &str, body: &JsonValue) -> (u16, Option<String>, JsonValue) {
+        send_rds_data_request(
+            self.stack,
+            self.addr,
+            path,
+            body,
+            self.ak,
+            self.sk,
+            self.session_token,
+        )
+        .await
+    }
+
+    pub async fn execute(&self, sql: &str, extra: JsonValue) -> (u16, Option<String>, JsonValue) {
+        let mut body = serde_json::json!({
+            "resourceArn": self.resource_arn,
+            "secretArn": self.secret_arn,
+            "database": self.database,
+            "sql": sql,
+        });
+        if let (Some(dst), Some(src)) = (body.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        self.call("/Execute", &body).await
+    }
+
+    pub async fn exec_ok(&self, sql: &str) -> JsonValue {
+        let (st, _, body) = self.execute(sql, serde_json::json!({})).await;
+        assert_eq!(st, 200, "SQL failed: {sql}\nresponse: {body}");
+        body
+    }
+
+    pub async fn begin_tx(&self) -> (u16, Option<String>, JsonValue) {
+        self.call(
+            "/BeginTransaction",
+            &serde_json::json!({
+                "resourceArn": self.resource_arn,
+                "secretArn": self.secret_arn,
+                "database": self.database,
+            }),
+        )
+        .await
+    }
+
+    pub async fn finish_tx(&self, path: &str, tx_id: &str) -> (u16, Option<String>, JsonValue) {
+        self.call(
+            path,
+            &serde_json::json!({
+                "resourceArn": self.resource_arn,
+                "secretArn": self.secret_arn,
+                "transactionId": tx_id,
+            }),
+        )
+        .await
+    }
 }

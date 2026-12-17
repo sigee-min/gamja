@@ -59,6 +59,66 @@ async fn send_signed_h2(
     h2_send(edge, api_addr, req).await
 }
 
+async fn ec_json_call(
+    edge: &ClusterTlsSlot,
+    api_addr: SocketAddr,
+    ak: &str,
+    sk: &str,
+    action: &str,
+    body: &[u8],
+) -> http::Response<Bytes> {
+    let target = format!("AmazonElastiCache.{action}");
+    send_signed_h2(
+        edge,
+        api_addr,
+        ak,
+        sk,
+        &SignedCall {
+            method: Method::POST,
+            path: "/",
+            service: "elasticache",
+            region: "us-east-1",
+            headers: &[
+                ("x-amz-target", target.as_str()),
+                ("content-type", "application/x-amz-json-1.1"),
+            ],
+            body,
+        },
+    )
+    .await
+}
+
+async fn kv_signed_call(
+    edge: &ClusterTlsSlot,
+    api_addr: SocketAddr,
+    ak: &str,
+    sk: &str,
+    method: Method,
+    path: &str,
+    body: &[u8],
+) -> http::Response<Bytes> {
+    let headers: &[(&str, &str)] = if body.is_empty() {
+        &[]
+    } else {
+        &[("content-type", "application/json")]
+    };
+    send_signed_h2(
+        edge,
+        api_addr,
+        ak,
+        sk,
+        &SignedCall {
+            method,
+            path,
+            service: "kvstore",
+            region: "us-east-1",
+            headers,
+            body,
+        },
+    )
+    .await
+}
+
 async fn send_unsigned_h2(
     edge: &ClusterTlsSlot,
     api_addr: SocketAddr,
@@ -189,101 +249,73 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
 
         // :8088 Control API (Gamja native + ElastiCache) succeeds while DP is saturated.
         let create_body = json!({ "cluster_id": "iso-c1" }).to_string();
-        let create_resp = send_signed_h2(
-            &edge,
-            api_addr,
-            &ak,
-            &sk,
-            &SignedCall {
-                method: Method::POST,
-                path: "/v1/kvstore/clusters",
-                service: "kvstore",
-                region: "us-east-1",
-                headers: &[("content-type", "application/json")],
-                body: create_body.as_bytes(),
-            },
-        )
-        .await;
-        assert_eq!(create_resp.status(), StatusCode::CREATED);
-
-        let desc_resp = send_signed_h2(
-            &edge,
-            api_addr,
-            &ak,
-            &sk,
-            &SignedCall {
-                method: Method::POST,
-                path: "/",
-                service: "elasticache",
-                region: "us-east-1",
-                headers: &[
-                    ("x-amz-target", "AmazonElastiCache.DescribeCacheClusters"),
-                    ("content-type", "application/x-amz-json-1.1"),
-                ],
-                body: b"{}",
-            },
-        )
-        .await;
-        assert_eq!(desc_resp.status(), StatusCode::OK);
+        assert_eq!(
+            kv_signed_call(
+                &edge,
+                api_addr,
+                &ak,
+                &sk,
+                Method::POST,
+                "/v1/kvstore/clusters",
+                create_body.as_bytes()
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            ec_json_call(&edge, api_addr, &ak, &sk, "DescribeCacheClusters", b"{}")
+                .await
+                .status(),
+            StatusCode::OK
+        );
     }
 
     // DP recovers immediately once slots are released.
     assert_eq!(resp_client.cmd(&["SET", "k1", "v1"]).await, RespValue::ok());
     assert_eq!(resp_client.cmd(&["GET", "k1"]).await, RespValue::bulk("v1"));
 
-    // -------------------------------------------------------------------------
     // 2. Saturated :8088 CP never starves :6379 DP.
-    // -------------------------------------------------------------------------
     {
         let _cp1 = plane.try_acquire_post_auth(PlaneClass::Control).unwrap();
         let _cp2 = plane.try_acquire_post_auth(PlaneClass::Control).unwrap();
 
-        // :8088 Native JSON returns 429 + Retry-After.
-        let native_resp = send_signed_h2(
+        let native_resp = kv_signed_call(
             &edge,
             api_addr,
             &ak,
             &sk,
-            &SignedCall {
-                method: Method::GET,
-                path: "/v1/kvstore/clusters",
-                service: "kvstore",
-                region: "us-east-1",
-                headers: &[],
-                body: b"",
-            },
+            Method::GET,
+            "/v1/kvstore/clusters",
+            b"",
         )
         .await;
-        assert_eq!(native_resp.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(native_resp.headers()[header::RETRY_AFTER], "2");
-        let native_json: Value = serde_json::from_slice(native_resp.body()).unwrap();
-        assert_eq!(native_json["error"]["code"], "Throttling");
+        assert_eq!(
+            (
+                native_resp.status(),
+                native_resp.headers()[header::RETRY_AFTER].as_bytes()
+            ),
+            (StatusCode::TOO_MANY_REQUESTS, b"2".as_slice())
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(native_resp.body()).unwrap()["error"]["code"],
+            "Throttling"
+        );
 
-        // :8088 ElastiCache JSON returns 429 + Retry-After + ThrottlingException.
-        let ec_json_resp = send_signed_h2(
-            &edge,
-            api_addr,
-            &ak,
-            &sk,
-            &SignedCall {
-                method: Method::POST,
-                path: "/",
-                service: "elasticache",
-                region: "us-east-1",
-                headers: &[
-                    ("x-amz-target", "AmazonElastiCache.DescribeCacheClusters"),
-                    ("content-type", "application/x-amz-json-1.1"),
-                ],
-                body: b"{}",
-            },
-        )
-        .await;
-        assert_eq!(ec_json_resp.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(ec_json_resp.headers()[header::RETRY_AFTER], "2");
-        let ec_json: Value = serde_json::from_slice(ec_json_resp.body()).unwrap();
-        assert_eq!(ec_json["__type"], "ThrottlingException");
+        let ec_json_resp =
+            ec_json_call(&edge, api_addr, &ak, &sk, "DescribeCacheClusters", b"{}").await;
+        assert_eq!(
+            (
+                ec_json_resp.status(),
+                ec_json_resp.headers()[header::RETRY_AFTER].as_bytes()
+            ),
+            (StatusCode::TOO_MANY_REQUESTS, b"2".as_slice())
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(ec_json_resp.body()).unwrap()["__type"],
+            "ThrottlingException"
+        );
 
-        // :8088 ElastiCache Query XML returns 429 + Retry-After + ThrottlingException.
         let ec_xml_resp = send_signed_h2(
             &edge,
             api_addr,
@@ -299,15 +331,20 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
             },
         )
         .await;
-        assert_eq!(ec_xml_resp.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(ec_xml_resp.headers()[header::RETRY_AFTER], "2");
-        let ec_xml = std::str::from_utf8(ec_xml_resp.body()).unwrap();
-        assert!(ec_xml.contains("<Code>ThrottlingException</Code>"));
+        assert_eq!(
+            (
+                ec_xml_resp.status(),
+                ec_xml_resp.headers()[header::RETRY_AFTER].as_bytes()
+            ),
+            (StatusCode::TOO_MANY_REQUESTS, b"2".as_slice())
+        );
+        assert!(
+            std::str::from_utf8(ec_xml_resp.body())
+                .unwrap()
+                .contains("<Code>ThrottlingException</Code>")
+        );
 
-        // RESP CP is throttled while CP is saturated...
         assert_resp_throttled(&resp_client.cmd(&["INFO"]).await, 2);
-
-        // ...but :6379 DP commands succeed uninterrupted!
         assert_eq!(
             resp_client.cmd(&["SET", "dp-key", "ok"]).await,
             RespValue::ok()
@@ -461,56 +498,38 @@ async fn live_cp_revocation_rejects_mutations_immediately_without_sync() {
     stack.sync_all_pods_authz();
 
     // Create an existing cluster and warm pod_a's cached session & authz caches via read calls.
-    let create_ec = send_signed_h2(
-        &edge,
-        api_addr,
-        &ak,
-        &sk,
-        &SignedCall {
-            method: Method::POST,
-            path: "/",
-            service: "elasticache",
-            region: "us-east-1",
-            headers: &[
-                ("x-amz-target", "AmazonElastiCache.CreateCacheCluster"),
-                ("content-type", "application/x-amz-json-1.1"),
-            ],
-            body: br#"{"CacheClusterId":"live-c1"}"#,
-        },
-    )
-    .await;
-    assert_eq!(create_ec.status(), StatusCode::OK);
-
-    let warm_read = send_signed_h2(
-        &edge,
-        api_addr,
-        &ak,
-        &sk,
-        &SignedCall {
-            method: Method::POST,
-            path: "/",
-            service: "elasticache",
-            region: "us-east-1",
-            headers: &[
-                ("x-amz-target", "AmazonElastiCache.DescribeCacheClusters"),
-                ("content-type", "application/x-amz-json-1.1"),
-            ],
-            body: b"{}",
-        },
-    )
-    .await;
-    assert_eq!(warm_read.status(), StatusCode::OK);
-
-    let warm_bearer = send_unsigned_h2(
-        &edge,
-        api_addr,
-        Method::GET,
-        "/v1/kvstore/clusters",
-        &[("authorization", &format!("Bearer {oidc_jwt}"))],
-        b"",
-    )
-    .await;
-    assert_eq!(warm_bearer.status(), StatusCode::OK);
+    assert_eq!(
+        ec_json_call(
+            &edge,
+            api_addr,
+            &ak,
+            &sk,
+            "CreateCacheCluster",
+            br#"{"CacheClusterId":"live-c1"}"#
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        ec_json_call(&edge, api_addr, &ak, &sk, "DescribeCacheClusters", b"{}")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_unsigned_h2(
+            &edge,
+            api_addr,
+            Method::GET,
+            "/v1/kvstore/clusters",
+            &[("authorization", &format!("Bearer {oidc_jwt}"))],
+            b""
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
 
     // Revoke the static key on the credential authority WITHOUT calling sync_all_pods_authz().
     let admin = stack
@@ -528,78 +547,48 @@ async fn live_cp_revocation_rejects_mutations_immediately_without_sync() {
         .await
         .unwrap();
 
-    // At t = 0ms (no sync), DeleteCacheCluster and CreateCacheCluster MUST fail immediately!
-    let del_ec = send_signed_h2(
-        &edge,
-        api_addr,
-        &ak,
-        &sk,
-        &SignedCall {
-            method: Method::POST,
-            path: "/",
-            service: "elasticache",
-            region: "us-east-1",
-            headers: &[
-                ("x-amz-target", "AmazonElastiCache.DeleteCacheCluster"),
-                ("content-type", "application/x-amz-json-1.1"),
-            ],
-            body: br#"{"CacheClusterId":"live-c1"}"#,
-        },
-    )
-    .await;
+    // At t = 0ms (no sync), mutations MUST fail immediately!
     assert_eq!(
-        del_ec.status(),
-        StatusCode::FORBIDDEN,
-        "revoked key must fail DeleteCacheCluster at t=0ms"
+        ec_json_call(
+            &edge,
+            api_addr,
+            &ak,
+            &sk,
+            "DeleteCacheCluster",
+            br#"{"CacheClusterId":"live-c1"}"#
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        ec_json_call(
+            &edge,
+            api_addr,
+            &ak,
+            &sk,
+            "CreateCacheCluster",
+            br#"{"CacheClusterId":"live-c2"}"#
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        kv_signed_call(
+            &edge,
+            api_addr,
+            &ak,
+            &sk,
+            Method::DELETE,
+            "/v1/kvstore/clusters/live-c1",
+            b""
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
     );
 
-    let create_after_revoke = send_signed_h2(
-        &edge,
-        api_addr,
-        &ak,
-        &sk,
-        &SignedCall {
-            method: Method::POST,
-            path: "/",
-            service: "elasticache",
-            region: "us-east-1",
-            headers: &[
-                ("x-amz-target", "AmazonElastiCache.CreateCacheCluster"),
-                ("content-type", "application/x-amz-json-1.1"),
-            ],
-            body: br#"{"CacheClusterId":"live-c2"}"#,
-        },
-    )
-    .await;
-    assert_eq!(
-        create_after_revoke.status(),
-        StatusCode::FORBIDDEN,
-        "revoked key must fail CreateCacheCluster at t=0ms"
-    );
-
-    let native_del = send_signed_h2(
-        &edge,
-        api_addr,
-        &ak,
-        &sk,
-        &SignedCall {
-            method: Method::DELETE,
-            path: "/v1/kvstore/clusters/live-c1",
-            service: "kvstore",
-            region: "us-east-1",
-            headers: &[],
-            body: b"",
-        },
-    )
-    .await;
-    assert_eq!(
-        native_del.status(),
-        StatusCode::UNAUTHORIZED,
-        "revoked key must fail native DELETE /v1/kvstore/clusters/{{id}} at t=0ms"
-    );
-
-    // Also revoke the OIDC role's IAM policy directly in authz_store WITHOUT syncing pods,
-    // and assert native POST /v1/kvstore/clusters rejects immediately under LiveControlPlane.
     let _ = create_oidc_role_in_ns(
         &stack.id_authority,
         "rev",
@@ -607,26 +596,29 @@ async fn live_cp_revocation_rejects_mutations_immediately_without_sync() {
         "bob@rev.test",
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"kvstore:*","Resource":"*"}]}"#,
     );
-
-    let bearer_create = send_unsigned_h2(
-        &edge,
-        api_addr,
-        Method::POST,
-        "/v1/kvstore/clusters",
-        &[
-            ("authorization", &format!("Bearer {oidc_jwt}")),
-            ("content-type", "application/json"),
-        ],
-        br#"{"cluster_id":"live-c3"}"#,
-    )
-    .await;
     assert_eq!(
-        bearer_create.status(),
-        StatusCode::FORBIDDEN,
-        "policy-revoked OIDC bearer must fail native POST at t=0ms"
+        send_unsigned_h2(
+            &edge,
+            api_addr,
+            Method::POST,
+            "/v1/kvstore/clusters",
+            &[
+                ("authorization", &format!("Bearer {oidc_jwt}")),
+                ("content-type", "application/json")
+            ],
+            br#"{"cluster_id":"live-c3"}"#,
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
     );
 
     stack.shutdown().await;
+}
+
+async fn wait_barrier(b: &Arc<Barrier>) {
+    let b = Arc::clone(b);
+    tokio::task::spawn_blocking(move || b.wait()).await.unwrap();
 }
 
 #[tokio::test]
@@ -635,22 +627,13 @@ async fn blocking_worker_isolation_between_control_and_data_planes() {
         cfg.max_blocking_workers = 4;
     })
     .await;
-
-    let api_addr = stack.pod_a.api_addr();
-    let edge = edge_reloader(&stack);
-    let policy = r#"{
-        "Version": "2012-10-17",
-        "Statement": [{
-            "Effect": "Allow",
-            "Action": ["kvstore:*", "elasticache:*"],
-            "Resource": ["*"]
-        }]
-    }"#;
+    let (api_addr, edge) = (stack.pod_a.api_addr(), edge_reloader(&stack));
+    let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kvstore:*","elasticache:*"],"Resource":["*"]}]}"#;
     let (ak, sk) = mint_akia_key_in_ns(&stack.id_authority, "wrk", "wrk-user", policy).await;
     stack.create_cluster("wrk", "default");
     stack.sync_all_pods_authz();
 
-    let auth = PresignTokenParams {
+    let token = generate_kvstore_auth_token(&PresignTokenParams {
         host_port: "default",
         region: "us-east-1",
         service: "kvstore",
@@ -660,8 +643,7 @@ async fn blocking_worker_isolation_between_control_and_data_planes() {
         session_token: None,
         epoch_secs: now_secs(),
         expires_secs: 600,
-    };
-    let token = generate_kvstore_auth_token(&auth);
+    });
     let mut resp_client = stack.connect_pod_a_tls().await;
     assert_eq!(
         resp_client.cmd(&["AUTH", "u", &token]).await,
@@ -671,11 +653,10 @@ async fn blocking_worker_isolation_between_control_and_data_planes() {
     let channel = "publish-worker-isolation";
     let mut local_sub = stack.connect_pod_a_tls().await;
     let mut remote_sub = stack.connect_pod_b_edge_mtls().await;
-    for (subscriber, token) in [(&mut local_sub, &token), (&mut remote_sub, &token)] {
-        assert_eq!(subscriber.cmd(&["AUTH", "u", token]).await, RespValue::ok());
-        // SUBSCRIBE acknowledges only after the stripe's baseline scan completes.
+    for sub in [&mut local_sub, &mut remote_sub] {
+        assert_eq!(sub.cmd(&["AUTH", "u", &token]).await, RespValue::ok());
         assert_eq!(
-            subscriber.cmd(&["SUBSCRIBE", channel]).await,
+            sub.cmd(&["SUBSCRIBE", channel]).await,
             RespValue::Array(vec![
                 RespValue::bulk("subscribe"),
                 RespValue::bulk(channel),
@@ -685,72 +666,61 @@ async fn blocking_worker_isolation_between_control_and_data_planes() {
     }
 
     let executors = Arc::clone(stack.pod_a.executors());
-    assert_eq!(executors.control_workers(), 1);
-    assert_eq!(executors.data_workers(), 3);
-
-    // -------------------------------------------------------------------------
-    // Direction 1: Real blocking work occupies EVERY Data worker (+ queued job);
-    // HTTP Control (:8088) and RESP Control (:6379) still succeed immediately.
-    // -------------------------------------------------------------------------
-    {
-        let dp_entered = Arc::new(Barrier::new(executors.data_workers() + 1));
-        let dp_release = Arc::new(Barrier::new(executors.data_workers() + 1));
-        let mut dp_handles = Vec::new();
-        for _ in 0..executors.data_workers() {
-            let ex = Arc::clone(&executors);
-            let entered = Arc::clone(&dp_entered);
-            let release = Arc::clone(&dp_release);
-            dp_handles.push(tokio::spawn(async move {
-                ex.run(PlaneClass::Data, move || {
-                    entered.wait();
-                    release.wait();
+    assert_eq!(
+        (executors.control_workers(), executors.data_workers()),
+        (1, 3)
+    );
+    let saturate_plane = async |plane: PlaneClass, workers: usize| {
+        let entered = Arc::new(Barrier::new(workers + 1));
+        let release = Arc::new(Barrier::new(workers + 1));
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let (ex, entered, release) = (
+                    Arc::clone(&executors),
+                    Arc::clone(&entered),
+                    Arc::clone(&release),
+                );
+                tokio::spawn(async move {
+                    ex.run(plane, move || {
+                        entered.wait();
+                        release.wait();
+                    })
+                    .await
+                    .unwrap();
                 })
-                .await
-                .unwrap();
-            }));
-        }
-        tokio::task::spawn_blocking({
-            let entered = Arc::clone(&dp_entered);
-            move || entered.wait()
-        })
-        .await
-        .unwrap();
+            })
+            .collect();
+        wait_barrier(&entered).await;
+        let ex = Arc::clone(&executors);
+        let queued = tokio::spawn(async move { ex.run(plane, || "queued").await.unwrap() });
+        (release, handles, queued)
+    };
 
-        // Queue extra Data work behind the saturated Data workers.
-        let dp_queued = tokio::spawn({
-            let ex = Arc::clone(&executors);
-            async move { ex.run(PlaneClass::Data, || "queued-dp").await.unwrap() }
-        });
-
-        // :8088 HTTP Control request succeeds promptly while Data workers are 100% blocked.
-        let create_body = json!({ "cluster_id": "wrk-c1" }).to_string();
+    // Direction 1: Saturate Data workers -> HTTP & RESP Control succeed; PUBLISH returns TRYAGAIN.
+    {
+        let (dp_release, dp_handles, dp_queued) =
+            saturate_plane(PlaneClass::Data, executors.data_workers()).await;
         let create_resp = tokio::time::timeout(
             Duration::from_secs(3),
-            send_signed_h2(
+            kv_signed_call(
                 &edge,
                 api_addr,
                 &ak,
                 &sk,
-                &SignedCall {
-                    method: Method::POST,
-                    path: "/v1/kvstore/clusters",
-                    service: "kvstore",
-                    region: "us-east-1",
-                    headers: &[("content-type", "application/json")],
-                    body: create_body.as_bytes(),
-                },
+                Method::POST,
+                "/v1/kvstore/clusters",
+                br#"{"cluster_id":"wrk-c1"}"#,
             ),
         )
         .await
         .expect("HTTP Control must not block behind saturated Data workers");
         assert_eq!(create_resp.status(), StatusCode::CREATED);
-
-        // :6379 RESP Control commands succeed promptly while Data workers are 100% blocked.
-        let select_reply =
+        assert_eq!(
             tokio::time::timeout(Duration::from_secs(3), resp_client.cmd(&["SELECT", "1"]))
                 .await
-                .expect("RESP Control SELECT must not block behind saturated Data workers");
-        assert_eq!(select_reply, RespValue::ok());
+                .unwrap(),
+            RespValue::ok()
+        );
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(3), resp_client.cmd(&["SELECT", "0"]))
                 .await
@@ -769,30 +739,20 @@ async fn blocking_worker_isolation_between_control_and_data_planes() {
                 .unwrap(),
             RespValue::Integer(_)
         ));
-
-        // Plane admission is available, but all Data workers remain blocked.
         let rejected = tokio::time::timeout(
             Duration::from_secs(3),
             resp_client.cmd(&["PUBLISH", channel, "rejected"]),
         )
         .await;
-
-        // Release the workers even if PUBLISH failed to return before the deadline.
-        tokio::task::spawn_blocking({
-            let release = Arc::clone(&dp_release);
-            move || release.wait()
-        })
-        .await
-        .unwrap();
+        wait_barrier(&dp_release).await;
         for h in dp_handles {
             h.await.unwrap();
         }
-        assert_eq!(dp_queued.await.unwrap(), "queued-dp");
+        assert_eq!(dp_queued.await.unwrap(), "queued");
         assert_eq!(
             rejected.expect("PUBLISH must return while Data workers are occupied"),
             RespValue::error("TRYAGAIN pubsub fanout workers are busy")
         );
-
         let window = Duration::from_millis(PUBSUB_MAX_CLOCK_SKEW_MS);
         tokio::time::timeout(window, async {
             assert_eq!(
@@ -806,80 +766,35 @@ async fn blocking_worker_isolation_between_control_and_data_planes() {
                 RespValue::bulk(channel),
                 RespValue::bulk("after-release"),
             ]));
-            // A leaked message from the rejected publish would precede this one.
             assert_eq!(local_sub.read_frame().await, expected);
             assert_eq!(remote_sub.read_frame().await, expected);
         })
         .await
         .expect("both active subscribers must receive the retry within the fan-out window");
-        drop(local_sub);
-        drop(remote_sub);
+        drop((local_sub, remote_sub));
     }
 
-    // -------------------------------------------------------------------------
-    // Direction 2: Real blocking work occupies EVERY Control worker (+ queued job);
-    // RESP Data (:6379 SET/GET/DEL) still succeeds immediately.
-    // -------------------------------------------------------------------------
+    // Direction 2: Saturate Control workers -> RESP Data SET/GET/DEL still succeed immediately.
     {
-        let cp_entered = Arc::new(Barrier::new(executors.control_workers() + 1));
-        let cp_release = Arc::new(Barrier::new(executors.control_workers() + 1));
-        let mut cp_handles = Vec::new();
-        for _ in 0..executors.control_workers() {
-            let ex = Arc::clone(&executors);
-            let entered = Arc::clone(&cp_entered);
-            let release = Arc::clone(&cp_release);
-            cp_handles.push(tokio::spawn(async move {
-                ex.run(PlaneClass::Control, move || {
-                    entered.wait();
-                    release.wait();
-                })
-                .await
-                .unwrap();
-            }));
+        let (cp_release, cp_handles, cp_queued) =
+            saturate_plane(PlaneClass::Control, executors.control_workers()).await;
+        for (cmd, want) in [
+            (&["SET", "wrk-k", "wrk-v"][..], RespValue::ok()),
+            (&["GET", "wrk-k"][..], RespValue::bulk("wrk-v")),
+            (&["DEL", "wrk-k"][..], RespValue::integer(1)),
+        ] {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(3), resp_client.cmd(cmd))
+                    .await
+                    .unwrap(),
+                want
+            );
         }
-        tokio::task::spawn_blocking({
-            let entered = Arc::clone(&cp_entered);
-            move || entered.wait()
-        })
-        .await
-        .unwrap();
-
-        let cp_queued = tokio::spawn({
-            let ex = Arc::clone(&executors);
-            async move { ex.run(PlaneClass::Control, || "queued-cp").await.unwrap() }
-        });
-
-        // :6379 RESP Data commands succeed promptly while Control workers are 100% blocked.
-        let set_reply = tokio::time::timeout(
-            Duration::from_secs(3),
-            resp_client.cmd(&["SET", "wrk-k", "wrk-v"]),
-        )
-        .await
-        .expect("RESP Data SET must not block behind saturated Control workers");
-        assert_eq!(set_reply, RespValue::ok());
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(3), resp_client.cmd(&["GET", "wrk-k"]))
-                .await
-                .unwrap(),
-            RespValue::bulk("wrk-v")
-        );
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(3), resp_client.cmd(&["DEL", "wrk-k"]))
-                .await
-                .unwrap(),
-            RespValue::integer(1)
-        );
-
-        tokio::task::spawn_blocking({
-            let release = Arc::clone(&cp_release);
-            move || release.wait()
-        })
-        .await
-        .unwrap();
+        wait_barrier(&cp_release).await;
         for h in cp_handles {
             h.await.unwrap();
         }
-        assert_eq!(cp_queued.await.unwrap(), "queued-cp");
+        assert_eq!(cp_queued.await.unwrap(), "queued");
     }
 
     assert_eq!(resp_client.cmd(&["QUIT"]).await, RespValue::ok());
@@ -1116,8 +1031,8 @@ fn signed_control_completes_while_resp_publish_writes_hold_all_data_permits() {
 
 #[tokio::test]
 async fn shutdown_waits_for_inflight_blocking_work_and_reports_drain_timeout() {
-    // Part A: In-flight blocking Control work whose awaiting future was dropped completes
-    // within the shared drain budget -> shutdown waits for actual completion and returns Ok.
+    for (plane_class, release_before_timeout) in
+        [(PlaneClass::Control, true), (PlaneClass::Data, false)]
     {
         let stack = LiveKvStoreStack::start_with(|cfg| {
             cfg.base.drain_timeout_seconds = 5;
@@ -1125,126 +1040,46 @@ async fn shutdown_waits_for_inflight_blocking_work_and_reports_drain_timeout() {
         .await;
         let plane = Arc::clone(stack.pod_a.plane());
         let executors = Arc::clone(stack.pod_a.executors());
-        let permit = plane.try_acquire_post_auth(PlaneClass::Control).unwrap();
-
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
+        let permit = plane.try_acquire_post_auth(plane_class).unwrap();
+        let (entered, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
         let work_handle = tokio::spawn({
-            let ex = Arc::clone(&executors);
-            let entered = Arc::clone(&entered);
-            let release = Arc::clone(&release);
+            let (ex, entered, release) = (
+                Arc::clone(&executors),
+                Arc::clone(&entered),
+                Arc::clone(&release),
+            );
             async move {
                 let _ = ex
-                    .run_with_permit(PlaneClass::Control, permit, move || {
+                    .run_with_permit(plane_class, permit, move || {
                         entered.wait();
                         release.wait();
                     })
                     .await;
             }
         });
-        tokio::task::spawn_blocking({
-            let entered = Arc::clone(&entered);
-            move || entered.wait()
-        })
-        .await
-        .unwrap();
-
-        // Simulate a cancelled/dropped HTTP request future while the blocking closure still runs.
-        work_handle.abort();
-        let _ = work_handle.await;
-        assert_eq!(
-            plane.snapshot().control.inflight,
-            1,
-            "dropping request future must not release Control permit while blocking work runs"
-        );
-
-        let shutdown_handle = tokio::spawn(stack.pod_a.shutdown());
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(
-            plane.is_draining(),
-            "shutdown must immediately seal PlaneIsolation"
-        );
-        assert!(
-            !shutdown_handle.is_finished(),
-            "shutdown must wait for in-flight blocking work to release its permit"
-        );
-
-        tokio::task::spawn_blocking({
-            let release = Arc::clone(&release);
-            move || release.wait()
-        })
-        .await
-        .unwrap();
-        let res = tokio::time::timeout(Duration::from_secs(3), shutdown_handle)
-            .await
-            .expect("shutdown must finish promptly once in-flight work completes")
-            .unwrap();
-        assert!(
-            res.is_ok(),
-            "clean drain within budget must return Ok: {res:?}"
-        );
-        assert_eq!(plane.snapshot().control.inflight, 0);
-
-        stack
-            .id_authority
-            .quiesce(Duration::from_secs(2))
-            .await
-            .unwrap();
-        stack.pod_b.shutdown().await.unwrap();
-        drop(stack.id_pool);
-        stack.agent.shutdown().unwrap();
-    }
-
-    // Part B: In-flight blocking Data work exceeds the shared drain budget -> shutdown
-    // reports an explicit drain timeout error instead of silently succeeding.
-    {
-        let stack = LiveKvStoreStack::start_with(|cfg| {
-            cfg.base.drain_timeout_seconds = 5;
-        })
-        .await;
-        let plane = Arc::clone(stack.pod_a.plane());
-        let executors = Arc::clone(stack.pod_a.executors());
-        let permit = plane.try_acquire_post_auth(PlaneClass::Data).unwrap();
-
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let work_handle = tokio::spawn({
-            let ex = Arc::clone(&executors);
-            let entered = Arc::clone(&entered);
-            let release = Arc::clone(&release);
-            async move {
-                let _ = ex
-                    .run_with_permit(PlaneClass::Data, permit, move || {
-                        entered.wait();
-                        release.wait();
-                    })
-                    .await;
-            }
-        });
-        tokio::task::spawn_blocking({
-            let entered = Arc::clone(&entered);
-            move || entered.wait()
-        })
-        .await
-        .unwrap();
+        wait_barrier(&entered).await;
         work_handle.abort();
         let _ = work_handle.await;
 
-        let res = stack.pod_a.shutdown().await;
-        assert!(
-            res.is_err(),
-            "shutdown must report an error when in-flight plane work exceeds the drain deadline"
-        );
-        assert!(plane.is_draining());
-
-        // Release the blocked worker so it exits cleanly before tearing down the rest of the stack.
-        tokio::task::spawn_blocking({
-            let release = Arc::clone(&release);
-            move || release.wait()
-        })
-        .await
-        .unwrap();
-
+        if release_before_timeout {
+            assert_eq!(plane.snapshot().control.inflight, 1);
+            let shutdown_handle = tokio::spawn(stack.pod_a.shutdown());
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(plane.is_draining() && !shutdown_handle.is_finished());
+            wait_barrier(&release).await;
+            let res = tokio::time::timeout(Duration::from_secs(3), shutdown_handle)
+                .await
+                .expect("shutdown must finish promptly once in-flight work completes")
+                .unwrap();
+            assert!(
+                res.is_ok() && plane.snapshot().control.inflight == 0,
+                "{res:?}"
+            );
+        } else {
+            let res = stack.pod_a.shutdown().await;
+            assert!(res.is_err() && plane.is_draining());
+            wait_barrier(&release).await;
+        }
         stack
             .id_authority
             .quiesce(Duration::from_secs(2))

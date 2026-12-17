@@ -1,33 +1,37 @@
-//! Real-service Console E2E suites migrating the retired `MockAgent`, `MockBranchState`,
-//! `MockBranchStateHandler`, `MockProjectionStateHandler`, `MockBranchTableHandler`, and
-//! `MockBranchAndTableHandler` coverage onto live `gamja-controller`, `gamja-agent`,
-//! `gamja-console-admin`, and `gamja-console-user` nodes.
+//! Real-service Console E2E suites executing against live `gamja-controller`,
+//! `gamja-agent`, `gamja-console-admin`, and `gamja-console-user`.
 
-use crate::{
-    cluster::sign_and_write_leaf,
-    console_stateful::{ConsoleCluster, ConsoleSession},
+use crate::cluster::{prepare, sign_and_write_leaf};
+use auth::{
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
+    test_support::MockOidcIdp,
 };
-use auth::test_support::{MockOidcIdp, sign_rs256};
 use contracts::{
     ObjectService,
     agent::{AgentAdmin, NodeState},
+    auto_rag::{
+        CreateAutoRagPolicyReq,
+        rpc::{AutoRagRpcReq, AutoRagRpcResp, PolicyMutation},
+    },
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
-    branch::AsOfPoint,
+    branch::{AsOfPoint, BranchId, BranchScope, CreateBranchReq},
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     branch_stack::{CreateStackReq, MemberService, MemberSpec, Page, StackRef, stack_arn},
     containers::{Create, Directory, Kind as ContainerKind},
-    controller::{AuditListReply, PeerRole, verify_audit_chain},
+    controller::{AgentRecord, AuditListReply, PeerRole, verify_audit_chain},
+    embedding::{EmbeddingProviderSpec, ProviderRequest},
     files::{
         FileKind, FileSetAttributes, FilesNamespaceReadPort, FilesNamespaceWritePort,
         FilesWriteIoPort,
     },
     headers::{AS_OF, BRANCH},
     iam_actions::{branch, s3},
-    ops::TenantQuota,
+    ops::{TenantQuota, WorkloadOidcIssuerConfig},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
     routing::{OwnerEpoch, ShardId},
+    security_shield::ShieldStatusReply,
     table::{
-        AttributeValue, Item, PutItemReq, ReturnValues, TablePort, TableSpec,
+        AttributeValue, Item, KeyScalar, PutItemReq, ReturnValues, TableKey, TablePort, TableSpec,
         platform_specs::console_owners_spec,
     },
 };
@@ -36,25 +40,44 @@ use gamja_console::{
     ConsoleAdminNode, ConsoleConfig, ConsoleUserNode,
     config::{AuthSettings, BootstrapSettings},
 };
+use gamja_controller::{ControllerNode, store::ControllerCommand};
 use gateway_kit::http::test_support::cluster_peer_http_client;
 use model::{DatasetId, Error, Result, time::now_secs};
-use pki::CaAuthority;
+use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop};
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpStream},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::net::TcpListener;
 use transport::{
-    CatalogClient, ClientConfig, FilesClient, ObjectClient,
-    http_client::{HttpClient, HttpRequest, Method},
+    CatalogClient, ClientConfig, ControllerClient, ControllerHandler, ControllerHttpRequest,
+    ControllerHttpResponse as Chr, DirectPeerPool, FilesClient, MultiplexServices, ObjectClient,
+    ServerConfig, ServerHandle,
+    http_client::{HttpClient, HttpRequest, HttpResponse, Method},
+    start_controller_tls,
 };
 
 const VOL_A_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const VOL_B_ID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const TENANT_RW_ROLE_ARN: &str = "arn:gamja:iam::root:role/tenant-rw";
-const TENANT_RO_VOL_ROLE_ARN: &str = "arn:gamja:iam::root:role/tenant-ro-vol";
+const TRUST_OIDC: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#;
+const TRUST_OIDC_TAGS: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":["sts:AssumeRoleWithWebIdentity","sts:TagSession"]}]}"#;
+
+pub type AuthUpsertHook = Arc<
+    dyn Fn(
+            ControllerHttpRequest,
+            HttpClient,
+            String,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Chr> + Send>>
+        + Send
+        + Sync,
+>;
 
 fn j(s: &str) -> Value {
     serde_json::from_str(s).unwrap()
@@ -112,16 +135,56 @@ fn http_get_raw(addr: SocketAddr, path: &str) -> Result<(u16, String)> {
     ))
 }
 
-fn trust_oidc_tags_policy() -> String {
-    json!({
-        "Version": "2012-10-17",
-        "Statement": [{
-            "Effect": "Allow",
-            "Principal": "*",
-            "Action": ["sts:AssumeRoleWithWebIdentity", "sts:TagSession"]
-        }]
-    })
-    .to_string()
+fn sign_tenant_jwt(
+    idp: &MockOidcIdp,
+    sub: &str,
+    tenant_id: &str,
+    tenant_suffix: &str,
+    aws_tags: bool,
+) -> String {
+    let now = idp.now_secs();
+    let mut claims = json!({
+        "iss": idp.issuer,
+        "sub": sub,
+        "aud": "gamja-sts",
+        "iat": now - 5,
+        "nbf": now - 5,
+        "exp": now + 3600,
+        "tenant_id": tenant_id,
+        "tenant_suffix": tenant_suffix,
+    });
+    if aws_tags {
+        claims["https://aws.amazon.com/tags"] = json!({
+            "principal_tags": { "tenant_id": tenant_id, "tenant_suffix": tenant_suffix },
+            "transitive_tag_keys": ["tenant_id", "tenant_suffix"],
+        });
+    }
+    idp.sign_claims(&claims)
+}
+
+fn upsert_role(
+    authority: &auth::Authority,
+    ns: &str,
+    name: &str,
+    trust: &str,
+    policy: &str,
+) -> Result<()> {
+    authority.authz_store().upsert_role(
+        &ActorAuthority::root(),
+        UpsertRoleInput {
+            namespace: ns.into(),
+            name: name.into(),
+            description: None,
+            trust_policy_json: trust.into(),
+            attached_policies: vec![],
+            inline_policy_json: Some(policy.into()),
+            permission_boundary: None,
+            max_session_secs: 3600,
+            allow_console_admin: false,
+            enabled: true,
+        },
+    )?;
+    Ok(())
 }
 
 fn tenant_template_policy(volume_actions: Value) -> String {
@@ -131,36 +194,27 @@ fn tenant_template_policy(volume_actions: Value) -> String {
             {
                 "Effect": "Allow",
                 "Action": [
-                    "s3:ListAllMyBuckets",
-                    "system:Status",
-                    "storage:Status",
-                    "webdav:List",
-                    "tables-console:List",
-                    "volumes:List",
-                    "cluster:HooksManage",
-                    "sts:AssumeRole"
+                    "s3:ListAllMyBuckets", "system:Status", "storage:Status", "webdav:List",
+                    "tables-console:List", "volumes:List", "cluster:HooksManage", "sts:AssumeRole"
                 ],
                 "Resource": "*"
             },
             {
-                "Effect": "Allow",
-                "Action": "s3:*",
+                "Effect": "Allow", "Action": "s3:*",
                 "Resource": [
                     "arn:aws:s3:::bucket-${aws:PrincipalTag/tenant_suffix}",
                     "arn:aws:s3:::bucket-${aws:PrincipalTag/tenant_suffix}/*"
                 ]
             },
             {
-                "Effect": "Allow",
-                "Action": "webdav:*",
+                "Effect": "Allow", "Action": "webdav:*",
                 "Resource": [
                     "arn:gamja:webdav:::share/share-${aws:PrincipalTag/tenant_suffix}",
                     "arn:gamja:webdav:::share/share-${aws:PrincipalTag/tenant_suffix}/*"
                 ]
             },
             {
-                "Effect": "Allow",
-                "Action": "registry:*",
+                "Effect": "Allow", "Action": "registry:*",
                 "Resource": [
                     "arn:gamja:registry:us-east-1:root:repository/team-${aws:PrincipalTag/tenant_suffix}",
                     "arn:gamja:registry:us-east-1:root:repository/team-${aws:PrincipalTag/tenant_suffix}/*"
@@ -172,25 +226,18 @@ fn tenant_template_policy(volume_actions: Value) -> String {
                 "Resource": "arn:aws:dynamodb:*:*:table/team_${aws:PrincipalTag/tenant_suffix}_*"
             },
             {
-                "Effect": "Allow",
-                "Action": volume_actions,
+                "Effect": "Allow", "Action": volume_actions,
                 "Resource": "arn:gamja:volumes::${aws:PrincipalTag/tenant_id}:volume/*"
             },
             {
                 "Effect": "Allow",
                 "Action": [
-                    "branch:*",
-                    "storage:ProjectionList",
-                    "storage:ProjectionManage",
-                    "storage:AutoRagList",
-                    "storage:AutoRagManage",
-                    "rag:GetEmbeddingProvider"
+                    "branch:*", "storage:ProjectionList", "storage:ProjectionManage",
+                    "storage:AutoRagList", "storage:AutoRagManage", "rag:GetEmbeddingProvider"
                 ],
                 "Resource": [
-                    "arn:gamja:branch:*:*:stack/*",
-                    "arn:gamja:storage:::projection/*",
-                    "arn:gamja:storage:::autorag/*",
-                    "arn:gamja:rag:*:*:provider/offline"
+                    "arn:gamja:branch:*:*:stack/*", "arn:gamja:storage:::projection/*",
+                    "arn:gamja:storage:::autorag/*", "arn:gamja:rag:*:*:provider/offline"
                 ]
             }
         ]
@@ -198,72 +245,579 @@ fn tenant_template_policy(volume_actions: Value) -> String {
     .to_string()
 }
 
-fn sign_tenant_jwt(iss: &str, sub: &str, tenant_id: &str, tenant_suffix: &str) -> String {
-    let now = now_secs();
-    let claims = json!({
-        "iss": iss,
-        "sub": sub,
-        "aud": "gamja-sts",
-        "iat": now - 5,
-        "nbf": now - 5,
-        "exp": now + 3600,
-        "https://aws.amazon.com/tags": {
-            "principal_tags": {
-                "tenant_id": tenant_id,
-                "tenant_suffix": tenant_suffix
-            },
-            "transitive_tag_keys": ["tenant_id", "tenant_suffix"]
+/// Isolated real `ControllerNode` + `AgentNode` cluster with mTLS peer helpers.
+pub struct ConsoleCluster {
+    pub dir: tempfile::TempDir,
+    pub controller: ControllerNode,
+    pub agent: AgentNode,
+    pub ca: CaAuthority,
+    pub ctrl_seed: String,
+    pub edge_client: HttpClient,
+    serial: AtomicU64,
+}
+
+impl ConsoleCluster {
+    pub fn start(cluster_id: &str, id_byte: u8) -> Result<Self> {
+        Self::start_with_agent_config(cluster_id, id_byte, |_| {})
+    }
+
+    pub fn start_with_agent_config(
+        cluster_id: &str,
+        id_byte: u8,
+        configure_agent: impl FnOnce(&mut gamja_agent::AgentConfig),
+    ) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let (ctrl_cfg, ca, ctrl_seed) = prepare(&dir, cluster_id, "ctrl-1", id_byte)?;
+        let controller = ControllerNode::start(ctrl_cfg)?;
+
+        let agent_pki = dir.path().join("agent-pki");
+        sign_and_write_leaf(&ca, &agent_pki, 200, PeerRole::Agent, "agent-1")?;
+        let mut cfg = k4_agent_cfg(
+            "agent-1",
+            "rack-a",
+            &dir.path().join("agent-data"),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            false,
+            32,
+        );
+        cfg.security.tls_dir = None;
+        cfg.cluster = Some(
+            toml::from_str(&format!(
+                "controller_seeds=[{ctrl_seed:?}]\npki_dir={agent_pki:?}"
+            ))
+            .unwrap(),
+        );
+        configure_agent(&mut cfg);
+        let agent = AgentNode::start(cfg)?;
+        for shard in agent.microstore_router().shards().iter() {
+            shard.runtime().read_fence()?;
         }
-    });
-    sign_rs256("rsa-test-1", &claims)
-}
+        let status = AgentAdmin::status(&agent.agent_admin())?;
+        let record = AgentRecord {
+            replica_id: status.replica_id,
+            pool_id: status.pool_id.clone(),
+            node_id: status.node_id.clone(),
+            rack: status.rack.clone(),
+            rpc_addr: agent.rpc_addr().to_string(),
+            metrics_addr: None,
+            role: status.role,
+            node_state: status.node_state,
+            last_heartbeat_ms: model::time::now_ms(),
+            last_status: Some(status),
+            zone: None,
+            media_class: None,
+            tier_role: None,
+            labels: Default::default(),
+            primary_affinity: None,
+        };
+        controller
+            .consensus()
+            .propose(ControllerCommand::UpsertAgent {
+                record: Box::new(record),
+            })?
+            .into_result()?;
 
-async fn start_tenant_idp() -> MockOidcIdp {
-    MockOidcIdp::builder()
-        .rs256("rsa-test-1")
-        .subject("tenant-a")
-        .audience("console-client")
-        .groups(&[])
-        .extra_claim("gamja_role", json!("team-a"))
-        .extra_claim("email", json!("tenant-a@example.com"))
-        .start()
-        .await
-}
+        let (edge_cert, edge_key) = Self::sign_leaf_bytes(&ca, 201, PeerRole::Edge, "edge-e2e")?;
+        let edge_client = cluster_peer_http_client(&edge_cert, &edge_key, ca.cert_pem().as_bytes());
+        Ok(Self {
+            dir,
+            controller,
+            agent,
+            ca,
+            ctrl_seed,
+            edge_client,
+            serial: AtomicU64::new(300),
+        })
+    }
 
-async fn login_web_identity_role(
-    authority: &auth::Authority,
-    client: HttpClient,
-    addrs: (SocketAddr, SocketAddr),
-    origin: &str,
-    role_arn: &str,
-    jwt: &str,
-    principal: &str,
-) -> ConsoleSession {
-    let (identity, token_exp) = authority.verify_external_workload_token(jwt).await.unwrap();
-    let creds = authority
-        .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
-            identity,
-            token_exp,
-            email_verified: None,
-            role_arn,
-            session_name: principal,
-            duration_seconds: Some(3600),
-            session_policy_json: None,
-            tags: &[],
-            transitive_tag_keys: &[],
-            source_identity: None,
+    pub fn next_serial(&self) -> u64 {
+        self.serial.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn sign_leaf_bytes(
+        ca: &CaAuthority,
+        serial: u64,
+        role: PeerRole,
+        node_id: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+        let dns = vec!["localhost".to_owned()];
+        let ips = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let leaf = ca.sign_leaf(&LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &dns,
+            ip_addrs: &ips,
+            pubkey_sec1: &kp.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: now_secs(),
+        })?;
+        Ok((leaf.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
+    }
+
+    pub fn issue_pki_dir(&self, role: PeerRole, node_id: &str) -> Result<PathBuf> {
+        let serial = self.next_serial();
+        let pki_dir = self.dir.path().join(format!("pki-{node_id}-{serial}"));
+        sign_and_write_leaf(&self.ca, &pki_dir, serial, role, node_id)?;
+        Ok(pki_dir)
+    }
+
+    pub fn controller_client(&self, role: PeerRole, node_id: &str) -> Result<ControllerClient> {
+        let (cert, key) = Self::sign_leaf_bytes(&self.ca, self.next_serial(), role, node_id)?;
+        ControllerClient::connect_mtls(
+            vec![self.ctrl_seed.clone()],
+            self.ca.cert_pem().as_bytes(),
+            &cert,
+            &key,
+        )
+    }
+
+    pub fn direct_peer_pool(&self, role: PeerRole, node_id: &str) -> Result<DirectPeerPool> {
+        let (cert, key) = Self::sign_leaf_bytes(&self.ca, self.next_serial(), role, node_id)?;
+        DirectPeerPool::new_mtls(self.ca.cert_pem().as_bytes(), &cert, &key)
+    }
+
+    fn console_cfg(
+        &self,
+        node_id: &str,
+        bind: SocketAddr,
+        origin: &str,
+        password: &str,
+        seed_override: Option<String>,
+    ) -> Result<ConsoleConfig> {
+        let pki_dir = self.issue_pki_dir(PeerRole::Console, node_id)?;
+        Ok(ConsoleConfig {
+            base: gateway_kit::BaseConfig {
+                metrics_bind: None,
+                bootstrap: Some(BootstrapSettings {
+                    controller_seeds: vec![seed_override.unwrap_or_else(|| self.ctrl_seed.clone())],
+                    pki_dir: Some(pki_dir),
+                    node_id: Some(node_id.into()),
+                    ..Default::default()
+                }),
+                ..gateway_kit::BaseConfig::with_bind(bind)
+            },
+            public_origin: origin.to_owned(),
+            allow_insecure_loopback: true,
+            auth: AuthSettings {
+                bootstrap_admin_password: Some(password.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    pub async fn start_admin(
+        &self,
+        node_id: &str,
+        password: &str,
+        seed_override: Option<String>,
+        configure: impl FnOnce(&mut ConsoleConfig),
+    ) -> Result<(ConsoleAdminNode, String)> {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+        let origin = format!("https://{}", listener.local_addr()?);
+        let mut cfg = self.console_cfg(
+            node_id,
+            listener.local_addr()?,
+            &origin,
+            password,
+            seed_override,
+        )?;
+        configure(&mut cfg);
+        let node = ConsoleAdminNode::start_with_listener(cfg, listener).await?;
+        Ok((node, origin))
+    }
+
+    pub async fn start_user(
+        &self,
+        node_id: &str,
+        origin: &str,
+        password: &str,
+        configure: impl FnOnce(&mut ConsoleConfig),
+    ) -> Result<ConsoleUserNode> {
+        let mut cfg = self.console_cfg(
+            node_id,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            origin,
+            password,
+            None,
+        )?;
+        configure(&mut cfg);
+        ConsoleUserNode::start(cfg).await
+    }
+
+    pub fn create_owned_bucket(
+        &self,
+        authority: &auth::Authority,
+        name: &str,
+        account: &str,
+    ) -> Result<contracts::containers::Container> {
+        let (cert, key) =
+            Self::sign_leaf_bytes(&self.ca, self.next_serial(), PeerRole::Console, "cat-seed")?;
+        let catalog = CatalogClient::with_tls(
+            ClientConfig::mtls(self.agent.rpc_addr()),
+            self.ca.cert_pem().as_bytes(),
+            &cert,
+            &key,
+        )?;
+        let reserved = authority
+            .authz_store()
+            .reserve_bucket_owner(name, account, None)?;
+        let bucket = catalog.create(Create {
+            kind: ContainerKind::Bucket,
+            name: name.into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: reserved.creation_token.clone(),
+        })?;
+        authority.authz_store().activate_bucket_owner(
+            &bucket.name,
+            reserved.generation,
+            &bucket.bucket_instance().id(),
+            reserved.creation_token.as_deref().unwrap(),
+        )?;
+        Ok(bucket)
+    }
+
+    pub fn create_user_table(&self, name: &str) -> Result<contracts::table::TableSchema> {
+        let ctrl = self.controller_client(PeerRole::Console, "tbl-seed")?;
+        let spec: TableSpec = serde_json::from_value(json!({
+            "name": name,
+            "key_schema": { "partition_key": { "name": "pk", "kind": "String" }, "sort_key": null },
+            "lsis": [], "gsis": [], "vector_indexes": [], "sparse_indexes": [],
+            "payload_indexes": [], "multi_vector_indexes": [], "ttl": null,
+            "throughput": { "read_capacity_units": 0, "write_capacity_units": 0 },
+            "created_at_ms": model::time::now_ms()
+        }))
+        .unwrap();
+        let schema = ctrl
+            .create_table(&transport::CreateTableRequest {
+                spec,
+                initial_partitions: 1,
+            })?
+            .schema;
+        let pool = self.direct_peer_pool(PeerRole::Console, "tbl-warm")?;
+        let tcli = pool.table_client(self.agent.rpc_addr(), Duration::from_secs(10))?;
+        let _ = contracts::table::PartitionDirectoryPort::get_table_schema_by_name(
+            &tcli,
+            &contracts::table::TableName::parse(name)?,
+        )?;
+        Ok(schema)
+    }
+
+    pub fn create_embedding_provider(
+        &self,
+        account: &str,
+        spec: EmbeddingProviderSpec,
+    ) -> Result<()> {
+        let pool = self.direct_peer_pool(PeerRole::Console, "rag-prov-seed")?;
+        let client = pool.autorag_client(self.agent.rpc_addr(), Duration::from_secs(10))?;
+        let _ = client.call(&AutoRagRpcReq::Provider {
+            account: account.into(),
+            request: ProviderRequest::CreateEmbeddingProvider(spec),
+        })?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn login_web_identity(
+        &self,
+        authority: &auth::Authority,
+        target_addr: SocketAddr,
+        user_addr: Option<SocketAddr>,
+        origin: &str,
+        role_arn: &str,
+        jwt: &str,
+        session_name: &str,
+    ) -> Result<ConsoleSession> {
+        authority.sync_authz_epoch()?;
+        let (identity, token_exp) = authority.verify_external_workload_token(jwt).await?;
+        let creds = authority
+            .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
+                identity,
+                token_exp,
+                email_verified: None,
+                role_arn,
+                session_name,
+                duration_seconds: Some(3600),
+                session_policy_json: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
+            .await?
+            .credentials;
+        let mut sess = ConsoleSession::from_sts(
+            self.edge_client.clone(),
+            target_addr,
+            origin,
+            creds.access_key_id,
+            creds.session_token,
+        );
+        if let Some(u) = user_addr {
+            sess = sess.with_user_addr(u);
+        }
+        Ok(sess)
+    }
+
+    pub fn start_controller_proxy(
+        &self,
+        on_auth_upsert: AuthUpsertHook,
+    ) -> Result<(ServerHandle, String)> {
+        let (srv_cert, srv_key) = Self::sign_leaf_bytes(
+            &self.ca,
+            self.next_serial(),
+            PeerRole::Controller,
+            "ctrl-proxy",
+        )?;
+        let (cli_cert, cli_key) = Self::sign_leaf_bytes(
+            &self.ca,
+            self.next_serial(),
+            PeerRole::Console,
+            "ctrl-proxy-client",
+        )?;
+        let upstream_http =
+            cluster_peer_http_client(&cli_cert, &cli_key, self.ca.cert_pem().as_bytes());
+        let upstream_seed = self.ctrl_seed.clone();
+        let handler: Arc<ControllerHandler> = Arc::new(move |req| {
+            let http = upstream_http.clone();
+            let seed = upstream_seed.clone();
+            let hook = Arc::clone(&on_auth_upsert);
+            Box::pin(async move {
+                if req.path == "/v1/ctrl/ops/auth/upsert" {
+                    return hook(req, http, seed).await;
+                }
+                forward_controller_req(&http, &seed, &req).await
+            })
+        });
+        let srv = start_controller_tls(
+            ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            MultiplexServices::default().with_controller_api(handler),
+            &srv_cert,
+            &srv_key,
+            self.ca.cert_pem().as_bytes(),
+        )?;
+        let seed = format!("https://{}", srv.address());
+        Ok((srv, seed))
+    }
+
+    pub async fn shutdown(self) {
+        let Self {
+            dir,
+            controller,
+            agent,
+            ..
+        } = self;
+        tokio::task::spawn_blocking(move || {
+            let _ = agent.shutdown();
+            drop(controller);
+            drop(dir);
         })
         .await
-        .unwrap()
-        .credentials;
-    ConsoleSession::from_sts(
-        client,
-        addrs.0,
-        origin,
-        creds.access_key_id,
-        creds.session_token,
-    )
-    .with_user_addr(addrs.1)
+        .expect("cluster teardown");
+    }
+}
+
+pub async fn forward_controller_req(
+    http: &HttpClient,
+    seed: &str,
+    req: &ControllerHttpRequest,
+) -> Chr {
+    let url = format!("{seed}{}", req.path);
+    let mut out = HttpRequest::post(url).body(req.body.clone());
+    if !req.body.is_empty() {
+        out = out.header("content-type", &req.content_type).unwrap();
+    }
+    match http.send(out).await {
+        Ok(resp) => {
+            let status = resp.status.as_u16();
+            let is_bin = resp
+                .headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.contains("+bin") || ct.contains("octet-stream"));
+            let body = resp.body.to_vec();
+            if is_bin {
+                Chr::binary(status, body)
+            } else {
+                Chr::json(status, body)
+            }
+        }
+        Err(err) => Chr::json(
+            502,
+            transport::http_json::encode_status_error_body(502, &err.to_string()),
+        ),
+    }
+}
+
+/// Authenticated Console HTTP session targeting either `ConsoleAdminNode` or `ConsoleUserNode`.
+pub struct ConsoleSession {
+    client: HttpClient,
+    target_base: String,
+    user_base: Option<String>,
+    origin: String,
+    cookie: Option<String>,
+    csrf: Option<String>,
+    access_key_id: Option<String>,
+    session_token: Option<String>,
+}
+
+impl ConsoleSession {
+    pub fn with_user_addr(mut self, user_addr: SocketAddr) -> Self {
+        self.user_base = Some(format!("https://{user_addr}"));
+        self
+    }
+
+    pub fn cookie(&self) -> Option<&str> {
+        self.cookie.as_deref()
+    }
+
+    pub fn csrf(&self) -> Option<&str> {
+        self.csrf.as_deref()
+    }
+
+    pub fn from_sts(
+        client: HttpClient,
+        target_addr: SocketAddr,
+        origin: &str,
+        access_key_id: String,
+        session_token: String,
+    ) -> Self {
+        Self {
+            client,
+            target_base: format!("https://{target_addr}"),
+            user_base: None,
+            origin: origin.to_owned(),
+            cookie: None,
+            csrf: None,
+            access_key_id: Some(access_key_id),
+            session_token: Some(session_token),
+        }
+    }
+
+    pub async fn login_local(
+        client: HttpClient,
+        admin_addr: SocketAddr,
+        origin: &str,
+        password: &str,
+    ) -> Result<Self> {
+        let req = HttpRequest::post(format!("https://{admin_addr}/auth/local/login"))
+            .header("origin", origin)
+            .map_err(Error::backend)?
+            .header("x-forwarded-proto", "https")
+            .map_err(Error::backend)?
+            .header("content-type", "application/json")
+            .map_err(Error::backend)?
+            .body(
+                json!({"username": "admin", "password": password})
+                    .to_string()
+                    .into_bytes(),
+            );
+        let resp = client.send(req).await.map_err(Error::backend)?;
+        assert_eq!(resp.status, 200, "local login failed: {:?}", resp.text());
+        let body: Value = resp.json().map_err(Error::backend)?;
+        let cookie = resp
+            .headers
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|v| {
+                v.split(';')
+                    .next()
+                    .filter(|s| s.starts_with("gamja_session="))
+            })
+            .expect("gamja_session cookie")
+            .to_owned();
+        Ok(Self {
+            client,
+            target_base: format!("https://{admin_addr}"),
+            user_base: None,
+            origin: origin.to_owned(),
+            cookie: Some(cookie),
+            csrf: Some(body["csrf_token"].as_str().unwrap().to_owned()),
+            access_key_id: None,
+            session_token: None,
+        })
+    }
+
+    pub async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<HttpResponse> {
+        let base = if (path.starts_with("/console/api/user/")
+            || path.starts_with("/console/user/")
+            || path.starts_with("/auth/v1/denials/"))
+            && let Some(ref user_base) = self.user_base
+        {
+            user_base
+        } else {
+            &self.target_base
+        };
+        let mut req = HttpRequest::new(method, format!("{base}{path}"))
+            .header("x-forwarded-proto", "https")
+            .map_err(Error::backend)?;
+        if let Some(ref ak) = self.access_key_id {
+            req = req
+                .header("authorization", &format!("Bearer {ak}"))
+                .map_err(Error::backend)?;
+            if let Some(ref tok) = self.session_token {
+                req = req
+                    .header("x-amz-security-token", tok)
+                    .map_err(Error::backend)?;
+            }
+        } else {
+            req = req
+                .header("origin", &self.origin)
+                .map_err(Error::backend)?
+                .header("cookie", self.cookie.as_deref().unwrap())
+                .map_err(Error::backend)?
+                .header("x-csrf-token", self.csrf.as_deref().unwrap())
+                .map_err(Error::backend)?;
+        }
+        for (k, v) in extra_headers {
+            req = req.header(k, v).map_err(Error::backend)?;
+        }
+        if let Some(payload) = body {
+            req = req.json(payload).map_err(Error::backend)?;
+        }
+        self.client.send(req).await.map_err(Error::backend)
+    }
+
+    pub async fn get(&self, path: &str) -> Result<HttpResponse> {
+        self.send(Method::GET, path, &[], None).await
+    }
+
+    pub async fn post(&self, path: &str, body: &Value) -> Result<HttpResponse> {
+        self.send(Method::POST, path, &[], Some(body)).await
+    }
+
+    pub async fn put(&self, path: &str, body: &Value) -> Result<HttpResponse> {
+        self.send(Method::PUT, path, &[], Some(body)).await
+    }
+
+    pub async fn get_ok(&self, path: &str) -> Result<Value> {
+        let resp = self.get(path).await?;
+        assert_eq!(resp.status, 200, "GET {path}: {:?}", resp.text());
+        resp.json().map_err(Error::backend)
+    }
+
+    pub async fn post_ok(&self, path: &str, body: &Value) -> Result<Value> {
+        let resp = self.post(path, body).await?;
+        assert_eq!(resp.status, 200, "POST {path}: {:?}", resp.text());
+        resp.json().map_err(Error::backend)
+    }
+
+    pub async fn put_ok(&self, path: &str, body: &Value) -> Result<Value> {
+        let resp = self.put(path, body).await?;
+        assert_eq!(resp.status, 200, "PUT {path}: {:?}", resp.text());
+        resp.json().map_err(Error::backend)
+    }
 }
 
 async fn post_raw_admin(
@@ -338,482 +892,129 @@ async fn run_cases(sess: &ConsoleSession, spec: &str) {
     }
 }
 
-/// Real direct-mode `AgentNode` + `ConsoleAdminNode` + `ConsoleUserNode` (zero `MockAgent`).
-struct DirectRealHarness {
-    dir: tempfile::TempDir,
-    agent: AgentNode,
-    admin: ConsoleAdminNode,
-    user: ConsoleUserNode,
-    edge_client: HttpClient,
-    origin: String,
-}
-
-impl DirectRealHarness {
-    async fn start(
-        node_id: &str,
-        pw: &str,
-        metrics_bind: Option<SocketAddr>,
-        replicated: bool,
-    ) -> Result<Self> {
-        let node_id_owned = node_id.to_owned();
-        let (dir, agent, edge_client, console_pki) =
-            tokio::task::spawn_blocking(move || -> Result<_> {
-                let dir = tempfile::tempdir()?;
-                let (_, ca) = CaAuthority::generate("console-direct-e2e", now_secs())?;
-                let agent_pki = dir.path().join("agent-pki");
-                sign_and_write_leaf(&ca, &agent_pki, 10, PeerRole::Agent, &node_id_owned)?;
-                let console_pki = dir.path().join("console-pki");
-                sign_and_write_leaf(&ca, &console_pki, 11, PeerRole::Console, "console-direct")?;
-                let (edge_cert, edge_key) =
-                    ConsoleCluster::sign_leaf_bytes(&ca, 12, PeerRole::Edge, "edge-direct")?;
-                let edge_client =
-                    cluster_peer_http_client(&edge_cert, &edge_key, ca.cert_pem().as_bytes());
-
-                let mut cfg = k4_agent_cfg(
-                    &node_id_owned,
-                    "rack-a",
-                    &dir.path().join("agent-data"),
-                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                    false,
-                    32,
-                );
-                cfg.security.tls_dir = Some(agent_pki);
-                cfg.cluster = None;
-                if replicated {
-                    let group_id = ReplicaGroupId([0x44; 16]);
-                    let replica_id = ReplicaId([1; 16]);
-                    cfg.identity.replica_id = Some(replica_id);
-                    let catchup = dir.path().join("clog-direct");
-                    let repl_toml = format!(
-                        "replica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"primary\"\nterm=4\ncatchup_directory={:?}\nmax_catchup_bytes=16777216\nrpc_timeout_ms=2000\n[reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=false\n",
-                        replica_id.to_hex(),
-                        group_id.to_hex(),
-                        catchup.to_str().unwrap(),
-                    );
-                    cfg.replication = Some(toml::from_str(&repl_toml).unwrap());
-                }
-                let agent = AgentNode::start(cfg)?;
-                for shard in agent.microstore_router().shards().iter() {
-                    shard.runtime().read_fence()?;
-                }
-
-                // Seed real bucket "photos" and real table "docs-vec" with vector/sparse/multi-vector indexes.
-                let (cat_c, cat_k) =
-                    ConsoleCluster::sign_leaf_bytes(&ca, 13, PeerRole::Console, "direct-seed")?;
-                let catalog = CatalogClient::with_tls(
-                    ClientConfig::mtls(agent.rpc_addr()),
-                    ca.cert_pem().as_bytes(),
-                    &cat_c,
-                    &cat_k,
-                )?;
-                let _ = catalog.create(Create {
-                    kind: ContainerKind::Bucket,
-                    name: "photos".into(),
-                    read_only: false,
-                    uid: None,
-                    gid: None,
-                    mode: None,
-                    creation_token: None,
-                })?;
-
-                let spec: TableSpec = serde_json::from_str(
-                    r#"{"name":"docs-vec","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"Number"}},"lsis":[],"gsis":[],"vector_indexes":[{"name":"emb_idx","vector_attr":"emb","dimension":4,"metric":"Cosine","quantization":"Int8Scalar","nlist":4}],"sparse_indexes":[{"name":"bm25_body","attribute":"body","metric":{"Bm25":{"k1_millis":1200,"b_millis":750}},"tokenizer":"UnicodeWordCjk2Gram"}],"payload_indexes":[{"name":"pl_tenant","attribute":"tenant","field_type":"Keyword"},{"name":"pl_tags","attribute":"tags","field_type":"TagSet"}],"multi_vector_indexes":[{"name":"mv_colbert","attribute":"tok_embs","dimensions":4,"metric":"Dot","compression":"RaBitQ4"}],"ttl":{"attr_name":"ttl","enabled":true},"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1700000000000}"#,
-                )
-                .unwrap();
-                let table_router = agent.table_router().expect("table router");
-                let schema = table_router.create_table(&spec)?;
-                let mut item = Item::new();
-                item.insert("pk".into(), AttributeValue::S("doc-1".into()));
-                item.insert("sk".into(), AttributeValue::N("1".into()));
-                item.insert("body".into(), AttributeValue::S("nvme latency".into()));
-                item.insert("emb".into(), AttributeValue::V(vec![0.1, 0.2, 0.3, 0.4]));
-                table_router
-                    .engine_for_table(schema.id)?
-                    .engine()
-                    .put_item(&PutItemReq {
-                        table_id: schema.id,
-                        item,
-                        condition: None,
-                        return_values: ReturnValues::None,
-                    })?;
-                Ok((dir, agent, edge_client, console_pki))
-            })
-            .await
-            .map_err(|_| Error::backend_message("direct agent init worker failed"))??;
-
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let origin = format!("https://{}", listener.local_addr()?);
-        let boot = BootstrapSettings {
-            node_id: Some("console-direct".into()),
-            agent_addr: Some(agent.rpc_addr().to_string()),
-            tls_dir: Some(console_pki),
-            ..Default::default()
-        };
-        let cfg = ConsoleConfig {
-            base: gateway_kit::BaseConfig {
-                metrics_bind,
-                bootstrap: Some(boot),
-                ..gateway_kit::BaseConfig::with_bind(listener.local_addr()?)
-            },
-            public_origin: origin.clone(),
-            allow_insecure_loopback: true,
-            interval_seconds: 1,
-            auth: AuthSettings {
-                bootstrap_admin_password: Some(pw.into()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let admin = ConsoleAdminNode::start_with_listener(cfg.clone(), listener).await?;
-        let user_cfg = ConsoleConfig {
-            base: gateway_kit::BaseConfig {
-                metrics_bind: None,
-                bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                ..cfg.base
-            },
-            public_origin: origin.clone(),
-            ..cfg
-        };
-        let user = ConsoleUserNode::start(user_cfg).await?;
-        Ok(Self {
-            dir,
-            agent,
-            admin,
-            user,
-            edge_client,
-            origin,
-        })
-    }
-
-    async fn shutdown(self) -> Result<()> {
-        let Self {
-            dir,
-            agent,
-            admin,
-            user,
-            ..
-        } = self;
-        let _ = user.shutdown().await;
-        let _ = admin.shutdown().await;
-        tokio::task::spawn_blocking(move || {
-            let _ = agent.shutdown();
-            drop(dir);
-        })
-        .await
-        .expect("direct agent teardown");
-        Ok(())
-    }
-}
-
-/// Real multi-tenant cluster fixture backed by `ControllerNode`, `AgentNode` (with block
-/// volumes, shares, buckets, tables, branches, and projections), `ConsoleAdminNode`, and
-/// `ConsoleUserNode`.
-struct RealTenantCluster {
-    cluster: ConsoleCluster,
-    admin: ConsoleAdminNode,
-    user: ConsoleUserNode,
-    origin: String,
-    idp: MockOidcIdp,
-    iss: String,
-    adm: ConsoleSession,
-    a: ConsoleSession,
-    b: ConsoleSession,
-    bucket_a_dataset: DatasetId,
-    share_a_dataset: DatasetId,
-    vol_a_attachment: Attachment,
-}
-
-impl RealTenantCluster {
-    async fn start(cluster_id: &str, id_byte: u8) -> Result<Self> {
-        let cluster = ConsoleCluster::start_with_agent_config(cluster_id, id_byte, |cfg| {
-            cfg.block = Some(Default::default());
-        })?;
-        let pw = "console-pw-w25-123";
-        let (admin, origin) = cluster
-            .start_admin("console-admin-e2e", pw, None, |cfg| {
-                cfg.s3_endpoint = Some("https://s3.wave25.test".into());
-                cfg.table_endpoint = Some("https://table.wave25.test".into());
-                cfg.registry_endpoint = Some("https://registry.wave25.test".into());
-                cfg.webdav_endpoint = Some("https://webdav.wave25.test".into());
-            })
-            .await?;
-        let user = cluster
-            .start_user("console-user-e2e", &origin, pw, |cfg| {
-                cfg.s3_endpoint = Some("https://s3.wave25.test".into());
-                cfg.table_endpoint = Some("https://table.wave25.test".into());
-                cfg.registry_endpoint = Some("https://registry.wave25.test".into());
-                cfg.webdav_endpoint = Some("https://webdav.wave25.test".into());
-            })
-            .await?;
-
-        let idp = start_tenant_idp().await;
-        let iss = idp.issuer.clone();
-        let adm = ConsoleSession::login_local(
-            cluster.edge_client.clone(),
-            admin.http_addr(),
-            &origin,
-            pw,
-        )
-        .await?
-        .with_user_addr(user.http_addr());
-
-        // Configure OIDC + workload issuers and tenant IAM roles on the real Console/Controller.
-        let trust = trust_oidc_tags_policy();
-        let rw_pol = tenant_template_policy(json!("volumes:*"));
-        let ro_pol = tenant_template_policy(json!("volumes:Get"));
-        run_cases(
-            &adm,
-            &format!(
-                r#"
-PUT /console/api/admin/auth/config | 200 | {{"replace_issuers":[{{"name":"k8s-prod","issuer_url":"{iss}","audiences":["gamja-sts"],"allowed_algorithms":["RS256"],"enabled":true}}]}}
-PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":0,"change":{{"oidc":{{"enabled":true,"preset":"custom","issuer_url":"{iss}","client_id":"console-client","client_secret":"s"}}}}}}}}
-POST /auth/v1/authz/roles | 200 | {}
-POST /auth/v1/authz/roles | 200 | {}
-"#,
-                json!({
-                    "namespace": "root",
-                    "name": "tenant-rw",
-                    "trust_policy_json": trust,
-                    "inline_policy_json": rw_pol,
-                    "max_session_secs": 3600,
-                    "enabled": true
-                }),
-                json!({
-                    "namespace": "root",
-                    "name": "tenant-ro-vol",
-                    "trust_policy_json": trust,
-                    "inline_policy_json": ro_pol,
-                    "max_session_secs": 3600,
-                    "enabled": true
-                }),
-            ),
-        )
-        .await;
-
-        let authority = admin.authority().unwrap();
-        let jwt_a = sign_tenant_jwt(&iss, "tenant-a", "tenant-a", "a");
-        let jwt_b = sign_tenant_jwt(&iss, "tenant-b", "tenant-b", "b");
-        let addrs = (admin.http_addr(), user.http_addr());
-        let a = login_web_identity_role(
-            authority,
-            cluster.edge_client.clone(),
-            addrs,
-            &origin,
-            TENANT_RW_ROLE_ARN,
-            &jwt_a,
-            "tenant-a",
-        )
-        .await;
-        let b = login_web_identity_role(
-            authority,
-            cluster.edge_client.clone(),
-            addrs,
-            &origin,
-            TENANT_RO_VOL_ROLE_ARN,
-            &jwt_b,
-            "tenant-b",
-        )
-        .await;
-
-        // Seed real buckets, shares, objects, files, quota, and real block volumes on AgentNode/ControllerNode.
-        let bucket_a = cluster.create_owned_bucket(authority, "bucket-a", "tenant-a")?;
-        let _bucket_b = cluster.create_owned_bucket(authority, "bucket-b", "tenant-b")?;
-
-        let (seed_c, seed_k) = ConsoleCluster::sign_leaf_bytes(
-            &cluster.ca,
-            cluster.next_serial(),
-            PeerRole::Console,
-            "e2e-seed",
-        )?;
-        let catalog = CatalogClient::with_tls(
-            ClientConfig::mtls(cluster.agent.rpc_addr()),
-            cluster.ca.cert_pem().as_bytes(),
-            &seed_c,
-            &seed_k,
-        )?;
-        let share_a = catalog.create(Create {
-            kind: ContainerKind::Share,
-            name: "share-a".into(),
-            read_only: false,
-            uid: None,
-            gid: None,
-            mode: None,
-            creation_token: None,
-        })?;
-        let _share_b = catalog.create(Create {
-            kind: ContainerKind::Share,
-            name: "share-b".into(),
-            read_only: false,
-            uid: None,
-            gid: None,
-            mode: None,
-            creation_token: None,
-        })?;
-
-        let obj_cli = ObjectClient::with_tls(
-            ClientConfig::mtls(cluster.agent.rpc_addr()),
-            1,
-            cluster.ca.cert_pem().as_bytes(),
-            &seed_c,
-            &seed_k,
-        )?
-        .with_scope("user")?;
-        obj_cli.put_object_bytes(
-            DatasetId(bucket_a.dataset),
-            "hello.txt",
-            b"s3-obj",
-            model::ObjectCondition::Any,
-            &[],
-        )?;
-
-        let files_cli = FilesClient::with_tls(
-            ClientConfig::mtls(cluster.agent.rpc_addr()),
-            Some(DatasetId(share_a.dataset)),
-            cluster.ca.cert_pem().as_bytes(),
-            &seed_c,
-            &seed_k,
-        )?;
-        let notes = files_cli.create(
-            1,
-            "notes",
-            FileKind::Directory,
-            &FileSetAttributes {
-                mode: Some(0o755),
-                ..Default::default()
-            },
-            None,
-        )?;
-        let v1 = files_cli.create(
-            notes,
-            "v1.txt",
-            FileKind::File,
-            &FileSetAttributes {
-                mode: Some(0o644),
-                ..Default::default()
-            },
-            None,
-        )?;
-        files_cli.write(v1, 0, &[0u8; 16])?;
-
-        // Seed real quota on bucket-a via real ControllerNode.
-        let ctrl_cli = cluster.controller_client(PeerRole::Console, "quota-seed")?;
-        let quota: TenantQuota = serde_json::from_value(json!({
-            "tenant_id": "bucket-a",
-            "soft_bytes": 1_000_000,
-            "hard_bytes": 2_000_000,
-            "max_iops": 1_000,
-            "max_bandwidth_bps": 10_000_000,
-            "warn_at_pct": 80
-        }))
-        .unwrap();
-        ctrl_cli.upsert_tenant_quota(&quota)?;
-
-        // Seed real block volumes VOL_A_ID and VOL_B_ID on AgentNode's MicroStoreBlockRouter
-        // and persist ownership metadata in `_gamja.console.owners`.
-        let block_router = cluster
-            .agent
-            .block_router()
-            .expect("AgentNode block_router enabled");
-        let vol_a_attachment = Attachment {
-            generation: 1,
-            writer: [0xaa; 16],
-        };
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let block_shard = ShardId(0);
-            let block_admin = block_router.stripe_admin(block_shard);
-            let epoch = OwnerEpoch(1);
-            let cap = (SECTOR_BYTES * 8) as u64;
-            let vol_a = VolumeId::from_hex(VOL_A_ID)?;
-            let vol_b = VolumeId::from_hex(VOL_B_ID)?;
-            block_admin.create(vol_a, epoch, cap)?;
-            block_admin.grant(vol_a, epoch, vol_a_attachment)?;
-            block_router.write_and_flush(
-                Access {
-                    volume: vol_a,
-                    shard: block_shard,
-                    owner_epoch: epoch,
-                    attachment: vol_a_attachment,
-                },
-                0,
-                &vec![0x5c; SECTOR_BYTES],
-            )?;
-            let shard = block_router.shard_for_volume(vol_a)?;
-            flush_approval_checkpoint(shard.runtime())?;
-            block_admin.create(vol_b, epoch, cap)?;
-            block_admin.grant(
-                vol_b,
-                epoch,
-                Attachment {
-                    generation: 1,
-                    writer: [0xbb; 16],
-                },
-            )?;
-            Ok(())
-        })
-        .await
-        .map_err(|_| Error::backend_message("block volume seed worker failed"))??;
-
-        let ppool = cluster.direct_peer_pool(PeerRole::Console, "owners-seed")?;
-        let plat = contracts::table::PlatformTableClient::from_unified(std::sync::Arc::new(
-            ppool
-                .table_client(cluster.agent.rpc_addr(), Duration::from_secs(10))?
-                .with_platform(),
-        ));
-        let owners_tid = plat.ensure_table(&console_owners_spec())?;
-        for (id, own) in [(VOL_A_ID, "tenant-a"), (VOL_B_ID, "tenant-b")] {
-            let meta_bytes = format!(
-                r#"{{"namespace":"{own}","tier":"nvme","storage_class":"gamja-nvme","owner":"{own}"}}"#
-            )
-            .into_bytes();
-            let mut item = Item::new();
-            item.insert("resource_kind".into(), AttributeValue::S("volume".into()));
-            item.insert("resource_id".into(), AttributeValue::S(id.to_owned()));
-            item.insert("val".into(), AttributeValue::B(meta_bytes));
-            plat.tables().put_item(&PutItemReq {
-                table_id: owners_tid,
-                item,
-                condition: None,
-                return_values: ReturnValues::None,
-            })?;
-        }
-
-        Ok(Self {
-            cluster,
-            admin,
-            user,
-            origin,
-            idp,
-            iss,
-            adm,
-            a,
-            b,
-            bucket_a_dataset: DatasetId(bucket_a.dataset),
-            share_a_dataset: DatasetId(share_a.dataset),
-            vol_a_attachment,
-        })
-    }
-
-    async fn shutdown(self) -> Result<()> {
-        self.idp.shutdown().await;
-        let _ = self.user.shutdown().await;
-        let _ = self.admin.shutdown().await;
-        self.cluster.shutdown().await;
-        Ok(())
-    }
-}
-
+/// Real direct-mode `AgentNode` + `ConsoleAdminNode` + `ConsoleUserNode`:
+/// health probes, anon guards, telemetry snapshot, CSRF/Origin guards, audited ops, fence/unfence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn console_direct_health_anon_guards_and_telemetry_snapshot() -> Result<()> {
-    let h = DirectRealHarness::start(
-        "agent-direct-1",
-        "pw-direct-123",
-        Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        false,
-    )
-    .await?;
-    let maddr = h.admin.metrics_addr().unwrap();
-    assert!(http_get_raw(maddr, "/livez")?.0 == 200 && http_get_raw(maddr, "/readyz")?.0 == 200);
+async fn console_direct_health_guards_telemetry_and_audited_admin_ops() -> Result<()> {
+    let (dir, agent, edge_client, console_pki) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let dir = tempfile::tempdir()?;
+            let (_, ca) = CaAuthority::generate("console-direct-e2e", now_secs())?;
+            let agent_pki = dir.path().join("agent-pki");
+            sign_and_write_leaf(&ca, &agent_pki, 10, PeerRole::Agent, "agent-direct-1")?;
+            let console_pki = dir.path().join("console-pki");
+            sign_and_write_leaf(&ca, &console_pki, 11, PeerRole::Console, "console-direct")?;
+            let (edge_cert, edge_key) =
+                ConsoleCluster::sign_leaf_bytes(&ca, 12, PeerRole::Edge, "edge-direct")?;
+            let edge_client =
+                cluster_peer_http_client(&edge_cert, &edge_key, ca.cert_pem().as_bytes());
 
+            let mut cfg = k4_agent_cfg(
+                "agent-direct-1",
+                "rack-a",
+                &dir.path().join("agent-data"),
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                false,
+                32,
+            );
+            cfg.security.tls_dir = Some(agent_pki);
+            cfg.cluster = None;
+            let group_id = ReplicaGroupId([0x44; 16]);
+            let replica_id = ReplicaId([1; 16]);
+            cfg.identity.replica_id = Some(replica_id);
+            let catchup = dir.path().join("clog-direct");
+            cfg.replication = Some(
+                toml::from_str(&format!(
+                    "replica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"primary\"\nterm=4\ncatchup_directory={:?}\nmax_catchup_bytes=16777216\nrpc_timeout_ms=2000\n[reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=false\n",
+                    replica_id.to_hex(),
+                    group_id.to_hex(),
+                    catchup.to_str().unwrap(),
+                ))
+                .unwrap(),
+            );
+            let agent = AgentNode::start(cfg)?;
+            for shard in agent.microstore_router().shards().iter() {
+                shard.runtime().read_fence()?;
+            }
+
+            let (cat_c, cat_k) =
+                ConsoleCluster::sign_leaf_bytes(&ca, 13, PeerRole::Console, "direct-seed")?;
+            let catalog = CatalogClient::with_tls(
+                ClientConfig::mtls(agent.rpc_addr()),
+                ca.cert_pem().as_bytes(),
+                &cat_c,
+                &cat_k,
+            )?;
+            let _ = catalog.create(Create {
+                kind: ContainerKind::Bucket,
+                name: "photos".into(),
+                read_only: false,
+                uid: None,
+                gid: None,
+                mode: None,
+                creation_token: None,
+            })?;
+            let spec: TableSpec = serde_json::from_str(
+                r#"{"name":"docs-vec","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"Number"}},"lsis":[],"gsis":[],"vector_indexes":[{"name":"emb_idx","vector_attr":"emb","dimension":4,"metric":"Cosine","quantization":"Int8Scalar","nlist":4}],"sparse_indexes":[{"name":"bm25_body","attribute":"body","metric":{"Bm25":{"k1_millis":1200,"b_millis":750}},"tokenizer":"UnicodeWordCjk2Gram"}],"payload_indexes":[{"name":"pl_tenant","attribute":"tenant","field_type":"Keyword"},{"name":"pl_tags","attribute":"tags","field_type":"TagSet"}],"multi_vector_indexes":[{"name":"mv_colbert","attribute":"tok_embs","dimensions":4,"metric":"Dot","compression":"RaBitQ4"}],"ttl":{"attr_name":"ttl","enabled":true},"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1700000000000}"#,
+            )
+            .unwrap();
+            let table_router = agent.table_router().expect("table router");
+            let schema = table_router.create_table(&spec)?;
+            let mut item = Item::new();
+            item.insert("pk".into(), AttributeValue::S("doc-1".into()));
+            item.insert("sk".into(), AttributeValue::N("1".into()));
+            item.insert("body".into(), AttributeValue::S("nvme latency".into()));
+            item.insert("emb".into(), AttributeValue::V(vec![0.1, 0.2, 0.3, 0.4]));
+            table_router
+                .engine_for_table(schema.id)?
+                .engine()
+                .put_item(&PutItemReq {
+                    table_id: schema.id,
+                    item,
+                    condition: None,
+                    return_values: ReturnValues::None,
+                })?;
+            Ok((dir, agent, edge_client, console_pki))
+        })
+        .await
+        .map_err(|_| Error::backend_message("direct agent init worker failed"))??;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let origin = format!("https://{}", listener.local_addr()?);
+    let cfg = ConsoleConfig {
+        base: gateway_kit::BaseConfig {
+            metrics_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            bootstrap: Some(BootstrapSettings {
+                node_id: Some("console-direct".into()),
+                agent_addr: Some(agent.rpc_addr().to_string()),
+                tls_dir: Some(console_pki),
+                ..Default::default()
+            }),
+            ..gateway_kit::BaseConfig::with_bind(listener.local_addr()?)
+        },
+        public_origin: origin.clone(),
+        allow_insecure_loopback: true,
+        interval_seconds: 1,
+        auth: AuthSettings {
+            bootstrap_admin_password: Some("pw-direct-123".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let admin = ConsoleAdminNode::start_with_listener(cfg.clone(), listener).await?;
+    let user = ConsoleUserNode::start(ConsoleConfig {
+        base: gateway_kit::BaseConfig {
+            metrics_bind: None,
+            bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            ..cfg.base
+        },
+        ..cfg
+    })
+    .await?;
+
+    // 1. Health probes and anonymous route guards.
+    let maddr = admin.metrics_addr().unwrap();
+    assert!(http_get_raw(maddr, "/livez")?.0 == 200 && http_get_raw(maddr, "/readyz")?.0 == 200);
     for (path, expected) in [
         ("/console/assets/console.js", 200_u16),
         ("/console/assets/console.css", 200),
@@ -823,10 +1024,9 @@ async fn console_direct_health_anon_guards_and_telemetry_snapshot() -> Result<()
         ("/console/api/ops/telemetry", 401),
         ("/console/api/ops/erasure", 401),
     ] {
-        let resp = h
-            .edge_client
+        let resp = edge_client
             .send(
-                HttpRequest::get(format!("https://{}{path}", h.admin.http_addr()))
+                HttpRequest::get(format!("https://{}{path}", admin.http_addr()))
                     .header("x-forwarded-proto", "https")
                     .unwrap(),
             )
@@ -835,32 +1035,26 @@ async fn console_direct_health_anon_guards_and_telemetry_snapshot() -> Result<()
         assert_eq!(resp.status.as_u16(), expected, "{path}");
     }
 
+    // 2. Authenticated snapshot, telemetry bands, direct-mode catalog and 503 guards.
     let adm = ConsoleSession::login_local(
-        h.edge_client.clone(),
-        h.admin.http_addr(),
-        &h.origin,
+        edge_client.clone(),
+        admin.http_addr(),
+        &origin,
         "pw-direct-123",
     )
     .await?
-    .with_user_addr(h.user.http_addr());
+    .with_user_addr(user.http_addr());
     let snap = adm.get_ok("/console/api/snapshot").await?;
     let cl = adm.get_ok("/console/api/cluster/snapshot").await?;
     assert_eq!(snap["source"], "agent");
-    assert!(
-        !snap["devices"].as_array().unwrap().is_empty(),
-        "real agent must report at least one storage device: {snap}"
-    );
+    assert!(!snap["devices"].as_array().unwrap().is_empty(), "{snap}");
     assert_subset(
         &cl,
         &j(
             r#"{"mode":"direct","agents":[{"node_id":"agent-direct-1"}],"tables":[{"name":"docs-vec","sparse_indexes":[{"metric":"BM25"}],"multi_vector_indexes":[{"compression":"RaBitQ4"}]}]}"#,
         ),
     );
-    assert!(
-        cl["table_telemetry"].is_object(),
-        "direct snapshot must expose real table_telemetry: {cl}"
-    );
-    // Telemetry bands assertion migrated from console_live_autopilot_proxy_admin_audit_telemetry_bands_and_outage.
+    assert!(cl["table_telemetry"].is_object(), "{cl}");
     assert_eq!(cl["latency_histogram"].as_array().unwrap().len(), 64);
     for key in [
         "read_write_series",
@@ -881,21 +1075,8 @@ GET /console/api/ops/telemetry?window=5m | 503
 "#,
     )
     .await;
-    h.shutdown().await
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn console_direct_csrf_origin_guards_and_audited_admin_ops() -> Result<()> {
-    let h = DirectRealHarness::start("agent-direct-1", "pw-direct-123", None, true).await?;
-    let adm = ConsoleSession::login_local(
-        h.edge_client.clone(),
-        h.admin.http_addr(),
-        &h.origin,
-        "pw-direct-123",
-    )
-    .await?
-    .with_user_addr(h.user.http_addr());
-
+    // 3. CSRF / Origin guards and audited admin operations.
     let gc = r#"{"action":"gc_trigger","target_node_id":"agent-direct-1","mark_timeout_ms":5000,"dry_run":false}"#;
     let pb = format!(r#"{{"op":{gc}}}"#);
     for (p, o, c, b) in [
@@ -907,7 +1088,7 @@ async fn console_direct_csrf_origin_guards_and_audited_admin_ops() -> Result<()>
         ),
         (
             "/console/api/admin/ops/preview",
-            Some(h.origin.as_str()),
+            Some(origin.as_str()),
             Some("bad"),
             pb.as_str(),
         ),
@@ -919,33 +1100,32 @@ async fn console_direct_csrf_origin_guards_and_audited_admin_ops() -> Result<()>
         ),
         (
             "/console/api/autopilot/ask",
-            Some(h.origin.as_str()),
+            Some(origin.as_str()),
             Some("bad"),
             r#"{"question":"q"}"#,
         ),
         (
             "/console/api/tables/docs-vec/hybrid-search",
-            Some(h.origin.as_str()),
+            Some(origin.as_str()),
             None,
             r#"{"sparse_index":"bm25_body","text_query":"nvme"}"#,
         ),
     ] {
         assert_eq!(
             post_raw_admin(
-                &h.edge_client,
-                h.admin.http_addr(),
+                &edge_client,
+                admin.http_addr(),
                 adm.cookie().unwrap(),
                 p,
                 o,
                 c,
-                b,
+                b
             )
             .await,
             401,
             "{p}"
         );
     }
-
     let prev = adm
         .post_ok("/console/api/admin/ops/preview", &j(&pb))
         .await?;
@@ -982,12 +1162,10 @@ POST /console/api/admin/ops | 401 | {{"op":{gc},"confirmation_token":"v1.9999999
         assert_eq!(exec_op(&adm, &op).await["ok"], true, "op failed: {op}");
     }
 
-    // Confirm real AgentNode executed GC, promoted to term 5, and fenced on step_down.
-    let agent_admin = h.agent.agent_admin();
+    let agent_admin = agent.agent_admin();
     let (tel_fenced, tel_resumed) = tokio::task::spawn_blocking(move || -> Result<_> {
         let fenced = agent_admin.telemetry()?;
         assert!(fenced.status.replication.as_ref().unwrap().fenced);
-        // Unfence local primary so Console's direct session store is readable for audit retrieval.
         let _ = agent_admin.promote_term(contracts::agent::PromoteTermRequest {
             group: ReplicaGroupId([0x44; 16]),
             new_term: AuthorityTerm(6),
@@ -1014,15 +1192,379 @@ POST /console/api/admin/ops | 401 | {{"op":{gc},"confirmation_token":"v1.9999999
     verify_audit_chain(&audit.entries, Some([0; 32]))?;
     assert_eq!(audit.head_seq, 7);
     assert_eq!(audit.entries[0].action, "gc_trigger");
-    h.shutdown().await
+
+    let _ = user.shutdown().await;
+    let _ = admin.shutdown().await;
+    tokio::task::spawn_blocking(move || {
+        let _ = agent.shutdown();
+        drop(dir);
+    })
+    .await
+    .expect("direct agent teardown");
+    Ok(())
 }
 
+/// Shared multi-tenant real `ConsoleCluster` covering admin stateful lifecycles (branches,
+/// projections, ops, shield), stack-branch intake IAM, user-space object/file/registry/table/volume
+/// isolation, table branch + as_of routing, route IAM matrix, identity-derived tenant isolation,
+/// and Auto-RAG recreation ownership + `PolicyBinding` CAS conflicts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn console_user_space_objects_files_registry_tables_and_volumes_isolation() -> Result<()> {
-    let fx = RealTenantCluster::start("console-user-space-iso", 41).await?;
+async fn console_tenant_isolation_branches_as_of_and_route_iam() -> Result<()> {
+    let cluster = ConsoleCluster::start_with_agent_config("console-tenant-e2e", 41, |cfg| {
+        cfg.block = Some(Default::default());
+    })?;
+    let pw = "console-pw-w25-123";
+    let set_endpoints = |cfg: &mut ConsoleConfig| {
+        cfg.s3_endpoint = Some("https://s3.wave25.test".into());
+        cfg.table_endpoint = Some("https://table.wave25.test".into());
+        cfg.registry_endpoint = Some("https://registry.wave25.test".into());
+        cfg.webdav_endpoint = Some("https://webdav.wave25.test".into());
+    };
+    let (admin, origin) = cluster
+        .start_admin("console-admin-e2e", pw, None, set_endpoints)
+        .await?;
+    let user = cluster
+        .start_user("console-user-e2e", &origin, pw, set_endpoints)
+        .await?;
+    let authority = admin.authority().unwrap();
+    let user_auth = user.authority().unwrap();
+    let adm =
+        ConsoleSession::login_local(cluster.edge_client.clone(), admin.http_addr(), &origin, pw)
+            .await?
+            .with_user_addr(user.http_addr());
+
+    // Phase 0: Admin branch, projection, ops, and shield lifecycles.
+    Box::pin(exercise_admin_stateful_lifecycles(
+        &cluster, authority, &adm,
+    ))
+    .await?;
+
+    let idp = MockOidcIdp::builder()
+        .rs256("rsa-test-1")
+        .subject("tenant-a")
+        .audience("console-client")
+        .groups(&[])
+        .extra_claim("gamja_role", json!("team-a"))
+        .extra_claim("email", json!("tenant-a@example.com"))
+        .start()
+        .await;
+    let iss = idp.issuer.clone();
 
     run_cases(
-        &fx.a,
+        &adm,
+        &format!(
+            r#"
+PUT /console/api/admin/auth/config | 200 | {{"replace_issuers":[{{"name":"k8s-prod","issuer_url":"{iss}","audiences":["gamja-sts"],"allowed_algorithms":["RS256"],"enabled":true}}]}}
+PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":0,"change":{{"oidc":{{"enabled":true,"preset":"custom","issuer_url":"{iss}","client_id":"console-client","client_secret":"s"}}}}}}}}
+"#
+        ),
+    )
+    .await;
+    upsert_role(
+        authority,
+        "root",
+        "tenant-rw",
+        TRUST_OIDC_TAGS,
+        &tenant_template_policy(json!("volumes:*")),
+    )?;
+    upsert_role(
+        authority,
+        "root",
+        "tenant-ro-vol",
+        TRUST_OIDC_TAGS,
+        &tenant_template_policy(json!("volumes:Get")),
+    )?;
+    let login_role =
+        async |role_name: &str, sub: &str, tid: &str, suffix: &str| -> Result<ConsoleSession> {
+            let jwt = sign_tenant_jwt(&idp, sub, tid, suffix, true);
+            cluster
+                .login_web_identity(
+                    authority,
+                    admin.http_addr(),
+                    Some(user.http_addr()),
+                    &origin,
+                    &format!("arn:gamja:iam::root:role/{role_name}"),
+                    &jwt,
+                    sub,
+                )
+                .await
+        };
+    let a = login_role("tenant-rw", "tenant-a", "tenant-a", "a").await?;
+    let b = login_role("tenant-ro-vol", "tenant-b", "tenant-b", "b").await?;
+
+    // Seed real buckets, shares, objects, files, quota, block volumes, and owners table.
+    let bucket_a = cluster.create_owned_bucket(authority, "bucket-a", "tenant-a")?;
+    let _bucket_b = cluster.create_owned_bucket(authority, "bucket-b", "tenant-b")?;
+    let (seed_c, seed_k) = ConsoleCluster::sign_leaf_bytes(
+        &cluster.ca,
+        cluster.next_serial(),
+        PeerRole::Console,
+        "e2e-seed",
+    )?;
+    let catalog = CatalogClient::with_tls(
+        ClientConfig::mtls(cluster.agent.rpc_addr()),
+        cluster.ca.cert_pem().as_bytes(),
+        &seed_c,
+        &seed_k,
+    )?;
+    let share_a = catalog.create(Create {
+        kind: ContainerKind::Share,
+        name: "share-a".into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+        creation_token: None,
+    })?;
+    let _share_b = catalog.create(Create {
+        kind: ContainerKind::Share,
+        name: "share-b".into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+        creation_token: None,
+    })?;
+    let obj_cli = ObjectClient::with_tls(
+        ClientConfig::mtls(cluster.agent.rpc_addr()),
+        1,
+        cluster.ca.cert_pem().as_bytes(),
+        &seed_c,
+        &seed_k,
+    )?
+    .with_scope("user")?;
+    obj_cli.put_object_bytes(
+        DatasetId(bucket_a.dataset),
+        "hello.txt",
+        b"s3-obj",
+        model::ObjectCondition::Any,
+        &[],
+    )?;
+    let files_cli = FilesClient::with_tls(
+        ClientConfig::mtls(cluster.agent.rpc_addr()),
+        Some(DatasetId(share_a.dataset)),
+        cluster.ca.cert_pem().as_bytes(),
+        &seed_c,
+        &seed_k,
+    )?;
+    let notes = files_cli.create(
+        1,
+        "notes",
+        FileKind::Directory,
+        &FileSetAttributes {
+            mode: Some(0o755),
+            ..Default::default()
+        },
+        None,
+    )?;
+    let v1 = files_cli.create(
+        notes,
+        "v1.txt",
+        FileKind::File,
+        &FileSetAttributes {
+            mode: Some(0o644),
+            ..Default::default()
+        },
+        None,
+    )?;
+    files_cli.write(v1, 0, &[0u8; 16])?;
+
+    let ctrl_cli = cluster.controller_client(PeerRole::Console, "quota-seed")?;
+    let quota: TenantQuota = serde_json::from_value(json!({
+        "tenant_id": "bucket-a", "soft_bytes": 1_000_000, "hard_bytes": 2_000_000,
+        "max_iops": 1_000, "max_bandwidth_bps": 10_000_000, "warn_at_pct": 80
+    }))
+    .unwrap();
+    ctrl_cli.upsert_tenant_quota(&quota)?;
+
+    let block_router = cluster.agent.block_router().expect("block_router");
+    let vol_a_attachment = Attachment {
+        generation: 1,
+        writer: [0xaa; 16],
+    };
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let block_shard = ShardId(0);
+        let block_admin = block_router.stripe_admin(block_shard);
+        let epoch = OwnerEpoch(1);
+        let cap = (SECTOR_BYTES * 8) as u64;
+        let vol_a = VolumeId::from_hex(VOL_A_ID)?;
+        let vol_b = VolumeId::from_hex(VOL_B_ID)?;
+        block_admin.create(vol_a, epoch, cap)?;
+        block_admin.grant(vol_a, epoch, vol_a_attachment)?;
+        block_router.write_and_flush(
+            Access {
+                volume: vol_a,
+                shard: block_shard,
+                owner_epoch: epoch,
+                attachment: vol_a_attachment,
+            },
+            0,
+            &vec![0x5c; SECTOR_BYTES],
+        )?;
+        flush_approval_checkpoint(block_router.shard_for_volume(vol_a)?.runtime())?;
+        block_admin.create(vol_b, epoch, cap)?;
+        block_admin.grant(
+            vol_b,
+            epoch,
+            Attachment {
+                generation: 1,
+                writer: [0xbb; 16],
+            },
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| Error::backend_message("block volume seed worker failed"))??;
+
+    let ppool = cluster.direct_peer_pool(PeerRole::Console, "owners-seed")?;
+    let plat = contracts::table::PlatformTableClient::from_unified(Arc::new(
+        ppool
+            .table_client(cluster.agent.rpc_addr(), Duration::from_secs(10))?
+            .with_platform(),
+    ));
+    let owners_tid = plat.ensure_table(&console_owners_spec())?;
+    for (id, own) in [(VOL_A_ID, "tenant-a"), (VOL_B_ID, "tenant-b")] {
+        let mut item = Item::new();
+        item.insert("resource_kind".into(), AttributeValue::S("volume".into()));
+        item.insert("resource_id".into(), AttributeValue::S(id.to_owned()));
+        item.insert(
+            "val".into(),
+            AttributeValue::B(
+                format!(r#"{{"namespace":"{own}","tier":"nvme","storage_class":"gamja-nvme","owner":"{own}"}}"#)
+                    .into_bytes(),
+            ),
+        );
+        plat.tables().put_item(&PutItemReq {
+            table_id: owners_tid,
+            item,
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+    }
+
+    // Phase 1: Stack branch intake denial leaves agent member branches untouched + live GSI pagination.
+    {
+        let req = CreateStackReq {
+            name: "iam-stack-1".into(),
+            as_of: AsOfPoint::Latest,
+            creation_token: None,
+            members: vec![
+                MemberSpec::new(MemberService::S3, "bucket-a"),
+                MemberSpec::new(MemberService::S3, "bucket-b"),
+            ],
+        };
+        let body = serde_json::to_value(&req).unwrap();
+        let path = "/console/api/user/stack-branches";
+        let bcli = ppool.branch_client(cluster.agent.rpc_addr(), Duration::from_secs(10))?;
+        let list_member_branches = || -> Result<usize> {
+            let BranchRpcResp::Branches(members) =
+                bcli.call(&BranchRpcReq::ListBranches { scope: None })?
+            else {
+                panic!("expected member branches from live agent");
+            };
+            Ok(members.len())
+        };
+        let full = (0..16)
+            .map(|i| format!("k{i}=v"))
+            .collect::<Vec<_>>()
+            .join("&");
+        for suffix in [
+            format!("?{full}&cursor=next"),
+            format!("?{full}&prefix=restricted"),
+            "?cursor=a&%63ursor=b".into(),
+            "?limit=1&limit=2".into(),
+            "/get?name=a&name=b".into(),
+        ] {
+            assert_eq!(
+                a.get(&format!("{path}{suffix}")).await?.status,
+                400,
+                "{suffix}"
+            );
+            assert_eq!(list_member_branches()?, 0);
+        }
+        for (role, can_create, can_read_second, status, expected_members) in [
+            ("stack-no-create", false, true, 403, 0_usize),
+            ("stack-no-second-read", true, false, 403, 0),
+            ("stack-full", true, true, 200, 2),
+        ] {
+            let mut grants = vec![
+                json!({"Effect":"Allow","Action":s3::GET_OBJECT,"Resource":"arn:gamja:s3:::bucket-a/*"}),
+            ];
+            if can_create {
+                grants.push(json!({"Effect":"Allow","Action":branch::LIST_BRANCHES,"Resource":stack_arn("", "root", "*")}));
+                grants.push(json!({"Effect":"Allow","Action":branch::CREATE_BRANCH,"Resource":stack_arn("", "root", "iam-*")}));
+            }
+            if can_read_second {
+                grants.push(json!({"Effect":"Allow","Action":s3::GET_OBJECT,"Resource":"arn:gamja:s3:::bucket-b/*"}));
+            }
+            upsert_role(
+                authority,
+                "root",
+                role,
+                TRUST_OIDC_TAGS,
+                &json!({"Version":"2012-10-17","Statement":grants}).to_string(),
+            )?;
+            let session = login_role(role, role, "root", "a").await?;
+            if !can_create {
+                assert_eq!(session.get(path).await?.status, 403);
+            }
+            let response = session.post(path, &body).await?;
+            assert_eq!(
+                response.status,
+                status,
+                "{role}: {}",
+                response.text().unwrap()
+            );
+            assert_eq!(list_member_branches()?, expected_members);
+            if can_create && can_read_second {
+                let created1: StackRef = response.json().unwrap();
+                assert_eq!(created1.owner_principal, role);
+                assert_eq!(
+                    created1
+                        .members
+                        .iter()
+                        .map(|m| m.resource.as_str())
+                        .collect::<Vec<_>>(),
+                    ["bucket-a", "bucket-b"]
+                );
+                let req2 = CreateStackReq {
+                    name: "iam-stack-2".into(),
+                    as_of: AsOfPoint::Latest,
+                    creation_token: None,
+                    members: vec![MemberSpec::new(MemberService::S3, "bucket-a")],
+                };
+                let created2: StackRef = session
+                    .post(path, &serde_json::to_value(&req2).unwrap())
+                    .await?
+                    .json()
+                    .unwrap();
+                let url = format!("{path}?limit=1&prefix=iam-");
+                let page1: Page<StackRef> = session.get(&url).await?.json().unwrap();
+                assert_eq!(page1.items.len(), 1);
+                let token = page1.next_cursor.expect("live pagination cursor");
+                for invalid in [
+                    format!("{url}&cursor=bad"),
+                    format!("{path}?limit=1&prefix=other&cursor={token}"),
+                ] {
+                    assert_eq!(session.get(&invalid).await?.status, 400, "{invalid}");
+                }
+                let page2: Page<StackRef> = session
+                    .get(&format!("{url}&cursor={token}"))
+                    .await?
+                    .json()
+                    .unwrap();
+                assert_eq!(page2.items.len(), 1);
+                assert!(page2.next_cursor.is_none());
+                let mut names = vec![page1.items[0].name.clone(), page2.items[0].name.clone()];
+                names.sort();
+                assert_eq!(names, [created1.name, created2.name]);
+            }
+        }
+    }
+
+    // Phase 2: User-space objects, files, registry, tables, and volumes isolation + COW snapshot restore.
+    run_cases(
+        &a,
         &format!(
             r#"
 GET /console/api/user/endpoints | 200 | - | {{"s3":"https://s3.wave25.test"}}
@@ -1045,78 +1587,44 @@ GET /console/api/user/volumes/{VOL_B_ID}/snapshots | 403
         ),
     )
     .await;
-
-    // Read-only owner (`team-b` only has `volumes:Get` on VOL_B_ID) can view volumes/snapshots
-    // but MUST be denied snapshot creation and restore.
     run_cases(
-        &fx.b,
+        &b,
         &format!(
             r#"
 GET /console/api/user/volumes | 200 | - | {{"volumes":[{{"id":"{VOL_B_ID}"}}]}}
 GET /console/api/user/volumes/{VOL_B_ID}/snapshots | 200
 POST /console/api/user/volumes/{VOL_B_ID}/snapshots | 403 | {{"name":"ro-denied"}}
 POST /console/api/user/volumes/{VOL_B_ID}/snapshots/snap-1/restore | 403 | {{}}
+POST /console/api/user/tables/team_a_docs/items/query | 403 | {{"mode":"scan","limit":10}}
 "#
         ),
     )
     .await;
-
-    // Verify real object copy and real file rename persisted on AgentNode.
-    let (vc, vk) = ConsoleCluster::sign_leaf_bytes(
-        &fx.cluster.ca,
-        fx.cluster.next_serial(),
-        PeerRole::Console,
-        "e2e-verify",
-    )?;
-    let obj_cli = ObjectClient::with_tls(
-        ClientConfig::mtls(fx.cluster.agent.rpc_addr()),
-        1,
-        fx.cluster.ca.cert_pem().as_bytes(),
-        &vc,
-        &vk,
-    )?
-    .with_scope("user")?;
-    let files_cli = FilesClient::with_tls(
-        ClientConfig::mtls(fx.cluster.agent.rpc_addr()),
-        Some(fx.share_a_dataset),
-        fx.cluster.ca.cert_pem().as_bytes(),
-        &vc,
-        &vk,
-    )?;
-    let notes = files_cli.lookup(1, "notes")?;
     assert!(
         obj_cli
-            .head_object(fx.bucket_a_dataset, "hello-copy.txt")
+            .head_object(DatasetId(bucket_a.dataset), "hello-copy.txt")
             .is_ok()
             && files_cli.lookup(notes, "v2.txt").is_ok()
-            && fx.a.get_ok("/console/api/user/tables").await?["tables"]
+            && a.get_ok("/console/api/user/tables").await?["tables"]
                 .as_array()
                 .unwrap()
                 .len()
                 == 1
-            && fx.b.get_ok("/console/api/user/tables").await?["tables"]
+            && b.get_ok("/console/api/user/tables").await?["tables"]
                 .as_array()
                 .unwrap()
                 .is_empty()
     );
-    run_cases(
-        &fx.b,
-        r#"POST /console/api/user/tables/team_a_docs/items/query | 403 | {"mode":"scan","limit":10}"#,
-    )
-    .await;
-
-    let sid =
-        fx.a.post_ok(
+    let sid = a
+        .post_ok(
             &format!("/console/api/user/volumes/{VOL_A_ID}/snapshots"),
             &json!({"name": "snap-1"}),
         )
         .await?["snap_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-    // Overwrite sector 0 after the snapshot so COW restore genuinely rolls back a dirty sector.
-    let block_router = fx.cluster.agent.block_router().unwrap();
-    let att = fx.vol_a_attachment;
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let block_router = cluster.agent.block_router().unwrap();
     tokio::task::spawn_blocking(move || -> Result<()> {
         let vol_a = VolumeId::from_hex(VOL_A_ID)?;
         block_router.write_and_flush(
@@ -1124,20 +1632,17 @@ POST /console/api/user/volumes/{VOL_B_ID}/snapshots/snap-1/restore | 403 | {{}}
                 volume: vol_a,
                 shard: ShardId(0),
                 owner_epoch: OwnerEpoch(1),
-                attachment: att,
+                attachment: vol_a_attachment,
             },
             0,
             &vec![0x99; SECTOR_BYTES],
         )?;
-        let shard = block_router.shard_for_volume(vol_a)?;
-        flush_approval_checkpoint(shard.runtime())?;
-        Ok(())
+        flush_approval_checkpoint(block_router.shard_for_volume(vol_a)?.runtime())
     })
     .await
     .map_err(|_| Error::backend_message("block overwrite worker failed"))??;
-    // Live restore while volume is still Attached MUST fail closed with 409 Conflict.
     run_cases(
-        &fx.a,
+        &a,
         &format!(
             r#"
 POST /console/api/user/tables/team_a_docs/items/delete | 200 | {{"key":{{"pk":{{"S":"doc-1"}},"sk":{{"S":"v1"}}}}}}
@@ -1147,191 +1652,28 @@ POST /console/api/user/volumes/{VOL_A_ID}/snapshots/{sid}/restore | 409 | {{}}
         ),
     )
     .await;
-    // Revoke attachment on the real AgentNode block store, then snapshot restore succeeds.
-    let block_router = fx.cluster.agent.block_router().unwrap();
-    let att = fx.vol_a_attachment;
+    let block_router = cluster.agent.block_router().unwrap();
     tokio::task::spawn_blocking(move || -> Result<()> {
         block_router.stripe_admin(ShardId(0)).revoke(
             VolumeId::from_hex(VOL_A_ID)?,
             OwnerEpoch(1),
-            att,
+            vol_a_attachment,
         )
     })
     .await
     .map_err(|_| Error::backend_message("block revoke worker failed"))??;
-    let restored =
-        fx.a.post_ok(
+    let restored = a
+        .post_ok(
             &format!("/console/api/user/volumes/{VOL_A_ID}/snapshots/{sid}/restore"),
             &json!({}),
         )
         .await?;
     assert_eq!(restored["ok"], true);
     assert_eq!(restored["restored_sectors"].as_u64(), Some(1));
-    fx.shutdown().await
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stack_branch_intake_denial_leaves_agent_members_untouched() -> Result<()> {
-    let fx = RealTenantCluster::start("console-stack-intake", 42).await?;
-    let req = CreateStackReq {
-        name: "iam-stack-1".into(),
-        as_of: AsOfPoint::Latest,
-        creation_token: None,
-        members: vec![
-            MemberSpec::new(MemberService::S3, "bucket-a"),
-            MemberSpec::new(MemberService::S3, "bucket-b"),
-        ],
-    };
-    let body = serde_json::to_value(&req).unwrap();
-    let path = "/console/api/user/stack-branches";
-
-    let ppool = fx
-        .cluster
-        .direct_peer_pool(PeerRole::Console, "branch-inspect")?;
-    let bcli = ppool.branch_client(fx.cluster.agent.rpc_addr(), Duration::from_secs(10))?;
-    let list_member_branches = || -> Result<usize> {
-        let BranchRpcResp::Branches(members) =
-            bcli.call(&BranchRpcReq::ListBranches { scope: None })?
-        else {
-            panic!("expected member branches from live agent");
-        };
-        Ok(members.len())
-    };
-
-    let full = (0..16)
-        .map(|i| format!("k{i}=v"))
-        .collect::<Vec<_>>()
-        .join("&");
-    for suffix in [
-        format!("?{full}&cursor=next"),
-        format!("?{full}&prefix=restricted"),
-        "?cursor=a&%63ursor=b".into(),
-        "?limit=1&limit=2".into(),
-        "/get?name=a&name=b".into(),
-    ] {
-        let response = fx.a.get(&format!("{path}{suffix}")).await?;
-        assert_eq!(response.status, 400, "{suffix}");
-        assert_eq!(list_member_branches()?, 0);
-    }
-
-    for (role, can_create, can_read_second, status, expected_members) in [
-        ("stack-no-create", false, true, 403, 0_usize),
-        ("stack-no-second-read", true, false, 403, 0),
-        ("stack-full", true, true, 200, 2),
-    ] {
-        let mut grants = vec![json!({
-            "Effect": "Allow", "Action": s3::GET_OBJECT, "Resource": "arn:gamja:s3:::bucket-a/*"
-        })];
-        if can_create {
-            grants.push(json!({
-                "Effect": "Allow", "Action": branch::LIST_BRANCHES, "Resource": stack_arn("", "root", "*")
-            }));
-            grants.push(json!({
-                "Effect": "Allow", "Action": branch::CREATE_BRANCH, "Resource": stack_arn("", "root", "iam-*")
-            }));
-        }
-        if can_read_second {
-            grants.push(json!({
-                "Effect": "Allow", "Action": s3::GET_OBJECT, "Resource": "arn:gamja:s3:::bucket-b/*"
-            }));
-        }
-        let policy = json!({ "Version": "2012-10-17", "Statement": grants });
-        run_cases(
-            &fx.adm,
-            &format!(
-                "POST /auth/v1/authz/roles | 200 | {}",
-                json!({
-                    "namespace": "root",
-                    "name": role,
-                    "trust_policy_json": trust_oidc_tags_policy(),
-                    "inline_policy_json": policy.to_string(),
-                    "max_session_secs": 3600,
-                    "enabled": true
-                })
-            ),
-        )
-        .await;
-        let jwt = sign_tenant_jwt(&fx.iss, role, "root", "a");
-        let session = login_web_identity_role(
-            fx.admin.authority().unwrap(),
-            fx.cluster.edge_client.clone(),
-            (fx.admin.http_addr(), fx.user.http_addr()),
-            &fx.origin,
-            &format!("arn:gamja:iam::root:role/{role}"),
-            &jwt,
-            role,
-        )
-        .await;
-
-        if !can_create {
-            assert_eq!(session.get(path).await?.status, 403);
-        }
-        let response = session.post(path, &body).await?;
-        assert_eq!(
-            response.status,
-            status,
-            "{role}: {}",
-            response.text().unwrap()
-        );
-        assert_eq!(list_member_branches()?, expected_members);
-
-        if can_create && can_read_second {
-            let created1: StackRef = response.json().unwrap();
-            assert_eq!(created1.owner_principal, role);
-            assert_eq!(
-                created1
-                    .members
-                    .iter()
-                    .map(|m| m.resource.as_str())
-                    .collect::<Vec<_>>(),
-                ["bucket-a", "bucket-b"]
-            );
-
-            // Create a second stack so real AgentNode GSI continuation emits a live cursor.
-            let req2 = CreateStackReq {
-                name: "iam-stack-2".into(),
-                as_of: AsOfPoint::Latest,
-                creation_token: None,
-                members: vec![MemberSpec::new(MemberService::S3, "bucket-a")],
-            };
-            let created2: StackRef = session
-                .post(path, &serde_json::to_value(&req2).unwrap())
-                .await?
-                .json()
-                .unwrap();
-
-            let url = format!("{path}?limit=1&prefix=iam-");
-            let first = session.get(&url).await?;
-            assert_eq!(first.status, 200, "{:?}", first.text());
-            let page1: Page<StackRef> = first.json().unwrap();
-            assert_eq!(page1.items.len(), 1);
-            let token = page1.next_cursor.expect("live pagination cursor");
-            for invalid in [
-                format!("{url}&cursor=bad"),
-                format!("{path}?limit=1&prefix=other&cursor={token}"),
-            ] {
-                assert_eq!(session.get(&invalid).await?.status, 400, "{invalid}");
-            }
-            let last = session.get(&format!("{url}&cursor={token}")).await?;
-            assert_eq!(last.status, 200, "{:?}", last.text());
-            let page2: Page<StackRef> = last.json().unwrap();
-            assert_eq!(page2.items.len(), 1);
-            assert!(page2.next_cursor.is_none());
-            let mut names = vec![page1.items[0].name.clone(), page2.items[0].name.clone()];
-            names.sort();
-            assert_eq!(names, [created1.name, created2.name]);
-        }
-    }
-    fx.shutdown().await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn console_table_branch_and_as_of_routing_isolates_from_main() -> Result<()> {
-    let fx = RealTenantCluster::start("console-table-branch", 43).await?;
-
-    // 1. Create a tenant table and seed an item on `main`.
+    // Phase 3: Table branch and `as_of_ms` routing isolates from main, promotes, and fails closed.
     run_cases(
-        &fx.a,
+        &a,
         r#"
 POST /console/api/user/tables | 200 | {"name":"team_a_orders","partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"String"}}
 POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"main-v1"}}}
@@ -1339,7 +1681,7 @@ POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":{"S"
     )
     .await;
     let as_of_ts = model::time::now_ms();
-    let ms_router = fx.cluster.agent.microstore_router();
+    let ms_router = cluster.agent.microstore_router();
     tokio::task::spawn_blocking(move || -> Result<()> {
         for shard in ms_router.shards().iter() {
             let _ = shard.branch_store().record_timestamp(as_of_ts)?;
@@ -1348,41 +1690,26 @@ POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":{"S"
     })
     .await
     .map_err(|_| Error::backend_message("timestamp cut worker failed"))??;
-
-    // 2. Writes with `as_of_ms` MUST fail closed without mutating `main`.
-    for (path, body) in [
-        (
-            "/console/api/user/tables/team_a_orders/items/put",
-            json!({"item":{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"mutated-hist"}},"as_of_ms":as_of_ts}),
-        ),
-        (
-            "/console/api/user/tables/team_a_orders/items/update",
-            json!({"key":{"pk":{"S":"o1"},"sk":{"S":"v1"}},"as_of_ms":as_of_ts,"set":{"status":{"S":"mutated-hist"}},"remove":[]}),
-        ),
-        (
-            "/console/api/user/tables/team_a_orders/items/delete",
-            json!({"key":{"pk":{"S":"o1"},"sk":{"S":"v1"}},"as_of_ms":as_of_ts}),
-        ),
-    ] {
-        let resp = fx.a.post(path, &body).await?;
-        assert_eq!(resp.status, 400, "{path} with as_of_ms must fail closed");
-    }
     run_cases(
-        &fx.a,
-        r#"
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"main-v1"}}]}
-"#,
+        &a,
+        &format!(
+            r#"
+POST /console/api/user/tables/team_a_orders/items/put | 400 | {{"item":{{"pk":{{"S":"o1"}},"sk":{{"S":"v1"}},"status":{{"S":"mutated-hist"}}}},"as_of_ms":{as_of_ts}}}
+POST /console/api/user/tables/team_a_orders/items/update | 400 | {{"key":{{"pk":{{"S":"o1"}},"sk":{{"S":"v1"}}}},"as_of_ms":{as_of_ts},"set":{{"status":{{"S":"mutated-hist"}}}},"remove":[]}}
+POST /console/api/user/tables/team_a_orders/items/delete | 400 | {{"key":{{"pk":{{"S":"o1"}},"sk":{{"S":"v1"}}}},"as_of_ms":{as_of_ts}}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","pk":"o1","sk":"v1"}} | {{"count":1,"items":[{{"pk":{{"S":"o1"}},"sk":{{"S":"v1"}},"status":{{"S":"main-v1"}}}}]}}
+"#
+        ),
     )
     .await;
-
     let root = "/console/api/user/stack-branches";
     let scope = json!({"name":"orders","members":[{"service":"table","resource":"team_a_orders"}]});
     let mut create = scope.clone();
     create["as_of"] = json!({"kind":"latest"});
-    let stack = fx.a.post_ok(root, &create).await?;
+    let stack = a.post_ok(root, &create).await?;
     let branch_id = stack["members"][0]["branch_id"].as_str().unwrap();
     run_cases(
-        &fx.a,
+        &a,
         &format!(
             r#"
 POST /console/api/user/tables/team_a_orders/items/put | 200 | {{"item":{{"pk":{{"S":"o1"}},"sk":{{"S":"v1"}},"status":{{"S":"branch-v2"}}}},"branch_name":"{branch_id}"}}
@@ -1400,10 +1727,9 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","
         ),
     )
     .await;
-
     let browser_body = json!({"operation":"page","request":{"collection":{"id":"Items","name":"Items","kind":"items","container_id":"team_a_orders"},"limit":25}});
-    let page =
-        fx.a.send(
+    let page = a
+        .send(
             Method::POST,
             "/console/api/user/tables/team_a_orders/items/query?browser=table",
             &[(BRANCH, branch_id)],
@@ -1411,16 +1737,18 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","
         )
         .await?;
     assert_eq!(page.status, 200, "{:?}", page.text());
-    let page: Value = page.json().unwrap();
-    assert_eq!(page["rows"][0][2]["value"]["status"]["S"], "branch-v3");
-
-    let wrong_op =
-        fx.a.post(&format!("{root}/preview"), &json!({"PromoteBranch": scope}))
-            .await?;
-    assert_eq!(wrong_op.status, 400);
-
-    let diff =
-        fx.a.post_ok(
+    assert_eq!(
+        page.json::<Value>().unwrap()["rows"][0][2]["value"]["status"]["S"],
+        "branch-v3"
+    );
+    assert_eq!(
+        a.post(&format!("{root}/preview"), &json!({"PromoteBranch": scope}))
+            .await?
+            .status,
+        400
+    );
+    let diff = a
+        .post_ok(
             &format!("{root}/diff"),
             &json!({"DiffBranch": [scope, {"member": 0, "detail": true, "limit": 8}]}),
         )
@@ -1429,41 +1757,36 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","
         diff["details"][0]["branch"]["Table"]["status"]["S"],
         "branch-v3"
     );
-    let preview =
-        fx.a.post_ok(
+    assert_eq!(
+        a.post_ok(
             &format!("{root}/preview"),
-            &json!({"PreviewBranch": [scope, "Promote"]}),
+            &json!({"PreviewBranch": [scope, "Promote"]})
         )
-        .await?;
-    assert_eq!(preview["eligible"], true);
-
-    // `x-gamja-branch` on an unsupported endpoint fails closed with 400 while the branch is active.
-    let branch_on_list =
-        fx.a.send(
+        .await?["eligible"],
+        true
+    );
+    assert_eq!(
+        a.send(
             Method::GET,
             "/console/api/user/tables",
             &[(BRANCH, branch_id)],
-            None,
+            None
         )
-        .await?;
-    assert_eq!(
-        branch_on_list.status, 400,
-        "branch on table list: /console/api/user/tables"
+        .await?
+        .status,
+        400
     );
-
-    let promote =
-        fx.a.post(&format!("{root}/promote"), &json!({"PromoteBranch": scope}))
-            .await?;
-    assert_eq!(promote.status, 200, "{:?}", promote.text());
+    assert_eq!(
+        a.post(&format!("{root}/promote"), &json!({"PromoteBranch": scope}))
+            .await?
+            .status,
+        200
+    );
     run_cases(
-        &fx.a,
-        r#"
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"branch-v3"}}]}
-"#,
+        &a,
+        r#"POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"branch-v3"}}]}"#,
     )
     .await;
-
-    // `x-gamja-branch` (retired after promote -> 404) and `x-gamja-as-of` headers fail closed.
     let ts_str = as_of_ts.to_string();
     let historical = (AS_OF, ts_str.as_str());
     let query = "/console/api/user/tables/team_a_orders/items/query";
@@ -1517,86 +1840,27 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","p
             400,
         ),
     ] {
-        let response = fx.a.send(method, path, &[header], body.as_ref()).await?;
+        let response = a.send(method, path, &[header], body.as_ref()).await?;
         assert_eq!(response.status, expected, "{case}: {path}");
     }
-    fx.shutdown().await
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn console_route_requirements_enforce_iam_across_routes_and_tenant_tags() -> Result<()> {
-    let fx = RealTenantCluster::start("console-route-iam", 44).await?;
-    let trust = trust_oidc_tags_policy();
-    let ops_only_pol = json!({
-        "Version": "2012-10-17",
-        "Statement": [{
-            "Effect": "Allow",
-            "Action": ["cluster:Snapshot", "cluster:ExternalAuthGet", "storage:TriggerGc"],
-            "Resource": "*"
-        }]
-    })
-    .to_string();
-    let deny_all_pol = json!({
-        "Version": "2012-10-17",
-        "Statement": [{
-            "Effect": "Allow",
-            "Action": "sts:GetCallerIdentity",
-            "Resource": "*"
-        }]
-    })
-    .to_string();
-    run_cases(
-        &fx.adm,
-        &format!(
-            r#"
-POST /auth/v1/authz/roles | 200 | {}
-POST /auth/v1/authz/roles | 200 | {}
-"#,
-            json!({
-                "namespace": "root",
-                "name": "ops-viewer",
-                "trust_policy_json": trust,
-                "inline_policy_json": ops_only_pol,
-                "max_session_secs": 3600,
-                "enabled": true
-            }),
-            json!({
-                "namespace": "root",
-                "name": "no-perms",
-                "trust_policy_json": trust,
-                "inline_policy_json": deny_all_pol,
-                "max_session_secs": 3600,
-                "enabled": true
-            }),
-        ),
-    )
-    .await;
-
-    let authority = fx.admin.authority().unwrap();
-    let addrs = (fx.admin.http_addr(), fx.user.http_addr());
-    let ops_jwt = sign_tenant_jwt(&fx.iss, "ops-user", "root", "ops");
-    let ops = login_web_identity_role(
+    // Phase 4: Route IAM requirements across admin/user routes and tenant tags.
+    upsert_role(
         authority,
-        fx.cluster.edge_client.clone(),
-        addrs,
-        &fx.origin,
-        "arn:gamja:iam::root:role/ops-viewer",
-        &ops_jwt,
-        "ops-user",
-    )
-    .await;
-    let empty_jwt = sign_tenant_jwt(&fx.iss, "empty-user", "root", "none");
-    let empty = login_web_identity_role(
+        "root",
+        "ops-viewer",
+        TRUST_OIDC_TAGS,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cluster:Snapshot","cluster:ExternalAuthGet","storage:TriggerGc"],"Resource":"*"}]}"#,
+    )?;
+    upsert_role(
         authority,
-        fx.cluster.edge_client.clone(),
-        addrs,
-        &fx.origin,
-        "arn:gamja:iam::root:role/no-perms",
-        &empty_jwt,
-        "empty-user",
-    )
-    .await;
-
+        "root",
+        "no-perms",
+        TRUST_OIDC_TAGS,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:GetCallerIdentity","Resource":"*"}]}"#,
+    )?;
+    let ops = login_role("ops-viewer", "ops-user", "root", "ops").await?;
+    let empty = login_role("no-perms", "empty-user", "root", "none").await?;
     run_cases(
         &ops,
         r#"
@@ -1617,7 +1881,6 @@ GET /console/api/user/volumes | 403
 "#,
     )
     .await;
-
     run_cases(
         &empty,
         r#"
@@ -1637,9 +1900,8 @@ POST /console/api/user/tables | 403 | {"name":"team_a_blocked","partition_key":{
 "#,
     )
     .await;
-
     run_cases(
-        &fx.a,
+        &a,
         &format!(
             r#"
 GET /console/api/user/objects/summary?bucket=bucket-a | 200
@@ -1657,5 +1919,587 @@ POST /console/api/user/tables/team_a_wp3b/delete | 200 | {{}}
     )
     .await;
 
-    fx.shutdown().await
+    // Phase 5-6: Multi-tenant identity-derived branch, projection, and Auto-RAG isolation + CAS.
+    idp.shutdown().await;
+    Box::pin(exercise_identity_isolation_and_autorag_cas(
+        &cluster,
+        authority,
+        user_auth,
+        user.http_addr(),
+        &origin,
+        &adm,
+        &plat,
+        owners_tid,
+    ))
+    .await?;
+
+    let _ = user.shutdown().await;
+    let _ = admin.shutdown().await;
+    cluster.shutdown().await;
+    Ok(())
+}
+
+async fn exercise_admin_stateful_lifecycles(
+    cluster: &ConsoleCluster,
+    authority: &Arc<auth::Authority>,
+    adm: &ConsoleSession,
+) -> Result<()> {
+    let _orders = cluster.create_user_table("orders")?;
+    let c1 = adm
+        .post_ok(
+            "/console/api/admin/branches",
+            &j(r#"{"branch_id":"exp/t1","scope":{"kind":"table","target":"orders"}}"#),
+        )
+        .await?;
+    assert_eq!(c1["status"], "active");
+    let base_gen = c1["base_generation"].as_u64().unwrap();
+    let latest_gen = adm
+        .post_ok(
+            "/console/api/admin/branches/resolve-as-of",
+            &j(r#"{"as_of":{"kind":"latest"}}"#),
+        )
+        .await?["generation"]
+        .as_u64()
+        .unwrap();
+    assert!(latest_gen >= 1);
+    run_cases(
+        adm,
+        &format!(
+            r#"
+POST /console/api/admin/branches | 200 | {{"branch_id":"exp/t1-sub","parent_branch":"exp/t1","scope":{{"kind":"table","target":"orders"}},"as_of":{{"kind":"generation","value":{base_gen}}}}} | {{"base_generation":{base_gen}}}
+POST /console/api/admin/branches/delete | 409 | {{"branch_id":"exp/t1"}}
+POST /console/api/admin/branches/resolve-as-of | 200 | {{"generation":{latest_gen}}} | {{"generation":{latest_gen}}}
+POST /console/api/admin/branches/resolve-as-of | 404 | {{"generation":999999}}
+POST /console/api/admin/branches/diff | 200 | {{"source_branch":"exp/t1-sub","target_branch":"main","limit":64}}
+POST /console/api/admin/branches/merge | 200 | {{"source_branch":"exp/t1-sub","target_branch":"main","strategy":"fail_on_conflict"}} | {{"strategy":"fail_on_conflict"}}
+POST /console/api/admin/branches/delete | 200 | {{"branch_id":"exp/t1-sub"}}
+POST /console/api/admin/branches/delete | 200 | {{"branch_id":"exp/t1"}}
+"#
+        ),
+    )
+    .await;
+    assert!(
+        adm.get_ok("/console/api/admin/branches").await?["branches"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let _bucket_proj = cluster.create_owned_bucket(authority, "bucket-proj", "root")?;
+    let pol = r#"{"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":24,"min_burst_bytes":524288,"window_secs":20,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":3600,"exempt_principals":[],"exempt_buckets":[]}"#;
+    let seal = r#"{"lock_id":"worm-1","scope":"bucket:bucket-proj","snapshot_id":"snap-1","base_generation":1,"retain_secs":3600,"principal_id":"alice","reason":"test"}"#;
+    run_cases(
+        adm,
+        &format!(
+            r#"
+POST /console/api/admin/projections/create | 200 | {{"projection_id":"proj-live-1","export_path":"/s3/proj-live","source":{{"kind":"s3_bucket","bucket":"bucket-proj","prefix":""}}}} | {{"copied_bytes":0}}
+POST /console/api/admin/projections/create | 409 | {{"projection_id":"proj-live-1","export_path":"/s3/proj-live","source":{{"kind":"s3_bucket","bucket":"bucket-proj","prefix":""}}}}
+GET /console/api/admin/projections?source_kind=s3_bucket | 200 | - | {{"projections":[{{"projection_id":"proj-live-1"}}]}}
+POST /console/api/admin/projections/proj-live-1/delete | 200 | {{}}
+POST /console/api/ops/quotas | 200 | {{"tenant_id":"bucket-proj","soft_bytes":1000,"hard_bytes":2000,"max_iops":100,"max_bandwidth_bps":1000,"warn_at_pct":80}}
+GET /console/api/ops/quotas | 200 | - | {{"quotas":[{{"tenant_id":"bucket-proj"}}]}}
+POST /console/api/ops/ilm | 200 | {{"policy_id":"ilm-1","dataset":"bucket-proj","rules":[{{"id":"r1","prefix":"logs/","action":{{"action":"expire","after_days":7}},"enabled":true}}],"updated_at_ms":1}}
+GET /console/api/ops/ilm | 200 | - | {{"policies":[{{"policy_id":"ilm-1"}}]}}
+POST /console/api/ops/backups/schedules | 200 | {{"schedule_id":"sched-1","dataset":"bucket-proj","interval_secs":3600,"keep_last":7,"max_age_secs":604800,"enabled":true}}
+GET /console/api/ops/backups/schedules | 200 | - | {{"schedules":[{{"schedule_id":"sched-1"}}]}}
+POST /console/api/admin/shield/policy | 200 | {{"expected_policy_revision":0,"policy":{pol}}}
+POST /console/api/admin/shield/policy | 409 | {{"expected_policy_revision":0,"policy":{pol}}}
+POST /console/api/admin/shield/worm/seal | 200 | {seal} | {{"lock_id":"worm-1"}}
+POST /console/api/admin/shield/worm/seal | 409 | {seal}
+POST /console/api/admin/shield/worm/restore | 200 | {{"lock_id":"worm-1","reason":"verify"}} | {{"restored":true,"target_generation":1}}
+POST /console/api/admin/shield/quarantine | 200 | {{"principal_id":"alice","reason":"burst"}}
+"#
+        ),
+    )
+    .await;
+    assert!(
+        adm.get_ok("/console/api/admin/projections").await?["projections"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+            && adm.get("/console/api/events/stream?once=1").await?.status == 200
+            && authority.is_quarantined("alice")
+    );
+    let status: ShieldStatusReply = adm.get("/console/api/admin/shield/status").await?.json()?;
+    assert!(
+        status.quarantined_principals.len() == 1
+            && status.quarantined_principals[0].target.principal_id == "alice"
+    );
+    adm.post_ok(
+        "/console/api/admin/shield/unquarantine",
+        &j(r#"{"principal_id":"alice"}"#),
+    )
+    .await?;
+    assert!(!authority.is_quarantined("alice"));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn exercise_identity_isolation_and_autorag_cas(
+    cluster: &ConsoleCluster,
+    authority: &Arc<auth::Authority>,
+    user_auth: &Arc<auth::Authority>,
+    user_addr: std::net::SocketAddr,
+    origin: &str,
+    adm: &ConsoleSession,
+    plat: &contracts::table::PlatformTableClient,
+    owners_tid: contracts::table::TableId,
+) -> Result<()> {
+    let ppool = cluster.direct_peer_pool(PeerRole::Console, "legacy-branch")?;
+    let idp_a = MockOidcIdp::builder().ed25519([21; 32], "k1").start().await;
+    let idp_b = MockOidcIdp::builder().ed25519([22; 32], "k1").start().await;
+    authority
+        .replace_workload_oidc_issuers(vec![
+            WorkloadOidcIssuerConfig {
+                name: "idp-a".into(),
+                issuer_url: idp_a.issuer.clone(),
+                audiences: vec!["gamja-sts".into()],
+                allowed_algorithms: vec!["EdDSA".into()],
+                enabled: true,
+                ..Default::default()
+            },
+            WorkloadOidcIssuerConfig {
+                name: "idp-b".into(),
+                issuer_url: idp_b.issuer.clone(),
+                audiences: vec!["gamja-sts".into()],
+                allowed_algorithms: vec!["EdDSA".into()],
+                enabled: true,
+                ..Default::default()
+            },
+        ])
+        .await?;
+    for (b, owner) in [("shared-bucket", "tenant-a"), ("public-bucket", "root")] {
+        cluster.create_owned_bucket(authority, b, owner)?;
+    }
+    for tbl in ["team_a_rag", "team_b_rag", "chunks"] {
+        cluster.create_user_table(tbl)?;
+    }
+    cluster.create_embedding_provider(
+        "tenant-a",
+        EmbeddingProviderSpec::deterministic("offline", 4, 42),
+    )?;
+    for ns in ["tenant-a", "tenant-b"] {
+        authority.authz_store().upsert_namespace(
+            &ActorAuthority::root(),
+            UpsertNamespaceInput {
+                namespace: ns.into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        )?;
+    }
+    for (ns, role, policy) in [
+        (
+            "tenant-a",
+            "dev-a",
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"branch:*","Resource":"arn:gamja:branch:*:tenant-a:stack/*"},
+                {"Effect":"Allow","Action":["storage:ProjectionList","storage:ProjectionManage"],"Resource":"arn:gamja:storage:::projection/*"},
+                {"Effect":"Allow","Action":["storage:AutoRagList","storage:AutoRagManage"],"Resource":"arn:gamja:storage:::autorag/*"},
+                {"Effect":"Allow","Action":"rag:GetEmbeddingProvider","Resource":"arn:gamja:rag:*:tenant-a:provider/offline"},
+                {"Effect":"Allow","Action":"s3:*","Resource":["arn:gamja:s3:::bucket-a","arn:gamja:s3:::bucket-a/*","arn:gamja:s3:::shared-bucket","arn:gamja:s3:::shared-bucket/*"]},
+                {"Effect":"Allow","Action":"registry:*","Resource":"arn:gamja:registry:*:*:repository/team-a/*"},
+                {"Effect":"Allow","Action":"tables-console:*","Resource":"arn:gamja:table:*:*:table/team_a_*"}
+            ]}"#,
+        ),
+        (
+            "tenant-b",
+            "dev-b",
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"branch:*","Resource":"arn:gamja:branch:*:tenant-b:stack/*"},
+                {"Effect":"Allow","Action":["storage:ProjectionList","storage:ProjectionManage"],"Resource":"arn:gamja:storage:::projection/*"},
+                {"Effect":"Allow","Action":["storage:AutoRagList","storage:AutoRagManage"],"Resource":"arn:gamja:storage:::autorag/*"},
+                {"Effect":"Allow","Action":"s3:*","Resource":["arn:gamja:s3:::bucket-b","arn:gamja:s3:::bucket-b/*","arn:gamja:s3:::shared-bucket","arn:gamja:s3:::shared-bucket/*"]},
+                {"Effect":"Allow","Action":"registry:*","Resource":"arn:gamja:registry:*:*:repository/team-b/*"},
+                {"Effect":"Allow","Action":"tables-console:*","Resource":"arn:gamja:table:*:*:table/team_b_*"}
+            ]}"#,
+        ),
+        (
+            "tenant-b",
+            "no-branch-b",
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:*","Resource":["arn:gamja:s3:::shared-bucket","arn:gamja:s3:::shared-bucket/*"]},
+                {"Effect":"Allow","Action":"tables-console:*","Resource":"*"}
+            ]}"#,
+        ),
+        (
+            "root",
+            "rag-user",
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["storage:AutoRagList","storage:AutoRagManage","tables-console:Write","tables-console:Query"],"Resource":"*"},
+                {"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject"],"Resource":["arn:gamja:s3:::public-bucket","arn:gamja:s3:::public-bucket/*"]}
+            ]}"#,
+        ),
+    ] {
+        upsert_role(authority, ns, role, TRUST_OIDC, policy)?;
+    }
+    authority.sync_authz_epoch()?;
+    user_auth.sync_authz_epoch()?;
+
+    let login_u = async |idp: &MockOidcIdp,
+                         role_arn: &str,
+                         sub: &str,
+                         tid: &str,
+                         sfx: &str|
+           -> Result<ConsoleSession> {
+        let jwt = sign_tenant_jwt(idp, sub, tid, sfx, false);
+        cluster
+            .login_web_identity(user_auth, user_addr, None, origin, role_arn, &jwt, sub)
+            .await
+    };
+    let sess_a = login_u(
+        &idp_a,
+        "arn:gamja:iam::tenant-a:role/dev-a",
+        "alice",
+        "tenant-a",
+        "a",
+    )
+    .await?;
+    let sess_b = login_u(
+        &idp_a,
+        "arn:gamja:iam::tenant-b:role/dev-b",
+        "bob",
+        "tenant-b",
+        "b",
+    )
+    .await?;
+    let sess_b_same_name = login_u(
+        &idp_a,
+        "arn:gamja:iam::tenant-b:role/dev-b",
+        "alice",
+        "tenant-b",
+        "b",
+    )
+    .await?;
+    let sess_b_other_idp = login_u(
+        &idp_b,
+        "arn:gamja:iam::tenant-b:role/dev-b",
+        "bob",
+        "tenant-b",
+        "b",
+    )
+    .await?;
+    let sess_no_branch_b = login_u(
+        &idp_a,
+        "arn:gamja:iam::tenant-b:role/no-branch-b",
+        "bob-limited",
+        "tenant-b",
+        "b",
+    )
+    .await?;
+
+    let branch_a = sess_a
+        .post_ok("/console/api/user/stack-branches", &json!({"name":"iso-a","as_of":{"kind":"latest"},"members":[{"service":"s3","resource":"bucket-a"}]}))
+        .await?["members"][0]["branch_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let branch_b = sess_b
+        .post_ok("/console/api/user/stack-branches", &json!({"name":"iso-b","as_of":{"kind":"latest"},"members":[{"service":"s3","resource":"shared-bucket"}]}))
+        .await?["members"][0]["branch_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let branch_cli = ppool.branch_client(cluster.agent.rpc_addr(), Duration::from_secs(10))?;
+    let BranchRpcResp::CreatedBranch(_) =
+        branch_cli.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
+            branch_id: BranchId::parse("legacy-shared")?,
+            parent_branch: None,
+            scope: BranchScope::Bucket("shared-bucket".into()),
+            as_of: Some(AsOfPoint::Latest),
+            owner: None,
+        }))?
+    else {
+        panic!("expected CreatedBranch");
+    };
+
+    for (label, sess, target_branch) in [
+        (
+            "same display different namespace",
+            &sess_b_same_name,
+            branch_a.as_str(),
+        ),
+        (
+            "same subject different issuer",
+            &sess_b_other_idp,
+            branch_b.as_str(),
+        ),
+        ("unowned legacy branch", &sess_b, "legacy-shared"),
+        ("cross-tenant branch", &sess_b, branch_a.as_str()),
+        (
+            "no branch IAM permission",
+            &sess_no_branch_b,
+            branch_b.as_str(),
+        ),
+    ] {
+        assert_eq!(
+            sess.send(
+                Method::GET,
+                "/console/api/user/tables",
+                &[(BRANCH, target_branch)],
+                None
+            )
+            .await?
+            .status,
+            403,
+            "{label}"
+        );
+    }
+    assert_eq!(
+        cluster
+            .edge_client
+            .send(
+                HttpRequest::get(format!("https://{user_addr}/console/api/user/tables"))
+                    .header("x-forwarded-proto", "https")?
+                    .header(BRANCH, &branch_a)?,
+            )
+            .await?
+            .status,
+        401
+    );
+
+    run_cases(
+        &sess_a,
+        &format!(
+            r#"
+POST /console/api/user/projections/create | 403 | {{"projection_id":"px","export_path":"/s3/b","source":{{"kind":"s3_bucket","bucket":"bucket-b","prefix":""}}}}
+POST /console/api/user/projections/create | 403 | {{"projection_id":"px","export_path":"/oci/b","source":{{"kind":"oci_repository_tag","repository":"team-b/app","reference":"latest"}}}}
+POST /console/api/user/projections/create | 403 | {{"projection_id":"px","export_path":"/s3/s","source":{{"kind":"s3_bucket","bucket":"bucket-a","prefix":""}},"rbac":{{"owner_principal":"bob","allowed_principals":[],"allow_read_roles":[],"allow_write_roles":[],"read_only_for_non_owners":true}}}}
+POST /console/api/user/projections/create | 200 | {{"projection_id":"proj-a-s3","export_path":"/s3/bucket-a","source":{{"kind":"s3_bucket","bucket":"bucket-a","prefix":"ml/"}},"mode":{{"kind":"cow_branch_overlay","branch_id":"{branch_a}"}}}} | {{"copied_bytes":0}}
+POST /console/api/user/projections/create | 200 | {{"projection_id":"proj-a-oci","export_path":"/oci/a","source":{{"kind":"oci_repository_tag","repository":"team-a/app","reference":"latest"}}}}
+POST /console/api/user/autorag/provider/get | 200 | {{"GetEmbeddingProvider":{{"provider_id":"offline"}}}}
+POST /console/api/user/autorag/provider/get | 403 | {{"GetEmbeddingProvider":{{"provider_id":"private"}}}}
+POST /console/api/user/autorag/provider/delete | 403 | {{"DeleteEmbeddingProvider":{{"provider_id":"offline"}}}}
+POST /console/api/user/autorag/create | 403 | {{"policy_id":"rx","source_bucket":"bucket-b","target_table":"team_a_rag"}}
+POST /console/api/user/autorag/create | 403 | {{"policy_id":"rx","source_bucket":"bucket-a","target_table":"team_b_rag"}}
+"#
+        ),
+    )
+    .await;
+    let rag_created = sess_a
+        .post(
+            "/console/api/user/autorag/create",
+            &json!({"policy_id":"rag-a","source_bucket":"bucket-a","prefix_filter":"docs/","target_table":"team_a_rag","chunk_tokens":512,"chunk_overlap":64,"provider_id":"offline"}),
+        )
+        .await?;
+    assert!(
+        rag_created.status == 200
+            && rag_created.text().unwrap().contains("offline")
+            && !rag_created
+                .text()
+                .unwrap()
+                .contains("arn:gamja:iam::tenant-a:role/embed")
+    );
+    let rag_updated = sess_a
+        .post(
+            "/console/api/user/autorag/upsert",
+            &json!({"policy_id":"rag-a","source_bucket":"bucket-a","prefix_filter":"docs/","target_table":"team_a_rag","chunk_tokens":256,"chunk_overlap":32,"sparse_bm25":true,"provider_id":"offline"}),
+        )
+        .await?;
+    assert!(rag_updated.status == 200 && rag_updated.text().unwrap().contains("offline"));
+    assert!(
+        sess_a.get_ok("/console/api/user/autorag").await?["policies"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 1
+            && sess_b.get_ok("/console/api/user/projections").await?["projections"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+            && sess_b.get_ok("/console/api/user/autorag").await?["policies"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+    );
+    run_cases(
+        &sess_b,
+        r#"
+POST /console/api/user/projections/create | 403 | {"projection_id":"legacy-attach","export_path":"/legacy-attach","source":{"kind":"s3_bucket","bucket":"shared-bucket","prefix":""},"mode":{"kind":"cow_branch_overlay","branch_id":"legacy-shared"}}
+POST /console/api/user/projections/proj-a-s3/delete | 403 | {}
+GET /console/api/user/autorag/rag-a | 403
+POST /console/api/user/autorag/rag-a/dlq/replay | 403 | {}
+POST /console/api/user/autorag/rag-a/delete | 403 | {}
+"#,
+    )
+    .await;
+    run_cases(
+        adm,
+        r#"
+POST /console/api/admin/branches | 200 | {"branch_id":"admin/r1","scope":{"kind":"namespace","target":"global"}}
+POST /console/api/admin/branches/merge | 200 | {"source_branch":"admin/r1","target_branch":"main","strategy":"fail_on_conflict","merge_id":"admin-r1-merge"} | {"merge_id":"admin-r1-merge","strategy":"fail_on_conflict"}
+POST /console/api/admin/branches/delete | 200 | {"branch_id":"admin/r1"}
+POST /console/api/admin/projections/create | 200 | {"projection_id":"proj-admin","export_path":"/admin/s","source":{"kind":"s3_bucket","bucket":"bucket-b","prefix":""}}
+POST /console/api/admin/projections/proj-admin/delete | 200 | {}
+POST /console/api/admin/autorag | 200 | {"policy_id":"rag-adm","source_bucket":"bucket-b","target_table":"team_b_rag"}
+POST /console/api/admin/autorag/rag-adm/dlq/replay | 200 | {} | {"attempted":0}
+POST /console/api/admin/autorag/rag-adm/delete | 200 | {}
+"#,
+    )
+    .await;
+    run_cases(
+        &sess_a,
+        r#"
+POST /console/api/user/projections/proj-a-s3/delete | 200 | {}
+POST /console/api/user/projections/proj-a-oci/delete | 200 | {}
+POST /console/api/user/autorag/rag-a/delete | 200 | {}
+"#,
+    )
+    .await;
+
+    plat.tables().put_item(&PutItemReq {
+        table_id: owners_tid,
+        item: Item::from([
+            ("resource_kind".into(), AttributeValue::S("table".into())),
+            ("resource_id".into(), AttributeValue::S("team_a_rag".into())),
+            ("val".into(), AttributeValue::B(b"alice".to_vec())),
+        ]),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    let fetched = plat.tables().get_item(&contracts::table::GetItemReq {
+        table_id: owners_tid,
+        key: TableKey {
+            pk: KeyScalar::String("table".into()),
+            sk: Some(KeyScalar::String("team_a_rag".into())),
+        },
+        consistent_read: true,
+        projection_expr: None,
+        expr_attr_names: Default::default(),
+    })?;
+    assert_eq!(
+        fetched.item.as_ref().and_then(|i| i.get("val")),
+        Some(&AttributeValue::B(b"alice".to_vec()))
+    );
+
+    let alice = login_u(
+        &idp_a,
+        "arn:gamja:iam::root:role/rag-user",
+        "alice",
+        "root",
+        "a",
+    )
+    .await?;
+    let bob = login_u(
+        &idp_a,
+        "arn:gamja:iam::root:role/rag-user",
+        "bob",
+        "root",
+        "b",
+    )
+    .await?;
+    let req_race =
+        json!({"policy_id":"rag-race","source_bucket":"public-bucket","target_table":"chunks"});
+    let alice_resp = alice
+        .post("/console/api/user/autorag/create", &req_race)
+        .await?;
+    assert_eq!(alice_resp.status, 200, "{:?}", alice_resp.text());
+    let alice_binding =
+        serde_json::from_slice::<contracts::auto_rag::AutoRagStatusReply>(&alice_resp.body)
+            .unwrap()
+            .policy
+            .binding
+            .expect("alice binding");
+    alice
+        .post_ok("/console/api/user/autorag/rag-race/delete", &json!({}))
+        .await?;
+    let bob_resp = bob
+        .post("/console/api/user/autorag/create", &req_race)
+        .await?;
+    assert_eq!(bob_resp.status, 200, "{:?}", bob_resp.text());
+    let bob_policy =
+        serde_json::from_slice::<contracts::auto_rag::AutoRagStatusReply>(&bob_resp.body)
+            .unwrap()
+            .policy;
+    assert!(
+        bob_policy.binding != Some(alice_binding.clone())
+            && alice.get_ok("/console/api/user/autorag").await?["policies"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+    );
+    run_cases(
+        &alice,
+        r#"
+GET /console/api/user/autorag/rag-race | 403
+GET /console/api/user/autorag/rag-race/dlq | 403
+POST /console/api/user/autorag/upsert | 403 | {"policy_id":"rag-race","source_bucket":"public-bucket","target_table":"chunks"}
+POST /console/api/user/autorag/rag-race/delete | 403 | {}
+POST /console/api/user/autorag/rag-race/dlq/replay | 403 | {}
+"#,
+    )
+    .await;
+
+    let rag_cli = ppool.autorag_client(cluster.agent.rpc_addr(), Duration::from_secs(10))?;
+    let mut candidate = serde_json::from_value::<CreateAutoRagPolicyReq>(req_race)
+        .unwrap()
+        .into_policy(model::time::now_ms())?;
+    candidate.source_owner = bob_policy.source_owner.clone();
+    for change in [
+        PolicyMutation::Upsert {
+            provider_etag: None,
+            policy: Box::new(candidate),
+            principal: "alice".into(),
+            expected: Some(alice_binding.clone()),
+        },
+        PolicyMutation::Delete {
+            expected: alice_binding.clone(),
+        },
+        PolicyMutation::Replay {
+            expected: alice_binding,
+            entry_id: None,
+            limit: 64,
+        },
+    ] {
+        assert!(matches!(
+            rag_cli.call(&AutoRagRpcReq::Mutate {
+                policy_id: "rag-race".into(),
+                change
+            }),
+            Err(Error::Conflict(_))
+        ));
+    }
+    let req_absent =
+        json!({"policy_id":"rag-absent","source_bucket":"public-bucket","target_table":"chunks"});
+    let bob_absent_resp = bob
+        .post("/console/api/user/autorag/create", &req_absent)
+        .await?;
+    assert_eq!(bob_absent_resp.status, 200, "{:?}", bob_absent_resp.text());
+    let bob_absent_policy =
+        serde_json::from_slice::<contracts::auto_rag::AutoRagStatusReply>(&bob_absent_resp.body)
+            .unwrap()
+            .policy;
+    let mut absent_cand = serde_json::from_value::<CreateAutoRagPolicyReq>(req_absent)
+        .unwrap()
+        .into_policy(model::time::now_ms())?;
+    absent_cand.source_owner = bob_absent_policy.source_owner.clone();
+    assert!(matches!(
+        rag_cli.call(&AutoRagRpcReq::Mutate {
+            policy_id: "rag-absent".into(),
+            change: PolicyMutation::Upsert {
+                provider_etag: None,
+                policy: Box::new(absent_cand),
+                principal: "alice".into(),
+                expected: None,
+            },
+        }),
+        Err(Error::Conflict(_))
+    ));
+    for (id, expected) in [
+        ("rag-race", &bob_policy),
+        ("rag-absent", &bob_absent_policy),
+    ] {
+        let AutoRagRpcResp::Status(Some(live)) = rag_cli.call(&AutoRagRpcReq::GetStatus {
+            policy_id: id.into(),
+        })?
+        else {
+            panic!("expected live status for {id}");
+        };
+        assert_eq!(&live.policy, expected);
+    }
+
+    idp_b.shutdown().await;
+    idp_a.shutdown().await;
+    Ok(())
 }
