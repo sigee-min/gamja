@@ -15,7 +15,7 @@ use contracts::table::{
     PutItemReq, PutItemResp, TableId, TableMetricsSnapshot, TablePort,
     platform_specs::kvstore_pubsub_spec,
 };
-use gamja_gw_kvstore::{
+use gamja_gateway::kvstore::{
     KvGatewayConfig,
     auth::{KvAuthVerifier, KvAuthVerifierConfig},
     resp_server::{RespServer, RespServerConfig, RespServerLimits, serve_resp},

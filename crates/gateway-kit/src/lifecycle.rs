@@ -91,6 +91,39 @@ impl BootstrappedGateway {
         Self::start_with(boot_cfg, base, clock, |_| Ok(auth_cfg)).await
     }
 
+    /// Bootstrap with origin-auth + authz settings applied into `auth::Config`.
+    pub async fn start_origin_auth(
+        base: &crate::BaseConfig,
+        service_name: &str,
+        auth: &auth::OriginAuthFileSettings,
+        authz: &crate::AuthzSettings,
+        clock: Arc<dyn model::time::Clock>,
+    ) -> Result<Self> {
+        let mut auth_cfg = auth.to_auth_config()?;
+        authz.apply_to_auth_config(&mut auth_cfg);
+        Self::start(base, service_name, auth_cfg, clock).await
+    }
+
+    /// Build a [`crate::sigv4::GatewaySigV4Authorizer`] wired to this gateway's authority,
+    /// security sync tracker, and agent pool.
+    #[cfg(feature = "sigv4")]
+    pub fn sigv4_authorizer(
+        &self,
+        region: impl Into<String>,
+        allowed_services: &'static [&'static str],
+        max_clock_skew_secs: u64,
+    ) -> crate::sigv4::GatewaySigV4Authorizer {
+        let mut verifier = crate::sigv4::GatewaySigV4Authorizer::new(
+            region,
+            allowed_services,
+            max_clock_skew_secs,
+            Some(Arc::clone(&self.authority)),
+        )
+        .with_sync_tracker(Arc::clone(&self.sync_tracker));
+        verifier.stack_pool = Some(self.pool.clone());
+        verifier
+    }
+
     /// Bootstrap with a pre-built `boot_cfg` and a `build_auth` closure that can wire pool-backed
     /// ports into `auth::Config` before opening the read-only authority.
     pub async fn start_with(

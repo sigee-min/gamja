@@ -69,6 +69,21 @@ pub(crate) enum SiblingBin {
 }
 
 impl SiblingBin {
+    fn gateway_role(self) -> Option<&'static str> {
+        match self {
+            Self::GwSqs => Some("sqs"),
+            Self::GwRdb => Some("rdb"),
+            Self::GwFunction => Some("function"),
+            Self::GwKvstore => Some("kvstore"),
+            Self::GwNfs => Some("nfs"),
+            Self::GwRegistry => Some("registry"),
+            Self::GwS3 => Some("s3"),
+            Self::GwTable => Some("table"),
+            Self::GwWebdav => Some("webdav"),
+            _ => None,
+        }
+    }
+
     fn path(self) -> PathBuf {
         let name = match self {
             Self::Cli => "gamja",
@@ -76,15 +91,15 @@ impl SiblingBin {
             Self::ConsoleAdmin => "gamja-console-admin",
             Self::ConsoleUser => "gamja-console-user",
             Self::Controller => "gamja-controller",
-            Self::GwSqs => "gamja-gw-sqs",
-            Self::GwRdb => "gamja-gw-rdb",
-            Self::GwFunction => "gamja-gw-function",
-            Self::GwKvstore => "gamja-gw-kvstore",
-            Self::GwNfs => "gamja-gw-nfs",
-            Self::GwRegistry => "gamja-gw-registry",
-            Self::GwS3 => "gamja-gw-s3",
-            Self::GwTable => "gamja-gw-table",
-            Self::GwWebdav => "gamja-gw-webdav",
+            Self::GwSqs
+            | Self::GwRdb
+            | Self::GwFunction
+            | Self::GwKvstore
+            | Self::GwNfs
+            | Self::GwRegistry
+            | Self::GwS3
+            | Self::GwTable
+            | Self::GwWebdav => "gamja-gateway",
             Self::Id => "gamja-id",
         };
         let p = std::env::current_exe()
@@ -100,6 +115,14 @@ impl SiblingBin {
             p.display()
         );
         p
+    }
+
+    fn command(self) -> Command {
+        let mut cmd = Command::new(self.path());
+        if let Some(role) = self.gateway_role() {
+            cmd.args(["--role", role]);
+        }
+        cmd
     }
 }
 
@@ -235,7 +258,7 @@ fn reserve_loopback_addrs_from(count: usize, start_block: usize) -> PortLease {
 }
 
 pub(crate) fn run_bin_ok(bin: SiblingBin, args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(bin.path());
+    let mut cmd = bin.command();
     cmd.args(args);
     for &(k, v) in envs {
         cmd.env(k, v);
@@ -286,7 +309,7 @@ pub(crate) fn spawn_svc(
     maddr: SocketAddr,
     logs: &Path,
 ) -> ProcessGuard {
-    let mut cmd = Command::new(bin.path());
+    let mut cmd = bin.command();
     cmd.args(args);
     for l in env_lines.lines() {
         if let Some((k, v)) = l.trim().split_once('=') {
@@ -2029,12 +2052,7 @@ fn msa_gateway_entrypoint_lifecycle() {
     {
         let name = role.as_str();
         for verb in ["serve", "check-config"] {
-            let status = Command::new(bin.path())
-                .arg(verb)
-                .arg(&bad)
-                .output()
-                .unwrap()
-                .status;
+            let status = bin.command().arg(verb).arg(&bad).output().unwrap().status;
             assert_eq!(status.code(), Some(1), "{name} {verb}");
         }
         let [bind, metrics, secondary] = ports[2 + i * 3..5 + i * 3] else {

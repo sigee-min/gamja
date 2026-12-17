@@ -10,6 +10,7 @@ import shutil
 import subprocess
 from components import (
     DOCKER_DIR,
+    GATEWAY_ROLES,
     MANIFEST,
     MSA_COMPONENTS,
     clean_gamja_env,
@@ -60,32 +61,27 @@ def check_controller_configs(bin_dir: Path):
 
 def check_service_env_config(bin_dir: Path, binaries: tuple[str, ...], service_name: str, service_def: dict, label: str):
     binary_map = {
-        "gamja-agent": "gamja-agent",
-        "gamja-agent-1": "gamja-agent",
-        "gamja-agent-2": "gamja-agent",
-        "gamja-agent-3": "gamja-agent",
-        "gamja-console-user": "gamja-console-user",
-        "gamja-console-admin": "gamja-console-admin",
-        "gamja-autopilot": "gamja-autopilot",
-        "gamja-gw-s3": "gamja-gw-s3",
-        "gamja-gw-nfs": "gamja-gw-nfs",
-        "gamja-gw-registry": "gamja-gw-registry",
-        "gamja-gw-webdav": "gamja-gw-webdav",
-        "gamja-gw-table": "gamja-gw-table",
-        "gamja-gw-sqs": "gamja-gw-sqs",
-        "gamja-gw-function": "gamja-gw-function",
-        "gamja-gw-rdb": "gamja-gw-rdb",
-        "gamja-gw-kvstore": "gamja-gw-kvstore",
-        "gamja-id": "gamja-id",
+        "gamja-agent": ("gamja-agent", ()),
+        "gamja-agent-1": ("gamja-agent", ()),
+        "gamja-agent-2": ("gamja-agent", ()),
+        "gamja-agent-3": ("gamja-agent", ()),
+        "gamja-console-user": ("gamja-console-user", ()),
+        "gamja-console-admin": ("gamja-console-admin", ()),
+        "gamja-autopilot": ("gamja-autopilot", ()),
+        "gamja-id": ("gamja-id", ()),
+        **{svc: ("gamja-gateway", ("--role", role)) for svc, role in GATEWAY_ROLES.items()},
     }
-    binary_name = binary_map.get(service_name)
+    entry = binary_map.get(service_name)
+    if entry is None:
+        return
+    binary_name, extra_args = entry
     if binary_name not in binaries:
         return
     env = clean_gamja_env()
     for key, value in (service_def.get("environment") or {}).items():
         if value is not None:
             env[key] = str(value)
-    run([str(bin_dir / binary_name), "check-config"], environment=env)
+    run([str(bin_dir / binary_name), *extra_args, "check-config"], environment=env)
 
 
 def check_compose_internal_ports(label: str, services: dict):

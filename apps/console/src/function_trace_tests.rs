@@ -1,9 +1,9 @@
 //! Role-backed browser requests through Console, the signed gateway and sandbox worker.
 #![allow(clippy::unwrap_used)]
 
-#[path = "../../gw-function/tests/e2e_function/schedule.rs"]
+#[path = "../../gateway/tests/e2e_function/schedule.rs"]
 mod schedule;
-#[path = "../../gw-function/tests/e2e_function/support.rs"]
+#[path = "../../gateway/tests/e2e_function/support.rs"]
 pub mod support;
 
 use crate::console_http::{idp_config, oidc_trust, start_oidc_idp, upsert_role};

@@ -16,8 +16,8 @@ use contracts::{
 };
 use gamja_agent::test_support::replicated_pair;
 use gamja_edge::{config::UpstreamTarget, router::EdgeRole, test_support::EdgeUnderTest};
-use gamja_gw_s3::{S3GatewayConfig, S3GatewayNode};
-use gamja_gw_table::{TableGatewayConfig, TableGatewayNode};
+use gamja_gateway::s3::{S3GatewayConfig, S3GatewayNode};
+use gamja_gateway::table::{TableGatewayConfig, TableGatewayNode};
 use gateway_kit::http::PeerRole;
 use http::{HeaderMap, HeaderName, HeaderValue, Request};
 use model::time::{format_amz_date_utc, now_ms, now_secs};

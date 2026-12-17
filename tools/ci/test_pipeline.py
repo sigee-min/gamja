@@ -146,15 +146,15 @@ class DeploySelectionTests(unittest.TestCase):
     def test_subset_cli_validates_only_requested_executables_and_runs_both_renderers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            binary = root / "gamja-gw-sqs"
+            binary = root / "gamja-gateway"
             binary.write_text("binary")
             binary.chmod(0o755)
             with mock.patch.dict(os.environ, {"GAMJA_BIN_DIR": tmp}), \
                     mock.patch.object(deploy, "check_helm") as helm, \
                     mock.patch.object(deploy, "check_docker") as docker:
-                deploy.main(["--binaries", "gamja-gw-sqs"])
-                helm.assert_called_once_with(root.resolve(), ("gamja-gw-sqs",))
-                docker.assert_called_once_with(root.resolve(), ("gamja-gw-sqs",))
+                deploy.main(["--binaries", "gamja-gateway"])
+                helm.assert_called_once_with(root.resolve(), ("gamja-gateway",))
+                docker.assert_called_once_with(root.resolve(), ("gamja-gateway",))
                 with self.assertRaisesRegex(SystemExit, "gamja-agent"):
                     deploy.main(["--binaries", "gamja-agent"])
                 with self.assertRaises(SystemExit):
@@ -179,12 +179,13 @@ class DeploySelectionTests(unittest.TestCase):
 
     def test_compose_and_helm_filter_native_checks_but_not_the_render_inputs(self) -> None:
         root = pathlib.Path("/bin")
-        selected = ("gamja-gw-sqs",)
+        selected = ("gamja-gateway",)
         with mock.patch.object(deploy_compose, "run") as run:
             for name in ("gamja-agent", "gamja-gw-sqs", "gamja-gw-s3"):
                 deploy_compose.check_service_env_config(root, selected, name, {"environment": {}}, "test")
-            self.assertEqual(run.call_count, 1)
-            self.assertEqual(run.call_args.args[0], [str(root / "gamja-gw-sqs"), "check-config"])
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args_list[0].args[0], [str(root / "gamja-gateway"), "--role", "sqs", "check-config"])
+            self.assertEqual(run.call_args_list[1].args[0], [str(root / "gamja-gateway"), "--role", "s3", "check-config"])
         # The chart's direct caller receives the same selection, including an explicit empty list.
         spec = importlib.util.spec_from_file_location("helm_check", ci_policy.REPO_ROOT / "tools/deploy/helm/tests/check.py")
         helm = importlib.util.module_from_spec(spec)
@@ -195,7 +196,7 @@ class DeploySelectionTests(unittest.TestCase):
         with mock.patch.object(helm, "run", return_value=mock.Mock(stdout="valid")) as run:
             helm.validate_msa_configs(root, selected, docs)
             self.assertEqual(run.call_count, 1)
-            self.assertEqual(run.call_args.args[0][:2], [str(root / "gamja-gw-sqs"), "check-config"])
+            self.assertEqual(run.call_args.args[0][:4], [str(root / "gamja-gateway"), "--role", "sqs", "check-config"])
             run.reset_mock()
             helm.validate_msa_configs(root, (), docs)
             run.assert_not_called()
@@ -212,7 +213,7 @@ class DeploySelectionTests(unittest.TestCase):
                     }}
                 ]):
             deploy_helm.check_helm(root, selected)
-            self.assertEqual(run.call_args.args[0][-2:], ["--binaries", "gamja-gw-sqs"])
+            self.assertEqual(run.call_args.args[0][-2:], ["--binaries", "gamja-gateway"])
 
 
 @lru_cache(maxsize=1)
@@ -1041,9 +1042,9 @@ class PipelineTests(unittest.TestCase):
     def test_staged_binary_packages_have_integration_tests(self) -> None:
         metadata = _metadata()
         self.assertEqual(ci_workspace.validate_staged_binary_targets(metadata), [])
-        owner = next(p for p in metadata["packages"] if p["name"] == "gamja-gw-s3")
+        owner = next(p for p in metadata["packages"] if p["name"] == "gamja-gateway")
         owner["targets"] = [t for t in owner["targets"] if "test" not in t["kind"]]
-        self.assertIn("gamja-gw-s3", "\n".join(ci_workspace.validate_staged_binary_targets(metadata)))
+        self.assertIn("gamja-gateway", "\n".join(ci_workspace.validate_staged_binary_targets(metadata)))
 
     def test_lint_clippy_and_console_follow_the_affected_scope(self) -> None:
         scope = affected.ci_scope(["crates/kv/tests/integration.rs"], _metadata())
@@ -1688,8 +1689,8 @@ class ExecutionTests(unittest.TestCase):
         scope = {
             **affected.ci_scope([], _metadata(), full=True),
             "build_packages": [] if fixed_only else ["pool", "big"] + (["bench"] if hotpath else []),
-            "deploy_binaries": [] if fixed_only else ["gamja-gw-sqs"],
-            "metrics_binaries": [] if fixed_only else ["gamja-gw-sqs"],
+            "deploy_binaries": [] if fixed_only else ["gamja-gateway"],
+            "metrics_binaries": [] if fixed_only else ["gamja-gateway"],
             "metrics_hotpath": hotpath,
         }
         units = [ci_policy.DEPLOY_UNIT, ci_policy.METRICS_UNIT]
@@ -1781,10 +1782,10 @@ class ExecutionTests(unittest.TestCase):
         self.assertNotIn("metrics: hotpath", phases)
         self.assertNotIn("metrics: ci_metrics tests", phases)
         deploy_cmd = phases["deploy: deploy render"]
-        self.assertEqual(deploy_cmd[deploy_cmd.index("--binaries") + 1], "gamja-gw-sqs")
+        self.assertEqual(deploy_cmd[deploy_cmd.index("--binaries") + 1], "gamja-gateway")
         collect = phases["metrics: collect"]
         self.assertNotIn("--hotpath", collect)
-        self.assertEqual(collect[collect.index("--binaries") + 1], "gamja-gw-sqs")
+        self.assertEqual(collect[collect.index("--binaries") + 1], "gamja-gateway")
         self.assertNotIn("--baseline", collect)
 
     def test_fixed_only_run_never_extracts_or_runs_rust(self) -> None:
@@ -1927,7 +1928,7 @@ class ExecutionTests(unittest.TestCase):
         import io
 
         plan = _full_plan()
-        package = next(u for u in plan["assignments"][0] if u not in ci_policy.FIXED_UNITS and ":" not in u)
+        package = next(u for job in plan["assignments"] for u in job if u not in ci_policy.FIXED_UNITS and ":" not in u)
         binary = package
         error = "cannot verify archive inventory: unexpected or missing archive targets: ['unplanned']"
         with redirect_stderr(io.StringIO()) as stderr:
@@ -2036,7 +2037,7 @@ class ExecutionTests(unittest.TestCase):
         pr = affected.ci_scope(["Cargo.lock"], _metadata())
         self.assertLess(targets.binary_ids(pr["targets"]), targets.binary_ids(main["targets"]))
         self.assertTrue({"bench::integration", "gamja::integration", "function::runtime_v8",
-                         "gamja-gw-function::e2e_function"} <=
+                         "gamja-gateway::e2e_function"} <=
                         targets.binary_ids(main["targets"]) - targets.binary_ids(pr["targets"]))
         rc, calls, report, _, files = self._build_archive(planning.create_plan(pr))
         self.assertEqual(rc, 0, report)
@@ -2049,7 +2050,7 @@ class ExecutionTests(unittest.TestCase):
                 self.assertNotIn(excluded, cmd)
 
     def test_msa_scope_skips_spawn_inputs_and_fixed_binaries(self):
-        for path in ("apps/agent/src/main.rs", "apps/gw-sqs/src/main.rs"):
+        for path in ("apps/agent/src/main.rs", "apps/gateway/src/main.rs"):
             scope = affected.ci_scope([path], _metadata())
             self.assertEqual(scope["build_only"], ["workspace-hack"])
             self.assertEqual(scope["fixed_units"], [])
@@ -2085,7 +2086,7 @@ class ExecutionTests(unittest.TestCase):
                     self.assertEqual(output.read_text().splitlines(), ["shard_1=" + planning.digest(plan)])
 
     def test_build_archive_reports_all_missing_staged_binaries(self) -> None:
-        missing = ["gamja-gw-s3", "gamja-csi"]
+        missing = ["gamja-gateway", "gamja-csi"]
         rc, calls, report, _, _ = self._build_archive(_full_plan(), missing=missing)
         self.assertEqual(rc, 1)
         self.assertEqual([n for n, _ in calls], ["build tests"])

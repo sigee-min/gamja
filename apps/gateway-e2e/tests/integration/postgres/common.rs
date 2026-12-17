@@ -13,7 +13,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::{BufMut, BytesMut};
 use contracts::{controller::PeerRole, sqs::SqsPort};
 use gamja_agent::{AgentConfig, AgentNode};
-use gamja_gw_rdb::{PgTlsMode, PgTlsSettings, RdbGatewayConfig, RdbGatewayNode};
+use gamja_gateway::rdb::{PgTlsMode, PgTlsSettings, RdbGatewayConfig, RdbGatewayNode};
 use gateway_kit::http::test_support::ClusterTestPki;
 use hmac::{Hmac, KeyInit, Mac};
 use model::{encoding::uri_encode, time::format_amz_date};

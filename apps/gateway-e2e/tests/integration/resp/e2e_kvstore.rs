@@ -10,7 +10,7 @@ use common::{
     LiveKvStoreStack, PresignTokenParams, RespTestClient, create_oidc_role_in_ns,
     generate_kvstore_auth_token, mint_akia_key_in_ns, mint_asia_sts_creds_in_ns,
 };
-use gamja_gw_kvstore::{KvGatewayConfig, KvTlsMode, PreAuthMemoryBudget};
+use gamja_gateway::kvstore::{KvGatewayConfig, KvTlsMode, PreAuthMemoryBudget};
 use kvstore::{RespValue, engine::ERR_NOAUTH};
 use pki::now_secs;
 use std::{sync::Arc, time::Duration};
@@ -1207,7 +1207,7 @@ async fn e2e_subscribed_mode_large_ack_groups_and_stalled_write_deadline() {
 
 #[tokio::test]
 async fn e2e_preauth_budget_accounts_live_buffers_until_auth() {
-    let budget_bytes = 3 * gamja_gw_kvstore::PREAUTH_MIN_CONN_CHARGE;
+    let budget_bytes = 3 * gamja_gateway::kvstore::PREAUTH_MIN_CONN_CHARGE;
     let stack = LiveKvStoreStack::start_with(|cfg| {
         cfg.preauth_memory_budget_bytes = budget_bytes;
         cfg.handshake_timeout_seconds = 3;
@@ -1236,11 +1236,14 @@ async fn e2e_preauth_budget_accounts_live_buffers_until_auth() {
         is_resp_error(&c3.read_frame().await.unwrap()) && c3.wait_eof(Duration::from_secs(2)).await
     );
     wait_until("closed session released", async || {
-        budget.used() == 2 * gamja_gw_kvstore::PREAUTH_MIN_CONN_CHARGE
+        budget.used() == 2 * gamja_gateway::kvstore::PREAUTH_MIN_CONN_CHARGE
     })
     .await;
     assert_eq!(c1.cmd(&["AUTH", "u", &tok]).await, RespValue::ok());
-    assert_eq!(budget.used(), gamja_gw_kvstore::PREAUTH_MIN_CONN_CHARGE);
+    assert_eq!(
+        budget.used(),
+        gamja_gateway::kvstore::PREAUTH_MIN_CONN_CHARGE
+    );
     assert_eq!(c1.cmd(&["SET", "after-auth", "1"]).await, RespValue::ok());
     let mut closed = false;
     for _ in 0..40 {

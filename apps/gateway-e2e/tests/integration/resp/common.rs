@@ -18,7 +18,7 @@ use contracts::{
     },
 };
 use gamja_agent::{AgentConfig, AgentNode};
-use gamja_gw_kvstore::{KvGatewayConfig, KvGatewayNode, KvTlsMode, KvTlsSettings};
+use gamja_gateway::kvstore::{KvGatewayConfig, KvGatewayNode, KvTlsMode, KvTlsSettings};
 use gateway_kit::http::test_support::ClusterTestPki;
 use hmac::{Hmac, KeyInit, Mac};
 use kvstore::{

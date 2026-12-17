@@ -307,7 +307,6 @@ default-filter = """
 | (binary_id(=rdb::integration) & test(/^pk_pushdown_and_result_cap::scale::/))
 | (binary_id(=function::integration) & test(/^sqs_dlq::real_storage::scale::/))
 | (binary_id(=function::integration) & test(/^esm_integration::schedule::scale::/))
-| (binary_id(=gamja-gw-sqs) & test(/^gateway::response::tests::scale::/))
 """
 
 # The real-sync outbox burst needs sustained disk bandwidth for all 50,000 commits.
@@ -322,7 +321,7 @@ default-filter = """
 | (binary_id(=filesystem::integration) & test(/^recovery::/))
 | (binary_id(=gamja-console::integration) & test(/^browser::/))
 | (binary_id(=gamja-console::integration) & test(/^console_http_handlers::/))
-| (binary_id(=gamja-gw-s3) & test(/^integration_tests::denial_latency::/))
+| (binary_id(=gamja-gateway) & test(/^s3::integration_tests::denial_latency::/))
 | (binary_id(=pool) & test(/^block::approval::tests::/))
 | (binary_id(=pool) & test(/^block::migration::tests::/))
 | (binary_id(=pool) & test(/^block::tests::/))

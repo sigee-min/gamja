@@ -14,7 +14,7 @@ use contracts::rdb::{
     RdbIsolationLevel, RdbPort, RdbQueryResult, RdbRoleAuthInfo, RdbSessionContext, RdbTxId,
     RdbValue,
 };
-use gamja_gw_rdb::{
+use gamja_gateway::rdb::{
     auth::RdsDataVerifier,
     data_api::{
         DataApiOptions, RdsDataApiApp, StatelessTxToken,
@@ -886,7 +886,7 @@ async fn catalog_fixture(drivers: bool) {
         },
         table::{PlatformTableClient, platform_specs::*},
     };
-    use gamja_gw_rdb::data_api::secret::{RolePassword, RolePasswordRequest};
+    use gamja_gateway::rdb::data_api::secret::{RolePassword, RolePasswordRequest};
     use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
     const ADMIN: &str = "arn:gamja:secretsmanager:us-east-1:root:secret:admin";
     const ROLE: &str = "arn:gamja:secretsmanager:us-east-1:root:secret:app";

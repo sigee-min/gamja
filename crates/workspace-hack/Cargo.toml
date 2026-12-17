@@ -29,7 +29,6 @@ crypto-common-0-2 = { package = "crypto-common", version = "0.2.2", default-feat
 ctutils = { version = "0.4.8", default-features = false, features = ["subtle"] }
 curve25519-dalek = { version = "5.1.0", default-features = false, features = ["alloc", "digest", "precomputed-tables", "zeroize"] }
 der = { version = "0.8.3", default-features = false, features = ["alloc", "oid", "pem", "std", "zeroize"] }
-deranged = { version = "0.5.9" }
 digest-0-10 = { package = "digest", version = "0.10.7", features = ["alloc", "block-buffer", "core-api", "mac", "std", "subtle"] }
 digest-0-11 = { package = "digest", version = "0.11.3", features = ["alloc", "block-api", "mac", "oid", "zeroize"] }
 ed25519 = { version = "3.0.0", default-features = false, features = ["alloc", "pem", "pkcs8"] }
@@ -67,7 +66,6 @@ icu_provider = { version = "2.4.0", default-features = false, features = ["alloc
 idna = { version = "1.1.0", features = ["alloc", "compiled_data", "std"] }
 idna_adapter = { version = "1.2.2", default-features = false, features = ["compiled_data"] }
 indexmap = { version = "2.14.2", features = ["std"] }
-ipnet = { version = "2.12.2", features = ["serde", "std"] }
 jiff = { version = "0.2.43", features = ["alloc", "perf-inline", "serde", "std", "tz-fat", "tz-system", "tzdb-bundle-always", "tzdb-bundle-platform", "tzdb-concatenated", "tzdb-zoneinfo"] }
 jiff-core = { version = "0.1.5", default-features = false, features = ["alloc", "std", "tz-fat"] }
 libc = { version = "0.2.191", features = ["extra_traits", "std"] }
@@ -105,7 +103,6 @@ socket2 = { version = "0.6.5", default-features = false, features = ["all"] }
 spki = { version = "0.8.1", default-features = false, features = ["alloc", "pem", "std"] }
 stable_deref_trait = { version = "1.2.1", default-features = false, features = ["alloc"] }
 subtle = { version = "2.6.1", features = ["const-generics", "i128", "std"] }
-time = { version = "0.3.55", features = ["alloc", "formatting", "macros", "parsing", "std"] }
 tinystr = { version = "0.8.5", features = ["alloc", "zerovec"] }
 tokio = { version = "1.54.1", features = ["bytes", "fs", "full", "io-std", "io-util", "libc", "macros", "mio", "net", "parking_lot", "process", "rt", "rt-multi-thread", "signal", "signal-hook-registry", "socket2", "sync", "test-util", "time", "tokio-macros"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "ring", "tls12"] }
@@ -115,7 +112,6 @@ tower = { version = "0.5.3", default-features = false, features = ["balance", "b
 tracing = { version = "0.1.44", features = ["attributes", "log", "std", "tracing-attributes"] }
 tracing-core = { version = "0.1.36", default-features = false, features = ["once_cell", "std"] }
 typenum = { version = "1.20.1", default-features = false, features = ["const-generics"] }
-uuid = { version = "1.29.3", features = ["rng", "std", "v4"] }
 writeable = { version = "0.6.4", features = ["alloc"] }
 yoke = { version = "0.8.4", default-features = false, features = ["alloc", "derive", "zerofrom"] }
 zerocopy = { version = "0.8.66", default-features = false, features = ["simd"] }
