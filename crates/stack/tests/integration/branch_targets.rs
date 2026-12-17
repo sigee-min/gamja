@@ -2637,3 +2637,236 @@ partitionKey = { name = "pk", type = "S" }
         "expected _BRANCH_ID output key collision error, got {val_errs:?}"
     );
 }
+
+#[test]
+fn branch_policy_refuses_console_table_and_audited_data_bypasses() {
+    let non_us_region = "eu-west-1";
+    let base_toml = r#"
+apiVersion = "stack.gamja.io/v1alpha1"
+name = "shop"
+account = "acme"
+
+[buckets.assets]
+
+[tables.orders]
+partitionKey = { name = "pk", type = "S" }
+
+[tables.embeddings]
+partitionKey = { name = "id", type = "S" }
+vectorIndexes = [{ name = "vec", vectorAttr = "emb", dimension = 4, metric = "cosine", quantization = "float32", nlist = 1 }]
+"#;
+    let base_stack = validated(base_toml);
+    let main_graph = lower(
+        &base_stack,
+        &MainTarget {
+            region: non_us_region,
+            account: ACCOUNT,
+        },
+    )
+    .unwrap();
+    let mut main = DeploymentRecord::default();
+    main.generation = 1;
+    for (i, (addr, node)) in main_graph.nodes().iter().enumerate() {
+        main.apply_journal(JournalEntry::Committed {
+            context: serde_json::Value::Null,
+            adopted: false,
+            addr: addr.clone(),
+            id: PhysicalId(format!("main-id-{i}")),
+            digest: node.desired_digest.clone(),
+            physical: node.physical.clone(),
+            deletion: node.deletion,
+            deps: node.deps.clone(),
+            bindings: Vec::new(),
+        })
+        .unwrap();
+    }
+
+    let mut stack_ref = fake_stack_ref(
+        "shop--pr-console",
+        &[
+            MemberSpec::new(MemberService::S3, "assets"),
+            MemberSpec::new(MemberService::Table, "orders"),
+            MemberSpec::new(MemberService::Vector, "embeddings"),
+        ],
+    );
+    stack_ref.region = non_us_region.to_owned();
+    stack_ref.arn = stack_arn(non_us_region, ACCOUNT, "shop--pr-console");
+
+    let lower_policy = |policy_stmt: &str| {
+        let toml = format!(
+            r#"{base_toml}
+[iam.policies.bad]
+Version = "2012-10-17"
+Statement = [{policy_stmt}]
+
+[iam.roles.worker]
+policies = ["bad"]
+trust = {{ kubernetesServiceAccount = {{ namespace = "shop", name = "worker" }} }}
+"#
+        );
+        let st = validated(&toml);
+        let res = BranchTarget::resolve(&st, &main, &stack_ref).unwrap();
+        lower(&st, &res)
+    };
+
+    let bad_policy_addr = ResourceAddr::new(ResourceKind::IamPolicy, "bad");
+
+    // 1. Console table actions on "*", wildcards, and literal console ARNs in a non-us-east-1 stack
+    //    must be refused at plan time with BranchPolicyTargetAmbiguous.
+    for (stmt, expected_res, expected_action) in [
+        (
+            r#"{ Effect = "Allow", Action = "tables-console:Query", Resource = "*" }"#,
+            "*",
+            "tables-console:Query",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "tables-console:*", Resource = "*" }"#,
+            "*",
+            "tables-console:*",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "tables-console:Write", Resource = "arn:gamja:table:us-east-1:root:table/*" }"#,
+            "arn:gamja:table:us-east-1:root:table/*",
+            "tables-console:Write",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "tables-console:Write", Resource = "arn:gamja:table:*:*:table/orders*" }"#,
+            "arn:gamja:table:*:*:table/orders*",
+            "tables-console:Write",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "tables-console:Write", Resource = "arn:gamja:tables-console:::table/*" }"#,
+            "arn:gamja:tables-console:::table/*",
+            "tables-console:Write",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "tables-console:Query", Resource = "arn:gamja:table:us-east-1:root:table/orders" }"#,
+            "arn:gamja:table:us-east-1:root:table/orders",
+            "tables-console:Query",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "tables-console:Query", Resource = "arn:aws:dynamodb:us-east-1:000000000000:table/orders" }"#,
+            "arn:aws:dynamodb:us-east-1:000000000000:table/orders",
+            "tables-console:Query",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "tables-console:Query", Resource = "arn:gamja:tables-console:us-east-1:root:table/orders" }"#,
+            "arn:gamja:tables-console:us-east-1:root:table/orders",
+            "tables-console:Query",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "tables-console:Split", Resource = "arn:gamja:tables-console:::table/orders" }"#,
+            "arn:gamja:tables-console:::table/orders",
+            "tables-console:Split",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "gamjavector:HybridSearch", Resource = "arn:gamja:table:us-east-1:root:table/embeddings" }"#,
+            "arn:gamja:table:us-east-1:root:table/embeddings",
+            "gamjavector:HybridSearch",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "dynamodb:GetItem", Resource = "arn:gamja:table:us-east-1:root:table/orders" }"#,
+            "arn:gamja:table:us-east-1:root:table/orders",
+            "dynamodb:GetItem",
+        ),
+        // Audited cross-member actions whose handlers read/mutate bucket or table data without
+        // an s3/dynamodb/gamjavector check (on both "*" and their own service ARNs).
+        (
+            r#"{ Effect = "Allow", Action = "storage:AutoRagManage", Resource = "*" }"#,
+            "*",
+            "storage:AutoRagManage",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "storage:AutoRagManage", Resource = "arn:gamja:storage:::autorag/p1" }"#,
+            "arn:gamja:storage:::autorag/p1",
+            "storage:AutoRagManage",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "storage:ProjectionManage", Resource = "*" }"#,
+            "*",
+            "storage:ProjectionManage",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "storage:ProjectionManage", Resource = "arn:gamja:storage:::projection/p1" }"#,
+            "arn:gamja:storage:::projection/p1",
+            "storage:ProjectionManage",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "storage:IlmPut", Resource = "*" }"#,
+            "*",
+            "storage:IlmPut",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "shield:WormRestore", Resource = "*" }"#,
+            "*",
+            "shield:WormRestore",
+        ),
+        (
+            r#"{ Effect = "Allow", Action = "shield:WormSeal", Resource = "*" }"#,
+            "*",
+            "shield:WormSeal",
+        ),
+    ] {
+        match lower_policy(stmt) {
+            Err(EngineError::PlanErrors(errs)) => assert!(
+                errs.contains(&PlanError::BranchPolicyTargetAmbiguous {
+                    addr: bad_policy_addr.clone(),
+                    resource: expected_res.to_owned(),
+                    action: expected_action.to_owned(),
+                }),
+                "stmt `{stmt}` expected BranchPolicyTargetAmbiguous({expected_res}, {expected_action}), got {errs:?}"
+            ),
+            other => panic!("expected PlanErrors for `{stmt}`, got {other:?}"),
+        }
+    }
+
+    // 2. Exact member ref with tables-console action is refused as BranchPolicyActionUnsupported.
+    match lower_policy(
+        r#"{ Effect = "Allow", Action = "tables-console:Query", Resource = "ref:table.orders" }"#,
+    ) {
+        Err(EngineError::PlanErrors(errs)) => assert!(
+            errs.contains(&PlanError::BranchPolicyActionUnsupported {
+                addr: bad_policy_addr.clone(),
+                target: ResourceAddr::new(ResourceKind::Table, "orders"),
+                action: "tables-console:Query".into(),
+            }),
+            "expected BranchPolicyActionUnsupported for tables-console:Query on ref:table.orders, got {errs:?}"
+        ),
+        other => panic!(
+            "expected PlanErrors for tables-console:Query on ref:table.orders, got {other:?}"
+        ),
+    }
+
+    // 3. NotAction excluding only dynamodb/gamjavector/vector still leaves tables-console:* open.
+    match lower_policy(
+        r#"{ Effect = "Allow", NotAction = ["s3:*", "dynamodb:*", "gamjavector:*", "vector:*"], Resource = "*" }"#,
+    ) {
+        Err(EngineError::PlanErrors(errs)) => assert!(
+            errs.iter().any(|e| matches!(
+                e,
+                PlanError::BranchPolicyUnrepresentable { addr, .. } if *addr == bad_policy_addr
+            )),
+            "expected BranchPolicyUnrepresentable for NotAction leaving tables-console open, got {errs:?}"
+        ),
+        other => panic!("expected PlanErrors for NotAction bypass, got {other:?}"),
+    }
+
+    // 4. Legitimate non-member wildcard policies remain allowed without gamja:BranchId.
+    for safe_stmt in [
+        r#"{ Effect = "Allow", Action = "sqs:SendMessage", Resource = "*" }"#,
+        r#"{ Effect = "Allow", Action = "branch:GetBranch", Resource = "*" }"#,
+        r#"{ Effect = "Allow", Action = "webdav:Read", Resource = "*" }"#,
+        r#"{ Effect = "Allow", Action = "rag:GetEmbeddingProvider", Resource = "*" }"#,
+        r#"{ Effect = "Allow", Action = "volumes:Get", Resource = "*" }"#,
+        r#"{ Effect = "Allow", Action = "gamja:InspectPlatformTable", Resource = "*" }"#,
+        r#"{ Effect = "Allow", Action = "replication:Status", Resource = "*" }"#,
+    ] {
+        let graph = lower_policy(safe_stmt)
+            .unwrap_or_else(|e| panic!("safe stmt `{safe_stmt}` must still pass: {e:?}"));
+        let node = graph.nodes().get(&bad_policy_addr).unwrap();
+        assert!(
+            !node.desired.to_string().contains("gamja:BranchId"),
+            "safe stmt `{safe_stmt}` must not inject gamja:BranchId"
+        );
+    }
+}

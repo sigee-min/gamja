@@ -592,6 +592,7 @@ async fn gateway_enforces_exact_member_branch_identity_for_s3_and_table() -> Tes
                     name: name.into(),
                     as_of: AsOfPoint::Latest,
                     members,
+                    creation_token: Some(format!("branch-authz-{name}")),
                 },
             )
             .map_err(|e| format!("create stack {name}: {e:?}").into())
