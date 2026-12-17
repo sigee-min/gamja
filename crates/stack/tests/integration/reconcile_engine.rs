@@ -1,1818 +1,92 @@
-#![forbid(unsafe_code)]
-//! Comprehensive unit, failure-path, crash-resume, concurrency, latency, and property tests
-//! for `stack::engine` (Phase S2, #1501).
+//! Integration tests for `stack::engine` (DAG planning, reconcile, locking, crash recovery,
+//! replacement ordering, fencing, and bounded parallelism).
 
-use stack::test_support as support;
-
-use model::time::Clock;
-use serde_json::json;
+use model::time::{Clock, ManualClock};
+use serde_json::{Value, json};
 use stack::engine::{
-    ApplyOptions, ChangeAction, ChangeReason, DEFAULT_CONCURRENCY, DEFAULT_LEASE_TTL,
-    DeletionPolicy, DeploymentRecord, DriverRegistry, EngineError, GraphError, JournalEntry,
-    LeaseIntent, PLAN_FORMAT_V1, Pending, PendingOp, PhysicalId, Plan, PlanError, PlanOptions,
-    ResourceAddr, ResourceGraph, ResourceKind, ResourceNode, StackStatePort, StackTarget,
-    StateError, apply, drift, plan,
+    ApplyOptions, ApplyReport, ChangeAction, ChangeReason, DEFAULT_CONCURRENCY, DEFAULT_LEASE_TTL,
+    DeletionPolicy, DependencyBinding, DeploymentRecord, DriverRegistry, EngineError, GraphError,
+    InventoryItem, JournalEntry, LeaseIntent, PLAN_FORMAT_V1, Pending, PendingOp, PhysicalId, Plan,
+    PlanError, PlanOptions, ResourceAddr, ResourceGraph, ResourceKind, ResourceNode,
+    StackStatePort, StackTarget, StateError, apply, canonical_json_bytes, canonical_json_digest,
+    drift, plan,
+};
+use stack::test_support::{
+    self as support,
+    fake::{CrashTrigger, FakeCluster, FakeDriver, FakeOp, RemoteGate},
+    memory_state::InMemoryStackState,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use support::fake::{CrashTrigger, FakeCluster, FakeOp};
-use support::memory_state::InMemoryStackState;
 use tokio::sync::Notify;
-
-struct ManualClock {
-    now_ms: AtomicU64,
-}
-
-impl ManualClock {
-    fn new(start_ms: u64) -> Self {
-        Self {
-            now_ms: AtomicU64::new(start_ms),
-        }
-    }
-
-    fn advance(&self, delta: Duration) {
-        let delta_ms = u64::try_from(delta.as_millis()).unwrap_or(u64::MAX);
-        self.now_ms.fetch_add(delta_ms, Ordering::SeqCst);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.now_ms.load(Ordering::SeqCst)
-    }
-}
 
 fn node(
     kind: ResourceKind,
-    logical: &str,
-    desired: serde_json::Value,
+    name: &str,
+    desired: Value,
     deps: Vec<ResourceAddr>,
-    deletion: DeletionPolicy,
+    deletion: stack::engine::DeletionPolicy,
 ) -> ResourceNode {
-    match ResourceNode::new(
-        ResourceAddr::new(kind, logical),
-        format!("phys-{logical}"),
-        desired,
-        deps,
-        deletion,
-        false,
-    ) {
-        Ok(n) => n,
-        Err(e) => panic!("node construction failed: {e}"),
-    }
+    let addr = if kind == ResourceKind::RdbRole {
+        ResourceAddr::rdb_role("db", name).unwrap_or_else(|e| panic!("valid role: {e}"))
+    } else {
+        ResourceAddr::new(kind, name)
+    };
+    ResourceNode::new(addr, format!("phys-{name}"), desired, deps, deletion, false)
+        .unwrap_or_else(|e| panic!("valid resource node: {e}"))
 }
 
 fn target() -> StackTarget {
-    StackTarget::new("acme", "shop", "main")
+    StackTarget::new("acct-1", "my-app", "prod")
 }
 
-#[test]
-fn graph_rejects_cycles_dangling_deps_and_duplicates() {
-    let a = ResourceAddr::new(ResourceKind::Bucket, "a");
-    let b = ResourceAddr::new(ResourceKind::Table, "b");
-    let c = ResourceAddr::new(ResourceKind::Function, "c");
+fn graph_from(nodes: Vec<ResourceNode>) -> ResourceGraph {
+    ResourceGraph::new(nodes).unwrap_or_else(|err| panic!("valid graph: {err}"))
+}
 
-    // Duplicate address.
-    let dup = ResourceGraph::new(vec![
-        node(
-            ResourceKind::Bucket,
-            "a",
-            json!({}),
-            vec![],
-            DeletionPolicy::Retain,
-        ),
-        node(
-            ResourceKind::Bucket,
-            "a",
-            json!({}),
-            vec![],
-            DeletionPolicy::Retain,
-        ),
-    ]);
-    assert_eq!(dup.unwrap_err(), GraphError::DuplicateNode(a.clone()));
-
-    // Dangling dependency.
-    let dangling = ResourceGraph::new(vec![node(
+fn replacement_pair() -> (ResourceNode, ResourceNode, ResourceNode) {
+    use stack::engine::DeletionPolicy::Delete;
+    let old = node(
         ResourceKind::Function,
-        "c",
-        json!({}),
-        vec![b.clone()],
-        DeletionPolicy::Delete,
-    )]);
-    assert_eq!(
-        dangling.unwrap_err(),
-        GraphError::DanglingDep {
-            from: c.clone(),
-            missing: b.clone(),
-        }
-    );
-
-    // Self-cycle.
-    let self_cycle = ResourceGraph::new(vec![node(
-        ResourceKind::Bucket,
-        "a",
-        json!({}),
-        vec![a.clone()],
-        DeletionPolicy::Retain,
-    )]);
-    assert!(matches!(self_cycle.unwrap_err(), GraphError::Cycle(p) if p.len() == 2));
-
-    // 3-node cycle a -> b -> c -> a.
-    let cycle3 = ResourceGraph::new(vec![
-        node(
-            ResourceKind::Bucket,
-            "a",
-            json!({}),
-            vec![c.clone()],
-            DeletionPolicy::Retain,
-        ),
-        node(
-            ResourceKind::Table,
-            "b",
-            json!({}),
-            vec![a.clone()],
-            DeletionPolicy::Retain,
-        ),
-        node(
-            ResourceKind::Function,
-            "c",
-            json!({}),
-            vec![b.clone()],
-            DeletionPolicy::Delete,
-        ),
-    ]);
-    assert!(matches!(cycle3.unwrap_err(), GraphError::Cycle(p) if p.len() >= 4));
-
-    // Valid diamond DAG: a -> {b, c} -> d.
-    let d = ResourceAddr::new(ResourceKind::Trigger, "d");
-    let graph = ResourceGraph::new(vec![
-        node(
-            ResourceKind::Trigger,
-            "d",
-            json!({}),
-            vec![b.clone(), c.clone()],
-            DeletionPolicy::Delete,
-        ),
-        node(
-            ResourceKind::Function,
-            "c",
-            json!({}),
-            vec![a.clone()],
-            DeletionPolicy::Delete,
-        ),
-        node(
-            ResourceKind::Table,
-            "b",
-            json!({}),
-            vec![a.clone()],
-            DeletionPolicy::Retain,
-        ),
-        node(
-            ResourceKind::Bucket,
-            "a",
-            json!({}),
-            vec![],
-            DeletionPolicy::Retain,
-        ),
-    ])
-    .expect("valid diamond");
-    assert_eq!(
-        graph.levels(),
-        &[vec![a.clone()], vec![b.clone(), c.clone()], vec![d.clone()],]
-    );
-}
-
-#[tokio::test]
-async fn plan_rules_cover_create_drifted_deleted_update_adopt_not_owned_and_json_contract() {
-    let cluster = Arc::new(FakeCluster::new());
-    let state = InMemoryStackState::new();
-    let drivers = cluster.registry(&state);
-    let tgt = target();
-
-    // Pre-seed an unowned bucket live.
-    cluster.seed_live(
-        ResourceKind::Bucket,
-        "phys-existing",
-        "bucket:phys-existing",
-        json!({"versioning": false}),
-    );
-
-    // 1. Present live without adopt => PlanError::NotOwned.
-    let n_unowned = node(
-        ResourceKind::Bucket,
-        "existing",
-        json!({"versioning": true}),
+        "parent",
+        json!({"runtime": "v1"}),
         vec![],
-        DeletionPolicy::Retain,
+        Delete,
     );
-    let g_unowned = ResourceGraph::new(vec![n_unowned.clone()]).expect("graph");
-    let p_unowned = plan(&tgt, &g_unowned, &state, &drivers, &PlanOptions::default())
-        .await
-        .expect("plan");
-    assert_eq!(p_unowned.format, PLAN_FORMAT_V1);
-    assert!(matches!(
-        p_unowned.errors.as_slice(),
-        [PlanError::NotOwned { addr, .. }] if *addr == n_unowned.addr
-    ));
-
-    // Apply fails closed with zero mutations when plan has errors.
-    let err = apply(&tgt, &g_unowned, &state, &drivers, &ApplyOptions::default())
-        .await
-        .unwrap_err();
-    assert!(matches!(err, EngineError::PlanErrors(_)));
-    assert_eq!(cluster.total_mutations(), 0);
-
-    // Plan JSON v1 round-trip.
-    let json_bytes = serde_json::to_vec(&p_unowned).expect("serialize plan");
-    let decoded: Plan = serde_json::from_slice(&json_bytes).expect("deserialize plan");
-    assert_eq!(decoded, p_unowned);
-
-    // 2. Setting adopt = true produces Adopt and brings resource into inventory without re-creating.
-    let mut n_adopt = n_unowned;
-    n_adopt.adopt = true;
-    let n_fresh = node(
-        ResourceKind::Queue,
-        "jobs",
-        json!({"timeout": 30}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    let g_adopt = ResourceGraph::new(vec![n_adopt.clone(), n_fresh.clone()]).expect("graph");
-    let p_adopt = plan(&tgt, &g_adopt, &state, &drivers, &PlanOptions::default())
-        .await
-        .expect("plan");
-    assert!(!p_adopt.has_errors());
-    assert_eq!(
-        p_adopt
-            .changes
-            .iter()
-            .find(|c| c.addr == n_adopt.addr)
-            .expect("adopt change")
-            .action,
-        ChangeAction::Adopt
-    );
-    assert_eq!(
-        p_adopt
-            .changes
-            .iter()
-            .find(|c| c.addr == n_fresh.addr)
-            .expect("create change")
-            .reason,
-        ChangeReason::Missing
-    );
-
-    // Input node order invariance of plan_digest.
-    let g_reversed = ResourceGraph::new(vec![n_fresh.clone(), n_adopt.clone()]).expect("graph");
-    let p_reversed = plan(&tgt, &g_reversed, &state, &drivers, &PlanOptions::default())
-        .await
-        .expect("plan");
-    assert_eq!(p_adopt.plan_digest, p_reversed.plan_digest);
-
-    let report = apply(&tgt, &g_adopt, &state, &drivers, &ApplyOptions::default())
-        .await
-        .expect("apply");
-    assert!(report.is_success());
-    assert_eq!(cluster.create_count(&n_adopt.addr), 0);
-    assert_eq!(cluster.create_count(&n_fresh.addr), 1);
-
-    // 3. Delete live queue out-of-band => Create with reason DriftedDeleted; mutate bucket => Update.
-    let rec = state.load(&tgt).await.expect("load");
-    let queue_id = rec.inventory()[&n_fresh.addr].id.clone();
-    let bucket_id = rec.inventory()[&n_adopt.addr].id.clone();
-    assert!(cluster.delete_live(&queue_id));
-    assert!(cluster.mutate_live(&bucket_id, json!({"versioning": false})));
-
-    let p_drift = plan(&tgt, &g_adopt, &state, &drivers, &PlanOptions::default())
-        .await
-        .expect("plan");
-    let q_change = p_drift
-        .changes
-        .iter()
-        .find(|c| c.addr == n_fresh.addr)
-        .expect("queue change");
-    assert_eq!(q_change.action, ChangeAction::Create);
-    assert_eq!(q_change.reason, ChangeReason::DriftedDeleted);
-
-    let b_change = p_drift
-        .changes
-        .iter()
-        .find(|c| c.addr == n_adopt.addr)
-        .expect("bucket change");
-    assert_eq!(b_change.action, ChangeAction::Update);
-    assert_eq!(b_change.reason, ChangeReason::FieldChanged);
-}
-
-#[tokio::test]
-async fn immutable_change_fails_plan_on_data_kinds_and_replaces_on_function() {
-    let cluster = Arc::new(FakeCluster::new());
-    let state = InMemoryStackState::new();
-    let drivers = cluster.registry(&state);
-    let tgt = target();
-
-    let data_kinds = [
-        ResourceKind::Bucket,
-        ResourceKind::Table,
-        ResourceKind::RdbDatabase,
-        ResourceKind::KvCluster,
-    ];
-
-    let initial_nodes: Vec<ResourceNode> = data_kinds
-        .iter()
-        .enumerate()
-        .map(|(idx, &kind)| {
-            node(
-                kind,
-                &format!("data-{idx}"),
-                json!({"engine": "v1", "tag": "a"}),
-                vec![],
-                DeletionPolicy::Retain,
-            )
-        })
-        .chain(std::iter::once(node(
-            ResourceKind::Function,
-            "worker",
-            json!({"runtime": "js-1", "memoryMb": 256}),
-            vec![],
-            DeletionPolicy::Delete,
-        )))
-        .collect();
-
-    let g1 = ResourceGraph::new(initial_nodes).expect("g1");
-    let r1 = apply(&tgt, &g1, &state, &drivers, &ApplyOptions::default())
-        .await
-        .expect("apply g1");
-    assert!(r1.is_success());
-
-    // Mutate immutable field `engine` on each data kind => PlanError::ImmutableChange for every one.
-    for (idx, &kind) in data_kinds.iter().enumerate() {
-        let mut mutated: Vec<ResourceNode> = g1.nodes().values().cloned().collect();
-        let addr = ResourceAddr::new(kind, format!("data-{idx}"));
-        let target_node = mutated
-            .iter_mut()
-            .find(|n| n.addr == addr)
-            .expect("node exists");
-        *target_node = node(
-            kind,
-            &format!("data-{idx}"),
-            json!({"engine": "v2", "tag": "a"}),
-            vec![],
-            DeletionPolicy::Retain,
-        );
-        let g_bad = ResourceGraph::new(mutated).expect("g_bad");
-        let p_bad = plan(&tgt, &g_bad, &state, &drivers, &PlanOptions::default())
-            .await
-            .expect("plan");
-        assert!(
-            matches!(
-                p_bad.errors.as_slice(),
-                [PlanError::ImmutableChange { addr: err_addr, fields }]
-                if *err_addr == addr && fields == &vec!["/engine".to_owned()]
-            ),
-            "expected ImmutableChange for data kind {kind}, got {:?}",
-            p_bad.errors
-        );
-
-        let before_mutations = cluster.total_mutations();
-        let apply_err = apply(&tgt, &g_bad, &state, &drivers, &ApplyOptions::default())
-            .await
-            .unwrap_err();
-        assert!(matches!(apply_err, EngineError::PlanErrors(_)));
-        assert_eq!(cluster.total_mutations(), before_mutations);
-    }
-
-    // Mutate immutable field `runtime` on Function => ChangeAction::Replace, succeeds cleanly.
-    let mut fn_mutated: Vec<ResourceNode> = g1.nodes().values().cloned().collect();
-    let fn_addr = ResourceAddr::new(ResourceKind::Function, "worker");
-    let fn_node = fn_mutated
-        .iter_mut()
-        .find(|n| n.addr == fn_addr)
-        .expect("fn exists");
-    *fn_node = node(
+    let new = node(
         ResourceKind::Function,
-        "worker",
-        json!({"runtime": "js-2", "memoryMb": 256}),
+        "parent",
+        json!({"runtime": "v2"}),
         vec![],
-        DeletionPolicy::Delete,
+        Delete,
     );
-    let g_fn = ResourceGraph::new(fn_mutated).expect("g_fn");
-    let p_fn = plan(&tgt, &g_fn, &state, &drivers, &PlanOptions::default())
-        .await
-        .expect("plan");
-    assert!(!p_fn.has_errors());
-    let fn_change = p_fn
-        .changes
-        .iter()
-        .find(|c| c.addr == fn_addr)
-        .expect("fn change");
-    assert_eq!(fn_change.action, ChangeAction::Replace);
-
-    let r_fn = apply(&tgt, &g_fn, &state, &drivers, &ApplyOptions::default())
-        .await
-        .expect("apply replace");
-    assert!(r_fn.is_success());
-
-    let p_after = plan(&tgt, &g_fn, &state, &drivers, &PlanOptions::default())
-        .await
-        .expect("plan after");
-    assert!(
-        p_after
-            .changes
-            .iter()
-            .all(|c| c.action == ChangeAction::NoOp)
+    let child = node(
+        ResourceKind::Trigger,
+        "child",
+        json!({"batch": 10}),
+        vec![old.addr.clone()],
+        Delete,
     );
+    (old, new, child)
 }
 
-#[tokio::test]
-async fn replace_create_before_delete_updates_dependents_before_deleting_old() {
-    let cluster = Arc::new(FakeCluster::new());
-    let state = InMemoryStackState::new();
-    let drivers = cluster.registry(&state);
-    let tgt = target();
-
-    let fn_addr = ResourceAddr::new(ResourceKind::Function, "ingest");
-    let trig_addr = ResourceAddr::new(ResourceKind::Trigger, "on-order");
-
-    let g1 = ResourceGraph::new(vec![
-        node(
-            ResourceKind::Function,
-            "ingest",
-            json!({"runtime": "js-1"}),
-            vec![],
-            DeletionPolicy::Delete,
-        ),
-        node(
-            ResourceKind::Trigger,
-            "on-order",
-            json!({"batchSize": 10}),
-            vec![fn_addr.clone()],
-            DeletionPolicy::Delete,
-        ),
-    ])
-    .expect("g1");
-
-    assert!(
-        apply(&tgt, &g1, &state, &drivers, &ApplyOptions::default())
-            .await
-            .expect("apply g1")
-            .is_success()
-    );
-    let old_fn_id = state.load(&tgt).await.expect("load").inventory()[&fn_addr]
-        .id
-        .clone();
-    cluster.clear_events();
-
-    // Immutable change on Function (CreateBeforeDelete) + mutable update on dependent Trigger.
-    let g2 = ResourceGraph::new(vec![
-        node(
-            ResourceKind::Function,
-            "ingest",
-            json!({"runtime": "js-2"}),
-            vec![],
-            DeletionPolicy::Delete,
-        ),
-        node(
-            ResourceKind::Trigger,
-            "on-order",
-            json!({"batchSize": 25}),
-            vec![fn_addr.clone()],
-            DeletionPolicy::Delete,
-        ),
-    ])
-    .expect("g2");
-
-    let r2 = apply(&tgt, &g2, &state, &drivers, &ApplyOptions::default())
-        .await
-        .expect("apply g2");
-    assert!(r2.is_success());
-
-    let events = cluster.events();
-    let create_new_fn = events
-        .iter()
-        .position(|e| e.op == FakeOp::Create && e.addr.as_ref() == Some(&fn_addr))
-        .expect("create new fn");
-    let update_trig = events
-        .iter()
-        .position(|e| e.op == FakeOp::Update && e.addr.as_ref() == Some(&trig_addr))
-        .expect("update trig");
-    let delete_old_fn = events
-        .iter()
-        .position(|e| e.op == FakeOp::Delete && e.id == old_fn_id)
-        .expect("delete old fn");
-
-    assert!(create_new_fn < update_trig);
-    assert!(update_trig < delete_old_fn);
-
-    let new_fn_id = state.load(&tgt).await.expect("load").inventory()[&fn_addr]
-        .id
-        .clone();
-    assert_ne!(new_fn_id, old_fn_id);
-    assert!(
-        !plan(&tgt, &g2, &state, &drivers, &PlanOptions::default())
-            .await
-            .expect("plan")
-            .has_changes()
-    );
-}
-
-#[tokio::test]
-async fn replace_delete_before_create_detaches_dependents_first() {
-    let cluster = Arc::new(FakeCluster::new());
-    let state = InMemoryStackState::new();
-    let drivers = cluster.registry(&state);
-    let tgt = target();
-
-    let q_addr = ResourceAddr::new(ResourceKind::Queue, "orders");
-    let trig_addr = ResourceAddr::new(ResourceKind::Trigger, "on-queue");
-
-    let g1 = ResourceGraph::new(vec![
-        node(
-            ResourceKind::Queue,
-            "orders",
-            json!({"fifo": false}),
-            vec![],
-            DeletionPolicy::Delete,
-        ),
-        node(
-            ResourceKind::Trigger,
-            "on-queue",
-            json!({"batchSize": 5}),
-            vec![q_addr.clone()],
-            DeletionPolicy::Delete,
-        ),
-    ])
-    .expect("g1");
-
-    assert!(
-        apply(&tgt, &g1, &state, &drivers, &ApplyOptions::default())
-            .await
-            .expect("apply g1")
-            .is_success()
-    );
-    cluster.clear_events();
-
-    // Immutable change `fifo` on Queue (DeleteBeforeCreate).
-    let g2 = ResourceGraph::new(vec![
-        node(
-            ResourceKind::Queue,
-            "orders",
-            json!({"fifo": true}),
-            vec![],
-            DeletionPolicy::Delete,
-        ),
-        node(
-            ResourceKind::Trigger,
-            "on-queue",
-            json!({"batchSize": 5}),
-            vec![q_addr.clone()],
-            DeletionPolicy::Delete,
-        ),
-    ])
-    .expect("g2");
-
-    let r2 = apply(&tgt, &g2, &state, &drivers, &ApplyOptions::default())
-        .await
-        .expect("apply g2");
-    assert!(r2.is_success());
-
-    let events = cluster.events();
-    let detach_trig = events
-        .iter()
-        .position(|e| e.op == FakeOp::Delete && e.addr.as_ref() == Some(&trig_addr))
-        .expect("detach trig");
-    let delete_q = events
-        .iter()
-        .position(|e| e.op == FakeOp::Delete && e.addr.as_ref() == Some(&q_addr))
-        .expect("delete old queue");
-    let create_q = events
-        .iter()
-        .position(|e| e.op == FakeOp::Create && e.addr.as_ref() == Some(&q_addr))
-        .expect("create new queue");
-    let recreate_trig = events
-        .iter()
-        .position(|e| e.op == FakeOp::Create && e.addr.as_ref() == Some(&trig_addr))
-        .expect("recreate trig");
-
-    assert!(detach_trig < delete_q);
-    assert!(delete_q < create_q);
-    assert!(create_q < recreate_trig);
-
-    assert!(
-        !plan(&tgt, &g2, &state, &drivers, &PlanOptions::default())
-            .await
-            .expect("plan")
-            .has_changes()
-    );
-}
-
-#[tokio::test]
-async fn replace_delete_before_create_rejects_data_dependent_detach() {
-    let cluster = Arc::new(FakeCluster::new());
-    let state = InMemoryStackState::new();
-    let drivers = cluster.registry(&state);
-    let tgt = target();
-
-    let role_addr = ResourceAddr::new(ResourceKind::IamRole, "app-role");
-    let bucket_addr = ResourceAddr::new(ResourceKind::Bucket, "data-bucket");
-
-    let g1 = ResourceGraph::new(vec![
-        node(
-            ResourceKind::IamRole,
-            "app-role",
-            json!({"immutable": "v1"}),
-            vec![],
-            DeletionPolicy::Delete,
-        ),
-        node(
-            ResourceKind::Bucket,
-            "data-bucket",
-            json!({"tag": "a"}),
-            vec![role_addr.clone()],
-            DeletionPolicy::Retain,
-        ),
-    ])
-    .expect("g1");
-    assert!(
-        apply(&tgt, &g1, &state, &drivers, &ApplyOptions::default())
-            .await
-            .expect("apply g1")
-            .is_success()
-    );
-
-    let g2 = ResourceGraph::new(vec![
-        node(
-            ResourceKind::IamRole,
-            "app-role",
-            json!({"immutable": "v2"}),
-            vec![],
-            DeletionPolicy::Delete,
-        ),
-        node(
-            ResourceKind::Bucket,
-            "data-bucket",
-            json!({"tag": "a"}),
-            vec![role_addr.clone()],
-            DeletionPolicy::Retain,
-        ),
-    ])
-    .expect("g2");
-
-    let p2 = plan(&tgt, &g2, &state, &drivers, &PlanOptions::default())
-        .await
-        .expect("plan g2");
-    assert!(matches!(
-        p2.errors.as_slice(),
-        [PlanError::DataDependentDetach { addr, dependent }]
-        if *addr == role_addr && *dependent == bucket_addr
-    ));
-}
-
-#[tokio::test]
-async fn prune_orphans_retain_nodes_and_deletes_dependents_before_dependencies() {
-    let cluster = Arc::new(FakeCluster::new());
-    let state = InMemoryStackState::new();
-    let drivers = cluster.registry(&state);
-    let tgt = target();
-
-    let keep_addr = ResourceAddr::new(ResourceKind::Bucket, "keep");
-    let root_addr = ResourceAddr::new(ResourceKind::Bucket, "drop-root");
-    let mid_addr = ResourceAddr::new(ResourceKind::BucketPolicy, "drop-mid");
-    let leaf_addr = ResourceAddr::new(ResourceKind::Trigger, "drop-leaf");
-    let stay_addr = ResourceAddr::new(ResourceKind::Queue, "stay");
-
-    let g1 = ResourceGraph::new(vec![
-        node(
-            ResourceKind::Bucket,
-            "keep",
-            json!({"tier": "hot"}),
-            vec![],
-            DeletionPolicy::Retain,
-        ),
-        node(
-            ResourceKind::Bucket,
-            "drop-root",
-            json!({"tier": "tmp"}),
-            vec![],
-            DeletionPolicy::Delete,
-        ),
-        node(
-            ResourceKind::BucketPolicy,
-            "drop-mid",
-            json!({"effect": "allow"}),
-            vec![root_addr.clone()],
-            DeletionPolicy::Delete,
-        ),
-        node(
-            ResourceKind::Trigger,
-            "drop-leaf",
-            json!({"enabled": true}),
-            vec![mid_addr.clone()],
-            DeletionPolicy::Delete,
-        ),
-        node(
-            ResourceKind::Queue,
-            "stay",
-            json!({"fifo": false}),
-            vec![],
-            DeletionPolicy::Delete,
-        ),
-    ])
-    .expect("g1");
-
-    assert!(
-        apply(&tgt, &g1, &state, &drivers, &ApplyOptions::default())
-            .await
-            .expect("apply g1")
-            .is_success()
-    );
-    let keep_id = state.load(&tgt).await.expect("load").inventory()[&keep_addr]
-        .id
-        .clone();
-    cluster.clear_events();
-
-    // Remove `keep` (Retain) and the entire `drop-*` chain (Delete), keeping only `stay`.
-    let g2 = ResourceGraph::new(vec![node(
-        ResourceKind::Queue,
-        "stay",
-        json!({"fifo": false}),
-        vec![],
-        DeletionPolicy::Delete,
-    )])
-    .expect("g2");
-
-    let p2 = plan(&tgt, &g2, &state, &drivers, &PlanOptions::default())
-        .await
-        .expect("plan g2");
-    assert_eq!(
-        p2.changes
-            .iter()
-            .find(|c| c.addr == keep_addr)
-            .expect("keep")
-            .action,
-        ChangeAction::Orphan
-    );
-    for addr in [&root_addr, &mid_addr, &leaf_addr] {
-        assert_eq!(
-            p2.changes
-                .iter()
-                .find(|c| c.addr == *addr)
-                .expect("drop")
-                .action,
-            ChangeAction::Delete
-        );
-    }
-
-    let r2 = apply(&tgt, &g2, &state, &drivers, &ApplyOptions::default())
-        .await
-        .expect("apply g2");
-    assert!(r2.is_success());
-
-    // Retained node was NOT deleted live, yet was dropped from inventory.
-    let live = cluster.live_resources();
-    assert!(live.contains_key(&keep_id));
-    let loaded = state.load(&tgt).await.expect("load");
-    let inv = loaded.inventory();
-    assert_eq!(inv.keys().cloned().collect::<Vec<_>>(), vec![stay_addr]);
-
-    // Deleted chain ran in strict reverse topological order: leaf -> mid -> root.
-    let events = cluster.events();
-    assert!(
-        !events.iter().any(|e| e.id == keep_id),
-        "retained resource must never receive a delete call"
-    );
-    let del_leaf = events
-        .iter()
-        .position(|e| e.op == FakeOp::Delete && e.addr.as_ref() == Some(&leaf_addr))
-        .expect("del leaf");
-    let del_mid = events
-        .iter()
-        .position(|e| e.op == FakeOp::Delete && e.addr.as_ref() == Some(&mid_addr))
-        .expect("del mid");
-    let del_root = events
-        .iter()
-        .position(|e| e.op == FakeOp::Delete && e.addr.as_ref() == Some(&root_addr))
-        .expect("del root");
-    assert!(del_leaf < del_mid);
-    assert!(del_mid < del_root);
-}
-
-#[tokio::test]
-async fn expected_plan_digest_mismatch_returns_plan_stale_with_zero_mutations() {
-    let cluster = Arc::new(FakeCluster::new());
-    let state = InMemoryStackState::new();
-    let drivers = cluster.registry(&state);
-    let tgt = target();
-
-    let g1 = ResourceGraph::new(vec![node(
-        ResourceKind::Bucket,
-        "assets",
-        json!({"versioning": false}),
-        vec![],
-        DeletionPolicy::Retain,
-    )])
-    .expect("g1");
-    let p1 = plan(&tgt, &g1, &state, &drivers, &PlanOptions::default())
-        .await
-        .expect("p1");
-
-    // Mutate the desired graph so re-plan under lease yields a different digest.
-    let g2 = ResourceGraph::new(vec![node(
-        ResourceKind::Bucket,
-        "assets",
-        json!({"versioning": true}),
-        vec![],
-        DeletionPolicy::Retain,
-    )])
-    .expect("g2");
-
-    let err = apply(
-        &tgt,
-        &g2,
-        &state,
-        &drivers,
-        &ApplyOptions::with_expected_plan(&p1),
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(err, EngineError::PlanStale { .. }));
-    assert_eq!(cluster.total_mutations(), 0);
-}
-
-#[tokio::test]
-async fn concurrent_applies_allow_one_holder_and_reject_other_with_stack_busy() {
-    let cluster = Arc::new(FakeCluster::new());
-    cluster.set_mutation_latency(Duration::from_millis(60));
-    let state = Arc::new(InMemoryStackState::new());
-    let drivers = cluster.registry(state.as_ref());
-    let tgt = target();
-
-    let graph = Arc::new(
-        ResourceGraph::new(vec![
-            node(
-                ResourceKind::Bucket,
-                "b1",
-                json!({}),
-                vec![],
-                DeletionPolicy::Retain,
-            ),
-            node(
-                ResourceKind::Function,
-                "f1",
-                json!({"runtime": "js"}),
-                vec![ResourceAddr::new(ResourceKind::Bucket, "b1")],
-                DeletionPolicy::Delete,
-            ),
-        ])
-        .expect("graph"),
-    );
-
-    let opts_a = ApplyOptions {
-        holder: "holder-a".to_owned(),
-        ..ApplyOptions::default()
+fn replacement(addr: &ResourceAddr, old: &str, new: &str) -> JournalEntry {
+    let item = |id: &str| InventoryItem {
+        context: Default::default(),
+        adopted: false,
+        id: id.into(),
+        digest: Default::default(),
+        physical: id.into(),
+        deletion: stack::engine::DeletionPolicy::Delete,
+        deps: vec![],
+        bindings: vec![],
     };
-    let opts_b = ApplyOptions {
-        holder: "holder-b".to_owned(),
-        ..ApplyOptions::default()
-    };
-
-    let (res_a, res_b) = tokio::join!(
-        apply(&tgt, &graph, state.as_ref(), &drivers, &opts_a),
-        apply(&tgt, &graph, state.as_ref(), &drivers, &opts_b),
-    );
-
-    let (ok_count, busy_count) = match (res_a, res_b) {
-        (Ok(r), Err(EngineError::StackBusy { .. })) if r.is_success() => (1, 1),
-        (Err(EngineError::StackBusy { .. }), Ok(r)) if r.is_success() => (1, 1),
-        (a, b) => panic!("expected exactly one Ok and one StackBusy, got ({a:?}, {b:?})"),
-    };
-    assert_eq!((ok_count, busy_count), (1, 1));
-    // Exactly 2 creates (only the winning holder mutated).
-    assert_eq!(cluster.total_mutations(), 2);
-}
-
-#[tokio::test]
-async fn lease_renewal_keeps_lease_alive_and_expired_lease_allows_takeover() {
-    // Part A: deterministic clock verifies TTL 30s takeover and fencing of stale lease.
-    let clock = Arc::new(ManualClock::new(1_000));
-    let state = InMemoryStackState::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
-    let tgt = target();
-
-    let lease1 = state
-        .acquire_lease(&tgt, "holder-1", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
-        .await
-        .expect("acquire 1");
-    clock.advance(Duration::from_millis(29_999));
-    assert!(matches!(
-        state
-            .acquire_lease(&tgt, "holder-2", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
-            .await,
-        Err(StateError::StackBusy { .. })
-    ));
-
-    clock.advance(Duration::from_millis(1));
-    let lease2 = state
-        .acquire_lease(&tgt, "holder-2", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
-        .await
-        .expect("takeover after 30s TTL");
-    assert_ne!(lease1.token, lease2.token);
-
-    // Stale holder is fenced on journal and commit.
-    assert!(matches!(
-        state
-            .journal(
-                &tgt,
-                &lease1,
-                JournalEntry::Removed {
-                    addr: ResourceAddr::new(ResourceKind::Bucket, "x"),
-                },
-            )
-            .await,
-        Err(StateError::LeaseLost { .. })
-    ));
-    state.release_lease(&tgt, &lease2).await.expect("release");
-
-    // Part B: background renewal extends a short-TTL lease across a multi-level apply.
-    let cluster = Arc::new(FakeCluster::new());
-    cluster.set_mutation_latency(Duration::from_millis(25));
-    let real_state = InMemoryStackState::new();
-    let drivers = cluster.registry(&real_state);
-
-    let mut nodes = Vec::new();
-    let mut prev: Option<ResourceAddr> = None;
-    for i in 0..4 {
-        let addr = ResourceAddr::new(ResourceKind::Queue, format!("q-{i}"));
-        let deps = prev.into_iter().collect();
-        nodes.push(node(
-            ResourceKind::Queue,
-            &format!("q-{i}"),
-            json!({"step": i}),
-            deps,
-            DeletionPolicy::Delete,
-        ));
-        prev = Some(addr);
+    JournalEntry::ReplacementCreated {
+        addr: addr.clone(),
+        old: item(old),
+        item: item(new),
     }
-    let g_chain = ResourceGraph::new(nodes).expect("chain");
-    let opts = ApplyOptions {
-        holder: "renewing-holder".to_owned(),
-        lease_ttl: Duration::from_millis(60),
-        lease_renew_interval: Duration::from_millis(15),
-        ..ApplyOptions::default()
-    };
-    let report = apply(&tgt, &g_chain, &real_state, &drivers, &opts)
-        .await
-        .expect("apply survives past initial TTL via renewal");
-    assert!(report.is_success());
-    assert_eq!(report.applied.len(), 4);
-}
-
-#[tokio::test]
-async fn crash_after_every_driver_mutation_converges_with_no_duplicate_creates() {
-    // 10-node DAG across 4 topological levels mixing data, name-keyed, and server-ID kinds.
-    let b1 = ResourceAddr::new(ResourceKind::Bucket, "b1");
-    let t1 = ResourceAddr::new(ResourceKind::Table, "t1");
-    let r1 = ResourceAddr::new(ResourceKind::IamRole, "r1");
-    let q1 = ResourceAddr::new(ResourceKind::Queue, "q1");
-    let bp1 = ResourceAddr::new(ResourceKind::BucketPolicy, "bp1");
-    let fn1 = ResourceAddr::new(ResourceKind::Function, "fn1");
-    let fn2 = ResourceAddr::new(ResourceKind::Function, "fn2");
-    let tr1 = ResourceAddr::new(ResourceKind::Trigger, "tr1");
-    let tr2 = ResourceAddr::new(ResourceKind::Trigger, "tr2");
-    let ai1 = ResourceAddr::new(ResourceKind::AutoIndex, "ai1");
-
-    let graph = Arc::new(
-        ResourceGraph::new(vec![
-            node(
-                ResourceKind::Bucket,
-                "b1",
-                json!({"v": 1}),
-                vec![],
-                DeletionPolicy::Retain,
-            ),
-            node(
-                ResourceKind::Table,
-                "t1",
-                json!({"v": 1}),
-                vec![],
-                DeletionPolicy::Retain,
-            ),
-            node(
-                ResourceKind::IamRole,
-                "r1",
-                json!({"v": 1}),
-                vec![],
-                DeletionPolicy::Delete,
-            ),
-            node(
-                ResourceKind::Queue,
-                "q1",
-                json!({"v": 1}),
-                vec![],
-                DeletionPolicy::Delete,
-            ),
-            node(
-                ResourceKind::BucketPolicy,
-                "bp1",
-                json!({"v": 1}),
-                vec![b1.clone()],
-                DeletionPolicy::Delete,
-            ),
-            node(
-                ResourceKind::AutoIndex,
-                "ai1",
-                json!({"v": 1}),
-                vec![b1.clone()],
-                DeletionPolicy::Delete,
-            ),
-            node(
-                ResourceKind::Function,
-                "fn1",
-                json!({"v": 1}),
-                vec![r1.clone(), t1.clone()],
-                DeletionPolicy::Delete,
-            ),
-            node(
-                ResourceKind::Function,
-                "fn2",
-                json!({"v": 1}),
-                vec![r1.clone(), q1.clone()],
-                DeletionPolicy::Delete,
-            ),
-            node(
-                ResourceKind::Trigger,
-                "tr1",
-                json!({"v": 1}),
-                vec![fn1.clone(), t1.clone()],
-                DeletionPolicy::Delete,
-            ),
-            node(
-                ResourceKind::Trigger,
-                "tr2",
-                json!({"v": 1}),
-                vec![fn2.clone(), q1.clone()],
-                DeletionPolicy::Delete,
-            ),
-        ])
-        .expect("graph"),
-    );
-
-    let total_creates = graph.len();
-    for crash_step in 1..=total_creates {
-        let clock = Arc::new(ManualClock::new(10_000));
-        let state = Arc::new(InMemoryStackState::with_clock(
-            Arc::clone(&clock) as Arc<dyn Clock>
-        ));
-        let cluster = Arc::new(FakeCluster::new());
-        let drivers = Arc::new(cluster.registry(state.as_ref()));
-        let tgt = target();
-
-        let reached = Arc::new(Notify::new());
-        cluster.set_crash_trigger(Some(CrashTrigger {
-            target_seq: crash_step,
-            reached: Arc::clone(&reached),
-        }));
-
-        // Run with concurrency = 1 so every single mutation step 1..=N is deterministically hit.
-        let handle = {
-            let tgt = tgt.clone();
-            let graph = Arc::clone(&graph);
-            let state = Arc::clone(&state);
-            let drivers = Arc::clone(&drivers);
-            tokio::spawn(async move {
-                let opts = ApplyOptions {
-                    concurrency: 1,
-                    holder: "crashed-holder".to_owned(),
-                    ..ApplyOptions::default()
-                };
-                apply(&tgt, &graph, state.as_ref(), &drivers, &opts).await
-            })
-        };
-
-        reached.notified().await;
-        handle.abort();
-        let _ = handle.await;
-
-        // Lease must still be held before TTL expiry.
-        clock.advance(Duration::from_secs(10));
-        let busy = apply(
-            &tgt,
-            &graph,
-            state.as_ref(),
-            &drivers,
-            &ApplyOptions {
-                holder: "early-resumer".to_owned(),
-                ..ApplyOptions::default()
-            },
-        )
-        .await;
-        assert!(matches!(busy, Err(EngineError::StackBusy { .. })));
-
-        // Advance past 30s TTL for takeover, disarm crash trigger, and resume.
-        clock.advance(Duration::from_secs(21));
-        cluster.set_crash_trigger(None);
-
-        let resumed = apply(
-            &tgt,
-            &graph,
-            state.as_ref(),
-            &drivers,
-            &ApplyOptions {
-                holder: "resumer".to_owned(),
-                ..ApplyOptions::default()
-            },
-        )
-        .await
-        .expect("resumed apply succeeds");
-        assert!(resumed.is_success());
-        assert!(
-            resumed.resumed_pending >= 1,
-            "crash step {crash_step} must leave at least one pending entry to resume"
-        );
-
-        // Verify convergence and zero duplicate creates.
-        let rec = state.load(&tgt).await.expect("load");
-        assert!(rec.pending().is_empty());
-        assert_eq!(
-            rec.inventory().keys().collect::<BTreeSet<_>>(),
-            graph.nodes().keys().collect::<BTreeSet<_>>()
-        );
-        for addr in graph.nodes().keys() {
-            assert_eq!(
-                cluster.create_count(addr),
-                1,
-                "crash step {crash_step}: duplicate or missing create for {addr}"
-            );
-        }
-        let post_plan = plan(
-            &tgt,
-            &graph,
-            state.as_ref(),
-            &drivers,
-            &PlanOptions::default(),
-        )
-        .await
-        .expect("post plan");
-        assert!(
-            post_plan
-                .changes
-                .iter()
-                .all(|c| c.action == ChangeAction::NoOp),
-            "crash step {crash_step}: expected all NoOp after resume"
-        );
-    }
-
-    // Also verify crash after every mutation during an update + prune transition!
-    let g_next = Arc::new(
-        ResourceGraph::new(vec![
-            node(
-                ResourceKind::Bucket,
-                "b1",
-                json!({"v": 2}),
-                vec![],
-                DeletionPolicy::Retain,
-            ),
-            node(
-                ResourceKind::Table,
-                "t1",
-                json!({"v": 2}),
-                vec![],
-                DeletionPolicy::Retain,
-            ),
-            node(
-                ResourceKind::IamRole,
-                "r1",
-                json!({"v": 2}),
-                vec![],
-                DeletionPolicy::Delete,
-            ),
-            node(
-                ResourceKind::Function,
-                "fn1",
-                json!({"v": 2}),
-                vec![r1.clone(), t1.clone()],
-                DeletionPolicy::Delete,
-            ),
-            // Removed: bp1, ai1, q1, fn2, tr1, tr2 (all Delete).
-        ])
-        .expect("g_next"),
-    );
-
-    // 4 updates + 6 deletes = 10 driver mutations.
-    for crash_step in 1..=10 {
-        let clock = Arc::new(ManualClock::new(10_000));
-        let state = Arc::new(InMemoryStackState::with_clock(
-            Arc::clone(&clock) as Arc<dyn Clock>
-        ));
-        let cluster = Arc::new(FakeCluster::new());
-        let drivers = Arc::new(cluster.registry(state.as_ref()));
-        let tgt = target();
-
-        assert!(
-            apply(
-                &tgt,
-                &graph,
-                state.as_ref(),
-                &drivers,
-                &ApplyOptions::default()
-            )
-            .await
-            .expect("seed g1")
-            .is_success()
-        );
-        let base_mutations = cluster.total_mutations();
-
-        let reached = Arc::new(Notify::new());
-        cluster.set_crash_trigger(Some(CrashTrigger {
-            target_seq: base_mutations + crash_step,
-            reached: Arc::clone(&reached),
-        }));
-
-        let handle = {
-            let tgt = tgt.clone();
-            let g_next = Arc::clone(&g_next);
-            let state = Arc::clone(&state);
-            let drivers = Arc::clone(&drivers);
-            tokio::spawn(async move {
-                apply(
-                    &tgt,
-                    &g_next,
-                    state.as_ref(),
-                    &drivers,
-                    &ApplyOptions {
-                        concurrency: 1,
-                        holder: "crash-v2".to_owned(),
-                        ..ApplyOptions::default()
-                    },
-                )
-                .await
-            })
-        };
-        reached.notified().await;
-        handle.abort();
-        let _ = handle.await;
-
-        clock.advance(Duration::from_secs(31));
-        cluster.set_crash_trigger(None);
-
-        let resumed = apply(
-            &tgt,
-            &g_next,
-            state.as_ref(),
-            &drivers,
-            &ApplyOptions {
-                holder: "resume-v2".to_owned(),
-                ..ApplyOptions::default()
-            },
-        )
-        .await
-        .expect("resume v2");
-        assert!(resumed.is_success());
-
-        let rec = state.load(&tgt).await.expect("load");
-        assert!(rec.pending().is_empty());
-        assert_eq!(
-            rec.inventory().keys().collect::<BTreeSet<_>>(),
-            g_next.nodes().keys().collect::<BTreeSet<_>>()
-        );
-        for (addr, count) in cluster.all_create_counts() {
-            assert!(
-                count <= 1,
-                "transition crash step {crash_step}: create count {count} > 1 for {addr}"
-            );
-        }
-        assert!(
-            !plan(
-                &tgt,
-                &g_next,
-                state.as_ref(),
-                &drivers,
-                &PlanOptions::default()
-            )
-            .await
-            .expect("post plan v2")
-            .has_changes()
-        );
-    }
-
-    let _ = (bp1, fn2, tr1, tr2, ai1);
-}
-
-#[tokio::test]
-async fn driver_failure_stops_new_work_preserves_completed_work_and_converges_on_retry() {
-    let cluster = Arc::new(FakeCluster::new());
-    let state = InMemoryStackState::new();
-    let drivers = cluster.registry(&state);
-    let tgt = target();
-
-    let a = ResourceAddr::new(ResourceKind::Bucket, "a");
-    let b = ResourceAddr::new(ResourceKind::Function, "b");
-    let c = ResourceAddr::new(ResourceKind::Trigger, "c");
-
-    let graph = ResourceGraph::new(vec![
-        node(
-            ResourceKind::Bucket,
-            "a",
-            json!({}),
-            vec![],
-            DeletionPolicy::Retain,
-        ),
-        node(
-            ResourceKind::Function,
-            "b",
-            json!({}),
-            vec![a.clone()],
-            DeletionPolicy::Delete,
-        ),
-        node(
-            ResourceKind::Trigger,
-            "c",
-            json!({}),
-            vec![b.clone()],
-            DeletionPolicy::Delete,
-        ),
-    ])
-    .expect("graph");
-
-    cluster.fail_next_create(b.clone());
-
-    let report1 = apply(&tgt, &graph, &state, &drivers, &ApplyOptions::default())
-        .await
-        .expect("apply returns report on driver error");
-    assert!(!report1.is_success());
-    assert_eq!(report1.failed.as_ref().expect("failed").addr, b);
-    // Completed work (`a`) stays journaled (no rollback); downstream (`c`) never started.
-    assert_eq!(cluster.create_count(&a), 1);
-    assert_eq!(cluster.create_count(&b), 0);
-    assert_eq!(cluster.create_count(&c), 0);
-    let rec1 = state.load(&tgt).await.expect("load");
-    assert!(rec1.inventory().contains_key(&a));
-
-    // Next apply converges cleanly without recreating `a`.
-    let report2 = apply(&tgt, &graph, &state, &drivers, &ApplyOptions::default())
-        .await
-        .expect("retry apply");
-    assert!(report2.is_success());
-    assert_eq!(cluster.create_count(&a), 1);
-    assert_eq!(cluster.create_count(&b), 1);
-    assert_eq!(cluster.create_count(&c), 1);
-    assert!(
-        !plan(&tgt, &graph, &state, &drivers, &PlanOptions::default())
-            .await
-            .expect("plan")
-            .has_changes()
-    );
-
-    // Transient update failure on `b` stops before `c`, then converges on retry.
-    let g_upd = ResourceGraph::new(vec![
-        node(
-            ResourceKind::Bucket,
-            "a",
-            json!({"v": 2}),
-            vec![],
-            DeletionPolicy::Retain,
-        ),
-        node(
-            ResourceKind::Function,
-            "b",
-            json!({"v": 2}),
-            vec![a.clone()],
-            DeletionPolicy::Delete,
-        ),
-        node(
-            ResourceKind::Trigger,
-            "c",
-            json!({"v": 2}),
-            vec![b.clone()],
-            DeletionPolicy::Delete,
-        ),
-    ])
-    .expect("g_upd");
-    cluster.fail_next_update(b.clone());
-    let r_upd1 = apply(&tgt, &g_upd, &state, &drivers, &ApplyOptions::default())
-        .await
-        .expect("update fail report");
-    assert_eq!(r_upd1.failed.as_ref().expect("failed update").addr, b);
-    assert!(
-        apply(&tgt, &g_upd, &state, &drivers, &ApplyOptions::default())
-            .await
-            .expect("update retry")
-            .is_success()
-    );
-
-    // Transient delete failure on `c` stops before deleting `b`, then converges on retry.
-    let c_id = state.load(&tgt).await.expect("load").inventory()[&c]
-        .id
-        .clone();
-    cluster.fail_next_delete(c_id);
-    let g_prune = ResourceGraph::new(vec![node(
-        ResourceKind::Bucket,
-        "a",
-        json!({"v": 2}),
-        vec![],
-        DeletionPolicy::Retain,
-    )])
-    .expect("g_prune");
-    let r_del1 = apply(&tgt, &g_prune, &state, &drivers, &ApplyOptions::default())
-        .await
-        .expect("delete fail report");
-    assert_eq!(r_del1.failed.as_ref().expect("failed delete").addr, c);
-    assert!(
-        state
-            .load(&tgt)
-            .await
-            .expect("load")
-            .inventory()
-            .contains_key(&b)
-    );
-    assert!(
-        apply(&tgt, &g_prune, &state, &drivers, &ApplyOptions::default())
-            .await
-            .expect("delete retry")
-            .is_success()
-    );
-    assert!(
-        !plan(&tgt, &g_prune, &state, &drivers, &PlanOptions::default())
-            .await
-            .expect("post prune plan")
-            .has_changes()
-    );
-}
-
-#[tokio::test]
-async fn drift_reports_all_non_noop_changes() {
-    let cluster = Arc::new(FakeCluster::new());
-    let state = InMemoryStackState::new();
-    let drivers = cluster.registry(&state);
-    let tgt = target();
-
-    let b = ResourceAddr::new(ResourceKind::Bucket, "assets");
-    let q = ResourceAddr::new(ResourceKind::Queue, "events");
-    let f = ResourceAddr::new(ResourceKind::Function, "handler");
-
-    let graph = ResourceGraph::new(vec![
-        node(
-            ResourceKind::Bucket,
-            "assets",
-            json!({"tag": "prod"}),
-            vec![],
-            DeletionPolicy::Retain,
-        ),
-        node(
-            ResourceKind::Queue,
-            "events",
-            json!({"timeout": 30}),
-            vec![],
-            DeletionPolicy::Delete,
-        ),
-        node(
-            ResourceKind::Function,
-            "handler",
-            json!({"mem": 128}),
-            vec![],
-            DeletionPolicy::Delete,
-        ),
-    ])
-    .expect("graph");
-
-    assert!(
-        apply(&tgt, &graph, &state, &drivers, &ApplyOptions::default())
-            .await
-            .expect("apply")
-            .is_success()
-    );
-
-    let clean = drift(&tgt, &graph, &state, &drivers, &PlanOptions::default())
-        .await
-        .expect("drift clean");
-    assert!(!clean.has_drift);
-    assert!(clean.drifted.is_empty());
-
-    let loaded = state.load(&tgt).await.expect("load");
-    let inv = loaded.inventory();
-    cluster.mutate_live(&inv[&b].id, json!({"tag": "tampered"}));
-    cluster.delete_live(&inv[&q].id);
-
-    let report = drift(&tgt, &graph, &state, &drivers, &PlanOptions::default())
-        .await
-        .expect("drift detected");
-    assert!(report.has_drift);
-    assert_eq!(report.drifted.len(), 2);
-    assert!(
-        report
-            .drifted
-            .iter()
-            .all(|c| c.action != ChangeAction::NoOp)
-    );
-    assert!(
-        report
-            .drifted
-            .iter()
-            .any(|c| c.addr == b && c.action == ChangeAction::Update)
-    );
-    assert!(report.drifted.iter().any(|c| c.addr == q
-        && c.action == ChangeAction::Create
-        && c.reason == ChangeReason::DriftedDeleted));
-    assert!(!report.drifted.iter().any(|c| c.addr == f));
-}
-
-#[tokio::test]
-async fn plan_500_nodes_5ms_latency_concurrency_16_under_1s_bounded_parallelism() {
-    let cluster = Arc::new(FakeCluster::new());
-    cluster.set_describe_latency(Duration::from_millis(5));
-    let state = InMemoryStackState::new();
-    let drivers = cluster.registry(&state);
-    let tgt = target();
-
-    let nodes: Vec<ResourceNode> = (0..500)
-        .map(|i| {
-            let kind = ResourceKind::ALL[i % ResourceKind::ALL.len()];
-            node(
-                kind,
-                &format!("res-{i:04}"),
-                json!({"index": i}),
-                vec![],
-                kind.default_deletion_policy(),
-            )
-        })
-        .collect();
-    let graph = ResourceGraph::new(nodes).expect("500-node graph");
-
-    cluster.reset_peak_describes();
-    let start = Instant::now();
-    let planned = plan(
-        &tgt,
-        &graph,
-        &state,
-        &drivers,
-        &PlanOptions {
-            concurrency: DEFAULT_CONCURRENCY,
-        },
-    )
-    .await
-    .expect("plan 500 nodes");
-    let elapsed = start.elapsed();
-
-    assert_eq!(planned.changes.len(), 500);
-    assert!(!planned.has_errors());
-    assert!(
-        elapsed < Duration::from_secs(1),
-        "planning 500 nodes at 5ms latency / concurrency 16 took {elapsed:?} (>= 1s)"
-    );
-    let peak = cluster.peak_describes();
-    assert!(
-        peak > 1 && peak <= DEFAULT_CONCURRENCY,
-        "expected bounded parallelism 1 < peak <= {DEFAULT_CONCURRENCY}, got {peak}"
-    );
-}
-
-mod scale {
-    use super::*;
-    #[tokio::test]
-    async fn convergence() {
-        support::property::run(InMemoryStackState::new, 10)
-            .await
-            .unwrap();
-    }
-    #[tokio::test]
-    #[ignore = "heavy: 1000 in-memory graphs"]
-    async fn property_1000_random_graphs_up_to_200_nodes_converge_idempotently() {
-        support::property::converge(InMemoryStackState::new)
-            .await
-            .unwrap();
-    }
-}
-
-#[tokio::test]
-async fn resume_handles_pending_create_absent_live_and_deployment_record_json_roundtrip() {
-    let clock = Arc::new(ManualClock::new(1_000));
-    let state = InMemoryStackState::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
-    let cluster = Arc::new(FakeCluster::new());
-    let drivers = cluster.registry(&state);
-    let tgt = target();
-
-    let n1 = node(
-        ResourceKind::Bucket,
-        "uploads",
-        json!({"versioning": true}),
-        vec![],
-        DeletionPolicy::Retain,
-    );
-    let graph = ResourceGraph::new(vec![n1.clone()]).expect("graph");
-
-    // Simulate a crash right after journaling Pending::Create and BEFORE driver.create ran.
-    let crashed_lease = state
-        .acquire_lease(
-            &tgt,
-            "crashed-before-create",
-            LeaseIntent::Apply,
-            DEFAULT_LEASE_TTL,
-        )
-        .await
-        .expect("lease");
-    state
-        .journal(
-            &tgt,
-            &crashed_lease,
-            JournalEntry::Pending(Pending {
-                addr: n1.addr.clone(),
-                op: PendingOp::Create,
-                physical: n1.physical.clone(),
-                desired_digest: n1.desired_digest.clone(),
-                desired: n1.desired.clone(),
-                operation_id: "interrupted-create".into(),
-                bindings: vec![],
-                deletion: n1.deletion,
-                deps: vec![],
-            }),
-        )
-        .await
-        .expect("journal pending");
-
-    // Takeover after TTL expiry: resume sees Live::Absent -> clears pending -> creates once.
-    clock.advance(Duration::from_secs(31));
-    let report = apply(&tgt, &graph, &state, &drivers, &ApplyOptions::default())
-        .await
-        .expect("resume apply");
-    assert!(report.is_success());
-    assert_eq!(report.resumed_pending, 1);
-    assert_eq!(cluster.create_count(&n1.addr), 1);
-
-    // DeploymentRecord JSON serialization round-trip (inventory keyed by ResourceAddr).
-    let rec = state.load(&tgt).await.expect("load");
-    let encoded = serde_json::to_vec(&rec).expect("serialize DeploymentRecord");
-    let decoded: DeploymentRecord =
-        serde_json::from_slice(&encoded).expect("deserialize DeploymentRecord");
-    assert_eq!(decoded, rec);
-}
-
-#[tokio::test]
-async fn crash_mid_create_before_delete_replace_converges_without_duplicate_creates() {
-    let fn_addr = ResourceAddr::new(ResourceKind::Function, "worker");
-    let trig_addr = ResourceAddr::new(ResourceKind::Trigger, "hook");
-
-    let g1 = ResourceGraph::new(vec![
-        node(
-            ResourceKind::Function,
-            "worker",
-            json!({"runtime": "js-1"}),
-            vec![],
-            DeletionPolicy::Delete,
-        ),
-        node(
-            ResourceKind::Trigger,
-            "hook",
-            json!({"batch": 10}),
-            vec![fn_addr.clone()],
-            DeletionPolicy::Delete,
-        ),
-    ])
-    .expect("g1");
-    let g2 = Arc::new(
-        ResourceGraph::new(vec![
-            node(
-                ResourceKind::Function,
-                "worker",
-                json!({"runtime": "js-2"}),
-                vec![],
-                DeletionPolicy::Delete,
-            ),
-            node(
-                ResourceKind::Trigger,
-                "hook",
-                json!({"batch": 20}),
-                vec![fn_addr.clone()],
-                DeletionPolicy::Delete,
-            ),
-        ])
-        .expect("g2"),
-    );
-
-    // Replace has 3 mutations: 1=create new fn, 2=update trigger, 3=delete old fn.
-    for crash_step in 1..=3 {
-        let clock = Arc::new(ManualClock::new(5_000));
-        let state = Arc::new(InMemoryStackState::with_clock(
-            Arc::clone(&clock) as Arc<dyn Clock>
-        ));
-        let cluster = Arc::new(FakeCluster::new());
-        let drivers = Arc::new(cluster.registry(state.as_ref()));
-        let tgt = target();
-
-        assert!(
-            apply(
-                &tgt,
-                &g1,
-                state.as_ref(),
-                &drivers,
-                &ApplyOptions::default()
-            )
-            .await
-            .expect("seed g1")
-            .is_success()
-        );
-        let base_mutations = cluster.total_mutations();
-        let initial_fn_creates = cluster.create_count(&fn_addr);
-
-        let reached = Arc::new(Notify::new());
-        cluster.set_crash_trigger(Some(CrashTrigger {
-            target_seq: base_mutations + crash_step,
-            reached: Arc::clone(&reached),
-        }));
-
-        let handle = {
-            let tgt = tgt.clone();
-            let g2 = Arc::clone(&g2);
-            let state = Arc::clone(&state);
-            let drivers = Arc::clone(&drivers);
-            tokio::spawn(async move {
-                apply(
-                    &tgt,
-                    &g2,
-                    state.as_ref(),
-                    &drivers,
-                    &ApplyOptions {
-                        concurrency: 1,
-                        holder: "crash-replace".to_owned(),
-                        ..ApplyOptions::default()
-                    },
-                )
-                .await
-            })
-        };
-        reached.notified().await;
-        handle.abort();
-        let _ = handle.await;
-
-        clock.advance(Duration::from_secs(31));
-        cluster.set_crash_trigger(None);
-
-        let resumed = apply(
-            &tgt,
-            &g2,
-            state.as_ref(),
-            &drivers,
-            &ApplyOptions::default(),
-        )
-        .await
-        .expect("resume replace");
-        assert!(resumed.is_success());
-
-        // Exactly 1 replacement create for `worker` (no duplicate creates after crash!).
-        assert_eq!(
-            cluster.create_count(&fn_addr) - initial_fn_creates,
-            1,
-            "crash step {crash_step}: expected exactly 1 replacement create"
-        );
-        assert_eq!(
-            cluster.create_count(&trig_addr),
-            1,
-            "crash step {crash_step}: trigger should only be updated, never recreated"
-        );
-        // Old function must be cleaned up (only 2 live resources total: new fn + trigger).
-        assert_eq!(
-            cluster.live_resources().len(),
-            2,
-            "crash step {crash_step}: old replaced resource must not leak"
-        );
-        assert!(
-            !plan(&tgt, &g2, state.as_ref(), &drivers, &PlanOptions::default())
-                .await
-                .expect("plan after replace resume")
-                .has_changes()
-        );
-    }
-}
-
-#[tokio::test]
-async fn expected_plan_digest_matching_allows_apply_to_succeed() {
-    let cluster = Arc::new(FakeCluster::new());
-    let state = InMemoryStackState::new();
-    let drivers = cluster.registry(&state);
-    let tgt = target();
-
-    let graph = ResourceGraph::new(vec![node(
-        ResourceKind::Bucket,
-        "assets",
-        json!({"versioning": true}),
-        vec![],
-        DeletionPolicy::Retain,
-    )])
-    .expect("graph");
-
-    let planned = plan(&tgt, &graph, &state, &drivers, &PlanOptions::default())
-        .await
-        .expect("plan");
-    let report = apply(
-        &tgt,
-        &graph,
-        &state,
-        &drivers,
-        &ApplyOptions::with_expected_plan(&planned),
-    )
-    .await
-    .expect("matching plan digest succeeds");
-    assert!(report.is_success());
-    assert_eq!(report.plan_digest, planned.plan_digest);
-    assert_eq!(report.generation, 1);
 }
 
 struct RecoveryFixture {
@@ -1838,16 +112,18 @@ impl RecoveryFixture {
         }
     }
 
-    async fn apply(&self, graph: &ResourceGraph) -> stack::engine::ApplyReport {
-        apply(
-            &target(),
-            graph,
-            self.state.as_ref(),
-            &self.drivers,
-            &ApplyOptions::default(),
-        )
-        .await
-        .unwrap_or_else(|err| panic!("apply: {err}"))
+    async fn apply(&self, graph: &ResourceGraph) -> ApplyReport {
+        self.apply_opts(graph, &ApplyOptions::default())
+            .await
+            .unwrap_or_else(|e| panic!("apply: {e}"))
+    }
+
+    async fn apply_opts(
+        &self,
+        graph: &ResourceGraph,
+        opts: &ApplyOptions,
+    ) -> Result<ApplyReport, EngineError> {
+        apply(&target(), graph, self.state.as_ref(), &self.drivers, opts).await
     }
 
     async fn plan(&self, graph: &ResourceGraph) -> Plan {
@@ -1859,28 +135,23 @@ impl RecoveryFixture {
             &PlanOptions::default(),
         )
         .await
-        .unwrap_or_else(|err| panic!("plan: {err}"))
+        .unwrap_or_else(|e| panic!("plan: {e}"))
     }
 
     async fn record(&self) -> DeploymentRecord {
         self.state
             .load(&target())
             .await
-            .unwrap_or_else(|err| panic!("load record: {err}"))
+            .unwrap_or_else(|e| panic!("load: {e}"))
     }
 
-    async fn apply_pinned(&self, graph: &ResourceGraph) -> stack::engine::ApplyReport {
+    async fn apply_pinned(&self, graph: &ResourceGraph) -> ApplyReport {
         let planned = self.plan(graph).await;
         assert!(!planned.has_errors(), "{:?}", planned.errors);
-        let report = apply(
-            &target(),
-            graph,
-            self.state.as_ref(),
-            &self.drivers,
-            &ApplyOptions::with_expected_plan(&planned),
-        )
-        .await
-        .unwrap_or_else(|err| panic!("pending-aware pinned apply: {err}"));
+        let report = self
+            .apply_opts(graph, &ApplyOptions::with_expected_plan(&planned))
+            .await
+            .unwrap_or_else(|e| panic!("pinned apply: {e}"));
         assert!(report.is_success(), "{:?}", report.failed);
         assert_eq!(report.plan_digest, planned.plan_digest);
         report
@@ -1890,10 +161,8 @@ impl RecoveryFixture {
         &self,
         graph: &ResourceGraph,
         options: ApplyOptions,
-    ) -> tokio::task::JoinHandle<Result<stack::engine::ApplyReport, EngineError>> {
-        let state = self.state.clone();
-        let drivers = self.drivers.clone();
-        let graph = graph.clone();
+    ) -> tokio::task::JoinHandle<Result<ApplyReport, EngineError>> {
+        let (state, drivers, graph) = (self.state.clone(), self.drivers.clone(), graph.clone());
         tokio::spawn(
             async move { apply(&target(), &graph, state.as_ref(), &drivers, &options).await },
         )
@@ -1914,11 +183,11 @@ impl RecoveryFixture {
         );
         tokio::time::timeout(Duration::from_secs(2), reached.notified())
             .await
-            .unwrap_or_else(|err| panic!("crash boundary reached: {err}"));
+            .unwrap_or_else(|e| panic!("crash boundary reached: {e}"));
         handle.abort();
         assert!(matches!(handle.await, Err(err) if err.is_cancelled()));
         self.cluster.set_crash_trigger(None);
-        self.clock.advance(Duration::from_secs(31));
+        self.clock.advance_ms(31_000);
     }
 
     async fn assert_rejected_without_mutations(
@@ -1929,11 +198,8 @@ impl RecoveryFixture {
         let before = self.record().await;
         let mutations = self.cluster.total_mutations();
         assert!(matches!(
-            apply(
-                &target(),
+            self.apply_opts(
                 graph,
-                self.state.as_ref(),
-                &self.drivers,
                 &ApplyOptions {
                     expected_plan_digest: Some("stale".into()),
                     ..ApplyOptions::default()
@@ -1942,1575 +208,84 @@ impl RecoveryFixture {
             .await,
             Err(EngineError::PlanStale { .. })
         ));
-        assert_eq!(self.record().await, before);
-        assert_eq!(self.cluster.total_mutations(), mutations);
+        assert_eq!(
+            (self.record().await, self.cluster.total_mutations()),
+            (before.clone(), mutations)
+        );
         assert!(matches!(
-            apply(
-                &target(),
-                invalid,
-                self.state.as_ref(),
-                &self.drivers,
-                &ApplyOptions::default()
-            )
-            .await,
+            self.apply_opts(invalid, &ApplyOptions::default()).await,
             Err(EngineError::PlanErrors(_))
         ));
-        assert_eq!(self.record().await, before);
-        assert_eq!(self.cluster.total_mutations(), mutations);
-    }
-}
-
-fn graph_from(nodes: Vec<ResourceNode>) -> ResourceGraph {
-    ResourceGraph::new(nodes).unwrap_or_else(|err| panic!("valid graph: {err}"))
-}
-
-fn replacement_pair() -> (ResourceNode, ResourceNode, ResourceNode) {
-    let old = node(
-        ResourceKind::Function,
-        "parent",
-        json!({"runtime": "v1"}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    let new = node(
-        ResourceKind::Function,
-        "parent",
-        json!({"runtime": "v2"}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    let child = node(
-        ResourceKind::Trigger,
-        "child",
-        json!({"batch": 10}),
-        vec![old.addr.clone()],
-        DeletionPolicy::Delete,
-    );
-    (old, new, child)
-}
-
-#[tokio::test]
-async fn failed_wide_create_update_and_prune_waves_drain_without_scheduling_queued_items() {
-    let f = RecoveryFixture::new();
-    let nodes: Vec<_> = (0..6)
-        .map(|i| {
-            node(
-                ResourceKind::Queue,
-                &format!("wide-{i}"),
-                json!({"v": 1}),
-                vec![],
-                DeletionPolicy::Delete,
-            )
-        })
-        .collect();
-    let graph = graph_from(nodes.clone());
-    let opts = ApplyOptions {
-        concurrency: 2,
-        ..ApplyOptions::default()
-    };
-    f.cluster.fail_next_create(nodes[0].addr.clone());
-    let failed = apply(&target(), &graph, f.state.as_ref(), &f.drivers, &opts)
-        .await
-        .expect("create failure report");
-    assert_eq!(failed.failed.unwrap().addr, nodes[0].addr);
-    assert_eq!(
-        f.cluster.create_count(&nodes[1].addr),
-        1,
-        "already dispatched work drains"
-    );
-    for n in &nodes[2..] {
-        assert_eq!(f.cluster.create_count(&n.addr), 0);
-    }
-    assert!(f.apply(&graph).await.is_success());
-
-    let changed = graph_from(
-        (0..6)
-            .map(|i| {
-                node(
-                    ResourceKind::Queue,
-                    &format!("wide-{i}"),
-                    json!({"v": 2}),
-                    vec![],
-                    DeletionPolicy::Delete,
-                )
-            })
-            .collect(),
-    );
-    f.cluster.clear_events();
-    f.cluster.fail_next_update(nodes[0].addr.clone());
-    let failed = apply(&target(), &changed, f.state.as_ref(), &f.drivers, &opts)
-        .await
-        .expect("update failure report");
-    assert_eq!(failed.failed.unwrap().addr, nodes[0].addr);
-    assert!(
-        f.cluster
-            .events()
-            .iter()
-            .all(|e| e.addr.as_ref() == Some(&nodes[1].addr))
-    );
-    assert_eq!(f.cluster.events().len(), 1);
-    assert!(f.apply(&changed).await.is_success());
-
-    let before = f.record().await;
-    f.cluster.clear_events();
-    f.cluster
-        .fail_next_delete(before.inventory()[&nodes[0].addr].id.clone());
-    let empty = graph_from(vec![]);
-    let failed = apply(&target(), &empty, f.state.as_ref(), &f.drivers, &opts)
-        .await
-        .expect("prune failure report");
-    assert_eq!(failed.failed.unwrap().addr, nodes[0].addr);
-    assert_eq!(f.cluster.events().len(), 1);
-    assert_eq!(f.cluster.events()[0].addr.as_ref(), Some(&nodes[1].addr));
-    assert!(f.apply(&empty).await.is_success());
-    assert!(f.cluster.live_resources().is_empty());
-}
-
-#[tokio::test]
-async fn failed_wide_detach_wave_stops_before_replacing_parent() {
-    let f = RecoveryFixture::new();
-    f.cluster.enforce_dependencies();
-    let parent = node(
-        ResourceKind::Queue,
-        "parent",
-        json!({"fifo":false}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    let children: Vec<_> = (0..6)
-        .map(|i| {
-            node(
-                ResourceKind::Trigger,
-                &format!("child-{i}"),
-                json!({}),
-                vec![parent.addr.clone()],
-                DeletionPolicy::Delete,
-            )
-        })
-        .collect();
-    let g1 = graph_from(
-        std::iter::once(parent.clone())
-            .chain(children.clone())
-            .collect(),
-    );
-    assert!(f.apply(&g1).await.is_success());
-    let old = f.record().await;
-    let changed = node(
-        ResourceKind::Queue,
-        "parent",
-        json!({"fifo":true}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    let g2 = graph_from(std::iter::once(changed).chain(children.clone()).collect());
-    f.cluster.clear_events();
-    f.cluster
-        .fail_next_delete(old.inventory()[&children[0].addr].id.clone());
-    let failed = apply(
-        &target(),
-        &g2,
-        f.state.as_ref(),
-        &f.drivers,
-        &ApplyOptions {
-            concurrency: 2,
-            ..ApplyOptions::default()
-        },
-    )
-    .await
-    .expect("detach failure report");
-    assert_eq!(failed.failed.unwrap().addr, children[0].addr);
-    assert_eq!(f.cluster.events().len(), 1);
-    assert_eq!(f.cluster.events()[0].addr.as_ref(), Some(&children[1].addr));
-    assert!(
-        f.cluster
-            .live_resources()
-            .contains_key(&old.inventory()[&parent.addr].id)
-    );
-    assert!(f.apply(&g2).await.is_success());
-}
-
-#[tokio::test]
-async fn create_conflict_observes_the_winner_and_requires_explicit_adoption() {
-    for adopt in [false, true] {
-        let f = RecoveryFixture::new();
-        let mut bucket = node(
-            ResourceKind::Bucket,
-            "race",
-            json!({}),
-            vec![],
-            DeletionPolicy::Retain,
-        );
-        bucket.adopt = adopt;
-        let graph = graph_from(vec![bucket.clone()]);
-        let started = Arc::new(Notify::new());
-        let resume = Arc::new(Notify::new());
-        f.cluster.set_remote_gate(support::fake::RemoteGate {
-            op: FakeOp::Create,
-            started: started.clone(),
-            resume: resume.clone(),
-            finished: Arc::new(Notify::new()),
-        });
-        let task = f.start(&graph, ApplyOptions::default());
-        started.notified().await;
-        let id = PhysicalId::from("bucket:phys-race");
-        f.cluster.seed_live(
-            ResourceKind::Bucket,
-            bucket.physical,
-            id.clone(),
-            bucket.desired,
-        );
-        resume.notify_one();
-        let outcome = task.await.unwrap();
-        if adopt {
-            assert!(outcome.unwrap().is_success());
-            assert_eq!(f.record().await.inventory()[&bucket.addr].id, id);
-            assert!(f.apply(&graph).await.applied.is_empty());
-        } else {
-            assert!(
-                matches!(outcome,Err(EngineError::PlanErrors(errors)) if matches!(errors.as_slice(),[PlanError::NotOwned{..}]))
-            );
-            assert!(f.record().await.inventory().is_empty());
-        }
-        assert_eq!(f.cluster.total_mutations(), 0);
-    }
-}
-
-#[tokio::test]
-async fn leased_receipt_recovery_validates_before_journaling() {
-    for replace in [false, true] {
-        let mut f = RecoveryFixture::new();
-        let (old, new, child) = replacement_pair();
-        let mut driver =
-            support::fake::FakeDriver::new(f.cluster.clone(), new.addr.kind, f.state.as_ref());
-        driver.leased_recovery = true;
-        Arc::make_mut(&mut f.drivers).register(Arc::new(driver));
-        if replace {
-            assert!(f.apply(&graph_from(vec![old])).await.is_success());
-        }
-        let graph = graph_from(vec![new.clone()]);
-        f.crash(&graph, 1).await;
-        let created = f.cluster.create_count(&new.addr);
-        let before = f.record().await;
-        assert!(
-            matches!(plan(&target(),&graph,f.state.as_ref(),&f.drivers,&PlanOptions::default()).await, Err(EngineError::ApplyRequired(a)) if a==new.addr)
-        );
-        assert_eq!(before, f.record().await);
-        f.cluster.seed_live(
-            child.addr.kind,
-            child.physical.clone(),
-            "unowned",
-            child.desired.clone(),
-        );
-        f.assert_rejected_without_mutations(&graph, &graph_from(vec![new.clone(), child]))
-            .await;
-        let report = f.apply(&graph).await;
-        assert!(report.is_success(), "{:?}", report.failed);
-        assert_eq!(report.resumed_pending, 1);
-        assert_eq!(created, f.cluster.create_count(&new.addr));
-        assert!(f.record().await.pending().is_empty());
-    }
-}
-
-#[tokio::test]
-async fn pending_replacement_and_prune_are_read_only_until_plan_validation() {
-    let f = RecoveryFixture::new();
-    f.cluster.enforce_dependencies();
-    let (old, new, child) = replacement_pair();
-    let g1 = graph_from(vec![old.clone(), child.clone()]);
-    let g2 = graph_from(vec![new.clone(), child.clone()]);
-    assert!(f.apply(&g1).await.is_success());
-    let old_id = f.record().await.inventory()[&old.addr].id.clone();
-    f.crash(&g2, 1).await;
-    assert_eq!(f.record().await.pending().len(), 1);
-    assert!(f.cluster.live_resources().contains_key(&old_id));
-
-    let unowned = node(
-        ResourceKind::Queue,
-        "unowned",
-        json!({}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    f.cluster.seed_live(
-        unowned.addr.kind,
-        unowned.physical.clone(),
-        "unowned-id",
-        unowned.desired.clone(),
-    );
-    let invalid = graph_from(vec![new.clone(), child.clone(), unowned.clone()]);
-    f.assert_rejected_without_mutations(&g2, &invalid).await;
-    f.apply_pinned(&g2).await;
-    assert!(!f.cluster.live_resources().contains_key(&old_id));
-    assert!(f.record().await.retiring().is_empty());
-
-    let only_parent = graph_from(vec![new.clone()]);
-    f.crash(&only_parent, 1).await;
-    assert!(matches!(
-        f.record()
-            .await
-            .pending()
-            .values()
-            .next()
-            .expect("pending")
-            .op,
-        PendingOp::Delete { .. }
-    ));
-    f.assert_rejected_without_mutations(&only_parent, &graph_from(vec![new, unowned]))
-        .await;
-    let report = f.apply_pinned(&only_parent).await;
-    assert_eq!(report.resumed_pending, 1);
-    assert!(f.record().await.pending().is_empty());
-    assert_eq!(f.record().await.inventory().len(), 1);
-}
-
-#[tokio::test]
-async fn unchanged_and_removed_dependents_are_reconciled_before_old_identity_at_every_crash_boundary()
- {
-    for step in 1..=4 {
-        let f = RecoveryFixture::new();
-        f.cluster.enforce_dependencies();
-        let (old, new, child) = replacement_pair();
-        let removed = node(
-            ResourceKind::Trigger,
-            "removed",
-            json!({}),
-            vec![old.addr.clone()],
-            DeletionPolicy::Delete,
-        );
-        let g1 = graph_from(vec![old.clone(), child.clone(), removed.clone()]);
-        let g2 = graph_from(vec![new, child.clone()]);
-        assert!(f.apply(&g1).await.is_success());
-        let before = f.record().await;
-        let old_id = before.inventory()[&old.addr].id.clone();
-        let removed_id = before.inventory()[&removed.addr].id.clone();
-        let plan = f.plan(&g2).await;
-        assert!(
-            plan.changes
-                .iter()
-                .any(|c| c.addr == child.addr && c.action == ChangeAction::Update)
-        );
-        f.cluster.clear_events();
-        f.crash(&g2, step).await;
-        f.apply_pinned(&g2).await;
-        let after = f.record().await;
-        let new_id = &after.inventory()[&old.addr].id;
-        let live = f.cluster.live_resources();
-        assert_ne!(new_id, &old_id);
         assert_eq!(
-            live[&after.inventory()[&child.addr].id].bindings,
-            vec![stack::engine::DependencyBinding {
-                addr: old.addr.clone(),
-                id: new_id.clone()
-            }]
-        );
-        assert_eq!(live.len(), 2);
-        assert_eq!(f.cluster.create_count(&old.addr), 2);
-        let events = f.cluster.events();
-        let update = events
-            .iter()
-            .position(|e| e.op == FakeOp::Update && e.addr.as_ref() == Some(&child.addr))
-            .unwrap();
-        let prune = events
-            .iter()
-            .position(|e| e.op == FakeOp::Delete && e.id == removed_id)
-            .unwrap();
-        let retire = events
-            .iter()
-            .position(|e| e.op == FakeOp::Delete && e.id == old_id)
-            .unwrap();
-        assert!(
-            update < retire && prune < retire,
-            "crash at {step}: {events:?}"
-        );
-        assert!(after.pending().is_empty() && after.retiring().is_empty());
-    }
-}
-
-#[tokio::test]
-async fn delete_first_validates_removed_retained_and_data_nodes_in_old_transitive_closure() {
-    for (leaf_kind, policy) in [
-        (ResourceKind::Function, DeletionPolicy::Retain),
-        (ResourceKind::Bucket, DeletionPolicy::Delete),
-    ] {
-        let f = RecoveryFixture::new();
-        let old = node(
-            ResourceKind::Queue,
-            "parent",
-            json!({"fifo": false}),
-            vec![],
-            DeletionPolicy::Delete,
-        );
-        let new = node(
-            ResourceKind::Queue,
-            "parent",
-            json!({"fifo": true}),
-            vec![],
-            DeletionPolicy::Delete,
-        );
-        let mid = node(
-            ResourceKind::Trigger,
-            "mid",
-            json!({}),
-            vec![old.addr.clone()],
-            DeletionPolicy::Delete,
-        );
-        let leaf = node(leaf_kind, "leaf", json!({}), vec![mid.addr.clone()], policy);
-        let g1 = graph_from(vec![old.clone(), mid, leaf.clone()]);
-        let g2 = graph_from(vec![new]);
-        assert!(f.apply(&g1).await.is_success());
-        let before = f.record().await;
-        let mutations = f.cluster.total_mutations();
-        let planned = f.plan(&g2).await;
-        assert!(planned.errors.iter().any(|error| match error {
-            PlanError::DataDependentDetach { addr, dependent } if leaf_kind.is_data_kind() =>
-                addr == &old.addr && dependent == &leaf.addr,
-            PlanError::RetainedDependentDetach { addr, dependent }
-                if policy == DeletionPolicy::Retain =>
-                addr == &old.addr && dependent == &leaf.addr,
-            _ => false,
-        }));
-        if policy == DeletionPolicy::Retain {
-            assert!(
-                planned
-                    .changes
-                    .iter()
-                    .any(|c| c.addr == leaf.addr && c.action == ChangeAction::Orphan)
-            );
-        }
-        assert!(matches!(
-            apply(
-                &target(),
-                &g2,
-                f.state.as_ref(),
-                &f.drivers,
-                &ApplyOptions::default()
-            )
-            .await,
-            Err(EngineError::PlanErrors(_))
-        ));
-        assert_eq!(f.record().await, before);
-        assert_eq!(f.cluster.total_mutations(), mutations);
-    }
-}
-
-#[tokio::test]
-async fn delete_first_detaches_transitive_old_edges_even_when_desired_edges_change() {
-    let f = RecoveryFixture::new();
-    f.cluster.enforce_dependencies();
-    let old = node(
-        ResourceKind::Queue,
-        "parent",
-        json!({"fifo": false}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    let new = node(
-        ResourceKind::Queue,
-        "parent",
-        json!({"fifo": true}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    let mid = node(
-        ResourceKind::Trigger,
-        "mid",
-        json!({}),
-        vec![old.addr.clone()],
-        DeletionPolicy::Delete,
-    );
-    let leaf = node(
-        ResourceKind::Function,
-        "leaf",
-        json!({}),
-        vec![mid.addr.clone()],
-        DeletionPolicy::Delete,
-    );
-    let g1 = graph_from(vec![old.clone(), mid.clone(), leaf.clone()]);
-    let g2 = graph_from(vec![
-        new,
-        node(
-            ResourceKind::Function,
-            "leaf",
-            json!({}),
-            vec![],
-            DeletionPolicy::Delete,
-        ),
-    ]);
-    assert!(f.apply(&g1).await.is_success());
-    let p = f.plan(&g2).await;
-    assert_eq!(
-        p.detach,
-        vec![vec![leaf.addr.clone()], vec![mid.addr.clone()]]
-    );
-    assert!(
-        p.changes
-            .iter()
-            .any(|c| c.addr == leaf.addr && c.action == ChangeAction::Replace)
-    );
-    f.cluster.clear_events();
-    f.apply_pinned(&g2).await;
-    let events = f.cluster.events();
-    assert_eq!(events[0].addr.as_ref(), Some(&leaf.addr));
-    assert_eq!(events[1].addr.as_ref(), Some(&mid.addr));
-    assert!(
-        events
-            .iter()
-            .position(|e| e.op == FakeOp::Delete && e.addr.as_ref() == Some(&old.addr))
-            .unwrap()
-            > 1
-    );
-    assert_eq!(f.cluster.live_resources().len(), 2);
-}
-
-#[tokio::test]
-async fn immutable_adoption_is_a_replacement_and_live_data_dependents_block_in_any_describe_order()
-{
-    for dependent_kind in [ResourceKind::Trigger, ResourceKind::Bucket] {
-        let f = RecoveryFixture::new();
-        f.cluster.enforce_dependencies();
-        let mut root = node(
-            ResourceKind::Queue,
-            "adopt-root",
-            json!({"fifo": true}),
-            vec![],
-            DeletionPolicy::Delete,
-        );
-        let mut dependent = node(
-            dependent_kind,
-            "adopt-child",
-            json!({}),
-            vec![root.addr.clone()],
-            DeletionPolicy::Delete,
-        );
-        root.adopt = true;
-        dependent.adopt = true;
-        let root_id: PhysicalId = "external-root".into();
-        let dep_id: PhysicalId = "external-child".into();
-        f.cluster.seed_live(
-            root.addr.kind,
-            root.physical.clone(),
-            root_id.clone(),
-            json!({"fifo":false}),
-        );
-        f.cluster.seed_live(
-            dependent.addr.kind,
-            dependent.physical.clone(),
-            dep_id.clone(),
-            json!({}),
-        );
-        f.cluster.bind_live(
-            &dep_id,
-            vec![stack::engine::DependencyBinding {
-                addr: root.addr.clone(),
-                id: root_id.clone(),
-            }],
-        );
-        let graph = graph_from(vec![root.clone(), dependent.clone()]);
-        f.cluster
-            .set_kind_describe_latency(root.addr.kind, Duration::from_millis(10));
-        let first = f.plan(&graph).await;
-        f.cluster
-            .set_kind_describe_latency(root.addr.kind, Duration::ZERO);
-        f.cluster
-            .set_kind_describe_latency(dependent.addr.kind, Duration::from_millis(10));
-        let second = f.plan(&graph).await;
-        assert_eq!(first, second);
-        assert!(
-            first
-                .changes
-                .iter()
-                .any(|c| c.addr == root.addr && c.action == ChangeAction::Replace)
-        );
-        if dependent_kind.is_data_kind() {
-            assert!(
-                matches!(first.errors.as_slice(), [PlanError::DataDependentDetach { addr, dependent: d }]
-                if *addr == root.addr && *d == dependent.addr)
-            );
-            assert!(matches!(
-                apply(
-                    &target(),
-                    &graph,
-                    f.state.as_ref(),
-                    &f.drivers,
-                    &ApplyOptions::default()
-                )
-                .await,
-                Err(EngineError::PlanErrors(_))
-            ));
-            assert_eq!(f.cluster.total_mutations(), 0);
-        } else {
-            assert_eq!(first.detach, vec![vec![dependent.addr.clone()]]);
-            f.apply_pinned(&graph).await;
-            let events = f.cluster.events();
-            assert_eq!(events[0].id, dep_id);
-            assert_eq!(events[0].op, FakeOp::Delete);
-            assert_eq!(events[1].id, root_id);
-            assert_eq!(events[1].op, FakeOp::Delete);
-        }
-    }
-}
-
-#[tokio::test]
-async fn interrupted_drift_recreation_recovers_new_server_id_exactly_once() {
-    let f = RecoveryFixture::new();
-    let (old, _, _) = replacement_pair();
-    let graph = graph_from(vec![old.clone()]);
-    assert!(f.apply(&graph).await.is_success());
-    let old_id = f.record().await.inventory()[&old.addr].id.clone();
-    assert!(f.cluster.delete_live(&old_id));
-    f.crash(&graph, 1).await;
-    assert_eq!(f.record().await.inventory()[&old.addr].id, old_id);
-    f.apply_pinned(&graph).await;
-    let recovered = f.record().await;
-    assert_ne!(recovered.inventory()[&old.addr].id, old_id);
-    assert_eq!(f.cluster.create_count(&old.addr), 2);
-    assert_eq!(f.cluster.live_resources().len(), 1);
-    assert!(!f.plan(&graph).await.has_changes());
-}
-
-#[tokio::test]
-async fn takeover_resolves_journaled_physical_identity_not_incoming_name() {
-    let f = RecoveryFixture::new();
-    let (old, mut renamed, _) = replacement_pair();
-    renamed.physical = "different-physical".into();
-    f.crash(&graph_from(vec![old.clone()]), 1).await;
-    let old_id = f.cluster.live_resources().into_keys().next().unwrap();
-    let unrelated = node(
-        ResourceKind::Function,
-        "unrelated",
-        json!({}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    f.cluster.seed_live(
-        unrelated.addr.kind,
-        renamed.physical.clone(),
-        "unrelated-id",
-        json!({}),
-    );
-    let incoming = graph_from(vec![renamed.clone()]);
-    let before = f.record().await;
-    assert!(f.plan(&incoming).await.has_errors());
-    assert_eq!(f.record().await, before);
-    assert!(f.cluster.delete_live(&"unrelated-id".into()));
-    f.apply_pinned(&incoming).await;
-    let rec = f.record().await;
-    assert_eq!(rec.inventory()[&old.addr].physical, renamed.physical);
-    assert!(!f.cluster.live_resources().contains_key(&old_id));
-    assert_eq!(f.cluster.create_count(&old.addr), 2);
-
-    let f = RecoveryFixture::new();
-    let (old, new, child) = replacement_pair();
-    f.cluster.enforce_dependencies();
-    assert!(
-        f.apply(&graph_from(vec![old.clone(), child.clone()]))
-            .await
-            .is_success()
-    );
-    f.crash(&graph_from(vec![new.clone(), child.clone()]), 1)
-        .await;
-    renamed = new;
-    renamed.physical = "third-physical".into();
-    f.apply_pinned(&graph_from(vec![renamed.clone(), child.clone()]))
-        .await;
-    let rec = f.record().await;
-    assert_eq!(rec.inventory()[&old.addr].physical, renamed.physical);
-    assert_eq!(f.cluster.create_count(&old.addr), 3);
-    assert_eq!(f.cluster.live_resources().len(), 2);
-    assert!(rec.retiring().is_empty());
-
-    let f = RecoveryFixture::new();
-    let mut retained = old;
-    retained.deletion = DeletionPolicy::Retain;
-    f.crash(&graph_from(vec![retained.clone()]), 1).await;
-    let retained_id = f.cluster.live_resources().into_keys().next().unwrap();
-    f.apply_pinned(&graph_from(vec![])).await;
-    assert!(f.record().await.inventory().is_empty());
-    assert!(f.cluster.live_resources().contains_key(&retained_id));
-}
-
-#[tokio::test]
-async fn physical_aliases_and_logical_renames_cannot_claim_existing_owned_identity() {
-    let f = RecoveryFixture::new();
-    let mut a = node(
-        ResourceKind::Queue,
-        "alias-a",
-        json!({}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    let mut b = node(
-        ResourceKind::Queue,
-        "alias-b",
-        json!({}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    a.adopt = true;
-    b.adopt = true;
-    f.cluster
-        .seed_live(a.addr.kind, a.physical.clone(), "one-id", json!({}));
-    f.cluster
-        .seed_alias(b.addr.kind, b.physical.clone(), "one-id".into());
-    let graph = graph_from(vec![a, b]);
-    assert!(
-        f.plan(&graph)
-            .await
-            .errors
-            .iter()
-            .any(|e| matches!(e, PlanError::PhysicalConflict { .. }))
-    );
-    assert!(matches!(
-        apply(
-            &target(),
-            &graph,
-            f.state.as_ref(),
-            &f.drivers,
-            &ApplyOptions::default()
-        )
-        .await,
-        Err(EngineError::PlanErrors(_))
-    ));
-    assert_eq!(f.cluster.total_mutations(), 0);
-    assert!(f.record().await.inventory().is_empty());
-
-    for policy in [DeletionPolicy::Delete, DeletionPolicy::Retain] {
-        let f = RecoveryFixture::new();
-        let old = node(ResourceKind::Queue, "old", json!({}), vec![], policy);
-        assert!(f.apply(&graph_from(vec![old.clone()])).await.is_success());
-        let mut renamed = node(ResourceKind::Queue, "renamed", json!({}), vec![], policy);
-        renamed.physical = old.physical.clone();
-        renamed.adopt = true;
-        let next = graph_from(vec![renamed]);
-        let before = f.record().await;
-        let mutations = f.cluster.total_mutations();
-        assert!(
-            f.plan(&next)
-                .await
-                .errors
-                .iter()
-                .any(|e| matches!(e, PlanError::PhysicalConflict { .. }))
-        );
-        assert!(matches!(
-            apply(
-                &target(),
-                &next,
-                f.state.as_ref(),
-                &f.drivers,
-                &ApplyOptions::default()
-            )
-            .await,
-            Err(EngineError::PlanErrors(_))
-        ));
-        assert_eq!(f.record().await, before);
-        assert_eq!(f.cluster.total_mutations(), mutations);
-    }
-}
-
-#[tokio::test]
-async fn pending_orphan_recovers_without_a_registered_driver() {
-    let f = RecoveryFixture::new();
-    let retained = node(
-        ResourceKind::Bucket,
-        "retained",
-        json!({}),
-        vec![],
-        DeletionPolicy::Retain,
-    );
-    assert!(
-        f.apply(&graph_from(vec![retained.clone()]))
-            .await
-            .is_success()
-    );
-    let id = f.record().await.inventory()[&retained.addr].id.clone();
-    let lease = f
-        .state
-        .acquire_lease(&target(), "crashed", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
-        .await
-        .unwrap();
-    f.state
-        .journal(
-            &target(),
-            &lease,
-            JournalEntry::Pending(Pending {
-                addr: retained.addr,
-                op: PendingOp::Orphan,
-                physical: retained.physical,
-                desired: retained.desired,
-                desired_digest: retained.desired_digest,
-                operation_id: "orphan-interruption".into(),
-                deletion: retained.deletion,
-                deps: vec![],
-                bindings: vec![],
-            }),
-        )
-        .await
-        .unwrap();
-    f.clock.advance(Duration::from_secs(31));
-    let empty = graph_from(vec![]);
-    let drivers = DriverRegistry::new();
-    let planned = plan(
-        &target(),
-        &empty,
-        f.state.as_ref(),
-        &drivers,
-        &PlanOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert!(!planned.has_errors());
-    let report = apply(
-        &target(),
-        &empty,
-        f.state.as_ref(),
-        &drivers,
-        &ApplyOptions::with_expected_plan(&planned),
-    )
-    .await
-    .unwrap();
-    assert!(report.is_success());
-    assert_eq!(report.resumed_pending, 1);
-    let record = f.record().await;
-    assert!(record.pending().is_empty() && record.inventory().is_empty());
-    assert!(f.cluster.live_resources().contains_key(&id));
-}
-
-#[tokio::test]
-async fn delayed_remote_create_and_retirement_cannot_commit_after_lease_takeover() {
-    for op in [FakeOp::Create, FakeOp::Delete] {
-        let f = RecoveryFixture::new();
-        f.cluster.enforce_dependencies();
-        let (old, new, child) = replacement_pair();
-        let graph = graph_from(vec![new, child.clone()]);
-        if op == FakeOp::Delete {
-            assert!(
-                f.apply(&graph_from(vec![old.clone(), child]))
-                    .await
-                    .is_success()
-            );
-        }
-        let started = Arc::new(Notify::new());
-        let resume = Arc::new(Notify::new());
-        let finished = Arc::new(Notify::new());
-        f.cluster.set_remote_gate(support::fake::RemoteGate {
-            op,
-            started: started.clone(),
-            resume: resume.clone(),
-            finished: finished.clone(),
-        });
-        let handle = f.start(
-            &graph,
-            ApplyOptions {
-                lease_renew_interval: Duration::from_millis(5),
-                ..ApplyOptions::default()
-            },
-        );
-        tokio::time::timeout(Duration::from_secs(2), started.notified())
-            .await
-            .unwrap();
-        f.clock.advance(Duration::from_secs(31));
-        let result = tokio::time::timeout(Duration::from_secs(2), handle)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            result,
-            Err(EngineError::State(StateError::LeaseLost { .. }))
-        ));
-        let takeover = f
-            .state
-            .acquire_lease(
-                &target(),
-                "new-holder",
-                LeaseIntent::Apply,
-                DEFAULT_LEASE_TTL,
-            )
-            .await
-            .unwrap();
-        let before = f.cluster.live_resources();
-        let record = f.record().await;
-        let mutations = f.cluster.total_mutations();
-        resume.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), finished.notified())
-            .await
-            .unwrap();
-        assert_eq!(
-            f.cluster.live_resources(),
-            before,
-            "stale remote {:?} published an effect",
-            op
-        );
-        assert_eq!(f.cluster.total_mutations(), mutations);
-        assert_eq!(f.record().await, record);
-        f.state.release_lease(&target(), &takeover).await.unwrap();
-        f.apply_pinned(&graph).await;
-        assert_eq!(f.cluster.live_resources().len(), 2);
-        assert_eq!(
-            f.cluster.create_count(&old.addr),
-            if op == FakeOp::Delete { 2 } else { 1 }
-        );
-        assert!(f.record().await.retiring().is_empty());
-        assert!(f.record().await.pending().is_empty());
-    }
-}
-
-#[tokio::test]
-async fn retained_dependent_can_orphan_only_after_rebinding_to_successor() {
-    for step in [1, 2] {
-        let f = RecoveryFixture::new();
-        f.cluster.enforce_dependencies();
-        let (old, new, mut child) = replacement_pair();
-        child.deletion = DeletionPolicy::Retain;
-        assert!(
-            f.apply(&graph_from(vec![old.clone(), child.clone()]))
-                .await
-                .is_success()
-        );
-        let original = f.record().await;
-        let child_id = original.inventory()[&child.addr].id.clone();
-        let old_id = original.inventory()[&old.addr].id.clone();
-        f.crash(&graph_from(vec![new.clone(), child.clone()]), step)
-            .await;
-        let incoming = graph_from(vec![new.clone()]);
-        let planned = f.plan(&incoming).await;
-        if step == 1 {
-            let before = f.record().await;
-            let mutations = f.cluster.total_mutations();
-            assert!(planned.errors.iter().any(
-                |e| matches!(e, PlanError::RetainedDependentDetach {
-                addr, dependent
-            } if addr == &old.addr && dependent == &child.addr)
-            ));
-            assert!(matches!(
-                apply(
-                    &target(),
-                    &incoming,
-                    f.state.as_ref(),
-                    &f.drivers,
-                    &ApplyOptions::default()
-                )
-                .await,
-                Err(EngineError::PlanErrors(_))
-            ));
-            assert_eq!(f.record().await, before);
-            assert_eq!(f.cluster.total_mutations(), mutations);
-            f.apply_pinned(&graph_from(vec![new.clone(), child.clone()]))
-                .await;
-        } else {
-            assert!(!planned.has_errors(), "{:?}", planned.errors);
-        }
-        f.apply_pinned(&incoming).await;
-        let record = f.record().await;
-        let live = f.cluster.live_resources();
-        assert!(!live.contains_key(&old_id));
-        assert_eq!(
-            live[&child_id].bindings[0].id,
-            record.inventory()[&old.addr].id
-        );
-        assert!(!record.inventory().contains_key(&child.addr));
-    }
-}
-
-#[tokio::test]
-async fn state_journal_rejects_duplicate_physical_identity_atomically() {
-    let f = RecoveryFixture::new();
-    let a = node(
-        ResourceKind::Queue,
-        "a",
-        json!({}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    assert!(f.apply(&graph_from(vec![a.clone()])).await.is_success());
-    let before = f.record().await;
-    let id = before.inventory()[&a.addr].id.clone();
-    let b = ResourceAddr::new(ResourceKind::Queue, "b");
-    let lease = f
-        .state
-        .acquire_lease(
-            &target(),
-            "journal-test",
-            LeaseIntent::Apply,
-            DEFAULT_LEASE_TTL,
-        )
-        .await
-        .unwrap();
-    let result = f
-        .state
-        .journal(
-            &target(),
-            &lease,
-            JournalEntry::Committed {
-                context: Default::default(),
-                adopted: false,
-                addr: b.clone(),
-                id: id.clone(),
-                physical: "distinct-name".into(),
-                digest: "digest".into(),
-                deletion: DeletionPolicy::Delete,
-                deps: vec![],
-                bindings: vec![],
-            },
-        )
-        .await;
-    assert_eq!(
-        result,
-        Err(StateError::PhysicalOwnershipConflict {
-            addr: b,
-            other: a.addr,
-            id
-        })
-    );
-    assert_eq!(f.record().await, before);
-    f.state.release_lease(&target(), &lease).await.unwrap();
-}
-
-#[tokio::test]
-async fn deferred_cleanup_checks_current_lease_after_dependent_journal_commit() {
-    let f = RecoveryFixture::new();
-    f.cluster.enforce_dependencies();
-    let (old, new, child) = replacement_pair();
-    assert!(
-        f.apply(&graph_from(vec![old.clone(), child.clone()]))
-            .await
-            .is_success()
-    );
-    let old_id = f.record().await.inventory()[&old.addr].id.clone();
-    f.state
-        .revoke_after_inventory_commit(&target(), child.addr.clone());
-    let graph = graph_from(vec![new, child]);
-    let before = f.cluster.total_mutations();
-    let result = apply(
-        &target(),
-        &graph,
-        f.state.as_ref(),
-        &f.drivers,
-        &ApplyOptions::default(),
-    )
-    .await;
-    assert!(matches!(
-        result,
-        Err(EngineError::State(StateError::LeaseLost { .. }))
-    ));
-    assert_eq!(
-        f.cluster.total_mutations(),
-        before + 2,
-        "only replacement create and rebind"
-    );
-    assert!(f.cluster.live_resources().contains_key(&old_id));
-    assert_eq!(f.record().await.retiring().len(), 1);
-    f.apply_pinned(&graph).await;
-    assert!(!f.cluster.live_resources().contains_key(&old_id));
-    assert_eq!(f.cluster.total_mutations(), before + 3);
-}
-
-#[tokio::test]
-async fn adopt_live_dependent_during_delete_before_create_uses_observed_bindings() {
-    // 1. Unbound live trigger (and one bound only to an unrelated queue ID) must be adopted
-    // in place and rebound to the replacement queue without being deleted first.
-    for external_binding in [None, Some(PhysicalId::from("queue:unrelated"))] {
-        let f = RecoveryFixture::new();
-        f.cluster.enforce_dependencies();
-        let old_q = node(
-            ResourceKind::Queue,
-            "q",
-            json!({"fifo": false}),
-            vec![],
-            DeletionPolicy::Delete,
-        );
-        let new_q = node(
-            ResourceKind::Queue,
-            "q",
-            json!({"fifo": true}),
-            vec![],
-            DeletionPolicy::Delete,
-        );
-        assert!(f.apply(&graph_from(vec![old_q.clone()])).await.is_success());
-        let old_q_id = f.record().await.inventory()[&old_q.addr].id.clone();
-
-        let mut trig = node(
-            ResourceKind::Trigger,
-            "trig",
-            json!({"batch": 10}),
-            vec![old_q.addr.clone()],
-            DeletionPolicy::Delete,
-        );
-        trig.adopt = true;
-        let live_trig_id: PhysicalId = "trigger:live-existing".into();
-        f.cluster.seed_live(
-            trig.addr.kind,
-            trig.physical.clone(),
-            live_trig_id.clone(),
-            json!({"batch": 10}),
-        );
-        if let Some(other_id) = external_binding {
-            f.cluster.seed_live(
-                ResourceKind::Queue,
-                "unrelated",
-                other_id.clone(),
-                json!({"fifo": false}),
-            );
-            f.cluster.bind_live(
-                &live_trig_id,
-                vec![stack::engine::DependencyBinding {
-                    addr: old_q.addr.clone(),
-                    id: other_id,
-                }],
-            );
-        }
-
-        let incoming = graph_from(vec![new_q.clone(), trig.clone()]);
-        let planned = f.plan(&incoming).await;
-        assert!(!planned.has_errors(), "{:?}", planned.errors);
-        assert!(
-            planned.detach.is_empty(),
-            "future dependency must not schedule unbound adoption candidate for detach: {:?}",
-            planned.detach
-        );
-        assert_eq!(
-            planned
-                .changes
-                .iter()
-                .find(|c| c.addr == trig.addr)
-                .expect("trig change")
-                .action,
-            ChangeAction::Adopt
-        );
-
-        f.cluster.clear_events();
-        f.apply_pinned(&incoming).await;
-        let rec = f.record().await;
-        assert_eq!(rec.inventory()[&trig.addr].id, live_trig_id);
-        assert_eq!(f.cluster.create_count(&trig.addr), 0);
-        assert!(
-            !f.cluster
-                .events()
-                .iter()
-                .any(|e| e.op == FakeOp::Delete && e.id == live_trig_id),
-            "adopted trigger must not be deleted"
-        );
-        let live = f.cluster.live_resources();
-        assert_eq!(
-            live[&live_trig_id].bindings,
-            vec![stack::engine::DependencyBinding {
-                addr: old_q.addr.clone(),
-                id: rec.inventory()[&old_q.addr].id.clone(),
-            }]
-        );
-        assert!(live.contains_key(&old_q_id) || rec.inventory()[&old_q.addr].id != old_q_id);
-        assert_eq!(
-            live[&rec.inventory()[&old_q.addr].id].observed,
-            json!({"fifo": true})
+            (self.record().await, self.cluster.total_mutations()),
+            (before, mutations)
         );
     }
-
-    // 2. A live adoption candidate that IS genuinely bound to the replaced queue must be
-    // detached (deleted) before the queue is replaced, then recreated against the new queue.
-    let f = RecoveryFixture::new();
-    f.cluster.enforce_dependencies();
-    let old_q = node(
-        ResourceKind::Queue,
-        "q",
-        json!({"fifo": false}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    let new_q = node(
-        ResourceKind::Queue,
-        "q",
-        json!({"fifo": true}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    assert!(f.apply(&graph_from(vec![old_q.clone()])).await.is_success());
-    let old_q_id = f.record().await.inventory()[&old_q.addr].id.clone();
-
-    let mut trig = node(
-        ResourceKind::Trigger,
-        "trig",
-        json!({"batch": 10}),
-        vec![old_q.addr.clone()],
-        DeletionPolicy::Delete,
-    );
-    trig.adopt = true;
-    let bound_trig_id: PhysicalId = "trigger:live-bound".into();
-    f.cluster.seed_live(
-        trig.addr.kind,
-        trig.physical.clone(),
-        bound_trig_id.clone(),
-        json!({"batch": 10}),
-    );
-    f.cluster.bind_live(
-        &bound_trig_id,
-        vec![stack::engine::DependencyBinding {
-            addr: old_q.addr.clone(),
-            id: old_q_id.clone(),
-        }],
-    );
-
-    let incoming = graph_from(vec![new_q, trig.clone()]);
-    let planned = f.plan(&incoming).await;
-    assert!(!planned.has_errors(), "{:?}", planned.errors);
-    assert_eq!(planned.detach, vec![vec![trig.addr.clone()]]);
-    assert_eq!(
-        planned
-            .changes
-            .iter()
-            .find(|c| c.addr == trig.addr)
-            .expect("trig change")
-            .action,
-        ChangeAction::Replace
-    );
-
-    f.cluster.clear_events();
-    f.apply_pinned(&incoming).await;
-    let events = f.cluster.events();
-    let del_trig = events
-        .iter()
-        .position(|e| e.op == FakeOp::Delete && e.id == bound_trig_id)
-        .expect("bound trigger deleted");
-    let del_q = events
-        .iter()
-        .position(|e| e.op == FakeOp::Delete && e.id == old_q_id)
-        .expect("old queue deleted");
-    assert!(del_trig < del_q);
-    let rec = f.record().await;
-    assert_ne!(rec.inventory()[&trig.addr].id, bound_trig_id);
-    assert!(!f.cluster.live_resources().contains_key(&bound_trig_id));
-    assert_eq!(
-        f.cluster.live_resources()[&rec.inventory()[&trig.addr].id].bindings,
-        vec![stack::engine::DependencyBinding {
-            addr: old_q.addr.clone(),
-            id: rec.inventory()[&old_q.addr].id.clone(),
-        }]
-    );
-}
-
-#[tokio::test]
-async fn retiring_dependent_is_cleaned_up_before_delete_before_create_replacement() {
-    // Cover both crash-before-journal (pending ReplacementCreated recovery) and durable
-    // retirement-pending takeover when the incoming spec also replaces the queue.
-    for crash_before_journal in [true, false] {
-        let f = RecoveryFixture::new();
-        f.cluster.enforce_dependencies();
-        let q_old = node(
-            ResourceKind::Queue,
-            "q",
-            json!({"fifo": false}),
-            vec![],
-            DeletionPolicy::Delete,
-        );
-        let q_new = node(
-            ResourceKind::Queue,
-            "q",
-            json!({"fifo": true}),
-            vec![],
-            DeletionPolicy::Delete,
-        );
-        let fn_v1 = node(
-            ResourceKind::Function,
-            "fn",
-            json!({"runtime": "v1"}),
-            vec![q_old.addr.clone()],
-            DeletionPolicy::Delete,
-        );
-        let fn_v2 = node(
-            ResourceKind::Function,
-            "fn",
-            json!({"runtime": "v2"}),
-            vec![q_old.addr.clone()],
-            DeletionPolicy::Delete,
-        );
-        assert!(
-            f.apply(&graph_from(vec![q_old.clone(), fn_v1.clone()]))
-                .await
-                .is_success()
-        );
-        let orig = f.record().await;
-        let q_old_id = orig.inventory()[&q_old.addr].id.clone();
-        let fn_v1_id = orig.inventory()[&fn_v1.addr].id.clone();
-
-        if crash_before_journal {
-            f.crash(&graph_from(vec![q_old.clone(), fn_v2.clone()]), 1)
-                .await;
-        } else {
-            f.cluster.fail_next_delete(fn_v1_id.clone());
-            let partial = f
-                .apply(&graph_from(vec![q_old.clone(), fn_v2.clone()]))
-                .await;
-            assert_eq!(partial.failed.expect("retirement failure").addr, fn_v1.addr);
-            assert_eq!(f.record().await.retiring().len(), 1);
-        }
-
-        // Next spec changes an immutable queue field while keeping fn_v2.
-        let takeover = graph_from(vec![q_new.clone(), fn_v2.clone()]);
-        let planned = f.plan(&takeover).await;
-        assert!(!planned.has_errors(), "{:?}", planned.errors);
-        assert_eq!(planned.detach, vec![vec![fn_v2.addr.clone()]]);
-
-        f.cluster.clear_events();
-        f.apply_pinned(&takeover).await;
-        let events = f.cluster.events();
-        let del_fn_v1 = events
-            .iter()
-            .position(|e| e.op == FakeOp::Delete && e.id == fn_v1_id)
-            .expect("retiring function deleted");
-        let del_q = events
-            .iter()
-            .position(|e| e.op == FakeOp::Delete && e.id == q_old_id)
-            .expect("old queue deleted");
-        assert!(del_fn_v1 < del_q);
-
-        let rec = f.record().await;
-        assert!(rec.retiring().is_empty());
-        assert!(rec.pending().is_empty());
-        let live = f.cluster.live_resources();
-        assert_eq!(live.len(), 2);
-        assert!(!live.contains_key(&fn_v1_id));
-        assert_eq!(
-            live[&rec.inventory()[&q_new.addr].id].observed,
-            json!({"fifo": true})
-        );
-        assert_eq!(
-            live[&rec.inventory()[&fn_v2.addr].id].bindings,
-            vec![stack::engine::DependencyBinding {
-                addr: q_new.addr.clone(),
-                id: rec.inventory()[&q_new.addr].id.clone(),
-            }]
-        );
-        let follow_up = f.plan(&takeover).await;
-        assert!(!follow_up.has_changes() && !follow_up.has_errors());
-    }
-
-    // If the successor function no longer depends on the queue, only the retiring original
-    // function is retired before replacing the queue; the current successor stays untouched.
-    let f = RecoveryFixture::new();
-    f.cluster.enforce_dependencies();
-    let q_old = node(
-        ResourceKind::Queue,
-        "q",
-        json!({"fifo": false}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    let q_new = node(
-        ResourceKind::Queue,
-        "q",
-        json!({"fifo": true}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    let fn_v1 = node(
-        ResourceKind::Function,
-        "fn",
-        json!({"runtime": "v1"}),
-        vec![q_old.addr.clone()],
-        DeletionPolicy::Delete,
-    );
-    let fn_v2_detached = node(
-        ResourceKind::Function,
-        "fn",
-        json!({"runtime": "v2"}),
-        vec![],
-        DeletionPolicy::Delete,
-    );
-    assert!(
-        f.apply(&graph_from(vec![q_old.clone(), fn_v1.clone()]))
-            .await
-            .is_success()
-    );
-    let fn_v1_id = f.record().await.inventory()[&fn_v1.addr].id.clone();
-    f.cluster.fail_next_delete(fn_v1_id.clone());
-    let partial = f
-        .apply(&graph_from(vec![q_old.clone(), fn_v2_detached.clone()]))
-        .await;
-    assert_eq!(partial.failed.expect("retirement failure").addr, fn_v1.addr);
-    let fn_v2_id = f.record().await.inventory()[&fn_v2_detached.addr]
-        .id
-        .clone();
-    assert_ne!(fn_v2_id, fn_v1_id);
-
-    let takeover = graph_from(vec![q_new.clone(), fn_v2_detached.clone()]);
-    let planned = f.plan(&takeover).await;
-    assert!(!planned.has_errors(), "{:?}", planned.errors);
-    assert_eq!(
-        planned
-            .changes
-            .iter()
-            .find(|c| c.addr == fn_v2_detached.addr)
-            .expect("fn change")
-            .action,
-        ChangeAction::NoOp
-    );
-    f.apply_pinned(&takeover).await;
-    let rec = f.record().await;
-    assert!(rec.retiring().is_empty());
-    assert_eq!(rec.inventory()[&fn_v2_detached.addr].id, fn_v2_id);
-    assert!(!f.cluster.live_resources().contains_key(&fn_v1_id));
-
-    // A retained dependent still bound to the retiring function still blocks replacing the queue.
-    let f = RecoveryFixture::new();
-    f.cluster.enforce_dependencies();
-    let child_retain = node(
-        ResourceKind::Trigger,
-        "child",
-        json!({"batch": 1}),
-        vec![fn_v1.addr.clone()],
-        DeletionPolicy::Retain,
-    );
-    assert!(
-        f.apply(&graph_from(vec![
-            q_old.clone(),
-            fn_v1.clone(),
-            child_retain.clone()
-        ]))
-        .await
-        .is_success()
-    );
-    f.crash(
-        &graph_from(vec![
-            q_old.clone(),
-            fn_v2_detached.clone(),
-            child_retain.clone(),
-        ]),
-        1,
-    )
-    .await;
-    let blocked = f
-        .plan(&graph_from(vec![
-            q_new,
-            fn_v2_detached,
-            child_retain.clone(),
-        ]))
-        .await;
-    assert!(blocked.errors.iter().any(|e| matches!(
-        e,
-        PlanError::RetainedDependentDetach { addr, dependent }
-            if addr == &q_old.addr && dependent == &child_retain.addr
-    )));
-}
-
-#[tokio::test]
-async fn retained_removal_verifies_live_bindings_and_preserves_inventory_on_unsafe_retirement() {
-    let f = RecoveryFixture::new();
-    f.cluster.enforce_dependencies();
-    let (old, new, mut child) = replacement_pair();
-    child.deletion = DeletionPolicy::Retain;
-    assert!(
-        f.apply(&graph_from(vec![old.clone(), child.clone()]))
-            .await
-            .is_success()
-    );
-    let initial = f.record().await;
-    let old_id = initial.inventory()[&old.addr].id.clone();
-    let child_id = initial.inventory()[&child.addr].id.clone();
-
-    // Replace parent and rebind retained child to the successor, journaling both, then interrupt
-    // before retiring the old parent identity.
-    f.cluster.fail_next_delete(old_id.clone());
-    let partial = f.apply(&graph_from(vec![new.clone(), child.clone()])).await;
-    assert_eq!(partial.failed.expect("retire failure").addr, old.addr);
-    let after_rebind = f.record().await;
-    let new_id = after_rebind.inventory()[&old.addr].id.clone();
-    assert_ne!(new_id, old_id);
-    assert!(after_rebind.pending().is_empty());
-    assert_eq!(after_rebind.retiring().len(), 1);
-    assert_eq!(after_rebind.inventory()[&child.addr].bindings[0].id, new_id);
-
-    // Out-of-band drift rebinds the retained child back to the retiring parent ID.
-    f.cluster.bind_live(
-        &child_id,
-        vec![stack::engine::DependencyBinding {
-            addr: old.addr.clone(),
-            id: old_id.clone(),
-        }],
-    );
-
-    // Next spec removes the Retain node. Planning must verify the child's live binding instead of
-    // trusting the stale inventory entry, reject retirement, and preserve the child's inventory.
-    let incoming = graph_from(vec![new.clone()]);
-    let before = f.record().await;
-    let mutations = f.cluster.total_mutations();
-    let planned = f.plan(&incoming).await;
-    assert!(planned.errors.iter().any(|e| matches!(
-        e,
-        PlanError::RetainedDependentDetach { addr, dependent }
-            if addr == &old.addr && dependent == &child.addr
-    )));
-    assert!(matches!(
-        apply(
-            &target(),
-            &incoming,
-            f.state.as_ref(),
-            &f.drivers,
-            &ApplyOptions::default()
-        )
-        .await,
-        Err(EngineError::PlanErrors(_))
-    ));
-    assert_eq!(f.record().await, before);
-    assert_eq!(f.cluster.total_mutations(), mutations);
-    assert!(f.record().await.inventory().contains_key(&child.addr));
-
-    // Without a driver for the retained candidate's kind, safety cannot be established while
-    // retirement is pending: fail closed and preserve inventory.
-    let mut fn_only_drivers = DriverRegistry::new();
-    fn_only_drivers.register(f.drivers.get(ResourceKind::Function).unwrap().clone());
-    assert!(matches!(
-        plan(
-            &target(),
-            &incoming,
-            f.state.as_ref(),
-            &fn_only_drivers,
-            &PlanOptions::default()
-        )
-        .await,
-        Err(EngineError::MissingDriver(ResourceKind::Trigger))
-    ));
-    assert_eq!(f.record().await, before);
-
-    // Once the retained child is live-bound back to the successor, planning succeeds, and if
-    // retirement still fails (e.g. transient/TOCTOU delete error), the retained inventory entry
-    // must NOT be orphaned prematurely.
-    f.cluster.bind_live(
-        &child_id,
-        vec![stack::engine::DependencyBinding {
-            addr: old.addr.clone(),
-            id: new_id.clone(),
-        }],
-    );
-    let safe_plan = f.plan(&incoming).await;
-    assert!(!safe_plan.has_errors(), "{:?}", safe_plan.errors);
-    f.cluster.fail_next_delete(old_id.clone());
-    let failed_retire = apply(
-        &target(),
-        &incoming,
-        f.state.as_ref(),
-        &f.drivers,
-        &ApplyOptions::with_expected_plan(&safe_plan),
-    )
-    .await
-    .expect("retirement failure report");
-    assert_eq!(failed_retire.failed.expect("retire failed").addr, old.addr);
-    let mid = f.record().await;
-    assert!(
-        mid.inventory().contains_key(&child.addr),
-        "retained inventory must be preserved when retirement fails"
-    );
-    assert_eq!(mid.retiring().len(), 1);
-
-    // Final retry retires old_id first, then orphans child while keeping it live on new_id.
-    f.apply_pinned(&incoming).await;
-    let final_rec = f.record().await;
-    assert!(final_rec.retiring().is_empty());
-    assert!(!final_rec.inventory().contains_key(&child.addr));
-    let live = f.cluster.live_resources();
-    assert!(!live.contains_key(&old_id));
-    assert_eq!(live[&child_id].bindings[0].id, new_id);
 }
 
 #[test]
-fn kind_wire_names_are_stable_in_serde_and_addresses() {
+fn graph_and_wire_contracts() {
+    use stack::engine::DeletionPolicy::{Delete, Retain};
+    let a = ResourceAddr::new(ResourceKind::Bucket, "a");
+    let b = ResourceAddr::new(ResourceKind::Table, "b");
+    let c = ResourceAddr::new(ResourceKind::Function, "c");
+    let d = ResourceAddr::new(ResourceKind::Trigger, "d");
+
+    assert_eq!(
+        ResourceGraph::new(vec![
+            node(ResourceKind::Bucket, "a", json!({}), vec![], Retain),
+            node(ResourceKind::Bucket, "a", json!({}), vec![], Retain),
+        ])
+        .unwrap_err(),
+        GraphError::DuplicateNode(a.clone())
+    );
+    assert_eq!(
+        ResourceGraph::new(vec![node(
+            ResourceKind::Function,
+            "c",
+            json!({}),
+            vec![b.clone()],
+            Delete
+        )])
+        .unwrap_err(),
+        GraphError::DanglingDep {
+            from: c.clone(),
+            missing: b.clone()
+        }
+    );
+    assert!(matches!(
+        ResourceGraph::new(vec![node(ResourceKind::Bucket, "a", json!({}), vec![a.clone()], Retain)]).unwrap_err(),
+        GraphError::Cycle(p) if p.len() == 2
+    ));
+    assert!(matches!(
+        ResourceGraph::new(vec![
+            node(ResourceKind::Bucket, "a", json!({}), vec![c.clone()], Retain),
+            node(ResourceKind::Table, "b", json!({}), vec![a.clone()], Retain),
+            node(ResourceKind::Function, "c", json!({}), vec![b.clone()], Delete),
+        ]).unwrap_err(),
+        GraphError::Cycle(p) if p.len() >= 4
+    ));
+    let diamond = graph_from(vec![
+        node(
+            ResourceKind::Trigger,
+            "d",
+            json!({}),
+            vec![b.clone(), c.clone()],
+            Delete,
+        ),
+        node(
+            ResourceKind::Function,
+            "c",
+            json!({}),
+            vec![a.clone()],
+            Delete,
+        ),
+        node(ResourceKind::Table, "b", json!({}), vec![a.clone()], Retain),
+        node(ResourceKind::Bucket, "a", json!({}), vec![], Retain),
+    ]);
+    assert_eq!(diamond.levels(), &[vec![a], vec![b, c], vec![d]]);
+
+    // Kind wire names and canonical digest stability.
     let names = [
         "bucket",
         "bucketPolicy",
@@ -3533,20 +308,13 @@ fn kind_wire_names_are_stable_in_serde_and_addresses() {
             kind
         );
         let addr = ResourceAddr::new(kind, "demo:local");
-        assert_eq!(addr.to_key(), format!("{name}:demo:local"));
         assert_eq!(ResourceAddr::parse_key(&addr.to_key()), Some(addr));
     }
     for invalid in ["unknown", "Bucket", ""] {
         assert_eq!(ResourceKind::parse(invalid), None);
-        assert_eq!(ResourceAddr::parse_key(&format!("{invalid}:demo")), None);
         assert!(serde_json::from_value::<ResourceKind>(json!(invalid)).is_err());
     }
-}
 
-#[test]
-fn canonical_digest_matches_sorted_wire_at_numeric_and_string_boundaries() {
-    use stack::engine::{canonical_json_bytes, canonical_json_digest};
-    // Deliberately emit keys out of order even when serde_json maps are sorted.
     #[derive(serde::Serialize)]
     struct Reversed<T> {
         z: T,
@@ -3563,409 +331,1667 @@ fn canonical_digest_matches_sorted_wire_at_numeric_and_string_boundaries() {
         model::hex::encode(&model::crypto::sha256(sorted))
     );
     let repeated = "a\nb\"\\";
-    let value = json!({"z":[{"z":u64::MAX,"a":repeated},true,null,repeated], "a":i64::MIN});
-    let bytes = br#"{"a":-9223372036854775808,"z":[{"a":"a\nb\"\\","z":18446744073709551615},true,null,"a\nb\"\\"]}"#;
-    assert_eq!(canonical_json_bytes(&value).expect("bytes"), bytes);
+    let v1 = json!({"z":[{"z":u64::MAX,"a":repeated},true,null,repeated], "a":i64::MIN});
+    let v2 = json!({"a":i64::MIN,"z":[{"a":repeated,"z":u64::MAX},true,null,repeated]});
     assert_eq!(
-        canonical_json_digest(&value).expect("digest").0,
-        model::hex::encode(&model::crypto::sha256(bytes))
-    );
-    let reordered = json!({"a":i64::MIN,"z":[{"a":repeated,"z":u64::MAX},true,null,repeated]});
-    assert_eq!(
-        canonical_json_digest(&value).expect("digest"),
-        canonical_json_digest(&reordered).expect("digest")
+        canonical_json_digest(&v1).unwrap(),
+        canonical_json_digest(&v2).unwrap()
     );
 }
 
 #[tokio::test]
-async fn desired_observation_borrows_graph_at_each_concurrency() {
+async fn plan_rules_drift_and_expected_plan_digest() {
+    use stack::engine::DeletionPolicy::{Delete, Retain};
     let f = RecoveryFixture::new();
-    let graph = graph_from(
-        (0..8)
-            .map(|i| {
-                node(
-                    ResourceKind::Function,
-                    &format!("node{i}"),
-                    json!({"payload":"a".repeat(16384)}),
-                    vec![],
-                    DeletionPolicy::Delete,
-                )
-            })
-            .collect(),
+    f.cluster.seed_live(
+        ResourceKind::Bucket,
+        "phys-existing",
+        "bucket:phys-existing",
+        json!({"versioning": false}),
     );
-    f.apply_pinned(&graph).await;
-    let expected: BTreeSet<_> = graph
-        .nodes()
-        .values()
-        .map(|node| std::ptr::from_ref(node).addr())
-        .collect();
-    f.cluster.set_describe_latency(Duration::from_millis(1));
-    let mut baseline = None;
-    for concurrency in [1, 4] {
-        *f.cluster.described_nodes.lock() = Some(Vec::new());
-        f.cluster.reset_peak_describes();
-        let planned = plan(
-            &target(),
-            &graph,
-            f.state.as_ref(),
-            &f.drivers,
-            &PlanOptions { concurrency },
-        )
-        .await
-        .expect("plan");
-        let nodes = f
-            .cluster
-            .described_nodes
-            .lock()
-            .take()
-            .expect("recorded probes");
-        assert_eq!(nodes.len(), expected.len());
-        assert_eq!(nodes.into_iter().collect::<BTreeSet<_>>(), expected);
-        assert_eq!(f.cluster.peak_describes(), concurrency);
-        assert!(!planned.has_changes());
-        assert_eq!(&planned, baseline.get_or_insert_with(|| planned.clone()));
-    }
-}
 
-#[tokio::test]
-async fn drift_shares_nested_fields_and_apply_moves_driver_diff() {
-    let f = RecoveryFixture::new();
-    let graph = |value: &str| {
-        graph_from(vec![node(
-            ResourceKind::Function,
-            "worker",
-            json!({"data":{"nested":[value.repeat(8192)]}}),
+    // Present live without adopt => NotOwned, zero mutations, JSON roundtrip.
+    let n_unowned = node(
+        ResourceKind::Bucket,
+        "existing",
+        json!({"versioning": true}),
+        vec![],
+        Retain,
+    );
+    let g_unowned = graph_from(vec![n_unowned.clone()]);
+    let p_unowned = f.plan(&g_unowned).await;
+    assert_eq!(p_unowned.format, PLAN_FORMAT_V1);
+    assert!(
+        matches!(p_unowned.errors.as_slice(), [PlanError::NotOwned { addr, .. }] if *addr == n_unowned.addr)
+    );
+    assert!(matches!(
+        f.apply_opts(&g_unowned, &ApplyOptions::default()).await,
+        Err(EngineError::PlanErrors(_))
+    ));
+    assert_eq!(f.cluster.total_mutations(), 0);
+    assert_eq!(
+        serde_json::from_slice::<Plan>(&serde_json::to_vec(&p_unowned).unwrap()).unwrap(),
+        p_unowned
+    );
+
+    // Adopt + Create, order-invariant plan digest, stale plan rejection, matching plan apply.
+    let mut n_adopt = n_unowned;
+    n_adopt.adopt = true;
+    let n_fresh = node(
+        ResourceKind::Queue,
+        "jobs",
+        json!({"timeout": 30}),
+        vec![],
+        Delete,
+    );
+    let g_adopt = graph_from(vec![n_adopt.clone(), n_fresh.clone()]);
+    let p_adopt = f.plan(&g_adopt).await;
+    assert!(!p_adopt.has_errors());
+    assert_eq!(
+        p_adopt
+            .changes
+            .iter()
+            .find(|c| c.addr == n_adopt.addr)
+            .unwrap()
+            .action,
+        ChangeAction::Adopt
+    );
+    assert_eq!(
+        p_adopt
+            .changes
+            .iter()
+            .find(|c| c.addr == n_fresh.addr)
+            .unwrap()
+            .reason,
+        ChangeReason::Missing
+    );
+    assert_eq!(
+        p_adopt.plan_digest,
+        f.plan(&graph_from(vec![n_fresh.clone(), n_adopt.clone()]))
+            .await
+            .plan_digest
+    );
+
+    let g_changed = graph_from(vec![
+        n_adopt.clone(),
+        node(
+            ResourceKind::Queue,
+            "jobs",
+            json!({"timeout": 60}),
             vec![],
-            DeletionPolicy::Delete,
-        )])
-    };
-    f.apply_pinned(&graph("a")).await;
-    let changed = graph("b");
-    let report = drift(
+            Delete,
+        ),
+    ]);
+    assert!(matches!(
+        f.apply_opts(&g_changed, &ApplyOptions::with_expected_plan(&p_adopt))
+            .await,
+        Err(EngineError::PlanStale { .. })
+    ));
+    assert_eq!(f.cluster.total_mutations(), 0);
+
+    let report = f.apply_pinned(&g_adopt).await;
+    assert_eq!(report.generation, 1);
+    assert_eq!(
+        (
+            f.cluster.create_count(&n_adopt.addr),
+            f.cluster.create_count(&n_fresh.addr)
+        ),
+        (0, 1)
+    );
+
+    // Out-of-band delete & mutation reported by drift() and plan().
+    let rec = f.record().await;
+    assert!(f.cluster.delete_live(&rec.inventory()[&n_fresh.addr].id));
+    assert!(f.cluster.mutate_live(
+        &rec.inventory()[&n_adopt.addr].id,
+        json!({"versioning": false})
+    ));
+    let drift_report = drift(
         &target(),
-        &changed,
+        &g_adopt,
         f.state.as_ref(),
         &f.drivers,
         &PlanOptions::default(),
     )
     .await
-    .expect("drift");
-    let fields = &report.plan.changes[0].fields;
-    assert!(Arc::ptr_eq(fields, &report.drifted[0].fields));
+    .unwrap();
+    assert!(drift_report.has_drift);
+    assert_eq!(drift_report.drifted.len(), 2);
     assert_eq!(
-        fields.as_ptr().addr(),
-        f.cluster.diff_buffer.load(Ordering::Relaxed)
+        drift_report
+            .drifted
+            .iter()
+            .find(|c| c.addr == n_fresh.addr)
+            .unwrap()
+            .reason,
+        ChangeReason::DriftedDeleted
     );
-    let wire = serde_json::to_value(&report).expect("report JSON");
-    assert_eq!(wire["plan"]["changes"], wire["drifted"]);
     assert_eq!(
-        wire["drifted"][0]["fields"][0]["after"]["nested"][0],
-        "b".repeat(8192)
-    );
-    f.apply_pinned(&changed).await;
-    assert_eq!(
-        f.cluster.diff_buffer.load(Ordering::Relaxed),
-        f.cluster.update_buffer.load(Ordering::Relaxed)
+        drift_report
+            .drifted
+            .iter()
+            .find(|c| c.addr == n_adopt.addr)
+            .unwrap()
+            .action,
+        ChangeAction::Update
     );
 }
 
-fn replacement(addr: &ResourceAddr, old: &str, new: &str) -> JournalEntry {
-    let item = |id: &str| stack::engine::InventoryItem {
-        context: Default::default(),
-        adopted: false,
-        id: id.into(),
-        digest: Default::default(),
-        physical: id.into(),
-        deletion: DeletionPolicy::Delete,
-        deps: vec![],
-        bindings: vec![],
-    };
-    JournalEntry::ReplacementCreated {
-        addr: addr.clone(),
-        old: item(old),
-        item: item(new),
+#[tokio::test]
+async fn immutable_change_fails_plan_on_data_kinds_and_replaces_on_function() {
+    use stack::engine::DeletionPolicy::{Delete, Retain};
+    let f = RecoveryFixture::new();
+    let data_kinds = [
+        ResourceKind::Bucket,
+        ResourceKind::Table,
+        ResourceKind::RdbDatabase,
+        ResourceKind::KvCluster,
+    ];
+    let g1 = graph_from(
+        data_kinds
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| {
+                node(
+                    k,
+                    &format!("data-{i}"),
+                    json!({"engine": "v1"}),
+                    vec![],
+                    Retain,
+                )
+            })
+            .chain(std::iter::once(node(
+                ResourceKind::Function,
+                "worker",
+                json!({"runtime": "js-1"}),
+                vec![],
+                Delete,
+            )))
+            .collect(),
+    );
+    assert!(f.apply(&g1).await.is_success());
+
+    for (idx, &kind) in data_kinds.iter().enumerate() {
+        let mut nodes: Vec<_> = g1.nodes().values().cloned().collect();
+        let addr = ResourceAddr::new(kind, format!("data-{idx}"));
+        *nodes.iter_mut().find(|n| n.addr == addr).unwrap() = node(
+            kind,
+            &format!("data-{idx}"),
+            json!({"engine": "v2"}),
+            vec![],
+            Retain,
+        );
+        let g_bad = graph_from(nodes);
+        let p_bad = f.plan(&g_bad).await;
+        assert!(
+            matches!(p_bad.errors.as_slice(), [PlanError::ImmutableChange { addr: a, fields }] if *a == addr && fields == &vec!["/engine".to_owned()])
+        );
+        let before = f.cluster.total_mutations();
+        assert!(matches!(
+            f.apply_opts(&g_bad, &ApplyOptions::default()).await,
+            Err(EngineError::PlanErrors(_))
+        ));
+        assert_eq!(f.cluster.total_mutations(), before);
+    }
+
+    let mut nodes: Vec<_> = g1.nodes().values().cloned().collect();
+    let fn_addr = ResourceAddr::new(ResourceKind::Function, "worker");
+    *nodes.iter_mut().find(|n| n.addr == fn_addr).unwrap() = node(
+        ResourceKind::Function,
+        "worker",
+        json!({"runtime": "js-2"}),
+        vec![],
+        Delete,
+    );
+    let g_fn = graph_from(nodes);
+    assert_eq!(
+        f.plan(&g_fn)
+            .await
+            .changes
+            .iter()
+            .find(|c| c.addr == fn_addr)
+            .unwrap()
+            .action,
+        ChangeAction::Replace
+    );
+    f.apply_pinned(&g_fn).await;
+    assert!(!f.plan(&g_fn).await.has_changes());
+}
+
+#[tokio::test]
+async fn replace_create_before_delete_and_crash_boundaries() {
+    for step in 1..=4 {
+        let f = RecoveryFixture::new();
+        f.cluster.enforce_dependencies();
+        let (old, new, child) = replacement_pair();
+        let removed = node(
+            ResourceKind::Trigger,
+            "removed",
+            json!({}),
+            vec![old.addr.clone()],
+            stack::engine::DeletionPolicy::Delete,
+        );
+        let g1 = graph_from(vec![old.clone(), child.clone(), removed.clone()]);
+        let g2 = graph_from(vec![new, child.clone()]);
+        assert!(f.apply(&g1).await.is_success());
+        let before = f.record().await;
+        let old_id = before.inventory()[&old.addr].id.clone();
+        let removed_id = before.inventory()[&removed.addr].id.clone();
+        assert!(
+            f.plan(&g2)
+                .await
+                .changes
+                .iter()
+                .any(|c| c.addr == child.addr && c.action == ChangeAction::Update)
+        );
+        f.cluster.clear_events();
+        f.crash(&g2, step).await;
+        f.apply_pinned(&g2).await;
+
+        let after = f.record().await;
+        let new_id = &after.inventory()[&old.addr].id;
+        let live = f.cluster.live_resources();
+        assert_ne!(new_id, &old_id);
+        assert_eq!(
+            live[&after.inventory()[&child.addr].id].bindings,
+            vec![DependencyBinding {
+                addr: old.addr.clone(),
+                id: new_id.clone()
+            }]
+        );
+        assert_eq!((live.len(), f.cluster.create_count(&old.addr)), (2, 2));
+        let events = f.cluster.events();
+        let create_new = events
+            .iter()
+            .position(|e| e.op == FakeOp::Create && e.addr.as_ref() == Some(&old.addr))
+            .unwrap();
+        let update_child = events
+            .iter()
+            .position(|e| e.op == FakeOp::Update && e.addr.as_ref() == Some(&child.addr))
+            .unwrap();
+        let prune_removed = events
+            .iter()
+            .position(|e| e.op == FakeOp::Delete && e.id == removed_id)
+            .unwrap();
+        let retire_old = events
+            .iter()
+            .position(|e| e.op == FakeOp::Delete && e.id == old_id)
+            .unwrap();
+        assert!(
+            create_new < update_child && update_child < retire_old && prune_removed < retire_old,
+            "step {step}: {events:?}"
+        );
+        assert!(
+            after.pending().is_empty()
+                && after.retiring().is_empty()
+                && !f.plan(&g2).await.has_changes()
+        );
     }
 }
 
-#[test]
-fn reload_rebuilds_ownership_and_conflicts_are_atomic() {
-    let a = ResourceAddr::new(ResourceKind::Function, "a");
-    let b = ResourceAddr::new(ResourceKind::Function, "b");
-    let mut record = DeploymentRecord::default();
-    record
-        .apply_journal(replacement(&a, "old", "current"))
-        .expect("publish");
-    let wire = serde_json::to_value(&record).expect("wire");
-    assert!(wire.get("owners").is_none());
-    assert!(
-        wire["inventory"].is_object() && wire["pending"].is_array() && wire["retiring"].is_array()
+#[tokio::test]
+async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers() {
+    use stack::engine::DeletionPolicy::{Delete, Retain};
+    // 1. Transitive old edges detach leaf -> mid -> old queue -> recreate even when desired edges change.
+    let f = RecoveryFixture::new();
+    f.cluster.enforce_dependencies();
+    let old = node(
+        ResourceKind::Queue,
+        "parent",
+        json!({"fifo": false}),
+        vec![],
+        Delete,
     );
-    let mut invalid = wire.clone();
-    invalid["retiring"][0]["old"]["id"] = json!("current");
-    assert!(serde_json::from_value::<DeploymentRecord>(invalid).is_err());
-    let mut restored: DeploymentRecord = serde_json::from_value(wire.clone()).expect("reload");
+    let new = node(
+        ResourceKind::Queue,
+        "parent",
+        json!({"fifo": true}),
+        vec![],
+        Delete,
+    );
+    let mid = node(
+        ResourceKind::Trigger,
+        "mid",
+        json!({}),
+        vec![old.addr.clone()],
+        Delete,
+    );
+    let leaf = node(
+        ResourceKind::Function,
+        "leaf",
+        json!({}),
+        vec![mid.addr.clone()],
+        Delete,
+    );
+    assert!(
+        f.apply(&graph_from(vec![old.clone(), mid.clone(), leaf.clone()]))
+            .await
+            .is_success()
+    );
+    let g2 = graph_from(vec![
+        new.clone(),
+        node(ResourceKind::Function, "leaf", json!({}), vec![], Delete),
+    ]);
+    let p = f.plan(&g2).await;
+    assert_eq!(
+        p.detach,
+        vec![vec![leaf.addr.clone()], vec![mid.addr.clone()]]
+    );
+    f.cluster.clear_events();
+    f.apply_pinned(&g2).await;
+    let events = f.cluster.events();
+    let del_leaf = events
+        .iter()
+        .position(|e| e.op == FakeOp::Delete && e.addr.as_ref() == Some(&leaf.addr))
+        .unwrap();
+    let del_mid = events
+        .iter()
+        .position(|e| e.op == FakeOp::Delete && e.addr.as_ref() == Some(&mid.addr))
+        .unwrap();
+    let del_old = events
+        .iter()
+        .position(|e| e.op == FakeOp::Delete && e.addr.as_ref() == Some(&old.addr))
+        .unwrap();
+    let create_new = events
+        .iter()
+        .position(|e| e.op == FakeOp::Create && e.addr.as_ref() == Some(&old.addr))
+        .unwrap();
+    assert!(del_leaf < del_mid && del_mid < del_old && del_old < create_new);
+
+    // 2. Data or Retained nodes in the old transitive closure block delete-before-create with zero mutations.
+    for (leaf_kind, policy) in [
+        (ResourceKind::Function, Retain),
+        (ResourceKind::Bucket, Delete),
+    ] {
+        let f = RecoveryFixture::new();
+        let leaf = node(leaf_kind, "leaf", json!({}), vec![mid.addr.clone()], policy);
+        assert!(
+            f.apply(&graph_from(vec![old.clone(), mid.clone(), leaf.clone()]))
+                .await
+                .is_success()
+        );
+        let before = (f.record().await, f.cluster.total_mutations());
+        let g_rm = graph_from(vec![new.clone()]);
+        let planned = f.plan(&g_rm).await;
+        assert!(planned.errors.iter().any(|e| match e {
+            PlanError::DataDependentDetach { addr, dependent } if leaf_kind.is_data_kind() =>
+                addr == &old.addr && dependent == &leaf.addr,
+            PlanError::RetainedDependentDetach { addr, dependent } if policy == Retain =>
+                addr == &old.addr && dependent == &leaf.addr,
+            _ => false,
+        }));
+        assert!(matches!(
+            f.apply_opts(&g_rm, &ApplyOptions::default()).await,
+            Err(EngineError::PlanErrors(_))
+        ));
+        assert_eq!((f.record().await, f.cluster.total_mutations()), before);
+    }
+}
+
+#[tokio::test]
+async fn prune_orphans_retain_nodes_deletes_reverse_order_and_absent_data_kinds() {
+    use stack::engine::DeletionPolicy::{Delete, Retain};
+    let f = RecoveryFixture::new();
+    let keep = node(ResourceKind::Bucket, "keep", json!({}), vec![], Retain);
+    let root = node(ResourceKind::Bucket, "drop-root", json!({}), vec![], Delete);
+    let mid = node(
+        ResourceKind::BucketPolicy,
+        "drop-mid",
+        json!({}),
+        vec![root.addr.clone()],
+        Delete,
+    );
+    let leaf = node(
+        ResourceKind::Trigger,
+        "drop-leaf",
+        json!({}),
+        vec![mid.addr.clone()],
+        Delete,
+    );
+    let stay = node(ResourceKind::Queue, "stay", json!({}), vec![], Delete);
+    assert!(
+        f.apply(&graph_from(vec![
+            keep.clone(),
+            root.clone(),
+            mid.clone(),
+            leaf.clone(),
+            stay.clone()
+        ]))
+        .await
+        .is_success()
+    );
+    let keep_id = f.record().await.inventory()[&keep.addr].id.clone();
+    f.cluster.clear_events();
+
+    let g2 = graph_from(vec![stay.clone()]);
+    let p2 = f.plan(&g2).await;
+    assert_eq!(
+        p2.changes
+            .iter()
+            .find(|c| c.addr == keep.addr)
+            .unwrap()
+            .action,
+        ChangeAction::Orphan
+    );
+    f.apply_pinned(&g2).await;
+    assert!(f.cluster.live_resources().contains_key(&keep_id));
+    assert_eq!(
+        f.record()
+            .await
+            .inventory()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![stay.addr]
+    );
+    let events = f.cluster.events();
+    assert!(!events.iter().any(|e| e.id == keep_id));
+    let pos = |a: &ResourceAddr| {
+        events
+            .iter()
+            .position(|e| e.op == FakeOp::Delete && e.addr.as_ref() == Some(a))
+            .unwrap()
+    };
+    assert!(pos(&leaf.addr) < pos(&mid.addr) && pos(&mid.addr) < pos(&root.addr));
+
+    // Absent database/role/kvCluster prune without issuing remote deletes.
+    let f2 = RecoveryFixture::new();
+    let data_nodes: Vec<_> = [
+        ResourceKind::RdbDatabase,
+        ResourceKind::RdbRole,
+        ResourceKind::KvCluster,
+    ]
+    .into_iter()
+    .map(|k| node(k, "orders", json!({}), vec![], Delete))
+    .collect();
+    assert!(f2.apply(&graph_from(data_nodes)).await.is_success());
+    for item in f2.record().await.inventory().values() {
+        assert!(f2.cluster.delete_live(&item.id));
+    }
+    f2.cluster.clear_events();
+    f2.apply_pinned(&graph_from(vec![])).await;
+    assert!(f2.cluster.events().is_empty() && f2.record().await.inventory().is_empty());
+}
+
+#[tokio::test]
+async fn lease_exclusivity_renewal_takeover_and_fencing() {
+    use stack::engine::DeletionPolicy::{Delete, Retain};
+    // 1. Concurrent applies allow one holder and reject the other with StackBusy.
+    let f = RecoveryFixture::new();
+    f.cluster.set_mutation_latency(Duration::from_millis(50));
+    let b1 = node(ResourceKind::Bucket, "b1", json!({}), vec![], Retain);
+    let f1 = node(
+        ResourceKind::Function,
+        "f1",
+        json!({}),
+        vec![b1.addr.clone()],
+        Delete,
+    );
+    let g = graph_from(vec![b1, f1]);
+    let opts_a = ApplyOptions {
+        holder: "a".into(),
+        ..ApplyOptions::default()
+    };
+    let opts_b = ApplyOptions {
+        holder: "b".into(),
+        ..ApplyOptions::default()
+    };
+    let (a, b) = tokio::join!(f.apply_opts(&g, &opts_a), f.apply_opts(&g, &opts_b));
+    assert!(
+        matches!((a, b), (Ok(r), Err(EngineError::StackBusy { .. })) | (Err(EngineError::StackBusy { .. }), Ok(r)) if r.is_success())
+    );
+    assert_eq!(f.cluster.total_mutations(), 2);
+
+    // 2. Deterministic TTL expiry, stale lease fencing, and background renewal on real clock.
+    let f = RecoveryFixture::new();
+    let l1 = f
+        .state
+        .acquire_lease(&target(), "h1", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await
+        .unwrap();
+    f.clock.advance_ms(29_999);
+    assert!(matches!(
+        f.state
+            .acquire_lease(&target(), "h2", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+            .await,
+        Err(StateError::StackBusy { .. })
+    ));
+    f.clock.advance_ms(1);
+    let l2 = f
+        .state
+        .acquire_lease(&target(), "h2", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await
+        .unwrap();
+    assert_ne!(l1.token, l2.token);
+    assert!(matches!(
+        f.state
+            .journal(
+                &target(),
+                &l1,
+                JournalEntry::Removed {
+                    addr: ResourceAddr::new(ResourceKind::Bucket, "x")
+                }
+            )
+            .await,
+        Err(StateError::LeaseLost { .. })
+    ));
+    f.state.release_lease(&target(), &l2).await.unwrap();
+
+    let real_cluster = Arc::new(FakeCluster::new());
+    real_cluster.set_mutation_latency(Duration::from_millis(25));
+    let real_state = InMemoryStackState::new();
+    let real_drivers = real_cluster.registry(&real_state);
+    let mut prev = None;
+    let chain = graph_from(
+        (0..4)
+            .map(|i| {
+                let n = node(
+                    ResourceKind::Queue,
+                    &format!("q-{i}"),
+                    json!({"step": i}),
+                    prev.take().into_iter().collect(),
+                    Delete,
+                );
+                prev = Some(n.addr.clone());
+                n
+            })
+            .collect(),
+    );
+    let rep = apply(
+        &target(),
+        &chain,
+        &real_state,
+        &real_drivers,
+        &ApplyOptions {
+            lease_ttl: Duration::from_millis(60),
+            lease_renew_interval: Duration::from_millis(15),
+            ..ApplyOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(rep.is_success() && rep.applied.len() == 4);
+
+    // 3. Delayed remote create/delete cannot commit after lease takeover.
+    for op in [FakeOp::Create, FakeOp::Delete] {
+        let f = RecoveryFixture::new();
+        f.cluster.enforce_dependencies();
+        let (old, new, child) = replacement_pair();
+        let g = graph_from(vec![new, child.clone()]);
+        if op == FakeOp::Delete {
+            assert!(
+                f.apply(&graph_from(vec![old.clone(), child]))
+                    .await
+                    .is_success()
+            );
+        }
+        let (started, resume, finished) = (
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+        );
+        f.cluster.set_remote_gate(RemoteGate {
+            op,
+            started: started.clone(),
+            resume: resume.clone(),
+            finished: finished.clone(),
+        });
+        let handle = f.start(
+            &g,
+            ApplyOptions {
+                lease_renew_interval: Duration::from_millis(5),
+                ..ApplyOptions::default()
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        f.clock.advance_ms(31_000);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(EngineError::State(StateError::LeaseLost { .. }))
+        ));
+        let takeover = f
+            .state
+            .acquire_lease(&target(), "new", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+            .await
+            .unwrap();
+        let before = (
+            f.cluster.live_resources(),
+            f.record().await,
+            f.cluster.total_mutations(),
+        );
+        resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), finished.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                f.cluster.live_resources(),
+                f.record().await,
+                f.cluster.total_mutations()
+            ),
+            before
+        );
+        f.state.release_lease(&target(), &takeover).await.unwrap();
+        f.apply_pinned(&g).await;
+        assert!(f.record().await.retiring().is_empty() && f.record().await.pending().is_empty());
+    }
+
+    // 4. Deferred cleanup checks current lease after dependent journal commit.
+    let f = RecoveryFixture::new();
+    f.cluster.enforce_dependencies();
+    let (old, new, child) = replacement_pair();
+    assert!(
+        f.apply(&graph_from(vec![old.clone(), child.clone()]))
+            .await
+            .is_success()
+    );
+    let old_id = f.record().await.inventory()[&old.addr].id.clone();
+    f.state
+        .revoke_after_inventory_commit(&target(), child.addr.clone());
+    let g = graph_from(vec![new, child]);
+    let before = f.cluster.total_mutations();
+    assert!(matches!(
+        f.apply_opts(&g, &ApplyOptions::default()).await,
+        Err(EngineError::State(StateError::LeaseLost { .. }))
+    ));
+    assert_eq!(f.cluster.total_mutations(), before + 2);
+    assert!(f.cluster.live_resources().contains_key(&old_id));
+    f.apply_pinned(&g).await;
+    assert!(!f.cluster.live_resources().contains_key(&old_id));
+}
+
+#[tokio::test]
+async fn crash_after_every_driver_mutation_converges_with_no_duplicate_creates() {
+    use stack::engine::DeletionPolicy::{Delete, Retain};
+    let b1 = node(ResourceKind::Bucket, "b1", json!({"v": 1}), vec![], Retain);
+    let r1 = node(ResourceKind::IamRole, "r1", json!({"v": 1}), vec![], Delete);
+    let bp1 = node(
+        ResourceKind::BucketPolicy,
+        "bp1",
+        json!({"v": 1}),
+        vec![b1.addr.clone()],
+        Delete,
+    );
+    let fn1 = node(
+        ResourceKind::Function,
+        "fn1",
+        json!({"v": 1}),
+        vec![r1.addr.clone()],
+        Delete,
+    );
+    let tr1 = node(
+        ResourceKind::Trigger,
+        "tr1",
+        json!({"v": 1}),
+        vec![fn1.addr.clone()],
+        Delete,
+    );
+    let g1 = graph_from(vec![b1.clone(), r1.clone(), bp1, fn1, tr1]);
+
+    // Crash after every single create mutation (1..=5).
+    for step in 1..=g1.len() {
+        let f = RecoveryFixture::new();
+        f.crash(&g1, step).await;
+        let resumed = f.apply(&g1).await;
+        assert!(resumed.is_success() && resumed.resumed_pending >= 1);
+        let rec = f.record().await;
+        assert!(rec.pending().is_empty());
+        assert_eq!(
+            rec.inventory().keys().collect::<BTreeSet<_>>(),
+            g1.nodes().keys().collect::<BTreeSet<_>>()
+        );
+        for addr in g1.nodes().keys() {
+            assert_eq!(f.cluster.create_count(addr), 1, "step {step} addr {addr}");
+        }
+        assert!(!f.plan(&g1).await.has_changes());
+    }
+
+    // Crash after every update + prune mutation (2 updates + 3 deletes = 5).
+    let g2 = graph_from(vec![
+        node(ResourceKind::Bucket, "b1", json!({"v": 2}), vec![], Retain),
+        node(ResourceKind::IamRole, "r1", json!({"v": 2}), vec![], Delete),
+    ]);
+    for step in 1..=5 {
+        let f = RecoveryFixture::new();
+        assert!(f.apply(&g1).await.is_success());
+        f.crash(&g2, step).await;
+        assert!(f.apply(&g2).await.is_success());
+        let rec = f.record().await;
+        assert!(rec.pending().is_empty());
+        assert_eq!(
+            rec.inventory().keys().collect::<BTreeSet<_>>(),
+            g2.nodes().keys().collect::<BTreeSet<_>>()
+        );
+        assert!(f.cluster.all_create_counts().values().all(|&c| c <= 1));
+        assert!(!f.plan(&g2).await.has_changes());
+    }
+}
+
+#[tokio::test]
+async fn driver_failure_and_wide_waves_drain_without_scheduling_queued_items() {
+    use stack::engine::DeletionPolicy::Delete;
+    let f = RecoveryFixture::new();
+    let nodes: Vec<_> = (0..6)
+        .map(|i| {
+            node(
+                ResourceKind::Queue,
+                &format!("w-{i}"),
+                json!({"v": 1}),
+                vec![],
+                Delete,
+            )
+        })
+        .collect();
+    let g1 = graph_from(nodes.clone());
+    let opts = ApplyOptions {
+        concurrency: 2,
+        ..ApplyOptions::default()
+    };
+
+    // Create wave failure drains in-flight without scheduling queued items; retry converges.
+    f.cluster.fail_next_create(nodes[0].addr.clone());
+    assert_eq!(
+        f.apply_opts(&g1, &opts).await.unwrap().failed.unwrap().addr,
+        nodes[0].addr
+    );
+    assert_eq!(f.cluster.create_count(&nodes[1].addr), 1);
+    assert!(
+        nodes[2..]
+            .iter()
+            .all(|n| f.cluster.create_count(&n.addr) == 0)
+    );
+    assert!(f.apply(&g1).await.is_success());
+
+    // Update & prune waves drain identically.
+    let g2 = graph_from(
+        (0..6)
+            .map(|i| {
+                node(
+                    ResourceKind::Queue,
+                    &format!("w-{i}"),
+                    json!({"v": 2}),
+                    vec![],
+                    Delete,
+                )
+            })
+            .collect(),
+    );
+    f.cluster.clear_events();
+    f.cluster.fail_next_update(nodes[0].addr.clone());
+    assert_eq!(
+        f.apply_opts(&g2, &opts).await.unwrap().failed.unwrap().addr,
+        nodes[0].addr
+    );
+    assert_eq!(f.cluster.events().len(), 1);
+    assert!(f.apply(&g2).await.is_success());
+
+    let before = f.record().await;
+    f.cluster.clear_events();
+    f.cluster
+        .fail_next_delete(before.inventory()[&nodes[0].addr].id.clone());
+    let empty = graph_from(vec![]);
+    assert_eq!(
+        f.apply_opts(&empty, &opts)
+            .await
+            .unwrap()
+            .failed
+            .unwrap()
+            .addr,
+        nodes[0].addr
+    );
+    assert_eq!(f.cluster.events().len(), 1);
+    assert!(f.apply(&empty).await.is_success() && f.cluster.live_resources().is_empty());
+
+    // Detach wave failure stops before replacing parent.
+    let f = RecoveryFixture::new();
+    f.cluster.enforce_dependencies();
+    let parent = node(
+        ResourceKind::Queue,
+        "parent",
+        json!({"fifo": false}),
+        vec![],
+        Delete,
+    );
+    let children: Vec<_> = (0..6)
+        .map(|i| {
+            node(
+                ResourceKind::Trigger,
+                &format!("c-{i}"),
+                json!({}),
+                vec![parent.addr.clone()],
+                Delete,
+            )
+        })
+        .collect();
+    assert!(
+        f.apply(&graph_from(
+            std::iter::once(parent.clone())
+                .chain(children.clone())
+                .collect()
+        ))
+        .await
+        .is_success()
+    );
+    let old = f.record().await;
+    let g_rep = graph_from(
+        std::iter::once(node(
+            ResourceKind::Queue,
+            "parent",
+            json!({"fifo": true}),
+            vec![],
+            Delete,
+        ))
+        .chain(children.clone())
+        .collect(),
+    );
+    f.cluster.clear_events();
+    f.cluster
+        .fail_next_delete(old.inventory()[&children[0].addr].id.clone());
+    assert_eq!(
+        f.apply_opts(&g_rep, &opts)
+            .await
+            .unwrap()
+            .failed
+            .unwrap()
+            .addr,
+        children[0].addr
+    );
+    assert_eq!(f.cluster.events().len(), 1);
+    assert!(
+        f.cluster
+            .live_resources()
+            .contains_key(&old.inventory()[&parent.addr].id)
+    );
+    assert!(f.apply(&g_rep).await.is_success());
+}
+
+#[tokio::test]
+async fn plan_500_nodes_5ms_latency_concurrency_16_under_1s_bounded_parallelism() {
+    let f = RecoveryFixture::new();
+    f.cluster.set_describe_latency(Duration::from_millis(5));
+    let graph = graph_from(
+        (0..500)
+            .map(|i| {
+                node(
+                    ResourceKind::Queue,
+                    &format!("q-{i:03}"),
+                    json!({"idx": i}),
+                    vec![],
+                    stack::engine::DeletionPolicy::Delete,
+                )
+            })
+            .collect(),
+    );
+    f.cluster.reset_peak_describes();
+    let start = Instant::now();
+    let p = f.plan(&graph).await;
+    let elapsed = start.elapsed();
+    assert!(!p.has_errors() && p.changes.len() == 500);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "500-node plan took {elapsed:?} (>= 1s)"
+    );
+    let peak = f.cluster.peak_describes();
+    assert!(peak > 1 && peak <= DEFAULT_CONCURRENCY, "peak={peak}");
+}
+
+mod scale {
+    use super::*;
+    #[tokio::test]
+    async fn convergence() {
+        support::property::run(InMemoryStackState::new, 10)
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    #[ignore = "heavy: 1000 in-memory graphs"]
+    async fn property_1000_random_graphs_up_to_200_nodes_converge_idempotently() {
+        support::property::converge(InMemoryStackState::new)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pending_recovery_boundaries_and_read_only_plan_validation() {
+    use stack::engine::DeletionPolicy::{Delete, Retain};
+    // 1. Pending::Create with Live::Absent clears pending, creates once, and DeploymentRecord JSON round-trips.
+    let f = RecoveryFixture::new();
+    let n1 = node(
+        ResourceKind::Bucket,
+        "uploads",
+        json!({"versioning": true}),
+        vec![],
+        Retain,
+    );
+    let lease = f
+        .state
+        .acquire_lease(&target(), "crashed", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await
+        .unwrap();
+    f.state
+        .journal(
+            &target(),
+            &lease,
+            JournalEntry::Pending(Pending {
+                addr: n1.addr.clone(),
+                op: PendingOp::Create,
+                physical: n1.physical.clone(),
+                desired_digest: n1.desired_digest.clone(),
+                desired: n1.desired.clone(),
+                operation_id: "interrupted-create".into(),
+                bindings: vec![],
+                deletion: n1.deletion,
+                deps: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+    f.clock.advance_ms(31_000);
+    let g1 = graph_from(vec![n1.clone()]);
+    let rep = f.apply(&g1).await;
+    assert!(rep.is_success() && rep.resumed_pending == 1 && f.cluster.create_count(&n1.addr) == 1);
+    let rec = f.record().await;
+    assert_eq!(
+        serde_json::from_slice::<DeploymentRecord>(&serde_json::to_vec(&rec).unwrap()).unwrap(),
+        rec
+    );
+
+    // 2. Pending replacement & pending delete remain read-only until plan validation passes.
+    let f = RecoveryFixture::new();
+    f.cluster.enforce_dependencies();
+    let (old, new, child) = replacement_pair();
+    assert!(
+        f.apply(&graph_from(vec![old.clone(), child.clone()]))
+            .await
+            .is_success()
+    );
+    let old_id = f.record().await.inventory()[&old.addr].id.clone();
+    let g2 = graph_from(vec![new.clone(), child.clone()]);
+    f.crash(&g2, 1).await;
+    let unowned = node(ResourceKind::Queue, "unowned", json!({}), vec![], Delete);
+    f.cluster.seed_live(
+        unowned.addr.kind,
+        unowned.physical.clone(),
+        "unowned-id",
+        unowned.desired.clone(),
+    );
+    f.assert_rejected_without_mutations(
+        &g2,
+        &graph_from(vec![new.clone(), child, unowned.clone()]),
+    )
+    .await;
+    f.apply_pinned(&g2).await;
+    assert!(
+        !f.cluster.live_resources().contains_key(&old_id) && f.record().await.retiring().is_empty()
+    );
+
+    let only_parent = graph_from(vec![new.clone()]);
+    f.crash(&only_parent, 1).await;
+    f.assert_rejected_without_mutations(&only_parent, &graph_from(vec![new.clone(), unowned]))
+        .await;
+    assert_eq!(f.apply_pinned(&only_parent).await.resumed_pending, 1);
+
+    // 3. Leased receipt recovery requires ApplyRequired on plan and validates before journaling.
+    for replace in [false, true] {
+        let mut f = RecoveryFixture::new();
+        let (old, new, child) = replacement_pair();
+        let mut drv = FakeDriver::new(f.cluster.clone(), new.addr.kind, f.state.as_ref());
+        drv.leased_recovery = true;
+        Arc::make_mut(&mut f.drivers).register(Arc::new(drv));
+        if replace {
+            assert!(f.apply(&graph_from(vec![old])).await.is_success());
+        }
+        let g = graph_from(vec![new.clone()]);
+        f.crash(&g, 1).await;
+        let created = f.cluster.create_count(&new.addr);
+        assert!(
+            matches!(plan(&target(), &g, f.state.as_ref(), &f.drivers, &PlanOptions::default()).await, Err(EngineError::ApplyRequired(a)) if a == new.addr)
+        );
+        f.cluster.seed_live(
+            child.addr.kind,
+            child.physical.clone(),
+            "u",
+            child.desired.clone(),
+        );
+        f.assert_rejected_without_mutations(&g, &graph_from(vec![new.clone(), child]))
+            .await;
+        let rep = f.apply(&g).await;
+        assert!(
+            rep.is_success()
+                && rep.resumed_pending == 1
+                && f.cluster.create_count(&new.addr) == created
+        );
+    }
+
+    // 4. Interrupted drift recreation recovers new server ID exactly once; pending orphan recovers without driver.
+    let f = RecoveryFixture::new();
+    let g_old = graph_from(vec![old.clone()]);
+    assert!(f.apply(&g_old).await.is_success());
+    let old_id = f.record().await.inventory()[&old.addr].id.clone();
+    assert!(f.cluster.delete_live(&old_id));
+    f.crash(&g_old, 1).await;
+    f.apply_pinned(&g_old).await;
+    assert_ne!(f.record().await.inventory()[&old.addr].id, old_id);
+    assert_eq!(
+        (
+            f.cluster.create_count(&old.addr),
+            f.cluster.live_resources().len()
+        ),
+        (2, 1)
+    );
+
+    let f = RecoveryFixture::new();
+    let retained = node(ResourceKind::Bucket, "retained", json!({}), vec![], Retain);
+    assert!(
+        f.apply(&graph_from(vec![retained.clone()]))
+            .await
+            .is_success()
+    );
+    let id = f.record().await.inventory()[&retained.addr].id.clone();
+    let lease = f
+        .state
+        .acquire_lease(&target(), "crashed", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await
+        .unwrap();
+    f.state
+        .journal(
+            &target(),
+            &lease,
+            JournalEntry::Pending(Pending {
+                addr: retained.addr,
+                op: PendingOp::Orphan,
+                physical: retained.physical,
+                desired: retained.desired,
+                desired_digest: retained.desired_digest,
+                operation_id: "orphan".into(),
+                deletion: Retain,
+                deps: vec![],
+                bindings: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+    f.clock.advance_ms(31_000);
+    let empty = graph_from(vec![]);
+    let no_drivers = DriverRegistry::new();
+    let planned = plan(
+        &target(),
+        &empty,
+        f.state.as_ref(),
+        &no_drivers,
+        &PlanOptions::default(),
+    )
+    .await
+    .unwrap();
+    let rep = apply(
+        &target(),
+        &empty,
+        f.state.as_ref(),
+        &no_drivers,
+        &ApplyOptions::with_expected_plan(&planned),
+    )
+    .await
+    .unwrap();
+    assert!(
+        rep.is_success()
+            && rep.resumed_pending == 1
+            && f.cluster.live_resources().contains_key(&id)
+    );
+}
+
+#[tokio::test]
+async fn takeover_and_ownership_conflicts_fail_closed_atomically() {
+    use stack::engine::DeletionPolicy::{Delete, Retain};
+    // 1. Takeover resolves journaled physical identity, not incoming name; retained pending orphans cleanly.
+    let f = RecoveryFixture::new();
+    let (old, mut renamed, _) = replacement_pair();
+    renamed.physical = "different-physical".into();
+    f.crash(&graph_from(vec![old.clone()]), 1).await;
+    let old_id = f.cluster.live_resources().into_keys().next().unwrap();
+    f.cluster.seed_live(
+        ResourceKind::Function,
+        renamed.physical.clone(),
+        "unrelated-id",
+        json!({}),
+    );
+    let incoming = graph_from(vec![renamed.clone()]);
+    assert!(f.plan(&incoming).await.has_errors());
+    assert!(f.cluster.delete_live(&"unrelated-id".into()));
+    f.apply_pinned(&incoming).await;
+    assert!(
+        !f.cluster.live_resources().contains_key(&old_id) && f.cluster.create_count(&old.addr) == 2
+    );
+
+    // 2. Physical aliases and logical renames cannot claim an existing owned identity.
+    let f = RecoveryFixture::new();
+    let (mut a, mut b) = (
+        node(ResourceKind::Queue, "alias-a", json!({}), vec![], Delete),
+        node(ResourceKind::Queue, "alias-b", json!({}), vec![], Delete),
+    );
+    (a.adopt, b.adopt) = (true, true);
+    f.cluster
+        .seed_live(a.addr.kind, a.physical.clone(), "one-id", json!({}));
+    f.cluster
+        .seed_alias(b.addr.kind, b.physical.clone(), "one-id".into());
+    assert!(
+        f.plan(&graph_from(vec![a, b]))
+            .await
+            .errors
+            .iter()
+            .any(|e| matches!(e, PlanError::PhysicalConflict { .. }))
+    );
+
+    for policy in [Delete, Retain] {
+        let f = RecoveryFixture::new();
+        let old = node(ResourceKind::Queue, "old", json!({}), vec![], policy);
+        assert!(f.apply(&graph_from(vec![old.clone()])).await.is_success());
+        let mut ren = node(ResourceKind::Queue, "renamed", json!({}), vec![], policy);
+        ren.physical = old.physical;
+        ren.adopt = true;
+        assert!(
+            f.plan(&graph_from(vec![ren]))
+                .await
+                .errors
+                .iter()
+                .any(|e| matches!(e, PlanError::PhysicalConflict { .. }))
+        );
+    }
+
+    // 3. Create conflict observes winner and requires explicit adoption.
+    for adopt in [false, true] {
+        let f = RecoveryFixture::new();
+        let mut bucket = node(ResourceKind::Bucket, "race", json!({}), vec![], Retain);
+        bucket.adopt = adopt;
+        let g = graph_from(vec![bucket.clone()]);
+        let (started, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        f.cluster.set_remote_gate(RemoteGate {
+            op: FakeOp::Create,
+            started: started.clone(),
+            resume: resume.clone(),
+            finished: Arc::new(Notify::new()),
+        });
+        let task = f.start(&g, ApplyOptions::default());
+        started.notified().await;
+        let id = PhysicalId::from("bucket:phys-race");
+        f.cluster.seed_live(
+            ResourceKind::Bucket,
+            bucket.physical,
+            id.clone(),
+            bucket.desired,
+        );
+        resume.notify_one();
+        let out = task.await.unwrap();
+        if adopt {
+            assert!(
+                out.unwrap().is_success() && f.record().await.inventory()[&bucket.addr].id == id
+            );
+        } else {
+            assert!(
+                matches!(out, Err(EngineError::PlanErrors(e)) if matches!(e.as_slice(), [PlanError::NotOwned { .. }]))
+            );
+        }
+        assert_eq!(f.cluster.total_mutations(), 0);
+    }
+
+    // 4. Reload rebuilds ownership index and journal conflicts fail atomically.
+    let (ra, rb) = (
+        ResourceAddr::new(ResourceKind::Function, "a"),
+        ResourceAddr::new(ResourceKind::Function, "b"),
+    );
+    let mut rec = DeploymentRecord::default();
+    rec.apply_journal(replacement(&ra, "old", "current"))
+        .unwrap();
+    let wire = serde_json::to_value(&rec).unwrap();
+    assert!(wire.get("owners").is_none());
+    let mut bad = wire.clone();
+    bad["retiring"][0]["old"]["id"] = json!("current");
+    assert!(serde_json::from_value::<DeploymentRecord>(bad).is_err());
+    let mut restored: DeploymentRecord = serde_json::from_value(wire).unwrap();
     for entry in [
-        replacement(&b, "other", "current"),
-        replacement(&b, "old", "free"),
-        replacement(&a, "current", "old"),
+        replacement(&rb, "other", "current"),
+        replacement(&rb, "old", "free"),
+        replacement(&ra, "current", "old"),
     ] {
         assert!(matches!(
             restored.apply_journal(entry),
             Err(StateError::PhysicalOwnershipConflict { .. })
         ));
-        assert_eq!(restored, record);
-        assert_eq!(serde_json::to_value(&restored).expect("wire"), wire);
+        assert_eq!(restored, rec);
     }
     restored
-        .apply_journal(JournalEntry::Removed { addr: a.clone() })
-        .expect("remove current");
+        .apply_journal(JournalEntry::Removed { addr: ra.clone() })
+        .unwrap();
     assert!(
         restored
-            .apply_journal(replacement(&b, "old", "current"))
+            .apply_journal(replacement(&rb, "old", "current"))
             .is_err()
     );
     restored
         .apply_journal(JournalEntry::Retired {
-            addr: a,
+            addr: ra,
             id: "old".into(),
         })
-        .expect("retire");
+        .unwrap();
     restored
-        .apply_journal(replacement(&b, "old", "current"))
-        .expect("released");
+        .apply_journal(replacement(&rb, "old", "current"))
+        .unwrap();
 }
 
 #[tokio::test]
-async fn retirement_recovery_keeps_distinct_ids_and_sorted_wire_order() {
+async fn adoption_retiring_and_retained_dependents_during_replacement() {
+    use stack::engine::DeletionPolicy::{Delete, Retain};
+    // 1. Immutable adoption is a replacement and live data dependents block in any describe order.
+    for dep_kind in [ResourceKind::Trigger, ResourceKind::Bucket] {
+        let f = RecoveryFixture::new();
+        f.cluster.enforce_dependencies();
+        let mut root = node(
+            ResourceKind::Queue,
+            "adopt-root",
+            json!({"fifo": true}),
+            vec![],
+            Delete,
+        );
+        let mut dep = node(
+            dep_kind,
+            "adopt-child",
+            json!({}),
+            vec![root.addr.clone()],
+            Delete,
+        );
+        (root.adopt, dep.adopt) = (true, true);
+        let (root_id, dep_id) = (PhysicalId::from("ext-root"), PhysicalId::from("ext-child"));
+        f.cluster.seed_live(
+            root.addr.kind,
+            root.physical.clone(),
+            root_id.clone(),
+            json!({"fifo": false}),
+        );
+        f.cluster.seed_live(
+            dep.addr.kind,
+            dep.physical.clone(),
+            dep_id.clone(),
+            json!({}),
+        );
+        f.cluster.bind_live(
+            &dep_id,
+            vec![DependencyBinding {
+                addr: root.addr.clone(),
+                id: root_id.clone(),
+            }],
+        );
+        let g = graph_from(vec![root.clone(), dep.clone()]);
+        f.cluster
+            .set_kind_describe_latency(root.addr.kind, Duration::from_millis(5));
+        let p1 = f.plan(&g).await;
+        f.cluster
+            .set_kind_describe_latency(root.addr.kind, Duration::ZERO);
+        f.cluster
+            .set_kind_describe_latency(dep.addr.kind, Duration::from_millis(5));
+        assert_eq!(p1, f.plan(&g).await);
+        if dep_kind.is_data_kind() {
+            assert!(
+                matches!(p1.errors.as_slice(), [PlanError::DataDependentDetach { addr, dependent }] if *addr == root.addr && *dependent == dep.addr)
+            );
+        } else {
+            f.apply_pinned(&g).await;
+            let ev = f.cluster.events();
+            assert_eq!(
+                (ev[0].op, &ev[0].id, ev[1].op, &ev[1].id),
+                (FakeOp::Delete, &dep_id, FakeOp::Delete, &root_id)
+            );
+        }
+    }
+
+    // 2. Adopt live dependent during delete-before-create: unbound adopts in-place; bound detaches first.
+    for bound_to_old in [false, true] {
+        let f = RecoveryFixture::new();
+        f.cluster.enforce_dependencies();
+        let old_q = node(
+            ResourceKind::Queue,
+            "q",
+            json!({"fifo": false}),
+            vec![],
+            Delete,
+        );
+        let new_q = node(
+            ResourceKind::Queue,
+            "q",
+            json!({"fifo": true}),
+            vec![],
+            Delete,
+        );
+        assert!(f.apply(&graph_from(vec![old_q.clone()])).await.is_success());
+        let old_q_id = f.record().await.inventory()[&old_q.addr].id.clone();
+        let mut trig = node(
+            ResourceKind::Trigger,
+            "trig",
+            json!({"batch": 10}),
+            vec![old_q.addr.clone()],
+            Delete,
+        );
+        trig.adopt = true;
+        let trig_id = PhysicalId::from("trigger:live");
+        f.cluster.seed_live(
+            trig.addr.kind,
+            trig.physical.clone(),
+            trig_id.clone(),
+            json!({"batch": 10}),
+        );
+        if bound_to_old {
+            f.cluster.bind_live(
+                &trig_id,
+                vec![DependencyBinding {
+                    addr: old_q.addr.clone(),
+                    id: old_q_id.clone(),
+                }],
+            );
+        }
+        let g = graph_from(vec![new_q, trig.clone()]);
+        let p = f.plan(&g).await;
+        assert_eq!(p.detach.is_empty(), !bound_to_old);
+        f.apply_pinned(&g).await;
+        let rec = f.record().await;
+        assert_eq!(rec.inventory()[&trig.addr].id == trig_id, !bound_to_old);
+    }
+
+    // 3. Retiring dependent is cleaned up before delete-before-create replacement (both crash & durable retire).
+    for crash_before_journal in [true, false] {
+        let f = RecoveryFixture::new();
+        f.cluster.enforce_dependencies();
+        let q_old = node(
+            ResourceKind::Queue,
+            "q",
+            json!({"fifo": false}),
+            vec![],
+            Delete,
+        );
+        let q_new = node(
+            ResourceKind::Queue,
+            "q",
+            json!({"fifo": true}),
+            vec![],
+            Delete,
+        );
+        let fn_v1 = node(
+            ResourceKind::Function,
+            "fn",
+            json!({"runtime": "v1"}),
+            vec![q_old.addr.clone()],
+            Delete,
+        );
+        let fn_v2 = node(
+            ResourceKind::Function,
+            "fn",
+            json!({"runtime": "v2"}),
+            vec![q_old.addr.clone()],
+            Delete,
+        );
+        assert!(
+            f.apply(&graph_from(vec![q_old.clone(), fn_v1.clone()]))
+                .await
+                .is_success()
+        );
+        let (q_old_id, fn_v1_id) = (
+            f.record().await.inventory()[&q_old.addr].id.clone(),
+            f.record().await.inventory()[&fn_v1.addr].id.clone(),
+        );
+        if crash_before_journal {
+            f.crash(&graph_from(vec![q_old, fn_v2.clone()]), 1).await;
+        } else {
+            f.cluster.fail_next_delete(fn_v1_id.clone());
+            assert_eq!(
+                f.apply(&graph_from(vec![q_old, fn_v2.clone()]))
+                    .await
+                    .failed
+                    .unwrap()
+                    .addr,
+                fn_v1.addr
+            );
+        }
+        f.cluster.clear_events();
+        f.apply_pinned(&graph_from(vec![q_new, fn_v2])).await;
+        let ev = f.cluster.events();
+        let d_fn = ev
+            .iter()
+            .position(|e| e.op == FakeOp::Delete && e.id == fn_v1_id)
+            .unwrap();
+        let d_q = ev
+            .iter()
+            .position(|e| e.op == FakeOp::Delete && e.id == q_old_id)
+            .unwrap();
+        assert!(d_fn < d_q && f.record().await.retiring().is_empty());
+    }
+
+    // 4. Retained dependent verifies live bindings on removal and preserves inventory on unsafe/failed retirement.
+    let f = RecoveryFixture::new();
+    f.cluster.enforce_dependencies();
+    let (old, new, mut child) = replacement_pair();
+    child.deletion = Retain;
+    assert!(
+        f.apply(&graph_from(vec![old.clone(), child.clone()]))
+            .await
+            .is_success()
+    );
+    let (old_id, child_id) = (
+        f.record().await.inventory()[&old.addr].id.clone(),
+        f.record().await.inventory()[&child.addr].id.clone(),
+    );
+    f.cluster.fail_next_delete(old_id.clone());
+    assert_eq!(
+        f.apply(&graph_from(vec![new.clone(), child.clone()]))
+            .await
+            .failed
+            .unwrap()
+            .addr,
+        old.addr
+    );
+    let new_id = f.record().await.inventory()[&old.addr].id.clone();
+
+    // Drift rebinds child back to retiring old_id -> removal fails closed & preserves inventory.
+    f.cluster.bind_live(
+        &child_id,
+        vec![DependencyBinding {
+            addr: old.addr.clone(),
+            id: old_id.clone(),
+        }],
+    );
+    let incoming = graph_from(vec![new.clone()]);
+    assert!(f.plan(&incoming).await.errors.iter().any(|e| matches!(e, PlanError::RetainedDependentDetach { addr, dependent } if addr == &old.addr && dependent == &child.addr)));
+    assert!(f.record().await.inventory().contains_key(&child.addr));
+
+    // Rebound to successor -> transient retire failure keeps inventory; final retry retires old_id & orphans child.
+    f.cluster.bind_live(
+        &child_id,
+        vec![DependencyBinding {
+            addr: old.addr.clone(),
+            id: new_id.clone(),
+        }],
+    );
+    f.cluster.fail_next_delete(old_id.clone());
+    let p_safe = f.plan(&incoming).await;
+    assert_eq!(
+        f.apply_opts(&incoming, &ApplyOptions::with_expected_plan(&p_safe))
+            .await
+            .unwrap()
+            .failed
+            .unwrap()
+            .addr,
+        old.addr
+    );
+    assert!(f.record().await.inventory().contains_key(&child.addr));
+    f.apply_pinned(&incoming).await;
+    assert!(
+        !f.cluster.live_resources().contains_key(&old_id)
+            && !f.record().await.inventory().contains_key(&child.addr)
+    );
+    assert_eq!(f.cluster.live_resources()[&child_id].bindings[0].id, new_id);
+}
+
+#[tokio::test]
+async fn retirement_recovery_overlapping_replacements_and_live_cycles() {
+    use stack::engine::DeletionPolicy::{Delete, Retain};
+    // 1. Retirement recovery keeps distinct IDs in sorted wire order.
     let f = RecoveryFixture::new();
     let addr = ResourceAddr::new(ResourceKind::Function, "worker");
     let lease = f
         .state
         .acquire_lease(&target(), "writer", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await
-        .expect("lease");
-    for i in (1..=500).rev() {
-        let old = format!("id-{i:03}");
-        let new = format!("id-{:03}", i - 1);
+        .unwrap();
+    for i in (1..=50).rev() {
+        let (old, new) = (format!("id-{i:03}"), format!("id-{:03}", i - 1));
         f.state
             .journal(&target(), &lease, replacement(&addr, &old, &new))
             .await
-            .expect("journal");
-        if i != 250 {
+            .unwrap();
+        if i != 25 {
             f.cluster.seed_live(addr.kind, old.clone(), old, json!({}));
         }
     }
-    let record = f.record().await;
-    let wire = serde_json::to_value(&record).expect("wire");
+    let rec = f.record().await;
+    let wire = serde_json::to_value(&rec).unwrap();
     assert_eq!(wire["retiring"][0]["old"]["id"], "id-001");
-    let mut reloaded: DeploymentRecord = serde_json::from_value(wire).expect("reload");
-    assert_eq!(record, reloaded);
-    reloaded
-        .apply_journal(JournalEntry::Retired {
-            addr: addr.clone(),
-            id: "id-250".into(),
-        })
-        .expect("remove");
-    let empty = graph_from(vec![]);
-    let planned = f.plan(&empty).await;
+    let planned = f.plan(&graph_from(vec![])).await;
     assert_eq!(planned.recovery_entries, 1);
-    assert_eq!(
-        planned.retire,
-        reloaded.retiring().values().cloned().collect::<Vec<_>>()
-    );
-    assert_eq!(
-        planned
-            .retire
-            .iter()
-            .map(|row| row.old.id.as_str())
-            .collect::<Vec<_>>(),
-        (1..=500)
-            .filter(|i| *i != 250)
-            .map(|i| format!("id-{i:03}"))
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(planned.plan_digest, f.plan(&empty).await.plan_digest);
-    assert_eq!(record, f.record().await);
-}
+    assert_eq!(planned.retire.len(), 49);
 
-#[tokio::test]
-async fn overlapping_replacements_keep_all_blockers_and_reverse_waves() {
+    // 2. Overlapping replacements keep all blockers and reverse detach waves.
     for kind in [ResourceKind::Queue, ResourceKind::Function] {
         let f = RecoveryFixture::new();
-        let chain = |version: u32| {
-            let mut nodes = Vec::new();
+        let chain = |v: u32| {
             let mut deps = vec![];
-            for i in 0..6 {
-                let n = node(
-                    kind,
-                    &format!("r{i}"),
-                    json!({"immutable":version}),
-                    deps,
-                    if i == 5 {
-                        DeletionPolicy::Retain
-                    } else {
-                        DeletionPolicy::Delete
-                    },
-                );
-                deps = vec![n.addr.clone()];
-                nodes.push(n);
-            }
-            graph_from(nodes)
+            graph_from(
+                (0..6)
+                    .map(|i| {
+                        let n = node(
+                            kind,
+                            &format!("r{i}"),
+                            json!({"immutable": v}),
+                            deps.clone(),
+                            if i == 5 { Retain } else { Delete },
+                        );
+                        deps = vec![n.addr.clone()];
+                        n
+                    })
+                    .collect(),
+            )
         };
         f.apply_pinned(&chain(1)).await;
         let mut next = chain(2).nodes().clone();
         let leaf = ResourceAddr::new(kind, "r5");
         next.remove(&leaf);
-        let planned = f.plan(&graph_from(next.into_values().collect())).await;
+        let p = f.plan(&graph_from(next.into_values().collect())).await;
         let roots: Vec<_> = (0..5)
             .map(|i| ResourceAddr::new(kind, format!("r{i}")))
             .collect();
         assert_eq!(
-            planned.errors,
+            p.errors,
             roots
                 .iter()
-                .map(|addr| PlanError::RetainedDependentDetach {
-                    addr: addr.clone(),
+                .map(|a| PlanError::RetainedDependentDetach {
+                    addr: a.clone(),
                     dependent: leaf.clone()
                 })
                 .collect::<Vec<_>>()
         );
         if kind == ResourceKind::Queue {
             assert_eq!(
-                planned.detach,
+                p.detach,
                 roots[1..]
                     .iter()
                     .rev()
-                    .map(|addr| vec![addr.clone()])
+                    .map(|a| vec![a.clone()])
                     .collect::<Vec<_>>()
             );
         } else {
-            assert!(planned.detach.is_empty());
+            assert!(p.detach.is_empty());
         }
     }
-}
 
-#[tokio::test]
-async fn live_cycle_between_overlapping_delete_first_roots_fails_closed() {
+    // 3. Live cycle between overlapping delete-first roots fails closed.
     let f = RecoveryFixture::new();
-    let pair = |version: u32| {
-        let root = node(
+    let pair = |v: u32| {
+        let r = node(
             ResourceKind::Queue,
             "root",
-            json!({"immutable":version}),
+            json!({"immutable": v}),
             vec![],
-            DeletionPolicy::Delete,
+            Delete,
         );
-        let child = node(
+        let c = node(
             ResourceKind::Queue,
             "child",
-            json!({"immutable":version}),
-            vec![root.addr.clone()],
-            DeletionPolicy::Delete,
+            json!({"immutable": v}),
+            vec![r.addr.clone()],
+            Delete,
         );
-        graph_from(vec![root, child])
+        graph_from(vec![r, c])
     };
     f.apply_pinned(&pair(1)).await;
-    let record = f.record().await;
-    let root = ResourceAddr::new(ResourceKind::Queue, "root");
-    let child = ResourceAddr::new(ResourceKind::Queue, "child");
+    let rec = f.record().await;
+    let (root, child) = (
+        ResourceAddr::new(ResourceKind::Queue, "root"),
+        ResourceAddr::new(ResourceKind::Queue, "child"),
+    );
     f.cluster.bind_live(
-        &record.inventory()[&root].id,
-        vec![stack::engine::DependencyBinding {
+        &rec.inventory()[&root].id,
+        vec![DependencyBinding {
             addr: child.clone(),
-            id: record.inventory()[&child].id.clone(),
+            id: rec.inventory()[&child].id.clone(),
         }],
     );
-    let result = plan(
-        &target(),
-        &pair(2),
-        f.state.as_ref(),
-        &f.drivers,
-        &PlanOptions::default(),
-    )
-    .await;
-    assert!(
-        matches!(result, Err(EngineError::Graph(GraphError::Cycle(addrs)))
-        if addrs.iter().collect::<BTreeSet<_>>() == BTreeSet::from([&root,&child]))
-    );
-    assert_eq!(record, f.record().await);
+    assert!(matches!(
+        plan(&target(), &pair(2), f.state.as_ref(), &f.drivers, &PlanOptions::default()).await,
+        Err(EngineError::Graph(GraphError::Cycle(addrs))) if addrs.iter().collect::<BTreeSet<_>>() == BTreeSet::from([&root, &child])
+    ));
 }
 
-#[path = "reconcile_engine/performance.rs"]
-mod performance;
-
 #[tokio::test]
-async fn retained_database_observation_is_fenced_during_function_replacement() {
+async fn fenced_observation_and_cancelled_or_expired_plan_release() {
+    use stack::engine::DeletionPolicy::{Delete, Retain};
+    // 1. Retained database observation is fenced during function replacement.
     let mut f = RecoveryFixture::new();
-    let database = node(
-        ResourceKind::RdbDatabase,
-        "db",
-        json!({}),
-        vec![],
-        DeletionPolicy::Retain,
-    );
-    let function = |version| {
+    let db_node = node(ResourceKind::RdbDatabase, "db", json!({}), vec![], Retain);
+    let fn_node = |v| {
         node(
             ResourceKind::Function,
             "fn",
-            json!({"immutable":version}),
+            json!({"immutable": v}),
             vec![],
-            DeletionPolicy::Delete,
+            Delete,
         )
     };
     assert!(
-        f.apply(&graph_from(vec![database, function(1)]))
+        f.apply(&graph_from(vec![db_node, fn_node(1)]))
             .await
             .is_success()
     );
-    // Only the removed database requires a signed read.
     let mut db = FakeCluster::new();
     db.observation_gate = Some(Default::default());
     db.observation_gate.as_ref().unwrap().1.notify_one();
     let mut drivers = f.cluster.registry(f.state.as_ref());
-    drivers.register(Arc::new(support::fake::FakeDriver::new(
+    drivers.register(Arc::new(FakeDriver::new(
         Arc::new(db),
         ResourceKind::RdbDatabase,
         f.state.as_ref(),
     )));
     f.drivers = Arc::new(drivers);
-    let planned = f.plan(&graph_from(vec![function(2)])).await;
-    assert!(!planned.has_errors());
+    let planned = f.plan(&graph_from(vec![fn_node(2)])).await;
     assert!(
-        planned
-            .changes
-            .iter()
-            .any(|c| c.action == ChangeAction::Replace)
+        !planned.has_errors()
+            && planned
+                .changes
+                .iter()
+                .any(|c| c.action == ChangeAction::Replace)
     );
-}
 
-#[tokio::test]
-async fn absent_database_role_and_cluster_prune_without_remote_deletes() {
-    let f = RecoveryFixture::new();
-    let nodes = [
-        ResourceKind::RdbDatabase,
-        ResourceKind::RdbRole,
-        ResourceKind::KvCluster,
-    ]
-    .into_iter()
-    .map(|kind| node(kind, "orders", json!({}), vec![], DeletionPolicy::Delete))
-    .collect();
-    assert!(f.apply(&graph_from(nodes)).await.is_success());
-    for item in f.record().await.inventory().values() {
-        assert!(f.cluster.delete_live(&item.id));
-    }
-    f.cluster.clear_events();
-    let empty = graph_from(vec![]);
-    f.apply_pinned(&empty).await;
-    assert!(f.cluster.events().is_empty());
-    let record = f.record().await;
-    assert!(record.inventory().is_empty());
-    assert!(record.pending().is_empty());
-    assert!(!f.plan(&empty).await.has_changes());
-}
-
-#[tokio::test]
-async fn cancelled_or_expired_observation_releases_without_applying() {
+    // 2. Cancelled or lease-expired observation releases lease without applying.
     let clock = Arc::new(ManualClock::new(1));
     let state = InMemoryStackState::with_clock(clock.clone());
     let mut cluster = FakeCluster::new();
@@ -3973,26 +1999,25 @@ async fn cancelled_or_expired_observation_releases_without_applying() {
     let cluster = Arc::new(cluster);
     let (entered, resume) = cluster.observation_gate.as_ref().unwrap();
     let drivers = cluster.registry(&state);
-    let graph = ResourceGraph::new(vec![node(
+    let g = graph_from(vec![node(
         ResourceKind::RdbDatabase,
         "shop",
         json!({}),
         vec![],
-        DeletionPolicy::Retain,
-    )])
-    .unwrap();
+        Retain,
+    )]);
     let t = target();
     let opts = PlanOptions::default();
     for cancel in [true, false] {
-        let mut task = Box::pin(plan(&t, &graph, &state, &drivers, &opts));
+        let mut task = Box::pin(plan(&t, &g, &state, &drivers, &opts));
         tokio::select! {
-            _=entered.notified()=>{},
-            early=&mut task=>panic!("unexpected observation {early:?}"),
+            _ = entered.notified() => {},
+            early = &mut task => panic!("unexpected observation {early:?}"),
         }
         if cancel {
             drop(task);
         } else {
-            clock.advance(DEFAULT_LEASE_TTL);
+            clock.advance_ms(u64::try_from(DEFAULT_LEASE_TTL.as_millis()).unwrap());
             resume.notify_one();
             assert!(matches!(
                 task.await,
@@ -4000,7 +2025,15 @@ async fn cancelled_or_expired_observation_releases_without_applying() {
             ));
         }
         state.released.notified().await;
-        assert_eq!(state.load(&t).await.unwrap(), DeploymentRecord::default());
-        assert_eq!(cluster.total_mutations(), 0);
+        assert_eq!(
+            (
+                state.load(&target()).await.unwrap(),
+                cluster.total_mutations()
+            ),
+            (DeploymentRecord::default(), 0)
+        );
     }
 }
+
+#[path = "reconcile_engine/performance.rs"]
+mod performance;

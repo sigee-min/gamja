@@ -8,10 +8,7 @@ mod args;
 mod bootstrap;
 mod compose_yaml;
 mod direct_tls;
-mod down_status;
-mod pki_check;
 mod runner;
-mod runner_parse;
 mod spec;
 mod state;
 #[cfg(test)]
@@ -25,7 +22,6 @@ use bootstrap::{
     EnrollmentState, check_workload_enrollment, ensure_initialized_targets, index_project_volumes,
 };
 use contracts::controller::PeerRole;
-pub use down_status::{execute_down, execute_status};
 use model::{Error, Result};
 use pki::cert_pem_sha256_pin;
 use runner::{
@@ -35,17 +31,19 @@ use runner::{
 use serde::Serialize;
 use spec::{
     CONTROLLER_PKI_DIR_IN_CONTAINER, JOIN_TOKEN_MAX_USES, JOIN_TOKEN_TTL_SECS, OptionalService,
-    ServiceSpec, StackProfile, compose_project_name, discover_compose_dir, enabled_workloads,
-    render_owner_override_yaml, resolve_existing_compose_dir, resolve_service_token_env_keys,
-    validate_with_services,
+    ServiceSpec, StackProfile, compose_project_name, compose_yaml_defines_service,
+    discover_compose_dir, enabled_workloads, render_owner_override_yaml,
+    resolve_existing_compose_dir, resolve_service_token_env_keys, validate_with_services,
 };
 use state::{
-    EnvFile, OWNER_OVERRIDE_FILE_NAME, StackEndpoints, StackState, default_state_dir,
-    derive_endpoints, generate_owner_id, has_local_state_dir, prepare_state_env,
+    ENV_FILE_NAME, EnvFile, OWNER_OVERRIDE_FILE_NAME, StackEndpoints, StackState,
+    default_state_dir, derive_endpoints, generate_owner_id, has_local_state_dir,
+    owned_override_path, prepare_state_env, purge_state_dir, resolve_admin_password_path,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
+    fs::File,
     path::{Path, PathBuf},
 };
 
@@ -120,9 +118,7 @@ pub fn run_up(args: &[OsString], format: OutputFormat) -> Result<()> {
         println!("{UP_USAGE}");
         return Ok(());
     };
-    let runner = DockerComposeRunner::default();
-    let summary = execute_up(&runner, &parsed)?;
-    format.present(&summary)
+    format.present(&execute_up(&DockerComposeRunner::default(), &parsed)?)
 }
 
 pub fn run_down(args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -130,9 +126,7 @@ pub fn run_down(args: &[OsString], format: OutputFormat) -> Result<()> {
         println!("{DOWN_USAGE}");
         return Ok(());
     };
-    let runner = DockerComposeRunner::default();
-    let summary = execute_down(&runner, &parsed)?;
-    format.present(&summary)
+    format.present(&execute_down(&DockerComposeRunner::default(), &parsed)?)
 }
 
 pub fn run_status(args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -140,9 +134,7 @@ pub fn run_status(args: &[OsString], format: OutputFormat) -> Result<()> {
         println!("{STATUS_USAGE}");
         return Ok(());
     };
-    let runner = DockerComposeRunner::default();
-    let summary = execute_status(&runner, &parsed)?;
-    format.present(&summary)
+    format.present(&execute_status(&DockerComposeRunner::default(), &parsed)?)
 }
 
 /// Verify that every Docker container and volume currently present for `project` is owned by
@@ -160,141 +152,213 @@ pub(crate) fn verify_project_ownership(
     let containers = runner.list_project_containers(project)?;
 
     match expected_owner_id {
-        None => {
-            if !volumes.is_empty() || !containers.is_empty() {
-                return Err(Error::Conflict(
+        None if !volumes.is_empty() || !containers.is_empty() => Err(Error::Conflict(
+            format!(
+                "Docker Compose project `{project}` already has existing containers or volumes, but state directory `{}` has no `state.json` claiming ownership; pass the owning `--dir`, select a distinct `--project`, or remove the existing project first",
+                state_dir.display(),
+            )
+            .into(),
+        )),
+        None => Ok(ProjectInventory { volumes }),
+        Some(owner_id) => {
+            let check = |kind: &str, name: &str, actual: Option<&str>| {
+                if actual == Some(owner_id) {
+                    return Ok(());
+                }
+                Err(Error::Conflict(
                     format!(
-                        "Docker Compose project `{project}` already has existing containers or volumes, but state directory `{}` has no `state.json` claiming ownership; pass the owning `--dir`, select a distinct `--project`, or remove the existing project first",
+                        "Docker {kind} `{name}` in project `{project}` is not owned by state directory `{}` (expected owner `{owner_id}`, found `{}`); refusing to access or mutate a project owned by another state directory or Docker context",
                         state_dir.display(),
+                        actual.unwrap_or("<unlabeled>"),
                     )
                     .into(),
-                ));
-            }
-        }
-        Some(owner_id) => {
+                ))
+            };
             for vol in &volumes {
-                if vol.owner_id.as_deref() != Some(owner_id) {
-                    return Err(Error::Conflict(
-                        format!(
-                            "Docker volume `{}` in project `{project}` is not owned by state directory `{}` (expected owner `{owner_id}`, found `{}`); refusing to access or mutate a project owned by another state directory or Docker context",
-                            vol.docker_name,
-                            state_dir.display(),
-                            vol.owner_id.as_deref().unwrap_or("<unlabeled>"),
-                        )
-                        .into(),
-                    ));
-                }
+                check("volume", &vol.docker_name, vol.owner_id.as_deref())?;
             }
             for ctr in &containers {
-                if ctr.owner_id.as_deref() != Some(owner_id) {
-                    return Err(Error::Conflict(
-                        format!(
-                            "Docker container `{}` in project `{project}` is not owned by state directory `{}` (expected owner `{owner_id}`, found `{}`); refusing to access or mutate a project owned by another state directory or Docker context",
-                            ctr.name,
-                            state_dir.display(),
-                            ctr.owner_id.as_deref().unwrap_or("<unlabeled>"),
-                        )
-                        .into(),
-                    ));
-                }
+                check("container", &ctr.name, ctr.owner_id.as_deref())?;
             }
+            Ok(ProjectInventory { volumes })
         }
     }
-
-    Ok(ProjectInventory { volumes })
 }
 
-pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary> {
-    // 1. Check Docker Engine and Compose v2.
+struct AcquiredProject {
+    _state_guard: File,
+    project_guard: File,
+    abs_state_dir: PathBuf,
+    compose_dir: PathBuf,
+    project: String,
+    profile: StackProfile,
+    owner_id: String,
+    saved: Option<StackState>,
+    inventory: ProjectInventory,
+}
+
+/// Resolve state directory, acquire the canonical state -> project lock order, revalidate
+/// `state.json` under both locks, and verify live Docker resource ownership once for every
+/// `up`, `down`, and `status` operation.
+fn acquire_project(
+    runner: &dyn ComposeRunner,
+    state_dir: Option<&Path>,
+    requested_profile: Option<StackProfile>,
+    requested_project: Option<&str>,
+    requested_compose_dir: Option<&Path>,
+    missing_state_err: Option<&str>,
+) -> Result<AcquiredProject> {
     runner.check_docker()?;
 
-    let state_dir = args.state_dir.clone().unwrap_or_else(default_state_dir);
+    let state_dir = state_dir.map_or_else(default_state_dir, Path::to_path_buf);
     let abs_state_dir = state::canonicalize_best_effort(&state_dir);
-    // Canonical lock order: acquire the state-directory lock before reading `state.json` or
-    // acquiring the Docker project lock so concurrent first-time `up` calls with different
-    // `--project` names cannot race to claim the same empty directory.
-    let _state_guard = state::lock_state_dir(&abs_state_dir)?;
+    let state_guard = state::lock_state_dir(&abs_state_dir)?;
     let saved = StackState::load(&abs_state_dir)?;
-    let project_guard;
 
-    // Reject incompatible profile/project/compose-dir transitions AND verify live Docker resource
-    // ownership BEFORE mutating any state file or Docker resource.
-    let (owner_id, profile, compose_dir, project, prior_owned_files, initial_inventory) =
-        if let Some(existing) = saved.as_ref() {
-            if let Some(requested_profile) = args.profile
-                && requested_profile != existing.profile
-            {
-                return Err(Error::Conflict(
+    let (owner_id, profile, compose_dir, project, expected_owner) = if let Some(existing) =
+        saved.as_ref()
+    {
+        if let Some(req_profile) = requested_profile
+            && req_profile != existing.profile
+        {
+            return Err(Error::Conflict(
                     format!(
-                        "state directory `{}` is already initialized for profile `{}` and cannot be switched to `{}`; use a separate `--dir` or run `gamja down --volumes --purge` first",
-                        state_dir.display(),
+                        "state directory `{}` owns profile `{}` and cannot target `{}`; use a separate `--dir` or run `gamja down --volumes --purge` first",
+                        abs_state_dir.display(),
                         existing.profile.as_str(),
-                        requested_profile.as_str(),
+                        req_profile.as_str(),
                     )
                     .into(),
                 ));
-            }
-            if let Some(requested_project) = args.project.as_deref()
-                && requested_project != existing.project
-            {
-                return Err(Error::Conflict(
+        }
+        if let Some(req_project) = requested_project
+            && req_project != existing.project
+        {
+            return Err(Error::Conflict(
                     format!(
                         "state directory `{}` owns Compose project `{}` and cannot target `{}`; pass matching `--project` or use a separate `--dir`",
-                        state_dir.display(),
+                        abs_state_dir.display(),
                         existing.project,
-                        requested_project,
+                        req_project,
                     )
                     .into(),
                 ));
-            }
-            let compose_dir = resolve_existing_compose_dir(
-                args.compose_dir.as_deref(),
-                &existing.compose_dir,
-                &state_dir,
-            )?;
-            project_guard = runner.lock_project(&existing.project)?;
-            let inventory = verify_project_ownership(
-                runner,
-                &existing.project,
-                Some(&existing.owner_id),
-                &state_dir,
-            )?;
-            (
-                existing.owner_id.clone(),
-                existing.profile,
-                compose_dir,
-                existing.project.clone(),
-                existing.owned_files.clone(),
-                inventory,
-            )
-        } else {
-            let profile = args.profile.unwrap_or(StackProfile::Default);
-            let compose_dir = discover_compose_dir(args.compose_dir.as_deref())?;
-            let project = args
-                .project
-                .clone()
-                .unwrap_or_else(|| compose_project_name(&compose_dir));
-            project_guard = runner.lock_project(&project)?;
-            let inventory = verify_project_ownership(runner, &project, None, &state_dir)?;
-            let owner_id = generate_owner_id()?;
-            (
-                owner_id,
-                profile,
-                compose_dir,
-                project,
-                BTreeSet::new(),
-                inventory,
-            )
-        };
+        }
+        let compose_dir = resolve_existing_compose_dir(
+            requested_compose_dir,
+            &existing.compose_dir,
+            &abs_state_dir,
+        )?;
+        (
+            existing.owner_id.clone(),
+            existing.profile,
+            compose_dir,
+            existing.project.clone(),
+            Some(existing.owner_id.clone()),
+        )
+    } else {
+        if let Some(msg) = missing_state_err {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "{msg} in `{}` (missing `state.json`)",
+                    abs_state_dir.display()
+                )
+                .into(),
+            ));
+        }
+        let profile = requested_profile.unwrap_or(StackProfile::Default);
+        let compose_dir = discover_compose_dir(requested_compose_dir)?;
+        let project = requested_project
+            .map(str::to_owned)
+            .unwrap_or_else(|| compose_project_name(&compose_dir));
+        (generate_owner_id()?, profile, compose_dir, project, None)
+    };
 
+    let project_guard = runner.lock_project(&project)?;
     if StackState::load(&abs_state_dir)? != saved {
         return Err(Error::Conflict(
             "local stack state changed during project acquisition".into(),
         ));
     }
+    let inventory =
+        verify_project_ownership(runner, &project, expected_owner.as_deref(), &abs_state_dir)?;
+
+    Ok(AcquiredProject {
+        _state_guard: state_guard,
+        project_guard,
+        abs_state_dir,
+        compose_dir,
+        project,
+        profile,
+        owner_id,
+        saved,
+        inventory,
+    })
+}
+
+fn build_existing_context(
+    acquired: AcquiredProject,
+) -> Result<(
+    File,
+    PathBuf,
+    StackState,
+    ProjectInventory,
+    EnvFile,
+    PathBuf,
+    ComposeContext,
+)> {
+    let saved = acquired
+        .saved
+        .ok_or_else(|| Error::backend_message("existing stack state missing after acquisition"))?;
+    let env_path = acquired.abs_state_dir.join(ENV_FILE_NAME);
+    let env_file = EnvFile::load(&env_path)?.unwrap_or_default();
+    let env_for_compose = state::compose_env_path(&acquired.abs_state_dir, &acquired.compose_dir)?;
+    let owner_override_file = owned_override_path(&acquired.abs_state_dir, &saved)?;
+    let ctx = ComposeContext {
+        compose_dir: acquired.compose_dir,
+        env_file: env_for_compose,
+        project: saved.project.clone(),
+        profile: saved.profile,
+        with: saved.with.clone(),
+        cli_image: resolve_cli_image(&env_file),
+        owner_override_file,
+        project_lock: Some(acquired.project_guard.into()),
+    };
+    Ok((
+        acquired._state_guard,
+        acquired.abs_state_dir,
+        saved,
+        acquired.inventory,
+        env_file,
+        env_path,
+        ctx,
+    ))
+}
+
+pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary> {
+    let acquired = acquire_project(
+        runner,
+        args.state_dir.as_deref(),
+        args.profile,
+        args.project.as_deref(),
+        args.compose_dir.as_deref(),
+        None,
+    )?;
+    let _state_guard = acquired._state_guard;
+    let abs_state_dir = acquired.abs_state_dir;
+    let compose_dir = acquired.compose_dir;
+    let project = acquired.project;
+    let profile = acquired.profile;
+    let owner_id = acquired.owner_id;
+    let saved = acquired.saved;
+    let initial_inventory = acquired.inventory;
+    let prior_owned_files = saved
+        .as_ref()
+        .map(|s| s.owned_files.clone())
+        .unwrap_or_default();
+
     let with = merge_with_services(saved.as_ref().map(|s| s.with.as_slice()), &args.with);
     validate_with_services(&compose_dir, &with)?;
-
     let workloads = enabled_workloads(profile, &with);
 
     let owner_override_path = abs_state_dir.join(OWNER_OVERRIDE_FILE_NAME);
@@ -315,7 +379,7 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
         with: with.clone(),
         cli_image: DEFAULT_CLI_IMAGE.to_owned(),
         owner_override_file: None,
-        project_lock: Some(project_guard.into()),
+        project_lock: Some(acquired.project_guard.into()),
     };
     // Carry forward recorded identities for existing workloads so later invocations preserve
     // enrolled node IDs even if original interpolation inputs change; resolve only new workloads.
@@ -373,12 +437,8 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
     let ps_by_service = index_ps(runner.compose_ps(&ctx)?);
     let mut existing_volumes = index_project_volumes(&initial_inventory.volumes);
 
-    // Verify initialized state across every required init target (including all 3 HA controller
-    // volumes), safely recovering genuinely empty/uninitialized targets and refusing to overwrite
-    // partial or existing storage.
     ensure_initialized_targets(runner, &ctx, profile, &mut existing_volumes)?;
 
-    // 3. Start controller(s) if not already running and healthy, and wait for health.
     let controllers_to_start: Vec<&str> = profile
         .controller_services()
         .iter()
@@ -394,8 +454,6 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
         started_services.extend(controllers_to_start.iter().map(|s| (*s).to_owned()));
     }
 
-    // 4. Identify stopped/missing workloads; issue join tokens ONLY when the service lacks valid
-    //    committed PKI bound to the active cluster CA, role, and effective node_id.
     let workloads_to_start: Vec<ServiceSpec> = workloads
         .iter()
         .copied()
@@ -472,9 +530,8 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
             }
         }
 
-        // 5. Start only the services that are not already running & healthy, staged by dependency
-        //    tier (storage agents -> credential authorities -> stateless gateways/edge) so
-        //    read-only gateways never race `_gamja.auth.sessions` initialization during `--wait`.
+        // Start non-controller workloads staged by dependency tier (storage agents -> credential
+        // authorities -> stateless gateways/edge) so read-only gateways never race session init.
         for tier in 0..=2u8 {
             let names: Vec<&str> = workloads_to_start
                 .iter()
@@ -489,7 +546,6 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
         }
     }
 
-    // 6. Derive endpoints (file path only for admin password, never the secret) and return summary.
     let endpoints: StackEndpoints = derive_endpoints(&prepared.env_file, &prepared.admin_pw_path);
     Ok(UpSummary {
         profile: profile.as_str().to_owned(),
@@ -506,9 +562,141 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
     })
 }
 
-/// Ordered startup tiers for non-controller workloads so storage agents and writable credential
-/// authorities (`gamja-id`, consoles) initialize `_gamja.auth.sessions` before read-only
-/// stateless protocol gateways boot via `Authority::open_readonly`.
+pub fn execute_down(runner: &dyn ComposeRunner, args: &DownArgs) -> Result<DownSummary> {
+    let acquired = acquire_project(
+        runner,
+        args.state_dir.as_deref(),
+        args.profile,
+        args.project.as_deref(),
+        args.compose_dir.as_deref(),
+        Some("no managed Gamja stack found"),
+    )?;
+    let (_state_guard, abs_state_dir, saved, inventory, _env_file, env_path, ctx) =
+        build_existing_context(acquired)?;
+
+    // Refuse `down --purge` without `--volumes` whenever ANY persistent volume is retained:
+    // deleting `state.json` and `.env` would strand ordinary volumes (breaking future `up`/`down`
+    // ownership checks) as well as destroy `GAMJA_ID_VAULT_UNSEAL_KEY` for `id-vault`.
+    if args.purge && !args.volumes && !inventory.volumes.is_empty() {
+        let vol_names: Vec<&str> = inventory
+            .volumes
+            .iter()
+            .map(|v| {
+                if v.logical.is_empty() {
+                    v.docker_name.as_str()
+                } else {
+                    v.logical.as_str()
+                }
+            })
+            .collect();
+        return Err(Error::Conflict(
+            format!(
+                "refusing `gamja down --purge` without `--volumes` while persistent project volumes [{}] are still retained: purging `state.json` and `.env` would strand those volumes and any recovery credentials (such as `GAMJA_ID_VAULT_UNSEAL_KEY`); omit `--purge` to keep ownership state alongside retained volumes, or pass `--volumes --purge` to remove both",
+                vol_names.join(", "),
+            )
+            .into(),
+        ));
+    }
+
+    let down_profiles = all_defined_down_profiles(&ctx.compose_dir);
+    runner.compose_down(&ctx, &down_profiles, args.volumes)?;
+
+    let state_purged = if args.purge {
+        purge_state_dir(&abs_state_dir, &saved)?;
+        true
+    } else {
+        false
+    };
+
+    Ok(DownSummary {
+        profile: saved.profile.as_str().to_owned(),
+        project: saved.project,
+        state_dir: abs_state_dir,
+        stopped: true,
+        volumes_removed: args.volumes,
+        state_purged,
+        env_preserved: env_path.is_file(),
+    })
+}
+
+pub fn execute_status(runner: &dyn ComposeRunner, args: &StatusArgs) -> Result<LocalStatusSummary> {
+    let acquired = acquire_project(
+        runner,
+        args.state_dir.as_deref(),
+        None,
+        args.project.as_deref(),
+        args.compose_dir.as_deref(),
+        Some("no local Gamja stack found"),
+    )?;
+    let (_state_guard, abs_state_dir, saved, _inventory, env_file, _env_path, ctx) =
+        build_existing_context(acquired)?;
+
+    let ps_by_service = index_ps(runner.compose_ps(&ctx)?);
+    let mut expected_services: Vec<&str> = saved.profile.controller_services().to_vec();
+    for svc in enabled_workloads(saved.profile, &saved.with) {
+        expected_services.push(svc.service);
+    }
+
+    let mut rows = Vec::with_capacity(expected_services.len());
+    let mut healthy_count = 0usize;
+    for svc in &expected_services {
+        match ps_by_service.get(*svc) {
+            Some(st) => {
+                if st.is_running_healthy() {
+                    healthy_count += 1;
+                }
+                rows.push(ServiceHealthRow {
+                    service: st.service.clone(),
+                    state: st.state.clone(),
+                    health: st.health.clone(),
+                    status: st.status.clone(),
+                });
+            }
+            None => rows.push(ServiceHealthRow {
+                service: (*svc).to_owned(),
+                state: "not_created".to_owned(),
+                health: "none".to_owned(),
+                status: "not created".to_owned(),
+            }),
+        }
+    }
+
+    let default_pw_path = abs_state_dir.join("secrets/admin-password");
+    let admin_pw_path = resolve_admin_password_path(&env_file, &ctx.compose_dir, &default_pw_path);
+    let endpoints = derive_endpoints(&env_file, &admin_pw_path);
+    let expected_count = expected_services.len();
+
+    Ok(LocalStatusSummary {
+        mode: "local",
+        profile: saved.profile.as_str().to_owned(),
+        project: saved.project,
+        state_dir: abs_state_dir,
+        all_healthy: expected_count > 0 && healthy_count == expected_count,
+        healthy_count,
+        expected_count,
+        user_console_url: endpoints.user_console_url,
+        admin_console_url: endpoints.admin_console_url,
+        s3_endpoint: endpoints.s3_endpoint,
+        admin_password_file: endpoints.admin_password_file,
+        services: rows,
+    })
+}
+
+fn all_defined_down_profiles(compose_dir: &Path) -> Vec<&'static str> {
+    let mut profiles = vec!["init"];
+    let compose_raw = model::fs::read_text(
+        &compose_dir.join("compose.yaml"),
+        contracts::validation::MAX_CONFIG_BYTES,
+    )
+    .unwrap_or_default();
+    for &opt in OptionalService::ALL {
+        if compose_yaml_defines_service(&compose_raw, opt.service_spec().service) {
+            profiles.push(opt.compose_profile());
+        }
+    }
+    profiles
+}
+
 const fn workload_startup_tier(role: PeerRole) -> u8 {
     match role {
         PeerRole::Agent => 0,
@@ -543,14 +731,7 @@ fn merge_with_services(
 ) -> Vec<OptionalService> {
     let mut set = BTreeSet::new();
     let mut out = Vec::new();
-    if let Some(prev) = saved {
-        for &s in prev {
-            if set.insert(s) {
-                out.push(s);
-            }
-        }
-    }
-    for &s in explicit {
+    for &s in saved.into_iter().flatten().chain(explicit) {
         if set.insert(s) {
             out.push(s);
         }

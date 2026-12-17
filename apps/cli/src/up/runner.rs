@@ -6,23 +6,27 @@
 
 mod docker;
 
-#[cfg(test)]
-pub(crate) use super::runner_parse::{
-    is_compose_v2_version, is_stripped_docker_env_key, parse_compose_ps_json,
-    parse_container_ls_output, parse_issued_join_token, parse_pki_verification_output,
-    parse_volume_ls_output, parse_volume_probe_report, sanitize_docker_env_keys,
-};
 use super::{
-    pki_check::PkiVerification,
+    bootstrap::PkiVerification,
     spec::{InitTargetKind, OptionalService, ServiceSpec, StackProfile},
+    state::redact_sensitive_output,
+    volume_probe::VolumeProbeReport,
 };
-use contracts::controller::PeerRole;
+use contracts::controller::{IssuedJoinToken, PeerRole};
 pub use docker::DockerComposeRunner;
 #[cfg(test)]
 pub(crate) use docker::lock_project_file;
-use model::Result;
+use model::{Error, Result};
 use serde::Serialize;
-use std::{collections::BTreeMap, fs::File, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::OsStr,
+    fs::File,
+    path::PathBuf,
+    process::{Command, Output},
+    sync::Arc,
+};
 use zeroize::Zeroizing;
 
 pub(crate) const DEFAULT_CLI_IMAGE: &str = "gamja-cli:local";
@@ -62,13 +66,9 @@ pub struct ProjectContainer {
 /// Inspected initialization state of a Docker named volume owned by a Compose project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VolumeInitState {
-    /// Volume exists and contains no files (e.g. created before an initializer could write).
     Empty,
-    /// Storage volume contains only a zero-byte `pool.img` stub from an interrupted create-image.
     EmptyStorageStub,
-    /// Volume contains complete, validated initialized storage or controller PKI + seed.
     Initialized { ca_pin: Option<[u8; 32]> },
-    /// Volume contains unexpected, partial, or corrupt data that must not be overwritten.
     PartialOrCorrupt(String),
 }
 
@@ -99,38 +99,30 @@ pub struct JoinTokenIssueParams<'a> {
     pub max_uses: u32,
 }
 
-/// Dependency-inverted Compose execution port (mocked in deterministic unit tests).
+/// Dependency-inverted Compose execution port.
 pub trait ComposeRunner {
     fn check_docker(&self) -> Result<()>;
-    /// Hold exclusive project access from ownership inspection through the last lifecycle action.
     fn lock_project(&self, project: &str) -> Result<File>;
     fn resolve_node_ids(
         &self,
         ctx: &ComposeContext,
         workloads: &[ServiceSpec],
     ) -> Result<BTreeMap<String, String>>;
-    /// List all Docker named volumes labeled for `project` along with their bootstrap owner label.
     fn list_project_volumes(&self, project: &str) -> Result<Vec<ProjectVolume>>;
-    /// List all Docker containers labeled for `project` along with their bootstrap owner label.
     fn list_project_containers(&self, project: &str) -> Result<Vec<ProjectContainer>>;
-    /// Inspect an existing Docker volume to verify whether initialization completed cleanly.
     fn inspect_volume_init(
         &self,
         ctx: &ComposeContext,
         docker_volume: &str,
         kind: InitTargetKind,
     ) -> Result<VolumeInitState>;
-    /// Safely remove a verified zero-byte `pool.img` stub from an incomplete storage volume.
     fn remove_empty_storage_stub(&self, ctx: &ComposeContext, docker_volume: &str) -> Result<()>;
-    /// Read the active cluster Root CA PEM from a running healthy controller container.
     fn read_controller_ca_pem(
         &self,
         ctx: &ComposeContext,
         controller_service: &str,
         pki_dir: &str,
     ) -> Result<Vec<u8>>;
-    /// Validate the committed generational PKI bundle inside an existing workload PKI volume
-    /// without ever emitting private key material outside the probe container.
     fn verify_workload_pki(
         &self,
         ctx: &ComposeContext,
@@ -158,4 +150,201 @@ pub trait ComposeRunner {
         all_profiles: &[&str],
         volumes: bool,
     ) -> Result<()>;
+}
+
+pub(crate) fn is_stripped_docker_env_key(key: &str) -> bool {
+    key.starts_with("GAMJA_") || key.starts_with("COMPOSE_")
+}
+
+pub(crate) fn sanitize_docker_env(cmd: &mut Command) {
+    sanitize_docker_env_keys(cmd, env::vars_os().map(|(k, _)| k));
+}
+
+pub(crate) fn sanitize_docker_env_keys<I, K>(cmd: &mut Command, keys: I)
+where
+    I: IntoIterator<Item = K>,
+    K: AsRef<OsStr>,
+{
+    for key in keys {
+        let key_ref = key.as_ref();
+        if let Some(name) = key_ref.to_str()
+            && is_stripped_docker_env_key(name)
+        {
+            cmd.env_remove(key_ref);
+        }
+    }
+}
+
+pub(crate) fn parse_compose_node_ids(
+    raw: Zeroizing<Vec<u8>>,
+    workloads: &[ServiceSpec],
+) -> Result<BTreeMap<String, String>> {
+    #[derive(serde::Deserialize)]
+    struct Project {
+        services: BTreeMap<String, Service>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Service {
+        environment: Option<Identity>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Identity {
+        #[serde(rename = "GAMJA_NODE_ID")]
+        node_id: Option<String>,
+    }
+
+    let project: Project = serde_json::from_slice(&raw)
+        .map_err(|_| Error::backend_message("invalid JSON from docker compose config"))?;
+    workloads
+        .iter()
+        .map(|workload| {
+            let node_id = project
+                .services
+                .get(workload.service)
+                .and_then(|service| service.environment.as_ref())
+                .and_then(|env| env.node_id.as_ref())
+                .filter(|id| pki::validate_node_id(id).is_ok())
+                .ok_or_else(|| {
+                    Error::InvalidArgument(
+                        format!(
+                            "missing or invalid effective GAMJA_NODE_ID for service `{}`",
+                            workload.service
+                        )
+                        .into(),
+                    )
+                })?;
+            Ok((workload.service.to_owned(), node_id.to_string()))
+        })
+        .collect()
+}
+
+pub fn parse_issued_join_token(raw: &str) -> Result<Zeroizing<String>> {
+    let issued: IssuedJoinToken = serde_json::from_str(raw).map_err(|err| {
+        Error::backend_message(format!(
+            "invalid JSON from gamja-controller join-token issue: {}",
+            redact_sensitive_output(&err.to_string())
+        ))
+    })?;
+    let token = Zeroizing::new(issued.token);
+    pki::JoinToken::parse(&token).map_err(|_| {
+        Error::backend_message("controller returned malformed join token".to_owned())
+    })?;
+    Ok(token)
+}
+
+pub fn parse_compose_ps_json(raw: &str) -> Result<Vec<ContainerStatus>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let values: Vec<serde_json::Value> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed).map_err(|err| {
+            Error::backend_message(format!("invalid docker compose ps JSON array: {err}"))
+        })?
+    } else {
+        trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                serde_json::from_str(line).map_err(|err| {
+                    Error::backend_message(format!("invalid docker compose ps NDJSON line: {err}"))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    let json_str = |val: &serde_json::Value, key: &str| {
+        val.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    Ok(values
+        .into_iter()
+        .filter_map(|item| {
+            let service = json_str(&item, "Service");
+            (!service.is_empty()).then(|| ContainerStatus {
+                service,
+                state: json_str(&item, "State"),
+                health: json_str(&item, "Health"),
+                status: json_str(&item, "Status"),
+            })
+        })
+        .collect())
+}
+
+fn parse_tab3_lines(raw: &str) -> impl Iterator<Item = (&str, &str, Option<String>)> {
+    raw.lines()
+        .map(|line| line.trim_end_matches(&['\r', '\n'][..]))
+        .filter(|trimmed| !trimmed.trim().is_empty())
+        .map(|trimmed| {
+            let mut parts = trimmed.split('\t');
+            let first = parts.next().unwrap_or_default().trim();
+            let second = parts.next().unwrap_or_default().trim();
+            let third = parts.next().unwrap_or_default().trim();
+            let owner_id = (!third.is_empty() && third != "<no value>").then(|| third.to_owned());
+            (first, second, owner_id)
+        })
+}
+
+pub(crate) fn parse_volume_ls_output(raw: &str) -> Vec<ProjectVolume> {
+    parse_tab3_lines(raw)
+        .filter(|(_, docker_name, _)| !docker_name.is_empty())
+        .map(|(logical, docker_name, owner_id)| ProjectVolume {
+            logical: logical.to_owned(),
+            docker_name: docker_name.to_owned(),
+            owner_id,
+        })
+        .collect()
+}
+
+pub(crate) fn parse_container_ls_output(raw: &str) -> Vec<ProjectContainer> {
+    parse_tab3_lines(raw)
+        .filter(|(name, _, _)| !name.is_empty())
+        .map(|(name, service, owner_id)| ProjectContainer {
+            name: name.to_owned(),
+            service: service.to_owned(),
+            owner_id,
+        })
+        .collect()
+}
+
+pub(crate) fn parse_volume_probe_report(raw: &str) -> Result<VolumeInitState> {
+    let report: VolumeProbeReport = serde_json::from_str(raw.trim()).map_err(|err| {
+        Error::backend_message(format!(
+            "invalid volume probe JSON output: {}",
+            redact_sensitive_output(&err.to_string())
+        ))
+    })?;
+    report.into_state()
+}
+
+pub(crate) fn parse_pki_verification_output(raw: &str) -> Result<PkiVerification> {
+    serde_json::from_str(raw.trim()).map_err(|err| {
+        Error::backend_message(format!(
+            "invalid PKI probe JSON output: {}",
+            redact_sensitive_output(&err.to_string())
+        ))
+    })
+}
+
+pub(crate) fn is_compose_v2_version(raw: &str) -> bool {
+    raw.trim()
+        .trim_start_matches('v')
+        .split('.')
+        .next()
+        .and_then(|part| part.parse::<u64>().ok())
+        .is_some_and(|v| v >= 2)
+}
+
+pub(crate) fn summarize_failure(out: &Output) -> String {
+    for bytes in [&out.stderr, &out.stdout] {
+        let text = String::from_utf8_lossy(bytes);
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return redact_sensitive_output(trimmed);
+        }
+    }
+    format!("exit status {}", out.status)
 }
