@@ -1321,10 +1321,14 @@ def main():
     assert claims["test-gamja-data"]["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
     sa_names = {sa["metadata"]["name"] for sa in all_of(default, "ServiceAccount")}
     assert sa_names == {"test-gamja-agent", "test-gamja-console-user", "test-gamja-console-admin", "test-gamja-gw-s3"}
-    assert_projected_k8s_sa_token(
-        one(default, "StatefulSet", suffix="-agent")["spec"]["template"]["spec"],
-        "test-gamja-agent",
-    )
+    agent_pod_spec = one(default, "StatefulSet", suffix="-agent")["spec"]["template"]["spec"]
+    assert_projected_k8s_sa_token(agent_pod_spec, "test-gamja-agent")
+    agent_env_list = agent_pod_spec["containers"][0]["env"]
+    agent_env_names = [e["name"] for e in agent_env_list]
+    agent_env_map = {e["name"]: e for e in agent_env_list}
+    assert agent_env_map["GAMJA_CERT_IPS"]["valueFrom"]["fieldRef"]["fieldPath"] == "status.podIP"
+    assert agent_env_map["GAMJA_AGENT_ADVERTISE"]["value"] == "$(GAMJA_CERT_IPS):7000"
+    assert agent_env_names.index("GAMJA_CERT_IPS") < agent_env_names.index("GAMJA_AGENT_ADVERTISE")
     # Verify stateless Deployments exist, run non-root 10001, and mount projected SA enrollment token
     assert not [d for d in all_of(default, "Deployment") if d["metadata"]["name"] == "test-gamja-console"]
     for comp in ("console-user", "console-admin", "gw-s3"):
