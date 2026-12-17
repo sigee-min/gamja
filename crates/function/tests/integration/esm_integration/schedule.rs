@@ -774,28 +774,16 @@ async fn recover_pending(interruption: Interruption) {
 }
 
 #[tokio::test]
-async fn successor_delivers_a_claim_that_never_reached_the_queue() {
-    recover_pending(Interruption::AfterClaim).await;
-}
-
-#[tokio::test]
-async fn successor_delivers_once_after_the_atomic_claim_acknowledgement_is_lost() {
-    recover_pending(Interruption::LostClaimAck).await;
-}
-
-#[tokio::test]
-async fn successor_deduplicates_a_send_with_a_lost_acknowledgement() {
-    recover_pending(Interruption::AfterSend).await;
-}
-
-#[tokio::test]
-async fn successor_retries_a_failed_send() {
-    recover_pending(Interruption::FailedSend).await;
-}
-
-#[tokio::test]
-async fn successor_expires_a_stale_claim_then_fires_only_the_latest_slot() {
-    recover_pending(Interruption::Expired).await;
+async fn successor_recovers_pending_dispatches_across_interruptions() {
+    for interruption in [
+        Interruption::AfterClaim,
+        Interruption::LostClaimAck,
+        Interruption::AfterSend,
+        Interruption::FailedSend,
+        Interruption::Expired,
+    ] {
+        recover_pending(interruption).await;
+    }
 }
 
 #[tokio::test]

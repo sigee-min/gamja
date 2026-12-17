@@ -13,13 +13,13 @@ use bytes::Bytes;
 use contracts::{
     slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
     table::{
-        AbortTransactReq, CommitTransactReq, DeleteItemReq, DeleteItemResp,
-        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
-        MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
-        PartitionRange, PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq,
-        PutItemReq, PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TableName,
-        TablePort, TableSchema, TransactId, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-        UpdateItemResp,
+        AbortTransactReq, BatchGetReq, BatchGetResp, CommitTransactReq, DeleteItemReq,
+        DeleteItemResp, EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq,
+        GetItemResp, MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort, PartitionDirectorySnapshot,
+        PartitionId, PartitionRange, PlatformTableClient, PlatformTableEnsurePort,
+        PrepareTransactReq, PutItemReq, PutItemResp, QueryReq, QueryResp, TableId,
+        TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactId, TransactWriteReq,
+        TransactWriteResp, UpdateItemReq, UpdateItemResp,
         platform_specs::{ESM_BY_POLL_STATE_INDEX, function_platform_table_specs},
     },
 };
@@ -34,6 +34,13 @@ use volume::{Limits, Store, device::Group};
 
 const SHARD_COUNT: usize = 4;
 const SHARD_SIZE_BYTES: u64 = 32 * 1024 * 1024;
+const FUNCTIONS_TABLE: TableId = TableId(1);
+const ALIASES_TABLE: TableId = TableId(3);
+
+type TransactionGate = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
 
 /// File-backed extents keep large TableEngine rows readable after reopening the fixture.
 struct TestSlab(PathBuf);
@@ -83,17 +90,37 @@ impl SlabPort for TestSlab {
 
 #[derive(Clone)]
 pub(super) struct ShardedEsmTables {
-    decisions: Arc<contracts::table::decision::TestDecisions>,
+    pub(super) decisions: Arc<contracts::table::decision::TestDecisions>,
     engines: Arc<[TableEngine; SHARD_COUNT]>,
     lose_next_put_ack: Arc<AtomicBool>,
     pub(super) unprojected_discovery_queries: Arc<AtomicUsize>,
+    pub(super) alias_rows_read: Arc<AtomicUsize>,
+    next_transaction_gate: Arc<parking_lot::Mutex<Option<TransactionGate>>>,
+    check_functions_last: bool,
 }
 
 impl ShardedEsmTables {
     pub(super) fn open(dir: &Path, lose_next_put_ack: Arc<AtomicBool>) -> Self {
         let slab = Arc::new(TestSlab(dir.join("slab")));
         std::fs::create_dir_all(&slab.0).unwrap();
+        Self::open_with(dir, slab, lose_next_put_ack, false)
+    }
 
+    pub(super) fn open_inline(dir: &Path) -> Arc<Self> {
+        Arc::new(Self::open_with(
+            dir,
+            Arc::new(contracts::test_support::InlineOnly),
+            Arc::default(),
+            true,
+        ))
+    }
+
+    fn open_with(
+        dir: &Path,
+        slab: Arc<dyn SlabPort>,
+        lose_next_put_ack: Arc<AtomicBool>,
+        check_functions_last: bool,
+    ) -> Self {
         let decisions = Arc::new(contracts::table::decision::TestDecisions::default());
         let engines = std::array::from_fn(|shard| {
             let path = dir.join(format!("shard-{shard}.img"));
@@ -114,6 +141,9 @@ impl ShardedEsmTables {
             engines: Arc::new(engines),
             lose_next_put_ack,
             unprojected_discovery_queries: Arc::default(),
+            alias_rows_read: Arc::default(),
+            next_transaction_gate: Arc::default(),
+            check_functions_last,
         };
         for (index, spec) in function_platform_table_specs().iter().enumerate() {
             let id = TableId(index as u64 + 1);
@@ -127,12 +157,24 @@ impl ShardedEsmTables {
         tables
     }
 
+    pub(super) fn block_next_transaction(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, wait_entered) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        *self.next_transaction_gate.lock() = Some((entered, wait_release));
+        (wait_entered, release)
+    }
+
     pub(super) fn client(self) -> PlatformTableClient {
         let tables = Arc::new(self);
         PlatformTableClient::new(tables.clone(), tables)
     }
 
-    fn engine(&self, table: TableId) -> &TableEngine {
+    pub(super) fn engine(&self, table: TableId) -> &TableEngine {
         &self.engines[(table.get() as usize - 1) % SHARD_COUNT]
     }
 }
@@ -216,9 +258,33 @@ impl contracts::test_support::TestTablePort for ShardedEsmTables {
             self.unprojected_discovery_queries
                 .fetch_add(1, Ordering::SeqCst);
         }
-        self.engine(req.table_id).query(req)
+        let resp = self.engine(req.table_id).query(req)?;
+        if req.table_id == ALIASES_TABLE {
+            self.alias_rows_read
+                .fetch_add(resp.items.len(), Ordering::SeqCst);
+        }
+        Ok(resp)
+    }
+    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        let mut tables = Vec::new();
+        for entry in &req.tables {
+            tables.extend(
+                self.engine(entry.table_id)
+                    .batch_get(&BatchGetReq {
+                        page_bytes: None,
+                        tables: vec![entry.clone()],
+                    })?
+                    .tables,
+            );
+        }
+        Ok(BatchGetResp { tables })
     }
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        let gate = self.next_transaction_gate.lock().take();
+        if let Some((entered, release)) = gate {
+            entered.send(()).unwrap();
+            release.recv().unwrap();
+        }
         assert!(
             !self.lose_next_put_ack.load(Ordering::SeqCst),
             "schedule claim must use a single PutItem",
@@ -227,6 +293,9 @@ impl contracts::test_support::TestTablePort for ShardedEsmTables {
         let first = req.items[0].table_id();
         if req.items.iter().all(|action| action.table_id() == first) {
             return self.engine(first).transact_write(req);
+        }
+        if self.check_functions_last && req.items.iter().any(|a| a.table_id() == FUNCTIONS_TABLE) {
+            assert_eq!(req.items.last().unwrap().table_id(), FUNCTIONS_TABLE);
         }
         let mut id = [0; 16];
         getrandom::fill(&mut id).unwrap();

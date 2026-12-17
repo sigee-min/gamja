@@ -224,53 +224,26 @@ async fn s3_code_create_update_publish_and_error_handling() {
     assert_error(&resp, 400, "InvalidParameterValueException", "no fetcher");
     assert!(h.bundles.is_empty());
 
-    // Non-ZIP payload from S3 is rejected before persisting any bundle.
-    let bad_zip_req = request(
-        Method::POST,
-        FUNCTIONS,
-        create_s3_body(
-            "fn",
-            json!({"S3Bucket": "code-bucket", "S3Key": "not-zip.bin"}),
+    // Error cases with S3CodeFetcher: non-ZIP (400), oversized (413), S3 403 (403).
+    for (key, status, code, label) in [
+        (
+            "not-zip.bin",
+            400,
+            "InvalidParameterValueException",
+            "non-zip",
         ),
-    );
-    let resp = dispatch(&h.service, &bad_zip_req, NS, Some(s3.clone()), |_| async {
-        Ok(())
-    })
-    .await;
-    assert_error(&resp, 400, "InvalidParameterValueException", "non-zip");
-    assert!(h.bundles.is_empty());
-
-    // Oversized S3 object returns 413 RequestTooLargeException.
-    let big_req = request(
-        Method::POST,
-        FUNCTIONS,
-        create_s3_body(
-            "fn",
-            json!({"S3Bucket": "code-bucket", "S3Key": "too-big.zip"}),
-        ),
-    );
-    let resp = dispatch(&h.service, &big_req, NS, Some(s3.clone()), |_| async {
-        Ok(())
-    })
-    .await;
-    assert_error(&resp, 413, "RequestTooLargeException", "oversized");
-    assert!(h.bundles.is_empty());
-
-    // S3 403 maps to 403 AccessDeniedException.
-    let denied_req = request(
-        Method::POST,
-        FUNCTIONS,
-        create_s3_body(
-            "fn",
-            json!({"S3Bucket": "code-bucket", "S3Key": "denied.zip"}),
-        ),
-    );
-    let resp = dispatch(&h.service, &denied_req, NS, Some(s3.clone()), |_| async {
-        Ok(())
-    })
-    .await;
-    assert_error(&resp, 403, "AccessDeniedException", "s3 403");
-    assert!(h.bundles.is_empty());
+        ("too-big.zip", 413, "RequestTooLargeException", "oversized"),
+        ("denied.zip", 403, "AccessDeniedException", "s3 403"),
+    ] {
+        let req = request(
+            Method::POST,
+            FUNCTIONS,
+            create_s3_body("fn", json!({"S3Bucket": "code-bucket", "S3Key": key})),
+        );
+        let resp = dispatch(&h.service, &req, NS, Some(s3.clone()), |_| async { Ok(()) }).await;
+        assert_error(&resp, status, code, label);
+        assert!(h.bundles.is_empty());
+    }
 
     // CreateFunction from S3 succeeds and stores an immutable copy in CodeBundleStore.
     let create_req = request(

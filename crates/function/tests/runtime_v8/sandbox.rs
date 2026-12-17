@@ -1,14 +1,14 @@
 use super::{
     failed,
     support::{
-        MockBridge, TEST_SECRET, TEST_TOKEN, request, runtime, runtime_with_worker, sandboxed,
-        value,
+        MockBridge, TEST_SECRET, TEST_TOKEN, default_runtime, request, runtime_for_worker,
+        sandboxed, sandboxed_default, value,
     },
 };
 use function::{
     FunctionError,
     aws::types::LogType,
-    ports::{FunctionRuntime, InternalService, RuntimePolicyConfig},
+    ports::{FunctionRuntime, InternalService},
     runtime::{SandboxWorkerSpec, V8FunctionRuntime},
 };
 use serde_json::json;
@@ -29,7 +29,7 @@ async fn assert_healthy(runtime: &V8FunctionRuntime) {
 
 #[tokio::test]
 async fn giant_array_aborts_only_its_own_sandbox() {
-    let runtime = sandboxed(false, Arc::new(MockBridge::default()));
+    let runtime = sandboxed_default();
     let mut req = request(
         r#"exports.handler = () => {
           console.log("before");
@@ -54,7 +54,7 @@ async fn giant_array_aborts_only_its_own_sandbox() {
 
 #[tokio::test]
 async fn gradual_heap_exhaustion_and_infinite_loop_release_the_sandbox() {
-    let runtime = sandboxed(false, Arc::new(MockBridge::default()));
+    let runtime = sandboxed_default();
     let mut req = request(
         r#"exports.handler = () => { const keep = [];
         while (true) keep.push(new Array(10000).fill("retained")); };"#,
@@ -79,7 +79,7 @@ async fn gradual_heap_exhaustion_and_infinite_loop_release_the_sandbox() {
 
 #[tokio::test]
 async fn heap_and_array_buffers_share_the_function_memory_budget() {
-    let runtime = sandboxed(false, Arc::new(MockBridge::default()));
+    let runtime = sandboxed_default();
     let mut req = request(
         r#"exports.handler = () => {
           // Retain 150 MiB of non-Smi numbers in double-element arrays.
@@ -124,7 +124,7 @@ const OFF_HEAP: &[&str] = &[
 
 #[tokio::test]
 async fn array_buffer_exhaustion_is_rejected() {
-    let runtime = sandboxed(false, Arc::new(MockBridge::default()));
+    let runtime = sandboxed_default();
     for source in OFF_HEAP {
         let mut req = request(&format!(
             "exports.handler = () => {{ const keep = globalThis.keep = []; {source} \
@@ -148,7 +148,7 @@ async fn array_buffer_exhaustion_is_rejected() {
 
 #[tokio::test]
 async fn wasm_and_shared_memory_are_unavailable() {
-    let runtime = sandboxed(false, Arc::new(MockBridge::default()));
+    let runtime = sandboxed_default();
     for source in [
         "new WebAssembly.Memory({ initial: 8192 })",
         "new SharedArrayBuffer(1)",
@@ -169,10 +169,7 @@ async fn wasm_and_shared_memory_are_unavailable() {
 
 #[tokio::test]
 async fn guarded_typed_arrays_keep_their_semantics_and_reclaim_garbage() {
-    let runtime = runtime(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-    );
+    let runtime = default_runtime();
     let mut req = request(
         r#"exports.handler = () => {
           class Sub extends Uint8Array { total() { return this.reduce((a, b) => a + b, 0); } }
@@ -335,11 +332,7 @@ fn sandbox_test_worker_entry() {
 
 #[tokio::test]
 async fn startup_failure_reports_bounded_stderr() {
-    let runtime = runtime_with_worker(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-        test_worker("before-ready-stderr"),
-    );
+    let runtime = runtime_for_worker(None, test_worker("before-ready-stderr"));
     let Err(FunctionError::Service(detail)) = runtime.invoke(request("")).await else {
         panic!("sandbox startup failure should be a service error");
     };
@@ -352,14 +345,7 @@ async fn startup_failure_reports_bounded_stderr() {
 
 #[tokio::test]
 async fn noisy_worker_with_open_pipes_is_stopped_at_deadline() {
-    let runtime = runtime_with_worker(
-        RuntimePolicyConfig {
-            max_isolates: 1,
-            ..RuntimePolicyConfig::default()
-        },
-        Arc::new(MockBridge::default()),
-        test_worker("before-ready-stderr-hang"),
-    );
+    let runtime = runtime_for_worker(Some(1), test_worker("before-ready-stderr-hang"));
     let mut req = request("");
     req.deadline = Instant::now() + Duration::from_millis(250);
     let result = tokio::time::timeout(Duration::from_secs(3), runtime.invoke(req))
@@ -371,11 +357,7 @@ async fn noisy_worker_with_open_pipes_is_stopped_at_deadline() {
 
 #[tokio::test]
 async fn worker_process_inherits_no_environment() {
-    let runtime = runtime_with_worker(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-        test_worker("environment"),
-    );
+    let runtime = runtime_for_worker(None, test_worker("environment"));
     let outcome = runtime.invoke(request("")).await.unwrap();
     assert_eq!(outcome.function_error, None, "{}", value(&outcome));
     assert_eq!(value(&outcome), true);
@@ -383,11 +365,7 @@ async fn worker_process_inherits_no_environment() {
 
 #[tokio::test]
 async fn broken_workers_are_contained() {
-    let policy = RuntimePolicyConfig {
-        max_isolates: 1,
-        ..RuntimePolicyConfig::default()
-    };
-    let start = |spec| runtime_with_worker(policy.clone(), Arc::new(MockBridge::default()), spec);
+    let start = |spec| runtime_for_worker(Some(1), spec);
     let missing = SandboxWorkerSpec {
         program: PathBuf::from("/nonexistent/worker"),
         args: vec![],
@@ -452,10 +430,6 @@ async fn os_boundary_blocks_native_network_and_secret_reads() {
         "{stdout} {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let runtime = runtime_with_worker(
-        RuntimePolicyConfig::default(),
-        Arc::new(MockBridge::default()),
-        worker,
-    );
+    let runtime = runtime_for_worker(None, worker);
     assert_healthy(&runtime).await;
 }

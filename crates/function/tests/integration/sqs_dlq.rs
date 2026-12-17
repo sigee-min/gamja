@@ -1,9 +1,10 @@
 //! Deterministic regression tests for `SqsAsyncInvocationQueue`:
-//! - Finding 1: in-place upgrade of pre-existing `_gamja.function.async` on `QueueNameExists`
-//! - Finding 3: draining shared safety-net `_gamja.function.dlq` into isolated per-account DLQs
-//! - Finding 4: non-destructive cursor-paginated `list_dead_letters` & filtered `redrive_dead_letters`
+//! - In-place upgrade of pre-existing `_gamja.function.async` on `QueueNameExists`
+//! - Draining shared safety-net `_gamja.function.dlq` into isolated per-account DLQs
+//! - Non-destructive cursor-paginated `list_dead_letters` & filtered `redrive_dead_letters`
 //!   beyond 1,000 noise messages without calling `receive_message` / `change_message_visibility`
-//! - Finding 7: keeping receive times independent from execution admission
+//! - Keeping receive times independent from execution admission, plus restart/failover/split-leader
+//!   durability over real `volume::Store` + `SqsEngine`.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -47,32 +48,35 @@ fn sample_env(ns: &str, fn_name: &str, req_id: &str) -> AsyncInvocationEnvelope 
 }
 
 mod real_storage {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use contracts::{
         slab::SlabPort,
         sqs::{GetQueueAttributesReq, ListMessageMoveTasksReq, PurgeQueueReq},
         storage::KvDurabilityPort,
+        test_support::InlineOnly,
     };
-    use model::{Result, time::Clock};
+    use model::{
+        Result,
+        time::{Clock, ManualClock},
+    };
     use sqs::{
         SqsConfig, SqsEngine, SqsStoreRouter,
         cell::store::{CellDurableStore, queue_hash},
     };
     use std::{
         path::Path,
-        sync::{atomic::AtomicBool, mpsc},
+        sync::{
+            atomic::{AtomicBool, AtomicUsize},
+            mpsc,
+        },
         time::Duration,
     };
     use table::engine::TableEngine;
     use volume::{Limits, Store, device::Group};
 
-    // Test messages fit inline; a slab allocation would indicate the fixture is no longer small.
-    use contracts::test_support::InlineOnly;
-
-    use model::time::ManualClock;
-
     type Gate = (tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>);
+
     #[derive(Default)]
     struct WriteGate {
         next: Mutex<Option<Gate>>,
@@ -80,6 +84,7 @@ mod real_storage {
         reject_once: AtomicBool,
         lose_reply: AtomicBool,
     }
+
     impl WriteGate {
         fn hold_next(&self) -> (tokio::sync::oneshot::Receiver<()>, mpsc::Sender<()>) {
             let (entered, wait_entered) = tokio::sync::oneshot::channel();
@@ -94,6 +99,7 @@ mod real_storage {
             (wait_entered, release)
         }
     }
+
     impl KvDurabilityPort for WriteGate {
         fn before_write(&self, _: u64) -> Result<()> {
             let gate = self.next.lock().take();
@@ -136,6 +142,36 @@ mod real_storage {
         )
     }
 
+    async fn queue_attrs(engine: &SqsEngine, queue_url: &str) -> BTreeMap<String, String> {
+        engine
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: queue_url.to_owned(),
+                attribute_names: vec!["All".into()],
+            })
+            .await
+            .unwrap()
+            .attributes
+    }
+
+    async fn assert_move_task_running(engine: &SqsEngine, source_arn: &str, handle: &str) {
+        // Retained: execute_move_loop parks on private QueueRuntime::waiters without an external hook.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let tasks = engine
+            .list_message_move_tasks(&ListMessageMoveTasksReq {
+                source_arn: source_arn.to_owned(),
+                max_results: Some(10),
+            })
+            .await
+            .unwrap();
+        let status = &tasks
+            .results
+            .iter()
+            .find(|t| t.task_handle.as_deref() == Some(handle))
+            .expect("move task listed")
+            .status;
+        assert_eq!(status, "RUNNING", "move task must wait for active claim");
+    }
+
     async fn wait_move_task_completed(
         engine: &SqsEngine,
         updated: &tokio::sync::Notify,
@@ -155,13 +191,11 @@ mod real_storage {
                     })
                     .await
                     .unwrap();
-                let Some(info) = tasks
+                let info = tasks
                     .results
                     .iter()
                     .find(|t| t.task_handle.as_deref() == Some(expected_handle))
-                else {
-                    panic!("move task listed");
-                };
+                    .expect("move task listed");
                 if info.status == "COMPLETED" {
                     assert_eq!(info.approximate_number_of_messages_moved, expected_moved);
                     break;
@@ -174,6 +208,64 @@ mod real_storage {
         .unwrap();
     }
 
+    async fn poll_one_and_ack(queue: &SqsAsyncInvocationQueue, expected_req_id: &str) {
+        let deliveries = queue.poll(10, 0, 30).await.unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].envelope.request_id, expected_req_id);
+        queue.ack(&deliveries[0].receipt_handle).await.unwrap();
+    }
+
+    async fn enqueue_dlq(q: &SqsAsyncInvocationQueue, ns: &str, f: &str, id: &str) {
+        q.enqueue_dead_letter(ns, failed(ns, f, id)).await.unwrap();
+    }
+
+    async fn start_move(q: &SqsAsyncInvocationQueue, ns: &str) -> String {
+        q.redrive_dead_letters(ns, None, None, None)
+            .await
+            .unwrap()
+            .task_handle
+            .expect("unfiltered redrive starts move task")
+    }
+
+    async fn redrive_one(q: &SqsAsyncInvocationQueue, ns: &str) -> Option<u64> {
+        q.redrive_dead_letters(ns, Some("target"), Some(1), None)
+            .await
+            .unwrap()
+            .redriven_count
+    }
+
+    async fn assert_vis(engine: &SqsEngine, url: &str, avail: &str, not_vis: &str) {
+        let a = queue_attrs(engine, url).await;
+        assert_eq!(
+            (
+                a["ApproximateNumberOfMessages"].as_str(),
+                a["ApproximateNumberOfMessagesNotVisible"].as_str()
+            ),
+            (avail, not_vis)
+        );
+    }
+
+    async fn peek_queue(engine: &SqsEngine, url: &str, max: u32) -> PeekMessagesResp {
+        engine
+            .peek_messages(&PeekMessagesReq {
+                queue_url: url.to_owned(),
+                max_number_of_messages: Some(max),
+                cursor: None,
+            })
+            .await
+            .unwrap()
+    }
+
+    fn open_store_image(dir: &Path, name: &str, size_bytes: u64) -> Arc<Store> {
+        let path = dir.join(name);
+        let group = if path.exists() {
+            Group::open(&[path]).unwrap()
+        } else {
+            Group::create_image(path, size_bytes).unwrap()
+        };
+        Arc::new(Store::new(group, Limits::default()).unwrap())
+    }
+
     struct Router {
         stores: [Arc<Store>; 4],
         destination_gate: Arc<WriteGate>,
@@ -181,6 +273,7 @@ mod real_storage {
         fail_queue_pk: Mutex<Option<String>>,
         move_task_updated: Arc<tokio::sync::Notify>,
     }
+
     impl SqsStoreRouter for Router {
         fn open_queue_handles(
             &self,
@@ -215,13 +308,7 @@ mod real_storage {
 
     fn open(path: &Path, clock: Arc<ManualClock>) -> (Arc<SqsEngine>, Arc<Router>) {
         let stores = std::array::from_fn(|idx| {
-            let path = path.join(format!("queue-{idx}.img"));
-            let group = if path.exists() {
-                Group::open(&[path]).unwrap()
-            } else {
-                Group::create_image(path, 128 << 20).unwrap()
-            };
-            Arc::new(Store::new(group, Limits::default()).unwrap())
+            open_store_image(path, &format!("queue-{idx}.img"), 128 << 20)
         });
         let move_task_updated = Arc::new(tokio::sync::Notify::new());
         let router = Arc::new(Router {
@@ -245,6 +332,23 @@ mod real_storage {
         (engine, router)
     }
 
+    async fn open_queue(
+        dir: &Path,
+        now_ms: u64,
+    ) -> (
+        Arc<SqsEngine>,
+        Arc<Router>,
+        Arc<ManualClock>,
+        SqsAsyncInvocationQueue,
+    ) {
+        let clock = ManualClock::arc(now_ms);
+        let (engine, router) = open(dir, clock.clone());
+        let queue = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
+            .await
+            .unwrap();
+        (engine, router, clock, queue)
+    }
+
     fn failed(ns: &str, name: &str, id: &str) -> AsyncInvocationEnvelope {
         let mut envelope = sample_env(ns, name, id);
         envelope.failure = Some(DeadLetterFailure {
@@ -258,14 +362,11 @@ mod real_storage {
         envelope
     }
 
-    fn queue_count(engine: &SqsEngine, router: &Router, name: &str) -> usize {
-        let pk = sqs::catalog::SqsCatalog::queue_pk(SYSTEM_QUEUE_NAMESPACE, name);
-        let pk = engine.queue_storage_key(&pk).unwrap();
-        let (store, _) = router.open_queue_handles(pk.as_bytes()).unwrap();
+    fn store_queue_count(store: Arc<Store>, storage_key: &str) -> usize {
         let durable = CellDurableStore::new(store, Arc::new(InlineOnly));
         let mut count = 0;
         durable
-            .visit_queue_messages(&queue_hash(&pk), |_| {
+            .visit_queue_messages(&queue_hash(storage_key), |_| {
                 count += 1;
                 Ok(())
             })
@@ -273,7 +374,14 @@ mod real_storage {
         count
     }
 
-    fn assert_empty(engine: &SqsEngine, router: &Router, name: &str) {
+    fn queue_count(engine: &SqsEngine, router: &dyn SqsStoreRouter, name: &str) -> usize {
+        let pk = sqs::catalog::SqsCatalog::queue_pk(SYSTEM_QUEUE_NAMESPACE, name);
+        let pk = engine.queue_storage_key(&pk).unwrap();
+        let (store, _) = router.open_queue_handles(pk.as_bytes()).unwrap();
+        store_queue_count(store, &pk)
+    }
+
+    fn assert_empty(engine: &SqsEngine, router: &dyn SqsStoreRouter, name: &str) {
         assert_eq!(
             queue_count(engine, router, name),
             0,
@@ -281,14 +389,19 @@ mod real_storage {
         );
     }
 
+    fn assert_both_empty(engine: &SqsEngine, router: &dyn SqsStoreRouter, ns: &str) {
+        assert_empty(engine, router, &function_account_dlq_queue_name(ns));
+        assert_empty(engine, router, FUNCTION_ASYNC_QUEUE_NAME);
+    }
+
     #[tokio::test]
     async fn ensure_upgrades_preexisting_async_queue_in_place_on_queue_name_exists() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = ManualClock::arc(1_000_000);
-        let (sqs, _router) = open(dir.path(), clock);
-        let mut legacy_attrs = BTreeMap::new();
-        legacy_attrs.insert("MaximumMessageSize".into(), "1048576".into());
-        legacy_attrs.insert("MessageRetentionPeriod".into(), "86400".into());
+        let (sqs, _) = open(dir.path(), ManualClock::arc(1_000_000));
+        let legacy_attrs = BTreeMap::from([
+            ("MaximumMessageSize".into(), "1048576".into()),
+            ("MessageRetentionPeriod".into(), "86400".into()),
+        ]);
         let async_url = sqs
             .create_queue(&CreateQueueReq {
                 namespace: SYSTEM_QUEUE_NAMESPACE.into(),
@@ -305,30 +418,13 @@ mod real_storage {
             .expect("ensure must upgrade pre-existing queue instead of failing on QueueNameExists");
         assert_eq!(queue.queue_url(), async_url);
 
-        let attrs = sqs
-            .get_queue_attributes(&GetQueueAttributesReq {
-                queue_url: async_url,
-                attribute_names: vec!["All".into()],
-            })
-            .await
-            .unwrap()
-            .attributes;
-        let redrive = attrs
-            .get("RedrivePolicy")
-            .expect("RedrivePolicy must be attached in-place");
-        let dlq_attrs = sqs
-            .get_queue_attributes(&GetQueueAttributesReq {
-                queue_url: queue.system_dlq_url().to_owned(),
-                attribute_names: vec!["QueueArn".into()],
-            })
-            .await
-            .unwrap()
-            .attributes;
-        let expected_dlq_arn = dlq_attrs
-            .get("QueueArn")
-            .expect("system DLQ must expose QueueArn");
-        let parsed: serde_json::Value = serde_json::from_str(redrive).unwrap();
-        assert_eq!(parsed["deadLetterTargetArn"], expected_dlq_arn.as_str());
+        let attrs = queue_attrs(&sqs, &async_url).await;
+        let dlq_attrs = queue_attrs(&sqs, queue.system_dlq_url()).await;
+        let parsed: serde_json::Value = serde_json::from_str(&attrs["RedrivePolicy"]).unwrap();
+        assert_eq!(
+            parsed["deadLetterTargetArn"],
+            dlq_attrs["QueueArn"].as_str()
+        );
         assert_eq!(parsed["maxReceiveCount"], 100);
         sqs.shutdown().await;
     }
@@ -336,11 +432,7 @@ mod real_storage {
     #[tokio::test]
     async fn safety_net_dlq_demuxes_into_isolated_account_dlqs_with_failure_metadata() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = ManualClock::arc(2_000_000);
-        let (sqs, router) = open(dir.path(), clock);
-        let queue = SqsAsyncInvocationQueue::ensure(sqs.clone(), REGION)
-            .await
-            .unwrap();
+        let (sqs, router, _, queue) = open_queue(dir.path(), 2_000_000).await;
 
         for (ns, fn_name, req_id) in [
             ("acct-a", "fn-a", "req-poison-a"),
@@ -355,7 +447,6 @@ mod real_storage {
             .unwrap();
         }
 
-        // Inject transient enqueue failure for acct-b's durable DLQ: acct-a drains, acct-b remains.
         let acct_b_pk = sqs::catalog::SqsCatalog::queue_pk(
             SYSTEM_QUEUE_NAMESPACE,
             &function_account_dlq_queue_name("acct-b"),
@@ -363,12 +454,10 @@ mod real_storage {
         *router.fail_queue_pk.lock() = Some(acct_b_pk);
         assert!(queue.drain_safety_net_dlq(10).await.is_err());
         assert_eq!(
-            queue_count(&sqs, &router, FUNCTION_DLQ_QUEUE_NAME),
-            1,
-            "failed account enqueue must restore visibility and keep message in safety-net DLQ"
+            queue_count(&sqs, router.as_ref(), FUNCTION_DLQ_QUEUE_NAME),
+            1
         );
 
-        // Clear fault: ListDeadLetters for acct-a drains remaining messages into their own accounts.
         *router.fail_queue_pk.lock() = None;
         let a_list = queue
             .list_dead_letters("acct-a", None, None, 50)
@@ -389,50 +478,32 @@ mod real_storage {
             .unwrap();
         assert_eq!(b_list.dead_letters.len(), 1);
         assert_eq!(b_list.dead_letters[0].request_id, "req-poison-b");
-        assert_empty(&sqs, &router, FUNCTION_DLQ_QUEUE_NAME);
+        assert_empty(&sqs, router.as_ref(), FUNCTION_DLQ_QUEUE_NAME);
         sqs.shutdown().await;
     }
 
     #[tokio::test]
     async fn filtered_list_and_redrive_beyond_1000_messages_never_truncate_or_mutate_visibility() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = ManualClock::arc(3_000_000);
-        let (sqs, router) = open(dir.path(), clock);
-        let queue = SqsAsyncInvocationQueue::ensure(sqs.clone(), REGION)
-            .await
-            .unwrap();
+        let (sqs, router, _, queue) = open_queue(dir.path(), 3_000_000).await;
 
-        let make_dlq_env = |fn_name: &str, idx: usize| {
-            let mut env = sample_env("acct-big", fn_name, &format!("req-{fn_name}-{idx}"));
-            env.failure = Some(DeadLetterFailure {
-                attempts: 3,
-                last_error_type: "Error".into(),
-                last_error_message: "boom".into(),
-                first_attempt_ms: 3_000_000,
-                last_attempt_ms: 3_001_000,
-                source: FailureSource::Async,
-            });
-            env
-        };
         for i in 0..1_050 {
-            queue
-                .enqueue_dead_letter("acct-big", make_dlq_env("fn-noise", i))
-                .await
-                .unwrap();
+            enqueue_dlq(&queue, "acct-big", "fn-noise", &format!("req-fn-noise-{i}")).await;
         }
         for i in 0..5 {
-            queue
-                .enqueue_dead_letter("acct-big", make_dlq_env("fn-target", i))
-                .await
-                .unwrap();
+            enqueue_dlq(
+                &queue,
+                "acct-big",
+                "fn-target",
+                &format!("req-fn-target-{i}"),
+            )
+            .await;
         }
 
         let (account_dlq_url, _) = queue.ensure_account_dlq("acct-big").await.unwrap();
         let account_dlq_name = function_account_dlq_queue_name("acct-big");
 
-        let mut found = Vec::new();
-        let mut page_token = None;
-        let mut pages = 0;
+        let (mut found, mut page_token, mut pages) = (Vec::new(), None, 0);
         loop {
             pages += 1;
             let resp = queue
@@ -446,36 +517,13 @@ mod real_storage {
             page_token = resp.next_page;
             assert!(pages <= 5, "pagination must terminate");
         }
-        assert_eq!(
-            pages, 2,
-            "first page hits 1,000-msg scan cap with next_page cursor; second page finds all 5"
-        );
-        assert_eq!(found.len(), 5);
+        assert_eq!((pages, found.len()), (2, 5));
 
-        // Non-destructive peek never hides messages or increments receive counts.
-        let attrs = sqs
-            .get_queue_attributes(&GetQueueAttributesReq {
-                queue_url: account_dlq_url.clone(),
-                attribute_names: vec!["All".into()],
-            })
-            .await
-            .unwrap()
-            .attributes;
         assert_eq!(
-            attrs
-                .get("ApproximateNumberOfMessagesNotVisible")
-                .map(String::as_str),
-            Some("0"),
-            "ListDeadLetters must never make account DLQ messages invisible"
+            queue_attrs(&sqs, &account_dlq_url).await["ApproximateNumberOfMessagesNotVisible"],
+            "0"
         );
-        let sample_peek = sqs
-            .peek_messages(&PeekMessagesReq {
-                queue_url: account_dlq_url.clone(),
-                max_number_of_messages: Some(50),
-                cursor: None,
-            })
-            .await
-            .unwrap();
+        let sample_peek = peek_queue(&sqs, &account_dlq_url, 50).await;
         assert!(sample_peek.messages.iter().all(|m| {
             m.message
                 .attributes
@@ -484,28 +532,19 @@ mod real_storage {
                 == Some("0")
         }));
 
-        // Filtered RedriveDeadLetters finds and redrives all 5 `fn-target` messages past 1,050 noise messages.
         let redrive = queue
             .redrive_dead_letters("acct-big", Some("fn-target"), Some(5), None)
             .await
             .unwrap();
         assert_eq!(redrive.redriven_count, Some(5));
-        assert_eq!(queue_count(&sqs, &router, &account_dlq_name), 1_050);
-        assert_eq!(queue_count(&sqs, &router, FUNCTION_ASYNC_QUEUE_NAME), 5);
-        let after_attrs = sqs
-            .get_queue_attributes(&GetQueueAttributesReq {
-                queue_url: account_dlq_url,
-                attribute_names: vec!["All".into()],
-            })
-            .await
-            .unwrap()
-            .attributes;
+        assert_eq!(queue_count(&sqs, router.as_ref(), &account_dlq_name), 1_050);
         assert_eq!(
-            after_attrs
-                .get("ApproximateNumberOfMessagesNotVisible")
-                .map(String::as_str),
-            Some("0"),
-            "filtered RedriveDeadLetters must never receive or hide unrelated account DLQ messages"
+            queue_count(&sqs, router.as_ref(), FUNCTION_ASYNC_QUEUE_NAME),
+            5
+        );
+        assert_eq!(
+            queue_attrs(&sqs, &account_dlq_url).await["ApproximateNumberOfMessagesNotVisible"],
+            "0"
         );
         sqs.shutdown().await;
     }
@@ -513,11 +552,7 @@ mod real_storage {
     #[tokio::test]
     async fn unclaimed_receives_and_fresh_redrive_have_no_execution_timestamp() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = ManualClock::arc(5_000_000);
-        let (sqs, _router) = open(dir.path(), clock.clone());
-        let queue = SqsAsyncInvocationQueue::ensure(sqs.clone(), REGION)
-            .await
-            .unwrap();
+        let (sqs, _, clock, queue) = open_queue(dir.path(), 5_000_000).await;
 
         let mut env = sample_env("acct-ts", "fn-ts", "req-ts-1");
         env.enqueued_at_ms = 5_000_000;
@@ -525,9 +560,14 @@ mod real_storage {
 
         clock.advance_ms(30_000);
         let first = queue.poll(1, 0, 30).await.unwrap();
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].envelope.attempt, 0);
-        assert_eq!(first[0].envelope.first_attempt_ms, None);
+        assert_eq!(
+            (
+                first.len(),
+                first[0].envelope.attempt,
+                first[0].envelope.first_attempt_ms
+            ),
+            (1, 0, None)
+        );
 
         queue
             .nack_with_delay(&first[0].receipt_handle, 0)
@@ -535,20 +575,18 @@ mod real_storage {
             .unwrap();
         clock.advance_ms(15_000);
         let second = queue.poll(1, 0, 30).await.unwrap();
-        assert_eq!(second.len(), 1);
-        assert_eq!(second[0].envelope.attempt, 0);
-        assert_eq!(second[0].envelope.first_attempt_ms, None);
+        assert_eq!(
+            (
+                second.len(),
+                second[0].envelope.attempt,
+                second[0].envelope.first_attempt_ms
+            ),
+            (1, 0, None)
+        );
         queue.ack(&second[0].receipt_handle).await.unwrap();
 
         let mut dlq_env = second[0].envelope.clone();
-        dlq_env.failure = Some(DeadLetterFailure {
-            attempts: 2,
-            last_error_type: "Error".into(),
-            last_error_message: "boom".into(),
-            first_attempt_ms: 5_030_000,
-            last_attempt_ms: 5_045_000,
-            source: FailureSource::Async,
-        });
+        dlq_env.failure = failed("acct-ts", "fn-ts", "req-ts-1").failure;
         queue.enqueue_dead_letter("acct-ts", dlq_env).await.unwrap();
         clock.advance_ms(60_000);
         queue
@@ -557,20 +595,21 @@ mod real_storage {
             .unwrap();
         clock.advance_ms(5_000);
         let redriven = queue.poll(1, 0, 30).await.unwrap();
-        assert_eq!(redriven.len(), 1);
-        assert_eq!(redriven[0].envelope.attempt, 0);
-        assert_eq!(redriven[0].envelope.first_attempt_ms, None);
+        assert_eq!(
+            (
+                redriven.len(),
+                redriven[0].envelope.attempt,
+                redriven[0].envelope.first_attempt_ms
+            ),
+            (1, 0, None)
+        );
         sqs.shutdown().await;
     }
 
     #[tokio::test]
     async fn expired_empty_peek_page_does_not_hide_live_messages() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = ManualClock::arc(1_000_000);
-        let (engine, router) = open(dir.path(), clock.clone());
-        let queue = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
-            .await
-            .unwrap();
+        let (engine, router, clock, queue) = open_queue(dir.path(), 1_000_000).await;
         let ns = "expired-prefix";
         let (url, _) = queue.ensure_account_dlq(ns).await.unwrap();
         engine
@@ -580,51 +619,28 @@ mod real_storage {
             })
             .await
             .unwrap();
-        // The target is sent into the last cell, after more than MAX_RAW_PEEK_SCAN expired rows.
         for i in 0..319 {
-            queue
-                .enqueue_dead_letter(ns, failed(ns, "noise", &format!("expired-{i}")))
-                .await
-                .unwrap();
+            enqueue_dlq(&queue, ns, "noise", &format!("expired-{i}")).await;
         }
         clock.advance_ms(61_000);
-        queue
-            .enqueue_dead_letter(ns, failed(ns, "target", "live"))
-            .await
-            .unwrap();
-        let raw_page = engine
-            .peek_messages(&PeekMessagesReq {
-                queue_url: url.clone(),
-                max_number_of_messages: Some(100),
-                cursor: None,
-            })
-            .await
-            .unwrap();
-        assert!(raw_page.messages.is_empty());
-        assert!(
-            raw_page.next_cursor.is_some(),
-            "bounded raw scan must expose an empty continuing page"
-        );
+        enqueue_dlq(&queue, ns, "target", "live").await;
+
+        let raw_page = peek_queue(&engine, &url, 100).await;
+        assert!(raw_page.messages.is_empty() && raw_page.next_cursor.is_some());
+
         let listed = queue
             .list_dead_letters(ns, Some("target"), None, 50)
             .await
             .unwrap();
         assert_eq!(listed.dead_letters.len(), 1);
         assert_eq!(listed.dead_letters[0].request_id, "live");
-        let moved = queue
-            .redrive_dead_letters(ns, Some("target"), Some(1), None)
-            .await
-            .unwrap();
-        assert_eq!(moved.redriven_count, Some(1));
-        let delivery = queue.poll(1, 0, 30).await.unwrap().pop().unwrap();
-        assert_eq!(delivery.envelope.request_id, "live");
-        queue.ack(&delivery.receipt_handle).await.unwrap();
+        assert_eq!(redrive_one(&queue, ns).await, Some(1));
+        poll_one_and_ack(&queue, "live").await;
         engine
             .purge_queue(&PurgeQueueReq { queue_url: url })
             .await
             .unwrap();
-        assert_empty(&engine, &router, &function_account_dlq_queue_name(ns));
-        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_both_empty(&engine, router.as_ref(), ns);
         engine.shutdown().await;
     }
 
@@ -639,28 +655,16 @@ mod real_storage {
             super::filtered_redrive(10_415, None).await;
         }
     }
-    #[cfg(test)]
+
     async fn filtered_redrive(noise: usize, limit: Option<usize>) {
         let dir = tempfile::tempdir().unwrap();
-        let clock = ManualClock::arc(2_000_000);
-        let (engine, router) = open(dir.path(), clock);
-        let queue = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
-            .await
-            .unwrap();
+        let (engine, router, _, queue) = open_queue(dir.path(), 2_000_000).await;
         let ns = "long-prefix";
         let (url, _) = queue.ensure_account_dlq(ns).await.unwrap();
-        // Round-robin writes put the target in cell 15, behind all unrelated
-        // entries in cursor order. Both prefixes exceed their scan budget.
         for i in 0..noise {
-            queue
-                .enqueue_dead_letter(ns, failed(ns, "noise", &format!("noise-{i}")))
-                .await
-                .unwrap();
+            enqueue_dlq(&queue, ns, "noise", &format!("noise-{i}")).await;
         }
-        queue
-            .enqueue_dead_letter(ns, failed(ns, "target", "late-match"))
-            .await
-            .unwrap();
+        enqueue_dlq(&queue, ns, "target", "late-match").await;
         let first = queue
             .redrive_dead_letters(ns, Some("target"), limit, None)
             .await
@@ -673,52 +677,41 @@ mod real_storage {
             .redrive_dead_letters(ns, Some("target"), limit, Some(&continuation))
             .await
             .unwrap();
-        assert_eq!(second.redriven_count, Some(1));
-        assert!(second.next_page.is_none());
-        let delivery = queue.poll(1, 0, 30).await.unwrap().pop().unwrap();
-        assert_eq!(delivery.envelope.request_id, "late-match");
-        queue.ack(&delivery.receipt_handle).await.unwrap();
+        assert_eq!(
+            (second.redriven_count, second.next_page.is_none()),
+            (Some(1), true)
+        );
+        poll_one_and_ack(&queue, "late-match").await;
         engine
             .purge_queue(&PurgeQueueReq { queue_url: url })
             .await
             .unwrap();
-        assert_empty(&engine, &router, &function_account_dlq_queue_name(ns));
-        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_both_empty(&engine, router.as_ref(), ns);
         engine.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn held_destination_activation_allows_concurrent_open_and_drains_on_rejection() {
         let dir = tempfile::tempdir().unwrap();
-        let (engine, router) = open(dir.path(), ManualClock::arc(3_000_000));
-        let queue = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
-            .await
-            .unwrap();
+        let (engine, router, _, queue) = open_queue(dir.path(), 3_000_000).await;
         let url = queue.queue_url().to_owned();
         let (entered, release) = router.destination_gate.hold_next();
         let held =
             tokio::spawn(async move { queue.enqueue(sample_env("acct", "target", "held")).await });
         entered.await.unwrap();
 
-        // The competing opener must install a runtime before we release the first
-        // activation. Both the local lifecycle lock and shared route must be free.
-        let attrs = engine
-            .get_queue_attributes(&GetQueueAttributesReq {
-                queue_url: url.clone(),
-                attribute_names: vec!["ApproximateNumberOfMessages".into()],
-            })
-            .await
-            .unwrap();
-        assert_eq!(attrs.attributes["ApproximateNumberOfMessages"], "0");
+        assert_eq!(
+            queue_attrs(&engine, &url).await["ApproximateNumberOfMessages"],
+            "0"
+        );
         router
             .destination_gate
             .reject_once
             .store(true, Ordering::SeqCst);
         release.send(()).unwrap();
         assert!(held.await.unwrap().is_err());
-        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_empty(&engine, router.as_ref(), FUNCTION_ASYNC_QUEUE_NAME);
 
-        // Retirement drains all admitted activations, including the rejected one.
         engine
             .delete_queue(&contracts::sqs::DeleteQueueReq { queue_url: url })
             .await
@@ -729,34 +722,15 @@ mod real_storage {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn overlapping_filtered_and_unfiltered_redrives_have_one_durable_move() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = ManualClock::arc(3_000_000);
-        let (engine, router) = open(dir.path(), clock.clone());
-        let queue_a = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
-            .await
-            .unwrap();
+        let (engine, router, clock, queue_a) = open_queue(dir.path(), 3_000_000).await;
         let queue_b = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
             .await
             .unwrap();
         let ns = "redrive-race";
         let (dlq_url, arn) = queue_a.ensure_account_dlq(ns).await.unwrap();
 
-        let wait_task_completed = |expected_handle: String, expected_moved: u64| {
-            let engine = engine.clone();
-            let updated = router.move_task_updated.clone();
-            let arn = arn.clone();
-            async move {
-                wait_move_task_completed(&engine, &updated, &arn, &expected_handle, expected_moved)
-                    .await;
-            }
-        };
-
-        // 1. Overlapping rejection path: hold the filtered destination write, start an unfiltered
-        //    StartMessageMoveTask, assert it stays RUNNING while the claim is held, then reject
-        //    the held destination write and assert the unfiltered task picks up the released claim.
-        queue_a
-            .enqueue_dead_letter(ns, failed(ns, "target", "recovered-after-reject"))
-            .await
-            .unwrap();
+        // 1. Overlapping rejection path
+        enqueue_dlq(&queue_a, ns, "target", "recovered-after-reject").await;
         let (entered, release) = router.destination_gate.hold_next();
         router
             .destination_gate
@@ -768,115 +742,36 @@ mod real_storage {
                 .await
         });
         entered.await.unwrap();
-        let task_handle = queue_b
-            .redrive_dead_letters(ns, None, None, None)
-            .await
-            .unwrap()
-            .task_handle
-            .expect("unfiltered redrive starts move task");
-        // Retained: execute_move_loop parks on private QueueRuntime::waiters without an external hook.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let running = engine
-            .list_message_move_tasks(&ListMessageMoveTasksReq {
-                source_arn: arn.clone(),
-                max_results: Some(10),
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            running
-                .results
-                .iter()
-                .find(|t| t.task_handle.as_deref() == Some(task_handle.as_str()))
-                .unwrap()
-                .status,
-            "RUNNING",
-            "unfiltered move task must not complete while a concurrent move claim owns the message"
-        );
+        let task_handle = start_move(&queue_b, ns).await;
+        assert_move_task_running(&engine, &arn, &task_handle).await;
         release.send(()).unwrap();
         assert!(rejected.await.unwrap().is_err());
-        wait_task_completed(task_handle, 1).await;
-        assert_empty(&engine, &router, &function_account_dlq_queue_name(ns));
-        let deliveries = queue_b.poll(10, 0, 30).await.unwrap();
-        assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].envelope.request_id, "recovered-after-reject");
-        queue_b.ack(&deliveries[0].receipt_handle).await.unwrap();
-        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
+        wait_move_task_completed(&engine, &router.move_task_updated, &arn, &task_handle, 1).await;
+        poll_one_and_ack(&queue_b, "recovered-after-reject").await;
+        assert_both_empty(&engine, router.as_ref(), ns);
 
-        // 2. Overlapping success path: hold the filtered destination write, verify concurrent
-        //    filtered redrive sees 0 and unfiltered move task stays RUNNING until the claim is
-        //    deleted after destination durability, then completes with moved=0 and 1 delivery.
-        queue_a
-            .enqueue_dead_letter(ns, failed(ns, "target", "once"))
-            .await
-            .unwrap();
+        // 2. Overlapping success path
+        enqueue_dlq(&queue_a, ns, "target", "once").await;
         let (entered, release) = router.destination_gate.hold_next();
         let qa = queue_a.clone();
-        let first = tokio::spawn(async move {
-            qa.redrive_dead_letters(ns, Some("target"), Some(1), None)
-                .await
-                .unwrap()
-        });
+        let first = tokio::spawn(async move { redrive_one(&qa, ns).await });
         entered.await.unwrap();
-        let concurrent = queue_b
-            .redrive_dead_letters(ns, Some("target"), Some(1), None)
-            .await
-            .unwrap();
-        assert_eq!(concurrent.redriven_count, Some(0));
-        let task_handle = queue_b
-            .redrive_dead_letters(ns, None, None, None)
-            .await
-            .unwrap()
-            .task_handle
-            .expect("unfiltered redrive starts move task");
-        // Retained: execute_move_loop parks on private QueueRuntime::waiters without an external hook.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let running = engine
-            .list_message_move_tasks(&ListMessageMoveTasksReq {
-                source_arn: arn.clone(),
-                max_results: Some(10),
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            running
-                .results
-                .iter()
-                .find(|t| t.task_handle.as_deref() == Some(task_handle.as_str()))
-                .unwrap()
-                .status,
-            "RUNNING",
-            "unfiltered move task must wait until active claim finishes"
-        );
+        assert_eq!(redrive_one(&queue_b, ns).await, Some(0));
+        let task_handle = start_move(&queue_b, ns).await;
+        assert_move_task_running(&engine, &arn, &task_handle).await;
         release.send(()).unwrap();
-        assert_eq!(first.await.unwrap().redriven_count, Some(1));
-        wait_task_completed(task_handle, 0).await;
-        assert_empty(&engine, &router, &function_account_dlq_queue_name(ns));
-        let deliveries = queue_b.poll(10, 0, 30).await.unwrap();
-        assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].envelope.request_id, "once");
-        queue_b.ack(&deliveries[0].receipt_handle).await.unwrap();
-        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_eq!(first.await.unwrap(), Some(1));
+        wait_move_task_completed(&engine, &router.move_task_updated, &arn, &task_handle, 0).await;
+        poll_one_and_ack(&queue_b, "once").await;
+        assert_both_empty(&engine, router.as_ref(), ns);
 
-        // 3. Orphaned claim lease expiry: if a filtered caller crashes after claiming, the timed
-        //    recovery lease returns the message to Ready without bumping receive count and wakes
-        //    a waiting unfiltered move task to complete the move.
-        queue_a
-            .enqueue_dead_letter(ns, failed(ns, "target", "orphan-claim"))
-            .await
-            .unwrap();
-        let peek = engine
-            .peek_messages(&PeekMessagesReq {
-                queue_url: dlq_url.clone(),
-                max_number_of_messages: Some(1),
-                cursor: None,
-            })
-            .await
-            .unwrap();
+        // 3. Orphaned claim lease expiry
+        enqueue_dlq(&queue_a, ns, "target", "orphan-claim").await;
+        let peek = peek_queue(&engine, &dlq_url, 1).await;
         let entry = &peek.messages[0];
         let claimed = engine
             .claim_message_by_cursor(&ClaimMessageByCursorReq {
-                queue_url: dlq_url.clone(),
+                queue_url: dlq_url,
                 cursor: entry.cursor.clone(),
                 message_id: entry.message.message_id.clone(),
                 visibility_timeout: Some(30),
@@ -884,47 +779,28 @@ mod real_storage {
             .await
             .unwrap();
         assert!(claimed.message.is_some());
-        let task_handle = queue_b
-            .redrive_dead_letters(ns, None, None, None)
-            .await
-            .unwrap()
-            .task_handle
-            .expect("unfiltered redrive starts move task");
+        let task_handle = start_move(&queue_b, ns).await;
         // Retained: execute_move_loop parks on private QueueRuntime::waiters without an external hook.
         tokio::time::sleep(Duration::from_millis(100)).await;
         clock.advance_ms(31_000);
         engine.drive_wheel_once();
-        wait_task_completed(task_handle, 1).await;
-        assert_empty(&engine, &router, &function_account_dlq_queue_name(ns));
-        let deliveries = queue_b.poll(10, 0, 30).await.unwrap();
-        assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].envelope.request_id, "orphan-claim");
-        queue_b.ack(&deliveries[0].receipt_handle).await.unwrap();
-        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
+        wait_move_task_completed(&engine, &router.move_task_updated, &arn, &task_handle, 1).await;
+        poll_one_and_ack(&queue_b, "orphan-claim").await;
+        assert_both_empty(&engine, router.as_ref(), ns);
         engine.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cursor_claim_waits_for_durable_standard_send_publication() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = ManualClock::arc(3_500_000);
-        let (engine, router) = open(dir.path(), clock);
-        let ns = "publication-race";
-        let sender = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
-            .await
-            .unwrap();
+        let (engine, router, _, sender) = open_queue(dir.path(), 3_500_000).await;
         let receiver = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
             .await
             .unwrap();
+        let ns = "publication-race";
         let (url, _) = sender.ensure_account_dlq(ns).await.unwrap();
-        // Complete cold generation activation before gating the message commit.
-        engine
-            .get_queue_attributes(&GetQueueAttributesReq {
-                queue_url: url.clone(),
-                attribute_names: vec!["ApproximateNumberOfMessages".into()],
-            })
-            .await
-            .unwrap();
+        let _ = queue_attrs(&engine, &url).await;
+
         let (committed, publish) = router.source_gate.hold_next_after_commit();
         let sending = tokio::spawn(async move {
             sender
@@ -934,13 +810,15 @@ mod real_storage {
         });
         committed.await.unwrap();
 
-        // Peek is legitimately able to see the committed durable row before the sender's
-        // runtime publication. Reserving it for a move must wait for publication.
-        let page = receiver
-            .list_dead_letters(ns, Some("target"), None, 10)
-            .await
-            .unwrap();
-        assert_eq!(page.dead_letters.len(), 1);
+        assert_eq!(
+            receiver
+                .list_dead_letters(ns, Some("target"), None, 10)
+                .await
+                .unwrap()
+                .dead_letters
+                .len(),
+            1
+        );
         let (started, wait_started) = tokio::sync::oneshot::channel();
         let mut redrive = tokio::spawn(async move {
             started.send(()).unwrap();
@@ -956,25 +834,12 @@ mod real_storage {
         assert!(early.is_err(), "move must not claim an unpublished send");
         assert_eq!(redrive.await.unwrap().redriven_count, Some(1));
 
-        let attrs = engine
-            .get_queue_attributes(&GetQueueAttributesReq {
-                queue_url: url,
-                attribute_names: vec!["All".into()],
-            })
-            .await
-            .unwrap()
-            .attributes;
-        assert_eq!(attrs["ApproximateNumberOfMessages"], "0");
-        assert_eq!(attrs["ApproximateNumberOfMessagesNotVisible"], "0");
-        assert_empty(&engine, &router, &function_account_dlq_queue_name(ns));
+        assert_vis(&engine, &url, "0", "0").await;
         let queue = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
             .await
             .unwrap();
-        let deliveries = queue.poll(10, 0, 30).await.unwrap();
-        assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].envelope.request_id, "publication");
-        queue.ack(&deliveries[0].receipt_handle).await.unwrap();
-        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
+        poll_one_and_ack(&queue, "publication").await;
+        assert_both_empty(&engine, router.as_ref(), ns);
         engine.shutdown().await;
     }
 
@@ -982,7 +847,8 @@ mod real_storage {
         let policy = serde_json::json!({
             "deadLetterTargetArn": queue_gamja_arn(REGION, SYSTEM_QUEUE_NAMESPACE, FUNCTION_DLQ_QUEUE_NAME),
             "maxReceiveCount": 2
-        }).to_string();
+        })
+        .to_string();
         engine
             .set_queue_attributes(&SetQueueAttributesReq {
                 queue_url: queue.queue_url().into(),
@@ -1031,8 +897,10 @@ mod real_storage {
                 .await
                 .unwrap();
             stale = queue.poll(1, 0, 1).await.unwrap().remove(0);
-            assert_eq!(stale.envelope.attempt, 0);
-            assert_eq!(stale.envelope.first_attempt_ms, None);
+            assert_eq!(
+                (stale.envelope.attempt, stale.envelope.first_attempt_ms),
+                (0, None)
+            );
             clock.advance_ms(100);
             router
                 .destination_gate
@@ -1054,10 +922,16 @@ mod real_storage {
         clock.advance_ms(3000);
         engine.drive_wheel_once();
         let current = queue.poll(1, 0, 1).await.unwrap().remove(0);
-        assert_eq!(current.envelope.attempt, 1);
-        assert_eq!(current.envelope.first_attempt_ms, Some(4_000_100));
-        assert_eq!(current.last_attempt_ms, Some(4_000_100));
+        assert_eq!(
+            (
+                current.envelope.attempt,
+                current.envelope.first_attempt_ms,
+                current.last_attempt_ms
+            ),
+            (1, Some(4_000_100), Some(4_000_100))
+        );
         assert!(queue.claim_execution(&stale, u64::MAX, 2, 4).await.is_err());
+
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let racers = [0, 1].map(|_| {
             let (queue, current, barrier) = (queue.clone(), current.clone(), barrier.clone());
@@ -1078,6 +952,7 @@ mod real_storage {
             (wins[0].ordinal, wins[0].first_ms, wins[0].last_ms),
             (2, 4_000_100, clock.now_ms())
         );
+
         clock.advance_ms(2000);
         assert!(
             queue
@@ -1095,8 +970,46 @@ mod real_storage {
                 .is_err()
         );
         queue.ack(&exhausted.receipt_handle).await.unwrap();
-        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_empty(&engine, router.as_ref(), FUNCTION_ASYNC_QUEUE_NAME);
         engine.shutdown().await;
+    }
+
+    async fn drive_two_claimed_attempts(
+        engine: &SqsEngine,
+        queue: &SqsAsyncInvocationQueue,
+        clock: &ManualClock,
+        ns: &str,
+        req_id: &str,
+    ) -> (u64, u64) {
+        use_two_receives(engine, queue).await;
+        queue
+            .enqueue(sample_env(ns, "target", req_id))
+            .await
+            .unwrap();
+        clock.advance_ms(1_000);
+        let first_ms = clock.now_ms();
+        let d1 = queue.poll(1, 0, 1).await.unwrap().remove(0);
+        assert_eq!(
+            queue
+                .claim_execution(&d1, u64::MAX, 2, 1)
+                .await
+                .unwrap()
+                .ordinal,
+            1
+        );
+        clock.advance_ms(2_000);
+        engine.drive_wheel_once();
+        let last_ms = clock.now_ms();
+        let d2 = queue.poll(1, 0, 1).await.unwrap().remove(0);
+        assert_eq!(
+            queue
+                .claim_execution(&d2, u64::MAX, 2, 1)
+                .await
+                .unwrap()
+                .ordinal,
+            2
+        );
+        (first_ms, last_ms)
     }
 
     #[tokio::test]
@@ -1104,100 +1017,66 @@ mod real_storage {
         let dir = tempfile::tempdir().unwrap();
         let clock = ManualClock::arc(4_000_000);
         let ns = "auto-transfer";
-        let first_attempt;
-        let last_attempt;
-        {
+        let (first_attempt, last_attempt) = {
             let (engine, _) = open(dir.path(), clock.clone());
             let queue = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
                 .await
                 .unwrap();
-            use_two_receives(&engine, &queue).await;
-            queue
-                .enqueue(sample_env(ns, "target", "auto"))
-                .await
-                .unwrap();
-            clock.advance_ms(1_000);
-            first_attempt = clock.now_ms();
-            let delivery = queue.poll(1, 0, 1).await.unwrap().remove(0);
-            assert_eq!(
-                queue
-                    .claim_execution(&delivery, u64::MAX, 2, 1)
-                    .await
-                    .unwrap()
-                    .ordinal,
-                1
-            );
-            clock.advance_ms(2_000);
-            engine.drive_wheel_once();
-            last_attempt = clock.now_ms();
-            let delivery = queue.poll(1, 0, 1).await.unwrap().remove(0);
-            assert_eq!(
-                queue
-                    .claim_execution(&delivery, u64::MAX, 2, 1)
-                    .await
-                    .unwrap()
-                    .ordinal,
-                2
-            );
+            let times = drive_two_claimed_attempts(&engine, &queue, &clock, ns, "auto").await;
             engine.shutdown().await;
-        }
+            times
+        };
         let (engine, router) = open(dir.path(), clock.clone());
         let queue = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
             .await
             .unwrap();
         use_two_receives(&engine, &queue).await;
-        // Open the recovered runtime while the last visibility timer is still pending.
-        engine
-            .get_queue_attributes(&GetQueueAttributesReq {
-                queue_url: queue.queue_url().into(),
-                attribute_names: vec!["All".into()],
-            })
-            .await
-            .unwrap();
+        let _ = queue_attrs(&engine, queue.queue_url()).await;
         clock.advance_ms(2_000);
         engine.drive_wheel_once();
-        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
-        let raw = engine
-            .peek_messages(&PeekMessagesReq {
-                queue_url: queue.system_dlq_url().into(),
-                max_number_of_messages: Some(10),
-                cursor: None,
-            })
-            .await
-            .unwrap();
+        assert_empty(&engine, router.as_ref(), FUNCTION_ASYNC_QUEUE_NAME);
         assert_eq!(
-            raw.messages.len(),
-            1,
-            "actual automatic redrive must have completed"
+            peek_queue(&engine, queue.system_dlq_url(), 10)
+                .await
+                .messages
+                .len(),
+            1
         );
         clock.advance_ms(3_600_000);
         assert_eq!(queue.drain_safety_net_dlq(10).await.unwrap(), 1);
         let listed = queue.list_dead_letters(ns, None, None, 10).await.unwrap();
         let failure = listed.dead_letters[0].failure.as_ref().unwrap();
-        assert_eq!(failure.attempts, 2);
-        assert_eq!(failure.first_attempt_ms, first_attempt);
-        assert_eq!(failure.last_attempt_ms, last_attempt);
-        assert_empty(&engine, &router, FUNCTION_DLQ_QUEUE_NAME);
+        assert_eq!(
+            (
+                failure.attempts,
+                failure.first_attempt_ms,
+                failure.last_attempt_ms
+            ),
+            (2, first_attempt, last_attempt)
+        );
+        assert_empty(&engine, router.as_ref(), FUNCTION_DLQ_QUEUE_NAME);
         engine.shutdown().await;
     }
-    // Test-only two-replica durability port using the actual conditional TKV1 WAL operations.
-    // Both images evaluate guards in commit order; a demoted primary cannot write.
+
+    // Two-replica durability port using actual conditional TKV1 WAL operations with optional write gate.
     struct MirroredShard {
         replicas: [Arc<Store>; 2],
         order: Mutex<()>,
     }
+
     struct MirroredPort {
         shard: Arc<MirroredShard>,
-        active: Arc<std::sync::atomic::AtomicUsize>,
+        active: Arc<AtomicUsize>,
         replica: usize,
+        gate: Option<Arc<WriteGate>>,
     }
+
     impl MirroredPort {
         fn apply(store: &Store, encoded: &[u8]) -> Result<bool> {
             use contracts::storage::{KvBatchOp, Tkv1Limits, decode_tkv1_ops};
             use volume::{KvGuard, KvOp};
             let decoded = decode_tkv1_ops(encoded, &Tkv1Limits::default(), |_| true)?;
-            let mut guards = Vec::new();
-            let mut ops = Vec::new();
+            let (mut guards, mut ops) = (Vec::new(), Vec::new());
             for op in &decoded {
                 match op {
                     KvBatchOp::Put(k, v) => ops.push(KvOp::Put(k, v)),
@@ -1210,19 +1089,32 @@ mod real_storage {
         }
         fn replicate(&self, encoded: &[u8]) -> Result<bool> {
             let _order = self.shard.order.lock();
-            self.before_write(0)?;
+            self.check_active()?;
             let primary = Self::apply(&self.shard.replicas[self.replica], encoded)?;
             let follower = Self::apply(&self.shard.replicas[1 - self.replica], encoded)?;
             assert_eq!(primary, follower, "replica guards must agree");
             Ok(primary)
         }
-    }
-    impl KvDurabilityPort for MirroredPort {
-        fn before_write(&self, _: u64) -> Result<()> {
+        fn check_active(&self) -> Result<()> {
             if self.active.load(Ordering::SeqCst) != self.replica {
                 return Err(model::Error::Conflict(
                     "demoted replica is a Follower".into(),
                 ));
+            }
+            Ok(())
+        }
+    }
+
+    impl KvDurabilityPort for MirroredPort {
+        fn before_write(&self, scope_id: u64) -> Result<()> {
+            if let Some(gate) = &self.gate {
+                gate.before_write(scope_id)?;
+            }
+            self.check_active()
+        }
+        fn after_commit(&self, scope_id: u64, gen_num: u64) -> Result<()> {
+            if let Some(gate) = &self.gate {
+                gate.after_commit(scope_id, gen_num)?;
             }
             Ok(())
         }
@@ -1243,106 +1135,232 @@ mod real_storage {
             })
         }
     }
+
     struct MirroredRouter {
         shards: [Arc<MirroredShard>; 4],
-        active: Arc<std::sync::atomic::AtomicUsize>,
+        active: Arc<AtomicUsize>,
         replica: usize,
+        dest_gate: Option<Arc<WriteGate>>,
     }
+
     impl SqsStoreRouter for MirroredRouter {
         fn open_queue_handles(
             &self,
             key: &[u8],
         ) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
-            let hash = queue_hash(std::str::from_utf8(key).unwrap());
+            let key_str = std::str::from_utf8(key).unwrap();
+            let hash = queue_hash(key_str);
             let shard = self.shards[usize::from(hash[0]) % self.shards.len()].clone();
             let store = shard.replicas[self.replica].clone();
+            let gate = (key_str.split_once('#').unwrap().0
+                == sqs::catalog::SqsCatalog::queue_pk(
+                    SYSTEM_QUEUE_NAMESPACE,
+                    FUNCTION_ASYNC_QUEUE_NAME,
+                ))
+            .then(|| self.dest_gate.clone())
+            .flatten();
             Ok((
                 store,
                 Arc::new(MirroredPort {
                     shard,
                     active: self.active.clone(),
                     replica: self.replica,
+                    gate,
                 }),
             ))
         }
     }
 
+    struct MirroredCluster {
+        shards: [Arc<MirroredShard>; 4],
+        active: Arc<AtomicUsize>,
+        catalog: Arc<TableEngine>,
+        observed_catalog: Arc<dyn contracts::table::TablePort>,
+        move_task_updated: Arc<tokio::sync::Notify>,
+        clock: Arc<ManualClock>,
+    }
+
+    impl MirroredCluster {
+        fn open(dir: &Path, prefix: &str, now_ms: u64) -> Self {
+            let shards = std::array::from_fn(|shard| {
+                Arc::new(MirroredShard {
+                    replicas: std::array::from_fn(|replica| {
+                        open_store_image(
+                            dir,
+                            &format!("{prefix}-shard-{shard}-replica-{replica}.img"),
+                            32 << 20,
+                        )
+                    }),
+                    order: Mutex::new(()),
+                })
+            });
+            let catalog = Arc::new(TableEngine::new(
+                open_store_image(dir, &format!("{prefix}-catalog.img"), 32 << 20),
+                Arc::new(InlineOnly),
+            ));
+            let move_task_updated = Arc::new(tokio::sync::Notify::new());
+            let observed_catalog = notifying_table(catalog.clone(), move_task_updated.clone());
+            Self {
+                shards,
+                active: Arc::new(AtomicUsize::new(0)),
+                catalog,
+                observed_catalog,
+                move_task_updated,
+                clock: ManualClock::arc(now_ms),
+            }
+        }
+
+        fn engine(&self, replica: usize, dest_gate: Option<Arc<WriteGate>>) -> Arc<SqsEngine> {
+            SqsEngine::open_with_router_and_clock(
+                Arc::new(MirroredRouter {
+                    shards: self.shards.clone(),
+                    active: self.active.clone(),
+                    replica,
+                    dest_gate,
+                }),
+                Arc::new(InlineOnly),
+                self.observed_catalog.clone(),
+                self.catalog.clone(),
+                SqsConfig::default(),
+                self.clock.clone(),
+            )
+        }
+
+        fn assert_all_empty(&self, engine: &SqsEngine, names: &[&str]) {
+            for replica in 0..2 {
+                let router = MirroredRouter {
+                    shards: self.shards.clone(),
+                    active: self.active.clone(),
+                    replica,
+                    dest_gate: None,
+                };
+                for name in names {
+                    assert_eq!(
+                        queue_count(engine, &router, name),
+                        0,
+                        "replica {replica}, queue {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Single `SqsPort` fault/failover proxy shared across retry-idempotency and leader-promotion tests.
+    struct SqsTestProxy {
+        active_engine: Mutex<Arc<SqsEngine>>,
+        source_url: Mutex<Option<String>>,
+        drop_next_dest_ack: AtomicBool,
+        fail_next_source_delete: AtomicBool,
+        captured_receipt: Mutex<Option<String>>,
+        release_results: Mutex<Vec<bool>>,
+    }
+
+    impl SqsTestProxy {
+        fn new(engine: Arc<SqsEngine>) -> Arc<Self> {
+            Arc::new(Self {
+                active_engine: Mutex::new(engine),
+                source_url: Mutex::new(None),
+                drop_next_dest_ack: AtomicBool::new(false),
+                fail_next_source_delete: AtomicBool::new(false),
+                captured_receipt: Mutex::new(None),
+                release_results: Mutex::new(Vec::new()),
+            })
+        }
+        fn current(&self) -> Arc<SqsEngine> {
+            self.active_engine.lock().clone()
+        }
+    }
+
+    macro_rules! delegate_sqs {
+        ($(fn $name:ident(&'a self, req: &'a $req:ty) -> SqsFuture<'a, $resp:ty>;)*) => {
+            $(
+                fn $name<'a>(&'a self, req: &'a $req) -> SqsFuture<'a, $resp> {
+                    Box::pin(async move { self.current().$name(req).await })
+                }
+            )*
+        };
+    }
+
+    impl SqsPort for SqsTestProxy {
+        delegate_sqs! {
+            fn create_queue(&'a self, req: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp>;
+            fn get_queue_url(&'a self, req: &'a GetQueueUrlReq) -> SqsFuture<'a, GetQueueUrlResp>;
+            fn set_queue_attributes(&'a self, req: &'a SetQueueAttributesReq) -> SqsFuture<'a, ()>;
+            fn send_message(&'a self, req: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp>;
+            fn receive_message(&'a self, req: &'a ReceiveMessageReq) -> SqsFuture<'a, ReceiveMessageResp>;
+            fn peek_messages(&'a self, req: &'a PeekMessagesReq) -> SqsFuture<'a, PeekMessagesResp>;
+            fn start_message_move_task(&'a self, req: &'a StartMessageMoveTaskReq) -> SqsFuture<'a, StartMessageMoveTaskResp>;
+        }
+        fn send_redriven_message<'a>(
+            &'a self,
+            req: &'a SendRedrivenMessageReq,
+        ) -> SqsFuture<'a, ()> {
+            Box::pin(async move {
+                self.current().send_redriven_message(req).await?;
+                if self.drop_next_dest_ack.swap(false, Ordering::SeqCst) {
+                    return Err(SqsError::internal(
+                        "injected lost destination acknowledgment after commit",
+                    ));
+                }
+                Ok(())
+            })
+        }
+        fn claim_message_by_cursor<'a>(
+            &'a self,
+            req: &'a ClaimMessageByCursorReq,
+        ) -> SqsFuture<'a, ClaimMessageByCursorResp> {
+            Box::pin(async move {
+                let resp = self.current().claim_message_by_cursor(req).await?;
+                if let Some(ref msg) = resp.message {
+                    *self.captured_receipt.lock() = Some(msg.receipt_handle.clone());
+                }
+                Ok(resp)
+            })
+        }
+        fn delete_message<'a>(&'a self, req: &'a DeleteMessageReq) -> SqsFuture<'a, ()> {
+            Box::pin(async move {
+                let is_source = self
+                    .source_url
+                    .lock()
+                    .as_deref()
+                    .is_some_and(|u| u == req.queue_url);
+                if is_source && self.fail_next_source_delete.swap(false, Ordering::SeqCst) {
+                    return Err(SqsError::internal(
+                        "injected source delete failure after destination commit",
+                    ));
+                }
+                self.current().delete_message(req).await
+            })
+        }
+        fn change_message_visibility<'a>(
+            &'a self,
+            req: &'a ChangeMessageVisibilityReq,
+        ) -> SqsFuture<'a, ()> {
+            Box::pin(async move {
+                let res = self.current().change_message_visibility(req).await;
+                if req.visibility_timeout == 0 {
+                    self.release_results.lock().push(res.is_ok());
+                }
+                res
+            })
+        }
+        contracts::reject_sqs_management!();
+    }
+
     #[tokio::test]
     async fn automatic_attempt_metadata_and_redrive_survive_four_shard_replica_promotion() {
         let dir = tempfile::tempdir().unwrap();
-        let open_store = |name: &str| {
-            Arc::new(
-                Store::new(
-                    Group::create_image(dir.path().join(name), 32 << 20).unwrap(),
-                    Limits::default(),
-                )
-                .unwrap(),
-            )
-        };
-        let shards = std::array::from_fn(|shard| {
-            Arc::new(MirroredShard {
-                replicas: std::array::from_fn(|replica| {
-                    open_store(&format!("shard-{shard}-replica-{replica}.img"))
-                }),
-                order: Mutex::new(()),
-            })
-        });
-        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
-        let catalog = Arc::new(TableEngine::new(open_store("catalog.img"), slab.clone()));
-        let clock = ManualClock::arc(5_000_000);
-        let engine_for = |replica| {
-            SqsEngine::open_with_router_and_clock(
-                Arc::new(MirroredRouter {
-                    shards: shards.clone(),
-                    active: active.clone(),
-                    replica,
-                }),
-                slab.clone(),
-                catalog.clone(),
-                catalog.clone(),
-                SqsConfig::default(),
-                clock.clone(),
-            )
-        };
-        // Join each replica's background driver before advancing their manual
-        // clock. A concurrent tick can dequeue a timer before it makes the
-        // message visible, leaving our synchronous tick with nothing to drive.
-        let primary = engine_for(0);
+        let cluster = MirroredCluster::open(dir.path(), "promo", 5_000_000);
+        let primary = cluster.engine(0, None);
         primary.shutdown().await;
         let before = SqsAsyncInvocationQueue::ensure(primary.clone(), REGION)
             .await
             .unwrap();
-        use_two_receives(&primary, &before).await;
         let ns = "replica-promotion";
-        before
-            .enqueue(sample_env(ns, "target", "failover"))
-            .await
-            .unwrap();
-        clock.advance_ms(1_000);
-        let first_ms = clock.now_ms();
-        let delivery = before.poll(1, 0, 1).await.unwrap().remove(0);
-        assert_eq!(
-            before
-                .claim_execution(&delivery, u64::MAX, 2, 1)
-                .await
-                .unwrap()
-                .ordinal,
-            1
-        );
-        clock.advance_ms(2_000);
-        primary.drive_wheel_once();
-        let last_ms = clock.now_ms();
-        let delivery = before.poll(1, 0, 1).await.unwrap().remove(0);
-        assert_eq!(
-            before
-                .claim_execution(&delivery, u64::MAX, 2, 1)
-                .await
-                .unwrap()
-                .ordinal,
-            2
-        );
-        active.store(1, Ordering::SeqCst);
+        let (first_ms, last_ms) =
+            drive_two_claimed_attempts(&primary, &before, &cluster.clock, ns, "failover").await;
+
+        cluster.active.store(1, Ordering::SeqCst);
         assert!(
             before
                 .enqueue(sample_env(ns, "target", "fenced"))
@@ -1350,22 +1368,16 @@ mod real_storage {
                 .is_err()
         );
 
-        let promoted = engine_for(1);
+        let promoted = cluster.engine(1, None);
         promoted.shutdown().await;
         let after = SqsAsyncInvocationQueue::ensure(promoted.clone(), REGION)
             .await
             .unwrap();
         use_two_receives(&promoted, &after).await;
-        promoted
-            .get_queue_attributes(&GetQueueAttributesReq {
-                queue_url: after.queue_url().into(),
-                attribute_names: vec!["All".into()],
-            })
-            .await
-            .unwrap();
-        clock.advance_ms(2_000);
+        let _ = queue_attrs(&promoted, after.queue_url()).await;
+        cluster.clock.advance_ms(2_000);
         promoted.drive_wheel_once();
-        clock.advance_ms(3_600_000);
+        cluster.clock.advance_ms(3_600_000);
         assert_eq!(after.drain_safety_net_dlq(10).await.unwrap(), 1);
         let page = after
             .list_dead_letters(ns, Some("target"), None, 10)
@@ -1381,6 +1393,7 @@ mod real_storage {
             ),
             (2, first_ms, last_ms)
         );
+
         assert_eq!(
             after
                 .redrive_dead_letters(ns, Some("target"), None, None)
@@ -1391,44 +1404,32 @@ mod real_storage {
         );
         let deliveries = after.poll(10, 0, 30).await.unwrap();
         assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].envelope.request_id, "failover");
-        assert_eq!(deliveries[0].envelope.attempt, 0);
-        assert_eq!(deliveries[0].envelope.first_attempt_ms, None);
-        assert_eq!(deliveries[0].last_attempt_ms, None);
+        assert_eq!(
+            (
+                deliveries[0].envelope.request_id.as_str(),
+                deliveries[0].envelope.attempt,
+                deliveries[0].envelope.first_attempt_ms,
+                deliveries[0].last_attempt_ms,
+            ),
+            ("failover", 0, None, None)
+        );
         let fresh = after
             .claim_execution(&deliveries[0], u64::MAX, 1, 30)
             .await
             .unwrap();
         assert_eq!(
             (fresh.ordinal, fresh.first_ms, fresh.last_ms),
-            (1, clock.now_ms(), clock.now_ms())
+            (1, cluster.clock.now_ms(), cluster.clock.now_ms())
         );
         after.ack(&deliveries[0].receipt_handle).await.unwrap();
-        for replica in 0..2 {
-            let router = MirroredRouter {
-                shards: shards.clone(),
-                active: active.clone(),
-                replica,
-            };
-            for name in [
+        cluster.assert_all_empty(
+            &promoted,
+            &[
                 FUNCTION_ASYNC_QUEUE_NAME,
                 FUNCTION_DLQ_QUEUE_NAME,
                 &function_account_dlq_queue_name(ns),
-            ] {
-                let pk = sqs::catalog::SqsCatalog::queue_pk(SYSTEM_QUEUE_NAMESPACE, name);
-                let pk = promoted.queue_storage_key(&pk).unwrap();
-                let (store, _) = router.open_queue_handles(pk.as_bytes()).unwrap();
-                let durable = CellDurableStore::new(store, slab.clone());
-                let mut count = 0;
-                durable
-                    .visit_queue_messages(&queue_hash(&pk), |_| {
-                        count += 1;
-                        Ok(())
-                    })
-                    .unwrap();
-                assert_eq!(count, 0, "replica {replica}, queue {name}");
-            }
-        }
+            ],
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1441,7 +1442,6 @@ mod real_storage {
         use std::{
             collections::HashMap,
             net::{IpAddr, Ipv4Addr, SocketAddr},
-            sync::atomic::AtomicUsize,
         };
         use transport::{
             AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig,
@@ -1464,8 +1464,8 @@ mod real_storage {
                         self.foreign_writes.fetch_add(1, Ordering::SeqCst);
                         return Err(model::Error::Conflict(
                             format!(
-                                "leader {} does not own queue {} (owner {})",
-                                self.leader_idx, self.queue_pk, owner
+                                "leader {} does not own queue {} (owner {owner})",
+                                self.leader_idx, self.queue_pk
                             )
                             .into(),
                         ));
@@ -1525,28 +1525,17 @@ mod real_storage {
 
         let dir = tempfile::tempdir().unwrap();
         let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
-        let catalog_store = Arc::new(
-            Store::new(
-                Group::create_image(dir.path().join("catalog.img"), 32 << 20).unwrap(),
-                Limits::default(),
-            )
-            .unwrap(),
-        );
-        let catalog = Arc::new(TableEngine::new(catalog_store, slab.clone()));
+        let catalog = Arc::new(TableEngine::new(
+            open_store_image(dir.path(), "catalog.img", 32 << 20),
+            slab.clone(),
+        ));
         let owners = Arc::new(Mutex::new(HashMap::new()));
         let locked_owners = Arc::new(AtomicBool::new(false));
         let foreign_writes = Arc::new(AtomicUsize::new(0));
         let stores: [Arc<Store>; 2] = std::array::from_fn(|idx| {
-            Arc::new(
-                Store::new(
-                    Group::create_image(dir.path().join(format!("leader-{idx}.img")), 32 << 20)
-                        .unwrap(),
-                    Limits::default(),
-                )
-                .unwrap(),
-            )
+            open_store_image(dir.path(), &format!("leader-{idx}.img"), 32 << 20)
         });
-        let gates: [Arc<WriteGate>; 2] = std::array::from_fn(|_| Arc::new(WriteGate::default()));
+        let gates: [Arc<WriteGate>; 2] = std::array::from_fn(|_| Arc::default());
         let engines: [Arc<SqsEngine>; 2] = std::array::from_fn(|idx| {
             SqsEngine::open_with_router_and_clock(
                 Arc::new(LeaderRouter {
@@ -1587,8 +1576,7 @@ mod real_storage {
             (signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec())
         };
 
-        let mut servers = Vec::new();
-        let mut addrs = Vec::new();
+        let (mut servers, mut addrs) = (Vec::new(), Vec::new());
         for (idx, engine) in engines.iter().enumerate() {
             let (srv_cert, srv_key) =
                 issue(10 + idx as u64, PeerRole::Agent, &format!("agent-{idx}"));
@@ -1605,8 +1593,7 @@ mod real_storage {
         }
 
         let (cli_cert, cli_key) = issue(30, PeerRole::GatewayFunction, "gw-fn-split");
-        let rep0 = ReplicaId([1; 16]);
-        let rep1 = ReplicaId([2; 16]);
+        let (rep0, rep1) = (ReplicaId([1; 16]), ReplicaId([2; 16]));
         let pool = AgentPool::new(
             vec![
                 AgentEndpoint {
@@ -1627,48 +1614,32 @@ mod real_storage {
             AgentPoolConfig::mtls(&ca_pem, &cli_cert, &cli_key).unwrap(),
         )
         .unwrap();
-        pool.replace_group_leaders(
-            1,
-            &[
-                ReplicaGroupRecord {
-                    group_id: ReplicaGroupId([10; 16]),
-                    leader_replica: rep0,
-                    term: AuthorityTerm(1),
-                    members: vec![rep0],
-                    erasure: None,
-                    last_promotion_ms: 1,
-                    sub_quorum_fail_closed: false,
-                },
-                ReplicaGroupRecord {
-                    group_id: ReplicaGroupId([20; 16]),
-                    leader_replica: rep1,
-                    term: AuthorityTerm(1),
-                    members: vec![rep1],
-                    erasure: None,
-                    last_promotion_ms: 1,
-                    sub_quorum_fail_closed: false,
-                },
-            ],
-        )
-        .unwrap();
+        let mk_group = |id: u8, rep: ReplicaId| ReplicaGroupRecord {
+            group_id: ReplicaGroupId([id; 16]),
+            leader_replica: rep,
+            term: AuthorityTerm(1),
+            members: vec![rep],
+            erasure: None,
+            last_promotion_ms: 1,
+            sub_quorum_fail_closed: false,
+        };
+        pool.replace_group_leaders(1, &[mk_group(10, rep0), mk_group(20, rep1)])
+            .unwrap();
 
         let sqs_client: Arc<dyn SqsPort> = Arc::new(pool.sqs_client().unwrap());
-        let queue = SqsAsyncInvocationQueue::ensure(sqs_client.clone(), REGION)
+        let queue = SqsAsyncInvocationQueue::ensure(sqs_client, REGION)
             .await
             .unwrap();
 
-        // Discover the destination owner (_gamja.function.async) via an actual routed write.
         queue
             .enqueue(sample_env("probe", "probe-fn", "probe-0"))
             .await
             .unwrap();
-        let probe = queue.poll(1, 0, 30).await.unwrap().pop().unwrap();
-        queue.ack(&probe.receipt_handle).await.unwrap();
+        poll_one_and_ack(&queue, "probe-0").await;
         let async_pk =
             sqs::catalog::SqsCatalog::queue_pk(SYSTEM_QUEUE_NAMESPACE, FUNCTION_ASYNC_QUEUE_NAME);
         let dest_leader = *owners.lock().get(&async_pk).expect("async owner recorded");
 
-        // Find an account namespace whose DLQ routes to the OTHER replica-group leader.
         let mut split_ns = None;
         for i in 0..64 {
             let candidate = format!("split-acct-{i}");
@@ -1685,106 +1656,41 @@ mod real_storage {
                 split_ns = Some((candidate, dlq_leader, dlq_pk));
                 break;
             }
-            // Clean up same-leader candidate so all queues stay tidy.
-            let moved = queue
-                .redrive_dead_letters(&candidate, Some("target"), Some(1), None)
-                .await
-                .unwrap();
-            assert_eq!(moved.redriven_count, Some(1));
-            let d = queue.poll(1, 0, 30).await.unwrap().pop().unwrap();
-            queue.ack(&d.receipt_handle).await.unwrap();
+            assert_eq!(redrive_one(&queue, &candidate).await, Some(1));
+            poll_one_and_ack(&queue, "cross-leader").await;
         }
         let (ns, src_leader, dlq_pk) =
             split_ns.expect("found account DLQ routed to separate leader from async queue");
         assert_ne!(src_leader, dest_leader);
         locked_owners.store(true, Ordering::SeqCst);
 
-        // 1. Hold the destination write on `dest_leader` and verify the source claim stays held on
-        //    `src_leader` until the destination owner decides; rejecting releases the source claim.
         let (entered, release) = gates[dest_leader].hold_next();
         gates[dest_leader].reject_once.store(true, Ordering::SeqCst);
-        let q1 = queue.clone();
-        let ns1 = ns.clone();
+        let (q1, ns1) = (queue.clone(), ns.clone());
         let held = tokio::spawn(async move {
             q1.redrive_dead_letters(&ns1, Some("target"), Some(1), None)
                 .await
         });
         entered.await.unwrap();
-        // While destination write is held on dest_leader, another filtered redrive sees 0 available.
-        let concurrent = queue
-            .redrive_dead_letters(&ns, Some("target"), Some(1), None)
-            .await
-            .unwrap();
-        assert_eq!(concurrent.redriven_count, Some(0));
+        assert_eq!(redrive_one(&queue, &ns).await, Some(0));
         let (dlq_url, _) = queue.ensure_account_dlq(&ns).await.unwrap();
-        let held_attrs = engines[src_leader]
-            .get_queue_attributes(&GetQueueAttributesReq {
-                queue_url: dlq_url.clone(),
-                attribute_names: vec![
-                    "ApproximateNumberOfMessages".into(),
-                    "ApproximateNumberOfMessagesNotVisible".into(),
-                ],
-            })
-            .await
-            .unwrap();
-        assert_eq!(held_attrs.attributes["ApproximateNumberOfMessages"], "0");
-        assert_eq!(
-            held_attrs.attributes["ApproximateNumberOfMessagesNotVisible"],
-            "1"
-        );
+        assert_vis(&engines[src_leader], &dlq_url, "0", "1").await;
         release.send(()).unwrap();
         assert!(held.await.unwrap().is_err());
-        let released_attrs = engines[src_leader]
-            .get_queue_attributes(&GetQueueAttributesReq {
-                queue_url: dlq_url,
-                attribute_names: vec![
-                    "ApproximateNumberOfMessages".into(),
-                    "ApproximateNumberOfMessagesNotVisible".into(),
-                ],
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            released_attrs.attributes["ApproximateNumberOfMessages"],
-            "1"
-        );
-        assert_eq!(
-            released_attrs.attributes["ApproximateNumberOfMessagesNotVisible"],
-            "0"
-        );
+        assert_vis(&engines[src_leader], &dlq_url, "1", "0").await;
 
-        // 2. Successful filtered redrive transfers from src_leader to dest_leader with 0 foreign
-        //    writes on either leader and exact 0 durable residual on both stores after ack.
-        let moved = queue
-            .redrive_dead_letters(&ns, Some("target"), Some(1), None)
-            .await
-            .unwrap();
-        assert_eq!(moved.redriven_count, Some(1));
-        assert_eq!(
-            foreign_writes.load(Ordering::SeqCst),
-            0,
-            "filtered redrive must route every write to its owning replica-group leader"
-        );
-        let deliveries = queue.poll(10, 0, 30).await.unwrap();
-        assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].envelope.request_id, "cross-leader");
-        queue.ack(&deliveries[0].receipt_handle).await.unwrap();
+        assert_eq!(redrive_one(&queue, &ns).await, Some(1));
+        assert_eq!(foreign_writes.load(Ordering::SeqCst), 0);
+        poll_one_and_ack(&queue, "cross-leader").await;
 
         for (idx, pk) in [(src_leader, &dlq_pk), (dest_leader, &async_pk)] {
-            let durable = CellDurableStore::new(stores[idx].clone(), slab.clone());
-            let mut count = 0;
-            durable
-                .visit_queue_messages(
-                    &queue_hash(&engines[idx].queue_storage_key(pk).unwrap()),
-                    |_| {
-                        count += 1;
-                        Ok(())
-                    },
-                )
-                .unwrap();
-            assert_eq!(count, 0, "leader {idx} queue {pk} has residual messages");
+            let key = engines[idx].queue_storage_key(pk).unwrap();
+            assert_eq!(
+                store_queue_count(stores[idx].clone(), &key),
+                0,
+                "leader {idx} queue {pk}"
+            );
         }
-
         for engine in &engines {
             engine.shutdown().await;
         }
@@ -1796,203 +1702,43 @@ mod real_storage {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn filtered_redrive_retry_is_idempotent_after_lost_destination_ack_and_failed_source_delete()
      {
-        struct FaultInjectingSqs {
-            inner: Arc<SqsEngine>,
-            source_url: Mutex<Option<String>>,
-            drop_next_dest_ack: AtomicBool,
-            fail_next_source_delete: AtomicBool,
-        }
-
-        impl SqsPort for FaultInjectingSqs {
-            fn create_queue<'a>(
-                &'a self,
-                req: &'a CreateQueueReq,
-            ) -> SqsFuture<'a, CreateQueueResp> {
-                self.inner.create_queue(req)
-            }
-            fn get_queue_url<'a>(
-                &'a self,
-                req: &'a GetQueueUrlReq,
-            ) -> SqsFuture<'a, GetQueueUrlResp> {
-                self.inner.get_queue_url(req)
-            }
-            fn set_queue_attributes<'a>(
-                &'a self,
-                req: &'a SetQueueAttributesReq,
-            ) -> SqsFuture<'a, ()> {
-                self.inner.set_queue_attributes(req)
-            }
-            fn send_message<'a>(
-                &'a self,
-                req: &'a SendMessageReq,
-            ) -> SqsFuture<'a, SendMessageResp> {
-                self.inner.send_message(req)
-            }
-            fn send_redriven_message<'a>(
-                &'a self,
-                req: &'a SendRedrivenMessageReq,
-            ) -> SqsFuture<'a, ()> {
-                Box::pin(async move {
-                    self.inner.send_redriven_message(req).await?;
-                    if self.drop_next_dest_ack.swap(false, Ordering::SeqCst) {
-                        return Err(SqsError::internal(
-                            "injected lost destination acknowledgment after commit",
-                        ));
-                    }
-                    Ok(())
-                })
-            }
-            fn receive_message<'a>(
-                &'a self,
-                req: &'a ReceiveMessageReq,
-            ) -> SqsFuture<'a, ReceiveMessageResp> {
-                self.inner.receive_message(req)
-            }
-            fn peek_messages<'a>(
-                &'a self,
-                req: &'a PeekMessagesReq,
-            ) -> SqsFuture<'a, PeekMessagesResp> {
-                self.inner.peek_messages(req)
-            }
-            fn claim_message_by_cursor<'a>(
-                &'a self,
-                req: &'a ClaimMessageByCursorReq,
-            ) -> SqsFuture<'a, ClaimMessageByCursorResp> {
-                self.inner.claim_message_by_cursor(req)
-            }
-            fn delete_message<'a>(&'a self, req: &'a DeleteMessageReq) -> SqsFuture<'a, ()> {
-                Box::pin(async move {
-                    let is_source = self
-                        .source_url
-                        .lock()
-                        .as_deref()
-                        .is_some_and(|u| u == req.queue_url);
-                    if is_source && self.fail_next_source_delete.swap(false, Ordering::SeqCst) {
-                        return Err(SqsError::internal(
-                            "injected source delete failure after destination commit",
-                        ));
-                    }
-                    self.inner.delete_message(req).await
-                })
-            }
-            fn change_message_visibility<'a>(
-                &'a self,
-                req: &'a ChangeMessageVisibilityReq,
-            ) -> SqsFuture<'a, ()> {
-                self.inner.change_message_visibility(req)
-            }
-            fn start_message_move_task<'a>(
-                &'a self,
-                req: &'a StartMessageMoveTaskReq,
-            ) -> SqsFuture<'a, StartMessageMoveTaskResp> {
-                self.inner.start_message_move_task(req)
-            }
-            contracts::reject_sqs_management!();
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let clock = ManualClock::arc(7_000_000);
         let (engine, router) = open(dir.path(), clock.clone());
         let ns = "retry-safety";
         let dlq_name = function_account_dlq_queue_name(ns);
-        let proxy = Arc::new(FaultInjectingSqs {
-            inner: engine.clone(),
-            source_url: Mutex::new(None),
-            drop_next_dest_ack: AtomicBool::new(false),
-            fail_next_source_delete: AtomicBool::new(false),
-        });
+        let proxy = SqsTestProxy::new(engine.clone());
         let queue = SqsAsyncInvocationQueue::ensure(proxy.clone(), REGION)
             .await
             .unwrap();
         let (dlq_url, dlq_arn) = queue.ensure_account_dlq(ns).await.unwrap();
-        *proxy.source_url.lock() = Some(dlq_url.clone());
+        *proxy.source_url.lock() = Some(dlq_url);
 
-        let durable_count = |name: &str| {
-            let pk = sqs::catalog::SqsCatalog::queue_pk(SYSTEM_QUEUE_NAMESPACE, name);
-            let pk = engine.queue_storage_key(&pk).unwrap();
-            let (store, _) = router.open_queue_handles(pk.as_bytes()).unwrap();
-            let durable = CellDurableStore::new(store, Arc::new(InlineOnly));
-            let mut count = 0usize;
-            durable
-                .visit_queue_messages(&queue_hash(&pk), |_| {
-                    count += 1;
-                    Ok(())
-                })
-                .unwrap();
-            count
-        };
-
-        // 1. Lost destination acknowledgment: destination commits durably, caller receives an
-        //    error and releases the source claim; retrying commits zero duplicates and finalizes.
-        queue
-            .enqueue_dead_letter(ns, failed(ns, "target", "lost-dest-ack"))
-            .await
-            .unwrap();
+        // 1. Lost destination ack
+        enqueue_dlq(&queue, ns, "target", "lost-dest-ack").await;
         proxy.drop_next_dest_ack.store(true, Ordering::SeqCst);
         assert!(
             queue
                 .redrive_dead_letters(ns, Some("target"), Some(1), None)
                 .await
-                .is_err(),
-            "lost destination acknowledgment must fail instead of reporting a completed move"
+                .is_err()
         );
-        assert_eq!(durable_count(&dlq_name), 1);
-        assert_eq!(durable_count(FUNCTION_ASYNC_QUEUE_NAME), 1);
-
-        let retried = queue
-            .redrive_dead_letters(ns, Some("target"), Some(1), None)
-            .await
-            .unwrap();
-        assert_eq!(retried.redriven_count, Some(1));
-        assert_empty(&engine, &router, &dlq_name);
+        assert_eq!(queue_count(&engine, router.as_ref(), &dlq_name), 1);
         assert_eq!(
-            durable_count(FUNCTION_ASYNC_QUEUE_NAME),
-            1,
-            "retrying after lost destination ack must deduplicate via durable transfer identity"
+            queue_count(&engine, router.as_ref(), FUNCTION_ASYNC_QUEUE_NAME),
+            1
         );
-        let deliveries = queue.poll(10, 0, 30).await.unwrap();
-        assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].envelope.request_id, "lost-dest-ack");
-        queue.ack(&deliveries[0].receipt_handle).await.unwrap();
-        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
-
-        // 2. Failed source delete after a committed destination send: must return Err (never
-        //    report a completed move), and retrying filtered redrive must deduplicate and delete.
-        queue
-            .enqueue_dead_letter(ns, failed(ns, "target", "failed-source-delete"))
-            .await
-            .unwrap();
-        proxy.fail_next_source_delete.store(true, Ordering::SeqCst);
-        assert!(
-            queue
-                .redrive_dead_letters(ns, Some("target"), Some(1), None)
-                .await
-                .is_err(),
-            "failed source delete must fail instead of reporting a completed move"
+        assert_eq!(redrive_one(&queue, ns).await, Some(1));
+        assert_empty(&engine, router.as_ref(), &dlq_name);
+        assert_eq!(
+            queue_count(&engine, router.as_ref(), FUNCTION_ASYNC_QUEUE_NAME),
+            1
         );
-        assert_eq!(durable_count(&dlq_name), 1);
-        assert_eq!(durable_count(FUNCTION_ASYNC_QUEUE_NAME), 1);
+        poll_one_and_ack(&queue, "lost-dest-ack").await;
+        assert_empty(&engine, router.as_ref(), FUNCTION_ASYNC_QUEUE_NAME);
 
-        // Move past the destination's 24h retention while the 14d DLQ row is still retryable.
-        clock.advance_ms(86_401_000);
-        assert!(queue.poll(10, 0, 30).await.unwrap().is_empty());
-        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
-        assert_eq!(durable_count(&dlq_name), 1);
-
-        let retried = queue
-            .redrive_dead_letters(ns, Some("target"), Some(1), None)
-            .await
-            .unwrap();
-        assert_eq!(retried.redriven_count, Some(1));
-        assert_empty(&engine, &router, &dlq_name);
-        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
-
-        // 3. Failed source delete followed by unfiltered StartMessageMoveTask: shares the same
-        //    durable transfer identity, so unfiltered redrive finalizes with zero duplicates.
-        queue
-            .enqueue_dead_letter(ns, failed(ns, "target", "failed-del-unfiltered"))
-            .await
-            .unwrap();
+        // 2. Failed source delete past destination 24h retention
+        enqueue_dlq(&queue, ns, "target", "failed-source-delete").await;
         proxy.fail_next_source_delete.store(true, Ordering::SeqCst);
         assert!(
             queue
@@ -2000,15 +1746,33 @@ mod real_storage {
                 .await
                 .is_err()
         );
-        assert_eq!(durable_count(&dlq_name), 1);
-        assert_eq!(durable_count(FUNCTION_ASYNC_QUEUE_NAME), 1);
+        assert_eq!(queue_count(&engine, router.as_ref(), &dlq_name), 1);
+        assert_eq!(
+            queue_count(&engine, router.as_ref(), FUNCTION_ASYNC_QUEUE_NAME),
+            1
+        );
+        clock.advance_ms(86_401_000);
+        assert!(queue.poll(10, 0, 30).await.unwrap().is_empty());
+        assert_empty(&engine, router.as_ref(), FUNCTION_ASYNC_QUEUE_NAME);
+        assert_eq!(queue_count(&engine, router.as_ref(), &dlq_name), 1);
+        assert_eq!(redrive_one(&queue, ns).await, Some(1));
+        assert_both_empty(&engine, router.as_ref(), ns);
 
-        let task_handle = queue
-            .redrive_dead_letters(ns, None, None, None)
-            .await
-            .unwrap()
-            .task_handle
-            .expect("unfiltered redrive starts move task");
+        // 3. Failed source delete followed by unfiltered StartMessageMoveTask
+        enqueue_dlq(&queue, ns, "target", "failed-del-unfiltered").await;
+        proxy.fail_next_source_delete.store(true, Ordering::SeqCst);
+        assert!(
+            queue
+                .redrive_dead_letters(ns, Some("target"), Some(1), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(queue_count(&engine, router.as_ref(), &dlq_name), 1);
+        assert_eq!(
+            queue_count(&engine, router.as_ref(), FUNCTION_ASYNC_QUEUE_NAME),
+            1
+        );
+        let task_handle = start_move(&queue, ns).await;
         wait_move_task_completed(
             &engine,
             &router.move_task_updated,
@@ -2017,231 +1781,26 @@ mod real_storage {
             1,
         )
         .await;
-        assert_empty(&engine, &router, &dlq_name);
-        let deliveries = queue.poll(10, 0, 30).await.unwrap();
-        assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].envelope.request_id, "failed-del-unfiltered");
-        queue.ack(&deliveries[0].receipt_handle).await.unwrap();
-        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
+        poll_one_and_ack(&queue, "failed-del-unfiltered").await;
+        assert_both_empty(&engine, router.as_ref(), ns);
         engine.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn external_move_claim_recovers_across_source_leader_promotion_during_held_destination_write()
      {
-        struct GatedMirroredPort {
-            inner: MirroredPort,
-            gate: Option<Arc<WriteGate>>,
-        }
-        impl KvDurabilityPort for GatedMirroredPort {
-            fn before_write(&self, scope_id: u64) -> Result<()> {
-                if let Some(ref gate) = self.gate {
-                    gate.before_write(scope_id)?;
-                }
-                self.inner.before_write(scope_id)
-            }
-            fn after_commit(&self, scope_id: u64, gen_num: u64) -> Result<()> {
-                if let Some(ref gate) = self.gate {
-                    gate.after_commit(scope_id, gen_num)?;
-                }
-                self.inner.after_commit(scope_id, gen_num)
-            }
-            fn commit_kv_ops(&self, scope_id: u64, encoded: &[u8]) -> Result<bool> {
-                self.inner.commit_kv_ops(scope_id, encoded)
-            }
-            fn commit_conditional_kv_ops(
-                &self,
-                scope_id: u64,
-                encoded: &[u8],
-            ) -> Result<contracts::storage::KvCommitStatus> {
-                self.inner.commit_conditional_kv_ops(scope_id, encoded)
-            }
-        }
-
-        struct GatedMirroredRouter {
-            shards: [Arc<MirroredShard>; 4],
-            active: Arc<std::sync::atomic::AtomicUsize>,
-            replica: usize,
-            dest_gate: Option<Arc<WriteGate>>,
-        }
-        impl SqsStoreRouter for GatedMirroredRouter {
-            fn open_queue_handles(
-                &self,
-                key: &[u8],
-            ) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
-                let key_str = std::str::from_utf8(key).unwrap();
-                let hash = queue_hash(key_str);
-                let shard = self.shards[usize::from(hash[0]) % self.shards.len()].clone();
-                let store = shard.replicas[self.replica].clone();
-                let gate = (key_str.split_once('#').unwrap().0
-                    == sqs::catalog::SqsCatalog::queue_pk(
-                        SYSTEM_QUEUE_NAMESPACE,
-                        FUNCTION_ASYNC_QUEUE_NAME,
-                    ))
-                .then(|| self.dest_gate.clone())
-                .flatten();
-                Ok((
-                    store,
-                    Arc::new(GatedMirroredPort {
-                        inner: MirroredPort {
-                            shard,
-                            active: self.active.clone(),
-                            replica: self.replica,
-                        },
-                        gate,
-                    }),
-                ))
-            }
-        }
-
-        struct FailoverRoutingSqs {
-            active_engine: Mutex<Arc<SqsEngine>>,
-            captured_receipt: Mutex<Option<String>>,
-            release_results: Mutex<Vec<bool>>,
-        }
-        impl FailoverRoutingSqs {
-            fn current(&self) -> Arc<SqsEngine> {
-                self.active_engine.lock().clone()
-            }
-        }
-        impl SqsPort for FailoverRoutingSqs {
-            fn create_queue<'a>(
-                &'a self,
-                req: &'a CreateQueueReq,
-            ) -> SqsFuture<'a, CreateQueueResp> {
-                Box::pin(async move { self.current().create_queue(req).await })
-            }
-            fn get_queue_url<'a>(
-                &'a self,
-                req: &'a GetQueueUrlReq,
-            ) -> SqsFuture<'a, GetQueueUrlResp> {
-                Box::pin(async move { self.current().get_queue_url(req).await })
-            }
-            fn set_queue_attributes<'a>(
-                &'a self,
-                req: &'a SetQueueAttributesReq,
-            ) -> SqsFuture<'a, ()> {
-                Box::pin(async move { self.current().set_queue_attributes(req).await })
-            }
-            fn send_message<'a>(
-                &'a self,
-                req: &'a SendMessageReq,
-            ) -> SqsFuture<'a, SendMessageResp> {
-                Box::pin(async move { self.current().send_message(req).await })
-            }
-            fn send_redriven_message<'a>(
-                &'a self,
-                req: &'a SendRedrivenMessageReq,
-            ) -> SqsFuture<'a, ()> {
-                Box::pin(async move { self.current().send_redriven_message(req).await })
-            }
-            fn receive_message<'a>(
-                &'a self,
-                req: &'a ReceiveMessageReq,
-            ) -> SqsFuture<'a, ReceiveMessageResp> {
-                Box::pin(async move { self.current().receive_message(req).await })
-            }
-            fn peek_messages<'a>(
-                &'a self,
-                req: &'a PeekMessagesReq,
-            ) -> SqsFuture<'a, PeekMessagesResp> {
-                Box::pin(async move { self.current().peek_messages(req).await })
-            }
-            fn claim_message_by_cursor<'a>(
-                &'a self,
-                req: &'a ClaimMessageByCursorReq,
-            ) -> SqsFuture<'a, ClaimMessageByCursorResp> {
-                Box::pin(async move {
-                    let resp = self.current().claim_message_by_cursor(req).await?;
-                    if let Some(ref msg) = resp.message {
-                        *self.captured_receipt.lock() = Some(msg.receipt_handle.clone());
-                    }
-                    Ok(resp)
-                })
-            }
-            fn delete_message<'a>(&'a self, req: &'a DeleteMessageReq) -> SqsFuture<'a, ()> {
-                Box::pin(async move { self.current().delete_message(req).await })
-            }
-            fn change_message_visibility<'a>(
-                &'a self,
-                req: &'a ChangeMessageVisibilityReq,
-            ) -> SqsFuture<'a, ()> {
-                Box::pin(async move {
-                    let res = self.current().change_message_visibility(req).await;
-                    if req.visibility_timeout == 0 {
-                        self.release_results.lock().push(res.is_ok());
-                    }
-                    res
-                })
-            }
-            fn start_message_move_task<'a>(
-                &'a self,
-                req: &'a StartMessageMoveTaskReq,
-            ) -> SqsFuture<'a, StartMessageMoveTaskResp> {
-                Box::pin(async move { self.current().start_message_move_task(req).await })
-            }
-            contracts::reject_sqs_management!();
-        }
-
         let dir = tempfile::tempdir().unwrap();
-        let open_store = |name: &str| {
-            Arc::new(
-                Store::new(
-                    Group::create_image(dir.path().join(name), 32 << 20).unwrap(),
-                    Limits::default(),
-                )
-                .unwrap(),
-            )
-        };
-        let shards = std::array::from_fn(|shard| {
-            Arc::new(MirroredShard {
-                replicas: std::array::from_fn(|replica| {
-                    open_store(&format!("claim-shard-{shard}-replica-{replica}.img"))
-                }),
-                order: Mutex::new(()),
-            })
-        });
-        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cluster = MirroredCluster::open(dir.path(), "claim", 8_000_000);
         let dest_gate = Arc::new(WriteGate::default());
-        let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
-        let catalog = Arc::new(TableEngine::new(open_store("catalog.img"), slab.clone()));
-        let move_task_updated = Arc::new(tokio::sync::Notify::new());
-        let observed_catalog = notifying_table(catalog.clone(), move_task_updated.clone());
-        let clock = ManualClock::arc(8_000_000);
-        let engine_for = |replica, gate: Option<Arc<WriteGate>>| {
-            SqsEngine::open_with_router_and_clock(
-                Arc::new(GatedMirroredRouter {
-                    shards: shards.clone(),
-                    active: active.clone(),
-                    replica,
-                    dest_gate: gate,
-                }),
-                slab.clone(),
-                observed_catalog.clone(),
-                catalog.clone(),
-                SqsConfig::default(),
-                clock.clone(),
-            )
-        };
-
-        let primary = engine_for(0, Some(dest_gate.clone()));
-        let routing = Arc::new(FailoverRoutingSqs {
-            active_engine: Mutex::new(primary.clone()),
-            captured_receipt: Mutex::new(None),
-            release_results: Mutex::new(Vec::new()),
-        });
+        let primary = cluster.engine(0, Some(dest_gate.clone()));
+        let routing = SqsTestProxy::new(primary.clone());
         let queue = SqsAsyncInvocationQueue::ensure(routing.clone(), REGION)
             .await
             .unwrap();
         let ns = "claim-failover";
         let (dlq_url, dlq_arn) = queue.ensure_account_dlq(ns).await.unwrap();
-        queue
-            .enqueue_dead_letter(ns, failed(ns, "target", "promoted-claim"))
-            .await
-            .unwrap();
+        enqueue_dlq(&queue, ns, "target", "promoted-claim").await;
 
-        // 1. Hold destination write and arm rejection; claim commits on primary (replica 0) and
-        //    replicates to replica 1 before blocking at the destination write gate.
         let (entered, release) = dest_gate.hold_next();
         dest_gate.reject_once.store(true, Ordering::SeqCst);
         let held_queue = queue.clone();
@@ -2257,112 +1816,56 @@ mod real_storage {
             .clone()
             .expect("source claim receipt captured before destination write");
 
-        // 2. Promote source leader from replica 0 to replica 1 while the destination write is held.
-        active.store(1, Ordering::SeqCst);
-        let promoted = engine_for(1, None);
+        cluster.active.store(1, Ordering::SeqCst);
+        let promoted = cluster.engine(1, None);
         *routing.active_engine.lock() = promoted.clone();
 
-        // 3. Promoted source leader must recover the pending external claim as Inflight (not
-        //    Delayed) with its persisted fenced receipt generation, allowing renewal to succeed.
-        let attrs = promoted
-            .get_queue_attributes(&GetQueueAttributesReq {
-                queue_url: dlq_url.clone(),
-                attribute_names: vec!["All".into()],
-            })
-            .await
-            .unwrap()
-            .attributes;
-        assert_eq!(attrs["ApproximateNumberOfMessages"], "0");
-        assert_eq!(attrs["ApproximateNumberOfMessagesNotVisible"], "1");
-        assert_eq!(attrs["ApproximateNumberOfMessagesDelayed"], "0");
+        let attrs = queue_attrs(&promoted, &dlq_url).await;
+        assert_eq!(
+            (
+                attrs["ApproximateNumberOfMessages"].as_str(),
+                attrs["ApproximateNumberOfMessagesNotVisible"].as_str(),
+                attrs["ApproximateNumberOfMessagesDelayed"].as_str(),
+            ),
+            ("0", "1", "0")
+        );
 
-        clock.advance_ms(15_000);
+        cluster.clock.advance_ms(15_000);
         promoted
             .change_message_visibility(&ChangeMessageVisibilityReq {
                 execution: None,
-                queue_url: dlq_url.clone(),
-                receipt_handle: claimed_receipt.clone(),
+                queue_url: dlq_url,
+                receipt_handle: claimed_receipt,
                 visibility_timeout: 30,
             })
             .await
             .expect("renewing recovered external claim on promoted leader must succeed");
-
-        // Advancing past the original 30s deadline (now +35s < renewed +45s) keeps claim active.
-        clock.advance_ms(20_000);
+        cluster.clock.advance_ms(20_000);
         promoted.drive_wheel_once();
 
-        // 4. An unfiltered StartMessageMoveTask on the promoted source leader must stay RUNNING
-        //    and wait for the recovered external claim instead of completing early.
-        let task_handle = queue
-            .redrive_dead_letters(ns, None, None, None)
-            .await
-            .unwrap()
-            .task_handle
-            .expect("unfiltered redrive starts move task");
-        // Retained: execute_move_loop parks on private QueueRuntime::waiters without an external hook.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let tasks = promoted
-            .list_message_move_tasks(&ListMessageMoveTasksReq {
-                source_arn: dlq_arn.clone(),
-                max_results: Some(10),
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            tasks
-                .results
-                .iter()
-                .find(|t| t.task_handle.as_deref() == Some(task_handle.as_str()))
-                .expect("move task listed")
-                .status,
-            "RUNNING",
-            "unfiltered move task on promoted leader must wait for recovered external claim"
-        );
+        let task_handle = start_move(&queue, ns).await;
+        assert_move_task_running(&promoted, &dlq_arn, &task_handle).await;
 
-        // 5. Release the held destination write (which rejects it): filtered redrive releases the
-        //    recovered claim on the promoted source leader, waking the waiting move task to move
-        //    the message once.
         release.send(()).unwrap();
         assert!(held_redrive.await.unwrap().is_err());
-        assert_eq!(
-            *routing.release_results.lock(),
-            vec![true],
-            "releasing recovered claim on promoted leader after destination rejection must succeed"
-        );
+        assert_eq!(*routing.release_results.lock(), vec![true]);
 
-        wait_move_task_completed(&promoted, &move_task_updated, &dlq_arn, &task_handle, 1).await;
-
-        let deliveries = queue.poll(10, 0, 30).await.unwrap();
-        assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].envelope.request_id, "promoted-claim");
-        queue.ack(&deliveries[0].receipt_handle).await.unwrap();
-
-        // 6. Exact zero-residual check across both replicas for both source DLQ and destination.
-        for replica in 0..2 {
-            let router = MirroredRouter {
-                shards: shards.clone(),
-                active: active.clone(),
-                replica,
-            };
-            for name in [
+        wait_move_task_completed(
+            &promoted,
+            &cluster.move_task_updated,
+            &dlq_arn,
+            &task_handle,
+            1,
+        )
+        .await;
+        poll_one_and_ack(&queue, "promoted-claim").await;
+        cluster.assert_all_empty(
+            &promoted,
+            &[
                 FUNCTION_ASYNC_QUEUE_NAME,
                 &function_account_dlq_queue_name(ns),
-            ] {
-                let pk = sqs::catalog::SqsCatalog::queue_pk(SYSTEM_QUEUE_NAMESPACE, name);
-                let pk = promoted.queue_storage_key(&pk).unwrap();
-                let (store, _) = router.open_queue_handles(pk.as_bytes()).unwrap();
-                let durable = CellDurableStore::new(store, slab.clone());
-                let mut count = 0;
-                durable
-                    .visit_queue_messages(&queue_hash(&pk), |_| {
-                        count += 1;
-                        Ok(())
-                    })
-                    .unwrap();
-                assert_eq!(count, 0, "replica {replica}, queue {name}");
-            }
-        }
-
+            ],
+        );
         primary.shutdown().await;
         promoted.shutdown().await;
     }

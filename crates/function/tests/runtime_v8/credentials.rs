@@ -1,11 +1,11 @@
 use super::support::{
-    DENIED_ROLE, GOOD_ROLE, IdVaultSessions, MockBridge, authority, credentials, request,
-    sandbox_worker, value,
+    DENIED_ROLE, GOOD_ROLE, IdVaultSessions, authority, credentials, request, runtime_with_assumer,
+    value,
 };
 use function::{
     FunctionError,
-    ports::{FunctionRuntime, RuntimePolicyConfig},
-    runtime::{ExecutionCredentialCache, RoleAssumer, V8FunctionRuntime},
+    ports::FunctionRuntime,
+    runtime::{ExecutionCredentialCache, RoleAssumer},
 };
 use model::time::now_secs;
 use std::{
@@ -19,14 +19,7 @@ use std::{
 #[tokio::test]
 async fn real_authority_caches_trusted_role_and_rejects_untrusted_role() {
     let authority = authority().await;
-    let runtime = V8FunctionRuntime::new(
-        "us-east-1".into(),
-        RuntimePolicyConfig::default(),
-        Arc::new(IdVaultSessions(authority.clone())),
-        Arc::new(MockBridge::default()),
-        sandbox_worker(),
-    )
-    .unwrap();
+    let (runtime, _) = runtime_with_assumer(Arc::new(IdVaultSessions(authority.clone())));
     let req = request(
         r#"exports.handler = () => ({access: process.env.AWS_ACCESS_KEY_ID, token: !!process.env.AWS_SESSION_TOKEN, secret: !!process.env.AWS_SECRET_ACCESS_KEY});"#,
     );
@@ -211,14 +204,7 @@ impl RoleAssumer for CountingAssumer {
 #[tokio::test]
 async fn every_qualifier_of_a_function_shares_one_session() {
     let assumer = CountingAssumer::new(3600);
-    let runtime = V8FunctionRuntime::new(
-        "us-east-1".into(),
-        RuntimePolicyConfig::default(),
-        assumer.clone(),
-        Arc::new(MockBridge::default()),
-        sandbox_worker(),
-    )
-    .unwrap();
+    let (runtime, _) = runtime_with_assumer(assumer.clone());
     let unqualified = "arn:aws:lambda:us-east-1:000000000000:function:my-function";
     for qualifier in ["", ":$LATEST", ":1", ":alias-a", ":alias-b"] {
         let mut req = request("exports.handler = () => process.env.AWS_ACCESS_KEY_ID;");

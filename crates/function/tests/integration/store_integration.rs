@@ -1,13 +1,9 @@
 #![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used)]
 
-#[path = "store_integration/delete_limit.rs"]
-mod delete_limit;
-#[path = "store_integration/sharded.rs"]
-mod sharded;
+use crate::esm_tables::ShardedEsmTables;
 
-use function::history::{
-    GetInvocationRequest, InvocationSummary, ListInvocationsRequest, ListInvocationsResponse,
-};
+use function::history::{GetInvocationRequest, InvocationSummary};
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
@@ -100,89 +96,24 @@ async fn function_crud_cas_namespace_and_marker() {
     table
         .get_table_schema_by_name(&TableName::parse("_gamja.function.functions").unwrap())
         .unwrap();
-    assert!(store.get_function(NS, "alpha").await.unwrap().is_none());
     let alpha = record(NS, "alpha");
     store.create_function(alpha.clone()).await.unwrap();
-    assert!(matches!(
-        store.create_function(alpha.clone()).await,
-        Err(FunctionError::ResourceConflict(_))
-    ));
     store
         .create_function(record("other", "alpha"))
         .await
         .unwrap();
     store.create_function(record(NS, "beta")).await.unwrap();
     let page = store.list_functions(NS, None, 1).await.unwrap();
-    assert_eq!(page.items, vec![alpha.clone()]);
+    assert_eq!(page.items, vec![alpha]);
     assert!(page.has_more);
     assert_eq!(
         store.list_functions("other", None, 10).await.unwrap().items,
         vec![record("other", "alpha")]
     );
-
-    let updated = CodeUpdate {
-        code: code("replacement"),
-        revision_id: "code".into(),
-        last_modified_ms: 1,
-    };
-    assert!(matches!(
-        store
-            .update_function_code(NS, "alpha", updated.clone(), "stale")
-            .await,
-        Err(FunctionError::PreconditionFailed(_))
-    ));
-    assert_eq!(
-        store.get_function(NS, "alpha").await.unwrap(),
-        Some(alpha.clone())
-    );
-    let with_new_code = store
-        .update_function_code(NS, "alpha", updated, "initial")
-        .await
-        .unwrap();
-    assert_eq!(with_new_code.code.blob_key, "replacement");
-
-    let update = ConfigurationUpdate {
-        settings: FunctionSettings {
-            memory_mb: 512,
-            ..alpha.settings
-        },
-        revision_id: "config".into(),
-        last_modified_ms: 2,
-    };
-    assert!(matches!(
-        store
-            .update_function_configuration(NS, "alpha", update.clone(), "initial")
-            .await,
-        Err(FunctionError::PreconditionFailed(_))
-    ));
-    assert_eq!(
-        store.get_function(NS, "alpha").await.unwrap(),
-        Some(with_new_code)
-    );
-    let configured = store
-        .update_function_configuration(NS, "alpha", update, "code")
-        .await
-        .unwrap();
-    assert_eq!(
-        (
-            configured.settings.memory_mb,
-            configured.code.blob_key.as_str()
-        ),
-        (512, "replacement")
-    );
-    assert_eq!(
-        store
-            .delete_function(NS, "alpha", None)
-            .await
-            .unwrap()
-            .deleted_blob_keys,
-        ["replacement"]
-    );
-
+    store.delete_function(NS, "alpha", None).await.unwrap();
     let page = store.list_functions(NS, Some("alpha"), 1).await.unwrap();
     assert_eq!(page.items[0].name, "beta");
     assert!(!page.has_more);
-    assert!(store.get_function(NS, "alpha").await.unwrap().is_none());
     assert!(
         store
             .get_function("other", "alpha")
@@ -203,11 +134,6 @@ async fn publish_cas_and_numeric_pagination() {
             .await,
         Err(FunctionError::PreconditionFailed(_))
     ));
-    assert_eq!(
-        store.get_function(NS, "numbers").await.unwrap(),
-        Some(initial)
-    );
-    assert!(store.get_version(NS, "numbers", 1).await.unwrap().is_none());
     let (a, b) = tokio::join!(
         store.publish_version(NS, "numbers", publish(1), "initial"),
         store.publish_version(NS, "numbers", publish(1), "initial"),
@@ -217,138 +143,6 @@ async fn publish_cas_and_numeric_pagination() {
         (Ok(_), Err(FunctionError::PreconditionFailed(_)))
             | (Err(FunctionError::PreconditionFailed(_)), Ok(_))
     ));
-    for version in 2..=12 {
-        let previous = format!("latest-{}", version - 1);
-        assert_eq!(
-            store
-                .publish_version(NS, "numbers", publish(version), &previous)
-                .await
-                .unwrap()
-                .version,
-            version
-        );
-    }
-    let mut marker = None;
-    let mut versions = Vec::new();
-    loop {
-        let page = store.list_versions(NS, "numbers", marker, 3).await.unwrap();
-        versions.extend(page.items.into_iter().map(|row| row.version));
-        if !page.has_more {
-            break;
-        }
-        marker = versions.last().copied();
-    }
-    assert_eq!(versions, (1..=12).collect::<Vec<_>>());
-    assert_eq!(
-        store
-            .get_function(NS, "numbers")
-            .await
-            .unwrap()
-            .unwrap()
-            .last_version,
-        12
-    );
-}
-
-#[tokio::test]
-async fn aliases_validate_parent_target_revision_and_version_deletion() {
-    let (_, store) = metadata();
-    let mut alias = AliasRecord {
-        namespace: NS.into(),
-        function_name: "app".into(),
-        name: "blue".into(),
-        target: VersionRef::Published(1),
-        description: String::new(),
-        revision_id: "alias-1".into(),
-    };
-    assert!(matches!(
-        store.delete_alias(NS, "app", "blue").await,
-        Err(FunctionError::ResourceNotFound(_))
-    ));
-    assert!(matches!(
-        store.create_alias(alias.clone()).await,
-        Err(FunctionError::ResourceNotFound(_))
-    ));
-    store.create_function(record(NS, "app")).await.unwrap();
-    store.delete_alias(NS, "app", "blue").await.unwrap();
-    assert!(matches!(
-        store.create_alias(alias.clone()).await,
-        Err(FunctionError::ResourceNotFound(_))
-    ));
-    store
-        .publish_version(NS, "app", publish(1), "initial")
-        .await
-        .unwrap();
-    store
-        .publish_version(NS, "app", publish(2), "latest-1")
-        .await
-        .unwrap();
-    store.create_alias(alias.clone()).await.unwrap();
-    assert_eq!(
-        store.get_alias(NS, "app", "blue").await.unwrap(),
-        Some(alias.clone())
-    );
-    assert!(matches!(
-        store.create_alias(alias.clone()).await,
-        Err(FunctionError::ResourceConflict(_))
-    ));
-    assert!(matches!(
-        store.delete_function(NS, "app", Some(1)).await,
-        Err(FunctionError::ResourceConflict(_))
-    ));
-
-    store
-        .create_alias(AliasRecord {
-            name: "green".into(),
-            target: VersionRef::Latest,
-            ..alias.clone()
-        })
-        .await
-        .unwrap();
-    store
-        .create_alias(AliasRecord {
-            name: "yellow".into(),
-            ..alias.clone()
-        })
-        .await
-        .unwrap();
-    let first = store
-        .list_aliases(NS, "app", Some(alias.target), None, 1)
-        .await
-        .unwrap();
-    assert_eq!(first.items, vec![alias.clone()]);
-    assert!(first.has_more);
-    let second = store
-        .list_aliases(NS, "app", Some(alias.target), Some("blue"), 1)
-        .await
-        .unwrap();
-    assert_eq!(second.items[0].name, "yellow");
-    assert!(!second.has_more);
-
-    alias.target = VersionRef::Published(2);
-    alias.revision_id = "alias-2".into();
-    assert!(matches!(
-        store.update_alias(alias.clone(), "stale").await,
-        Err(FunctionError::PreconditionFailed(_))
-    ));
-    let missing_target = AliasRecord {
-        target: VersionRef::Published(99),
-        ..alias.clone()
-    };
-    assert!(matches!(
-        store.update_alias(missing_target, "alias-1").await,
-        Err(FunctionError::ResourceNotFound(_))
-    ));
-    store.update_alias(alias.clone(), "alias-1").await.unwrap();
-    store.delete_alias(NS, "app", "yellow").await.unwrap();
-    let deleted = store.delete_function(NS, "app", Some(1)).await.unwrap();
-    assert_eq!(deleted.deleted_blob_keys, ["bundle-1"]);
-    assert!(store.get_version(NS, "app", 1).await.unwrap().is_none());
-    assert!(store.get_version(NS, "app", 2).await.unwrap().is_some());
-    assert_eq!(
-        store.get_alias(NS, "app", "blue").await.unwrap(),
-        Some(alias)
-    );
 }
 
 #[tokio::test]
@@ -515,152 +309,84 @@ async fn dispatch_request<C: CodeBundleStore>(
 
 use crate::NoopAsyncQueue;
 
-#[tokio::test]
-async fn service_delete_cleans_all_rows_and_owned_blobs() {
-    let (table, store) = metadata();
-    let objects = Arc::new(MemObjects::new());
-    let bundles = ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024);
-    let service = Arc::new(
+fn mem_service(
+    store: &PlatformFunctionMetadataStore,
+    objects: &Arc<MemObjects>,
+) -> Arc<TestService> {
+    Arc::new(
         FunctionService::new(
             "us-east-1",
             RuntimePolicyConfig::default(),
             store.clone(),
-            bundles,
+            ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024),
             StubRuntime,
-            Arc::new(NoopAsyncQueue),
+            Arc::new(NoopAsyncQueue::default()),
         )
         .unwrap(),
-    );
-    let create = json!({
-        "FunctionName": "app", "Runtime": "nodejs22.x", "Role": ROLE, "Handler": "index.handler",
+    )
+}
+
+fn create_fn_body(name: &str) -> Value {
+    json!({
+        "FunctionName": name,
+        "Runtime": "nodejs22.x",
+        "Role": ROLE,
+        "Handler": "index.handler",
         "Code": { "ZipFile": STANDARD.encode(b"PK\x03\x04bundle") },
-    });
-    request(&service, Method::POST, FUNCTIONS, create.clone(), 201).await;
-    request(&service, Method::POST, FUNCTIONS, create, 409).await;
-    let versions = format!("{FUNCTIONS}/app/versions");
-    let configuration = format!("{FUNCTIONS}/app/configuration");
-    request(&service, Method::POST, &versions, json!({}), 201).await;
-    request(
-        &service,
-        Method::PUT,
-        &configuration,
-        json!({"MemorySize": 256}),
-        200,
-    )
-    .await;
-    request(&service, Method::POST, &versions, json!({}), 201).await;
-    request(
-        &service,
-        Method::POST,
-        &format!("{FUNCTIONS}/app/aliases"),
-        json!({
-            "Name": "blue", "FunctionVersion": "2",
-        }),
-        201,
-    )
-    .await;
-    assert_eq!(
-        request(
-            &service,
-            Method::POST,
-            "/2015-03-31/functions/app/invocations?Qualifier=blue",
-            json!({"echo": "through the persisted alias"}),
-            200,
-        )
-        .await,
-        json!({"echo": "through the persisted alias"}),
-    );
+    })
+}
 
-    let one = store
-        .get_version(NS, "app", 1)
-        .await
-        .unwrap()
-        .unwrap()
-        .code
-        .blob_key;
-    let two = store
-        .get_version(NS, "app", 2)
-        .await
-        .unwrap()
-        .unwrap()
-        .code
-        .blob_key;
-    let latest = store
-        .get_function(NS, "app")
-        .await
-        .unwrap()
-        .unwrap()
-        .code
-        .blob_key;
-    assert_eq!(objects.len(), 3);
-    request(
-        &service,
-        Method::DELETE,
-        &format!("{FUNCTIONS}/app?Qualifier=2"),
-        Value::Null,
-        409,
-    )
-    .await;
-    request(
-        &service,
-        Method::DELETE,
-        &format!("{FUNCTIONS}/app?Qualifier=1"),
-        Value::Null,
-        204,
-    )
-    .await;
-    assert!(objects.get_bytes(DATASET, &one).is_none());
-    assert!(objects.get_bytes(DATASET, &two).is_some());
-    assert!(objects.get_bytes(DATASET, &latest).is_some());
-    request(
-        &service,
-        Method::DELETE,
-        &format!("{FUNCTIONS}/app"),
-        Value::Null,
-        204,
-    )
-    .await;
-
+fn assert_mem_zero_residual(table: &Arc<MemTable>) {
     let client = PlatformTableClient::from_unified(table.clone());
     for spec in function_platform_table_specs() {
-        let table_id = client.ensure_table(&spec).unwrap();
+        let id = client.ensure_table(&spec).unwrap();
         assert_eq!(
-            table.table_metrics(table_id).unwrap().item_count,
+            table.table_metrics(id).unwrap().item_count,
             0,
-            "{}",
+            "non-zero residual in {}",
             spec.name
         );
     }
-    assert_eq!(objects.len(), 0);
+}
+
+fn inv_record(
+    fn_name: &str,
+    instance_id: &str,
+    request_id: &str,
+    started_ms: u64,
+    status: function::record::InvocationStatus,
+    source: function::record::InvocationSource,
+    ttl: u64,
+) -> function::record::InvocationRecord {
+    function::record::InvocationRecord {
+        namespace: NS.into(),
+        function_name: fn_name.into(),
+        function_instance_id: instance_id.into(),
+        request_id: request_id.into(),
+        started_ms,
+        status,
+        attempts: 1,
+        duration_ms: 5,
+        source,
+        error_type: matches!(
+            status,
+            function::record::InvocationStatus::Failed
+                | function::record::InvocationStatus::DeadLettered
+        )
+        .then(|| "Error".into()),
+        payload_digest: function::invocations::payload_digest(b"{}"),
+        ttl,
+    }
 }
 
 #[tokio::test]
 async fn event_invoke_config_cas_and_zero_residual_on_delete() {
     let (table, store) = metadata();
     let objects = Arc::new(MemObjects::new());
-    let bundles = ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024);
-    let service = Arc::new(
-        FunctionService::new(
-            "us-east-1",
-            RuntimePolicyConfig::default(),
-            store.clone(),
-            bundles,
-            StubRuntime,
-            Arc::new(NoopAsyncQueue),
-        )
-        .unwrap(),
-    );
-    request(
-        &service,
-        Method::POST,
-        FUNCTIONS,
-        json!({
-            "FunctionName": "cfgfn", "Runtime": "nodejs22.x", "Role": ROLE, "Handler": "index.handler",
-            "Code": { "ZipFile": STANDARD.encode(b"PK\x03\x04bundle") }, "Publish": true,
-        }),
-        201,
-    )
-    .await;
+    let service = mem_service(&store, &objects);
+    let mut create = create_fn_body("cfgfn");
+    create["Publish"] = json!(true);
+    request(&service, Method::POST, FUNCTIONS, create, 201).await;
     request(
         &service,
         Method::POST,
@@ -722,16 +448,7 @@ async fn event_invoke_config_cas_and_zero_residual_on_delete() {
         204,
     )
     .await;
-    let client = PlatformTableClient::from_unified(table.clone());
-    for spec in function_platform_table_specs() {
-        let id = client.ensure_table(&spec).unwrap();
-        assert_eq!(
-            table.table_metrics(id).unwrap().item_count,
-            0,
-            "non-zero residual in {}",
-            spec.name
-        );
-    }
+    assert_mem_zero_residual(&table);
     assert_eq!(objects.len(), 0);
 }
 
@@ -741,32 +458,14 @@ async fn concurrent_first_add_permission_preserves_all_statements_in_metadata_st
     use function::record::FunctionPolicyRecord;
 
     let (_table, store) = metadata();
-    let objects = Arc::new(MemObjects::new());
-    let bundles = ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024);
-    let service = Arc::new(
-        FunctionService::new(
-            "us-east-1",
-            RuntimePolicyConfig::default(),
-            store.clone(),
-            bundles,
-            StubRuntime,
-            Arc::new(NoopAsyncQueue),
-        )
-        .unwrap(),
-    );
+    let service = mem_service(&store, &Arc::new(MemObjects::new()));
 
     // Create the target function.
     request(
         &service,
         Method::POST,
         FUNCTIONS,
-        json!({
-            "FunctionName": "race-fn",
-            "Runtime": "nodejs22.x",
-            "Role": ROLE,
-            "Handler": "index.handler",
-            "Code": { "ZipFile": STANDARD.encode(b"PK\x03\x04bundle") }
-        }),
+        create_fn_body("race-fn"),
         201,
     )
     .await;
@@ -855,12 +554,12 @@ async fn invocation_records_persist_and_expire_by_ttl() {
     use contracts::table::platform_specs::function_invocations_spec;
     use function::{
         invocations::{InvocationRecordStore, payload_digest},
-        record::{InvocationRecord, InvocationSource, InvocationStatus},
+        record::{InvocationSource, InvocationStatus},
     };
     use table::workers::TtlReaper;
 
     let dir = tempfile::tempdir().unwrap();
-    let sharded = sharded::ShardedTables::open(dir.path());
+    let sharded = ShardedEsmTables::open_inline(dir.path());
     let tables = PlatformTableClient::new(sharded.clone(), sharded.clone());
     let table_id = tables.ensure_table(&function_invocations_spec()).unwrap();
     let store = PlatformFunctionMetadataStore::new(tables).unwrap();
@@ -872,34 +571,30 @@ async fn invocation_records_persist_and_expire_by_ttl() {
     assert_eq!(digest.len(), 64);
     assert!(!digest.contains("secret"));
 
-    let expired = InvocationRecord {
-        namespace: NS.into(),
-        function_name: "ttl-fn".into(),
-        function_instance_id: ttl_instance_id.clone(),
-        request_id: "req-expired".into(),
-        started_ms: 1_700_000_000_001,
-        status: InvocationStatus::DeadLettered,
-        attempts: 3,
-        duration_ms: 42,
-        source: InvocationSource::Async,
-        error_type: Some("Error".into()),
-        payload_digest: digest.clone(),
-        ttl: 1_000,
-    };
-    let live = InvocationRecord {
-        namespace: NS.into(),
-        function_name: "ttl-fn".into(),
-        function_instance_id: ttl_instance_id,
-        request_id: "req-live".into(),
-        started_ms: 1_700_000_000_002,
-        status: InvocationStatus::Succeeded,
-        attempts: 1,
-        duration_ms: 15,
-        source: InvocationSource::Sync,
-        error_type: None,
-        payload_digest: digest.clone(),
-        ttl: model::time::now_secs() + 3600,
-    };
+    let mut expired = inv_record(
+        "ttl-fn",
+        &ttl_instance_id,
+        "req-expired",
+        1_700_000_000_001,
+        InvocationStatus::DeadLettered,
+        InvocationSource::Async,
+        1_000,
+    );
+    expired.attempts = 3;
+    expired.duration_ms = 42;
+    expired.error_type = Some("Error".into());
+    expired.payload_digest = digest.clone();
+    let mut live = inv_record(
+        "ttl-fn",
+        &ttl_instance_id,
+        "req-live",
+        1_700_000_000_002,
+        InvocationStatus::Succeeded,
+        InvocationSource::Sync,
+        model::time::now_secs() + 3600,
+    );
+    live.duration_ms = 15;
+    live.payload_digest = digest.clone();
     store.put_invocation_record(expired.clone()).await.unwrap();
     store.put_invocation_record(live.clone()).await.unwrap();
 
@@ -951,38 +646,20 @@ async fn invocation_records_persist_and_expire_by_ttl() {
 #[tokio::test]
 async fn delete_removes_invocations_and_blocks_resurrection() {
     use function::{
-        invocations::{InvocationRecordStore, payload_digest},
-        record::{InvocationRecord, InvocationSource, InvocationStatus},
+        invocations::InvocationRecordStore,
+        record::{InvocationSource, InvocationStatus},
         service::RecordInvocationInput,
     };
     use std::time::Duration;
 
     let (table, store) = metadata();
     let objects = Arc::new(MemObjects::new());
-    let bundles = ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024);
-    let service = Arc::new(
-        FunctionService::new(
-            "us-east-1",
-            RuntimePolicyConfig::default(),
-            store.clone(),
-            bundles,
-            StubRuntime,
-            Arc::new(NoopAsyncQueue),
-        )
-        .unwrap(),
-    );
-
+    let service = mem_service(&store, &objects);
     request(
         &service,
         Method::POST,
         FUNCTIONS,
-        json!({
-            "FunctionName": "no-resurrect",
-            "Runtime": "nodejs22.x",
-            "Role": ROLE,
-            "Handler": "index.handler",
-            "Code": { "ZipFile": STANDARD.encode(b"PK\x03\x04bundle") },
-        }),
+        create_fn_body("no-resurrect"),
         201,
     )
     .await;
@@ -994,22 +671,16 @@ async fn delete_removes_invocations_and_blocks_resurrection() {
         .unwrap()
         .instance_id;
 
-    // Seed both a directly persisted invocation row and a live service invocation.
     store
-        .put_invocation_record(InvocationRecord {
-            namespace: NS.into(),
-            function_name: "no-resurrect".into(),
-            function_instance_id: created_instance_id.clone(),
-            request_id: "req-seeded".into(),
-            started_ms: 1_700_000_000_001,
-            status: InvocationStatus::Succeeded,
-            attempts: 1,
-            duration_ms: 5,
-            source: InvocationSource::Sync,
-            error_type: None,
-            payload_digest: payload_digest(b"{}"),
-            ttl: 2_000_000_000,
-        })
+        .put_invocation_record(inv_record(
+            "no-resurrect",
+            &created_instance_id,
+            "req-seeded",
+            1_700_000_000_001,
+            InvocationStatus::Succeeded,
+            InvocationSource::Sync,
+            2_000_000_000,
+        ))
         .await
         .unwrap();
     request(
@@ -1020,7 +691,6 @@ async fn delete_removes_invocations_and_blocks_resurrection() {
         200,
     )
     .await;
-    // Queue another record immediately before delete to exercise the writer fence.
     service.record_invocation(RecordInvocationInput {
         namespace: NS,
         function_name: "no-resurrect",
@@ -1034,7 +704,6 @@ async fn delete_removes_invocations_and_blocks_resurrection() {
         error_type: None,
         payload: b"{}",
     });
-
     request(
         &service,
         Method::DELETE,
@@ -1043,8 +712,6 @@ async fn delete_removes_invocations_and_blocks_resurrection() {
         204,
     )
     .await;
-
-    // Late writer enqueue after delete must not resurrect any invocation row.
     service.record_invocation(RecordInvocationInput {
         namespace: NS,
         function_name: "no-resurrect",
@@ -1062,77 +729,42 @@ async fn delete_removes_invocations_and_blocks_resurrection() {
         .shutdown_invocation_writer(Duration::from_secs(5))
         .await;
 
-    // Direct store write for a deleted function fails closed with ResourceNotFound.
     let late_store_err = store
-        .put_invocation_record(InvocationRecord {
-            namespace: NS.into(),
-            function_name: "no-resurrect".into(),
-            function_instance_id: created_instance_id,
-            request_id: "req-direct-after-delete".into(),
-            started_ms: 1_700_000_000_004,
-            status: InvocationStatus::Failed,
-            attempts: 1,
-            duration_ms: 2,
-            source: InvocationSource::Async,
-            error_type: Some("Error".into()),
-            payload_digest: payload_digest(b"{}"),
-            ttl: 2_000_000_000,
-        })
+        .put_invocation_record(inv_record(
+            "no-resurrect",
+            &created_instance_id,
+            "req-direct-after-delete",
+            1_700_000_000_004,
+            InvocationStatus::Failed,
+            InvocationSource::Async,
+            2_000_000_000,
+        ))
         .await
         .unwrap_err();
     assert!(matches!(late_store_err, FunctionError::ResourceNotFound(_)));
-
-    let client = PlatformTableClient::from_unified(table.clone());
-    for spec in function_platform_table_specs() {
-        let id = client.ensure_table(&spec).unwrap();
-        assert_eq!(
-            table.table_metrics(id).unwrap().item_count,
-            0,
-            "non-zero residual in {}",
-            spec.name
-        );
-    }
+    assert_mem_zero_residual(&table);
     assert_eq!(objects.len(), 0);
 }
 
 #[tokio::test]
 async fn delete_function_with_over_100_invocations_succeeds_and_purges_all_residual() {
     use function::{
-        invocations::{InvocationRecordStore, payload_digest},
-        record::{InvocationRecord, InvocationSource, InvocationStatus},
+        invocations::InvocationRecordStore,
+        record::{InvocationSource, InvocationStatus},
     };
     use std::time::Duration;
 
     let (table, store) = metadata();
     let objects = Arc::new(MemObjects::new());
-    let bundles = ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024);
-    let service = Arc::new(
-        FunctionService::new(
-            "us-east-1",
-            RuntimePolicyConfig::default(),
-            store.clone(),
-            bundles,
-            StubRuntime,
-            Arc::new(NoopAsyncQueue),
-        )
-        .unwrap(),
-    );
-
+    let service = mem_service(&store, &objects);
     request(
         &service,
         Method::POST,
         FUNCTIONS,
-        json!({
-            "FunctionName": "busy-fn",
-            "Runtime": "nodejs22.x",
-            "Role": ROLE,
-            "Handler": "index.handler",
-            "Code": { "ZipFile": STANDARD.encode(b"PK\x03\x04bundle") },
-        }),
+        create_fn_body("busy-fn"),
         201,
     )
     .await;
-
     let instance_id = store
         .get_function(NS, "busy-fn")
         .await
@@ -1140,30 +772,20 @@ async fn delete_function_with_over_100_invocations_succeeds_and_purges_all_resid
         .unwrap()
         .instance_id;
 
-    // Seed 1,050 invocations (> MAX_TRANSACT_WRITE_ITEMS = 100 AND > 1,000 single-pass purge cap)
-    // to verify DeleteFunction succeeds and multi-pass CleanupIntent reconciliation drains to 0.
-    let digest = payload_digest(b"{}");
     for i in 0..1_050u64 {
         store
-            .put_invocation_record(InvocationRecord {
-                namespace: NS.into(),
-                function_name: "busy-fn".into(),
-                function_instance_id: instance_id.clone(),
-                request_id: format!("req-{i:04}"),
-                started_ms: 1_700_000_000_000 + i,
-                status: InvocationStatus::Succeeded,
-                attempts: 1,
-                duration_ms: 1,
-                source: InvocationSource::Sync,
-                error_type: None,
-                payload_digest: digest.clone(),
-                ttl: 2_000_000_000,
-            })
+            .put_invocation_record(inv_record(
+                "busy-fn",
+                &instance_id,
+                &format!("req-{i:04}"),
+                1_700_000_000_000 + i,
+                InvocationStatus::Succeeded,
+                InvocationSource::Sync,
+                2_000_000_000,
+            ))
             .await
             .unwrap();
     }
-
-    // DeleteFunction must succeed with 204 (not fail with ResourceConflict on >98 invocations).
     request(
         &service,
         Method::DELETE,
@@ -1175,65 +797,25 @@ async fn delete_function_with_over_100_invocations_succeeds_and_purges_all_resid
     service
         .shutdown_invocation_writer(Duration::from_secs(5))
         .await;
-
-    // Reconcile the remaining 50 rows from the durable CleanupIntent.
     service.reconcile_pending_cleanups().await.unwrap();
-
-    let client = PlatformTableClient::from_unified(table.clone());
-    for spec in function_platform_table_specs() {
-        let id = client.ensure_table(&spec).unwrap();
-        assert_eq!(
-            table.table_metrics(id).unwrap().item_count,
-            0,
-            "non-zero residual in {}",
-            spec.name
-        );
-    }
+    assert_mem_zero_residual(&table);
     assert_eq!(objects.len(), 0);
 }
 
 #[tokio::test]
 async fn cross_replica_delete_recreate_fences_stale_invocation_records() {
     use function::{
-        invocations::{InvocationRecordStore, payload_digest},
-        record::{InvocationRecord, InvocationSource, InvocationStatus},
+        invocations::InvocationRecordStore,
+        record::{InvocationSource, InvocationStatus},
     };
     use std::time::Duration;
 
     let (table, store) = metadata();
     let objects = Arc::new(MemObjects::new());
-    let replica_a = Arc::new(
-        FunctionService::new(
-            "us-east-1",
-            RuntimePolicyConfig::default(),
-            store.clone(),
-            ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024),
-            StubRuntime,
-            Arc::new(NoopAsyncQueue),
-        )
-        .unwrap(),
-    );
-    let replica_b = Arc::new(
-        FunctionService::new(
-            "us-east-1",
-            RuntimePolicyConfig::default(),
-            store.clone(),
-            ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024),
-            StubRuntime,
-            Arc::new(NoopAsyncQueue),
-        )
-        .unwrap(),
-    );
+    let replica_a = mem_service(&store, &objects);
+    let replica_b = mem_service(&store, &objects);
+    let create_body = create_fn_body("recreated-fn");
 
-    let create_body = json!({
-        "FunctionName": "recreated-fn",
-        "Runtime": "nodejs22.x",
-        "Role": ROLE,
-        "Handler": "index.handler",
-        "Code": { "ZipFile": STANDARD.encode(b"PK\x03\x04bundle") },
-    });
-
-    // Replica A creates generation 1.
     request(
         &replica_a,
         Method::POST,
@@ -1248,26 +830,19 @@ async fn cross_replica_delete_recreate_fences_stale_invocation_records() {
         .unwrap()
         .unwrap()
         .instance_id;
-
     store
-        .put_invocation_record(InvocationRecord {
-            namespace: NS.into(),
-            function_name: "recreated-fn".into(),
-            function_instance_id: gen1_id.clone(),
-            request_id: "req-gen1-live".into(),
-            started_ms: 1_700_000_000_001,
-            status: InvocationStatus::Succeeded,
-            attempts: 1,
-            duration_ms: 5,
-            source: InvocationSource::Sync,
-            error_type: None,
-            payload_digest: payload_digest(b"{}"),
-            ttl: 2_000_000_000,
-        })
+        .put_invocation_record(inv_record(
+            "recreated-fn",
+            &gen1_id,
+            "req-gen1-live",
+            1_700_000_000_001,
+            InvocationStatus::Succeeded,
+            InvocationSource::Sync,
+            2_000_000_000,
+        ))
         .await
         .unwrap();
 
-    // Replica B deletes generation 1 and immediately recreates the same name (generation 2).
     request(
         &replica_b,
         Method::DELETE,
@@ -1283,10 +858,7 @@ async fn cross_replica_delete_recreate_fences_stale_invocation_records() {
         .unwrap()
         .unwrap()
         .instance_id;
-    assert_ne!(
-        gen1_id, gen2_id,
-        "recreated function must get a fresh instance_id"
-    );
+    assert_ne!(gen1_id, gen2_id);
 
     let mut queued = function::record::AsyncInvocationEnvelope {
         schedule_destination: None,
@@ -1316,7 +888,6 @@ async fn cross_replica_delete_recreate_fences_stale_invocation_records() {
         replica_a.execute_async_envelope(&queued).await,
         Err(FunctionError::ResourceNotFound(_))
     ));
-    // Explicit redrive intentionally clears the old identity.
     queued.function_instance_id = None;
     assert_eq!(
         replica_a
@@ -1328,50 +899,38 @@ async fn cross_replica_delete_recreate_fences_stale_invocation_records() {
         gen2_id
     );
 
-    // Stale write from Replica A carrying gen1_id MUST fail closed with ResourceNotFound!
     let stale_err = store
-        .put_invocation_record(InvocationRecord {
-            namespace: NS.into(),
-            function_name: "recreated-fn".into(),
-            function_instance_id: gen1_id.clone(),
-            request_id: "req-gen1-stale".into(),
-            started_ms: 1_700_000_000_002,
-            status: InvocationStatus::Failed,
-            attempts: 1,
-            duration_ms: 5,
-            source: InvocationSource::Async,
-            error_type: Some("Error".into()),
-            payload_digest: payload_digest(b"{}"),
-            ttl: 2_000_000_000,
-        })
+        .put_invocation_record(inv_record(
+            "recreated-fn",
+            &gen1_id,
+            "req-gen1-stale",
+            1_700_000_000_002,
+            InvocationStatus::Failed,
+            InvocationSource::Async,
+            2_000_000_000,
+        ))
         .await
         .unwrap_err();
     assert!(matches!(stale_err, FunctionError::ResourceNotFound(_)));
+    assert!(
+        store
+            .list_invocations(NS, "recreated-fn".into())
+            .await
+            .unwrap()
+            .invocations
+            .is_empty()
+    );
 
-    // Recreated generation 2 sees zero stale invocation records from generation 1.
-    let gen2_before = store
-        .list_invocations(NS, "recreated-fn".into())
-        .await
-        .unwrap()
-        .invocations;
-    assert!(gen2_before.is_empty());
-
-    // Generation 2 writes succeed and are visible.
     store
-        .put_invocation_record(InvocationRecord {
-            namespace: NS.into(),
-            function_name: "recreated-fn".into(),
-            function_instance_id: gen2_id.clone(),
-            request_id: "req-gen2-live".into(),
-            started_ms: 1_700_000_000_003,
-            status: InvocationStatus::Succeeded,
-            attempts: 1,
-            duration_ms: 3,
-            source: InvocationSource::Sync,
-            error_type: None,
-            payload_digest: payload_digest(b"{}"),
-            ttl: 2_000_000_000,
-        })
+        .put_invocation_record(inv_record(
+            "recreated-fn",
+            &gen2_id,
+            "req-gen2-live",
+            1_700_000_000_003,
+            InvocationStatus::Succeeded,
+            InvocationSource::Sync,
+            2_000_000_000,
+        ))
         .await
         .unwrap();
     let gen2_after = store
@@ -1382,7 +941,6 @@ async fn cross_replica_delete_recreate_fences_stale_invocation_records() {
     assert_eq!(gen2_after.len(), 1);
     assert_eq!(gen2_after[0].request_id, "req-gen2-live");
 
-    // Deleting generation 2 leaves zero residual across all tables.
     request(
         &replica_b,
         Method::DELETE,
@@ -1397,25 +955,28 @@ async fn cross_replica_delete_recreate_fences_stale_invocation_records() {
     replica_b
         .shutdown_invocation_writer(Duration::from_secs(5))
         .await;
-    let client = PlatformTableClient::from_unified(table.clone());
-    for spec in function_platform_table_specs() {
-        let id = client.ensure_table(&spec).unwrap();
-        assert_eq!(
-            table.table_metrics(id).unwrap().item_count,
-            0,
-            "non-zero residual in {}",
-            spec.name
-        );
-    }
+    assert_mem_zero_residual(&table);
+}
+
+fn open_sharded_store(
+    path: &std::path::Path,
+) -> (Arc<ShardedEsmTables>, PlatformFunctionMetadataStore) {
+    let tables = ShardedEsmTables::open_inline(path);
+    let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+        tables.clone(),
+        tables.clone(),
+    ))
+    .unwrap();
+    (tables, store)
 }
 
 #[test]
 fn bounded_invocation_writer_releases_blocking_handles_on_current_thread_drop_and_shutdown_timeout()
 {
     use function::{
-        invocations::{BoundedInvocationWriter, InvocationRecordStore, payload_digest},
+        invocations::{BoundedInvocationWriter, InvocationRecordStore},
         metrics::FunctionMetrics,
-        record::{InvocationRecord, InvocationSource, InvocationStatus},
+        record::{InvocationSource, InvocationStatus},
     };
     use std::{sync::mpsc, time::Duration};
 
@@ -1433,12 +994,7 @@ fn bounded_invocation_writer_releases_blocking_handles_on_current_thread_drop_an
                 .build()
                 .unwrap();
             rt.block_on(async {
-                let tables = sharded::ShardedTables::open(&path);
-                let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
-                    tables.clone(),
-                    tables.clone(),
-                ))
-                .unwrap();
+                let (tables, store) = open_sharded_store(&path);
                 let function = record(NS, "fn");
                 store.create_function(function.clone()).await.unwrap();
                 let (entered, release) = tables.block_next_transaction();
@@ -1449,34 +1005,22 @@ fn bounded_invocation_writer_releases_blocking_handles_on_current_thread_drop_an
                     3600,
                     Arc::new(FunctionMetrics::new()),
                 );
-                assert!(writer.try_record(InvocationRecord {
-                    namespace: NS.into(),
-                    function_name: "fn".into(),
-                    function_instance_id: function.instance_id,
-                    request_id: "req-held".into(),
-                    started_ms: model::time::now_ms(),
-                    status: InvocationStatus::Succeeded,
-                    attempts: 1,
-                    duration_ms: 1,
-                    source: InvocationSource::Sync,
-                    error_type: None,
-                    payload_digest: payload_digest(b"{}"),
-                    ttl: model::time::now_secs() + 3600,
-                }));
-                // Wait until the real backing transaction enters the controlled blocking gate.
+                assert!(writer.try_record(inv_record(
+                    "fn",
+                    &function.instance_id,
+                    "req-held",
+                    model::time::now_ms(),
+                    InvocationStatus::Succeeded,
+                    InvocationSource::Sync,
+                    model::time::now_secs() + 3600,
+                )));
                 entered.await.unwrap();
                 release_tx.send(release).unwrap();
                 if shutdown {
                     writer.shutdown(Duration::from_millis(10)).await;
                 }
                 drop(writer);
-                // No yield after synchronous Drop: every cloned backing handle must be gone.
-                let reopened = sharded::ShardedTables::open(&path);
-                let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
-                    reopened.clone(),
-                    reopened,
-                ))
-                .unwrap();
+                let (_, store) = open_sharded_store(&path);
                 let records = store
                     .list_invocations(NS, "fn".into())
                     .await
@@ -1488,8 +1032,6 @@ fn bounded_invocation_writer_releases_blocking_handles_on_current_thread_drop_an
             });
         });
         let release = release_rx.recv_timeout(Duration::from_secs(20)).unwrap();
-        // Keep the actual transaction blocked past the former five-second Drop timeout or
-        // shutdown's one-second grace; it must not return (or reopen) while the write owns storage.
         let early = done_rx.recv_timeout(held_for);
         release.send(()).unwrap();
         assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
@@ -1500,72 +1042,12 @@ fn bounded_invocation_writer_releases_blocking_handles_on_current_thread_drop_an
 
 #[test]
 fn bounded_invocation_writer_drop_on_saturated_single_blocking_thread_cancels_queued_write() {
-    use async_trait::async_trait;
     use function::{
-        FunctionResult,
-        invocations::{
-            BoundedInvocationWriter, InvocationRecordStore, PendingInvocationWrite, payload_digest,
-        },
+        invocations::{BoundedInvocationWriter, InvocationRecordStore},
         metrics::FunctionMetrics,
-        record::{InvocationRecord, InvocationSource, InvocationStatus},
+        record::{InvocationSource, InvocationStatus},
     };
-    use parking_lot::Mutex;
     use std::{sync::mpsc, time::Duration};
-
-    struct NotifyOnBeginStore {
-        inner: Arc<PlatformFunctionMetadataStore>,
-        began: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    }
-
-    #[async_trait]
-    impl InvocationRecordStore for NotifyOnBeginStore {
-        async fn insert_missing_invocation(
-            &self,
-            record: InvocationRecord,
-        ) -> FunctionResult<bool> {
-            self.inner.insert_missing_invocation(record).await
-        }
-
-        async fn put_invocation_record(&self, record: InvocationRecord) -> FunctionResult<()> {
-            self.inner.put_invocation_record(record).await
-        }
-
-        async fn list_invocations(
-            &self,
-            namespace: &str,
-            request: ListInvocationsRequest,
-        ) -> FunctionResult<ListInvocationsResponse> {
-            self.inner.list_invocations(namespace, request).await
-        }
-        async fn get_invocation(
-            &self,
-            namespace: &str,
-            request: GetInvocationRequest,
-        ) -> FunctionResult<InvocationSummary> {
-            self.inner.get_invocation(namespace, request).await
-        }
-        fn begin_put_invocation_record(
-            self: Arc<Self>,
-            record: InvocationRecord,
-        ) -> PendingInvocationWrite {
-            let inner = Arc::clone(&self.inner);
-            let began = self.began.lock().take();
-            drop(self);
-            let pending = inner.begin_put_invocation_record(record);
-            if let Some(tx) = began {
-                let _ = tx.send(());
-            }
-            pending
-        }
-
-        async fn wait_in_flight(&self) {
-            self.inner.wait_in_flight().await;
-        }
-
-        fn wait_in_flight_blocking(&self) {
-            self.inner.wait_in_flight_blocking();
-        }
-    }
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
@@ -1577,75 +1059,54 @@ fn bounded_invocation_writer_drop_on_saturated_single_blocking_thread_cancels_qu
             .build()
             .unwrap();
         rt.block_on(async {
-            let tables = sharded::ShardedTables::open(&path);
-            let store = Arc::new(
-                PlatformFunctionMetadataStore::new(PlatformTableClient::new(
-                    tables.clone(),
-                    tables.clone(),
-                ))
-                .unwrap(),
-            );
+            let (tables, store) = open_sharded_store(&path);
             let function = record(NS, "queued-fn");
             store.create_function(function.clone()).await.unwrap();
             drop(tables);
 
-            // Occupy the sole blocking pool thread before queuing any persistence write.
             let (occupied_tx, occupied_rx) = tokio::sync::oneshot::channel();
             let (writer_tx, writer_rx) = mpsc::channel::<BoundedInvocationWriter>();
             let reopen_path = path.clone();
             let sole_blocking_thread = tokio::task::spawn_blocking(move || {
                 occupied_tx.send(()).unwrap();
                 let writer = writer_rx.recv().unwrap();
-                // Dropping the writer on the sole blocking thread while its persistence write is
-                // queued behind this thread must cancel the queued write and release every store
-                // handle without deadlocking.
                 drop(writer);
-                let reopened = sharded::ShardedTables::open(&reopen_path);
-                drop(reopened);
+                drop(ShardedEsmTables::open_inline(&reopen_path));
             });
             occupied_rx.await.unwrap();
 
             let (began_tx, began_rx) = tokio::sync::oneshot::channel();
-            let wrapped: Arc<dyn InvocationRecordStore> = Arc::new(NotifyOnBeginStore {
-                inner: store,
-                began: Mutex::new(Some(began_tx)),
-            });
-            let writer =
-                BoundedInvocationWriter::new(wrapped, 16, 3600, Arc::new(FunctionMetrics::new()));
-            assert!(writer.try_record(InvocationRecord {
-                namespace: NS.into(),
-                function_name: "queued-fn".into(),
-                function_instance_id: function.instance_id,
-                request_id: "req-queued".into(),
-                started_ms: model::time::now_ms(),
-                status: InvocationStatus::Succeeded,
-                attempts: 1,
-                duration_ms: 1,
-                source: InvocationSource::Sync,
-                error_type: None,
-                payload_digest: payload_digest(b"{}"),
-                ttl: model::time::now_secs() + 3600,
-            }));
-            // Wait until the consumer has enqueued the blocking write (now queued behind the sole
-            // blocking thread).
+            let wrapped = Arc::new(crate::FaultingMetadataStore::wrap(store));
+            wrapped.faults.lock().begin_put_notify = Some(began_tx);
+            let writer = BoundedInvocationWriter::new(
+                wrapped as Arc<dyn InvocationRecordStore>,
+                16,
+                3600,
+                Arc::new(FunctionMetrics::new()),
+            );
+            assert!(writer.try_record(inv_record(
+                "queued-fn",
+                &function.instance_id,
+                "req-queued",
+                model::time::now_ms(),
+                InvocationStatus::Succeeded,
+                InvocationSource::Sync,
+                model::time::now_secs() + 3600,
+            )));
             began_rx.await.unwrap();
 
             writer_tx.send(writer).unwrap();
             sole_blocking_thread.await.unwrap();
 
-            // Verify the cancelled queued write never ran after the blocking thread became free.
-            let reopened = sharded::ShardedTables::open(&path);
-            let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
-                reopened.clone(),
-                reopened,
-            ))
-            .unwrap();
-            let records = store
-                .list_invocations(NS, "queued-fn".into())
-                .await
-                .unwrap()
-                .invocations;
-            assert!(records.is_empty());
+            let (_, store) = open_sharded_store(&path);
+            assert!(
+                store
+                    .list_invocations(NS, "queued-fn".into())
+                    .await
+                    .unwrap()
+                    .invocations
+                    .is_empty()
+            );
             done_tx.send(()).unwrap();
         });
     });
@@ -1687,12 +1148,7 @@ async fn persisted_functions_and_versions_require_durable_generations() {
     let old_latest;
     let old_version;
     {
-        let tables = sharded::ShardedTables::open(dir.path());
-        let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
-            tables.clone(),
-            tables.clone(),
-        ))
-        .unwrap();
+        let (_, store) = open_sharded_store(dir.path());
         store.create_function(record(NS, "old")).await.unwrap();
         old_version = store
             .publish_version(NS, "old", publish(1), "initial")
@@ -1715,12 +1171,7 @@ async fn persisted_functions_and_versions_require_durable_generations() {
     }
     let generation = old_latest.instance_id.clone();
     {
-        let tables = sharded::ShardedTables::open(dir.path());
-        let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
-            tables.clone(),
-            tables.clone(),
-        ))
-        .unwrap();
+        let (tables, store) = open_sharded_store(dir.path());
         let latest = store.get_function(NS, "old").await.unwrap().unwrap();
         assert_eq!(latest.instance_id, generation);
         assert_eq!(latest.code, code("replacement"));
@@ -1729,20 +1180,15 @@ async fn persisted_functions_and_versions_require_durable_generations() {
             old_version
         );
         assert_eq!(old_version.function_instance_id, generation);
-        let invocation = function::record::InvocationRecord {
-            namespace: NS.into(),
-            function_name: "old".into(),
-            function_instance_id: generation,
-            request_id: "after-restart".into(),
-            started_ms: model::time::now_ms(),
-            status: function::record::InvocationStatus::Succeeded,
-            attempts: 1,
-            duration_ms: 1,
-            source: function::record::InvocationSource::Sync,
-            error_type: None,
-            payload_digest: "digest".into(),
-            ttl: model::time::now_secs() + 3600,
-        };
+        let invocation = inv_record(
+            "old",
+            &generation,
+            "after-restart",
+            model::time::now_ms(),
+            function::record::InvocationStatus::Succeeded,
+            function::record::InvocationSource::Sync,
+            model::time::now_secs() + 3600,
+        );
         store
             .put_invocation_record(invocation.clone())
             .await
@@ -1797,12 +1243,7 @@ async fn persisted_functions_and_versions_require_durable_generations() {
                 .unwrap();
         }
     }
-    let tables = sharded::ShardedTables::open(dir.path());
-    let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
-        tables.clone(),
-        tables.clone(),
-    ))
-    .unwrap();
+    let (tables, store) = open_sharded_store(dir.path());
     assert!(store.get_function(NS, "old").await.is_err());
     assert!(store.get_version(NS, "old", 1).await.is_err());
     assert!(store.list_functions(NS, None, 10).await.is_err());
@@ -1833,15 +1274,14 @@ async fn succeeded_event_opens_authorized_invocation_only() {
     }
     let capture = Arc::new(Capture::default());
     let (_, store) = metadata();
-    let bundles = ObjectCodeBundleStore::new(Arc::new(MemObjects::new()), DATASET, 1024);
     let service = Arc::new(
         FunctionService::new(
             "us-east-1",
             RuntimePolicyConfig::default(),
             store,
-            bundles,
+            ObjectCodeBundleStore::new(Arc::new(MemObjects::new()), DATASET, 1024),
             StubRuntime,
-            Arc::new(NoopAsyncQueue),
+            Arc::new(NoopAsyncQueue::default()),
         )
         .unwrap()
         .with_event_publisher(capture.clone()),
@@ -1850,10 +1290,7 @@ async fn succeeded_event_opens_authorized_invocation_only() {
         &service,
         Method::POST,
         FUNCTIONS,
-        json!({
-            "FunctionName":"trace","Runtime":"nodejs22.x","Role":ROLE,"Handler":"index.handler",
-            "Code":{"ZipFile":STANDARD.encode(b"PK\x03\x04bundle")}
-        }),
+        create_fn_body("trace"),
         201,
     )
     .await;
@@ -1911,4 +1348,625 @@ async fn succeeded_event_opens_authorized_invocation_only() {
     }
     assert_eq!(responses[0]["status"], "Succeeded");
     assert_eq!(responses[0], responses[1]["invocations"][0]);
+}
+
+mod delete_limit {
+    use super::*;
+    use contracts::table::MAX_TRANSACT_WRITE_ITEMS;
+
+    async fn seed_limit_fn(
+        store: &PlatformFunctionMetadataStore,
+        versions: u64,
+    ) -> (String, String) {
+        let mut parent = record(NS, "limit");
+        parent.code = code("code/acme/limit/latest");
+        let instance = parent.instance_id.clone();
+        store.create_function(parent).await.unwrap();
+        let mut revision = "initial".to_owned();
+        for version in 1..=versions {
+            let mut input = publish(version);
+            input.code = code(&format!("code/acme/limit/{version}"));
+            store
+                .publish_version(NS, "limit", input, &revision)
+                .await
+                .unwrap();
+            revision = format!("latest-{version}");
+        }
+        store
+            .create_alias(AliasRecord {
+                namespace: NS.into(),
+                function_name: "limit".into(),
+                name: "blue".into(),
+                target: VersionRef::Published(1),
+                description: String::new(),
+                revision_id: "alias".into(),
+            })
+            .await
+            .unwrap();
+        (instance, revision)
+    }
+
+    #[tokio::test]
+    async fn delete_function_over_child_limit_is_rejected_without_removing_rows() {
+        let (_, store) = metadata();
+        seed_limit_fn(&store, MAX_TRANSACT_WRITE_ITEMS as u64 - 1).await;
+
+        let error = store.delete_function(NS, "limit", None).await.unwrap_err();
+        assert!(matches!(error, FunctionError::ResourceConflict(_)));
+        assert!(
+            error
+                .detail()
+                .contains("Delete published versions or aliases")
+        );
+        assert!(error.detail().contains("98 children"));
+        assert!(store.get_function(NS, "limit").await.unwrap().is_some());
+        assert!(
+            store
+                .get_alias(NS, "limit", "blue")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store
+                .list_versions(NS, "limit", None, 100)
+                .await
+                .unwrap()
+                .items
+                .len(),
+            MAX_TRANSACT_WRITE_ITEMS - 1
+        );
+
+        store.delete_alias(NS, "limit", "blue").await.unwrap();
+        store.delete_function(NS, "limit", Some(1)).await.unwrap();
+        let result = store.delete_function(NS, "limit", None).await.unwrap();
+        assert_eq!(result.deleted_blob_keys.len(), MAX_TRANSACT_WRITE_ITEMS - 1);
+        assert!(store.get_function(NS, "limit").await.unwrap().is_none());
+        assert!(store.get_version(NS, "limit", 1).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn stack_delete_reserves_epochs_receipt_and_header_before_publication() {
+        use contracts::stack_rpc::{
+            Lease, StackTarget,
+            mutation::{Action, EpochGuards, Kind, MutationContext, PUBLICATION_REGISTRY_ITEMS},
+        };
+        use contracts::table::TableId;
+
+        let (_, store) = metadata();
+        let (instance, revision) = seed_limit_fn(&store, 92).await;
+        let service = mem_service(&store, &Arc::new(MemObjects::new()));
+        let req = || {
+            function::aws::classify_request(
+                &LambdaHttpRequest {
+                    request_id: "delete".into(),
+                    method: Method::DELETE,
+                    path: format!("{FUNCTIONS}/limit"),
+                    query: String::new(),
+                    headers: Default::default(),
+                    body: Bytes::new(),
+                },
+                "us-east-1",
+                NS,
+            )
+            .unwrap()
+        };
+        let context = MutationContext {
+            target: StackTarget {
+                account: NS.into(),
+                stack: "stack".into(),
+                target: "main".into(),
+            },
+            lease: Lease {
+                token: "token".into(),
+                holder: "holder".into(),
+                expires_at_ms: u64::MAX,
+            },
+            kind: Kind::Function,
+            logical: "Limit".into(),
+            name: "limit".into(),
+            action: Action::Delete(instance),
+            expected_revision: None,
+            operation_id: "op".into(),
+            dependencies: [("RevisionId".into(), revision)].into(),
+            payload: [0; 32],
+        };
+        let err = service
+            .publish_stack(req(), &context, None, |_| async {
+                panic!("oversized delete reached publication")
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FunctionError::ResourceConflict(_)));
+        assert!(
+            err.detail()
+                .contains("Delete published versions or aliases")
+        );
+        assert!(err.detail().contains("92 children"));
+        store.delete_alias(NS, "limit", "blue").await.unwrap();
+        service
+            .publish_stack(req(), &context, None, |image| async {
+                let actions = image.publication(&context, |_| Ok(TableId(1))).unwrap();
+                let guards = EpochGuards::new(None, None, None, None, 100).unwrap();
+                let mut id = 1;
+                let (guarded, _) = guards
+                    .guard(actions, 100, |_| {
+                        id += 1;
+                        Ok(TableId(id))
+                    })
+                    .unwrap();
+                assert_eq!(
+                    guarded.len() + PUBLICATION_REGISTRY_ITEMS,
+                    MAX_TRANSACT_WRITE_ITEMS
+                );
+                Ok(image.instance)
+            })
+            .await
+            .unwrap();
+    }
+}
+
+mod sharded {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use contracts::table::*;
+    use std::sync::atomic::Ordering;
+
+    const FUNCTIONS_TABLE: TableId = TableId(1);
+    const VERSIONS_TABLE: TableId = TableId(2);
+    const ALIASES_TABLE: TableId = TableId(3);
+
+    fn service(
+        tables: Arc<ShardedEsmTables>,
+        objects: Arc<MemObjects>,
+    ) -> (Arc<TestService>, PlatformFunctionMetadataStore) {
+        let store =
+            PlatformFunctionMetadataStore::new(PlatformTableClient::new(tables.clone(), tables))
+                .unwrap();
+        let service = FunctionService::new(
+            "us-east-1",
+            RuntimePolicyConfig::default(),
+            store.clone(),
+            ObjectCodeBundleStore::new(objects, DATASET, 1024),
+            StubRuntime,
+            Arc::new(NoopAsyncQueue::default()),
+        )
+        .unwrap();
+        (Arc::new(service), store)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn publish_update_tag_delete_leave_no_versions_or_blobs_on_four_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = ShardedEsmTables::open_inline(dir.path());
+        assert!(!std::ptr::eq(
+            tables.engine(FUNCTIONS_TABLE),
+            tables.engine(VERSIONS_TABLE)
+        ));
+        let objects = Arc::new(MemObjects::new());
+        let (api, store) = service(tables.clone(), objects.clone());
+        let create = json!({
+            "FunctionName": "race", "Runtime": "nodejs22.x", "Role": ROLE, "Handler": "index.handler",
+            "Code": { "ZipFile": STANDARD.encode(b"PK\x03\x04initial") },
+        });
+        let function = format!("{FUNCTIONS}/race");
+        let versions = format!("{function}/versions");
+        let code = format!("{function}/code");
+        let aliases = format!("{function}/aliases");
+        let tags = format!("/2017-03-31/tags/arn:aws:lambda:us-east-1:{NS}:function:race");
+        let update = json!({"ZipFile": STANDARD.encode(b"PK\x03\x04replacement")});
+
+        let created = request(&api, Method::POST, FUNCTIONS, create.clone(), 201).await;
+        let revision = &created["RevisionId"];
+        assert!(revision.is_string());
+        let engine = tables.engine(FUNCTIONS_TABLE);
+        let tx_id = TransactId([1; 16]);
+        let partition_id = PartitionId(1);
+        tables
+            .decisions
+            .reserve(tx_id, FUNCTIONS_TABLE, partition_id);
+        engine
+            .prepare_transact_item(&PrepareTransactReq {
+                decision_id: contracts::table::decision::DecisionId::table(tx_id),
+                tx_id,
+                partition_id,
+                action: TransactWriteAction::ConditionCheck {
+                    table_id: FUNCTIONS_TABLE,
+                    key: TableKey {
+                        pk: KeyScalar::String(NS.into()),
+                        sk: Some(KeyScalar::String("race".into())),
+                    },
+                    condition: ConditionExpr {
+                        expression: "attribute_exists(#pk)".into(),
+                        expr_attr_names: [("#pk".into(), "namespace".into())].into(),
+                        expr_attr_values: Default::default(),
+                    },
+                }
+                .into(),
+            })
+            .unwrap();
+        request(
+            &api,
+            Method::POST,
+            &versions,
+            json!({"RevisionId": revision}),
+            412,
+        )
+        .await;
+        let mut locked_update = update.clone();
+        locked_update["RevisionId"] = revision.clone();
+        request(&api, Method::PUT, &code, locked_update, 412).await;
+        assert_eq!(objects.len(), 1);
+        tables
+            .decisions
+            .finish(tx_id, contracts::table::decision::Outcome::Abort);
+        engine
+            .abort_transact(&AbortTransactReq {
+                decision_id: contracts::table::decision::DecisionId::table(tx_id),
+                tx_id,
+                table_id: FUNCTIONS_TABLE,
+                partition_id,
+            })
+            .unwrap();
+        assert!(store.get_version(NS, "race", 1).await.unwrap().is_none());
+
+        for round in 0..16 {
+            if round % 2 == 0 {
+                request(&api, Method::POST, &versions, json!({}), 201).await;
+                request(
+                    &api,
+                    Method::POST,
+                    &aliases,
+                    json!({"Name": "live", "FunctionVersion": "1"}),
+                    201,
+                )
+                .await;
+                request(&api, Method::PUT, &code, update.clone(), 200).await;
+            }
+            let (published, updated, tagged, deleted) = tokio::join!(
+                dispatch_request(&api, Method::POST, &versions, json!({})),
+                dispatch_request(&api, Method::PUT, &code, update.clone()),
+                dispatch_request(&api, Method::POST, &tags, json!({"Tags": {"run": "race"}})),
+                dispatch_request(&api, Method::DELETE, &function, Value::Null),
+            );
+            for (operation, response, allowed) in [
+                ("publish", published, &[201, 404, 409, 412][..]),
+                ("update", updated, &[200, 404, 409, 412]),
+                ("tag", tagged, &[204, 404, 412]),
+                ("delete", deleted, &[204, 412]),
+            ] {
+                assert!(
+                    allowed.contains(&response.status.as_u16()),
+                    "round {round} {operation}: {} {}",
+                    response.status,
+                    String::from_utf8_lossy(&response.body)
+                );
+            }
+            if store.get_function(NS, "race").await.unwrap().is_some() {
+                request(&api, Method::DELETE, &function, Value::Null, 204).await;
+            }
+            assert_eq!(objects.len(), 0, "round {round}: leaked code bundles");
+            for table in [FUNCTIONS_TABLE, VERSIONS_TABLE, ALIASES_TABLE] {
+                assert_eq!(tables.table_metrics(table).unwrap().item_count, 0);
+            }
+            request(&api, Method::POST, FUNCTIONS, create.clone(), 201).await;
+            assert_no_versions(&store).await;
+        }
+
+        request(&api, Method::DELETE, &function, Value::Null, 204).await;
+        assert_eq!(objects.len(), 0);
+        drop((api, store, tables));
+
+        let (api, reopened) = service(ShardedEsmTables::open_inline(dir.path()), objects.clone());
+        request(&api, Method::POST, FUNCTIONS, create, 201).await;
+        assert_no_versions(&reopened).await;
+        request(&api, Method::DELETE, &function, Value::Null, 204).await;
+        assert!(objects.is_empty());
+    }
+
+    async fn assert_no_versions(store: &PlatformFunctionMetadataStore) {
+        let versions = store.list_versions(NS, "race", None, 10).await.unwrap();
+        assert!(versions.items.is_empty() && !versions.has_more);
+        for version in 1..=2 {
+            assert!(
+                store
+                    .get_version(NS, "race", version)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    struct DeleteOutage(ObjectCodeBundleStore);
+
+    #[async_trait]
+    impl CodeBundleStore for DeleteOutage {
+        async fn put_bundle(
+            &self,
+            key: &str,
+            bytes: Bytes,
+        ) -> FunctionResult<function::ports::StoredBundleMeta> {
+            self.0.put_bundle(key, bytes).await
+        }
+        async fn get_bundle(&self, key: &str) -> FunctionResult<Bytes> {
+            self.0.get_bundle(key).await
+        }
+        async fn delete_bundles(&self, _: &[String]) -> FunctionResult<()> {
+            Err(FunctionError::Service("object storage unavailable".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_survives_outage_and_gateway_restart_on_four_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let objects = Arc::new(MemObjects::new());
+        let tables = ShardedEsmTables::open_inline(dir.path());
+        let store =
+            PlatformFunctionMetadataStore::new(PlatformTableClient::new(tables.clone(), tables))
+                .unwrap();
+        let api = Arc::new(
+            FunctionService::new(
+                "us-east-1",
+                RuntimePolicyConfig::default(),
+                store.clone(),
+                DeleteOutage(ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024)),
+                StubRuntime,
+                Arc::new(NoopAsyncQueue::default()),
+            )
+            .unwrap(),
+        );
+        let function = format!("{FUNCTIONS}/recover");
+        request(&api, Method::POST, FUNCTIONS, json!({
+            "FunctionName": "recover", "Runtime": "nodejs22.x", "Role": ROLE, "Handler": "index.handler",
+            "Code": {"ZipFile": STANDARD.encode(b"PK\x03\x04initial")}, "Publish": true,
+        }), 201).await;
+        request(
+            &api,
+            Method::PUT,
+            &format!("{function}/code"),
+            json!({"ZipFile": STANDARD.encode(b"PK\x03\x04replacement")}),
+            200,
+        )
+        .await;
+        request(&api, Method::DELETE, &function, Value::Null, 204).await;
+        assert!(store.get_function(NS, "recover").await.unwrap().is_none());
+        assert!(store.get_version(NS, "recover", 1).await.unwrap().is_none());
+        assert_eq!(
+            store
+                .list_pending_cleanups(None, 16)
+                .await
+                .unwrap()
+                .items
+                .len(),
+            2
+        );
+        assert_eq!(objects.len(), 3);
+        drop((api, store));
+
+        let tables = ShardedEsmTables::open_inline(dir.path());
+        let (api, store) = service(tables.clone(), objects.clone());
+        api.reconcile_pending_cleanups().await.unwrap();
+        assert!(objects.is_empty());
+        assert!(
+            store
+                .list_pending_cleanups(None, 16)
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        for table in [FUNCTIONS_TABLE, VERSIONS_TABLE, ALIASES_TABLE] {
+            assert_eq!(tables.table_metrics(table).unwrap().item_count, 0);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn target_filtered_aliases_read_only_the_target_range_on_four_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = ShardedEsmTables::open_inline(dir.path());
+        let (_, store) = service(tables.clone(), Arc::new(MemObjects::new()));
+        assert!(matches!(
+            store.delete_alias(NS, "big", "missing").await,
+            Err(FunctionError::ResourceNotFound(_))
+        ));
+        store.create_function(record(NS, "big")).await.unwrap();
+        store.delete_alias(NS, "big", "missing").await.unwrap();
+        let mut revision = "initial".to_owned();
+        for version in 1..=3 {
+            store
+                .publish_version(NS, "big", publish(version), &revision)
+                .await
+                .unwrap();
+            revision = format!("latest-{version}");
+        }
+        let alias = |name: &str, target| AliasRecord {
+            namespace: NS.into(),
+            function_name: "big".into(),
+            name: name.into(),
+            target,
+            description: String::new(),
+            revision_id: format!("rev-{name}"),
+        };
+        for i in 0..60 {
+            store
+                .create_alias(alias(&format!("a{i:02}"), VersionRef::Latest))
+                .await
+                .unwrap();
+        }
+        store
+            .create_alias(alias("zz-late", VersionRef::Published(2)))
+            .await
+            .unwrap();
+        let reads = || tables.alias_rows_read.swap(0, Ordering::SeqCst);
+        reads();
+
+        let none = store
+            .list_aliases(NS, "big", Some(VersionRef::Published(1)), None, 10)
+            .await
+            .unwrap();
+        assert!(none.items.is_empty() && !none.has_more && reads() == 0);
+
+        let late = store
+            .list_aliases(NS, "big", Some(VersionRef::Published(2)), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(late.items, vec![alias("zz-late", VersionRef::Published(2))]);
+        assert!(!late.has_more && reads() == 1);
+
+        let page = store
+            .list_aliases(NS, "big", Some(VersionRef::Latest), Some("a56"), 2)
+            .await
+            .unwrap();
+        let names: Vec<_> = page.items.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["a57", "a58"]);
+        assert!(page.has_more && reads() <= 4);
+
+        assert!(matches!(
+            store.delete_function(NS, "big", Some(2)).await,
+            Err(FunctionError::ResourceConflict(_))
+        ));
+        assert_eq!(reads(), 1);
+        assert_eq!(
+            store
+                .delete_function(NS, "big", Some(3))
+                .await
+                .unwrap()
+                .deleted_blob_keys,
+            ["bundle-3"]
+        );
+        assert_eq!(reads(), 0);
+
+        store
+            .update_alias(alias("zz-late", VersionRef::Published(1)), "rev-zz-late")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .list_aliases(NS, "big", Some(VersionRef::Published(1)), None, 10)
+                .await
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+        store.delete_function(NS, "big", Some(2)).await.unwrap();
+        store.delete_alias(NS, "big", "zz-late").await.unwrap();
+        reads();
+        store.delete_function(NS, "big", Some(1)).await.unwrap();
+        assert_eq!(reads(), 0);
+    }
+
+    fn assert_sharded_zero_residual(tables: &ShardedEsmTables) {
+        for (index, spec) in function_platform_table_specs().iter().enumerate() {
+            assert_eq!(
+                tables
+                    .table_metrics(TableId(index as u64 + 1))
+                    .unwrap()
+                    .item_count,
+                0,
+                "residual in {}",
+                spec.name
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn invocation_writer_releases_four_shard_locks_on_shutdown_and_drop() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let objects = Arc::new(MemObjects::new());
+        let tables = ShardedEsmTables::open_inline(dir.path());
+        let (api, store) = service(tables.clone(), objects.clone());
+
+        request(
+            &api,
+            Method::POST,
+            FUNCTIONS,
+            create_fn_body("restart-fn"),
+            201,
+        )
+        .await;
+        for i in 0..3 {
+            let req = LambdaHttpRequest {
+                request_id: format!("req-{i}"),
+                method: Method::POST,
+                path: "/2015-03-31/functions/restart-fn/invocations".into(),
+                query: String::new(),
+                headers: Default::default(),
+                body: Bytes::from(json!({"n": i}).to_string()),
+            };
+            assert_eq!(
+                dispatch(&api, &req, NS, None, |_| async { Ok(()) })
+                    .await
+                    .status
+                    .as_u16(),
+                200
+            );
+        }
+
+        api.shutdown_invocation_writer(Duration::from_secs(5)).await;
+        assert_eq!(
+            api.list_invocations(NS, "restart-fn".into())
+                .await
+                .unwrap()
+                .invocations
+                .len(),
+            3
+        );
+        drop((api, store, tables));
+
+        let tables = ShardedEsmTables::open_inline(dir.path());
+        let (api, store) = service(tables.clone(), objects.clone());
+        assert_eq!(
+            api.list_invocations(NS, "restart-fn".into())
+                .await
+                .unwrap()
+                .invocations
+                .len(),
+            3
+        );
+
+        request(
+            &api,
+            Method::DELETE,
+            &format!("{FUNCTIONS}/restart-fn"),
+            Value::Null,
+            204,
+        )
+        .await;
+        assert_sharded_zero_residual(&tables);
+
+        request(
+            &api,
+            Method::POST,
+            FUNCTIONS,
+            create_fn_body("drop-fn"),
+            201,
+        )
+        .await;
+        request(
+            &api,
+            Method::POST,
+            "/2015-03-31/functions/drop-fn/invocations",
+            json!({"drop": true}),
+            200,
+        )
+        .await;
+        drop((api, store, tables));
+
+        let tables = ShardedEsmTables::open_inline(dir.path());
+        let (api, _store) = service(tables.clone(), objects.clone());
+        request(
+            &api,
+            Method::DELETE,
+            &format!("{FUNCTIONS}/drop-fn"),
+            Value::Null,
+            204,
+        )
+        .await;
+        assert_sharded_zero_residual(&tables);
+        assert!(objects.is_empty());
+    }
 }

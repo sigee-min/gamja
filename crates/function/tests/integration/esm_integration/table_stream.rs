@@ -182,6 +182,14 @@ async fn poll(s: &Arc<TestService>, uuid: &str, owner: &str) -> PollOutcome {
     poll_with_limit(s, uuid, owner, 4).await
 }
 
+async fn poll_ok(s: &Arc<TestService>, uuid: &str, owner: &str) {
+    let outcome = poll(s, uuid, owner).await;
+    assert!(
+        matches!(outcome, PollOutcome::Processed { .. }),
+        "{outcome:?}"
+    );
+}
+
 async fn poll_with_limit(
     s: &Arc<TestService>,
     uuid: &str,
@@ -284,11 +292,7 @@ async fn latest_restarts_between_pages_and_before_first_settlement() {
         state.high[4] = 1;
         state.now = 901;
     }
-    let outcome = poll(&s, &id, "three").await;
-    assert!(
-        matches!(outcome, PollOutcome::Processed { .. }),
-        "{outcome:?}"
-    );
+    poll_ok(&s, &id, "three").await;
     let mut calls = events(&s);
     calls.sort();
     assert_eq!(calls, vec![vec!["0/4", "0/5", "0/6"], vec!["4/1"]]);
@@ -354,10 +358,7 @@ async fn partial_retries_lowest_suffix_without_bisection() {
             json!({"batchItemFailures":[{"itemIdentifier":format!("{:021}",3)},{"itemIdentifier":format!("{:021}",2)}]}),
         )
     });
-    assert!(matches!(
-        poll(&s, &id, "one").await,
-        PollOutcome::Processed { .. }
-    ));
+    poll_ok(&s, &id, "one").await;
     assert_eq!(
         events(&s),
         vec![vec!["0/1", "0/2", "0/3"], vec!["0/2", "0/3"]]
@@ -384,11 +385,7 @@ async fn bisection_isolates_poison_in_order() {
             json!({}),
         )
     });
-    let result = poll(&s, &id, "one").await;
-    assert!(
-        matches!(result, PollOutcome::Processed { .. }),
-        "{result:?}"
-    );
+    poll_ok(&s, &id, "one").await;
     assert_eq!(
         events(&s),
         vec![
@@ -421,17 +418,10 @@ async fn retry_until_trim_then_continue() {
         }
         outcome(state.now <= 2, json!({}))
     });
-    let result = poll(&s, &id, "one").await;
-    assert!(
-        matches!(result, PollOutcome::Processed { .. }),
-        "{result:?}"
-    );
+    poll_ok(&s, &id, "one").await;
     assert_eq!(s.metrics().esm_records_trimmed(), 2);
     assert_eq!(b.0.lock().probes, vec![1, 1]);
-    assert!(matches!(
-        poll(&s, &id, "one").await,
-        PollOutcome::Processed { .. }
-    ));
+    poll_ok(&s, &id, "one").await;
     assert_eq!(events(&s).last().unwrap(), &vec!["0/3"]);
     let state = b.0.lock();
     assert_eq!(state.failures.len(), 1);
@@ -459,11 +449,7 @@ async fn denied_reads_never_advance_and_closed_shards_stay_drained() {
     assert!(events(&s).is_empty());
     b.0.lock().denied.clear();
     b.0.lock().closed = true;
-    let result = poll(&s, &id, "one").await;
-    assert!(
-        matches!(result, PollOutcome::Processed { .. }),
-        "{result:?}"
-    );
+    poll_ok(&s, &id, "one").await;
     assert_eq!(poll(&s, &id, "one").await, PollOutcome::Idle);
     assert_eq!(events(&s), vec![vec!["0/1", "0/2", "0/3"]]);
 }
@@ -489,10 +475,7 @@ async fn stale_owner_cannot_settle_after_invocation() {
     s.runtime().gate_release.notify_one();
     assert!(matches!(run.await.unwrap(), PollOutcome::Error { .. }));
     s.runtime().use_gate.store(false, Ordering::SeqCst);
-    assert!(matches!(
-        poll(&s, &id, "new").await,
-        PollOutcome::Processed { .. }
-    ));
+    poll_ok(&s, &id, "new").await;
     assert_eq!(events(&s), vec![vec!["0/1", "0/2", "0/3"]; 2]);
 }
 
@@ -500,25 +483,16 @@ async fn stale_owner_cannot_settle_after_invocation() {
 async fn trimmed_on_resume_routes_once_before_continuing() {
     let (b, s) = setup_stream();
     let id = create(&s, json!({})).await;
-    assert!(matches!(
-        poll(&s, &id, "one").await,
-        PollOutcome::Processed { .. }
-    ));
+    poll_ok(&s, &id, "one").await;
     {
         let mut peer = b.0.lock();
         peer.horizon = 6;
         peer.high[0] = 6;
     }
-    assert!(matches!(
-        poll(&s, &id, "one").await,
-        PollOutcome::Processed { .. }
-    ));
+    poll_ok(&s, &id, "one").await;
     assert_eq!(b.0.lock().failures.len(), 1);
     assert_eq!(s.metrics().esm_records_trimmed(), 2);
-    assert!(matches!(
-        poll(&s, &id, "one").await,
-        PollOutcome::Processed { .. }
-    ));
+    poll_ok(&s, &id, "one").await;
     assert_eq!(events(&s).last().unwrap(), &vec!["0/6"]);
 }
 
@@ -558,11 +532,7 @@ async fn zero_retries_routes_unknown_partial_identifier_as_one_failure() {
             json!({"batchItemFailures":[{"itemIdentifier":"not-in-batch"}]}),
         )
     });
-    let result = poll(&s, &id, "one").await;
-    assert!(
-        matches!(result, PollOutcome::Processed { .. }),
-        "{result:?}"
-    );
+    poll_ok(&s, &id, "one").await;
     assert_eq!(poll(&s, &id, "one").await, PollOutcome::Idle);
     assert_eq!(events(&s).len(), 1);
     let state = b.0.lock();
@@ -577,73 +547,57 @@ async fn denied_on_failure_uses_default_dlq_before_advancing() {
     let id = create(&s, json!({"MaximumRetryAttempts":0})).await;
     b.0.lock().denied = "SendMessage".into();
     *s.runtime().handler.lock() = Arc::new(|_| outcome(true, json!({})));
-    let result = poll(&s, &id, "one").await;
-    assert!(
-        matches!(result, PollOutcome::Processed { .. }),
-        "{result:?}"
-    );
+    poll_ok(&s, &id, "one").await;
     assert!(b.0.lock().failures.is_empty());
     assert_eq!(s.metrics().events_lost(), 0);
     assert_eq!(poll(&s, &id, "one").await, PollOutcome::Idle);
     assert_eq!(b.0.lock().probes, vec![4]);
 }
 
-async fn check_gap(restart: bool) {
-    let b = Arc::new(Bridge::default());
-    {
-        let mut state = b.0.lock();
-        state.high[0] = 5;
-        state.hole = Some(3);
+#[tokio::test]
+async fn interior_gap_settles_retained_prefix_and_skips_missing_sequence_across_restart() {
+    for restart in [false, true] {
+        let b = Arc::new(Bridge::default());
+        {
+            let mut state = b.0.lock();
+            state.high[0] = 5;
+            state.hole = Some(3);
+        }
+        let client = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
+        let s = service(&b, client.clone());
+        let id = create(&s, json!({"BatchSize": if restart { 2 } else { 5 }})).await;
+        poll_ok(&s, &id, "one").await;
+        assert_eq!(events(&s), vec![vec!["0/1", "0/2"]]);
+        let (s, owner) = if restart {
+            assert!(b.0.lock().failures.is_empty());
+            s.metadata()
+                .release_esm_lease(NS, &id, "one")
+                .await
+                .unwrap();
+            drop(s);
+            let s = service(&b, client);
+            poll_ok(&s, &id, "two").await;
+            assert_eq!(b.0.lock().probes, vec![3, 4]);
+            assert!(events(&s).is_empty());
+            (s, "two")
+        } else {
+            (s, "one")
+        };
+        assert_eq!(s.metrics().esm_records_trimmed(), 1);
+        poll_ok(&s, &id, owner).await;
+        assert_eq!(events(&s).last().unwrap(), &vec!["0/4", "0/5"]);
+        let state = b.0.lock();
+        assert_eq!(state.failures.len(), 1);
+        let info = &state.failures[0]["DDBStreamBatchInfo"];
+        assert_eq!(
+            (
+                &info["startSequenceNumber"],
+                &info["endSequenceNumber"],
+                &info["nextSequenceNumber"]
+            ),
+            (&json!("3"), &json!("3"), &json!("4"))
+        );
     }
-    let client = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
-    let s = service(&b, client.clone());
-    let size = if restart { 2 } else { 5 };
-    let id = create(&s, json!({"BatchSize":size})).await;
-    assert!(matches!(
-        poll(&s, &id, "one").await,
-        PollOutcome::Processed { .. }
-    ));
-    assert_eq!(events(&s), vec![vec!["0/1", "0/2"]]);
-    let (s, owner) = if restart {
-        assert!(b.0.lock().failures.is_empty());
-        s.metadata()
-            .release_esm_lease(NS, &id, "one")
-            .await
-            .unwrap();
-        drop(s);
-        let s = service(&b, client);
-        assert!(matches!(
-            poll(&s, &id, "two").await,
-            PollOutcome::Processed { .. }
-        ));
-        assert_eq!(b.0.lock().probes, vec![3, 4]);
-        assert!(events(&s).is_empty());
-        (s, "two")
-    } else {
-        (s, "one")
-    };
-    assert_eq!(s.metrics().esm_records_trimmed(), 1);
-    assert!(matches!(
-        poll(&s, &id, owner).await,
-        PollOutcome::Processed { .. }
-    ));
-    assert_eq!(events(&s).last().unwrap(), &vec!["0/4", "0/5"]);
-    let state = b.0.lock();
-    assert_eq!(state.failures.len(), 1);
-    let info = &state.failures[0]["DDBStreamBatchInfo"];
-    assert_eq!(info["startSequenceNumber"], "3");
-    assert_eq!(info["endSequenceNumber"], "3");
-    assert_eq!(info["nextSequenceNumber"], "4");
-}
-
-#[tokio::test]
-async fn interior_gap_settles_only_retained_prefix() {
-    check_gap(false).await;
-}
-
-#[tokio::test]
-async fn restart_at_interior_gap_skips_only_missing_sequence() {
-    check_gap(true).await;
 }
 
 #[tokio::test]
