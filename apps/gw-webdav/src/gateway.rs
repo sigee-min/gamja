@@ -10,25 +10,17 @@ use crate::{
 };
 use contracts::files::FilesPort;
 use gateway_kit::{
-    GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway,
+    AsyncGateway, BootstrappedGateway, GatewayConfigSpec, GatewayLifecycle,
     http::{
         ClusterTlsSlot, HttpServerConfig, PeerRole, forwarded::request_edge_transport,
         serve_api_http,
     },
-    open_readonly_gateway_authority, remaining_drain,
 };
 use model::{DatasetId, Error, Result};
-use std::{
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
-use transport::{BootstrapHandle, MetricsServerHandle};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{net::TcpListener, sync::watch};
 
+#[cfg(test)]
 const COMPONENT: &str = "gamja-gw-webdav";
 /// Bounded concurrent `:8081` HTTP/2 + HTTP/1.1 mTLS connections.
 const MAX_WEBDAV_CONNECTIONS: usize = 32;
@@ -38,16 +30,7 @@ const WEBDAV_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Running stateless `gamja-gw-webdav` server handle.
 pub struct WebdavGatewayNode {
     webdav_addr: SocketAddr,
-    plane: Arc<gateway_kit::PlaneIsolation>,
-    metrics_addr: Option<SocketAddr>,
-    drain_timeout: Duration,
-    ready: Arc<AtomicBool>,
-    stop: watch::Sender<bool>,
-    sync_task: Option<JoinHandle<()>>,
-    http_task: Option<JoinHandle<Result<()>>>,
-    authority: Option<Arc<auth::Authority>>,
-    metrics: Option<MetricsServerHandle>,
-    bootstrap: Option<BootstrapHandle>,
+    pub(crate) lifecycle: GatewayLifecycle,
 }
 
 impl WebdavGatewayNode {
@@ -56,93 +39,81 @@ impl WebdavGatewayNode {
     /// [`auth::Authority`], and start `:8081` WebDAV HTTP + optional `:9090` probes.
     pub async fn start(config: WebdavGatewayConfig) -> Result<Self> {
         config.validate()?;
-        let boot_cfg = config.build_bootstrap_config()?;
-        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
-        let (bootstrap_handle, tls) = bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
-
-        let pool = bootstrap_handle.agent_pool().clone();
-        let catalog = Arc::new(pool.pooled_catalog());
-        let tables = pool.platform_tables();
-
-        let pool_for_files = pool.clone();
-        let remote_storage = Arc::new(RemoteFilesStorage::new(
-            catalog.clone(),
-            Arc::new(move |dataset: DatasetId| {
-                Arc::new(pool_for_files.pooled_files(Some(dataset))) as Arc<dyn FilesPort>
-            }),
-            config.share_public_host.clone(),
-            config.share_public_port,
-            config.read_only,
-        ));
-
-        let dav_gateway = Arc::new(webdav::Gateway::new(
-            remote_storage.clone(),
-            tables,
-            webdav::Config {
-                max_file_bytes: config.max_file_bytes,
-                memory_reserve: None,
+        let mut dav_slot = None;
+        let boot = BootstrappedGateway::start_with(
+            config.build_bootstrap_config()?,
+            &config.base,
+            Arc::new(model::time::SystemClock),
+            |pool| {
+                let catalog = Arc::new(pool.pooled_catalog());
+                let pool_for_files = pool.clone();
+                let remote_storage = Arc::new(RemoteFilesStorage::new(
+                    catalog,
+                    Arc::new(move |dataset: DatasetId| {
+                        Arc::new(pool_for_files.pooled_files(Some(dataset))) as Arc<dyn FilesPort>
+                    }),
+                    config.share_public_host.clone(),
+                    config.share_public_port,
+                    config.read_only,
+                ));
+                let dav = Arc::new(webdav::Gateway::new(
+                    remote_storage,
+                    pool.platform_tables(),
+                    webdav::Config {
+                        max_file_bytes: config.max_file_bytes,
+                        memory_reserve: None,
+                    },
+                )?);
+                let mut auth_cfg = config.build_auth_config()?;
+                auth_cfg.ports.webdav = Some(Arc::new(crate::plane::CredentialDav(dav.clone())));
+                config.authz.apply_to_auth_config(&mut auth_cfg);
+                dav_slot = Some(dav);
+                Ok(auth_cfg)
             },
-        )?);
-
-        let mut auth_cfg = config.build_auth_config()?;
-        auth_cfg.ports.webdav = Some(Arc::new(crate::plane::CredentialDav(dav_gateway.clone())));
-        auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
-        auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (probes, start_authority) = open_readonly_gateway_authority(
-            &pool,
-            config.base.metrics_bind,
-            config.authz.security_max_staleness_secs,
-            auth_cfg,
-        )?;
-        let (authority, sync_tracker) = start_authority.await?;
+        )
+        .await?;
+        let dav_gateway =
+            dav_slot.ok_or_else(|| Error::backend_message("webdav gateway not initialized"))?;
         let plane = crate::plane::isolation(&config)?;
         let role_gateway = Arc::new(WebdavRoleGateway::new(
-            Arc::clone(&authority),
+            Arc::clone(&boot.authority),
             dav_gateway,
             plane.clone(),
             &config,
-            Arc::clone(&sync_tracker),
-            gateway_kit::http::IdVaultStsClient::new(&config.id_vault_url, tls.clone())?,
+            Arc::clone(&boot.sync_tracker),
+            gateway_kit::http::IdVaultStsClient::new(&config.id_vault_url, boot.tls.clone())?,
         )?);
-        let drain_timeout = Duration::from_secs(config.base.drain_timeout_seconds);
-        let (stop, stopping) = watch::channel(false);
-        let (webdav_addr, http_task) = serve_webdav_http(
+        config.origin_view().check_edge_origin(
             config.base.bind,
-            tls,
-            &config,
-            Arc::clone(&authority),
-            role_gateway,
+            "nonloopback webdav listener requires an HTTPS public_origin",
+        )?;
+        let listener = TcpListener::bind(config.base.bind)
+            .await
+            .map_err(Error::backend)?;
+        let webdav_addr = listener.local_addr().map_err(Error::backend)?;
+        let drain_timeout = Duration::from_secs(config.base.drain_timeout_seconds);
+        let http_authority = Arc::clone(&boot.authority);
+        let lifecycle = boot.probes.start(
+            (Self::SERVICE_NAME, "WebDAV HTTP listener"),
             drain_timeout,
-            stopping.clone(),
-        )
-        .await?;
-
-        let sync_task = gateway_kit::security::spawn_authority_security_sync(
-            COMPONENT,
-            stopping,
-            sync_tracker,
-            pool.clone(),
-            Arc::clone(&authority),
-            auth::Authority::replace_quarantine_list,
+            boot.bootstrap,
+            plane,
+            (boot.authority, boot.sync_tracker),
+            |stopping| {
+                serve_webdav_http(
+                    listener,
+                    boot.tls,
+                    http_authority,
+                    role_gateway,
+                    drain_timeout,
+                    stopping,
+                )
+            },
         );
-
-        let metrics_plane = plane.clone();
-        let (ready, metrics, metrics_addr) =
-            probes.into_handles(Some(Arc::new(move || metrics_plane.render_openmetrics())));
-        ready.store(true, Ordering::Release);
 
         Ok(Self {
             webdav_addr,
-            plane,
-            metrics_addr,
-            drain_timeout,
-            ready,
-            stop,
-            sync_task: Some(sync_task),
-            http_task: Some(http_task),
-            authority: Some(authority),
-            metrics,
-            bootstrap: Some(bootstrap_handle),
+            lifecycle,
         })
     }
 
@@ -151,53 +122,24 @@ impl WebdavGatewayNode {
     }
 
     pub fn plane(&self) -> &Arc<gateway_kit::PlaneIsolation> {
-        &self.plane
+        self.lifecycle.plane()
     }
 
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
-        self.metrics_addr
+        self.lifecycle.metrics_addr
     }
 
     pub fn authority(&self) -> Option<&Arc<auth::Authority>> {
-        self.authority.as_ref()
+        Some(self.lifecycle.authority())
     }
 
     pub fn sync_quarantine_now(&self) -> Result<()> {
-        let (Some(boot), Some(auth)) = (&self.bootstrap, &self.authority) else {
-            return Ok(());
-        };
-        gateway_kit::security::sync_security_state(
-            boot.agent_pool(),
-            |records| auth.replace_quarantine_list(records),
-            || Ok(()),
-            || Ok(()),
-        )
+        self.lifecycle.sync_quarantine_now()
     }
 
     /// Graceful SIGTERM shutdown: fail `/readyz`, drain HTTP listener & `webdav::Gateway` + `Authority`.
-    pub async fn shutdown(mut self) -> Result<()> {
-        let auth = self.authority.take();
-        let plane = self.plane;
-        drain_async_gateway(
-            GatewayDrainSpec {
-                drain_timeout: self.drain_timeout,
-                ready: self.ready,
-                metrics: self.metrics.take(),
-                stop: self.stop,
-                sync_task: self.sync_task.take(),
-                listener_task: self.http_task.take(),
-                listener_label: "WebDAV HTTP listener",
-                bootstrap: self.bootstrap.take(),
-            },
-            |deadline| async move {
-                let _ = tokio::time::timeout(remaining_drain(deadline), plane.drain()).await;
-                if let Some(auth) = auth {
-                    auth.quiesce(remaining_drain(deadline)).await?;
-                }
-                Ok(())
-            },
-        )
-        .await
+    pub async fn shutdown(self) -> Result<()> {
+        self.lifecycle.shutdown().await
     }
 }
 
@@ -206,68 +148,55 @@ impl WebdavGatewayNode {
 /// `:authority` is normalized into `Host` before `dav-server` `Destination` and origin checks.
 /// Only `/dav` paths are served; every other path fails closed in [`route_webdav_request`].
 async fn serve_webdav_http(
-    address: SocketAddr,
+    listener: TcpListener,
     tls: Option<ClusterTlsSlot>,
-    config: &WebdavGatewayConfig,
     authority: Arc<auth::Authority>,
     role_gateway: Arc<WebdavRoleGateway>,
     drain_timeout: Duration,
     stopping: watch::Receiver<bool>,
-) -> Result<(SocketAddr, JoinHandle<Result<()>>)> {
-    config.origin_view().check_edge_origin(
-        address,
-        "nonloopback webdav listener requires an HTTPS public_origin",
-    )?;
-    let listener = TcpListener::bind(address).await.map_err(Error::backend)?;
-    let bound = listener.local_addr().map_err(Error::backend)?;
+) -> Result<()> {
     let server_cfg =
         HttpServerConfig::streaming(MAX_WEBDAV_CONNECTIONS, WEBDAV_HEADER_TIMEOUT, drain_timeout)
             .with_allowed_roles([PeerRole::Edge]);
-    let task = tokio::spawn(serve_api_http(
-        listener,
-        tls,
-        server_cfg,
-        stopping,
-        move |request, peer| {
-            let authority = Arc::clone(&authority);
-            let role_gateway = Arc::clone(&role_gateway);
-            async move {
-                let pre = match role_gateway.plane.try_acquire_preauth() {
-                    Ok(permit) => permit,
-                    Err(err) => return crate::plane::throttle(err.retry_after_secs),
-                };
-                // Forwarded-trust SSOT: `X-Forwarded-*` only from a verified `PeerRole::Edge`.
-                let transport = request_edge_transport(&request, peer.map(|p| p.ip()));
-                match route_webdav_request(&request) {
-                    WebdavRoute::RoleFirst => {
-                        role_gateway.handle_role_dav(request, transport, pre).await
-                    }
-                    WebdavRoute::Credential => {
-                        let mut request = request;
-                        let admission = match crate::plane::CredentialAdmission::begin(
-                            request.method().as_str(),
-                            pre,
-                            &authority,
-                        )
-                        .await
-                        {
-                            Ok(admission) => admission,
-                            Err(_) => {
-                                return auth::http::boxed_reply(auth::http::text_plain_response(
-                                    503,
-                                    "WebDAV revocation check unavailable",
-                                ));
-                            }
-                        };
-                        request.extensions_mut().insert(Arc::new(admission));
-                        authority.handle_dav_request(request, transport).await
-                    }
-                    WebdavRoute::NotWebdav => not_webdav_reply(),
+    serve_api_http(listener, tls, server_cfg, stopping, move |request, peer| {
+        let authority = Arc::clone(&authority);
+        let role_gateway = Arc::clone(&role_gateway);
+        async move {
+            let pre = match role_gateway.plane.try_acquire_preauth() {
+                Ok(permit) => permit,
+                Err(err) => return crate::plane::throttle(err.retry_after_secs),
+            };
+            // Forwarded-trust SSOT: `X-Forwarded-*` only from a verified `PeerRole::Edge`.
+            let transport = request_edge_transport(&request, peer.map(|p| p.ip()));
+            match route_webdav_request(&request) {
+                WebdavRoute::RoleFirst => {
+                    role_gateway.handle_role_dav(request, transport, pre).await
                 }
+                WebdavRoute::Credential => {
+                    let mut request = request;
+                    let admission = match crate::plane::CredentialAdmission::begin(
+                        request.method().as_str(),
+                        pre,
+                        &authority,
+                    )
+                    .await
+                    {
+                        Ok(admission) => admission,
+                        Err(_) => {
+                            return auth::http::boxed_reply(auth::http::text_plain_response(
+                                503,
+                                "WebDAV revocation check unavailable",
+                            ));
+                        }
+                    };
+                    request.extensions_mut().insert(Arc::new(admission));
+                    authority.handle_dav_request(request, transport).await
+                }
+                WebdavRoute::NotWebdav => not_webdav_reply(),
             }
-        },
-    ));
-    Ok((bound, task))
+        }
+    })
+    .await
 }
 
 /// Request classes the `:8081` listener serves; there is no auth front-door class.

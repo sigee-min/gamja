@@ -136,8 +136,8 @@ async fn signed_s3_publications_deliver_configured_function_events() -> Result<(
         tls_dir: Some(gateway_pki.path().to_path_buf()),
         ..Default::default()
     });
-    cfg.access.auth.public_origin = "http://127.0.0.1:9000".into();
-    cfg.access.auth.allow_insecure_loopback = true;
+    cfg.auth.public_origin = "http://127.0.0.1:9000".into();
+    cfg.auth.allow_insecure_loopback = true;
     let gateway = S3GatewayNode::start(cfg).await?;
     let addr = gateway.s3_addr();
     let tls = pki.slot(PeerRole::Edge, "edge-1");

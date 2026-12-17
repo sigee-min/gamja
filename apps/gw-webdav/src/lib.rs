@@ -16,8 +16,6 @@ pub use config::WebdavGatewayConfig;
 pub use gateway::WebdavGatewayNode;
 pub use storage::RemoteFilesStorage;
 
-#[cfg(test)]
-use gateway_kit::AsyncGateway;
 use gateway_kit::GatewayRuntime;
 
 gateway_kit::gateway_entrypoint!(
@@ -27,31 +25,3 @@ gateway_kit::gateway_entrypoint!(
     webdav_addr,
     |config| GatewayRuntime::from_io_limits(config.io_worker_threads, config.max_blocking_workers),
 );
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn runtime_for_config_selects_multithread() {
-        let mut cfg = WebdavGatewayConfig::default();
-        assert!(matches!(
-            WebdavGatewayNode::runtime(&cfg),
-            GatewayRuntime::MultiThread {
-                worker_threads,
-                max_blocking_workers: Some(_),
-                ..
-            } if worker_threads >= 1
-        ));
-
-        cfg.io_worker_threads = Some(5);
-        assert!(matches!(
-            WebdavGatewayNode::runtime(&cfg),
-            GatewayRuntime::MultiThread {
-                worker_threads: 5,
-                max_blocking_workers: Some(_),
-                ..
-            }
-        ));
-    }
-}

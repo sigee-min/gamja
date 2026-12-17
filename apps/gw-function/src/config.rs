@@ -6,7 +6,8 @@ use function::{
     runtime::{SANDBOX_RSS_OVERHEAD_MIB, parse_internal_endpoint},
 };
 use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, default_connections, load_env, read_config,
+    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, GatewayConfigSpec, apply_origin_auth_env,
+    default_connections,
 };
 use model::{Error, Result, env};
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use transport::{BootstrapConfig, http_client::EgressPolicy};
+use transport::http_client::EgressPolicy;
 
 const DEFAULT_FUNCTION_DRAIN_SECS: u64 = 70;
 
@@ -189,68 +190,6 @@ impl FunctionGatewayConfig {
         }
     }
 
-    pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base
-            .build_bootstrap_config(BaseSpec::FUNCTION.service_name)
-    }
-
-    pub fn read(path: &Path) -> Result<Self> {
-        read_config(
-            path,
-            &BaseSpec::FUNCTION,
-            |text| {
-                toml::from_str(text)
-                    .map_err(|_| Error::InvalidArgument(BaseSpec::FUNCTION.invalid_toml_err.into()))
-            },
-            |base, cfg| {
-                cfg.authz.resolve_paths(base);
-                cfg.config_dir = Some(base.to_owned());
-            },
-            |cfg| cfg.apply_env_with(|key| std::env::var(key).ok()),
-            Self::validate,
-        )
-    }
-
-    pub fn from_env() -> Result<Self> {
-        load_env(
-            |key| std::env::var(key).ok(),
-            Self::apply_env_with,
-            Self::validate,
-        )
-    }
-
-    fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
-        let env = EnvReader::new(get);
-        self.base.apply_env(&env, &BaseSpec::FUNCTION)?;
-        env.set_str(env::FUNCTION_REGION, &mut self.region);
-        env.set_parsed(
-            env::FUNCTION_MAX_CONNECTIONS,
-            &mut self.max_connections,
-            "invalid Function max_connections",
-        )?;
-        env.set_opt_str(
-            env::FUNCTION_S3_ENDPOINT,
-            &mut self.internal_gateways.s3_endpoint,
-        );
-        env.set_opt_str(
-            env::FUNCTION_SQS_ENDPOINT,
-            &mut self.internal_gateways.sqs_endpoint,
-        );
-        env.set_opt_str(
-            env::FUNCTION_TABLE_ENDPOINT,
-            &mut self.internal_gateways.table_endpoint,
-        );
-        env.set_opt_str(env::ID_VAULT_URL, &mut self.id_vault_url);
-        self.authz.apply_env(&env)?;
-        env.apply_edge_origin_env(
-            &[env::PUBLIC_ORIGIN],
-            &mut self.auth.public_origin,
-            &mut self.auth.allow_insecure_loopback,
-            &self.auth.trusted_proxy_ips,
-            &self.auth.trusted_proxy_cidrs,
-        )
-    }
-
     pub(crate) fn validate_container_memory(&self, limit_bytes: Option<u64>) -> Result<()> {
         const MIB: u64 = 1 << 20;
         // Covers the gateway, the default code cache and the shared request body budget.
@@ -319,9 +258,57 @@ impl FunctionGatewayConfig {
     }
 }
 
+impl GatewayConfigSpec for FunctionGatewayConfig {
+    const SPEC: BaseSpec = BaseSpec::FUNCTION;
+
+    fn base(&self) -> &BaseConfig {
+        &self.base
+    }
+
+    fn base_mut(&mut self) -> &mut BaseConfig {
+        &mut self.base
+    }
+
+    fn resolve_paths(&mut self, base_dir: &Path) {
+        self.authz.resolve_paths(base_dir);
+        self.config_dir = Some(base_dir.to_owned());
+    }
+
+    fn apply_service_env<F: Fn(&str) -> Option<String>>(
+        &mut self,
+        env: &EnvReader<F>,
+    ) -> Result<()> {
+        env.set_str(env::FUNCTION_REGION, &mut self.region);
+        env.set_parsed(
+            env::FUNCTION_MAX_CONNECTIONS,
+            &mut self.max_connections,
+            "invalid Function max_connections",
+        )?;
+        env.set_opt_str(
+            env::FUNCTION_S3_ENDPOINT,
+            &mut self.internal_gateways.s3_endpoint,
+        );
+        env.set_opt_str(
+            env::FUNCTION_SQS_ENDPOINT,
+            &mut self.internal_gateways.sqs_endpoint,
+        );
+        env.set_opt_str(
+            env::FUNCTION_TABLE_ENDPOINT,
+            &mut self.internal_gateways.table_endpoint,
+        );
+        env.set_opt_str(env::ID_VAULT_URL, &mut self.id_vault_url);
+        self.authz.apply_env(env)?;
+        apply_origin_auth_env(env, &mut self.auth)
+    }
+
+    fn validate_config(&self) -> Result<()> {
+        self.validate()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{BaseSpec, FunctionGatewayConfig};
+    use super::{BaseSpec, FunctionGatewayConfig, GatewayConfigSpec};
 
     #[test]
     fn flat_base_config_contract() -> std::result::Result<(), Box<dyn std::error::Error>> {

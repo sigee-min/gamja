@@ -3,27 +3,17 @@
 use crate::error::SqsWireFormat;
 use contracts::sqs::{MAX_SQS_DECODED_BYTES, MAX_SQS_WIRE_FRAME_BYTES};
 use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, RuntimeLimits, default_connections,
-    default_timeout_secs, load_env, loopback_addr, read_config,
+    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, GatewayConfigSpec, RuntimeLimits,
+    apply_origin_auth_env, default_connections, default_timeout_secs, loopback_addr,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use transport::BootstrapConfig;
 
 /// Minimal identity authority settings for SigV4/STS verification.
 pub type AuthSettings = auth::OriginAuthFileSettings;
 
 const DEFAULT_PORT: u16 = 8085;
-fn default_region() -> String {
-    "us-east-1".to_owned()
-}
-const fn default_active_requests() -> usize {
-    64
-}
-const fn default_blocking_workers() -> usize {
-    32
-}
 /// Minimum allowed per-request body size limit (4 KiB).
 pub const MIN_BODY_BYTES: usize = 4096;
 /// Hard ceiling for a single request body size limit (64 MiB).
@@ -73,21 +63,9 @@ pub(crate) const fn receive_admission_bytes(fmt: SqsWireFormat) -> usize {
 /// Default pre-auth request body read deadline in seconds.
 pub const DEFAULT_BODY_READ_TIMEOUT_SECS: u64 = 10;
 
-const fn default_max_body_bytes() -> usize {
-    20 * 1024 * 1024
-}
-const fn default_max_inflight_body_bytes() -> usize {
-    DEFAULT_MAX_INFLIGHT_BODY_BYTES
-}
 pub(crate) const fn default_max_inflight_response_bytes() -> usize {
     // Leave room to encode an XML reply with heavy escaping while its RPC data is charged.
     320 * 1024 * 1024
-}
-const fn default_body_read_timeout_secs() -> u64 {
-    DEFAULT_BODY_READ_TIMEOUT_SECS
-}
-const fn default_clock_skew_secs() -> u64 {
-    300
 }
 
 /// Optional declarative authz bootstrap & staleness settings for `gamja-gw-sqs`.
@@ -95,59 +73,47 @@ pub type AuthzSettings = gateway_kit::AuthzSettings;
 
 /// Top-level configuration for `gamja-gw-sqs`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
 pub struct SqsGatewayConfig {
     #[serde(
         flatten,
         deserialize_with = "BaseConfigWire::deserialize_strict::<DEFAULT_PORT, _>"
     )]
     pub base: BaseConfig,
-    #[serde(default = "default_region")]
     pub region: String,
-    #[serde(default)]
     pub auth: AuthSettings,
-    #[serde(default)]
     pub authz: AuthzSettings,
-    #[serde(default = "default_connections")]
     pub max_connections: usize,
-    #[serde(default = "default_active_requests")]
     pub max_active_requests: usize,
-    #[serde(default = "default_blocking_workers")]
     pub max_blocking_workers: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub io_worker_threads: Option<usize>,
-    #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
-    #[serde(default = "default_max_inflight_body_bytes")]
     pub max_inflight_body_bytes: usize,
     /// Process-wide budget for ReceiveMessage RPC and encoded HTTP response buffers.
-    #[serde(default = "default_max_inflight_response_bytes")]
     pub max_inflight_response_bytes: usize,
-    #[serde(default = "default_body_read_timeout_secs")]
     pub body_read_timeout_seconds: u64,
-    #[serde(default = "default_timeout_secs")]
     pub request_timeout_seconds: u64,
-    #[serde(default = "default_clock_skew_secs")]
     pub max_clock_skew_seconds: u64,
 }
 
 impl Default for SqsGatewayConfig {
     fn default() -> Self {
-        let runtime = RuntimeLimits::with_blocking_workers(default_blocking_workers());
         Self {
             base: BaseConfig::with_bind(loopback_addr(DEFAULT_PORT)),
-            region: default_region(),
+            region: "us-east-1".to_owned(),
             auth: AuthSettings::default(),
             authz: AuthzSettings::default(),
             max_connections: default_connections(),
-            max_active_requests: default_active_requests(),
-            max_blocking_workers: runtime.max_blocking_workers,
-            io_worker_threads: runtime.io_worker_threads,
-            max_body_bytes: default_max_body_bytes(),
-            max_inflight_body_bytes: default_max_inflight_body_bytes(),
+            max_active_requests: 64,
+            max_blocking_workers: 32,
+            io_worker_threads: None,
+            max_body_bytes: 20 * 1024 * 1024,
+            max_inflight_body_bytes: DEFAULT_MAX_INFLIGHT_BODY_BYTES,
             max_inflight_response_bytes: default_max_inflight_response_bytes(),
-            body_read_timeout_seconds: default_body_read_timeout_secs(),
+            body_read_timeout_seconds: DEFAULT_BODY_READ_TIMEOUT_SECS,
             request_timeout_seconds: default_timeout_secs(),
-            max_clock_skew_seconds: default_clock_skew_secs(),
+            max_clock_skew_seconds: 300,
         }
     }
 }
@@ -155,79 +121,6 @@ impl Default for SqsGatewayConfig {
 impl SqsGatewayConfig {
     pub const fn runtime_limits(&self) -> RuntimeLimits {
         RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
-    }
-
-    pub fn read(path: &Path) -> Result<Self> {
-        read_config(
-            path,
-            &BaseSpec::SQS,
-            |text| {
-                toml::from_str(text)
-                    .map_err(|_| Error::InvalidArgument(BaseSpec::SQS.invalid_toml_err.into()))
-            },
-            |base, cfg| {
-                cfg.authz.resolve_paths(base);
-            },
-            |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
-            Self::validate,
-        )
-    }
-
-    pub fn from_env() -> Result<Self> {
-        Self::from_env_with(|k| std::env::var(k).ok())
-    }
-
-    pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        load_env(get, Self::apply_env_with, Self::validate)
-    }
-
-    fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
-        let env = EnvReader::new(get);
-        self.base.apply_env(&env, &BaseSpec::SQS)?;
-        env.set_str(gamja_env::SQS_REGION, &mut self.region);
-        self.authz.apply_env(&env)?;
-        env.apply_edge_origin_env(
-            &[gamja_env::PUBLIC_ORIGIN],
-            &mut self.auth.public_origin,
-            &mut self.auth.allow_insecure_loopback,
-            &self.auth.trusted_proxy_ips,
-            &self.auth.trusted_proxy_cidrs,
-        )?;
-        env.set_parsed(
-            "GAMJA_SQS_MAX_CONNECTIONS",
-            &mut self.max_connections,
-            "invalid GAMJA_SQS_MAX_CONNECTIONS",
-        )?;
-        env.set_parsed(
-            "GAMJA_SQS_MAX_BLOCKING_WORKERS",
-            &mut self.max_blocking_workers,
-            "invalid GAMJA_SQS_MAX_BLOCKING_WORKERS",
-        )?;
-        env.set_parsed(
-            "GAMJA_SQS_MAX_BODY_BYTES",
-            &mut self.max_body_bytes,
-            "invalid GAMJA_SQS_MAX_BODY_BYTES",
-        )?;
-        env.set_parsed(
-            "GAMJA_SQS_MAX_INFLIGHT_BODY_BYTES",
-            &mut self.max_inflight_body_bytes,
-            "invalid GAMJA_SQS_MAX_INFLIGHT_BODY_BYTES",
-        )?;
-        env.set_parsed(
-            gamja_env::SQS_MAX_INFLIGHT_RESPONSE_BYTES,
-            &mut self.max_inflight_response_bytes,
-            "invalid GAMJA_SQS_MAX_INFLIGHT_RESPONSE_BYTES",
-        )?;
-        env.set_parsed(
-            "GAMJA_SQS_BODY_READ_TIMEOUT_SECONDS",
-            &mut self.body_read_timeout_seconds,
-            "invalid GAMJA_SQS_BODY_READ_TIMEOUT_SECONDS",
-        )?;
-        Ok(())
-    }
-
-    pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base.build_bootstrap_config(BaseSpec::SQS.service_name)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -257,5 +150,64 @@ impl SqsGatewayConfig {
             .validate(128, BaseSpec::SQS.invalid_limits_err)?;
         self.base
             .validate_with_max_active(&BaseSpec::SQS, self.max_active_requests)
+    }
+}
+
+impl GatewayConfigSpec for SqsGatewayConfig {
+    const SPEC: BaseSpec = BaseSpec::SQS;
+
+    fn base(&self) -> &BaseConfig {
+        &self.base
+    }
+
+    fn base_mut(&mut self) -> &mut BaseConfig {
+        &mut self.base
+    }
+
+    fn resolve_paths(&mut self, base_dir: &Path) {
+        self.authz.resolve_paths(base_dir);
+    }
+
+    fn apply_service_env<F: Fn(&str) -> Option<String>>(
+        &mut self,
+        env: &EnvReader<F>,
+    ) -> Result<()> {
+        env.set_str(gamja_env::SQS_REGION, &mut self.region);
+        self.authz.apply_env(env)?;
+        apply_origin_auth_env(env, &mut self.auth)?;
+        env.set_parsed(
+            "GAMJA_SQS_MAX_CONNECTIONS",
+            &mut self.max_connections,
+            "invalid GAMJA_SQS_MAX_CONNECTIONS",
+        )?;
+        env.set_parsed(
+            "GAMJA_SQS_MAX_BLOCKING_WORKERS",
+            &mut self.max_blocking_workers,
+            "invalid GAMJA_SQS_MAX_BLOCKING_WORKERS",
+        )?;
+        env.set_parsed(
+            "GAMJA_SQS_MAX_BODY_BYTES",
+            &mut self.max_body_bytes,
+            "invalid GAMJA_SQS_MAX_BODY_BYTES",
+        )?;
+        env.set_parsed(
+            "GAMJA_SQS_MAX_INFLIGHT_BODY_BYTES",
+            &mut self.max_inflight_body_bytes,
+            "invalid GAMJA_SQS_MAX_INFLIGHT_BODY_BYTES",
+        )?;
+        env.set_parsed(
+            gamja_env::SQS_MAX_INFLIGHT_RESPONSE_BYTES,
+            &mut self.max_inflight_response_bytes,
+            "invalid GAMJA_SQS_MAX_INFLIGHT_RESPONSE_BYTES",
+        )?;
+        env.set_parsed(
+            "GAMJA_SQS_BODY_READ_TIMEOUT_SECONDS",
+            &mut self.body_read_timeout_seconds,
+            "invalid GAMJA_SQS_BODY_READ_TIMEOUT_SECONDS",
+        )
+    }
+
+    fn validate_config(&self) -> Result<()> {
+        self.validate()
     }
 }

@@ -21,46 +21,23 @@ use function::{
 };
 use gateway_kit::sigv4::GatewaySigV4Authorizer;
 use gateway_kit::{
-    GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway,
-    open_readonly_gateway_authority, remaining_drain,
+    AsyncGateway, BootstrappedGateway, GatewayConfigSpec, GatewayLifecycle, LifecycleOptions,
+    remaining_drain,
 };
 use model::Result;
-use std::{
-    net::SocketAddr,
-    pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
-use tokio::{
-    net::TcpListener,
-    sync::{oneshot, watch},
-    task::JoinHandle,
-};
-use transport::{AsyncLiveEventPublisher, BootstrapHandle, BootstrapMode, MetricsServerHandle};
-
-const COMPONENT: &str = "gamja-gw-function";
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{net::TcpListener, task::JoinHandle};
+use transport::{AsyncLiveEventPublisher, BootstrapMode};
 
 /// Running stateless `gamja-gw-function` server handle.
 pub struct FunctionGatewayNode {
     app: Arc<FunctionGatewayApp>,
     http_addr: SocketAddr,
-    metrics_addr: Option<SocketAddr>,
-    drain_timeout: Duration,
-    ready: Arc<AtomicBool>,
-    stop: watch::Sender<bool>,
-    exited: Option<oneshot::Receiver<()>>,
-    task: Option<JoinHandle<Result<()>>>,
-    sync_task: Option<JoinHandle<()>>,
     cleanup_task: JoinHandle<()>,
     async_workers: Option<AsyncWorkerPool>,
     esm_supervisor: Option<function::esm::EsmSupervisor>,
     live_events_publisher: Arc<AsyncLiveEventPublisher>,
-    authority: Option<Arc<auth::Authority>>,
-    metrics: Option<MetricsServerHandle>,
-    bootstrap: Option<BootstrapHandle>,
+    pub(crate) lifecycle: GatewayLifecycle,
 }
 
 impl FunctionGatewayNode {
@@ -83,36 +60,32 @@ impl FunctionGatewayNode {
         };
         denied_read_paths.extend(config.config_dir.clone());
         denied_read_paths.extend(config.authz.bootstrap_file.clone());
-        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
-        let (bootstrap_handle, tls) = bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
-
-        let pool = bootstrap_handle.agent_pool().clone();
 
         let mut auth_cfg = config.auth.to_auth_config()?;
-        auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
-        auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (probes, start_authority) = open_readonly_gateway_authority(
-            &pool,
-            config.base.metrics_bind,
-            config.authz.security_max_staleness_secs,
-            auth_cfg,
-        )?;
-        let (authority, sync_tracker) = start_authority.await?;
+        config.authz.apply_to_auth_config(&mut auth_cfg);
+        let boot = BootstrappedGateway::start_with(
+            boot_cfg,
+            &config.base,
+            Arc::new(model::time::SystemClock),
+            |_| Ok(auth_cfg),
+        )
+        .await?;
 
-        let tables = pool.platform_tables();
+        let tables = boot.pool.platform_tables();
         let metadata =
             tokio::task::spawn_blocking(move || PlatformFunctionMetadataStore::new(tables))
                 .await
                 .map_err(model::Error::backend)?
                 .map_err(service::startup_error)?;
-        let objects = Arc::new(pool.pooled_objects(None, Some("protocol:function"))?);
-        let sqs_port: Arc<dyn SqsPort> = Arc::new(pool.sqs_client()?);
+        let objects = Arc::new(boot.pool.pooled_objects(None, Some("protocol:function"))?);
+        let sqs_port: Arc<dyn SqsPort> = Arc::new(boot.pool.sqs_client()?);
         let async_queue: Arc<dyn AsyncInvocationQueue> = Arc::new(
             SqsAsyncInvocationQueue::ensure(sqs_port, &config.region)
                 .await
                 .map_err(service::startup_error)?,
         );
-        let live_events_publisher = pool
+        let live_events_publisher = boot
+            .pool
             .live_events_client()?
             .into_async_publisher(tokio::runtime::Handle::current());
         let service = build_service_with_events(
@@ -121,7 +94,7 @@ impl FunctionGatewayNode {
             objects,
             Arc::new(IdVaultRoleAssumer::new(
                 config.id_vault_url.as_deref(),
-                tls.clone(),
+                boot.tls.clone(),
             )?),
             SandboxWorkerSpec {
                 program: std::env::current_exe()?,
@@ -131,7 +104,7 @@ impl FunctionGatewayNode {
             },
             async_queue,
             GatewayServiceExtras {
-                cluster_tls: tls.clone(),
+                cluster_tls: boot.tls.clone(),
                 event_publisher: Arc::clone(&live_events_publisher)
                     as Arc<dyn contracts::events::TraceEventPublisher>,
             },
@@ -140,25 +113,14 @@ impl FunctionGatewayNode {
             config.region.clone(),
             &["lambda"],
             300,
-            Some(Arc::clone(&authority)),
+            Some(Arc::clone(&boot.authority)),
         )
-        .with_sync_tracker(Arc::clone(&sync_tracker));
-        verifier.stack_pool = Some(pool.clone());
+        .with_sync_tracker(Arc::clone(&boot.sync_tracker));
+        verifier.stack_pool = Some(boot.pool.clone());
         let app = FunctionGatewayApp::new(Arc::clone(&service), verifier, &config)?;
 
         let listener = TcpListener::bind(config.base.bind).await?;
         let http_addr = listener.local_addr()?;
-
-        let (stop, stopping) = watch::channel(false);
-        let (exited_tx, exited) = oneshot::channel();
-        let sync_task = Some(gateway_kit::security::spawn_authority_security_sync(
-            COMPONENT,
-            stop.subscribe(),
-            sync_tracker,
-            pool.clone(),
-            Arc::clone(&authority),
-            auth::Authority::replace_quarantine_list,
-        ));
 
         let max_conns = config.max_connections;
         let req_timeout = Duration::from_secs(config.request_timeout_seconds);
@@ -194,42 +156,38 @@ impl FunctionGatewayNode {
             vec![esm_poller, schedule_poller, stream_poller],
             supervisor_config,
         ));
-        let cleanup_task = service::spawn_cleanup(service, stop.subscribe());
         let listener_app = Arc::clone(&app);
-        let task = tokio::spawn(async move {
-            let res = serve_http(
-                listener,
-                tls,
-                listener_app,
-                max_conns,
-                req_timeout,
-                drain,
-                stopping,
-            )
-            .await;
-            let _ = exited_tx.send(());
-            res
-        });
-
-        let (ready, metrics, metrics_addr) = probes.into_handles(Some(extra_metrics));
-        ready.store(true, Ordering::Release);
+        let lifecycle = boot.probes.start_with(
+            (Self::SERVICE_NAME, "Function HTTP listener"),
+            drain,
+            boot.bootstrap,
+            Arc::clone(app.plane()),
+            (boot.authority, boot.sync_tracker),
+            LifecycleOptions {
+                extra_metrics: Some(extra_metrics),
+                ..Default::default()
+            },
+            |stopping| {
+                serve_http(
+                    listener,
+                    boot.tls,
+                    listener_app,
+                    max_conns,
+                    req_timeout,
+                    drain,
+                    stopping,
+                )
+            },
+        );
+        let cleanup_task = service::spawn_cleanup(service, lifecycle.stop_receiver());
         Ok(Self {
             app,
             http_addr,
-            metrics_addr,
-            drain_timeout: drain,
-            ready,
-            stop,
-            exited: Some(exited),
-            task: Some(task),
-            sync_task,
             cleanup_task,
             async_workers,
             esm_supervisor,
             live_events_publisher,
-            authority: Some(authority),
-            metrics,
-            bootstrap: Some(bootstrap_handle),
+            lifecycle,
         })
     }
 
@@ -238,38 +196,18 @@ impl FunctionGatewayNode {
     }
 
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
-        self.metrics_addr
-    }
-
-    pub(crate) fn exit_future(
-        &mut self,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
-        gateway_kit::listener_exit_future(
-            self.exited.take(),
-            "Function HTTP listener stopped unexpectedly",
-        )
+        self.lifecycle.metrics_addr
     }
 
     /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener, drain async workers, quiesce Authority, stop probes.
     pub async fn shutdown(mut self) -> Result<()> {
-        let auth = self.authority.take();
         let app = self.app;
         let mut cleanup = self.cleanup_task;
         let async_workers = self.async_workers.take();
         let esm_supervisor = self.esm_supervisor.take();
         let live_events_publisher = self.live_events_publisher;
-        drain_async_gateway(
-            GatewayDrainSpec {
-                drain_timeout: self.drain_timeout,
-                ready: self.ready,
-                metrics: self.metrics.take(),
-                stop: self.stop,
-                sync_task: self.sync_task.take(),
-                listener_task: self.task.take(),
-                listener_label: "Function HTTP listener",
-                bootstrap: self.bootstrap.take(),
-            },
-            |deadline| async move {
+        self.lifecycle
+            .shutdown_custom(|deadline, auth| async move {
                 if let Some(esm) = esm_supervisor {
                     esm.shutdown(remaining_drain(deadline)).await;
                 }
@@ -285,13 +223,9 @@ impl FunctionGatewayNode {
                 }
                 app.drain(remaining_drain(deadline)).await?;
                 live_events_publisher.shutdown();
-                if let Some(auth) = auth {
-                    auth.quiesce(remaining_drain(deadline)).await?;
-                }
-                Ok(())
-            },
-        )
-        .await
+                auth.quiesce(remaining_drain(deadline)).await
+            })
+            .await
     }
 }
 

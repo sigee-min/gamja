@@ -2658,6 +2658,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "toml",
  "tower",
  "transport",
  "url",

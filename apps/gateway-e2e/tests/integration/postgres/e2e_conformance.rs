@@ -1020,6 +1020,7 @@ async fn rds_data_api_resolves_secret_arn_and_binds_db_user() {
 
 #[test]
 fn config_env_overrides_and_validation_rules() {
+    use gateway_kit::GatewayConfigSpec as _;
     let cfg = RdbGatewayConfig::from_env_with(|k| match k {
         "GAMJA_RDB_BIND" => Some("0.0.0.0:5432".into()),
         "GAMJA_RDB_DATA_API_BIND" => Some("0.0.0.0:8086".into()),

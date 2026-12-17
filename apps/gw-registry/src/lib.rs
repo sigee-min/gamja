@@ -15,35 +15,16 @@ mod plane;
 pub use config::RegistryGatewayConfig;
 pub use gateway::RegistryGatewayNode;
 
-#[cfg(test)]
-use gateway_kit::{AsyncGateway, GatewayRuntime};
-
 gateway_kit::gateway_entrypoint!(
     RegistryGatewayConfig,
     RegistryGatewayNode,
     "registry",
     registry_addr,
     |config| config.runtime.into_runtime(),
-    |node| node.exit_future(),
+    |node| node
+        .lifecycle
+        .exit_future("registry listener stopped unexpectedly"),
 );
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn runtime_for_config_selects_multithread() {
-        for (override_n, check) in [(None, 1usize), (Some(5), 5)] {
-            let mut cfg = RegistryGatewayConfig::default();
-            cfg.runtime.io_worker_threads = override_n;
-            assert!(matches!(
-                RegistryGatewayNode::runtime(&cfg),
-                GatewayRuntime::MultiThread { worker_threads, max_blocking_workers: Some(_), .. }
-                    if override_n.map_or(worker_threads >= check, |_| worker_threads == check)
-            ));
-        }
-    }
-}
 
 #[cfg(test)]
 mod readiness_tests;

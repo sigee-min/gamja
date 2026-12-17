@@ -224,6 +224,7 @@ pub(crate) async fn send_signed_http(
 
 #[test]
 fn config_env_overrides_and_validation() {
+    use gateway_kit::GatewayConfigSpec as _;
     let cfg = SqsGatewayConfig::from_env_with(|k| match k {
         "GAMJA_SQS_BIND" => Some("127.0.0.1:8085".into()),
         "GAMJA_SQS_REGION" => Some("ap-northeast-2".into()),

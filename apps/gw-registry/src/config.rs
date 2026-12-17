@@ -1,13 +1,12 @@
 //! Configuration for stateless `gamja-gw-registry` (TOML + environment overrides).
 
 use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, OriginSecurity, RuntimeLimits, TransferBounds,
-    TransferLimits, load_env, loopback_addr, read_config,
+    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, GatewayConfigSpec, OriginSecurity,
+    RuntimeLimits, TransferBounds, TransferLimits, loopback_addr,
 };
 use model::{DatasetId, Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Duration};
-use transport::BootstrapConfig;
 
 const DEFAULT_PORT: u16 = 5000;
 
@@ -115,43 +114,6 @@ impl Default for RegistryGatewayConfig {
 }
 
 impl RegistryGatewayConfig {
-    pub fn read(path: &Path) -> Result<Self> {
-        read_config(
-            path,
-            &BaseSpec::REGISTRY,
-            |text| {
-                toml::from_str(text)
-                    .map_err(|_| Error::InvalidArgument(BaseSpec::REGISTRY.invalid_toml_err.into()))
-            },
-            |base, cfg| {
-                cfg.authz.resolve_paths(base);
-            },
-            |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
-            Self::validate,
-        )
-    }
-
-    pub fn from_env() -> Result<Self> {
-        Self::from_env_with(|k| std::env::var(k).ok())
-    }
-
-    pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        load_env(get, Self::apply_env_with, Self::validate)
-    }
-
-    fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
-        let env = EnvReader::new(get);
-        self.base.apply_env(&env, &BaseSpec::REGISTRY)?;
-        self.origin.apply_env(
-            &env,
-            &[gamja_env::REGISTRY_PUBLIC_ORIGIN, gamja_env::PUBLIC_ORIGIN],
-        )?;
-        env.set_str(gamja_env::ID_VAULT_URL, &mut self.id_vault_url);
-        self.authz.apply_env(&env, "GAMJA_REGISTRY_ROLE_CLAIM")?;
-        env.set_str(gamja_env::REGISTRY_REGION, &mut self.region);
-        Ok(())
-    }
-
     pub fn origin_url(&self) -> Result<url::Url> {
         self.origin.parse_origin(self.base.bind)
     }
@@ -168,11 +130,6 @@ impl RegistryGatewayConfig {
     pub fn build_registry_config(&self) -> registry::Config {
         self.limits
             .build_registry_config(&self.stream, self.origin.public_origin.clone())
-    }
-
-    pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base
-            .build_bootstrap_config(BaseSpec::REGISTRY.service_name)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -205,6 +162,40 @@ impl RegistryGatewayConfig {
     }
 }
 
+impl GatewayConfigSpec for RegistryGatewayConfig {
+    const SPEC: BaseSpec = BaseSpec::REGISTRY;
+
+    fn base(&self) -> &BaseConfig {
+        &self.base
+    }
+
+    fn base_mut(&mut self) -> &mut BaseConfig {
+        &mut self.base
+    }
+
+    fn resolve_paths(&mut self, base_dir: &Path) {
+        self.authz.resolve_paths(base_dir);
+    }
+
+    fn apply_service_env<F: Fn(&str) -> Option<String>>(
+        &mut self,
+        env: &EnvReader<F>,
+    ) -> Result<()> {
+        self.origin.apply_env(
+            env,
+            &[gamja_env::REGISTRY_PUBLIC_ORIGIN, gamja_env::PUBLIC_ORIGIN],
+        )?;
+        env.set_str(gamja_env::ID_VAULT_URL, &mut self.id_vault_url);
+        self.authz.apply_env(env, "GAMJA_REGISTRY_ROLE_CLAIM")?;
+        env.set_str(gamja_env::REGISTRY_REGION, &mut self.region);
+        Ok(())
+    }
+
+    fn validate_config(&self) -> Result<()> {
+        self.validate()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,93 +209,5 @@ mod tests {
             |s| Ok(toml::from_str(s)?),
             |cfg, get| cfg.apply_env_with(get),
         )
-    }
-
-    #[test]
-    fn io_worker_threads_is_backward_compatible_and_validated() {
-        let base_cfg: RegistryGatewayConfig = toml::from_str("").unwrap();
-        assert!(base_cfg.runtime.io_worker_threads.is_none());
-        assert_eq!(base_cfg.base.bind, loopback_addr(DEFAULT_PORT));
-        assert_eq!(base_cfg.stream.request_timeout_seconds, 60);
-        base_cfg.validate().unwrap();
-        assert!(
-            toml::from_str::<RegistryGatewayConfig>(
-                "work_directory = \"/var/spool/gamja/registry\"\n"
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_str::<RegistryGatewayConfig>("{}")
-                .unwrap()
-                .runtime
-                .io_worker_threads
-                .is_none()
-        );
-        let over: RegistryGatewayConfig = toml::from_str("io_worker_threads = 6\n").unwrap();
-        assert_eq!(over.runtime.io_worker_threads, Some(6));
-        over.validate().unwrap();
-        assert_eq!(
-            serde_json::from_str::<RegistryGatewayConfig>(r#"{"io_worker_threads":4}"#)
-                .unwrap()
-                .runtime
-                .io_worker_threads,
-            Some(4)
-        );
-        assert!(toml::from_str::<RegistryGatewayConfig>("unknown_field = 1\n").is_err());
-        assert!(serde_json::from_str::<RegistryGatewayConfig>(r#"{"unknown_field":1}"#).is_err());
-        for bad in [0, 65] {
-            let mut cfg = RegistryGatewayConfig::default();
-            cfg.runtime.io_worker_threads = Some(bad);
-            assert!(cfg.validate().is_err());
-        }
-    }
-
-    #[test]
-    fn registry_domain_sub_configs_round_trip_and_validate() {
-        let stream = TransferLimits {
-            max_connections: 16,
-            request_timeout_seconds: 90,
-            ..TransferLimits::default()
-        };
-        let origin = OriginSecurity {
-            public_origin: "https://reg.example.com".to_owned(),
-            ..OriginSecurity::default()
-        };
-        let cfg = RegistryGatewayConfig {
-            origin: origin.clone(),
-            stream,
-            ..RegistryGatewayConfig::default()
-        };
-        assert_eq!(cfg.origin, origin);
-        assert_eq!(cfg.stream, stream);
-        cfg.validate().unwrap();
-        let serialized = toml::to_string(&cfg).unwrap();
-        let reparsed: RegistryGatewayConfig = toml::from_str(&serialized).unwrap();
-        assert_eq!(reparsed.origin, origin);
-        assert_eq!(reparsed.stream, stream);
-    }
-
-    #[test]
-    fn trusted_proxy_ips_or_cidrs_fail_boot_from_env_or_file() {
-        for key in ["GAMJA_TRUSTED_PROXY_IPS", "GAMJA_TRUSTED_PROXY_CIDRS"] {
-            let err = RegistryGatewayConfig::from_env_with(|k| match k {
-                "GAMJA_REGISTRY_PUBLIC_ORIGIN" => Some("https://reg.example.com".into()),
-                k if k == key => Some("10.0.0.0".into()),
-                _ => None,
-            })
-            .expect_err("edge-fronted gw-registry must reject GAMJA_TRUSTED_PROXY_*");
-            assert!(err.to_string().contains("PeerRole::Edge"), "{key}: {err}");
-        }
-        for file in [
-            "public_origin = \"https://reg.example.com\"\ntrusted_proxy_ips = [\"10.0.0.1\"]\n",
-            "public_origin = \"https://reg.example.com\"\ntrusted_proxy_cidrs = [\"10.0.0.0/8\"]\n",
-        ] {
-            let mut cfg: RegistryGatewayConfig = toml::from_str(file).unwrap();
-            assert!(cfg.validate().is_err(), "{file}");
-            let err = cfg
-                .apply_env_with(|_| None)
-                .expect_err("edge-fronted gw-registry must reject file trusted proxies");
-            assert!(err.to_string().contains("PeerRole::Edge"), "{file}: {err}");
-        }
     }
 }

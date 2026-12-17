@@ -11,9 +11,8 @@ use crate::{
 };
 use contracts::table::platform_specs::kvstore_platform_table_specs;
 use gateway_kit::{
-    ExtraMetricsProvider, GatewayDrainSpec, PlaneIsolation, bootstrap_gateway_mtls_async,
+    AsyncGateway, BootstrappedGateway, ExtraMetricsProvider, GatewayDrainSpec, PlaneIsolation,
     drain_async_gateway, http::ListenerTlsAcceptor, remaining_drain,
-    security::open_readonly_gateway_authority_with_tables,
 };
 use kvstore::pubsub::PubSubOrigin;
 use kvstore::{KvEngine, KvstoreControlStore, PubSubBroker, PubSubConfig};
@@ -72,14 +71,13 @@ impl KvGatewayNode {
         let pod_id = resolve_origin(config.validate_with_origin()?, |bytes| {
             getrandom::fill(bytes).map_err(Error::backend)
         })?;
-        let boot_cfg = config.build_bootstrap_config()?;
-        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
-        let (bootstrap_handle, cluster_tls) =
-            bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
-
-        let pool = bootstrap_handle.agent_pool().clone();
+        let mut auth_cfg = config.auth.to_auth_config()?;
+        config.authz.apply_to_auth_config(&mut auth_cfg);
+        let boot =
+            BootstrappedGateway::start(&config.base, Self::SERVICE_NAME, auth_cfg, clock.clone())
+                .await?;
         let tls_acceptor = match config.tls.mode {
-            KvTlsMode::EdgeMtls => ListenerTlsAcceptor::edge_mtls(cluster_tls.clone(), "kvstore")?,
+            KvTlsMode::EdgeMtls => ListenerTlsAcceptor::edge_mtls(boot.tls.clone(), "kvstore")?,
             KvTlsMode::ServerTls => ListenerTlsAcceptor::server_tls_from_files(
                 config.tls.cert_path.as_deref(),
                 config.tls.key_path.as_deref(),
@@ -88,7 +86,7 @@ impl KvGatewayNode {
             KvTlsMode::Direct => ListenerTlsAcceptor::PlaintextLoopback,
         };
 
-        let platform_tables = pool.platform_tables();
+        let platform_tables = boot.pool.platform_tables();
         let table_ids = tokio::task::spawn_blocking({
             let pt = platform_tables.clone();
             move || pt.ensure_tables(&kvstore_platform_table_specs())
@@ -105,18 +103,14 @@ impl KvGatewayNode {
                 ));
             }
         };
-
-        let mut auth_cfg = config.auth.to_auth_config()?;
-        auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
-        auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (probes, start_authority) = open_readonly_gateway_authority_with_tables(
-            &pool,
-            config.base.metrics_bind,
-            config.authz.security_max_staleness_secs,
-            auth_cfg,
-            clock.clone(),
-        )?;
-        let (authority, _, sync_tracker) = start_authority.await?;
+        let (bootstrap_handle, cluster_tls, pool, probes, authority, sync_tracker) = (
+            boot.bootstrap,
+            boot.tls,
+            boot.pool,
+            boot.probes,
+            boot.authority,
+            boot.sync_tracker,
+        );
 
         let table_port = Arc::clone(platform_tables.tables());
         let engine = Arc::new(KvEngine::new(

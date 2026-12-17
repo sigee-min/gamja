@@ -500,8 +500,8 @@ fn base_cfg(
         cert_dns: Vec::new(),
         cert_ips: Vec::new(),
     });
-    cfg.access.auth.public_origin = "http://127.0.0.1:9000".into();
-    cfg.access.auth.allow_insecure_loopback = true;
+    cfg.auth.public_origin = "http://127.0.0.1:9000".into();
+    cfg.auth.allow_insecure_loopback = true;
     cfg
 }
 

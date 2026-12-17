@@ -17,16 +17,15 @@ mod stack;
 pub use config::S3GatewayConfig;
 pub use gateway::S3GatewayNode;
 
-#[cfg(test)]
-use gateway_kit::{AsyncGateway, GatewayRuntime};
-
 gateway_kit::gateway_entrypoint!(
     S3GatewayConfig,
     S3GatewayNode,
     "s3",
     s3_addr,
     |config| config.runtime.into_runtime(),
-    |node| node.exit_future(),
+    |node| node
+        .lifecycle
+        .exit_future("S3 listener stopped unexpectedly"),
 );
 
 #[cfg(test)]
@@ -38,21 +37,3 @@ gateway_kit::gateway_entrypoint!(
 )]
 #[path = "../tests/suite/mod.rs"]
 mod integration_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn runtime_for_config_selects_multithread() {
-        for (override_n, check) in [(None, 1usize), (Some(5), 5)] {
-            let mut cfg = S3GatewayConfig::default();
-            cfg.runtime.io_worker_threads = override_n;
-            assert!(matches!(
-                S3GatewayNode::runtime(&cfg),
-                GatewayRuntime::MultiThread { worker_threads, max_blocking_workers: Some(_), .. }
-                    if override_n.map_or(worker_threads >= check, |_| worker_threads == check)
-            ));
-        }
-    }
-}

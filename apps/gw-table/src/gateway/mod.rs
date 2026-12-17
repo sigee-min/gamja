@@ -19,10 +19,7 @@ pub use router::{GatewayApp, GatewayLimits, GatewayRuntimeConfig, serve_http};
 use crate::{
     admission::TableAdmissionController, auth_sigv4::SigV4Verifier, config::TableGatewayConfig,
 };
-use gateway_kit::{
-    AsyncGateway, PlaneIsolation, bootstrap_gateway_mtls_async, lifecycle::GatewayLifecycle,
-    security::open_readonly_gateway_authority_with_tables,
-};
+use gateway_kit::{AsyncGateway, BootstrappedGateway, GatewayLifecycle, PlaneIsolation};
 use model::Result;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
@@ -45,27 +42,14 @@ impl TableGatewayNode {
     ) -> Result<Self> {
         config.validate()?;
 
-        let boot_cfg = config.build_bootstrap_config()?;
-        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
-        let (bootstrap_handle, tls) = bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
-
-        let pool = bootstrap_handle.agent_pool().clone();
-        let controller = bootstrap_handle.controller().cloned();
-
         let mut auth_cfg = config.auth.to_auth_config()?;
-        auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
-        auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (probes, start_authority) = open_readonly_gateway_authority_with_tables(
-            &pool,
-            config.base.metrics_bind,
-            config.authz.security_max_staleness_secs,
-            auth_cfg,
-            clock,
-        )?;
-        let (authority, _, sync_tracker) = start_authority.await?;
+        config.authz.apply_to_auth_config(&mut auth_cfg);
+        let boot =
+            BootstrappedGateway::start(&config.base, Self::SERVICE_NAME, auth_cfg, clock).await?;
+        let controller = boot.bootstrap.controller().cloned();
 
         let backend = Arc::new(LiveTableBackend::with_cache_capacity(
-            pool.clone(),
+            boot.pool.clone(),
             controller,
             config.directory_cache_capacity,
             config.region.clone(),
@@ -86,13 +70,15 @@ impl TableGatewayNode {
             SigV4Verifier::new(
                 config.region,
                 config.max_clock_skew_seconds,
-                Some(Arc::clone(&authority)),
+                Some(Arc::clone(&boot.authority)),
             )?
-            .with_stack_pool(pool.clone())
-            .with_sync_tracker(Arc::clone(&sync_tracker)),
+            .with_stack_pool(boot.pool.clone())
+            .with_sync_tracker(Arc::clone(&boot.sync_tracker)),
         );
 
-        let stream_token_key = authority.derive_domain_key(crate::streams::STREAM_ITERATOR_DOMAIN);
+        let stream_token_key = boot
+            .authority
+            .derive_domain_key(crate::streams::STREAM_ITERATOR_DOMAIN);
         let app = GatewayApp::new_with_stream_runtime(
             Arc::clone(&backend) as _,
             Arc::clone(&backend) as _,
@@ -117,13 +103,13 @@ impl TableGatewayNode {
         let max_conns = config.max_connections;
         let req_timeout = Duration::from_secs(config.request_timeout_seconds);
         let drain = Duration::from_secs(config.base.drain_timeout_seconds);
-        let lifecycle = probes.start(
+        let lifecycle = boot.probes.start(
             (Self::SERVICE_NAME, "Table HTTP listener"),
             drain,
-            bootstrap_handle,
+            boot.bootstrap,
             plane,
-            (authority, sync_tracker),
-            |stopping| serve_http(listener, tls, app, max_conns, req_timeout, stopping),
+            (boot.authority, boot.sync_tracker),
+            |stopping| serve_http(listener, boot.tls, app, max_conns, req_timeout, stopping),
         );
 
         Ok(Self {
@@ -147,15 +133,7 @@ impl TableGatewayNode {
 
     #[cfg(test)]
     pub(crate) fn sync_quarantine_now(&self) -> Result<()> {
-        let Some(pool) = self.lifecycle.agent_pool() else {
-            return Ok(());
-        };
-        gateway_kit::security::sync_security_state(
-            pool,
-            |records| self.lifecycle.authority().replace_quarantine_list(records),
-            || Ok(()),
-            || Ok(()),
-        )
+        self.lifecycle.sync_quarantine_now()
     }
 
     pub async fn shutdown(self) -> Result<()> {

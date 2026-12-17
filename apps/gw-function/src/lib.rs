@@ -17,7 +17,10 @@ gateway_kit::gateway_entrypoint!(
     "http",
     http_addr,
     |config| GatewayRuntime::from_io_limits(None, config.max_blocking_workers),
-    |node| node.exit_future(),
+    |node| {
+        node.lifecycle
+            .exit_future("Function HTTP listener stopped unexpectedly")
+    },
 );
 
 #[cfg(test)]

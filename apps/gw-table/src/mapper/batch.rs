@@ -1002,7 +1002,7 @@ mod tests {
         use gateway_kit::http::{BodyByteBudget, BodyCollectError, collect_budgeted_body};
         use std::time::Duration;
         use streaming::http::BodyReadError;
-        let limit = crate::config::TableThroughputLimits::default().max_body_bytes;
+        let limit = crate::config::TableGatewayConfig::default().max_body_bytes;
         assert_eq!(limit, 16 * 1024 * 1024);
         let budget = Arc::new(BodyByteBudget::new(limit + 1));
         let mut ops: Vec<_> = (0..24).map(|i| put(&format!("a{i}"))).collect();

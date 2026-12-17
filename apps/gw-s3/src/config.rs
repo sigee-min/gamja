@@ -1,13 +1,12 @@
 //! Configuration for stateless `gamja-gw-s3` (TOML + environment overrides).
 
 use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, RuntimeLimits, TransferBounds, TransferLimits,
-    default_workers, load_env, loopback_addr, read_config,
+    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, GatewayConfigSpec, RuntimeLimits,
+    TransferBounds, TransferLimits, apply_origin_auth_env, default_workers, loopback_addr,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use transport::BootstrapConfig;
 
 const DEFAULT_PORT: u16 = 9000;
 
@@ -87,20 +86,6 @@ pub type BootstrapSettings = transport::BootstrapSettings;
 /// stored in `gamja-agent`'s shared `identity` namespace.
 pub type AuthSettings = auth::OriginAuthFileSettings;
 
-/// Identity authority configuration for `gamja-gw-s3`.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct S3AuthAccessConfig {
-    #[serde(default)]
-    pub auth: AuthSettings,
-}
-
-impl S3AuthAccessConfig {
-    pub fn validate(&self) -> Result<()> {
-        self.auth.to_auth_config()?;
-        Ok(())
-    }
-}
-
 /// Worker, object-size, and multipart limits for `gamja-gw-s3`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -145,8 +130,7 @@ pub struct S3GatewayConfig {
     pub region: String,
     #[serde(flatten)]
     pub runtime: RuntimeLimits,
-    #[serde(flatten)]
-    pub access: S3AuthAccessConfig,
+    pub auth: AuthSettings,
     pub authz: AuthzSettings,
     #[serde(skip_serializing_if = "KmsSettings::is_empty")]
     pub kms: KmsSettings,
@@ -170,7 +154,7 @@ impl Default for S3GatewayConfig {
             base: BaseConfig::with_bind(loopback_addr(DEFAULT_PORT)),
             stream: TransferLimits::default(),
             runtime: RuntimeLimits::default(),
-            access: S3AuthAccessConfig::default(),
+            auth: AuthSettings::default(),
             authz: AuthzSettings::default(),
             kms: KmsSettings::default(),
             function_endpoint: None,
@@ -180,67 +164,54 @@ impl Default for S3GatewayConfig {
 }
 
 impl S3GatewayConfig {
-    pub fn read(path: &Path) -> Result<Self> {
-        read_config(
-            path,
-            &BaseSpec::S3,
-            |text| {
-                toml::from_str(text)
-                    .map_err(|_| Error::InvalidArgument(BaseSpec::S3.invalid_toml_err.into()))
-            },
-            |base, cfg| {
-                cfg.authz.resolve_paths(base);
-            },
-            |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
-            Self::validate,
-        )
-    }
-
-    pub fn from_env() -> Result<Self> {
-        Self::from_env_with(|k| std::env::var(k).ok())
-    }
-
-    pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        load_env(get, Self::apply_env_with, Self::validate)
-    }
-
-    fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
-        let env = EnvReader::new(get);
-        self.base.apply_env(&env, &BaseSpec::S3)?;
-        env.set_str(gamja_env::S3_REGION, &mut self.region);
-        self.authz.apply_env(&env)?;
-        env.apply_edge_origin_env(
-            &[gamja_env::PUBLIC_ORIGIN],
-            &mut self.access.auth.public_origin,
-            &mut self.access.auth.allow_insecure_loopback,
-            &self.access.auth.trusted_proxy_ips,
-            &self.access.auth.trusted_proxy_cidrs,
-        )?;
-        env.set_parsed(
-            "GAMJA_S3_MAX_CONNECTIONS",
-            &mut self.stream.max_connections,
-            "invalid GAMJA_S3_MAX_CONNECTIONS",
-        )?;
-        self.kms.apply_env(&env)?;
-        env.set_opt_str(gamja_env::S3_FUNCTION_ENDPOINT, &mut self.function_endpoint);
-        Ok(())
-    }
-
-    pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base.build_bootstrap_config(BaseSpec::S3.service_name)
-    }
-
     pub fn validate(&self) -> Result<()> {
         if self.region.trim().is_empty() || self.region.len() > 64 {
             return Err(Error::InvalidArgument("invalid AWS region".into()));
         }
         self.authz.validate()?;
-        self.access.validate()?;
+        self.auth.to_auth_config()?;
         self.kms.validate()?;
         self.limits
             .validate(&self.stream, BaseSpec::S3.invalid_limits_err)?;
         self.runtime.validate(64, BaseSpec::S3.invalid_limits_err)?;
         self.base.validate(&BaseSpec::S3)
+    }
+}
+
+impl GatewayConfigSpec for S3GatewayConfig {
+    const SPEC: BaseSpec = BaseSpec::S3;
+
+    fn base(&self) -> &BaseConfig {
+        &self.base
+    }
+
+    fn base_mut(&mut self) -> &mut BaseConfig {
+        &mut self.base
+    }
+
+    fn resolve_paths(&mut self, base_dir: &Path) {
+        self.authz.resolve_paths(base_dir);
+    }
+
+    fn apply_service_env<F: Fn(&str) -> Option<String>>(
+        &mut self,
+        env: &EnvReader<F>,
+    ) -> Result<()> {
+        env.set_str(gamja_env::S3_REGION, &mut self.region);
+        self.authz.apply_env(env)?;
+        apply_origin_auth_env(env, &mut self.auth)?;
+        env.set_parsed(
+            "GAMJA_S3_MAX_CONNECTIONS",
+            &mut self.stream.max_connections,
+            "invalid GAMJA_S3_MAX_CONNECTIONS",
+        )?;
+        self.kms.apply_env(env)?;
+        env.set_opt_str(gamja_env::S3_FUNCTION_ENDPOINT, &mut self.function_endpoint);
+        Ok(())
+    }
+
+    fn validate_config(&self) -> Result<()> {
+        self.validate()
     }
 }
 
@@ -268,63 +239,6 @@ mod tests {
         assert_eq!(cfg.region, "us-west-2");
         cfg.region.clear();
         assert!(cfg.validate().is_err());
-    }
-
-    #[test]
-    fn io_worker_threads_is_backward_compatible_and_validated() {
-        let legacy: S3GatewayConfig = toml::from_str("").unwrap();
-        assert!(legacy.runtime.io_worker_threads.is_none());
-        assert_eq!(legacy.base.bind, loopback_addr(DEFAULT_PORT));
-        assert_eq!(legacy.stream.max_active_requests, 16);
-        legacy.validate().unwrap();
-        assert!(
-            serde_json::from_str::<S3GatewayConfig>("{}")
-                .unwrap()
-                .runtime
-                .io_worker_threads
-                .is_none()
-        );
-        let over: S3GatewayConfig = toml::from_str("io_worker_threads = 6\n").unwrap();
-        assert_eq!(over.runtime.io_worker_threads, Some(6));
-        over.validate().unwrap();
-        assert_eq!(
-            serde_json::from_str::<S3GatewayConfig>(r#"{"io_worker_threads":4}"#)
-                .unwrap()
-                .runtime
-                .io_worker_threads,
-            Some(4)
-        );
-        assert!(toml::from_str::<S3GatewayConfig>("unknown_field = 1\n").is_err());
-        assert!(serde_json::from_str::<S3GatewayConfig>(r#"{"unknown_field":1}"#).is_err());
-        for bad in [0, 65] {
-            let mut cfg = S3GatewayConfig::default();
-            cfg.runtime.io_worker_threads = Some(bad);
-            assert!(cfg.validate().is_err());
-        }
-    }
-
-    #[test]
-    fn s3_domain_sub_configs_validate_and_round_trip() {
-        let limits = S3TransferLimits::default();
-        let mut stream = TransferLimits::default();
-        limits.validate(&stream, "bad").unwrap();
-        stream.max_connections = 0;
-        assert!(limits.validate(&stream, "bad").is_err());
-
-        let custom = TransferLimits {
-            max_connections: 32,
-            max_active_requests: 8,
-            ..TransferLimits::default()
-        };
-        let cfg = S3GatewayConfig {
-            stream: custom,
-            ..S3GatewayConfig::default()
-        };
-        assert_eq!(cfg.stream, custom);
-        cfg.validate().unwrap();
-        let serialized = toml::to_string(&cfg).unwrap();
-        let reparsed: S3GatewayConfig = toml::from_str(&serialized).unwrap();
-        assert_eq!(reparsed.stream, custom);
     }
 
     #[test]

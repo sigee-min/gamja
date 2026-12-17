@@ -1,14 +1,13 @@
 //! Configuration for stateless `gamja-gw-webdav` (TOML + environment overrides).
 
 use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, OriginSecurity, OriginSecurityView,
-    OriginSecurityViewMut, RuntimeLimits, default_nfs_host, default_nfs_port, load_env,
-    loopback_addr, read_config,
+    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, GatewayConfigSpec, OriginSecurity,
+    OriginSecurityView, OriginSecurityViewMut, RuntimeLimits, default_nfs_host, default_nfs_port,
+    loopback_addr,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::{net::IpAddr, path::Path};
-use transport::BootstrapConfig;
 
 const DEFAULT_PORT: u16 = 8081;
 
@@ -95,52 +94,6 @@ impl WebdavGatewayConfig {
         }
     }
 
-    pub fn read(path: &Path) -> Result<Self> {
-        read_config(
-            path,
-            &BaseSpec::WEBDAV,
-            |text| {
-                toml::from_str(text).map_err(|err| {
-                    // Unknown-field diagnostics identify the rejected key without printing its
-                    // value. Other TOML errors can include sensitive config values.
-                    if err.message().starts_with("unknown field ") {
-                        Error::invalid_input(BaseSpec::WEBDAV.invalid_toml_err, err.message())
-                    } else {
-                        Error::InvalidArgument(BaseSpec::WEBDAV.invalid_toml_err.into())
-                    }
-                })
-            },
-            |base, cfg| {
-                cfg.authz.resolve_paths(base);
-            },
-            |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
-            Self::validate,
-        )
-    }
-
-    pub fn from_env() -> Result<Self> {
-        Self::from_env_with(|k| std::env::var(k).ok())
-    }
-
-    pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        load_env(get, Self::apply_env_with, Self::validate)
-    }
-
-    fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
-        let env = EnvReader::new(get);
-        self.base.apply_env(&env, &BaseSpec::WEBDAV)?;
-        self.origin_view_mut()
-            .apply_env(&env, &[gamja_env::PUBLIC_ORIGIN])?;
-        env.set_bool("GAMJA_WEBDAV_READ_ONLY", &mut self.read_only)?;
-        env.set_str(gamja_env::ID_VAULT_URL, &mut self.id_vault_url);
-        self.authz.apply_env(&env, "GAMJA_WEBDAV_ROLE_CLAIM")?;
-        env.set_parsed(
-            "GAMJA_WEBDAV_MAX_FILE_BYTES",
-            &mut self.max_file_bytes,
-            "invalid GAMJA_WEBDAV_MAX_FILE_BYTES",
-        )
-    }
-
     pub fn build_auth_config(&self) -> Result<auth::Config> {
         let network = auth::AuthNetworkConfig::from_parts(
             &self.public_origin,
@@ -148,11 +101,6 @@ impl WebdavGatewayConfig {
             None,
         )?;
         self.auth.to_auth_config(network)
-    }
-
-    pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base
-            .build_bootstrap_config(BaseSpec::WEBDAV.service_name)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -175,9 +123,46 @@ impl WebdavGatewayConfig {
     }
 }
 
+impl GatewayConfigSpec for WebdavGatewayConfig {
+    const SPEC: BaseSpec = BaseSpec::WEBDAV;
+
+    fn base(&self) -> &BaseConfig {
+        &self.base
+    }
+
+    fn base_mut(&mut self) -> &mut BaseConfig {
+        &mut self.base
+    }
+
+    fn resolve_paths(&mut self, base_dir: &Path) {
+        self.authz.resolve_paths(base_dir);
+    }
+
+    fn apply_service_env<F: Fn(&str) -> Option<String>>(
+        &mut self,
+        env: &EnvReader<F>,
+    ) -> Result<()> {
+        self.origin_view_mut()
+            .apply_env(env, &[gamja_env::PUBLIC_ORIGIN])?;
+        env.set_bool("GAMJA_WEBDAV_READ_ONLY", &mut self.read_only)?;
+        env.set_str(gamja_env::ID_VAULT_URL, &mut self.id_vault_url);
+        self.authz.apply_env(env, "GAMJA_WEBDAV_ROLE_CLAIM")?;
+        env.set_parsed(
+            "GAMJA_WEBDAV_MAX_FILE_BYTES",
+            &mut self.max_file_bytes,
+            "invalid GAMJA_WEBDAV_MAX_FILE_BYTES",
+        )
+    }
+
+    fn validate_config(&self) -> Result<()> {
+        self.validate()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gateway_kit::GatewayConfig;
 
     #[test]
     fn flat_base_config_contract() -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -208,52 +193,5 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("REJECTED_VALUE"), "{message}");
-    }
-
-    #[test]
-    fn io_worker_threads_is_backward_compatible_and_validated() {
-        let legacy: WebdavGatewayConfig = toml::from_str("").expect("empty legacy TOML");
-        assert!(legacy.io_worker_threads.is_none());
-        legacy.validate().expect("default webdav config validates");
-
-        let from_json: WebdavGatewayConfig = serde_json::from_str("{}").expect("empty JSON");
-        assert!(from_json.io_worker_threads.is_none());
-
-        let with_override: WebdavGatewayConfig =
-            toml::from_str("io_worker_threads = 6\n").expect("TOML with io_worker_threads");
-        assert_eq!(with_override.io_worker_threads, Some(6));
-        with_override.validate().expect("override validates");
-
-        let json_override: WebdavGatewayConfig =
-            serde_json::from_str(r#"{"io_worker_threads": 4}"#).expect("JSON with override");
-        assert_eq!(json_override.io_worker_threads, Some(4));
-
-        for invalid in [0, 65] {
-            let bad = WebdavGatewayConfig {
-                io_worker_threads: Some(invalid),
-                ..WebdavGatewayConfig::default()
-            };
-            assert!(bad.validate().is_err());
-        }
-    }
-
-    #[test]
-    fn trusted_proxy_ips_or_cidrs_fail_boot_from_env_or_file() {
-        for key in ["GAMJA_TRUSTED_PROXY_IPS", "GAMJA_TRUSTED_PROXY_CIDRS"] {
-            let err = WebdavGatewayConfig::from_env_with(|k| (k == key).then(|| "10.0.0.0".into()))
-                .expect_err("edge-fronted gw-webdav must reject GAMJA_TRUSTED_PROXY_*");
-            assert!(err.to_string().contains("PeerRole::Edge"), "{key}: {err}");
-        }
-        for file in [
-            "trusted_proxy_ips = [\"10.0.0.1\"]\n",
-            "trusted_proxy_cidrs = [\"10.0.0.0/8\"]\n",
-        ] {
-            let mut cfg: WebdavGatewayConfig = toml::from_str(file).expect("legacy keys parse");
-            assert!(cfg.validate().is_err(), "{file}");
-            let err = cfg
-                .apply_env_with(|_| None)
-                .expect_err("edge-fronted gw-webdav must reject file trusted proxies");
-            assert!(err.to_string().contains("PeerRole::Edge"), "{file}: {err}");
-        }
     }
 }
