@@ -192,7 +192,6 @@ impl RdbValue {
 
 /// Parse a SQL timestamp text literal (integer Unix microseconds or RFC 3339 UTC timestamp)
 /// into signed Unix microseconds.
-#[cfg(feature = "rdb")]
 pub fn parse_timestamp_text(raw: &str) -> crate::rdb::RdbResult<i64> {
     let trimmed = raw.trim();
     if let Ok(us) = trimmed.parse::<i64>() {
@@ -233,16 +232,10 @@ mod tests {
             for val in [RdbValue::Timestamp(us), RdbValue::Timestamptz(us)] {
                 assert_eq!(val.to_pg_text().as_deref(), Some(expected));
             }
-            #[cfg(feature = "rdb")]
-            {
-                assert_eq!(parse_timestamp_text(expected).unwrap(), us);
-                assert_eq!(parse_timestamp_text(&us.to_string()).unwrap(), us);
-            }
+            assert_eq!(parse_timestamp_text(expected).unwrap(), us);
+            assert_eq!(parse_timestamp_text(&us.to_string()).unwrap(), us);
         }
-        #[cfg(feature = "rdb")]
-        {
-            assert!(parse_timestamp_text("294247-01-10T04:00:54.775808Z").is_err());
-            assert!(parse_timestamp_text("-290308-12-21T19:59:05.224191Z").is_err());
-        }
+        assert!(parse_timestamp_text("294247-01-10T04:00:54.775808Z").is_err());
+        assert!(parse_timestamp_text("-290308-12-21T19:59:05.224191Z").is_err());
     }
 }

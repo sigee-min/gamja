@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 //! Typed branch diff and resumable per-service write-path merge. Main-target scans are delta-only.
+mod conflicts;
 
 use super::{
     commit::{OwnedKvOp, commit_branch_ops},
@@ -13,17 +14,14 @@ use branch::{
 use contracts::{
     branch::{
         ApplyOutcome, ApplyReport, BranchDiffEntry, BranchDiffKind, BranchScope, BranchStatus,
-        DiffBranchReq, DiffKey, DiffPage, MAX_BRANCH_DIFF_LIMIT, MemberService, MergeBranchReq,
-        MergeCtx, MergeReport, MergeStrategy,
+        DiffBranchReq, DiffPage, MAX_BRANCH_DIFF_LIMIT, MemberService, MergeBranchReq, MergeCtx,
+        MergeReport, MergeStrategy,
     },
     storage::KvDurabilityPort,
-    table::{MAX_ITEM_BYTES, validated_item_bytes},
 };
 use model::{Error, Result};
 use std::sync::Arc;
 use volume::Store;
-
-const MAX_CONFLICT_KEY_BYTES: usize = 256 * 1024;
 
 /// Logical volume read delta across the entire operation (including service writes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,109 +38,9 @@ impl DiffReadStats {
     }
 }
 
-impl super::BranchStore {
-    pub fn diff_page(
-        &self,
-        req: &DiffBranchReq,
-        images: Option<&mut Vec<contracts::branch::DiffImages>>,
-    ) -> Result<DiffPage> {
-        req.validate()?;
-        if images.is_some() && !req.target_branch.is_main() {
-            return Err(Error::InvalidArgument(
-                "images require a main target".into(),
-            ));
-        }
-        Ok(diff_branches(self, req, images)?.0)
-    }
-
-    /// Compute `O(|delta|)` typed differences between `source_branch` and `target_branch`.
-    pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {
-        self.diff_page(req, None)
-    }
-
-    /// Compute `O(|delta|)` typed differences and return exact data-key read counters.
-    pub fn diff_branches_with_stats(
-        &self,
-        req: &DiffBranchReq,
-    ) -> Result<(DiffPage, DiffReadStats)> {
-        req.validate()?;
-        let before = self.store().logical_key_reads();
-        let (page, mut stats) = diff_branches(self, req, None)?;
-        stats.logical_key_reads = self.store().logical_key_reads().saturating_sub(before);
-        Ok((page, stats))
-    }
-
-    /// Merge `source_branch` into `target_branch` through registered per-service write-path appliers.
-    pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
-        Ok(self
-            .merge_branch_with_page_size(req, MAX_BRANCH_DIFF_LIMIT)?
-            .0)
-    }
-
-    /// Merge `source_branch` with an explicit page size (bounded to `1..=1000`) and return read stats.
-    pub fn merge_branch_with_page_size(
-        &self,
-        req: &MergeBranchReq,
-        page_size: usize,
-    ) -> Result<(MergeReport, DiffReadStats)> {
-        self.merge_branch_checked(
-            req,
-            page_size,
-            contracts::branch::MergePass::Apply,
-            |_| Ok(()),
-            || Ok(()),
-        )
-    }
-
-    /// Routed callers validate merge-ID uniqueness across shards while the canonical execution
-    /// lock is held. A single-store caller has no additional shards to check.
-    pub fn merge_branch_checked(
-        &self,
-        req: &MergeBranchReq,
-        page_size: usize,
-        pass: contracts::branch::MergePass,
-        check_identity: impl FnOnce(&str) -> Result<()>,
-        check_lease: impl Fn() -> Result<()>,
-    ) -> Result<(MergeReport, DiffReadStats)> {
-        req.validate()?;
-        let before = self.store().logical_key_reads();
-        let report = merge_branch_with_page_size(
-            self,
-            req,
-            self.now_ms(),
-            (page_size, pass, check_lease),
-            check_identity,
-        )?;
-        Ok((
-            report,
-            DiffReadStats {
-                history_index_visits: 0,
-                peak_history_keys: 0,
-                logical_key_reads: self.store().logical_key_reads().saturating_sub(before),
-            },
-        ))
-    }
-
-    #[cfg(feature = "test-raw-store")]
-    pub fn merge_progress(&self, id: &str) -> Result<MergeProgress> {
-        self.store()
-            .snapshot()?
-            .get_with(&keys::branch_merge_key(id)?, decode_merge_progress)?
-            .ok_or(Error::NotFound)
-    }
-
-    /// A retained merge identity is never reusable on another shard or incarnation.
-    pub fn has_merge_id(&self, id: &str) -> Result<bool> {
-        Ok(self
-            .store()
-            .snapshot()?
-            .get_with(&keys::branch_merge_key(id)?, |_| Ok(()))?
-            .is_some())
-    }
-}
 /// Scan the source overlay for main-target diffs, and effective historical table candidates
 /// for branch-to-branch diffs; return one bounded typed page.
-fn diff_branches(
+pub(super) fn diff_branches(
     catalog: &super::BranchStore,
     req: &DiffBranchReq,
     mut details: Option<&mut Vec<contracts::branch::DiffImages>>,
@@ -200,7 +98,7 @@ fn diff_branches(
 }
 
 /// Resumable, three-way, per-service write-path branch merge.
-fn merge_branch_with_page_size(
+pub(super) fn merge_branch_with_page_size(
     catalog: &super::BranchStore,
     req: &MergeBranchReq,
     now_ms: u64,
@@ -297,8 +195,7 @@ fn merge_branch_with_page_size(
         // The binding and Merging fence are committed only after admission.
         // Check-only calls still need a live conflict report.
         if source.status == BranchStatus::Active || pass.checking() {
-            let mut conflicts = Vec::new();
-            let mut conflict_key_bytes = 0usize;
+            let mut conflicts = conflicts::Conflicts::default();
             let mut cursor = progress.next_cursor.clone();
             let overflow = 'pages: loop {
                 let mut scan_ctx = ScanCtx::new(catalog, &snap, registry, &source);
@@ -337,11 +234,7 @@ fn merge_branch_with_page_size(
                         if let MergePass::Check(record) = &mut pass {
                             record(&change.typed.entry.key)?;
                         } else if req.strategy == MergeStrategy::FailOnConflict
-                            && !retain_conflict(
-                                &mut conflicts,
-                                &mut conflict_key_bytes,
-                                change.typed.entry,
-                            )?
+                            && !conflicts.retain(change.typed.entry)?
                         {
                             break 'pages true;
                         }
@@ -352,13 +245,13 @@ fn merge_branch_with_page_size(
                 }
                 cursor = page.last_raw_key;
             };
-            if overflow || !conflicts.is_empty() {
+            if overflow || !conflicts.entries.is_empty() {
                 if overflow {
                     return Err(Error::ResourceExhausted(
                         "merge conflict report exceeds entry or key byte limit".into(),
                     ));
                 }
-                return Ok(report(&progress, conflicts));
+                return Ok(report(&progress, conflicts.entries));
             }
         }
         if pass.checking() {
@@ -580,41 +473,6 @@ fn merge_branch_with_page_size(
     }
 }
 
-fn retain_conflict(
-    entries: &mut Vec<BranchDiffEntry>,
-    key_bytes: &mut usize,
-    entry: BranchDiffEntry,
-) -> Result<bool> {
-    if entries.len() >= MAX_BRANCH_DIFF_LIMIT {
-        return Ok(false);
-    }
-    let bytes = match &entry.key {
-        DiffKey::S3 {
-            bucket,
-            key,
-            version_id,
-        } => bucket.len() + key.len() + version_id.as_ref().map_or(0, String::len),
-        DiffKey::Table { table, pk } => table.len() + validated_item_bytes(pk, MAX_ITEM_BYTES)?,
-        DiffKey::Kv {
-            cluster,
-            key,
-            r#type,
-            ..
-        } => cluster.len() + key.len() + r#type.len(),
-        DiffKey::Rdb { .. } | DiffKey::RdbSchema { .. } => {
-            return Err(Error::InvalidArgument(
-                "database conflicts require the RDB branch adapter".into(),
-            ));
-        }
-    };
-    if bytes > MAX_CONFLICT_KEY_BYTES - *key_bytes {
-        return Ok(false);
-    }
-    *key_bytes += bytes;
-    entries.push(entry);
-    Ok(true)
-}
-
 fn has_no_committed_effects(progress: &MergeProgress) -> bool {
     !progress.completed
         && progress.applied == 0
@@ -743,3 +601,6 @@ fn decode_cursor(s: &str) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests;

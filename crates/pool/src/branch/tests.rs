@@ -1,7 +1,15 @@
+mod object_history_index;
+mod owner;
+
 use super::*;
-use crate::{Pool, test_support::pattern_bytes};
+use crate::{
+    Pool,
+    gc::{OnlineGcConfig, OnlineGcEngine},
+    test_support::pattern_bytes,
+};
 use contracts::{
     BlobPort,
+    agent::OnlineGcRequest,
     block::{Attachment, BlockOwner, SECTOR_BYTES, VolumeId},
     branch::{
         AsOfPoint, BranchDiffKind, BranchId, BranchScope, BranchStatus, CreateBranchReq,
@@ -258,6 +266,316 @@ fn branch_isolation_nested_parent_time_travel_and_reopen_durability() -> model::
 }
 
 #[test]
+fn reopened_history_matches_binary_keys_across_pages() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("binary-keys.img");
+
+    let id = BranchId::parse("binary")?;
+    {
+        let branches = BranchStore::new(open_test_store(&image, 64 << 20));
+        branches.put_main(b"k", b"short")?;
+        branches.put_main(b"k\0live", b"long")?;
+        branches.put_main(b"other", b"stable")?;
+        create_branch(&branches, &id, None, BranchScope::Namespace("ns".into()))?;
+        branches.put_main(b"k\0live", b"changed")?;
+        branches.put_main(b"other\0new", b"added")?;
+        // The first eight bytes after the separator sort between the base
+        // and the later exact preimage, forcing multiple pages of collisions.
+        let generation = branches.put_main(b"counter", b"tick")?;
+        for i in 0..17u8 {
+            let key = [b"k\0".as_slice(), &generation.to_be_bytes(), &[i]].concat();
+            branches.put_main(&key, b"collision")?;
+        }
+        branches.put_main(b"k", b"latest")?;
+    }
+    let branches = BranchStore::new(Arc::new(Store::open(&[image], Limits::default())?));
+    let view = branches.open_view(&id, None)?;
+    assert_eq!(view.get(b"k")?.as_deref(), Some(b"short".as_slice()));
+    assert_eq!(view.get(b"k\0live")?.as_deref(), Some(b"long".as_slice()));
+    assert_eq!(view.get(b"other")?.as_deref(), Some(b"stable".as_slice()));
+    assert_eq!(view.get(b"other\0new")?, None);
+    let (diff, _) = branches.diff_branches_with_stats(&DiffBranchReq {
+        source_branch: id.clone(),
+        target_branch: BranchId::main(),
+        cursor: None,
+        limit: Some(32),
+    })?;
+    assert!(diff.entries.is_empty());
+
+    // Neither an empty overlay nor a cached scan proves absence after loss of the index.
+    let store = branches.store();
+    store.transaction(|tx| tx.delete(branch::keys::HIST_GEN_MARKER))?;
+    let generation = store.generation()?;
+    assert!(
+        branches
+            .diff_branches_with_stats(&DiffBranchReq {
+                source_branch: id.clone(),
+                target_branch: BranchId::main(),
+                cursor: None,
+                limit: Some(32),
+            })
+            .is_err()
+    );
+    assert!(
+        branches
+            .merge_branch(&MergeBranchReq {
+                source_branch: id.clone(),
+                target_branch: BranchId::main(),
+                strategy: MergeStrategy::FailOnConflict,
+                merge_id: None,
+            })
+            .is_err()
+    );
+    assert!(
+        branches
+            .delete_branch(&DeleteBranchReq { branch_id: id })
+            .is_err()
+    );
+    assert_eq!(store.generation()?, generation);
+    assert!(branch::min_active_pin_generation(&store.snapshot()?)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn ordered_history_reopens_both_spaces_and_pages_binary_neighbors() -> model::Result<()> {
+    use branch::keys as k;
+    use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ordered.img");
+    let main = BranchId::main();
+    let id = BranchId::parse("parent")?;
+    let users = [b"k".as_slice(), b"k\0", b"k\0\0", b"k\0\xff", b"k\xff"];
+
+    let child = BranchId::parse("child")?;
+    let cut;
+    {
+        let store = open_test_store(&path, 64 << 20);
+        let branches = BranchStore::new(store.clone());
+        branches.put_main(users[0], b"short")?;
+        branches.put_main(users[1], b"nul")?;
+        cut = branches.put_main(users[3], b"deleted")?;
+        for user in users {
+            branches.put_main(user, b"new")?;
+        }
+        branches.delete_main(users[3])?;
+        let scope = BranchScope::Namespace("ns".into());
+        create_branch(&branches, &id, None, scope.clone())?;
+        let parent = branches.open_view(&id, None)?;
+        for user in users {
+            parent.put(user, b"pinned")?;
+        }
+        parent.delete(users[2])?;
+        parent.delete(users[4])?;
+        create_branch(&branches, &child, Some(&id), scope)?;
+        for user in users {
+            parent.put(user, b"replacement")?;
+        }
+        for prefix in [
+            b"\x82branch_hist/".as_slice(),
+            b"\x82branch_ohist/",
+            b"\x82branch_hgen_meta/cursor",
+        ] {
+            store.commit_kv_ops(&[KvOp::Put(prefix, b"obsolete")], DEFAULT_KV_COMMIT_TIMEOUT)?;
+            let generation = store.generation()?;
+            let reopened = BranchStore::new(store.clone());
+            assert!(
+                reopened
+                    .open_view(&main, Some(AsOfPoint::Generation(cut)))
+                    .is_err()
+            );
+            assert!(reopened.changed_since(None, 0, None, 8).is_err());
+            assert!(reopened.put_main(b"k", b"write").is_err());
+            assert!(reopened.prune_history_through(None).is_err());
+            assert_eq!(store.generation()?, generation);
+            assert_eq!(store.get(prefix)?.as_deref(), Some(b"obsolete".as_slice()));
+            store.commit_kv_ops(&[KvOp::Delete(prefix)], DEFAULT_KV_COMMIT_TIMEOUT)?;
+        }
+    }
+    for _ in 0..2 {
+        let store = Arc::new(Store::open(std::slice::from_ref(&path), Limits::default())?);
+        let generation = store.generation()?;
+        let branches = BranchStore::new(store.clone());
+        assert_eq!(store.generation()?, generation);
+        let snap = store.snapshot()?;
+        assert!(!snap.scan_prefix(k::OHIST, None, 1)?.entries.is_empty());
+        for (target, at) in [(&main, Some(AsOfPoint::Generation(cut))), (&child, None)] {
+            let view = branch::View::open_branch(&snap, target, at)?;
+            let points = branches.open_view(target, at)?;
+            if target == &child {
+                assert_eq!(points.get(users[0])?.as_deref(), Some(b"pinned".as_slice()));
+                assert!(points.get(users[2])?.is_none());
+            }
+            for end in [b"k\0".as_slice(), b"l"] {
+                for forward in [true, false] {
+                    let mut expected = Vec::new();
+                    for user in users {
+                        if user < end
+                            && let Some(v) = points.get(user)?
+                        {
+                            expected.push((user.to_vec(), v));
+                        }
+                    }
+                    assert_eq!(expected.len(), if end == b"l" { 3 } else { 1 });
+                    if !forward {
+                        expected.reverse();
+                    }
+                    let mut cursor = None;
+                    for want in expected.into_iter().map(Some).chain([None]) {
+                        let mut row = None;
+                        view.scan_merged_range(
+                            &snap,
+                            b"k",
+                            Some(end),
+                            cursor.as_deref(),
+                            forward,
+                            |key, value| {
+                                row = Some((key.to_vec(), value.to_vec()));
+                                Ok(false)
+                            },
+                        )?;
+                        assert_eq!(row, want);
+                        cursor = row.map(|r| r.0);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_history_miss_visits_no_binary_neighbors() -> model::Result<()> {
+    use branch::keys as k;
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("neighbors.img"), 128 << 20);
+    for batch in 0..100 {
+        let keys = (0..100u32)
+            .map(|i| {
+                let user = [
+                    b"missing\0\xff".as_slice(),
+                    &(batch * 100 + i).to_be_bytes(),
+                ]
+                .concat();
+                k::branch_hist_pair_keys(&user, 5)
+            })
+            .collect::<model::Result<Vec<_>>>()?;
+        let change = k::HistoryChangeKind::Put.encode();
+        let mut ops = keys
+            .iter()
+            .flat_map(|(key, index)| {
+                [
+                    volume::KvOp::Put(key, &[k::OVERLAY_TOMBSTONE]),
+                    volume::KvOp::Put(index, &change),
+                ]
+            })
+            .collect::<Vec<_>>();
+        if batch == 0 {
+            ops.push(volume::KvOp::Put(
+                k::HIST_GEN_MARKER,
+                &k::HIST_GEN_MARKER_VALUE,
+            ));
+        }
+        store.commit_kv_ops(&ops, volume::DEFAULT_KV_COMMIT_TIMEOUT)?;
+    }
+    let snap = store.snapshot()?;
+    let prefix = k::branch_hist_prefix(b"missing")?;
+    let after = k::branch_hist_key(b"missing", 1)?;
+    let page = snap.scan_prefix(&prefix, Some(&after), 1)?;
+    assert_eq!(page.entries.len(), 0);
+    assert!(page.next_cursor.is_none());
+    assert!(branch::read_base_at(&snap, None, 1, b"missing")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn serialized_catalog_time_survives_reversed_arrival_and_reopen() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("serialized.img");
+
+    {
+        let store = open_test_store(&path, 64 << 20);
+        let early = BranchStore::with_clock(store.clone(), Arc::new(|| 1000));
+        let late = BranchStore::with_clock(store, Arc::new(|| 2000));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| -> model::Result<()> {
+            let paused = scope.spawn(move || {
+                tx.send(()).unwrap();
+                wait.recv().unwrap();
+                early.put_main(b"k", b"last")
+            });
+            rx.recv().unwrap();
+            late.put_main(b"k", b"first")?;
+            late.put_main(b"k", b"tie")?;
+            release.send(()).unwrap();
+            let last = paused.join().unwrap()?;
+            assert_eq!(late.resolve_as_of(AsOfPoint::TimestampMs(2000))?, last);
+            Ok(())
+        })?;
+    }
+    let branches = BranchStore::new(Arc::new(Store::open(&[path], Limits::default())?));
+    let cut = AsOfPoint::TimestampMs(2000);
+    let id = BranchId::parse("clock")?;
+    branches.create_branch(&CreateBranchReq {
+        branch_id: id.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns".into()),
+        as_of: Some(cut),
+        owner: None,
+    })?;
+    for view in [
+        branches.open_view(&BranchId::main(), Some(cut))?,
+        branches.open_view(&id, None)?,
+    ] {
+        assert_eq!(view.get(b"k")?.as_deref(), Some(b"last".as_slice()));
+    }
+    Ok(())
+}
+
+#[test]
+fn open_historical_handle_survives_delete_recreate_and_prune() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let clock = Arc::new(AtomicU64::new(1000));
+    let branches = BranchStore::with_clock(
+        open_test_store(&dir.path().join("handle.img"), 64 << 20),
+        Arc::new({
+            let clock = clock.clone();
+            move || clock.load(Ordering::Relaxed)
+        }),
+    );
+    branches.put_main(b"k", b"original")?;
+    clock.store(2000, Ordering::Relaxed);
+    branches.delete_main(b"k")?;
+    clock.store(3000, Ordering::Relaxed);
+    branches.put_main(b"k", b"new")?;
+    let main = BranchId::main();
+    let old = branches.open_view(&main, Some(AsOfPoint::TimestampMs(1000)))?;
+    let deleted = branches.open_view(&main, Some(AsOfPoint::TimestampMs(2000)))?;
+    let control = old.snapshot()?;
+    for prune in [false, true] {
+        if prune {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| branches.prune_history_through(None))
+                    .join()
+                    .unwrap()
+            })?;
+        }
+        assert_eq!(old.get(b"k")?, control.get(b"k")?);
+        assert_eq!(
+            old.scan_merged(b"k", None, 1)?,
+            vec![(b"k".to_vec(), b"original".to_vec())]
+        );
+        assert_eq!(deleted.get(b"k")?, None);
+        assert_eq!(
+            branches.open_view(&main, None)?.get(b"k")?.as_deref(),
+            Some(b"new".as_slice())
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn explicit_history_release_respects_each_pin_across_restart() -> model::Result<()> {
     use contracts::branch_cow::pins::{self, HistoryPinKind};
     let kinds = [
@@ -353,6 +671,81 @@ fn explicit_history_release_respects_each_pin_across_restart() -> model::Result<
 }
 
 #[test]
+fn interrupted_prune_persists_the_exact_committed_floor() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("partial.img");
+
+    let store = open_test_store(&image, 64 << 20);
+    let branches = BranchStore::new(store.clone());
+    let first = branches.put_main(b"k", b"first")?;
+    let boundary = branches.put_main(b"k", b"boundary")?;
+    branches.put_main(b"k", b"last")?;
+    let interrupted =
+        branch::prune_history_through_with(&store, branch::PruneOwner::Pool, None, 2, |ops| {
+            store.commit_kv_ops(ops, volume::DEFAULT_KV_COMMIT_TIMEOUT)?;
+            Err(model::Error::OutcomeUnknown(
+                "lost batch acknowledgement".into(),
+            ))
+        });
+    assert!(matches!(interrupted, Err(model::Error::OutcomeUnknown(_))));
+    drop(branches);
+    drop(store);
+    let branches = BranchStore::new(Arc::new(Store::open(&[image], Limits::default())?));
+    let at = |g| branches.open_view(&BranchId::main(), Some(AsOfPoint::Generation(g)));
+    assert!(matches!(at(first), Err(model::Error::NotFound)));
+    assert_eq!(
+        at(boundary)?.get(b"k")?.as_deref(),
+        Some(b"boundary".as_slice())
+    );
+    assert_eq!(branches.prune_history_through(None)?, 1);
+    Ok(())
+}
+
+#[test]
+fn interrupted_release_reopens_with_protected_pairs_and_retries() -> model::Result<()> {
+    use contracts::branch_cow::pins::HistoryPinKind;
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("interrupted-release.img");
+
+    let branches = BranchStore::new(open_test_store(&image, 64 << 20));
+    let base = branches.put_main(b"k", b"before")?;
+    let id = BranchId::parse("protected")?;
+    branches.pin_history(DatasetId(9), base, HistoryPinKind::PitSaga, &id)?;
+    let latest = branches.put_main(b"k", b"after")?;
+    let interrupted =
+        branches.with_durability(Arc::new(object_history_index::interrupt_after_cut_release()));
+    assert!(matches!(
+        interrupted.prune_history_through(None),
+        Err(model::Error::OutcomeUnknown(_))
+    ));
+    drop(interrupted);
+    let store = Arc::new(Store::open(&[image], Limits::default())?);
+    let branches = BranchStore::new(Arc::clone(&store));
+    for generation in [base, latest] {
+        let (hist, index) = branch::keys::branch_hist_pair_keys(b"k", generation)?;
+        let snap = store.snapshot()?;
+        assert!(snap.get(&hist)?.is_some() && snap.get(&index)?.is_some());
+    }
+    assert_eq!(branches.prune_history_through(None)?, 1);
+    assert_eq!(
+        branch::read_base_at(&store.snapshot()?, None, base, b"k")?.as_deref(),
+        Some(b"before".as_slice())
+    );
+    branches.unpin_history(DatasetId(9), base, HistoryPinKind::PitSaga, &id)?;
+    assert_eq!(branches.prune_history_through(None)?, 1);
+    for prefix in [branch::keys::HIST, branch::keys::HIST_GEN, branch::keys::TS] {
+        assert!(
+            store
+                .snapshot()?
+                .scan_prefix(prefix, None, 1)?
+                .entries
+                .is_empty()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn receipt_roots_require_an_object_domain_and_valid_payload() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("roots.img"), 64 << 20);
@@ -386,6 +779,276 @@ fn receipt_roots_require_an_object_domain_and_valid_payload() -> model::Result<(
         view.put(&key, bad)?;
         assert!(matches!(roots(), Err(model::Error::Corruption(_))));
     }
+    Ok(())
+}
+
+#[test]
+fn receipt_publication_inspects_the_merged_pre_write_record() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("mutation.img"), 64 << 20);
+    let child_key = contracts::branch_cow::branch_obj_key(DatasetId(1), "child")?;
+    let new_key = contracts::branch_cow::branch_obj_key(DatasetId(1), "new")?;
+    let base_key = contracts::branch_cow::branch_obj_key(DatasetId(1), "base")?;
+    store.transaction(|tx| tx.put(&base_key, b"main-value"))?;
+    let branches = BranchStore::new(Arc::clone(&store));
+    let receipt = model::PreparedReceipt {
+        dataset_id: DatasetId(1),
+        operation_id: OperationId(7),
+        content_hash: model::ChunkId::from_bytes(b"receipt"),
+        logical_bytes: 7,
+    };
+    let parent = BranchId::parse("mutation/parent")?;
+    create_branch(&branches, &parent, None, BranchScope::Bucket("b".into()))?;
+    let view = branches.open_view(&parent, None)?;
+    let suffix = contracts::branch_cow::encode_receipt_entry_meta(None, b"meta")?;
+    let put = |view: &BranchOverlayView, key: &[u8]| {
+        view.put_receipt_with(key, &receipt, &suffix, |raw| Ok(raw.map(<[u8]>::to_vec)))
+    };
+    // The domain sees the exact inherited value, or absence, before publication.
+    assert_eq!(
+        put(&view, &base_key)?.as_deref(),
+        Some(b"main-value".as_slice())
+    );
+    assert_eq!(put(&view, &new_key)?, None);
+    assert_eq!(put(&view, &new_key)?, view.get(&new_key)?);
+    // A low-level overlay tombstone masks the key. Object-level deletion records are
+    // values interpreted by the object service instead, not by the generic overlay.
+    view.delete(&new_key)?;
+    assert_eq!(put(&view, &new_key)?, None);
+    view.delete(&base_key)?;
+    assert_eq!(put(&view, &base_key)?, None);
+
+    let before = view.get(&new_key)?;
+    let rejected = view.put_receipt_with(&new_key, &receipt, &suffix, |_| {
+        Err::<(), _>(model::Error::Conflict(
+            "inspection rejected publication".into(),
+        ))
+    });
+    assert!(matches!(rejected, Err(model::Error::Conflict(_))));
+    assert_eq!(view.get(&new_key)?, before);
+
+    // A child resolves through its parent overlay chain.
+    let child = BranchId::parse("mutation/child")?;
+    create_branch(
+        &branches,
+        &child,
+        Some(&parent),
+        BranchScope::Bucket("b".into()),
+    )?;
+    let child_view = branches.open_view(&child, None)?;
+    assert_eq!(put(&child_view, &new_key)?, before);
+    assert_eq!(put(&child_view, &child_key)?, None);
+    // The parent did not observe the child's writes.
+    assert_eq!(put(&view, &child_key)?, None);
+    Ok(())
+}
+
+#[test]
+fn retention_window_roots_history_until_expiry_after_branch_drop() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("gc-pin.img");
+    let (base_payload, branch_payload) = (pattern_bytes(160_000, 701), pattern_bytes(160_000, 702));
+    let branch_id = BranchId::parse("gc-pin-branch")?;
+    use contracts::branch_cow::pins::HistoryPinKind;
+    let window = BranchId::parse("gc-retention-window")?;
+    let dataset = DatasetId(1);
+    let (base_receipt, branch_receipt, cut);
+    {
+        let pool = Pool::create_image(&img, 768 << 20, Limits::default())?;
+        let objects = pool.user_objects();
+        let ObjectReference::Blob(rcpt) = objects
+            .put_object(
+                DatasetId(1),
+                "base-obj",
+                &mut Cursor::new(&base_payload),
+                ObjectCondition::Missing,
+                &[],
+            )?
+            .into_info()
+            .reference
+        else {
+            panic!()
+        };
+        base_receipt = rcpt;
+        pool.raw_store().seal_active_data_segments()?;
+
+        let branches = BranchStore::new(pool.raw_store());
+        cut = branches.record_timestamp(1_000)?;
+        branches.pin_history(
+            dataset,
+            cut,
+            HistoryPinKind::Retention {
+                expires_at_ms: u64::MAX,
+            },
+            &window,
+        )?;
+        create_branch(
+            &branches,
+            &branch_id,
+            None,
+            BranchScope::Bucket("b1".into()),
+        )?;
+
+        branch_receipt = pool.blob().prepare(
+            DatasetId(1),
+            OperationId(44_444),
+            &mut Cursor::new(&branch_payload),
+        )?;
+        pool.raw_store().transaction(|tx| {
+            let key =
+                crate::blob::keys::stage(branch_receipt.dataset_id, branch_receipt.operation_id);
+            let mut stage = crate::blob::format::Stage::decode(&tx.get(&key)?.unwrap())?;
+            stage.kind = crate::blob::format::StageKind::Committed;
+            tx.put(&key, &stage.encode())
+        })?;
+        branches.open_view(&branch_id, None)?.put_receipt(
+            &contracts::branch_cow::branch_obj_key(dataset, "branch-only-obj")?,
+            &branch_receipt,
+            b"meta",
+        )?;
+        pool.raw_store().seal_active_data_segments()?;
+
+        let report_pinned = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?
+            .run_once(OnlineGcRequest::default())?;
+        assert!(report_pinned.ran && report_pinned.reclaimed_bytes == 0);
+        for (rcpt, exp) in [
+            (&base_receipt, &base_payload),
+            (&branch_receipt, &branch_payload),
+        ] {
+            let mut got = Vec::new();
+            pool.blob()
+                .read_range(rcpt, 0, rcpt.logical_bytes, &mut got)?;
+            assert_eq!(&got, exp);
+        }
+    }
+
+    let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
+    let branches = BranchStore::new(pool.raw_store());
+    let mut got = Vec::new();
+    pool.blob()
+        .read_range(&branch_receipt, 0, branch_receipt.logical_bytes, &mut got)?;
+    assert_eq!(got, branch_payload);
+    branches.delete_branch(&DeleteBranchReq {
+        branch_id: branch_id.clone(),
+    })?;
+    assert!(matches!(
+        branches.get_branch(&branch_id),
+        Err(model::Error::NotFound)
+    ));
+    pool.user_objects().put_object_bytes(
+        DatasetId(1),
+        "base-obj",
+        b"overwritten",
+        ObjectCondition::Any,
+        &[],
+    )?;
+    let rep = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?
+        .run_once(OnlineGcRequest::default())?;
+    assert!(rep.ran);
+    assert_eq!(active_pin_count(&pool.raw_store().snapshot()?)?, 0);
+    assert_eq!(branches.resolve_as_of(AsOfPoint::TimestampMs(1_000))?, cut);
+    let historical = branches.open_view(&BranchId::main(), Some(AsOfPoint::TimestampMs(1_000)))?;
+    let object_key = contracts::branch_cow::branch_obj_key(DatasetId(1), "base-obj")?;
+    let previous = historical.get(&object_key)?.ok_or(model::Error::NotFound)?;
+    let (receipt, _) =
+        super::keys::decode_receipt_payload(&previous)?.ok_or(model::Error::NotFound)?;
+    assert_eq!(receipt, base_receipt);
+    let mut historical_body = Vec::new();
+    pool.blob()
+        .read_range(&receipt, 0, receipt.logical_bytes, &mut historical_body)?;
+    assert_eq!(historical_body, base_payload);
+    assert!(matches!(
+        pool.blob().read_range(
+            &branch_receipt,
+            0,
+            branch_receipt.logical_bytes,
+            &mut Vec::new()
+        ),
+        Err(model::Error::NotFound)
+    ));
+    drop(historical);
+    assert_eq!(branches.prune_unpinned_history()?, 0);
+    assert_eq!(branches.resolve_as_of(AsOfPoint::TimestampMs(1_000))?, cut);
+
+    // Move the persisted deadline into the past to exercise expiry without a wall-clock wait.
+    branches.pin_history(
+        dataset,
+        cut,
+        HistoryPinKind::Retention { expires_at_ms: 1 },
+        &window,
+    )?;
+    // Pin expiry deletes only the pin row; the shared timestamp-only cut and its KV history
+    // survive ordinary pruning until explicitly released via prune_history_through.
+    assert_eq!(branches.prune_unpinned_history()?, 0);
+    assert_eq!(branches.resolve_as_of(AsOfPoint::TimestampMs(1_000))?, cut);
+    let snap = pool.raw_store().snapshot()?;
+    assert!(
+        snap.scan_prefix(contracts::branch_cow::pins::PREFIX, None, 1)?
+            .entries
+            .is_empty(),
+        "expired pin row must be deleted by ordinary pruning"
+    );
+    assert!(
+        !snap
+            .scan_prefix(branch::keys::TS, None, 1)?
+            .entries
+            .is_empty(),
+        "shared timestamp cut must survive pin expiry and ordinary pruning"
+    );
+    assert!(
+        !snap
+            .scan_prefix(branch::keys::HIST, None, 1)?
+            .entries
+            .is_empty(),
+        "history retained by a timestamp-only cut must survive pin expiry and ordinary pruning"
+    );
+    drop(snap);
+    OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?
+        .run_once(OnlineGcRequest::default())?;
+    drop((branches, pool));
+    let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
+    let branches = BranchStore::new(pool.raw_store());
+    let ts_only_view =
+        branches.open_view(&BranchId::main(), Some(AsOfPoint::TimestampMs(1_000)))?;
+    let ts_only_meta = ts_only_view
+        .get(&object_key)?
+        .expect("timestamp-only cut metadata must remain readable after pin expiry");
+    let (ts_only_receipt, _) =
+        super::keys::decode_receipt_payload(&ts_only_meta)?.ok_or(model::Error::NotFound)?;
+    assert_eq!(ts_only_receipt, base_receipt);
+    let mut bytes = Vec::new();
+    pool.blob().read_range(
+        &ts_only_receipt,
+        0,
+        ts_only_receipt.logical_bytes,
+        &mut bytes,
+    )?;
+    assert_eq!(bytes, base_payload);
+    drop(ts_only_view);
+
+    // Explicit release removes both the timestamp cut and the retained history, allowing GC.
+    assert!(branches.prune_history_through(None)? > 0);
+    assert!(matches!(
+        branches.resolve_as_of(AsOfPoint::TimestampMs(1_000)),
+        Err(model::Error::NotFound)
+    ));
+    let snap = pool.raw_store().snapshot()?;
+    for prefix in [
+        branch::keys::HIST,
+        branch::keys::HIST_GEN,
+        branch::keys::TS,
+        contracts::branch_cow::pins::PREFIX,
+    ] {
+        assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+    }
+    drop(snap);
+    OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?
+        .run_once(OnlineGcRequest::default())?;
+    assert!(matches!(
+        pool.blob().read_range(&base_receipt, 0, 1, &mut Vec::new()),
+        Err(model::Error::NotFound)
+    ));
+
     Ok(())
 }
 
@@ -776,7 +1439,6 @@ fn block_volume_cow_branch_clone_isolation_diff_and_restore() -> model::Result<(
     let before = store.telemetry().write_bytes;
     let clone_id = BranchId::parse("vol-snap-1")?;
     let branch_vol = shard.clone_volume_cow_branch(access.volume, clone_id.clone(), None)?;
-    assert!(shard.pin_cache().is_present());
     assert!(store.telemetry().write_bytes.saturating_sub(before) < 4096);
 
     let s1_branch = vec![0xDDu8; SECTOR_BYTES];
@@ -813,7 +1475,603 @@ fn block_volume_cow_branch_clone_isolation_diff_and_restore() -> model::Result<(
     branch_vol.read(0, &mut reopened_br)?;
     assert_eq!(reopened_br, br_buf);
     branch_vol.delete()?;
-    assert!(!shard.pin_cache().is_present());
+    Ok(())
+}
+
+#[test]
+fn block_volume_catalog_snapshot_restore_reverts_post_snapshot_writes_and_guards_attachment()
+-> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("block-restore.img");
+    let store = open_test_store(&img, 128 << 20);
+    let shard = crate::block::NativeBlockShard::new_for_test(Arc::clone(&store), ShardId(3));
+    let vol_a = VolumeId([0xAA; 16]);
+    let vol_b = VolumeId([0xBB; 16]);
+    let epoch = OwnerEpoch(1);
+    let att_a = Attachment {
+        generation: 1,
+        writer: [0x21; 16],
+    };
+    let access_a = contracts::block::Access {
+        volume: vol_a,
+        shard: ShardId(3),
+        owner_epoch: epoch,
+        attachment: att_a,
+    };
+
+    shard.create_volume(vol_a, epoch, (SECTOR_BYTES * 16) as u64)?;
+    shard.create_volume(vol_b, epoch, (SECTOR_BYTES * 8) as u64)?;
+    shard.attach(vol_a, epoch, att_a)?;
+
+    // Write initial sectors 0 and 1 on vol_a.
+    let s0_v1 = vec![0x11u8; SECTOR_BYTES];
+    let s1_v1 = vec![0x22u8; SECTOR_BYTES];
+    let mut initial = Vec::with_capacity(SECTOR_BYTES * 2);
+    initial.extend_from_slice(&s0_v1);
+    initial.extend_from_slice(&s1_v1);
+    shard.write(access_a, 0, &initial)?;
+
+    // Catalog listing discovers both volumes in O(#volumes) without scanning sectors.
+    let listed = crate::block::list_block_volumes(&store, None, 64)?;
+    assert_eq!(listed.len(), 2);
+    let info_a = crate::block::get_block_volume(&store, None, vol_a)?.expect("vol_a exists");
+    assert_eq!(info_a.shard, ShardId(3));
+    assert_eq!(info_a.capacity_bytes, (SECTOR_BYTES * 16) as u64);
+    assert_eq!(info_a.status, contracts::block::BlockVolumeStatus::Attached);
+
+    // Take COW snapshot snap-1 while vol_a holds [0x11, 0x22, 0x00].
+    let snap_id = BranchId::parse("snap-01020304-base")?;
+    let cloned = shard.clone_volume_cow_branch(vol_a, snap_id.clone(), None)?;
+    assert_eq!(cloned.bytes(), (SECTOR_BYTES * 16) as u64);
+
+    // Mutate main AFTER snapshot: overwrite sector 0, discard sector 1, write new sector 2.
+    shard.write(access_a, 0, &vec![0x99u8; SECTOR_BYTES])?;
+    shard.discard(access_a, SECTOR_BYTES as u64, SECTOR_BYTES)?;
+    shard.write(
+        access_a,
+        (SECTOR_BYTES * 2) as u64,
+        &vec![0x77u8; SECTOR_BYTES],
+    )?;
+
+    let bs = BranchStore::new(Arc::clone(&store));
+    // Cross-volume restore attempt fails closed.
+    assert!(matches!(
+        crate::block::restore_volume_cow_branch(&bs, None, vol_b, &snap_id),
+        Err(model::Error::InvalidArgument(_))
+    ));
+
+    // Restoring while vol_a is still Attached MUST fail closed with Conflict!
+    assert!(matches!(
+        crate::block::restore_volume_cow_branch(&bs, Some(ShardId(3)), vol_a, &snap_id),
+        Err(model::Error::Conflict(_))
+    ));
+    // Verify failed restore did NOT touch sector 0.
+    let mut check_s0 = vec![0u8; SECTOR_BYTES];
+    shard.read(access_a, 0, &mut check_s0)?;
+    assert_eq!(check_s0, vec![0x99u8; SECTOR_BYTES]);
+
+    // Detach vol_a, then execute real storage-layer snapshot restore!
+    shard.detach(vol_a, epoch, att_a)?;
+    let restored = crate::block::restore_volume_cow_branch(&bs, Some(ShardId(3)), vol_a, &snap_id)?;
+    assert_eq!(restored.volume_id, vol_a.to_hex());
+    assert_eq!(restored.branch_id, snap_id.as_str());
+    assert_eq!(restored.restored_sectors, 2); // sectors 0 and 1 restored
+    assert_eq!(restored.deleted_sectors, 1); // post-snapshot sector 2 deleted
+    assert!(restored.committed_generation > cloned.base_generation());
+
+    // Reopen store and verify actual sector bytes on disk reverted cleanly!
+    drop((bs, cloned, shard, store));
+    let reopened = Arc::new(Store::new(
+        Group::open(std::slice::from_ref(&img))?,
+        Limits::default(),
+    )?);
+    let shard2 = crate::block::NativeBlockShard::new_for_test(Arc::clone(&reopened), ShardId(3));
+    let att_a2 = Attachment {
+        generation: 2,
+        writer: [0x21; 16],
+    };
+    shard2.attach(vol_a, epoch, att_a2)?;
+    let access_a2 = contracts::block::Access {
+        attachment: att_a2,
+        ..access_a
+    };
+    let mut after = vec![0xFFu8; SECTOR_BYTES * 3];
+    shard2.read(access_a2, 0, &mut after)?;
+    assert_eq!(&after[..SECTOR_BYTES], s0_v1.as_slice());
+    assert_eq!(&after[SECTOR_BYTES..SECTOR_BYTES * 2], s1_v1.as_slice());
+    assert_eq!(
+        &after[SECTOR_BYTES * 2..],
+        vec![0u8; SECTOR_BYTES].as_slice()
+    );
+    Ok(())
+}
+
+#[test]
+fn block_cow_snapshot_concurrent_restore_across_shared_store_volumes() -> model::Result<()> {
+    use contracts::block::{Attachment, SECTOR_BYTES, VolumeId};
+    use contracts::routing::ShardId;
+    use std::sync::Barrier;
+
+    const SECTORS: usize = 40; // spans >1 restore chunk (batch_size <= 32)
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("block-concurrent-restore.img");
+    let store = open_test_store(&img, 64 << 20);
+    let shard = crate::block::NativeBlockShard::new_for_test(Arc::clone(&store), ShardId(3));
+
+    let vol_a = VolumeId([0x31; 16]);
+    let vol_b = VolumeId([0x32; 16]);
+    let epoch = OwnerEpoch(1);
+    let att_a = Attachment {
+        generation: 1,
+        writer: [0x41; 16],
+    };
+    let att_b = Attachment {
+        generation: 1,
+        writer: [0x42; 16],
+    };
+    let access_a = contracts::block::Access {
+        volume: vol_a,
+        shard: ShardId(3),
+        owner_epoch: epoch,
+        attachment: att_a,
+    };
+    let access_b = contracts::block::Access {
+        volume: vol_b,
+        shard: ShardId(3),
+        owner_epoch: epoch,
+        attachment: att_b,
+    };
+
+    shard.create_volume(vol_a, epoch, (SECTOR_BYTES * SECTORS) as u64)?;
+    shard.create_volume(vol_b, epoch, (SECTOR_BYTES * SECTORS) as u64)?;
+    shard.attach(vol_a, epoch, att_a)?;
+    shard.attach(vol_b, epoch, att_b)?;
+
+    let base_a = vec![0x11u8; SECTOR_BYTES * SECTORS];
+    let base_b = vec![0x22u8; SECTOR_BYTES * SECTORS];
+    shard.write(access_a, 0, &base_a)?;
+    shard.write(access_b, 0, &base_b)?;
+
+    let snap_a_base = BranchId::parse("snap-conc-a-base")?;
+    let snap_b_base = BranchId::parse("snap-conc-b-base")?;
+    shard.clone_volume_cow_branch(vol_a, snap_a_base.clone(), None)?;
+    shard.clone_volume_cow_branch(vol_b, snap_b_base.clone(), None)?;
+
+    let post_a = vec![0xA1u8; SECTOR_BYTES * SECTORS];
+    let post_b = vec![0xB2u8; SECTOR_BYTES * SECTORS];
+    shard.write(access_a, 0, &post_a)?;
+    shard.write(access_b, 0, &post_b)?;
+
+    // Second snapshots capture the pre-restore state; restore must preserve their preimages.
+    let snap_a_post = BranchId::parse("snap-conc-a-post")?;
+    let snap_b_post = BranchId::parse("snap-conc-b-post")?;
+    let branch_a_post = shard.clone_volume_cow_branch(vol_a, snap_a_post, None)?;
+    let branch_b_post = shard.clone_volume_cow_branch(vol_b, snap_b_post, None)?;
+
+    shard.detach(vol_a, epoch, att_a)?;
+    shard.detach(vol_b, epoch, att_b)?;
+
+    let bs = Arc::new(BranchStore::new(Arc::clone(&store)));
+    let barrier = Arc::new(Barrier::new(3));
+
+    let (bs_a, bar_a, id_a) = (Arc::clone(&bs), Arc::clone(&barrier), snap_a_base.clone());
+    let t_a = std::thread::spawn(move || {
+        bar_a.wait();
+        crate::block::restore_volume_cow_branch(&bs_a, Some(ShardId(3)), vol_a, &id_a)
+    });
+
+    let (bs_b, bar_b, id_b) = (Arc::clone(&bs), Arc::clone(&barrier), snap_b_base.clone());
+    let t_b = std::thread::spawn(move || {
+        bar_b.wait();
+        crate::block::restore_volume_cow_branch(&bs_b, Some(ShardId(3)), vol_b, &id_b)
+    });
+
+    let (bs_c, bar_c) = (Arc::clone(&bs), Arc::clone(&barrier));
+    let t_c = std::thread::spawn(move || {
+        bar_c.wait();
+        bs_c.create_branch(&CreateBranchReq {
+            branch_id: BranchId::parse("concurrent-pin-branch")?,
+            parent_branch: None,
+            scope: BranchScope::Bucket("concurrent-pin".into()),
+            as_of: None,
+            owner: None,
+        })
+    });
+
+    let res_a = t_a.join().expect("restore vol_a thread")?;
+    let res_b = t_b.join().expect("restore vol_b thread")?;
+    t_c.join().expect("concurrent create_branch thread")?;
+
+    assert_eq!(res_a.restored_sectors, SECTORS as u64);
+    assert_eq!(res_b.restored_sectors, SECTORS as u64);
+    assert_ne!(res_a.committed_generation, res_b.committed_generation);
+
+    // Re-attach both volumes and verify exact restored bytes.
+    let att_a2 = Attachment {
+        generation: 2,
+        writer: [0x41; 16],
+    };
+    let att_b2 = Attachment {
+        generation: 2,
+        writer: [0x42; 16],
+    };
+    shard.attach(vol_a, epoch, att_a2)?;
+    shard.attach(vol_b, epoch, att_b2)?;
+    let mut got_a = vec![0u8; SECTOR_BYTES * SECTORS];
+    let mut got_b = vec![0u8; SECTOR_BYTES * SECTORS];
+    shard.read(
+        contracts::block::Access {
+            attachment: att_a2,
+            ..access_a
+        },
+        0,
+        &mut got_a,
+    )?;
+    shard.read(
+        contracts::block::Access {
+            attachment: att_b2,
+            ..access_b
+        },
+        0,
+        &mut got_b,
+    )?;
+    assert_eq!(got_a, base_a);
+    assert_eq!(got_b, base_b);
+
+    // Pre-restore snapshots must still read their exact pre-restore bytes via preimages.
+    let mut snap_got_a = vec![0u8; SECTOR_BYTES * SECTORS];
+    let mut snap_got_b = vec![0u8; SECTOR_BYTES * SECTORS];
+    branch_a_post.read(0, &mut snap_got_a)?;
+    branch_b_post.read(0, &mut snap_got_b)?;
+    assert_eq!(snap_got_a, post_a);
+    assert_eq!(snap_got_b, post_b);
+    Ok(())
+}
+
+#[test]
+fn block_writes_hit_absent_fast_path_and_track_branch_pin_lifecycle() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("block-pin-cache.img");
+    let store = open_test_store(&img, 128 << 20);
+    let shard = crate::block::NativeBlockShard::new_for_test(Arc::clone(&store), ShardId(7));
+    let branches = BranchStore::new(Arc::clone(&store));
+    assert!(Arc::ptr_eq(shard.pin_cache(), branches.pin_cache()));
+
+    let access = contracts::block::Access {
+        volume: VolumeId([0x55; 16]),
+        shard: ShardId(7),
+        owner_epoch: OwnerEpoch(1),
+        attachment: Attachment {
+            generation: 1,
+            writer: [0x33; 16],
+        },
+    };
+    shard.create_volume(
+        access.volume,
+        access.owner_epoch,
+        (SECTOR_BYTES * 32) as u64,
+    )?;
+    shard.attach(access.volume, access.owner_epoch, access.attachment)?;
+
+    // Starts conservatively UNKNOWN with 0 scans.
+    assert_eq!(shard.pin_cache().state(), super::STATE_UNKNOWN);
+    assert_eq!(shard.pin_cache().scan_count(), 0);
+
+    // 1. First write performs 1 warmup scan and settles to ABSENT.
+    shard.write(access, 0, &vec![0x11u8; SECTOR_BYTES])?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_ABSENT);
+    assert_eq!(shard.pin_cache().scan_count(), 1);
+
+    // Repeated block writes & discards hit O(1) ABSENT fast path (0 additional pin scans!).
+    for idx in 1..16u64 {
+        shard.write(
+            access,
+            idx * SECTOR_BYTES as u64,
+            &vec![(idx as u8) + 0x20; SECTOR_BYTES],
+        )?;
+    }
+    shard.discard(access, 15 * SECTOR_BYTES as u64, SECTOR_BYTES)?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_ABSENT);
+    assert_eq!(
+        shard.pin_cache().scan_count(),
+        1,
+        "repeated writes/discards with zero pins must incur 0 scans after warmup"
+    );
+
+    // 2. Creating a branch/snapshot immediately flips shared cache to PRESENT before commit.
+    let snap_a = BranchId::parse("snap-pin-a")?;
+    let branch_a = shard.clone_volume_cow_branch(access.volume, snap_a.clone(), None)?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_PRESENT);
+
+    // Very next block write MUST see PRESENT and record accurate COW preimage for snap_a.
+    shard.write(access, 0, &vec![0xAAu8; SECTOR_BYTES])?;
+    let scans_after_present_write = shard.pin_cache().scan_count();
+    assert_eq!(scans_after_present_write, 2);
+    let mut snap_a_s0 = vec![0u8; SECTOR_BYTES];
+    branch_a.read(0, &mut snap_a_s0)?;
+    assert_eq!(
+        snap_a_s0,
+        vec![0x11u8; SECTOR_BYTES],
+        "snap_a must see pre-mutation sector 0 via recorded COW preimage"
+    );
+
+    // Create a second branch while sector 0 is 0xAA.
+    let snap_b = BranchId::parse("snap-pin-b")?;
+    let branch_b = shard.clone_volume_cow_branch(access.volume, snap_b.clone(), None)?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_PRESENT);
+
+    // Deleting snap_a transitions to UNKNOWN; next write re-verifies once, sees snap_b still
+    // pinned, settles back to PRESENT, and preserves snap_b's preimage (0xAA).
+    branch_a.delete()?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_UNKNOWN);
+    shard.write(access, 0, &vec![0xBBu8; SECTOR_BYTES])?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_PRESENT);
+    assert_eq!(shard.pin_cache().scan_count(), 3);
+    let mut snap_b_s0 = vec![0u8; SECTOR_BYTES];
+    branch_b.read(0, &mut snap_b_s0)?;
+    assert_eq!(
+        snap_b_s0,
+        vec![0xAAu8; SECTOR_BYTES],
+        "snap_b must still receive COW preimages after snap_a is deleted"
+    );
+
+    // 3. Deleting the last branch transitions to UNKNOWN; next write re-verifies once and
+    // settles cleanly back to ABSENT, resuming 0-scan fast path on subsequent writes!
+    branch_b.delete()?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_UNKNOWN);
+    shard.write(access, 0, &vec![0xCCu8; SECTOR_BYTES])?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_ABSENT);
+    assert_eq!(shard.pin_cache().scan_count(), 4);
+
+    for idx in 1..12u64 {
+        shard.write(
+            access,
+            idx * SECTOR_BYTES as u64,
+            &vec![0xDDu8; SECTOR_BYTES],
+        )?;
+    }
+    shard.discard(access, 11 * SECTOR_BYTES as u64, SECTOR_BYTES)?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_ABSENT);
+    assert_eq!(
+        shard.pin_cache().scan_count(),
+        4,
+        "writes/discards after deleting last branch must resume 0-scan ABSENT fast path"
+    );
+    Ok(())
+}
+
+#[test]
+fn block_approval_checkpoint_shares_pin_cache_and_records_preimages_when_pinned()
+-> model::Result<()> {
+    use crate::block::approval::{
+        StagedWrite, View, checkpoint, prepare_write, range_footprint, stage_write, validate_range,
+    };
+    use bytes::Bytes;
+    use volume::journal::{
+        Shard,
+        approval::{ApprovalJournal, BatchOutcomes, BatchRecord, Executor, Work},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("approval-pin-cache.img"), 64 << 20);
+    let shard = Arc::new(crate::block::NativeBlockShard::new_for_test(
+        Arc::clone(&store),
+        ShardId(4),
+    ));
+    let access = contracts::block::Access {
+        volume: VolumeId([0x66; 16]),
+        shard: ShardId(4),
+        owner_epoch: OwnerEpoch(2),
+        attachment: Attachment {
+            generation: 1,
+            writer: [0x44; 16],
+        },
+    };
+    shard.create_volume(access.volume, access.owner_epoch, (SECTOR_BYTES * 8) as u64)?;
+    shard.attach(access.volume, access.owner_epoch, access.attachment)?;
+
+    let backings = store
+        .stable_backing_ids()?
+        .expect("image store has stable backing id");
+    store.approve_backings(&backings)?;
+    let container = store.block_container();
+    let journal = ApprovalJournal::recover(
+        [
+            Shard::create_embedded(container, Arc::clone(&store), 0)?,
+            Shard::create_embedded(container, Arc::clone(&store), 1)?,
+        ],
+        |_, _, _| unreachable!("fresh journal"),
+    )?;
+    let executor = Executor::<_, _, 4>::new(journal)?;
+    let view = View::new(Arc::clone(&store))?;
+
+    let submit_and_checkpoint = |offset: u64, fill: u8| -> model::Result<()> {
+        let span = validate_range(access, offset, SECTOR_BYTES)?;
+        let receipt = executor.register(range_footprint(access, span))?;
+        executor.prepared(
+            receipt,
+            stage_write(
+                Arc::clone(&shard),
+                access,
+                span,
+                Some(Bytes::from(vec![fill; SECTOR_BYTES])),
+            )?,
+        )?;
+        let outcomes = executor
+            .dispatch_batch(
+                std::time::Duration::ZERO,
+                |work: Work<'_, StagedWrite>| match work {
+                    Work::Mutations(items, publication) => {
+                        let (r, m) = items.into_iter().next().unwrap();
+                        let outcome = prepare_write(m, &view, &publication).and_then(|mut w| {
+                            let crate::approval::runtime::PreparedPayload::Block {
+                                owner,
+                                access,
+                                offset,
+                                bytes,
+                                body,
+                                ..
+                            } = &w.payload
+                            else {
+                                unreachable!()
+                            };
+                            let slice = body.as_deref().unwrap_or_default();
+                            let frames = std::slice::from_ref(&slice);
+                            let mut records = [BatchRecord {
+                                batch_index: 0,
+                                epoch: w.epoch,
+                                encoded: w.encoded.as_mut_slice(),
+                                descriptor: &[],
+                                frames,
+                            }];
+                            publication.commit_batch(&mut records, |_, payload, record| {
+                                view.project(
+                                    payload,
+                                    record,
+                                    volume::journal::approval::Decision::decode(record)?,
+                                )
+                            })?;
+                            owner.record_access(*access, *offset, *bytes);
+                            Ok(())
+                        });
+                        BatchOutcomes::single((r, outcome))
+                    }
+                    Work::Barrier(..) => unreachable!("no barriers"),
+                },
+            )?
+            .expect("ready Block command");
+        assert_eq!(outcomes.len(), 1);
+        let (actual, outcome) = outcomes.into_iter().next().unwrap();
+        assert_eq!(actual, receipt);
+        outcome?;
+        let cut = executor.checkpoint_prepared(
+            4,
+            |_| Ok(()),
+            |_, tx, payload, record, decision| checkpoint(tx, payload, record, decision),
+            |cut| view.retire(cut),
+        )?;
+        assert_eq!(cut.count(), 1);
+        Ok(())
+    };
+
+    // First approval checkpoint warms cache (1 scan -> ABSENT).
+    submit_and_checkpoint(0, 0x21)?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_ABSENT);
+    assert_eq!(shard.pin_cache().scan_count(), 1);
+
+    // Subsequent approval checkpoints hit O(1) ABSENT fast path (0 additional scans!).
+    submit_and_checkpoint(SECTOR_BYTES as u64, 0x22)?;
+    submit_and_checkpoint((2 * SECTOR_BYTES) as u64, 0x23)?;
+    assert_eq!(shard.pin_cache().scan_count(), 1);
+
+    // Create a COW snapshot; next approval checkpoint MUST flip to PRESENT and preserve 0x21!
+    let snap_id = BranchId::parse("snap-approval-1")?;
+    let snap = shard.clone_volume_cow_branch(access.volume, snap_id, None)?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_PRESENT);
+
+    submit_and_checkpoint(0, 0x99)?;
+    assert_eq!(shard.pin_cache().scan_count(), 2);
+
+    let mut snap_s0 = vec![0u8; SECTOR_BYTES];
+    snap.read(0, &mut snap_s0)?;
+    assert_eq!(snap_s0, vec![0x21u8; SECTOR_BYTES]);
+
+    // Deleting snapshot returns approval checkpoints to O(1) ABSENT fast path after 1 verify scan.
+    snap.delete()?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_UNKNOWN);
+    submit_and_checkpoint(0, 0x77)?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_ABSENT);
+    assert_eq!(shard.pin_cache().scan_count(), 3);
+    submit_and_checkpoint(SECTOR_BYTES as u64, 0x88)?;
+    assert_eq!(shard.pin_cache().scan_count(), 3);
+    Ok(())
+}
+
+#[test]
+fn branch_overlay_write_batch_zero_cow_gen_bump_and_wal_crash_recovery() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("branch-wal.img");
+    let parent_id = BranchId::parse("exp/wal-parent")?;
+    let child_id = BranchId::parse("exp/wal-child")?;
+    let gen_after_setup;
+    {
+        let store = open_test_store(&img, 128 << 20);
+        let branches = BranchStore::new(Arc::clone(&store));
+        branches.put_main(b"k/base", b"base-v1")?;
+        branches.put_main(b"k/del", b"del-v1")?;
+        create_branch(
+            &branches,
+            &parent_id,
+            None,
+            BranchScope::Namespace("ns-wal".into()),
+        )?;
+        let parent_view = branches.open_view(&parent_id, None)?;
+        parent_view.put(b"k/seed", b"seed-v1")?;
+
+        create_branch(
+            &branches,
+            &child_id,
+            Some(&parent_id),
+            BranchScope::Namespace("ns-wal".into()),
+        )?;
+
+        store.flush_delta_overlay()?;
+        gen_after_setup = store.generation()?;
+
+        // Batch with new keys, duplicate key in same batch, overwrite of existing key, and tombstone.
+        parent_view.write_batch(&[
+            (b"k/a", Some(b"val-a1")),
+            (b"k/a", Some(b"val-a2")),
+            (b"k/seed", Some(b"seed-v2")),
+            (b"k/del", None),
+        ])?;
+        assert_eq!(store.generation()?, gen_after_setup);
+        assert!(store.overlay_pending_ops() > 0);
+        assert_eq!(branches.get_branch(&parent_id)?.overlay_key_count, 3);
+
+        // Concurrent per-branch overlay writes stay race-free on overlay_key_count and zero CoW bumps.
+        std::thread::scope(|scope| {
+            for t in 0..4usize {
+                let b_view = branches.open_view(&parent_id, None).unwrap();
+                scope.spawn(move || {
+                    for i in 0..5usize {
+                        let k = format!("k/conc-{t}-{i}");
+                        let v = format!("v-{t}-{i}");
+                        b_view.put(k.as_bytes(), v.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(store.generation()?, gen_after_setup);
+        assert!(store.overlay_pending_ops() > 0);
+        assert_eq!(branches.get_branch(&parent_id)?.overlay_key_count, 23);
+    }
+
+    // Reopen via Store::open without manual flush -> RPO=0 WAL recovery preserves all overlay state.
+    let reopened = Arc::new(Store::open(std::slice::from_ref(&img), Limits::default())?);
+    assert_eq!(reopened.generation()?, gen_after_setup);
+    let branches = BranchStore::new(Arc::clone(&reopened));
+    assert_eq!(branches.get_branch(&parent_id)?.overlay_key_count, 23);
+    let view = branches.open_view(&parent_id, None)?;
+    assert_eq!(view.get(b"k/a")?.as_deref(), Some(b"val-a2".as_slice()));
+    assert_eq!(view.get(b"k/seed")?.as_deref(), Some(b"seed-v2".as_slice()));
+    assert_eq!(view.get(b"k/del")?, None);
+    assert_eq!(
+        view.get(b"k/conc-3-4")?.as_deref(),
+        Some(b"v-3-4".as_slice())
+    );
+    assert_eq!(view.get(b"k/base")?.as_deref(), Some(b"base-v1".as_slice()));
+
+    // Non-main target merge is rejected fail-closed (Phase A2 targets `main` through typed appliers).
+    let err = branches
+        .merge_branch(&MergeBranchReq {
+            source_branch: child_id,
+            target_branch: parent_id,
+            strategy: MergeStrategy::FailOnConflict,
+            merge_id: None,
+        })
+        .unwrap_err();
+    assert!(matches!(err, model::Error::InvalidArgument(_)));
     Ok(())
 }
 
@@ -1190,6 +2448,203 @@ fn interrupt_deletion_on_write(bridge: &contracts::test_support::LocalDurability
 }
 
 #[test]
+fn interrupted_branch_delete_fences_before_overlay_cleanup_and_resumes_cleanly() -> model::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("b7-delete-fence.img");
+    let store = open_test_store(&img, 64 << 20);
+    let bridge = Arc::new(contracts::test_support::LocalDurability::default());
+    let branches = BranchStore::with_bridge(Arc::clone(&store), bridge.clone());
+
+    // Seed base values on main.
+    branches.put_main(b"b7/secret", b"main-secret-should-not-leak")?;
+    branches.put_main(b"b7/override", b"main-old-value")?;
+
+    let b1 = BranchId::parse("feature/b7-fenced-delete")?;
+    create_branch(&branches, &b1, None, BranchScope::Namespace("ns".into()))?;
+    let view = branches.open_view(&b1, None)?;
+    view.delete(b"b7/secret")?;
+    view.put(b"b7/override", b"branch-new-value")?;
+    assert_eq!(view.get(b"b7/secret")?, None);
+    assert_eq!(
+        view.get(b"b7/override")?.as_deref(),
+        Some(b"branch-new-value".as_slice())
+    );
+    drop(view);
+
+    // Inject crash on the 2nd commit inside delete_branch:
+    // Commit #1 = durable BranchStatus::Deleted fence (succeeds!).
+    // Commit #2 = first overlay cleanup batch (fails with simulated crash!).
+    interrupt_deletion_on_write(&bridge, 2);
+
+    let err = branches
+        .delete_branch(&DeleteBranchReq {
+            branch_id: b1.clone(),
+        })
+        .unwrap_err();
+    assert!(matches!(err, model::Error::OutcomeUnknown(_)));
+
+    // B7 CRITICAL INVARIANT: Even though overlay cleanup was interrupted, readers MUST NOT
+    // resolve the branch or see underlying main values (`b7/secret` / `b7/override`).
+    let snap = store.snapshot()?;
+    assert!(matches!(
+        branch::View::open_branch(&snap, &b1, None),
+        Err(model::Error::NotFound)
+    ));
+    assert!(
+        branches
+            .list_branches(None)?
+            .iter()
+            .all(|b| b.branch_id != b1),
+        "fenced deleting branch must not appear in list_branches"
+    );
+    // Re-creating the same branch ID before cleanup completes must fail closed.
+    assert!(matches!(
+        create_branch(&branches, &b1, None, BranchScope::Namespace("ns".into())),
+        Err(model::Error::Conflict(_))
+    ));
+    drop(snap);
+
+    // Clear fault injection and simulate restart recovery via `resume_pending_deletions`.
+    bridge.before.clear();
+    drop(branches);
+    drop(store);
+
+    let reopened = Arc::new(Store::new(Group::open(&[img])?, Limits::default())?);
+    let recovered = BranchStore::new(Arc::clone(&reopened));
+    assert_eq!(recovered.resume_pending_deletions()?, 1);
+    assert_eq!(recovered.resume_pending_deletions()?, 0);
+
+    // Exact Zero Residual proof: 0 overlay, ohist, meta, state, or pin keys remain for `b1`.
+    let snap2 = reopened.snapshot()?;
+    assert!(
+        snap2
+            .scan_prefix(&branch::keys::branch_overlay_prefix(&b1), None, 16)?
+            .entries
+            .is_empty()
+    );
+    assert!(
+        snap2
+            .scan_prefix(&branch::keys::branch_ohist_branch_prefix(&b1), None, 16)?
+            .entries
+            .is_empty()
+    );
+    assert!(snap2.get(&branch::keys::branch_meta_key(&b1))?.is_none());
+    assert!(snap2.get(&branch::keys::branch_state_key(&b1))?.is_none());
+    assert!(
+        snap2
+            .scan_prefix(contracts::branch_cow::pins::PREFIX, None, 16)?
+            .entries
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn resume_pending_deletions_enforces_worm_guard_and_continues_draining_on_error()
+-> model::Result<()> {
+    use crate::backup::{SealWormSnapshotReq, WormLockStore};
+    use contracts::shield::WormLockTarget;
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("b7-worm-recovery.img");
+    let store = open_test_store(&img, 64 << 20);
+    let bridge = Arc::new(contracts::test_support::LocalDurability::default());
+    let branches = BranchStore::with_bridge(Arc::clone(&store), bridge.clone());
+
+    let b_worm = BranchId::parse("exp/a-worm-locked")?;
+    let b_err = BranchId::parse("exp/b-transient-err")?;
+    let b_ok = BranchId::parse("exp/c-drain-ok")?;
+
+    for b in [&b_worm, &b_err, &b_ok] {
+        create_branch(&branches, b, None, BranchScope::Namespace("ns".into()))?;
+        let view = branches.open_view(b, None)?;
+        view.put(format!("{}/k", b.as_str()).as_bytes(), b"val")?;
+    }
+
+    // Seal a WORM lock on `b_worm` first, then simulate a pre-existing `BranchStatus::Deleted`
+    // meta tombstone on disk to prove startup recovery enforces the exact same active WORM
+    // retention guard as `delete_branch`.
+    let worm = WormLockStore::new(Arc::clone(&store));
+    worm.seal_worm_snapshot(&SealWormSnapshotReq {
+        lock_id: "lock-b-worm".into(),
+        target: WormLockTarget {
+            scope: "ns/*".into(),
+            base_generation: store.generation()?,
+            snapshot_id: "snap-worm".into(),
+            branch_id: Some(b_worm.as_str().to_owned()),
+            principal_id: "sec-admin".into(),
+            reason: "worm-test".into(),
+        },
+        sealed_at_ms: 1000,
+        retain_secs: 3600,
+        sealed_by: "sec-admin".into(),
+        objects: vec![],
+        pinned_receipts: vec![],
+    })?;
+    let mut worm_meta = branches.get_branch(&b_worm)?;
+    worm_meta.status = BranchStatus::Deleted;
+    store.commit_kv_ops(
+        &[volume::KvOp::Put(
+            &branch::keys::branch_meta_key(&b_worm),
+            &branch::codec::encode_branch_ref(&worm_meta)?,
+        )],
+        std::time::Duration::from_secs(5),
+    )?;
+
+    // Fence `b_err` and `b_ok` with simulated crash after the durable fence commit.
+    for b in [&b_err, &b_ok] {
+        interrupt_deletion_on_write(&bridge, 2);
+        assert!(matches!(
+            branches.delete_branch(&DeleteBranchReq {
+                branch_id: b.clone()
+            }),
+            Err(model::Error::OutcomeUnknown(_))
+        ));
+    }
+
+    // Inject failure on the 1st commit of `resume_pending_deletions` (which hits `b_err`, since
+    // `b_worm` is skipped before any commit!). `b_ok` MUST still be drained instead of halting!
+    interrupt_deletion_on_write(&bridge, 1);
+    let err = branches.resume_pending_deletions().unwrap_err();
+    assert!(matches!(err, model::Error::OutcomeUnknown(_)));
+
+    let snap = store.snapshot()?;
+    assert!(
+        snap.get(&branch::keys::branch_meta_key(&b_ok))?.is_none(),
+        "later pending branch b_ok must be drained even when earlier branch b_err errored"
+    );
+    assert!(
+        snap.get(&branch::keys::branch_meta_key(&b_worm))?.is_some(),
+        "WORM-protected branch b_worm must NOT be deleted during startup recovery"
+    );
+    assert!(
+        !snap
+            .scan_prefix(&branch::keys::branch_overlay_prefix(&b_worm), None, 16)?
+            .entries
+            .is_empty(),
+        "WORM-protected branch b_worm overlay keys must remain intact"
+    );
+    assert!(
+        snap.get(&branch::keys::branch_meta_key(&b_err))?.is_some(),
+        "b_err remains pending until retry"
+    );
+    drop(snap);
+
+    // Clear fault injection: retry drains `b_err` and skips `b_worm` cleanly returning Ok(1).
+    bridge.before.clear();
+    assert_eq!(branches.resume_pending_deletions()?, 1);
+    assert_eq!(branches.resume_pending_deletions()?, 0);
+    let snap2 = store.snapshot()?;
+    assert!(snap2.get(&branch::keys::branch_meta_key(&b_err))?.is_none());
+    assert!(
+        snap2
+            .get(&branch::keys::branch_meta_key(&b_worm))?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
 fn worm_seal_and_branch_delete_fence_are_mutually_exclusive() -> model::Result<()> {
     use crate::backup::{SealWormSnapshotReq, WormLockStore};
     use contracts::shield::WormLockTarget;
@@ -1505,6 +2960,131 @@ fn anchor_snapshot_cut_retains_gc_roots_before_member_creation_and_releases_clea
     );
     assert_eq!(active_pin_count(&pool.raw_store().snapshot()?)?, 0);
     assert!(branches.list_branches(None)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn branch_store_prune_scopes_to_pool_and_preserves_rdb_and_table_history() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("branch-owner-scope.img"), 64 << 20);
+    let branches = BranchStore::new(Arc::clone(&store));
+
+    let b1 = BranchId::parse("feature/shared-shard")?;
+    branches.create_branch(&CreateBranchReq {
+        branch_id: b1.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns1".into()),
+        as_of: Some(AsOfPoint::Latest),
+        owner: None,
+    })?;
+    branches.record_timestamp(1_000)?;
+    branches.put_main(b"ns1/pool-a", b"v1")?;
+    branches.put_main(b"ns1/pool-b", b"v2")?;
+
+    // Seed RDB-owned and Table-owned history pairs on the same shared shard store.
+    let rdb_key = b"\x83rdb/r\x00\x00\x00\x01\x00\x00\x00\x01pk1";
+    let tbl_key = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/k1";
+    let (rdb_hk, rdb_hgk) = branch::keys::branch_hist_pair_keys(rdb_key, 100)?;
+    let (tbl_hk, tbl_hgk) = branch::keys::branch_hist_pair_keys(tbl_key, 101)?;
+    let rdb_preimage = branch::keys::encode_live_value(b"rdb-row-with-toast-ptr")?;
+    let tbl_preimage = branch::keys::encode_live_value(b"tbl-row-preimage")?;
+    store.commit_kv_ops(
+        &[
+            volume::KvOp::Put(&rdb_hk, &rdb_preimage),
+            volume::KvOp::Put(&rdb_hgk, &branch::keys::HistoryChangeKind::Put.encode()),
+            volume::KvOp::Put(&tbl_hk, &tbl_preimage),
+            volume::KvOp::Put(&tbl_hgk, &branch::keys::HistoryChangeKind::Put.encode()),
+        ],
+        volume::DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+
+    // Drop the branch pin and run Pool GC (`prune_unpinned_history` and `prune_history_through`).
+    // Recorded timestamp cut retains history through ordinary pruning; explicit release prunes
+    // only Pool-owned entries.
+    branches.delete_branch(&DeleteBranchReq { branch_id: b1 })?;
+    assert_eq!(branches.prune_unpinned_history()?, 0);
+    let pruned_released = branches.prune_history_through(None)?;
+    assert_eq!(pruned_released, 2, "only Pool-owned history may be pruned");
+
+    // RDB and Table pre-images + index keys remain intact for their respective owners.
+    let snap = store.snapshot()?;
+    assert_eq!(
+        snap.get(&rdb_hk)?.as_deref(),
+        Some(rdb_preimage.as_slice()),
+        "Pool GC must never delete RDB pre-images carrying TOAST pointers"
+    );
+    assert!(snap.get(&rdb_hgk)?.is_some());
+    assert_eq!(snap.get(&tbl_hk)?.as_deref(), Some(tbl_preimage.as_slice()));
+    assert!(snap.get(&tbl_hgk)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn anchor_snapshot_cut_preserves_immutable_generation_across_epoch_bump_and_main_writes()
+-> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("anchor-immutable.img"), 128 << 20);
+    let branches = BranchStore::new(Arc::clone(&store));
+
+    branches.put_main(b"app/k", b"before-cut")?;
+    let stack_id = "01JANCHORIMMUTABLE00000001";
+    let anchor1 =
+        branches.anchor_snapshot_cut(stack_id, AsOfPoint::Latest, Some(1_700_000_005_000), 1)?;
+
+    // Concurrent main writes advance live generation after the anchor is persisted.
+    branches.put_main(b"app/k", b"after-cut-1")?;
+    branches.put_main(b"app/new", b"after-cut-2")?;
+
+    // Resuming under bumped lease_epoch=2 MUST preserve the exact original base_generation.
+    let anchor2 =
+        branches.anchor_snapshot_cut(stack_id, AsOfPoint::Latest, Some(1_700_000_099_000), 2)?;
+    assert_eq!(anchor2.base_generation, anchor1.base_generation);
+    assert_eq!(anchor2.base_timestamp_ms, anchor1.base_timestamp_ms);
+    assert_eq!(anchor2.lease_epoch, 2);
+
+    // Stale epoch=1 is now fenced on both re-anchor and member creation.
+    assert!(matches!(
+        branches.anchor_snapshot_cut(stack_id, AsOfPoint::Latest, Some(1_700_000_005_000), 1),
+        Err(model::Error::Conflict(_))
+    ));
+    let member_id = BranchId::parse(format!("stk/{stack_id}/s3-0"))?;
+    let req = CreateBranchReq {
+        branch_id: member_id.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns1".into()),
+        as_of: Some(AsOfPoint::Generation(anchor1.base_generation)),
+        owner: None,
+    };
+    assert!(matches!(
+        branches.fenced_create_branch(&req, stack_id, 1),
+        Err(model::Error::Conflict(_))
+    ));
+
+    // Epoch 2 succeeds and sees ONLY pre-cut data.
+    branches.fenced_create_branch(&req, stack_id, 2)?;
+    let view = branches.open_view(&member_id, None)?;
+    assert_eq!(
+        view.get(b"app/k")?.as_deref(),
+        Some(b"before-cut".as_slice())
+    );
+    assert!(view.get(b"app/new")?.is_none());
+
+    // Compensating fence prevents further creates and allows fenced delete + release.
+    branches.fence_snapshot_anchor(stack_id, 3, AnchorPhase::Compensating)?;
+    assert!(matches!(
+        branches.fenced_create_branch(&req, stack_id, 3),
+        Err(model::Error::Conflict(_))
+    ));
+    branches.fenced_delete_branch(
+        &DeleteBranchReq {
+            branch_id: member_id,
+        },
+        stack_id,
+        3,
+        AnchorPhase::Compensating,
+    )?;
+    branches.release_snapshot_anchor(stack_id, 3)?;
+    assert_eq!(active_pin_count(&store.snapshot()?)?, 0);
     Ok(())
 }
 

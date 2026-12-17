@@ -7,8 +7,9 @@
 mod capture;
 
 use super::{
-    BranchStore, check_table_scope_branchable,
+    BranchStore,
     history_pins::{fork_timestamp_op, release_pins, stage_pins},
+    query::check_table_scope_branchable,
     read_main_last_write_gen_snap,
 };
 use crate::branch::commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay};

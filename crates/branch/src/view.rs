@@ -536,3 +536,197 @@ impl OverlaySnapshot<'_> {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::encode_branch_ref;
+    use contracts::branch::{BranchRef, BranchScope};
+    use std::time::Duration;
+    use volume::{KvOp, Limits, device::Group};
+
+    #[test]
+    fn main_fast_get_and_branch_meta_lookup_use_get_with_over_unflushed_delta_overlay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let group = Group::create_image(dir.path().join("branch-zc.img"), 16 << 20).expect("image");
+        let store = Arc::new(Store::new(group, Limits::default()).expect("store"));
+
+        // Persist base entries in the B+Tree first.
+        store
+            .transaction_wait(Duration::from_secs(5), |tx| {
+                tx.put(b"k/base", b"base-value")?;
+                tx.put(b"k/to-delete", b"will-be-deleted")?;
+                Ok(())
+            })
+            .expect("base tx");
+
+        // Write pure-KV updates + branch catalog metadata into the unflushed WAL delta_overlay.
+        let bid = BranchId::parse("exp/overlay-meta").expect("branch id");
+        let meta = BranchRef {
+            branch_id: bid.clone(),
+            parent_branch: None,
+            scope: BranchScope::Table("events".into()),
+            base_generation: store.generation().expect("gen"),
+            base_timestamp_ms: 1_234,
+            created_at_ms: 1_234,
+            overlay_key_count: 0,
+            status: BranchStatus::Active,
+            owner: None,
+        };
+        let encoded_meta = encode_branch_ref(&meta).expect("encode meta");
+        let meta_key = keys::branch_meta_key(&bid);
+        let corrupt_bid = BranchId::parse("exp/corrupt-meta").expect("corrupt branch id");
+        let corrupt_meta_key = keys::branch_meta_key(&corrupt_bid);
+
+        store
+            .commit_kv_ops(
+                &[
+                    KvOp::Put(b"k/overlay-put", b"wal-value"),
+                    KvOp::Put(b"k/base", b"wal-overwritten"),
+                    KvOp::Delete(b"k/to-delete"),
+                    KvOp::Put(&meta_key, &encoded_meta),
+                    KvOp::Put(&corrupt_meta_key, b"not-a-branch"),
+                ],
+                Duration::from_secs(5),
+            )
+            .expect("commit_kv_ops");
+
+        let snap = store.snapshot().expect("snapshot");
+        let view = BranchView::open(&store, &snap, None, None).expect("open MainFast");
+        assert!(matches!(view, BranchView::MainFast(_)));
+
+        assert_eq!(
+            view.get(b"k/overlay-put").expect("overlay get"),
+            Some(b"wal-value".to_vec())
+        );
+        assert_eq!(
+            view.get(b"k/base").expect("overwritten get"),
+            Some(b"wal-overwritten".to_vec())
+        );
+        assert_eq!(view.get(b"k/to-delete").expect("deleted get"), None);
+        assert_eq!(view.get(b"k/missing").expect("missing get"), None);
+
+        assert_eq!(
+            get_branch_from_snapshot(&snap, &bid).expect("get_branch_from_snapshot"),
+            meta
+        );
+        assert!(matches!(
+            get_branch_from_snapshot(&snap, &BranchId::parse("exp/missing").unwrap()),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            get_branch_from_snapshot(&snap, &corrupt_bid),
+            Err(Error::Corruption(_))
+        ));
+    }
+
+    #[test]
+    fn overlay_snapshot_pins_branch_resolution_scan_and_point_reads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let group =
+            Group::create_image(dir.path().join("pinned-overlay.img"), 16 << 20).expect("image");
+        let store = Arc::new(Store::new(group, Limits::default()).expect("store"));
+
+        let bid = BranchId::parse("exp/pinned-snap").expect("branch id");
+        let meta = BranchRef {
+            branch_id: bid.clone(),
+            parent_branch: None,
+            scope: BranchScope::Namespace("proj".into()),
+            base_generation: store.generation().expect("gen"),
+            base_timestamp_ms: 1_000,
+            created_at_ms: 1_000,
+            overlay_key_count: 4,
+            status: BranchStatus::Active,
+            owner: None,
+        };
+        let meta_key = keys::branch_meta_key(&bid);
+        let encoded_meta = encode_branch_ref(&meta).expect("encode meta");
+
+        let dentry_a = keys::branch_overlay_key(&bid, b"d/a").expect("dentry a");
+        let dentry_b = keys::branch_overlay_key(&bid, b"d/b").expect("dentry b");
+        let inode_a = keys::branch_overlay_key(&bid, b"i/1").expect("inode 1");
+        let inode_b = keys::branch_overlay_key(&bid, b"i/2").expect("inode 2");
+        let live_1 = keys::encode_live_value(b"1").expect("live 1");
+        let live_2 = keys::encode_live_value(b"2").expect("live 2");
+        let live_inode_a = keys::encode_live_value(b"alpha-v1").expect("live inode a");
+        let live_inode_b = keys::encode_live_value(b"beta-v1").expect("live inode b");
+
+        store
+            .commit_kv_ops(
+                &[
+                    KvOp::Put(&meta_key, &encoded_meta),
+                    KvOp::Put(&dentry_a, &live_1),
+                    KvOp::Put(&dentry_b, &live_2),
+                    KvOp::Put(&inode_a, &live_inode_a),
+                    KvOp::Put(&inode_b, &live_inode_b),
+                ],
+                Duration::from_secs(5),
+            )
+            .expect("seed branch overlay");
+
+        let pinned = OverlaySnapshot::open(&store, &bid, None).expect("open pinned snapshot");
+        assert_eq!(store.activity().read_views, 1);
+
+        // Validate scan_merged limit boundaries on OverlaySnapshot.
+        assert!(matches!(
+            pinned.scan_merged(b"d/", None, 0),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            pinned.scan_merged(b"d/", None, MAX_MERGED_SCAN + 1),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // Interleave concurrent unlink of d/a + i/1 and rename of d/b -> d/c + i/2 mutation.
+        let dentry_c = keys::branch_overlay_key(&bid, b"d/c").expect("dentry c");
+        let tombstone = keys::encode_tombstone();
+        let live_inode_b_renamed =
+            keys::encode_live_value(b"charlie-v2").expect("live inode b renamed");
+        store
+            .commit_kv_ops(
+                &[
+                    KvOp::Put(&dentry_a, &tombstone),
+                    KvOp::Put(&inode_a, &tombstone),
+                    KvOp::Put(&dentry_b, &tombstone),
+                    KvOp::Put(&dentry_c, &live_2),
+                    KvOp::Put(&inode_b, &live_inode_b_renamed),
+                ],
+                Duration::from_secs(5),
+            )
+            .expect("mutate branch overlay");
+
+        // The pinned snapshot still observes the coherent pre-mutation state for both scan and get.
+        let scanned = pinned.scan_merged(b"d/", None, 16).expect("pinned scan");
+        assert_eq!(
+            scanned,
+            vec![
+                (b"d/a".to_vec(), b"1".to_vec()),
+                (b"d/b".to_vec(), b"2".to_vec()),
+            ]
+        );
+        assert_eq!(
+            pinned.get(b"i/1").expect("pinned i/1"),
+            Some(b"alpha-v1".to_vec())
+        );
+        assert_eq!(
+            pinned.get(b"i/2").expect("pinned i/2"),
+            Some(b"beta-v1".to_vec())
+        );
+
+        // A freshly opened snapshot observes the coherent post-mutation state.
+        let after = OverlaySnapshot::open(&store, &bid, None).expect("open post-mutation snapshot");
+        assert_eq!(
+            after.scan_merged(b"d/", None, 16).expect("after scan"),
+            vec![(b"d/c".to_vec(), b"2".to_vec())]
+        );
+        assert_eq!(after.get(b"i/1").expect("after i/1"), None);
+        assert_eq!(
+            after.get(b"i/2").expect("after i/2"),
+            Some(b"charlie-v2".to_vec())
+        );
+
+        drop(after);
+        drop(pinned);
+        assert_eq!(store.activity().read_views, 0);
+    }
+}

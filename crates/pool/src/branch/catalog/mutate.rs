@@ -2,9 +2,10 @@
 //! Branch catalog mutations (`create_branch`, `delete_branch`, `put_main`, `delete_main`).
 
 use super::{
-    BranchStore, check_table_scope_branchable,
+    BranchStore,
     history_pins::{fork_timestamp_op, release_pins, stage_pins},
-    read_main_last_write_gen_snap,
+    query::check_table_scope_branchable,
+    read_main_last_write_gen_snap, record_main_preimage_ops,
 };
 use crate::{
     SCAN_PAGE,
@@ -24,58 +25,7 @@ use contracts::{
     table::decision::{BranchPhase, BranchReservation},
 };
 use model::{DatasetId, Error, Result};
-use volume::{KvGuard, KvOp, Snapshot, Transaction};
-
-pub(crate) fn allocate_main_generation(tx: &mut Transaction<'_>) -> Result<u64> {
-    let frontier = tx
-        .get(keys::MAIN_LAST_GEN)?
-        .map(|bytes| model::binary::read_u64_be(&bytes))
-        .transpose()?
-        .unwrap_or_default();
-    let generation = contracts::branch_cow::next_history_generation(tx.generation(), frontier)?;
-    tx.put(keys::MAIN_LAST_GEN, &generation.to_be_bytes())?;
-    Ok(generation)
-}
-
-fn encode_main_preimage(
-    old: Option<volume::Value>,
-    user_key: &[u8],
-    write_gen: u64,
-    change: HistoryChangeKind,
-) -> Result<[OwnedKvOp; 2]> {
-    let encoded = match old {
-        Some(bytes) => keys::encode_live_value(&bytes)?,
-        None => keys::encode_tombstone().to_vec(),
-    };
-    let (hist_key, hist_gen_key) = keys::branch_hist_pair_keys(user_key, write_gen)?;
-    Ok([
-        OwnedKvOp::Put(hist_key, encoded),
-        OwnedKvOp::Put(hist_gen_key, change.encode().to_vec()),
-    ])
-}
-
-pub(crate) fn record_main_preimage(
-    tx: &mut Transaction<'_>,
-    user_key: &[u8],
-    write_gen: u64,
-    change: HistoryChangeKind,
-) -> Result<()> {
-    for op in encode_main_preimage(tx.get(user_key)?, user_key, write_gen, change)? {
-        if let OwnedKvOp::Put(k, v) = op {
-            tx.put(&k, &v)?;
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn record_main_preimage_ops(
-    snap: &Snapshot,
-    user_key: &[u8],
-    write_gen: u64,
-    change: HistoryChangeKind,
-) -> Result<[OwnedKvOp; 2]> {
-    encode_main_preimage(snap.get(user_key)?, user_key, write_gen, change)
-}
+use volume::{KvGuard, KvOp, Snapshot};
 
 impl BranchStore {
     /// Record a timestamp-to-generation index entry for `AsOfPoint::TimestampMs` time-travel.
