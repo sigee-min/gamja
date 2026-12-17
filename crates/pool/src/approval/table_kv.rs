@@ -205,7 +205,7 @@ fn project_tkv1_decoder<'a>(
     Ok(decoder)
 }
 
-struct ApplyReservation {
+pub(crate) struct ApplyReservation {
     count: usize,
     _memory: MemoryLease,
 }
@@ -378,94 +378,65 @@ fn apply_ops_to_store(
     Ok(applied)
 }
 
-pub(crate) struct TableKvPreparedStage {
-    pub(super) term: Option<contracts::replication::AuthorityTerm>,
-    payload: Bytes,
-    encoded: [u8; Decision::HEADER_BYTES + deadline::GUARDED_BYTES],
-    encoded_len: usize,
-    _memory: MemoryLease,
-}
-
-impl TableKvPreparedStage {
-    pub(crate) fn batch_parts(&mut self) -> (u64, &mut [u8], &[u8]) {
-        (
-            1,
-            &mut self.encoded[..self.encoded_len],
-            self.payload.as_ref(),
-        )
+pub(super) fn project_prepared(
+    store: &Arc<Store>,
+    payload_bytes: &Bytes,
+    applied: &OnceLock<Option<u64>>,
+    reservation: &ApplyReservation,
+    payload: Payload<'_>,
+    record: &Record,
+    pool: Option<&crate::Pool>,
+) -> Result<()> {
+    if !payload.belongs_to(store) {
+        return Err(Error::Corruption(
+            "TKV1 projection received proof from another Store".into(),
+        ));
     }
-
-    pub(crate) fn clone_payload(&self) -> Bytes {
-        Bytes::clone(&self.payload)
+    let decision = Decision::decode(record)?;
+    let (_table_id, payload_len, op_count) = decode_mutation_header(decision.mutation)?;
+    if payload_len == 0
+        || record.payload_bytes() != payload_len as u64
+        || payload_bytes.len() != payload_len
+        || payload_len > store.limits().max_transfer_bytes
+    {
+        return Err(Error::Corruption(
+            "TKV1 approval payload length outside bound".into(),
+        ));
     }
-}
-
-pub(crate) struct TableKvPreparedContext {
-    pub(super) cut_guard: Option<contracts::branch_stack::StackCutProof>,
-    payload: Bytes,
-    applied: Arc<OnceLock<Option<u64>>>,
-    reservation: ApplyReservation,
-}
-
-impl TableKvPreparedContext {
-    pub(crate) fn project(
-        &self,
-        store: &Arc<Store>,
-        payload: Payload<'_>,
-        record: &Record,
-        pool: Option<&crate::Pool>,
-    ) -> Result<()> {
-        if !payload.belongs_to(store) {
-            return Err(Error::Corruption(
-                "TKV1 projection received proof from another Store".into(),
-            ));
-        }
-        let decision = Decision::decode(record)?;
-        let (_table_id, payload_len, op_count) = decode_mutation_header(decision.mutation)?;
-        if payload_len == 0
-            || record.payload_bytes() != payload_len as u64
-            || self.payload.len() != payload_len
-            || payload_len > store.limits().max_transfer_bytes
-        {
-            return Err(Error::Corruption(
-                "TKV1 approval payload length outside bound".into(),
-            ));
-        }
-        let origin = ProjectionOrigin::from_decision(&decision)?;
-        if let Some(mark) = origin
-            && mark.persisted(store)?
-        {
-            edits::replay(
-                store,
-                pool,
-                project_tkv1_decoder(store, &self.payload, op_count)?,
-            )?;
-            self.applied
-                .set(None)
-                .map_err(|_| Error::corruption("duplicate KV projection receipt"))?;
-            return Ok(());
-        }
-        let decoder = project_tkv1_decoder(store, &self.payload, op_count)
-            .map_err(approved_projection_error)?;
-        let applied = project_ops(
+    let origin = ProjectionOrigin::from_decision(&decision)?;
+    if let Some(mark) = origin
+        && mark.persisted(store)?
+    {
+        edits::replay(
             store,
-            decoder,
-            &self.reservation,
-            None,
-            origin,
-            decision.mutation,
-            ProjectionSlabs {
-                replay: None,
-                pool,
-                runtime: None,
-            },
-        )
-        .map_err(approved_projection_error)?;
-        self.applied
-            .set(applied)
+            pool,
+            project_tkv1_decoder(store, payload_bytes, op_count)?,
+        )?;
+        applied
+            .set(None)
             .map_err(|_| Error::corruption("duplicate KV projection receipt"))?;
-        Ok(())
+        return Ok(());
     }
+    let decoder =
+        project_tkv1_decoder(store, payload_bytes, op_count).map_err(approved_projection_error)?;
+    let applied_gen = project_ops(
+        store,
+        decoder,
+        reservation,
+        None,
+        origin,
+        decision.mutation,
+        ProjectionSlabs {
+            replay: None,
+            pool,
+            runtime: None,
+        },
+    )
+    .map_err(approved_projection_error)?;
+    applied
+        .set(applied_gen)
+        .map_err(|_| Error::corruption("duplicate KV projection receipt"))?;
+    Ok(())
 }
 
 pub(crate) fn prepare_batch(
@@ -473,7 +444,7 @@ pub(crate) fn prepare_batch(
     table_id: u64,
     batch: ValidatedTableKvBatch,
     applied: Arc<OnceLock<Option<u64>>>,
-) -> Result<(TableKvPreparedStage, TableKvPreparedContext)> {
+) -> Result<super::runtime::PreparedWrite> {
     let ValidatedTableKvBatch {
         deadline,
         term,
@@ -524,22 +495,18 @@ pub(crate) fn prepare_batch(
     dst[12..16].copy_from_slice(&payload_len.to_be_bytes());
     dst[16..20].copy_from_slice(&op_count.to_be_bytes());
 
-    let ctx_payload = Bytes::clone(&encoded_ops);
-    Ok((
-        TableKvPreparedStage {
+    Ok(super::runtime::PreparedWrite {
+        epoch: 1,
+        encoded: super::runtime::EncodedDecision::from_slice(&encoded[..encoded_len]),
+        payload: super::runtime::PreparedPayload::TableKv {
             term,
-            payload: encoded_ops,
-            encoded,
-            encoded_len,
-            _memory: memory,
-        },
-        TableKvPreparedContext {
             cut_guard,
-            payload: ctx_payload,
+            payload: encoded_ops,
             applied,
             reservation,
+            _memory: memory,
         },
-    ))
+    })
 }
 
 fn decode_mutation_header(mutation: &[u8]) -> Result<(u64, usize, usize)> {
@@ -811,14 +778,24 @@ mod tests {
             executor.prepared(receipt, ())?;
 
             let applied = Arc::new(OnceLock::new());
-            let (mut stage, context) = prepare_batch(
+            let mut prepared = prepare_batch(
                 &store,
                 1,
                 ValidatedTableKvBatch::new(&store, encode_batch(&[TableKvOp::Put(key, b"value")]))?,
                 Arc::clone(&applied),
             )?;
-            let (_, encoded, body) = stage.batch_parts();
+            let encoded = prepared.encoded.as_mut_slice();
             encoded[Decision::HEADER_BYTES + 16..].copy_from_slice(&2u32.to_be_bytes());
+            let crate::approval::runtime::PreparedPayload::TableKv {
+                payload: ref kv_payload,
+                applied: ref applied_slot,
+                ref reservation,
+                ..
+            } = prepared.payload
+            else {
+                unreachable!()
+            };
+            let body = kv_payload.as_ref();
             let mut records = [BatchRecord {
                 batch_index: 0,
                 epoch: 1,
@@ -833,7 +810,15 @@ mod tests {
                         let result = publication
                             .commit_batch(&mut records, |_, payload, record| {
                                 let wal_bytes = store.overlay_wal_used_bytes()?;
-                                assert_count_error(context.project(&store, payload, record, None));
+                                assert_count_error(project_prepared(
+                                    &store,
+                                    kv_payload,
+                                    applied_slot,
+                                    reservation,
+                                    payload,
+                                    record,
+                                    None,
+                                ));
                                 assert!(applied.get().is_none());
                                 // Keep the inconsistent approval record for the recovery attempt.
                                 assert_unchanged(&store, wal_bytes)

@@ -5,7 +5,7 @@ mod files;
 pub(crate) mod object_merge;
 mod objects;
 mod owner;
-mod runtime;
+pub(crate) mod runtime;
 pub(crate) mod slot_window;
 pub(crate) mod table_kv;
 mod table_kv_cow;

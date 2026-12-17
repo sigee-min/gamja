@@ -44,7 +44,7 @@ const PREFIX: usize = MERGE_PROGRESS_MAGIC.len();
 pub(super) struct Stage {
     pub encoded: [u8; HEADER + PREFIX + 16],
     pub payload: Bytes,
-    _memory: MemoryLease,
+    pub(super) memory: MemoryLease,
 }
 
 pub(super) fn matches(decision: &Decision<'_>) -> bool {
@@ -132,7 +132,7 @@ impl Runtime {
         encoded[HEADER + PREFIX..].copy_from_slice(&blake3::hash(&payload).as_bytes()[..16]);
         let stage = Stage {
             encoded,
-            _memory: store.reserve_memory(payload.len() + 1024)?,
+            memory: store.reserve_memory(payload.len() + 1024)?,
             payload,
         };
         self.submit_namespace_change(dataset, stage)
@@ -234,7 +234,7 @@ impl Runtime {
         let stage = Stage {
             encoded,
             payload: Bytes::from(body),
-            _memory: memory,
+            memory,
         };
         let result = self.submit_namespace_change(dataset, stage);
         drop(barrier);

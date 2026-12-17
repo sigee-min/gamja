@@ -1843,7 +1843,9 @@ fn block_writes_hit_absent_fast_path_and_track_branch_pin_lifecycle() -> model::
 #[test]
 fn block_approval_checkpoint_shares_pin_cache_and_records_preimages_when_pinned()
 -> model::Result<()> {
-    use crate::block::approval::{Mutation, Request, View, checkpoint};
+    use crate::block::approval::{
+        StagedWrite, View, checkpoint, prepare_write, range_footprint, stage_write, validate_range,
+    };
     use bytes::Bytes;
     use volume::journal::{
         Shard,
@@ -1852,7 +1854,10 @@ fn block_approval_checkpoint_shares_pin_cache_and_records_preimages_when_pinned(
 
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("approval-pin-cache.img"), 64 << 20);
-    let shard = crate::block::NativeBlockShard::new_for_test(Arc::clone(&store), ShardId(4));
+    let shard = Arc::new(crate::block::NativeBlockShard::new_for_test(
+        Arc::clone(&store),
+        ShardId(4),
+    ));
     let access = contracts::block::Access {
         volume: VolumeId([0x66; 16]),
         shard: ShardId(4),
@@ -1881,36 +1886,54 @@ fn block_approval_checkpoint_shares_pin_cache_and_records_preimages_when_pinned(
     let view = View::new(Arc::clone(&store))?;
 
     let submit_and_checkpoint = |offset: u64, fill: u8| -> model::Result<()> {
-        let req = Request::new(access, offset, SECTOR_BYTES)?;
-        let receipt = executor.register(req.footprint())?;
+        let span = validate_range(access, offset, SECTOR_BYTES)?;
+        let receipt = executor.register(range_footprint(access, span))?;
         executor.prepared(
             receipt,
-            req.prepare(&shard, Some(Bytes::from(vec![fill; SECTOR_BYTES])))?,
+            stage_write(
+                Arc::clone(&shard),
+                access,
+                span,
+                Some(Bytes::from(vec![fill; SECTOR_BYTES])),
+            )?,
         )?;
         let outcomes = executor
             .dispatch_batch(
                 std::time::Duration::ZERO,
-                |work: Work<'_, Mutation>| match work {
+                |work: Work<'_, StagedWrite>| match work {
                     Work::Mutations(items, publication) => {
                         let (r, m) = items.into_iter().next().unwrap();
-                        let outcome = m.prepare_batch(&shard, &view, &publication).and_then(
-                            |(mut stage, ctx)| {
-                                let (epoch, encoded, body) = stage.batch_parts();
-                                let frames = std::slice::from_ref(&body);
-                                let mut records = [BatchRecord {
-                                    batch_index: 0,
-                                    epoch,
-                                    encoded,
-                                    descriptor: &[],
-                                    frames,
-                                }];
-                                publication.commit_batch(&mut records, |_, payload, record| {
-                                    ctx.project(&view, payload, record)
-                                })?;
-                                ctx.record_access(&shard);
-                                Ok(())
-                            },
-                        );
+                        let outcome = prepare_write(m, &view, &publication).and_then(|mut w| {
+                            let crate::approval::runtime::PreparedPayload::Block {
+                                owner,
+                                access,
+                                offset,
+                                bytes,
+                                body,
+                                ..
+                            } = &w.payload
+                            else {
+                                unreachable!()
+                            };
+                            let slice = body.as_deref().unwrap_or_default();
+                            let frames = std::slice::from_ref(&slice);
+                            let mut records = [BatchRecord {
+                                batch_index: 0,
+                                epoch: w.epoch,
+                                encoded: w.encoded.as_mut_slice(),
+                                descriptor: &[],
+                                frames,
+                            }];
+                            publication.commit_batch(&mut records, |_, payload, record| {
+                                view.project(
+                                    payload,
+                                    record,
+                                    volume::journal::approval::Decision::decode(record)?,
+                                )
+                            })?;
+                            owner.record_access(*access, *offset, *bytes);
+                            Ok(())
+                        });
                         BatchOutcomes::single((r, outcome))
                     }
                     Work::Barrier(..) => unreachable!("no barriers"),
