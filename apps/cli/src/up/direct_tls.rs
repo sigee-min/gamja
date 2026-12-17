@@ -2,7 +2,7 @@
 //! single-CA reconciliation.
 
 use super::{
-    pki_check::{PkiVerification, verify_pki_identity},
+    bootstrap::{PkiVerification, verify_pki_identity},
     spec::ServiceSpec,
     state::{
         ENV_FILE_MODE, EnvFile, SECRETS_DIR_NAME, StackState, StagedWritePhase,

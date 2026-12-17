@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
 
-/// Kind of mutating operation recorded in [`FakeCluster::events`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FakeOp {
     Create,
@@ -25,7 +24,6 @@ pub enum FakeOp {
     Delete,
 }
 
-/// Chronological mutation log entry recorded by [`FakeCluster`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeEvent {
     pub op: FakeOp,
@@ -35,7 +33,6 @@ pub struct FakeEvent {
     pub id: PhysicalId,
 }
 
-/// Live resource record stored inside [`FakeCluster`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeLiveResource {
     pub kind: ResourceKind,
@@ -48,16 +45,23 @@ pub struct FakeLiveResource {
     pub operation_id: Option<Digest>,
 }
 
-/// Crash-injection trigger that suspends the driver immediately after mutation `target_seq`
-/// succeeds, letting a test abort the apply task before journaling `Committed`/`Removed`.
+impl FakeLiveResource {
+    fn to_live(&self, id: &PhysicalId) -> Live {
+        Live::Present {
+            id: id.clone(),
+            observed: self.observed.clone(),
+            owned_marker: self.owned_marker.clone(),
+            bindings: self.bindings.clone(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CrashTrigger {
     pub target_seq: usize,
     pub reached: Arc<Notify>,
 }
 
-/// Pauses a remote mutation before it reaches the authoritative lease check.
-/// The remote task outlives cancellation of the apply future.
 #[derive(Clone)]
 pub struct RemoteGate {
     pub op: FakeOp,
@@ -72,8 +76,6 @@ struct ClusterState {
     aliases: BTreeMap<(ResourceKind, PhysicalName), PhysicalId>,
     events: Vec<FakeEvent>,
     create_counts: BTreeMap<ResourceAddr, usize>,
-    update_counts: BTreeMap<ResourceAddr, usize>,
-    delete_counts: BTreeMap<PhysicalId, usize>,
     fail_create_once: BTreeSet<ResourceAddr>,
     fail_update_once: BTreeSet<ResourceAddr>,
     fail_delete_once: BTreeSet<PhysicalId>,
@@ -119,7 +121,6 @@ impl FakeCluster {
         }
     }
 
-    /// Builds a [`DriverRegistry`] containing a [`FakeDriver`] for all 12 [`ResourceKind`]s.
     pub fn registry<A: TestAuthority>(self: &Arc<Self>, authority: &A) -> DriverRegistry {
         let mut reg = DriverRegistry::new();
         for kind in ResourceKind::ALL {
@@ -128,7 +129,6 @@ impl FakeCluster {
         reg
     }
 
-    /// Sets artificial latency injected into every `describe` call.
     pub fn set_describe_latency(&self, latency: Duration) {
         self.state.lock().describe_latency = latency;
     }
@@ -148,32 +148,26 @@ impl FakeCluster {
         self.state.lock().remote_gate = Some(gate);
     }
 
-    /// Sets artificial latency injected into every mutating driver call.
     pub fn set_mutation_latency(&self, latency: Duration) {
         self.state.lock().mutation_latency = latency;
     }
 
-    /// Arms a crash trigger that halts immediately after the `target_seq`-th mutation completes.
     pub fn set_crash_trigger(&self, trigger: Option<CrashTrigger>) {
         self.state.lock().crash_trigger = trigger;
     }
 
-    /// Injects a single transient `create` failure for `addr`.
     pub fn fail_next_create(&self, addr: ResourceAddr) {
         self.state.lock().fail_create_once.insert(addr);
     }
 
-    /// Injects a single transient `update` failure for `addr`.
     pub fn fail_next_update(&self, addr: ResourceAddr) {
         self.state.lock().fail_update_once.insert(addr);
     }
 
-    /// Injects a single transient `delete` failure for `id`.
     pub fn fail_next_delete(&self, id: PhysicalId) {
         self.state.lock().fail_delete_once.insert(id);
     }
 
-    /// Pre-seeds an out-of-band live resource (useful for `NotOwned`, `Adopt`, and drift tests).
     pub fn seed_live(
         &self,
         kind: ResourceKind,
@@ -182,14 +176,12 @@ impl FakeCluster {
         observed: Value,
     ) {
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let physical = physical.into();
-        let id = id.into();
         self.state.lock().resources.insert(
-            id,
+            id.into(),
             FakeLiveResource {
                 kind,
                 addr: None,
-                physical,
+                physical: physical.into(),
                 observed,
                 owned_marker: None,
                 seq,
@@ -205,49 +197,41 @@ impl FakeCluster {
 
     pub fn bind_live(&self, id: &PhysicalId, bindings: Vec<DependencyBinding>) {
         let mut state = self.state.lock();
-        let Some(resource) = state.resources.get_mut(id) else {
-            panic!("missing seeded resource {id}");
-        };
+        let resource = state
+            .resources
+            .get_mut(id)
+            .unwrap_or_else(|| panic!("missing seeded resource {id}"));
         resource.bindings = bindings;
     }
 
-    /// Mutates a live resource out-of-band to simulate external drift.
     pub fn mutate_live(&self, id: &PhysicalId, observed: Value) -> bool {
         let mut guard = self.state.lock();
-        if let Some(res) = guard.resources.get_mut(id) {
+        guard.resources.get_mut(id).is_some_and(|res| {
             res.observed = observed;
             true
-        } else {
-            false
-        }
+        })
     }
 
-    /// Deletes a live resource out-of-band to simulate external deletion drift.
     pub fn delete_live(&self, id: &PhysicalId) -> bool {
         self.state.lock().resources.remove(id).is_some()
     }
 
-    /// Returns a snapshot of all live resources currently present in the fake cluster.
     pub fn live_resources(&self) -> BTreeMap<PhysicalId, FakeLiveResource> {
         self.state.lock().resources.clone()
     }
 
-    /// Returns the chronological mutation log.
     pub fn events(&self) -> Vec<FakeEvent> {
         self.state.lock().events.clone()
     }
 
-    /// Clears the chronological mutation log and resets total mutation counter.
     pub fn clear_events(&self) {
         self.state.lock().events.clear();
     }
 
-    /// Total count of driver mutations (`create` + `update` + `delete`) executed so far.
     pub fn total_mutations(&self) -> usize {
         self.total_mutations.load(Ordering::SeqCst)
     }
 
-    /// Number of `create` calls executed for `addr`.
     pub fn create_count(&self, addr: &ResourceAddr) -> usize {
         self.state
             .lock()
@@ -257,30 +241,26 @@ impl FakeCluster {
             .unwrap_or(0)
     }
 
-    /// Map of all per-address `create` counts.
     pub fn all_create_counts(&self) -> BTreeMap<ResourceAddr, usize> {
         self.state.lock().create_counts.clone()
     }
 
-    /// Peak concurrent `describe` calls observed across the cluster.
     pub fn peak_describes(&self) -> usize {
         usize::try_from(self.peak_describes.load()).unwrap_or(usize::MAX)
     }
 
-    /// Resets the observed peak `describe` concurrency watermark.
     pub fn reset_peak_describes(&self) {
         self.peak_describes.reset();
     }
 
     async fn maybe_trigger_crash(&self, seq: usize) {
-        let trigger = {
-            let guard = self.state.lock();
-            guard
-                .crash_trigger
-                .as_ref()
-                .filter(|t| t.target_seq == seq)
-                .cloned()
-        };
+        let trigger = self
+            .state
+            .lock()
+            .crash_trigger
+            .as_ref()
+            .filter(|t| t.target_seq == seq)
+            .cloned();
         if let Some(trigger) = trigger {
             trigger.reached.notify_one();
             std::future::pending::<()>().await;
@@ -288,17 +268,14 @@ impl FakeCluster {
     }
 }
 
-struct InFlightGuard<'a> {
-    counter: &'a AtomicUsize,
-}
+struct InFlightGuard<'a>(&'a AtomicUsize);
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::SeqCst);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// Configurable fake [`Driver`] backed by a shared [`FakeCluster`].
 pub struct FakeDriver<A> {
     pub leased_recovery: bool,
     cluster: Arc<FakeCluster>,
@@ -309,13 +286,12 @@ pub struct FakeDriver<A> {
 }
 
 impl<A: TestAuthority> FakeDriver<A> {
-    /// Creates a fake driver with sensible default strategy and immutable fields for `kind`.
     pub fn new(cluster: Arc<FakeCluster>, kind: ResourceKind, authority: &A) -> Self {
         let replace_strategy = match kind {
             ResourceKind::Function | ResourceKind::Trigger => ReplaceStrategy::CreateBeforeDelete,
             _ => ReplaceStrategy::DeleteBeforeCreate,
         };
-        let immutable_fields: BTreeSet<String> = [
+        let immutable_fields = [
             "immutable",
             "engine",
             "partitionKey",
@@ -326,7 +302,6 @@ impl<A: TestAuthority> FakeDriver<A> {
         .into_iter()
         .map(ToOwned::to_owned)
         .collect();
-
         Self {
             cluster,
             kind,
@@ -337,7 +312,6 @@ impl<A: TestAuthority> FakeDriver<A> {
         }
     }
 
-    /// Overrides the driver's [`ReplaceStrategy`].
     pub fn with_replace_strategy(mut self, strategy: ReplaceStrategy) -> Self {
         self.replace_strategy = strategy;
         self
@@ -357,15 +331,15 @@ impl<A: TestAuthority> FakeDriver<A> {
         let authority = self.authority.clone();
         let target = fence.target().clone();
         let lease = fence.lease();
-        // Simulate an independently executing service request, not cancellation-safe local work.
         tokio::spawn(async move {
             let (latency, gate) = {
                 let mut state = cluster.state.lock();
-                let gate = if state.remote_gate.as_ref().is_some_and(|g| g.op == op) {
-                    state.remote_gate.take()
-                } else {
-                    None
-                };
+                let gate = state
+                    .remote_gate
+                    .as_ref()
+                    .is_some_and(|g| g.op == op)
+                    .then(|| state.remote_gate.take())
+                    .flatten();
                 (state.mutation_latency, gate)
             };
             if let Some(gate) = &gate {
@@ -377,7 +351,6 @@ impl<A: TestAuthority> FakeDriver<A> {
             }
             let result = authority
                 .with_lease(&target, &lease, || {
-                    // Authority lock -> live mutation lock is the only nested lock order.
                     effect(&mut cluster.state.lock(), &cluster)
                 })
                 .map_err(|err| DriverError::failed(err.to_string()));
@@ -424,9 +397,7 @@ impl<A: TestAuthority> Driver for FakeDriver<A> {
             .cluster
             .peak_describes
             .observe(u64::try_from(current).unwrap_or(u64::MAX));
-        let _guard = InFlightGuard {
-            counter: &self.cluster.in_flight_describes,
-        };
+        let _guard = InFlightGuard(&self.cluster.in_flight_describes);
 
         let latency = {
             let state = self.cluster.state.lock();
@@ -442,45 +413,23 @@ impl<A: TestAuthority> Driver for FakeDriver<A> {
 
         let guard = self.cluster.state.lock();
         if let Some(pid) = id {
-            if let Some(res) = guard.resources.get(pid)
-                && res.kind == self.kind
-            {
-                return Ok(Live::Present {
-                    id: pid.clone(),
-                    observed: res.observed.clone(),
-                    owned_marker: res.owned_marker.clone(),
-                    bindings: res.bindings.clone(),
-                });
-            }
-            return Ok(Live::Absent);
+            return Ok(guard
+                .resources
+                .get(pid)
+                .filter(|res| res.kind == self.kind)
+                .map_or(Live::Absent, |res| res.to_live(pid)));
         }
-
-        // Lookup by (kind, physical) returning the most recently created matching resource.
         if let Some(pid) = guard.aliases.get(&(self.kind, node.physical.clone()))
             && let Some(res) = guard.resources.get(pid)
         {
-            return Ok(Live::Present {
-                id: pid.clone(),
-                observed: res.observed.clone(),
-                owned_marker: res.owned_marker.clone(),
-                bindings: res.bindings.clone(),
-            });
+            return Ok(res.to_live(pid));
         }
-        let found = guard
+        Ok(guard
             .resources
             .iter()
             .filter(|(_, res)| res.kind == self.kind && res.physical == node.physical)
-            .max_by_key(|(_, res)| res.seq);
-
-        match found {
-            Some((pid, res)) => Ok(Live::Present {
-                id: pid.clone(),
-                observed: res.observed.clone(),
-                owned_marker: res.owned_marker.clone(),
-                bindings: res.bindings.clone(),
-            }),
-            None => Ok(Live::Absent),
-        }
+            .max_by_key(|(_, res)| res.seq)
+            .map_or(Live::Absent, |(pid, res)| res.to_live(pid)))
     }
 
     fn recovery_requires_lease(&self) -> bool {
@@ -501,54 +450,42 @@ impl<A: TestAuthority> Driver for FakeDriver<A> {
             );
         }
         let guard = self.cluster.state.lock();
-        let found = guard.resources.iter().find(|(_, resource)| {
-            resource.kind == self.kind
-                && resource.addr.as_ref() == Some(&node.addr)
-                && resource.physical == node.physical
-                && resource.operation_id.as_ref() == Some(operation_id)
+        let found = guard.resources.iter().find(|(_, res)| {
+            res.kind == self.kind
+                && res.addr.as_ref() == Some(&node.addr)
+                && res.physical == node.physical
+                && res.operation_id.as_ref() == Some(operation_id)
         });
         if self.leased_recovery
             && let Some((_, resource)) = found
         {
             assert_eq!(resource.bindings, bindings);
         }
-        Ok(match found {
-            Some((id, resource)) => Live::Present {
-                id: id.clone(),
-                observed: resource.observed.clone(),
-                owned_marker: resource.owned_marker.clone(),
-                bindings: resource.bindings.clone(),
-            },
-            None => Live::Absent,
-        })
+        Ok(found.map_or(Live::Absent, |(id, res)| res.to_live(id)))
     }
 
     fn diff(&self, node: &ResourceNode, live: &Value) -> FieldDiff {
         let empty = Map::new();
         let desired_obj = node.desired.as_object().unwrap_or(&empty);
         let live_obj = live.as_object().unwrap_or(&empty);
-
-        let mut keys: BTreeSet<&str> = BTreeSet::new();
-        for k in desired_obj.keys() {
-            keys.insert(k.as_str());
-        }
-        for k in live_obj.keys() {
-            keys.insert(k.as_str());
-        }
-
-        let mut changes = Vec::new();
-        for key in keys {
-            let before = live_obj.get(key).cloned().unwrap_or(Value::Null);
-            let after = desired_obj.get(key).cloned().unwrap_or(Value::Null);
-            if before != after {
-                changes.push(FieldChange {
+        let keys: BTreeSet<&str> = desired_obj
+            .keys()
+            .chain(live_obj.keys())
+            .map(String::as_str)
+            .collect();
+        let changes: Vec<FieldChange> = keys
+            .into_iter()
+            .filter_map(|key| {
+                let before = live_obj.get(key).cloned().unwrap_or(Value::Null);
+                let after = desired_obj.get(key).cloned().unwrap_or(Value::Null);
+                (before != after).then(|| FieldChange {
                     path: format!("/{key}"),
                     before,
                     after,
                     immutable: self.immutable_fields.contains(key),
-                });
-            }
-        }
+                })
+            })
+            .collect();
         self.cluster
             .diff_buffer
             .store(changes.as_ptr().addr(), Ordering::Relaxed);
@@ -570,11 +507,9 @@ impl<A: TestAuthority> Driver for FakeDriver<A> {
         operation_id: &Digest,
         fence: &dyn MutationFence,
     ) -> Result<PhysicalId, DriverError> {
-        let node = node.clone();
-        let bindings = bindings.to_vec();
-        let operation_id = operation_id.clone();
-        let strategy = self.replace_strategy;
-        let kind = self.kind;
+        let (node, bindings, operation_id) =
+            (node.clone(), bindings.to_vec(), operation_id.clone());
+        let (strategy, kind) = (self.replace_strategy, self.kind);
         let (id, seq) = self
             .remote_mutation(FakeOp::Create, fence, move |guard, cluster| {
                 if guard.fail_create_once.remove(&node.addr) {
@@ -650,10 +585,7 @@ impl<A: TestAuthority> Driver for FakeDriver<A> {
         self.cluster
             .update_buffer
             .store(diff.changes.as_ptr().addr(), Ordering::Relaxed);
-        let node = node.clone();
-        let id = id.clone();
-        let bindings = bindings.to_vec();
-        let kind = self.kind;
+        let (node, id, bindings, kind) = (node.clone(), id.clone(), bindings.to_vec(), self.kind);
         let seq = self
             .remote_mutation(FakeOp::Update, fence, move |guard, cluster| {
                 if guard.fail_update_once.remove(&node.addr) {
@@ -670,7 +602,6 @@ impl<A: TestAuthority> Driver for FakeDriver<A> {
                 res.observed = node.desired.clone();
                 res.owned_marker = Some(node.addr.to_key());
                 res.bindings = bindings;
-                *guard.update_counts.entry(node.addr.clone()).or_insert(0) += 1;
                 guard.events.push(FakeEvent {
                     op: FakeOp::Update,
                     kind,
@@ -692,8 +623,7 @@ impl<A: TestAuthority> Driver for FakeDriver<A> {
         _: Option<&crate::engine::Digest>,
         fence: &dyn MutationFence,
     ) -> Result<(), DriverError> {
-        let id = id.clone();
-        let kind = self.kind;
+        let (id, kind) = (id.clone(), self.kind);
         let seq = self
             .remote_mutation(FakeOp::Delete, fence, move |guard, cluster| {
                 if guard.fail_delete_once.remove(&id) {
@@ -713,7 +643,6 @@ impl<A: TestAuthority> Driver for FakeDriver<A> {
                     )));
                 }
                 let removed = guard.resources.remove(&id);
-                *guard.delete_counts.entry(id.clone()).or_insert(0) += 1;
                 guard.events.push(FakeEvent {
                     op: FakeOp::Delete,
                     kind,
