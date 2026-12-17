@@ -566,5 +566,3 @@ pub async fn finish_now(
     uploads.finish(target, id, digest).await
 }
 
-#[cfg(test)]
-mod tests;

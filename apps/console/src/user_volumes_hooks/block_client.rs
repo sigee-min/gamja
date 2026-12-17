@@ -107,11 +107,6 @@ impl BlockVolumeCatalog {
         Self { backend }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_backend(backend: Arc<dyn BlockVolumePort>) -> Self {
-        Self { backend }
-    }
-
     pub(crate) fn list_volumes(&self) -> Result<Vec<BlockVolumeInfo>> {
         self.backend.list_volumes()
     }

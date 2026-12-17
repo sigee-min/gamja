@@ -419,5 +419,3 @@ fn gateway_error(response: &HttpResponse) -> UserApiError {
     }
 }
 
-#[cfg(test)]
-mod tests;

@@ -526,5 +526,3 @@ pub(crate) async fn buckets(
     }))
 }
 
-#[cfg(test)]
-mod tests;

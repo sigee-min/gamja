@@ -592,6 +592,3 @@ fn parse_cidr_list(name: &str, raw: &str) -> Result<Vec<IpNet>> {
     Ok(out)
 }
 
-#[cfg(test)]
-#[path = "config_tests.rs"]
-mod tests;

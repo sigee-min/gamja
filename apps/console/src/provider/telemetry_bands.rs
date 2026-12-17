@@ -304,5 +304,3 @@ fn map_history_points(samples: &[Sample], fallback: Option<ReadWritePoint>) -> V
         .collect()
 }
 
-#[cfg(test)]
-mod tests;

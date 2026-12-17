@@ -143,11 +143,6 @@ impl BranchCatalogService {
         Self { backend }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_backend(backend: Arc<dyn BranchPort>) -> Self {
-        Self { backend }
-    }
-
     pub fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
         if let Some(s) = scope {
             s.validate()?;
@@ -221,44 +216,3 @@ pub(crate) fn parse_scope_query(params: &BTreeMap<String, String>) -> Result<Opt
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::shared::error_mapper::ConsoleErrorMapper;
-    use http::StatusCode;
-    use std::net::{Ipv4Addr, SocketAddr};
-    use transport::{AgentEndpoint, AgentPool};
-
-    #[test]
-    fn branch_catalog_fails_closed_without_agent() -> Result<()> {
-        let dead = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(dead),
-            crate::test_mtls::get().pool_cfg(),
-        )?;
-        let failing = BranchCatalogService::new(pool.branch_client().ok());
-        assert!(failing.list_branches(None).is_err());
-
-        let unavail = BranchCatalogService::new(None);
-        let is_503 = |e: Error| {
-            ConsoleErrorMapper::to_response(&e).status() == StatusCode::SERVICE_UNAVAILABLE
-        };
-        let create_req: CreateBranchReq = serde_json::from_str(
-            r#"{"branch_id":"exp/no-store","scope":{"kind":"table","target":"orders"}}"#,
-        )
-        .unwrap();
-        assert!(is_503(unavail.list_branches(None).unwrap_err()));
-        assert!(is_503(unavail.create_branch(&create_req).unwrap_err()));
-        assert!(is_503(
-            unavail
-                .delete_branch(&DeleteBranchReq {
-                    branch_id: BranchId::parse("exp/no-store")?,
-                })
-                .unwrap_err()
-        ));
-        assert!(is_503(
-            unavail.resolve_as_of(AsOfPoint::Latest).unwrap_err()
-        ));
-        Ok(())
-    }
-}

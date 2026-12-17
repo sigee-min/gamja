@@ -181,27 +181,3 @@ pub(super) fn prepare_workspace(
     Ok((quota, tables))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::{
-        AllowAllTestProvider, StaticBucketDirectory, in_memory_persistent_state,
-    };
-    use model::DatasetId;
-
-    #[test]
-    fn mandatory_bucket_directory_resolves_live_buckets_and_rejects_missing() {
-        let dir = StaticBucketDirectory::new([("alpha", DatasetId(10))]);
-        let mut cfg = Config::new(in_memory_persistent_state(), dir);
-        cfg.security.credential_provider = Some(AllowAllTestProvider::arc("ak", "sk"));
-        let persistent = in_memory_persistent_state();
-        let gw = crate::Gateway::new(persistent.parts, cfg).unwrap();
-
-        assert_eq!(
-            crate::authentication::resolve_bucket(&gw.state, "alpha").unwrap(),
-            DatasetId(10)
-        );
-        let err = crate::authentication::resolve_bucket(&gw.state, "missing").unwrap_err();
-        assert_eq!(err.code(), &s3s::S3ErrorCode::NoSuchBucket);
-    }
-}

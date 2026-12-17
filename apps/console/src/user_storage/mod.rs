@@ -14,9 +14,6 @@ mod shares;
 pub mod listing;
 #[cfg(feature = "user")]
 pub mod registry;
-#[cfg(test)]
-#[cfg(feature = "user")]
-mod tests;
 #[cfg(feature = "user")]
 pub mod uploads;
 

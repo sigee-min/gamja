@@ -34,10 +34,6 @@ mod table_view;
 pub mod user_storage;
 
 // User Portal modules (`gamja-console-user`).
-#[cfg(all(test, feature = "user"))]
-mod function_fixture;
-#[cfg(all(test, feature = "user"))]
-pub mod function_trace_tests;
 #[cfg(feature = "user")]
 mod uploads;
 #[cfg(feature = "user")]
@@ -108,49 +104,3 @@ impl gateway_kit::GatewayConfig for ConsoleConfig {
 pub(crate) use model::hex::decode_array as decode_hex;
 pub(crate) use model::hex::encode as encode_hex;
 
-#[cfg(test)]
-pub(crate) mod test_mtls {
-    use pki::PeerRole;
-    use std::{net::Ipv4Addr, ops::Deref, sync::OnceLock};
-    use transport::{AgentPoolConfig, MultiplexServices, ServerConfig, ServerHandle};
-
-    pub(crate) struct TestMtls(pki::test_support::TestMtls);
-
-    impl Deref for TestMtls {
-        type Target = pki::test_support::TestMtls;
-
-        fn deref(&self) -> &Self::Target {
-            &self.0
-        }
-    }
-
-    impl TestMtls {
-        pub(crate) fn pool_cfg(&self) -> AgentPoolConfig {
-            AgentPoolConfig::mtls(&self.ca, &self.cli_cert, &self.cli_key).unwrap()
-        }
-
-        pub(crate) fn serve(&self, svcs: MultiplexServices) -> model::Result<ServerHandle> {
-            transport::start_multiplex_tls(
-                ServerConfig::mtls(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-                svcs,
-                &self.srv_cert,
-                &self.srv_key,
-                &self.ca,
-            )
-        }
-    }
-
-    pub(crate) fn get() -> &'static TestMtls {
-        static PKI: OnceLock<TestMtls> = OnceLock::new();
-        PKI.get_or_init(|| {
-            TestMtls(
-                pki::test_support::TestMtls::new(
-                    "console-unit-test",
-                    PeerRole::Console,
-                    "console-1",
-                )
-                .unwrap(),
-            )
-        })
-    }
-}

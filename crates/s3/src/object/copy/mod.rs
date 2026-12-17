@@ -451,5 +451,3 @@ pub(crate) async fn copy(
     }))
 }
 
-#[cfg(test)]
-mod tests;

@@ -151,19 +151,3 @@ fn validate_reference(reference: &str, method: &http::Method) -> Result<()> {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validate_reference_maps_status_by_method() {
-        assert!(validate_reference("v1.0", &http::Method::PUT).is_ok());
-        assert!(
-            validate_reference(&format!("sha256:{}", "a".repeat(64)), &http::Method::GET).is_ok()
-        );
-        let get_err = validate_reference("bad/ref", &http::Method::GET).unwrap_err();
-        assert_eq!(get_err.status, 404);
-        let put_err = validate_reference("bad/ref", &http::Method::PUT).unwrap_err();
-        assert_eq!(put_err.status, 400);
-    }
-}

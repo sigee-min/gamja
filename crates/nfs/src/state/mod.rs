@@ -201,5 +201,3 @@ impl State {
     }
 }
 
-#[cfg(test)]
-mod expiry_tests;

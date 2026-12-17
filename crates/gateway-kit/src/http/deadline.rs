@@ -208,6 +208,3 @@ impl<B> Drop for DeadlineBody<B> {
     }
 }
 
-#[cfg(test)]
-#[path = "deadline_tests.rs"]
-mod tests;

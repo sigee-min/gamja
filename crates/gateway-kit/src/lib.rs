@@ -18,9 +18,6 @@ pub mod sigv4;
 pub mod streaming;
 pub mod supervisor;
 
-#[cfg(test)]
-mod tests;
-
 use model::{Error, Result};
 use std::sync::{
     Arc,

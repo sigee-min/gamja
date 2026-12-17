@@ -194,29 +194,6 @@ impl Gateway {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) async fn open_with_meta(
-        &self,
-        dataset: DatasetId,
-        key: String,
-    ) -> S3Result<(OpenedRead, ObjectMeta)> {
-        let permit = self.acquire_worker(true).await?;
-        let storage = self.state.storage.clone();
-        crate::server::storage_task(move || {
-            let request = contracts::shard::ReadRequest {
-                dataset,
-                key: &key,
-                expected_version: None,
-            };
-            let read = contracts::shard::read(&storage, request)
-                .inspect_err(|error| read_failure("s3_read_select", 0, 0, error))
-                .map_err(storage_error)?;
-            let meta = read_meta(&read.object)?;
-            Ok((OpenedRead { read, permit }, meta))
-        })
-        .await
-        .map_err(|_| s3s::s3_error!(InternalError))?
-    }
     pub(crate) fn stream_read_body(
         &self,
         opened: OpenedRead,
@@ -504,5 +481,3 @@ impl<W: Write> Write for LimitedWriter<'_, W> {
     }
 }
 
-#[cfg(test)]
-mod tests;

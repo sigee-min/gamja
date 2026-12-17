@@ -48,12 +48,6 @@ impl TelemetryClientResolver {
         self
     }
 
-    #[cfg(test)]
-    pub(super) fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
     /// Return a cached keep-alive [`AgentClient`] for `node_id` / `addr` with the short telemetry timeout.
     pub(super) fn agent_client_for(
         &self,
@@ -76,10 +70,6 @@ impl TelemetryClientResolver {
         self.primary_agent.telemetry()
     }
 
-    #[cfg(test)]
-    pub(super) fn direct_peers(&self) -> Option<&DirectPeerPool> {
-        self.direct_peers.as_ref()
-    }
 }
 
 /// Parse an agent `rpc_addr` string (`ip:port` or `host:port`) into a [`SocketAddr`].

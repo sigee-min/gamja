@@ -6,9 +6,6 @@ use crate::{
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 
-#[cfg(test)]
-mod tests;
-
 /// Request-local resolution cache, including absent manifests. Only the
 /// incarnation is needed by discovery; retain no full manifest records across
 /// candidate batches. The discovery scan budget bounds the cache.

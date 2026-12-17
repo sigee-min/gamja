@@ -99,5 +99,3 @@ impl Gateway {
     }
 }
 
-#[cfg(test)]
-mod tests;

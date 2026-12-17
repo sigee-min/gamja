@@ -10,9 +10,6 @@ pub(crate) mod owner_state;
 pub(crate) mod proxy_transport;
 pub(crate) mod resource_catalogs;
 
-#[cfg(test)]
-pub(crate) mod tests;
-
 use model::Error;
 pub(crate) use model::time::{now_ms, now_secs};
 

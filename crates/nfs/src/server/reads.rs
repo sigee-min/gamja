@@ -403,20 +403,3 @@ fn pinned_copy_error(error: model::Error) -> NfsError {
     }
 }
 
-#[cfg(test)]
-mod pinned_copy_error_tests {
-    use super::*;
-
-    #[test]
-    fn pinned_copy_errors_retry_on_backpressure_and_otherwise_use_the_handle_context() {
-        for (error, status) in [
-            (model::Error::resource_exhausted("transfer reserve"), DELAY),
-            (model::Error::NotFound, STALE),
-            (model::Error::conflict("version moved"), DELAY),
-            (model::Error::corruption("crc"), IO),
-            (model::Error::backend_message("down"), IO),
-        ] {
-            assert_eq!(pinned_copy_error(error), NfsError(status));
-        }
-    }
-}

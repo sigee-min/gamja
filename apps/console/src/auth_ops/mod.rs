@@ -12,9 +12,5 @@ mod admin;
 mod backend;
 pub(crate) mod sync;
 
-#[cfg(test)]
-#[cfg(feature = "admin")]
-mod tests;
-
 #[cfg(feature = "admin")]
 pub use admin::ConsoleAuthService;

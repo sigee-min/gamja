@@ -520,18 +520,3 @@ pub(crate) fn delete_manifest_tx(
     Ok((entry, ChunkId::from_bytes(&bytes)))
 }
 
-#[cfg(test)]
-pub(crate) fn seed_manifest(
-    state: &State,
-    repo: &str,
-    tag: Option<&str>,
-    rec: &Record,
-) -> Result<()> {
-    let marker = super::ensure_repo(state, repo)?;
-    if let Some((_, rev)) = load_manifest(state, repo, &rec.digest)? {
-        return put_manifest_bundle(state, &marker, tag, rec, Publication::Existing(rev));
-    }
-    let key = format!("manifest-gc/{:020}/{}", 0, rec.incarnation);
-    let rev = super::put_manifest_gc(state, &key, b"fixture", None)?;
-    put_manifest_bundle(state, &marker, tag, rec, Publication::Staged(&key, rev))
-}

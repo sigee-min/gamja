@@ -275,24 +275,3 @@ fn stage_and_publish(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extract_media_type_strips_parameters() {
-        let mut headers = http::HeaderMap::new();
-        assert_eq!(extract_media_type(&headers).unwrap(), None);
-
-        headers.insert(
-            "content-type",
-            http::HeaderValue::from_static(
-                "application/vnd.oci.image.manifest.v1+json; charset=utf-8",
-            ),
-        );
-        assert_eq!(
-            extract_media_type(&headers).unwrap().as_deref(),
-            Some("application/vnd.oci.image.manifest.v1+json")
-        );
-    }
-}

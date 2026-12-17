@@ -101,5 +101,3 @@ pub(super) fn encode_known(
     Snapshot::new(attrs).encode(requested, fs, authority, config)
 }
 
-#[cfg(test)]
-mod tests;

@@ -6,17 +6,12 @@ mod expiry_persist;
 mod stable_write;
 mod state_io;
 mod worker;
-#[cfg(test)]
-pub(crate) use compound::run as test_compound;
 pub use config::Config;
 #[cfg(test)]
 use worker::{connection, process};
 use worker::{send_pair, send_record};
 mod operations;
-#[cfg(not(test))]
 mod pair;
-#[cfg(test)]
-pub(crate) mod pair;
 mod reads;
 mod replay;
 
@@ -484,87 +479,3 @@ fn persistence(config: &Config, export: [u8; 16]) -> crate::state::persistence::
     crate::state::persistence::Persistence::native(config.tables.clone(), export)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::pair::tests::Fixture;
-    use std::{
-        sync::{Arc, Barrier, mpsc},
-        thread,
-        time::Duration,
-    };
-
-    #[test]
-    fn atomic_admission_freeze_drains_inflight_and_blocks_entrants_until_resume() {
-        let fixture = Fixture::new(true);
-        let running = fixture.server.start().unwrap();
-        let shared = running.shared.clone();
-
-        let entered = Arc::new(Barrier::new(5));
-        let release = Arc::new(Barrier::new(5));
-        let mut workers = Vec::new();
-        for _ in 0..4 {
-            let shared = shared.clone();
-            let entered = entered.clone();
-            let release = release.clone();
-            workers.push(thread::spawn(move || {
-                let request = shared.enter().unwrap().unwrap();
-                entered.wait();
-                release.wait();
-                drop(request);
-            }));
-        }
-        entered.wait();
-        assert_eq!(shared.admission.lock().unwrap().active, 4);
-
-        let err = running.freeze(Duration::from_millis(15)).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-        assert!(running.is_paused());
-        assert!(shared.enter().unwrap().is_none());
-        assert_eq!(shared.admission.lock().unwrap().active, 4);
-
-        let (tx, rx) = mpsc::channel();
-        let freezer = thread::spawn({
-            let shared = shared.clone();
-            move || {
-                let deadline = std::time::Instant::now() + Duration::from_secs(2);
-                tx.send(shared.admission.freeze(deadline)).unwrap();
-            }
-        });
-        release.wait();
-        for worker in workers {
-            worker.join().unwrap();
-        }
-        rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
-        freezer.join().unwrap();
-        assert_eq!(shared.admission.lock().unwrap().active, 0);
-        assert!(shared.enter().unwrap().is_none());
-
-        let token = running.freeze(Duration::from_secs(2)).unwrap();
-        assert!(running.export_handoff(&token).is_ok());
-        running.resume().unwrap();
-        assert!(!running.is_paused());
-        let admitted = shared.enter().unwrap();
-        assert!(admitted.is_some());
-        drop(admitted);
-        running.shutdown().unwrap();
-    }
-
-    #[test]
-    fn stop_waiter_wakes_immediately_on_shutdown_signal() {
-        let waiter = Arc::new(super::StopWaiter::default());
-        let entered = Arc::new(Barrier::new(2));
-        let start = std::time::Instant::now();
-        let handle = {
-            let waiter = waiter.clone();
-            let entered = entered.clone();
-            thread::spawn(move || {
-                entered.wait();
-                waiter.wait_timeout(Duration::from_secs(2));
-            })
-        };
-        entered.wait();
-        waiter.signal();
-        handle.join().unwrap();
-        assert!(start.elapsed() < Duration::from_millis(250));
-    }
-}

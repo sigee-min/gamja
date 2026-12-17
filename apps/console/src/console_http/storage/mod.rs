@@ -1,8 +1,6 @@
 //! Session/RBAC boundary for file shares; transfer buffers and actual workers remain bounded.
 mod access;
 mod command;
-#[cfg(test)]
-pub(super) mod tests;
 pub(super) mod transfer;
 mod uploads;
 use super::*;

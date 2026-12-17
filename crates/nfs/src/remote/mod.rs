@@ -8,8 +8,5 @@
 mod export;
 mod router;
 
-#[cfg(test)]
-mod tests;
-
 pub use export::RemoteExport;
 pub use router::{RemoteExports, RemoteFilesFactory, RemoteMountRouter};

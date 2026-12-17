@@ -268,6 +268,3 @@ pub(super) fn rev_cond(rev: ChunkId) -> ConditionExpr {
         expr_attr_values: BTreeMap::from([(":rev".to_owned(), AttributeValue::B(rev.0.to_vec()))]),
     }
 }
-
-#[cfg(test)]
-pub(crate) use manifests::seed_manifest;

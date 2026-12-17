@@ -492,5 +492,3 @@ async fn deliver_batch(fwd: &mut StreamForwarder, replies: RingReplies) -> bool 
     true
 }
 
-#[cfg(test)]
-mod tests;

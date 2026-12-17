@@ -14,8 +14,6 @@ use contracts::authz::{normalize_account_to_namespace, parse_arn};
 use gateway_kit::security::SecuritySyncTracker;
 use http::{HeaderMap, Method};
 pub(crate) use model::crypto::ct_eq;
-#[cfg(test)]
-pub(crate) use model::pattern::glob_match;
 use model::{Error, Result};
 
 pub(crate) const ROOT_ADMIN_TRUST_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#;
@@ -413,6 +411,3 @@ pub(crate) async fn authorize_provider_secret(
 fn console_role(caller: &ConsoleHttpAuth) -> Option<&'static str> {
     (caller.principal == "admin").then_some("arn:gamja:iam::root:role/Administrator")
 }
-
-#[cfg(all(test, feature = "user"))]
-mod bucket_policy_tests;

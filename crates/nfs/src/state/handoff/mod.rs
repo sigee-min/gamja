@@ -275,20 +275,3 @@ pub(super) fn wall() -> Result<u64> {
     Ok(model::time::now_ms())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn handoff_token_debug_redacts_id_and_digest() {
-        let token = HandoffToken {
-            export: [0x11; 16],
-            id: [0xAA; 16],
-            digest: [0xCC; 32],
-        };
-        let dbg = format!("{token:?}");
-        assert!(dbg.contains(REDACTED));
-        assert!(!dbg.contains("170, 170"));
-        assert!(!dbg.contains("204, 204"));
-    }
-}

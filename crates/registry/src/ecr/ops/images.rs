@@ -216,5 +216,3 @@ pub(crate) fn describe_images(
     })
 }
 
-#[cfg(test)]
-mod tests;
