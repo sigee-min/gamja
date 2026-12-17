@@ -6,6 +6,7 @@
 //! - Delete cleanup idempotency + byte-identical main deployment & data (digest + diff)
 //! - TTL expiry (`Ready=False/Expired`, CR preserved) and raising TTL to redeploy
 //! - Leader-only orphan sweep after force-removed finalizer + refusals (main, foreign cluster, CLI)
+//! - Shared-shard deploy and cleanup (finalizer + TTL expiry) while an independent branched user table lives on the same shard
 
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used)]
@@ -423,7 +424,7 @@ impl PreviewHarness {
         let img = dir.path().join("preview.img");
         drop(pool::Pool::create_image(
             &img,
-            256 << 20,
+            512 << 20,
             volume::Limits::default(),
         )?);
         let pki = ClusterTestPki::new();
@@ -439,7 +440,11 @@ impl PreviewHarness {
             "GAMJA_TLS_DIR" => Some(tls.to_str().expect("path").into()),
             _ => None,
         })?;
-        let agent_clock = FakeClock::new_ms(now_secs() * 1000);
+        // Keep the in-process agent and readonly authz gateways on one frozen clock
+        // (+120s within the 300s SigV4 skew window) so 1s stack-mutation deadlines
+        // never flake under CI CPU contention and 30s stack leases stay valid against
+        // id-vault's wall clock for the duration of multi-step tests.
+        let agent_clock = FakeClock::new_ms((now_secs() + 120) * 1000);
         let node = AgentNode::start_with_clock(config, agent_clock.clone())?;
         let peer = |role| -> Result<AgentPool> {
             let (c, k) = pki.leaf_bytes(role, "client");
@@ -589,7 +594,8 @@ impl PreviewHarness {
         )?;
         svc.authority.sync_authz_epoch()?;
 
-        let new_readonly_auth = |clock: Arc<FakeClock>| {
+        let auth_clock_ms = agent_clock.now_ms();
+        let new_readonly_auth = || {
             let tables =
                 PlatformTableClient::from_unified(node.table_router().expect("table router"));
             let origin = endpoint.clone();
@@ -597,8 +603,12 @@ impl PreviewHarness {
                 let mut cfg = AuthConfig::new(&origin)?;
                 cfg.network.allow_insecure_loopback = true;
                 cfg.authz.security_max_staleness_secs = 3600;
-                let auth::ReadonlyAuthorityOpen::Ready(auth) =
-                    Authority::open_readonly_classified(tables, Box::new(cfg), clock).await?
+                let auth::ReadonlyAuthorityOpen::Ready(auth) = Authority::open_readonly_classified(
+                    tables,
+                    Box::new(cfg),
+                    FakeClock::new_ms(auth_clock_ms),
+                )
+                .await?
                 else {
                     panic!("vault must be initialized")
                 };
@@ -607,7 +617,7 @@ impl PreviewHarness {
             }
         };
         let new_gateway = |services: &'static [&'static str], stack_pool: AgentPool| {
-            let fut = new_readonly_auth(FakeClock::new_ms(agent_clock.now_ms()));
+            let fut = new_readonly_auth();
             async move {
                 let auth = fut.await?;
                 let mut g = GatewaySigV4Authorizer::new(REGION, services, 300, Some(auth));
@@ -617,7 +627,7 @@ impl PreviewHarness {
         };
         let sqs_gw = new_gateway(&["sqs"], sqs_pool.clone()).await?;
         let ddb_gw = new_gateway(&["dynamodb"], table_pool.clone()).await?;
-        let iam_auth = Arc::new(new_readonly_auth(FakeClock::new_ms(agent_clock.now_ms())).await?);
+        let iam_auth = Arc::new(new_readonly_auth().await?);
 
         let (stop_edge, stop_edge_rx) = watch::channel(false);
         let edge_svc = svc.clone();
@@ -2033,6 +2043,249 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
     destroy_branch(&cli_deploy_client, ACCOUNT, "shop", &cli_branch, "cli")
         .await
         .expect("cleanup cli");
+
+    h.shutdown().await
+}
+
+#[tokio::test]
+async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table() -> Result<()> {
+    let h = PreviewHarness::start(&["shop", "preview-peer", "preview-fin", "preview-ttl"]).await?;
+    assert_eq!(
+        h.node
+            .table_router()
+            .expect("table router")
+            .all_shard_engines()?
+            .len(),
+        1,
+        "shared-shard test requires branched user tables and platform tables on the same shard"
+    );
+    deploy_main_stack(&h).await?;
+    let (main_digest_before, main_snapshot_before) = snapshot_main(&h).await?;
+
+    let t0_ms = now_secs() * 1000;
+    let clock = FakeClock::new_ms(t0_ms);
+    let controller = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
+    let created_ts = k8s_openapi::jiff::Timestamp::from_millisecond(t0_ms as i64)
+        .expect("ts")
+        .to_string();
+
+    let insert_preview = |ns: &str, name: &str, uid: &str, ttl: &str| {
+        h.cluster.lock().previews.insert(
+            (ns.into(), name.into()),
+            json!({
+                "apiVersion": "stack.gamja.io/v1alpha1",
+                "kind": "GamjaPreview",
+                "metadata": {
+                    "uid": uid,
+                    "resourceVersion": "1",
+                    "name": name,
+                    "namespace": ns,
+                    "generation": 1,
+                    "creationTimestamp": created_ts
+                },
+                "spec": {
+                    "stack": base_stack_spec_json(false),
+                    "appServiceAccount": "preview-app",
+                    "ttl": ttl
+                }
+            }),
+        );
+    };
+
+    // 1. Keep a long-lived branched user table (`orders` on `pr-peer`) active on the single shard
+    //    for the entire lifecycle of both subsequent previews.
+    insert_preview("preview-peer", "pr-peer", "preview-peer-uid", "24h");
+    controller
+        .reconcile(&h.ctx, "preview-peer", "pr-peer")
+        .await
+        .expect("deploy peer preview");
+    let peer_branch_id = h.cluster.lock().configmaps
+        [&("preview-peer".into(), "pr-peer-gamja".into())]["data"]["GAMJA_TABLE_ORDERS_BRANCH_ID"]
+        .as_str()
+        .expect("peer orders branch id")
+        .to_owned();
+    let peer_branch_ctx = TableBranchContext {
+        branch_name: Some(peer_branch_id),
+        as_of_ms: None,
+    };
+    let tc = h.table_pool.table_client()?;
+    let orders_schema = tc.get_table_schema_by_name(&TableName::parse("orders")?)?;
+    let btc = h.table_pool.branch_table_client()?;
+    let mut peer_item = BTreeMap::new();
+    peer_item.insert("pk".into(), AttributeValue::S("peer-only".into()));
+    peer_item.insert(
+        "v".into(),
+        AttributeValue::S("alive-on-shared-shard".into()),
+    );
+    let peer_put = PutItemReq {
+        table_id: orders_schema.id,
+        item: peer_item,
+        condition: None,
+        return_values: ReturnValues::None,
+    };
+    assert!(matches!(
+        btc.call(BranchTableRpcReqRef::PutItem {
+            req: &peer_put,
+            ctx: &peer_branch_ctx,
+        })?,
+        BranchTableRpcResp::PutItem(_)
+    ));
+
+    // 2. Preview deploy + finalizer cleanup while `pr-peer`'s branched user table shares shard 0.
+    insert_preview("preview-fin", "pr-fin", "preview-fin-uid", "24h");
+    controller
+        .reconcile(&h.ctx, "preview-fin", "pr-fin")
+        .await
+        .expect("deploy pr-fin on shared shard");
+    {
+        let c = h.cluster.lock();
+        let cr = &c.previews[&("preview-fin".into(), "pr-fin".into())];
+        assert_eq!(cr["status"]["conditions"][0]["type"], "Ready");
+        assert_eq!(cr["status"]["conditions"][0]["status"], "True");
+        assert!(
+            c.configmaps
+                .contains_key(&("preview-fin".into(), "pr-fin-gamja".into()))
+        );
+    }
+    {
+        let mut c = h.cluster.lock();
+        let cr = c
+            .previews
+            .get_mut(&("preview-fin".into(), "pr-fin".into()))
+            .expect("pr-fin cr");
+        cr["metadata"]["deletionTimestamp"] = json!("2026-12-17T06:00:00Z");
+    }
+    controller
+        .reconcile(&h.ctx, "preview-fin", "pr-fin")
+        .await
+        .expect("finalizer cleanup on shared shard");
+    controller
+        .reconcile(&h.ctx, "preview-fin", "pr-fin")
+        .await
+        .expect("idempotent finalizer cleanup on shared shard");
+    {
+        let c = h.cluster.lock();
+        let cr = &c.previews[&("preview-fin".into(), "pr-fin".into())];
+        assert_eq!(cr["metadata"]["finalizers"], json!([]));
+        assert!(
+            !c.configmaps
+                .contains_key(&("preview-fin".into(), "pr-fin-gamja".into()))
+        );
+    }
+    assert!(
+        h.sqs_pool
+            .sqs_client()?
+            .get_queue_url(&GetQueueUrlReq {
+                namespace: ACCOUNT.into(),
+                queue_name: "work--pr-fin".into(),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
+    let fin_branch = BranchName::parse("pr-fin").expect("branch");
+    assert!(matches!(
+        h.branch_pool
+            .branch_client()?
+            .get(&stack_auth_ctx(), &stack_branch_name("shop", &fin_branch)),
+        Err(StackBranchError::StackNotFound(_))
+    ));
+
+    // 3. Preview deploy + TTL expiry cleanup while `pr-peer`'s branched user table still shares shard 0.
+    insert_preview("preview-ttl", "pr-ttl", "preview-ttl-shared-uid", "1h");
+    controller
+        .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
+        .await
+        .expect("deploy pr-ttl on shared shard");
+    assert!(
+        h.sqs_pool
+            .sqs_client()?
+            .get_queue_url(&GetQueueUrlReq {
+                namespace: ACCOUNT.into(),
+                queue_name: "work--pr-ttl".into(),
+                ..Default::default()
+            })
+            .await
+            .is_ok()
+    );
+    clock.advance_secs(3660);
+    controller
+        .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
+        .await
+        .expect("TTL expiry cleanup on shared shard");
+    controller
+        .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
+        .await
+        .expect("idempotent TTL expiry cleanup on shared shard");
+    {
+        let c = h.cluster.lock();
+        let cr = &c.previews[&("preview-ttl".into(), "pr-ttl".into())];
+        assert_eq!(cr["status"]["conditions"][0]["type"], "Ready");
+        assert_eq!(cr["status"]["conditions"][0]["status"], "False");
+        assert_eq!(cr["status"]["conditions"][0]["reason"], "Expired");
+        assert_eq!(cr["status"]["expired"], true);
+        assert!(
+            !c.configmaps
+                .contains_key(&("preview-ttl".into(), "pr-ttl-gamja".into()))
+        );
+    }
+    assert!(
+        h.sqs_pool
+            .sqs_client()?
+            .get_queue_url(&GetQueueUrlReq {
+                namespace: ACCOUNT.into(),
+                queue_name: "work--pr-ttl".into(),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
+    let ttl_branch = BranchName::parse("pr-ttl").expect("branch");
+    assert!(matches!(
+        h.branch_pool
+            .branch_client()?
+            .get(&stack_auth_ctx(), &stack_branch_name("shop", &ttl_branch)),
+        Err(StackBranchError::StackNotFound(_))
+    ));
+
+    // 4. Both the independent branched user table (`pr-peer`) and `main` remain intact.
+    for (pk, expected_v) in [
+        ("main-item", "baseline"),
+        ("peer-only", "alive-on-shared-shard"),
+    ] {
+        let get_req = GetItemReq {
+            table_id: orders_schema.id,
+            key: table_key_s(pk),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+        };
+        let got = match btc.call(BranchTableRpcReqRef::GetItem {
+            req: &get_req,
+            ctx: &peer_branch_ctx,
+        })? {
+            BranchTableRpcResp::GetItem(resp) => resp.item.expect("peer branch item intact"),
+            other => panic!("unexpected branch get response: {other:?}"),
+        };
+        assert_eq!(got["v"], AttributeValue::S(expected_v.into()));
+    }
+    let (main_digest_after, main_snapshot_after) = snapshot_main(&h).await?;
+    assert_eq!(main_snapshot_after, main_snapshot_before);
+    assert_eq!(main_digest_after, main_digest_before);
+
+    // 5. Clean up `pr-peer` cleanly as well.
+    {
+        let mut c = h.cluster.lock();
+        let cr = c
+            .previews
+            .get_mut(&("preview-peer".into(), "pr-peer".into()))
+            .expect("pr-peer cr");
+        cr["metadata"]["deletionTimestamp"] = json!("2026-12-17T08:00:00Z");
+    }
+    controller
+        .reconcile(&h.ctx, "preview-peer", "pr-peer")
+        .await
+        .expect("cleanup peer preview");
 
     h.shutdown().await
 }
