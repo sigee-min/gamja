@@ -1219,6 +1219,7 @@ async fn pooled_table_client_evicts_broken_peer_connection_on_rpc_failure() -> R
     // Keep the TCP port reserved across shutdown. Otherwise a parallel test can
     // take the address and turn a transport failure into an mTLS rejection.
     let listener = crate::PreboundListener::bind_loopback_ephemeral()?;
+    let tcp = listener.duplicate_listener()?;
     let mut config = ServerConfig::mtls(listener.addr());
     config.prebound_listener = Some(listener);
     let srv = crate::start_multiplex_tls(
@@ -1256,7 +1257,7 @@ async fn pooled_table_client_evicts_broken_peer_connection_on_rpc_failure() -> R
 
     srv.shutdown()?;
     // The next TLS lane opens a fresh connection. Drop it before the handshake.
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = tokio::net::TcpListener::from_std(tcp)?;
     let reset = tokio::spawn(async move {
         drop(streaming::net::accept_resilient(&listener).await);
     });

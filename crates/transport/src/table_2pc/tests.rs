@@ -387,6 +387,10 @@ fn lost_decision_reply_defers_all_delivery_and_replay_skips_prepare() {
     }
 }
 
+thread_local! {
+    pub(super) static DIGEST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[test]
 fn digest_is_only_computed_for_reservations() {
     for local in [true, false] {
@@ -406,8 +410,10 @@ fn digest_is_only_computed_for_reservations() {
                     })
                     .collect(),
             );
+            DIGEST_CALLS.set(0);
             let resp = Table2pcCoordinator::execute(&resolver, &req).unwrap();
             let reserved = tokenized || !local;
+            assert_eq!(DIGEST_CALLS.get(), usize::from(reserved));
             assert_eq!(resolver.attempts.lock().len(), usize::from(reserved));
             if !reserved {
                 assert_eq!(resp.committed_at_ms, 42);
@@ -436,7 +442,9 @@ fn automatic_refresh_preserves_identity_and_advances_each_action() {
         if !tokenized {
             req.client_request_token = None;
         }
+        DIGEST_CALLS.set(0);
         Table2pcCoordinator::execute(&resolver, &req).unwrap();
+        assert_eq!(DIGEST_CALLS.get(), 1);
         assert_eq!(resolver.refresh_count(), 1);
         assert_eq!(*resolver.attempts.lock(), [1, 2]);
         assert_eq!(moved.snapshot(), (1, 0, 1, 0));
