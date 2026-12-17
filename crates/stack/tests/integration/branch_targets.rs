@@ -2870,3 +2870,88 @@ trust = {{ kubernetesServiceAccount = {{ namespace = "shop", name = "worker" }} 
         );
     }
 }
+
+#[test]
+fn trust_override_applies_only_to_branch_app_role_and_emits_web_identity_token_file() {
+    let raw = r#"
+apiVersion = "stack.gamja.io/v1alpha1"
+name = "shop"
+account = "acme"
+
+[iam.policies.read]
+Version = "2012-10-17"
+Statement = [{ Effect = "Allow", Action = "sqs:SendMessage", Resource = "*" }]
+
+[iam.roles.app]
+trust = { kubernetesServiceAccount = { namespace = "prod", name = "prod-app" } }
+policies = ["read"]
+
+[iam.roles.worker]
+trust = { principal = { arn = "arn:gamja:iam::acme:role/lambda" } }
+policies = ["read"]
+
+[outputs]
+appRole = "app"
+"#;
+    let stack = validated(raw);
+    let main_target = MainTarget {
+        region: REGION,
+        account: ACCOUNT,
+    };
+    let main_graph = lower(&stack, &main_target).unwrap();
+    let main_outputs = Outputs::for_target(&stack, &main_graph, &main_target, ENDPOINT, REGION);
+    assert!(!main_outputs.contains_key("AWS_WEB_IDENTITY_TOKEN_FILE"));
+    let main_app = main_graph
+        .node(&ResourceAddr::new(ResourceKind::IamRole, "app"))
+        .unwrap();
+    assert_eq!(
+        main_app.desired["trust"]["document"]["Statement"][0]["Condition"]["StringEquals"]
+            ["gamja:sub"],
+        json!("system:serviceaccount:prod:prod-app")
+    );
+
+    let main_record = main_record_for(&stack);
+    let branch = BranchName::parse("pr-99").unwrap();
+    let opts = ResolverOptions {
+        trust_override: Some(stack::spec::Trust::KubernetesServiceAccount {
+            namespace: "preview-99".into(),
+            name: "preview-app".into(),
+        }),
+        base_stack: None,
+    };
+    let resolver =
+        BranchTarget::resolve_with_options(&stack, &main_record, &branch, REGION, ACCOUNT, None, &opts);
+    let branch_graph = lower(&stack, &resolver).unwrap();
+
+    // Branch copy of outputs.appRole gets the preview KSA trust override.
+    let branch_app = branch_graph
+        .node(&ResourceAddr::new(ResourceKind::IamRole, "app"))
+        .unwrap();
+    assert_eq!(branch_app.physical.as_str(), "app--pr-99");
+    assert_eq!(
+        branch_app.desired["trust"]["document"]["Statement"][0]["Condition"]["StringEquals"]
+            ["gamja:sub"],
+        json!("system:serviceaccount:preview-99:preview-app")
+    );
+
+    // Other branch roles keep their own spec trust policy untouched.
+    let branch_worker = branch_graph
+        .node(&ResourceAddr::new(ResourceKind::IamRole, "worker"))
+        .unwrap();
+    assert_eq!(branch_worker.physical.as_str(), "worker--pr-99");
+    assert_eq!(
+        branch_worker.desired["trust"],
+        json!({"principal": {"arn": "arn:gamja:iam::acme:role/lambda"}})
+    );
+
+    // Preview outputs include AWS_ROLE_ARN (branch app role) and AWS_WEB_IDENTITY_TOKEN_FILE.
+    let outputs = Outputs::for_target(&stack, &branch_graph, &resolver, ENDPOINT, REGION);
+    assert_eq!(
+        outputs["AWS_ROLE_ARN"],
+        "arn:gamja:iam::acme:role/app--pr-99"
+    );
+    assert_eq!(
+        outputs["AWS_WEB_IDENTITY_TOKEN_FILE"],
+        stack::outputs::PREVIEW_WEB_IDENTITY_TOKEN_FILE
+    );
+}

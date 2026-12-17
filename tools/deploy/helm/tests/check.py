@@ -513,8 +513,13 @@ def check_operator_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
     combined = render(op_values, extra=kube_133)
     crd = one(combined, "CustomResourceDefinition", suffix="gamjastacks.stack.gamja.io")
     assert crd["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+    preview_crd = one(combined, "CustomResourceDefinition", suffix="gamjapreviews.stack.gamja.io")
+    assert preview_crd["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
     disabled = render(op_values, extra=(*kube_133, "--set", "operator.installCRDs=false"))
-    assert not any(d["metadata"]["name"] == "gamjastacks.stack.gamja.io" for d in all_of(disabled, "CustomResourceDefinition"))
+    assert not any(
+        d["metadata"]["name"] in {"gamjastacks.stack.gamja.io", "gamjapreviews.stack.gamja.io"}
+        for d in all_of(disabled, "CustomResourceDefinition")
+    )
     assert_no_clusterwide_secret_or_token_rbac(combined)
 
     dep = one(combined, "Deployment", suffix="-operator")

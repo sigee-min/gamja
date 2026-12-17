@@ -1,4 +1,4 @@
-use super::{PolicyDocument, SpecError, SpecErrorKind, StackSpec, ValidatedStack};
+use super::{PolicyDocument, PreviewSpec, SpecError, SpecErrorKind, StackSpec, ValidatedStack};
 use serde_json::Value;
 use std::fmt;
 
@@ -82,8 +82,15 @@ pub fn digest(stack: &ValidatedStack) -> SpecDigest {
 
 /// The generated CRD schema must not ask the API server to apply defaults.
 pub fn json_schema() -> Value {
-    let schema = schemars::schema_for!(StackSpec);
-    let mut value = schema.to_value();
+    normalize_schema(schemars::schema_for!(StackSpec).to_value())
+}
+
+/// The generated `GamjaPreview` CRD schema must not ask the API server to apply defaults.
+pub fn preview_json_schema() -> Value {
+    normalize_schema(schemars::schema_for!(PreviewSpec).to_value())
+}
+
+fn normalize_schema(mut value: Value) -> Value {
     strip_defaults(&mut value);
     value.sort_all_objects();
     value

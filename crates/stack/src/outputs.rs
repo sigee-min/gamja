@@ -57,6 +57,10 @@ pub(crate) fn reserved_keys(addr: &ResourceAddr) -> Vec<String> {
     }
 }
 
+/// Projected Kubernetes ServiceAccount token path emitted for preview targets.
+pub const PREVIEW_WEB_IDENTITY_TOKEN_FILE: &str =
+    "/var/run/secrets/gamja.io/serviceaccount/token";
+
 pub struct Outputs;
 
 impl Outputs {
@@ -78,6 +82,15 @@ impl Outputs {
         ]);
         if let Some(branch) = target.branch() {
             env.insert("GAMJA_BRANCH".into(), branch.as_str().to_owned());
+        }
+        if matches!(
+            resolver.trust_override(),
+            Some(crate::spec::Trust::KubernetesServiceAccount { .. })
+        ) {
+            env.insert(
+                "AWS_WEB_IDENTITY_TOKEN_FILE".into(),
+                PREVIEW_WEB_IDENTITY_TOKEN_FILE.to_owned(),
+            );
         }
         for (addr, node) in graph.nodes() {
             let [key, arn_key] = keys(addr);
