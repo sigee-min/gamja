@@ -44,4 +44,3 @@ pub fn resolve_edge_transport(
 pub fn request_edge_transport<B>(request: &Request<B>, peer: Option<IpAddr>) -> FrontDoorTransport {
     resolve_edge_transport(peer, verified_peer(request.extensions()), request.headers())
 }
-

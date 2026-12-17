@@ -324,4 +324,3 @@ fn enrich_identity_with_scim(
     }
     effective
 }
-

@@ -363,4 +363,3 @@ fn require_visible(snap: &Snapshot, id: &str) -> Result<()> {
     }
     Ok(())
 }
-

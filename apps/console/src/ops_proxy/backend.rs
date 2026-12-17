@@ -127,4 +127,3 @@ impl OpsTelemetryBackend for UnavailableOpsBackend {
         Err(controller_unavailable())
     }
 }
-

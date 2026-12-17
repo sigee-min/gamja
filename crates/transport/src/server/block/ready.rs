@@ -196,4 +196,3 @@ fn take_sector(
         job.reply,
     )
 }
-

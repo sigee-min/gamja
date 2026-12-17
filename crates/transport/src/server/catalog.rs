@@ -203,4 +203,3 @@ fn dispatch(
         _ => Err(Error::InvalidArgument("unknown catalog RPC command".into())),
     }
 }
-

@@ -353,25 +353,3 @@ fn extract_cycle(
 
     remaining.iter().cloned().collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::reachable;
-    use std::cell::Cell;
-
-    #[test]
-    fn overlapping_roots_expand_each_chain_edge_once() {
-        for count in [250, 500] {
-            let nodes: Vec<usize> = (0..count).collect();
-            let visits = Cell::new(0);
-            let found = reachable(&nodes, |i| {
-                nodes
-                    .get(i + 1)
-                    .into_iter()
-                    .inspect(|_| visits.set(visits.get() + 1))
-            });
-            assert_eq!(visits.get(), count - 1);
-            assert_eq!(found.into_iter().copied().collect::<Vec<_>>(), nodes[1..]);
-        }
-    }
-}

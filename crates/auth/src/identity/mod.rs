@@ -155,4 +155,3 @@ pub(crate) fn valid_claims(claims: &[String]) -> bool {
             .iter()
             .all(|value| !value.is_empty() && value.len() <= 128)
 }
-

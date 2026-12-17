@@ -686,4 +686,3 @@ fn create_record<T, R>(
     write(&record)?;
     Ok(Some(record))
 }
-

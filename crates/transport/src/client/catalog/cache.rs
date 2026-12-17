@@ -83,4 +83,3 @@ impl ResolutionCache {
         self.known_datasets.shares.clear();
     }
 }
-

@@ -386,4 +386,3 @@ fn check_xml_depth(bytes: &[u8], config: &ParserConfig) -> std::result::Result<(
     }
     Ok(())
 }
-

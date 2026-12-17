@@ -250,4 +250,3 @@ pub(super) fn extract_redirect_target(
     }
     header_leader.and_then(|h| normalize_origin(&h).ok())
 }
-

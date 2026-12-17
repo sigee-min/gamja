@@ -93,4 +93,3 @@ impl ExponentialBackoff {
         self.attempt = 0;
     }
 }
-

@@ -89,4 +89,3 @@ pub(crate) fn read_meta(object: &ObjectInfo) -> S3Result<ObjectMeta> {
     }
     Ok(meta)
 }
-

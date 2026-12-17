@@ -501,4 +501,3 @@ impl ObjectPublication for ObjectClient {
         verify(object, request.dataset_id, &request.key)
     }
 }
-

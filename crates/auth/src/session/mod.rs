@@ -308,4 +308,3 @@ impl Authority {
         Ok((page.next_cursor, deleted))
     }
 }
-

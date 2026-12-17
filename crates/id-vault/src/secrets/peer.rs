@@ -134,7 +134,6 @@ impl SecretsManager {
         let ver = self.select_version(&meta, &Value::Null, None)?;
         self.open_secret_version(&meta, &ver)
     }
-
 }
 
 fn service_identity(service_principal: &str) -> Result<Principal> {

@@ -282,4 +282,3 @@ pub(crate) fn propose_error_response(err: ProposeError) -> ControllerHttpRespons
         ProposeError::Other(e) => error_response(e),
     }
 }
-

@@ -277,4 +277,3 @@ fn decode_xml_base64(el: &Element) -> Result<Vec<u8>> {
         .collect();
     STANDARD.decode(b64).map_err(|_| Error::Unauthorized)
 }
-

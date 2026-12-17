@@ -274,4 +274,3 @@ fn stage_and_publish(
     )?;
     Ok(())
 }
-

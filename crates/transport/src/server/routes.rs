@@ -462,4 +462,3 @@ pub(crate) fn lookup_by_path(path: &str) -> Option<&'static RpcRoute> {
 pub(crate) fn lookup_by_opcode(op: u8) -> Option<&'static RpcRoute> {
     OPCODE_INDEX[op as usize].map(|idx| &ROUTE_TABLE[idx])
 }
-

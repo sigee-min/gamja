@@ -145,4 +145,3 @@ fn simulate_action(
             .decision,
     )
 }
-

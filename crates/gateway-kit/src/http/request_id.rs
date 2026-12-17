@@ -83,4 +83,3 @@ pub fn with_request_id_span<F: Future>(id: RequestId, fut: F) -> RequestIdSpan<F
         fut: Box::pin(fut),
     }
 }
-

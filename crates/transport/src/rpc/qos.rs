@@ -471,4 +471,3 @@ impl Drop for CreditLease {
         self.release_inner();
     }
 }
-

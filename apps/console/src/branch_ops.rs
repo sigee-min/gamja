@@ -215,4 +215,3 @@ pub(crate) fn parse_scope_query(params: &BTreeMap<String, String>) -> Result<Opt
         )),
     }
 }
-

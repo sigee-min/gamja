@@ -550,4 +550,3 @@ async fn run_wheel_driver(weak: std::sync::Weak<SqsEngine>, mut stop_rx: watch::
         }
     }
 }
-

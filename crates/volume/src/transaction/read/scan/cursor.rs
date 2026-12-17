@@ -437,4 +437,3 @@ fn take_scan_row(inner: &Inner, scan: &mut Scan, index: usize) -> Result<Row> {
         lease: scan._lease.split(charged),
     })
 }
-

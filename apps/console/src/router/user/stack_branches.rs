@@ -68,4 +68,3 @@ fn parse_stack_list(query: &str) -> model::Result<ListStackReq> {
         },
     })
 }
-

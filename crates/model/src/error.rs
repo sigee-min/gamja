@@ -319,4 +319,3 @@ impl From<std_io::Error> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
-

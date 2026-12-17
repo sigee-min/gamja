@@ -162,4 +162,3 @@ impl fmt::Debug for AtomicPeak {
             .finish()
     }
 }
-

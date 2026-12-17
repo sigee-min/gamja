@@ -102,4 +102,3 @@ pub fn retry_class(error: &Error) -> RetryClass {
 pub fn is_transient(error: &Error) -> bool {
     retry_class(error).is_transient()
 }
-

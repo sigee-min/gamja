@@ -370,4 +370,3 @@ pub(super) fn validate_storage_placement(
     }
     Ok(())
 }
-

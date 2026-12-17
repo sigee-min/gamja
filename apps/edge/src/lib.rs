@@ -477,4 +477,3 @@ pub fn serve_with_shutdown_on_bound(
     gateway_kit::lifecycle::shutdown_all(None, probe_handle, &mut failure);
     failure.map_or(Ok(()), Err)
 }
-

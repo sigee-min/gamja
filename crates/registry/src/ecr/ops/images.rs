@@ -215,4 +215,3 @@ pub(crate) fn describe_images(
         next_token: cursor.finish(state, &repo, more)?,
     })
 }
-

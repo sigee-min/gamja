@@ -66,4 +66,3 @@ pub(super) async fn accept_tls_connection(
         tcp_mux::serve_connection(stream, state, peer, stopping).await;
     }
 }
-

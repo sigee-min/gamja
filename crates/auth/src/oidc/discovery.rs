@@ -94,7 +94,6 @@ impl DiscoveryCache {
         );
         self.entries.store(Arc::new(map));
     }
-
 }
 
 enum DiscoveryFailure {
@@ -494,4 +493,3 @@ fn bounded(response: transport::http_client::HttpResponse) -> Result<Bytes> {
     }
     Ok(response.body)
 }
-

@@ -72,4 +72,3 @@ pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8;
     }
     out
 }
-

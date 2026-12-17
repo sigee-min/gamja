@@ -249,4 +249,3 @@ impl<T> OptionReplaceExt<T> for Option<T> {
         std::mem::replace(self, next)
     }
 }
-

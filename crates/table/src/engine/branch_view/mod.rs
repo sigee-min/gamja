@@ -43,4 +43,3 @@ impl TableBranchViewExt for View {
         decode_row_from_snapshot(snap, slab, raw)
     }
 }
-

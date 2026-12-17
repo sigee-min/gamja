@@ -335,4 +335,3 @@ impl Group {
         Ok(generation)
     }
 }
-

@@ -29,4 +29,3 @@ pub fn gateway_denial(error: &Error) -> (u16, &'static str) {
         (status, transport::http_json::gateway_error_message(status))
     })
 }
-

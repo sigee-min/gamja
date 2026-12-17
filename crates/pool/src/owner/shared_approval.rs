@@ -145,4 +145,3 @@ impl Pool {
 fn invalid_binding() -> Error {
     Error::Corruption("invalid shared approval instance binding".into())
 }
-

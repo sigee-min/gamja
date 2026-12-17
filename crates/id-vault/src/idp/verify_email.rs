@@ -460,4 +460,3 @@ fn exact_unconsumed_condition(prev_payload: &str) -> contracts::table::Condition
         expr_attr_values,
     }
 }
-

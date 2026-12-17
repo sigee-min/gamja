@@ -8,4 +8,3 @@
 pub fn latency_bucket_index(nanos: u64) -> usize {
     (u64::BITS - nanos.saturating_sub(1).leading_zeros()).min(u64::BITS - 1) as usize
 }
-

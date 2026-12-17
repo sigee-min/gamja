@@ -433,4 +433,3 @@ pub fn has_any_pins_cached_tx(tx: &mut Transaction<'_>) -> Result<bool> {
         has_any_branch_pins_tx(tx)
     }
 }
-

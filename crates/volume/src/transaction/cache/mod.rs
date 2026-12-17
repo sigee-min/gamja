@@ -359,7 +359,6 @@ impl Cache {
             .ok()
             .map(SlotLease::Reserved)
     }
-
 }
 
 enum SlotLease {

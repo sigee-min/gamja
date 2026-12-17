@@ -58,7 +58,6 @@ pub(super) enum Node {
 }
 
 impl Node {
-
     pub fn level(&self) -> u8 {
         match self {
             Self::Leaf(_) => 0,

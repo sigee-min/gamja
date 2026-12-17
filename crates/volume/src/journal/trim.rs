@@ -298,4 +298,3 @@ impl Shard {
         Ok((obsolete, page.next_cursor.clone()))
     }
 }
-

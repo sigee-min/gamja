@@ -344,4 +344,3 @@ fn read_filtered(
     )?;
     Ok(kept.into_values().collect())
 }
-

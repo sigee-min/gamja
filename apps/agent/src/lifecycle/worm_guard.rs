@@ -184,4 +184,3 @@ fn object_meta_has_active_worm_lock(meta: &ObjectMeta, now_ms: u64) -> bool {
     }
     false
 }
-

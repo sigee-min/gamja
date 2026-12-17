@@ -114,4 +114,3 @@ pub(super) fn dlq_query(query: &str) -> model::Result<contracts::events::HookDlq
         ..Default::default()
     })
 }
-

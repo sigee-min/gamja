@@ -204,4 +204,3 @@ fn merge_gc_report(dst: &mut OnlineGcReport, src: OnlineGcReport) {
         dst.detail.push_str(&src.detail);
     }
 }
-

@@ -291,4 +291,3 @@ impl Gateway {
         result.map_err(|_| s3s::s3_error!(InternalError))?
     }
 }
-

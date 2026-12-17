@@ -328,4 +328,3 @@ fn conflict_status(
         ConflictKind::Stale | ConflictKind::Other => http::StatusCode::CONFLICT,
     }
 }
-

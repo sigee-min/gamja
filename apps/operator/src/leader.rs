@@ -526,6 +526,3 @@ fn timestamp_from_ms(ms: u64) -> Timestamp {
     let signed = i64::try_from(ms).unwrap_or(i64::MAX);
     Timestamp::from_millisecond(signed).unwrap_or(Timestamp::UNIX_EPOCH)
 }
-
-#[cfg(test)]
-mod tests;

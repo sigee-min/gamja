@@ -276,4 +276,3 @@ struct StripeCommitAcc<'a> {
     resolved: &'a mut [Option<ExtentPtr>],
     committed_ptrs: &'a mut Vec<(ExtentPtr, u64)>,
 }
-

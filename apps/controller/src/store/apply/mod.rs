@@ -337,4 +337,3 @@ fn apply_topology_command(
         _ => Err(ApplyRejection::invalid_arg("unexpected non-topology command").into()),
     }
 }
-

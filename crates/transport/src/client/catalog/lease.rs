@@ -503,4 +503,3 @@ fn ms_since(epoch_start: Instant, instant: Instant) -> u64 {
         .as_millis()
         .min(u64::MAX as u128) as u64
 }
-

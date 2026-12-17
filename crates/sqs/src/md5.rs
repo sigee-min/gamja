@@ -55,4 +55,3 @@ fn write_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(bytes);
 }
-

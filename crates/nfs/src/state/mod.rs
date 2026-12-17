@@ -200,4 +200,3 @@ impl State {
             .is_some_and(|c| self.recovery.contains(&c.identity))
     }
 }
-

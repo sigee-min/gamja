@@ -143,4 +143,3 @@ pub(crate) fn verify_leaf_structure(
     decoder.finish()?;
     Ok(all_inline)
 }
-

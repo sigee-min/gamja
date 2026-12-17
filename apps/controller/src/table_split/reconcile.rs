@@ -440,4 +440,3 @@ pub fn reconcile_all_table_splits(
         reconcile_table_split(consensus, table_id)
     })
 }
-

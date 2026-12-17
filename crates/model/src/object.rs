@@ -266,4 +266,3 @@ pub fn validate_meta(bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-

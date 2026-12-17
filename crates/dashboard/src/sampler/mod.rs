@@ -271,4 +271,3 @@ impl ConsoleUi for Dashboard {
         })
     }
 }
-

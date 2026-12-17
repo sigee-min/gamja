@@ -181,11 +181,9 @@ impl TableOwnerStateBackend {
             .into(),
         ))
     }
-
 }
 
 impl OwnerStateBackend for TableOwnerStateBackend {
-
     fn save_table_owner(&self, table: &str, owner: &str) -> Result<()> {
         self.put_record(KIND_TABLE_OWNER, table, owner.as_bytes())
     }
@@ -208,6 +206,4 @@ impl OwnerStateBackend for TableOwnerStateBackend {
         }
         Self::decode_volume_meta(&raw).map(Some)
     }
-
 }
-

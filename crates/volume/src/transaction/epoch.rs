@@ -476,6 +476,4 @@ impl ReadViewRegistry {
             self.shards[shard_idx].lock().views.remove(&pin.view_id);
         }
     }
-
 }
-

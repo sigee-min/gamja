@@ -630,4 +630,3 @@ pub(crate) fn lease<T>(request: &S3Request<T>) -> Option<Arc<dyn Send + Sync>> {
                 .and_then(|i| i.target.lease.clone())
         })
 }
-

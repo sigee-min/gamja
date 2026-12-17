@@ -93,4 +93,3 @@ impl<T: OpsTelemetryBackend + ?Sized> OpsTelemetryBackend for Arc<T> {
         (**self).erasure_summary()
     }
 }
-

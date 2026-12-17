@@ -227,4 +227,3 @@ impl ProjectionCatalogService {
         self.delete_bound(req, self.inspect(&req.projection_id)?.incarnation)
     }
 }
-

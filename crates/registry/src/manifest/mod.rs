@@ -150,4 +150,3 @@ fn validate_reference(reference: &str, method: &http::Method) -> Result<()> {
         },
     )
 }
-

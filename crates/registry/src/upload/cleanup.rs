@@ -309,4 +309,3 @@ pub(crate) fn expire_at(state: &State, entry: &str, now: u64) -> Result<()> {
     retire(state, &value.binding)?;
     Ok(())
 }
-

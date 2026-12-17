@@ -401,4 +401,3 @@ fn log_scrub_report(
         );
     }
 }
-

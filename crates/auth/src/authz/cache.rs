@@ -168,4 +168,3 @@ pub(crate) fn session_digest(
     }
     h.finalize().into()
 }
-

@@ -102,4 +102,3 @@ impl CustomRouteHandler for SqsRouteHandler {
         })
     }
 }
-

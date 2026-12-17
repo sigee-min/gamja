@@ -366,4 +366,3 @@ pub(crate) fn handle_drop_generation_table(
         dropped: true,
     })
 }
-

@@ -567,4 +567,3 @@ fn resolve_effective_path_depth(path: &Path, depth: usize, max_depth: usize) -> 
     }
     Ok(resolved)
 }
-

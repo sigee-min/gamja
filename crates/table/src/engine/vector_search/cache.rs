@@ -257,7 +257,6 @@ impl CachedSpfreshIndex {
             store_io::load_posting_list_codes_only(snap, slab, table_id, vidx_id, list_id)?;
         Ok(self.lists.insert_if_absent(list_id, Arc::new(loaded)))
     }
-
 }
 
 fn nlist_hint(pk_index: &HashMap<Vec<u8>, PkPostingIndex>) -> usize {
@@ -274,4 +273,3 @@ pub(crate) struct LoadedSearchList {
     pub(crate) is_cold: bool,
     pub(crate) cold_raw_chunks: HashMap<usize, bytes::Bytes>,
 }
-

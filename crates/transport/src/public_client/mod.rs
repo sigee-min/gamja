@@ -260,4 +260,3 @@ impl PublicClient {
         Err(PublicApiError::InvalidRequest("no request attempts"))
     }
 }
-

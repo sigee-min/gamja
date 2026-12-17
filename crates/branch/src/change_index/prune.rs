@@ -263,4 +263,3 @@ pub fn prune_unpinned_history(store: &Store, owner: PruneOwner) -> Result<usize>
         store.commit_kv_ops(keys, DEFAULT_KV_COMMIT_TIMEOUT)
     })
 }
-

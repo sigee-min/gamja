@@ -556,4 +556,3 @@ impl TelemetryRollupStore {
         Ok(spilled)
     }
 }
-

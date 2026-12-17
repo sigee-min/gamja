@@ -308,7 +308,6 @@ impl RequestLifecycle {
             _ => None,
         }
     }
-
 }
 
 /// Which [`model::Error::Conflict`] the filesystem port reported, decoded through the shared
@@ -470,4 +469,3 @@ impl Scope {
         Ok(())
     }
 }
-

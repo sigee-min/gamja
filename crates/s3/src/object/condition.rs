@@ -89,4 +89,3 @@ impl ObjectCondition {
             .map_err(map_err)
     }
 }
-

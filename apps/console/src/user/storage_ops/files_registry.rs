@@ -167,4 +167,3 @@ impl UserOpsService {
         Ok(serde_json::json!({ "ok": true }))
     }
 }
-

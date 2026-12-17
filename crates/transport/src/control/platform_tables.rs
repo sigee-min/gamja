@@ -151,4 +151,3 @@ impl TableIdAuthorityPort for ControllerClient {
         ))
     }
 }
-

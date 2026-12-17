@@ -336,4 +336,3 @@ fn ship_log(
         _ => PeerReplicateResult::Unavailable,
     }
 }
-

@@ -168,7 +168,6 @@ impl DenialEmitter {
             });
         }
     }
-
 }
 
 /// Bundled access-denial store and bounded async writer owned by [`crate::Authority`].

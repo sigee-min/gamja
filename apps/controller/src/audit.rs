@@ -165,4 +165,3 @@ pub fn verify_stored_audit_chain(
     }
     Ok(entries.len())
 }
-

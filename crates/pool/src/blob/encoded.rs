@@ -44,7 +44,6 @@ impl Payload {
             Self::SharedRaw(_) => 0,
         }
     }
-
 }
 
 pub(crate) struct Chunk {

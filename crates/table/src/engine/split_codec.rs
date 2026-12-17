@@ -312,4 +312,3 @@ pub(super) fn decode_split_snapshot(
         rows,
     })
 }
-

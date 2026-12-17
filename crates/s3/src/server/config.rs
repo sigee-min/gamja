@@ -180,4 +180,3 @@ pub(super) fn prepare_workspace(
     let quota = Arc::new(Quota::with_used(used, config.limits.max_spool_bytes)?);
     Ok((quota, tables))
 }
-

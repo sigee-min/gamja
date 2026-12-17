@@ -304,4 +304,3 @@ impl ReceiveAttemptTable {
         self.len.store(0, Ordering::Release);
     }
 }
-

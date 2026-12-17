@@ -130,4 +130,3 @@ pub fn tokenize_for_bm25(text: &str) -> (Vec<(u32, u32)>, u32) {
     pairs.sort_unstable_by_key(|&(tid, _)| tid);
     (pairs, total_tokens)
 }
-

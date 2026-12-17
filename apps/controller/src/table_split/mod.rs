@@ -611,4 +611,3 @@ fn build_replica_targets(agents: &[Arc<AgentRecord>]) -> Result<Vec<ReplicaTarge
     assign_unique_target_pools(&mut out)?;
     Ok(out)
 }
-

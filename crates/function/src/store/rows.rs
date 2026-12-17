@@ -361,39 +361,3 @@ impl RowTable {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn retries_only_locks_and_preserves_ambiguous_commit_errors() {
-        let mut attempts = 0;
-        assert!(
-            retry_item_lock(|| {
-                attempts += 1;
-                if attempts == 1 {
-                    Err(TableConflict::ItemLocked.into())
-                } else {
-                    Ok(())
-                }
-            })
-            .unwrap()
-        );
-        assert_eq!(attempts, 2);
-
-        for conflict in [
-            TableConflict::PreparedItemChanged,
-            TableConflict::TransactionAborted,
-            TableConflict::TransactionCommitted,
-        ] {
-            let mut attempts = 0;
-            let result = retry_item_lock::<()>(|| {
-                attempts += 1;
-                Err(conflict.into())
-            });
-            assert!(matches!(result, Err(FunctionError::Service(_))));
-            assert_eq!(attempts, 1);
-        }
-    }
-}

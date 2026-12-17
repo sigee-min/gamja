@@ -233,4 +233,3 @@ fn generate_and_persist_self_signed(
 
 #[cfg(test)]
 thread_local! { static NAME_INSERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-

@@ -242,4 +242,3 @@ fn next_row<R: PageRead + ?Sized>(
     }
     Ok(PendingRow::from_entry(entry, prefix, proven == Some(true)))
 }
-

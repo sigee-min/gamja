@@ -121,4 +121,3 @@ impl AtomicBlockPlan for Plan {
             .map_err(Error::Storage)
     }
 }
-

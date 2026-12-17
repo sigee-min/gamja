@@ -138,4 +138,3 @@ pub(crate) fn maybe_emit_cdc_tx(
     tx.put(&seq_key, &next_seq.to_be_bytes())?;
     Ok(true)
 }
-

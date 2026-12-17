@@ -393,4 +393,3 @@ impl ExtService for dyn ShieldRpcHandler {
         )
     }
 }
-

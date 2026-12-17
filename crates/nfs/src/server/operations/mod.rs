@@ -358,4 +358,3 @@ fn op_setclientid(input: &mut Decoder<'_>, context: &mut Context<'_>) -> OpResul
     out.fixed(&confirm);
     Ok(out)
 }
-

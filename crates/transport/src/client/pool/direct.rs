@@ -310,4 +310,3 @@ fn client_config_for(addr: SocketAddr, timeout: Duration, has_tls: bool) -> Clie
     cfg.timeout = timeout;
     cfg
 }
-

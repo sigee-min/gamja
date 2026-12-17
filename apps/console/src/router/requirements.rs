@@ -374,4 +374,3 @@ fn query_val<'a>(query: &'a str, key: &str) -> Option<&'a str> {
         (k == key && !v.is_empty()).then_some(v)
     })
 }
-

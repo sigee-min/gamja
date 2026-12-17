@@ -158,4 +158,3 @@ fn measure_share_container(
         updated_at_ms: latest_ms,
     }
 }
-

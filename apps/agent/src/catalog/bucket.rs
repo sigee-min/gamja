@@ -202,7 +202,6 @@ impl Catalog {
 }
 
 impl<'a> Buckets<'a> {
-
     pub(crate) fn with_services(mut self, tables: Arc<MicroStoreTableRouter>) -> Self {
         self.services = Some(BucketServices {
             tables,

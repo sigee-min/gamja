@@ -396,4 +396,3 @@ pub(super) fn rev_condition(rev: &[u8]) -> ConditionExpr {
         )]),
     }
 }
-

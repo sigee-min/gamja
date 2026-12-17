@@ -385,4 +385,3 @@ pub(super) fn is_expired(resolution: RollupResolution, bucket_start_ms: u64, now
         .checked_sub(resolution.ttl_ms())
         .is_some_and(|cutoff| bucket_start_ms <= cutoff)
 }
-

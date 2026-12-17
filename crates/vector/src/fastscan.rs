@@ -273,4 +273,3 @@ impl QueryLut4 {
         offset * self.sum_q + scale * sum_qk
     }
 }
-

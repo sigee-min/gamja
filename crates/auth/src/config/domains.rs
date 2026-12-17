@@ -219,4 +219,3 @@ pub(crate) fn secure_url(url: &url::Url, allow_loopback: bool) -> bool {
     }
     is_https
 }
-

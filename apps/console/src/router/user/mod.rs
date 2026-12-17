@@ -252,4 +252,3 @@ impl UserRouterState {
         Ok(json_response(&value)?)
     }
 }
-

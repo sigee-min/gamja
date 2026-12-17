@@ -379,4 +379,3 @@ pub(super) fn validate_split_key(range: &PartitionRange, split_key: &[u8]) -> Re
     }
     Ok(())
 }
-

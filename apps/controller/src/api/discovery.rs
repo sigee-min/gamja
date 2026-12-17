@@ -238,4 +238,3 @@ pub(super) fn handle_cluster_snapshot(state: &ApiState) -> ControllerHttpRespons
         captured_at_ms: now_ms,
     })
 }
-

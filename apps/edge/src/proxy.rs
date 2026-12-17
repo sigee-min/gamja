@@ -580,4 +580,3 @@ async fn write_simple_response(
     }
     Ok(())
 }
-

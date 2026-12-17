@@ -871,4 +871,3 @@ fn autorag_shard_key(req: &AutoRagRpcReq) -> Vec<u8> {
 pub fn unexpected_rpc_reply(expected: &'static str) -> Error {
     Error::Corruption(format!("unexpected RPC reply variant: expected {expected}").into())
 }
-

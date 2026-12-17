@@ -279,4 +279,3 @@ async fn gate_delegated_request<B>(
     }
     Ok((Some(auth), branch))
 }
-

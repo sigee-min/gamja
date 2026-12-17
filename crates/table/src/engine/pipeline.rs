@@ -580,4 +580,3 @@ impl contracts::branch::TableMergePort for TableEngine {
         })
     }
 }
-

@@ -255,4 +255,3 @@ impl ConsoleHttpHandler {
         Ok(response)
     }
 }
-

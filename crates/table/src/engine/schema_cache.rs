@@ -311,7 +311,6 @@ impl SchemaCatalog {
             Error::NotFound
         })
     }
-
 }
 
 const TABLE_DIRECTORY_TAG: &[u8] = b"tables/";
@@ -561,4 +560,3 @@ impl TableEngine {
         })
     }
 }
-

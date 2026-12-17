@@ -219,4 +219,3 @@ pub(crate) fn validate_copy_source(bucket: &str, key: &str) -> S3Result<()> {
     }
     Ok(())
 }
-

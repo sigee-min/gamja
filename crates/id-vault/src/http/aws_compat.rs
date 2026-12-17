@@ -434,4 +434,3 @@ fn xml_error_resp(err: &Error) -> Response<Full<Bytes>> {
         format_sts_error_xml(code, &err.to_string()),
     )
 }
-

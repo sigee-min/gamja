@@ -288,4 +288,3 @@ async fn connect_any(addrs: &[SocketAddr]) -> std::result::Result<TcpStream, Htt
         None => "TCP connect failed: no addresses".to_owned(),
     }))
 }
-

@@ -32,4 +32,3 @@ pub fn placement_policy_from_record(record: &PlacementPolicyRecord) -> Result<Pl
         ..PlacementPolicy::default()
     })
 }
-

@@ -663,4 +663,3 @@ pub(crate) fn random(bytes: usize) -> Result<String> {
 pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
     model::crypto::sha256(bytes)
 }
-

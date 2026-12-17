@@ -255,4 +255,3 @@ impl Write for Output<'_> {
         Ok(())
     }
 }
-

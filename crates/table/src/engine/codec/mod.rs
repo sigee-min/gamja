@@ -598,4 +598,3 @@ pub fn decode_raw_or_slab<'a>(slab: &dyn SlabPort, raw: &'a [u8]) -> Result<RawO
 pub(crate) fn decode_raw_or_slab_tx<'a>(tx: &TableWriteTx, raw: &'a [u8]) -> Result<RawOrSlab<'a>> {
     decode_raw_or_slab(tx.slab_port(), raw)
 }
-

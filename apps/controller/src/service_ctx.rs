@@ -85,4 +85,3 @@ pub(crate) fn build_ok_audit(
         detail,
     }
 }
-

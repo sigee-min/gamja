@@ -159,4 +159,3 @@ impl Files {
         Ok(restore_patch_xml(changes, statuses))
     }
 }
-

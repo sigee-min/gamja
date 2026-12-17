@@ -366,4 +366,3 @@ pub(crate) fn build_agent_client_with_timeout(
 ) -> Result<AgentClient> {
     consensus.peer_pool().agent_client(rpc_addr, timeout)
 }
-

@@ -416,4 +416,3 @@ static GLOBAL_FANOUT_POOL: OnceLock<FanoutPool> = OnceLock::new();
 pub fn global_fanout_pool() -> &'static FanoutPool {
     GLOBAL_FANOUT_POOL.get_or_init(|| FanoutPool::new(resolve_default_worker_count()))
 }
-

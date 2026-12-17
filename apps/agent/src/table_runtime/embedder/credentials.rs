@@ -98,6 +98,4 @@ impl EmbeddingSecrets {
         }
         Ok(token)
     }
-
 }
-

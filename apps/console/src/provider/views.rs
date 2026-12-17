@@ -449,4 +449,3 @@ fn build_replica_group_view(
         sub_quorum_fail_closed: g.sub_quorum_fail_closed,
     }
 }
-

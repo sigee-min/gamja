@@ -241,4 +241,3 @@ fn metadata_storage_class(meta: Option<&ObjectMeta>) -> IlmStorageClass {
         IlmStorageClass::Hot
     }
 }
-

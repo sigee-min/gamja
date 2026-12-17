@@ -128,4 +128,3 @@ pub(super) struct PrincipalUnquarantinedPayload<'a> {
 pub(super) fn encode_event_data<T: Serialize>(payload: &T) -> model::Result<serde_json::Value> {
     serde_json::to_value(payload).map_err(model::Error::backend)
 }
-

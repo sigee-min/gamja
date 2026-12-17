@@ -376,4 +376,3 @@ impl StsSessionCache {
         self.role_epochs.store(Arc::new(HashMap::new()));
     }
 }
-

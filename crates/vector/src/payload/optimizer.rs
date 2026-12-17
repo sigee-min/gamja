@@ -117,4 +117,3 @@ fn plan_matches(matches: DocIdSet, total_docs: usize, config: OptimizerConfig) -
         matches: normalized_matches,
     }
 }
-

@@ -416,4 +416,3 @@ impl Directory for Catalog {
         Ok(())
     }
 }
-

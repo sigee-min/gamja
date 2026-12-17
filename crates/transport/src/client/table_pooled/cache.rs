@@ -212,4 +212,3 @@ impl TableDirectoryCache {
         self.schema_ids_by_name.clear();
     }
 }
-

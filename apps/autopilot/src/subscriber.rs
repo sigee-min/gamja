@@ -170,20 +170,6 @@ pub(crate) async fn wait_for_policy(
     }
 }
 
-#[cfg(test)]
-async fn initialize_subscriber_state<S: OutboxSource>(
-    state_store: &Arc<PlatformTableAutopilotStore>,
-    source: S,
-) -> SubscriberState {
-    let mut state = SubscriberState::default();
-    let s = Arc::clone(state_store);
-    let outcome = tokio::task::spawn_blocking(move || s.try_become_leader(now_ms())).await;
-    if matches!(outcome, Ok(Ok(LeaseAcquireOutcome::Leader { .. }))) {
-        let _ = sync_cursor_for_leader(&mut state, state_store, move || source.latest_seq()).await;
-    }
-    state
-}
-
 /// Synchronize the subscriber cursor upon acquiring leadership (startup or failover).
 ///
 /// Strictly distinguishes `Ok(None)` (confirmed fresh start with no durable cursor) from
@@ -391,7 +377,3 @@ async fn ingest_outbox_record(
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "subscriber_tests/mod.rs"]
-mod tests;

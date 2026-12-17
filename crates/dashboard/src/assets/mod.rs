@@ -61,4 +61,3 @@ pub fn get_admin_asset(path: &str) -> Option<ConsoleAsset> {
     }
     get_shared_asset(path).or_else(|| get_admin_dist_asset(path))
 }
-

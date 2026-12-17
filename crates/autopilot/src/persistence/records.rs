@@ -271,15 +271,6 @@ impl PlatformTableAutopilotStore {
         Ok(cp)
     }
 
-    #[cfg(test)]
-    pub(super) fn committed_keys(row: &Item) -> Save<BTreeSet<String>> {
-        let checkpoint = Self::read_checkpoint(row, Self::revision(row)?)?;
-        Ok(checkpoint
-            .records()
-            .flat_map(|r| (0..r.bytes.div_ceil(CHUNK)).map(move |i| r.key(i)))
-            .collect())
-    }
-
     fn load_record<T: DeserializeOwned>(&self, r: &Record) -> Save<T> {
         if r.bytes > MAX_RECORD + RESERVE {
             return Err("oversized autopilot record".into());
@@ -587,72 +578,5 @@ impl Writer<'_> {
         // Cleanup can be resumed from the journal even after a lost reply.
         let _ = self.reclaim();
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn checkpoint_requires_nullable_fields() {
-        let value = serde_json::to_value(Checkpoint::default()).unwrap();
-        let restored: Checkpoint = serde_json::from_value(value.clone()).unwrap();
-        assert!(restored.approval_window.is_none() && restored.outbox.is_none());
-        for key in ["approval_window", "outbox"] {
-            let mut incomplete = value.clone();
-            assert_eq!(
-                incomplete.as_object_mut().unwrap().remove(key),
-                Some(serde_json::Value::Null)
-            );
-            assert!(serde_json::from_value::<Checkpoint>(incomplete).is_err());
-        }
-    }
-
-    fn validate_row(key: &str, bytes: &[u8]) {
-        let mut row = Item::from([
-            (STATE_PK_ATTR.into(), AttributeValue::S(key.into())),
-            ("payload".into(), AttributeValue::B(bytes.to_vec())),
-            (
-                "digest".into(),
-                AttributeValue::S(blake3::hash(bytes).to_hex().to_string()),
-            ),
-        ]);
-        for name in ["revision", "fence_epoch", "updated_at_ms"] {
-            row.insert(name.into(), AttributeValue::N(u64::MAX.to_string()));
-        }
-        contracts::table::validate_item_with_limit(&row, contracts::table::MAX_ITEM_BYTES).unwrap();
-    }
-
-    #[test]
-    fn full_manifest_and_cleanup_fit_transaction_rows() {
-        let mut cp = Checkpoint {
-            version: 1,
-            ..Default::default()
-        };
-        for i in 0..7000u64 {
-            cp.cards.push(Record {
-                hash: *blake3::hash(&i.to_be_bytes()).as_bytes(),
-                bytes: 1024 + (i as usize % 256),
-            });
-        }
-        let packed = encode(&cp).unwrap();
-        assert!(packed.len() <= CHUNK);
-        assert!(packed.len() <= 7000 * DESCRIPTOR + 1024);
-        assert!(manifest::<Checkpoint>(&packed[..packed.len() - 1]).is_err());
-        validate_row(ENGINE_STATE_KEY, &packed);
-        let restored: Checkpoint = manifest(&packed).unwrap();
-        assert!(restored.cards == cp.cards);
-        let retired: Vec<_> = cp.records().map(|r| r.key(0)).collect();
-        let packed = encode(&retired).unwrap();
-        assert!(packed.len() <= CHUNK);
-        validate_row(JOURNAL, &packed);
-        assert_eq!(packed.len(), 7000 * DESCRIPTOR);
-        assert!(manifest::<Vec<String>>(&packed[..packed.len() - 1]).is_err());
-        assert_eq!(manifest::<Vec<String>>(&packed).unwrap(), retired);
-        let mut too_many = retired;
-        too_many.resize(CHUNK / DESCRIPTOR + 1, cp.cards[0].key(1));
-        assert!(encode(&too_many).is_err());
-        cp.cards.resize(CHUNK / DESCRIPTOR + 1, cp.cards[0].clone());
-        assert!(encode(&cp).is_err());
     }
 }

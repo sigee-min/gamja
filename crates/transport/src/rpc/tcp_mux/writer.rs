@@ -176,4 +176,3 @@ fn try_consume_frame_credit_nonblocking(frame: &FrameParts, credit_gate: &Credit
         || payload_len == 0
         || credit_gate.try_consume_send_credit(payload_len)
 }
-

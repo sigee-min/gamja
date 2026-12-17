@@ -447,4 +447,3 @@ impl Admission {
         Ok(())
     }
 }
-

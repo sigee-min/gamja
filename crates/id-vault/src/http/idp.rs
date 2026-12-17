@@ -546,4 +546,3 @@ async fn handle_test_email(svc: &IdVaultService, tenant: &str, v: &Value) -> Res
 fn query_param(query: &str, name: &str) -> Option<String> {
     parse_form_urlencoded(query.as_bytes()).remove(name)
 }
-

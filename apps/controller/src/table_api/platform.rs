@@ -34,4 +34,3 @@ pub(super) fn require_table_schema_peer(
         other => error_response(other),
     })
 }
-

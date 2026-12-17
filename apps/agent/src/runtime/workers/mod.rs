@@ -320,4 +320,3 @@ fn local_epoch_view(
     *seen_revision = view.revision;
     Some(view)
 }
-

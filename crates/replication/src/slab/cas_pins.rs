@@ -104,7 +104,6 @@ impl BasePinTable {
     pub(super) fn slab_pinned(&self, slab_id: SlabId) -> bool {
         self.state.lock().pinned_slabs.contains_key(&slab_id)
     }
-
 }
 
 /// RAII guard holding in-memory base pins across physical shard append and `MetaWal` publication.

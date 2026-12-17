@@ -47,4 +47,3 @@ impl PayloadS3Pointer {
         }
     }
 }
-

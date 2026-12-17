@@ -22,9 +22,7 @@ impl<V: Clone> HotCache<V> {
                 CachePadded::new(RwLock::new(ClockCache::with_capacity_hint(budget, hint)))
             })
             .collect();
-        Self {
-            shards,
-        }
+        Self { shards }
     }
 
     fn index(&self, id: u32) -> usize {
@@ -72,4 +70,3 @@ impl<V: Clone> HotCache<V> {
         }
     }
 }
-

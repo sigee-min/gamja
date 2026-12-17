@@ -293,4 +293,3 @@ pub fn decode_cell_record(bytes: &[u8]) -> Result<CellKvRecord> {
     serde_json::from_slice(payload)
         .map_err(|e| Error::Corruption(format!("corrupt sqs cell record: {e}").into()))
 }
-

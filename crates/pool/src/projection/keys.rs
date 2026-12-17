@@ -624,4 +624,3 @@ pub(super) fn check_mount(snapshot: &volume::Snapshot, record: &ProjectionRef) -
     }
     check_origin(snapshot, &record.mode, pin.as_ref())
 }
-

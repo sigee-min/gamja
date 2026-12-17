@@ -393,4 +393,3 @@ pub(crate) fn approve_store_backings(store: &Store) -> Result<()> {
     })?;
     store.approve_backings(&backings)
 }
-

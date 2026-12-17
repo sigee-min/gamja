@@ -286,4 +286,3 @@ pub(super) fn capacity_error(e: &Error) -> bool {
         _ => false,
     }
 }
-

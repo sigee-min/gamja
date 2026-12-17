@@ -500,4 +500,3 @@ fn timeout_response(req_id: RequestId) -> http::Response<Body> {
         req_id,
     )
 }
-

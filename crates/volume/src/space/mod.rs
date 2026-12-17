@@ -190,4 +190,3 @@ impl BankCache {
         Ok(total)
     }
 }
-

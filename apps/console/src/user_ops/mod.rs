@@ -197,4 +197,3 @@ impl UserOpsService {
         crate::shared::auth_gate::authorize_batch(&self.authority, auth, checks).await
     }
 }
-

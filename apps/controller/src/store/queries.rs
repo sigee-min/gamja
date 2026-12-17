@@ -652,4 +652,3 @@ impl ControllerStore {
         (snap.topology.default_policy(), named)
     }
 }
-

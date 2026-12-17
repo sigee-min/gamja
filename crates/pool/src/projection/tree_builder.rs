@@ -62,7 +62,6 @@ impl BuiltTree {
             out.push_str(seg);
         }
     }
-
 }
 
 pub(super) enum KvValue {

@@ -195,7 +195,6 @@ impl CanonicalRequestPrefix {
         request: SigV4Request<'_>,
         signed_headers: &[&str],
     ) -> Result<Self, SigV4Error> {
-
         let grouped = CanonicalHeaders::from_signed(request.headers, signed_headers)?;
         let mut hasher = Sha256::new();
         hasher.update(request.method.as_bytes());

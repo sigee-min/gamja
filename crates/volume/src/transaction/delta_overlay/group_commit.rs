@@ -321,7 +321,6 @@ impl GroupCommitter {
             })?;
         }
     }
-
 }
 
 struct LeaderGuard<'a> {
@@ -374,4 +373,3 @@ impl Drop for LeaderGuard<'_> {
         }
     }
 }
-

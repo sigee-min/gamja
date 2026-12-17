@@ -478,4 +478,3 @@ pub(super) fn list_uploads_output(page: ListUploadsPage) -> S3Response<ListMulti
         ..Default::default()
     })
 }
-

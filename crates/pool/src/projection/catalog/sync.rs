@@ -516,4 +516,3 @@ impl ProjectionStore {
         Ok(())
     }
 }
-

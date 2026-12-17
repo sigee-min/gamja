@@ -742,4 +742,3 @@ pub(crate) fn meta_to_json(meta: &SecretMeta) -> Value {
     }
     out
 }
-

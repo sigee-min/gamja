@@ -524,4 +524,3 @@ fn validated_user_put(
         condition: req.condition,
     })
 }
-

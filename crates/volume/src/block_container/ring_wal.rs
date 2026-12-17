@@ -509,4 +509,3 @@ impl RingWal {
         self.bounds.offset + RING_DATA_OFFSET + data_rel
     }
 }
-

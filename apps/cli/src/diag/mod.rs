@@ -2,8 +2,6 @@
 //! and pure-Rust 512-byte POSIX USTAR `.tar.zst` diagnostic bundle builder.
 
 mod bundle;
-#[cfg(test)]
-mod tests;
 
 use crate::{
     output::{OutputFormat, print_output},

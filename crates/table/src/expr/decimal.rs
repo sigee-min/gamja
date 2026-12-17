@@ -84,4 +84,3 @@ fn sub_unsigned(a: &[u8], b: &[u8]) -> Vec<u8> {
     out.reverse();
     out
 }
-

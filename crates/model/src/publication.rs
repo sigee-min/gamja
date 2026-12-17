@@ -199,4 +199,3 @@ pub fn decode_publication_result(bytes: &[u8]) -> Result<ObjectInfo> {
     }
     Ok(object)
 }
-

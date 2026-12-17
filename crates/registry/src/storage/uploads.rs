@@ -498,4 +498,3 @@ pub(crate) fn remove_settled_upload(state: &State, expected: &Upload) -> Result<
     ])?;
     Ok(())
 }
-

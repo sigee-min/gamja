@@ -206,4 +206,3 @@ impl AgentAdmin for AgentAdminService {
         self.device_op_inner(request)
     }
 }
-

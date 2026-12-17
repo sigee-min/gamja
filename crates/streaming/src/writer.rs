@@ -61,4 +61,3 @@ impl Write for Writer {
         Ok(())
     }
 }
-

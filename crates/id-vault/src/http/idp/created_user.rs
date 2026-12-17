@@ -31,4 +31,3 @@ pub(super) fn public_view(user: &UserRecord) -> CreatedUser<'_> {
         updated_at_ms: user.updated_at_ms,
     }
 }
-

@@ -498,4 +498,3 @@ fn body_collect_error_response(err: BodyCollectError) -> Response<Full<Bytes>> {
         &json!({ "__type": code, "message": message, "error": message }),
     )
 }
-

@@ -97,4 +97,3 @@ pub(super) fn response(body: BoxBody) -> Response<BoxBody> {
         body,
     )
 }
-

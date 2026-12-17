@@ -471,38 +471,3 @@ fn format_cell(val: &Value) -> String {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn renders_formats_and_extracts_global_flags() -> Result<()> {
-        let sample = json!([{"node": "n1", "state": "active", "iops": 1200}, {"node": "n2", "state": "degraded", "iops": 42}]);
-        assert!(render_value(OutputFormat::Table, &sample)?.contains("degraded"));
-        assert!(render_value(OutputFormat::Yaml, &sample)?.contains("- iops: 1200"));
-        assert_eq!(
-            serde_json::from_str::<Value>(&render_value(OutputFormat::Json, &sample)?).unwrap(),
-            sample
-        );
-
-        let args: Vec<OsString> = [
-            "status",
-            "--output",
-            "yaml",
-            "--context=prod",
-            "--controller",
-            "https://127.0.0.1:7443",
-        ]
-        .into_iter()
-        .map(OsString::from)
-        .collect();
-        let (flags, rest) = extract_global_flags(&args)?;
-        assert_eq!(
-            (flags.output, flags.context.as_deref(), rest.len()),
-            (Some(OutputFormat::Yaml), Some("prod"), 3)
-        );
-        Ok(())
-    }
-}

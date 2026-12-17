@@ -293,4 +293,3 @@ impl TablePort for Plan {
         Err(invalid())
     }
 }
-

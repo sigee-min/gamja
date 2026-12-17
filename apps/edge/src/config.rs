@@ -591,4 +591,3 @@ fn parse_cidr_list(name: &str, raw: &str) -> Result<Vec<IpNet>> {
     }
     Ok(out)
 }
-

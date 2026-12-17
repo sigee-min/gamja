@@ -159,4 +159,3 @@ fn emit_table_ptr(sink: &mut dyn ExtentRootSink, ptr: ExtentPtr) -> Result<()> {
         ptr,
     })
 }
-

@@ -326,9 +326,7 @@ impl MicroStoreBranchRouter {
     }
 
     fn locate(&self, branch_id: &BranchId) -> Result<Option<(Arc<MicroStoreShard>, BranchRef)>> {
-        let read = |shard: &MicroStoreShard| {
-            shard.branch_store().get_branch(branch_id)
-        };
+        let read = |shard: &MicroStoreShard| shard.branch_store().get_branch(branch_id);
         let mut stale = None;
         if let Some(cached_id) = self.branch_shards.get(branch_id.as_str())
             && let Some(shard) = self.router.shard_by_id(cached_id)
@@ -619,4 +617,3 @@ fn parse_dataset_name(name: &str) -> Option<DatasetId> {
     let rest = name.strip_prefix("dataset-")?;
     rest.parse::<u64>().ok().map(DatasetId)
 }
-

@@ -503,4 +503,3 @@ fn clone_s3_error(err: &s3s::S3Error) -> s3s::S3Error {
         None => s3s::S3Error::new(code),
     }
 }
-

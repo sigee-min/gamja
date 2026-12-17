@@ -202,4 +202,3 @@ impl<A: ServerApp + Send + Sync + 'static> Service for BoundProxyService<A> {
         Some(vec![self.bind_addr.to_string()])
     }
 }
-

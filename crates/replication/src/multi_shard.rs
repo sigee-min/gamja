@@ -153,4 +153,3 @@ impl QuorumReplica for MultiShardQuorumReplica {
         self.applier_for(request.group)?.fetch_log(request)
     }
 }
-

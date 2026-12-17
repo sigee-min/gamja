@@ -121,4 +121,3 @@ pub fn tcp_upstream_connector(slot: &ClusterTlsSlot) -> TlsConnector {
     cfg.alpn_protocols.clear();
     TlsConnector::from(Arc::new(cfg))
 }
-

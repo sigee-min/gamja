@@ -567,4 +567,3 @@ fn error(operation: &'static str, error: model::Error) -> NfsError {
         other => NfsError::from_operation(operation, other),
     }
 }
-

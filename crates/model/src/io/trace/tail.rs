@@ -161,4 +161,3 @@ fn emit(capture: &Capture) {
     }
     let _ = writer.flush();
 }
-

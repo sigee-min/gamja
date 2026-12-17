@@ -218,4 +218,3 @@ pub(crate) fn volume_arn(rec: &ResolvedVolume) -> String {
         .unwrap_or("root");
     format!("arn:gamja:volumes::{ns}:volume/{}", rec.volume.id)
 }
-

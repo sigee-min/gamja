@@ -467,4 +467,3 @@ fn encode_for_batch(
         encoded,
     })
 }
-

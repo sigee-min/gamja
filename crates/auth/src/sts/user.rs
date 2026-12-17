@@ -396,4 +396,3 @@ fn resolve_user_session_name(requested: Option<&str>, principal: &str) -> Result
         }
     }
 }
-

@@ -241,4 +241,3 @@ fn registry_repo_access(ctx: &UsageCollectContext<'_>, repo: &str) -> (bool, boo
         (grants.push && role("push")) || (grants.delete && role("delete")),
     )
 }
-

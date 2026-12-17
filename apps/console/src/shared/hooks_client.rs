@@ -233,4 +233,3 @@ impl HooksClient {
         self.backend.replay_hook_dlq(entry_id).await
     }
 }
-

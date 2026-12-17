@@ -449,4 +449,3 @@ pub(crate) fn put_image(
         },
     })
 }
-

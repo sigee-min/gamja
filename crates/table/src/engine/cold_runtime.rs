@@ -440,4 +440,3 @@ fn seed_cold_index_bytes(store: &Store, slab: &dyn SlabPort) -> Result<SeedColdR
     })?;
     Ok((entries, failed, first_err))
 }
-

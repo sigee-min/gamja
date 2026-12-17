@@ -281,4 +281,3 @@ pub(super) struct ScimPatchOp {
 fn default_active() -> bool {
     true
 }
-

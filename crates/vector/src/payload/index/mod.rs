@@ -204,5 +204,4 @@ impl PayloadIndex {
     pub fn total_docs(&self) -> usize {
         self.live_docs.len()
     }
-
 }

@@ -215,7 +215,6 @@ impl ConsensusExecutor {
             let _ = worker.shutdown();
         }
     }
-
 }
 
 impl Drop for ConsensusExecutor {
@@ -244,4 +243,3 @@ fn progress_worker_loop(shared: &ProgressShared) {
         }
     }
 }
-

@@ -143,4 +143,3 @@ impl ColdVectorManifest {
         Ok(epoch)
     }
 }
-

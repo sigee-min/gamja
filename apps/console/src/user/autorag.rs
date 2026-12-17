@@ -215,4 +215,3 @@ impl UserOpsService {
         Ok(self.catalogs.autorag.replay_dlq(status.policy, entry_id)?)
     }
 }
-

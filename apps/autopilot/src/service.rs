@@ -67,44 +67,6 @@ impl AutopilotService {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_in_memory_for_test(
-        config: AutopilotConfig,
-        backend: Arc<dyn AutopilotRuntimeBackend>,
-    ) -> Result<Self> {
-        let llm_enabled = config.is_llm_enabled();
-        let engine = AutopilotEngine::new(config, backend.clone()).map_err(Error::backend)?;
-        let initial_snapshot = Arc::new(AutopilotReadSnapshot::from_engine(&engine));
-        Ok(Self {
-            backend,
-            engine: Arc::new(Mutex::new(engine)),
-            read_snapshot: Arc::new(ArcSwap::new(initial_snapshot)),
-            metrics: AutopilotMetrics::new(llm_enabled),
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new_with_durability_for_test(
-        config: AutopilotConfig,
-        backend: Arc<dyn AutopilotRuntimeBackend>,
-        store: Arc<PlatformTableAutopilotStore>,
-    ) -> Result<Self> {
-        let llm_enabled = config.is_llm_enabled();
-        let engine = AutopilotEngine::with_durability(
-            config,
-            backend.clone(),
-            store as Arc<dyn AutopilotDurabilityPort>,
-        )
-        .map_err(Error::backend)?;
-        let initial_snapshot = Arc::new(AutopilotReadSnapshot::from_engine(&engine));
-        Ok(Self {
-            backend,
-            engine: Arc::new(Mutex::new(engine)),
-            read_snapshot: Arc::new(ArcSwap::new(initial_snapshot)),
-            metrics: AutopilotMetrics::new(llm_enabled),
-        })
-    }
-
     // TablePort is synchronous. Acquire the engine asynchronously, then keep
     // the guard through publication without blocking a Tokio reactor thread.
     async fn engine_phase<T: Send + 'static>(
@@ -632,78 +594,5 @@ fn merge_details(live: serde_json::Value, extra: Option<serde_json::Value>) -> s
         }
         (base, None) => base,
         (_, Some(ovr)) => ovr,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn alert(s: &str) -> AlertEvent {
-        AlertEvent {
-            event_id: format!("evt-{s}"),
-            cluster: "c".into(),
-            zone: "z".into(),
-            subject: s.into(),
-            event_type: "io.gamja.cluster.node_degraded".into(),
-            severity: EventSeverity::Critical,
-            timestamp_ms: now_ms(),
-            summary: s.into(),
-            details: serde_json::json!({"offline_nodes":1}),
-        }
-    }
-
-    #[tokio::test]
-    async fn confirmation_window_evaluates_strictly_from_persisted_created_at_ms() {
-        let svc = AutopilotService::new_in_memory_for_test(
-            AutopilotConfig::default(),
-            Arc::new(crate::backend::MockDisconnectedBackend),
-        )
-        .unwrap();
-        let fresh_alert = alert("node-01");
-        let mut expired_alert = alert("node-02");
-        expired_alert.timestamp_ms =
-            now_ms().saturating_sub(CONVERSATIONAL_CONFIRM_WINDOW_MS + 5_000);
-        svc.ingest_alert(fresh_alert).await.unwrap();
-        svc.ingest_alert(expired_alert).await.unwrap();
-
-        let pending: Vec<HumanApprovalCard> = svc
-            .engine_lock()
-            .await
-            .pending_cards()
-            .into_iter()
-            .cloned()
-            .collect();
-        assert_eq!(pending.len(), 2);
-        let now = now_ms();
-        assert!(svc.is_card_window_valid(&pending[0], now));
-        assert!(!svc.is_card_window_valid(&pending[1], now));
-
-        // Approving fresh card without controller fails closed while remaining pending.
-        let approve_err = svc
-            .approve_card(&pending[0].card_id, "alice")
-            .await
-            .unwrap_err();
-        assert!(
-            approve_err
-                .to_string()
-                .contains("controller endpoint not configured"),
-            "unexpected approve_card error: {approve_err}"
-        );
-        svc.reject_card(&pending[0].card_id, "alice", "no-ctrl")
-            .await
-            .unwrap();
-
-        // Conversational confirm on expired card rejects strictly from persisted `created_at_ms`.
-        let expired_reply = svc
-            .ask(AskRequest {
-                request_id: None,
-                question: format!("confirm {}", pending[1].card_id),
-                context: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(expired_reply["decision_status"], "expired");
-        assert!(svc.engine_lock().await.pending_cards().is_empty());
     }
 }

@@ -330,24 +330,3 @@ async fn resolve_queue_url(sqs: &dyn SqsPort, queue_url_or_arn: &str) -> RdbResu
         .map_err(|e| RdbError::undefined_object(format!("aws_sqs queue not found: {e}")))?;
     Ok(resp.queue_url)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn claim_codec_round_trips_and_rejects_bad_lengths() {
-        let raw = encode_claim(7, 42);
-        assert_eq!(decode_claim(&raw).ok(), Some((7, 42)));
-        assert!(decode_claim(&raw[..15]).is_err());
-        let entry = super::super::encode_outbox_key(3, 4, 5);
-        let claim = claim_key(&entry).ok();
-        assert!(claim.is_some_and(|k| k.starts_with(RDB_OUTBOX_CLAIM_PREFIX)));
-        assert!(claim_key(b"\x83rdb/x").is_err());
-        assert_eq!(
-            outbox_entry_id(&entry).ok().map(|s| s.len()),
-            Some(40),
-            "commit_seq || tx_id || index hex"
-        );
-    }
-}

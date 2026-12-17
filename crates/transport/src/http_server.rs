@@ -60,4 +60,3 @@ pub async fn wait_for_shutdown_signal(stop: &mut watch::Receiver<bool>) {
         }
     }
 }
-

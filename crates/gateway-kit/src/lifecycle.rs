@@ -577,4 +577,3 @@ impl GatewayLifecycle {
         drain_async_gateway(self.drain, |deadline| quiesce(deadline, authority)).await
     }
 }
-

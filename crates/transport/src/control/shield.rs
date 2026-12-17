@@ -218,4 +218,3 @@ ctrl_json_methods! {
     validated shield_restore_worm(RestoreWormRequest) => OpsShieldWormRestore -> RestoreWormReply;
     validated shield_quarantine(QuarantineRequest) => OpsShieldQuarantine -> QuarantinedPrincipal;
 }
-

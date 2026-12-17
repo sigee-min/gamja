@@ -612,4 +612,3 @@ fn process_rss_bytes() -> Option<u64> {
 fn process_rss_bytes() -> Option<u64> {
     None
 }
-

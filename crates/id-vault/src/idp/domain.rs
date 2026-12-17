@@ -41,4 +41,3 @@ pub fn is_email_allowed(email: &str, allowed_domains: &[String]) -> Result<bool>
     }
     Ok(false)
 }
-

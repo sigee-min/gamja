@@ -428,4 +428,3 @@ fn set_difference<'a, T: Clone, K: Eq + Hash>(
     }
     Ok((!result.is_empty()).then_some(result))
 }
-

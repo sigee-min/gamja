@@ -328,4 +328,3 @@ pub(super) fn build_allow_id(
         true
     }))
 }
-

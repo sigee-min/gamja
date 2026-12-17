@@ -171,4 +171,3 @@ fn committed_body_generation(
         _ => Ok(None),
     }
 }
-

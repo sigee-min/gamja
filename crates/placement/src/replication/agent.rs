@@ -153,4 +153,3 @@ pub fn assign_unique_target_pools(targets: &mut [ReplicaTarget]) -> Result<()> {
     }
     Ok(())
 }
-

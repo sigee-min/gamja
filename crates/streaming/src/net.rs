@@ -74,4 +74,3 @@ pub async fn accept_resilient(listener: &TcpListener) -> (TcpStream, SocketAddr)
         }
     }
 }
-

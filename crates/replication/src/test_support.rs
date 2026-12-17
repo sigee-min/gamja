@@ -144,7 +144,6 @@ pub(crate) fn dummy_batch(
     }
 }
 
-
 /// Real embedded `volume::journal::approval` port backed by an on-disk [`Store`].
 pub(crate) struct RealJournalPort {
     exec: Executor<(), (), 16>,

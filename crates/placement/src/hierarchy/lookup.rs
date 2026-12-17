@@ -403,4 +403,3 @@ impl HierarchicalTree {
         best_idx
     }
 }
-

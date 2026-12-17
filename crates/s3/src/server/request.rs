@@ -205,4 +205,3 @@ pub(super) async fn storage_slot() -> S3Result<Option<Credit>> {
     }
     Ok(Some(credit.observe(trace.as_ref())))
 }
-

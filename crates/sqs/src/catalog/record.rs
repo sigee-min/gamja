@@ -506,4 +506,3 @@ fn attr_bool(item: &Item, k: &str) -> SqsResult<bool> {
         _ => Err(SqsError::internal(format!("invalid boolean attr {k}"))),
     }
 }
-

@@ -17,4 +17,3 @@ pub(super) fn decode_inode_id(bytes: &[u8]) -> Result<u64> {
     model::binary::read_u64_be(bytes)
         .map_err(|_| Error::Corruption("invalid projected inode id".into()))
 }
-

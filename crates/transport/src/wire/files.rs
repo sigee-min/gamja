@@ -303,4 +303,3 @@ pub(crate) fn decode_files_stream_error(frame: &[u8]) -> Result<FilesError> {
     }
     Ok(error)
 }
-

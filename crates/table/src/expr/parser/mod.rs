@@ -242,4 +242,3 @@ fn is_reserved_clause_keyword(ident: &str) -> bool {
         || ident.eq_ignore_ascii_case("ADD")
         || ident.eq_ignore_ascii_case("DELETE")
 }
-

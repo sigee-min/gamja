@@ -307,4 +307,3 @@ impl PeerTrack {
             .store(!peer_unreachable(error), Ordering::Release);
     }
 }
-

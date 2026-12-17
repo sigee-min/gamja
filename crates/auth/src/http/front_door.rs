@@ -301,4 +301,3 @@ pub fn host_port(value: &str, default_port: u16) -> Option<(String, u16)> {
         .map_or_else(|_| host.to_ascii_lowercase(), |ip| ip.to_string());
     Some((host, port))
 }
-

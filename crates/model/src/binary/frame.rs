@@ -194,4 +194,3 @@ pub fn scan<'a>(
         next_offset: frame_end as u64,
     })
 }
-

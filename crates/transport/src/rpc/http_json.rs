@@ -237,4 +237,3 @@ pub fn gateway_error_response(err: &Error) -> Response<BoxHttpBody> {
     let status = err.http_status();
     text_response(status, gateway_error_message(status))
 }
-

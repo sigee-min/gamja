@@ -158,4 +158,3 @@ pub(super) fn random_election_timeout(config: &ControllerConfig) -> Duration {
         config.election_timeout_max_ms,
     )
 }
-

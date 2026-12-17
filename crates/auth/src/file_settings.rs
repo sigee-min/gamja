@@ -393,4 +393,3 @@ fn resolve_bootstrap_admin_password(
     }
     Ok(None)
 }
-

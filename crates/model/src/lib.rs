@@ -170,4 +170,3 @@ pub enum OperationDecision {
 }
 
 pub type OperationCursor = (DatasetId, OperationId);
-

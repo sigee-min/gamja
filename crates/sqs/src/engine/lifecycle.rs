@@ -366,4 +366,3 @@ impl SqsEngine {
         Ok(())
     }
 }
-

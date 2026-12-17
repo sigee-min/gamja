@@ -159,4 +159,3 @@ impl State {
         (global_used, idle)
     }
 }
-

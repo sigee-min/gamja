@@ -537,4 +537,3 @@ pub(crate) fn collect_split_purge_batch(
         hit_batch_cap,
     })
 }
-

@@ -199,4 +199,3 @@ fn slab_placement_key(slab_id: SlabId) -> ChunkId {
     buf[16..].copy_from_slice(&slab_id.0.to_be_bytes());
     ChunkId::from_bytes(&buf)
 }
-

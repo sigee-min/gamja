@@ -16,4 +16,3 @@ pub(crate) fn safe_id(id: &str) -> s3s::S3Result<()> {
     }
     Ok(())
 }
-

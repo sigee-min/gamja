@@ -366,4 +366,3 @@ pub(crate) fn prune_stream_gens_tx(
     save_stored_stream_gens_tx(tx, table_id, &entries)?;
     Ok(true)
 }
-

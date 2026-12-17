@@ -261,4 +261,3 @@ impl DirectoryService {
         Ok((groups, tags))
     }
 }
-

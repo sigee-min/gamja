@@ -272,4 +272,3 @@ impl CandidateCache {
         Err(Error::Unauthorized)
     }
 }
-

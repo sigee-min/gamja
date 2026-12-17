@@ -113,4 +113,3 @@ pub(crate) fn approx_sparse_bucket_mem_bytes(bucket: &BTreeMap<u32, SparsePostin
         .sum::<usize>()
         .max(64)
 }
-

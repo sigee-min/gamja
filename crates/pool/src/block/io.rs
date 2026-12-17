@@ -330,4 +330,3 @@ pub(super) fn write_sector(tx: &mut Transaction<'_>, key: &[u8], sector: &[u8]) 
         tx.put_if_changed(key, sector)
     }
 }
-

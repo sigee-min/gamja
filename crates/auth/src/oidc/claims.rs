@@ -188,4 +188,3 @@ pub(super) fn extract_source_identity(extra: &BTreeMap<String, Value>) -> Result
         )),
     }
 }
-

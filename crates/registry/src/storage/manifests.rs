@@ -519,4 +519,3 @@ pub(crate) fn delete_manifest_tx(
         .map_err(map_table_err)?;
     Ok((entry, ChunkId::from_bytes(&bytes)))
 }
-

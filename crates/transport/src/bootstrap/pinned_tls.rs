@@ -458,8 +458,9 @@ mod tests {
             .unwrap();
         let chain = pki::tls::parse_cert_chain(sc.cert_pem.as_bytes()).unwrap();
         let key = PrivateKeyDer::from_pem_slice(skp.key_pem.as_bytes()).unwrap();
-        let ca_pin =
-            cert_sha256_pin(pki::tls::parse_cert_chain(ca_mat.cert_pem.as_bytes()).unwrap()[0].as_ref());
+        let ca_pin = cert_sha256_pin(
+            pki::tls::parse_cert_chain(ca_mat.cert_pem.as_bytes()).unwrap()[0].as_ref(),
+        );
         let mut chain_with_ca = chain;
         chain_with_ca.extend(pki::tls::parse_cert_chain(ca_mat.cert_pem.as_bytes()).unwrap());
         let cfg = Arc::new(

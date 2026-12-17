@@ -149,4 +149,3 @@ impl MetricsSource for EdgeMetrics {
         Some(self.render_prometheus())
     }
 }
-

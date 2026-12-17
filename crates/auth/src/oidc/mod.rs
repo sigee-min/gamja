@@ -358,7 +358,6 @@ impl KeyCache {
         let bytes = issuers.values().map(|k| k.bytes).sum();
         (keys, bytes)
     }
-
 }
 
 pub(super) fn issuer_slot(issuer: &str) -> usize {

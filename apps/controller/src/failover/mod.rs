@@ -373,4 +373,3 @@ pub(crate) fn handle_promotion_audit(
         audit_seq: entry.map_or(meta.audit_head_seq, |e| e.seq),
     })
 }
-

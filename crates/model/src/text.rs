@@ -59,4 +59,3 @@ pub fn push_unique(out: &mut Vec<String>, candidate: &str) {
 pub fn push_unique_trimmed(out: &mut Vec<String>, candidate: &str) {
     push_unique(out, candidate.trim());
 }
-

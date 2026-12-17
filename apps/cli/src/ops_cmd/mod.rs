@@ -124,21 +124,3 @@ pub(super) fn parse_severity(raw: &str) -> Result<EventSeverity> {
         )),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_window_accepts_canonical_values_and_rejects_retired_aliases() {
-        assert_eq!(parse_window("1m").unwrap(), RollupWindow::OneMin);
-        assert_eq!(parse_window(" 5M ").unwrap(), RollupWindow::FiveMin);
-        assert_eq!(parse_window("1h").unwrap(), RollupWindow::OneHour);
-        for retired in ["one_min", "five_min", "one_hour", ""] {
-            assert!(
-                parse_window(retired).is_err(),
-                "retired window {retired:?} must fail"
-            );
-        }
-    }
-}

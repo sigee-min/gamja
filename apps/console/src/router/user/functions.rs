@@ -418,4 +418,3 @@ fn gateway_error(response: &HttpResponse) -> UserApiError {
         request_id,
     }
 }
-

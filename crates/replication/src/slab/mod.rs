@@ -38,7 +38,6 @@ mod wal_codec;
 mod wal_replay;
 pub mod writer;
 
-
 pub use block_transport::{BlockDiskEntry, BlockTransport, DiskFencedHook};
 pub use cache::{CacheStats, ReadCache};
 pub use cas::{CasIndex, CasState};

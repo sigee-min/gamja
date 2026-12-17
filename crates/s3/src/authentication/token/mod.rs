@@ -62,4 +62,3 @@ fn decode(value: &str) -> S3Result<String> {
     model::encoding::percent_decode_utf8_bounded(value, 4096)
         .map_err(|_| s3s::s3_error!(InvalidToken))
 }
-

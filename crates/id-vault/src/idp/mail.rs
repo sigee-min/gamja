@@ -611,4 +611,3 @@ impl MailSender for InMemoryMailSender {
 }
 
 mod data;
-

@@ -220,4 +220,3 @@ where
     cursor.finish()?;
     Ok(())
 }
-

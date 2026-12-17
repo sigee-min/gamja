@@ -602,4 +602,3 @@ fn report_retirement_result(projection_id: &ProjectionId, result: Result<()>) {
         );
     }
 }
-

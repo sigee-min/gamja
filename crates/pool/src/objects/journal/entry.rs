@@ -210,4 +210,3 @@ fn parse_descriptor(
     }
     Ok((object, source, ptrs))
 }
-

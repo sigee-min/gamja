@@ -521,4 +521,3 @@ async fn remove_dlq_entry(
     .await
     .map_err(|_| Error::OutcomeUnknown("hook DLQ remove worker failed".into()))?
 }
-

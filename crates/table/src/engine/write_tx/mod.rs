@@ -387,9 +387,7 @@ impl TableWriteTx {
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.with_value(key, |raw| {
-            Ok(raw.to_vec())
-        })
+        self.with_value(key, |raw| Ok(raw.to_vec()))
     }
 
     /// Borrows the current value for `key` (staged or snapshot) without heap-copying inline bytes.
@@ -671,4 +669,3 @@ impl TableWriteTx {
             .map(|(k, v)| (k.as_slice(), matches!(v, StagedValue::Put { .. })))
     }
 }
-

@@ -292,4 +292,3 @@ fn read_append_item<'a>(r: &mut BinaryReader<'a>) -> Result<SlabAppendItem<'a>> 
         data,
     })
 }
-

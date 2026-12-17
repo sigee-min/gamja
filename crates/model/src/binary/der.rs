@@ -67,4 +67,3 @@ pub fn read_any_der_tlv(input: &[u8]) -> Result<(&[u8], &[u8])> {
     }
     read_der_tlv(input, input[0])
 }
-

@@ -115,4 +115,3 @@ pub(super) fn validate_backing_devices(devices: &[String]) -> Result<()> {
     }
     Ok(())
 }
-

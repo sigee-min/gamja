@@ -609,4 +609,3 @@ fn stage_release(
     }
     Ok(())
 }
-

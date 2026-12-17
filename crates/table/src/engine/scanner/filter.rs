@@ -211,4 +211,3 @@ pub(crate) fn pk_segment(pk_ord: &[u8], total_segments: u32) -> u32 {
     let val = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     val % total_segments
 }
-

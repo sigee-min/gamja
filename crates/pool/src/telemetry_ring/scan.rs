@@ -113,4 +113,3 @@ pub(super) fn scan_ring_records(
     }
     Ok(())
 }
-

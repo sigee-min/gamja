@@ -85,7 +85,6 @@ impl<K: Copy + Eq + Hash, V: Clone> MetadataCache<K, V> {
         self.values.write().remove(&key);
         self.slot_available.notify_all();
     }
-
 }
 
 struct FlightGuard<'a, K: Copy + Eq + Hash, V> {
@@ -163,7 +162,6 @@ pub(super) struct ExportInfoCache {
 }
 
 impl ExportInfoCache {
-
     pub(super) fn new() -> Self {
         Self {
             inner: MetadataCache::new(EXPORT_INFO_CACHE_CAP, EXPORT_INFO_CACHE_TTL),

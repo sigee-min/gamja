@@ -280,7 +280,6 @@ impl<K, V> PersistentMap<K, V> {
     pub fn rev_values(&self) -> impl Iterator<Item = &V> {
         self.rev_iter().map(|(_, v)| v)
     }
-
 }
 
 enum CollapseRoot {

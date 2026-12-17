@@ -486,4 +486,3 @@ fn record_failover_audit(
         audit_input,
     )?))
 }
-

@@ -190,4 +190,3 @@ impl MicroStoreShard {
         std::sync::Arc::clone(self.owner.runtime()) as std::sync::Arc<dyn StoreTelemetryView>
     }
 }
-

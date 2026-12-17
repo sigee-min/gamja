@@ -373,4 +373,3 @@ pub(crate) fn response(status: u16, bytes: impl Into<Bytes>) -> Response<Respons
 pub(crate) fn reply_error(error: Error) -> Response<ResponseBody> {
     response(error.kind().rpc_status(), wire::error_response(&error))
 }
-

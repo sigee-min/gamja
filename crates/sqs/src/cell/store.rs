@@ -588,4 +588,3 @@ pub fn visit_sqs_snapshot_extents(
     }
     Ok(())
 }
-

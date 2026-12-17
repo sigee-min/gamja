@@ -479,4 +479,3 @@ fn next_periodic_wait(schedule: &mut JitterSchedule, first_wait: &mut bool) -> D
         schedule.next_bounded_interval()
     }
 }
-

@@ -168,4 +168,3 @@ fn delete_orphan_object(state: &State, object_key: &str) -> Result<()> {
         Err(error) => Err(error.into()),
     }
 }
-

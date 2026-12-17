@@ -121,4 +121,3 @@ impl<'a> Inventory<'a> {
         Ok(())
     }
 }
-

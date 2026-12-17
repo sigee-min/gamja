@@ -565,4 +565,3 @@ pub async fn finish_now(
 ) -> S3Result<()> {
     uploads.finish(target, id, digest).await
 }
-

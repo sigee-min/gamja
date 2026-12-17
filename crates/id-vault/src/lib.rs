@@ -303,4 +303,3 @@ impl IdVaultService {
         http::dispatch_raw(self, method, path_and_query, headers, body, remote).await
     }
 }
-

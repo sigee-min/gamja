@@ -595,4 +595,3 @@ pub fn set_ttl(item: &mut Item, expires_at_sec: Option<u64>) {
         item.insert(TTL_ATTR.to_owned(), AttributeValue::N(exp.to_string()));
     }
 }
-

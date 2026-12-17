@@ -316,4 +316,3 @@ fn apply_entry_to_record(agent: &mut AgentRecord, entry: &LeaseEntry) {
         // Volatile signal only; durable state stays authoritative unless transitioned.
     }
 }
-

@@ -484,4 +484,3 @@ fn is_admin_console_route(path: &str) -> bool {
         || path.starts_with("/console/api/ops/")
         || path.starts_with("/console/api/tables/")
 }
-

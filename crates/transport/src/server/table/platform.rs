@@ -220,4 +220,3 @@ fn authorize_platform_request(
     }
     Ok(())
 }
-

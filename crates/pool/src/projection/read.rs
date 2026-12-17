@@ -162,4 +162,3 @@ fn write_zeros(output: &mut dyn Write, mut remaining: u64) -> Result<()> {
     }
     Ok(())
 }
-

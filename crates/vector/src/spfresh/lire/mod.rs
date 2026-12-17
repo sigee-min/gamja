@@ -223,4 +223,3 @@ pub fn apply_mutations_checked<S: PostingStorage, E: From<Error>>(
     check(LirePhase::Prepare)?;
     Ok(outcome)
 }
-

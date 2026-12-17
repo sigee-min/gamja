@@ -39,9 +39,7 @@ impl BucketUpdate {
             return Ok(Self::Keep);
         }
         let replacement = next
-            .map(|rate| {
-                AtomicTokenBucket::new(rate, now_ms)
-            })
+            .map(|rate| AtomicTokenBucket::new(rate, now_ms))
             .transpose()?;
         Ok(Self::Replace(replacement))
     }

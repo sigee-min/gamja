@@ -189,4 +189,3 @@ impl<'a, T> IntoIterator for &'a mut BoundedRing<T> {
         self.entries.iter_mut()
     }
 }
-

@@ -211,4 +211,3 @@ impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
         self.deferred.store(true, Ordering::Release);
     }
 }
-

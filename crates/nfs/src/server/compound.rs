@@ -358,4 +358,3 @@ fn skip_readonly_op(opcode: u32, d: &mut Decoder<'_>) -> bool {
         _ => false,
     }
 }
-

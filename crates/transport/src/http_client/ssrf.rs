@@ -101,4 +101,3 @@ async fn resolve_system_addrs(
         .map_err(|e| HttpClientError::Connect(format!("DNS resolution failed: {e}")))?;
     Ok(addrs.collect())
 }
-

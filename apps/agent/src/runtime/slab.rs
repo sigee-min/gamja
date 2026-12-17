@@ -502,4 +502,3 @@ fn quarantined_topology_target(agent: &AgentRecord) -> Result<ReplicaTarget> {
     target.validate()?;
     Ok(target)
 }
-

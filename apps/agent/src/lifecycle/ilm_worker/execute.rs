@@ -155,4 +155,3 @@ impl AgentIlmRuntime {
         shard.commit_replicated_kv(dataset.0, &[KvBatchOp::Delete(&marker_key)])
     }
 }
-

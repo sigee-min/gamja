@@ -389,4 +389,3 @@ fn probe_manual_recover_peers(
     }
     (probed, unreachable_or_fenced)
 }
-

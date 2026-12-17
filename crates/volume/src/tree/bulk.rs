@@ -227,4 +227,3 @@ impl Tree {
         builder.finish(writer)
     }
 }
-

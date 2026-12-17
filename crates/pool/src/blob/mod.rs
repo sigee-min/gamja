@@ -330,4 +330,3 @@ pub(crate) fn sum_backing_capacity(store: &Store) -> u64 {
         })
         .unwrap_or(0)
 }
-

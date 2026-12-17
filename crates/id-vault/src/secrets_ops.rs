@@ -376,4 +376,3 @@ fn version_summaries<'a>(
     }
     Ok(versions)
 }
-

@@ -307,4 +307,3 @@ pub fn compute_forwarded_headers(
         }
     }
 }
-

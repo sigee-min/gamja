@@ -47,4 +47,3 @@ pub use request_id::{
 pub use server::{Http1ServerConfig, HttpServerConfig, serve_http, serve_http1};
 #[cfg(feature = "http-mtls")]
 pub use server::{serve_http_mtls, serve_probe_https};
-

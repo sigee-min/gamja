@@ -240,4 +240,3 @@ impl ConsoleShieldService {
         Ok(reply)
     }
 }
-

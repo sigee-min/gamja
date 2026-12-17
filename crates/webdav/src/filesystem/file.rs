@@ -431,4 +431,3 @@ impl DavFile for File {
         })
     }
 }
-

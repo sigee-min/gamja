@@ -91,4 +91,3 @@ impl<const N: usize> From<Vec<u8>> for InlineBytes<N> {
         Self::from_vec(value)
     }
 }
-

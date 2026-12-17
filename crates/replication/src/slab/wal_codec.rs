@@ -472,4 +472,3 @@ pub(super) fn decode_wal_ops(
     r.finish()?;
     Ok(ops)
 }
-

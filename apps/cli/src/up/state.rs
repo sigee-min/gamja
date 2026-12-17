@@ -5,8 +5,6 @@ mod dotenv;
 mod owned_files;
 
 pub use dotenv::EnvFile;
-#[cfg(test)]
-pub(crate) use dotenv::interpolate_env_str;
 pub(crate) use owned_files::{
     OWNER_OVERRIDE_FILE_NAME, StagedWritePhase, discard_staged_file, owned_override_path,
     publish_owner_override, replace_staged_file, validate_owner_override_path,

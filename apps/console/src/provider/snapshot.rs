@@ -233,4 +233,3 @@ fn build_notices(s: &AgentStatus, sub_quorum_groups: usize) -> Vec<Notice> {
     notices.truncate(8);
     notices
 }
-

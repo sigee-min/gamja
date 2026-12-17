@@ -270,4 +270,3 @@ fn read_best_superblock(file: &IoFile) -> Result<BlockSuperblock> {
         .max_by_key(|sb| sb.generation)
         .ok_or_else(|| Error::Corruption("no valid block container superblock found".into()))
 }
-

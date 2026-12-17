@@ -536,4 +536,3 @@ impl OverlaySnapshot<'_> {
         Ok(out)
     }
 }
-

@@ -19,10 +19,7 @@ impl DeterministicV1 {
             return Err(Error::InvalidArgument("expected deterministic-v1".into()));
         };
         spec.validate("local")?;
-        Ok(Self {
-            spec,
-            seed,
-        })
+        Ok(Self { spec, seed })
     }
 
     fn vector(&self, input: &str) -> Vec<f32> {
@@ -75,4 +72,3 @@ impl Embedder for DeterministicV1 {
         Ok(inputs.iter().map(|s| self.vector(s)).collect())
     }
 }
-

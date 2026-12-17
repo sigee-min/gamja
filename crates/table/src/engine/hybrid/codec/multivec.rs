@@ -184,4 +184,3 @@ pub const fn to_mv_compression(q: QuantizationKind) -> MultiVectorCompression {
         }
     }
 }
-

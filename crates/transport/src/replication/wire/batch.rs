@@ -312,4 +312,3 @@ pub(crate) fn read_batch_body(
     batch.validate()?;
     Ok(batch)
 }
-

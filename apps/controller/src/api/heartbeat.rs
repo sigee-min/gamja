@@ -503,4 +503,3 @@ fn commit_ephemeral_entries(
         );
     }
 }
-

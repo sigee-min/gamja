@@ -348,4 +348,3 @@ fn collect_dentries(reader: &ProjectionReader, prefix: &[u8]) -> Result<Vec<(Str
     }
     Ok(out)
 }
-

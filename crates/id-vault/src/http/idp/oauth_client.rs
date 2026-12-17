@@ -89,4 +89,3 @@ pub(super) async fn handle_upsert_client(
     out.client_secret_hash = None;
     serde_json::to_value(out).map_err(Error::backend)
 }
-

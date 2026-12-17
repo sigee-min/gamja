@@ -40,4 +40,3 @@ fn render_catalog_series(table_id_conflicts: u64) -> String {
     .value(table_id_conflicts);
     enc.into_string()
 }
-

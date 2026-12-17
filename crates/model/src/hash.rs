@@ -117,4 +117,3 @@ pub fn int_hash_map_with_capacity<K, V>(capacity: usize) -> IntHashMap<K, V> {
 pub fn int_hash_set_with_capacity<K>(capacity: usize) -> IntHashSet<K> {
     IntHashSet::with_capacity_and_hasher(capacity, BuildHasherDefault::default())
 }
-

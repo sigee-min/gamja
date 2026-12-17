@@ -220,4 +220,3 @@ pub(super) fn build_agent_record(
         primary_affinity: descriptor.primary_affinity,
     }
 }
-

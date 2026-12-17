@@ -188,4 +188,3 @@ pub(super) fn set_cookie(
 pub(crate) fn iso8601(seconds: u64) -> String {
     model::time::format_rfc3339_utc(seconds)
 }
-

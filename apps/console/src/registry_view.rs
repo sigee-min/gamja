@@ -281,4 +281,3 @@ impl ConsoleUserRegistry for RemoteRegistryView {
         }
     }
 }
-

@@ -299,4 +299,3 @@ fn merge_telemetry(
 
     Some(out)
 }
-

@@ -442,4 +442,3 @@ impl StreamConsumerPort for TableEngine {
         GsiApplier::new(self).apply_gsi_mutations(req)
     }
 }
-

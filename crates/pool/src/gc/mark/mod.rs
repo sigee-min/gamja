@@ -285,4 +285,3 @@ fn create_unique_scratch_file(dir: &Path) -> Result<(File, PathBuf)> {
         "failed to create unique online GC mark scratch file".into(),
     ))
 }
-

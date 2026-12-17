@@ -132,4 +132,3 @@ pub(crate) fn response(error: &Error) -> Vec<u8> {
     encoder.domain_error(error);
     encoder.finish().unwrap_or_default()
 }
-

@@ -345,4 +345,3 @@ impl AuthzStore {
         Ok(())
     }
 }
-

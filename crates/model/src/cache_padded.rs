@@ -56,4 +56,3 @@ impl<T> From<T> for CachePadded<T> {
         Self::new(value)
     }
 }
-

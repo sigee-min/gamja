@@ -76,4 +76,3 @@ impl Drop for MaintenanceGuard {
             .fetch_sub(1, Ordering::AcqRel);
     }
 }
-

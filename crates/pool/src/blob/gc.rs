@@ -117,4 +117,3 @@ pub(crate) fn decode_manifest_key(key: &[u8]) -> Result<(DatasetId, OperationId,
         model::binary::read_u64_be(&key[24..])?,
     ))
 }
-

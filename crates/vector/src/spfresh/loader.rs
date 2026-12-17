@@ -185,4 +185,3 @@ pub(crate) fn validate_posting_list(
     }
     Ok(())
 }
-

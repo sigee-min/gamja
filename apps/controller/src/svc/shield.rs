@@ -408,4 +408,3 @@ impl<'a> ShieldService<'a> {
         })
     }
 }
-

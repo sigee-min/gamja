@@ -451,4 +451,3 @@ fn find_descendant_local<'a>(root: &'a xml::Element, local: &str) -> Option<&'a 
     }
     None
 }
-

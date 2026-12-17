@@ -78,4 +78,3 @@ impl DeadlineLease for Token {
         drop(self.permit.lock().take());
     }
 }
-

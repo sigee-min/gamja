@@ -413,4 +413,3 @@ impl TableSchemaAuthority for ControllerClient {
         committed.validate_schema_revision(target)
     }
 }
-

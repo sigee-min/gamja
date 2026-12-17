@@ -66,4 +66,3 @@ impl<'a> AccessKey<'a> {
         Ok(Self::format(kind, &random))
     }
 }
-

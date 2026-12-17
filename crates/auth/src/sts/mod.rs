@@ -645,4 +645,3 @@ impl Authority {
         self.commit_sts_session_revocation(access).await
     }
 }
-

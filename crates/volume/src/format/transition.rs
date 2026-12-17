@@ -163,4 +163,3 @@ fn path_hash(path: &str) -> [u8; 32] {
     hash.update(path.as_bytes());
     *hash.finalize().as_bytes()
 }
-

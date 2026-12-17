@@ -282,4 +282,3 @@ impl PeerConnection {
         self.identity.principal.fingerprint
     }
 }
-

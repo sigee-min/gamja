@@ -473,4 +473,3 @@ impl Authority {
         .await
     }
 }
-

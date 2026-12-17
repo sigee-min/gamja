@@ -69,4 +69,3 @@ impl ReplayLog {
         self.append(peer, digest, response);
     }
 }
-

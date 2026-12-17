@@ -105,4 +105,3 @@ pub fn parse_nonzero_u128(input: &str) -> Option<u128> {
 pub fn parse_nonzero_u128_lower(input: &str) -> Option<u128> {
     parse_nonzero_bytes(decode_array_lower, input)
 }
-

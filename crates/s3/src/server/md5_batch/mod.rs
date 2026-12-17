@@ -264,4 +264,3 @@ impl Batched {
         Ok((result, input.parallel_bytes))
     }
 }
-

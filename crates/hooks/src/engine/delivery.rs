@@ -301,4 +301,3 @@ fn sign_payload(secret: Option<&SecretString>, payload_bytes: &[u8]) -> Option<S
         .filter(|s| !s.is_empty())
         .map(|s| sign_hmac_sha256(s.as_bytes(), payload_bytes))
 }
-

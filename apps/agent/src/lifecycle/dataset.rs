@@ -203,4 +203,3 @@ pub(crate) fn to_pool_schedule_policy(
         enabled: schedule.enabled,
     }
 }
-

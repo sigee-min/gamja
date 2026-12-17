@@ -154,4 +154,3 @@ fn fwht_in_place(buf: &mut [f32]) {
         *x *= scale;
     }
 }
-

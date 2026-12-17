@@ -608,4 +608,3 @@ fn unprocessed_batch_items(items: &[(TableId, &BatchWriteOp)]) -> Vec<BatchWrite
         })
         .collect()
 }
-

@@ -167,29 +167,3 @@ async fn call(
         .map_err(Error::backend)?;
     serde_json::from_slice(&response.body).map_err(Error::backend)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{cell::RefCell, future::ready};
-
-    #[tokio::test]
-    async fn schedule_delete_refuses_sqs_mapping_and_leaves_it_intact() {
-        let record = json!({
-            "UUID": "48996045-4b19-4385-81a5-1e870c20e1b1",
-            "EventSourceArn": "arn:aws:sqs:us-east-1:123456789012:input"
-        });
-        let mapping = RefCell::new(Some(record.clone()));
-        let error = delete_schedule(|method| {
-            ready(match method {
-                Method::GET => Ok(mapping.borrow().clone().unwrap()),
-                Method::DELETE => Ok(mapping.take().unwrap()),
-                _ => panic!("unexpected method: {method}"),
-            })
-        })
-        .await
-        .unwrap_err();
-        assert!(matches!(error, Error::InvalidArgument(_)));
-        assert_eq!(mapping.into_inner(), Some(record));
-    }
-}

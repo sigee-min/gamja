@@ -352,4 +352,3 @@ fn map_kms_error(err: Error) -> s3s::S3Error {
         other => s3s::s3_error!(InternalError, "KMS error: {other}"),
     }
 }
-

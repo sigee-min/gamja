@@ -88,4 +88,3 @@ pub(super) fn capture(failure: &mut Option<Error>, result: Result<()>) {
         *failure = Some(error);
     }
 }
-

@@ -86,4 +86,3 @@ pub(crate) fn map_delete_worm_error(err: Error) -> ControllerHttpResponse {
         other => error_response(other),
     }
 }
-

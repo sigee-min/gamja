@@ -45,4 +45,3 @@ impl From<HookError> for model::Error {
 }
 
 pub type Result<T> = std::result::Result<T, HookError>;
-

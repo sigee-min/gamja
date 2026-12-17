@@ -519,4 +519,3 @@ pub(crate) async fn forward_response_frame(
     }
     frame_hdr.is_fin()
 }
-

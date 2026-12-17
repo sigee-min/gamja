@@ -278,4 +278,3 @@ pub(super) fn scan_hot_vec_delta(
         .extend(heap.into_iter().map(|c| (c.score, c.key)));
     Ok(())
 }
-

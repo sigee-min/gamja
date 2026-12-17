@@ -545,4 +545,3 @@ fn index_existing_items(
     }
     (by_sk, by_body)
 }
-

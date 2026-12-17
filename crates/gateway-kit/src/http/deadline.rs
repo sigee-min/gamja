@@ -207,4 +207,3 @@ impl<B> Drop for DeadlineBody<B> {
         self.finish(false);
     }
 }
-

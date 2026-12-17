@@ -242,4 +242,3 @@ fn scan_tags_scalar_from<T, E>(
     }
     Ok(ControlFlow::Continue(()))
 }
-

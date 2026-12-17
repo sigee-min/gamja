@@ -325,4 +325,3 @@ fn split_csv(raw: Option<String>) -> Vec<String> {
         .map(model::text::split_csv)
         .unwrap_or_default()
 }
-

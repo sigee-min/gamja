@@ -596,4 +596,3 @@ fn route_native_id_vault_data(
     }
     Some(RouteTarget::Proxy(UpstreamService::IdVault))
 }
-

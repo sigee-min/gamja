@@ -573,4 +573,3 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
         }
     }
 }
-

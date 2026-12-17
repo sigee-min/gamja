@@ -476,4 +476,3 @@ fn sync_security_state_tracked_at(
     }
     (status, quarantine_res.and(revocation_res).and(authz_res))
 }
-

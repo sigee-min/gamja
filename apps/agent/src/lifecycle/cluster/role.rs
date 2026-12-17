@@ -279,4 +279,3 @@ fn catch_up_lane_from_peers(
     }
     Ok(())
 }
-

@@ -167,4 +167,3 @@ impl FrameSink for FrameWriter {
         })())
     }
 }
-

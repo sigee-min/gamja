@@ -407,4 +407,3 @@ impl Record {
         Ok(Some(record))
     }
 }
-

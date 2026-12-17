@@ -377,4 +377,3 @@ pub(crate) fn generated(response: Reply) -> Reply {
     let lease = gateway_kit::http::PermitLease::new(None);
     response.map(|body| gateway_kit::http::DeadlineBody::generated(body, lease).boxed_unsync())
 }
-

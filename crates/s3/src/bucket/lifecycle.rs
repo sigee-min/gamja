@@ -256,4 +256,3 @@ pub(crate) fn find_live_bucket(dir: &dyn Directory, name: &str) -> S3Result<Obse
         _ => Err(s3s::s3_error!(OperationAborted)),
     }
 }
-

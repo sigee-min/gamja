@@ -45,4 +45,3 @@ impl NativeBlockShard {
         Ok((scope, state.bytes))
     }
 }
-

@@ -360,4 +360,3 @@ pub(super) fn visit_sorted<R: PageRead + ?Sized>(
     }
     Ok(())
 }
-

@@ -48,4 +48,3 @@ impl Config {
             .validate(self.network.allow_insecure_loopback)
     }
 }
-

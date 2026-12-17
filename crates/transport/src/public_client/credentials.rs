@@ -470,4 +470,3 @@ fn env_credentials(
         )),
     }
 }
-

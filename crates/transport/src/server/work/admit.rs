@@ -169,4 +169,3 @@ pub(in crate::server) async fn prepare_message_bounded(
     }
     Ok((PreparedMessage::new(permit), bytes))
 }
-

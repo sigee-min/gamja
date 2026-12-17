@@ -492,4 +492,3 @@ impl Catalog {
         self.epoch.load(Ordering::Acquire)
     }
 }
-

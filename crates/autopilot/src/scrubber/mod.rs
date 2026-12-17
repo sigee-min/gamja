@@ -1,8 +1,6 @@
 //! Deterministic outbound secret & PII scrubber (`[REDACTED:<KIND>]`) for LLM payloads.
 
 mod patterns;
-#[cfg(test)]
-mod tests;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

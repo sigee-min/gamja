@@ -145,4 +145,3 @@ impl WaitLog {
         let _ = stderr.flush();
     }
 }
-

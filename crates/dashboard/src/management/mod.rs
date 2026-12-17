@@ -98,4 +98,3 @@ impl Jobs {
         self.active = false;
     }
 }
-

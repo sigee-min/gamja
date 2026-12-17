@@ -463,4 +463,3 @@ fn publication_request(
         application_metadata: encode_meta(&upload.session.metadata)?,
     })
 }
-

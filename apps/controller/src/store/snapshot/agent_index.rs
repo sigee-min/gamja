@@ -37,7 +37,6 @@ impl AgentsSnapshot {
         out.extend(self.iter().cloned());
         out
     }
-
 }
 
 pub(super) fn remove_agent_from_sorted(sorted: &mut SortedAgentsMap, agent: &AgentRecord) {

@@ -144,4 +144,3 @@ fn duration_from_nanos_u128(nanos: u128) -> Duration {
     }
     Duration::new(secs as u64, (nanos % NANOS_PER_SEC) as u32)
 }
-

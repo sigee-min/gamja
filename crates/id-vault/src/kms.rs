@@ -603,4 +603,3 @@ fn format_uuid_like(b: &[u8; 16]) -> String {
         &h[20..32]
     )
 }
-

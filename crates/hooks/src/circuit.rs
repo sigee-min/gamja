@@ -181,4 +181,3 @@ impl CircuitBreaker {
         self.state = CircuitState::Open { opened_at_ms };
     }
 }
-

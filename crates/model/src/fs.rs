@@ -429,4 +429,3 @@ pub fn read_private_text(path: &Path, max_bytes: usize) -> Result<String> {
         Err(invalid_file())
     }
 }
-

@@ -45,4 +45,3 @@ impl Write for Blake3Sink {
         Ok(())
     }
 }
-

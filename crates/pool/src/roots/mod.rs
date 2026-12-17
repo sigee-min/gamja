@@ -117,4 +117,3 @@ pub fn visit_live_receipts(
     visit_filesystem_live_receipts(source, emit)?;
     Ok(())
 }
-

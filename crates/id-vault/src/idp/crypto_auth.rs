@@ -302,4 +302,3 @@ pub fn verify_passkey_assertion(input: &PasskeyAssertion<'_>) -> Result<u32> {
         .map_err(|_| Error::Unauthorized)?;
     Ok(sign_count)
 }
-

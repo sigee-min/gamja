@@ -106,4 +106,3 @@ pub(crate) fn boxed_text(status: u16, msg: &str) -> Response<BoxBody> {
         Bytes::copy_from_slice(msg.as_bytes()),
     )
 }
-

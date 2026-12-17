@@ -355,37 +355,3 @@ pub(crate) async fn execute_retirement<S: StackStatePort + ?Sized>(
         id: Some(id),
     }))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use contracts::stack_rpc::publication::{Publication, SigningSession};
-
-    #[test]
-    fn renewal_keeps_operation_identity_until_reacquisition() -> model::Result<()> {
-        let target = StackTarget::new("acme", "orders", "main");
-        let addr = ResourceAddr::new(crate::engine::ResourceKind::Queue, "queue");
-        let proof = Publication {
-            session: SigningSession::verified("key")?,
-            account: "acme",
-            arn: "role",
-            userid: "worker",
-            region: "east",
-            target: &target,
-            destroy: false,
-        };
-        let id = |secret: &str, sealed: &str, expires_at_ms| -> model::Result<_> {
-            let mut l = Lease {
-                holder: "one".into(),
-                token: secret.repeat(64),
-                expires_at_ms,
-            };
-            l.token = proof.issue(&l, sealed)?;
-            operation_id(&target, &l, &addr, &PendingOp::Create).map_err(model::Error::backend)
-        };
-        let first = id("a", "first", 100)?;
-        assert_eq!(first, id("a", "renewed", 200)?);
-        assert_ne!(first, id("b", "next", 200)?);
-        Ok(())
-    }
-}

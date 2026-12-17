@@ -98,4 +98,3 @@ impl Gateway {
         Ok(reply)
     }
 }
-

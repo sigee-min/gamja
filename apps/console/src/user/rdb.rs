@@ -376,4 +376,3 @@ impl UserOpsService {
             .map_err(map_data_source_error)
     }
 }
-

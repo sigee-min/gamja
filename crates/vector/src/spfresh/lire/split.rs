@@ -295,4 +295,3 @@ fn extract_raw_flat<E: From<Error>>(
     }
     Ok(raw_flat)
 }
-

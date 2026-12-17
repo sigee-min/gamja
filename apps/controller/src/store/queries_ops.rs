@@ -357,4 +357,3 @@ fn newest_outbox_window(
     events.reverse();
     events
 }
-

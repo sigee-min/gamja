@@ -271,4 +271,3 @@ impl<T> TypedStoreTable<T> {
         self.load_persistent_map(tx, |rec| Arc::from(key_fn(rec)))
     }
 }
-

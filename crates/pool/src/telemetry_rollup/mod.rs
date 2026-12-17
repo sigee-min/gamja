@@ -151,4 +151,3 @@ impl TelemetryRollupStore {
         self.query_range(resolution, metric, start_ms, end_ms, limit)
     }
 }
-

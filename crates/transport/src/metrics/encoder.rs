@@ -228,4 +228,3 @@ impl fmt::Write for EscapedLabelWriter<'_> {
         Ok(())
     }
 }
-

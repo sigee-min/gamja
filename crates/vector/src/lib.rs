@@ -131,4 +131,3 @@ pub fn normalize_l2_in_place(v: &mut [f32]) {
         }
     }
 }
-

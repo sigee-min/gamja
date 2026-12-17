@@ -11,4 +11,3 @@ pub use types::{
     RenewSourceCert, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RevokeCertCmd,
     RotateScimTokenCmd, StoredExternalAuthConfig, StoredGenerationTable,
 };
-

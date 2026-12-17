@@ -395,4 +395,3 @@ fn superseded(applier: &ReplicaApplier, higher: AuthorityTerm) -> Error {
     }
     Error::Conflict(format!("election superseded by strictly higher term {higher}").into())
 }
-

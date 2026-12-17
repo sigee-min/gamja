@@ -369,4 +369,3 @@ fn format_sse_record(rec: &OutboxEventRecord) -> Option<Bytes> {
         ))
     })
 }
-

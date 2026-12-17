@@ -199,4 +199,3 @@ fn compute_signature(
     }
     model::hex::encode(ctx.sign().as_ref())
 }
-

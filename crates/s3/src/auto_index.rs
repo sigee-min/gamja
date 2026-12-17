@@ -530,4 +530,3 @@ fn json_error(status: StatusCode, code: &str, message: &str) -> Response<Body> {
     });
     json_ok(status, &body)
 }
-

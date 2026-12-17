@@ -580,4 +580,3 @@ async fn push_response_frames(
 ) {
     let _ = stream_response_frames(&mut sched, req_hdr, response, credit_gate).await;
 }
-

@@ -69,7 +69,6 @@ impl TelemetryClientResolver {
         }
         self.primary_agent.telemetry()
     }
-
 }
 
 /// Parse an agent `rpc_addr` string (`ip:port` or `host:port`) into a [`SocketAddr`].

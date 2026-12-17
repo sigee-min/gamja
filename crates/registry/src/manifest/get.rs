@@ -68,4 +68,3 @@ fn validate_accept_header(headers: &http::HeaderMap, media: &str) -> Result<()> 
     }
     Ok(())
 }
-

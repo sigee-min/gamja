@@ -340,4 +340,3 @@ where
         .collect::<Result<Vec<_>>>()?;
     super::batch::execute_plans(dir, plans, load_list, rerank_fetch)
 }
-

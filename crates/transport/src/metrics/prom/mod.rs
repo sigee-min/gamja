@@ -245,4 +245,3 @@ fn render_rpc_metrics(enc: &mut PrometheusEncoder, rpc: &RpcMetricsSnapshot) {
         inflight.sample(&[("route", row.route)], row.inflight);
     }
 }
-

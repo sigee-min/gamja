@@ -105,4 +105,3 @@ impl Decode for PublishedOwnerRecord {
         Ok(Self { owner, route_hash })
     }
 }
-

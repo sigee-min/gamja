@@ -6,9 +6,6 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
-#[cfg(test)]
-#[allow(clippy::expect_used)]
-mod crd;
 pub mod identity;
 mod leader;
 pub mod metrics;

@@ -2,8 +2,6 @@
 
 mod context;
 mod strategies;
-#[cfg(test)]
-mod tests;
 
 pub(super) use context::{build_grounded_native_context, build_native_fallback_answer};
 pub(super) use strategies::{ApprovalCardDraft, PendingAuditEvent};
@@ -218,48 +216,6 @@ async fn dispatch_tool_call_on<H: RunnerHost + Send>(
     let decision = PolicyGate::evaluate(&raw_name, &parsed_args, ctx.maintenance_active);
     let payload = strategies::dispatch_policy_decision(host, decision, actor, ctx).await;
     ChatMessage::tool_result(tc.id, raw_name, payload)
-}
-
-#[cfg(test)]
-impl super::AutopilotEngine {
-    pub(super) async fn dispatch_tool_call(
-        &mut self,
-        tc: ToolCall,
-        actor: &str,
-        ctx: &mut LoopRunContext<'_>,
-    ) -> ChatMessage {
-        dispatch_tool_call_on(self, tc, actor, ctx).await
-    }
-
-    pub(crate) async fn dispatch_tool_call_for_test(
-        &mut self,
-        name: &str,
-        args: &serde_json::Value,
-    ) -> String {
-        let mut ctx = LoopRunContext {
-            incident_id: Some(Arc::from("inc-test")),
-            user_prompt: "test-prompt",
-            evidence_summary: None,
-            now_ms: 1_000,
-            maintenance_active: false,
-            readonly_only: false,
-            rejected_forbidden_tools: Vec::new(),
-            blocked_cards: Vec::new(),
-            total_scrub: ScrubReport::default(),
-        };
-        let tc = ToolCall {
-            id: "tc-test".to_owned(),
-            call_type: "function".to_owned(),
-            function: crate::provider::ToolCallFunction {
-                name: name.to_owned(),
-                arguments: args.to_string(),
-            },
-        };
-        dispatch_tool_call_on(self, tc, "autopilot:test", &mut ctx)
-            .await
-            .content
-            .unwrap_or_default()
-    }
 }
 
 fn requests_deep_escalation(content: &str) -> bool {

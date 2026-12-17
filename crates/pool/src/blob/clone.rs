@@ -405,4 +405,3 @@ fn commit_shared_clone(
     tx.put(&keys::operation_counter(), &next.to_be_bytes())?;
     cloned.receipt(source.dataset_id, operation)
 }
-

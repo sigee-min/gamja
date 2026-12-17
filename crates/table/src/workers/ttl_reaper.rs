@@ -261,4 +261,3 @@ fn load_expired_row_tx(
     }
     Ok(Some(row))
 }
-

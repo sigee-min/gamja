@@ -515,4 +515,3 @@ fn validate_geometry(
         .filter(|&n| n > 0 && n <= u32::MAX as usize)
         .ok_or_else(|| Error::InvalidArgument("invalid block slab slot count".into()))
 }
-

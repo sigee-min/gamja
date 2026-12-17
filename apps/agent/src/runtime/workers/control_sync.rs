@@ -450,4 +450,3 @@ pub(super) fn sync_placement_policy(
         }
     }
 }
-

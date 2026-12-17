@@ -269,4 +269,3 @@ impl Block {
         self.ptrs.iter().map(|p| u64::from(p.raw_len)).sum()
     }
 }
-

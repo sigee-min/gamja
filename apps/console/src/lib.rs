@@ -103,4 +103,3 @@ impl gateway_kit::GatewayConfig for ConsoleConfig {
 #[cfg(feature = "admin")]
 pub(crate) use model::hex::decode_array as decode_hex;
 pub(crate) use model::hex::encode as encode_hex;
-

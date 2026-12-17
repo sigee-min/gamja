@@ -648,4 +648,3 @@ impl crate::Authority {
         .await
     }
 }
-

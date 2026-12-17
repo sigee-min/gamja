@@ -229,4 +229,3 @@ pub fn component(name: &str) -> Result<()> {
         Ok(())
     }
 }
-

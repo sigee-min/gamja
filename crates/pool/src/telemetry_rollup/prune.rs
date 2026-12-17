@@ -336,8 +336,7 @@ impl TelemetryRollupStore {
                 }
                 Ok((batch, deleted))
             },
-            || {
-            },
+            || {},
         )
     }
 }

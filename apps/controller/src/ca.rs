@@ -199,4 +199,3 @@ pub fn sign_workload_leaf(
     };
     Ok((signed, record))
 }
-

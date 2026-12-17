@@ -224,4 +224,3 @@ impl Embedder for OpenAiCompatible {
             .collect()
     }
 }
-

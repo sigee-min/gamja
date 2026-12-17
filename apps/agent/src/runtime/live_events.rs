@@ -67,4 +67,3 @@ impl LiveEventsRpcHandler for AgentLiveEventsRpc {
         }
     }
 }
-

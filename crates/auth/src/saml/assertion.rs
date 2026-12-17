@@ -188,4 +188,3 @@ fn saml_utc_seconds(raw: &str) -> Result<u64> {
     };
     model::time::parse_rfc3339_utc(utc).map_err(|_| Error::Unauthorized)
 }
-

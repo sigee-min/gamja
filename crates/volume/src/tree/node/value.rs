@@ -226,4 +226,3 @@ pub fn value_materializations() -> usize {
 pub fn overflow_value_reads() -> usize {
     OVERFLOW_VALUE_READS.with(std::cell::Cell::get)
 }
-

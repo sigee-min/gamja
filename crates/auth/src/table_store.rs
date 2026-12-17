@@ -979,4 +979,3 @@ fn infer_ttl_secs(kind: AuthTableKind, key: &str, bytes: &[u8]) -> Option<u64> {
         .or_else(|| val.get("expires_at"))
         .and_then(|v| v.as_u64())
 }
-

@@ -291,4 +291,3 @@ ctrl_json_methods! {
     empty rotate_scim_token => OpsAuthScimRotate -> ScimRotateTokenResp;
     empty get_runtime_limits => OpsRuntimeLimits -> RuntimeLimitsReply;
 }
-

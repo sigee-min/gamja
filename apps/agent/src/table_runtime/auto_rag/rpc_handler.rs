@@ -625,4 +625,3 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
         }
     }
 }
-

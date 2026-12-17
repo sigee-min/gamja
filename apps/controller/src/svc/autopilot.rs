@@ -523,4 +523,3 @@ pub(crate) fn handle_list_events(consensus: &ConsensusEngine) -> ControllerHttpR
         Err(err) => error_response(err),
     }
 }
-

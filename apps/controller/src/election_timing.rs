@@ -97,4 +97,3 @@ pub fn validate(cfg: &ControllerConfig) -> Result<()> {
     }
     Ok(())
 }
-

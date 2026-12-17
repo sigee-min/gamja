@@ -493,4 +493,3 @@ impl VerifiedCopy<'_, '_, '_> {
 fn io_error() -> Error {
     Error::Io(std::io::Error::other("injected replacement I/O failure"))
 }
-

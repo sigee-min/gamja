@@ -179,4 +179,3 @@ impl From<BootstrapConfig> for BootstrapSettings {
         Self::from_bootstrap_config(boot)
     }
 }
-

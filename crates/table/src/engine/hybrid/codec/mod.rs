@@ -120,4 +120,3 @@ fn validate_query_value(ftype: PayloadFieldType, value: &PayloadValue) -> Result
         )),
     }
 }
-

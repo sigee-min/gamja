@@ -128,7 +128,6 @@ pub(crate) type SparseIndexCache = Arc<CowMap<(TableId, u32), Arc<CachedSparseIn
 pub(crate) type MultiVectorIndexCache = Arc<CowMap<(TableId, u32), Arc<CachedMultiVectorIndex>>>;
 
 impl TableEngine {
-
     pub(crate) fn with_payload_index<R>(
         &self,
         snap: &Snapshot,
@@ -337,4 +336,3 @@ pub(crate) fn resolve_doc_id_from_snap(
         Ok(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
     })
 }
-

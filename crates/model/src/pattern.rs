@@ -64,4 +64,3 @@ pub fn glob_star_match(pattern: &str, value: &str) -> bool {
     }
     true
 }
-

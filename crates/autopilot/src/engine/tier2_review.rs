@@ -64,40 +64,6 @@ pub(super) struct CompletedTier2Reviews {
     stale: bool,
 }
 
-#[cfg(test)]
-impl super::PendingDecideReview {
-    pub(crate) fn approving_review(&self) -> super::CompletedDecideReview {
-        let plan = &self.review_plan;
-        let ctx = &plan.ctx;
-        super::CompletedDecideReview {
-            eval: self.eval.clone(),
-            completed_reviews: CompletedTier2Reviews {
-                ctx: ctx.clone(),
-                stale: false,
-                reviews: plan
-                    .jobs
-                    .iter()
-                    .map(|job| CompletedCardReview {
-                        card_index: job.card_index,
-                        card_id: job.card_id.clone(),
-                        evidence_hash: job.evidence_hash.clone(),
-                        result: Ok(Tier2AiReview {
-                            decision: ReviewVerdict::Approve,
-                            confidence_pct: 100,
-                            reasoning: "approved".into(),
-                            risk_checks: vec![],
-                            model: ctx.model.clone(),
-                            actor: ctx.actor.clone(),
-                            evidence_hash: job.evidence_hash.clone(),
-                            fallback_reason: None,
-                        }),
-                    })
-                    .collect(),
-            },
-        }
-    }
-}
-
 impl Tier2ReviewPlan {
     /// Phase 2 (Unlocked Async I/O): invoke `LlmClient::complete_tier` without holding any lock.
     pub(super) async fn execute(self) -> CompletedTier2Reviews {

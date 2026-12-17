@@ -96,7 +96,6 @@ impl ObjectTargets {
             released.await;
         }
     }
-
 }
 
 /// Exclusive hold on one or more object targets, released on drop.

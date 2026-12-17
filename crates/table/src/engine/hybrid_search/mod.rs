@@ -454,4 +454,3 @@ fn execute_dense_and_sparse(
 
     Ok((dense_hits, sparse_hits))
 }
-

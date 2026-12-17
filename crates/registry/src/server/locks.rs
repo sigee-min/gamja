@@ -86,7 +86,6 @@ impl KeyedLockTable {
             key: key.to_owned(),
         })
     }
-
 }
 
 impl Drop for KeyedLockGuard<'_> {
@@ -102,4 +101,3 @@ impl Drop for KeyedLockGuard<'_> {
         }
     }
 }
-

@@ -121,4 +121,3 @@ pub(super) fn try_execute(
     execute.remember(peer, [(digest, response.clone())])?;
     Ok(Some(response))
 }
-

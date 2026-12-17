@@ -478,4 +478,3 @@ impl Drop for RunningServer {
 fn persistence(config: &Config, export: [u8; 16]) -> crate::state::persistence::Persistence {
     crate::state::persistence::Persistence::native(config.tables.clone(), export)
 }
-

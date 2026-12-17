@@ -558,4 +558,3 @@ fn single_optional_header_detailed<'a>(
         .map(Some)
         .map_err(|_| SigV4SessionError::InvalidHeader("non-ASCII request header"))
 }
-

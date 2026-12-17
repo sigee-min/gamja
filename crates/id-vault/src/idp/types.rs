@@ -195,4 +195,3 @@ pub struct SimulateTokenResp {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_allowed: Option<bool>,
 }
-

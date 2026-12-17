@@ -156,4 +156,3 @@ impl NativeBlob {
         Ok(vec![stage.receipt(dataset, operation)?])
     }
 }
-
