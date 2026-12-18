@@ -145,13 +145,7 @@ impl<T: AsRef<[u8]>> ValueData<T> {
         #[cfg(any(test, feature = "test-fast-sync"))]
         VALUE_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
         match self {
-            Self::Inline(bytes) => {
-                #[cfg(test)]
-                if !bytes.as_ref().is_empty() {
-                    INLINE_READ_COPIES.with(|copies| copies.set(copies.get() + 1));
-                }
-                Ok(bytes.as_ref().to_vec())
-            }
+            Self::Inline(bytes) => Ok(bytes.as_ref().to_vec()),
             Self::External { length, first } => {
                 #[cfg(any(test, feature = "test-fast-sync"))]
                 OVERFLOW_VALUE_READS.with(|count| count.set(count.get() + 1));
@@ -173,10 +167,6 @@ impl<T: AsRef<[u8]>> ValueData<T> {
             // Preserve validation of the existing overflow chain even for different lengths.
             _ => Ok(self.read(reader)?.as_slice() == bytes),
         }
-    }
-    #[cfg(test)]
-    pub(crate) fn inline_read_copies() -> usize {
-        INLINE_READ_COPIES.with(std::cell::Cell::get)
     }
     pub fn visit<R: PageRead + ?Sized>(
         &self,
@@ -209,8 +199,6 @@ pub(in crate::tree) fn read_packed<R: PageRead + ?Sized>(
     }
     Ok(bytes)
 }
-#[cfg(test)]
-std::thread_local! {static INLINE_READ_COPIES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};}
 #[cfg(any(test, feature = "test-fast-sync"))]
 std::thread_local! {
     static VALUE_MATERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

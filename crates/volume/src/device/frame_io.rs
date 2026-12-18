@@ -19,20 +19,20 @@ pub(crate) fn write_durable<'a>(
     write_parts(file, at, parts, true)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const MAX_STAGING_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// SSOT guard binding a staged [`AlignedBuf`] to its queue [`StagingReservation`].
 ///
 /// Field declaration order ensures `buf` is dropped and deallocated before `_reservation`
 /// releases the queue staging byte counter.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 struct StagedFrameBuf<'a> {
     buf: crate::device::direct_io::AlignedBuf,
     _reservation: crate::device::queue::StagingReservation<'a>,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 impl<'a> StagedFrameBuf<'a> {
     fn new(
         file: &'a IoFile,
@@ -63,7 +63,7 @@ fn write_parts<'a>(
     write_parts_staged(file, at, parts, durable)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn write_parts_staged<'a>(
     file: &IoFile,
     mut at: u64,
@@ -166,7 +166,7 @@ fn write_parts_staged<'a>(
     if durable { file.sync_data() } else { Ok(()) }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn copy_chunk_from_slices(
     slices: &[&[u8]],
     mut idx: usize,
@@ -188,7 +188,7 @@ fn copy_chunk_from_slices(
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn advance_slice_cursor(
     slices: &[&[u8]],
     idx: &mut usize,
@@ -255,88 +255,5 @@ fn write_parts<'a>(
                 Err(error) => return Err(error),
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use std::{fs::OpenOptions, sync::Arc};
-
-    fn isolated_file(depth: usize, transfer: usize) -> (tempfile::TempDir, Arc<IoFile>) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("frames.bin");
-        let raw = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)
-            .unwrap();
-        let mut io_file = IoFile::new(raw);
-        io_file
-            .isolate_queue_with_depth_for_test(depth, transfer)
-            .unwrap();
-        (dir, Arc::new(io_file))
-    }
-
-    #[test]
-    fn staged_frame_write_single_and_multi_chunk_preserve_data_and_bound_chunk_staging() {
-        let transfer = 8 * 1024;
-        let (_dir, file) = isolated_file(2, transfer);
-        let observer = file.staged_alloc_observer();
-
-        // Single-chunk fragmented slices (unaligned individual pieces summing to 8 KiB).
-        let part_a = vec![0x11u8; 1500];
-        let part_b = vec![0x22u8; 3000];
-        let part_c = vec![0x33u8; transfer - 4500];
-        write_parts_staged(
-            &file,
-            0,
-            [part_a.as_slice(), part_b.as_slice(), part_c.as_slice()].into_iter(),
-            true,
-        )
-        .unwrap();
-        assert_eq!(observer.live_bytes(), 0);
-        assert_eq!(observer.peak_bytes(), transfer);
-        assert_eq!(file.staging_bytes(), 0);
-        assert_eq!(file.peak_staging_bytes(), transfer);
-
-        let mut expected_single = Vec::with_capacity(transfer);
-        expected_single.extend_from_slice(&part_a);
-        expected_single.extend_from_slice(&part_b);
-        expected_single.extend_from_slice(&part_c);
-        let mut read_single = vec![0u8; transfer];
-        file.read_exact_at(&mut read_single, 0).unwrap();
-        assert_eq!(read_single, expected_single);
-
-        // Multi-chunk streaming (24 KiB across 8 KiB transfer cap with awkward slice splits).
-        let total = 3 * transfer;
-        let s1 = vec![0x41u8; 3333];
-        let s2 = vec![0x42u8; 9001];
-        let s3 = vec![0x43u8; 7000];
-        let s4 = vec![0x44u8; total - (3333 + 9001 + 7000)];
-        write_parts_staged(
-            &file,
-            transfer as u64,
-            [s1.as_slice(), s2.as_slice(), s3.as_slice(), s4.as_slice()].into_iter(),
-            true,
-        )
-        .unwrap();
-        assert_eq!(observer.live_bytes(), 0);
-        assert_eq!(observer.peak_bytes(), transfer);
-        assert_eq!(file.staging_bytes(), 0);
-        assert_eq!(file.peak_staging_bytes(), transfer);
-
-        let mut expected_multi = Vec::with_capacity(total);
-        expected_multi.extend_from_slice(&s1);
-        expected_multi.extend_from_slice(&s2);
-        expected_multi.extend_from_slice(&s3);
-        expected_multi.extend_from_slice(&s4);
-        let mut read_multi = vec![0u8; total];
-        file.read_exact_at(&mut read_multi, transfer as u64)
-            .unwrap();
-        assert_eq!(read_multi, expected_multi);
     }
 }

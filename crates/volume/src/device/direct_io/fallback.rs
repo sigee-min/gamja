@@ -28,14 +28,6 @@ struct ReadEntry {
 
 pub(super) const BATCH_SUBMIT_ENTRY_BYTES: usize = std::mem::size_of::<ReadEntry>();
 
-#[cfg(test)]
-static FALLBACK_READ_OPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
-pub(crate) fn fallback_batch_read_ops() -> usize {
-    FALLBACK_READ_OPS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 pub(super) fn verify_io_backend() -> Result<()> {
     Ok(())
 }
@@ -141,8 +133,6 @@ fn execute_coalesced_read_run(run: &mut [DirectOp<'_>], codes: &mut [i32]) -> io
         }
 
         let group = &entries[pos..end_idx];
-        #[cfg(test)]
-        FALLBACK_READ_OPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         if group.len() == 1 {
             if let DirectOp::Read { file, buf, .. } = &mut run[group[0].run_idx] {

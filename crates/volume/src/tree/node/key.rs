@@ -102,13 +102,7 @@ impl<T: AsRef<[u8]>> KeyData<T> {
     }
     pub fn read<R: PageRead + ?Sized>(&self, reader: &R) -> Result<Vec<u8>> {
         match self {
-            Self::Inline(bytes) => {
-                #[cfg(test)]
-                if !bytes.as_ref().is_empty() {
-                    INLINE_READ_COPIES.with(|copies| copies.set(copies.get() + 1));
-                }
-                Ok(bytes.as_ref().to_vec())
-            }
+            Self::Inline(bytes) => Ok(bytes.as_ref().to_vec()),
             Self::External { .. } => {
                 #[cfg(test)]
                 EXTERNAL_READ_COPIES.with(|copies| copies.set(copies.get() + 1));
@@ -145,10 +139,6 @@ impl<T: AsRef<[u8]>> KeyData<T> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn inline_read_copies() -> usize {
-        INLINE_READ_COPIES.with(std::cell::Cell::get)
-    }
     pub fn compare<R: PageRead + ?Sized>(&self, reader: &R, key: &[u8]) -> Result<Ordering> {
         match self {
             Self::Inline(bytes) => Ok(bytes.as_ref().cmp(key)),
@@ -268,6 +258,5 @@ pub(in crate::tree) fn verify_key_order<'a, R: PageRead + ?Sized>(
 
 #[cfg(test)]
 std::thread_local! {
-    static INLINE_READ_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EXTERNAL_READ_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

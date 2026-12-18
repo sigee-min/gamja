@@ -16,8 +16,6 @@ pub use agent::{
     assign_unique_target_pools, canonical_agent_pool_id, classify_node_state,
     replica_target_from_agent,
 };
-#[cfg(test)]
-pub(crate) use assign::plan_quorum_group_with_policy;
 pub use assign::{
     plan_erasure_stripe, plan_quorum_bytes, plan_quorum_group, plan_quorum_json, plan_stripe_bytes,
     plan_stripe_json, plan_stripe_with_policy,

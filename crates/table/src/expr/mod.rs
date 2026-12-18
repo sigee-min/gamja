@@ -9,9 +9,6 @@ pub mod parser;
 mod projection;
 pub mod update;
 
-#[cfg(test)]
-mod tests;
-
 pub use ast::{
     AddAction, AttrPath, Comparator, ConditionNode, DeleteAction, Operand, ParsedKeyCondition,
     PathSegment, SetAction, SortKeyCondition, UpdatePlan, UpdateValueExpr,

@@ -78,11 +78,6 @@ impl Segments {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn capacity(&self) -> u64 {
-        self.capacity
-    }
-
     pub(super) fn next_position(&self, tail: u64, bytes: u64) -> Result<u64> {
         let padded = bytes
             .checked_next_multiple_of(HEADER)

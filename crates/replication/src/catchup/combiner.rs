@@ -51,8 +51,6 @@ struct CombinerState {
     leader_active: bool,
     next_seq: u64,
     queue: VecDeque<PendingAppend>,
-    #[cfg(test)]
-    panic_next_coalesced_leader: bool,
 }
 
 /// Bounded flat-combining group commit queue for [`CatchupLog`].
@@ -69,27 +67,10 @@ impl GroupCommitter {
                 leader_active: false,
                 next_seq: 0,
                 queue: VecDeque::new(),
-                #[cfg(test)]
-                panic_next_coalesced_leader: false,
             }),
             queue_cv: Condvar::new(),
             space_cv: Condvar::new(),
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn inject_next_coalesced_leader_panic(&self) {
-        self.state.lock().panic_next_coalesced_leader = true;
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_leader_active(&self) -> bool {
-        self.state.lock().leader_active
-    }
-
-    #[cfg(test)]
-    pub(super) fn queued_len(&self) -> usize {
-        self.state.lock().queue.len()
     }
 
     /// Acquire exclusive writer barrier on the combiner (used by Raft tail truncation).
@@ -145,18 +126,11 @@ impl GroupCommitter {
             if !state.leader_active && !state.queue.is_empty() {
                 state.leader_active = true;
                 let batch = pop_batch(&mut state.queue);
-                #[cfg(test)]
-                let inject_panic = std::mem::take(&mut state.panic_next_coalesced_leader);
                 self.space_cv.notify_all();
                 drop(state);
 
                 let _leader_guard = LeaderGuard { combiner: self };
-                execute_coalesced_batch(
-                    log,
-                    batch,
-                    #[cfg(test)]
-                    inject_panic,
-                );
+                execute_coalesced_batch(log, batch);
                 drop(_leader_guard);
 
                 if let Some(res) = slot.try_take() {
@@ -334,20 +308,11 @@ fn prepare_batch_plan(
     }
 }
 
-fn execute_coalesced_batch(
-    log: &CatchupLog,
-    mut batch: Vec<PendingAppend>,
-    #[cfg(test)] inject_panic: bool,
-) {
+fn execute_coalesced_batch(log: &CatchupLog, mut batch: Vec<PendingAppend>) {
     if batch.is_empty() {
         return;
     }
     let mut slot_guard = BatchSlotGuard::new(&batch);
-
-    #[cfg(test)]
-    if inject_panic {
-        panic!("injected catchup group commit leader panic");
-    }
 
     batch.sort_by_key(|op| (op.frame.first_order, op.seq));
     let max_evictable_order = batch

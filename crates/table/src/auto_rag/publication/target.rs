@@ -74,21 +74,6 @@ fn revision(raw: Option<&[u8]>) -> Result<TargetRevision> {
     .map(Option::unwrap_or_default)
 }
 
-#[cfg(test)]
-thread_local! {
-    pub(crate) static INTERRUPT_AFTER_BATCHES: std::cell::Cell<Option<usize>> = const {std::cell::Cell::new(None)};
-}
-
-#[cfg(test)]
-fn batch_boundary() {
-    if let Some(left) = INTERRUPT_AFTER_BATCHES.get() {
-        INTERRUPT_AFTER_BATCHES.set(left.checked_sub(1));
-        if left == 0 {
-            panic!("interrupted private Auto-RAG batch");
-        }
-    }
-}
-
 impl TableEngine {
     pub(crate) fn read_object_revision(
         &self,
@@ -128,14 +113,10 @@ impl TableEngine {
             let now = (self.now_ms)();
             // All chunks and their secondary projections remain private in the same
             // transaction. A storage limit rejects the entire object before visibility.
-            #[cfg(test)]
-            batch_boundary();
             for batch in change.ops.chunks(MAX_BATCH_WRITE_ITEMS) {
                 for op in batch {
                     self.apply_batch_write_op(tx, &schema, op, now)?;
                 }
-                #[cfg(test)]
-                batch_boundary();
             }
             pins::retire(tx, table, change.next)?;
             // The inline tag prevents table drop from mistaking a random

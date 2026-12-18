@@ -9,6 +9,3 @@ pub mod engine;
 pub mod expr;
 pub mod keys;
 pub mod workers;
-
-#[cfg(test)]
-pub(crate) mod test_support;

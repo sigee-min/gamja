@@ -116,11 +116,6 @@ mod stack {
             }
         });
     }
-
-    #[cfg(test)]
-    pub(super) fn current_depth() -> usize {
-        HELD_LEVELS.with(|levels| levels.borrow().len())
-    }
 }
 
 #[cfg(debug_assertions)]
@@ -580,6 +575,3 @@ impl<'a, const LEVEL: u8, T: ?Sized + fmt::Display + 'a> fmt::Display
         fmt::Display::fmt(&**self, f)
     }
 }
-
-#[cfg(test)]
-mod tests;

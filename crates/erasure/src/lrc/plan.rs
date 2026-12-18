@@ -41,13 +41,6 @@ impl LrcDecodePlan {
         &self.shards_read
     }
 
-    /// Returns true if reconstruction uses ONLY local XOR steps (no global
-    /// parities or matrix elimination).
-    #[cfg(test)]
-    pub(crate) fn is_local_only(&self) -> bool {
-        self.matrix_step.is_none() && self.missing_global.is_empty()
-    }
-
     pub(super) fn matches_codec(
         &self,
         data_shards: usize,

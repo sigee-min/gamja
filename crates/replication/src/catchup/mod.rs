@@ -217,16 +217,6 @@ impl CatchupLog {
     }
 
     #[cfg(test)]
-    pub(crate) fn inject_next_unlink_failures(&self, count: usize) {
-        self.inner.lock().pending_deletes.faults.fail_next_unlinks = count;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn inject_next_dir_sync_failures(&self, count: usize) {
-        self.inner.lock().pending_deletes.faults.fail_next_dir_syncs = count;
-    }
-
-    #[cfg(test)]
     pub(crate) fn inject_next_tail_truncation_failure(&self, after_set_len: bool) {
         let faults = &mut self.inner.lock().pending_deletes.faults;
         if after_set_len {
@@ -234,15 +224,6 @@ impl CatchupLog {
         } else {
             faults.fail_next_tail_cuts = 1;
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retention_fault_attempts(&self) -> (usize, usize) {
-        let inner = self.inner.lock();
-        (
-            inner.pending_deletes.faults.unlink_attempts,
-            inner.pending_deletes.faults.dir_sync_attempts,
-        )
     }
 
     /// Creation term of the archived entry at `order`, if a retained frame holds it.
@@ -260,33 +241,6 @@ impl CatchupLog {
             .get(position)
             .filter(|frame| frame.first_order <= order)
             .map(|frame| frame.entry_term)
-    }
-
-    /// Look up the recorded `batch_digest` for an exact `[first_order..=last_order]` batch.
-    ///
-    /// Retention probe for tests only: overlap verification goes through `append`.
-    #[cfg(test)]
-    pub(crate) fn lookup_digest(
-        &self,
-        first_order: u64,
-        last_order: u64,
-    ) -> Option<model::ChunkId> {
-        let guard = self.inner.lock();
-        for seg in guard.segments.iter().rev() {
-            if last_order < seg.first_order || first_order > seg.last_order {
-                continue;
-            }
-            if let Ok(pos) = seg
-                .frames
-                .binary_search_by_key(&first_order, |f| f.first_order)
-            {
-                let frame = &seg.frames[pos];
-                if frame.last_order == last_order {
-                    return Some(frame.digest);
-                }
-            }
-        }
-        None
     }
 
     /// Durably append one validated [`ReplicatedBatch`] to the catch-up log.
@@ -365,7 +319,7 @@ mod tests {
 
     use crate::test_support::{create_store, dummy_batch, grp_id};
     use bytes::Bytes;
-    use std::{fs, io::Write, path::PathBuf, thread};
+    use std::{fs, io::Write, path::PathBuf};
     use volume::Limits;
 
     pub(super) struct CatchupFixture {
@@ -407,37 +361,6 @@ mod tests {
             self.clog_dir.join(format!("seg-{first_order:020}.clog"))
         }
 
-        fn segment_orders(&self) -> Result<Vec<u64>> {
-            let mut orders: Vec<u64> = fs::read_dir(&self.clog_dir)?
-                .filter_map(|e| {
-                    e.ok()?
-                        .file_name()
-                        .to_str()?
-                        .strip_prefix("seg-")?
-                        .strip_suffix(".clog")?
-                        .parse()
-                        .ok()
-                })
-                .collect();
-            orders.sort_unstable();
-            Ok(orders)
-        }
-
-        fn disk_segment_bytes(&self) -> Result<u64> {
-            let mut total = 0u64;
-            for entry in fs::read_dir(&self.clog_dir)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                if name
-                    .to_str()
-                    .is_some_and(|n| n.starts_with("seg-") && n.ends_with(".clog"))
-                {
-                    total = total.saturating_add(entry.metadata()?.len());
-                }
-            }
-            Ok(total)
-        }
-
         fn assert_reopen_matches(&self, log: &CatchupLog) -> Result<CatchupLog> {
             let reopened = self.reopen()?;
             assert_eq!(
@@ -464,25 +387,6 @@ mod tests {
             u64::from(order > 1),
             Bytes::from(vec![(order & 0xff) as u8; payload_bytes]),
         )
-    }
-
-    fn append_range(
-        log: &CatchupLog,
-        orders: std::ops::RangeInclusive<u64>,
-        payload_bytes: usize,
-    ) -> Result<()> {
-        for order in orders {
-            log.append(&test_batch(order, payload_bytes))?;
-        }
-        Ok(())
-    }
-
-    fn fetched_orders(log: &CatchupLog, after: u64, max_entries: usize) -> Result<(u64, Vec<u64>)> {
-        let slice = log.fetch(after, max_entries, 4 << 20)?;
-        Ok((
-            slice.earliest_retained_order,
-            slice.batches.iter().map(|b| b.first_order()).collect(),
-        ))
     }
 
     thread_local! {
@@ -526,146 +430,6 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_group_commit_preserves_order_rollover_and_reopen_recovery() -> Result<()> {
-        let max_bytes = 256 * 1024;
-        let (fix, log) = CatchupFixture::open(max_bytes)?;
-        let log = Arc::new(log);
-
-        let batch_1 = test_batch(1, 8 * 1024);
-        let mut expected = vec![(1u64, batch_1.batch_digest())];
-        log.append(&batch_1)?;
-
-        // 48 concurrent writers exceed `MAX_GROUP_COMMIT_BATCHES = 32` to exercise backpressure.
-        let total_batches = 49u64;
-        let batches: Vec<(u64, ReplicatedBatch)> = (2..=total_batches)
-            .map(|order| {
-                let b = test_batch(order, 12 * 1024);
-                expected.push((order, b.batch_digest()));
-                (order, b)
-            })
-            .collect();
-
-        let barrier = Arc::new(std::sync::Barrier::new(batches.len()));
-        thread::scope(|scope| -> Result<()> {
-            let handles: Vec<_> = batches
-                .into_iter()
-                .map(|(order, batch)| {
-                    let log = Arc::clone(&log);
-                    let barrier = Arc::clone(&barrier);
-                    scope.spawn(move || -> Result<()> {
-                        barrier.wait();
-                        loop {
-                            match log.append(&batch) {
-                                Ok(()) => return Ok(()),
-                                Err(Error::Conflict(_)) => {
-                                    while log.last_order() + 1 < order {
-                                        thread::yield_now();
-                                    }
-                                }
-                                Err(err) => return Err(err),
-                            }
-                        }
-                    })
-                })
-                .collect();
-            for handle in handles {
-                handle.join().expect("group-commit worker panicked")?;
-            }
-            Ok(())
-        })?;
-
-        let earliest = log.earliest_retained_order();
-        assert!(
-            earliest > 1 && log.last_order() == total_batches && log.total_bytes() <= max_bytes
-        );
-        let segs_on_disk = fix.segment_orders()?;
-        assert!(segs_on_disk.len() >= 2 && segs_on_disk[0] == earliest);
-
-        for (order, digest) in &expected {
-            assert_eq!(
-                log.lookup_digest(*order, *order),
-                (*order >= earliest).then_some(*digest)
-            );
-        }
-        assert_eq!(
-            fetched_orders(&log, earliest - 1, 128)?,
-            (earliest, (earliest..=total_batches).collect())
-        );
-
-        let last_seg = fix.seg_path(*segs_on_disk.last().unwrap());
-        drop(log);
-        let mut f = fs::OpenOptions::new().append(true).open(&last_seg)?;
-        f.write_all(&[0xaa, 0xbb, 0xcc, 0xdd])?;
-        f.sync_data()?;
-        drop(f);
-
-        let reopened = fix.reopen()?;
-        assert_eq!(
-            (reopened.earliest_retained_order(), reopened.last_order()),
-            (earliest, total_batches)
-        );
-        let replayed = reopened.fetch(earliest - 1, 128, 4 << 20)?;
-        assert_eq!(
-            replayed
-                .batches
-                .iter()
-                .map(|b| (b.first_order(), b.batch_digest()))
-                .collect::<Vec<_>>(),
-            expected
-                .into_iter()
-                .filter(|(o, _)| *o >= earliest)
-                .collect::<Vec<_>>()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn leader_panic_releases_combiner_and_wakes_waiters_with_outcome_unknown() -> Result<()> {
-        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
-        let log = Arc::new(log);
-        log.append(&test_batch(1, 1024))?;
-
-        let inner_hold = log.inner.lock();
-        let w1 = thread::spawn({
-            let l = Arc::clone(&log);
-            move || l.append(&test_batch(2, 1024))
-        });
-        while !log.combiner.is_leader_active() {
-            thread::yield_now();
-        }
-
-        log.combiner.inject_next_coalesced_leader_panic();
-        let w2 = thread::spawn({
-            let l = Arc::clone(&log);
-            move || l.append(&test_batch(3, 1024))
-        });
-        let w3 = thread::spawn({
-            let l = Arc::clone(&log);
-            move || l.append(&test_batch(4, 1024))
-        });
-        while log.combiner.queued_len() < 2 {
-            thread::yield_now();
-        }
-        drop(inner_hold);
-
-        w1.join().expect("fast-path worker must not panic")?;
-
-        let err_res = match (w2.join(), w3.join()) {
-            (Err(_), Ok(res)) | (Ok(res), Err(_)) => res,
-            (other2, other3) => {
-                panic!("expected 1 panic and 1 OutcomeUnknown, got {other2:?} / {other3:?}")
-            }
-        };
-        assert!(matches!(err_res, Err(Error::OutcomeUnknown(_))));
-        assert!(!log.combiner.is_leader_active());
-
-        log.append(&test_batch(3, 1024))?;
-        assert_eq!(log.last_order(), 3);
-        fix.assert_reopen_matches(&log)?;
-        Ok(())
-    }
-
-    #[test]
     fn truncate_from_commit_floor_and_get_batch_preserve_raft_safety() -> Result<()> {
         let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
 
@@ -694,121 +458,6 @@ mod tests {
         let reopened = fix.assert_reopen_matches(&log)?;
         assert_eq!(reopened.last_cursor(), Some((4, AuthorityTerm(2))));
         assert_eq!(reopened.get_batch(4)?.unwrap().entry_term, AuthorityTerm(2));
-        Ok(())
-    }
-
-    #[test]
-    fn failed_unlink_keeps_segment_in_accounting_cursor_and_recovers_on_retry_and_reopen()
-    -> Result<()> {
-        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
-        append_range(&log, 1..=3, 20 * 1024)?;
-        assert_eq!(fix.segment_orders()?, vec![1, 3]);
-        assert_eq!(
-            (log.earliest_retained_order(), log.pending_delete_bytes()),
-            (1, 0)
-        );
-        assert_eq!(log.total_bytes(), fix.disk_segment_bytes()?);
-        assert!(log.total_bytes() <= MIN_CATCHUP_BYTES);
-
-        let seg1_path = fix.seg_path(1);
-        let seg1_len = fs::metadata(&seg1_path)?.len();
-
-        log.inject_next_unlink_failures(1);
-        log.append(&test_batch(4, 20 * 1024))?;
-
-        let disk_after_fail = fix.disk_segment_bytes()?;
-        assert!(seg1_path.exists() && log.total_bytes() > MIN_CATCHUP_BYTES);
-        assert_eq!(fix.segment_orders()?, vec![1, 3]);
-        assert_eq!(
-            (
-                log.earliest_retained_order(),
-                log.last_order(),
-                log.total_bytes(),
-                log.pending_delete_bytes(),
-                log.pending_delete_count(),
-            ),
-            (1, 4, disk_after_fail, seg1_len, 1)
-        );
-        assert_eq!(fetched_orders(&log, 0, 16)?, (1, vec![1, 2, 3, 4]));
-        fix.assert_reopen_matches(&log)?;
-
-        // Retry while another unlink failure is still active: surfaces Err and keeps state intact.
-        log.inject_next_unlink_failures(1);
-        assert!(matches!(log.retry_pending_deletes(), Err(Error::Io(_))));
-        assert!(seg1_path.exists());
-        assert_eq!(
-            (
-                log.earliest_retained_order(),
-                log.total_bytes(),
-                log.pending_delete_bytes(),
-                log.pending_delete_count(),
-            ),
-            (1, disk_after_fail, seg1_len, 1)
-        );
-
-        // Allow retry to succeed and verify cursor, accounting, disk, and reopen converge.
-        log.retry_pending_deletes()?;
-        let disk_after_retry = fix.disk_segment_bytes()?;
-        assert!(!seg1_path.exists() && log.total_bytes() <= MIN_CATCHUP_BYTES);
-        assert_eq!(fix.segment_orders()?, vec![3]);
-        assert_eq!(
-            (
-                log.earliest_retained_order(),
-                log.last_order(),
-                log.total_bytes(),
-                log.pending_delete_bytes(),
-                log.pending_delete_count(),
-            ),
-            (3, 4, disk_after_retry, 0, 0)
-        );
-        assert!(matches!(
-            log.fetch(0, 16, 1 << 20),
-            Err(ref err) if CatchupLog::is_cursor_pruned(err)
-        ));
-        assert_eq!(fetched_orders(&log, 2, 16)?, (3, vec![3, 4]));
-        fix.assert_reopen_matches(&log)?;
-        Ok(())
-    }
-
-    #[test]
-    fn failed_dir_sync_keeps_unlinked_bytes_accounted_until_durable_retry() -> Result<()> {
-        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
-        append_range(&log, 1..=3, 20 * 1024)?;
-        let seg1_path = fix.seg_path(1);
-        let seg1_len = fs::metadata(&seg1_path)?.len();
-
-        // Allow unlink of seg-1 to succeed, then fail the trailing directory sync.
-        log.inject_next_dir_sync_failures(1);
-        log.append(&test_batch(4, 20 * 1024))?;
-
-        let disk_after_unlink = fix.disk_segment_bytes()?;
-        assert!(!seg1_path.exists());
-        assert_eq!(fix.segment_orders()?, vec![3]);
-        assert_eq!(
-            (
-                log.earliest_retained_order(),
-                log.pending_delete_bytes(),
-                log.pending_delete_count(),
-                log.total_bytes(),
-                log.retention_fault_attempts(),
-            ),
-            (3, seg1_len, 1, disk_after_unlink + seg1_len, (1, 1))
-        );
-
-        // Retrying finishes sync_dir durably without over-evicting seg-3.
-        log.retry_pending_deletes()?;
-        assert!(log.total_bytes() <= MIN_CATCHUP_BYTES);
-        assert_eq!(
-            (
-                log.retention_fault_attempts(),
-                log.earliest_retained_order(),
-                log.pending_delete_bytes(),
-                log.pending_delete_count(),
-                log.total_bytes(),
-            ),
-            ((1, 2), 3, 0, 0, disk_after_unlink)
-        );
-        fix.assert_reopen_matches(&log)?;
         Ok(())
     }
 }

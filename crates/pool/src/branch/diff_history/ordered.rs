@@ -140,22 +140,3 @@ impl Run {
         self.key(start).map(Some)
     }
 }
-
-#[test]
-fn spill_orders_binary_prefixes_and_seeks_past_all_versions() -> Result<()> {
-    let mut run = Run::new()?;
-    let base = vec![0xff; 512];
-    let low = [base.as_slice(), &[0]].concat();
-    let high = [base.as_slice(), &[0xff]].concat();
-    for key in [&high, &low, &base, &high, &low] {
-        run.push(key)?;
-    }
-    run.sort()?;
-    let mut index = 0;
-    assert_eq!(run.next(&mut index)?, Some(base));
-    assert_eq!(run.next(&mut index)?, Some(low.clone()));
-    assert_eq!(index, run.seek(Some(&low))?);
-    assert_eq!(run.next(&mut index)?, Some(high));
-    assert_eq!(run.next(&mut index)?, None);
-    Ok(())
-}

@@ -26,10 +26,8 @@ use fallback as platform;
 #[cfg(target_os = "linux")]
 use linux as platform;
 
-#[cfg(test)]
-pub(crate) use aligned::StagedAllocObserver;
 pub(crate) use aligned::{AlignedBuf, AlignedPage, AlignedPair, AlignedPool};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 pub(crate) use aligned::{StagingWriter, is_aligned_range};
 pub(crate) use ops::{BatchResults, DirectOp, DurableWrite, tear_write};
 

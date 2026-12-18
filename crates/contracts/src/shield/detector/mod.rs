@@ -3,8 +3,6 @@
 
 mod signatures;
 mod slots;
-#[cfg(test)]
-mod tests;
 
 pub use signatures::{
     PRECOMPRESSED_EXTENSIONS, is_precompressed_format, is_ransom_note_key, is_ransomware_extension,

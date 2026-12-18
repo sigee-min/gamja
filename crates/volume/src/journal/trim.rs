@@ -211,20 +211,6 @@ impl Shard {
         Ok(heads.into())
     }
 
-    /// Stage, in the checkpoint transaction advancing the cut to `through`, the deletion of every
-    /// override whose surviving members are all at or below `through`.
-    #[cfg(test)]
-    pub(super) fn retire_checkpointed_heads(
-        &self,
-        tx: &mut Transaction<'_>,
-        through: u64,
-    ) -> Result<()> {
-        for head in self.pending_heads_through(tx, through)? {
-            tx.delete(&head.key)?;
-        }
-        Ok(())
-    }
-
     /// Delete overrides already covered by the durable checkpoint `through` at recovery, bounded
     /// per transaction by `store.limits()`, so residue from earlier stores cannot accumulate.
     pub(super) fn retire_residual_heads(&self, through: u64) -> Result<()> {

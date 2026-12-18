@@ -166,21 +166,6 @@ impl ApprovalJournal {
         Ok((lane, free))
     }
 
-    #[cfg(test)]
-    pub(in crate::journal::approval) fn approve_batch(
-        &self,
-        records: &mut [BatchRecord<'_>],
-        project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
-    ) -> Result<(usize, Vec<PublishedRecord>)> {
-        let (lane, free) = self.claim_lane()?;
-        if records.len() > free {
-            return Err(ApprovalJournal::checkpoint_space_exhausted(
-                ApprovalJournal::LANE_NEEDS_CHECKPOINT_SPACE,
-            ));
-        }
-        lane.approve_batch(records, project)
-    }
-
     pub(in crate::journal::approval) fn claim_lane(&self) -> Result<(Lane<'_>, usize)> {
         self.healthy()?;
         let mut candidates = (1 << self.lanes.len()) - 1;
