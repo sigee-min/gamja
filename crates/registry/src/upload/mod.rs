@@ -190,6 +190,8 @@ mod phase;
 mod preflight;
 mod start;
 pub(crate) use append::append;
+#[cfg(test)]
+pub(crate) use append::append_inline;
 use cleanup::cleanup_parts;
 pub(crate) use cleanup::{cancel, cleanup, cleanup_intent};
 pub(crate) use finish::finish;

@@ -4,6 +4,23 @@ use contracts::slab::SlabPort;
 use storage::blobs;
 mod settlement;
 
+fn blob_key(repo: &str, digest: &str) -> String {
+    format!(
+        "{}/blobs/{}",
+        wire::repo_key(repo),
+        wire::digest_hex(digest)
+    )
+}
+
+fn gateways() -> (State, State) {
+    let mut a = test_state();
+    a.objects = Arc::new(contracts::test_support::MemObjects::new());
+    let mut b = test_state();
+    b.objects = a.objects.clone();
+    b.tables = a.tables.clone();
+    (a, b)
+}
+
 fn registry(shard: &pool::MicroStoreShard) -> model::Result<State> {
     let (store, bridge) = shard.engine_composition_store();
     let engine = table::engine::TableEngine::with_bridge(
@@ -234,7 +251,7 @@ fn promotion(case: CrashCase) -> model::Result<()> {
                 if i == 3 {
                     let other = novel_scope(shard)?;
                     let ds = state.config.dataset;
-                    let public = wire::blob_key("team/test", &wire::sha(b""));
+                    let public = blob_key("team/test", &wire::sha(b""));
                     assert!(matches!(
                         other.put_object_bytes(
                             ds,
@@ -400,7 +417,7 @@ fn promotion(case: CrashCase) -> model::Result<()> {
             if i == 3 {
                 let other = novel_scope(shard)?;
                 let ds = state.config.dataset;
-                let public = wire::blob_key("team/test", &wire::sha(b""));
+                let public = blob_key("team/test", &wire::sha(b""));
                 other.head_object(ds, &public)?;
                 assert!(matches!(
                     state.objects.head_object(ds, &public),
@@ -555,6 +572,95 @@ fn promotion(case: CrashCase) -> model::Result<()> {
     Ok(())
 }
 
+fn interrupt_final(state: &State, i: usize) -> String {
+    let name = format!("interrupted/s{i}");
+    let mut value = upload::create(state, &name, "writer").unwrap();
+    let k = upload::key(&value.binding.id);
+    let (_, rev) = storage::load_upload_kv::<Upload>(state, &k)
+        .unwrap()
+        .unwrap();
+    value.phase = crate::upload::UploadPhase::Finalizing;
+    value.bytes = if i == 2 {
+        contracts::MAX_BUFFERED_PUT_BYTES as u64 + 1
+    } else {
+        11
+    };
+    let rev = storage::put_upload_kv_rev(state, &k, rev, &value).unwrap();
+    let stage = blobs::begin(state, &value, rev, &wire::sha(b"interrupted")).unwrap();
+    let key = stage.key();
+    // Stop before the first PUT or between the segment PUT and its row CAS.
+    if i == 1 {
+        return key;
+    }
+    let key = if i == 2 {
+        format!("{key}/s{:016}", 0)
+    } else {
+        key
+    };
+    state
+        .objects
+        .put_object_bytes(
+            state.config.dataset,
+            &key,
+            b"interrupted",
+            model::ObjectCondition::Missing,
+            wire::sha(b"interrupted").as_bytes(),
+        )
+        .unwrap();
+    key
+}
+
+fn publish_layers(state: &Arc<State>, i: usize) -> Vec<(String, String, String)> {
+    let bytes = b"identical bytes in arbitrary user repositories";
+    let digest = wire::sha(bytes);
+    let mut proof = Vec::new();
+    // Two equal digests share one shard, three other repositories live on
+    // separate shards. Keep the combined approval payload within one ring.
+    let suffixes: &[&str] = match i {
+        0 => &["alpha.1", "bravo/sub-repo"],
+        1 => &["alpha.1", "alpha.1"],
+        _ => &["alpha.1"],
+    };
+    for suffix in suffixes {
+        let repo = format!("projects/s{i}/{suffix}");
+        let value = upload::create(state, &repo, "writer").unwrap();
+        let id = value.binding.id.clone();
+        let (_, rev) = upload::get(state, &repo, &id, "writer").unwrap();
+        upload::append_inline(state, &id, value, rev, bytes, true).unwrap();
+        *state.tables.after_blob_commit.lock() = Some(Box::new(|| {}));
+        let result = upload::finish(state, &repo, &id, "writer", &digest).unwrap();
+        assert!(state.tables.after_blob_commit.lock().is_none());
+        assert_eq!(result.cleanup, result.parts);
+        proof.push((repo, id, result.generation.unwrap()));
+    }
+
+    proof
+}
+
+fn verify_layers(state: &Arc<State>, proof: &[(String, String, String)]) {
+    let bytes = b"identical bytes in arbitrary user repositories";
+    let digest = wire::sha(bytes);
+    for (repo, id, generation) in proof {
+        let result = upload::finish(state, repo, id, "writer", &digest).unwrap();
+        assert_eq!(result.generation.as_ref(), Some(generation));
+    }
+    for group in proof.chunk_by(|a, b| a.0 == b.0) {
+        let repo = &group[0].0;
+        let live = blobs::resolve(state, repo, &digest).unwrap();
+        let read = live.open(state).unwrap();
+        blobs::delete(state, live).unwrap();
+        let mut out = vec![];
+        read.body.copy(0, read.object.size, &mut out).unwrap();
+        assert_eq!(out, bytes);
+        for (_, id, _) in group {
+            let (result, _) = upload::get(state, repo, id, "writer").unwrap();
+            assert!(upload::finish(state, repo, id, "writer", &digest).is_err());
+            storage::remove_settled_upload(state, &result).unwrap();
+        }
+        delete_repo(state, repo, true, None, None).unwrap();
+    }
+}
+
 #[test]
 fn publication_loses_to_cancel_or_delete_on_each_of_four_shards() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -573,7 +679,7 @@ fn publication_loses_to_cancel_or_delete_on_each_of_four_shards() -> model::Resu
             assert!(matches!(
                 state.objects.put_object_bytes(
                     state.config.dataset,
-                    &wire::blob_key(&repo, &wire::sha(b"")),
+                    &blob_key(&repo, &wire::sha(b"")),
                     b"",
                     model::ObjectCondition::Any,
                     &[]
@@ -680,4 +786,3 @@ fn delayed_producer_cannot_revive_an_expired_reservation() {
             .is_empty()
     );
 }
-
