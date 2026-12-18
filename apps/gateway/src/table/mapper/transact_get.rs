@@ -1,11 +1,11 @@
 //! `TransactGetItems` mapper for DynamoDB JSON 1.0 with bounded parallel scatter-gather.
 
-use super::{as_obj, opt_str};
+use super::{as_obj, batch::fan_out_map, opt_str};
 use crate::table::{
     admission::{TableAdmissionController, transact_cost_rcu},
     coordinator_2pc::PartitionExecutor,
     dynamo::{decode_attr_names, decode_key, encode_item},
-    error::{CancellationCode, DynamoError, DynamoErrorCode, DynamoErrorMapper},
+    error::{CancellationCode, DynamoError, DynamoErrorMapper},
 };
 use contracts::table::{
     GetItemReq, Item, TableConflictReason, TableId, TablePort, TableSchema,
@@ -20,30 +20,11 @@ use std::{
 /// Maximum items in a single DynamoDB `TransactGetItems` request.
 pub(crate) const MAX_TRANSACT_GET_ITEMS: usize = 100;
 
-struct ParsedGetItem {
+struct GetItemTask {
     index: usize,
     table_id: TableId,
     pk_bytes: Vec<u8>,
     req: GetItemReq,
-}
-
-struct ParsedTransactGet {
-    items: Vec<ParsedGetItem>,
-    per_table_counts: BTreeMap<TableId, (Arc<TableSchema>, usize)>,
-}
-
-struct TransactGetTask {
-    index: usize,
-    table_id: TableId,
-    pk_bytes: Vec<u8>,
-    port: Arc<dyn TablePort>,
-    req: GetItemReq,
-}
-
-enum GetAttempt {
-    Ready { index: usize, item: Option<Item> },
-    Moved(ParsedGetItem),
-    Failed { index: usize, err: model::Error },
 }
 
 pub(super) fn handle_transact_get(
@@ -51,19 +32,6 @@ pub(super) fn handle_transact_get(
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let parsed = parse_transact_get_items(body, executor)?;
-    admit_transact_get_tables(admission, parsed.per_table_counts)?;
-
-    let total_items = parsed.items.len();
-    let tasks = route_tasks(parsed.items, executor)?;
-    let items = execute_transact_get_tasks(total_items, tasks, executor)?;
-    encode_transact_get_response(items)
-}
-
-fn parse_transact_get_items(
-    body: &Value,
-    executor: &dyn PartitionExecutor,
-) -> Result<ParsedTransactGet, DynamoError> {
     let obj = as_obj(body, "TransactGetItems")?;
     let raw_items = obj
         .get("TransactItems")
@@ -83,21 +51,32 @@ fn parse_transact_get_items(
     let mut schema_cache: BTreeMap<&str, Arc<TableSchema>> = BTreeMap::new();
     let mut per_table_counts: BTreeMap<TableId, (Arc<TableSchema>, usize)> = BTreeMap::new();
     let mut parsed = Vec::with_capacity(raw_items.len());
-
     for (index, entry) in raw_items.iter().enumerate() {
         let (schema, item) = parse_single_get_entry(index, entry, executor, &mut schema_cache)?;
-        let tid = schema.id;
         per_table_counts
-            .entry(tid)
+            .entry(schema.id)
             .and_modify(|(_, count)| *count += 1)
             .or_insert((schema, 1));
         parsed.push(item);
     }
 
-    Ok(ParsedTransactGet {
-        items: parsed,
-        per_table_counts,
-    })
+    for (tid, (schema, count)) in per_table_counts {
+        admission.admit_read(tid, schema.throughput, transact_cost_rcu(count))?;
+    }
+
+    let total_items = parsed.len();
+    let items = execute_transact_get(total_items, parsed, executor)?;
+    let responses: Vec<Value> = items
+        .into_iter()
+        .map(|opt| {
+            let mut slot = Map::new();
+            if let Some(item) = opt {
+                slot.insert("Item".into(), Value::Object(encode_item(&item)?));
+            }
+            Ok(Value::Object(slot))
+        })
+        .collect::<Result<_, DynamoError>>()?;
+    Ok(serde_json::json!({ "Responses": responses }))
 }
 
 fn parse_single_get_entry<'a>(
@@ -105,7 +84,7 @@ fn parse_single_get_entry<'a>(
     entry: &'a Value,
     executor: &dyn PartitionExecutor,
     schema_cache: &mut BTreeMap<&'a str, Arc<TableSchema>>,
-) -> Result<(Arc<TableSchema>, ParsedGetItem), DynamoError> {
+) -> Result<(Arc<TableSchema>, GetItemTask), DynamoError> {
     let entry_obj = entry
         .as_object()
         .ok_or_else(|| DynamoError::validation("TransactGetItem must be an object"))?;
@@ -118,7 +97,6 @@ fn parse_single_get_entry<'a>(
         .get("Get")
         .and_then(Value::as_object)
         .ok_or_else(|| DynamoError::validation("TransactGetItem requires a Get object"))?;
-
     let table_name = get_obj
         .get("TableName")
         .and_then(Value::as_str)
@@ -143,7 +121,6 @@ fn parse_single_get_entry<'a>(
     let pk_bytes = key
         .encode_partition_key()
         .map_err(|e| DynamoError::validation(e.to_string()))?;
-
     let req = GetItemReq {
         table_id: schema.id,
         key,
@@ -151,62 +128,54 @@ fn parse_single_get_entry<'a>(
         projection_expr: opt_str(get_obj, "ProjectionExpression"),
         expr_attr_names: decode_attr_names(get_obj.get("ExpressionAttributeNames"))?,
     };
-
+    let table_id = schema.id;
     Ok((
-        Arc::clone(&schema),
-        ParsedGetItem {
+        schema,
+        GetItemTask {
             index,
-            table_id: schema.id,
+            table_id,
             pk_bytes,
             req,
         },
     ))
 }
 
-fn admit_transact_get_tables(
-    admission: &TableAdmissionController,
-    per_table_counts: BTreeMap<TableId, (Arc<TableSchema>, usize)>,
-) -> Result<(), DynamoError> {
-    for (tid, (schema, count)) in per_table_counts {
-        admission.admit_read(tid, schema.throughput, transact_cost_rcu(count))?;
-    }
-    Ok(())
-}
+type RoutedGetTask = (GetItemTask, Arc<dyn TablePort>);
 
 fn route_tasks(
-    parsed: Vec<ParsedGetItem>,
+    parsed: Vec<GetItemTask>,
     executor: &dyn PartitionExecutor,
-) -> Result<Vec<TransactGetTask>, DynamoError> {
-    let mut tasks = Vec::with_capacity(parsed.len());
-    for item in parsed {
-        let range = executor.route_key(item.table_id, &item.pk_bytes)?;
-        let port = executor.port_for_partition(item.table_id, range.id)?;
-        tasks.push(TransactGetTask {
-            index: item.index,
-            table_id: item.table_id,
-            pk_bytes: item.pk_bytes,
-            port,
-            req: item.req,
-        });
-    }
-    Ok(tasks)
+) -> Result<Vec<RoutedGetTask>, DynamoError> {
+    parsed
+        .into_iter()
+        .map(|item| {
+            let range = executor.route_key(item.table_id, &item.pk_bytes)?;
+            let port = executor.port_for_partition(item.table_id, range.id)?;
+            Ok((item, port))
+        })
+        .collect()
 }
 
-fn execute_transact_get_tasks(
+fn execute_transact_get(
     total_items: usize,
-    tasks: Vec<TransactGetTask>,
+    parsed: Vec<GetItemTask>,
     executor: &dyn PartitionExecutor,
 ) -> Result<Vec<Option<Item>>, DynamoError> {
-    let attempts = run_fanout(tasks, "transact_get worker panicked", run_get_once)?;
-    let mut results: Vec<Option<Item>> = vec![None; total_items];
-    let mut moved: Vec<ParsedGetItem> = Vec::new();
-    let mut failures: Vec<(usize, model::Error)> = Vec::new();
+    let tasks = route_tasks(parsed, executor)?;
+    let attempts = fan_out_map(tasks, "transact_get worker panicked", |(item, port)| {
+        let outcome = port.get_item(&item.req).map(|r| r.item);
+        (item, outcome)
+    })?;
 
-    for attempt in attempts {
-        match attempt {
-            GetAttempt::Ready { index, item } => results[index] = item,
-            GetAttempt::Moved(item) => moved.push(item),
-            GetAttempt::Failed { index, err } => failures.push((index, err)),
+    let mut results: Vec<Option<Item>> = vec![None; total_items];
+    let mut moved = Vec::new();
+    let mut failures = Vec::new();
+
+    for (item, outcome) in attempts {
+        match outcome {
+            Ok(row) => results[item.index] = row,
+            Err(err) if is_partition_moved_error(&err) => moved.push(item),
+            Err(err) => failures.push((item.index, err)),
         }
     }
 
@@ -218,10 +187,10 @@ fn execute_transact_get_tasks(
             }
         }
         let retry_tasks = route_tasks(moved, executor)?;
-        let retried = run_fanout(
+        let retried = fan_out_map(
             retry_tasks,
             "transact_get retry worker panicked",
-            run_get_retry,
+            |(item, port)| (item.index, port.get_item(&item.req).map(|r| r.item)),
         )?;
         for (index, outcome) in retried {
             match outcome {
@@ -234,42 +203,7 @@ fn execute_transact_get_tasks(
     if !failures.is_empty() {
         return Err(classify_transact_get_failures(total_items, failures));
     }
-
     Ok(results)
-}
-
-fn run_get_once(task: TransactGetTask) -> GetAttempt {
-    match task.port.get_item(&task.req) {
-        Ok(resp) => GetAttempt::Ready {
-            index: task.index,
-            item: resp.item,
-        },
-        Err(err) if is_partition_moved_error(&err) => GetAttempt::Moved(ParsedGetItem {
-            index: task.index,
-            table_id: task.table_id,
-            pk_bytes: task.pk_bytes,
-            req: task.req,
-        }),
-        Err(err) => GetAttempt::Failed {
-            index: task.index,
-            err,
-        },
-    }
-}
-
-fn run_get_retry(task: TransactGetTask) -> (usize, model::Result<Option<Item>>) {
-    (task.index, task.port.get_item(&task.req).map(|r| r.item))
-}
-
-fn run_fanout<T, R, F>(items: Vec<T>, panic_msg: &'static str, f: F) -> Result<Vec<R>, DynamoError>
-where
-    T: Send + 'static,
-    R: Send + 'static,
-    F: Fn(T) -> R + Send + Sync + 'static,
-{
-    model::exec::global_fanout_pool()
-        .map(items, f)
-        .map_err(|_| DynamoError::new(DynamoErrorCode::InternalServerError, panic_msg))
 }
 
 fn classify_transact_get_failures(
@@ -302,18 +236,4 @@ fn classify_transact_get_failures(
         return err;
     }
     DynamoError::transaction_canceled_for_reasons(total_items, &cancel_failures)
-}
-
-fn encode_transact_get_response(items: Vec<Option<Item>>) -> Result<Value, DynamoError> {
-    let responses: Vec<Value> = items
-        .into_iter()
-        .map(|opt| {
-            let mut slot = Map::new();
-            if let Some(item) = opt {
-                slot.insert("Item".into(), Value::Object(encode_item(&item)?));
-            }
-            Ok(Value::Object(slot))
-        })
-        .collect::<Result<_, DynamoError>>()?;
-    Ok(serde_json::json!({ "Responses": responses }))
 }

@@ -2,12 +2,11 @@
 
 pub(crate) mod codec;
 pub(crate) mod http;
-pub(crate) mod hybrid;
 pub(crate) mod pipeline;
 pub(crate) mod pushdown;
 
-pub(crate) use http::handle_target_query_vectors_with_branch;
 pub use http::{VectorGatewayBackend, handle_target_compact_vectors};
-pub(crate) use hybrid::{
+pub(crate) use pipeline::{
     handle_target_hybrid_search_with_branch, handle_target_multivec_search_with_branch,
+    handle_target_query_vectors_with_branch,
 };
