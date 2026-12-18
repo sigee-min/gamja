@@ -91,6 +91,7 @@ fn receipt_key(intent: &Intent, region: &str) -> String {
 pub(crate) enum PublicationFailure {
     FunctionRejected,
     Denied,
+    SecondBoundaryExpired,
     Unconfirmed(StateError),
 }
 
@@ -441,7 +442,9 @@ impl Publications {
         self.attempt(scope, lease, descriptor, owner)
             .map_err(|failure| match failure {
                 PublicationFailure::FunctionRejected => storage("function publication rejected"),
-                PublicationFailure::Denied => storage("publication authorization denied"),
+                PublicationFailure::Denied | PublicationFailure::SecondBoundaryExpired => {
+                    storage("publication authorization denied")
+                }
                 PublicationFailure::Unconfirmed(error) => error,
             })
     }
@@ -531,6 +534,7 @@ impl Publications {
                 return Err(storage("invalid participant action").into());
             }
         }
+        let second_boundary_only = scope.guards.sole_second_boundary_deadline(deadline);
         let (mut actions, deadline) = self.guarded(scope, actions, deadline)?;
         let publication_items =
             actions.len() + contracts::stack_rpc::mutation::PUBLICATION_REGISTRY_ITEMS;
@@ -553,6 +557,7 @@ impl Publications {
         req.client_request_token = Some(attempt.0);
         let mut voted = None;
         let mut denied = false;
+        let mut second_boundary_expired = false;
         #[cfg(test)]
         super::tests::pause(super::tests::Stage::Publication);
         let result = Table2pcCoordinator::publish_before(
@@ -583,6 +588,8 @@ impl Publications {
                 }
                 if now >= deadline {
                     denied = true;
+                    second_boundary_expired =
+                        second_boundary_only.is_some_and(|competing| now < competing);
                     return Err(model::Error::Unauthorized);
                 }
                 Ok(())
@@ -606,9 +613,21 @@ impl Publications {
                 && self.receipt(&db, &h, scope.region, intent)?.is_none()
                 && {
                     let current = self.header(&db)?;
-                    current.deployment == h.deployment && current.etag == previous
+                    current.deployment == h.deployment
+                        && current.etag == previous
+                        && current.revision == h.revision
+                        && current.lease == h.lease
                 }
             {
+                if second_boundary_expired
+                    && matches!(
+                        intent.address.kind,
+                        stack::engine::ResourceKind::IamPolicy
+                            | stack::engine::ResourceKind::IamRole
+                    )
+                {
+                    return Err(PublicationFailure::SecondBoundaryExpired);
+                }
                 return Err(PublicationFailure::Denied);
             }
             if outcome != Outcome::Commit {

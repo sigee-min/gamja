@@ -16,62 +16,37 @@ mod internal {
         sigv4::{SigV4Credentials, sha256_hex, sign_v4},
     };
     use contracts::{
-        table::{BatchGetReq, PlatformTableClient},
+        table::PlatformTableClient,
         test_support::{HookedTable, MemTable},
     };
     use http::{HeaderMap, HeaderValue};
-    use model::Error;
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     };
 
     #[derive(Default)]
     pub(crate) struct CountingMemTable {
         pub inner: Arc<MemTable>,
-        pub after_snapshot: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
         pub get_calls: AtomicUsize,
         pub batch_get_calls: AtomicUsize,
         pub query_calls: AtomicUsize,
         pub scan_calls: AtomicUsize,
-        pub fail_next_write: AtomicBool,
-        pub fail_next_transact: AtomicBool,
-        pub transact_calls: AtomicUsize,
-        pub lose_next_transact_reply: AtomicBool,
-        pub after_get: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-        pub last_get_projection: parking_lot::Mutex<Option<String>>,
         pub last_query_projection: parking_lot::Mutex<Option<String>>,
-        pub batch_get_key_counts: parking_lot::Mutex<Vec<usize>>,
-        pub last_batch_get_consistent: parking_lot::Mutex<Option<bool>>,
-        pub last_batch_get_projection: parking_lot::Mutex<Option<String>>,
         pub get_item_keys: parking_lot::Mutex<Vec<String>>,
     }
 
     impl CountingMemTable {
         pub fn table_port(self: &Arc<Self>) -> HookedTable {
-            let s_put = Arc::clone(self);
             let s_get = Arc::clone(self);
             let s_query = Arc::clone(self);
             let s_bg = Arc::clone(self);
             let s_snap = Arc::clone(self);
-            let s_tx = Arc::clone(self);
             HookedTable::new(self.inner.clone())
-                .on_put(move |port, req| {
-                    if s_put.fail_next_write.swap(false, Ordering::SeqCst) {
-                        return Err(Error::backend_message("injected put failure"));
-                    }
-                    port.put_item(req)
-                })
                 .on_get(move |port, req| {
                     s_get.get_calls.fetch_add(1, Ordering::AcqRel);
                     s_get.get_item_keys.lock().push(format!("{:?}", req.key));
-                    *s_get.last_get_projection.lock() = req.projection_expr.clone();
-                    let result = port.get_item(req)?;
-                    let hook = s_get.after_get.lock().take();
-                    if let Some(hook) = hook {
-                        hook();
-                    }
-                    Ok(result)
+                    port.get_item(req)
                 })
                 .on_query(move |port, req| {
                     s_query.query_calls.fetch_add(1, Ordering::AcqRel);
@@ -79,45 +54,13 @@ mod internal {
                     port.query(req)
                 })
                 .on_batch_get(move |port, req| {
-                    s_bg.record_batch_get(req);
+                    s_bg.batch_get_calls.fetch_add(1, Ordering::AcqRel);
                     port.batch_get(req)
                 })
                 .on_batch_get_snapshot(move |port, entry| {
-                    let req = BatchGetReq {
-                        tables: vec![entry.clone()],
-                        page_bytes: None,
-                    };
-                    s_snap.record_batch_get(&req);
-                    let result = port.batch_get(&req)?;
-                    let hook = s_snap.after_snapshot.lock().take();
-                    if let Some(hook) = hook {
-                        hook();
-                    }
-                    Ok(result)
+                    s_snap.batch_get_calls.fetch_add(1, Ordering::AcqRel);
+                    port.batch_get_snapshot(entry)
                 })
-                .on_transact_write(move |port, req| {
-                    s_tx.transact_calls.fetch_add(1, Ordering::Relaxed);
-                    if s_tx.fail_next_transact.swap(false, Ordering::SeqCst)
-                        || s_tx.fail_next_write.swap(false, Ordering::SeqCst)
-                    {
-                        return Err(Error::backend_message("injected transact failure"));
-                    }
-                    let response = port.transact_write(req)?;
-                    if s_tx.lose_next_transact_reply.swap(false, Ordering::SeqCst) {
-                        return Err(Error::OutcomeUnknown("lost transaction reply".into()));
-                    }
-                    Ok(response)
-                })
-        }
-
-        fn record_batch_get(&self, req: &BatchGetReq) {
-            self.batch_get_calls.fetch_add(1, Ordering::AcqRel);
-            let key_count: usize = req.tables.iter().map(|t| t.keys.len()).sum();
-            self.batch_get_key_counts.lock().push(key_count);
-            if let Some(first) = req.tables.first() {
-                *self.last_batch_get_consistent.lock() = Some(first.consistent_read);
-                *self.last_batch_get_projection.lock() = first.projection_expr.clone();
-            }
         }
 
         pub fn into_client(self: &Arc<Self>) -> PlatformTableClient {
@@ -135,7 +78,6 @@ mod internal {
         pub fn reset_read_counts(&self) {
             self.get_calls.store(0, Ordering::Release);
             self.batch_get_calls.store(0, Ordering::Release);
-            self.batch_get_key_counts.lock().clear();
             self.get_item_keys.lock().clear();
         }
 

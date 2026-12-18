@@ -601,3 +601,315 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
     auth.quiesce(Duration::from_secs(2)).await.unwrap();
     idp.shutdown().await;
 }
+
+#[tokio::test]
+async fn stack_iam_publication_reauthorizes_once_and_denies_when_permission_expires_at_boundary() {
+    use auth::{
+        ReadonlyAuthorityOpen, authz::http::StackIamGate, http::front_door::FrontDoorTransport,
+        sigv4::sign_request, static_key::CreateStaticKeyRequest,
+    };
+    use bytes::Bytes;
+    use contracts::{
+        headers::STACK_MUTATION,
+        stack_rpc::{
+            self, Lease, StackTarget,
+            mutation::{
+                Action, Effect, Kind, MutationContext, ServiceCall, ServiceOwner, ServiceReply,
+            },
+        },
+        table::platform_specs::{
+            auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec,
+            shield_quarantine_spec,
+        },
+    };
+    use http_body_util::{BodyExt, Full};
+    use model::time::{Clock, ManualClock};
+    use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use transport::{
+        AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig,
+        public_client::credentials::Credentials, start_multiplex_tls,
+    };
+
+    const START_MS: u64 = 1_700_000_000_999;
+    const SECOND_BOUNDARY_MS: u64 = 1_700_000_001_000;
+    const SIGN_SECS: u64 = 1_700_000_000;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        ExpireOnceThenPublish,
+        AlwaysExpireSecondBoundary,
+        GenericUnauthorized,
+    }
+
+    struct ControlledOwner {
+        clock: Arc<ManualClock>,
+        mode: parking_lot::Mutex<Mode>,
+        iam_calls: AtomicUsize,
+        committed: AtomicUsize,
+        seen_op_ids: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl ServiceOwner for ControlledOwner {
+        fn execute(&self, request: ServiceCall) -> model::Result<ServiceReply> {
+            match request.effect {
+                Effect::InspectReceipt => Ok(ServiceReply::Missing),
+                Effect::Iam(_) => {
+                    let call_idx = self.iam_calls.fetch_add(1, Ordering::SeqCst);
+                    self.seen_op_ids
+                        .lock()
+                        .push(request.evaluation.context.operation_id.clone());
+                    let mode = *self.mode.lock();
+                    match mode {
+                        Mode::ExpireOnceThenPublish if call_idx == 0 => {
+                            // Cross the exclusive whole-second boundary by 1 ms on first attempt.
+                            self.clock.advance_ms(1);
+                            assert_eq!(self.clock.now_ms(), SECOND_BOUNDARY_MS);
+                            Ok(ServiceReply::SecondBoundaryExpired)
+                        }
+                        Mode::ExpireOnceThenPublish => {
+                            self.committed.fetch_add(1, Ordering::SeqCst);
+                            Ok(ServiceReply::Published("iam-inc-1".into()))
+                        }
+                        Mode::AlwaysExpireSecondBoundary => {
+                            self.clock.advance_ms(1);
+                            Ok(ServiceReply::SecondBoundaryExpired)
+                        }
+                        Mode::GenericUnauthorized => Err(Error::Unauthorized),
+                    }
+                }
+                _ => Err(Error::Unauthorized),
+            }
+        }
+    }
+
+    // Bootstrap shared tables and static keys with a normal Authority, then open a
+    // clock-controlled Authority over the same tables.
+    let tables = mem_tables();
+    tables
+        .ensure_tables(&[
+            auth_sessions_spec(),
+            auth_policies_spec(),
+            auth_resource_policies_spec(),
+            shield_quarantine_spec(),
+        ])
+        .unwrap();
+    let bootstrap = Authority::new(tables.clone(), loopback_cfg(ORG, None))
+        .await
+        .unwrap();
+    bootstrap
+        .authz_store()
+        .upsert_namespace(
+            &ActorAuthority::root(),
+            auth::authz::UpsertNamespaceInput {
+                namespace: "root".into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        )
+        .unwrap();
+    let valid_key = bootstrap
+        .create_static_key_as_root(CreateStaticKeyRequest {
+            name: "stack-iam-valid".into(),
+            description: "valid across second boundary".into(),
+            namespace: Some("root".into()),
+            role_arn: None,
+            policy_json: Some(
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:CreatePolicy","Resource":"*"}]}"#
+                    .into(),
+            ),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    // 2023-11-14T22:13:21Z == 1_700_000_001s (the exact second boundary).
+    let expiring_key = bootstrap
+        .create_static_key_as_root(CreateStaticKeyRequest {
+            name: "stack-iam-expiring".into(),
+            description: "permission expires at second boundary".into(),
+            namespace: Some("root".into()),
+            role_arn: None,
+            policy_json: Some(
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:CreatePolicy","Resource":"*","Condition":{"DateLessThan":{"aws:CurrentTime":"2023-11-14T22:13:21Z"}}}]}"#
+                    .into(),
+            ),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    bootstrap.quiesce(Duration::from_secs(2)).await.unwrap();
+
+    let clock = ManualClock::arc(START_MS);
+    let ReadonlyAuthorityOpen::Ready(auth) = Authority::open_readonly_classified(
+        tables,
+        Box::new(loopback_cfg(ORG, None)),
+        clock.clone(),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected initialized authority");
+    };
+
+    // Start a loopback mTLS publication server backed by ControlledOwner.
+    let (ca_cert, ca) = CaAuthority::generate("iam-reauth-test", model::time::now_secs()).unwrap();
+    let issue = |serial, role| {
+        let kp = generate_keypair_and_pop(|_| b"iam-reauth".to_vec()).unwrap();
+        let signed = ca
+            .sign_leaf(&LeafCertSpec {
+                serial,
+                role,
+                node_id: "iam-reauth",
+                dns_names: &["localhost".into()],
+                ip_addrs: &[Ipv4Addr::LOCALHOST.into()],
+                pubkey_sec1: &kp.pubkey_sec1,
+                now_unix_secs: model::time::now_secs(),
+                ttl_secs: 3600,
+            })
+            .unwrap();
+        (signed.cert_pem, kp.key_pem)
+    };
+    let (srv_cert, srv_key) = issue(1, PeerRole::Agent);
+    let (cli_cert, cli_key) = issue(2, PeerRole::Console);
+    let owner = Arc::new(ControlledOwner {
+        clock: clock.clone(),
+        mode: parking_lot::Mutex::new(Mode::ExpireOnceThenPublish),
+        iam_calls: AtomicUsize::new(0),
+        committed: AtomicUsize::new(0),
+        seen_op_ids: parking_lot::Mutex::new(Vec::new()),
+    });
+    let services = MultiplexServices::default()
+        .with_publications(owner.clone())
+        .with_table(transport::TableServices::new(Arc::new(
+            contracts::test_support::MemTable::new(),
+        )));
+    let ca_pem = ca_cert.cert_pem.as_bytes();
+    let server = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        services,
+        srv_cert.as_bytes(),
+        srv_key.as_bytes(),
+        ca_pem,
+    )
+    .unwrap();
+    let pool = AgentPool::direct(
+        AgentEndpoint::direct(server.address()),
+        AgentPoolConfig::mtls(ca_pem, cli_cert.as_bytes(), cli_key.as_bytes()).unwrap(),
+    )
+    .unwrap();
+
+    let send_publish = |key: &auth::static_key::StaticKeyCreated, op_id: &str| {
+        let auth = auth.clone();
+        let pool = pool.clone();
+        let access_key = key.access_key.clone();
+        let secret_key = key.secret_access_key.clone();
+        let op_id = op_id.to_owned();
+        async move {
+            let body = Bytes::from_static(
+                br#"{"name":"app-read","namespace":"root","policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}}"#,
+            );
+            let ctx = MutationContext {
+                target: StackTarget {
+                    account: "root".into(),
+                    stack: "demo".into(),
+                    target: "main".into(),
+                },
+                lease: Lease {
+                    holder: "worker".into(),
+                    token: "lease-token".into(),
+                    expires_at_ms: START_MS + 120_000,
+                },
+                kind: Kind::IamPolicy,
+                logical: "app-read".into(),
+                name: "app-read".into(),
+                action: Action::Create,
+                expected_revision: None,
+                operation_id: op_id,
+                dependencies: Default::default(),
+                payload: model::ChunkId::from_bytes(&body).0,
+            };
+            let mut signed = http::Request::builder()
+                .method(http::Method::POST)
+                .uri("/auth/v1/authz/policies")
+                .header("host", "127.0.0.1:33333")
+                .header("origin", ORG)
+                .header(STACK_MUTATION, ctx.encode(&body).unwrap())
+                .body(body.clone())
+                .unwrap();
+            sign_request(
+                &mut signed,
+                &Credentials {
+                    access_key_id: access_key,
+                    secret_access_key: secret_key,
+                    session_token: None,
+                    expires_at: None,
+                },
+                "us-east-1",
+                "iam",
+                SIGN_SECS,
+            )
+            .unwrap();
+            let (mut parts, body) = signed.into_parts();
+            let transport = FrontDoorTransport::direct_plaintext(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            parts.extensions.insert(StackIamGate {
+                action: "iam:CreatePolicy",
+                resource: "*".into(),
+                region: "us-east-1".into(),
+                transport,
+                sync_deadline_ms: START_MS + 60_000,
+            });
+            parts.extensions.insert(pool);
+            let req = http::Request::from_parts(parts, Full::new(body));
+            auth.handle_buffered_http_request(req, transport).await
+        }
+    };
+
+    // Scenario 1: still-valid principal crosses a second boundary during publication.
+    // Reauthorizes from scratch once, preserves operation_id, commits exactly one effect & receipt.
+    let op1 = "11".repeat(32);
+    let resp = send_publish(&valid_key, &op1).await;
+    assert_eq!(resp.status(), 200);
+    let resp_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let reply: ServiceReply = stack_rpc::decode(&resp_bytes).unwrap();
+    assert!(matches!(reply, ServiceReply::Published(ref id) if id == "iam-inc-1"));
+    assert_eq!(owner.iam_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(owner.committed.load(Ordering::SeqCst), 1);
+    assert_eq!(*owner.seen_op_ids.lock(), vec![op1.clone(), op1]);
+
+    // Scenario 2: permission expires at that same second boundary -> fresh authorization
+    // denies with 401 and publishes zero effects.
+    clock.set_ms(START_MS);
+    owner.iam_calls.store(0, Ordering::SeqCst);
+    owner.committed.store(0, Ordering::SeqCst);
+    owner.seen_op_ids.lock().clear();
+    *owner.mode.lock() = Mode::ExpireOnceThenPublish;
+    let op2 = "22".repeat(32);
+    let resp = send_publish(&expiring_key, &op2).await;
+    assert_eq!(resp.status(), 401);
+    assert_eq!(owner.iam_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(owner.committed.load(Ordering::SeqCst), 0);
+
+    // Negative check A: if the fresh attempt also hits SecondBoundaryExpired, fail closed
+    // with 401 after exactly one retry (never leak internal variant).
+    clock.set_ms(START_MS);
+    owner.iam_calls.store(0, Ordering::SeqCst);
+    owner.committed.store(0, Ordering::SeqCst);
+    *owner.mode.lock() = Mode::AlwaysExpireSecondBoundary;
+    let resp = send_publish(&valid_key, &"33".repeat(32)).await;
+    assert_eq!(resp.status(), 401);
+    assert_eq!(owner.iam_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(owner.committed.load(Ordering::SeqCst), 0);
+
+    // Negative check B: generic 401 (Unauthorized) never retries.
+    clock.set_ms(START_MS);
+    owner.iam_calls.store(0, Ordering::SeqCst);
+    owner.committed.store(0, Ordering::SeqCst);
+    *owner.mode.lock() = Mode::GenericUnauthorized;
+    let resp = send_publish(&valid_key, &"44".repeat(32)).await;
+    assert_eq!(resp.status(), 401);
+    assert_eq!(owner.iam_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(owner.committed.load(Ordering::SeqCst), 0);
+
+    server.shutdown().unwrap();
+    auth.quiesce(Duration::from_secs(2)).await.unwrap();
+}

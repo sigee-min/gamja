@@ -1,7 +1,7 @@
 //! Table stream configuration and deterministic schema revision updates.
 
 use super::TableSchema;
-use crate::table::TableConflict;
+use crate::{binary_serde::skip_none_in_human_readable as skip_none, table::TableConflict};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -52,7 +52,7 @@ pub struct StreamGeneration {
     pub view_type: StreamViewType,
     pub enabled: bool,
     pub activation_seq: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub closure_seq: Option<u64>,
 }
 

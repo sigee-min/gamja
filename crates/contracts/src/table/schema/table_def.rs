@@ -175,12 +175,12 @@ pub struct TableSchema {
     pub throughput: ProvisionedThroughput,
     pub created_at_ms: u64,
     pub incarnation: u64,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub stream_specification: Option<super::StreamSpecification>,
     /// Zero is the initial catalog revision. Installing a missing descriptor
     /// requires a live catalog incarnation; split targets are installed from
     /// their fenced source snapshot instead.
     pub schema_version: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub stream_specification: Option<super::StreamSpecification>,
 }
 
 impl TableSchema {

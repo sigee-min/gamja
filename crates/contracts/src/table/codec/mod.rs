@@ -16,7 +16,6 @@ use frame::{
 pub(crate) use frame::{Reader, WireCodec, Writer};
 mod payloads;
 pub use payloads::encoded_cdc_record_wire_bytes;
-mod schema;
 
 use super::{
     decision::{DecisionReply, DecisionRequest},
@@ -32,11 +31,13 @@ use super::{
         DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PutItemReq, PutItemResp, QueryReq,
         QueryResp, ScanReq, ScanResp, UpdateItemReq, UpdateItemResp,
     },
-    item::{AttributeValue, Item, MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES},
+    item::{
+        AttributeValue, Item, MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES, validate_item_with_limit,
+    },
     partition::{PartitionDirectorySnapshot, PartitionRange},
     schema::{
-        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, MAX_BOUNDARY_BYTES, TableId,
-        TableName, TableSchema, TableSchemaUpdate, TableSpec,
+        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, MAX_BOUNDARY_BYTES,
+        StreamSpecification, TableId, TableName, TableSchema, TableSchemaUpdate, TableSpec,
     },
 };
 use model::{Error, Result};
@@ -204,6 +205,31 @@ fn read_validated_schema(r: &mut Reader<'_>) -> Result<TableSchema> {
     Ok(s)
 }
 
+fn write_schema_update<B: batch::WireSink>(
+    w: &mut Writer<'_, B>,
+    update: &TableSchemaUpdate,
+) -> Result<()> {
+    match update {
+        TableSchemaUpdate::SetStreamSpecification(spec) => {
+            spec.validate()?;
+            w.write_serde(&(0u8, Some(spec)))
+        }
+    }
+}
+
+fn read_schema_update(r: &mut Reader<'_>) -> Result<TableSchemaUpdate> {
+    match r.u8()? {
+        0 => {
+            let spec = r
+                .read_serde::<Option<StreamSpecification>>()?
+                .ok_or_else(|| Error::corruption("missing stream specification"))?;
+            spec.validate()?;
+            Ok(TableSchemaUpdate::SetStreamSpecification(spec))
+        }
+        _ => Err(Error::corruption("unknown table schema update")),
+    }
+}
+
 fn read_fences(r: &mut Reader<'_>) -> Result<Vec<(TableId, u64)>> {
     let len = r.u32()? as usize;
     if len == 0 || len > MAX_SCHEMA_FENCES {
@@ -344,7 +370,7 @@ table_rpc_contract! {
     31 => UpdateTableSchema {
             table_id: TableId = read_validated_id(r), write_validated_id(w, *table_id),
             expected_schema_version: u64 = r.u64(), { w.u64(*expected_schema_version); Ok::<_, Error>(()) },
-            update: TableSchemaUpdate = TableSchemaUpdate::wire_decode(r), update.wire_encode(w),
+            update: TableSchemaUpdate = read_schema_update(r), write_schema_update(w, update),
         }
         | targets: vec![(*table_id, true)];
     24 => ListTables
@@ -379,7 +405,7 @@ table_rpc_contract! {
 
 pub fn encode_attribute_value(val: &AttributeValue) -> Result<Vec<u8>> {
     val.validate()?;
-    encode_framed(FrameKind::AttributeValue, |w| w.write_attr(val, 0))
+    encode_framed(FrameKind::AttributeValue, |w| w.write_serde(val))
 }
 
 /// Encodes an `Item` directly into `out` in `GJTB01` `AttributeValue::M` format without cloning.
@@ -389,6 +415,7 @@ pub fn encode_item_into(item: &Item, out: &mut Vec<u8>) -> Result<()> {
 
 /// Encodes an `Item` directly into `out` in `GJTB01` `AttributeValue::M` format enforcing `max_bytes`.
 pub fn encode_item_into_with_limit(item: &Item, max_bytes: usize, out: &mut Vec<u8>) -> Result<()> {
+    validate_item_with_limit(item, max_bytes)?;
     encode_framed_into_with_limits(
         FrameKind::AttributeValue,
         out,
@@ -396,7 +423,7 @@ pub fn encode_item_into_with_limit(item: &Item, max_bytes: usize, out: &mut Vec<
         max_bytes,
         |w| {
             w.u8(6);
-            w.write_item(item)
+            w.write_serde(item)
         },
     )
 }
@@ -422,7 +449,9 @@ fn decode_item_input(bytes: FrameInput<'_>, limit: usize) -> Result<Item> {
                     "expected map attribute for encoded table item",
                 ));
             }
-            r.read_item()
+            let item: Item = r.read_serde()?;
+            validate_item_with_limit(&item, limit)?;
+            Ok(item)
         },
     )
 }
@@ -443,7 +472,7 @@ fn decode_attribute_input(bytes: FrameInput<'_>, max_bytes: usize) -> Result<Att
         frame_cap_for_item_limit(max_bytes),
         max_bytes,
         |r| {
-            let val = r.read_attr(0)?;
+            let val: AttributeValue = r.read_serde()?;
             val.validate_with_limit(max_bytes)?;
             Ok(val)
         },
@@ -545,132 +574,111 @@ fn hash_with_scratch(
     Ok(sink.finalize_bytes())
 }
 
-pub fn encode_table_schema(schema: &TableSchema) -> Result<Vec<u8>> {
-    schema.validate()?;
-    encode_framed(FrameKind::TableSchema, |w| schema.wire_encode(w))
+macro_rules! framed_codec_pair {
+    ($enc:ident, $dec:ident, $ty:ty, $kind:expr) => {
+        pub fn $enc(v: &$ty) -> Result<Vec<u8>> {
+            encode_framed($kind, |w| v.wire_encode(w))
+        }
+        pub fn $dec(bytes: &[u8]) -> Result<$ty> {
+            decode_framed(bytes, $kind, <$ty>::wire_decode)
+        }
+    };
+    ($enc:ident, $dec:ident, $ty:ty, $kind:expr, validated) => {
+        pub fn $enc(v: &$ty) -> Result<Vec<u8>> {
+            v.validate()?;
+            encode_framed($kind, |w| v.wire_encode(w))
+        }
+        pub fn $dec(bytes: &[u8]) -> Result<$ty> {
+            decode_framed(bytes, $kind, |r| {
+                let v = <$ty>::wire_decode(r)?;
+                v.validate()?;
+                Ok(v)
+            })
+        }
+    };
+    ($enc:ident, $dec:ident, $ty:ty, $kind:expr, platform) => {
+        pub fn $enc(v: &$ty) -> Result<Vec<u8>> {
+            let mut buf = Vec::with_capacity(256);
+            encode_framed_into_with_limits(
+                $kind,
+                &mut buf,
+                MAX_PLATFORM_WIRE_FRAME_BYTES,
+                MAX_PLATFORM_ITEM_BYTES,
+                |w| v.wire_encode(w),
+            )?;
+            Ok(buf)
+        }
+        pub fn $dec(bytes: &[u8]) -> Result<$ty> {
+            decode_framed_with_limits(
+                bytes,
+                $kind,
+                MAX_PLATFORM_WIRE_FRAME_BYTES,
+                MAX_PLATFORM_ITEM_BYTES,
+                <$ty>::wire_decode,
+            )
+        }
+    };
 }
 
-pub fn decode_table_schema(bytes: &[u8]) -> Result<TableSchema> {
-    decode_framed(bytes, FrameKind::TableSchema, read_validated_schema)
-}
-
-pub fn encode_partition_range(range: &PartitionRange) -> Result<Vec<u8>> {
-    range.validate()?;
-    encode_framed(FrameKind::PartitionRange, |w| range.wire_encode(w))
-}
-
-pub fn decode_partition_range(bytes: &[u8]) -> Result<PartitionRange> {
-    decode_framed(bytes, FrameKind::PartitionRange, |r| {
-        let range = PartitionRange::wire_decode(r)?;
-        range.validate()?;
-        Ok(range)
-    })
-}
-
-pub fn encode_partition_directory(dir: &PartitionDirectorySnapshot) -> Result<Vec<u8>> {
-    dir.validate()?;
-    encode_framed(FrameKind::PartitionDirectory, |w| dir.wire_encode(w))
-}
-
-pub fn decode_partition_directory(bytes: &[u8]) -> Result<PartitionDirectorySnapshot> {
-    decode_framed(bytes, FrameKind::PartitionDirectory, |r| {
-        let dir = PartitionDirectorySnapshot::wire_decode(r)?;
-        dir.validate()?;
-        Ok(dir)
-    })
-}
-
-pub fn encode_rpc_request(req: &TableRpcRequest) -> Result<Vec<u8>> {
-    encode_framed(FrameKind::RpcRequest, |w| req.wire_encode(w))
-}
-
-pub fn decode_rpc_request(bytes: &[u8]) -> Result<TableRpcRequest> {
-    decode_framed(bytes, FrameKind::RpcRequest, TableRpcRequest::wire_decode)
-}
-
-pub fn encode_rpc_response(resp: &TableRpcResponse) -> Result<Vec<u8>> {
-    encode_framed(FrameKind::RpcResponse, |w| resp.wire_encode(w))
-}
-
-pub fn decode_rpc_response(bytes: &[u8]) -> Result<TableRpcResponse> {
-    decode_framed(bytes, FrameKind::RpcResponse, TableRpcResponse::wire_decode)
-}
-
-/// Encodes a `TableRpcRequest` for `PlatformManaged` tables using the `16 MiB` item bound.
-pub fn encode_platform_rpc_request(req: &TableRpcRequest) -> Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(256);
-    encode_framed_into_with_limits(
-        FrameKind::RpcRequest,
-        &mut buf,
-        MAX_PLATFORM_WIRE_FRAME_BYTES,
-        MAX_PLATFORM_ITEM_BYTES,
-        |w| req.wire_encode(w),
-    )?;
-    Ok(buf)
-}
-
-/// Decodes a `TableRpcRequest` for `PlatformManaged` tables using the `16 MiB` item bound.
-pub fn decode_platform_rpc_request(bytes: &[u8]) -> Result<TableRpcRequest> {
-    decode_framed_with_limits(
-        bytes,
-        FrameKind::RpcRequest,
-        MAX_PLATFORM_WIRE_FRAME_BYTES,
-        MAX_PLATFORM_ITEM_BYTES,
-        TableRpcRequest::wire_decode,
-    )
-}
-
-/// Encodes a `TableRpcResponse` for `PlatformManaged` tables using the `16 MiB` item bound.
-pub fn encode_platform_rpc_response(resp: &TableRpcResponse) -> Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(256);
-    encode_framed_into_with_limits(
-        FrameKind::RpcResponse,
-        &mut buf,
-        MAX_PLATFORM_WIRE_FRAME_BYTES,
-        MAX_PLATFORM_ITEM_BYTES,
-        |w| resp.wire_encode(w),
-    )?;
-    Ok(buf)
-}
-
-/// Decodes a `TableRpcResponse` for `PlatformManaged` tables using the `16 MiB` item bound.
-pub fn decode_platform_rpc_response(bytes: &[u8]) -> Result<TableRpcResponse> {
-    decode_framed_with_limits(
-        bytes,
-        FrameKind::RpcResponse,
-        MAX_PLATFORM_WIRE_FRAME_BYTES,
-        MAX_PLATFORM_ITEM_BYTES,
-        TableRpcResponse::wire_decode,
-    )
-}
-
-/// Encodes an `EnsurePlatformTablesRequest` into a `GJTB01` wire frame.
-pub fn encode_ensure_platform_tables_request(req: &EnsurePlatformTablesRequest) -> Result<Vec<u8>> {
-    encode_framed(FrameKind::EnsurePlatformReq, |w| req.wire_encode(w))
-}
-
-/// Decodes a `GJTB01`-framed `EnsurePlatformTablesRequest`.
-pub fn decode_ensure_platform_tables_request(bytes: &[u8]) -> Result<EnsurePlatformTablesRequest> {
-    decode_framed(
-        bytes,
-        FrameKind::EnsurePlatformReq,
-        EnsurePlatformTablesRequest::wire_decode,
-    )
-}
-
-/// Encodes an `EnsurePlatformTablesReply` into a `GJTB01` wire frame.
-pub fn encode_ensure_platform_tables_reply(reply: &EnsurePlatformTablesReply) -> Result<Vec<u8>> {
-    encode_framed(FrameKind::EnsurePlatformReply, |w| reply.wire_encode(w))
-}
-
-/// Decodes a `GJTB01`-framed `EnsurePlatformTablesReply`.
-pub fn decode_ensure_platform_tables_reply(bytes: &[u8]) -> Result<EnsurePlatformTablesReply> {
-    decode_framed(
-        bytes,
-        FrameKind::EnsurePlatformReply,
-        EnsurePlatformTablesReply::wire_decode,
-    )
-}
+framed_codec_pair!(
+    encode_table_schema,
+    decode_table_schema,
+    TableSchema,
+    FrameKind::TableSchema,
+    validated
+);
+framed_codec_pair!(
+    encode_partition_range,
+    decode_partition_range,
+    PartitionRange,
+    FrameKind::PartitionRange,
+    validated
+);
+framed_codec_pair!(
+    encode_partition_directory,
+    decode_partition_directory,
+    PartitionDirectorySnapshot,
+    FrameKind::PartitionDirectory,
+    validated
+);
+framed_codec_pair!(
+    encode_rpc_request,
+    decode_rpc_request,
+    TableRpcRequest,
+    FrameKind::RpcRequest
+);
+framed_codec_pair!(
+    encode_rpc_response,
+    decode_rpc_response,
+    TableRpcResponse,
+    FrameKind::RpcResponse
+);
+framed_codec_pair!(
+    encode_platform_rpc_request,
+    decode_platform_rpc_request,
+    TableRpcRequest,
+    FrameKind::RpcRequest,
+    platform
+);
+framed_codec_pair!(
+    encode_platform_rpc_response,
+    decode_platform_rpc_response,
+    TableRpcResponse,
+    FrameKind::RpcResponse,
+    platform
+);
+framed_codec_pair!(
+    encode_ensure_platform_tables_request,
+    decode_ensure_platform_tables_request,
+    EnsurePlatformTablesRequest,
+    FrameKind::EnsurePlatformReq
+);
+framed_codec_pair!(
+    encode_ensure_platform_tables_reply,
+    decode_ensure_platform_tables_reply,
+    EnsurePlatformTablesReply,
+    FrameKind::EnsurePlatformReply
+);
 
 /// Maximum encoded frame size for the selected logical item limit.
 pub const fn frame_cap_for_item_limit(max_item_bytes: usize) -> usize {

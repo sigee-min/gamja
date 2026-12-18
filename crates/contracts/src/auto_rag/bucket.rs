@@ -311,7 +311,7 @@ pub struct PendingGeneration {
 }
 
 /// Immutable catalog identity of a bucket table being created.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketAutoIndexCreationIntent {
     pub target_table: String,
     pub incarnation: u64,

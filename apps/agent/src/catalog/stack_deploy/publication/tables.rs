@@ -4,8 +4,9 @@
 use super::{Publications, storage};
 use contracts::table::ddl_publication::Plan;
 use contracts::table::{
-    TransactWriteAction,
+    EnsurePlatformTablesRequest, PlatformTableEnsurePort, TableName, TransactWriteAction,
     decision::{DecisionId, Outcome},
+    platform_specs::tx_decisions_spec,
 };
 use model::{Error, Result};
 use stack::{
@@ -28,6 +29,38 @@ fn unexpected() -> Error {
 }
 
 impl Publications {
+    /// Ensure the decision table exists before planning a stack table mutation.
+    /// A registry created before first decision provisioning skips bootstrap_specs,
+    /// so only a confirmed `NotFound` may trigger provisioning via the canonical
+    /// `tx_decisions_spec`; incompatible schemas and lookup errors fail closed.
+    fn ensure_decision_table(&self) -> Result<()> {
+        let spec = tx_decisions_spec();
+        let name = TableName::parse(&spec.name)?;
+        let schema = match self.0.router.get_table_schema_by_name(&name) {
+            Ok(schema) => schema,
+            Err(Error::NotFound) => {
+                let reply = self
+                    .0
+                    .router
+                    .ensure_platform_tables(&EnsurePlatformTablesRequest {
+                        tables: vec![spec.clone()],
+                    })?;
+                let [table] = reply.tables.as_slice() else {
+                    return Err(Error::corruption("invalid decision ensure reply"));
+                };
+                if table.name != spec.name || table.service != spec.service {
+                    return Err(Error::corruption("invalid decision ensure reply"));
+                }
+                self.0.router.get_table_schema(table.table_id)?
+            }
+            Err(err) => return Err(err),
+        };
+        if !spec.matches_existing(&schema) {
+            return Err(Error::corruption("unexpected decision schema"));
+        }
+        Ok(())
+    }
+
     /// The authorized owner retains this immutable plan for receipt replay.
     pub fn plan_table(&self, request: CatalogRequest) -> Result<(Plan, Placement)> {
         if !matches!(
@@ -36,6 +69,7 @@ impl Publications {
         ) {
             return Err(Error::Unauthorized);
         }
+        self.ensure_decision_table()?;
         match self
             .0
             .router

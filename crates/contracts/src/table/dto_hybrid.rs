@@ -118,13 +118,6 @@ pub enum PayloadPredicate {
         min: Option<f64>,
         max: Option<f64>,
     },
-    RangeBounds {
-        attribute: String,
-        min: Option<f64>,
-        min_inclusive: bool,
-        max: Option<f64>,
-        max_inclusive: bool,
-    },
     BoolEq {
         attribute: String,
         value: bool,
@@ -133,12 +126,19 @@ pub enum PayloadPredicate {
         attribute: String,
         tags: Vec<String>,
     },
+    And(Vec<PayloadPredicate>),
+    Or(Vec<PayloadPredicate>),
+    RangeBounds {
+        attribute: String,
+        min: Option<f64>,
+        min_inclusive: bool,
+        max: Option<f64>,
+        max_inclusive: bool,
+    },
     TagContainsAll {
         attribute: String,
         tags: Vec<String>,
     },
-    And(Vec<PayloadPredicate>),
-    Or(Vec<PayloadPredicate>),
 }
 
 impl PayloadPredicate {
@@ -353,11 +353,11 @@ pub struct HybridQueryReq {
     pub fusion: FusionStrategy,
     #[serde(default)]
     pub payload_filter: Option<PayloadPredicate>,
-    #[serde(default = "default_top_k")]
+    #[serde(default = "default_top_k", with = "crate::binary_serde::usize_u32")]
     pub top_k: usize,
-    #[serde(default)]
+    #[serde(default, with = "crate::binary_serde::opt_usize_u32")]
     pub nprobe: Option<usize>,
-    #[serde(default)]
+    #[serde(default, with = "crate::binary_serde::opt_usize_u32")]
     pub ef_search: Option<usize>,
     #[serde(default)]
     pub consistent_read: bool,
@@ -479,7 +479,7 @@ pub struct MultiVectorQueryReq {
     pub query_vectors: Vec<Vec<f32>>,
     #[serde(default)]
     pub payload_filter: Option<PayloadPredicate>,
-    #[serde(default = "default_top_k")]
+    #[serde(default = "default_top_k", with = "crate::binary_serde::usize_u32")]
     pub top_k: usize,
     #[serde(default)]
     pub consistent_read: bool,

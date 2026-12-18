@@ -301,6 +301,10 @@ pub struct EpochGuards {
     credentials: Option<u64>,
     quarantine: Option<u64>,
     deadline: u64,
+    /// Strictly larger competing deadline when `deadline` is solely the
+    /// whole-second evidence window for a stack-bound IAM publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    competing_deadline: Option<u64>,
 }
 
 /// A publication writes the operation receipt and the deployment header CAS.
@@ -365,7 +369,31 @@ impl EpochGuards {
             credentials,
             quarantine,
             deadline,
+            competing_deadline: None,
         })
+    }
+
+    pub fn with_competing_deadline(mut self, competing: u64) -> Self {
+        if self.deadline != 0 && self.deadline < competing {
+            self.competing_deadline = Some(competing);
+        }
+        self
+    }
+
+    /// Returns the tightest competing deadline iff `self.deadline` is strictly
+    /// bounded by the whole-second evidence window alone (never a tie or shorter
+    /// lease, sync, or credential deadline).
+    pub fn sole_second_boundary_deadline(&self, lease_deadline: u64) -> Option<u64> {
+        let competing = self.competing_deadline?.min(lease_deadline);
+        (self.deadline != 0 && self.deadline < competing).then_some(competing)
+    }
+
+    pub fn is_sole_second_boundary_expiry(&self, now_ms: u64, lease_deadline: u64) -> bool {
+        now_ms != 0
+            && now_ms >= self.deadline
+            && self
+                .sole_second_boundary_deadline(lease_deadline)
+                .is_some_and(|competing| now_ms < competing)
     }
 
     pub fn with_operator(mut self, issuer_payload: String, directory: String) -> Result<Self> {
@@ -606,6 +634,10 @@ pub enum ServiceReply {
         arn: String,
         revision_id: String,
     },
+    /// Private mTLS signal for stack-bound IAM publication: proven whole-second
+    /// evidence-window expiry with confirmed no-effect abort. Never returned to
+    /// public clients.
+    SecondBoundaryExpired,
 }
 
 #[derive(Serialize, Deserialize)]

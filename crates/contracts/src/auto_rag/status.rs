@@ -6,7 +6,10 @@ use super::{
 };
 #[cfg(feature = "control")]
 use crate::events::CloudEvent;
-use crate::validation::{validate_bucket_name, validate_object_key};
+use crate::{
+    binary_serde::{opt_raw_bytes, opt_str_u32, skip_none_in_human_readable as skip_none},
+    validation::{validate_bucket_name, validate_object_key},
+};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +25,7 @@ pub struct AutoRagStats {
     pub failed_events: u64,
     pub dlq_count: u64,
     pub last_sync_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none", with = "opt_str_u32")]
     pub last_error: Option<String>,
 }
 
@@ -30,19 +33,19 @@ pub struct AutoRagStats {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocChunkIndexRecord {
-    pub derivation: super::DerivationFingerprint,
-    /// False while incompatible rows may have been partially written.
-    pub committed: bool,
     pub policy_id: String,
     pub bucket: String,
     pub object_key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub source_etag: Option<String>,
     #[serde(default)]
     pub source_chunk_hashes: Vec<String>,
     #[serde(default)]
     pub chunk_item_keys: Vec<(String, String)>,
     pub updated_at_ms: u64,
+    pub derivation: super::DerivationFingerprint,
+    /// False while incompatible rows may have been partially written.
+    pub committed: bool,
 }
 
 impl DocChunkIndexRecord {
@@ -79,6 +82,7 @@ pub struct AutoRagDlqEntry {
     pub event_type: String,
     pub bucket: String,
     pub object_key: String,
+    #[serde(with = "crate::binary_serde::str_u32")]
     pub error: String,
     pub retry_count: u32,
     pub failed_at_ms: u64,
@@ -191,15 +195,51 @@ pub struct AutoRagObjectEvent {
     pub kind: AutoRagEventKind,
     pub bucket: String,
     pub object_key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub etag: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub content_type: Option<String>,
     pub timestamp_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none", with = "opt_raw_bytes")]
     pub payload: Option<Vec<u8>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "skip_none",
+        with = "opt_source_chunks_bin"
+    )]
     pub source_chunks: Option<Vec<Vec<u8>>>,
+}
+
+mod opt_source_chunks_bin {
+    use super::{MAX_AUTO_RAG_OBJECT_BYTES, MAX_AUTO_RAG_SOURCE_CHUNKS};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    #[derive(Serialize)]
+    struct Ref<'a>(#[serde(with = "crate::binary_serde::vec_raw_bytes")] &'a [Vec<u8>]);
+    struct Owned(Vec<Vec<u8>>);
+    impl<'de> Deserialize<'de> for Owned {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            crate::binary_serde::vec_raw_bytes::deserialize_bounded(
+                d,
+                MAX_AUTO_RAG_SOURCE_CHUNKS,
+                MAX_AUTO_RAG_OBJECT_BYTES as usize,
+            )
+            .map(Self)
+        }
+    }
+    pub fn serialize<S: Serializer>(v: &Option<Vec<Vec<u8>>>, s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            v.serialize(s)
+        } else {
+            v.as_deref().map(Ref).serialize(s)
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Vec<u8>>>, D::Error> {
+        if d.is_human_readable() {
+            Option::<Vec<Vec<u8>>>::deserialize(d)
+        } else {
+            Ok(Option::<Owned>::deserialize(d)?.map(|o| o.0))
+        }
+    }
 }
 
 impl AutoRagObjectEvent {

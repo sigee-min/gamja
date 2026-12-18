@@ -2,144 +2,138 @@
 //! Sealed binary codecs for [`BucketAutoIndexJobRecord`] (`\x82rag_job/`) and
 //! [`AutoRagDocMeta`] (`\x82rag_doc/`).
 
-use super::{CODEC_VERSION, ENDIAN, MAX_BUCKET_BYTES, MAX_ETAG_BYTES, MAX_TABLE_OR_INDEX_BYTES};
+use super::{
+    AUTO_RAG_WIRE_CONFIG, CODEC_VERSION, ENDIAN, MAX_BUCKET_BYTES, MAX_ETAG_BYTES,
+    MAX_TABLE_OR_INDEX_BYTES, check_len, check_lens, decode_sealed, encode_sealed,
+};
 use crate::{
     auto_rag::{
         AutoRagDocMeta, BucketAutoIndexCreationIntent, BucketAutoIndexJobRecord,
         GenerationRetirement, MAX_AUTO_RAG_ID_BYTES, MAX_BUCKET_GENERATION_HISTORY,
         PendingGeneration, RetiringGeneration,
     },
+    binary_serde::{WireInput, decode_prefix, encode_into},
     table::{MAX_GENERATION_FINGERPRINT_BYTES, TableGeneration, TableId, TableName},
     validation::MAX_OBJECT_KEY_BYTES,
 };
 use model::{
     Error, Result,
-    binary::{BinaryReader, BinaryWriter, Magic, open_sealed_frame, seal_versioned_frame},
+    binary::{Magic, open_sealed_frame, seal_versioned_frame},
 };
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
-/// Sealed frame magic for [`BucketAutoIndexJobRecord`] under `\x82rag_job/`.
 pub const AUTO_RAG_JOB_MAGIC: &[u8; 8] = &Magic::AutoRagJob.as_8();
-
-/// Sealed frame magic for [`AutoRagDocMeta`] under `\x82rag_doc/`.
 pub const AUTO_RAG_DOC_MAGIC: &[u8; 8] = &Magic::AutoRagDoc.as_8();
+const AUTO_RAG_CREATION_MAGIC: &[u8; 8] = &Magic::AutoRagCreation.as_8();
 
-fn write_pending_generation(w: &mut BinaryWriter, pending: &PendingGeneration) -> Result<()> {
-    w.write_u64(pending.generation, ENDIAN);
-    w.write_u64(pending.table_id.get(), ENDIAN);
-    w.write_str_u16(
-        &pending.provider_fingerprint,
-        MAX_GENERATION_FINGERPRINT_BYTES,
-        "pending_provider_fingerprint",
-        ENDIAN,
+type RetiringHead = (u64, TableId, u64, u64);
+type RetiringTail = (Option<u64>, bool, GenerationRetirement);
+
+#[derive(Serialize, Deserialize)]
+struct JobHead<'a> {
+    bucket: Cow<'a, str>,
+    policy_id: Cow<'a, str>,
+    target_table: Cow<'a, str>,
+    active_generation: u64,
+    active_table_id: TableId,
+    active_provider_fingerprint: Cow<'a, str>,
+    backfill_cursor_after_key: Option<Cow<'a, str>>,
+    backfill_done: bool,
+    backfill_indexed: u64,
+    backfill_pending: u64,
+    backfill_failed: u64,
+    pending_generation: Option<Cow<'a, PendingGeneration>>,
+    retiring_heads: Vec<RetiringHead>,
+    last_reconciled_ms: Option<u64>,
+    updated_at_ms: u64,
+    owned: bool,
+    activated_at: u64,
+}
+
+fn check_job(j: &BucketAutoIndexJobRecord, decode: bool) -> Result<()> {
+    check_lens(
+        decode,
+        &[
+            (j.bucket.len(), MAX_BUCKET_BYTES, "bucket"),
+            (j.policy_id.len(), MAX_AUTO_RAG_ID_BYTES, "policy_id"),
+            (
+                j.target_table.len(),
+                MAX_TABLE_OR_INDEX_BYTES,
+                "target_table",
+            ),
+            (
+                j.active_provider_fingerprint.len(),
+                MAX_GENERATION_FINGERPRINT_BYTES,
+                "active_provider_fingerprint",
+            ),
+            (
+                j.backfill_cursor_after_key.as_deref().map_or(0, str::len),
+                MAX_OBJECT_KEY_BYTES,
+                "backfill_cursor_after_key",
+            ),
+            (
+                j.retiring_generations.len(),
+                MAX_BUCKET_GENERATION_HISTORY,
+                "retiring_generations",
+            ),
+        ],
     )?;
-    w.write_opt_str_u16(
-        pending.cursor_after_key.as_deref(),
-        MAX_OBJECT_KEY_BYTES,
-        "pending_cursor_after_key",
-        ENDIAN,
-    )?;
-    w.write_u64(pending.indexed, ENDIAN);
-    w.write_u64(pending.pending, ENDIAN);
-    w.write_u64(pending.failed, ENDIAN);
+    if let Some(p) = &j.pending_generation {
+        check_lens(
+            decode,
+            &[
+                (
+                    p.provider_fingerprint.len(),
+                    MAX_GENERATION_FINGERPRINT_BYTES,
+                    "pending_provider_fingerprint",
+                ),
+                (
+                    p.cursor_after_key.as_deref().map_or(0, str::len),
+                    MAX_OBJECT_KEY_BYTES,
+                    "pending_cursor_after_key",
+                ),
+            ],
+        )?;
+    }
     Ok(())
 }
 
-fn read_pending_generation(r: &mut BinaryReader<'_>) -> Result<PendingGeneration> {
-    let generation = r.read_u64(ENDIAN)?;
-    let table_id = TableId(r.read_u64(ENDIAN)?);
-    let provider_fingerprint = r
-        .read_str_u16(
-            MAX_GENERATION_FINGERPRINT_BYTES,
-            "pending_provider_fingerprint",
-            ENDIAN,
-        )?
-        .to_owned();
-    let cursor_after_key = r
-        .read_opt_str_u16(MAX_OBJECT_KEY_BYTES, "pending_cursor_after_key", ENDIAN)?
-        .map(str::to_owned);
-    let indexed = r.read_u64(ENDIAN)?;
-    let pending = r.read_u64(ENDIAN)?;
-    let failed = r.read_u64(ENDIAN)?;
-    Ok(PendingGeneration {
-        generation,
-        table_id,
-        provider_fingerprint,
-        cursor_after_key,
-        indexed,
-        pending,
-        failed,
-    })
-}
-
 /// Encode [`BucketAutoIndexJobRecord`] into a compact BLAKE3-sealed binary frame.
-pub fn encode_bucket_job(job: &BucketAutoIndexJobRecord) -> Result<Vec<u8>> {
+pub fn encode_bucket_job(j: &BucketAutoIndexJobRecord) -> Result<Vec<u8>> {
+    check_job(j, false)?;
+    let heads: Vec<RetiringHead> = j
+        .retiring_generations
+        .iter()
+        .map(|r| (r.generation, r.table_id, r.swapped_at_ms, r.drain_until_ms))
+        .collect();
+    let head = JobHead {
+        bucket: Cow::Borrowed(&j.bucket),
+        policy_id: Cow::Borrowed(&j.policy_id),
+        target_table: Cow::Borrowed(&j.target_table),
+        active_generation: j.active_generation,
+        active_table_id: j.active_table_id,
+        active_provider_fingerprint: Cow::Borrowed(&j.active_provider_fingerprint),
+        backfill_cursor_after_key: j.backfill_cursor_after_key.as_deref().map(Cow::Borrowed),
+        backfill_done: j.backfill_done,
+        backfill_indexed: j.backfill_indexed,
+        backfill_pending: j.backfill_pending,
+        backfill_failed: j.backfill_failed,
+        pending_generation: j.pending_generation.as_ref().map(Cow::Borrowed),
+        retiring_heads: heads,
+        last_reconciled_ms: j.last_reconciled_ms,
+        updated_at_ms: j.updated_at_ms,
+        owned: j.owned,
+        activated_at: j.activated_at,
+    };
     seal_versioned_frame(AUTO_RAG_JOB_MAGIC, CODEC_VERSION, ENDIAN, 256, |w| {
-        w.write_str_u16(&job.bucket, MAX_BUCKET_BYTES, "bucket", ENDIAN)?;
-        w.write_str_u16(&job.policy_id, MAX_AUTO_RAG_ID_BYTES, "policy_id", ENDIAN)?;
-        w.write_str_u16(
-            &job.target_table,
-            MAX_TABLE_OR_INDEX_BYTES,
-            "target_table",
-            ENDIAN,
-        )?;
-        w.write_u64(job.active_generation, ENDIAN);
-        w.write_u64(job.active_table_id.get(), ENDIAN);
-        w.write_str_u16(
-            &job.active_provider_fingerprint,
-            MAX_GENERATION_FINGERPRINT_BYTES,
-            "active_provider_fingerprint",
-            ENDIAN,
-        )?;
-        w.write_opt_str_u16(
-            job.backfill_cursor_after_key.as_deref(),
-            MAX_OBJECT_KEY_BYTES,
-            "backfill_cursor_after_key",
-            ENDIAN,
-        )?;
-        w.write_bool(job.backfill_done);
-        w.write_u64(job.backfill_indexed, ENDIAN);
-        w.write_u64(job.backfill_pending, ENDIAN);
-        w.write_u64(job.backfill_failed, ENDIAN);
-        match &job.pending_generation {
-            None => w.write_u8(0),
-            Some(pending) => {
-                w.write_u8(1);
-                write_pending_generation(w, pending)?;
-            }
-        }
-        w.write_len_u32(
-            job.retiring_generations.len(),
-            MAX_BUCKET_GENERATION_HISTORY,
-            "retiring_generations",
-            ENDIAN,
-        )?;
-        for ret in &job.retiring_generations {
-            w.write_u64(ret.generation, ENDIAN);
-            w.write_u64(ret.table_id.get(), ENDIAN);
-            w.write_u64(ret.swapped_at_ms, ENDIAN);
-            w.write_u64(ret.drain_until_ms, ENDIAN);
-        }
-        match job.last_reconciled_ms {
-            None => w.write_u8(0),
-            Some(ts) => {
-                w.write_u8(1);
-                w.write_u64(ts, ENDIAN);
-            }
-        }
-        w.write_u64(job.updated_at_ms, ENDIAN);
-        w.write_bool(job.owned);
-        w.write_u64(job.activated_at, ENDIAN);
-        for ret in &job.retiring_generations {
-            w.write_bool(ret.activated_at.is_some());
-            if let Some(timestamp) = ret.activated_at {
-                w.write_u64(timestamp, ENDIAN);
-            }
-            w.write_bool(ret.owned);
-            w.write_u8(match ret.state {
-                GenerationRetirement::Pending => 0,
-                GenerationRetirement::Retiring => 1,
-                GenerationRetirement::Dropped => 2,
-            });
+        encode_into(w.as_mut_vec(), &head, AUTO_RAG_WIRE_CONFIG)?;
+        for r in &j.retiring_generations {
+            encode_into(
+                w.as_mut_vec(),
+                &(r.activated_at, r.owned, r.state),
+                AUTO_RAG_WIRE_CONFIG,
+            )?;
         }
         Ok(())
     })
@@ -147,144 +141,88 @@ pub fn encode_bucket_job(job: &BucketAutoIndexJobRecord) -> Result<Vec<u8>> {
 
 /// Decode a BLAKE3-sealed binary [`BucketAutoIndexJobRecord`] frame.
 pub fn decode_bucket_job(bytes: &[u8]) -> Result<BucketAutoIndexJobRecord> {
-    let mut r = open_sealed_frame(
+    let reader = open_sealed_frame(
         bytes,
         AUTO_RAG_JOB_MAGIC,
         CODEC_VERSION,
         ENDIAN,
         "auto_rag bucket job",
     )?;
-    let bucket = r
-        .read_str_u16(MAX_BUCKET_BYTES, "bucket", ENDIAN)?
-        .to_owned();
-    let policy_id = r
-        .read_str_u16(MAX_AUTO_RAG_ID_BYTES, "policy_id", ENDIAN)?
-        .to_owned();
-    let target_table = r
-        .read_str_u16(MAX_TABLE_OR_INDEX_BYTES, "target_table", ENDIAN)?
-        .to_owned();
-    let active_generation = r.read_u64(ENDIAN)?;
-    let active_table_id = TableId(r.read_u64(ENDIAN)?);
-    let active_provider_fingerprint = r
-        .read_str_u16(
-            MAX_GENERATION_FINGERPRINT_BYTES,
-            "active_provider_fingerprint",
-            ENDIAN,
-        )?
-        .to_owned();
-    let backfill_cursor_after_key = r
-        .read_opt_str_u16(MAX_OBJECT_KEY_BYTES, "backfill_cursor_after_key", ENDIAN)?
-        .map(str::to_owned);
-    let backfill_done = r.read_bool()?;
-    let backfill_indexed = r.read_u64(ENDIAN)?;
-    let backfill_pending = r.read_u64(ENDIAN)?;
-    let backfill_failed = r.read_u64(ENDIAN)?;
-    let pending_generation = match r.read_u8()? {
-        0 => None,
-        1 => Some(read_pending_generation(&mut r)?),
-        other => {
-            return Err(Error::Corruption(
-                format!("corrupt auto_rag job: invalid pending_generation tag {other}").into(),
-            ));
-        }
-    };
-    let ret_len = r.read_len_u32(
+    let mut input = WireInput::from_slice(reader.remaining());
+    let h: JobHead<'_> = decode_prefix(&mut input, AUTO_RAG_WIRE_CONFIG)?;
+    check_len(
+        h.retiring_heads.len(),
         MAX_BUCKET_GENERATION_HISTORY,
         "retiring_generations",
-        ENDIAN,
+        true,
     )?;
-    let mut retiring_generations = Vec::with_capacity(ret_len);
-    for _ in 0..ret_len {
+    let mut retiring_generations = Vec::with_capacity(h.retiring_heads.len());
+    for (generation, table_id, swapped_at_ms, drain_until_ms) in h.retiring_heads {
+        let (activated_at, owned, state): RetiringTail =
+            decode_prefix(&mut input, AUTO_RAG_WIRE_CONFIG)?;
         retiring_generations.push(RetiringGeneration {
-            generation: r.read_u64(ENDIAN)?,
-            table_id: TableId(r.read_u64(ENDIAN)?),
-            activated_at: None,
-            state: GenerationRetirement::Pending,
-            owned: false,
-            swapped_at_ms: r.read_u64(ENDIAN)?,
-            drain_until_ms: r.read_u64(ENDIAN)?,
+            generation,
+            table_id,
+            activated_at,
+            state,
+            owned,
+            swapped_at_ms,
+            drain_until_ms,
         });
     }
-    let last_reconciled_ms = match r.read_u8()? {
-        0 => None,
-        1 => Some(r.read_u64(ENDIAN)?),
-        other => {
-            return Err(Error::Corruption(
-                format!("corrupt auto_rag job: invalid last_reconciled_ms tag {other}").into(),
-            ));
-        }
-    };
-    let updated_at_ms = r.read_u64(ENDIAN)?;
-    let owned = r.read_bool()?;
-    let activated_at = r.read_u64(ENDIAN)?;
-    for ret in &mut retiring_generations {
-        if r.read_bool()? {
-            ret.activated_at = Some(r.read_u64(ENDIAN)?);
-        }
-        ret.owned = r.read_bool()?;
-        ret.state = match r.read_u8()? {
-            0 => GenerationRetirement::Pending,
-            1 => GenerationRetirement::Retiring,
-            2 => GenerationRetirement::Dropped,
-            _ => {
-                return Err(Error::corruption(
-                    "invalid auto-index generation retirement state",
-                ));
-            }
-        };
+    if !input.is_empty() {
+        return Err(Error::corruption(
+            "corrupt auto_rag bucket job: trailing bytes",
+        ));
     }
-    r.finish()?;
-    Ok(BucketAutoIndexJobRecord {
-        bucket,
-        policy_id,
-        target_table,
-        active_generation,
-        active_table_id,
-        owned,
-        activated_at,
-        active_provider_fingerprint,
-        backfill_cursor_after_key,
-        backfill_done,
-        backfill_indexed,
-        backfill_pending,
-        backfill_failed,
-        pending_generation,
+    let job = BucketAutoIndexJobRecord {
+        bucket: h.bucket.into_owned(),
+        policy_id: h.policy_id.into_owned(),
+        target_table: h.target_table.into_owned(),
+        active_generation: h.active_generation,
+        active_table_id: h.active_table_id,
+        owned: h.owned,
+        activated_at: h.activated_at,
+        active_provider_fingerprint: h.active_provider_fingerprint.into_owned(),
+        backfill_cursor_after_key: h.backfill_cursor_after_key.map(Cow::into_owned),
+        backfill_done: h.backfill_done,
+        backfill_indexed: h.backfill_indexed,
+        backfill_pending: h.backfill_pending,
+        backfill_failed: h.backfill_failed,
+        pending_generation: h.pending_generation.map(Cow::into_owned),
         retiring_generations,
-        last_reconciled_ms,
-        updated_at_ms,
-    })
+        last_reconciled_ms: h.last_reconciled_ms,
+        updated_at_ms: h.updated_at_ms,
+    };
+    check_job(&job, true)?;
+    Ok(job)
 }
 
-/// Encode [`AutoRagDocMeta`] into a compact BLAKE3-sealed binary frame.
 pub fn encode_doc_meta(meta: &AutoRagDocMeta) -> Result<Vec<u8>> {
-    seal_versioned_frame(AUTO_RAG_DOC_MAGIC, CODEC_VERSION, ENDIAN, 64, |w| {
-        w.write_opt_str_u16(meta.etag.as_deref(), MAX_ETAG_BYTES, "etag", ENDIAN)?;
-        w.write_u64(meta.indexed_at_ms, ENDIAN);
-        Ok(())
-    })
+    check_len(
+        meta.etag.as_deref().map_or(0, str::len),
+        MAX_ETAG_BYTES,
+        "etag",
+        false,
+    )?;
+    encode_sealed(AUTO_RAG_DOC_MAGIC, CODEC_VERSION, 64, meta)
 }
 
-/// Decode a BLAKE3-sealed binary [`AutoRagDocMeta`] frame.
 pub fn decode_doc_meta(bytes: &[u8]) -> Result<AutoRagDocMeta> {
-    let mut r = open_sealed_frame(
+    let meta: AutoRagDocMeta = decode_sealed(
         bytes,
         AUTO_RAG_DOC_MAGIC,
         CODEC_VERSION,
-        ENDIAN,
         "auto_rag doc meta",
     )?;
-    let etag = r
-        .read_opt_str_u16(MAX_ETAG_BYTES, "etag", ENDIAN)?
-        .map(str::to_owned);
-    let indexed_at_ms = r.read_u64(ENDIAN)?;
-    r.finish()?;
-    Ok(AutoRagDocMeta {
-        etag,
-        indexed_at_ms,
-    })
+    check_len(
+        meta.etag.as_deref().map_or(0, str::len),
+        MAX_ETAG_BYTES,
+        "etag",
+        true,
+    )?;
+    Ok(meta)
 }
-
-const AUTO_RAG_CREATION_MAGIC: &[u8; 8] = &Magic::AutoRagCreation.as_8();
 
 fn validate_creation_intent(intent: &BucketAutoIndexCreationIntent) -> Result<()> {
     TableName::validate_str(&intent.target_table)?;
@@ -303,45 +241,16 @@ fn validate_creation_intent(intent: &BucketAutoIndexCreationIntent) -> Result<()
 
 pub fn encode_bucket_creation_intent(intent: &BucketAutoIndexCreationIntent) -> Result<Vec<u8>> {
     validate_creation_intent(intent)?;
-    seal_versioned_frame(AUTO_RAG_CREATION_MAGIC, CODEC_VERSION, ENDIAN, 128, |w| {
-        w.write_str_u16(
-            &intent.target_table,
-            MAX_TABLE_OR_INDEX_BYTES,
-            "target_table",
-            ENDIAN,
-        )?;
-        w.write_u64(intent.incarnation, ENDIAN);
-        w.write_str_u16(
-            &intent.provider_fingerprint,
-            MAX_GENERATION_FINGERPRINT_BYTES,
-            "provider_fingerprint",
-            ENDIAN,
-        )
-    })
+    encode_sealed(AUTO_RAG_CREATION_MAGIC, CODEC_VERSION, 128, intent)
 }
 
 pub fn decode_bucket_creation_intent(bytes: &[u8]) -> Result<BucketAutoIndexCreationIntent> {
-    let mut r = open_sealed_frame(
+    let intent: BucketAutoIndexCreationIntent = decode_sealed(
         bytes,
         AUTO_RAG_CREATION_MAGIC,
         CODEC_VERSION,
-        ENDIAN,
         "bucket table creation intent",
     )?;
-    let intent = BucketAutoIndexCreationIntent {
-        target_table: r
-            .read_str_u16(MAX_TABLE_OR_INDEX_BYTES, "target_table", ENDIAN)?
-            .to_owned(),
-        incarnation: r.read_u64(ENDIAN)?,
-        provider_fingerprint: r
-            .read_str_u16(
-                MAX_GENERATION_FINGERPRINT_BYTES,
-                "provider_fingerprint",
-                ENDIAN,
-            )?
-            .to_owned(),
-    };
-    r.finish()?;
     validate_creation_intent(&intent).map_err(|err| Error::Corruption(err.to_string().into()))?;
     Ok(intent)
 }

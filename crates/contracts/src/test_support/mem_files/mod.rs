@@ -374,16 +374,6 @@ impl MemFiles {
         self.replace_file(parent, name, EntryCondition::Any, &[], None, &mut cursor)
     }
 
-    /// Convenience helper reading the full byte payload of `inode`.
-    pub fn read_all(&self, inode: u64) -> FilesResult<Vec<u8>> {
-        let state = self.lock();
-        let entry = state.inodes.get(&inode).ok_or(FilesError::NotFound)?;
-        if entry.attrs.kind == FileKind::Directory {
-            return Err(FilesError::IsDirectory);
-        }
-        Ok(entry.data.clone())
-    }
-
     pub(super) fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }

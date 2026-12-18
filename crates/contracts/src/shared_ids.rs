@@ -50,7 +50,11 @@ macro_rules! define_hex_id {
                 &self,
                 serializer: S,
             ) -> std::result::Result<S::Ok, S::Error> {
-                serializer.serialize_str(&self.to_hex())
+                if serializer.is_human_readable() {
+                    serializer.serialize_str(&self.to_hex())
+                } else {
+                    self.0.serialize(serializer)
+                }
             }
         }
 
@@ -58,8 +62,12 @@ macro_rules! define_hex_id {
             fn deserialize<D: serde::Deserializer<'de>>(
                 deserializer: D,
             ) -> std::result::Result<Self, D::Error> {
-                let text = String::deserialize(deserializer)?;
-                Self::from_hex(&text).map_err(serde::de::Error::custom)
+                if deserializer.is_human_readable() {
+                    let text = String::deserialize(deserializer)?;
+                    Self::from_hex(&text).map_err(serde::de::Error::custom)
+                } else {
+                    Ok(Self(<[u8; 16]>::deserialize(deserializer)?))
+                }
             }
         }
     };

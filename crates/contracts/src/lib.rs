@@ -16,6 +16,7 @@ pub mod audit;
 pub mod authz;
 #[cfg(feature = "table")]
 pub mod auto_rag;
+pub mod binary_serde;
 #[cfg(feature = "block")]
 pub mod block;
 #[cfg(feature = "object")]
