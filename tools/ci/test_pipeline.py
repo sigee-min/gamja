@@ -1292,9 +1292,18 @@ class TierTests(unittest.TestCase):
                 scope = affected.ci_scope([], metadata, full=True)
                 plan = planning.create_plan(scope, tier="nightly")
                 self.assertEqual(plan, planning.create_plan(scope, tier="nightly"))
+                self.assertEqual(plan["e2e_scripts"], list(planning.NIGHTLY_E2E_SCRIPTS))
+                e2e_marker = root / "e2e.ran"
+                for rel in plan["e2e_scripts"]:
+                    script = root / rel
+                    script.parent.mkdir(parents=True, exist_ok=True)
+                    script.write_text(f"#!/usr/bin/env bash\necho ok > {e2e_marker}\n")
                 with self.assertRaises(SystemExit):
                     nightly.run(dict(plan, assignments=[["heavy"]]))
+                with self.assertRaises(SystemExit):
+                    nightly.run(dict(plan, e2e_scripts=[]))
                 nightly.run(plan)
+                self.assertEqual(e2e_marker.read_text().strip(), "ok")
                 self.exercise_archive_workspace(root)
 
     def exercise_archive_workspace(self, root):

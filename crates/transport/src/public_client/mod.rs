@@ -9,12 +9,14 @@ pub use contracts::public_api::ServiceId;
 pub use errors::{AwsErrorCode, PublicApiError, TransportFailure};
 
 use crate::http_client::{
-    HttpClient, HttpRequest, HttpResponse, method_is_idempotent, parse_http_url,
+    HttpClient, HttpClientConfig, HttpRequest, HttpResponse, TlsMode, method_is_idempotent,
+    parse_http_url,
 };
 use bytes::Bytes;
 use contracts::{headers::amz, public_api::STS_PATH};
 use credentials::{CredentialProvider, Credentials};
 use http::{HeaderValue, Request, header::HOST};
+use model::time::{Clock, SystemClock};
 use std::sync::Arc;
 
 /// Narrow dependency-inverted port; auth provides the canonical SigV4 implementation.
@@ -36,6 +38,7 @@ pub struct PublicClient {
     provider: Arc<dyn CredentialProvider>,
     signer: Arc<dyn RequestSigner>,
     client: HttpClient,
+    clock: Arc<dyn Clock>,
 }
 
 /// Validate and normalize the origin accepted by the public client and STS provider.
@@ -58,6 +61,45 @@ pub fn endpoint_origin(endpoint: &str) -> Result<String, PublicApiError> {
         ));
     }
     Ok(parsed.origin)
+}
+
+/// Build the canonical [`HttpClient`] for a public Gamja origin.
+///
+/// Uses Mozilla WebPKI roots by default. When `ca_file` is provided, reads and
+/// validates the PEM CA bundle up front and adds it on top of WebPKI roots
+/// strictly for `endpoint`'s HTTPS origin (host and port). Unreadable, empty, or
+/// invalid CA files fail immediately before any request is attempted.
+pub fn public_http_client(
+    endpoint: &str,
+    ca_file: Option<&std::path::Path>,
+) -> model::Result<HttpClient> {
+    let origin = endpoint_origin(endpoint)
+        .map_err(|err| model::Error::InvalidArgument(err.to_string().into()))?;
+    let tls = match ca_file {
+        Some(path) => {
+            if path.as_os_str().is_empty() {
+                return Err(model::Error::InvalidArgument(
+                    "CA file path must not be empty".into(),
+                ));
+            }
+            let pem = model::fs::read_bounded(path, contracts::validation::MAX_PEM_BYTES)?;
+            let config = pki::client_tls_webpki_with_extra_ca(&pem)?;
+            let parsed = parse_http_url(&origin)?;
+            if parsed.is_https {
+                TlsMode::WebPkiWithOriginCa {
+                    origin,
+                    tls: config,
+                }
+            } else {
+                TlsMode::WebPki
+            }
+        }
+        None => TlsMode::WebPki,
+    };
+    HttpClient::new(HttpClientConfig {
+        tls,
+        ..HttpClientConfig::default()
+    })
 }
 
 impl PublicClient {
@@ -84,7 +126,13 @@ impl PublicClient {
             provider,
             signer,
             client,
+            clock: Arc::new(SystemClock),
         })
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn origin(&self) -> &str {
@@ -205,7 +253,7 @@ impl PublicClient {
                 .credentials()
                 .await
                 .map_err(|error| PublicApiError::Credentials(Box::new(error)))?;
-            let now = model::time::now_secs();
+            let now = self.clock.now_secs();
             credentials
                 .validate(now)
                 .map_err(|error| PublicApiError::Credentials(Box::new(error)))?;

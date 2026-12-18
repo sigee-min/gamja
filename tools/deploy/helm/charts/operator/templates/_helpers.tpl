@@ -48,6 +48,12 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | 
 {{- if empty .Values.config.region -}}
 {{- fail "operator.config.region must not be empty" -}}
 {{- end -}}
+{{- if .Values.config.gamjaCaConfigMap -}}
+{{- $caKey := default "ca.crt" .Values.config.gamjaCaKey -}}
+{{- if or (empty $caKey) (contains "/" $caKey) (contains ".." $caKey) -}}
+{{- fail "operator.config.gamjaCaKey must be a single filename without path separators" -}}
+{{- end -}}
+{{- end -}}
 {{- if empty .Values.config.stsAudience -}}
 {{- fail "operator.config.stsAudience must not be empty" -}}
 {{- end -}}

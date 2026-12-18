@@ -1073,3 +1073,64 @@ fn reject_sql_punctuation_in_role_identifiers() {
         );
     }
 }
+
+#[test]
+fn preview_spec_validates_defaults_ttl_bounds_and_branch_rules() {
+    use stack::spec::{
+        DEFAULT_PREVIEW_TTL, MAX_PREVIEW_TTL, PreviewDuration, PreviewSpec, validate_preview,
+    };
+    let stack = decode(value());
+    let minimal = PreviewSpec {
+        stack: stack.clone(),
+        base: None,
+        branch: None,
+        app_service_account: "web-app".into(),
+        ttl: None,
+    };
+    let valid = validate_preview(&minimal, "pr-42").unwrap();
+    assert_eq!(valid.base, "shop");
+    assert_eq!(valid.branch.as_str(), "pr-42");
+    assert_eq!(valid.app_service_account, "web-app");
+    assert_eq!(valid.ttl, DEFAULT_PREVIEW_TTL);
+
+    assert_eq!(
+        PreviewDuration::parse("720h").unwrap().as_duration(),
+        MAX_PREVIEW_TTL
+    );
+    assert_eq!(
+        PreviewDuration::parse("1h30m").unwrap().as_duration(),
+        std::time::Duration::from_secs(5400)
+    );
+    for bad_ttl in ["", "0s", "721h", "31d", "-1h", "10x", "abc"] {
+        assert!(
+            PreviewDuration::parse(bad_ttl).is_err(),
+            "expected invalid ttl: {bad_ttl}"
+        );
+    }
+
+    let bad_sa = PreviewSpec {
+        app_service_account: "Bad_SA".into(),
+        ..minimal.clone()
+    };
+    assert_error(
+        &validate_preview(&bad_sa, "pr-42").unwrap_err(),
+        SpecErrorKind::InvalidName,
+        "/appServiceAccount",
+    );
+
+    assert_error(
+        &validate_preview(&minimal, "main").unwrap_err(),
+        SpecErrorKind::InvalidName,
+        "/branch",
+    );
+    assert_error(
+        &validate_preview(&minimal, "bad--branch").unwrap_err(),
+        SpecErrorKind::InvalidName,
+        "/branch",
+    );
+
+    let schema = stack::spec::preview_json_schema();
+    assert!(schema["properties"]["stack"].is_object());
+    assert!(schema["properties"]["appServiceAccount"].is_object());
+    assert!(!schema.to_string().contains("\"default\":"));
+}

@@ -408,7 +408,9 @@ pub fn lower(
                     policies.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
                     policies.dedup();
                 }
-                if let Some(override_trust) = target.trust_override() {
+                let is_app_role =
+                    stack.as_spec().outputs.app_role.as_deref() == Some(addr.logical.as_str());
+                if is_app_role && let Some(override_trust) = target.trust_override() {
                     match override_trust {
                         Trust::KubernetesServiceAccount { namespace, name } => {
                             desired["trust"] = ksa_trust_document(namespace, name);

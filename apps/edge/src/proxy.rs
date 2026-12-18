@@ -308,6 +308,17 @@ impl ProxyHttp for EdgeProxy {
         match route(self.role, &self.router, &meta) {
             RouteTarget::Deny { status, reason } => {
                 self.metrics.inc_denied();
+                model::log::debug(
+                    "gamja-edge",
+                    "request denied by edge router",
+                    &[
+                        model::log::Field::str("role", self.role.as_str()),
+                        model::log::Field::u64("status", u64::from(status)),
+                        model::log::Field::str("reason", reason),
+                        model::log::Field::str("method", meta.method),
+                        model::log::Field::str("path", meta.path),
+                    ],
+                );
                 write_simple_response(session, status, reason, None, ctx.request_id).await?;
                 Ok(true)
             }
@@ -472,6 +483,20 @@ impl ProxyHttp for EdgeProxy {
         ctx: &mut Self::CTX,
     ) -> FailToProxy {
         let code = status_for_proxy_error(e);
+        model::log::warn(
+            "gamja-edge",
+            "proxy request failed",
+            &[
+                model::log::Field::str("role", self.role.as_str()),
+                model::log::Field::u64("status", u64::from(code)),
+                model::log::Field::debug("error_type", e.etype()),
+                model::log::Field::debug("error_source", e.esource()),
+                model::log::Field::str(
+                    "service",
+                    ctx.service.map_or("none", UpstreamService::as_str),
+                ),
+            ],
+        );
         if code > 0 {
             let _ = write_simple_response(session, code, "", None, ctx.request_id).await;
         }

@@ -63,7 +63,11 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
     errors.extend(verify_partitions(plan, packages, timings))
     nextest_toml = (repo_root / ".config/nextest.toml").read_text(encoding="utf-8")
     profile_costs(timings, tiers.budgets(nextest_toml), len(tiers.modules("heavy")))
-    planning.validate(planning.create_plan(scope, tier="nightly"), tier="nightly")
+    nightly_plan = planning.create_plan(scope, tier="nightly")
+    planning.validate(nightly_plan, tier="nightly")
+    for script in nightly_plan.get("e2e_scripts", []):
+        if not (repo_root / script).is_file():
+            errors.append(f"missing nightly e2e script: {script}")
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)

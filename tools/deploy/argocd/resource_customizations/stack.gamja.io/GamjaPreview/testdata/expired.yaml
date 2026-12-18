@@ -1,0 +1,18 @@
+apiVersion: stack.gamja.io/v1alpha1
+kind: GamjaPreview
+metadata:
+  name: pr-42
+  generation: 1
+status:
+  observedGeneration: 1
+  expired: true
+  conditions:
+    - type: Ready
+      status: "False"
+      reason: Expired
+    - type: Synced
+      status: "False"
+      reason: Expired
+    - type: Degraded
+      status: "False"
+      reason: Expired

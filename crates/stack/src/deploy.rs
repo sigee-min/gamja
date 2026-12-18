@@ -765,7 +765,10 @@ pub async fn plan_branch(
 ) -> Result<Plan, DeployError> {
     validate_local(spec, branch)?;
     let account = spec.as_spec().account.as_deref().unwrap_or("root");
-    let stack_name = &spec.as_spec().name;
+    let stack_name = resolver_opts
+        .base_stack
+        .as_deref()
+        .unwrap_or(&spec.as_spec().name);
     let main = load_required_main(client, account, stack_name).await?;
     let branch_target = StackTarget::new(account, stack_name, branch.registry_target());
     let branch_record = client.load_deployment(&branch_target).await?;
@@ -847,7 +850,10 @@ pub async fn deploy_branch(
     // Validate locally before any remote call.
     validate_local(spec, branch)?;
     let account = spec.as_spec().account.as_deref().unwrap_or("root");
-    let stack_name = &spec.as_spec().name;
+    let stack_name = resolver_opts
+        .base_stack
+        .as_deref()
+        .unwrap_or(&spec.as_spec().name);
 
     // 1. Require a main deployment.
     let main = load_required_main(client, account, stack_name).await?;

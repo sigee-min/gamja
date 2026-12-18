@@ -92,6 +92,15 @@ impl Authority {
     /// Credential-authority boot (id-vault, console): may create the auth master secret on first
     /// start and run configured bootstrap seeding.
     pub async fn new(tables: PlatformTableClient, config: Config) -> Result<Arc<Self>> {
+        Self::new_with_clock(tables, config, Arc::new(model::time::SystemClock)).await
+    }
+
+    /// Credential-authority boot with an injected [`model::time::Clock`] for deterministic tests.
+    pub async fn new_with_clock(
+        tables: PlatformTableClient,
+        config: Config,
+        clock: Arc<dyn model::time::Clock>,
+    ) -> Result<Arc<Self>> {
         config.validate()?;
         // A cached table ID says nothing about this caller's write permission.
         let ensure = Arc::clone(tables.ensure());
@@ -113,15 +122,7 @@ impl Authority {
         .map_err(|_| Error::ResourceExhausted("authority admission worker failed".into()))??;
         let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
         let (master, policy_gen) = records::initialize(records.clone(), config.limits).await?;
-        let auth = Self::assemble(
-            tables,
-            config,
-            records,
-            master,
-            policy_gen,
-            Arc::new(model::time::SystemClock),
-        )
-        .await?;
+        let auth = Self::assemble(tables, config, records, master, policy_gen, clock).await?;
         auth.recover_workload_registry().await?;
         Ok(auth)
     }

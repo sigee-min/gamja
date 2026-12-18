@@ -11,6 +11,7 @@ use crate::{
     spec::{OnBranch, StackSpec, Trust, ValidatedStack},
 };
 use contracts::branch_stack::{MemberService, MemberSpec, StackRef};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, fmt};
@@ -32,7 +33,9 @@ impl std::error::Error for TargetError {}
 
 /// Validated branch target name matching `[a-z0-9-]{1,20}` with no leading/trailing `-`,
 /// no `--`, and excluding `"main"`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(transparent)]
 pub struct BranchName(String);
 
@@ -268,9 +271,11 @@ pub enum ResourceDisposition {
 /// Resolver options shared by `deploy_branch` and S13 preview.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResolverOptions {
-    /// Reserved for S13 preview (#1512): override IAM role trust policy.
+    /// Preview trust override (#1512): applied only to the branch copy of `outputs.appRole`.
     /// Defaults to `None`, preserving each role's trust policy from the spec.
     pub trust_override: Option<Trust>,
+    /// Optional base stack name whose `main` deployment is the parent; defaults to `spec.name`.
+    pub base_stack: Option<String>,
 }
 
 /// Metadata for one CoW stack-branch member resolved by [`BranchTarget`].

@@ -482,3 +482,138 @@ async fn reused_connection_get_incomplete_message_and_pre_write_close_post_succe
     assert_eq!(post_hits.load(Ordering::SeqCst), 2);
     srv2.abort();
 }
+
+async fn spawn_https_ok_server(
+    cert_pem: &str,
+    key_pem: &str,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let acceptor = pki::tls::server_tls(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        loop {
+            let (stream, _) = streaming::net::accept_resilient(&listener).await;
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                    let _ = req.into_body().collect().await;
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(
+                        b"ok",
+                    ))))
+                });
+                let _ = crate::http_server::hardened_http1_builder()
+                    .serve_connection(TokioIo::new(tls), svc)
+                    .await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn public_http_client_enforces_origin_scoped_ca_trust() {
+    use crate::public_client::public_http_client;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca_a = pki::test_support::TestPki::generate("ca-a").unwrap();
+    let ca_b = pki::test_support::TestPki::generate("ca-b").unwrap();
+
+    let ca_a_path = dir.path().join("ca-a.crt");
+    let ca_b_path = dir.path().join("ca-b.crt");
+    let empty_ca_path = dir.path().join("empty.crt");
+    let bad_ca_path = dir.path().join("bad.crt");
+    model::fs::atomic_write(&ca_a_path, ca_a.ca_pem().as_bytes(), None).unwrap();
+    model::fs::atomic_write(&ca_b_path, ca_b.ca_pem().as_bytes(), None).unwrap();
+    model::fs::atomic_write(&empty_ca_path, b"", None).unwrap();
+    model::fs::atomic_write(&bad_ca_path, b"not-a-pem-cert", None).unwrap();
+
+    let (cert_ok, key_ok) = ca_a
+        .issue_with_sans(
+            pki::PeerRole::Controller,
+            "edge-1",
+            &["localhost"],
+            &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        )
+        .unwrap();
+    let (cert_wrong_san, key_wrong_san) = ca_a
+        .issue_with_sans(
+            pki::PeerRole::Controller,
+            "edge-2",
+            &["other.gamja.invalid"],
+            &[],
+        )
+        .unwrap();
+
+    let (addr_1, srv_1) = spawn_https_ok_server(&cert_ok, &key_ok).await;
+    let (addr_2, srv_2) = spawn_https_ok_server(&cert_ok, &key_ok).await;
+    let (addr_3, srv_3) = spawn_https_ok_server(&cert_wrong_san, &key_wrong_san).await;
+    let origin_1 = format!("https://{addr_1}");
+    let origin_2 = format!("https://{addr_2}");
+    let origin_3 = format!("https://{addr_3}");
+
+    // (1) Default WebPKI trust rejects the private CA leaf certificate.
+    let default_client = public_http_client(&origin_1, None).unwrap();
+    let err = default_client
+        .send(HttpRequest::get(format!("{origin_1}/ok")))
+        .await
+        .expect_err("default WebPKI must reject private CA");
+    assert!(matches!(err, HttpClientError::Untrusted(_)), "{err:?}");
+
+    // (2) Configured CA accepts the configured origin, and ONLY that origin (not another port).
+    let scoped_client = public_http_client(&origin_1, Some(&ca_a_path)).unwrap();
+    let resp = scoped_client
+        .send(HttpRequest::get(format!("{origin_1}/ok")))
+        .await
+        .expect("configured origin must trust configured CA");
+    assert_eq!(resp.body.as_ref(), b"ok");
+
+    let err_other_origin = scoped_client
+        .send(HttpRequest::get(format!("{origin_2}/ok")))
+        .await
+        .expect_err("extra CA must not extend to a different origin/port");
+    assert!(
+        matches!(err_other_origin, HttpClientError::Untrusted(_)),
+        "{err_other_origin:?}"
+    );
+
+    // (3) A wrong CA is rejected for the configured origin.
+    let wrong_ca_client = public_http_client(&origin_1, Some(&ca_b_path)).unwrap();
+    let err_wrong_ca = wrong_ca_client
+        .send(HttpRequest::get(format!("{origin_1}/ok")))
+        .await
+        .expect_err("wrong CA must be rejected");
+    assert!(
+        matches!(err_wrong_ca, HttpClientError::Untrusted(_)),
+        "{err_wrong_ca:?}"
+    );
+
+    // (4) A SAN mismatch is rejected even when signed by the configured CA.
+    let san_client = public_http_client(&origin_3, Some(&ca_a_path)).unwrap();
+    let err_san = san_client
+        .send(HttpRequest::get(format!("{origin_3}/ok")))
+        .await
+        .expect_err("SAN mismatch must be rejected");
+    assert!(
+        matches!(err_san, HttpClientError::Untrusted(_)),
+        "{err_san:?}"
+    );
+
+    // (5) Unreadable, empty, or malformed CA files fail immediately at construction/startup.
+    assert!(public_http_client(&origin_1, Some(&dir.path().join("missing.crt"))).is_err());
+    assert!(matches!(
+        public_http_client(&origin_1, Some(&empty_ca_path)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        public_http_client(&origin_1, Some(&bad_ca_path)),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    srv_1.abort();
+    srv_2.abort();
+    srv_3.abort();
+}

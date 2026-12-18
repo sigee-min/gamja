@@ -77,6 +77,14 @@ app.kubernetes.io/component: controller
 {{- fail "every networkPolicy.ingressClients entry must specify non-empty podLabels" -}}
 {{- end -}}
 {{- end -}}
+{{- range .Values.networkPolicy.agentEgress -}}
+{{- if empty .namespace -}}
+{{- fail "every networkPolicy.agentEgress entry must specify a non-empty namespace" -}}
+{{- end -}}
+{{- if empty .podLabels -}}
+{{- fail "every networkPolicy.agentEgress entry must specify non-empty podLabels" -}}
+{{- end -}}
+{{- end -}}
 {{- if and .Values.podDisruptionBudget (ne .Values.podDisruptionBudget.minAvailable nil) (ne .Values.podDisruptionBudget.maxUnavailable nil) -}}
 {{- fail "podDisruptionBudget cannot set both minAvailable and maxUnavailable" -}}
 {{- end -}}

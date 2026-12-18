@@ -262,10 +262,7 @@ fn mtls_client_config(
     Ok(Arc::new(cfg))
 }
 
-/// Build an HTTP/1.1 `rustls::ClientConfig` trusting Mozilla WebPKI root certificates (no client cert).
-pub fn client_tls_webpki() -> Result<Arc<ClientConfig>> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+fn http11_client_config(roots: RootCertStore) -> Result<Arc<ClientConfig>> {
     let mut cfg = ClientConfig::builder_with_provider(ring_crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|_| Error::InvalidArgument("failed to initialize HTTPS TLS client config".into()))?
@@ -275,16 +272,24 @@ pub fn client_tls_webpki() -> Result<Arc<ClientConfig>> {
     Ok(Arc::new(cfg))
 }
 
+/// Build an HTTP/1.1 `rustls::ClientConfig` trusting Mozilla WebPKI root certificates (no client cert).
+pub fn client_tls_webpki() -> Result<Arc<ClientConfig>> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    http11_client_config(roots)
+}
+
+/// Build an HTTP/1.1 `rustls::ClientConfig` trusting Mozilla WebPKI root certificates plus the
+/// caller-supplied PEM CA bundle `ca_pem` (additive, never replacing default roots; no client cert).
+pub fn client_tls_webpki_with_extra_ca(ca_pem: &[u8]) -> Result<Arc<ClientConfig>> {
+    let mut roots = parse_root_cert_store(ca_pem)?;
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    http11_client_config(roots)
+}
+
 /// Build an HTTP/1.1 `rustls::ClientConfig` trusting only the PEM CA bundle `ca_pem` (no client cert).
 pub fn client_tls_ca(ca_pem: &[u8]) -> Result<Arc<ClientConfig>> {
-    let roots = parse_root_cert_store(ca_pem)?;
-    let mut cfg = ClientConfig::builder_with_provider(ring_crypto_provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|_| Error::InvalidArgument("failed to initialize HTTPS TLS client config".into()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
-    Ok(Arc::new(cfg))
+    http11_client_config(parse_root_cert_store(ca_pem)?)
 }
 
 /// Build an HTTP/1.1 `rustls::ClientConfig` using a custom `ServerCertVerifier` (no client cert).
@@ -466,6 +471,14 @@ mod tests {
         let bad_pem = b"-----BEGIN CERTIFICATE-----\nnot-base64!!\n-----END CERTIFICATE-----\n";
         assert!(matches!(
             client_tls_ca(bad_pem),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            client_tls_webpki_with_extra_ca(b""),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            client_tls_webpki_with_extra_ca(bad_pem),
             Err(Error::InvalidArgument(_))
         ));
         assert!(client_tls_webpki().is_ok());

@@ -1,0 +1,51 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: shop
+  template:
+    metadata:
+      labels:
+        app: shop
+    spec:
+      serviceAccountName: shop
+      automountServiceAccountToken: false
+      containers:
+        - name: app
+          image: ghcr.io/example-org/shop:preview
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: pr-preview-gamja
+          volumeMounts:
+            - name: gamja-web-identity
+              mountPath: /var/run/secrets/gamja.io/serviceaccount
+              readOnly: true
+      volumes:
+        - name: gamja-web-identity
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: gamja-sts
+                  expirationSeconds: 3600
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  selector:
+    app: shop
+  ports:
+    - port: 80
+      targetPort: 8080

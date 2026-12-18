@@ -378,6 +378,83 @@ def check_controller_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
     egress_ports = {p["port"] for rule in k8s_np["egress"] for p in rule.get("ports", [])}
     assert {53, 443}.issubset(egress_ports)
 
+    # 2c. Explicit controller -> agent egress rule (table DDL publication, splits, probes)
+    agent_egress_docs = render(
+        {
+            "networkPolicy": {
+                "ingressClients": [client],
+                "agentEgress": [
+                    {
+                        "namespace": "storage",
+                        "podLabels": {
+                            "app.kubernetes.io/part-of": "gamja",
+                            "app.kubernetes.io/component": "agent",
+                            "app.kubernetes.io/instance": "gamja",
+                        },
+                    }
+                ],
+            }
+        },
+        chart=CTRL_CHART,
+        namespace="gamja-control",
+    )
+    agent_egress_np = one(agent_egress_docs, "NetworkPolicy")["spec"]
+    assert agent_egress_np["egress"] == [
+        {
+            "to": [
+                {
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "storage"}},
+                    "podSelector": {
+                        "matchLabels": {
+                            "app.kubernetes.io/part-of": "gamja",
+                            "app.kubernetes.io/component": "agent",
+                            "app.kubernetes.io/instance": "gamja",
+                        }
+                    },
+                }
+            ],
+            "ports": [{"port": 7000, "protocol": "TCP"}],
+        }
+    ]
+    custom_port_docs = render(
+        {
+            "networkPolicy": {
+                "ingressClients": [client],
+                "agentEgress": [
+                    {
+                        "namespace": "storage",
+                        "podLabels": {
+                            "app.kubernetes.io/part-of": "gamja",
+                            "app.kubernetes.io/component": "agent",
+                            "app.kubernetes.io/instance": "gamja",
+                        },
+                        "port": 7100,
+                    }
+                ],
+            }
+        },
+        chart=CTRL_CHART,
+        namespace="gamja-control",
+    )
+    custom_port_np = one(custom_port_docs, "NetworkPolicy")["spec"]
+    assert custom_port_np["egress"] == [
+        {
+            "to": [
+                {
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "storage"}},
+                    "podSelector": {
+                        "matchLabels": {
+                            "app.kubernetes.io/part-of": "gamja",
+                            "app.kubernetes.io/component": "agent",
+                            "app.kubernetes.io/instance": "gamja",
+                        }
+                    },
+                }
+            ],
+            "ports": [{"port": 7100, "protocol": "TCP"}],
+        }
+    ]
+
     # 3. Controller rejection matrix
     ctrl_invalid = [
         {**base_values, "replicas": 2},
@@ -385,6 +462,12 @@ def check_controller_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
         {**base_values, "replicas": 4},
         {"networkPolicy": {"enabled": True, "ingressClients": []}},
         {"networkPolicy": {"enabled": True, "ingressClients": [{"namespace": "storage", "podLabels": {}}]}},
+        {"networkPolicy": {"enabled": True, "ingressClients": [client], "agentEgress": [{"namespace": "storage", "podLabels": {}}]}},
+        {"networkPolicy": {"enabled": True, "ingressClients": [client], "agentEgress": [{"podLabels": {"app.kubernetes.io/component": "agent"}}]}},
+        {"networkPolicy": {"enabled": True, "ingressClients": [client], "agentEgress": [{"namespace": "", "podLabels": {"app.kubernetes.io/component": "agent"}}]}},
+        {"networkPolicy": {"enabled": True, "ingressClients": [client], "agentEgress": [{"namespace": "storage", "podLabels": {"app.kubernetes.io/component": "agent"}, "port": 0}]}},
+        {"networkPolicy": {"enabled": True, "ingressClients": [client], "agentEgress": [{"namespace": "storage", "podLabels": {"app.kubernetes.io/component": "agent"}, "port": 65536}]}},
+        {"networkPolicy": {"enabled": True, "ingressClients": [client], "agentEgress": [{"namespace": "storage", "podLabels": {"app.kubernetes.io/component": "agent"}, "port": "7000"}]}},
         {**base_values, "groupId": "00000000000000000000000000000000"},
         {**base_values, "ports": {"rpc": 9090, "metrics": 9090}},
         {**base_values, "consensus": {"heartbeatIntervalMs": 2000, "electionTimeoutMinMs": 1200, "electionTimeoutMaxMs": 2400}},
@@ -513,8 +596,13 @@ def check_operator_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
     combined = render(op_values, extra=kube_133)
     crd = one(combined, "CustomResourceDefinition", suffix="gamjastacks.stack.gamja.io")
     assert crd["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+    preview_crd = one(combined, "CustomResourceDefinition", suffix="gamjapreviews.stack.gamja.io")
+    assert preview_crd["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
     disabled = render(op_values, extra=(*kube_133, "--set", "operator.installCRDs=false"))
-    assert not any(d["metadata"]["name"] == "gamjastacks.stack.gamja.io" for d in all_of(disabled, "CustomResourceDefinition"))
+    assert not any(
+        d["metadata"]["name"] in {"gamjastacks.stack.gamja.io", "gamjapreviews.stack.gamja.io"}
+        for d in all_of(disabled, "CustomResourceDefinition")
+    )
     assert_no_clusterwide_secret_or_token_rbac(combined)
 
     dep = one(combined, "Deployment", suffix="-operator")
@@ -620,7 +708,28 @@ def check_operator_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
         extra=("--kube-version", "1.33.0"),
     )
     assert "duplicates" in bad_ns
-    return 2 + len(bad_origins)
+
+    ca_docs = render(
+        {"config": {"clusterUID": "cluster-a", "gamjaEndpoint": endpoint, "gamjaCaConfigMap": "edge-ca"}},
+        extra=kube_133,
+        chart=OPERATOR_CHART,
+    )
+    ca_dep = one(ca_docs, "Deployment", suffix="-operator")
+    ca_mounts = ca_dep["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+    assert any(m["name"] == "gamja-ca" and m["mountPath"] == "/etc/gamja-ca" and m["readOnly"] for m in ca_mounts), ca_mounts
+    ca_vols = ca_dep["spec"]["template"]["spec"]["volumes"]
+    assert any(v["name"] == "gamja-ca" and v["configMap"]["name"] == "edge-ca" for v in ca_vols), ca_vols
+    ca_cm = one(ca_docs, "ConfigMap", suffix=None)["data"]
+    assert tomllib.loads(ca_cm["operator.toml"])["gamja_ca_file"] == "/etc/gamja-ca/ca.crt"
+
+    bad_ca_key = render(
+        {"config": {"clusterUID": "cluster-a", "gamjaEndpoint": endpoint, "gamjaCaConfigMap": "edge-ca", "gamjaCaKey": "../ca.crt"}},
+        ok=False,
+        extra=kube_133,
+        chart=OPERATOR_CHART,
+    )
+    assert "gamjaCaKey" in bad_ca_key, bad_ca_key
+    return 3 + len(bad_origins)
 
 
 def assert_installer_script(script: str):
@@ -1295,10 +1404,14 @@ def main():
     assert claims["test-gamja-data"]["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
     sa_names = {sa["metadata"]["name"] for sa in all_of(default, "ServiceAccount")}
     assert sa_names == {"test-gamja-agent", "test-gamja-console-user", "test-gamja-console-admin", "test-gamja-gw-s3"}
-    assert_projected_k8s_sa_token(
-        one(default, "StatefulSet", suffix="-agent")["spec"]["template"]["spec"],
-        "test-gamja-agent",
-    )
+    agent_pod_spec = one(default, "StatefulSet", suffix="-agent")["spec"]["template"]["spec"]
+    assert_projected_k8s_sa_token(agent_pod_spec, "test-gamja-agent")
+    agent_env_list = agent_pod_spec["containers"][0]["env"]
+    agent_env_names = [e["name"] for e in agent_env_list]
+    agent_env_map = {e["name"]: e for e in agent_env_list}
+    assert agent_env_map["GAMJA_CERT_IPS"]["valueFrom"]["fieldRef"]["fieldPath"] == "status.podIP"
+    assert agent_env_map["GAMJA_AGENT_ADVERTISE"]["value"] == "$(GAMJA_CERT_IPS):7000"
+    assert agent_env_names.index("GAMJA_CERT_IPS") < agent_env_names.index("GAMJA_AGENT_ADVERTISE")
     # Verify stateless Deployments exist, run non-root 10001, and mount projected SA enrollment token
     assert not [d for d in all_of(default, "Deployment") if d["metadata"]["name"] == "test-gamja-console"]
     for comp in ("console-user", "console-admin", "gw-s3"):

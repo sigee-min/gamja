@@ -75,6 +75,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            - name: GAMJA_AGENT_ADVERTISE
+              value: "$(GAMJA_CERT_IPS):{{ int .Values.agent.rpcPort }}"
             - name: GAMJA_SQS_REGION
               value: {{ .Values.sqs.region | quote }}
             {{- if .Values.sqs.endpointBase }}

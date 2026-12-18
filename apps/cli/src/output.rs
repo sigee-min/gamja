@@ -4,7 +4,7 @@ use crate::text;
 use model::{Error, Result};
 use serde::Serialize;
 use serde_json::Value;
-use std::{collections::BTreeSet, ffi::OsString, fmt::Write as _};
+use std::{collections::BTreeSet, ffi::OsString, fmt::Write as _, path::PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -44,9 +44,10 @@ impl OutputFormat {
 pub struct GlobalFlags {
     pub output: Option<OutputFormat>,
     pub context: Option<String>,
+    pub ca_file: Option<PathBuf>,
 }
 
-/// Extract global `--output` (`-o`) and `--context` flags from anywhere before `--`.
+/// Extract global `--output` (`-o`), `--context`, and `--ca-file` flags from anywhere before `--`.
 pub fn extract_global_flags(args: &[OsString]) -> Result<(GlobalFlags, Vec<OsString>)> {
     let mut flags = GlobalFlags::default();
     let mut rest = Vec::with_capacity(args.len());
@@ -88,6 +89,25 @@ pub fn extract_global_flags(args: &[OsString]) -> Result<(GlobalFlags, Vec<OsStr
             }
             flags.context = Some(val.to_owned());
             i += 1;
+        } else if arg == "--ca-file" {
+            let val = args.get(i + 1).ok_or(Error::InvalidArgument(
+                "--ca-file requires a PEM file path".into(),
+            ))?;
+            if val.is_empty() {
+                return Err(Error::InvalidArgument(
+                    "--ca-file requires a PEM file path".into(),
+                ));
+            }
+            flags.ca_file = Some(PathBuf::from(val));
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--ca-file=") {
+            if val.is_empty() {
+                return Err(Error::InvalidArgument(
+                    "--ca-file requires a PEM file path".into(),
+                ));
+            }
+            flags.ca_file = Some(PathBuf::from(val));
+            i += 1;
         } else {
             rest.push(args[i].clone());
             i += 1;
@@ -97,6 +117,11 @@ pub fn extract_global_flags(args: &[OsString]) -> Result<(GlobalFlags, Vec<OsStr
         && let Some(raw) = env_non_empty("GAMJA_OUTPUT")
     {
         flags.output = Some(OutputFormat::parse(&raw)?);
+    }
+    if flags.ca_file.is_none()
+        && let Some(raw) = env_non_empty("GAMJA_CA_FILE")
+    {
+        flags.ca_file = Some(PathBuf::from(raw));
     }
     Ok((flags, rest))
 }
@@ -492,6 +517,7 @@ mod tests {
             "--output",
             "yaml",
             "--context=prod",
+            "--ca-file=/tmp/ca.pem",
             "--controller",
             "https://127.0.0.1:7443",
         ]
@@ -500,8 +526,27 @@ mod tests {
         .collect();
         let (flags, rest) = extract_global_flags(&args)?;
         assert_eq!(
-            (flags.output, flags.context.as_deref(), rest.len()),
-            (Some(OutputFormat::Yaml), Some("prod"), 3)
+            (
+                flags.output,
+                flags.context.as_deref(),
+                flags.ca_file.as_deref(),
+                rest.len(),
+            ),
+            (
+                Some(OutputFormat::Yaml),
+                Some("prod"),
+                Some(std::path::Path::new("/tmp/ca.pem")),
+                3,
+            )
+        );
+        assert!(extract_global_flags(&[OsString::from("--ca-file=")]).is_err());
+        assert!(
+            crate::edge_client_for(
+                "https://127.0.0.1:18443",
+                None,
+                Some(std::path::Path::new("/nonexistent/gamja-ca.pem")),
+            )
+            .is_err()
         );
         Ok(())
     }

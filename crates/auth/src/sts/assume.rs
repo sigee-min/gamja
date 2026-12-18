@@ -79,7 +79,7 @@ impl Authority {
         allowed_services: &[&str],
     ) -> Result<(String, SigningSession)> {
         let _permit = self.enter()?;
-        let now_secs = crate::now()?;
+        let now_secs = self.authorizer.clock().now_secs();
         self.verify_sigv4_session_at(request, region, allowed_services, now_secs)
             .await
     }
@@ -146,7 +146,7 @@ impl Authority {
         params: AssumeRoleRequest<'_>,
     ) -> Result<AssumedRoleCredentials> {
         let _permit = self.enter()?;
-        let now_secs = crate::now()?;
+        let now_secs = self.authorizer.clock().now_secs();
         self.assume_role_with_session_at(caller_access_key, caller, params, now_secs)
             .await
     }
@@ -160,7 +160,7 @@ impl Authority {
         params: AssumeRoleRequest<'_>,
     ) -> Result<AssumedRoleCredentials> {
         let _permit = self.enter()?;
-        let now_secs = crate::now()?;
+        let now_secs = self.authorizer.clock().now_secs();
         self.assume_role_as_service_at(service_principal, params, now_secs)
             .await
     }
@@ -362,7 +362,7 @@ impl Authority {
         request: SigV4Request<'_>,
     ) -> Result<CallerIdentity> {
         let _permit = self.enter()?;
-        let now = crate::now()?;
+        let now = self.authorizer.clock().now_secs();
         self.get_caller_identity_sigv4_at(request, now).await
     }
 

@@ -9,6 +9,9 @@ metadata:
 data:
   operator.toml: |
     gamja_endpoint = {{ .Values.config.gamjaEndpoint | quote }}
+    {{- if .Values.config.gamjaCaConfigMap }}
+    gamja_ca_file = {{ printf "/etc/gamja-ca/%s" (default "ca.crt" .Values.config.gamjaCaKey) | quote }}
+    {{- end }}
     region = {{ .Values.config.region | quote }}
     sts_audience = {{ .Values.config.stsAudience | quote }}
     resync_interval_s = {{ int .Values.config.resyncIntervalSeconds }}

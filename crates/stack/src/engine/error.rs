@@ -79,6 +79,24 @@ impl PlanError {
             | Self::BranchPolicyUnrepresentable { addr, .. } => addr,
         }
     }
+
+    /// Stable PascalCase reason matching this typed plan error variant.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::AdoptionRequiresRetainedBucket { .. } => "AdoptionRequiresRetainedBucket",
+            Self::ImmutableChange { .. } => "ImmutableChange",
+            Self::NotOwned { .. } => "NotOwned",
+            Self::DataDependentDetach { .. } => "DataDependentDetach",
+            Self::RetainedDependentDetach { .. } => "RetainedDependentDetach",
+            Self::PhysicalConflict { .. } => "PhysicalConflict",
+            Self::BranchMemberUnsupported { .. } => "BranchMemberUnsupported",
+            Self::BranchEventSourceUnsupported { .. } => "BranchEventSourceUnsupported",
+            Self::BranchSkippedReference { .. } => "BranchSkippedReference",
+            Self::BranchPolicyActionUnsupported { .. } => "BranchPolicyActionUnsupported",
+            Self::BranchPolicyTargetAmbiguous { .. } => "BranchPolicyTargetAmbiguous",
+            Self::BranchPolicyUnrepresentable { .. } => "BranchPolicyUnrepresentable",
+        }
+    }
 }
 
 impl fmt::Display for PlanError {

@@ -66,6 +66,28 @@ observability:
       release: kube-prometheus-stack
 ```
 
+## NetworkPolicy: Controller-to-Agent Callback Egress (`networkPolicy.agentEgress`)
+
+`networkPolicy.agentEgress` defaults to `[]` so the controller `NetworkPolicy` stays closed on egress unless opted in. On clusters whose CNI enforces `NetworkPolicy`, `gamja-controller` needs outbound TCP access to `gamja-agent` (default port `7000`) for controller-initiated mTLS callbacks such as table DDL publication, partition splits, and agent probes.
+
+Each `agentEgress` entry requires an explicit `namespace` and a non-empty `podLabels` map, which are combined into a single `NetworkPolicy` peer (`namespaceSelector` AND `podSelector`) and allow only the configured TCP `port` (default `7000`, valid range `1`–`65535`). Include `app.kubernetes.io/instance` to scope egress to a specific Helm release:
+
+```yaml
+networkPolicy:
+  enabled: true
+  ingressClients:
+    - namespace: storage
+      podLabels:
+        app.kubernetes.io/part-of: gamja
+  agentEgress:
+    - namespace: storage
+      podLabels:
+        app.kubernetes.io/part-of: gamja
+        app.kubernetes.io/component: agent
+        app.kubernetes.io/instance: gamja
+      port: 7000
+```
+
 ## Peer Certificate Revocation
 
 To inspect and irreversibly revoke an issued peer certificate before expiry at `gamja-controller` (strictly `PeerRole::CliAdmin`, including the `CliAdmin`-only restriction on issuing `cli_admin` join tokens, pre-existing token cleanup, controller-only enforcement boundaries, and replacement recovery), see [Peer Certificate Revocation](../../../docs/certificate-revocation.md).

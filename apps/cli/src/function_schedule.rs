@@ -22,7 +22,11 @@ pub(crate) const USAGE: &[&str] = &[
     "function schedule delete <mapping-uuid> --addr <url>",
 ];
 
-pub(crate) fn run(args: &[OsString], format: OutputFormat) -> Result<()> {
+pub(crate) fn run(
+    args: &[OsString],
+    ca_file: Option<&std::path::Path>,
+    format: OutputFormat,
+) -> Result<()> {
     if matches!(args, [family, help] if family == "schedule" && matches!(help.to_str(), Some("--help" | "-h" | "help")))
     {
         println!("{}", USAGE.join("\n"));
@@ -37,7 +41,7 @@ pub(crate) fn run(args: &[OsString], format: OutputFormat) -> Result<()> {
     let command = text(command)?;
     let (mut options, positionals) = options(args)?;
     let endpoint = options.remove("--addr").ok_or_else(usage)?;
-    let client = crate::edge_client(endpoint)?;
+    let client = crate::edge_client(endpoint, ca_file)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

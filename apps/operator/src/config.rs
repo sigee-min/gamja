@@ -28,6 +28,8 @@ const MAX_CONCURRENT_RECONCILES_LIMIT: usize = 1024;
 #[serde(deny_unknown_fields)]
 pub struct OperatorConfig {
     pub gamja_endpoint: String,
+    #[serde(default)]
+    pub gamja_ca_file: Option<PathBuf>,
     #[serde(default = "default_region")]
     pub region: String,
     #[serde(default = "default_sts_audience")]
@@ -114,6 +116,15 @@ impl OperatorConfig {
     pub fn validate(&self) -> Result<()> {
         endpoint_origin(&self.gamja_endpoint)
             .map_err(|err| Error::InvalidArgument(format!("gamja_endpoint: {err}").into()))?;
+        if self
+            .gamja_ca_file
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(Error::InvalidArgument(
+                "gamja_ca_file must not be empty".into(),
+            ));
+        }
         if !self.bind.ip().is_loopback() && self.probe_tls_dir.is_none() {
             return Err(Error::InvalidArgument(
                 "non-loopback probes require probe_tls_dir".into(),
@@ -209,13 +220,20 @@ fn flat_operator_config_contract() -> std::result::Result<(), Box<dyn std::error
     assert_eq!(defaults.lease_namespace, "POD_NAMESPACE");
     assert_eq!(defaults.holder_identity, "POD_NAME");
     let cfg = OperatorConfig::parse_with_env(
-        &format!("{raw}lease_namespace='prod'\nholder_identity='pod'"),
+        &format!(
+            "{raw}gamja_ca_file='/etc/gamja-ca/ca.crt'\nlease_namespace='prod'\nholder_identity='pod'"
+        ),
         env,
     )?;
+    assert_eq!(
+        cfg.gamja_ca_file.as_deref(),
+        Some(Path::new("/etc/gamja-ca/ca.crt"))
+    );
     assert_eq!(cfg.lease_namespace, "prod");
     assert_eq!(cfg.holder_identity, "pod");
     assert_eq!(OperatorConfig::from_toml_str(&toml::to_string(&cfg)?)?, cfg);
     for bad in [
+        "gamja_ca_file=''",
         "region='a'\nregion='b'",
         "drain_timeout_seconds=10",
         "stream_buffer_count=2",

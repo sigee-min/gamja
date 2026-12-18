@@ -1,0 +1,964 @@
+{{- if .Values.installCRDs }}
+"apiVersion": "apiextensions.k8s.io/v1"
+"kind": "CustomResourceDefinition"
+"metadata":
+  "annotations":
+    "argocd.argoproj.io/sync-wave": "-10"
+    "helm.sh/resource-policy": "keep"
+  "name": "gamjapreviews.stack.gamja.io"
+"spec":
+  "group": "stack.gamja.io"
+  "names":
+    "kind": "GamjaPreview"
+    "plural": "gamjapreviews"
+    "shortNames":
+      - "gpreview"
+    "singular": "gamjapreview"
+  "scope": "Namespaced"
+  "versions":
+    -
+      "additionalPrinterColumns":
+        -
+          "jsonPath": ".status.conditions[?(@.type=='Ready')].status"
+          "name": "Ready"
+          "type": "string"
+        -
+          "jsonPath": ".status.branch"
+          "name": "Branch"
+          "type": "string"
+        -
+          "jsonPath": ".status.expiresAt"
+          "name": "Expires"
+          "type": "string"
+        -
+          "jsonPath": ".metadata.creationTimestamp"
+          "name": "Age"
+          "type": "date"
+      "name": "v1alpha1"
+      "schema":
+        "openAPIV3Schema":
+          "properties":
+            "spec":
+              "description": "Wire form of `GamjaPreview.spec` (`stack.gamja.io/v1alpha1`)."
+              "properties":
+                "appServiceAccount":
+                  "description": "Kubernetes ServiceAccount of the preview's app pods."
+                  "type": "string"
+                "base":
+                  "description": "The gamja stack whose `main` deployment is the parent; defaults to `stack.name`."
+                  "nullable": true
+                  "type": "string"
+                "branch":
+                  "description": "Validated branch target name matching `[a-z0-9-]{1,20}` with no leading/trailing `-`,\nno `--`, and excluding `\"main\"`."
+                  "nullable": true
+                  "type": "string"
+                "stack":
+                  "description": "One wire form for gamja.toml and the Kubernetes CRD spec."
+                  "properties":
+                    "account":
+                      "nullable": true
+                      "type": "string"
+                    "apiVersion":
+                      "enum":
+                        - "stack.gamja.io/v1alpha1"
+                      "type": "string"
+                    "buckets":
+                      "additionalProperties":
+                        "properties":
+                          "adopt":
+                            "type": "boolean"
+                          "autoIndex":
+                            "nullable": true
+                            "properties":
+                              "enabled":
+                                "type": "boolean"
+                              "includePrefixes":
+                                "items":
+                                  "type": "string"
+                                "nullable": true
+                                "type": "array"
+                              "includeSuffixes":
+                                "items":
+                                  "type": "string"
+                                "nullable": true
+                                "type": "array"
+                              "maxObjectBytes":
+                                "format": "uint64"
+                                "minimum": 0
+                                "nullable": true
+                                "type": "integer"
+                              "providerId":
+                                "nullable": true
+                                "type": "string"
+                            "type": "object"
+                          "deletionPolicy":
+                            "enum":
+                              - "retain"
+                              - "delete"
+                            "type": "string"
+                          "name":
+                            "nullable": true
+                            "type": "string"
+                          "onBranch":
+                            "enum":
+                              - "deploy"
+                              - "skip"
+                            "type": "string"
+                          "policy":
+                            "nullable": true
+                            "x-kubernetes-preserve-unknown-fields": true
+                        "type": "object"
+                      "type": "object"
+                    "codeBucket":
+                      "nullable": true
+                      "type": "string"
+                    "functions":
+                      "additionalProperties":
+                        "properties":
+                          "adopt":
+                            "type": "boolean"
+                          "code":
+                            "oneOf":
+                              -
+                                "required":
+                                  - "path"
+                              -
+                                "required":
+                                  - "bucket"
+                                  - "key"
+                              -
+                                "required":
+                                  - "sha256"
+                            "properties":
+                              "bucket":
+                                "type": "string"
+                              "key":
+                                "type": "string"
+                              "path":
+                                "type": "string"
+                              "sha256":
+                                "type": "string"
+                            "type": "object"
+                          "deletionPolicy":
+                            "enum":
+                              - "retain"
+                              - "delete"
+                            "type": "string"
+                          "env":
+                            "additionalProperties":
+                              "type": "string"
+                            "type": "object"
+                          "handler":
+                            "type": "string"
+                          "memoryMb":
+                            "format": "uint32"
+                            "minimum": 0
+                            "type": "integer"
+                          "name":
+                            "nullable": true
+                            "type": "string"
+                          "onBranch":
+                            "enum":
+                              - "deploy"
+                              - "skip"
+                            "type": "string"
+                          "role":
+                            "nullable": true
+                            "type": "string"
+                          "runtime":
+                            "type": "string"
+                          "secrets":
+                            "additionalProperties":
+                              "oneOf":
+                                -
+                                  "required":
+                                    - "secretArn"
+                                -
+                                  "required":
+                                    - "secretKeyRef"
+                              "properties":
+                                "secretArn":
+                                  "description": "A concrete Secrets Manager ARN, never a raw credential."
+                                  "type": "string"
+                                "secretKeyRef":
+                                  "properties":
+                                    "key":
+                                      "type": "string"
+                                    "name":
+                                      "type": "string"
+                                  "required":
+                                    - "name"
+                                    - "key"
+                                  "type": "object"
+                              "type": "object"
+                            "type": "object"
+                          "timeoutS":
+                            "format": "uint32"
+                            "minimum": 0
+                            "type": "integer"
+                        "required":
+                          - "runtime"
+                          - "handler"
+                          - "code"
+                        "type": "object"
+                      "type": "object"
+                    "iam":
+                      "properties":
+                        "policies":
+                          "additionalProperties":
+                            "x-kubernetes-preserve-unknown-fields": true
+                          "type": "object"
+                        "roles":
+                          "additionalProperties":
+                            "properties":
+                              "adopt":
+                                "type": "boolean"
+                              "deletionPolicy":
+                                "enum":
+                                  - "retain"
+                                  - "delete"
+                                "type": "string"
+                              "maxSessionS":
+                                "format": "uint32"
+                                "minimum": 0
+                                "nullable": true
+                                "type": "integer"
+                              "name":
+                                "nullable": true
+                                "type": "string"
+                              "onBranch":
+                                "enum":
+                                  - "deploy"
+                                  - "skip"
+                                "type": "string"
+                              "policies":
+                                "items":
+                                  "type": "string"
+                                "type": "array"
+                              "trust":
+                                "oneOf":
+                                  -
+                                    "required":
+                                      - "kubernetesServiceAccount"
+                                  -
+                                    "required":
+                                      - "principal"
+                                  -
+                                    "required":
+                                      - "document"
+                                "properties":
+                                  "document":
+                                    "x-kubernetes-preserve-unknown-fields": true
+                                  "kubernetesServiceAccount":
+                                    "properties":
+                                      "name":
+                                        "type": "string"
+                                      "namespace":
+                                        "type": "string"
+                                    "required":
+                                      - "namespace"
+                                      - "name"
+                                    "type": "object"
+                                  "principal":
+                                    "properties":
+                                      "arn":
+                                        "type": "string"
+                                    "required":
+                                      - "arn"
+                                    "type": "object"
+                                "type": "object"
+                            "required":
+                              - "trust"
+                            "type": "object"
+                          "type": "object"
+                      "type": "object"
+                    "kv":
+                      "additionalProperties":
+                        "properties":
+                          "adopt":
+                            "type": "boolean"
+                          "deletionPolicy":
+                            "enum":
+                              - "retain"
+                              - "delete"
+                            "type": "string"
+                          "engine":
+                            "type": "string"
+                          "name":
+                            "nullable": true
+                            "type": "string"
+                          "onBranch":
+                            "enum":
+                              - "deploy"
+                              - "skip"
+                            "type": "string"
+                          "port":
+                            "format": "uint16"
+                            "maximum": 65535
+                            "minimum": 0
+                            "nullable": true
+                            "type": "integer"
+                          "tags":
+                            "additionalProperties":
+                              "type": "string"
+                            "type": "object"
+                          "tls":
+                            "type": "boolean"
+                        "required":
+                          - "engine"
+                        "type": "object"
+                      "type": "object"
+                    "name":
+                      "type": "string"
+                    "outputs":
+                      "properties":
+                        "appRole":
+                          "nullable": true
+                          "type": "string"
+                        "exportSecrets":
+                          "additionalProperties":
+                            "oneOf":
+                              -
+                                "required":
+                                  - "secretArn"
+                              -
+                                "required":
+                                  - "secretKeyRef"
+                            "properties":
+                              "secretArn":
+                                "description": "A concrete Secrets Manager ARN, never a raw credential."
+                                "type": "string"
+                              "secretKeyRef":
+                                "properties":
+                                  "key":
+                                    "type": "string"
+                                  "name":
+                                    "type": "string"
+                                "required":
+                                  - "name"
+                                  - "key"
+                                "type": "object"
+                            "type": "object"
+                          "type": "object"
+                      "type": "object"
+                    "queues":
+                      "additionalProperties":
+                        "properties":
+                          "adopt":
+                            "type": "boolean"
+                          "attributes":
+                            "additionalProperties":
+                              "type": "string"
+                            "type": "object"
+                          "deletionPolicy":
+                            "enum":
+                              - "retain"
+                              - "delete"
+                            "type": "string"
+                          "fifo":
+                            "type": "boolean"
+                          "name":
+                            "nullable": true
+                            "type": "string"
+                          "onBranch":
+                            "enum":
+                              - "deploy"
+                              - "skip"
+                            "type": "string"
+                        "type": "object"
+                      "type": "object"
+                    "rdb":
+                      "additionalProperties":
+                        "properties":
+                          "adminSecret":
+                            "oneOf":
+                              -
+                                "required":
+                                  - "secretArn"
+                              -
+                                "required":
+                                  - "secretKeyRef"
+                            "properties":
+                              "secretArn":
+                                "description": "A concrete Secrets Manager ARN, never a raw credential."
+                                "type": "string"
+                              "secretKeyRef":
+                                "properties":
+                                  "key":
+                                    "type": "string"
+                                  "name":
+                                    "type": "string"
+                                "required":
+                                  - "name"
+                                  - "key"
+                                "type": "object"
+                            "type": "object"
+                          "adopt":
+                            "type": "boolean"
+                          "cluster":
+                            "nullable": true
+                            "type": "string"
+                          "deletionPolicy":
+                            "enum":
+                              - "retain"
+                              - "delete"
+                            "type": "string"
+                          "extensions":
+                            "items":
+                              "type": "string"
+                            "type": "array"
+                          "name":
+                            "nullable": true
+                            "type": "string"
+                          "onBranch":
+                            "enum":
+                              - "deploy"
+                              - "skip"
+                            "type": "string"
+                          "roles":
+                            "additionalProperties":
+                              "properties":
+                                "login":
+                                  "type": "boolean"
+                                "memberOf":
+                                  "items":
+                                    "type": "string"
+                                  "type": "array"
+                                "password":
+                                  "nullable": true
+                                  "oneOf":
+                                    -
+                                      "required":
+                                        - "secretArn"
+                                    -
+                                      "required":
+                                        - "secretKeyRef"
+                                  "properties":
+                                    "secretArn":
+                                      "description": "A concrete Secrets Manager ARN, never a raw credential."
+                                      "type": "string"
+                                    "secretKeyRef":
+                                      "properties":
+                                        "key":
+                                          "type": "string"
+                                        "name":
+                                          "type": "string"
+                                      "required":
+                                        - "name"
+                                        - "key"
+                                      "type": "object"
+                                  "type": "object"
+                              "type": "object"
+                            "type": "object"
+                        "required":
+                          - "adminSecret"
+                        "type": "object"
+                      "type": "object"
+                    "roleArn":
+                      "nullable": true
+                      "type": "string"
+                    "tables":
+                      "additionalProperties":
+                        "properties":
+                          "adopt":
+                            "type": "boolean"
+                          "createdAtMs":
+                            "format": "uint64"
+                            "minimum": 0
+                            "type": "integer"
+                          "deletionPolicy":
+                            "enum":
+                              - "retain"
+                              - "delete"
+                            "type": "string"
+                          "gsis":
+                            "items":
+                              "properties":
+                                "keySchema":
+                                  "properties":
+                                    "partitionKey":
+                                      "properties":
+                                        "name":
+                                          "type": "string"
+                                        "type":
+                                          "enum":
+                                            - "S"
+                                            - "N"
+                                            - "B"
+                                          "type": "string"
+                                      "required":
+                                        - "name"
+                                        - "type"
+                                      "type": "object"
+                                    "sortKey":
+                                      "nullable": true
+                                      "properties":
+                                        "name":
+                                          "type": "string"
+                                        "type":
+                                          "enum":
+                                            - "S"
+                                            - "N"
+                                            - "B"
+                                          "type": "string"
+                                      "required":
+                                        - "name"
+                                        - "type"
+                                      "type": "object"
+                                  "required":
+                                    - "partitionKey"
+                                  "type": "object"
+                                "name":
+                                  "type": "string"
+                                "projection":
+                                  "x-kubernetes-preserve-unknown-fields": true
+                              "required":
+                                - "name"
+                                - "keySchema"
+                                - "projection"
+                              "type": "object"
+                            "type": "array"
+                          "incarnation":
+                            "format": "uint64"
+                            "minimum": 0
+                            "type": "integer"
+                          "lsis":
+                            "items":
+                              "properties":
+                                "name":
+                                  "type": "string"
+                                "projection":
+                                  "x-kubernetes-preserve-unknown-fields": true
+                                "sortKey":
+                                  "properties":
+                                    "name":
+                                      "type": "string"
+                                    "type":
+                                      "enum":
+                                        - "S"
+                                        - "N"
+                                        - "B"
+                                      "type": "string"
+                                  "required":
+                                    - "name"
+                                    - "type"
+                                  "type": "object"
+                              "required":
+                                - "name"
+                                - "sortKey"
+                                - "projection"
+                              "type": "object"
+                            "type": "array"
+                          "multiVectorIndexes":
+                            "items":
+                              "properties":
+                                "attribute":
+                                  "type": "string"
+                                "compression":
+                                  "enum":
+                                    - "float32"
+                                    - "float16"
+                                    - "int8Scalar"
+                                    - "raBitQ4"
+                                  "type": "string"
+                                "dimensions":
+                                  "format": "uint16"
+                                  "maximum": 65535
+                                  "minimum": 0
+                                  "type": "integer"
+                                "metric":
+                                  "enum":
+                                    - "l2"
+                                    - "cosine"
+                                    - "dot"
+                                  "type": "string"
+                                "name":
+                                  "type": "string"
+                              "required":
+                                - "name"
+                                - "attribute"
+                                - "dimensions"
+                                - "metric"
+                                - "compression"
+                              "type": "object"
+                            "type": "array"
+                          "name":
+                            "nullable": true
+                            "type": "string"
+                          "onBranch":
+                            "enum":
+                              - "deploy"
+                              - "skip"
+                            "type": "string"
+                          "ownership":
+                            "x-kubernetes-preserve-unknown-fields": true
+                          "partitionKey":
+                            "properties":
+                              "name":
+                                "type": "string"
+                              "type":
+                                "enum":
+                                  - "S"
+                                  - "N"
+                                  - "B"
+                                "type": "string"
+                            "required":
+                              - "name"
+                              - "type"
+                            "type": "object"
+                          "payloadIndexes":
+                            "items":
+                              "properties":
+                                "attribute":
+                                  "type": "string"
+                                "fieldType":
+                                  "enum":
+                                    - "keyword"
+                                    - "numeric"
+                                    - "bool"
+                                    - "tagSet"
+                                  "type": "string"
+                                "name":
+                                  "type": "string"
+                              "required":
+                                - "name"
+                                - "attribute"
+                                - "fieldType"
+                              "type": "object"
+                            "type": "array"
+                          "sortKey":
+                            "nullable": true
+                            "properties":
+                              "name":
+                                "type": "string"
+                              "type":
+                                "enum":
+                                  - "S"
+                                  - "N"
+                                  - "B"
+                                "type": "string"
+                            "required":
+                              - "name"
+                              - "type"
+                            "type": "object"
+                          "sparseIndexes":
+                            "items":
+                              "properties":
+                                "attribute":
+                                  "type": "string"
+                                "metric":
+                                  "x-kubernetes-preserve-unknown-fields": true
+                                "name":
+                                  "type": "string"
+                                "tokenizer":
+                                  "enum":
+                                    - "unicodeWordCjk2Gram"
+                                    - "preTokenizedSparse"
+                                  "type": "string"
+                              "required":
+                                - "name"
+                                - "attribute"
+                                - "metric"
+                                - "tokenizer"
+                              "type": "object"
+                            "type": "array"
+                          "stream":
+                            "enum":
+                              - "keysOnly"
+                              - "newImage"
+                              - "oldImage"
+                              - "newAndOldImages"
+                            "nullable": true
+                            "type": "string"
+                          "throughput":
+                            "properties":
+                              "readCapacityUnits":
+                                "format": "uint64"
+                                "minimum": 0
+                                "type": "integer"
+                              "writeCapacityUnits":
+                                "format": "uint64"
+                                "minimum": 0
+                                "type": "integer"
+                            "required":
+                              - "readCapacityUnits"
+                              - "writeCapacityUnits"
+                            "type": "object"
+                          "ttl":
+                            "nullable": true
+                            "properties":
+                              "attrName":
+                                "type": "string"
+                              "enabled":
+                                "type": "boolean"
+                            "required":
+                              - "attrName"
+                              - "enabled"
+                            "type": "object"
+                          "vectorIndexes":
+                            "items":
+                              "properties":
+                                "dimension":
+                                  "format": "uint16"
+                                  "maximum": 65535
+                                  "minimum": 0
+                                  "type": "integer"
+                                "metric":
+                                  "enum":
+                                    - "l2"
+                                    - "cosine"
+                                    - "dot"
+                                  "type": "string"
+                                "name":
+                                  "type": "string"
+                                "nlist":
+                                  "format": "uint16"
+                                  "maximum": 65535
+                                  "minimum": 0
+                                  "type": "integer"
+                                "quantization":
+                                  "enum":
+                                    - "float32"
+                                    - "float16"
+                                    - "int8Scalar"
+                                    - "raBitQ4"
+                                  "type": "string"
+                                "vectorAttr":
+                                  "type": "string"
+                              "required":
+                                - "name"
+                                - "vectorAttr"
+                                - "dimension"
+                                - "metric"
+                                - "quantization"
+                                - "nlist"
+                              "type": "object"
+                            "type": "array"
+                        "required":
+                          - "partitionKey"
+                        "type": "object"
+                      "type": "object"
+                    "triggers":
+                      "additionalProperties":
+                        "properties":
+                          "adopt":
+                            "type": "boolean"
+                          "batchSize":
+                            "format": "uint32"
+                            "minimum": 0
+                            "nullable": true
+                            "type": "integer"
+                          "deletionPolicy":
+                            "enum":
+                              - "retain"
+                              - "delete"
+                            "type": "string"
+                          "enabled":
+                            "type": "boolean"
+                          "function":
+                            "type": "string"
+                          "name":
+                            "nullable": true
+                            "type": "string"
+                          "onBranch":
+                            "enum":
+                              - "deploy"
+                              - "skip"
+                            "type": "string"
+                          "onFailure":
+                            "nullable": true
+                            "type": "string"
+                          "source":
+                            "oneOf":
+                              -
+                                "required":
+                                  - "sqs"
+                              -
+                                "required":
+                                  - "s3"
+                              -
+                                "required":
+                                  - "tableStream"
+                              -
+                                "required":
+                                  - "schedule"
+                            "properties":
+                              "s3":
+                                "properties":
+                                  "bucket":
+                                    "type": "string"
+                                  "events":
+                                    "items":
+                                      "type": "string"
+                                    "type": "array"
+                                  "prefix":
+                                    "nullable": true
+                                    "type": "string"
+                                  "suffix":
+                                    "nullable": true
+                                    "type": "string"
+                                "required":
+                                  - "bucket"
+                                  - "events"
+                                "type": "object"
+                              "schedule":
+                                "properties":
+                                  "expression":
+                                    "type": "string"
+                                "required":
+                                  - "expression"
+                                "type": "object"
+                              "sqs":
+                                "properties":
+                                  "queue":
+                                    "type": "string"
+                                "required":
+                                  - "queue"
+                                "type": "object"
+                              "tableStream":
+                                "properties":
+                                  "startingPosition":
+                                    "enum":
+                                      - "latest"
+                                      - "trimHorizon"
+                                    "type": "string"
+                                  "table":
+                                    "type": "string"
+                                "required":
+                                  - "table"
+                                  - "startingPosition"
+                                "type": "object"
+                            "type": "object"
+                        "required":
+                          - "function"
+                          - "source"
+                        "type": "object"
+                      "type": "object"
+                  "required":
+                    - "apiVersion"
+                    - "name"
+                  "type": "object"
+                "ttl":
+                  "description": "Positive Go-style duration string (units `s`, `m`, `h`, `d`), bounded to `1s..=720h`."
+                  "nullable": true
+                  "type": "string"
+              "required":
+                - "stack"
+                - "appServiceAccount"
+              "type": "object"
+            "status":
+              "properties":
+                "branch":
+                  "type": "string"
+                "conditions":
+                  "items":
+                    "properties":
+                      "lastTransitionTime":
+                        "format": "date-time"
+                        "type": "string"
+                      "message":
+                        "type": "string"
+                      "observedGeneration":
+                        "format": "int64"
+                        "type": "integer"
+                      "reason":
+                        "type": "string"
+                      "status":
+                        "enum":
+                          - "True"
+                          - "False"
+                          - "Unknown"
+                        "type": "string"
+                      "type":
+                        "type": "string"
+                    "required":
+                      - "type"
+                      - "status"
+                      - "reason"
+                      - "message"
+                      - "lastTransitionTime"
+                    "type": "object"
+                  "type": "array"
+                  "x-kubernetes-list-map-keys":
+                    - "type"
+                  "x-kubernetes-list-type": "map"
+                "deployment":
+                  "properties":
+                    "account":
+                      "type": "string"
+                    "base":
+                      "type": "string"
+                    "branch":
+                      "type": "string"
+                    "clusterUid":
+                      "type": "string"
+                    "createdAt":
+                      "format": "date-time"
+                      "type": "string"
+                    "roleArn":
+                      "type": "string"
+                  "required":
+                    - "account"
+                    - "base"
+                    - "branch"
+                    - "clusterUid"
+                    - "createdAt"
+                    - "roleArn"
+                  "type": "object"
+                "expired":
+                  "type": "boolean"
+                "expiresAt":
+                  "format": "date-time"
+                  "type": "string"
+                "lastAppliedDigest":
+                  "type": "string"
+                "lastSyncTime":
+                  "format": "date-time"
+                  "type": "string"
+                "observedGeneration":
+                  "format": "int64"
+                  "type": "integer"
+                "outputs":
+                  "properties":
+                    "configMap":
+                      "type": "string"
+                    "secret":
+                      "type": "string"
+                  "required":
+                    - "configMap"
+                  "type": "object"
+                "resources":
+                  "additionalProperties":
+                    "minimum": 0
+                    "type": "integer"
+                  "type": "object"
+                "secretVersions":
+                  "items":
+                    "properties":
+                      "name":
+                        "type": "string"
+                      "version":
+                        "properties":
+                          "incarnation":
+                            "type": "string"
+                          "revision":
+                            "format": "int64"
+                            "minimum": 1
+                            "type": "integer"
+                        "required":
+                          - "incarnation"
+                          - "revision"
+                        "type": "object"
+                    "required":
+                      - "name"
+                    "type": "object"
+                  "type": "array"
+              "type": "object"
+          "required":
+            - "spec"
+          "type": "object"
+      "served": true
+      "storage": true
+      "subresources":
+        "status": {}
+{{- end }}

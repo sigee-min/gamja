@@ -1,0 +1,13 @@
+apiVersion: stack.gamja.io/v1alpha1
+kind: GamjaPreview
+metadata:
+  name: pr-42
+  generation: 2
+status:
+  observedGeneration: 1
+  conditions:
+    - type: Ready
+      status: "True"
+    - type: Synced
+      status: "True"
+      reason: Applied

@@ -301,7 +301,7 @@ impl Authority {
         allowed_services: &[&str],
     ) -> Result<(String, SigningSession)> {
         let _permit = self.enter()?;
-        let now_secs = crate::now()?;
+        let now_secs = self.authorizer.clock().now_secs();
         self.verify_sigv4_session_live_at(request, region, allowed_services, now_secs)
             .await
     }

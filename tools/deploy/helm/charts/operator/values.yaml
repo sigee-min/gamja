@@ -10,6 +10,9 @@ replicaCount: 2
 config:
   # Required. Use the public HTTPS origin that serves STS, e.g. https://sts.gamja.example.com.
   gamjaEndpoint: ""
+  # Optional ConfigMap containing a public PEM CA bundle added to WebPKI roots for gamjaEndpoint only.
+  gamjaCaConfigMap: ""
+  gamjaCaKey: "ca.crt"
   # UID of kube-system registered with the workload issuer.
   clusterUID: ""
   region: "us-east-1"
