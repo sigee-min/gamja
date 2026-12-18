@@ -1577,4 +1577,62 @@ mod partial_checkpoint {
         }
         Ok(())
     }
+
+    #[test]
+    fn checkpoint_does_not_block_replicated_reads_or_projection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = create_pool(dir.path());
+        let journal = Arc::new(open_pair(&store, true, |_, _, _| unreachable!())?);
+        journal.append_replicated(&[replicated(1, 1, b"a")])?;
+        assert_eq!(journal.project_through(1, |_, _, _| Ok(()))?, 1);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let bg = Arc::clone(&journal);
+        let handle = std::thread::spawn(move || {
+            bg.checkpoint(
+                1,
+                |tx, _, _, _| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(tx)
+                },
+                |_| Ok(()),
+            )
+            .map(|cut| cut.count())
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("checkpoint should enter apply");
+
+        // Concurrent checkpoint still reports busy while the first is in flight.
+        assert!(matches!(
+            journal.checkpoint(1, |tx, _, _, _| Ok(tx), |_| Ok(())),
+            Err(ref err) if ApprovalJournal::is_checkpoint_busy(err)
+        ));
+
+        // Follower no-op projection, archive reads, and new projection must not stall
+        // behind an in-flight checkpoint transaction.
+        assert_eq!(journal.project_through(1, |_, _, _| unreachable!())?, 1);
+        let read = journal.read_log(0, None, 16, usize::MAX, true)?;
+        assert_eq!(read.entries.len(), 1);
+        assert_eq!(read.entries[0].order, 1);
+
+        journal.append_replicated(&[replicated(2, 1, b"b")])?;
+        let mut projected = Vec::new();
+        assert_eq!(
+            journal.project_through(2, |_, _, decision| {
+                projected.push(decision.order);
+                Ok(())
+            })?,
+            2
+        );
+        assert_eq!(projected, vec![2]);
+
+        release_tx.send(()).unwrap();
+        assert_eq!(handle.join().unwrap()?, 1);
+        assert_eq!(journal.pending_status()?.total, 1);
+        Ok(())
+    }
 }
