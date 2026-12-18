@@ -156,8 +156,10 @@ impl ApprovalJournal {
             visible: ends.map(|cut| AtomicU64::new(cut.sequence)),
             instance: NEXT_JOURNAL_INSTANCE.fetch_add(1, Ordering::Relaxed),
             truncation_generation: AtomicU64::new(0),
-            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for journal checkpointing.
-            checkpoint: Mutex::default(),
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence serializing journal checkpointing.
+            checkpoint: Mutex::new(()),
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for proof-slot scans and cursor advancement.
+            scan: Mutex::default(),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for replication ordering.
             replication_gate: Mutex::new(()),
         })
@@ -352,6 +354,9 @@ impl ApprovalJournal {
                     .into(),
             ));
         }
+        // Hold the scan lock only while retiring origins and advancing the
+        // checkpoint cursor so proof-slot readers never stall behind tx.commit().
+        let _scan = self.scan_lock()?;
         {
             let mut index = self.origins.lock();
             for (lane, (start, end)) in starts.iter().zip(ends).enumerate() {

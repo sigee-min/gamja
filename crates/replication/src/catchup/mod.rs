@@ -394,10 +394,106 @@ mod tests {
     }
     use crate::test_support::{create_store, dummy_batch, grp_id};
     use bytes::Bytes;
-    use std::{fs, path::Path, thread};
+    use std::{fs, io::Write, path::PathBuf, thread};
     use volume::Limits;
 
-    fn test_batch(order: u64, payload_bytes: usize) -> ReplicatedBatch {
+    pub(super) struct CatchupFixture {
+        _dir: tempfile::TempDir,
+        pub(super) clog_dir: PathBuf,
+        pub(super) store: Arc<Store>,
+        max_bytes: u64,
+    }
+
+    impl CatchupFixture {
+        pub(super) fn open_with_limits(
+            max_bytes: u64,
+            limits: Limits,
+        ) -> Result<(Self, CatchupLog)> {
+            let dir = tempfile::tempdir()?;
+            let store = create_store(dir.path(), "store.img", 64 << 20, limits)?;
+            let clog_dir = dir.path().join("clog");
+            let log = CatchupLog::open(clog_dir.clone(), store.clone(), max_bytes)?;
+            Ok((
+                Self {
+                    _dir: dir,
+                    clog_dir,
+                    store,
+                    max_bytes,
+                },
+                log,
+            ))
+        }
+
+        pub(super) fn open(max_bytes: u64) -> Result<(Self, CatchupLog)> {
+            Self::open_with_limits(max_bytes, Limits::default())
+        }
+
+        pub(super) fn open_named(&self, name: &str) -> Result<CatchupLog> {
+            CatchupLog::open(
+                self._dir.path().join(name),
+                self.store.clone(),
+                self.max_bytes,
+            )
+        }
+
+        pub(super) fn reopen(&self) -> Result<CatchupLog> {
+            CatchupLog::open(self.clog_dir.clone(), self.store.clone(), self.max_bytes)
+        }
+
+        pub(super) fn seg_path(&self, first_order: u64) -> PathBuf {
+            self.clog_dir.join(format!("seg-{first_order:020}.clog"))
+        }
+
+        fn segment_orders(&self) -> Result<Vec<u64>> {
+            let mut orders: Vec<u64> = fs::read_dir(&self.clog_dir)?
+                .filter_map(|e| {
+                    e.ok()?
+                        .file_name()
+                        .to_str()?
+                        .strip_prefix("seg-")?
+                        .strip_suffix(".clog")?
+                        .parse()
+                        .ok()
+                })
+                .collect();
+            orders.sort_unstable();
+            Ok(orders)
+        }
+
+        fn disk_segment_bytes(&self) -> Result<u64> {
+            let mut total = 0u64;
+            for entry in fs::read_dir(&self.clog_dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if name
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("seg-") && n.ends_with(".clog"))
+                {
+                    total = total.saturating_add(entry.metadata()?.len());
+                }
+            }
+            Ok(total)
+        }
+
+        fn assert_reopen_matches(&self, log: &CatchupLog) -> Result<CatchupLog> {
+            let reopened = self.reopen()?;
+            assert_eq!(
+                (
+                    reopened.earliest_retained_order(),
+                    reopened.last_order(),
+                    reopened.total_bytes(),
+                ),
+                (
+                    log.earliest_retained_order(),
+                    log.last_order(),
+                    log.total_bytes(),
+                )
+            );
+            Ok(reopened)
+        }
+    }
+
+    pub(super) fn test_batch(order: u64, payload_bytes: usize) -> ReplicatedBatch {
         dummy_batch(
             grp_id(7),
             1,
@@ -405,6 +501,25 @@ mod tests {
             u64::from(order > 1),
             Bytes::from(vec![(order & 0xff) as u8; payload_bytes]),
         )
+    }
+
+    fn append_range(
+        log: &CatchupLog,
+        orders: std::ops::RangeInclusive<u64>,
+        payload_bytes: usize,
+    ) -> Result<()> {
+        for order in orders {
+            log.append(&test_batch(order, payload_bytes))?;
+        }
+        Ok(())
+    }
+
+    fn fetched_orders(log: &CatchupLog, after: u64, max_entries: usize) -> Result<(u64, Vec<u64>)> {
+        let slice = log.fetch(after, max_entries, 4 << 20)?;
+        Ok((
+            slice.earliest_retained_order,
+            slice.batches.iter().map(|b| b.first_order()).collect(),
+        ))
     }
 
     thread_local! {
@@ -421,34 +536,28 @@ mod tests {
             let leader = queued.then(|| log.combiner.acquire_exclusive());
             let inner = log.inner.lock();
             let worker = scope.spawn(|| (log.append(batch), FRAME_ENCODING_USED_BYTES.get()));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let while_submitting = loop {
-                let blocked = if queued {
-                    log.combiner.queued_len() == 1
-                } else {
-                    log.combiner.is_leader_active()
-                };
-                if blocked {
-                    break Some(log.store.budget_stats().used_bytes);
-                }
-                if worker.is_finished() || std::time::Instant::now() >= deadline {
-                    break None;
-                }
-                thread::yield_now();
-            };
-            drop(leader);
-            // Let the queued worker take ownership while the inner lock still blocks the write.
-            let after_dequeue = if queued && while_submitting.is_some() {
+            let wait_for = |pred: &dyn Fn() -> bool| {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 loop {
-                    if log.combiner.is_leader_active() && log.combiner.queued_len() == 0 {
-                        break Some(log.store.budget_stats().used_bytes);
+                    if pred() {
+                        return Some(log.store.budget_stats().used_bytes);
                     }
                     if worker.is_finished() || std::time::Instant::now() >= deadline {
-                        break None;
+                        return None;
                     }
                     thread::yield_now();
                 }
+            };
+            let while_submitting = wait_for(&|| {
+                if queued {
+                    log.combiner.queued_len() == 1
+                } else {
+                    log.combiner.is_leader_active()
+                }
+            });
+            drop(leader);
+            let after_dequeue = if queued && while_submitting.is_some() {
+                wait_for(&|| log.combiner.is_leader_active() && log.combiner.queued_len() == 0)
             } else {
                 while_submitting
             };
@@ -466,49 +575,46 @@ mod tests {
 
         for queued in [false, true] {
             for fail_io in [false, true] {
-                let dir = tempfile::tempdir()?;
-                let store = create_store(
-                    dir.path(),
-                    "store.img",
-                    64 << 20,
+                let (fix, log) = CatchupFixture::open_with_limits(
+                    DEFAULT_MAX_CATCHUP_BYTES,
                     Limits::for_memory_budget(BUDGET)?,
                 )?;
-                let clog_dir = dir.path().join("clog");
-                let log =
-                    CatchupLog::open(clog_dir.clone(), store.clone(), DEFAULT_MAX_CATCHUP_BYTES)?;
-                let baseline = store.budget_stats().used_bytes;
+                let baseline = fix.store.budget_stats().used_bytes;
                 // Leave exactly one byte less than the complete frame needs.
-                let occupied = store.reserve_memory(BUDGET - baseline - frame_len + 1)?;
-                let before = store.budget_stats().used_bytes;
+                let occupied = fix
+                    .store
+                    .reserve_memory(BUDGET - baseline - frame_len + 1)?;
+                let before = fix.store.budget_stats().used_bytes;
                 let (rejected, at_encoding, while_submitting) =
                     observe_frame_append(&log, &batch, queued);
                 assert!(matches!(rejected, Err(Error::ResourceExhausted(_))));
-                assert_eq!(at_encoding, None);
-                assert_eq!(while_submitting, [None; 2]);
-                assert_eq!(store.budget_stats().used_bytes, before);
-                assert_eq!(log.total_bytes(), 0);
+                assert_eq!((at_encoding, while_submitting), (None, [None; 2]));
+                assert_eq!(
+                    (fix.store.budget_stats().used_bytes, log.total_bytes()),
+                    (before, 0)
+                );
 
                 drop(occupied);
-                let occupied = store.reserve_memory(BUDGET - baseline - frame_len)?;
+                let occupied = fix.store.reserve_memory(BUDGET - baseline - frame_len)?;
                 if fail_io {
-                    fs::remove_dir(&clog_dir)?;
+                    fs::remove_dir(&fix.clog_dir)?;
                 }
                 let (result, at_encoding, while_submitting) =
                     observe_frame_append(&log, &batch, queued);
-                assert_eq!(at_encoding, Some(BUDGET));
-                assert_eq!(while_submitting, [Some(BUDGET); 2]);
-                assert_eq!(store.budget_stats().used_bytes, BUDGET - frame_len);
+                assert_eq!(
+                    (at_encoding, while_submitting),
+                    (Some(BUDGET), [Some(BUDGET); 2])
+                );
+                assert_eq!(fix.store.budget_stats().used_bytes, BUDGET - frame_len);
                 drop(occupied);
-                assert_eq!(store.budget_stats().used_bytes, baseline);
+                assert_eq!(fix.store.budget_stats().used_bytes, baseline);
 
                 if fail_io {
                     assert!(matches!(result, Err(Error::Io(_))));
-                    assert_eq!(log.total_bytes(), 0);
-                    assert_eq!(log.last_order(), 0);
+                    assert_eq!((log.total_bytes(), log.last_order()), (0, 0));
                 } else {
                     result?;
-                    assert_eq!(log.total_bytes(), frame_len as u64);
-                    assert_eq!(log.last_order(), 1);
+                    assert_eq!((log.total_bytes(), log.last_order()), (frame_len as u64, 1));
                     assert_eq!(log.get_batch(1)?.as_ref(), Some(&batch));
                 }
             }
@@ -516,28 +622,9 @@ mod tests {
         Ok(())
     }
 
-    fn segment_orders_on_disk(dir: &Path) -> Result<Vec<u64>> {
-        let mut orders: Vec<u64> = fs::read_dir(dir)?
-            .filter_map(|e| {
-                e.ok()?
-                    .file_name()
-                    .to_str()?
-                    .strip_prefix("seg-")?
-                    .strip_suffix(".clog")?
-                    .parse()
-                    .ok()
-            })
-            .collect();
-        orders.sort_unstable();
-        Ok(orders)
-    }
-
     #[test]
     fn eviction_dequeues_oldest_segments_in_order_and_unlinks_from_disk() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
-        let clog_dir = dir.path().join("clog");
-        let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
+        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
 
         let mut digests = Vec::new();
         for order in 1..=12u64 {
@@ -549,8 +636,8 @@ mod tests {
 
         let earliest = log.earliest_retained_order();
         assert!(earliest > 1 && log.last_order() == 12);
-        assert_eq!(segment_orders_on_disk(&clog_dir)?[0], earliest);
-        assert!(!clog_dir.join("seg-00000000000000000001.clog").exists());
+        assert_eq!(fix.segment_orders()?[0], earliest);
+        assert!(!fix.seg_path(1).exists());
 
         for &(order, digest) in &digests {
             assert_eq!(
@@ -560,8 +647,10 @@ mod tests {
         }
         assert!(matches!(log.fetch(0, 16, 1 << 20), Err(Error::Conflict(_))));
         let slice = log.fetch(earliest - 1, 64, 1 << 20)?;
-        assert_eq!(slice.earliest_retained_order, earliest);
-        assert!(!slice.has_more);
+        assert_eq!(
+            (slice.earliest_retained_order, slice.has_more),
+            (earliest, false)
+        );
         assert_eq!(
             slice
                 .batches
@@ -571,31 +660,15 @@ mod tests {
             (earliest..=12).collect::<Vec<_>>()
         );
 
-        let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
-        assert_eq!(
-            (
-                reopened.earliest_retained_order(),
-                reopened.last_order(),
-                reopened.total_bytes()
-            ),
-            (earliest, 12, log.total_bytes())
-        );
+        fix.assert_reopen_matches(&log)?;
         Ok(())
     }
 
     #[test]
     fn concurrent_fetch_during_eviction_preserves_state_and_never_corrupts() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
-        let clog_dir = dir.path().join("clog-concurrent");
-        let log = Arc::new(CatchupLog::open(
-            clog_dir.clone(),
-            store.clone(),
-            MIN_CATCHUP_BYTES,
-        )?);
-        for order in 1..=4u64 {
-            log.append(&test_batch(order, 20 * 1024))?;
-        }
+        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
+        let log = Arc::new(log);
+        append_range(&log, 1..=4, 20 * 1024)?;
 
         let target_order = 40u64;
         thread::scope(|scope| -> Result<()> {
@@ -646,11 +719,7 @@ mod tests {
         })?;
 
         assert!(log.last_order() == target_order && log.total_bytes() <= MIN_CATCHUP_BYTES);
-        let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
-        assert_eq!(
-            (reopened.last_order(), reopened.earliest_retained_order()),
-            (target_order, log.earliest_retained_order())
-        );
+        fix.assert_reopen_matches(&log)?;
         Ok(())
     }
 
@@ -658,54 +727,48 @@ mod tests {
     fn tail_recovery_policy_enforces_strict_sealed_vs_torn_tail_truncation() -> Result<()> {
         use log::recover_segment;
         use model::binary::frame::TailPolicy;
-        use std::io::Write;
 
         assert_eq!(TailPolicy::for_segment_position(0, 2), TailPolicy::Strict);
         assert_eq!(TailPolicy::for_segment_position(1, 2), TailPolicy::Truncate);
 
-        let dir = tempfile::tempdir()?;
-        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
-        let clog_dir = dir.path().join("clog-tail");
-        let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
+        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
         log.append(&test_batch(1, 1024))?;
         drop(log);
 
-        let seg_path = clog_dir.join("seg-00000000000000000001.clog");
+        let seg_path = fix.seg_path(1);
         let mut f = fs::OpenOptions::new().append(true).open(&seg_path)?;
         f.write_all(&[0xde, 0xad, 0xbe, 0xef])?;
         f.sync_data()?;
         drop(f);
 
         assert!(matches!(
-            recover_segment(&seg_path, &store, TailPolicy::Strict),
+            recover_segment(&seg_path, &fix.store, TailPolicy::Strict),
             Err(Error::Corruption(_))
         ));
 
-        let recovered = recover_segment(&seg_path, &store, TailPolicy::Truncate)?;
-        assert_eq!(recovered.frames.len(), 1);
-        assert_eq!(recovered.first_order, 1);
-        assert_eq!(recovered.last_order, 1);
+        let recovered = recover_segment(&seg_path, &fix.store, TailPolicy::Truncate)?;
+        assert_eq!(
+            (
+                recovered.frames.len(),
+                recovered.first_order,
+                recovered.last_order
+            ),
+            (1, 1, 1)
+        );
         Ok(())
     }
 
     #[test]
     fn concurrent_group_commit_preserves_order_rollover_and_reopen_recovery() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
-        let clog_dir = dir.path().join("clog-group-commit");
         let max_bytes = 256 * 1024;
-        let log = Arc::new(CatchupLog::open(
-            clog_dir.clone(),
-            store.clone(),
-            max_bytes,
-        )?);
+        let (fix, log) = CatchupFixture::open(max_bytes)?;
+        let log = Arc::new(log);
 
         let batch_1 = test_batch(1, 8 * 1024);
         let mut expected = vec![(1u64, batch_1.batch_digest())];
         log.append(&batch_1)?;
 
-        // 48 concurrent writers exceed `MAX_GROUP_COMMIT_BATCHES = 32` to exercise both
-        // bounded queue backpressure (`space_cv`) and multi-segment rollover.
+        // 48 concurrent writers exceed `MAX_GROUP_COMMIT_BATCHES = 32` to exercise backpressure.
         let total_batches = 49u64;
         let batches: Vec<(u64, ReplicatedBatch)> = (2..=total_batches)
             .map(|order| {
@@ -728,8 +791,6 @@ mod tests {
                             match log.append(&batch) {
                                 Ok(()) => return Ok(()),
                                 Err(Error::Conflict(_)) => {
-                                    // Another out-of-order thread beat an earlier order as leader;
-                                    // wait briefly for earlier orders to commit and retry.
                                     while log.last_order() + 1 < order {
                                         thread::yield_now();
                                     }
@@ -740,7 +801,6 @@ mod tests {
                     })
                 })
                 .collect();
-
             for handle in handles {
                 handle.join().expect("group-commit worker panicked")?;
             }
@@ -749,15 +809,10 @@ mod tests {
 
         let earliest = log.earliest_retained_order();
         assert!(
-            earliest > 1,
-            "expected rollover + eviction under concurrency"
+            earliest > 1 && log.last_order() == total_batches && log.total_bytes() <= max_bytes
         );
-        assert_eq!(log.last_order(), total_batches);
-        assert!(log.total_bytes() <= max_bytes);
-
-        let segs_on_disk = segment_orders_on_disk(&clog_dir)?;
-        assert!(segs_on_disk.len() >= 2);
-        assert_eq!(segs_on_disk[0], earliest);
+        let segs_on_disk = fix.segment_orders()?;
+        assert!(segs_on_disk.len() >= 2 && segs_on_disk[0] == earliest);
 
         for (order, digest) in &expected {
             assert_eq!(
@@ -765,26 +820,23 @@ mod tests {
                 (*order >= earliest).then_some(*digest)
             );
         }
-
-        // Verify contiguous replay via fetch and after reopen with torn tail bytes.
-        let slice = log.fetch(earliest - 1, 128, 4 << 20)?;
-        let fetched_orders: Vec<u64> = slice.batches.iter().map(|b| b.first_order()).collect();
         assert_eq!(
-            fetched_orders,
-            (earliest..=total_batches).collect::<Vec<_>>()
+            fetched_orders(&log, earliest - 1, 128)?,
+            (earliest, (earliest..=total_batches).collect())
         );
 
-        let last_seg = clog_dir.join(format!("seg-{:020}.clog", segs_on_disk.last().unwrap()));
+        let last_seg = fix.seg_path(*segs_on_disk.last().unwrap());
         drop(log);
-        use std::io::Write;
         let mut f = fs::OpenOptions::new().append(true).open(&last_seg)?;
         f.write_all(&[0xaa, 0xbb, 0xcc, 0xdd])?;
         f.sync_data()?;
         drop(f);
 
-        let reopened = CatchupLog::open(clog_dir, store, max_bytes)?;
-        assert_eq!(reopened.earliest_retained_order(), earliest);
-        assert_eq!(reopened.last_order(), total_batches);
+        let reopened = fix.reopen()?;
+        assert_eq!(
+            (reopened.earliest_retained_order(), reopened.last_order()),
+            (earliest, total_batches)
+        );
         let replayed = reopened.fetch(earliest - 1, 128, 4 << 20)?;
         assert_eq!(
             replayed
@@ -802,32 +854,28 @@ mod tests {
 
     #[test]
     fn leader_panic_releases_combiner_and_wakes_waiters_with_outcome_unknown() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
-        let clog_dir = dir.path().join("clog-panic");
-        let log = Arc::new(CatchupLog::open(
-            clog_dir.clone(),
-            store.clone(),
-            MIN_CATCHUP_BYTES,
-        )?);
-
+        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
+        let log = Arc::new(log);
         log.append(&test_batch(1, 1024))?;
 
-        // Hold `inner` briefly while one worker occupies fast-path leadership? Even simpler:
-        // hold `log.inner` on main thread while worker 1 enters fast path (blocked on `inner`),
-        // worker 2 & 3 queue into the combiner, then arm panic for the coalesced leader!
         let inner_hold = log.inner.lock();
-        let w1_log = Arc::clone(&log);
-        let w1 = thread::spawn(move || w1_log.append(&test_batch(2, 1024)));
+        let w1 = thread::spawn({
+            let l = Arc::clone(&log);
+            move || l.append(&test_batch(2, 1024))
+        });
         while !log.combiner.is_leader_active() {
             thread::yield_now();
         }
 
         log.combiner.inject_next_coalesced_leader_panic();
-        let w2_log = Arc::clone(&log);
-        let w2 = thread::spawn(move || w2_log.append(&test_batch(3, 1024)));
-        let w3_log = Arc::clone(&log);
-        let w3 = thread::spawn(move || w3_log.append(&test_batch(4, 1024)));
+        let w2 = thread::spawn({
+            let l = Arc::clone(&log);
+            move || l.append(&test_batch(3, 1024))
+        });
+        let w3 = thread::spawn({
+            let l = Arc::clone(&log);
+            move || l.append(&test_batch(4, 1024))
+        });
         while log.combiner.queued_len() < 2 {
             thread::yield_now();
         }
@@ -835,47 +883,34 @@ mod tests {
 
         w1.join().expect("fast-path worker must not panic")?;
 
-        // Exactly one of w2/w3 became coalesced leader and panicked; the other waited
-        // and must wake cleanly with `Error::OutcomeUnknown` rather than wedging!
-        let r2 = w2.join();
-        let r3 = w3.join();
-        let (panic_count, err_res) = match (r2, r3) {
-            (Err(_), Ok(res)) => (1, res),
-            (Ok(res), Err(_)) => (1, res),
+        let err_res = match (w2.join(), w3.join()) {
+            (Err(_), Ok(res)) | (Ok(res), Err(_)) => res,
             (other2, other3) => {
                 panic!("expected 1 panic and 1 OutcomeUnknown, got {other2:?} / {other3:?}")
             }
         };
-        assert_eq!(panic_count, 1);
         assert!(matches!(err_res, Err(Error::OutcomeUnknown(_))));
         assert!(!log.combiner.is_leader_active());
 
-        // Subsequent append succeeds cleanly after leader panic recovery.
         log.append(&test_batch(3, 1024))?;
         assert_eq!(log.last_order(), 3);
-        let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
-        assert_eq!(reopened.last_order(), 3);
+        fix.assert_reopen_matches(&log)?;
         Ok(())
     }
 
     #[test]
     fn truncate_from_commit_floor_and_get_batch_preserve_raft_safety() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
-        let clog_dir = dir.path().join("clog-truncate");
-        let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
+        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
 
         for order in 1..=6u64 {
-            // Keep committed_order = 2 so segments containing orders > 2 are never evicted.
             log.append_with_commit_floor(&test_batch(order, 16 * 1024), 2)?;
         }
         assert!(log.sync_count() >= 6);
         assert_eq!(log.last_cursor(), Some((6, AuthorityTerm(1))));
         assert_eq!(log.get_batch(4)?.unwrap().last_order(), 4);
 
-        // Truncating committed orders must fail closed.
+        // Truncating committed orders must fail closed; uncommitted suffix [4..=6] succeeds.
         assert!(matches!(log.truncate_from(2, 2), Err(Error::Conflict(_))));
-        // Truncate uncommitted suffix [4..=6].
         log.truncate_from(4, 2)?;
         assert_eq!(log.last_order(), 3);
         assert!(log.get_batch(4)?.is_none());
@@ -889,250 +924,194 @@ mod tests {
         log.append_with_commit_floor(&replacement, 2)?;
         assert_eq!(log.last_cursor(), Some((4, AuthorityTerm(2))));
 
-        let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
+        let reopened = fix.assert_reopen_matches(&log)?;
         assert_eq!(reopened.last_cursor(), Some((4, AuthorityTerm(2))));
         assert_eq!(reopened.get_batch(4)?.unwrap().entry_term, AuthorityTerm(2));
         Ok(())
     }
 
-    fn disk_segment_bytes(dir: &std::path::Path) -> Result<u64> {
-        let mut total = 0u64;
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if name.starts_with("seg-") && name.ends_with(".clog") {
-                total = total.saturating_add(entry.metadata()?.len());
-            }
-        }
-        Ok(total)
-    }
-
     #[test]
     fn failed_unlink_keeps_segment_in_accounting_cursor_and_recovers_on_retry_and_reopen()
     -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
-        let clog_dir = dir.path().join("clog-failed-unlink");
-        let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
-
-        // MIN_CATCHUP_BYTES = 64 KiB -> segment_target_bytes = 32 KiB.
-        // Orders 1..=2 fill seg-1 (~40 KiB, rotated), order 3 opens seg-2 (~20 KiB, total ~60 KiB <= 64 KiB).
-        for order in 1..=3u64 {
-            log.append(&test_batch(order, 20 * 1024))?;
-        }
-        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![1, 3]);
-        assert_eq!(log.earliest_retained_order(), 1);
-        assert_eq!(log.total_bytes(), disk_segment_bytes(&clog_dir)?);
+        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
+        append_range(&log, 1..=3, 20 * 1024)?;
+        assert_eq!(fix.segment_orders()?, vec![1, 3]);
+        assert_eq!(
+            (log.earliest_retained_order(), log.pending_delete_bytes()),
+            (1, 0)
+        );
+        assert_eq!(log.total_bytes(), fix.disk_segment_bytes()?);
         assert!(log.total_bytes() <= MIN_CATCHUP_BYTES);
-        assert_eq!(log.pending_delete_bytes(), 0);
 
-        let seg1_path = clog_dir.join("seg-00000000000000000001.clog");
+        let seg1_path = fix.seg_path(1);
         let seg1_len = fs::metadata(&seg1_path)?.len();
 
-        // Inject unlink failure on the append that pushes total_bytes past 64 KiB.
         log.inject_next_unlink_failures(1);
         log.append(&test_batch(4, 20 * 1024))?;
 
-        // Already-synced append must succeed, while failed deletion stays visible to accounting,
-        // live cursor, readers, and reopen.
-        let disk_after_fail = disk_segment_bytes(&clog_dir)?;
-        assert_eq!(log.last_order(), 4);
-        assert!(seg1_path.exists());
-        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![1, 3]);
-        assert_eq!(log.earliest_retained_order(), 1);
-        assert_eq!(log.total_bytes(), disk_after_fail);
-        assert!(log.total_bytes() > MIN_CATCHUP_BYTES);
-        assert_eq!(log.pending_delete_bytes(), seg1_len);
-        assert_eq!(log.pending_delete_count(), 1);
-
-        let slice_before_retry = log.fetch(0, 16, 1 << 20)?;
-        assert_eq!(slice_before_retry.earliest_retained_order, 1);
+        let disk_after_fail = fix.disk_segment_bytes()?;
+        assert!(seg1_path.exists() && log.total_bytes() > MIN_CATCHUP_BYTES);
+        assert_eq!(fix.segment_orders()?, vec![1, 3]);
         assert_eq!(
-            slice_before_retry
-                .batches
-                .iter()
-                .map(|b| b.first_order())
-                .collect::<Vec<_>>(),
-            vec![1, 2, 3, 4]
+            (
+                log.earliest_retained_order(),
+                log.last_order(),
+                log.total_bytes(),
+                log.pending_delete_bytes(),
+                log.pending_delete_count(),
+            ),
+            (1, 4, disk_after_fail, seg1_len, 1)
         );
+        assert_eq!(fetched_orders(&log, 0, 16)?, (1, vec![1, 2, 3, 4]));
+        fix.assert_reopen_matches(&log)?;
 
-        let reopened_before_retry =
-            CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
-        assert_eq!(reopened_before_retry.earliest_retained_order(), 1);
-        assert_eq!(reopened_before_retry.last_order(), 4);
-        assert_eq!(reopened_before_retry.total_bytes(), log.total_bytes());
-        assert_eq!(reopened_before_retry.total_bytes(), disk_after_fail);
-        drop(reopened_before_retry);
-
-        // Retry while another unlink failure is still active: must surface Err and keep state intact.
+        // Retry while another unlink failure is still active: surfaces Err and keeps state intact.
         log.inject_next_unlink_failures(1);
         assert!(matches!(log.retry_pending_deletes(), Err(Error::Io(_))));
         assert!(seg1_path.exists());
-        assert_eq!(log.earliest_retained_order(), 1);
-        assert_eq!(log.total_bytes(), disk_after_fail);
-        assert_eq!(log.pending_delete_bytes(), seg1_len);
-        assert_eq!(log.pending_delete_count(), 1);
+        assert_eq!(
+            (
+                log.earliest_retained_order(),
+                log.total_bytes(),
+                log.pending_delete_bytes(),
+                log.pending_delete_count(),
+            ),
+            (1, disk_after_fail, seg1_len, 1)
+        );
 
-        // Now allow retry to succeed and verify cursor, accounting, disk, and reopen all converge.
+        // Allow retry to succeed and verify cursor, accounting, disk, and reopen converge.
         log.retry_pending_deletes()?;
-        let disk_after_retry = disk_segment_bytes(&clog_dir)?;
-        assert!(!seg1_path.exists());
-        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![3]);
-        assert_eq!(log.earliest_retained_order(), 3);
-        assert_eq!(log.last_order(), 4);
-        assert_eq!(log.total_bytes(), disk_after_retry);
-        assert!(log.total_bytes() <= MIN_CATCHUP_BYTES);
-        assert_eq!(log.pending_delete_bytes(), 0);
-        assert_eq!(log.pending_delete_count(), 0);
+        let disk_after_retry = fix.disk_segment_bytes()?;
+        assert!(!seg1_path.exists() && log.total_bytes() <= MIN_CATCHUP_BYTES);
+        assert_eq!(fix.segment_orders()?, vec![3]);
+        assert_eq!(
+            (
+                log.earliest_retained_order(),
+                log.last_order(),
+                log.total_bytes(),
+                log.pending_delete_bytes(),
+                log.pending_delete_count(),
+            ),
+            (3, 4, disk_after_retry, 0, 0)
+        );
         assert!(matches!(
             log.fetch(0, 16, 1 << 20),
             Err(ref err) if CatchupLog::is_cursor_pruned(err)
         ));
-        let slice_after_retry = log.fetch(2, 16, 1 << 20)?;
-        assert_eq!(slice_after_retry.earliest_retained_order, 3);
-        assert_eq!(
-            slice_after_retry
-                .batches
-                .iter()
-                .map(|b| b.first_order())
-                .collect::<Vec<_>>(),
-            vec![3, 4]
-        );
-
-        let reopened_after_retry = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
-        assert_eq!(reopened_after_retry.earliest_retained_order(), 3);
-        assert_eq!(reopened_after_retry.last_order(), 4);
-        assert_eq!(reopened_after_retry.total_bytes(), disk_after_retry);
-        assert_eq!(reopened_after_retry.total_bytes(), log.total_bytes());
+        assert_eq!(fetched_orders(&log, 2, 16)?, (3, vec![3, 4]));
+        fix.assert_reopen_matches(&log)?;
         Ok(())
     }
 
     #[test]
     fn failed_unlink_retries_automatically_on_next_append_without_creating_log_holes() -> Result<()>
     {
-        let dir = tempfile::tempdir()?;
-        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
-        let clog_dir = dir.path().join("clog-auto-retry");
-        let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
+        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
+        append_range(&log, 1..=3, 20 * 1024)?;
+        assert_eq!(fix.segment_orders()?, vec![1, 3]);
 
-        for order in 1..=3u64 {
-            log.append(&test_batch(order, 20 * 1024))?;
-        }
-        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![1, 3]);
-
-        // Fail unlink across two rotations so seg-1, seg-3, and seg-5 all coexist without any hole.
+        // Fail unlink across two rotations so seg-1, seg-3, and seg-5 coexist without any hole.
         log.inject_next_unlink_failures(2);
-        log.append(&test_batch(4, 20 * 1024))?;
-        log.append(&test_batch(5, 20 * 1024))?;
-        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![1, 3, 5]);
-        assert_eq!(log.earliest_retained_order(), 1);
-        assert_eq!(log.total_bytes(), disk_segment_bytes(&clog_dir)?);
-        assert_eq!(log.pending_delete_count(), 1);
+        append_range(&log, 4..=5, 20 * 1024)?;
+        assert_eq!(fix.segment_orders()?, vec![1, 3, 5]);
+        assert_eq!(
+            (
+                log.earliest_retained_order(),
+                log.total_bytes(),
+                log.pending_delete_count(),
+            ),
+            (1, fix.disk_segment_bytes()?, 1)
+        );
 
         // Next append clears the backlog automatically (evicting seg-1 and seg-3 in order).
         log.append(&test_batch(6, 20 * 1024))?;
-        let disk_bytes = disk_segment_bytes(&clog_dir)?;
-        let orders_on_disk = segment_orders_on_disk(&clog_dir)?;
-        assert_eq!(orders_on_disk, vec![5]);
-        assert_eq!(log.earliest_retained_order(), 5);
-        assert_eq!(log.last_order(), 6);
-        assert_eq!(log.total_bytes(), disk_bytes);
+        let disk_bytes = fix.disk_segment_bytes()?;
+        assert_eq!(fix.segment_orders()?, vec![5]);
         assert!(log.total_bytes() <= MIN_CATCHUP_BYTES);
-        assert_eq!(log.pending_delete_bytes(), 0);
-        assert_eq!(log.pending_delete_count(), 0);
-
-        let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
-        assert_eq!(reopened.earliest_retained_order(), 5);
-        assert_eq!(reopened.last_order(), 6);
-        assert_eq!(reopened.total_bytes(), disk_bytes);
+        assert_eq!(
+            (
+                log.earliest_retained_order(),
+                log.last_order(),
+                log.total_bytes(),
+                log.pending_delete_bytes(),
+                log.pending_delete_count(),
+            ),
+            (5, 6, disk_bytes, 0, 0)
+        );
+        fix.assert_reopen_matches(&log)?;
         Ok(())
     }
 
     #[test]
     fn failed_dir_sync_keeps_unlinked_bytes_accounted_until_durable_retry() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
-        let clog_dir = dir.path().join("clog-failed-dir-sync");
-        let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
-
-        for order in 1..=3u64 {
-            log.append(&test_batch(order, 20 * 1024))?;
-        }
-        let seg1_path = clog_dir.join("seg-00000000000000000001.clog");
+        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
+        append_range(&log, 1..=3, 20 * 1024)?;
+        let seg1_path = fix.seg_path(1);
         let seg1_len = fs::metadata(&seg1_path)?.len();
 
         // Allow unlink of seg-1 to succeed, then fail the trailing directory sync.
         log.inject_next_dir_sync_failures(1);
         log.append(&test_batch(4, 20 * 1024))?;
 
-        let disk_after_unlink = disk_segment_bytes(&clog_dir)?;
+        let disk_after_unlink = fix.disk_segment_bytes()?;
         assert!(!seg1_path.exists());
-        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![3]);
-        assert_eq!(log.earliest_retained_order(), 3);
-        assert_eq!(log.pending_delete_bytes(), seg1_len);
-        assert_eq!(log.pending_delete_count(), 1);
-        assert_eq!(log.total_bytes(), disk_after_unlink + seg1_len);
-        let (unlink_attempts_before, dir_sync_attempts_before) = log.retention_fault_attempts();
-        assert_eq!(unlink_attempts_before, 1);
-        assert_eq!(dir_sync_attempts_before, 1);
+        assert_eq!(fix.segment_orders()?, vec![3]);
+        assert_eq!(
+            (
+                log.earliest_retained_order(),
+                log.pending_delete_bytes(),
+                log.pending_delete_count(),
+                log.total_bytes(),
+                log.retention_fault_attempts(),
+            ),
+            (3, seg1_len, 1, disk_after_unlink + seg1_len, (1, 1))
+        );
 
         // Retrying finishes sync_dir durably without over-evicting seg-3.
         log.retry_pending_deletes()?;
-        let (unlink_attempts_after, dir_sync_attempts_after) = log.retention_fault_attempts();
-        assert_eq!(unlink_attempts_after, 1);
-        assert_eq!(dir_sync_attempts_after, 2);
-        assert_eq!(log.earliest_retained_order(), 3);
-        assert_eq!(log.pending_delete_bytes(), 0);
-        assert_eq!(log.pending_delete_count(), 0);
-        assert_eq!(log.total_bytes(), disk_after_unlink);
         assert!(log.total_bytes() <= MIN_CATCHUP_BYTES);
-
-        let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
-        assert_eq!(reopened.earliest_retained_order(), 3);
-        assert_eq!(reopened.last_order(), 4);
-        assert_eq!(reopened.total_bytes(), disk_after_unlink);
+        assert_eq!(
+            (
+                log.retention_fault_attempts(),
+                log.earliest_retained_order(),
+                log.pending_delete_bytes(),
+                log.pending_delete_count(),
+                log.total_bytes(),
+            ),
+            ((1, 2), 3, 0, 0, disk_after_unlink)
+        );
+        fix.assert_reopen_matches(&log)?;
         Ok(())
     }
 
     #[test]
     fn truncate_from_fails_closed_on_unlink_error_and_preserves_disk_accounting() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
-        let clog_dir = dir.path().join("clog-truncate-unlink-fail");
-        let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
-
+        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
         for order in 1..=4u64 {
             log.append_with_commit_floor(&test_batch(order, 20 * 1024), 1)?;
         }
-        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![1, 3]);
-        let disk_before = disk_segment_bytes(&clog_dir)?;
+        assert_eq!(fix.segment_orders()?, vec![1, 3]);
+        let disk_before = fix.disk_segment_bytes()?;
         assert_eq!(log.total_bytes(), disk_before);
 
         log.inject_next_unlink_failures(1);
         assert!(matches!(log.truncate_from(3, 1), Err(Error::Io(_))));
-        assert_eq!(log.last_order(), 4);
-        assert_eq!(log.total_bytes(), disk_before);
-        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![1, 3]);
-
-        let reopened_after_fail =
-            CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
-        assert_eq!(reopened_after_fail.last_order(), 4);
-        assert_eq!(reopened_after_fail.total_bytes(), disk_before);
-        drop(reopened_after_fail);
+        assert_eq!((log.last_order(), log.total_bytes()), (4, disk_before));
+        assert_eq!(fix.segment_orders()?, vec![1, 3]);
+        fix.assert_reopen_matches(&log)?;
 
         log.truncate_from(3, 1)?;
-        let disk_after = disk_segment_bytes(&clog_dir)?;
-        assert_eq!(log.last_order(), 2);
-        assert_eq!(log.total_bytes(), disk_after);
-        assert_eq!(log.pending_delete_bytes(), 0);
-        assert_eq!(segment_orders_on_disk(&clog_dir)?, vec![1]);
-
-        let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
-        assert_eq!(reopened.last_order(), 2);
-        assert_eq!(reopened.total_bytes(), disk_after);
+        let disk_after = fix.disk_segment_bytes()?;
+        assert_eq!(
+            (
+                log.last_order(),
+                log.total_bytes(),
+                log.pending_delete_bytes()
+            ),
+            (2, disk_after, 0)
+        );
+        assert_eq!(fix.segment_orders()?, vec![1]);
+        fix.assert_reopen_matches(&log)?;
         Ok(())
     }
 }

@@ -53,7 +53,7 @@ pub use manifest::{
 };
 pub use policy::{
     CompiledActionPattern, CompiledPolicy, CompiledStatement, Effect, LintIssue, LintReport,
-    LintSeverity, POLICY_VERSION, PolicyBounds, PolicyKind, PrincipalMatcher,
+    LintSeverity, POLICY_VERSION, PolicyBounds, PolicyKind, PrincipalMatcher, action_set_matches,
 };
 pub use principal::{
     AuthMethod, AuthenticatedPrincipalSpec, BEDROCK_SERVICE_PRINCIPAL, LAMBDA_SERVICE_PRINCIPAL,

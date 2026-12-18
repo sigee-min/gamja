@@ -134,6 +134,10 @@ impl ApprovalJournal {
         mut project: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
     ) -> Result<u64> {
         self.healthy()?;
+        let before = self.projected.load(Ordering::Acquire);
+        if order <= before {
+            return Ok(before);
+        }
         let _gate = self.replication_gate.lock().map_err(|_| {
             self.fence();
             Error::OutcomeUnknown("approval replication gate poisoned".into())
@@ -404,12 +408,12 @@ impl ApprovalJournal {
         Ok(())
     }
 
-    /// Hold the checkpoint lock so no proof slot of the scanned window is reused mid-read.
+    /// Hold the scan lock so no proof slot of the scanned window is reused mid-read.
     #[allow(clippy::disallowed_types)]
     pub(super) fn scan_lock(&self) -> Result<MutexGuard<'_, Positions>> {
-        self.checkpoint.lock().map_err(|_| {
+        self.scan.lock().map_err(|_| {
             self.fence();
-            Error::OutcomeUnknown("approval checkpoint lock poisoned".into())
+            Error::OutcomeUnknown("approval scan lock poisoned".into())
         })
     }
 

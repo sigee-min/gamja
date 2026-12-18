@@ -345,15 +345,18 @@ impl Runtime {
     /// table KV views, returning the new projected order.
     pub fn project_through(&self, order: u64) -> Result<u64> {
         let shared = &self.bound.shared;
+        let before = shared.executor.projected_order();
         let router = self.shard_project_hook();
         let projected = shared
             .executor
             .project_through(order, |payload, record, decision| {
                 shared.project_with_router(self, payload, record, decision, router.as_ref())
             })?;
-        self.notify_checkpoint_progress();
-        self.notify_checkpoint_if_needed();
-        self.settle_merges()?;
+        if projected > before {
+            self.notify_checkpoint_progress();
+            self.notify_checkpoint_if_needed();
+            self.settle_merges()?;
+        }
         Ok(projected)
     }
 

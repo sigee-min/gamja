@@ -9,12 +9,9 @@ mod embedder;
 mod gsi_router;
 mod metrics;
 mod partition_directory;
-mod platform;
-mod split_ops;
 mod workers;
 
 pub(crate) use auto_rag::BranchGeneration;
-use auto_rag::UpsertPrecondition;
 pub use auto_rag::{
     AgentAutoRagRpc, AutoRagBranchReader, AutoRagCatalogPort, AutoRagListedObject,
     AutoRagObjectReader, AutoRagQueueStats, AutoRagRuntime, CatalogAutoRagObjectReader,
@@ -33,21 +30,17 @@ pub use workers::GsiRecordSink;
 #[cfg(test)]
 pub use workers::NoopGsiRecordSink;
 
-use crate::catalog::Catalog;
 use crate::runtime::ActiveMaintenanceTracker;
 use contracts::{
-    ObjectService,
-    auto_rag::{AutoRagDlqPage, AutoRagPolicy, AutoRagStatusReply},
     replication::ReplicaGroupId,
     table::{
-        AbortTransactReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq,
-        BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
-        DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
-        MultiVectorQueryReq, MultiVectorQueryResp, PartitionId, PollCdcReq, PollCdcResp,
-        PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        ScanReq, ScanResp, StreamConsumerPort, TableId, TableMetricsSnapshot, TableName, TablePort,
-        TableScanPort, TableSchema, TableTelemetrySummary, TransactWriteReq, TransactWriteResp,
-        UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
+        GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
+        MultiVectorQueryResp, PartitionId, PrepareTransactReq, PrepareTransactResp, PutItemReq,
+        PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TableName, TablePort,
+        TableSchema, TableTelemetrySummary, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+        UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
     },
 };
 use model::Result;
@@ -56,7 +49,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use table::engine::{TableEngine, codec::SplitFenceState};
+use table::engine::TableEngine;
 use volume::Store;
 
 /// Scheduling and batching parameters for agent-hosted table background workers.
@@ -111,7 +104,6 @@ pub struct TableRuntime {
     pub(crate) gsi_sink: Arc<dyn GsiRecordSink>,
     pub(crate) maintenance: Option<Arc<ActiveMaintenanceTracker>>,
     pub(crate) auto_rag: Arc<AutoRagRuntime>,
-    pub(crate) ensure_lock: parking_lot::Mutex<()>,
 
     index_recovery_term: parking_lot::Mutex<Option<u64>>,
 }
@@ -133,16 +125,6 @@ impl TableRuntime {
             move |engine| Arc::new(RoutedGsiRecordSink::local(engine, pid, gid)),
             None,
         )
-    }
-
-    /// Opens a `TableRuntime` with a custom [`GsiRecordSink`] for async GSI materialization.
-    pub fn open_with_gsi_sink(
-        store: Arc<Store>,
-        runtime: Arc<Runtime>,
-        config: TableRuntimeConfig,
-        gsi_sink: Arc<dyn GsiRecordSink>,
-    ) -> Result<Arc<Self>> {
-        Self::open_with_maintenance(store, runtime, config, |_| gsi_sink, None)
     }
 
     pub fn open_with_maintenance<F>(
@@ -224,7 +206,6 @@ impl TableRuntime {
             gsi_sink,
             maintenance,
             auto_rag,
-            ensure_lock: parking_lot::Mutex::new(()),
 
             index_recovery_term: parking_lot::Mutex::new(None),
         });
@@ -263,59 +244,6 @@ impl TableRuntime {
         &self.auto_rag
     }
 
-    pub fn attach_auto_rag_objects(&self, catalog: Arc<Catalog>, objects: Arc<dyn ObjectService>) {
-        self.auto_rag
-            .attach_object_reader(Arc::new(CatalogAutoRagObjectReader::new(catalog, objects)));
-    }
-
-    pub fn attach_auto_rag_runtime(&self, handle: tokio::runtime::Handle) {
-        self.auto_rag.attach_tokio_handle(handle);
-    }
-
-    pub fn upsert_auto_rag_policy(&self, policy: &AutoRagPolicy) -> Result<()> {
-        self.auto_rag.upsert_policy(policy, UpsertPrecondition::Any)
-    }
-
-    pub fn ensure_auto_rag_table(
-        &self,
-        table_id: TableId,
-        policy: &AutoRagPolicy,
-        owner_namespace: &str,
-    ) -> Result<TableSchema> {
-        let schema = self
-            .auto_rag
-            .ensure_table(table_id, policy, owner_namespace)?;
-        self.metrics.refresh_inventory(&self.engine);
-        Ok(schema)
-    }
-
-    pub fn list_auto_rag_policies(&self) -> Result<Vec<AutoRagPolicy>> {
-        self.auto_rag.list_policies()
-    }
-
-    pub fn list_auto_rag_dlq(
-        &self,
-        policy_id: Option<&str>,
-        limit: usize,
-        after: Option<&str>,
-    ) -> Result<AutoRagDlqPage> {
-        self.auto_rag.list_dlq(policy_id, limit, after)
-    }
-
-    pub fn auto_rag_status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
-        self.auto_rag.status(policy_id)
-    }
-
-    pub fn replay_auto_rag_dlq(
-        &self,
-        policy_id: Option<&str>,
-        limit: usize,
-    ) -> Result<table::auto_rag::ReplayDlqReport> {
-        let report = self.auto_rag.replay_dlq(policy_id, limit)?;
-        self.metrics.refresh_inventory(&self.engine);
-        Ok(report)
-    }
-
     pub fn engine(&self) -> &TableEngine {
         &self.engine
     }
@@ -344,27 +272,15 @@ impl TableRuntime {
     }
 
     pub fn create_table(&self, schema: &TableSchema) -> Result<()> {
-        let started = Instant::now();
-        let res = self.engine.create_table(schema);
-        self.metrics
-            .record_write(started.elapsed().as_nanos() as u64, res.is_ok());
+        let res = self.timed_write(|e| e.create_table(schema));
         if res.is_ok() {
             self.metrics.refresh_inventory(&self.engine);
         }
         res
     }
 
-    pub fn update_table_schema(
-        &self,
-        id: TableId,
-        expected: u64,
-        update: &contracts::table::TableSchemaUpdate,
-    ) -> Result<TableSchema> {
-        self.timed_write(|| self.engine.update_table_schema(id, expected, update))
-    }
-
     pub fn delete_table(&self, table_id: TableId) -> Result<()> {
-        let res = self.timed_write(|| self.engine.delete_table(table_id));
+        let res = self.timed_write(|e| e.delete_table(table_id));
         if res.is_ok() {
             self.metrics.refresh_inventory(&self.engine);
         }
@@ -381,79 +297,89 @@ impl TableRuntime {
             .map(|s| (*s).clone())
     }
 
-    pub fn list_tables(&self) -> Result<Vec<TableSchema>> {
-        self.engine.list_tables()
-    }
-
     /// Durable `TableId` watermark of this shard's engine (#889).
     pub fn table_id_watermark(&self) -> Result<u64> {
         self.engine.table_id_watermark()
     }
 
-    pub fn split_state(&self, table_id: TableId) -> Result<SplitFenceState> {
-        self.engine.split_state(table_id)
-    }
-
-    pub(super) fn timed_read<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(crate) fn timed_read<T>(&self, f: impl FnOnce(&TableEngine) -> Result<T>) -> Result<T> {
         let started = Instant::now();
-        let res = f();
+        let res = f(&self.engine);
         self.metrics
             .record_read(started.elapsed().as_nanos() as u64, res.is_ok());
         res
     }
 
-    pub(super) fn timed_write<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(crate) fn timed_write<T>(&self, f: impl FnOnce(&TableEngine) -> Result<T>) -> Result<T> {
         let started = Instant::now();
-        let res = f();
+        let res = f(&self.engine);
         self.metrics
             .record_write(started.elapsed().as_nanos() as u64, res.is_ok());
+        res
+    }
+
+    fn timed_vector_query<T>(
+        &self,
+        oversample: Option<usize>,
+        nprobe: Option<usize>,
+        f: impl FnOnce(&TableEngine) -> Result<T>,
+    ) -> Result<T> {
+        let started = Instant::now();
+        let res = f(&self.engine);
+        self.metrics.record_vector_query(
+            started.elapsed().as_nanos() as u64,
+            oversample,
+            nprobe,
+            res.is_ok(),
+        );
+        self.metrics.sync_vector_perf(&self.engine);
         res
     }
 }
 
 impl TablePort for TableRuntime {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.timed_write(|| self.engine.put_item(req))
+        self.timed_write(|e| e.put_item(req))
     }
 
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.timed_read(|| self.engine.get_item(req))
+        self.timed_read(|e| e.get_item(req))
     }
 
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.timed_write(|| self.engine.update_item(req))
+        self.timed_write(|e| e.update_item(req))
     }
 
     fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.timed_write(|| self.engine.delete_item(req))
+        self.timed_write(|e| e.delete_item(req))
     }
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.timed_read(|| self.engine.query(req))
+        self.timed_read(|e| e.query(req))
     }
 
     fn get_settled_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.timed_read(|| self.engine.get_settled_item(req))
+        self.timed_read(|e| e.get_settled_item(req))
     }
 
     fn query_settled(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.timed_read(|| self.engine.query_settled(req))
+        self.timed_read(|e| e.query_settled(req))
     }
 
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.timed_read(|| self.engine.batch_get(req))
+        self.timed_read(|e| e.batch_get(req))
     }
 
     fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.timed_write(|| self.engine.batch_write(req))
+        self.timed_write(|e| e.batch_write(req))
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        self.timed_write(|| self.engine.transact_write(req))
+        self.timed_write(|e| e.transact_write(req))
     }
 
     fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
-        self.timed_write(|| self.engine.transact_write_before(req, before_ms))
+        self.timed_write(|e| e.transact_write_before(req, before_ms))
     }
 
     fn put_decision_before(
@@ -461,23 +387,23 @@ impl TablePort for TableRuntime {
         req: &PutItemReq,
         deadline: model::KvCommitDeadline,
     ) -> Result<()> {
-        self.timed_write(|| self.engine.put_decision_before(req, deadline))
+        self.timed_write(|e| e.put_decision_before(req, deadline))
     }
 
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.timed_write(|| self.engine.prepare_transact_item(req))
+        self.timed_write(|e| e.prepare_transact_item(req))
     }
 
     fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.timed_write(|| self.engine.commit_transact(req))
+        self.timed_write(|e| e.commit_transact(req))
     }
 
     fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.timed_write(|| self.engine.abort_transact(req))
+        self.timed_write(|e| e.abort_transact(req))
     }
 
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.timed_read(|| self.engine.table_metrics(table_id))
+        self.timed_read(|e| e.table_metrics(table_id))
     }
 
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
@@ -485,28 +411,9 @@ impl TablePort for TableRuntime {
     }
 }
 
-impl TableScanPort for TableRuntime {
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.timed_read(|| self.engine.scan(req))
-    }
-
-    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
-        Some(Arc::new(self.engine.with_schema_fences(fences)))
-    }
-}
-
 impl VectorSearchPort for TableRuntime {
     fn vector_query(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {
-        let started = Instant::now();
-        let res = self.engine.vector_query(req);
-        self.metrics.record_vector_query(
-            started.elapsed().as_nanos() as u64,
-            req.oversample,
-            req.nprobe,
-            res.is_ok(),
-        );
-        self.metrics.sync_vector_perf(&self.engine);
-        res
+        self.timed_vector_query(req.oversample, req.nprobe, |e| e.vector_query(req))
     }
 
     fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
@@ -526,42 +433,14 @@ impl VectorSearchPort for TableRuntime {
     }
 
     fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
-        let started = Instant::now();
-        let res = self.engine.hybrid_query(req);
-        self.metrics.record_vector_query(
-            started.elapsed().as_nanos() as u64,
-            None,
-            req.nprobe,
-            res.is_ok(),
-        );
-        self.metrics.sync_vector_perf(&self.engine);
-        res
+        self.timed_vector_query(None, req.nprobe, |e| e.hybrid_query(req))
     }
 
     fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
-        let started = Instant::now();
-        let res = self.engine.multi_vector_query(req);
-        self.metrics.record_vector_query(
-            started.elapsed().as_nanos() as u64,
-            None,
-            None,
-            res.is_ok(),
-        );
-        self.metrics.sync_vector_perf(&self.engine);
-        res
+        self.timed_vector_query(None, None, |e| e.multi_vector_query(req))
     }
 
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
         Some(Arc::new(self.engine.with_schema_fences(fences)))
-    }
-}
-
-impl StreamConsumerPort for TableRuntime {
-    fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp> {
-        self.timed_read(|| self.engine.poll_cdc(req))
-    }
-
-    fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {
-        self.timed_write(|| self.engine.apply_gsi_batch(req))
     }
 }

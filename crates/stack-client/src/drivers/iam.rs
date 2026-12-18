@@ -68,8 +68,7 @@ pub(super) fn request(
         Action::Create => Request::post(base),
         Action::Update(_) => Request::put(item),
         Action::Delete(_) => Request::delete(item),
-    }
-    .header(http::header::ORIGIN, data.client.origin());
+    };
     let bytes = if matches!(action, Action::Delete(_)) {
         Bytes::new()
     } else {

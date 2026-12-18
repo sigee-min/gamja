@@ -70,25 +70,25 @@ fn malformed_table_tombstones_reject_before_fence_and_progress() -> Result<()> {
         let id = BranchId::parse(case)?;
         create_table_branch(&rt, &id, &schema.name, None)?;
         store.open_view(&id, None)?.delete(&raw)?;
-        let before = rt.get_branch(&id)?;
+        let before = rt.branch_store().get_branch(&id)?;
         assert_eq!(before.status, BranchStatus::Active);
         assert!(!store.has_merge_id(case)?);
         let generation = store.store().generation()?;
         assert!(
             matches!(
-                rt.diff_branches(&diff_req(&id)),
+                rt.branch_store().diff_branches(&diff_req(&id)),
                 Err(Error::InvalidArgument(_))
             ),
             "{case}"
         );
         assert!(
             matches!(
-                rt.merge_branch(&test_merge_req(&id, case)),
+                rt.branch_store().merge_branch(&test_merge_req(&id, case)),
                 Err(Error::InvalidArgument(_))
             ),
             "{case}"
         );
-        assert_eq!(rt.get_branch(&id)?, before, "{case}");
+        assert_eq!(rt.branch_store().get_branch(&id)?, before, "{case}");
         assert!(!store.has_merge_id(case)?, "{case}");
         assert_eq!(store.store().generation()?, generation, "{case}");
     }
@@ -123,9 +123,9 @@ fn simple_and_composite_puts_and_tombstones_survive_diff_and_merge_restart() -> 
         };
         rt.put_item(&put("old"))?;
         create_table_branch(&rt, &id, &schema.name, None)?;
-        rt.put_item_branch(&put("new"), Some(&ctx))?;
+        rt.engine().put_item_branch(&put("new"), Some(&ctx))?;
         let old = TableKey::from_item(&key_item("old"), &schema.key_schema)?;
-        rt.delete_item_branch(
+        rt.engine().delete_item_branch(
             &DeleteItemReq {
                 table_id: schema.id,
                 key: old.clone(),
@@ -134,7 +134,7 @@ fn simple_and_composite_puts_and_tombstones_survive_diff_and_merge_restart() -> 
             },
             Some(&ctx),
         )?;
-        let diff = rt.diff_branches(&diff_req(&id))?;
+        let diff = rt.branch_store().diff_branches(&diff_req(&id))?;
         assert_eq!(diff.entries.len(), 2);
         for (pk, change) in [
             ("new", BranchDiffKind::Added),
@@ -156,9 +156,9 @@ fn simple_and_composite_puts_and_tombstones_survive_diff_and_merge_restart() -> 
         let node = AgentNode::start(cfg.clone())?;
         let router = node.table_router().expect("table router");
         let rt = router.engine_for_table(schema.id)?;
-        assert_eq!(rt.diff_branches(&diff_req(&id))?, diff);
+        assert_eq!(rt.branch_store().diff_branches(&diff_req(&id))?, diff);
         let req = test_merge_req(&id, "valid-merge");
-        let report = rt.merge_branch(&req)?;
+        let report = rt.branch_store().merge_branch(&req)?;
         assert_eq!(report.applied, 2);
         assert!(report.committed_generation.is_some());
         drop((rt, router));
@@ -167,7 +167,7 @@ fn simple_and_composite_puts_and_tombstones_survive_diff_and_merge_restart() -> 
         let node = AgentNode::start(cfg)?;
         let router = node.table_router().expect("table router");
         let rt = router.engine_for_table(schema.id)?;
-        assert_eq!(rt.merge_branch(&req)?, report);
+        assert_eq!(rt.branch_store().merge_branch(&req)?, report);
         let get = |key| {
             rt.get_item(&GetItemReq {
                 table_id: schema.id,

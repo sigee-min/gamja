@@ -404,10 +404,11 @@ fn guardrail_b_noisy_neighbor_budget_and_credit_saturation_never_starves_platfor
     scfg.node_credits = Some(credits.clone());
     scfg.max_workers = 16;
 
+    let engine = Arc::new(runtime.engine().clone());
     let svcs = MultiplexServices::default().with_table(
-        TableServices::from_ports(runtime.clone(), runtime.clone(), runtime.clone())
+        TableServices::from_ports(runtime.clone(), runtime.clone(), engine.clone())
             .with_directory(runtime.clone())
-            .with_platform_ensure(runtime.clone()),
+            .with_platform_ensure(engine),
     );
     let srv = start_multiplex_tls(scfg, svcs, &srv_cert, &srv_key, &ca_pem)?;
     let addr = srv.address();

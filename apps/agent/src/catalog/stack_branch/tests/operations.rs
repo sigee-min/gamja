@@ -89,6 +89,7 @@ fn stage(fx: &K4Fixture, ds: DatasetId, tid: TableId, stack: &StackRef) {
     fx.table_router
         .engine_for_table(tid)
         .unwrap()
+        .engine()
         .put_item_branch(
             &PutItemReq {
                 table_id: tid,
@@ -446,6 +447,7 @@ fn promote_and_restore_across_object_table_and_sql() {
     let check = |value: &str, vector: Vec<f32>, count: usize| {
         verify(&fx, ds, tid, value);
         let page = table
+            .engine()
             .poll_cdc(&PollCdcReq {
                 table_id: tid,
                 partition_id: PartitionId(1),
@@ -975,6 +977,7 @@ fn checkpoint_of_pending_tkv1_approval_keeps_preflight_and_diff_stable() {
         fx.table_router
             .engine_for_table(tid)
             .unwrap()
+            .engine()
             .put_item_branch(
                 &PutItemReq {
                     table_id: tid,
@@ -1590,6 +1593,7 @@ fn detailed_diff_uses_pinned_images_and_rejects_stale_or_substituted_pages() {
         as_of_ms: None,
     };
     table
+        .engine()
         .delete_item_branch(
             &contracts::table::DeleteItemReq {
                 table_id: tid,
@@ -1605,6 +1609,7 @@ fn detailed_diff_uses_pinned_images_and_rejects_stale_or_substituted_pages() {
         .unwrap();
     for (id, n) in [("new", 2), ("large", 40000)] {
         table
+            .engine()
             .put_item_branch(
                 &PutItemReq {
                     table_id: tid,
@@ -1800,7 +1805,10 @@ mod kv {
             members: vec![MemberSpec::new(MemberService::Kv, "cache")],
         };
         let cut = fx.clock.now_ms();
-        tables.engine_for_table(id)?.record_branch_timestamp(cut)?;
+        tables
+            .engine_for_table(id)?
+            .engine()
+            .record_branch_timestamp(cut)?;
         fork(&fx.stack, scope.clone());
         assert_eq!(cmd(&main, &mut trunk, "SET snap after"), RespValue::ok());
         let historical = fx.stack.create(
