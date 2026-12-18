@@ -137,11 +137,8 @@ impl UserRouterState {
     pub(super) async fn dispatch_user_functions(
         &self,
         ctx: UserRouteCtx<'_>,
-        sub: Option<&str>,
+        op: &str,
     ) -> ApiResult<Value> {
-        if !ctx.method.is_post() {
-            return Err(Error::NotFound.into());
-        }
         let endpoint = self
             .user_ops
             .endpoints()
@@ -155,7 +152,7 @@ impl UserRouterState {
             ctx,
             router: self,
         };
-        client.execute(sub.ok_or(Error::NotFound)?).await
+        client.execute(op).await
     }
 }
 

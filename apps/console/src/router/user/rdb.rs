@@ -6,6 +6,7 @@ use crate::{
     router::{
         UserRouterState,
         codec::{parse_json, to_val},
+        requirements_user::UserHandler,
     },
     user::rdb::{
         RdbCollectionsRequest, RdbDescribeRequest, RdbGetItemRequest, RdbPageRequest,
@@ -20,18 +21,13 @@ impl UserRouterState {
     pub(super) async fn dispatch_user_rdb(
         &self,
         ctx: UserRouteCtx<'_>,
-        sub_path: Option<&str>,
+        handler: UserHandler,
+        seg: Option<&str>,
     ) -> ApiResult<serde_json::Value> {
-        let Some(sub) = sub_path else {
-            return Err(Error::NotFound.into());
-        };
-        if ctx.method.is_get() && sub == "config" {
+        if handler == UserHandler::RdbConfig {
             return Ok(to_val(self.user_ops.rdb_config())?);
         }
-        if !ctx.method.is_post() {
-            return Err(Error::NotFound.into());
-        }
-        match sub {
+        match seg.ok_or(Error::NotFound)? {
             "containers" => {
                 let req: RdbTargetRequest = parse_json(ctx.body_bytes)?;
                 let containers = self.user_ops.rdb_list_containers(ctx.auth, req).await?;

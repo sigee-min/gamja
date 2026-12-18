@@ -3,14 +3,17 @@
 //! admin ops, autopilot, events/SSE, hooks, ops, shield, tables, and every `/auth/*` route.
 //! All User Portal `/console/api/user/*` routes fail closed with `404`.
 
-use super::codec::{
-    boxed_text, json_response, parse_as_of_header, read_json_body,
-    reject_as_of_for_unsupported_endpoint,
-};
 use super::{
-    BoxBody, ConsoleHttpServer, RouterConfig, SurfaceRouter, console_ui::is_console_ui_api_route,
-    enforce_route_requirement, gate_delegated_request, into_http_reply, not_found_reply,
-    reject_untrusted_transport, serve_surface, sse_hub,
+    BoxBody, ConsoleHttpServer, RouterConfig, SurfaceRouter,
+    codec::{
+        boxed_text, bytes_response, json_response, parse_as_of_header, parse_json, read_json_body,
+        reject_as_of_for_unsupported_endpoint, to_val,
+    },
+    enforce_resolved_requirement, gate_delegated_request, into_http_reply, not_found_reply,
+    reject_untrusted_transport,
+    requirements::{ResolvedRequirement, resolve_policy},
+    requirements_admin::{AdminHandler, match_admin_route, resolve_admin_requirement},
+    serve_surface, sse_hub,
 };
 use crate::{
     admin::shield::ConsoleShieldService,
@@ -18,9 +21,10 @@ use crate::{
     autopilot_proxy::AutopilotProxy,
     console_http::{ConsoleUi, assets},
     ops_proxy::{OpsProxyService, ports::OpsEventsBackend},
+    projection_ops::parse_create_projection_payload,
     shared::{
-        auth_gate::authorize_http_caller,
-        error_mapper::{ApiResult, ConsoleErrorMapper},
+        auth_gate::{ConsoleHttpAuth, authorize_http_caller},
+        error_mapper::{ApiResult, ConsoleErrorMapper, UserApiError},
         resource_catalogs::ResourceCatalogs,
     },
 };
@@ -32,12 +36,17 @@ use auth::{
     },
 };
 use bytes::Bytes;
+use contracts::{
+    security_shield::ShieldPolicyUpdate,
+    unified_view::{DeleteProjectionReq, ProjectionId},
+};
 use gateway_kit::http::ClusterTlsSlot;
-use http::{Method, Request, Response};
+use http::{HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use model::{Error, Result};
 use std::{sync::Arc, time::Duration};
 use tokio::net::TcpListener;
+use transport::{QuarantineRequest, RestoreWormRequest, SealWormRequest, UnquarantineRequest};
 
 /// Admin Console shell mount point.
 const ADMIN_CONSOLE_ROOT: &str = "/console/";
@@ -105,34 +114,6 @@ pub(in crate::router) struct AdminRouterState {
     id_vault_region: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::router) enum AdminRouteMethod {
-    Get,
-    Post,
-    Put,
-    Other,
-}
-
-impl AdminRouteMethod {
-    pub(in crate::router) fn from_http(method: &Method) -> Self {
-        match *method {
-            Method::GET => Self::Get,
-            Method::POST => Self::Post,
-            Method::PUT => Self::Put,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(in crate::router) struct AdminRouteCtx<'a> {
-    pub(in crate::router) method: AdminRouteMethod,
-    pub(in crate::router) path: &'a str,
-    pub(in crate::router) query: &'a str,
-    pub(in crate::router) body_bytes: &'a [u8],
-    pub(in crate::router) principal: &'a str,
-}
-
 /// `true` for User Portal routes the admin binary must never serve: `/console/api/user/*`.
 pub(super) fn is_blocked_for_admin(path: &str) -> bool {
     path.strip_prefix("/console/api/")
@@ -148,7 +129,6 @@ fn stack_gate<B>(
     region: &str,
     transport: FrontDoorTransport,
 ) -> Result<auth::authz::http::StackIamGate> {
-    use super::requirements::{ResolvedRequirement, resolve_route_requirement};
     crate::shared::auth_gate::ensure_security_fresh(&cfg.security_sync)?;
     let path = req.uri().path();
     if req.uri().query().is_some()
@@ -170,7 +150,7 @@ fn stack_gate<B>(
         origin_guard.verify_optional_origin(req.headers())?;
     }
     let Some(ResolvedRequirement::Authorize { action, resource }) =
-        resolve_route_requirement(req.method(), path, "")
+        resolve_admin_requirement(req.method(), path, "")
     else {
         return Err(Error::Unauthorized);
     };
@@ -221,22 +201,19 @@ impl SurfaceRouter for AdminRouterState {
                 .insert(self.ops.provider().agent_pool().clone());
             return self.authority.handle_http_request(req, transport).await;
         }
-        if is_console_ui_api_route(path) {
-            return into_http_reply(match self.handle_console_ui_api(req).await {
-                Ok(resp) => resp,
-                Err(err) => ConsoleErrorMapper::user_to_response(&err),
-            });
-        }
-        if is_admin_console_route(path) {
-            return into_http_reply(match self.handle_admin_console_route(req).await {
-                Ok(resp) => resp,
-                Err(err) => ConsoleErrorMapper::user_to_response(&err),
-            });
-        }
         let is_static_or_ops = path == assets::CONSOLE_OPERATIONS_PATH
             || (!path.starts_with("/console/api/")
                 && (path == "/" || path == "/console" || path.starts_with("/console/")));
-        if let Err(reply) = gate_delegated_request(&self.authority, &self.cfg, &req).await {
+        if !is_static_or_ops && path.starts_with("/console/api/") {
+            return into_http_reply(match self.handle_admin_api(req).await {
+                Ok(resp) => resp,
+                Err(err) => ConsoleErrorMapper::user_to_response(&err),
+            });
+        }
+        if let Err(reply) =
+            gate_delegated_request(&self.authority, &self.cfg, &req, resolve_admin_requirement)
+                .await
+        {
             return *reply;
         }
         if is_static_or_ops {
@@ -317,10 +294,7 @@ impl AdminRouterState {
         .ok_or(Error::NotFound)
     }
 
-    async fn handle_admin_console_route(
-        &self,
-        req: Request<Incoming>,
-    ) -> ApiResult<Response<BoxBody>> {
+    async fn handle_admin_api(&self, req: Request<Incoming>) -> ApiResult<Response<BoxBody>> {
         let session = authorize_http_caller(
             &self.authority,
             &self.cfg.security_sync,
@@ -333,156 +307,196 @@ impl AdminRouterState {
         let as_of_hdr = parse_as_of_header(req.headers())?;
         reject_as_of_for_unsupported_endpoint(req.method(), as_of_hdr)?;
 
-        let method = AdminRouteMethod::from_http(req.method());
-        let is_get = method == AdminRouteMethod::Get;
-        let is_post = method == AdminRouteMethod::Post;
-        let is_put = method == AdminRouteMethod::Put;
+        let method = req.method().clone();
         let path = req.uri().path().to_owned();
-        let raw_query = req.uri().query().unwrap_or("");
-        enforce_route_requirement(&self.authority, &session, req.method(), &path, raw_query)
-            .await?;
+        let query = req.uri().query().unwrap_or("").to_owned();
+        let Some((route, seg)) = match_admin_route(&method, &path) else {
+            return Err(Error::NotFound.into());
+        };
+        let resolved = resolve_policy(route.policy, route.path, &path, &query);
+        enforce_resolved_requirement(&self.authority, &session, resolved).await?;
+        if method == Method::HEAD {
+            return Err(Error::NotFound.into());
+        }
 
-        if is_get && path == "/console/api/events/stream" {
+        if route.handler == AdminHandler::EventsSse {
             let last_event_id = req
                 .headers()
                 .get("last-event-id")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok());
-            return Ok(self
-                .handle_sse(req.uri().query().unwrap_or(""), last_event_id)
-                .await?);
+            return Ok(self.handle_sse(&query, last_event_id).await?);
         }
-        let query = if is_get
-            && (matches!(
-                path.as_str(),
-                "/console/api/events/outbox" | "/console/api/ops/telemetry"
-            ) || path == "/console/api/admin/branches"
-                || path.starts_with("/console/api/admin/branches/")
-                || path == "/console/api/admin/projections"
-                || path.starts_with("/console/api/admin/projections/")
-                || path == "/console/api/admin/autorag"
-                || path.starts_with("/console/api/admin/autorag/"))
-        {
-            Some(req.uri().query().unwrap_or("").to_owned())
-        } else {
-            None
-        };
-        let body_bytes = if is_post || is_put {
+
+        let body_bytes = if matches!(method, Method::POST | Method::PUT) {
             read_json_body(req).await?
         } else {
             Bytes::new()
         };
 
-        if path == "/console/api/autopilot" || path.starts_with("/console/api/autopilot/") {
-            return Ok(self.handle_autopilot(method, &path, body_bytes).await?);
+        let json_ct = HeaderValue::from_static("application/json; charset=utf-8");
+        match route.handler {
+            AdminHandler::UiSnapshot => {
+                let bytes = self.console_ui.snapshot().await?;
+                return Ok(bytes_response(StatusCode::OK, json_ct, Bytes::from(bytes)));
+            }
+            AdminHandler::UiClusterSnapshot => {
+                let bytes = self.console_ui.cluster_snapshot().await?;
+                return Ok(bytes_response(StatusCode::OK, json_ct, Bytes::from(bytes)));
+            }
+            AdminHandler::UiAudit => {
+                let (after_seq, limit) = super::console_ui::parse_audit_query(&query)?;
+                let bytes = self.console_ui.audit_log(after_seq, limit).await?;
+                return Ok(bytes_response(StatusCode::OK, json_ct, Bytes::from(bytes)));
+            }
+            AdminHandler::UiPlacementPreview => {
+                let bytes = self
+                    .console_ui
+                    .preview_placement(body_bytes.to_vec())
+                    .await?;
+                return Ok(bytes_response(StatusCode::OK, json_ct, Bytes::from(bytes)));
+            }
+            AdminHandler::UiOpsPreview => {
+                let bytes = self.dispatch_admin_op(&session, body_bytes, false).await?;
+                return Ok(bytes_response(StatusCode::OK, json_ct, Bytes::from(bytes)));
+            }
+            AdminHandler::UiOpsExecute => {
+                let bytes = self.dispatch_admin_op(&session, body_bytes, true).await?;
+                return Ok(bytes_response(StatusCode::OK, json_ct, Bytes::from(bytes)));
+            }
+            AdminHandler::Autopilot => {
+                let reply = self
+                    .autopilot
+                    .forward_route(
+                        method == Method::GET,
+                        method == Method::POST,
+                        &path,
+                        body_bytes,
+                    )
+                    .await?;
+                return Ok(bytes_response(reply.status, reply.content_type, reply.body));
+            }
+            _ => {}
         }
 
-        let admin_ctx = AdminRouteCtx {
-            method,
-            path: &path,
-            query: query.as_deref().unwrap_or(""),
-            body_bytes: &body_bytes,
-            principal: &session.principal,
-        };
-
-        let val = if path == "/console/api/admin/branches"
-            || path.starts_with("/console/api/admin/branches/")
-        {
-            let owner = match &session.authz_principal {
-                Some(principal) => contracts::branch::BranchOwner::try_from(principal),
-                None => self
-                    .authority
-                    .checked_branch_owner(&session.cookie)
-                    .await
-                    .map(|(owner, _)| owner),
-            }
-            .map_err(|_| {
-                crate::shared::error_mapper::UserApiError::Forbidden(
-                    "invalid authenticated principal for branch authorization",
-                )
-            })?;
-            self.handle_admin_branches(
-                is_get,
-                is_post,
-                &path,
-                query.as_deref().unwrap_or(""),
-                &body_bytes,
-                owner,
-            )
-            .await?
-        } else if path == "/console/api/admin/projections"
-            || path.starts_with("/console/api/admin/projections/")
-        {
-            self.handle_admin_projections(
-                is_get,
-                is_post,
-                &path,
-                query.as_deref().unwrap_or(""),
-                &body_bytes,
-                &session.principal,
-            )
-            .await?
-        } else if path == "/console/api/admin/autorag"
-            || path.starts_with("/console/api/admin/autorag/")
-        {
-            self.handle_admin_autorag(
-                is_get,
-                is_post,
-                &path,
-                query.as_deref().unwrap_or(""),
-                &body_bytes,
-                &session,
-            )
-            .await?
-        } else if path == "/console/api/admin/platform-tables"
-            || path.starts_with("/console/api/admin/platform-tables/")
-        {
-            self.handle_admin_platform_tables(is_get, &path).await?
-        } else if path.starts_with("/console/api/admin/auth/") {
-            self.handle_admin_auth(admin_ctx).await?
-        } else if path.starts_with("/console/api/admin/shield/") {
-            self.handle_admin_shield(admin_ctx).await?
-        } else if path.starts_with("/console/api/events/")
-            || path == "/console/api/hooks"
-            || path.starts_with("/console/api/hooks/")
-        {
-            self.handle_events_and_hooks(
-                is_get,
-                is_post,
-                &path,
-                query.as_deref().unwrap_or(""),
-                &body_bytes,
-            )
-            .await?
-        } else if path.starts_with("/console/api/ops/") {
-            self.handle_ops(admin_ctx).await?
-        } else if is_post && path.starts_with("/console/api/tables/") {
-            self.handle_table_search(&path, &body_bytes).await?
-        } else {
-            return Err(Error::NotFound.into());
-        };
-
+        let val = self
+            .dispatch_admin_json(route.handler, seg, &query, &body_bytes, &session)
+            .await?;
         Ok(json_response(&val)?)
     }
-}
 
-fn is_admin_console_route(path: &str) -> bool {
-    path == "/console/api/autopilot"
-        || path.starts_with("/console/api/autopilot/")
-        || path == "/console/api/admin/branches"
-        || path.starts_with("/console/api/admin/branches/")
-        || path == "/console/api/admin/projections"
-        || path.starts_with("/console/api/admin/projections/")
-        || path == "/console/api/admin/autorag"
-        || path.starts_with("/console/api/admin/autorag/")
-        || path == "/console/api/admin/platform-tables"
-        || path.starts_with("/console/api/admin/platform-tables/")
-        || path.starts_with("/console/api/admin/auth/")
-        || path.starts_with("/console/api/admin/shield/")
-        || path == "/console/api/events/stream"
-        || path == "/console/api/events/outbox"
-        || path == "/console/api/hooks"
-        || path.starts_with("/console/api/hooks/")
-        || path.starts_with("/console/api/ops/")
-        || path.starts_with("/console/api/tables/")
+    async fn resolve_branch_owner(
+        &self,
+        session: &ConsoleHttpAuth,
+    ) -> ApiResult<contracts::branch::BranchOwner> {
+        match &session.authz_principal {
+            Some(principal) => contracts::branch::BranchOwner::try_from(principal),
+            None => self
+                .authority
+                .checked_branch_owner(&session.cookie)
+                .await
+                .map(|(owner, _)| owner),
+        }
+        .map_err(|_| {
+            UserApiError::Forbidden("invalid authenticated principal for branch authorization")
+        })
+    }
+
+    async fn dispatch_admin_json(
+        &self,
+        handler: AdminHandler,
+        seg: Option<&str>,
+        query: &str,
+        body: &[u8],
+        session: &ConsoleHttpAuth,
+    ) -> ApiResult<serde_json::Value> {
+        use AdminHandler::*;
+        match handler {
+            OpsTelemetry
+            | OpsDoctor
+            | OpsPreflight
+            | OpsQuotasList
+            | OpsQuotasUpsert
+            | OpsIlmList
+            | OpsIlmUpsert
+            | OpsBackupSchedulesList
+            | OpsBackupSchedulesUpsert
+            | OpsErasure
+            | AuthConfigGet
+            | AuthConfigPut
+            | AuthOidcTest
+            | AuthScimRotate
+            | PlatformTablesList
+            | PlatformTableInspect
+            | TableHybridSearch
+            | TableMultiVecSearch => Ok(self.handle_ops_route(handler, seg, query, body).await?),
+            EventsOutbox | HooksList | HooksUpsert | HooksTest | HooksDelete | HooksDlqList
+            | HooksDlqReplay => Ok(self
+                .handle_events_hooks_route(handler, seg, query, body)
+                .await?),
+            BranchList
+            | BranchCreate
+            | BranchDiffGet
+            | BranchDiffPost
+            | BranchMerge
+            | BranchDelete
+            | BranchResolveAsOfGet
+            | BranchResolveAsOfPost => {
+                let owner = self.resolve_branch_owner(session).await?;
+                Ok(self.handle_admin_branch_route(handler, query, body, owner)?)
+            }
+            AutoRagList | AutoRagUpsert | AutoRagDlqList | AutoRagDlqReplay | AutoRagDlqGet
+            | AutoRagDelete | AutoRagGet => Ok(self
+                .handle_admin_autorag_route(handler, seg, query, body, session)
+                .await?),
+            ShieldStatus => Ok(to_val(self.shield.status().await?)?),
+            ShieldPolicyPut => {
+                let update: ShieldPolicyUpdate = parse_json(body)?;
+                Ok(to_val(self.shield.update_policy(update).await?)?)
+            }
+            ShieldWormSeal => {
+                let req: SealWormRequest = parse_json(body)?;
+                Ok(to_val(
+                    self.shield.seal_worm(req, &session.principal).await?,
+                )?)
+            }
+            ShieldWormRestore => {
+                let req: RestoreWormRequest = parse_json(body)?;
+                Ok(to_val(self.shield.restore_worm(req).await?)?)
+            }
+            ShieldQuarantine => {
+                let req: QuarantineRequest = parse_json(body)?;
+                Ok(to_val(
+                    self.shield.quarantine(req, &session.principal).await?,
+                )?)
+            }
+            ShieldUnquarantine => {
+                let req: UnquarantineRequest = parse_json(body)?;
+                Ok(to_val(self.shield.unquarantine(req).await?)?)
+            }
+            ProjectionList => {
+                let params = super::codec::parse_query(query)?;
+                let source_kind = super::codec::query_param(&params, "source_kind");
+                let list = self.catalogs.projections.list_projections(source_kind)?;
+                Ok(serde_json::json!({ "projections": list }))
+            }
+            ProjectionCreate => {
+                let (req, _) = parse_create_projection_payload(body, &session.principal)?;
+                Ok(to_val(self.catalogs.projections.create_projection(&req)?)?)
+            }
+            ProjectionDelete => {
+                let projection_id = ProjectionId::parse(seg.ok_or(Error::NotFound)?)?;
+                self.catalogs
+                    .projections
+                    .delete_projection(&DeleteProjectionReq {
+                        projection_id: projection_id.clone(),
+                    })?;
+                Ok(serde_json::json!({ "deleted": true, "projection_id": projection_id }))
+            }
+            ShieldPolicyGet | Delegated | UiSnapshot | UiClusterSnapshot | UiPlacementPreview
+            | UiAudit | UiOpsPreview | UiOpsExecute | EventsSse | Autopilot => {
+                Err(Error::NotFound.into())
+            }
+        }
+    }
 }

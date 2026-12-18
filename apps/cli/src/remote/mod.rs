@@ -10,13 +10,12 @@ mod cluster_ops;
 
 use crate::{
     ArgCursor,
-    command_spec::RemoteCommand,
     context::ContextsFile,
     decode_hex, encode_hex,
     output::{OutputFormat, env_non_empty, print_json_str, print_output},
     read_tls_dir, split_csv, text,
 };
-use cluster_ops::{cmd_gc, cmd_node, cmd_repl};
+pub(crate) use cluster_ops::{cmd_gc, cmd_node, cmd_repl};
 use contracts::{
     agent::AgentAdmin,
     controller::{
@@ -294,46 +293,6 @@ fn endpoints_from_records(agents: &[AgentRecord]) -> Vec<AgentEndpoint> {
         .collect()
 }
 
-pub fn run_command(
-    command: RemoteCommand,
-    args: &[OsString],
-    context_name: Option<&str>,
-    format: OutputFormat,
-) -> Result<()> {
-    if command == RemoteCommand::Status {
-        return cmd_status(args, context_name, format);
-    }
-    let (conn, rest) = ConnectionFlags::parse_with_context(args, context_name)?;
-    match command {
-        RemoteCommand::Status => unreachable!("handled above"),
-        RemoteCommand::Nodes => cmd_nodes(&conn, format),
-        RemoteCommand::JoinToken => cmd_join_token(&conn, &rest, format),
-        RemoteCommand::Cert => cmd_cert(&conn, &rest, format),
-        RemoteCommand::Audit => cmd_audit(&conn, &rest, format),
-        RemoteCommand::Node => cmd_node(&conn, &rest, format),
-        RemoteCommand::Repl => cmd_repl(&conn, &rest, format),
-        RemoteCommand::Gc => cmd_gc(&conn, &rest, format),
-        RemoteCommand::Topology => cmd_topology(&conn, &rest, format),
-        RemoteCommand::Table => crate::table_cmd::run_with_format(&conn, &rest, format),
-        RemoteCommand::Preflight => crate::diag::run_preflight(&conn, &rest, format),
-        RemoteCommand::Doctor => crate::diag::run_doctor(&conn, &rest, format),
-        RemoteCommand::Diag => crate::diag::run_diag(&conn, &rest, format),
-        RemoteCommand::Top => crate::ops_cmd::run_top(&conn, &rest, format),
-        RemoteCommand::Events => crate::ops_cmd::run_events(&conn, &rest, format),
-        RemoteCommand::Hook => crate::ops_cmd::run_hook(&conn, &rest, format),
-        RemoteCommand::Placement => crate::ops_cmd::run_placement(&conn, &rest, format),
-        RemoteCommand::Backup => crate::lifecycle_cmd::run_backup(&conn, &rest, format),
-        RemoteCommand::Quota => crate::lifecycle_cmd::run_quota(&conn, &rest, format),
-        RemoteCommand::Ilm => crate::lifecycle_cmd::run_ilm(&conn, &rest, format),
-        RemoteCommand::Authz => crate::authz::run(&conn, &rest, format),
-        RemoteCommand::Mount => crate::mount_cmd::run(&conn, &rest, format),
-        RemoteCommand::Rag => crate::rag_cmd::run(&conn, &rest, format),
-        RemoteCommand::Shield => crate::shield_cmd::run(&conn, &rest, format),
-        RemoteCommand::Upgrade => crate::lifecycle_cmd::run_upgrade(&conn, &rest, format),
-        RemoteCommand::Ask => crate::ops_cmd::run_ask(&conn, &rest, format),
-    }
-}
-
 #[derive(Debug)]
 enum StatusMode {
     Local(Vec<OsString>),
@@ -374,7 +333,11 @@ where
     ))
 }
 
-fn cmd_status(args: &[OsString], context_name: Option<&str>, format: OutputFormat) -> Result<()> {
+pub(crate) fn cmd_status(
+    args: &[OsString],
+    context_name: Option<&str>,
+    format: OutputFormat,
+) -> Result<()> {
     match resolve_status_mode_with(
         args,
         context_name,
@@ -393,7 +356,7 @@ fn cmd_status(args: &[OsString], context_name: Option<&str>, format: OutputForma
     }
 }
 
-fn cmd_nodes(conn: &ConnectionFlags, format: OutputFormat) -> Result<()> {
+pub(crate) fn cmd_nodes(conn: &ConnectionFlags, format: OutputFormat) -> Result<()> {
     match conn.connect_target()? {
         RemoteTarget::Controller(ctrl) => {
             let snap = ctrl.cluster_snapshot()?;
@@ -465,7 +428,11 @@ fn parse_join_token_issue_spec(role_arg: &OsString, rest: &[OsString]) -> Result
     })
 }
 
-fn cmd_join_token(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
+pub(crate) fn cmd_join_token(
+    conn: &ConnectionFlags,
+    args: &[OsString],
+    format: OutputFormat,
+) -> Result<()> {
     let ctrl = conn.connect_controller()?;
     match args {
         [sub, role_arg, rest @ ..] if sub == "issue" => {
@@ -599,7 +566,11 @@ fn parse_cert_revoke_args(args: &[OsString]) -> Result<(RevokeCertRequest, Optio
     Ok((req, request_id))
 }
 
-fn cmd_cert(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
+pub(crate) fn cmd_cert(
+    conn: &ConnectionFlags,
+    args: &[OsString],
+    format: OutputFormat,
+) -> Result<()> {
     let ctrl = conn.connect_controller()?;
     match args {
         [sub, rest @ ..] if sub == "list" => {
@@ -621,7 +592,11 @@ fn cmd_cert(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
     }
 }
 
-fn cmd_audit(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
+pub(crate) fn cmd_audit(
+    conn: &ConnectionFlags,
+    args: &[OsString],
+    format: OutputFormat,
+) -> Result<()> {
     let ctrl = conn.connect_controller()?;
     let mut after_seq: u64 = 0;
     let mut limit: usize = 64;
@@ -647,7 +622,11 @@ pub(super) fn admin_op_request(conn: &ConnectionFlags, op: AdminOpKind) -> Resul
     })
 }
 
-fn cmd_topology(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
+pub(crate) fn cmd_topology(
+    conn: &ConnectionFlags,
+    args: &[OsString],
+    format: OutputFormat,
+) -> Result<()> {
     match args {
         [sub] if (sub == "plan" || sub == "cluster") && conn.has_controller() => {
             let ctrl = conn.connect_controller()?;

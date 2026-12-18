@@ -1,7 +1,7 @@
 //! Unified View Projection CLI subcommands: `gamja mount {create, list, delete}`
 //! directly over cluster mTLS `:7000` (`ProjectionClient` via `AgentPool`).
 
-use crate::{ArgCursor, output::OutputFormat, remote::ConnectionFlags, text};
+use crate::{ArgCursor, extract_subcommand, output::OutputFormat, remote::ConnectionFlags};
 use contracts::{
     branch::BranchId,
     projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
@@ -24,36 +24,11 @@ Target Flags (Cluster mTLS):
   --agent <host:port> --tls-dir <dir>                Connect directly to an agent :7000 over mTLS";
 
 pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut sub_os: Option<&OsString> = None;
-    let mut rest: Vec<OsString> = Vec::with_capacity(args.len());
-    let mut top_json = false;
-    for arg in args {
-        let s = text(arg)?;
-        if sub_os.is_none() && (s == "--help" || s == "-h" || s == "help") {
-            println!("{MOUNT_USAGE}");
-            return Ok(());
-        }
-        if sub_os.is_none() && s == "--json" {
-            top_json = true;
-            continue;
-        }
-        if sub_os.is_none() && !s.starts_with('-') {
-            sub_os = Some(arg);
-        } else {
-            rest.push(arg.clone());
-        }
-    }
-    let Some(sub) = sub_os else {
-        println!("{MOUNT_USAGE}");
+    let Some((sub_str, rest, effective_fmt)) = extract_subcommand(args, MOUNT_USAGE, format)?
+    else {
         return Ok(());
     };
-    let sub_str = text(sub)?;
-    if rest.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{MOUNT_USAGE}");
-        return Ok(());
-    }
-    let effective_fmt = if top_json { OutputFormat::Json } else { format };
-    match sub_str {
+    match sub_str.as_str() {
         "create" => cmd_create(conn, &rest, effective_fmt),
         "list" => cmd_list(conn, &rest, effective_fmt),
         "delete" => cmd_delete(conn, &rest, effective_fmt),

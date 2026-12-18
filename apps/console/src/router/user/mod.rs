@@ -3,10 +3,8 @@
 
 mod catalogs;
 mod events_stream;
-mod exact;
 mod functions;
 mod rdb;
-mod routes;
 mod stack_branches;
 mod tables;
 mod volumes_webhooks;
@@ -15,52 +13,31 @@ use super::{
     UserRouterState,
     codec::{
         RouterBoxBody as BoxBody, json_response, parse_as_of_header, parse_branch_header,
-        read_json_body,
+        parse_json, parse_query, query_param, read_json_body, to_val,
     },
+    enforce_resolved_requirement,
+    requirements::resolve_policy,
+    requirements_user::{UserHandler, match_user_route},
 };
 pub use crate::shared::auth_gate::{
     ConsoleHttpAuth as UserHttpAuth, authorize_http_caller as authorize_user_http,
 };
 use crate::{
     shared::error_mapper::ConsoleErrorMapper,
-    user_ops::{ApiResult, UserApiError},
+    user_ops::{
+        ApiResult, CopyObjectRequest, CreateRepositoryRequest, PresignObjectRequest,
+        RenameFileRequest, StsCredentialsRequest, UserApiError,
+    },
 };
 use bytes::Bytes;
 use http::{Method, Request, Response};
 use hyper::body::Incoming;
 use model::{Error, Result};
-use routes::{EXACT_ROUTES, UserDomain, match_domain_route, match_exact_route};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum UserRouteMethod {
-    Get,
-    Post,
-    Other,
-}
-
-impl UserRouteMethod {
-    pub(super) fn from_http(method: &Method) -> Self {
-        match *method {
-            Method::GET => Self::Get,
-            Method::POST => Self::Post,
-            _ => Self::Other,
-        }
-    }
-
-    pub(super) fn is_get(self) -> bool {
-        self == Self::Get
-    }
-
-    pub(super) fn is_post(self) -> bool {
-        self == Self::Post
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct UserRouteCtx<'a> {
     pub(super) auth: &'a UserHttpAuth,
-    pub(super) method: UserRouteMethod,
-    pub(super) path: &'a str,
+    pub(super) is_get: bool,
     pub(super) query: &'a str,
     pub(super) body_bytes: &'a [u8],
     pub(super) branch_hdr: Option<&'a str>,
@@ -79,7 +56,7 @@ impl UserRouteCtx<'_> {
 
     pub(super) fn reject_unsupported_branch(&self) -> Result<()> {
         if self.as_of_hdr.is_some() {
-            if !self.method.is_get() {
+            if !self.is_get {
                 return Err(Error::InvalidArgument(
                     "cannot mutate historical x-gamja-as-of view".into(),
                 ));
@@ -95,10 +72,6 @@ impl UserRouteCtx<'_> {
         }
         Ok(())
     }
-}
-
-pub(super) fn is_user_space_route(path: &str) -> bool {
-    EXACT_ROUTES.iter().any(|spec| spec.path == path) || match_domain_route(path).is_some()
 }
 
 pub(super) fn map_user_error_response(err: &UserApiError) -> Response<BoxBody> {
@@ -119,8 +92,8 @@ impl UserRouterState {
         )
         .await?;
 
-        let method = UserRouteMethod::from_http(req.method());
-        if !matches!(*req.method(), Method::GET | Method::HEAD)
+        let method = req.method().clone();
+        if !matches!(method, Method::GET | Method::HEAD)
             && let Err(err) = self.authority.check_write_allowed(&auth.principal, None)
         {
             return Err(UserApiError::Core(err));
@@ -128,14 +101,18 @@ impl UserRouterState {
 
         let path = req.uri().path().to_owned();
         let query = req.uri().query().unwrap_or("").to_owned();
-        crate::router::enforce_route_requirement(
-            &self.authority,
-            &auth,
-            req.method(),
-            &path,
-            &query,
-        )
-        .await?;
+        let Some((route, seg)) = match_user_route(&method, &path) else {
+            return Err(Error::NotFound.into());
+        };
+        if route.handler == UserHandler::Delegated {
+            return Err(Error::NotFound.into());
+        }
+        let resolved = resolve_policy(route.policy, route.path, &path, &query);
+        enforce_resolved_requirement(&self.authority, &auth, resolved).await?;
+        if method == Method::HEAD {
+            return Err(Error::NotFound.into());
+        }
+
         let branch_hdr = parse_branch_header(req.headers())?;
         let as_of_hdr = parse_as_of_header(req.headers())?;
         let last_event_id = events_stream::parse_last_event_id(req.headers())?;
@@ -143,17 +120,15 @@ impl UserRouterState {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != contracts::branch::MAIN_BRANCH);
-        if !matches!(
-            match_domain_route(&path),
-            Some((UserDomain::StackBranches, _))
-        ) && let Some(b) = normalized_branch
+        if !matches!(route.handler, UserHandler::StackBranch(_))
+            && let Some(b) = normalized_branch
         {
             self.user_ops
                 .validate_user_branch_selector(&auth, Some(b))
                 .await?;
         }
 
-        if method.is_get() && path == events_stream::USER_EVENTS_STREAM_PATH {
+        if route.handler == UserHandler::EventsStream {
             return self
                 .handle_user_events_stream(
                     &auth,
@@ -165,7 +140,7 @@ impl UserRouterState {
                 .await;
         }
 
-        let body_bytes = if method.is_post() {
+        let body_bytes = if method == Method::POST {
             read_json_body(req).await?
         } else {
             Bytes::new()
@@ -173,81 +148,96 @@ impl UserRouterState {
 
         let ctx = UserRouteCtx {
             auth: &auth,
-            method,
-            path: &path,
+            is_get: method == Method::GET,
             query: &query,
             body_bytes: &body_bytes,
             branch_hdr: normalized_branch,
             as_of_hdr,
         };
-        self.dispatch_user_wave25(ctx).await
+        self.dispatch_user_handler(ctx, route.handler, seg).await
     }
 
-    async fn dispatch_user_wave25(&self, ctx: UserRouteCtx<'_>) -> ApiResult<Response<BoxBody>> {
-        if let Some(exact) = match_exact_route(ctx.method, ctx.path) {
+    async fn dispatch_user_handler(
+        &self,
+        ctx: UserRouteCtx<'_>,
+        handler: UserHandler,
+        seg: Option<&str>,
+    ) -> ApiResult<Response<BoxBody>> {
+        use UserHandler::*;
+        if !matches!(
+            handler,
+            TablesList
+                | TablesCreate
+                | TableItemsQuery
+                | TableItemsPut
+                | TableItemsUpdate
+                | TableItemsDelete
+                | TableDelete
+                | TableHybridSearch
+                | TableMultiVecSearch
+        ) {
             ctx.reject_unsupported_branch()?;
-            return Ok(json_response(
-                &self.dispatch_exact_user_route(ctx, exact).await?,
-            )?);
         }
-        let Some((domain, sub_path)) = match_domain_route(ctx.path) else {
-            return Err(Error::NotFound.into());
-        };
-        let value = match domain {
-            UserDomain::Tables => self.dispatch_user_tables(ctx, sub_path).await,
-            UserDomain::Volumes => {
-                ctx.reject_unsupported_branch()?;
-                self.dispatch_user_volumes(ctx, sub_path).await
+
+        if let StackBranch(op) = handler {
+            return self.handle_user_stack_branches(ctx, op).await;
+        }
+
+        let value = match handler {
+            ObjectsCopy => {
+                let req: CopyObjectRequest = parse_json(ctx.body_bytes)?;
+                self.user_ops.copy_object(ctx.auth, req).await
             }
-            UserDomain::Webhooks => {
-                ctx.reject_unsupported_branch()?;
-                self.dispatch_user_webhooks(ctx, sub_path).await
+            ObjectsPresign => {
+                let req: PresignObjectRequest = parse_json(ctx.body_bytes)?;
+                Ok(to_val(self.user_ops.presign_object(ctx.auth, req).await?)?)
             }
-            UserDomain::StackBranches => {
-                ctx.reject_unsupported_branch()?;
-                return self.handle_user_stack_branches(ctx).await;
+            ObjectsSummary => {
+                let params = parse_query(ctx.query)?;
+                let bucket = query_param(&params, "bucket").ok_or(Error::InvalidArgument(
+                    "bucket query parameter required".into(),
+                ))?;
+                Ok(to_val(
+                    self.user_ops.bucket_summary(ctx.auth, bucket).await?,
+                )?)
             }
-            UserDomain::Projections => {
-                ctx.reject_unsupported_branch()?;
-                self.handle_user_projections(
-                    ctx.auth,
-                    ctx.method.is_get(),
-                    ctx.method.is_post(),
-                    ctx.path,
-                    ctx.query,
-                    ctx.body_bytes,
-                )
-                .await
+            FilesRename => {
+                let req: RenameFileRequest = parse_json(ctx.body_bytes)?;
+                self.user_ops.rename_file(ctx.auth, req).await
             }
-            UserDomain::AutoRag => {
-                ctx.reject_unsupported_branch()?;
-                self.handle_user_autorag(
-                    ctx.auth,
-                    ctx.method.is_get(),
-                    ctx.method.is_post(),
-                    ctx.path,
-                    ctx.query,
-                    ctx.body_bytes,
-                )
-                .await
+            RegistryCreateRepo => {
+                let req: CreateRepositoryRequest = parse_json(ctx.body_bytes)?;
+                self.user_ops.create_repository(ctx.auth, req).await
             }
-            UserDomain::Functions => {
-                ctx.reject_unsupported_branch()?;
-                self.dispatch_user_functions(ctx, sub_path).await
+            StsCredentials => {
+                let req: StsCredentialsRequest = parse_json(ctx.body_bytes)?;
+                Ok(to_val(
+                    self.user_ops.issue_sts_credentials(ctx.auth, req).await?,
+                )?)
             }
-            UserDomain::Kv => {
-                ctx.reject_unsupported_branch()?;
-                if !ctx.method.is_post() {
-                    return Err(Error::NotFound.into());
-                }
+            Endpoints => Ok(to_val(self.user_ops.endpoints())?),
+            TablesList | TablesCreate | TableItemsQuery | TableItemsPut | TableItemsUpdate
+            | TableItemsDelete | TableDelete | TableHybridSearch | TableMultiVecSearch => {
+                self.dispatch_user_tables(ctx, handler, seg).await
+            }
+            VolumesList | VolumeSnapshotsList | VolumeSnapshotCreate | VolumeSnapshotRestore => {
+                self.dispatch_user_volumes(ctx, handler, seg).await
+            }
+            WebhooksList | WebhooksUpsert | WebhooksTest | WebhooksDlqList | WebhooksDlqReplay
+            | WebhooksDelete => self.dispatch_user_webhooks(ctx, handler, seg).await,
+            ProjectionsList | ProjectionsCreate | ProjectionsDelete => {
+                self.handle_user_projections(ctx, handler, seg).await
+            }
+            AutoRagList | AutoRagProvider(_) | AutoRagUpsert | AutoRagDlqReplay | AutoRagDlqGet
+            | AutoRagDelete | AutoRagGet => self.handle_user_autorag(ctx, handler, seg).await,
+            Functions(op) => self.dispatch_user_functions(ctx, op).await,
+            Kv(op) => {
                 self.user_ops
-                    .kv_request(ctx.auth, sub_path, ctx.body_bytes)
+                    .kv_request(ctx.auth, Some(op), ctx.body_bytes)
                     .await
             }
-            UserDomain::Rdb => {
-                ctx.reject_unsupported_branch()?;
-                self.dispatch_user_rdb(ctx, sub_path).await
-            }
+            RdbConfig | RdbOp => self.dispatch_user_rdb(ctx, handler, seg).await,
+            RdbRoot | Delegated | EventsStream | StackBranch(_) => Err(Error::NotFound.into()),
         }?;
         Ok(json_response(&value)?)
     }

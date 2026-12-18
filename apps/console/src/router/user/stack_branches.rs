@@ -16,9 +16,9 @@ impl UserRouterState {
     pub(super) async fn handle_user_stack_branches(
         &self,
         ctx: UserRouteCtx<'_>,
+        op: StackOperation,
     ) -> ApiResult<Response<BoxBody>> {
         use BranchRequest::*;
-        let op = StackOperation::resolve(ctx.method, ctx.path).ok_or(Error::NotFound)?;
         let request = match op {
             StackOperation::Create => CreateBranch(parse_json(ctx.body_bytes)?),
             StackOperation::List => ListBranches(parse_stack_list(ctx.query)?),
