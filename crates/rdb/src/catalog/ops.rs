@@ -6,8 +6,8 @@ use super::{
     decode_item_record, normalize_ident,
 };
 use contracts::{
-    rdb::{RdbError, RdbResult},
-    table::{AttributeValue, ConditionExpr},
+    rdb::{RdbError, RdbErrorCode, RdbResult},
+    table::{AttributeValue, ConditionExpr, TransactWriteAction, TransactWriteReq},
 };
 use model::Error;
 use std::collections::BTreeMap;
@@ -179,18 +179,70 @@ impl RdbCatalog {
         let tables = self.ensure_tables()?;
         let s = table.schema_name.to_ascii_lowercase();
         let t = table.name.to_ascii_lowercase();
-        let payload = encode_catalog_record(&CatalogRecord::Table(table.clone()))
-            .map_err(RdbError::from_model_error)?;
-        let mut item = BTreeMap::new();
-        item.insert("db_id".into(), AttributeValue::S(table.db_id.to_string()));
-        item.insert("table_key".into(), AttributeValue::S(format!("{s}.{t}")));
-        item.insert("payload".into(), AttributeValue::B(payload));
-        self.put_raw(tables.tables, item)?;
+        self.put_raw(tables.tables, build_table_item(table)?)?;
         let epoch = self.bump_epoch(cluster_id)?;
         self.db_cluster_cache
             .insert(table.db_id, normalize_ident(cluster_id, "default"));
         self.table_cache
             .insert((epoch, table.db_id, s, t), table.clone());
+        Ok(())
+    }
+
+    pub fn rename_table(
+        &self,
+        cluster_id: &str,
+        expected: &TableMeta,
+        renamed: &TableMeta,
+    ) -> RdbResult<()> {
+        let tables = self.ensure_tables()?;
+        let old_s = expected.schema_name.to_ascii_lowercase();
+        let old_t = expected.name.to_ascii_lowercase();
+        let new_s = renamed.schema_name.to_ascii_lowercase();
+        let new_t = renamed.name.to_ascii_lowercase();
+        if expected.db_id != renamed.db_id || expected.table_oid != renamed.table_oid {
+            return Err(RdbError::internal("table rename changed table identity"));
+        }
+        if old_s == new_s && old_t == new_t {
+            return Err(RdbError::new(
+                RdbErrorCode::DuplicateTable,
+                format!(
+                    "relation \"{}.{}\" already exists",
+                    renamed.schema_name, renamed.name
+                ),
+            ));
+        }
+        let old_payload = encode_catalog_record(&CatalogRecord::Table(expected.clone()))
+            .map_err(RdbError::from_model_error)?;
+        let delete_old = TransactWriteAction::Delete {
+            table_id: tables.tables,
+            key: super::publication::key(
+                &expected.db_id.to_string(),
+                Some(&format!("{old_s}.{old_t}")),
+            ),
+            condition: Some(ConditionExpr {
+                expression: "payload = :old".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(":old".into(), AttributeValue::B(old_payload))]),
+            }),
+        };
+        let put_new = TransactWriteAction::Put {
+            table_id: tables.tables,
+            item: build_table_item(renamed)?,
+            condition: Some(ConditionExpr {
+                expression: "attribute_not_exists(db_id)".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::new(),
+            }),
+        };
+        self.client
+            .tables()
+            .transact_write(&TransactWriteReq::untokenized(vec![delete_old, put_new]))
+            .map_err(RdbError::from_model_error)?;
+        let epoch = self.bump_epoch(cluster_id)?;
+        self.db_cluster_cache
+            .insert(renamed.db_id, normalize_ident(cluster_id, "default"));
+        self.table_cache
+            .insert((epoch, renamed.db_id, new_s, new_t), renamed.clone());
         Ok(())
     }
 
@@ -381,6 +433,18 @@ pub(super) fn build_role_item(role: &RoleMeta) -> RdbResult<BTreeMap<String, Att
         "role_name".into(),
         AttributeValue::S(role.name.to_ascii_lowercase()),
     );
+    item.insert("payload".into(), AttributeValue::B(payload));
+    Ok(item)
+}
+
+fn build_table_item(table: &TableMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
+    let s = table.schema_name.to_ascii_lowercase();
+    let t = table.name.to_ascii_lowercase();
+    let payload = encode_catalog_record(&CatalogRecord::Table(table.clone()))
+        .map_err(RdbError::from_model_error)?;
+    let mut item = BTreeMap::new();
+    item.insert("db_id".into(), AttributeValue::S(table.db_id.to_string()));
+    item.insert("table_key".into(), AttributeValue::S(format!("{s}.{t}")));
     item.insert("payload".into(), AttributeValue::B(payload));
     Ok(item)
 }

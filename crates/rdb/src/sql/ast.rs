@@ -130,9 +130,19 @@ pub enum Statement {
 
 #[derive(Clone, Debug)]
 pub enum AlterTableAction {
-    AddColumn(ColumnDef),
-    DropColumn { name: String, if_exists: bool },
-    RenameColumn { old: String, new: String },
+    AddColumn {
+        column: ColumnDef,
+        constraints: Vec<TableConstraint>,
+        if_not_exists: bool,
+    },
+    DropColumn {
+        name: String,
+        if_exists: bool,
+    },
+    RenameColumn {
+        old: String,
+        new: String,
+    },
     RenameTable(String),
     AddConstraint(TableConstraint),
 }
