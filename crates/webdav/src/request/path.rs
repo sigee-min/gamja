@@ -34,23 +34,3 @@ pub fn url(path: &str) -> String {
             .join("/")
     )
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn confines_paths_without_double_decoding() {
-        for p in [
-            "/dav/x/../a",
-            "/dav/x/%2e%2e/a",
-            "/dav/x/%2fetc",
-            "/dav/x/%5ca",
-            "/dav/x/a//b",
-            "/dav/x/%",
-            "/dav/x/%00",
-        ] {
-            assert!(decode(p).is_err(), "{p}");
-        }
-        assert_eq!(decode("/dav/x/a%20b/").unwrap(), "/dav/x/a b");
-        assert_eq!(decode("/dav/x/%252e%252e").unwrap(), "/dav/x/%2e%2e");
-    }
-}

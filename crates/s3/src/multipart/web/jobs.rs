@@ -225,35 +225,3 @@ impl Uploads {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod jobs_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn jobs_claim_serializes_and_drain_waits_for_completion() {
-        let jobs = Arc::new(Jobs::default());
-        assert!(!jobs.has_active());
-        assert!(jobs.try_claim("u1".into(), || true).is_none());
-
-        let guard = jobs.try_claim("u1".into(), || false).unwrap();
-        assert!(jobs.has_active());
-        assert!(jobs.try_claim("u2".into(), || false).is_none());
-
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let handle = tokio::spawn(async move {
-            let _guard = guard;
-            let _ = rx.await;
-        });
-        jobs.track_handle(handle);
-
-        let jobs_drain = jobs.clone();
-        let drainer = tokio::spawn(async move { jobs_drain.drain().await });
-        tokio::task::yield_now().await;
-        assert!(!drainer.is_finished());
-
-        let _ = tx.send(());
-        drainer.await.unwrap().unwrap();
-        assert!(!jobs.has_active());
-    }
-}

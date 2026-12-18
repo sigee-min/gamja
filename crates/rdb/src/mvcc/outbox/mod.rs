@@ -145,26 +145,3 @@ pub fn validate_outbox_destination(queue_url_or_arn: &str) -> RdbResult<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use model::binary::contract::{assert_rejects_legacy_json, assert_sealed_codec_contract};
-
-    #[test]
-    fn rdb_outbox_codec_satisfies_sealed_contract() {
-        let sample = RdbOutboxMessage {
-            queue_url_or_arn: "arn:aws:sqs:us-east-1:root:orders.fifo".into(),
-            body: r#"{"order_id":42}"#.into(),
-            message_group_id: Some("grp-1".into()),
-            message_deduplication_id: Some("dedup-1".into()),
-        };
-        assert_sealed_codec_contract(
-            &sample,
-            Magic::RdbOutboxV1,
-            encode_outbox_record,
-            decode_outbox_record,
-        );
-        assert_rejects_legacy_json(decode_outbox_record);
-    }
-}

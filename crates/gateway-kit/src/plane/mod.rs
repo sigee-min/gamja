@@ -5,8 +5,6 @@
 //! concurrency semaphores and `model::AtomicTokenBucket` rate limiters.
 
 mod metrics;
-#[cfg(test)]
-mod tests;
 
 pub use metrics::{PlaneCounterSnapshot, PlaneMetricsSnapshot};
 

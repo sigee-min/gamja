@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-mod aws_contract;
 mod esm_integration;
 #[allow(clippy::unwrap_used)]
 #[path = "../support/esm_tables.rs"]

@@ -58,9 +58,6 @@ pub use prop::{
 #[cfg(feature = "control")]
 pub use watch_delta::watch_delta_snapshot_body;
 
-#[cfg(all(test, feature = "object", feature = "files"))]
-mod tests;
-
 /// Test slabs allocate an extent when staging. Record the winning token
 /// without a second pin and roll back a losing concurrent allocation.
 #[derive(Default)]

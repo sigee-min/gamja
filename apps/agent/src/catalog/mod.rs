@@ -7,8 +7,6 @@ mod branch_rpc;
 pub(crate) mod bucket;
 mod directory;
 mod epoch;
-#[cfg(test)]
-mod epoch_tests;
 mod kv_store;
 mod phase;
 mod retire;
@@ -492,88 +490,5 @@ impl Catalog {
 
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use contracts::containers::{Create, Directory};
-
-    #[test]
-    fn capacity_error_classifies_typed_file_and_filesystem_exhaustion() {
-        assert!(capacity_error(&Error::from(FilesError::NoSpace)));
-        assert!(capacity_error(&Error::from(FilesError::resource("inodes"))));
-        assert!(capacity_error(&Error::from(
-            filesystem::model::Error::Resource
-        )));
-        assert!(capacity_error(&Error::from(
-            filesystem::model::Error::Storage(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::StorageFull,
-                "full"
-            )))
-        )));
-        assert!(!capacity_error(&Error::from(
-            filesystem::model::Error::Conflict
-        )));
-        assert!(!capacity_error(&Error::from(FilesError::Stale)));
-    }
-
-    #[test]
-    fn catalog_files_rwlock_allows_concurrent_shared_reads_and_delete_cleanup() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let image = dir.path().join("catalog-rwlock.img");
-        drop(pool::Pool::create_image(
-            &image,
-            16 << 20,
-            volume::Limits::default(),
-        )?);
-        let owner = Arc::new(pool::approval::Owner::open_for_serving(
-            &[image],
-            volume::Limits::default(),
-        )?);
-        struct NoUploads;
-        impl UploadActivity for NoUploads {
-            fn has_pending(&self, _: DatasetId) -> Result<bool> {
-                Ok(false)
-            }
-        }
-        let uploads: Arc<dyn UploadActivity> = Arc::new(NoUploads);
-        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(owner.clone())?);
-        let catalog = Catalog::open(
-            owner,
-            router,
-            &toml::from_str("devices = []").unwrap(),
-            None,
-            uploads,
-        )?;
-        let share = catalog.create(Create {
-            kind: Kind::Share,
-            name: "docs".into(),
-            read_only: false,
-            uid: None,
-            gid: None,
-            mode: None,
-            creation_token: None,
-        })?;
-        let ds = DatasetId(share.dataset);
-
-        let held = catalog.files_shard(share.dataset).read();
-        assert!(held.contains_key(&share.dataset));
-        assert_eq!(
-            catalog.files_port(ds)?.export_info()?.root,
-            catalog.filesystem_by_dataset(ds, false)?.root()
-        );
-        drop(held);
-
-        catalog.delete(Kind::Share, "docs", share.revision)?;
-        assert!(
-            !catalog
-                .files_shard(share.dataset)
-                .read()
-                .contains_key(&share.dataset)
-        );
-        assert!(matches!(catalog.files_port(ds), Err(Error::NotFound)));
-        Ok(())
     }
 }

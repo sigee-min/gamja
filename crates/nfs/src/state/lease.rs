@@ -22,11 +22,6 @@ impl PendingExpiryPersist {
         self.persistence
             .remove_expired_clients(&self.removed_clients)
     }
-
-    #[cfg(test)]
-    pub(crate) fn removed_count(&self) -> usize {
-        self.removed_clients.len()
-    }
 }
 
 impl State {
@@ -230,16 +225,6 @@ impl State {
             return Err(err);
         }
         Ok(())
-    }
-
-    /// Server-owned state uses monotonic touches and invalidates topology changes in sequence().
-    #[cfg(test)]
-    pub(crate) fn expire_if_due(&mut self, fs: &dyn FileSystem) -> Result<()> {
-        if self.expiry_due(Instant::now()) {
-            self.expire(fs)
-        } else {
-            Ok(())
-        }
     }
 
     pub(super) fn expiry_due(&self, now: Instant) -> bool {

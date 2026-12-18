@@ -364,6 +364,3 @@ fn req_map<'a>(m: &'a BTreeMap<String, String>, k: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| Error::InvalidArgument(format!("missing parameter: {k}").into()))
 }
-
-#[cfg(test)]
-mod totp_tests;

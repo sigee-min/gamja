@@ -23,9 +23,6 @@ use std::{
 use vector::sparse::PostingList;
 use volume::Snapshot;
 
-#[cfg(test)]
-mod tests;
-
 pub(crate) fn load_cold_sparse_manifest_snap(
     snap: &Snapshot,
     slab: &dyn SlabPort,

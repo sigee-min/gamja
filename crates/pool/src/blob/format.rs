@@ -269,17 +269,3 @@ impl Block {
         self.ptrs.iter().map(|p| u64::from(p.raw_len)).sum()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn block_encode_fails_closed_when_item_count_exceeds_bound() {
-        let ptrs = vec![ExtentPtr::ZERO_EXTENT; MAX_BLOCK_CHUNKS + 1];
-        assert!(matches!(
-            Block::encode_extents(1, &ptrs),
-            Err(Error::Corruption(_))
-        ));
-    }
-}

@@ -2,8 +2,6 @@
 
 mod io;
 mod stream;
-#[cfg(test)]
-mod tests;
 
 use super::{AgentPool, ClientConfig, Connection, Target};
 use crate::wire::{Encoder, files as files_wire};

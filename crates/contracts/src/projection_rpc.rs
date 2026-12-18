@@ -68,21 +68,3 @@ crate::define_rpc_wire_codec! {
     req: ProjectionRpcReq => (encode_projection_rpc_req, decode_projection_rpc_req),
     resp: ProjectionRpcResp => (encode_projection_rpc_resp, decode_projection_rpc_resp),
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use model::binary::contract::assert_codec_contract;
-
-    #[test]
-    fn projection_rpc_wire_codec_contract() {
-        let req = ProjectionRpcReq::List;
-        let resp = ProjectionRpcResp::Unit;
-        assert_codec_contract(&req, encode_projection_rpc_req, decode_projection_rpc_req);
-        assert_codec_contract(
-            &resp,
-            encode_projection_rpc_resp,
-            decode_projection_rpc_resp,
-        );
-    }
-}

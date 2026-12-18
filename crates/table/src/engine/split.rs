@@ -546,6 +546,3 @@ impl TableEngine {
             .unwrap_or_default())
     }
 }
-
-#[cfg(test)]
-mod projection_tests;

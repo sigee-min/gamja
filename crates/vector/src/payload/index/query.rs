@@ -39,30 +39,6 @@ impl PayloadIndex {
         }
     }
 
-    /// Returns the exact cardinality (number of matching documents) for `predicate`.
-    #[cfg(test)]
-    pub(crate) fn estimate_cardinality(&self, predicate: &PayloadPredicate) -> Result<usize> {
-        match predicate {
-            PayloadPredicate::Eq { attribute, value } => self.count_eq(attribute, value),
-            PayloadPredicate::BoolEq { attribute, value } => {
-                self.count_eq(attribute, &PayloadValue::Bool(*value))
-            }
-            PayloadPredicate::Range {
-                attribute,
-                min,
-                max,
-            } => self.count_range(attribute, *min, true, *max, true),
-            PayloadPredicate::RangeBounds {
-                attribute,
-                min,
-                min_inclusive,
-                max,
-                max_inclusive,
-            } => self.count_range(attribute, *min, *min_inclusive, *max, *max_inclusive),
-            _ => Ok(self.evaluate(predicate)?.len()),
-        }
-    }
-
     fn eq_slice(&self, field: &str, value: &PayloadValue) -> Result<&[u32]> {
         let Some(fidx) = self.fields.get(field) else {
             return Ok(&[]);
@@ -82,14 +58,6 @@ impl PayloadIndex {
         let mut union = PostingUnion::default();
         self.collect_union(predicate, &mut union)?;
         Ok(union)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn measure_posting_union(
-        &self,
-        predicate: &PayloadPredicate,
-    ) -> Result<(DocIdSet, super::super::PostingUnionStats)> {
-        Ok(self.posting_union(predicate)?.finish_measured())
     }
 
     /// Flatten union-only subtrees into one merge while preserving evaluation
@@ -164,30 +132,6 @@ impl PayloadIndex {
         }
         ids.sort_unstable();
         Ok(DocIdSet::from_sorted(ids))
-    }
-
-    #[cfg(test)]
-    fn count_range(
-        &self,
-        field: &str,
-        min: Option<f64>,
-        min_inclusive: bool,
-        max: Option<f64>,
-        max_inclusive: bool,
-    ) -> Result<usize> {
-        let (lo, hi) = build_numeric_bounds(min, min_inclusive, max, max_inclusive)?;
-        let Some(fidx) = self.fields.get(field) else {
-            return Ok(0);
-        };
-        let FieldIndex::Numeric(map) = fidx else {
-            return Err(Error::InvalidArgument(
-                "Range predicate requires Numeric payload field".into(),
-            ));
-        };
-        if empty_bounds(&lo, &hi) {
-            return Ok(0);
-        }
-        Ok(map.range((lo, hi)).map(|(_, list)| list.len()).sum())
     }
 
     fn eval_tags_all(&self, field: &str, tags: &[String]) -> Result<DocIdSet> {

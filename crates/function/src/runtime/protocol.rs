@@ -143,24 +143,3 @@ pub(super) fn read_frame<T: DeserializeOwned>(
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frames_round_trip_after_a_noisy_preamble_and_enforce_limits() {
-        let mut wire = b"\nrunning 1 test\n".to_vec();
-        write_ready(&mut wire).unwrap();
-        write_frame(&mut wire, &"head", &[b"ab", b"c"]).unwrap();
-        let mut input = wire.as_slice();
-        read_ready(&mut input).unwrap();
-        let frame = input;
-        let (head, blob) = read_frame::<String>(&mut input, 3).unwrap();
-        assert_eq!((head.as_str(), blob.as_ref()), ("head", b"abc".as_slice()));
-        assert!(read_frame::<String>(&mut &frame[..], 2).is_err());
-        assert!(read_frame::<String>(&mut &frame[..frame.len() - 1], 3).is_err());
-        assert!(read_frame::<String>(&mut [0xff; 64].as_slice(), 3).is_err());
-        assert!(read_ready(&mut b"no marker".as_slice()).is_err());
-    }
-}

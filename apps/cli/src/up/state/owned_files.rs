@@ -1,13 +1,9 @@
 //! Staging, publishing, and purging files owned by local stack bootstrap.
 
-#[cfg(all(test, unix))]
-mod crash_tests;
 mod purge;
 mod staging;
 
 pub use purge::purge_state_dir;
-#[cfg(test)]
-pub(crate) use purge::purge_state_dir_reporting_staging;
 
 pub use staging::StagingJournal;
 pub(crate) use staging::{StagedWritePhase, replace_staged_file};
@@ -190,9 +186,6 @@ fn require_no_purge(stack: &StackState) -> Result<()> {
 }
 
 fn checkpoint(step: &'static str) -> Result<()> {
-    #[cfg(all(test, unix))]
-    crash_tests::checkpoint(step)?;
-    #[cfg(not(all(test, unix)))]
     let _ = step;
     Ok(())
 }

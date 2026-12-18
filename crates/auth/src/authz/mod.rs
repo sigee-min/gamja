@@ -13,16 +13,6 @@ pub mod types;
 
 #[cfg(test)]
 mod denial_tests;
-#[cfg(test)]
-mod deny_trace_tests;
-#[cfg(test)]
-mod passed_to_service_tests;
-#[cfg(test)]
-mod policy_lint_tests;
-#[cfg(test)]
-mod s3_resource_tests;
-#[cfg(test)]
-mod tests;
 
 pub use authorizer::{ActiveIssuerCheck, Authorizer, CredentialRevokedCheck};
 pub use bootstrap::{

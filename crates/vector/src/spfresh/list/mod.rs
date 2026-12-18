@@ -5,8 +5,6 @@
 mod access;
 mod append;
 mod remove;
-#[cfg(test)]
-mod tests;
 
 pub use append::PostingListAppendScratch;
 

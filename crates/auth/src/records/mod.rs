@@ -473,6 +473,3 @@ impl Authority {
         .await
     }
 }
-
-#[cfg(test)]
-mod tests;

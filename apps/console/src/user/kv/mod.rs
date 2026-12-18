@@ -1,7 +1,5 @@
 //! Read-only named-cluster browser. Every operation owns its authenticated connection.
 mod request;
-#[cfg(test)]
-mod tests;
 mod transport;
 use async_trait::async_trait;
 use dashboard::data_source::{

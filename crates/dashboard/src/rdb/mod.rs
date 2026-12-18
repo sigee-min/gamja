@@ -6,9 +6,6 @@ pub mod browser;
 pub mod client;
 mod sql;
 
-#[cfg(test)]
-mod tests;
-
 pub use browser::RdbBrowser;
 pub use client::{
     AwsArrayValue, AwsField, DataApiBatchExecuteRequest, DataApiBatchExecuteResponse,

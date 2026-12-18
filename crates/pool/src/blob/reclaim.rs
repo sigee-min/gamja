@@ -112,13 +112,6 @@ impl NativeBlob {
         Ok(())
     }
 
-    /// Drain up to `limit` remaining native manifest/stage/shared-manifest/retired rows for
-    /// `dataset` during dataset retirement, releasing all referenced slab `ExtentPtr`s.
-    #[cfg(test)]
-    pub(crate) fn purge_dataset_batch(&self, dataset: DatasetId, limit: usize) -> Result<usize> {
-        self.apply_dataset_purge(dataset, limit, |_, _| Ok(()))
-    }
-
     pub(crate) fn apply_dataset_purge(
         &self,
         dataset: DatasetId,

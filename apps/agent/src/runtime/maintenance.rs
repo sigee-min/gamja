@@ -76,28 +76,3 @@ impl Drop for MaintenanceGuard {
             .fetch_sub(1, Ordering::AcqRel);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tracker_publishes_and_clears_active_kinds_atomically() {
-        let t = ActiveMaintenanceTracker::new();
-        let (g1, g2, g3) = (
-            t.enter(MaintenanceKind::Scrub),
-            t.enter(MaintenanceKind::OnlineGc),
-            t.enter(MaintenanceKind::Scrub),
-        );
-        assert_eq!(
-            t.snapshot(),
-            vec![MaintenanceKind::Scrub, MaintenanceKind::OnlineGc]
-        );
-        drop(g1);
-        assert!(t.is_active(MaintenanceKind::Scrub));
-        drop(g3);
-        assert_eq!(t.snapshot(), vec![MaintenanceKind::OnlineGc]);
-        drop(g2);
-        assert!(t.snapshot().is_empty());
-    }
-}

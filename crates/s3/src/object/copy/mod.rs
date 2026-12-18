@@ -450,6 +450,3 @@ pub(crate) async fn copy(
         ..Default::default()
     }))
 }
-
-#[cfg(test)]
-mod tests;

@@ -559,16 +559,6 @@ impl<'a> PostingUnion<'a> {
         self.merge()
     }
 
-    #[cfg(test)]
-    fn finish_measured(mut self) -> (DocIdSet, PostingUnionStats) {
-        // The deterministic allocation/visit benchmark covers sorted posting
-        // merges; peak live ID capacity also accounts for computed children
-        // as they are consumed by this union.
-        assert!(self.bitmap.is_none());
-        let result = self.merge();
-        (result, self.stats)
-    }
-
     fn merge(&mut self) -> DocIdSet {
         if let Some(mut bits) = self.bitmap.take() {
             for cursor in self.cursors.drain(..) {

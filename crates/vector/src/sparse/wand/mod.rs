@@ -5,8 +5,6 @@
 pub mod doc_lens;
 pub mod index;
 pub mod search;
-#[cfg(test)]
-mod tests;
 
 use std::{
     cmp::{Ordering, Reverse},

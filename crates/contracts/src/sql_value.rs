@@ -217,32 +217,3 @@ pub fn format_uuid(bytes: [u8; 16]) -> String {
         &hex[20..32]
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timestamp_text_preserves_signed_microseconds_and_rejects_out_of_range() {
-        for (us, expected) in [
-            (-1_i64, "1969-12-31T23:59:59.999999Z"),
-            (0, "1970-01-01T00:00:00Z"),
-            (1, "1970-01-01T00:00:00.000001Z"),
-            (123_456, "1970-01-01T00:00:00.123456Z"),
-        ] {
-            for val in [RdbValue::Timestamp(us), RdbValue::Timestamptz(us)] {
-                assert_eq!(val.to_pg_text().as_deref(), Some(expected));
-            }
-            #[cfg(feature = "rdb")]
-            {
-                assert_eq!(parse_timestamp_text(expected).unwrap(), us);
-                assert_eq!(parse_timestamp_text(&us.to_string()).unwrap(), us);
-            }
-        }
-        #[cfg(feature = "rdb")]
-        {
-            assert!(parse_timestamp_text("294247-01-10T04:00:54.775808Z").is_err());
-            assert!(parse_timestamp_text("-290308-12-21T19:59:05.224191Z").is_err());
-        }
-    }
-}

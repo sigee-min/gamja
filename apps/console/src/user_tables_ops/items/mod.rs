@@ -3,9 +3,6 @@
 mod mutation;
 mod query;
 
-#[cfg(test)]
-mod tests;
-
 pub use mutation::{delete_table_item, put_table_item, update_table_item};
 pub use query::query_table_items;
 

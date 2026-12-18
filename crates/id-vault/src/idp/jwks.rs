@@ -542,6 +542,3 @@ fn peek_unverified_tenant_and_aud(token: &str) -> Result<(String, String)> {
         .ok_or(Error::Unauthorized)?;
     Ok((tenant.to_owned(), aud.to_owned()))
 }
-
-#[cfg(test)]
-mod tests;

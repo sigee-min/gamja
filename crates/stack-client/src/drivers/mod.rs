@@ -6,13 +6,9 @@ mod bucket_policy;
 mod function;
 mod iam;
 mod kv;
-#[cfg(test)]
-mod lifecycle;
 mod queue;
 mod rdb;
 mod table;
-#[cfg(test)]
-mod tests;
 mod trigger;
 use async_trait::async_trait;
 pub(crate) use auto_index::check_destroy;

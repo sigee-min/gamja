@@ -171,6 +171,3 @@ fn committed_body_generation(
         _ => Ok(None),
     }
 }
-
-#[cfg(test)]
-mod tests;

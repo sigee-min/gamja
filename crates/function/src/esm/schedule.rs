@@ -1,8 +1,6 @@
 //! Scheduled event source mappings run under the existing ESM lease.
 
 mod expression;
-#[cfg(test)]
-mod tests;
 
 use async_trait::async_trait;
 use contracts::{authz::parse_arn, sqs::DURABLE_SEND_DEDUP_LIFETIME_MS};

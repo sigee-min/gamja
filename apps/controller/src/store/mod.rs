@@ -18,15 +18,9 @@ mod replica_term_policy;
 mod replication;
 mod snapshot;
 mod typed;
-#[cfg(test)]
-pub(crate) use typed::OUTBOX_DECODES;
 
 #[cfg(test)]
-mod platform_id_tests;
-#[cfg(test)]
 mod test_seed;
-#[cfg(test)]
-mod tests;
 
 pub use commands::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, CommandDomain,
@@ -239,8 +233,6 @@ pub(in crate::store) struct StoreInner {
     pub(in crate::store) log: CatchupLog,
     pub(in crate::store) allow_loopback_hooks: bool,
     pub(in crate::store) max_dedup_entries: usize,
-    #[cfg(test)]
-    pub(in crate::store) stage_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ControllerStore {
@@ -323,8 +315,6 @@ impl ControllerStore {
                 log,
                 allow_loopback_hooks: false,
                 max_dedup_entries: MAX_CLIENT_DEDUP_ENTRIES,
-                #[cfg(test)]
-                stage_hook: None,
             }),
             snapshot: ArcSwap::from_pointee(initial_snapshot),
             outbox_tx,
@@ -409,11 +399,6 @@ impl ControllerStore {
             .load()
             .with_cursor_and_meta(&guard.meta, &guard.log);
         self.snapshot.store(Arc::new(next));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn inject_persist_term_failure(&self, fail: bool) {
-        self.fail_persist_term.store(fail, Ordering::SeqCst);
     }
 
     pub fn persist_term_and_vote(

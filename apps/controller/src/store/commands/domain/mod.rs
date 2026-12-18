@@ -2,9 +2,6 @@
 
 mod metadata;
 
-#[cfg(test)]
-pub use metadata::{CommandAuditMode, CommandMetadata};
-
 use super::types::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, CreateGenerationTableCmd, DeduplicatedCommand,
     RecordPromotionAuditCmd, RenewSourceCert, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd,

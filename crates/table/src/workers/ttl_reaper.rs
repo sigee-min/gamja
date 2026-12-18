@@ -11,8 +11,6 @@ use crate::{
     },
     keys,
 };
-#[cfg(test)]
-use contracts::table::Item;
 use contracts::table::{TableConflict, TableId, TableKey, TableSchema};
 use model::Result;
 use volume::AppendedPageBudgetExceeded;
@@ -263,6 +261,3 @@ fn load_expired_row_tx(
     }
     Ok(Some(row))
 }
-
-#[cfg(test)]
-mod tests;

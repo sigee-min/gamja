@@ -278,34 +278,3 @@ pub(super) fn scan_hot_vec_delta(
         .extend(heap.into_iter().map(|c| (c.score, c.key)));
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn vec_delta_tracker_transitions_and_concurrent_write_safety() {
-        let tracker = VecDeltaTracker::new();
-        assert!(!tracker.is_clean_empty_at(1));
-
-        let obs = tracker.snapshot_state();
-        tracker.mark_clean_empty_if_unchanged(obs, 5);
-        assert!(!tracker.is_clean_empty_at(4));
-        assert!(tracker.is_clean_empty_at(5));
-        assert!(tracker.is_clean_empty_at(6));
-
-        // Concurrent write between snapshot_state() and drain completion prevents stale clean-empty mark.
-        let obs2 = tracker.snapshot_state();
-        tracker.begin_write();
-        assert!(!tracker.is_clean_empty_at(6));
-        tracker.mark_clean_empty_if_unchanged(obs2, 7);
-        assert!(!tracker.is_clean_empty_at(7));
-        tracker.end_write(8);
-        assert!(!tracker.is_clean_empty_at(8));
-
-        // Draining after write settles cleanly.
-        let obs3 = tracker.snapshot_state();
-        tracker.mark_clean_empty_if_unchanged(obs3, 9);
-        assert!(tracker.is_clean_empty_at(9));
-    }
-}

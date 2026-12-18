@@ -65,14 +65,6 @@ impl Quota {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn new(limit: u64) -> Self {
-        Self {
-            counters: Mutex::new(QuotaCounters::default()),
-            limit,
-        }
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn used(&self) -> u64 {
         let c = self.counters.lock();

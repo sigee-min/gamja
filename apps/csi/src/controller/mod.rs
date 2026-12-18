@@ -233,6 +233,3 @@ impl DetachAuthority for Failover {
         Failover::authorize_revoke(self, node)
     }
 }
-
-#[cfg(test)]
-mod tests;

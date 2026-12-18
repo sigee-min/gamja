@@ -4,8 +4,6 @@ pub(crate) mod autopilot_target;
 mod builders;
 mod domains;
 mod env;
-#[cfg(test)]
-mod tests;
 mod types;
 
 pub use domains::{ConsoleEndpointsConfig, ConsoleTelemetryConfig, ConsoleUploadLimits};

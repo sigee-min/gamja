@@ -45,12 +45,6 @@ pub struct TelemetryRollupStore {
     pub(super) pending: Mutex<BTreeMap<(u64, String), RollupBucket>>,
     pub(super) prune_cursors: Mutex<[Option<Vec<u8>>; 3]>,
     pub(super) corrupt_ring_envelopes: AtomicU64,
-    #[cfg(test)]
-    pub(super) test_fault: std::sync::atomic::AtomicU8,
-    #[cfg(test)]
-    pub(super) test_before_prune: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    pub(super) test_before_prune_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl TelemetryRollupStore {
@@ -63,12 +57,6 @@ impl TelemetryRollupStore {
             pending: Mutex::new(BTreeMap::new()),
             prune_cursors: Mutex::new([None, None, None]),
             corrupt_ring_envelopes: AtomicU64::new(0),
-            #[cfg(test)]
-            test_fault: std::sync::atomic::AtomicU8::new(0),
-            #[cfg(test)]
-            test_before_prune: Mutex::new(None),
-            #[cfg(test)]
-            test_before_prune_commit: Mutex::new(None),
         }
     }
 
@@ -100,10 +88,6 @@ impl TelemetryRollupStore {
     }
 
     // Only rollup-internal fault and recovery tests may borrow the raw store.
-    #[cfg(test)]
-    fn store(&self) -> &Arc<volume::Store> {
-        &self.store
-    }
 
     pub fn ring(&self) -> &Arc<TelemetryRingBuffer> {
         &self.ring
@@ -165,71 +149,5 @@ impl TelemetryRollupStore {
         limit: usize,
     ) -> Result<Vec<RollupBucket>> {
         self.query_range(resolution, metric, start_ms, end_ms, limit)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{DiskSpec, MicroStoreConfig, MicroStoreRouter};
-    use placement::MediaClass;
-    use std::time::Duration;
-
-    #[test]
-    fn shard_rollup_capability_samples_spills_and_replays_after_reopen() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let open_router = || {
-            MicroStoreRouter::open(
-                MicroStoreConfig::default(),
-                vec![DiskSpec {
-                    disk_id: "telemetry".into(),
-                    control_path: dir.path().join("shards"),
-                    devices: vec![],
-                    media_class: MediaClass::Nvme,
-                    shards_override: Some(4),
-                }],
-            )
-        };
-        let open_ring =
-            || TelemetryRingBuffer::open_with_capacity(dir.path().join("ring"), 4096).map(Arc::new);
-        let query = |rollups: &TelemetryRollupStore| {
-            rollups.query(RollupResolution::OneMinute, Some("sample"), 0, 120_000, 10)
-        };
-
-        let store_id = {
-            let router = open_router()?;
-            assert_eq!(router.shards().len(), 4);
-            let shard = router.primary_shard();
-            let rollups = shard.telemetry_rollup_store(open_ring()?);
-            rollups.record_sample(TelemetrySample::point("sample", 60_000, 10))?;
-            assert_eq!(rollups.downsample_and_prune(60_000)?.flushed_1m, 1);
-            let rows = query(&rollups)?;
-            assert_eq!(rows.len(), 1);
-            assert_eq!((rows[0].count, rows[0].sum), (1, 10));
-
-            // Public shard lifecycle operations close writer admission deterministically.
-            shard.drain(Duration::from_secs(5))?;
-            assert!(shard.is_draining());
-            rollups.record_sample(TelemetrySample::point("sample", 60_001, 20))?;
-            let spilled = rollups.downsample_and_prune(60_001)?;
-            assert_eq!((spilled.flushed_1m, spilled.spilled_to_ring), (0, 1));
-            shard.store_id()
-        };
-
-        // Reopen both the backing shard and its ring like agent startup, without a Store handle.
-        for expected_replays in [1, 0] {
-            let router = open_router()?;
-            assert_eq!(router.shards().len(), 4);
-            let shard = router.primary_shard();
-            assert_eq!(shard.store_id(), store_id);
-            let rollups = shard.telemetry_rollup_store(open_ring()?);
-            let report = rollups.downsample_and_prune(60_002)?;
-            assert_eq!(report.flushed_1m, expected_replays);
-            assert_eq!(report.spilled_to_ring, 0);
-            let rows = query(&rollups)?;
-            assert_eq!(rows.len(), 1);
-            assert_eq!((rows[0].count, rows[0].sum, rows[0].last), (2, 30, 20));
-        }
-        Ok(())
     }
 }

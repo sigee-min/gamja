@@ -35,12 +35,6 @@ fn publication(raw: &[u8]) -> Result<(u32, bool)> {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static INTERRUPT_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-}
-
 impl TableEngine {
     /// Bound both publication and replay before Pool assigns a journal position.
     /// History may become active between staging and commit, so reserve its
@@ -60,16 +54,6 @@ impl TableEngine {
         // Leave room for a publication marker, manifest reconciliation or
         // a retirement intent in addition to the staged edits.
         requested.min(Self::history_key_limit(pages / per_edit, true).saturating_sub(2))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_lire_visits() -> usize {
-        VISITED.replace(0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn interrupt_lire_after(commits: usize) {
-        INTERRUPT_AFTER.set(Some(commits));
     }
 
     fn lire_publication(&self, table: TableId) -> Result<Option<(u32, bool)>> {
@@ -149,8 +133,6 @@ impl TableEngine {
                     .store
                     .snapshot()?
                     .scan_prefix(&keys.prefix, None, scan_limit)?;
-                #[cfg(test)]
-                VISITED.set(VISITED.get() + next.entries.len());
                 offset = 0;
                 page.insert(next)
             };
@@ -197,13 +179,6 @@ impl TableEngine {
                 stage_retirement(tx, &releases, &keys.prefix, &retired)
             })?;
             pending.flush();
-            #[cfg(test)]
-            if let Some(count) = INTERRUPT_AFTER.get() {
-                INTERRUPT_AFTER.set(count.checked_sub(1).filter(|&n| n > 0));
-                if count == 1 {
-                    return Err(Error::backend_message("interrupted LIRE drain"));
-                }
-            }
             if offset == entries.len() {
                 page = None;
             }

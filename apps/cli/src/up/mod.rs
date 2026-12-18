@@ -11,8 +11,6 @@ mod direct_tls;
 mod runner;
 mod spec;
 mod state;
-#[cfg(test)]
-mod tests;
 mod volume_probe;
 
 use crate::output::OutputFormat;

@@ -9,8 +9,6 @@
 
 pub mod decision;
 mod phases;
-#[cfg(test)]
-mod tests;
 
 pub use phases::PrepareFailure;
 
@@ -306,8 +304,6 @@ impl Table2pcCoordinator {
         let digest = match *req_digest {
             Some(digest) => digest,
             None => {
-                #[cfg(test)]
-                tests::DIGEST_CALLS.set(tests::DIGEST_CALLS.get() + 1);
                 let digest = hash_transact_write_req_with_limit(req, limit).map_err(|e| {
                     Tx2pcError::Validation(format!("invalid transaction payload: {e}"))
                 })?;

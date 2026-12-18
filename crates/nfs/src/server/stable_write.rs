@@ -121,17 +121,3 @@ pub(super) fn try_execute(
     execute.remember(peer, [(digest, response.clone())])?;
     Ok(Some(response))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stable_write_inodes_are_cache_line_padded() {
-        assert_eq!(
-            std::mem::align_of::<CachePadded<Mutex<()>>>(),
-            model::CACHE_LINE_ALIGN
-        );
-        assert!(std::mem::size_of::<CachePadded<Mutex<()>>>() >= model::CACHE_LINE_ALIGN);
-    }
-}

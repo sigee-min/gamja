@@ -491,6 +491,3 @@ async fn deliver_batch(fwd: &mut StreamForwarder, replies: RingReplies) -> bool 
     fwd.cursors.extend(next);
     true
 }
-
-#[cfg(test)]
-mod tests;

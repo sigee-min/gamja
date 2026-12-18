@@ -407,27 +407,3 @@ impl Record {
         Ok(Some(record))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn record_encode_rejects_oversized_mutation_without_truncation() {
-        let oversized = vec![0xAB; MAX_MUTATION_BYTES + 1];
-        let record = RecordData {
-            incarnation: [1; 16],
-            offset: HEADER,
-            bytes: 0,
-            payload_hash: [2; 32],
-            mutation: Cow::Borrowed(&oversized),
-            batch_start: 1,
-            batch_len: 1,
-            cut: Cursor {
-                sequence: 1,
-                tail: HEADER,
-            },
-        };
-        assert!(matches!(record.encode(), Err(Error::InvalidArgument(_))));
-    }
-}

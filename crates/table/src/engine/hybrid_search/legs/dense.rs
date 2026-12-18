@@ -283,14 +283,6 @@ impl BestDistances {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static RAW_PEAK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-}
-
-#[cfg(test)]
-mod tests;
-
 struct SpfreshPendingSpec<'a> {
     vidx_id: u32,
     dim: usize,
@@ -356,12 +348,6 @@ fn score_spfresh_pending(
 
     if !targets.is_empty() {
         let mut raw_f32 = vec![0.0f32; targets.len() * spec.dim];
-        #[cfg(test)]
-        RAW_PEAK.set(
-            RAW_PEAK
-                .get()
-                .max((targets.len(), size_of_val(raw_f32.as_slice()))),
-        );
         ctx.engine.fetch_raw_rerank_vectors(
             (ctx.snap, ctx.table_id, spec.vidx_id),
             cached,

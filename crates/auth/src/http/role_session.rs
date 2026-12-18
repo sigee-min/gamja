@@ -275,11 +275,3 @@ pub fn candidate_role_arns(raw: &str, claim_ns: Option<&str>) -> Vec<String> {
 pub fn session_cache_digest(role_arn: &str, jwt: &str) -> ChunkId {
     ChunkId::from_parts([role_arn.as_bytes(), &[0], jwt.as_bytes()])
 }
-
-#[cfg(test)]
-#[path = "role_session_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "role_session_offload_tests.rs"]
-mod offload_tests;

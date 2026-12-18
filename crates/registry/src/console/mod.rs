@@ -313,7 +313,6 @@ pub(crate) mod tests {
         },
         AlwaysUnprocessed,
         UnexpectedTableId,
-        ResourceExhausted,
     }
 
     type BatchRead = Box<dyn FnOnce(&MemTable, &BatchGetReq) -> Result<BatchGetResp> + Send>;
@@ -384,9 +383,6 @@ pub(crate) mod tests {
                     let mut fault = s_bg.batch_fault.lock();
                     match &mut *fault {
                         BatchGetFault::None => port.batch_get(req),
-                        BatchGetFault::ResourceExhausted => {
-                            Err(Error::ResourceExhausted("table busy".into()))
-                        }
                         BatchGetFault::ScriptedUnprocessed {
                             trailing_attempts,
                             final_keys,

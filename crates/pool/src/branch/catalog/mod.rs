@@ -15,8 +15,6 @@ pub(crate) use branch::pin_cache::{
     BranchPinPresenceCache, for_store as pin_cache_for_store,
     has_any_pins_cached_tx as has_any_branch_pins_cached_tx,
 };
-#[cfg(test)]
-pub(crate) use branch::pin_cache::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
 pub(crate) use branch::view::main_last_write_gen as read_main_last_write_gen_snap;
 pub(crate) use main_history::{
     allocate_main_generation, record_main_preimage, record_main_preimage_ops,

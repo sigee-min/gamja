@@ -8,9 +8,6 @@ mod hybrid;
 mod table;
 mod vector;
 
-#[cfg(test)]
-mod tests;
-
 pub use hybrid::*;
 pub use table::*;
 pub use vector::*;

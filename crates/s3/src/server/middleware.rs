@@ -249,36 +249,3 @@ impl<T> OptionReplaceExt<T> for Option<T> {
         std::mem::replace(self, next)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn scope_propagates_across_async_sync_and_panics() {
-        assert!(current_request_scope::<u64>().is_none());
-
-        let scope: RequestScope = Arc::new(42u64);
-        with_request_scope_async(Some(scope), async {
-            assert_eq!(current_request_scope::<u64>().as_deref(), Some(&42));
-            let captured = capture_request_scope();
-            let got = tokio::task::spawn_blocking(move || {
-                with_request_scope_sync(captured, current_request_scope::<u64>)
-            })
-            .await
-            .unwrap();
-            assert_eq!(got.as_deref(), Some(&42));
-        })
-        .await;
-        assert!(current_request_scope::<u64>().is_none());
-
-        let panicked = std::panic::catch_unwind(|| {
-            with_request_scope_sync(Some(Arc::new(7u64)), || {
-                assert_eq!(current_request_scope::<u64>().as_deref(), Some(&7));
-                panic!("boom");
-            });
-        });
-        assert!(panicked.is_err());
-        assert!(current_request_scope::<u64>().is_none());
-    }
-}

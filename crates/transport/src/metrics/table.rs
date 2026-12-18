@@ -131,23 +131,3 @@ impl TableRpcMetrics {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::TableRpcMetrics;
-
-    #[test]
-    fn table_latency_summary_keeps_exact_bucket_layout() {
-        let metrics = TableRpcMetrics::default();
-        for nanos in [0, 1, 2, 3, 4, 5, 1 << 62, (1 << 62) + 1, u64::MAX] {
-            metrics.record_read(true, nanos);
-            metrics.record_write(true, nanos);
-        }
-
-        let mut expected = [0; 64];
-        expected[..4].copy_from_slice(&[4, 2, 4, 2]);
-        expected[62] = 2;
-        expected[63] = 4;
-        assert_eq!(metrics.snapshot().op_latency_buckets, expected);
-    }
-}

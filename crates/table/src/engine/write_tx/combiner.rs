@@ -313,15 +313,6 @@ impl TableWriteCoordinator {
             .collect()
     }
 
-    #[cfg(test)]
-    pub(crate) fn shard_queued_len(&self, table_id: TableId) -> usize {
-        self.shards[write_lock_shard_index(table_id)]
-            .state
-            .lock()
-            .queue
-            .len()
-    }
-
     pub(crate) fn execute_combinable<T>(
         &self,
         engine: &TableEngine,
@@ -406,6 +397,3 @@ impl TableWriteCoordinator {
         }
     }
 }
-
-#[cfg(test)]
-mod writer_context_tests;

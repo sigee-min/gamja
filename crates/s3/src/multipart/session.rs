@@ -84,11 +84,6 @@ pub(crate) fn cleanup_state(state: &crate::server::State) -> S3Result<usize> {
     cleanup_at(state, 128, model::time::now_ms())
 }
 
-#[cfg(test)]
-pub(super) fn cleanup_state_at(state: &crate::server::State, now_ms: u64) -> S3Result<usize> {
-    cleanup_at(state, 128, now_ms)
-}
-
 pub(super) fn reconcile_durable_quota(state: &crate::server::State) -> bool {
     let Some(epoch) = state.quota.begin_reconcile() else {
         return false;

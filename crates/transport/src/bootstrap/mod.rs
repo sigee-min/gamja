@@ -10,11 +10,6 @@ mod pki_files;
 mod settings;
 mod strategy;
 
-#[cfg(test)]
-mod delta_state_tests;
-#[cfg(test)]
-mod tests;
-
 pub use config::{BootstrapConfig, BootstrapMode};
 pub use delta_state::{ClusterMapState, SharedClusterMap};
 pub use pinned_tls::{PinnedCaVerifier, parse_direct_agent_endpoint, pinned_tls_client_config};

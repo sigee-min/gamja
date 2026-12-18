@@ -300,11 +300,6 @@ impl AuthTable {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn inline_calls(&self) -> usize {
-        self.inline_calls.load(std::sync::atomic::Ordering::Acquire)
-    }
-
     pub(crate) fn active_bucket_owner(
         &self,
         bucket: &str,
@@ -984,6 +979,3 @@ fn infer_ttl_secs(kind: AuthTableKind, key: &str, bytes: &[u8]) -> Option<u64> {
         .or_else(|| val.get("expires_at"))
         .and_then(|v| v.as_u64())
 }
-
-#[cfg(test)]
-mod tests;

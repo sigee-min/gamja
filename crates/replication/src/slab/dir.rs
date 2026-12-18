@@ -11,9 +11,6 @@ use std::{
     sync::Arc,
 };
 
-#[cfg(test)]
-mod tests;
-
 const DIR_SHARDS: usize = 16;
 const DIR_SHARD_MASK: usize = DIR_SHARDS - 1;
 
@@ -161,9 +158,6 @@ impl StripeDir {
         for shard in &self.shards {
             let guard = shard.read();
             for (&id, _) in guard.range((start, Unbounded)).take(limit) {
-                #[cfg(test)]
-                tests::record_candidate();
-
                 if ids.len() < limit {
                     ids.push(id);
                 } else if let Some(mut largest) = ids.peek_mut() {

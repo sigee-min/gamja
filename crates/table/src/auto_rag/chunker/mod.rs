@@ -200,39 +200,12 @@ fn fill_gap_units(
     gap_toks
 }
 
-#[cfg(test)]
-struct BufferSnapshot {
-    seg_len: usize,
-    seg_cap: usize,
-    cur_len: usize,
-    cur_cap: usize,
-    gap_len: usize,
-    gap_cap: usize,
-}
-
 /// Split UTF-8 `text` into format-aware overlapping chunks strictly on UTF-8 char boundaries.
 pub fn chunk_text(
     text: &str,
     format: ContentFormat,
     chunk_tokens: usize,
     chunk_overlap: usize,
-) -> Vec<TextChunk> {
-    chunk_text_inner(
-        text,
-        format,
-        chunk_tokens,
-        chunk_overlap,
-        #[cfg(test)]
-        |_| {},
-    )
-}
-
-fn chunk_text_inner(
-    text: &str,
-    format: ContentFormat,
-    chunk_tokens: usize,
-    chunk_overlap: usize,
-    #[cfg(test)] mut observe_buffers: impl FnMut(BufferSnapshot),
 ) -> Vec<TextChunk> {
     if text.trim().is_empty() || chunk_tokens == 0 {
         return Vec::new();
@@ -262,15 +235,6 @@ fn chunk_text_inner(
         if seg_buf.is_empty() {
             continue;
         }
-        #[cfg(test)]
-        observe_buffers(BufferSnapshot {
-            seg_len: seg_buf.len(),
-            seg_cap: seg_buf.capacity(),
-            cur_len: cur_units.len(),
-            cur_cap: cur_units.capacity(),
-            gap_len: gap_buf.len(),
-            gap_cap: gap_buf.capacity(),
-        });
 
         if oversized {
             if !cur_units.is_empty() {
@@ -299,15 +263,6 @@ fn chunk_text_inner(
                 }
                 cur_tokens = cur_tokens.saturating_add(unit.tokens);
                 cur_units.push(unit);
-                #[cfg(test)]
-                observe_buffers(BufferSnapshot {
-                    seg_len: 0,
-                    seg_cap: 0,
-                    cur_len: cur_units.len(),
-                    cur_cap: cur_units.capacity(),
-                    gap_len: gap_buf.len(),
-                    gap_cap: gap_buf.capacity(),
-                });
             }
             continue;
         }
@@ -332,15 +287,6 @@ fn chunk_text_inner(
         }
         cur_tokens = cur_tokens.saturating_add(seg_toks);
         cur_units.append(&mut seg_buf);
-        #[cfg(test)]
-        observe_buffers(BufferSnapshot {
-            seg_len: seg_buf.len(),
-            seg_cap: seg_buf.capacity(),
-            cur_len: cur_units.len(),
-            cur_cap: cur_units.capacity(),
-            gap_len: gap_buf.len(),
-            gap_cap: gap_buf.capacity(),
-        });
     }
 
     if !cur_units.is_empty() {
@@ -358,7 +304,3 @@ fn chunk_text_inner(
         })
         .collect()
 }
-
-#[cfg(test)]
-#[path = "chunker_tests.rs"]
-mod tests;

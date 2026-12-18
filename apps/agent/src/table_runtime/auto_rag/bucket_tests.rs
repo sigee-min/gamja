@@ -633,11 +633,66 @@ fn maximum_size_backfill_page_fits_body_budget() {
     assert_eq!(backfill_batch_limits(MAX_AUTO_RAG_OBJECT_BYTES, 4), (1, 1));
 }
 
+type BeforeWrite = Box<dyn FnOnce() -> Result<()> + Send>;
+
+struct FaultBridge {
+    inner: Arc<crate::table_runtime::PoolDurabilityBridge>,
+    before_write: parking_lot::Mutex<Option<BeforeWrite>>,
+}
+
+impl FaultBridge {
+    fn new(runtime: &crate::table_runtime::TableRuntime) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::clone(runtime.bridge()),
+            before_write: parking_lot::Mutex::new(None),
+        })
+    }
+}
+
+impl contracts::storage::KvDurabilityPort for FaultBridge {
+    fn table_acquisitions(
+        self: Arc<Self>,
+    ) -> Result<Option<Box<dyn contracts::slab::acquisition::TableAcquisitions>>> {
+        Arc::clone(&self.inner).table_acquisitions()
+    }
+    fn read_fence(&self, scope_id: u64, key_hint: Option<&[u8]>) -> Result<()> {
+        self.inner.read_fence(scope_id, key_hint)
+    }
+    fn after_commit(&self, scope_id: u64, generation: u64) -> Result<()> {
+        self.inner.after_commit(scope_id, generation)
+    }
+    fn before_write(&self, scope_id: u64) -> Result<()> {
+        let hook = self.before_write.lock().take();
+        if let Some(hook) = hook {
+            hook()?;
+        }
+        self.inner.before_write(scope_id)
+    }
+    fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+        self.inner.commit_kv_ops(scope_id, encoded_ops)
+    }
+    fn commit_kv_ops_with_generation(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+    ) -> Result<Option<u64>> {
+        self.inner
+            .commit_kv_ops_with_generation(scope_id, encoded_ops)
+    }
+    fn commit_conditional_kv_ops(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+    ) -> Result<contracts::storage::KvCommitStatus> {
+        self.inner.commit_conditional_kv_ops(scope_id, encoded_ops)
+    }
+}
+
 #[test]
 fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fx = SingleNodeFixture::create(&dir.path().join("swap-retry.img"), 64 << 20)?;
-    let delay = super::tests::FaultBridge::new(&fx.tr);
+    let delay = FaultBridge::new(&fx.tr);
     let engine = table::engine::TableEngine::with_bridge(
         fx.owner.raw_store(),
         delay.clone(),

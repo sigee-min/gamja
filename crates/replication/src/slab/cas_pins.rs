@@ -41,10 +41,6 @@ struct BasePinState {
     sealed_for_delete: HashSet<SlabId>,
     active_deletes: HashSet<SlabId>,
     active_releases: HashMap<ContentId, usize>,
-    #[cfg(test)]
-    waiting_releasers: usize,
-    #[cfg(test)]
-    waiting_drainers: usize,
 }
 
 /// Lightweight in-memory pin table holding only `(ContentId, SlabId)` dependency pins.
@@ -64,18 +60,8 @@ impl BasePinTable {
     /// [`CasIndex::try_pin_live_bases`].
     pub(super) fn wait_slab_unpinned_and<R>(&self, slab_id: SlabId, f: impl FnOnce() -> R) -> R {
         let mut state = self.state.lock();
-        #[cfg(test)]
-        let waited = state.pinned_slabs.contains_key(&slab_id);
-        #[cfg(test)]
-        if waited {
-            state.waiting_drainers += 1;
-        }
         while state.pinned_slabs.contains_key(&slab_id) {
             self.cv.wait(&mut state);
-        }
-        #[cfg(test)]
-        if waited {
-            state.waiting_drainers -= 1;
         }
         f()
     }
@@ -117,19 +103,6 @@ impl BasePinTable {
     /// Whether an in-flight stripe or delta publication currently pins `slab_id`.
     pub(super) fn slab_pinned(&self, slab_id: SlabId) -> bool {
         self.state.lock().pinned_slabs.contains_key(&slab_id)
-    }
-
-    #[cfg(test)]
-    pub(super) fn waiting_drainers(&self) -> usize {
-        self.state.lock().waiting_drainers
-    }
-
-    #[cfg(test)]
-    pub(super) fn wait_for_release_waiters(&self, min_waiters: usize) {
-        let mut state = self.state.lock();
-        while state.waiting_releasers < min_waiters {
-            self.cv.wait(&mut state);
-        }
     }
 }
 
@@ -433,17 +406,8 @@ impl CasIndex {
         }
         let mut state = self.base_pins.state.lock();
         if cids.iter().any(|cid| state.pinned_bases.contains_key(cid)) {
-            #[cfg(test)]
-            {
-                state.waiting_releasers += 1;
-                self.base_pins.cv.notify_all();
-            }
             while cids.iter().any(|cid| state.pinned_bases.contains_key(cid)) {
                 self.base_pins.cv.wait(&mut state);
-            }
-            #[cfg(test)]
-            {
-                state.waiting_releasers -= 1;
             }
         }
         for &cid in &cids {

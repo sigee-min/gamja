@@ -611,6 +611,3 @@ impl MailSender for InMemoryMailSender {
 }
 
 mod data;
-
-#[cfg(test)]
-mod tests;

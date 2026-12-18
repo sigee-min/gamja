@@ -518,7 +518,3 @@ fn json_status(code: StatusCode, payload: serde_json::Value) -> Response<Full<By
         .body(Full::new(Bytes::from(body)))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
-
-#[cfg(test)]
-#[path = "node_tests.rs"]
-mod tests;

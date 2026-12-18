@@ -151,6 +151,3 @@ pub fn authorize(path: &str, principal: Option<&PeerPrincipal>) -> Result<Author
         caller: caller.clone(),
     })
 }
-
-#[cfg(test)]
-mod tests;

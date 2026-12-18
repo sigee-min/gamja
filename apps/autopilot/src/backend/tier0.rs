@@ -219,6 +219,3 @@ fn list_log_metadata(
         serde_json::Value::Array(events),
     )]))
 }
-
-#[cfg(test)]
-mod tests;

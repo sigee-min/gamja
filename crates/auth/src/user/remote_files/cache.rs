@@ -85,14 +85,6 @@ impl<K: Copy + Eq + Hash, V: Clone> MetadataCache<K, V> {
         self.values.write().remove(&key);
         self.slot_available.notify_all();
     }
-
-    #[cfg(test)]
-    fn callers(&self, key: K) -> usize {
-        self.flights
-            .lock()
-            .get(&key)
-            .map_or(0, |f| Arc::strong_count(f) - 1)
-    }
 }
 
 struct FlightGuard<'a, K: Copy + Eq + Hash, V> {
@@ -134,11 +126,6 @@ impl ContainerListCache {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn callers(&self) -> usize {
-        self.inner.callers(())
-    }
-
     pub fn new(kind: ContainerKind, ttl: Duration) -> Self {
         Self {
             kind,
@@ -175,11 +162,6 @@ pub(super) struct ExportInfoCache {
 }
 
 impl ExportInfoCache {
-    #[cfg(test)]
-    pub(super) fn callers(&self, dataset: DatasetId) -> usize {
-        self.inner.callers(dataset)
-    }
-
     pub(super) fn new() -> Self {
         Self {
             inner: MetadataCache::new(EXPORT_INFO_CACHE_CAP, EXPORT_INFO_CACHE_TTL),

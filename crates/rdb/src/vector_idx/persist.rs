@@ -314,15 +314,6 @@ fn scan_prefix_entries(snap: &Snapshot, prefix: &[u8]) -> RdbResult<Vec<(Vec<u8>
         .map_err(RdbError::from_model_error)
 }
 
-#[cfg(test)]
-pub(super) fn read_manifest(
-    store: &Store,
-    key: VectorIndexKey,
-) -> RdbResult<Option<VectorIndexManifest>> {
-    let snap = store.snapshot().map_err(RdbError::from_model_error)?;
-    read_manifest_at(&snap, key)
-}
-
 fn read_manifest_at(
     snap: &Snapshot,
     key: VectorIndexKey,

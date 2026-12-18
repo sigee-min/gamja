@@ -71,11 +71,6 @@ impl RetainedLogicalInventory {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    pub(super) static INVENTORY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 pub(super) fn load_inventory(
     snap: &Snapshot,
     target: &IndexTarget,
@@ -119,35 +114,11 @@ fn measure_hot_bytes(snap: &Snapshot, target: &IndexTarget) -> Result<u64> {
         keys::vec_raw_extent_index_prefix(target.table_id, target.vidx_id)?,
     ] {
         store_io::scan_snapshot_prefix(snap, &prefix, None, true, |_, v| {
-            #[cfg(test)]
-            INVENTORY_VISITS.set(INVENTORY_VISITS.get() + 1);
             bytes = bytes.saturating_add(stored_raw_or_slab_bytes(v)? as u64);
             Ok(true)
         })?;
     }
     Ok(bytes)
-}
-
-#[cfg(test)]
-pub(super) fn measure_retained_logical_inventory(
-    snap: &Snapshot,
-    target: &IndexTarget,
-    cold_manifest: Option<&ColdVectorManifest>,
-) -> Result<RetainedLogicalInventory> {
-    let hot_extent_bytes = measure_hot_bytes(snap, target)?;
-    let cold_extent_bytes = cold_manifest.map_or(0, ColdVectorManifest::total_logical_bytes);
-
-    let dir_key = keys::spfresh_dir_key(target.table_id, target.vidx_id)?;
-    let directory_bytes = match snap.get(&dir_key)? {
-        Some(raw) => stored_raw_or_slab_bytes(&raw)? as u64,
-        None => 0,
-    };
-
-    Ok(RetainedLogicalInventory {
-        hot_extent_bytes,
-        cold_extent_bytes,
-        directory_bytes,
-    })
 }
 
 #[derive(Clone, Copy)]

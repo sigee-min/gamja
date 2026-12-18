@@ -7,14 +7,8 @@
 
 mod format;
 mod sink;
-#[cfg(test)]
-mod tests;
 
-#[cfg(test)]
-pub use format::format_record;
 pub use format::{escape_json_str, format_timestamp_ms};
-#[cfg(test)]
-pub use sink::log_to;
 pub use sink::{
     LogCapture, LogEntry, current_request_id, debug, error, info, log, warn, with_request_id,
 };

@@ -204,26 +204,3 @@ pub(super) fn format_record_into(
         }
     }
 }
-
-/// Format a single structured log record (without trailing newline).
-#[cfg(test)]
-pub fn format_record(
-    format: LogFormat,
-    timestamp_ms: u64,
-    level: LogLevel,
-    component: &str,
-    message: &str,
-    fields: &[Field<'_>],
-) -> String {
-    let mut out = String::with_capacity(96 + component.len() + message.len() + fields.len() * 24);
-    format_record_into(
-        format,
-        timestamp_ms,
-        level,
-        component,
-        message,
-        fields,
-        &mut out,
-    );
-    out
-}

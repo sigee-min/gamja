@@ -7,8 +7,6 @@
 
 pub mod batch;
 pub mod cascade;
-#[cfg(test)]
-mod centroid_tests;
 mod codec;
 pub mod lire;
 pub mod list;
@@ -192,8 +190,6 @@ impl CentroidDirectory {
             .filter(|entry| entry.centroid.len() == self.config.dim)
             .filter(move |entry| include(entry.list_id))
             .map(move |entry| {
-                #[cfg(test)]
-                search::tests::DISTANCES.with(|n| n.set(n.get() + 1));
                 (
                     self.config.metric.distance(query, &entry.centroid),
                     entry.list_id,

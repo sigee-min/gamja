@@ -14,8 +14,6 @@ use super::{
 };
 use contracts::controller::{IssuedJoinToken, PeerRole};
 pub use docker::DockerComposeRunner;
-#[cfg(test)]
-pub(crate) use docker::lock_project_file;
 use model::{Error, Result};
 use serde::Serialize;
 use std::{

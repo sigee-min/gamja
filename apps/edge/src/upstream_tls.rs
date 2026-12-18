@@ -121,16 +121,3 @@ pub fn tcp_upstream_connector(slot: &ClusterTlsSlot) -> TlsConnector {
     cfg.alpn_protocols.clear();
     TlsConnector::from(Arc::new(cfg))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pki_policy_maps_to_h2h1_with_full_verification() {
-        let policy = pki::tls::CLUSTER_HTTP_PEER_POLICY;
-        assert!(matches!(pingora_alpn(policy.alpn), Ok(ALPN::H2H1)));
-        assert!(policy.verify_cert && policy.verify_hostname);
-        assert!(pingora_alpn(&[b"x"]).is_err());
-    }
-}

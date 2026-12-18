@@ -602,7 +602,3 @@ fn report_retirement_result(projection_id: &ProjectionId, result: Result<()>) {
         );
     }
 }
-
-#[cfg(test)]
-#[path = "write_tests.rs"]
-mod tests;

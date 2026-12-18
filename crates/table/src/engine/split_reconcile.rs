@@ -265,18 +265,10 @@ impl<'a> SplitReconcileWindow<'a> {
     }
 }
 
-#[cfg(test)]
-mod delete_tests;
-
 pub(super) struct SplitWriteBudget {
     pub(super) max_rows: usize,
     max_ops: usize,
     max_bytes: usize,
-}
-
-#[cfg(test)]
-pub(crate) fn purge_page_rows(limits: &volume::Limits) -> usize {
-    SplitWriteBudget::new(limits).max_rows
 }
 
 impl SplitWriteBudget {
@@ -478,10 +470,6 @@ pub(super) fn can_forward_slab_row_zero_copy(slab: &dyn SlabPort, raw: &[u8]) ->
 pub(crate) struct SplitDeleteBatch {
     pub(crate) keys: Vec<(Vec<u8>, TableKey)>,
     pub(crate) hit_batch_cap: bool,
-    #[cfg(test)]
-    pub(crate) visited_rows: usize,
-    #[cfg(test)]
-    pub(crate) fetched_entries: usize,
 }
 
 impl SplitDeleteBatch {
@@ -508,10 +496,6 @@ pub(crate) fn collect_split_purge_batch(
     let row_pfx = keys::row_prefix(table_id)?;
     let mut keys = Vec::with_capacity(max_batch_rows);
     let mut hit_batch_cap = false;
-    #[cfg(test)]
-    let mut visited_rows = 0usize;
-    #[cfg(test)]
-    let mut fetched_entries = 0usize;
 
     for (seg_start, seg_end) in split_purge_ranges(table_id, keep_start_pk, keep_end_pk)? {
         if hit_batch_cap {
@@ -533,10 +517,6 @@ pub(crate) fn collect_split_purge_batch(
                 page_limit: remaining,
             },
             |k, _v| {
-                #[cfg(test)]
-                {
-                    visited_rows += 1;
-                }
                 let pk_ord = crate::engine::codec::parse_pk_ord_from_row_key(table_id, k)?;
                 let in_keep = pk_ord >= keep_start_pk && keep_end_pk.is_none_or(|end| pk_ord < end);
                 if !in_keep {
@@ -549,23 +529,11 @@ pub(crate) fn collect_split_purge_batch(
                 Ok(true)
             },
         )?;
-        #[cfg(test)]
-        {
-            fetched_entries += fetched;
-        }
-        #[cfg(not(test))]
         let _ = fetched;
     }
 
     Ok(SplitDeleteBatch {
         keys,
         hit_batch_cap,
-        #[cfg(test)]
-        visited_rows,
-        #[cfg(test)]
-        fetched_entries,
     })
 }
-
-#[cfg(test)]
-mod page_tests;

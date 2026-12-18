@@ -27,16 +27,6 @@ impl SecretsManager {
         self.resolve_service_secret_inner(request, service_principal, || {})
     }
 
-    #[cfg(test)]
-    pub(crate) fn resolve_service_secret_between_checks(
-        &self,
-        request: ResolveServiceSecretRequest,
-        service_principal: &'static str,
-        between_checks: impl FnOnce(),
-    ) -> Result<ResolvedServiceSecret> {
-        self.resolve_service_secret_inner(request, service_principal, between_checks)
-    }
-
     fn resolve_service_secret_inner(
         &self,
         request: ResolveServiceSecretRequest,
@@ -143,25 +133,6 @@ impl SecretsManager {
         }
         let ver = self.select_version(&meta, &Value::Null, None)?;
         self.open_secret_version(&meta, &ver)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn seed_service_secret(
-        &self,
-        tenant: &str,
-        name: &str,
-        key: &[u8],
-    ) -> Result<String> {
-        let mut meta = self.new_meta(
-            tenant,
-            &crate::authz_bridge::account_for_ns(tenant),
-            DEFAULT_BRANCH,
-            name,
-        );
-        let version =
-            self.prepare_secret_version(&mut meta, key, false, None, &["AWSCURRENT".into()])?;
-        self.commit_secret_creation(&meta, Some(&version))?;
-        Ok(meta.arn)
     }
 }
 

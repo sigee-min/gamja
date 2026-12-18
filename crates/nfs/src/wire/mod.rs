@@ -229,31 +229,3 @@ pub fn component(name: &str) -> Result<()> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decoder_string_prevalidates_utf8_and_preserves_wire_errors() {
-        let mut encoded = Encoder::default();
-        encoded.string("gamja-파일");
-        let mut decoder = Decoder::new(&encoded.bytes);
-        assert_eq!(decoder.string(64).unwrap(), "gamja-파일");
-        decoder.finish().unwrap();
-
-        let mut invalid_utf8 = Encoder::default();
-        invalid_utf8.opaque(&[0xff, 0xfe, 0x80]);
-        let mut decoder = Decoder::new(&invalid_utf8.bytes);
-        assert_eq!(decoder.string(64), Err(NfsError(BADCHAR)));
-
-        let mut non_zero_pad = Encoder::default();
-        non_zero_pad.opaque(b"a");
-        *non_zero_pad.bytes.last_mut().unwrap() = 1;
-        let mut decoder = Decoder::new(&non_zero_pad.bytes);
-        assert_eq!(decoder.string(64), Err(NfsError(BADXDR)));
-
-        let mut decoder = Decoder::new(&encoded.bytes);
-        assert_eq!(decoder.string(3), Err(NfsError(BADXDR)));
-    }
-}

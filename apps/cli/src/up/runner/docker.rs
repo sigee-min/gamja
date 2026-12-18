@@ -46,14 +46,6 @@ pub struct DockerComposeRunner {
 }
 
 impl DockerComposeRunner {
-    #[cfg(test)]
-    pub(crate) fn with_docker_bin(docker_bin: PathBuf) -> Self {
-        Self {
-            docker_bin: Some(docker_bin),
-            pinned_target: OnceLock::new(),
-        }
-    }
-
     fn docker_command(&self) -> Command {
         match self.docker_bin.as_deref() {
             Some(bin) => Command::new(bin),

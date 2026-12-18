@@ -6,10 +6,6 @@ use super::{
     writer::StripeRecord,
 };
 use contracts::slab::{ContentId, ExtentPtr, ShardLoc, SlabId, SlabLoc};
-#[cfg(test)]
-use model::binary::BLAKE3_TRAILER_LEN;
-#[cfg(test)]
-use model::crypto::ct_eq;
 use model::{
     ChunkId, Error, Result,
     binary::{BinaryReader, BinaryWriter, Endian, Magic},
@@ -69,37 +65,6 @@ pub(super) enum WalOp {
     AllocationFence(SlabId),
 }
 
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct WalFrame {
-    pub(super) ops: Vec<WalOp>,
-}
-
-#[cfg(test)]
-impl WalFrame {
-    pub(super) fn encode(&self) -> Result<Vec<u8>> {
-        let mut seen = HashSet::new();
-        let mut w = BinaryWriter::with_capacity(128);
-        encode_frame_with(&mut w, &mut seen, |w, seen| {
-            w.write_u32_be(
-                u32::try_from(self.ops.len())
-                    .map_err(|_| Error::InvalidArgument("WAL op count exceeds u32".into()))?,
-            );
-            for op in &self.ops {
-                encode_wal_op(w, op, seen)?;
-            }
-            Ok(())
-        })?;
-        Ok(w.into_bytes())
-    }
-
-    pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut locations = HashMap::new();
-        let ops = decode_frame_bytes(bytes, &mut locations)?;
-        Ok(Self { ops })
-    }
-}
-
 pub(super) fn checked_op_count(count: usize) -> Result<u32> {
     u32::try_from(count)
         .map_err(|_| Error::InvalidArgument("WAL batch op count exceeds u32".into()))
@@ -128,77 +93,6 @@ pub(super) fn encode_frame_with(
     let sum = ChunkId::from_bytes(&w.as_bytes()[frame_start..]);
     w.write_bytes(&sum.0);
     Ok(())
-}
-
-#[cfg(test)]
-fn encode_wal_op(w: &mut BinaryWriter, op: &WalOp, seen: &mut HashSet<SlabId>) -> Result<()> {
-    match op {
-        WalOp::Stripe(rec) => {
-            let include_loc = seen.insert(rec.header.slab_id);
-            w.write_u8(OP_STRIPE);
-            encode_stripe_record(w, rec, include_loc)
-        }
-        WalOp::CheckpointStripe(rec) => {
-            let include_loc = seen.insert(rec.header.slab_id);
-            w.write_u8(OP_CHECKPOINT_STRIPE);
-            encode_stripe_record(w, rec, include_loc)
-        }
-        WalOp::CommitLive(ptr, refs) => encode_commit_live(w, ptr, *refs),
-        WalOp::Pin(cid, count) => {
-            encode_pin(w, *cid, *count);
-            Ok(())
-        }
-        WalOp::Release(ptr) => encode_ptr_op(w, OP_RELEASE, ptr),
-        WalOp::RetireSlab(slab_id) => {
-            w.write_u8(OP_RETIRE_SLAB);
-            w.write_u64_be(slab_id.0);
-            Ok(())
-        }
-        WalOp::Relocated(old_ptr, new_ptr) => {
-            w.write_u8(OP_RELOCATED);
-            encode_len_ptr(w, old_ptr)?;
-            encode_len_ptr(w, new_ptr)
-        }
-        WalOp::RestoreLive(ptr, rc) => {
-            encode_ptr_op(w, OP_RESTORE_LIVE, ptr)?;
-            w.write_u64_be(*rc);
-            Ok(())
-        }
-        WalOp::RegisterSlabTotal(slab_id, total_bytes) => {
-            w.write_u8(OP_REGISTER_SLAB_TOTAL);
-            w.write_u64_be(slab_id.0);
-            w.write_u64_be(*total_bytes);
-            Ok(())
-        }
-        WalOp::ReleaseIdempotent(token, ptr) => {
-            w.write_u8(OP_RELEASE_IDEMPOTENT);
-            w.write_bytes(token);
-            encode_len_ptr(w, ptr)
-        }
-        WalOp::Acquisition(token, ptr) => encode_acquisition(w, token, ptr),
-        WalOp::Settlement(token, item) => {
-            encode_settlement(w, token, item);
-            Ok(())
-        }
-        WalOp::ReleaseToken(token) => {
-            encode_release_token(w, token);
-            Ok(())
-        }
-        WalOp::PendingDeleteSlab(loc) => encode_pending_delete_slab(w, loc),
-        WalOp::CompleteDeleteSlab(slab_id) => {
-            encode_complete_delete_slab(w, *slab_id);
-            Ok(())
-        }
-        WalOp::CheckpointBegin => {
-            w.write_u8(OP_CHECKPOINT_BEGIN);
-            Ok(())
-        }
-        WalOp::ReserveSlab(loc) => encode_slab_loc_op(w, OP_RESERVE_SLAB, loc),
-        WalOp::AllocationFence(id) => {
-            encode_allocation_fence(w, *id);
-            Ok(())
-        }
-    }
 }
 
 pub(super) fn encode_pending_delete_slab(w: &mut BinaryWriter, loc: &SlabLoc) -> Result<()> {
@@ -578,35 +472,3 @@ pub(super) fn decode_wal_ops(
     r.finish()?;
     Ok(ops)
 }
-
-#[cfg(test)]
-fn decode_frame_bytes(
-    bytes: &[u8],
-    locations: &mut HashMap<SlabId, Arc<SlabLoc>>,
-) -> Result<Vec<WalOp>> {
-    if bytes.len() < WAL_HEADER_BYTES + BLAKE3_TRAILER_LEN {
-        return Err(Error::Corruption("truncated MetaWal frame".into()));
-    }
-    if bytes[..8] != Magic::SlabMetaWal.as_8() {
-        return Err(Error::Corruption("invalid MetaWal magic header".into()));
-    }
-    let payload_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-    if payload_len == 0
-        || payload_len > MAX_WAL_FRAME_BYTES
-        || bytes.len() != WAL_HEADER_BYTES + payload_len + BLAKE3_TRAILER_LEN
-    {
-        return Err(Error::Corruption("invalid MetaWal frame length".into()));
-    }
-    let split = WAL_HEADER_BYTES + payload_len;
-    let (signed, tag) = bytes.split_at(split);
-    let expected = ChunkId::from_bytes(signed);
-    if !ct_eq(tag, &expected.0) {
-        return Err(Error::Corruption(
-            "MetaWal frame failed BLAKE3 integrity check".into(),
-        ));
-    }
-    decode_wal_ops(&signed[WAL_HEADER_BYTES..], locations)
-}
-
-#[cfg(test)]
-mod tests;

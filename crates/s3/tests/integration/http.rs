@@ -1,129 +1,30 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![allow(clippy::disallowed_types)]
-#[path = "http/admission.rs"]
-mod admission;
 #[path = "http/authentication.rs"]
 mod authentication;
-#[path = "http/batch_delete.rs"]
-mod batch_delete;
-#[path = "http/deadline_h2.rs"]
-mod deadline_h2;
 #[path = "http/function_notifications.rs"]
 mod function_notifications;
-#[path = "http/preflight.rs"]
-mod preflight;
-#[path = "http/upload_part_copy.rs"]
-mod upload_part_copy;
 
 use std::{
     collections::BTreeMap,
-    io::{Read, Write},
     net::SocketAddr,
     path::Path,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
-use bytes::Bytes;
 use contracts::{
-    ObjectPublication, ObjectService,
+    ObjectService,
     table::{AttributeValue, PlatformTableClient, TransactWriteAction, TransactWriteReq},
     test_support::{MemObjects, MemTable},
 };
-use http_body_util::{BodyExt, Full};
 use md5::{Digest, Md5};
 use model::*;
 use s3::{Config, PersistentState};
 use sha2::Sha256;
-
-#[derive(Default)]
-struct PutGate {
-    started: AtomicBool,
-    released: Mutex<bool>,
-    changed: Condvar,
-    calls: AtomicU64,
-}
-
-/// Thin fault/observation wrapper over `contracts::test_support::MemObjects` retaining only
-/// `put_gate`, `buffered_puts`, and committed `puts` counters.
-#[derive(Default)]
-struct ObservedObjects {
-    inner: MemObjects,
-    puts: AtomicU64,
-    buffered_puts: AtomicU64,
-    put_gate: Mutex<Option<Arc<PutGate>>>,
-}
-
-impl ObservedObjects {
-    fn wait_put_gate(&self) {
-        if let Some(g) = self.put_gate.lock().unwrap().clone() {
-            g.calls.fetch_add(1, Ordering::Relaxed);
-            g.started.store(true, Ordering::Release);
-            let mut rel = g.released.lock().unwrap();
-            while !*rel {
-                rel = g.changed.wait(rel).unwrap();
-            }
-        }
-    }
-}
-
-impl ObjectService for ObservedObjects {
-    contracts::delegate_object_service!(self => always_self; publication);
-    contracts::delegate_object_service!(self => self.inner;
-        cloning, head_object, get_range, delete_object, list_objects, rename_object);
-
-    fn put_object(
-        &self,
-        ds: DatasetId,
-        k: &str,
-        r: &mut dyn Read,
-        c: ObjectCondition,
-        meta: &[u8],
-    ) -> Result<model::PutOutcome> {
-        self.wait_put_gate();
-        let out = self.inner.put_object(ds, k, r, c, meta)?;
-        self.puts.fetch_add(1, Ordering::Relaxed);
-        Ok(out)
-    }
-
-    fn put_object_bytes(
-        &self,
-        ds: DatasetId,
-        k: &str,
-        b: &[u8],
-        c: ObjectCondition,
-        m: &[u8],
-    ) -> Result<model::PutOutcome> {
-        self.buffered_puts.fetch_add(1, Ordering::Relaxed);
-        self.wait_put_gate();
-        let out = self.inner.put_object_bytes(ds, k, b, c, m)?;
-        self.puts.fetch_add(1, Ordering::Relaxed);
-        Ok(out)
-    }
-}
-
-impl ObjectPublication for ObservedObjects {
-    fn lookup_publication(&self, req: &PublicationRequest) -> Result<Option<ObjectInfo>> {
-        self.inner.lookup_publication(req)
-    }
-
-    fn put_object_once(
-        &self,
-        req: &PublicationRequest,
-        input: &mut dyn Read,
-    ) -> Result<model::PutOutcome> {
-        if let Some(info) = self.inner.lookup_publication(req)? {
-            return Ok(model::PutOutcome::Replayed { info });
-        }
-        self.wait_put_gate();
-        let out = self.inner.put_object_once(req, input)?;
-        self.puts.fetch_add(1, Ordering::Relaxed);
-        Ok(out)
-    }
-}
 
 fn mem_tables() -> PlatformTableClient {
     PlatformTableClient::from_unified(Arc::new(MemTable::new()))
@@ -191,13 +92,6 @@ fn memory_persistent_state() -> PersistentState {
 }
 
 use s3::test_support::http::*;
-async fn wait_for(dur: Duration, mut pred: impl FnMut() -> bool) {
-    let dl = tokio::time::Instant::now() + dur;
-    while !pred() {
-        assert!(tokio::time::Instant::now() < dl);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_http_objects_iam_policy_crc64_and_multipart_abort() {

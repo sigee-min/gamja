@@ -13,9 +13,6 @@ use contracts::table::{
 use model::{Error, Result};
 use transport::{AgentPool, ControllerClient, TableClient};
 
-#[cfg(test)]
-mod tests;
-
 // The largest compact TableKey JSON has two strings filled with six-byte
 // \u0000 escapes. Binary arrays need at most four bytes per input byte plus
 // delimiters, and number strings are shorter and need no escapes.

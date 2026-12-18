@@ -10,8 +10,6 @@
 
 mod exec;
 mod retention;
-#[cfg(test)]
-mod tests;
 
 use super::dataset::{
     ResolvedDataset, SCHEDULED_SNAPSHOT_SEALED_BY, resolve_target_datasets, scheduled_principal_id,
@@ -138,16 +136,6 @@ impl AgentSnapshotRuntime {
             schedules: ArcSwap::from_pointee(Vec::new()),
             counters: SnapshotCounters::default(),
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn new_with_directory(
-        router: Arc<MicroStoreRouter>,
-        pool_runtime: Arc<pool::approval::Runtime>,
-        catalog: Arc<dyn Directory>,
-        objects: Arc<dyn ObjectService>,
-    ) -> Self {
-        Self::from_directory(router, pool_runtime, catalog, objects)
     }
 
     pub fn stats(&self) -> SnapshotSchedulerStats {

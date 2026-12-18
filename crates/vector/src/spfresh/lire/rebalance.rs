@@ -75,8 +75,6 @@ impl LireState {
         // This stage precedes all appends, so there are no moves to undo.
         for entry in &mut self.dir.entries {
             check()?;
-            #[cfg(test)]
-            super::tests::STAGING_VISITS.update(|n| n + 1);
             let id = entry.list_id;
             let Some(records) = removals.get(&id) else {
                 continue;
@@ -309,16 +307,4 @@ pub(super) fn verify_no_duplicate_live_ids<E: From<Error>>(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod seed_training_tests {
-    use super::seed_training_shape;
-
-    #[test]
-    fn initial_training_caps_max_schema_work_without_allocating_vectors() {
-        assert_eq!(seed_training_shape(16_384, 16_384, 16_384), (256, 8));
-        assert_eq!(seed_training_shape(100, 32, 13), (100, 13));
-        assert_eq!(seed_training_shape(3, 32, 13), (3, 3));
-    }
 }

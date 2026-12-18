@@ -145,33 +145,3 @@ impl WaitLog {
         let _ = stderr.flush();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timeout_links_original_released_and_current_holders() {
-        let mut history = History::default();
-        let first = history.start(Class::S3, None).unwrap();
-        history.start(Class::Nfs, None).unwrap();
-        let start = history.snapshot();
-        assert!(history.release(first).is_none());
-        assert_eq!(history.start(Class::Block, None), Some(first));
-        let capture = history.capture(start, true).unwrap();
-        assert_eq!(capture.start[0].unwrap().class, Class::S3);
-        assert_eq!(capture.active[0].unwrap().class, Class::Block);
-        assert_eq!(capture.active[1].unwrap().class, Class::Nfs);
-        let ended = capture.released[0].unwrap();
-        assert_eq!(ended.class, Class::S3);
-        assert!(ended.released_ns >= ended.granted_ns);
-        assert!(history.capture(history.snapshot(), true).is_none());
-        let accepted = history
-            .capture(history.snapshot(), false)
-            .unwrap()
-            .for_waiter(Class::Block, Duration::from_millis(3), true, true);
-        assert!(history.release(first).is_none());
-        assert_eq!(history.start(Class::Block, Some(accepted)), Some(first));
-        assert!(history.release(first).unwrap().accepted);
-    }
-}

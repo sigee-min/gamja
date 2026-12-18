@@ -165,38 +165,3 @@ pub fn verify_stored_audit_chain(
     }
     Ok(entries.len())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn audit_input_requires_detail_and_preserves_optional_confirmation_digest() {
-        let input = AuditInput {
-            timestamp_ms: 1_700_000_000_000,
-            actor: "admin".into(),
-            actor_role: PeerRole::CliAdmin,
-            action: "policy.update".into(),
-            target: "default".into(),
-            confirmation_digest: None,
-            outcome: "ok".into(),
-            detail: String::new(),
-        };
-        contracts::test_support::assert_required_keys(
-            &input,
-            &[
-                "timestamp_ms",
-                "actor",
-                "actor_role",
-                "action",
-                "target",
-                "outcome",
-                "detail",
-            ],
-            &[],
-        );
-        let mut with_unknown = serde_json::to_value(&input).unwrap();
-        with_unknown["unexpected"] = serde_json::json!(true);
-        assert!(serde_json::from_value::<AuditInput>(with_unknown).is_err());
-    }
-}

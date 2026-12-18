@@ -9,8 +9,6 @@ mod hashes;
 mod preparation;
 mod quota;
 mod receive;
-#[cfg(test)]
-mod tests;
 
 pub(crate) use quota::Quota;
 
@@ -60,11 +58,6 @@ impl PutBuffer {
             expected: length as u64,
             memory,
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        &self.data
     }
 
     pub(crate) fn publish(

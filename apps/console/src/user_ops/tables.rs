@@ -15,8 +15,6 @@ use crate::{
 use contracts::branch::AsOfPoint;
 use model::{Error, Result};
 use serde_json::Value;
-#[cfg(test)]
-use std::collections::BTreeMap;
 use transport::{AgentPool, ControllerClient};
 
 impl UserOpsService {
@@ -173,11 +171,6 @@ impl UserOpsService {
                 delete_table_item(pool, ctrl, &name, req)
             })
             .await?)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
-        self.catalogs.owners.load_table_owners()
     }
 
     pub(crate) fn save_table_owner(&self, table: &str, owner: &str) -> Result<()> {

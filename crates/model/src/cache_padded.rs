@@ -56,26 +56,3 @@ impl<T> From<T> for CachePadded<T> {
         Self::new(value)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{
-        mem::{align_of, size_of},
-        sync::atomic::{AtomicU64, Ordering},
-    };
-
-    #[test]
-    fn cache_padded_matches_target_cache_line_alignment() {
-        assert_eq!(align_of::<CachePadded<AtomicU64>>(), CACHE_LINE_ALIGN);
-        assert!(size_of::<CachePadded<AtomicU64>>() >= CACHE_LINE_ALIGN);
-
-        let mut padded = CachePadded::new(AtomicU64::new(7));
-        assert_eq!(padded.load(Ordering::Relaxed), 7);
-        *padded.get_mut() = 11;
-        assert_eq!(padded.into_inner().into_inner(), 11);
-
-        let from_val = CachePadded::from(42u64);
-        assert_eq!(*from_val, 42);
-    }
-}

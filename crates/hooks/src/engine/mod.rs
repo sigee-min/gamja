@@ -9,8 +9,6 @@ mod filter;
 mod pending;
 mod state;
 pub use pending::DeliveryProgress;
-#[cfg(test)]
-mod tests;
 
 pub use config::{DEFAULT_MAX_DEDUP_ENTRIES, HookDispatchReport, HookDispatcherConfig};
 pub use filter::wildcard_match;

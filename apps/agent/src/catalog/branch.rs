@@ -1,7 +1,5 @@
 //! Pool `BranchStore`/`BranchOverlayView` bridge and `BranchObjectRouter` for `apps/agent`.
 
-#[cfg(test)]
-use super::branch_router::destination_tests::{BACKEND, DECODE};
 use contracts::{
     ObjectService,
     branch::{AsOfPoint, BranchId, BranchSelector},
@@ -124,8 +122,6 @@ impl ShardedBranchBackend {
         dataset: DatasetId,
         shard: Arc<MicroStoreShard>,
     ) -> Result<Arc<BranchedObjectService>> {
-        #[cfg(test)]
-        BACKEND.set(BACKEND.get() + 1);
         shard.branch_store().check_dataset_history(dataset)?;
         let mut guard = self.shards.lock();
         if let Some(existing) = guard.get(&shard.shard_id) {
@@ -157,8 +153,6 @@ struct BranchKey<'a> {
 
 impl<'a> ObjectKey<'a> {
     fn parse(raw: &'a str) -> Result<Self> {
-        #[cfg(test)]
-        DECODE.set(DECODE.get() + 1);
         Ok(match decode_branch_object_key(raw)? {
             None => Self::Plain(raw),
             Some((selector, inner)) => Self::Branch(BranchKey {

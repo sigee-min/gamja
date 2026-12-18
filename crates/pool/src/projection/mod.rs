@@ -9,11 +9,6 @@ mod overlay;
 mod read;
 mod tree_builder;
 
-#[cfg(test)]
-mod concurrency_tests;
-#[cfg(test)]
-mod tests;
-
 pub use catalog::ProjectionStore;
 pub(crate) use catalog::is_confirmed_reclaimed_entry;
 pub use gc_roots::visit_projection_live_receipts;

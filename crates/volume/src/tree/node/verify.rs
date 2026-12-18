@@ -58,8 +58,6 @@ pub(crate) fn verify_branch_structure(
     page: &[u8; crate::PAGE_BYTES],
     header: Header,
 ) -> Result<BranchDirectory> {
-    #[cfg(test)]
-    BRANCH_STRUCT_CHECKS.with(|c| c.set(c.get() + 1));
     if header.kind != codec::BRANCH
         || header.level == 0
         || usize::from(header.level) >= MAX_DEPTH
@@ -144,14 +142,4 @@ pub(crate) fn verify_leaf_structure(
     }
     decoder.finish()?;
     Ok(all_inline)
-}
-
-#[cfg(test)]
-std::thread_local! {
-    static BRANCH_STRUCT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn branch_structure_checks() -> usize {
-    BRANCH_STRUCT_CHECKS.with(std::cell::Cell::get)
 }
