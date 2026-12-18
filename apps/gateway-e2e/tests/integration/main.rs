@@ -9,6 +9,7 @@ mod console_auth_e2e;
 mod console_e2e;
 mod data_gateways;
 mod enrolled;
+mod idp_directory_bootstrap;
 mod native;
 mod platform_table_ids;
 mod portal;

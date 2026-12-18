@@ -266,7 +266,9 @@ async fn activate_cluster_vault(
     let client = Arc::new(pool.pooled_platform_table());
     let ensure_client = Arc::clone(&client);
     let ids = tokio::task::spawn_blocking(move || {
-        ensure_vault_tables(ensure_client.as_ref(), ensure_client.as_ref())
+        let ids = ensure_vault_tables(ensure_client.as_ref(), ensure_client.as_ref())?;
+        auth::scim::ensure_scim_lookup_index_ready(ensure_client.as_ref(), ids.idp_directory)?;
+        Ok::<_, model::Error>(ids)
     })
     .await
     .map_err(|_| model::Error::ResourceExhausted("id-vault table ensure task failed".into()))??;
@@ -388,6 +390,7 @@ async fn converge_cluster_loop(
     // nominal interval) so security-state freshness is preserved while peers desynchronize.
     let mut schedule = model::JitterSchedule::new_default(DEFAULT_SECURITY_SYNC_INTERVAL);
     let mut wait = Duration::ZERO;
+    let mut sync_warn_limiter = PeriodicSyncWarnLimiter::new(SECURITY_SYNC_WARN_INTERVAL);
     loop {
         tokio::select! {
             _ = stop.changed() => {
@@ -400,15 +403,84 @@ async fn converge_cluster_loop(
                 let p = pool.clone();
                 let a = Arc::clone(&authority);
                 let t = Arc::clone(&tracker);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = sync_authority_security_state(&t, &p, &a, |records| {
+                let outcome = tokio::task::spawn_blocking(move || {
+                    sync_authority_security_state(&t, &p, &a, |records| {
                         a.replace_quarantine_list(records)
-                    });
+                    })
                 })
                 .await;
+                sync_warn_limiter.observe(tokio::time::Instant::now(), outcome);
             }
         }
     }
+}
+
+const SECURITY_SYNC_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+struct PeriodicSyncWarnLimiter {
+    min_interval: Duration,
+    last_warned: Option<tokio::time::Instant>,
+    suppressed: u64,
+}
+
+impl PeriodicSyncWarnLimiter {
+    const fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_warned: None,
+            suppressed: 0,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        now: tokio::time::Instant,
+        outcome: std::result::Result<
+            (gateway_kit::security::SecuritySyncStatus, Result<()>),
+            tokio::task::JoinError,
+        >,
+    ) {
+        let (quarantine, revocation, authz_epoch, category) = match outcome {
+            Ok((status, Ok(()))) if status.all_ok() => {
+                self.last_warned = None;
+                self.suppressed = 0;
+                return;
+            }
+            Ok((status, res)) => (
+                component_status(status.quarantine_ok),
+                component_status(status.revocation_ok),
+                component_status(status.authz_epoch_ok),
+                res.err().map_or("partial_failure", |err| err.kind().code()),
+            ),
+            Err(_) => ("unknown", "unknown", "unknown", "worker_failed"),
+        };
+
+        if let Some(last) = self.last_warned
+            && now.saturating_duration_since(last) < self.min_interval
+        {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return;
+        }
+
+        let suppressed = self.suppressed;
+        self.last_warned = Some(now);
+        self.suppressed = 0;
+        model::log::warn(
+            "gamja-id",
+            "periodic security sync failed; freshness not advanced",
+            &[
+                model::log::Field::display("quarantine", &quarantine),
+                model::log::Field::display("revocation", &revocation),
+                model::log::Field::display("authz_epoch", &authz_epoch),
+                model::log::Field::display("category", &category),
+                model::log::Field::display("suppressed", &suppressed),
+            ],
+        );
+    }
+}
+
+const fn component_status(ok: bool) -> &'static str {
+    if ok { "ok" } else { "failed" }
 }
 
 /// Structured warning for one failed cold-boot converge attempt (retried after `backoff`), so a

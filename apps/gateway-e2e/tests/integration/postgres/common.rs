@@ -4,10 +4,7 @@
 
 use auth::{
     Authority,
-    authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
-    sigv4::{SIGV4_ALGORITHM, derive_signing_key, sha256_hex},
-    static_key::CreateStaticKeyRequest,
-    sts::assume::AssumeRoleRequest,
+    authz::{ActorAuthority, UpsertNamespaceInput},
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::{BufMut, BytesMut};
@@ -15,8 +12,6 @@ use contracts::{controller::PeerRole, sqs::SqsPort};
 use gamja_agent::{AgentConfig, AgentNode};
 use gamja_gateway::rdb::{PgTlsMode, PgTlsSettings, RdbGatewayConfig, RdbGatewayNode};
 use gateway_kit::http::test_support::ClusterTestPki;
-use hmac::{Hmac, KeyInit, Mac};
-use model::{encoding::uri_encode, time::format_amz_date};
 use pki::now_secs;
 use rustls::{
     ClientConfig, RootCertStore,
@@ -35,9 +30,6 @@ use transport::{
     AgentEndpoint, AgentPool, AgentPoolConfig, BootstrapSettings, bootstrap::write_pki_files_atomic,
 };
 use volume::Limits;
-
-type HmacSha256 = Hmac<Sha256>;
-const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 pub struct LiveRdbStack {
     pub _dir: TempDir,
@@ -464,119 +456,23 @@ impl LiveRdbStack {
     }
 }
 
-/// Mint an `AKIA...` static IAM key with a custom inline policy JSON.
-pub async fn mint_akia_key(
-    authority: &Authority,
-    name: &str,
-    policy_json: &str,
-) -> (String, String) {
-    let created = authority
-        .create_static_key_as_root(CreateStaticKeyRequest {
-            name: name.into(),
-            description: "e2e test key".into(),
-            namespace: Some("root".into()),
-            role_arn: None,
-            policy_json: Some(policy_json.into()),
-            expires_at: None,
-        })
-        .await
-        .unwrap();
-    (
-        created.access_key,
-        created.secret_access_key.expose_secret().to_owned(),
-    )
-}
+pub use crate::common::auth_helpers::mint_akia_key_root as mint_akia_key;
 
-/// Create an IAM role with `policy_json` and assume it via STS to mint real `ASIA...` credentials.
 pub async fn mint_asia_sts_creds(
     authority: &Authority,
     role_name: &str,
     policy_json: &str,
 ) -> (String, String, String) {
-    let role_arn = format!("arn:gamja:iam::root:role/{role_name}");
-    let policy_name = format!("{role_name}-pol");
-    let _ = authority.authz_store().upsert_namespace(
-        &ActorAuthority::root(),
-        UpsertNamespaceInput {
-            namespace: "root".into(),
-            display_name: None,
-            description: None,
-            boundary_policy_json: None,
-        },
-    );
-    let _ = authority
-        .authz_store()
-        .upsert_policy(
-            &ActorAuthority::root(),
-            UpsertPolicyInput {
-                namespace: "root".into(),
-                name: policy_name.clone(),
-                description: None,
-                policy_json: policy_json.into(),
-            },
-        )
-        .unwrap();
-    let trust = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}"#;
-    let _ = authority
-        .authz_store()
-        .upsert_role(
-            &ActorAuthority::root(),
-            UpsertRoleInput {
-                namespace: "root".into(),
-                name: role_name.into(),
-                description: None,
-                trust_policy_json: trust.into(),
-                attached_policies: vec![policy_name],
-                inline_policy_json: None,
-                permission_boundary: None,
-                max_session_secs: 3600,
-                allow_console_admin: false,
-                enabled: true,
-            },
-        )
-        .unwrap();
-    authority.authorizer().invalidate_cache();
-
-    let caller_policy = format!(
-        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"{role_arn}"}}]}}"#
-    );
-    let (caller_ak, _) =
-        mint_akia_key(authority, &format!("{role_name}-caller"), &caller_policy).await;
-    let caller_session = authority
-        .signing_session(&caller_ak)
-        .await
-        .unwrap()
-        .unwrap();
-    let assumed = authority
-        .assume_role_with_session(
-            &caller_ak,
-            &caller_session,
-            AssumeRoleRequest {
-                role_arn: &role_arn,
-                role_session_name: "rdb-e2e-session",
-                duration_seconds: Some(900),
-                policy_json: None,
-                external_id: None,
-                tags: &[],
-                transitive_tag_keys: &[],
-                source_identity: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(assumed.credentials.access_key_id.starts_with("ASIA"));
-    (
-        assumed.credentials.access_key_id,
-        assumed
-            .credentials
-            .secret_access_key
-            .expose_secret()
-            .to_owned(),
-        assumed.credentials.session_token,
+    crate::common::auth_helpers::mint_asia_sts_creds_in_ns(
+        authority,
+        "root",
+        role_name,
+        policy_json,
+        "rdb-e2e-session",
     )
+    .await
 }
 
-/// Generate an official AWS `aws rds generate-db-auth-token` presigned SigV4 token (`rds-db:connect`).
 #[allow(clippy::too_many_arguments)]
 pub fn generate_rds_auth_token(
     host_port: &str,
@@ -588,74 +484,27 @@ pub fn generate_rds_auth_token(
     epoch_secs: u64,
     expires_secs: u64,
 ) -> String {
-    let amz_date = format_amz_date(epoch_secs);
-    let short_date = &amz_date[..8];
-    let scope = format!("{short_date}/{region}/rds-db/aws4_request");
-    let credential = format!("{access_key}/{scope}");
-    let expires_s = expires_secs.to_string();
-
-    let mut pairs = vec![
-        (uri_encode(b"Action"), uri_encode(b"connect")),
-        (uri_encode(b"DBUser"), uri_encode(db_user.as_bytes())),
-        (
-            uri_encode(b"X-Amz-Algorithm"),
-            uri_encode(SIGV4_ALGORITHM.as_bytes()),
-        ),
-        (
-            uri_encode(b"X-Amz-Credential"),
-            uri_encode(credential.as_bytes()),
-        ),
-        (uri_encode(b"X-Amz-Date"), uri_encode(amz_date.as_bytes())),
-        (
-            uri_encode(b"X-Amz-Expires"),
-            uri_encode(expires_s.as_bytes()),
-        ),
-        (uri_encode(b"X-Amz-SignedHeaders"), uri_encode(b"host")),
-    ];
-    if let Some(tok) = session_token {
-        pairs.push((
-            uri_encode(b"X-Amz-Security-Token"),
-            uri_encode(tok.as_bytes()),
-        ));
-    }
-    pairs.sort();
-    let canonical_qs = pairs
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&");
-    let canonical_req = format!(
-        "GET\n/\n{canonical_qs}\nhost:{}\n\nhost\n{EMPTY_SHA256}",
-        host_port.to_ascii_lowercase()
-    );
-    let string_to_sign = format!(
-        "{SIGV4_ALGORITHM}\n{amz_date}\n{scope}\n{}",
-        sha256_hex(canonical_req.as_bytes())
-    );
-    let k_signing = derive_signing_key(secret_key, short_date, region, "rds-db");
-    let sig = model::hex::encode(&hmac256(&*k_signing, string_to_sign.as_bytes()));
-    format!("{host_port}/?{canonical_qs}&X-Amz-Signature={sig}")
+    crate::common::auth_helpers::presign_connect_token(
+        "",
+        host_port,
+        region,
+        "rds-db",
+        "DBUser",
+        db_user,
+        access_key,
+        secret_key,
+        session_token,
+        epoch_secs,
+        expires_secs,
+    )
 }
 
 fn hmac256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut mac = HmacSha256::new_from_slice(key).unwrap();
-    mac.update(msg);
-    mac.finalize().into_bytes().into()
+    model::crypto::hmac_sha256(key, msg)
 }
 
 fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let mut msg = Vec::with_capacity(salt.len() + 4);
-    msg.extend_from_slice(salt);
-    msg.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac256(password, &msg);
-    let mut out = u;
-    for _ in 1..iterations {
-        u = hmac256(password, &u);
-        for (a, b) in out.iter_mut().zip(u.iter()) {
-            *a ^= *b;
-        }
-    }
-    out
+    model::crypto::pbkdf2_hmac_sha256(password, salt, iterations)
 }
 
 /// Pure-Rust PostgreSQL v3 (`pgwire`) test client over plain TCP or TLS.

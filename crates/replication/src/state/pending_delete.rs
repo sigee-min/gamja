@@ -30,6 +30,7 @@ pub(crate) struct PendingDeletePage {
     pub(crate) reached_pass_end: bool,
     /// Actual store rows visited to build this page and (when requested) capture `pass_tail`.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) rows_visited: usize,
 }
 

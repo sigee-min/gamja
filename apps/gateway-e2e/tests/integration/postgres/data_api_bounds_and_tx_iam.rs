@@ -47,18 +47,18 @@ use zeroize::Zeroizing;
 use contracts::test_support::NoopRdbPort;
 const DATA_CLUSTER: &str = "arn:aws:rds:us-east-1:000000000000:cluster:default";
 const DATA_SECRET: &str = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rdb/postgres";
+const FULL_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#;
+const NO_ROLLBACK_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:BeginTransaction","rds-data:ExecuteStatement","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#;
 
 #[tokio::test]
 async fn data_api_tx_ownership_and_denied_rollback_isolation() {
     let stack = LiveRdbStack::data_api(1, DATA_SECRET).await;
     let authority = stack.authority();
 
-    let full_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#;
-    let no_rollback_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:BeginTransaction","rds-data:ExecuteStatement","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#;
-    let (alice_ak, alice_sk) = mint_akia_key(&authority, "rdb-tx-alice", full_policy).await;
-    let (bob_ak, bob_sk) = mint_akia_key(&authority, "rdb-tx-bob", full_policy).await;
+    let (alice_ak, alice_sk) = mint_akia_key(&authority, "rdb-tx-alice", FULL_POLICY).await;
+    let (bob_ak, bob_sk) = mint_akia_key(&authority, "rdb-tx-bob", FULL_POLICY).await;
     let (no_rb_ak, no_rb_sk) =
-        mint_akia_key(&authority, "rdb-live-no-rb", no_rollback_policy).await;
+        mint_akia_key(&authority, "rdb-live-no-rb", NO_ROLLBACK_POLICY).await;
 
     // 1. Cross-caller AKIA TX token rejection.
     let alice = DataApiClient::new(
@@ -93,7 +93,7 @@ async fn data_api_tx_ownership_and_denied_rollback_isolation() {
                 namespace: "root".into(),
                 name: policy_name.into(),
                 description: None,
-                policy_json: full_policy.into(),
+                policy_json: FULL_POLICY.into(),
             },
         )
         .unwrap();
@@ -265,13 +265,10 @@ async fn assert_transaction_owner(
     assert_eq!(st, 200, "{case} begin: {begin}");
     let id = begin["transactionId"].as_str().unwrap();
     assert!(id.starts_with("tx-"), "{case}");
-    let mut ctx = json!({"resourceArn": owner.resource_arn, "secretArn": owner.secret_arn, "transactionId": id});
-    let mut execute = ctx.clone();
-    execute["database"] = json!(owner.database);
-    execute["sql"] = json!("SELECT 1");
+    let ctx = tx_body(owner.secret_arn, id);
+    let execute = exec_body(owner.secret_arn, id);
     let mut batch = execute.clone();
     batch["parameterSets"] = json!([[]]);
-    ctx.as_object_mut().unwrap().remove("database");
     for (path, body) in [
         ("/Execute", &execute),
         ("/BatchExecute", &batch),
@@ -291,6 +288,93 @@ async fn assert_transaction_owner(
     }
 }
 
+fn begin_body(secret: &str) -> serde_json::Value {
+    json!({"resourceArn": DATA_CLUSTER, "secretArn": secret, "database": "postgres"})
+}
+
+fn tx_body(secret: &str, tx: &str) -> serde_json::Value {
+    json!({"resourceArn": DATA_CLUSTER, "secretArn": secret, "transactionId": tx})
+}
+
+fn exec_body(secret: &str, tx: &str) -> serde_json::Value {
+    json!({"resourceArn": DATA_CLUSTER, "secretArn": secret, "database": "postgres", "transactionId": tx, "sql": "SELECT 1"})
+}
+
+fn signed_data_api_request(
+    path: &str,
+    body_json: &serde_json::Value,
+    access_key: &str,
+    secret_key: &str,
+) -> Request<Full<Bytes>> {
+    let body = serde_json::to_vec(body_json).unwrap();
+    common::data_request(
+        path,
+        &body,
+        "127.0.0.1:8086",
+        access_key,
+        secret_key,
+        &[],
+        now_secs(),
+    )
+    .header(header::CONTENT_LENGTH, body.len())
+    .body(Full::new(Bytes::from(body)))
+    .unwrap()
+}
+
+async fn send_app(
+    app: &Arc<RdsDataApiApp>,
+    path: &str,
+    body: &serde_json::Value,
+    ak: &str,
+    sk: &str,
+) -> http::Response<Full<Bytes>> {
+    Arc::clone(app)
+        .handle_http_body(signed_data_api_request(path, body, ak, sk))
+        .await
+}
+
+async fn read_json_body(resp: http::Response<Full<Bytes>>) -> serde_json::Value {
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn begin_app_tx(app: &Arc<RdsDataApiApp>, secret: &str, ak: &str, sk: &str) -> String {
+    let r = send_app(app, "/BeginTransaction", &begin_body(secret), ak, sk).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    read_json_body(r).await["transactionId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn assert_access_denied(resp: &http::Response<Full<Bytes>>, ctx: &str) {
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{ctx}");
+    assert_eq!(
+        resp.headers()
+            .get("x-amzn-errortype")
+            .and_then(|v| v.to_str().ok()),
+        Some("AccessDeniedException"),
+        "{ctx}"
+    );
+}
+
+fn test_data_api_options(
+    tx_token_key: [u8; 32],
+    limits: PlaneIsolationLimits,
+    max_inflight_body_bytes: usize,
+    request_timeout: Duration,
+) -> DataApiOptions {
+    DataApiOptions {
+        cluster: "default".into(),
+        tx_token_key: Zeroizing::new(tx_token_key),
+        plane: PlaneIsolation::new(limits).unwrap(),
+        max_body_bytes: 64 * 1024,
+        max_inflight_body_bytes,
+        body_read_timeout: Duration::from_secs(5),
+        request_timeout,
+    }
+}
+
 struct FailingSecretResolver {
     calls: AtomicUsize,
 }
@@ -300,9 +384,7 @@ impl SecretResolver for FailingSecretResolver {
         &'a self,
         secret_arn: &'a str,
         _creds: &'a SecretLookupCreds,
-    ) -> Pin<
-        Box<dyn Future<Output = std::result::Result<ResolvedDbSecret, DataApiError>> + Send + 'a>,
-    > {
+    ) -> Pin<Box<dyn Future<Output = Result<ResolvedDbSecret, DataApiError>> + Send + 'a>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let err = if secret_arn.ends_with(":secret:missing") {
             DataApiError::not_found("secret does not exist")
@@ -311,384 +393,6 @@ impl SecretResolver for FailingSecretResolver {
         };
         Box::pin(async move { Err(err) })
     }
-}
-
-fn signed_data_api_request(
-    path: &str,
-    body_json: &serde_json::Value,
-    access_key: &str,
-    secret_key: &str,
-) -> Request<Full<Bytes>> {
-    signed_request(path, body_json, access_key, secret_key, None, now_secs())
-}
-fn signed_request(
-    path: &str,
-    body_json: &serde_json::Value,
-    access_key: &str,
-    secret_key: &str,
-    stack_header: Option<&str>,
-    signed_at: u64,
-) -> Request<Full<Bytes>> {
-    let body = serde_json::to_vec(body_json).unwrap();
-    let extra = stack_header.map(|value| (contracts::headers::STACK_MUTATION, value));
-    common::data_request(
-        path,
-        &body,
-        "127.0.0.1:8086",
-        access_key,
-        secret_key,
-        extra.as_slice(),
-        signed_at,
-    )
-    .header(header::CONTENT_LENGTH, body.len())
-    .body(Full::new(Bytes::from(body)))
-    .unwrap()
-}
-
-#[tokio::test]
-async fn data_api_tx_ownership_secret_order_bounded_slots_and_deferred_cancellation() {
-    let stack = LiveRdbStack::start().await;
-    let authority = stack.authority();
-    let full_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#;
-    let (alice_ak, alice_sk) = mint_akia_key(&authority, "rdb-order-alice", full_policy).await;
-    let (bob_ak, bob_sk) = mint_akia_key(&authority, "rdb-order-bob", full_policy).await;
-    let (owner_ak, owner_sk) =
-        mint_akia_key(&authority, "rdb-rb-deny-owner", NO_ROLLBACK_POLICY).await;
-    let (other_ak, other_sk) =
-        mint_akia_key(&authority, "rdb-rb-deny-other", NO_ROLLBACK_POLICY).await;
-    authority.authorizer().record_security_sync();
-
-    let send_app = async |app: &Arc<RdsDataApiApp>,
-                          path: &str,
-                          body: &serde_json::Value,
-                          ak: &str,
-                          sk: &str| {
-        Arc::clone(app)
-            .handle_http_body(signed_data_api_request(path, body, ak, sk))
-            .await
-    };
-    let rb_body = |secret: &str, tx: &str| json!({"resourceArn": DATA_CLUSTER, "secretArn": secret, "transactionId": tx});
-    let exec_body = |secret: &str, tx: &str| json!({"resourceArn": DATA_CLUSTER, "secretArn": secret, "database": "postgres", "transactionId": tx, "sql": "SELECT 1"});
-    let begin_body = |secret: &str| json!({"resourceArn": DATA_CLUSTER, "secretArn": secret, "database": "postgres"});
-
-    // 1. TX token ownership is checked before secret resolution.
-    {
-        let alice_session = authority.signing_session(&alice_ak).await.unwrap().unwrap();
-        let p = alice_session.authz_principal().unwrap();
-        let tx_key = [0x55u8; 32];
-        let alice_tx = encode_tx_token(
-            &tx_key,
-            &StatelessTxToken {
-                tx_id: RdbTxId(42),
-                resource_arn: contracts::authz::parse_arn(DATA_CLUSTER)
-                    .unwrap()
-                    .to_gamja_arn(),
-                database: "postgres".into(),
-                schema: "public".into(),
-                user: "postgres".into(),
-                caller_principal: p.userid().to_owned(),
-                caller_namespace: p.namespace().to_owned(),
-            },
-        )
-        .unwrap();
-        let resolver = Arc::new(FailingSecretResolver {
-            calls: AtomicUsize::new(0),
-        });
-        let app = RdsDataApiApp::new(
-            Arc::new(NoopRdbPort),
-            Arc::new(RdsDataVerifier::new(
-                "us-east-1",
-                300,
-                Some(authority.clone()),
-            )),
-            Some(resolver.clone()),
-            DataApiOptions {
-                cluster: "default".into(),
-                tx_token_key: Zeroizing::new(tx_key),
-                plane: PlaneIsolation::new(PlaneIsolationLimits::default()).unwrap(),
-                max_body_bytes: 64 * 1024,
-                max_inflight_body_bytes: 128 * 1024,
-                body_read_timeout: Duration::from_secs(5),
-                request_timeout: Duration::from_secs(5),
-            },
-        );
-        let missing = "arn:aws:secretsmanager:us-east-1:000000000000:secret:missing";
-        let malformed = "arn:aws:secretsmanager:us-east-1:000000000000:secret:malformed";
-        for secret in [missing, malformed] {
-            let ex = exec_body(secret, &alice_tx);
-            let mut batch = ex.clone();
-            batch["parameterSets"] = json!([[]]);
-            for (path, body) in [("/Execute", &ex), ("/BatchExecute", &batch)] {
-                let resp = send_app(&app, path, body, &bob_ak, &bob_sk).await;
-                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path} {secret}");
-                assert_eq!(
-                    resp.headers()
-                        .get("x-amzn-errortype")
-                        .and_then(|v| v.to_str().ok()),
-                    Some("AccessDeniedException")
-                );
-            }
-        }
-        assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
-        let owner_resp = send_app(
-            &app,
-            "/Execute",
-            &exec_body(missing, &alice_tx),
-            &alice_ak,
-            &alice_sk,
-        )
-        .await;
-        assert_eq!(
-            (owner_resp.status(), resolver.calls.load(Ordering::SeqCst)),
-            (StatusCode::NOT_FOUND, 1)
-        );
-    }
-
-    // 2. Denied rollback aborts owner tx only, releases bounded slot, and works while control plane is full.
-    let secret = "arn:aws:secretsmanager:us-east-1:000000000000:secret:app-db";
-    {
-        let backend = Arc::new(BoundedSlotRdbPort::new(1));
-        let app = bounded_slot_app(authority.clone(), Arc::clone(&backend) as Arc<dyn RdbPort>);
-        let begin_one = async |ak: &str, sk: &str| {
-            let r = send_app(&app, "/BeginTransaction", &begin_body(secret), ak, sk).await;
-            assert_eq!(r.status(), StatusCode::OK);
-            let id = read_json_body(r).await["transactionId"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            assert_eq!(backend.active_len(), 1);
-            id
-        };
-        let tx_1 = begin_one(&owner_ak, &owner_sk).await;
-        assert_eq!(
-            send_app(
-                &app,
-                "/BeginTransaction",
-                &begin_body(secret),
-                &owner_ak,
-                &owner_sk
-            )
-            .await
-            .status(),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
-        let deny = send_app(
-            &app,
-            "/RollbackTransaction",
-            &rb_body(secret, &tx_1),
-            &owner_ak,
-            &owner_sk,
-        )
-        .await;
-        assert_eq!(
-            (
-                deny.status(),
-                deny.headers()
-                    .get("x-amzn-errortype")
-                    .and_then(|v| v.to_str().ok())
-            ),
-            (StatusCode::FORBIDDEN, Some("AccessDeniedException"))
-        );
-        assert_eq!((backend.rollback_calls(), backend.active_len()), (1, 0));
-        let stale = send_app(
-            &app,
-            "/Execute",
-            &exec_body(secret, &tx_1),
-            &owner_ak,
-            &owner_sk,
-        )
-        .await;
-        assert_eq!(stale.status(), StatusCode::BAD_REQUEST);
-        assert!(
-            read_json_body(stale).await["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("is not active")
-        );
-
-        let tx_2 = begin_one(&owner_ak, &owner_sk).await;
-        for (ak, sk, tx) in [
-            (other_ak.as_str(), other_sk.as_str(), tx_2.as_str()),
-            (owner_ak.as_str(), "wrong-secret-key", tx_2.as_str()),
-            (owner_ak.as_str(), owner_sk.as_str(), "tx-does-not-exist"),
-        ] {
-            let r = send_app(&app, "/RollbackTransaction", &rb_body(secret, tx), ak, sk).await;
-            assert_eq!(
-                (r.status(), backend.rollback_calls(), backend.active_len()),
-                (StatusCode::FORBIDDEN, 1, 1)
-            );
-        }
-        assert_eq!(
-            send_app(
-                &app,
-                "/Execute",
-                &exec_body(secret, &tx_2),
-                &owner_ak,
-                &owner_sk
-            )
-            .await
-            .status(),
-            StatusCode::OK
-        );
-
-        let control = app.plane().snapshot().control;
-        let permits: Vec<_> = (0..control.capacity)
-            .map(|_| {
-                app.plane()
-                    .try_acquire_post_auth(PlaneClass::Control)
-                    .unwrap()
-            })
-            .collect();
-        let cleanup_done = backend.rollback_done.notified();
-        let resp = tokio::time::timeout(
-            Duration::from_secs(5),
-            send_app(
-                &app,
-                "/RollbackTransaction",
-                &rb_body(secret, &tx_2),
-                &owner_ak,
-                &owner_sk,
-            ),
-        )
-        .await
-        .expect("denial while control full");
-        assert_eq!(
-            (
-                resp.status(),
-                resp.headers()
-                    .get("x-amzn-errortype")
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-            ),
-            (StatusCode::FORBIDDEN, "AccessDeniedException")
-        );
-        assert_eq!(
-            app.plane().snapshot().control.rejected_concurrency_total,
-            control.rejected_concurrency_total + 1
-        );
-        tokio::time::timeout(Duration::from_secs(5), cleanup_done)
-            .await
-            .expect("cleanup while control full");
-        assert_eq!((backend.rollback_calls(), backend.active_len()), (2, 0));
-        drop(permits);
-
-        let tx_3 = begin_one(&alice_ak, &alice_sk).await;
-        let ok_rb = send_app(
-            &app,
-            "/RollbackTransaction",
-            &rb_body(secret, &tx_3),
-            &alice_ak,
-            &alice_sk,
-        )
-        .await;
-        assert_eq!(
-            (
-                ok_rb.status(),
-                &read_json_body(ok_rb).await["transactionStatus"],
-                backend.active_len()
-            ),
-            (StatusCode::OK, &json!("Rollback Complete"), 0)
-        );
-    }
-
-    // 3. Deferred owner rollback releases slot even after request cancellation.
-    {
-        let backend = Arc::new(BoundedSlotRdbPort {
-            first_rollback_gate: Some(Notify::new()),
-            ..BoundedSlotRdbPort::new(2)
-        });
-        let app = bounded_slot_app(authority, Arc::clone(&backend) as Arc<dyn RdbPort>);
-        let mut rbs = Vec::new();
-        for _ in 0..2 {
-            let begin = send_app(
-                &app,
-                "/BeginTransaction",
-                &begin_body(secret),
-                &owner_ak,
-                &owner_sk,
-            )
-            .await;
-            assert_eq!(begin.status(), StatusCode::OK);
-            let id = read_json_body(begin).await["transactionId"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            rbs.push(signed_data_api_request(
-                "/RollbackTransaction",
-                &rb_body(secret, &id),
-                &owner_ak,
-                &owner_sk,
-            ));
-        }
-        assert_eq!(backend.active_len(), 2);
-        let control = app.plane().snapshot().control;
-        let permits: Vec<_> = (0..control.capacity)
-            .map(|_| {
-                app.plane()
-                    .try_acquire_post_auth(PlaneClass::Control)
-                    .unwrap()
-            })
-            .collect();
-        let (second, first) = (rbs.pop().unwrap(), rbs.pop().unwrap());
-        let first_deny = tokio::time::timeout(
-            Duration::from_secs(5),
-            Arc::clone(&app).handle_http_body(first),
-        )
-        .await
-        .expect("first deferred");
-        assert_eq!(
-            (
-                first_deny.status(),
-                first_deny
-                    .headers()
-                    .get("x-amzn-errortype")
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-            ),
-            (StatusCode::FORBIDDEN, "AccessDeniedException")
-        );
-        let mut waiting = Box::pin(Arc::clone(&app).handle_http_body(second));
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            std::future::poll_fn(|cx| {
-                assert!(waiting.as_mut().poll(cx).is_pending());
-                if app.plane().snapshot().control.rejected_concurrency_total
-                    == control.rejected_concurrency_total + 2
-                {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            }),
-        )
-        .await
-        .expect("second owner queued");
-        assert_eq!((backend.rollback_calls(), backend.active_len()), (1, 2));
-        drop(waiting);
-        let reserved_after_cancel = app.body_budget().in_use();
-        backend.first_rollback_gate.as_ref().unwrap().notify_one();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let done = backend.rollback_done.notified();
-                if backend.active_len() == 0 {
-                    break;
-                }
-                done.await;
-            }
-        })
-        .await
-        .expect("deferred rollbacks released");
-        assert!(
-            backend.rollback_calls() == 2
-                && reserved_after_cancel > 0
-                && app.body_budget().in_use() == 0
-        );
-        drop(permits);
-    }
-
-    stack.shutdown().await;
 }
 
 struct BoundedSlotRdbPort {
@@ -701,14 +405,14 @@ struct BoundedSlotRdbPort {
 }
 
 impl BoundedSlotRdbPort {
-    fn new(max_slots: usize) -> Self {
+    fn new(max_slots: usize, gated: bool) -> Self {
         Self {
             max_slots,
             next_tx_id: AtomicU64::new(1),
             active: Mutex::new(BTreeSet::new()),
             rollback_calls: AtomicUsize::new(0),
             rollback_done: Notify::new(),
-            first_rollback_gate: None,
+            first_rollback_gate: gated.then(Notify::new),
         }
     }
 
@@ -841,11 +545,6 @@ impl RdbPort for BoundedSlotRdbPort {
     }
 }
 
-async fn read_json_body(resp: http::Response<Full<Bytes>>) -> serde_json::Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    serde_json::from_slice(&bytes).unwrap()
-}
-
 fn bounded_slot_app(
     authority: Arc<auth::Authority>,
     backend: Arc<dyn RdbPort>,
@@ -854,21 +553,288 @@ fn bounded_slot_app(
         backend,
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(authority))),
         Some(Arc::new(StubSecretResolver::fixed("app", "pw"))),
-        DataApiOptions {
-            cluster: "default".into(),
-            tx_token_key: Zeroizing::new([0x66u8; 32]),
-            plane: PlaneIsolation::new(PlaneIsolationLimits::default_for_max_active(8)).unwrap(),
-            max_body_bytes: 64 * 1024,
-            max_inflight_body_bytes: 128 * 1024,
-            body_read_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(5),
-        },
+        test_data_api_options(
+            [0x66u8; 32],
+            PlaneIsolationLimits::default_for_max_active(8),
+            128 * 1024,
+            Duration::from_secs(5),
+        ),
     )
 }
 
-const NO_ROLLBACK_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:BeginTransaction","rds-data:ExecuteStatement","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#;
+#[tokio::test]
+async fn data_api_tx_ownership_secret_order_bounded_slots_and_deferred_cancellation() {
+    let stack = LiveRdbStack::start().await;
+    let authority = stack.authority();
+    let (alice_ak, alice_sk) = mint_akia_key(&authority, "rdb-order-alice", FULL_POLICY).await;
+    let (bob_ak, bob_sk) = mint_akia_key(&authority, "rdb-order-bob", FULL_POLICY).await;
+    let (owner_ak, owner_sk) =
+        mint_akia_key(&authority, "rdb-rb-deny-owner", NO_ROLLBACK_POLICY).await;
+    let (other_ak, other_sk) =
+        mint_akia_key(&authority, "rdb-rb-deny-other", NO_ROLLBACK_POLICY).await;
+    authority.authorizer().record_security_sync();
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // 1. TX token ownership is checked before secret resolution.
+    {
+        let alice_session = authority.signing_session(&alice_ak).await.unwrap().unwrap();
+        let p = alice_session.authz_principal().unwrap();
+        let tx_key = [0x55u8; 32];
+        let alice_tx = encode_tx_token(
+            &tx_key,
+            &StatelessTxToken {
+                tx_id: RdbTxId(42),
+                resource_arn: contracts::authz::parse_arn(DATA_CLUSTER)
+                    .unwrap()
+                    .to_gamja_arn(),
+                database: "postgres".into(),
+                schema: "public".into(),
+                user: "postgres".into(),
+                caller_principal: p.userid().to_owned(),
+                caller_namespace: p.namespace().to_owned(),
+            },
+        )
+        .unwrap();
+        let resolver = Arc::new(FailingSecretResolver {
+            calls: AtomicUsize::new(0),
+        });
+        let app = RdsDataApiApp::new(
+            Arc::new(NoopRdbPort),
+            Arc::new(RdsDataVerifier::new(
+                "us-east-1",
+                300,
+                Some(authority.clone()),
+            )),
+            Some(resolver.clone()),
+            test_data_api_options(
+                tx_key,
+                PlaneIsolationLimits::default(),
+                128 * 1024,
+                Duration::from_secs(5),
+            ),
+        );
+        let missing = "arn:aws:secretsmanager:us-east-1:000000000000:secret:missing";
+        let malformed = "arn:aws:secretsmanager:us-east-1:000000000000:secret:malformed";
+        for secret in [missing, malformed] {
+            let ex = exec_body(secret, &alice_tx);
+            let mut batch = ex.clone();
+            batch["parameterSets"] = json!([[]]);
+            for (path, body) in [("/Execute", &ex), ("/BatchExecute", &batch)] {
+                let resp = send_app(&app, path, body, &bob_ak, &bob_sk).await;
+                assert_access_denied(&resp, &format!("{path} {secret}"));
+            }
+        }
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
+        let owner_resp = send_app(
+            &app,
+            "/Execute",
+            &exec_body(missing, &alice_tx),
+            &alice_ak,
+            &alice_sk,
+        )
+        .await;
+        assert_eq!(
+            (owner_resp.status(), resolver.calls.load(Ordering::SeqCst)),
+            (StatusCode::NOT_FOUND, 1)
+        );
+    }
+
+    // 2. Denied rollback aborts owner tx only, releases bounded slot, and works while control plane is full.
+    let secret = "arn:aws:secretsmanager:us-east-1:000000000000:secret:app-db";
+    {
+        let backend = Arc::new(BoundedSlotRdbPort::new(1, false));
+        let app = bounded_slot_app(authority.clone(), Arc::clone(&backend) as Arc<dyn RdbPort>);
+        let tx_1 = begin_app_tx(&app, secret, &owner_ak, &owner_sk).await;
+        assert_eq!(backend.active_len(), 1);
+        assert_eq!(
+            send_app(
+                &app,
+                "/BeginTransaction",
+                &begin_body(secret),
+                &owner_ak,
+                &owner_sk
+            )
+            .await
+            .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let deny = send_app(
+            &app,
+            "/RollbackTransaction",
+            &tx_body(secret, &tx_1),
+            &owner_ak,
+            &owner_sk,
+        )
+        .await;
+        assert_access_denied(&deny, "denied owner rollback");
+        assert_eq!((backend.rollback_calls(), backend.active_len()), (1, 0));
+        let stale = send_app(
+            &app,
+            "/Execute",
+            &exec_body(secret, &tx_1),
+            &owner_ak,
+            &owner_sk,
+        )
+        .await;
+        assert_eq!(stale.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            read_json_body(stale).await["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("is not active")
+        );
+
+        let tx_2 = begin_app_tx(&app, secret, &owner_ak, &owner_sk).await;
+        assert_eq!(backend.active_len(), 1);
+        for (ak, sk, tx) in [
+            (other_ak.as_str(), other_sk.as_str(), tx_2.as_str()),
+            (owner_ak.as_str(), "wrong-secret-key", tx_2.as_str()),
+            (owner_ak.as_str(), owner_sk.as_str(), "tx-does-not-exist"),
+        ] {
+            let r = send_app(&app, "/RollbackTransaction", &tx_body(secret, tx), ak, sk).await;
+            assert_eq!(
+                (r.status(), backend.rollback_calls(), backend.active_len()),
+                (StatusCode::FORBIDDEN, 1, 1)
+            );
+        }
+        assert_eq!(
+            send_app(
+                &app,
+                "/Execute",
+                &exec_body(secret, &tx_2),
+                &owner_ak,
+                &owner_sk
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+
+        let control = app.plane().snapshot().control;
+        let permits: Vec<_> = (0..control.capacity)
+            .map(|_| {
+                app.plane()
+                    .try_acquire_post_auth(PlaneClass::Control)
+                    .unwrap()
+            })
+            .collect();
+        let cleanup_done = backend.rollback_done.notified();
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_app(
+                &app,
+                "/RollbackTransaction",
+                &tx_body(secret, &tx_2),
+                &owner_ak,
+                &owner_sk,
+            ),
+        )
+        .await
+        .expect("denial while control full");
+        assert_access_denied(&resp, "denial while control full");
+        assert_eq!(
+            app.plane().snapshot().control.rejected_concurrency_total,
+            control.rejected_concurrency_total + 1
+        );
+        tokio::time::timeout(Duration::from_secs(5), cleanup_done)
+            .await
+            .expect("cleanup while control full");
+        assert_eq!((backend.rollback_calls(), backend.active_len()), (2, 0));
+        drop(permits);
+
+        let tx_3 = begin_app_tx(&app, secret, &alice_ak, &alice_sk).await;
+        assert_eq!(backend.active_len(), 1);
+        let ok_rb = send_app(
+            &app,
+            "/RollbackTransaction",
+            &tx_body(secret, &tx_3),
+            &alice_ak,
+            &alice_sk,
+        )
+        .await;
+        assert_eq!(
+            (
+                ok_rb.status(),
+                &read_json_body(ok_rb).await["transactionStatus"],
+                backend.active_len()
+            ),
+            (StatusCode::OK, &json!("Rollback Complete"), 0)
+        );
+    }
+
+    // 3. Deferred owner rollback releases slot even after request cancellation.
+    {
+        let backend = Arc::new(BoundedSlotRdbPort::new(2, true));
+        let app = bounded_slot_app(authority, Arc::clone(&backend) as Arc<dyn RdbPort>);
+        let mut rbs = Vec::new();
+        for _ in 0..2 {
+            let id = begin_app_tx(&app, secret, &owner_ak, &owner_sk).await;
+            rbs.push(signed_data_api_request(
+                "/RollbackTransaction",
+                &tx_body(secret, &id),
+                &owner_ak,
+                &owner_sk,
+            ));
+        }
+        assert_eq!(backend.active_len(), 2);
+        let control = app.plane().snapshot().control;
+        let permits: Vec<_> = (0..control.capacity)
+            .map(|_| {
+                app.plane()
+                    .try_acquire_post_auth(PlaneClass::Control)
+                    .unwrap()
+            })
+            .collect();
+        let (second, first) = (rbs.pop().unwrap(), rbs.pop().unwrap());
+        let first_deny = tokio::time::timeout(
+            Duration::from_secs(5),
+            Arc::clone(&app).handle_http_body(first),
+        )
+        .await
+        .expect("first deferred");
+        assert_access_denied(&first_deny, "first deferred rollback");
+        let mut waiting = Box::pin(Arc::clone(&app).handle_http_body(second));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                assert!(waiting.as_mut().poll(cx).is_pending());
+                if app.plane().snapshot().control.rejected_concurrency_total
+                    == control.rejected_concurrency_total + 2
+                {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .expect("second owner queued");
+        assert_eq!((backend.rollback_calls(), backend.active_len()), (1, 2));
+        drop(waiting);
+        let reserved_after_cancel = app.body_budget().in_use();
+        backend.first_rollback_gate.as_ref().unwrap().notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let done = backend.rollback_done.notified();
+                if backend.active_len() == 0 {
+                    break;
+                }
+                done.await;
+            }
+        })
+        .await
+        .expect("deferred rollbacks released");
+        assert!(
+            backend.rollback_calls() == 2
+                && reserved_after_cancel > 0
+                && app.body_budget().in_use() == 0
+        );
+        drop(permits);
+    }
+
+    stack.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
     Box::pin(catalog_fixture(false)).await;
 }
@@ -954,7 +920,12 @@ async fn catalog_fixture(drivers: bool) {
     let clock = Arc::new(CatalogClock(AtomicU64::new(now_secs() * 1000 + 999)));
     let stack = LiveRdbStack::start_with_clock(None, 4, None, None, clock.clone()).await;
     let authority = stack.authority();
-    let (ak,sk)=mint_akia_key(&authority,"publisher",r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#).await;
+    let (ak, sk) = mint_akia_key(
+        &authority,
+        "publisher",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#,
+    )
+    .await;
     authority.authorizer().record_security_sync();
     stack.sync_gw_authz();
     let mut pg = stack.connect_postgres_iam("postgres").await;
@@ -1003,15 +974,12 @@ async fn catalog_fixture(drivers: bool) {
         Arc::new(NoopRdbPort),
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(verifier)).with_stack_pool(pool)),
         Some(vault.clone()),
-        DataApiOptions {
-            cluster: "default".into(),
-            tx_token_key: Zeroizing::new([0x44; 32]),
-            plane: PlaneIsolation::new(PlaneIsolationLimits::default()).unwrap(),
-            max_body_bytes: 65536,
-            max_inflight_body_bytes: 65536,
-            body_read_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(10),
-        },
+        test_data_api_options(
+            [0x44; 32],
+            PlaneIsolationLimits::default(),
+            65536,
+            Duration::from_secs(10),
+        ),
     );
     if drivers {
         stack_catalog_lifecycle(&stack, app, vault.version.clone()).await;
@@ -1070,37 +1038,25 @@ async fn catalog_fixture(drivers: bool) {
         let body = json!({"adminSecretArn":ADMIN,"plan":plan});
         let bytes = serde_json::to_vec(&body).unwrap();
         c.payload = model::ChunkId::from_bytes(&bytes).0;
-        let response = app
-            .clone()
-            .handle_http_body(signed_request(
-                "/Execute",
-                &body,
-                &ak,
-                &sk,
-                Some(&c.encode(&bytes).unwrap()),
-                clock.now_secs(),
-            ))
-            .await;
+        let encoded = c.encode(&bytes).unwrap();
+        let req = common::data_request(
+            "/Execute",
+            &bytes,
+            "127.0.0.1:8086",
+            &ak,
+            &sk,
+            &[(contracts::headers::STACK_MUTATION, encoded.as_str())],
+            clock.now_secs(),
+        )
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .body(Full::new(Bytes::from(bytes)))
+        .unwrap();
+        let response = app.clone().handle_http_body(req).await;
         let code = response.status();
         let out = read_json_body(response).await;
-        for forbidden in ["private-login", "catalog-admin", "SCRAM-SHA-256"] {
-            assert!(!out.to_string().contains(forbidden));
-        }
+        assert_no_catalog_secrets(out.to_string().as_bytes());
         assert_eq!(code, status, "{out}");
         out
-    };
-    let login = async |pw: &str| {
-        common::PgTestClient::connect_tls(
-            stack.gw.pg_addr(),
-            &stack.ca_pem,
-            &stack.edge_cert_pem,
-            &stack.edge_key_pem,
-            "app",
-            "postgres",
-            Some(pw),
-        )
-        .await
-        .is_ok()
     };
     let plan = |n| json!({"type":"role","login":true,"memberOf":{},"password":{"passwordSecretArn":ROLE,"versionId":format!("version-{n}")}});
     let mut unsupported = c.clone();
@@ -1130,7 +1086,7 @@ async fn catalog_fixture(drivers: bool) {
     member["memberOf"] = json!({"postgres":"forged"});
     send(c.clone(), member, StatusCode::FORBIDDEN).await;
     let created = send(c.clone(), plan(1), StatusCode::OK).await;
-    assert!(login("private-login-1").await);
+    assert!(pg_app_login(&stack, "private-login-1").await);
     let mut observe = c.clone();
     observe.action = Action::Recover;
     observe.operation_id = "cd".repeat(32);
@@ -1151,10 +1107,10 @@ async fn catalog_fixture(drivers: bool) {
     c.expected_revision = Some(1);
     c.operation_id = "ef".repeat(32);
     send(c.clone(), plan(1), StatusCode::BAD_REQUEST).await;
-    assert!(login("private-login-1").await);
+    assert!(pg_app_login(&stack, "private-login-1").await);
     send(c.clone(), plan(2), StatusCode::OK).await;
-    assert!(!login("private-login-1").await);
-    assert!(login("private-login-2").await);
+    assert!(!pg_app_login(&stack, "private-login-1").await);
+    assert!(pg_app_login(&stack, "private-login-2").await);
     let state = send(observe.clone(), read.clone(), StatusCode::OK).await;
     assert_eq!(state["applied"]["versionId"], "version-2");
     assert_eq!(state["revision"], 2);
@@ -1203,7 +1159,7 @@ async fn catalog_fixture(drivers: bool) {
     send(c.clone(), plan(2), StatusCode::BAD_REQUEST).await;
     c.expected_revision = Some(5);
     send(c.clone(), plan(2), StatusCode::OK).await;
-    assert!(login("private-login-2").await);
+    assert!(pg_app_login(&stack, "private-login-2").await);
     c.action = Action::Delete(created["incarnation"].as_str().unwrap().into());
     c.expected_revision = Some(6);
     c.operation_id = "aa".repeat(32);
@@ -1212,7 +1168,7 @@ async fn catalog_fixture(drivers: bool) {
     assert!(
         state["incarnation"].is_null() && state["revision"].is_null() && state["applied"].is_null()
     );
-    assert!(!login("private-login-2").await);
+    assert!(!pg_app_login(&stack, "private-login-2").await);
 
     let mut pg = stack.connect_postgres_iam("shop").await;
     for sql in [

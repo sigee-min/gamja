@@ -1,4 +1,3 @@
-use crate::engine::TableEngine;
 use branch::{
     codec::encode_branch_ref,
     keys::{HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, branch_meta_key},
@@ -6,9 +5,8 @@ use branch::{
 use contracts::{
     branch::{BranchId, BranchRef, BranchScope, BranchStatus},
     table::{
-        AttributeType, Item, KeyAttribute, KeyScalar, KeySchema, ProvisionedThroughput, PutItemReq,
-        ReturnValues, TableBranchContext, TableId, TableKey, TablePort, TableSchema,
-        VectorQueryReq,
+        AttributeType, KeyAttribute, KeyScalar, KeySchema, ProvisionedThroughput,
+        TableBranchContext, TableId, TableKey, TableSchema,
     },
 };
 use model::Result;
@@ -19,12 +17,6 @@ pub fn temp_store(name: &str, size_bytes: u64) -> Result<(tempfile::TempDir, Arc
     let dir = tempfile::tempdir()?;
     let group = Group::create_image(dir.path().join(name), size_bytes)?;
     Ok((dir, Arc::new(Store::new(group, Limits::default())?)))
-}
-
-pub fn temp_engine(name: &str) -> Result<(tempfile::TempDir, Arc<Store>, TableEngine)> {
-    let (dir, store) = temp_store(name, 32 << 20)?;
-    let engine = TableEngine::new_for_test(Arc::clone(&store));
-    Ok((dir, store, engine))
 }
 
 pub fn simple_schema(id: TableId, name: &str, pk_name: &str, with_sk: bool) -> TableSchema {
@@ -61,37 +53,6 @@ pub fn tkey(pk: &str, sk: Option<i64>) -> TableKey {
     TableKey {
         pk: KeyScalar::String(pk.to_owned()),
         sk: sk.map(|n| KeyScalar::Number(n.to_string())),
-    }
-}
-
-pub fn put(engine: &TableEngine, table_id: TableId, item: Item) -> Result<()> {
-    engine.put_item(&PutItemReq {
-        table_id,
-        item,
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-    Ok(())
-}
-
-pub fn vec_req(
-    table_id: TableId,
-    index_name: &str,
-    vector: Vec<f32>,
-    top_k: usize,
-) -> VectorQueryReq {
-    VectorQueryReq {
-        table_id,
-        index_name: index_name.into(),
-        partition_key: None,
-        vector,
-        top_k,
-        nprobe: None,
-        oversample: None,
-        filter: None,
-        consistent_read: false,
-        include_vector: false,
-        include_item: true,
     }
 }
 

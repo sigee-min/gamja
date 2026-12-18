@@ -109,13 +109,6 @@ impl Catalog {
         Ok(())
     }
 
-    /// Execute one bounded retirement step; returns `true` if a pending retirement record was advanced.
-    /// Fail the next Finalize batch commit for `dataset` (deterministic retirement fault tests).
-    #[cfg(test)]
-    pub(crate) fn fail_next_finalize_commit(&self, dataset: DatasetId) {
-        tests::arm_finalize_failure(dataset);
-    }
-
     fn list_all_retire_keys(&self) -> Result<Vec<String>> {
         let mut all = Vec::new();
         let mut after: Option<String> = None;
@@ -150,29 +143,6 @@ impl Catalog {
             RETIRE_CURSOR_KEY.to_owned(),
             key.as_bytes().to_vec(),
         )])
-    }
-
-    /// Whether the next retirement step is `RetirePhase::Finalize` (deterministic fault tests).
-    #[cfg(test)]
-    pub(crate) fn next_retire_step_is_finalize(&self) -> Result<bool> {
-        let keys = self.list_all_retire_keys()?;
-        let cursor = self.load_retire_cursor()?;
-        let ordered = order_retire_candidates(keys, cursor.as_deref());
-        let Some(key) = ordered.first() else {
-            return Ok(false);
-        };
-        let Some(bytes) = self.records.load(key)? else {
-            return Ok(false);
-        };
-        let retired: RetiredRecord = decode(&bytes)?;
-        Ok(retired.phase == RetirePhase::Finalize)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retirement_draining(&self, dataset: DatasetId) -> Result<bool> {
-        let key = RetireKind::Registry.record_key(dataset.0);
-        let bytes = self.records.load(&key)?.ok_or(Error::NotFound)?;
-        Ok(decode::<RetiredRecord>(&bytes)?.phase == RetirePhase::DrainPayload)
     }
 
     pub fn retire_step_once(&self) -> Result<bool> {
@@ -442,8 +412,6 @@ impl Catalog {
                         value: None,
                     });
                 }
-                #[cfg(test)]
-                tests::take_finalize_failure(ds)?;
                 if colocated_on_catalog_shard {
                     self.commit_retire_with_raw_deletes(changes, &[&quota_key])?;
                 } else {

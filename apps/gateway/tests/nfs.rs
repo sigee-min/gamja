@@ -534,12 +534,8 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
 }
 
 #[test]
-fn projection_mountpoint_reserves_catalog_share_name() -> Result<()> {
-    check_projection_mountpoint_collision(true)
-}
-
-#[test]
-fn projection_mountpoint_reserves_root_export_child_name() -> Result<()> {
+fn projection_mountpoint_reserves_catalog_and_root_export_names() -> Result<()> {
+    check_projection_mountpoint_collision(true)?;
     check_projection_mountpoint_collision(false)
 }
 

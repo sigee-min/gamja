@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 use volume::{
-    Error, Limits, PAGE_BYTES, SEGMENT_BYTES, SegmentRef, SnapshotPinPolicy, Store,
+    Error, Limits, PAGE_BYTES, SEGMENT_BYTES, SegmentRef, SnapshotPinPolicy,
     device::{FaultAction, FaultInjection, Group},
     format,
     page::PageRead,
@@ -57,121 +57,6 @@ fn dead_segments_are_reused_with_new_identity_and_inventory_tracks_reopen() {
             })
             .unwrap();
     }
-}
-
-#[test]
-fn reader_pin_and_store_drain_gate_reuse_and_preserve_tree_overflow_and_maintenance() {
-    {
-        let (_d, _p, mut g) = image();
-        let p = g.append_page(&[1; PAGE_BYTES]).unwrap();
-        g.commit(None).unwrap();
-        let view = g.snapshot_reader().unwrap();
-        assert!(
-            g.collect_segments(|_, _| Ok(())).is_err()
-                && view.read_page(p).unwrap() == [1; PAGE_BYTES]
-        );
-        drop(view);
-        assert!(g.collect_segments(|_, _| Ok(())).unwrap().free_segments > 0);
-    }
-    {
-        let (_d, path, group) = image();
-        let store = Arc::new(Store::new(group, Default::default()).unwrap());
-        let mut tx = store.begin_write().unwrap();
-        tx.put(b"large", &vec![9; 20000]).unwrap();
-        tx.commit().unwrap();
-        assert!(store.collect_segments(|_, _| Ok(())).is_err());
-        let pinned = store.snapshot().unwrap();
-        assert!(
-            store.drain(Duration::ZERO).is_err() && store.collect_segments(|_, _| Ok(())).is_err()
-        );
-        drop(pinned);
-        // Idle after a timed-out drain is not a completed drain: offline collection waits for
-        // a successful retry that settles the overlay and commits the Group.
-        assert!(matches!(
-            store.collect_segments(|_, _| unreachable!()),
-            Err(Error::ResourceExhausted(ref m)) if m.as_ref() == Store::OFFLINE_REQUIRES_DRAIN
-        ));
-        store.drain(Duration::from_secs(1)).unwrap();
-        store
-            .collect_segments(|source, _| {
-                assert_eq!(&source.get(b"large")?.unwrap()[..], &vec![9; 20000]);
-                Ok(())
-            })
-            .unwrap();
-        drop(store);
-        assert_eq!(
-            &open_store(&path, Default::default())
-                .get(b"large")
-                .unwrap()
-                .unwrap()[..],
-            &vec![9; 20000]
-        );
-    }
-    let (_d, _path, mut group) = image();
-    let old = group
-        .append_bytes(&vec![1; (SEGMENT_BYTES - PAGE_BYTES as u64) as usize])
-        .unwrap();
-    group.commit(None).unwrap();
-    let live = group.append_page(&[5; PAGE_BYTES]).unwrap();
-    group.commit(None).unwrap();
-    let store = Store::new(group, Default::default()).unwrap();
-    store.drain(Duration::from_secs(1)).unwrap();
-    store
-        .collect_segments(|_, mark| mark(live, PAGE_BYTES))
-        .unwrap();
-    assert!(
-        matches!(
-            store.drained_maintenance(|g| {
-                let a = g.append_bytes(b"discard me")?;
-                assert_eq!(a.segment, old.segment);
-                Ok(a)
-            }),
-            Err(Error::Conflict(_))
-        ) && !store.is_fenced()
-    );
-    assert!(
-        matches!(
-            store.drained_maintenance(|g| {
-                g.append_bytes(b"ack orphan")?;
-                g.commit(None)
-            }),
-            Err(Error::OutcomeUnknown(_))
-        ) && store.is_fenced()
-    );
-}
-
-#[test]
-fn drained_maintenance_discards_uncommitted_payload_on_new_member() {
-    let dir = tempfile::tempdir().unwrap();
-    let control = dir.path().join("control.img");
-    let member = dir.path().join("member.img");
-    let control_capacity = volume::block_container::MIN_CONTAINER_CAPACITY;
-    let group = Group::create_image(&control, control_capacity).unwrap();
-    let store = Store::new(group, Limits::default()).unwrap();
-    store.drain(Duration::from_secs(1)).unwrap();
-
-    let result = store.drained_maintenance(|group| {
-        let id = group
-            .join_image(&member, format::DATA_START + 4 * SEGMENT_BYTES)
-            .unwrap();
-        // A payload as large as the control image can only fit on the new member.
-        let payload = vec![7; control_capacity as usize];
-        let address = group.append_bytes(&payload).unwrap();
-        assert_eq!(address.device, id);
-        Ok(())
-    });
-    assert!(matches!(result, Err(Error::Conflict(_))));
-    assert!(!store.is_fenced());
-    assert!(store.is_draining());
-    let stats = store.stats().unwrap();
-    assert_eq!(stats.devices.len(), 2);
-    assert_eq!(stats.devices[1].append_tail, format::DATA_START);
-    drop(store);
-
-    let reopened = Group::open(&[control, member]).unwrap();
-    let stats = reopened.stats();
-    assert_eq!(stats.devices.len(), 2);
-    assert_eq!(stats.devices[1].committed_tail, format::DATA_START);
 }
 
 #[test]

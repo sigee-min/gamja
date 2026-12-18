@@ -128,15 +128,6 @@ impl TableEngine {
         Self::new(store, slab_port)
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_bridge_for_test(
-        store: Arc<Store>,
-        bridge: Arc<dyn KvDurabilityPort>,
-    ) -> Self {
-        let slab_port = cold_runtime::test_slab_port_for_store(&store);
-        Self::with_bridge(store, bridge, slab_port)
-    }
-
     fn with_bridge_slot(
         store: Arc<Store>,
         bridge: BridgeSlot,

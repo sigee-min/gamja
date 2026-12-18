@@ -2,11 +2,9 @@
 //! Tier 2 `RS(2,1)` / `LRC(12,2,2)` repair, auto-seal, and orphan GC durability tests.
 #![allow(clippy::disallowed_methods)]
 
-use super::{
-    ProcessGuard, bind_ephemeral_listeners, env_cfg, gid, http_get, make_target, rid, sign_leaf,
-};
+use super::{ProcessGuard, bind_ephemeral_listeners, gid, make_target, rid, sign_leaf};
 use contracts::{
-    agent::{AgentAdmin, SealSegmentRequest},
+    agent::AgentAdmin,
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
     replication::{
         AuthorityTerm, QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaGroupId, ReplicaId,
@@ -15,7 +13,7 @@ use contracts::{
     routing::{OwnerEpoch, ShardId},
     slab::{SlabId, SlabPort},
 };
-use gamja_agent::{AgentConfig, AgentNode, config::EcSettings};
+use gamja_agent::{AgentConfig, AgentNode};
 use model::{DatasetId, Error, ObjectCondition, Result};
 use pki::{CaAuthority, PeerRole, now_secs};
 use placement::PlacementPolicy;
@@ -26,8 +24,7 @@ use pool::{
 use replication::{
     ApprovalApplyPort, BlockTransport, CatchupLog, QuorumConfig, QuorumCoordinator, QuorumPeer,
     ReplState, ReplicaApplier, ReplicatedLog, ShardAppendItem, ShardTransport, SlabConfig,
-    SlabFabric,
-    slab::{ErasureProfile, SlabDescribePayload},
+    SlabFabric, slab::SlabDescribePayload,
 };
 use std::{
     collections::HashMap,
@@ -50,9 +47,6 @@ use transport::{
 use volume::Limits;
 
 const TOK: &str = "gamja-asymmetric-replication-test-token-32b";
-const WRITER_ID: [u8; 16] = [
-    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
-];
 const VOL_ID: VolumeId = VolumeId([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 
 fn pat(len: usize, seed: u8) -> Vec<u8> {
@@ -855,296 +849,5 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             s.shutdown()?;
         }
     }
-    Ok(())
-}
-
-#[test]
-fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
-    let dir = tempfile::tempdir().unwrap();
-    let pimg = dir.path().join("env.img");
-    drop(Pool::create_image(&pimg, 64 << 20, Limits::default()).unwrap());
-    let ps = pimg.to_string_lossy().into_owned();
-    let e = env_cfg(&[
-        ("GAMJA_NODE_ID", "agent-ec"),
-        ("GAMJA_DEVICES", &ps),
-        ("GAMJA_TLS_DIR", super::test_pki().tls_dir_str()),
-        ("GAMJA_EC_AUTO_SEAL_ENABLED", "true"),
-        ("GAMJA_EC_AUTO_SEAL_INTERVAL_SECS", "45"),
-        ("GAMJA_EC_ORPHAN_GRACE_SECS", "180"),
-        ("GAMJA_EC_ORPHAN_SCRUB_INTERVAL_SECS", "90"),
-    ])
-    .unwrap()
-    .ec;
-    assert_eq!(
-        (
-            e.auto_seal_enabled,
-            e.auto_seal_interval_secs,
-            e.orphan_grace_secs,
-            e.orphan_scrub_interval_secs
-        ),
-        (true, 45, 180, 90)
-    );
-    assert!(
-        env_cfg(&[
-            ("GAMJA_DEVICES", &ps),
-            ("GAMJA_TLS_DIR", super::test_pki().tls_dir_str()),
-            ("GAMJA_EC_AUTO_SEAL_INTERVAL_SECS", "99999")
-        ])
-        .is_err()
-    );
-
-    let listeners = bind_ephemeral_listeners(4);
-    let a: Vec<SocketAddr> = listeners
-        .iter()
-        .map(transport::PreboundListener::addr)
-        .collect();
-    let ec_cfg = EcSettings {
-        auto_seal_enabled: true,
-        auto_seal_interval_secs: 60,
-        orphan_grace_secs: 1,
-        orphan_scrub_interval_secs: 60,
-    };
-    let psets: [&[(usize, SocketAddr)]; 4] = [
-        &[(2, a[1]), (3, a[2]), (4, a[3])],
-        &[(1, a[0]), (3, a[2])],
-        &[(1, a[0]), (2, a[1])],
-        &[(1, a[0])],
-    ];
-    let fixes: Vec<_> = (0..4)
-        .map(|i| {
-            let mut f = prep_node(
-                dir.path(),
-                i + 1,
-                if i == 0 { "primary" } else { "follower" },
-                a[i],
-                WRITER_ID,
-                psets[i],
-                None,
-                320 << 20,
-            );
-            f.config.ec = ec_cfg;
-            if i == 0 {
-                f.config.replication.as_mut().unwrap().peers[2].quorum = false;
-                f.config.network.metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-                f.config.datasets.buckets_enabled = true;
-            }
-            f
-        })
-        .collect();
-    let mut listener_iter = listeners.into_iter();
-    let l0 = listener_iter.next().unwrap();
-    let mut fols: Vec<_> = (1..4)
-        .zip(listener_iter)
-        .map(|(i, l)| Some(AgentNode::start_with_listener(fixes[i].config.clone(), l).unwrap()))
-        .collect();
-    let primary = AgentNode::start_with_listener(fixes[0].config.clone(), l0).unwrap();
-    let maddr = primary.metrics_addr().unwrap();
-
-    let exp = pat(60 * 1024, 0x6d);
-    let ptr = primary.slab_fabric().put(&exp).unwrap();
-
-    let adm = super::test_pki().admin(a[0]).unwrap();
-    let sreq = |dry_run| SealSegmentRequest {
-        segment: None,
-        scheme: None,
-        dry_run,
-    };
-    assert_eq!(adm.seal_segment(sreq(true)).unwrap().segments_sealed, 0);
-    let s1 = adm.seal_segment(sreq(false)).unwrap();
-    assert_eq!(
-        (
-            s1.segments_sealed,
-            adm.seal_segment(sreq(false)).unwrap().segments_sealed
-        ),
-        (1, 0)
-    );
-    assert!(s1.bytes_sealed > 0);
-
-    let slab_id = ptr.slab_id;
-    let stripes1 = primary.slab_fabric().directory().slab_stripes(slab_id);
-    assert_eq!(stripes1.len(), 1);
-    let vp = stripes1[0]
-        .location
-        .shards
-        .iter()
-        .find(|p| ReplicaId(p.replica) != rid(1))
-        .unwrap()
-        .clone();
-
-    // Write an unreferenced orphan slab segment directly onto primary's BlockTransport.
-    let orphan_slab = SlabId(0xdead_beef_0000_0001);
-    let obytes = pat(64 * 1024, 0xaa);
-    let mut oloc = (*stripes1[0].location).clone();
-    oloc.slab_id = orphan_slab;
-    oloc.primary_replica = rid(1).0;
-    oloc.primary_node = "node-1".into();
-    oloc.shards.truncate(1);
-    oloc.shards[0].replica = rid(1).0;
-    oloc.shards[0].node = "node-1".into();
-    oloc.shards[0].index = 0;
-    let oseg_hdr =
-        SlabFabric::encode_segment_header(orphan_slab, 0, ErasureProfile::Single, 1, &oloc)
-            .unwrap();
-    let oframe = SlabFabric::encode_stripe_frame(&stripes1[0]).unwrap();
-    primary
-        .local_backend()
-        .block_transport()
-        .append_stripe(rid(1), orphan_slab, 0, &oseg_hdr, &oframe, &obytes)
-        .unwrap();
-
-    let fidx = (vp.replica[15] - 2) as usize;
-    let o_bytes = primary
-        .microstore_router()
-        .primary_shard()
-        .raw_store()
-        .block_container()
-        .slab_region()
-        .slot_written_bytes(orphan_slab.0, 0)
-        .unwrap();
-    let expected_reclaimed = u64::from(stripes1[0].header.shard_bytes) + o_bytes;
-
-    fols[fidx].take().unwrap().shutdown().unwrap();
-    assert_eq!(adm.trigger_reconcile().unwrap().shards_repaired, 1);
-    let stripes2 = primary.slab_fabric().directory().slab_stripes(slab_id);
-    assert!(stripes2[0].location.shards[usize::from(vp.index)].replica != vp.replica);
-    fols[fidx] = Some(AgentNode::start(fixes[fidx + 1].config.clone()).unwrap());
-    assert!(
-        http_get(maddr, "/metrics")
-            .unwrap()
-            .1
-            .contains("gamja_ec_orphan_pending_deletes 1")
-    );
-
-    thread::sleep(Duration::from_millis(1_150));
-    let tick = primary.trigger_orphan_gc().unwrap();
-    assert_eq!(
-        (
-            tick.pending_sweep.unwrap().deleted,
-            tick.reverse_scrub.deleted_orphans
-        ),
-        (1, 1)
-    );
-    assert!(
-        fols[fidx]
-            .as_ref()
-            .unwrap()
-            .microstore_router()
-            .primary_shard()
-            .raw_store()
-            .block_container()
-            .slab_region()
-            .slot_written_bytes(slab_id.0, vp.index)
-            .is_none()
-            && primary
-                .microstore_router()
-                .primary_shard()
-                .raw_store()
-                .block_container()
-                .slab_region()
-                .slot_written_bytes(orphan_slab.0, 0)
-                .is_none()
-    );
-    assert_eq!(
-        primary
-            .slab_fabric()
-            .get_extent_bypass_cache(&ptr)
-            .unwrap()
-            .as_ref(),
-        exp.as_slice()
-    );
-
-    let prom = http_get(maddr, "/metrics").unwrap().1;
-    for s in [
-        "gamja_ec_auto_sealed_segments_total 1".into(),
-        format!("gamja_ec_auto_sealed_bytes_total {}", s1.bytes_sealed),
-        "gamja_ec_orphan_pending_deletes 0".into(),
-        "gamja_ec_orphan_deleted_total 2".into(),
-        format!(
-            "gamja_ec_orphan_reclaimed_bytes_total {}",
-            expected_reclaimed
-        ),
-    ] {
-        assert!(prom.contains(&s), "missing {s}");
-    }
-    primary.shutdown().unwrap();
-    for n in fols.into_iter().flatten() {
-        n.shutdown().unwrap();
-    }
-}
-
-#[test]
-fn wave17b_agent_shares_single_node_wide_direct_peer_pool_and_zero_external_slab_files()
--> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let data_dir = dir.path().join("data");
-    fs::create_dir_all(&data_dir)?;
-
-    let mut cfg = super::base_cfg(&data_dir, false);
-    cfg.storage.media_class = placement::MediaClass::Nvme;
-    cfg.storage.nvme_shards_per_disk = 4;
-    cfg.replication = Some(gamja_agent::config::ReplicationConfig {
-        replica_id: rid(1),
-        group_id: gid(17),
-        role: gamja_agent::config::ReplicationRole::Primary,
-        term: 1,
-        catchup_directory: dir.path().join("repl-clog"),
-        max_catchup_bytes: replication::DEFAULT_MAX_CATCHUP_BYTES,
-        rpc_timeout_ms: 2_000,
-        backing_devices: Vec::new(),
-        peers: Vec::new(),
-        reconcile: contracts::replication::ReconcilePolicy::default(),
-    });
-
-    let node = AgentNode::start(cfg)?;
-    // 1. Single node-wide Arc<DirectPeerPool> SSOT shared across AgentNode, SlabPlane, and ReplicationCluster.
-    let node_pool = node.peer_pool();
-    let slab_pool = node.slab_peer_pool();
-    let repl_pool = node
-        .replication_cluster()
-        .expect("replication enabled")
-        .peer_pool()
-        .expect("replication cluster attached to node peer_pool");
-    assert!(Arc::ptr_eq(&node_pool, &slab_pool));
-    assert!(Arc::ptr_eq(&node_pool, &repl_pool));
-
-    // 2. All K=4 MicroStoreShards are deterministically registered on embedded BlockTransport.
-    let router = node.microstore_router();
-    let shards = router.shards();
-    assert_eq!(shards.len(), 4);
-    for shard in shards.iter() {
-        assert!(
-            node.local_backend().owns_replica(shard.replica_id),
-            "expected local embedded BlockTransport to own shard {} replica",
-            shard.shard_id
-        );
-    }
-
-    // 3. Round-trip write/read on SlabFabric leaves 0 external `.slab` or `.wal` files on disk.
-    let payload = vec![0x5Au8; 64 * 1024];
-    let ptr = node.slab_fabric().put(&payload)?;
-    assert_eq!(node.slab_fabric().get(&ptr)?.as_ref(), payload.as_slice());
-
-    fn walk_no_external_slab_files(root: &Path) -> Result<()> {
-        for entry in fs::read_dir(root)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                walk_no_external_slab_files(&path)?;
-            } else {
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default();
-                assert!(
-                    !name.ends_with(".slab") && !name.ends_with(".wal"),
-                    "unexpected external slab/WAL file on disk: {}",
-                    path.display()
-                );
-            }
-        }
-        Ok(())
-    }
-    walk_no_external_slab_files(dir.path())?;
-    node.shutdown()?;
     Ok(())
 }

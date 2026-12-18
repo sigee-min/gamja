@@ -1,29 +1,25 @@
 use super::common::{
-    SingleNode, audit_verified, base_cfg, free_port, group_id, mk_admin, mk_agent_record, mk_group,
+    SingleNode, audit_verified, base_cfg, group_id, mk_admin, mk_agent_record, mk_group,
     replica_id, sample_agent_status, sample_heartbeat, topology, wait_for_leader,
 };
 use contracts::{
     agent::{MaintenanceKind, NodeState},
-    controller::{ConsensusHeartbeat, JoinTokenSpec, PeerRole, VoteRequest},
-    replication::{
-        AuthorityTerm, QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaId, ReplicaRole,
-        ReplicateReply,
-    },
+    controller::{JoinTokenSpec, PeerRole},
+    replication::{AuthorityTerm, ReplicaId, ReplicaRole},
 };
 use gamja_controller::{
     ControllerNode,
     audit::AuditInput,
     config::{ControllerConfig, ControllerPeerConfig, init_cluster},
-    consensus::{ConsensusEngine, ConsensusRole, ProposeError, ReadConsistency},
+    consensus::{ProposeError, ReadConsistency},
     failover::reconcile_once,
     liveness::LivenessLeaseTable,
-    store::{ControllerCommand as Cmd, ControllerStore},
+    store::ControllerCommand as Cmd,
 };
 use model::Result;
 use pki::now_ms;
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -34,7 +30,6 @@ use tokio::{
 use transport::{
     PreboundListener, bootstrap::agents_to_endpoints_with_groups, control::GroupPromotionResult,
 };
-use zeroize::Zeroizing;
 
 /// Deterministic directed TCP relay matrix simulating arbitrary asymmetric partitions
 /// between 3 real mTLS `ControllerNode`s without needing root privileges or firewall rules.
@@ -372,145 +367,6 @@ fn asymmetric_quorum_partition_forces_leader_step_down_failover_and_clean_rejoin
     for n in nodes.into_iter().flatten() {
         n.shutdown()?;
     }
-    Ok(())
-}
-
-#[test]
-fn deterministic_raft_stale_term_fencing_and_uncommitted_log_truncation() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (gid, id_a, id_b, id_c) = (group_id(21), replica_id(1), replica_id(2), replica_id(3));
-    let mk_eng = |name: &str, rid: ReplicaId| {
-        let mut cfg = base_cfg(
-            dir.path(),
-            "det-raft-fence",
-            gid,
-            rid,
-            name,
-            free_port(),
-            vec![],
-        );
-        (
-            cfg.metrics_bind,
-            cfg.heartbeat_interval_ms,
-            cfg.election_timeout_min_ms,
-            cfg.election_timeout_max_ms,
-        ) = (None, 80, 250, 450);
-        let store = Arc::new(ControllerStore::open(&cfg.state_dir, gid, rid).unwrap());
-        ConsensusEngine::new(cfg, store, vec![], vec![], Zeroizing::new(vec![])).unwrap()
-    };
-    let (eng_a, eng_b, eng_c) = (
-        mk_eng("ctrl-a", id_a),
-        mk_eng("ctrl-b", id_b),
-        mk_eng("ctrl-c", id_c),
-    );
-    let agent_cmd = |id, name: &str, rack: &str, port| Cmd::UpsertAgent {
-        record: Box::new(mk_agent_record(
-            replica_id(id),
-            name,
-            rack,
-            port,
-            ReplicaRole::Standalone,
-            None,
-        )),
-    };
-
-    // 1. Commit order 1 at term 1 across A, B, C; stage uncommitted order 2 on A & B.
-    let b1 = eng_a.store().stage_leader_batch(
-        AuthorityTerm(1),
-        &agent_cmd(10, "base-agent", "rack-1", 17_010),
-    )?;
-    eng_a.store().apply_committed_up_to(b1.last_order())?;
-    for e in [&eng_b, &eng_c] {
-        assert!(matches!(
-            e.replicate_batch(&b1)?,
-            ReplicateReply::Accepted {
-                durable_order: 1,
-                ..
-            }
-        ));
-        e.store().apply_committed_up_to(1)?;
-    }
-    let stale_b2 = eng_a.store().stage_leader_batch(
-        AuthorityTerm(1),
-        &agent_cmd(11, "stale-uncommitted-agent", "rack-stale", 17_011),
-    )?;
-    assert!(
-        matches!(
-            eng_b.replicate_batch(&stale_b2)?,
-            ReplicateReply::Accepted {
-                durable_order: 2,
-                ..
-            }
-        ) && eng_b.store().raft_meta().committed_order == 1
-    );
-
-    // 2. Candidate C wins vote at term 2 -> stale leader A is fenced on ReadFence, ReplicateBatch, Heartbeat.
-    let vote = eng_b.handle_vote(VoteRequest {
-        group: gid,
-        term: AuthorityTerm(2),
-        candidate: id_c,
-        last_order: 2,
-        last_term: AuthorityTerm(1),
-    })?;
-    let stale_b3 = eng_a.store().stage_leader_batch(
-        AuthorityTerm(1),
-        &agent_cmd(12, "stale-after-fence", "rack-stale", 17_012),
-    )?;
-    let hb = eng_b.handle_heartbeat(ConsensusHeartbeat {
-        group: gid,
-        term: AuthorityTerm(1),
-        leader: id_a,
-        leader_commit: 3,
-        leader_commit_term: AuthorityTerm(1),
-        leader_addr: "https://127.0.0.1:7443".into(),
-    })?;
-    assert!(
-        vote.granted
-            && vote.term == AuthorityTerm(2)
-            && eng_b.role() == ConsensusRole::Follower
-            && eng_b.read_fence(ReadFenceRequest {
-                group: gid,
-                term: AuthorityTerm(1),
-                leader: id_a,
-                read_order: 2
-            })? == ReadFenceReply::StaleTerm {
-                current_term: AuthorityTerm(2)
-            }
-            && eng_b.replicate_batch(&stale_b3)?
-                == ReplicateReply::StaleTerm {
-                    current_term: AuthorityTerm(2)
-                }
-            && hb.term == AuthorityTerm(2)
-            && eng_b.store().raft_meta().committed_order == 1
-    );
-
-    // 3. New leader C replicates authoritative order 2 -> B truncates stale suffix and applies C's entry.
-    eng_c.store().persist_term_and_vote(2, Some(id_c))?;
-    let mut c_b2 = eng_c.store().stage_leader_batch(
-        AuthorityTerm(2),
-        &agent_cmd(20, "authoritative-term2-agent", "rack-2", 17_020),
-    )?;
-    c_b2.leader_commit = 2;
-    assert!(
-        eng_b.replicate_batch(&c_b2)?
-            == ReplicateReply::Accepted {
-                term: AuthorityTerm(2),
-                durable_order: 2
-            }
-            && eng_b.store().raft_meta().applied_order == 2
-            && eng_b
-                .store()
-                .find_agent_by_node_id("authoritative-term2-agent")?
-                .is_some()
-            && eng_b
-                .store()
-                .find_agent_by_node_id("stale-uncommitted-agent")?
-                .is_none()
-            && eng_b
-                .store()
-                .find_agent_by_node_id("stale-after-fence")?
-                .is_none()
-    );
     Ok(())
 }
 

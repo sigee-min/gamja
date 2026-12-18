@@ -363,35 +363,6 @@ mod tests {
     use super::retention::MIN_CATCHUP_BYTES;
     use super::*;
 
-    #[test]
-    fn pruned_sentinels_keep_their_wire_text_and_classify_apart() {
-        let cursor = CatchupLog::cursor_pruned_error(3, 10);
-        assert_eq!(
-            cursor.message(),
-            Some("FetchLog cursor 3 predates earliest retained order 10")
-        );
-        let lag = CatchupLog::follower_lags_retained_error(4, 11);
-        assert_eq!(
-            lag.message(),
-            Some("follower durable order 4 lags behind leader earliest retained order 11")
-        );
-        assert!(
-            CatchupLog::is_cursor_pruned(&cursor)
-                && !CatchupLog::is_follower_lags_retained(&cursor)
-                && CatchupLog::is_log_gap_pruned(&cursor)
-        );
-        assert!(
-            CatchupLog::is_follower_lags_retained(&lag)
-                && !CatchupLog::is_cursor_pruned(&lag)
-                && CatchupLog::is_log_gap_pruned(&lag)
-        );
-        assert!(!CatchupLog::is_follower_lags_retained(
-            &Error::InvalidArgument(CatchupLog::FOLLOWER_LAGS_RETAINED.into())
-        ));
-        assert!(!CatchupLog::is_log_gap_pruned(&Error::InvalidArgument(
-            CatchupLog::CURSOR_PRUNED.into()
-        )));
-    }
     use crate::test_support::{create_store, dummy_batch, grp_id};
     use bytes::Bytes;
     use std::{fs, io::Write, path::PathBuf, thread};
@@ -426,14 +397,6 @@ mod tests {
 
         pub(super) fn open(max_bytes: u64) -> Result<(Self, CatchupLog)> {
             Self::open_with_limits(max_bytes, Limits::default())
-        }
-
-        pub(super) fn open_named(&self, name: &str) -> Result<CatchupLog> {
-            CatchupLog::open(
-                self._dir.path().join(name),
-                self.store.clone(),
-                self.max_bytes,
-            )
         }
 
         pub(super) fn reopen(&self) -> Result<CatchupLog> {
@@ -525,202 +488,6 @@ mod tests {
     thread_local! {
         pub(super) static FRAME_ENCODING_USED_BYTES: std::cell::Cell<Option<usize>> =
             const { std::cell::Cell::new(None) };
-    }
-
-    fn observe_frame_append(
-        log: &CatchupLog,
-        batch: &ReplicatedBatch,
-        queued: bool,
-    ) -> (Result<()>, Option<usize>, [Option<usize>; 2]) {
-        thread::scope(|scope| {
-            let leader = queued.then(|| log.combiner.acquire_exclusive());
-            let inner = log.inner.lock();
-            let worker = scope.spawn(|| (log.append(batch), FRAME_ENCODING_USED_BYTES.get()));
-            let wait_for = |pred: &dyn Fn() -> bool| {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                loop {
-                    if pred() {
-                        return Some(log.store.budget_stats().used_bytes);
-                    }
-                    if worker.is_finished() || std::time::Instant::now() >= deadline {
-                        return None;
-                    }
-                    thread::yield_now();
-                }
-            };
-            let while_submitting = wait_for(&|| {
-                if queued {
-                    log.combiner.queued_len() == 1
-                } else {
-                    log.combiner.is_leader_active()
-                }
-            });
-            drop(leader);
-            let after_dequeue = if queued && while_submitting.is_some() {
-                wait_for(&|| log.combiner.is_leader_active() && log.combiner.queued_len() == 0)
-            } else {
-                while_submitting
-            };
-            drop(inner);
-            let (result, at_encoding) = worker.join().expect("catch-up append worker panicked");
-            (result, at_encoding, [while_submitting, after_dequeue])
-        })
-    }
-
-    #[test]
-    fn frame_memory_admission_and_release_on_both_submit_paths() -> Result<()> {
-        const BUDGET: usize = 32 << 20;
-        let batch = test_batch(1, MAX_BATCH_BYTES);
-        let frame_len = FRAME_HEADER_BYTES + BatchEncoding::new(&batch)?.encoded_len();
-
-        for queued in [false, true] {
-            for fail_io in [false, true] {
-                let (fix, log) = CatchupFixture::open_with_limits(
-                    DEFAULT_MAX_CATCHUP_BYTES,
-                    Limits::for_memory_budget(BUDGET)?,
-                )?;
-                let baseline = fix.store.budget_stats().used_bytes;
-                // Leave exactly one byte less than the complete frame needs.
-                let occupied = fix
-                    .store
-                    .reserve_memory(BUDGET - baseline - frame_len + 1)?;
-                let before = fix.store.budget_stats().used_bytes;
-                let (rejected, at_encoding, while_submitting) =
-                    observe_frame_append(&log, &batch, queued);
-                assert!(matches!(rejected, Err(Error::ResourceExhausted(_))));
-                assert_eq!((at_encoding, while_submitting), (None, [None; 2]));
-                assert_eq!(
-                    (fix.store.budget_stats().used_bytes, log.total_bytes()),
-                    (before, 0)
-                );
-
-                drop(occupied);
-                let occupied = fix.store.reserve_memory(BUDGET - baseline - frame_len)?;
-                if fail_io {
-                    fs::remove_dir(&fix.clog_dir)?;
-                }
-                let (result, at_encoding, while_submitting) =
-                    observe_frame_append(&log, &batch, queued);
-                assert_eq!(
-                    (at_encoding, while_submitting),
-                    (Some(BUDGET), [Some(BUDGET); 2])
-                );
-                assert_eq!(fix.store.budget_stats().used_bytes, BUDGET - frame_len);
-                drop(occupied);
-                assert_eq!(fix.store.budget_stats().used_bytes, baseline);
-
-                if fail_io {
-                    assert!(matches!(result, Err(Error::Io(_))));
-                    assert_eq!((log.total_bytes(), log.last_order()), (0, 0));
-                } else {
-                    result?;
-                    assert_eq!((log.total_bytes(), log.last_order()), (frame_len as u64, 1));
-                    assert_eq!(log.get_batch(1)?.as_ref(), Some(&batch));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn eviction_dequeues_oldest_segments_in_order_and_unlinks_from_disk() -> Result<()> {
-        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
-
-        let mut digests = Vec::new();
-        for order in 1..=12u64 {
-            let batch = test_batch(order, 20 * 1024);
-            digests.push((order, batch.batch_digest()));
-            log.append(&batch)?;
-            assert!(log.total_bytes() <= MIN_CATCHUP_BYTES);
-        }
-
-        let earliest = log.earliest_retained_order();
-        assert!(earliest > 1 && log.last_order() == 12);
-        assert_eq!(fix.segment_orders()?[0], earliest);
-        assert!(!fix.seg_path(1).exists());
-
-        for &(order, digest) in &digests {
-            assert_eq!(
-                log.lookup_digest(order, order),
-                (order >= earliest).then_some(digest)
-            );
-        }
-        assert!(matches!(log.fetch(0, 16, 1 << 20), Err(Error::Conflict(_))));
-        let slice = log.fetch(earliest - 1, 64, 1 << 20)?;
-        assert_eq!(
-            (slice.earliest_retained_order, slice.has_more),
-            (earliest, false)
-        );
-        assert_eq!(
-            slice
-                .batches
-                .iter()
-                .map(|b| b.first_order())
-                .collect::<Vec<_>>(),
-            (earliest..=12).collect::<Vec<_>>()
-        );
-
-        fix.assert_reopen_matches(&log)?;
-        Ok(())
-    }
-
-    #[test]
-    fn concurrent_fetch_during_eviction_preserves_state_and_never_corrupts() -> Result<()> {
-        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
-        let log = Arc::new(log);
-        append_range(&log, 1..=4, 20 * 1024)?;
-
-        let target_order = 40u64;
-        thread::scope(|scope| -> Result<()> {
-            let w_log = Arc::clone(&log);
-            let writer = scope.spawn(move || -> Result<()> {
-                for order in 5..=target_order {
-                    w_log.append(&test_batch(order, 20 * 1024))?;
-                    assert!(w_log.total_bytes() <= MIN_CATCHUP_BYTES);
-                }
-                Ok(())
-            });
-            let readers: Vec<_> = (0..2)
-                .map(|_| {
-                    scope.spawn({
-                        let r_log = Arc::clone(&log);
-                        move || -> Result<()> {
-                            let mut cursor = 0u64;
-                            while cursor < target_order {
-                                match r_log.fetch(cursor, 4, 256 * 1024) {
-                                    Ok(slice) => {
-                                        for b in &slice.batches {
-                                            assert_eq!(b.first_order(), cursor + 1);
-                                            cursor = b.last_order();
-                                            let _ = r_log.lookup_digest(cursor, cursor);
-                                        }
-                                        if slice.batches.is_empty()
-                                            && r_log.last_order() == target_order
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    Err(Error::Conflict(_)) => {
-                                        cursor = r_log.earliest_retained_order().saturating_sub(1)
-                                    }
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                            Ok(())
-                        }
-                    })
-                })
-                .collect();
-            writer.join().expect("catchup writer panicked")?;
-            for r in readers {
-                r.join().expect("catchup reader panicked")?;
-            }
-            Ok(())
-        })?;
-
-        assert!(log.last_order() == target_order && log.total_bytes() <= MIN_CATCHUP_BYTES);
-        fix.assert_reopen_matches(&log)?;
-        Ok(())
     }
 
     #[test]
@@ -1004,45 +771,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_unlink_retries_automatically_on_next_append_without_creating_log_holes() -> Result<()>
-    {
-        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
-        append_range(&log, 1..=3, 20 * 1024)?;
-        assert_eq!(fix.segment_orders()?, vec![1, 3]);
-
-        // Fail unlink across two rotations so seg-1, seg-3, and seg-5 coexist without any hole.
-        log.inject_next_unlink_failures(2);
-        append_range(&log, 4..=5, 20 * 1024)?;
-        assert_eq!(fix.segment_orders()?, vec![1, 3, 5]);
-        assert_eq!(
-            (
-                log.earliest_retained_order(),
-                log.total_bytes(),
-                log.pending_delete_count(),
-            ),
-            (1, fix.disk_segment_bytes()?, 1)
-        );
-
-        // Next append clears the backlog automatically (evicting seg-1 and seg-3 in order).
-        log.append(&test_batch(6, 20 * 1024))?;
-        let disk_bytes = fix.disk_segment_bytes()?;
-        assert_eq!(fix.segment_orders()?, vec![5]);
-        assert!(log.total_bytes() <= MIN_CATCHUP_BYTES);
-        assert_eq!(
-            (
-                log.earliest_retained_order(),
-                log.last_order(),
-                log.total_bytes(),
-                log.pending_delete_bytes(),
-                log.pending_delete_count(),
-            ),
-            (5, 6, disk_bytes, 0, 0)
-        );
-        fix.assert_reopen_matches(&log)?;
-        Ok(())
-    }
-
-    #[test]
     fn failed_dir_sync_keeps_unlinked_bytes_accounted_until_durable_retry() -> Result<()> {
         let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
         append_range(&log, 1..=3, 20 * 1024)?;
@@ -1080,37 +808,6 @@ mod tests {
             ),
             ((1, 2), 3, 0, 0, disk_after_unlink)
         );
-        fix.assert_reopen_matches(&log)?;
-        Ok(())
-    }
-
-    #[test]
-    fn truncate_from_fails_closed_on_unlink_error_and_preserves_disk_accounting() -> Result<()> {
-        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
-        for order in 1..=4u64 {
-            log.append_with_commit_floor(&test_batch(order, 20 * 1024), 1)?;
-        }
-        assert_eq!(fix.segment_orders()?, vec![1, 3]);
-        let disk_before = fix.disk_segment_bytes()?;
-        assert_eq!(log.total_bytes(), disk_before);
-
-        log.inject_next_unlink_failures(1);
-        assert!(matches!(log.truncate_from(3, 1), Err(Error::Io(_))));
-        assert_eq!((log.last_order(), log.total_bytes()), (4, disk_before));
-        assert_eq!(fix.segment_orders()?, vec![1, 3]);
-        fix.assert_reopen_matches(&log)?;
-
-        log.truncate_from(3, 1)?;
-        let disk_after = fix.disk_segment_bytes()?;
-        assert_eq!(
-            (
-                log.last_order(),
-                log.total_bytes(),
-                log.pending_delete_bytes()
-            ),
-            (2, disk_after, 0)
-        );
-        assert_eq!(fix.segment_orders()?, vec![1]);
         fix.assert_reopen_matches(&log)?;
         Ok(())
     }

@@ -1,6 +1,6 @@
-//! Deterministic integration tests for Phase 4 (`#799`) two-phase soft CP/DP plane isolation,
-//! live CP revocation (`VerificationFreshness::LiveControlPlane`), OpenMetrics export on
-//! `:9090 /metrics`, and graceful drain in `gamja-gw-rdb` (`:8086` Data API).
+//! RDB Data API live CP revocation, startup metrics listener, and plane-handoff wiring checks.
+//! Full CP/DP/preauth plane isolation and rate-exhaustion matrices are covered
+//! by `gateway-e2e::integration::resp::e2e_plane_isolation` and `sqs_gateway`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use auth::{Authority, Config, static_key::CreateStaticKeyRequest};
@@ -19,8 +19,8 @@ use gamja_gateway::rdb::{
     data_api::{DataApiOptions, RdsDataApiApp, secret::SecretResolver},
     test_support::StubSecretResolver,
 };
-use gateway_kit::{PlaneBudgetLimits, PlaneClass, PlaneIsolation, PlaneIsolationLimits};
-use http::{Method, Request, StatusCode, header};
+use gateway_kit::{PlaneIsolation, PlaneIsolationLimits};
+use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use serde_json::{Value, json};
 use std::{
@@ -34,14 +34,6 @@ use std::{
 use zeroize::Zeroizing;
 
 mod binding;
-
-struct FixedClock(u64);
-
-impl model::time::Clock for FixedClock {
-    fn now_ms(&self) -> u64 {
-        self.0
-    }
-}
 
 struct StubRdbPort {
     next_tx: AtomicU64,
@@ -58,132 +50,96 @@ impl StubRdbPort {
 }
 
 impl RdbPort for StubRdbPort {
-    fn execute_statement<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        _sql: &'a str,
-        _params: &'a [RdbValue],
-    ) -> RdbFuture<'a, RdbQueryResult> {
-        self.calls.lock().push(session.clone());
-        Box::pin(async {
-            Ok(RdbQueryResult {
-                columns: vec![],
-                rows: vec![],
-                command_tag: RdbCommandTag::Select(0),
-                rows_affected: 0,
-                tx_id: None,
-                truncated: false,
-            })
-        })
-    }
-
     fn execute_statement_capped<'a>(
         &'a self,
         session: &'a RdbSessionContext,
-        sql: &'a str,
-        params: &'a [RdbValue],
-        _cap: Option<RdbResultCap>,
+        _: &'a str,
+        _: &'a [RdbValue],
+        _: Option<RdbResultCap>,
     ) -> RdbFuture<'a, RdbQueryResult> {
-        self.execute_statement(session, sql, params)
+        self.calls.lock().push(session.clone());
+        Box::pin(async { Ok(RdbQueryResult::empty(RdbCommandTag::Select(0), None)) })
     }
-
     fn batch_execute<'a>(
         &'a self,
         session: &'a RdbSessionContext,
-        _sql: &'a str,
-        _param_sets: &'a [Vec<RdbValue>],
+        _: &'a str,
+        _: &'a [Vec<RdbValue>],
     ) -> RdbFuture<'a, RdbBatchExecuteResp> {
         self.calls.lock().push(session.clone());
         Box::pin(async { Ok(RdbBatchExecuteResp { results: vec![] }) })
     }
-
     fn begin_tx<'a>(
         &'a self,
         session: &'a RdbSessionContext,
-        _isolation: RdbIsolationLevel,
-        _read_only: bool,
+        _: RdbIsolationLevel,
+        _: bool,
     ) -> RdbFuture<'a, RdbBeginTxResp> {
         self.calls.lock().push(session.clone());
-        Box::pin(async move {
-            let id = self.next_tx.fetch_add(1, Ordering::Relaxed);
-            Ok(RdbBeginTxResp { tx_id: RdbTxId(id) })
-        })
+        let id = self.next_tx.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Ok(RdbBeginTxResp { tx_id: RdbTxId(id) }) })
     }
-
-    fn commit_tx<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        _tx_id: RdbTxId,
-    ) -> RdbFuture<'a, ()> {
+    fn commit_tx<'a>(&'a self, session: &'a RdbSessionContext, _: RdbTxId) -> RdbFuture<'a, ()> {
         self.calls.lock().push(session.clone());
         Box::pin(async { Ok(()) })
     }
-
-    fn rollback_tx<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        _tx_id: RdbTxId,
-    ) -> RdbFuture<'a, ()> {
+    fn rollback_tx<'a>(&'a self, session: &'a RdbSessionContext, _: RdbTxId) -> RdbFuture<'a, ()> {
         self.calls.lock().push(session.clone());
         Box::pin(async { Ok(()) })
     }
-
     fn copy_in<'a>(
         &'a self,
-        _session: &'a RdbSessionContext,
-        _sql: &'a str,
-        _payload: &'a [u8],
+        _: &'a RdbSessionContext,
+        _: &'a str,
+        _: &'a [u8],
     ) -> RdbFuture<'a, RdbQueryResult> {
         Box::pin(async { Err(RdbError::internal("unused")) })
     }
-
     fn copy_out<'a>(
         &'a self,
-        _session: &'a RdbSessionContext,
-        _sql: &'a str,
+        _: &'a RdbSessionContext,
+        _: &'a str,
     ) -> RdbFuture<'a, RdbCopyOutResp> {
         Box::pin(async { Err(RdbError::internal("unused")) })
     }
-
     fn get_role_auth_info<'a>(
         &'a self,
         cluster: &'a str,
         role: &'a str,
     ) -> RdbFuture<'a, RdbRoleAuthInfo> {
         assert!(matches!(cluster, "orders" | "default"));
-        let verifier = |password| {
-            contracts::rdb::ScramVerifier::from_password_with_salt(password, b"fixture-salt", 4096)
+        let verifier = |pw| {
+            contracts::rdb::ScramVerifier::from_password_with_salt(pw, b"fixture-salt", 4096)
                 .format()
         };
         Box::pin(async move {
-            if role == "missing" {
-                return Err(RdbError::new(
+            match role {
+                "missing" => Err(RdbError::new(
                     contracts::rdb::RdbErrorCode::InvalidPassword,
-                    "role \"missing\" does not exist",
-                ));
-            }
-            if role == "internal_err" {
-                return Err(RdbError::internal(
+                    "missing",
+                )),
+                "internal_err" => Err(RdbError::internal(
                     "internal-rdb-role-lookup-backend-detail",
-                ));
+                )),
+                _ => Ok(RdbRoleAuthInfo {
+                    role_name: if role == "mismatch" { "other" } else { role }.into(),
+                    can_login: role != "disabled",
+                    is_superuser: false,
+                    has_rds_iam: false,
+                    scram_verifier: match role {
+                        "absent" => None,
+                        "malformed" => Some("invalid".into()),
+                        "wrong" => Some(verifier("different")),
+                        _ => Some(verifier("fixture-password")),
+                    },
+                }),
             }
-            Ok(RdbRoleAuthInfo {
-                role_name: if role == "mismatch" { "other" } else { role }.into(),
-                can_login: role != "disabled",
-                is_superuser: false,
-                has_rds_iam: false,
-                scram_verifier: match role {
-                    "absent" => None,
-                    "malformed" => Some("invalid".into()),
-                    "wrong" => Some(verifier("different")),
-                    _ => Some(verifier("fixture-password")),
-                },
-            })
         })
     }
 }
 
-async fn make_shared_authorities() -> (
+async fn make_shared_authorities_with_mem() -> (
+    Arc<MemTable>,
     Arc<Authority>,
     Arc<Authority>,
     String,
@@ -200,8 +156,7 @@ async fn make_shared_authorities() -> (
             Some(Zeroizing::new("GwRdb-Plane-Admin-1234!".into()));
         Authority::new(tables, cfg).await.unwrap()
     };
-    let admin = build().await;
-    let gw = build().await;
+    let (admin, gw) = (build().await, build().await);
     gw.authorizer().record_security_sync();
     let sess = admin
         .local_login(
@@ -217,30 +172,44 @@ async fn make_shared_authorities() -> (
             &sess.csrf_token,
             CreateStaticKeyRequest {
                 name: "gw-rdb-plane-key".into(),
-                description: "gw-rdb plane isolation test".into(),
+                description: "gw-rdb plane test".into(),
                 namespace: None,
                 role_arn: None,
-                policy_json: Some(
-                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#
-                        .into(),
-                ),
+                policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#.into()),
                 expires_at: None,
             },
         )
         .await
         .unwrap();
-    let ak = created.access_key;
-    let sk = created.secret_access_key.expose_secret().to_owned();
-    (admin, gw, sess.cookie, sess.csrf_token, ak, sk)
+    (
+        mem,
+        admin,
+        gw,
+        sess.cookie,
+        sess.csrf_token,
+        created.access_key,
+        created.secret_access_key.expose_secret().to_owned(),
+    )
+}
+
+async fn make_shared_authorities() -> (
+    Arc<Authority>,
+    Arc<Authority>,
+    String,
+    String,
+    String,
+    String,
+) {
+    let (_mem, admin, gw, cookie, csrf, ak, sk) = make_shared_authorities_with_mem().await;
+    (admin, gw, cookie, csrf, ak, sk)
 }
 
 fn signed_data_api_req(path: &str, body: &Value, ak: &str, sk: &str) -> Request<Full<Bytes>> {
     let payload = serde_json::to_vec(body).unwrap();
-    let host = "127.0.0.1";
     gateway_kit::http::test_support::data_request(
         path,
         &payload,
-        host,
+        "127.0.0.1",
         ak,
         sk,
         &[],
@@ -250,42 +219,20 @@ fn signed_data_api_req(path: &str, body: &Value, ak: &str, sk: &str) -> Request<
     .unwrap()
 }
 
-use gateway_kit::http::test_support::fetch_metrics;
-
 const RESOURCE_ARN: &str = "arn:aws:rds:us-east-1:000000000000:cluster:default";
 const SECRET_ARN: &str = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rdb/app";
 
 #[tokio::test]
-async fn cp_dp_preauth_isolation_metrics_and_drain() {
-    let (_admin, gw_auth, _cookie, _csrf, ak, sk) = make_shared_authorities().await;
-    let plane = PlaneIsolation::new(PlaneIsolationLimits {
-        preauth: PlaneBudgetLimits {
-            max_concurrent: 1,
-            rate_limit_rps: 1_000,
-            burst: 1_000,
-        },
-        control: PlaneBudgetLimits {
-            max_concurrent: 1,
-            rate_limit_rps: 1_000,
-            burst: 1_000,
-        },
-        data: PlaneBudgetLimits {
-            max_concurrent: 1,
-            rate_limit_rps: 1_000,
-            burst: 1_000,
-        },
-        concurrency_retry_after_secs: 2,
-    })
-    .unwrap();
-
+async fn live_cp_revocation_rejects_commit_transaction_immediately_at_t0() {
+    let (admin, gw_auth, cookie, csrf, ak, sk) = make_shared_authorities().await;
     let app = RdsDataApiApp::new(
         Arc::new(StubRdbPort::new()),
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(gw_auth))),
         Some(Arc::new(StubSecretResolver::role_from_arn())),
         DataApiOptions {
             cluster: "default".into(),
-            tx_token_key: Zeroizing::new([0x42u8; 32]),
-            plane: Arc::clone(&plane),
+            tx_token_key: Zeroizing::new([0x43u8; 32]),
+            plane: PlaneIsolation::new(PlaneIsolationLimits::default()).unwrap(),
             max_body_bytes: 64 * 1024,
             max_inflight_body_bytes: 256 * 1024,
             body_read_timeout: Duration::from_secs(5),
@@ -293,31 +240,9 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
         },
     );
 
-    let exec_body = json!({
-        "resourceArn": RESOURCE_ARN,
-        "secretArn": SECRET_ARN,
-        "database": "postgres",
-        "sql": "SELECT 1"
-    });
-    let begin_body = json!({
-        "resourceArn": RESOURCE_ARN,
-        "secretArn": SECRET_ARN,
-        "database": "postgres"
-    });
-
-    // 1. Saturate DP -> /Execute gets 429 + Retry-After, CP /BeginTransaction gets 200.
-    let dp_permit = plane
-        .try_acquire_preauth()
-        .unwrap()
-        .handoff(PlaneClass::Data)
-        .unwrap();
-    let dp_overflow = Arc::clone(&app)
-        .handle_http_body(signed_data_api_req("/Execute", &exec_body, &ak, &sk))
-        .await;
-    assert_eq!(dp_overflow.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(dp_overflow.headers().get(header::RETRY_AFTER).unwrap(), "2");
-
-    let cp_during_dp = Arc::clone(&app)
+    let begin_body =
+        json!({"resourceArn": RESOURCE_ARN, "secretArn": SECRET_ARN, "database": "postgres"});
+    let begin_resp = Arc::clone(&app)
         .handle_http_body(signed_data_api_req(
             "/BeginTransaction",
             &begin_body,
@@ -325,115 +250,36 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
             &sk,
         ))
         .await;
-    assert_eq!(cp_during_dp.status(), StatusCode::OK);
-    drop(dp_permit);
+    assert_eq!(begin_resp.status(), StatusCode::OK);
+    let begin_json: Value =
+        serde_json::from_slice(&begin_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let tx_id = begin_json["transactionId"].as_str().unwrap().to_owned();
 
-    // 2. Saturate CP -> /BeginTransaction gets 429 + Retry-After, DP /Execute gets 200.
-    let cp_permit = plane
-        .try_acquire_preauth()
-        .unwrap()
-        .handoff(PlaneClass::Control)
-        .unwrap();
-    let cp_overflow = Arc::clone(&app)
+    admin.revoke_static_key(&cookie, &csrf, &ak).await.unwrap();
+
+    let commit_body =
+        json!({"resourceArn": RESOURCE_ARN, "secretArn": SECRET_ARN, "transactionId": tx_id});
+    let commit_resp = Arc::clone(&app)
         .handle_http_body(signed_data_api_req(
-            "/BeginTransaction",
-            &begin_body,
+            "/CommitTransaction",
+            &commit_body,
             &ak,
             &sk,
         ))
         .await;
-    assert_eq!(cp_overflow.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(cp_overflow.headers().get(header::RETRY_AFTER).unwrap(), "2");
-
-    let dp_during_cp = Arc::clone(&app)
-        .handle_http_body(signed_data_api_req("/Execute", &exec_body, &ak, &sk))
-        .await;
-    assert_eq!(dp_during_cp.status(), StatusCode::OK);
-    drop(cp_permit);
-
-    // 3. Unauthenticated pre-auth flood rejected by PreAuthGate while CP slots stay 100% free.
-    let preauth_permit = plane.try_acquire_preauth().unwrap();
-    assert_eq!(plane.snapshot().preauth.inflight, 1);
-    assert_eq!(plane.snapshot().control.inflight, 0);
-    let flood_reject = Arc::clone(&app)
-        .handle_http_body(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/BeginTransaction")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from_static(b"{}")))
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(flood_reject.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        flood_reject.headers().get(header::RETRY_AFTER).unwrap(),
-        "2"
-    );
-    drop(preauth_permit);
-
-    // 4. Verify exact plane counters on the controller snapshot.
-    let snap = plane.snapshot();
-    assert_eq!(snap.control.admitted_total, 2);
-    assert_eq!(snap.data.admitted_total, 2);
-    assert_eq!(snap.preauth.rejected_concurrency_total, 1);
-    assert_eq!(snap.control.rejected_concurrency_total, 1);
-    assert_eq!(snap.data.rejected_concurrency_total, 1);
-
-    // 5. Graceful drain seals all planes at zero inflight.
-    plane.drain().await;
-    assert!(plane.is_draining());
-    let final_snap = plane.snapshot();
-    assert_eq!(final_snap.preauth.inflight, 0);
-    assert_eq!(final_snap.control.inflight, 0);
-    assert_eq!(final_snap.data.inflight, 0);
+    assert_eq!(commit_resp.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
 async fn startup_metrics_listener_exports_plane_counters() {
     use contracts::table::{PartitionDirectoryPort, PlatformTableEnsurePort, TablePort};
     use gateway_kit::http::PeerRole;
-    use gateway_kit::http::test_support::{ClusterTestPki, SignedCall, h2_send, signed_h2_request};
+    use gateway_kit::http::test_support::{
+        ClusterTestPki, SignedCall, fetch_metrics, h2_send, signed_h2_request,
+    };
 
-    let mem = Arc::new(MemTable::new());
-    let mut auth_cfg = Config::new("http://127.0.0.1:8086").unwrap();
-    auth_cfg.network.allow_insecure_loopback = true;
-    auth_cfg.providers.bootstrap_admin_password =
-        Some("GwRdb-Metrics-Admin-1234!".to_owned().into());
-    let admin = Authority::new(
-        PlatformTableClient::from_unified(Arc::clone(&mem)),
-        auth_cfg,
-    )
-    .await
-    .unwrap();
-    let sess = admin
-        .local_login(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            "admin",
-            "GwRdb-Metrics-Admin-1234!".to_owned().into(),
-        )
-        .await
-        .unwrap();
-    let created = admin
-        .create_static_key(
-            &sess.cookie,
-            &sess.csrf_token,
-            CreateStaticKeyRequest {
-                name: "gw-rdb-metrics-key".into(),
-                description: "startup metrics test".into(),
-                namespace: None,
-                role_arn: None,
-                policy_json: Some(
-                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#
-                        .into(),
-                ),
-                expires_at: None,
-            },
-        )
-        .await
-        .unwrap();
-    let ak = created.access_key;
-    let sk = created.secret_access_key.expose_secret().to_owned();
+    let (mem, _admin, _gw_auth, _cookie, _csrf, ak, sk) = make_shared_authorities_with_mem().await;
 
     let pki = ClusterTestPki::new();
     let (agent_cert, agent_key) = pki.leaf(PeerRole::Agent, "agent-rdb-metrics");
@@ -549,157 +395,4 @@ async fn startup_metrics_listener_exports_plane_counters() {
     );
 
     gw.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
-    let (_admin, gw_auth, _cookie, _csrf, ak, sk) = make_shared_authorities().await;
-    let exec_body = json!({
-        "resourceArn": RESOURCE_ARN,
-        "secretArn": SECRET_ARN,
-        "database": "postgres",
-        "sql": "SELECT 1"
-    });
-    let begin_body = json!({
-        "resourceArn": RESOURCE_ARN,
-        "secretArn": SECRET_ARN,
-        "database": "postgres"
-    });
-
-    for (dp_rps, dp_burst, cp_rps, cp_burst, exhaust_dp) in
-        [(1, 1, 1_000, 1_000, true), (1_000, 1_000, 1, 1, false)]
-    {
-        let plane = PlaneIsolation::with_clock(
-            PlaneIsolationLimits {
-                preauth: PlaneBudgetLimits {
-                    max_concurrent: 4,
-                    rate_limit_rps: 1_000,
-                    burst: 1_000,
-                },
-                control: PlaneBudgetLimits {
-                    max_concurrent: 4,
-                    rate_limit_rps: cp_rps,
-                    burst: cp_burst,
-                },
-                data: PlaneBudgetLimits {
-                    max_concurrent: 4,
-                    rate_limit_rps: dp_rps,
-                    burst: dp_burst,
-                },
-                concurrency_retry_after_secs: 3,
-            },
-            Arc::new(FixedClock(1_000)),
-        )
-        .unwrap();
-        let app = RdsDataApiApp::new(
-            Arc::new(StubRdbPort::new()),
-            Arc::new(RdsDataVerifier::new(
-                "us-east-1",
-                300,
-                Some(Arc::clone(&gw_auth)),
-            )),
-            Some(Arc::new(StubSecretResolver::role_from_arn())),
-            DataApiOptions {
-                cluster: "default".into(),
-                tx_token_key: Zeroizing::new([0x44u8; 32]),
-                plane: Arc::clone(&plane),
-                max_body_bytes: 64 * 1024,
-                max_inflight_body_bytes: 256 * 1024,
-                body_read_timeout: Duration::from_secs(5),
-                request_timeout: Duration::from_secs(5),
-            },
-        );
-
-        let (exhaust_path, exhaust_body, opp_path, opp_body) = if exhaust_dp {
-            ("/Execute", &exec_body, "/BeginTransaction", &begin_body)
-        } else {
-            ("/BeginTransaction", &begin_body, "/Execute", &exec_body)
-        };
-
-        let r1 = Arc::clone(&app)
-            .handle_http_body(signed_data_api_req(exhaust_path, exhaust_body, &ak, &sk))
-            .await;
-        assert_eq!(r1.status(), StatusCode::OK);
-        let r2 = Arc::clone(&app)
-            .handle_http_body(signed_data_api_req(exhaust_path, exhaust_body, &ak, &sk))
-            .await;
-        assert_eq!(r2.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert!(r2.headers().contains_key(header::RETRY_AFTER));
-
-        let opp = Arc::clone(&app)
-            .handle_http_body(signed_data_api_req(opp_path, opp_body, &ak, &sk))
-            .await;
-        assert_eq!(opp.status(), StatusCode::OK);
-
-        let snap = plane.snapshot();
-        if exhaust_dp {
-            assert_eq!(snap.data.rejected_rate_limit_total, 1);
-            assert_eq!(snap.control.admitted_total, 1);
-        } else {
-            assert_eq!(snap.control.rejected_rate_limit_total, 1);
-            assert_eq!(snap.data.admitted_total, 1);
-        }
-    }
-}
-
-#[tokio::test]
-async fn live_cp_revocation_rejects_commit_transaction_immediately_at_t0() {
-    let (admin, gw_auth, cookie, csrf, ak, sk) = make_shared_authorities().await;
-    let plane = PlaneIsolation::new(PlaneIsolationLimits::default()).unwrap();
-    let app = RdsDataApiApp::new(
-        Arc::new(StubRdbPort::new()),
-        Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(gw_auth))),
-        Some(Arc::new(StubSecretResolver::role_from_arn())),
-        DataApiOptions {
-            cluster: "default".into(),
-            tx_token_key: Zeroizing::new([0x43u8; 32]),
-            plane,
-            max_body_bytes: 64 * 1024,
-            max_inflight_body_bytes: 256 * 1024,
-            body_read_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(5),
-        },
-    );
-
-    // Open a transaction and warm gw_auth's cached session.
-    let begin_body = json!({
-        "resourceArn": RESOURCE_ARN,
-        "secretArn": SECRET_ARN,
-        "database": "postgres"
-    });
-    let begin_resp = Arc::clone(&app)
-        .handle_http_body(signed_data_api_req(
-            "/BeginTransaction",
-            &begin_body,
-            &ak,
-            &sk,
-        ))
-        .await;
-    assert_eq!(begin_resp.status(), StatusCode::OK);
-    let begin_bytes = begin_resp.into_body().collect().await.unwrap().to_bytes();
-    let begin_json: Value = serde_json::from_slice(&begin_bytes).unwrap();
-    let tx_id = begin_json["transactionId"].as_str().unwrap().to_owned();
-
-    // Revoke key on admin WITHOUT syncing gw_auth.
-    admin.revoke_static_key(&cookie, &csrf, &ak).await.unwrap();
-
-    // At t = 0ms (no sync), /CommitTransaction MUST fail immediately via LiveControlPlane!
-    let commit_body = json!({
-        "resourceArn": RESOURCE_ARN,
-        "secretArn": SECRET_ARN,
-        "transactionId": tx_id
-    });
-    let commit_resp = Arc::clone(&app)
-        .handle_http_body(signed_data_api_req(
-            "/CommitTransaction",
-            &commit_body,
-            &ak,
-            &sk,
-        ))
-        .await;
-    assert_eq!(
-        commit_resp.status(),
-        StatusCode::FORBIDDEN,
-        "revoked key must fail CommitTransaction at t=0ms"
-    );
 }

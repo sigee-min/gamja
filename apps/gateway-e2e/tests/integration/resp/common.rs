@@ -1,14 +1,7 @@
 //! Shared multi-pod `K >= 4` E2E harness for `gamja-gw-kvstore` (`:6379` TLS RESP2/RESP3 + `:9090` probes).
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
-use auth::{
-    Authority,
-    authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
-    sigv4::{SIGV4_ALGORITHM, derive_signing_key},
-    static_key::CreateStaticKeyRequest,
-    sts::assume::AssumeRoleRequest,
-    test_support::MockOidcIdp,
-};
+use auth::{Authority, test_support::MockOidcIdp};
 use bytes::BytesMut;
 use contracts::{
     controller::PeerRole,
@@ -20,7 +13,6 @@ use contracts::{
 use gamja_agent::{AgentConfig, AgentNode};
 use gamja_gateway::kvstore::{KvGatewayConfig, KvGatewayNode, KvTlsMode, KvTlsSettings};
 use gateway_kit::http::test_support::ClusterTestPki;
-use hmac::{Hmac, KeyInit, Mac};
 use kvstore::{
     Keyspace, RespDecoder, RespValue, RespVersion, encode_frame,
     engine::{
@@ -28,13 +20,12 @@ use kvstore::{
         schema::{data_pk, is_generation_watermark, stripe_pk},
     },
 };
-use model::{encoding::uri_encode, fs::atomic_write, time::format_amz_date};
+use model::fs::atomic_write;
 use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
 };
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio::{
@@ -47,9 +38,6 @@ use transport::{
     AgentEndpoint, AgentPool, AgentPoolConfig, BootstrapSettings, bootstrap::write_pki_files_atomic,
 };
 use volume::Limits;
-
-type HmacSha256 = Hmac<Sha256>;
-const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// Local stand-in for the shared Edge TCP endpoint. It binds independently of
 /// either gateway pod, forwarding client TLS unchanged to the test TLS listener.
@@ -629,76 +617,7 @@ fn root_store(ca_pem: &[u8]) -> RootCertStore {
     roots
 }
 
-pub fn ensure_namespace(authority: &Authority, namespace: &str) {
-    let _ = authority.authz_store().upsert_namespace(
-        &ActorAuthority::root(),
-        UpsertNamespaceInput {
-            namespace: namespace.to_owned(),
-            display_name: None,
-            description: None,
-            boundary_policy_json: None,
-        },
-    );
-}
-
-pub async fn mint_akia_key_in_ns(
-    authority: &Authority,
-    namespace: &str,
-    name: &str,
-    policy_json: &str,
-) -> (String, String) {
-    ensure_namespace(authority, namespace);
-    let role_name = format!("{name}-role");
-    let role_arn = format!("arn:gamja:iam::{namespace}:role/{role_name}");
-    let policy_name = format!("{name}-pol");
-    let _ = authority
-        .authz_store()
-        .upsert_policy(
-            &ActorAuthority::root(),
-            UpsertPolicyInput {
-                namespace: namespace.into(),
-                name: policy_name.clone(),
-                description: None,
-                policy_json: policy_json.into(),
-            },
-        )
-        .unwrap();
-    let trust = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}"#;
-    let _ = authority
-        .authz_store()
-        .upsert_role(
-            &ActorAuthority::root(),
-            UpsertRoleInput {
-                namespace: namespace.into(),
-                name: role_name,
-                description: None,
-                trust_policy_json: trust.into(),
-                attached_policies: vec![policy_name],
-                inline_policy_json: None,
-                permission_boundary: None,
-                max_session_secs: 3600,
-                allow_console_admin: false,
-                enabled: true,
-            },
-        )
-        .unwrap();
-    authority.authorizer().invalidate_cache();
-    let created = authority
-        .create_static_key_as_root(CreateStaticKeyRequest {
-            name: name.into(),
-            description: "kvstore e2e key".into(),
-            namespace: Some(namespace.into()),
-            role_arn: Some(role_arn),
-            policy_json: None,
-            expires_at: None,
-        })
-        .await
-        .unwrap();
-    (
-        created.access_key,
-        created.secret_access_key.expose_secret().to_owned(),
-    )
-}
+pub use crate::common::auth_helpers::{create_oidc_role_in_ns, mint_akia_key_in_ns};
 
 pub async fn mint_asia_sts_creds_in_ns(
     authority: &Authority,
@@ -706,116 +625,14 @@ pub async fn mint_asia_sts_creds_in_ns(
     role_name: &str,
     policy_json: &str,
 ) -> (String, String, String) {
-    ensure_namespace(authority, namespace);
-    let role_arn = format!("arn:gamja:iam::{namespace}:role/{role_name}");
-    let policy_name = format!("{role_name}-pol");
-    let _ = authority
-        .authz_store()
-        .upsert_policy(
-            &ActorAuthority::root(),
-            UpsertPolicyInput {
-                namespace: namespace.into(),
-                name: policy_name.clone(),
-                description: None,
-                policy_json: policy_json.into(),
-            },
-        )
-        .unwrap();
-    let trust = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}"#;
-    let _ = authority
-        .authz_store()
-        .upsert_role(
-            &ActorAuthority::root(),
-            UpsertRoleInput {
-                namespace: namespace.into(),
-                name: role_name.into(),
-                description: None,
-                trust_policy_json: trust.into(),
-                attached_policies: vec![policy_name],
-                inline_policy_json: None,
-                permission_boundary: None,
-                max_session_secs: 3600,
-                allow_console_admin: false,
-                enabled: true,
-            },
-        )
-        .unwrap();
-    authority.authorizer().invalidate_cache();
-
-    let caller_policy = format!(
-        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"{role_arn}"}}]}}"#
-    );
-    let (caller_ak, _) = mint_akia_key_in_ns(
+    crate::common::auth_helpers::mint_asia_sts_creds_in_ns(
         authority,
         namespace,
-        &format!("{role_name}-caller"),
-        &caller_policy,
+        role_name,
+        policy_json,
+        "kv-e2e-session",
     )
-    .await;
-    let caller_session = authority
-        .signing_session(&caller_ak)
-        .await
-        .unwrap()
-        .unwrap();
-    let assumed = authority
-        .assume_role_with_session(
-            &caller_ak,
-            &caller_session,
-            AssumeRoleRequest {
-                role_arn: &role_arn,
-                role_session_name: "kv-e2e-session",
-                duration_seconds: Some(900),
-                policy_json: None,
-                external_id: None,
-                tags: &[],
-                transitive_tag_keys: &[],
-                source_identity: None,
-            },
-        )
-        .await
-        .unwrap();
-    (
-        assumed.credentials.access_key_id,
-        assumed
-            .credentials
-            .secret_access_key
-            .expose_secret()
-            .to_owned(),
-        assumed.credentials.session_token,
-    )
-}
-
-pub fn create_oidc_role_in_ns(
-    authority: &Authority,
-    namespace: &str,
-    role_name: &str,
-    expected_sub: &str,
-    policy_json: &str,
-) -> String {
-    ensure_namespace(authority, namespace);
-    let trust = format!(
-        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{{"StringEquals":{{"gamja:sub":["{expected_sub}"]}}}}}}]}}"#
-    );
-    let _ = authority
-        .authz_store()
-        .upsert_role(
-            &ActorAuthority::root(),
-            UpsertRoleInput {
-                namespace: namespace.into(),
-                name: role_name.into(),
-                description: None,
-                trust_policy_json: trust,
-                attached_policies: vec![],
-                inline_policy_json: Some(policy_json.into()),
-                permission_boundary: None,
-                max_session_secs: 3600,
-                allow_console_admin: false,
-                enabled: true,
-            },
-        )
-        .unwrap();
-    authority.authorizer().invalidate_cache();
-    format!("arn:gamja:iam::{namespace}:role/{role_name}")
+    .await
 }
 
 /// Generate a presigned SigV4 `Action=connect` KVStore/ElastiCache auth token.
@@ -832,41 +649,17 @@ pub struct PresignTokenParams<'a> {
 }
 
 pub fn generate_kvstore_auth_token(p: &PresignTokenParams<'_>) -> String {
-    let amz_date = format_amz_date(p.epoch_secs);
-    let date_stamp = &amz_date[..8];
-    let scope = format!("{date_stamp}/{}/{}/aws4_request", p.region, p.service);
-    let cred = format!("{}/{scope}", p.access_key);
-
-    let mut params: Vec<(String, String)> = vec![
-        ("Action".into(), "connect".into()),
-        ("User".into(), p.user.into()),
-        ("X-Amz-Algorithm".into(), SIGV4_ALGORITHM.into()),
-        ("X-Amz-Credential".into(), cred),
-        ("X-Amz-Date".into(), amz_date.clone()),
-        ("X-Amz-Expires".into(), p.expires_secs.to_string()),
-        ("X-Amz-SignedHeaders".into(), "host".into()),
-    ];
-    if let Some(tok) = p.session_token {
-        params.push(("X-Amz-Security-Token".into(), tok.into()));
-    }
-    let mut encoded: Vec<(String, String)> = params
-        .into_iter()
-        .map(|(k, v)| (uri_encode(k.as_bytes()), uri_encode(v.as_bytes())))
-        .collect();
-    encoded.sort();
-    let canonical_query = encoded
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&");
-
-    let host = p.host_port;
-    let canonical_req = format!("GET\n/\n{canonical_query}\nhost:{host}\n\nhost\n{EMPTY_SHA256}");
-    let req_hash = model::hex::encode(&Sha256::digest(canonical_req.as_bytes()));
-    let string_to_sign = format!("{SIGV4_ALGORITHM}\n{amz_date}\n{scope}\n{req_hash}");
-    let signing_key = derive_signing_key(p.secret_key, date_stamp, p.region, p.service);
-    let mut mac = HmacSha256::new_from_slice(signing_key.as_slice()).unwrap();
-    mac.update(string_to_sign.as_bytes());
-    let sig = model::hex::encode(&mac.finalize().into_bytes());
-    format!("https://{host}/?{canonical_query}&X-Amz-Signature={sig}")
+    crate::common::auth_helpers::presign_connect_token(
+        "https://",
+        p.host_port,
+        p.region,
+        p.service,
+        "User",
+        p.user,
+        p.access_key,
+        p.secret_key,
+        p.session_token,
+        p.epoch_secs,
+        p.expires_secs,
+    )
 }
