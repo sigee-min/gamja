@@ -81,6 +81,39 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         files.write(inode, 0, &file_data)?;
 
         assert_eq!(runtime.pending_status()?.total, 3);
+        let mut bad_framed = contracts::object_meta::S3_METADATA_MAGIC.to_vec();
+        bad_framed.extend_from_slice(
+            format!(
+                r#"{{"checksums":{{}},"content_type":"text/plain","etag":"etag-bad","metadata":{{}},"modified":1700000000,"version":{}}}"#,
+                contracts::object_meta::S3_METADATA_VERSION + 1
+            )
+            .as_bytes(),
+        );
+        let bad_err = objects
+            .put_object_bytes(
+                BUCKET,
+                "bad-framed-ver",
+                b"nope",
+                ObjectCondition::Missing,
+                &bad_framed,
+            )
+            .expect_err("unsupported framed metadata version must fail before approval");
+        assert!(
+            matches!(
+                &bad_err,
+                Error::InvalidArgument(msg) if msg.contains("unsupported object metadata version")
+            ),
+            "expected canonical unsupported-version error, got {bad_err:?}"
+        );
+        assert_eq!(
+            runtime.pending_status()?.total,
+            3,
+            "rejected framed metadata must not be durably approved or queued for checkpoint"
+        );
+        assert!(matches!(
+            objects.head_object(BUCKET, "bad-framed-ver"),
+            Err(Error::NotFound)
+        ));
         let first_batch = runtime.checkpoint(16)?;
         assert!((1..3).contains(&first_batch));
         let mut total = first_batch;
@@ -357,6 +390,35 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
                 })
             })
             .collect();
+        let mut bad_direct_framed = contracts::object_meta::S3_METADATA_MAGIC.to_vec();
+        bad_direct_framed.extend_from_slice(
+            format!(
+                r#"{{"checksums":{{}},"content_type":"text/plain","etag":"etag-bad","metadata":{{}},"modified":1700000000,"version":{}}}"#,
+                contracts::object_meta::S3_METADATA_VERSION + 1
+            )
+            .as_bytes(),
+        );
+        let bad_direct_err = match runtime.admit_put(
+            BUCKET,
+            "bad-direct-ver".into(),
+            ObjectCondition::Missing,
+            bad_direct_framed,
+            credits.acquire(Class::S3, 1, 4)?,
+        ) {
+            Ok(_) => panic!("admit_put must reject unsupported framed metadata version"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                &bad_direct_err,
+                Error::InvalidArgument(msg) if msg.contains("unsupported object metadata version")
+            ),
+            "expected canonical unsupported-version error from admit_put, got {bad_direct_err:?}"
+        );
+        assert!(matches!(
+            objects.head_object(BUCKET, "bad-direct-ver"),
+            Err(Error::NotFound)
+        ));
         let direct = runtime
             .admit_put(
                 BUCKET,

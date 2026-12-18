@@ -24,7 +24,6 @@ use model::{
     ChunkId, CommittedObject, DatasetId, Error, MAX_META_BYTES, MAX_OBJECT_KEY_BYTES, ObjectCommit,
     ObjectCondition, ObjectInfo, ObjectPage, ObjectReference, OperationId, PreparedReceipt, Result,
     cdc::{FastCdcParams, Sketch, slice_with_super_features},
-    validate_meta,
 };
 use std::{
     cmp::Ordering,
@@ -71,7 +70,7 @@ impl PutTarget {
         if pool.metadata.is_retired(dataset)? {
             return Err(Error::DatasetRetiring);
         }
-        validate_meta(&metadata)?;
+        contracts::object_meta::validate_application_metadata(&metadata)?;
         let source = pool
             .object_storage(dataset)
             .metadata
