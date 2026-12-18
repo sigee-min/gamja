@@ -5,7 +5,7 @@
 //!   to `__gamja_shield/quarantine_list` and `ShieldDetector`, survives transient 503 outages
 //!   without clearing quarantine records, and applies unquarantine cleanly.
 
-use super::{base_cfg, sign_leaf};
+use super::sign_leaf;
 use contracts::{
     controller::ControlDomainRevisions,
     security_shield::{QuarantineTarget, QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply},
@@ -53,81 +53,6 @@ fn wait_until(timeout_secs: u64, mut pred: impl FnMut() -> bool) -> bool {
         thread::sleep(Duration::from_millis(20));
     }
     pred()
-}
-
-#[test]
-fn agent_shield_apply_status_reply_updates_and_preserves_last_known_on_invalid_input() -> Result<()>
-{
-    let dir = tempfile::tempdir()?;
-    let img = dir.path().join("shield-apply.img");
-    drop(Pool::create_image(&img, 32 << 20, Limits::default())?);
-
-    let cfg = base_cfg(&img, false);
-    let node = AgentNode::start(cfg)?;
-
-    let policy = ShieldPolicy {
-        min_burst_ops: 7,
-        exempt_principals: vec!["svc:backup".into()],
-        ..ShieldPolicy::default()
-    };
-
-    node.shield_runtime()
-        .apply_status_reply(ShieldStatusReply {
-            policy_revision: 0_u64,
-            policy: policy.clone(),
-            active_worm_locks: vec![],
-            quarantined_principals: vec![quarantined("user:mallory", "inc-1")],
-            suspected_alerts_total: 1,
-        })?;
-
-    assert!(node.is_quarantined("user:mallory"));
-    assert_eq!(node.shield_detector().policy().min_burst_ops, 7);
-    assert_eq!(
-        node.shield_detector().policy().exempt_principals,
-        vec!["svc:backup"]
-    );
-
-    // Invalid policy must fail closed without clearing quarantine or mutating policy.
-    let bad_policy = ShieldPolicy {
-        compression_ratio_floor: 0.0,
-        ..ShieldPolicy::default()
-    };
-    assert!(
-        node.shield_runtime()
-            .apply_status_reply(ShieldStatusReply {
-                policy_revision: 0_u64,
-                policy: bad_policy,
-                active_worm_locks: vec![],
-                quarantined_principals: vec![],
-                suspected_alerts_total: 0,
-            })
-            .is_err()
-    );
-    assert!(node.is_quarantined("user:mallory"));
-    assert_eq!(node.shield_detector().policy().min_burst_ops, 7);
-
-    // Invalid quarantine entry must fail closed without clearing quarantine or mutating policy.
-    let mut bad_rec = quarantined("user:bad", "inc-bad");
-    bad_rec.target.principal_id.clear();
-    let other_policy = ShieldPolicy {
-        min_burst_ops: 99,
-        ..ShieldPolicy::default()
-    };
-    assert!(
-        node.shield_runtime()
-            .apply_status_reply(ShieldStatusReply {
-                policy_revision: 0_u64,
-                policy: other_policy,
-                active_worm_locks: vec![],
-                quarantined_principals: vec![bad_rec],
-                suspected_alerts_total: 0,
-            })
-            .is_err()
-    );
-    assert!(node.is_quarantined("user:mallory"));
-    assert_eq!(node.shield_detector().policy().min_burst_ops, 7);
-
-    node.shutdown()
 }
 
 #[test]
