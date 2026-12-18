@@ -1,6 +1,6 @@
 //! Binary `:7000` `/v1/sqs/*` keep-alive RPC client over `Connection` / `DirectPeerPool` / `AgentPool`.
 
-use super::{ClientConfig, Connection};
+use super::{ClientConfig, Connection, Target, shard_key};
 use contracts::sqs::{
     ChangeMessageVisibilityReq, ExecutionAdmission, ListQueuesReq, ListQueuesResp,
     MAX_SQS_WIRE_FRAME_BYTES, QueueAuthzInfo, SqsError, SqsFuture, SqsOperation, SqsPort,
@@ -10,16 +10,10 @@ use contracts::sqs::{
 use model::Result;
 use pki::tls::ClientTlsConfig;
 
-#[derive(Clone)]
-enum SqsRpcTarget {
-    Direct(Connection),
-    Pooled(crate::AgentPool),
-}
-
 /// Keep-alive `:7000` `/v1/sqs/*` RPC client implementing [`SqsPort`].
 #[derive(Clone)]
 pub struct SqsRpcClient {
-    target: SqsRpcTarget,
+    target: Target,
 }
 
 impl SqsRpcClient {
@@ -36,43 +30,26 @@ impl SqsRpcClient {
 
     pub(crate) fn from_connection(connection: Connection) -> Self {
         Self {
-            target: SqsRpcTarget::Direct(connection),
+            target: Target::Direct(connection),
         }
     }
 
     pub(crate) fn from_pool(pool: crate::AgentPool) -> Self {
         Self {
-            target: SqsRpcTarget::Pooled(pool),
+            target: Target::Pooled(pool),
         }
     }
 
     fn connection_for_request(&self, req: &SqsRpcRequest) -> Result<Connection> {
-        match &self.target {
-            SqsRpcTarget::Direct(conn) => Ok(conn.clone()),
-            SqsRpcTarget::Pooled(pool) => match sqs_shard_key(req) {
-                Some(key) => pool.connection_for_key(&key),
-                None => pool.primary_connection(),
-            },
-        }
-    }
-
-    fn all_connections(&self) -> Result<Vec<Connection>> {
-        match &self.target {
-            SqsRpcTarget::Direct(conn) => Ok(vec![conn.clone()]),
-            SqsRpcTarget::Pooled(pool) => pool.all_group_leader_connections(),
+        match sqs_shard_key(req) {
+            Some(key) => self.target.for_key(&key),
+            None => self.target.primary(),
         }
     }
 
     /// Returns `true` when `self` and `other` share the same underlying keep-alive transport.
     pub fn shares_connection(&self, other: &Self) -> bool {
-        let conn = |c: &Self| match &c.target {
-            SqsRpcTarget::Direct(conn) => Ok(conn.clone()),
-            SqsRpcTarget::Pooled(pool) => pool.primary_connection(),
-        };
-        match (conn(self), conn(other)) {
-            (Ok(a), Ok(b)) => a.shares_transport(&b),
-            _ => false,
-        }
+        self.target.shares_connection(&other.target)
     }
 
     async fn call_on(
@@ -80,11 +57,10 @@ impl SqsRpcClient {
         path: &str,
         payload: Vec<u8>,
     ) -> SqsResult<SqsRpcResponse> {
-        let raw = connection
-            .raw_binary_async(path, payload, MAX_SQS_WIRE_FRAME_BYTES)
+        let resp = connection
+            .call_raw_binary_async(path, payload, MAX_SQS_WIRE_FRAME_BYTES, decode_rpc_response)
             .await
             .map_err(SqsError::from_model_error)?;
-        let resp = decode_rpc_response(&raw).map_err(SqsError::from_model_error)?;
         if let SqsRpcResponse::SqsErr(err) = resp {
             return Err(err);
         }
@@ -102,12 +78,7 @@ impl SqsRpcClient {
 
 pub(super) fn format_sqs_shard_key(ns: &str, name: &str) -> Vec<u8> {
     let ns = if ns.is_empty() { "root" } else { ns };
-    let mut key = Vec::with_capacity(6 + ns.len() + name.len());
-    key.extend_from_slice(b"sqs\0");
-    key.extend_from_slice(ns.as_bytes());
-    key.push(0);
-    key.extend_from_slice(name.as_bytes());
-    key
+    shard_key(&[b"sqs", ns.as_bytes(), name.as_bytes()])
 }
 
 fn sqs_url_shard_key(queue_url: &str) -> Vec<u8> {
@@ -184,7 +155,10 @@ impl SqsPort for SqsRpcClient {
 
     fn list_queues<'a>(&'a self, req: &'a ListQueuesReq) -> SqsFuture<'a, ListQueuesResp> {
         Box::pin(async move {
-            let conns = self.all_connections().map_err(SqsError::from_model_error)?;
+            let conns = self
+                .target
+                .all_group_leaders()
+                .map_err(SqsError::from_model_error)?;
             if conns.len() <= 1 {
                 return match self
                     .call_raw(&SqsRpcRequest::ListQueues(req.clone()))

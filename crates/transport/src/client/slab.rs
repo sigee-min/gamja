@@ -160,10 +160,7 @@ impl SlabClient {
     ) -> Result<Vec<u8>> {
         let len_u32 = u32::try_from(len)
             .map_err(|_| Error::InvalidArgument("slab read length exceeds u32".into()))?;
-        let mut w = BinaryWriter::with_capacity(37);
-        w.write_bytes(&replica.0);
-        w.write_u64_be(slab_id.0);
-        w.write_u8(shard_index);
+        let mut w = slab_prefix(37, replica, slab_id, Some(shard_index));
         w.write_u64_be(offset);
         w.write_u32_be(len_u32);
         let reply = self
@@ -190,10 +187,7 @@ impl SlabClient {
                 "slab shard repair exceeds single RPC frame limit".into(),
             ));
         }
-        let mut w = BinaryWriter::with_capacity(40 + data.len());
-        w.write_bytes(&replica.0);
-        w.write_u64_be(slab_id.0);
-        w.write_u8(shard_index);
+        let mut w = slab_prefix(40 + data.len(), replica, slab_id, Some(shard_index));
         w.write_u64_be(offset);
         w.write_bytes_u32(
             data,
@@ -208,10 +202,7 @@ impl SlabClient {
     }
 
     pub fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
-        let mut w = BinaryWriter::with_capacity(25);
-        w.write_bytes(&replica.0);
-        w.write_u64_be(slab_id.0);
-        w.write_u8(shard_index);
+        let w = slab_prefix(25, replica, slab_id, Some(shard_index));
         let _ = self
             .connection
             .raw_binary(PATH_SLAB_DELETE_SHARD, w.into_bytes(), 16)?;
@@ -220,15 +211,28 @@ impl SlabClient {
 
     /// Cold `StripeDir` discovery: read encoded `SlabDescribePayload` for `(replica, slab_id)`.
     pub fn describe_slab(&self, replica: ReplicaId, slab_id: SlabId) -> Result<Vec<u8>> {
-        let mut w = BinaryWriter::with_capacity(24);
-        w.write_bytes(&replica.0);
-        w.write_u64_be(slab_id.0);
+        let w = slab_prefix(24, replica, slab_id, None);
         self.connection.raw_binary(
             PATH_SLAB_DESCRIBE_SLAB,
             w.into_bytes(),
             MAX_DESCRIBE_REPLY_BYTES,
         )
     }
+}
+
+fn slab_prefix(
+    capacity: usize,
+    replica: ReplicaId,
+    slab_id: SlabId,
+    shard_index: Option<u8>,
+) -> BinaryWriter {
+    let mut w = BinaryWriter::with_capacity(capacity);
+    w.write_bytes(&replica.0);
+    w.write_u64_be(slab_id.0);
+    if let Some(idx) = shard_index {
+        w.write_u8(idx);
+    }
+    w
 }
 
 fn validate_append_parts(segment_header: &[u8], stripe_header: &[u8], data: &[u8]) -> Result<()> {

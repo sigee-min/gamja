@@ -49,8 +49,16 @@ impl ObjectClient {
         client_key_pem: &[u8],
     ) -> Result<Self> {
         let epoch = wire::object_owner_epoch(epoch)?;
-        let tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
-        Self::from_connection(Connection::peer(config, Some(tls))?, Some(epoch), None)
+        Self::from_connection(
+            Connection::peer_tls(
+                config,
+                server_ca_pem,
+                client_certificate_pem,
+                client_key_pem,
+            )?,
+            Some(epoch),
+            None,
+        )
     }
 
     /// Attach an `x-gamja-object-scope` header (e.g. `"user"`, `"tenant:s3-parts"`,
@@ -73,18 +81,8 @@ impl ObjectClient {
         epoch: Option<NonZeroU64>,
         scope: Option<&str>,
     ) -> Result<Self> {
-        let epoch = epoch.map(|e| e.get().into());
-        connection.object_owner_epoch = epoch.clone();
-        let client = Self {
-            target: Target::Direct(connection),
-            epoch,
-            scope: None,
-            clone_caps: Arc::new(ArcSwapOption::empty()),
-        };
-        match scope {
-            Some(scope) => client.with_scope(scope),
-            None => Ok(client),
-        }
+        connection.object_owner_epoch = epoch.map(|e| e.get().into());
+        Self::from_target(Target::Direct(connection), epoch, scope)
     }
 
     pub(crate) fn from_pool(
@@ -92,8 +90,12 @@ impl ObjectClient {
         epoch: Option<NonZeroU64>,
         scope: Option<&str>,
     ) -> Result<Self> {
+        Self::from_target(Target::Pooled(pool), epoch, scope)
+    }
+
+    fn from_target(target: Target, epoch: Option<NonZeroU64>, scope: Option<&str>) -> Result<Self> {
         let client = Self {
-            target: Target::Pooled(pool),
+            target,
             epoch: epoch.map(|e| e.get().into()),
             scope: None,
             clone_caps: Arc::new(ArcSwapOption::empty()),

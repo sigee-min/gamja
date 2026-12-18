@@ -175,20 +175,23 @@ impl TablePort for PooledTableClient {
 
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
         req.validate()?;
-        let pk_bytes = req.key.encode_partition_key()?;
-        self.execute_for_key(req.table_id, &pk_bytes, |c| c.get_item(req))
+        self.execute_for_key(req.table_id, &req.key.encode_partition_key()?, |c| {
+            c.get_item(req)
+        })
     }
 
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
         req.validate_with_limit(self.max_item_bytes())?;
-        let pk_bytes = req.key.encode_partition_key()?;
-        self.execute_for_key(req.table_id, &pk_bytes, |c| c.update_item(req))
+        self.execute_for_key(req.table_id, &req.key.encode_partition_key()?, |c| {
+            c.update_item(req)
+        })
     }
 
     fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
         req.validate()?;
-        let pk_bytes = req.key.encode_partition_key()?;
-        self.execute_for_key(req.table_id, &pk_bytes, |c| c.delete_item(req))
+        self.execute_for_key(req.table_id, &req.key.encode_partition_key()?, |c| {
+            c.delete_item(req)
+        })
     }
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
@@ -267,8 +270,9 @@ impl TablePort for PooledTableClient {
 
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
         req.validate_with_limit(self.max_item_bytes())?;
-        let table_id = req.action.table_id();
-        self.execute_for_partition(table_id, req.partition_id, |c| c.prepare_transact_item(req))
+        self.execute_for_partition(req.action.table_id(), req.partition_id, |c| {
+            c.prepare_transact_item(req)
+        })
     }
 
     fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
@@ -330,10 +334,10 @@ impl VectorSearchPort for PooledTableClient {
 
     fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
         req.validate()?;
-        if let Some(pid) = req.partition_id {
-            return self.execute_for_partition(req.table_id, pid, |c| c.compact_vectors(req));
+        match req.partition_id {
+            Some(pid) => self.execute_for_partition(req.table_id, pid, |c| c.compact_vectors(req)),
+            None => self.execute_primary_with_retry(req.table_id, |c| c.compact_vectors(req)),
         }
-        self.execute_primary_with_retry(req.table_id, |c| c.compact_vectors(req))
     }
 
     fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
@@ -361,23 +365,19 @@ impl StreamConsumerPort for PooledTableClient {
 
 impl PartitionDirectoryPort for PooledTableClient {
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-        let schema = self.schema_by_id(table_id)?;
-        Ok((*schema).clone())
+        self.schema_by_id(table_id).map(|s| (*s).clone())
     }
 
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        let schema = self.schema_by_name(name)?;
-        Ok((*schema).clone())
+        self.schema_by_name(name).map(|s| (*s).clone())
     }
 
     fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
-        let dir = self.refresh_directory(table_id)?;
-        Ok((*dir).clone())
+        self.refresh_directory(table_id).map(|d| (*d).clone())
     }
 
     fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
-        let dir = self.directory_for(table_id)?;
-        dir.locate(pk_bytes).cloned()
+        self.directory_for(table_id)?.locate(pk_bytes).cloned()
     }
 }
 

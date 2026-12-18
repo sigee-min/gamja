@@ -1,17 +1,15 @@
 //! Stack registry RPC. Separate mTLS routes for administrators and the IAM enforcement point.
 
 pub use super::handlers::ServiceExtension as Extension;
-use super::{
-    RpcTarget, binary_call,
-    handlers::{ExtService, wire_route},
-};
+use super::handlers::{ExtService, wire_route};
 use crate::{
     AgentPool,
     rpc::frame::QosTier,
     server::{ExtensionRbacPolicy, MultiplexRouter},
 };
-use contracts::stack_rpc::{
-    Call, PATH_STACK, PATH_STACK_DELEGATED, Protocol, Reply, decode, encode,
+use contracts::{
+    rpc_wire::MAX_EXT_RPC_WIRE_BYTES,
+    stack_rpc::{Call, PATH_STACK, PATH_STACK_DELEGATED, Protocol, Reply, decode, encode},
 };
 use model::{Error, Result, io::Class};
 use pki::PeerRole;
@@ -21,22 +19,17 @@ use std::sync::Arc;
 pub const REQUEST_LIMIT: usize = crate::wire::MAX_MESSAGE;
 
 pub fn call<P: Protocol>(pool: &AgentPool, req: &Call<P>) -> Result<Reply<P>> {
-    binary_call(
-        &RpcTarget::Pooled(pool.clone()),
-        PATH_STACK,
-        req,
-        encode,
-        decode,
-    )
+    pool.primary_connection()?
+        .call_binary(PATH_STACK, req, MAX_EXT_RPC_WIRE_BYTES, encode, decode)
 }
 
 /// Only ID Vault may forward a verified public call. The administrative route
 /// remains restricted to CliAdmin, including on clusters with mixed versions.
 pub fn delegated_call<P: Protocol>(pool: &AgentPool, req: &Call<P>) -> Result<Reply<P>> {
-    binary_call(
-        &RpcTarget::Pooled(pool.clone()),
+    pool.primary_connection()?.call_binary(
         PATH_STACK_DELEGATED,
         req,
+        MAX_EXT_RPC_WIRE_BYTES,
         encode,
         decode,
     )
