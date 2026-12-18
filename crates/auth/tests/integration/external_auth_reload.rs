@@ -60,6 +60,7 @@ async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result
         audiences: vec!["sts.gamja.internal".into()],
         allowed_algorithms: Vec::new(),
         jwks_uri_override: Some("http://127.0.0.1:9445/openid/v1/jwks".into()),
+        pinned_jwks: None,
         enabled: true,
     };
     let mut oidc = OidcConfig::new("http://127.0.0.1:9444", "gamja-console");

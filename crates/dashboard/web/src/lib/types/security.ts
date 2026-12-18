@@ -98,6 +98,7 @@ export interface WorkloadOidcIssuerConfig {
   audiences: string[];
   allowed_algorithms: string[];
   jwks_uri_override?: string | null;
+  pinned_jwks?: string | null;
   enabled: boolean;
 }
 

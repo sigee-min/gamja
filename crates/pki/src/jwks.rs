@@ -7,6 +7,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use model::{Error, Result};
 use serde::{Deserialize, de::DeserializeOwned};
+use std::collections::HashSet;
 
 /// Maximum number of JWK entries accepted in a single JWKS document.
 pub const MAX_JWKS_KEYS: usize = 16;
@@ -72,6 +73,37 @@ struct JwkEntry {
     x: Option<String>,
     #[serde(default)]
     y: Option<String>,
+    // RFC 7517/7518 private and symmetric parameters (always rejected in public JWKS).
+    #[serde(default)]
+    d: Option<serde_json::Value>,
+    #[serde(default)]
+    p: Option<serde_json::Value>,
+    #[serde(default)]
+    q: Option<serde_json::Value>,
+    #[serde(default)]
+    dp: Option<serde_json::Value>,
+    #[serde(default)]
+    dq: Option<serde_json::Value>,
+    #[serde(default)]
+    qi: Option<serde_json::Value>,
+    #[serde(default)]
+    oth: Option<serde_json::Value>,
+    #[serde(default)]
+    k: Option<serde_json::Value>,
+}
+
+impl JwkEntry {
+    fn has_private_or_symmetric_material(&self) -> bool {
+        self.kty == "oct"
+            || self.d.is_some()
+            || self.p.is_some()
+            || self.q.is_some()
+            || self.dp.is_some()
+            || self.dq.is_some()
+            || self.qi.is_some()
+            || self.oth.is_some()
+            || self.k.is_some()
+    }
 }
 
 fn deserialize_bounded_keys<'de, D>(deserializer: D) -> std::result::Result<Vec<JwkEntry>, D::Error>
@@ -214,14 +246,21 @@ pub fn parse_jwks(bytes: &[u8], allowed_algorithms: &[Algorithm]) -> Result<Vec<
     if doc.keys.is_empty() || doc.keys.len() > MAX_JWKS_KEYS {
         return Err(Error::Unauthorized);
     }
+    let mut seen_kids = HashSet::with_capacity(doc.keys.len());
     let mut result = Vec::with_capacity(doc.keys.len());
     for key in doc.keys {
+        if key.has_private_or_symmetric_material() {
+            return Err(Error::Unauthorized);
+        }
         let kid = key
             .kid
             .as_deref()
             .filter(|kid| !kid.is_empty() && kid.len() <= 128)
             .ok_or(Error::Unauthorized)?
             .to_owned();
+        if !seen_kids.insert(kid.clone()) {
+            return Err(Error::Unauthorized);
+        }
         if key.usage.as_deref().is_some_and(|usage| usage != "sig")
             || key
                 .key_ops
@@ -284,9 +323,6 @@ pub fn parse_jwks(bytes: &[u8], allowed_algorithms: &[Algorithm]) -> Result<Vec<
             }
             _ => continue,
         };
-        if result.iter().any(|old: &DecodedJwk| old.kid == kid) {
-            return Err(Error::Unauthorized);
-        }
         result.push(DecodedJwk {
             kid,
             kind,

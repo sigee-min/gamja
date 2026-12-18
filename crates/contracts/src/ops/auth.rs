@@ -11,6 +11,9 @@ pub const MAX_WORKLOAD_OIDC_ISSUERS: usize = 16;
 
 /// Maximum number of configured audiences per Workload OIDC issuer.
 pub const MAX_WORKLOAD_OIDC_AUDIENCES: usize = 16;
+
+/// Maximum serialized pinned JWKS document size in bytes (64 KiB, matching `pki::jwks::MAX_JWKS_BYTES`).
+pub const MAX_WORKLOAD_OIDC_JWKS_BYTES: usize = 64 * 1024;
 pub use super::auth_alg::{MAX_WORKLOAD_OIDC_ALGORITHMS, WorkloadOidcAlgorithm};
 
 /// The issuer is the cluster trust anchor. Kubernetes binds namespace and
@@ -48,6 +51,8 @@ pub struct WorkloadOidcIssuerConfig {
     pub allowed_algorithms: Vec<String>,
     #[serde(default)]
     pub jwks_uri_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_jwks: Option<String>,
     #[serde(default)]
     pub enabled: bool,
 }
@@ -67,6 +72,7 @@ impl WorkloadOidcIssuerConfig {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            pinned_jwks: self.pinned_jwks.as_deref().map(|s| s.trim().to_owned()),
             enabled: self.enabled,
         }
     }
@@ -417,6 +423,15 @@ pub fn validate_workload_oidc_issuers(
                 "invalid workload OIDC jwks_uri_override".into(),
             ));
         }
+        if raw
+            .pinned_jwks
+            .as_deref()
+            .is_some_and(|jwks| jwks.len() > MAX_WORKLOAD_OIDC_JWKS_BYTES)
+        {
+            return Err(Error::InvalidArgument(
+                "invalid workload OIDC pinned_jwks".into(),
+            ));
+        }
 
         let norm = raw.normalized();
         if norm.name.is_empty() || norm.name.len() > 64 {
@@ -463,6 +478,18 @@ pub fn validate_workload_oidc_issuers(
 
         if let Some(jwks) = &norm.jwks_uri_override {
             validate_workload_http_url(jwks, false, "invalid workload OIDC jwks_uri_override")?;
+        }
+        if let Some(pinned) = &norm.pinned_jwks {
+            if pinned.is_empty() || pinned.len() > MAX_WORKLOAD_OIDC_JWKS_BYTES {
+                return Err(Error::InvalidArgument(
+                    "invalid workload OIDC pinned_jwks".into(),
+                ));
+            }
+            if norm.jwks_uri_override.is_some() {
+                return Err(Error::InvalidArgument(
+                    "workload OIDC jwks_uri_override and pinned_jwks are mutually exclusive".into(),
+                ));
+            }
         }
         let mut enrolled = HashSet::new();
         if norm.operator_bindings.len() > 64 {
