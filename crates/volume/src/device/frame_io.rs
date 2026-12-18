@@ -72,9 +72,6 @@ fn write_parts_staged<'a>(
 ) -> io::Result<()> {
     use crate::device::direct_io::{self, DIRECT_ALIGN, DirectOp};
 
-    #[cfg(test)]
-    let _alloc_scope = file.staged_alloc_observer().enter();
-
     let slices: Vec<&'a [u8]> = parts.filter(|bytes| !bytes.is_empty()).collect();
     let total: usize = slices.iter().map(|s| s.len()).sum();
     if total == 0 {

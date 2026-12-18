@@ -235,8 +235,6 @@ pub(crate) struct DeviceQueue {
     state: Mutex<State>,
     #[cfg(target_os = "linux")]
     staging_bytes: AtomicUsize,
-    #[cfg(target_os = "linux")]
-    peak_staging_bytes: AtomicUsize,
 }
 
 #[cfg(target_os = "linux")]
@@ -312,15 +310,12 @@ impl DeviceQueue {
             state: Mutex::default(),
             #[cfg(target_os = "linux")]
             staging_bytes: AtomicUsize::new(0),
-            #[cfg(target_os = "linux")]
-            peak_staging_bytes: AtomicUsize::new(0),
         }
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn reserve_staging(&self, bytes: usize) -> StagingReservation<'_> {
         let active = self.staging_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
-        self.peak_staging_bytes.fetch_max(active, Ordering::AcqRel);
         if let Some(limits) = self.limits.get() {
             debug_assert!(
                 active <= limits.bytes,
