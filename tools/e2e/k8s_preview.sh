@@ -1244,11 +1244,13 @@ printf '%s\n' "${POD_ENV}" | grep -q '^GAMJA_TABLE_ITEMS_BRANCH_ID=.'
 # Exercise STS AssumeRoleWithWebIdentity and a real write/read round-trip against the isolated
 # preview branch table using only the projected KSA web-identity credentials (POSIX sh / dash).
 PREVIEW_CA_IN_POD=""
+PREVIEW_CONNECT_TO=""
 if [ -n "${INGRESS_CA}" ]; then
   PREVIEW_CA_IN_POD="/tmp/gamja-e2e-ca.crt"
+  PREVIEW_CONNECT_TO="${GAMJA_DATA_HOST}:443:ingress-nginx-controller.ingress-nginx.svc.cluster.local:443"
   kubectl -n "${PREVIEW_NS}" exec -i "${APP_POD}" -- sh -ceu 'cat > /tmp/gamja-e2e-ca.crt' < "${INGRESS_CA}"
 fi
-kubectl -n "${PREVIEW_NS}" exec "${APP_POD}" -- env PREVIEW_CA_FILE="${PREVIEW_CA_IN_POD}" sh -ceu '
+kubectl -n "${PREVIEW_NS}" exec "${APP_POD}" -- env PREVIEW_CA_FILE="${PREVIEW_CA_IN_POD}" PREVIEW_CONNECT_TO="${PREVIEW_CONNECT_TO}" sh -ceu '
   trap '\''rm -f /tmp/gamja-e2e-ca.crt'\'' EXIT
   TOKEN="$(cat "${AWS_WEB_IDENTITY_TOKEN_FILE}")"
   test -n "${TOKEN}"
@@ -1256,7 +1258,10 @@ kubectl -n "${PREVIEW_NS}" exec "${APP_POD}" -- env PREVIEW_CA_FILE="${PREVIEW_C
   test -n "${GAMJA_TABLE_ITEMS}"
   test -n "${GAMJA_TABLE_ITEMS_BRANCH_ID}"
   if [ -n "${PREVIEW_CA_FILE:-}" ]; then
-    CREDS="$(curl -fsS --cacert "${PREVIEW_CA_FILE}" -X POST "${GAMJA_ENDPOINT}/sts" \
+    # curl >=7.78 resolves *.localhost to loopback per RFC 6761, bypassing CoreDNS;
+    # --connect-to routes TCP to ingress-nginx while preserving TLS SNI/SAN verification
+    # against the URL host and --cacert.
+    CREDS="$(curl -fsS --cacert "${PREVIEW_CA_FILE}" --connect-to "${PREVIEW_CONNECT_TO}" -X POST "${GAMJA_ENDPOINT}/sts" \
       --data-urlencode "Action=AssumeRoleWithWebIdentity" \
       --data-urlencode "Version=2011-06-15" \
       --data-urlencode "RoleArn=${AWS_ROLE_ARN}" \
