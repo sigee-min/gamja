@@ -557,10 +557,8 @@ PY
   echo "==> Discovering Kubernetes OIDC issuer and JWKS for gamja-controller K8s SA enrollment"
   OIDC_DISCOVERY="$(kubectl get --raw /.well-known/openid-configuration)"
   OIDC_ISSUER="$(printf '%s\n' "${OIDC_DISCOVERY}" | jq -r '.issuer')"
-  OIDC_JWKS_URI="$(printf '%s\n' "${OIDC_DISCOVERY}" | jq -r '.jwks_uri')"
   OIDC_JWKS_JSON="$(kubectl get --raw /openid/v1/jwks)"
   if [ -z "${OIDC_ISSUER}" ] || [ "${OIDC_ISSUER}" = "null" ] \
-     || [ -z "${OIDC_JWKS_URI}" ] || [ "${OIDC_JWKS_URI}" = "null" ] \
      || [ -z "${OIDC_JWKS_JSON}" ]; then
     echo "failed to discover Kubernetes OIDC issuer/JWKS" >&2
     exit 1
@@ -853,14 +851,19 @@ gitea_api POST /api/v1/user/repos token \
 kubectl -n argocd create secret generic gitea-token --from-literal=token="${GITEA_TOKEN}"
 
 echo "==> Registering cluster OIDC issuer and GamjaPreviewDeployer role"
-if [ -z "${OIDC_ISSUER:-}" ] || [ -z "${OIDC_JWKS_URI:-}" ]; then
+if [ -z "${OIDC_ISSUER:-}" ] || [ -z "${OIDC_JWKS_JSON:-}" ]; then
   OIDC_DISCOVERY="$(kubectl get --raw /.well-known/openid-configuration)"
   OIDC_ISSUER="$(printf '%s\n' "${OIDC_DISCOVERY}" | jq -r '.issuer')"
-  OIDC_JWKS_URI="$(printf '%s\n' "${OIDC_DISCOVERY}" | jq -r '.jwks_uri')"
-  if [ -z "${OIDC_ISSUER}" ] || [ "${OIDC_ISSUER}" = "null" ] || [ -z "${OIDC_JWKS_URI}" ] || [ "${OIDC_JWKS_URI}" = "null" ]; then
-    echo "failed to discover Kubernetes OIDC issuer/JWKS URI" >&2
+  OIDC_JWKS_JSON="$(kubectl get --raw /openid/v1/jwks)"
+  if [ -z "${OIDC_ISSUER}" ] || [ "${OIDC_ISSUER}" = "null" ] || [ -z "${OIDC_JWKS_JSON}" ]; then
+    echo "failed to discover Kubernetes OIDC issuer/JWKS" >&2
     exit 1
   fi
+fi
+OIDC_JWKS_BYTES="$(printf '%s' "${OIDC_JWKS_JSON}" | wc -c | tr -d '[:space:]')"
+if [ "${OIDC_JWKS_BYTES}" -eq 0 ] || [ "${OIDC_JWKS_BYTES}" -gt 65536 ]; then
+  echo "Kubernetes OIDC JWKS document size (${OIDC_JWKS_BYTES} bytes) is empty or exceeds 65536 bytes" >&2
+  exit 1
 fi
 
 ADMIN_COOKIE_JAR="${TMP_DIR}/admin.cookies"
@@ -892,7 +895,7 @@ fi
 
 OIDC_CONFIG_PAYLOAD="$(jq -n \
   --arg issuer "${OIDC_ISSUER}" \
-  --arg jwks "${OIDC_JWKS_URI}" \
+  --arg pinned_jwks "${OIDC_JWKS_JSON}" \
   --arg cluster_uid "${CLUSTER_UID}" \
   '{
     replace_issuers: [{
@@ -900,7 +903,7 @@ OIDC_CONFIG_PAYLOAD="$(jq -n \
       issuer_url: $issuer,
       audiences: ["gamja-sts"],
       allowed_algorithms: ["RS256", "ES256", "EdDSA"],
-      jwks_uri_override: $jwks,
+      pinned_jwks: $pinned_jwks,
       enabled: true,
       operator_bindings: [{
         cluster_uid: $cluster_uid,
