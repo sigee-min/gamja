@@ -1,7 +1,6 @@
 //! Only a fresh, empty table can receive an initial range. An adopted identity
 //! may already own data elsewhere and must never be placed by a retry.
 use super::*;
-use crate::store::{AGENTS_TABLE, platform_ownership::verify_group};
 use contracts::table::{PartitionId, PartitionRange, PlatformTableIdRecord};
 
 pub(super) fn bound(tx: &volume::kv::WriteTransaction<'_>, id: TableId) -> ApplyResult<bool> {
@@ -51,7 +50,7 @@ pub(super) fn create(
         )
         .into());
     }
-    verify_group(group, member).map_err(|_| {
+    verify_group_agents(&agents, group).map_err(|_| {
         ApplyRejection::resource_exhausted("platform placement unavailable: unconfirmed group")
     })?;
     drop(agents);
@@ -90,12 +89,8 @@ pub(super) fn verify_cover(
         let group = REPLICA_GROUPS_TABLE
             .get_from(&groups, part.group_id.as_bytes().as_slice())?
             .ok_or_else(|| ApplyRejection::conflict("missing platform group"))?;
-        verify_group(&group, |id| {
-            Ok(AGENTS_TABLE
-                .get_from(&agents, id.as_bytes().as_slice())?
-                .map(std::sync::Arc::new))
-        })
-        .map_err(|_| ApplyRejection::conflict("inactive platform group"))?;
+        verify_group_agents(&agents, &group)
+            .map_err(|_| ApplyRejection::conflict("inactive platform group"))?;
     }
     Ok(())
 }

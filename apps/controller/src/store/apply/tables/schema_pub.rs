@@ -1,8 +1,10 @@
 use super::super::{ApplyRejection, ApplyResult};
+use super::{
+    commit_topology_delta, ensure_no_active_split, load_partition_directory, ok_unchanged,
+};
 use crate::store::{
-    PARTITION_DIRECTORIES_TABLE, TABLE_CATALOG_TABLE, TABLE_SCHEMA_PUBLICATIONS_TABLE,
-    TABLE_SPLIT_OPS_TABLE,
-    commands::{ApplyOutcome, RaftMeta, TableSchemaPublication},
+    TABLE_CATALOG_TABLE, TABLE_SCHEMA_PUBLICATIONS_TABLE,
+    commands::{RaftMeta, TableSchemaPublication},
     snapshot::{CatalogSnapshotDelta, SnapshotDelta},
 };
 use contracts::table::{TableId, TableSchema, TableSchemaUpdate, directory_epoch_mismatch_message};
@@ -11,14 +13,11 @@ pub(super) fn find_table_schema_by_id(
     tbl: &volume::kv::Table<'_, '_, &[u8], &[u8]>,
     table_id: TableId,
 ) -> ApplyResult<TableSchema> {
-    for row in tbl.iter()? {
-        let (_, val) = row?;
-        let candidate = TABLE_CATALOG_TABLE.codec().decode(val.value())?;
-        if candidate.id == table_id {
-            return Ok(candidate);
-        }
-    }
-    Err(ApplyRejection::not_found(format!("table {table_id} not found")).into())
+    TABLE_CATALOG_TABLE
+        .scan(tbl)?
+        .into_iter()
+        .find(|candidate| candidate.id == table_id)
+        .ok_or_else(|| ApplyRejection::not_found(format!("table {table_id} not found")).into())
 }
 
 pub(super) fn ensure_no_pending_schema_publication(
@@ -79,17 +78,9 @@ pub(super) fn apply_update_table_schema(
     let schema = find_table_schema_by_id(&tbl, table_id)?;
     drop(tbl);
 
-    let key = table_id.get().to_be_bytes();
-    let split_tbl = tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
-    if let Some(op) = TABLE_SPLIT_OPS_TABLE.get_from(&split_tbl, key.as_slice())? {
-        return Err(ApplyRejection::conflict(format!(
-            "table {table_id} has active split op {} in phase {:?}",
-            op.op_id, op.phase
-        ))
-        .into());
-    }
-    drop(split_tbl);
+    ensure_no_active_split(tx, table_id)?;
 
+    let key = table_id.get().to_be_bytes();
     let mut pub_tbl = tx.open_table(TABLE_SCHEMA_PUBLICATIONS_TABLE.def())?;
     let pending = TABLE_SCHEMA_PUBLICATIONS_TABLE.get_from(&pub_tbl, key.as_slice())?;
 
@@ -106,13 +97,7 @@ pub(super) fn apply_update_table_schema(
 
     if let Some(existing) = pending {
         if same_pending_schema_target(&existing.target_schema, &candidate) {
-            return Ok((
-                ApplyOutcome::Ok {
-                    revision: meta.revision,
-                    audit: None,
-                },
-                SnapshotDelta::default(),
-            ));
+            return ok_unchanged(meta);
         }
         return Err(ApplyRejection::conflict(format!(
             "table {table_id} has pending schema publication at version {}",
@@ -122,13 +107,7 @@ pub(super) fn apply_update_table_schema(
     }
 
     if !changed {
-        return Ok((
-            ApplyOutcome::Ok {
-                revision: meta.revision,
-                audit: None,
-            },
-            SnapshotDelta::default(),
-        ));
+        return ok_unchanged(meta);
     }
 
     // Publication order is directional: all primaries must emit before enabling
@@ -148,8 +127,6 @@ pub(super) fn apply_update_table_schema(
     TABLE_SCHEMA_PUBLICATIONS_TABLE.put_into(&mut pub_tbl, key.as_slice(), &pub_rec)?;
     drop(pub_tbl);
 
-    meta.revision = meta.revision.saturating_add(1);
-    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
     let delta = SnapshotDelta {
         catalog: CatalogSnapshotDelta {
             upsert_tables,
@@ -158,13 +135,7 @@ pub(super) fn apply_update_table_schema(
         },
         ..SnapshotDelta::default()
     };
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: None,
-        },
-        delta,
-    ))
+    commit_topology_delta(tx, meta, None, delta)
 }
 
 pub(super) fn apply_complete_table_schema_publication(
@@ -184,38 +155,14 @@ pub(super) fn apply_complete_table_schema_publication(
 
     let mut tbl = tx.open_table(TABLE_CATALOG_TABLE.def())?;
     let current = find_table_schema_by_id(&tbl, table_id)?;
+    ensure_no_active_split(tx, table_id)?;
+    let dir = load_partition_directory(tx, table_id)?;
 
     let key = table_id.get().to_be_bytes();
-    let split_tbl = tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
-    if let Some(op) = TABLE_SPLIT_OPS_TABLE.get_from(&split_tbl, key.as_slice())? {
-        return Err(ApplyRejection::conflict(format!(
-            "table {table_id} has active split op {} in phase {:?}",
-            op.op_id, op.phase
-        ))
-        .into());
-    }
-    drop(split_tbl);
-
-    let dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
-    let dir = PARTITION_DIRECTORIES_TABLE
-        .get_from(&dir_tbl, key.as_slice())?
-        .ok_or_else(|| {
-            ApplyRejection::not_found(format!(
-                "partition directory for table {table_id} not found"
-            ))
-        })?;
-    drop(dir_tbl);
-
     let mut pub_tbl = tx.open_table(TABLE_SCHEMA_PUBLICATIONS_TABLE.def())?;
     let Some(pub_rec) = TABLE_SCHEMA_PUBLICATIONS_TABLE.get_from(&pub_tbl, key.as_slice())? else {
         if current.schema_version == schema_version {
-            return Ok((
-                ApplyOutcome::Ok {
-                    revision: meta.revision,
-                    audit: None,
-                },
-                SnapshotDelta::default(),
-            ));
+            return ok_unchanged(meta);
         }
         return Err(ApplyRejection::conflict(format!(
             "no pending schema publication for table {table_id} at version {schema_version}"
@@ -247,8 +194,6 @@ pub(super) fn apply_complete_table_schema_publication(
     pub_tbl.remove(key.as_slice())?;
     drop(pub_tbl);
 
-    meta.revision = meta.revision.saturating_add(1);
-    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
     let delta = SnapshotDelta {
         catalog: CatalogSnapshotDelta {
             upsert_tables: vec![pub_rec.target_schema],
@@ -257,11 +202,5 @@ pub(super) fn apply_complete_table_schema_publication(
         },
         ..SnapshotDelta::default()
     };
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: None,
-        },
-        delta,
-    ))
+    commit_topology_delta(tx, meta, None, delta)
 }

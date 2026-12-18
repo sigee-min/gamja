@@ -14,10 +14,10 @@ use super::{
 };
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AUDIT_LOG, MAX_RECORDS, PARTITION_DIRECTORIES_TABLE, PLATFORM_TABLE_IDS_TABLE,
-    REPLICA_GROUPS_TABLE, TABLE_CATALOG_TABLE, TABLE_SCHEMA_PUBLICATIONS_TABLE,
-    TABLE_SPLIT_OPS_TABLE,
-    commands::{ApplyOutcome, ControllerCommand, RaftMeta},
+    AGENTS_TABLE, AUDIT_LOG, MAX_RECORDS, PARTITION_DIRECTORIES_TABLE, PLATFORM_TABLE_IDS_TABLE,
+    REPLICA_GROUPS_TABLE, TABLE_CATALOG_TABLE, TABLE_GENERATIONS_TABLE,
+    TABLE_SCHEMA_PUBLICATIONS_TABLE, TABLE_SPLIT_OPS_TABLE,
+    commands::{ApplyOutcome, ControllerCommand, RaftMeta, StoredGenerationTable},
     snapshot::{CatalogSnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
 };
 use contracts::{
@@ -28,14 +28,113 @@ use contracts::{
     },
 };
 
-pub(super) fn apply_create_table(
+pub(super) enum InstallTarget {
+    Active(TableSchema),
+    Generation(StoredGenerationTable),
+}
+
+pub(super) fn ok_unchanged(meta: &RaftMeta) -> ApplyResult {
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: None,
+        },
+        SnapshotDelta::default(),
+    ))
+}
+
+pub(super) fn commit_topology_delta(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
-    schema: TableSchema,
+    audit: Option<AuditInput>,
+    delta: SnapshotDelta,
+) -> ApplyResult {
+    let entry = if let Some(audit_input) = audit {
+        let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
+        Some(Box::new(append_audit_entry(
+            &mut audit_tbl,
+            &mut meta.audit_head_seq,
+            &mut meta.audit_head_hash,
+            audit_input,
+        )?))
+    } else {
+        None
+    };
+    meta.revision = meta.revision.saturating_add(1);
+    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: entry,
+        },
+        delta,
+    ))
+}
+
+pub(super) fn load_partition_directory(
+    tx: &volume::kv::WriteTransaction<'_>,
+    table_id: TableId,
+) -> ApplyResult<PartitionDirectorySnapshot> {
+    let key = table_id.get().to_be_bytes();
+    let dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
+    PARTITION_DIRECTORIES_TABLE
+        .get_from(&dir_tbl, key.as_slice())?
+        .ok_or_else(|| {
+            ApplyRejection::not_found(format!(
+                "partition directory for table {table_id} not found"
+            ))
+            .into()
+        })
+}
+
+pub(super) fn ensure_no_active_split(
+    tx: &volume::kv::WriteTransaction<'_>,
+    table_id: TableId,
+) -> ApplyResult<()> {
+    let key = table_id.get().to_be_bytes();
+    let split_tbl = tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
+    if let Some(op) = TABLE_SPLIT_OPS_TABLE.get_from(&split_tbl, key.as_slice())? {
+        return Err(ApplyRejection::conflict(format!(
+            "table {table_id} has active split op {} in phase {:?}",
+            op.op_id, op.phase
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+pub(super) fn verify_group_agents(
+    agents: &volume::kv::Table<'_, '_, &[u8], &[u8]>,
+    group: &ReplicaGroupRecord,
+) -> model::Result<()> {
+    crate::store::platform_ownership::verify_group(group, |id| {
+        Ok(AGENTS_TABLE
+            .get_from(agents, id.as_bytes().as_slice())?
+            .map(std::sync::Arc::new))
+    })
+}
+
+/// Single transaction-local installation path for both active catalog tables and
+/// hidden generation tables. Re-validates authoritative metadata, table-ID ownership,
+/// and replica-group bindings against the applying transaction before writing.
+pub(super) fn install_table(
+    tx: &volume::kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    target: InstallTarget,
     directory: PartitionDirectorySnapshot,
     replica_groups: Vec<ReplicaGroupRecord>,
     audit: Option<AuditInput>,
 ) -> ApplyResult {
+    let schema = match &target {
+        InstallTarget::Active(schema) => schema,
+        InstallTarget::Generation(stored) => {
+            stored
+                .generation
+                .validate()
+                .map_err(ApplyRejection::invalid)?;
+            &stored.schema
+        }
+    };
     schema.validate().map_err(ApplyRejection::invalid)?;
     directory.validate().map_err(ApplyRejection::invalid)?;
     if directory.table_id != schema.id {
@@ -49,12 +148,30 @@ pub(super) fn apply_create_table(
     }
 
     let mut tbl = tx.open_table(TABLE_CATALOG_TABLE.def())?;
-    if tbl.get(schema.name.as_bytes())?.is_some() {
-        return Err(ApplyRejection::conflict(table_name_exists_message(&schema.name)).into());
-    }
-    if tbl.len()? >= MAX_RECORDS {
-        return Err(ApplyRejection::resource_exhausted("table_catalog limit reached").into());
-    }
+    let mut gen_tbl = match &target {
+        InstallTarget::Active(schema) => {
+            if tbl.get(schema.name.as_bytes())?.is_some() {
+                return Err(
+                    ApplyRejection::conflict(table_name_exists_message(&schema.name)).into(),
+                );
+            }
+            if tbl.len()? >= MAX_RECORDS {
+                return Err(
+                    ApplyRejection::resource_exhausted("table_catalog limit reached").into(),
+                );
+            }
+            None
+        }
+        InstallTarget::Generation(_) => {
+            let gen_tbl = tx.open_table(TABLE_GENERATIONS_TABLE.def())?;
+            if gen_tbl.len()? >= MAX_RECORDS {
+                return Err(
+                    ApplyRejection::resource_exhausted("table_generations limit reached").into(),
+                );
+            }
+            Some(gen_tbl)
+        }
+    };
 
     let dir_key = schema.id.get().to_be_bytes();
     let mut dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
@@ -71,62 +188,69 @@ pub(super) fn apply_create_table(
         None => {}
         Some(holder) if holder.starts_with(contracts::table::PLATFORM_TABLE_PREFIX) => {
             let err = table_id_conflict(schema.id, &schema.name, &holder);
-            let message = err.message().unwrap_or_default().to_owned();
-            return Err(ApplyRejection::conflict(message).into());
+            return Err(
+                ApplyRejection::conflict(err.message().unwrap_or_default().to_owned()).into(),
+            );
         }
         Some(_) => {
             return Err(ApplyRejection::conflict(table_id_exists_message(schema.id)).into());
         }
     }
 
-    let mut grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
-    validate_partition_groups(&grp_tbl, &directory, &replica_groups)?;
-    for group in &replica_groups {
-        REPLICA_GROUPS_TABLE.put_into(&mut grp_tbl, group.group_id.as_bytes().as_slice(), group)?;
-    }
-    drop(grp_tbl);
+    validate_and_put_replica_groups(tx, &directory, &replica_groups)?;
 
-    TABLE_CATALOG_TABLE.put_into(&mut tbl, schema.name.as_bytes(), &schema)?;
+    let table_id = schema.id;
+    let mut catalog_delta = CatalogSnapshotDelta {
+        upsert_directories: vec![directory.clone()],
+        ..CatalogSnapshotDelta::default()
+    };
+    match target {
+        InstallTarget::Active(schema) => {
+            TABLE_CATALOG_TABLE.put_into(&mut tbl, schema.name.as_bytes(), &schema)?;
+            catalog_delta.upsert_tables.push(schema);
+        }
+        InstallTarget::Generation(stored) => {
+            let gen_tbl = gen_tbl
+                .as_mut()
+                .ok_or_else(|| ApplyRejection::invalid_arg("missing generation table handle"))?;
+            TABLE_GENERATIONS_TABLE.put_into(gen_tbl, dir_key.as_slice(), &stored)?;
+            catalog_delta.upsert_generation_tables.push(stored);
+        }
+    }
+    drop(gen_tbl);
     drop(tbl);
 
     PARTITION_DIRECTORIES_TABLE.put_into(&mut dir_tbl, dir_key.as_slice(), &directory)?;
     drop(dir_tbl);
 
-    let entry = if let Some(audit_input) = audit {
-        let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
-        Some(Box::new(append_audit_entry(
-            &mut audit_tbl,
-            &mut meta.audit_head_seq,
-            &mut meta.audit_head_hash,
-            audit_input,
-        )?))
-    } else {
-        None
-    };
-
-    advance_table_counters(meta, Some(schema.id), &directory);
-    meta.revision = meta.revision.saturating_add(1);
-    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
-
+    advance_table_counters(meta, Some(table_id), &directory);
     let delta = SnapshotDelta {
         topology: TopologySnapshotDelta {
             replica_groups,
             ..TopologySnapshotDelta::default()
         },
-        catalog: CatalogSnapshotDelta {
-            upsert_tables: vec![schema],
-            upsert_directories: vec![directory],
-            ..CatalogSnapshotDelta::default()
-        },
+        catalog: catalog_delta,
         ..SnapshotDelta::default()
     };
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: entry,
-        },
-        delta,
-    ))
+    commit_topology_delta(tx, meta, audit, delta)
+}
+
+pub(super) fn apply_create_table(
+    tx: &volume::kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    schema: TableSchema,
+    directory: PartitionDirectorySnapshot,
+    replica_groups: Vec<ReplicaGroupRecord>,
+    audit: Option<AuditInput>,
+) -> ApplyResult {
+    install_table(
+        tx,
+        meta,
+        InstallTarget::Active(schema),
+        directory,
+        replica_groups,
+        audit,
+    )
 }
 
 pub(super) fn apply_delete_table(
@@ -140,38 +264,15 @@ pub(super) fn apply_delete_table(
         .get_from(&tbl, table_name.as_bytes())?
         .ok_or_else(|| ApplyRejection::not_found(format!("table '{table_name}' not found")))?;
     let dir_key = schema.id.get().to_be_bytes();
-    if tx
-        .open_table(TABLE_SPLIT_OPS_TABLE.def())?
-        .get(dir_key.as_slice())?
-        .is_some()
-    {
-        return Err(ApplyRejection::conflict("table has an active split").into());
-    }
+    ensure_no_active_split(tx, schema.id)?;
     tbl.remove(table_name.as_bytes())?;
     drop(tbl);
 
-    let mut dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
-    dir_tbl.remove(dir_key.as_slice())?;
-    drop(dir_tbl);
+    tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?
+        .remove(dir_key.as_slice())?;
+    tx.open_table(TABLE_SCHEMA_PUBLICATIONS_TABLE.def())?
+        .remove(dir_key.as_slice())?;
 
-    let mut pub_tbl = tx.open_table(TABLE_SCHEMA_PUBLICATIONS_TABLE.def())?;
-    pub_tbl.remove(dir_key.as_slice())?;
-    drop(pub_tbl);
-
-    let entry = if let Some(audit_input) = audit {
-        let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
-        Some(Box::new(append_audit_entry(
-            &mut audit_tbl,
-            &mut meta.audit_head_seq,
-            &mut meta.audit_head_hash,
-            audit_input,
-        )?))
-    } else {
-        None
-    };
-
-    meta.revision = meta.revision.saturating_add(1);
-    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
     let delta = SnapshotDelta {
         catalog: CatalogSnapshotDelta {
             delete_tables: vec![(schema.id, schema.name)],
@@ -181,13 +282,7 @@ pub(super) fn apply_delete_table(
         },
         ..SnapshotDelta::default()
     };
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: entry,
-        },
-        delta,
-    ))
+    commit_topology_delta(tx, meta, audit, delta)
 }
 
 pub(super) fn validate_partition_groups(
@@ -204,6 +299,19 @@ pub(super) fn validate_partition_groups(
             ))
             .into());
         }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_and_put_replica_groups(
+    tx: &volume::kv::WriteTransaction<'_>,
+    directory: &PartitionDirectorySnapshot,
+    replica_groups: &[ReplicaGroupRecord],
+) -> std::result::Result<(), ApplyError> {
+    let mut grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
+    validate_partition_groups(&grp_tbl, directory, replica_groups)?;
+    for group in replica_groups {
+        REPLICA_GROUPS_TABLE.put_into(&mut grp_tbl, group.group_id.as_bytes().as_slice(), group)?;
     }
     Ok(())
 }
