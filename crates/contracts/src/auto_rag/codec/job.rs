@@ -31,25 +31,25 @@ type RetiringHead = (u64, TableId, u64, u64);
 type RetiringTail = (Option<u64>, bool, GenerationRetirement);
 
 #[derive(Serialize, Deserialize)]
-struct JobHead<'a> {
-    bucket: Cow<'a, str>,
-    policy_id: Cow<'a, str>,
-    target_table: Cow<'a, str>,
-    active_generation: u64,
-    active_table_id: TableId,
-    active_provider_fingerprint: Cow<'a, str>,
-    backfill_cursor_after_key: Option<Cow<'a, str>>,
-    backfill_done: bool,
-    backfill_indexed: u64,
-    backfill_pending: u64,
-    backfill_failed: u64,
-    pending_generation: Option<Cow<'a, PendingGeneration>>,
-    retiring_heads: Vec<RetiringHead>,
-    last_reconciled_ms: Option<u64>,
-    updated_at_ms: u64,
-    owned: bool,
-    activated_at: u64,
-}
+struct JobHead<'a>(
+    Cow<'a, str>,
+    Cow<'a, str>,
+    Cow<'a, str>,
+    u64,
+    TableId,
+    Cow<'a, str>,
+    Option<Cow<'a, str>>,
+    bool,
+    u64,
+    u64,
+    u64,
+    Option<Cow<'a, PendingGeneration>>,
+    Vec<RetiringHead>,
+    Option<u64>,
+    u64,
+    bool,
+    u64,
+);
 
 fn check_job(j: &BucketAutoIndexJobRecord, decode: bool) -> Result<()> {
     check_lens(
@@ -100,34 +100,35 @@ fn check_job(j: &BucketAutoIndexJobRecord, decode: bool) -> Result<()> {
 }
 
 /// Encode [`BucketAutoIndexJobRecord`] into a compact BLAKE3-sealed binary frame.
-pub fn encode_bucket_job(job: &BucketAutoIndexJobRecord) -> Result<Vec<u8>> {
-    check_job(job, false)?;
-    let head = JobHead {
-        bucket: Cow::Borrowed(&job.bucket),
-        policy_id: Cow::Borrowed(&job.policy_id),
-        target_table: Cow::Borrowed(&job.target_table),
-        active_generation: job.active_generation,
-        active_table_id: job.active_table_id,
-        active_provider_fingerprint: Cow::Borrowed(&job.active_provider_fingerprint),
-        backfill_cursor_after_key: job.backfill_cursor_after_key.as_deref().map(Cow::Borrowed),
-        backfill_done: job.backfill_done,
-        backfill_indexed: job.backfill_indexed,
-        backfill_pending: job.backfill_pending,
-        backfill_failed: job.backfill_failed,
-        pending_generation: job.pending_generation.as_ref().map(Cow::Borrowed),
-        retiring_heads: job
-            .retiring_generations
-            .iter()
-            .map(|r| (r.generation, r.table_id, r.swapped_at_ms, r.drain_until_ms))
-            .collect(),
-        last_reconciled_ms: job.last_reconciled_ms,
-        updated_at_ms: job.updated_at_ms,
-        owned: job.owned,
-        activated_at: job.activated_at,
-    };
+pub fn encode_bucket_job(j: &BucketAutoIndexJobRecord) -> Result<Vec<u8>> {
+    check_job(j, false)?;
+    let heads: Vec<RetiringHead> = j
+        .retiring_generations
+        .iter()
+        .map(|r| (r.generation, r.table_id, r.swapped_at_ms, r.drain_until_ms))
+        .collect();
+    let head = JobHead(
+        Cow::Borrowed(&j.bucket),
+        Cow::Borrowed(&j.policy_id),
+        Cow::Borrowed(&j.target_table),
+        j.active_generation,
+        j.active_table_id,
+        Cow::Borrowed(&j.active_provider_fingerprint),
+        j.backfill_cursor_after_key.as_deref().map(Cow::Borrowed),
+        j.backfill_done,
+        j.backfill_indexed,
+        j.backfill_pending,
+        j.backfill_failed,
+        j.pending_generation.as_ref().map(Cow::Borrowed),
+        heads,
+        j.last_reconciled_ms,
+        j.updated_at_ms,
+        j.owned,
+        j.activated_at,
+    );
     seal_versioned_frame(AUTO_RAG_JOB_MAGIC, CODEC_VERSION, ENDIAN, 256, |w| {
         encode_into(w.as_mut_vec(), &head, AUTO_RAG_WIRE_CONFIG)?;
-        for r in &job.retiring_generations {
+        for r in &j.retiring_generations {
             encode_into(
                 w.as_mut_vec(),
                 &(r.activated_at, r.owned, r.state),
@@ -150,13 +151,13 @@ pub fn decode_bucket_job(bytes: &[u8]) -> Result<BucketAutoIndexJobRecord> {
     let mut input = WireInput::from_slice(reader.remaining());
     let h: JobHead<'_> = decode_prefix(&mut input, AUTO_RAG_WIRE_CONFIG)?;
     check_len(
-        h.retiring_heads.len(),
+        h.12.len(),
         MAX_BUCKET_GENERATION_HISTORY,
         "retiring_generations",
         true,
     )?;
-    let mut retiring_generations = Vec::with_capacity(h.retiring_heads.len());
-    for (generation, table_id, swapped_at_ms, drain_until_ms) in h.retiring_heads {
+    let mut retiring_generations = Vec::with_capacity(h.12.len());
+    for (generation, table_id, swapped_at_ms, drain_until_ms) in h.12 {
         let (activated_at, owned, state): RetiringTail =
             decode_prefix(&mut input, AUTO_RAG_WIRE_CONFIG)?;
         retiring_generations.push(RetiringGeneration {
@@ -175,23 +176,23 @@ pub fn decode_bucket_job(bytes: &[u8]) -> Result<BucketAutoIndexJobRecord> {
         ));
     }
     let job = BucketAutoIndexJobRecord {
-        bucket: h.bucket.into_owned(),
-        policy_id: h.policy_id.into_owned(),
-        target_table: h.target_table.into_owned(),
-        active_generation: h.active_generation,
-        active_table_id: h.active_table_id,
-        owned: h.owned,
-        activated_at: h.activated_at,
-        active_provider_fingerprint: h.active_provider_fingerprint.into_owned(),
-        backfill_cursor_after_key: h.backfill_cursor_after_key.map(Cow::into_owned),
-        backfill_done: h.backfill_done,
-        backfill_indexed: h.backfill_indexed,
-        backfill_pending: h.backfill_pending,
-        backfill_failed: h.backfill_failed,
-        pending_generation: h.pending_generation.map(Cow::into_owned),
+        bucket: h.0.into_owned(),
+        policy_id: h.1.into_owned(),
+        target_table: h.2.into_owned(),
+        active_generation: h.3,
+        active_table_id: h.4,
+        owned: h.15,
+        activated_at: h.16,
+        active_provider_fingerprint: h.5.into_owned(),
+        backfill_cursor_after_key: h.6.map(Cow::into_owned),
+        backfill_done: h.7,
+        backfill_indexed: h.8,
+        backfill_pending: h.9,
+        backfill_failed: h.10,
+        pending_generation: h.11.map(Cow::into_owned),
         retiring_generations,
-        last_reconciled_ms: h.last_reconciled_ms,
-        updated_at_ms: h.updated_at_ms,
+        last_reconciled_ms: h.13,
+        updated_at_ms: h.14,
     };
     check_job(&job, true)?;
     Ok(job)

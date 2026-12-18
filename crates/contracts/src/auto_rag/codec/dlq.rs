@@ -108,8 +108,8 @@ fn check_event(e: &AutoRagObjectEvent, decode: bool) -> Result<()> {
             total = total.saturating_add(chunk.len() as u64);
             if total > MAX_AUTO_RAG_OBJECT_BYTES {
                 return Err(if decode {
-                    Error::Corruption(
-                        "corrupt auto_rag source_chunks exceeds MAX_AUTO_RAG_OBJECT_BYTES".into(),
+                    Error::corruption(
+                        "corrupt auto_rag source_chunks exceeds MAX_AUTO_RAG_OBJECT_BYTES",
                     )
                 } else {
                     Error::InvalidArgument(
@@ -146,11 +146,8 @@ pub fn encode_dlq_record(record: &AutoRagDlqRecord) -> Result<Vec<u8>> {
 pub fn encode_dlq_record_with_prefix(record: &AutoRagDlqRecord, prefix: &[u8]) -> Result<Vec<u8>> {
     check_entry(&record.entry, false)?;
     check_event(&record.event, false)?;
-    let payload_hint = record
-        .event
-        .payload
-        .as_ref()
-        .map_or(0, Vec::len)
+    let hint = 512usize
+        .saturating_add(record.event.payload.as_ref().map_or(0, Vec::len))
         .saturating_add(
             record
                 .event
@@ -163,7 +160,7 @@ pub fn encode_dlq_record_with_prefix(record: &AutoRagDlqRecord, prefix: &[u8]) -
         AUTO_RAG_DLQ_RECORD_MAGIC,
         CODEC_VERSION,
         ENDIAN,
-        512usize.saturating_add(payload_hint),
+        hint,
         |w| {
             encode_into(
                 w.as_mut_vec(),

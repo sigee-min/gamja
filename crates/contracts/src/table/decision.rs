@@ -447,7 +447,7 @@ impl InventoryHold {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BranchDecision {
     ProjectionRead(crate::projection_id::ProjectionId),
     ProjectionCas {
@@ -467,76 +467,77 @@ pub enum BranchDecision {
     },
 }
 
-#[derive(Serialize, Deserialize)]
-enum BranchDecisionBin<'a> {
-    Read(std::borrow::Cow<'a, str>),
-    CompareExchange(
-        Option<std::borrow::Cow<'a, BranchReservation>>,
-        std::borrow::Cow<'a, BranchReservation>,
-    ),
-    ProbeBranch(std::borrow::Cow<'a, BranchReservation>, u64, u64),
-    ProjectionRead(std::borrow::Cow<'a, crate::projection_id::ProjectionId>),
-    ProjectionCas(
-        Option<std::borrow::Cow<'a, ProjectionClaim>>,
-        std::borrow::Cow<'a, ProjectionClaim>,
-    ),
-    ProbeProjection(std::borrow::Cow<'a, ProjectionClaim>, u64, u64),
-}
+mod branch_decision_bin {
+    use super::{BranchDecision, BranchReservation, InventoryHold, ProjectionClaim};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::borrow::Cow::{self, Borrowed};
 
-impl Serialize for BranchDecision {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        use std::borrow::Cow::Borrowed;
-        match self {
-            Self::Read(id) => BranchDecisionBin::Read(Borrowed(id)),
-            Self::CompareExchange { expected, next } => BranchDecisionBin::CompareExchange(
-                expected.as_deref().map(Borrowed),
-                Borrowed(next),
-            ),
-            Self::Probe {
+    #[derive(Serialize, Deserialize)]
+    enum Bin<'a> {
+        Read(Cow<'a, str>),
+        CompareExchange(
+            Option<Cow<'a, BranchReservation>>,
+            Cow<'a, BranchReservation>,
+        ),
+        ProbeBranch(Cow<'a, BranchReservation>, u64, u64),
+        ProjectionRead(Cow<'a, crate::projection_id::ProjectionId>),
+        ProjectionCas(Option<Cow<'a, ProjectionClaim>>, Cow<'a, ProjectionClaim>),
+        ProbeProjection(Cow<'a, ProjectionClaim>, u64, u64),
+    }
+
+    pub fn serialize<S: Serializer>(v: &BranchDecision, s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            return v.serialize(s);
+        }
+        match v {
+            BranchDecision::Read(id) => Bin::Read(Borrowed(id)),
+            BranchDecision::CompareExchange { expected, next } => {
+                Bin::CompareExchange(expected.as_deref().map(Borrowed), Borrowed(next))
+            }
+            BranchDecision::Probe {
                 hold,
                 epoch,
                 revision,
             } => match hold.as_ref() {
-                InventoryHold::Branch(b) => {
-                    BranchDecisionBin::ProbeBranch(Borrowed(b), *epoch, *revision)
-                }
+                InventoryHold::Branch(b) => Bin::ProbeBranch(Borrowed(b), *epoch, *revision),
                 InventoryHold::Projection(p) => {
-                    BranchDecisionBin::ProbeProjection(Borrowed(p), *epoch, *revision)
+                    Bin::ProbeProjection(Borrowed(p), *epoch, *revision)
                 }
             },
-            Self::ProjectionRead(id) => BranchDecisionBin::ProjectionRead(Borrowed(id)),
-            Self::ProjectionCas { expected, next } => {
-                BranchDecisionBin::ProjectionCas(expected.as_deref().map(Borrowed), Borrowed(next))
+            BranchDecision::ProjectionRead(id) => Bin::ProjectionRead(Borrowed(id)),
+            BranchDecision::ProjectionCas { expected, next } => {
+                Bin::ProjectionCas(expected.as_deref().map(Borrowed), Borrowed(next))
             }
         }
         .serialize(s)
     }
-}
 
-impl<'de> Deserialize<'de> for BranchDecision {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        Ok(match BranchDecisionBin::deserialize(d)? {
-            BranchDecisionBin::Read(id) => Self::Read(id.into_owned()),
-            BranchDecisionBin::CompareExchange(expected, next) => Self::CompareExchange {
-                expected: expected.map(|b| Box::new(b.into_owned())),
-                next: next.into_owned(),
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Box<BranchDecision>, D::Error> {
+        if d.is_human_readable() {
+            return Box::<BranchDecision>::deserialize(d);
+        }
+        Ok(Box::new(match Bin::deserialize(d)? {
+            Bin::Read(id) => BranchDecision::Read(id.into_owned()),
+            Bin::CompareExchange(e, n) => BranchDecision::CompareExchange {
+                expected: e.map(|b| Box::new(b.into_owned())),
+                next: n.into_owned(),
             },
-            BranchDecisionBin::ProbeBranch(b, epoch, revision) => Self::Probe {
+            Bin::ProbeBranch(b, epoch, revision) => BranchDecision::Probe {
                 hold: Box::new(InventoryHold::Branch(b.into_owned())),
                 epoch,
                 revision,
             },
-            BranchDecisionBin::ProjectionRead(id) => Self::ProjectionRead(id.into_owned()),
-            BranchDecisionBin::ProjectionCas(expected, next) => Self::ProjectionCas {
-                expected: expected.map(|p| Box::new(p.into_owned())),
-                next: Box::new(next.into_owned()),
+            Bin::ProjectionRead(id) => BranchDecision::ProjectionRead(id.into_owned()),
+            Bin::ProjectionCas(e, n) => BranchDecision::ProjectionCas {
+                expected: e.map(|p| Box::new(p.into_owned())),
+                next: Box::new(n.into_owned()),
             },
-            BranchDecisionBin::ProbeProjection(p, epoch, revision) => Self::Probe {
+            Bin::ProbeProjection(p, epoch, revision) => BranchDecision::Probe {
                 hold: Box::new(InventoryHold::Projection(p.into_owned())),
                 epoch,
                 revision,
             },
-        })
+        }))
     }
 }
 
@@ -579,8 +580,19 @@ pub struct DecisionId {
     pub transaction: TransactId,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "DecisionId")]
+struct DecisionIdJson {
+    authority: Option<DecisionAuthority>,
+    scope: [u8; 32],
+    transaction: TransactId,
+}
+
 impl Serialize for DecisionId {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            return DecisionIdJson::serialize(self, s);
+        }
         let mut auth = [0u8; 24];
         if let Some(a) = self.authority {
             auth[..16].copy_from_slice(&a.group.0);
@@ -592,6 +604,9 @@ impl Serialize for DecisionId {
 
 impl<'de> Deserialize<'de> for DecisionId {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        if d.is_human_readable() {
+            return DecisionIdJson::deserialize(d);
+        }
         let (scope, tx, auth) = <([u8; 32], [u8; 16], [u8; 24])>::deserialize(d)?;
         let mut bytes = [0u8; Self::ENCODED_LEN];
         bytes[..32].copy_from_slice(&scope);
@@ -976,6 +991,7 @@ pub enum DecisionRequest {
     /// Unbound only inside the routing Agent. Agent peers require exact authority.
     Branch {
         authority: Option<DecisionAuthority>,
+        #[serde(with = "branch_decision_bin")]
         request: Box<BranchDecision>,
     },
 }

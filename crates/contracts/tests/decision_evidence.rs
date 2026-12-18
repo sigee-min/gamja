@@ -412,3 +412,214 @@ fn decision_codec_handles_fork_and_deadline_combinations_and_rejects_obsolete_or
 
     Ok(())
 }
+
+#[test]
+fn bounded_binary_payload_regressions() -> Result<()> {
+    use contracts::{
+        replication::{AuthorityTerm, ReplicaGroupId},
+        table::{
+            AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, ConditionExpr, Item,
+            MAX_ATTRIBUTE_DEPTH, PutItemReq, ReturnValues, TableId, TableRpcRequest,
+            TransactWriteAction, TransactWriteReq,
+            decision::{BranchDecision, InventoryHold},
+            decode_attribute_value, encode_attribute_value,
+        },
+    };
+    use std::{collections::BTreeMap, sync::Arc};
+
+    let tid = TableId(7);
+
+    // 1) AttributeValue::Bs elements > MAX_COLLECTION_LEN (16,384) roundtrip as raw bytes.
+    let bs_val = AttributeValue::Bs(vec![vec![0xAB; 20_000], vec![0xCD; 25_000]]);
+    let bs_req = TableRpcRequest::PutItem(PutItemReq {
+        table_id: tid,
+        item: Item::from([
+            ("pk".into(), AttributeValue::S("k".into())),
+            ("bs".into(), bs_val.clone()),
+        ]),
+        condition: None,
+        return_values: ReturnValues::None,
+    });
+    let bs_wire = encode_rpc_request(&bs_req)?;
+    assert_eq!(decode_rpc_request(&bs_wire)?, bs_req);
+    assert_eq!(
+        serde_json::from_slice::<AttributeValue>(&serde_json::to_vec(&bs_val).unwrap()).unwrap(),
+        bs_val
+    );
+
+    // 2) Duplicate map keys fail closed with Corruption across Item, AttributeValue::M,
+    //    expr_attr_names, and expr_attr_values.
+    let mutate_dup = |req: &TableRpcRequest, from: &[u8], to: &[u8]| -> Vec<u8> {
+        let mut wire = encode_rpc_request(req).unwrap();
+        let pos = wire
+            .windows(from.len())
+            .position(|w| w == from)
+            .expect("marker key present on wire");
+        wire[pos..pos + to.len()].copy_from_slice(to);
+        wire
+    };
+    let dup_item = TableRpcRequest::PutItem(PutItemReq {
+        table_id: tid,
+        item: Item::from([
+            ("k1".into(), AttributeValue::S("a".into())),
+            ("k2".into(), AttributeValue::S("b".into())),
+        ]),
+        condition: None,
+        return_values: ReturnValues::None,
+    });
+    assert!(matches!(
+        decode_rpc_request(&mutate_dup(&dup_item, b"k2", b"k1")),
+        Err(Error::Corruption(_))
+    ));
+    let dup_nested_m = TableRpcRequest::PutItem(PutItemReq {
+        table_id: tid,
+        item: Item::from([(
+            "m".into(),
+            AttributeValue::M(BTreeMap::from([
+                ("n1".into(), AttributeValue::Bool(true)),
+                ("n2".into(), AttributeValue::Bool(false)),
+            ])),
+        )]),
+        condition: None,
+        return_values: ReturnValues::None,
+    });
+    assert!(matches!(
+        decode_rpc_request(&mutate_dup(&dup_nested_m, b"n2", b"n1")),
+        Err(Error::Corruption(_))
+    ));
+    let dup_expr = TableRpcRequest::PutItem(PutItemReq {
+        table_id: tid,
+        item: Item::from([("pk".into(), AttributeValue::S("x".into()))]),
+        condition: Some(ConditionExpr {
+            expression: "#a = :a".into(),
+            expr_attr_names: BTreeMap::from([("#a".into(), "x".into()), ("#b".into(), "y".into())]),
+            expr_attr_values: BTreeMap::from([
+                (":a".into(), AttributeValue::S("1".into())),
+                (":b".into(), AttributeValue::S("2".into())),
+            ]),
+        }),
+        return_values: ReturnValues::None,
+    });
+    assert!(matches!(
+        decode_rpc_request(&mutate_dup(&dup_expr, b"#b", b"#a")),
+        Err(Error::Corruption(_))
+    ));
+    assert!(matches!(
+        decode_rpc_request(&mutate_dup(&dup_expr, b":b", b":a")),
+        Err(Error::Corruption(_))
+    ));
+
+    // 3) Depth accounting: depth 32 passes (including inside PutItem/BatchWrite/TransactWrite),
+    //    depth 33 fails.
+    let nested_list = |levels: usize| -> AttributeValue {
+        let mut v = AttributeValue::Null;
+        for _ in 1..levels {
+            v = AttributeValue::L(vec![v]);
+        }
+        v
+    };
+    let depth_32 = nested_list(MAX_ATTRIBUTE_DEPTH);
+    assert_eq!(
+        decode_attribute_value(&encode_attribute_value(&depth_32)?)?,
+        depth_32
+    );
+    let depth_33 = AttributeValue::L(vec![depth_32.clone()]);
+    assert!(encode_attribute_value(&depth_33).is_err());
+
+    let deep_item = Item::from([("d".into(), depth_32.clone())]);
+    for req in [
+        TableRpcRequest::PutItem(PutItemReq {
+            table_id: tid,
+            item: deep_item.clone(),
+            condition: None,
+            return_values: ReturnValues::None,
+        }),
+        TableRpcRequest::BatchWrite(BatchWriteReq {
+            tables: vec![BatchWriteTableOps {
+                table_id: tid,
+                ops: vec![BatchWriteOp::Put(deep_item.clone())],
+            }],
+        }),
+        TableRpcRequest::TransactWrite(TransactWriteReq {
+            client_request_token: None,
+            items: vec![Arc::new(TransactWriteAction::Put {
+                table_id: tid,
+                item: deep_item.clone(),
+                condition: None,
+            })],
+        }),
+    ] {
+        assert_eq!(decode_rpc_request(&encode_rpc_request(&req)?)?, req);
+    }
+    // Hand-wrap depth 32 into depth 33 on the wire for decode_attribute_value and PutItemReq.
+    let mut deep_attr_wire = encode_attribute_value(&depth_32)?;
+    let mut over_attr_wire = deep_attr_wire[..TABLE_WIRE_MAGIC.len() + 1].to_vec();
+    over_attr_wire.push(5); // AttributeValue::L
+    over_attr_wire.extend_from_slice(&1u32.to_be_bytes());
+    over_attr_wire.extend_from_slice(&deep_attr_wire[TABLE_WIRE_MAGIC.len() + 1..]);
+    assert!(decode_attribute_value(&over_attr_wire).is_err());
+
+    // Inject one extra AttributeValue::L wrapper inside a PutItemReq wire frame.
+    let put_32 = TableRpcRequest::PutItem(PutItemReq {
+        table_id: tid,
+        item: Item::from([("pk".into(), depth_32)]),
+        condition: None,
+        return_values: ReturnValues::None,
+    });
+    deep_attr_wire = encode_rpc_request(&put_32)?;
+    let pk_pos = deep_attr_wire
+        .windows(2)
+        .position(|w| w == b"pk")
+        .expect("pk marker");
+    let attr_start = pk_pos + 2;
+    let mut put_33_wire = deep_attr_wire[..attr_start].to_vec();
+    put_33_wire.push(5); // extra AttributeValue::L
+    put_33_wire.extend_from_slice(&1u32.to_be_bytes());
+    put_33_wire.extend_from_slice(&deep_attr_wire[attr_start..]);
+    assert!(decode_rpc_request(&put_33_wire).is_err());
+
+    // 4) DecisionId and BranchDecision preserve human-readable JSON representation.
+    let id = DecisionId::table(TransactId([0x42; 16]));
+    let id_json = serde_json::to_value(id).unwrap();
+    let id_obj = id_json
+        .as_object()
+        .expect("DecisionId JSON must be an object");
+    assert!(id_obj.contains_key("authority"));
+    assert!(id_obj.contains_key("scope"));
+    assert!(id_obj.contains_key("transaction"));
+    assert_eq!(serde_json::from_value::<DecisionId>(id_json).unwrap(), id);
+
+    let branch = BranchReservation {
+        branch: "feature/json-check".into(),
+        revision: 1,
+        incarnation: 1,
+        operation: [0x11; 16],
+        placement: BranchPlacement {
+            participant: DecisionAuthority {
+                group: ReplicaGroupId([0x22; 16]),
+                term: AuthorityTerm(3),
+            },
+            shard: 1,
+            epoch: 2,
+            revision: 3,
+        },
+        phase: BranchPhase::Live,
+        fork: None,
+    };
+    let probe = BranchDecision::Probe {
+        hold: Box::new(InventoryHold::Branch(branch)),
+        epoch: 4,
+        revision: 5,
+    };
+    let probe_json = serde_json::to_value(&probe).unwrap();
+    assert!(
+        probe_json.get("Probe").is_some(),
+        "BranchDecision::Probe JSON must preserve canonical variant name: {probe_json}"
+    );
+    assert_eq!(
+        serde_json::from_value::<BranchDecision>(probe_json).unwrap(),
+        probe
+    );
+
+    Ok(())
+}

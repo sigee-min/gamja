@@ -65,7 +65,7 @@ pub(super) const CTRL_WIRE_CONFIG: WireConfig = WireConfig {
     label: "control wire",
 };
 
-fn map_validation_as_corruption(err: Error, label: &'static str) -> Error {
+fn as_corrupt(err: Error, label: &'static str) -> Error {
     match err {
         Error::Corruption(detail) => Error::Corruption(detail),
         other => Error::Corruption(format!("corrupt {label}: {other}").into()),
@@ -98,23 +98,6 @@ fn validate_topology_delta_bounds(delta: &TopologyDelta) -> Result<()> {
     delta.validate()
 }
 
-fn encode_cluster_map(w: &mut BinaryWriter, map: &ClusterMapEpoch) -> Result<()> {
-    validate_cluster_map_bounds(map)?;
-    encode_into(
-        w.as_mut_vec(),
-        &(
-            map.epoch,
-            map.revision,
-            map.min_term,
-            map.decision_group,
-            &map.agents,
-            &map.replica_groups,
-            &map.unavailable_replicas,
-        ),
-        CTRL_WIRE_CONFIG,
-    )
-}
-
 type ClusterMapWire = (
     u64,
     u64,
@@ -124,6 +107,23 @@ type ClusterMapWire = (
     Vec<ReplicaGroupRecord>,
     Vec<ReplicaId>,
 );
+
+fn encode_cluster_map(w: &mut BinaryWriter, m: &ClusterMapEpoch) -> Result<()> {
+    validate_cluster_map_bounds(m)?;
+    encode_into(
+        w.as_mut_vec(),
+        &(
+            m.epoch,
+            m.revision,
+            m.min_term,
+            m.decision_group,
+            &m.agents,
+            &m.replica_groups,
+            &m.unavailable_replicas,
+        ),
+        CTRL_WIRE_CONFIG,
+    )
+}
 
 fn decode_cluster_map(input: &mut WireInput<'_>) -> Result<ClusterMapEpoch> {
     let (epoch, revision, min_term, decision_group, agents, replica_groups, unavailable_replicas): ClusterMapWire =
@@ -137,8 +137,7 @@ fn decode_cluster_map(input: &mut WireInput<'_>) -> Result<ClusterMapEpoch> {
         replica_groups,
         unavailable_replicas,
     };
-    validate_cluster_map_bounds(&map)
-        .map_err(|err| map_validation_as_corruption(err, "ClusterMapEpoch"))?;
+    validate_cluster_map_bounds(&map).map_err(|e| as_corrupt(e, "ClusterMapEpoch"))?;
     Ok(map)
 }
 
@@ -181,17 +180,17 @@ pub fn compute_topology_delta_hash(delta: &TopologyDelta) -> Result<[u8; 32]> {
 
 pub(super) fn encode_topology_delta(w: &mut BinaryWriter, delta: &TopologyDelta) -> Result<()> {
     validate_topology_delta_bounds(delta)?;
-    let mut payload_buf = Vec::with_capacity(128);
-    payload_buf.extend_from_slice(TOPOLOGY_DELTA_HASH_DOMAIN);
-    encode_topology_delta_payload(&mut payload_buf, delta)?;
-    let expected = ChunkId::from_bytes(&payload_buf).0;
+    let mut buf = Vec::with_capacity(128);
+    buf.extend_from_slice(TOPOLOGY_DELTA_HASH_DOMAIN);
+    encode_topology_delta_payload(&mut buf, delta)?;
+    let expected = ChunkId::from_bytes(&buf).0;
     if delta.delta_hash != [0u8; 32] && !ct_eq(&delta.delta_hash, &expected) {
         return Err(Error::InvalidArgument(
             "topology delta_hash does not match canonical payload".into(),
         ));
     }
     w.write_bytes(&expected);
-    w.write_bytes(&payload_buf[TOPOLOGY_DELTA_HASH_DOMAIN.len()..]);
+    w.write_bytes(&buf[TOPOLOGY_DELTA_HASH_DOMAIN.len()..]);
     Ok(())
 }
 
@@ -223,8 +222,7 @@ fn decode_topology_delta(input: &mut WireInput<'_>) -> Result<TopologyDelta> {
         removed_groups,
         unavailable_replicas,
     ): TopologyDeltaWire = decode_prefix(input, CTRL_WIRE_CONFIG)?;
-    let remaining_len = input.len();
-    let wire_payload = &payload_before[..payload_before.len().saturating_sub(remaining_len)];
+    let wire_payload = &payload_before[..payload_before.len().saturating_sub(input.len())];
     let delta = TopologyDelta {
         from_revision,
         to_revision,
@@ -237,12 +235,9 @@ fn decode_topology_delta(input: &mut WireInput<'_>) -> Result<TopologyDelta> {
         unavailable_replicas,
         delta_hash,
     };
-    validate_topology_delta_bounds(&delta)
-        .map_err(|err| map_validation_as_corruption(err, "TopologyDelta"))?;
-    let mut hasher_buf = Vec::with_capacity(TOPOLOGY_DELTA_HASH_DOMAIN.len() + wire_payload.len());
-    hasher_buf.extend_from_slice(TOPOLOGY_DELTA_HASH_DOMAIN);
-    hasher_buf.extend_from_slice(wire_payload);
-    if !ct_eq(&delta.delta_hash, &ChunkId::from_bytes(&hasher_buf).0) {
+    validate_topology_delta_bounds(&delta).map_err(|e| as_corrupt(e, "TopologyDelta"))?;
+    let digest = ChunkId::from_parts([TOPOLOGY_DELTA_HASH_DOMAIN, wire_payload]).0;
+    if !ct_eq(&delta.delta_hash, &digest) {
         return Err(Error::Corruption(
             "topology delta BLAKE3 delta_hash mismatch".into(),
         ));
@@ -250,9 +245,6 @@ fn decode_topology_delta(input: &mut WireInput<'_>) -> Result<TopologyDelta> {
     delta.verify_delta_hash()?;
     Ok(delta)
 }
-
-#[derive(Serialize)]
-struct FeaturesRef<'a>(#[serde(with = "crate::binary_serde::vec_u8_len")] &'a Vec<String>);
 
 #[derive(Deserialize)]
 struct FeaturesOwned(#[serde(with = "crate::binary_serde::vec_u8_len")] Vec<String>);
@@ -273,14 +265,9 @@ fn encode_watch_reply_body(w: &mut BinaryWriter, reply: &WatchTopologyDeltaReply
     }
     if let Some(cursor) = reply.next_snapshot_cursor {
         cursor.validate()?;
-        if reply.full_snapshot.is_none() {
+        if reply.full_snapshot.is_none() || cursor.snapshot_revision != reply.revision {
             return Err(Error::InvalidArgument(
-                "watch topology delta reply next_snapshot_cursor requires full_snapshot".into(),
-            ));
-        }
-        if cursor.snapshot_revision != reply.revision {
-            return Err(Error::InvalidArgument(
-                "watch topology delta reply next_snapshot_cursor revision mismatch".into(),
+                "watch topology delta reply invalid next_snapshot_cursor".into(),
             ));
         }
     }
@@ -356,15 +343,7 @@ fn encode_watch_reply_body(w: &mut BinaryWriter, reply: &WatchTopologyDeltaReply
         encode_into(w.as_mut_vec(), cursor, CTRL_WIRE_CONFIG)?;
     }
     if let Some(features) = &reply.active_features {
-        for f in features {
-            if f.len() > MAX_FEATURE_NAME_BYTES {
-                return Err(Error::invalid_input(
-                    "feature",
-                    "feature name exceeds MAX_FEATURE_NAME_BYTES",
-                ));
-            }
-        }
-        encode_into(w.as_mut_vec(), &FeaturesRef(features), CTRL_WIRE_CONFIG)?;
+        write_features(w, features)?;
     }
     Ok(())
 }
@@ -381,27 +360,26 @@ fn decode_watch_reply_body(input: &mut WireInput<'_>) -> Result<WatchTopologyDel
         | WATCH_REPLY_FLAG_HAS_NEXT_CURSOR;
     if flags & WATCH_REPLY_FLAG_NOOP != 0 {
         if flags & (payload_flags | WATCH_REPLY_FLAG_HAS_LEADER_ADDR) != 0 {
-            return Err(Error::Corruption(
-                "corrupt WatchTopologyDeltaReply: NOOP flag cannot combine with payload or leader_addr"
-                    .into(),
+            return Err(Error::corruption(
+                "corrupt WatchTopologyDeltaReply: NOOP flag cannot combine with payload or leader_addr",
             ));
         }
     } else if flags & payload_flags == 0 {
-        return Err(Error::Corruption(
-            "corrupt WatchTopologyDeltaReply: unchanged reply must set NOOP flag".into(),
+        return Err(Error::corruption(
+            "corrupt WatchTopologyDeltaReply: unchanged reply must set NOOP flag",
         ));
     }
     if flags & WATCH_REPLY_FLAG_HAS_NEXT_CURSOR != 0 && flags & WATCH_REPLY_FLAG_HAS_SNAPSHOT == 0 {
-        return Err(Error::Corruption(
-            "corrupt WatchTopologyDeltaReply: next_snapshot_cursor requires full_snapshot".into(),
+        return Err(Error::corruption(
+            "corrupt WatchTopologyDeltaReply: next_snapshot_cursor requires full_snapshot",
         ));
     }
     let (revision, epoch): (u64, u64) = decode_prefix(input, CTRL_WIRE_CONFIG)?;
     let leader_id = if flags & WATCH_REPLY_FLAG_HAS_LEADER_ID != 0 {
         let id: ReplicaId = decode_prefix(input, CTRL_WIRE_CONFIG)?;
         if id == ZERO_REPLICA_ID {
-            return Err(Error::Corruption(
-                "corrupt WatchTopologyDeltaReply: zero leader_id with HAS_LEADER_ID flag".into(),
+            return Err(Error::corruption(
+                "corrupt WatchTopologyDeltaReply: zero leader_id with HAS_LEADER_ID flag",
             ));
         }
         id
@@ -417,9 +395,8 @@ fn decode_watch_reply_body(input: &mut WireInput<'_>) -> Result<WatchTopologyDel
             },
         )?;
         if addr.is_empty() {
-            return Err(Error::Corruption(
-                "corrupt WatchTopologyDeltaReply: empty leader_addr with HAS_LEADER_ADDR flag"
-                    .into(),
+            return Err(Error::corruption(
+                "corrupt WatchTopologyDeltaReply: empty leader_addr with HAS_LEADER_ADDR flag",
             ));
         }
         addr
@@ -436,10 +413,10 @@ fn decode_watch_reply_body(input: &mut WireInput<'_>) -> Result<WatchTopologyDel
         let cursor: SnapshotResyncCursor = decode_prefix(input, CTRL_WIRE_CONFIG)?;
         cursor
             .validate()
-            .map_err(|err| map_validation_as_corruption(err, "SnapshotResyncCursor"))?;
+            .map_err(|e| as_corrupt(e, "SnapshotResyncCursor"))?;
         if cursor.snapshot_revision != revision {
-            return Err(Error::Corruption(
-                "corrupt WatchTopologyDeltaReply: next_snapshot_cursor revision mismatch".into(),
+            return Err(Error::corruption(
+                "corrupt WatchTopologyDeltaReply: next_snapshot_cursor revision mismatch",
             ));
         }
         Some(cursor)
@@ -498,31 +475,29 @@ fn open_ctrl_sealed<'a>(
 ) -> Result<WireInput<'a>> {
     if bytes.len() > MAX_CTRL_FRAME_BYTES {
         return Err(Error::Corruption(
-            format!(
-                "corrupt {label}: frame size {} exceeds MAX_CTRL_FRAME_BYTES ({MAX_CTRL_FRAME_BYTES})",
-                bytes.len()
-            )
-            .into(),
+            format!("corrupt {label}: frame size {} exceeds MAX_CTRL_FRAME_BYTES ({MAX_CTRL_FRAME_BYTES})", bytes.len()).into(),
         ));
     }
-    let reader = open_sealed_frame(bytes, magic.as_bytes(), version, WIRE_ENDIAN, label)?;
-    Ok(WireInput::from_slice(reader.remaining()))
+    Ok(WireInput::from_slice(
+        open_sealed_frame(bytes, magic.as_bytes(), version, WIRE_ENDIAN, label)?.remaining(),
+    ))
 }
 
 macro_rules! ctrl_frame_pair {
-    ($enc:ident, $dec:ident, $ty:ty, $magic:expr, $ver:expr, $label:literal, |$v:ident| $hint:expr) => {
+    ($enc:ident, $dec:ident, $ty:ty, $magic:expr, $ver:expr, $label:literal, |$v:ident| $check:expr, $hint:expr) => {
         pub fn $enc($v: &$ty) -> Result<Vec<u8>> {
-            $v.validate()?;
+            $check?;
             encode_ctrl_sealed($magic, $ver, $hint, $label, |w| {
                 encode_into(w.as_mut_vec(), $v, CTRL_WIRE_CONFIG)
             })
         }
         pub fn $dec(bytes: &[u8]) -> Result<$ty> {
-            let input = open_ctrl_sealed(bytes, $magic, $ver, $label)?;
-            let val: $ty = decode_exact(input, CTRL_WIRE_CONFIG)?;
-            val.validate()
-                .map_err(|err| map_validation_as_corruption(err, $label))?;
-            Ok(val)
+            let $v: $ty = decode_exact(
+                open_ctrl_sealed(bytes, $magic, $ver, $label)?,
+                CTRL_WIRE_CONFIG,
+            )?;
+            $check.map_err(|e| as_corrupt(e, $label))?;
+            Ok($v)
         }
     };
 }
@@ -534,9 +509,9 @@ ctrl_frame_pair!(
     Magic::CtrlHeartbeatBatchReq,
     HEARTBEAT_REQUEST_VERSION,
     "HeartbeatBatchRequest",
-    |req| 16usize.saturating_add(req.entries.len().saturating_mul(96))
+    |req| req.validate(),
+    16usize.saturating_add(req.entries.len().saturating_mul(96))
 );
-
 ctrl_frame_pair!(
     encode_heartbeat_batch_reply,
     decode_heartbeat_batch_reply,
@@ -544,11 +519,11 @@ ctrl_frame_pair!(
     Magic::CtrlHeartbeatBatchRep,
     CTRL_WIRE_VERSION,
     "HeartbeatBatchReply",
-    |reply| 80usize
+    |reply| reply.validate(),
+    80usize
         .saturating_add(reply.desired_states.len().saturating_mul(17))
         .saturating_add(reply.missing_descriptors.len().saturating_mul(16))
 );
-
 ctrl_frame_pair!(
     encode_liveness_delta_request,
     decode_liveness_delta_request,
@@ -556,43 +531,27 @@ ctrl_frame_pair!(
     Magic::CtrlLivenessDeltaReq,
     CTRL_WIRE_VERSION,
     "AggregatedLivenessReport",
-    |r| 32usize.saturating_add(
+    |r| r.validate(),
+    32usize.saturating_add(
         (r.dead_nodes.len() + r.alive_nodes.len() + r.degraded_nodes.len()).saturating_mul(16)
     )
 );
-
-fn encode_liveness_delta_reply_checked(r: &LivenessDeltaReply) -> Result<()> {
-    if r.accepted_alive > MAX_LIVENESS_NODES || r.transitions_committed > MAX_LIVENESS_NODES {
-        return Err(Error::InvalidArgument(
+ctrl_frame_pair!(
+    encode_liveness_delta_reply,
+    decode_liveness_delta_reply,
+    LivenessDeltaReply,
+    Magic::CtrlLivenessDeltaRep,
+    CTRL_WIRE_VERSION,
+    "LivenessDeltaReply",
+    |r| if r.accepted_alive > MAX_LIVENESS_NODES || r.transitions_committed > MAX_LIVENESS_NODES {
+        Err(Error::InvalidArgument(
             "LivenessDeltaReply count exceeds MAX_LIVENESS_NODES".into(),
-        ));
-    }
-    Ok(())
-}
-
-pub fn encode_liveness_delta_reply(r: &LivenessDeltaReply) -> Result<Vec<u8>> {
-    encode_liveness_delta_reply_checked(r)?;
-    encode_ctrl_sealed(
-        Magic::CtrlLivenessDeltaRep,
-        CTRL_WIRE_VERSION,
-        24,
-        "LivenessDeltaReply",
-        |w| encode_into(w.as_mut_vec(), r, CTRL_WIRE_CONFIG),
-    )
-}
-
-pub fn decode_liveness_delta_reply(bytes: &[u8]) -> Result<LivenessDeltaReply> {
-    let input = open_ctrl_sealed(
-        bytes,
-        Magic::CtrlLivenessDeltaRep,
-        CTRL_WIRE_VERSION,
-        "LivenessDeltaReply",
-    )?;
-    let val: LivenessDeltaReply = decode_exact(input, CTRL_WIRE_CONFIG)?;
-    encode_liveness_delta_reply_checked(&val)
-        .map_err(|err| map_validation_as_corruption(err, "LivenessDeltaReply"))?;
-    Ok(val)
-}
+        ))
+    } else {
+        Ok(())
+    },
+    24
+);
 
 #[derive(Serialize, Deserialize)]
 struct WatchReqWire(
@@ -627,17 +586,19 @@ pub fn encode_watch_topology_delta_request(r: &WatchTopologyDeltaRequest) -> Res
 }
 
 pub fn decode_watch_topology_delta_request(bytes: &[u8]) -> Result<WatchTopologyDeltaRequest> {
-    let input = open_ctrl_sealed(
-        bytes,
-        Magic::CtrlWatchDeltaReq,
-        CTRL_WIRE_VERSION,
-        "WatchTopologyDeltaRequest",
-    )?;
     let WatchReqWire(since_revision, wait_timeout_ms, max_delta_entries, snapshot_cursor) =
-        decode_exact(input, CTRL_WIRE_CONFIG)?;
+        decode_exact(
+            open_ctrl_sealed(
+                bytes,
+                Magic::CtrlWatchDeltaReq,
+                CTRL_WIRE_VERSION,
+                "WatchTopologyDeltaRequest",
+            )?,
+            CTRL_WIRE_CONFIG,
+        )?;
     if max_delta_entries.is_some_and(|n| n > MAX_CTRL_AGENTS_PER_FRAME) {
-        return Err(Error::Corruption(
-            "corrupt WatchTopologyDeltaRequest: max_delta_entries exceeds bound".into(),
+        return Err(Error::corruption(
+            "corrupt WatchTopologyDeltaRequest: max_delta_entries exceeds bound",
         ));
     }
     let val = WatchTopologyDeltaRequest {
@@ -647,7 +608,7 @@ pub fn decode_watch_topology_delta_request(bytes: &[u8]) -> Result<WatchTopology
         snapshot_cursor,
     };
     val.validate()
-        .map_err(|err| map_validation_as_corruption(err, "WatchTopologyDeltaRequest"))?;
+        .map_err(|e| as_corrupt(e, "WatchTopologyDeltaRequest"))?;
     Ok(val)
 }
 
@@ -670,8 +631,8 @@ pub fn decode_watch_topology_delta_reply(bytes: &[u8]) -> Result<WatchTopologyDe
     )?;
     let val = decode_watch_reply_body(&mut input)?;
     if !input.is_empty() {
-        return Err(Error::Corruption(
-            "corrupt WatchTopologyDeltaReply: trailing bytes".into(),
+        return Err(Error::corruption(
+            "corrupt WatchTopologyDeltaReply: trailing bytes",
         ));
     }
     Ok(val)

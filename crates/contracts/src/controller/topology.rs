@@ -121,10 +121,63 @@ pub struct ReplicaGroupRecord {
     pub term: AuthorityTerm,
     #[serde(with = "crate::binary_serde::vec_u8_len")]
     pub members: Vec<ReplicaId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_erasure_bin"
+    )]
     pub erasure: Option<ErasureScheme>,
     pub last_promotion_ms: u64,
     pub sub_quorum_fail_closed: bool,
+}
+
+mod opt_erasure_bin {
+    use super::ErasureScheme;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    #[derive(Serialize, Deserialize)]
+    enum Bin {
+        Rs(u8, u8),
+        Lrc(u8, u8, u8),
+    }
+    pub fn serialize<S: Serializer>(v: &Option<ErasureScheme>, s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            return v.serialize(s);
+        }
+        v.map(|e| match e {
+            ErasureScheme::Rs {
+                data_shards,
+                parity_shards,
+            } => Bin::Rs(data_shards, parity_shards),
+            ErasureScheme::Lrc {
+                data_shards,
+                local_parities,
+                global_parities,
+            } => Bin::Lrc(data_shards, local_parities, global_parities),
+        })
+        .serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ErasureScheme>, D::Error> {
+        if d.is_human_readable() {
+            return Option::<ErasureScheme>::deserialize(d);
+        }
+        Option::<Bin>::deserialize(d)?
+            .map(|b| {
+                let e = match b {
+                    Bin::Rs(data_shards, parity_shards) => ErasureScheme::Rs {
+                        data_shards,
+                        parity_shards,
+                    },
+                    Bin::Lrc(data_shards, local_parities, global_parities) => ErasureScheme::Lrc {
+                        data_shards,
+                        local_parities,
+                        global_parities,
+                    },
+                };
+                e.validate().map_err(serde::de::Error::custom)?;
+                Ok(e)
+            })
+            .transpose()
+    }
 }
 
 impl ReplicaGroupRecord {

@@ -210,9 +210,41 @@ pub struct AutoRagObjectEvent {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "crate::binary_serde::opt_vec_raw_bytes"
+        with = "opt_source_chunks_bin"
     )]
     pub source_chunks: Option<Vec<Vec<u8>>>,
+}
+
+mod opt_source_chunks_bin {
+    use super::{MAX_AUTO_RAG_OBJECT_BYTES, MAX_AUTO_RAG_SOURCE_CHUNKS};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    #[derive(Serialize)]
+    struct Ref<'a>(#[serde(with = "crate::binary_serde::vec_raw_bytes")] &'a [Vec<u8>]);
+    struct Owned(Vec<Vec<u8>>);
+    impl<'de> Deserialize<'de> for Owned {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            crate::binary_serde::vec_raw_bytes::deserialize_bounded(
+                d,
+                MAX_AUTO_RAG_SOURCE_CHUNKS,
+                MAX_AUTO_RAG_OBJECT_BYTES as usize,
+            )
+            .map(Self)
+        }
+    }
+    pub fn serialize<S: Serializer>(v: &Option<Vec<Vec<u8>>>, s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            v.serialize(s)
+        } else {
+            v.as_deref().map(Ref).serialize(s)
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Vec<u8>>>, D::Error> {
+        if d.is_human_readable() {
+            Option::<Vec<Vec<u8>>>::deserialize(d)
+        } else {
+            Ok(Option::<Owned>::deserialize(d)?.map(|o| o.0))
+        }
+    }
 }
 
 impl AutoRagObjectEvent {

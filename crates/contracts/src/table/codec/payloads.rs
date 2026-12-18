@@ -80,109 +80,99 @@ fn check_scored<'a>(
     plan.as_ref().map_or(Ok(()), QueryPlanInfo::validate)
 }
 
-serde_wire_codec!(PutItemReq, validate_limit);
-serde_wire_codec!(GetItemReq, validate);
-serde_wire_codec!(UpdateItemReq, validate_limit);
-serde_wire_codec!(DeleteItemReq, validate);
-serde_wire_codec!(QueryReq, validate);
-serde_wire_codec!(ScanReq, validate);
-serde_wire_codec!(BatchGetReq, validate);
-serde_wire_codec!(BatchWriteReq, validate_limit);
-serde_wire_codec!(TransactWriteAction, decode_validate_limit);
-serde_wire_codec!(TransactWriteReq, validate_limit);
-serde_wire_codec!(TransactWriteResp);
-serde_wire_codec!(PrepareTransactReq, validate_limit);
-serde_wire_codec!(PrepareTransactResp);
-serde_wire_codec!(CommitTransactReq, validate);
-serde_wire_codec!(AbortTransactReq, validate);
-serde_wire_codec!(VectorQueryReq, validate);
-serde_wire_codec!(CompactVectorsReq, validate);
-serde_wire_codec!(CompactVectorsResp);
-serde_wire_codec!(PollCdcReq, validate);
-serde_wire_codec!(TableMetricsSnapshot);
-serde_wire_codec!(ApplyGsiBatchReq, validate_limit);
-serde_wire_codec!(HybridQueryReq, validate);
-serde_wire_codec!(MultiVectorQueryReq, validate);
+serde_wire_codec!(
+    PutItemReq => validate_limit,
+    GetItemReq => validate,
+    UpdateItemReq => validate_limit,
+    DeleteItemReq => validate,
+    QueryReq => validate,
+    ScanReq => validate,
+    BatchGetReq => validate,
+    BatchWriteReq => validate_limit,
+    TransactWriteAction => decode_validate_limit,
+    TransactWriteReq => validate_limit,
+    TransactWriteResp,
+    PrepareTransactReq => validate_limit,
+    PrepareTransactResp,
+    CommitTransactReq => validate,
+    AbortTransactReq => validate,
+    VectorQueryReq => validate,
+    CompactVectorsReq => validate,
+    CompactVectorsResp,
+    PollCdcReq => validate,
+    TableMetricsSnapshot,
+    ApplyGsiBatchReq => validate_limit,
+    HybridQueryReq => validate,
+    MultiVectorQueryReq => validate,
+);
 
 macro_rules! serde_resp_codec {
-    ($ty:ty, |$val:ident, $lim:ident| $check:expr) => {
-        impl WireCodec for $ty {
-            fn wire_encode<B: WireSink>(&self, w: &mut Writer<'_, B>) -> Result<()> {
-                w.write_serde(self)
+    ($($ty:ty => |$val:ident, $lim:ident| $check:expr),+ $(,)?) => {
+        $(
+            impl WireCodec for $ty {
+                fn wire_encode<B: WireSink>(&self, w: &mut Writer<'_, B>) -> Result<()> { w.write_serde(self) }
+                fn wire_decode(r: &mut Reader<'_>) -> Result<Self> {
+                    let $val: Self = r.read_serde()?;
+                    let $lim = r.max_item_bytes;
+                    let res: Result<()> = $check;
+                    res?;
+                    Ok($val)
+                }
             }
-            fn wire_decode(r: &mut Reader<'_>) -> Result<Self> {
-                let $val: Self = r.read_serde()?;
-                let $lim = r.max_item_bytes;
-                let res: Result<()> = $check;
-                res?;
-                Ok($val)
-            }
-        }
+        )+
     };
 }
 
-serde_resp_codec!(PutItemResp, |v, lim| check_opt_item(&v.attributes, lim));
-serde_resp_codec!(GetItemResp, |v, lim| check_opt_item(&v.item, lim));
-serde_resp_codec!(UpdateItemResp, |v, lim| check_opt_item(&v.attributes, lim));
-serde_resp_codec!(DeleteItemResp, |v, lim| check_opt_item(&v.attributes, lim));
-serde_resp_codec!(QueryResp, |v, lim| {
-    check_items(&v.items, MAX_QUERY_LIMIT, lim)?;
-    v.last_evaluated_key
-        .as_ref()
-        .map_or(Ok(()), TableKey::validate_query_cursor)
-});
-serde_resp_codec!(ScanResp, |v, lim| {
-    check_items(&v.items, MAX_QUERY_LIMIT, lim)?;
-    v.last_evaluated_key
-        .as_ref()
-        .map_or(Ok(()), TableKey::validate)
-});
-serde_resp_codec!(BatchGetResp, |v, lim| {
-    if v.tables.len() > MAX_BATCH_GET_ITEMS {
-        return Err(Error::corruption("batch get response tables exceed bound"));
-    }
-    for t in &v.tables {
-        check_items(&t.items, MAX_BATCH_GET_ITEMS, lim)?;
-        if t.unprocessed_keys.len() > MAX_BATCH_GET_ITEMS {
-            return Err(Error::corruption("batch get unprocessed keys exceed bound"));
+serde_resp_codec!(
+    PutItemResp => |v, lim| check_opt_item(&v.attributes, lim),
+    GetItemResp => |v, lim| check_opt_item(&v.item, lim),
+    UpdateItemResp => |v, lim| check_opt_item(&v.attributes, lim),
+    DeleteItemResp => |v, lim| check_opt_item(&v.attributes, lim),
+    QueryResp => |v, lim| {
+        check_items(&v.items, MAX_QUERY_LIMIT, lim)?;
+        v.last_evaluated_key.as_ref().map_or(Ok(()), TableKey::validate_query_cursor)
+    },
+    ScanResp => |v, lim| {
+        check_items(&v.items, MAX_QUERY_LIMIT, lim)?;
+        v.last_evaluated_key.as_ref().map_or(Ok(()), TableKey::validate)
+    },
+    BatchGetResp => |v, lim| {
+        if v.tables.len() > MAX_BATCH_GET_ITEMS {
+            return Err(Error::corruption("batch get response tables exceed bound"));
         }
-        t.unprocessed_keys.iter().try_for_each(TableKey::validate)?;
-    }
-    Ok(())
-});
-serde_resp_codec!(BatchWriteResp, |v, lim| {
-    if v.unprocessed.len() > MAX_BATCH_WRITE_ITEMS {
-        return Err(Error::corruption(
-            "batch write response tables exceed bound",
-        ));
-    }
-    for t in &v.unprocessed {
-        if t.ops.len() > MAX_BATCH_WRITE_ITEMS {
-            return Err(Error::corruption("batch write response ops exceed bound"));
+        for t in &v.tables {
+            check_items(&t.items, MAX_BATCH_GET_ITEMS, lim)?;
+            if t.unprocessed_keys.len() > MAX_BATCH_GET_ITEMS {
+                return Err(Error::corruption("batch get unprocessed keys exceed bound"));
+            }
+            t.unprocessed_keys.iter().try_for_each(TableKey::validate)?;
         }
-        t.ops
-            .iter()
-            .try_for_each(|op| op.validate_with_limit(lim))?;
-    }
-    Ok(())
-});
-serde_resp_codec!(VectorQueryResp, |v, lim| {
-    check_scored(v.hits.iter().map(|h| (&h.key, &h.item)), &None, lim)
-});
-serde_resp_codec!(PollCdcResp, |v, lim| {
-    if v.records.len() > MAX_CDC_POLL_LIMIT || v.stream_generations.len() > MAX_STREAM_GENERATIONS {
-        return Err(Error::corruption("poll cdc response exceeds bound"));
-    }
-    for rec in &v.records {
-        rec.key.validate()?;
-        check_opt_item(&rec.old_image, lim)?;
-        check_opt_item(&rec.new_image, lim)?;
-    }
-    v.stream_generations.iter().try_for_each(|sg| sg.validate())
-});
-serde_resp_codec!(HybridQueryResp, |v, lim| {
-    check_scored(v.items.iter().map(|h| (&h.key, &h.item)), &v.plan, lim)
-});
-serde_resp_codec!(MultiVectorQueryResp, |v, lim| {
-    check_scored(v.items.iter().map(|h| (&h.key, &h.item)), &v.plan, lim)
-});
+        Ok(())
+    },
+    BatchWriteResp => |v, lim| {
+        if v.unprocessed.len() > MAX_BATCH_WRITE_ITEMS {
+            return Err(Error::corruption("batch write response tables exceed bound"));
+        }
+        for t in &v.unprocessed {
+            if t.ops.len() > MAX_BATCH_WRITE_ITEMS {
+                return Err(Error::corruption("batch write response ops exceed bound"));
+            }
+            t.ops.iter().try_for_each(|op| op.validate_with_limit(lim))?;
+        }
+        Ok(())
+    },
+    VectorQueryResp => |v, lim| check_scored(v.hits.iter().map(|h| (&h.key, &h.item)), &None, lim),
+    PollCdcResp => |v, lim| {
+        if v.records.len() > MAX_CDC_POLL_LIMIT || v.stream_generations.len() > MAX_STREAM_GENERATIONS {
+            return Err(Error::corruption("poll cdc response exceeds bound"));
+        }
+        for rec in &v.records {
+            rec.key.validate()?;
+            check_opt_item(&rec.old_image, lim)?;
+            check_opt_item(&rec.new_image, lim)?;
+        }
+        v.stream_generations.iter().try_for_each(|sg| sg.validate())
+    },
+    HybridQueryResp => |v, lim| check_scored(v.items.iter().map(|h| (&h.key, &h.item)), &v.plan, lim),
+    MultiVectorQueryResp => |v, lim| check_scored(v.items.iter().map(|h| (&h.key, &h.item)), &v.plan, lim),
+);

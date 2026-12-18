@@ -5,7 +5,8 @@ use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 /// Erasure coding profile for a sealed Tier 2 segment stripe.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ErasureScheme {
     /// Systematic Reed-Solomon `RS(k, m)` over `GF(2^8)`.
     /// `RS(2, 1)` executes on pure XOR for 3-node clusters (1.5x overhead).
@@ -17,61 +18,6 @@ pub enum ErasureScheme {
         local_parities: u8,
         global_parities: u8,
     },
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(
-    remote = "ErasureScheme",
-    tag = "kind",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-enum ErasureSchemeJson {
-    Rs {
-        data_shards: u8,
-        parity_shards: u8,
-    },
-    Lrc {
-        data_shards: u8,
-        local_parities: u8,
-        global_parities: u8,
-    },
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "ErasureScheme")]
-enum ErasureSchemeBin {
-    Rs {
-        data_shards: u8,
-        parity_shards: u8,
-    },
-    Lrc {
-        data_shards: u8,
-        local_parities: u8,
-        global_parities: u8,
-    },
-}
-
-impl Serialize for ErasureScheme {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        if s.is_human_readable() {
-            ErasureSchemeJson::serialize(self, s)
-        } else {
-            ErasureSchemeBin::serialize(self, s)
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for ErasureScheme {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        if d.is_human_readable() {
-            ErasureSchemeJson::deserialize(d)
-        } else {
-            let scheme = ErasureSchemeBin::deserialize(d)?;
-            scheme.validate().map_err(serde::de::Error::custom)?;
-            Ok(scheme)
-        }
-    }
 }
 
 impl ErasureScheme {

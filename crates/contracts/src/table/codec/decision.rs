@@ -16,7 +16,6 @@ impl ProjectionClaim {
     pub fn encode(&self) -> Result<Vec<u8>> {
         encode_framed(FrameKind::Decision, |w| w.write_serde(self))
     }
-
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         decode_framed(bytes, FrameKind::Decision, |r| r.read_serde())
     }
@@ -26,7 +25,6 @@ impl BranchReservation {
     pub fn encode(&self) -> Result<Vec<u8>> {
         encode_framed(FrameKind::Decision, |w| w.write_serde(self))
     }
-
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         decode_framed(bytes, FrameKind::Decision, |r| r.read_serde())
     }
@@ -121,7 +119,6 @@ impl DecisionEvidence {
     pub fn record(&self) -> &DecisionRecord {
         &self.record
     }
-
     pub fn into_parts(self) -> (DecisionRecord, Vec<u8>) {
         (self.record, self.raw)
     }
@@ -178,54 +175,58 @@ impl DecisionRequest {
     }
 }
 
-impl WireCodec for DecisionReply {
-    fn wire_encode<B: WireSink>(&self, w: &mut Writer<'_, B>) -> Result<()> {
-        w.write_serde(self)
-    }
-
-    fn wire_decode(r: &mut Reader<'_>) -> Result<Self> {
-        let reply: Self = r.read_serde()?;
-        match &reply {
-            Self::Record(rec) | Self::Expired(rec) => rec
-                .validate()
-                .map_err(|_| Error::corruption("invalid decision record"))?,
+impl DecisionReply {
+    fn check(&self, decode: bool) -> Result<()> {
+        let err = |msg: &'static str| {
+            if decode {
+                Error::corruption(msg)
+            } else {
+                Error::InvalidArgument(msg.into())
+            }
+        };
+        match self {
+            Self::Record(r) | Self::Expired(r) => r.validate().map_err(|e| {
+                if decode {
+                    Error::corruption("invalid decision record")
+                } else {
+                    e
+                }
+            }),
             Self::Page { records, next } => {
                 if records.len() > MAX_DECISION_PAGE || next.is_some_and(|c| !c.is_valid()) {
-                    return Err(Error::corruption("invalid decision page"));
+                    return Err(err("invalid decision page"));
                 }
-                for rec in records {
-                    rec.validate()
-                        .map_err(|_| Error::corruption("invalid decision record"))?;
-                }
+                records.iter().try_for_each(|r| {
+                    r.validate().map_err(|e| {
+                        if decode {
+                            Error::corruption("invalid decision record")
+                        } else {
+                            e
+                        }
+                    })
+                })
             }
             Self::Absent
             | Self::Rejected
             | Self::Branch(_)
             | Self::BranchInventory { .. }
-            | Self::Projection(_) => {}
+            | Self::Projection(_) => Ok(()),
         }
-        Ok(reply)
+    }
+
+    pub(super) fn encode_checked<B: WireSink>(&self, w: &mut Writer<'_, B>) -> Result<()> {
+        self.check(false)?;
+        self.wire_encode(w)
     }
 }
 
-impl DecisionReply {
-    pub(super) fn encode_checked<B: WireSink>(&self, w: &mut Writer<'_, B>) -> Result<()> {
-        match self {
-            Self::Record(r) | Self::Expired(r) => r.validate()?,
-            Self::Page { records, next } => {
-                if records.len() > MAX_DECISION_PAGE || next.is_some_and(|c| !c.is_valid()) {
-                    return Err(Error::InvalidArgument("invalid decision page".into()));
-                }
-                for r in records {
-                    r.validate()?;
-                }
-            }
-            Self::BranchInventory { .. }
-            | Self::Absent
-            | Self::Rejected
-            | Self::Projection(_)
-            | Self::Branch(_) => {}
-        }
-        self.wire_encode(w)
+impl WireCodec for DecisionReply {
+    fn wire_encode<B: WireSink>(&self, w: &mut Writer<'_, B>) -> Result<()> {
+        w.write_serde(self)
+    }
+    fn wire_decode(r: &mut Reader<'_>) -> Result<Self> {
+        let reply: Self = r.read_serde()?;
+        reply.check(true)?;
+        Ok(reply)
     }
 }

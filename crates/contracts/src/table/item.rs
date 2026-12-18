@@ -58,7 +58,7 @@ pub enum AttributeValue {
     M(BTreeMap<String, AttributeValue>),
     Ss(Vec<String>),
     Ns(Vec<String>),
-    Bs(Vec<Vec<u8>>),
+    Bs(#[serde(with = "crate::binary_serde::vec_raw_bytes")] Vec<Vec<u8>>),
     V(Vec<f32>),
     #[serde(rename = "SV")]
     SparseVector(Vec<(u32, f32)>),

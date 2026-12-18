@@ -2,7 +2,7 @@
 //! Single-authority bounded Serde binary representation over `model::binary` primitives.
 //!
 //! Owns structural field order, endianness, bounded length prefixes, recursion depth,
-//! pre-allocation caps, and zero-allocation wire sizing (`WireSink` for `usize`).
+//! duplicate map-key rejection, pre-allocation caps, and zero-allocation wire sizing.
 
 use bytes::Bytes;
 use model::{
@@ -20,7 +20,7 @@ use serde::{
         SerializeTupleStruct, SerializeTupleVariant,
     },
 };
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 const MAX_PREALLOC: usize = 1024;
 const U8_SEQ_MARKER: &str = "\0gamja_u8_seq";
@@ -117,22 +117,19 @@ impl<'a> WireInput<'a> {
 
     #[inline]
     pub fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let mut out = [0u8; N];
         if let Some((head, rest)) = self.head.split_at_checked(N) {
-            let mut out = [0u8; N];
             out.copy_from_slice(head);
             self.head = rest;
             self.remaining -= N;
-            return Ok(out);
+        } else {
+            self.read_into(&mut out)?;
         }
-        let mut out = [0u8; N];
-        self.read_into(&mut out)?;
         Ok(out)
     }
 
     pub fn read_vec(&mut self, len: usize) -> Result<Vec<u8>> {
-        if let Some((head, rest)) = self.head.split_at_checked(len) {
-            self.head = rest;
-            self.remaining -= len;
+        if let Some(head) = self.try_take_borrowed(len) {
             return Ok(head.to_vec());
         }
         let mut out = vec![0; len];
@@ -205,24 +202,22 @@ impl de::Error for WireError {
 
 type WResult<T> = std::result::Result<T, WireError>;
 
-/// Encode `value` into `sink` using `config`.
 pub fn encode_into<S: WireSink, T: Serialize + ?Sized>(
     sink: &mut S,
     value: &T,
     config: WireConfig,
 ) -> Result<()> {
-    let mut ser = BinarySerializer { sink, config };
-    value.serialize(&mut ser).map_err(|e| e.0)
+    value
+        .serialize(&mut BinarySerializer { sink, config })
+        .map_err(|e| e.0)
 }
 
-/// Compute the exact encoded byte length of `value` without allocating.
 pub fn encoded_len<T: Serialize + ?Sized>(value: &T, config: WireConfig) -> Result<usize> {
     let mut len = 0usize;
     encode_into(&mut len, value, config)?;
     Ok(len)
 }
 
-/// Decode `T` from `input` and verify no unread trailing bytes remain.
 pub fn decode_exact<'a, T: Deserialize<'a>>(
     input: impl Into<WireInput<'a>>,
     config: WireConfig,
@@ -233,7 +228,6 @@ pub fn decode_exact<'a, T: Deserialize<'a>>(
     Ok(value)
 }
 
-/// Decode `T` from `input` without requiring `input` to be exhausted (for prefix reads).
 pub fn decode_prefix<'a, T: Deserialize<'a>>(
     input: &mut WireInput<'a>,
     config: WireConfig,
@@ -242,6 +236,16 @@ pub fn decode_prefix<'a, T: Deserialize<'a>>(
     let value = T::deserialize(&mut de).map_err(|e| e.0)?;
     *input = de.input;
     Ok(value)
+}
+
+#[inline]
+fn apply_marker(cfg: &mut WireConfig, name: &'static str) {
+    match name {
+        U8_SEQ_MARKER => cfg.seq_len = LenWidth::U8,
+        U32_STR_MARKER => cfg.str_len = LenWidth::U32,
+        U16_MAP_MARKER => cfg.seq_len = LenWidth::U16,
+        _ => {}
+    }
 }
 
 /// Bounded positional binary [`serde::Serializer`].
@@ -402,12 +406,7 @@ impl<S: WireSink> ser::Serializer for &mut BinarySerializer<'_, S> {
         v: &T,
     ) -> WResult<()> {
         let prev = self.config;
-        match name {
-            U8_SEQ_MARKER => self.config.seq_len = LenWidth::U8,
-            U32_STR_MARKER => self.config.str_len = LenWidth::U32,
-            U16_MAP_MARKER => self.config.seq_len = LenWidth::U16,
-            _ => {}
-        }
+        apply_marker(&mut self.config, name);
         let res = v.serialize(&mut *self);
         self.config = prev;
         res
@@ -481,9 +480,7 @@ macro_rules! impl_ser_elem {
                 type Ok = ();
                 type Error = WireError;
                 #[inline]
-                fn $meth<T: ?Sized + Serialize>(&mut self, value: &T) -> WResult<()> {
-                    value.serialize(&mut **self)
-                }
+                fn $meth<T: ?Sized + Serialize>(&mut self, value: &T) -> WResult<()> { value.serialize(&mut **self) }
                 #[inline]
                 fn end(self) -> WResult<()> { Ok(()) }
             }
@@ -521,9 +518,7 @@ macro_rules! impl_ser_struct {
                 type Ok = ();
                 type Error = WireError;
                 #[inline]
-                fn serialize_field<T: ?Sized + Serialize>(&mut self, _: &'static str, v: &T) -> WResult<()> {
-                    v.serialize(&mut **self)
-                }
+                fn serialize_field<T: ?Sized + Serialize>(&mut self, _: &'static str, v: &T) -> WResult<()> { v.serialize(&mut **self) }
                 #[inline]
                 fn skip_field(&mut self, _: &'static str) -> WResult<()> {
                     // Canonical DTOs using `skip_serializing_if = "Option::is_none"` for JSON
@@ -659,14 +654,10 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
         visitor.visit_u8(self.read_u8()?)
     }
     de_int!(
-        deserialize_i16 => visit_i16(i16),
-        deserialize_i32 => visit_i32(i32),
-        deserialize_i64 => visit_i64(i64),
-        deserialize_i128 => visit_i128(i128),
-        deserialize_u16 => visit_u16(u16),
-        deserialize_u32 => visit_u32(u32),
-        deserialize_u64 => visit_u64(u64),
-        deserialize_u128 => visit_u128(u128),
+        deserialize_i16 => visit_i16(i16), deserialize_i32 => visit_i32(i32),
+        deserialize_i64 => visit_i64(i64), deserialize_i128 => visit_i128(i128),
+        deserialize_u16 => visit_u16(u16), deserialize_u32 => visit_u32(u32),
+        deserialize_u64 => visit_u64(u64), deserialize_u128 => visit_u128(u128),
     );
     #[inline]
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> WResult<V::Value> {
@@ -739,22 +730,20 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
         visitor: V,
     ) -> WResult<V::Value> {
         let prev = self.config;
-        match name {
-            U8_SEQ_MARKER => self.config.seq_len = LenWidth::U8,
-            U32_STR_MARKER => self.config.str_len = LenWidth::U32,
-            U16_MAP_MARKER => self.config.seq_len = LenWidth::U16,
-            _ => {}
-        }
+        apply_marker(&mut self.config, name);
         let res = visitor.visit_newtype_struct(&mut *self);
         self.config = prev;
         res
     }
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> WResult<V::Value> {
         let len = self.read_len(self.config.seq_len, self.config.max_seq_len, "sequence")?;
-        self.with_depth(|de| visitor.visit_seq(BoundedAccess { de, remaining: len }))
+        self.with_depth(|de| visitor.visit_seq(BoundedSeq { de, remaining: len }))
     }
     fn deserialize_tuple<V: Visitor<'de>>(self, len: usize, visitor: V) -> WResult<V::Value> {
-        self.with_depth(|de| visitor.visit_seq(BoundedAccess { de, remaining: len }))
+        visitor.visit_seq(BoundedSeq {
+            de: self,
+            remaining: len,
+        })
     }
     fn deserialize_tuple_struct<V: Visitor<'de>>(
         self,
@@ -766,7 +755,13 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
     }
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> WResult<V::Value> {
         let len = self.read_len(self.config.seq_len, self.config.max_seq_len, "map")?;
-        self.with_depth(|de| visitor.visit_map(BoundedAccess { de, remaining: len }))
+        self.with_depth(|de| {
+            visitor.visit_map(BoundedMap {
+                de,
+                remaining: len,
+                seen: SeenKeys::Inline([&[]; 8], 0),
+            })
+        })
     }
     fn deserialize_struct<V: Visitor<'de>>(
         self,
@@ -782,7 +777,7 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
         _: &'static [&'static str],
         visitor: V,
     ) -> WResult<V::Value> {
-        self.with_depth(|de| visitor.visit_enum(de))
+        visitor.visit_enum(self)
     }
     fn deserialize_identifier<V: Visitor<'de>>(self, _: V) -> WResult<V::Value> {
         Err(self.corrupt("identifier unsupported in positional binary codec"))
@@ -792,12 +787,12 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
     }
 }
 
-struct BoundedAccess<'a, 'de> {
+struct BoundedSeq<'a, 'de> {
     de: &'a mut BinaryDeserializer<'de>,
     remaining: usize,
 }
 
-impl<'de> SeqAccess<'de> for BoundedAccess<'_, 'de> {
+impl<'de> SeqAccess<'de> for BoundedSeq<'_, 'de> {
     type Error = WireError;
     #[inline]
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> WResult<Option<T::Value>> {
@@ -813,7 +808,62 @@ impl<'de> SeqAccess<'de> for BoundedAccess<'_, 'de> {
     }
 }
 
-impl<'de> MapAccess<'de> for BoundedAccess<'_, 'de> {
+enum SeenKeys<'de> {
+    Inline([&'de [u8]; 8], usize),
+    Borrowed(HashSet<&'de [u8]>),
+    Owned(HashSet<Vec<u8>>),
+}
+
+impl<'de> SeenKeys<'de> {
+    #[inline]
+    fn insert_borrowed(&mut self, key: &'de [u8]) -> bool {
+        match self {
+            Self::Inline(buf, len) => {
+                if buf[..*len].contains(&key) {
+                    return false;
+                }
+                if *len < buf.len() {
+                    buf[*len] = key;
+                    *len += 1;
+                    return true;
+                }
+                let mut set = HashSet::with_capacity(16);
+                set.extend(buf.iter().copied());
+                let ok = set.insert(key);
+                *self = Self::Borrowed(set);
+                ok
+            }
+            Self::Borrowed(set) => set.insert(key),
+            Self::Owned(set) => set.insert(key.to_vec()),
+        }
+    }
+
+    fn insert_owned(&mut self, key: Vec<u8>) -> bool {
+        match self {
+            Self::Inline(buf, len) => {
+                let mut set: HashSet<Vec<u8>> = buf[..*len].iter().map(|s| s.to_vec()).collect();
+                let ok = set.insert(key);
+                *self = Self::Owned(set);
+                ok
+            }
+            Self::Borrowed(prev) => {
+                let mut set: HashSet<Vec<u8>> = prev.drain().map(|s| s.to_vec()).collect();
+                let ok = set.insert(key);
+                *self = Self::Owned(set);
+                ok
+            }
+            Self::Owned(set) => set.insert(key),
+        }
+    }
+}
+
+struct BoundedMap<'a, 'de> {
+    de: &'a mut BinaryDeserializer<'de>,
+    remaining: usize,
+    seen: SeenKeys<'de>,
+}
+
+impl<'de> MapAccess<'de> for BoundedMap<'_, 'de> {
     type Error = WireError;
     #[inline]
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> WResult<Option<K::Value>> {
@@ -821,7 +871,19 @@ impl<'de> MapAccess<'de> for BoundedAccess<'_, 'de> {
             return Ok(None);
         }
         self.remaining -= 1;
-        seed.deserialize(&mut *self.de).map(Some)
+        let before = self.de.input;
+        let key = seed.deserialize(&mut *self.de)?;
+        let key_len = before.len() - self.de.input.len();
+        let unique = if let Some(slice) = before.head.get(..key_len) {
+            self.seen.insert_borrowed(slice)
+        } else {
+            let mut cursor = before;
+            self.seen.insert_owned(cursor.read_vec(key_len)?)
+        };
+        if !unique {
+            return Err(self.de.corrupt("duplicate map key"));
+        }
+        Ok(Some(key))
     }
     #[inline]
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> WResult<V::Value> {
@@ -923,20 +985,15 @@ macro_rules! marker_adapter {
             }
             pub fn deserialize<'de, $($gen: Deserialize<'de>,)? D: Deserializer<'de>>(d: D) -> Result<$de_ty, D::Error> {
                 if d.is_human_readable() {
-                    <$de_ty>::deserialize(d)
-                } else {
-                    struct V$(<$gen>(std::marker::PhantomData<$gen>))?;
-                    impl<'de $(, $gen: Deserialize<'de>)?> de::Visitor<'de> for V$(<$gen>)? {
-                        type Value = $de_ty;
-                        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                            f.write_str(stringify!($mod_name))
-                        }
-                        fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-                            <$de_ty>::deserialize(d)
-                        }
-                    }
-                    d.deserialize_newtype_struct($marker, V$((std::marker::PhantomData::<$gen>))?)
+                    return <$de_ty>::deserialize(d);
                 }
+                struct V$(<$gen>(std::marker::PhantomData<$gen>))?;
+                impl<'de $(, $gen: Deserialize<'de>)?> de::Visitor<'de> for V$(<$gen>)? {
+                    type Value = $de_ty;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(stringify!($mod_name)) }
+                    fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { <$de_ty>::deserialize(d) }
+                }
+                d.deserialize_newtype_struct($marker, V$((std::marker::PhantomData::<$gen>))?)
             }
         }
     };
@@ -956,23 +1013,22 @@ pub mod raw_bytes {
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         if d.is_human_readable() {
-            Vec::<u8>::deserialize(d)
-        } else {
-            struct V;
-            impl<'de> de::Visitor<'de> for V {
-                type Value = Vec<u8>;
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("byte buffer")
-                }
-                fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-                    Ok(v.to_vec())
-                }
-                fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
-                    Ok(v)
-                }
-            }
-            d.deserialize_byte_buf(V)
+            return Vec::<u8>::deserialize(d);
         }
+        struct V;
+        impl<'de> de::Visitor<'de> for V {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("byte buffer")
+            }
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+        }
+        d.deserialize_byte_buf(V)
     }
 }
 
@@ -980,6 +1036,58 @@ pub mod raw_bytes {
 struct RawBytesRef<'a>(#[serde(with = "raw_bytes")] &'a [u8]);
 #[derive(Deserialize)]
 struct RawBytesOwned(#[serde(with = "raw_bytes")] Vec<u8>);
+
+pub mod vec_raw_bytes {
+    use super::{RawBytesOwned, RawBytesRef};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+    pub fn serialize<S: Serializer>(v: &[Vec<u8>], s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            v.serialize(s)
+        } else {
+            s.collect_seq(v.iter().map(|b| RawBytesRef(b)))
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Vec<u8>>, D::Error> {
+        deserialize_bounded(d, usize::MAX, usize::MAX)
+    }
+    pub fn deserialize_bounded<'de, D: Deserializer<'de>>(
+        d: D,
+        max_items: usize,
+        max_total_bytes: usize,
+    ) -> Result<Vec<Vec<u8>>, D::Error> {
+        if d.is_human_readable() {
+            return Vec::<Vec<u8>>::deserialize(d);
+        }
+        struct V(usize, usize);
+        impl<'de> de::Visitor<'de> for V {
+            type Value = Vec<Vec<u8>>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bounded seq of byte buffers")
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                if seq.size_hint().is_some_and(|n| n > self.0) {
+                    return Err(de::Error::custom("byte sequence count exceeds bound"));
+                }
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(self.0));
+                let mut total = 0usize;
+                while let Some(RawBytesOwned(b)) = seq.next_element()? {
+                    if out.len() >= self.0 {
+                        return Err(de::Error::custom("byte sequence count exceeds bound"));
+                    }
+                    total = total.saturating_add(b.len());
+                    if total > self.1 {
+                        return Err(de::Error::custom(
+                            "aggregate byte sequence size exceeds bound",
+                        ));
+                    }
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_seq(V(max_items, max_total_bytes))
+    }
+}
 
 pub mod opt_raw_bytes {
     use super::{RawBytesOwned, RawBytesRef};
@@ -996,28 +1104,6 @@ pub mod opt_raw_bytes {
             Option::<Vec<u8>>::deserialize(d)
         } else {
             Ok(Option::<RawBytesOwned>::deserialize(d)?.map(|o| o.0))
-        }
-    }
-}
-
-pub mod opt_vec_raw_bytes {
-    use super::{RawBytesOwned, RawBytesRef};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    pub fn serialize<S: Serializer>(v: &Option<Vec<Vec<u8>>>, s: S) -> Result<S::Ok, S::Error> {
-        if s.is_human_readable() {
-            v.serialize(s)
-        } else {
-            v.as_ref()
-                .map(|cs| cs.iter().map(|c| RawBytesRef(c)).collect::<Vec<_>>())
-                .serialize(s)
-        }
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Vec<u8>>>, D::Error> {
-        if d.is_human_readable() {
-            Option::<Vec<Vec<u8>>>::deserialize(d)
-        } else {
-            Ok(Option::<Vec<RawBytesOwned>>::deserialize(d)?
-                .map(|cs| cs.into_iter().map(|c| c.0).collect()))
         }
     }
 }
@@ -1040,48 +1126,33 @@ pub mod canonical_map_u16 {
         d: D,
     ) -> Result<BTreeMap<String, String>, D::Error> {
         if d.is_human_readable() {
-            BTreeMap::<String, String>::deserialize(d)
-        } else {
-            struct NewtypeV;
-            impl<'de> de::Visitor<'de> for NewtypeV {
-                type Value = BTreeMap<String, String>;
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("canonical u16-prefixed string map")
-                }
-                fn visit_newtype_struct<D: Deserializer<'de>>(
-                    self,
-                    d: D,
-                ) -> Result<Self::Value, D::Error> {
-                    struct MapV;
-                    impl<'de> de::Visitor<'de> for MapV {
-                        type Value = BTreeMap<String, String>;
-                        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                            f.write_str("canonical sorted string map")
-                        }
-                        fn visit_map<A: de::MapAccess<'de>>(
-                            self,
-                            mut a: A,
-                        ) -> Result<Self::Value, A::Error> {
-                            let mut map = BTreeMap::new();
-                            let mut prev: Option<String> = None;
-                            while let Some((k, v)) = a.next_entry::<String, String>()? {
-                                if let Some(p) = &prev
-                                    && k <= *p
-                                {
-                                    return Err(de::Error::custom(
-                                        "non-canonical or duplicate map key",
-                                    ));
-                                }
-                                prev = Some(k.clone());
-                                map.insert(k, v);
-                            }
-                            Ok(map)
-                        }
-                    }
-                    d.deserialize_map(MapV)
-                }
-            }
-            d.deserialize_newtype_struct(U16_MAP_MARKER, NewtypeV)
+            return BTreeMap::<String, String>::deserialize(d);
         }
+        struct V;
+        impl<'de> de::Visitor<'de> for V {
+            type Value = BTreeMap<String, String>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("canonical u16 map")
+            }
+            fn visit_newtype_struct<D: Deserializer<'de>>(
+                self,
+                d: D,
+            ) -> Result<Self::Value, D::Error> {
+                d.deserialize_map(self)
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+                let mut map = BTreeMap::new();
+                let mut prev: Option<String> = None;
+                while let Some((k, v)) = a.next_entry::<String, String>()? {
+                    if prev.as_ref().is_some_and(|p| k <= *p) {
+                        return Err(de::Error::custom("non-canonical or duplicate map key"));
+                    }
+                    prev = Some(k.clone());
+                    map.insert(k, v);
+                }
+                Ok(map)
+            }
+        }
+        d.deserialize_newtype_struct(U16_MAP_MARKER, V)
     }
 }

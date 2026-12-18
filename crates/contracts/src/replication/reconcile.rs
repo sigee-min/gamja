@@ -99,7 +99,8 @@ impl ReconcilePolicy {
 }
 
 /// Safety brake that paused or aborted a self-healing sweep.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrakeReason {
     GraceWindowPending,
     ClusterUnhealthyRatioExceeded {
@@ -109,57 +110,6 @@ pub enum BrakeReason {
     },
     BandwidthBudgetExhausted,
     InsufficientHealthyTargets,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(
-    remote = "BrakeReason",
-    tag = "reason",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-enum BrakeReasonJson {
-    GraceWindowPending,
-    ClusterUnhealthyRatioExceeded {
-        unhealthy_nodes: usize,
-        total_nodes: usize,
-        limit_bps: u16,
-    },
-    BandwidthBudgetExhausted,
-    InsufficientHealthyTargets,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "BrakeReason")]
-enum BrakeReasonBin {
-    GraceWindowPending,
-    ClusterUnhealthyRatioExceeded {
-        unhealthy_nodes: usize,
-        total_nodes: usize,
-        limit_bps: u16,
-    },
-    BandwidthBudgetExhausted,
-    InsufficientHealthyTargets,
-}
-
-impl Serialize for BrakeReason {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        if s.is_human_readable() {
-            BrakeReasonJson::serialize(self, s)
-        } else {
-            BrakeReasonBin::serialize(self, s)
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for BrakeReason {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        if d.is_human_readable() {
-            BrakeReasonJson::deserialize(d)
-        } else {
-            BrakeReasonBin::deserialize(d)
-        }
-    }
 }
 
 /// Health classification for one erasure-coded stripe.
@@ -190,8 +140,57 @@ pub struct ReconcileReport {
     pub shards_repaired: u64,
     pub corrupt_shards_healed: u64,
     pub bytes_repaired: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_brake_bin"
+    )]
     pub brake_triggered: Option<BrakeReason>,
+}
+
+mod opt_brake_bin {
+    use super::BrakeReason;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    #[derive(Serialize, Deserialize)]
+    enum Bin {
+        GraceWindowPending,
+        ClusterUnhealthyRatioExceeded(usize, usize, u16),
+        BandwidthBudgetExhausted,
+        InsufficientHealthyTargets,
+    }
+    pub fn serialize<S: Serializer>(v: &Option<BrakeReason>, s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            return v.serialize(s);
+        }
+        v.map(|b| match b {
+            BrakeReason::GraceWindowPending => Bin::GraceWindowPending,
+            BrakeReason::ClusterUnhealthyRatioExceeded {
+                unhealthy_nodes,
+                total_nodes,
+                limit_bps,
+            } => Bin::ClusterUnhealthyRatioExceeded(unhealthy_nodes, total_nodes, limit_bps),
+            BrakeReason::BandwidthBudgetExhausted => Bin::BandwidthBudgetExhausted,
+            BrakeReason::InsufficientHealthyTargets => Bin::InsufficientHealthyTargets,
+        })
+        .serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<BrakeReason>, D::Error> {
+        if d.is_human_readable() {
+            return Option::<BrakeReason>::deserialize(d);
+        }
+        Ok(Option::<Bin>::deserialize(d)?.map(|b| match b {
+            Bin::GraceWindowPending => BrakeReason::GraceWindowPending,
+            Bin::ClusterUnhealthyRatioExceeded(unhealthy_nodes, total_nodes, limit_bps) => {
+                BrakeReason::ClusterUnhealthyRatioExceeded {
+                    unhealthy_nodes,
+                    total_nodes,
+                    limit_bps,
+                }
+            }
+            Bin::BandwidthBudgetExhausted => BrakeReason::BandwidthBudgetExhausted,
+            Bin::InsufficientHealthyTargets => BrakeReason::InsufficientHealthyTargets,
+        }))
+    }
 }
 
 /// Configured or active replication role for one node.

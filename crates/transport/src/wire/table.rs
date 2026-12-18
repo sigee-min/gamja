@@ -49,6 +49,16 @@ const SPLIT_WIRE_CONFIG: WireConfig = WireConfig {
     label: "table split wire",
 };
 
+const BOUNDARY_WIRE_CONFIG: WireConfig = WireConfig {
+    max_bytes: MAX_BOUNDARY_BYTES,
+    ..SPLIT_WIRE_CONFIG
+};
+
+const CURSOR_WIRE_CONFIG: WireConfig = WireConfig {
+    max_bytes: MAX_BOUNDARY_BYTES * 2,
+    ..SPLIT_WIRE_CONFIG
+};
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct SplitPrimary {
     pub group: contracts::replication::ReplicaGroupId,
@@ -138,6 +148,12 @@ fn key_range_ref<'a>(
     ))
 }
 
+fn decode_key_range(input: &mut WireInput<'_>) -> Result<(TableId, Vec<u8>, Option<Vec<u8>>)> {
+    let KeyRange(table_id, s, e) = decode_prefix(input, BOUNDARY_WIRE_CONFIG)?;
+    validate_range(table_id, &s.0, e.as_ref().map(|b| b.0.as_ref()))?;
+    Ok((table_id, s.0.into_owned(), e.map(|b| b.0.into_owned())))
+}
+
 fn validate_range(table_id: TableId, start_pk: &[u8], end_pk: Option<&[u8]>) -> Result<()> {
     table_id.validate()?;
     validate_boundary(start_pk)?;
@@ -174,6 +190,13 @@ fn enc(out: &mut Vec<u8>, v: &impl Serialize) -> Result<()> {
 
 fn dec<'a, T: Deserialize<'a>>(input: WireInput<'a>) -> Result<T> {
     decode_exact(input, SPLIT_WIRE_CONFIG)
+}
+
+fn dec_json<T: serde::de::DeserializeOwned>(input: WireInput<'_>) -> Result<T> {
+    let slice = input
+        .remaining_slice()
+        .ok_or_else(|| Error::corruption("split GSI must be contiguous"))?;
+    serde_json::from_slice(slice).map_err(|_| Error::corruption("invalid split GSI frame"))
 }
 
 pub(crate) fn encode_split_request(
@@ -223,7 +246,7 @@ pub(crate) fn encode_split_request(
                     after,
                     *max_page_bytes,
                 ),
-            )?;
+            )?
         }
         TableSplitRequest::ImportRangeSnapshot { bytes, op_id } => {
             if bytes.is_empty() || bytes.len() > MAX_SPLIT_FRAME_BYTES - 24 {
@@ -272,35 +295,31 @@ pub(crate) fn decode_split_request(
     let req = match input.take::<1>()?[0] {
         CMD_PUBLICATION => TableSplitRequest::Publication(dec::<Blob<'_>>(input)?.0.into_owned()),
         CMD_FIND_MEDIAN => {
-            let KeyRange(table_id, s, e) = dec(input)?;
-            validate_range(table_id, &s.0, e.as_ref().map(|b| b.0.as_ref()))?;
+            let (table_id, start_pk, end_pk) = decode_key_range(&mut input)?;
+            ensure_eof(input)?;
             TableSplitRequest::FindMedianSplitKey {
                 table_id,
-                start_pk: s.0.into_owned(),
-                end_pk: e.map(|b| b.0.into_owned()),
+                start_pk,
+                end_pk,
             }
         }
         CMD_EXPORT_SNAPSHOT => {
-            let KeyRange(table_id, s, e) = dec(input)?;
-            validate_range(table_id, &s.0, e.as_ref().map(|b| b.0.as_ref()))?;
+            let (table_id, start_pk, end_pk) = decode_key_range(&mut input)?;
+            ensure_eof(input)?;
             TableSplitRequest::ExportRangeSnapshot {
                 table_id,
-                start_pk: s.0.into_owned(),
-                end_pk: e.map(|b| b.0.into_owned()),
+                start_pk,
+                end_pk,
             }
         }
         CMD_EXPORT_SNAPSHOT_PAGE => {
-            let (KeyRange(table_id, s, e), after, max_page_bytes): (
-                KeyRange<'_>,
-                Option<Blob<'_>>,
-                u32,
-            ) = dec(input)?;
-            validate_range(table_id, &s.0, e.as_ref().map(|b| b.0.as_ref()))?;
-            check_cursor(after.as_ref().map(|b| b.0.as_ref()))?;
+            let (table_id, start_pk, end_pk) = decode_key_range(&mut input)?;
+            let (after, max_page_bytes): (Option<Blob<'_>>, u32) =
+                decode_exact(input, CURSOR_WIRE_CONFIG)?;
             TableSplitRequest::ExportRangeSnapshotPage {
                 table_id,
-                start_pk: s.0.into_owned(),
-                end_pk: e.map(|b| b.0.into_owned()),
+                start_pk,
+                end_pk,
                 after_key: after.map(|b| b.0.into_owned()),
                 max_page_bytes,
             }
@@ -317,22 +336,14 @@ pub(crate) fn decode_split_request(
                 op_id,
             }
         }
-        CMD_GSI => {
-            let slice = input
-                .remaining_slice()
-                .ok_or_else(|| Error::corruption("split GSI must be contiguous"))?;
-            TableSplitRequest::Gsi(
-                serde_json::from_slice(slice)
-                    .map_err(|_| Error::corruption("invalid split GSI frame"))?,
-            )
-        }
+        CMD_GSI => TableSplitRequest::Gsi(dec_json(input)?),
         CMD_SEAL_RANGE => {
-            let req: SplitSealReq = dec(input)?;
+            let req: SplitSealReq = decode_exact(input, BOUNDARY_WIRE_CONFIG)?;
             validate_range(req.table_id, &req.start_pk, req.end_pk.as_deref())?;
             TableSplitRequest::SealSplitRange(req)
         }
         CMD_PURGE_SPLIT_RANGE => {
-            let req: SplitPurgeReq = dec(input)?;
+            let req: SplitPurgeReq = decode_exact(input, CURSOR_WIRE_CONFIG)?;
             validate_range(req.table_id, &req.keep_start_pk, req.keep_end_pk.as_deref())?;
             check_cursor(req.after_row_key.as_deref())?;
             TableSplitRequest::PurgeFencedOutSplitRange(req)
@@ -420,13 +431,7 @@ pub(crate) fn decode_split_response(bytes: &[u8]) -> Result<TableSplitResponse> 
     Ok(match input.take::<1>()?[0] {
         CMD_PUBLICATION => TableSplitResponse::Publication(dec::<Blob<'_>>(input)?.0.into_owned()),
         CMD_FIND_MEDIAN => {
-            let opt: Option<Blob<'_>> = decode_exact(
-                input,
-                WireConfig {
-                    max_bytes: MAX_BOUNDARY_BYTES,
-                    ..SPLIT_WIRE_CONFIG
-                },
-            )?;
+            let opt: Option<Blob<'_>> = decode_exact(input, BOUNDARY_WIRE_CONFIG)?;
             TableSplitResponse::MedianSplitKey(opt.map(|b| b.0.into_owned()))
         }
         CMD_EXPORT_SNAPSHOT => {
@@ -441,31 +446,27 @@ pub(crate) fn decode_split_response(bytes: &[u8]) -> Result<TableSplitResponse> 
             }
         }
         CMD_IMPORT_SNAPSHOT => TableSplitResponse::ImportedRows(dec(input)?),
-        CMD_GSI => {
-            let slice = input
-                .remaining_slice()
-                .ok_or_else(|| Error::corruption("split GSI must be contiguous"))?;
-            TableSplitResponse::Gsi(
-                serde_json::from_slice(slice)
-                    .map_err(|_| Error::corruption("invalid split GSI frame"))?,
-            )
-        }
+        CMD_GSI => TableSplitResponse::Gsi(dec_json(input)?),
         CMD_SEAL_RANGE => TableSplitResponse::SealedEpoch(dec(input)?),
         CMD_PURGE_SPLIT_RANGE => {
-            let page: SplitPurgePage = dec(input)?;
-            check_cursor(page.next_cursor.as_deref())?;
+            let page: SplitPurgePage = decode_exact(input, CURSOR_WIRE_CONFIG)?;
             TableSplitResponse::PurgedPage(page)
         }
         CMD_ACK => {
-            if !input.is_empty() {
-                return Err(Error::Corruption(
-                    "trailing bytes in table split RPC response".into(),
-                ));
-            }
+            ensure_eof(input)?;
             TableSplitResponse::Ack
         }
         _ => return Err(Error::Corruption("unknown table split RPC response".into())),
     })
+}
+
+fn ensure_eof(input: WireInput<'_>) -> Result<()> {
+    if !input.is_empty() {
+        return Err(Error::Corruption(
+            "trailing bytes in table split RPC frame".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_header(bytes: &[u8], expected_kind: u8, max_len: usize) -> Result<&[u8]> {
