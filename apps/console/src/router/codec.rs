@@ -1,6 +1,5 @@
 #[cfg(feature = "admin")]
 use crate::ops_proxy::OpsProxyService;
-use crate::shared::proxy_transport::ProxyTransport;
 use model::{Error, Result};
 #[cfg(feature = "admin")]
 use std::sync::Arc;
@@ -18,7 +17,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
-    ProxyTransport::run_blocking("console worker failed", f).await
+    crate::shared::run_blocking("console worker failed", f).await
 }
 
 #[cfg(feature = "admin")]

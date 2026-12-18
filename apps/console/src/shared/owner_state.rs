@@ -21,18 +21,10 @@ const KIND_TABLE_OWNER: &str = "table";
 const KIND_VOLUME_OWNER: &str = "volume";
 const MAX_OWNER_SCAN_PAGES: usize = 32;
 
-/// Persistence port for table and volume ownership metadata.
+/// Durable `_gamja.console.owners`-backed User Space metadata store.
 ///
 /// Never stores standalone block volumes or snapshots; real volumes and COW snapshots
 /// live exclusively in `gamja-agent`'s `pool::block` and `BranchStore`.
-pub(crate) trait OwnerStateBackend: Send + Sync {
-    fn save_table_owner(&self, table: &str, owner: &str) -> Result<()>;
-    fn remove_table_owner(&self, table: &str) -> Result<()>;
-    fn load_volume_meta(&self) -> Result<BTreeMap<String, VolumeOwnerMeta>>;
-    fn find_volume_meta(&self, volume_id: &str) -> Result<Option<VolumeOwnerMeta>>;
-}
-
-/// Durable `_gamja.console.owners`-backed User Space metadata backend.
 pub(crate) struct TableOwnerStateBackend {
     tables: PlatformTableClient,
 }
@@ -181,22 +173,19 @@ impl TableOwnerStateBackend {
             .into(),
         ))
     }
-}
-
-impl OwnerStateBackend for TableOwnerStateBackend {
-    fn save_table_owner(&self, table: &str, owner: &str) -> Result<()> {
+    pub(crate) fn save_table_owner(&self, table: &str, owner: &str) -> Result<()> {
         self.put_record(KIND_TABLE_OWNER, table, owner.as_bytes())
     }
 
-    fn remove_table_owner(&self, table: &str) -> Result<()> {
+    pub(crate) fn remove_table_owner(&self, table: &str) -> Result<()> {
         self.delete_record(KIND_TABLE_OWNER, table)
     }
 
-    fn load_volume_meta(&self) -> Result<BTreeMap<String, VolumeOwnerMeta>> {
+    pub(crate) fn load_volume_meta(&self) -> Result<BTreeMap<String, VolumeOwnerMeta>> {
         self.load_records(KIND_VOLUME_OWNER, |raw| Self::decode_volume_meta(&raw))
     }
 
-    fn find_volume_meta(&self, volume_id: &str) -> Result<Option<VolumeOwnerMeta>> {
+    pub(crate) fn find_volume_meta(&self, volume_id: &str) -> Result<Option<VolumeOwnerMeta>> {
         let Some(item) = self.get_record(KIND_VOLUME_OWNER, volume_id)? else {
             return Ok(None);
         };

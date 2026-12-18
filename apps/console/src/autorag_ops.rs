@@ -2,8 +2,8 @@
 //! Admin & tenant-scoped Auto-RAG policy catalog, stats, and DLQ service for `gamja-console`.
 //!
 //! Forwards all Auto-RAG operations directly to `gamja-agent`'s live `AutoRagRuntime`
-//! over typed binary `:7000` `/v1/autorag/*` RPCs, or fails closed
-//! via [`UnavailableAutoRagBackend`] when no agent client is configured.
+//! over typed binary `:7000` `/v1/autorag/*` RPCs, or fails closed when no agent client
+//! is configured.
 
 use crate::shared::{controller_unavailable, now_ms};
 #[cfg(feature = "admin")]
@@ -16,7 +16,6 @@ use contracts::auto_rag::{
 use contracts::embedding::{EmbeddingProviderSpec, ProviderRequest};
 use model::{Error, Result};
 use serde::Serialize;
-use std::sync::Arc;
 use transport::{AutoRagClient, unexpected_rpc_reply};
 
 const MAX_AUTORAG_POLICIES: usize = 1024;
@@ -39,47 +38,26 @@ pub(crate) fn parse_upsert_autorag_payload(body_bytes: &[u8]) -> Result<CreateAu
     Ok(req)
 }
 
-/// Persistence port for [`AutoRagCatalogService`].
-pub(crate) trait AutoRagBackend: Send + Sync {
-    fn providers(
-        &self,
-        _account: &str,
-        _request: ProviderRequest,
-    ) -> Result<Vec<EmbeddingProviderSpec>> {
-        Err(Error::FeatureNotActive)
-    }
-    fn list_policies(&self) -> Result<Vec<AutoRagPolicy>>;
-    fn get_status(&self, policy_id: &str) -> Result<AutoRagStatusReply>;
-    fn get_statuses(&self, policy_ids: Vec<String>) -> Result<Vec<AutoRagStatusReply>>;
-    #[cfg(feature = "admin")]
-    fn list_dlq(&self, limit: Option<usize>, after: Option<&str>) -> Result<AutoRagDlqPage>;
-    fn list_policy_dlq(
-        &self,
-        policy_id: &str,
-        limit: Option<usize>,
-        after: Option<&str>,
-    ) -> Result<AutoRagPolicyDlqPage>;
-    fn mutate(&self, policy_id: &str, change: PolicyMutation) -> Result<AutoRagRpcResp>;
+pub struct AutoRagCatalogService {
+    client: Option<AutoRagClient>,
 }
 
-/// Typed `:7000` `/v1/autorag/*` RPC backend forwarding to `gamja-agent`.
-pub(crate) struct RpcAutoRagBackend {
-    client: AutoRagClient,
-}
-
-impl RpcAutoRagBackend {
-    pub(crate) fn new(client: AutoRagClient) -> Self {
+impl AutoRagCatalogService {
+    pub fn new(client: Option<AutoRagClient>) -> Self {
         Self { client }
     }
-}
 
-impl AutoRagBackend for RpcAutoRagBackend {
-    fn providers(
+    fn client(&self) -> Result<&AutoRagClient> {
+        self.client.as_ref().ok_or_else(controller_unavailable)
+    }
+
+    fn call_providers(
         &self,
         account: &str,
         request: ProviderRequest,
     ) -> Result<Vec<EmbeddingProviderSpec>> {
-        match self.client.call(&AutoRagRpcReq::Provider {
+        let client = self.client.as_ref().ok_or(Error::FeatureNotActive)?;
+        match client.call(&AutoRagRpcReq::Provider {
             account: account.into(),
             request,
         })? {
@@ -87,125 +65,19 @@ impl AutoRagBackend for RpcAutoRagBackend {
             _ => Err(unexpected_rpc_reply("embedding providers")),
         }
     }
+
     fn list_policies(&self) -> Result<Vec<AutoRagPolicy>> {
-        match self.client.call(&AutoRagRpcReq::ListPolicies)? {
+        match self.client()?.call(&AutoRagRpcReq::ListPolicies)? {
             AutoRagRpcResp::Policies(policies) => Ok(policies),
             _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Policies")),
         }
     }
 
-    fn get_status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
-        validate_policy_id(policy_id)?;
-        match self.client.call(&AutoRagRpcReq::GetStatus {
-            policy_id: policy_id.to_owned(),
-        })? {
-            AutoRagRpcResp::Status(Some(status)) if status.policy.policy_id == policy_id => {
-                Ok(*status)
-            }
-            AutoRagRpcResp::Status(None) => Err(Error::NotFound),
-            _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Status")),
-        }
-    }
-
-    fn get_statuses(&self, policy_ids: Vec<String>) -> Result<Vec<AutoRagStatusReply>> {
-        match self
-            .client
-            .call(&AutoRagRpcReq::GetStatuses { policy_ids })?
-        {
-            AutoRagRpcResp::Statuses(statuses) => Ok(statuses
-                .into_iter()
-                .flatten()
-                .map(|status| *status)
-                .collect()),
-            _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Statuses")),
-        }
-    }
-
-    #[cfg(feature = "admin")]
-    fn list_dlq(&self, limit: Option<usize>, after: Option<&str>) -> Result<AutoRagDlqPage> {
-        match self.client.call(&AutoRagRpcReq::ListAllDlq {
-            limit,
-            after: after.map(str::to_owned),
-        })? {
-            AutoRagRpcResp::Dlq(page) => Ok(page),
-            _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Dlq")),
-        }
-    }
-
-    fn list_policy_dlq(
-        &self,
-        policy_id: &str,
-        limit: Option<usize>,
-        after: Option<&str>,
-    ) -> Result<AutoRagPolicyDlqPage> {
-        validate_policy_id(policy_id)?;
-        match self.client.call(&AutoRagRpcReq::ListPolicyDlq {
-            policy_id: policy_id.to_owned(),
-            limit,
-            after: after.map(str::to_owned),
-        })? {
-            AutoRagRpcResp::PolicyDlq(reply) if reply.policy.policy_id == policy_id => Ok(reply),
-            _ => Err(unexpected_rpc_reply(
-                "AutoRagRpcResp::PolicyDlq for the requested policy",
-            )),
-        }
-    }
-
     fn mutate(&self, policy_id: &str, change: PolicyMutation) -> Result<AutoRagRpcResp> {
-        self.client.call(&AutoRagRpcReq::Mutate {
+        self.client()?.call(&AutoRagRpcReq::Mutate {
             policy_id: policy_id.into(),
             change,
         })
-    }
-}
-
-/// Fail-closed Auto-RAG backend used when no agent RPC client is configured.
-#[derive(Default)]
-pub(crate) struct UnavailableAutoRagBackend;
-
-impl AutoRagBackend for UnavailableAutoRagBackend {
-    fn list_policies(&self) -> Result<Vec<AutoRagPolicy>> {
-        Err(controller_unavailable())
-    }
-
-    fn get_status(&self, _policy_id: &str) -> Result<AutoRagStatusReply> {
-        Err(controller_unavailable())
-    }
-
-    fn get_statuses(&self, _policy_ids: Vec<String>) -> Result<Vec<AutoRagStatusReply>> {
-        Err(controller_unavailable())
-    }
-
-    #[cfg(feature = "admin")]
-    fn list_dlq(&self, _limit: Option<usize>, _after: Option<&str>) -> Result<AutoRagDlqPage> {
-        Err(controller_unavailable())
-    }
-
-    fn list_policy_dlq(
-        &self,
-        _policy_id: &str,
-        _limit: Option<usize>,
-        _after: Option<&str>,
-    ) -> Result<AutoRagPolicyDlqPage> {
-        Err(controller_unavailable())
-    }
-
-    fn mutate(&self, _: &str, _: PolicyMutation) -> Result<AutoRagRpcResp> {
-        Err(controller_unavailable())
-    }
-}
-
-pub struct AutoRagCatalogService {
-    backend: Arc<dyn AutoRagBackend>,
-}
-
-impl AutoRagCatalogService {
-    pub fn new(client: Option<AutoRagClient>) -> Self {
-        let backend: Arc<dyn AutoRagBackend> = match client {
-            Some(c) => Arc::new(RpcAutoRagBackend::new(c)),
-            None => Arc::new(UnavailableAutoRagBackend),
-        };
-        Self { backend }
     }
 
     pub fn list_statuses(
@@ -215,7 +87,7 @@ impl AutoRagCatalogService {
     ) -> Result<Vec<AutoRagStatusReply>> {
         if let Some(pid) = policy_id {
             validate_policy_id(pid)?;
-            return match self.backend.get_status(pid) {
+            return match self.get_status(pid) {
                 Ok(status) => {
                     if bucket.is_none_or(|b| status.policy.source_bucket == b) {
                         Ok(vec![status])
@@ -228,17 +100,35 @@ impl AutoRagCatalogService {
             };
         }
         let policy_ids = self
-            .backend
             .list_policies()?
             .into_iter()
             .filter(|policy| bucket.is_none_or(|b| policy.source_bucket == b))
             .map(|policy| policy.policy_id)
             .collect();
-        self.backend.get_statuses(policy_ids)
+        match self
+            .client()?
+            .call(&AutoRagRpcReq::GetStatuses { policy_ids })?
+        {
+            AutoRagRpcResp::Statuses(statuses) => Ok(statuses
+                .into_iter()
+                .flatten()
+                .map(|status| *status)
+                .collect()),
+            _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Statuses")),
+        }
     }
 
     pub fn get_status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
-        self.backend.get_status(policy_id)
+        validate_policy_id(policy_id)?;
+        match self.client()?.call(&AutoRagRpcReq::GetStatus {
+            policy_id: policy_id.to_owned(),
+        })? {
+            AutoRagRpcResp::Status(Some(status)) if status.policy.policy_id == policy_id => {
+                Ok(*status)
+            }
+            AutoRagRpcResp::Status(None) => Err(Error::NotFound),
+            _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Status")),
+        }
     }
 
     #[cfg(feature = "admin")]
@@ -250,7 +140,13 @@ impl AutoRagCatalogService {
     ) -> Result<AutoRagDlqPage> {
         match policy_id {
             Some(id) => Ok(self.list_policy_dlq(id, limit, after)?.page),
-            None => self.backend.list_dlq(limit, after),
+            None => match self.client()?.call(&AutoRagRpcReq::ListAllDlq {
+                limit,
+                after: after.map(str::to_owned),
+            })? {
+                AutoRagRpcResp::Dlq(page) => Ok(page),
+                _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Dlq")),
+            },
         }
     }
 
@@ -260,7 +156,17 @@ impl AutoRagCatalogService {
         limit: Option<usize>,
         after: Option<&str>,
     ) -> Result<AutoRagPolicyDlqPage> {
-        self.backend.list_policy_dlq(policy_id, limit, after)
+        validate_policy_id(policy_id)?;
+        match self.client()?.call(&AutoRagRpcReq::ListPolicyDlq {
+            policy_id: policy_id.to_owned(),
+            limit,
+            after: after.map(str::to_owned),
+        })? {
+            AutoRagRpcResp::PolicyDlq(reply) if reply.policy.policy_id == policy_id => Ok(reply),
+            _ => Err(unexpected_rpc_reply(
+                "AutoRagRpcResp::PolicyDlq for the requested policy",
+            )),
+        }
     }
 
     #[cfg(feature = "admin")]
@@ -288,7 +194,7 @@ impl AutoRagCatalogService {
         )
         .await?;
         let etag = if let Some(id) = &req.provider_id {
-            let mut rows = self.backend.providers(
+            let mut rows = self.call_providers(
                 &source.account_id,
                 ProviderRequest::GetEmbeddingProvider {
                     provider_id: id.clone(),
@@ -320,7 +226,7 @@ impl AutoRagCatalogService {
         account: &str,
         request: ProviderRequest,
     ) -> Result<Vec<EmbeddingProviderSpec>> {
-        let mut rows = self.backend.providers(account, request)?;
+        let mut rows = self.call_providers(account, request)?;
         for row in &mut rows {
             if let contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
                 credentials: reference,
@@ -343,7 +249,7 @@ impl AutoRagCatalogService {
     ) -> Result<AutoRagStatusReply> {
         let mut policy = req.clone().into_policy(now_ms())?;
         policy.source_owner = source;
-        if expected.is_none() && self.backend.list_policies()?.len() >= MAX_AUTORAG_POLICIES {
+        if expected.is_none() && self.list_policies()?.len() >= MAX_AUTORAG_POLICIES {
             return Err(Error::ResourceExhausted(
                 "Auto-RAG policy catalog limit reached".into(),
             ));
@@ -352,7 +258,7 @@ impl AutoRagCatalogService {
             .as_ref()
             .map(PolicyBinding::next_revision)
             .transpose()?;
-        match self.backend.mutate(
+        match self.mutate(
             &req.policy_id,
             PolicyMutation::Upsert {
                 provider_etag,
@@ -379,10 +285,7 @@ impl AutoRagCatalogService {
 
     pub fn delete_policy(&self, policy: AutoRagPolicy) -> Result<()> {
         let expected = policy.binding.ok_or(Error::Unauthorized)?;
-        match self
-            .backend
-            .mutate(&policy.policy_id, PolicyMutation::Delete { expected })?
-        {
+        match self.mutate(&policy.policy_id, PolicyMutation::Delete { expected })? {
             AutoRagRpcResp::Unit => Ok(()),
             _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Unit")),
         }
@@ -397,7 +300,7 @@ impl AutoRagCatalogService {
             validate_policy_id(id)?;
         }
         let expected = policy.binding.ok_or(Error::Unauthorized)?;
-        match self.backend.mutate(
+        match self.mutate(
             &policy.policy_id,
             PolicyMutation::Replay {
                 expected: expected.clone(),

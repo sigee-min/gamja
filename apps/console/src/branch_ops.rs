@@ -2,46 +2,57 @@
 //! Admin & tenant-scoped COW branch catalog service for `gamja-console`.
 //!
 //! Forwards all branch operations directly to `gamja-agent`'s live `pool::BranchStore`
-//! over typed binary `:7000` `/v1/branch/call` RPCs, or fails closed
-//! via [`UnavailableBranchBackend`] when no agent client is configured.
+//! over typed binary `:7000` `/v1/branch/call` RPCs, or fails closed when no agent
+//! client is configured.
 
 use crate::shared::controller_unavailable;
+#[cfg(any(test, feature = "user"))]
+use contracts::branch::BranchId;
+#[cfg(any(test, feature = "admin"))]
+use contracts::branch::{
+    CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
+};
 use contracts::{
-    branch::{
-        AsOfPoint, BranchId, BranchPort, BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq,
-        DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
-    },
+    branch::{AsOfPoint, BranchRef, BranchScope},
     branch_rpc::{BranchRpcReq, BranchRpcResp},
 };
-use model::{Error, Result};
+#[cfg(any(test, feature = "user", feature = "admin"))]
+use model::Error;
+use model::Result;
 #[cfg(feature = "admin")]
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use transport::{BranchClient, unexpected_rpc_reply};
 
-/// Typed `:7000` `/v1/branch/call` RPC backend forwarding to `gamja-agent`.
-pub(crate) struct RpcBranchBackend {
-    client: BranchClient,
+#[derive(Clone)]
+pub struct BranchCatalogService {
+    client: Option<BranchClient>,
 }
 
-impl RpcBranchBackend {
-    pub(crate) fn new(client: BranchClient) -> Self {
+impl BranchCatalogService {
+    pub fn new(client: Option<BranchClient>) -> Self {
         Self { client }
     }
-}
 
-impl BranchPort for RpcBranchBackend {
-    fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
-        req.validate()?;
-        match self.client.call(&BranchRpcReq::CreateBranch(req.clone()))? {
-            BranchRpcResp::CreatedBranch(b) => Ok(b),
-            _ => Err(unexpected_rpc_reply("BranchRpcResp::CreatedBranch")),
+    fn client(&self) -> Result<&BranchClient> {
+        self.client.as_ref().ok_or_else(controller_unavailable)
+    }
+
+    pub fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
+        if let Some(s) = scope {
+            s.validate()?;
+        }
+        match self.client()?.call(&BranchRpcReq::ListBranches {
+            scope: scope.cloned(),
+        })? {
+            BranchRpcResp::Branches(list) => Ok(list),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::Branches")),
         }
     }
 
-    fn get_branch(&self, branch_id: &BranchId) -> Result<BranchRef> {
+    #[cfg(any(test, feature = "user"))]
+    pub fn get_branch(&self, branch_id: &BranchId) -> Result<BranchRef> {
         match self
-            .client
+            .client()?
             .call(&BranchRpcReq::GetBranch(branch_id.clone()))?
         {
             BranchRpcResp::Branch(Some(b)) => Ok(b),
@@ -50,114 +61,12 @@ impl BranchPort for RpcBranchBackend {
         }
     }
 
-    fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
-        if let Some(s) = scope {
-            s.validate()?;
-        }
-        match self.client.call(&BranchRpcReq::ListBranches {
-            scope: scope.cloned(),
-        })? {
-            BranchRpcResp::Branches(list) => Ok(list),
-            _ => Err(unexpected_rpc_reply("BranchRpcResp::Branches")),
-        }
-    }
-
-    fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
-        req.validate()?;
-        match self.client.call(&BranchRpcReq::DeleteBranch(req.clone()))? {
-            BranchRpcResp::Unit => Ok(()),
-            _ => Err(unexpected_rpc_reply("BranchRpcResp::Unit")),
-        }
-    }
-
-    fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {
-        req.validate()?;
-        match self.client.call(&BranchRpcReq::DiffBranches(req.clone()))? {
-            BranchRpcResp::Diff(page) => Ok(page),
-            _ => Err(unexpected_rpc_reply("BranchRpcResp::Diff")),
-        }
-    }
-
-    fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
-        req.validate()?;
-        match self.client.call(&BranchRpcReq::MergeBranch(req.clone()))? {
-            BranchRpcResp::Merge(report) => Ok(report),
-            _ => Err(unexpected_rpc_reply("BranchRpcResp::Merge")),
-        }
-    }
-
-    fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
+    pub fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
         as_of.validate()?;
-        match self.client.call(&BranchRpcReq::ResolveAsOf(as_of))? {
+        match self.client()?.call(&BranchRpcReq::ResolveAsOf(as_of))? {
             BranchRpcResp::ResolvedGen(gen_num) => Ok(gen_num),
             _ => Err(unexpected_rpc_reply("BranchRpcResp::ResolvedGen")),
         }
-    }
-}
-
-/// Fail-closed branch catalog backend used when no agent RPC client is configured.
-#[derive(Default)]
-pub(crate) struct UnavailableBranchBackend;
-
-impl BranchPort for UnavailableBranchBackend {
-    fn create_branch(&self, _req: &CreateBranchReq) -> Result<BranchRef> {
-        Err(controller_unavailable())
-    }
-
-    fn get_branch(&self, _branch_id: &BranchId) -> Result<BranchRef> {
-        Err(controller_unavailable())
-    }
-
-    fn list_branches(&self, _scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
-        Err(controller_unavailable())
-    }
-
-    fn delete_branch(&self, _req: &DeleteBranchReq) -> Result<()> {
-        Err(controller_unavailable())
-    }
-
-    fn diff_branches(&self, _req: &DiffBranchReq) -> Result<DiffPage> {
-        Err(controller_unavailable())
-    }
-
-    fn merge_branch(&self, _req: &MergeBranchReq) -> Result<MergeReport> {
-        Err(controller_unavailable())
-    }
-
-    fn resolve_as_of(&self, _as_of: AsOfPoint) -> Result<u64> {
-        Err(controller_unavailable())
-    }
-}
-
-#[derive(Clone)]
-pub struct BranchCatalogService {
-    backend: Arc<dyn BranchPort>,
-}
-
-impl BranchCatalogService {
-    pub fn new(client: Option<BranchClient>) -> Self {
-        let backend: Arc<dyn BranchPort> = match client {
-            Some(c) => Arc::new(RpcBranchBackend::new(c)),
-            None => Arc::new(UnavailableBranchBackend),
-        };
-        Self { backend }
-    }
-
-    pub fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
-        if let Some(s) = scope {
-            s.validate()?;
-        }
-        self.backend.list_branches(scope)
-    }
-
-    #[cfg(any(test, feature = "user"))]
-    pub fn get_branch(&self, branch_id: &BranchId) -> Result<BranchRef> {
-        self.backend.get_branch(branch_id)
-    }
-
-    pub fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
-        as_of.validate()?;
-        self.backend.resolve_as_of(as_of)
     }
 }
 
@@ -165,22 +74,46 @@ impl BranchCatalogService {
 impl BranchCatalogService {
     pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
         req.validate()?;
-        self.backend.create_branch(req)
+        match self
+            .client()?
+            .call(&BranchRpcReq::CreateBranch(req.clone()))?
+        {
+            BranchRpcResp::CreatedBranch(b) => Ok(b),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::CreatedBranch")),
+        }
     }
 
     pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {
         req.validate()?;
-        self.backend.diff_branches(req)
+        match self
+            .client()?
+            .call(&BranchRpcReq::DiffBranches(req.clone()))?
+        {
+            BranchRpcResp::Diff(page) => Ok(page),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::Diff")),
+        }
     }
 
     pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
         req.validate()?;
-        self.backend.merge_branch(req)
+        match self
+            .client()?
+            .call(&BranchRpcReq::MergeBranch(req.clone()))?
+        {
+            BranchRpcResp::Merge(report) => Ok(report),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::Merge")),
+        }
     }
 
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
         req.validate()?;
-        self.backend.delete_branch(req)
+        match self
+            .client()?
+            .call(&BranchRpcReq::DeleteBranch(req.clone()))?
+        {
+            BranchRpcResp::Unit => Ok(()),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::Unit")),
+        }
     }
 }
 

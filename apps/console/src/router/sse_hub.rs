@@ -11,7 +11,7 @@
 //! SSE ID of its own, so only an outbox record advances the client's cursor.
 
 use super::{codec::RouterBoxBody as BoxBody, sse};
-use crate::ops_proxy::ports::OpsEventsBackend;
+use crate::ops_proxy::OpsProxyService;
 use bytes::Bytes;
 use contracts::events::OutboxEventRecord;
 use http::Response;
@@ -36,7 +36,7 @@ const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Shared broadcast pub-sub hub for Console outbox Server-Sent Events.
 pub(super) struct OutboxSseHub {
-    ops: Arc<dyn OpsEventsBackend>,
+    ops: Arc<OpsProxyService>,
     tx: broadcast::Sender<Arc<OutboxEventRecord>>,
     replay: Mutex<BoundedRing<Arc<OutboxEventRecord>>>,
     high_water_seq: AtomicU64,
@@ -50,7 +50,7 @@ pub(super) struct OutboxSseHub {
 }
 
 impl OutboxSseHub {
-    pub(super) fn new(ops: Arc<dyn OpsEventsBackend>, stopping: watch::Receiver<bool>) -> Self {
+    pub(super) fn new(ops: Arc<OpsProxyService>, stopping: watch::Receiver<bool>) -> Self {
         Self::with_intervals(
             ops,
             stopping,
@@ -60,7 +60,7 @@ impl OutboxSseHub {
     }
 
     fn with_intervals(
-        ops: Arc<dyn OpsEventsBackend>,
+        ops: Arc<OpsProxyService>,
         stopping: watch::Receiver<bool>,
         poll_interval: Duration,
         keepalive_interval: Duration,
@@ -349,7 +349,7 @@ impl SubscriberForwarder {
 }
 
 async fn fetch_outbox_batch(
-    ops: &Arc<dyn OpsEventsBackend>,
+    ops: &Arc<OpsProxyService>,
     since_seq: u64,
     limit: usize,
 ) -> Vec<OutboxEventRecord> {

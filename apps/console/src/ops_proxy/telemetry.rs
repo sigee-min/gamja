@@ -10,19 +10,19 @@ use transport::control::ErasureStatusReply;
 
 impl OpsProxyService {
     pub fn telemetry(&self, window: RollupWindow) -> Result<ClusterTelemetrySummary> {
-        self.backend.telemetry(window)
+        self.controller()?.cluster_telemetry(window)
     }
 
     pub fn doctor(&self) -> Result<DoctorReport> {
-        self.backend.doctor()
+        self.controller()?.doctor_report()
     }
 
     pub fn preflight(&self) -> Result<PreflightReport> {
-        self.backend.preflight()
+        self.controller()?.preflight_report()
     }
 
     pub fn erasure_summary(&self) -> Result<ErasureSummaryReply> {
-        self.backend.erasure_summary()
+        self.controller()?.get_erasure_status().map(Into::into)
     }
 }
 

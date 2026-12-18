@@ -45,7 +45,7 @@ impl ConsoleAuthService {
     }
 
     pub async fn get_config(&self) -> Result<ExternalAuthConfig> {
-        let mut cfg = self.sync.backend.get_config().await?;
+        let mut cfg = self.sync.get_config().await?;
         self.require_baseline(&cfg)?;
         let issuers = self.sync.authority.list_workload_oidc_issuers().await?;
         cfg.workload_oidc_issuers = issuers;
@@ -57,11 +57,11 @@ impl ConsoleAuthService {
         let _gate = self.sync.sync_gate.lock().await;
         let (expected_revision, change) = match req {
             ExternalAuthUpsertReq::ReplaceIssuers(issuers) => {
-                let mut cfg = self.sync.backend.get_config().await?;
+                let mut cfg = self.sync.get_config().await?;
                 cfg.workload_oidc_issuers = self
                     .sync
                     .authority
-                    .replace_admin_issuers(issuers, || self.sync.backend.get_runtime_config())
+                    .replace_admin_issuers(issuers, || self.sync.get_runtime_config())
                     .await?;
                 self.apply_endpoints(&mut cfg);
                 return Ok(cfg);
@@ -71,21 +71,14 @@ impl ConsoleAuthService {
                 change,
             } => (expected_revision, change),
         };
+        let secrets = self.sync.secrets.lock().clone();
         let mut request = ControllerExternalAuthUpsertReq {
             primary_decision: None,
             expected_revision,
             change,
             bootstrap_secrets: Some(ExternalAuthBootstrapSecrets {
-                oidc_client_secret: self
-                    .sync
-                    .secrets
-                    .oidc_secret()
-                    .map(|s| SecretString::new(s.as_str())),
-                scim_static_bearer_token: self
-                    .sync
-                    .secrets
-                    .scim_token()
-                    .map(|s| SecretString::new(s.as_str())),
+                oidc_client_secret: secrets.oidc.map(|s| SecretString::new(s.as_str())),
+                scim_static_bearer_token: secrets.scim.map(|s| SecretString::new(s.as_str())),
             }),
         };
         // Validate the candidate before proposing it. Raft compares again at commit.
@@ -107,13 +100,13 @@ impl ConsoleAuthService {
             request.primary_decision = Some(contracts::ops::auth::PrimaryDecision::Commit(proof));
         }
         let proposed = request.primary_decision.clone();
-        self.sync.backend.upsert_config(request).await?;
+        self.sync.upsert_config(request).await?;
 
         // Re-read Controller's authoritative runtime snapshot and apply BOTH settings and
         // credentials from that single snapshot before marking it `last_synced`. This prevents
         // a concurrent write from another Console between upsert and runtime read from leaving
         // this Console serving stale request settings while skipping subsequent syncs.
-        let runtime = self.sync.backend.get_runtime_config().await?;
+        let runtime = self.sync.get_runtime_config().await?;
         if proposed.is_some() && runtime.primary_decision == proposed {
             self.sync.authority.finish_primary(&runtime).await?;
         }
@@ -138,15 +131,15 @@ impl ConsoleAuthService {
 
     pub async fn rotate_scim_token(&self) -> Result<ScimRotateTokenResp> {
         let _gate = self.sync.sync_gate.lock().await;
-        self.require_baseline(&self.sync.backend.get_config().await?)?;
-        let resp = self.sync.backend.rotate_scim_token().await?;
+        self.require_baseline(&self.sync.get_config().await?)?;
+        let resp = self.sync.rotate_scim_token().await?;
 
         let new_token = Zeroizing::new(resp.token.clone());
         let mut next = (*self.sync.authority.active_external_auth()).clone();
         next.scim.static_bearer_token = Some(new_token.clone());
         self.sync.authority.reload_external_auth(next).await?;
 
-        self.sync.secrets.set_scim_token(Some(new_token));
+        self.sync.secrets.lock().scim = Some(new_token);
         *self.sync.last_synced.lock() = None;
         Ok(resp)
     }

@@ -2,14 +2,12 @@
 //! Console API proxies for Events/SSE, Native Hooks + DLQ, Telemetry rollups,
 //! Doctor/Preflight, Quotas, ILM, Backup Schedules, and `ErasurePolicy::Auto` summary.
 
-pub mod backend;
-pub mod ports;
 mod telemetry;
 
-pub use backend::{ControllerOpsBackend, UnavailableOpsBackend};
-pub use ports::{OpsBackend, OpsPolicyBackend};
-
-use crate::{provider::ClusterProvider, shared::hooks_client::HooksClient};
+use crate::{
+    provider::ClusterProvider,
+    shared::{controller_unavailable, hooks_client::HooksClient},
+};
 use contracts::{
     ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
     replication::{AutoSchemeResolution, ErasurePolicy},
@@ -29,12 +27,12 @@ pub struct ErasureSummaryReply {
     pub node_tolerance: usize,
 }
 
-/// Proxy service delegating control-plane operations to an injected [`OpsBackend`]
-/// (`ControllerOpsBackend` in cluster mode, fail-closed `UnavailableOpsBackend` without a controller).
+/// Proxy service forwarding control-plane ops to `Option<ControllerClient>`
+/// (fail-closed when no controller is configured).
 pub struct OpsProxyService {
     pub(super) provider: Arc<ClusterProvider>,
     pub(super) hooks: Arc<HooksClient>,
-    pub(super) backend: Arc<dyn OpsBackend>,
+    controller: Option<ControllerClient>,
 }
 
 impl OpsProxyService {
@@ -43,15 +41,15 @@ impl OpsProxyService {
         controller: Option<ControllerClient>,
         hooks: Arc<HooksClient>,
     ) -> Self {
-        let backend: Arc<dyn OpsBackend> = match controller {
-            Some(ctrl) => Arc::new(ControllerOpsBackend::new(ctrl)),
-            None => Arc::new(UnavailableOpsBackend),
-        };
         Self {
             provider,
             hooks,
-            backend,
+            controller,
         }
+    }
+
+    pub(super) fn controller(&self) -> Result<&ControllerClient> {
+        self.controller.as_ref().ok_or_else(controller_unavailable)
     }
 
     /// Shared webhook + DLQ owner (same instance the user console binary would build).
@@ -64,30 +62,30 @@ impl OpsProxyService {
     }
 
     pub fn list_quotas(&self) -> Result<Vec<TenantQuota>> {
-        self.backend.list_quotas()
+        self.controller()?.list_tenant_quotas()
     }
 
     pub fn upsert_quota(&self, quota: TenantQuota) -> Result<TenantQuota> {
         quota.validate()?;
-        self.backend.upsert_quota(quota)
+        self.controller()?.upsert_tenant_quota(&quota)
     }
 
     pub fn list_ilm(&self) -> Result<Vec<IlmPolicy>> {
-        self.backend.list_ilm()
+        self.controller()?.list_ilm_policies()
     }
 
     pub fn upsert_ilm(&self, policy: IlmPolicy) -> Result<IlmPolicy> {
         policy.validate()?;
-        self.backend.upsert_ilm(policy)
+        self.controller()?.upsert_ilm_policy(&policy)
     }
 
     pub fn list_backup_schedules(&self) -> Result<Vec<SnapshotSchedule>> {
-        self.backend.list_backup_schedules()
+        self.controller()?.list_snapshot_schedules()
     }
 
     pub fn upsert_backup_schedule(&self, schedule: SnapshotSchedule) -> Result<SnapshotSchedule> {
         schedule.validate()?;
-        self.backend.upsert_backup_schedule(schedule)
+        self.controller()?.upsert_snapshot_schedule(&schedule)
     }
 
     pub fn list_outbox(
@@ -95,16 +93,7 @@ impl OpsProxyService {
         since_seq: u64,
         limit: usize,
     ) -> Result<Vec<contracts::events::OutboxEventRecord>> {
-        self.backend.list_outbox(since_seq, limit.clamp(1, 512))
-    }
-}
-
-impl ports::OpsEventsBackend for OpsProxyService {
-    fn list_outbox(
-        &self,
-        since_seq: u64,
-        limit: usize,
-    ) -> Result<Vec<contracts::events::OutboxEventRecord>> {
-        OpsProxyService::list_outbox(self, since_seq, limit)
+        self.controller()?
+            .list_outbox_events(since_seq, limit.clamp(1, 512))
     }
 }

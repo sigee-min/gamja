@@ -20,7 +20,7 @@ use crate::{
     auth_ops::ConsoleAuthService,
     autopilot_proxy::AutopilotProxy,
     console_http::{ConsoleUi, assets},
-    ops_proxy::{OpsProxyService, ports::OpsEventsBackend},
+    ops_proxy::OpsProxyService,
     projection_ops::parse_create_projection_payload,
     shared::{
         auth_gate::{ConsoleHttpAuth, authorize_http_caller},
@@ -84,10 +84,7 @@ pub fn start_admin_router(params: AdminRouterParams) -> Result<ConsoleHttpServer
     } = params;
     serve_surface(listener, tls, drain_timeout, move |stopping| {
         AdminRouterState {
-            sse_hub: Arc::new(sse_hub::OutboxSseHub::new(
-                Arc::clone(&ops) as Arc<dyn OpsEventsBackend>,
-                stopping,
-            )),
+            sse_hub: Arc::new(sse_hub::OutboxSseHub::new(Arc::clone(&ops), stopping)),
             authority,
             auth_ops,
             console_ui,

@@ -1,9 +1,6 @@
 //! Bounded S3 PUT preparation, publication, typed checkpoint staging, and read projection.
 
-use super::{
-    entry::{self, DESCRIPTOR_MEMORY, Entry, MUTATION_BYTES, encode_descriptor, key_hash},
-    validate_key,
-};
+use super::entry::{self, DESCRIPTOR_MEMORY, Entry, MUTATION_BYTES, encode_descriptor, key_hash};
 use crate::{
     Pool,
     approval::{
@@ -69,7 +66,7 @@ impl PutTarget {
                 "dataset is reserved for protocol state".into(),
             ));
         }
-        validate_key(&key)?;
+        contracts::validation::validate_object_key_len(&key)?;
         if pool.metadata.is_retired(dataset)? {
             return Err(Error::DatasetRetiring);
         }

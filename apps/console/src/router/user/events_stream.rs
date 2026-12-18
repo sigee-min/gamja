@@ -13,8 +13,11 @@ use crate::{
         codec::{RouterBoxBody as BoxBody, parse_query, query_param},
         sse,
     },
-    shared::auth_gate::{
-        authorize_action, ensure_security_fresh, require_authorized, resolve_caller_namespace,
+    shared::{
+        auth_gate::{
+            authorize_action, ensure_security_fresh, require_authorized, resolve_caller_namespace,
+        },
+        run_blocking,
     },
     user_ops::{ApiResult, UserApiError},
 };
@@ -31,8 +34,6 @@ use http::Response;
 use model::{Error, Result};
 use std::{
     collections::BTreeMap,
-    future::Future,
-    pin::Pin,
     sync::{Arc, atomic::AtomicUsize},
     time::Duration,
 };
@@ -51,69 +52,27 @@ const RESUME_UNAVAILABLE_FRAME: Bytes =
 type ResumePosition = BTreeMap<String, LiveEventsCursor>;
 type RingReplies = Vec<(String, Option<LiveEventsPollResponse>)>;
 
-/// Dependency-inverted fan-in source polling per-node agent event rings.
-pub(crate) trait UserEventsSource: Send + Sync + 'static {
-    fn poll_all_nodes(
-        &self,
-        base_req: &LiveEventsPollRequest,
-        cursors: &ResumePosition,
-    ) -> Result<RingReplies>;
-}
-
-/// Production [`UserEventsSource`] backed by [`LiveEventsClient`] on the existing `:7000` channel.
-pub(crate) struct AgentPoolEventsSource {
-    client: LiveEventsClient,
-}
-
-impl AgentPoolEventsSource {
-    pub(crate) fn new(client: LiveEventsClient) -> Self {
-        Self { client }
-    }
-}
-
-impl UserEventsSource for AgentPoolEventsSource {
-    fn poll_all_nodes(
-        &self,
-        base_req: &LiveEventsPollRequest,
-        cursors: &ResumePosition,
-    ) -> Result<RingReplies> {
-        self.client.poll_all_nodes(base_req, cursors)
-    }
-}
-
-/// Dependency-inverted fail-closed `lambda:GetFunction` evaluator reusing console IAM authz.
-pub(crate) trait FunctionAuthzEvaluator: Send + Sync + 'static {
-    fn authorize_get_function<'a>(
-        &'a self,
-        caller: &'a UserHttpAuth,
-        function_arn: &'a str,
-        required: bool,
-    ) -> Pin<Box<dyn Future<Output = ApiResult<bool>> + Send + 'a>>;
-}
-
-/// Production [`FunctionAuthzEvaluator`] delegating to `authorize_action` and `ensure_security_fresh`.
+/// Fail-closed `lambda:GetFunction` evaluator reusing console IAM authz.
 struct AuthorityFunctionAuthz {
     authority: Arc<Authority>,
     security_sync: Arc<SecuritySyncTracker>,
 }
 
-impl FunctionAuthzEvaluator for AuthorityFunctionAuthz {
-    fn authorize_get_function<'a>(
-        &'a self,
-        caller: &'a UserHttpAuth,
-        function_arn: &'a str,
+impl AuthorityFunctionAuthz {
+    async fn authorize_get_function(
+        &self,
+        caller: &UserHttpAuth,
+        function_arn: &str,
         required: bool,
-    ) -> Pin<Box<dyn Future<Output = ApiResult<bool>> + Send + 'a>> {
-        Box::pin(async move {
-            ensure_security_fresh(&self.security_sync)?;
-            let action = lambda_actions::GET_FUNCTION;
-            if !required {
-                return authorize_action(&self.authority, caller, action, function_arn).await;
-            }
-            let reason = "missing lambda:GetFunction permission for requested function";
-            require_authorized(&self.authority, caller, action, function_arn, reason).await?;
-            Ok(true)
-        })
+    ) -> ApiResult<bool> {
+        ensure_security_fresh(&self.security_sync)?;
+        let action = lambda_actions::GET_FUNCTION;
+        if !required {
+            return authorize_action(&self.authority, caller, action, function_arn).await;
+        }
+        let reason = "missing lambda:GetFunction permission for requested function";
+        require_authorized(&self.authority, caller, action, function_arn, reason).await?;
+        Ok(true)
     }
 }
 
@@ -214,12 +173,11 @@ impl UserRouterState {
             function_name,
             last_event_id: last_event_id.map(ToOwned::to_owned),
         };
-        let client = self.user_ops.pool.live_events_client()?;
-        let source: Arc<dyn UserEventsSource> = Arc::new(AgentPoolEventsSource::new(client));
-        let authz: Arc<dyn FunctionAuthzEvaluator> = Arc::new(AuthorityFunctionAuthz {
+        let source = Arc::new(self.user_ops.pool.live_events_client()?);
+        let authz = AuthorityFunctionAuthz {
             authority: Arc::clone(&self.authority),
             security_sync: Arc::clone(&self.cfg.security_sync),
-        });
+        };
         open_user_events_sse(
             auth.clone(),
             scope,
@@ -238,11 +196,11 @@ impl UserRouterState {
 
 /// Core testable SSE stream builder enforcing upfront authz, `Last-Event-ID` resume, 1s heartbeat,
 /// server-side account+namespace filtering, and fail-closed per-event `lambda:GetFunction`.
-pub(crate) async fn open_user_events_sse(
+async fn open_user_events_sse(
     caller: UserHttpAuth,
     scope: StreamScope,
-    source: Arc<dyn UserEventsSource>,
-    authz: Arc<dyn FunctionAuthzEvaluator>,
+    source: Arc<LiveEventsClient>,
+    authz: AuthorityFunctionAuthz,
     stopping: watch::Receiver<bool>,
     active_subscribers: Arc<AtomicUsize>,
     cfg: UserEventsStreamConfig,
@@ -324,20 +282,21 @@ fn decode_position(token: &str) -> Option<ResumePosition> {
 }
 
 async fn poll_source_blocking(
-    source: Arc<dyn UserEventsSource>,
+    source: Arc<LiveEventsClient>,
     req: LiveEventsPollRequest,
     cursors: ResumePosition,
 ) -> Result<RingReplies> {
-    tokio::task::spawn_blocking(move || source.poll_all_nodes(&req, &cursors))
-        .await
-        .map_err(|_| Error::ResourceExhausted("live events fan-in task failed".into()))?
+    run_blocking("live events fan-in task failed", move || {
+        source.poll_all_nodes(&req, &cursors)
+    })
+    .await
 }
 
 struct StreamForwarder {
     caller: UserHttpAuth,
     scope: StreamScope,
-    source: Arc<dyn UserEventsSource>,
-    authz: Arc<dyn FunctionAuthzEvaluator>,
+    source: Arc<LiveEventsClient>,
+    authz: AuthorityFunctionAuthz,
     frames: sse::Frames,
     cursors: ResumePosition,
     initial_replies: RingReplies,
