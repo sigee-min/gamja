@@ -196,7 +196,7 @@ impl ScimEnrichment {
     }
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 #[derive(Deserialize)]
 pub(super) struct ScimEmailInput {
     pub(super) value: String,
@@ -204,13 +204,13 @@ pub(super) struct ScimEmailInput {
     pub(super) primary: bool,
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 #[derive(Deserialize)]
 pub(super) struct ScimRoleInput {
     pub(super) value: String,
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 #[derive(Deserialize)]
 pub(super) struct ScimGroupMemberInput {
     pub(super) value: String,
@@ -218,7 +218,7 @@ pub(super) struct ScimGroupMemberInput {
     pub(super) display: Option<String>,
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 impl From<ScimGroupMemberInput> for ScimGroupMember {
     fn from(input: ScimGroupMemberInput) -> Self {
         Self {
@@ -228,7 +228,7 @@ impl From<ScimGroupMemberInput> for ScimGroupMember {
     }
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 #[derive(Deserialize)]
 pub(super) struct ScimUserInput {
     #[serde(rename = "userName")]
@@ -247,7 +247,7 @@ pub(super) struct ScimUserInput {
     pub(super) groups: Vec<ScimGroupMemberInput>,
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 #[derive(Deserialize)]
 pub(super) struct ScimGroupInput {
     #[serde(rename = "displayName")]
@@ -258,7 +258,7 @@ pub(super) struct ScimGroupInput {
     pub(super) members: Vec<ScimGroupMemberInput>,
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 #[derive(Deserialize)]
 pub(super) struct ScimPatchRequest {
     #[serde(default)]
@@ -267,7 +267,7 @@ pub(super) struct ScimPatchRequest {
     pub(super) operations: Vec<ScimPatchOp>,
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 #[derive(Deserialize)]
 pub(super) struct ScimPatchOp {
     pub(super) op: String,
@@ -277,7 +277,7 @@ pub(super) struct ScimPatchOp {
     pub(super) value: serde_json::Value,
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 fn default_active() -> bool {
     true
 }

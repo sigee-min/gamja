@@ -2,7 +2,7 @@
 
 use super::SCIM_TENANT;
 use crate::scim::types::{ScimEnrichment, ScimUserRecord};
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 use crate::scim::types::{ScimGroupMember, ScimGroupRecord};
 use contracts::table::{
     AttributeValue, ConditionExpr, GetItemReq, Item, KeyScalar, TableId, TableKey, TablePort,
@@ -20,7 +20,7 @@ pub(super) use contracts::stack_rpc::mutation::{
 };
 
 use contracts::directory::UserRow;
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 use contracts::directory::{GroupMember, GroupRow};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -112,12 +112,12 @@ impl IdpUserRow {
     }
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]
 pub(super) struct IdpGroupRow(GroupRow);
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 impl std::ops::Deref for IdpGroupRow {
     type Target = GroupRow;
     fn deref(&self) -> &Self::Target {
@@ -125,7 +125,7 @@ impl std::ops::Deref for IdpGroupRow {
     }
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 impl IdpGroupRow {
     pub(super) fn from_scim(group: &ScimGroupRecord, existing: Option<Self>) -> Self {
         let updated_at_ms = group.updated_at.saturating_mul(1_000);

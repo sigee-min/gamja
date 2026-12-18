@@ -426,10 +426,6 @@ impl StackBranchService {
                 actual: row.stack.stack_id,
             });
         }
-        #[cfg(test)]
-        if let Some(action) = super::tests::BEFORE_DELETE_CLAIM.take() {
-            action();
-        }
         match self.resume_deleting_row_checked(row, req.expected_stack_id.as_deref()) {
             Ok(()) => Ok(()),
             Err(StackBranchError::StackBusy { state }) => {

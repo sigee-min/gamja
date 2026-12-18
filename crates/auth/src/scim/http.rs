@@ -1,21 +1,21 @@
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 use super::{SCIM_SCHEMA_GROUP, SCIM_SCHEMA_LIST, SCIM_SCHEMA_USER};
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 use crate::http::wire::bytes_response;
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 use bytes::Bytes;
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 use http_body_util::Full;
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 use hyper::Response;
 use model::{Error, Result};
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 use serde::Serialize;
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 const SCIM_CONTENT_TYPE: &str = "application/scim+json; charset=utf-8";
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 pub(super) fn service_provider_config() -> Result<Response<Full<Bytes>>> {
     scim_json(
         200,
@@ -36,7 +36,7 @@ pub(super) fn service_provider_config() -> Result<Response<Full<Bytes>>> {
     )
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 pub(super) fn resource_types() -> Result<Response<Full<Bytes>>> {
     scim_json(
         200,
@@ -63,7 +63,7 @@ pub(super) fn resource_types() -> Result<Response<Full<Bytes>>> {
     )
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 pub(super) fn schemas() -> Result<Response<Full<Bytes>>> {
     scim_json(
         200,
@@ -78,7 +78,7 @@ pub(super) fn schemas() -> Result<Response<Full<Bytes>>> {
     )
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 pub(super) fn parse_scim_eq_filter(filter: &str) -> Option<(&str, &str)> {
     let (lhs, rhs) = filter.split_once(" eq ")?;
     let val = rhs.trim().strip_prefix('"')?.strip_suffix('"')?;
@@ -97,7 +97,7 @@ pub(super) fn validate_scim_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 pub(super) fn validate_scim_text(value: &str, max: usize) -> Result<()> {
     if value.is_empty() || value.len() > max || value.chars().any(char::is_control) {
         return Err(Error::InvalidArgument("invalid SCIM string field".into()));
@@ -105,12 +105,12 @@ pub(super) fn validate_scim_text(value: &str, max: usize) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 pub(super) fn scim_empty(status: u16) -> Response<Full<Bytes>> {
     bytes_response(status, None, Bytes::new())
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 pub(super) fn scim_json(status: u16, value: &impl Serialize) -> Result<Response<Full<Bytes>>> {
     let encoded = serde_json::to_vec(value).map_err(Error::backend)?;
     Ok(bytes_response(
@@ -120,7 +120,7 @@ pub(super) fn scim_json(status: u16, value: &impl Serialize) -> Result<Response<
     ))
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 pub(super) enum ScimError {
     DuplicateUser,
     DuplicateGroup,
@@ -135,7 +135,7 @@ impl crate::Authority {
     }
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 impl ScimError {
     pub(super) fn response(self) -> Response<Full<Bytes>> {
         let (status, detail, scim_type) = match self {

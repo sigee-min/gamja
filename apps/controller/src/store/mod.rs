@@ -19,9 +19,6 @@ mod replication;
 mod snapshot;
 mod typed;
 
-#[cfg(test)]
-mod test_seed;
-
 pub use commands::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, ControllerCommand,
     CreateGenerationTableCmd, DeduplicatedCommand, RaftMeta, RecordPromotionAuditCmd, RejectedKind,

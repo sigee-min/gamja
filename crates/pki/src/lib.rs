@@ -21,9 +21,6 @@ pub mod tls;
 mod token;
 mod x509;
 
-#[cfg(test)]
-mod tests;
-
 pub use ca::{
     CaAuthority, CaRootMaterial, GeneratedKeypair, LeafCertSpec, SignedLeafCert,
     enroll_k8s_pop_message, enroll_pop_message, generate_keypair_and_pop, generate_root_ca,

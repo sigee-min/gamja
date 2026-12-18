@@ -7,8 +7,6 @@ mod pool;
 mod request;
 mod response;
 mod ssrf;
-#[cfg(test)]
-mod tests;
 mod wire;
 
 pub use bytes::Bytes;

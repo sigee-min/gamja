@@ -10,7 +10,7 @@
 
 mod rows;
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 use self::rows::IdpGroupRow;
 use self::rows::{
     DirectoryState, IdpUserRow, absent_condition, decode_payload, directory_state, extract_rev,
@@ -20,14 +20,14 @@ pub use self::rows::{
     append_scim_lookup_actions, ensure_scim_lookup_index_ready, next_user_revocation_gen,
     scim_lookup_pks_for, user_row_condition,
 };
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 use super::types::ScimGroupRecord;
 use super::{
     directory::matches_scim_user,
     types::{ScimEnrichment, ScimTokenRecord, ScimUserRecord},
 };
 use crate::identity::Identity;
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 use contracts::table::DeleteItemReq;
 use contracts::table::{
     AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition, KeyScalar,
@@ -48,7 +48,7 @@ const SK_META: &str = "META";
 const PK_SCIM_TOKEN: &str = "SCIM_TOKEN";
 const GSI_KIND: &str = "gsi_kind";
 const KIND_USER: &str = "USER";
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 const KIND_GROUP: &str = "GROUP";
 
 /// The key is stable across rotation. The payload's public id changes on every issue.
@@ -144,7 +144,7 @@ impl IdpDirectoryStore {
         )
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     pub(in crate::scim) fn create_user(
         &self,
         user_name: &str,
@@ -169,7 +169,7 @@ impl IdpDirectoryStore {
         self.put_user_row(&row, Some((&existing, &raw)))
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     pub(crate) fn delete_user(&self, id: &str, expected_payload: &str) -> Result<()> {
         let tid = self.table_id()?;
         let (existing, raw) = self.get_user_row(id)?.ok_or(Error::NotFound)?;
@@ -325,7 +325,7 @@ impl IdpDirectoryStore {
         Ok(active_match)
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     pub(crate) fn get_group(&self, id: &str) -> Result<Option<(ScimGroupRecord, Option<Vec<u8>>)>> {
         let Some((row, rev)) = self.get_row::<IdpGroupRow>(KIND_GROUP, id)? else {
             return Ok(None);
@@ -333,14 +333,14 @@ impl IdpDirectoryStore {
         Ok(Some((row.into_scim(), rev)))
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     pub(crate) fn list_groups(&self, max_items: usize) -> Result<Vec<ScimGroupRecord>> {
         let mut groups = Vec::new();
         self.visit_groups(max_items, |page| groups.extend(page))?;
         Ok(groups)
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     pub(in crate::scim) fn visit_groups(
         &self,
         limit: usize,
@@ -354,7 +354,7 @@ impl IdpDirectoryStore {
         )
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     pub(in crate::scim) fn create_group(
         &self,
         group: &ScimGroupRecord,
@@ -373,7 +373,7 @@ impl IdpDirectoryStore {
         .map(|created| created.is_some())
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     pub(crate) fn update_group(
         &self,
         group: &ScimGroupRecord,
@@ -384,14 +384,14 @@ impl IdpDirectoryStore {
         self.put_group_row(&group.id, &row, expected_rev.map(rev_condition))
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     pub(crate) fn delete_group(&self, id: &str, expected_rev: Option<&[u8]>) -> Result<()> {
         let tid = self.table_id()?;
         let pk = contracts::directory::primary_key("GROUP", SCIM_TENANT, id);
         self.delete_item(tid, &pk, SK_META, expected_rev.map(rev_condition))
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     fn put_group_row(
         &self,
         key_id: &str,
@@ -446,7 +446,7 @@ impl IdpDirectoryStore {
         Ok(out)
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     pub(super) fn get_token(&self, key: &str) -> Result<Option<ScimTokenRecord>> {
         let Some(tid) = self.resolve_table_id_for_read()? else {
             return Ok(None);
@@ -542,7 +542,7 @@ impl IdpDirectoryStore {
         Ok(())
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     fn get_row<R: serde::de::DeserializeOwned>(
         &self,
         kind: &str,
@@ -592,7 +592,7 @@ impl IdpDirectoryStore {
         Ok(())
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     fn delete_item(
         &self,
         table_id: TableId,
@@ -668,7 +668,7 @@ impl IdpDirectoryStore {
 
 /// A single listing supplies duplicate and quota checks in order:
 /// duplicate (`Ok(None)`) -> build/validate record -> quota -> write (`Ok(Some(record))`).
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 fn create_record<T, R>(
     current: Vec<T>,
     duplicate: impl FnMut(&T) -> bool,

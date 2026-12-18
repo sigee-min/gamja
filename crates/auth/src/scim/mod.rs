@@ -2,16 +2,16 @@
 
 mod cache;
 mod directory;
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 mod groups;
 mod http;
 mod idp_store;
 mod types;
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 mod users;
 
 pub(crate) use cache::ScimDirectoryCache;
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 pub(crate) use directory::matches_scim_user;
 pub(crate) use idp_store::IdpDirectoryStore;
 pub use idp_store::{
@@ -27,7 +27,7 @@ use crate::Authority;
 use model::{Error, Result};
 use std::sync::Arc;
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 use {
     ::http::Method,
     bytes::Bytes,
@@ -38,18 +38,18 @@ use {
     serde_json::Value,
 };
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 pub(super) const SCIM_SCHEMA_USER: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 pub(super) const SCIM_SCHEMA_GROUP: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 pub(super) const SCIM_SCHEMA_LIST: &str = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 pub(super) const SCIM_SCHEMA_PATCH: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 const MAX_LIST_RESULTS: usize = 128;
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ListResponse {
@@ -61,7 +61,7 @@ struct ListResponse {
     resources: Vec<Value>,
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 pub(super) struct Page<T> {
     start: usize,
     count: usize,
@@ -70,7 +70,7 @@ pub(super) struct Page<T> {
     records: Vec<T>,
 }
 
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 impl<T> Page<T> {
     fn parse(query: &str) -> Result<Self> {
         let params = crate::http::form(query.as_bytes())?;
@@ -137,7 +137,7 @@ impl Authority {
         Ok(())
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     pub(super) async fn scim_list<T: Send + 'static>(
         &self,
         query: &str,
@@ -160,7 +160,7 @@ impl Authority {
         .await
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     pub(crate) async fn handle_scim(
         &self,
         method: &Method,

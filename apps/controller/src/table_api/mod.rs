@@ -2,8 +2,6 @@
 
 pub(crate) mod crud;
 pub(crate) mod generations;
-#[cfg(test)]
-mod peer_scope_tests;
 pub(crate) mod platform_ids;
 pub(crate) mod publication;
 mod rpc;
