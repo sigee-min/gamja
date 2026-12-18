@@ -1,17 +1,9 @@
-mod platform;
-mod publication;
-mod schema_pub;
-mod split;
+pub(in crate::store) mod platform;
+pub(in crate::store) mod publication;
+pub(in crate::store) mod schema_pub;
+pub(in crate::store) mod split;
 
-use self::schema_pub::{apply_complete_table_schema_publication, apply_update_table_schema};
-use self::split::{
-    FlipDirectoryInput, apply_begin_table_split, apply_complete_table_split,
-    apply_flip_partition_directory, apply_split_transition,
-};
-use super::{
-    ApplyError, ApplyRejection, ApplyResult,
-    platform_ids::{TableIdOwners, apply_reserve_platform_table_ids},
-};
+use super::{ApplyError, ApplyRejection, ApplyResult, platform_ids::TableIdOwners};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
     AGENTS_TABLE, AUDIT_LOG, MAX_RECORDS, PARTITION_DIRECTORIES_TABLE, PLATFORM_TABLE_IDS_TABLE,
@@ -235,7 +227,7 @@ pub(super) fn install_table(
     commit_topology_delta(tx, meta, audit, delta)
 }
 
-pub(super) fn apply_create_table(
+pub(in crate::store) fn apply_create_table(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     schema: TableSchema,
@@ -253,7 +245,7 @@ pub(super) fn apply_create_table(
     )
 }
 
-pub(super) fn apply_delete_table(
+pub(in crate::store) fn apply_delete_table(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     table_name: String,
@@ -329,124 +321,22 @@ pub(super) fn advance_table_counters(
     }
 }
 
-pub(super) fn apply_tables_command(
+/// Shared pre-apply guards enforced for all table lifecycle commands before dispatch.
+pub(in crate::store) fn pre_apply_table_guards(
     tx: &volume::kv::WriteTransaction<'_>,
-    meta: &mut RaftMeta,
-    cmd: ControllerCommand,
-) -> ApplyResult {
-    publication::check_conflicts(tx, &cmd)?;
-    match &cmd {
+    cmd: &ControllerCommand,
+) -> ApplyResult<()> {
+    publication::check_conflicts(tx, cmd)?;
+    match cmd {
         ControllerCommand::DeleteTable { table_name, .. }
             if super::rag::by_name(tx, table_name)?.is_some() =>
         {
-            return Err(ApplyRejection::conflict("use bound generation drop").into());
+            Err(ApplyRejection::conflict("use bound generation drop").into())
         }
         ControllerCommand::DropGenerationTable { table_id, .. }
         | ControllerCommand::UpdateTableSchema { table_id, .. } => {
-            super::rag::refuse_bound_id(tx, *table_id)?
+            super::rag::refuse_bound_id(tx, *table_id)
         }
-        _ => {}
-    }
-    match cmd {
-        ControllerCommand::TablePublication { step } => publication::apply(tx, meta, step),
-        ControllerCommand::CreateTable {
-            schema,
-            directory,
-            replica_groups,
-            audit,
-        } => apply_create_table(
-            tx,
-            meta,
-            *schema,
-            *directory,
-            replica_groups,
-            audit.map(|a| *a),
-        ),
-        ControllerCommand::UpdateTableSchema {
-            table_id,
-            expected_schema_version,
-            update,
-        } => apply_update_table_schema(tx, meta, table_id, expected_schema_version, &update),
-        ControllerCommand::CompleteTableSchemaPublication {
-            table_id,
-            schema_version,
-            expected_directory_epoch,
-        } => apply_complete_table_schema_publication(
-            tx,
-            meta,
-            table_id,
-            schema_version,
-            expected_directory_epoch,
-        ),
-        ControllerCommand::DeleteTable { table_name, audit } => {
-            apply_delete_table(tx, meta, table_name, audit.map(|a| *a))
-        }
-        ControllerCommand::CreatePlatformTable {
-            record,
-            expected_revision,
-            audit,
-        } => platform::create(tx, meta, *record, expected_revision, audit.map(|a| *a)),
-        ControllerCommand::ReservePlatformTableIds { records, audit } => {
-            apply_reserve_platform_table_ids(tx, meta, records, audit.map(|a| *a))
-        }
-        ControllerCommand::BeginTableSplit { op } => apply_begin_table_split(tx, meta, *op),
-        ControllerCommand::SealTableSplit {
-            table_id,
-            op_id,
-            groups,
-        } => apply_split_transition(tx, meta, table_id, op_id, Some(*groups)),
-        ControllerCommand::AbortTableSplit { table_id, op_id } => {
-            apply_split_transition(tx, meta, table_id, op_id, None)
-        }
-        ControllerCommand::CompleteTableSplit { table_id, op_id } => {
-            apply_complete_table_split(tx, meta, table_id, op_id)
-        }
-        ControllerCommand::FlipPartitionDirectory {
-            table_id,
-            expected_epoch,
-            op_id,
-            directory,
-            replica_groups,
-            audit,
-        } => apply_flip_partition_directory(
-            tx,
-            meta,
-            FlipDirectoryInput {
-                table_id,
-                expected_epoch,
-                op_id: op_id.map(std::num::NonZeroU64::get),
-                directory: *directory,
-                replica_groups: replica_groups.into_vec(),
-                audit: audit.map(|a| *a),
-            },
-        ),
-        ControllerCommand::CreateGenerationTable(cmd) => super::rag::create(tx, meta, *cmd),
-        ControllerCommand::DropBoundRagGeneration {
-            policy_id,
-            generation,
-            audit,
-        } => super::rag::drop_bound(tx, meta, policy_id, generation, *audit),
-        ControllerCommand::SwapTableGeneration {
-            table_name,
-            expected_old_table_id,
-            new_table_id,
-            audit,
-        } => super::table_generations::apply_swap_table_generation(
-            tx,
-            meta,
-            table_name,
-            expected_old_table_id,
-            new_table_id,
-            audit.map(|a| *a),
-        ),
-        ControllerCommand::DropGenerationTable { table_id, audit } => {
-            super::table_generations::apply_drop_generation_table(
-                tx,
-                meta,
-                table_id,
-                audit.map(|a| *a),
-            )
-        }
-        _ => Err(ApplyRejection::invalid_arg("unexpected non-tables command").into()),
+        _ => Ok(()),
     }
 }

@@ -56,11 +56,11 @@ pub(crate) fn parse_binary_body<Req>(
     decode(&req.body).map_err(error_response)
 }
 
-pub(crate) async fn dispatch_binary_with_roles<Req, F>(
+pub(crate) async fn dispatch_decoded<Req, F>(
     req: ControllerHttpRequest,
     allowed_roles: &[PeerRole],
     worker_label: &'static str,
-    decode: fn(&[u8]) -> model::Result<Req>,
+    decode: impl FnOnce(&ControllerHttpRequest) -> std::result::Result<Req, ControllerHttpResponse>,
     handler: F,
 ) -> ControllerHttpResponse
 where
@@ -71,7 +71,7 @@ where
         Ok(p) => p.clone(),
         Err(resp) => return resp,
     };
-    let body = match parse_binary_body(&req, decode) {
+    let body = match decode(&req) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -107,27 +107,6 @@ where
     }
 }
 
-pub(crate) async fn dispatch_with_roles<Req, F>(
-    req: ControllerHttpRequest,
-    allowed_roles: &[PeerRole],
-    worker_label: &'static str,
-    handler: F,
-) -> ControllerHttpResponse
-where
-    Req: DeserializeOwned + Send + 'static,
-    F: FnOnce(PeerPrincipal, Req) -> ControllerHttpResponse + Send + 'static,
-{
-    let peer = match require_roles(req.peer_principal(), allowed_roles) {
-        Ok(p) => p.clone(),
-        Err(resp) => return resp,
-    };
-    let body: Req = match http_json::parse_json_body(&req.body) {
-        Ok(v) => v,
-        Err(err) => return error_response(err),
-    };
-    run_blocking(worker_label, move || handler(peer, body)).await
-}
-
 pub(crate) fn extract_request_id(
     body: &[u8],
 ) -> std::result::Result<(Option<String>, Cow<'_, [u8]>), Error> {
@@ -149,52 +128,6 @@ pub(crate) fn extract_request_id(
     contracts::controller::validate_request_id(id_str)?;
     let stripped = serde_json::to_vec(&val).map_err(Error::backend)?;
     Ok((Some(id_str.to_owned()), Cow::Owned(stripped)))
-}
-
-pub(crate) async fn dispatch_with_roles_request_id<Req, F>(
-    req: ControllerHttpRequest,
-    allowed_roles: &[PeerRole],
-    worker_label: &'static str,
-    handler: F,
-) -> ControllerHttpResponse
-where
-    Req: DeserializeOwned + Send + 'static,
-    F: FnOnce(PeerPrincipal, Req, Option<String>) -> ControllerHttpResponse + Send + 'static,
-{
-    let peer = match require_roles(req.peer_principal(), allowed_roles) {
-        Ok(p) => p.clone(),
-        Err(resp) => return resp,
-    };
-    let (request_id, stripped) = match extract_request_id(&req.body) {
-        Ok(parts) => parts,
-        Err(err) => return error_response(err),
-    };
-    let body: Req = match http_json::parse_json_body(&stripped) {
-        Ok(v) => v,
-        Err(err) => return error_response(err),
-    };
-    run_blocking(worker_label, move || handler(peer, body, request_id)).await
-}
-
-pub(crate) async fn dispatch_optional_with_roles<Req, F>(
-    req: ControllerHttpRequest,
-    allowed_roles: &[PeerRole],
-    worker_label: &'static str,
-    handler: F,
-) -> ControllerHttpResponse
-where
-    Req: DeserializeOwned + Default + Send + 'static,
-    F: FnOnce(PeerPrincipal, Req) -> ControllerHttpResponse + Send + 'static,
-{
-    let peer = match require_roles(req.peer_principal(), allowed_roles) {
-        Ok(p) => p.clone(),
-        Err(resp) => return resp,
-    };
-    let body: Req = match http_json::parse_optional_json_body(&req.body) {
-        Ok(v) => v,
-        Err(err) => return error_response(err),
-    };
-    run_blocking(worker_label, move || handler(peer, body)).await
 }
 
 fn json_status_response<T: Serialize>(status: u16, value: &T) -> ControllerHttpResponse {

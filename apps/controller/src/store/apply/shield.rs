@@ -80,7 +80,7 @@ pub(super) fn increment_suspected_alerts_in_tx(
     Ok(())
 }
 
-pub(super) fn apply_upsert_shield_policy(
+pub(in crate::store) fn apply_upsert_shield_policy(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     expected_policy_revision: u64,
@@ -90,7 +90,6 @@ pub(super) fn apply_upsert_shield_policy(
     if expected_policy_revision != meta.shield_policy_revision {
         return Err(ApplyRejection::conflict("Shield policy changed since it was read").into());
     }
-    policy.validate().map_err(ApplyRejection::invalid)?;
     let next_rev = meta
         .revision
         .checked_add(1)
@@ -130,13 +129,12 @@ pub(super) fn apply_upsert_shield_policy(
     Ok(applied)
 }
 
-pub(super) fn apply_seal_worm_snapshot(
+pub(in crate::store) fn apply_seal_worm_snapshot(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     lock: WormLockRecord,
     audit: AuditInput,
 ) -> ApplyResult {
-    lock.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = worm_lock_ops_key(&lock.lock_id);
     if tbl.get(key.as_slice())?.is_some() {
@@ -177,7 +175,7 @@ pub(super) fn apply_seal_worm_snapshot(
     finalize_shield_tx(tx, meta, delta, evt, ts, audit)
 }
 
-pub(super) fn apply_delete_worm_snapshot(
+pub(in crate::store) fn apply_delete_worm_snapshot(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     lock_id: String,
@@ -225,7 +223,7 @@ pub(super) fn apply_delete_worm_snapshot(
     finalize_shield_tx(tx, meta, delta, evt, now_ms, audit)
 }
 
-pub(super) fn apply_restore_worm_snapshot(
+pub(in crate::store) fn apply_restore_worm_snapshot(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     params: crate::store::commands::RestoreWormSnapshotCmd,
@@ -238,12 +236,6 @@ pub(super) fn apply_restore_worm_snapshot(
         now_ms,
         audit,
     } = params;
-    if target_scope.trim().is_empty() || reason.trim().is_empty() {
-        return Err(ApplyRejection::invalid_arg(
-            "restore target_scope and reason must be non-empty",
-        )
-        .into());
-    }
     let tbl = tx.open_table(OPS_STATE)?;
     let key = worm_lock_ops_key(&lock_id);
     let lock = WORM_LOCK_CODEC
@@ -270,13 +262,12 @@ pub(super) fn apply_restore_worm_snapshot(
     finalize_shield_tx(tx, meta, SnapshotDelta::default(), evt, now_ms, audit)
 }
 
-pub(super) fn apply_quarantine_principal(
+pub(in crate::store) fn apply_quarantine_principal(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     record: QuarantinedPrincipal,
     audit: AuditInput,
 ) -> ApplyResult {
-    record.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = quarantine_ops_key(&record.target.principal_id);
     QUARANTINE_CODEC.put_into(&mut tbl, key.as_slice(), &record)?;
@@ -308,16 +299,13 @@ pub(super) fn apply_quarantine_principal(
     finalize_shield_tx(tx, meta, delta, evt, ts, audit)
 }
 
-pub(super) fn apply_unquarantine_principal(
+pub(in crate::store) fn apply_unquarantine_principal(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     principal_id: String,
     now_ms: u64,
     audit: AuditInput,
 ) -> ApplyResult {
-    if principal_id.trim().is_empty() {
-        return Err(ApplyRejection::invalid_arg("principal_id must be non-empty").into());
-    }
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = quarantine_ops_key(&principal_id);
     let prior = QUARANTINE_CODEC

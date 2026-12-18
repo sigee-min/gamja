@@ -7,7 +7,7 @@ use crate::store::{
         ApplyRejection, ApplyResult,
         events::{FeatureGateActivatedPayload, encode_event_data},
     },
-    commands::{ApplyOutcome, RaftMeta, RejectedKind, RotateScimTokenCmd},
+    commands::{RaftMeta, RotateScimTokenCmd},
     snapshot::{SecuritySnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
 };
 use contracts::{
@@ -64,7 +64,7 @@ fn validate_activation(
     Ok(())
 }
 
-pub(super) fn apply_update_feature_gate(
+pub(in crate::store) fn apply_update_feature_gate(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     gate: ClusterFeatureGate,
@@ -102,7 +102,7 @@ pub(super) fn apply_update_feature_gate(
     finish_audited_op(tx, meta, audit, delta)
 }
 
-pub(super) fn apply_upsert_external_auth(
+pub(in crate::store) fn apply_upsert_external_auth(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     request: contracts::ops::ControllerExternalAuthUpsertReq,
@@ -113,21 +113,20 @@ pub(super) fn apply_upsert_external_auth(
         .get_from(&tbl, OPS_EXTERNAL_AUTH_KEY)?
         .unwrap_or_default();
     drop(tbl);
-    let config = match current.merge(
-        request,
-        audit.timestamp_ms,
-        audit.actor_role == contracts::controller::PeerRole::Console,
-    ) {
-        Ok(config) => config,
-        Err(model::Error::Conflict(message)) => {
-            return Ok(ApplyOutcome::rejected(RejectedKind::Conflict, message));
-        }
-        Err(e) => return Ok(ApplyOutcome::invalid_arg(e.to_string())),
-    };
+    let config = current
+        .merge(
+            request,
+            audit.timestamp_ms,
+            audit.actor_role == contracts::controller::PeerRole::Console,
+        )
+        .map_err(|e| match e {
+            model::Error::Conflict(message) => ApplyRejection::conflict(message),
+            other => ApplyRejection::invalid(other),
+        })?;
     save_external_auth(tx, meta, config, audit)
 }
 
-pub(super) fn apply_rotate_scim_token(
+pub(in crate::store) fn apply_rotate_scim_token(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: RotateScimTokenCmd,
@@ -137,15 +136,10 @@ pub(super) fn apply_rotate_scim_token(
         .get_from(&tbl, OPS_EXTERNAL_AUTH_KEY)?
         .unwrap_or_default();
     drop(tbl);
-    config.revision = match config.to_masked_config().next_revision() {
-        Ok(revision) => revision,
-        Err(err) => {
-            return Ok(ApplyOutcome::rejected(
-                RejectedKind::Conflict,
-                err.to_string(),
-            ));
-        }
-    };
+    config.revision = config
+        .to_masked_config()
+        .next_revision()
+        .map_err(|err| ApplyRejection::conflict(err.to_string()))?;
     config.scim.token_hash = Some(cmd.token_hash);
     config.scim.token_masked = Some(cmd.token_masked);
     config.scim.static_bearer_token = cmd.static_bearer_token;

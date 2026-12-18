@@ -3,17 +3,14 @@ use crate::audit::AuditInput;
 use crate::store::{
     OPS_STATE, REBALANCE_THROTTLE_CODEC, SCRUB_IOPS_CODEC,
     apply::{
-        ApplyRejection, ApplyResult,
+        ApplyResult,
         events::{RebalanceThrottleAdjustedPayload, ScrubIopsAdjustedPayload, encode_event_data},
         shield,
     },
     commands::{ApplyOutcome, RaftMeta},
     snapshot::{OpsSnapshotDelta, SnapshotDelta},
 };
-use contracts::{
-    controller::AdminOpKind,
-    events::{CloudEvent, EventSeverity},
-};
+use contracts::events::{CloudEvent, EventSeverity};
 use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 
 pub(in crate::store) const OPS_SCRUB_IOPS_PREFIX: &[u8] = b"\x82scrub_iops/";
@@ -27,13 +24,12 @@ fn rebalance_throttle_ops_key(target: &str) -> Vec<u8> {
     [OPS_REBALANCE_THROTTLE_PREFIX, target.as_bytes()].concat()
 }
 
-pub(super) fn apply_record_outbox_event(
+pub(in crate::store) fn apply_record_outbox_event(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     event: CloudEvent,
     created_at_ms: u64,
 ) -> ApplyResult {
-    event.validate().map_err(ApplyRejection::invalid)?;
     let mut delta = SnapshotDelta::default();
     if event.event_type == contracts::security_shield::RANSOMWARE_EVENT {
         shield::increment_suspected_alerts_in_tx(tx, &mut delta)?;
@@ -49,18 +45,12 @@ pub(super) fn apply_record_outbox_event(
     ))
 }
 
-pub(super) fn apply_set_scrub_iops(
+pub(in crate::store) fn apply_set_scrub_iops(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     config: ScrubIopsLimitRecord,
     audit: AuditInput,
 ) -> ApplyResult {
-    (AdminOpKind::AdjustScrubIops {
-        target_node_id: config.target_node_id.clone(),
-        iops_limit: config.iops_limit,
-    })
-    .validate()
-    .map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = scrub_iops_ops_key(&config.target_node_id);
     SCRUB_IOPS_CODEC.put_into(&mut tbl, key.as_slice(), &config)?;
@@ -94,18 +84,12 @@ pub(super) fn apply_set_scrub_iops(
     finish_audited_op(tx, meta, audit, delta)
 }
 
-pub(super) fn apply_set_rebalance_throttle(
+pub(in crate::store) fn apply_set_rebalance_throttle(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     config: RebalanceThrottleRecord,
     audit: AuditInput,
 ) -> ApplyResult {
-    (AdminOpKind::SetRebalanceThrottle {
-        target: config.target.clone(),
-        mbps: config.mbps,
-    })
-    .validate()
-    .map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = rebalance_throttle_ops_key(&config.target);
     REBALANCE_THROTTLE_CODEC.put_into(&mut tbl, key.as_slice(), &config)?;

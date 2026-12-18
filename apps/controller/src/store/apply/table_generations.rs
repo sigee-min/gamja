@@ -35,7 +35,7 @@ pub(super) fn apply_create_generation_table(
     )
 }
 
-pub(super) fn apply_swap_table_generation(
+pub(in crate::store) fn apply_swap_table_generation(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     table_name: String,
@@ -136,7 +136,7 @@ pub(super) fn apply_swap_table_generation(
     commit_topology_delta(tx, meta, audit, delta)
 }
 
-pub(super) fn apply_drop_generation_table(
+pub(in crate::store) fn apply_drop_generation_table(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     table_id: TableId,

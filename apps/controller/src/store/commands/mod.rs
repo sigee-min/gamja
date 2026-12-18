@@ -1,6 +1,5 @@
 mod domain;
 mod types;
-mod validate;
 
 pub use domain::{ControllerCommand, TableSchemaPublication, TableSplitOp, TableSplitPhase};
 pub use types::{
