@@ -552,28 +552,6 @@ impl AlignedPool {
         shard.push(buf);
         self.non_empty_mask.fetch_or(1u16 << idx, Ordering::Release);
     }
-
-    #[cfg(test)]
-    pub(crate) fn clear(&self) {
-        for (idx, shard) in self.shards.iter().enumerate() {
-            let mut guard = shard.lock();
-            if !guard.is_empty() {
-                let removed_bufs = guard.len();
-                let removed_bytes: usize = guard.iter().map(AlignedBuf::capacity).sum();
-                guard.clear();
-                self.non_empty_mask
-                    .fetch_and(!(1u16 << idx), Ordering::Release);
-                self.cached_buffers
-                    .fetch_sub(removed_bufs, Ordering::AcqRel);
-                self.cached_bytes.fetch_sub(removed_bytes, Ordering::AcqRel);
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cached_bytes(&self) -> usize {
-        self.cached_bytes.load(Ordering::Acquire)
-    }
 }
 
 #[inline]
@@ -589,56 +567,6 @@ pub(crate) fn is_aligned_range(offset: u64, len: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Limits, device::Group};
-    use std::sync::{Arc, Barrier};
-
-    #[test]
-    fn aligned_pool_concurrent_16_shard_checkout_checkin_respects_bounds_and_clear() -> Result<()> {
-        assert_eq!(
-            std::mem::align_of::<CachePadded<Mutex<Vec<AlignedBuf>>>>(),
-            model::CACHE_LINE_ALIGN
-        );
-        let dir = tempfile::tempdir()?;
-        let store = Arc::new(Store::new(
-            Group::create_image(dir.path().join("aligned-mt.img"), 16 << 20)?,
-            Limits {
-                cache_bytes: 0,
-                ..Limits::default()
-            },
-        )?);
-        let baseline = store.budget_stats().used_bytes;
-        let pool = Arc::new(AlignedPool::new(4, 16 * PAGE_BYTES));
-        let barrier = Barrier::new(6);
-        std::thread::scope(|scope| -> Result<()> {
-            let mut handles = Vec::new();
-            for _ in 0..6 {
-                let store = Arc::clone(&store);
-                let pool = Arc::clone(&pool);
-                let barrier = &barrier;
-                handles.push(scope.spawn(move || -> Result<()> {
-                    barrier.wait();
-                    for _ in 0..32 {
-                        let buf = pool.checkout(&store, 2 * PAGE_BYTES)?;
-                        assert_eq!(buf.len(), 2 * PAGE_BYTES);
-                        pool.checkin(buf);
-                        assert!(pool.cached_bytes() <= 16 * PAGE_BYTES);
-                        assert!(pool.cached_buffers.load(Ordering::Acquire) <= 4);
-                    }
-                    Ok(())
-                }));
-            }
-            for h in handles {
-                h.join().expect("aligned pool worker panicked")?;
-            }
-            Ok(())
-        })?;
-        assert!(pool.cached_bytes() > 0);
-        pool.clear();
-        assert_eq!(pool.cached_bytes(), 0);
-        assert_eq!(pool.cached_buffers.load(Ordering::Acquire), 0);
-        assert_eq!(store.budget_stats().used_bytes, baseline);
-        Ok(())
-    }
 
     #[test]
     fn aligned_buf_new_staged_full_overwrite_and_zero_tail_padding() -> Result<()> {

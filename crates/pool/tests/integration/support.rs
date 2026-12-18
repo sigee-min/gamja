@@ -6,7 +6,7 @@ use contracts::{
 use model::{Error, ObjectInfo, Result};
 use pool::{Pool, approval::Runtime};
 use std::{
-    io::{Cursor, Read},
+    io::Read,
     path::{Path, PathBuf},
     thread,
     time::Duration,
@@ -65,22 +65,6 @@ pub struct Unreadable;
 impl Read for Unreadable {
     fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
         panic!("must not consume body")
-    }
-}
-
-pub struct PartialRead {
-    pub bytes: Cursor<Vec<u8>>,
-    pub left: usize,
-}
-impl Read for PartialRead {
-    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
-        if self.left == 0 {
-            return Err(std::io::Error::other("interrupted upload"));
-        }
-        let max_len = output.len().min(self.left);
-        let n = self.bytes.read(&mut output[..max_len])?;
-        self.left -= n;
-        Ok(n)
     }
 }
 

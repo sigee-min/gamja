@@ -197,6 +197,7 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     fn register<R: Ord>(&mut self, footprint: F) -> Result<Receipt>
     where
         F: AsRef<[Access<R>]>,
@@ -272,6 +273,7 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
 
     /// The body is ready. Conflicting predecessors still have to settle.
     #[cfg(test)]
+    #[allow(dead_code)]
     fn prepared(&mut self, receipt: Receipt, decision: D) -> Result<()> {
         self.prepare(receipt, decision, false)
     }
@@ -340,6 +342,7 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     fn take_ready(&mut self) -> Option<(Receipt, D)> {
         match self.next_is_barrier()? {
             true => self.take_barrier(),

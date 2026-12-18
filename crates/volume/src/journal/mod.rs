@@ -15,8 +15,6 @@ pub use format::{Extent, MAX_MUTATION_BYTES, Record, RecordData};
 pub use segments::is_segment_address;
 pub(crate) use segments::{DEVICES, Segments};
 
-#[cfg(test)]
-use crate::transaction::Kind;
 use crate::{
     Error, PAGE_BYTES, Result, Store, Transaction,
     budget::MemoryLease,
@@ -245,13 +243,6 @@ impl Shard {
     /// Cumulative proof records read from this shard's proof ring.
     pub fn proof_read_count(&self) -> u64 {
         self.barriers.proof_reads.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn inject_proof_write_failure(&self) {
-        self.barriers
-            .fail_proof_write
-            .store(true, Ordering::Release);
     }
 
     /// Read an already-issued immutable extent into the caller's existing byte budget.

@@ -62,13 +62,6 @@ impl Shard {
             .inspect_err(|error| self.fence_with("trim", error))
     }
 
-    /// Simulate a crash right after the removal marker became durable.
-    #[cfg(test)]
-    pub(in crate::journal) fn trim_after_crash_before_clear(&self, keep: u64) -> Result<()> {
-        let _writer = self.lock_writer()?;
-        self.stage_removal(keep).map(drop)
-    }
-
     /// Durably record the removal (and any surviving batch head) without touching the ring.
     fn stage_removal(&self, keep: u64) -> Result<Option<(Removal, Cursor)>> {
         let (checkpointed, committed) = {

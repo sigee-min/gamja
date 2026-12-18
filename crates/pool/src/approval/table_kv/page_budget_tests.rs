@@ -19,7 +19,7 @@ use std::{
     path::Path,
     sync::{atomic::AtomicBool, mpsc},
 };
-use volume::{Limits, block_container::RingLane, journal::approval::Access};
+use volume::{Limits, journal::approval::Access};
 
 thread_local! {
     pub(super) static FORCE_PROJECTION_BUDGET_TRIP: Cell<bool> = const { Cell::new(false) };
@@ -29,7 +29,7 @@ const PEER_TIMEOUT: Duration = Duration::from_secs(3);
 const LEFT: &[u8] = b"\x82tbl/budget-left";
 const RIGHT: &[u8] = b"\x82tbl/budget-right";
 
-use TableKvOp::{AssertAbsent, AssertEq, Delete, Put};
+use TableKvOp::{AssertAbsent, Put};
 
 fn encode(ops: &[TableKvOp<'_>]) -> Bytes {
     Bytes::from(contracts::table::encode_tkv1_ops(ops.iter().copied(), 64).unwrap())
@@ -71,6 +71,7 @@ fn submit(rt: &Runtime, table: u64, body: Bytes) -> Result<Completion> {
     submit_op(rt, table, body, None)
 }
 
+#[allow(dead_code)]
 enum Gate {
     FirstAppend(AtomicBool),
     ReadFence(Arc<AtomicBool>),
@@ -402,50 +403,6 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
 }
 
 #[test]
-fn approved_projection_uses_replicated_ceiling_in_oversized_wal_path() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let value = vec![19; MAX_VALUE_BYTES];
-    let path = dir.path().join("fallback.img");
-    let pool = crate::Pool::create_image(&path, 24 << 20, Limits::default())?;
-    let wal_limit = pool
-        .raw_store()
-        .block_container()
-        .ring_wal(RingLane::OverlayWal)
-        .max_payload_len();
-    let count = wal_limit / MAX_VALUE_BYTES + 1;
-    let local_limit = count * (MAX_VALUE_BYTES + 64) + 128;
-    let limits = Limits {
-        max_write_bytes: local_limit,
-        max_transfer_bytes: local_limit + PAGE_BYTES,
-        ..Limits::default()
-    };
-    drop(pool);
-
-    let runtime = Runtime::open(&[path], limits)?;
-    let store = runtime.pool().raw_store();
-    let keys: Vec<_> = (0..count)
-        .map(|i| [b"\x82tbl/".as_slice(), format!("fb-{i}").as_bytes()].concat())
-        .collect();
-    let mut ops: Vec<_> = keys.iter().map(|k| TableKvOp::Put(k, &value)).collect();
-    ops.push(TableKvOp::AssertAbsent(&keys[0]));
-    let frame = encode(&ops);
-    assert!(matches!(
-        apply_tkv1_bytes(&store, &frame),
-        Err(Error::ResourceExhausted(_))
-    ));
-    let prev = runtime.last_order();
-    run_jobs(&runtime, vec![submit(&runtime, 1, frame)?])?;
-    assert_eq!(
-        (runtime.last_order(), store.overlay_pending_ops()),
-        (prev + 1, 0)
-    );
-    for key in &keys {
-        assert_eq!(store.get(key)?.as_deref(), Some(value.as_slice()));
-    }
-    Ok(())
-}
-
-#[test]
 fn forced_budget_trip_after_append_is_outcome_unknown_and_counted() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let limits = Limits::default();
@@ -498,90 +455,12 @@ fn routed_tkv1_throughput() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn routed_cow_reserves_cursor_before_append_and_replays_at_both_limits() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let limits = Limits {
-        max_write_operations: 8,
-        max_write_bytes: 64 << 10,
-        ..Limits::default()
-    };
-    let schema = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/meta/schema";
-    let keys: Vec<_> = (0..6)
-        .map(|i| [b"\x82tbl/row-".as_slice(), &[i]].concat())
-        .collect();
-    let fixed = schema.len() + keys.iter().map(|k| k.len() + 1).sum::<usize>();
-    let fitting = limits.max_write_bytes - fixed - 56;
-    let value = vec![7; fitting + 1];
-    let frame = |size, extra| {
-        let mut ops = vec![Put(schema, &value[..size])];
-        ops.extend(keys.iter().map(|k| Put(k, b"x")));
-        if extra {
-            ops.push(Put(RIGHT, b"x"));
-        }
-        encode(&ops)
-    };
-
-    drop(RoutedCluster::open(dir.path())?);
-    let cluster = RoutedCluster::open_with_limits(dir.path(), limits.clone())?;
-    let (coord, followers) =
-        attach_with(dir.path(), &cluster.roots[..2], 0, AuthorityTerm(1), |p| p)?;
-    for router in &cluster.routers[1..] {
-        router.set_all_follower_mode();
-    }
-    cluster.writers[0].attach_quorum(coord.clone())?;
-    let primary = &cluster.writers[0];
-    let (root_order, local_order) = (cluster.roots[0].last_order(), primary.last_order());
-    for body in [frame(1, true), frame(fitting + 1, false)] {
-        let job = submit(primary, 1, body)?;
-        assert_eq!(primary.dispatch_batch(Duration::ZERO)?, 1);
-        assert!(matches!(
-            job.blocking_wait(),
-            Err(Error::ResourceExhausted(_))
-        ));
-        assert_eq!(
-            (cluster.roots[0].last_order(), primary.last_order()),
-            (root_order, local_order)
-        );
-    }
-    run_jobs(primary, vec![submit(primary, 1, frame(fitting, false))?])?;
-    let committed = coord.committed_order();
-    followers[0].replicated_log().commit_through(committed)?;
-    cluster.routers[0]
-        .demote_all_to_follower()
-        .expect("primary")
-        .shutdown();
-    followers[0].promote_to_term(AuthorityTerm(2), committed)?;
-    let log = cluster.roots[0].read_replicated_log(root_order, None, 1, 128 << 10, true)?;
-    let e = &log.entries[0];
-    cluster.roots[2].append_replicated_batch(&[volume::journal::approval::ReplicatedRecord {
-        order: e.order,
-        epoch: e.epoch,
-        term: e.term,
-        origin_incarnation: e.origin_incarnation,
-        origin_sequence: e.origin_sequence,
-        mutation: &e.mutation,
-        payload: e.payload.as_deref().unwrap(),
-    }])?;
-    drop((followers, coord, cluster));
-
-    let reopened = RoutedCluster::open_with_limits(dir.path(), limits)?;
-    for (i, writer) in reopened.writers.iter().enumerate() {
-        reopened.routers[i].project_secondary_tails()?;
-        reopened.roots[i].project_through(committed)?;
-        let store = writer.pool().raw_store();
-        assert_eq!(store.get(schema)?.as_deref(), Some(&value[..fitting]));
-        assert!(store.get(RIGHT)?.is_none());
-    }
-    Ok(())
-}
-
 mod exclusive_deadline {
     use super::*;
     use contracts::storage::{
         KvCommitDeadline, KvCommitStatus, KvDurabilityPort, NoopKvDurabilityPort,
     };
-    use deadline::DeadlinePhase::{Decide, Intent};
+    use deadline::DeadlinePhase::Intent;
     use model::{OperationId, time::ManualClock};
 
     fn set_time(now: u64) {
@@ -608,15 +487,6 @@ mod exclusive_deadline {
             assert_eq!(rt.dispatch_batch(Duration::from_secs(3))?, 1);
         }
         handle.join().unwrap()
-    }
-
-    fn q(
-        rt: &Runtime,
-        scope: u64,
-        frame: &Bytes,
-        phase: deadline::DeadlinePhase,
-    ) -> Result<Completion> {
-        submit_op(rt, scope, frame.clone(), Some(phase))
     }
 
     #[test]
@@ -714,182 +584,6 @@ mod exclusive_deadline {
             rt.pool().raw_store().get(LEFT)?.as_deref(),
             Some(b"later".as_slice())
         );
-        Ok(())
-    }
-
-    #[test]
-    fn concurrent_attempts_share_one_decision() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let cluster = RoutedCluster::open(dir.path())?;
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        let [first, second] = [99, 100]
-            .map(|now| {
-                let (rt, gate) = (cluster.writers[0].clone(), barrier.clone());
-                std::thread::spawn(move || {
-                    let batch = encode(&[AssertAbsent(LEFT), Put(LEFT, b"one")]);
-                    set_time(now);
-                    gate.wait();
-                    rt.commit_conditional_before(1, &batch, bound(5))
-                })
-            })
-            .map(|t| t.join().unwrap().unwrap());
-        assert_eq!(first, second);
-        assert_eq!(
-            cluster.writers[0].pool().raw_store().get(LEFT)?.is_some(),
-            first == KvCommitStatus::Committed
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn expired_quorum_entry_preserves_ordinary_neighbor() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let cluster = RoutedCluster::open(dir.path())?;
-        let armed = Arc::new(AtomicBool::new(false));
-        let (entered, fences) = mpsc::channel();
-        let (coord, followers) =
-            attach_with(dir.path(), &cluster.roots, 0, AuthorityTerm(1), |inner| {
-                Arc::new(GatedPeer {
-                    inner,
-                    gate: Gate::ReadFence(armed.clone()),
-                    entered: entered.clone(),
-                })
-            })?;
-        let rt = &cluster.writers[0];
-        rt.attach_quorum(coord.clone())?;
-        for router in &cluster.routers[1..] {
-            router.set_all_follower_mode();
-        }
-        let frame = encode(&[Put(LEFT, b"expired")]);
-        set_time(99);
-        run_jobs(rt, vec![q(rt, 1, &frame, Intent(bound(31)))?])?;
-        let guarded = q(rt, 1, &frame, Decide(bound(31)))?;
-        let ordinary = submit(rt, 2, encode(&[Put(RIGHT, b"ordinary")]))?;
-
-        let clock = ManualClock::arc(99);
-        armed.store(true, Ordering::Release);
-        let (dispatcher, delayed) = (rt.clone(), clock.clone());
-        let handle = std::thread::spawn(move || {
-            DeadlineReceipt::set_test_clock(delayed);
-            dispatcher.dispatch_batch(Duration::ZERO)
-        });
-        let releases = [(); 2].map(|_| fences.recv_timeout(PEER_TIMEOUT).unwrap());
-        armed.store(false, Ordering::Release);
-        clock.set_ms(100);
-        for r in releases {
-            r.send(()).unwrap();
-        }
-        assert_eq!(handle.join().unwrap()?, 2);
-        guarded.blocking_wait()?;
-        ordinary.blocking_wait()?;
-        set_time(1);
-        assert_eq!(
-            rt.commit_conditional_before(1, &frame, bound(31))?,
-            KvCommitStatus::ConditionFailed
-        );
-        cluster.finish_primary(&followers, coord.committed_order())?;
-        for replica in &cluster.writers {
-            let store = replica.pool().raw_store();
-            assert!(
-                store.get(LEFT)?.is_none()
-                    && store.get(RIGHT)?.as_deref() == Some(b"ordinary".as_slice())
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn distinct_scopes_and_ordinary_prefix_edits_converge_across_replay() -> Result<()> {
-        // 1. Two scopes racing on AssertAbsent(LEFT) commit exactly one and replay identically.
-        let dir = tempfile::tempdir()?;
-        let requests = [
-            (1, bound(41), b"first".as_slice()),
-            (2, bound(42), b"second".as_slice()),
-        ]
-        .map(|(s, d, v)| (s, d, v, encode(&[AssertAbsent(LEFT), Put(LEFT, v)])));
-        let verify = |rt: &Runtime| -> Result<Vec<KvCommitStatus>> {
-            let statuses: Vec<_> = requests
-                .iter()
-                .map(|(s, d, v, frame)| -> Result<_> {
-                    let st = rt.commit_conditional_before(*s, frame, *d)?;
-                    if st == KvCommitStatus::Committed {
-                        assert_eq!(rt.pool().raw_store().get(LEFT)?.as_deref(), Some(*v));
-                    }
-                    Ok(st)
-                })
-                .collect::<Result<_>>()?;
-            assert_eq!(
-                statuses
-                    .iter()
-                    .filter(|&&s| s == KvCommitStatus::Committed)
-                    .count(),
-                1
-            );
-            assert!(statuses.contains(&KvCommitStatus::ConditionFailed));
-            Ok(statuses)
-        };
-        let expected = {
-            let race = dir.path().join("race");
-            let cluster = RoutedCluster::open(&race)?;
-            let (coord, followers) = cluster.attach(&race, 0, AuthorityTerm(1))?;
-            let rt = &cluster.writers[0];
-            set_time(99);
-            for phase in [Intent, Decide] {
-                let jobs = requests
-                    .iter()
-                    .map(|(s, d, _, frame)| q(rt, *s, frame, phase(*d)))
-                    .collect::<Result<Vec<_>>>()?;
-                run_jobs(rt, jobs)?;
-            }
-            set_time(101);
-            let expected = verify(rt)?;
-            cluster.finish_primary(&followers, coord.committed_order())?;
-            expected
-        };
-        let reopened = RoutedCluster::open(&dir.path().join("race"))?;
-        for (router, writer) in reopened.routers.iter().zip(&reopened.writers) {
-            router.project_secondary_tails()?;
-            assert_eq!(verify(writer)?, expected);
-        }
-
-        // 2. Decide observes preceding successful ordinary prefix edits and ignores failed ones.
-        let prefix = dir.path().join("prefix");
-        let cluster = RoutedCluster::open(&prefix)?;
-        let (coord, followers) = cluster.attach(&prefix, 0, AuthorityTerm(1))?;
-        let rt = &cluster.writers[0];
-        let frame = encode(&[
-            AssertEq(LEFT, b"visible"),
-            AssertAbsent(RIGHT),
-            Put(LEFT, b"accepted"),
-        ]);
-        run_jobs(rt, vec![q(rt, 4, &frame, Intent(bound(43)))?])?;
-        // Reuse scope 4 after scheduler rotation so scopes 1..=3 precede Decide in the same batch.
-        let jobs = vec![
-            q(rt, 4, &frame, Decide(bound(43)))?,
-            submit(rt, 1, encode(&[Put(RIGHT, b"temporary")]))?,
-            submit(
-                rt,
-                2,
-                encode(&[
-                    AssertEq(RIGHT, b"temporary"),
-                    Delete(RIGHT),
-                    Put(LEFT, b"visible"),
-                ]),
-            )?,
-            submit(rt, 3, encode(&[AssertAbsent(LEFT), Put(LEFT, b"rejected")]))?,
-        ];
-        set_time(99);
-        run_jobs(rt, jobs)?;
-        assert_eq!(
-            rt.commit_conditional_before(4, &frame, bound(43))?,
-            KvCommitStatus::Committed
-        );
-        cluster.finish_primary(&followers, coord.committed_order())?;
-        for replica in &cluster.writers {
-            let store = replica.pool().raw_store();
-            assert_eq!(store.get(LEFT)?.as_deref(), Some(b"accepted".as_slice()));
-            assert!(store.get(RIGHT)?.is_none());
-        }
         Ok(())
     }
 

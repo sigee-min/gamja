@@ -26,18 +26,6 @@ impl BranchOverlayView {
         self.write_batch(&[(key, Some(value))])
     }
 
-    /// Publish a receipt with object metadata for test fixtures.
-    #[cfg(test)]
-    pub(crate) fn put_receipt(
-        &self,
-        key: &[u8],
-        receipt: &PreparedReceipt,
-        app_meta: &[u8],
-    ) -> Result<()> {
-        let suffix = contracts::branch_cow::encode_receipt_entry_meta(None, app_meta)?;
-        self.put_receipt_with(key, receipt, &suffix, |_| Ok(()))
-    }
-
     /// Commit a receipt-tracked value, returning the caller's interpretation of the previous
     /// resolved value only after successful publication. The inspection runs under the overlay
     /// lock on the same snapshot used to build the write; the value's domain owns its meaning.
