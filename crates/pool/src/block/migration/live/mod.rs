@@ -137,11 +137,11 @@ impl<'a> CowRelocation<'a> {
             let shard = owner.shard();
             runtime.settle_pending_bounded(
                 || {
-                    runtime
-                        .bound
-                        .shared
-                        .block
-                        .has_pending_volume(shard, access.volume)
+                    crate::block::approval::has_pending_volume(
+                        &runtime.bound.shared.projection,
+                        shard,
+                        access.volume,
+                    )
                 },
                 2 * volume::journal::SLOTS as usize,
             )?;

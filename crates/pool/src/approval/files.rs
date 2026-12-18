@@ -43,23 +43,19 @@ impl FilesApproval for RuntimeFilesApproval {
     fn capture_inode(&self, inode: u64) -> Result<(volume::kv::Snapshot, Option<ApprovedView>)> {
         let runtime = self.upgrade()?;
         runtime.require_healthy()?;
-        runtime.bound.shared.files.capture(self.dataset, inode)
+        files_approval::capture(&runtime.bound.shared.projection, self.dataset, inode)
     }
 
     fn capture_dataset(&self) -> Result<(volume::kv::Snapshot, Option<ApprovedView>)> {
         let runtime = self.upgrade()?;
         runtime.require_healthy()?;
-        runtime.bound.shared.files.capture_dataset(self.dataset)
+        files_approval::capture_dataset(&runtime.bound.shared.projection, self.dataset)
     }
 
     fn pending_dataset_count(&self) -> Result<(volume::kv::Snapshot, u64)> {
         let runtime = self.upgrade()?;
         runtime.require_healthy()?;
-        runtime
-            .bound
-            .shared
-            .files
-            .pending_dataset_count(self.dataset)
+        files_approval::pending_dataset_count(&runtime.bound.shared.projection, self.dataset)
     }
 
     fn write_approved(
@@ -117,13 +113,13 @@ impl FilesApproval for RuntimeFilesApproval {
         };
         let _barrier = runtime.enter_barrier(footprint)?;
         runtime.settle_pending(|| match scope {
-            CowBarrierScope::Inode(inode) => runtime
-                .bound
-                .shared
-                .files
-                .has_pending_inode(self.dataset, inode),
+            CowBarrierScope::Inode(inode) => files_approval::has_pending_inode(
+                &runtime.bound.shared.projection,
+                self.dataset,
+                inode,
+            ),
             CowBarrierScope::Dataset => {
-                runtime.bound.shared.files.has_pending_dataset(self.dataset)
+                files_approval::has_pending_dataset(&runtime.bound.shared.projection, self.dataset)
             }
         })?;
         run()

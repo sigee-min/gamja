@@ -1,5 +1,6 @@
 //! User `ObjectService` / `ObjectPublication` / `ObjectCloning` over shared `Runtime`.
 use super::Runtime;
+use crate::object_approval;
 use bytes::Bytes;
 use contracts::{
     NamespacePort, ObjectCloning, ObjectPublication, ObjectService,
@@ -89,6 +90,29 @@ impl SharedObjects {
             .has_any_pins_with(|| branch::pin_cache::has_any_branch_pins_snap(&store.snapshot()?))
     }
 
+    fn settle_key(&self, dataset: DatasetId, key: &str) -> Result<()> {
+        self.runtime.settle_pending(|| {
+            object_approval::has_pending_key(&self.runtime.bound.shared.projection, dataset, key)
+        })
+    }
+
+    fn with_settled_key<T>(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        scoped: bool,
+        run: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let footprint = if scoped {
+            self.runtime.scoped_footprint(dataset, key)?
+        } else {
+            self.runtime.object_footprint(dataset, key)?
+        };
+        let _barrier = self.runtime.enter_barrier(footprint)?;
+        self.settle_key(dataset, key)?;
+        run()
+    }
+
     fn put_small(
         &self,
         dataset: DatasetId,
@@ -101,18 +125,10 @@ impl SharedObjects {
             // A streamed Copy must publish its namespace entry and outbox record before it
             // returns, just like a native clone. The PUT journal publishes at checkpoint.
             self.runtime.require_writable()?;
-            let footprint = self.runtime.object_footprint(dataset, key)?;
-            let _barrier = self.runtime.enter_barrier(footprint)?;
-            self.runtime.settle_pending(|| {
-                self.runtime
-                    .bound
-                    .shared
-                    .objects
-                    .has_pending_key(dataset, key)
-            })?;
-            return self
-                .native_objects()
-                .put_object_bytes(dataset, key, &body, condition, metadata);
+            return self.with_settled_key(dataset, key, false, || {
+                self.native_objects()
+                    .put_object_bytes(dataset, key, &body, condition, metadata)
+            });
         }
 
         for attempt in 0..3 {
@@ -134,13 +150,7 @@ impl SharedObjects {
                     self.branch_cow_active()
                         .and_then(|active| {
                             if active {
-                                self.runtime.settle_pending(|| {
-                                    self.runtime
-                                        .bound
-                                        .shared
-                                        .objects
-                                        .has_pending_key(dataset, key)
-                                })?;
+                                self.settle_key(dataset, key)?;
                             }
                             Ok(())
                         })
@@ -190,16 +200,9 @@ impl SharedObjects {
                 },
                 input,
                 |namespace, request, receipt| {
-                    let footprint = self.runtime.scoped_footprint(dataset, key)?;
-                    let _barrier = self.runtime.enter_barrier(footprint)?;
-                    self.runtime.settle_pending(|| {
-                        self.runtime
-                            .bound
-                            .shared
-                            .objects
-                            .has_pending_key(dataset, key)
-                    })?;
-                    namespace.commit_object(request, receipt, condition, metadata)
+                    self.with_settled_key(dataset, key, true, || {
+                        namespace.commit_object(request, receipt, condition, metadata)
+                    })
                 },
             )
     }
@@ -213,22 +216,18 @@ impl ObjectService for SharedObjects {
     fn open_read(&self, dataset: DatasetId, key: &str) -> Option<Result<ReadReply>> {
         Some((|| {
             self.runtime.require_healthy()?;
-            self.runtime
-                .bound
-                .shared
-                .objects
-                .open_read(&self.runtime.bound.pool, dataset, key)
+            object_approval::open_read(
+                &self.runtime.bound.shared.projection,
+                &self.runtime.bound.pool,
+                dataset,
+                key,
+            )
         })())
     }
 
     fn verified_frames(&self, object: &ObjectInfo) -> Option<&dyn VerifiedFrameSource> {
         self.runtime.require_healthy().ok()?;
-        if self
-            .runtime
-            .bound
-            .shared
-            .objects
-            .is_pending_reference(object)
+        if object_approval::is_pending_reference(&self.runtime.bound.shared.projection, object)
             .unwrap_or(true)
         {
             return None;
@@ -361,7 +360,8 @@ impl ObjectService for SharedObjects {
         output: &mut dyn Write,
     ) -> Result<()> {
         self.runtime.require_healthy()?;
-        self.runtime.bound.shared.objects.get_range(
+        object_approval::get_range(
+            &self.runtime.bound.shared.projection,
             &self.runtime.bound.pool,
             object,
             offset,
@@ -397,7 +397,8 @@ impl ObjectService for SharedObjects {
         limit: usize,
     ) -> Result<ObjectPage> {
         self.runtime.require_healthy()?;
-        self.runtime.bound.shared.objects.list_objects(
+        object_approval::list_objects(
+            &self.runtime.bound.shared.projection,
             &self.runtime.bound.pool,
             dataset,
             prefix,
@@ -413,9 +414,11 @@ impl ObjectService for SharedObjects {
             .object_pair_footprint(dataset, source, target)?;
         let _barrier = self.runtime.enter_barrier(footprint)?;
         self.runtime.settle_pending(|| {
-            let objects = &self.runtime.bound.shared.objects;
-            Ok(objects.has_pending_key(dataset, source)?
-                || objects.has_pending_key(dataset, target)?)
+            let projection = &self.runtime.bound.shared.projection;
+            Ok(
+                object_approval::has_pending_key(projection, dataset, source)?
+                    || object_approval::has_pending_key(projection, dataset, target)?,
+            )
         })?;
         self.runtime
             .bound
@@ -441,32 +444,14 @@ impl ObjectPublication for SharedObjects {
             request,
             input,
             |publication| {
-                let footprint = self
-                    .runtime
-                    .object_footprint(request.dataset_id, &request.key)?;
-                let _barrier = self.runtime.enter_barrier(footprint)?;
-                self.runtime.settle_pending(|| {
-                    self.runtime
-                        .bound
-                        .shared
-                        .objects
-                        .has_pending_key(request.dataset_id, &request.key)
-                })?;
-                publication.reserve_publication(request)
+                self.with_settled_key(request.dataset_id, &request.key, false, || {
+                    publication.reserve_publication(request)
+                })
             },
             |publication, upload, receipt| {
-                let footprint = self
-                    .runtime
-                    .object_footprint(request.dataset_id, &request.key)?;
-                let _barrier = self.runtime.enter_barrier(footprint)?;
-                self.runtime.settle_pending(|| {
-                    self.runtime
-                        .bound
-                        .shared
-                        .objects
-                        .has_pending_key(request.dataset_id, &request.key)
-                })?;
-                publication.commit_publication(request, upload, receipt)
+                self.with_settled_key(request.dataset_id, &request.key, false, || {
+                    publication.commit_publication(request, upload, receipt)
+                })
             },
         )
     }
@@ -478,19 +463,10 @@ impl ObjectPublication for SharedObjects {
         sources: &[ObjectInfo],
     ) -> Result<ObjectInfo> {
         self.runtime.require_healthy()?;
-        let footprint = self
-            .runtime
-            .object_footprint(request.dataset_id, &request.key)?;
-        let _barrier = self.runtime.enter_barrier(footprint)?;
-        self.runtime.settle_pending(|| {
-            self.runtime
-                .bound
-                .shared
-                .objects
-                .has_pending_key(request.dataset_id, &request.key)
-        })?;
-        self.native_objects()
-            .put_composed_once(request, domain, sources)
+        self.with_settled_key(request.dataset_id, &request.key, false, || {
+            self.native_objects()
+                .put_composed_once(request, domain, sources)
+        })
     }
 }
 
@@ -517,10 +493,12 @@ impl ObjectCloning for SharedObjects {
                 .object_pair_footprint(source.dataset_id, &source.key, target)?;
         let _barrier = self.runtime.enter_barrier(footprint)?;
         self.runtime.settle_pending(|| {
-            let objects = &self.runtime.bound.shared.objects;
-            Ok(objects.has_pending_key(source.dataset_id, &source.key)?
-                || objects.has_pending_key(source.dataset_id, target)?
-                || objects.is_pending_reference(source)?)
+            let projection = &self.runtime.bound.shared.projection;
+            Ok(
+                object_approval::has_pending_key(projection, source.dataset_id, &source.key)?
+                    || object_approval::has_pending_key(projection, source.dataset_id, target)?
+                    || object_approval::is_pending_reference(projection, source)?,
+            )
         })?;
         self.native_objects()
             .clone_object(domain, source, target, condition, metadata)
@@ -538,17 +516,10 @@ impl ObjectCloning for SharedObjects {
             Error::InvalidArgument("native compose requires at least one source".into())
         })?;
         self.runtime.require_healthy()?;
-        let footprint = self.runtime.object_footprint(first.dataset_id, target)?;
-        let _barrier = self.runtime.enter_barrier(footprint)?;
-        self.runtime.settle_pending(|| {
-            self.runtime
-                .bound
-                .shared
-                .objects
-                .has_pending_key(first.dataset_id, target)
-        })?;
-        self.native_objects()
-            .compose_objects(domain, sources, target, condition, metadata)
+        self.with_settled_key(first.dataset_id, target, false, || {
+            self.native_objects()
+                .compose_objects(domain, sources, target, condition, metadata)
+        })
     }
 }
 
@@ -561,13 +532,7 @@ impl VerifiedFrameSource for SharedObjects {
         sink: &mut dyn FrameSink,
     ) -> Result<()> {
         self.runtime.require_healthy()?;
-        if self
-            .runtime
-            .bound
-            .shared
-            .objects
-            .is_pending_reference(object)?
-        {
+        if object_approval::is_pending_reference(&self.runtime.bound.shared.projection, object)? {
             return Err(Error::InvalidArgument(
                 "verified frames unavailable for uncheckpointed object".into(),
             ));

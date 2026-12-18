@@ -33,6 +33,23 @@ impl<'a> Access<'a> {
         }
     }
 
+    pub(in crate::device) fn committed(d: &'a Device, m: &'a format::Member) -> Self {
+        Self {
+            file: &d.physical.file,
+            header: &d.header,
+            capacity: m.capacity,
+            tail: m.tail,
+            cache: &d.cache,
+            bank: m.bank,
+            free_cursor: m.free_cursor,
+            data: m.data.as_ref(),
+            metadata: m.metadata.as_ref(),
+            epoch: u64::MAX,
+            bank_digest: m.bank_digest,
+            inventory: &d.inventory,
+        }
+    }
+
     pub(in crate::device) fn snapshot(d: &'a ReadDevice, epoch: u64) -> Self {
         Self {
             file: &d.file,

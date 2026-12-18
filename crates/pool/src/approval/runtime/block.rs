@@ -185,11 +185,13 @@ impl BlockOwner for Block {
 
     fn read(&self, access: Access, offset: u64, output: &mut [u8]) -> Result<()> {
         self.runtime.bound.shared.executor.require_healthy()?;
-        self.runtime
-            .bound
-            .shared
-            .block
-            .read(&self.owner, access, offset, output)
+        block::approval::read(
+            &self.runtime.bound.shared.projection,
+            &self.owner,
+            access,
+            offset,
+            output,
+        )
     }
 
     fn write(&self, access: Access, offset: u64, input: &[u8]) -> Result<()> {
@@ -311,11 +313,11 @@ impl BlockImport for Block {
             .runtime
             .enter_barrier(block::approval::volume_barrier(shard, import.volume))?;
         self.runtime.settle_pending(|| {
-            self.runtime
-                .bound
-                .shared
-                .block
-                .has_pending_volume(shard, import.volume)
+            block::approval::has_pending_volume(
+                &self.runtime.bound.shared.projection,
+                shard,
+                import.volume,
+            )
         })?;
         self.owner.begin_import(import, resume)
     }
@@ -365,11 +367,11 @@ impl BlockImport for Block {
             .runtime
             .enter_barrier(block::approval::volume_barrier(shard, import.volume))?;
         self.runtime.settle_pending(|| {
-            self.runtime
-                .bound
-                .shared
-                .block
-                .has_pending_volume(shard, import.volume)
+            block::approval::has_pending_volume(
+                &self.runtime.bound.shared.projection,
+                shard,
+                import.volume,
+            )
         })?;
         self.owner.publish_import(import, revision, sequence)
     }

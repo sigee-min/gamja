@@ -147,46 +147,45 @@ impl<'db> OverlayWriter<'db> {
         Ok((sum, keys))
     }
 
-    pub fn assert_absent(&mut self, key: &[u8]) -> Result<()> {
+    fn stage_guard_op(&mut self, key: &[u8], expected: Option<&[u8]>) -> Result<()> {
         if self.staged.entries.contains_key(key) {
             return Ok(());
         }
-        self.run(key.len(), |writer| {
-            validate_kv_bounds(key, None)?;
-            writer.staged.stage_guard(key, None)
+        let bytes = key
+            .len()
+            .checked_add(expected.map_or(0, <[u8]>::len))
+            .ok_or_else(|| Error::InvalidArgument("raw guard length overflow".into()))?;
+        self.run(bytes, |writer| {
+            validate_kv_bounds(key, expected)?;
+            writer.staged.stage_guard(key, expected)
         })
+    }
+
+    fn stage_write_op(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        let bytes = key
+            .len()
+            .checked_add(value.map_or(0, <[u8]>::len))
+            .ok_or_else(|| Error::InvalidArgument("raw mutation length overflow".into()))?;
+        self.run(bytes, |writer| {
+            validate_kv_bounds(key, value)?;
+            writer.staged.stage_mutation(key, value)
+        })
+    }
+
+    pub fn assert_absent(&mut self, key: &[u8]) -> Result<()> {
+        self.stage_guard_op(key, None)
     }
 
     pub fn assert_eq(&mut self, key: &[u8], expected: &[u8]) -> Result<()> {
-        if self.staged.entries.contains_key(key) {
-            return Ok(());
-        }
-        let bytes = key
-            .len()
-            .checked_add(expected.len())
-            .ok_or_else(|| Error::InvalidArgument("raw guard length overflow".into()))?;
-        self.run(bytes, |writer| {
-            validate_kv_bounds(key, Some(expected))?;
-            writer.staged.stage_guard(key, Some(expected))
-        })
+        self.stage_guard_op(key, Some(expected))
     }
 
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        let bytes = key
-            .len()
-            .checked_add(value.len())
-            .ok_or_else(|| Error::InvalidArgument("raw mutation length overflow".into()))?;
-        self.run(bytes, |writer| {
-            validate_kv_bounds(key, Some(value))?;
-            writer.staged.stage_mutation(key, Some(value))
-        })
+        self.stage_write_op(key, Some(value))
     }
 
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
-        self.run(key.len(), |writer| {
-            validate_kv_bounds(key, None)?;
-            writer.staged.stage_mutation(key, None)
-        })
+        self.stage_write_op(key, None)
     }
 
     pub fn scan(

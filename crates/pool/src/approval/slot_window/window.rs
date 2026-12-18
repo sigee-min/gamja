@@ -175,6 +175,14 @@ impl<T> SlotWindow<T> {
         Ok(())
     }
 
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    pub(crate) fn belongs_to(&self, store: &Arc<Store>) -> bool {
+        Arc::ptr_eq(&self.store, store)
+    }
+
     /// Install or replace the entry at the physical slot for `(payload.lane(), record.sequence())`.
     pub(crate) fn insert(
         &self,

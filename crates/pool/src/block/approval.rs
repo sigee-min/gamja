@@ -7,18 +7,18 @@ use super::{
 use crate::approval::{
     Footprint, Resource,
     runtime::{EncodedDecision, PreparedPayload, PreparedWrite},
-    slot_window::{SlotEntry, SlotWindow},
+    slot_window::{ProjectedEntry, ProjectedKind, ProjectionWindow},
 };
 use bytes::Bytes;
 use contracts::routing::ShardId;
 use model::{Error, Result};
 use std::sync::Arc;
 use volume::{
-    Address, Store, Transaction,
+    Address, Transaction,
     budget::{MemoryLease, WriteCost},
     journal::{
         Record,
-        approval::{Access as RangeAccess, BatchPublication, Checkpoint, Decision, Payload},
+        approval::{Access as RangeAccess, BatchPublication, Decision, Payload},
     },
 };
 
@@ -69,12 +69,21 @@ pub(crate) fn volume_barrier(shard: ShardId, volume: VolumeId) -> Footprint {
     }])
 }
 
+fn check_owner(projection: &ProjectionWindow, owner: &NativeBlockShard) -> Result<()> {
+    if !projection.belongs_to(&owner.store) {
+        return Err(Error::Conflict(
+            "Block approval view requires this Store's Block owner".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_barrier(
     owner: &NativeBlockShard,
-    view: &View,
+    projection: &ProjectionWindow,
     access: Access,
 ) -> Result<()> {
-    view.check_owner(owner)?;
+    check_owner(projection, owner)?;
     owner.checked_journal_scope(access)?;
     Ok(())
 }
@@ -193,10 +202,10 @@ pub(crate) fn stage_write(
 /// Validate ownership, attachment/epoch scope, and capacity before lane sequence assignment.
 pub(crate) fn prepare_write(
     staged: StagedWrite,
-    view: &View,
+    projection: &ProjectionWindow,
     publication: &BatchPublication<'_>,
 ) -> Result<PreparedWrite> {
-    view.check_owner(&staged.owner)?;
+    check_owner(projection, &staged.owner)?;
     if !publication.belongs_to(&staged.owner.store)
         || !staged.owner.store.owns_memory_lease(&staged.memory)
     {
@@ -222,7 +231,7 @@ pub(crate) fn prepare_write(
     })
 }
 
-struct Entry {
+pub(crate) struct Entry {
     order: u64,
     span: Range,
     address: Option<Address>,
@@ -368,163 +377,119 @@ fn corrupt() -> Error {
     Error::Corruption("invalid Block approval range or sector".into())
 }
 
-/// A bounded read overlay keyed by physical proof slot. The journal cannot
-/// reuse a slot until the old decision is present in the checkpoint tree.
-pub struct View {
-    entries: SlotWindow<Published>,
-    store: Arc<Store>,
-    _pin_cache: Arc<crate::branch::BranchPinPresenceCache>,
-}
-
-struct Published {
-    incarnation: [u8; 16],
-    sequence: u64,
-    entry: Entry,
-}
-
-impl SlotEntry for Published {
-    fn incarnation(&self) -> [u8; 16] {
-        self.incarnation
-    }
-
-    fn sequence(&self) -> u64 {
-        self.sequence
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Projected {
     order: u64,
     sector: Option<SectorReference>,
 }
 
-impl View {
-    pub fn new(store: Arc<Store>) -> Result<Self> {
-        let entries = SlotWindow::new(store.clone(), "Block approval projection")?;
-        let pin_cache = crate::branch::pin_cache_for_store(store.id());
-        Ok(Self {
-            entries,
-            store,
-            _pin_cache: pin_cache,
-        })
-    }
+pub(crate) fn has_pending_volume(
+    projection: &ProjectionWindow,
+    shard: ShardId,
+    volume: VolumeId,
+) -> Result<bool> {
+    projection.any(|published| {
+        published
+            .as_block()
+            .is_some_and(|entry| entry.span.shard == shard && entry.span.volume == volume)
+    })
+}
 
-    fn check_owner(&self, owner: &NativeBlockShard) -> Result<()> {
-        if !Arc::ptr_eq(&self.store, &owner.store) {
-            return Err(Error::Conflict(
-                "Block approval view requires this Store's Block owner".into(),
-            ));
-        }
-        Ok(())
-    }
+pub(crate) fn project(
+    projection: &ProjectionWindow,
+    payload: Payload<'_>,
+    record: &Record,
+    decision: Decision<'_>,
+) -> Result<()> {
+    projection.check_payload(&payload)?;
+    let entry = Entry::decode(&payload, record, decision)?;
+    projection.insert(
+        &payload,
+        record,
+        Arc::new(ProjectedEntry::new(
+            payload.incarnation(),
+            record.sequence(),
+            payload.checkpoint_reader(),
+            ProjectedKind::Block(Box::new(entry)),
+        )),
+    )
+}
 
-    pub(crate) fn has_pending_volume(&self, shard: ShardId, volume: VolumeId) -> Result<bool> {
-        self.entries.any(|published| {
-            published.entry.span.shard == shard && published.entry.span.volume == volume
-        })
-    }
-
-    pub fn project(
-        &self,
-        payload: Payload<'_>,
-        record: &Record,
-        decision: Decision<'_>,
-    ) -> Result<()> {
-        self.entries.check_payload(&payload)?;
-        let entry = Entry::decode(&payload, record, decision)?;
-        self.entries.insert(
-            &payload,
-            record,
-            Arc::new(Published {
-                incarnation: payload.incarnation(),
-                sequence: record.sequence(),
-                entry,
-            }),
-        )
-    }
-
-    /// Retire only projections covered by the committed root. Slot reuse can
-    /// race with this cleanup, so test the incarnation and sequence again.
-    pub fn retire(&self, cut: &Checkpoint) -> Result<()> {
-        self.entries.retire(cut)
-    }
-
-    pub fn read(
-        &self,
-        owner: &NativeBlockShard,
-        access: Access,
-        offset: u64,
-        output: &mut [u8],
-    ) -> Result<()> {
-        self.check_owner(owner)?;
-        owner.check_transfer(output.len())?;
-        let scope = owner.access_scope(access)?;
-        let first = offset / SECTOR_BYTES as u64;
-        let end = checked_end(u64::MAX, offset, output.len())? / SECTOR_BYTES as u64;
-        let mut plan = [None::<Projected>; MAX_SECTORS];
-        let (snapshot, _) = self.entries.snapshot_and_read(
-            || (),
-            |entries| {
-                for entry in entries
-                    .iter()
-                    .flatten()
-                    .map(|published| &published.entry)
-                    .filter(|entry| {
-                        entry.span.shard == access.shard
-                            && entry.span.volume == access.volume
-                            && entry.span.first < end
-                            && entry.span.end() > first
-                    })
-                {
-                    for index in first.max(entry.span.first)..end.min(entry.span.end()) {
-                        let selected = &mut plan[(index - first) as usize];
-                        if selected.is_none_or(|previous| previous.order < entry.order) {
-                            *selected = Some(Projected {
-                                order: entry.order,
-                                sector: entry.sector(index),
-                            });
-                        }
+pub(crate) fn read(
+    projection: &ProjectionWindow,
+    owner: &NativeBlockShard,
+    access: Access,
+    offset: u64,
+    output: &mut [u8],
+) -> Result<()> {
+    check_owner(projection, owner)?;
+    owner.check_transfer(output.len())?;
+    let scope = owner.access_scope(access)?;
+    let first = offset / SECTOR_BYTES as u64;
+    let end = checked_end(u64::MAX, offset, output.len())? / SECTOR_BYTES as u64;
+    let mut plan = [None::<Projected>; MAX_SECTORS];
+    let (snapshot, _) = projection.snapshot_and_read(
+        || (),
+        |entries| {
+            for entry in entries
+                .iter()
+                .flatten()
+                .filter_map(|published| published.as_block())
+                .filter(|entry| {
+                    entry.span.shard == access.shard
+                        && entry.span.volume == access.volume
+                        && entry.span.first < end
+                        && entry.span.end() > first
+                })
+            {
+                for index in first.max(entry.span.first)..end.min(entry.span.end()) {
+                    let selected = &mut plan[(index - first) as usize];
+                    if selected.is_none_or(|previous| previous.order < entry.order) {
+                        *selected = Some(Projected {
+                            order: entry.order,
+                            sector: entry.sector(index),
+                        });
                     }
                 }
-                Ok(())
-            },
-        )?;
-        let state = owner.load_state(snapshot.get(scope.key())?)?;
-        state.check_access(access)?;
-        checked_end(state.bytes, offset, output.len())?;
-        owner.record_read_access(access, offset, output.len());
-        let capacity = state.bytes / SECTOR_BYTES as u64;
-        let mut cold = super::tier::ReadFrames::default();
-        for (index, sector) in output
-            .as_chunks_mut::<SECTOR_BYTES>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            match plan[index] {
-                Some(Projected {
-                    sector: Some(reference),
-                    ..
-                }) => reference.read(&snapshot, sector)?,
-                Some(Projected { sector: None, .. }) => sector.fill(0),
-                None => match snapshot.get(&scope.sector(first + index as u64))? {
-                    Some(value) => cold.sector(
-                        &snapshot,
-                        super::tier::SectorRead {
-                            slab: owner.slab.as_ref(),
-                            scope: &scope,
-                            index: first + index as u64,
-                            limit: capacity,
-                        },
-                        &value,
-                        sector,
-                    )?,
-                    None => sector.fill(0),
-                },
             }
+            Ok(())
+        },
+    )?;
+    let state = owner.load_state(snapshot.get(scope.key())?)?;
+    state.check_access(access)?;
+    checked_end(state.bytes, offset, output.len())?;
+    owner.record_read_access(access, offset, output.len());
+    let capacity = state.bytes / SECTOR_BYTES as u64;
+    let mut cold = super::tier::ReadFrames::default();
+    for (index, sector) in output
+        .as_chunks_mut::<SECTOR_BYTES>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        match plan[index] {
+            Some(Projected {
+                sector: Some(reference),
+                ..
+            }) => reference.read(&snapshot, sector)?,
+            Some(Projected { sector: None, .. }) => sector.fill(0),
+            None => match snapshot.get(&scope.sector(first + index as u64))? {
+                Some(value) => cold.sector(
+                    &snapshot,
+                    super::tier::SectorRead {
+                        slab: owner.slab.as_ref(),
+                        scope: &scope,
+                        index: first + index as u64,
+                        limit: capacity,
+                    },
+                    &value,
+                    sector,
+                )?,
+                None => sector.fill(0),
+            },
         }
-        Ok(())
     }
+    Ok(())
 }
 
 fn range_checkpoint_cost(sectors: usize) -> WriteCost {

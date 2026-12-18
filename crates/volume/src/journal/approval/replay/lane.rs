@@ -14,6 +14,14 @@ use crate::{
 use std::sync::atomic::Ordering;
 
 impl ApprovalJournal {
+    #[allow(clippy::disallowed_types)]
+    pub(super) fn lock_replication_gate(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.replication_gate.lock().map_err(|_| {
+            self.fence();
+            Error::OutcomeUnknown("approval replication gate poisoned".into())
+        })
+    }
+
     /// Durably append a pre-ordered replicated batch onto lane 0 for a Tier 1 follower.
     ///
     /// The records become durable log entries only: they are projected into read views (and so
@@ -21,10 +29,7 @@ impl ApprovalJournal {
     /// then [`Self::truncate_after`] can still remove them.
     pub fn append_replicated(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
         self.healthy()?;
-        let _gate = self.replication_gate.lock().map_err(|_| {
-            self.fence();
-            Error::OutcomeUnknown("approval replication gate poisoned".into())
-        })?;
+        let _gate = self.lock_replication_gate()?;
         self.healthy()?;
         let (_lane, free) = self.claim_lane_zero()?;
         self.append_on_lane_zero(records, free)
@@ -43,10 +48,7 @@ impl ApprovalJournal {
             ));
         }
         self.healthy()?;
-        let _gate = self.replication_gate.lock().map_err(|_| {
-            self.fence();
-            Error::OutcomeUnknown("approval replication gate poisoned".into())
-        })?;
+        let _gate = self.lock_replication_gate()?;
         self.healthy()?;
         let (_lane, free) = self.claim_lane_zero()?;
         if term < self.term.load(Ordering::Acquire) {
@@ -239,7 +241,7 @@ impl Lane<'_> {
     pub(in crate::journal::approval) fn approve_batch(
         &self,
         records: &mut [BatchRecord<'_>],
-        mut project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
+        project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
     ) -> Result<(usize, Vec<PublishedRecord>)> {
         let count = records.len();
         if count == 0 || count > MAX_BATCH {
@@ -256,7 +258,6 @@ impl Lane<'_> {
             }
             epochs[idx] = record.epoch;
         }
-        let shard = &self.journal.lanes[self.index];
         let mut payloads = Vec::with_capacity(count);
         for record in records.iter_mut() {
             payloads.push(BatchPayload {
@@ -265,31 +266,55 @@ impl Lane<'_> {
                 frames: record.frames,
             });
         }
-        let published = shard
-            .publish_batch(&mut payloads, |staged| {
-                let count_u64 = staged.len() as u64;
-                let base_order = self
-                    .journal
-                    .order
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |order| {
-                        order.checked_add(count_u64)
-                    })
-                    .map_err(|_| {
-                        Error::ResourceExhausted("Store approval order exhausted".into())
-                    })?;
-                for (idx, item) in staged.iter_mut().enumerate() {
-                    let order = base_order + 1 + idx as u64;
-                    item.encoded[..4].copy_from_slice(MAGIC);
-                    item.encoded[4..12].copy_from_slice(&order.to_be_bytes());
-                    item.encoded[12..HEADER].copy_from_slice(&epochs[idx].to_be_bytes());
-                }
-                self.journal.healthy()
-            })
+        let published = self.publish_and_fence(&mut payloads, "publish", |staged| {
+            let count_u64 = staged.len() as u64;
+            let base_order = self
+                .journal
+                .order
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |order| {
+                    order.checked_add(count_u64)
+                })
+                .map_err(|_| Error::ResourceExhausted("Store approval order exhausted".into()))?;
+            for (idx, item) in staged.iter_mut().enumerate() {
+                let order = base_order + 1 + idx as u64;
+                item.encoded[..4].copy_from_slice(MAGIC);
+                item.encoded[4..12].copy_from_slice(&order.to_be_bytes());
+                item.encoded[12..HEADER].copy_from_slice(&epochs[idx].to_be_bytes());
+            }
+            self.journal.healthy()
+        })?;
+        let last_order = published
+            .last()
+            .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))
+            .and_then(|last| Ok(Decision::decode(last)?.order))?;
+        self.project_and_advance(&published, "project", false, last_order, project)?;
+        Ok((self.index, published))
+    }
+
+    fn publish_and_fence(
+        &self,
+        payloads: &mut [BatchPayload<'_>],
+        phase: &'static str,
+        stamp: impl FnOnce(&mut [BatchPayload<'_>]) -> Result<()>,
+    ) -> Result<Vec<PublishedRecord>> {
+        self.journal.lanes[self.index]
+            .publish_batch(payloads, stamp)
             .inspect_err(|error| {
                 if must_fence(error, WritePhase::Staged) {
-                    self.journal.fence_with("publish", error);
+                    self.journal.fence_with(phase, error);
                 }
-            })?;
+            })
+    }
+
+    fn project_and_advance(
+        &self,
+        published: &[PublishedRecord],
+        phase: &'static str,
+        index_origins: bool,
+        last_order: u64,
+        mut project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
+    ) -> Result<()> {
+        let shard = &self.journal.lanes[self.index];
         for (idx, record) in published.iter().enumerate() {
             project(
                 idx,
@@ -302,22 +327,28 @@ impl Lane<'_> {
                 record,
             )
             .map_err(|error| {
-                self.journal.fence_with("project", &error);
+                self.journal.fence_with(phase, &error);
                 Error::OutcomeUnknown(
                     format!("approval is durable but needs projection replay: {error}").into(),
                 )
             })?;
         }
-        // Publish the lane's contiguous visibility frontier once all batch items are projected.
-        let last = published
+        if index_origins {
+            for record in published {
+                let origin = super::ProjectionOrigin::from_decision(&Decision::decode(record)?)?;
+                self.journal
+                    .index_origin(self.index, record.sequence(), origin);
+            }
+        }
+        let last_seq = published
             .last()
-            .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))?;
-        let last_order = Decision::decode(last)?.order;
-        self.journal.visible[self.index].store(last.sequence(), Ordering::SeqCst);
+            .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))?
+            .sequence();
+        self.journal.visible[self.index].store(last_seq, Ordering::SeqCst);
         self.journal
             .projected
             .fetch_max(last_order, Ordering::AcqRel);
-        Ok((self.index, published))
+        Ok(())
     }
 
     /// Publish a primary batch in `term`, replicate it through `after_local_durable`, then make
@@ -333,7 +364,7 @@ impl Lane<'_> {
         records: &mut [BatchRecord<'_>],
         after_local_durable: impl FnOnce(usize, &[PublishedRecord]) -> Result<()>,
         mut project_committed: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
-        mut project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
+        project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
     ) -> Result<(usize, Vec<PublishedRecord>)> {
         let count = records.len();
         if term == 0 {
@@ -370,10 +401,7 @@ impl Lane<'_> {
             epochs[idx] = record.epoch;
         }
 
-        let _gate = self.journal.replication_gate.lock().map_err(|_| {
-            self.journal.fence();
-            Error::OutcomeUnknown("approval replication gate poisoned".into())
-        })?;
+        let _gate = self.journal.lock_replication_gate()?;
         self.journal.healthy()?;
         if term < self.journal.term.load(Ordering::Acquire) {
             return Err(Error::Conflict(
@@ -414,27 +442,21 @@ impl Lane<'_> {
             .checked_add(count as u64)
             .ok_or_else(|| Error::ResourceExhausted("Store approval order exhausted".into()))?;
 
-        let published = shard
-            .publish_batch(&mut payloads, |staged| {
-                for (idx, item) in staged.iter_mut().enumerate() {
-                    let order = base_order + 1 + idx as u64;
-                    let origin_seq = base_sequence + 1 + idx as u64;
-                    stamp_gja2(
-                        item.encoded,
-                        order,
-                        epochs[idx],
-                        term,
-                        incarnation,
-                        origin_seq,
-                    );
-                }
-                self.journal.healthy()
-            })
-            .inspect_err(|error| {
-                if must_fence(error, WritePhase::Staged) {
-                    self.journal.fence_with("replica_publish", error);
-                }
-            })?;
+        let published = self.publish_and_fence(&mut payloads, "replica_publish", |staged| {
+            for (idx, item) in staged.iter_mut().enumerate() {
+                let order = base_order + 1 + idx as u64;
+                let origin_seq = base_sequence + 1 + idx as u64;
+                stamp_gja2(
+                    item.encoded,
+                    order,
+                    epochs[idx],
+                    term,
+                    incarnation,
+                    origin_seq,
+                );
+            }
+            self.journal.healthy()
+        })?;
 
         // The records are durable log entries now: the log end covers them before the quorum hook
         // runs, so committing them (archive, projection) can read them back.
@@ -475,37 +497,7 @@ impl Lane<'_> {
             ));
         }
 
-        for (idx, record) in published.iter().enumerate() {
-            project(
-                idx,
-                Payload {
-                    lane: self.index,
-                    shard,
-                    extent: record.extent(),
-                    sequence: record.sequence(),
-                },
-                record,
-            )
-            .map_err(|error| {
-                self.journal.fence_with("replica_project", &error);
-                Error::OutcomeUnknown(
-                    format!("approval is durable but needs projection replay: {error}").into(),
-                )
-            })?;
-        }
-        for record in &published {
-            let origin = super::ProjectionOrigin::from_decision(&Decision::decode(record)?)?;
-            self.journal
-                .index_origin(self.index, record.sequence(), origin);
-        }
-        let last_seq = published
-            .last()
-            .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))?
-            .sequence();
-        self.journal.visible[self.index].store(last_seq, Ordering::SeqCst);
-        self.journal
-            .projected
-            .fetch_max(final_order, Ordering::AcqRel);
+        self.project_and_advance(&published, "replica_project", true, final_order, project)?;
         Ok((self.index, published))
     }
 }
