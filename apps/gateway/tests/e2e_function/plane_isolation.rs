@@ -1,6 +1,6 @@
-//! Function gateway live CP revocation vs cached DP invoke path variants.
+//! Function gateway live CP revocation, route plane classification, and real handoff wiring.
 //! Full CP/DP/preauth plane isolation and rate-exhaustion matrices are covered
-//! by `gateway-e2e::integration::resp::e2e_plane_isolation`.
+//! by `gateway-e2e::integration::resp::e2e_plane_isolation` and `sqs_gateway`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::support::{FUNCTIONS, Fixture, PassRole, ROLE, assert_status};
@@ -48,6 +48,16 @@ async fn live_cp_revocation_rejects_delete_while_invoke_variants_use_cached_veri
         &fixture.request(Method::GET, FUNCTIONS, None, &[]).await,
         StatusCode::OK,
     );
+    let cp_snap = fixture.app.plane().snapshot();
+    assert_eq!(
+        (
+            cp_snap.preauth.admitted_total,
+            cp_snap.control.admitted_total,
+            cp_snap.data.admitted_total,
+        ),
+        (2, 2, 0),
+        "CreateFunction and ListFunctions must classify and hand off to control plane"
+    );
 
     revoke_fixture_key(&fixture).await;
 
@@ -64,6 +74,16 @@ async fn live_cp_revocation_rejects_delete_while_invoke_variants_use_cached_veri
             StatusCode::OK,
         );
     }
+    let dp_snap = fixture.app.plane().snapshot();
+    assert_eq!(
+        (
+            dp_snap.preauth.admitted_total,
+            dp_snap.control.admitted_total,
+            dp_snap.data.admitted_total,
+        ),
+        (6, 2, 4),
+        "Invoke path variants must classify and hand off to data plane"
+    );
 
     assert_status(
         &fixture
