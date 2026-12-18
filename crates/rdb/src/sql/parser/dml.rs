@@ -44,7 +44,13 @@ impl Parser {
         let on_conflict = if self.consume_kw("ON") {
             self.expect_kw("CONFLICT")?;
             let target_columns = if self.peek() == &Token::LParen {
-                self.parse_ident_list_parens()?
+                let cols = self.parse_ident_list_parens()?;
+                if cols.is_empty() {
+                    return Err(RdbError::syntax(
+                        "ON CONFLICT target column list cannot be empty",
+                    ));
+                }
+                cols
             } else {
                 Vec::new()
             };
@@ -52,6 +58,11 @@ impl Parser {
             let action = if self.consume_kw("NOTHING") {
                 OnConflictAction::DoNothing
             } else if self.consume_kw("UPDATE") {
+                if target_columns.is_empty() {
+                    return Err(RdbError::syntax(
+                        "ON CONFLICT DO UPDATE requires a conflict target",
+                    ));
+                }
                 self.expect_kw("SET")?;
                 let mut assignments = Vec::new();
                 loop {

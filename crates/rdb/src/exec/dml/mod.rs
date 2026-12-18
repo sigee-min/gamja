@@ -268,6 +268,12 @@ impl RdbEngine {
             None => (0..dctx.tbl.columns.len()).collect(),
         };
 
+        let conflict_target = stmt
+            .on_conflict
+            .as_ref()
+            .map(|oc| constraints::resolve_conflict_target(dctx, oc))
+            .transpose()?;
+
         let mut affected = 0u64;
         let mut ret_cols: Vec<RdbColumnMeta> = Vec::new();
         let mut ret_rows: Vec<RdbRow> = Vec::new();
@@ -319,7 +325,7 @@ impl RdbEngine {
             let row_key = table_row_key(dctx.root_db_id, dctx.tbl.table_oid, &pk_bytes);
 
             let ret_vals = if let Some((conflict_key, conflict_pk, conflict_bytes, conflict_vals)) =
-                self.find_conflict_row(dctx, &row_key, &values)?
+                self.find_conflict_row(dctx, &row_key, &values, conflict_target)?
             {
                 let Some(on_conflict) = &stmt.on_conflict else {
                     return Err(RdbError::unique_violation(format!(

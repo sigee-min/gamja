@@ -736,3 +736,287 @@ async fn zero_copy_cow_sql_branching_time_travel_pg_catalog_and_rds_iam_roles() 
             .is_some_and(|v| v.starts_with("SCRAM-SHA-256$4096:"))
     );
 }
+
+#[tokio::test]
+async fn on_conflict_honors_explicit_target_and_rejects_unrelated_or_invalid_targets() {
+    let h = new_harness();
+    let s = RdbSessionContext::default();
+
+    h.engine
+        .execute_statement(
+            &s,
+            "CREATE TABLE t (id INT PRIMARY KEY, email TEXT UNIQUE, n INT)",
+            &[],
+        )
+        .await
+        .unwrap();
+    h.engine
+        .execute_statement(&s, "CREATE INDEX idx_t_n ON t (n)", &[])
+        .await
+        .unwrap();
+
+    // Invalid and non-unique targets must be rejected even on an empty table, before any mutation.
+    for bad_sql in [
+        "INSERT INTO t VALUES (1, 'a', 10) ON CONFLICT (missing) DO NOTHING",
+        "INSERT INTO t VALUES (1, 'a', 10) ON CONFLICT (n) DO NOTHING",
+        "INSERT INTO t VALUES (1, 'a', 10) ON CONFLICT (n) DO UPDATE SET n = EXCLUDED.n",
+        "INSERT INTO t VALUES (1, 'a', 10) ON CONFLICT (id, email) DO NOTHING",
+        "INSERT INTO t VALUES (1, 'a', 10) ON CONFLICT (id, id) DO NOTHING",
+        "INSERT INTO t VALUES (1, 'a', 10) ON CONFLICT () DO NOTHING",
+        "INSERT INTO t VALUES (1, 'a', 10) ON CONFLICT DO UPDATE SET n = EXCLUDED.n",
+    ] {
+        let err = h
+            .engine
+            .execute_statement(&s, bad_sql, &[])
+            .await
+            .expect_err(bad_sql);
+        assert_ne!(
+            err.code,
+            RdbErrorCode::UniqueViolation,
+            "expected target validation error for `{bad_sql}`, got {err:?}"
+        );
+    }
+    let empty_count = h
+        .engine
+        .execute_statement(&s, "SELECT COUNT(*) FROM t", &[])
+        .await
+        .unwrap();
+    assert_eq!(empty_count.rows[0].values, vec![RdbValue::Int8(0)]);
+
+    // Seed (1, 'a', 10).
+    h.engine
+        .execute_statement(&s, "INSERT INTO t VALUES (1, 'a', 10)", &[])
+        .await
+        .unwrap();
+
+    let assert_seed_intact = || async {
+        let by_pk = h
+            .engine
+            .execute_statement(&s, "SELECT id, email, n FROM t WHERE id = 1", &[])
+            .await
+            .unwrap();
+        assert_eq!(by_pk.rows.len(), 1);
+        assert_eq!(
+            by_pk.rows[0].values,
+            vec![
+                RdbValue::Int4(1),
+                RdbValue::Text("a".into()),
+                RdbValue::Int4(10),
+            ]
+        );
+        let by_email = h
+            .engine
+            .execute_statement(&s, "SELECT id, email, n FROM t WHERE email = 'a'", &[])
+            .await
+            .unwrap();
+        assert_eq!(by_email.rows.len(), 1);
+        assert_eq!(by_email.rows[0].values, by_pk.rows[0].values);
+        let total = h
+            .engine
+            .execute_statement(&s, "SELECT COUNT(*) FROM t", &[])
+            .await
+            .unwrap();
+        assert_eq!(total.rows[0].values, vec![RdbValue::Int8(1)]);
+    };
+
+    // Unrelated PK collision while targeting (email): both DO UPDATE and DO NOTHING must raise 23505.
+    for sql in [
+        "INSERT INTO t VALUES (1, 'b', 20) ON CONFLICT (email) DO UPDATE SET n = EXCLUDED.n",
+        "INSERT INTO t VALUES (1, 'b', 20) ON CONFLICT (email) DO NOTHING",
+    ] {
+        let err = h
+            .engine
+            .execute_statement(&s, sql, &[])
+            .await
+            .expect_err(sql);
+        assert_eq!(err.code, RdbErrorCode::UniqueViolation, "{sql}");
+        assert_eq!(err.sqlstate(), "23505", "{sql}");
+        assert_seed_intact().await;
+    }
+
+    // Reverse case: unrelated unique index collision while targeting (id): both actions raise 23505.
+    for sql in [
+        "INSERT INTO t VALUES (2, 'a', 20) ON CONFLICT (id) DO UPDATE SET n = EXCLUDED.n",
+        "INSERT INTO t VALUES (2, 'a', 20) ON CONFLICT (id) DO NOTHING",
+    ] {
+        let err = h
+            .engine
+            .execute_statement(&s, sql, &[])
+            .await
+            .expect_err(sql);
+        assert_eq!(err.code, RdbErrorCode::UniqueViolation, "{sql}");
+        assert_eq!(err.sqlstate(), "23505", "{sql}");
+        assert_seed_intact().await;
+    }
+
+    // Targetless ON CONFLICT DO NOTHING still suppresses both PK and unique index collisions.
+    let skip_pk = h
+        .engine
+        .execute_statement(
+            &s,
+            "INSERT INTO t VALUES (1, 'b', 20) ON CONFLICT DO NOTHING",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(skip_pk.rows_affected, 0);
+    let skip_uniq = h
+        .engine
+        .execute_statement(
+            &s,
+            "INSERT INTO t VALUES (2, 'a', 20) ON CONFLICT DO NOTHING",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(skip_uniq.rows_affected, 0);
+    assert_seed_intact().await;
+
+    // Valid targeted DO UPDATE with RETURNING updates the matching row.
+    let updated = h
+        .engine
+        .execute_statement(
+            &s,
+            "INSERT INTO t VALUES (99, 'a', 25)
+             ON CONFLICT (email) DO UPDATE SET n = EXCLUDED.n
+             RETURNING id, email, n",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_affected, 1);
+    assert_eq!(updated.rows.len(), 1);
+    assert_eq!(
+        updated.rows[0].values,
+        vec![
+            RdbValue::Int4(1),
+            RdbValue::Text("a".into()),
+            RdbValue::Int4(25),
+        ]
+    );
+
+    // Seed second row (2, 'b', 30) and verify secondary violation caused by DO UPDATE rolls back the whole statement.
+    h.engine
+        .execute_statement(&s, "INSERT INTO t VALUES (2, 'b', 30)", &[])
+        .await
+        .unwrap();
+    let secondary_uniq = h
+        .engine
+        .execute_statement(
+            &s,
+            "INSERT INTO t VALUES (3, 'c', 40), (1, 'x', 99)
+             ON CONFLICT (id) DO UPDATE SET email = 'b'",
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(secondary_uniq.code, RdbErrorCode::UniqueViolation);
+    assert_eq!(secondary_uniq.sqlstate(), "23505");
+
+    let secondary_pk = h
+        .engine
+        .execute_statement(
+            &s,
+            "INSERT INTO t VALUES (3, 'c', 40), (99, 'a', 99)
+             ON CONFLICT (email) DO UPDATE SET id = 2",
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(secondary_pk.code, RdbErrorCode::UniqueViolation);
+    assert_eq!(secondary_pk.sqlstate(), "23505");
+
+    let after_rollback = h
+        .engine
+        .execute_statement(&s, "SELECT id, email, n FROM t ORDER BY id", &[])
+        .await
+        .unwrap();
+    assert_eq!(after_rollback.rows.len(), 2);
+    assert_eq!(
+        after_rollback.rows[0].values,
+        vec![
+            RdbValue::Int4(1),
+            RdbValue::Text("a".into()),
+            RdbValue::Int4(25),
+        ]
+    );
+    assert_eq!(
+        after_rollback.rows[1].values,
+        vec![
+            RdbValue::Int4(2),
+            RdbValue::Text("b".into()),
+            RdbValue::Int4(30),
+        ]
+    );
+
+    // Composite unique target (including reversed column order) + partial target rejection.
+    h.engine
+        .execute_statement(
+            &s,
+            "CREATE TABLE comp (id INT PRIMARY KEY, tenant INT NOT NULL, code TEXT NOT NULL, v INT, UNIQUE (tenant, code))",
+            &[],
+        )
+        .await
+        .unwrap();
+    let partial_err = h
+        .engine
+        .execute_statement(
+            &s,
+            "INSERT INTO comp VALUES (1, 7, 'k', 1) ON CONFLICT (tenant) DO NOTHING",
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert_ne!(partial_err.code, RdbErrorCode::UniqueViolation);
+
+    h.engine
+        .execute_statement(&s, "INSERT INTO comp VALUES (1, 7, 'k', 1)", &[])
+        .await
+        .unwrap();
+    let comp_upd = h
+        .engine
+        .execute_statement(
+            &s,
+            "INSERT INTO comp VALUES (9, 7, 'k', 42)
+             ON CONFLICT (code, tenant) DO UPDATE SET v = EXCLUDED.v
+             RETURNING id, tenant, code, v",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        comp_upd.rows[0].values,
+        vec![
+            RdbValue::Int4(1),
+            RdbValue::Int4(7),
+            RdbValue::Text("k".into()),
+            RdbValue::Int4(42),
+        ]
+    );
+    let comp_pk_err = h
+        .engine
+        .execute_statement(
+            &s,
+            "INSERT INTO comp VALUES (1, 7, 'other', 99)
+             ON CONFLICT (tenant, code) DO UPDATE SET v = EXCLUDED.v",
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(comp_pk_err.code, RdbErrorCode::UniqueViolation);
+    assert_eq!(comp_pk_err.sqlstate(), "23505");
+    let comp_check = h
+        .engine
+        .execute_statement(&s, "SELECT id, tenant, code, v FROM comp WHERE id = 1", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        comp_check.rows[0].values,
+        vec![
+            RdbValue::Int4(1),
+            RdbValue::Int4(7),
+            RdbValue::Text("k".into()),
+            RdbValue::Int4(42),
+        ]
+    );
+}
