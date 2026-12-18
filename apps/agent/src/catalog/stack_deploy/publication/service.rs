@@ -227,10 +227,23 @@ impl ServiceOwner for Owners {
         let clock = self.registry.0.router.decision_clock.as_ref();
         let is_iam_publish =
             matches!(c.kind, Kind::IamRole | Kind::IamPolicy) && c.action != Action::Recover;
+        let is_table_create = c.kind == Kind::Table
+            && c.action == Action::Create
+            && !is_platform_table_name(&c.name)
+            && matches!(
+                (&scope.principal, &request.effect),
+                (
+                    Caller::Gateway { account, .. },
+                    Effect::CreateTable { spec, .. }
+                ) if spec.name == c.name
+                    && spec.ownership == contracts::table::TableOwnership::user(*account)
+                    && spec.validate().is_ok()
+            );
+        let allow_second_boundary = is_iam_publish || is_table_create;
         let pre_admit_second_boundary = match scope.guards.check_deadline(clock) {
             Ok(()) => false,
             Err(_)
-                if is_iam_publish
+                if allow_second_boundary
                     && scope
                         .guards
                         .is_sole_second_boundary_expiry(clock.now_ms(), c.lease.expires_at_ms) =>
@@ -289,7 +302,7 @@ impl ServiceOwner for Owners {
             return Err(Error::Unauthorized);
         }
         if let Err(err) = scope.guards.check_deadline(clock) {
-            if is_iam_publish
+            if allow_second_boundary
                 && prior.is_none()
                 && scope
                     .guards
@@ -524,7 +537,13 @@ impl ServiceOwner for Owners {
                     return Ok(ServiceReply::Published(prior.0));
                 }
                 let (plan, placement) = svc.plan_table(plan)?;
-                svc.publish_table(&scope, &lease, intent, plan, placement)?
+                match svc.publish_table(&scope, &lease, intent, plan, placement) {
+                    Ok(id) => id,
+                    Err(super::PublicationFailure::SecondBoundaryExpired) if is_table_create => {
+                        return Ok(ServiceReply::SecondBoundaryExpired);
+                    }
+                    Err(failure) => return Err(failure.into()),
+                }
             }
             _ => return Err(Error::Unauthorized),
         };
