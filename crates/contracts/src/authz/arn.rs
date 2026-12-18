@@ -529,6 +529,31 @@ pub(super) fn match_arn_header(
         && account_matches(pat_sections[4], cand_sections[4], allow_wildcards)
 }
 
+/// Conservative partition-section match for an ARN pattern (`*`, `?`, `${...}`, `aws`/`gamja`).
+pub fn arn_partition_may_match(pat: &str) -> bool {
+    pat.contains("${")
+        || partition_matches(pat, "gamja", true)
+        || partition_matches(pat, "aws", true)
+}
+
+/// Conservative service-section match for an ARN pattern (`*`, `?`, `${...}`, aliases, case-insensitive).
+pub fn arn_service_may_match(pat: &str, canonical_target: &str) -> bool {
+    pat.contains("${") || service_matches(&pat.to_ascii_lowercase(), canonical_target, true)
+}
+
+/// Conservative 5-section ARN header overlap check (`arn:partition:service:region:account`),
+/// treating unresolved `${...}` policy variables in any section as potentially matching.
+pub fn arn_header_may_match(pat_sections: [&str; 5], cand_sections: [&str; 5]) -> bool {
+    pat_sections[0] == "arn"
+        && cand_sections[0] == "arn"
+        && arn_partition_may_match(pat_sections[1])
+        && arn_service_may_match(pat_sections[2], cand_sections[2])
+        && (pat_sections[3].contains("${")
+            || section_matches(pat_sections[3], cand_sections[3], true))
+        && (pat_sections[4].contains("${")
+            || account_matches(pat_sections[4], cand_sections[4], true))
+}
+
 /// Match an ARN pattern against a candidate ARN with dual `aws`/`gamja` partition,
 /// `000000000000`/`root` namespace, and canonical service-alias normalization.
 ///
