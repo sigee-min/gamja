@@ -1418,8 +1418,18 @@ if kubectl -n "${PREVIEW_NS}" get gamjapreview/pr-preview >/dev/null 2>&1; then
   exit 1
 fi
 
-if "${GAMJA_CLI}" stack status -f "${REPO_DIR}/gamja.toml" --target "branch/pr-${PR_NUM}" >/dev/null 2>&1; then
-  echo "branch/pr-${PR_NUM} deployment record still exists in stack registry" >&2
+PR_STATUS_JSON="$("${GAMJA_CLI}" stack status -f "${REPO_DIR}/gamja.toml" --target "branch/pr-${PR_NUM}")"
+if ! printf '%s\n' "${PR_STATUS_JSON}" | jq -e '
+  .summary.generation == 0
+  and .summary.manager == null
+  and .summary.spec_digest == ""
+  and .summary.applied_digest == ""
+  and .summary.state == "Idle"
+  and .inventory == []
+  and .pending == 0
+  and .lastAppliedDigest == ""
+' >/dev/null; then
+  echo "branch/pr-${PR_NUM} deployment record still exists in stack registry: ${PR_STATUS_JSON}" >&2
   exit 1
 fi
 
