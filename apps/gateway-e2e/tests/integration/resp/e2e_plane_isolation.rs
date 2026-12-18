@@ -190,22 +190,8 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
     stack.create_cluster("iso", "default");
     stack.sync_all_pods_authz();
 
-    let token = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: "default",
-        region: "us-east-1",
-        service: "kvstore",
-        user: "u",
-        access_key: &ak,
-        secret_key: &sk,
-        session_token: None,
-        epoch_secs: now_secs(),
-        expires_secs: 600,
-    });
-    let mut resp_client = stack.connect_pod_a_tls().await;
-    assert_eq!(
-        resp_client.cmd(&["AUTH", "u", &token]).await,
-        RespValue::ok()
-    );
+    let (token, mut resp_client) = auth_default_resp_client(&stack, &ak, &sk).await;
+    let _ = &token;
 
     let plane = Arc::clone(stack.pod_a.plane());
 
@@ -633,22 +619,8 @@ async fn blocking_worker_isolation_between_control_and_data_planes() {
     stack.create_cluster("wrk", "default");
     stack.sync_all_pods_authz();
 
-    let token = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: "default",
-        region: "us-east-1",
-        service: "kvstore",
-        user: "u",
-        access_key: &ak,
-        secret_key: &sk,
-        session_token: None,
-        epoch_secs: now_secs(),
-        expires_secs: 600,
-    });
-    let mut resp_client = stack.connect_pod_a_tls().await;
-    assert_eq!(
-        resp_client.cmd(&["AUTH", "u", &token]).await,
-        RespValue::ok()
-    );
+    let (token, mut resp_client) = auth_default_resp_client(&stack, &ak, &sk).await;
+    let _ = &token;
 
     let channel = "publish-worker-isolation";
     let mut local_sub = stack.connect_pod_a_tls().await;
@@ -1089,4 +1061,31 @@ async fn shutdown_waits_for_inflight_blocking_work_and_reports_drain_timeout() {
         drop(stack.id_pool);
         stack.agent.shutdown().unwrap();
     }
+}
+
+async fn auth_default_resp_client(
+    stack: &LiveKvStoreStack,
+    ak: &str,
+    sk: &str,
+) -> (
+    String,
+    super::common::RespTestClient<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+) {
+    let token = generate_kvstore_auth_token(&PresignTokenParams {
+        host_port: "default",
+        region: "us-east-1",
+        service: "kvstore",
+        user: "u",
+        access_key: ak,
+        secret_key: sk,
+        session_token: None,
+        epoch_secs: now_secs(),
+        expires_secs: 600,
+    });
+    let mut resp_client = stack.connect_pod_a_tls().await;
+    assert_eq!(
+        resp_client.cmd(&["AUTH", "u", &token]).await,
+        RespValue::ok()
+    );
+    (token, resp_client)
 }

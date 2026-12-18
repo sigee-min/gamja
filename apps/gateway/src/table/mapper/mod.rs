@@ -328,11 +328,12 @@ pub(crate) fn decode_update_table(
     ))
 }
 
-pub(super) fn handle_describe_table(
+fn resolve_pinned_user_table(
     body: &Value,
     control: &dyn TableControlPlane,
     executor: &dyn PartitionExecutor,
-) -> Result<Value, DynamoError> {
+    check_schema_platform: bool,
+) -> Result<(String, DescribeTableReply), DynamoError> {
     let name = require_table_name(body)?;
     if contracts::table::is_platform_table_name(name) {
         return Err(DynamoError::access_denied(format!(
@@ -341,12 +342,21 @@ pub(super) fn handle_describe_table(
     }
     let pinned = executor.resolve_schema(name)?;
     let reply = control.describe_table(name)?;
-    if reply.schema.is_platform_managed() {
+    if check_schema_platform && reply.schema.is_platform_managed() {
         return Err(DynamoError::access_denied(format!(
             "access to platform-managed table '{name}' is forbidden"
         )));
     }
     verify_pinned_target_matches(&pinned, &reply.schema)?;
+    Ok((name.to_owned(), reply))
+}
+
+pub(super) fn handle_describe_table(
+    body: &Value,
+    control: &dyn TableControlPlane,
+    executor: &dyn PartitionExecutor,
+) -> Result<Value, DynamoError> {
+    let (_, reply) = resolve_pinned_user_table(body, control, executor, true)?;
     Ok(serde_json::json!({
         "GamjaIncarnation":reply.schema.physical_identity(), "GamjaRevision":reply.schema.schema_version,
         "Table": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE", control.region())
@@ -388,16 +398,8 @@ pub(super) fn handle_delete_table(
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let name = require_table_name(body)?;
-    if contracts::table::is_platform_table_name(name) {
-        return Err(DynamoError::access_denied(format!(
-            "access to platform-managed table '{name}' is forbidden"
-        )));
-    }
-    let pinned = executor.resolve_schema(name)?;
-    let current = control.describe_table(name)?;
-    verify_pinned_target_matches(&pinned, &current.schema)?;
-    let reply = control.delete_table(name)?;
+    let (name, _) = resolve_pinned_user_table(body, control, executor, false)?;
+    let reply = control.delete_table(&name)?;
     admission.invalidate(reply.table_id);
     Ok(serde_json::json!({
         "TableDescription": {

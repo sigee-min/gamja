@@ -36,7 +36,7 @@ use std::{
 use tokio::{
     io::AsyncWriteExt,
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, watch},
+    sync::watch,
     time::Instant,
 };
 
@@ -109,7 +109,7 @@ pub async fn serve_pgwire(
     server: Arc<PgWireServer>,
     max_connections: usize,
     drain_timeout: Duration,
-    mut stopping: watch::Receiver<bool>,
+    stopping: watch::Receiver<bool>,
 ) -> Result<()> {
     if *stopping.borrow() {
         return Ok(());
@@ -119,45 +119,19 @@ pub async fn serve_pgwire(
             "direct pgwire mode is restricted to loopback; use edge_mtls".into(),
         ));
     }
-    let max_conns = max_connections.max(1);
-    let conn_limit = Arc::new(Semaphore::new(max_conns));
-    let mut conns = tokio::task::JoinSet::new();
-
-    loop {
-        tokio::select! {
-            biased;
-            res = stopping.changed() => {
-                if res.is_err() || *stopping.borrow() {
-                    break;
-                }
+    let _ = crate::serve_tcp_listener(
+        listener,
+        server,
+        max_connections,
+        drain_timeout,
+        stopping,
+        |stream, srv, mut conn_stop| async move {
+            tokio::select! {
+                _ = handle_connection(stream, srv) => {}
+                _ = transport::wait_for_shutdown_signal(&mut conn_stop) => {}
             }
-            Some(_) = conns.join_next(), if !conns.is_empty() => {}
-            (stream, _) = streaming::net::accept_resilient(&listener), if conns.len() < max_conns => {
-                if *stopping.borrow() {
-                    drop(stream);
-                    break;
-                }
-                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
-                    drop(stream);
-                    continue;
-                };
-                let srv = Arc::clone(&server);
-                let mut conn_stop = stopping.clone();
-                conns.spawn(async move {
-                    let _permit = permit;
-                    let _ = stream.set_nodelay(true);
-                    tokio::select! {
-                        _ = handle_connection(stream, srv) => {}
-                        _ = transport::wait_for_shutdown_signal(&mut conn_stop) => {}
-                    }
-                });
-            }
-        }
-    }
-
-    let _ = tokio::time::timeout(drain_timeout, async {
-        while conns.join_next().await.is_some() {}
-    })
+        },
+    )
     .await;
     Ok(())
 }

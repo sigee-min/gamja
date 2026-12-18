@@ -418,15 +418,7 @@ async fn signed_stack_create_table_reauthorizes_once_and_rejects_ineligible_case
         body,
     };
     let arn = format!("arn:gamja:dynamodb:{REGION}:acme:table/preview-orders");
-    let raw = gw
-        .publish_stack(
-            req,
-            AuthzRequest::new("dynamodb:CreateTable", &arn),
-            Effect::CreateTable {
-                spec: Box::new(user_table_spec("preview-orders")),
-                partitions: 1,
-            },
-        )
+    let raw = publish_create_table(&gw, req, &arn)
         .await
         .expect("sole second-boundary expiry must reauthorize once and publish");
     let reply: ServiceReply = stack_rpc::decode(&raw).unwrap();
@@ -460,23 +452,19 @@ async fn signed_stack_create_table_reauthorizes_once_and_rejects_ineligible_case
         body,
     );
     let headers2 = sign_stack_request("dynamodb", &expiring_key, &ctx2, body);
-    let err = gw
-        .publish_stack(
-            SigV4Request {
-                method: "POST",
-                path: "/",
-                query: "",
-                headers: &headers2,
-                body,
-            },
-            AuthzRequest::new("dynamodb:CreateTable", &arn),
-            Effect::CreateTable {
-                spec: Box::new(user_table_spec("preview-orders")),
-                partitions: 1,
-            },
-        )
-        .await
-        .unwrap_err();
+    let err = publish_create_table(
+        &gw,
+        SigV4Request {
+            method: "POST",
+            path: "/",
+            query: "",
+            headers: &headers2,
+            body,
+        },
+        &arn,
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, Error::Unauthorized), "got {err:?}");
     assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
     assert_eq!(owner.committed.load(Ordering::SeqCst), 0);
@@ -532,23 +520,19 @@ async fn signed_stack_create_table_reauthorizes_once_and_rejects_ineligible_case
     *owner.on_first_expire.lock() = Some(Box::new(move || {
         tied_clock.advance_ms(1);
     }));
-    let err = tied_gw
-        .publish_stack(
-            SigV4Request {
-                method: "POST",
-                path: "/",
-                query: "",
-                headers: &headers2b,
-                body,
-            },
-            AuthzRequest::new("dynamodb:CreateTable", &arn),
-            Effect::CreateTable {
-                spec: Box::new(user_table_spec("preview-orders")),
-                partitions: 1,
-            },
-        )
-        .await
-        .unwrap_err();
+    let err = publish_create_table(
+        &tied_gw,
+        SigV4Request {
+            method: "POST",
+            path: "/",
+            query: "",
+            headers: &headers2b,
+            body,
+        },
+        &arn,
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, Error::Unauthorized), "got {err:?}");
     assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
     assert_eq!(owner.committed.load(Ordering::SeqCst), 0);
@@ -561,50 +545,20 @@ async fn signed_stack_create_table_reauthorizes_once_and_rejects_ineligible_case
 
     // 3. Second SecondBoundaryExpired fails closed after at most 2 attempts (never leaked).
     reset(OwnerMode::AlwaysExpireSecondBoundary);
-    let err = gw
-        .publish_stack(
-            req,
-            AuthzRequest::new("dynamodb:CreateTable", &arn),
-            Effect::CreateTable {
-                spec: Box::new(user_table_spec("preview-orders")),
-                partitions: 1,
-            },
-        )
-        .await
-        .unwrap_err();
+    let err = publish_create_table(&gw, req, &arn).await.unwrap_err();
     assert!(matches!(err, Error::Unauthorized), "got {err:?}");
     assert_eq!(owner.calls.load(Ordering::SeqCst), 2);
     assert_eq!(owner.committed.load(Ordering::SeqCst), 0);
 
     // 4. Unknown outcome never retries and preserves OutcomeUnknown.
     reset(OwnerMode::OutcomeUnknown);
-    let err = gw
-        .publish_stack(
-            req,
-            AuthzRequest::new("dynamodb:CreateTable", &arn),
-            Effect::CreateTable {
-                spec: Box::new(user_table_spec("preview-orders")),
-                partitions: 1,
-            },
-        )
-        .await
-        .unwrap_err();
+    let err = publish_create_table(&gw, req, &arn).await.unwrap_err();
     assert!(matches!(err, Error::OutcomeUnknown(_)), "got {err:?}");
     assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
 
     // 5. Generic Unauthorized never retries.
     reset(OwnerMode::GenericUnauthorized);
-    let err = gw
-        .publish_stack(
-            req,
-            AuthzRequest::new("dynamodb:CreateTable", &arn),
-            Effect::CreateTable {
-                spec: Box::new(user_table_spec("preview-orders")),
-                partitions: 1,
-            },
-        )
-        .await
-        .unwrap_err();
+    let err = publish_create_table(&gw, req, &arn).await.unwrap_err();
     assert!(matches!(err, Error::Unauthorized), "got {err:?}");
     assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
 
@@ -698,21 +652,27 @@ async fn signed_stack_create_table_reauthorizes_once_and_rejects_ineligible_case
             )
             .unwrap();
     }));
-    let err = gw
-        .publish_stack(
-            req,
-            AuthzRequest::new("dynamodb:CreateTable", &arn),
-            Effect::CreateTable {
-                spec: Box::new(user_table_spec("preview-orders")),
-                partitions: 1,
-            },
-        )
-        .await
-        .unwrap_err();
+    let err = publish_create_table(&gw, req, &arn).await.unwrap_err();
     assert!(matches!(err, Error::Unauthorized), "got {err:?}");
     assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
     assert_eq!(owner.committed.load(Ordering::SeqCst), 0);
 
     server.shutdown().unwrap();
     authority.quiesce(Duration::from_secs(2)).await.unwrap();
+}
+
+async fn publish_create_table(
+    gw: &GatewaySigV4Authorizer,
+    req: SigV4Request<'_>,
+    arn: &str,
+) -> Result<Vec<u8>, Error> {
+    gw.publish_stack(
+        req,
+        AuthzRequest::new("dynamodb:CreateTable", arn),
+        Effect::CreateTable {
+            spec: Box::new(user_table_spec("preview-orders")),
+            partitions: 1,
+        },
+    )
+    .await
 }

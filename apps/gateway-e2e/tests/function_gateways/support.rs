@@ -3,17 +3,16 @@ pub use crate::base_support::{
     assert_status, json_body, zip, zip_bytes,
 };
 
-use crate::base_support::{Fixture as BaseFixture, FixtureHooks, PASSWORD};
+use crate::base_support::{Fixture as BaseFixture, FixtureHooks};
 use auth::{
     Authority,
-    authz::{ActorAuthority, UpsertNamespaceInput, UpsertResourcePolicyInput, UpsertRoleInput},
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertResourcePolicyInput},
     sigv4::{SigV4Credentials, sha256_hex, sign_v4},
-    static_key::{CreateStaticKeyRequest, StaticKeyCreated},
+    static_key::StaticKeyCreated,
 };
 use bytes::Bytes;
 use contracts::{
     ObjectService, QuarantineSet,
-    authz::LAMBDA_SERVICE_PRINCIPAL,
     headers::amz,
     sqs::{CreateQueueReq, ExecutionAdmission, SqsPort},
     table::PlatformTableClient,
@@ -63,7 +62,7 @@ use std::{
 use table::engine::TableEngine;
 use tempfile::TempDir;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::{Notify, oneshot, watch},
     task::JoinHandle,
@@ -1122,60 +1121,14 @@ async fn admin_s3_key_in_namespace(authority: &Authority, namespace: &str) -> St
         {"Effect":"Allow","Action":"s3:*","Resource":"*"}
     ]})
     .to_string();
-    let role_arn = if namespace != "root" {
-        let root = ActorAuthority::root();
-        authority
-            .authz_store()
-            .upsert_role(
-                &root,
-                UpsertRoleInput {
-                    namespace: namespace.into(),
-                    name: "s3-seed".into(),
-                    description: None,
-                    trust_policy_json: json!({
-                        "Version":"2012-10-17",
-                        "Statement":[{
-                            "Effect":"Allow",
-                            "Principal":{"Service":LAMBDA_SERVICE_PRINCIPAL},
-                            "Action":"sts:AssumeRole",
-                        }]
-                    })
-                    .to_string(),
-                    attached_policies: vec![],
-                    inline_policy_json: Some(policy_json.clone()),
-                    permission_boundary: None,
-                    max_session_secs: 3600,
-                    allow_console_admin: false,
-                    enabled: true,
-                },
-            )
-            .unwrap();
-        Some(format!("arn:gamja:iam::{namespace}:role/s3-seed"))
-    } else {
-        None
-    };
-    let session = authority
-        .local_login(
-            std::net::Ipv4Addr::LOCALHOST.into(),
-            "admin",
-            PASSWORD.to_owned().into(),
-        )
-        .await
-        .unwrap();
-    authority
-        .create_static_key(
-            &session.cookie,
-            &session.csrf_token,
-            CreateStaticKeyRequest {
-                name: format!("s3-admin-seed-{namespace}"),
-                namespace: None,
-                role_arn,
-                policy_json: Some(policy_json),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
+    crate::base_support::create_namespaced_static_key(
+        authority,
+        namespace,
+        "s3-seed",
+        &format!("s3-admin-seed-{namespace}"),
+        policy_json,
+    )
+    .await
 }
 
 pub async fn begin_body(
@@ -1184,48 +1137,11 @@ pub async fn begin_body(
     path: &str,
     length: Option<usize>,
 ) -> BufReader<TcpStream> {
-    let mut stream = TcpStream::connect(fixture.addr()).await.unwrap();
-    let mut head = format!(
-        "{} {path} HTTP/1.1\r\nHost: {}\r\nExpect: 100-continue\r\n",
-        request.method,
-        fixture.addr()
-    );
-    if let Some(length) = length {
-        head.push_str(&format!("Content-Length: {length}\r\n"));
-    } else {
-        head.push_str("Transfer-Encoding: chunked\r\n");
-    }
-    for (name, value) in &request.headers {
-        if name != http::header::HOST {
-            head.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
-        }
-    }
-    head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).await.unwrap();
-    BufReader::new(stream)
+    crate::base_support::begin_raw_body(fixture.addr(), request, path, length).await
 }
 
 pub async fn read_head(stream: &mut BufReader<TcpStream>) -> (String, http::HeaderMap) {
-    timeout(Duration::from_secs(3), async {
-        let mut status = String::new();
-        assert_ne!(stream.read_line(&mut status).await.unwrap(), 0);
-        let mut headers = http::HeaderMap::new();
-        loop {
-            let mut line = String::new();
-            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-            if line == "\r\n" {
-                break;
-            }
-            let (name, value) = line.split_once(':').unwrap();
-            headers.insert(
-                http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
-                http::HeaderValue::from_str(value.trim()).unwrap(),
-            );
-        }
-        (status, headers)
-    })
-    .await
-    .unwrap()
+    crate::base_support::read_raw_head(stream).await
 }
 
 /// Raw TCP fault injector advertising `Content-Length: declared_len` without sending the body.

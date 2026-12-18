@@ -270,48 +270,15 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
         .len();
     assert_eq!(intent_cnt, 1);
     assert_eq!(srv.part("retry", &rid, 1, body, &[]).await.status, 200);
-    let ctl = |t: &PlatformTableClient| {
-        let keys: Vec<TableKey> = (0..64)
-            .map(|s| TableKey {
-                pk: KeyScalar::String(format!("quota#{s:02}")),
-                sk: Some(KeyScalar::String("counters".to_owned())),
-            })
-            .collect();
-        let resp = t
-            .tables()
-            .batch_get(&contracts::table::BatchGetReq {
-                page_bytes: None,
-                tables: vec![contracts::table::BatchGetTableKeys {
-                    table_id: mp_tid,
-                    keys,
-                    projection_expr: None,
-                    expr_attr_names: BTreeMap::new(),
-                    consistent_read: true,
-                }],
-            })
-            .unwrap();
-        let (mut bytes, mut slots) = (0u64, 0u64);
-        for entry in resp.tables {
-            for item in entry.items {
-                if let Some(AttributeValue::N(n)) = item.get("bytes") {
-                    bytes += n.parse::<u64>().unwrap();
-                }
-                if let Some(AttributeValue::N(n)) = item.get("slots") {
-                    slots += n.parse::<u64>().unwrap();
-                }
-            }
-        }
-        (Some(bytes), Some(slots))
-    };
     assert_eq!(
-        ctl(&recs),
+        sum_multipart_quota(&recs, mp_tid),
         (Some(64 * 1024 + 4096 + body.len() as u64), Some(1))
     );
     assert_eq!(
         srv.del(&format!("/test-bucket/retry?uploadId={rid}")).await,
         204
     );
-    assert_eq!(ctl(&recs), (Some(0), Some(0)));
+    assert_eq!(sum_multipart_quota(&recs, mp_tid), (Some(0), Some(0)));
 
     // 2. Ordered paged upload listing via raw index.
     let mut ids = Vec::new();
@@ -392,57 +359,10 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
         .clone();
     let mp_tid = recs.ensure_table(&s3_multipart_spec()).unwrap();
     let uploads_tid = recs.ensure_table(&s3_uploads_spec()).unwrap();
-    let ctl = |t: &PlatformTableClient| {
-        let keys: Vec<TableKey> = (0..64)
-            .map(|s| TableKey {
-                pk: KeyScalar::String(format!("quota#{s:02}")),
-                sk: Some(KeyScalar::String("counters".to_owned())),
-            })
-            .collect();
-        let resp = t
-            .tables()
-            .batch_get(&contracts::table::BatchGetReq {
-                page_bytes: None,
-                tables: vec![contracts::table::BatchGetTableKeys {
-                    table_id: mp_tid,
-                    keys,
-                    projection_expr: None,
-                    expr_attr_names: BTreeMap::new(),
-                    consistent_read: true,
-                }],
-            })
-            .unwrap();
-        let (mut bytes, mut slots) = (0u64, 0u64);
-        for entry in resp.tables {
-            for item in entry.items {
-                if let Some(AttributeValue::N(n)) = item.get("bytes") {
-                    bytes += n.parse::<u64>().unwrap();
-                }
-                if let Some(AttributeValue::N(n)) = item.get("slots") {
-                    slots += n.parse::<u64>().unwrap();
-                }
-            }
-        }
-        (Some(bytes), Some(slots))
-    };
     let rep = srv.done_mpu("raw-multi", &id, &xml, &ck_h).await;
     assert!(rep.status == 200 && rep.tag("ETag") == done.tag("ETag"));
 
-    let mut uitem = recs
-        .tables()
-        .get_item(&GetItemReq {
-            table_id: uploads_tid,
-            key: TableKey {
-                pk: KeyScalar::String(id.clone()),
-                sk: None,
-            },
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })
-        .unwrap()
-        .item
-        .unwrap();
+    let mut uitem = get_upload_item(&recs, uploads_tid, &id).unwrap();
     let old_val = match uitem.get("val").unwrap() {
         AttributeValue::B(b) => b.clone(),
         _ => unreachable!(),
@@ -504,21 +424,8 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
         .unwrap();
     srv.gateway.uploads().cleanup().await.unwrap();
     assert!(
-        recs.tables()
-            .get_item(&GetItemReq {
-                table_id: uploads_tid,
-                key: TableKey {
-                    pk: KeyScalar::String(id.clone()),
-                    sk: None,
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })
-            .unwrap()
-            .item
-            .is_none()
-            && ctl(&recs) == (Some(0), Some(0))
+        get_upload_item(&recs, uploads_tid, &id).is_none()
+            && sum_multipart_quota(&recs, mp_tid) == (Some(0), Some(0))
     );
     assert_eq!(
         srv.get("/test-bucket/raw-multi").await.body.len(),
@@ -996,4 +903,61 @@ async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
             .await
             .is_err()
     );
+}
+
+fn sum_multipart_quota(
+    t: &PlatformTableClient,
+    mp_tid: contracts::table::TableId,
+) -> (Option<u64>, Option<u64>) {
+    let keys: Vec<TableKey> = (0..64)
+        .map(|s| TableKey {
+            pk: KeyScalar::String(format!("quota#{s:02}")),
+            sk: Some(KeyScalar::String("counters".to_owned())),
+        })
+        .collect();
+    let resp = t
+        .tables()
+        .batch_get(&contracts::table::BatchGetReq {
+            page_bytes: None,
+            tables: vec![contracts::table::BatchGetTableKeys {
+                table_id: mp_tid,
+                keys,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: true,
+            }],
+        })
+        .unwrap();
+    let (mut bytes, mut slots) = (0u64, 0u64);
+    for entry in resp.tables {
+        for item in entry.items {
+            if let Some(AttributeValue::N(n)) = item.get("bytes") {
+                bytes += n.parse::<u64>().unwrap();
+            }
+            if let Some(AttributeValue::N(n)) = item.get("slots") {
+                slots += n.parse::<u64>().unwrap();
+            }
+        }
+    }
+    (Some(bytes), Some(slots))
+}
+
+fn get_upload_item(
+    t: &PlatformTableClient,
+    uploads_tid: contracts::table::TableId,
+    id: &str,
+) -> Option<BTreeMap<String, AttributeValue>> {
+    t.tables()
+        .get_item(&GetItemReq {
+            table_id: uploads_tid,
+            key: TableKey {
+                pk: KeyScalar::String(id.to_owned()),
+                sk: None,
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .unwrap()
+        .item
 }

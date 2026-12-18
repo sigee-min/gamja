@@ -76,19 +76,7 @@ impl BackendBuf {
     pub fn reset_for_fatal_error(&mut self, err: &RdbError) {
         self.buf.clear();
         self.overflowed = false;
-        self.write_frame_unbounded(b'E', |b| {
-            write_err_field(b, b'S', "ERROR");
-            write_err_field(b, b'V', "ERROR");
-            write_err_field(b, b'C', err.sqlstate());
-            write_err_field(b, b'M', &err.message);
-            if let Some(detail) = &err.detail {
-                write_err_field(b, b'D', detail);
-            }
-            if let Some(hint) = &err.hint {
-                write_err_field(b, b'H', hint);
-            }
-            b.put_u8(0);
-        });
+        self.write_frame_unbounded(b'E', |b| write_error_fields(b, err));
     }
 
     pub async fn flush_to<W: AsyncWrite + Unpin>(&mut self, w: &mut W) -> RdbResult<()> {
@@ -341,20 +329,22 @@ impl BackendBuf {
                 None => Some(n),
             })
             .and_then(|n| n.checked_add(1));
-        self.write_frame(b'E', len, |b| {
-            write_err_field(b, b'S', "ERROR");
-            write_err_field(b, b'V', "ERROR");
-            write_err_field(b, b'C', err.sqlstate());
-            write_err_field(b, b'M', &err.message);
-            if let Some(detail) = &err.detail {
-                write_err_field(b, b'D', detail);
-            }
-            if let Some(hint) = &err.hint {
-                write_err_field(b, b'H', hint);
-            }
-            b.put_u8(0);
-        });
+        self.write_frame(b'E', len, |b| write_error_fields(b, err));
     }
+}
+
+fn write_error_fields(b: &mut BytesMut, err: &RdbError) {
+    write_err_field(b, b'S', "ERROR");
+    write_err_field(b, b'V', "ERROR");
+    write_err_field(b, b'C', err.sqlstate());
+    write_err_field(b, b'M', &err.message);
+    if let Some(detail) = &err.detail {
+        write_err_field(b, b'D', detail);
+    }
+    if let Some(hint) = &err.hint {
+        write_err_field(b, b'H', hint);
+    }
+    b.put_u8(0);
 }
 
 fn err_field_len(val: &str) -> Option<usize> {

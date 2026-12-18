@@ -284,15 +284,7 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         max_item_bytes: None,
         validate_items: no_item_size_check,
         leading_keys: leading_keys::no_leading_keys,
-        dispatch: |ctx, body| {
-            let sctx = ctx.streams.ok_or_else(|| {
-                DynamoError::new(
-                    DynamoErrorCode::InternalServerError,
-                    "streams dispatch context unavailable",
-                )
-            })?;
-            handle_list_streams(body, ctx.control, ctx.executor, sctx)
-        },
+        dispatch: |ctx, body| dispatch_stream(ctx, body, handle_list_streams),
     },
     TableOpSpec {
         op: TargetOp::DescribeStream,
@@ -303,15 +295,7 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         max_item_bytes: None,
         validate_items: no_item_size_check,
         leading_keys: leading_keys::no_leading_keys,
-        dispatch: |ctx, body| {
-            let sctx = ctx.streams.ok_or_else(|| {
-                DynamoError::new(
-                    DynamoErrorCode::InternalServerError,
-                    "streams dispatch context unavailable",
-                )
-            })?;
-            handle_describe_stream(body, ctx.control, ctx.executor, sctx)
-        },
+        dispatch: |ctx, body| dispatch_stream(ctx, body, handle_describe_stream),
     },
     TableOpSpec {
         op: TargetOp::GetShardIterator,
@@ -322,15 +306,7 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         max_item_bytes: None,
         validate_items: no_item_size_check,
         leading_keys: leading_keys::no_leading_keys,
-        dispatch: |ctx, body| {
-            let sctx = ctx.streams.ok_or_else(|| {
-                DynamoError::new(
-                    DynamoErrorCode::InternalServerError,
-                    "streams dispatch context unavailable",
-                )
-            })?;
-            handle_get_shard_iterator(body, ctx.control, ctx.executor, sctx)
-        },
+        dispatch: |ctx, body| dispatch_stream(ctx, body, handle_get_shard_iterator),
     },
     TableOpSpec {
         op: TargetOp::GetRecords,
@@ -341,17 +317,30 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         max_item_bytes: None,
         validate_items: no_item_size_check,
         leading_keys: leading_keys::no_leading_keys,
-        dispatch: |ctx, body| {
-            let sctx = ctx.streams.ok_or_else(|| {
-                DynamoError::new(
-                    DynamoErrorCode::InternalServerError,
-                    "streams dispatch context unavailable",
-                )
-            })?;
-            handle_get_records(body, ctx.control, ctx.executor, sctx)
-        },
+        dispatch: |ctx, body| dispatch_stream(ctx, body, handle_get_records),
     },
 ];
+
+type StreamHandler = fn(
+    &Value,
+    &dyn super::TableControlPlane,
+    &dyn crate::table::coordinator_2pc::PartitionExecutor,
+    &crate::table::streams::StreamDispatchContext<'_>,
+) -> Result<Value, DynamoError>;
+
+fn dispatch_stream(
+    ctx: &super::DispatchContext<'_>,
+    body: &Value,
+    handler: StreamHandler,
+) -> Result<Value, DynamoError> {
+    let sctx = ctx.streams.ok_or_else(|| {
+        DynamoError::new(
+            DynamoErrorCode::InternalServerError,
+            "streams dispatch context unavailable",
+        )
+    })?;
+    handler(body, ctx.control, ctx.executor, sctx)
+}
 
 const _: () = {
     assert!(TABLE_OP_SPECS.len() == TargetOp::COUNT);

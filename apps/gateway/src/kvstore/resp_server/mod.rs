@@ -26,7 +26,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, watch},
+    sync::watch,
     time::timeout,
 };
 
@@ -137,7 +137,7 @@ pub async fn serve_resp(
     server: Arc<RespServer>,
     max_connections: usize,
     drain_timeout: Duration,
-    mut stopping: watch::Receiver<bool>,
+    stopping: watch::Receiver<bool>,
 ) -> Result<()> {
     if *stopping.borrow() {
         return Ok(());
@@ -147,47 +147,16 @@ pub async fn serve_resp(
             "direct kvstore mode is restricted to loopback; use server_tls or edge_mtls".into(),
         ));
     }
-
-    let max_conns = max_connections.max(1);
-    let conn_limit = Arc::new(Semaphore::new(max_conns));
-    let mut conns = tokio::task::JoinSet::new();
-
-    loop {
-        tokio::select! {
-            biased;
-            res = stopping.changed() => {
-                if res.is_err() || *stopping.borrow() {
-                    break;
-                }
-            }
-            Some(_) = conns.join_next(), if !conns.is_empty() => {}
-            (stream, _) = streaming::net::accept_resilient(&listener), if conns.len() < max_conns => {
-                if *stopping.borrow() {
-                    drop(stream);
-                    break;
-                }
-                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
-                    drop(stream);
-                    continue;
-                };
-                let srv = Arc::clone(&server);
-                let conn_stop = stopping.clone();
-                conns.spawn(async move {
-                    let _permit = permit;
-                    let _ = stream.set_nodelay(true);
-                    handle_connection(stream, srv, conn_stop).await;
-                });
-            }
-        }
-    }
-
-    if tokio::time::timeout(drain_timeout, async {
-        while conns.join_next().await.is_some() {}
-    })
+    if !crate::serve_tcp_listener(
+        listener,
+        server,
+        max_connections,
+        drain_timeout,
+        stopping,
+        handle_connection,
+    )
     .await
-    .is_err()
     {
-        drop(conns);
         return Err(Error::ResourceExhausted(
             "RESP listener exceeded drain deadline".into(),
         ));
