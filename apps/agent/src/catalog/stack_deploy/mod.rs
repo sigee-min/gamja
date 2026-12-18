@@ -16,7 +16,7 @@ use contracts::{
         TableName, TablePort,
         platform_specs::{
             STACK_REGISTRY_TABLE, auth_policies_spec, auth_resource_policies_spec,
-            shield_quarantine_spec, stack_registry_spec,
+            shield_quarantine_spec, stack_registry_spec, tx_decisions_spec,
         },
     },
 };
@@ -41,14 +41,18 @@ fn token() -> Result<String> {
     Ok(Ulid::try_new().map_err(storage)?.to_string())
 }
 
-fn bootstrap_specs() -> [EnsurePlatformTableSpec; 4] {
+fn bootstrap_specs() -> [EnsurePlatformTableSpec; 5] {
     // Keep stack_registry last so a crash mid-bootstrap leaves stack_registry
     // absent and retries idempotently; once stack_registry exists, subsequent
     // starts validate read-only and never recreate a missing guard table.
+    // Provision tx_decisions here as well so the first stack table publication
+    // does not lazily allocate a platform partition id between plan_table and
+    // controller Prepare (which would advance next_partition_id and abort 2PC).
     [
         auth_policies_spec(),
         auth_resource_policies_spec(),
         shield_quarantine_spec(),
+        tx_decisions_spec(),
         stack_registry_spec(),
     ]
 }
