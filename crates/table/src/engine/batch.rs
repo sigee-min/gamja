@@ -3,12 +3,11 @@
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
-        cdc_gate::CdcEmission,
         codec::{row_is_expired, stored_row_logical_bytes},
         pipeline::decode_and_project_row,
         projection::{
-            ItemTransition, apply_item_transition, check_split_range, enforce_split_range_tx,
-            load_row_preimage_tx, load_split_state_snapshot, validate_key_against_schema,
+            check_split_range, enforce_split_range_tx, load_row_preimage_tx,
+            load_split_state_snapshot, validate_key_against_schema,
             validate_platform_key_not_reserved,
         },
         tx_2pc::enforce_no_active_2pc_lock,
@@ -91,10 +90,6 @@ impl BatchOutcome<'_> {
             unprocessed: unprocessed_batch_items(self.untouched),
         })
     }
-}
-
-fn is_ambiguous_batch_error(error: &Error) -> bool {
-    matches!(error, Error::OutcomeUnknown(_))
 }
 
 fn visit_sorted_batch_values(
@@ -311,16 +306,12 @@ impl TableEngine {
             items.extend(table_ops.ops.iter().map(|op| (table_ops.table_id, op)));
         }
 
-        let run = || self.commit_batch_write(&items);
+        let run = || self.execute_batch_write(&items)?.into_batch_write_resp();
         if any_platform {
             model::io::with_class(model::io::Class::Control, run)
         } else {
             run()
         }
-    }
-
-    fn commit_batch_write(&self, items: &[(TableId, &BatchWriteOp)]) -> Result<BatchWriteResp> {
-        self.execute_batch_write(items)?.into_batch_write_resp()
     }
 
     fn execute_batch_write<'a>(
@@ -359,8 +350,13 @@ impl TableEngine {
                     if validate_request {
                         self.validate_batch_write(tx, items, &mut schemas, &mut validated_limits)?;
                     }
-                    staged =
-                        self.stage_batch_write_chunk(tx, chunk, &mut schemas, &validated_limits)?;
+                    staged = self.stage_batch_write_chunk(
+                        tx,
+                        &table_ids,
+                        chunk,
+                        &mut schemas,
+                        &validated_limits,
+                    )?;
                     if validate_request {
                         // Clear the logical limits for later items before committing any prefix.
                         // Only the actual CoW commit can enforce the appended-page budget.
@@ -401,7 +397,7 @@ impl TableEngine {
                     }
                     continue;
                 }
-                Err(error) if is_ambiguous_batch_error(&error) => return Err(error),
+                Err(error @ Error::OutcomeUnknown(_)) => return Err(error),
                 Err(error) => {
                     if matches!(error, Error::ResourceExhausted(_)) {
                         let rejected_len = if staged > 0 { staged } else { chunk.len() };
@@ -468,7 +464,7 @@ impl TableEngine {
         for &(table_id, op) in items {
             let schema = self.batch_write_schema(tx, schemas, table_id)?;
             let limit = schema.max_item_bytes();
-            validate_batch_op(op, limit, None)?;
+            op.validate_with_limit(limit)?;
             validated_limits.insert(table_id, limit);
             let (key, new_item) = resolve_batch_op(op, &schema.key_schema)?;
             if new_item.is_some() {
@@ -505,27 +501,23 @@ impl TableEngine {
     fn stage_batch_write_chunk(
         &self,
         tx: &mut TableWriteTx,
+        table_ids: &[TableId],
         items: &[(TableId, &BatchWriteOp)],
         schemas: &mut BTreeMap<TableId, Arc<TableSchema>>,
         validated_limits: &BTreeMap<TableId, usize>,
     ) -> Result<usize> {
-        let mut chunk_tables = Vec::new();
-        for &(table_id, _) in items {
-            if !chunk_tables.contains(&table_id) {
-                self.batch_write_schema(tx, schemas, table_id)?;
-                chunk_tables.push(table_id);
-            }
+        for &table_id in table_ids {
+            self.batch_write_schema(tx, schemas, table_id)?;
         }
-        self.limit_table_write_ops(tx, chunk_tables.iter().map(|id| schemas[id].as_ref()))?;
+        self.limit_table_write_ops(tx, table_ids.iter().map(|id| schemas[id].as_ref()))?;
         let now_ms = (self.now_ms)();
         let mut preimage_sizes = BTreeMap::new();
         for (idx, &(table_id, op)) in items.iter().enumerate() {
             let schema = self.batch_write_schema(tx, schemas, table_id)?;
-            validate_batch_op(
-                op,
-                schema.max_item_bytes(),
-                validated_limits.get(&table_id).copied(),
-            )?;
+            let limit = schema.max_item_bytes();
+            if validated_limits.get(&table_id).copied() != Some(limit) {
+                op.validate_with_limit(limit)?;
+            }
             match tx.with_savepoint(|tx| {
                 self.apply_batch_write_op(tx, schema, op, now_ms)?;
                 self.validate_batch_write_bytes(tx, &mut preimage_sizes, idx > 0)
@@ -564,32 +556,9 @@ impl TableEngine {
             if let (None, None) = (&new_item, &old.item) {
                 return Ok(());
             }
-            let transition = ItemTransition {
-                schema,
-                partition_id: self.default_partition_id,
-                key: &key,
-                old: &old,
-                new_item,
-                preencoded_raw: None,
-                timestamp_ms: now_ms,
-                cdc: CdcEmission::DemandGated,
-            };
-            apply_item_transition(tx, transition)
+            self.stage_demand_gated_transition(tx, schema, &key, &old, new_item, now_ms)
         })
     }
-}
-
-fn validate_batch_op(
-    op: &BatchWriteOp,
-    limit: usize,
-    validated_limit: Option<usize>,
-) -> Result<()> {
-    // Only the byte ceiling affects tree validation. Keys are resolved
-    // against the current schema on every attempt, including retries.
-    if validated_limit == Some(limit) {
-        return Ok(());
-    }
-    op.validate_with_limit(limit)
 }
 
 fn batch_write_context(table_id: TableId) -> WriteContext {

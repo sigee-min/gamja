@@ -1,5 +1,5 @@
 //! Internal transaction authority. Logical keys never include a route, term or retry attempt.
-use super::{MAX_TRANSACT_WRITE_ITEMS, PartitionId, TableId, TransactId};
+use super::{MAX_TRANSACT_WRITE_ITEMS, PartitionId, TableId, TransactId, ensure};
 use crate::{
     binary_serde::skip_none_in_human_readable as skip_none,
     replication::{AuthorityTerm, ReplicaGroupId},
@@ -232,25 +232,22 @@ impl BranchReservation {
         self.placement.participant.validate()?;
         if let Some(fork) = &self.fork {
             let owners = fork.owners()?;
-            if fork.created_ms == 0
-                || owners.len() < 2
-                || !owners.contains(&self.placement.participant.group)
-            {
-                return Err(Error::InvalidArgument(
-                    "invalid table fork coordinator".into(),
-                ));
-            }
+            ensure(
+                fork.created_ms != 0
+                    && owners.len() >= 2
+                    && owners.contains(&self.placement.participant.group),
+                "invalid table fork coordinator",
+            )?;
         }
-        if self.branch == "main"
-            || self.incarnation == 0
-            || self.incarnation > self.revision
-            || self.operation == [0; 16]
-            || self.placement.epoch == 0
-            || self.placement.revision == 0
-        {
-            return Err(Error::InvalidArgument("invalid branch reservation".into()));
-        }
-        Ok(())
+        ensure(
+            self.branch != "main"
+                && self.incarnation != 0
+                && self.incarnation <= self.revision
+                && self.operation != [0; 16]
+                && self.placement.epoch != 0
+                && self.placement.revision != 0,
+            "invalid branch reservation",
+        )
     }
 
     /// A previously unseen ID must be held during inventory before a writer
@@ -343,15 +340,15 @@ impl ProjectionClaim {
     pub fn validate(&self) -> Result<()> {
         let p = self.placement;
         p.participant.validate()?;
-        if self.incarnation == 0
-            || self.revision < self.incarnation
-            || p.epoch == 0
-            || p.revision == 0
-            || self.operation == [0; 16]
-            || self.fingerprint == [0; 32]
-        {
-            return Err(Error::InvalidArgument("invalid projection claim".into()));
-        }
+        ensure(
+            self.incarnation != 0
+                && self.revision >= self.incarnation
+                && p.epoch != 0
+                && p.revision != 0
+                && self.operation != [0; 16]
+                && self.fingerprint != [0; 32],
+            "invalid projection claim",
+        )?;
         if let Some(origin) = &self.origin {
             origin.validate()?;
             if origin.phase != BranchPhase::Live
@@ -767,14 +764,12 @@ impl Reservation {
         for group in &self.groups {
             group.validate()?;
         }
-        if self.attempt == 0
-            || !(1..=MAX_TRANSACT_WRITE_ITEMS).contains(&self.participants.len())
-            || !self.participants.windows(2).all(|p| p[0] < p[1])
-        {
-            return Err(Error::InvalidArgument(
-                "invalid decision participants".into(),
-            ));
-        }
+        ensure(
+            self.attempt != 0
+                && (1..=MAX_TRANSACT_WRITE_ITEMS).contains(&self.participants.len())
+                && self.participants.windows(2).all(|p| p[0] < p[1]),
+            "invalid decision participants",
+        )?;
         if self.attempt > 1 {
             let mut expected: Vec<_> = (0..self.participants.len())
                 .map(|i| self.id.action(self.attempt, i))
@@ -782,11 +777,7 @@ impl Reservation {
             let mut actual: Vec<_> = self.participants.iter().map(|p| p.action).collect();
             expected.sort_unstable();
             actual.sort_unstable();
-            if actual != expected {
-                return Err(Error::InvalidArgument(
-                    "invalid retry action identities".into(),
-                ));
-            }
+            ensure(actual == expected, "invalid retry action identities")?;
         }
         for p in &self.participants {
             p.table.validate()?;
@@ -817,20 +808,19 @@ pub struct DecisionRecord {
 impl DecisionRecord {
     pub fn validate(&self) -> Result<()> {
         self.reservation.validate()?;
-        if self.deadline_ms == 0
-            || self.acknowledged.len() > self.reservation.participants.len()
-            || self.revision
-                != 1 + u64::from(self.decision.is_some()) + self.acknowledged.len() as u64
-            || (self.decision.is_none() && !self.acknowledged.is_empty())
-            || !self.acknowledged.windows(2).all(|p| p[0] < p[1])
-            || self
-                .acknowledged
-                .iter()
-                .any(|p| self.reservation.participants.binary_search(p).is_err())
-        {
-            return Err(Error::InvalidArgument("invalid decision state".into()));
-        }
-        Ok(())
+        ensure(
+            self.deadline_ms != 0
+                && self.acknowledged.len() <= self.reservation.participants.len()
+                && self.revision
+                    == 1 + u64::from(self.decision.is_some()) + self.acknowledged.len() as u64
+                && (self.decision.is_some() || self.acknowledged.is_empty())
+                && self.acknowledged.windows(2).all(|p| p[0] < p[1])
+                && self
+                    .acknowledged
+                    .iter()
+                    .all(|p| self.reservation.participants.binary_search(p).is_ok()),
+            "invalid decision state",
+        )
     }
 
     pub fn reserved(reservation: Reservation, now_ms: u64) -> Self {

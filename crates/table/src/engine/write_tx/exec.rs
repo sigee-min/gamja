@@ -1,9 +1,6 @@
 //! Sharded write-transaction execution and commit orchestration for [`TableEngine`].
 
-use super::{
-    StagedValue, TableWriteTx,
-    combiner::{CombinableOpResult, QueuedWriteTask},
-};
+use super::{StagedValue, TableWriteTx, combiner::QueuedWriteTask};
 use crate::{
     engine::{TableEngine, WriteContext, WriteOpKind, cold_runtime::cold_manifest_bytes},
     keys::ColdManifestKind,
@@ -43,16 +40,15 @@ impl TableEngine {
         Ok(out)
     }
 
-    pub(crate) fn execute_write_tx_combinable<T>(
+    pub(crate) fn execute_write_tx_combinable(
         &self,
         table_id: TableId,
         ctx: &WriteContext,
-        inline: impl FnOnce(&mut TableWriteTx) -> Result<T>,
+        inline: impl FnOnce(&mut TableWriteTx) -> Result<Option<contracts::table::Item>>,
         into_queued: impl FnOnce() -> QueuedWriteTask,
-        extract: fn(CombinableOpResult) -> T,
-    ) -> Result<T> {
+    ) -> Result<Option<contracts::table::Item>> {
         self.write_coordinator
-            .execute_combinable(self, table_id, ctx, inline, into_queued, extract)
+            .execute_combinable(self, table_id, ctx, inline, into_queued)
     }
 
     pub(crate) fn execute_write_tx_multi<T>(

@@ -5,8 +5,9 @@ pub use super::number::{
     encode_canonical_number,
 };
 use super::{
+    ensure, invalid,
     order_key::encode_escaped_bytes,
-    schema::{AttributeType, KeySchema, MAX_VECTOR_DIMENSION},
+    schema::{AttributeType, KeySchema},
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -15,35 +16,15 @@ use std::{
     collections::{BTreeMap, HashSet},
 };
 
-/// Maximum recursive nesting depth for `AttributeValue::L` and `AttributeValue::M`.
 pub const MAX_ATTRIBUTE_DEPTH: usize = 32;
-
-/// Maximum logical item size in bytes (matching DynamoDB 400 KiB limit).
-/// Maximum encoded logical size of a single user-owned table item (`400 KiB`).
 pub const MAX_ITEM_BYTES: usize = 400 * 1024;
-
-/// Maximum encoded logical size of a `PlatformManaged` system table item (`16 MiB`).
 pub const MAX_PLATFORM_ITEM_BYTES: usize = 16 * 1024 * 1024;
-
-/// Maximum length in bytes of a single attribute name inside an `Item` or `M`.
 pub const MAX_ITEM_ATTR_NAME_BYTES: usize = 4096;
-
-/// Maximum number of elements in a list, map, set, or vector attribute.
 pub const MAX_COLLECTION_LEN: usize = 16_384;
-
-/// Maximum number of `(term_id, weight)` entries in `AttributeValue::SparseVector`.
 pub const MAX_SPARSE_TERMS: usize = 16_384;
-
-/// Maximum number of token embeddings in `AttributeValue::MultiVector`.
 pub const MAX_MULTI_VECTOR_TOKENS: usize = 2_048;
-
-/// Maximum per-token embedding dimension in `AttributeValue::MultiVector`.
 pub const MAX_MULTI_VECTOR_DIM: usize = 4096;
-
-/// Maximum encoded partition key length in bytes.
 pub const MAX_PARTITION_KEY_BYTES: usize = 2048;
-
-/// Maximum encoded sort key length in bytes.
 pub const MAX_SORT_KEY_BYTES: usize = 1024;
 
 /// DynamoDB-compatible attribute value extended with dense (`V`), sparse (`SV`), and multi-vector (`MV`) embeddings.
@@ -87,11 +68,10 @@ impl AttributeValue {
         total_bytes: &mut usize,
         max_bytes: usize,
     ) -> Result<()> {
-        if depth >= MAX_ATTRIBUTE_DEPTH {
-            return Err(Error::InvalidArgument(
-                "attribute value exceeds max nesting depth of 32".into(),
-            ));
-        }
+        ensure(
+            depth < MAX_ATTRIBUTE_DEPTH,
+            "attribute value exceeds max nesting depth of 32",
+        )?;
         match self {
             Self::S(s) => add_bytes(total_bytes, s.len(), max_bytes)?,
             Self::N(n) => {
@@ -103,45 +83,35 @@ impl AttributeValue {
             Self::L(items) => {
                 check_collection_len(items.len())?;
                 add_bytes(total_bytes, 4, max_bytes)?;
-                for elem in items {
-                    elem.validate_inner(depth + 1, total_bytes, max_bytes)?;
-                }
+                items
+                    .iter()
+                    .try_for_each(|e| e.validate_inner(depth + 1, total_bytes, max_bytes))?;
             }
             Self::M(map) => Self::validate_map_inner(map, depth, total_bytes, max_bytes)?,
             Self::Ss(set) => {
                 validate_unique_set(set, |s| add_bytes(total_bytes, s.len(), max_bytes))?
             }
             Self::Ns(set) => {
-                if set.is_empty() || set.len() > MAX_COLLECTION_LEN {
-                    return Err(Error::InvalidArgument(
-                        "number set must contain 1..=16384 elements".into(),
-                    ));
-                }
+                ensure(
+                    (1..=MAX_COLLECTION_LEN).contains(&set.len()),
+                    "number set must contain 1..=16384 elements",
+                )?;
                 let mut seen = HashSet::with_capacity(set.len());
                 for raw in set {
                     let parsed = CanonicalNumber::parse(raw)?;
                     add_bytes(total_bytes, raw.len(), max_bytes)?;
-                    if !seen.insert(parsed) {
-                        return Err(Error::InvalidArgument(
-                            "duplicate value in number set".into(),
-                        ));
-                    }
+                    ensure(seen.insert(parsed), "duplicate value in number set")?;
                 }
             }
             Self::Bs(set) => {
                 validate_unique_set(set, |b| add_bytes(total_bytes, b.len(), max_bytes))?
             }
             Self::V(vec) => {
-                if vec.is_empty() || vec.len() > MAX_VECTOR_DIMENSION as usize {
-                    return Err(Error::InvalidArgument(
-                        "vector attribute dimension must be within 1..=16384".into(),
-                    ));
-                }
-                if vec.iter().any(|x| !x.is_finite()) {
-                    return Err(Error::InvalidArgument(
-                        "vector attribute must contain only finite f32 values".into(),
-                    ));
-                }
+                super::dto::validate_dense_query_vec(
+                    vec,
+                    "vector attribute dimension must be within 1..=16384",
+                    "vector attribute must contain only finite f32 values",
+                )?;
                 add_bytes(total_bytes, vec.len().saturating_mul(4), max_bytes)?;
             }
             Self::SparseVector(terms) => {
@@ -169,11 +139,10 @@ impl AttributeValue {
         total_bytes: &mut usize,
         max_bytes: usize,
     ) -> Result<()> {
-        if depth >= MAX_ATTRIBUTE_DEPTH {
-            return Err(Error::InvalidArgument(
-                "attribute value exceeds max nesting depth of 32".into(),
-            ));
-        }
+        ensure(
+            depth < MAX_ATTRIBUTE_DEPTH,
+            "attribute value exceeds max nesting depth of 32",
+        )?;
         check_collection_len(map.len())?;
         add_bytes(total_bytes, 4, max_bytes)?;
         for (k, v) in map {
@@ -185,93 +154,69 @@ impl AttributeValue {
     }
 
     pub fn as_key_scalar(&self, expected: AttributeType) -> Result<KeyScalar> {
-        match (self, expected) {
-            (Self::S(s), AttributeType::String) => {
-                let scalar = KeyScalar::String(s.clone());
-                scalar.validate()?;
-                Ok(scalar)
+        let scalar = match (self, expected) {
+            (Self::S(s), AttributeType::String) => KeyScalar::String(s.clone()),
+            (Self::N(n), AttributeType::Number) => KeyScalar::Number(n.clone()),
+            (Self::B(b), AttributeType::Binary) => KeyScalar::Binary(b.clone()),
+            _ => {
+                return Err(invalid(
+                    "attribute value does not match expected key attribute type",
+                ));
             }
-            (Self::N(n), AttributeType::Number) => {
-                let scalar = KeyScalar::Number(n.clone());
-                scalar.validate()?;
-                Ok(scalar)
-            }
-            (Self::B(b), AttributeType::Binary) => {
-                let scalar = KeyScalar::Binary(b.clone());
-                scalar.validate()?;
-                Ok(scalar)
-            }
-            _ => Err(Error::InvalidArgument(
-                "attribute value does not match expected key attribute type".into(),
-            )),
-        }
+        };
+        scalar.validate()?;
+        Ok(scalar)
     }
 }
 
 pub(crate) fn validate_sparse_vector(terms: &[(u32, f32)]) -> Result<()> {
-    if terms.len() > MAX_SPARSE_TERMS {
-        return Err(Error::InvalidArgument(
-            "sparse vector exceeds maximum of 16384 terms".into(),
-        ));
-    }
+    ensure(
+        terms.len() <= MAX_SPARSE_TERMS,
+        "sparse vector exceeds maximum of 16384 terms",
+    )?;
     let mut prev_id: Option<u32> = None;
     for &(id, weight) in terms {
-        if let Some(prev) = prev_id
-            && id <= prev
-        {
-            return Err(Error::InvalidArgument(
-                "sparse vector term IDs must be strictly ascending and unique".into(),
-            ));
-        }
-        if !weight.is_finite() || weight <= 0.0 {
-            return Err(Error::InvalidArgument(
-                "sparse vector weights must be finite and > 0.0".into(),
-            ));
-        }
+        ensure(
+            prev_id.is_none_or(|prev| id > prev),
+            "sparse vector term IDs must be strictly ascending and unique",
+        )?;
+        ensure(
+            weight.is_finite() && weight > 0.0,
+            "sparse vector weights must be finite and > 0.0",
+        )?;
         prev_id = Some(id);
     }
     Ok(())
 }
 
 pub(crate) fn validate_multi_vector(tokens: &[Vec<f32>]) -> Result<()> {
-    if tokens.is_empty() || tokens.len() > MAX_MULTI_VECTOR_TOKENS {
-        return Err(Error::InvalidArgument(
-            "multi-vector token count must be within 1..=2048".into(),
-        ));
-    }
-    let Some(first) = tokens.first() else {
-        return Err(Error::InvalidArgument(
-            "multi-vector must be non-empty".into(),
-        ));
-    };
-    let dim = first.len();
-    if dim == 0 || dim > MAX_MULTI_VECTOR_DIM {
-        return Err(Error::InvalidArgument(
-            "multi-vector token dimension must be within 1..=4096".into(),
-        ));
-    }
+    ensure(
+        (1..=MAX_MULTI_VECTOR_TOKENS).contains(&tokens.len()),
+        "multi-vector token count must be within 1..=2048",
+    )?;
+    let dim = tokens[0].len();
+    ensure(
+        (1..=MAX_MULTI_VECTOR_DIM).contains(&dim),
+        "multi-vector token dimension must be within 1..=4096",
+    )?;
     for tok in tokens {
-        if tok.len() != dim {
-            return Err(Error::InvalidArgument(
-                "multi-vector token embeddings must have equal dimensions".into(),
-            ));
-        }
-        if tok.iter().any(|x| !x.is_finite()) {
-            return Err(Error::InvalidArgument(
-                "multi-vector must contain only finite f32 values".into(),
-            ));
-        }
+        ensure(
+            tok.len() == dim,
+            "multi-vector token embeddings must have equal dimensions",
+        )?;
+        ensure(
+            tok.iter().all(|x| x.is_finite()),
+            "multi-vector must contain only finite f32 values",
+        )?;
     }
     Ok(())
 }
 
 pub(crate) fn validate_item_attr_name(name: &str) -> Result<()> {
-    if name.is_empty() || name.len() > MAX_ITEM_ATTR_NAME_BYTES {
-        return Err(Error::InvalidArgument(
-            "item attribute name must be 1..=4096 UTF-8 bytes".into(),
-        ));
-    }
-    Ok(())
+    ensure(
+        (1..=MAX_ITEM_ATTR_NAME_BYTES).contains(&name.len()),
+        "item attribute name must be 1..=4096 UTF-8 bytes",
+    )
 }
 
 /// Validate all attribute names, nesting depths, values, and the 400 KiB user item size bound.
@@ -332,19 +277,14 @@ fn validate_unique_set<T: Eq + std::hash::Hash>(
     set: &[T],
     mut charge: impl FnMut(&T) -> Result<()>,
 ) -> Result<()> {
-    if set.is_empty() || set.len() > MAX_COLLECTION_LEN {
-        return Err(Error::InvalidArgument(
-            "set attribute must contain 1..=16384 elements".into(),
-        ));
-    }
+    ensure(
+        (1..=MAX_COLLECTION_LEN).contains(&set.len()),
+        "set attribute must contain 1..=16384 elements",
+    )?;
     let mut seen = HashSet::with_capacity(set.len());
     for elem in set {
         charge(elem)?;
-        if !seen.insert(elem) {
-            return Err(Error::InvalidArgument(
-                "duplicate element in set attribute".into(),
-            ));
-        }
+        ensure(seen.insert(elem), "duplicate element in set attribute")?;
     }
     Ok(())
 }
@@ -406,24 +346,21 @@ impl KeyScalar {
         self.validated().map(|_| ())
     }
 
-    /// Check scalar bounds and retain the parsed representation for encoding.
     pub fn validated(&self) -> Result<ValidatedKeyScalar<'_>> {
         let value = match self {
             Self::String(s) => {
-                if s.len() > MAX_PARTITION_KEY_BYTES {
-                    return Err(Error::InvalidArgument(
-                        "string key exceeds 2048 bytes".into(),
-                    ));
-                }
+                ensure(
+                    s.len() <= MAX_PARTITION_KEY_BYTES,
+                    "string key exceeds 2048 bytes",
+                )?;
                 ValidatedKeyValue::String(s)
             }
             Self::Number(n) => ValidatedKeyValue::Number(CanonicalNumber::parse(n)?),
             Self::Binary(b) => {
-                if b.len() > MAX_PARTITION_KEY_BYTES {
-                    return Err(Error::InvalidArgument(
-                        "binary key exceeds 2048 bytes".into(),
-                    ));
-                }
+                ensure(
+                    b.len() <= MAX_PARTITION_KEY_BYTES,
+                    "binary key exceeds 2048 bytes",
+                )?;
                 ValidatedKeyValue::Binary(b)
             }
         };

@@ -89,153 +89,87 @@ pub fn split_fence_token_mismatch_error(expected: u64, actual: u64) -> Error {
     )
 }
 
-/// Which condition expression evaluated false.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConditionCheck {
-    /// Single-item `PutItem` condition.
     Put,
-    /// Single-item `UpdateItem` condition.
     Update,
-    /// Single-item `DeleteItem` condition.
     Delete,
-    /// `TransactWriteItems` `Put` condition.
     TxPut,
-    /// `TransactWriteItems` `Update` condition.
     TxUpdate,
-    /// `TransactWriteItems` `Delete` condition.
     TxDelete,
-    /// `TransactWriteItems` `ConditionCheck` action.
     TxConditionCheck,
 }
 
-/// Typed table conflict with a fixed text (producer vocabulary).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TableConflict {
-    /// `CreateTable` raced an existing table id or name.
-    TableAlreadyExists,
-    /// Schema sync found the table id bound to a different schema.
-    TableSchemaMismatch,
-    /// A split range import carries a schema different from the existing table's.
-    ImportSchemaMismatch,
-    /// A `client_request_token` was reused with a different transaction payload.
-    ClientRequestTokenReused,
-    /// A 2PC `tx_id` was prepared again with a different action.
-    TxIdPreparedWithDifferentAction,
-    /// The item is locked by another in-flight prepared transaction.
-    ItemLocked,
-    /// The prepared item changed between prepare and commit.
-    PreparedItemChanged,
-    /// The transaction was already aborted.
-    TransactionAborted,
-    /// The transaction was already committed.
-    TransactionCommitted,
-    /// A condition expression evaluated false.
-    Condition(ConditionCheck),
-    /// The write overlay's snapshot was released before the operation finished.
-    SnapshotReleased,
-    /// A consistent read reached a Tier 1 follower replica.
-    ReplicaIsFollower,
-    /// Table maintenance was attempted on a follower replica.
-    FollowerSkipsMaintenance,
-    /// The backing store is fenced or draining.
-    StoreFencedOrDraining,
-    /// The cold vector tier manifest moved between read and compare-and-swap.
-    ColdTierManifestEpochMismatch,
+macro_rules! table_conflicts {
+    (
+        fixed { $( $var:ident => $msg:literal, $reason:ident; )* }
+        cond { $( $cvar:ident => $cmsg:literal; )* }
+    ) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum TableConflict {
+            $( $var, )*
+            Condition(ConditionCheck),
+        }
+
+        impl TableConflict {
+            pub const ALL: [Self; 21] = [
+                $( Self::$var, )*
+                $( Self::Condition(ConditionCheck::$cvar), )*
+            ];
+
+            pub const fn message(self) -> &'static str {
+                match self {
+                    $( Self::$var => $msg, )*
+                    $( Self::Condition(ConditionCheck::$cvar) => $cmsg, )*
+                }
+            }
+
+            pub const fn reason(self) -> TableConflictReason {
+                match self {
+                    $( Self::$var => TableConflictReason::$reason, )*
+                    Self::Condition(_) => TableConflictReason::ConditionFailed,
+                }
+            }
+
+            pub fn from_message(message: &str) -> Option<Self> {
+                Self::ALL.into_iter().find(|c| c.message() == message)
+            }
+
+            pub fn of(error: &Error) -> Option<Self> {
+                match error {
+                    Error::Conflict(message) => Self::from_message(message),
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-impl TableConflict {
-    /// Every conflict, for exhaustive recognition and contract tests.
-    pub const ALL: [Self; 21] = [
-        Self::TableAlreadyExists,
-        Self::TableSchemaMismatch,
-        Self::ImportSchemaMismatch,
-        Self::ClientRequestTokenReused,
-        Self::TxIdPreparedWithDifferentAction,
-        Self::ItemLocked,
-        Self::PreparedItemChanged,
-        Self::TransactionAborted,
-        Self::TransactionCommitted,
-        Self::Condition(ConditionCheck::Put),
-        Self::Condition(ConditionCheck::Update),
-        Self::Condition(ConditionCheck::Delete),
-        Self::Condition(ConditionCheck::TxPut),
-        Self::Condition(ConditionCheck::TxUpdate),
-        Self::Condition(ConditionCheck::TxDelete),
-        Self::Condition(ConditionCheck::TxConditionCheck),
-        Self::SnapshotReleased,
-        Self::ReplicaIsFollower,
-        Self::FollowerSkipsMaintenance,
-        Self::StoreFencedOrDraining,
-        Self::ColdTierManifestEpochMismatch,
-    ];
-
-    /// Byte-identical wire text of this conflict.
-    pub const fn message(self) -> &'static str {
-        match self {
-            Self::TableAlreadyExists => "table id or name already exists",
-            Self::TableSchemaMismatch => "table id already exists with a different schema",
-            Self::ImportSchemaMismatch => {
-                "import snapshot schema conflicts with existing table schema"
-            }
-            Self::ClientRequestTokenReused => {
-                "client_request_token reused with different transaction payload"
-            }
-            Self::TxIdPreparedWithDifferentAction => "tx_id already prepared with different action",
-            Self::ItemLocked => "item locked by an in-flight prepared transaction",
-            Self::PreparedItemChanged => "prepared item changed before 2PC commit",
-            Self::TransactionAborted => "transaction already aborted",
-            Self::TransactionCommitted => "transaction already committed",
-            Self::Condition(ConditionCheck::Put) => "conditional put check failed",
-            Self::Condition(ConditionCheck::Update) => "conditional update check failed",
-            Self::Condition(ConditionCheck::Delete) => "conditional delete check failed",
-            Self::Condition(ConditionCheck::TxPut) => "transaction Put condition failed",
-            Self::Condition(ConditionCheck::TxUpdate) => "transaction Update condition failed",
-            Self::Condition(ConditionCheck::TxDelete) => "transaction Delete condition failed",
-            Self::Condition(ConditionCheck::TxConditionCheck) => {
-                "transaction ConditionCheck failed"
-            }
-            Self::SnapshotReleased => "write overlay snapshot already released",
-            Self::ReplicaIsFollower => {
-                "Tier 1 replica is a Follower; consistent reads must route to the active Primary"
-            }
-            Self::FollowerSkipsMaintenance => "follower replica skips table maintenance",
-            Self::StoreFencedOrDraining => "store is fenced or draining",
-            Self::ColdTierManifestEpochMismatch => "ColdVectorTier manifest epoch mismatch",
-        }
+table_conflicts! {
+    fixed {
+        TableAlreadyExists => "table id or name already exists", ResourceInUse;
+        TableSchemaMismatch => "table id already exists with a different schema", ResourceInUse;
+        ImportSchemaMismatch => "import snapshot schema conflicts with existing table schema", ResourceInUse;
+        ClientRequestTokenReused => "client_request_token reused with different transaction payload", IdempotencyMismatch;
+        TxIdPreparedWithDifferentAction => "tx_id already prepared with different action", TransactionConflict;
+        ItemLocked => "item locked by an in-flight prepared transaction", TransactionConflict;
+        PreparedItemChanged => "prepared item changed before 2PC commit", TransactionConflict;
+        TransactionAborted => "transaction already aborted", TransactionConflict;
+        TransactionCommitted => "transaction already committed", TransactionConflict;
+        SnapshotReleased => "write overlay snapshot already released", Unavailable;
+        ReplicaIsFollower => "Tier 1 replica is a Follower; consistent reads must route to the active Primary", Unavailable;
+        FollowerSkipsMaintenance => "follower replica skips table maintenance", Unavailable;
+        StoreFencedOrDraining => "store is fenced or draining", Unavailable;
+        ColdTierManifestEpochMismatch => "ColdVectorTier manifest epoch mismatch", Unavailable;
     }
-
-    /// Client-facing reason every gateway reports for this conflict.
-    pub const fn reason(self) -> TableConflictReason {
-        match self {
-            Self::TableAlreadyExists | Self::TableSchemaMismatch | Self::ImportSchemaMismatch => {
-                TableConflictReason::ResourceInUse
-            }
-            Self::ClientRequestTokenReused => TableConflictReason::IdempotencyMismatch,
-            Self::TxIdPreparedWithDifferentAction
-            | Self::ItemLocked
-            | Self::PreparedItemChanged
-            | Self::TransactionAborted
-            | Self::TransactionCommitted => TableConflictReason::TransactionConflict,
-            Self::Condition(_) => TableConflictReason::ConditionFailed,
-            Self::SnapshotReleased
-            | Self::ReplicaIsFollower
-            | Self::FollowerSkipsMaintenance
-            | Self::StoreFencedOrDraining
-            | Self::ColdTierManifestEpochMismatch => TableConflictReason::Unavailable,
-        }
-    }
-
-    /// Exact recognition of a fixed-text conflict message.
-    pub fn from_message(message: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|c| c.message() == message)
-    }
-
-    /// Exact recognition of `error` as a fixed-text table conflict.
-    pub fn of(error: &Error) -> Option<Self> {
-        match error {
-            Error::Conflict(message) => Self::from_message(message),
-            _ => None,
-        }
+    cond {
+        Put => "conditional put check failed";
+        Update => "conditional update check failed";
+        Delete => "conditional delete check failed";
+        TxPut => "transaction Put condition failed";
+        TxUpdate => "transaction Update condition failed";
+        TxDelete => "transaction Delete condition failed";
+        TxConditionCheck => "transaction ConditionCheck failed";
     }
 }
 

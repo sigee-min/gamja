@@ -48,61 +48,41 @@ pub(crate) enum FilterStage {
 }
 
 impl FilterStage {
+    fn state(&self) -> Option<&PayloadFilterState> {
+        match self {
+            Self::Unfiltered => None,
+            Self::Filtered(s) => Some(s),
+        }
+    }
     #[inline]
     pub(crate) fn is_filtered(&self) -> bool {
-        matches!(self, Self::Filtered(_))
+        self.state().is_some()
     }
-
     #[inline]
     pub(crate) fn is_empty_exact(&self) -> bool {
-        matches!(
-            self,
-            Self::Filtered(PayloadFilterState {
-                constraint: FilterConstraint::ExactIds(ids),
-                ..
-            }) if ids.is_empty()
-        )
+        matches!(self.state(), Some(s) if matches!(&s.constraint, FilterConstraint::ExactIds(ids) if ids.is_empty()))
     }
-
     #[inline]
     pub(crate) fn allows_doc_id(&self, doc_id: u64) -> bool {
-        match self {
-            Self::Unfiltered => true,
-            Self::Filtered(state) => state.constraint.allows_doc_id(doc_id),
-        }
+        self.state()
+            .is_none_or(|s| s.constraint.allows_doc_id(doc_id))
     }
-
     #[inline]
     pub(crate) fn selectivity_bps(&self) -> u16 {
-        match self {
-            Self::Unfiltered => 10_000,
-            Self::Filtered(state) => state.selectivity_bps,
-        }
+        self.state().map_or(10_000, |s| s.selectivity_bps)
     }
-
     #[inline]
     pub(crate) fn estimated_candidates(&self) -> Option<u64> {
-        match self {
-            Self::Unfiltered => None,
-            Self::Filtered(state) => Some(state.estimated_candidates),
-        }
+        self.state().map(|s| s.estimated_candidates)
     }
-
     #[inline]
     pub(crate) fn payload_cache(&self) -> Option<&CachedPayloadIndex> {
-        match self {
-            Self::Unfiltered => None,
-            Self::Filtered(state) => Some(&state.cache),
-        }
+        self.state().map(|s| &*s.cache)
     }
-
     #[inline]
     pub(crate) fn bitmap(&self) -> Option<&Arc<DocBitset>> {
-        match self {
-            Self::Filtered(PayloadFilterState {
-                constraint: FilterConstraint::Bitmap(b),
-                ..
-            }) => Some(b),
+        match self.state().map(|s| &s.constraint) {
+            Some(FilterConstraint::Bitmap(b)) => Some(b),
             _ => None,
         }
     }
@@ -239,18 +219,19 @@ pub(crate) fn fuse_results(
 }
 
 fn single_leg_hits(hits: &[(u64, f32)], top_k: usize, is_dense: bool) -> Vec<HybridFuseHit> {
-    let cap = top_k.min(hits.len());
-    let mut out = Vec::with_capacity(cap);
-    for (idx, &(id, score)) in hits.iter().take(top_k).enumerate() {
-        let rank = Some((idx as u32).saturating_add(1));
-        out.push(HybridFuseHit {
-            id,
-            score,
-            dense_rank: is_dense.then_some(rank).flatten(),
-            sparse_rank: (!is_dense).then_some(rank).flatten(),
-        });
-    }
-    out
+    hits.iter()
+        .take(top_k)
+        .enumerate()
+        .map(|(idx, &(id, score))| {
+            let rank = (idx as u32).saturating_add(1);
+            HybridFuseHit {
+                id,
+                score,
+                dense_rank: is_dense.then_some(rank),
+                sparse_rank: (!is_dense).then_some(rank),
+            }
+        })
+        .collect()
 }
 
 fn materialize_hybrid_items(

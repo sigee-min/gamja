@@ -1,5 +1,6 @@
 //! Vector, sparse, payload, and multi-vector search index specifications.
 
+use super::super::ensure;
 use super::identifiers::{
     MAX_MULTI_VECTOR_DIMENSION, MAX_VECTOR_DIMENSION, MAX_VECTOR_NLIST, validate_dynamo_identifier,
     validate_schema_attr_name,
@@ -158,26 +159,21 @@ pub struct SparseIndexSpec {
 
 impl SparseIndexSpec {
     pub fn validate(&self) -> Result<()> {
-        validate_dynamo_identifier(
+        validate_index_name_and_attr(
             &self.name,
             "sparse index name must be 3..=255 ASCII [a-zA-Z0-9_.-]",
-        )?;
-        validate_schema_attr_name(
             &self.attribute,
             "sparse attribute name must be 1..=255 UTF-8 bytes",
         )?;
-        if let SparseMetric::Bm25 { b_millis, .. } = self.metric
-            && b_millis > 1000
-        {
-            return Err(Error::InvalidArgument(
-                "BM25 b_millis must be within 0..=1000".into(),
-            ));
+        match self.metric {
+            SparseMetric::Bm25 { b_millis, .. } => {
+                ensure(b_millis <= 1000, "BM25 b_millis must be within 0..=1000")
+            }
+            SparseMetric::DotProduct => Ok(()),
         }
-        Ok(())
     }
 }
 
-/// Field type tracked by a non-PK payload inverted index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PayloadFieldType {
     Keyword,
@@ -186,7 +182,6 @@ pub enum PayloadFieldType {
     TagSet,
 }
 
-/// Specification of a non-PK payload inverted index for filtered search.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PayloadIndexSpec {
     pub name: String,
@@ -196,18 +191,15 @@ pub struct PayloadIndexSpec {
 
 impl PayloadIndexSpec {
     pub fn validate(&self) -> Result<()> {
-        validate_dynamo_identifier(
+        validate_index_name_and_attr(
             &self.name,
             "payload index name must be 3..=255 ASCII [a-zA-Z0-9_.-]",
-        )?;
-        validate_schema_attr_name(
             &self.attribute,
             "payload attribute name must be 1..=255 UTF-8 bytes",
         )
     }
 }
 
-/// Specification of a multi-vector (ColBERT `MaxSim`) index bound to an `MV` attribute.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MultiVectorIndexSpec {
     pub name: String,
@@ -219,24 +211,19 @@ pub struct MultiVectorIndexSpec {
 
 impl MultiVectorIndexSpec {
     pub fn validate(&self) -> Result<()> {
-        validate_dynamo_identifier(
+        validate_index_name_and_attr(
             &self.name,
             "multi-vector index name must be 3..=255 ASCII [a-zA-Z0-9_.-]",
-        )?;
-        validate_schema_attr_name(
             &self.attribute,
             "multi-vector attribute name must be 1..=255 UTF-8 bytes",
         )?;
-        if self.dimensions == 0 || self.dimensions > MAX_MULTI_VECTOR_DIMENSION {
-            return Err(Error::InvalidArgument(
-                "multi-vector dimensions must be within 1..=4096".into(),
-            ));
-        }
-        Ok(())
+        ensure(
+            (1..=MAX_MULTI_VECTOR_DIMENSION).contains(&self.dimensions),
+            "multi-vector dimensions must be within 1..=4096",
+        )
     }
 }
 
-/// Specification of a native IVF-quantized vector index bound to a table attribute.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VectorIndexSpec {
     pub name: String,
@@ -249,24 +236,29 @@ pub struct VectorIndexSpec {
 
 impl VectorIndexSpec {
     pub fn validate(&self) -> Result<()> {
-        validate_dynamo_identifier(
+        validate_index_name_and_attr(
             &self.name,
             "vector index name must be 3..=255 ASCII [a-zA-Z0-9_.-]",
-        )?;
-        validate_schema_attr_name(
             &self.vector_attr,
             "vector attribute name must be 1..=255 UTF-8 bytes",
         )?;
-        if self.dimension == 0 || self.dimension > MAX_VECTOR_DIMENSION {
-            return Err(Error::InvalidArgument(
-                "vector dimension must be within 1..=16384".into(),
-            ));
-        }
-        if self.nlist == 0 || self.nlist > MAX_VECTOR_NLIST {
-            return Err(Error::InvalidArgument(
-                "vector index nlist must be within 1..=16384".into(),
-            ));
-        }
-        Ok(())
+        ensure(
+            (1..=MAX_VECTOR_DIMENSION).contains(&self.dimension),
+            "vector dimension must be within 1..=16384",
+        )?;
+        ensure(
+            (1..=MAX_VECTOR_NLIST).contains(&self.nlist),
+            "vector index nlist must be within 1..=16384",
+        )
     }
+}
+
+fn validate_index_name_and_attr(
+    name: &str,
+    name_err: &'static str,
+    attr: &str,
+    attr_err: &'static str,
+) -> Result<()> {
+    validate_dynamo_identifier(name, name_err)?;
+    validate_schema_attr_name(attr, attr_err)
 }

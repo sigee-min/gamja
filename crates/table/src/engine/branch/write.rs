@@ -164,26 +164,25 @@ impl TableEngine {
         branch::changed_since_counted(&snap, key_prefix, base_generation, cursor, limit)
     }
 
-    /// Atomically prune Table-owned (`\x82tbl/*`) `\x82branch_hi2/` and `\x82branch_hgen/` entries
-    /// with `write_gen <= max_gen_inclusive` (or all retained Table history when `None`).
+    fn prune_batch_limit(&self) -> usize {
+        DEFAULT_PRUNE_BATCH.min((self.store.limits().write_limit().operations / 4).max(1))
+    }
+
     pub fn prune_branch_history_through(&self, max_gen_inclusive: Option<u64>) -> Result<usize> {
         branch::prune_history_through_with(
             &self.store,
             PruneOwner::Table,
             max_gen_inclusive,
-            DEFAULT_PRUNE_BATCH.min((self.store.limits().write_limit().operations / 4).max(1)),
+            self.prune_batch_limit(),
             |keys| self.commit_branch_prune_ops(keys),
         )
     }
 
-    /// Atomically prune unretained Table-owned (`\x82tbl/*`) `\x82branch_hi2/` and
-    /// `\x82branch_hgen/` entries, preserving history required by both active branch pins
-    /// (`\x82branch_pin/`) and retained timestamps (`\x82branch_ts/`).
     pub fn prune_unpinned_branch_history(&self) -> Result<usize> {
         branch::prune_unretained_history_with(
             &self.store,
             PruneOwner::Table,
-            DEFAULT_PRUNE_BATCH.min((self.store.limits().write_limit().operations / 4).max(1)),
+            self.prune_batch_limit(),
             |keys| self.commit_branch_prune_ops(keys),
         )
     }

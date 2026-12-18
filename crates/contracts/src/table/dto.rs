@@ -1,48 +1,42 @@
 //! Batch, transaction, vector search, metrics, and CDC stream DTOs for Table RPCs.
 
 use super::{
+    ensure,
     expr::{
         ConditionExpr, FilterExpr, UpdateExpr, validate_attr_names_map, validate_projection_opt,
     },
+    invalid,
     item::{AttributeValue, Item, MAX_ITEM_BYTES, TableKey, validate_item_with_limit},
     schema::{MAX_VECTOR_DIMENSION, PartitionId, TableId, validate_dynamo_identifier},
 };
 use crate::{binary_serde::skip_none_in_human_readable as skip_none, serde_defaults::default_true};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
-/// Maximum keys requested in a single `BatchGetReq` across all tables.
 pub const MAX_BATCH_GET_ITEMS: usize = 100;
-
-/// Maximum write mutations in a single `BatchWriteReq` across all tables.
 pub const MAX_BATCH_WRITE_ITEMS: usize = 25;
-
-/// Maximum items in a single `TransactWriteReq`.
 pub const MAX_TRANSACT_WRITE_ITEMS: usize = 100;
-
-/// Maximum byte length of an idempotency `client_request_token`.
 pub const MAX_REQ_TOKEN_BYTES: usize = 64;
-
-/// Maximum `top_k` candidates returned by a vector search query.
 pub const MAX_VECTOR_TOP_K: usize = 1024;
-
-/// Maximum `nprobe` IVF lists scanned by a vector search query.
 pub const MAX_VECTOR_NPROBE: usize = 1024;
-
-/// Maximum candidate oversampling multiplier before exact reranking.
 pub const MAX_VECTOR_OVERSAMPLE: usize = 64;
-
-/// Maximum CDC events returned by a single `poll_cdc` page.
 pub const MAX_CDC_POLL_LIMIT: usize = 1024;
 
-/// Nonzero 16-byte distributed transaction identifier for 2PC table transactions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TransactId(pub [u8; 16]);
 
 impl TransactId {
-    /// Generates a collision-free, nonzero 128-bit transaction identifier from the OS CSPRNG.
+    fn from_hash(parts: &[&[u8]]) -> Self {
+        let hash = model::ChunkId::from_parts(parts.iter().copied()).0;
+        let mut raw = [0u8; 16];
+        raw.copy_from_slice(&hash[..16]);
+        if raw == [0; 16] {
+            raw[0] = 1;
+        }
+        Self(raw)
+    }
+
     #[cfg(feature = "object")]
     pub fn random() -> Result<Self> {
         let mut raw = [0u8; 16];
@@ -61,47 +55,26 @@ impl TransactId {
         )
     }
 
-    /// Domain-separated derivation for internal transaction namespaces.
     pub fn from_token_and_digest(token: &str, req_digest: [u8; 32]) -> Self {
-        const DOMAIN: &[u8] = b"gamja/table/2pc/base_tx/v1";
-        let token_bytes = token.as_bytes();
-        let mut input = Vec::with_capacity(DOMAIN.len() + 4 + token_bytes.len() + 32);
-        input.extend_from_slice(DOMAIN);
-        input.extend_from_slice(&(token_bytes.len() as u32).to_be_bytes());
-        input.extend_from_slice(token_bytes);
-        input.extend_from_slice(&req_digest);
-        let hash = model::ChunkId::from_bytes(&input).0;
-        let mut raw = [0u8; 16];
-        raw.copy_from_slice(&hash[..16]);
-        if raw == [0; 16] {
-            raw[0] = 1;
-        }
-        Self(raw)
+        let tb = token.as_bytes();
+        Self::from_hash(&[
+            b"gamja/table/2pc/base_tx/v1",
+            &(tb.len() as u32).to_be_bytes(),
+            tb,
+            &req_digest,
+        ])
     }
 
-    /// Derives a deterministic, nonzero per-participant sub-transaction ID from `(self, index)`.
     pub fn derive_sub_tx_id(self, index: usize) -> Self {
-        const DOMAIN: &[u8] = b"gamja/table/2pc/sub_tx/v1";
-        let mut input = [0u8; 25 + 16 + 8];
-        input[..25].copy_from_slice(DOMAIN);
-        input[25..41].copy_from_slice(&self.0);
-        input[41..49].copy_from_slice(&(index as u64).to_be_bytes());
-        let hash = model::ChunkId::from_bytes(&input).0;
-        let mut raw = [0u8; 16];
-        raw.copy_from_slice(&hash[..16]);
-        if raw == [0; 16] {
-            raw[0] = 1;
-        }
-        Self(raw)
+        Self::from_hash(&[
+            b"gamja/table/2pc/sub_tx/v1",
+            &self.0,
+            &(index as u64).to_be_bytes(),
+        ])
     }
 
     pub fn validate(self) -> Result<()> {
-        if self.0 == [0; 16] {
-            return Err(Error::InvalidArgument(
-                "transaction ID must be nonzero".into(),
-            ));
-        }
-        Ok(())
+        ensure(self.0 != [0; 16], "transaction ID must be nonzero")
     }
 }
 
@@ -124,30 +97,22 @@ pub struct BatchGetReq {
 
 impl BatchGetReq {
     pub fn validate(&self) -> Result<()> {
-        if self.tables.len() > MAX_BATCH_GET_ITEMS {
-            return Err(Error::InvalidArgument("too many batch get tables".into()));
-        }
+        ensure(
+            self.tables.len() <= MAX_BATCH_GET_ITEMS,
+            "too many batch get tables",
+        )?;
         let mut total = 0usize;
         for entry in &self.tables {
             entry.table_id.validate()?;
             validate_projection_opt(entry.projection_expr.as_deref())?;
             validate_attr_names_map(&entry.expr_attr_names)?;
-            for key in &entry.keys {
-                key.validate()?;
-            }
+            entry.keys.iter().try_for_each(TableKey::validate)?;
             total = total
                 .checked_add(entry.keys.len())
                 .filter(|&n| n <= MAX_BATCH_GET_ITEMS)
-                .ok_or(Error::InvalidArgument(
-                    "batch get exceeds 100 total requested keys".into(),
-                ))?;
+                .ok_or_else(|| invalid("batch get exceeds 100 total requested keys"))?;
         }
-        if total == 0 {
-            return Err(Error::InvalidArgument(
-                "batch get must request at least 1 key".into(),
-            ));
-        }
-        Ok(())
+        ensure(total > 0, "batch get must request at least 1 key")
     }
 }
 
@@ -203,7 +168,6 @@ impl BatchWriteReq {
         Ok(())
     }
 
-    /// Check table IDs and request bounds before schema-specific operation validation.
     pub fn validate_structure(&self) -> Result<()> {
         let mut total = 0usize;
         for entry in &self.tables {
@@ -211,16 +175,9 @@ impl BatchWriteReq {
             total = total
                 .checked_add(entry.ops.len())
                 .filter(|&n| n <= MAX_BATCH_WRITE_ITEMS)
-                .ok_or(Error::InvalidArgument(
-                    "batch write exceeds 25 total operations".into(),
-                ))?;
+                .ok_or_else(|| invalid("batch write exceeds 25 total operations"))?;
         }
-        if total == 0 {
-            return Err(Error::InvalidArgument(
-                "batch write must contain at least 1 operation".into(),
-            ));
-        }
-        Ok(())
+        ensure(total > 0, "batch write must contain at least 1 operation")
     }
 }
 
@@ -271,55 +228,34 @@ impl TransactWriteAction {
     }
 
     pub fn validate_with_limit(&self, max_item_bytes: usize) -> Result<()> {
-        match self {
-            Self::ConditionCheck {
-                table_id,
-                key,
-                condition,
-            } => {
-                table_id.validate()?;
+        self.table_id().validate()?;
+        let cond = match self {
+            Self::ConditionCheck { key, condition, .. } => {
                 key.validate()?;
-                condition.validate_with_limit(max_item_bytes)
+                Some(condition)
             }
             Self::Put {
-                table_id,
-                item,
-                condition,
+                item, condition, ..
             } => {
-                table_id.validate()?;
                 validate_item_with_limit(item, max_item_bytes)?;
-                if let Some(cond) = condition {
-                    cond.validate_with_limit(max_item_bytes)?;
-                }
-                Ok(())
+                condition.as_ref()
             }
             Self::Update {
-                table_id,
                 key,
                 update,
                 condition,
+                ..
             } => {
-                table_id.validate()?;
                 key.validate()?;
                 update.validate_with_limit(max_item_bytes)?;
-                if let Some(cond) = condition {
-                    cond.validate_with_limit(max_item_bytes)?;
-                }
-                Ok(())
+                condition.as_ref()
             }
-            Self::Delete {
-                table_id,
-                key,
-                condition,
-            } => {
-                table_id.validate()?;
+            Self::Delete { key, condition, .. } => {
                 key.validate()?;
-                if let Some(cond) = condition {
-                    cond.validate_with_limit(max_item_bytes)?;
-                }
-                Ok(())
+                condition.as_ref()
             }
-        }
+        };
+        cond.map_or(Ok(()), |c| c.validate_with_limit(max_item_bytes))
     }
 }
 
@@ -352,22 +288,19 @@ impl TransactWriteReq {
     }
 
     pub fn validate_with_limit(&self, max_item_bytes: usize) -> Result<()> {
-        if let Some(token) = &self.client_request_token
-            && (token.is_empty() || token.len() > MAX_REQ_TOKEN_BYTES)
-        {
-            return Err(Error::InvalidArgument(
-                "client request token must be 1..=64 bytes".into(),
-            ));
+        if let Some(token) = &self.client_request_token {
+            ensure(
+                (1..=MAX_REQ_TOKEN_BYTES).contains(&token.len()),
+                "client request token must be 1..=64 bytes",
+            )?;
         }
-        if self.items.is_empty() || self.items.len() > MAX_TRANSACT_WRITE_ITEMS {
-            return Err(Error::InvalidArgument(
-                "transact write must contain 1..=100 items".into(),
-            ));
-        }
-        for action in &self.items {
-            action.validate_with_limit(max_item_bytes)?;
-        }
-        Ok(())
+        ensure(
+            (1..=MAX_TRANSACT_WRITE_ITEMS).contains(&self.items.len()),
+            "transact write must contain 1..=100 items",
+        )?;
+        self.items
+            .iter()
+            .try_for_each(|a| a.validate_with_limit(max_item_bytes))
     }
 }
 
@@ -462,43 +395,49 @@ impl VectorQueryReq {
             &self.index_name,
             "vector index name must be 3..=255 ASCII [a-zA-Z0-9_.-]",
         )?;
-        if let Some(pk) = &self.partition_key {
-            pk.validate()?;
+        self.partition_key
+            .as_ref()
+            .map_or(Ok(()), AttributeValue::validate)?;
+        validate_dense_query_vec(
+            &self.vector,
+            "query vector dimension must be within 1..=16384",
+            "query vector must contain only finite f32 values",
+        )?;
+        validate_vector_search_bounds(self.top_k, self.nprobe)?;
+        if let Some(oversample) = self.oversample {
+            ensure(
+                (1..=MAX_VECTOR_OVERSAMPLE).contains(&oversample),
+                "oversample factor must be within 1..=64",
+            )?;
         }
-        if self.vector.is_empty() || self.vector.len() > MAX_VECTOR_DIMENSION as usize {
-            return Err(Error::InvalidArgument(
-                "query vector dimension must be within 1..=16384".into(),
-            ));
-        }
-        if self.vector.iter().any(|x| !x.is_finite()) {
-            return Err(Error::InvalidArgument(
-                "query vector must contain only finite f32 values".into(),
-            ));
-        }
-        if self.top_k == 0 || self.top_k > MAX_VECTOR_TOP_K {
-            return Err(Error::InvalidArgument(
-                "top_k must be within 1..=1024".into(),
-            ));
-        }
-        if let Some(nprobe) = self.nprobe
-            && (nprobe == 0 || nprobe > MAX_VECTOR_NPROBE)
-        {
-            return Err(Error::InvalidArgument(
-                "nprobe must be within 1..=1024".into(),
-            ));
-        }
-        if let Some(oversample) = self.oversample
-            && (oversample == 0 || oversample > MAX_VECTOR_OVERSAMPLE)
-        {
-            return Err(Error::InvalidArgument(
-                "oversample factor must be within 1..=64".into(),
-            ));
-        }
-        if let Some(filter) = &self.filter {
-            filter.validate()?;
-        }
-        Ok(())
+        self.filter.as_ref().map_or(Ok(()), FilterExpr::validate)
     }
+}
+
+pub(super) fn validate_dense_query_vec(
+    vec: &[f32],
+    dim_err: &'static str,
+    finite_err: &'static str,
+) -> Result<()> {
+    ensure(
+        (1..=MAX_VECTOR_DIMENSION as usize).contains(&vec.len()),
+        dim_err,
+    )?;
+    ensure(vec.iter().all(|x| x.is_finite()), finite_err)
+}
+
+pub(super) fn validate_vector_search_bounds(top_k: usize, nprobe: Option<usize>) -> Result<()> {
+    ensure(
+        (1..=MAX_VECTOR_TOP_K).contains(&top_k),
+        "top_k must be within 1..=1024",
+    )?;
+    if let Some(nprobe) = nprobe {
+        ensure(
+            (1..=MAX_VECTOR_NPROBE).contains(&nprobe),
+            "nprobe must be within 1..=1024",
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -577,12 +516,10 @@ impl PollCdcReq {
     pub fn validate(&self) -> Result<()> {
         self.table_id.validate()?;
         self.partition_id.validate()?;
-        if self.limit == 0 || self.limit > MAX_CDC_POLL_LIMIT {
-            return Err(Error::InvalidArgument(
-                "poll_cdc limit must be within 1..=1024".into(),
-            ));
-        }
-        Ok(())
+        ensure(
+            (1..=MAX_CDC_POLL_LIMIT).contains(&self.limit),
+            "poll_cdc limit must be within 1..=1024",
+        )
     }
 }
 

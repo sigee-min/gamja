@@ -11,8 +11,7 @@ pub(crate) use exec::PendingSlabRelease;
 pub(super) use staging::Staging;
 
 use self::codec::{
-    entry_wire_len, entry_wire_len_parts, validate_auto_rag_key, validate_branch_key,
-    validate_table_key,
+    entry_wire_len_parts, validate_auto_rag_key, validate_branch_key, validate_table_key,
 };
 use super::projection::RowPreimage;
 use crate::engine::hybrid::{
@@ -426,90 +425,13 @@ impl TableWriteTx {
 
     fn stage_validated_put(
         &mut self,
-        key: &[u8],
-        value: impl AsRef<[u8]> + Into<Vec<u8>>,
-        validate_key: fn(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        validate_key(key)?;
-        if value.as_ref().len() > MAX_VALUE_BYTES {
-            return Err(Error::InvalidArgument(
-                "table value exceeds volume max value bytes".into(),
-            ));
-        }
-        self.stage_entry(
-            key,
-            StagedValue::Put {
-                bytes: value.into(),
-                cold_manifest_bytes: None,
-            },
-        )
-    }
-
-    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.stage_validated_put(key, value, validate_table_key)
-    }
-
-    pub(crate) fn put_branch_kv(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.stage_validated_put(key, value, validate_branch_key)
-    }
-
-    pub(crate) fn delete_branch_kv(&mut self, key: &[u8]) -> Result<()> {
-        validate_branch_key(key)?;
-        self.stage_entry(key, StagedValue::Delete)
-    }
-
-    pub(crate) fn put_auto_rag_kv(&mut self, key: &[u8], value: Vec<u8>) -> Result<()> {
-        self.stage_validated_put(key, value, validate_auto_rag_key)
-    }
-
-    pub(crate) fn delete_auto_rag_kv(&mut self, key: &[u8]) -> Result<()> {
-        validate_auto_rag_key(key)?;
-        self.stage_entry(key, StagedValue::Delete)
-    }
-
-    /// Stages an owned `(key, value)` put without copying either buffer.
-    pub(crate) fn put_owned(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
-        self.stage_owned_put(key, value, None, None)
-    }
-
-    pub(crate) fn put_cold_manifest(
-        &mut self,
-        table: TableId,
-        key: Vec<u8>,
-        encoded: Vec<u8>,
-        logical_bytes: u64,
-    ) -> Result<()> {
-        let old_raw = self.get(&key)?;
-        if let Some(raw) = old_raw {
-            self.retire_blob(table, &key, &raw)?;
-        }
-        let stored = crate::engine::codec::encode_raw_or_slab_owned_tx(self, encoded, None)?;
-        self.stage_owned_put(key, stored, Some(logical_bytes), None)
-    }
-
-    pub(super) fn stage_projected_row(
-        &mut self,
-        key: Vec<u8>,
-        value: Option<Vec<u8>>,
-        old: &RowPreimage,
-    ) -> Result<()> {
-        match value {
-            Some(value) => self.stage_owned_put(key, value, None, Some(old)),
-            None => {
-                validate_table_key(&key)?;
-                self.stage_entry_owned(key, StagedValue::Delete, Some(old))
-            }
-        }
-    }
-
-    fn stage_owned_put(
-        &mut self,
         key: Vec<u8>,
         value: Vec<u8>,
+        validate_key: fn(&[u8]) -> Result<()>,
         cold_manifest_bytes: Option<u64>,
         old: Option<&RowPreimage>,
     ) -> Result<()> {
-        validate_table_key(&key)?;
+        validate_key(&key)?;
         if value.len() > MAX_VALUE_BYTES {
             return Err(Error::InvalidArgument(
                 "table value exceeds volume max value bytes".into(),
@@ -525,20 +447,84 @@ impl TableWriteTx {
         )
     }
 
-    /// Stages an owned value put for a borrowed key without copying the value buffer.
+    fn stage_validated_delete(
+        &mut self,
+        key: Vec<u8>,
+        validate_key: fn(&[u8]) -> Result<()>,
+        old: Option<&RowPreimage>,
+    ) -> Result<()> {
+        validate_key(&key)?;
+        self.stage_entry_owned(key, StagedValue::Delete, old)
+    }
+
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.stage_validated_put(key.to_vec(), value.to_vec(), validate_table_key, None, None)
+    }
+
+    pub(crate) fn put_branch_kv(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.stage_validated_put(
+            key.to_vec(),
+            value.to_vec(),
+            validate_branch_key,
+            None,
+            None,
+        )
+    }
+
+    pub(crate) fn delete_branch_kv(&mut self, key: &[u8]) -> Result<()> {
+        self.stage_validated_delete(key.to_vec(), validate_branch_key, None)
+    }
+
+    pub(crate) fn put_auto_rag_kv(&mut self, key: &[u8], value: Vec<u8>) -> Result<()> {
+        self.stage_validated_put(key.to_vec(), value, validate_auto_rag_key, None, None)
+    }
+
+    pub(crate) fn delete_auto_rag_kv(&mut self, key: &[u8]) -> Result<()> {
+        self.stage_validated_delete(key.to_vec(), validate_auto_rag_key, None)
+    }
+
+    pub(crate) fn put_owned(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        self.stage_validated_put(key, value, validate_table_key, None, None)
+    }
+
+    pub(crate) fn put_cold_manifest(
+        &mut self,
+        table: TableId,
+        key: Vec<u8>,
+        encoded: Vec<u8>,
+        logical_bytes: u64,
+    ) -> Result<()> {
+        if let Some(raw) = self.get(&key)? {
+            self.retire_blob(table, &key, &raw)?;
+        }
+        let stored = crate::engine::codec::encode_raw_or_slab_owned_tx(self, encoded, None)?;
+        self.stage_validated_put(key, stored, validate_table_key, Some(logical_bytes), None)
+    }
+
+    pub(super) fn stage_projected_row(
+        &mut self,
+        key: Vec<u8>,
+        value: Option<Vec<u8>>,
+        old: &RowPreimage,
+    ) -> Result<()> {
+        match value {
+            Some(value) => {
+                self.stage_validated_put(key, value, validate_table_key, None, Some(old))
+            }
+            None => self.stage_validated_delete(key, validate_table_key, Some(old)),
+        }
+    }
+
     pub(crate) fn put_value_owned(&mut self, key: &[u8], value: Vec<u8>) -> Result<()> {
-        self.stage_validated_put(key, value, validate_table_key)
+        self.stage_validated_put(key.to_vec(), value, validate_table_key, None, None)
     }
 
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
-        validate_table_key(key)?;
-        self.stage_entry(key, StagedValue::Delete)
+        self.stage_validated_delete(key.to_vec(), validate_table_key, None)
     }
 
-    /// Stages an owned key deletion without cloning the key buffer.
     pub(crate) fn delete_owned(&mut self, key: Vec<u8>) -> Result<()> {
-        validate_table_key(&key)?;
-        self.stage_entry_owned(key, StagedValue::Delete, None)
+        self.stage_validated_delete(key, validate_table_key, None)
     }
 
     pub(in crate::engine) fn clear_history_classes(&mut self) {
@@ -577,31 +563,6 @@ impl TableWriteTx {
             && !self.staged.contains_key(key)
         {
             return Err(Error::InvalidArgument(WRITE_OP_LIMIT_ERROR.into()));
-        }
-        Ok(())
-    }
-
-    fn stage_entry(&mut self, key: &[u8], next: StagedValue) -> Result<()> {
-        self.check_table_op_limit(key)?;
-        self.track_row(key, &next, None)?;
-        let next_cost = entry_wire_len(key, &next);
-        let next_ops = next.tx_ops();
-        if let Some(old) = self.staged.get_mut(key) {
-            let prev_cost = entry_wire_len(key, old);
-            let prev_ops = old.tx_ops();
-            let prev = std::mem::replace(old, next);
-            if let Some(sp) = self.savepoints.last_mut() {
-                sp.record(key.to_vec(), Some(prev));
-            }
-            self.estimated_bytes = self.estimated_bytes - prev_cost + next_cost;
-            self.tx_ops = self.tx_ops - prev_ops + next_ops;
-        } else {
-            if let Some(sp) = self.savepoints.last_mut() {
-                sp.record(key.to_vec(), None);
-            }
-            self.staged.insert(key.to_vec(), next);
-            self.estimated_bytes += next_cost;
-            self.tx_ops += next_ops;
         }
         Ok(())
     }

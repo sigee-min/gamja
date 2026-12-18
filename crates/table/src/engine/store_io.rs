@@ -184,31 +184,21 @@ pub fn scan_snapshot_prefix(
         {
             return Ok(());
         }
+        let mut step = |k: &[u8], v: &[u8]| {
+            Ok(if visit(k, v)? {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            })
+        };
         if let Some(initial_after) = after_exclusive {
-            let _ = PageCursorIter::from_fetcher(
-                prefix,
-                MAX_SCAN,
-                |after: Option<&[u8]>, limit: usize| {
-                    snap.scan_prefix(prefix, after.or(Some(initial_after)), limit)
-                },
-            )
-            .visit_until(|k, v| {
-                if visit(k, v)? {
-                    Ok(ControlFlow::Continue(()))
-                } else {
-                    Ok(ControlFlow::Break(()))
-                }
-            })?;
+            PageCursorIter::from_fetcher(prefix, MAX_SCAN, |after: Option<&[u8]>, limit| {
+                snap.scan_prefix(prefix, after.or(Some(initial_after)), limit)
+            })
+            .visit_until(&mut step)?;
         } else {
-            let _ = snap
-                .scan_prefix_iter(prefix, MAX_SCAN)
-                .visit_until(|k, v| {
-                    if visit(k, v)? {
-                        Ok(ControlFlow::Continue(()))
-                    } else {
-                        Ok(ControlFlow::Break(()))
-                    }
-                })?;
+            snap.scan_prefix_iter(prefix, MAX_SCAN)
+                .visit_until(&mut step)?;
         }
         return Ok(());
     }
@@ -276,9 +266,10 @@ pub fn scan_tx_prefix(
     Ok(())
 }
 
-/// Persists an encoded `PostingList` (`GJSPFR01`) under `\x82tbl/<tid>/vec_list/...` and its
-/// contiguous raw rerank vectors under `\x82tbl/<tid>/vec_raw/...` via `SlabPort`,
-/// returning `(old_logical_bytes, new_logical_bytes)` for incremental manifest byte accounting.
+fn opt_stored_bytes(raw: Option<&[u8]>) -> Result<u64> {
+    Ok(raw.map(stored_raw_or_slab_bytes).transpose()?.unwrap_or(0) as u64)
+}
+
 pub fn write_posting_list(
     tx: &mut TableWriteTx,
     table_id: TableId,
@@ -291,17 +282,8 @@ pub fn write_posting_list(
 
     let old_list_raw = tx.get(&list_key)?;
     let old_raw_raw = tx.get(&raw_key)?;
-    let old_list_bytes = old_list_raw
-        .as_deref()
-        .map(stored_raw_or_slab_bytes)
-        .transpose()?
-        .unwrap_or(0) as u64;
-    let old_raw_bytes = old_raw_raw
-        .as_deref()
-        .map(stored_raw_or_slab_bytes)
-        .transpose()?
-        .unwrap_or(0) as u64;
-    let old_bytes = old_list_bytes.saturating_add(old_raw_bytes);
+    let old_bytes = opt_stored_bytes(old_list_raw.as_deref())?
+        .saturating_add(opt_stored_bytes(old_raw_raw.as_deref())?);
 
     let new_bytes = (encoded.len() as u64).saturating_add(list.raw_vecs.len() as u64);
     let stored_list = encode_raw_or_slab_owned_tx(tx, encoded, old_list_raw.as_deref())?;
@@ -414,11 +396,7 @@ pub fn write_centroid_directory_tx(
     let encoded = dir.encode()?;
     let new_bytes = encoded.len() as u64;
     let old_raw = tx.get(&key)?;
-    let old_bytes = old_raw
-        .as_deref()
-        .map(stored_raw_or_slab_bytes)
-        .transpose()?
-        .unwrap_or(0) as u64;
+    let old_bytes = opt_stored_bytes(old_raw.as_deref())?;
     if let Some(raw) = old_raw {
         tx.retire_blob(table_id, &key, &raw)?;
     }

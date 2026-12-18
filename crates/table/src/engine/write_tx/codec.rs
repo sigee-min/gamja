@@ -198,10 +198,6 @@ pub(super) fn validate_auto_rag_key(key: &[u8]) -> Result<()> {
     check_key_len(key, "Auto-RAG write key")
 }
 
-pub(super) fn entry_wire_len(key: &[u8], value: &StagedValue) -> usize {
-    entry_wire_len_parts(key.len(), value)
-}
-
 pub(super) fn entry_wire_len_parts(key_len: usize, value: &StagedValue) -> usize {
     match value {
         StagedValue::Put { bytes, .. } => 1 + 4 + key_len + 4 + bytes.len(),

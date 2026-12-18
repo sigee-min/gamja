@@ -267,19 +267,28 @@ impl<'a> GsiApplier<'a> {
         req.validate_with_limit(schema.max_item_bytes())?;
         let mut ops: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
         for mutation in &req.mutations {
-            match mutation {
+            let (index_name, gsi_pk, gsi_sk, base_key, item) = match mutation {
                 GsiMutation::Put {
                     index_name,
                     gsi_pk,
                     gsi_sk,
                     base_key,
                     projected_item,
-                } => {
-                    let gsi = schema
-                        .gsis
-                        .iter()
-                        .find(|g| g.name == *index_name)
-                        .ok_or_else(|| Error::InvalidArgument("GSI index not found".into()))?;
+                } => (index_name, gsi_pk, gsi_sk, base_key, Some(projected_item)),
+                GsiMutation::Delete {
+                    index_name,
+                    gsi_pk,
+                    gsi_sk,
+                    base_key,
+                } => (index_name, gsi_pk, gsi_sk, base_key, None),
+            };
+            let gsi = schema
+                .gsis
+                .iter()
+                .find(|g| g.name == *index_name)
+                .ok_or_else(|| Error::InvalidArgument("GSI index not found".into()))?;
+            let val = match item {
+                Some(projected_item) => {
                     if gsi_pk.kind() != gsi.key_schema.partition_key.kind {
                         return Err(Error::InvalidArgument(
                             "GSI partition key type mismatch".into(),
@@ -294,28 +303,16 @@ impl<'a> GsiApplier<'a> {
                             ));
                         }
                     }
-                    let gsi_id = keys::deterministic_index_id(&gsi.name);
-                    let k = keys::gsi_key(schema.id, gsi_id, gsi_pk, gsi_sk.as_ref(), base_key)?;
-                    let encoded =
-                        encode_lsi_value_with_limit(projected_item, schema.max_item_bytes())?;
-                    ops.insert(k, Some(encoded));
+                    Some(encode_lsi_value_with_limit(
+                        projected_item,
+                        schema.max_item_bytes(),
+                    )?)
                 }
-                GsiMutation::Delete {
-                    index_name,
-                    gsi_pk,
-                    gsi_sk,
-                    base_key,
-                } => {
-                    let gsi = schema
-                        .gsis
-                        .iter()
-                        .find(|g| g.name == *index_name)
-                        .ok_or_else(|| Error::InvalidArgument("GSI index not found".into()))?;
-                    let gsi_id = keys::deterministic_index_id(&gsi.name);
-                    let k = keys::gsi_key(schema.id, gsi_id, gsi_pk, gsi_sk.as_ref(), base_key)?;
-                    ops.insert(k, None);
-                }
-            }
+                None => None,
+            };
+            let gsi_id = keys::deterministic_index_id(&gsi.name);
+            let k = keys::gsi_key(schema.id, gsi_id, gsi_pk, gsi_sk.as_ref(), base_key)?;
+            ops.insert(k, val);
         }
         if ops.is_empty() {
             return Ok(());
@@ -357,34 +354,22 @@ pub(crate) fn collapse_gsi_ops(
         .collect();
     for record in records {
         for &(gsi_id, gsi) in &gsis {
-            let old_keys = record
-                .old_image
-                .as_ref()
-                .and_then(|item| extract_gsi_keys(item, gsi).ok().flatten());
-            let new_keys = record
-                .new_image
-                .as_ref()
-                .and_then(|item| extract_gsi_keys(item, gsi).ok().flatten());
-            let old_k = match &old_keys {
-                Some((gpk, gsk)) => Some(keys::gsi_key(
+            let make_key = |img: Option<&contracts::table::Item>| -> Result<Option<Vec<u8>>> {
+                let Some((gpk, gsk)) =
+                    img.and_then(|item| extract_gsi_keys(item, gsi).ok().flatten())
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(keys::gsi_key(
                     schema.id,
                     gsi_id,
-                    gpk,
+                    &gpk,
                     gsk.as_ref(),
                     &record.key,
-                )?),
-                None => None,
+                )?))
             };
-            let new_k = match &new_keys {
-                Some((gpk, gsk)) => Some(keys::gsi_key(
-                    schema.id,
-                    gsi_id,
-                    gpk,
-                    gsk.as_ref(),
-                    &record.key,
-                )?),
-                None => None,
-            };
+            let old_k = make_key(record.old_image.as_ref())?;
+            let new_k = make_key(record.new_image.as_ref())?;
             if let Some(ok) = old_k
                 && new_k.as_ref() != Some(&ok)
             {

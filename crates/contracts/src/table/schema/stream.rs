@@ -1,7 +1,10 @@
 //! Table stream configuration and deterministic schema revision updates.
 
 use super::TableSchema;
-use crate::{binary_serde::skip_none_in_human_readable as skip_none, table::TableConflict};
+use crate::{
+    binary_serde::skip_none_in_human_readable as skip_none,
+    table::{TableConflict, ensure},
+};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -56,33 +59,31 @@ pub struct StreamGeneration {
     pub closure_seq: Option<u64>,
 }
 
+fn validate_stream_label_ms(label_ms: u64) -> Result<()> {
+    ensure(
+        model::time::UtcDateTime::from_unix_secs(label_ms / 1000).year <= 9999,
+        "stream label is outside RFC3339 range",
+    )
+}
+
 impl StreamGeneration {
     pub fn label(&self) -> String {
         format_stream_label(self.label_ms)
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.label_ms == 0 || self.activation_seq == 0 {
-            return Err(Error::InvalidArgument(
-                "stream generation requires non-zero label and activation sequence".into(),
-            ));
-        }
-        if model::time::UtcDateTime::from_unix_secs(self.label_ms / 1000).year > 9999 {
-            return Err(Error::InvalidArgument(
-                "stream label is outside RFC3339 range".into(),
-            ));
-        }
-        if self.enabled != self.closure_seq.is_none() {
-            return Err(Error::InvalidArgument(
-                "enabled stream generation cannot be closed; disabled generation requires closure_seq"
-                    .into(),
-            ));
-        }
-        Ok(())
+        ensure(
+            self.label_ms != 0 && self.activation_seq != 0,
+            "stream generation requires non-zero label and activation sequence",
+        )?;
+        validate_stream_label_ms(self.label_ms)?;
+        ensure(
+            self.enabled == self.closure_seq.is_none(),
+            "enabled stream generation cannot be closed; disabled generation requires closure_seq",
+        )
     }
 }
 
-/// Persisted stream metadata. The last activation timestamp survives disablement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamSpecification {
     pub enabled: bool,
@@ -92,15 +93,11 @@ pub struct StreamSpecification {
 
 impl StreamSpecification {
     pub fn validate(&self) -> Result<()> {
-        if self.enabled != self.view_type.is_some() || (self.enabled && self.label_ms == 0) {
-            return Err(Error::InvalidArgument("enabled streams require a view type and label; disabled streams cannot have a view type".into()));
-        }
-        if model::time::UtcDateTime::from_unix_secs(self.label_ms / 1000).year > 9999 {
-            return Err(Error::InvalidArgument(
-                "stream label is outside RFC3339 range".into(),
-            ));
-        }
-        Ok(())
+        ensure(
+            self.enabled == self.view_type.is_some() && (!self.enabled || self.label_ms != 0),
+            "enabled streams require a view type and label; disabled streams cannot have a view type",
+        )?;
+        validate_stream_label_ms(self.label_ms)
     }
 
     pub fn label(&self) -> String {

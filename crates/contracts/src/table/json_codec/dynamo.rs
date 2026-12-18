@@ -3,6 +3,7 @@
 use crate::table::{
     AttributeValue, Item, KeySchema, MAX_ATTRIBUTE_DEPTH, MAX_ITEM_BYTES, MAX_MULTI_VECTOR_DIM,
     MAX_MULTI_VECTOR_TOKENS, MAX_SPARSE_TERMS, MAX_VECTOR_DIMENSION, ReturnValues, TableKey,
+    ensure, invalid,
     item::{add_bytes, check_collection_len, check_item_len, validate_item_attr_name},
     validate_item,
 };
@@ -35,23 +36,20 @@ pub fn decode_attr_value(val: &Value) -> Result<AttributeValue> {
 }
 
 fn decode_attr_inner(val: &Value, depth: usize, budget: &mut ByteBudget) -> Result<AttributeValue> {
-    if depth >= MAX_ATTRIBUTE_DEPTH {
-        return Err(Error::InvalidArgument(
-            "AttributeValue exceeds maximum nesting depth of 32".into(),
-        ));
-    }
+    ensure(
+        depth < MAX_ATTRIBUTE_DEPTH,
+        "AttributeValue exceeds maximum nesting depth of 32",
+    )?;
     let obj = val
         .as_object()
-        .ok_or_else(|| Error::InvalidArgument("AttributeValue must be a JSON object".into()))?;
-    if obj.len() != 1 {
-        return Err(Error::InvalidArgument(
-            "AttributeValue object must contain exactly one type tag".into(),
-        ));
-    }
-    let Some((tag, inner)) = obj.iter().next() else {
-        return Err(Error::InvalidArgument(
-            "AttributeValue object must contain exactly one type tag".into(),
-        ));
+        .ok_or_else(|| invalid("AttributeValue must be a JSON object"))?;
+    let (tag, inner) = match obj.iter().next() {
+        Some(pair) if obj.len() == 1 => pair,
+        _ => {
+            return Err(invalid(
+                "AttributeValue object must contain exactly one type tag",
+            ));
+        }
     };
     let decoded = match tag.as_str() {
         "S" | "N" => {
@@ -66,42 +64,43 @@ fn decode_attr_inner(val: &Value, depth: usize, budget: &mut ByteBudget) -> Resu
             }
         }
         "B" => {
-            let b64 = inner.as_str().ok_or_else(|| {
-                Error::InvalidArgument("AttributeValue B must be base64 string".into())
-            })?;
+            let b64 = inner
+                .as_str()
+                .ok_or_else(|| invalid("AttributeValue B must be base64 string"))?;
             AttributeValue::B(decode_binary(b64, "AttributeValue B", budget)?)
         }
         "BOOL" => {
             budget.charge(1)?;
-            AttributeValue::Bool(inner.as_bool().ok_or_else(|| {
-                Error::InvalidArgument("AttributeValue BOOL must be boolean".into())
-            })?)
+            AttributeValue::Bool(
+                inner
+                    .as_bool()
+                    .ok_or_else(|| invalid("AttributeValue BOOL must be boolean"))?,
+            )
         }
         "NULL" => {
             budget.charge(1)?;
-            if inner.as_bool() != Some(true) {
-                return Err(Error::InvalidArgument(
-                    "AttributeValue NULL must be true".into(),
-                ));
-            }
+            ensure(
+                inner.as_bool() == Some(true),
+                "AttributeValue NULL must be true",
+            )?;
             AttributeValue::Null
         }
         "L" => {
-            let arr = inner.as_array().ok_or_else(|| {
-                Error::InvalidArgument("AttributeValue L must be an array".into())
-            })?;
+            let arr = inner
+                .as_array()
+                .ok_or_else(|| invalid("AttributeValue L must be an array"))?;
             check_collection_len(arr.len())?;
             budget.charge(4)?;
-            let mut out = Vec::with_capacity(arr.len());
-            for elem in arr {
-                out.push(decode_attr_inner(elem, depth + 1, budget)?);
-            }
-            AttributeValue::L(out)
+            AttributeValue::L(
+                arr.iter()
+                    .map(|e| decode_attr_inner(e, depth + 1, budget))
+                    .collect::<Result<_>>()?,
+            )
         }
         "M" => {
-            let map = inner.as_object().ok_or_else(|| {
-                Error::InvalidArgument("AttributeValue M must be an object".into())
-            })?;
+            let map = inner
+                .as_object()
+                .ok_or_else(|| invalid("AttributeValue M must be an object"))?;
             check_collection_len(map.len())?;
             budget.charge(4)?;
             AttributeValue::M(decode_fields(map, depth + 1, budget)?)
@@ -109,20 +108,20 @@ fn decode_attr_inner(val: &Value, depth: usize, budget: &mut ByteBudget) -> Resu
         "SS" => AttributeValue::Ss(decode_string_array(inner, "SS", budget)?),
         "NS" => AttributeValue::Ns(decode_string_array(inner, "NS", budget)?),
         "BS" => {
-            let arr = inner.as_array().ok_or_else(|| {
-                Error::InvalidArgument("AttributeValue BS must be an array".into())
-            })?;
+            let arr = inner
+                .as_array()
+                .ok_or_else(|| invalid("AttributeValue BS must be an array"))?;
             check_collection_len(arr.len())?;
-            let mut out = Vec::with_capacity(arr.len());
-            for elem in arr {
-                let s = elem.as_str().ok_or_else(|| {
-                    Error::InvalidArgument(
-                        "AttributeValue BS elements must be base64 strings".into(),
-                    )
-                })?;
-                out.push(decode_binary(s, "BS", budget)?);
-            }
-            AttributeValue::Bs(out)
+            AttributeValue::Bs(
+                arr.iter()
+                    .map(|e| {
+                        let s = e.as_str().ok_or_else(|| {
+                            invalid("AttributeValue BS elements must be base64 strings")
+                        })?;
+                        decode_binary(s, "BS", budget)
+                    })
+                    .collect::<Result<_>>()?,
+            )
         }
         "V" => AttributeValue::V(decode_f32_slice_bounded(
             inner,
@@ -216,68 +215,62 @@ pub fn decode_sparse_vector(val: &Value) -> Result<Vec<(u32, f32)>> {
     decode_sparse_vector_bounded(val, &mut ByteBudget::new(usize::MAX))
 }
 
+fn parse_sparse_weight(raw: &Value) -> Result<f32> {
+    let w = raw
+        .as_f64()
+        .ok_or_else(|| invalid("sparse vector weight must be a number"))? as f32;
+    ensure(
+        w.is_finite() && w > 0.0,
+        "sparse vector weights must be finite and > 0.0",
+    )?;
+    Ok(w)
+}
+
 fn decode_sparse_vector_bounded(val: &Value, budget: &mut ByteBudget) -> Result<Vec<(u32, f32)>> {
+    let charge = |len: usize, budget: &mut ByteBudget| -> Result<()> {
+        ensure(
+            len <= MAX_SPARSE_TERMS,
+            "sparse vector exceeds maximum of 16384 terms",
+        )?;
+        budget.charge(4 + len * (size_of::<u32>() + size_of::<f32>()))
+    };
     if let Some(arr) = val.as_array() {
-        if arr.len() > MAX_SPARSE_TERMS {
-            return Err(Error::InvalidArgument(
-                "sparse vector exceeds maximum of 16384 terms".into(),
-            ));
-        }
-        budget.charge(4 + arr.len() * (size_of::<u32>() + size_of::<f32>()))?;
-        let mut out = Vec::with_capacity(arr.len());
-        for pair in arr {
-            let elems = pair.as_array().ok_or_else(|| {
-                Error::InvalidArgument("sparse vector entry must be [term_id, weight]".into())
-            })?;
-            if elems.len() != 2 {
-                return Err(Error::InvalidArgument(
-                    "sparse vector entry must have exactly 2 elements [term_id, weight]".into(),
-                ));
-            }
-            let raw_id = elems[0].as_u64().ok_or_else(|| {
-                Error::InvalidArgument("sparse vector term_id must be an unsigned integer".into())
-            })?;
-            let term_id = u32::try_from(raw_id)
-                .map_err(|_| Error::InvalidArgument("sparse vector term_id exceeds u32".into()))?;
-            let weight = elems[1].as_f64().ok_or_else(|| {
-                Error::InvalidArgument("sparse vector weight must be a number".into())
-            })? as f32;
-            if !weight.is_finite() || weight <= 0.0 {
-                return Err(Error::InvalidArgument(
-                    "sparse vector weights must be finite and > 0.0".into(),
-                ));
-            }
-            out.push((term_id, weight));
-        }
-        return Ok(out);
+        charge(arr.len(), budget)?;
+        return arr
+            .iter()
+            .map(|pair| {
+                let elems = pair
+                    .as_array()
+                    .ok_or_else(|| invalid("sparse vector entry must be [term_id, weight]"))?;
+                ensure(
+                    elems.len() == 2,
+                    "sparse vector entry must have exactly 2 elements [term_id, weight]",
+                )?;
+                let raw_id = elems[0]
+                    .as_u64()
+                    .ok_or_else(|| invalid("sparse vector term_id must be an unsigned integer"))?;
+                let id = u32::try_from(raw_id)
+                    .map_err(|_| invalid("sparse vector term_id exceeds u32"))?;
+                Ok((id, parse_sparse_weight(&elems[1])?))
+            })
+            .collect();
     }
     if let Some(obj) = val.as_object() {
-        if obj.len() > MAX_SPARSE_TERMS {
-            return Err(Error::InvalidArgument(
-                "sparse vector exceeds maximum of 16384 terms".into(),
-            ));
-        }
-        budget.charge(4 + obj.len() * (size_of::<u32>() + size_of::<f32>()))?;
-        let mut out = Vec::with_capacity(obj.len());
-        for (k, raw_w) in obj {
-            let term_id: u32 = k.parse().map_err(|_| {
-                Error::InvalidArgument("sparse vector object key must be a u32 term_id".into())
-            })?;
-            let weight = raw_w.as_f64().ok_or_else(|| {
-                Error::InvalidArgument("sparse vector weight must be a number".into())
-            })? as f32;
-            if !weight.is_finite() || weight <= 0.0 {
-                return Err(Error::InvalidArgument(
-                    "sparse vector weights must be finite and > 0.0".into(),
-                ));
-            }
-            out.push((term_id, weight));
-        }
+        charge(obj.len(), budget)?;
+        let mut out: Vec<_> = obj
+            .iter()
+            .map(|(k, w)| {
+                let id: u32 = k
+                    .parse()
+                    .map_err(|_| invalid("sparse vector object key must be a u32 term_id"))?;
+                Ok((id, parse_sparse_weight(w)?))
+            })
+            .collect::<Result<_>>()?;
         out.sort_by_key(|&(id, _)| id);
         return Ok(out);
     }
-    Err(Error::InvalidArgument(
-        "sparse vector must be [[term_id, weight], ...] or {\"term_id\": weight}".into(),
+    Err(invalid(
+        "sparse vector must be [[term_id, weight], ...] or {\"term_id\": weight}",
     ))
 }
 
@@ -322,75 +315,54 @@ pub fn encode_attr_value(val: &AttributeValue) -> Result<Value> {
 // The public encoders validate the entire tree before building JSON, so
 // converting a vector element to a JSON float always preserves its value.
 fn encode_validated_attr(val: &AttributeValue) -> Value {
-    let mut obj = Map::with_capacity(1);
-    match val {
-        AttributeValue::S(s) => {
-            obj.insert("S".into(), Value::String(s.clone()));
-        }
-        AttributeValue::N(n) => {
-            obj.insert("N".into(), Value::String(n.clone()));
-        }
-        AttributeValue::B(b) => {
-            obj.insert("B".into(), Value::String(STANDARD.encode(b)));
-        }
-        AttributeValue::Bool(b) => {
-            obj.insert("BOOL".into(), Value::Bool(*b));
-        }
-        AttributeValue::Null => {
-            obj.insert("NULL".into(), Value::Bool(true));
-        }
-        AttributeValue::L(list) => {
-            obj.insert(
-                "L".into(),
-                Value::Array(list.iter().map(encode_validated_attr).collect()),
-            );
-        }
-        AttributeValue::M(map) => {
-            obj.insert("M".into(), Value::Object(encode_validated_item(map)));
-        }
-        AttributeValue::Ss(ss) => {
-            obj.insert(
-                "SS".into(),
-                Value::Array(ss.iter().cloned().map(Value::String).collect()),
-            );
-        }
-        AttributeValue::Ns(ns) => {
-            obj.insert(
-                "NS".into(),
-                Value::Array(ns.iter().cloned().map(Value::String).collect()),
-            );
-        }
-        AttributeValue::Bs(bs) => {
-            obj.insert(
-                "BS".into(),
-                Value::Array(
-                    bs.iter()
-                        .map(|b| Value::String(STANDARD.encode(b)))
-                        .collect(),
-                ),
-            );
-        }
-        AttributeValue::V(vec) => {
-            obj.insert("V".into(), encode_f32_slice(vec));
-        }
-        AttributeValue::SparseVector(terms) => {
-            let pairs = terms
-                .iter()
-                .map(|&(id, w)| {
-                    Value::Array(vec![
-                        Value::Number(Number::from(id)),
-                        Value::from(f64::from(w)),
-                    ])
-                })
-                .collect();
-            obj.insert("SV".into(), Value::Array(pairs));
-        }
-        AttributeValue::MultiVector(tokens) => {
-            let rows = tokens.iter().map(|t| encode_f32_slice(t)).collect();
-            obj.insert("MV".into(), Value::Array(rows));
-        }
-    }
-    Value::Object(obj)
+    let (tag, inner) = match val {
+        AttributeValue::S(s) => ("S", Value::String(s.clone())),
+        AttributeValue::N(n) => ("N", Value::String(n.clone())),
+        AttributeValue::B(b) => ("B", Value::String(STANDARD.encode(b))),
+        AttributeValue::Bool(b) => ("BOOL", Value::Bool(*b)),
+        AttributeValue::Null => ("NULL", Value::Bool(true)),
+        AttributeValue::L(list) => (
+            "L",
+            Value::Array(list.iter().map(encode_validated_attr).collect()),
+        ),
+        AttributeValue::M(map) => ("M", Value::Object(encode_validated_item(map))),
+        AttributeValue::Ss(ss) => (
+            "SS",
+            Value::Array(ss.iter().cloned().map(Value::String).collect()),
+        ),
+        AttributeValue::Ns(ns) => (
+            "NS",
+            Value::Array(ns.iter().cloned().map(Value::String).collect()),
+        ),
+        AttributeValue::Bs(bs) => (
+            "BS",
+            Value::Array(
+                bs.iter()
+                    .map(|b| Value::String(STANDARD.encode(b)))
+                    .collect(),
+            ),
+        ),
+        AttributeValue::V(vec) => ("V", encode_f32_slice(vec)),
+        AttributeValue::SparseVector(terms) => (
+            "SV",
+            Value::Array(
+                terms
+                    .iter()
+                    .map(|&(id, w)| {
+                        Value::Array(vec![
+                            Value::Number(Number::from(id)),
+                            Value::from(f64::from(w)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        AttributeValue::MultiVector(tokens) => (
+            "MV",
+            Value::Array(tokens.iter().map(|t| encode_f32_slice(t)).collect()),
+        ),
+    };
+    Value::Object(Map::from_iter([(tag.to_owned(), inner)]))
 }
 
 pub fn decode_item(val: &Value) -> Result<Item> {
@@ -454,35 +426,34 @@ pub fn encode_key(key: &TableKey, schema: &KeySchema) -> Map<String, Value> {
     map
 }
 
-pub fn decode_attr_names(val: Option<&Value>) -> Result<BTreeMap<String, String>> {
+fn decode_opt_map<T>(
+    val: Option<&Value>,
+    obj_err: &'static str,
+    mut parse: impl FnMut(&Value) -> Result<T>,
+) -> Result<BTreeMap<String, T>> {
     let Some(v) = val else {
         return Ok(BTreeMap::new());
     };
-    let obj = v.as_object().ok_or_else(|| {
-        Error::InvalidArgument("ExpressionAttributeNames must be an object".into())
-    })?;
-    let mut out = BTreeMap::new();
-    for (k, raw) in obj {
-        let s = raw.as_str().ok_or_else(|| {
-            Error::InvalidArgument("ExpressionAttributeNames values must be strings".into())
-        })?;
-        out.insert(k.clone(), s.to_owned());
-    }
-    Ok(out)
+    let obj = v.as_object().ok_or_else(|| invalid(obj_err))?;
+    obj.iter()
+        .map(|(k, raw)| Ok((k.clone(), parse(raw)?)))
+        .collect()
+}
+
+pub fn decode_attr_names(val: Option<&Value>) -> Result<BTreeMap<String, String>> {
+    decode_opt_map(val, "ExpressionAttributeNames must be an object", |raw| {
+        raw.as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| invalid("ExpressionAttributeNames values must be strings"))
+    })
 }
 
 pub fn decode_attr_values(val: Option<&Value>) -> Result<BTreeMap<String, AttributeValue>> {
-    let Some(v) = val else {
-        return Ok(BTreeMap::new());
-    };
-    let obj = v.as_object().ok_or_else(|| {
-        Error::InvalidArgument("ExpressionAttributeValues must be an object".into())
-    })?;
-    let mut out = BTreeMap::new();
-    for (k, raw) in obj {
-        out.insert(k.clone(), decode_attr_value(raw)?);
-    }
-    Ok(out)
+    decode_opt_map(
+        val,
+        "ExpressionAttributeValues must be an object",
+        decode_attr_value,
+    )
 }
 
 pub fn decode_return_values(val: Option<&Value>) -> Result<ReturnValues> {

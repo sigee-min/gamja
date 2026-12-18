@@ -1,6 +1,9 @@
 //! Complete `TableSchema`, TTL, throughput, and aggregate cross-index validation.
 
-use super::super::item::{MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES};
+use super::super::{
+    ensure,
+    item::{MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES},
+};
 use super::{
     identifiers::{
         MAX_GSIS_PER_TABLE, MAX_LSIS_PER_TABLE, MAX_MULTIVEC_IDX, MAX_PAYLOAD_IDX, MAX_SPARSE_IDX,
@@ -192,54 +195,44 @@ impl TableSchema {
         TableName::parse(&self.name)
     }
 
-    /// Returns a deterministic non-zero 64-bit fingerprint identifying this table
-    /// incarnation (`id`, `name`, persisted `incarnation`, `created_at_ms`, and canonical `key_schema`).
-    ///
-    /// Used to fence data-plane reads, writes, and 2PC operations against
-    /// same-`TableId` delete+recreate races between authorization and execution.
     pub fn incarnation_fingerprint(&self) -> u64 {
-        fn attr_tag(kind: super::keys::AttributeType) -> u8 {
-            match kind {
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u64).to_be_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        fn push_key(buf: &mut Vec<u8>, attr: &super::keys::KeyAttribute) {
+            push_str(buf, &attr.name);
+            buf.push(match attr.kind {
                 super::keys::AttributeType::String => 1,
                 super::keys::AttributeType::Number => 2,
                 super::keys::AttributeType::Binary => 3,
-            }
+            });
         }
         let mut buf = Vec::with_capacity(104 + self.name.len());
         buf.extend_from_slice(b"gamja-table-incarnation-v2");
         buf.extend_from_slice(&self.id.0.to_be_bytes());
-        buf.extend_from_slice(&(self.name.len() as u64).to_be_bytes());
-        buf.extend_from_slice(self.name.as_bytes());
+        push_str(&mut buf, &self.name);
         buf.extend_from_slice(&self.incarnation.to_be_bytes());
         buf.extend_from_slice(&self.created_at_ms.to_be_bytes());
         match &self.ownership {
             TableOwnership::User { namespace } => {
-                buf.push(0u8);
-                buf.extend_from_slice(&(namespace.len() as u64).to_be_bytes());
-                buf.extend_from_slice(namespace.as_bytes());
+                buf.push(0);
+                push_str(&mut buf, namespace);
             }
             TableOwnership::PlatformManaged { service } => {
-                buf.push(1u8);
-                buf.push(service.to_tag());
+                buf.extend_from_slice(&[1, service.to_tag()])
             }
         }
-        let pk = &self.key_schema.partition_key;
-        buf.extend_from_slice(&(pk.name.len() as u64).to_be_bytes());
-        buf.extend_from_slice(pk.name.as_bytes());
-        buf.push(attr_tag(pk.kind));
+        push_key(&mut buf, &self.key_schema.partition_key);
         match &self.key_schema.sort_key {
             Some(sk) => {
-                buf.push(1u8);
-                buf.extend_from_slice(&(sk.name.len() as u64).to_be_bytes());
-                buf.extend_from_slice(sk.name.as_bytes());
-                buf.push(attr_tag(sk.kind));
+                buf.push(1);
+                push_key(&mut buf, sk);
             }
-            None => buf.push(0u8),
+            None => buf.push(0),
         }
         let digest = model::crypto::sha256(&buf);
-        let fp = u64::from_be_bytes([
-            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-        ]);
+        let fp = u64::from_be_bytes(digest[..8].try_into().unwrap_or([0; 8]));
         if fp == 0 { 1 } else { fp }
     }
 
@@ -331,42 +324,44 @@ impl TableSchema {
     }
 
     fn validate_index_limits(&self) -> Result<()> {
-        if self.lsis.len() > MAX_LSIS_PER_TABLE {
-            return Err(Error::InvalidArgument(
-                "table exceeds maximum of 5 LSIs".into(),
-            ));
+        for (len, max, msg) in [
+            (
+                self.lsis.len(),
+                MAX_LSIS_PER_TABLE,
+                "table exceeds maximum of 5 LSIs",
+            ),
+            (
+                self.gsis.len(),
+                MAX_GSIS_PER_TABLE,
+                "table exceeds maximum of 20 GSIs",
+            ),
+            (
+                self.vector_indexes.len(),
+                MAX_VECTOR_IDX,
+                "table exceeds maximum of 8 vector indexes",
+            ),
+            (
+                self.sparse_indexes.len(),
+                MAX_SPARSE_IDX,
+                "table exceeds maximum of 8 sparse indexes",
+            ),
+            (
+                self.payload_indexes.len(),
+                MAX_PAYLOAD_IDX,
+                "table exceeds maximum of 32 payload indexes",
+            ),
+            (
+                self.multi_vector_indexes.len(),
+                MAX_MULTIVEC_IDX,
+                "table exceeds maximum of 8 multi-vector indexes",
+            ),
+        ] {
+            ensure(len <= max, msg)?;
         }
-        if !self.lsis.is_empty() && self.key_schema.sort_key.is_none() {
-            return Err(Error::InvalidArgument(
-                "local secondary indexes require a base table sort key".into(),
-            ));
-        }
-        if self.gsis.len() > MAX_GSIS_PER_TABLE {
-            return Err(Error::InvalidArgument(
-                "table exceeds maximum of 20 GSIs".into(),
-            ));
-        }
-        if self.vector_indexes.len() > MAX_VECTOR_IDX {
-            return Err(Error::InvalidArgument(
-                "table exceeds maximum of 8 vector indexes".into(),
-            ));
-        }
-        if self.sparse_indexes.len() > MAX_SPARSE_IDX {
-            return Err(Error::InvalidArgument(
-                "table exceeds maximum of 8 sparse indexes".into(),
-            ));
-        }
-        if self.payload_indexes.len() > MAX_PAYLOAD_IDX {
-            return Err(Error::InvalidArgument(
-                "table exceeds maximum of 32 payload indexes".into(),
-            ));
-        }
-        if self.multi_vector_indexes.len() > MAX_MULTIVEC_IDX {
-            return Err(Error::InvalidArgument(
-                "table exceeds maximum of 8 multi-vector indexes".into(),
-            ));
-        }
-        Ok(())
+        ensure(
+            self.lsis.is_empty() || self.key_schema.sort_key.is_some(),
+            "local secondary indexes require a base table sort key",
+        )
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -382,69 +377,51 @@ impl TableSchema {
         self.key_schema.validate()?;
         self.validate_index_limits()?;
 
-        let total_indexes = self.lsis.len()
-            + self.gsis.len()
-            + self.vector_indexes.len()
-            + self.sparse_indexes.len()
-            + self.payload_indexes.len()
-            + self.multi_vector_indexes.len();
-        let mut index_names = HashSet::with_capacity(total_indexes);
+        let mut names = HashSet::new();
         for lsi in &self.lsis {
             lsi.validate()?;
-            if lsi.sort_key.name == self.key_schema.partition_key.name {
-                return Err(Error::InvalidArgument(
-                    "LSI sort key cannot reuse base table partition key".into(),
-                ));
-            }
-            register_unique_index(&mut index_names, lsi.name.as_str())?;
+            ensure(
+                lsi.sort_key.name != self.key_schema.partition_key.name,
+                "LSI sort key cannot reuse base table partition key",
+            )?;
+            register_unique_index(&mut names, &lsi.name)?;
         }
         for gsi in &self.gsis {
             gsi.validate()?;
-            register_unique_index(&mut index_names, gsi.name.as_str())?;
+            register_unique_index(&mut names, &gsi.name)?;
         }
-        for vec_idx in &self.vector_indexes {
-            vec_idx.validate()?;
-            if self.collides_with_primary_key(&vec_idx.vector_attr) {
-                return Err(Error::InvalidArgument(
-                    "vector attribute cannot collide with primary key attributes".into(),
-                ));
-            }
-            register_unique_index(&mut index_names, vec_idx.name.as_str())?;
+        for v in &self.vector_indexes {
+            v.validate()?;
+            ensure(
+                !self.collides_with_primary_key(&v.vector_attr),
+                "vector attribute cannot collide with primary key attributes",
+            )?;
+            register_unique_index(&mut names, &v.name)?;
         }
-        for sparse_idx in &self.sparse_indexes {
-            sparse_idx.validate()?;
-            if self.collides_with_primary_key(&sparse_idx.attribute) {
-                return Err(Error::InvalidArgument(
-                    "sparse index attribute cannot collide with primary key attributes".into(),
-                ));
-            }
-            register_unique_index(&mut index_names, sparse_idx.name.as_str())?;
+        for s in &self.sparse_indexes {
+            s.validate()?;
+            ensure(
+                !self.collides_with_primary_key(&s.attribute),
+                "sparse index attribute cannot collide with primary key attributes",
+            )?;
+            register_unique_index(&mut names, &s.name)?;
         }
-        for payload_idx in &self.payload_indexes {
-            payload_idx.validate()?;
-            register_unique_index(&mut index_names, payload_idx.name.as_str())?;
+        for p in &self.payload_indexes {
+            p.validate()?;
+            register_unique_index(&mut names, &p.name)?;
         }
-        for mv_idx in &self.multi_vector_indexes {
-            mv_idx.validate()?;
-            if self.collides_with_primary_key(&mv_idx.attribute) {
-                return Err(Error::InvalidArgument(
-                    "multi-vector attribute cannot collide with primary key attributes".into(),
-                ));
-            }
-            register_unique_index(&mut index_names, mv_idx.name.as_str())?;
+        for mv in &self.multi_vector_indexes {
+            mv.validate()?;
+            ensure(
+                !self.collides_with_primary_key(&mv.attribute),
+                "multi-vector attribute cannot collide with primary key attributes",
+            )?;
+            register_unique_index(&mut names, &mv.name)?;
         }
-        if let Some(ttl) = &self.ttl {
-            ttl.validate()?;
-        }
-        Ok(())
+        self.ttl.as_ref().map_or(Ok(()), TtlSpec::validate)
     }
 }
 
 fn register_unique_index<'a>(index_names: &mut HashSet<&'a str>, name: &'a str) -> Result<()> {
-    if !index_names.insert(name) {
-        return Err(Error::InvalidArgument(
-            "duplicate index name in table".into(),
-        ));
-    }
-    Ok(())
+    ensure(index_names.insert(name), "duplicate index name in table")
 }

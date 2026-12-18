@@ -60,33 +60,28 @@ impl TableEngine {
             .unwrap_or(0))
     }
 
-    /// Creates a new logical table and persists its validated `TableSchema`.
     pub fn create_table(&self, schema: &TableSchema) -> Result<()> {
-        self.create_table_inner_validated(schema, None, true, &*self.now_ms)
+        self.create_table_inner(schema, None, true, &*self.now_ms)
     }
 
-    /// Creates a new name-bound logical table with optional catalog [`TableGeneration`] metadata.
     pub fn create_table_with_generation(
         &self,
         schema: &TableSchema,
         generation: &TableGeneration,
         clock: &dyn Fn() -> u64,
     ) -> Result<()> {
-        self.create_table_inner_validated(schema, Some(generation), true, clock)
+        self.create_table_inner(schema, Some(generation), true, clock)
     }
 
-    /// Creates a hidden generation table with its own [`TableId`] and schema without binding
-    /// `table_names/<name>`. Hidden tables are invisible to `list_tables()` until bound via
-    /// [`Self::swap_table_name_binding`].
     pub fn create_hidden_generation_table(
         &self,
         schema: &TableSchema,
         generation: &TableGeneration,
     ) -> Result<()> {
-        self.create_table_inner_validated(schema, Some(generation), false, &*self.now_ms)
+        self.create_table_inner(schema, Some(generation), false, &*self.now_ms)
     }
 
-    fn create_table_inner_validated(
+    fn create_table_inner(
         &self,
         schema: &TableSchema,
         generation: Option<&TableGeneration>,
@@ -103,52 +98,42 @@ impl TableEngine {
             }
         }
         self.with_table_io_class(schema, || {
-            self.create_table_inner(schema, generation, bind_name, clock)
+            let mut persisted_owned;
+            let schema = if schema.incarnation == 0 {
+                persisted_owned = schema.clone();
+                persisted_owned.incarnation = contracts::table::allocate_table_incarnation();
+                &persisted_owned
+            } else {
+                schema
+            };
+            let ctx = WriteContext {
+                table_id: schema.id,
+                kind: WriteOpKind::CreateTable,
+            };
+            self.bridge.before_write(&ctx)?;
+
+            let (commit_gen, pending) = {
+                // Serialize global schema directory / name-pointer DDL across all tables while
+                // holding the target table's write shard across commit + catalog registration
+                // (`ddl_lock` -> shard) so writers never race ahead of `record_upserted`.
+                let _ddl_guard = self.schema_catalog.lock_ddl();
+                let _write_guard = self.lock_write_shard(schema.id);
+                let (_, pending) = self.run_write_tx_locked_deferred(schema.id, &ctx, |tx| {
+                    self.stage_create(tx, schema, generation, bind_name, clock)?;
+                    tx.put(
+                        &keys::meta_key(schema.id, b"split_state")?,
+                        &codec::SplitFenceState::default().encode()?,
+                    )
+                })?;
+                let commit_gen = self.store.generation()?;
+                self.schema_catalog.record_upserted(schema, commit_gen);
+                (commit_gen, pending)
+            };
+            pending.flush();
+            self.bridge.after_commit(&ctx, commit_gen)?;
+            self.initialize_created_indexes(schema);
+            Ok(())
         })
-    }
-
-    fn create_table_inner(
-        &self,
-        schema: &TableSchema,
-        generation: Option<&TableGeneration>,
-        bind_name: bool,
-        clock: &dyn Fn() -> u64,
-    ) -> Result<()> {
-        let mut persisted_owned;
-        let schema = if schema.incarnation == 0 {
-            persisted_owned = schema.clone();
-            persisted_owned.incarnation = contracts::table::allocate_table_incarnation();
-            &persisted_owned
-        } else {
-            schema
-        };
-        let ctx = WriteContext {
-            table_id: schema.id,
-            kind: WriteOpKind::CreateTable,
-        };
-        self.bridge.before_write(&ctx)?;
-
-        let (commit_gen, pending) = {
-            // Serialize global schema directory / name-pointer DDL across all tables while
-            // holding the target table's write shard across commit + catalog registration
-            // (`ddl_lock` -> shard) so writers never race ahead of `record_upserted`.
-            let _ddl_guard = self.schema_catalog.lock_ddl();
-            let _write_guard = self.lock_write_shard(schema.id);
-            let (_, pending) = self.run_write_tx_locked_deferred(schema.id, &ctx, |tx| {
-                self.stage_create(tx, schema, generation, bind_name, clock)?;
-                tx.put(
-                    &keys::meta_key(schema.id, b"split_state")?,
-                    &codec::SplitFenceState::default().encode()?,
-                )
-            })?;
-            let commit_gen = self.store.generation()?;
-            self.schema_catalog.record_upserted(schema, commit_gen);
-            (commit_gen, pending)
-        };
-        pending.flush();
-        self.bridge.after_commit(&ctx, commit_gen)?;
-        self.initialize_created_indexes(schema);
-        Ok(())
     }
 
     /// Apply an embedded catalog schema CAS through the same durable descriptor publication.

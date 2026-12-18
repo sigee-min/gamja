@@ -8,7 +8,6 @@ use crate::{
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 use self::trace::{decode_trace, encode_trace};
 
@@ -77,69 +76,47 @@ impl AccessDenialRecord {
         (at_ms / 1_000).saturating_add(ACCESS_DENIAL_TTL_SECS)
     }
 
-    /// Encode the canonical platform-table item.
     pub fn encode_item(&self) -> Result<Item> {
         let encoded = encode_trace(&self.trace)?;
-        let mut attrs = BTreeMap::new();
-        attrs.insert(
-            ATTR_ACCOUNT.to_owned(),
-            AttributeValue::S(self.account.clone()),
-        );
-        attrs.insert(
-            ATTR_REQUEST_ID.to_owned(),
-            AttributeValue::S(self.request_id.clone()),
-        );
-        attrs.insert(
-            ATTR_AT_MS.to_owned(),
-            AttributeValue::N(self.at_ms.to_string()),
-        );
-        attrs.insert(
-            ATTR_PRINCIPAL_ARN.to_owned(),
-            AttributeValue::S(self.principal_arn.clone()),
-        );
+        let mut attrs = Item::from([
+            (ATTR_ACCOUNT.into(), AttributeValue::S(self.account.clone())),
+            (
+                ATTR_REQUEST_ID.into(),
+                AttributeValue::S(self.request_id.clone()),
+            ),
+            (ATTR_AT_MS.into(), AttributeValue::N(self.at_ms.to_string())),
+            (
+                ATTR_PRINCIPAL_ARN.into(),
+                AttributeValue::S(self.principal_arn.clone()),
+            ),
+            (ATTR_ACTION.into(), AttributeValue::S(self.action.clone())),
+            (
+                ATTR_RESOURCE.into(),
+                AttributeValue::S(self.resource.clone()),
+            ),
+            (ATTR_SERVICE.into(), AttributeValue::S(self.service.clone())),
+            (
+                ATTR_DENY_REASON.into(),
+                AttributeValue::S(deny_kind_as_str(self.deny_reason).into()),
+            ),
+            (ATTR_TRACE.into(), AttributeValue::B(encoded.bytes)),
+            (
+                ATTR_TRUNCATED.into(),
+                AttributeValue::Bool(encoded.truncated || self.truncated),
+            ),
+            (ATTR_TTL.into(), AttributeValue::N(self.ttl.to_string())),
+        ]);
         if let Some(owner_id) = &self.owner_id {
-            attrs.insert(
-                ATTR_OWNER_ID.to_owned(),
-                AttributeValue::S(owner_id.clone()),
-            );
+            attrs.insert(ATTR_OWNER_ID.into(), AttributeValue::S(owner_id.clone()));
         }
-        attrs.insert(
-            ATTR_ACTION.to_owned(),
-            AttributeValue::S(self.action.clone()),
-        );
-        attrs.insert(
-            ATTR_RESOURCE.to_owned(),
-            AttributeValue::S(self.resource.clone()),
-        );
-        attrs.insert(
-            ATTR_SERVICE.to_owned(),
-            AttributeValue::S(self.service.clone()),
-        );
-        attrs.insert(
-            ATTR_DENY_REASON.to_owned(),
-            AttributeValue::S(deny_kind_as_str(self.deny_reason).to_owned()),
-        );
-        attrs.insert(ATTR_TRACE.to_owned(), AttributeValue::B(encoded.bytes));
-        attrs.insert(
-            ATTR_TRUNCATED.to_owned(),
-            AttributeValue::Bool(encoded.truncated || self.truncated),
-        );
-        if let Some(ref source_ip) = self.source_ip {
-            attrs.insert(
-                ATTR_SOURCE_IP.to_owned(),
-                AttributeValue::S(source_ip.clone()),
-            );
+        if let Some(source_ip) = &self.source_ip {
+            attrs.insert(ATTR_SOURCE_IP.into(), AttributeValue::S(source_ip.clone()));
         }
         if let Some(context) = &self.context {
-            attrs.insert(
-                ATTR_CONTEXT.into(),
-                AttributeValue::S(
-                    serde_json::to_string(context)
-                        .map_err(|_| Error::InvalidArgument("invalid denial context".into()))?,
-                ),
-            );
+            let json = serde_json::to_string(context)
+                .map_err(|_| Error::InvalidArgument("invalid denial context".into()))?;
+            attrs.insert(ATTR_CONTEXT.into(), AttributeValue::S(json));
         }
-        attrs.insert(ATTR_TTL.to_owned(), AttributeValue::N(self.ttl.to_string()));
         Ok(attrs)
     }
 }
@@ -305,31 +282,27 @@ pub fn req_u64(item: &Item, attr: &str) -> Result<u64> {
     }
 }
 
-const fn deny_kind_as_str(kind: DenyKind) -> &'static str {
-    match kind {
-        DenyKind::Credential => "credential",
-        DenyKind::Quarantine => "quarantine",
-        DenyKind::Staleness => "staleness",
-        DenyKind::ExplicitDeny => "explicit_deny",
-        DenyKind::ImplicitDeny => "implicit_deny",
-        DenyKind::AuthoringBoundary => "authoring_boundary",
-        DenyKind::PermissionBoundary => "permission_boundary",
-        DenyKind::SessionPolicy => "session_policy",
-    }
+const DENY_KINDS: &[(DenyKind, &str)] = &[
+    (DenyKind::Credential, "credential"),
+    (DenyKind::Quarantine, "quarantine"),
+    (DenyKind::Staleness, "staleness"),
+    (DenyKind::ExplicitDeny, "explicit_deny"),
+    (DenyKind::ImplicitDeny, "implicit_deny"),
+    (DenyKind::AuthoringBoundary, "authoring_boundary"),
+    (DenyKind::PermissionBoundary, "permission_boundary"),
+    (DenyKind::SessionPolicy, "session_policy"),
+];
+
+fn deny_kind_as_str(kind: DenyKind) -> &'static str {
+    DENY_KINDS
+        .iter()
+        .find_map(|&(k, s)| (k == kind).then_some(s))
+        .unwrap_or("implicit_deny")
 }
 
 fn parse_deny_kind(raw: &str) -> Result<DenyKind> {
-    match raw {
-        "credential" => Ok(DenyKind::Credential),
-        "quarantine" => Ok(DenyKind::Quarantine),
-        "staleness" => Ok(DenyKind::Staleness),
-        "explicit_deny" => Ok(DenyKind::ExplicitDeny),
-        "implicit_deny" => Ok(DenyKind::ImplicitDeny),
-        "authoring_boundary" => Ok(DenyKind::AuthoringBoundary),
-        "permission_boundary" => Ok(DenyKind::PermissionBoundary),
-        "session_policy" => Ok(DenyKind::SessionPolicy),
-        _ => Err(Error::Corruption(
-            format!("unknown denial reason '{raw}'").into(),
-        )),
-    }
+    DENY_KINDS
+        .iter()
+        .find_map(|&(k, s)| (s == raw).then_some(k))
+        .ok_or_else(|| Error::Corruption(format!("unknown denial reason '{raw}'").into()))
 }
