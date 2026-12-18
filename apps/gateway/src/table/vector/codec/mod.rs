@@ -8,14 +8,9 @@ pub(super) use request::{
 };
 pub(super) use response::{encode_hybrid_resp, encode_multivec_resp, encode_vector_query_resp};
 
-use crate::table::error::DynamoError;
+use crate::table::{error::DynamoError, mapper::opt_str};
 use contracts::table::{PayloadPredicate, PayloadValue};
 use serde_json::{Map, Value};
-
-pub(super) fn get_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|k| obj.get(*k).and_then(Value::as_str))
-}
 
 pub(super) fn decode_payload_predicate(
     val: &Value,
@@ -40,7 +35,7 @@ pub(super) fn decode_payload_predicate(
     match tag.to_ascii_lowercase().as_str() {
         "eq" => {
             let m = as_filter_obj(inner, "Eq")?;
-            let attribute = req_filter_str(m, &["attribute", "Attribute"], "Eq")?.to_owned();
+            let attribute = req_filter_str(m, &["attribute", "Attribute"], "Eq")?;
             let v = m
                 .get("value")
                 .or_else(|| m.get("Value"))
@@ -52,7 +47,7 @@ pub(super) fn decode_payload_predicate(
         }
         "in" => {
             let m = as_filter_obj(inner, "In")?;
-            let attribute = req_filter_str(m, &["attribute", "Attribute"], "In")?.to_owned();
+            let attribute = req_filter_str(m, &["attribute", "Attribute"], "In")?;
             let arr = m
                 .get("values")
                 .or_else(|| m.get("Values"))
@@ -66,7 +61,7 @@ pub(super) fn decode_payload_predicate(
         }
         "range" => {
             let m = as_filter_obj(inner, "Range")?;
-            let attribute = req_filter_str(m, &["attribute", "Attribute"], "Range")?.to_owned();
+            let attribute = req_filter_str(m, &["attribute", "Attribute"], "Range")?;
             let min = opt_f64(m, &["min", "Min"])?;
             let max = opt_f64(m, &["max", "Max"])?;
             Ok(PayloadPredicate::Range {
@@ -77,7 +72,7 @@ pub(super) fn decode_payload_predicate(
         }
         "booleq" | "bool_eq" => {
             let m = as_filter_obj(inner, "BoolEq")?;
-            let attribute = req_filter_str(m, &["attribute", "Attribute"], "BoolEq")?.to_owned();
+            let attribute = req_filter_str(m, &["attribute", "Attribute"], "BoolEq")?;
             let value = m
                 .get("value")
                 .or_else(|| m.get("Value"))
@@ -87,8 +82,7 @@ pub(super) fn decode_payload_predicate(
         }
         "tagcontainsany" | "tag_contains_any" => {
             let m = as_filter_obj(inner, "TagContainsAny")?;
-            let attribute =
-                req_filter_str(m, &["attribute", "Attribute"], "TagContainsAny")?.to_owned();
+            let attribute = req_filter_str(m, &["attribute", "Attribute"], "TagContainsAny")?;
             let arr = m
                 .get("tags")
                 .or_else(|| m.get("Tags"))
@@ -136,12 +130,12 @@ fn as_filter_obj<'a>(val: &'a Value, op: &str) -> Result<&'a Map<String, Value>,
         .ok_or_else(|| DynamoError::validation(format!("Payload {op} body must be an object")))
 }
 
-fn req_filter_str<'a>(
-    obj: &'a Map<String, Value>,
+fn req_filter_str(
+    obj: &Map<String, Value>,
     keys: &[&str],
     op: &str,
-) -> Result<&'a str, DynamoError> {
-    get_str(obj, keys)
+) -> Result<String, DynamoError> {
+    opt_str(obj, keys)?
         .ok_or_else(|| DynamoError::validation(format!("Payload {op} requires attribute")))
 }
 
