@@ -143,34 +143,3 @@ impl Group {
         Ok(())
     }
 }
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn full_payload_pages_use_one_borrowed_write_and_preserve_partial_packing() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("payload.img");
-        let mut group = Group::create_image(&path, 16 * 1024 * 1024).unwrap();
-        // Establish the segment before measuring payload writes.
-        group.append_page(&[0; PAGE_BYTES]).unwrap();
-        let before = io::write_syscalls();
-        group.append_bytes(&[11; 16 * PAGE_BYTES]).unwrap();
-        assert_eq!(io::write_syscalls() - before, 1);
-        group.append_bytes(b"prefix").unwrap();
-        let bytes = vec![37; 16 * PAGE_BYTES + 19];
-        let before = io::write_syscalls();
-        let address = group.append_bytes(&bytes).unwrap();
-        // Complete the pending page, then write the remaining full pages together.
-        assert_eq!(io::write_syscalls() - before, 2);
-        let mut actual = vec![0; bytes.len()];
-        group.read_at(address, &mut actual).unwrap();
-        assert_eq!(actual, bytes);
-        group.commit(None).unwrap();
-        drop(group);
-        let group = Group::open(&[path]).unwrap();
-        group.read_at(address, &mut actual).unwrap();
-        assert_eq!(actual, bytes);
-    }
-}

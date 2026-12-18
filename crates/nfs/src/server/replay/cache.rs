@@ -74,11 +74,6 @@ impl Cache {
         }
         Ok(completed)
     }
-
-    #[cfg(test)]
-    pub fn execution_idle(&self) -> bool {
-        self.execution.try_write().is_ok()
-    }
 }
 
 impl<Guard> Execution<'_, Guard> {

@@ -17,8 +17,6 @@ use contracts::{
 };
 use model::{DatasetId, Error, Result};
 use std::collections::BTreeMap;
-#[cfg(test)]
-use std::sync::atomic::Ordering as AtomicOrdering;
 use volume::{KvGuard, KvOp, Snapshot};
 
 const PENDING_DELETE_CAS_RETRIES: usize = 32;
@@ -54,18 +52,6 @@ impl ReplState {
     /// Atomically enqueue a batch of obsolete shards together with their payload byte sizes.
     pub fn enqueue_shard_deletes(&self, entries: &[(PendingShardDelete, u64)]) -> Result<usize> {
         self.enqueue_shard_deletes_inner(entries, |_| {})
-    }
-
-    #[cfg(test)]
-    pub(crate) fn enqueue_shard_deletes_with_hook<F>(
-        &self,
-        entries: &[(PendingShardDelete, u64)],
-        on_before_commit: F,
-    ) -> Result<usize>
-    where
-        F: FnMut(usize),
-    {
-        self.enqueue_shard_deletes_inner(entries, on_before_commit)
     }
 
     fn enqueue_shard_deletes_inner<F>(
@@ -260,8 +246,6 @@ impl ReplState {
             });
         }
         let capped = limit.min(MAX_PENDING_DELETE_SCAN_LIMIT);
-        #[cfg(test)]
-        self.queue_scans.fetch_add(1, AtomicOrdering::Relaxed);
         let snap = self.store.snapshot()?;
         #[cfg(test)]
         let mut rows_visited = 0usize;
@@ -568,8 +552,6 @@ impl ReplState {
     }
 
     fn scan_pending_delete_count_in_snapshot(&self, snap: Snapshot) -> Result<u64> {
-        #[cfg(test)]
-        self.queue_scans.fetch_add(1, AtomicOrdering::Relaxed);
         let mut export = snap.export(Some(PENDING_SHARD_DELETE_PREFIX))?;
         let mut count = 0u64;
         while let Some(row) = export.next_row()? {

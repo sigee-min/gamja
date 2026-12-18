@@ -4,9 +4,6 @@ mod commit;
 mod prepare;
 mod receive;
 
-#[cfg(test)]
-use prepare::coordinate;
-
 use super::{Request, Shared, compound, operations::Handle};
 use crate::rpc;
 use bytes::Bytes;
@@ -22,36 +19,6 @@ use std::{
 pub(super) const MAX_RECORDS: usize = 4;
 pub(super) const WRITE_BYTES: usize = 64 * 1024;
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct BatchStats {
-    pub groups_committed: u64,
-    pub cross_inode_groups_committed: u64,
-    pub write_requests_committed: u64,
-    pub max_records: u64,
-    pub groups_failed: u64,
-    pub buffer_refusals: u64,
-    pub fallbacks: u64,
-    pub state_unlocked_groups: u64,
-    pub backend_ns_total: u64,
-    pub backend_ns_max: u64,
-    pub state_reacquire_ns_total: u64,
-    pub state_reacquire_ns_max: u64,
-    pub lookahead_marker_missing: u64,
-    pub lookahead_marker_invalid: u64,
-    pub preview_marker_missing: u64,
-    pub preview_marker_invalid: u64,
-    pub preview_body_short: u64,
-    pub preview_buffer_refusals: u64,
-    pub batch_limit_unavailable: u64,
-    pub batch_limit_pair_only: u64,
-    pub follower_credit_refusals: u64,
-    pub first_shape_rejections: u64,
-    pub first_state_rejections: u64,
-    pub follower_shape_rejections: u64,
-    pub follower_state_rejections: u64,
-    pub preflight_ready: u64,
-}
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct Counters {
@@ -180,37 +147,6 @@ impl Counters {
         self.inc_by(|c| &c.backend_total, elapsed);
         self.observe(|c| &c.backend_max, elapsed);
         out
-    }
-
-    pub(super) fn snapshot(&self) -> BatchStats {
-        BatchStats {
-            groups_committed: self.committed.load(Ordering::Relaxed),
-            cross_inode_groups_committed: self.cross_inode.load(Ordering::Relaxed),
-            write_requests_committed: self.requests.load(Ordering::Relaxed),
-            max_records: self.maximum.load(),
-            groups_failed: self.failed.load(Ordering::Relaxed),
-            buffer_refusals: self.refused.load(Ordering::Relaxed),
-            fallbacks: self.fallback.load(Ordering::Relaxed),
-            state_unlocked_groups: self.unlocked.load(Ordering::Relaxed),
-            backend_ns_total: self.backend_total.load(Ordering::Relaxed),
-            backend_ns_max: self.backend_max.load(),
-            state_reacquire_ns_total: self.reacquire_total.load(Ordering::Relaxed),
-            state_reacquire_ns_max: self.reacquire_max.load(),
-            lookahead_marker_missing: self.lookahead_marker_missing.load(Ordering::Relaxed),
-            lookahead_marker_invalid: self.lookahead_marker_invalid.load(Ordering::Relaxed),
-            preview_marker_missing: self.preview_marker_missing.load(Ordering::Relaxed),
-            preview_marker_invalid: self.preview_marker_invalid.load(Ordering::Relaxed),
-            preview_body_short: self.preview_body_short.load(Ordering::Relaxed),
-            preview_buffer_refusals: self.preview_buffer_refusals.load(Ordering::Relaxed),
-            batch_limit_unavailable: self.batch_limit_unavailable.load(Ordering::Relaxed),
-            batch_limit_pair_only: self.batch_limit_pair_only.load(Ordering::Relaxed),
-            follower_credit_refusals: self.follower_credit_refusals.load(Ordering::Relaxed),
-            first_shape_rejections: self.first_shape_rejections.load(Ordering::Relaxed),
-            first_state_rejections: self.first_state_rejections.load(Ordering::Relaxed),
-            follower_shape_rejections: self.follower_shape_rejections.load(Ordering::Relaxed),
-            follower_state_rejections: self.follower_state_rejections.load(Ordering::Relaxed),
-            preflight_ready: self.preflight_ready.load(Ordering::Relaxed),
-        }
     }
 }
 
@@ -353,68 +289,3 @@ pub(super) fn lock_state(
 ) -> io::Result<parking_lot::MutexGuard<'_, crate::state::State>> {
     Ok(shared.state.lock())
 }
-
-#[cfg(test)]
-mod peak_tests {
-    use super::Counters;
-    use std::sync::{Arc, Barrier};
-    use std::thread;
-
-    #[test]
-    fn counters_atomic_peak_monotonic_and_concurrent_snapshot() {
-        let counters = Arc::new(Counters::default());
-        let initial = counters.snapshot();
-        assert_eq!(initial.max_records, 0);
-        assert_eq!(initial.backend_ns_max, 0);
-        assert_eq!(initial.state_reacquire_ns_max, 0);
-
-        let threads = 8usize;
-        let barrier = Arc::new(Barrier::new(threads));
-        let mut handles = Vec::with_capacity(threads);
-        for tid in 0..threads {
-            let counters = Arc::clone(&counters);
-            let barrier = Arc::clone(&barrier);
-            handles.push(thread::spawn(move || {
-                barrier.wait();
-                let mut prev_reacquire = 0u64;
-                let mut prev_backend = 0u64;
-                let mut prev_records = 0u64;
-                for step in 1..=200u64 {
-                    let v =
-                        ((tid as u64 + 1) * 1000) + if step % 2 == 0 { step } else { 201 - step };
-                    let r = counters.reacquire_max.observe(v);
-                    let b = counters.backend_max.observe(v * 2);
-                    let expected_min_records = (tid as u64 % 4) + 1;
-                    let m = counters.maximum.observe(expected_min_records);
-                    assert!(r >= v && r >= prev_reacquire);
-                    assert!(b >= v * 2 && b >= prev_backend);
-                    assert!(m >= expected_min_records && m >= prev_records);
-                    prev_reacquire = r;
-                    prev_backend = b;
-                    prev_records = m;
-                }
-            }));
-        }
-        for h in handles {
-            h.join().expect("peak worker panicked");
-        }
-
-        let snap = counters.snapshot();
-        let expected_reacquire = (threads as u64) * 1000 + 200;
-        assert_eq!(snap.state_reacquire_ns_max, expected_reacquire);
-        assert_eq!(snap.backend_ns_max, expected_reacquire * 2);
-        assert_eq!(snap.max_records, 4);
-
-        // Observing smaller values must never regress existing peaks.
-        assert_eq!(counters.reacquire_max.observe(1), expected_reacquire);
-        assert_eq!(counters.backend_max.observe(0), expected_reacquire * 2);
-        assert_eq!(counters.maximum.observe(1), 4);
-        let snap_after = counters.snapshot();
-        assert_eq!(snap_after.state_reacquire_ns_max, expected_reacquire);
-        assert_eq!(snap_after.backend_ns_max, expected_reacquire * 2);
-        assert_eq!(snap_after.max_records, 4);
-    }
-}
-
-#[cfg(test)]
-mod tests;

@@ -89,20 +89,13 @@ impl Drop for BranchPreimageCommitGuard<'_> {
 pub(crate) struct BranchDeltaCache {
     inner: RwLock<ClockCache<BranchDeltaCacheKey, Arc<BranchDelta>>>,
     inflight_preimage_commits: AtomicUsize,
-    #[cfg(test)]
-    pub(super) after_generation_read: parking_lot::Mutex<Option<Box<GenerationReadHook>>>,
 }
-
-#[cfg(test)]
-type GenerationReadHook = dyn FnOnce(u64) + Send;
 
 impl BranchDeltaCache {
     pub(crate) fn new() -> Self {
         Self {
             inner: RwLock::new(ClockCache::new(MAX_CACHED_BRANCH_DELTAS)),
             inflight_preimage_commits: AtomicUsize::new(0),
-            #[cfg(test)]
-            after_generation_read: parking_lot::Mutex::new(None),
         }
     }
 
@@ -124,12 +117,7 @@ impl BranchDeltaCache {
     }
 
     fn live_generation(&self, store: &Store) -> Result<u64> {
-        let generation = store.generation()?;
-        #[cfg(test)]
-        if let Some(hook) = self.after_generation_read.lock().take() {
-            hook(generation);
-        }
-        Ok(generation)
+        store.generation()
     }
 
     pub(crate) fn get_or_collect(&self, req: DeltaCollectReq<'_>) -> Result<Arc<BranchDelta>> {

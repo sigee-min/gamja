@@ -2,9 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-use crate::galois::gf_mul_table;
-
 /// Portable safe scalar XOR reference implementation.
 pub(crate) fn xor_slices_scalar(dst: &mut [u8], src: &[u8]) {
     assert_eq!(dst.len(), src.len(), "xor_slices_scalar length mismatch");
@@ -31,35 +28,4 @@ pub(super) fn gf_mul_slice_table_scalar(dst: &mut [u8], src: &[u8], lo: &[u8; 16
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d = lo[(s & 0x0F) as usize] ^ hi[(s >> 4) as usize];
     }
-}
-
-/// Portable safe scalar multiply-accumulate reference implementation (used in tests).
-#[cfg(test)]
-pub(crate) fn gf_mul_add_scalar(dst: &mut [u8], src: &[u8], coeff: u8) {
-    assert_eq!(dst.len(), src.len(), "gf_mul_add_scalar length mismatch");
-    if coeff == 0 {
-        return;
-    }
-    if coeff == 1 {
-        xor_slices_scalar(dst, src);
-        return;
-    }
-    let (lo, hi) = gf_mul_table(coeff);
-    gf_mul_add_table_scalar(dst, src, &lo, &hi);
-}
-
-/// Portable safe scalar multiply reference implementation (used in tests).
-#[cfg(test)]
-pub(crate) fn gf_mul_slice_scalar(dst: &mut [u8], src: &[u8], coeff: u8) {
-    assert_eq!(dst.len(), src.len(), "gf_mul_slice_scalar length mismatch");
-    if coeff == 0 {
-        dst.fill(0);
-        return;
-    }
-    if coeff == 1 {
-        dst.copy_from_slice(src);
-        return;
-    }
-    let (lo, hi) = gf_mul_table(coeff);
-    gf_mul_slice_table_scalar(dst, src, &lo, &hi);
 }

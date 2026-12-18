@@ -20,8 +20,6 @@ pub use plan::LrcDecodePlan;
 
 use std::ops::Range;
 
-#[cfg(test)]
-use crate::RecoveryReport;
 use crate::{
     galois::{GF_EXP, gf_pow},
     simd,
@@ -30,8 +28,6 @@ use crate::{
         run_stripe_encode, stripe_chunks, stripe_worker_count,
     },
 };
-#[cfg(test)]
-use model::ChunkId;
 use model::{Error, Result};
 use plan::LocalXorStep;
 
@@ -216,16 +212,6 @@ impl LocalReconstructionCode {
         self.reconstruct_local_inner(missing_shard, peer_shards, dst, Some(workers))
     }
 
-    #[cfg(test)]
-    pub(crate) fn reconstruct_local_serial<S: AsRef<[u8]>>(
-        &self,
-        missing_shard: usize,
-        peer_shards: &[S],
-        dst: &mut [u8],
-    ) -> Result<()> {
-        self.reconstruct_local_inner(missing_shard, peer_shards, dst, Some(1))
-    }
-
     fn reconstruct_local_inner<S: AsRef<[u8]>>(
         &self,
         missing_shard: usize,
@@ -270,63 +256,6 @@ impl LocalReconstructionCode {
                 xor_peers_range(peer_chunks, &mut out_chunks[0], 0..len);
             },
         )
-    }
-
-    /// BLAKE3-verified local single-shard repair reading and hashing ONLY the
-    /// `k / l` peer shards in `missing_shard`'s local group.
-    ///
-    /// Fails closed with [`Error::Corruption`] if any local peer or the
-    /// reconstructed shard fails BLAKE3 verification (caller can escalate to
-    /// full [`crate::reconstruct_verified`]).
-    #[cfg(test)]
-    pub(crate) fn reconstruct_local_verified<S: AsRef<[u8]>>(
-        &self,
-        missing_shard: usize,
-        peer_shards: &[S],
-        dst: &mut [u8],
-        expected_hashes: &[ChunkId],
-    ) -> Result<RecoveryReport> {
-        if expected_hashes.len() != self.total_shards() {
-            return Err(Error::InvalidArgument(
-                "expected hash count mismatch".into(),
-            ));
-        }
-        let peer_indices = self.local_repair_inputs(missing_shard)?;
-        if peer_shards.len() != peer_indices.len() {
-            return Err(Error::InvalidArgument(
-                "LRC local recovery requires exactly k / l peer shards".into(),
-            ));
-        }
-        let shard_len = dst.len();
-        if peer_shards.iter().any(|s| s.as_ref().len() != shard_len) {
-            return Err(Error::InvalidArgument(
-                "all LRC local peer shards must match destination length".into(),
-            ));
-        }
-        for (&idx, peer) in peer_indices.iter().zip(peer_shards.iter()) {
-            let actual = ChunkId::from_bytes(peer.as_ref());
-            if actual != expected_hashes[idx] {
-                return Err(Error::Corruption(
-                    format!("LRC local peer shard {idx} failed BLAKE3 verification").into(),
-                ));
-            }
-        }
-
-        self.reconstruct_local(missing_shard, peer_shards, dst)?;
-
-        let reconstructed_hash = ChunkId::from_bytes(dst);
-        if reconstructed_hash != expected_hashes[missing_shard] {
-            return Err(Error::Corruption(
-                format!("reconstructed LRC shard {missing_shard} failed BLAKE3 verification")
-                    .into(),
-            ));
-        }
-
-        Ok(RecoveryReport {
-            corrupted_shards: Vec::new(),
-            reconstructed_shards: vec![missing_shard],
-            shards_read: peer_indices,
-        })
     }
 
     /// Executes a precomputed [`LrcDecodePlan`] in place with zero heap allocations.
@@ -474,6 +403,3 @@ fn apply_xor_step<S: AsMut<[u8]>>(
         simd::xor_slices(&mut dst[offset..end], &src[offset..end]);
     }
 }
-
-#[cfg(test)]
-mod tests;

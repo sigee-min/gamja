@@ -83,14 +83,6 @@ enum ProjectedManifestOp<'a> {
     Delete,
 }
 
-#[cfg(test)]
-pub(crate) fn test_slab_port_for_store(store: &Store) -> Arc<dyn SlabPort> {
-    Arc::new(
-        replication::slab::SlabFabric::open_embedded_container(store.block_container(), None)
-            .expect("embedded test SlabFabric must open"),
-    )
-}
-
 /// Cohesive Cold Tier 2 + `SlabPort` runtime owned by [`crate::engine::TableEngine`].
 #[derive(Clone)]
 pub(super) struct ColdTierRuntime {
@@ -250,12 +242,6 @@ impl ColdTierRuntime {
 
     pub(super) fn set_slab_port(&mut self, slab_port: Arc<dyn SlabPort>) {
         self.slab_port = slab_port;
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_cold_cache_bytes(&mut self, max_bytes: usize) {
-        self.cold_cache = Arc::new(ColdPostingCache::new(max_bytes));
-        self.cold_sparse_cache = Arc::new(ColdSparseCache::new(max_bytes));
     }
 
     #[inline]

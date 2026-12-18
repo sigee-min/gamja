@@ -122,12 +122,6 @@ impl TableEngine {
         Self::with_bridge_slot(store, BridgeSlot::some(bridge), slab_port)
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_for_test(store: Arc<Store>) -> Self {
-        let slab_port = cold_runtime::test_slab_port_for_store(&store);
-        Self::new(store, slab_port)
-    }
-
     fn with_bridge_slot(
         store: Arc<Store>,
         bridge: BridgeSlot,
@@ -178,13 +172,6 @@ impl TableEngine {
         self
     }
 
-    /// Configures the byte budget for the bounded S3-FIFO Cold Tier 2 posting cache.
-    #[cfg(test)]
-    pub fn with_cold_cache_bytes(mut self, max_bytes: usize) -> Self {
-        self.cold_runtime.set_cold_cache_bytes(max_bytes);
-        self
-    }
-
     /// Returns the attached [`SlabPort`] backend.
     pub fn slab_port(&self) -> &Arc<dyn SlabPort> {
         self.cold_runtime.slab_port()
@@ -206,13 +193,6 @@ impl TableEngine {
     /// Configures the CDC retention window, preserving a nonzero time horizon.
     pub fn with_cdc_retention_ms(mut self, retention_ms: u64) -> Self {
         self.cdc_retention_ms = retention_ms.max(1);
-        self
-    }
-
-    /// Overrides the 2PC prepare lock lease TTL in milliseconds (clamped to `[1, MAX_2PC_LOCK_TTL_MS]`).
-    #[cfg(test)]
-    pub fn with_2pc_lock_ttl_ms(mut self, ttl_ms: u64) -> Self {
-        self.tx_lock_ttl_ms = ttl_ms.clamp(1, tx_2pc::MAX_2PC_LOCK_TTL_MS);
         self
     }
 

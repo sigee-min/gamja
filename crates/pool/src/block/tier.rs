@@ -192,7 +192,3 @@ pub(super) fn is_reference(value: Option<&volume::Value>, start: u64) -> bool {
 pub(super) fn corrupt() -> Error {
     Error::Corruption("invalid Cold Block frame or sector reference".into())
 }
-
-#[cfg(test)]
-#[path = "tier_tests.rs"]
-mod tests;

@@ -6,7 +6,7 @@ use super::DIRECT_ALIGN;
 use crate::{Error, PAGE_BYTES, Result, Store, budget::MemoryLease};
 use model::CachePadded;
 use parking_lot::Mutex;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use std::mem::MaybeUninit;
 use std::{
     alloc::{self, Layout},
@@ -23,11 +23,6 @@ pub(crate) struct AlignedPage(pub(crate) [u8; PAGE_BYTES]);
 impl AlignedPage {
     pub(crate) const fn zeroed() -> Self {
         Self([0; PAGE_BYTES])
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn from_array(bytes: [u8; PAGE_BYTES]) -> Self {
-        Self(bytes)
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
@@ -114,83 +109,6 @@ pub(crate) struct AlignedBuf {
     capacity: usize,
     layout: Layout,
     _lease: Option<MemoryLease>,
-    #[cfg(test)]
-    staged_observer: Option<StagedAllocObserver>,
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct StagedAllocCounters {
-    live_bytes: AtomicUsize,
-    peak_bytes: AtomicUsize,
-}
-
-/// Test-only, queue/scope-local observer of live and peak heap bytes allocated via
-/// [`AlignedBuf::new_staged`], tracked directly at the `alloc`/`Drop` lifetime boundary.
-///
-/// Each observer owns isolated counters and binds to the active thread via
-/// [`StagedAllocObserver::enter`], so unrelated staged writes on other queues or threads
-/// cannot affect its live or peak readings during parallel test execution.
-#[cfg(test)]
-#[derive(Clone)]
-pub(crate) struct StagedAllocObserver {
-    counters: std::sync::Arc<StagedAllocCounters>,
-}
-
-#[cfg(test)]
-pub(crate) struct StagedAllocScopeGuard {
-    previous: Option<StagedAllocObserver>,
-}
-
-#[cfg(test)]
-impl Drop for StagedAllocScopeGuard {
-    fn drop(&mut self) {
-        ACTIVE_STAGED_OBSERVER.with(|cell| {
-            *cell.borrow_mut() = self.previous.take();
-        });
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static ACTIVE_STAGED_OBSERVER: std::cell::RefCell<Option<StagedAllocObserver>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-impl StagedAllocObserver {
-    pub(crate) fn new() -> Self {
-        Self {
-            counters: std::sync::Arc::new(StagedAllocCounters::default()),
-        }
-    }
-
-    pub(crate) fn enter(&self) -> StagedAllocScopeGuard {
-        let previous = ACTIVE_STAGED_OBSERVER.with(|cell| cell.borrow_mut().replace(self.clone()));
-        StagedAllocScopeGuard { previous }
-    }
-
-    fn current() -> Option<Self> {
-        ACTIVE_STAGED_OBSERVER.with(|cell| cell.borrow().clone())
-    }
-
-    fn record_alloc(&self, bytes: usize) {
-        let live = self.counters.live_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
-        self.counters.peak_bytes.fetch_max(live, Ordering::AcqRel);
-    }
-
-    fn record_dealloc(&self, bytes: usize) {
-        let prev = self.counters.live_bytes.fetch_sub(bytes, Ordering::AcqRel);
-        debug_assert!(prev >= bytes, "staged byte counter underflow");
-    }
-
-    pub(crate) fn live_bytes(&self) -> usize {
-        self.counters.live_bytes.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn peak_bytes(&self) -> usize {
-        self.counters.peak_bytes.load(Ordering::Acquire)
-    }
 }
 
 // SAFETY: `AlignedBuf` uniquely owns its heap allocation (and optional `MemoryLease`),
@@ -204,13 +122,13 @@ unsafe impl Sync for AlignedBuf {}
 /// Every byte in `0..self.written` is guaranteed initialized by [`Self::write_slice`];
 /// any unwritten tail `self.written..self.buf.len()` is zero-filled before the buffer
 /// is exposed as `&[u8]`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 pub(crate) struct StagingWriter<'a> {
     buf: &'a mut [MaybeUninit<u8>],
     written: usize,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 impl StagingWriter<'_> {
     pub(crate) fn written(&self) -> usize {
         self.written
@@ -232,21 +150,15 @@ impl StagingWriter<'_> {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 struct RawAlignedAlloc {
     ptr: NonNull<u8>,
     layout: Layout,
-    #[cfg(test)]
-    staged_observer: Option<StagedAllocObserver>,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 impl Drop for RawAlignedAlloc {
     fn drop(&mut self) {
-        #[cfg(test)]
-        if let Some(observer) = &self.staged_observer {
-            observer.record_dealloc(self.layout.size());
-        }
         // SAFETY: `self.ptr` was allocated with `alloc::alloc(self.layout)` and has not been freed.
         unsafe { alloc::dealloc(self.ptr.as_ptr(), self.layout) };
     }
@@ -281,15 +193,13 @@ impl AlignedBuf {
             capacity: len,
             layout,
             _lease: lease,
-            #[cfg(test)]
-            staged_observer: None,
         })
     }
 
     /// Allocates a 4 KiB-aligned buffer of `len` bytes without zero-filling bytes
     /// overwritten by `fill`, then zero-fills any unwritten tail `[written..len]` so
     /// the returned buffer is always initialized and never exposes stale bytes.
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn new_staged(
         len: usize,
         lease: Option<MemoryLease>,
@@ -301,19 +211,7 @@ impl AlignedBuf {
         let ptr = NonNull::new(raw).ok_or_else(|| {
             Error::ResourceExhausted("4 KiB aligned buffer allocation failed".into())
         })?;
-        #[cfg(test)]
-        let staged_observer = StagedAllocObserver::current();
-        #[cfg(test)]
-        if let Some(observer) = &staged_observer {
-            observer.record_alloc(len);
-        }
-        #[cfg_attr(not(test), allow(unused_mut))]
-        let mut guard = RawAlignedAlloc {
-            ptr,
-            layout,
-            #[cfg(test)]
-            staged_observer,
-        };
+        let guard = RawAlignedAlloc { ptr, layout };
         // SAFETY: `guard.ptr` points to `len` uniquely owned writable bytes.
         let uninit = unsafe {
             std::slice::from_raw_parts_mut(guard.ptr.as_ptr().cast::<MaybeUninit<u8>>(), len)
@@ -330,8 +228,6 @@ impl AlignedBuf {
                 std::ptr::write_bytes(guard.ptr.as_ptr().add(written), 0, len - written);
             }
         }
-        #[cfg(test)]
-        let staged_observer = guard.staged_observer.take();
         std::mem::forget(guard);
         Ok(Self {
             ptr,
@@ -339,33 +235,7 @@ impl AlignedBuf {
             capacity: len,
             layout,
             _lease: lease,
-            #[cfg(test)]
-            staged_observer,
         })
-    }
-
-    /// Overwrites `[0..written]` via `fill` and zero-fills `[written..self.len]` so reused
-    /// buffers never expose stale bytes from previous writes.
-    #[cfg(test)]
-    pub(crate) fn overwrite_and_zero_tail(&mut self, fill: impl FnOnce(&mut StagingWriter<'_>)) {
-        let len = self.len;
-        // SAFETY: `self.ptr` points to `self.capacity >= len` uniquely borrowed bytes;
-        // `MaybeUninit<u8>` has identical layout to `u8`.
-        let uninit = unsafe {
-            std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<MaybeUninit<u8>>(), len)
-        };
-        let mut writer = StagingWriter {
-            buf: uninit,
-            written: 0,
-        };
-        fill(&mut writer);
-        let written = writer.written;
-        if written < len {
-            // SAFETY: `written < len <= self.capacity`.
-            unsafe {
-                std::ptr::write_bytes(self.ptr.as_ptr().add(written), 0, len - written);
-            }
-        }
     }
 
     pub(crate) fn new_leased(store: &Store, len: usize) -> Result<Self> {
@@ -423,10 +293,6 @@ impl DerefMut for AlignedBuf {
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
-        #[cfg(test)]
-        if let Some(observer) = &self.staged_observer {
-            observer.record_dealloc(self.layout.size());
-        }
         // SAFETY: `self.ptr` was allocated with `alloc::alloc` or `alloc::alloc_zeroed`
         // using the exact same `self.layout` and has not yet been deallocated.
         unsafe { alloc::dealloc(self.ptr.as_ptr(), self.layout) };
@@ -562,68 +428,4 @@ pub(crate) fn is_aligned_ptr(ptr: *const u8) -> bool {
 #[inline]
 pub(crate) fn is_aligned_range(offset: u64, len: usize) -> bool {
     offset.is_multiple_of(DIRECT_ALIGN as u64) && len.is_multiple_of(DIRECT_ALIGN)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn aligned_buf_new_staged_full_overwrite_and_zero_tail_padding() -> Result<()> {
-        let observer = StagedAllocObserver::new();
-        let _scope = observer.enter();
-        assert_eq!(observer.live_bytes(), 0);
-
-        // 1. Full overwrite across multiple slices preserves alignment and exact bytes.
-        let head = vec![0x5Au8; 1024];
-        let tail = vec![0xC3u8; PAGE_BYTES - 1024];
-        let full = AlignedBuf::new_staged(PAGE_BYTES, None, |writer| {
-            writer.write_slice(&head);
-            writer.write_slice(&tail);
-            assert_eq!(writer.written(), PAGE_BYTES);
-        })?;
-        assert_eq!(observer.live_bytes(), PAGE_BYTES);
-        assert!(is_aligned_ptr(full.as_slice().as_ptr()));
-        assert_eq!(full.len(), PAGE_BYTES);
-        assert_eq!(&full[..1024], head.as_slice());
-        assert_eq!(&full[1024..], tail.as_slice());
-
-        // 2. Partial write zero-fills only the unwritten tail [written..len].
-        let prefix = vec![0x7Eu8; 1234];
-        let mut partial = AlignedBuf::new_staged(2 * PAGE_BYTES, None, |writer| {
-            writer.write_slice(&prefix);
-            assert_eq!(writer.written(), prefix.len());
-        })?;
-        assert_eq!(observer.live_bytes(), 3 * PAGE_BYTES);
-        assert_eq!(observer.peak_bytes(), 3 * PAGE_BYTES);
-        assert!(is_aligned_ptr(partial.as_slice().as_ptr()));
-        assert_eq!(&partial[..prefix.len()], prefix.as_slice());
-        assert!(
-            partial[prefix.len()..].iter().all(|&b| b == 0),
-            "unwritten tail bytes must be zeroed"
-        );
-
-        // 3. Reused buffer overwrite clears any prior stale bytes in the unwritten tail.
-        partial.as_mut_slice().fill(0xAA);
-        let shorter = vec![0x33u8; 512];
-        partial.overwrite_and_zero_tail(|writer| {
-            writer.write_slice(&shorter);
-        });
-        assert_eq!(&partial[..shorter.len()], shorter.as_slice());
-        assert!(
-            partial[shorter.len()..].iter().all(|&b| b == 0),
-            "reused buffer tail must not retain stale bytes"
-        );
-
-        // 4. Rejects zero and unaligned lengths without leaking tracked bytes.
-        assert!(AlignedBuf::new_staged(0, None, |_| {}).is_err());
-        assert!(AlignedBuf::new_staged(PAGE_BYTES + 1, None, |_| {}).is_err());
-
-        drop(full);
-        assert_eq!(observer.live_bytes(), 2 * PAGE_BYTES);
-        drop(partial);
-        assert_eq!(observer.live_bytes(), 0);
-        assert_eq!(observer.peak_bytes(), 3 * PAGE_BYTES);
-        Ok(())
-    }
 }

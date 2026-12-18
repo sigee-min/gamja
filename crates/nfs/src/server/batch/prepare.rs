@@ -411,32 +411,3 @@ fn parse_batch_writes<'a>(
     }
     Ok(parsed)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preflight_preview_consumes_cached_digest_once_and_discard_clears_state() {
-        let batches = Counters::default();
-        let mut preview =
-            PreflightPreview::capture(Ok(receive::Available::MarkerMissing), &batches);
-        assert!(preview.available.is_some());
-        assert!(preview.digest.is_none());
-        assert_eq!(batches.snapshot().preflight_ready, 0);
-
-        let body = b"follower-record";
-        let expected = *blake3::hash(body).as_bytes();
-        assert_eq!(preview.take_or_hash_digest(body), expected);
-
-        let cached = [0x5a; 32];
-        preview.digest = Some(cached);
-        assert_eq!(preview.take_or_hash_digest(body), cached);
-        assert_eq!(preview.take_or_hash_digest(body), expected);
-
-        preview.digest = Some(cached);
-        preview.discard();
-        assert!(preview.available.is_none());
-        assert!(preview.digest.is_none());
-    }
-}

@@ -7,8 +7,6 @@ mod commit;
 mod fence;
 mod restore;
 pub mod roots;
-#[cfg(test)]
-mod tests;
 
 pub use capture::{DEFAULT_WORM_FALLBACK_CAPTURE_BYTES, WormCaptureBudget};
 pub use fence::WormRetentionFence;

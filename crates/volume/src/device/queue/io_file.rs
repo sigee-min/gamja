@@ -45,7 +45,7 @@ pub(crate) struct IoFile {
     pub(super) queue: Arc<DeviceQueue>,
     lock_guard: Option<Arc<UnlockOnDrop>>,
     window: Option<(u64, u64)>,
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(target_os = "linux")]
     backing_id: Option<u64>,
 }
 
@@ -77,7 +77,7 @@ impl IoFile {
             queue: DeviceQueue::for_domain(domain(backing_id)),
             lock_guard: None,
             window: None,
-            #[cfg(any(target_os = "linux", test))]
+            #[cfg(target_os = "linux")]
             backing_id,
         }
     }
@@ -93,7 +93,7 @@ impl IoFile {
             queue: Arc::clone(&self.queue),
             lock_guard: self.lock_guard.clone(),
             window: Some((base_offset, window_len)),
-            #[cfg(any(target_os = "linux", test))]
+            #[cfg(target_os = "linux")]
             backing_id: self.backing_id,
         })
     }
@@ -168,41 +168,9 @@ impl IoFile {
         self.queue.stats()
     }
 
-    #[cfg(test)]
-    pub(crate) fn isolate_queue_for_test(&mut self, transfer: usize) -> Result<()> {
-        self.isolate_queue_with_depth_for_test(1, transfer)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn isolate_queue_with_depth_for_test(
-        &mut self,
-        depth: usize,
-        transfer: usize,
-    ) -> Result<()> {
-        let queue = Arc::new(DeviceQueue::new_for_test(self.queue.domain()));
-        queue.enable(IoLimits::new(depth, transfer)?)?;
-        self.queue = queue;
-        Ok(())
-    }
-
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn reserve_staging(&self, bytes: usize) -> super::scheduler::StagingReservation<'_> {
         self.queue.reserve_staging(bytes)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn staging_bytes(&self) -> usize {
-        self.queue.staging_bytes()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn peak_staging_bytes(&self) -> usize {
-        self.queue.peak_staging_bytes()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn staged_alloc_observer(&self) -> crate::device::direct_io::StagedAllocObserver {
-        self.queue.staged_alloc_observer()
     }
 
     pub fn max_transfer(&self) -> usize {
@@ -217,8 +185,6 @@ impl IoFile {
         bytes: usize,
         io: impl FnOnce() -> io::Result<usize>,
     ) -> io::Result<usize> {
-        #[cfg(test)]
-        let _alloc_scope = self.queue.staged_alloc_observer().enter();
         self.queue.run(op, bytes, Some(&self.file), io)
     }
 

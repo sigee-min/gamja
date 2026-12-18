@@ -8,7 +8,7 @@ mod state_io;
 mod worker;
 pub use config::Config;
 #[cfg(test)]
-use worker::{connection, process};
+use worker::connection;
 use worker::{send_pair, send_record};
 mod operations;
 mod pair;
@@ -113,34 +113,6 @@ impl Admission {
 
     fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    fn lock(&self) -> io::Result<AdmissionGuard<'_>> {
-        let paused = self.paused.load(Ordering::SeqCst);
-        Ok(AdmissionGuard {
-            admission: self,
-            initial_paused: paused,
-            paused,
-            active: self.active.load(Ordering::SeqCst),
-        })
-    }
-}
-
-#[cfg(test)]
-struct AdmissionGuard<'a> {
-    admission: &'a Admission,
-    initial_paused: bool,
-    pub(super) paused: bool,
-    pub(super) active: usize,
-}
-
-#[cfg(test)]
-impl Drop for AdmissionGuard<'_> {
-    fn drop(&mut self) {
-        if self.paused != self.initial_paused {
-            self.admission.paused.store(self.paused, Ordering::SeqCst);
-        }
     }
 }
 

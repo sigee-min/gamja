@@ -388,17 +388,6 @@ impl Shard {
         self.identity.put_cursor(tx, cursor)
     }
 
-    #[cfg(test)]
-    fn stage_checkpoint_cursor(
-        &self,
-        tx: &mut Transaction<'_>,
-        start: Cursor,
-        cursor: Cursor,
-    ) -> Result<()> {
-        self.stage_checkpoint_cursor_only(tx, start, cursor)?;
-        self.retire_checkpointed_heads(tx, cursor.sequence)
-    }
-
     fn lock_writer(&self) -> Result<MutexGuard<'_, ()>> {
         use model::io::trace::{self, Stage};
         let trace = trace::enabled().then(trace::current).flatten();

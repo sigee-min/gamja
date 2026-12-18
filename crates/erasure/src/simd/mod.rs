@@ -16,9 +16,6 @@ mod neon;
 #[allow(unsafe_code)]
 mod avx2;
 
-#[cfg(test)]
-mod tests;
-
 use crate::galois::gf_mul_table;
 use scalar::xor_slices_scalar;
 

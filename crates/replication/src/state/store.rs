@@ -11,8 +11,6 @@ use contracts::{
     storage::{KvDurabilityPort, NoopKvDurabilityPort},
 };
 use model::{Error, Result};
-#[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Weak};
 use volume::Store;
 
@@ -21,8 +19,6 @@ use volume::Store;
 pub struct ReplState {
     pub(super) store: Arc<Store>,
     durability: Option<Weak<dyn KvDurabilityPort>>,
-    #[cfg(test)]
-    pub(super) queue_scans: Arc<AtomicU64>,
 }
 
 impl ReplState {
@@ -30,8 +26,6 @@ impl ReplState {
         Self {
             store,
             durability: None,
-            #[cfg(test)]
-            queue_scans: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -39,19 +33,7 @@ impl ReplState {
         Self {
             store,
             durability: Some(durability),
-            #[cfg(test)]
-            queue_scans: Arc::new(AtomicU64::new(0)),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn queue_scan_count(&self) -> u64 {
-        self.queue_scans.load(AtomicOrdering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reset_queue_scan_count(&self) {
-        self.queue_scans.store(0, AtomicOrdering::Relaxed);
     }
 
     pub(super) fn durability(&self) -> Result<Arc<dyn KvDurabilityPort>> {

@@ -398,8 +398,6 @@ impl TableEngine {
                     let item = if !req.include_item {
                         None
                     } else if let Some(idx) = entry.payload {
-                        #[cfg(test)]
-                        crate::engine::branch_search::DELTA_ITEM_CLONES.update(|count| count + 1);
                         Some(delta.live_rows[idx].item.clone())
                     } else {
                         hydrate_main_row_optional(self, &snap, req.table_id, &entry.key)?

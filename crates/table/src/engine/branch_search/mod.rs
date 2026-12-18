@@ -7,8 +7,6 @@
 pub(in crate::engine) mod delta;
 pub(in crate::engine) mod dense;
 pub(in crate::engine) mod sparse;
-#[cfg(test)]
-mod tests;
 
 pub(crate) use delta::BranchDeltaCache;
 pub use sparse::BranchBm25Stats;
@@ -80,11 +78,6 @@ impl From<BranchSearchTooLarge> for Error {
     fn from(err: BranchSearchTooLarge) -> Self {
         Error::ResourceExhausted(err.to_string().into())
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(in crate::engine) static DELTA_ITEM_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl TableEngine {

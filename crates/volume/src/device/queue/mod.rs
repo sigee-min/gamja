@@ -5,7 +5,7 @@ mod scheduler;
 mod trace;
 
 pub(crate) use io_file::IoFile;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 pub(crate) use scheduler::StagingReservation;
 pub use scheduler::{DeviceIoCounters, DeviceIoStats, DeviceQueueRegistry, IoDomain, IoOp};
 pub(super) use trace::observe_commit_stage;

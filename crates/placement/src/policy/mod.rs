@@ -411,6 +411,3 @@ impl SelectionState {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

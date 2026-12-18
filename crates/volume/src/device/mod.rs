@@ -53,8 +53,6 @@ use crate::{
 use header_cache::SegmentHeaderCache;
 pub(crate) use io::Physical;
 pub(crate) struct BlankDevice(Physical);
-#[cfg(all(test, unix))]
-pub(crate) use io::read_syscalls;
 #[cfg(test)]
 use std::fs::File;
 #[allow(clippy::disallowed_types)]
