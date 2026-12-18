@@ -1,8 +1,8 @@
 //! Single-item and Query mappers for DynamoDB JSON 1.0 (`PutItem`, `GetItem`, `UpdateItem`, `DeleteItem`, `Query`).
 
 use super::{
-    as_obj, encode_attributes_resp, exec_for_key, opt_str, parse_opt_condition, require_table_name,
-    resolve_schema_and_extract,
+    as_obj, encode_attributes_resp, exec_for_key, opt_bool, opt_str, opt_uint, parse_opt_condition,
+    require_table_name, resolve_schema_and_extract,
 };
 use crate::table::{
     admission::{TableAdmissionController, read_cost_rcu, write_cost_wcu},
@@ -157,12 +157,9 @@ pub(super) fn handle_get_item(
     let resolved = resolve_schema_and_extract(executor, table_name, branch_ctx, |s| {
         decode_key(key_val, &s.key_schema)
     })?;
-    let consistent_read = obj
-        .get("ConsistentRead")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let consistent_read = opt_bool(obj, &["ConsistentRead"])?.unwrap_or(false);
     let rcu = read_cost_rcu(consistent_read, 4096);
-    let projection_expr = opt_str(obj, "ProjectionExpression");
+    let projection_expr = opt_str(obj, &["ProjectionExpression"])?;
     let expr_attr_names = decode_attr_names(obj.get("ExpressionAttributeNames"))?;
     let make_req = |table_id, k: &TableKey| GetItemReq {
         table_id,
@@ -287,12 +284,9 @@ pub(super) fn handle_query(
         Some(ctx) => executor.resolve_branch_schema(table_name, ctx)?,
         None => executor.resolve_schema(table_name)?,
     };
-    let index_name = opt_str(obj, "IndexName");
-    let consistent_read = obj
-        .get("ConsistentRead")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let limit = obj.get("Limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+    let index_name = opt_str(obj, &["IndexName"])?;
+    let consistent_read = opt_bool(obj, &["ConsistentRead"])?.unwrap_or(false);
+    let limit = opt_uint(obj, &["Limit"])?.unwrap_or(100);
     let rcu = read_cost_rcu(consistent_read, 4096);
 
     let names = decode_attr_names(obj.get("ExpressionAttributeNames"))?;
@@ -301,27 +295,20 @@ pub(super) fn handle_query(
         .get("KeyConditionExpression")
         .and_then(Value::as_str)
         .ok_or_else(|| DynamoError::validation("Query requires KeyConditionExpression"))?;
-    let filter = obj
-        .get("FilterExpression")
-        .and_then(Value::as_str)
-        .map(|expr| FilterExpr {
-            expression: expr.to_owned(),
-            expr_attr_names: names.clone(),
-            expr_attr_values: values.clone(),
-        });
+    let filter = opt_str(obj, &["FilterExpression"])?.map(|expression| FilterExpr {
+        expression,
+        expr_attr_names: names.clone(),
+        expr_attr_values: values.clone(),
+    });
     let key_condition = KeyCondition {
         expression: key_cond_expr.to_owned(),
         expr_attr_names: names.clone(),
         expr_attr_values: values,
     };
-    let projection_expr = opt_str(obj, "ProjectionExpression");
-    let scan_index_forward = obj
-        .get("ScanIndexForward")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let projection_expr = opt_str(obj, &["ProjectionExpression"])?;
+    let scan_index_forward = opt_bool(obj, &["ScanIndexForward"])?.unwrap_or(true);
 
     let (active_schema, resp) = exec_with_stale_table_retry(executor, retry_name, schema, |s| {
-        admission.admit_read(s.id, s.throughput, rcu)?;
         let last_key_schema = query_cursor_schema(s, index_name.as_deref())?;
         let exclusive_start_key = match obj.get("ExclusiveStartKey") {
             Some(v) => {
@@ -347,6 +334,9 @@ pub(super) fn handle_query(
             limit,
             exclusive_start_key,
         };
+        req.validate()
+            .map_err(|e| DynamoError::validation(e.to_string()))?;
+        admission.admit_read(s.id, s.throughput, rcu)?;
         match branch_ctx {
             Some(ctx) => ensure_branch_port(executor.branch_port())?.query_branch(&req, ctx),
             None => {

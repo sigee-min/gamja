@@ -1,7 +1,10 @@
 //! Vector gateway backend port and compaction HTTP adapter (`GamjaVector_20260101.CompactVectors`).
 
-use super::codec::get_str;
-use crate::table::{coordinator_2pc::PartitionExecutor, error::DynamoError};
+use crate::table::{
+    coordinator_2pc::PartitionExecutor,
+    error::DynamoError,
+    mapper::{opt_str, opt_uint, require_table_name},
+};
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, PartitionId, TableId, VectorSearchPort,
 };
@@ -34,19 +37,14 @@ pub fn handle_target_compact_vectors(
     let obj = body
         .as_object()
         .ok_or_else(|| DynamoError::validation("CompactVectors body must be a JSON object"))?;
-    let table_name = crate::table::mapper::require_table_name(body)?;
+    let table_name = require_table_name(body)?;
     let schema = executor.resolve_schema(table_name)?;
-    let index_name = get_str(obj, &["IndexName", "index_name"])
+    let index_name = opt_str(obj, &["IndexName", "index_name"])?
         .ok_or_else(|| DynamoError::validation("CompactVectors requires IndexName"))?;
-    let partition_id = match obj.get("PartitionId").or_else(|| obj.get("partition_id")) {
-        Some(v) => Some(PartitionId(v.as_u64().ok_or_else(|| {
-            DynamoError::validation("PartitionId must be a positive integer")
-        })?)),
-        None => None,
-    };
+    let partition_id = opt_uint(obj, &["PartitionId", "partition_id"])?.map(PartitionId);
     let req = CompactVectorsReq {
         table_id: schema.id,
-        index_name: index_name.to_owned(),
+        index_name,
         partition_id,
     };
     req.validate()

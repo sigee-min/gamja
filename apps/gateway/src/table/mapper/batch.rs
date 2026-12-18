@@ -1,6 +1,6 @@
 //! `BatchGetItem` and `BatchWriteItem` mappers for DynamoDB JSON 1.0.
 
-use super::{as_obj, opt_str};
+use super::{as_obj, opt_bool, opt_str};
 use crate::table::{
     admission::{TableAdmissionController, read_cost_rcu, write_cost_wcu},
     coordinator_2pc::PartitionExecutor,
@@ -78,6 +78,7 @@ pub(super) fn handle_batch_get(
         .ok_or_else(|| DynamoError::validation("BatchGetItem requires RequestItems"))?;
 
     let mut tables = Vec::with_capacity(req_items.len());
+    let mut charges = Vec::with_capacity(req_items.len());
     for (table_name, entry_val) in req_items {
         let schema = executor.resolve_schema(table_name)?;
         let entry = entry_val
@@ -87,24 +88,21 @@ pub(super) fn handle_batch_get(
             .get("Keys")
             .and_then(Value::as_array)
             .ok_or_else(|| DynamoError::validation("BatchGet entry requires Keys"))?;
-        let consistent_read = entry
-            .get("ConsistentRead")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        admission.admit_read(
-            schema.id,
-            schema.throughput,
-            read_cost_rcu(consistent_read, 4096 * keys_arr.len().max(1)),
-        )?;
+        let consistent_read = opt_bool(entry, &["ConsistentRead"])?.unwrap_or(false);
         let keys = keys_arr
             .iter()
             .map(|k| decode_key(k, &schema.key_schema))
             .collect::<Result<Vec<_>, _>>()?;
+        charges.push((
+            schema.id,
+            schema.throughput,
+            read_cost_rcu(consistent_read, 4096 * keys.len().max(1)),
+        ));
         tables.push(BatchGetTableKeys {
             table_id: schema.id,
             keys,
             consistent_read,
-            projection_expr: opt_str(entry, "ProjectionExpression"),
+            projection_expr: opt_str(entry, &["ProjectionExpression"])?,
             expr_attr_names: decode_attr_names(entry.get("ExpressionAttributeNames"))?,
         });
     }
@@ -115,6 +113,9 @@ pub(super) fn handle_batch_get(
     };
     req.validate()
         .map_err(|e| DynamoError::validation(e.to_string()))?;
+    for (table_id, throughput, rcu) in charges {
+        admission.admit_read(table_id, throughput, rcu)?;
+    }
 
     encode_batch_get(req_items, &req, executor, BATCH_GET_RESPONSE_LIMIT)
 }

@@ -20,7 +20,7 @@ pub(super) fn handle_transact_write(
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
     let obj = as_obj(body, "TransactWriteItems")?;
-    let client_request_token = opt_str(obj, "ClientRequestToken");
+    let client_request_token = opt_str(obj, &["ClientRequestToken"])?;
     let raw_items = obj
         .get("TransactItems")
         .and_then(Value::as_array)

@@ -125,7 +125,7 @@ fn parse_single_get_entry<'a>(
         table_id: schema.id,
         key,
         consistent_read: true,
-        projection_expr: opt_str(get_obj, "ProjectionExpression"),
+        projection_expr: opt_str(get_obj, &["ProjectionExpression"])?,
         expr_attr_names: decode_attr_names(get_obj.get("ExpressionAttributeNames"))?,
     };
     let table_id = schema.id;

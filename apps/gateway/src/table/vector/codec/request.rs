@@ -1,12 +1,13 @@
 //! JSON request decoders for Dense, Hybrid, and Multi-Vector search.
 
-use super::{decode_payload_predicate, get_str};
+use super::decode_payload_predicate;
 use crate::table::{
     dynamo::{
         decode_attr_names, decode_attr_value, decode_attr_values, decode_f32_vector,
         decode_multi_vector, decode_sparse_vector,
     },
     error::DynamoError,
+    mapper::{opt_bool, opt_str, opt_uint},
 };
 use contracts::table::{
     AttributeType, AttributeValue, FilterExpr, FusionStrategy, HybridQueryReq, KeyScalar,
@@ -21,7 +22,7 @@ pub(in crate::table::vector) fn decode_vector_query_req(
     let obj = body
         .as_object()
         .ok_or_else(|| DynamoError::validation("vector query body must be a JSON object"))?;
-    let index_name = get_str(obj, &["IndexName", "index_name"])
+    let index_name = opt_str(obj, &["IndexName", "index_name"])?
         .ok_or_else(|| DynamoError::validation("vector query requires IndexName / index_name"))?;
     let vec_val = obj
         .get("Vector")
@@ -37,24 +38,24 @@ pub(in crate::table::vector) fn decode_vector_query_req(
         obj.get("ExpressionAttributeValues")
             .or_else(|| obj.get("expr_attr_values")),
     )?;
-    let filter = get_str(obj, &["FilterExpression", "filter"]).map(|expr| FilterExpr {
-        expression: expr.to_owned(),
+    let filter = opt_str(obj, &["FilterExpression", "filter"])?.map(|expression| FilterExpr {
+        expression,
         expr_attr_names: names,
         expr_attr_values: values,
     });
 
     let req = VectorQueryReq {
         table_id: schema.id,
-        index_name: index_name.to_owned(),
+        index_name,
         partition_key,
         vector,
-        top_k: opt_usize(obj, &["TopK", "top_k"]).unwrap_or(10),
-        nprobe: opt_usize(obj, &["Nprobe", "nprobe"]),
-        oversample: opt_usize(obj, &["Oversample", "oversample"]),
+        top_k: opt_uint(obj, &["TopK", "top_k"])?.unwrap_or(10),
+        nprobe: opt_uint(obj, &["Nprobe", "nprobe"])?,
+        oversample: opt_uint(obj, &["Oversample", "oversample"])?,
         filter,
-        consistent_read: bool_field(obj, &["ConsistentRead", "consistent_read"], false),
-        include_vector: bool_field(obj, &["IncludeVector", "include_vector"], false),
-        include_item: bool_field(obj, &["IncludeItem", "include_item"], true),
+        consistent_read: opt_bool(obj, &["ConsistentRead", "consistent_read"])?.unwrap_or(false),
+        include_vector: opt_bool(obj, &["IncludeVector", "include_vector"])?.unwrap_or(false),
+        include_item: opt_bool(obj, &["IncludeItem", "include_item"])?.unwrap_or(true),
     };
     req.validate()
         .map_err(|e| DynamoError::validation(e.to_string()))?;
@@ -68,17 +69,17 @@ pub(in crate::table::vector) fn decode_hybrid_query_req(
     let obj = body
         .as_object()
         .ok_or_else(|| DynamoError::validation("hybrid query body must be a JSON object"))?;
-    let dense_index = get_str(obj, &["DenseIndex", "dense_index"]).map(str::to_owned);
+    let dense_index = opt_str(obj, &["DenseIndex", "dense_index"])?;
     let dense_vector = match obj.get("DenseVector").or_else(|| obj.get("dense_vector")) {
         Some(Value::Null) | None => None,
         Some(v) => Some(decode_f32_vector(v)?),
     };
-    let sparse_index = get_str(obj, &["SparseIndex", "sparse_index"]).map(str::to_owned);
+    let sparse_index = opt_str(obj, &["SparseIndex", "sparse_index"])?;
     let sparse_vector = match obj.get("SparseVector").or_else(|| obj.get("sparse_vector")) {
         Some(Value::Null) | None => None,
         Some(v) => Some(decode_sparse_vector(v)?),
     };
-    let text_query = get_str(obj, &["TextQuery", "text_query"]).map(str::to_owned);
+    let text_query = opt_str(obj, &["TextQuery", "text_query"])?;
     let fusion = match obj.get("Fusion").or_else(|| obj.get("fusion")) {
         Some(Value::Null) | None => FusionStrategy::Rrf { k: 60 },
         Some(v) => decode_fusion_strategy(v)?,
@@ -95,12 +96,12 @@ pub(in crate::table::vector) fn decode_hybrid_query_req(
         text_query,
         fusion,
         payload_filter,
-        top_k: opt_usize(obj, &["TopK", "top_k"]).unwrap_or(10),
-        nprobe: opt_usize(obj, &["Nprobe", "nprobe"]),
-        ef_search: opt_usize(obj, &["EfSearch", "ef_search"]),
-        consistent_read: bool_field(obj, &["ConsistentRead", "consistent_read"], false),
-        include_item: bool_field(obj, &["IncludeItem", "include_item"], true),
-        explain: bool_field(obj, &["Explain", "explain"], false),
+        top_k: opt_uint(obj, &["TopK", "top_k"])?.unwrap_or(10),
+        nprobe: opt_uint(obj, &["Nprobe", "nprobe"])?,
+        ef_search: opt_uint(obj, &["EfSearch", "ef_search"])?,
+        consistent_read: opt_bool(obj, &["ConsistentRead", "consistent_read"])?.unwrap_or(false),
+        include_item: opt_bool(obj, &["IncludeItem", "include_item"])?.unwrap_or(true),
+        explain: opt_bool(obj, &["Explain", "explain"])?.unwrap_or(false),
     };
     req.validate()
         .map_err(|e| DynamoError::validation(e.to_string()))?;
@@ -114,7 +115,7 @@ pub(in crate::table::vector) fn decode_multivec_query_req(
     let obj = body
         .as_object()
         .ok_or_else(|| DynamoError::validation("multi-vector query body must be a JSON object"))?;
-    let index_name = get_str(obj, &["IndexName", "index_name"])
+    let index_name = opt_str(obj, &["IndexName", "index_name"])?
         .ok_or_else(|| DynamoError::validation("multi-vector query requires IndexName"))?;
     let vec_val = obj
         .get("QueryVectors")
@@ -126,13 +127,13 @@ pub(in crate::table::vector) fn decode_multivec_query_req(
 
     let req = MultiVectorQueryReq {
         table_id: schema.id,
-        index_name: index_name.to_owned(),
+        index_name,
         query_vectors,
         payload_filter,
-        top_k: opt_usize(obj, &["TopK", "top_k"]).unwrap_or(10),
-        consistent_read: bool_field(obj, &["ConsistentRead", "consistent_read"], false),
-        include_item: bool_field(obj, &["IncludeItem", "include_item"], true),
-        explain: bool_field(obj, &["Explain", "explain"], false),
+        top_k: opt_uint(obj, &["TopK", "top_k"])?.unwrap_or(10),
+        consistent_read: opt_bool(obj, &["ConsistentRead", "consistent_read"])?.unwrap_or(false),
+        include_item: opt_bool(obj, &["IncludeItem", "include_item"])?.unwrap_or(true),
+        explain: opt_bool(obj, &["Explain", "explain"])?.unwrap_or(false),
     };
     req.validate()
         .map_err(|e| DynamoError::validation(e.to_string()))?;
@@ -197,18 +198,6 @@ fn decode_partition_key_flex(
     }
 }
 
-fn opt_usize(obj: &Map<String, Value>, keys: &[&str]) -> Option<usize> {
-    keys.iter()
-        .find_map(|k| obj.get(*k).and_then(Value::as_u64))
-        .map(|v| v as usize)
-}
-
-fn bool_field(obj: &Map<String, Value>, keys: &[&str], default: bool) -> bool {
-    keys.iter()
-        .find_map(|k| obj.get(*k).and_then(Value::as_bool))
-        .unwrap_or(default)
-}
-
 fn decode_fusion_strategy(val: &Value) -> Result<FusionStrategy, DynamoError> {
     if let Some(s) = val.as_str() {
         return match s.to_ascii_uppercase().as_str() {
@@ -222,13 +211,12 @@ fn decode_fusion_strategy(val: &Value) -> Result<FusionStrategy, DynamoError> {
         .as_object()
         .ok_or_else(|| DynamoError::validation("Fusion must be an object or string"))?;
     if let Some(inner) = obj.get("Rrf").or_else(|| obj.get("rrf")) {
-        let k = inner
+        let m = inner
             .as_object()
-            .and_then(|m| m.get("k").or_else(|| m.get("K")))
-            .and_then(Value::as_u64)
-            .unwrap_or(60);
-        let k_u32 = u32::try_from(k).map_err(|_| DynamoError::validation("RRF k exceeds u32"))?;
-        return Ok(FusionStrategy::Rrf { k: k_u32 });
+            .ok_or_else(|| DynamoError::validation("Rrf must be an object"))?;
+        return Ok(FusionStrategy::Rrf {
+            k: opt_uint(m, &["k", "K"])?.unwrap_or(60),
+        });
     }
     if let Some(inner) = obj
         .get("WeightedLinear")
@@ -237,18 +225,11 @@ fn decode_fusion_strategy(val: &Value) -> Result<FusionStrategy, DynamoError> {
     {
         return parse_weighted_linear(inner);
     }
-    if let Some(kind) = get_str(obj, &["type", "Type", "strategy", "Strategy"]) {
+    if let Some(kind) = opt_str(obj, &["type", "Type", "strategy", "Strategy"])? {
         return match kind.to_ascii_uppercase().as_str() {
-            "RRF" => {
-                let k = obj
-                    .get("k")
-                    .or_else(|| obj.get("K"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(60);
-                let k_u32 =
-                    u32::try_from(k).map_err(|_| DynamoError::validation("RRF k exceeds u32"))?;
-                Ok(FusionStrategy::Rrf { k: k_u32 })
-            }
+            "RRF" => Ok(FusionStrategy::Rrf {
+                k: opt_uint(obj, &["k", "K"])?.unwrap_or(60),
+            }),
             "WEIGHTED_LINEAR" | "WEIGHTEDLINEAR" => parse_weighted_linear(obj),
             other => Err(DynamoError::validation(format!(
                 "unsupported FusionStrategy '{other}'"

@@ -1,6 +1,6 @@
 //! `Scan` mapper (single- and multi-partition) for DynamoDB JSON 1.0.
 
-use super::{as_obj, item::encode_item_page, opt_str, require_table_name};
+use super::{as_obj, item::encode_item_page, opt_bool, opt_str, opt_uint, require_table_name};
 use crate::table::{
     admission::{TableAdmissionController, read_cost_rcu},
     coordinator_2pc::PartitionExecutor,
@@ -22,46 +22,38 @@ pub(super) fn handle_scan(
         Some(ctx) => executor.resolve_branch_schema(table_name, ctx)?,
         None => executor.resolve_schema(table_name)?,
     };
-    let consistent_read = obj
-        .get("ConsistentRead")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let limit = obj.get("Limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+    let consistent_read = opt_bool(obj, &["ConsistentRead"])?.unwrap_or(false);
+    let limit = opt_uint(obj, &["Limit"])?.unwrap_or(100);
+    let names = decode_attr_names(obj.get("ExpressionAttributeNames"))?;
+    let values = decode_attr_values(obj.get("ExpressionAttributeValues"))?;
+    let filter = opt_str(obj, &["FilterExpression"])?.map(|expression| FilterExpr {
+        expression,
+        expr_attr_names: names.clone(),
+        expr_attr_values: values,
+    });
+    let exclusive_start_key = obj
+        .get("ExclusiveStartKey")
+        .map(|v| decode_key(v, &schema.key_schema))
+        .transpose()?;
+    let req = ScanReq {
+        table_id: schema.id,
+        index_name: opt_str(obj, &["IndexName"])?,
+        filter,
+        projection_expr: opt_str(obj, &["ProjectionExpression"])?,
+        expr_attr_names: names,
+        consistent_read,
+        segment: opt_uint(obj, &["Segment"])?.unwrap_or(0),
+        total_segments: opt_uint(obj, &["TotalSegments"])?.unwrap_or(1),
+        limit,
+        exclusive_start_key,
+    };
+    req.validate()
+        .map_err(|e| DynamoError::validation(e.to_string()))?;
     admission.admit_read(
         schema.id,
         schema.throughput,
         read_cost_rcu(consistent_read, 4096),
     )?;
-
-    let names = decode_attr_names(obj.get("ExpressionAttributeNames"))?;
-    let values = decode_attr_values(obj.get("ExpressionAttributeValues"))?;
-    let filter = obj
-        .get("FilterExpression")
-        .and_then(Value::as_str)
-        .map(|expr| FilterExpr {
-            expression: expr.to_owned(),
-            expr_attr_names: names.clone(),
-            expr_attr_values: values,
-        });
-    let exclusive_start_key = match obj.get("ExclusiveStartKey") {
-        Some(v) => Some(decode_key(v, &schema.key_schema)?),
-        None => None,
-    };
-    let req = ScanReq {
-        table_id: schema.id,
-        index_name: opt_str(obj, "IndexName"),
-        filter,
-        projection_expr: opt_str(obj, "ProjectionExpression"),
-        expr_attr_names: names,
-        consistent_read,
-        segment: obj.get("Segment").and_then(Value::as_u64).unwrap_or(0) as u32,
-        total_segments: obj
-            .get("TotalSegments")
-            .and_then(Value::as_u64)
-            .unwrap_or(1) as u32,
-        limit,
-        exclusive_start_key,
-    };
 
     let resp = if let Some(ctx) = branch_ctx {
         crate::table::branch::ensure_branch_port(executor.branch_port())?.scan_branch(&req, ctx)?

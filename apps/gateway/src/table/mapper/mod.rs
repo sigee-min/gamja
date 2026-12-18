@@ -371,11 +371,8 @@ pub(super) fn handle_list_tables(
         .as_object()
         .ok_or_else(|| DynamoError::validation("ListTables body must be an object"))?;
     let req = ListTablesRequest {
-        exclusive_start_table_name: obj
-            .get("ExclusiveStartTableName")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        limit: obj.get("Limit").and_then(Value::as_u64).unwrap_or(100) as usize,
+        exclusive_start_table_name: opt_str(obj, &["ExclusiveStartTableName"])?,
+        limit: opt_uint(obj, &["Limit"])?.unwrap_or(100),
         scope: transport::ListTablesScope::UserOnly,
     };
     let reply = control.list_tables(&req)?;
@@ -594,6 +591,52 @@ pub(crate) fn as_obj<'a>(body: &'a Value, op: &str) -> Result<&'a Map<String, Va
         .ok_or_else(|| DynamoError::validation(format!("{op} body must be a JSON object")))
 }
 
-pub(crate) fn opt_str(obj: &Map<String, Value>, key: &str) -> Option<String> {
-    obj.get(key).and_then(Value::as_str).map(str::to_owned)
+fn decode_opt_field<T>(
+    obj: &Map<String, Value>,
+    keys: &[&str],
+    parse: impl Fn(&str, &Value) -> Result<T, DynamoError>,
+) -> Result<Option<T>, DynamoError> {
+    let mut matched = None;
+    for &key in keys {
+        if let Some(val) = obj.get(key) {
+            let parsed = parse(key, val)?;
+            if matched.is_none() {
+                matched = Some(parsed);
+            }
+        }
+    }
+    Ok(matched)
+}
+
+pub(crate) fn opt_str(
+    obj: &Map<String, Value>,
+    keys: &[&str],
+) -> Result<Option<String>, DynamoError> {
+    decode_opt_field(obj, keys, |key, val| {
+        val.as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| DynamoError::validation(format!("{key} must be a string")))
+    })
+}
+
+pub(crate) fn opt_bool(
+    obj: &Map<String, Value>,
+    keys: &[&str],
+) -> Result<Option<bool>, DynamoError> {
+    decode_opt_field(obj, keys, |key, val| {
+        val.as_bool()
+            .ok_or_else(|| DynamoError::validation(format!("{key} must be a boolean")))
+    })
+}
+
+pub(crate) fn opt_uint<T: TryFrom<u64>>(
+    obj: &Map<String, Value>,
+    keys: &[&str],
+) -> Result<Option<T>, DynamoError> {
+    decode_opt_field(obj, keys, |key, val| {
+        let raw = val.as_u64().ok_or_else(|| {
+            DynamoError::validation(format!("{key} must be a non-negative integer"))
+        })?;
+        T::try_from(raw).map_err(|_| DynamoError::validation(format!("{key} is out of range")))
+    })
 }
