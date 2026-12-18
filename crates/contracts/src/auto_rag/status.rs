@@ -6,7 +6,10 @@ use super::{
 };
 #[cfg(feature = "control")]
 use crate::events::CloudEvent;
-use crate::validation::{validate_bucket_name, validate_object_key};
+use crate::{
+    binary_serde::{opt_raw_bytes, opt_str_u32, skip_none_in_human_readable as skip_none},
+    validation::{validate_bucket_name, validate_object_key},
+};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -22,11 +25,7 @@ pub struct AutoRagStats {
     pub failed_events: u64,
     pub dlq_count: u64,
     pub last_sync_ms: u64,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable",
-        with = "crate::binary_serde::opt_str_u32"
-    )]
+    #[serde(default, skip_serializing_if = "skip_none", with = "opt_str_u32")]
     pub last_error: Option<String>,
 }
 
@@ -37,10 +36,7 @@ pub struct DocChunkIndexRecord {
     pub policy_id: String,
     pub bucket: String,
     pub object_key: String,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
-    )]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub source_etag: Option<String>,
     #[serde(default)]
     pub source_chunk_hashes: Vec<String>,
@@ -199,26 +195,16 @@ pub struct AutoRagObjectEvent {
     pub kind: AutoRagEventKind,
     pub bucket: String,
     pub object_key: String,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
-    )]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub etag: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
-    )]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub content_type: Option<String>,
     pub timestamp_ms: u64,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable",
-        with = "crate::binary_serde::opt_raw_bytes"
-    )]
+    #[serde(default, skip_serializing_if = "skip_none", with = "opt_raw_bytes")]
     pub payload: Option<Vec<u8>>,
     #[serde(
         default,
-        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable",
+        skip_serializing_if = "skip_none",
         with = "opt_source_chunks_bin"
     )]
     pub source_chunks: Option<Vec<Vec<u8>>>,

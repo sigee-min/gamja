@@ -1,6 +1,7 @@
 //! Tier 2 self-healing reconciler policy, safety brakes, and operational status contracts.
 
 use super::{AuthorityTerm, ReplicaGroupId, ReplicaId};
+use crate::binary_serde::skip_none_in_human_readable as skip_none;
 use model::STRIPE_CHUNK_BYTES;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -140,11 +141,7 @@ pub struct ReconcileReport {
     pub shards_repaired: u64,
     pub corrupt_shards_healed: u64,
     pub bytes_repaired: u64,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable",
-        with = "opt_brake_bin"
-    )]
+    #[serde(default, skip_serializing_if = "skip_none", with = "opt_brake_bin")]
     pub brake_triggered: Option<BrakeReason>,
 }
 
@@ -250,10 +247,7 @@ pub struct ReplicationStatus {
     pub local_shards: u64,
     pub local_shard_bytes: u64,
     pub stripe_manifests: u64,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
-    )]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub last_reconcile: Option<ReconcileReport>,
     #[serde(default)]
     pub auto_seal: AutoSealStats,

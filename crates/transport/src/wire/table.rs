@@ -489,66 +489,37 @@ fn parse_header(bytes: &[u8], expected_kind: u8, max_len: usize) -> Result<&[u8]
 mod tests {
     use super::*;
 
-    fn forge_split_req(cmd: u8, payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(9 + payload.len());
-        out.extend_from_slice(SPLIT_WIRE_MAGIC);
-        out.push(KIND_REQ);
-        out.push(0); // primary = None
-        out.push(cmd);
-        out.extend_from_slice(payload);
-        out
-    }
-
     #[test]
     fn decode_split_request_enforces_boundary_and_cursor_bounds_before_allocation() {
         let tid = TableId(7).0.to_be_bytes();
-        let over_boundary = (MAX_BOUNDARY_BYTES as u32 + 1).to_be_bytes();
-        let over_cursor = ((MAX_BOUNDARY_BYTES * 2) as u32 + 1).to_be_bytes();
-
-        // 1) Huge declared length (4 GiB) in tiny frame rejected before allocation.
-        let mut huge = tid.to_vec();
-        huge.extend_from_slice(&u32::MAX.to_be_bytes());
-        assert!(matches!(
-            decode_split_request(&forge_split_req(CMD_FIND_MEDIAN, &huge)),
-            Err(Error::Corruption(_))
-        ));
-
-        // 2) Full 2049-byte start_pk rejected with Corruption (BOUNDARY_WIRE_CONFIG) before
-        //    validate_range (which would return InvalidArgument post-allocation).
-        let mut over_start = tid.to_vec();
-        over_start.extend_from_slice(&over_boundary);
-        over_start.extend_from_slice(&[0x41; MAX_BOUNDARY_BYTES + 1]);
-        over_start.push(0); // end_pk = None
-        for cmd in [CMD_FIND_MEDIAN, CMD_SEAL_RANGE, CMD_PURGE_SPLIT_RANGE] {
-            let mut body = over_start.clone();
-            if cmd == CMD_SEAL_RANGE {
-                body.extend_from_slice(&[0; 1 + 8 + 8 + 1]);
-            } else if cmd == CMD_PURGE_SPLIT_RANGE {
-                body.extend_from_slice(&[0; 1 + 8]);
-            }
-            assert!(
-                matches!(
-                    decode_split_request(&forge_split_req(cmd, &body)),
-                    Err(Error::Corruption(_))
-                ),
-                "cmd {cmd} must reject >MAX_BOUNDARY_BYTES before allocation"
-            );
+        let over_b = (MAX_BOUNDARY_BYTES as u32 + 1).to_be_bytes();
+        let over_c = ((MAX_BOUNDARY_BYTES * 2) as u32 + 1).to_be_bytes();
+        let forge = |cmd: u8, parts: &[&[u8]]| -> Vec<u8> {
+            [SPLIT_WIRE_MAGIC.as_slice(), &[KIND_REQ, 0, cmd], &tid]
+                .into_iter()
+                .chain(parts.iter().copied())
+                .flatten()
+                .copied()
+                .collect()
+        };
+        let b_pad = vec![0x41u8; MAX_BOUNDARY_BYTES + 1];
+        let c_pad = vec![0x42u8; MAX_BOUNDARY_BYTES * 2 + 1];
+        let cases: &[(u8, &[&[u8]])] = &[
+            (CMD_FIND_MEDIAN, &[&u32::MAX.to_be_bytes()]),
+            (CMD_FIND_MEDIAN, &[&over_b, &b_pad, &[0]]),
+            (CMD_SEAL_RANGE, &[&over_b, &b_pad, &[0; 19]]),
+            (CMD_PURGE_SPLIT_RANGE, &[&over_b, &b_pad, &[0; 10]]),
+            (
+                CMD_PURGE_SPLIT_RANGE,
+                &[&0u32.to_be_bytes(), &[0, 1], &over_c, &c_pad, &[0; 8]],
+            ),
+        ];
+        for &(cmd, parts) in cases {
+            assert!(matches!(
+                decode_split_request(&forge(cmd, parts)),
+                Err(Error::Corruption(_))
+            ));
         }
-
-        // 3) Oversized cursor (> 2 * MAX_BOUNDARY_BYTES) rejected before allocation.
-        let mut over_after = tid.to_vec();
-        over_after.extend_from_slice(&0u32.to_be_bytes()); // keep_start_pk = empty
-        over_after.push(0); // keep_end_pk = None
-        over_after.push(1); // after_row_key = Some(...)
-        over_after.extend_from_slice(&over_cursor);
-        over_after.extend_from_slice(&[0x42; MAX_BOUNDARY_BYTES * 2 + 1]);
-        over_after.extend_from_slice(&0u64.to_be_bytes());
-        assert!(matches!(
-            decode_split_request(&forge_split_req(CMD_PURGE_SPLIT_RANGE, &over_after)),
-            Err(Error::Corruption(_))
-        ));
-
-        // 4) Valid SplitPurgeReq round-trips cleanly.
         let req = TableSplitRequest::PurgeFencedOutSplitRange(SplitPurgeReq {
             table_id: TableId(7),
             keep_start_pk: vec![1, 2],
@@ -556,9 +527,8 @@ mod tests {
             after_row_key: Some(vec![2, 0]),
             op_id: 99,
         });
-        let encoded = encode_split_request(&req, None).unwrap();
-        let (primary, decoded) = decode_split_request(&encoded).unwrap();
-        assert!(primary.is_none());
-        assert_eq!(decoded, req);
+        let (primary, decoded) =
+            decode_split_request(&encode_split_request(&req, None).unwrap()).unwrap();
+        assert!(primary.is_none() && decoded == req);
     }
 }

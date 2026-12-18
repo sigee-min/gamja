@@ -1,6 +1,9 @@
 //! Internal transaction authority. Logical keys never include a route, term or retry attempt.
 use super::{MAX_TRANSACT_WRITE_ITEMS, PartitionId, TableId, TransactId};
-use crate::replication::{AuthorityTerm, ReplicaGroupId};
+use crate::{
+    binary_serde::skip_none_in_human_readable as skip_none,
+    replication::{AuthorityTerm, ReplicaGroupId},
+};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -720,10 +723,7 @@ pub struct Reservation {
     pub digest: [u8; 32],
     pub attempt: u64,
     /// Immutable across retries. Independent of lock leases and replay retention.
-    #[serde(
-        default,
-        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
-    )]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub commit_before_ms: Option<u64>,
     /// Strictly increasing. Duplicate or noncanonical identities are invalid.
     pub participants: Vec<Participant>,

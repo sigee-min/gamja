@@ -7,7 +7,7 @@ use super::{
     item::{AttributeValue, Item, MAX_ITEM_BYTES, TableKey, validate_item_with_limit},
     schema::{MAX_VECTOR_DIMENSION, PartitionId, TableId, validate_dynamo_identifier},
 };
-use crate::serde_defaults::default_true;
+use crate::{binary_serde::skip_none_in_human_readable as skip_none, serde_defaults::default_true};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -597,14 +597,8 @@ pub struct PollCdcResp {
 /// Optional branch & point-in-time selector wrapping a table RPC request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableBranchContext {
-    #[serde(
-        default,
-        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
-    )]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub branch_name: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
-    )]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub as_of_ms: Option<u64>,
 }

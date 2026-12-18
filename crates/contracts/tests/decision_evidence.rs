@@ -413,13 +413,43 @@ fn decision_codec_handles_fork_and_deadline_combinations_and_rejects_obsolete_or
     Ok(())
 }
 
+fn assert_corrupt<T>(r: Result<T>) {
+    assert!(matches!(r, Err(Error::Corruption(_))));
+}
+
+fn assert_json_rt<
+    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+>(
+    val: &T,
+) -> Result<serde_json::Value> {
+    let json =
+        serde_json::to_value(val).map_err(|e| Error::InvalidArgument(e.to_string().into()))?;
+    let back: T = serde_json::from_value(json.clone())
+        .map_err(|e| Error::InvalidArgument(e.to_string().into()))?;
+    assert_eq!(&back, val);
+    Ok(json)
+}
+
+fn assert_wire_rt_tail<T: PartialEq + std::fmt::Debug>(
+    val: &T,
+    enc: impl Fn(&T) -> Result<Vec<u8>>,
+    dec: impl Fn(&[u8]) -> Result<T>,
+    seal_len: usize,
+    tail: &[u8],
+) -> Result<Vec<u8>> {
+    let wire = enc(val)?;
+    assert_eq!(&dec(&wire)?, val);
+    assert!(wire[..wire.len() - seal_len].ends_with(tail));
+    Ok(wire)
+}
+
 #[test]
 fn bounded_binary_payload_regressions() -> Result<()> {
     use contracts::{
         replication::{AuthorityTerm, ReplicaGroupId},
         table::{
-            AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, ConditionExpr, Item,
-            MAX_ATTRIBUTE_DEPTH, PutItemReq, ReturnValues, TableId, TableRpcRequest,
+            AttributeValue as Av, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, ConditionExpr,
+            Item, MAX_ATTRIBUTE_DEPTH, PutItemReq, ReturnValues, TableRpcRequest,
             TransactWriteAction, TransactWriteReq,
             decision::{BranchDecision, InventoryHold},
             decode_attribute_value, encode_attribute_value,
@@ -428,112 +458,89 @@ fn bounded_binary_payload_regressions() -> Result<()> {
     use std::{collections::BTreeMap, sync::Arc};
 
     let tid = TableId(7);
+    let put = |item, condition| {
+        TableRpcRequest::PutItem(PutItemReq {
+            table_id: tid,
+            item,
+            condition,
+            return_values: ReturnValues::None,
+        })
+    };
 
-    // 1) AttributeValue::Bs elements > MAX_COLLECTION_LEN (16,384) roundtrip as raw bytes.
-    let bs_val = AttributeValue::Bs(vec![vec![0xAB; 20_000], vec![0xCD; 25_000]]);
-    let bs_req = TableRpcRequest::PutItem(PutItemReq {
-        table_id: tid,
-        item: Item::from([
-            ("pk".into(), AttributeValue::S("k".into())),
+    // 1) AttributeValue::Bs elements > MAX_COLLECTION_LEN (16,384) roundtrip as raw bytes & JSON.
+    let bs_val = Av::Bs(vec![vec![0xAB; 20_000], vec![0xCD; 25_000]]);
+    let bs_req = put(
+        Item::from([
+            ("pk".into(), Av::S("k".into())),
             ("bs".into(), bs_val.clone()),
         ]),
-        condition: None,
-        return_values: ReturnValues::None,
-    });
-    let bs_wire = encode_rpc_request(&bs_req)?;
-    assert_eq!(decode_rpc_request(&bs_wire)?, bs_req);
-    assert_eq!(
-        serde_json::from_slice::<AttributeValue>(&serde_json::to_vec(&bs_val).unwrap()).unwrap(),
-        bs_val
+        None,
     );
+    assert_eq!(decode_rpc_request(&encode_rpc_request(&bs_req)?)?, bs_req);
+    assert_json_rt(&bs_val)?;
 
-    // 2) Duplicate map keys fail closed with Corruption across Item, AttributeValue::M,
-    //    expr_attr_names, and expr_attr_values.
-    let mutate_dup = |req: &TableRpcRequest, from: &[u8], to: &[u8]| -> Vec<u8> {
-        let mut wire = encode_rpc_request(req).unwrap();
-        let pos = wire
-            .windows(from.len())
-            .position(|w| w == from)
-            .expect("marker key present on wire");
-        wire[pos..pos + to.len()].copy_from_slice(to);
-        wire
-    };
-    let dup_item = TableRpcRequest::PutItem(PutItemReq {
-        table_id: tid,
-        item: Item::from([
-            ("k1".into(), AttributeValue::S("a".into())),
-            ("k2".into(), AttributeValue::S("b".into())),
-        ]),
-        condition: None,
-        return_values: ReturnValues::None,
-    });
-    assert!(matches!(
-        decode_rpc_request(&mutate_dup(&dup_item, b"k2", b"k1")),
-        Err(Error::Corruption(_))
-    ));
-    let dup_nested_m = TableRpcRequest::PutItem(PutItemReq {
-        table_id: tid,
-        item: Item::from([(
-            "m".into(),
-            AttributeValue::M(BTreeMap::from([
-                ("n1".into(), AttributeValue::Bool(true)),
-                ("n2".into(), AttributeValue::Bool(false)),
-            ])),
-        )]),
-        condition: None,
-        return_values: ReturnValues::None,
-    });
-    assert!(matches!(
-        decode_rpc_request(&mutate_dup(&dup_nested_m, b"n2", b"n1")),
-        Err(Error::Corruption(_))
-    ));
-    let dup_expr = TableRpcRequest::PutItem(PutItemReq {
-        table_id: tid,
-        item: Item::from([("pk".into(), AttributeValue::S("x".into()))]),
-        condition: Some(ConditionExpr {
+    // 2) Duplicate map keys fail closed with Corruption across Item, M, expr_attr_names/values.
+    let dup_expr = put(
+        Item::from([("pk".into(), Av::S("x".into()))]),
+        Some(ConditionExpr {
             expression: "#a = :a".into(),
             expr_attr_names: BTreeMap::from([("#a".into(), "x".into()), ("#b".into(), "y".into())]),
             expr_attr_values: BTreeMap::from([
-                (":a".into(), AttributeValue::S("1".into())),
-                (":b".into(), AttributeValue::S("2".into())),
+                (":a".into(), Av::S("1".into())),
+                (":b".into(), Av::S("2".into())),
             ]),
         }),
-        return_values: ReturnValues::None,
-    });
-    assert!(matches!(
-        decode_rpc_request(&mutate_dup(&dup_expr, b"#b", b"#a")),
-        Err(Error::Corruption(_))
-    ));
-    assert!(matches!(
-        decode_rpc_request(&mutate_dup(&dup_expr, b":b", b":a")),
-        Err(Error::Corruption(_))
-    ));
+    );
+    for (req, from, to) in [
+        (
+            put(
+                Item::from([
+                    ("k1".into(), Av::S("a".into())),
+                    ("k2".into(), Av::S("b".into())),
+                ]),
+                None,
+            ),
+            b"k2".as_slice(),
+            b"k1".as_slice(),
+        ),
+        (
+            put(
+                Item::from([(
+                    "m".into(),
+                    Av::M(BTreeMap::from([
+                        ("n1".into(), Av::Bool(true)),
+                        ("n2".into(), Av::Bool(false)),
+                    ])),
+                )]),
+                None,
+            ),
+            b"n2",
+            b"n1",
+        ),
+        (dup_expr.clone(), b"#b", b"#a"),
+        (dup_expr, b":b", b":a"),
+    ] {
+        let mut wire = encode_rpc_request(&req)?;
+        let pos = wire
+            .windows(from.len())
+            .position(|w| w == from)
+            .expect("marker key");
+        wire[pos..pos + to.len()].copy_from_slice(to);
+        assert_corrupt(decode_rpc_request(&wire));
+    }
 
-    // 3) Depth accounting: depth 32 passes (including inside PutItem/BatchWrite/TransactWrite),
-    //    depth 33 fails.
-    let nested_list = |levels: usize| -> AttributeValue {
-        let mut v = AttributeValue::Null;
-        for _ in 1..levels {
-            v = AttributeValue::L(vec![v]);
-        }
-        v
-    };
-    let depth_32 = nested_list(MAX_ATTRIBUTE_DEPTH);
+    // 3) Depth accounting: depth 32 passes (PutItem/BatchWrite/TransactWrite), depth 33 fails.
+    let depth_32 = (1..MAX_ATTRIBUTE_DEPTH).fold(Av::Null, |v, _| Av::L(vec![v]));
     assert_eq!(
         decode_attribute_value(&encode_attribute_value(&depth_32)?)?,
         depth_32
     );
-    let depth_33 = AttributeValue::L(vec![depth_32.clone()]);
-    assert!(encode_attribute_value(&depth_33).is_err());
+    assert!(encode_attribute_value(&Av::L(vec![depth_32.clone()])).is_err());
 
-    let deep_item = Item::from([("d".into(), depth_32.clone())]);
+    let deep_item = Item::from([("pk".into(), depth_32.clone())]);
+    let put_32 = put(deep_item.clone(), None);
     for req in [
-        TableRpcRequest::PutItem(PutItemReq {
-            table_id: tid,
-            item: deep_item.clone(),
-            condition: None,
-            return_values: ReturnValues::None,
-        }),
+        put_32.clone(),
         TableRpcRequest::BatchWrite(BatchWriteReq {
             tables: vec![BatchWriteTableOps {
                 table_id: tid,
@@ -544,95 +551,66 @@ fn bounded_binary_payload_regressions() -> Result<()> {
             client_request_token: None,
             items: vec![Arc::new(TransactWriteAction::Put {
                 table_id: tid,
-                item: deep_item.clone(),
+                item: deep_item,
                 condition: None,
             })],
         }),
     ] {
         assert_eq!(decode_rpc_request(&encode_rpc_request(&req)?)?, req);
     }
-    // Hand-wrap depth 32 into depth 33 on the wire for decode_attribute_value and PutItemReq.
-    let mut deep_attr_wire = encode_attribute_value(&depth_32)?;
-    let mut over_attr_wire = deep_attr_wire[..TABLE_WIRE_MAGIC.len() + 1].to_vec();
-    over_attr_wire.push(5); // AttributeValue::L
-    over_attr_wire.extend_from_slice(&1u32.to_be_bytes());
-    over_attr_wire.extend_from_slice(&deep_attr_wire[TABLE_WIRE_MAGIC.len() + 1..]);
-    assert!(decode_attribute_value(&over_attr_wire).is_err());
-
-    // Inject one extra AttributeValue::L wrapper inside a PutItemReq wire frame.
-    let put_32 = TableRpcRequest::PutItem(PutItemReq {
-        table_id: tid,
-        item: Item::from([("pk".into(), depth_32)]),
-        condition: None,
-        return_values: ReturnValues::None,
-    });
-    deep_attr_wire = encode_rpc_request(&put_32)?;
-    let pk_pos = deep_attr_wire
+    let wrap_list_at = |wire: &[u8], pos: usize| -> Vec<u8> {
+        [&wire[..pos], &[5], &1u32.to_be_bytes(), &wire[pos..]].concat()
+    };
+    let attr_wire = encode_attribute_value(&depth_32)?;
+    assert!(decode_attribute_value(&wrap_list_at(&attr_wire, TABLE_WIRE_MAGIC.len() + 1)).is_err());
+    let put_wire = encode_rpc_request(&put_32)?;
+    let pk_pos = put_wire
         .windows(2)
         .position(|w| w == b"pk")
         .expect("pk marker");
-    let attr_start = pk_pos + 2;
-    let mut put_33_wire = deep_attr_wire[..attr_start].to_vec();
-    put_33_wire.push(5); // extra AttributeValue::L
-    put_33_wire.extend_from_slice(&1u32.to_be_bytes());
-    put_33_wire.extend_from_slice(&deep_attr_wire[attr_start..]);
-    assert!(decode_rpc_request(&put_33_wire).is_err());
+    assert!(decode_rpc_request(&wrap_list_at(&put_wire, pk_pos + 2)).is_err());
 
     // 4) DecisionId and BranchDecision preserve human-readable JSON representation.
-    let id = DecisionId::table(TransactId([0x42; 16]));
-    let id_json = serde_json::to_value(id).unwrap();
+    let id_json = assert_json_rt(&DecisionId::table(TransactId([0x42; 16])))?;
     let id_obj = id_json
         .as_object()
         .expect("DecisionId JSON must be an object");
-    assert!(id_obj.contains_key("authority"));
-    assert!(id_obj.contains_key("scope"));
-    assert!(id_obj.contains_key("transaction"));
-    assert_eq!(serde_json::from_value::<DecisionId>(id_json).unwrap(), id);
-
-    let branch = BranchReservation {
-        branch: "feature/json-check".into(),
-        revision: 1,
-        incarnation: 1,
-        operation: [0x11; 16],
-        placement: BranchPlacement {
-            participant: DecisionAuthority {
-                group: ReplicaGroupId([0x22; 16]),
-                term: AuthorityTerm(3),
-            },
-            shard: 1,
-            epoch: 2,
-            revision: 3,
-        },
-        phase: BranchPhase::Live,
-        fork: None,
-    };
+    assert!(
+        ["authority", "scope", "transaction"]
+            .iter()
+            .all(|k| id_obj.contains_key(*k))
+    );
     let probe = BranchDecision::Probe {
-        hold: Box::new(InventoryHold::Branch(branch)),
+        hold: Box::new(InventoryHold::Branch(BranchReservation {
+            branch: "feature/json-check".into(),
+            revision: 1,
+            incarnation: 1,
+            operation: [0x11; 16],
+            placement: BranchPlacement {
+                participant: DecisionAuthority {
+                    group: ReplicaGroupId([0x22; 16]),
+                    term: AuthorityTerm(3),
+                },
+                shard: 1,
+                epoch: 2,
+                revision: 3,
+            },
+            phase: BranchPhase::Live,
+            fork: None,
+        })),
         epoch: 4,
         revision: 5,
     };
-    let probe_json = serde_json::to_value(&probe).unwrap();
-    assert!(
-        probe_json.get("Probe").is_some(),
-        "BranchDecision::Probe JSON must preserve canonical variant name: {probe_json}"
-    );
-    assert_eq!(
-        serde_json::from_value::<BranchDecision>(probe_json).unwrap(),
-        probe
-    );
-
+    assert!(assert_json_rt(&probe)?.get("Probe").is_some());
     Ok(())
 }
 
 #[test]
 fn schema_ownership_dlq_prealloc_and_skip_field_contracts() -> Result<()> {
     use contracts::{
-        Ulid,
         auto_rag::{
-            AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, AutoRagStats,
-            BucketAutoIndexJobRecord, GenerationRetirement, MAX_AUTO_RAG_OBJECT_BYTES,
-            MAX_AUTO_RAG_SOURCE_CHUNKS, PendingGeneration, PolicyBinding, PolicyOwner,
-            RetiringGeneration, SourceOwner,
+            AutoRagDlqEntry, AutoRagObjectEvent, AutoRagPolicy, AutoRagStats,
+            BucketAutoIndexJobRecord, MAX_AUTO_RAG_OBJECT_BYTES, MAX_AUTO_RAG_SOURCE_CHUNKS,
             codec::{
                 AUTO_RAG_DLQ_RECORD_MAGIC, decode_bucket_job, decode_dlq_record, decode_policy,
                 decode_stats, encode_bucket_job, encode_policy, encode_stats,
@@ -640,61 +618,29 @@ fn schema_ownership_dlq_prealloc_and_skip_field_contracts() -> Result<()> {
         },
         binary_serde::{LenWidth, WireConfig, decode_exact, encode_into},
         table::{
-            AttributeType, DistanceMetric, KeyAttribute, KeySchema, PlatformService,
-            ProvisionedThroughput, QuantizationKind, StreamGeneration, StreamSpecification,
-            StreamViewType, TableId, TableOwnership, TableRpcRequest, TableSchema,
-            TableSchemaUpdate, VectorIndexSpec, decode_rpc_request, decode_table_schema,
-            encode_rpc_request, encode_table_schema,
+            DistanceMetric, PlatformService, StreamGeneration, StreamSpecification, StreamViewType,
+            TableOwnership, TableRpcRequest, TableSchema, TableSchemaUpdate, decode_table_schema,
+            encode_table_schema,
         },
     };
     use model::binary::{Endian, seal_versioned_frame};
     use serde::{Deserialize, Serialize};
 
-    // 1) TableOwnership tag, required namespace, 63-byte cap, two-way validation,
-    //    DistanceMetric tags, PlatformService tags, and TableSchemaUpdate round-trip.
+    // 1) TableOwnership tag, 63-byte cap, two-way validation, DistanceMetric/PlatformService/Update.
     let ns_63 = "a".repeat(63);
-    let schema = TableSchema {
-        id: TableId(42),
-        name: "user-vectors".into(),
-        ownership: TableOwnership::user(ns_63.clone()),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: None,
-        },
-        lsis: vec![],
-        gsis: vec![],
-        vector_indexes: vec![VectorIndexSpec {
-            name: "vec_idx".into(),
-            vector_attr: "emb".into(),
-            dimension: 8,
-            metric: DistanceMetric::L2,
-            quantization: QuantizationKind::Float32,
-            nlist: 4,
-        }],
-        sparse_indexes: vec![],
-        payload_indexes: vec![],
-        multi_vector_indexes: vec![],
-        ttl: None,
-        throughput: ProvisionedThroughput::default(),
-        created_at_ms: 1_700_000_000_000,
-        incarnation: 9,
-        schema_version: 2,
-        stream_specification: Some(StreamSpecification {
-            enabled: true,
-            view_type: Some(StreamViewType::NewImage),
-            label_ms: 1_700_000_000_001,
-        }),
-    };
+    let schema: TableSchema = serde_json::from_value(serde_json::json!({
+        "id": 42, "name": "user-vectors", "ownership": {"User": {"namespace": ns_63}},
+        "key_schema": {"partition_key": {"name": "pk", "kind": "String"}, "sort_key": null},
+        "lsis": [], "gsis": [], "sparse_indexes": [], "payload_indexes": [], "multi_vector_indexes": [],
+        "vector_indexes": [{"name": "vec_idx", "vector_attr": "emb", "dimension": 8, "metric": "L2", "quantization": "Float32", "nlist": 4}],
+        "ttl": null, "throughput": {"read_capacity_units": 0, "write_capacity_units": 0},
+        "created_at_ms": 1_700_000_000_000u64, "incarnation": 9, "schema_version": 2,
+        "stream_specification": {"enabled": true, "view_type": "NEW_IMAGE", "label_ms": 1_700_000_000_001u64}
+    }))
+    .unwrap();
     let wire = encode_table_schema(&schema)?;
     assert_eq!(decode_table_schema(&wire)?, schema);
-    assert_eq!(
-        serde_json::from_slice::<TableOwnership>(&serde_json::to_vec(&schema.ownership).unwrap())
-            .unwrap(),
-        schema.ownership
-    );
+    assert_json_rt(&schema.ownership)?;
     assert_eq!(
         serde_json::to_string(&DistanceMetric::L2).unwrap(),
         "\"L2\""
@@ -704,36 +650,32 @@ fn schema_ownership_dlq_prealloc_and_skip_field_contracts() -> Result<()> {
         "\"system\""
     );
 
-    // Invalid / >63-byte namespace rejected on encode.
     let mut bad_schema = schema.clone();
     bad_schema.ownership = TableOwnership::user("a".repeat(64));
     assert!(encode_table_schema(&bad_schema).is_err());
 
-    // Forged >63-byte namespace length (64 bytes and u32::MAX) rejected on decode before alloc.
     let ns_pos = wire
         .windows(ns_63.len())
         .position(|w| w == ns_63.as_bytes())
-        .expect("namespace bytes in schema frame");
-    let mut forged_64 = wire[..ns_pos - 4].to_vec();
-    forged_64.extend_from_slice(&64u32.to_be_bytes());
-    forged_64.extend_from_slice(&[b'a'; 64]);
-    forged_64.extend_from_slice(&wire[ns_pos + 63..]);
+        .expect("ns");
+    let forged_64 = [
+        &wire[..ns_pos - 4],
+        &64u32.to_be_bytes(),
+        &[b'a'; 64],
+        &wire[ns_pos + 63..],
+    ]
+    .concat();
     let err_64 = decode_table_schema(&forged_64).unwrap_err();
     assert!(
-        matches!(err_64, Error::Corruption(_)) && err_64.to_string().contains("exceeds bound 63"),
-        "64-byte namespace must be rejected before allocation by 63-byte cap: {err_64}"
+        matches!(err_64, Error::Corruption(_)) && err_64.to_string().contains("exceeds bound 63")
     );
     let mut forged_huge = wire.clone();
     forged_huge[ns_pos - 4..ns_pos].copy_from_slice(&u32::MAX.to_be_bytes());
-    assert!(matches!(
-        decode_table_schema(&forged_huge),
-        Err(Error::Corruption(_))
-    ));
-    let mut forged_invalid_chars = wire.clone();
-    forged_invalid_chars[ns_pos] = b'A';
-    assert!(decode_table_schema(&forged_invalid_chars).is_err());
+    assert_corrupt(decode_table_schema(&forged_huge));
+    let mut forged_bad_char = wire.clone();
+    forged_bad_char[ns_pos] = b'A';
+    assert!(decode_table_schema(&forged_bad_char).is_err());
 
-    // PlatformService::System (out-of-order tag 12) and TableSchemaUpdate round-trip.
     let plat = TableSchema {
         id: TableId(43),
         name: "_gamja.system.meta".into(),
@@ -743,7 +685,7 @@ fn schema_ownership_dlq_prealloc_and_skip_field_contracts() -> Result<()> {
         vector_indexes: vec![],
         stream_specification: None,
         schema_version: 0,
-        ..schema.clone()
+        ..schema
     };
     assert_eq!(decode_table_schema(&encode_table_schema(&plat)?)?, plat);
     let upd_req = TableRpcRequest::UpdateTableSchema {
@@ -757,7 +699,7 @@ fn schema_ownership_dlq_prealloc_and_skip_field_contracts() -> Result<()> {
     };
     assert_eq!(decode_rpc_request(&encode_rpc_request(&upd_req)?)?, upd_req);
 
-    // 2) DLQ decode_dlq_record enforces chunk count and chunk byte bounds before allocation.
+    // 2) DLQ decode_dlq_record & vec_raw_bytes::deserialize_bounded enforce pre-alloc bounds.
     let cfg = WireConfig {
         endian: Endian::Big,
         str_len: LenWidth::U16,
@@ -769,83 +711,54 @@ fn schema_ownership_dlq_prealloc_and_skip_field_contracts() -> Result<()> {
         reject_non_finite_floats: false,
         label: "test",
     };
-    let dlq_entry = AutoRagDlqEntry {
-        entry_id: "e1".into(),
-        policy_id: "p1".into(),
-        event_type: "put".into(),
-        bucket: "b".into(),
-        object_key: "k".into(),
-        retry_count: 1,
-        error: "err".into(),
-        failed_at_ms: 1,
-    };
-    let dlq_event_prefix = AutoRagObjectEvent {
-        event_id: "ev1".into(),
-        kind: AutoRagEventKind::Put,
-        bucket: "b".into(),
-        object_key: "k".into(),
-        etag: None,
-        content_type: None,
-        timestamp_ms: 1,
-        payload: None,
-        source_chunks: None,
-    };
+    let dlq_pair: (AutoRagDlqEntry, AutoRagObjectEvent) = serde_json::from_str(
+        r#"[{"entry_id":"e1","policy_id":"p1","event_type":"put","bucket":"b","object_key":"k","retry_count":1,"error":"err","failed_at_ms":1},{"event_id":"ev1","kind":"put","bucket":"b","object_key":"k","timestamp_ms":1}]"#,
+    )
+    .unwrap();
     let mut base_payload = Vec::new();
-    encode_into(&mut base_payload, &(&dlq_entry, &dlq_event_prefix), cfg)?;
-    // Replace trailing source_chunks None (0u8) with Some (1u8) + oversized chunk count.
+    encode_into(&mut base_payload, &dlq_pair, cfg)?;
     assert_eq!(base_payload.pop(), Some(0));
-    let seal_dlq = |tail: &[u8]| -> Vec<u8> {
-        let mut body = base_payload.clone();
-        body.push(1);
-        body.extend_from_slice(tail);
-        seal_versioned_frame(AUTO_RAG_DLQ_RECORD_MAGIC, 1, Endian::Big, body.len(), |w| {
-            w.write_bytes(&body);
-            Ok(())
-        })
-        .unwrap()
-    };
-    let over_count = seal_dlq(&((MAX_AUTO_RAG_SOURCE_CHUNKS as u32) + 1).to_be_bytes());
-    assert!(matches!(
-        decode_dlq_record(&over_count),
-        Err(Error::Corruption(_))
-    ));
-    let mut over_chunk_bytes = Vec::new();
-    over_chunk_bytes.extend_from_slice(&1u32.to_be_bytes());
-    over_chunk_bytes.extend_from_slice(&((MAX_AUTO_RAG_OBJECT_BYTES as u32) + 1).to_be_bytes());
-    let over_chunk = seal_dlq(&over_chunk_bytes);
-    assert!(matches!(
-        decode_dlq_record(&over_chunk),
-        Err(Error::Corruption(_))
-    ));
-
-    // Bounded aggregate byte check stops before reading/allocating subsequent chunks.
+    let over_chunk_bytes = [
+        1u32.to_be_bytes(),
+        ((MAX_AUTO_RAG_OBJECT_BYTES as u32) + 1).to_be_bytes(),
+    ]
+    .concat();
+    for tail in [
+        ((MAX_AUTO_RAG_SOURCE_CHUNKS as u32) + 1)
+            .to_be_bytes()
+            .as_slice(),
+        &over_chunk_bytes,
+    ] {
+        let body = [base_payload.as_slice(), &[1], tail].concat();
+        let frame =
+            seal_versioned_frame(AUTO_RAG_DLQ_RECORD_MAGIC, 1, Endian::Big, body.len(), |w| {
+                w.write_bytes(&body);
+                Ok(())
+            })?;
+        assert_corrupt(decode_dlq_record(&frame));
+    }
     struct SmallBounded;
     impl<'de> Deserialize<'de> for SmallBounded {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
             contracts::binary_serde::vec_raw_bytes::deserialize_bounded(d, 2, 16).map(|_| Self)
         }
     }
-    let mut over_agg = Vec::new();
-    over_agg.extend_from_slice(&2u32.to_be_bytes());
-    over_agg.extend_from_slice(&8u32.to_be_bytes());
-    over_agg.extend_from_slice(&[1u8; 8]);
-    over_agg.extend_from_slice(&9u32.to_be_bytes());
-    over_agg.extend_from_slice(&[2u8; 9]);
-    assert!(matches!(
-        decode_exact::<SmallBounded>(over_agg.as_slice(), cfg),
-        Err(Error::Corruption(_))
-    ));
-    let mut over_items = Vec::new();
-    over_items.extend_from_slice(&3u32.to_be_bytes());
-    over_items.extend_from_slice(&[0u8; 12]);
-    assert!(matches!(
-        decode_exact::<SmallBounded>(over_items.as_slice(), cfg),
-        Err(Error::Corruption(_))
-    ));
+    for bad in [
+        [
+            2u32.to_be_bytes().as_slice(),
+            &8u32.to_be_bytes(),
+            &[1u8; 8],
+            &9u32.to_be_bytes(),
+            &[2u8; 9],
+        ]
+        .concat(),
+        [3u32.to_be_bytes().as_slice(), &[0u8; 12]].concat(),
+    ] {
+        assert_corrupt(decode_exact::<SmallBounded>(bad.as_slice(), cfg));
+    }
 
-    // 3) Positional Option fields using skip_none_in_human_readable emit the 0u8 None tag on
-    //    binary wire while omitting None in JSON; BinarySerializer::skip_field rejects any other
-    //    skip_serializing_if universally.
+    // 3) skip_none_in_human_readable emits 0u8 on binary wire while omitting None in JSON;
+    //    BinarySerializer::skip_field rejects any other skip_serializing_if universally.
     let stream_gen = StreamGeneration {
         label_ms: 1000,
         view_type: StreamViewType::NewImage,
@@ -853,18 +766,18 @@ fn schema_ownership_dlq_prealloc_and_skip_field_contracts() -> Result<()> {
         activation_seq: 1,
         closure_seq: None,
     };
-    let mut gen_buf = Vec::new();
-    encode_into(&mut gen_buf, &stream_gen, cfg)?;
-    assert_eq!(gen_buf.last(), Some(&0u8));
-    assert_eq!(
-        decode_exact::<StreamGeneration>(gen_buf.as_slice(), cfg)?,
-        stream_gen
-    );
-    let gen_json = serde_json::to_value(&stream_gen).unwrap();
-    assert!(
-        gen_json.get("closure_seq").is_none(),
-        "JSON must omit None closure_seq: {gen_json}"
-    );
+    assert_wire_rt_tail(
+        &stream_gen,
+        |v| {
+            let mut b = Vec::new();
+            encode_into(&mut b, v, cfg)?;
+            Ok(b)
+        },
+        |b| decode_exact(b, cfg),
+        0,
+        &[0],
+    )?;
+    assert!(assert_json_rt(&stream_gen)?.get("closure_seq").is_none());
 
     let stats_none = AutoRagStats {
         policy_id: "pol-1".into(),
@@ -872,151 +785,70 @@ fn schema_ownership_dlq_prealloc_and_skip_field_contracts() -> Result<()> {
         indexed_chunks: 40,
         skipped_unchanged_chunks: 3,
         deleted_objects: 1,
-        failed_events: 0,
-        dlq_count: 0,
         last_sync_ms: 1_700_000_000_000,
-        last_error: None,
+        ..Default::default()
     };
-    let stats_none_wire = encode_stats(&stats_none)?;
-    assert_eq!(decode_stats(&stats_none_wire)?, stats_none);
-    // Sealed frame ends with 1-byte None tag (0u8) before the 32-byte BLAKE3 seal.
-    assert_eq!(stats_none_wire[stats_none_wire.len() - 33], 0);
-    let stats_none_json = serde_json::to_value(&stats_none).unwrap();
-    assert!(
-        stats_none_json.get("last_error").is_none(),
-        "JSON must omit None last_error: {stats_none_json}"
-    );
-
     let stats_some = AutoRagStats {
         last_error: Some("boom".into()),
-        ..stats_none
+        ..stats_none.clone()
     };
-    let stats_some_wire = encode_stats(&stats_some)?;
-    assert_eq!(decode_stats(&stats_some_wire)?, stats_some);
-    // Sealed frame ends with Some tag (1u8) + u32 BE len (4) + "boom" before the 32-byte seal.
-    let some_tail = &stats_some_wire[stats_some_wire.len() - 32 - 9..stats_some_wire.len() - 32];
-    assert_eq!(some_tail, &[1, 0, 0, 0, 4, b'b', b'o', b'o', b'm']);
-    let stats_some_json = serde_json::to_value(&stats_some).unwrap();
-    assert_eq!(stats_some_json["last_error"], "boom");
+    assert_wire_rt_tail(&stats_none, encode_stats, decode_stats, 32, &[0])?;
+    assert!(assert_json_rt(&stats_none)?.get("last_error").is_none());
+    assert_wire_rt_tail(
+        &stats_some,
+        encode_stats,
+        decode_stats,
+        32,
+        &[1, 0, 0, 0, 4, b'b', b'o', b'o', b'm'],
+    )?;
+    assert_eq!(assert_json_rt(&stats_some)?["last_error"], "boom");
 
     #[derive(Serialize)]
     struct NonOptionSkip {
         #[serde(skip_serializing_if = "Vec::is_empty")]
         items: Vec<u8>,
     }
-    let mut bad_buf = Vec::new();
-    assert!(matches!(
-        encode_into(&mut bad_buf, &NonOptionSkip { items: vec![] }, cfg),
-        Err(Error::InvalidArgument(_))
-    ));
-
     #[derive(Serialize)]
     struct UnregisteredOptionSkip {
         #[serde(skip_serializing_if = "Option::is_none")]
         opt: Option<u64>,
     }
-    bad_buf.clear();
-    assert!(matches!(
-        encode_into(&mut bad_buf, &UnregisteredOptionSkip { opt: None }, cfg),
-        Err(Error::InvalidArgument(_))
+    let assert_skip_err = |r: Result<()>| assert!(matches!(r, Err(Error::InvalidArgument(_))));
+    assert_skip_err(encode_into(
+        &mut Vec::new(),
+        &NonOptionSkip { items: vec![] },
+        cfg,
+    ));
+    assert_skip_err(encode_into(
+        &mut Vec::new(),
+        &UnregisteredOptionSkip { opt: None },
+        cfg,
     ));
 
     // 4) Named-field JobHead and PolicyWire preserve exact binary wire layout and round-trip.
-    let job = BucketAutoIndexJobRecord {
-        bucket: "docs".into(),
-        policy_id: "pol-1".into(),
-        target_table: "rag_tbl".into(),
-        active_generation: 2,
-        active_table_id: TableId(11),
-        owned: true,
-        activated_at: 1_700_000_000_010,
-        active_provider_fingerprint: "fp-a".into(),
-        backfill_cursor_after_key: Some("k/1".into()),
-        backfill_done: false,
-        backfill_indexed: 5,
-        backfill_pending: 2,
-        backfill_failed: 1,
-        pending_generation: Some(PendingGeneration {
-            generation: 3,
-            table_id: TableId(12),
-            provider_fingerprint: "fp-b".into(),
-            cursor_after_key: Some("k/2".into()),
-            indexed: 1,
-            pending: 4,
-            failed: 0,
-        }),
-        retiring_generations: vec![RetiringGeneration {
-            generation: 1,
-            table_id: TableId(10),
-            activated_at: Some(1_700_000_000_000),
-            state: GenerationRetirement::Retiring,
-            owned: true,
-            swapped_at_ms: 1_700_000_000_005,
-            drain_until_ms: 1_700_000_060_005,
-        }],
-        last_reconciled_ms: Some(1_700_000_000_020),
-        updated_at_ms: 1_700_000_000_030,
-    };
-    let job_wire = encode_bucket_job(&job)?;
-    assert_eq!(decode_bucket_job(&job_wire)?, job);
-    // Exact wire-order check: owned (1) + activated_at (u64 BE) precede the 11-byte retiring tail
-    // (Some(activated_at) = 9 B, owned = 1 B, Retiring = 1 B) and 32-byte BLAKE3 seal.
-    let job_payload = &job_wire[10..job_wire.len() - 32];
-    let tail_start = job_payload.len() - 11;
-    assert_eq!(job_payload[tail_start - 9], 1);
-    assert_eq!(
-        &job_payload[tail_start - 8..tail_start],
-        &1_700_000_000_010u64.to_be_bytes()
-    );
-    assert_eq!(job_payload[tail_start], 1);
-    assert_eq!(
-        &job_payload[tail_start + 1..tail_start + 9],
-        &1_700_000_000_000u64.to_be_bytes()
-    );
-    assert_eq!(&job_payload[tail_start + 9..tail_start + 11], &[1, 1]);
+    let job: BucketAutoIndexJobRecord = serde_json::from_str(
+        r#"{"bucket":"docs","policy_id":"pol-1","target_table":"rag_tbl","active_generation":2,"active_table_id":11,"owned":true,"activated_at":1700000000010,"active_provider_fingerprint":"fp-a","backfill_cursor_after_key":"k/1","backfill_done":false,"backfill_indexed":5,"backfill_pending":2,"backfill_failed":1,"pending_generation":{"generation":3,"table_id":12,"provider_fingerprint":"fp-b","cursor_after_key":"k/2","indexed":1,"pending":4,"failed":0},"retiring_generations":[{"generation":1,"table_id":10,"activated_at":1700000000000,"state":"Retiring","owned":true,"swapped_at_ms":1700000000005,"drain_until_ms":1700000060005}],"last_reconciled_ms":1700000000020,"updated_at_ms":1700000000030}"#,
+    )
+    .unwrap();
+    let job_tail = [
+        &[1u8][..],
+        &1_700_000_000_010u64.to_be_bytes(),
+        &[1],
+        &1_700_000_000_000u64.to_be_bytes(),
+        &[1, 1],
+    ]
+    .concat();
+    assert_wire_rt_tail(&job, encode_bucket_job, decode_bucket_job, 32, &job_tail)?;
 
-    let policy = AutoRagPolicy {
-        policy_id: "pol-1".into(),
-        source_bucket: "docs".into(),
-        prefix_filter: "p/".into(),
-        target_table: "rag_tbl".into(),
-        vector_index_name: Some("vec".into()),
-        sparse_index_name: None,
-        chunk_tokens: 256,
-        chunk_overlap: 32,
-        sparse_bm25: true,
-        provider_dims: Some(384),
-        provider_id: Some("prov-1".into()),
-        include_prefixes: vec!["a/".into()],
-        include_suffixes: vec![".md".into()],
-        max_object_bytes: 1_048_576,
-        enabled: true,
-        created_at_ms: 1_700_000_000_001,
-        updated_at_ms: 1_700_000_000_002,
-        source_owner: Some(SourceOwner {
-            account_id: "acct-1".into(),
-            dataset: 1,
-            revision: 2,
-            owner_generation: 3,
-        }),
-        binding: Some(PolicyBinding {
-            owner: PolicyOwner::User("alice".into()),
-            incarnation: Ulid::parse_strict("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap(),
-            revision: 7,
-        }),
-    };
-    let policy_wire = encode_policy(&policy)?;
-    assert_eq!(decode_policy(&policy_wire)?, policy);
-    // Exact wire-order check: policy tail ends with binding_revision (7u64 BE) after incarnation.
-    let policy_payload = &policy_wire[10..policy_wire.len() - 32];
-    assert_eq!(
-        &policy_payload[policy_payload.len() - 8..],
-        &7u64.to_be_bytes()
-    );
-    assert_eq!(
-        &policy_payload[policy_payload.len() - 8 - 26..policy_payload.len() - 8],
-        b"01ARZ3NDEKTSV4RRFFQ69G5FAV"
-    );
-
+    let policy: AutoRagPolicy = serde_json::from_str(
+        r#"{"policy_id":"pol-1","source_bucket":"docs","prefix_filter":"p/","target_table":"rag_tbl","vector_index_name":"vec","chunk_tokens":256,"chunk_overlap":32,"sparse_bm25":true,"provider_dims":384,"provider_id":"prov-1","include_prefixes":["a/"],"include_suffixes":[".md"],"max_object_bytes":1048576,"enabled":true,"created_at_ms":1700000000001,"updated_at_ms":1700000000002,"source_owner":{"account_id":"acct-1","dataset":1,"revision":2,"owner_generation":3},"binding":{"owner":{"User":"alice"},"incarnation":"01ARZ3NDEKTSV4RRFFQ69G5FAV","revision":7}}"#,
+    )
+    .unwrap();
+    let policy_tail = [
+        b"01ARZ3NDEKTSV4RRFFQ69G5FAV".as_slice(),
+        &7u64.to_be_bytes(),
+    ]
+    .concat();
+    assert_wire_rt_tail(&policy, encode_policy, decode_policy, 32, &policy_tail)?;
     Ok(())
 }

@@ -1,6 +1,7 @@
 //! Agent node lifecycle state, heartbeat status, and read-only telemetry DTOs.
 
 use crate::{
+    binary_serde::skip_none_in_human_readable as skip_none,
     ops::telemetry::{TableTelemetrySummary, latency_histogram_serde},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus},
 };
@@ -105,10 +106,7 @@ pub struct ElasticMemoryStats {
     pub used_bytes: u64,
     pub peak_bytes: u64,
     pub cache_bytes: u64,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
-    )]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub rss_bytes: Option<u64>,
     pub s3_fifo_small_entries: u64,
     pub s3_fifo_main_entries: u64,
@@ -206,10 +204,7 @@ pub struct AgentStatus {
     pub rack: String,
     pub node_state: NodeState,
     pub role: ReplicaRole,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
-    )]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub group_id: Option<ReplicaGroupId>,
     pub last_term: AuthorityTerm,
     pub last_order: u64,
@@ -220,17 +215,11 @@ pub struct AgentStatus {
     pub version: String,
     pub disk: DiskGcStats,
     pub memory: ElasticMemoryStats,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
-    )]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub replication: Option<ReplicationStatus>,
     pub activity: StoreActivity,
     pub rpc_addr: String,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
-    )]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub metrics_addr: Option<String>,
     #[serde(default, with = "crate::binary_serde::vec_u8_len")]
     pub in_flight_maintenance: Vec<MaintenanceKind>,
