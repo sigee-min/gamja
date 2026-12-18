@@ -1,5 +1,4 @@
 //! Shared table test doubles. The scan capability requires an explicit opt-in.
-use super::MemTable;
 use crate::table::*;
 use model::{Error, Result};
 use std::sync::Arc;
@@ -103,14 +102,28 @@ type MetricsHook =
     Arc<dyn Fn(&dyn TablePort, TableId) -> Result<TableMetricsSnapshot> + Send + Sync>;
 type TransactBeforeHook =
     Arc<dyn Fn(&dyn TablePort, &TransactWriteReq, u64) -> Result<()> + Send + Sync>;
-type ScanHook = Arc<dyn Fn(&dyn TableScanPort, &ScanReq) -> Result<ScanResp> + Send + Sync>;
 
-struct NoScan;
+macro_rules! hooked_table_builders {
+    ($($method:ident -> $field:ident($req:ty) -> $resp:ty,)+) => {$(
+        pub fn $method(
+            mut self,
+            hook: impl Fn(&dyn TablePort, &$req) -> Result<$resp> + Send + Sync + 'static,
+        ) -> Self {
+            self.$field = Some(Arc::new(hook));
+            self
+        }
+    )+};
+}
 
-impl TableScanPort for NoScan {
-    fn scan(&self, _: &ScanReq) -> Result<ScanResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
+macro_rules! hooked_table_dispatch {
+    ($($trait_fn:ident($req:ty) -> $resp:ty => $field:ident,)+) => {$(
+        fn $trait_fn(&self, req: &$req) -> Result<$resp> {
+            match &self.$field {
+                Some(hook) => hook(self.inner.as_ref(), req),
+                None => self.inner.$trait_fn(req),
+            }
+        }
+    )+};
 }
 
 /// Fixture-local interceptors receive the underlying port so they can pause,
@@ -118,7 +131,6 @@ impl TableScanPort for NoScan {
 #[derive(Clone)]
 pub struct HookedTable {
     inner: Arc<dyn TablePort>,
-    scan_inner: Arc<dyn TableScanPort>,
     put: Option<Hook<PutItemReq, PutItemResp>>,
     get: Option<Hook<GetItemReq, GetItemResp>>,
     get_settled: Option<Hook<GetItemReq, GetItemResp>>,
@@ -131,20 +143,12 @@ pub struct HookedTable {
     transact_write: Option<Hook<TransactWriteReq, TransactWriteResp>>,
     transact_write_before: Option<TransactBeforeHook>,
     table_metrics: Option<MetricsHook>,
-    scan: Option<ScanHook>,
-}
-
-impl Default for HookedTable {
-    fn default() -> Self {
-        Self::with_scan(Arc::new(MemTable::new()))
-    }
 }
 
 impl HookedTable {
     pub fn new(inner: Arc<dyn TablePort>) -> Self {
         Self {
             inner,
-            scan_inner: Arc::new(NoScan),
             put: None,
             get: None,
             get_settled: None,
@@ -157,14 +161,7 @@ impl HookedTable {
             transact_write: None,
             transact_write_before: None,
             table_metrics: None,
-            scan: None,
         }
-    }
-
-    pub fn with_scan<T: TablePort + TableScanPort + 'static>(inner: Arc<T>) -> Self {
-        let mut hooked = Self::new(inner.clone());
-        hooked.scan_inner = inner;
-        hooked
     }
 
     pub fn platform_client<M>(self, meta: Arc<M>) -> PlatformTableClient
@@ -174,90 +171,17 @@ impl HookedTable {
         PlatformTableClient::new(Arc::new(self), meta.clone()).with_directory(meta)
     }
 
-    pub fn on_put(
-        mut self,
-        hook: impl Fn(&dyn TablePort, &PutItemReq) -> Result<PutItemResp> + Send + Sync + 'static,
-    ) -> Self {
-        self.put = Some(Arc::new(hook));
-        self
-    }
-
-    pub fn on_get(
-        mut self,
-        hook: impl Fn(&dyn TablePort, &GetItemReq) -> Result<GetItemResp> + Send + Sync + 'static,
-    ) -> Self {
-        self.get = Some(Arc::new(hook));
-        self
-    }
-
-    pub fn on_get_settled(
-        mut self,
-        hook: impl Fn(&dyn TablePort, &GetItemReq) -> Result<GetItemResp> + Send + Sync + 'static,
-    ) -> Self {
-        self.get_settled = Some(Arc::new(hook));
-        self
-    }
-
-    pub fn on_update(
-        mut self,
-        hook: impl Fn(&dyn TablePort, &UpdateItemReq) -> Result<UpdateItemResp> + Send + Sync + 'static,
-    ) -> Self {
-        self.update = Some(Arc::new(hook));
-        self
-    }
-
-    pub fn on_delete(
-        mut self,
-        hook: impl Fn(&dyn TablePort, &DeleteItemReq) -> Result<DeleteItemResp> + Send + Sync + 'static,
-    ) -> Self {
-        self.delete = Some(Arc::new(hook));
-        self
-    }
-
-    pub fn on_query(
-        mut self,
-        hook: impl Fn(&dyn TablePort, &QueryReq) -> Result<QueryResp> + Send + Sync + 'static,
-    ) -> Self {
-        self.query = Some(Arc::new(hook));
-        self
-    }
-
-    pub fn on_batch_get(
-        mut self,
-        hook: impl Fn(&dyn TablePort, &BatchGetReq) -> Result<BatchGetResp> + Send + Sync + 'static,
-    ) -> Self {
-        self.batch_get = Some(Arc::new(hook));
-        self
-    }
-
-    pub fn on_batch_get_snapshot(
-        mut self,
-        hook: impl Fn(&dyn TablePort, &BatchGetTableKeys) -> Result<BatchGetResp>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        self.batch_get_snapshot = Some(Arc::new(hook));
-        self
-    }
-
-    pub fn on_batch_write(
-        mut self,
-        hook: impl Fn(&dyn TablePort, &BatchWriteReq) -> Result<BatchWriteResp> + Send + Sync + 'static,
-    ) -> Self {
-        self.batch_write = Some(Arc::new(hook));
-        self
-    }
-
-    pub fn on_transact_write(
-        mut self,
-        hook: impl Fn(&dyn TablePort, &TransactWriteReq) -> Result<TransactWriteResp>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        self.transact_write = Some(Arc::new(hook));
-        self
+    hooked_table_builders! {
+        on_put -> put(PutItemReq) -> PutItemResp,
+        on_get -> get(GetItemReq) -> GetItemResp,
+        on_get_settled -> get_settled(GetItemReq) -> GetItemResp,
+        on_update -> update(UpdateItemReq) -> UpdateItemResp,
+        on_delete -> delete(DeleteItemReq) -> DeleteItemResp,
+        on_query -> query(QueryReq) -> QueryResp,
+        on_batch_get -> batch_get(BatchGetReq) -> BatchGetResp,
+        on_batch_get_snapshot -> batch_get_snapshot(BatchGetTableKeys) -> BatchGetResp,
+        on_batch_write -> batch_write(BatchWriteReq) -> BatchWriteResp,
+        on_transact_write -> transact_write(TransactWriteReq) -> TransactWriteResp,
     }
 
     pub fn on_transact_write_before(
@@ -275,14 +199,6 @@ impl HookedTable {
         self.table_metrics = Some(Arc::new(hook));
         self
     }
-
-    pub fn on_scan(
-        mut self,
-        hook: impl Fn(&dyn TableScanPort, &ScanReq) -> Result<ScanResp> + Send + Sync + 'static,
-    ) -> Self {
-        self.scan = Some(Arc::new(hook));
-        self
-    }
 }
 
 #[deny(clippy::missing_trait_methods)]
@@ -291,78 +207,21 @@ impl TablePort for HookedTable {
         self.inner.kv_branches()
     }
 
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        match &self.put {
-            Some(hook) => hook(self.inner.as_ref(), req),
-            None => self.inner.put_item(req),
-        }
-    }
-
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        match &self.get {
-            Some(hook) => hook(self.inner.as_ref(), req),
-            None => self.inner.get_item(req),
-        }
-    }
-
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        match &self.update {
-            Some(hook) => hook(self.inner.as_ref(), req),
-            None => self.inner.update_item(req),
-        }
-    }
-
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        match &self.delete {
-            Some(hook) => hook(self.inner.as_ref(), req),
-            None => self.inner.delete_item(req),
-        }
-    }
-
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        match &self.query {
-            Some(hook) => hook(self.inner.as_ref(), req),
-            None => self.inner.query(req),
-        }
-    }
-
-    fn get_settled_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        match &self.get_settled {
-            Some(hook) => hook(self.inner.as_ref(), req),
-            None => self.inner.get_settled_item(req),
-        }
+    hooked_table_dispatch! {
+        put_item(PutItemReq) -> PutItemResp => put,
+        get_item(GetItemReq) -> GetItemResp => get,
+        update_item(UpdateItemReq) -> UpdateItemResp => update,
+        delete_item(DeleteItemReq) -> DeleteItemResp => delete,
+        query(QueryReq) -> QueryResp => query,
+        get_settled_item(GetItemReq) -> GetItemResp => get_settled,
+        batch_get_snapshot(BatchGetTableKeys) -> BatchGetResp => batch_get_snapshot,
+        batch_get(BatchGetReq) -> BatchGetResp => batch_get,
+        batch_write(BatchWriteReq) -> BatchWriteResp => batch_write,
+        transact_write(TransactWriteReq) -> TransactWriteResp => transact_write,
     }
 
     fn query_settled(&self, req: &QueryReq) -> Result<QueryResp> {
         self.inner.query_settled(req)
-    }
-
-    fn batch_get_snapshot(&self, entry: &BatchGetTableKeys) -> Result<BatchGetResp> {
-        match &self.batch_get_snapshot {
-            Some(hook) => hook(self.inner.as_ref(), entry),
-            None => self.inner.batch_get_snapshot(entry),
-        }
-    }
-
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        match &self.batch_get {
-            Some(hook) => hook(self.inner.as_ref(), req),
-            None => self.inner.batch_get(req),
-        }
-    }
-
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        match &self.batch_write {
-            Some(hook) => hook(self.inner.as_ref(), req),
-            None => self.inner.batch_write(req),
-        }
-    }
-
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        match &self.transact_write {
-            Some(hook) => hook(self.inner.as_ref(), req),
-            None => self.inner.transact_write(req),
-        }
     }
 
     fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
@@ -408,28 +267,11 @@ impl TablePort for HookedTable {
     }
 }
 
-#[deny(clippy::missing_trait_methods)]
-impl TableScanPort for HookedTable {
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        match &self.scan {
-            Some(hook) => hook(self.scan_inner.as_ref(), req),
-            None => self.scan_inner.scan(req),
-        }
-    }
-
-    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
-        let fenced = self.scan_inner.with_schema_fences(fences)?;
-        Some(Arc::new(Self {
-            scan_inner: fenced,
-            ..self.clone()
-        }))
-    }
-}
-
 crate::reject_vector_search!(HookedTable);
 
 #[test]
 fn hooks_order_faults_and_isolate_delegates() -> Result<()> {
+    use super::MemTable;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let id = TableId(1);
     let rows = Arc::new(MemTable::new());
