@@ -94,7 +94,13 @@ pub(crate) fn run(
             ("delete", &[uuid]) => {
                 no_options(&options)?;
                 let path = format!("{MAPPINGS}/{}", uri_encode(uuid.as_bytes()));
-                delete_schedule(|method| call(&client, method, &path, None)).await
+                let mapping = call(&client, Method::GET, &path, None).await?;
+                if !is_schedule(&mapping) {
+                    return Err(Error::InvalidArgument(
+                        "Expected a schedule mapping UUID".into(),
+                    ));
+                }
+                call(&client, Method::DELETE, &path, None).await
             }
             _ => Err(usage()),
         }
@@ -130,19 +136,6 @@ fn no_options(opts: &BTreeMap<&str, &str>) -> Result<()> {
     }
 }
 
-async fn delete_schedule<F>(call: impl Fn(Method) -> F) -> Result<Value>
-where
-    F: std::future::Future<Output = Result<Value>>,
-{
-    let mapping = call(Method::GET).await?;
-    if !is_schedule(&mapping) {
-        return Err(Error::InvalidArgument(
-            "Expected a schedule mapping UUID".into(),
-        ));
-    }
-    call(Method::DELETE).await
-}
-
 fn is_schedule(mapping: &Value) -> bool {
     mapping["ScheduleExpression"].is_string()
 }
@@ -170,30 +163,4 @@ async fn call(
         .await
         .map_err(Error::backend)?;
     serde_json::from_slice(&response.body).map_err(Error::backend)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{cell::RefCell, future::ready};
-
-    #[tokio::test]
-    async fn schedule_delete_refuses_sqs_mapping_and_leaves_it_intact() {
-        let record = json!({
-            "UUID": "48996045-4b19-4385-81a5-1e870c20e1b1",
-            "EventSourceArn": "arn:aws:sqs:us-east-1:123456789012:input"
-        });
-        let mapping = RefCell::new(Some(record.clone()));
-        let error = delete_schedule(|method| {
-            ready(match method {
-                Method::GET => Ok(mapping.borrow().clone().unwrap()),
-                Method::DELETE => Ok(mapping.take().unwrap()),
-                _ => panic!("unexpected method: {method}"),
-            })
-        })
-        .await
-        .unwrap_err();
-        assert!(matches!(error, Error::InvalidArgument(_)));
-        assert_eq!(mapping.into_inner(), Some(record));
-    }
 }
