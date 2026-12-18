@@ -4,10 +4,7 @@ use nfs::state::persistence::MAX_STATE_BYTES;
 use nfs::{Config, HandoffToken, Server, filesystem::FileSystem, wire};
 use nfs_v4::{ArgOp, CompoundArgs, CreateType4, Fattr4, LockType4, ResOpData};
 use onc_xdr::Pack;
-use std::{
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 fn fs_with_file() -> Arc<RealNfsFs> {
     let fs = Arc::new(RealNfsFs::new());
@@ -163,4 +160,3 @@ fn crash_restart_invalidates_stateids_and_handoff_respects_expired_leases() {
     drop(c);
     new.shutdown().unwrap();
 }
-

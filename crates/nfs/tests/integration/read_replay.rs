@@ -4,10 +4,7 @@ use contracts::files::{FileKind, FileSetAttributes};
 use nfs::{Config, filesystem::*, wire};
 use nfs_v4::{ArgOp, CompoundArgs, CompoundRes, OpenClaim4, OpenFlag4, OpenOwner4, ResOpData};
 use onc_xdr::{Pack, Unpack};
-use std::{
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 fn body(ops: Vec<ArgOp>) -> Vec<u8> {
     let mut b = Vec::new();
@@ -169,4 +166,3 @@ fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
     drop(c);
     srv.shutdown().unwrap();
 }
-

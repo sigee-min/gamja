@@ -219,4 +219,3 @@ fn scan_charges_nested_array_and_cursor_digit_growth() {
         assert_eq!(size, 0);
     }
 }
-

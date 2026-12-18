@@ -3,10 +3,7 @@ use super::super::{
     pair::tests::{Fixture, support::RealNfsFs},
 };
 use super::*;
-use crate::{
-    filesystem::FileSystem,
-    wire::*,
-};
+use crate::{filesystem::FileSystem, wire::*};
 use nfs_v4::{CompoundRes, ResOpData};
 use onc_xdr::Unpack;
 use std::{
@@ -319,4 +316,3 @@ fn cross_inode_group_returns_member_results_and_never_splits_an_uncertain_commit
         (1, 0, 1)
     );
 }
-

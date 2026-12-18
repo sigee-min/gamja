@@ -213,4 +213,3 @@ async fn activation_persistent_resource_exhausted_times_out_within_deadline() {
 
     broker.shutdown().await;
 }
-

@@ -228,4 +228,3 @@ fn subscribed_publication_replay_rejection_and_delete_emit_exact_events() -> Res
     assert_eq!(events[3].1.content_type.as_deref(), Some("text/plain"));
     Ok(())
 }
-

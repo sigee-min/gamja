@@ -1,11 +1,8 @@
-use crate::support::{
-    IMAGE, Running, list_upload_keys, load_upload_val, path, pool,
-};
+use crate::support::{IMAGE, Running, list_upload_keys, load_upload_val, path, pool};
 use contracts::{
     table::{
-        AttributeValue, GetItemReq, KeyCondition,
-        KeyScalar, PlatformTableClient, PutItemReq, QueryReq, ReturnValues,
-        TableId, TableKey,
+        AttributeValue, GetItemReq, KeyCondition, KeyScalar, PlatformTableClient, PutItemReq,
+        QueryReq, ReturnValues, TableId, TableKey,
         platform_specs::{registry_manifests_spec, registry_tags_spec},
     },
     test_support::{MemObjects, MemTable},
@@ -1045,4 +1042,3 @@ async fn ecr_image_lookups_propagate_storage_and_corruption_errors() {
 
     srv.stop().await;
 }
-

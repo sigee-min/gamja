@@ -733,4 +733,3 @@ fn branch_range_reads_stay_bound_to_supplied_object_version() {
     ));
     assert!(empty.is_empty());
 }
-

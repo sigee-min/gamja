@@ -916,4 +916,3 @@ fn file_and_object_http_streaming_isolation_and_cancel_lease() {
             assert_eq!(charged.load(Ordering::SeqCst), 0);
         });
 }
-

@@ -461,4 +461,3 @@ impl s3::CredentialProvider for Delayed {
         result
     }
 }
-

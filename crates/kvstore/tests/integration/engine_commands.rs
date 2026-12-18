@@ -2,7 +2,7 @@
 
 use crate::common;
 
-use contracts::table::{MAX_TRANSACT_WRITE_ITEMS};
+use contracts::table::MAX_TRANSACT_WRITE_ITEMS;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
@@ -798,8 +798,6 @@ fn zadd_aborts_after_former_chunk_then_preserves_unknown_commit_on_restart() {
     assert_eq!(table.transact_write_calls.load(SeqCst), 2);
 }
 
-
-
 fn run_args(engine: &KvEngine, session: &mut SessionState, args: &[String]) -> RespValue {
     exec(
         engine,
@@ -826,4 +824,3 @@ fn collection_args(cmd: &str, count: usize) -> Vec<String> {
     }
     args
 }
-

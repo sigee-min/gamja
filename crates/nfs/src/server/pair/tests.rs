@@ -234,4 +234,3 @@ fn lost_pair_result_never_retries_and_fallback_preserves_individual_semantics() 
         finish(c, w);
     }
 }
-

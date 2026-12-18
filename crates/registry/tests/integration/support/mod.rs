@@ -282,7 +282,6 @@ pub fn load_upload_val(t: &PlatformTableClient, key: &str) -> Option<Vec<u8>> {
         })
 }
 
-
 pub fn list_upload_keys(t: &PlatformTableClient, prefix: &str) -> Vec<String> {
     let tid = t.ensure_table(&registry_uploads_spec()).unwrap();
     let (kind, sk_prefix) = prefix.split_once('/').unwrap_or((prefix, ""));

@@ -403,7 +403,6 @@ async fn end_to_end_signed_s3_to_function_path_validates_and_enqueues() {
     srv.stop().await;
 }
 
-
 struct MutableBucketDirectory {
     buckets: parking_lot::Mutex<Vec<contracts::containers::Container>>,
     next_rev: std::sync::atomic::AtomicU64,
@@ -589,4 +588,3 @@ impl SignedGatewayVerifierDispatcher {
         }
     }
 }
-

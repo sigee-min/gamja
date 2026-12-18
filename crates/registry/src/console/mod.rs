@@ -531,5 +531,4 @@ pub(crate) mod tests {
         );
         assert_eq!(tables.batch_calls.lock().as_slice(), &[2, 2, 2, 2, 2]);
     }
-
 }

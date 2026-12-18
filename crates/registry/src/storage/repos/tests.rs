@@ -29,7 +29,6 @@ fn put(state: &State, item: Item) {
         .unwrap();
 }
 
-
 pub(crate) fn tag_fixture(
     tables: &impl contracts::table::TablePort,
     table_id: TableId,
@@ -50,7 +49,6 @@ pub(crate) fn tag_fixture(
     let (record, _) = extract_val::<RepoRecord>(&item).unwrap();
     storage::tag_index::tag_item(&record, tag).unwrap()
 }
-
 
 #[test]
 fn fence_and_reuse_reject_old_admission_intent_and_registration() {
@@ -258,7 +256,6 @@ fn current_lookup_survives_four_shard_restart_and_promotion() -> model::Result<(
     }
     Ok(())
 }
-
 
 type Workers = Vec<std::thread::JoinHandle<model::Result<()>>>;
 impl Node {

@@ -1,9 +1,8 @@
 //! Real Multi-Process Table + Hybrid Vector E2E Suite (Phase 9 Slice 9D).
 
 use super::msa_e2e::{
-    EdgePeerClient, ProcessGuard, SiblingBin, cauth, http_get_raw,
-    init_single_controller, issue_token_rpc, provision_e2e_sa,
-    reserve_loopback_addrs, run_bin_ok, spawn_svc, wait_until,
+    EdgePeerClient, ProcessGuard, SiblingBin, cauth, http_get_raw, init_single_controller,
+    issue_token_rpc, provision_e2e_sa, reserve_loopback_addrs, run_bin_ok, spawn_svc, wait_until,
 };
 use contracts::controller::PeerRole;
 use serde_json::{Value, json};

@@ -380,4 +380,3 @@ async fn max_subscriptions_per_connection_cap_enforced() {
 
     broker.shutdown().await;
 }
-

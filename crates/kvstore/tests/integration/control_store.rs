@@ -305,4 +305,3 @@ fn stale_update_cannot_overwrite_a_recreated_cluster() {
         BTreeMap::from([("replacement".into(), "v".into())])
     );
 }
-

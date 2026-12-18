@@ -41,8 +41,6 @@ impl MemoryTableStore {
     pub fn client(self: &Arc<Self>) -> PlatformTableClient {
         PlatformTableClient::from_unified(Arc::clone(self))
     }
-
-
 }
 
 impl contracts::test_support::TestTablePort for MemoryTableStore {

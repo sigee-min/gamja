@@ -11,8 +11,7 @@ use super::msa_e2e::{
 use contracts::{
     ObjectService,
     auto_rag::{
-        BucketAutoIndexPhase, BucketAutoIndexStatus, DEFAULT_VECTOR_IDX,
-        PutBucketAutoIndexReq,
+        BucketAutoIndexPhase, BucketAutoIndexStatus, DEFAULT_VECTOR_IDX, PutBucketAutoIndexReq,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
     branch::{BranchId, BranchScope, CreateBranchReq},
@@ -23,14 +22,7 @@ use model::ObjectCondition;
 
 use pki::PeerRole;
 use serde_json::{Value, json};
-use std::{
-    fs,
-    io::Cursor,
-    net::SocketAddr,
-    path::Path,
-    sync::Arc,
-    time::Duration,
-};
+use std::{fs, io::Cursor, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use transport::{
     CatalogClient, ClientConfig, DirectPeerPool, ObjectClient, bootstrap::write_pki_files_atomic,
     http_client::HttpClientConfig,
@@ -59,7 +51,6 @@ fn register_offline(agent: SocketAddr, ca: &[u8], cert: &[u8], key: &[u8]) {
         );
     }
 }
-
 
 fn spawn_direct_agent(
     img: &Path,
@@ -230,8 +221,11 @@ fn auto_index_pre_swap_fork_through_gw_table_multi_process() {
                 (out, cert, key)
             };
             let (agent_tls, _, _) = issue("tls-agent", PeerRole::Agent, "auto-idx-agent-1");
-            let (gw_tls, gw_cert, gw_key) =
-                issue("tls-gw-table", PeerRole::GatewayTable, "auto-idx-gw-table-1");
+            let (gw_tls, gw_cert, gw_key) = issue(
+                "tls-gw-table",
+                PeerRole::GatewayTable,
+                "auto-idx-gw-table-1",
+            );
             let (con_tls, con_cert, con_key) =
                 issue("tls-console", PeerRole::Console, "direct-console");
             let (_, s3_cert, s3_key) = issue("tls-s3", PeerRole::GatewayS3, "s3-loader");

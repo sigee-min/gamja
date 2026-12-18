@@ -4,9 +4,8 @@
 use model::time::{Clock, ManualClock};
 use serde_json::{Value, json};
 use stack::engine::{
-    ApplyOptions, ApplyReport, ChangeAction, ChangeReason, DEFAULT_LEASE_TTL,
-    DependencyBinding, DeploymentRecord, DriverRegistry, EngineError,
-    JournalEntry, LeaseIntent, PLAN_FORMAT_V1, Plan,
+    ApplyOptions, ApplyReport, ChangeAction, ChangeReason, DEFAULT_LEASE_TTL, DependencyBinding,
+    DeploymentRecord, DriverRegistry, EngineError, JournalEntry, LeaseIntent, PLAN_FORMAT_V1, Plan,
     PlanError, PlanOptions, ResourceAddr, ResourceGraph, ResourceKind, ResourceNode,
     StackStatePort, StackTarget, StateError, apply, drift, plan,
 };
@@ -904,7 +903,6 @@ async fn crash_after_every_driver_mutation_converges_with_no_duplicate_creates()
         assert!(!f.plan(&g2).await.has_changes());
     }
 }
-
 
 mod scale {
     use super::*;

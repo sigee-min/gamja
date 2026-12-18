@@ -272,4 +272,3 @@ fn watermark(table: &RealKvTable, pk: &str) -> u64 {
     };
     high
 }
-
