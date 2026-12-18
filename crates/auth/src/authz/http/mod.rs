@@ -114,20 +114,30 @@ impl Authority {
                 .remove::<transport::AgentPool>()
                 .ok_or(Error::Unauthorized)?;
             let body = wire::body(Request::new(body)).await?;
-            let verified = gate
-                .authorize(
-                    self,
-                    crate::SigV4Request {
-                        method: method.as_str(),
-                        path,
-                        query,
-                        headers: &parts.headers,
-                        body: &body,
-                    },
-                )
-                .await?;
+            let sigv4 = crate::SigV4Request {
+                method: method.as_str(),
+                path,
+                query,
+                headers: &parts.headers,
+                body: &body,
+            };
+            let verified = gate.authorize(self, sigv4).await?;
             return match verified {
-                IamAccess::Publish(allow) => self.publish_iam(allow, body, pool).await,
+                IamAccess::Publish(allow) => {
+                    match self.publish_iam(allow, body.clone(), pool.clone()).await? {
+                        ops::PublishIamOutcome::Response(resp) => Ok(resp),
+                        ops::PublishIamOutcome::RetryOnce => {
+                            let IamAccess::Publish(fresh) = gate.authorize(self, sigv4).await?
+                            else {
+                                return Err(Error::Unauthorized);
+                            };
+                            match self.publish_iam(fresh, body, pool).await? {
+                                ops::PublishIamOutcome::Response(resp) => Ok(resp),
+                                ops::PublishIamOutcome::RetryOnce => Err(Error::Unauthorized),
+                            }
+                        }
+                    }
+                }
                 IamAccess::Observe(allow) => self.observe_iam(allow, pool).await,
             };
         }

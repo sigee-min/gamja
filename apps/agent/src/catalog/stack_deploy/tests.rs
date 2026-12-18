@@ -1745,3 +1745,341 @@ async fn established_registry_does_not_recreate_missing_guard_tables_after_resta
         server.shutdown().unwrap();
     }
 }
+
+#[test]
+fn iam_publication_second_boundary_pause_distinguishes_sole_expiry_and_publishes_once()
+-> model::Result<()> {
+    use contracts::{
+        stack_rpc::{
+            iam::Target as IamTarget,
+            mutation::{self as wire, EpochGuards},
+            publication::{Publication, SigningSession},
+        },
+        table::{
+            AttributeValue::{B, N, S},
+            ConditionExpr, GetItemReq, PlatformTableClient, TransactWriteAction as Write,
+            platform_specs::*,
+        },
+    };
+    use model::time::ManualClock;
+    use stack::publication::{Caller, Descriptor, Intent, Mutation, Scope};
+
+    let start_ms = 1_700_000_000_999;
+    let second_boundary = 1_700_000_001_000;
+    let competing_deadline = second_boundary + 60_000;
+    let clock = ManualClock::arc(start_ms);
+    let f = K4Fixture::open_with_decision_clock(clock.clone());
+    let router = f.tables();
+    let tables = PlatformTableClient::from_unified(router.clone());
+    tables.ensure_tables(&[
+        auth_policies_spec(),
+        auth_resource_policies_spec(),
+        auth_sessions_spec(),
+        shield_quarantine_spec(),
+    ])?;
+    let policies_table = router
+        .get_table_schema_by_name(&TableName::parse(&auth_policies_spec().name)?)?
+        .id;
+
+    let t = target("iam-second-boundary");
+    let registry = Service::new(router.clone());
+    let lease = acquire(&registry, &t, false);
+    let body = br#"{"name":"app-read","namespace":"acme","policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}}"#;
+    let mut context = wire::MutationContext {
+        target: t.clone(),
+        lease: lease.clone(),
+        kind: wire::Kind::IamPolicy,
+        logical: "app-read".into(),
+        name: "app-read".into(),
+        action: wire::Action::Create,
+        expected_revision: None,
+        operation_id: "11".repeat(32),
+        dependencies: Default::default(),
+        payload: model::ChunkId::from_bytes(body).0,
+    };
+    let session = SigningSession::verified("iam-key")?;
+    context.lease.token = Publication {
+        session,
+        account: "acme",
+        arn: "arn:gamja:iam::acme:user/admin",
+        userid: "admin",
+        region: "east",
+        target: &t,
+        destroy: false,
+    }
+    .issue(&lease, "sealed")?;
+
+    let intent = Intent {
+        target: t.clone(),
+        address: ResourceAddr::new(ResourceKind::IamPolicy, "app-read"),
+        name: PhysicalName("app-read".into()),
+        mutation: Mutation::Create,
+        operation_id: Digest(context.operation_id.clone()),
+        digest: Digest(model::hex::encode(&context.intent_digest()?)),
+    };
+    let iam_target = IamTarget::new(&context)?;
+    let make_writes = || {
+        vec![
+            Write::Put {
+                table_id: policies_table,
+                item: [
+                    ("pk".into(), S("ns:acme".into())),
+                    ("sk".into(), S("policy/app-read".into())),
+                    ("val".into(), B(body.to_vec())),
+                    ("epoch".into(), N("1".into())),
+                    ("stack_owner".into(), S("inc-1".into())),
+                ]
+                .into(),
+                condition: Some(ConditionExpr {
+                    expression: "attribute_not_exists(pk)".into(),
+                    expr_attr_names: Default::default(),
+                    expr_attr_values: Default::default(),
+                }),
+            },
+            Write::Put {
+                table_id: policies_table,
+                item: [
+                    ("pk".into(), S("meta".into())),
+                    ("sk".into(), S("epoch".into())),
+                    ("v".into(), N("1".into())),
+                ]
+                .into(),
+                condition: Some(ConditionExpr {
+                    expression: "attribute_not_exists(pk)".into(),
+                    expr_attr_names: Default::default(),
+                    expr_attr_values: Default::default(),
+                }),
+            },
+        ]
+    };
+    let descriptor = Descriptor {
+        intent: intent.clone(),
+        region: "east".into(),
+        incarnation: PhysicalId("inc-1".into()),
+        owner_digest: context.payload,
+    };
+    let svc = Publications::new(router.clone());
+    let make_scope = |guards| Scope {
+        principal: Caller::Gateway {
+            account: "acme",
+            arn: "arn:gamja:iam::acme:user/admin",
+            userid: "admin",
+        },
+        region: "east",
+        guards,
+    };
+    let (verified_lease, prior) = svc.admit(
+        &make_scope(EpochGuards::new(None, None, None, None, second_boundary)?),
+        session,
+        &context,
+        &intent,
+    )?;
+    assert!(prior.is_none());
+
+    let run_paused = |guards: EpochGuards, on_pause: &dyn Fn()| {
+        let scope = make_scope(guards);
+        let svc_ref = &svc;
+        let lease_ref = &verified_lease;
+        let desc_ref = &descriptor;
+        std::thread::scope(|threads| {
+            let (reached, ready) = std::sync::mpsc::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            let owner = publication::TableParticipant(Some(make_writes()));
+            let call = threads.spawn(move || {
+                PAUSE.set(Some(Pause {
+                    stage: Stage::Publication,
+                    reached,
+                    resume: wait,
+                }));
+                svc_ref.attempt(&scope, lease_ref, desc_ref, &owner)
+            });
+            ready.recv().unwrap();
+            on_pause();
+            resume.send(()).unwrap();
+            call.join().unwrap()
+        })
+    };
+
+    // 1. Without a strictly larger competing deadline (tie with competing deadline),
+    //    crossing the second boundary must stay Denied (no retry signal).
+    let tie_outcome = run_paused(
+        EpochGuards::new(None, None, None, None, second_boundary)?
+            .with_competing_deadline(second_boundary),
+        &|| {
+            clock.set_ms(second_boundary);
+        },
+    );
+    assert!(
+        matches!(tie_outcome, Err(publication::PublicationFailure::Denied)),
+        "competing deadline tie must return Denied, got {tie_outcome:?}"
+    );
+
+    // 2. When the clock jumps past both second_boundary and competing_deadline,
+    //    it must stay Denied (no retry signal).
+    clock.set_ms(start_ms);
+    let past_competing = run_paused(
+        EpochGuards::new(None, None, None, None, second_boundary)?
+            .with_competing_deadline(competing_deadline),
+        &|| {
+            clock.set_ms(competing_deadline);
+        },
+    );
+    assert!(
+        matches!(past_competing, Err(publication::PublicationFailure::Denied)),
+        "expiry past competing deadline must return Denied, got {past_competing:?}"
+    );
+
+    // 3. When solely the whole-second evidence window expires (now == second_boundary < competing),
+    //    the settled abort proves no effect and returns SecondBoundaryExpired.
+    clock.set_ms(start_ms);
+    let sole_outcome = run_paused(
+        EpochGuards::new(None, None, None, None, second_boundary)?
+            .with_competing_deadline(competing_deadline),
+        &|| {
+            clock.advance_ms(1);
+            assert_eq!(clock.now_ms(), second_boundary);
+        },
+    );
+    assert!(
+        matches!(
+            sole_outcome,
+            Err(publication::PublicationFailure::SecondBoundaryExpired)
+        ),
+        "expected SecondBoundaryExpired on sole second-boundary abort, got {sole_outcome:?}"
+    );
+    // Zero effect and no receipt after the settled abort.
+    assert!(
+        router
+            .get_item(&GetItemReq {
+                table_id: policies_table,
+                key: iam_target.key(),
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: Default::default(),
+            })?
+            .item
+            .is_none()
+    );
+    let fresh_guards = EpochGuards::new(None, None, None, None, second_boundary + 1000)?
+        .with_competing_deadline(competing_deadline);
+    assert_eq!(
+        svc.lookup(&make_scope(fresh_guards), &intent).unwrap(),
+        None
+    );
+
+    // 4. Fresh attempt with fresh guards commits exactly one policy row and one receipt.
+    let committed = svc
+        .attempt(
+            &make_scope(
+                EpochGuards::new(None, None, None, None, second_boundary + 1000)?
+                    .with_competing_deadline(competing_deadline),
+            ),
+            &verified_lease,
+            &descriptor,
+            &publication::TableParticipant(Some(make_writes())),
+        )
+        .expect("fresh attempt must commit");
+    assert_eq!(committed, descriptor.incarnation);
+    assert!(
+        router
+            .get_item(&GetItemReq {
+                table_id: policies_table,
+                key: iam_target.key(),
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: Default::default(),
+            })?
+            .item
+            .is_some()
+    );
+    assert_eq!(
+        svc.lookup(
+            &make_scope(EpochGuards::new(
+                None,
+                None,
+                None,
+                None,
+                second_boundary + 1000
+            )?),
+            &intent
+        )
+        .unwrap(),
+        Some(descriptor.incarnation.clone())
+    );
+
+    // 5. Concurrent mutation (lease release + takeover) during pause must NOT return SecondBoundaryExpired.
+    let mut context2 = context.clone();
+    context2.logical = "app-write".into();
+    context2.name = "app-write".into();
+    context2.operation_id = "22".repeat(32);
+    let intent2 = Intent {
+        target: t.clone(),
+        address: ResourceAddr::new(ResourceKind::IamPolicy, "app-write"),
+        name: PhysicalName("app-write".into()),
+        mutation: Mutation::Create,
+        operation_id: Digest(context2.operation_id.clone()),
+        digest: Digest(model::hex::encode(&context2.intent_digest()?)),
+    };
+    let descriptor2 = Descriptor {
+        intent: intent2.clone(),
+        region: "east".into(),
+        incarnation: PhysicalId("inc-2".into()),
+        owner_digest: context2.payload,
+    };
+    clock.set_ms(start_ms);
+    let scope2 = make_scope(
+        EpochGuards::new(None, None, None, None, second_boundary)?
+            .with_competing_deadline(competing_deadline),
+    );
+    let svc_ref = &svc;
+    let lease_ref = &verified_lease;
+    let concurrent_outcome = std::thread::scope(|threads| {
+        let (reached, ready) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let owner = publication::TableParticipant(Some(vec![Write::Put {
+            table_id: policies_table,
+            item: [
+                ("pk".into(), S("ns:acme".into())),
+                ("sk".into(), S("policy/app-write".into())),
+                ("val".into(), B(body.to_vec())),
+                ("epoch".into(), N("2".into())),
+                ("stack_owner".into(), S("inc-2".into())),
+            ]
+            .into(),
+            condition: Some(ConditionExpr {
+                expression: "attribute_not_exists(pk)".into(),
+                expr_attr_names: Default::default(),
+                expr_attr_values: Default::default(),
+            }),
+        }]));
+        let call = threads.spawn(move || {
+            PAUSE.set(Some(Pause {
+                stage: Stage::Publication,
+                reached,
+                resume: wait,
+            }));
+            svc_ref.attempt(&scope2, lease_ref, &descriptor2, &owner)
+        });
+        ready.recv().unwrap();
+        invoke(
+            &registry,
+            &t,
+            Operation::ReleaseLease {
+                lease: lease.clone(),
+            },
+        )
+        .unwrap();
+        let _ = acquire(&registry, &t, false);
+        clock.advance_ms(1);
+        resume.send(()).unwrap();
+        call.join().unwrap()
+    });
+    assert!(
+        matches!(
+            concurrent_outcome,
+            Err(publication::PublicationFailure::Unconfirmed(_))
+        ),
+        "concurrent header mutation must never return SecondBoundaryExpired, got {concurrent_outcome:?}"
+    );
+    Ok(())
+}

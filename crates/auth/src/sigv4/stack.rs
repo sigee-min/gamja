@@ -422,7 +422,7 @@ impl Authority {
         check.inline_policy_json = session.inline_policy_json();
         check.session_policy_json = session.session_policy_json();
         check.email_verified = session.email_verified();
-        let mut deadline = self
+        let (second_boundary, mut competing) = self
             .authorizer
             .authorize_stack_at(caller, &check, policy, resource, start)?;
         if matches!(kind, Kind::IamRole | Kind::IamPolicy)
@@ -431,28 +431,38 @@ impl Authority {
             // Collection POST requires both the ordinary wildcard route permission
             // and the exact signed entity, using the same session and preimages.
             check.resource = "*";
-            deadline = deadline.min(
-                self.authorizer
-                    .authorize_stack_at(caller, &check, policy, resource, start)?,
+            let (wild_second, wild_competing) = self
+                .authorizer
+                .authorize_stack_at(caller, &check, policy, resource, start)?;
+            debug_assert_eq!(second_boundary, wild_second);
+            competing = competing.min(wild_competing);
+        }
+        competing = competing.min(verifier.sync_deadline_ms);
+        if operator.is_some() {
+            competing = competing.min(
+                session
+                    .credential
+                    .expires_at
+                    .ok_or(Error::Unauthorized)?
+                    .saturating_mul(1000),
             );
+        } else if let Some(expires_at) = session.credential.expires_at {
+            competing = competing.min(expires_at.saturating_mul(1000));
         }
         let guards = EpochGuards::new(
             policy,
             resource,
             credentials,
             quarantine,
-            if operator.is_some() {
-                deadline.min(verifier.sync_deadline_ms).min(
-                    session
-                        .credential
-                        .expires_at
-                        .ok_or(Error::Unauthorized)?
-                        .saturating_mul(1000),
-                )
-            } else {
-                deadline.min(verifier.sync_deadline_ms)
-            },
+            second_boundary.min(competing),
         )?;
+        let guards = if matches!(kind, Kind::IamRole | Kind::IamPolicy)
+            && publication.is_some_and(|c| c.action != Action::Recover)
+        {
+            guards.with_competing_deadline(competing)
+        } else {
+            guards
+        };
         let guards = match operator {
             None => guards,
             Some((issuer, directory)) => guards.with_operator(issuer, directory)?,
