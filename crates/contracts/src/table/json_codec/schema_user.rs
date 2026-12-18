@@ -82,10 +82,15 @@ pub struct CreateUserTableRequest {
     pub multi_vector_indexes: Vec<UserTableMultiVecSpec>,
 }
 
-/// Build and validate an id-less [`TableSpec`] from a [`CreateUserTableRequest`]; the table
-/// catalog assigns the id.
-pub fn build_user_table_spec(req: CreateUserTableRequest, now_ms: u64) -> Result<TableSpec> {
+/// Build and validate an id-less [`TableSpec`] from a [`CreateUserTableRequest`] bound to
+/// an explicit verified `namespace`; the table catalog assigns the id.
+pub fn build_user_table_spec(
+    req: CreateUserTableRequest,
+    now_ms: u64,
+    namespace: &str,
+) -> Result<TableSpec> {
     TableName::validate_str(&req.name)?;
+    crate::authz::validate_namespace(namespace)?;
     let to_key = |k: UserTableKeySpec| -> Result<KeyAttribute> {
         Ok(KeyAttribute {
             name: k.name,
@@ -101,7 +106,7 @@ pub fn build_user_table_spec(req: CreateUserTableRequest, now_ms: u64) -> Result
     }
     let spec = TableSpec {
         name: req.name,
-        ownership: TableOwnership::default(),
+        ownership: TableOwnership::user(namespace),
         key_schema: KeySchema {
             partition_key: to_key(req.partition_key)?,
             sort_key: req.sort_key.map(to_key).transpose()?,

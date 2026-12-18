@@ -279,7 +279,7 @@ pub enum TableOwnership {
 impl From<TableOwnership> for contract::TableOwnership {
     fn from(value: TableOwnership) -> Self {
         match value {
-            TableOwnership::User => Self::User,
+            TableOwnership::User => Self::user("root"),
             TableOwnership::PlatformManaged { service } => Self::PlatformManaged {
                 service: service.into(),
             },
@@ -290,7 +290,7 @@ impl From<TableOwnership> for contract::TableOwnership {
 impl From<contract::TableOwnership> for TableOwnership {
     fn from(value: contract::TableOwnership) -> Self {
         match value {
-            contract::TableOwnership::User => Self::User,
+            contract::TableOwnership::User { .. } => Self::User,
             contract::TableOwnership::PlatformManaged { service } => Self::PlatformManaged {
                 service: service.into(),
             },
@@ -337,6 +337,18 @@ resource!(TableSpec, "DeletionPolicy::default", {
 
 /// Bind the map key when converting a stack table into the contract's named table.
 pub struct NamedTableSpec(pub String, pub TableSpec);
+
+impl NamedTableSpec {
+    /// Convert a stack table blueprint into a contract [`TableSpec`] bound to an explicit
+    /// deployment target `namespace`.
+    pub fn into_contract_in_namespace(self, namespace: impl Into<String>) -> contract::TableSpec {
+        let mut spec = contract::TableSpec::from(self);
+        if !spec.is_platform_managed() {
+            spec.ownership = contract::TableOwnership::user(namespace);
+        }
+        spec
+    }
+}
 
 impl From<NamedTableSpec> for contract::TableSpec {
     /// The logical map key supplies the effective name when no override exists.

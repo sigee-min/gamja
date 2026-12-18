@@ -35,7 +35,7 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         max_item_bytes: None,
         validate_items: no_item_size_check,
         leading_keys: leading_keys::no_leading_keys,
-        dispatch: |ctx, body| handle_create_table(body, ctx.control),
+        dispatch: |ctx, body| handle_create_table(body, ctx.control, ctx.caller_namespace),
     },
     TableOpSpec {
         op: TargetOp::DescribeTable,
@@ -46,7 +46,7 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         max_item_bytes: None,
         validate_items: no_item_size_check,
         leading_keys: leading_keys::no_leading_keys,
-        dispatch: |ctx, body| handle_describe_table(body, ctx.control),
+        dispatch: |ctx, body| handle_describe_table(body, ctx.control, ctx.executor),
     },
     TableOpSpec {
         op: TargetOp::ListTables,
@@ -68,7 +68,7 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         max_item_bytes: None,
         validate_items: no_item_size_check,
         leading_keys: leading_keys::no_leading_keys,
-        dispatch: |ctx, body| handle_delete_table(body, ctx.control, ctx.admission),
+        dispatch: |ctx, body| handle_delete_table(body, ctx.control, ctx.executor, ctx.admission),
     },
     TableOpSpec {
         op: TargetOp::PutItem,
@@ -273,7 +273,7 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         max_item_bytes: None,
         validate_items: no_item_size_check,
         leading_keys: leading_keys::no_leading_keys,
-        dispatch: |ctx, body| handle_update_table(body, ctx.control),
+        dispatch: |ctx, body| handle_update_table(body, ctx.control, ctx.executor),
     },
     TableOpSpec {
         op: TargetOp::ListStreams,

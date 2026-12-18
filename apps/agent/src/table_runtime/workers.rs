@@ -418,7 +418,7 @@ mod tests {
         TableSchema {
             id: tid,
             name: format!("gsi-worker-{}", tid.0),
-            ownership: contracts::table::TableOwnership::default(),
+            ownership: contracts::table::TableOwnership::user("root"),
             key_schema: KeySchema {
                 partition_key: KeyAttribute {
                     name: "pk".into(),
@@ -616,7 +616,7 @@ mod tests {
         let make_stream_schema = |tid: TableId, name: &str| TableSchema {
             id: tid,
             name: name.into(),
-            ownership: contracts::table::TableOwnership::default(),
+            ownership: contracts::table::TableOwnership::user("root"),
             key_schema: KeySchema {
                 partition_key: KeyAttribute {
                     name: "pk".into(),

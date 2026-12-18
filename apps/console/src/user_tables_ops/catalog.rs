@@ -21,13 +21,14 @@ pub fn list_all_tables(
 pub fn create_user_table(
     controller: Option<&ControllerClient>,
     req: CreateUserTableRequest,
+    namespace: &str,
 ) -> ApiResult<TableOverviewView> {
     let ctrl = controller.ok_or_else(|| {
         UserApiError::Core(Error::ResourceExhausted(
             "gamja-controller unavailable for table creation".into(),
         ))
     })?;
-    let spec = build_spec_from_req(req)?;
+    let spec = build_spec_from_req(req, namespace)?;
     let reply = ctrl.create_table(&CreateTableRequest {
         spec,
         initial_partitions: 1,

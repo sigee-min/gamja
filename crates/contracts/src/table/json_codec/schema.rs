@@ -132,8 +132,13 @@ pub fn decode_stream_specification(value: &Value, now_ms: u64) -> Result<StreamS
     Ok(stream)
 }
 
-/// Parse DynamoDB JSON 1.0 `CreateTable` payload into an id-less `(TableSpec, initial_partitions)`.
-pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSpec, usize)> {
+/// Parse DynamoDB JSON 1.0 `CreateTable` payload into an id-less `(TableSpec, initial_partitions)`
+/// bound to an explicit verified `ownership`.
+pub fn decode_create_table(
+    val: &Value,
+    now_ms: u64,
+    ownership: TableOwnership,
+) -> Result<(TableSpec, usize)> {
     let obj = req_obj(val, "CreateTable request")?;
     let table_name = req_str(obj, &["TableName"], "CreateTable")?;
     TableName::validate_str(table_name)?;
@@ -155,6 +160,7 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSpec, usize
     let spec = decode_definition(
         obj,
         table_name,
+        ownership,
         now_ms,
         super::super::allocate_table_incarnation(),
         ttl,
@@ -167,7 +173,7 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSpec, usize
 }
 
 /// Decode spec-owned fields without allocating a new incarnation on a read.
-pub fn decode_table_description(val: &Value) -> Result<TableSpec> {
+pub fn decode_table_description(val: &Value, ownership: TableOwnership) -> Result<TableSpec> {
     let invalid = || Error::InvalidArgument("incomplete TableDescription".into());
     let obj = val.as_object().ok_or_else(invalid)?;
     let name = val["TableName"].as_str().ok_or_else(invalid)?;
@@ -187,12 +193,13 @@ pub fn decode_table_description(val: &Value) -> Result<TableSpec> {
             })
         })
         .transpose()?;
-    decode_definition(obj, name, 0, 0, ttl)
+    decode_definition(obj, name, ownership, 0, 0, ttl)
 }
 
 fn decode_definition(
     obj: &Map<String, Value>,
     table_name: &str,
+    ownership: TableOwnership,
     now_ms: u64,
     incarnation: u64,
     ttl: Option<TtlSpec>,
@@ -248,7 +255,7 @@ fn decode_definition(
     };
     let spec = TableSpec {
         name: table_name.to_owned(),
-        ownership: TableOwnership::default(),
+        ownership,
         key_schema,
         lsis,
         gsis,
@@ -573,15 +580,20 @@ pub fn encode_table_description(
     desc["TableStatus"] = json!(status);
     desc["CreationDateTime"] = json!((schema.created_at_ms as f64) / 1000.0);
     desc["PartitionCount"] = json!(partition_count);
+    let table_arn = schema.table_arn(region).map(|arn| arn.to_aws_arn());
+    if let Some(arn) = &table_arn {
+        desc["TableArn"] = json!(arn);
+    }
     if let Some(stream) = &schema.stream_specification {
         let mut spec = json!({ "StreamEnabled": stream.enabled });
         if let Some(view_type) = stream.view_type {
             spec["StreamViewType"] = json!(view_type);
         }
         desc["StreamSpecification"] = spec;
-        if stream.enabled {
+        if stream.enabled
+            && let Some(arn) = &table_arn
+        {
             let label = stream.label();
-            let arn = crate::authz::Arn::table(region, "root", &schema.name).to_aws_arn();
             desc["LatestStreamArn"] = json!(format!("{arn}/stream/{label}"));
             desc["LatestStreamLabel"] = json!(label);
         }

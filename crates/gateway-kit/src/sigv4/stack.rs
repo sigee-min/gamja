@@ -16,7 +16,7 @@ impl GatewaySigV4Authorizer {
         &self,
         request: SigV4Request<'_>,
         mut check: AuthzRequest<'_>,
-        effect: Effect,
+        mut effect: Effect,
     ) -> model::Result<Vec<u8>> {
         if let Effect::CreateQueue { tags, .. } = &effect {
             check.request_tags = tags;
@@ -25,6 +25,9 @@ impl GatewaySigV4Authorizer {
             .authorize_stack(request, check, |_, _| async { Ok(None) })
             .await?
             .into_evaluation();
+        if let Effect::CreateTable { spec, .. } = &mut effect {
+            spec.ownership = contracts::table::TableOwnership::user(evaluation.account.clone());
+        }
         let reply = self
             .stack_pool
             .as_ref()

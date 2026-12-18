@@ -212,6 +212,17 @@ impl TableSchema {
         buf.extend_from_slice(self.name.as_bytes());
         buf.extend_from_slice(&self.incarnation.to_be_bytes());
         buf.extend_from_slice(&self.created_at_ms.to_be_bytes());
+        match &self.ownership {
+            TableOwnership::User { namespace } => {
+                buf.push(0u8);
+                buf.extend_from_slice(&(namespace.len() as u64).to_be_bytes());
+                buf.extend_from_slice(namespace.as_bytes());
+            }
+            TableOwnership::PlatformManaged { service } => {
+                buf.push(1u8);
+                buf.push(service.to_tag());
+            }
+        }
         let pk = &self.key_schema.partition_key;
         buf.extend_from_slice(&(pk.name.len() as u64).to_be_bytes());
         buf.extend_from_slice(pk.name.as_bytes());
@@ -272,11 +283,24 @@ impl TableSchema {
         !self.is_platform_managed() && !self.gsis.is_empty()
     }
 
+    /// Returns the owning IAM namespace when `User`, or `None` when `PlatformManaged`.
+    #[inline]
+    pub fn user_namespace(&self) -> Option<&str> {
+        self.ownership.user_namespace()
+    }
+
+    /// Returns the canonical table ARN (`arn:gamja:table:<region>:<namespace>:table/<name>`)
+    /// when `User`, or `None` when `PlatformManaged`.
+    pub fn table_arn(&self, region: &str) -> Option<crate::authz::Arn> {
+        self.user_namespace()
+            .map(|ns| crate::authz::Arn::table(region, ns, &self.name))
+    }
+
     /// Returns the owning [`PlatformService`] when `PlatformManaged`, or `None` for user tables.
     #[inline]
     pub const fn platform_service(&self) -> Option<PlatformService> {
         match self.ownership {
-            TableOwnership::User => None,
+            TableOwnership::User { .. } => None,
             TableOwnership::PlatformManaged { service } => Some(service),
         }
     }
@@ -286,7 +310,7 @@ impl TableSchema {
     #[inline]
     pub const fn max_item_bytes(&self) -> usize {
         match self.ownership {
-            TableOwnership::User => MAX_ITEM_BYTES,
+            TableOwnership::User { .. } => MAX_ITEM_BYTES,
             TableOwnership::PlatformManaged { .. } => MAX_PLATFORM_ITEM_BYTES,
         }
     }
@@ -348,7 +372,7 @@ impl TableSchema {
     pub fn validate(&self) -> Result<()> {
         self.id.validate()?;
         TableName::validate_str(&self.name)?;
-        validate_ownership_and_throughput(self.ownership, &self.name, self.throughput)?;
+        validate_ownership_and_throughput(&self.ownership, &self.name, self.throughput)?;
         if let Some(stream) = &self.stream_specification {
             stream.validate()?;
             if self.is_platform_managed() {

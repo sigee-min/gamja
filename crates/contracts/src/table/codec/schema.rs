@@ -276,10 +276,34 @@ wire_enum!(Projection, "unknown projection tag" {
     1 => KeysOnly,
     2 => Include(attrs: vec_str(MAX_PROJECTION_ATTRS, 255)),
 });
-wire_enum!(TableOwnership, "unknown table ownership tag" {
-    0 => User,
-    1 => PlatformManaged { service },
-});
+impl WireCodec for TableOwnership {
+    fn wire_encode<B: WireSink>(&self, w: &mut Writer<'_, B>) -> Result<()> {
+        match self {
+            Self::User { namespace } => {
+                crate::authz::validate_namespace(namespace)?;
+                w.u8(0);
+                w.str(namespace)
+            }
+            Self::PlatformManaged { service } => {
+                w.u8(1);
+                service.wire_encode(w)
+            }
+        }
+    }
+    fn wire_decode(r: &mut Reader<'_>) -> Result<Self> {
+        match r.u8()? {
+            0 => {
+                let namespace = r.str(63)?;
+                crate::authz::validate_namespace(&namespace)?;
+                Ok(Self::User { namespace })
+            }
+            1 => Ok(Self::PlatformManaged {
+                service: PlatformService::wire_decode(r)?,
+            }),
+            _ => Err(Error::corruption("unknown table ownership tag")),
+        }
+    }
+}
 wire_enum!(SparseMetric, "unknown sparse metric tag" {
     0 => Bm25 { k1_millis, b_millis },
     1 => DotProduct,

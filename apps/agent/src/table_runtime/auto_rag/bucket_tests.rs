@@ -295,7 +295,7 @@ fn plain_table_schema(id: TableId, name: &str) -> TableSchema {
         throughput: Default::default(),
         created_at_ms: 1,
         incarnation: 1,
-        ownership: Default::default(),
+        ownership: contracts::table::TableOwnership::user("root"),
     }
     .into_schema(id);
     s.incarnation = 1;

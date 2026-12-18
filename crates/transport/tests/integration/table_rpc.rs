@@ -26,7 +26,7 @@ fn schema(id: TableId, name: &str) -> TableSchema {
     TableSchema {
         id,
         name: name.into(),
-        ownership: contracts::table::TableOwnership::default(),
+        ownership: contracts::table::TableOwnership::user("root"),
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: "pk".into(),
@@ -371,6 +371,39 @@ impl TableSplitPort for TableRpcBoundary {
 
 #[test]
 fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
+    // Reject legacy ownerless records (binary wire and JSON) and invalid namespaces on decode/validate.
+    let mut acme_schema = schema(TableId(99), "owned_orders");
+    acme_schema.ownership = TableOwnership::user("acme");
+    let encoded = encode_table_schema(&acme_schema)?;
+    let decoded = decode_table_schema(&encoded)?;
+    assert_eq!(decoded.ownership, TableOwnership::user("acme"));
+    let ns_needle = [0u8, 0, 0, 0, 4, b'a', b'c', b'm', b'e'];
+    let ns_pos = encoded
+        .windows(ns_needle.len())
+        .position(|w| w == ns_needle)
+        .expect("encoded TableSchema contains User ownership tag + namespace");
+    let mut legacy_ownerless_wire = Vec::with_capacity(encoded.len() - 8);
+    legacy_ownerless_wire.extend_from_slice(&encoded[..=ns_pos]);
+    legacy_ownerless_wire.extend_from_slice(&encoded[ns_pos + ns_needle.len()..]);
+    assert!(
+        decode_table_schema(&legacy_ownerless_wire).is_err(),
+        "legacy ownerless binary TableSchema must be rejected on decode"
+    );
+    let mut legacy_json = serde_json::to_value(&acme_schema).unwrap();
+    legacy_json["ownership"] = serde_json::json!("User");
+    assert!(
+        serde_json::from_value::<TableSchema>(legacy_json.clone()).is_err(),
+        "legacy ownerless JSON TableSchema must be rejected on decode"
+    );
+    legacy_json.as_object_mut().unwrap().remove("ownership");
+    assert!(
+        serde_json::from_value::<TableSchema>(legacy_json).is_err(),
+        "missing ownership JSON TableSchema must be rejected on decode"
+    );
+    let mut bad_ns = acme_schema.clone();
+    bad_ns.ownership = TableOwnership::user("BAD_NS");
+    assert!(encode_table_schema(&bad_ns).is_err());
+
     let certs = TestCerts::new("table-rpc-test")?;
     let (srv_c, gw_c, ctrl_c, con_c, csi_c) = (
         certs.issue(PeerRole::Agent, "a1")?,

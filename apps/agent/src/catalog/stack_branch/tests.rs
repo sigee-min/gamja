@@ -256,7 +256,7 @@ impl K4Fixture {
         self.table_router
             .create_table(&TableSpec {
                 name: name.to_owned(),
-                ownership: Default::default(),
+                ownership: contracts::table::TableOwnership::user("root"),
                 key_schema: KeySchema {
                     partition_key: KeyAttribute {
                         name: "pk".into(),
@@ -293,7 +293,7 @@ impl K4Fixture {
     fn vector_spec(name: &str) -> TableSpec {
         TableSpec {
             name: name.to_owned(),
-            ownership: Default::default(),
+            ownership: contracts::table::TableOwnership::user("root"),
             key_schema: KeySchema {
                 partition_key: KeyAttribute {
                     name: "pk".into(),

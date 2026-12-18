@@ -20,7 +20,6 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct TableSpec {
     pub name: String,
-    #[serde(default)]
     pub ownership: TableOwnership,
     pub key_schema: KeySchema,
     #[serde(default)]
@@ -77,6 +76,10 @@ impl TableSpec {
 
     pub fn is_platform_managed(&self) -> bool {
         matches!(self.ownership, TableOwnership::PlatformManaged { .. })
+    }
+
+    pub fn user_namespace(&self) -> Option<&str> {
+        self.ownership.user_namespace()
     }
 }
 

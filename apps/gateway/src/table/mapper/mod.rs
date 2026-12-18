@@ -35,10 +35,6 @@ use transport::{
 /// Control-plane table catalog port (delegating to `ControllerClient` in production).
 pub trait TableControlPlane: Send + Sync {
     fn region(&self) -> &str;
-    /// Owning IAM namespace for `table_name` (defaults to `"root"`).
-    fn stream_namespace(&self, _table_name: &str) -> &str {
-        "root"
-    }
     fn update_table_schema(
         &self,
         table_name: &str,
@@ -87,6 +83,7 @@ pub struct DispatchContext<'a> {
     pub admission: &'a TableAdmissionController,
     pub streams: Option<&'a StreamDispatchContext<'a>>,
     pub branch_ctx: Option<&'a TableBranchContext>,
+    pub caller_namespace: &'a str,
 }
 
 /// Canonical operation identifier for DynamoDB JSON 1.0 and GamjaVector targets.
@@ -250,12 +247,32 @@ pub fn dispatch_target_with_context(
     spec.execute(ctx, body)
 }
 
+fn verify_pinned_target_matches(
+    pinned: &TableSchema,
+    live: &TableSchema,
+) -> Result<(), DynamoError> {
+    if live.id != pinned.id
+        || live.incarnation != pinned.incarnation
+        || live.ownership != pinned.ownership
+    {
+        return Err(DynamoError::access_denied(
+            "table target changed after authorization",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn handle_create_table(
     body: &Value,
     control: &dyn TableControlPlane,
+    caller_namespace: &str,
 ) -> Result<Value, DynamoError> {
     let now_ms = model::time::now_ms();
-    let (spec, initial_partitions) = decode_create_table(body, now_ms)?;
+    let (spec, initial_partitions) = decode_create_table(
+        body,
+        now_ms,
+        contracts::table::TableOwnership::user(caller_namespace),
+    )?;
     let req = CreateTableRequest {
         spec,
         initial_partitions,
@@ -269,8 +286,12 @@ pub(super) fn handle_create_table(
 pub(super) fn handle_update_table(
     body: &Value,
     control: &dyn TableControlPlane,
+    executor: &dyn PartitionExecutor,
 ) -> Result<Value, DynamoError> {
     let (name, update) = decode_update_table(body)?;
+    let pinned = executor.resolve_schema(name)?;
+    let current = control.describe_table(name)?;
+    verify_pinned_target_matches(&pinned, &current.schema)?;
     let reply = control.update_table_schema(name, &update)?;
     Ok(
         serde_json::json!({ "TableDescription": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE", control.region()) }),
@@ -310,6 +331,7 @@ pub(crate) fn decode_update_table(
 pub(super) fn handle_describe_table(
     body: &Value,
     control: &dyn TableControlPlane,
+    executor: &dyn PartitionExecutor,
 ) -> Result<Value, DynamoError> {
     let name = require_table_name(body)?;
     if contracts::table::is_platform_table_name(name) {
@@ -317,12 +339,14 @@ pub(super) fn handle_describe_table(
             "access to platform-managed table '{name}' is forbidden"
         )));
     }
+    let pinned = executor.resolve_schema(name)?;
     let reply = control.describe_table(name)?;
     if reply.schema.is_platform_managed() {
         return Err(DynamoError::access_denied(format!(
             "access to platform-managed table '{name}' is forbidden"
         )));
     }
+    verify_pinned_target_matches(&pinned, &reply.schema)?;
     Ok(serde_json::json!({
         "GamjaIncarnation":reply.schema.physical_identity(), "GamjaRevision":reply.schema.schema_version,
         "Table": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE", control.region())
@@ -361,6 +385,7 @@ pub(super) fn handle_list_tables(
 pub(super) fn handle_delete_table(
     body: &Value,
     control: &dyn TableControlPlane,
+    executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
     let name = require_table_name(body)?;
@@ -369,6 +394,9 @@ pub(super) fn handle_delete_table(
             "access to platform-managed table '{name}' is forbidden"
         )));
     }
+    let pinned = executor.resolve_schema(name)?;
+    let current = control.describe_table(name)?;
+    verify_pinned_target_matches(&pinned, &current.schema)?;
     let reply = control.delete_table(name)?;
     admission.invalidate(reply.table_id);
     Ok(serde_json::json!({

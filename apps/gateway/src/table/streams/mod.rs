@@ -301,7 +301,9 @@ pub fn handle_list_streams(
         if schema.stream_specification.is_none() {
             continue;
         }
-        let table_ns = control.stream_namespace(&schema.name);
+        let Some(table_ns) = schema.user_namespace() else {
+            continue;
+        };
         if table_ns != streams_ctx.caller_namespace {
             continue;
         }
@@ -385,7 +387,7 @@ pub fn handle_describe_stream(
 
     let reply = control.describe_table(&parsed.table_name)?;
     let schema = &reply.schema;
-    if control.stream_namespace(&schema.name) != parsed.namespace {
+    if schema.user_namespace() != Some(parsed.namespace.as_str()) {
         return Err(DynamoError::access_denied(
             "cross-namespace stream access is forbidden",
         ));

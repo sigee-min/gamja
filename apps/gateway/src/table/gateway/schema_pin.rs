@@ -17,8 +17,13 @@ use contracts::table::{
 use parking_lot::Mutex;
 use std::{collections::BTreeMap, sync::Arc};
 
+enum PinnedTarget {
+    Present(Arc<TableSchema>),
+    Absent,
+}
+
 struct PinnedEntry {
-    schema: Arc<TableSchema>,
+    target: PinnedTarget,
     authz_locked: bool,
 }
 
@@ -46,7 +51,12 @@ impl PinnedSchemaExecutor {
         self.pinned
             .lock()
             .values()
-            .map(|e| (e.schema.id, e.schema.incarnation_fingerprint()))
+            .filter_map(|e| match &e.target {
+                PinnedTarget::Present(schema) => {
+                    Some((schema.id, schema.incarnation_fingerprint()))
+                }
+                PinnedTarget::Absent => None,
+            })
             .collect()
     }
 
@@ -92,18 +102,28 @@ impl PartitionExecutor for PinnedSchemaExecutor {
         table_name: &str,
     ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
         if let Some(entry) = self.pinned.lock().get(table_name) {
-            return Ok(Arc::clone(&entry.schema));
+            return match &entry.target {
+                PinnedTarget::Present(schema) => Ok(Arc::clone(schema)),
+                PinnedTarget::Absent => Err(DynamoError::not_found(format!(
+                    "table '{table_name}' not found"
+                ))),
+            };
         }
         let schema = self.inner.resolve_schema(table_name)?;
         let mut pinned = self.pinned.lock();
         if let Some(entry) = pinned.get(table_name) {
-            return Ok(Arc::clone(&entry.schema));
+            return match &entry.target {
+                PinnedTarget::Present(existing) => Ok(Arc::clone(existing)),
+                PinnedTarget::Absent => Err(DynamoError::not_found(format!(
+                    "table '{table_name}' not found"
+                ))),
+            };
         }
         if pinned.len() < self.max_entries {
             pinned.insert(
                 table_name.to_owned(),
                 PinnedEntry {
-                    schema: Arc::clone(&schema),
+                    target: PinnedTarget::Present(Arc::clone(&schema)),
                     authz_locked: false,
                 },
             );
@@ -117,8 +137,11 @@ impl PartitionExecutor for PinnedSchemaExecutor {
     ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
         {
             let pinned = self.pinned.lock();
-            if let Some(entry) = pinned.values().find(|e| e.schema.id == table_id) {
-                return Ok(Arc::clone(&entry.schema));
+            if let Some(schema) = pinned.values().find_map(|e| match &e.target {
+                PinnedTarget::Present(s) if s.id == table_id => Some(s),
+                _ => None,
+            }) {
+                return Ok(Arc::clone(schema));
             }
         }
         self.inner.resolve_schema_by_id(table_id)
@@ -191,11 +214,29 @@ impl PartitionExecutor for PinnedSchemaExecutor {
         table_name: &str,
         ctx: &TableBranchContext,
     ) -> Result<Arc<TableSchema>, DynamoError> {
+        let locked_target = self.pinned.lock().get(table_name).and_then(|entry| {
+            entry.authz_locked.then(|| match &entry.target {
+                PinnedTarget::Present(schema) => PinnedTarget::Present(Arc::clone(schema)),
+                PinnedTarget::Absent => PinnedTarget::Absent,
+            })
+        });
+        if matches!(locked_target, Some(PinnedTarget::Absent)) {
+            return Err(DynamoError::not_found(format!(
+                "table '{table_name}' not found"
+            )));
+        }
         let key = (ctx.branch_name.clone(), ctx.as_of_ms, table_name.to_owned());
         if let Some(schema) = self.pinned_branch.lock().get(&key).cloned() {
             return Ok(schema);
         }
         let schema = self.inner.resolve_branch_schema(table_name, ctx)?;
+        if let Some(PinnedTarget::Present(locked)) = locked_target
+            && schema.ownership != locked.ownership
+        {
+            return Err(DynamoError::access_denied(
+                "table owner changed after authorization",
+            ));
+        }
         let mut pinned = self.pinned_branch.lock();
         if let Some(existing) = pinned.get(&key) {
             return Ok(Arc::clone(existing));
@@ -220,21 +261,26 @@ impl PartitionExecutor for PinnedSchemaExecutor {
         let mut pinned = self.pinned.lock();
         if let Some(entry) = pinned.get_mut(table_name) {
             if entry.authz_locked {
-                if fresh.key_schema.partition_key == entry.schema.key_schema.partition_key {
-                    entry.schema = Arc::clone(&fresh);
+                if let PinnedTarget::Present(existing) = &entry.target
+                    && fresh.ownership == existing.ownership
+                    && fresh.id == existing.id
+                    && fresh.incarnation == existing.incarnation
+                    && fresh.key_schema.partition_key == existing.key_schema.partition_key
+                {
+                    entry.target = PinnedTarget::Present(Arc::clone(&fresh));
                     return Ok(Some(fresh));
                 }
-                // Fail closed: partition key name or scalar kind changed after LeadingKeys authz.
+                // Fail closed: owner, table id, incarnation, or partition key changed after authz.
                 return Ok(None);
             }
-            entry.schema = Arc::clone(&fresh);
+            entry.target = PinnedTarget::Present(Arc::clone(&fresh));
             return Ok(Some(fresh));
         }
         if pinned.len() < self.max_entries {
             pinned.insert(
                 table_name.to_owned(),
                 PinnedEntry {
-                    schema: Arc::clone(&fresh),
+                    target: PinnedTarget::Present(Arc::clone(&fresh)),
                     authz_locked: false,
                 },
             );
@@ -245,13 +291,29 @@ impl PartitionExecutor for PinnedSchemaExecutor {
     fn lock_authz_schema(&self, table_name: &str, schema: Arc<TableSchema>) {
         let mut pinned = self.pinned.lock();
         if let Some(entry) = pinned.get_mut(table_name) {
-            entry.schema = schema;
+            entry.target = PinnedTarget::Present(schema);
             entry.authz_locked = true;
         } else if pinned.len() < self.max_entries {
             pinned.insert(
                 table_name.to_owned(),
                 PinnedEntry {
-                    schema,
+                    target: PinnedTarget::Present(schema),
+                    authz_locked: true,
+                },
+            );
+        }
+    }
+
+    fn lock_authz_absent(&self, table_name: &str) {
+        let mut pinned = self.pinned.lock();
+        if let Some(entry) = pinned.get_mut(table_name) {
+            entry.target = PinnedTarget::Absent;
+            entry.authz_locked = true;
+        } else if pinned.len() < self.max_entries {
+            pinned.insert(
+                table_name.to_owned(),
+                PinnedEntry {
+                    target: PinnedTarget::Absent,
                     authz_locked: true,
                 },
             );
