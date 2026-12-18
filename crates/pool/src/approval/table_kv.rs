@@ -329,6 +329,15 @@ fn apply_ops_to_store(
     } else if count == 0 {
         return store.generation().map(Some);
     }
+    #[cfg(test)]
+    if matches!(mode, ApplyMode::Approved(_))
+        && page_budget_tests::FORCE_PROJECTION_BUDGET_TRIP.replace(false)
+    {
+        return Err(Error::backend(AppendedPageBudgetExceeded {
+            pages_needed: REPLICATED_PAGE_LIMIT + 1,
+            limit: REPLICATED_PAGE_LIMIT,
+        }));
+    }
     let timeout = Duration::from_secs(10);
     let applied = if needs_cow {
         // Object HEAD is projected before its metadata. A later fork must not
@@ -595,3 +604,6 @@ pub(crate) fn checkpoint<'store>(
     // TKV1 batches were atomically projected onto `store` in `project` / `recover`.
     Ok((tx, true))
 }
+
+#[cfg(test)]
+mod page_budget_tests;

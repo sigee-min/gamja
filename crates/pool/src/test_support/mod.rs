@@ -5,9 +5,24 @@ use crate::{Pool, block::NativeBlockShard};
 use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{
     block::{Access, Attachment, VolumeId},
+    replication::{ReplicaGroupId, ReplicaId},
     routing::{OwnerEpoch, ShardId},
 };
 use model::{DatasetId, Error, Result};
+use std::path::{Path, PathBuf};
+use volume::Limits;
+
+pub(crate) fn id16(n: u8) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[15] = n;
+    b
+}
+pub(crate) fn rep_id(n: u8) -> ReplicaId {
+    ReplicaId(id16(n))
+}
+pub(crate) fn grp_id(n: u8) -> ReplicaGroupId {
+    ReplicaGroupId(id16(n))
+}
 
 pub(crate) fn pattern_bytes(len: usize, seed: u64) -> Vec<u8> {
     let mut x = seed.max(1);
@@ -19,6 +34,12 @@ pub(crate) fn pattern_bytes(len: usize, seed: u64) -> Vec<u8> {
             x as u8
         })
         .collect()
+}
+
+pub(crate) fn create_image(dir: &Path, name: &str, bytes: u64, limits: Limits) -> Result<PathBuf> {
+    let path = dir.join(name);
+    drop(Pool::create_image(&path, bytes, limits)?);
+    Ok(path)
 }
 
 pub(crate) fn setup_block_vol(

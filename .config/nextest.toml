@@ -325,9 +325,7 @@ default-filter = """
 | (binary_id(=pool) & test(/^block::approval::tests::/))
 | (binary_id(=pool) & test(/^block::migration::tests::/))
 | (binary_id(=pool) & test(/^block::tests::/))
-| (binary_id(=pool) & test(/^block::tier::tests::/))
 | (binary_id(=pool) & test(/^owner::files_approval::tests::/))
 | (binary_id(=rdb::integration) & test(/^wave18c_k4_harness::manual::/))
-| (binary_id(=table) & test(/^engine::branch_search::tests::/))
 | (binary_id(=transport::integration) & test(/^block_import::/))
 """
