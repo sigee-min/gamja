@@ -1315,3 +1315,86 @@ mod durability {
         pair.shutdown()
     }
 }
+
+#[test]
+fn cold_local_name_lookup_propagates_generation_decode_failure_without_caching() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (router, writer_router, _) = open_k4_router(dir.path())?;
+    let spec = TableSpec {
+        name: "gen_read_failure_table".into(),
+        ownership: contracts::table::TableOwnership::User,
+        key_schema: contracts::table::KeySchema {
+            partition_key: contracts::table::KeyAttribute {
+                name: "pk".into(),
+                kind: contracts::table::AttributeType::String,
+            },
+            sort_key: None,
+        },
+        lsis: Vec::new(),
+        gsis: Vec::new(),
+        vector_indexes: Vec::new(),
+        sparse_indexes: Vec::new(),
+        payload_indexes: Vec::new(),
+        multi_vector_indexes: Vec::new(),
+        ttl: None,
+        throughput: contracts::table::ProvisionedThroughput::default(),
+        created_at_ms: 1_700_000_000_000,
+        incarnation: 0,
+        stream_specification: None,
+    };
+    let schema = writer_router.create_table(&spec)?;
+    let name = TableName::parse(&schema.name)?;
+
+    let fabric = Arc::new(replication::slab::SlabFabric::open_embedded_image(
+        dir.path().join("cold-slabs.img"),
+        volume::block_container::MIN_CONTAINER_CAPACITY,
+        None,
+    )?);
+    let cold_router = MicroStoreTableRouter::new(
+        Arc::clone(&router),
+        TableRuntimeConfig::default(),
+        fabric as Arc<dyn SlabPort>,
+        None,
+    );
+
+    // Keep the schema readable while injecting a malformed generation record.
+    let shard = router.shard_for_key_healthy(&schema.id.0.to_be_bytes())?;
+    let store = shard.engine_composition_store().0;
+    let mut suffix = Vec::with_capacity(26);
+    suffix.extend_from_slice(b"table_generations/");
+    suffix.extend_from_slice(&schema.id.get().to_be_bytes());
+    let gen_key = table::keys::global_meta_key(&suffix)?;
+    {
+        let mut tx = store.begin_write()?;
+        tx.put(&gen_key, b"corrupt-generation")?;
+        tx.commit()?;
+    }
+
+    assert_eq!(cold_router.get_table_schema(schema.id)?, schema);
+    assert!(matches!(
+        cold_router.get_table_schema_by_name(&name),
+        Err(Error::Corruption(_))
+    ));
+    // Repeating the lookup while still corrupted must still fail; a cached name_index entry
+    // would skip generation ranking and return Ok(schema).
+    assert!(matches!(
+        cold_router.get_table_schema_by_name(&name),
+        Err(Error::Corruption(_))
+    ));
+
+    // Repair the generation record and repeat on the same router without clearing the cache.
+    let valid_gen = contracts::table::TableGeneration {
+        n: 1,
+        provider_fingerprint: "repaired".into(),
+        activated_at_ms: Some(1_700_000_000_000),
+    }
+    .encode()?;
+    {
+        let mut tx = store.begin_write()?;
+        tx.put(&gen_key, &valid_gen)?;
+        tx.commit()?;
+    }
+
+    assert_eq!(cold_router.get_table_schema_by_name(&name)?, schema);
+    Ok(())
+}

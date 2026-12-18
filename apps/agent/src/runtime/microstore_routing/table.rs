@@ -446,9 +446,7 @@ impl MicroStoreTableRouter {
                 Ok(schema) => {
                     let gen_n = eng
                         .engine()
-                        .get_table_generation(schema.id)
-                        .ok()
-                        .flatten()
+                        .get_table_generation(schema.id)?
                         .map_or(0, |g| g.n);
                     let replace = match &best {
                         None => true,
