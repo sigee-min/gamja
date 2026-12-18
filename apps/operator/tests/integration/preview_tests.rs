@@ -1103,7 +1103,7 @@ async fn handle_ddb_http(
                 }
                 let spec = TableSpec {
                     name: name.to_owned(),
-                    ownership: TableOwnership::User,
+                    ownership: TableOwnership::user(ACCOUNT),
                     key_schema: KeySchema {
                         partition_key: pk.expect("HASH key"),
                         sort_key: sk,
