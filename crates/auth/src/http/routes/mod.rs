@@ -59,9 +59,9 @@ impl Authority {
                 self.handle_get_denial(request_id, ctx.cookie).await
             }
             (_, p) if p.starts_with("/auth/v1/authz/") => {
-                self.handle_authz_route(
+                Box::pin(self.handle_authz_route(
                     ctx.method, ctx.path, ctx.query, ctx.cookie, ctx.csrf, request,
-                )
+                ))
                 .await
             }
             _ => Err(Error::NotFound),
