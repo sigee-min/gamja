@@ -100,6 +100,656 @@ pub(crate) fn graph(text: &str) -> ResourceGraph {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_root_table_sigv4_namespace_binding() -> TestResult {
+    use auth::authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput};
+    use serde_json::{Value, json};
+    use stack::{
+        lower::{MainTarget, lower},
+        spec::{parse_toml, validate},
+    };
+
+    const ACME_TABLE: &str = "acme-items";
+    const ACME_SPEC: &str = r#"apiVersion = "stack.gamja.io/v1alpha1"
+name = "acme-app"
+[tables.items]
+name = "acme-items"
+deletionPolicy = "delete"
+partitionKey = { name = "pk", type = "S" }
+stream = "newAndOldImages"
+"#;
+
+    let start = now_ms() / 1000 * 1000 - DEFAULT_LEASE_TTL.as_secs() * 1000;
+    let gateway_clock = Arc::new(FixtureTime::new(start));
+    let storage_clock = Arc::new(FixtureTime::new(start));
+    let dir = tempfile::tempdir()?;
+    let (ctrl, ca_root, seed) = cluster::controller(&dir)?;
+    let pki = LeafIssuer::new(dir.path(), &ca_root, 300);
+    let bind: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
+    let pki_agent = pki.write_leaf(PeerRole::Agent, "agent-1")?;
+    let pki_gw = pki.write_leaf(PeerRole::GatewayTable, "gw-table-1")?;
+    let pki_s3 = pki.write_leaf(PeerRole::GatewayS3, "gw-s3-1")?;
+    let origin = "http://127.0.0.1:9000";
+    let password = "Driver-Test-Admin-Password-1234!";
+
+    let start_agent = |clock: Arc<FixtureTime>| -> TestResult<gamja_agent::AgentNode> {
+        let mut cfg = replicated_pair::k4_agent_cfg(
+            "agent-1",
+            "rack-a",
+            &dir.path().join("data"),
+            bind,
+            false,
+            32,
+        );
+        cfg.security.tls_dir = None;
+        cfg.cluster = Some(toml::from_str(&format!(
+            "controller_seeds=[{seed:?}]\npki_dir={pki_agent:?}"
+        ))?);
+        Ok(gamja_agent::AgentNode::start_with_clock(cfg, clock)?)
+    };
+
+    let mut agent = start_agent(storage_clock.clone())?;
+    let mut agent_addr = agent.rpc_addr();
+    let (cert, key) = pki.material(PeerRole::Controller, "ctrl-1")?;
+    let controller = transport::DirectPeerPool::new_mtls(pki.ca_bytes(), &cert, &key)?;
+    let platform = PlatformTableClient::from_unified(Arc::new(
+        controller
+            .table_client(agent_addr, Duration::from_secs(30))?
+            .with_platform(),
+    ));
+    ensure_auth_tables(&platform)?;
+    platform.ensure_tables(&[contracts::table::platform_specs::tx_decisions_spec()])?;
+    let mut auth_cfg = auth::Config::new(origin)?;
+    auth_cfg.network.allow_insecure_loopback = true;
+    auth_cfg.providers.bootstrap_admin_password = Some(password.to_owned().into());
+    let authority = auth::Authority::new(platform, auth_cfg).await?;
+    let admin = authority
+        .local_login(
+            Ipv4Addr::LOCALHOST.into(),
+            "admin",
+            password.to_owned().into(),
+        )
+        .await?;
+
+    let actor = ActorAuthority::root();
+    let store = authority.authz_store();
+    for ns in ["acme", "beta"] {
+        store.upsert_namespace(
+            &actor,
+            UpsertNamespaceInput {
+                namespace: ns.into(),
+                display_name: Some(ns.into()),
+                description: None,
+                boundary_policy_json: None,
+            },
+        )?;
+    }
+
+    let make_ns_caller = |ns: &'static str, role_name: &'static str, policy: Value| {
+        let authority = authority.clone();
+        let admin_cookie = admin.cookie.clone();
+        let admin_csrf = admin.csrf_token.clone();
+        let store = store.clone();
+        async move {
+            let role_arn = contracts::authz::Arn::iam_role(ns, role_name).to_gamja_arn();
+            store.upsert_role(
+                &ActorAuthority::root(),
+                UpsertRoleInput {
+                    namespace: ns.into(),
+                    name: role_name.into(),
+                    description: None,
+                    trust_policy_json: json!({
+                        "Version": "2012-10-17",
+                        "Statement": [{
+                            "Effect": "Allow",
+                            "Principal": "*",
+                            "Action": contracts::iam_actions::sts::ASSUME_ROLE
+                        }]
+                    })
+                    .to_string(),
+                    inline_policy_json: Some(policy.to_string()),
+                    attached_policies: vec![],
+                    permission_boundary: None,
+                    max_session_secs: 3600,
+                    allow_console_admin: false,
+                    enabled: true,
+                },
+            )?;
+            let key = authority
+                .create_static_key(
+                    &admin_cookie,
+                    &admin_csrf,
+                    auth::static_key::CreateStaticKeyRequest {
+                        name: format!("{ns}-{role_name}-key"),
+                        description: "ns table authz test".into(),
+                        namespace: None,
+                        role_arn: None,
+                        policy_json: Some(
+                            json!({
+                                "Version": "2012-10-17",
+                                "Statement": [{
+                                    "Effect": "Allow",
+                                    "Action": contracts::iam_actions::sts::ASSUME_ROLE,
+                                    "Resource": "*"
+                                }]
+                            })
+                            .to_string(),
+                        ),
+                        expires_at: None,
+                    },
+                )
+                .await?;
+            let session = authority.signing_session(&key.access_key).await?.unwrap();
+            let sts = authority
+                .assume_role_with_session(
+                    &key.access_key,
+                    &session,
+                    auth::sts::assume::AssumeRoleRequest {
+                        role_arn: &role_arn,
+                        role_session_name: role_name,
+                        duration_seconds: Some(900),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .credentials;
+            Ok::<_, Box<dyn std::error::Error>>(Arc::new(Caller(Credentials {
+                access_key_id: sts.access_key_id,
+                secret_access_key: sts.secret_access_key,
+                session_token: Some(sts.session_token.into()),
+                expires_at: Some(sts.expiration),
+            })))
+        }
+    };
+
+    let acme_table_arn = contracts::authz::Arn::table(REGION, "acme", ACME_TABLE).to_gamja_arn();
+    let acme_stream_arn_pat = format!("{acme_table_arn}/stream/*");
+    let acme_caller = make_ns_caller(
+        "acme",
+        "acme-table-role",
+        json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": [
+                        "dynamodb:CreateTable",
+                        "dynamodb:DescribeTable",
+                        "dynamodb:UpdateTable",
+                        "dynamodb:DeleteTable",
+                        "dynamodb:PutItem",
+                        "dynamodb:GetItem"
+                    ],
+                    "Resource": acme_table_arn
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": ["dynamodb:DescribeStream", "dynamodb:ListStreams"],
+                    "Resource": [acme_stream_arn_pat, "*"]
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": "stack:*",
+                    "Resource": "*"
+                }
+            ]
+        }),
+    )
+    .await?;
+
+    let beta_table_arn_pat = contracts::authz::Arn::table(REGION, "beta", "*").to_gamja_arn();
+    let beta_caller = make_ns_caller(
+        "beta",
+        "beta-table-role",
+        json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": [
+                        "dynamodb:CreateTable",
+                        "dynamodb:DescribeTable",
+                        "dynamodb:UpdateTable",
+                        "dynamodb:DeleteTable",
+                        "dynamodb:PutItem",
+                        "dynamodb:GetItem"
+                    ],
+                    "Resource": beta_table_arn_pat
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": "stack:*",
+                    "Resource": "*"
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": "s3:*",
+                    "Resource": "*"
+                }
+            ]
+        }),
+    )
+    .await?;
+
+    let start_table_gw = |clock: Arc<FixtureTime>| {
+        let pki_gw = pki_gw.clone();
+        let seed = seed.clone();
+        async move {
+            let mut table = TableGatewayConfig::default();
+            table.base.bind = bind;
+            table.base.metrics_bind = None;
+            table.base.bootstrap = Some(transport::BootstrapSettings {
+                controller_seeds: vec![seed],
+                pki_dir: Some(pki_gw),
+                ..Default::default()
+            });
+            table.auth.public_origin = origin.into();
+            table.auth.allow_insecure_loopback = true;
+            Ok::<_, Box<dyn std::error::Error>>(
+                TableGatewayNode::start_with_clock(table, clock).await?,
+            )
+        }
+    };
+
+    async fn dynamo_call(
+        api: &PublicClient,
+        op: &str,
+        body: Value,
+    ) -> Result<transport::http_client::HttpResponse, PublicApiError> {
+        let req = http::Request::post("/")
+            .header(headers::amz::TARGET, format!("DynamoDB_20120810.{op}"))
+            .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
+            .body(Bytes::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        api.call(ServiceId::DynamoDb, req).await
+    }
+
+    let table_gw = start_table_gw(gateway_clock.clone()).await?;
+    let edge = EdgeUnderTest::start(
+        EdgeRole::Data,
+        pki.tls_slot(PeerRole::Edge, "edge-1")?,
+        |up| {
+            up.gw_table = UpstreamTarget::new(table_gw.http_addr().to_string(), "localhost");
+        },
+    )
+    .await;
+    let log = Arc::new(Log::default());
+    let acme_api = Arc::new(PublicClient::new(
+        &format!("http://{}", edge.addr),
+        REGION,
+        acme_caller.clone(),
+        log.clone(),
+        HttpClient::new(HttpClientConfig::default())?,
+    )?);
+    let acme_drivers = DriverSet::standard(acme_api.clone());
+    let registry_server = StackRegistryServer::start(
+        agent_addr,
+        &pki,
+        authority.clone(),
+        REGION,
+        acme_caller.clone(),
+        vec![gateway_clock.clone(), storage_clock.clone()],
+        ACME_SPEC.as_bytes(),
+    )
+    .await?;
+    let acme_graph = lower(
+        &validate(&parse_toml(ACME_SPEC)?).unwrap(),
+        &MainTarget {
+            region: REGION,
+            account: "acme",
+        },
+    )?;
+    let acme_target = StackTarget::new("acme", "acme-app", "main");
+    assert!(
+        ctrl.store().raft_meta().decision_home.is_some(),
+        "decision_home not set; groups={:?}",
+        ctrl.store().list_replica_groups_arc()?
+    );
+    let applied = apply(
+        &acme_target,
+        &acme_graph,
+        &registry_server.client,
+        &acme_drivers,
+        &ApplyOptions::default(),
+    )
+    .await?;
+    assert!(
+        applied.is_success(),
+        "non-root stack create failed: {applied:?}"
+    );
+
+    // Assertion 1: restart agent + gateway to reload the persisted catalog, then verify
+    // TableArn, LatestStreamArn, and scoped PutItem/GetItem agree with persisted owner "acme".
+    registry_server.shutdown().await?;
+    edge.stop().await;
+    table_gw.shutdown().await?;
+    tokio::task::spawn_blocking(move || agent.shutdown()).await??;
+
+    agent = start_agent(storage_clock.clone())?;
+    agent_addr = agent.rpc_addr();
+    let platform_after = PlatformTableClient::from_unified(Arc::new(
+        controller
+            .table_client(agent_addr, Duration::from_secs(30))?
+            .with_platform(),
+    ));
+    let mut auth_cfg_after = auth::Config::new(origin)?;
+    auth_cfg_after.network.allow_insecure_loopback = true;
+    auth_cfg_after.providers.bootstrap_admin_password = Some(password.to_owned().into());
+    let authority = auth::Authority::new(platform_after, auth_cfg_after).await?;
+    let table_gw = start_table_gw(gateway_clock.clone()).await?;
+    let mut s3_cfg = S3GatewayConfig::default();
+    s3_cfg.base.bind = bind;
+    s3_cfg.base.metrics_bind = None;
+    s3_cfg.base.bootstrap = Some(transport::BootstrapSettings {
+        controller_seeds: vec![seed.clone()],
+        pki_dir: Some(pki_s3),
+        ..Default::default()
+    });
+    s3_cfg.auth.public_origin = origin.into();
+    s3_cfg.auth.allow_insecure_loopback = true;
+    let s3_gw = S3GatewayNode::start_with_clock(s3_cfg, gateway_clock.clone()).await?;
+    let edge = EdgeUnderTest::start(
+        EdgeRole::Data,
+        pki.tls_slot(PeerRole::Edge, "edge-2")?,
+        |up| {
+            up.gw_table = UpstreamTarget::new(table_gw.http_addr().to_string(), "localhost");
+            up.gw_s3 = UpstreamTarget::new(s3_gw.s3_addr().to_string(), "localhost");
+        },
+    )
+    .await;
+    let acme_api = Arc::new(PublicClient::new(
+        &format!("http://{}", edge.addr),
+        REGION,
+        acme_caller.clone(),
+        log.clone(),
+        HttpClient::new(HttpClientConfig::default())?,
+    )?);
+    let beta_api = Arc::new(PublicClient::new(
+        &format!("http://{}", edge.addr),
+        REGION,
+        beta_caller.clone(),
+        log.clone(),
+        HttpClient::new(HttpClientConfig::default())?,
+    )?);
+
+    let desc: Value = dynamo_call(
+        &acme_api,
+        "DescribeTable",
+        json!({ "TableName": ACME_TABLE }),
+    )
+    .await?
+    .json()?;
+    assert_eq!(
+        desc["Table"]["TableArn"],
+        format!("arn:aws:dynamodb:{REGION}:acme:table/{ACME_TABLE}")
+    );
+    let stream_arn = desc["Table"]["LatestStreamArn"]
+        .as_str()
+        .expect("LatestStreamArn emitted for non-root table");
+    assert!(
+        stream_arn.starts_with(&format!(
+            "arn:aws:dynamodb:{REGION}:acme:table/{ACME_TABLE}/stream/"
+        )),
+        "unexpected stream ARN: {stream_arn}"
+    );
+    dynamo_call(
+        &acme_api,
+        "PutItem",
+        json!({
+            "TableName": ACME_TABLE,
+            "Item": { "pk": { "S": "k1" }, "v": { "S": "from-acme" } }
+        }),
+    )
+    .await?;
+    let got: Value = dynamo_call(
+        &acme_api,
+        "GetItem",
+        json!({ "TableName": ACME_TABLE, "Key": { "pk": { "S": "k1" } } }),
+    )
+    .await?
+    .json()?;
+    assert_eq!(got["Item"]["v"]["S"], "from-acme");
+
+    // Assertion 2: mismatched owner ("beta") is denied with no data effect, and same-name
+    // replacement under "beta" denies "acme" before any data effect on beta's table.
+    let beta_denied = dynamo_call(
+        &beta_api,
+        "PutItem",
+        json!({
+            "TableName": ACME_TABLE,
+            "Item": { "pk": { "S": "k-bad" }, "v": { "S": "from-beta" } }
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            beta_denied,
+            Err(PublicApiError::Response {
+                status: http::StatusCode::BAD_REQUEST | http::StatusCode::FORBIDDEN,
+                ..
+            })
+        ),
+        "expected beta PutItem on acme table to be denied, got {beta_denied:?}"
+    );
+    let check_absent: Value = dynamo_call(
+        &acme_api,
+        "GetItem",
+        json!({ "TableName": ACME_TABLE, "Key": { "pk": { "S": "k-bad" } } }),
+    )
+    .await?
+    .json()?;
+    assert!(check_absent.get("Item").is_none());
+
+    // Delete acme's table and recreate with the exact same name under "beta" via stack deploy.
+    let acme_drivers_after = DriverSet::standard(acme_api.clone());
+    let beta_drivers = DriverSet::standard(beta_api.clone());
+    let acme_reg_after = StackRegistryServer::start(
+        agent_addr,
+        &pki,
+        authority.clone(),
+        REGION,
+        acme_caller.clone(),
+        vec![gateway_clock.clone(), storage_clock.clone()],
+        ACME_SPEC.as_bytes(),
+    )
+    .await?;
+    let empty_graph = ResourceGraph::new(vec![])?;
+    let deleted = apply(
+        &acme_target,
+        &empty_graph,
+        &acme_reg_after.client,
+        &acme_drivers_after,
+        &ApplyOptions::default(),
+    )
+    .await?;
+    assert!(
+        deleted.is_success(),
+        "acme stack delete failed: {deleted:?}"
+    );
+    acme_reg_after.shutdown().await?;
+
+    let beta_reg = StackRegistryServer::start(
+        agent_addr,
+        &pki,
+        authority.clone(),
+        REGION,
+        beta_caller.clone(),
+        vec![gateway_clock.clone(), storage_clock.clone()],
+        ACME_SPEC.as_bytes(),
+    )
+    .await?;
+    let beta_graph = lower(
+        &validate(&parse_toml(ACME_SPEC)?).unwrap(),
+        &MainTarget {
+            region: REGION,
+            account: "beta",
+        },
+    )?;
+    let beta_target = StackTarget::new("beta", "beta-app", "main");
+    let beta_applied = apply(
+        &beta_target,
+        &beta_graph,
+        &beta_reg.client,
+        &beta_drivers,
+        &ApplyOptions::default(),
+    )
+    .await?;
+    assert!(
+        beta_applied.is_success(),
+        "beta stack create failed: {beta_applied:?}"
+    );
+    beta_reg.shutdown().await?;
+    let acme_replaced_denied = dynamo_call(
+        &acme_api,
+        "PutItem",
+        json!({
+            "TableName": ACME_TABLE,
+            "Item": { "pk": { "S": "k-hijack" }, "v": { "S": "from-acme" } }
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            acme_replaced_denied,
+            Err(PublicApiError::Response {
+                status: http::StatusCode::BAD_REQUEST | http::StatusCode::FORBIDDEN,
+                ..
+            })
+        ),
+        "expected acme PutItem on beta-replaced table to be denied, got {acme_replaced_denied:?}"
+    );
+    let beta_desc: Value = dynamo_call(
+        &beta_api,
+        "DescribeTable",
+        json!({ "TableName": ACME_TABLE }),
+    )
+    .await?
+    .json()?;
+    assert_eq!(
+        beta_desc["Table"]["TableArn"],
+        format!("arn:aws:dynamodb:{REGION}:beta:table/{ACME_TABLE}")
+    );
+    let beta_check: Value = dynamo_call(
+        &beta_api,
+        "GetItem",
+        json!({ "TableName": ACME_TABLE, "Key": { "pk": { "S": "k-hijack" } } }),
+    )
+    .await?
+    .json()?;
+    assert!(beta_check.get("Item").is_none());
+
+    // Assertion 3: client-supplied ownership in CreateTable is ignored; stored owner comes
+    // strictly from the verified SigV4 principal ("beta").
+    const FORGED_TABLE: &str = "beta-forged";
+    let forged_create: Value = dynamo_call(
+        &beta_api,
+        "CreateTable",
+        json!({
+            "TableName": FORGED_TABLE,
+            "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
+            "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+            "BillingMode": "PAY_PER_REQUEST",
+            "ownership": { "User": { "namespace": "root" } },
+            "Ownership": "root",
+            "TableArn": format!("arn:aws:dynamodb:{REGION}:root:table/{FORGED_TABLE}")
+        }),
+    )
+    .await?
+    .json()?;
+    assert_eq!(
+        forged_create["TableDescription"]["TableArn"],
+        format!("arn:aws:dynamodb:{REGION}:beta:table/{FORGED_TABLE}")
+    );
+    let forged_desc: Value = dynamo_call(
+        &beta_api,
+        "DescribeTable",
+        json!({ "TableName": FORGED_TABLE }),
+    )
+    .await?
+    .json()?;
+    assert_eq!(
+        forged_desc["Table"]["TableArn"],
+        format!("arn:aws:dynamodb:{REGION}:beta:table/{FORGED_TABLE}")
+    );
+    let acme_forged_denied = dynamo_call(
+        &acme_api,
+        "PutItem",
+        json!({
+            "TableName": FORGED_TABLE,
+            "Item": { "pk": { "S": "k-bad" } }
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            acme_forged_denied,
+            Err(PublicApiError::Response {
+                status: http::StatusCode::BAD_REQUEST | http::StatusCode::FORBIDDEN,
+                ..
+            })
+        ),
+        "expected acme PutItem on beta-forged table to be denied, got {acme_forged_denied:?}"
+    );
+
+    // Assertion 4: non-root Auto-RAG target table stores the bucket owner's namespace ("beta").
+    const BETA_RAG_BUCKET: &str = "beta-rag-docs";
+    beta_api
+        .call(
+            ServiceId::S3,
+            http::Request::put(format!("/{BETA_RAG_BUCKET}")).body(Bytes::new())?,
+        )
+        .await?;
+    beta_api
+        .call(
+            ServiceId::S3,
+            http::Request::put(format!("/{BETA_RAG_BUCKET}?gamja-auto-index")).body(
+                Bytes::from(serde_json::to_vec(&json!({
+                    "bucket": BETA_RAG_BUCKET,
+                    "enabled": true
+                }))?),
+            )?,
+        )
+        .await?;
+    let rag_table = contracts::auto_rag::default_bucket_auto_index_table(BETA_RAG_BUCKET)?;
+    let rag_desc: Value = dynamo_call(
+        &beta_api,
+        "DescribeTable",
+        json!({ "TableName": rag_table }),
+    )
+    .await?
+    .json()?;
+    assert_eq!(
+        rag_desc["Table"]["TableArn"],
+        format!("arn:aws:dynamodb:{REGION}:beta:table/{rag_table}")
+    );
+    let acme_rag_denied = dynamo_call(
+        &acme_api,
+        "DescribeTable",
+        json!({ "TableName": rag_table }),
+    )
+    .await;
+    assert!(
+        matches!(
+            acme_rag_denied,
+            Err(PublicApiError::Response {
+                status: http::StatusCode::BAD_REQUEST | http::StatusCode::FORBIDDEN,
+                ..
+            })
+        ),
+        "expected acme DescribeTable on beta Auto-RAG table to be denied, got {acme_rag_denied:?}"
+    );
+
+    edge.stop().await;
+    s3_gw.shutdown().await?;
+    table_gw.shutdown().await?;
+    tokio::task::spawn_blocking(move || -> model::Result<()> {
+        agent.shutdown()?;
+        ctrl.shutdown()
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_data_lifecycle() -> TestResult {
     Box::pin(exercise(None, None)).await
 }

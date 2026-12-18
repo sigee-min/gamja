@@ -134,6 +134,7 @@ fn fn_name_from_arn(fn_arn: &str) -> Result<String> {
 async fn describe_table_stream(
     data: &Data,
     table_name: &str,
+    account: &str,
 ) -> Result<Option<(PhysicalId, Option<String>)>> {
     let req = json_request(
         ServiceId::DynamoDb,
@@ -141,7 +142,7 @@ async fn describe_table_stream(
         json!({"TableName": table_name}),
     )?;
     let arn = data
-        .arn("root", ResourceKind::Table, table_name)
+        .arn(account, ResourceKind::Table, table_name)
         .to_gamja_arn();
     let Some(reply) = data
         .read(
@@ -155,7 +156,7 @@ async fn describe_table_stream(
         return Ok(None);
     };
     let value: Value = reply.json().map_err(failed)?;
-    let obs = table::observation(table_name, &value)?;
+    let obs = table::observation(data, table_name, &value, Some(account))?;
     let stream_arn = value["Table"]["LatestStreamArn"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -321,8 +322,12 @@ async fn esm_live_bindings(
         }
         "tableStream" => {
             let tname = table_name_from_stream_arn(source_arn)?;
-            if let Some(t) =
-                table::describe(data, &probe_node(ResourceKind::Table, &tname)?).await?
+            if let Some(t) = table::describe(
+                data,
+                &probe_node(ResourceKind::Table, &tname)?,
+                Some(&fence.target().account),
+            )
+            .await?
             {
                 bindings.push(DependencyBinding {
                     addr: ResourceAddr::new(ResourceKind::Table, tname),
@@ -506,7 +511,7 @@ async fn review_esm(
         .pointer("/source/tableStream/table")
         .and_then(Value::as_str)
     {
-        if let Some((_, Some(stream_arn))) = describe_table_stream(data, tname).await? {
+        if let Some((_, Some(stream_arn))) = describe_table_stream(data, tname, account).await? {
             prepared.desired["source"]["tableStream"]["arn"] = json!(stream_arn);
             Some(stream_arn)
         } else {
@@ -880,6 +885,7 @@ async fn resolve_esm_inputs(
     data: &Data,
     node: &ResourceNode,
     bindings: &[DependencyBinding],
+    account: &str,
 ) -> Result<(String, String, Dependencies)> {
     let fn_name = text(&node.desired["function"])?.to_owned();
     let fn_binding = bindings
@@ -915,7 +921,7 @@ async fn resolve_esm_inputs(
             .iter()
             .find(|b| b.addr.kind == ResourceKind::Table)
             .ok_or_else(invalid)?;
-        let (live_id, stream_arn) = describe_table_stream(data, tname)
+        let (live_id, stream_arn) = describe_table_stream(data, tname, account)
             .await?
             .ok_or(DriverError::Conflict)?;
         if live_id != table_binding.id {
@@ -1043,7 +1049,8 @@ pub(super) async fn create(
         return Ok(s3_physical_id(&bucket_id, &fence.target().stack, &node.addr.logical).into());
     }
 
-    let (fn_name, source_arn, deps) = resolve_esm_inputs(data, node, bindings).await?;
+    let (fn_name, source_arn, deps) =
+        resolve_esm_inputs(data, node, bindings, &fence.target().account).await?;
     let body = esm_create_body(node, &fn_name, &source_arn)?;
     let _guard = fence.publication_guard().await;
     let context = MutationContext {
@@ -1116,7 +1123,8 @@ pub(super) async fn recover_create(
         };
     }
 
-    let (fn_name, source_arn, deps) = resolve_esm_inputs(data, node, bindings).await?;
+    let (fn_name, source_arn, deps) =
+        resolve_esm_inputs(data, node, bindings, &fence.target().account).await?;
     let Some(found) =
         list_esm_by_pair(data, &fn_name, &source_arn, &fence.target().account).await?
     else {
@@ -1200,7 +1208,8 @@ pub(super) async fn update(
         return Ok(());
     }
 
-    let (fn_name, _source_arn, deps) = resolve_esm_inputs(data, node, bindings).await?;
+    let (fn_name, _source_arn, deps) =
+        resolve_esm_inputs(data, node, bindings, &fence.target().account).await?;
     let body = esm_update_body(node)?;
     let _guard = fence.publication_guard().await;
     let context = MutationContext {

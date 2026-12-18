@@ -37,9 +37,19 @@ fn required_metadata(attr: &str) -> bool {
     )
 }
 
-/// Build a canonical Auto-RAG target [`TableSchema`] matching `policy`.
-pub fn default_rag_table_schema(table_id: TableId, policy: &AutoRagPolicy) -> Result<TableSchema> {
+/// Build a canonical Auto-RAG target [`TableSchema`] matching `policy` owned by `owner_namespace`.
+pub fn default_rag_table_schema(
+    table_id: TableId,
+    policy: &AutoRagPolicy,
+    owner_namespace: &str,
+) -> Result<TableSchema> {
     policy.validate()?;
+    contracts::authz::validate_namespace(owner_namespace)?;
+    if let Some(source_owner) = &policy.source_owner
+        && source_owner.account_id != owner_namespace
+    {
+        return Err(Error::Unauthorized);
+    }
     if policy.provider_id.is_some() && policy.provider_dims.is_none() {
         return Err(Error::InvalidArgument(
             "unresolved embedding provider".into(),
@@ -96,7 +106,7 @@ pub fn default_rag_table_schema(table_id: TableId, policy: &AutoRagPolicy) -> Re
     Ok(TableSchema {
         id: table_id,
         name: policy.target_table.clone(),
-        ownership: contracts::table::TableOwnership::User,
+        ownership: contracts::table::TableOwnership::user(owner_namespace),
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: "pk".to_owned(),
@@ -127,12 +137,13 @@ pub fn ensure_rag_table(
     engine: &TableEngine,
     table_id: TableId,
     policy: &AutoRagPolicy,
+    owner_namespace: &str,
 ) -> Result<Arc<TableSchema>> {
     let table_name = TableName::parse(&policy.target_table)?;
     let schema = match engine.get_table_schema_by_name(&table_name) {
         Ok(schema) => schema,
         Err(Error::NotFound) => {
-            let schema = default_rag_table_schema(table_id, policy)?;
+            let schema = default_rag_table_schema(table_id, policy, owner_namespace)?;
             engine.create_table(&schema)?;
             engine.get_table_schema_by_name(&table_name)?
         }

@@ -143,6 +143,10 @@ impl SigV4Verifier {
             .await
             .map_err(map_gateway_error)?;
 
+        let resource_arn = self
+            .resolve_target_resource_arn(table_name, verified.namespace(), ctx)
+            .await?;
+
         let selector_signed = verified.is_payload_signed()
             && auth::sigv4::is_sigv4_header_signed(
                 request.headers,
@@ -198,7 +202,7 @@ impl SigV4Verifier {
                     source_arn: None,
                     source_account: None,
                     action: action.to_owned(),
-                    resource_arn: self.resource_arn(table_name),
+                    resource_arn,
                     resource_policy_json: None,
                     resource_policy_namespace: None,
                     transport: FrontDoorTransport::resolved(ctx.source_ip, ctx.secure_transport),
@@ -298,10 +302,69 @@ impl SigV4Verifier {
         })
     }
 
-    pub fn resource_arn(&self, table_name: Option<&str>) -> String {
-        match table_name {
-            Some(t) => Arn::table(self.inner.region(), "root", t).to_gamja_arn(),
-            None => "*".to_owned(),
+    pub fn table_arn(&self, namespace: &str, table_name: &str) -> String {
+        Arn::table(self.inner.region(), namespace, table_name).to_gamja_arn()
+    }
+
+    async fn resolve_target_resource_arn(
+        &self,
+        table_name: Option<&str>,
+        caller_namespace: &str,
+        ctx: &TableAuthContext<'_>,
+    ) -> Result<String, DynamoError> {
+        let Some(table) = table_name else {
+            return Ok("*".to_owned());
+        };
+        if contracts::table::is_platform_table_name(table) {
+            return Err(DynamoError::access_denied(format!(
+                "access to platform-managed table '{table}' is forbidden"
+            )));
+        }
+        if ctx.op == Some(TargetOp::CreateTable) {
+            contracts::authz::validate_namespace(caller_namespace)
+                .map_err(|_| DynamoError::access_denied("invalid caller namespace"))?;
+            return Ok(self.table_arn(caller_namespace, table));
+        }
+        let Some(executor) = ctx.executor else {
+            return Err(DynamoError::new(
+                DynamoErrorCode::InternalServerError,
+                AUTHZ_BACKEND_ERROR_MSG,
+            ));
+        };
+        let executor = Arc::clone(executor);
+        let lookup_name = table.to_owned();
+        let resolved = tokio::task::spawn_blocking(move || executor.resolve_schema(&lookup_name))
+            .await
+            .map_err(|_| {
+                DynamoError::new(
+                    DynamoErrorCode::InternalServerError,
+                    AUTHZ_BACKEND_ERROR_MSG,
+                )
+            })?;
+        match resolved {
+            Ok(schema) => {
+                let Some(owner_ns) = schema.user_namespace() else {
+                    return Err(DynamoError::access_denied(format!(
+                        "access to platform-managed table '{table}' is forbidden"
+                    )));
+                };
+                contracts::authz::validate_namespace(owner_ns)
+                    .map_err(|_| DynamoError::access_denied("invalid table owner namespace"))?;
+                let arn = self.table_arn(owner_ns, table);
+                if let Some(exec) = ctx.executor {
+                    exec.lock_authz_schema(table, schema);
+                }
+                Ok(arn)
+            }
+            Err(err) if err.code == DynamoErrorCode::ResourceNotFoundException => {
+                contracts::authz::validate_namespace(caller_namespace)
+                    .map_err(|_| DynamoError::access_denied("invalid caller namespace"))?;
+                if let Some(exec) = ctx.executor {
+                    exec.lock_authz_absent(table);
+                }
+                Ok(self.table_arn(caller_namespace, table))
+            }
+            Err(err) => Err(err),
         }
     }
 }

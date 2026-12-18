@@ -25,9 +25,10 @@ fn schema(id: u64, name: &str, service: Option<PlatformService>) -> TableSchema 
     TableSchema {
         id: TableId(id),
         name: name.into(),
-        ownership: service.map_or(TableOwnership::User, |service| {
-            TableOwnership::PlatformManaged { service }
-        }),
+        ownership: service.map_or_else(
+            || TableOwnership::user("root"),
+            |service| TableOwnership::PlatformManaged { service },
+        ),
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: "pk".into(),

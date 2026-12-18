@@ -43,16 +43,12 @@ struct TlsGeneration {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(usize)]
 enum PeerClientKind {
-    Agent = 0,
-    Table = 1,
-    Slab = 2,
-    Sqs = 3,
-    Rdb = 4,
-    Replication = 5,
+    Peer = 0,
+    Replication = 1,
 }
 
 impl PeerClientKind {
-    const COUNT: usize = 6;
+    const COUNT: usize = 2;
 
     fn build_connection(
         self,
@@ -64,9 +60,7 @@ impl PeerClientKind {
                 cfg.max_stream_bytes = MAX_SEGMENT_BYTES;
                 Connection::replication_peer(cfg, tls)
             }
-            Self::Agent | Self::Table | Self::Slab | Self::Sqs | Self::Rdb => {
-                Connection::peer(cfg, tls)
-            }
+            Self::Peer => Connection::peer(cfg, tls),
         }
     }
 }
@@ -176,7 +170,7 @@ impl DirectPeerPool {
         timeout: Duration,
     ) -> Result<crate::BlockAdminClient> {
         Ok(crate::BlockAdminClient::from_connection(
-            self.cached_connection(PeerClientKind::Agent, addr, timeout)?,
+            self.cached_connection(PeerClientKind::Peer, addr, timeout)?,
             shard,
             pool,
         ))
@@ -264,12 +258,12 @@ impl DirectPeerPool {
 }
 
 macro_rules! direct_client_accessors {
-    ($(pub fn $name:ident -> $ty:path [$kind:ident];)*) => {
+    ($(pub fn $name:ident -> $ty:path;)*) => {
         impl DirectPeerPool {
             $(
                 pub fn $name(&self, addr: SocketAddr, timeout: Duration) -> Result<$ty> {
                     Ok(<$ty>::from_connection(self.cached_connection(
-                        PeerClientKind::$kind,
+                        PeerClientKind::Peer,
                         addr,
                         timeout,
                     )?))
@@ -280,16 +274,16 @@ macro_rules! direct_client_accessors {
 }
 
 direct_client_accessors! {
-    pub fn agent_client -> AgentClient [Agent];
-    pub fn table_client -> TableClient [Table];
-    pub fn slab_client -> SlabClient [Slab];
-    pub fn sqs_client -> SqsRpcClient [Sqs];
-    pub fn rdb_client -> RdbPeerClient [Rdb];
-    pub fn branch_client -> crate::BranchClient [Agent];
-    pub fn branch_table_client -> crate::BranchTableClient [Agent];
-    pub fn projection_client -> crate::ProjectionClient [Agent];
-    pub fn autorag_client -> crate::AutoRagClient [Agent];
-    pub fn shield_client -> crate::ShieldClient [Agent];
+    pub fn agent_client -> AgentClient;
+    pub fn table_client -> TableClient;
+    pub fn slab_client -> SlabClient;
+    pub fn sqs_client -> SqsRpcClient;
+    pub fn rdb_client -> RdbPeerClient;
+    pub fn branch_client -> crate::BranchClient;
+    pub fn branch_table_client -> crate::BranchTableClient;
+    pub fn projection_client -> crate::ProjectionClient;
+    pub fn autorag_client -> crate::AutoRagClient;
+    pub fn shield_client -> crate::ShieldClient;
 }
 
 fn validated_timeout_ms(timeout: Duration) -> Result<u64> {

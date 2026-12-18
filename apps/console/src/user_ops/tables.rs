@@ -64,10 +64,13 @@ impl UserOpsService {
     ) -> ApiResult<Value> {
         self.authorize_table(auth, &req.name, "create").await?;
         let table_name = req.name.clone();
+        let namespace =
+            crate::shared::auth_gate::resolve_caller_namespace(&self.authority, auth).await?;
         let ctrl = self.controller.clone();
-        let view = tokio::task::spawn_blocking(move || create_user_table(ctrl.as_ref(), req))
-            .await
-            .map_err(|_| Error::ResourceExhausted("create table failed".into()))??;
+        let view =
+            tokio::task::spawn_blocking(move || create_user_table(ctrl.as_ref(), req, &namespace))
+                .await
+                .map_err(|_| Error::ResourceExhausted("create table failed".into()))??;
         self.save_table_owner(&table_name, &auth.principal)?;
         Ok(serde_json::to_value(view).map_err(Error::backend)?)
     }

@@ -31,7 +31,7 @@ pub fn simple_schema(id: TableId, name: &str, pk_name: &str, with_sk: bool) -> T
     TableSchema {
         id,
         name: name.to_owned(),
-        ownership: contracts::table::TableOwnership::User,
+        ownership: contracts::table::TableOwnership::user("root"),
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: pk_name.to_owned(),

@@ -537,13 +537,15 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 }
                 validate_free_form_policy_id(&policy.policy_id)?;
                 let authority = self.authority_engine()?;
-                policy.source_owner = Some(authority.auto_rag().live_owner(&policy.source_bucket)?);
+                let owner = authority.auto_rag().live_owner(&policy.source_bucket)?;
+                let owner_ns = owner.account_id.clone();
+                policy.source_owner = Some(owner);
                 if let Some(old) = authority.auto_rag().get_policy(&policy.policy_id)? {
                     authority.auto_rag().check_binding(&old)?;
                 }
                 authority.auto_rag().bind_provider(&mut policy, false)?;
                 let target_rt = self.table_router.engine_for_table(table_id)?;
-                target_rt.ensure_auto_rag_table(table_id, &policy)?;
+                target_rt.ensure_auto_rag_table(table_id, &policy, &owner_ns)?;
                 self.validate_policy_target(&policy)?;
                 authority
                     .auto_rag()

@@ -7,6 +7,42 @@ use crate::files::{
     NameDirPage,
 };
 
+impl MemFiles {
+    fn readdir_page(
+        &self,
+        directory: u64,
+        after_cookie: u64,
+        limit: usize,
+        include_attrs: bool,
+    ) -> FilesResult<DirPage> {
+        if limit == 0 {
+            return Err(FilesError::invalid("readdir limit must be positive"));
+        }
+        let state = self.lock();
+        state.ensure_dir(directory)?;
+        let mut children: Vec<DirEntry> = state
+            .entries
+            .iter()
+            .filter(|((parent, _), child)| *parent == directory && **child > after_cookie)
+            .map(|((_, name), child)| DirEntry {
+                cookie: *child,
+                name: name.clone(),
+                inode: *child,
+                attrs: include_attrs
+                    .then(|| state.inodes.get(child).map(|entry| entry.attrs.clone()))
+                    .flatten(),
+            })
+            .collect();
+        children.sort_by_key(|e| e.cookie);
+        let eof = children.len() <= limit;
+        children.truncate(limit);
+        Ok(DirPage {
+            entries: children,
+            eof,
+        })
+    }
+}
+
 impl FilesNamespaceReadPort for MemFiles {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         Ok(self.info)
@@ -36,29 +72,7 @@ impl FilesNamespaceReadPort for MemFiles {
     }
 
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage> {
-        if limit == 0 {
-            return Err(FilesError::invalid("readdir limit must be positive"));
-        }
-        let state = self.lock();
-        state.ensure_dir(directory)?;
-        let mut children: Vec<DirEntry> = state
-            .entries
-            .iter()
-            .filter(|((parent, _), child)| *parent == directory && **child > after_cookie)
-            .map(|((_, name), child)| DirEntry {
-                cookie: *child,
-                name: name.clone(),
-                inode: *child,
-                attrs: None,
-            })
-            .collect();
-        children.sort_by_key(|e| e.cookie);
-        let eof = children.len() <= limit;
-        children.truncate(limit);
-        Ok(DirPage {
-            entries: children,
-            eof,
-        })
+        self.readdir_page(directory, after_cookie, limit, false)
     }
 
     fn readdir_plus(
@@ -67,29 +81,7 @@ impl FilesNamespaceReadPort for MemFiles {
         after_cookie: u64,
         limit: usize,
     ) -> FilesResult<DirPage> {
-        if limit == 0 {
-            return Err(FilesError::invalid("readdir limit must be positive"));
-        }
-        let state = self.lock();
-        state.ensure_dir(directory)?;
-        let mut children: Vec<DirEntry> = state
-            .entries
-            .iter()
-            .filter(|((parent, _), child)| *parent == directory && **child > after_cookie)
-            .map(|((_, name), child)| DirEntry {
-                cookie: *child,
-                name: name.clone(),
-                inode: *child,
-                attrs: state.inodes.get(child).map(|entry| entry.attrs.clone()),
-            })
-            .collect();
-        children.sort_by_key(|e| e.cookie);
-        let eof = children.len() <= limit;
-        children.truncate(limit);
-        Ok(DirPage {
-            entries: children,
-            eof,
-        })
+        self.readdir_page(directory, after_cookie, limit, true)
     }
 
     fn readdir_names(

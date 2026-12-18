@@ -225,9 +225,12 @@ fn website_rag_query_requests() {
         .split("-d '")
         .skip(1)
         .map(|part| serde_json::from_str::<Value>(part.split_once('\'').unwrap().0).unwrap());
-    let (spec, _) =
-        crate::table::dynamo::decode_create_table(&bodies.next().unwrap(), 1_700_000_000_000)
-            .unwrap();
+    let (spec, _) = crate::table::dynamo::decode_create_table(
+        &bodies.next().unwrap(),
+        1_700_000_000_000,
+        contracts::table::TableOwnership::user("root"),
+    )
+    .unwrap();
     let schema = spec.into_schema(expected.table_id);
     let mut body = bodies.next().unwrap();
     assert_eq!(body["TableName"], schema.name);

@@ -31,11 +31,24 @@ use crate::{
 use hyper::{HeaderMap, header::HeaderValue};
 use model::{Error, Result};
 use pki::ClientTlsConfig;
+use serde::{Serialize, de::DeserializeOwned};
 use std::{
     io::{self, Read},
     net::SocketAddr,
     time::Duration,
 };
+
+pub(crate) fn shard_key(parts: &[&[u8]]) -> Vec<u8> {
+    let len = parts.iter().map(|p| p.len()).sum::<usize>() + parts.len().saturating_sub(1);
+    let mut key = Vec::with_capacity(len);
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            key.push(0);
+        }
+        key.extend_from_slice(part);
+    }
+    key
+}
 
 #[derive(Clone)]
 pub struct ClientConfig {
@@ -95,12 +108,53 @@ impl Target {
         }
     }
 
-    pub(crate) fn for_dataset(&self, dataset: Option<model::DatasetId>) -> Result<Connection> {
-        match (self, dataset) {
-            (Self::Direct(conn), _) => Ok(conn.clone()),
-            (Self::Pooled(pool), Some(ds)) => pool.connection_for_key(&ds.0.to_be_bytes()),
-            (Self::Pooled(pool), None) => pool.primary_connection(),
+    pub(crate) fn for_key(&self, key: &[u8]) -> Result<Connection> {
+        match self {
+            Self::Direct(conn) => Ok(conn.clone()),
+            Self::Pooled(pool) => pool.connection_for_key(key),
         }
+    }
+
+    pub(crate) fn for_key_with_addr(&self, key: &[u8]) -> Result<(Option<SocketAddr>, Connection)> {
+        match self {
+            Self::Direct(conn) => Ok((None, conn.clone())),
+            Self::Pooled(pool) => {
+                let (addr, conn) = pool.connection_and_addr_for_key(key)?;
+                Ok((Some(addr), conn))
+            }
+        }
+    }
+
+    pub(crate) fn for_dataset(&self, dataset: Option<model::DatasetId>) -> Result<Connection> {
+        match dataset {
+            Some(ds) => self.for_key(&ds.0.to_be_bytes()),
+            None => self.primary(),
+        }
+    }
+
+    pub(crate) fn all_group_leaders(&self) -> Result<Vec<Connection>> {
+        match self {
+            Self::Direct(conn) => Ok(vec![conn.clone()]),
+            Self::Pooled(pool) => pool.all_group_leader_connections(),
+        }
+    }
+
+    pub(crate) fn all_ready_nodes(&self) -> Result<Vec<(String, Connection)>> {
+        match self {
+            Self::Direct(conn) => Ok(vec![("direct".to_owned(), conn.clone())]),
+            Self::Pooled(pool) => pool.all_ready_node_connections(),
+        }
+    }
+
+    pub(crate) fn known_node_ids(&self) -> Vec<String> {
+        match self {
+            Self::Direct(_) => vec!["direct".to_owned()],
+            Self::Pooled(pool) => pool.endpoints().into_iter().map(|ep| ep.node_id).collect(),
+        }
+    }
+
+    pub(crate) fn is_multi_group(&self) -> bool {
+        matches!(self, Self::Pooled(pool) if pool.is_multi_group())
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -108,6 +162,62 @@ impl Target {
             Self::Direct(_) => 0,
             Self::Pooled(pool) => pool.generation(),
         }
+    }
+
+    pub(crate) fn shares_connection(&self, other: &Self) -> bool {
+        match (self.primary(), other.primary()) {
+            (Ok(a), Ok(b)) => a.shares_transport(&b),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn call_binary<Req: ?Sized, Resp>(
+        &self,
+        path: &str,
+        req: &Req,
+        limit: usize,
+        encode: impl FnOnce(&Req) -> Result<Vec<u8>>,
+        decode: impl FnOnce(&[u8]) -> Result<Resp>,
+    ) -> Result<Resp> {
+        let body = encode(req)?;
+        self.primary()?.call_raw_binary(path, body, limit, decode)
+    }
+
+    pub(crate) fn call_binary_keyed<Req: ?Sized, Resp>(
+        &self,
+        key: &[u8],
+        path: &str,
+        req: &Req,
+        limit: usize,
+        encode: impl FnOnce(&Req) -> Result<Vec<u8>>,
+        decode: impl FnOnce(&[u8]) -> Result<Resp>,
+    ) -> Result<Resp> {
+        let body = encode(req)?;
+        self.for_key(key)?
+            .call_raw_binary(path, body, limit, decode)
+    }
+
+    pub(crate) fn fanout_binary<Req: ?Sized, Resp: Send + 'static>(
+        &self,
+        path: &'static str,
+        req: &Req,
+        limit: usize,
+        encode: impl FnOnce(&Req) -> Result<Vec<u8>>,
+        decode: fn(&[u8]) -> Result<Resp>,
+    ) -> Result<Vec<Resp>> {
+        let conns = self.all_group_leaders()?;
+        let body = encode(req)?;
+        if conns.len() <= 1 {
+            let conn = conns.into_iter().next().ok_or_else(|| {
+                Error::ResourceExhausted("no gamja-agent endpoints available".into())
+            })?;
+            return Ok(vec![conn.call_raw_binary(path, body, limit, decode)?]);
+        }
+        let results: Vec<Result<Resp>> = model::exec::global_fanout_pool()
+            .map(conns, move |conn| {
+                conn.call_raw_binary(path, body.clone(), limit, decode)
+            })?;
+        results.into_iter().collect()
     }
 }
 
@@ -129,6 +239,16 @@ impl Connection {
             ));
         }
         Self::build(config, tls, None)
+    }
+
+    pub(crate) fn peer_tls(
+        config: ClientConfig,
+        server_ca_pem: &[u8],
+        client_certificate_pem: &[u8],
+        client_key_pem: &[u8],
+    ) -> Result<Self> {
+        let tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
+        Self::peer(config, Some(tls))
     }
 
     pub(crate) fn replication_peer(
@@ -183,28 +303,7 @@ impl Connection {
 
     pub(crate) fn post(&self, path: &str, body: impl AsRef<[u8]>) -> Result<RpcResponse> {
         let slice = body.as_ref();
-        self.post_bytes(path, slice, Some(slice.len()))
-    }
-
-    pub(crate) fn post_bytes(
-        &self,
-        path: &str,
-        body: &[u8],
-        length: Option<usize>,
-    ) -> Result<RpcResponse> {
-        let headers = self.build_headers()?;
-        let declared = length.map(|n| n as u64);
-        let response = self.rpc.send_with_timeout(
-            path,
-            &headers,
-            RpcRequestBody::Bytes(body),
-            declared,
-            None,
-        )?;
-        if response.status == 401 || response.status == 403 {
-            return Err(Error::Unauthorized);
-        }
-        Ok(response)
+        self.send(path, RpcRequestBody::Bytes(slice), Some(slice.len()))
     }
 
     pub(crate) fn post_reader(
@@ -213,15 +312,19 @@ impl Connection {
         body: &mut dyn Read,
         length: Option<usize>,
     ) -> Result<RpcResponse> {
+        self.send(path, RpcRequestBody::Reader(body), length)
+    }
+
+    fn send(
+        &self,
+        path: &str,
+        body: RpcRequestBody<'_>,
+        length: Option<usize>,
+    ) -> Result<RpcResponse> {
         let headers = self.build_headers()?;
-        let declared = length.map(|n| n as u64);
-        let response = self.rpc.send_with_timeout(
-            path,
-            &headers,
-            RpcRequestBody::Reader(body),
-            declared,
-            None,
-        )?;
+        let response =
+            self.rpc
+                .send_with_timeout(path, &headers, body, length.map(|n| n as u64), None)?;
         if response.status == 401 || response.status == 403 {
             return Err(Error::Unauthorized);
         }
@@ -352,25 +455,60 @@ impl Connection {
         self.decode_with_limit(response, wire::MAX_MESSAGE, parse)
     }
 
+    pub(crate) fn call_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path: &str,
+        cmd: u8,
+        req: &Req,
+    ) -> Result<Resp> {
+        self.message(path, Encoder::json_request(cmd, req)?, |d| {
+            d.json_response()
+        })
+    }
+
+    pub(crate) fn call_cmd_json<Resp: DeserializeOwned>(
+        &self,
+        path: &str,
+        cmd: u8,
+    ) -> Result<Resp> {
+        self.message(path, Encoder::request(cmd), |d| d.json_response())
+    }
+
+    pub(crate) fn call_raw_binary<Resp>(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        limit: usize,
+        decode: impl FnOnce(&[u8]) -> Result<Resp>,
+    ) -> Result<Resp> {
+        decode(&self.raw_binary(path, body, limit)?)
+    }
+
+    pub(crate) fn call_binary<Req: ?Sized, Resp>(
+        &self,
+        path: &str,
+        req: &Req,
+        limit: usize,
+        encode: impl FnOnce(&Req) -> Result<Vec<u8>>,
+        decode: impl FnOnce(&[u8]) -> Result<Resp>,
+    ) -> Result<Resp> {
+        self.call_raw_binary(path, encode(req)?, limit, decode)
+    }
+
+    pub(crate) async fn call_raw_binary_async<Resp>(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        limit: usize,
+        decode: impl FnOnce(&[u8]) -> Result<Resp>,
+    ) -> Result<Resp> {
+        decode(&self.raw_binary_async(path, body, limit).await?)
+    }
+
     pub(crate) fn raw_binary(&self, path: &str, body: Vec<u8>, limit: usize) -> Result<Vec<u8>> {
-        let len = body.len();
-        let response = self.post_bytes(path, &body, Some(len))?;
-        let success_status = response.is_success();
-        let mut reader = response.into_reader().take((limit + 1) as u64);
-        let mut bytes = Vec::new();
-        reader
-            .read_to_end(&mut bytes)
-            .map_err(|_| Error::OutcomeUnknown("RPC reply was interrupted".into()))?;
-        if bytes.len() > limit {
-            return Err(Error::Corruption("RPC reply exceeds limit".into()));
-        }
-        if !success_status {
-            let _ = Decoder::response(&bytes)?;
-            return Err(Error::Corruption(
-                "non-success HTTP status carried a successful RPC result".into(),
-            ));
-        }
-        Ok(bytes)
+        let response = self.post(path, &body)?;
+        let (success_status, bytes) = read_bounded_reply(response, limit)?;
+        check_raw_reply(success_status, bytes)
     }
 
     pub(crate) async fn raw_binary_async(
@@ -389,13 +527,7 @@ impl Connection {
         }
         let success_status = response.is_success();
         let bytes = response.into_reader().read_all_limited(limit).await?;
-        if !success_status {
-            let _ = Decoder::response(&bytes)?;
-            return Err(Error::Corruption(
-                "non-success HTTP status carried a successful RPC result".into(),
-            ));
-        }
-        Ok(bytes)
+        check_raw_reply(success_status, bytes)
     }
 
     fn decode_with_limit<T>(
@@ -404,15 +536,7 @@ impl Connection {
         limit: usize,
         parse: impl FnOnce(&mut Decoder<'_>) -> Result<T>,
     ) -> Result<T> {
-        let success_status = response.is_success();
-        let mut reader = response.into_reader().take((limit + 1) as u64);
-        let mut bytes = Vec::new();
-        reader
-            .read_to_end(&mut bytes)
-            .map_err(|_| Error::OutcomeUnknown("RPC reply was interrupted".into()))?;
-        if bytes.len() > limit {
-            return Err(Error::Corruption("RPC reply exceeds limit".into()));
-        }
+        let (success_status, bytes) = read_bounded_reply(response, limit)?;
         let mut d = Decoder::response(&bytes)?;
         if !success_status {
             return Err(Error::Corruption(
@@ -423,6 +547,30 @@ impl Connection {
         d.finish()?;
         Ok(result)
     }
+}
+
+fn read_bounded_reply(response: RpcResponse, limit: usize) -> Result<(bool, Vec<u8>)> {
+    let success_status = response.is_success();
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::OutcomeUnknown("RPC reply was interrupted".into()))?;
+    if bytes.len() > limit {
+        return Err(Error::Corruption("RPC reply exceeds limit".into()));
+    }
+    Ok((success_status, bytes))
+}
+
+fn check_raw_reply(success_status: bool, bytes: Vec<u8>) -> Result<Vec<u8>> {
+    if !success_status {
+        let _ = Decoder::response(&bytes)?;
+        return Err(Error::Corruption(
+            "non-success HTTP status carried a successful RPC result".into(),
+        ));
+    }
+    Ok(bytes)
 }
 
 struct HashingInput<'a> {

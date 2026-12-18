@@ -15,54 +15,22 @@ use tokio::io::AsyncWriteExt;
 pub const ACCESS: &str = "test-access";
 pub const SECRET: &str = "test-secret";
 
-pub struct StaticDirectory(BTreeMap<String, DatasetId>);
-
-impl StaticDirectory {
-    pub fn new(entries: impl IntoIterator<Item = (&'static str, DatasetId)>) -> Arc<Self> {
-        Arc::new(Self(
-            entries
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), v))
-                .collect(),
-        ))
-    }
-}
-
-impl contracts::containers::Directory for StaticDirectory {
-    fn containers(
-        &self,
-        kind: contracts::containers::Kind,
-    ) -> Result<Vec<contracts::containers::Container>> {
-        if kind != contracts::containers::Kind::Bucket {
-            return Ok(Vec::new());
-        }
-        Ok(self
-            .0
-            .iter()
-            .map(|(name, ds)| contracts::containers::Container {
-                kind: contracts::containers::Kind::Bucket,
-                id: name.clone(),
-                name: name.clone(),
-                dataset: ds.0,
-                revision: 1,
-                slot: 0,
-                read_only: false,
-                creation_token: Some(contracts::containers::bucket_creation_token(name, 1, 1)),
-            })
-            .collect())
-    }
-    fn create(&self, _: contracts::containers::Create) -> Result<contracts::containers::Container> {
-        Err(Error::InvalidArgument("static test directory".into()))
-    }
-    fn delete(&self, _: contracts::containers::Kind, _: &str, _: u64) -> Result<()> {
-        Err(Error::InvalidArgument("static test directory".into()))
-    }
-    fn enter(&self, _: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        Ok(Box::new(()))
-    }
-    fn bucket(&self, name: &str) -> Result<DatasetId> {
-        self.0.get(name).copied().ok_or(Error::NotFound)
-    }
+pub fn static_directory(
+    entries: impl IntoIterator<Item = (&'static str, DatasetId)>,
+) -> Arc<contracts::test_support::MemCatalog> {
+    let containers = entries
+        .into_iter()
+        .map(|(name, ds)| contracts::containers::Container {
+            creation_token: Some(contracts::containers::bucket_creation_token(name, 1, 1)),
+            ..contracts::test_support::MemCatalog::container(
+                contracts::containers::Kind::Bucket,
+                name,
+                ds.0,
+                0,
+            )
+        })
+        .collect();
+    Arc::new(contracts::test_support::MemCatalog::read_only(containers))
 }
 
 pub struct Running {
@@ -83,7 +51,7 @@ impl Running {
     ) -> Self {
         let mut cfg = Config::new(
             super::in_memory_persistent_state(),
-            StaticDirectory::new([("test-bucket", DatasetId(1))]),
+            static_directory([("test-bucket", DatasetId(1))]),
         );
         (cfg.limits.max_object_bytes, cfg.limits.max_spool_bytes) = (8 << 20, 64 << 20);
         cfg.limits.request_timeout = Duration::from_secs(10);

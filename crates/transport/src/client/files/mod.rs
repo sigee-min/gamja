@@ -33,8 +33,15 @@ impl FilesClient {
         client_certificate_pem: &[u8],
         client_key_pem: &[u8],
     ) -> Result<Self> {
-        let tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
-        Self::with_tls_config(config, dataset, Some(tls))
+        Ok(Self::from_connection(
+            Connection::peer_tls(
+                config,
+                server_ca_pem,
+                client_certificate_pem,
+                client_key_pem,
+            )?,
+            dataset,
+        ))
     }
 
     pub(crate) fn with_tls_config(
@@ -89,9 +96,8 @@ impl FilesClient {
         cmd: u8,
         req: &Req,
     ) -> FilesResult<Resp> {
-        let enc = Encoder::json_request(cmd, req).map_err(FilesError::from)?;
         self.connection()?
-            .message(files_wire::PATH, enc, |d| d.json_response())
+            .call_json(files_wire::PATH, cmd, req)
             .map_err(FilesError::from)?
     }
 
@@ -105,10 +111,30 @@ impl FilesClient {
 
     fn call_empty<Resp: DeserializeOwned>(&self, cmd: u8) -> FilesResult<Resp> {
         self.connection()?
-            .message(files_wire::PATH, Encoder::request(cmd), |d| {
-                d.json_response()
-            })
+            .call_cmd_json(files_wire::PATH, cmd)
             .map_err(FilesError::from)?
+    }
+}
+
+impl FilesClient {
+    fn readdir_page<Resp: DeserializeOwned>(
+        &self,
+        directory: u64,
+        after_cookie: Option<u64>,
+        after_name: Option<&str>,
+        limit: usize,
+        include_attrs: bool,
+    ) -> FilesResult<Resp> {
+        self.call_json(
+            files_wire::CMD_READDIR,
+            &files_wire::ReaddirReq {
+                directory,
+                after_cookie,
+                after_name: after_name.map(str::to_owned),
+                limit: limit.clamp(1, MAX_DIR_PAGE_LIMIT),
+                include_attrs,
+            },
+        )
     }
 }
 
@@ -126,16 +152,7 @@ impl FilesNamespaceReadPort for FilesClient {
         self.call_u64(files_wire::CMD_PARENT, inode)
     }
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage> {
-        self.call_json(
-            files_wire::CMD_READDIR,
-            &files_wire::ReaddirReq {
-                directory,
-                after_cookie: Some(after_cookie),
-                after_name: None,
-                limit: limit.clamp(1, MAX_DIR_PAGE_LIMIT),
-                include_attrs: false,
-            },
-        )
+        self.readdir_page(directory, Some(after_cookie), None, limit, false)
     }
     fn readdir_plus(
         &self,
@@ -143,16 +160,7 @@ impl FilesNamespaceReadPort for FilesClient {
         after_cookie: u64,
         limit: usize,
     ) -> FilesResult<DirPage> {
-        self.call_json(
-            files_wire::CMD_READDIR,
-            &files_wire::ReaddirReq {
-                directory,
-                after_cookie: Some(after_cookie),
-                after_name: None,
-                limit: limit.clamp(1, MAX_DIR_PAGE_LIMIT),
-                include_attrs: true,
-            },
-        )
+        self.readdir_page(directory, Some(after_cookie), None, limit, true)
     }
     fn readdir_names(
         &self,
@@ -160,16 +168,7 @@ impl FilesNamespaceReadPort for FilesClient {
         after_name: Option<&str>,
         limit: usize,
     ) -> FilesResult<NameDirPage> {
-        self.call_json(
-            files_wire::CMD_READDIR,
-            &files_wire::ReaddirReq {
-                directory,
-                after_cookie: None,
-                after_name: after_name.map(str::to_owned),
-                limit: limit.clamp(1, MAX_DIR_PAGE_LIMIT),
-                include_attrs: true,
-            },
-        )
+        self.readdir_page(directory, None, after_name, limit, true)
     }
     fn readlink(&self, inode: u64) -> FilesResult<String> {
         self.call_u64(files_wire::CMD_READLINK, inode)

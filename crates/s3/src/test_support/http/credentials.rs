@@ -72,7 +72,7 @@ pub async fn start(
 ) -> Running {
     let mut cfg = Config::new(
         pers,
-        StaticDirectory::new([
+        static_directory([
             ("test-bucket", DatasetId(1)),
             ("hidden-bucket", DatasetId(2)),
         ]),

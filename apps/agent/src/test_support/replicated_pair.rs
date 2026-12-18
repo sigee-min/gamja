@@ -509,7 +509,7 @@ impl K4ReplicatedAgentPair {
 pub fn k4_table_spec(name: String) -> TableSpec {
     TableSpec {
         name,
-        ownership: TableOwnership::User,
+        ownership: TableOwnership::user("root"),
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: "pk".into(),

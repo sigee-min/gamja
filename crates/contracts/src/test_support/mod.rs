@@ -16,7 +16,7 @@ pub use content_slab::ContentSlab;
 pub use durability::{Fault, LocalDurability, Spy};
 pub use mem_catalog::MemCatalog;
 mod mem_slab;
-pub use mem_slab::{HookedSlab, InlineOnly, MemSlab, ReadSpy};
+pub use mem_slab::{InlineOnly, MemSlab};
 #[cfg(feature = "sqs")]
 mod recording_sqs;
 #[cfg(feature = "sqs")]
@@ -52,9 +52,7 @@ pub use mem_projection::MemProjection;
 #[cfg(feature = "table")]
 pub use mem_table::MemTable;
 pub use model::time::ManualClock;
-pub use prop::{
-    DEFAULT_PROP_SEED, PropRng, assert_no_panic, prop_cases, prop_seed, run_prop, splitmix64,
-};
+pub use prop::{PropRng, assert_no_panic, prop_cases, prop_seed, run_prop, splitmix64};
 #[cfg(feature = "control")]
 pub use watch_delta::watch_delta_snapshot_body;
 
@@ -94,18 +92,6 @@ macro_rules! test_slab_acquisitions {
         }
         fn lookup_acquisition(&self, token: &[u8; 32]) -> Result<Option<ExtentPtr>> {
             Ok(self.pins.acquired.lock().get(token).copied())
-        }
-    };
-    (release) => {
-        $crate::test_slab_acquisitions!();
-        fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
-            let mut seen = self.pins.released.lock();
-            for &(token, ptr) in items {
-                if seen.insert(token) {
-                    self.release(&ptr)?;
-                }
-            }
-            Ok(())
         }
     };
 }

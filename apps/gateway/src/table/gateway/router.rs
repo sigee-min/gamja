@@ -221,39 +221,107 @@ impl GatewayApp {
                 Err(rej) => return plane_rejection_response(rej, req_id),
             };
             let result = async {
-                use contracts::stack_rpc::mutation::Effect;
+                use contracts::stack_rpc::mutation::{Action, Effect, Kind, MutationContext};
                 let name = crate::table::mapper::require_table_name(&json_body)?;
                 if contracts::table::is_platform_table_name(name) {
                     return Err(DynamoError::access_denied("platform-managed table"));
                 }
-                let effect = match auth_meta.op {
+                let raw_ctx = request
+                    .headers
+                    .get(contracts::headers::STACK_MUTATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| DynamoError::access_denied("invalid signed table request"))?;
+                let mutation_ctx = MutationContext::decode(raw_ctx, request.body)
+                    .map_err(|_| DynamoError::access_denied("invalid signed table request"))?;
+                if mutation_ctx.kind != Kind::Table || mutation_ctx.name != name {
+                    return Err(DynamoError::access_denied("invalid signed table request"));
+                }
+                contracts::authz::validate_namespace(&mutation_ctx.target.account)
+                    .map_err(|_| DynamoError::access_denied("invalid signed table namespace"))?;
+                let mut invalidate_id = None;
+                let (effect, arn) = match auth_meta.op {
                     TargetOp::CreateTable => {
+                        if mutation_ctx.action != Action::Create {
+                            return Err(DynamoError::access_denied("invalid signed table request"));
+                        }
                         let (spec, partitions) = crate::table::dynamo::decode_create_table(
                             &json_body,
                             self.clock.now_ms(),
+                            contracts::table::TableOwnership::user(&mutation_ctx.target.account),
                         )?;
-                        Effect::CreateTable {
-                            spec: Box::new(spec),
-                            partitions,
-                        }
+                        let arn = self.verifier.table_arn(&mutation_ctx.target.account, name);
+                        (
+                            Effect::CreateTable {
+                                spec: Box::new(spec),
+                                partitions,
+                            },
+                            arn,
+                        )
                     }
-                    TargetOp::UpdateTable => {
-                        Effect::Stream(crate::table::mapper::decode_update_table(&json_body)?.1)
+                    TargetOp::UpdateTable | TargetOp::DeleteTable | TargetOp::DescribeTable => {
+                        let effect = match auth_meta.op {
+                            TargetOp::UpdateTable => Effect::Stream(
+                                crate::table::mapper::decode_update_table(&json_body)?.1,
+                            ),
+                            TargetOp::DeleteTable => Effect::Delete,
+                            TargetOp::DescribeTable => Effect::Recover,
+                            _ => unreachable!(),
+                        };
+                        let exec = Arc::clone(&request_executor);
+                        let lookup_name = name.to_owned();
+                        let resolved =
+                            tokio::task::spawn_blocking(move || exec.resolve_schema(&lookup_name))
+                                .await
+                                .map_err(|_| {
+                                    DynamoError::new(
+                                        DynamoErrorCode::InternalServerError,
+                                        "table authorization temporarily unavailable",
+                                    )
+                                })?;
+                        let arn = match resolved {
+                            Ok(schema) => {
+                                let Some(owner_ns) = schema.user_namespace() else {
+                                    return Err(DynamoError::access_denied(
+                                        "platform-managed table",
+                                    ));
+                                };
+                                contracts::authz::validate_namespace(owner_ns).map_err(|_| {
+                                    DynamoError::access_denied("invalid table owner namespace")
+                                })?;
+                                let arn = self.verifier.table_arn(owner_ns, name);
+                                if matches!(
+                                    auth_meta.op,
+                                    TargetOp::DeleteTable | TargetOp::UpdateTable
+                                ) {
+                                    invalidate_id = Some(schema.id);
+                                }
+                                request_executor.lock_authz_schema(name, schema);
+                                arn
+                            }
+                            Err(err) if err.code == DynamoErrorCode::ResourceNotFoundException => {
+                                self.verifier.table_arn(&mutation_ctx.target.account, name)
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        (effect, arn)
                     }
-                    TargetOp::DeleteTable => Effect::Delete,
-                    TargetOp::DescribeTable => Effect::Recover,
                     _ => return Err(DynamoError::access_denied("unsupported stack operation")),
                 };
-                let arn = self.verifier.resource_arn(Some(name));
                 let mut check = auth::authz::AuthzRequest::new(auth_meta.iam_action, &arn);
                 check.request_id = Some(request_id);
                 check.source_ip = transport.source_ip;
                 check.secure_transport = transport.secure_transport;
-                self.verifier
+                let reply = self
+                    .verifier
                     .inner
                     .publish_stack(request, check, effect)
                     .await
-                    .map_err(DynamoErrorMapper::from_model_error)
+                    .map_err(DynamoErrorMapper::from_model_error)?;
+                if let Some(table_id) = invalidate_id {
+                    self.executor.invalidate_table(table_id);
+                    self.admission.invalidate(table_id);
+                }
+                Ok(reply)
             }
             .await;
             return match result {
@@ -261,7 +329,7 @@ impl GatewayApp {
                 Err(err) => DynamoErrorMapper::to_http_response(&err, req_id),
             };
         }
-        let stream_caller_ns = if is_stream_op(auth_meta.op) {
+        let (caller_namespace, stream_caller_ns) = if is_stream_op(auth_meta.op) {
             match authorize_stream_op(
                 &self.verifier,
                 StreamAuthzParams {
@@ -276,11 +344,11 @@ impl GatewayApp {
             )
             .await
             {
-                Ok(ns) => Some(ns),
+                Ok(ns) => (ns.clone(), Some(ns)),
                 Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
             }
         } else {
-            if let Err(err) = self
+            match self
                 .authorize_tables(
                     request,
                     auth_meta.iam_action,
@@ -291,9 +359,9 @@ impl GatewayApp {
                 )
                 .await
             {
-                return DynamoErrorMapper::to_http_response(&err, req_id);
+                Ok(ns) => (ns, None),
+                Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
             }
-            None
         };
 
         let plane_permit = match preauth.handoff(plane_class) {
@@ -335,6 +403,7 @@ impl GatewayApp {
                     admission: app.admission.as_ref(),
                     streams: streams_ctx.as_ref(),
                     branch_ctx: dispatch_branch_ctx.as_ref(),
+                    caller_namespace: &caller_namespace,
                 };
                 dispatch_target_with_context(&target, json_body.as_ref(), &dispatch_ctx)
             },
@@ -350,7 +419,7 @@ impl GatewayApp {
         table_scoped: bool,
         is_write: bool,
         auth_ctx: &TableAuthContext<'_>,
-    ) -> std::result::Result<(), DynamoError> {
+    ) -> std::result::Result<String, DynamoError> {
         let _ = <TargetOp>::PutItem;
         if tables.is_empty() {
             if table_scoped {
@@ -358,19 +427,20 @@ impl GatewayApp {
                     "table-scoped request requires at least one TableName",
                 ));
             }
-            let _ = self
+            let id = self
                 .verifier
                 .verify_and_authorize_ctx(request, action, None, is_write, auth_ctx)
                 .await?;
-            return Ok(());
+            return Ok(id.namespace);
         }
+        let mut caller_ns = None;
         if tables.len() > 1 {
             let unscoped_branch_ctx = TableAuthContext {
                 branch_ctx: None,
                 ..*auth_ctx
             };
             for &table in tables {
-                let _ = self
+                let id = self
                     .verifier
                     .verify_and_authorize_ctx(
                         request,
@@ -380,26 +450,22 @@ impl GatewayApp {
                         &unscoped_branch_ctx,
                     )
                     .await?;
-                if contracts::table::is_platform_table_name(table) {
-                    return Err(DynamoError::access_denied(format!(
-                        "access to platform-managed table '{table}' is forbidden"
-                    )));
-                }
+                caller_ns = Some(id.namespace);
             }
-            return Ok(());
+            return caller_ns.ok_or_else(|| {
+                DynamoError::validation("table-scoped request requires at least one TableName")
+            });
         }
         for &table in tables {
-            let _ = self
+            let id = self
                 .verifier
                 .verify_and_authorize_ctx(request, action, Some(table), is_write, auth_ctx)
                 .await?;
-            if contracts::table::is_platform_table_name(table) {
-                return Err(DynamoError::access_denied(format!(
-                    "access to platform-managed table '{table}' is forbidden"
-                )));
-            }
+            caller_ns = Some(id.namespace);
         }
-        Ok(())
+        caller_ns.ok_or_else(|| {
+            DynamoError::validation("table-scoped request requires at least one TableName")
+        })
     }
 }
 

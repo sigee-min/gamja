@@ -29,8 +29,12 @@ impl BlockClient {
         client_certificate_pem: &[u8],
         client_key_pem: &[u8],
     ) -> Result<Self> {
-        let tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
-        Self::connect(Connection::peer(config, Some(tls))?)
+        Self::connect(Connection::peer_tls(
+            config,
+            server_ca_pem,
+            client_certificate_pem,
+            client_key_pem,
+        )?)
     }
 
     fn connect(connection: Connection) -> Result<Self> {
@@ -177,12 +181,11 @@ impl BlockAdminClient {
         certificate: &[u8],
         key: &[u8],
     ) -> Result<Self> {
-        let tls = pki::tls::client(ca, certificate, key)?;
-        Ok(Self {
-            connection: Connection::peer(config, Some(tls))?,
+        Ok(Self::from_connection(
+            Connection::peer_tls(config, ca, certificate, key)?,
             shard,
             pool,
-        })
+        ))
     }
 
     fn apply(
