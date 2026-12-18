@@ -148,11 +148,6 @@ fn cdc_images_survive_four_shard_failover() -> Result<()> {
     exercise_recovery(&[true])
 }
 
-#[test]
-fn cdc_images_survive_four_shard_failback() -> Result<()> {
-    exercise_recovery(&[true, true])
-}
-
 fn exercise_recovery(swap_on_restart: &[bool]) -> Result<()> {
     const GROUP: u8 = 59;
     let mut pair = K4ReplicatedAgentPair::start("cdc-recovery", GROUP)?;

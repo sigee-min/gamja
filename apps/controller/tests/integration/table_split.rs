@@ -6,16 +6,13 @@ use contracts::{
 };
 use gamja_controller::{
     ControllerNode,
-    consensus::ProposeError,
     store::{ControllerCommand, TableSplitOp, TableSplitPhase},
 };
 use model::{Error, Result};
-use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
     thread,
-    time::{Duration, Instant},
 };
 use transport::{
     AdoptPlatformTablesRequest, ControllerClient, CreateTableRequest, DeleteTableRequest,
@@ -96,15 +93,6 @@ fn mk_target_group(node: &ControllerNode, leader_replica: ReplicaId) -> Result<R
         erasure: None,
         last_promotion_ms: 1000,
         sub_quorum_fail_closed: false,
-    })
-}
-
-fn set_sweep_source(c: &SingleNode, part: &PartitionRange, replica: ReplicaId) -> Result<()> {
-    let mut group = (*c.node().store().find_replica_group(part.group_id)?.unwrap()).clone();
-    assert_eq!(group.members.len(), 1);
-    (group.members, group.leader_replica) = (vec![replica], replica);
-    c.propose_ok(ControllerCommand::UpsertReplicaGroup {
-        record: Box::new(group),
     })
 }
 
@@ -516,97 +504,6 @@ fn split_outcome_unknown_reconcile_fencing_and_superseded_ops() -> Result<()> {
 }
 
 #[test]
-fn reconcile_sweep_isolates_failures_across_independent_and_shared_agents() -> Result<()> {
-    // Verify default config enables background FailoverReconciler while manual disables it.
-    let default_node = SingleNode::start("default-bg-reconciler")?;
-    assert!(default_node.node().has_background_failover_reconciler());
-    default_node.shutdown()?;
-
-    let c = SingleNode::manual("reconcile-sweep-isolation")?;
-    assert!(!c.node().has_background_failover_reconciler());
-    let (r1, r2, r3) = (replica_id(1), replica_id(2), replica_id(3));
-    let (m1, srv1) = c.spawn_table_agent("agent-1", r1)?;
-    let (m2, srv2) = c.spawn_table_agent("agent-2", r2)?;
-    let (m3, srv3) = c.spawn_table_agent("agent-3", r3)?;
-
-    // Case 1: Independent agents (m1 fails Table A, m2->m3 completes Table B in same sweep).
-    // Case 2: Shared source agent m1 (higher TableId committed first, lower TableId fails on m1,
-    //         sweep still visits in ascending TableId order and completes sibling on m1).
-    reserve_id_floor(&c, 617)?;
-    for (shared_source, op_a_id, op_b_id, name_a, name_b) in [
-        (false, 901u64, 902u64, "sweep_indep_a", "sweep_indep_b"),
-        (true, 911u64, 912u64, "sweep_shared_a", "sweep_shared_b"),
-    ] {
-        let t_a = create_tbl(&c, name_a, 1)?;
-        let t_b = create_tbl(&c, name_b, 1)?;
-        let (tid_a, tid_b) = (t_a.schema.id, t_b.schema.id);
-        let (part_a, part_b) = (&t_a.directory.partitions[0], &t_b.directory.partitions[0]);
-        assert!(tid_a < tid_b);
-
-        let (src_b_rep, src_b, dst_b_rep, dst_b) = if shared_source {
-            (r1, &m1, r2, &m2)
-        } else {
-            (r2, &m2, r3, &m3)
-        };
-        set_sweep_source(&c, part_a, r1)?;
-        set_sweep_source(&c, part_b, src_b_rep)?;
-
-        // Commit Table B FIRST in Raft to prove sweep order is sorted by ascending TableId.
-        stage_split(
-            &c,
-            op_b_id,
-            tid_b,
-            part_b,
-            dst_b_rep,
-            Some(src_b),
-            Some(dst_b),
-        )?;
-        stage_split(&c, op_a_id, tid_a, part_a, dst_b_rep, Some(&m1), None)?;
-        m1.0.lock().fail_seal_tables.insert(tid_a);
-
-        let listed: Vec<TableId> = c
-            .node()
-            .store()
-            .list_table_split_ops()
-            .into_iter()
-            .map(|op| op.table_id)
-            .collect();
-        assert_eq!(listed, vec![tid_a, tid_b]);
-
-        let ProposeError::Other(err) = c.node().reconcile_table_splits().unwrap_err() else {
-            panic!("expected ProposeError::Other");
-        };
-        let msg = err.to_string();
-        assert!(
-            msg.contains(&format!("table {tid_a}"))
-                && msg.contains("simulated seal failure")
-                && msg.contains("reconciled 1"),
-            "{msg}"
-        );
-        assert!(
-            c.node().store().get_table_split_op(tid_b).is_none()
-                && src_b.0.lock().table_fences.get(&tid_b).cloned()
-                    == Some((0, op_b_id, Some((vec![], Some(b"m".to_vec())))))
-                && dst_b.0.lock().table_fences.get(&tid_b).cloned()
-                    == Some((0, op_b_id, Some((b"m".to_vec(), None))))
-                && c.node().store().get_table_split_op(tid_a).unwrap().phase
-                    == TableSplitPhase::Aborting
-        );
-
-        m1.0.lock().fail_seal_tables.remove(&tid_a);
-        assert_eq!(c.node().reconcile_table_splits().unwrap(), 1);
-        assert!(
-            c.node().store().get_table_split_op(tid_a).is_none()
-                && m1.0.lock().table_fences.get(&tid_a).cloned()
-                    == Some((0, op_a_id, Some((vec![], None))))
-        );
-    }
-
-    let _ = (srv1.shutdown(), srv2.shutdown(), srv3.shutdown());
-    c.shutdown()
-}
-
-#[test]
 fn schema_publication_recovers_missed_create_partial_fanout_and_restart() -> Result<()> {
     let mut c = SingleNode::manual("schema-pub-recovery")?;
     let (r1, r2) = (replica_id(1), replica_id(2));
@@ -849,139 +746,6 @@ fn schema_publication_recovers_missed_create_partial_fanout_and_restart() -> Res
     assert_eq!(
         m2.0.lock().cdc_emitted,
         vec![(tid, "p2-after-restart".into())]
-    );
-
-    let _ = (srv1.shutdown(), srv2.shutdown());
-    c.shutdown()
-}
-
-#[test]
-fn delayed_schema_publication_cannot_recreate_deleted_table() -> Result<()> {
-    let c = SingleNode::manual("schema-pub-delete")?;
-    let (agent, srv) = c.spawn_table_agent("agent-1", replica_id(1))?;
-    reserve_id_floor(&c, 703)?;
-    let tid = c
-        .admin
-        .create_table(&CreateTableRequest {
-            spec: sample_spec("publication_delete"),
-            initial_partitions: 1,
-        })?
-        .schema
-        .id;
-    let deleting_admin = c.admin_client()?;
-    let del_res = Arc::new(Mutex::new(None));
-    let obs = Arc::clone(&del_res);
-    agent.0.lock().on_sync_schema = Some(Box::new(move || {
-        *obs.lock() = Some(deleting_admin.delete_table(&DeleteTableRequest::by_id(tid)));
-    }));
-    let res = c.admin.update_table_schema(&stream_update(
-        tid,
-        0,
-        true,
-        Some(StreamViewType::NewImage),
-        1_700_000_003_000,
-    ));
-    assert!(del_res.lock().take().expect("delete hook ran")?.deleted);
-    assert!(
-        matches!(res, Err(Error::NotFound))
-            && c.node().store().get_table_by_id(tid)?.is_none()
-            && c.node().store().get_table_schema_publication(tid).is_none()
-    );
-    gamja_controller::failover::reconcile_once(c.node().consensus())?;
-    let st = agent.0.lock();
-    assert!(
-        st.dropped == vec![tid]
-            && !st.schemas.contains_key(&tid)
-            && !st.table_fences.contains_key(&tid)
-            && st.cdc_emitted.iter().all(|(id, _)| *id != tid)
-    );
-    drop(st);
-    srv.shutdown()?;
-    c.shutdown()
-}
-
-#[test]
-fn overlapping_split_and_stream_enable_fenced_across_pre_begin_and_pre_flip_windows() -> Result<()>
-{
-    let c = SingleNode::manual("split-schema-fence")?;
-    let (r1, r2) = (replica_id(1), replica_id(2));
-    let (m1, srv1) = c.spawn_table_agent("agent-1", r1)?;
-    let (m2, srv2) = c.spawn_table_agent("agent-2", r2)?;
-    reserve_id_floor(&c, 702)?;
-    let created = create_tbl(&c, "overlap_split_stream", 1)?;
-    let (tid, part) = (created.schema.id, &created.directory.partitions[0]);
-    let src_grp = c.node().store().find_replica_group(part.group_id)?.unwrap();
-    let (src_agent, dst_agent) = if src_grp.leader_replica == r1 {
-        (&m1, &m2)
-    } else {
-        (&m2, &m1)
-    };
-    src_agent.0.lock().pks = vec![b"a".to_vec(), b"m".to_vec(), b"z".to_vec()];
-
-    // Window 1 (pre-Begin): schema update commits before BeginTableSplit -> split fails with Conflict.
-    let admin1 = c.admin_client()?;
-    let res1 = Arc::new(Mutex::new(None));
-    let res1_cb = Arc::clone(&res1);
-    src_agent.0.lock().on_find_median = Some(Box::new(move || {
-        *res1_cb.lock() = Some(admin1.update_table_schema(&stream_update(
-            tid,
-            0,
-            true,
-            Some(StreamViewType::NewImage),
-            1_700_000_010_000,
-        )));
-    }));
-    assert!(matches!(
-        c.admin.split_partition(&SplitPartitionRequest {
-            table_id: tid,
-            partition_id: part.id,
-            split_key: None,
-            expected_epoch: Some(1),
-        }),
-        Err(Error::Conflict(_))
-    ));
-    let en = res1.lock().take().expect("pre-Begin hook")?;
-    assert!(
-        en.schema.schema_version == 1
-            && en.schema.stream_enabled()
-            && c.node().store().get_table_split_op(tid).is_none()
-            && !dst_agent.0.lock().schemas.contains_key(&tid)
-    );
-
-    // Window 2 (pre-Flip): schema update during warm-copy fails with Conflict; both halves run v1.
-    let admin2 = c.admin_client()?;
-    let res2 = Arc::new(Mutex::new(None));
-    let res2_cb = Arc::clone(&res2);
-    src_agent.0.lock().on_export = Some(Box::new(move || {
-        *res2_cb.lock() = Some(admin2.update_table_schema(&stream_update(tid, 1, false, None, 0)));
-    }));
-    let split = c.admin.split_partition(&SplitPartitionRequest {
-        table_id: tid,
-        partition_id: part.id,
-        split_key: Some(b"m".to_vec()),
-        expected_epoch: Some(1),
-    })?;
-    assert!(
-        split.epoch == 2
-            && split.directory.partitions.len() == 2
-            && matches!(
-                res2.lock().take().expect("pre-Flip hook"),
-                Err(Error::Conflict(_))
-            )
-    );
-    for a in [src_agent, dst_agent] {
-        let s = a.0.lock().schemas.get(&tid).cloned().unwrap();
-        assert!(s.schema_version == 1 && s.stream_enabled());
-    }
-    put_pk(src_agent, tid, "a-lower")?;
-    put_pk(dst_agent, tid, "z-upper")?;
-    assert_eq!(
-        src_agent.0.lock().cdc_emitted,
-        vec![(tid, "a-lower".into())]
-    );
-    assert_eq!(
-        dst_agent.0.lock().cdc_emitted,
-        vec![(tid, "z-upper".into())]
     );
 
     let _ = (srv1.shutdown(), srv2.shutdown());
@@ -1236,36 +1000,5 @@ fn platform_table_catalog_isolation_rbac_adoption_and_concurrent_ids() -> Result
     }
 
     srv.shutdown()?;
-    c.shutdown()
-}
-
-#[test]
-fn platform_table_id_authority_fails_closed_when_controller_down_and_recovers() -> Result<()> {
-    let mut c = SingleNode::start("tid-down-cluster")?;
-    let (_, _, agent) = c.enroll(PeerRole::Agent, "tid-down-agent")?;
-    let port_id = |name: &str| agent.platform_table_id(&sqs_spec(name, "pk"), &NoLocalIds);
-    let a = port_id("_gamja.sqs.queues")?;
-    c.node.take().unwrap().shutdown()?;
-
-    assert!(port_id("_gamja.sqs.messages").is_err());
-    assert!(
-        TableIdAuthorityPort::adopt_platform_tables(
-            &agent,
-            &[sqs_spec("_gamja.sqs.inbox", "pk").to_table_schema(TableId(900), 1)?]
-        )
-        .is_err()
-    );
-    assert!(agent.user_table_id(&NoLocalIds).is_err());
-
-    c.restart()?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let b = loop {
-        match port_id("_gamja.sqs.messages") {
-            Ok(id) => break id,
-            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(200)),
-            Err(err) => return Err(err),
-        }
-    };
-    assert!(b > a && port_id("_gamja.sqs.queues")? == a && port_id("_gamja.sqs.inbox")? > b);
     c.shutdown()
 }

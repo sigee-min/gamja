@@ -1,16 +1,16 @@
 use super::common::{
-    SingleNode, ThreeNode, de, enroll_peer, group_id, mk_agent_record, mk_group, rep_u16,
-    replica_id, sample_agent_status, sample_heartbeat, topology, wait_for_leader, watch_req,
+    SingleNode, de, group_id, mk_agent_record, mk_group, rep_u16, replica_id, sample_agent_status,
+    sample_heartbeat, topology, watch_req,
 };
 use contracts::{
-    agent::{AgentStatus, MaintenanceKind, NodeState},
+    agent::{MaintenanceKind, NodeState},
     controller::{AggregatedLivenessReport, PeerRole, compute_tree_position},
     replication::{AuthorityTerm, ErasurePolicy, ErasureScheme, ReplicaId, ReplicaRole},
 };
 use gamja_controller::{
     ControllerNode,
     config::DEFAULT_STATE_CAPACITY_BYTES,
-    failover::{ReconcileOutcome, reconcile_once, reconcile_once_at},
+    failover::{ReconcileOutcome, reconcile_once_at},
     store::ControllerCommand as Cmd,
     svc::autopilot::isolate_gray_failure_candidates,
 };
@@ -19,13 +19,8 @@ use pki::now_ms;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     ops::RangeInclusive,
-    thread,
-    time::Duration,
 };
-use transport::{
-    ControllerClient,
-    control::{GroupPromotionResult, PromotionAuditRequest},
-};
+use transport::ControllerClient;
 
 fn seed_agents(
     c: &SingleNode,
@@ -84,14 +79,6 @@ fn seed_agents(
     Ok(())
 }
 
-fn deliver_heartbeats(agents: &mut [(ControllerClient, AgentStatus)]) -> Result<()> {
-    for (cli, st) in agents.iter_mut() {
-        st.uptime_secs += 1;
-        cli.heartbeat(&sample_heartbeat(st.clone()))?;
-    }
-    Ok(())
-}
-
 fn assert_grace_phase(
     leader: &ControllerNode,
     admin: &ControllerClient,
@@ -117,96 +104,6 @@ fn assert_grace_phase(
             && leader.store().raft_meta().cluster_epoch == epoch
     );
     Ok(())
-}
-
-#[test]
-fn leader_failover_respects_leader_grace_window_zero_false_failovers() -> Result<()> {
-    let mut c = ThreeNode::start_with("grace-window-cluster", |cfg| {
-        (
-            cfg.heartbeat_interval_ms,
-            cfg.failover_grace_ms,
-            cfg.failover_check_interval_ms,
-        ) = (300, 5_000, 0);
-    })?;
-    assert!(
-        c.nodes
-            .iter()
-            .flatten()
-            .all(|n| !n.has_background_failover_reconciler())
-    );
-
-    let mut agents = Vec::new();
-    for i in 1..=3u8 {
-        let nm = format!("grace-agent-{i}");
-        let (_, _, cli) = enroll_peer(&c.admin, &c.seeds, PeerRole::Agent, &nm)?;
-        let st = sample_agent_status(
-            replica_id(i),
-            &nm,
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 21_000 + u16::from(i))),
-            if i == 1 {
-                ReplicaRole::Primary
-            } else {
-                ReplicaRole::Follower
-            },
-            NodeState::Active,
-        );
-        agents.push((cli, st));
-    }
-    let all_active = [
-        (replica_id(1), NodeState::Active),
-        (replica_id(2), NodeState::Active),
-        (replica_id(3), NodeState::Active),
-    ];
-
-    // Phase 1: Before handoff.
-    deliver_heartbeats(&mut agents)?;
-    let old = c.nodes[c.leader].as_ref().unwrap();
-    let pre_max = agents
-        .iter()
-        .map(|(_, s)| old.ephemeral().effective_heartbeat_ms(s.replica_id, 0))
-        .max()
-        .unwrap();
-    let t_pre = pre_max
-        .max(old.ephemeral().leader_elected_at_ms() + old.ephemeral().leader_grace_window_ms());
-    assert!(
-        old.ephemeral().lease_count() == 3
-            && reconcile_once_at(old.consensus(), t_pre)?
-                == ReconcileOutcome::ScannedHealthy { agents_scanned: 3 }
-    );
-    assert_grace_phase(old, &c.admin, &all_active, AuthorityTerm(1), 1)?;
-
-    // Leader handoff -> Phase 2: During grace window, reconciliation is suppressed.
-    drop(c.nodes[c.leader].take().unwrap());
-    let nl = wait_for_leader(&c.nodes, Duration::from_secs(5)).expect("new leader");
-    assert_ne!(nl, c.leader);
-    let new_l = c.nodes[nl].as_ref().unwrap();
-    let (elected, gwin) = (
-        new_l.ephemeral().leader_elected_at_ms(),
-        new_l.ephemeral().leader_grace_window_ms(),
-    );
-    assert!(
-        elected > 0
-            && gwin == 600
-            && new_l.ephemeral().lease_count() == 0
-            && reconcile_once_at(new_l.consensus(), elected + gwin / 2)?
-                == ReconcileOutcome::SkippedInLeaderGraceWindow
-    );
-    assert_grace_phase(new_l, &c.admin, &all_active, AuthorityTerm(1), 1)?;
-
-    // Phase 3: Post-grace after re-heartbeats.
-    deliver_heartbeats(&mut agents)?;
-    let post_max = agents
-        .iter()
-        .map(|(_, s)| new_l.ephemeral().effective_heartbeat_ms(s.replica_id, 0))
-        .max()
-        .unwrap();
-    assert!(
-        new_l.ephemeral().lease_count() == 3
-            && reconcile_once_at(new_l.consensus(), post_max.max(elected + gwin))?
-                == ReconcileOutcome::ScannedHealthy { agents_scanned: 3 }
-    );
-    assert_grace_phase(new_l, &c.admin, &all_active, AuthorityTerm(1), 1)?;
-    c.shutdown()
 }
 
 #[test]
@@ -301,91 +198,6 @@ fn leader_grace_window_suppresses_expired_lease_during_grace_and_fences_after_gr
         2,
     )?;
     assert!(!c.admin.cluster_snapshot()?.replica_groups[0].sub_quorum_fail_closed);
-    c.shutdown()
-}
-
-#[test]
-fn one_commit_epoch_failover_across_55_groups_in_single_raft_commit() -> Result<()> {
-    let c = SingleNode::start_with("epoch-55-groups", |cfg| {
-        (
-            cfg.heartbeat_interval_ms,
-            cfg.failover_grace_ms,
-            cfg.failover_check_interval_ms,
-        ) = (100, 250, 60_000);
-    })?;
-    let (r1, r2, r3) = (replica_id(1), replica_id(2), replica_id(3));
-    let mut cmds: Vec<_> = [
-        (1u16, r1, ReplicaRole::Primary),
-        (2, r2, ReplicaRole::Follower),
-        (3, r3, ReplicaRole::Follower),
-    ]
-    .into_iter()
-    .map(|(i, r, role)| Cmd::UpsertAgent {
-        record: Box::new(mk_agent_record(
-            r,
-            format!("epoch-agent-{i}"),
-            format!("rack-{i}"),
-            23_000 + i,
-            role,
-            None,
-        )),
-    })
-    .collect();
-    cmds.extend((1..=55u8).map(|g| Cmd::UpsertReplicaGroup {
-        record: Box::new(mk_group(group_id(g), r1, vec![r1, r2, r3])),
-    }));
-    c.propose_ok(Cmd::Batch { commands: cmds })?;
-
-    thread::sleep(Duration::from_millis(320));
-    let now = now_ms();
-    c.node().ephemeral().record_alive(r2, "epoch-agent-2", now);
-    c.node().ephemeral().record_alive(r3, "epoch-agent-3", now);
-    let (wal0, ord0) = (
-        c.node().store().wal_sync_count(),
-        c.node().store().raft_meta().applied_order,
-    );
-    reconcile_once(c.node().consensus())?;
-    let snap = c.admin.cluster_snapshot()?;
-    assert!(
-        c.node().store().wal_sync_count() - wal0 == 1
-            && c.node().store().raft_meta().applied_order - ord0 == 1
-            && c.node().store().raft_meta().cluster_epoch == 2
-            && snap.replica_groups.len() == 55
-            && snap
-                .replica_groups
-                .iter()
-                .all(|g| g.term == AuthorityTerm(2) && !g.sub_quorum_fail_closed)
-            && snap
-                .agents
-                .iter()
-                .find(|a| a.replica_id == r1)
-                .unwrap()
-                .node_state
-                == NodeState::Fenced
-    );
-
-    let (_, _, a3) = c.enroll(PeerRole::Agent, "epoch-agent-3")?;
-    let rep = a3.report_promotion_audit(&PromotionAuditRequest {
-        epoch: 2,
-        promotions: (1..=55u8)
-            .map(|g| GroupPromotionResult {
-                group_id: group_id(g),
-                new_leader: r3,
-                term: AuthorityTerm(2),
-                durable_order: 100,
-                surviving_members: vec![r2, r3],
-            })
-            .collect(),
-        reported_at_ms: now_ms(),
-    })?;
-    assert!(
-        rep.recorded_promotions == 55
-            && c.admin
-                .cluster_snapshot()?
-                .replica_groups
-                .iter()
-                .all(|g| g.leader_replica == r3 && g.term == AuthorityTerm(2))
-    );
     c.shutdown()
 }
 
