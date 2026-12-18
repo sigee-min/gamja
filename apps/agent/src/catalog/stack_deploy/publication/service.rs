@@ -21,8 +21,6 @@ use std::sync::Arc;
 pub struct Owners {
     pub registry: Publications,
     pub rdb: Arc<rdb::RdbEngine>,
-    #[cfg(test)]
-    pub before_drop_step: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     pub queues: Arc<SqsEngine>,
     pub catalog: Arc<Catalog>,
 }
@@ -377,10 +375,6 @@ impl ServiceOwner for Owners {
                     self.rdb.drop_owned_database(
                         *plan,
                         |close, actions, effect| {
-                            #[cfg(test)]
-                            if let Some(hook) = &self.before_drop_step {
-                                hook()?;
-                            }
                             svc.database_step(
                                 &scope,
                                 &lease,

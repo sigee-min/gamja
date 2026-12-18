@@ -1188,59 +1188,6 @@ impl K4BucketFixture {
 
 #[test]
 fn as_of_reads_fail_closed_when_new_generation_is_fenced_before_job_checkpoint() -> Result<()> {
-    assert_fenced_generation_reads(true)
-}
-
-fn bucket_branch_rpc(
-    router: &Arc<MicroStoreRouter>,
-    catalog: Arc<Catalog>,
-    slab: Arc<dyn SlabPort>,
-    table_router: &Arc<MicroStoreTableRouter>,
-    rpc: &Arc<AgentAutoRagRpc>,
-) -> AgentBranchRpc {
-    let branch_router = Arc::new(MicroStoreBranchRouter::new(
-        router.clone(),
-        catalog.clone(),
-        table_router.clone(),
-    ));
-    let stack = Arc::new(StackBranchService::new(StackBranchDeps {
-        branch_router: branch_router.clone(),
-        catalog,
-        table_router: table_router.clone(),
-        table_port: table_router.clone(),
-        ensure_port: table_router.clone(),
-    }));
-    AgentBranchRpc::new(
-        branch_router,
-        slab,
-        table_router.clone(),
-        rpc.clone(),
-        None,
-        stack,
-    )
-}
-
-// A branch fork provisions the decision table from the same embedded ID allocator.
-// Advance the allocator to a shard that can be fenced independently.
-fn place_staging_generation(
-    router: &MicroStoreRouter,
-    table_router: &MicroStoreTableRouter,
-    serving_shards: &[u32],
-) -> Result<()> {
-    let probe = TableSpec::from(plain_table_schema(TableId(1), "placement_probe"));
-    for _ in 0..32 {
-        let next = EmbeddedTableIdCatalog.user_table_id(table_router)?;
-        let target = router.shard_for_key_healthy(&next.0.to_be_bytes())?;
-        if !serving_shards.contains(&target.shard_id) {
-            return Ok(());
-        }
-        let probe_id = table_router.create_table(&probe)?.id;
-        table_router.delete_table(probe_id)?;
-    }
-    panic!("no independent staging shard");
-}
-
-fn assert_fenced_generation_reads(commit_swap: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let K4BucketFixture {
         router,
@@ -1354,49 +1301,45 @@ fn assert_fenced_generation_reads(commit_swap: bool) -> Result<()> {
     };
     assert_eq!(describe(main_as_of(after_switch))?, (active, 4));
 
-    let mut post_activation = None;
-    if commit_swap {
-        // Commit just the first half of the cross-shard swap. The old name is still
-        // bound on its shard and the Auto-RAG job still lists the old generation.
-        let new_runtime = table_router.engine_for_table(pending)?;
-        new_runtime
-            .engine()
-            .bind_table_name_for_generation(&name, pending, &|| switch_at)?;
-        assert_eq!(
-            rag.zero_egress_worker().get_bucket_job("k4docs")?,
-            Some(job)
-        );
-        assert!(matches!(
-            catalog_port.read_generation_activation(pending),
-            GenerationActivation::Activated(at) if at == switch_at
-        ));
-        assert_eq!(describe(main_as_of(before_switch))?, (active, 4));
-        assert_eq!(describe(main_as_of(after_switch))?, (pending, 8));
+    // Commit just the first half of the cross-shard swap. The old name is still
+    // bound on its shard and the Auto-RAG job still lists the old generation.
+    let new_runtime = table_router.engine_for_table(pending)?;
+    new_runtime
+        .engine()
+        .bind_table_name_for_generation(&name, pending, &|| switch_at)?;
+    assert_eq!(
+        rag.zero_egress_worker().get_bucket_job("k4docs")?,
+        Some(job)
+    );
+    assert!(matches!(
+        catalog_port.read_generation_activation(pending),
+        GenerationActivation::Activated(at) if at == switch_at
+    ));
+    assert_eq!(describe(main_as_of(before_switch))?, (active, 4));
+    assert_eq!(describe(main_as_of(after_switch))?, (pending, 8));
 
-        new_runtime.engine().record_branch_timestamp(after_switch)?;
-        let branch = fork_branch(
-            &branch_rpc,
-            &pending.get().to_string(),
-            "new-generation",
-            after_switch,
-        )?;
-        assert_eq!(describe(branch_ctx(&branch))?, (pending, 8));
+    new_runtime.engine().record_branch_timestamp(after_switch)?;
+    let branch = fork_branch(
+        &branch_rpc,
+        &pending.get().to_string(),
+        "new-generation",
+        after_switch,
+    )?;
+    assert_eq!(describe(branch_ctx(&branch))?, (pending, 8));
 
-        runtime.engine().record_branch_timestamp(after_switch)?;
-        let stale = fork_branch(
-            &branch_rpc,
-            &active.get().to_string(),
-            "post-activation-old-shard",
-            after_switch,
-        )?;
-        assert!(matches!(
-            runtime.branch_store().get_branch(&stale),
-            Err(Error::NotFound)
-        ));
-        assert!(new_runtime.branch_store().get_branch(&stale).is_ok());
-        assert_eq!(describe(branch_ctx(&stale))?, (pending, 8));
-        post_activation = Some((branch, stale));
-    }
+    runtime.engine().record_branch_timestamp(after_switch)?;
+    let stale = fork_branch(
+        &branch_rpc,
+        &active.get().to_string(),
+        "post-activation-old-shard",
+        after_switch,
+    )?;
+    assert!(matches!(
+        runtime.branch_store().get_branch(&stale),
+        Err(Error::NotFound)
+    ));
+    assert!(new_runtime.branch_store().get_branch(&stale).is_ok());
+    assert_eq!(describe(branch_ctx(&stale))?, (pending, 8));
 
     assert!(staging_shard.fence("generation metadata unavailable"));
     assert!(matches!(
@@ -1409,18 +1352,16 @@ fn assert_fenced_generation_reads(commit_swap: bool) -> Result<()> {
             Err(Error::ResourceExhausted(_))
         ));
     }
-    if let Some((branch, stale)) = post_activation {
-        for fork in [&branch, &stale] {
-            assert!(matches!(
-                describe(branch_ctx(fork)),
-                Err(Error::ResourceExhausted(_))
-            ));
-        }
+    for fork in [&branch, &stale] {
         assert!(matches!(
-            query_branch_vectors(&branch_rpc, &stale, active, 4),
+            describe(branch_ctx(fork)),
             Err(Error::ResourceExhausted(_))
         ));
     }
+    assert!(matches!(
+        query_branch_vectors(&branch_rpc, &stale, active, 4),
+        Err(Error::ResourceExhausted(_))
+    ));
     for (branch, vectors) in branches {
         let mut ctx = branch_ctx(&branch);
         ctx.as_of_ms = Some(after_switch);
@@ -1434,12 +1375,57 @@ fn assert_fenced_generation_reads(commit_swap: bool) -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn law4_multi_shard_k4_rpc_generation_swap_and_free_form_rejection() -> Result<()> {
-    assert_cross_shard_generation_history(false)
+fn bucket_branch_rpc(
+    router: &Arc<MicroStoreRouter>,
+    catalog: Arc<Catalog>,
+    slab: Arc<dyn SlabPort>,
+    table_router: &Arc<MicroStoreTableRouter>,
+    rpc: &Arc<AgentAutoRagRpc>,
+) -> AgentBranchRpc {
+    let branch_router = Arc::new(MicroStoreBranchRouter::new(
+        router.clone(),
+        catalog.clone(),
+        table_router.clone(),
+    ));
+    let stack = Arc::new(StackBranchService::new(StackBranchDeps {
+        branch_router: branch_router.clone(),
+        catalog,
+        table_router: table_router.clone(),
+        table_port: table_router.clone(),
+        ensure_port: table_router.clone(),
+    }));
+    AgentBranchRpc::new(
+        branch_router,
+        slab,
+        table_router.clone(),
+        rpc.clone(),
+        None,
+        stack,
+    )
 }
 
-fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()> {
+// A branch fork provisions the decision table from the same embedded ID allocator.
+// Advance the allocator to a shard that can be fenced independently.
+fn place_staging_generation(
+    router: &MicroStoreRouter,
+    table_router: &MicroStoreTableRouter,
+    serving_shards: &[u32],
+) -> Result<()> {
+    let probe = TableSpec::from(plain_table_schema(TableId(1), "placement_probe"));
+    for _ in 0..32 {
+        let next = EmbeddedTableIdCatalog.user_table_id(table_router)?;
+        let target = router.shard_for_key_healthy(&next.0.to_be_bytes())?;
+        if !serving_shards.contains(&target.shard_id) {
+            return Ok(());
+        }
+        let probe_id = table_router.create_table(&probe)?.id;
+        table_router.delete_table(probe_id)?;
+    }
+    panic!("no independent staging shard");
+}
+
+#[test]
+fn law4_multi_shard_k4_rpc_generation_swap_and_free_form_rejection() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let K4BucketFixture {
         router,
@@ -1662,33 +1648,6 @@ fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()
         current_engine.branch_store().get_branch(&post_swap_hist),
         Err(Error::NotFound)
     ));
-    if fence_later_staging {
-        // Advance the real allocator until g2 can be fenced independently of
-        // the metadata authority, the historical generation, and the fork.
-        let serving_shards = [
-            router.primary_shard().shard_id,
-            old_shard.shard_id,
-            new_shard.shard_id,
-        ];
-        place_staging_generation(&router, &table_router, &serving_shards)?;
-        let mut r2 = put_req("k4docs", true);
-        r2.provider_id = Some("p0".into());
-        rpc.handle(AutoRagRpcReq::PutBucketAutoIndex(r2))?;
-        let staged = worker
-            .get_bucket_job("k4docs")?
-            .unwrap()
-            .pending_generation
-            .unwrap();
-        assert_eq!(staged.generation, 2);
-        let staging_shard = router.shard_for_key_healthy(&staged.table_id.0.to_be_bytes())?;
-        assert!(!serving_shards.contains(&staging_shard.shard_id));
-        assert!(staging_shard.fence("later generation metadata unavailable"));
-        assert!(matches!(
-            rag.catalog_port()
-                .read_generation_activation(staged.table_id),
-            GenerationActivation::Unavailable(_)
-        ));
-    }
     let described_hist = branch_rpc.handle_table_branch(BranchTableRpcReq::DescribeTable {
         ctx: branch_ctx(&post_swap_hist),
         table_name: tname.to_string(),
@@ -1706,10 +1665,6 @@ fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()
         query_branch_vectors(&branch_rpc, &post_swap_hist, g1_id, 4)?,
         original
     );
-    if fence_later_staging {
-        let _ = workers.shutdown();
-        return Ok(());
-    }
     assert_eq!(rag.drain_retired_generations(&mut job, u64::MAX)?, 0);
     assert_eq!(
         worker

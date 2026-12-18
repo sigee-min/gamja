@@ -81,14 +81,6 @@ fn next(value: u64) -> StackBranchResult<u64> {
         .ok_or_else(|| StackBranchError::Internal("stack fence exhausted".into()))
 }
 
-#[cfg(test)]
-#[derive(Default, Clone, Copy)]
-pub(super) struct ListReads {
-    pub(super) queries: usize,
-    pub(super) rows: usize,
-    pub(super) bytes: usize,
-}
-
 /// Platform-table registry adapter for `_gamja.branch.stacks`.
 pub(super) struct StackRegistry {
     table: Arc<dyn TablePort>,
@@ -99,8 +91,6 @@ pub(super) struct StackRegistry {
     // Keep physical GSI keys private. Eviction or Agent restart requires a fresh list.
     cursors: ShardedCache<String, ListCursor>,
     recovery: Mutex<BTreeMap<&'static str, TableKey>>,
-    #[cfg(test)]
-    pub(super) list_reads: Mutex<ListReads>,
 }
 
 impl StackRegistry {
@@ -117,8 +107,6 @@ impl StackRegistry {
             table_id: OnceLock::new(),
             cursors: ShardedCache::new(4096),
             recovery: Mutex::default(),
-            #[cfg(test)]
-            list_reads: Default::default(),
         }
     }
 
@@ -389,17 +377,6 @@ impl StackRegistry {
                 .transpose()?,
         };
         let resp = self.table.query(&query).map_err(map_table_err)?;
-        #[cfg(test)]
-        {
-            let mut reads = self.list_reads.lock();
-            reads.queries += 1;
-            reads.rows += resp.scanned_count;
-            reads.bytes += resp
-                .items
-                .iter()
-                .map(|item| contracts::table::validated_item_bytes(item, usize::MAX).unwrap())
-                .sum::<usize>();
-        }
         let checkpoints = resp
             .items
             .into_iter()

@@ -27,14 +27,19 @@ fn sign_k8s_jwt(
     encode(&hdr, &claims, enc).expect("sign test jwt")
 }
 
+fn jwk_entry(kid: &str, kp: &pki::GeneratedKeypair) -> serde_json::Value {
+    serde_json::json!({
+        "kty": "EC",
+        "crv": "P-256",
+        "kid": kid,
+        "x": URL_SAFE_NO_PAD.encode(&kp.pubkey_sec1[1..33]),
+        "y": URL_SAFE_NO_PAD.encode(&kp.pubkey_sec1[33..65]),
+    })
+}
+
 fn test_issuer() -> (K8sEnrollConfig, EncodingKey) {
     let issuer_kp = generate_keypair_and_pop(|pk| pk.to_vec()).expect("issuer keygen");
-    let x = URL_SAFE_NO_PAD.encode(&issuer_kp.pubkey_sec1[1..33]);
-    let y = URL_SAFE_NO_PAD.encode(&issuer_kp.pubkey_sec1[33..65]);
-    let jwks = serde_json::json!({
-        "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k8s-sa-1", "x": x, "y": y }]
-    })
-    .to_string();
+    let jwks = serde_json::json!({ "keys": [jwk_entry("k8s-sa-1", &issuer_kp)] }).to_string();
     let cfg = K8sEnrollConfig {
         enabled: true,
         namespace: "gamja".into(),
@@ -48,6 +53,24 @@ fn test_issuer() -> (K8sEnrollConfig, EncodingKey) {
     };
     let enc = EncodingKey::from_ec_der(&issuer_kp.key_pkcs8_der);
     (cfg, enc)
+}
+
+fn enroll_req_from_jwt(
+    jwt: String,
+    node_id: &str,
+    dns_names: Vec<String>,
+    ip_addrs: Vec<String>,
+) -> (EnrollK8sRequest, pki::GeneratedKeypair) {
+    let kp = generate_keypair_and_pop(|pk| enroll_k8s_pop_message(&jwt, pk)).expect("node keygen");
+    let req = EnrollK8sRequest {
+        jwt,
+        node_id: node_id.to_owned(),
+        dns_names,
+        ip_addrs,
+        pubkey_sec1: kp.pubkey_sec1.clone(),
+        pop_signature: kp.pop_signature.clone(),
+    };
+    (req, kp)
 }
 
 fn build_enroll_req(
@@ -67,15 +90,13 @@ fn build_enroll_req(
         DEFAULT_K8S_ENROLL_AUDIENCE,
         pod_name,
     );
-    let kp = generate_keypair_and_pop(|pk| enroll_k8s_pop_message(&jwt, pk)).expect("node keygen");
-    EnrollK8sRequest {
+    enroll_req_from_jwt(
         jwt,
-        node_id: node_id.to_owned(),
-        dns_names: dns_names.into_iter().map(str::to_owned).collect(),
-        ip_addrs: ip_addrs.into_iter().map(str::to_owned).collect(),
-        pubkey_sec1: kp.pubkey_sec1,
-        pop_signature: kp.pop_signature,
-    }
+        node_id,
+        dns_names.into_iter().map(str::to_owned).collect(),
+        ip_addrs.into_iter().map(str::to_owned).collect(),
+    )
+    .0
 }
 
 #[test]
@@ -99,57 +120,29 @@ fn k8s_sa_jwt_and_pop_verifies_spiffe_role_and_rejects_bad_claims() {
     bad_pop.pop_signature[0] ^= 0xff;
     assert!(verify_k8s_jwt_and_pop(&cfg, &bad_pop, None).is_err());
 
-    let wrong_aud = sign_k8s_jwt(
-        "k8s-sa-1",
-        &enc,
-        "https://kubernetes.default.svc.cluster.local",
-        "system:serviceaccount:gamja:release-id-vault",
-        "other-aud",
-        Some("release-id-vault-0"),
-    );
-    let wrong_aud_kp = generate_keypair_and_pop(|pk| enroll_k8s_pop_message(&wrong_aud, pk))
-        .expect("wrong aud keygen");
-    assert!(
-        verify_k8s_jwt_and_pop(
-            &cfg,
-            &EnrollK8sRequest {
-                jwt: wrong_aud,
-                node_id: "n".into(),
-                dns_names: vec![],
-                ip_addrs: vec![],
-                pubkey_sec1: wrong_aud_kp.pubkey_sec1,
-                pop_signature: wrong_aud_kp.pop_signature,
-            },
-            None,
-        )
-        .is_err()
-    );
-
-    let wrong_sa = sign_k8s_jwt(
-        "k8s-sa-1",
-        &enc,
-        "https://kubernetes.default.svc.cluster.local",
-        "system:serviceaccount:gamja:evil-id-vault",
-        DEFAULT_K8S_ENROLL_AUDIENCE,
-        Some("evil-0"),
-    );
-    let wrong_sa_kp = generate_keypair_and_pop(|pk| enroll_k8s_pop_message(&wrong_sa, pk))
-        .expect("wrong sa keygen");
-    assert!(
-        verify_k8s_jwt_and_pop(
-            &cfg,
-            &EnrollK8sRequest {
-                jwt: wrong_sa,
-                node_id: "n".into(),
-                dns_names: vec![],
-                ip_addrs: vec![],
-                pubkey_sec1: wrong_sa_kp.pubkey_sec1,
-                pop_signature: wrong_sa_kp.pop_signature,
-            },
-            None,
-        )
-        .is_err()
-    );
+    for (sub, aud, pod) in [
+        (
+            "system:serviceaccount:gamja:release-id-vault",
+            "other-aud",
+            Some("release-id-vault-0"),
+        ),
+        (
+            "system:serviceaccount:gamja:evil-id-vault",
+            DEFAULT_K8S_ENROLL_AUDIENCE,
+            Some("evil-0"),
+        ),
+    ] {
+        let jwt = sign_k8s_jwt(
+            "k8s-sa-1",
+            &enc,
+            "https://kubernetes.default.svc.cluster.local",
+            sub,
+            aud,
+            pod,
+        );
+        let (bad_req, _) = enroll_req_from_jwt(jwt, "n", vec![], vec![]);
+        assert!(verify_k8s_jwt_and_pop(&cfg, &bad_req, None).is_err());
+    }
 }
 
 #[test]
@@ -225,21 +218,12 @@ fn k8s_enrollment_maps_edge_and_signs_gateway_server_auth_certs_with_sans() {
             DEFAULT_K8S_ENROLL_AUDIENCE,
             Some(&pod),
         );
-        let kp =
-            generate_keypair_and_pop(|pk| enroll_k8s_pop_message(&jwt, pk)).expect("gw keygen");
         let dns_names = vec![
             format!("release-{component}"),
             format!("release-{component}.gamja.svc.cluster.local"),
         ];
         let ip_addrs = vec!["127.0.0.1".to_owned()];
-        let req = EnrollK8sRequest {
-            jwt,
-            node_id: "fallback".into(),
-            dns_names: dns_names.clone(),
-            ip_addrs: ip_addrs.clone(),
-            pubkey_sec1: kp.pubkey_sec1.clone(),
-            pop_signature: kp.pop_signature.clone(),
-        };
+        let (req, kp) = enroll_req_from_jwt(jwt, "fallback", dns_names.clone(), ip_addrs.clone());
         let verified = verify_k8s_jwt_and_pop(&cfg, &req, None).expect("gw enrollment");
         assert_eq!(verified.role, expected_role);
         assert_eq!(verified.node_id, pod);
@@ -383,18 +367,14 @@ fn jwks_json_with_count(
 ) -> String {
     let keys: Vec<_> = (0..count)
         .map(|idx| {
-            let kp = if idx == active_index {
-                active_kp
-            } else {
-                filler_kp
-            };
-            serde_json::json!({
-                "kty": "EC",
-                "crv": "P-256",
-                "kid": format!("k8s-sa-{idx}"),
-                "x": URL_SAFE_NO_PAD.encode(&kp.pubkey_sec1[1..33]),
-                "y": URL_SAFE_NO_PAD.encode(&kp.pubkey_sec1[33..65]),
-            })
+            jwk_entry(
+                &format!("k8s-sa-{idx}"),
+                if idx == active_index {
+                    active_kp
+                } else {
+                    filler_kp
+                },
+            )
         })
         .collect();
     serde_json::json!({ "keys": keys }).to_string()
@@ -415,15 +395,13 @@ fn build_enroll_req_with_kid(
         DEFAULT_K8S_ENROLL_AUDIENCE,
         pod_name,
     );
-    let kp = generate_keypair_and_pop(|pk| enroll_k8s_pop_message(&jwt, pk)).expect("node keygen");
-    EnrollK8sRequest {
+    enroll_req_from_jwt(
         jwt,
-        node_id: "fallback".into(),
-        dns_names: vec![format!("release-{sa_component}")],
-        ip_addrs: vec![],
-        pubkey_sec1: kp.pubkey_sec1,
-        pop_signature: kp.pop_signature,
-    }
+        "fallback",
+        vec![format!("release-{sa_component}")],
+        vec![],
+    )
+    .0
 }
 
 fn spawn_single_response_jwks_server(body: String) -> (String, std::thread::JoinHandle<()>) {
@@ -501,20 +479,8 @@ fn k8s_enrollment_enforces_canonical_jwks_key_limit_for_env_file_and_url_sources
     // Duplicate `kid` is rejected by canonical `pki::jwks::parse_jwks`.
     let dup_jwks = serde_json::json!({
         "keys": [
-            {
-                "kty": "EC",
-                "crv": "P-256",
-                "kid": "k8s-sa-0",
-                "x": URL_SAFE_NO_PAD.encode(&signer_kp.pubkey_sec1[1..33]),
-                "y": URL_SAFE_NO_PAD.encode(&signer_kp.pubkey_sec1[33..65]),
-            },
-            {
-                "kty": "EC",
-                "crv": "P-256",
-                "kid": "k8s-sa-0",
-                "x": URL_SAFE_NO_PAD.encode(&filler_kp.pubkey_sec1[1..33]),
-                "y": URL_SAFE_NO_PAD.encode(&filler_kp.pubkey_sec1[33..65]),
-            },
+            jwk_entry("k8s-sa-0", &signer_kp),
+            jwk_entry("k8s-sa-0", &filler_kp),
         ]
     })
     .to_string();

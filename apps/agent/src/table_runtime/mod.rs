@@ -26,8 +26,6 @@ pub use gsi_router::{
 };
 pub use metrics::{TableRuntimeMetrics, TableRuntimeMetricsSnapshot};
 pub use workers::GsiRecordSink;
-#[cfg(test)]
-pub use workers::NoopGsiRecordSink;
 
 use crate::runtime::ActiveMaintenanceTracker;
 use contracts::{

@@ -97,8 +97,6 @@ pub(in crate::catalog::stack_branch) fn encode_checkpoint(row: &StackRow, row_et
     if let Some(err) = &stack.error {
         item.insert(attrs::ERROR.to_owned(), AttributeValue::S(err.clone()));
     }
-    #[cfg(test)]
-    super::super::tests::measure_write(&item);
     item
 }
 

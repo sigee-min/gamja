@@ -21,16 +21,13 @@ pub(super) fn record(row: &StackRow, part: StackPlanPart) -> StackBranchResult<I
         StackPlanPart::Cuts => serde_json::to_string(&row.shard_cuts),
     }
     .map_err(|e| StackBranchError::Internal(format!("encode stack plan: {e}")))?;
-    let item = Item::from([
+    Ok(Item::from([
         (
             attrs::PK.into(),
             AttributeValue::S(part.pk(&row.stack.stack_id)),
         ),
         (part.attribute().into(), AttributeValue::S(json)),
-    ]);
-    #[cfg(test)]
-    super::super::tests::measure_write(&item);
-    Ok(item)
+    ]))
 }
 
 impl StackRegistry {
@@ -63,10 +60,6 @@ impl StackRegistry {
                     }
                     Err(err) => invalid(item, err)?,
                 }
-            }
-            #[cfg(test)]
-            if let Some(action) = super::super::tests::BEFORE_PLAN_READ.take() {
-                action();
             }
             let records = self.batch_records(table_id, keys.into_iter().map(key).collect())?;
             // Deletion removes the checkpoint and both immutable plans atomically.

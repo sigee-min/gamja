@@ -88,8 +88,6 @@ pub struct AgentQuotaRuntime {
     pub(super) usage_gate: RwLock<()>,
     /// Datasets whose cached usage took a committed fallback delta after a failed durable read.
     pub(super) stale_datasets: Mutex<BTreeSet<DatasetId>>,
-    #[cfg(test)]
-    pub(super) inject_refresh_failure: std::sync::atomic::AtomicBool,
     /// Serializes size sampling, publication, and settlement per object target.
     object_targets: Arc<ObjectTargets>,
     pub(super) soft_warnings_total: AtomicU64,
@@ -129,8 +127,6 @@ impl AgentQuotaRuntime {
             dataset_refresh_locks: std::array::from_fn(|_| Mutex::new(())),
             usage_gate: RwLock::new(()),
             stale_datasets: Mutex::new(BTreeSet::new()),
-            #[cfg(test)]
-            inject_refresh_failure: std::sync::atomic::AtomicBool::new(false),
             object_targets: Arc::default(),
             soft_warnings_total: AtomicU64::new(0),
             hard_rejections_total: AtomicU64::new(0),

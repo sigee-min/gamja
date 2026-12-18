@@ -328,8 +328,6 @@ pub(super) struct PlanIndex {
     pub(super) targets: Vec<PinTargets>,
     pub(super) identities: Vec<ResourceId>,
     pub(super) member_cuts: Vec<usize>,
-    #[cfg(test)]
-    pub(super) visits: (usize, usize),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -358,21 +356,13 @@ impl PlanIndex {
         members: impl ExactSizeIterator<Item = StackBranchResult<ResolvedMember>>,
         cuts: &[StackShardCut],
     ) -> StackBranchResult<Self> {
-        #[cfg(test)]
-        super::tests::INDEX_BUILDS.set(super::tests::INDEX_BUILDS.get() + 1);
         let mut positions = HashMap::with_capacity(cuts.len());
         let mut index = Self {
             targets: vec![PinTargets::default(); cuts.len()],
             identities: Vec::with_capacity(members.len()),
             member_cuts: Vec::with_capacity(members.len()),
-            #[cfg(test)]
-            visits: (0, 0),
         };
         for (pos, cut) in cuts.iter().enumerate() {
-            #[cfg(test)]
-            {
-                index.visits.0 += 1;
-            }
             if positions.insert(cut.shard_id, pos).is_some() {
                 return Err(StackBranchError::Internal(
                     "duplicate stack shard cut".into(),
@@ -382,10 +372,6 @@ impl PlanIndex {
         for member in members {
             let member = member?;
             index.identities.push(member.resource_id);
-            #[cfg(test)]
-            {
-                index.visits.1 += 1;
-            }
             let &pos = positions.get(&member.shard_id).ok_or_else(|| {
                 StackBranchError::Internal(format!("missing cut for shard {}", member.shard_id))
             })?;

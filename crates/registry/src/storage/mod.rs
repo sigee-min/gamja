@@ -38,33 +38,8 @@ pub(crate) use uploads::{
     terminal_upload_tx,
 };
 
-#[cfg(test)]
-type Hook = std::sync::Arc<parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
-
 #[derive(Clone)]
 pub(crate) struct RegistryTables {
-    #[cfg(test)]
-    pub before_retire: Hook,
-    #[cfg(test)]
-    pub before_delete: Hook,
-    #[cfg(test)]
-    pub before_stage: Hook,
-    #[cfg(test)]
-    pub after_blob_commit: Hook,
-    #[cfg(test)]
-    pub before_blob_commit: Hook,
-    #[cfg(test)]
-    pub after_credit: Hook,
-    #[cfg(test)]
-    pub before_charge: Hook,
-    #[cfg(test)]
-    pub quota_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(test)]
-    pub quota_writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(test)]
-    pub quota_conflicts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(test)]
-    pub quota_retries: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub client: PlatformTableClient,
     pub(crate) part_after: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     blob_after: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
@@ -87,34 +62,12 @@ impl RegistryTables {
 
     pub fn lazy(client: PlatformTableClient) -> Self {
         Self {
-            #[cfg(test)]
-            quota_conflicts: Default::default(),
-            #[cfg(test)]
-            quota_retries: Default::default(),
             client,
             part_after: Default::default(),
             blob_after: Default::default(),
             upload_after: Default::default(),
             repo_after: Default::default(),
             gc_after: Default::default(),
-            #[cfg(test)]
-            before_retire: Default::default(),
-            #[cfg(test)]
-            before_delete: Default::default(),
-            #[cfg(test)]
-            before_stage: Default::default(),
-            #[cfg(test)]
-            after_blob_commit: Default::default(),
-            #[cfg(test)]
-            before_blob_commit: Default::default(),
-            #[cfg(test)]
-            after_credit: Default::default(),
-            #[cfg(test)]
-            before_charge: Default::default(),
-            #[cfg(test)]
-            quota_reads: Default::default(),
-            #[cfg(test)]
-            quota_writes: Default::default(),
         }
     }
 

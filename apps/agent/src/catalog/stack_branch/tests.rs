@@ -105,7 +105,7 @@ impl K4Fixture {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let clock = FakeClock::new(start_ms);
-        let parts = Self::open_at(&root, Arc::clone(&clock), None);
+        let parts = Self::open_at(&root, Arc::clone(&clock));
         Self {
             parts: Some(parts),
             root,
@@ -114,20 +114,7 @@ impl K4Fixture {
         }
     }
 
-    fn open_at(
-        root: &Path,
-        clock: Arc<FakeClock>,
-        fault_hook: Option<super::SagaFaultHook>,
-    ) -> K4Parts {
-        Self::open_at_with_clock(root, clock, fault_hook, None)
-    }
-
-    fn open_at_with_clock(
-        root: &Path,
-        clock: Arc<FakeClock>,
-        fault_hook: Option<super::SagaFaultHook>,
-        decision_clock: Option<Arc<dyn Clock>>,
-    ) -> K4Parts {
+    fn open_at(root: &Path, clock: Arc<FakeClock>) -> K4Parts {
         let fabric = Arc::new(
             replication::slab::SlabFabric::open_embedded_image(
                 root.join("slabs.img"),
@@ -146,12 +133,14 @@ impl K4Fixture {
                 shards_override: Some(1),
             })
             .collect();
-        let mut store_cfg = MicroStoreConfig::default();
-        if let Some(decision_clock) = decision_clock {
-            store_cfg.runtime_profile.decision_clock = decision_clock;
-        }
         let router = Arc::new(
-            MicroStoreRouter::open_with_fabric(store_cfg, disks, 16 << 20, Some(fabric)).unwrap(),
+            MicroStoreRouter::open_with_fabric(
+                MicroStoreConfig::default(),
+                disks,
+                16 << 20,
+                Some(fabric),
+            )
+            .unwrap(),
         );
         assert_eq!(router.shards().len(), 4);
         let workers = {
@@ -188,20 +177,14 @@ impl K4Fixture {
             local_objects,
             Arc::clone(&router),
         ));
-        let table_port: Arc<dyn TablePort> = Arc::clone(&table_router) as Arc<dyn TablePort>;
-        let ensure_port: Arc<dyn PlatformTableEnsurePort> =
-            Arc::clone(&table_router) as Arc<dyn PlatformTableEnsurePort>;
-        let mut svc = StackBranchService::new(StackBranchDeps {
+        let svc = StackBranchService::new(StackBranchDeps {
             branch_router: Arc::clone(&branch_router),
             catalog: Arc::clone(&catalog),
             table_router: Arc::clone(&table_router),
-            table_port,
-            ensure_port,
+            table_port: table_router.clone(),
+            ensure_port: table_router.clone(),
         })
         .with_clock(clock as Arc<dyn Clock>);
-        if let Some(hook) = fault_hook {
-            svc = svc.with_fault_hook(hook);
-        }
         K4Parts {
             workers,
             router,
@@ -241,7 +224,19 @@ impl K4Fixture {
             );
         }
 
-        self.parts = Some(Self::open_at(&root, clock, None));
+        self.parts = Some(Self::open_at(&root, clock));
+    }
+
+    fn service(&self, hook: super::SagaFaultHook) -> StackBranchService {
+        StackBranchService::new(StackBranchDeps {
+            branch_router: Arc::clone(&self.branch_router),
+            catalog: Arc::clone(&self.catalog),
+            table_router: Arc::clone(&self.table_router),
+            table_port: self.table_router.clone(),
+            ensure_port: self.table_router.clone(),
+        })
+        .with_clock(self.clock.clone())
+        .with_fault_hook(hook)
     }
 
     fn create_bucket(&self, name: &str) -> DatasetId {
@@ -261,31 +256,7 @@ impl K4Fixture {
 
     fn create_kv_table(&self, name: &str) -> contracts::table::TableId {
         self.table_router
-            .create_table(&TableSpec {
-                name: name.to_owned(),
-                ownership: contracts::table::TableOwnership::user("root"),
-                key_schema: KeySchema {
-                    partition_key: KeyAttribute {
-                        name: "pk".into(),
-                        kind: AttributeType::String,
-                    },
-                    sort_key: None,
-                },
-                lsis: Vec::new(),
-                gsis: Vec::new(),
-                vector_indexes: Vec::new(),
-                sparse_indexes: Vec::new(),
-                payload_indexes: Vec::new(),
-                multi_vector_indexes: Vec::new(),
-                ttl: None,
-                throughput: ProvisionedThroughput {
-                    read_capacity_units: 0,
-                    write_capacity_units: 0,
-                },
-                created_at_ms: 0,
-                incarnation: 0,
-                stream_specification: None,
-            })
+            .create_table(&Self::table_spec(name, false))
             .unwrap()
             .id
     }
@@ -298,6 +269,10 @@ impl K4Fixture {
     }
 
     fn vector_spec(name: &str) -> TableSpec {
+        Self::table_spec(name, true)
+    }
+
+    fn table_spec(name: &str, with_vector: bool) -> TableSpec {
         TableSpec {
             name: name.to_owned(),
             ownership: contracts::table::TableOwnership::user("root"),
@@ -310,14 +285,17 @@ impl K4Fixture {
             },
             lsis: Vec::new(),
             gsis: Vec::new(),
-            vector_indexes: vec![VectorIndexSpec {
-                name: "emb_idx".into(),
-                vector_attr: "emb".into(),
-                dimension: 4,
-                metric: DistanceMetric::Cosine,
-                quantization: QuantizationKind::Float32,
-                nlist: 1,
-            }],
+            vector_indexes: with_vector
+                .then(|| VectorIndexSpec {
+                    name: "emb_idx".into(),
+                    vector_attr: "emb".into(),
+                    dimension: 4,
+                    metric: DistanceMetric::Cosine,
+                    quantization: QuantizationKind::Float32,
+                    nlist: 1,
+                })
+                .into_iter()
+                .collect(),
             sparse_indexes: Vec::new(),
             payload_indexes: Vec::new(),
             multi_vector_indexes: Vec::new(),
@@ -332,32 +310,67 @@ impl K4Fixture {
         }
     }
 
-    fn put_table_str(&self, table_id: contracts::table::TableId, pk: &str, val: &str) {
-        let mut item = Item::new();
-        item.insert("pk".into(), AttributeValue::S(pk.to_owned()));
-        item.insert("val".into(), AttributeValue::S(val.to_owned()));
+    fn put_object(&self, ds: DatasetId, key: &str, bytes: &[u8]) {
+        self.objects
+            .put_object_bytes(ds, key, bytes, ObjectCondition::Any, &[])
+            .unwrap();
+    }
+
+    fn get_table_item(
+        &self,
+        table_id: contracts::table::TableId,
+        pk: &str,
+        branch: Option<&str>,
+    ) -> Option<Item> {
+        let req = GetItemReq {
+            table_id,
+            key: TableKey {
+                pk: KeyScalar::String(pk.into()),
+                sk: None,
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        };
+        let ctx = branch.map(|b| TableBranchContext {
+            branch_name: Some(b.to_owned()),
+            as_of_ms: None,
+        });
+        self.table_router
+            .engine_for_table(table_id)
+            .unwrap()
+            .engine()
+            .get_item_branch(&req, ctx.as_ref())
+            .unwrap()
+            .item
+    }
+
+    fn put_table_item(
+        &self,
+        table_id: contracts::table::TableId,
+        pk: &str,
+        attr: &str,
+        val: AttributeValue,
+    ) {
         self.table_router
             .put_item(&PutItemReq {
                 table_id,
-                item,
+                item: Item::from([
+                    ("pk".into(), AttributeValue::S(pk.to_owned())),
+                    (attr.into(), val),
+                ]),
                 condition: None,
                 return_values: ReturnValues::None,
             })
             .unwrap();
     }
 
+    fn put_table_str(&self, table_id: contracts::table::TableId, pk: &str, val: &str) {
+        self.put_table_item(table_id, pk, "val", AttributeValue::S(val.to_owned()));
+    }
+
     fn put_vector_item(&self, table_id: contracts::table::TableId, pk: &str, emb: Vec<f32>) {
-        let mut item = Item::new();
-        item.insert("pk".into(), AttributeValue::S(pk.to_owned()));
-        item.insert("emb".into(), AttributeValue::V(emb));
-        self.table_router
-            .put_item(&PutItemReq {
-                table_id,
-                item,
-                condition: None,
-                return_values: ReturnValues::None,
-            })
-            .unwrap();
+        self.put_table_item(table_id, pk, "emb", AttributeValue::V(emb));
     }
 
     fn read_object_bytes(&self, ds: DatasetId, key: &str) -> Result<Vec<u8>> {
@@ -399,6 +412,15 @@ fn alice_in(issuer: &str, account: &str, region: &str) -> StackAuthContext {
     )
 }
 
+fn create_req(name: &str, members: Vec<MemberSpec>) -> CreateStackReq {
+    CreateStackReq {
+        name: name.into(),
+        members,
+        as_of: AsOfPoint::Latest,
+        creation_token: None,
+    }
+}
+
 #[test]
 fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
     let fx = K4Fixture::open_new(1_700_000_000_000);
@@ -407,15 +429,7 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
     let vec_tid = fx.create_vector_table("embeddings");
 
     // Pre-branch writes on `main`.
-    fx.objects
-        .put_object_bytes(
-            bucket_ds,
-            "doc.txt",
-            b"v1-before",
-            ObjectCondition::Any,
-            &[],
-        )
-        .unwrap();
+    fx.put_object(bucket_ds, "doc.txt", b"v1-before");
     fx.put_table_str(orders_tid, "ord-1", "v1-before");
     fx.put_vector_item(vec_tid, "vec-1", vec![1.0, 0.0, 0.0, 0.0]);
 
@@ -425,16 +439,14 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
         .stack
         .create(
             &ctx,
-            CreateStackReq {
-                name: "snap-1".into(),
-                members: vec![
+            create_req(
+                "snap-1",
+                vec![
                     MemberSpec::new(MemberService::S3, "photos"),
                     MemberSpec::new(MemberService::Table, "orders"),
                     MemberSpec::new(MemberService::Vector, "embeddings"),
                 ],
-                as_of: AsOfPoint::Latest,
-                creation_token: None,
-            },
+            ),
         )
         .unwrap();
 
@@ -450,30 +462,25 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
 
     // Post-as_of writes to `main` across all three services.
     fx.clock.advance(2_000);
-    fx.objects
-        .put_object_bytes(bucket_ds, "after.txt", b"v2-new", ObjectCondition::Any, &[])
-        .unwrap();
-    fx.objects
-        .put_object_bytes(
-            bucket_ds,
-            "doc.txt",
-            b"v2-overwritten",
-            ObjectCondition::Any,
-            &[],
-        )
-        .unwrap();
+    fx.put_object(bucket_ds, "after.txt", b"v2-new");
+    fx.put_object(bucket_ds, "doc.txt", b"v2-overwritten");
     fx.put_table_str(orders_tid, "ord-2", "v2-new");
     fx.put_table_str(orders_tid, "ord-1", "v2-overwritten");
     fx.put_vector_item(vec_tid, "vec-2", vec![0.0, 1.0, 0.0, 0.0]);
 
+    let member_branch = |svc| {
+        created
+            .members
+            .iter()
+            .find(|m| m.service == svc)
+            .unwrap()
+            .branch_id
+            .to_string()
+    };
+
     // Verify S3 member branch isolation.
-    let s3_member = created
-        .members
-        .iter()
-        .find(|m| m.service == MemberService::S3)
-        .unwrap();
     let s3_sel = BranchSelector {
-        branch_name: Some(s3_member.branch_id.to_string()),
+        branch_name: Some(member_branch(MemberService::S3)),
         as_of_ms: None,
     };
     let br_doc = filesystem::objects::encode_branch_object_key(&s3_sel, "doc.txt").unwrap();
@@ -495,92 +502,32 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
     assert!(br_list.objects[0].key.ends_with("doc.txt"));
 
     // Verify Table member branch isolation.
-    let tbl_member = created
-        .members
-        .iter()
-        .find(|m| m.service == MemberService::Table)
-        .unwrap();
-    let tbl_rt = fx.table_router.engine_for_table(orders_tid).unwrap();
-    let tbl_ctx = TableBranchContext {
-        branch_name: Some(tbl_member.branch_id.to_string()),
-        as_of_ms: None,
-    };
-    let ord1 = tbl_rt
-        .engine()
-        .get_item_branch(
-            &GetItemReq {
-                table_id: orders_tid,
-                key: TableKey {
-                    pk: KeyScalar::String("ord-1".into()),
-                    sk: None,
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            },
-            Some(&tbl_ctx),
-        )
-        .unwrap()
-        .item
+    let tbl_branch = member_branch(MemberService::Table);
+    let ord1 = fx
+        .get_table_item(orders_tid, "ord-1", Some(&tbl_branch))
         .expect("ord-1 must exist on branch");
     assert_eq!(
         ord1.get("val"),
         Some(&AttributeValue::S("v1-before".into()))
     );
-    let ord2 = tbl_rt
-        .engine()
-        .get_item_branch(
-            &GetItemReq {
-                table_id: orders_tid,
-                key: TableKey {
-                    pk: KeyScalar::String("ord-2".into()),
-                    sk: None,
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            },
-            Some(&tbl_ctx),
-        )
-        .unwrap()
-        .item;
     assert!(
-        ord2.is_none(),
+        fx.get_table_item(orders_tid, "ord-2", Some(&tbl_branch))
+            .is_none(),
         "post-as_of table write must be invisible on branch"
     );
 
     // Verify Vector table member branch isolation (point get + vector search).
-    let vec_member = created
-        .members
-        .iter()
-        .find(|m| m.service == MemberService::Vector)
-        .unwrap();
-    let vec_rt = fx.table_router.engine_for_table(vec_tid).unwrap();
-    let vec_ctx = TableBranchContext {
-        branch_name: Some(vec_member.branch_id.to_string()),
-        as_of_ms: None,
-    };
-    let v2 = vec_rt
-        .engine()
-        .get_item_branch(
-            &GetItemReq {
-                table_id: vec_tid,
-                key: TableKey {
-                    pk: KeyScalar::String("vec-2".into()),
-                    sk: None,
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            },
-            Some(&vec_ctx),
-        )
-        .unwrap()
-        .item;
+    let vec_branch = member_branch(MemberService::Vector);
     assert!(
-        v2.is_none(),
+        fx.get_table_item(vec_tid, "vec-2", Some(&vec_branch))
+            .is_none(),
         "post-as_of vector item must be invisible on branch"
     );
+    let vec_rt = fx.table_router.engine_for_table(vec_tid).unwrap();
+    let vec_ctx = TableBranchContext {
+        branch_name: Some(vec_branch),
+        as_of_ms: None,
+    };
     let vq = vec_rt
         .engine()
         .vector_query_branch(
@@ -612,12 +559,7 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
     fx.stack
         .create(
             &ctx,
-            CreateStackReq {
-                name: "snap-2".into(),
-                members: vec![MemberSpec::new(MemberService::S3, "photos")],
-                as_of: AsOfPoint::Latest,
-                creation_token: None,
-            },
+            create_req("snap-2", vec![MemberSpec::new(MemberService::S3, "photos")]),
         )
         .unwrap();
     let page1 = fx
@@ -705,15 +647,7 @@ fn ac2_step2_fault_compensates_and_step1_crash_resumes_after_lease() {
     ];
 
     // Part A: failure injected at step 2 leaves no member branches behind and stack is Failed.
-    let failing_svc = StackBranchService::new(StackBranchDeps {
-        branch_router: Arc::clone(&fx.branch_router),
-        catalog: Arc::clone(&fx.catalog),
-        table_router: Arc::clone(&fx.table_router),
-        table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
-        ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
-    })
-    .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
-    .with_fault_hook(Arc::new(|point| match point {
+    let failing_svc = fx.service(Arc::new(|point| match point {
         SagaFaultPoint::CreateMember(2, _) => {
             SagaFaultAction::Fail("injected disk fault at step 2".into())
         }
@@ -721,15 +655,7 @@ fn ac2_step2_fault_compensates_and_step1_crash_resumes_after_lease() {
     }));
 
     let err = failing_svc
-        .create(
-            &ctx,
-            CreateStackReq {
-                name: "fault-step2".into(),
-                members: members.clone(),
-                as_of: AsOfPoint::Latest,
-                creation_token: None,
-            },
-        )
+        .create(&ctx, create_req("fault-step2", members.clone()))
         .unwrap_err();
     assert!(matches!(err, StackBranchError::MemberCreateFailed { .. }));
 
@@ -753,31 +679,10 @@ fn ac2_step2_fault_compensates_and_step1_crash_resumes_after_lease() {
         .unwrap();
 
     // Part B1: crash after step 1 -> process restart -> resumed to Ready by next `get` after 15s lease.
-    let crashing_svc = StackBranchService::new(StackBranchDeps {
-        branch_router: Arc::clone(&fx.branch_router),
-        catalog: Arc::clone(&fx.catalog),
-        table_router: Arc::clone(&fx.table_router),
-        table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
-        ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
-    })
-    .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
-    .with_fault_hook(Arc::new(|point| match point {
-        SagaFaultPoint::CreateMember(1, _) => SagaFaultAction::SimulateCrash,
-        _ => SagaFaultAction::Continue,
-    }));
-    let crash_err = crashing_svc
-        .create(
-            &ctx,
-            CreateStackReq {
-                name: "crash-get".into(),
-                members: members.clone(),
-                as_of: AsOfPoint::Latest,
-                creation_token: None,
-            },
-        )
+    let crash_err = crash_service(&fx, |p| matches!(p, SagaFaultPoint::CreateMember(1, _)))
+        .create(&ctx, create_req("crash-get", members.clone()))
         .unwrap_err();
     assert!(matches!(crash_err, StackBranchError::Internal(_)));
-    drop(crashing_svc);
 
     // Simulate process restart on the same disk directory.
     fx.reopen_clean();
@@ -809,59 +714,20 @@ fn ac2_step2_fault_compensates_and_step1_crash_resumes_after_lease() {
         .iter()
         .find(|m| m.service == MemberService::Table)
         .unwrap();
-    let leak = fx
-        .table_router
-        .engine_for_table(orders_after_reopen)
-        .unwrap()
-        .engine()
-        .get_item_branch(
-            &GetItemReq {
-                table_id: orders_after_reopen,
-                key: TableKey {
-                    pk: KeyScalar::String("k-during-crash".into()),
-                    sk: None,
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            },
-            Some(&TableBranchContext {
-                branch_name: Some(tbl_member.branch_id.to_string()),
-                as_of_ms: None,
-            }),
-        )
-        .unwrap()
-        .item;
     assert!(
-        leak.is_none(),
+        fx.get_table_item(
+            orders_after_reopen,
+            "k-during-crash",
+            Some(tbl_member.branch_id.as_ref()),
+        )
+        .is_none(),
         "write during crash window must remain invisible to resumed member"
     );
 
     // Part B2: crash after step 1 -> resumed to Ready by `reconcile_once()` after 15s lease.
-    let crashing_svc2 = StackBranchService::new(StackBranchDeps {
-        branch_router: Arc::clone(&fx.branch_router),
-        catalog: Arc::clone(&fx.catalog),
-        table_router: Arc::clone(&fx.table_router),
-        table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
-        ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
-    })
-    .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
-    .with_fault_hook(Arc::new(|point| match point {
-        SagaFaultPoint::CreateMember(1, _) => SagaFaultAction::SimulateCrash,
-        _ => SagaFaultAction::Continue,
-    }));
-    let _ = crashing_svc2
-        .create(
-            &ctx,
-            CreateStackReq {
-                name: "crash-tick".into(),
-                members,
-                as_of: AsOfPoint::Latest,
-                creation_token: None,
-            },
-        )
+    let _ = crash_service(&fx, |p| matches!(p, SagaFaultPoint::CreateMember(1, _)))
+        .create(&ctx, create_req("crash-tick", members))
         .unwrap_err();
-    drop(crashing_svc2);
 
     // The worker must recover the existing registry without an in-memory table id.
     fx.reopen_clean();
@@ -895,15 +761,13 @@ fn ac3_concurrent_creates_same_name_exactly_one_succeeds() {
         let b = Arc::clone(&barrier);
         handles.push(thread::spawn(move || {
             let ctx = alice_ctx();
-            let req = CreateStackReq {
-                name: "race-stack".into(),
-                members: vec![
+            let req = create_req(
+                "race-stack",
+                vec![
                     MemberSpec::new(MemberService::S3, "photos"),
                     MemberSpec::new(MemberService::Table, "orders"),
                 ],
-                as_of: AsOfPoint::Latest,
-                creation_token: None,
-            };
+            );
             b.wait();
             svc.create(&ctx, req)
         }));
@@ -924,10 +788,6 @@ fn ac3_concurrent_creates_same_name_exactly_one_succeeds() {
 
 #[test]
 fn finding4_lease_takeover_fences_stale_worker_and_recreate_fences_incarnation() {
-    assert_lease_takeover_fences_worker(false);
-}
-
-fn assert_lease_takeover_fences_worker(pause_before_anchor: bool) {
     let fx = K4Fixture::open_new(1_700_000_070_000);
     fx.create_bucket("fence-photos");
     fx.create_kv_table("fence-orders");
@@ -937,29 +797,16 @@ fn assert_lease_takeover_fences_worker(pause_before_anchor: bool) {
     let entered_tx = Arc::new(parking_lot::Mutex::new(Some(entered_tx)));
     let release_rx = Arc::new(parking_lot::Mutex::new(release_rx));
 
-    // Pause the stale worker either before its initial anchor or after its first member.
-    let slow_svc = Arc::new(
-        StackBranchService::new(StackBranchDeps {
-            branch_router: Arc::clone(&fx.branch_router),
-            catalog: Arc::clone(&fx.catalog),
-            table_router: Arc::clone(&fx.table_router),
-            table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
-            ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
-        })
-        .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
-        .with_fault_hook(Arc::new(move |point| {
-            let pause = if pause_before_anchor {
-                matches!(point, SagaFaultPoint::AnchorShard(_))
-            } else {
-                matches!(point, SagaFaultPoint::CreateMember(1, _))
-            };
-            if pause && let Some(tx) = entered_tx.lock().take() {
-                tx.send(()).unwrap();
-                release_rx.lock().recv().unwrap();
-            }
-            SagaFaultAction::Continue
-        })),
-    );
+    // Pause the stale worker after its first member.
+    let slow_svc = Arc::new(fx.service(Arc::new(move |point| {
+        if matches!(point, SagaFaultPoint::CreateMember(1, _))
+            && let Some(tx) = entered_tx.lock().take()
+        {
+            tx.send(()).unwrap();
+            release_rx.lock().recv().unwrap();
+        }
+        SagaFaultAction::Continue
+    })));
 
     let ctx = alice_ctx();
     let slow_handle = {
@@ -968,15 +815,13 @@ fn assert_lease_takeover_fences_worker(pause_before_anchor: bool) {
         thread::spawn(move || {
             svc.create(
                 &ctx_c,
-                CreateStackReq {
-                    name: "fenced-stack".into(),
-                    members: vec![
+                create_req(
+                    "fenced-stack",
+                    vec![
                         MemberSpec::new(MemberService::S3, "fence-photos"),
                         MemberSpec::new(MemberService::Table, "fence-orders"),
                     ],
-                    as_of: AsOfPoint::Latest,
-                    creation_token: None,
-                },
+                ),
             )
         })
     };
@@ -1032,12 +877,10 @@ fn assert_lease_takeover_fences_worker(pause_before_anchor: bool) {
         .stack
         .create(
             &ctx,
-            CreateStackReq {
-                name: "fenced-stack".into(),
-                members: vec![MemberSpec::new(MemberService::S3, "fence-photos")],
-                as_of: AsOfPoint::Latest,
-                creation_token: None,
-            },
+            create_req(
+                "fenced-stack",
+                vec![MemberSpec::new(MemberService::S3, "fence-photos")],
+            ),
         )
         .unwrap();
     assert_ne!(recreated.stack_id, old_stack_id);
@@ -1074,40 +917,12 @@ fn assert_lease_takeover_fences_worker(pause_before_anchor: bool) {
     );
 }
 
-fn scoped_req(name: &str) -> CreateStackReq {
-    CreateStackReq {
-        name: name.into(),
-        members: vec![MemberSpec::new(MemberService::S3, "scope-photos")],
-        as_of: AsOfPoint::Latest,
-        creation_token: None,
-    }
-}
-
 thread_local! {
-    pub(super) static BEFORE_PLAN_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static BEFORE_DELETE_CLAIM: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
-    pub(super) static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static WRITES: std::cell::RefCell<Vec<(bool, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-pub(super) fn measure_write(item: &Item) {
-    use contracts::table::{encode_item_into, platform_specs::branch_stack_attrs as attrs};
-    let mut bytes = Vec::new();
-    encode_item_into(item, &mut bytes).unwrap();
-    let plan = item.contains_key(attrs::MEMBERS_JSON) || item.contains_key(attrs::SHARD_CUTS_JSON);
-    WRITES.with_borrow_mut(|writes| writes.push((plan, bytes.len())));
 }
 
 fn crash_service(fx: &K4Fixture, crash: fn(SagaFaultPoint<'_>) -> bool) -> StackBranchService {
-    StackBranchService::new(StackBranchDeps {
-        branch_router: fx.branch_router.clone(),
-        catalog: fx.catalog.clone(),
-        table_router: fx.table_router.clone(),
-        table_port: fx.table_router.clone(),
-        ensure_port: fx.table_router.clone(),
-    })
-    .with_clock(fx.clock.clone())
-    .with_fault_hook(Arc::new(move |point| {
+    fx.service(Arc::new(move |point| {
         if crash(point) {
             SagaFaultAction::SimulateCrash
         } else {
@@ -1158,7 +973,10 @@ fn bounded_stack_create_decoding_on_http_and_sealed_rpc() {
         }
         [h, r]
     };
-    let mut req = scoped_req("bounded");
+    let mut req = create_req(
+        "bounded",
+        vec![MemberSpec::new(MemberService::S3, "scope-photos")],
+    );
     let base = serde_json::to_string(&req).unwrap();
     let selector = |raw: &str| base.replace(r#"{"kind":"latest"}"#, raw);
     for (kind, point) in [
@@ -1409,14 +1227,14 @@ fn conditional_delete_enforces_expected_stack_id_in_cas_and_resumption() {
     fx.create_bucket("cond-a");
     fx.create_bucket("cond-b");
     let ctx = alice_ctx();
-    let make_req = || CreateStackReq {
-        name: "cond-del".into(),
-        members: vec![
-            MemberSpec::new(MemberService::S3, "cond-a"),
-            MemberSpec::new(MemberService::S3, "cond-b"),
-        ],
-        as_of: AsOfPoint::Latest,
-        creation_token: None,
+    let make_req = || {
+        create_req(
+            "cond-del",
+            vec![
+                MemberSpec::new(MemberService::S3, "cond-a"),
+                MemberSpec::new(MemberService::S3, "cond-b"),
+            ],
+        )
     };
 
     let first = fx.stack.create(&ctx, make_req()).unwrap();

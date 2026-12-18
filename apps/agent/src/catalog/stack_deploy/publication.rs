@@ -559,7 +559,7 @@ impl Publications {
         let mut denied = false;
         let mut second_boundary_expired = false;
         #[cfg(test)]
-        super::tests::pause(super::tests::Stage::Publication);
+        super::tests::pause_publication();
         let result = Table2pcCoordinator::publish_before(
             &PlatformTx(&self.0.router),
             &req,

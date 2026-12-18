@@ -224,8 +224,6 @@ pub struct ControllerStore {
     pub(in crate::store) inner: Mutex<StoreInner>,
     pub(in crate::store) snapshot: ArcSwap<ControllerReadSnapshot>,
     pub(in crate::store) outbox_tx: tokio::sync::broadcast::Sender<u64>,
-    #[cfg(test)]
-    pub(in crate::store) fail_persist_term: std::sync::atomic::AtomicBool,
 }
 
 pub(in crate::store) struct StoreInner {
@@ -318,8 +316,6 @@ impl ControllerStore {
             }),
             snapshot: ArcSwap::from_pointee(initial_snapshot),
             outbox_tx,
-            #[cfg(test)]
-            fail_persist_term: std::sync::atomic::AtomicBool::new(false),
         };
 
         // Replay any already-committed entries from catchup.log that had not yet applied to KV.
@@ -409,12 +405,6 @@ impl ControllerStore {
         let mut guard = self.lock_inner()?;
         if new_term < guard.meta.current_term {
             return Err(Error::Conflict("cannot regress persisted Raft term".into()));
-        }
-        #[cfg(test)]
-        if self.fail_persist_term.load(Ordering::SeqCst) {
-            return Err(Error::Io(io::Error::other(
-                "injected persist_term_and_vote failure",
-            )));
         }
         let mut next = guard.meta.clone();
         next.current_term = new_term;
