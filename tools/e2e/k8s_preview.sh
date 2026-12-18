@@ -1298,7 +1298,10 @@ table = os.environ["GAMJA_TABLE_ITEMS"]
 branch_id = os.environ["GAMJA_TABLE_ITEMS_BRANCH_ID"]
 
 def ddb(target, body_obj, branch=None):
-    payload = json.dumps(body_obj, separators=(",", ":")).encode("utf-8")
+    req_body = dict(body_obj)
+    if branch:
+        req_body["BranchName"] = branch
+    payload = json.dumps(req_body, separators=(",", ":")).encode("utf-8")
     parsed = urllib.parse.urlsplit(endpoint)
     host = parsed.netloc
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -1313,8 +1316,6 @@ def ddb(target, body_obj, branch=None):
         "x-amz-security-token": st,
         "x-amz-target": target,
     }
-    if branch:
-        hdrs["x-gamja-branch"] = branch
     signed_keys = sorted(hdrs.keys())
     canonical_headers = "".join(f"{k}:{hdrs[k]}\n" for k in signed_keys)
     signed_headers = ";".join(signed_keys)
@@ -1351,8 +1352,6 @@ def ddb(target, body_obj, branch=None):
             f"SignedHeaders={signed_headers}, Signature={signature}"
         ),
     }
-    if branch:
-        req_headers["X-Gamja-Branch"] = branch
     req = urllib.request.Request(endpoint, data=payload, headers=req_headers, method="POST")
     ca_file = os.environ.get("PREVIEW_CA_FILE", "")
     ctx = (
