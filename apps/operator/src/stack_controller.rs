@@ -1,15 +1,15 @@
 //! Reconciliation uses only signed public clients. The status subresource doubles
 //! as a durable cleanup journal, guarded by the API server's resourceVersion.
-use futures_util::FutureExt;
-mod watches;
 use crate::{
     ControllerContext,
     reconcile::{
-        APPLY, APPLYING, CrRun, DRIFTED, FOREIGN, INVALID, PLAN, READY, SECRET, api_resource,
-        build_public_client, engine_error_reason, manager_id, validate_role_arn,
+        APPLY, APPLYING, CrRun, DRIFTED, FOREIGN, INVALID, PLAN, READY, SECRET, WatchedController,
+        build_public_client, change_action_labels, engine_error_reason, manager_id,
+        validate_role_arn,
     },
 };
 use flate2::{Compression, write::GzEncoder};
+use futures_util::FutureExt;
 use k8s_openapi::jiff::Timestamp;
 use kube::ResourceExt;
 use serde_json::json;
@@ -26,8 +26,29 @@ const KIND: &str = "GamjaStack";
 const POLICY: &str = "stack.gamja.io/drift-policy";
 type Result<T> = std::result::Result<T, &'static str>;
 
+#[derive(Clone)]
 pub struct StackController {
     pub cluster_uid: String,
+}
+
+impl WatchedController for StackController {
+    const KIND: &'static str = KIND;
+
+    fn extract_stack_spec(obj: &kube::api::DynamicObject) -> Option<StackSpec> {
+        serde_json::from_value(obj.data["spec"].clone()).ok()
+    }
+
+    async fn reconcile_watched(
+        &self,
+        ctx: ControllerContext,
+        ns: String,
+        name: String,
+    ) -> std::result::Result<Option<std::time::Duration>, ()> {
+        self.reconcile(&ctx, &ns, &name)
+            .await
+            .map(|()| None)
+            .map_err(|_| ())
+    }
 }
 
 impl StackController {
@@ -50,17 +71,10 @@ impl StackController {
 }
 
 async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
-    if !cr.has_finalizer() {
-        if cr.deleting {
-            return Ok(());
-        }
-        cr.set_finalizer(true).await?;
-    }
-    let prior = cr.obj.data["status"]["deployment"].clone();
     // Do not redirect a destroy or a secret cleanup through an edited role.
-    if cr.deleting && prior.is_null() {
-        return cr.set_finalizer(false).await;
-    }
+    let Some(prior) = cr.prepare_lifecycle().await? else {
+        return Ok(());
+    };
     let (stack_name, role, account, input) = if cr.deleting {
         let role_raw = prior["roleArn"].as_str().ok_or(INVALID)?;
         let (role, account) = validate_role_arn(Some(role_raw), None)?;
@@ -135,14 +149,9 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
     let mut counts =
         json!({"total": graph.len(), "create": 0, "update": 0, "delete": 0, "orphan": 0});
     for change in &plan.changes {
-        let key = match change.action {
-            ChangeAction::Create => "create",
-            ChangeAction::Delete => "delete",
-            ChangeAction::Orphan => "orphan",
-            ChangeAction::NoOp => continue,
-            _ => "update",
-        };
-        counts[key] = json!(counts[key].as_u64().unwrap_or_default() + 1);
+        if let Some((key, _)) = change_action_labels(change.action) {
+            counts[key] = json!(counts[key].as_u64().unwrap_or_default() + 1);
+        }
     }
     let drift =
         !cr.deleting && plan.has_changes() && cr.obj.data["status"]["lastAppliedDigest"] == digest;
@@ -174,14 +183,9 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
             .await
             .map_err(|e| engine_error_reason(&e, APPLY))?;
         for change in report.applied {
-            let reason = match change.action {
-                ChangeAction::Create => "Created",
-                ChangeAction::Delete => "Deleted",
-                ChangeAction::Orphan => "Orphaned",
-                ChangeAction::NoOp => continue,
-                _ => "Updated",
-            };
-            cr.emit_event(reason, reason, false).await;
+            if let Some((_, reason)) = change_action_labels(change.action) {
+                cr.emit_event(reason, reason, false).await;
+            }
         }
         if report.failed.is_some() {
             return Err(APPLY);
