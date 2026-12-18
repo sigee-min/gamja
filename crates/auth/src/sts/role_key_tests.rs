@@ -51,7 +51,6 @@ fn seed_lambda_role(auth: &Authority) {
         .unwrap();
 }
 
-
 #[tokio::test]
 async fn sts_issuance_and_persistence_enforce_session_name_and_arn_limits() {
     let auth = Authority::new(mem_tables(), loopback_cfg()).await.unwrap();
@@ -245,4 +244,3 @@ async fn malformed_sts_identity_fails_closed_without_writeback() {
         assert_eq!(auth.records.load(&key).unwrap().unwrap(), bytes);
     }
 }
-

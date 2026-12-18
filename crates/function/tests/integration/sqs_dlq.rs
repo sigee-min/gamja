@@ -65,10 +65,7 @@ mod real_storage {
     };
     use std::{
         path::Path,
-        sync::{
-            atomic::AtomicBool,
-            mpsc,
-        },
+        sync::{atomic::AtomicBool, mpsc},
         time::Duration,
     };
     use table::engine::TableEngine;
@@ -84,8 +81,7 @@ mod real_storage {
         lose_reply: AtomicBool,
     }
 
-    impl WriteGate {
-    }
+    impl WriteGate {}
 
     impl KvDurabilityPort for WriteGate {
         fn before_write(&self, _: u64) -> Result<()> {
@@ -139,7 +135,6 @@ mod real_storage {
             .unwrap()
             .attributes
     }
-
 
     async fn wait_move_task_completed(
         engine: &SqsEngine,
@@ -202,7 +197,6 @@ mod real_storage {
             .unwrap()
             .redriven_count
     }
-
 
     async fn peek_queue(engine: &SqsEngine, url: &str, max: u32) -> PeekMessagesResp {
         engine
@@ -519,7 +513,6 @@ mod real_storage {
         engine.shutdown().await;
     }
 
-
     #[tokio::test]
     async fn execution_claim_survives_unknown_commit_restart_and_receipt_race() {
         let dir = tempfile::tempdir().unwrap();
@@ -823,5 +816,4 @@ mod real_storage {
         assert_both_empty(&engine, router.as_ref(), ns);
         engine.shutdown().await;
     }
-
 }

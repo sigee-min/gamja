@@ -23,10 +23,7 @@ use function::{
         CodeBundleStore, FunctionMetadataStore, FunctionRuntime, InvocationOutcome,
         InvocationRequest, RuntimePolicyConfig,
     },
-    record::{
-        CodeArtifact, FunctionRecord,
-        FunctionSettings,
-    },
+    record::{CodeArtifact, FunctionRecord, FunctionSettings},
     store::{ObjectCodeBundleStore, PlatformFunctionMetadataStore},
 };
 use http::Method;
@@ -77,7 +74,6 @@ fn record(namespace: &str, name: &str) -> FunctionRecord {
         instance_id: format!("inst-{namespace}-{name}"),
     }
 }
-
 
 #[tokio::test]
 async fn function_crud_cas_namespace_and_marker() {
@@ -702,10 +698,4 @@ async fn succeeded_event_opens_authorized_invocation_only() {
     assert_eq!(responses[0], responses[1]["invocations"][0]);
 }
 
-mod delete_limit {
-    
-    
-
-
-}
-
+mod delete_limit {}

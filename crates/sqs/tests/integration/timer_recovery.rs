@@ -5,8 +5,7 @@
 
 use crate::support::{ClockEngineHarness, fast_config};
 use contracts::sqs::{
-    DeleteMessageReq, GetQueueAttributesReq,
-    ReceiveMessageReq, SendMessageReq, SqsPort,
+    DeleteMessageReq, GetQueueAttributesReq, ReceiveMessageReq, SendMessageReq, SqsPort,
 };
 use sqs::SqsConfig;
 use std::{collections::BTreeMap, sync::Arc};

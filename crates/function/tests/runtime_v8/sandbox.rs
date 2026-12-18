@@ -1,8 +1,8 @@
 use super::{
     failed,
     support::{
-        MockBridge, TEST_SECRET, TEST_TOKEN, request, runtime_for_worker,
-        sandboxed, sandboxed_default, value,
+        MockBridge, TEST_SECRET, TEST_TOKEN, request, runtime_for_worker, sandboxed,
+        sandboxed_default, value,
     },
 };
 use function::{
@@ -70,7 +70,6 @@ async fn heap_and_array_buffers_share_the_function_memory_budget() {
     );
     assert_healthy(&runtime).await;
 }
-
 
 #[tokio::test]
 async fn wasm_and_shared_memory_are_unavailable() {

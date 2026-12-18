@@ -736,4 +736,3 @@ async fn zero_copy_cow_sql_branching_time_travel_pg_catalog_and_rds_iam_roles() 
             .is_some_and(|v| v.starts_with("SCRAM-SHA-256$4096:"))
     );
 }
-

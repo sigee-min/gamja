@@ -52,7 +52,6 @@ struct MultiShardFixture {
 }
 
 impl MultiShardFixture {
-
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut stores = Vec::with_capacity(4);
@@ -449,4 +448,3 @@ async fn ddl_reclamation_zero_residual_keys_and_toast_across_four_shards() {
     assert_eq!(f.count_keys_with_prefix(b"\x83rdb/v"), 0);
     assert_eq!(f.slab.live_refcounts(), 0);
 }
-

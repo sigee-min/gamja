@@ -535,5 +535,4 @@ mod tests {
         assert!(matches!(Error::from(err), Error::Unauthorized));
         assert_eq!(ctrl.received.join().unwrap(), 0);
     }
-
 }

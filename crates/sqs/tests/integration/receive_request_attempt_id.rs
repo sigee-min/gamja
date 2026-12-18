@@ -335,4 +335,3 @@ async fn restart_or_ownership_move_returns_normal_receive_never_stale_handle() {
     assert_ne!(redelivered[0].receipt_handle, first[0].receipt_handle);
     assert_eq!(redelivered[0].attributes["ApproximateReceiveCount"], "2");
 }
-

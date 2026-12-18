@@ -28,8 +28,8 @@ use std::{
 };
 use transport::{
     AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlockAdminPeer, BlockServices,
-    ClientConfig, FilesClient, FilesServices, MetricsSnapshot, MultiplexServices,
-    ObjectClient, ObjectServices, ServerConfig, TableClient, TableServices, start_metrics_server,
+    ClientConfig, FilesClient, FilesServices, MetricsSnapshot, MultiplexServices, ObjectClient,
+    ObjectServices, ServerConfig, TableClient, TableServices, start_metrics_server,
     start_multiplex,
 };
 
@@ -749,4 +749,3 @@ fn loopback_bearer_auth_and_prometheus_metrics_health_endpoints() -> Result<()> 
     msrv.shutdown()?;
     fx.server.shutdown()
 }
-

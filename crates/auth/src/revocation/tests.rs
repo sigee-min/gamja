@@ -10,8 +10,8 @@ use crate::{
 use contracts::{
     table::{
         AttributeValue, DeleteItemReq, EnsurePlatformTablesRequest, KeyScalar, PlatformTableClient,
-        PlatformTableEnsurePort, ReturnValues, TableId, TableKey, TablePort,
-        TransactWriteAction, platform_specs::idp_directory_spec,
+        PlatformTableEnsurePort, ReturnValues, TableId, TableKey, TablePort, TransactWriteAction,
+        platform_specs::idp_directory_spec,
     },
     test_support::{HookedTable, MemTable},
 };
@@ -177,7 +177,6 @@ struct FaultTable {
 }
 
 impl FaultTable {
-
     fn into_client(self: &Arc<Self>) -> PlatformTableClient {
         let s_get = Arc::clone(self);
         let s_q = Arc::clone(self);
@@ -968,7 +967,6 @@ mod bulk {
     fn revoked(auth: &Authority, i: usize) -> Result<bool> {
         Ok(records::decode::<sts::Issued>(&auth.records.load(&key(i))?.unwrap())?.revoked)
     }
-
 
     #[tokio::test]
     async fn activation_denies_previous_credentials_without_scanning_or_rewriting() -> Result<()> {

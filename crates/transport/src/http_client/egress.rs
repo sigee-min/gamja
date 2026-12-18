@@ -628,5 +628,4 @@ mod tests {
         assert!(!hops[2].headers.contains_key(AUTHORIZATION));
         assert!(!hops[2].headers.contains_key(COOKIE));
     }
-
 }

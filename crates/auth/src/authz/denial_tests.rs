@@ -17,17 +17,15 @@ use bytes::Bytes;
 use contracts::{
     QuarantineSet, RequestId,
     authz::{
-        Arn, AuthMethod, AuthenticatedPrincipalSpec, AuthzQuotas, Decision,
-        DenyKind, DenyReason, Effect, EvalStage, EvalTrace, PolicySource, PolicySourceTrace,
-        Principal, PrincipalKind, StageOutcome, StatementTrace,
+        Arn, AuthMethod, AuthenticatedPrincipalSpec, AuthzQuotas, Decision, DenyKind, DenyReason,
+        Effect, EvalStage, EvalTrace, PolicySource, PolicySourceTrace, Principal, PrincipalKind,
+        StageOutcome, StatementTrace,
     },
     iam_actions::{iam, s3},
     table::{
         AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
         TableKey,
-        denial::{
-            AccessDenialRecord, MAX_DENIAL_PAGE_BYTES,
-        },
+        denial::{AccessDenialRecord, MAX_DENIAL_PAGE_BYTES},
         platform_specs::auth_denials_spec,
     },
     test_support::MemTable,
@@ -39,10 +37,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr},
-    sync::{
-        Arc,
-        atomic::Ordering,
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
@@ -209,7 +204,6 @@ fn sample_denial(account: &str, principal_arn: &str, at_ms: u64) -> AccessDenial
         ttl: AccessDenialRecord::ttl_for_at_ms(at_ms),
     }
 }
-
 
 #[tokio::test]
 async fn writer_drain_timeout_and_sink_failure_preserve_decisions() -> Result<()> {

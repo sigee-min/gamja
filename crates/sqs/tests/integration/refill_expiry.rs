@@ -1,8 +1,5 @@
 use crate::support::create_store;
-use contracts::{
-    sqs::ReceiveMessageReq,
-    test_support::ContentSlab,
-};
+use contracts::{sqs::ReceiveMessageReq, test_support::ContentSlab};
 use model::time::{Clock, ManualClock};
 use parking_lot::Mutex;
 use sqs::{
@@ -183,4 +180,3 @@ async fn immediately_visible_standard_message_behind_full_delayed_working_set() 
     }
     assert_eq!(got_delayed.len(), delayed_total);
 }
-

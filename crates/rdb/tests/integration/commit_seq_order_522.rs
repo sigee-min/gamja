@@ -13,10 +13,7 @@ use model::{Error, Result};
 use parking_lot::{Condvar, Mutex};
 use rdb::{
     RdbConfig, RdbEngine, RdbStoreRouter, shard_key_for_database,
-    storage::branch_io::{
-        StoreCommitLock,
-        read_persisted_commit_seq, store_commit_lock,
-    },
+    storage::branch_io::{StoreCommitLock, read_persisted_commit_seq, store_commit_lock},
 };
 use std::{
     path::{Path, PathBuf},
@@ -155,7 +152,6 @@ impl BarrierDurabilityPort {
     fn arm_handshake(&self, handshake: Arc<CompetingCommitHandshake>) {
         *self.handshake.lock() = Some(handshake);
     }
-
 
     fn reset_metrics(&self) {
         self.max_in_flight.store(0, Ordering::SeqCst);
@@ -911,5 +907,4 @@ mod branch_port {
             assert!(snap.scan_prefix(p, None, 1).unwrap().entries.is_empty());
         }
     }
-
 }

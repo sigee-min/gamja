@@ -2,16 +2,9 @@ use super::support::{
     DENIED_ROLE, GOOD_ROLE, IdVaultSessions, authority, credentials, request, runtime_with_assumer,
     value,
 };
-use function::{
-    FunctionError,
-    ports::FunctionRuntime,
-    runtime::ExecutionCredentialCache,
-};
+use function::{FunctionError, ports::FunctionRuntime, runtime::ExecutionCredentialCache};
 use model::time::now_secs;
-use std::{
-    collections::VecDeque,
-    sync::Arc,
-};
+use std::{collections::VecDeque, sync::Arc};
 
 #[tokio::test]
 async fn real_authority_caches_trusted_role_and_rejects_untrusted_role() {

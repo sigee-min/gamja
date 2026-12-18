@@ -319,7 +319,6 @@ fn upsert_test_role(
     Ok(())
 }
 
-
 #[tokio::test]
 async fn static_key_console_provisioning_enforces_create_and_pass_role_permissions() -> Result<()> {
     let idp = MockOidcIdp::start().await;
@@ -557,4 +556,3 @@ async fn create_static_key_rejects_roleless_non_root_before_persistence() -> Res
 
     Ok(())
 }
-

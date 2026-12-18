@@ -12,10 +12,7 @@ use contracts::{
 };
 use model::Result;
 use rdb::{RdbConfig, RdbEngine, RdbStoreRouter, shard_key_for_database};
-use std::{
-    path::Path,
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 use table::engine::TableEngine;
 use tokio::sync::Barrier;
 use volume::{Limits, Store, device::Group};
@@ -349,4 +346,3 @@ async fn nulls_rollback_savepoint_and_statement_error_preserve_unique_semantics(
     engine.commit_tx(&ssp, tx_sp.tx_id).await.unwrap();
     assert_eq!(engine.tx_manager().active_unique_reservation_count(), 0);
 }
-

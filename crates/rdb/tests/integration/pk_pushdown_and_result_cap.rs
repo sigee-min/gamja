@@ -12,8 +12,8 @@
 use contracts::{
     rdb::{
         MAX_RDB_RESULT_CAP_BYTES, MAX_RDB_RESULT_CAP_ROWS, MAX_RDB_WIRE_FRAME_BYTES, RdbColumnType,
-        RdbCommandTag, RdbErrorCode, RdbPort, RdbResponse, RdbResultCap,
-        RdbSessionContext, RdbValue, encode_rdb_response,
+        RdbCommandTag, RdbErrorCode, RdbPort, RdbResponse, RdbResultCap, RdbSessionContext,
+        RdbValue, encode_rdb_response,
     },
     slab::SlabPort,
     sqs::SqsPort,
@@ -857,4 +857,3 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
         [RdbValue::Bool(true), RdbValue::Null]
     );
 }
-

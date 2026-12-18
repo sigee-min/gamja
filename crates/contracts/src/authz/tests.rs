@@ -42,7 +42,6 @@ fn doc(id: &str, ns: &str, kind: PolicyKind, json: &str) -> AuthzDoc {
     }
 }
 
-
 fn peer_principal(role: &str, node_id: &str, with_role_name: bool) -> Principal {
     Principal::authenticated(AuthenticatedPrincipalSpec {
         kind: PrincipalKind::Peer,
@@ -1065,4 +1064,3 @@ fn stateless_gateways_never_write_auth_sessions_and_only_gateway_table_reaches_u
         );
     }
 }
-

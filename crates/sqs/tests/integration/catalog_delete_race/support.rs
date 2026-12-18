@@ -156,7 +156,6 @@ impl BarrierTablePort {
         })
     }
 
-
     pub(crate) fn arm_after_get_pause(&self) -> (Arc<Barrier>, Arc<Barrier>) {
         self.pause_after_reads(0)
     }

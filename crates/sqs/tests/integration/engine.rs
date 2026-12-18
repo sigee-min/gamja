@@ -7,8 +7,8 @@ use crate::support::{
 };
 use contracts::{
     sqs::{
-        AddPermissionReq, CancelMessageMoveTaskReq, CreateQueueReq,
-        DeleteMessageReq, GetQueueAttributesReq, GetQueueUrlReq, ListDeadLetterSourceQueuesReq,
+        AddPermissionReq, CancelMessageMoveTaskReq, CreateQueueReq, DeleteMessageReq,
+        GetQueueAttributesReq, GetQueueUrlReq, ListDeadLetterSourceQueuesReq,
         ListMessageMoveTasksReq, ListQueueTagsReq, ListQueuesReq, PurgeQueueReq, ReceiveMessageReq,
         RemovePermissionReq, SendMessageBatchEntry, SendMessageBatchReq, SendMessageReq,
         SetQueueAttributesReq, SqsErrorCode, SqsMessageAttributeValue, SqsPort,
@@ -17,11 +17,7 @@ use contracts::{
     test_support::ContentSlab,
 };
 use sqs::{SqsConfig, SqsEngine, extended::PayloadS3Pointer};
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use table::engine::TableEngine;
 use volume::{Limits, Store};
 
@@ -867,4 +863,3 @@ async fn send_message_batch_zero_clone_preserves_large_payloads_partial_errors_a
         fifo_resp.successful[1].sequence_number
     );
 }
-

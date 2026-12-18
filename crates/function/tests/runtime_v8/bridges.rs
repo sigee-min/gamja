@@ -1,6 +1,6 @@
 use super::support::{
-    IdVaultSessions, TEST_SECRET, TEST_TOKEN, authority, credentials, request,
-    runtime, runtime_with_assumer, runtime_with_bridge, value,
+    IdVaultSessions, TEST_SECRET, TEST_TOKEN, authority, credentials, request, runtime,
+    runtime_with_assumer, runtime_with_bridge, value,
 };
 use auth::sigv4::{SigV4Request, SigV4Verifier};
 use bytes::Bytes;

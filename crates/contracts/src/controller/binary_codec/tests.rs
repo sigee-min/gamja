@@ -4,12 +4,11 @@ use crate::{
         AgentStatus, DiskGcStats, ElasticMemoryStats, MaintenanceKind, NodeState, StoreActivity,
     },
     controller::{
-        AgentRecord, CTRL_BINARY_CONTENT_TYPE, ClusterMapEpoch,
-        ControlDomainRevisions, DesiredNodeState, HeartbeatBatchReply, HeartbeatBatchRequest,
-        HeartbeatItem, MAX_CTRL_AGENTS_PER_FRAME, MAX_HEARTBEAT_BATCH,
-        MAX_LIVENESS_NODES, NodeDescriptor, ReplicaGroupRecord, SnapshotResyncCursor,
-        TopologyDelta, WatchTopologyDeltaReply, WatchTopologyDeltaRequest,
-        maintenance_kinds_to_mask, maintenance_mask_to_kinds,
+        AgentRecord, CTRL_BINARY_CONTENT_TYPE, ClusterMapEpoch, ControlDomainRevisions,
+        DesiredNodeState, HeartbeatBatchReply, HeartbeatBatchRequest, HeartbeatItem,
+        MAX_CTRL_AGENTS_PER_FRAME, MAX_HEARTBEAT_BATCH, MAX_LIVENESS_NODES, NodeDescriptor,
+        ReplicaGroupRecord, SnapshotResyncCursor, TopologyDelta, WatchTopologyDeltaReply,
+        WatchTopologyDeltaRequest, maintenance_kinds_to_mask, maintenance_mask_to_kinds,
     },
     replication::{
         AuthorityTerm, AutoSealStats, BrakeReason, ErasureScheme, OrphanShardGcStats, PeerStatus,
@@ -743,4 +742,3 @@ fn paginated_full_resync_100k_agents_and_groups_within_frame_bound() {
         expected.replica_groups[SCALE_GROUPS - 1]
     );
 }
-

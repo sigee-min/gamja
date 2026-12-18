@@ -979,10 +979,8 @@ mod hardening {
     //! Hardening tests for ESM durability, lease fencing, drain, visibility, snapshot pinning,
     //! backoff, and status-write ordering over the canonical `FaultingMetadataStore`.
     use super::*;
-    use crate::{
-        FaultingMetadataStore, NoopAsyncQueue,
-    };
-    
+    use crate::{FaultingMetadataStore, NoopAsyncQueue};
+
     use function::{
         aws::esm_types::EventSourceMappingConfiguration,
         esm::{EventSourceMappingRecord, EventSourceMappingState, PollOutcome},
@@ -1280,5 +1278,4 @@ mod hardening {
                 .all(|&v| v >= 9)
         );
     }
-
 }

@@ -254,4 +254,3 @@ fn expired_change_visibility_never_commits_future_deadline() {
         }
     }
 }
-

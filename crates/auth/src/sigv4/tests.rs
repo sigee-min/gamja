@@ -272,7 +272,6 @@ fn presign_v4_matches_aws_official_s3_vector_and_handles_sts_sorting_and_encodin
     assert!(ipv6_url.starts_with("http://[::1]:9000/s3/bucket-a/obj?"));
 }
 
-
 fn gen_http_header_val(rng: &mut contracts::test_support::PropRng) -> String {
     const TOKENS: &[&str] = &[
         "",
@@ -709,4 +708,3 @@ fn malformed_scopes_fail_closed_for_header_and_presigned_verification() {
         SigV4ErrorKind::MalformedAuthorization
     );
 }
-

@@ -269,8 +269,6 @@ fn catalog(h: &Harness) -> sqs::catalog::SqsCatalog {
     )
 }
 
-
-
 #[tokio::test]
 async fn admitted_peer_send_cannot_commit_after_generation_cleanup() {
     for (name, size) in [("inline", 8), ("spilled", 8192), ("ordered.fifo", 8192)] {
@@ -357,4 +355,3 @@ async fn admitted_peer_send_cannot_commit_after_generation_cleanup() {
         promoted.shutdown().await;
     }
 }
-

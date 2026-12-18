@@ -205,4 +205,3 @@ async fn crash_between_dispatch_and_delivered_redelivers_once_after_lease_expiry
     assert_eq!(applies, 1);
     assert_zero_residual(&store);
 }
-

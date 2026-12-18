@@ -316,5 +316,3 @@ async fn crash_before_commit_leaves_no_head_or_gap_and_retry_after_restart_stays
     assert_eq!(drain_in_order(&reader, &url).await, ["x", "y"]);
     reader.shutdown().await;
 }
-
-

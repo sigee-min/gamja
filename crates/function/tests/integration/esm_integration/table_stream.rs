@@ -513,8 +513,4 @@ async fn role_change_after_read_keeps_invocation_and_dispatch_pinned() {
     assert_eq!(b.0.lock().failures.len(), 1);
 }
 
-mod checkpoint_failure {
-    
-    
-
-}
+mod checkpoint_failure {}
