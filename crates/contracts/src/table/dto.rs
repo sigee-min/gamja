@@ -7,7 +7,7 @@ use super::{
     item::{AttributeValue, Item, MAX_ITEM_BYTES, TableKey, validate_item_with_limit},
     schema::{MAX_VECTOR_DIMENSION, PartitionId, TableId, validate_dynamo_identifier},
 };
-use crate::serde_defaults::default_true;
+use crate::{binary_serde::skip_none_in_human_readable as skip_none, serde_defaults::default_true};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -442,8 +442,11 @@ pub struct VectorQueryReq {
     pub index_name: String,
     pub partition_key: Option<AttributeValue>,
     pub vector: Vec<f32>,
+    #[serde(with = "crate::binary_serde::usize_u32")]
     pub top_k: usize,
+    #[serde(with = "crate::binary_serde::opt_usize_u32")]
     pub nprobe: Option<usize>,
+    #[serde(with = "crate::binary_serde::opt_usize_u32")]
     pub oversample: Option<usize>,
     pub filter: Option<FilterExpr>,
     pub consistent_read: bool,
@@ -508,6 +511,7 @@ pub struct VectorSearchHit {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VectorQueryResp {
     pub hits: Vec<VectorSearchHit>,
+    #[serde(with = "crate::binary_serde::usize_u32")]
     pub probed_lists: usize,
 }
 
@@ -565,6 +569,7 @@ pub struct PollCdcReq {
     pub table_id: TableId,
     pub partition_id: PartitionId,
     pub after_sequence: u64,
+    #[serde(with = "crate::binary_serde::usize_u32")]
     pub limit: usize,
 }
 
@@ -585,15 +590,15 @@ impl PollCdcReq {
 pub struct PollCdcResp {
     pub records: Vec<TableStreamRecord>,
     pub high_watermark: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub stream_generations: Vec<crate::table::schema::StreamGeneration>,
 }
 
 /// Optional branch & point-in-time selector wrapping a table RPC request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableBranchContext {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub branch_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub as_of_ms: Option<u64>,
 }

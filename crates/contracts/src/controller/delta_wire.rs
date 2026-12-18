@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     agent::{MaintenanceKind, NodeState},
+    binary_serde::skip_none_in_human_readable as skip_none,
     replication::{ReconcileReport, ReplicaId, ReplicaRole},
 };
 use model::{Error, Result};
@@ -124,25 +125,25 @@ pub fn maintenance_mask_to_kinds(mask: u8) -> Result<Vec<MaintenanceKind>> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeDescriptor {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group_id: Option<crate::replication::ReplicaGroupId>,
     pub node_id: String,
     pub pool_id: String,
     #[serde(default)]
     pub rack: String,
     pub rpc_addr: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub metrics_addr: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub zone: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub media_class: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub tier_role: Option<String>,
-    #[serde(default)]
+    #[serde(default, with = "crate::binary_serde::canonical_map_u16")]
     pub labels: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub primary_affinity: Option<u8>,
+    #[serde(default, skip_serializing_if = "skip_none")]
+    pub group_id: Option<crate::replication::ReplicaGroupId>,
     #[serde(default)]
     pub version: String,
 }
@@ -197,6 +198,7 @@ impl NodeDescriptor {
 pub struct HeartbeatQuorum {
     pub fenced: bool,
     pub draining: bool,
+    #[serde(with = "crate::binary_serde::vec_u8_len")]
     pub peers: Vec<crate::replication::PeerStatus>,
 }
 
@@ -216,7 +218,7 @@ impl HeartbeatQuorum {
 pub struct HeartbeatItem {
     pub replica_id: ReplicaId,
     pub descriptor_hash: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub descriptor: Option<NodeDescriptor>,
     pub node_state: NodeState,
     pub role: ReplicaRole,
@@ -238,10 +240,10 @@ pub struct HeartbeatItem {
     pub activity_journal_waiters: u32,
     #[serde(default)]
     pub s3_fifo_hits_total: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reconcile_report: Option<ReconcileReport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub quorum: Option<HeartbeatQuorum>,
+    #[serde(default, skip_serializing_if = "skip_none")]
+    pub reconcile_report: Option<ReconcileReport>,
 }
 
 impl HeartbeatItem {
@@ -383,6 +385,8 @@ impl HeartbeatBatchReply {
 pub struct LivenessDeltaReply {
     pub revision: u64,
     pub epoch: u64,
+    #[serde(with = "crate::binary_serde::usize_u32")]
     pub accepted_alive: usize,
+    #[serde(with = "crate::binary_serde::usize_u32")]
     pub transitions_committed: usize,
 }

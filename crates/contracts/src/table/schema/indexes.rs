@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
 /// Similarity metric used for approximate and exact vector ranking.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum DistanceMetric {
     /// Squared Euclidean distance (`sum((a[i] - b[i])^2)`). Smaller is closer.
@@ -18,6 +18,46 @@ pub enum DistanceMetric {
     Cosine = 1,
     /// Negative inner product (`-dot(a, b)`). Smaller means higher inner product.
     Dot = 2,
+}
+
+impl Serialize for DistanceMetric {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            s.serialize_str(match self {
+                Self::L2 => "L2",
+                Self::Cosine => "Cosine",
+                Self::Dot => "Dot",
+            })
+        } else {
+            s.serialize_u8(match self {
+                Self::Cosine => 0,
+                Self::Dot => 1,
+                Self::L2 => 2,
+            })
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DistanceMetric {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        if d.is_human_readable() {
+            match String::deserialize(d)?.as_str() {
+                "L2" => Ok(Self::L2),
+                "Cosine" => Ok(Self::Cosine),
+                "Dot" => Ok(Self::Dot),
+                other => Err(serde::de::Error::custom(format!(
+                    "unknown distance metric '{other}'"
+                ))),
+            }
+        } else {
+            match u8::deserialize(d)? {
+                0 => Ok(Self::Cosine),
+                1 => Ok(Self::Dot),
+                2 => Ok(Self::L2),
+                _ => Err(serde::de::Error::custom("unknown distance metric tag")),
+            }
+        }
+    }
 }
 
 impl DistanceMetric {

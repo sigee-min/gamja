@@ -1,6 +1,7 @@
 //! Tier 2 self-healing reconciler policy, safety brakes, and operational status contracts.
 
 use super::{AuthorityTerm, ReplicaGroupId, ReplicaId};
+use crate::binary_serde::skip_none_in_human_readable as skip_none;
 use model::STRIPE_CHUNK_BYTES;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -140,8 +141,53 @@ pub struct ReconcileReport {
     pub shards_repaired: u64,
     pub corrupt_shards_healed: u64,
     pub bytes_repaired: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none", with = "opt_brake_bin")]
     pub brake_triggered: Option<BrakeReason>,
+}
+
+mod opt_brake_bin {
+    use super::BrakeReason;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    #[derive(Serialize, Deserialize)]
+    enum Bin {
+        GraceWindowPending,
+        ClusterUnhealthyRatioExceeded(usize, usize, u16),
+        BandwidthBudgetExhausted,
+        InsufficientHealthyTargets,
+    }
+    pub fn serialize<S: Serializer>(v: &Option<BrakeReason>, s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            return v.serialize(s);
+        }
+        v.map(|b| match b {
+            BrakeReason::GraceWindowPending => Bin::GraceWindowPending,
+            BrakeReason::ClusterUnhealthyRatioExceeded {
+                unhealthy_nodes,
+                total_nodes,
+                limit_bps,
+            } => Bin::ClusterUnhealthyRatioExceeded(unhealthy_nodes, total_nodes, limit_bps),
+            BrakeReason::BandwidthBudgetExhausted => Bin::BandwidthBudgetExhausted,
+            BrakeReason::InsufficientHealthyTargets => Bin::InsufficientHealthyTargets,
+        })
+        .serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<BrakeReason>, D::Error> {
+        if d.is_human_readable() {
+            return Option::<BrakeReason>::deserialize(d);
+        }
+        Ok(Option::<Bin>::deserialize(d)?.map(|b| match b {
+            Bin::GraceWindowPending => BrakeReason::GraceWindowPending,
+            Bin::ClusterUnhealthyRatioExceeded(unhealthy_nodes, total_nodes, limit_bps) => {
+                BrakeReason::ClusterUnhealthyRatioExceeded {
+                    unhealthy_nodes,
+                    total_nodes,
+                    limit_bps,
+                }
+            }
+            Bin::BandwidthBudgetExhausted => BrakeReason::BandwidthBudgetExhausted,
+            Bin::InsufficientHealthyTargets => BrakeReason::InsufficientHealthyTargets,
+        }))
+    }
 }
 
 /// Configured or active replication role for one node.
@@ -196,11 +242,12 @@ pub struct ReplicationStatus {
     pub committed_order: u64,
     pub applied_order: u64,
     pub fenced: bool,
+    #[serde(with = "crate::binary_serde::vec_u8_len")]
     pub peers: Vec<PeerStatus>,
     pub local_shards: u64,
     pub local_shard_bytes: u64,
     pub stripe_manifests: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub last_reconcile: Option<ReconcileReport>,
     #[serde(default)]
     pub auto_seal: AutoSealStats,

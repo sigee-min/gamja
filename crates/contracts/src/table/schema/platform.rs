@@ -29,9 +29,29 @@ pub enum TableHistoryClass {
 macro_rules! services {
     ($($variant:ident $name:literal $tag:literal $history:ident $batch:tt $rows:tt)*) => {
         /// Canonical owning platform service for a platform-managed system table.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum PlatformService {
-            $(#[serde(rename = $name)] $variant,)*
+            $($variant,)*
+        }
+
+        impl Serialize for PlatformService {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+                if s.is_human_readable() {
+                    s.serialize_str(self.as_str())
+                } else {
+                    s.serialize_u8(self.to_tag())
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for PlatformService {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                if d.is_human_readable() {
+                    Self::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+                } else {
+                    Self::from_tag(u8::deserialize(d)?).map_err(serde::de::Error::custom)
+                }
+            }
         }
 
         impl PlatformService {
@@ -88,8 +108,34 @@ impl fmt::Display for PlatformService {
 /// Ownership classification of a Gamja Table (`User` vs `PlatformManaged`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TableOwnership {
-    User { namespace: String },
-    PlatformManaged { service: PlatformService },
+    User {
+        #[serde(with = "bounded_namespace")]
+        namespace: String,
+    },
+    PlatformManaged {
+        service: PlatformService,
+    },
+}
+
+mod bounded_namespace {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
+    pub fn serialize<S: Serializer>(v: &str, s: S) -> std::result::Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            v.serialize(s)
+        } else {
+            crate::authz::validate_namespace(v).map_err(ser::Error::custom)?;
+            crate::binary_serde::str_63::serialize(v, s)
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+        if d.is_human_readable() {
+            String::deserialize(d)
+        } else {
+            let ns = crate::binary_serde::str_63::deserialize(d)?;
+            crate::authz::validate_namespace(&ns).map_err(de::Error::custom)?;
+            Ok(ns)
+        }
+    }
 }
 
 impl TableOwnership {

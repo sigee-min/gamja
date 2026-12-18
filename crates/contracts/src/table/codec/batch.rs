@@ -1,25 +1,14 @@
 //! Exact BatchGet response accounting using the wire encoder.
-use super::{
-    TableRpcResponse, Writer, encode_rpc_response, frame::WireCodec, frame_cap_for_item_limit,
+use super::{TableRpcResponse, Writer, encode_rpc_response, frame_cap_for_item_limit};
+use crate::table::{
+    BatchGetReq, BatchGetResp, BatchGetTableItems, Item, MAX_PLATFORM_ITEM_BYTES,
+    validate_item_with_limit,
 };
-use crate::table::{BatchGetReq, BatchGetResp, BatchGetTableItems, Item, MAX_PLATFORM_ITEM_BYTES};
 use model::{Error, Result};
 
 /// Count and emit through the same primitive writes. In particular, sizing
 /// a large binary attribute must never allocate a second copy of its payload.
-pub(crate) trait WireSink {
-    fn append_wire(&mut self, bytes: &[u8]);
-}
-impl WireSink for Vec<u8> {
-    fn append_wire(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
-    }
-}
-impl WireSink for usize {
-    fn append_wire(&mut self, bytes: &[u8]) {
-        *self += bytes.len();
-    }
-}
+pub(crate) use crate::binary_serde::WireSink;
 
 /// Reserve all table headers and the unprocessed suffix before admitting any row.
 pub struct BatchGetBudget {
@@ -54,7 +43,7 @@ impl BatchGetBudget {
         let mut suffix = Vec::new();
         for key in req.tables.iter().flat_map(|t| &t.keys).rev() {
             suffix.push(buf);
-            key.wire_encode(&mut Writer::into_sink(&mut buf, max_item_bytes))?;
+            Writer::into_sink(&mut buf, max_item_bytes).write_serde(key)?;
         }
         if overhead + buf > limit {
             return Err(Error::InvalidArgument(
@@ -80,8 +69,9 @@ impl BatchGetBudget {
 
     /// Measure once per distinct projected row, including nested value framing.
     pub fn item_bytes(item: &Item) -> Result<usize> {
+        validate_item_with_limit(item, MAX_PLATFORM_ITEM_BYTES)?;
         let mut buf = 0usize;
-        Writer::into_sink(&mut buf, MAX_PLATFORM_ITEM_BYTES).write_item(item)?;
+        Writer::into_sink(&mut buf, MAX_PLATFORM_ITEM_BYTES).write_serde(item)?;
         Ok(buf)
     }
 

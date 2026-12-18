@@ -1,6 +1,14 @@
-use super::{MAX_DISCOVER_WAIT_MS, hex32_serde, validate_node_id};
+use super::{
+    MAX_DISCOVER_WAIT_MS,
+    delta_wire::{
+        MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_MEDIA_CLASS_BYTES, MAX_NODE_LABELS,
+        MAX_TIER_ROLE_BYTES, MAX_ZONE_BYTES,
+    },
+    hex32_serde, validate_node_id,
+};
 use crate::{
     agent::{AgentStatus, MaintenanceKind, NodeState},
+    binary_serde::skip_none_in_human_readable as skip_none,
     replication::{
         AuthorityTerm, ErasurePolicy, ErasureScheme, MAX_REPLICAS_PER_GROUP, ReplicaGroupId,
         ReplicaId, ReplicaRole,
@@ -20,31 +28,31 @@ pub(super) fn validate_hierarchy_metadata(
     labels: &BTreeMap<String, String>,
 ) -> Result<()> {
     if let Some(zone) = zone
-        && (zone.is_empty() || zone.len() > 128)
+        && (zone.is_empty() || zone.len() > MAX_ZONE_BYTES)
     {
         return Err(Error::InvalidArgument("invalid node zone metadata".into()));
     }
     if let Some(media) = media_class
-        && (media.is_empty() || media.len() > 64)
+        && (media.is_empty() || media.len() > MAX_MEDIA_CLASS_BYTES)
     {
         return Err(Error::InvalidArgument(
             "invalid node media_class metadata".into(),
         ));
     }
     if let Some(tier) = tier_role
-        && (tier.is_empty() || tier.len() > 64)
+        && (tier.is_empty() || tier.len() > MAX_TIER_ROLE_BYTES)
     {
         return Err(Error::InvalidArgument(
             "invalid node tier_role metadata".into(),
         ));
     }
-    if labels.len() > 64 {
+    if labels.len() > MAX_NODE_LABELS {
         return Err(Error::InvalidArgument(
             "node labels exceed 64 entries".into(),
         ));
     }
     for (k, v) in labels {
-        if k.is_empty() || k.len() > 128 || v.len() > 256 {
+        if k.is_empty() || k.len() > MAX_LABEL_KEY_BYTES || v.len() > MAX_LABEL_VALUE_BYTES {
             return Err(Error::InvalidArgument(
                 "invalid node label key or value".into(),
             ));
@@ -62,21 +70,22 @@ pub struct AgentRecord {
     pub node_id: String,
     pub rack: String,
     pub rpc_addr: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub metrics_addr: Option<String>,
     pub role: ReplicaRole,
     pub node_state: NodeState,
     pub last_heartbeat_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub last_status: Option<AgentStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub zone: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub media_class: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub tier_role: Option<String>,
+    #[serde(with = "crate::binary_serde::canonical_map_u16")]
     pub labels: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub primary_affinity: Option<u8>,
 }
 
@@ -111,11 +120,61 @@ pub struct ReplicaGroupRecord {
     pub group_id: ReplicaGroupId,
     pub leader_replica: ReplicaId,
     pub term: AuthorityTerm,
+    #[serde(with = "crate::binary_serde::vec_u8_len")]
     pub members: Vec<ReplicaId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none", with = "opt_erasure_bin")]
     pub erasure: Option<ErasureScheme>,
     pub last_promotion_ms: u64,
     pub sub_quorum_fail_closed: bool,
+}
+
+mod opt_erasure_bin {
+    use super::ErasureScheme;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    #[derive(Serialize, Deserialize)]
+    enum Bin {
+        Rs(u8, u8),
+        Lrc(u8, u8, u8),
+    }
+    pub fn serialize<S: Serializer>(v: &Option<ErasureScheme>, s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            return v.serialize(s);
+        }
+        v.map(|e| match e {
+            ErasureScheme::Rs {
+                data_shards,
+                parity_shards,
+            } => Bin::Rs(data_shards, parity_shards),
+            ErasureScheme::Lrc {
+                data_shards,
+                local_parities,
+                global_parities,
+            } => Bin::Lrc(data_shards, local_parities, global_parities),
+        })
+        .serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ErasureScheme>, D::Error> {
+        if d.is_human_readable() {
+            return Option::<ErasureScheme>::deserialize(d);
+        }
+        Option::<Bin>::deserialize(d)?
+            .map(|b| {
+                let e = match b {
+                    Bin::Rs(data_shards, parity_shards) => ErasureScheme::Rs {
+                        data_shards,
+                        parity_shards,
+                    },
+                    Bin::Lrc(data_shards, local_parities, global_parities) => ErasureScheme::Lrc {
+                        data_shards,
+                        local_parities,
+                        global_parities,
+                    },
+                };
+                e.validate().map_err(serde::de::Error::custom)?;
+                Ok(e)
+            })
+            .transpose()
+    }
 }
 
 impl ReplicaGroupRecord {
@@ -171,6 +230,7 @@ pub struct HeartbeatRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_role: Option<String>,
     #[serde(default)]
+    #[serde(with = "crate::binary_serde::canonical_map_u16")]
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_affinity: Option<u8>,
@@ -268,7 +328,7 @@ pub struct ClusterMapEpoch {
     pub revision: u64,
     pub min_term: u64,
     /// Immutable controller binding, independent of leader or group availability.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "skip_none")]
     pub decision_group: Option<ReplicaGroupId>,
     #[serde(default)]
     pub agents: Vec<AgentRecord>,

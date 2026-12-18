@@ -51,14 +51,14 @@ pub const MAX_SORT_KEY_BYTES: usize = 1024;
 pub enum AttributeValue {
     S(String),
     N(String),
-    B(Vec<u8>),
+    B(#[serde(with = "crate::binary_serde::raw_bytes")] Vec<u8>),
     Bool(bool),
     Null,
     L(Vec<AttributeValue>),
     M(BTreeMap<String, AttributeValue>),
     Ss(Vec<String>),
     Ns(Vec<String>),
-    Bs(Vec<Vec<u8>>),
+    Bs(#[serde(with = "crate::binary_serde::vec_raw_bytes")] Vec<Vec<u8>>),
     V(Vec<f32>),
     #[serde(rename = "SV")]
     SparseVector(Vec<(u32, f32)>),
@@ -354,7 +354,7 @@ fn validate_unique_set<T: Eq + std::hash::Hash>(
 pub enum KeyScalar {
     String(String),
     Number(String),
-    Binary(Vec<u8>),
+    Binary(#[serde(with = "crate::binary_serde::raw_bytes")] Vec<u8>),
 }
 
 /// A checked key component whose decimal representation is ready for encoding.
