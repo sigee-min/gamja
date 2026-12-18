@@ -27,12 +27,7 @@ pub struct Owners {
     pub catalog: Arc<Catalog>,
 }
 
-fn unknown(err: StateError) -> Error {
-    model::log::warn(
-        "gamja-agent",
-        "stack publication was not confirmed",
-        &[model::log::Field::str("error", &err.to_string())],
-    );
+fn unknown(_: StateError) -> Error {
     Error::outcome_unknown("stack publication was not confirmed")
 }
 
