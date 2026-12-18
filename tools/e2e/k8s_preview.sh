@@ -848,7 +848,7 @@ if [ -z "${GITEA_TOKEN}" ] || [ "${GITEA_TOKEN}" = "null" ]; then
 fi
 
 gitea_api POST /api/v1/user/repos token \
-  '{"name":"shop","auto_init":false,"private":false}' >/dev/null
+  '{"name":"shop","auto_init":true,"default_branch":"main","private":false}' >/dev/null
 
 kubectl -n argocd create secret generic gitea-token --from-literal=token="${GITEA_TOKEN}"
 
@@ -1021,6 +1021,7 @@ export AWS_SECRET_ACCESS_KEY
 
 echo "==> Preparing repository with gamja.toml and exported preview manifest (--check verified)"
 REPO_DIR="${TMP_DIR}/shop-repo"
+git clone "http://gamja:${GITEA_TOKEN}@127.0.0.1:13000/gamja/shop.git" "${REPO_DIR}" >/dev/null
 mkdir -p "${REPO_DIR}/deploy/preview/overlay"
 cat > "${REPO_DIR}/gamja.toml" <<'EOF'
 apiVersion = "stack.gamja.io/v1alpha1"
@@ -1103,12 +1104,10 @@ EOF
   -f "${REPO_DIR}/gamja.toml" \
   --check "${REPO_DIR}/deploy/preview/overlay/preview.yaml"
 
-git -C "${REPO_DIR}" init -b main >/dev/null
 git -C "${REPO_DIR}" config user.name "Gamja E2E"
 git -C "${REPO_DIR}" config user.email "e2e@gamja.local"
 git -C "${REPO_DIR}" add .
 git -C "${REPO_DIR}" commit -m "init shop preview overlay" >/dev/null
-git -C "${REPO_DIR}" remote add origin "http://gamja:${GITEA_TOKEN}@127.0.0.1:13000/gamja/shop.git"
 git -C "${REPO_DIR}" push -u origin main >/dev/null
 
 echo "==> Deploying and seeding main stack before opening PR"
@@ -1290,7 +1289,7 @@ region = os.environ.get("AWS_REGION", "us-east-1")
 table = os.environ["GAMJA_TABLE_ITEMS"]
 branch_id = os.environ["GAMJA_TABLE_ITEMS_BRANCH_ID"]
 
-def ddb(target, body_obj):
+def ddb(target, body_obj, branch=None):
     payload = json.dumps(body_obj, separators=(",", ":")).encode("utf-8")
     parsed = urllib.parse.urlsplit(endpoint)
     host = parsed.netloc
@@ -1306,6 +1305,8 @@ def ddb(target, body_obj):
         "x-amz-security-token": st,
         "x-amz-target": target,
     }
+    if branch:
+        hdrs["x-gamja-branch"] = branch
     signed_keys = sorted(hdrs.keys())
     canonical_headers = "".join(f"{k}:{hdrs[k]}\n" for k in signed_keys)
     signed_headers = ";".join(signed_keys)
@@ -1342,6 +1343,8 @@ def ddb(target, body_obj):
             f"SignedHeaders={signed_headers}, Signature={signature}"
         ),
     }
+    if branch:
+        req_headers["X-Gamja-Branch"] = branch
     req = urllib.request.Request(endpoint, data=payload, headers=req_headers, method="POST")
     ca_file = os.environ.get("PREVIEW_CA_FILE", "")
     ctx = (
@@ -1359,9 +1362,8 @@ def ddb(target, body_obj):
 # 1. Verify main seeded row is visible on the CoW preview branch.
 seed_resp = ddb("DynamoDB_20120810.GetItem", {
     "TableName": table,
-    "BranchName": branch_id,
     "Key": {"pk": {"S": "seed-1"}},
-})
+}, branch=branch_id)
 if seed_resp.get("Item", {}).get("val", {}).get("S") != "from-main":
     sys.stderr.write(f"expected seeded row on preview branch, got: {seed_resp}\n")
     sys.exit(1)
@@ -1369,14 +1371,12 @@ if seed_resp.get("Item", {}).get("val", {}).get("S") != "from-main":
 # 2. Write a preview-only row and read it back from the preview branch.
 ddb("DynamoDB_20120810.PutItem", {
     "TableName": table,
-    "BranchName": branch_id,
     "Item": {"pk": {"S": "preview-row-1"}, "val": {"S": "from-preview"}},
-})
+}, branch=branch_id)
 preview_resp = ddb("DynamoDB_20120810.GetItem", {
     "TableName": table,
-    "BranchName": branch_id,
     "Key": {"pk": {"S": "preview-row-1"}},
-})
+}, branch=branch_id)
 if preview_resp.get("Item", {}).get("val", {}).get("S") != "from-preview":
     sys.stderr.write(f"preview write/read round-trip failed, got: {preview_resp}\n")
     sys.exit(1)
