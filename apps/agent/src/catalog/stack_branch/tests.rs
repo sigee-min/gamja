@@ -114,10 +114,32 @@ impl K4Fixture {
         }
     }
 
+    pub(in crate::catalog) fn open_with_decision_clock(decision_clock: Arc<dyn Clock>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let clock = FakeClock::new(decision_clock.now_ms());
+        let parts = Self::open_at_with_clock(&root, Arc::clone(&clock), None, Some(decision_clock));
+        Self {
+            parts: Some(parts),
+            root,
+            clock,
+            _dir: dir,
+        }
+    }
+
     fn open_at(
         root: &Path,
         clock: Arc<FakeClock>,
         fault_hook: Option<super::SagaFaultHook>,
+    ) -> K4Parts {
+        Self::open_at_with_clock(root, clock, fault_hook, None)
+    }
+
+    fn open_at_with_clock(
+        root: &Path,
+        clock: Arc<FakeClock>,
+        fault_hook: Option<super::SagaFaultHook>,
+        decision_clock: Option<Arc<dyn Clock>>,
     ) -> K4Parts {
         let fabric = Arc::new(
             replication::slab::SlabFabric::open_embedded_image(
@@ -137,14 +159,12 @@ impl K4Fixture {
                 shards_override: Some(1),
             })
             .collect();
+        let mut store_cfg = MicroStoreConfig::default();
+        if let Some(decision_clock) = decision_clock {
+            store_cfg.runtime_profile.decision_clock = decision_clock;
+        }
         let router = Arc::new(
-            MicroStoreRouter::open_with_fabric(
-                MicroStoreConfig::default(),
-                disks,
-                16 << 20,
-                Some(fabric),
-            )
-            .unwrap(),
+            MicroStoreRouter::open_with_fabric(store_cfg, disks, 16 << 20, Some(fabric)).unwrap(),
         );
         assert_eq!(router.shards().len(), 4);
         let workers = {

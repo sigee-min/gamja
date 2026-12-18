@@ -604,6 +604,11 @@ pub fn resolve_explain_principal(
     ))
 }
 
+pub(super) enum PublishIamOutcome {
+    Response(Response<Full<Bytes>>),
+    RetryOnce,
+}
+
 impl Authority {
     pub(super) async fn observe_iam(
         &self,
@@ -645,7 +650,7 @@ impl Authority {
         allow: crate::sigv4::stack::StackAllow,
         body: Bytes,
         pool: transport::AgentPool,
-    ) -> Result<Response<Full<Bytes>>> {
+    ) -> Result<PublishIamOutcome> {
         use contracts::stack_rpc::{
             self,
             mutation::{Action, Effect, Kind, ServiceCall, ServiceReply},
@@ -665,6 +670,13 @@ impl Authority {
             },
         };
         let mut reply = pool.publish_stack_resource(&call).await?;
+        if matches!(reply, ServiceReply::SecondBoundaryExpired) {
+            return if recover {
+                Err(Error::Unauthorized)
+            } else {
+                Ok(PublishIamOutcome::RetryOnce)
+            };
+        }
         if !recover && matches!(reply, ServiceReply::Missing) {
             let store = self.authz_store().clone();
             call = self
@@ -681,6 +693,9 @@ impl Authority {
                 })
                 .await?;
             reply = pool.publish_stack_resource(&call).await?;
+            if matches!(reply, ServiceReply::SecondBoundaryExpired) {
+                return Ok(PublishIamOutcome::RetryOnce);
+            }
             if matches!(reply, ServiceReply::Published(_)) {
                 self.authz_store()
                     .local_epochs_handle()
@@ -692,9 +707,9 @@ impl Authority {
         {
             self.sts_cache.invalidate_role(&arn);
         }
-        Ok(Response::new(Full::new(Bytes::from(stack_rpc::encode(
-            &reply,
-        )?))))
+        Ok(PublishIamOutcome::Response(Response::new(Full::new(
+            Bytes::from(stack_rpc::encode(&reply)?),
+        ))))
     }
 }
 

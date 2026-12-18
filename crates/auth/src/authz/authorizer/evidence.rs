@@ -11,7 +11,7 @@ impl Authorizer {
         policy: Option<u64>,
         resource: Option<u64>,
         now_ms: u64,
-    ) -> Result<u64> {
+    ) -> Result<(u64, u64)> {
         let snapshot = EvalSnapshot {
             policy_epoch: policy.unwrap_or_default(),
             resource_epoch: resource.unwrap_or_default(),
@@ -29,11 +29,12 @@ impl Authorizer {
             return Err(Error::Unauthorized);
         }
         // IAM time conditions, credential expiry and SigV4 checks use whole seconds.
-        let deadline = (now_ms / 1000 + 1).saturating_mul(1000);
-        Ok(if self.max_staleness_ms == 0 {
-            deadline
+        let second_boundary = (now_ms / 1000 + 1).saturating_mul(1000);
+        let competing = if self.max_staleness_ms == 0 {
+            u64::MAX
         } else {
-            deadline.min(sync.saturating_add(self.max_staleness_ms).saturating_add(1))
-        })
+            sync.saturating_add(self.max_staleness_ms).saturating_add(1)
+        };
+        Ok((second_boundary, competing))
     }
 }

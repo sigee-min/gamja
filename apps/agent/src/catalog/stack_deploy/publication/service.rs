@@ -38,7 +38,8 @@ impl From<super::PublicationFailure> for Error {
                 Error::conflict("function publication rejected")
             }
             // Same public denial as the authorization deadline recheck.
-            super::PublicationFailure::Denied => Error::Unauthorized,
+            super::PublicationFailure::Denied
+            | super::PublicationFailure::SecondBoundaryExpired => Error::Unauthorized,
             super::PublicationFailure::Unconfirmed(error) => unknown(error),
         }
     }
@@ -223,9 +224,21 @@ impl ServiceOwner for Owners {
             region: &e.region,
             guards: e.guards,
         };
-        scope
-            .guards
-            .check_deadline(self.registry.0.router.decision_clock.as_ref())?;
+        let clock = self.registry.0.router.decision_clock.as_ref();
+        let is_iam_publish =
+            matches!(c.kind, Kind::IamRole | Kind::IamPolicy) && c.action != Action::Recover;
+        let pre_admit_second_boundary = match scope.guards.check_deadline(clock) {
+            Ok(()) => false,
+            Err(_)
+                if is_iam_publish
+                    && scope
+                        .guards
+                        .is_sole_second_boundary_expiry(clock.now_ms(), c.lease.expires_at_ms) =>
+            {
+                true
+            }
+            Err(err) => return Err(err),
+        };
         let kind = match c.kind {
             Kind::Table if !is_platform_table_name(&c.name) => ResourceKind::Table,
             Kind::Queue => ResourceKind::Queue,
@@ -265,9 +278,27 @@ impl ServiceOwner for Owners {
         };
         let svc = &self.registry;
         let (lease, prior) = svc.admit(&scope, e.session, &c, &intent)?;
-        scope
-            .guards
-            .check_deadline(self.registry.0.router.decision_clock.as_ref())?;
+        if pre_admit_second_boundary {
+            if prior.is_none()
+                && scope
+                    .guards
+                    .is_sole_second_boundary_expiry(clock.now_ms(), lease.expires_at_ms)
+            {
+                return Ok(ServiceReply::SecondBoundaryExpired);
+            }
+            return Err(Error::Unauthorized);
+        }
+        if let Err(err) = scope.guards.check_deadline(clock) {
+            if is_iam_publish
+                && prior.is_none()
+                && scope
+                    .guards
+                    .is_sole_second_boundary_expiry(clock.now_ms(), lease.expires_at_ms)
+            {
+                return Ok(ServiceReply::SecondBoundaryExpired);
+            }
+            return Err(err);
+        }
         if c.kind == Kind::Trigger {
             let Effect::Notification(config) = request.effect else {
                 return Err(Error::Unauthorized);
@@ -935,18 +966,24 @@ impl Owners {
             ),
             _ => return Err(Error::Unauthorized),
         };
+        let is_iam = matches!(&effect, Effect::Iam(_));
         let descriptor = stack::publication::Descriptor {
             intent: intent.clone(),
             region: scope.region.to_owned(),
             incarnation: PhysicalId(id),
             owner_digest: model::ChunkId::from_bytes(&contracts::stack_rpc::encode(&effect)?).0,
         };
-        let result = svc.attempt(
+        match svc.attempt(
             scope,
             lease,
             &descriptor,
             &super::TableParticipant(Some(actions)),
-        )?;
-        Ok(ServiceReply::Published(result.0))
+        ) {
+            Ok(result) => Ok(ServiceReply::Published(result.0)),
+            Err(super::PublicationFailure::SecondBoundaryExpired) if is_iam => {
+                Ok(ServiceReply::SecondBoundaryExpired)
+            }
+            Err(failure) => Err(failure.into()),
+        }
     }
 }
