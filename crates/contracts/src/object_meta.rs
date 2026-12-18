@@ -124,15 +124,12 @@ pub fn validate_user_metadata_keys(metadata: &BTreeMap<String, String>) -> Resul
 }
 
 /// Validate `application_metadata` size bounds and, when framed with [`S3_METADATA_MAGIC`],
-/// reject any `"__*"` reserved-prefix user-metadata keys fail-closed.
+/// verify canonical decoding and reject any `"__*"` reserved-prefix user-metadata keys fail-closed.
 pub fn validate_application_metadata(bytes: &[u8]) -> Result<()> {
-    validate_meta(bytes)?;
-    let Some(payload) = bytes.strip_prefix(S3_METADATA_MAGIC) else {
-        return Ok(());
-    };
-    let meta: ObjectMeta =
-        serde_json::from_slice(payload).map_err(|_| Error::corruption("corrupt S3 metadata"))?;
-    validate_user_metadata_keys(&meta.metadata)
+    if let Some(meta) = decode(bytes)? {
+        validate_user_metadata_keys(&meta.metadata)?;
+    }
+    Ok(())
 }
 
 /// Encode `metadata` into its canonical `GAMJA_S3_META\0` wire representation.

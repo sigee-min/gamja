@@ -86,8 +86,8 @@ fn recover_next_sequence(store: &volume::Store) -> Result<u64> {
 fn object_event_metadata(
     application_metadata: &[u8],
     content_hash: &[u8; 32],
-) -> (Option<String>, Option<String>) {
-    let metadata = object_meta::decode(application_metadata).ok().flatten();
+) -> Result<(Option<String>, Option<String>)> {
+    let metadata = object_meta::decode(application_metadata)?;
     let (etag, content_type) = metadata
         .map(|meta| {
             let content_type = ::model::text::truncate_utf8_owned(
@@ -100,7 +100,7 @@ fn object_event_metadata(
     let etag = etag
         .filter(|etag| !etag.is_empty())
         .or_else(|| Some(::model::hex::encode(content_hash)));
-    (etag, content_type)
+    Ok((etag, content_type))
 }
 
 impl MetadataStore {
@@ -186,9 +186,9 @@ impl MetadataStore {
         application_metadata: &[u8],
         source: &S3EventPublicationSource,
     ) -> Result<S3EventSeqGuard> {
-        let guard = self.s3_events.sequencer.allocate()?;
         let (etag, content_type) =
-            object_event_metadata(application_metadata, &receipt.content_hash.0);
+            object_event_metadata(application_metadata, &receipt.content_hash.0)?;
+        let guard = self.s3_events.sequencer.allocate()?;
         stage_event(
             tx,
             S3ObjectEvent {
