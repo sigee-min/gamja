@@ -59,8 +59,7 @@ impl<'a> ShieldService<'a> {
 
     /// Fetch the unified Ransomware Shield status (policy, WORM locks, quarantine list, alert counter).
     pub fn status(&self) -> Result<ShieldStatusReply> {
-        self.consensus
-            .require_read(ReadConsistency::Linearizable)?;
+        self.consensus.require_read(ReadConsistency::Linearizable)?;
         Ok(self.consensus.store().shield_status())
     }
 
@@ -78,11 +77,13 @@ impl<'a> ShieldService<'a> {
                 policy.enabled, policy.auto_worm_freeze, policy.auto_quarantine_principal
             ),
         );
-        let outcome = self.consensus.propose(ControllerCommand::UpsertShieldPolicy {
-            expected_policy_revision: update.expected_policy_revision,
-            policy: Box::new(policy.clone()),
-            audit: Box::new(audit),
-        })?;
+        let outcome = self
+            .consensus
+            .propose(ControllerCommand::UpsertShieldPolicy {
+                expected_policy_revision: update.expected_policy_revision,
+                policy: Box::new(policy.clone()),
+                audit: Box::new(audit),
+            })?;
         outcome.into_shield_policy_reply(policy)
     }
 

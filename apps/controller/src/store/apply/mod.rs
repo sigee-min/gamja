@@ -324,14 +324,16 @@ fn apply_command_in_tx(
             cmd.now_ms,
             cmd.audit,
         ))?,
-        ControllerCommand::RecordPromotionAudit(cmd) => finish_apply(apply_record_promotion_audit(
-            tx,
-            meta,
-            cmd.epoch,
-            cmd.promotions,
-            cmd.reported_at_ms,
-            cmd.audit,
-        ))?,
+        ControllerCommand::RecordPromotionAudit(cmd) => {
+            finish_apply(apply_record_promotion_audit(
+                tx,
+                meta,
+                cmd.epoch,
+                cmd.promotions,
+                cmd.reported_at_ms,
+                cmd.audit,
+            ))?
+        }
         ControllerCommand::UpdateErasurePolicy { update, audit } => {
             finish_apply(apply_update_erasure_policy(tx, meta, *update, *audit))?
         }
@@ -401,11 +403,9 @@ fn apply_command_in_tx(
         ControllerCommand::RestoreWormSnapshot(cmd) => {
             finish_apply(shield::apply_restore_worm_snapshot(tx, meta, *cmd))?
         }
-        ControllerCommand::QuarantinePrincipal { record, audit } => {
-            finish_apply(shield::apply_quarantine_principal(
-                tx, meta, *record, *audit,
-            ))?
-        }
+        ControllerCommand::QuarantinePrincipal { record, audit } => finish_apply(
+            shield::apply_quarantine_principal(tx, meta, *record, *audit),
+        )?,
         ControllerCommand::UnquarantinePrincipal {
             principal_id,
             now_ms,

@@ -23,10 +23,11 @@ mod typed;
 mod test_seed;
 
 pub use commands::{
-    AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, ControllerCommand, CreateGenerationTableCmd, DeduplicatedCommand, RaftMeta,
-    RecordPromotionAuditCmd, RejectedKind, RenewSourceCert, RestoreGroupQuorumCmd,
-    RestoreWormSnapshotCmd, RevokeCertCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
-    StoredGenerationTable, TableSchemaPublication, TableSplitOp, TableSplitPhase,
+    AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, ControllerCommand,
+    CreateGenerationTableCmd, DeduplicatedCommand, RaftMeta, RecordPromotionAuditCmd, RejectedKind,
+    RenewSourceCert, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RevokeCertCmd,
+    RotateScimTokenCmd, StoredExternalAuthConfig, StoredGenerationTable, TableSchemaPublication,
+    TableSplitOp, TableSplitPhase,
 };
 pub use queries::PeerCertCheck;
 pub(crate) use replica_term_policy::{PrimaryClaimOutcome, ReplicaTermPolicy};
