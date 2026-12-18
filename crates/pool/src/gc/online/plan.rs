@@ -38,13 +38,6 @@ impl ClosedSegmentScratch {
         self.max_batch
     }
 
-    #[cfg(test)]
-    pub(super) fn peak_capacity_bytes(&self) -> usize {
-        self.candidates.capacity() * std::mem::size_of::<SegmentRef>()
-            + self.live_flags.capacity() * std::mem::size_of::<bool>()
-            + self.unreachable.capacity() * std::mem::size_of::<SegmentRef>()
-    }
-
     /// Classify the current `self.candidates` batch against `snap_verify`, writing unreachable
     /// segments into `self.unreachable` and returning the count of retained live segments.
     pub(super) fn classify_batch(

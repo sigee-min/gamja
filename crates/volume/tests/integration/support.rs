@@ -1,7 +1,6 @@
 #[path = "../../src/test_support/store_image.rs"]
 mod store_image;
 
-use std::{path::Path, sync::Arc};
 use volume::{Limits, PAGE_BYTES, Store, device::Group};
 
 pub(crate) use store_image::{create_store, open_store};
@@ -25,10 +24,6 @@ pub fn recompute_checksum(page: &mut [u8; PAGE_BYTES]) {
     hash.update(&page[..16]);
     hash.update(&page[48..]);
     page[16..48].copy_from_slice(hash.finalize().as_bytes());
-}
-
-pub fn create_arc_store(path: &Path, capacity: u64, limits: Limits) -> Arc<Store> {
-    Arc::new(create_store(path, capacity, limits))
 }
 
 pub fn inline_tag(key: &[u8]) -> u8 {

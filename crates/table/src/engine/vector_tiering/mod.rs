@@ -183,12 +183,6 @@ impl AtomicVectorPerfMetrics {
     pub(crate) fn record_item_hydration_read(&self) {
         self.item_hydration_reads_total.inc();
     }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn item_hydration_reads(&self) -> u64 {
-        self.item_hydration_reads_total.get()
-    }
 }
 
 pub(crate) fn load_cold_manifest_by_key<M>(

@@ -56,6 +56,7 @@ pub(crate) struct JournalBackings {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 impl JournalBackings {
     pub(crate) fn set_init_after_prepare(&self, hook: Option<EmbeddedInitHook>) {
         *self.init_after_prepare.lock() = hook;

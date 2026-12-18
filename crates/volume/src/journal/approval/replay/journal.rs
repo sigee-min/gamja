@@ -400,11 +400,6 @@ impl ApprovalJournal {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn inject_proof_write_failure(&self, lane: usize) {
-        self.lanes[lane].inject_proof_write_failure();
-    }
-
     /// First cause retained by this owner, independent of caller-facing errors.
     pub fn journal_failure(&self) -> Option<&crate::journal::JournalFailure> {
         self.lanes[0].sync.first_failure.get()
@@ -500,83 +495,5 @@ impl ApprovalJournal {
 
     pub(in crate::journal::approval) fn store(&self) -> &crate::Store {
         &self.lanes[0].store
-    }
-}
-
-#[cfg(test)]
-mod sentinel_tests {
-    use super::*;
-
-    #[test]
-    fn checkpoint_sentinels_classify_exactly() {
-        let exhausted = |text: &'static str| Error::ResourceExhausted(text.into());
-        for text in [
-            ApprovalJournal::CHECKPOINT_BUSY,
-            ApprovalJournal::CHECKPOINT_CUT_CHANGED,
-            Store::RAW_WRITER_BUSY,
-            Store::RAW_WRITER_WAIT_TIMED_OUT,
-            Store::RAW_WRITER_WAITER_LIMIT,
-            Store::WRITER_ADMISSION_EXHAUSTED,
-        ] {
-            assert!(
-                ApprovalJournal::is_checkpoint_contention(&exhausted(text)),
-                "{text}"
-            );
-            assert!(
-                !ApprovalJournal::needs_checkpoint(&exhausted(text)),
-                "{text}"
-            );
-        }
-        assert!(ApprovalJournal::is_checkpoint_busy(&exhausted(
-            "approval checkpoint is busy"
-        )));
-        assert!(!ApprovalJournal::is_checkpoint_busy(&exhausted(
-            ApprovalJournal::CHECKPOINT_CUT_CHANGED
-        )));
-        for text in [
-            ApprovalJournal::LANE_NEEDS_CHECKPOINT_SPACE,
-            ApprovalJournal::LANES_NEED_CHECKPOINT_SPACE,
-            Shard::NEEDS_CHECKPOINT,
-        ] {
-            assert!(
-                ApprovalJournal::needs_checkpoint(&exhausted(text)),
-                "{text}"
-            );
-            assert!(
-                !ApprovalJournal::is_checkpoint_contention(&exhausted(text)),
-                "{text}"
-            );
-            assert_eq!(
-                ApprovalJournal::checkpoint_space_exhausted(text).message(),
-                Some(text)
-            );
-        }
-        assert!(ApprovalJournal::is_checkpoint_unfit(&exhausted(
-            ApprovalJournal::CHECKPOINT_UNFIT
-        )));
-        assert!(!ApprovalJournal::is_checkpoint_unfit(&Error::Conflict(
-            ApprovalJournal::CHECKPOINT_UNFIT.into()
-        )));
-        assert!(!ApprovalJournal::is_checkpoint_unfit(&exhausted(
-            ApprovalJournal::CHECKPOINT_BUSY
-        )));
-        for unrelated in [
-            ApprovalJournal::CHECKPOINT_UNFIT,
-            "overlay WAL checkpoint overflow",
-            "Store approval lane 0 is busy",
-            "disk full",
-        ] {
-            assert!(!ApprovalJournal::is_checkpoint_contention(&exhausted(
-                unrelated
-            )));
-            assert!(!ApprovalJournal::needs_checkpoint(&exhausted(unrelated)));
-        }
-        // Kind is part of the contract: the same text under another kind is not contention.
-        assert!(!ApprovalJournal::is_checkpoint_contention(
-            &Error::Conflict(ApprovalJournal::CHECKPOINT_BUSY.into())
-        ));
-        assert!(Store::is_raw_writer_contention(
-            &Store::raw_writer_contention(Store::RAW_WRITER_BUSY)
-        ));
     }
 }

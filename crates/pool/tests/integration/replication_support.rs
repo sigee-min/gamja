@@ -151,11 +151,6 @@ impl FaultyQuorumPeer {
         })
     }
 
-    pub fn detach(&self) {
-        self.set_offline(true);
-        *self.inner.lock() = None;
-    }
-
     fn inner_arc(&self) -> Result<Arc<dyn QuorumReplica>> {
         self.inner
             .lock()
@@ -314,32 +309,4 @@ pub fn start_quorum(
     primary.applier.attach_coordinator(&coord);
     primary.rt.attach_quorum(coord.clone())?;
     Ok(coord)
-}
-
-pub fn dummy_batch(
-    group: ReplicaGroupId,
-    term: u64,
-    order: u64,
-    prev_term: u64,
-    payload: bytes::Bytes,
-) -> ReplicatedBatch {
-    ReplicatedBatch {
-        group,
-        term: AuthorityTerm(term),
-        leader: rep_id(1),
-        prev_order: order - 1,
-        prev_term: AuthorityTerm(prev_term),
-        entry_term: AuthorityTerm(term),
-        leader_commit: order,
-        entries: vec![contracts::replication::ReplicatedEntry {
-            shard_id: 0,
-            order,
-            epoch: 1,
-            origin_incarnation: [1; 16],
-            origin_sequence: order,
-            mutation: b"BLK1dummy".to_vec(),
-            payload_hash: model::ChunkId::from_bytes(&payload),
-            payload,
-        }],
-    }
 }
