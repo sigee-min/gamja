@@ -27,26 +27,105 @@ where
     }
 }
 
+async fn create_js_fn(fixture: &Fixture, name: &str, code: &str) {
+    assert_status(
+        &fixture.create(name, ROLE, 5, &[("index.js", code)]).await,
+        StatusCode::CREATED,
+    );
+}
+
+async fn put_event_invoke_config(fixture: &Fixture, name: &str, config: Value) -> Value {
+    let path = format!("{EVENT_INVOKE_FUNCTIONS}/{name}/event-invoke-config");
+    let resp = fixture.request(Method::PUT, &path, Some(config), &[]).await;
+    assert_status(&resp, StatusCode::OK);
+    json_body(&resp)
+}
+
+async fn invoke_event(
+    fixture: &Fixture,
+    name: &str,
+    payload: Value,
+    extra_headers: &[(&str, &str)],
+) -> transport::http_client::HttpResponse {
+    let path = format!("{FUNCTIONS}/{name}/invocations");
+    let mut headers = vec![("x-amz-invocation-type", "Event")];
+    headers.extend_from_slice(extra_headers);
+    let resp = fixture
+        .request(Method::POST, &path, Some(payload), &headers)
+        .await;
+    assert_status(&resp, StatusCode::ACCEPTED);
+    resp
+}
+
+async fn enqueue_envelope(
+    fixture: &Fixture,
+    request_id: &str,
+    function_name: &str,
+    function_instance_id: Option<String>,
+    payload: &str,
+    enqueued_at_ms: u64,
+) {
+    fixture
+        .async_queue
+        .enqueue(AsyncInvocationEnvelope {
+            schedule_destination: None,
+            request_id: request_id.into(),
+            namespace: "root".into(),
+            function_name: function_name.into(),
+            qualifier: None,
+            function_instance_id,
+            payload: payload.into(),
+            enqueued_at_ms,
+            attempt: 0,
+            first_attempt_ms: None,
+            failure: None,
+        })
+        .await
+        .unwrap();
+}
+
+async fn list_dead_letters(fixture: &Fixture, body: Value) -> Vec<Value> {
+    let resp = fixture
+        .request(
+            Method::POST,
+            "/",
+            Some(body),
+            &[(
+                contracts::headers::amz::TARGET,
+                "GamjaFunction_20260101.ListDeadLetters",
+            )],
+        )
+        .await;
+    assert_status(&resp, StatusCode::OK);
+    json_body(&resp)["dead_letters"].as_array().unwrap().clone()
+}
+
+async fn redrive_dead_letters(fixture: &Fixture, body: Value) -> Value {
+    let resp = fixture
+        .request(
+            Method::POST,
+            "/",
+            Some(body),
+            &[(
+                contracts::headers::amz::TARGET,
+                "GamjaFunction_20260101.RedriveDeadLetters",
+            )],
+        )
+        .await;
+    assert_status(&resp, StatusCode::OK);
+    json_body(&resp)
+}
+
 async fn wait_for_dlq_item(fixture: &Fixture, function: &str, timeout: Duration) -> Value {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let notified = fixture.queue_stub.dlq_enqueued.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let resp = fixture
-            .request(
-                Method::POST,
-                "/",
-                Some(json!({ "function": function })),
-                &[("x-amz-target", "GamjaFunction_20260101.ListDeadLetters")],
-            )
-            .await;
-        assert_status(&resp, StatusCode::OK);
-        if let Some(first) = json_body(&resp)["dead_letters"]
-            .as_array()
-            .unwrap()
-            .first()
-            .cloned()
+        if let Some(first) = list_dead_letters(fixture, json!({ "function": function }))
+            .await
+            .into_iter()
+            .next()
         {
             return first;
         }
@@ -59,52 +138,34 @@ async fn wait_for_dlq_item(fixture: &Fixture, function: &str, timeout: Duration)
 #[tokio::test]
 async fn async_event_invocation_runs_v8_and_delivers_on_success_sqs_destination() {
     let fixture = Fixture::start(PassRole::Lambda).await;
-    assert_status(
-        &fixture
-            .create(
-                "async-ok",
-                ROLE,
-                5,
-                &[(
-                    "index.js",
-                    "exports.handler = async (e) => ({ doubled: e.n * 2 });",
-                )],
-            )
-            .await,
-        StatusCode::CREATED,
-    );
+    create_js_fn(
+        &fixture,
+        "async-ok",
+        "exports.handler = async (e) => ({ doubled: e.n * 2 });",
+    )
+    .await;
 
-    let cfg_path = format!("{EVENT_INVOKE_FUNCTIONS}/async-ok/event-invoke-config");
-    let put = fixture
-        .request(
-            Method::PUT,
-            &cfg_path,
-            Some(json!({
-                "MaximumRetryAttempts": 1,
-                "MaximumEventAgeInSeconds": 300,
-                "DestinationConfig": {
-                    "OnSuccess": { "Destination": ALLOWED_DEST_ARN }
-                }
-            })),
-            &[],
-        )
-        .await;
-    assert_status(&put, StatusCode::OK);
-    assert_eq!(json_body(&put)["MaximumRetryAttempts"], 1);
+    let put = put_event_invoke_config(
+        &fixture,
+        "async-ok",
+        json!({
+            "MaximumRetryAttempts": 1,
+            "MaximumEventAgeInSeconds": 300,
+            "DestinationConfig": {
+                "OnSuccess": { "Destination": ALLOWED_DEST_ARN }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(put["MaximumRetryAttempts"], 1);
 
-    let invoke_path = format!("{FUNCTIONS}/async-ok/invocations");
-    let resp = fixture
-        .request(
-            Method::POST,
-            &invoke_path,
-            Some(json!({"n": 21})),
-            &[
-                ("x-amz-invocation-type", "Event"),
-                ("x-amz-log-type", "Tail"),
-            ],
-        )
-        .await;
-    assert_status(&resp, StatusCode::ACCEPTED);
+    let resp = invoke_event(
+        &fixture,
+        "async-ok",
+        json!({"n": 21}),
+        &[("x-amz-log-type", "Tail")],
+    )
+    .await;
     assert!(resp.body.is_empty());
     assert!(resp.headers.get("x-amzn-requestid").is_some());
     assert!(resp.headers.get("x-amz-log-result").is_none());
@@ -133,51 +194,24 @@ async fn async_event_invocation_runs_v8_and_delivers_on_success_sqs_destination(
 #[tokio::test]
 async fn async_retry_exhaustion_delivers_on_failure_sqs_destination() {
     let fixture = Fixture::start(PassRole::Lambda).await;
-    assert_status(
-        &fixture
-            .create(
-                "async-fail",
-                ROLE,
-                5,
-                &[(
-                    "index.js",
-                    "exports.handler = () => { throw new Error('boom'); };",
-                )],
-            )
-            .await,
-        StatusCode::CREATED,
-    );
-
-    let cfg_path = format!("{EVENT_INVOKE_FUNCTIONS}/async-fail/event-invoke-config");
-    assert_status(
-        &fixture
-            .request(
-                Method::PUT,
-                &cfg_path,
-                Some(json!({
-                    "MaximumRetryAttempts": 1,
-                    "DestinationConfig": {
-                        "OnFailure": { "Destination": ALLOWED_DEST_ARN }
-                    }
-                })),
-                &[],
-            )
-            .await,
-        StatusCode::OK,
-    );
-
-    let invoke_path = format!("{FUNCTIONS}/async-fail/invocations");
-    assert_status(
-        &fixture
-            .request(
-                Method::POST,
-                &invoke_path,
-                Some(json!({"job": "x"})),
-                &[("x-amz-invocation-type", "Event")],
-            )
-            .await,
-        StatusCode::ACCEPTED,
-    );
+    create_js_fn(
+        &fixture,
+        "async-fail",
+        "exports.handler = () => { throw new Error('boom'); };",
+    )
+    .await;
+    put_event_invoke_config(
+        &fixture,
+        "async-fail",
+        json!({
+            "MaximumRetryAttempts": 1,
+            "DestinationConfig": {
+                "OnFailure": { "Destination": ALLOWED_DEST_ARN }
+            }
+        }),
+    )
+    .await;
+    invoke_event(&fixture, "async-fail", json!({"job": "x"}), &[]).await;
 
     wait_for(Duration::from_secs(10), &fixture.sqs_delivered, || {
         !fixture.sqs_deliveries.lock().is_empty()
@@ -213,16 +247,8 @@ async fn async_event_age_exceeded_skips_invocation_and_dispatches_on_failure() {
 async fn invalid_destination_fragment_falls_back_to_default_dlq() {
     let fixture = expired_fixture(Some(ALLOWED_DEST_ARN), "{").await;
     assert!(fixture.sqs_deliveries.lock().is_empty());
-    let response = fixture
-        .request(
-            Method::POST,
-            "/",
-            Some(json!({"function":"async-expired"})),
-            &[("x-amz-target", "GamjaFunction_20260101.ListDeadLetters")],
-        )
-        .await;
-    assert_status(&response, StatusCode::OK);
-    let failure = &json_body(&response)["dead_letters"][0]["failure"];
+    let letters = list_dead_letters(&fixture, json!({"function":"async-expired"})).await;
+    let failure = &letters[0]["failure"];
     assert_eq!(failure["last_error_type"], "EventAgeExceeded");
     assert_eq!(
         (
@@ -235,54 +261,33 @@ async fn invalid_destination_fragment_falls_back_to_default_dlq() {
 
 async fn expired_fixture(destination: Option<&str>, payload: &str) -> Fixture {
     let fixture = Fixture::start(PassRole::Lambda).await;
-    assert_status(
-        &fixture
-            .create(
-                "async-expired",
-                ROLE,
-                5,
-                &[("index.js", "exports.handler = () => ({ ran: true });")],
-            )
-            .await,
-        StatusCode::CREATED,
-    );
-
-    let cfg_path = format!("{EVENT_INVOKE_FUNCTIONS}/async-expired/event-invoke-config");
-    assert_status(
-        &fixture
-            .request(
-                Method::PUT,
-                &cfg_path,
-                Some(json!({
-                    "MaximumRetryAttempts": 2,
-                    "MaximumEventAgeInSeconds": 60,
-                    "DestinationConfig": destination.map_or_else(|| json!({}), |arn| json!({
-                        "OnFailure": { "Destination": arn }
-                    }))
-                })),
-                &[],
-            )
-            .await,
-        StatusCode::OK,
-    );
-
-    fixture
-        .async_queue
-        .enqueue(AsyncInvocationEnvelope {
-            schedule_destination: None,
-            request_id: "expired-req-1".into(),
-            namespace: "root".into(),
-            function_name: "async-expired".into(),
-            qualifier: None,
-            function_instance_id: None,
-            payload: payload.into(),
-            enqueued_at_ms: model::time::now_ms().saturating_sub(120_000),
-            attempt: 0,
-            first_attempt_ms: None,
-            failure: None,
-        })
-        .await
-        .unwrap();
+    create_js_fn(
+        &fixture,
+        "async-expired",
+        "exports.handler = () => ({ ran: true });",
+    )
+    .await;
+    put_event_invoke_config(
+        &fixture,
+        "async-expired",
+        json!({
+            "MaximumRetryAttempts": 2,
+            "MaximumEventAgeInSeconds": 60,
+            "DestinationConfig": destination.map_or_else(|| json!({}), |arn| json!({
+                "OnFailure": { "Destination": arn }
+            }))
+        }),
+    )
+    .await;
+    enqueue_envelope(
+        &fixture,
+        "expired-req-1",
+        "async-expired",
+        None,
+        payload,
+        model::time::now_ms().saturating_sub(120_000),
+    )
+    .await;
 
     let history = acknowledged_history(&fixture, "async-expired").await;
     assert!(history.is_empty());
@@ -293,47 +298,23 @@ async fn expired_fixture(destination: Option<&str>, payload: &str) -> Fixture {
 #[tokio::test]
 async fn async_destination_dispatch_enforces_execution_role_sqs_iam() {
     let fixture = Fixture::start(PassRole::Lambda).await;
-    assert_status(
-        &fixture
-            .create(
-                "async-denied-dest",
-                ROLE,
-                5,
-                &[("index.js", "exports.handler = () => ({ ok: true });")],
-            )
-            .await,
-        StatusCode::CREATED,
-    );
-
-    let cfg_path = format!("{EVENT_INVOKE_FUNCTIONS}/async-denied-dest/event-invoke-config");
-    assert_status(
-        &fixture
-            .request(
-                Method::PUT,
-                &cfg_path,
-                Some(json!({
-                    "DestinationConfig": {
-                        "OnSuccess": { "Destination": DENIED_DEST_ARN }
-                    }
-                })),
-                &[],
-            )
-            .await,
-        StatusCode::OK,
-    );
-
-    let invoke_path = format!("{FUNCTIONS}/async-denied-dest/invocations");
-    assert_status(
-        &fixture
-            .request(
-                Method::POST,
-                &invoke_path,
-                Some(json!({})),
-                &[("x-amz-invocation-type", "Event")],
-            )
-            .await,
-        StatusCode::ACCEPTED,
-    );
+    create_js_fn(
+        &fixture,
+        "async-denied-dest",
+        "exports.handler = () => ({ ok: true });",
+    )
+    .await;
+    put_event_invoke_config(
+        &fixture,
+        "async-denied-dest",
+        json!({
+            "DestinationConfig": {
+                "OnSuccess": { "Destination": DENIED_DEST_ARN }
+            }
+        }),
+    )
+    .await;
+    invoke_event(&fixture, "async-denied-dest", json!({}), &[]).await;
 
     wait_for(Duration::from_secs(10), &fixture.sqs_denied_notify, || {
         !fixture.sqs_denied.lock().is_empty()
@@ -352,53 +333,26 @@ async fn async_worker_pool_drains_in_flight_invocation_on_shutdown() {
     let gate = S3KeyGate::new(&["drain-gate"], 1);
     *fixture.s3_gate.lock() = Some(gate.clone());
 
-    assert_status(
-        &fixture
-            .create(
-                "async-drain",
-                ROLE,
-                5,
-                &[(
-                    "index.js",
-                    r#"exports.handler = async () => {
-                        const r = await gamja.fetchInternal("s3", "/allowed-bucket/drain-gate");
-                        return { drained: true, status: r.status };
-                    };"#,
-                )],
-            )
-            .await,
-        StatusCode::CREATED,
-    );
-
-    let cfg_path = format!("{EVENT_INVOKE_FUNCTIONS}/async-drain/event-invoke-config");
-    assert_status(
-        &fixture
-            .request(
-                Method::PUT,
-                &cfg_path,
-                Some(json!({
-                    "DestinationConfig": {
-                        "OnSuccess": { "Destination": ALLOWED_DEST_ARN }
-                    }
-                })),
-                &[],
-            )
-            .await,
-        StatusCode::OK,
-    );
-
-    let invoke_path = format!("{FUNCTIONS}/async-drain/invocations");
-    assert_status(
-        &fixture
-            .request(
-                Method::POST,
-                &invoke_path,
-                Some(json!({})),
-                &[("x-amz-invocation-type", "Event")],
-            )
-            .await,
-        StatusCode::ACCEPTED,
-    );
+    create_js_fn(
+        &fixture,
+        "async-drain",
+        r#"exports.handler = async () => {
+            const r = await gamja.fetchInternal("s3", "/allowed-bucket/drain-gate");
+            return { drained: true, status: r.status };
+        };"#,
+    )
+    .await;
+    put_event_invoke_config(
+        &fixture,
+        "async-drain",
+        json!({
+            "DestinationConfig": {
+                "OnSuccess": { "Destination": ALLOWED_DEST_ARN }
+            }
+        }),
+    )
+    .await;
+    invoke_event(&fixture, "async-drain", json!({}), &[]).await;
 
     // Deterministically wait until the V8 invocation is actively executing in-flight.
     gate.wait_ready(Duration::from_secs(10)).await;
@@ -427,47 +381,21 @@ async fn async_failure_without_on_failure_lands_in_default_dlq_and_redrives_once
     use function::record::InvocationStatus;
 
     let fixture = Fixture::start(PassRole::Lambda).await;
-    assert_status(
-        &fixture
-            .create(
-                "async-default-dlq",
-                ROLE,
-                5,
-                &[(
-                    "index.js",
-                    "exports.handler = () => { throw new Error('always-fails'); };",
-                )],
-            )
-            .await,
-        StatusCode::CREATED,
-    );
+    create_js_fn(
+        &fixture,
+        "async-default-dlq",
+        "exports.handler = () => { throw new Error('always-fails'); };",
+    )
+    .await;
 
     // No OnFailure configured; max retries = 1 (2 total attempts).
-    let cfg_path = format!("{EVENT_INVOKE_FUNCTIONS}/async-default-dlq/event-invoke-config");
-    assert_status(
-        &fixture
-            .request(
-                Method::PUT,
-                &cfg_path,
-                Some(json!({ "MaximumRetryAttempts": 1 })),
-                &[],
-            )
-            .await,
-        StatusCode::OK,
-    );
-
-    let invoke_path = format!("{FUNCTIONS}/async-default-dlq/invocations");
-    assert_status(
-        &fixture
-            .request(
-                Method::POST,
-                &invoke_path,
-                Some(json!({"order": 42})),
-                &[("x-amz-invocation-type", "Event")],
-            )
-            .await,
-        StatusCode::ACCEPTED,
-    );
+    put_event_invoke_config(
+        &fixture,
+        "async-default-dlq",
+        json!({ "MaximumRetryAttempts": 1 }),
+    )
+    .await;
+    invoke_event(&fixture, "async-default-dlq", json!({"order": 42}), &[]).await;
 
     // Wait until the failed event appears in the default DLQ.
     let dlq_item = wait_for_dlq_item(&fixture, "async-default-dlq", Duration::from_secs(10)).await;
@@ -514,35 +442,21 @@ async fn async_failure_without_on_failure_lands_in_default_dlq_and_redrives_once
             .await,
         StatusCode::OK,
     );
-    assert_status(
-        &fixture
-            .request(
-                Method::PUT,
-                &cfg_path,
-                Some(json!({
-                    "MaximumRetryAttempts": 1,
-                    "DestinationConfig": {
-                        "OnSuccess": { "Destination": ALLOWED_DEST_ARN }
-                    }
-                })),
-                &[],
-            )
-            .await,
-        StatusCode::OK,
-    );
+    put_event_invoke_config(
+        &fixture,
+        "async-default-dlq",
+        json!({
+            "MaximumRetryAttempts": 1,
+            "DestinationConfig": {
+                "OnSuccess": { "Destination": ALLOWED_DEST_ARN }
+            }
+        }),
+    )
+    .await;
 
     let mut traces = fixture.traces.subscribe();
     // Unfiltered RedriveDeadLetters uses StartMessageMoveTask (returns task_handle).
-    let redrive = fixture
-        .request(
-            Method::POST,
-            "/",
-            Some(json!({})),
-            &[("x-amz-target", "GamjaFunction_20260101.RedriveDeadLetters")],
-        )
-        .await;
-    assert_status(&redrive, StatusCode::OK);
-    let redrive_body = json_body(&redrive);
+    let redrive_body = redrive_dead_letters(&fixture, json!({})).await;
     assert!(
         redrive_body["task_handle"].as_str().is_some(),
         "expected StartMessageMoveTask handle, got {redrive_body}"
@@ -560,16 +474,7 @@ async fn async_failure_without_on_failure_lands_in_default_dlq_and_redrives_once
     );
 
     // DLQ is now empty and invocation records include the Succeeded redrive attempt.
-    let after_list = fixture
-        .request(
-            Method::POST,
-            "/",
-            Some(json!({})),
-            &[("x-amz-target", "GamjaFunction_20260101.ListDeadLetters")],
-        )
-        .await;
-    assert_status(&after_list, StatusCode::OK);
-    assert_eq!(json_body(&after_list)["dead_letters"], json!([]));
+    assert!(list_dead_letters(&fixture, json!({})).await.is_empty());
 
     fixture
         .service
@@ -596,6 +501,62 @@ async fn async_failure_without_on_failure_lands_in_default_dlq_and_redrives_once
     assert_eq!(
         success.data.invocation_id.as_deref(),
         Some(records_after[0].request_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn async_invoke_preserves_first_attempt_ms_across_retries_and_resets_on_redrive() {
+    let fixture = Fixture::start(PassRole::Lambda).await;
+    create_js_fn(
+        &fixture,
+        "fn-first-attempt",
+        "exports.handler = async () => { throw new Error('always fails'); };",
+    )
+    .await;
+    put_event_invoke_config(
+        &fixture,
+        "fn-first-attempt",
+        json!({ "MaximumRetryAttempts": 1 }),
+    )
+    .await;
+
+    // Enqueue with an enqueued_at_ms 30s in the past so any fallback to enqueued_at_ms is obvious.
+    let enqueued_at_ms = model::time::now_ms().saturating_sub(30_000);
+    enqueue_envelope(
+        &fixture,
+        "req-first-attempt",
+        "fn-first-attempt",
+        None,
+        r#"{"check":"ts"}"#,
+        enqueued_at_ms,
+    )
+    .await;
+
+    let first_dlq = wait_for_dlq_item(&fixture, "fn-first-attempt", Duration::from_secs(10)).await;
+    assert_eq!(first_dlq["failure"]["attempts"], 2);
+    let first_attempt_ms = first_dlq["failure"]["first_attempt_ms"].as_u64().unwrap();
+    let last_attempt_ms = first_dlq["failure"]["last_attempt_ms"].as_u64().unwrap();
+    assert!(
+        first_attempt_ms >= enqueued_at_ms + 25_000,
+        "first_attempt_ms ({first_attempt_ms}) must reflect execution admission after enqueued_at_ms ({enqueued_at_ms})"
+    );
+    assert!(
+        last_attempt_ms > first_attempt_ms,
+        "last_attempt_ms ({last_attempt_ms}) must be after first_attempt_ms ({first_attempt_ms}) across 1s retry backoff"
+    );
+
+    // Redrive and let it fail again: first_attempt_ms must reset to the new lifecycle.
+    redrive_dead_letters(
+        &fixture,
+        json!({ "function": "fn-first-attempt", "max_messages": 1 }),
+    )
+    .await;
+
+    let second_dlq = wait_for_dlq_item(&fixture, "fn-first-attempt", Duration::from_secs(10)).await;
+    let redriven_first_ms = second_dlq["failure"]["first_attempt_ms"].as_u64().unwrap();
+    assert!(
+        redriven_first_ms > first_attempt_ms,
+        "redriven first_attempt_ms ({redriven_first_ms}) must reset past original ({first_attempt_ms})"
     );
 }
 
@@ -655,37 +616,32 @@ async fn acknowledged_history(
 
 async fn admission_fixture(retries: u32, code: &str) -> Fixture {
     let fixture = Fixture::start(PassRole::Lambda).await;
-    assert_status(
-        &fixture
-            .create("admission", ROLE, 5, &[("index.js", code)])
-            .await,
-        StatusCode::CREATED,
-    );
-    assert_status(&fixture.request(Method::PUT,&format!("{EVENT_INVOKE_FUNCTIONS}/admission/event-invoke-config"),Some(json!({
-        "MaximumRetryAttempts":retries,
-        "DestinationConfig":{"OnSuccess":{"Destination":ALLOWED_DEST_ARN},"OnFailure":{"Destination":ALLOWED_DEST_ARN}}
-    })),&[]).await,StatusCode::OK);
+    create_js_fn(&fixture, "admission", code).await;
+    put_event_invoke_config(
+        &fixture,
+        "admission",
+        json!({
+            "MaximumRetryAttempts": retries,
+            "DestinationConfig": {
+                "OnSuccess": { "Destination": ALLOWED_DEST_ARN },
+                "OnFailure": { "Destination": ALLOWED_DEST_ARN }
+            }
+        }),
+    )
+    .await;
     fixture
 }
 
 async fn enqueue_admission(fixture: &Fixture) {
-    fixture
-        .async_queue
-        .enqueue(AsyncInvocationEnvelope {
-            schedule_destination: None,
-            request_id: "admission-test".into(),
-            namespace: "root".into(),
-            function_name: "admission".into(),
-            qualifier: None,
-            function_instance_id: None,
-            payload: "{}".into(),
-            enqueued_at_ms: model::time::now_ms(),
-            attempt: 0,
-            first_attempt_ms: None,
-            failure: None,
-        })
-        .await
-        .unwrap();
+    enqueue_envelope(
+        fixture,
+        "admission-test",
+        "admission",
+        None,
+        "{}",
+        model::time::now_ms(),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -852,22 +808,15 @@ async fn paused_events_cannot_cross_a_function_recreation() {
         .unwrap();
     let now = model::time::now_ms();
     for (id, age) in [("retry", 0), ("paused", 0), ("expired", 86_400_000)] {
-        queue
-            .enqueue(AsyncInvocationEnvelope {
-                schedule_destination: None,
-                request_id: id.into(),
-                namespace: "root".into(),
-                function_name: "admission".into(),
-                qualifier: None,
-                function_instance_id: Some(original.clone()),
-                payload: "{}".into(),
-                enqueued_at_ms: now - age,
-                attempt: 0,
-                first_attempt_ms: None,
-                failure: None,
-            })
-            .await
-            .unwrap();
+        enqueue_envelope(
+            &fixture,
+            id,
+            "admission",
+            Some(original.clone()),
+            "{}",
+            now - age,
+        )
+        .await;
     }
     let retry = queue.poll(1, 0, 30).await.unwrap().pop().unwrap();
     assert_eq!(retry.envelope.request_id, "retry");
@@ -885,21 +834,19 @@ async fn paused_events_cannot_cross_a_function_recreation() {
             .await,
         StatusCode::NO_CONTENT,
     );
-    assert_status(
-        &fixture
-            .create(
-                "admission",
-                ROLE,
-                5,
-                &[("index.js", "exports.handler = () => 2;")],
-            )
-            .await,
-        StatusCode::CREATED,
-    );
-    assert_status(&fixture.request(Method::PUT,&format!("{EVENT_INVOKE_FUNCTIONS}/admission/event-invoke-config"),Some(json!({
-        "MaximumRetryAttempts":0,
-        "DestinationConfig":{"OnSuccess":{"Destination":ALLOWED_DEST_ARN},"OnFailure":{"Destination":ALLOWED_DEST_ARN}}
-    })),&[]).await,StatusCode::OK);
+    create_js_fn(&fixture, "admission", "exports.handler = () => 2;").await;
+    put_event_invoke_config(
+        &fixture,
+        "admission",
+        json!({
+            "MaximumRetryAttempts": 0,
+            "DestinationConfig": {
+                "OnSuccess": { "Destination": ALLOWED_DEST_ARN },
+                "OnFailure": { "Destination": ALLOWED_DEST_ARN }
+            }
+        }),
+    )
+    .await;
     let workers = AsyncWorkerPool::spawn(
         fixture.service.clone(),
         AsyncWorkerConfig::from_gateway(1, 5),
@@ -911,20 +858,7 @@ async fn paused_events_cannot_cross_a_function_recreation() {
     workers.shutdown(Duration::from_secs(2)).await;
     assert!(fixture.sqs_deliveries.lock().is_empty());
     assert!(acknowledged_history(&fixture, "admission").await.is_empty());
-    let resp = fixture
-        .request(
-            Method::POST,
-            "/",
-            Some(json!({"function":"admission"})),
-            &[(
-                contracts::headers::amz::TARGET,
-                "GamjaFunction_20260101.ListDeadLetters",
-            )],
-        )
-        .await;
-    assert_status(&resp, StatusCode::OK);
-    let body = json_body(&resp);
-    let letters = body["dead_letters"].as_array().unwrap();
+    let letters = list_dead_letters(&fixture, json!({"function":"admission"})).await;
     assert_eq!(letters.len(), 3);
     assert!(
         letters
