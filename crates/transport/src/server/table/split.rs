@@ -1,7 +1,7 @@
-use super::{TableServices, elapsed_ns_since};
+use super::{TableServices, elapsed_ns_since, run_table_message};
 use crate::{
     metrics::RpcMetrics,
-    server::{ResponseBody, ServerState, dispatch::RpcRequest, reply_error, work},
+    server::{ResponseBody, ServerState, dispatch::RpcRequest},
     wire::table as table_wire,
 };
 use hyper::Response;
@@ -18,30 +18,21 @@ pub(in crate::server) async fn split(
         .is_some_and(|p| p.principal().role == contracts::controller::PeerRole::Controller);
     let max_bytes =
         (state.config.max_stream_bytes).min(table_wire::MAX_SPLIT_FRAME_BYTES as u64) as usize;
-    let (prepared, bytes) = match work::prepare_message_bounded(
-        request.into_body(),
+    run_table_message(
+        request,
         state,
         Class::Background,
         max_bytes,
+        move |st, services, bytes| {
+            dispatch_split(
+                controller,
+                services,
+                bytes,
+                &st.rpc_metrics,
+                st.services.control.agent_admin.as_deref(),
+            )
+        },
     )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(error) => return reply_error(error),
-    };
-    let state_c = Arc::clone(state);
-    work::run_message(prepared, move || {
-        let Some(services) = &state_c.services.data.table else {
-            return Err(Error::InvalidArgument("unknown RPC service path".into()));
-        };
-        dispatch_split(
-            controller,
-            services,
-            &bytes,
-            &state_c.rpc_metrics,
-            state_c.services.control.agent_admin.as_deref(),
-        )
-    })
     .await
 }
 
@@ -81,110 +72,60 @@ fn dispatch_split(
             }
         }
     }
+    if matches!(req, table_wire::TableSplitRequest::Publication { .. }) && !controller {
+        return Err(Error::Unauthorized);
+    }
     let start = Instant::now();
-    let (is_seal, res) = match req {
-        table_wire::TableSplitRequest::Publication(bytes) => {
-            if !controller {
-                return Err(Error::Unauthorized);
-            }
-            (
-                false,
-                model::io::with_class(Class::Control, || split.table_publication(&bytes))
-                    .map(table_wire::TableSplitResponse::Publication),
-            )
-        }
-        table_wire::TableSplitRequest::FindMedianSplitKey {
-            table_id,
-            start_pk,
-            end_pk,
-        } => (
-            false,
-            split
-                .find_median_split_key(table_id, &start_pk, end_pk.as_deref())
-                .map(table_wire::TableSplitResponse::MedianSplitKey),
-        ),
-        table_wire::TableSplitRequest::ExportRangeSnapshot {
-            table_id,
-            start_pk,
-            end_pk,
-        } => (
-            false,
-            split
-                .export_range_snapshot(table_id, &start_pk, end_pk.as_deref())
-                .map(table_wire::TableSplitResponse::RangeSnapshot),
-        ),
-        table_wire::TableSplitRequest::ExportRangeSnapshotPage {
-            table_id,
-            start_pk,
-            end_pk,
-            after_key,
-            max_page_bytes,
-        } => (
-            false,
-            split
-                .export_range_snapshot_page(
-                    table_id,
-                    &start_pk,
-                    end_pk.as_deref(),
-                    after_key.as_deref(),
-                    max_page_bytes as usize,
-                )
-                .map(
-                    |(bytes, next_after_key)| table_wire::TableSplitResponse::RangeSnapshotPage {
-                        bytes,
-                        next_after_key,
-                    },
-                ),
-        ),
-        table_wire::TableSplitRequest::ImportRangeSnapshot { bytes, op_id } => (
-            false,
-            require_nonzero_op_id(op_id, "import").and_then(|()| {
-                split
-                    .import_range_snapshot(&bytes, op_id)
-                    .map(|rows| table_wire::TableSplitResponse::ImportedRows(rows as u64))
-            }),
-        ),
-        table_wire::TableSplitRequest::Gsi(req) => (
-            false,
-            require_nonzero_op_id(req.op_id, "index").and_then(|()| {
-                split
-                    .split_gsi(&req)
-                    .map(table_wire::TableSplitResponse::Gsi)
-            }),
-        ),
-        table_wire::TableSplitRequest::SealSplitRange(req) => (
-            true,
-            require_nonzero_op_id(req.op_id, "seal").and_then(|()| {
-                split
-                    .seal_split_range(&req)
-                    .map(table_wire::TableSplitResponse::SealedEpoch)
-            }),
-        ),
-        table_wire::TableSplitRequest::PurgeFencedOutSplitRange(req) => (
-            false,
-            require_nonzero_op_id(req.op_id, "purge").and_then(|()| {
-                split
-                    .purge_fenced_out_split_range(&req)
-                    .map(table_wire::TableSplitResponse::PurgedPage)
-            }),
-        ),
-        table_wire::TableSplitRequest::SyncTableSchema { schema } => (
-            false,
-            model::io::with_class(Class::Control, || split.sync_table_schema(&schema))
-                .map(|()| table_wire::TableSplitResponse::Ack),
-        ),
-        table_wire::TableSplitRequest::DropTableSchema { table_id } => (
-            false,
-            model::io::with_class(Class::Control, || split.drop_table_schema(table_id))
-                .map(|()| table_wire::TableSplitResponse::Ack),
-        ),
-    };
+    let (is_seal, res) = dispatch_split_op(split.as_ref(), req);
     let elapsed_ns = elapsed_ns_since(start);
     metrics
         .table()
         .record_split(res.is_ok(), is_seal, elapsed_ns);
     table_wire::encode_split_response(&res?)
 }
+
+macro_rules! dispatch_table_split_ops {
+    ($(
+        $req_var:ident, $method:ident ( $( $arg:ident : $mode:ident $port_ty:ty => $wire_ty:ty ),* $(,)? )
+        $( => resp $resp_var:ident($resp_wire_ty:ty $(=> $resp_port_ty:ty)?) )?
+        | $exec_kind:ident $(($($exec_args:tt)*))?;
+    )*) => {
+        fn dispatch_split_op(
+            split: &dyn super::TableSplitPort,
+            req: table_wire::TableSplitRequest,
+        ) -> (bool, Result<table_wire::TableSplitResponse>) {
+            match req {
+                $(
+                    table_wire::TableSplitRequest::$req_var { $( $arg, )* } => {
+                        dispatch_table_split_ops!(
+                            @exec $exec_kind $(($($exec_args)*))?;
+                            split.$method($( dispatch_table_split_ops!(@from_wire $mode, $arg) ),*)
+                                .map(|v| dispatch_table_split_ops!(@to_resp v $(, $resp_var, $resp_wire_ty $(=> $resp_port_ty)?)?))
+                        )
+                    }
+                )*
+            }
+        }
+    };
+    (@from_wire val, $a:ident) => { $a };
+    (@from_wire clone, $a:ident) => { &$a };
+    (@from_wire boxed, $a:ident) => { &$a };
+    (@from_wire bytes, $a:ident) => { &$a };
+    (@from_wire opt_bytes, $a:ident) => { $a.as_deref() };
+    (@from_wire page_u32, $a:ident) => { $a as usize };
+    (@to_resp $v:ident) => {{ let () = $v; table_wire::TableSplitResponse::Ack }};
+    (@to_resp $v:ident, $rv:ident, $_w:ty) => { table_wire::TableSplitResponse::$rv($v) };
+    (@to_resp $v:ident, $rv:ident, $w:ty => $_p:ty) => { table_wire::TableSplitResponse::$rv($v as $w) };
+    (@exec plain; $call:expr) => { (false, $call) };
+    (@exec control; $call:expr) => { (false, model::io::with_class(Class::Control, || $call)) };
+    (@exec op_id($id:ident $(.$field:ident)?, $label:literal); $call:expr) => {
+        (false, require_nonzero_op_id($id $(.$field)?, $label).and_then(|()| $call))
+    };
+    (@exec seal($id:ident $(.$field:ident)?, $label:literal); $call:expr) => {
+        (true, require_nonzero_op_id($id $(.$field)?, $label).and_then(|()| $call))
+    };
+}
+table_wire::for_each_split_op!(dispatch_table_split_ops);
 
 fn require_nonzero_op_id(op_id: u64, op: &'static str) -> Result<()> {
     if op_id == 0 {

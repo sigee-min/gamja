@@ -17,6 +17,32 @@ pub(super) use op::{admin, op};
 pub(super) use platform::{platform_ensure, platform_op};
 pub(super) use split::split;
 
+use crate::server::{ResponseBody, ServerState, dispatch::RpcRequest, reply_error, work};
+use hyper::Response;
+use model::io::Class;
+
+pub(super) async fn run_table_message(
+    request: RpcRequest,
+    state: &Arc<ServerState>,
+    class: Class,
+    max_bytes: usize,
+    op: impl FnOnce(&ServerState, &TableServices, &[u8]) -> Result<Vec<u8>> + Send + 'static,
+) -> Response<ResponseBody> {
+    let (prepared, bytes) =
+        match work::prepare_message_bounded(request.into_body(), state, class, max_bytes).await {
+            Ok(prepared) => prepared,
+            Err(error) => return reply_error(error),
+        };
+    let state_c = Arc::clone(state);
+    work::run_message(prepared, move || {
+        let Some(services) = &state_c.services.data.table else {
+            return Err(Error::InvalidArgument("unknown RPC service path".into()));
+        };
+        op(&state_c, services, &bytes)
+    })
+    .await
+}
+
 /// Partition-split and schema-sync maintenance callback port served under `/v1/table/split`.
 pub trait TableSplitPort: Send + Sync {
     fn table_publication(&self, _request: &[u8]) -> Result<Vec<u8>> {

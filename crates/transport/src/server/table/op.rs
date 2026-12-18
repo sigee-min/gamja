@@ -1,10 +1,10 @@
 use super::{
     TableServices, elapsed_ns_since, require_ddl, require_directory, require_platform_ensure,
-    require_scan, require_stream, require_vector,
+    require_scan, require_stream, require_vector, run_table_message,
 };
 use crate::{
     metrics::{RpcMetrics, TableRpcMetrics},
-    server::{ResponseBody, ServerState, dispatch::RpcRequest, reply_error, work},
+    server::{ResponseBody, ServerState, dispatch::RpcRequest},
     table_2pc::decision::DecisionStore,
 };
 use contracts::table::{
@@ -22,38 +22,29 @@ pub(in crate::server) async fn op(
     role: Option<PeerRole>,
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    let (prepared, bytes) = match work::prepare_message_bounded(
-        request.into_body(),
+    run_table_message(
+        request,
         state,
         Class::S3,
         MAX_WIRE_FRAME_BYTES,
+        move |st, services, bytes| {
+            if bytes.starts_with(model::binary::Magic::StackRegistryRpcWire.as_bytes()) {
+                return st
+                    .services
+                    .publication(role, crate::wire::table::PATH_OP, bytes);
+            }
+            let req = decode_rpc_request(bytes)?;
+            reject_platform_managed_on_user_path(services, &req)?;
+            exec_rpc_request(
+                services,
+                role,
+                req,
+                &st.rpc_metrics,
+                false,
+                encode_rpc_response,
+            )
+        },
     )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(error) => return reply_error(error),
-    };
-    let state_c = Arc::clone(state);
-    work::run_message(prepared, move || {
-        let Some(services) = &state_c.services.data.table else {
-            return Err(Error::InvalidArgument("unknown RPC service path".into()));
-        };
-        if bytes.starts_with(model::binary::Magic::StackRegistryRpcWire.as_bytes()) {
-            return state_c
-                .services
-                .publication(role, crate::wire::table::PATH_OP, &bytes);
-        }
-        let req = decode_rpc_request(&bytes)?;
-        reject_platform_managed_on_user_path(services, &req)?;
-        exec_rpc_request(
-            services,
-            role,
-            req,
-            &state_c.rpc_metrics,
-            false,
-            encode_rpc_response,
-        )
-    })
     .await
 }
 
@@ -61,31 +52,20 @@ pub(in crate::server) async fn admin(
     request: RpcRequest,
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    let (prepared, bytes) = match work::prepare_message_bounded(
-        request.into_body(),
+    run_table_message(
+        request,
         state,
         Class::Background,
         MAX_WIRE_FRAME_BYTES,
-    )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(error) => return reply_error(error),
-    };
-    let state_c = Arc::clone(state);
-    work::run_message(prepared, move || {
-        let Some(services) = &state_c.services.data.table else {
-            return Err(Error::InvalidArgument("unknown RPC service path".into()));
-        };
-        match decode_rpc_request(&bytes)? {
+        move |st, services, bytes| match decode_rpc_request(bytes)? {
             TableRpcRequest::CompactVectors(r) => {
-                run_compact_vectors(services, &r, Instant::now(), state_c.rpc_metrics.table())
+                run_compact_vectors(services, &r, Instant::now(), st.rpc_metrics.table())
             }
             _ => Err(Error::InvalidArgument(
                 "unsupported command on /v1/table/admin".into(),
             )),
-        }
-    })
+        },
+    )
     .await
 }
 
@@ -178,7 +158,11 @@ fn reject_platform_managed_on_user_path(
 }
 
 macro_rules! dispatch_unary_table_ops {
-    ($( $port:ident, $method:ident, $mode:ident, $req_var:ident, $req_ty:ty, $resp_var:ident, $resp_ty:ty, $kind:ident; )*) => {
+    ($(
+        $req_tag:literal => $req_var:ident($req_ty:ty)
+        $( => resp $resp_tag:literal => $resp_var:ident $(($resp_ty:ty))? )?
+        | $tgt:ident, $port:ident::$method:ident($mode:ident), $kind:ident;
+    )*) => {
         fn try_dispatch_unary(
             services: &TableServices,
             role: Option<PeerRole>,
@@ -192,7 +176,7 @@ macro_rules! dispatch_unary_table_ops {
                             return Some((kind, Err(err)));
                         }
                         let res = dispatch_unary_table_ops!(@call $port, $method, $mode, services, r);
-                        Some((kind, res.map(|v| dispatch_unary_table_ops!(@wrap $resp_var, v))))
+                        Some((kind, res.map(|v| dispatch_unary_table_ops!(@wrap $($resp_var)?, v))))
                     }
                 )*
                 _ => None,
@@ -221,6 +205,7 @@ macro_rules! dispatch_unary_table_ops {
     (@call vector, $m:ident, $mode:ident, $s:ident, $r:ident) => { require_vector($s).and_then(|p| p.$m($r)) };
     (@call stream, $m:ident, $mode:ident, $s:ident, $r:ident) => { require_stream($s).and_then(|p| p.$m($r)) };
     (@wrap Ack, $v:ident) => {{ let () = $v; TableRpcResponse::Ack }};
+    (@wrap, $v:ident) => {{ let () = $v; TableRpcResponse::Ack }};
     (@wrap $resp_var:ident, $v:ident) => { TableRpcResponse::$resp_var($v) };
 }
 contracts::for_each_table_op!(dispatch_unary_table_ops);

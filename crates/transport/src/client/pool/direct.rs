@@ -9,9 +9,7 @@
 //! client kind, TLS generation, endpoint, and timeout.
 
 use crate::{
-    client::{
-        AgentClient, ClientConfig, Connection, RdbPeerClient, SlabClient, SqsRpcClient, TableClient,
-    },
+    client::{ClientConfig, Connection},
     replication::ReplicationClient,
 };
 use arc_swap::ArcSwap;
@@ -257,34 +255,24 @@ impl DirectPeerPool {
     }
 }
 
-macro_rules! direct_client_accessors {
-    ($(pub fn $name:ident -> $ty:path;)*) => {
+macro_rules! impl_direct_pool_services {
+    ($( $name:ident => $ty:path : $($cap:ident $(($alt:ident))?),+ ; )*) => {
         impl DirectPeerPool {
-            $(
-                pub fn $name(&self, addr: SocketAddr, timeout: Duration) -> Result<$ty> {
-                    Ok(<$ty>::from_connection(self.cached_connection(
-                        PeerClientKind::Peer,
-                        addr,
-                        timeout,
-                    )?))
-                }
-            )*
+            $( $( impl_direct_pool_services!(@cap $cap $(($alt))?, $name, $ty); )+ )*
         }
     };
+    (@cap direct, $name:ident, $ty:path) => {
+        pub fn $name(&self, addr: SocketAddr, timeout: Duration) -> Result<$ty> {
+            Ok(<$ty>::from_connection(self.cached_connection(
+                PeerClientKind::Peer,
+                addr,
+                timeout,
+            )?))
+        }
+    };
+    (@cap $other:ident $(($alt:ident))?, $_name:ident, $_ty:path) => {};
 }
-
-direct_client_accessors! {
-    pub fn agent_client -> AgentClient;
-    pub fn table_client -> TableClient;
-    pub fn slab_client -> SlabClient;
-    pub fn sqs_client -> SqsRpcClient;
-    pub fn rdb_client -> RdbPeerClient;
-    pub fn branch_client -> crate::BranchClient;
-    pub fn branch_table_client -> crate::BranchTableClient;
-    pub fn projection_client -> crate::ProjectionClient;
-    pub fn autorag_client -> crate::AutoRagClient;
-    pub fn shield_client -> crate::ShieldClient;
-}
+super::for_each_pool_service!(impl_direct_pool_services);
 
 fn validated_timeout_ms(timeout: Duration) -> Result<u64> {
     if timeout.is_zero() {

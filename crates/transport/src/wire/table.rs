@@ -5,7 +5,7 @@ use contracts::{
     binary_serde::{LenWidth, WireConfig, WireInput, decode_exact, decode_prefix, encode_into},
     table::{
         MAX_BOUNDARY_BYTES, MAX_WIRE_FRAME_BYTES, SplitPurgePage, SplitPurgeReq, SplitSealReq,
-        TableId, TableSchema, decode_table_schema, encode_table_schema,
+        TableId, decode_table_schema, encode_table_schema,
     },
 };
 use model::{Error, Result, binary::Endian};
@@ -66,56 +66,74 @@ pub(crate) struct SplitPrimary {
     pub term: contracts::replication::AuthorityTerm,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum TableSplitRequest {
-    Publication(Vec<u8>),
-    Gsi(contracts::table::SplitGsiRequest),
-    FindMedianSplitKey {
-        table_id: TableId,
-        start_pk: Vec<u8>,
-        end_pk: Option<Vec<u8>>,
-    },
-    ExportRangeSnapshot {
-        table_id: TableId,
-        start_pk: Vec<u8>,
-        end_pk: Option<Vec<u8>>,
-    },
-    ExportRangeSnapshotPage {
-        table_id: TableId,
-        start_pk: Vec<u8>,
-        end_pk: Option<Vec<u8>>,
-        after_key: Option<Vec<u8>>,
-        max_page_bytes: u32,
-    },
-    ImportRangeSnapshot {
-        bytes: Vec<u8>,
-        op_id: u64,
-    },
-    SealSplitRange(SplitSealReq),
-    PurgeFencedOutSplitRange(SplitPurgeReq),
-    SyncTableSchema {
-        schema: Box<TableSchema>,
-    },
-    DropTableSchema {
-        table_id: TableId,
-    },
+/// Single canonical declaration of `/v1/table/split` operations shared across
+/// `wire::table`, `TableClient`, and `server::table::split`.
+macro_rules! for_each_split_op {
+    ($cb:ident) => {
+        $cb! {
+            Publication, table_publication (
+                request: bytes &[u8] => Vec<u8>
+            ) => resp Publication(Vec<u8>) | control;
+            FindMedianSplitKey, find_median_split_key (
+                table_id: val contracts::table::TableId => contracts::table::TableId,
+                start_pk: bytes &[u8] => Vec<u8>,
+                end_pk: opt_bytes Option<&[u8]> => Option<Vec<u8>>
+            ) => resp MedianSplitKey(Option<Vec<u8>>) | plain;
+            ExportRangeSnapshot, export_range_snapshot (
+                table_id: val contracts::table::TableId => contracts::table::TableId,
+                start_pk: bytes &[u8] => Vec<u8>,
+                end_pk: opt_bytes Option<&[u8]> => Option<Vec<u8>>
+            ) => resp RangeSnapshot(Vec<u8>) | plain;
+            ExportRangeSnapshotPage, export_range_snapshot_page (
+                table_id: val contracts::table::TableId => contracts::table::TableId,
+                start_pk: bytes &[u8] => Vec<u8>,
+                end_pk: opt_bytes Option<&[u8]> => Option<Vec<u8>>,
+                after_key: opt_bytes Option<&[u8]> => Option<Vec<u8>>,
+                max_page_bytes: page_u32 usize => u32
+            ) => resp RangeSnapshotPage((Vec<u8>, Option<Vec<u8>>)) | plain;
+            ImportRangeSnapshot, import_range_snapshot (
+                bytes: bytes &[u8] => Vec<u8>,
+                op_id: val u64 => u64
+            ) => resp ImportedRows(u64 => usize) | op_id(op_id, "import");
+            Gsi, split_gsi (
+                req: clone &contracts::table::SplitGsiRequest => contracts::table::SplitGsiRequest
+            ) => resp Gsi(contracts::table::SplitGsiReply) | op_id(req.op_id, "index");
+            SealSplitRange, seal_split_range (
+                req: clone &contracts::table::SplitSealReq => contracts::table::SplitSealReq
+            ) => resp SealedEpoch(u64) | seal(req.op_id, "seal");
+            PurgeFencedOutSplitRange, purge_fenced_out_split_range (
+                req: clone &contracts::table::SplitPurgeReq => contracts::table::SplitPurgeReq
+            ) => resp PurgedPage(contracts::table::SplitPurgePage) | op_id(req.op_id, "purge");
+            SyncTableSchema, sync_table_schema (
+                schema: boxed &contracts::table::TableSchema => Box<contracts::table::TableSchema>
+            ) | control;
+            DropTableSchema, drop_table_schema (
+                table_id: val contracts::table::TableId => contracts::table::TableId
+            ) | control;
+        }
+    };
 }
+pub(crate) use for_each_split_op;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum TableSplitResponse {
-    Publication(Vec<u8>),
-    Gsi(contracts::table::SplitGsiReply),
-    MedianSplitKey(Option<Vec<u8>>),
-    RangeSnapshot(Vec<u8>),
-    RangeSnapshotPage {
-        bytes: Vec<u8>,
-        next_after_key: Option<Vec<u8>>,
-    },
-    ImportedRows(u64),
-    SealedEpoch(u64),
-    PurgedPage(SplitPurgePage),
-    Ack,
+macro_rules! define_split_wire_types {
+    ($(
+        $req_var:ident, $method:ident ( $( $arg:ident : $mode:ident $port_ty:ty => $wire_ty:ty ),* $(,)? )
+        $( => resp $resp_var:ident($resp_wire_ty:ty $(=> $resp_port_ty:ty)?) )?
+        | $exec_kind:ident $(($($exec_args:tt)*))?;
+    )*) => {
+        #[derive(Clone, Debug, PartialEq)]
+        pub(crate) enum TableSplitRequest {
+            $( $req_var { $( $arg: $wire_ty, )* }, )*
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub(crate) enum TableSplitResponse {
+            $( $( $resp_var($resp_wire_ty), )? )*
+            Ack,
+        }
+    };
 }
+for_each_split_op!(define_split_wire_types);
 
 #[derive(Serialize, Deserialize)]
 struct Blob<'a>(
@@ -201,7 +219,7 @@ pub(crate) fn encode_split_request(
     out.push(KIND_REQ);
     enc(&mut out, &primary)?;
     match req {
-        TableSplitRequest::Publication(b) => {
+        TableSplitRequest::Publication { request: b } => {
             enc(&mut out, &(CMD_PUBLICATION, Blob(Cow::Borrowed(b))))?
         }
         TableSplitRequest::FindMedianSplitKey {
@@ -252,16 +270,16 @@ pub(crate) fn encode_split_request(
                 &(CMD_IMPORT_SNAPSHOT, *op_id, Blob(Cow::Borrowed(bytes))),
             )?;
         }
-        TableSplitRequest::Gsi(msg) => {
+        TableSplitRequest::Gsi { req: msg } => {
             out.push(CMD_GSI);
             serde_json::to_writer(&mut out, msg)
                 .map_err(|_| Error::corruption("invalid split GSI frame"))?;
         }
-        TableSplitRequest::SealSplitRange(req) => {
+        TableSplitRequest::SealSplitRange { req } => {
             validate_range(req.table_id, &req.start_pk, req.end_pk.as_deref())?;
             enc(&mut out, &(CMD_SEAL_RANGE, req))?;
         }
-        TableSplitRequest::PurgeFencedOutSplitRange(req) => {
+        TableSplitRequest::PurgeFencedOutSplitRange { req } => {
             validate_range(req.table_id, &req.keep_start_pk, req.keep_end_pk.as_deref())?;
             enc(&mut out, &(CMD_PURGE_SPLIT_RANGE, req))?;
         }
@@ -286,7 +304,9 @@ pub(crate) fn decode_split_request(
     let mut input = WireInput::from_slice(parse_header(bytes, KIND_REQ, MAX_SPLIT_FRAME_BYTES)?);
     let primary: Option<SplitPrimary> = decode_prefix(&mut input, SPLIT_WIRE_CONFIG)?;
     let req = match input.take::<1>()?[0] {
-        CMD_PUBLICATION => TableSplitRequest::Publication(dec::<Blob<'_>>(input)?.0.into_owned()),
+        CMD_PUBLICATION => TableSplitRequest::Publication {
+            request: dec::<Blob<'_>>(input)?.0.into_owned(),
+        },
         CMD_FIND_MEDIAN => {
             let (table_id, start_pk, end_pk) = decode_key_range(&mut input)?;
             ensure_eof(input)?;
@@ -329,23 +349,27 @@ pub(crate) fn decode_split_request(
                 op_id,
             }
         }
-        CMD_GSI => TableSplitRequest::Gsi(dec_json(input)?),
+        CMD_GSI => TableSplitRequest::Gsi {
+            req: dec_json(input)?,
+        },
         CMD_SEAL_RANGE => {
             let req: SplitSealReq = decode_exact(input, BOUNDARY_WIRE_CONFIG)?;
             validate_range(req.table_id, &req.start_pk, req.end_pk.as_deref())?;
-            TableSplitRequest::SealSplitRange(req)
+            TableSplitRequest::SealSplitRange { req }
         }
         CMD_PURGE_SPLIT_RANGE => {
             let (table_id, keep_start_pk, keep_end_pk) = decode_key_range(&mut input)?;
             let (after_row_key, op_id): (Option<Blob<'_>>, u64) =
                 decode_exact(input, CURSOR_WIRE_CONFIG)?;
-            TableSplitRequest::PurgeFencedOutSplitRange(SplitPurgeReq {
-                table_id,
-                keep_start_pk,
-                keep_end_pk,
-                after_row_key: after_row_key.map(|b| b.0.into_owned()),
-                op_id,
-            })
+            TableSplitRequest::PurgeFencedOutSplitRange {
+                req: SplitPurgeReq {
+                    table_id,
+                    keep_start_pk,
+                    keep_end_pk,
+                    after_row_key: after_row_key.map(|b| b.0.into_owned()),
+                    op_id,
+                },
+            }
         }
         CMD_SYNC_SCHEMA => {
             let Blob(enc) = decode_exact(
@@ -397,10 +421,7 @@ pub(crate) fn encode_split_response(resp: &TableSplitResponse) -> Result<Vec<u8>
             }
             enc(&mut out, &(CMD_EXPORT_SNAPSHOT, Blob(Cow::Borrowed(b))))?;
         }
-        TableSplitResponse::RangeSnapshotPage {
-            bytes,
-            next_after_key,
-        } => {
+        TableSplitResponse::RangeSnapshotPage((bytes, next_after_key)) => {
             if bytes.len() > MAX_SPLIT_FRAME_BYTES - 16 {
                 return Err(Error::InvalidArgument(
                     "exported split snapshot page exceeds frame limit".into(),
@@ -439,10 +460,10 @@ pub(crate) fn decode_split_response(bytes: &[u8]) -> Result<TableSplitResponse> 
         CMD_EXPORT_SNAPSHOT_PAGE => {
             let Blob(snap) = decode_prefix(&mut input, SPLIT_WIRE_CONFIG)?;
             let next: Option<Blob<'_>> = decode_exact(input, CURSOR_WIRE_CONFIG)?;
-            TableSplitResponse::RangeSnapshotPage {
-                bytes: snap.into_owned(),
-                next_after_key: next.map(|b| b.0.into_owned()),
-            }
+            TableSplitResponse::RangeSnapshotPage((
+                snap.into_owned(),
+                next.map(|b| b.0.into_owned()),
+            ))
         }
         CMD_IMPORT_SNAPSHOT => TableSplitResponse::ImportedRows(dec(input)?),
         CMD_GSI => TableSplitResponse::Gsi(dec_json(input)?),
@@ -520,13 +541,15 @@ mod tests {
                 Err(Error::Corruption(_))
             ));
         }
-        let req = TableSplitRequest::PurgeFencedOutSplitRange(SplitPurgeReq {
-            table_id: TableId(7),
-            keep_start_pk: vec![1, 2],
-            keep_end_pk: Some(vec![3, 4]),
-            after_row_key: Some(vec![2, 0]),
-            op_id: 99,
-        });
+        let req = TableSplitRequest::PurgeFencedOutSplitRange {
+            req: SplitPurgeReq {
+                table_id: TableId(7),
+                keep_start_pk: vec![1, 2],
+                keep_end_pk: Some(vec![3, 4]),
+                after_row_key: Some(vec![2, 0]),
+                op_id: 99,
+            },
+        };
         let (primary, decoded) =
             decode_split_request(&encode_split_request(&req, None).unwrap()).unwrap();
         assert!(primary.is_none() && decoded == req);

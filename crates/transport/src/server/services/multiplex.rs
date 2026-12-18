@@ -55,8 +55,28 @@ impl MultiplexServices {
         }
     }
 
-    pub fn builder() -> MultiplexServicesBuilder {
-        MultiplexServicesBuilder::default()
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn builder() -> Self {
+        Self::default()
+    }
+
+    pub fn build(self) -> Self {
+        self
+    }
+
+    pub fn data_plane(self, data: DataPlaneServices) -> Self {
+        self.with_data_plane(data)
+    }
+
+    pub fn replication_plane(self, replication: ReplicationPlaneServices) -> Self {
+        self.with_replication_plane(replication)
+    }
+
+    pub fn control_plane(self, control: ControlPlaneServices) -> Self {
+        self.with_control_plane(control)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -155,105 +175,5 @@ impl MultiplexServices {
     }
 }
 
-/// Fluent builder for assembling [`MultiplexServices`] by domain plane or individual service.
-#[derive(Clone, Default)]
-pub struct MultiplexServicesBuilder {
-    services: MultiplexServices,
-}
-
-impl MultiplexServicesBuilder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn data_plane(mut self, data: DataPlaneServices) -> Self {
-        self.services.data = data;
-        self
-    }
-
-    pub fn replication_plane(mut self, replication: ReplicationPlaneServices) -> Self {
-        self.services.replication = replication;
-        self
-    }
-
-    pub fn control_plane(mut self, control: ControlPlaneServices) -> Self {
-        self.services.control = control;
-        self
-    }
-
-    pub fn with_objects(mut self, objects: ObjectServices) -> Self {
-        self.services = self.services.with_objects(objects);
-        self
-    }
-
-    pub fn with_files(mut self, files: FilesServices) -> Self {
-        self.services = self.services.with_files(files);
-        self
-    }
-
-    pub fn with_catalog(mut self, catalog: CatalogServices) -> Self {
-        self.services = self.services.with_catalog(catalog);
-        self
-    }
-
-    pub fn with_block(mut self, block: BlockServices) -> Self {
-        self.services = self.services.with_block(block);
-        self
-    }
-
-    pub fn with_block_admin(mut self, admin: BlockAdminPeer) -> Self {
-        self.services = self.services.with_block_admin(admin);
-        self
-    }
-
-    pub fn with_quorum(mut self, quorum: Arc<dyn QuorumReplica>) -> Self {
-        self.services = self.services.with_quorum(quorum);
-        self
-    }
-
-    pub fn with_agent_admin(mut self, agent_admin: Arc<dyn AgentAdmin>) -> Self {
-        self.services = self.services.with_agent_admin(agent_admin);
-        self
-    }
-
-    pub fn with_table(mut self, table: TableServices) -> Self {
-        self.services = self.services.with_table(table);
-        self
-    }
-
-    pub fn with_controller_api(mut self, controller_api: Arc<ControllerHandler>) -> Self {
-        self.services = self.services.with_controller_api(controller_api);
-        self
-    }
-
-    /// Merge a pre-built [`MultiplexRouter`] into the builder's extension registry.
-    pub fn with_router(mut self, router: MultiplexRouter) -> Result<Self> {
-        self.services = self.services.with_router(router)?;
-        Ok(self)
-    }
-
-    /// Register a single custom [`ExtensionRoute`] into the builder's extension registry.
-    pub fn with_route(mut self, route: ExtensionRoute) -> Result<Self> {
-        self.services = self.services.with_route(route)?;
-        Ok(self)
-    }
-
-    /// Register an [`RpcServiceExtension`] plugin into the builder's extension registry.
-    pub fn with_extension<E: RpcServiceExtension + ?Sized>(
-        mut self,
-        extension: &E,
-    ) -> Result<Self> {
-        self.services = self.services.with_extension(extension)?;
-        Ok(self)
-    }
-
-    pub fn build(self) -> MultiplexServices {
-        self.services
-    }
-}
-
-impl From<MultiplexServicesBuilder> for MultiplexServices {
-    fn from(builder: MultiplexServicesBuilder) -> Self {
-        builder.build()
-    }
-}
+/// Type alias retained for fluent `MultiplexServices::builder()...build()` callers.
+pub type MultiplexServicesBuilder = MultiplexServices;

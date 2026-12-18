@@ -19,18 +19,7 @@ pub use payloads::encoded_cdc_record_wire_bytes;
 
 use super::{
     decision::{DecisionReply, DecisionRequest},
-    dto::{
-        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, CompactVectorsReq, CompactVectorsResp, PollCdcReq, PollCdcResp,
-        PrepareTransactReq, PrepareTransactResp, TableMetricsSnapshot, TransactWriteAction,
-        TransactWriteReq, TransactWriteResp, VectorQueryReq, VectorQueryResp,
-    },
-    dto_gsi::ApplyGsiBatchReq,
-    dto_hybrid::{HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp},
-    expr::{
-        DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PutItemReq, PutItemResp, QueryReq,
-        QueryResp, ScanReq, ScanResp, UpdateItemReq, UpdateItemResp,
-    },
+    dto::{CompactVectorsReq, CompactVectorsResp, TransactWriteAction, TransactWriteReq},
     item::{
         AttributeValue, Item, MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES, validate_item_with_limit,
     },
@@ -72,25 +61,69 @@ enum FrameKind {
     Decision = 14,
 }
 
-// One operation table: declaration order is Serde order for both enums, and each row
-// keeps request tag, response tag (when owning a response variant), and target extraction together.
+/// Single canonical declaration of common unary Table RPC operations shared across
+/// `contracts::table::codec`, `transport::TableClient`, and `transport::server::table`.
+///
+/// Format per entry:
+/// `req_tag => ReqVar(ReqTy) [=> resp resp_tag => RespVar[(RespTy)]] | target_kind, port::method(arg_mode), op_kind;`
+#[macro_export]
+macro_rules! for_each_table_op {
+    ($cb:ident) => {
+        $crate::for_each_table_op!($cb,);
+    };
+    ($cb:ident, $($extra:tt)*) => {
+        $cb! {
+            $($extra)*
+            0  => PutItem($crate::table::PutItemReq) => resp 0 => PutItem($crate::table::PutItemResp) | table_id, table::put_item(ref), write;
+            1  => GetItem($crate::table::GetItemReq) => resp 1 => GetItem($crate::table::GetItemResp) | table_id, table::get_item(ref), read;
+            2  => UpdateItem($crate::table::UpdateItemReq) => resp 2 => UpdateItem($crate::table::UpdateItemResp) | table_id, table::update_item(ref), write;
+            3  => DeleteItem($crate::table::DeleteItemReq) => resp 3 => DeleteItem($crate::table::DeleteItemResp) | table_id, table::delete_item(ref), write;
+            4  => Query($crate::table::QueryReq) => resp 4 => Query($crate::table::QueryResp) | table_id, table::query(ref), read;
+            5  => Scan($crate::table::ScanReq) => resp 5 => Scan($crate::table::ScanResp) | table_id, scan::scan(ref), read;
+            33 => BatchGet($crate::table::BatchGetReq) => resp 6 => BatchGet($crate::table::BatchGetResp) | tables, table::batch_get(ref), read;
+            7  => BatchWrite($crate::table::BatchWriteReq) => resp 7 => BatchWrite($crate::table::BatchWriteResp) | tables, table::batch_write(ref), write;
+            8  => TransactWrite($crate::table::TransactWriteReq) => resp 8 => TransactWrite($crate::table::TransactWriteResp) | transact, table::transact_write(ref), write;
+            9  => PrepareTransact($crate::table::PrepareTransactReq) => resp 9 => PrepareTransact($crate::table::PrepareTransactResp) | action, table::prepare_transact_item(ref), write;
+            10 => CommitTransact($crate::table::CommitTransactReq) => resp 10 => Ack | table_id, table::commit_transact(copy), write;
+            11 => AbortTransact($crate::table::AbortTransactReq) | table_id, table::abort_transact(copy), write;
+            12 => VectorQuery($crate::table::VectorQueryReq) => resp 11 => VectorQuery($crate::table::VectorQueryResp) | table_id, vector::vector_query(ref), vector_full;
+            18 => PollCdc($crate::table::PollCdcReq) => resp 25 => PollCdc($crate::table::PollCdcResp) | table_id, stream::poll_cdc(copy), read;
+            20 => GetMetrics($crate::table::TableId) => resp 17 => Metrics($crate::table::TableMetricsSnapshot) | self_id, table::table_metrics(val), read;
+            21 => HybridQuery($crate::table::HybridQueryReq) => resp 18 => HybridQuery($crate::table::HybridQueryResp) | table_id, vector::hybrid_query(ref), vector_nprobe;
+            22 => MultiVectorQuery($crate::table::MultiVectorQueryReq) => resp 19 => MultiVectorQuery($crate::table::MultiVectorQueryResp) | table_id, vector::multi_vector_query(ref), vector_none;
+            35 => ApplyGsiBatch($crate::table::ApplyGsiBatchReq) | table_id, stream::apply_gsi_batch(ref), write_gsi;
+        }
+    };
+}
+
+// Consumes `for_each_table_op!` for common unary operations alongside explicit special operations.
 macro_rules! table_rpc_contract {
-    ($w:ident, $r:ident; $(
-        $(#[$attr:meta])*
-        $req_tag:literal => $req_var:ident
-        $(($val:ident: $ty:ty $(= $dec:expr, $enc:expr)? $(, $pfx:ident: $pty:ty)?))?
-        $({ $($f:ident: $fty:ty = $fdec:expr, $fenc:expr),+ $(,)? })?
-        | targets: $tgt:expr
-        $( => resp $resp_tag:literal => $resp_var:ident $(($rval:ident: $rty:ty $(= $rdec:expr, $renc:expr)?))? )?;
-    )*) => {
+    (
+        $w:ident, $r:ident;
+        special { $(
+            $(#[$sattr:meta])*
+            $sreq_tag:literal => $sreq_var:ident
+            $(($sval:ident: $sty:ty $(= $sdec:expr, $senc:expr)? $(, $spfx:ident: $spty:ty)?))?
+            $({ $($sf:ident: $sfty:ty = $sfdec:expr, $sfenc:expr),+ $(,)? })?
+            | targets: $stgt:expr
+            $( => resp $sresp_tag:literal => $sresp_var:ident $(($srval:ident: $srty:ty $(= $srdec:expr, $srenc:expr)?))? )?;
+        )* }
+        $(
+            $creq_tag:literal => $creq_var:ident($creq_ty:ty)
+            $( => resp $cresp_tag:literal => $cresp_var:ident $(($cresp_ty:ty))? )?
+            | $ctgt:ident, $cport:ident::$cmethod:ident($cmode:ident), $ckind:ident;
+        )*
+    ) => {
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
         pub enum TableRpcRequest {
-            $( $(#[$attr])* $req_var $(($ty $(, $pty)?))? $({ $($f: $fty),+ })?, )*
+            $( $creq_var($creq_ty), )*
+            $( $(#[$sattr])* $sreq_var $(($sty $(, $spty)?))? $({ $($sf: $sfty),+ })?, )*
         }
 
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
         pub enum TableRpcResponse {
-            $( $( $resp_var $(($rty))?, )? )*
+            $( $( $cresp_var $(($cresp_ty))?, )? )*
+            $( $( $sresp_var $(($srty))?, )? )*
         }
 
         impl TableRpcRequest {
@@ -98,9 +131,10 @@ macro_rules! table_rpc_contract {
             #[allow(unused_variables)]
             pub fn targets(&self) -> Vec<(TableId, bool)> {
                 match self {
-                    $( Self::$req_var $(($val $(, $pfx)?))? $({ $($f),+ })? => {
-                        $( $( let _ = $pfx; )? )?
-                        $tgt
+                    $( Self::$creq_var(v) => table_rpc_contract!(@target $ctgt, $ckind, v), )*
+                    $( Self::$sreq_var $(($sval $(, $spfx)?))? $({ $($sf),+ })? => {
+                        $( $( let _ = $spfx; )? )?
+                        $stgt
                     } )*
                 }
             }
@@ -118,10 +152,14 @@ macro_rules! table_rpc_contract {
         impl WireCodec for TableRpcRequest {
             fn wire_encode<B: batch::WireSink>(&self, $w: &mut Writer<'_, B>) -> Result<()> {
                 match self {
-                    $( Self::$req_var $(($val $(, $pfx)?))? $({ $($f),+ })? => {
-                        $w.u8($req_tag);
-                        $( $( $pfx.wire_encode($w)?; )? table_rpc_contract!(@enc $w, $val $(, $enc)?); )?
-                        $( $( $fenc?; )+ )?
+                    $( Self::$creq_var(v) => {
+                        $w.u8($creq_tag);
+                        v.wire_encode($w)
+                    } )*
+                    $( Self::$sreq_var $(($sval $(, $spfx)?))? $({ $($sf),+ })? => {
+                        $w.u8($sreq_tag);
+                        $( $( $spfx.wire_encode($w)?; )? table_rpc_contract!(@enc $w, $sval $(, $senc)?); )?
+                        $( $( $sfenc?; )+ )?
                         Ok(())
                     } )*
                 }
@@ -129,11 +167,12 @@ macro_rules! table_rpc_contract {
 
             fn wire_decode($r: &mut Reader<'_>) -> Result<Self> {
                 match $r.u8()? {
-                    $( $req_tag => {
-                        $( $( let $pfx = <$pty>::wire_decode($r)?; )? )?
-                        Ok(Self::$req_var
-                            $( (table_rpc_contract!(@dec $r, $ty $(, $dec)?) $(, $pfx)?) )?
-                            $({ $($f: $fdec?),+ })?)
+                    $( $creq_tag => Ok(Self::$creq_var(<$creq_ty>::wire_decode($r)?)), )*
+                    $( $sreq_tag => {
+                        $( $( let $spfx = <$spty>::wire_decode($r)?; )? )?
+                        Ok(Self::$sreq_var
+                            $( (table_rpc_contract!(@dec $r, $sty $(, $sdec)?) $(, $spfx)?) )?
+                            $({ $($sf: $sfdec?),+ })?)
                     } )*
                     _ => Err(Error::corruption("unknown table RPC request tag")),
                 }
@@ -143,9 +182,14 @@ macro_rules! table_rpc_contract {
         impl WireCodec for TableRpcResponse {
             fn wire_encode<B: batch::WireSink>(&self, $w: &mut Writer<'_, B>) -> Result<()> {
                 match self {
-                    $( $( Self::$resp_var $(($rval))? => {
-                        $w.u8($resp_tag);
-                        $( table_rpc_contract!(@enc $w, $rval $(, $renc)?); )?
+                    $( $( Self::$cresp_var $( (table_rpc_contract!(@bind $cresp_ty, v)) )? => {
+                        $w.u8($cresp_tag);
+                        $( table_rpc_contract!(@enc_common $w, $cresp_ty, v); )?
+                        Ok(())
+                    } )? )*
+                    $( $( Self::$sresp_var $(($srval))? => {
+                        $w.u8($sresp_tag);
+                        $( table_rpc_contract!(@enc $w, $srval $(, $srenc)?); )?
                         Ok(())
                     } )? )*
                 }
@@ -153,56 +197,68 @@ macro_rules! table_rpc_contract {
 
             fn wire_decode($r: &mut Reader<'_>) -> Result<Self> {
                 match $r.u8()? {
-                    $( $( $resp_tag => Ok(Self::$resp_var $( (table_rpc_contract!(@dec $r, $rty $(, $rdec)?)) )?), )? )*
+                    $( $( $cresp_tag => Ok(Self::$cresp_var $( (<$cresp_ty>::wire_decode($r)?) )?), )? )*
+                    $( $( $sresp_tag => Ok(Self::$sresp_var $( (table_rpc_contract!(@dec $r, $srty $(, $srdec)?)) )?), )? )*
                     _ => Err(Error::corruption("unknown table RPC response tag")),
                 }
             }
         }
 
         $( $(
-            impl TryFrom<TableRpcResponse> for table_rpc_contract!(@payload $($rty)?) {
+            impl TryFrom<TableRpcResponse> for table_rpc_contract!(@payload $($cresp_ty)?) {
                 type Error = Error;
 
                 fn try_from(response: TableRpcResponse) -> Result<Self> {
                     match response {
-                        TableRpcResponse::$resp_var $(($rval))? => Ok(($($rval)?)),
+                        TableRpcResponse::$cresp_var $( (table_rpc_contract!(@bind $cresp_ty, v)) )? => {
+                            Ok(table_rpc_contract!(@ret_val $($cresp_ty, v)?))
+                        }
+                        _ => Err(Error::corruption("unexpected table RPC response variant")),
+                    }
+                }
+            }
+        )? )*
+
+        $( $(
+            impl TryFrom<TableRpcResponse> for table_rpc_contract!(@payload $($srty)?) {
+                type Error = Error;
+
+                fn try_from(response: TableRpcResponse) -> Result<Self> {
+                    match response {
+                        TableRpcResponse::$sresp_var $(($srval))? => Ok(($($srval)?)),
                         _ => Err(Error::corruption("unexpected table RPC response variant")),
                     }
                 }
             }
         )? )*
     };
+    (@is_write write) => { true };
+    (@is_write write_gsi) => { true };
+    (@is_write $other:ident) => { false };
+    (@target table_id, $kind:ident, $v:ident) => { vec![($v.table_id, table_rpc_contract!(@is_write $kind))] };
+    (@target self_id, $kind:ident, $v:ident) => { vec![(*$v, table_rpc_contract!(@is_write $kind))] };
+    (@target tables, $kind:ident, $v:ident) => {
+        $v.tables.iter().map(|t| (t.table_id, table_rpc_contract!(@is_write $kind))).collect()
+    };
+    (@target action, $kind:ident, $v:ident) => {
+        vec![($v.action.table_id(), table_rpc_contract!(@is_write $kind))]
+    };
+    (@target transact, $kind:ident, $v:ident) => {
+        $v.items
+            .iter()
+            .map(|a| (a.table_id(), !matches!(a.as_ref(), TransactWriteAction::ConditionCheck { .. })))
+            .collect()
+    };
+    (@bind $_ty:ty, $v:ident) => { $v };
+    (@enc_common $w:ident, $_ty:ty, $v:ident) => { $v.wire_encode($w)?; };
+    (@ret_val $_ty:ty, $v:ident) => { $v };
+    (@ret_val) => { () };
     (@enc $w:ident, $v:ident) => { $v.wire_encode($w)?; };
     (@enc $w:ident, $v:ident, $enc:expr) => { $enc?; };
     (@dec $r:ident, $ty:ty) => { <$ty>::wire_decode($r)? };
     (@dec $r:ident, $ty:ty, $dec:expr) => { $dec? };
     (@payload $ty:ty) => { $ty };
     (@payload) => { () };
-}
-
-fn read_validated_id(r: &mut Reader<'_>) -> Result<TableId> {
-    let id = TableId::wire_decode(r)?;
-    id.validate()?;
-    Ok(id)
-}
-
-fn write_validated_id<B: batch::WireSink>(w: &mut Writer<'_, B>, id: TableId) -> Result<()> {
-    id.validate()?;
-    id.wire_encode(w)
-}
-
-fn write_validated_schema<B: batch::WireSink>(
-    w: &mut Writer<'_, B>,
-    s: &TableSchema,
-) -> Result<()> {
-    s.validate()?;
-    s.wire_encode(w)
-}
-
-fn read_validated_schema(r: &mut Reader<'_>) -> Result<TableSchema> {
-    let s = TableSchema::wire_decode(r)?;
-    s.validate()?;
-    Ok(s)
 }
 
 fn write_schema_update<B: batch::WireSink>(
@@ -237,7 +293,7 @@ fn read_fences(r: &mut Reader<'_>) -> Result<Vec<(TableId, u64)>> {
     }
     let mut fences = Vec::with_capacity(len);
     for _ in 0..len {
-        fences.push((read_validated_id(r)?, r.u64()?));
+        fences.push((TableId::wire_decode(r)?, r.u64()?));
     }
     Ok(fences)
 }
@@ -257,149 +313,78 @@ fn write_fences<B: batch::WireSink>(
     }
     w.len_u32(fences.len(), "schema fences")?;
     for &(table_id, incarnation) in fences {
-        write_validated_id(w, table_id)?;
+        table_id.wire_encode(w)?;
         w.u64(incarnation);
     }
     Ok(())
 }
 
-table_rpc_contract! {
+for_each_table_op!(table_rpc_contract,
     w, r;
-    32 => Decision(v: DecisionRequest = DecisionRequest::decode_checked(r), v.encode_checked(w))
-        | targets: Vec::new()
-        => resp 26 => Decision(v: DecisionReply = DecisionReply::wire_decode(r), v.encode_checked(w));
-    0 => PutItem(v: PutItemReq)
-        | targets: vec![(v.table_id, true)]
-        => resp 0 => PutItem(v: PutItemResp);
-    1 => GetItem(v: GetItemReq)
-        | targets: vec![(v.table_id, false)]
-        => resp 1 => GetItem(v: GetItemResp);
-    2 => UpdateItem(v: UpdateItemReq)
-        | targets: vec![(v.table_id, true)]
-        => resp 2 => UpdateItem(v: UpdateItemResp);
-    3 => DeleteItem(v: DeleteItemReq)
-        | targets: vec![(v.table_id, true)]
-        => resp 3 => DeleteItem(v: DeleteItemResp);
-    4 => Query(v: QueryReq)
-        | targets: vec![(v.table_id, false)]
-        => resp 4 => Query(v: QueryResp);
-    5 => Scan(v: ScanReq)
-        | targets: vec![(v.table_id, false)]
-        => resp 5 => Scan(v: ScanResp);
-    33 => BatchGet(v: BatchGetReq)
-        | targets: v.tables.iter().map(|t| (t.table_id, false)).collect()
-        => resp 6 => BatchGet(v: BatchGetResp);
-    7 => BatchWrite(v: BatchWriteReq)
-        | targets: v.tables.iter().map(|t| (t.table_id, true)).collect()
-        => resp 7 => BatchWrite(v: BatchWriteResp);
-    8 => TransactWrite(v: TransactWriteReq)
-        | targets: v.items.iter().map(|a| (a.table_id(), !matches!(a.as_ref(), TransactWriteAction::ConditionCheck { .. }))).collect()
-        => resp 8 => TransactWrite(v: TransactWriteResp);
-    34 => TransactWriteBefore(v: TransactWriteReq, before: u64)
-        | targets: v.items.iter().map(|a| (a.table_id(), !matches!(a.as_ref(), TransactWriteAction::ConditionCheck { .. }))).collect();
-    9 => PrepareTransact(v: PrepareTransactReq)
-        | targets: vec![(v.action.table_id(), true)]
-        => resp 9 => PrepareTransact(v: PrepareTransactResp);
-    10 => CommitTransact(v: CommitTransactReq)
-        | targets: vec![(v.table_id, true)]
-        => resp 10 => Ack;
-    11 => AbortTransact(v: AbortTransactReq)
-        | targets: vec![(v.table_id, true)];
-    12 => VectorQuery(v: VectorQueryReq)
-        | targets: vec![(v.table_id, false)]
-        => resp 11 => VectorQuery(v: VectorQueryResp);
-    13 => CompactVectors(v: CompactVectorsReq)
-        | targets: vec![(v.table_id, true)]
-        => resp 12 => CompactVectors(v: CompactVectorsResp);
-    14 => GetTableSchema(id: TableId = read_validated_id(r), write_validated_id(w, *id))
-        | targets: vec![(*id, false)]
-        => resp 23 => TableSchema(v: Box<TableSchema> = read_validated_schema(r).map(Box::new), write_validated_schema(w, v));
-    15 => GetTableSchemaByName(name: TableName = TableName::parse(&r.str(255)?), w.str(name.as_str()))
-        | targets: Vec::new();
-    16 => GetDirectory(id: TableId = read_validated_id(r), write_validated_id(w, *id))
-        | targets: vec![(*id, false)]
-        => resp 14 => DirectorySnapshot(v: PartitionDirectorySnapshot = {
-            let d = PartitionDirectorySnapshot::wire_decode(r)?;
-            d.validate()?;
-            Ok::<_, Error>(d)
-        }, {
-            v.validate()?;
-            v.wire_encode(w)
-        });
-    17 => RouteKey {
-            table_id: TableId = read_validated_id(r), write_validated_id(w, *table_id),
-            pk_bytes: Vec<u8> = r.bytes(MAX_BOUNDARY_BYTES), {
-                if pk_bytes.len() > MAX_BOUNDARY_BYTES {
-                    Err(Error::InvalidArgument("route key exceeds 2048 bytes".into()))
-                } else {
-                    w.bytes(pk_bytes)
-                }
-            },
-        }
-        | targets: vec![(*table_id, false)]
-        => resp 15 => PartitionRange(v: PartitionRange = {
-            let p = PartitionRange::wire_decode(r)?;
-            p.validate()?;
-            Ok::<_, Error>(p)
-        }, {
-            v.validate()?;
-            v.wire_encode(w)
-        });
-    18 => PollCdc(v: PollCdcReq)
-        | targets: vec![(v.table_id, false)]
-        => resp 25 => PollCdc(v: PollCdcResp);
-    20 => GetMetrics(id: TableId = read_validated_id(r), write_validated_id(w, *id))
-        | targets: vec![(*id, false)]
-        => resp 17 => Metrics(v: TableMetricsSnapshot);
-    21 => HybridQuery(v: HybridQueryReq)
-        | targets: vec![(v.table_id, false)]
-        => resp 18 => HybridQuery(v: HybridQueryResp);
-    22 => MultiVectorQuery(v: MultiVectorQueryReq)
-        | targets: vec![(v.table_id, false)]
-        => resp 19 => MultiVectorQuery(v: MultiVectorQueryResp);
-    /// Id-less `CreateTable`; the table catalog owner assigns the id (#889).
-    30 => CreateTable(spec: Box<TableSpec> = {
-            let s = TableSpec::wire_decode(r)?;
-            s.validate()?;
-            Ok::<_, Error>(Box::new(s))
-        }, {
-            spec.validate()?;
-            spec.wire_encode(w)
-        })
-        | targets: Vec::new();
-    31 => UpdateTableSchema {
-            table_id: TableId = read_validated_id(r), write_validated_id(w, *table_id),
-            expected_schema_version: u64 = r.u64(), { w.u64(*expected_schema_version); Ok::<_, Error>(()) },
-            update: TableSchemaUpdate = read_schema_update(r), write_schema_update(w, update),
-        }
-        | targets: vec![(*table_id, true)];
-    24 => ListTables
-        | targets: Vec::new()
-        => resp 24 => TableList(v: Vec<TableSchema> = r.vec(4096, read_validated_schema), w.vec(v, write_validated_schema));
-    25 => DeleteTable(id: TableId = read_validated_id(r), write_validated_id(w, *id))
-        | targets: vec![(*id, true)];
-    35 => ApplyGsiBatch(v: ApplyGsiBatchReq)
-        | targets: vec![(v.table_id, true)];
-    /// Data-plane RPC fenced against one or more authorized `(TableId, incarnation_fingerprint)` pairs.
-    27 => Fenced {
-            fences: Vec<(TableId, u64)> = read_fences(r), write_fences(w, fences),
-            inner: Box<TableRpcRequest> = {
-                let inner = TableRpcRequest::wire_decode(r)?;
-                if matches!(inner, TableRpcRequest::Fenced { .. }) {
-                    Err(Error::corruption("nested schema incarnation fences are not allowed"))
-                } else {
-                    Ok(Box::new(inner))
-                }
-            }, {
-                if matches!(inner.as_ref(), TableRpcRequest::Fenced { .. }) {
-                    Err(Error::InvalidArgument("nested schema incarnation fences are not allowed".into()))
-                } else {
-                    inner.wire_encode(w)
-                }
-            },
-        }
-        | targets: inner.targets();
-}
+    special {
+        32 => Decision(v: DecisionRequest = DecisionRequest::decode_checked(r), v.encode_checked(w))
+            | targets: Vec::new()
+            => resp 26 => Decision(v: DecisionReply = DecisionReply::wire_decode(r), v.encode_checked(w));
+        34 => TransactWriteBefore(v: TransactWriteReq, before: u64)
+            | targets: v.items.iter().map(|a| (a.table_id(), !matches!(a.as_ref(), TransactWriteAction::ConditionCheck { .. }))).collect();
+        13 => CompactVectors(v: CompactVectorsReq)
+            | targets: vec![(v.table_id, true)]
+            => resp 12 => CompactVectors(v: CompactVectorsResp);
+        14 => GetTableSchema(id: TableId)
+            | targets: vec![(*id, false)]
+            => resp 23 => TableSchema(v: Box<TableSchema>);
+        15 => GetTableSchemaByName(name: TableName = TableName::parse(&r.str(255)?), w.str(name.as_str()))
+            | targets: Vec::new();
+        16 => GetDirectory(id: TableId)
+            | targets: vec![(*id, false)]
+            => resp 14 => DirectorySnapshot(v: PartitionDirectorySnapshot);
+        17 => RouteKey {
+                table_id: TableId = TableId::wire_decode(r), table_id.wire_encode(w),
+                pk_bytes: Vec<u8> = r.bytes(MAX_BOUNDARY_BYTES), {
+                    if pk_bytes.len() > MAX_BOUNDARY_BYTES {
+                        Err(Error::InvalidArgument("route key exceeds 2048 bytes".into()))
+                    } else {
+                        w.bytes(pk_bytes)
+                    }
+                },
+            }
+            | targets: vec![(*table_id, false)]
+            => resp 15 => PartitionRange(v: PartitionRange);
+        /// Id-less `CreateTable`; the table catalog owner assigns the id (#889).
+        30 => CreateTable(spec: Box<TableSpec>)
+            | targets: Vec::new();
+        31 => UpdateTableSchema {
+                table_id: TableId = TableId::wire_decode(r), table_id.wire_encode(w),
+                expected_schema_version: u64 = r.u64(), { w.u64(*expected_schema_version); Ok::<_, Error>(()) },
+                update: TableSchemaUpdate = read_schema_update(r), write_schema_update(w, update),
+            }
+            | targets: vec![(*table_id, true)];
+        24 => ListTables
+            | targets: Vec::new()
+            => resp 24 => TableList(v: Vec<TableSchema> = r.vec(4096, TableSchema::wire_decode), w.vec(v, |w, s| s.wire_encode(w)));
+        25 => DeleteTable(id: TableId)
+            | targets: vec![(*id, true)];
+        /// Data-plane RPC fenced against one or more authorized `(TableId, incarnation_fingerprint)` pairs.
+        27 => Fenced {
+                fences: Vec<(TableId, u64)> = read_fences(r), write_fences(w, fences),
+                inner: Box<TableRpcRequest> = {
+                    let inner = TableRpcRequest::wire_decode(r)?;
+                    if matches!(inner, TableRpcRequest::Fenced { .. }) {
+                        Err(Error::corruption("nested schema incarnation fences are not allowed"))
+                    } else {
+                        Ok(Box::new(inner))
+                    }
+                }, {
+                    if matches!(inner.as_ref(), TableRpcRequest::Fenced { .. }) {
+                        Err(Error::InvalidArgument("nested schema incarnation fences are not allowed".into()))
+                    } else {
+                        inner.wire_encode(w)
+                    }
+                },
+            }
+            | targets: inner.targets();
+    }
+);
 
 // -- Framed encode/decode entrypoints ----------------------------------------
 
@@ -583,19 +568,6 @@ macro_rules! framed_codec_pair {
             decode_framed(bytes, $kind, <$ty>::wire_decode)
         }
     };
-    ($enc:ident, $dec:ident, $ty:ty, $kind:expr, validated) => {
-        pub fn $enc(v: &$ty) -> Result<Vec<u8>> {
-            v.validate()?;
-            encode_framed($kind, |w| v.wire_encode(w))
-        }
-        pub fn $dec(bytes: &[u8]) -> Result<$ty> {
-            decode_framed(bytes, $kind, |r| {
-                let v = <$ty>::wire_decode(r)?;
-                v.validate()?;
-                Ok(v)
-            })
-        }
-    };
     ($enc:ident, $dec:ident, $ty:ty, $kind:expr, platform) => {
         pub fn $enc(v: &$ty) -> Result<Vec<u8>> {
             let mut buf = Vec::with_capacity(256);
@@ -624,22 +596,19 @@ framed_codec_pair!(
     encode_table_schema,
     decode_table_schema,
     TableSchema,
-    FrameKind::TableSchema,
-    validated
+    FrameKind::TableSchema
 );
 framed_codec_pair!(
     encode_partition_range,
     decode_partition_range,
     PartitionRange,
-    FrameKind::PartitionRange,
-    validated
+    FrameKind::PartitionRange
 );
 framed_codec_pair!(
     encode_partition_directory,
     decode_partition_directory,
     PartitionDirectorySnapshot,
-    FrameKind::PartitionDirectory,
-    validated
+    FrameKind::PartitionDirectory
 );
 framed_codec_pair!(
     encode_rpc_request,

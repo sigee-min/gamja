@@ -181,11 +181,21 @@ macro_rules! table_client_port_method {
             self.call_op(&TableRpcRequest::$req_var(req))
         }
     };
+    (@ret $ty:ty) => {
+        $ty
+    };
+    (@ret) => {
+        ()
+    };
 }
 
 macro_rules! filter_client_port {
-    ($target:ident; $( $port:ident, $method:ident, $mode:ident, $req_var:ident, $req_ty:ty, $resp_var:ident, $resp_ty:ty, $kind:ident; )*) => {
-        $( filter_client_port!(@one $target, $port; $method, $mode, $req_var, $req_ty, $resp_ty); )*
+    ($target:ident; $(
+        $req_tag:literal => $req_var:ident($req_ty:ty)
+        $( => resp $resp_tag:literal => $resp_var:ident $(($resp_ty:ty))? )?
+        | $tgt:ident, $port:ident::$method:ident($mode:ident), $kind:ident;
+    )*) => {
+        $( filter_client_port!(@one $target, $port; $method, $mode, $req_var, $req_ty, table_client_port_method!(@ret $($($resp_ty)?)?)); )*
     };
     (@one table, table; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rv, $rt, $pt); };
     (@one scan, scan; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rv, $rt, $pt); };
@@ -195,9 +205,17 @@ macro_rules! filter_client_port {
 }
 
 macro_rules! impl_table_client_ports {
-    ($( $port:ident, $method:ident, $mode:ident, $req_var:ident, $req_ty:ty, $resp_var:ident, $resp_ty:ty, $kind:ident; )*) => {
+    ($(
+        $req_tag:literal => $req_var:ident($req_ty:ty)
+        $( => resp $resp_tag:literal => $resp_var:ident $(($resp_ty:ty))? )?
+        | $tgt:ident, $port:ident::$method:ident($mode:ident), $kind:ident;
+    )*) => {
         impl TablePort for TableClient {
-            filter_client_port!(table; $( $port, $method, $mode, $req_var, $req_ty, $resp_var, $resp_ty, $kind; )*);
+            filter_client_port!(table; $(
+                $req_tag => $req_var($req_ty)
+                $( => resp $resp_tag => $resp_var $(($resp_ty))? )?
+                | $tgt, $port::$method($mode), $kind;
+            )*);
 
             fn batch_get_snapshot(&self, entry: &BatchGetTableKeys) -> Result<BatchGetResp> {
                 self.batch_get(&BatchGetReq {
@@ -216,7 +234,11 @@ macro_rules! impl_table_client_ports {
         }
 
         impl TableScanPort for TableClient {
-            filter_client_port!(scan; $( $port, $method, $mode, $req_var, $req_ty, $resp_var, $resp_ty, $kind; )*);
+            filter_client_port!(scan; $(
+                $req_tag => $req_var($req_ty)
+                $( => resp $resp_tag => $resp_var $(($resp_ty))? )?
+                | $tgt, $port::$method($mode), $kind;
+            )*);
 
             fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
                 Some(Arc::new(self.with_fences(fences)))
@@ -224,7 +246,11 @@ macro_rules! impl_table_client_ports {
         }
 
         impl VectorSearchPort for TableClient {
-            filter_client_port!(vector; $( $port, $method, $mode, $req_var, $req_ty, $resp_var, $resp_ty, $kind; )*);
+            filter_client_port!(vector; $(
+                $req_tag => $req_var($req_ty)
+                $( => resp $resp_tag => $resp_var $(($resp_ty))? )?
+                | $tgt, $port::$method($mode), $kind;
+            )*);
 
             fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
                 self.connection
@@ -244,7 +270,11 @@ macro_rules! impl_table_client_ports {
         }
 
         impl StreamConsumerPort for TableClient {
-            filter_client_port!(stream; $( $port, $method, $mode, $req_var, $req_ty, $resp_var, $resp_ty, $kind; )*);
+            filter_client_port!(stream; $(
+                $req_tag => $req_var($req_ty)
+                $( => resp $resp_tag => $resp_var $(($resp_ty))? )?
+                | $tgt, $port::$method($mode), $kind;
+            )*);
         }
     };
 }
@@ -282,90 +312,55 @@ impl PartitionDirectoryPort for TableClient {
     }
 }
 
-macro_rules! split_call {
-    ($self:ident, $req:expr, $pat:pat => $out:expr) => {
-        match $self.call_split(&$req)? {
-            $pat => Ok($out),
+macro_rules! impl_table_split_client {
+    ($(
+        $req_var:ident, $method:ident ( $( $arg:ident : $mode:ident $port_ty:ty => $wire_ty:ty ),* $(,)? )
+        $( => resp $resp_var:ident($resp_wire_ty:ty $(=> $resp_port_ty:ty)?) )?
+        | $exec_kind:ident $(($($exec_args:tt)*))?;
+    )*) => {
+        impl TableSplitPort for TableClient {
+            $(
+                fn $method(
+                    &self,
+                    $( $arg: $port_ty, )*
+                ) -> Result<impl_table_split_client!(@ret $($resp_wire_ty $(=> $resp_port_ty)?)?)> {
+                    let req = table_wire::TableSplitRequest::$req_var {
+                        $( $arg: impl_table_split_client!(@to_wire $mode, $arg), )*
+                    };
+                    impl_table_split_client!(@from_resp self.call_split(&req)? $(, $resp_var, $resp_wire_ty $(=> $resp_port_ty)?)?)
+                }
+            )*
+        }
+    };
+    (@ret) => { () };
+    (@ret $w:ty) => { $w };
+    (@ret $_w:ty => $p:ty) => { $p };
+    (@to_wire val, $a:ident) => { $a };
+    (@to_wire clone, $a:ident) => { $a.clone() };
+    (@to_wire boxed, $a:ident) => { Box::new($a.clone()) };
+    (@to_wire bytes, $a:ident) => { $a.to_vec() };
+    (@to_wire opt_bytes, $a:ident) => { $a.map(<[u8]>::to_vec) };
+    (@to_wire page_u32, $a:ident) => { u32::try_from($a.max(1)).unwrap_or(u32::MAX) };
+    (@from_resp $res:expr) => {
+        match $res {
+            table_wire::TableSplitResponse::Ack => Ok(()),
+            _ => Err(unexpected_resp()),
+        }
+    };
+    (@from_resp $res:expr, $rv:ident, $_w:ty) => {
+        match $res {
+            table_wire::TableSplitResponse::$rv(v) => Ok(v),
+            _ => Err(unexpected_resp()),
+        }
+    };
+    (@from_resp $res:expr, $rv:ident, $_w:ty => $p:ty) => {
+        match $res {
+            table_wire::TableSplitResponse::$rv(v) => Ok(v as $p),
             _ => Err(unexpected_resp()),
         }
     };
 }
-
-impl TableSplitPort for TableClient {
-    fn table_publication(&self, request: &[u8]) -> Result<Vec<u8>> {
-        split_call!(self, table_wire::TableSplitRequest::Publication(request.to_vec()), table_wire::TableSplitResponse::Publication(r) => r)
-    }
-
-    fn find_median_split_key(
-        &self,
-        table_id: TableId,
-        start_pk: &[u8],
-        end_pk: Option<&[u8]>,
-    ) -> Result<Option<Vec<u8>>> {
-        split_call!(self, table_wire::TableSplitRequest::FindMedianSplitKey { table_id, start_pk: start_pk.to_vec(), end_pk: end_pk.map(<[u8]>::to_vec) }, table_wire::TableSplitResponse::MedianSplitKey(k) => k)
-    }
-
-    fn export_range_snapshot(
-        &self,
-        table_id: TableId,
-        start_pk: &[u8],
-        end_pk: Option<&[u8]>,
-    ) -> Result<Vec<u8>> {
-        split_call!(self, table_wire::TableSplitRequest::ExportRangeSnapshot { table_id, start_pk: start_pk.to_vec(), end_pk: end_pk.map(<[u8]>::to_vec) }, table_wire::TableSplitResponse::RangeSnapshot(b) => b)
-    }
-
-    fn export_range_snapshot_page(
-        &self,
-        table_id: TableId,
-        start_pk: &[u8],
-        end_pk: Option<&[u8]>,
-        after_key: Option<&[u8]>,
-        max_page_bytes: usize,
-    ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-        let max_page_bytes = u32::try_from(max_page_bytes.max(1)).unwrap_or(u32::MAX);
-        split_call!(
-            self,
-            table_wire::TableSplitRequest::ExportRangeSnapshotPage {
-                table_id,
-                start_pk: start_pk.to_vec(),
-                end_pk: end_pk.map(<[u8]>::to_vec),
-                after_key: after_key.map(<[u8]>::to_vec),
-                max_page_bytes,
-            },
-            table_wire::TableSplitResponse::RangeSnapshotPage { bytes, next_after_key } => (bytes, next_after_key)
-        )
-    }
-
-    fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
-        split_call!(self, table_wire::TableSplitRequest::ImportRangeSnapshot { bytes: bytes.to_vec(), op_id }, table_wire::TableSplitResponse::ImportedRows(rows) => rows as usize)
-    }
-
-    fn split_gsi(
-        &self,
-        req: &contracts::table::SplitGsiRequest,
-    ) -> Result<contracts::table::SplitGsiReply> {
-        split_call!(self, table_wire::TableSplitRequest::Gsi(req.clone()), table_wire::TableSplitResponse::Gsi(r) => r)
-    }
-
-    fn seal_split_range(&self, req: &contracts::table::SplitSealReq) -> Result<u64> {
-        split_call!(self, table_wire::TableSplitRequest::SealSplitRange(req.clone()), table_wire::TableSplitResponse::SealedEpoch(e) => e)
-    }
-
-    fn purge_fenced_out_split_range(
-        &self,
-        req: &contracts::table::SplitPurgeReq,
-    ) -> Result<contracts::table::SplitPurgePage> {
-        split_call!(self, table_wire::TableSplitRequest::PurgeFencedOutSplitRange(req.clone()), table_wire::TableSplitResponse::PurgedPage(p) => p)
-    }
-
-    fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
-        split_call!(self, table_wire::TableSplitRequest::SyncTableSchema { schema: Box::new(schema.clone()) }, table_wire::TableSplitResponse::Ack => ())
-    }
-
-    fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
-        split_call!(self, table_wire::TableSplitRequest::DropTableSchema { table_id }, table_wire::TableSplitResponse::Ack => ())
-    }
-}
+table_wire::for_each_split_op!(impl_table_split_client);
 
 impl PlatformTableEnsurePort for TableClient {
     fn ensure_platform_tables(

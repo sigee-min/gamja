@@ -86,7 +86,7 @@ impl RpcRoute {
         match route.target {
             DispatchTarget::Block(BlockRoute::Call | BlockRoute::Read) => Self::Block,
             DispatchTarget::Block(BlockRoute::Admin) => Self::BlockAdmin,
-            DispatchTarget::Replication => Self::ReplQuorum,
+            DispatchTarget::Replication(_) => Self::ReplQuorum,
             DispatchTarget::Objects(_) => Self::Objects,
             DispatchTarget::Files(_) => Self::Files,
             DispatchTarget::Catalog => Self::Catalog,
