@@ -627,10 +627,16 @@ fn bounded_binary_payload_regressions() -> Result<()> {
 #[test]
 fn schema_ownership_dlq_prealloc_and_skip_field_contracts() -> Result<()> {
     use contracts::{
+        Ulid,
         auto_rag::{
-            AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, MAX_AUTO_RAG_OBJECT_BYTES,
-            MAX_AUTO_RAG_SOURCE_CHUNKS,
-            codec::{AUTO_RAG_DLQ_RECORD_MAGIC, decode_dlq_record},
+            AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
+            BucketAutoIndexJobRecord, GenerationRetirement, MAX_AUTO_RAG_OBJECT_BYTES,
+            MAX_AUTO_RAG_SOURCE_CHUNKS, PendingGeneration, PolicyBinding, PolicyOwner,
+            RetiringGeneration, SourceOwner,
+            codec::{
+                AUTO_RAG_DLQ_RECORD_MAGIC, decode_bucket_job, decode_dlq_record, decode_policy,
+                encode_bucket_job, encode_policy,
+            },
         },
         binary_serde::{LenWidth, WireConfig, decode_exact, encode_into},
         table::{
@@ -875,6 +881,103 @@ fn schema_ownership_dlq_prealloc_and_skip_field_contracts() -> Result<()> {
         encode_into(&mut bad_buf, &UnregisteredOptionSkip { opt: None }, cfg),
         Err(Error::InvalidArgument(_))
     ));
+
+    // 4) Named-field JobHead and PolicyWire preserve exact binary wire layout and round-trip.
+    let job = BucketAutoIndexJobRecord {
+        bucket: "docs".into(),
+        policy_id: "pol-1".into(),
+        target_table: "rag_tbl".into(),
+        active_generation: 2,
+        active_table_id: TableId(11),
+        owned: true,
+        activated_at: 1_700_000_000_010,
+        active_provider_fingerprint: "fp-a".into(),
+        backfill_cursor_after_key: Some("k/1".into()),
+        backfill_done: false,
+        backfill_indexed: 5,
+        backfill_pending: 2,
+        backfill_failed: 1,
+        pending_generation: Some(PendingGeneration {
+            generation: 3,
+            table_id: TableId(12),
+            provider_fingerprint: "fp-b".into(),
+            cursor_after_key: Some("k/2".into()),
+            indexed: 1,
+            pending: 4,
+            failed: 0,
+        }),
+        retiring_generations: vec![RetiringGeneration {
+            generation: 1,
+            table_id: TableId(10),
+            activated_at: Some(1_700_000_000_000),
+            state: GenerationRetirement::Retiring,
+            owned: true,
+            swapped_at_ms: 1_700_000_000_005,
+            drain_until_ms: 1_700_000_060_005,
+        }],
+        last_reconciled_ms: Some(1_700_000_000_020),
+        updated_at_ms: 1_700_000_000_030,
+    };
+    let job_wire = encode_bucket_job(&job)?;
+    assert_eq!(decode_bucket_job(&job_wire)?, job);
+    // Exact wire-order check: owned (1) + activated_at (u64 BE) precede the 11-byte retiring tail
+    // (Some(activated_at) = 9 B, owned = 1 B, Retiring = 1 B) and 32-byte BLAKE3 seal.
+    let job_payload = &job_wire[10..job_wire.len() - 32];
+    let tail_start = job_payload.len() - 11;
+    assert_eq!(job_payload[tail_start - 9], 1);
+    assert_eq!(
+        &job_payload[tail_start - 8..tail_start],
+        &1_700_000_000_010u64.to_be_bytes()
+    );
+    assert_eq!(job_payload[tail_start], 1);
+    assert_eq!(
+        &job_payload[tail_start + 1..tail_start + 9],
+        &1_700_000_000_000u64.to_be_bytes()
+    );
+    assert_eq!(&job_payload[tail_start + 9..tail_start + 11], &[1, 1]);
+
+    let policy = AutoRagPolicy {
+        policy_id: "pol-1".into(),
+        source_bucket: "docs".into(),
+        prefix_filter: "p/".into(),
+        target_table: "rag_tbl".into(),
+        vector_index_name: Some("vec".into()),
+        sparse_index_name: None,
+        chunk_tokens: 256,
+        chunk_overlap: 32,
+        sparse_bm25: true,
+        provider_dims: Some(384),
+        provider_id: Some("prov-1".into()),
+        include_prefixes: vec!["a/".into()],
+        include_suffixes: vec![".md".into()],
+        max_object_bytes: 1_048_576,
+        enabled: true,
+        created_at_ms: 1_700_000_000_001,
+        updated_at_ms: 1_700_000_000_002,
+        source_owner: Some(SourceOwner {
+            account_id: "acct-1".into(),
+            dataset: 1,
+            revision: 2,
+            owner_generation: 3,
+        }),
+        binding: Some(PolicyBinding {
+            owner: PolicyOwner::User("alice".into()),
+            incarnation: Ulid::parse_strict("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap(),
+            revision: 7,
+        }),
+    };
+    let policy_wire = encode_policy(&policy)?;
+    assert_eq!(decode_policy(&policy_wire)?, policy);
+    // Exact wire-order check: policy tail ends with binding_revision (7u64 BE) after incarnation.
+    let policy_payload = &policy_wire[10..policy_wire.len() - 32];
+    assert_eq!(
+        &policy_payload[policy_payload.len() - 8..],
+        &7u64.to_be_bytes()
+    );
+    assert_eq!(
+        &policy_payload[policy_payload.len() - 8 - 26..policy_payload.len() - 8],
+        b"01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    );
 
     Ok(())
 }

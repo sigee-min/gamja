@@ -31,6 +31,10 @@ const STR_63_MARKER: &str = "\0gamja_str_63";
 /// Output sink shared by byte-emitting encoders (`Vec<u8>`) and zero-allocation sizers (`usize`).
 pub trait WireSink {
     fn append_wire(&mut self, bytes: &[u8]);
+    #[inline]
+    fn push_wire(&mut self, byte: u8) {
+        self.append_wire(&[byte]);
+    }
     fn reserve_wire(&mut self, _additional: usize) {}
 }
 
@@ -38,6 +42,10 @@ impl WireSink for Vec<u8> {
     #[inline]
     fn append_wire(&mut self, bytes: &[u8]) {
         self.extend_from_slice(bytes);
+    }
+    #[inline]
+    fn push_wire(&mut self, byte: u8) {
+        self.push(byte);
     }
     #[inline]
     fn reserve_wire(&mut self, additional: usize) {
@@ -49,6 +57,10 @@ impl WireSink for usize {
     #[inline]
     fn append_wire(&mut self, bytes: &[u8]) {
         *self += bytes.len();
+    }
+    #[inline]
+    fn push_wire(&mut self, _byte: u8) {
+        *self += 1;
     }
 }
 
@@ -177,7 +189,7 @@ pub struct WireConfig {
 
 /// Serde error bridge preserving [`model::Error`] variants without stringifying.
 #[derive(Debug)]
-pub struct WireError(pub Error);
+pub struct WireError(pub Box<Error>);
 
 impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -186,23 +198,30 @@ impl fmt::Display for WireError {
 }
 impl std::error::Error for WireError {}
 impl From<Error> for WireError {
+    #[cold]
+    #[inline(never)]
     fn from(err: Error) -> Self {
-        Self(err)
+        Self(Box::new(err))
     }
 }
 impl ser::Error for WireError {
+    #[cold]
+    #[inline(never)]
     fn custom<T: fmt::Display>(msg: T) -> Self {
-        Self(Error::InvalidArgument(msg.to_string().into()))
+        Self(Box::new(Error::InvalidArgument(msg.to_string().into())))
     }
 }
 impl de::Error for WireError {
+    #[cold]
+    #[inline(never)]
     fn custom<T: fmt::Display>(msg: T) -> Self {
-        Self(Error::Corruption(msg.to_string().into()))
+        Self(Box::new(Error::Corruption(msg.to_string().into())))
     }
 }
 
 type WResult<T> = std::result::Result<T, WireError>;
 
+#[inline]
 pub fn encode_into<S: WireSink, T: Serialize + ?Sized>(
     sink: &mut S,
     value: &T,
@@ -210,7 +229,7 @@ pub fn encode_into<S: WireSink, T: Serialize + ?Sized>(
 ) -> Result<()> {
     value
         .serialize(&mut BinarySerializer { sink, config })
-        .map_err(|e| e.0)
+        .map_err(|e| *e.0)
 }
 
 pub fn encoded_len<T: Serialize + ?Sized>(value: &T, config: WireConfig) -> Result<usize> {
@@ -224,7 +243,7 @@ pub fn decode_exact<'a, T: Deserialize<'a>>(
     config: WireConfig,
 ) -> Result<T> {
     let mut de = BinaryDeserializer::new(input.into(), config);
-    let value = T::deserialize(&mut de).map_err(|e| e.0)?;
+    let value = T::deserialize(&mut de).map_err(|e| *e.0)?;
     de.finish()?;
     Ok(value)
 }
@@ -234,7 +253,7 @@ pub fn decode_prefix<'a, T: Deserialize<'a>>(
     config: WireConfig,
 ) -> Result<T> {
     let mut de = BinaryDeserializer::new(*input, config);
-    let value = T::deserialize(&mut de).map_err(|e| e.0)?;
+    let value = T::deserialize(&mut de).map_err(|e| *e.0)?;
     *input = de.input;
     Ok(value)
 }
@@ -258,13 +277,6 @@ pub struct BinarySerializer<'a, S: WireSink> {
 
 impl<S: WireSink> BinarySerializer<'_, S> {
     #[inline]
-    fn write_int<const N: usize>(&mut self, be: [u8; N], le: [u8; N]) {
-        self.sink.append_wire(match self.config.endian {
-            Endian::Big => &be,
-            Endian::Little => &le,
-        });
-    }
-
     fn write_len(
         &mut self,
         len: usize,
@@ -278,14 +290,22 @@ impl<S: WireSink> BinarySerializer<'_, S> {
             );
         }
         match width {
-            LenWidth::U8 => self.sink.append_wire(&[checked_u8_len(len, field)?]),
+            LenWidth::U8 => self.sink.push_wire(checked_u8_len(len, field)?),
             LenWidth::U16 => {
                 let n = checked_u16_len(len, field)?;
-                self.write_int(n.to_be_bytes(), n.to_le_bytes());
+                let bytes = match self.config.endian {
+                    Endian::Big => n.to_be_bytes(),
+                    Endian::Little => n.to_le_bytes(),
+                };
+                self.sink.append_wire(&bytes);
             }
             LenWidth::U32 => {
                 let n = checked_u32_len(len, field)?;
-                self.write_int(n.to_be_bytes(), n.to_le_bytes());
+                let bytes = match self.config.endian {
+                    Endian::Big => n.to_be_bytes(),
+                    Endian::Little => n.to_le_bytes(),
+                };
+                self.sink.append_wire(&bytes);
             }
         }
         Ok(())
@@ -297,7 +317,11 @@ macro_rules! ser_int {
         $(
             #[inline]
             fn $fn(self, v: $ty) -> WResult<()> {
-                self.write_int(v.to_be_bytes(), v.to_le_bytes());
+                let bytes = match self.config.endian {
+                    Endian::Big => v.to_be_bytes(),
+                    Endian::Little => v.to_le_bytes(),
+                };
+                self.sink.append_wire(&bytes);
                 Ok(())
             }
         )+
@@ -321,17 +345,17 @@ impl<'a, 'b, S: WireSink> ser::Serializer for &'a mut BinarySerializer<'b, S> {
     }
     #[inline]
     fn serialize_bool(self, v: bool) -> WResult<()> {
-        self.sink.append_wire(&[u8::from(v)]);
+        self.sink.push_wire(u8::from(v));
         Ok(())
     }
     #[inline]
     fn serialize_i8(self, v: i8) -> WResult<()> {
-        self.sink.append_wire(&[v as u8]);
+        self.sink.push_wire(v as u8);
         Ok(())
     }
     #[inline]
     fn serialize_u8(self, v: u8) -> WResult<()> {
-        self.sink.append_wire(&[v]);
+        self.sink.push_wire(v);
         Ok(())
     }
     ser_int!(
@@ -361,6 +385,7 @@ impl<'a, 'b, S: WireSink> ser::Serializer for &'a mut BinarySerializer<'b, S> {
     fn serialize_char(self, v: char) -> WResult<()> {
         self.serialize_u32(v as u32)
     }
+    #[inline]
     fn serialize_str(self, v: &str) -> WResult<()> {
         self.write_len(
             v.len(),
@@ -371,6 +396,7 @@ impl<'a, 'b, S: WireSink> ser::Serializer for &'a mut BinarySerializer<'b, S> {
         self.sink.append_wire(v.as_bytes());
         Ok(())
     }
+    #[inline]
     fn serialize_bytes(self, v: &[u8]) -> WResult<()> {
         self.write_len(v.len(), self.config.seq_len, self.config.max_bytes, "bytes")?;
         self.sink.append_wire(v);
@@ -378,12 +404,12 @@ impl<'a, 'b, S: WireSink> ser::Serializer for &'a mut BinarySerializer<'b, S> {
     }
     #[inline]
     fn serialize_none(self) -> WResult<()> {
-        self.sink.append_wire(&[0]);
+        self.sink.push_wire(0);
         Ok(())
     }
     #[inline]
     fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> WResult<()> {
-        self.sink.append_wire(&[1]);
+        self.sink.push_wire(1);
         value.serialize(self)
     }
     #[inline]
@@ -398,7 +424,7 @@ impl<'a, 'b, S: WireSink> ser::Serializer for &'a mut BinarySerializer<'b, S> {
     fn serialize_unit_variant(self, _: &'static str, idx: u32, _: &'static str) -> WResult<()> {
         let tag = u8::try_from(idx)
             .map_err(|_| Error::InvalidArgument("enum variant tag exceeds u8".into()))?;
-        self.sink.append_wire(&[tag]);
+        self.sink.push_wire(tag);
         Ok(())
     }
     #[inline]
@@ -424,6 +450,7 @@ impl<'a, 'b, S: WireSink> ser::Serializer for &'a mut BinarySerializer<'b, S> {
         self.serialize_unit_variant(n, idx, var)?;
         v.serialize(self)
     }
+    #[inline]
     fn serialize_seq(self, len: Option<usize>) -> WResult<Self> {
         let len = len.ok_or_else(|| Error::InvalidArgument("sequence length required".into()))?;
         self.write_len(
@@ -453,6 +480,7 @@ impl<'a, 'b, S: WireSink> ser::Serializer for &'a mut BinarySerializer<'b, S> {
         self.serialize_unit_variant(n, idx, var)?;
         Ok(self)
     }
+    #[inline]
     fn serialize_map(self, len: Option<usize>) -> WResult<Self> {
         let len = len.ok_or_else(|| Error::InvalidArgument("map length required".into()))?;
         self.write_len(len, self.config.seq_len, self.config.max_seq_len, "map")?;
@@ -589,7 +617,7 @@ macro_rules! impl_ser_struct {
                 #[inline]
                 fn skip_field(&mut self, key: &'static str) -> WResult<()> {
                     if is_positional_option_skip_field(self.name, key) {
-                        self.ser.sink.append_wire(&[0]);
+                        self.ser.sink.push_wire(0);
                         Ok(())
                     } else {
                         Err(Error::InvalidArgument(
