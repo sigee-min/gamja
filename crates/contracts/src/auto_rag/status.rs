@@ -24,7 +24,7 @@ pub struct AutoRagStats {
     pub last_sync_ms: u64,
     #[serde(
         default,
-        skip_serializing_if = "Option::is_none",
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable",
         with = "crate::binary_serde::opt_str_u32"
     )]
     pub last_error: Option<String>,
@@ -37,7 +37,10 @@ pub struct DocChunkIndexRecord {
     pub policy_id: String,
     pub bucket: String,
     pub object_key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub source_etag: Option<String>,
     #[serde(default)]
     pub source_chunk_hashes: Vec<String>,
@@ -196,20 +199,26 @@ pub struct AutoRagObjectEvent {
     pub kind: AutoRagEventKind,
     pub bucket: String,
     pub object_key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub etag: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub content_type: Option<String>,
     pub timestamp_ms: u64,
     #[serde(
         default,
-        skip_serializing_if = "Option::is_none",
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable",
         with = "crate::binary_serde::opt_raw_bytes"
     )]
     pub payload: Option<Vec<u8>>,
     #[serde(
         default,
-        skip_serializing_if = "Option::is_none",
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable",
         with = "opt_source_chunks_bin"
     )]
     pub source_chunks: Option<Vec<Vec<u8>>>,

@@ -20,7 +20,38 @@ use serde::{
         SerializeTupleStruct, SerializeTupleVariant,
     },
 };
-use std::{collections::HashSet, fmt};
+use std::{cell::Cell, collections::HashSet, fmt};
+
+thread_local! {
+    static IN_BINARY_ENCODE: Cell<usize> = const { Cell::new(0) };
+}
+
+struct BinaryEncodeGuard;
+
+impl BinaryEncodeGuard {
+    #[inline]
+    fn enter() -> Self {
+        IN_BINARY_ENCODE.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+
+impl Drop for BinaryEncodeGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IN_BINARY_ENCODE.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+/// Serde `skip_serializing_if` predicate for positional `Option<T>` fields.
+///
+/// Omits `None` in human-readable formats (such as JSON) while preserving the
+/// explicit `0u8` (`None`) tag during [`encode_into`] so [`BinarySerializer`]
+/// rejects any unregistered `skip_serializing_if` universally.
+#[inline]
+pub fn skip_none_in_human_readable<T>(value: &Option<T>) -> bool {
+    value.is_none() && IN_BINARY_ENCODE.with(|depth| depth.get() == 0)
+}
 
 const MAX_PREALLOC: usize = 1024;
 const U8_SEQ_MARKER: &str = "\0gamja_u8_seq";
@@ -227,6 +258,7 @@ pub fn encode_into<S: WireSink, T: Serialize + ?Sized>(
     value: &T,
     config: WireConfig,
 ) -> Result<()> {
+    let _guard = BinaryEncodeGuard::enter();
     value
         .serialize(&mut BinarySerializer { sink, config })
         .map_err(|e| *e.0)
@@ -544,63 +576,6 @@ impl<S: WireSink> SerializeMap for &mut BinarySerializer<'_, S> {
     }
 }
 
-/// Canonical DTO fields with `skip_serializing_if = "Option::is_none"` for JSON
-/// whose positional binary wire layout requires a `0u8` (`None`) tag.
-#[inline]
-fn is_positional_option_skip_field(struct_name: &'static str, field: &'static str) -> bool {
-    matches!(
-        (struct_name, field),
-        ("TableBranchContext", "branch_name" | "as_of_ms")
-            | ("Reservation", "commit_before_ms")
-            | ("StreamGeneration", "closure_seq")
-            | ("AutoRagJobRecord", "error")
-            | ("AutoRagDocumentRecord", "source_etag")
-            | (
-                "AutoRagObjectEvent",
-                "etag" | "content_type" | "payload" | "source_chunks"
-            )
-            | ("ReconcileReport", "brake_triggered")
-            | ("ReplicationStatus", "last_reconcile")
-            | ("ElasticMemoryStats", "rss_bytes")
-            | ("DeviceTelemetry", "path" | "error")
-            | ("HeartbeatQuorum", "group_id")
-            | ("AgentStatus", "replication" | "metrics_addr" | "table")
-            | (
-                "AgentRecord",
-                "metrics_addr"
-                    | "last_status"
-                    | "zone"
-                    | "media_class"
-                    | "tier_role"
-                    | "primary_affinity"
-            )
-            | ("ReplicaGroupRecord", "erasure")
-            | (
-                "HeartbeatRequest",
-                "zone" | "media_class" | "tier_role" | "primary_affinity"
-            )
-            | ("HeartbeatResponse", "desired_state")
-            | ("ClusterMapEpoch", "decision_group")
-            | (
-                "NodeDescriptor",
-                "metrics_addr"
-                    | "zone"
-                    | "media_class"
-                    | "tier_role"
-                    | "primary_affinity"
-                    | "group_id"
-            )
-            | (
-                "HeartbeatItem",
-                "descriptor" | "quorum" | "reconcile_report"
-            )
-            | (
-                "TreeNodeAssignment",
-                "parent_node_id" | "fallback_parent_node_id"
-            )
-    )
-}
-
 pub struct StructSerializer<'a, 'b, S: WireSink> {
     ser: &'a mut BinarySerializer<'b, S>,
     name: &'static str,
@@ -616,19 +591,14 @@ macro_rules! impl_ser_struct {
                 fn serialize_field<T: ?Sized + Serialize>(&mut self, _: &'static str, v: &T) -> WResult<()> { v.serialize(&mut *self.ser) }
                 #[inline]
                 fn skip_field(&mut self, key: &'static str) -> WResult<()> {
-                    if is_positional_option_skip_field(self.name, key) {
-                        self.ser.sink.push_wire(0);
-                        Ok(())
-                    } else {
-                        Err(Error::InvalidArgument(
-                            format!(
-                                "unsupported skip_serializing_if field {}.{} in positional binary codec",
-                                self.name, key
-                            )
-                            .into(),
+                    Err(Error::InvalidArgument(
+                        format!(
+                            "unsupported skip_serializing_if field {}.{} in positional binary codec",
+                            self.name, key
                         )
-                        .into())
-                    }
+                        .into(),
+                    )
+                    .into())
                 }
                 #[inline]
                 fn end(self) -> WResult<()> { Ok(()) }

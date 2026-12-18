@@ -69,22 +69,40 @@ pub struct AgentRecord {
     pub node_id: String,
     pub rack: String,
     pub rpc_addr: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub metrics_addr: Option<String>,
     pub role: ReplicaRole,
     pub node_state: NodeState,
     pub last_heartbeat_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub last_status: Option<AgentStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub zone: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub media_class: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub tier_role: Option<String>,
     #[serde(with = "crate::binary_serde::canonical_map_u16")]
     pub labels: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub primary_affinity: Option<u8>,
 }
 
@@ -123,7 +141,7 @@ pub struct ReplicaGroupRecord {
     pub members: Vec<ReplicaId>,
     #[serde(
         default,
-        skip_serializing_if = "Option::is_none",
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable",
         with = "opt_erasure_bin"
     )]
     pub erasure: Option<ErasureScheme>,
@@ -331,7 +349,10 @@ pub struct ClusterMapEpoch {
     pub revision: u64,
     pub min_term: u64,
     /// Immutable controller binding, independent of leader or group availability.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub decision_group: Option<ReplicaGroupId>,
     #[serde(default)]
     pub agents: Vec<AgentRecord>,

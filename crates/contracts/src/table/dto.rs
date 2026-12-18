@@ -597,8 +597,14 @@ pub struct PollCdcResp {
 /// Optional branch & point-in-time selector wrapping a table RPC request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableBranchContext {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub branch_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub as_of_ms: Option<u64>,
 }

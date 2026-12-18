@@ -629,13 +629,13 @@ fn schema_ownership_dlq_prealloc_and_skip_field_contracts() -> Result<()> {
     use contracts::{
         Ulid,
         auto_rag::{
-            AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
+            AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, AutoRagStats,
             BucketAutoIndexJobRecord, GenerationRetirement, MAX_AUTO_RAG_OBJECT_BYTES,
             MAX_AUTO_RAG_SOURCE_CHUNKS, PendingGeneration, PolicyBinding, PolicyOwner,
             RetiringGeneration, SourceOwner,
             codec::{
                 AUTO_RAG_DLQ_RECORD_MAGIC, decode_bucket_job, decode_dlq_record, decode_policy,
-                encode_bucket_job, encode_policy,
+                decode_stats, encode_bucket_job, encode_policy, encode_stats,
             },
         },
         binary_serde::{LenWidth, WireConfig, decode_exact, encode_into},
@@ -843,8 +843,9 @@ fn schema_ownership_dlq_prealloc_and_skip_field_contracts() -> Result<()> {
         Err(Error::Corruption(_))
     ));
 
-    // 3) BinarySerializer::skip_field writes positional None tag only for registered Option
-    //    skip_serializing_if fields and fails closed otherwise.
+    // 3) Positional Option fields using skip_none_in_human_readable emit the 0u8 None tag on
+    //    binary wire while omitting None in JSON; BinarySerializer::skip_field rejects any other
+    //    skip_serializing_if universally.
     let stream_gen = StreamGeneration {
         label_ms: 1000,
         view_type: StreamViewType::NewImage,
@@ -859,6 +860,44 @@ fn schema_ownership_dlq_prealloc_and_skip_field_contracts() -> Result<()> {
         decode_exact::<StreamGeneration>(gen_buf.as_slice(), cfg)?,
         stream_gen
     );
+    let gen_json = serde_json::to_value(&stream_gen).unwrap();
+    assert!(
+        gen_json.get("closure_seq").is_none(),
+        "JSON must omit None closure_seq: {gen_json}"
+    );
+
+    let stats_none = AutoRagStats {
+        policy_id: "pol-1".into(),
+        indexed_objects: 10,
+        indexed_chunks: 40,
+        skipped_unchanged_chunks: 3,
+        deleted_objects: 1,
+        failed_events: 0,
+        dlq_count: 0,
+        last_sync_ms: 1_700_000_000_000,
+        last_error: None,
+    };
+    let stats_none_wire = encode_stats(&stats_none)?;
+    assert_eq!(decode_stats(&stats_none_wire)?, stats_none);
+    // Sealed frame ends with 1-byte None tag (0u8) before the 32-byte BLAKE3 seal.
+    assert_eq!(stats_none_wire[stats_none_wire.len() - 33], 0);
+    let stats_none_json = serde_json::to_value(&stats_none).unwrap();
+    assert!(
+        stats_none_json.get("last_error").is_none(),
+        "JSON must omit None last_error: {stats_none_json}"
+    );
+
+    let stats_some = AutoRagStats {
+        last_error: Some("boom".into()),
+        ..stats_none
+    };
+    let stats_some_wire = encode_stats(&stats_some)?;
+    assert_eq!(decode_stats(&stats_some_wire)?, stats_some);
+    // Sealed frame ends with Some tag (1u8) + u32 BE len (4) + "boom" before the 32-byte seal.
+    let some_tail = &stats_some_wire[stats_some_wire.len() - 32 - 9..stats_some_wire.len() - 32];
+    assert_eq!(some_tail, &[1, 0, 0, 0, 4, b'b', b'o', b'o', b'm']);
+    let stats_some_json = serde_json::to_value(&stats_some).unwrap();
+    assert_eq!(stats_some_json["last_error"], "boom");
 
     #[derive(Serialize)]
     struct NonOptionSkip {

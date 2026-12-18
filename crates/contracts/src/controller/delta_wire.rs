@@ -129,19 +129,37 @@ pub struct NodeDescriptor {
     #[serde(default)]
     pub rack: String,
     pub rpc_addr: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub metrics_addr: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub zone: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub media_class: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub tier_role: Option<String>,
     #[serde(default, with = "crate::binary_serde::canonical_map_u16")]
     pub labels: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub primary_affinity: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub group_id: Option<crate::replication::ReplicaGroupId>,
     #[serde(default)]
     pub version: String,
@@ -217,7 +235,10 @@ impl HeartbeatQuorum {
 pub struct HeartbeatItem {
     pub replica_id: ReplicaId,
     pub descriptor_hash: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub descriptor: Option<NodeDescriptor>,
     pub node_state: NodeState,
     pub role: ReplicaRole,
@@ -239,9 +260,15 @@ pub struct HeartbeatItem {
     pub activity_journal_waiters: u32,
     #[serde(default)]
     pub s3_fifo_hits_total: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub quorum: Option<HeartbeatQuorum>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub reconcile_report: Option<ReconcileReport>,
 }
 

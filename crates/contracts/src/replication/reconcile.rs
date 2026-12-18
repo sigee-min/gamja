@@ -142,7 +142,7 @@ pub struct ReconcileReport {
     pub bytes_repaired: u64,
     #[serde(
         default,
-        skip_serializing_if = "Option::is_none",
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable",
         with = "opt_brake_bin"
     )]
     pub brake_triggered: Option<BrakeReason>,
@@ -250,7 +250,10 @@ pub struct ReplicationStatus {
     pub local_shards: u64,
     pub local_shard_bytes: u64,
     pub stripe_manifests: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub last_reconcile: Option<ReconcileReport>,
     #[serde(default)]
     pub auto_seal: AutoSealStats,

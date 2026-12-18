@@ -52,7 +52,10 @@ pub struct StreamGeneration {
     pub view_type: StreamViewType,
     pub enabled: bool,
     pub activation_seq: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub closure_seq: Option<u64>,
 }
 

@@ -720,7 +720,10 @@ pub struct Reservation {
     pub digest: [u8; 32],
     pub attempt: u64,
     /// Immutable across retries. Independent of lock leases and replay retention.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::binary_serde::skip_none_in_human_readable"
+    )]
     pub commit_before_ms: Option<u64>,
     /// Strictly increasing. Duplicate or noncanonical identities are invalid.
     pub participants: Vec<Participant>,
