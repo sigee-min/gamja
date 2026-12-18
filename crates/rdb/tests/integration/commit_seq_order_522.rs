@@ -256,6 +256,7 @@ struct TestCluster {
     dir: tempfile::TempDir,
     shard_paths: Vec<PathBuf>,
     cat_path: PathBuf,
+    config: RdbConfig,
     stores: Vec<Arc<Store>>,
     _cat_store: Arc<Store>,
     router: Arc<K4BarrierRouter>,
@@ -277,12 +278,19 @@ impl TestCluster {
         let cat_path = dir.path().join("catalog.img");
         let slab = Arc::new(MemSlab::default());
         let cat_slab = Arc::new(MemSlab::default());
-        let (stores, cat_store, router, engine) =
-            Self::open_inner(&shard_paths, &cat_path, true, &slab, &cat_slab, config);
+        let (stores, cat_store, router, engine) = Self::open_inner(
+            &shard_paths,
+            &cat_path,
+            true,
+            &slab,
+            &cat_slab,
+            config.clone(),
+        );
         Self {
             dir,
             shard_paths,
             cat_path,
+            config,
             stores,
             _cat_store: cat_store,
             router,
@@ -349,6 +357,7 @@ impl TestCluster {
             dir,
             shard_paths,
             cat_path,
+            config,
             stores,
             _cat_store,
             router,
@@ -366,12 +375,13 @@ impl TestCluster {
             false,
             &slab,
             &cat_slab,
-            RdbConfig::default(),
+            config.clone(),
         );
         Self {
             dir,
             shard_paths,
             cat_path,
+            config,
             stores,
             _cat_store: cat_store,
             router,
@@ -906,5 +916,474 @@ mod branch_port {
         ] {
             assert!(snap.scan_prefix(p, None, 1).unwrap().entries.is_empty());
         }
+    }
+
+    struct RestoreFixture {
+        restore_req: MergeBranchReq,
+        safety_generation: u64,
+        expected: Vec<(i32, String)>,
+        expected_codes: Vec<(i32, String, String)>,
+    }
+
+    fn branch_req(name: &str) -> CreateBranchReq {
+        CreateBranchReq {
+            branch_id: BranchId::parse(name).unwrap(),
+            scope: BranchScope::Database("postgres".into()),
+            parent_branch: None,
+            owner: None,
+            as_of: None,
+        }
+    }
+
+    /// Seeds `total_rows` rows where `boundary_id` has retained history on both
+    /// sides of `rdb/restore-base`, and every row `1..=total_rows` (including the
+    /// final sentinel row) is mutated after the base so restore must touch all of them.
+    async fn seed_restore_fixture(
+        c: &TestCluster,
+        total_rows: i32,
+        boundary_id: i32,
+        pad_len: usize,
+        with_unique: bool,
+    ) -> RestoreFixture {
+        let main = sess("postgres");
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        let pad = "x".repeat(pad_len);
+        if with_unique {
+            sql(
+                c,
+                "postgres",
+                "CREATE TABLE docs (id INT PRIMARY KEY, code TEXT UNIQUE, val TEXT)",
+            )
+            .await;
+            let values = (1..=total_rows)
+                .map(|id| format!("({id}, 'c0-{id:03}', 'v0-{id:03}-{pad}')"))
+                .collect::<Vec<_>>()
+                .join(",");
+            sql(c, "postgres", &format!("INSERT INTO docs VALUES {values}")).await;
+        } else {
+            sql(
+                c,
+                "postgres",
+                "CREATE TABLE docs (id INT PRIMARY KEY, val TEXT)",
+            )
+            .await;
+            let values = (1..=total_rows)
+                .map(|id| format!("({id}, 'v0-{id:03}-{pad}')"))
+                .collect::<Vec<_>>()
+                .join(",");
+            sql(c, "postgres", &format!("INSERT INTO docs VALUES {values}")).await;
+        }
+
+        // Pin history before updating `boundary_id` so `boundary_id` retains a
+        // history entry at or before `rdb/restore-base`.
+        port.create_branch(&branch_req("rdb/pin-early")).unwrap();
+        if with_unique {
+            sql(
+                c,
+                "postgres",
+                &format!(
+                    "UPDATE docs SET code='cbase-{boundary_id:03}', val='base-{boundary_id:03}-{pad}' WHERE id={boundary_id}"
+                ),
+            )
+            .await;
+        } else {
+            sql(
+                c,
+                "postgres",
+                &format!(
+                    "UPDATE docs SET val='base-{boundary_id:03}-{pad}' WHERE id={boundary_id}"
+                ),
+            )
+            .await;
+        }
+
+        let restore_base = port.create_branch(&branch_req("rdb/restore-base")).unwrap();
+
+        // Mutate every row after `rdb/restore-base` so `boundary_id` has history
+        // on both sides of `base_generation` and all rows are eligible for restore.
+        if with_unique {
+            // Two-step shift so unique codes rotate across the page boundary without
+            // colliding mid-statement, forcing unique-index transfer during restore.
+            sql(c, "postgres", "UPDATE docs SET code = 'tmp-' || code").await;
+            for id in 1..=total_rows {
+                let next_id = if id == total_rows { 1 } else { id + 1 };
+                let target_code = if next_id == boundary_id {
+                    format!("cbase-{next_id:03}")
+                } else {
+                    format!("c0-{next_id:03}")
+                };
+                sql(
+                    c,
+                    "postgres",
+                    &format!(
+                        "UPDATE docs SET code='{target_code}', val='after-{id:03}-{pad}' WHERE id={id}"
+                    ),
+                )
+                .await;
+            }
+        } else {
+            for id in 1..=total_rows {
+                sql(
+                    c,
+                    "postgres",
+                    &format!("UPDATE docs SET val='after-{id:03}-{pad}' WHERE id={id}"),
+                )
+                .await;
+            }
+        }
+
+        let safety = port.create_branch(&branch_req("rdb/safety")).unwrap();
+        let expected = (1..=total_rows)
+            .map(|id| {
+                let val = if id == boundary_id {
+                    format!("base-{id:03}-{pad}")
+                } else {
+                    format!("v0-{id:03}-{pad}")
+                };
+                (id, val)
+            })
+            .collect();
+        let expected_codes = (1..=total_rows)
+            .map(|id| {
+                let (code, val) = if id == boundary_id {
+                    (format!("cbase-{id:03}"), format!("base-{id:03}-{pad}"))
+                } else {
+                    (format!("c0-{id:03}"), format!("v0-{id:03}-{pad}"))
+                };
+                (id, code, val)
+            })
+            .collect();
+        RestoreFixture {
+            restore_req: MergeBranchReq {
+                source_branch: restore_base.branch_id,
+                target_branch: BranchId::main(),
+                strategy: MergeStrategy::PreferBranch,
+                merge_id: Some("restore-page-boundary".into()),
+            },
+            safety_generation: safety.base_generation,
+            expected,
+            expected_codes,
+        }
+    }
+
+    async fn read_docs(c: &TestCluster) -> Vec<(i32, String)> {
+        let res = c
+            .engine
+            .execute_statement(
+                &sess("postgres"),
+                "SELECT id, val FROM docs ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap();
+        res.rows
+            .into_iter()
+            .map(|row| match (row.values.first(), row.values.get(1)) {
+                (Some(RdbValue::Int4(id)), Some(RdbValue::Text(val))) => (*id, val.clone()),
+                other => panic!("unexpected docs row: {other:?}"),
+            })
+            .collect()
+    }
+
+    async fn read_docs_with_codes(c: &TestCluster) -> Vec<(i32, String, String)> {
+        let res = c
+            .engine
+            .execute_statement(
+                &sess("postgres"),
+                "SELECT id, code, val FROM docs ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap();
+        res.rows
+            .into_iter()
+            .map(
+                |row| match (row.values.first(), row.values.get(1), row.values.get(2)) {
+                    (
+                        Some(RdbValue::Int4(id)),
+                        Some(RdbValue::Text(code)),
+                        Some(RdbValue::Text(val)),
+                    ) => (*id, code.clone(), val.clone()),
+                    other => panic!("unexpected docs row: {other:?}"),
+                },
+            )
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn restore_keeps_first_unconsumed_row_across_row_page_boundary_uninterrupted_and_reopen()
+    {
+        let total = RdbBranchAdapter::MERGE_PAGE_ROWS as i32 + 2;
+        let boundary = RdbBranchAdapter::MERGE_PAGE_ROWS as i32 + 1;
+
+        // 1. Uninterrupted restore across the 32-row page boundary.
+        let c = TestCluster::new();
+        let fx = seed_restore_fixture(&c, total, boundary, 8, false).await;
+        let durability = c.router.durability_for(&c.store_for_db("postgres"));
+        durability.reset_metrics();
+        let main = sess("postgres");
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        let report = port
+            .merge_pass(
+                &fx.restore_req,
+                MergePass::Restore {
+                    safety_generation: fx.safety_generation,
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(report.applied, total as u64);
+        assert_eq!(report.skipped, 0);
+        assert!(report.conflicts.is_empty());
+        assert_eq!(durability.published_scopes().len(), 2);
+        assert_eq!(read_docs(&c).await, fx.expected);
+        // Replaying the completed merge_id must be idempotent with no duplicate work.
+        assert_eq!(
+            port.merge_pass(
+                &fx.restore_req,
+                MergePass::Restore {
+                    safety_generation: fx.safety_generation,
+                },
+                || Ok(()),
+            )
+            .unwrap(),
+            report
+        );
+
+        // 2. Stop after the first committed page, reopen from disk, and resume.
+        let c = TestCluster::new();
+        let fx = seed_restore_fixture(&c, total, boundary, 8, false).await;
+        let durability = c.router.durability_for(&c.store_for_db("postgres"));
+        durability.reset_metrics();
+        // Allow page 1 to commit durably, then fail page 2 before commit.
+        durability.reject_after.store(2, Ordering::SeqCst);
+        let main = sess("postgres");
+        let err = RdbBranchAdapter::new(&c.engine, &main)
+            .merge_pass(
+                &fx.restore_req,
+                MergePass::Restore {
+                    safety_generation: fx.safety_generation,
+                },
+                || Ok(()),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("injected durability failure"));
+        assert_eq!(durability.published_scopes().len(), 1);
+        assert_eq!(
+            query_single_text(
+                &c.engine,
+                &main,
+                &format!("SELECT val FROM docs WHERE id={boundary}")
+            )
+            .await,
+            format!("after-{boundary:03}-xxxxxxxx")
+        );
+
+        let c = c.restart();
+        let durability = c.router.durability_for(&c.store_for_db("postgres"));
+        durability.reset_metrics();
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        let resumed = port
+            .merge_pass(
+                &fx.restore_req,
+                MergePass::Restore {
+                    safety_generation: fx.safety_generation,
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(resumed.applied, total as u64);
+        assert_eq!(resumed.skipped, 0);
+        assert!(resumed.conflicts.is_empty());
+        assert_eq!(durability.published_scopes().len(), 1);
+        assert_eq!(read_docs(&c).await, fx.expected);
+        assert_eq!(
+            port.merge_pass(
+                &fx.restore_req,
+                MergePass::Restore {
+                    safety_generation: fx.safety_generation,
+                },
+                || Ok(()),
+            )
+            .unwrap(),
+            resumed
+        );
+    }
+
+    async fn read_docs_by_id(c: &TestCluster, total_rows: i32) -> Vec<(i32, String)> {
+        let main = sess("postgres");
+        let mut out = Vec::with_capacity(total_rows as usize);
+        for id in 1..=total_rows {
+            let val = query_single_text(
+                &c.engine,
+                &main,
+                &format!("SELECT val FROM docs WHERE id={id}"),
+            )
+            .await;
+            out.push((id, val));
+        }
+        let extra = c
+            .engine
+            .execute_statement(
+                &main,
+                &format!("SELECT id FROM docs WHERE id > {total_rows}"),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(extra.rows.is_empty());
+        out
+    }
+
+    #[tokio::test]
+    async fn restore_keeps_first_unconsumed_row_across_byte_budget_boundary() {
+        // Fit 3 rows per page under `max_query_bytes`, so row 4 (with pre- and
+        // post-base history) trips the byte budget well below `MERGE_PAGE_ROWS`.
+        let config = RdbConfig {
+            max_query_bytes: 900,
+            ..RdbConfig::default()
+        };
+        let (total, boundary, pad_len) = (5, 4, 220);
+
+        // Uninterrupted byte-budget restore.
+        let c = TestCluster::with_config(config.clone());
+        let fx = seed_restore_fixture(&c, total, boundary, pad_len, false).await;
+        let durability = c.router.durability_for(&c.store_for_db("postgres"));
+        durability.reset_metrics();
+        let main = sess("postgres");
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        let report = port
+            .merge_pass(
+                &fx.restore_req,
+                MergePass::Restore {
+                    safety_generation: fx.safety_generation,
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(report.applied, total as u64);
+        assert_eq!(report.skipped, 0);
+        assert!(report.conflicts.is_empty());
+        assert_eq!(durability.published_scopes().len(), 2);
+        assert_eq!(read_docs_by_id(&c, total).await, fx.expected);
+
+        // Stop after page 1, reopen with the same byte budget, and resume.
+        let c = TestCluster::with_config(config);
+        let fx = seed_restore_fixture(&c, total, boundary, pad_len, false).await;
+        let durability = c.router.durability_for(&c.store_for_db("postgres"));
+        durability.reset_metrics();
+        durability.reject_after.store(2, Ordering::SeqCst);
+        assert!(
+            RdbBranchAdapter::new(&c.engine, &main)
+                .merge_pass(
+                    &fx.restore_req,
+                    MergePass::Restore {
+                        safety_generation: fx.safety_generation,
+                    },
+                    || Ok(()),
+                )
+                .is_err()
+        );
+        assert_eq!(durability.published_scopes().len(), 1);
+
+        let c = c.restart();
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        let resumed = port
+            .merge_pass(
+                &fx.restore_req,
+                MergePass::Restore {
+                    safety_generation: fx.safety_generation,
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(resumed.applied, total as u64);
+        assert_eq!(resumed.skipped, 0);
+        assert!(resumed.conflicts.is_empty());
+        assert_eq!(read_docs_by_id(&c, total).await, fx.expected);
+    }
+
+    #[tokio::test]
+    async fn restore_unique_index_and_safety_cut_across_page_boundary() {
+        let total = RdbBranchAdapter::MERGE_PAGE_ROWS as i32 + 2;
+        let boundary = RdbBranchAdapter::MERGE_PAGE_ROWS as i32 + 1;
+        let main = sess("postgres");
+
+        // 1. Unique-index Release + Claim phases across page boundary with stop + reopen.
+        let c = TestCluster::new();
+        let fx = seed_restore_fixture(&c, total, boundary, 8, true).await;
+        let durability = c.router.durability_for(&c.store_for_db("postgres"));
+        durability.reset_metrics();
+        durability.reject_after.store(2, Ordering::SeqCst);
+        assert!(
+            RdbBranchAdapter::new(&c.engine, &main)
+                .merge_pass(
+                    &fx.restore_req,
+                    MergePass::Restore {
+                        safety_generation: fx.safety_generation,
+                    },
+                    || Ok(()),
+                )
+                .is_err()
+        );
+        assert_eq!(durability.published_scopes().len(), 1);
+
+        let c = c.restart();
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        let resumed = port
+            .merge_pass(
+                &fx.restore_req,
+                MergePass::Restore {
+                    safety_generation: fx.safety_generation,
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(resumed.applied, total as u64);
+        assert_eq!(resumed.skipped, 0);
+        assert!(resumed.conflicts.is_empty());
+        assert_eq!(read_docs_with_codes(&c).await, fx.expected_codes);
+        // Verify unique index lookup on the boundary row returns the restored row.
+        assert_eq!(
+            query_single_text(
+                &c.engine,
+                &main,
+                &format!("SELECT val FROM docs WHERE code='cbase-{boundary:03}'")
+            )
+            .await,
+            format!("base-{boundary:03}-xxxxxxxx")
+        );
+
+        // 2. Safety-cut rejection when a row changes after `safety_generation`.
+        let c = TestCluster::new();
+        let fx = seed_restore_fixture(&c, total, boundary, 8, false).await;
+        sql(
+            &c,
+            "postgres",
+            &format!("UPDATE docs SET val='post-safety' WHERE id={boundary}"),
+        )
+        .await;
+        let err = RdbBranchAdapter::new(&c.engine, &main)
+            .merge_pass(
+                &fx.restore_req,
+                MergePass::Restore {
+                    safety_generation: fx.safety_generation,
+                },
+                || Ok(()),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("SQL row changed after safety cut"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            query_single_text(
+                &c.engine,
+                &main,
+                &format!("SELECT val FROM docs WHERE id={boundary}")
+            )
+            .await,
+            "post-safety"
+        );
     }
 }

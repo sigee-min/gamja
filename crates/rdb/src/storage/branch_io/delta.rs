@@ -153,7 +153,7 @@ impl DeltaCut {
         let db_len = db_row_prefix(0).len();
         let max_bytes = adapter.engine.config.max_query_bytes;
         let initial_images = images.as_ref().map_or(0, |v| v.len());
-        let mut last = after.map(ToOwned::to_owned);
+        let mut last_consumed = None;
         let (mut rows, mut bytes) = (0usize, 0usize);
         visit_raw_ordered(
             &self.snap,
@@ -166,7 +166,6 @@ impl DeltaCut {
                 let (raw, val, next) = if self.restore_cut.is_some() {
                     let (raw, seq) = keys::decode_branch_hist_key(key)?;
                     if seq <= self.meta.base_generation {
-                        last = Some(key.to_vec());
                         return Ok(true);
                     }
                     if self.original.is_none()
@@ -204,7 +203,7 @@ impl DeltaCut {
                             ));
                         }
                         if conflicts.is_none() {
-                            delta.next_cursor = last.clone();
+                            delta.next_cursor = last_consumed.clone();
                             return Ok(false);
                         }
                         if !delta.entries.is_empty() {
@@ -236,7 +235,7 @@ impl DeltaCut {
                         }
                     }
                 }
-                last = Some(next.clone());
+                last_consumed = Some(next.clone());
                 *cur = Some(next);
                 Ok(true)
             },
