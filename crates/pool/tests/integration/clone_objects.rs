@@ -1,20 +1,8 @@
-use crate::support::read_object;
+use crate::support::{pattern_bytes, raw_store, read_object, run_online_gc};
 use contracts::ObjectService;
 use model::*;
 use pool::Pool;
 use std::io::Cursor;
-
-fn bytes(size: usize) -> Vec<u8> {
-    let mut seed = 17u64;
-    (0..size)
-        .map(|_| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed as u8
-        })
-        .collect()
-}
 
 fn receipt(object: &ObjectInfo) -> &PreparedReceipt {
     let ObjectReference::Blob(r) = &object.reference else {
@@ -45,35 +33,15 @@ fn pin_store_headroom(store: &volume::Store, headroom_bytes: usize) -> volume::b
         if avail <= headroom_bytes {
             break;
         }
-        let step = avail - headroom_bytes;
-        if lease.resize(lease.bytes() + step).is_err() {
-            let mut delta = step / 2;
-            while delta > 0 {
-                if lease.resize(lease.bytes() + delta).is_ok() {
-                    break;
-                }
-                delta /= 2;
-            }
-            if delta == 0 {
-                break;
-            }
+        let mut step = avail - headroom_bytes;
+        while step > 0 && lease.resize(lease.bytes() + step).is_err() {
+            step /= 2;
+        }
+        if step == 0 {
+            break;
         }
     }
     lease
-}
-
-fn manifest_content_ids(
-    blob: &pool::blob::NativeBlob,
-    receipt: &PreparedReceipt,
-) -> Vec<contracts::slab::ContentId> {
-    let mut cursor = blob.manifest(receipt).unwrap();
-    let mut ids = Vec::new();
-    while let Some((_, ptr)) = cursor.next_extent().unwrap() {
-        if let Some(ptr) = ptr {
-            ids.push(ptr.content_id);
-        }
-    }
-    ids
 }
 
 #[test]
@@ -81,41 +49,36 @@ fn bounded_budget_multi_source_compose_accounts_pins_and_rolls_back_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("compose-budget.img");
     let dataset = DatasetId(7);
-    let limits = volume::Limits::for_memory_budget(4 << 20).unwrap();
-    let pool = Pool::create_image(&image, 128 << 20, limits).unwrap();
-    let service = pool.offline_user_objects();
-    let blob = pool.blob();
+    let pool = Pool::create_image(
+        &image,
+        128 << 20,
+        volume::Limits::for_memory_budget(4 << 20).unwrap(),
+    )
+    .unwrap();
+    let (service, blob, store) = (pool.offline_user_objects(), pool.blob(), raw_store(&pool));
     let fabric = blob.fabric().cloned().expect("native blob has SlabFabric");
-    let store = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
-    let cloning = service.cloning().unwrap();
-    let publication = service.publication().unwrap();
+    let (cloning, publication) = (service.cloning().unwrap(), service.publication().unwrap());
 
-    let body_a = bytes(256 * 1024);
-    let body_b = bytes(256 * 1024)
-        .into_iter()
-        .map(|b| b.wrapping_add(1))
-        .collect::<Vec<_>>();
-    let body_c = bytes(256 * 1024)
-        .into_iter()
-        .map(|b| b.wrapping_add(2))
-        .collect::<Vec<_>>();
-    let src_a = put(service.as_ref(), "part-a", &body_a);
-    let src_b = put(service.as_ref(), "part-b", &body_b);
-    let src_c = put(service.as_ref(), "part-c", &body_c);
-    let sources = [src_a.clone(), src_b.clone(), src_c.clone()];
-
+    let bodies: Vec<Vec<u8>> = (0u64..3)
+        .map(|i| pattern_bytes(256 * 1024, 17 + i))
+        .collect();
+    let sources = [
+        put(service.as_ref(), "part-a", &bodies[0]),
+        put(service.as_ref(), "part-b", &bodies[1]),
+        put(service.as_ref(), "part-c", &bodies[2]),
+    ];
     let mut all_ids = Vec::new();
     for src in &sources {
-        all_ids.extend(manifest_content_ids(&blob, receipt(src)));
+        let mut cur = blob.manifest(receipt(src)).unwrap();
+        while let Some((_, ptr)) = cur.next_extent().unwrap() {
+            if let Some(p) = ptr {
+                all_ids.push(p.content_id);
+            }
+        }
     }
-    assert!(all_ids.len() >= 6, "expected multi-extent sources");
+    assert!(all_ids.len() >= 6);
+    let expected_body: Vec<u8> = bodies.into_iter().flatten().collect();
 
-    let mut expected_body = Vec::with_capacity(body_a.len() + body_b.len() + body_c.len());
-    expected_body.extend_from_slice(&body_a);
-    expected_body.extend_from_slice(&body_b);
-    expected_body.extend_from_slice(&body_c);
-
-    // 1. Both native compose entry points succeed under the bounded Store budget.
     let composed_clone = cloning
         .compose_objects(
             cloning.domain_id(),
@@ -130,128 +93,92 @@ fn bounded_budget_multi_source_compose_accounts_pins_and_rolls_back_cleanly() {
         expected_body
     );
 
-    let pub_req = PublicationRequest {
+    let pub_req = |key: &str, tag: &[u8]| PublicationRequest {
         dataset_id: dataset,
-        key: "composed-pub".into(),
-        request_id: ChunkId::from_bytes(b"compose-budget-pub-ok"),
-        signature: ChunkId::from_bytes(b"compose-budget-sig-ok"),
+        key: key.into(),
+        request_id: ChunkId::from_bytes(tag),
+        signature: ChunkId::from_bytes(tag),
         condition: ObjectCondition::Missing,
         application_metadata: b"pub-meta".to_vec(),
     };
     let composed_pub = publication
-        .put_composed_once(&pub_req, cloning.domain_id(), &sources)
+        .put_composed_once(
+            &pub_req("composed-pub", b"ok"),
+            cloning.domain_id(),
+            &sources,
+        )
         .unwrap();
     assert_eq!(read_object(service.as_ref(), &composed_pub), expected_body);
 
-    // Snapshot exact CAS entry states before testing rejection & rollback paths.
-    let snapshot_cas = || -> Vec<_> {
+    let snapshot_cas = || {
         all_ids
             .iter()
             .map(|id| fabric.cas_index().inspect_entry(*id))
-            .collect()
+            .collect::<Vec<_>>()
     };
-    let cas_before_reject = snapshot_cas();
+    let cas_before = snapshot_cas();
 
-    // 2. Tight budget rejection for both entry points: leave less headroom than needed for
-    //    `compose_receipts_kv` pin scratch; both must fail with ResourceExhausted and 0 leaked pins.
+    // Tight budget rejection: both entry points fail with ResourceExhausted and 0 leaked pins.
     {
         let _pressure = pin_store_headroom(&store, 1024);
-        let err_clone = cloning
-            .compose_objects(
+        assert!(matches!(
+            cloning.compose_objects(
                 cloning.domain_id(),
                 &sources,
                 "rejected-clone",
                 ObjectCondition::Missing,
-                &[],
-            )
-            .expect_err("compose_objects must fail under exhausted Store budget");
-        assert!(
-            matches!(err_clone, Error::ResourceExhausted(_)),
-            "expected ResourceExhausted, got {err_clone:?}"
-        );
-
-        let rejected_pub_req = PublicationRequest {
-            dataset_id: dataset,
-            key: "rejected-pub".into(),
-            request_id: ChunkId::from_bytes(b"compose-budget-pub-reject"),
-            signature: ChunkId::from_bytes(b"compose-budget-sig-reject"),
-            condition: ObjectCondition::Missing,
-            application_metadata: Vec::new(),
-        };
-        let err_pub = publication
-            .put_composed_once(&rejected_pub_req, cloning.domain_id(), &sources)
-            .expect_err("put_composed_once must fail under exhausted Store budget");
-        assert!(
-            matches!(err_pub, Error::ResourceExhausted(_)),
-            "expected ResourceExhausted, got {err_pub:?}"
-        );
+                &[]
+            ),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(matches!(
+            publication.put_composed_once(
+                &pub_req("rejected-pub", b"rej"),
+                cloning.domain_id(),
+                &sources
+            ),
+            Err(Error::ResourceExhausted(_))
+        ));
     }
-    assert!(service.head_object(dataset, "rejected-clone").is_err());
-    assert!(service.head_object(dataset, "rejected-pub").is_err());
-    assert_eq!(
-        snapshot_cas(),
-        cas_before_reject,
-        "budget-rejected compose must not leak CAS pins"
+    assert!(
+        service.head_object(dataset, "rejected-clone").is_err()
+            && service.head_object(dataset, "rejected-pub").is_err()
     );
+    assert_eq!(snapshot_cas(), cas_before);
 
-    // 3. Deterministic rollback & retry paths for both entry points:
-    //    (a) Pre-occupy the next operation ID so `compose_objects` hits `OperationCollision`
-    //        after `pin_batch`, rolls back attempt 1's pins + lease, allocates a new operation,
-    //        and succeeds on attempt 2 with exact refcount delta (+1 per extent, not +2).
-    let next_op = OperationId(receipt(&composed_pub).operation_id.0 + 1);
+    // Collision rollback & retry for compose_objects + reservation mismatch rollback for put_composed_once.
     contracts::MetadataPort::begin_upload(
         pool.metadata().as_ref(),
         &UploadRequest {
             dataset_id: dataset,
-            operation_id: next_op,
+            operation_id: OperationId(receipt(&composed_pub).operation_id.0 + 1),
             key: "collision-slot".into(),
             expected_generation: 0,
         },
     )
     .unwrap();
-    let retried_clone = cloning
+    let retried = cloning
         .compose_objects(
             cloning.domain_id(),
             &sources,
             "retry-clone",
             ObjectCondition::Missing,
-            b"retry-meta",
+            b"retry",
         )
         .unwrap();
-    assert_eq!(read_object(service.as_ref(), &retried_clone), expected_body);
+    assert_eq!(read_object(service.as_ref(), &retried), expected_body);
 
-    //    (b) Pre-reserve a pending publication so `put_composed_once` runs `compose_receipts_kv`
-    //        (pinning extents into `ComposePinGuard`), fails post-prepare with operation ID
-    //        mismatch, and rolls back every pinned extent and its `MemoryLease`.
-    let cas_before_pub_rollback = snapshot_cas();
-    let rollback_pub_req = PublicationRequest {
-        dataset_id: dataset,
-        key: "rollback-pub".into(),
-        request_id: ChunkId::from_bytes(b"compose-budget-pub-rollback"),
-        signature: ChunkId::from_bytes(b"compose-budget-sig-rollback"),
-        condition: ObjectCondition::Missing,
-        application_metadata: Vec::new(),
-    };
-    contracts::NamespacePublication::reserve_publication(
-        pool.metadata().as_ref(),
-        &rollback_pub_req,
-    )
-    .unwrap();
-    let rollback_pub_err = publication
-        .put_composed_once(&rollback_pub_req, cloning.domain_id(), &sources)
-        .expect_err("put_composed_once must fail and roll back on reserved operation mismatch");
-    assert!(
-        matches!(rollback_pub_err, Error::InvalidArgument(_)),
-        "expected InvalidArgument rollback, got {rollback_pub_err:?}"
-    );
+    let cas_before_rb = snapshot_cas();
+    let rb_req = pub_req("rollback-pub", b"rb");
+    contracts::NamespacePublication::reserve_publication(pool.metadata().as_ref(), &rb_req)
+        .unwrap();
+    assert!(matches!(
+        publication.put_composed_once(&rb_req, cloning.domain_id(), &sources),
+        Err(Error::InvalidArgument(_))
+    ));
     assert!(service.head_object(dataset, "rollback-pub").is_err());
-    assert_eq!(
-        snapshot_cas(),
-        cas_before_pub_rollback,
-        "put_composed_once rollback must release every pinned extent"
-    );
+    assert_eq!(snapshot_cas(), cas_before_rb);
 
-    // 4. Delete all objects and verify zero residual leaked extents in CasIndex after GC.
     for key in [
         "part-a",
         "part-b",
@@ -265,10 +192,6 @@ fn bounded_budget_multi_source_compose_accounts_pins_and_rolls_back_cleanly() {
             .unwrap();
     }
     drop((service, blob, store));
-    assert!(crate::support::run_online_gc(&pool).unwrap().ran);
-    assert_eq!(
-        fabric.cas_index().live_bytes(),
-        0,
-        "all extents must reclaim cleanly with zero leaked pins"
-    );
+    assert!(run_online_gc(&pool).unwrap().ran);
+    assert_eq!(fabric.cas_index().live_bytes(), 0);
 }

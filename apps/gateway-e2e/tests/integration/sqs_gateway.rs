@@ -90,110 +90,43 @@ impl RealSqsBackend {
     }
 }
 
+macro_rules! fwd_sqs {
+    ($($name:ident($req:ty) -> $resp:ty),* $(,)?) => {
+        $(fn $name<'a>(&'a self, req: &'a $req) -> SqsFuture<'a, $resp> { self.engine.$name(req) })*
+    };
+}
+
 impl SqsPort for RealSqsBackend {
-    fn create_queue<'a>(&'a self, req: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
-        self.engine.create_queue(req)
-    }
-    fn delete_queue<'a>(&'a self, req: &'a DeleteQueueReq) -> SqsFuture<'a, ()> {
-        self.engine.delete_queue(req)
-    }
+    fwd_sqs!(
+        create_queue(CreateQueueReq) -> CreateQueueResp,
+        delete_queue(DeleteQueueReq) -> (),
+        get_queue_attributes(GetQueueAttributesReq) -> GetQueueAttributesResp,
+        set_queue_attributes(SetQueueAttributesReq) -> (),
+        list_queues(ListQueuesReq) -> ListQueuesResp,
+        purge_queue(PurgeQueueReq) -> (),
+        send_message_batch(SendMessageBatchReq) -> SendMessageBatchResp,
+        receive_message(ReceiveMessageReq) -> ReceiveMessageResp,
+        delete_message(DeleteMessageReq) -> (),
+        delete_message_batch(DeleteMessageBatchReq) -> DeleteMessageBatchResp,
+        change_message_visibility(ChangeMessageVisibilityReq) -> (),
+        change_message_visibility_batch(ChangeMessageVisibilityBatchReq) -> ChangeMessageVisibilityBatchResp,
+        add_permission(AddPermissionReq) -> (),
+        remove_permission(RemovePermissionReq) -> (),
+        tag_queue(TagQueueReq) -> (),
+        untag_queue(UntagQueueReq) -> (),
+        list_queue_tags(ListQueueTagsReq) -> ListQueueTagsResp,
+        list_dead_letter_source_queues(ListDeadLetterSourceQueuesReq) -> ListDeadLetterSourceQueuesResp,
+        start_message_move_task(StartMessageMoveTaskReq) -> StartMessageMoveTaskResp,
+        cancel_message_move_task(CancelMessageMoveTaskReq) -> CancelMessageMoveTaskResp,
+        list_message_move_tasks(ListMessageMoveTasksReq) -> ListMessageMoveTasksResp,
+    );
     fn get_queue_url<'a>(&'a self, req: &'a GetQueueUrlReq) -> SqsFuture<'a, GetQueueUrlResp> {
         self.get_queue_url_calls.fetch_add(1, Ordering::Relaxed);
         self.engine.get_queue_url(req)
     }
-    fn get_queue_attributes<'a>(
-        &'a self,
-        req: &'a GetQueueAttributesReq,
-    ) -> SqsFuture<'a, GetQueueAttributesResp> {
-        self.engine.get_queue_attributes(req)
-    }
-    fn set_queue_attributes<'a>(&'a self, req: &'a SetQueueAttributesReq) -> SqsFuture<'a, ()> {
-        self.engine.set_queue_attributes(req)
-    }
-    fn list_queues<'a>(&'a self, req: &'a ListQueuesReq) -> SqsFuture<'a, ListQueuesResp> {
-        self.engine.list_queues(req)
-    }
-    fn purge_queue<'a>(&'a self, req: &'a PurgeQueueReq) -> SqsFuture<'a, ()> {
-        self.engine.purge_queue(req)
-    }
     fn send_message<'a>(&'a self, req: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
         self.sends.fetch_add(1, Ordering::Relaxed);
         self.engine.send_message(req)
-    }
-    fn send_message_batch<'a>(
-        &'a self,
-        req: &'a SendMessageBatchReq,
-    ) -> SqsFuture<'a, SendMessageBatchResp> {
-        self.engine.send_message_batch(req)
-    }
-    fn receive_message<'a>(
-        &'a self,
-        req: &'a ReceiveMessageReq,
-    ) -> SqsFuture<'a, ReceiveMessageResp> {
-        self.engine.receive_message(req)
-    }
-    fn delete_message<'a>(&'a self, req: &'a DeleteMessageReq) -> SqsFuture<'a, ()> {
-        self.engine.delete_message(req)
-    }
-    fn delete_message_batch<'a>(
-        &'a self,
-        req: &'a DeleteMessageBatchReq,
-    ) -> SqsFuture<'a, DeleteMessageBatchResp> {
-        self.engine.delete_message_batch(req)
-    }
-    fn change_message_visibility<'a>(
-        &'a self,
-        req: &'a ChangeMessageVisibilityReq,
-    ) -> SqsFuture<'a, ()> {
-        self.engine.change_message_visibility(req)
-    }
-    fn change_message_visibility_batch<'a>(
-        &'a self,
-        req: &'a ChangeMessageVisibilityBatchReq,
-    ) -> SqsFuture<'a, ChangeMessageVisibilityBatchResp> {
-        self.engine.change_message_visibility_batch(req)
-    }
-    fn add_permission<'a>(&'a self, req: &'a AddPermissionReq) -> SqsFuture<'a, ()> {
-        self.engine.add_permission(req)
-    }
-    fn remove_permission<'a>(&'a self, req: &'a RemovePermissionReq) -> SqsFuture<'a, ()> {
-        self.engine.remove_permission(req)
-    }
-    fn tag_queue<'a>(&'a self, req: &'a TagQueueReq) -> SqsFuture<'a, ()> {
-        self.engine.tag_queue(req)
-    }
-    fn untag_queue<'a>(&'a self, req: &'a UntagQueueReq) -> SqsFuture<'a, ()> {
-        self.engine.untag_queue(req)
-    }
-    fn list_queue_tags<'a>(
-        &'a self,
-        req: &'a ListQueueTagsReq,
-    ) -> SqsFuture<'a, ListQueueTagsResp> {
-        self.engine.list_queue_tags(req)
-    }
-    fn list_dead_letter_source_queues<'a>(
-        &'a self,
-        req: &'a ListDeadLetterSourceQueuesReq,
-    ) -> SqsFuture<'a, ListDeadLetterSourceQueuesResp> {
-        self.engine.list_dead_letter_source_queues(req)
-    }
-    fn start_message_move_task<'a>(
-        &'a self,
-        req: &'a StartMessageMoveTaskReq,
-    ) -> SqsFuture<'a, StartMessageMoveTaskResp> {
-        self.engine.start_message_move_task(req)
-    }
-    fn cancel_message_move_task<'a>(
-        &'a self,
-        req: &'a CancelMessageMoveTaskReq,
-    ) -> SqsFuture<'a, CancelMessageMoveTaskResp> {
-        self.engine.cancel_message_move_task(req)
-    }
-    fn list_message_move_tasks<'a>(
-        &'a self,
-        req: &'a ListMessageMoveTasksReq,
-    ) -> SqsFuture<'a, ListMessageMoveTasksResp> {
-        self.engine.list_message_move_tasks(req)
     }
     fn get_queue_authz_info<'a>(&'a self, queue_url: &'a str) -> SqsFuture<'a, QueueAuthzInfo> {
         Box::pin(async move {
@@ -326,37 +259,13 @@ async fn make_sqs_test_authority_with_tables(
     cfg.network.allow_insecure_loopback = true;
     cfg.providers.bootstrap_admin_password = Some("GwSqs-Test-Admin-1234!".to_owned().into());
     let authority = auth::Authority::new(tables, cfg).await.unwrap();
-    let sess = authority
-        .local_login(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            "admin",
-            "GwSqs-Test-Admin-1234!".to_owned().into(),
-        )
-        .await
-        .unwrap();
-    let created = authority
-        .create_static_key(
-            &sess.cookie,
-            &sess.csrf_token,
-            auth::static_key::CreateStaticKeyRequest {
-                name: "gw-sqs-test-key".into(),
-                description: "gw-sqs integration test".into(),
-                namespace: None,
-                role_arn: None,
-                policy_json: Some(
-                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:*","Resource":"*"}]}"#
-                        .to_owned(),
-                ),
-                expires_at: None,
-            },
-        )
-        .await
-        .unwrap();
-    (
-        authority,
-        created.access_key,
-        created.secret_access_key.expose_secret().to_owned(),
+    let (ak, sk) = crate::common::auth_helpers::mint_akia_key_root(
+        &authority,
+        "gw-sqs-test-key",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:*","Resource":"*"}]}"#,
     )
+    .await;
+    (authority, ak, sk)
 }
 
 #[tokio::test]
@@ -1301,7 +1210,7 @@ async fn live_cp_revocation_and_plane_rate_exhaustion() {
                 },
                 concurrency_retry_after_secs: 3,
             },
-            Arc::new(FixedClock(1_000)),
+            model::time::ManualClock::arc(1_000),
         )
         .unwrap();
         let app = make_sqs_app(
@@ -1387,14 +1296,6 @@ async fn live_cp_revocation_and_plane_rate_exhaustion() {
         StatusCode::FORBIDDEN,
         "revoked key must fail DeleteQueue at t=0ms"
     );
-}
-
-struct FixedClock(u64);
-
-impl model::time::Clock for FixedClock {
-    fn now_ms(&self) -> u64 {
-        self.0
-    }
 }
 
 async fn resp_bytes(resp: http::Response<Full<Bytes>>) -> (StatusCode, Vec<u8>) {

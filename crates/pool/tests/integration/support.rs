@@ -53,6 +53,10 @@ pub fn report_counter(report: &contracts::agent::OnlineGcReport, name: &str) -> 
         .unwrap_or_else(|| panic!("online GC report lacks {name}: {}", report.detail))
 }
 
+pub fn raw_store(pool: &Pool) -> std::sync::Arc<volume::Store> {
+    pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+}
+
 pub fn read_object(service: &dyn ObjectService, object: &ObjectInfo) -> Vec<u8> {
     let mut bytes = Vec::new();
     service

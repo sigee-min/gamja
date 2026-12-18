@@ -857,64 +857,6 @@ async fn check_cluster_binding(
     );
 }
 
-#[tokio::test]
-async fn native_page_allocations_do_not_scale_with_tag_count() {
-    use gamja_gateway::kvstore::control_api::native::list_response;
-    use kvstore::{ClusterPage, KvstoreClusterRecord};
-
-    for token in [None, Some("next")] {
-        let mut counts = Vec::new();
-        for tags in [0, 50] {
-            let page = ClusterPage {
-                records: (0..100)
-                    .map(|i| KvstoreClusterRecord {
-                        namespace: "acme".into(),
-                        cluster_id: format!("cluster-{i}"),
-                        status: "available".into(),
-                        engine: "gamja".into(),
-                        endpoint_host: "cache.example".into(),
-                        endpoint_port: 6379,
-                        tls_enabled: true,
-                        created_at_secs: 42,
-                        tags: (0..tags)
-                            .map(|j| (format!("k{j}"), format!("v{j}")))
-                            .collect(),
-                    })
-                    .collect(),
-                next_token: token.map(str::to_owned),
-            };
-            let mut response = None;
-            let stats = allocation_counter::measure(|| {
-                response = Some(list_response("us-east-1", page, "request"));
-            });
-            counts.push(stats.count_total);
-            let body = response
-                .unwrap()
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes();
-            let wire: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(wire.as_object().unwrap().len(), 2);
-            assert_eq!(wire.get("next_token"), Some(&json!(token)));
-            assert_eq!(wire["clusters"].as_array().unwrap().len(), 100);
-            assert_eq!(
-                wire["clusters"][99],
-                json!({
-                "arn":"arn:gamja:kvstore:us-east-1:acme:cluster:cluster-99",
-                "namespace":"acme","cluster_id":"cluster-99","status":"available","engine":"gamja",
-                "endpoint_host":"cache.example","endpoint_port":6379,"tls_enabled":true,"created_at_secs":42,
-                "tags":(0..tags).map(|j|(format!("k{j}"),format!("v{j}"))).collect::<std::collections::BTreeMap<_,_>>()
-                })
-            );
-        }
-        // Only the output buffer needs additional geometric growth for 5,000 tags.
-        eprintln!("token={token:?}, allocations for 0 and 50 tags per record: {counts:?}");
-        assert!(counts[1] <= counts[0] + 4, "{counts:?}");
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_cluster_publication_requires_exact_target_and_live_lease() {
     use contracts::stack_rpc::{

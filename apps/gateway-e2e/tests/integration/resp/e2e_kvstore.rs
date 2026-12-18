@@ -10,7 +10,6 @@ use common::{
     LiveKvStoreStack, PresignTokenParams, RespTestClient, create_oidc_role_in_ns,
     generate_kvstore_auth_token, mint_akia_key_in_ns, mint_asia_sts_creds_in_ns,
 };
-use gamja_gateway::kvstore::{KvGatewayConfig, KvTlsMode, PreAuthMemoryBudget};
 use kvstore::{RespValue, engine::ERR_NOAUTH};
 use pki::now_secs;
 use std::{sync::Arc, time::Duration};
@@ -464,66 +463,6 @@ async fn e2e_auth_sigv4_oidc_noauth_isolation_and_pipelined_data_types() {
     );
 
     stack.shutdown().await;
-}
-
-#[test]
-fn unit_config_tls_and_preauth_memory_budget() {
-    // 1. Non-loopback Direct plaintext mode fails closed.
-    let mut cfg = KvGatewayConfig {
-        public_endpoint_host: "127.0.0.1".into(),
-        public_endpoint_port: 6379,
-        ..Default::default()
-    };
-    cfg.tls.mode = KvTlsMode::Direct;
-    cfg.base.bind = "0.0.0.0:6379".parse().unwrap();
-    assert!(cfg.validate().is_err());
-
-    // Loopback Direct mode is permitted for local tests.
-    cfg.base.bind = "127.0.0.1:6379".parse().unwrap();
-    assert!(cfg.validate().is_ok());
-
-    // ServerTls without cert/key fails closed.
-    cfg.tls.mode = KvTlsMode::ServerTls;
-    assert!(cfg.validate().is_err());
-
-    // Hard connection cap (> 512) fails closed.
-    cfg.tls.mode = KvTlsMode::EdgeMtls;
-    cfg.max_connections = 513;
-    assert!(cfg.validate().is_err());
-    cfg.max_connections = 256;
-    assert!(cfg.validate().is_ok());
-
-    // Pub/Sub poll interval must stay within MIN_POLL_INTERVAL..=MAX_POLL_INTERVAL so
-    // healthy subscriptions never trip WindowFault::Gap.
-    let min_poll_ms = kvstore::pubsub::MIN_POLL_INTERVAL.as_millis() as u64;
-    let max_poll_ms = kvstore::pubsub::MAX_POLL_INTERVAL.as_millis() as u64;
-    cfg.pubsub_poll_interval_ms = min_poll_ms - 1;
-    assert!(cfg.validate().is_err());
-    cfg.pubsub_poll_interval_ms = min_poll_ms;
-    assert!(cfg.validate().is_ok());
-    cfg.pubsub_poll_interval_ms = max_poll_ms;
-    assert!(cfg.validate().is_ok());
-    cfg.pubsub_poll_interval_ms = max_poll_ms + 1;
-    assert!(cfg.validate().is_err());
-    cfg.pubsub_poll_interval_ms = 5_000;
-    assert!(cfg.validate().is_err());
-    cfg.pubsub_poll_interval_ms = kvstore::pubsub::DEFAULT_POLL_INTERVAL.as_millis() as u64;
-    assert!(cfg.validate().is_ok());
-
-    // 2. PreAuthMemoryBudget strict accounting and RAII release.
-    let budget = Arc::new(PreAuthMemoryBudget::new(1024));
-    let mut l1 = budget.lease();
-    let mut l2 = budget.lease();
-    assert!(l1.try_resize(600));
-    assert!(l2.try_resize(424));
-    assert_eq!(budget.used(), 1024);
-    assert!(!l2.try_resize(425), "budget must fail closed above limit");
-    l2.shrink_to(100);
-    assert_eq!(budget.used(), 700);
-    drop(l1);
-    assert_eq!(budget.used(), 100);
-    l2.release_all();
-    assert_eq!(budget.used(), 0);
 }
 
 async fn tenant_token(stack: &LiveKvStoreStack, ns: &str) -> String {

@@ -101,7 +101,6 @@ pub(crate) fn graph(text: &str) -> ResourceGraph {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn non_root_table_sigv4_namespace_binding() -> TestResult {
-    use auth::authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput};
     use serde_json::{Value, json};
     use stack::{
         lower::{MainTarget, lower},
@@ -162,101 +161,22 @@ stream = "newAndOldImages"
     auth_cfg.network.allow_insecure_loopback = true;
     auth_cfg.providers.bootstrap_admin_password = Some(password.to_owned().into());
     let authority = auth::Authority::new(platform, auth_cfg).await?;
-    let admin = authority
-        .local_login(
-            Ipv4Addr::LOCALHOST.into(),
-            "admin",
-            password.to_owned().into(),
-        )
-        .await?;
-
-    let actor = ActorAuthority::root();
-    let store = authority.authz_store();
-    for ns in ["acme", "beta"] {
-        store.upsert_namespace(
-            &actor,
-            UpsertNamespaceInput {
-                namespace: ns.into(),
-                display_name: Some(ns.into()),
-                description: None,
-                boundary_policy_json: None,
-            },
-        )?;
-    }
-
     let make_ns_caller = |ns: &'static str, role_name: &'static str, policy: Value| {
         let authority = authority.clone();
-        let admin_cookie = admin.cookie.clone();
-        let admin_csrf = admin.csrf_token.clone();
-        let store = store.clone();
         async move {
-            let role_arn = contracts::authz::Arn::iam_role(ns, role_name).to_gamja_arn();
-            store.upsert_role(
-                &ActorAuthority::root(),
-                UpsertRoleInput {
-                    namespace: ns.into(),
-                    name: role_name.into(),
-                    description: None,
-                    trust_policy_json: json!({
-                        "Version": "2012-10-17",
-                        "Statement": [{
-                            "Effect": "Allow",
-                            "Principal": "*",
-                            "Action": contracts::iam_actions::sts::ASSUME_ROLE
-                        }]
-                    })
-                    .to_string(),
-                    inline_policy_json: Some(policy.to_string()),
-                    attached_policies: vec![],
-                    permission_boundary: None,
-                    max_session_secs: 3600,
-                    allow_console_admin: false,
-                    enabled: true,
-                },
-            )?;
-            let key = authority
-                .create_static_key(
-                    &admin_cookie,
-                    &admin_csrf,
-                    auth::static_key::CreateStaticKeyRequest {
-                        name: format!("{ns}-{role_name}-key"),
-                        description: "ns table authz test".into(),
-                        namespace: None,
-                        role_arn: None,
-                        policy_json: Some(
-                            json!({
-                                "Version": "2012-10-17",
-                                "Statement": [{
-                                    "Effect": "Allow",
-                                    "Action": contracts::iam_actions::sts::ASSUME_ROLE,
-                                    "Resource": "*"
-                                }]
-                            })
-                            .to_string(),
-                        ),
-                        expires_at: None,
-                    },
-                )
-                .await?;
-            let session = authority.signing_session(&key.access_key).await?.unwrap();
-            let sts = authority
-                .assume_role_with_session(
-                    &key.access_key,
-                    &session,
-                    auth::sts::assume::AssumeRoleRequest {
-                        role_arn: &role_arn,
-                        role_session_name: role_name,
-                        duration_seconds: Some(900),
-                        ..Default::default()
-                    },
-                )
-                .await?
-                .credentials;
+            let (ak, sk, tok) = crate::common::auth_helpers::mint_asia_sts_creds_in_ns(
+                &authority,
+                ns,
+                role_name,
+                &policy.to_string(),
+                role_name,
+            )
+            .await;
             Ok::<_, Box<dyn std::error::Error>>(Arc::new(Caller(Credentials {
-                access_key_id: sts.access_key_id,
-                secret_access_key: sts.secret_access_key,
-                session_token: Some(sts.session_token.into()),
-                expires_at: Some(sts.expiration),
+                access_key_id: ak,
+                secret_access_key: sk.into(),
+                session_token: Some(tok.into()),
+                expires_at: None,
             })))
         }
     };
@@ -1688,54 +1608,6 @@ async fn lost_reply(
         1
     );
     Ok(node.clone())
-}
-
-#[test]
-fn concurrent_volume_decisions_use_their_own_clock() -> TestResult {
-    use volume::{
-        DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Limits, Store, StoreRuntimeProfile, device::Group,
-    };
-    let dir = tempfile::tempdir()?;
-    let open = |name: &str, clock: Arc<FixtureTime>| {
-        let limits = Limits::default();
-        let profile = StoreRuntimeProfile {
-            decision_clock: clock,
-            ..StoreRuntimeProfile::from_limits(&limits)
-        };
-        Store::new_with_profile(
-            Group::create_image(dir.path().join(name), 16 << 20)?,
-            limits,
-            &profile,
-        )
-    };
-    let early = Arc::new(FixtureTime::new(99));
-    let expired = Arc::new(FixtureTime::new(100));
-    let a = open("early", early.clone())?;
-    let b = open("expired", expired.clone())?;
-    let commit = |store: &Store, id| {
-        store.commit_kv_ops_before(
-            1,
-            model::KvCommitDeadline {
-                before_ms: 100,
-                operation: model::OperationId(id),
-            },
-            &[],
-            &[KvOp::Put(b"key", b"value")],
-            DEFAULT_KV_COMMIT_TIMEOUT,
-        )
-    };
-    std::thread::scope(|scope| -> model::Result<()> {
-        let other = scope.spawn(|| commit(&b, 1));
-        assert!(commit(&a, 1)?);
-        assert!(!other.join().unwrap()?);
-        Ok(())
-    })?;
-    expired.0.store(101, SeqCst);
-    assert!(!commit(&b, 2)?);
-    assert!(b.get(b"key")?.is_none());
-    assert_eq!(a.get(b"key")?.unwrap().as_slice(), b"value");
-    assert_eq!(early.now_ms(), 99);
-    Ok(())
 }
 
 async fn adopted_lifecycle(

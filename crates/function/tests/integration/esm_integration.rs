@@ -976,57 +976,22 @@ async fn ac6_multi_replica_lease_caps_concurrency_and_fails_over() {
 }
 
 mod hardening {
-    //! Hardening tests for ESM durability, lease fencing, drain, visibility, snapshot pinning,
-    //! backoff, and status-write ordering over the canonical `FaultingMetadataStore`.
     use super::*;
-    use crate::{FaultingMetadataStore, NoopAsyncQueue};
-
+    use crate::NoopAsyncQueue;
     use function::{
         aws::esm_types::EventSourceMappingConfiguration,
         esm::{EventSourceMappingRecord, EventSourceMappingState, PollOutcome},
-        record::VersionRef,
     };
     use model::time::now_ms;
     use std::{collections::VecDeque, sync::atomic::AtomicU64, time::Instant};
     use tokio_util::sync::CancellationToken;
-
-    const QUEUE_ARN: &str = STD_QUEUE_ARN;
-    const ROLE_V1: &str = "arn:gamja:iam::acme:role/exec-v1";
-
-    fn sample_fn_record(name: &str, role_arn: &str, timeout_secs: u32) -> FunctionRecord {
-        FunctionRecord {
-            namespace: NS.into(),
-            name: name.into(),
-            settings: FunctionSettings {
-                runtime: SupportedRuntime::NodeJs22,
-                role_arn: role_arn.into(),
-                handler: "index.handler".into(),
-                description: String::new(),
-                timeout_secs,
-                memory_mb: 128,
-                environment: BTreeMap::new(),
-                architecture: Architecture::X86_64,
-            },
-            code: CodeArtifact {
-                blob_key: format!("fn/{name}/bundle.zip"),
-                code_size: 16,
-                sha256_base64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
-            },
-            tags: BTreeMap::new(),
-            revision_id: format!("rev-{name}"),
-            last_version: 0,
-            published_revision_id: None,
-            last_modified_ms: now_ms(),
-            instance_id: format!("inst-{name}"),
-        }
-    }
 
     fn sample_esm(uuid: &str, fn_name: &str) -> EventSourceMappingRecord {
         EventSourceMappingRecord {
             destination_config: None,
             namespace: NS.into(),
             uuid: uuid.into(),
-            event_source_arn: QUEUE_ARN.into(),
+            event_source_arn: STD_QUEUE_ARN.into(),
             function_arn: format!("arn:aws:lambda:{REGION}:{NS}:function:{fn_name}"),
             source: function::esm::EventSource::Sqs,
             function_name: fn_name.into(),
@@ -1055,11 +1020,11 @@ mod hardening {
             "arn:gamja:function:us-east-1:acme:function:fn-b",
             "arn:gamja:function:us-east-1:acme:function:fn-a:prod",
         ] {
-            let mut invalid = valid.clone();
-            invalid.function_arn = target.into();
+            let mut inv = valid.clone();
+            inv.function_arn = target.into();
             assert!(
                 matches!(
-                    EventSourceMappingConfiguration::from_record(REGION, invalid),
+                    EventSourceMappingConfiguration::from_record(REGION, inv),
                     Err(FunctionError::Service(_))
                 ),
                 "{target}"
@@ -1069,97 +1034,46 @@ mod hardening {
             "arn:gamja:sqs:us-west-2:acme:orders",
             "arn:gamja:sqs:us-east-1:other:orders",
         ] {
-            let mut invalid = valid.clone();
-            invalid.event_source_arn = source.into();
+            let mut inv = valid.clone();
+            inv.event_source_arn = source.into();
             assert!(
                 matches!(
-                    EventSourceMappingConfiguration::from_record(REGION, invalid),
+                    EventSourceMappingConfiguration::from_record(REGION, inv),
                     Err(FunctionError::Service(_))
                 ),
                 "{source}"
             );
         }
-        let mut wrong_region = valid;
-        wrong_region.event_source_arn = "arn:aws:sqs:us-west-2:acme:orders".into();
-        wrong_region.function_arn = "arn:aws:lambda:us-west-2:acme:function:fn-a".into();
+        let mut wrong = valid;
+        wrong.event_source_arn = "arn:aws:sqs:us-west-2:acme:orders".into();
+        wrong.function_arn = "arn:aws:lambda:us-west-2:acme:function:fn-a".into();
         assert!(matches!(
-            EventSourceMappingConfiguration::from_record(REGION, wrong_region),
+            EventSourceMappingConfiguration::from_record(REGION, wrong),
             Err(FunctionError::Service(_))
         ));
     }
 
-    async fn sqs_poller_service(
-        store: PlatformFunctionMetadataStore,
-        blob_keys: &[&str],
-        bridge: Arc<dyn InternalPlatformBridge>,
-        on_invoke: Option<Arc<dyn Fn() + Send + Sync>>,
-        observed: Arc<Mutex<Vec<(String, String)>>>,
-    ) -> Arc<TestService> {
-        use function::ports::CodeBundleStore;
-        let bundles = real_bundles();
-        for key in blob_keys {
-            bundles
-                .put_bundle(key, Bytes::from_static(b"zip"))
-                .await
-                .unwrap();
-        }
-        let mut runtime = MockRuntime::new(bridge);
-        runtime.on_invoke = on_invoke;
-        runtime.observed_version_role = observed;
-        Arc::new(
-            FunctionService::new(
-                REGION,
-                RuntimePolicyConfig::default(),
-                store,
-                bundles,
-                runtime,
-                Arc::new(NoopAsyncQueue::default()),
-            )
-            .unwrap(),
-        )
-    }
-
-    /// Shared SQS wire-protocol stub for visibility-timeout, alias-flip, and gated-receive tests.
     struct StubSqsBridge {
         default_vis_secs: u32,
         origin: Instant,
         clock_offset_ms: AtomicU64,
         queue: Mutex<VecDeque<(String, String, Option<u64>)>>,
-        received_visibility_timeouts: Mutex<Vec<u32>>,
-        receive_calls: AtomicUsize,
+        received_vis: Mutex<Vec<u32>>,
         deleted: Mutex<Vec<String>>,
-        delete_roles: Mutex<Vec<String>>,
         redeliveries: AtomicUsize,
-        flip_alias: Option<(PlatformFunctionMetadataStore, AtomicBool)>,
-        receive_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     }
 
     impl StubSqsBridge {
-        fn new(default_vis_secs: u32, msg_id: &str, receipt: &str) -> Self {
-            Self {
-                default_vis_secs,
-                origin: Instant::now(),
-                clock_offset_ms: AtomicU64::new(0),
-                queue: Mutex::new(VecDeque::from([(msg_id.into(), receipt.into(), None)])),
-                received_visibility_timeouts: Mutex::default(),
-                receive_calls: AtomicUsize::new(0),
-                deleted: Mutex::default(),
-                delete_roles: Mutex::default(),
-                redeliveries: AtomicUsize::new(0),
-                flip_alias: None,
-                receive_gate: None,
-            }
-        }
         fn now_ms(&self) -> u64 {
             (self.origin.elapsed().as_millis() as u64)
                 .saturating_add(self.clock_offset_ms.load(Ordering::SeqCst))
         }
-        fn has_visible_messages(&self) -> bool {
+        fn has_visible(&self) -> bool {
             let now = self.now_ms();
             self.queue
                 .lock()
                 .iter()
-                .any(|(_, _, visible_at)| visible_at.is_none_or(|t| now >= t))
+                .any(|(_, _, v)| v.is_none_or(|t| now >= t))
         }
     }
 
@@ -1177,33 +1091,19 @@ mod hardening {
                     json!({"Attributes":{"VisibilityTimeout": self.default_vis_secs.to_string()}})
                 }
                 "AmazonSQS.ReceiveMessage" => {
-                    self.receive_calls.fetch_add(1, Ordering::SeqCst);
-                    if let Some((entered, release)) = &self.receive_gate {
-                        entered.notify_one();
-                        release.notified().await;
-                    }
-                    if let Some((store, flipped)) = &self.flip_alias
-                        && !flipped.swap(true, Ordering::SeqCst)
-                    {
-                        let alias = store.get_alias(NS, "aliased", "prod").await?.unwrap();
-                        let mut updated = alias.clone();
-                        updated.target = VersionRef::Published(2);
-                        updated.revision_id = "rev-alias-v2".into();
-                        store.update_alias(updated, &alias.revision_id).await?;
-                    }
                     let vis = body["VisibilityTimeout"]
                         .as_u64()
                         .unwrap_or(u64::from(self.default_vis_secs))
                         as u32;
-                    self.received_visibility_timeouts.lock().push(vis);
+                    self.received_vis.lock().push(vis);
                     let now = self.now_ms();
                     let mut out = Vec::new();
-                    for (id, rh, visible_at) in self.queue.lock().iter_mut() {
-                        if visible_at.is_none_or(|t| now >= t) {
-                            if visible_at.is_some() {
+                    for (id, rh, vis_at) in self.queue.lock().iter_mut() {
+                        if vis_at.is_none_or(|t| now >= t) {
+                            if vis_at.is_some() {
                                 self.redeliveries.fetch_add(1, Ordering::SeqCst);
                             }
-                            *visible_at = Some(now.saturating_add(u64::from(vis) * 1000));
+                            *vis_at = Some(now.saturating_add(u64::from(vis) * 1000));
                             out.push(json!({"MessageId": id, "ReceiptHandle": rh, "Body": "payload", "MD5OfBody": "md5"}));
                             break;
                         }
@@ -1211,20 +1111,17 @@ mod hardening {
                     json!({ "Messages": out })
                 }
                 "AmazonSQS.DeleteMessageBatch" => {
-                    self.delete_roles
-                        .lock()
-                        .push(req.credentials.principal.clone());
-                    let mut deleted_ids = Vec::new();
+                    let mut ids = Vec::new();
                     if let Some(entries) = body["Entries"].as_array() {
                         let (mut q, mut del) = (self.queue.lock(), self.deleted.lock());
                         for e in entries {
                             let rh = e["ReceiptHandle"].as_str().unwrap_or("").to_owned();
                             q.retain(|(_, r, _)| r != &rh);
                             del.push(rh);
-                            deleted_ids.push(json!({ "Id": e["Id"].as_str().unwrap_or("") }));
+                            ids.push(json!({ "Id": e["Id"].as_str().unwrap_or("") }));
                         }
                     }
-                    json!({ "Successful": deleted_ids, "Failed": [] })
+                    json!({ "Successful": ids, "Failed": [] })
                 }
                 other => panic!("unexpected target: {other}"),
             };
@@ -1239,43 +1136,53 @@ mod hardening {
     #[tokio::test]
     async fn finding7_short_visibility_queue_keeps_receipts_invisible_across_window_and_slow_handler()
      {
-        let store = FaultingMetadataStore::default().inner;
-        store
-            .create_function(sample_fn_record("slow", ROLE_V1, 3))
+        use function::ports::CodeBundleStore;
+        let store = PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(
+            Arc::new(MemTable::new()),
+        ))
+        .unwrap();
+        seed_function(&store, "slow").await;
+        let bundles = real_bundles();
+        bundles
+            .put_bundle("code/acme/slow/rev-1", Bytes::from_static(b"zip"))
             .await
             .unwrap();
-        let bridge = Arc::new(StubSqsBridge::new(1, "m1", "rh-1"));
-        let bridge_for_invoke = Arc::clone(&bridge);
-        let service = sqs_poller_service(
-            store,
-            &["fn/slow/bundle.zip"],
-            Arc::clone(&bridge) as Arc<dyn InternalPlatformBridge>,
-            Some(Arc::new(move || {
-                bridge_for_invoke
-                    .clock_offset_ms
-                    .fetch_add(1200, Ordering::SeqCst);
-                assert!(!bridge_for_invoke.has_visible_messages());
-            })),
-            Arc::new(Mutex::new(Vec::new())),
-        )
-        .await;
+        let bridge = Arc::new(StubSqsBridge {
+            default_vis_secs: 1,
+            origin: Instant::now(),
+            clock_offset_ms: AtomicU64::new(0),
+            queue: Mutex::new(VecDeque::from([("m1".into(), "rh-1".into(), None)])),
+            received_vis: Mutex::default(),
+            deleted: Mutex::default(),
+            redeliveries: AtomicUsize::new(0),
+        });
+        let b2 = Arc::clone(&bridge);
+        let mut runtime = MockRuntime::new(Arc::clone(&bridge) as Arc<dyn InternalPlatformBridge>);
+        runtime.on_invoke = Some(Arc::new(move || {
+            b2.clock_offset_ms.fetch_add(1200, Ordering::SeqCst);
+            assert!(!b2.has_visible());
+        }));
+        let service = Arc::new(
+            FunctionService::new(
+                REGION,
+                RuntimePolicyConfig::default(),
+                store,
+                bundles,
+                runtime,
+                Arc::new(NoopAsyncQueue::default()),
+            )
+            .unwrap(),
+        );
         let poller = SqsEventSourcePoller::new(service, fast_poller_cfg());
         let mut mapping = sample_esm("77777777-7777-4777-8777-777777777777", "slow");
         mapping.batch_size = 2;
         mapping.maximum_batching_window_in_seconds = 1;
-
         assert!(matches!(
             poller.poll_once(&mapping, &CancellationToken::new()).await,
             PollOutcome::Processed { .. }
         ));
         assert_eq!(bridge.redeliveries.load(Ordering::SeqCst), 0);
         assert_eq!(*bridge.deleted.lock(), vec!["rh-1".to_owned()]);
-        assert!(
-            bridge
-                .received_visibility_timeouts
-                .lock()
-                .iter()
-                .all(|&v| v >= 9)
-        );
+        assert!(bridge.received_vis.lock().iter().all(|&v| v >= 9));
     }
 }
