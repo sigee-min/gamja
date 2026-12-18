@@ -6,7 +6,7 @@ use super::{
     *,
 };
 use crate::upload::{self, Upload};
-use contracts::table::{KeyCondition, QueryReq, TransactWriteAction as Action};
+use contracts::table::TransactWriteAction as Action;
 use model::{ObjectCondition, ObjectInfo, ObjectVersion};
 use serde::Deserialize;
 mod mount;
@@ -335,25 +335,15 @@ pub(super) fn retire_repo(state: &State, repo: &RepoRecord, marker: ChunkId) -> 
         return Ok(());
     };
     loop {
-        let page = state.tables.client.tables().query(&QueryReq {
+        let page = super::query_ordered(
+            state,
             table_id,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: "record_kind = :k".into(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":k".into(),
-                    AttributeValue::S(partition(&repo.incarnation)),
-                )]),
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-            scan_index_forward: true,
-            limit: 32,
-            exclusive_start_key: None,
-        })?;
+            None,
+            "record_kind = :k",
+            BTreeMap::from([(":k".into(), AttributeValue::S(partition(&repo.incarnation)))]),
+            true,
+            32,
+        )?;
         if page.items.is_empty() {
             return Ok(());
         }

@@ -136,20 +136,12 @@ pub(crate) async fn handle_http_request(
     match method {
         Method::GET => {
             let b = bucket.clone();
-            match storage_task(move || {
-                let _guard = admission;
-                port.get_bucket_auto_index(&b)
-            })
+            run_auto_index_op(
+                admission,
+                move || port.get_bucket_auto_index(&b),
+                |status| json_ok(StatusCode::OK, &status),
+            )
             .await
-            {
-                Ok(Ok(status)) => json_ok(StatusCode::OK, &status),
-                Ok(Err(err)) => map_model_error(err),
-                Err(_) => json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "InternalError",
-                    "auto-index worker failed",
-                ),
-            }
         }
         Method::PUT => {
             let parsed: PutBucketAutoIndexHttpBody = match serde_json::from_slice(&body_bytes) {
@@ -181,62 +173,65 @@ pub(crate) async fn handle_http_request(
                 include_suffixes: parsed.include_suffixes,
                 max_object_bytes: parsed.max_object_bytes,
             };
-            match storage_task(move || {
-                let _guard = admission;
-                port.put_bucket_auto_index(&req)
-            })
+            run_auto_index_op(
+                admission,
+                move || port.put_bucket_auto_index(&req),
+                |status| json_ok(StatusCode::OK, &status),
+            )
             .await
-            {
-                Ok(Ok(status)) => json_ok(StatusCode::OK, &status),
-                Ok(Err(err)) => map_model_error(err),
-                Err(_) => json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "InternalError",
-                    "auto-index worker failed",
-                ),
-            }
         }
         Method::POST => {
             let b = bucket.clone();
-            match storage_task(move || {
-                let _guard = admission;
-                port.reconcile_bucket_auto_index(&b)
-            })
+            run_auto_index_op(
+                admission,
+                move || port.reconcile_bucket_auto_index(&b),
+                |report| json_ok(StatusCode::OK, &report),
+            )
             .await
-            {
-                Ok(Ok(report)) => json_ok(StatusCode::OK, &report),
-                Ok(Err(err)) => map_model_error(err),
-                Err(_) => json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "InternalError",
-                    "auto-index worker failed",
-                ),
-            }
         }
         Method::DELETE => {
             let b = bucket.clone();
-            match storage_task(move || {
-                let _guard = admission;
-                port.delete_bucket_auto_index(&b)
-            })
+            run_auto_index_op(
+                admission,
+                move || port.delete_bucket_auto_index(&b),
+                |()| {
+                    Response::builder()
+                        .status(StatusCode::NO_CONTENT)
+                        .body(Body::empty())
+                        .unwrap_or_else(|_| Response::new(Body::empty()))
+                },
+            )
             .await
-            {
-                Ok(Ok(())) => Response::builder()
-                    .status(StatusCode::NO_CONTENT)
-                    .body(Body::empty())
-                    .unwrap_or_else(|_| Response::new(Body::empty())),
-                Ok(Err(err)) => map_model_error(err),
-                Err(_) => json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "InternalError",
-                    "auto-index worker failed",
-                ),
-            }
         }
         _ => json_error(
             StatusCode::METHOD_NOT_ALLOWED,
             "MethodNotAllowed",
             "unsupported HTTP method",
+        ),
+    }
+}
+
+async fn run_auto_index_op<T, G>(
+    admission: G,
+    op: impl FnOnce() -> model::Result<T> + Send + 'static,
+    on_ok: impl FnOnce(T) -> Response<Body>,
+) -> Response<Body>
+where
+    T: Send + 'static,
+    G: Send + 'static,
+{
+    match storage_task(move || {
+        let _guard = admission;
+        op()
+    })
+    .await
+    {
+        Ok(Ok(value)) => on_ok(value),
+        Ok(Err(err)) => map_model_error(err),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalError",
+            "auto-index worker failed",
         ),
     }
 }

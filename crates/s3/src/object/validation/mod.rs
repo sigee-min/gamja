@@ -206,7 +206,7 @@ pub(crate) fn validate_body(
 
 /// Reject `x-amz-copy-source` bucket/key components containing `\x1e` (branch envelope
 /// separator), NUL, or ASCII control characters before routing or authorization.
-pub(crate) fn validate_copy_source(bucket: &str, key: &str) -> S3Result<()> {
+fn validate_copy_source(bucket: &str, key: &str) -> S3Result<()> {
     let has_forbidden = |s: &str| {
         s.bytes()
             .any(|b| b == b'\x1e' || b == 0 || b.is_ascii_control())
@@ -218,4 +218,24 @@ pub(crate) fn validate_copy_source(bucket: &str, key: &str) -> S3Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Extract and validate the `(bucket, key)` pair from an `x-amz-copy-source` header,
+/// rejecting non-bucket sources and non-`"null"` version IDs.
+pub(crate) fn parse_copy_source_bucket(
+    source: &s3s::dto::CopySource,
+) -> S3Result<(Box<str>, Box<str>)> {
+    let s3s::dto::CopySource::Bucket {
+        bucket,
+        key,
+        version_id,
+    } = source
+    else {
+        return Err(s3s::s3_error!(NotImplemented));
+    };
+    validate_copy_source(bucket, key)?;
+    if version_id.as_deref().is_some_and(|value| value != "null") {
+        return Err(s3s::s3_error!(NotImplemented));
+    }
+    Ok((bucket.clone(), key.clone()))
 }

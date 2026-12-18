@@ -1,8 +1,8 @@
 use super::{extract_val, map_table_err, rev_cond};
 use crate::{server::State, wire::Result};
 use contracts::table::{
-    AttributeValue, ConditionExpr, DeleteItemReq, Item, KeyCondition, KeyScalar, MAX_QUERY_LIMIT,
-    PutItemReq, QueryReq, ReturnValues, TableKey, TransactWriteAction,
+    AttributeValue, ConditionExpr, DeleteItemReq, Item, KeyScalar, MAX_QUERY_LIMIT, PutItemReq,
+    ReturnValues, TableKey, TransactWriteAction,
 };
 use model::ChunkId;
 use serde::de::DeserializeOwned;
@@ -82,33 +82,21 @@ pub(crate) fn list_manifest_gc<T: DeserializeOwned>(
         Some(key) => ("gc_kind = :k AND task_key > :p", key),
         None => ("gc_kind = :k AND begins_with(task_key, :p)", "manifest-gc/"),
     };
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .query(&QueryReq {
-            table_id: tid,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: expr.to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([
-                    (
-                        ":k".to_owned(),
-                        AttributeValue::S(GC_KIND_MANIFEST.to_owned()),
-                    ),
-                    (":p".to_owned(), AttributeValue::S(value.to_owned())),
-                ]),
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-            scan_index_forward: true,
-            limit: limit.min(MAX_QUERY_LIMIT),
-            exclusive_start_key: None,
-        })
-        .map_err(map_table_err)?;
+    let resp = super::query_ordered(
+        state,
+        tid,
+        None,
+        expr,
+        BTreeMap::from([
+            (
+                ":k".to_owned(),
+                AttributeValue::S(GC_KIND_MANIFEST.to_owned()),
+            ),
+            (":p".to_owned(), AttributeValue::S(value.to_owned())),
+        ]),
+        true,
+        limit.min(MAX_QUERY_LIMIT),
+    )?;
     let mut out = Vec::with_capacity(resp.items.len());
     for item in resp.items {
         let Some(AttributeValue::S(key)) = item.get("task_key") else {

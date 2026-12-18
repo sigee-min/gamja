@@ -4,7 +4,7 @@ use crate::{
     server::State,
     wire::{Error, Result},
 };
-use contracts::table::{AttributeValue as A, Item, KeyCondition, QueryReq};
+use contracts::table::{AttributeValue as A, Item};
 use model::ChunkId;
 use std::collections::BTreeMap;
 
@@ -64,27 +64,15 @@ pub(crate) fn digest_tags(
     } else {
         "digest = :d"
     };
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .query(&QueryReq {
-            table_id,
-            index_name: Some("by_digest".into()),
-            key_condition: KeyCondition {
-                expression: expression.into(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: values,
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: false,
-            scan_index_forward: true,
-            limit,
-            exclusive_start_key: None,
-        })
-        .map_err(map_table_err)?;
+    let resp = super::query_ordered(
+        state,
+        table_id,
+        Some("by_digest"),
+        expression,
+        values,
+        false,
+        limit,
+    )?;
     if resp.items.len() < limit && resp.last_evaluated_key.is_some() {
         return Err(Error::new(500, "UNKNOWN", "incomplete tag index page"));
     }

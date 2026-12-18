@@ -10,8 +10,8 @@ pub(crate) mod write;
 pub(crate) use condition::ObjectCondition;
 pub(crate) use metadata::{encode_meta, now, publish_object, read_meta, storage_error, timestamp};
 pub(crate) use validation::{
-    ChecksumSelection, full_checksums_for, reject_unsupported_headers, validate_body,
-    validate_copy_source, validate_metadata,
+    ChecksumSelection, full_checksums_for, parse_copy_source_bucket, reject_unsupported_headers,
+    validate_body, validate_metadata,
 };
 
 use contracts::object_meta::ObjectMeta;

@@ -1,8 +1,4 @@
-use std::collections::BTreeMap;
-
-use contracts::table::{
-    AttributeValue, KeyCondition, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, QueryReq,
-};
+use contracts::table::{MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS};
 use s3s::S3Result;
 
 use super::{
@@ -173,30 +169,7 @@ pub(super) fn reap_upload_with_tx_limit(
         return Ok(false);
     }
     let limit = (*remaining).clamp(1, MAX_QUERY_LIMIT.min(128));
-    let page = state
-        .s3_tables
-        .client
-        .tables()
-        .query(&QueryReq {
-            table_id: state.s3_tables.parts,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: "upload_id = :id".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":id".to_owned(),
-                    AttributeValue::S(id.to_owned()),
-                )]),
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            scan_index_forward: true,
-            consistent_read: true,
-            limit,
-            exclusive_start_key: None,
-        })
-        .map_err(error)?;
+    let page = query_upload_parts(state, id, None, limit)?;
     for item in page.items {
         if *remaining == 0 {
             return Ok(false);
@@ -213,32 +186,7 @@ pub(super) fn reap_upload_with_tx_limit(
         };
         refund_with_tx_limit(state, &mut target, max_tx_items)?;
     }
-    let still_has_parts = !state
-        .s3_tables
-        .client
-        .tables()
-        .query(&QueryReq {
-            table_id: state.s3_tables.parts,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: "upload_id = :id".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":id".to_owned(),
-                    AttributeValue::S(id.to_owned()),
-                )]),
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            scan_index_forward: true,
-            consistent_read: true,
-            limit: 1,
-            exclusive_start_key: None,
-        })
-        .map_err(error)?
-        .items
-        .is_empty();
+    let still_has_parts = !query_upload_parts(state, id, None, 1)?.items.is_empty();
     if still_has_parts {
         return Ok(false);
     }

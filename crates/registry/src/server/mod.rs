@@ -165,10 +165,7 @@ impl Gateway {
         Self::with_persistent_state(PersistentState::new(objects, tables), config, auth)
     }
 
-    pub(crate) async fn work<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(Arc<State>) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
+    pub(crate) async fn acquire_worker(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
         if self.state.is_closed() {
             return Err(Error::busy());
         }
@@ -182,6 +179,14 @@ impl Gateway {
         if self.state.is_closed() {
             return Err(Error::busy());
         }
+        Ok(permit)
+    }
+
+    pub(crate) async fn work<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(Arc<State>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = self.acquire_worker().await?;
         let state = self.state.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;

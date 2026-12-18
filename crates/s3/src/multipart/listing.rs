@@ -1,6 +1,4 @@
-use std::collections::BTreeMap;
-
-use contracts::table::{AttributeValue, KeyCondition, MAX_QUERY_LIMIT, QueryReq};
+use contracts::table::{AttributeValue, MAX_QUERY_LIMIT};
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 
 use super::common::{
@@ -39,30 +37,7 @@ pub(crate) async fn parts(
             }
             let page_limit = (MAX_LIST_PAGE as usize).min(MAX_QUERY_LIMIT);
             let req_limit = (max + 1).min(page_limit);
-            let page = state
-                .s3_tables
-                .client
-                .tables()
-                .query(&QueryReq {
-                    table_id: state.s3_tables.parts,
-                    index_name: None,
-                    key_condition: KeyCondition {
-                        expression: "upload_id = :id AND part_number > :m".to_owned(),
-                        expr_attr_names: BTreeMap::new(),
-                        expr_attr_values: BTreeMap::from([
-                            (":id".to_owned(), AttributeValue::S(id.clone())),
-                            (":m".to_owned(), AttributeValue::N(marker.to_string())),
-                        ]),
-                    },
-                    filter: None,
-                    projection_expr: None,
-                    expr_attr_names: BTreeMap::new(),
-                    scan_index_forward: true,
-                    consistent_read: true,
-                    limit: req_limit,
-                    exclusive_start_key: None,
-                })
-                .map_err(error)?;
+            let page = query_upload_parts(&state, &id, Some(marker), req_limit)?;
             if page.items.len() > page_limit {
                 return Err(s3s::s3_error!(InternalError));
             }
@@ -127,38 +102,8 @@ pub(crate) async fn uploads(
             }
             let page_limit = (MAX_LIST_PAGE as usize).min(MAX_QUERY_LIMIT);
             let req_limit = (max + 1).min(page_limit);
-            let mut expr_vals = BTreeMap::from([(
-                ":ds".to_owned(),
-                AttributeValue::S(dataset_key_val(dataset.0)),
-            )]);
-            let key_expr = if let Some(after) = after.as_deref() {
-                expr_vals.insert(":a".to_owned(), AttributeValue::S(after.to_owned()));
-                "dataset_key = :ds AND object_sort > :a".to_owned()
-            } else {
-                expr_vals.insert(":s".to_owned(), AttributeValue::S(search.clone()));
-                "dataset_key = :ds AND begins_with(object_sort, :s)".to_owned()
-            };
-            let page = state
-                .s3_tables
-                .client
-                .tables()
-                .query(&QueryReq {
-                    table_id: state.s3_tables.uploads,
-                    index_name: Some("by_dataset".to_owned()),
-                    key_condition: KeyCondition {
-                        expression: key_expr,
-                        expr_attr_names: BTreeMap::new(),
-                        expr_attr_values: expr_vals,
-                    },
-                    filter: None,
-                    projection_expr: None,
-                    expr_attr_names: BTreeMap::new(),
-                    scan_index_forward: true,
-                    consistent_read: false,
-                    limit: req_limit,
-                    exclusive_start_key: None,
-                })
-                .map_err(error)?;
+            let page =
+                query_dataset_uploads(&state, dataset.0, &search, after.as_deref(), req_limit)?;
             if page.items.len() > page_limit {
                 return Err(s3s::s3_error!(InternalError));
             }

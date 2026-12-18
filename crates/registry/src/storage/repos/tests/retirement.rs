@@ -218,19 +218,7 @@ fn promotion(case: CrashCase) -> model::Result<()> {
         let mut evidence = Vec::new();
         let primary = open(1)?;
         let follower = open(2)?;
-        let coord = QuorumCoordinator::new(
-            QuorumConfig::new(GROUP, ReplicaId([1; 16]), AuthorityTerm(1)),
-            vec![QuorumPeer {
-                replica: ReplicaId([2; 16]),
-                node: "secondary".into(),
-                client: follower.applier.clone(),
-            }],
-            primary.state.clone(),
-            primary.applier.replicated_log().clone(),
-        )?;
-        primary.applier.attach_coordinator(&coord);
-        primary.router.attach_quorum_all(&coord)?;
-        follower.router.set_all_follower_mode();
+        let coord = primary.attach_quorum(&follower)?;
         let workers = primary.start();
         for (i, shard) in primary.router.shards().iter().enumerate() {
             let mut state = registry(shard)?;

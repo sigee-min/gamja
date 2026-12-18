@@ -5,9 +5,7 @@ use crate::{
     storage::RepoRecord,
     wire::{Error, Result},
 };
-use contracts::table::{
-    AttributeValue, Item, KeyCondition, KeyScalar, MAX_QUERY_LIMIT, QueryReq, QueryResp, TableKey,
-};
+use contracts::table::{AttributeValue, Item, KeyScalar, MAX_QUERY_LIMIT, QueryResp, TableKey};
 use model::ChunkId;
 use std::collections::BTreeMap;
 
@@ -82,27 +80,15 @@ fn query_rows(
     } else {
         "record_kind = :k"
     };
-    state
-        .tables
-        .client
-        .tables()
-        .query(&QueryReq {
-            table_id: state.tables.uploads().map_err(map_table_err)?,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: expression.into(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: vals,
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-            scan_index_forward: true,
-            limit: limit.min(MAX_QUERY_LIMIT),
-            exclusive_start_key: None,
-        })
-        .map_err(map_table_err)
+    super::super::query_ordered(
+        state,
+        state.tables.uploads().map_err(map_table_err)?,
+        None,
+        expression,
+        vals,
+        true,
+        limit.min(MAX_QUERY_LIMIT),
+    )
 }
 
 pub(crate) fn pending_intents(

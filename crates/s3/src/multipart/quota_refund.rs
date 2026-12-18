@@ -113,7 +113,7 @@ pub(super) fn refund_with_tx_limit<T: RefundTarget>(
             plan_refund_stripes(&stripes, rem_slots, rem_bytes)
         };
 
-        if plan.len() > max_stripe_ops_with_extra {
+        let (entries, checkpoint, tail_actions) = if plan.len() > max_stripe_ops_with_extra {
             if max_tx_items < 2 {
                 return Err(s3s::s3_error!(InternalError));
             }
@@ -123,54 +123,21 @@ pub(super) fn refund_with_tx_limit<T: RefundTarget>(
                 .min(plan.len().saturating_sub(leave_for_final))
                 .max(1);
             let chunk = &plan[..chunk_len];
-            let mut drained_s = 0u64;
-            let mut drained_b = 0u64;
-            let mut actions = Vec::with_capacity(chunk.len() + 1);
-            for &(idx, s, b) in chunk {
-                actions.push(build_stripe_add_action(
-                    state.s3_tables.multipart,
-                    idx,
-                    -(s as i128),
-                    -(b as i128),
-                    None,
-                    None,
-                ));
-                drained_s += s;
-                drained_b += b;
-            }
-            let (checkpoint, next_rev) = target.checkpoint_action(drained_s, drained_b)?;
-            actions.push(checkpoint);
-            debug_assert!(actions.len() <= max_tx_items);
+            let drained_s: u64 = chunk.iter().map(|&(_, s, _)| s).sum();
+            let drained_b: u64 = chunk.iter().map(|&(_, _, b)| b).sum();
+            let (checkpoint_action, next_rev) = target.checkpoint_action(drained_s, drained_b)?;
+            (
+                chunk,
+                Some((drained_s, drained_b, next_rev)),
+                vec![checkpoint_action],
+            )
+        } else {
+            (&plan[..], None, target.finalize_actions()?)
+        };
 
-            let _durable_op = state.quota.begin_durable_op();
-            match transact(state, actions) {
-                Ok(()) => {
-                    target.apply_checkpoint(drained_s, drained_b, next_rev);
-                    if target.release_in_memory_quota() && drained_b > 0 {
-                        state.quota.release_durable(drained_b);
-                    }
-                    conflicts = 0;
-                    continue;
-                }
-                Err(model::Error::Conflict(_)) => {
-                    if !target.reload()? {
-                        return Ok(RefundOutcome::AlreadyFinalized);
-                    }
-                    if target.remaining() != (rem_slots, rem_bytes) {
-                        conflicts = 0;
-                    } else {
-                        conflicts += 1;
-                    }
-                    continue;
-                }
-                Err(failure) => return Err(error(failure)),
-            }
-        }
-
-        let drained_b: u64 = plan.iter().map(|&(_, _, b)| b).sum();
-        let finalize_actions = target.finalize_actions()?;
-        let mut actions = Vec::with_capacity(plan.len() + finalize_actions.len());
-        for &(idx, s, b) in &plan {
+        let mut drained_b = 0u64;
+        let mut actions = Vec::with_capacity(entries.len() + tail_actions.len());
+        for &(idx, s, b) in entries {
             actions.push(build_stripe_add_action(
                 state.s3_tables.multipart,
                 idx,
@@ -179,13 +146,22 @@ pub(super) fn refund_with_tx_limit<T: RefundTarget>(
                 None,
                 None,
             ));
+            drained_b += b;
         }
-        actions.extend(finalize_actions);
+        actions.extend(tail_actions);
         debug_assert!(actions.len() <= max_tx_items);
 
         let _durable_op = state.quota.begin_durable_op();
         match transact(state, actions) {
             Ok(()) => {
+                if let Some((drained_s, drained_b, next_rev)) = checkpoint {
+                    target.apply_checkpoint(drained_s, drained_b, next_rev);
+                    if target.release_in_memory_quota() && drained_b > 0 {
+                        state.quota.release_durable(drained_b);
+                    }
+                    conflicts = 0;
+                    continue;
+                }
                 if target.release_in_memory_quota() && drained_b > 0 {
                     state.quota.release_durable(drained_b);
                 }
