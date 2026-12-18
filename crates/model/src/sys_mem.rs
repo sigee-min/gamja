@@ -2,8 +2,6 @@
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use linux::*;
-#[cfg(any(target_os = "linux", test))]
-use std::path::{Path, PathBuf};
 
 /// Detected host and container cgroup memory snapshot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -517,6 +515,7 @@ fn detect_macos_memsize() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const MIB: u64 = 1024 * 1024;
