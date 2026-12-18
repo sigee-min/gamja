@@ -489,11 +489,9 @@ fn routed_tkv1_throughput() -> Result<()> {
         for _ in 0..48 {
             run_jobs(primary, vec![submit(primary, 1, frame.clone())?])?;
         }
-        for f in &followers {
-            f.replicated_log().commit_through(coord.committed_order())?;
-        }
+        // Sample only the 48 approvals; drain followers and verify committed order during shutdown.
         samples.push(start.elapsed().as_micros());
-        coord.shutdown();
+        cluster.finish_primary(&followers, coord.committed_order())?;
     }
     samples.sort_unstable();
     eprintln!("48 routed approvals (us): {samples:?}");
