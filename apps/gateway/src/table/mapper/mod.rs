@@ -600,8 +600,8 @@ pub(crate) fn opt_str(obj: &Map<String, Value>, key: &str) -> Option<String> {
 mod tests {
     use super::*;
     use contracts::table::{PartitionDirectorySnapshot, ProvisionedThroughput, TtlSpec};
+    use parking_lot::Mutex;
     use serde_json::json;
-    use std::sync::Mutex;
 
     struct RecordingControlPlane {
         calls: Mutex<Vec<CreateTableRequest>>,
@@ -627,7 +627,7 @@ mod tests {
             unreachable!()
         }
         fn create_table(&self, req: &CreateTableRequest) -> Result<CreateTableReply, DynamoError> {
-            self.calls.lock().unwrap().push(req.clone());
+            self.calls.lock().push(req.clone());
             Ok(CreateTableReply {
                 schema: req.spec.clone().into_schema(TableId(1)),
                 directory: PartitionDirectorySnapshot {
@@ -702,7 +702,7 @@ mod tests {
             assert!(err.message.contains(field), "{err:?}");
         }
         assert!(
-            control.calls.lock().unwrap().is_empty(),
+            control.calls.lock().is_empty(),
             "control plane must receive no create_table calls on malformed input"
         );
 
@@ -719,7 +719,7 @@ mod tests {
         omitted_enabled["TimeToLiveSpecification"] = json!({ "AttributeName": "expires" });
         handle_create_table(&omitted_enabled, &control, "acct").unwrap();
 
-        let calls = control.calls.lock().unwrap();
+        let calls = control.calls.lock();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].initial_partitions, 4);
         assert_eq!(
