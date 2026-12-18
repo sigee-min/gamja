@@ -442,8 +442,11 @@ pub struct VectorQueryReq {
     pub index_name: String,
     pub partition_key: Option<AttributeValue>,
     pub vector: Vec<f32>,
+    #[serde(with = "crate::binary_serde::usize_u32")]
     pub top_k: usize,
+    #[serde(with = "crate::binary_serde::opt_usize_u32")]
     pub nprobe: Option<usize>,
+    #[serde(with = "crate::binary_serde::opt_usize_u32")]
     pub oversample: Option<usize>,
     pub filter: Option<FilterExpr>,
     pub consistent_read: bool,
@@ -508,6 +511,7 @@ pub struct VectorSearchHit {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VectorQueryResp {
     pub hits: Vec<VectorSearchHit>,
+    #[serde(with = "crate::binary_serde::usize_u32")]
     pub probed_lists: usize,
 }
 
@@ -565,6 +569,7 @@ pub struct PollCdcReq {
     pub table_id: TableId,
     pub partition_id: PartitionId,
     pub after_sequence: u64,
+    #[serde(with = "crate::binary_serde::usize_u32")]
     pub limit: usize,
 }
 
@@ -585,7 +590,7 @@ impl PollCdcReq {
 pub struct PollCdcResp {
     pub records: Vec<TableStreamRecord>,
     pub high_watermark: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub stream_generations: Vec<crate::table::schema::StreamGeneration>,
 }
 

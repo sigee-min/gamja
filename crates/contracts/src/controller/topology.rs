@@ -1,4 +1,11 @@
-use super::{MAX_DISCOVER_WAIT_MS, hex32_serde, validate_node_id};
+use super::{
+    MAX_DISCOVER_WAIT_MS,
+    delta_wire::{
+        MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_MEDIA_CLASS_BYTES, MAX_NODE_LABELS,
+        MAX_TIER_ROLE_BYTES, MAX_ZONE_BYTES,
+    },
+    hex32_serde, validate_node_id,
+};
 use crate::{
     agent::{AgentStatus, MaintenanceKind, NodeState},
     replication::{
@@ -20,31 +27,31 @@ pub(super) fn validate_hierarchy_metadata(
     labels: &BTreeMap<String, String>,
 ) -> Result<()> {
     if let Some(zone) = zone
-        && (zone.is_empty() || zone.len() > 128)
+        && (zone.is_empty() || zone.len() > MAX_ZONE_BYTES)
     {
         return Err(Error::InvalidArgument("invalid node zone metadata".into()));
     }
     if let Some(media) = media_class
-        && (media.is_empty() || media.len() > 64)
+        && (media.is_empty() || media.len() > MAX_MEDIA_CLASS_BYTES)
     {
         return Err(Error::InvalidArgument(
             "invalid node media_class metadata".into(),
         ));
     }
     if let Some(tier) = tier_role
-        && (tier.is_empty() || tier.len() > 64)
+        && (tier.is_empty() || tier.len() > MAX_TIER_ROLE_BYTES)
     {
         return Err(Error::InvalidArgument(
             "invalid node tier_role metadata".into(),
         ));
     }
-    if labels.len() > 64 {
+    if labels.len() > MAX_NODE_LABELS {
         return Err(Error::InvalidArgument(
             "node labels exceed 64 entries".into(),
         ));
     }
     for (k, v) in labels {
-        if k.is_empty() || k.len() > 128 || v.len() > 256 {
+        if k.is_empty() || k.len() > MAX_LABEL_KEY_BYTES || v.len() > MAX_LABEL_VALUE_BYTES {
             return Err(Error::InvalidArgument(
                 "invalid node label key or value".into(),
             ));
@@ -75,6 +82,7 @@ pub struct AgentRecord {
     pub media_class: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_role: Option<String>,
+    #[serde(with = "crate::binary_serde::canonical_map_u16")]
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_affinity: Option<u8>,
@@ -111,6 +119,7 @@ pub struct ReplicaGroupRecord {
     pub group_id: ReplicaGroupId,
     pub leader_replica: ReplicaId,
     pub term: AuthorityTerm,
+    #[serde(with = "crate::binary_serde::vec_u8_len")]
     pub members: Vec<ReplicaId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub erasure: Option<ErasureScheme>,
@@ -171,6 +180,7 @@ pub struct HeartbeatRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_role: Option<String>,
     #[serde(default)]
+    #[serde(with = "crate::binary_serde::canonical_map_u16")]
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_affinity: Option<u8>,

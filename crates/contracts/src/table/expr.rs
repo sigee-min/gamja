@@ -326,6 +326,7 @@ pub struct QueryReq {
     pub consistent_read: bool,
     pub scan_index_forward: bool,
     /// Maximum items evaluated before applying the filter.
+    #[serde(with = "crate::binary_serde::usize_u32")]
     pub limit: usize,
     /// Primary queries use the base key. Secondary queries echo the complete
     /// prior cursor, including the opaque physical index and base position.
@@ -419,6 +420,7 @@ impl QueryReq {
 pub struct QueryResp {
     pub items: Vec<Item>,
     pub last_evaluated_key: Option<TableKey>,
+    #[serde(with = "crate::binary_serde::usize_u32")]
     pub scanned_count: usize,
 }
 
@@ -434,6 +436,7 @@ pub struct ScanReq {
     pub segment: u32,
     pub total_segments: u32,
     /// Maximum items evaluated before applying the filter.
+    #[serde(with = "crate::binary_serde::usize_u32")]
     pub limit: usize,
     pub exclusive_start_key: Option<TableKey>,
 }
@@ -474,5 +477,6 @@ pub struct ScanResp {
     pub items: Vec<Item>,
     /// Exclusive resume key. A full evaluation budget yields a key even at a partition boundary.
     pub last_evaluated_key: Option<TableKey>,
+    #[serde(with = "crate::binary_serde::usize_u32")]
     pub scanned_count: usize,
 }

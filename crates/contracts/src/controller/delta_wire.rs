@@ -124,8 +124,6 @@ pub fn maintenance_mask_to_kinds(mask: u8) -> Result<Vec<MaintenanceKind>> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeDescriptor {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group_id: Option<crate::replication::ReplicaGroupId>,
     pub node_id: String,
     pub pool_id: String,
     #[serde(default)]
@@ -139,10 +137,12 @@ pub struct NodeDescriptor {
     pub media_class: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_role: Option<String>,
-    #[serde(default)]
+    #[serde(default, with = "crate::binary_serde::canonical_map_u16")]
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_affinity: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<crate::replication::ReplicaGroupId>,
     #[serde(default)]
     pub version: String,
 }
@@ -197,6 +197,7 @@ impl NodeDescriptor {
 pub struct HeartbeatQuorum {
     pub fenced: bool,
     pub draining: bool,
+    #[serde(with = "crate::binary_serde::vec_u8_len")]
     pub peers: Vec<crate::replication::PeerStatus>,
 }
 
@@ -239,9 +240,9 @@ pub struct HeartbeatItem {
     #[serde(default)]
     pub s3_fifo_hits_total: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reconcile_report: Option<ReconcileReport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quorum: Option<HeartbeatQuorum>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile_report: Option<ReconcileReport>,
 }
 
 impl HeartbeatItem {
@@ -383,6 +384,8 @@ impl HeartbeatBatchReply {
 pub struct LivenessDeltaReply {
     pub revision: u64,
     pub epoch: u64,
+    #[serde(with = "crate::binary_serde::usize_u32")]
     pub accepted_alive: usize,
+    #[serde(with = "crate::binary_serde::usize_u32")]
     pub transitions_committed: usize,
 }

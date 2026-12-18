@@ -13,11 +13,11 @@ use std::fmt;
 pub enum NodeState {
     #[default]
     Active,
-    Degraded,
     Cordoned,
     Draining,
     Maintenance,
     Fenced,
+    Degraded,
 }
 
 impl NodeState {
@@ -220,7 +220,7 @@ pub struct AgentStatus {
     pub rpc_addr: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_addr: Option<String>,
-    #[serde(default)]
+    #[serde(default, with = "crate::binary_serde::vec_u8_len")]
     pub in_flight_maintenance: Vec<MaintenanceKind>,
 }
 

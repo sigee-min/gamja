@@ -22,7 +22,11 @@ pub struct AutoRagStats {
     pub failed_events: u64,
     pub dlq_count: u64,
     pub last_sync_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::binary_serde::opt_str_u32"
+    )]
     pub last_error: Option<String>,
 }
 
@@ -30,9 +34,6 @@ pub struct AutoRagStats {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocChunkIndexRecord {
-    pub derivation: super::DerivationFingerprint,
-    /// False while incompatible rows may have been partially written.
-    pub committed: bool,
     pub policy_id: String,
     pub bucket: String,
     pub object_key: String,
@@ -43,6 +44,9 @@ pub struct DocChunkIndexRecord {
     #[serde(default)]
     pub chunk_item_keys: Vec<(String, String)>,
     pub updated_at_ms: u64,
+    pub derivation: super::DerivationFingerprint,
+    /// False while incompatible rows may have been partially written.
+    pub committed: bool,
 }
 
 impl DocChunkIndexRecord {
@@ -79,6 +83,7 @@ pub struct AutoRagDlqEntry {
     pub event_type: String,
     pub bucket: String,
     pub object_key: String,
+    #[serde(with = "crate::binary_serde::str_u32")]
     pub error: String,
     pub retry_count: u32,
     pub failed_at_ms: u64,
@@ -196,9 +201,17 @@ pub struct AutoRagObjectEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
     pub timestamp_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::binary_serde::opt_raw_bytes"
+    )]
     pub payload: Option<Vec<u8>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::binary_serde::opt_vec_raw_bytes"
+    )]
     pub source_chunks: Option<Vec<Vec<u8>>>,
 }
 

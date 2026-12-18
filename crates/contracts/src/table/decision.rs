@@ -59,18 +59,77 @@ impl TableForkBinding {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+macro_rules! versioned_binary_serde {
+    ($ty:ident, $remote:ident, $remote_str:literal, $ver:literal, $ver_err:literal, $val_err:literal) => {
+        impl Serialize for $ty {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                s: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                if s.is_human_readable() {
+                    $remote::serialize(self, s)
+                } else {
+                    self.validate().map_err(serde::ser::Error::custom)?;
+                    #[derive(Serialize)]
+                    struct V<'a>(u8, #[serde(with = $remote_str)] &'a $ty);
+                    V($ver, self).serialize(s)
+                }
+            }
+        }
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                d: D,
+            ) -> std::result::Result<Self, D::Error> {
+                if d.is_human_readable() {
+                    $remote::deserialize(d)
+                } else {
+                    #[derive(Deserialize)]
+                    struct V(u8, #[serde(with = $remote_str)] $ty);
+                    let V(ver, val) = V::deserialize(d)?;
+                    if ver != $ver {
+                        return Err(serde::de::Error::custom($ver_err));
+                    }
+                    val.validate()
+                        .map_err(|_| serde::de::Error::custom($val_err))?;
+                    Ok(val)
+                }
+            }
+        }
+    };
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BranchReservation {
     pub branch: String,
     pub revision: u64,
     pub incarnation: u64,
     pub operation: [u8; 16],
     pub placement: BranchPlacement,
+    pub phase: BranchPhase,
     /// None for a single physical owner. The coordinator group remains
     /// stable across leadership changes for a distributed table fork.
     pub fork: Option<Box<TableForkBinding>>,
-    pub phase: BranchPhase,
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "BranchReservation")]
+struct BranchReservationSerde {
+    branch: String,
+    revision: u64,
+    incarnation: u64,
+    operation: [u8; 16],
+    placement: BranchPlacement,
+    phase: BranchPhase,
+    fork: Option<Box<TableForkBinding>>,
+}
+versioned_binary_serde!(
+    BranchReservation,
+    BranchReservationSerde,
+    "BranchReservationSerde",
+    3,
+    "invalid branch reservation version",
+    "invalid branch reservation"
+);
 
 impl BranchReservation {
     /// Physical high water survives frame removal. A delayed install must never
@@ -234,7 +293,7 @@ impl BranchReservation {
 
 /// A projection ID has one claim regardless of requested mode or origin.
 /// A vacant row remains as the high water mark for delayed deletes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectionClaim {
     pub id: crate::projection_id::ProjectionId,
     pub revision: u64,
@@ -242,9 +301,30 @@ pub struct ProjectionClaim {
     pub operation: [u8; 16],
     pub fingerprint: [u8; 32],
     pub placement: BranchPlacement,
-    pub origin: Option<Box<BranchReservation>>,
     pub phase: BranchPhase,
+    pub origin: Option<Box<BranchReservation>>,
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ProjectionClaim")]
+struct ProjectionClaimSerde {
+    id: crate::projection_id::ProjectionId,
+    revision: u64,
+    incarnation: u64,
+    operation: [u8; 16],
+    fingerprint: [u8; 32],
+    placement: BranchPlacement,
+    phase: BranchPhase,
+    origin: Option<Box<BranchReservation>>,
+}
+versioned_binary_serde!(
+    ProjectionClaim,
+    ProjectionClaimSerde,
+    "ProjectionClaimSerde",
+    3,
+    "invalid projection claim version",
+    "invalid projection claim"
+);
 
 impl ProjectionClaim {
     pub fn lookup(
@@ -367,7 +447,7 @@ impl InventoryHold {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BranchDecision {
     ProjectionRead(crate::projection_id::ProjectionId),
     ProjectionCas {
@@ -385,6 +465,79 @@ pub enum BranchDecision {
         expected: Option<Box<BranchReservation>>,
         next: BranchReservation,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+enum BranchDecisionBin<'a> {
+    Read(std::borrow::Cow<'a, str>),
+    CompareExchange(
+        Option<std::borrow::Cow<'a, BranchReservation>>,
+        std::borrow::Cow<'a, BranchReservation>,
+    ),
+    ProbeBranch(std::borrow::Cow<'a, BranchReservation>, u64, u64),
+    ProjectionRead(std::borrow::Cow<'a, crate::projection_id::ProjectionId>),
+    ProjectionCas(
+        Option<std::borrow::Cow<'a, ProjectionClaim>>,
+        std::borrow::Cow<'a, ProjectionClaim>,
+    ),
+    ProbeProjection(std::borrow::Cow<'a, ProjectionClaim>, u64, u64),
+}
+
+impl Serialize for BranchDecision {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use std::borrow::Cow::Borrowed;
+        match self {
+            Self::Read(id) => BranchDecisionBin::Read(Borrowed(id)),
+            Self::CompareExchange { expected, next } => BranchDecisionBin::CompareExchange(
+                expected.as_deref().map(Borrowed),
+                Borrowed(next),
+            ),
+            Self::Probe {
+                hold,
+                epoch,
+                revision,
+            } => match hold.as_ref() {
+                InventoryHold::Branch(b) => {
+                    BranchDecisionBin::ProbeBranch(Borrowed(b), *epoch, *revision)
+                }
+                InventoryHold::Projection(p) => {
+                    BranchDecisionBin::ProbeProjection(Borrowed(p), *epoch, *revision)
+                }
+            },
+            Self::ProjectionRead(id) => BranchDecisionBin::ProjectionRead(Borrowed(id)),
+            Self::ProjectionCas { expected, next } => {
+                BranchDecisionBin::ProjectionCas(expected.as_deref().map(Borrowed), Borrowed(next))
+            }
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for BranchDecision {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Ok(match BranchDecisionBin::deserialize(d)? {
+            BranchDecisionBin::Read(id) => Self::Read(id.into_owned()),
+            BranchDecisionBin::CompareExchange(expected, next) => Self::CompareExchange {
+                expected: expected.map(|b| Box::new(b.into_owned())),
+                next: next.into_owned(),
+            },
+            BranchDecisionBin::ProbeBranch(b, epoch, revision) => Self::Probe {
+                hold: Box::new(InventoryHold::Branch(b.into_owned())),
+                epoch,
+                revision,
+            },
+            BranchDecisionBin::ProjectionRead(id) => Self::ProjectionRead(id.into_owned()),
+            BranchDecisionBin::ProjectionCas(expected, next) => Self::ProjectionCas {
+                expected: expected.map(|p| Box::new(p.into_owned())),
+                next: Box::new(next.into_owned()),
+            },
+            BranchDecisionBin::ProbeProjection(p, epoch, revision) => Self::Probe {
+                hold: Box::new(InventoryHold::Projection(p.into_owned())),
+                epoch,
+                revision,
+            },
+        })
+    }
 }
 
 impl BranchDecision {
@@ -418,12 +571,35 @@ impl BranchDecision {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecisionId {
     /// Assigned by the reserving primary. Never part of the logical token key.
     pub authority: Option<DecisionAuthority>,
     pub scope: [u8; 32],
     pub transaction: TransactId,
+}
+
+impl Serialize for DecisionId {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut auth = [0u8; 24];
+        if let Some(a) = self.authority {
+            auth[..16].copy_from_slice(&a.group.0);
+            auth[16..24].copy_from_slice(&a.term.get().to_be_bytes());
+        }
+        (self.scope, self.transaction.0, auth).serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for DecisionId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let (scope, tx, auth) = <([u8; 32], [u8; 16], [u8; 24])>::deserialize(d)?;
+        let mut bytes = [0u8; Self::ENCODED_LEN];
+        bytes[..32].copy_from_slice(&scope);
+        bytes[32..48].copy_from_slice(&tx);
+        bytes[48..72].copy_from_slice(&auth);
+        Self::decode_from(&mut model::binary::ByteCursor::new(&bytes))
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl DecisionId {
@@ -527,10 +703,10 @@ pub struct Participant {
 pub struct Reservation {
     pub id: DecisionId,
     pub digest: [u8; 32],
+    pub attempt: u64,
     /// Immutable across retries. Independent of lock leases and replay retention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_before_ms: Option<u64>,
-    pub attempt: u64,
     /// Strictly increasing. Duplicate or noncanonical identities are invalid.
     pub participants: Vec<Participant>,
     /// In canonical participant order. Empty for local shard transactions.
@@ -631,8 +807,8 @@ impl Reservation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
-    Commit,
     Abort,
+    Commit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -794,6 +970,7 @@ pub enum DecisionRequest {
     /// Follow next even for empty buckets. Only pending identities count toward the limit.
     Unresolved {
         cursor: DecisionCursor,
+        #[serde(with = "crate::binary_serde::usize_u32")]
         limit: usize,
     },
     /// Unbound only inside the routing Agent. Agent peers require exact authority.
@@ -880,18 +1057,17 @@ impl DecisionRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecisionReply {
-    Record(DecisionRecord),
-    /// Exact Reserve replay after terminal retention. Advancing still requires CAS.
-    Expired(DecisionRecord),
     Absent,
     /// Definite identity, vote, outcome or revision mismatch.
     Rejected,
+    Record(DecisionRecord),
     Page {
         records: Vec<DecisionRecord>,
         next: Option<DecisionCursor>,
     },
+    /// Exact Reserve replay after terminal retention. Advancing still requires CAS.
+    Expired(DecisionRecord),
     Branch(Option<BranchReservation>),
-    Projection(Option<Box<ProjectionClaim>>),
     /// A matching frame includes tombstones and pending clones. The mount
     /// digest covers every participating shard, not just the matching store.
     BranchInventory {
@@ -901,6 +1077,7 @@ pub enum DecisionReply {
         evidence: [u8; 32],
         location: Option<u32>,
     },
+    Projection(Option<Box<ProjectionClaim>>),
 }
 
 /// Narrow port for branch writers. Routing and peer authority are never

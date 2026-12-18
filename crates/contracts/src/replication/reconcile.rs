@@ -99,8 +99,7 @@ impl ReconcilePolicy {
 }
 
 /// Safety brake that paused or aborted a self-healing sweep.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrakeReason {
     GraceWindowPending,
     ClusterUnhealthyRatioExceeded {
@@ -110,6 +109,57 @@ pub enum BrakeReason {
     },
     BandwidthBudgetExhausted,
     InsufficientHealthyTargets,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    remote = "BrakeReason",
+    tag = "reason",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum BrakeReasonJson {
+    GraceWindowPending,
+    ClusterUnhealthyRatioExceeded {
+        unhealthy_nodes: usize,
+        total_nodes: usize,
+        limit_bps: u16,
+    },
+    BandwidthBudgetExhausted,
+    InsufficientHealthyTargets,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "BrakeReason")]
+enum BrakeReasonBin {
+    GraceWindowPending,
+    ClusterUnhealthyRatioExceeded {
+        unhealthy_nodes: usize,
+        total_nodes: usize,
+        limit_bps: u16,
+    },
+    BandwidthBudgetExhausted,
+    InsufficientHealthyTargets,
+}
+
+impl Serialize for BrakeReason {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            BrakeReasonJson::serialize(self, s)
+        } else {
+            BrakeReasonBin::serialize(self, s)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BrakeReason {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        if d.is_human_readable() {
+            BrakeReasonJson::deserialize(d)
+        } else {
+            BrakeReasonBin::deserialize(d)
+        }
+    }
 }
 
 /// Health classification for one erasure-coded stripe.
@@ -196,6 +246,7 @@ pub struct ReplicationStatus {
     pub committed_order: u64,
     pub applied_order: u64,
     pub fenced: bool,
+    #[serde(with = "crate::binary_serde::vec_u8_len")]
     pub peers: Vec<PeerStatus>,
     pub local_shards: u64,
     pub local_shard_bytes: u64,

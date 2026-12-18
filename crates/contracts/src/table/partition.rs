@@ -245,9 +245,10 @@ impl TryFrom<u8> for SplitSealRole {
 /// and monotonic split operation identity guard.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SplitSealReq {
-    pub role: SplitSealRole,
     pub table_id: TableId,
+    #[serde(with = "crate::binary_serde::raw_bytes")]
     pub start_pk: Vec<u8>,
+    #[serde(with = "crate::binary_serde::opt_raw_bytes")]
     pub end_pk: Option<Vec<u8>>,
     /// When `Some(expected)`, the seal succeeds only if the current persisted `owner_token`
     /// equals `expected` (or the fence is already identically in the target state for `op_id`).
@@ -256,6 +257,7 @@ pub struct SplitSealReq {
     pub owner_token: u64,
     /// Nonzero monotonic split operation identity.
     pub op_id: u64,
+    pub role: SplitSealRole,
 }
 
 impl SplitSealReq {
@@ -394,9 +396,12 @@ impl SplitSealReq {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SplitPurgeReq {
     pub table_id: TableId,
+    #[serde(with = "crate::binary_serde::raw_bytes")]
     pub keep_start_pk: Vec<u8>,
+    #[serde(with = "crate::binary_serde::opt_raw_bytes")]
     pub keep_end_pk: Option<Vec<u8>>,
     /// Exclusive row-key cursor from the previous [`SplitPurgePage::next_cursor`].
+    #[serde(with = "crate::binary_serde::opt_raw_bytes")]
     pub after_row_key: Option<Vec<u8>>,
     /// Monotonic split operation identity (`0` = unguarded direct test purge, `> 0` = controller op).
     pub op_id: u64,
@@ -406,6 +411,7 @@ pub struct SplitPurgeReq {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SplitPurgePage {
     pub purged: u64,
-    pub next_cursor: Option<Vec<u8>>,
     pub complete: bool,
+    #[serde(with = "crate::binary_serde::opt_raw_bytes")]
+    pub next_cursor: Option<Vec<u8>>,
 }

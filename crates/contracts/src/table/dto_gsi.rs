@@ -70,9 +70,9 @@ impl GsiMutation {
 /// Routed batch of GSI index mutations targeting a single owning partition.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ApplyGsiBatchReq {
+    pub directory_epoch: u64,
     pub table_id: TableId,
     pub partition_id: PartitionId,
-    pub directory_epoch: u64,
     pub mutations: Vec<GsiMutation>,
 }
 
