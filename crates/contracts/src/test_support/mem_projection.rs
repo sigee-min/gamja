@@ -3,10 +3,9 @@
 use crate::{
     files::{FilesError, ROOT_INODE},
     unified_view::{
-        CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedChunkSpan,
-        ProjectedDirPage, ProjectedInode, ProjectedInodeKind, ProjectedSourceObject,
-        ProjectionActor, ProjectionId, ProjectionMode, ProjectionPort, ProjectionRbacScope,
-        ProjectionRef, ProjectionSource, normalize_relative_path,
+        CreateProjectionReq, DeleteProjectionReq, ProjectedChunkSpan, ProjectedDirPage,
+        ProjectedInode, ProjectedInodeKind, ProjectionActor, ProjectionId, ProjectionPort,
+        ProjectionRef, normalize_relative_path,
     },
 };
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
@@ -25,7 +24,6 @@ struct Backing {
     chunks: BTreeMap<[u8; 32], Vec<u8>>,
     projs: BTreeMap<ProjectionId, StoredProjection>,
     reads: Vec<(u64, u64, u64)>,
-    reverse_readdir: bool,
 }
 
 /// Reusable in-memory [`ProjectionPort`] supporting multi-level paths, chunked reads, RBAC,
@@ -52,46 +50,6 @@ impl MemProjection {
 
     pub fn reads(&self) -> Vec<(u64, u64, u64)> {
         self.0.lock().reads.clone()
-    }
-
-    pub fn set_reverse_readdir(&self, reverse: bool) {
-        self.0.lock().reverse_readdir = reverse;
-    }
-
-    /// Seed a COW projection owned by `owner` with an optional `/doc.txt` file containing `body`.
-    pub fn seed_cow(&self, id: &str, owner: &str, doc_body: Option<&[u8]>) -> Result<ProjectionId> {
-        let pid = ProjectionId::parse(id)?;
-        let entries = match doc_body {
-            Some(body) => {
-                let rec = self.put_chunk(body);
-                vec![ProjectedSourceObject {
-                    logical_path: "doc.txt".into(),
-                    size_bytes: body.len() as u64,
-                    chunks: vec![ProjectedChunkSpan::from_receipt(0, body.len() as u64, &rec)],
-                }]
-            }
-            None => Vec::new(),
-        };
-        self.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
-            projection_id: pid.clone(),
-            export_path: format!("/proj/{id}"),
-            source: ProjectionSource::S3Bucket {
-                bucket: "b".into(),
-                prefix: String::new(),
-            },
-            mode: ProjectionMode::CowBranchOverlay {
-                branch_id: crate::BranchId::parse("dev")?,
-            },
-            rbac: ProjectionRbacScope {
-                owner_principal: owner.into(),
-                allowed_principals: Vec::new(),
-                allow_read_roles: Vec::new(),
-                allow_write_roles: Vec::new(),
-                read_only_for_non_owners: true,
-            },
-            entries,
-        }))?;
-        Ok(pid)
     }
 }
 
@@ -271,16 +229,12 @@ impl ProjectionPort for MemProjection {
         let g = self.0.lock();
         let st = g.projs.get(id).ok_or(Error::NotFound)?;
         st.pref.rbac.authorize(p, r, false)?;
-        let mut out: Vec<_> = st
+        Ok(st
             .dentries
             .iter()
             .filter(|((d, _), _)| *d == dir)
             .filter_map(|(_, c)| st.inodes.get(c).cloned())
-            .collect();
-        if g.reverse_readdir {
-            out.reverse();
-        }
-        Ok(out)
+            .collect())
     }
 
     fn readdir_page(

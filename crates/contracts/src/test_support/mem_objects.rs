@@ -1,7 +1,7 @@
 //! Thread-safe in-memory [`ObjectService`] and [`ObjectPublication`] fake for tests.
 #![allow(clippy::disallowed_types)]
 
-use crate::{ObjectCloning, ObjectPublication, ObjectService, branch::BRANCH_ENVELOPE_PREFIX};
+use crate::{ObjectCloning, ObjectPublication, ObjectService};
 use model::{
     ChunkId, DatasetId, Error, FileReference, ObjectCondition, ObjectInfo, ObjectPage,
     PublicationRequest, Result,
@@ -20,33 +20,18 @@ struct StoredObject {
     data: Vec<u8>,
 }
 
-#[derive(Clone)]
-enum BranchEntry {
-    Live(Box<StoredObject>),
-    Deleted,
-}
-
 #[derive(Default)]
 struct State {
     main: BTreeMap<(u64, String), StoredObject>,
-    branch: BTreeMap<(u64, String, String), BranchEntry>,
     publications: BTreeMap<(u64, [u8; 32]), (ChunkId, ObjectInfo)>,
     next_generation: u64,
 }
 
 /// In-memory [`ObjectService`] + [`ObjectPublication`] fake suitable for gateway, console,
 /// registry, and unit tests.
-///
-/// By default keys are stored verbatim (`branch_envelopes = false`) and deleting a missing key
-/// under [`ObjectCondition::Any`] succeeds idempotently (`strict_delete = false`), matching
-/// production `FileObjects` semantics. Enable `.with_branch_envelopes(true)` for `\x1ebr\x1e`
-/// branch-overlay isolation with `main` read fallback, or `.with_strict_delete(true)` when tests
-/// expect [`Error::NotFound`] on missing deletes.
 pub struct MemObjects {
     state: Mutex<State>,
     export_id: [u8; 16],
-    modified_unix_seconds: Option<u64>,
-    branch_envelopes: bool,
     strict_delete: bool,
     cloning: bool,
 }
@@ -62,8 +47,6 @@ impl MemObjects {
         Self {
             state: Mutex::new(State::default()),
             export_id: [1; 16],
-            modified_unix_seconds: Some(DEFAULT_MTIME_UNIX_SECS),
-            branch_envelopes: false,
             strict_delete: false,
             cloning: false,
         }
@@ -71,17 +54,6 @@ impl MemObjects {
 
     pub fn with_export_id(mut self, export_id: [u8; 16]) -> Self {
         self.export_id = export_id;
-        self
-    }
-
-    pub fn with_modified_unix_seconds(mut self, ts: Option<u64>) -> Self {
-        self.modified_unix_seconds = ts;
-        self
-    }
-
-    /// Enable `\x1ebr\x1e<branch>\x1e<as_of>\x1e<key>` overlay isolation with `main` fallback.
-    pub fn with_branch_envelopes(mut self, enabled: bool) -> Self {
-        self.branch_envelopes = enabled;
         self
     }
 
@@ -108,40 +80,15 @@ impl MemObjects {
             .map(model::PutOutcome::into_info)
     }
 
-    /// Seed or overwrite an object with an explicit `modified_unix_seconds` timestamp.
-    pub fn put_bytes_with_mtime(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        data: impl AsRef<[u8]>,
-        modified_unix_seconds: Option<u64>,
-    ) -> Result<ObjectInfo> {
-        let mut info = self.put_bytes(dataset, key, data)?;
-        info.modified_unix_seconds = modified_unix_seconds;
-        let mut state = self.lock();
-        if let Some((scope, inner)) = self.parse_envelope(key) {
-            if let Some(BranchEntry::Live(stored)) =
-                state.branch.get_mut(&(dataset.0, scope, inner.to_owned()))
-            {
-                stored.info.modified_unix_seconds = modified_unix_seconds;
-            }
-        } else {
-            let main_key = self.normalize_main_key(key).to_owned();
-            if let Some(stored) = state.main.get_mut(&(dataset.0, main_key)) {
-                stored.info.modified_unix_seconds = modified_unix_seconds;
-            }
-        }
-        Ok(info)
-    }
-
     /// Convenience helper to read raw payload bytes of a stored object.
     pub fn get_bytes(&self, dataset: DatasetId, key: &str) -> Option<Vec<u8>> {
-        let state = self.lock();
-        self.resolve_stored(&state, dataset, key)
+        self.lock()
+            .main
+            .get(&(dataset.0, key.to_owned()))
             .map(|entry| entry.data.clone())
     }
 
-    /// Number of live objects stored in the primary (`main`) namespace.
+    /// Number of live objects stored.
     pub fn len(&self) -> usize {
         self.lock().main.len()
     }
@@ -152,53 +99,6 @@ impl MemObjects {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn parse_envelope<'a>(&self, key: &'a str) -> Option<(String, &'a str)> {
-        if !self.branch_envelopes {
-            return None;
-        }
-        let rest = key.strip_prefix(BRANCH_ENVELOPE_PREFIX)?;
-        let (branch, tail) = rest.split_once('\x1e')?;
-        let (as_of, inner) = tail.split_once('\x1e')?;
-        if branch == "main" && as_of.is_empty() {
-            return None;
-        }
-        Some((format!("{branch}\x1e{as_of}"), inner))
-    }
-
-    fn normalize_main_key<'a>(&self, key: &'a str) -> &'a str {
-        if !self.branch_envelopes {
-            return key;
-        }
-        if let Some(rest) = key.strip_prefix(BRANCH_ENVELOPE_PREFIX)
-            && let Some((branch, tail)) = rest.split_once('\x1e')
-            && let Some((as_of, inner)) = tail.split_once('\x1e')
-            && branch == "main"
-            && as_of.is_empty()
-        {
-            return inner;
-        }
-        key
-    }
-
-    fn resolve_stored<'a>(
-        &self,
-        state: &'a State,
-        dataset: DatasetId,
-        key: &str,
-    ) -> Option<&'a StoredObject> {
-        if let Some((scope, inner)) = self.parse_envelope(key) {
-            if let Some(entry) = state.branch.get(&(dataset.0, scope, inner.to_owned())) {
-                return match entry {
-                    BranchEntry::Live(obj) => Some(obj),
-                    BranchEntry::Deleted => None,
-                };
-            }
-            return state.main.get(&(dataset.0, inner.to_owned()));
-        }
-        let main_key = self.normalize_main_key(key);
-        state.main.get(&(dataset.0, main_key.to_owned()))
     }
 
     fn check_condition(current: Option<&ObjectInfo>, condition: ObjectCondition) -> Result<()> {
@@ -242,52 +142,8 @@ impl MemObjects {
             bytes.len() as u64,
             Some(ChunkId::from_bytes(bytes)),
             application_metadata.to_vec(),
-            self.modified_unix_seconds,
+            Some(DEFAULT_MTIME_UNIX_SECS),
         )
-    }
-
-    fn list_branch(
-        &self,
-        state: &State,
-        dataset: DatasetId,
-        scope: &str,
-        inner_prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> ObjectPage {
-        let env_prefix = format!("{BRANCH_ENVELOPE_PREFIX}{scope}\x1e");
-        let after_inner = after.map(|a| a.strip_prefix(&env_prefix).unwrap_or(a));
-
-        let mut merged: BTreeMap<String, ObjectInfo> = BTreeMap::new();
-        for ((ds, key), stored) in &state.main {
-            if *ds == dataset.0
-                && key.starts_with(inner_prefix)
-                && after_inner.is_none_or(|a| key.as_str() > a)
-            {
-                let mut info = stored.info.clone();
-                info.key = format!("{env_prefix}{key}");
-                merged.insert(key.clone(), info);
-            }
-        }
-        for ((ds, entry_scope, key), entry) in &state.branch {
-            if *ds != dataset.0 || entry_scope != scope || !key.starts_with(inner_prefix) {
-                continue;
-            }
-            if after_inner.is_some_and(|a| key.as_str() <= a) {
-                continue;
-            }
-            match entry {
-                BranchEntry::Live(stored) => {
-                    let mut info = stored.info.clone();
-                    info.key = format!("{env_prefix}{key}");
-                    merged.insert(key.clone(), info);
-                }
-                BranchEntry::Deleted => {
-                    merged.remove(key);
-                }
-            }
-        }
-        paginate_objects(merged.into_values(), limit)
     }
 }
 
@@ -316,12 +172,11 @@ impl ObjectService for MemObjects {
 
     fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
         let state = self.lock();
-        let stored = self
-            .resolve_stored(&state, dataset, key)
-            .ok_or(Error::NotFound)?;
-        let mut info = stored.info.clone();
-        info.key = key.to_owned();
-        Ok(info)
+        state
+            .main
+            .get(&(dataset.0, key.to_owned()))
+            .map(|stored| stored.info.clone())
+            .ok_or(Error::NotFound)
     }
 
     fn put_object(
@@ -346,38 +201,15 @@ impl ObjectService for MemObjects {
         application_metadata: &[u8],
     ) -> Result<model::PutOutcome> {
         let mut state = self.lock();
-        let current = self
-            .resolve_stored(&state, dataset, key)
+        let current = state
+            .main
+            .get(&(dataset.0, key.to_owned()))
             .map(|s| s.info.clone());
         Self::check_condition(current.as_ref(), condition)?;
-
-        if let Some((scope, inner)) = self.parse_envelope(key) {
-            let info = self.build_info(
-                &mut state,
-                dataset,
-                key.to_owned(),
-                input,
-                application_metadata,
-            )?;
-            let stored = StoredObject {
-                info: info.clone(),
-                data: input.to_vec(),
-            };
-            state.branch.insert(
-                (dataset.0, scope, inner.to_owned()),
-                BranchEntry::Live(Box::new(stored)),
-            );
-            return Ok(model::PutOutcome::Committed {
-                info,
-                stored_bytes: input.len() as u64,
-            });
-        }
-
-        let main_key = self.normalize_main_key(key).to_owned();
         let info = self.build_info(
             &mut state,
             dataset,
-            main_key.clone(),
+            key.to_owned(),
             input,
             application_metadata,
         )?;
@@ -385,11 +217,9 @@ impl ObjectService for MemObjects {
             info: info.clone(),
             data: input.to_vec(),
         };
-        state.main.insert((dataset.0, main_key), stored);
-        let mut out = info;
-        out.key = key.to_owned();
+        state.main.insert((dataset.0, key.to_owned()), stored);
         Ok(model::PutOutcome::Committed {
-            info: out,
+            info,
             stored_bytes: input.len() as u64,
         })
     }
@@ -402,8 +232,9 @@ impl ObjectService for MemObjects {
         output: &mut dyn Write,
     ) -> Result<()> {
         let state = self.lock();
-        let stored = self
-            .resolve_stored(&state, object.dataset_id, &object.key)
+        let stored = state
+            .main
+            .get(&(object.dataset_id.0, object.key.clone()))
             .ok_or(Error::NotFound)?;
         let end = offset
             .checked_add(length)
@@ -426,8 +257,9 @@ impl ObjectService for MemObjects {
         condition: ObjectCondition,
     ) -> Result<()> {
         let mut state = self.lock();
-        let current = self
-            .resolve_stored(&state, dataset, key)
+        let current = state
+            .main
+            .get(&(dataset.0, key.to_owned()))
             .map(|s| s.info.clone());
         match condition {
             ObjectCondition::Any => {
@@ -447,15 +279,7 @@ impl ObjectService for MemObjects {
                 None => return Err(Error::NotFound),
             },
         }
-
-        if let Some((scope, inner)) = self.parse_envelope(key) {
-            state
-                .branch
-                .insert((dataset.0, scope, inner.to_owned()), BranchEntry::Deleted);
-            return Ok(());
-        }
-        let main_key = self.normalize_main_key(key).to_owned();
-        state.main.remove(&(dataset.0, main_key));
+        state.main.remove(&(dataset.0, key.to_owned()));
         Ok(())
     }
 
@@ -467,18 +291,13 @@ impl ObjectService for MemObjects {
         limit: usize,
     ) -> Result<ObjectPage> {
         let state = self.lock();
-        if let Some((scope, inner_prefix)) = self.parse_envelope(prefix) {
-            return Ok(self.list_branch(&state, dataset, &scope, inner_prefix, after, limit));
-        }
-        let main_prefix = self.normalize_main_key(prefix);
-        let main_after = after.map(|a| self.normalize_main_key(a));
         let iter = state
             .main
             .iter()
             .filter(|((ds, key), _)| {
                 *ds == dataset.0
-                    && key.starts_with(main_prefix)
-                    && main_after.is_none_or(|a| key.as_str() > a)
+                    && key.starts_with(prefix)
+                    && after.is_none_or(|a| key.as_str() > a)
             })
             .map(|(_, stored)| stored.info.clone());
         Ok(paginate_objects(iter, limit))
@@ -486,33 +305,14 @@ impl ObjectService for MemObjects {
 
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
         let mut state = self.lock();
-        if let Some((scope, inner_src)) = self.parse_envelope(source) {
-            let inner_dst = self
-                .parse_envelope(destination)
-                .map_or(destination, |(_, d)| d);
-            let mut stored = self
-                .resolve_stored(&state, dataset, source)
-                .cloned()
-                .ok_or(Error::NotFound)?;
-            stored.info.key = destination.to_owned();
-            state.branch.insert(
-                (dataset.0, scope.clone(), inner_src.to_owned()),
-                BranchEntry::Deleted,
-            );
-            state.branch.insert(
-                (dataset.0, scope, inner_dst.to_owned()),
-                BranchEntry::Live(Box::new(stored)),
-            );
-            return Ok(());
-        }
-        let src = self.normalize_main_key(source).to_owned();
-        let dst = self.normalize_main_key(destination).to_owned();
         let mut stored = state
             .main
-            .remove(&(dataset.0, src))
+            .remove(&(dataset.0, source.to_owned()))
             .ok_or(Error::NotFound)?;
-        stored.info.key = dst.clone();
-        state.main.insert((dataset.0, dst), stored);
+        stored.info.key = destination.to_owned();
+        state
+            .main
+            .insert((dataset.0, destination.to_owned()), stored);
         Ok(())
     }
 }
@@ -567,8 +367,9 @@ impl ObjectCloning for MemObjects {
                         "compose sources must share one dataset".into(),
                     ));
                 }
-                let stored = self
-                    .resolve_stored(&state, source.dataset_id, &source.key)
+                let stored = state
+                    .main
+                    .get(&(source.dataset_id.0, source.key.clone()))
                     .ok_or(Error::NotFound)?;
                 combined.extend_from_slice(&stored.data);
             }

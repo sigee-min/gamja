@@ -13,13 +13,6 @@ use std::{
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
-/// Leaf certificate and private key in PEM format alongside the issuing CA certificate.
-pub struct TestCertBundle {
-    pub ca: Vec<u8>,
-    pub cert: Vec<u8>,
-    pub key: Zeroizing<Vec<u8>>,
-}
-
 /// Sign one real X.509v3 leaf certificate on `ca` with explicit SANs, returning
 /// `(cert_pem, key_pem, fingerprint)`.
 pub fn sign_test_leaf(
@@ -77,14 +70,14 @@ impl TestPki {
         self.ca_pem.as_bytes()
     }
 
-    /// Issue a leaf certificate with explicit DNS/IP SANs, returning `(cert_pem, key_pem)`.
-    pub fn issue_with_sans(
+    /// Issue a leaf certificate with explicit DNS/IP SANs, returning `(cert_pem_bytes, key_pem_bytes)`.
+    pub fn issue_bytes_with_sans(
         &self,
         role: PeerRole,
         node_id: &str,
         dns_names: &[&str],
         ip_addrs: &[IpAddr],
-    ) -> Result<(String, String)> {
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
         let dns: Vec<String> = dns_names.iter().map(|s| (*s).to_owned()).collect();
         let serial = self.next_serial.fetch_add(1, Ordering::Relaxed);
         let (cert, key, _) = sign_test_leaf(
@@ -96,55 +89,26 @@ impl TestPki {
             ip_addrs,
             self.now_unix_secs,
         )?;
-        Ok((cert, key.to_string()))
-    }
-
-    /// Issue a leaf certificate with explicit DNS/IP SANs, returning `(cert_pem_bytes, key_pem_bytes)`.
-    pub fn issue_bytes_with_sans(
-        &self,
-        role: PeerRole,
-        node_id: &str,
-        dns_names: &[&str],
-        ip_addrs: &[IpAddr],
-    ) -> Result<(Vec<u8>, Vec<u8>)> {
-        let (cert, key) = self.issue_with_sans(role, node_id, dns_names, ip_addrs)?;
-        Ok((cert.into_bytes(), key.into_bytes()))
+        Ok((cert.into_bytes(), key.to_string().into_bytes()))
     }
 
     /// Issue a leaf certificate with default `localhost` / `127.0.0.1` SANs.
     pub fn issue(&self, role: PeerRole, node_id: &str) -> Result<(String, String)> {
-        self.issue_with_sans(
+        let (cert, key) = self.issue_bytes(role, node_id)?;
+        Ok((
+            String::from_utf8_lossy(&cert).into_owned(),
+            String::from_utf8_lossy(&key).into_owned(),
+        ))
+    }
+
+    /// Issue a leaf certificate with default `localhost` / `127.0.0.1` SANs as PEM byte vectors.
+    pub fn issue_bytes(&self, role: PeerRole, node_id: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+        self.issue_bytes_with_sans(
             role,
             node_id,
             &["localhost"],
             &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
         )
-    }
-
-    /// Issue a leaf certificate with default `localhost` / `127.0.0.1` SANs as PEM byte vectors.
-    pub fn issue_bytes(&self, role: PeerRole, node_id: &str) -> Result<(Vec<u8>, Vec<u8>)> {
-        let (cert, key) = self.issue(role, node_id)?;
-        Ok((cert.into_bytes(), key.into_bytes()))
-    }
-
-    /// Issue a leaf certificate with default `localhost` / `127.0.0.1` SANs as a [`TestCertBundle`].
-    pub fn issue_bundle(&self, role: PeerRole, node_id: &str) -> Result<TestCertBundle> {
-        let (cert, key) = self.issue_bytes(role, node_id)?;
-        Ok(TestCertBundle {
-            ca: self.ca_bytes().to_vec(),
-            cert,
-            key: Zeroizing::new(key),
-        })
-    }
-
-    /// Issue a leaf and build [`crate::tls::ClusterHttpTls`] (server + client configs) against this CA.
-    pub fn cluster_http_tls(
-        &self,
-        role: PeerRole,
-        node_id: &str,
-    ) -> Result<crate::tls::ClusterHttpTls> {
-        let (cert, key) = self.issue(role, node_id)?;
-        crate::tls::cluster_http_mtls(cert.as_bytes(), key.as_bytes(), self.ca_bytes())
     }
 
     /// Build a client [`TlsConnector`] for `cert_pem`/`key_pem` verified against this CA with custom ALPN.

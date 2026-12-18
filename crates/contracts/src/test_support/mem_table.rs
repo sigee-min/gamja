@@ -4,12 +4,12 @@ use crate::table::{
     AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchGetTableItems, BatchWriteOp,
     BatchWriteReq, BatchWriteResp, CommitTransactReq, ConditionExpr, DeleteItemReq, DeleteItemResp,
     EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable, GetItemReq,
-    GetItemResp, Item, KeySchema, MAX_QUERY_LIMIT, PartitionDirectoryPort,
-    PartitionDirectorySnapshot, PartitionId, PartitionRange, PlatformTableEnsurePort,
-    PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
-    ReplicaGroupId, ReturnValues, ScanReq, ScanResp, TableId, TableKey, TableMetricsSnapshot,
-    TableName, TablePort, TableScanPort, TableSchema, TableSpec, TransactId, TransactWriteAction,
-    TransactWriteReq, TransactWriteResp, UpdateExpr, UpdateItemReq, UpdateItemResp, cmp_number_str,
+    GetItemResp, Item, MAX_QUERY_LIMIT, PartitionDirectoryPort, PartitionDirectorySnapshot,
+    PartitionId, PartitionRange, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
+    PutItemReq, PutItemResp, QueryReq, QueryResp, ReplicaGroupId, ReturnValues, ScanReq, ScanResp,
+    TableId, TableKey, TableMetricsSnapshot, TableName, TablePort, TableScanPort, TableSchema,
+    TableSpec, TransactId, TransactWriteAction, TransactWriteReq, TransactWriteResp, UpdateExpr,
+    UpdateItemReq, UpdateItemResp, cmp_number_str,
 };
 use model::{Error, Result, time::now_ms};
 use parking_lot::Mutex;
@@ -141,17 +141,12 @@ fn encode_table_key(schema: &TableSchema, key: &TableKey) -> Result<Vec<u8>> {
     key.encode_composite_key()
 }
 
-fn from_item_with_key_schema(item: &Item, ks: &KeySchema) -> Result<TableKey> {
-    TableKey::from_item(item, ks)
-}
-
 fn extract_attr<'a>(
     item: &'a Item,
     raw_name: &str,
     names: &BTreeMap<String, String>,
 ) -> Option<&'a AttributeValue> {
-    let name = names.get(raw_name).map(String::as_str).unwrap_or(raw_name);
-    item.get(name)
+    item.get(resolve_name(raw_name, names))
 }
 
 fn resolve_name<'a>(raw: &'a str, names: &'a BTreeMap<String, String>) -> &'a str {
@@ -498,47 +493,23 @@ fn apply_update_expr(
                 let target = resolve_name(&toks[i], &update.expr_attr_names).to_owned();
                 i += 1;
                 expect_tok(&toks, &mut i, "=")?;
-                let val = if toks
-                    .get(i)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("if_not_exists"))
-                {
-                    i += 1;
-                    expect_tok(&toks, &mut i, "(")?;
-                    let src = resolve_name(&toks[i], &update.expr_attr_names);
-                    i += 1;
-                    expect_tok(&toks, &mut i, ",")?;
-                    let fallback = resolve_val(&toks[i], &update.expr_attr_values)?.clone();
-                    i += 1;
-                    expect_tok(&toks, &mut i, ")")?;
-                    let base = item.get(src).cloned().unwrap_or(fallback);
-                    if i < toks.len() && (toks[i] == "+" || toks[i] == "-") {
-                        let sign = if toks[i] == "+" { 1i128 } else { -1 };
-                        i += 1;
-                        let delta = parse_i128(resolve_val(&toks[i], &update.expr_attr_values)?)?;
-                        i += 1;
-                        AttributeValue::N((parse_i128(&base)? + sign * delta).to_string())
-                    } else {
-                        base
-                    }
+                let base = if toks[i].starts_with(':') {
+                    resolve_val(&toks[i], &update.expr_attr_values)?.clone()
                 } else {
-                    let base = if toks[i].starts_with(':') {
-                        resolve_val(&toks[i], &update.expr_attr_values)?.clone()
-                    } else {
-                        let src = resolve_name(&toks[i], &update.expr_attr_names);
-                        item.get(src).cloned().ok_or_else(|| {
-                            Error::InvalidArgument("missing SET operand attribute".into())
-                        })?
-                    };
+                    let src = resolve_name(&toks[i], &update.expr_attr_names);
+                    item.get(src).cloned().ok_or_else(|| {
+                        Error::InvalidArgument("missing SET operand attribute".into())
+                    })?
+                };
+                i += 1;
+                let val = if i < toks.len() && (toks[i] == "+" || toks[i] == "-") {
+                    let sign = if toks[i] == "+" { 1i128 } else { -1 };
                     i += 1;
-                    if i < toks.len() && (toks[i] == "+" || toks[i] == "-") {
-                        let sign = if toks[i] == "+" { 1i128 } else { -1 };
-                        i += 1;
-                        let delta = parse_i128(resolve_val(&toks[i], &update.expr_attr_values)?)?;
-                        i += 1;
-                        AttributeValue::N((parse_i128(&base)? + sign * delta).to_string())
-                    } else {
-                        base
-                    }
+                    let delta = parse_i128(resolve_val(&toks[i], &update.expr_attr_values)?)?;
+                    i += 1;
+                    AttributeValue::N((parse_i128(&base)? + sign * delta).to_string())
+                } else {
+                    base
                 };
                 item.insert(target, val);
             }
@@ -612,7 +583,7 @@ fn query_rows(
     };
     let mut keyed: Vec<(Vec<u8>, TableKey, TableKey, &Item)> = Vec::new();
     for item in rows.values() {
-        let Ok(idx_key) = from_item_with_key_schema(item, key_schema) else {
+        let Ok(idx_key) = TableKey::from_item(item, key_schema) else {
             continue;
         };
         if !eval_expr_text(
@@ -624,7 +595,7 @@ fn query_rows(
             continue;
         }
         let encoded = idx_key.encode_composite_key()?;
-        let base_key = from_item_with_key_schema(item, &schema.key_schema)?;
+        let base_key = TableKey::from_item(item, &schema.key_schema)?;
         let mut sort_key = encoded;
         sort_key.extend_from_slice(&base_key.encode_composite_key()?);
         keyed.push((sort_key, idx_key, base_key, item));
@@ -683,6 +654,68 @@ fn query_rows(
         last_evaluated_key,
         scanned_count,
     })
+}
+
+fn prepare_action(st: &State, action: &TransactWriteAction) -> Result<PreparedEntry> {
+    let table_id = action.table_id();
+    let schema = st.schemas.get(&table_id).ok_or(Error::NotFound)?;
+    let (enc_key, mutation) = match action {
+        TransactWriteAction::ConditionCheck { key, condition, .. } => {
+            let enc = encode_table_key(schema, key)?;
+            check_condition(
+                Some(condition),
+                st.rows.get(&table_id).and_then(|r| r.get(&enc)),
+            )?;
+            (enc, PreparedMutation::ConditionOnly)
+        }
+        TransactWriteAction::Put {
+            item, condition, ..
+        } => {
+            let enc = encode_item_key(schema, item)?;
+            check_condition(
+                condition.as_ref(),
+                st.rows.get(&table_id).and_then(|r| r.get(&enc)),
+            )?;
+            (enc, PreparedMutation::Put(item.clone()))
+        }
+        TransactWriteAction::Update {
+            key,
+            update,
+            condition,
+            ..
+        } => {
+            let enc = encode_table_key(schema, key)?;
+            let existing = st.rows.get(&table_id).and_then(|r| r.get(&enc));
+            check_condition(condition.as_ref(), existing)?;
+            let next = apply_update_expr(schema, key, existing, update)?;
+            (enc, PreparedMutation::Put(next))
+        }
+        TransactWriteAction::Delete { key, condition, .. } => {
+            let enc = encode_table_key(schema, key)?;
+            check_condition(
+                condition.as_ref(),
+                st.rows.get(&table_id).and_then(|r| r.get(&enc)),
+            )?;
+            (enc, PreparedMutation::Delete)
+        }
+    };
+    Ok(PreparedEntry { enc_key, mutation })
+}
+
+fn apply_mutation(st: &mut State, table_id: TableId, entry: PreparedEntry) -> Result<()> {
+    let rows = st.rows.get_mut(&table_id).ok_or(Error::NotFound)?;
+    match entry.mutation {
+        PreparedMutation::ConditionOnly => {}
+        PreparedMutation::Put(item) => {
+            rows.insert(entry.enc_key, item);
+            *st.row_writes.entry(table_id).or_default() += 1;
+        }
+        PreparedMutation::Delete => {
+            rows.remove(&entry.enc_key);
+            *st.row_writes.entry(table_id).or_default() += 1;
+        }
+    }
+    Ok(())
 }
 
 impl TablePort for MemTable {
@@ -847,69 +880,14 @@ impl TablePort for MemTable {
         let mut st = self.state.lock();
         let snapshot = st.rows.clone();
         for action in &req.items {
-            match action.as_ref() {
-                TransactWriteAction::ConditionCheck {
-                    table_id,
-                    key,
-                    condition,
-                } => {
-                    let schema = st.schemas.get(table_id).ok_or(Error::NotFound)?;
-                    let enc = encode_table_key(schema, key)?;
-                    let existing = st.rows.get(table_id).and_then(|r| r.get(&enc));
-                    if let Err(err) = check_condition(Some(condition), existing) {
-                        st.rows = snapshot;
-                        return Err(err);
-                    }
+            let entry = match prepare_action(&st, action) {
+                Ok(entry) => entry,
+                Err(err) => {
+                    st.rows = snapshot;
+                    return Err(err);
                 }
-                TransactWriteAction::Put {
-                    table_id,
-                    item,
-                    condition,
-                } => {
-                    let schema = st.schemas.get(table_id).cloned().ok_or(Error::NotFound)?;
-                    let enc = encode_item_key(&schema, item)?;
-                    let rows = st.rows.get_mut(table_id).ok_or(Error::NotFound)?;
-                    if let Err(err) = check_condition(condition.as_ref(), rows.get(&enc)) {
-                        st.rows = snapshot;
-                        return Err(err);
-                    }
-                    rows.insert(enc, item.clone());
-                    *st.row_writes.entry(*table_id).or_default() += 1;
-                }
-                TransactWriteAction::Update {
-                    table_id,
-                    key,
-                    update,
-                    condition,
-                } => {
-                    let schema = st.schemas.get(table_id).cloned().ok_or(Error::NotFound)?;
-                    let enc = encode_table_key(&schema, key)?;
-                    let rows = st.rows.get_mut(table_id).ok_or(Error::NotFound)?;
-                    let old = rows.get(&enc).cloned();
-                    if let Err(err) = check_condition(condition.as_ref(), old.as_ref()) {
-                        st.rows = snapshot;
-                        return Err(err);
-                    }
-                    let next = apply_update_expr(&schema, key, old.as_ref(), update)?;
-                    rows.insert(enc, next);
-                    *st.row_writes.entry(*table_id).or_default() += 1;
-                }
-                TransactWriteAction::Delete {
-                    table_id,
-                    key,
-                    condition,
-                } => {
-                    let schema = st.schemas.get(table_id).cloned().ok_or(Error::NotFound)?;
-                    let enc = encode_table_key(&schema, key)?;
-                    let rows = st.rows.get_mut(table_id).ok_or(Error::NotFound)?;
-                    if let Err(err) = check_condition(condition.as_ref(), rows.get(&enc)) {
-                        st.rows = snapshot;
-                        return Err(err);
-                    }
-                    rows.remove(&enc);
-                    *st.row_writes.entry(*table_id).or_default() += 1;
-                }
-            }
+            };
+            apply_mutation(&mut st, action.table_id(), entry)?;
         }
         Ok(TransactWriteResp {
             committed_at_ms: now_ms(),
@@ -939,50 +917,15 @@ impl TablePort for MemTable {
         if st.prepared_2pc.contains_key(&tx_key) {
             return Ok(PrepareTransactResp { prepared: true });
         }
-        let schema = st.schemas.get(&table_id).cloned().ok_or(Error::NotFound)?;
-        let (enc_key, mutation) = match req.action.as_ref() {
-            TransactWriteAction::ConditionCheck { key, condition, .. } => {
-                let enc = encode_table_key(&schema, key)?;
-                let existing = st.rows.get(&table_id).and_then(|r| r.get(&enc));
-                check_condition(Some(condition), existing)?;
-                (enc, PreparedMutation::ConditionOnly)
-            }
-            TransactWriteAction::Put {
-                item, condition, ..
-            } => {
-                let enc = encode_item_key(&schema, item)?;
-                let existing = st.rows.get(&table_id).and_then(|r| r.get(&enc));
-                check_condition(condition.as_ref(), existing)?;
-                (enc, PreparedMutation::Put(item.clone()))
-            }
-            TransactWriteAction::Update {
-                key,
-                update,
-                condition,
-                ..
-            } => {
-                let enc = encode_table_key(&schema, key)?;
-                let existing = st.rows.get(&table_id).and_then(|r| r.get(&enc)).cloned();
-                check_condition(condition.as_ref(), existing.as_ref())?;
-                let next = apply_update_expr(&schema, key, existing.as_ref(), update)?;
-                (enc, PreparedMutation::Put(next))
-            }
-            TransactWriteAction::Delete { key, condition, .. } => {
-                let enc = encode_table_key(&schema, key)?;
-                let existing = st.rows.get(&table_id).and_then(|r| r.get(&enc));
-                check_condition(condition.as_ref(), existing)?;
-                (enc, PreparedMutation::Delete)
-            }
-        };
-        if let Some(&holder) = st.locked_keys.get(&(table_id, enc_key.clone()))
+        let entry = prepare_action(&st, &req.action)?;
+        if let Some(&holder) = st.locked_keys.get(&(table_id, entry.enc_key.clone()))
             && holder != req.tx_id
         {
             return Err(crate::table::TableConflict::ItemLocked.into());
         }
         st.locked_keys
-            .insert((table_id, enc_key.clone()), req.tx_id);
-        st.prepared_2pc
-            .insert(tx_key, PreparedEntry { enc_key, mutation });
+            .insert((table_id, entry.enc_key.clone()), req.tx_id);
+        st.prepared_2pc.insert(tx_key, entry);
         Ok(PrepareTransactResp { prepared: true })
     }
 
@@ -999,19 +942,9 @@ impl TablePort for MemTable {
             };
         }
         if let Some(entry) = st.prepared_2pc.remove(&tx_key) {
-            let rows = st.rows.get_mut(&req.table_id).ok_or(Error::NotFound)?;
-            match entry.mutation {
-                PreparedMutation::ConditionOnly => {}
-                PreparedMutation::Put(item) => {
-                    rows.insert(entry.enc_key.clone(), item);
-                    *st.row_writes.entry(req.table_id).or_default() += 1;
-                }
-                PreparedMutation::Delete => {
-                    rows.remove(&entry.enc_key);
-                    *st.row_writes.entry(req.table_id).or_default() += 1;
-                }
-            }
-            st.locked_keys.remove(&(req.table_id, entry.enc_key));
+            let locked_key = (req.table_id, entry.enc_key.clone());
+            apply_mutation(&mut st, req.table_id, entry)?;
+            st.locked_keys.remove(&locked_key);
             st.decided_2pc.insert(tx_key, true);
         }
         Ok(())
