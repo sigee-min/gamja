@@ -347,7 +347,9 @@ fn apply_ops_to_store(
                 .iter()
                 .any(|op| matches!(op, KvOp::Put(key, _) if key.starts_with(branch::keys::FORK_TS)))
         {
-            runtime.settle_pending(|| runtime.bound.shared.objects.has_pending())?;
+            runtime.settle_pending(|| {
+                crate::object_approval::has_pending(&runtime.bound.shared.projection)
+            })?;
         }
         apply_cow_kv_ops_to_store(store, &guards, &kv_ops, mode)?
     } else {

@@ -4,7 +4,10 @@ use super::{Files, Pool};
 use crate::approval::{
     Footprint, Resource,
     runtime::{EncodedDecision, PreparedPayload, PreparedWrite},
-    slot_window::{LANES, SlotEntry, SlotWindow, WINDOW, lane_of},
+    slot_window::{
+        LANES, ProjectedEntry, ProjectedKind, ProjectionWindow, WINDOW, is_dataset_retired,
+        record_pending_usage_delta,
+    },
 };
 use bytes::Bytes;
 use contracts::files::{FileAttributes, FileTime};
@@ -24,7 +27,7 @@ use volume::{
     budget::{MemoryLease, WriteCost},
     journal::{
         Record,
-        approval::{Access, BatchPublication, Checkpoint, Decision, LaneCheckpoint, Payload},
+        approval::{Access, BatchPublication, Decision, Payload},
     },
 };
 
@@ -187,7 +190,7 @@ pub(crate) fn stage_write(
 pub(crate) fn prepare_write(
     pool: &Pool,
     files: &Files,
-    view: &View,
+    projection: &ProjectionWindow,
     publication: &BatchPublication<'_>,
     staged: StagedFileWrite,
     check: impl Fn(&FileAttributes) -> filesystem::model::Result<()>,
@@ -195,14 +198,14 @@ pub(crate) fn prepare_write(
 ) -> Result<Option<PreparedWrite>> {
     if staged.dataset != files.dataset_id()
         || !publication.belongs_to(&pool.store)
-        || !Arc::ptr_eq(&view.store, &pool.store)
+        || !projection.belongs_to(&pool.store)
     {
         return Err(Error::Conflict(
             "Files request requires this Store's shared approval view".into(),
         ));
     }
     let now = FileTime::now();
-    let (snapshot, pending) = view.capture(staged.dataset, staged.inode)?;
+    let (snapshot, pending) = capture(projection, staged.dataset, staged.inode)?;
     Pool::check_files_move_with(staged.dataset, |key| snapshot.get(key))?;
     let range = staged.offset..staged.offset + staged.bytes as u64;
     let (edit, prev_size) = match files.describe_approved_write_with_size(
@@ -559,232 +562,204 @@ fn stage_fragment(
     Ok(receipt)
 }
 
-struct Installed {
-    dataset: DatasetId,
-    inode: u64,
-    end: u64,
+pub(crate) struct Installed {
+    pub(crate) dataset: DatasetId,
+    pub(crate) inode: u64,
+    pub(crate) end: u64,
     order: u64,
-    sequence: u64,
-    incarnation: [u8; 16],
-    reader: LaneCheckpoint,
     batch: ApprovedBatch,
 }
 
-impl SlotEntry for Installed {
-    fn incarnation(&self) -> [u8; 16] {
-        self.incarnation
-    }
-
-    fn sequence(&self) -> u64 {
-        self.sequence
-    }
+pub(crate) fn project(
+    projection: &ProjectionWindow,
+    payload: Payload<'_>,
+    record: &Record,
+    decision: Decision<'_>,
+) -> Result<()> {
+    let memory = reserve_range(projection.store())?;
+    install(projection, payload, record, decision, memory)
 }
 
-pub struct View {
-    store: Arc<Store>,
-    slots: SlotWindow<Installed>,
+pub(crate) fn install(
+    projection: &ProjectionWindow,
+    payload: Payload<'_>,
+    record: &Record,
+    decision: Decision<'_>,
+    memory: MemoryLease,
+) -> Result<()> {
+    if !payload.belongs_to(projection.store()) {
+        return Err(corrupt());
+    }
+    let dataset = dataset(&decision)?;
+    let (edit, hashes) = decode_descriptor(record, decision.mutation, decision.epoch)?;
+    let body = RangeBody::new(edit, &payload, hashes, memory)?;
+    let inode = edit.inode;
+    let end = edit.offset + u64::from(edit.bytes);
+    let edit = ApprovedEdit::write(edit, Arc::new(body))?;
+    let installed = Installed {
+        dataset,
+        inode,
+        end,
+        order: decision.order,
+        batch: Arc::new([edit]),
+    };
+    projection.insert(
+        &payload,
+        record,
+        Arc::new(ProjectedEntry::new(
+            payload.incarnation(),
+            record.sequence(),
+            payload.checkpoint_reader(),
+            ProjectedKind::Files(installed),
+        )),
+    )
 }
 
-impl View {
-    pub fn new(store: Arc<Store>) -> Result<Self> {
-        let slots = SlotWindow::new(store.clone(), "Files approval projection")?;
-        Ok(Self { store, slots })
-    }
+/// Enumerate the Files namespaces in the captured visible prefixes.
+pub(crate) fn checkpoint_datasets(
+    projection: &ProjectionWindow,
+    through: [u64; LANES],
+) -> Result<[Option<DatasetId>; WINDOW]> {
+    let mut datasets =
+        projection.pending_through(through, |record| record.as_files().map(|f| f.dataset))?;
+    datasets.sort_unstable_by_key(|dataset| dataset.map(|dataset| dataset.0));
+    Ok(datasets)
+}
 
-    pub fn project(
-        &self,
-        payload: Payload<'_>,
-        record: &Record,
-        decision: Decision<'_>,
-    ) -> Result<()> {
-        let memory = reserve_range(&self.store)?;
-        self.install(payload, record, decision, memory)
-    }
+pub(crate) fn has_pending_inode(
+    projection: &ProjectionWindow,
+    dataset: DatasetId,
+    inode: u64,
+) -> Result<bool> {
+    projection.any(|row| {
+        row.as_files()
+            .is_some_and(|f| f.dataset == dataset && f.inode == inode)
+    })
+}
 
-    pub(crate) fn install(
-        &self,
-        payload: Payload<'_>,
-        record: &Record,
-        decision: Decision<'_>,
-        memory: MemoryLease,
-    ) -> Result<()> {
-        if !payload.belongs_to(&self.store) {
-            return Err(corrupt());
-        }
-        let dataset = dataset(&decision)?;
-        let (edit, hashes) = decode_descriptor(record, decision.mutation, decision.epoch)?;
-        let body = RangeBody::new(edit, &payload, hashes, memory)?;
-        let inode = edit.inode;
-        let end = edit.offset + u64::from(edit.bytes);
-        let edit = ApprovedEdit::write(edit, Arc::new(body))?;
-        let installed = Installed {
-            dataset,
-            inode,
-            end,
-            order: decision.order,
-            sequence: record.sequence(),
-            incarnation: payload.incarnation(),
-            reader: payload.checkpoint_reader(),
-            batch: Arc::new([edit]),
+pub(crate) fn has_pending_dataset(
+    projection: &ProjectionWindow,
+    dataset: DatasetId,
+) -> Result<bool> {
+    projection.any(|row| row.as_files().is_some_and(|f| f.dataset == dataset))
+}
+
+pub(crate) fn capture(
+    projection: &ProjectionWindow,
+    dataset: DatasetId,
+    inode: u64,
+) -> Result<(Snapshot, Option<ApprovedView>)> {
+    capture_matching(projection, dataset, |row| {
+        row.dataset == dataset && row.inode == inode
+    })
+}
+
+pub(crate) fn capture_dataset(
+    projection: &ProjectionWindow,
+    dataset: DatasetId,
+) -> Result<(Snapshot, Option<ApprovedView>)> {
+    capture_matching(projection, dataset, |row| row.dataset == dataset)
+}
+
+/// Snapshot-atomic `(snapshot, pending_edit_count)` for `FileSystem::live_epoch`.
+pub(crate) fn pending_dataset_count(
+    projection: &ProjectionWindow,
+    dataset: DatasetId,
+) -> Result<(Snapshot, u64)> {
+    let pending = projection.snapshot_dataset_entries(
+        dataset,
+        |row| row.as_files().is_some_and(|f| f.dataset == dataset),
+        "Files",
+    )?;
+    let count = if pending.retired {
+        0
+    } else {
+        pending.rows.len() as u64
+    };
+    Ok((pending.snapshot, count))
+}
+
+/// Accumulate pending file-size growth deltas per dataset from an already-captured snapshot.
+pub(crate) fn accumulate_pending_dataset_deltas(
+    pool: &Pool,
+    snapshot: &Snapshot,
+    rows: &[Arc<ProjectedEntry>],
+    deltas: &mut BTreeMap<DatasetId, i64>,
+    seen: &mut BTreeSet<DatasetId>,
+) -> Result<()> {
+    let mut max_end = BTreeMap::<(DatasetId, u64), u64>::new();
+    for entry in rows {
+        let Some(row) = entry.as_files() else {
+            continue;
         };
-        self.slots.insert(&payload, record, Arc::new(installed))
-    }
-
-    /// Enumerate the Files namespaces in the captured visible prefixes.
-    pub(crate) fn checkpoint_datasets(
-        &self,
-        through: [u64; LANES],
-    ) -> Result<[Option<DatasetId>; WINDOW]> {
-        self.slots.read_slots(
-            || [None; WINDOW],
-            |slots| {
-                let mut datasets = std::array::from_fn(|index| {
-                    let record = slots[index].as_ref()?;
-                    (record.sequence <= through[lane_of(index)]).then_some(record.dataset)
-                });
-                datasets.sort_unstable_by_key(|dataset| dataset.map(|dataset| dataset.0));
-                Ok(datasets)
-            },
-        )
-    }
-
-    pub fn retire(&self, checkpoint: &Checkpoint) -> Result<()> {
-        self.slots.retire(checkpoint)
-    }
-
-    pub fn has_pending_inode(&self, dataset: DatasetId, inode: u64) -> Result<bool> {
-        self.slots
-            .any(|row| row.dataset == dataset && row.inode == inode)
-    }
-
-    pub fn has_pending_dataset(&self, dataset: DatasetId) -> Result<bool> {
-        self.slots.any(|row| row.dataset == dataset)
-    }
-
-    pub fn capture(
-        &self,
-        dataset: DatasetId,
-        inode: u64,
-    ) -> Result<(Snapshot, Option<ApprovedView>)> {
-        self.capture_matching(dataset, |row| row.dataset == dataset && row.inode == inode)
-    }
-
-    pub fn capture_dataset(&self, dataset: DatasetId) -> Result<(Snapshot, Option<ApprovedView>)> {
-        self.capture_matching(dataset, |row| row.dataset == dataset)
-    }
-
-    /// Snapshot-atomic `(snapshot, pending_edit_count)` for `FileSystem::live_epoch`.
-    pub fn pending_dataset_count(&self, dataset: DatasetId) -> Result<(Snapshot, u64)> {
-        let (snapshot, rows, _memory) =
-            self.slots
-                .snapshot_pending(|row| row.dataset == dataset, |row| row.reader, "Files")?;
-        if rows.is_empty()
-            || snapshot
-                .get(&filesystem::metadata::MetadataStore::retired_key(dataset))?
-                .is_some()
-        {
-            return Ok((snapshot, 0));
+        if is_dataset_retired(snapshot, row.dataset)? {
+            continue;
         }
-        Ok((snapshot, rows.len() as u64))
+        seen.insert(row.dataset);
+        max_end
+            .entry((row.dataset, row.inode))
+            .and_modify(|cur| *cur = (*cur).max(row.end))
+            .or_insert(row.end);
     }
-
-    /// Snapshot-atomic pending file-size growth deltas per dataset for all uncheckpointed
-    /// Files approval-journal entries (optionally filtered to `only_dataset`).
-    pub(crate) fn capture_pending_dataset_deltas(
-        &self,
-        pool: &Pool,
-        only_dataset: Option<DatasetId>,
-    ) -> Result<(Snapshot, BTreeMap<DatasetId, i64>, BTreeSet<DatasetId>)> {
-        if !Arc::ptr_eq(&self.store, &pool.store) {
-            return Err(Error::Conflict(
-                "Files view belongs to another Store".into(),
-            ));
-        }
-        let (snapshot, rows, _memory) = self.slots.snapshot_pending(
-            |row| only_dataset.is_none_or(|ds| row.dataset == ds),
-            |row| row.reader,
-            "Files",
-        )?;
-        if rows.is_empty() {
-            return Ok((snapshot, BTreeMap::new(), BTreeSet::new()));
-        }
-        let mut max_end = BTreeMap::<(DatasetId, u64), u64>::new();
-        let mut seen = BTreeSet::new();
-        for row in rows {
-            if snapshot
-                .get(&filesystem::metadata::MetadataStore::retired_key(
-                    row.dataset,
-                ))?
-                .is_some()
-            {
-                continue;
-            }
-            seen.insert(row.dataset);
-            max_end
-                .entry((row.dataset, row.inode))
-                .and_modify(|cur| *cur = (*cur).max(row.end))
-                .or_insert(row.end);
-        }
-        let mut deltas = BTreeMap::new();
-        for ((dataset, inode), end) in max_end {
-            let base_size = match pool.filesystem_for_checkpoint(dataset) {
-                Ok(files) => files
-                    .live_file_size_at(&snapshot, inode)
-                    .map_err(Error::from)?,
-                Err(Error::NotFound) => None,
-                Err(err) => return Err(err),
-            };
-            let Some(base_size) = base_size else { continue };
-            let delta = contracts::ops::signed_usage_delta(base_size.max(end), base_size);
-            let entry = deltas.entry(dataset).or_insert(0i64);
-            *entry = entry.saturating_add(delta);
-        }
-        Ok((snapshot, deltas, seen))
-    }
-
-    fn capture_matching(
-        &self,
-        dataset: DatasetId,
-        predicate: impl Fn(&Installed) -> bool,
-    ) -> Result<(Snapshot, Option<ApprovedView>)> {
-        let (snapshot, mut rows, memory) =
-            self.slots
-                .snapshot_pending(predicate, |row| row.reader, "Files approval")?;
-        if snapshot
-            .get(&filesystem::metadata::MetadataStore::retired_key(dataset))?
-            .is_some()
-        {
-            return Err(Error::NotFound);
-        }
-        let Some(mut memory) = memory else {
-            return Ok((snapshot, None));
+    for ((dataset, inode), end) in max_end {
+        let base_size = match pool.filesystem_for_checkpoint(dataset) {
+            Ok(files) => files
+                .live_file_size_at(snapshot, inode)
+                .map_err(Error::from)?,
+            Err(Error::NotFound) => None,
+            Err(err) => return Err(err),
         };
-        if rows.is_empty() {
-            return Ok((snapshot, None));
-        }
-        rows.sort_unstable_by_key(|row| row.order);
-        let mut batches = Vec::new();
-        batches.try_reserve_exact(rows.len()).map_err(|_| {
-            Error::ResourceExhausted("Files approval projection allocation failed".into())
-        })?;
-        batches.extend(rows.into_iter().map(|row| row.batch.clone()));
-        memory.resize(batches.capacity() * size_of::<ApprovedBatch>() + 128)?;
-        Ok((snapshot, ApprovedView::budgeted(batches, memory)))
+        let Some(base_size) = base_size else { continue };
+        record_pending_usage_delta(deltas, dataset, base_size.max(end), base_size);
     }
+    Ok(())
+}
 
-    pub fn read(
-        &self,
-        files: &Files,
-        inode: u64,
-        offset: u64,
-        output: &mut [u8],
-        check: impl FnOnce(&FileAttributes) -> filesystem::model::Result<()>,
-    ) -> Result<usize> {
-        let (snapshot, pending) = self.capture(files.dataset_id(), inode)?;
-        files
-            .read_approved_at(snapshot, pending, inode, offset, output, check)
-            .map_err(Error::from)
+fn capture_matching(
+    projection: &ProjectionWindow,
+    dataset: DatasetId,
+    predicate: impl Fn(&Installed) -> bool,
+) -> Result<(Snapshot, Option<ApprovedView>)> {
+    let pending = projection.snapshot_dataset_entries(
+        dataset,
+        |row| row.as_files().is_some_and(&predicate),
+        "Files approval",
+    )?;
+    if pending.retired {
+        return Err(Error::NotFound);
     }
+    let (snapshot, mut rows, memory) = (pending.snapshot, pending.rows, pending.memory);
+    let Some(mut memory) = memory else {
+        return Ok((snapshot, None));
+    };
+    if rows.is_empty() {
+        return Ok((snapshot, None));
+    }
+    rows.sort_unstable_by_key(|row| row.as_files().map_or(0, |f| f.order));
+    let mut batches = Vec::new();
+    batches.try_reserve_exact(rows.len()).map_err(|_| {
+        Error::ResourceExhausted("Files approval projection allocation failed".into())
+    })?;
+    batches.extend(
+        rows.into_iter()
+            .filter_map(|row| row.as_files().map(|f| f.batch.clone())),
+    );
+    memory.resize(batches.capacity() * size_of::<ApprovedBatch>() + 128)?;
+    Ok((snapshot, ApprovedView::budgeted(batches, memory)))
+}
+
+pub(crate) fn read(
+    projection: &ProjectionWindow,
+    files: &Files,
+    inode: u64,
+    offset: u64,
+    output: &mut [u8],
+    check: impl FnOnce(&FileAttributes) -> filesystem::model::Result<()>,
+) -> Result<usize> {
+    let (snapshot, pending) = capture(projection, files.dataset_id(), inode)?;
+    files
+        .read_approved_at(snapshot, pending, inode, offset, output, check)
+        .map_err(Error::from)
 }
 
 fn reserve_range(store: &Store) -> Result<MemoryLease> {

@@ -11,6 +11,23 @@ use crate::{
 use std::{sync::atomic::Ordering, time::Duration};
 
 impl Store {
+    pub(super) fn check_kv_write_preflight(&self, guards: &[KvGuard<'_>]) -> Result<()> {
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        for &guard in guards {
+            guard.validate()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_kv_reserve(&self) -> Result<()> {
+        if self.inner.reserve_exhausted.load(Ordering::Acquire) {
+            return Err(Error::segment_reserve_exhausted());
+        }
+        Ok(())
+    }
+
     /// Canonical SSOT commit entry point for pure KV mutations.
     ///
     /// Batches that fit the formatted overlay WAL lane ([`crate::transaction::overlay_wal::max_batch_body_len`])
@@ -36,15 +53,11 @@ impl Store {
         timeout: Duration,
         page_budget: KvPageBudget,
     ) -> Result<u64> {
-        if self.is_fenced() {
-            return Err(fenced());
-        }
+        self.check_kv_write_preflight(&[])?;
         if ops.is_empty() {
             return self.generation();
         }
-        if self.inner.reserve_exhausted.load(Ordering::Acquire) {
-            return Err(Error::segment_reserve_exhausted());
-        }
+        self.check_kv_reserve()?;
         let (added_bytes, wal_bytes) =
             validate_and_measure_ops(ops, self.overlay_wal_body_limit())?;
         let Some(wal_bytes) = wal_bytes else {
@@ -143,12 +156,7 @@ impl Store {
         page_budget: KvPageBudget,
         on_mismatch: &[KvOp<'_>],
     ) -> Result<Option<u64>> {
-        if self.is_fenced() {
-            return Err(fenced());
-        }
-        for &guard in guards {
-            guard.validate()?;
-        }
+        self.check_kv_write_preflight(guards)?;
         if guards.is_empty() {
             return self
                 .commit_kv_ops_with_page_budget(ops, timeout, page_budget)
@@ -158,9 +166,7 @@ impl Store {
             let snap = self.snapshot()?;
             return Ok(evaluate_guards_snapshot(&snap, guards)?.then_some(snap.generation()));
         }
-        if self.inner.reserve_exhausted.load(Ordering::Acquire) {
-            return Err(Error::segment_reserve_exhausted());
-        }
+        self.check_kv_reserve()?;
         let (added_bytes, wal_bytes) =
             validate_and_measure_ops(ops, self.overlay_wal_body_limit())?;
         let Some(_wal_bytes) = wal_bytes else {

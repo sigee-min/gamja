@@ -153,18 +153,24 @@ impl Runtime {
     ) -> Result<usize> {
         self.require_healthy()?;
         let files = self.bound.pool.filesystem(dataset, false)?;
-        self.bound
-            .shared
-            .files
-            .read(&files, inode, offset, output, check)
+        files::read(
+            &self.bound.shared.projection,
+            &files,
+            inode,
+            offset,
+            output,
+            check,
+        )
     }
 
     pub fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
         self.require_healthy()?;
-        self.bound
-            .shared
-            .objects
-            .head(&self.bound.pool, dataset, key)
+        s3::head(
+            &self.bound.shared.projection,
+            &self.bound.pool,
+            dataset,
+            key,
+        )
     }
 
     pub fn copy_object(
@@ -174,10 +180,13 @@ impl Runtime {
         output: &mut dyn std::io::Write,
     ) -> Result<ObjectInfo> {
         self.require_healthy()?;
-        self.bound
-            .shared
-            .objects
-            .copy(&self.bound.pool, dataset, key, output)
+        s3::copy(
+            &self.bound.shared.projection,
+            &self.bound.pool,
+            dataset,
+            key,
+            output,
+        )
     }
 
     pub(in crate::approval) fn admit(

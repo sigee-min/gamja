@@ -138,11 +138,31 @@ impl Runtime {
     /// phase unchanged until a later bounded step can prove the dataset idle.
     pub fn checkpoint_for_retirement(&self, dataset: model::DatasetId) -> Result<bool> {
         self.require_writable()?;
-        let shared = &self.bound.shared;
+        let projection = &self.bound.shared.projection;
         let pending = || -> Result<bool> {
-            Ok(shared.objects.has_pending_dataset(dataset)?
-                || shared.files.has_pending_dataset(dataset)?
-                || shared.merges.has_pending_dataset(dataset)?)
+            projection.read_slots(
+                || false,
+                |slots| {
+                    for row in slots.iter().flatten() {
+                        let matched = match &row.kind {
+                            crate::approval::slot_window::ProjectedKind::Object(o) => {
+                                o.object.dataset_id == dataset
+                            }
+                            crate::approval::slot_window::ProjectedKind::Files(f) => {
+                                f.dataset == dataset
+                            }
+                            crate::approval::slot_window::ProjectedKind::Merge(m) => {
+                                crate::approval::object_merge::entry_dataset(m)? == dataset
+                            }
+                            crate::approval::slot_window::ProjectedKind::Block(_) => false,
+                        };
+                        if matched {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                },
+            )
         };
         if pending()? {
             match self.checkpoint(self.checkpoint_batch_limit()) {

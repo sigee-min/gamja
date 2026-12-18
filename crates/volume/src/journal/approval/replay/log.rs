@@ -138,10 +138,7 @@ impl ApprovalJournal {
         if order <= before {
             return Ok(before);
         }
-        let _gate = self.replication_gate.lock().map_err(|_| {
-            self.fence();
-            Error::OutcomeUnknown("approval replication gate poisoned".into())
-        })?;
+        let _gate = self.lock_replication_gate()?;
         self.project_locked(order, &mut project)
     }
 
@@ -355,10 +352,7 @@ impl ApprovalJournal {
     /// (see [`Shard::trim_after`]); a failure part-way fences the journal.
     pub fn truncate_after(&self, order: u64) -> Result<()> {
         self.healthy()?;
-        let _gate = self.replication_gate.lock().map_err(|_| {
-            self.fence();
-            Error::OutcomeUnknown("approval replication gate poisoned".into())
-        })?;
+        let _gate = self.lock_replication_gate()?;
         let mut positions = self.scan_lock()?;
         self.healthy()?;
         if order >= self.order.load(Ordering::Acquire) {

@@ -5,11 +5,11 @@ use super::{
     guard::{apply_kv_ops_to_transaction, validate_and_measure_ops},
     writer::{EpochBatch, evaluate_guards_snapshot, evaluate_guards_tx},
 };
-use crate::{Error, Result, Store, budget::WriteCost, transaction::fenced};
+use crate::{Error, Result, Store, budget::WriteCost};
 use model::KvCommitDeadline;
 #[cfg(feature = "test-fast-sync")]
 use model::time::Clock;
-use std::{sync::atomic::Ordering, time::Duration};
+use std::time::Duration;
 
 const PREFIX: &[u8] = b"\x80volume/kv-decision/v1/";
 const KEY: usize = PREFIX.len() + 16;
@@ -160,15 +160,8 @@ impl Store {
         ops: &[KvOp<'_>],
         timeout: Duration,
     ) -> Result<bool> {
-        if self.is_fenced() {
-            return Err(fenced());
-        }
-        if self.inner.reserve_exhausted.load(Ordering::Acquire) {
-            return Err(Error::segment_reserve_exhausted());
-        }
-        for &guard in guards {
-            guard.validate()?;
-        }
+        self.check_kv_write_preflight(guards)?;
+        self.check_kv_reserve()?;
         let mut receipt = DeadlineReceipt::new(scope, deadline, guards, ops);
         let _memory = self.reserve_memory((ops.len() + 1) * size_of::<KvOp<'_>>())?;
         let mut edits = Vec::with_capacity(ops.len() + 1);
