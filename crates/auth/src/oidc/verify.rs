@@ -1,4 +1,4 @@
-use super::{IssuerSpec, OidcConfig, parse_workload_algorithms};
+use super::{IssuerSpec, JwksSource, OidcConfig, parse_workload_algorithms};
 use crate::{Authority, identity::Identity};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::ops::WorkloadOidcIssuerConfig;
@@ -77,11 +77,8 @@ impl<'a> ProviderMatch<'a> {
         }
     }
 
-    fn jwks_uri_override(&self) -> Option<&'a str> {
-        match self {
-            Self::Primary(_) => None,
-            Self::Workload { cfg, .. } => cfg.jwks_uri_override.as_deref(),
-        }
+    fn jwks_source(&self) -> JwksSource<'a> {
+        self.spec().jwks_source
     }
 }
 
@@ -527,7 +524,7 @@ fn collect_cache_algorithms(
 ) -> Vec<Algorithm> {
     let mut cache_algorithms = candidate.allowed_algorithms().to_vec();
     for other in candidates {
-        if other.jwks_uri_override() == candidate.jwks_uri_override() {
+        if other.jwks_source() == candidate.jwks_source() {
             for alg in other.allowed_algorithms() {
                 if !cache_algorithms.contains(alg) {
                     cache_algorithms.push(*alg);

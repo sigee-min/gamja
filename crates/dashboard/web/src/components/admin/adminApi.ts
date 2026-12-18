@@ -30,7 +30,9 @@ function externalAuthSnapshot(ext: ExternalAuthConfig) {
       !ext.workload_oidc_issuers.every(issuer =>
         typeof issuer?.name === 'string' && typeof issuer.issuer_url === 'string' &&
         typeof issuer.enabled === 'boolean' && strings(issuer.audiences) &&
-        strings(issuer.allowed_algorithms) && nullableString(issuer.jwks_uri_override ?? null)) ||
+        strings(issuer.allowed_algorithms) &&
+        nullableString(issuer.jwks_uri_override ?? null) &&
+        nullableString(issuer.pinned_jwks ?? null)) ||
       typeof ext.oidc?.enabled !== 'boolean' || typeof ext.saml?.enabled !== 'boolean' ||
       typeof ext.scim?.enabled !== 'boolean' ||
       !['custom', 'google', 'okta', 'entra', 'keycloak'].includes(ext.oidc.preset) ||
