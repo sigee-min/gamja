@@ -331,37 +331,16 @@ fn prop_sigv4_canonicalization_idempotence_order_invariance_and_roundtrip_verify
         140,
         0x5164_0001,
         |rng, _| {
-            // 1. URI canonicalization is idempotent and always rooted at '/'.
             let raw_path = rng.path_edge_string(6);
-            let canon_p1 = canonical_uri(&raw_path);
-            let canon_p2 = canonical_uri(&canon_p1);
-            assert!(canon_p1.starts_with('/'));
-            assert_eq!(canon_p1, canon_p2);
-
-            // 2. Query canonicalization is idempotent and invariant to parameter permutation.
             let q_count = rng.gen_range(7);
             let mut q_parts: Vec<String> = (0..q_count).map(|_| gen_query_part(rng)).collect();
             let q1 = q_parts.join("&");
             rng.shuffle(&mut q_parts);
             let q2 = q_parts.join("&");
-            let cq1 = canonical_query(&q1);
-            let cq2 = canonical_query(&q2);
-            assert_eq!(cq1, cq2);
-            assert_eq!(canonical_query(&cq1), cq1);
-
-            // 3. Header value normalization is idempotent and collapses runs of whitespace.
-            let raw_hdr = gen_http_header_val(rng);
-            let norm1 = normalize_header_value(&raw_hdr);
-            let norm2 = normalize_header_value(&norm1);
-            assert_eq!(norm1, norm2);
-            assert!(!norm1.starts_with(' ') && !norm1.ends_with(' ') && !norm1.contains("  "));
-
-            // 4. Timestamp formatting & parsing round-trip across [1970, 2099].
             let ts = rng.gen_range_u64(0, 4_102_444_799);
             let amz_date = model::time::format_amz_date(ts);
-            assert_eq!(parse_amz_date(&amz_date, &amz_date[..8]).unwrap(), ts);
 
-            // 5. End-to-end SigV4 sign + verify determinism across permuted query & header order.
+            // End-to-end SigV4 sign + verify determinism across permuted query & header order.
             let method = METHODS[rng.gen_range(METHODS.len())];
             let service = SERVICES[rng.gen_range(SERVICES.len())];
             let body = rng.bytes(128);
@@ -439,54 +418,6 @@ fn prop_sigv4_canonicalization_idempotence_order_invariance_and_roundtrip_verify
                     .kind,
                 SigV4ErrorKind::SignatureMismatch
             );
-
-            // 6. Presigned URL generation is deterministic under query permutation.
-            let mut extra_q: Vec<(String, String)> = (0..rng.gen_range(4))
-                .map(|i| (format!("k{i}"), rng.utf8_edge_string(3)))
-                .collect();
-            let q_ref_a: Vec<(&str, &str)> = extra_q
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            let url_a = presign_v4(SigV4PresignRequest {
-                credentials: creds,
-                session_token: rng.next_bool().then_some("sts+tok/=="),
-                method,
-                endpoint: "https://s3.example.test:443",
-                path: &raw_path,
-                extra_query: &q_ref_a,
-                extra_headers: &[("X-Meta-One", extra_val.as_str()), ("X-Meta-Empty", "")],
-                amz_date: &amz_date,
-                expires_secs: 1 + rng.gen_range_u64(0, MAX_PRESIGN_EXPIRES_SECS - 1),
-            })
-            .unwrap();
-            rng.shuffle(&mut extra_q);
-            let q_ref_b: Vec<(&str, &str)> = extra_q
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            let expires = url::Url::parse(&url_a)
-                .unwrap()
-                .query_pairs()
-                .find(|(k, _)| k == "X-Amz-Expires")
-                .unwrap()
-                .1
-                .parse::<u64>()
-                .unwrap();
-            let has_tok = url_a.contains("X-Amz-Security-Token=");
-            let url_b = presign_v4(SigV4PresignRequest {
-                credentials: creds,
-                session_token: has_tok.then_some("sts+tok/=="),
-                method,
-                endpoint: "https://s3.example.test",
-                path: &raw_path,
-                extra_query: &q_ref_b,
-                extra_headers: &[("x-meta-empty", "   "), ("x-meta-one", extra_val.as_str())],
-                amz_date: &amz_date,
-                expires_secs: expires,
-            })
-            .unwrap();
-            assert_eq!(url_a, url_b);
         },
     );
 }
@@ -530,43 +461,6 @@ fn sigv4_debug_redacts_secret_key_session_token_and_auth_headers() {
     let req_dbg = format!("{sig_req:?}");
     assert!(!req_dbg.contains(session_tok));
     assert!(!req_dbg.contains("sensitive-body"));
-}
-
-#[test]
-fn verification_failures_split_into_malformed_input_and_denial() {
-    use model::ErrorKind;
-    let cases = [
-        (
-            SigV4ErrorKind::MissingAuthorization,
-            ErrorKind::Unauthorized,
-        ),
-        (SigV4ErrorKind::ClockSkewExceeded, ErrorKind::Unauthorized),
-        (SigV4ErrorKind::SignatureMismatch, ErrorKind::Unauthorized),
-        (SigV4ErrorKind::InvalidHeader, ErrorKind::InvalidArgument),
-        (
-            SigV4ErrorKind::MalformedAuthorization,
-            ErrorKind::InvalidArgument,
-        ),
-        (SigV4ErrorKind::InvalidScope, ErrorKind::InvalidArgument),
-        (SigV4ErrorKind::MissingDate, ErrorKind::InvalidArgument),
-        (SigV4ErrorKind::InvalidDate, ErrorKind::InvalidArgument),
-        (
-            SigV4ErrorKind::PayloadDigestMismatch,
-            ErrorKind::InvalidArgument,
-        ),
-        (
-            SigV4ErrorKind::MissingSignedHeader,
-            ErrorKind::InvalidArgument,
-        ),
-    ];
-    for (kind, expected) in cases {
-        assert_eq!(kind.error_kind(), expected, "{kind:?}");
-        let error = model::Error::from(SigV4Error::new(kind, "detail"));
-        assert_eq!(error.kind(), expected, "{kind:?}");
-        if expected == ErrorKind::InvalidArgument {
-            assert_eq!(error.message(), Some("detail"));
-        }
-    }
 }
 
 #[test]

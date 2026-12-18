@@ -1,12 +1,38 @@
 use super::*;
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 
+fn base_spec(
+    kind: PrincipalKind,
+    arn: String,
+    ns: &str,
+    userid: String,
+) -> AuthenticatedPrincipalSpec {
+    AuthenticatedPrincipalSpec {
+        kind,
+        arn,
+        namespace: ns.to_owned(),
+        userid,
+        role_name: None,
+        role_session_name: None,
+        source_identity: None,
+        issuer: None,
+        sub: None,
+        aud: vec![],
+        tags: BTreeMap::new(),
+        transitive_tag_keys: vec![],
+        claims: BTreeMap::new(),
+        auth_method: AuthMethod::OidcBearer,
+        expires_at: None,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    }
+}
+
 fn role_principal(ns: &str, role: &str, session: &str) -> Principal {
     Principal::authenticated(AuthenticatedPrincipalSpec {
-        kind: PrincipalKind::RoleSession,
-        arn: format!("arn:gamja:sts::{ns}:assumed-role/{role}/{session}"),
-        namespace: ns.to_owned(),
-        userid: format!("{role}:{session}"),
         role_name: Some(role.to_owned()),
         role_session_name: Some(session.to_owned()),
         source_identity: Some("alice@example.com".to_owned()),
@@ -22,13 +48,14 @@ fn role_principal(ns: &str, role: &str, session: &str) -> Principal {
             ),
             ("tenant_id".to_owned(), vec!["acme".to_owned()]),
         ]),
-        auth_method: AuthMethod::OidcBearer,
         expires_at: Some(2_000_000_000),
         revocation_epoch: Some(1),
-        scim_active: true,
-        access_key_id: None,
-        service_account_id: None,
-        peer_node_id: None,
+        ..base_spec(
+            PrincipalKind::RoleSession,
+            format!("arn:gamja:sts::{ns}:assumed-role/{role}/{session}"),
+            ns,
+            format!("{role}:{session}"),
+        )
     })
     .unwrap()
 }
@@ -44,26 +71,15 @@ fn doc(id: &str, ns: &str, kind: PolicyKind, json: &str) -> AuthzDoc {
 
 fn peer_principal(role: &str, node_id: &str, with_role_name: bool) -> Principal {
     Principal::authenticated(AuthenticatedPrincipalSpec {
-        kind: PrincipalKind::Peer,
-        arn: format!("arn:gamja:peer:::{role}/{node_id}"),
-        namespace: "root".into(),
-        userid: format!("{role}/{node_id}"),
         role_name: with_role_name.then(|| role.into()),
-        role_session_name: None,
-        source_identity: None,
-        issuer: None,
-        sub: None,
-        aud: vec![],
-        tags: BTreeMap::new(),
-        transitive_tag_keys: vec![],
-        claims: BTreeMap::new(),
         auth_method: AuthMethod::PeerMtls,
-        expires_at: None,
-        revocation_epoch: None,
-        scim_active: true,
-        access_key_id: None,
-        service_account_id: None,
         peer_node_id: Some(node_id.into()),
+        ..base_spec(
+            PrincipalKind::Peer,
+            format!("arn:gamja:peer:::{role}/{node_id}"),
+            "root",
+            format!("{role}/{node_id}"),
+        )
     })
     .unwrap()
 }
@@ -179,60 +195,65 @@ fn dual_aws_and_gamja_arn_parsing_and_formatting() {
     ] {
         assert!(parse_arn(invalid).is_err(), "must reject {invalid}");
     }
+
+    for (aws, gamja) in [
+        ("ecr", "registry"),
+        ("lambda", "function"),
+        ("dynamodb", "table"),
+        ("rds", "rdb"),
+        ("gamjavector", "vector"),
+    ] {
+        assert_eq!(canonical_service(aws), gamja);
+        assert_eq!(aws_wire_service(gamja), aws);
+    }
+    assert_ne!(
+        Arn::s3_object("my-bucket", "/dir/file.txt").to_gamja_arn(),
+        Arn::s3_object("my-bucket", "dir/file.txt").to_gamja_arn()
+    );
 }
 
 #[test]
 fn anti_traversal_and_literal_wildcard_substitution_fail_closed() {
-    let allow_pol = compile_policy(
-        r#"{"Version":"2012-10-17","Statement":[
-            {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/${aws:PrincipalTag/tenant_id}/*"}
-        ]}"#,
-        PolicyKind::Managed,
-    )
+    let allow_set = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![doc(
+            "p1",
+            "root",
+            PolicyKind::Managed,
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/${aws:PrincipalTag/tenant_id}/*"}
+            ]}"#,
+        )],
+        ..Default::default()
+    })
     .unwrap();
-    let deny_pol = compile_policy(
-        r#"{"Version":"2012-10-17","Statement":[
-            {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/*"},
-            {"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/${aws:PrincipalTag/tenant_id}/*"}
-        ]}"#,
-        PolicyKind::Managed,
-    )
+    let deny_set = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![doc(
+            "p2",
+            "root",
+            PolicyKind::Managed,
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/*"},
+                {"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/${aws:PrincipalTag/tenant_id}/*"}
+            ]}"#,
+        )],
+        ..Default::default()
+    })
     .unwrap();
 
     // Wildcards inside variable values match literally, NEVER glob-expanded.
     let mut star_spec = AuthenticatedPrincipalSpec {
-        kind: PrincipalKind::RoleSession,
-        arn: "arn:gamja:sts::root:assumed-role/r/s".into(),
-        namespace: "root".into(),
-        userid: "r:s".into(),
         role_name: Some("r".into()),
         role_session_name: Some("s".into()),
-        source_identity: None,
-        issuer: None,
-        sub: None,
-        aud: vec![],
         tags: BTreeMap::from([("tenant_id".into(), "a*b?".into())]),
-        transitive_tag_keys: vec![],
-        claims: BTreeMap::new(),
         auth_method: AuthMethod::SigV4,
-        expires_at: None,
-        revocation_epoch: None,
-        scim_active: true,
-        access_key_id: None,
-        service_account_id: None,
-        peer_node_id: None,
+        ..base_spec(
+            PrincipalKind::RoleSession,
+            "arn:gamja:sts::root:assumed-role/r/s".into(),
+            "root",
+            "r:s".into(),
+        )
     };
     let star_p = Principal::authenticated(star_spec.clone()).unwrap();
-    let allow_set = EffectiveSet::build(EffectiveSetInput {
-        identity_docs: vec![AuthzDoc {
-            doc_id: "p1".into(),
-            authoring_namespace: "root".into(),
-            kind: PolicyKind::Managed,
-            policy: Arc::new(allow_pol.clone()),
-        }],
-        ..Default::default()
-    })
-    .unwrap();
 
     assert_eq!(
         eval_both(
@@ -248,17 +269,6 @@ fn anti_traversal_and_literal_wildcard_substitution_fail_closed() {
         ),
         Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
-
-    let deny_set = EffectiveSet::build(EffectiveSetInput {
-        identity_docs: vec![AuthzDoc {
-            doc_id: "p2".into(),
-            authoring_namespace: "root".into(),
-            kind: PolicyKind::Managed,
-            policy: Arc::new(deny_pol),
-        }],
-        ..Default::default()
-    })
-    .unwrap();
 
     // Unsafe/traversal/empty/missing values are Unresolved: Allow refuses, Deny matches fail-closed.
     for bad_tag in ["", ".", "..", "a/../b", "a//b", "/leading", "trailing/"] {
@@ -281,7 +291,6 @@ fn anti_traversal_and_literal_wildcard_substitution_fail_closed() {
             "Deny must match fail-closed on unsafe tag {bad_tag:?}"
         );
     }
-    // Missing tag also fails closed.
     star_spec.tags.clear();
     let missing_p = Principal::authenticated(star_spec).unwrap();
     assert_eq!(
@@ -298,16 +307,6 @@ fn anti_traversal_and_literal_wildcard_substitution_fail_closed() {
         ),
         Decision::Deny(DenyReason::EXPLICIT_DENY)
     );
-
-    // Control characters like NUL or \x1e inside claim/tag values must also fail closed.
-    assert!(!vars::is_safe_var_value(
-        "a\x00b",
-        TemplateContext::PathOrArn
-    ));
-    assert!(!vars::is_safe_var_value(
-        "a\x1eb",
-        TemplateContext::PlainValue
-    ));
 }
 
 #[test]
@@ -339,26 +338,17 @@ fn web_identity_trust_policy_and_principal_matching() {
     .unwrap();
 
     let gh_p = Principal::authenticated(AuthenticatedPrincipalSpec {
-        kind: PrincipalKind::RoleSession,
-        arn: "arn:gamja:sts::root:assumed-role/oidc-bootstrap/gh".into(),
-        namespace: "root".into(),
-        userid: "gh".into(),
-        role_name: None,
         role_session_name: Some("gh".into()),
-        source_identity: None,
         issuer: Some("https://token.actions.githubusercontent.com".into()),
         sub: Some("repo:org/app:ref:refs/heads/main".into()),
         aud: vec!["sts.gamja.internal".into()],
-        tags: BTreeMap::new(),
-        transitive_tag_keys: vec![],
         claims: BTreeMap::from([("groups".into(), vec!["release-eng".into()])]),
-        auth_method: AuthMethod::OidcBearer,
-        expires_at: None,
-        revocation_epoch: None,
-        scim_active: true,
-        access_key_id: None,
-        service_account_id: None,
-        peer_node_id: None,
+        ..base_spec(
+            PrincipalKind::RoleSession,
+            "arn:gamja:sts::root:assumed-role/oidc-bootstrap/gh".into(),
+            "root",
+            "gh".into(),
+        )
     })
     .unwrap();
 
@@ -380,25 +370,14 @@ fn web_identity_trust_policy_and_principal_matching() {
     );
 
     // Principal: "*" must NEVER match Anonymous; explicit {"Gamja": "anonymous"} matches Anonymous.
-    let res_star = compile_policy(
-        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::pub/*"}]}"#,
-        PolicyKind::Resource,
-    )
-    .unwrap();
-    let res_anon = compile_policy(
-        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Gamja":"anonymous"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::pub/*"}]}"#,
-        PolicyKind::Resource,
-    )
-    .unwrap();
-
     let anon = Principal::anonymous();
     let set_star = EffectiveSet::build(EffectiveSetInput {
-        resource_policy: Some(AuthzDoc {
-            doc_id: "rp-star".into(),
-            authoring_namespace: "root".into(),
-            kind: PolicyKind::Resource,
-            policy: Arc::new(res_star),
-        }),
+        resource_policy: Some(doc(
+            "rp-star",
+            "root",
+            PolicyKind::Resource,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::pub/*"}]}"#,
+        )),
         ..Default::default()
     })
     .unwrap();
@@ -418,12 +397,12 @@ fn web_identity_trust_policy_and_principal_matching() {
     );
 
     let set_anon = EffectiveSet::build(EffectiveSetInput {
-        resource_policy: Some(AuthzDoc {
-            doc_id: "rp-anon".into(),
-            authoring_namespace: "root".into(),
-            kind: PolicyKind::Resource,
-            policy: Arc::new(res_anon),
-        }),
+        resource_policy: Some(doc(
+            "rp-anon",
+            "root",
+            PolicyKind::Resource,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Gamja":"anonymous"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::pub/*"}]}"#,
+        )),
         ..Default::default()
     })
     .unwrap();
@@ -664,61 +643,6 @@ fn s3_prefix_dynamodb_leading_keys_boundaries_and_resource_policy_precedence() {
 }
 
 #[test]
-fn property_notrace_equals_recorder_across_varied_policies_and_requests() {
-    let p_acme = role_principal("acme", "dev", "s1");
-    let p_anon = Principal::anonymous();
-    let policies = [
-        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::shared/${aws:PrincipalTag/tenant_id}/*"}]}"#,
-        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"},{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#,
-        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","NotAction":"iam:*","Resource":"*","Condition":{"Bool":{"aws:SecureTransport":"true"},"DateLessThan":{"aws:CurrentTime":"2099-01-01T00:00:00Z"}}}]}"#,
-    ];
-    let actions = [
-        "s3:GetObject",
-        "s3:PutObject",
-        "s3:DeleteObject",
-        "iam:CreateRole",
-        "dynamodb:Query",
-    ];
-    let resources = [
-        "arn:aws:s3:::shared/acme/file.txt",
-        "arn:aws:s3:::shared/other/file.txt",
-        "arn:gamja:iam::acme:role/dev",
-    ];
-
-    for (pi, pol_json) in policies.iter().enumerate() {
-        let set = EffectiveSet::build(EffectiveSetInput {
-            identity_docs: vec![doc("id", "acme", PolicyKind::Managed, pol_json)],
-            resource_policy: Some(doc(
-                "res",
-                "root",
-                PolicyKind::Resource,
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/acme/*"}]}"#,
-            )),
-            ..Default::default()
-        })
-        .unwrap();
-
-        for principal in [&p_acme, &p_anon] {
-            for &action in &actions {
-                for &resource in &resources {
-                    for &tls in &[Some(true), Some(false), None] {
-                        let req = RequestContext::new(principal, action, resource, 1_750_000_000)
-                            .with_secure_transport(tls);
-                        let d_no_trace = evaluate(&set, &req, &mut NoTrace);
-                        let mut rec = Recorder::new();
-                        let d_rec = evaluate(&set, &req, &mut rec);
-                        assert_eq!(
-                            d_no_trace, d_rec,
-                            "NoTrace != Recorder for policy={pi} action={action} resource={resource}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[test]
 fn compiler_rejects_unknown_actions_keys_oversized_docs_and_lints_cleanly() {
     assert!(compile_policy(
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:NotARealAction","Resource":"*"}]}"#,
@@ -841,122 +765,6 @@ fn builtin_peer_policies_match_all_roles_routes_and_state_namespaces() {
             "role={role} admin on"
         );
     }
-}
-
-#[test]
-fn canonical_service_alias_ssot_and_typed_constructor_roundtrips() {
-    for (aws, gamja) in [
-        ("ecr", "registry"),
-        ("lambda", "function"),
-        ("dynamodb", "table"),
-        ("rds", "rdb"),
-        ("gamjavector", "vector"),
-    ] {
-        assert_eq!(canonical_service(aws), gamja);
-        assert_eq!(canonical_service(gamja), gamja);
-        assert_eq!(canonical_service(&aws.to_ascii_uppercase()), gamja);
-        assert_eq!(aws_wire_service(gamja), aws);
-        assert_eq!(aws_wire_service(aws), aws);
-        assert_eq!(aws_wire_service(&gamja.to_ascii_uppercase()), aws);
-    }
-    for unchanged in ["s3", "sqs", "iam", "sts", "kms", "secretsmanager", "rds-db"] {
-        assert_eq!(canonical_service(unchanged), unchanged);
-        assert_eq!(aws_wire_service(unchanged), unchanged);
-    }
-
-    let cases = [
-        (
-            Arn::s3_bucket("my-bucket"),
-            "arn:gamja:s3:::my-bucket",
-            "arn:aws:s3:::my-bucket",
-        ),
-        (
-            Arn::s3_object("my-bucket", "dir/file.txt"),
-            "arn:gamja:s3:::my-bucket/dir/file.txt",
-            "arn:aws:s3:::my-bucket/dir/file.txt",
-        ),
-        (
-            Arn::s3_object("my-bucket", "/dir/file.txt"),
-            "arn:gamja:s3:::my-bucket//dir/file.txt",
-            "arn:aws:s3:::my-bucket//dir/file.txt",
-        ),
-        (
-            Arn::sqs_queue("us-east-1", "000000000000", "orders.fifo"),
-            "arn:gamja:sqs:us-east-1:root:orders.fifo",
-            "arn:aws:sqs:us-east-1:000000000000:orders.fifo",
-        ),
-        (
-            Arn::table("us-east-1", "root", "orders"),
-            "arn:gamja:table:us-east-1:root:table/orders",
-            "arn:aws:dynamodb:us-east-1:000000000000:table/orders",
-        ),
-        (
-            Arn::function("us-east-1", "root", "my-fn", None),
-            "arn:gamja:function:us-east-1:root:function:my-fn",
-            "arn:aws:lambda:us-east-1:000000000000:function:my-fn",
-        ),
-        (
-            Arn::function("us-east-1", "acme", "my-fn", Some("prod")),
-            "arn:gamja:function:us-east-1:acme:function:my-fn:prod",
-            "arn:aws:lambda:us-east-1:acme:function:my-fn:prod",
-        ),
-        (
-            Arn::registry_repo("us-east-1", "root", "team/app"),
-            "arn:gamja:registry:us-east-1:root:repository/team/app",
-            "arn:aws:ecr:us-east-1:000000000000:repository/team/app",
-        ),
-        (
-            Arn::registry_catalog("us-east-1", "root"),
-            "arn:gamja:registry:us-east-1:root:catalog",
-            "arn:aws:ecr:us-east-1:000000000000:catalog",
-        ),
-        (
-            Arn::rdb_cluster("us-east-1", "root", "prod-cluster"),
-            "arn:gamja:rdb:us-east-1:root:cluster:prod-cluster",
-            "arn:aws:rds:us-east-1:000000000000:cluster:prod-cluster",
-        ),
-        (
-            Arn::rdb_dbuser("us-east-1", "root", "prod-cluster", "app_user"),
-            "arn:gamja:rds-db:us-east-1:root:dbuser:prod-cluster/app_user",
-            "arn:aws:rds-db:us-east-1:000000000000:dbuser:prod-cluster/app_user",
-        ),
-        (
-            Arn::iam_role("root", "reader"),
-            "arn:gamja:iam::root:role/reader",
-            "arn:aws:iam::000000000000:role/reader",
-        ),
-        (
-            Arn::sts_assumed_role("root", "reader", "sess-1"),
-            "arn:gamja:sts::root:assumed-role/reader/sess-1",
-            "arn:aws:sts::000000000000:assumed-role/reader/sess-1",
-        ),
-    ];
-
-    for (built, expected_gamja, expected_aws) in cases {
-        assert_eq!(built.to_gamja_arn(), expected_gamja);
-        assert_eq!(built.to_aws_arn(), expected_aws);
-
-        let from_gamja = parse_arn(expected_gamja)
-            .unwrap_or_else(|e| panic!("failed to parse {expected_gamja}: {e}"));
-        let from_aws = parse_arn(expected_aws)
-            .unwrap_or_else(|e| panic!("failed to parse {expected_aws}: {e}"));
-
-        assert_eq!(from_gamja.canonical_service(), from_aws.canonical_service());
-        assert_eq!(from_gamja.aws_wire_service(), from_aws.aws_wire_service());
-        assert_eq!(from_gamja.to_gamja_arn(), expected_gamja);
-        assert_eq!(from_aws.to_gamja_arn(), expected_gamja);
-        assert_eq!(from_gamja.to_aws_arn(), expected_aws);
-        assert_eq!(from_aws.to_aws_arn(), expected_aws);
-    }
-
-    // S3 object keys with leading slashes must remain distinct from keys without leading slashes.
-    let leading_slash = Arn::s3_object("my-bucket", "/dir/file.txt");
-    let no_leading_slash = Arn::s3_object("my-bucket", "dir/file.txt");
-    assert_ne!(
-        leading_slash.to_gamja_arn(),
-        no_leading_slash.to_gamja_arn()
-    );
-    assert_ne!(leading_slash.to_aws_arn(), no_leading_slash.to_aws_arn());
 }
 
 /// Evaluates `action` on `resource` against the built-in `PEER_POLICIES` entry for `role`

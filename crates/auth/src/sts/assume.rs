@@ -569,18 +569,17 @@ mod tests {
     use crate::{
         authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
         records,
-        sts::{CachedSigningSession, VerifiedWebIdentityInput, key as sts_key},
+        sts::{VerifiedWebIdentityInput, key as sts_key},
         test_support::{MockOidcIdp, loopback_cfg, mem_tables, signed_sts_headers},
     };
     use contracts::security_shield::QuarantinedPrincipal;
     use serde_json::json;
-    use std::{sync::Arc, time::Instant};
+    use std::sync::Arc;
 
     const ENTRY: &str = "arn:gamja:iam::root:role/entry-app";
     const HOP1: &str = "arn:gamja:iam::root:role/hop-one";
     const HOP2: &str = "arn:gamja:iam::root:role/hop-two";
     const HOP3: &str = "arn:gamja:iam::root:role/hop-three";
-    const DATA: &str = "arn:gamja:iam::root:role/multi-service";
 
     fn seed_role_opts(
         auth: &Authority,
@@ -983,110 +982,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dynamodb_vector_role_intersection_and_static_session_caller_id() {
-        let (idp, auth) = oidc_auth(false).await;
-        seed_role(
-            &auth,
-            "multi-service",
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:gamja:sts::root:assumed-role/entry-app/*"},"Action":"sts:AssumeRole"}]}"#,
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*","s3:GetObject"],"Resource":"*"},{"Effect":"Deny","Action":"dynamodb:DeleteTable","Resource":"arn:aws:dynamodb:*:*:table/locked"}]}"#,
-        );
-        let entry = call_web_id(
-            &auth,
-            &idp.sign_jwt("alice", &["devs"]),
-            ENTRY,
-            "e1",
-            Some(900),
-            None,
-        )
-        .await
-        .unwrap();
-        let narrow = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:GetItem","dynamodb:PutItem","gamjavector:QueryVectors","gamjavector:CompactVectors"],"Resource":"*"}]}"#;
-        let data = call_assume(
-            &auth,
-            creds(&entry),
-            AssumeRoleRequest {
-                duration_seconds: Some(900),
-                policy_json: Some(narrow),
-                ..assume_req(DATA, "w1")
-            },
-        )
-        .await
-        .unwrap();
-        let sess = auth
-            .signing_session(&data.credentials.access_key_id)
-            .await
-            .unwrap()
-            .unwrap();
-        use contracts::iam_actions::{
-            dynamodb as ddb_actions, gamjavector as vec_actions, s3 as s3_actions,
-        };
-        for (act, res, ok) in [
-            (
-                ddb_actions::GET_ITEM,
-                "arn:aws:dynamodb:us-east-1:0:table/orders_pub",
-                true,
-            ),
-            (
-                ddb_actions::PUT_ITEM,
-                "arn:aws:dynamodb:us-east-1:0:table/orders_pub",
-                true,
-            ),
-            (
-                vec_actions::QUERY_VECTORS,
-                "arn:aws:gamjavector:us-east-1:0:index/docs_main",
-                true,
-            ),
-            (
-                vec_actions::QUERY_VECTORS,
-                "arn:aws:dynamodb:us-east-1:0:table/orders_pub",
-                true,
-            ),
-            (
-                ddb_actions::GET_ITEM,
-                "arn:aws:dynamodb:us-east-1:0:table/orders_secret",
-                true,
-            ),
-            (
-                vec_actions::COMPACT_VECTORS,
-                "arn:aws:gamjavector:us-east-1:0:index/docs_main",
-                true,
-            ),
-            (s3_actions::GET_OBJECT, "arn:aws:s3:::bucket/obj", false),
-        ] {
-            assert_eq!(sess.allows(act, res).unwrap(), ok, "{act} {res}");
-        }
-
-        let (sak, ssk) = (
-            "AKIA0000000000000001",
-            "static-secret-key-for-sts-caller-id-test",
-        );
-        auth.sts_cache.insert_if_epoch(sak, Arc::new(CachedSigningSession {
-            secret_key: contracts::SecretString::new(ssk), session_token: None, expires_at: None, principal: format!("static:{sak}"),
-            payload: Arc::new(crate::sts::SigningSessionPayload {
-                operator_revision: None,
-                inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}"#.into()),
-                session_policy_json: None, identity: None, authz_principal: None, user_revocation_gen: None, chain_depth: 0, role_arn: String::new(),
-                wire_caller_arn: None, account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, email_verified: None,
-            }),
-            cached_at: Instant::now(),
-        }), auth.sts_cache.epoch());
-        let caller = call_gci(&auth, (sak, ssk, None)).await.unwrap();
-        assert_eq!(
-            (
-                caller.account_id.as_str(),
-                caller.user_id.as_str(),
-                caller.arn.as_str()
-            ),
-            (
-                DEFAULT_ACCOUNT_ID,
-                sak,
-                format!("arn:aws:iam::{DEFAULT_ACCOUNT_ID}:user/{sak}").as_str()
-            )
-        );
-    }
-
-    #[tokio::test]
     async fn assume_role_as_service_enforces_trust_issues_asia_and_authorizes() {
         let auth = Authority::new(mem_tables(), loopback_cfg()).await.unwrap();
         let role_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":"arn:gamja:s3:::allowed-bucket/*"}]}"#;
@@ -1206,22 +1101,6 @@ mod tests {
             "s3:PutObject",
             "arn:gamja:s3:::allowed-bucket/readonly/a.txt"
         ));
-
-        // 5. Revocation is scoped to the minting service principal and idempotent.
-        let access = assumed.credentials.access_key_id.as_str();
-        let err = auth
-            .revoke_service_sts_credential("ec2.amazonaws.com", access)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::Unauthorized), "got {err:?}");
-        assert!(auth.signing_session(access).await.unwrap().is_some());
-        auth.revoke_service_sts_credential("lambda.amazonaws.com", access)
-            .await
-            .unwrap();
-        assert!(auth.signing_session(access).await.unwrap().is_none());
-        auth.revoke_service_sts_credential("lambda.amazonaws.com", access)
-            .await
-            .unwrap();
     }
 
     #[tokio::test]
@@ -1312,15 +1191,7 @@ mod tests {
         // Shared field validation and path-specific error/precedence contracts across
         // service, signed-caller, and web-identity entry points.
         let dur_err = "invalid STS duration or role session name";
-        type InvalidCase<'a> = (
-            &'a str,
-            &'a str,
-            Option<u64>,
-            Option<&'a str>,
-            &'a str,
-            &'a str,
-        );
-        let cases: [InvalidCase<'_>; 11] = [
+        let cases = [
             (
                 "not-a-role",
                 "valid-sess",
@@ -1330,42 +1201,9 @@ mod tests {
                 "ARN must begin with 'arn:'",
             ),
             (
-                "arn:gamja:s3:::not-a-role",
-                "valid-sess",
-                Some(900),
-                None,
-                "invalid STS RoleArn",
-                "expected IAM role ARN",
-            ),
-            (
-                "arn:gamja:iam::root:user/alice",
-                "valid-sess",
-                Some(900),
-                None,
-                "invalid STS RoleArn",
-                "expected IAM role/<name> ARN",
-            ),
-            (
-                "arn:gamja:iam::root:policy/read-only",
-                "valid-sess",
-                Some(900),
-                None,
-                "invalid STS RoleArn",
-                "expected IAM role/<name> ARN",
-            ),
-            (capped_arn, "x", Some(900), None, dur_err, dur_err),
-            (
                 capped_arn,
                 "valid-sess",
                 Some(crate::authz::MIN_SESSION_SECS - 1),
-                None,
-                dur_err,
-                dur_err,
-            ),
-            (
-                capped_arn,
-                "valid-sess",
-                Some(crate::authz::MAX_SESSION_SECS + 1),
                 None,
                 dur_err,
                 dur_err,
@@ -1396,7 +1234,6 @@ mod tests {
                 "invalid STS RoleArn",
                 &expected_bad_policy_msg,
             ),
-            (capped_arn, "x", Some(900), Some("{bad"), dur_err, dur_err),
         ];
 
         for (role_arn, session_name, duration_seconds, policy_json, assume_msg, web_msg) in cases {

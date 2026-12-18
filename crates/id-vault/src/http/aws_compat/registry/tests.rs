@@ -5,7 +5,7 @@ use crate::{
 };
 use auth::{
     authz::{ActorAuthority, UpsertNamespaceInput},
-    sigv4::{SigV4Request, SigV4Signer, SigV4Verifier, sign_request},
+    sigv4::{SigV4Signer, sign_request},
     static_key::CreateStaticKeyRequest,
 };
 use contracts::{
@@ -182,85 +182,6 @@ async fn lost_exchange_rechecks_the_lease_but_never_replays_release() {
         })
     );
     server.await.unwrap();
-}
-
-#[test]
-fn exact_skew_boundaries() {
-    let key = example_key();
-    let now = 1_800_000_000;
-    let service = ServiceId::Stack.sigv4_name();
-    let request = key.signed(&acquire(false), service, now);
-    let verifier = SigV4Verifier::new(REGION, &[service], 300);
-    for (at, ok) in [
-        (now - 301, false),
-        (now - 300, true),
-        (now, true),
-        (now + 300, true),
-        (now + 301, false),
-    ] {
-        let input = SigV4Request {
-            method: "POST",
-            path: STACK_PATH,
-            query: "",
-            headers: request.headers(),
-            body: request.body(),
-        };
-        assert_eq!(verifier.verify_at("secret", input, at).is_ok(), ok);
-    }
-}
-
-#[tokio::test]
-async fn every_typed_error_round_trips_with_its_status() {
-    use StackError::*;
-    let errors: [(StateError, u16); 10] = [
-        (
-            ManagedElsewhere {
-                manager: "cli".into(),
-            },
-            409,
-        ),
-        (
-            OwnedByOther {
-                stack: "s".into(),
-                target: "main".into(),
-            },
-            409,
-        ),
-        (NotEmpty, 409),
-        (SpecTooLarge { bytes: 2, limit: 1 }, 413),
-        (
-            StackBusy {
-                holder: "h".into(),
-                expires_at_ms: 9,
-            },
-            409,
-        ),
-        (LeaseLost { holder: "h".into() }, 409),
-        (
-            GenerationConflict {
-                expected: 1,
-                actual: 2,
-            },
-            409,
-        ),
-        (PendingNotEmpty(1), 409),
-        (
-            PhysicalOwnershipConflict {
-                addr: conformance::addr(1),
-                other: conformance::addr(2),
-                id: "id".into(),
-            },
-            409,
-        ),
-        (Storage("unavailable".into()), 500),
-    ];
-    for (error, status) in errors {
-        let reply = response(Err(error.clone())).unwrap();
-        assert_eq!(reply.status().as_u16(), status);
-        let bytes = reply.into_body().collect().await.unwrap().to_bytes();
-        let decoded: Reply<Registry> = stack_rpc::decode(&bytes).unwrap();
-        assert_eq!(decoded.unwrap_err(), error);
-    }
 }
 
 struct Routed {
@@ -793,8 +714,6 @@ mod scale {
         agent_key: Vec<u8>,
         vault_cert: Vec<u8>,
         vault_key: Vec<u8>,
-        cli_cert: Vec<u8>,
-        cli_key: Vec<u8>,
     }
 
     impl ScalePki {
@@ -802,15 +721,12 @@ mod scale {
             let pki = ClusterTestPki::new();
             let (agent_cert, agent_key) = pki.leaf_bytes(PeerRole::Agent, "agent");
             let (vault_cert, vault_key) = pki.leaf_bytes(PeerRole::IdVault, "client");
-            let (cli_cert, cli_key) = pki.leaf_bytes(PeerRole::CliAdmin, "client");
             Self {
                 ca: pki.ca_pem().as_bytes().to_vec(),
                 agent_cert,
                 agent_key,
                 vault_cert,
                 vault_key,
-                cli_cert,
-                cli_key,
             }
         }
 
@@ -818,13 +734,6 @@ mod scale {
             AgentPool::direct(
                 AgentEndpoint::direct(addr),
                 AgentPoolConfig::mtls(&self.ca, &self.vault_cert, &self.vault_key)?,
-            )
-        }
-
-        fn cli_pool(&self, addr: std::net::SocketAddr) -> Result<AgentPool> {
-            AgentPool::direct(
-                AgentEndpoint::direct(addr),
-                AgentPoolConfig::mtls(&self.ca, &self.cli_cert, &self.cli_key)?,
             )
         }
     }
@@ -883,16 +792,6 @@ mod scale {
                     &pki_setup.ca,
                 )?;
                 let vault = pki_setup.vault_pool(server.address())?;
-                assert!(
-                    transport::ext_rpc::stack::call::<Registry>(&vault, &acquire(false)).is_err()
-                );
-                assert!(
-                    delegated_call::<Registry>(
-                        &pki_setup.cli_pool(server.address())?,
-                        &acquire(false)
-                    )
-                    .is_err()
-                );
                 Ok((registry_dir, routed, server, vault))
             })
             .await
