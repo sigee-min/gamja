@@ -10,7 +10,9 @@ use crate::{
     },
     sql::ast::{Expr, SelectItem, SelectStmt},
 };
-use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbOutboxMessage, RdbResult, RdbValue};
+use contracts::rdb::{
+    RdbColumnMeta, RdbColumnType, RdbError, RdbOutboxMessage, RdbResult, RdbValue,
+};
 use std::cmp::Ordering;
 
 pub(super) type SortCarrier = Option<(Vec<(Option<String>, String)>, Vec<Vec<RdbValue>>)>;
@@ -204,7 +206,7 @@ fn eval_agg_expr(
             }
             "sum" | "avg" => {
                 let mut sum_f = 0.0f64;
-                let mut sum_i = 0i64;
+                let mut sum_i = 0i128;
                 let mut all_int = true;
                 let mut cnt = 0u64;
                 for_each_non_null(*distinct, &mut |v| {
@@ -212,7 +214,9 @@ fn eval_agg_expr(
                     if all_int
                         && matches!(v, RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_))
                     {
-                        sum_i = sum_i.saturating_add(to_i64(&v)?);
+                        sum_i = sum_i
+                            .checked_add(i128::from(to_i64(&v)?))
+                            .ok_or_else(|| RdbError::invalid_text_rep("integer overflow"))?;
                     } else {
                         if all_int {
                             sum_f = sum_i as f64;
@@ -229,11 +233,12 @@ fn eval_agg_expr(
                     let total = if all_int { sum_i as f64 } else { sum_f };
                     return Ok(RdbValue::Float8(total / cnt as f64));
                 }
-                return Ok(if all_int {
-                    RdbValue::Int8(sum_i)
-                } else {
-                    RdbValue::Float8(sum_f)
-                });
+                if all_int {
+                    let sum = i64::try_from(sum_i)
+                        .map_err(|_| RdbError::invalid_text_rep("integer overflow"))?;
+                    return Ok(RdbValue::Int8(sum));
+                }
+                return Ok(RdbValue::Float8(sum_f));
             }
             "min" | "max" => {
                 let is_max = name.eq_ignore_ascii_case("max");
@@ -304,7 +309,7 @@ pub(super) fn select_item_has_agg(item: &SelectItem) -> bool {
     }
 }
 
-pub(super) fn expr_has_agg(expr: &Expr) -> bool {
+fn expr_has_agg(expr: &Expr) -> bool {
     match expr {
         Expr::Function {
             schema: None,
