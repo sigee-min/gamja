@@ -322,3 +322,135 @@ async fn connect_any(addrs: &[SocketAddr]) -> std::result::Result<TcpStream, Htt
         None => "TCP connect failed: no addresses".to_owned(),
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http_client::{HttpClient, HttpRequest};
+    use http_body_util::BodyExt;
+    use hyper::{Request, Response, service::service_fn};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::{net::TcpListener, task::JoinSet};
+
+    #[test]
+    fn pool_shards_are_cache_line_padded_and_scale_max_targets() {
+        assert!(std::mem::align_of::<IdleShard>() >= model::CACHE_LINE_ALIGN);
+        assert!(std::mem::size_of::<IdleShard>() >= model::CACHE_LINE_ALIGN);
+
+        let default_pool = ConnectionPool::new(&HttpClientConfig::default()).unwrap();
+        assert_eq!(default_pool.idle.len(), POOL_SHARDS);
+        let default_total: usize = (0..POOL_SHARDS)
+            .map(|idx| default_pool.shard_max_targets(idx))
+            .sum();
+        assert_eq!(default_total, 64);
+
+        let odd_pool = ConnectionPool::new(&HttpClientConfig {
+            pool_max_targets: 20,
+            ..HttpClientConfig::default()
+        })
+        .unwrap();
+        let odd_total: usize = (0..POOL_SHARDS)
+            .map(|idx| odd_pool.shard_max_targets(idx))
+            .sum();
+        assert_eq!(odd_total, 20);
+
+        let tiny_pool = ConnectionPool::new(&HttpClientConfig {
+            pool_max_targets: 1,
+            ..HttpClientConfig::default()
+        })
+        .unwrap();
+        for idx in 0..POOL_SHARDS {
+            assert_eq!(tiny_pool.shard_max_targets(idx), 1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_multi_origin_pooling_reuses_and_shards_connections() {
+        let mut servers = Vec::new();
+        let mut origins = Vec::new();
+        let mut accept_counts = Vec::new();
+
+        for idx in 0..24usize {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let accepts_srv = Arc::clone(&accepts);
+            let handle = tokio::spawn(async move {
+                loop {
+                    let (stream, _) = streaming::net::accept_resilient(&listener).await;
+                    accepts_srv.fetch_add(1, Ordering::SeqCst);
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| async move {
+                        let _ = req.into_body().collect().await;
+                        Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
+                            format!("origin-{idx}"),
+                        ))))
+                    });
+                    tokio::spawn(async move {
+                        let _ = crate::http_server::hardened_http1_builder()
+                            .keep_alive(true)
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            });
+            servers.push(handle);
+            origins.push(format!("http://{addr}"));
+            accept_counts.push(accepts);
+        }
+
+        let client = HttpClient::new(HttpClientConfig {
+            tls: TlsMode::PlaintextOnly,
+            pool_max_targets: 64,
+            pool_max_idle_per_host: 4,
+            ..HttpClientConfig::default()
+        })
+        .unwrap();
+
+        // Warm one pooled connection per origin sequentially, then run concurrent bursts across all origins.
+        for (idx, origin) in origins.iter().enumerate() {
+            let resp = client
+                .send(HttpRequest::get(format!("{origin}/warm")))
+                .await
+                .unwrap();
+            assert_eq!(resp.body.as_ref(), format!("origin-{idx}").as_bytes());
+        }
+
+        let mut join = JoinSet::new();
+        for round in 0..4usize {
+            for (idx, origin) in origins.iter().enumerate() {
+                let c = client.clone();
+                let url = format!("{origin}/r{round}");
+                join.spawn(async move {
+                    let resp = c.send(HttpRequest::get(url)).await.unwrap();
+                    assert_eq!(resp.body.as_ref(), format!("origin-{idx}").as_bytes());
+                });
+            }
+        }
+        while let Some(res) = join.join_next().await {
+            res.unwrap();
+        }
+
+        let total_accepts: usize = accept_counts
+            .iter()
+            .map(|cnt| cnt.load(Ordering::SeqCst))
+            .sum();
+        assert!(
+            total_accepts < origins.len() * 5,
+            "expected connection reuse across 120 requests, got {total_accepts} accepts"
+        );
+        let populated_shards = client
+            .pool
+            .idle
+            .iter()
+            .filter(|shard| !shard.lock().is_empty())
+            .count();
+        assert!(
+            populated_shards >= 6,
+            "expected origins distributed across >=6 shards, got {populated_shards}"
+        );
+
+        for handle in servers {
+            handle.abort();
+        }
+    }
+}

@@ -88,6 +88,10 @@ const fn default_renew_period_s() -> u64 {
 impl OperatorConfig {
     /// Parse and validate an `operator.toml` document.
     pub fn from_toml_str(raw: &str) -> Result<Self> {
+        Self::parse_with_env(raw, env_non_empty)
+    }
+
+    fn parse_with_env(raw: &str, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let mut cfg: Self = toml::from_str(raw).map_err(|err| {
             Error::InvalidArgument(format!("invalid operator.toml: {err}").into())
         })?;
@@ -96,13 +100,13 @@ impl OperatorConfig {
         cfg.sts_audience = cfg.sts_audience.trim().to_owned();
         cfg.lease_name = cfg.lease_name.trim().to_owned();
         if cfg.lease_namespace.trim().is_empty() {
-            cfg.lease_namespace = env_non_empty("POD_NAMESPACE")
-                .or_else(|| env_non_empty("GAMJA_OPERATOR_NAMESPACE"))
+            cfg.lease_namespace = env("POD_NAMESPACE")
+                .or_else(|| env("GAMJA_OPERATOR_NAMESPACE"))
                 .unwrap_or_else(|| "default".to_owned());
         }
         if cfg.holder_identity.trim().is_empty() {
-            cfg.holder_identity = env_non_empty("POD_NAME")
-                .or_else(|| env_non_empty("HOSTNAME"))
+            cfg.holder_identity = env("POD_NAME")
+                .or_else(|| env("HOSTNAME"))
                 .unwrap_or_else(|| format!("gamja-operator-{}", std::process::id()));
         }
         cfg.validate()?;
@@ -204,4 +208,38 @@ fn env_non_empty(name: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+#[test]
+fn flat_operator_config_contract() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let raw = "gamja_endpoint='https://sts.example.com'\n";
+    let env = |name: &str| Some(name.to_owned());
+    let defaults = OperatorConfig::parse_with_env(raw, env)?;
+    assert_eq!(defaults.bind.to_string(), DEFAULT_BIND);
+    assert_eq!(defaults.lease_namespace, "POD_NAMESPACE");
+    assert_eq!(defaults.holder_identity, "POD_NAME");
+    let cfg = OperatorConfig::parse_with_env(
+        &format!(
+            "{raw}gamja_ca_file='/etc/gamja-ca/ca.crt'\nlease_namespace='prod'\nholder_identity='pod'"
+        ),
+        env,
+    )?;
+    assert_eq!(
+        cfg.gamja_ca_file.as_deref(),
+        Some(Path::new("/etc/gamja-ca/ca.crt"))
+    );
+    assert_eq!(cfg.lease_namespace, "prod");
+    assert_eq!(cfg.holder_identity, "pod");
+    assert_eq!(OperatorConfig::from_toml_str(&toml::to_string(&cfg)?)?, cfg);
+    for bad in [
+        "gamja_ca_file=''",
+        "region='a'\nregion='b'",
+        "drain_timeout_seconds=10",
+        "stream_buffer_count=2",
+        "bnd='127.0.0.1:1'",
+    ] {
+        assert!(OperatorConfig::from_toml_str(&format!("{raw}{bad}")).is_err());
+    }
+    Ok(())
 }
