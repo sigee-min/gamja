@@ -76,7 +76,8 @@ impl QuorumReplica for ReplicationClient {
     }
 
     fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
-        let encoder = repl_wire::encode_read_fence_request(request)?;
+        request.validate()?;
+        let encoder = repl_wire::encode_req(repl_wire::CMD_READ_FENCE, &request)?;
         self.connection.message(
             repl_wire::PATH_QUORUM_FENCE,
             encoder,
@@ -85,16 +86,15 @@ impl QuorumReplica for ReplicationClient {
     }
 
     fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
-        let encoder = repl_wire::encode_vote_request(request)?;
-        self.connection.message(
-            repl_wire::PATH_QUORUM_VOTE,
-            encoder,
-            repl_wire::decode_vote_reply,
-        )
+        request.validate()?;
+        let encoder = repl_wire::encode_req(repl_wire::CMD_REQUEST_VOTE, &request)?;
+        self.connection
+            .message(repl_wire::PATH_QUORUM_VOTE, encoder, repl_wire::decode_wire)
     }
 
     fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
-        let encoder = repl_wire::encode_fetch_log_request(request)?;
+        request.validate()?;
+        let encoder = repl_wire::encode_req(repl_wire::CMD_FETCH_LOG, &request)?;
         let response = self
             .connection
             .post(repl_wire::PATH_QUORUM_FETCH, encoder.finish()?)?;

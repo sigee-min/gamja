@@ -6,17 +6,19 @@ mod stream;
 pub(crate) use batch::{BatchRequestReader, read_batch_body};
 pub(crate) use stream::read_fetch_log_reply_stream;
 
-use crate::wire::{Decoder, Encoder, REQUEST_MAGIC, VERSION};
-use contracts::controller::{VoteReply, VoteRequest};
-use contracts::replication::{
-    AuthorityTerm, FetchLogReply, FetchLogRequest, MAX_BATCH_ENTRIES, MAX_ENTRY_BYTES,
-    MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES, ReadFenceReply, ReadFenceRequest, ReplicaGroupId,
-    ReplicaId, ReplicateReply,
+use crate::wire::{Decoder, Encoder, MAX_MESSAGE, REQUEST_MAGIC, VERSION};
+use contracts::{
+    binary_serde::{LenWidth, WireConfig, WireInput, decode_exact, encode_into},
+    replication::{
+        AuthorityTerm, FetchLogReply, MAX_BATCH_ENTRIES, MAX_ENTRY_BYTES, MAX_FETCH_LOG_BYTES,
+        MAX_FETCH_LOG_ENTRIES, ReadFenceReply, ReplicateReply,
+    },
 };
 use model::{
     Error, Result,
-    binary::{read_bytes, read_u16_le},
+    binary::{Endian, read_u16_le},
 };
+use serde::{Deserialize, Serialize};
 use std::io::Write;
 
 pub(crate) const PATH_QUORUM_REPLICATE: &str = "/v1/repl/quorum/replicate";
@@ -72,8 +74,36 @@ pub(crate) fn verify_request_header(
 }
 
 // ---------------------------------------------------------------------------
-// Tier 1 ReplicateReply / ReadFence / FetchLog codecs
+// Tier 1 ReplicateReply / ReadFence / FetchLog / Vote codecs (via binary_serde)
 // ---------------------------------------------------------------------------
+
+const REPL_WIRE_CONFIG: WireConfig = WireConfig {
+    endian: Endian::Little,
+    str_len: LenWidth::U32,
+    seq_len: LenWidth::U32,
+    max_str_bytes: MAX_MESSAGE,
+    max_bytes: MAX_MESSAGE,
+    max_seq_len: MAX_MESSAGE,
+    max_depth: 8,
+    reject_non_finite_floats: false,
+    label: "replication wire",
+};
+
+pub(crate) fn encode_req<T: Serialize>(cmd: u8, req: &T) -> Result<Encoder> {
+    let mut e = Encoder::request(cmd);
+    encode_into(e.as_mut_vec(), req, REPL_WIRE_CONFIG)?;
+    Ok(e)
+}
+
+pub(crate) fn encode_resp<T: Serialize>(resp: &T) -> Result<Vec<u8>> {
+    let mut e = Encoder::response();
+    encode_into(e.as_mut_vec(), resp, REPL_WIRE_CONFIG)?;
+    e.finish()
+}
+
+pub(crate) fn decode_wire<T: for<'de> Deserialize<'de>>(d: &mut Decoder<'_>) -> Result<T> {
+    decode_exact(WireInput::from_slice(d.take_remaining()), REPL_WIRE_CONFIG)
+}
 
 pub(crate) fn encode_replicate_reply(reply: ReplicateReply) -> Result<Vec<u8>> {
     let mut e = Encoder::response();
@@ -122,27 +152,6 @@ pub(crate) fn decode_replicate_reply(d: &mut Decoder<'_>) -> Result<ReplicateRep
     }
 }
 
-pub(crate) fn encode_read_fence_request(req: ReadFenceRequest) -> Result<Encoder> {
-    req.validate()?;
-    let mut e = Encoder::request(CMD_READ_FENCE);
-    e.fixed(&req.group.0);
-    e.u64(req.term.0);
-    e.fixed(&req.leader.0);
-    e.u64(req.read_order);
-    Ok(e)
-}
-
-pub(crate) fn decode_read_fence_request(d: &mut Decoder<'_>) -> Result<ReadFenceRequest> {
-    let req = ReadFenceRequest {
-        group: ReplicaGroupId(read_bytes(d.take(16)?)?),
-        term: AuthorityTerm(d.u64()?),
-        leader: ReplicaId(read_bytes(d.take(16)?)?),
-        read_order: d.u64()?,
-    };
-    req.validate()?;
-    Ok(req)
-}
-
 pub(crate) fn encode_read_fence_reply(reply: ReadFenceReply) -> Result<Vec<u8>> {
     let mut e = Encoder::response();
     match reply {
@@ -178,68 +187,18 @@ pub(crate) fn decode_read_fence_reply(d: &mut Decoder<'_>) -> Result<ReadFenceRe
     }
 }
 
-pub(crate) fn encode_vote_request(req: VoteRequest) -> Result<Encoder> {
-    req.validate()?;
-    let mut e = Encoder::request(CMD_REQUEST_VOTE);
-    e.fixed(&req.group.0);
-    e.u64(req.term.0);
-    e.fixed(&req.candidate.0);
-    e.u64(req.last_order);
-    e.u64(req.last_term.0);
-    Ok(e)
-}
-
-pub(crate) fn decode_vote_request(d: &mut Decoder<'_>) -> Result<VoteRequest> {
-    let req = VoteRequest {
-        group: ReplicaGroupId(read_bytes(d.take(16)?)?),
-        term: AuthorityTerm(d.u64()?),
-        candidate: ReplicaId(read_bytes(d.take(16)?)?),
-        last_order: d.u64()?,
-        last_term: AuthorityTerm(d.u64()?),
-    };
-    req.validate()?;
-    Ok(req)
-}
-
-pub(crate) fn encode_vote_reply(reply: VoteReply) -> Result<Vec<u8>> {
-    let mut e = Encoder::response();
-    e.u64(reply.term.0);
-    e.u8(u8::from(reply.granted));
-    e.finish()
-}
-
-pub(crate) fn decode_vote_reply(d: &mut Decoder<'_>) -> Result<VoteReply> {
-    let term = AuthorityTerm(d.u64()?);
-    let granted = match d.u8()? {
-        0 => false,
-        1 => true,
-        _ => return Err(Error::Corruption("invalid VoteReply granted flag".into())),
-    };
-    Ok(VoteReply { term, granted })
-}
-
-pub(crate) fn encode_fetch_log_request(req: FetchLogRequest) -> Result<Encoder> {
-    req.validate()?;
-    let mut e = Encoder::request(CMD_FETCH_LOG);
-    e.fixed(&req.group.0);
-    e.fixed(&req.requester.0);
-    e.u64(req.min_term.0);
-    e.u64(req.after_order);
-    e.u32(req.max_entries);
-    e.u32(req.max_bytes);
-    Ok(e)
-}
-
-pub(crate) fn decode_fetch_log_request(d: &mut Decoder<'_>) -> Result<FetchLogRequest> {
-    let req = FetchLogRequest {
-        group: ReplicaGroupId(read_bytes(d.take(16)?)?),
-        requester: ReplicaId(read_bytes(d.take(16)?)?),
-        min_term: AuthorityTerm(d.u64()?),
-        after_order: d.u64()?,
-        max_entries: d.u32()?,
-        max_bytes: d.u32()?,
-    };
-    req.validate()?;
+pub(crate) fn decode_cmd_req<T: for<'de> Deserialize<'de>>(
+    bytes: &[u8],
+    expected_cmd: u8,
+) -> Result<T> {
+    let (cmd, mut d) = Decoder::request(bytes)?;
+    if cmd != expected_cmd {
+        return Err(Error::InvalidArgument(
+            "unexpected replication RPC command".into(),
+        ));
+    }
+    let req = decode_wire(&mut d)?;
+    d.finish()?;
     Ok(req)
 }
 

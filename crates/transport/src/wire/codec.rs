@@ -154,6 +154,9 @@ impl Encoder {
         enc.raw_slice(&json);
         enc.finish()
     }
+    pub(crate) fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+        &mut self.bytes
+    }
     pub fn finish(self) -> Result<Vec<u8>> {
         if self.bytes.len() > MAX_MESSAGE {
             Err(Error::ResourceExhausted("RPC message exceeds limit".into()))
@@ -198,6 +201,11 @@ impl<'a> Decoder<'a> {
             return Err(Error::InvalidArgument("RPC message exceeds limit".into()));
         }
         Ok(Self { bytes, position: 0 })
+    }
+    pub(crate) fn take_remaining(&mut self) -> &'a [u8] {
+        let rest = &self.bytes[self.position..];
+        self.position = self.bytes.len();
+        rest
     }
     pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self

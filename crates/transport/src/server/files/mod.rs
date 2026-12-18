@@ -35,33 +35,33 @@ pub(super) async fn call(
 
 macro_rules! dispatch_simple_files_op {
     (
-        $( empty $e_cmd:literal, $e_const:ident, $e_fn:ident => $e_resp:ty; )*
-        $( inode $i_cmd:literal, $i_const:ident, $i_fn:ident => $i_resp:ty; )*
+        $( $port:ident, $kind:ident $cmd:literal, $const:ident, $fn:ident => $resp:ty; )*
     ) => {
         fn try_dispatch_simple(port: &dyn FilesPort, cmd: u8, d: &mut Decoder<'_>) -> Option<Result<Vec<u8>>> {
             match cmd {
-                $(
-                    $e_cmd => Some((|| {
-                        d.finish_ref()?;
-                        Encoder::json_response(&port.$e_fn())
-                    })()),
-                )*
-                $(
-                    $i_cmd => Some((|| {
-                        let inode = d.u64()?;
-                        d.finish_ref()?;
-                        Encoder::json_response(&port.$i_fn(inode))
-                    })()),
-                )*
+                $( $cmd => Some(dispatch_simple_files_op!(@call $kind, port, d, $fn)), )*
                 _ => None,
             }
         }
+    };
+    (@call empty, $port:ident, $d:ident, $fn:ident) => {
+        (|| {
+            $d.finish_ref()?;
+            Encoder::json_response(&$port.$fn())
+        })()
+    };
+    (@call inode, $port:ident, $d:ident, $fn:ident) => {
+        (|| {
+            let inode = $d.u64()?;
+            $d.finish_ref()?;
+            Encoder::json_response(&$port.$fn(inode))
+        })()
     };
 }
 
 macro_rules! dispatch_json_files_op {
     (
-        $( $cmd:literal, $const:ident, $fn:ident, ( $( $arg:ident : $arg_ty:ty ),* ) => $wire_ty:ty => $resp:ty, |$p:ident, $pat:pat_param| $body:expr; )*
+        $( $port:ident, $cmd:literal, $const:ident, $fn:ident, ( $( $arg:ident : $arg_ty:ty ),* ) => $wire_ty:ty => $resp:ty, |$p:ident, $pat:pat_param| $body:expr; )*
     ) => {
         fn try_dispatch_json(port: &dyn FilesPort, cmd: u8, d: &mut Decoder<'_>) -> Option<Result<Vec<u8>>> {
             match cmd {

@@ -1,7 +1,7 @@
-use super::{TableServices, elapsed_ns_since};
+use super::{TableServices, elapsed_ns_since, run_table_message};
 use crate::{
     metrics::RpcMetrics,
-    server::{ResponseBody, ServerState, dispatch::RpcRequest, reply_error, work},
+    server::{ResponseBody, ServerState, dispatch::RpcRequest},
     wire::table as table_wire,
 };
 use hyper::Response;
@@ -18,30 +18,21 @@ pub(in crate::server) async fn split(
         .is_some_and(|p| p.principal().role == contracts::controller::PeerRole::Controller);
     let max_bytes =
         (state.config.max_stream_bytes).min(table_wire::MAX_SPLIT_FRAME_BYTES as u64) as usize;
-    let (prepared, bytes) = match work::prepare_message_bounded(
-        request.into_body(),
+    run_table_message(
+        request,
         state,
         Class::Background,
         max_bytes,
+        move |st, services, bytes| {
+            dispatch_split(
+                controller,
+                services,
+                bytes,
+                &st.rpc_metrics,
+                st.services.control.agent_admin.as_deref(),
+            )
+        },
     )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(error) => return reply_error(error),
-    };
-    let state_c = Arc::clone(state);
-    work::run_message(prepared, move || {
-        let Some(services) = &state_c.services.data.table else {
-            return Err(Error::InvalidArgument("unknown RPC service path".into()));
-        };
-        dispatch_split(
-            controller,
-            services,
-            &bytes,
-            &state_c.rpc_metrics,
-            state_c.services.control.agent_admin.as_deref(),
-        )
-    })
     .await
 }
 

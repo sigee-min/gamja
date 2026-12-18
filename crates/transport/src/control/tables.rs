@@ -136,13 +136,7 @@ impl TableSelectorRequest {
 pub type DescribeTableRequest = TableSelectorRequest;
 pub type DeleteTableRequest = TableSelectorRequest;
 pub type TableDirectoryRequest = TableSelectorRequest;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DescribeTableReply {
-    pub schema: TableSchema,
-    pub directory: PartitionDirectorySnapshot,
-}
+pub type DescribeTableReply = CreateTableReply;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
