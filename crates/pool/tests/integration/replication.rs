@@ -66,32 +66,20 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
     assert_eq!((inodes[0], inodes[1]), (inodes[1], inodes[2]));
     let file_inode = inodes[0];
 
-    let p = ReplicaNode::open_with_slab(
+    let ThreeNodeCluster {
+        p,
+        f1,
+        f2,
+        coord,
+        workers: workers_p,
+    } = ThreeNodeCluster::open(
         dir.path(),
-        "p",
         group,
         1,
         false,
-        Some(Arc::clone(&cluster_slab)),
-    )?;
-    let f1 = ReplicaNode::open_with_slab(
-        dir.path(),
-        "f1",
-        group,
         2,
-        false,
         Some(Arc::clone(&cluster_slab)),
     )?;
-    let f2 = ReplicaNode::open_with_slab(
-        dir.path(),
-        "f2",
-        group,
-        3,
-        false,
-        Some(Arc::clone(&cluster_slab)),
-    )?;
-    let coord = start_quorum(group, 1, 1, &p, &[&f1, &f2])?;
-    let workers_p = DispatchWorkers::start(&p.rt, 2);
 
     f2.peer.set_offline(true);
     let block_data = vec![0xB1; 2 * SECTOR_BYTES];
@@ -184,52 +172,24 @@ fn tier1_2_of_3_down_fences_outcome_unknown_without_advancing_visible() -> Resul
     const S3_DS: DatasetId = DatasetId(20);
     let dir = tempfile::tempdir()?;
     let group = grp_id(2);
-    let cluster_slab = make_cluster_slab(&dir.path().join("cluster.slab"))?;
-    let p = ReplicaNode::open_with_slab(
-        dir.path(),
-        "p",
-        group,
-        1,
-        true,
-        Some(Arc::clone(&cluster_slab)),
-    )?;
-    let f1 = ReplicaNode::open_with_slab(
-        dir.path(),
-        "f1",
-        group,
-        2,
-        true,
-        Some(Arc::clone(&cluster_slab)),
-    )?;
-    let f2 = ReplicaNode::open_with_slab(
-        dir.path(),
-        "f2",
-        group,
-        3,
-        true,
-        Some(Arc::clone(&cluster_slab)),
-    )?;
-    let coord = start_quorum(group, 1, 1, &p, &[&f1, &f2])?;
-    let workers = DispatchWorkers::start(&p.rt, 1);
-
-    let objs = p.rt.user_objects();
+    let cluster = ThreeNodeCluster::open(dir.path(), group, 1, true, 1, None)?;
+    let objs = cluster.p.rt.user_objects();
     objs.put_object_bytes(S3_DS, "ok", b"committed", ObjectCondition::Missing, &[])?;
-    let visible_after_first = p.rt.visible_sequences();
+    let visible_after_first = cluster.p.rt.visible_sequences();
     assert_eq!(visible_after_first, [1, 0]);
 
-    f1.peer.set_offline(true);
-    f2.peer.set_offline(true);
-    assert!(matches!(p.rt.read_fence(), Err(Error::Conflict(_))));
+    cluster.f1.peer.set_offline(true);
+    cluster.f2.peer.set_offline(true);
+    assert!(matches!(cluster.p.rt.read_fence(), Err(Error::Conflict(_))));
     assert!(matches!(
         objs.put_object_bytes(S3_DS, "uncommitted", b"lost", ObjectCondition::Missing, &[]),
         Err(Error::OutcomeUnknown(_))
     ));
-    assert_eq!(p.rt.visible_sequences(), visible_after_first);
-    assert!(p.rt.require_healthy().is_err());
+    assert_eq!(cluster.p.rt.visible_sequences(), visible_after_first);
+    assert!(cluster.p.rt.require_healthy().is_err());
 
     drop(objs);
-    workers.shutdown()?;
-    coord.shutdown();
+    cluster.shutdown()?;
     Ok(())
 }
 
@@ -238,61 +198,37 @@ fn tier1_stale_term_rejection_and_durable_step_down_for_read_fence_and_writes() 
     const S3_DS: DatasetId = DatasetId(21);
     let dir = tempfile::tempdir()?;
     let group = grp_id(3);
-    let cluster_slab = make_cluster_slab(&dir.path().join("cluster.slab"))?;
-    let p = ReplicaNode::open_with_slab(
-        dir.path(),
-        "p",
-        group,
-        1,
-        true,
-        Some(Arc::clone(&cluster_slab)),
-    )?;
-    let f1 = ReplicaNode::open_with_slab(
-        dir.path(),
-        "f1",
-        group,
-        2,
-        true,
-        Some(Arc::clone(&cluster_slab)),
-    )?;
-    let f2 = ReplicaNode::open_with_slab(
-        dir.path(),
-        "f2",
-        group,
-        3,
-        true,
-        Some(Arc::clone(&cluster_slab)),
-    )?;
-    let coord = start_quorum(group, 1, 2, &p, &[&f1, &f2])?;
-    let workers = DispatchWorkers::start(&p.rt, 1);
+    let cluster = ThreeNodeCluster::open(dir.path(), group, 2, true, 1, None)?;
 
-    f2.peer.set_offline(true);
-    f1.peer.set_force_stale_term(5);
-    assert!(matches!(p.rt.read_fence(), Err(Error::Conflict(_))));
-    assert!(coord.is_stepped_down());
-    assert_eq!(coord.current_term(), AuthorityTerm(5));
-    assert_eq!(p.state.load_meta()?.unwrap().current_term, AuthorityTerm(5));
+    cluster.f2.peer.set_offline(true);
+    cluster.f1.peer.set_force_stale_term(5);
+    assert!(matches!(cluster.p.rt.read_fence(), Err(Error::Conflict(_))));
+    assert!(cluster.coord.is_stepped_down());
+    assert_eq!(cluster.coord.current_term(), AuthorityTerm(5));
+    assert_eq!(
+        cluster.p.state.load_meta()?.unwrap().current_term,
+        AuthorityTerm(5)
+    );
 
-    let objs = p.rt.user_objects();
-    let visible_before = p.rt.visible_sequences();
+    let objs = cluster.p.rt.user_objects();
+    let visible_before = cluster.p.rt.visible_sequences();
     assert!(matches!(
         objs.put_object_bytes(S3_DS, "dep", b"nope", ObjectCondition::Missing, &[]),
         Err(Error::Conflict(_))
     ));
-    assert_eq!(p.rt.visible_sequences(), visible_before);
-    assert_eq!(p.rt.last_order(), 0);
+    assert_eq!(cluster.p.rt.visible_sequences(), visible_before);
+    assert_eq!(cluster.p.rt.last_order(), 0);
     assert!(matches!(
         QuorumCoordinator::new(
             QuorumConfig::new(group, rep_id(1), AuthorityTerm(4)),
             vec![],
-            p.state.clone(),
-            p.applier.replicated_log().clone(),
+            cluster.p.state.clone(),
+            cluster.p.applier.replicated_log().clone(),
         ),
         Err(Error::Conflict(_))
     ));
     drop(objs);
-    workers.shutdown()?;
-    coord.shutdown();
+    cluster.shutdown()?;
 
     let dir2 = tempfile::tempdir()?;
     let p2 = ReplicaNode::open(dir2.path(), "p2", group, 1, true)?;
@@ -322,33 +258,13 @@ fn tier1_planned_step_down_and_promote_to_term_handoff() -> Result<()> {
     const S3_DS: DatasetId = DatasetId(23);
     let dir = tempfile::tempdir()?;
     let group = grp_id(6);
-    let cluster_slab = make_cluster_slab(&dir.path().join("cluster.slab"))?;
-    let p = ReplicaNode::open_with_slab(
-        dir.path(),
-        "p",
-        group,
-        1,
-        true,
-        Some(Arc::clone(&cluster_slab)),
-    )?;
-    let f1 = ReplicaNode::open_with_slab(
-        dir.path(),
-        "f1",
-        group,
-        2,
-        true,
-        Some(Arc::clone(&cluster_slab)),
-    )?;
-    let f2 = ReplicaNode::open_with_slab(
-        dir.path(),
-        "f2",
-        group,
-        3,
-        true,
-        Some(Arc::clone(&cluster_slab)),
-    )?;
-    let coord = start_quorum(group, 1, 1, &p, &[&f1, &f2])?;
-    let workers_p = DispatchWorkers::start(&p.rt, 1);
+    let ThreeNodeCluster {
+        p,
+        f1,
+        f2,
+        coord,
+        workers: workers_p,
+    } = ThreeNodeCluster::open(dir.path(), group, 1, true, 1, None)?;
 
     let objs_p = p.rt.user_objects();
     for i in 1..=3u32 {

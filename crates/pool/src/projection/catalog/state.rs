@@ -284,6 +284,35 @@ impl ProjectionStore {
         Ok((out, reclaimed))
     }
 
+    fn create_overlay_entry(
+        &self,
+        projection_id: &ProjectionId,
+        parent_inode: u64,
+        name: &str,
+        kind: ProjectedInodeKind,
+        mode: u32,
+        actor: ProjectionActor<'_>,
+    ) -> Result<ProjectedInode> {
+        let (_catalog_guard, mounted, snapshot) = self.read_projection(projection_id)?;
+        drop(snapshot);
+        mounted
+            .record
+            .rbac
+            .authorize(actor.principal, actor.roles, true)?;
+        overlay::create_entry_overlay(
+            overlay::OverlayStoreContext {
+                store: &self.store,
+                durability: &self.durability,
+            },
+            &mounted,
+            parent_inode,
+            name,
+            kind,
+            mode,
+            self.now_secs(),
+        )
+    }
+
     /// Stream `[offset .. offset + length)` of a projected file into a zero-copy [`FrameSink`].
     pub fn read_range_frames(
         &self,
@@ -448,20 +477,13 @@ impl ProjectionPort for ProjectionStore {
         principal: &str,
         roles: &[String],
     ) -> Result<ProjectedInode> {
-        let (_catalog_guard, mounted, snapshot) = self.read_projection(projection_id)?;
-        drop(snapshot);
-        mounted.record.rbac.authorize(principal, roles, true)?;
-        overlay::create_entry_overlay(
-            overlay::OverlayStoreContext {
-                store: &self.store,
-                durability: &self.durability,
-            },
-            &mounted,
+        self.create_overlay_entry(
+            projection_id,
             parent_inode,
             name,
             ProjectedInodeKind::File,
             mode,
-            self.now_secs(),
+            ProjectionActor { principal, roles },
         )
     }
 
@@ -474,20 +496,13 @@ impl ProjectionPort for ProjectionStore {
         principal: &str,
         roles: &[String],
     ) -> Result<ProjectedInode> {
-        let (_catalog_guard, mounted, snapshot) = self.read_projection(projection_id)?;
-        drop(snapshot);
-        mounted.record.rbac.authorize(principal, roles, true)?;
-        overlay::create_entry_overlay(
-            overlay::OverlayStoreContext {
-                store: &self.store,
-                durability: &self.durability,
-            },
-            &mounted,
+        self.create_overlay_entry(
+            projection_id,
             parent_inode,
             name,
             ProjectedInodeKind::Directory,
             mode,
-            self.now_secs(),
+            ProjectionActor { principal, roles },
         )
     }
 

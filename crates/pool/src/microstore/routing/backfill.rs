@@ -9,10 +9,7 @@ use super::{
 };
 use crate::microstore::MicroStoreShard;
 use contracts::storage::TABLE_KEY_PREFIX;
-use model::{
-    DatasetId, Error, Result,
-    binary::{read_u32_be, read_u64_be},
-};
+use model::{DatasetId, Error, Result, binary::read_u64_be};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -321,76 +318,67 @@ fn discover_shard_keys(
     Ok(())
 }
 
-/// Seek-jump over sorted KV keys starting with `prefix || u64_be`, invoking `visit` once per
-/// distinct 8-byte big-endian ID. Runs in O(distinct IDs) B-tree seeks regardless of row count.
+/// Seek-jump over sorted KV keys starting with `prefix || id_be` (`N` bytes), invoking `visit`
+/// once per distinct big-endian ID. Runs in O(distinct IDs) B-tree seeks regardless of row count.
+fn seek_distinct_be_prefixes<const N: usize>(
+    snap: &Snapshot,
+    prefix: &[u8],
+    mut visit: impl FnMut([u8; N]) -> Result<()>,
+) -> Result<()> {
+    if !snap.may_contain_prefix(prefix) {
+        return Ok(());
+    }
+    let mut cursor = prefix.to_vec();
+    loop {
+        let page = snap.scan(Some(cursor.as_slice()), 1)?;
+        let Some((key, _)) = page.entries.first() else {
+            break;
+        };
+        if !key.starts_with(prefix) {
+            break;
+        }
+        if key.len() < prefix.len() + N {
+            cursor = key.to_vec();
+            cursor.push(0);
+            continue;
+        }
+        let mut raw = [0u8; N];
+        raw.copy_from_slice(&key[prefix.len()..prefix.len() + N]);
+        visit(raw)?;
+        let mut next = raw;
+        let mut carry = true;
+        for byte in next.iter_mut().rev() {
+            let (v, overflow) = byte.overflowing_add(u8::from(carry));
+            *byte = v;
+            carry = overflow;
+            if !carry {
+                break;
+            }
+        }
+        if carry {
+            break;
+        }
+        cursor.clear();
+        cursor.extend_from_slice(prefix);
+        cursor.extend_from_slice(&next);
+    }
+    Ok(())
+}
+
 fn seek_distinct_u64_prefixes(
     snap: &Snapshot,
     prefix: &[u8],
     mut visit: impl FnMut(u64) -> Result<()>,
 ) -> Result<()> {
-    if !snap.may_contain_prefix(prefix) {
-        return Ok(());
-    }
-    let mut cursor = prefix.to_vec();
-    loop {
-        let page = snap.scan(Some(cursor.as_slice()), 1)?;
-        let Some((key, _)) = page.entries.first() else {
-            break;
-        };
-        if !key.starts_with(prefix) {
-            break;
-        }
-        if key.len() < prefix.len() + 8 {
-            cursor = key.to_vec();
-            cursor.push(0);
-            continue;
-        }
-        let id = read_u64_be(&key[prefix.len()..prefix.len() + 8])?;
-        visit(id)?;
-        let Some(next_id) = id.checked_add(1) else {
-            break;
-        };
-        cursor.clear();
-        cursor.extend_from_slice(prefix);
-        cursor.extend_from_slice(&next_id.to_be_bytes());
-    }
-    Ok(())
+    seek_distinct_be_prefixes::<8>(snap, prefix, |raw| visit(u64::from_be_bytes(raw)))
 }
 
-/// Seek-jump over sorted KV keys starting with `prefix || u32_be`, invoking `visit` once per
-/// distinct 4-byte big-endian ID.
 fn seek_distinct_u32_prefixes(
     snap: &Snapshot,
     prefix: &[u8],
     mut visit: impl FnMut(u32) -> Result<()>,
 ) -> Result<()> {
-    if !snap.may_contain_prefix(prefix) {
-        return Ok(());
-    }
-    let mut cursor = prefix.to_vec();
-    loop {
-        let page = snap.scan(Some(cursor.as_slice()), 1)?;
-        let Some((key, _)) = page.entries.first() else {
-            break;
-        };
-        if !key.starts_with(prefix) {
-            break;
-        }
-        if key.len() < prefix.len() + 4 {
-            cursor = key.to_vec();
-            cursor.push(0);
-            continue;
-        }
-        let id = read_u32_be(&key[prefix.len()..prefix.len() + 4])?;
-        visit(id)?;
-        let Some(next_id) = id.checked_add(1) else {
-            break;
-        };
-        cursor.clear();
-        cursor.extend_from_slice(prefix);
-        cursor.extend_from_slice(&next_id.to_be_bytes());
-    }
-    Ok(())
+    seek_distinct_be_prefixes::<4>(snap, prefix, |raw| visit(u32::from_be_bytes(raw)))
 }
 
 /// Persist all newly discovered pins into each owning shard's `Store` (fail-closed on write error).

@@ -38,6 +38,43 @@ fn scope_skip_cursor(scope_prefix: &[u8]) -> [u8; SECTOR_KEY_BYTES] {
     cursor
 }
 
+fn visit_block_volume_scopes(
+    snap: &volume::Snapshot,
+    prefix: &[u8],
+    mut visit: impl FnMut(ShardId, VolumeId, &[u8]) -> Result<std::ops::ControlFlow<()>>,
+) -> Result<()> {
+    if !snap.may_contain_prefix(prefix) {
+        return Ok(());
+    }
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let page = snap.scan_prefix(prefix, cursor.as_deref(), 1)?;
+        let Some((key, val)) = page.entries.first() else {
+            break;
+        };
+        if !key.starts_with(prefix) {
+            break;
+        }
+        if key.len() == SCOPE_BYTES {
+            let shard_id = ShardId(model::binary::read_u32_be(
+                &key[PREFIX.len()..SHARD_PREFIX_BYTES],
+            )?);
+            let vol_id = VolumeId(model::binary::read_bytes::<16>(
+                &key[SHARD_PREFIX_BYTES..SCOPE_BYTES],
+            )?);
+            if visit(shard_id, vol_id, val)?.is_break() {
+                break;
+            }
+            cursor = Some(scope_skip_cursor(key).to_vec());
+        } else if key.len() > SCOPE_BYTES {
+            cursor = Some(scope_skip_cursor(&key[..SCOPE_BYTES]).to_vec());
+        } else {
+            cursor = Some(key.clone());
+        }
+    }
+    Ok(())
+}
+
 /// Enumerate real block volumes persisted in `store` in `O(#volumes)` seeks (never scans sectors).
 pub fn list_block_volumes(
     store: &Store,
@@ -50,37 +87,18 @@ pub fn list_block_volumes(
         Some(s) => Scope::shard_prefix(s).to_vec(),
         None => PREFIX.to_vec(),
     };
-    if !snap.may_contain_prefix(&prefix) {
-        return Ok(Vec::new());
-    }
     let mut out = Vec::new();
-    let mut cursor: Option<Vec<u8>> = None;
-    while out.len() < cap {
-        let page = snap.scan_prefix(&prefix, cursor.as_deref(), 1)?;
-        let Some((key, val)) = page.entries.first() else {
-            break;
-        };
-        if !key.starts_with(&prefix) {
-            break;
+    visit_block_volume_scopes(&snap, &prefix, |shard_id, vol_id, val| {
+        let state = State::decode(val)?;
+        if state.status != Status::Retired {
+            out.push(volume_info_from_state(shard_id, vol_id, state));
         }
-        if key.len() == SCOPE_BYTES {
-            let shard_id = ShardId(model::binary::read_u32_be(
-                &key[PREFIX.len()..SHARD_PREFIX_BYTES],
-            )?);
-            let vol_id = VolumeId(model::binary::read_bytes::<16>(
-                &key[SHARD_PREFIX_BYTES..SCOPE_BYTES],
-            )?);
-            let state = State::decode(val)?;
-            if state.status != Status::Retired {
-                out.push(volume_info_from_state(shard_id, vol_id, state));
-            }
-            cursor = Some(scope_skip_cursor(key).to_vec());
-        } else if key.len() > SCOPE_BYTES {
-            cursor = Some(scope_skip_cursor(&key[..SCOPE_BYTES]).to_vec());
+        Ok(if out.len() >= cap {
+            std::ops::ControlFlow::Break(())
         } else {
-            cursor = Some(key.clone());
-        }
-    }
+            std::ops::ControlFlow::Continue(())
+        })
+    })?;
     Ok(out)
 }
 
@@ -91,46 +109,27 @@ pub fn get_block_volume(
     volume: VolumeId,
 ) -> Result<Option<BlockVolumeInfo>> {
     volume.validate()?;
+    let snap = store.snapshot()?;
     if let Some(s) = shard {
         let scope = Scope::new(s, volume)?;
-        let snap = store.snapshot()?;
         let Some(state) = snap.get_with(scope.key(), State::decode)? else {
             return Ok(None);
         };
         return Ok(Some(volume_info_from_state(s, volume, state)));
     }
-    let snap = store.snapshot()?;
-    if !snap.may_contain_prefix(PREFIX) {
-        return Ok(None);
-    }
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = snap.scan_prefix(PREFIX, cursor.as_deref(), 1)?;
-        let Some((key, val)) = page.entries.first() else {
-            break;
-        };
-        if !key.starts_with(PREFIX) {
-            break;
+    let mut found = None;
+    visit_block_volume_scopes(&snap, PREFIX, |shard_id, vol_id, val| {
+        if vol_id == volume {
+            found = Some(volume_info_from_state(
+                shard_id,
+                vol_id,
+                State::decode(val)?,
+            ));
+            return Ok(std::ops::ControlFlow::Break(()));
         }
-        if key.len() == SCOPE_BYTES {
-            let shard_id = ShardId(model::binary::read_u32_be(
-                &key[PREFIX.len()..SHARD_PREFIX_BYTES],
-            )?);
-            let vol_id = VolumeId(model::binary::read_bytes::<16>(
-                &key[SHARD_PREFIX_BYTES..SCOPE_BYTES],
-            )?);
-            if vol_id == volume {
-                let state = State::decode(val)?;
-                return Ok(Some(volume_info_from_state(shard_id, vol_id, state)));
-            }
-            cursor = Some(scope_skip_cursor(key).to_vec());
-        } else if key.len() > SCOPE_BYTES {
-            cursor = Some(scope_skip_cursor(&key[..SCOPE_BYTES]).to_vec());
-        } else {
-            cursor = Some(key.clone());
-        }
-    }
-    Ok(None)
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    Ok(found)
 }
 
 /// Visit every non-retired block volume stripe persisted in `snap` without a 1,024-record cap.
@@ -138,34 +137,12 @@ pub fn visit_live_block_volumes(
     snap: &volume::Snapshot,
     mut visit: impl FnMut(VolumeId) -> Result<()>,
 ) -> Result<()> {
-    if !snap.may_contain_prefix(PREFIX) {
-        return Ok(());
-    }
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = snap.scan_prefix(PREFIX, cursor.as_deref(), 1)?;
-        let Some((key, val)) = page.entries.first() else {
-            break;
-        };
-        if !key.starts_with(PREFIX) {
-            break;
+    visit_block_volume_scopes(snap, PREFIX, |_, vol_id, val| {
+        if State::decode(val)?.status != Status::Retired {
+            visit(vol_id)?;
         }
-        if key.len() == SCOPE_BYTES {
-            let vol_id = VolumeId(model::binary::read_bytes::<16>(
-                &key[SHARD_PREFIX_BYTES..SCOPE_BYTES],
-            )?);
-            let state = State::decode(val)?;
-            if state.status != Status::Retired {
-                visit(vol_id)?;
-            }
-            cursor = Some(scope_skip_cursor(key).to_vec());
-        } else if key.len() > SCOPE_BYTES {
-            cursor = Some(scope_skip_cursor(&key[..SCOPE_BYTES]).to_vec());
-        } else {
-            cursor = Some(key.clone());
-        }
-    }
-    Ok(())
+        Ok(std::ops::ControlFlow::Continue(()))
+    })
 }
 
 /// Return `true` if `store` still contains any non-retired block stripe for `volume`.

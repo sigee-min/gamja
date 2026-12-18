@@ -193,73 +193,25 @@ fn resolve_shard_targets(
     Ok(out)
 }
 
-fn open_or_create_store(
-    paths: &[PathBuf],
-    image_capacity: u64,
-    limits: Limits,
-    profile: &StoreRuntimeProfile,
-) -> Result<Arc<Store>> {
-    let Some(primary) = paths.first() else {
-        return Err(Error::InvalidArgument(
-            "micro-store shard requires at least one device path".into(),
-        ));
-    };
-    match fs::metadata(primary) {
-        Ok(meta) if meta.is_file() => {
-            Pool::open_store_with_profile(Group::open(paths)?, limits, profile)
-        }
-        Ok(_) => {
-            match Pool::open_store_with_profile(Group::open(paths)?, limits.clone(), profile) {
-                Ok(store) => Ok(store),
-                Err(_) if paths.len() == 1 => {
-                    let group = Group::format_self_contained_raw_if_blank(primary)?;
-                    let pool = Pool::initialize_with_fabric(group, limits.clone(), None)?;
-                    drop(pool);
-                    Pool::open_store_with_profile(Group::open(paths)?, limits, profile)
-                }
-                Err(err) => Err(err),
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if paths.len() != 1 {
-                return Err(Error::InvalidArgument(
-                    "multi-device micro-store shard paths must already exist".into(),
-                ));
-            }
-            if let Some(parent) = primary.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fs::create_dir_all(parent)?;
-            }
-            let group = Group::create_self_contained_image(primary, image_capacity)?;
-            let pool = Pool::initialize_with_fabric(group, limits.clone(), None)?;
-            drop(pool);
-            Pool::open_store_with_profile(Group::open(paths)?, limits, profile)
-        }
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn open_or_create_owner(
+fn open_or_create_shard<T>(
     paths: &[PathBuf],
     image_capacity: u64,
     limits: Limits,
     fabric: Option<Arc<SlabFabric>>,
-    profile: &StoreRuntimeProfile,
-) -> Result<Owner> {
+    open: impl Fn() -> Result<T>,
+) -> Result<T> {
     let Some(primary) = paths.first() else {
         return Err(Error::InvalidArgument(
             "micro-store shard requires at least one device path".into(),
         ));
     };
-    let open =
-        || Owner::open_for_serving_with_profile(paths, limits.clone(), fabric.clone(), profile);
     match fs::metadata(primary) {
         Ok(meta) if meta.is_file() => open(),
         Ok(_) => match open() {
-            Ok(owner) => Ok(owner),
+            Ok(val) => Ok(val),
             Err(_) if paths.len() == 1 => {
                 let group = Group::format_self_contained_raw_if_blank(primary)?;
-                let pool = Pool::initialize_with_fabric(group, limits.clone(), fabric.clone())?;
-                drop(pool);
+                drop(Pool::initialize_with_fabric(group, limits, fabric)?);
                 open()
             }
             Err(err) => Err(err),
@@ -274,10 +226,36 @@ fn open_or_create_owner(
                 fs::create_dir_all(parent)?;
             }
             let group = Group::create_self_contained_image(primary, image_capacity)?;
-            let pool = Pool::initialize_with_fabric(group, limits.clone(), fabric.clone())?;
-            drop(pool);
+            drop(Pool::initialize_with_fabric(group, limits, fabric)?);
             open()
         }
         Err(err) => Err(err.into()),
     }
+}
+
+fn open_or_create_store(
+    paths: &[PathBuf],
+    image_capacity: u64,
+    limits: Limits,
+    profile: &StoreRuntimeProfile,
+) -> Result<Arc<Store>> {
+    open_or_create_shard(paths, image_capacity, limits.clone(), None, || {
+        Pool::open_store_with_profile(Group::open(paths)?, limits.clone(), profile)
+    })
+}
+
+fn open_or_create_owner(
+    paths: &[PathBuf],
+    image_capacity: u64,
+    limits: Limits,
+    fabric: Option<Arc<SlabFabric>>,
+    profile: &StoreRuntimeProfile,
+) -> Result<Owner> {
+    open_or_create_shard(
+        paths,
+        image_capacity,
+        limits.clone(),
+        fabric.clone(),
+        || Owner::open_for_serving_with_profile(paths, limits.clone(), fabric.clone(), profile),
+    )
 }

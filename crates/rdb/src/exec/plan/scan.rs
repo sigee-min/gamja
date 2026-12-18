@@ -184,37 +184,26 @@ impl RdbEngine {
         Ok(found)
     }
 
-    pub(super) fn visit_prefix_in_tx(
+    fn visit_merged_in_tx(
         &self,
         target: &TxScanTarget<'_>,
-        prefix: &[u8],
-        page_size: usize,
+        range: TxWriteRange<'_>,
         mut visit: impl FnMut(&[u8], &[u8]) -> RdbResult<ControlFlow<()>>,
+        stream: impl FnOnce(
+            &volume::Snapshot,
+            &mut dyn FnMut(&[u8], &[u8]) -> model::Result<ControlFlow<()>>,
+        ) -> model::Result<()>,
     ) -> RdbResult<()> {
-        let tx_entries = self.extract_tx_writes_in_range(
-            target.tx_id,
-            TxWriteRange {
-                ssi_prefix: prefix,
-                start_key: prefix,
-                start_inclusive: true,
-                end_key: None,
-                end_inclusive: false,
-                prefix_mode: true,
-            },
-        )?;
+        let tx_entries = self.extract_tx_writes_in_range(target.tx_id, range)?;
         let store = self.store_for_database(target.root_db_id)?;
         let snap = store.snapshot().map_err(RdbError::from_model_error)?;
         let mut tx_idx = 0usize;
         let mut stopped = false;
         let mut user_err: Option<RdbError> = None;
 
-        visit_prefix_stream(
+        stream(
             &snap,
-            target.db.branch_id.as_deref(),
-            target.as_of,
-            prefix,
-            page_size,
-            |bk, bv| match merge_step(bk, bv, &tx_entries, &mut tx_idx, &mut visit) {
+            &mut |bk, bv| match merge_step(bk, bv, &tx_entries, &mut tx_idx, &mut visit) {
                 Ok(ControlFlow::Continue(())) => Ok(ControlFlow::Continue(())),
                 Ok(ControlFlow::Break(())) => {
                     stopped = true;
@@ -244,15 +233,46 @@ impl RdbEngine {
         Ok(())
     }
 
+    pub(super) fn visit_prefix_in_tx(
+        &self,
+        target: &TxScanTarget<'_>,
+        prefix: &[u8],
+        page_size: usize,
+        visit: impl FnMut(&[u8], &[u8]) -> RdbResult<ControlFlow<()>>,
+    ) -> RdbResult<()> {
+        self.visit_merged_in_tx(
+            target,
+            TxWriteRange {
+                ssi_prefix: prefix,
+                start_key: prefix,
+                start_inclusive: true,
+                end_key: None,
+                end_inclusive: false,
+                prefix_mode: true,
+            },
+            visit,
+            |snap, on_entry| {
+                visit_prefix_stream(
+                    snap,
+                    target.db.branch_id.as_deref(),
+                    target.as_of,
+                    prefix,
+                    page_size,
+                    on_entry,
+                )
+            },
+        )
+    }
+
     pub(super) fn visit_range_in_tx(
         &self,
         target: &TxScanTarget<'_>,
         ssi_prefix: &[u8],
         spec: RangeScanSpec<'_>,
-        mut visit: impl FnMut(&[u8], &[u8]) -> RdbResult<ControlFlow<()>>,
+        visit: impl FnMut(&[u8], &[u8]) -> RdbResult<ControlFlow<()>>,
     ) -> RdbResult<()> {
-        let tx_entries = self.extract_tx_writes_in_range(
-            target.tx_id,
+        self.visit_merged_in_tx(
+            target,
             TxWriteRange {
                 ssi_prefix,
                 start_key: spec.start_key,
@@ -261,42 +281,9 @@ impl RdbEngine {
                 end_inclusive: spec.end_inclusive,
                 prefix_mode: false,
             },
-        )?;
-        let store = self.store_for_database(target.root_db_id)?;
-        let snap = store.snapshot().map_err(RdbError::from_model_error)?;
-        let mut tx_idx = 0usize;
-        let mut stopped = false;
-        let mut user_err: Option<RdbError> = None;
-
-        visit_range_stream(&snap, spec, |bk, bv| {
-            match merge_step(bk, bv, &tx_entries, &mut tx_idx, &mut visit) {
-                Ok(ControlFlow::Continue(())) => Ok(ControlFlow::Continue(())),
-                Ok(ControlFlow::Break(())) => {
-                    stopped = true;
-                    Ok(ControlFlow::Break(()))
-                }
-                Err(e) => {
-                    user_err = Some(e);
-                    stopped = true;
-                    Ok(ControlFlow::Break(()))
-                }
-            }
-        })
-        .map_err(RdbError::from_model_error)?;
-
-        if let Some(err) = user_err {
-            return Err(err);
-        }
-        if !stopped {
-            for (tk, tv) in &tx_entries[tx_idx..] {
-                if let Some(v) = tv
-                    && matches!(visit(tk, v)?, ControlFlow::Break(()))
-                {
-                    break;
-                }
-            }
-        }
-        Ok(())
+            visit,
+            |snap, on_entry| visit_range_stream(snap, spec, on_entry),
+        )
     }
 
     fn extract_tx_writes_in_range(
