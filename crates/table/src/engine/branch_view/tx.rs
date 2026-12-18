@@ -2,8 +2,8 @@
 
 use crate::{
     engine::{
-        codec::{encode_lsi_value, encode_row_for_write_tx},
-        projection::{project_gsi_entries, validate_gsi_key_types},
+        codec::encode_row_for_write_tx,
+        projection::{project_gsi_entries, project_lsi_entries, validate_gsi_key_types},
         write_tx::TableWriteTx,
     },
     keys,
@@ -66,38 +66,9 @@ pub(crate) fn apply_branch_transition(
         write.stage(keys::row_key(schema.id, key)?, encoded.as_deref())?;
     }
 
-    if !schema.lsis.is_empty() {
-        let base_sk = key.sk.as_ref().ok_or_else(|| {
-            Error::InvalidArgument("table with LSIs requires a base sort key".into())
-        })?;
-        for lsi in &schema.lsis {
-            let lsi_id = keys::deterministic_index_id(&lsi.name);
-            let old_sk = old_item
-                .and_then(|item| item.get(&lsi.sort_key.name))
-                .and_then(|v| v.as_key_scalar(lsi.sort_key.kind).ok());
-            let new_sk = new_item
-                .and_then(|item| item.get(&lsi.sort_key.name))
-                .map(|v| v.as_key_scalar(lsi.sort_key.kind))
-                .transpose()?;
-            let old_k = old_sk
-                .as_ref()
-                .map(|sk| keys::lsi_key(schema.id, lsi_id, &key.pk, sk, base_sk))
-                .transpose()?;
-            let new_k = new_sk
-                .as_ref()
-                .map(|sk| keys::lsi_key(schema.id, lsi_id, &key.pk, sk, base_sk))
-                .transpose()?;
-            if let Some(ok) = old_k
-                && new_k.as_ref() != Some(&ok)
-            {
-                write.stage(ok, None)?;
-            }
-            if let (Some(nk), Some(item)) = (new_k, new_item) {
-                let enc = encode_lsi_value(item)?;
-                write.stage(nk, Some(&enc))?;
-            }
-        }
-    }
+    project_lsi_entries(schema, key, old_item, new_item, |key, value| {
+        write.stage(key, value.as_deref())
+    })?;
 
     project_gsi_entries(schema, key, old_item, new_item, |key, value| {
         write.stage(key, value.as_deref())

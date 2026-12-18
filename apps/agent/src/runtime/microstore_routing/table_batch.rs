@@ -48,14 +48,7 @@ impl batch_read::BatchRoute for ShardReads {
 
 type ShardWriteGroup = (Arc<TableRuntime>, Vec<BatchWriteTableOps>);
 
-pub(crate) struct MicroStoreTx2pcResolver<'a>(pub(crate) &'a MicroStoreTableRouter);
 impl DecisionPort for MicroStoreTableRouter {
-    fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply> {
-        MicroStoreTx2pcResolver(self).decision(request)
-    }
-}
-
-impl DecisionPort for MicroStoreTx2pcResolver<'_> {
     fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
         if !request.is_valid() {
             return Ok(DecisionReply::Rejected);
@@ -70,27 +63,22 @@ impl DecisionPort for MicroStoreTx2pcResolver<'_> {
                 revision,
             } = request.as_ref()
         {
-            return self.0.probe_mounts(*bound, hold, *epoch, *revision);
+            return self.probe_mounts(*bound, hold, *epoch, *revision);
         }
         // After a restart a bound ID can address the original primary
         // without provisioning on Lookup. The receiving store still checks
         // term, identity and committed placement on each row operation.
         if let Some(bound) = request.id().and_then(|id| id.authority)
-            && bound.group != self.0.config.group_id
-            && (!self.0.config.enrolled || !matches!(request, DecisionRequest::Reserve(_)))
-            && self.0.decision_routes.decision_table.get().is_none()
-            && self.0.decision_authority()?.is_some()
+            && bound.group != self.config.group_id
+            && (!self.config.enrolled || !matches!(request, DecisionRequest::Reserve(_)))
+            && self.decision_routes.decision_table.get().is_none()
+            && self.decision_authority()?.is_some()
         {
-            return self
-                .0
-                .decision_routes
-                .remote(bound.group)?
-                .decision(request);
+            return self.decision_routes.remote(bound.group)?.decision(request);
         }
-        let owner = if self.0.config.enrolled {
+        let owner = if self.config.enrolled {
             Some(
-                self.0
-                    .decision_owner(request)
+                self.decision_owner(request)
                     .map_err(|_| Error::outcome_unknown("decision placement unavailable"))?,
             )
         } else {
@@ -104,7 +92,7 @@ impl DecisionPort for MicroStoreTx2pcResolver<'_> {
                 authority: Some(bound),
                 ..
             } => {
-                if owner != Some(*bound) || bound.group != self.0.config.group_id {
+                if owner != Some(*bound) || bound.group != self.config.group_id {
                     return Err(Error::outcome_unknown("stale branch decision placement"));
                 }
                 request
@@ -116,7 +104,7 @@ impl DecisionPort for MicroStoreTx2pcResolver<'_> {
                 routed = DecisionRequest::Branch {
                     authority: match owner {
                         Some(home) => Some(home),
-                        None => self.0.decision_authority()?,
+                        None => self.decision_authority()?,
                     },
                     request: op.clone(),
                 };
@@ -125,9 +113,8 @@ impl DecisionPort for MicroStoreTx2pcResolver<'_> {
             _ => request,
         };
         if let Some(owner) = owner {
-            if owner.group != self.0.config.group_id {
+            if owner.group != self.config.group_id {
                 let reply = self
-                    .0
                     .decision_routes
                     .remote(owner.group)?
                     .decision(request)?;
@@ -142,15 +129,15 @@ impl DecisionPort for MicroStoreTx2pcResolver<'_> {
                 }
                 return Ok(reply);
             }
-            if self.0.decision_authority()? != Some(owner) {
+            if self.decision_authority()? != Some(owner) {
                 return Err(Error::outcome_unknown("stale decision primary"));
             }
         }
         transport::table_2pc::decision::DecisionStore {
-            clock: self.0.decision_clock.as_ref(),
-            table: self.0,
-            directory: self.0,
-            ensure: self.0,
+            clock: self.decision_clock.as_ref(),
+            table: self,
+            directory: self,
+            ensure: self,
         }
         .decision(request)
     }
@@ -203,7 +190,7 @@ pub(super) fn resolve_tx_actions(
     Ok(out)
 }
 
-impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
+impl Tx2pcResolver for MicroStoreTableRouter {
     fn resolve_actions(
         &self,
         req: &TransactWriteReq,
@@ -211,11 +198,9 @@ impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
         let mut checked = BTreeMap::new();
         resolve_tx_actions(req, |_index, table_id, extract_key| {
             let shard = self
-                .0
                 .shard_for_table(table_id)
                 .map_err(Tx2pcError::Request)?;
             let eng = self
-                .0
                 .resolve_shard_engine(&shard)
                 .map_err(Tx2pcError::Request)?;
             let schema = eng
@@ -224,13 +209,12 @@ impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
             let key = extract_key(&schema)?;
             // Preflight every key before the first prepare. Persist the same
             // checked partition for redelivery from a remote decision primary.
-            let mut partition_id = self.0.config.partition_id;
-            if self.0.config.enrolled && schema.is_platform_managed() {
+            let mut partition_id = self.config.partition_id;
+            if self.config.enrolled && schema.is_platform_managed() {
                 let part = match checked.entry(table_id) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                        self.0
-                            .confirm_owner(&schema, None, true)
+                        self.confirm_owner(&schema, None, true)
                             .map_err(Tx2pcError::Request)?,
                     ),
                 };
@@ -243,9 +227,9 @@ impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
             }
             Ok((
                 partition_id,
-                self.0.config.enrolled.then_some(self.0.config.group_id),
+                self.config.enrolled.then_some(self.config.group_id),
                 (shard.shard_id as u64, 0),
-                self.0.select_runtime_port(eng).into_table_port(),
+                self.apply_fences(eng),
             ))
         })
     }
@@ -264,10 +248,7 @@ impl MicroStoreTableRouter {
             if let std::collections::btree_map::Entry::Vacant(port) =
                 routes.ports.entry(shard.shard_id)
             {
-                port.insert(
-                    self.select_runtime_port(self.resolve_shard_engine(&shard)?)
-                        .into_table_port(),
-                );
+                port.insert(self.apply_fences(self.resolve_shard_engine(&shard)?));
             }
         }
         if routes.ports.len() == 1
@@ -297,12 +278,12 @@ impl MicroStoreTableRouter {
         if by_shard.len() == 1
             && let Some((eng, _)) = by_shard.values().next()
         {
-            return self.select_runtime_port(Arc::clone(eng)).batch_write(req);
+            return self.apply_fences(Arc::clone(eng)).batch_write(req);
         }
         let mut unprocessed = Vec::new();
         for (_, (eng, tables)) in by_shard {
             let sub_resp = self
-                .select_runtime_port(eng)
+                .apply_fences(eng)
                 .batch_write(&BatchWriteReq { tables })?;
             unprocessed.extend(sub_resp.unprocessed);
         }
@@ -476,7 +457,7 @@ impl DecisionPort for ParticipantAuthority {
             .engines
             .upgrade()
             .ok_or_else(|| Error::outcome_unknown("table router stopped"))?;
-        MicroStoreTx2pcResolver(&router).decision(request)
+        router.decision(request)
     }
 }
 
@@ -553,7 +534,6 @@ impl MicroStoreTableRouter {
                 other?;
             }
         }
-        let authority = MicroStoreTx2pcResolver(self);
         for _ in 0..probes {
             let request = DecisionRequest::Unresolved {
                 cursor: *cursor,
@@ -564,7 +544,7 @@ impl MicroStoreTableRouter {
                 bucket: cursor.bucket.wrapping_add(1),
                 after: None,
             };
-            let DecisionReply::Page { records, next } = authority.decision(&request)? else {
+            let DecisionReply::Page { records, next } = self.decision(&request)? else {
                 return Err(Error::outcome_unknown("missing decision page"));
             };
             *cursor = next.unwrap_or_default();
@@ -579,14 +559,13 @@ impl MicroStoreTableRouter {
     }
 
     fn recover_records(&self, records: Vec<DecisionRecord>) -> Result<usize> {
-        let authority = MicroStoreTx2pcResolver(self);
         let mut count = 0;
         let mut failure = None;
         for mut r in records {
             if r.decision.is_none() && self.decision_clock.now_ms() >= r.deadline_ms {
                 // Publish the abort before delivering anything. A concurrent
                 // commit or generation change defeats this exact reservation CAS.
-                let reply = authority.decision(&DecisionRequest::Decide {
+                let reply = self.decision(&DecisionRequest::Decide {
                     reservation: r.reservation.clone(),
                     revision: r.revision,
                     outcome: Outcome::Abort,
@@ -647,7 +626,7 @@ impl MicroStoreTableRouter {
                     }),
                 };
                 if result.is_ok() {
-                    match r.acknowledge(&authority, *p) {
+                    match r.acknowledge(self, *p) {
                         Ok(_) => count += 1,
                         Err(error) => {
                             failure.get_or_insert(error);

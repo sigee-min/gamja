@@ -1,5 +1,6 @@
 use super::{
-    catalog_port::AutoRagCatalogPort, generation::AutoRagBranchReader, reader::AutoRagObjectReader,
+    catalog_port::AutoRagCatalog, generation::AutoRagBranchReader, reader::AutoRagObjectReader,
+    rpc_handler::WeakRouterTableTarget,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
@@ -112,8 +113,7 @@ pub struct AutoRagRuntime {
     pub(super) wake_signal: ShutdownSignal,
     pub(super) reader: ArcSwapOption<Arc<dyn AutoRagObjectReader>>,
     pub(super) branch_reader: ArcSwapOption<Weak<dyn AutoRagBranchReader>>,
-    table_target: ArcSwapOption<Arc<dyn AutoRagTableTarget>>,
-    catalog_port: ArcSwapOption<Arc<dyn AutoRagCatalogPort>>,
+    routed_target: ArcSwapOption<WeakRouterTableTarget>,
     pub(super) enrolled: bool,
     pub(super) providers: ArcSwap<contracts::table::PlatformTableClient>,
     #[cfg(test)]
@@ -147,8 +147,7 @@ impl AutoRagRuntime {
             wake_signal: ShutdownSignal::new(),
             reader: ArcSwapOption::empty(),
             branch_reader: ArcSwapOption::empty(),
-            table_target: ArcSwapOption::empty(),
-            catalog_port: ArcSwapOption::empty(),
+            routed_target: ArcSwapOption::empty(),
             enrolled: false,
             #[cfg(test)]
             calls: ArcSwapOption::empty(),
@@ -182,29 +181,16 @@ impl AutoRagRuntime {
         self.reader.store(Some(Arc::new(reader)));
     }
 
-    /// Attach a cross-shard [`AutoRagTableTarget`] (e.g. `MicroStoreTableRouter`) so indexing
-    /// routes chunk writes to `policy.target_table`'s owning shard regardless of policy placement.
-    pub fn attach_table_target(&self, target: Arc<dyn AutoRagTableTarget>) {
-        self.table_target.store(Some(Arc::new(target)));
+    pub(super) fn attach_routed_target(&self, target: &Arc<WeakRouterTableTarget>) {
+        if self.routed_target.load().is_none() {
+            self.routed_target.store(Some(Arc::clone(target)));
+        }
     }
 
-    /// Returns `true` when a custom [`AutoRagTableTarget`] is already attached.
-    pub fn has_table_target(&self) -> bool {
-        self.table_target.load().is_some()
-    }
-
-    pub fn attach_catalog_port(&self, port: Arc<dyn AutoRagCatalogPort>) {
-        self.catalog_port.store(Some(Arc::new(port)));
-    }
-
-    pub fn has_catalog_port(&self) -> bool {
-        self.catalog_port.load().is_some()
-    }
-
-    pub(super) fn catalog_port(&self) -> Arc<dyn AutoRagCatalogPort> {
-        match self.catalog_port.load_full() {
-            Some(port) => Arc::clone(port.as_ref()),
-            None => Arc::new(self.engine.clone()),
+    pub(super) fn catalog_port(&self) -> AutoRagCatalog<'_> {
+        match self.routed_target.load_full() {
+            Some(target) => AutoRagCatalog::Routed(target.router().ok()),
+            None => AutoRagCatalog::Local(&self.engine),
         }
     }
 
@@ -261,8 +247,7 @@ impl AutoRagRuntime {
 
     pub fn detach_runtime_handles(&self) {
         self.reader.store(None);
-        self.table_target.store(None);
-        self.catalog_port.store(None);
+        self.routed_target.store(None);
 
         self.tokio_handle.store(None);
         self.secrets.store(None);
@@ -281,8 +266,8 @@ impl AutoRagRuntime {
             Some(source) => worker.with_source(source),
             None => worker,
         };
-        match self.table_target.load_full() {
-            Some(target) => worker.with_table_target(Arc::clone(target.as_ref())),
+        match self.routed_target.load_full() {
+            Some(target) => worker.with_table_target(target as Arc<dyn AutoRagTableTarget>),
             None => worker,
         }
     }
