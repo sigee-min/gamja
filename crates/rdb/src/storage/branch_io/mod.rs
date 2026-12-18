@@ -63,26 +63,30 @@ pub fn read_persisted_commit_seq(store: &Store) -> Result<u64> {
     read_persisted_commit_seq_snap(&snap)
 }
 
-pub(super) fn read_persisted_commit_seq_snap(snap: &Snapshot) -> Result<u64> {
-    snap.get_with(RDB_COMMIT_SEQ_KEY, |raw| {
+fn read_u64_snap(snap: &Snapshot, key: &[u8], err: &'static str) -> Result<u64> {
+    snap.get_with(key, |raw| {
         if raw.len() != 8 {
-            return Err(Error::corruption("corrupt RDB persisted commit_seq length"));
-        }
-        Ok(u64::from_be_bytes([
-            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-        ]))
-    })
-    .map(|opt| opt.unwrap_or(0))
-}
-
-pub(crate) fn read_main_last_gen_snap(snap: &Snapshot) -> Result<u64> {
-    snap.get_with(bkeys::MAIN_LAST_GEN, |raw| {
-        if raw.len() != 8 {
-            return Err(Error::corruption("corrupt branch main last_write_gen"));
+            return Err(Error::corruption(err));
         }
         model::binary::read_u64_be(raw)
     })
     .map(|opt| opt.unwrap_or(0))
+}
+
+pub(super) fn read_persisted_commit_seq_snap(snap: &Snapshot) -> Result<u64> {
+    read_u64_snap(
+        snap,
+        RDB_COMMIT_SEQ_KEY,
+        "corrupt RDB persisted commit_seq length",
+    )
+}
+
+pub(crate) fn read_main_last_gen_snap(snap: &Snapshot) -> Result<u64> {
+    read_u64_snap(
+        snap,
+        bkeys::MAIN_LAST_GEN,
+        "corrupt branch main last_write_gen",
+    )
 }
 
 pub(super) fn read_branch_state_snap(snap: &Snapshot, branch_id: &BranchId) -> Result<State> {
@@ -349,11 +353,7 @@ pub(crate) fn prune_history(
             let mut through = None;
             for (hk, hv) in &page.entries {
                 let (user_key, write_gen) = bkeys::decode_branch_hist_key(hk)?;
-                let is_unneeded = match min_pin {
-                    None => true,
-                    Some(min_gen) => write_gen <= min_gen,
-                };
-                if is_unneeded {
+                if min_pin.is_none_or(|min_gen| write_gen <= min_gen) {
                     if is_rdb_row_key(&user_key)
                         && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(hv)?
                     {

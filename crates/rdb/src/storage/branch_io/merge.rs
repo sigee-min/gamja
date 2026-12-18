@@ -1,7 +1,7 @@
 //! Each bounded page, including its retry checkpoint, is one SQL transaction.
 use super::{
     RdbBranchAdapter,
-    delta::{Delta, DeltaCut},
+    delta::{Delta, DeltaCut, is_conflict},
 };
 use crate::{exec::dml::MergeRow, mvcc::BeginTxParams};
 use branch::{
@@ -28,15 +28,51 @@ fn report(p: MergeProgress, conflicts: Vec<BranchDiffEntry>) -> MergeReport {
     }
 }
 
-fn conflict(e: &BranchDiffEntry) -> bool {
-    e.main_etag != e.base_etag && e.main_etag != e.branch_etag
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Direct,
     Release(u64),
     Claim(u64),
+}
+
+fn decode_cursor(bytes: &[u8], prefix: &[u8]) -> Result<(u64, Phase, Vec<u8>)> {
+    let (rev, raw) = bytes
+        .split_at_checked(8)
+        .ok_or_else(|| Error::corruption("short SQL merge cursor"))?;
+    let revision = model::binary::read_u64_be(rev)?;
+    if raw.starts_with(prefix) {
+        return Ok((revision, Phase::Direct, raw.to_vec()));
+    }
+    let (header, suffix) = raw
+        .split_at_checked(9)
+        .ok_or_else(|| Error::corruption("short SQL phase cursor"))?;
+    let seq = model::binary::read_u64_be(&header[1..])?;
+    let phase = match header[0] {
+        1 => Phase::Release(seq),
+        2 => Phase::Claim(seq),
+        _ => return Err(Error::corruption("invalid SQL merge phase")),
+    };
+    Ok((revision, phase, [prefix, suffix].concat()))
+}
+
+fn encode_cursor(revision: u64, phase: Phase, raw: &[u8], prefix: &[u8]) -> Result<Vec<u8>> {
+    let mut out = revision.to_be_bytes().to_vec();
+    match phase {
+        Phase::Direct => out.extend(raw),
+        Phase::Release(seq) | Phase::Claim(seq) => {
+            out.push(if matches!(phase, Phase::Release(_)) {
+                1
+            } else {
+                2
+            });
+            out.extend(seq.to_be_bytes());
+            out.extend(
+                raw.strip_prefix(prefix)
+                    .ok_or_else(|| Error::corruption("invalid SQL merge key"))?,
+            );
+        }
+    }
+    Ok(out)
 }
 
 impl RdbBranchAdapter<'_> {
@@ -55,15 +91,17 @@ impl RdbBranchAdapter<'_> {
             return Err(Error::Unauthorized);
         }
         let _schema = self.engine.schema_guard.lock();
-        let meta = self.get_branch(&req.source_branch)?;
-        let BranchScope::Database(name) = &meta.scope else {
-            return Err(Error::InvalidArgument("expected database scope".into()));
-        };
-        let db = self.database(name)?;
+        let mut cut = DeltaCut::open(
+            self,
+            &req.source_branch,
+            &req.target_branch,
+            pass.restore_cut(),
+            !pass.checking(),
+        )?;
         let id = req.merge_id.clone().unwrap_or_else(|| {
             let mut hash = blake3::Hasher::new();
             hash.update(req.source_branch.as_bytes());
-            hash.update(&meta.created_at_ms.to_be_bytes());
+            hash.update(&cut.meta.created_at_ms.to_be_bytes());
             hash.finalize().to_hex().to_string()
         });
         let _merge = keys::lock_merge(&id);
@@ -80,20 +118,14 @@ impl RdbBranchAdapter<'_> {
             committed_generation: None,
             merged_at_ms: 0,
         };
-        let store = if pass.checking() {
-            self.engine.store_for_database(db.db_id)
-        } else {
-            self.engine.pin_store_for_database(db.db_id)
-        }
-        .map_err(Error::backend)?;
         for shard in self.engine.store_router.all_stores() {
             if let Some(prior) = shard.snapshot()?.get_with(&key, decode_merge_progress)? {
-                if shard.id() != store.id()
+                if shard.id() != cut.store.id()
                     || prior.source_branch != req.source_branch
                     || prior.target_branch != req.target_branch
                     || prior.strategy != req.strategy
                     || prior.merge_id != progress.merge_id
-                    || prior.merged_at_ms < meta.created_at_ms
+                    || prior.merged_at_ms < cut.meta.created_at_ms
                 {
                     return Err(Error::conflict("merge_id already bound"));
                 }
@@ -103,109 +135,82 @@ impl RdbBranchAdapter<'_> {
                 progress = prior;
             }
         }
+        if !cut.drift.is_empty() {
+            return Err(Error::conflict("RdbSchemaDrift"));
+        }
+        if cut.tables.values().any(|t| t.primary_key_cols.is_empty()) {
+            return Err(Error::InvalidArgument("RdbTableWithoutPrimaryKey".into()));
+        }
+
+        let prefix = crate::storage::keys::db_row_prefix(cut.main.db_id);
         let mut preflight = req.strategy == MergeStrategy::FailOnConflict;
+        let mut fresh = false;
         loop {
-            // Ordinary cursors contain the source revision followed by a raw
-            // row key. For two-pass merges replace the database prefix with
-            // the phase and original sequence. An empty suffix starts claims.
-            let prefix = crate::storage::keys::db_row_prefix(db.db_id);
-            let mut phase = Phase::Direct;
-            let mut revision = None;
-            let mut cursor = None;
-            if let Some(bytes) = progress.next_cursor.as_deref() {
-                let (rev, raw) = bytes
-                    .split_at_checked(8)
-                    .ok_or_else(|| Error::corruption("short SQL merge cursor"))?;
-                revision = Some(model::binary::read_u64_be(rev)?);
-                let key = if raw.starts_with(&prefix) {
-                    raw.to_vec()
-                } else {
-                    let (header, suffix) = raw
-                        .split_at_checked(9)
-                        .ok_or_else(|| Error::corruption("short SQL phase cursor"))?;
-                    let seq = model::binary::read_u64_be(&header[1..])?;
-                    phase = match header[0] {
-                        1 => Phase::Release(seq),
-                        2 => Phase::Claim(seq),
-                        _ => return Err(Error::corruption("invalid SQL merge phase")),
-                    };
-                    [prefix.as_slice(), suffix].concat()
-                };
-                if key.len() > prefix.len() {
-                    cursor = Some(model::hex::encode(&if pass.restore_cut().is_some() {
-                        keys::branch_hist_key(&key, u64::MAX)?
-                    } else {
-                        keys::branch_overlay_key(&req.source_branch, &key)?
-                    }));
-                }
-            }
-            let (cut, delta) = self.delta(
-                &DiffBranchReq {
-                    source_branch: req.source_branch.clone(),
-                    target_branch: req.target_branch.clone(),
-                    cursor,
-                    limit: Some(Self::MERGE_PAGE_ROWS),
-                },
-                pass.restore_cut(),
-                match phase {
-                    Phase::Claim(seq) => Some(seq),
-                    _ => None,
-                },
-                None,
-            )?;
+            let resume = progress
+                .next_cursor
+                .as_deref()
+                .map(|bytes| decode_cursor(bytes, &prefix))
+                .transpose()?;
+            let mut phase = resume.as_ref().map_or(Phase::Direct, |c| c.1);
+            let original = match phase {
+                Phase::Claim(seq) => Some(seq),
+                _ => None,
+            };
+            cut.sync(fresh, original)?;
+            fresh = true;
             if phase != Phase::Direct && progress.committed_generation != Some(cut.seq) {
                 return Err(Error::conflict("SQL merge cut changed between phases"));
             }
-            if revision.is_some_and(|rev| rev != cut.source_revision) {
+            if resume.as_ref().is_some_and(|c| c.0 != cut.source_revision) {
                 return Err(Error::conflict(
                     "SQL merge source changed; start a new merge",
                 ));
             }
-            if delta
-                .page
-                .entries
-                .iter()
-                .any(|e| matches!(e.key, DiffKey::RdbSchema { .. }))
-            {
-                return Err(Error::conflict("RdbSchemaDrift"));
-            }
+            let cursor = resume
+                .as_ref()
+                .filter(|c| c.2.len() > prefix.len())
+                .map(|c| cut.cursor_key(&c.2, true))
+                .transpose()?;
+            let delta =
+                cut.scan_rows(self, cursor.as_deref(), Self::MERGE_PAGE_ROWS, None, None)?;
             if pass.checking() || req.strategy == MergeStrategy::FailOnConflict {
-                // Check the remaining rows once on the first publication cut.
-                // Later writes still need fresh page checks against concurrent DML.
-                let conflicts = self.merge_conflicts(&cut, &delta.page, preflight, &mut pass)?;
-                if !conflicts.is_empty() {
-                    return Ok(report(progress, conflicts));
+                // Check remaining rows once on the first publication cut; later writes
+                // still check their current page against concurrent DML.
+                let mut found = Vec::new();
+                for entry in delta.entries.iter().filter(|e| is_conflict(e)) {
+                    match &mut pass {
+                        MergePass::Check(record) => record(&entry.key)?,
+                        _ => found.push(entry.clone()),
+                    }
+                }
+                if (matches!(pass, MergePass::Check(_)) || (preflight && found.is_empty()))
+                    && let Some(after) = delta.next_cursor.as_deref()
+                {
+                    found = cut
+                        .scan_rows(
+                            self,
+                            Some(after),
+                            MAX_BRANCH_DIFF_LIMIT,
+                            None,
+                            Some(&mut pass),
+                        )?
+                        .entries;
+                }
+                if !found.is_empty() {
+                    return Ok(report(progress, found));
                 }
                 preflight = false;
             }
             if pass.checking() {
                 return Ok(report(progress, vec![]));
             }
-            if revision.is_none()
-                && delta.page.next_cursor.is_some()
-                && self
-                    .engine
-                    .catalog
-                    .list_indexes(db.db_id)
-                    .map_err(Error::backend)?
-                    .iter()
-                    .any(|index| index.unique)
-            {
+            if resume.is_none() && delta.next_cursor.is_some() && cut.has_unique_indexes {
                 phase = Phase::Release(cut.seq);
             }
             let mut next = delta
-                .page
                 .next_cursor
                 .as_deref()
-                .map(|cursor| -> Result<_> {
-                    let key = model::hex::decode_vec(cursor)?;
-                    let raw = if pass.restore_cut().is_some() {
-                        keys::decode_branch_hist_key(&key)?.0
-                    } else {
-                        keys::decode_branch_overlay_key(&key)?.1.to_vec()
-                    };
-                    Ok(raw)
-                })
+                .map(|c| cut.cursor_key(c, false))
                 .transpose()?;
             let mut following = phase;
             if next.is_none()
@@ -215,75 +220,27 @@ impl RdbBranchAdapter<'_> {
                 next = Some(prefix.clone());
             }
             progress.next_cursor = next
-                .map(|raw| -> Result<_> {
-                    let mut out = cut.source_revision.to_be_bytes().to_vec();
-                    match following {
-                        Phase::Direct => out.extend(raw),
-                        Phase::Release(seq) | Phase::Claim(seq) => {
-                            out.push(if matches!(following, Phase::Release(_)) {
-                                1
-                            } else {
-                                2
-                            });
-                            out.extend(seq.to_be_bytes());
-                            out.extend(
-                                raw.strip_prefix(prefix.as_slice())
-                                    .ok_or_else(|| Error::corruption("invalid SQL merge key"))?,
-                            );
-                        }
-                    }
-                    Ok(out)
-                })
+                .as_deref()
+                .map(|raw| encode_cursor(cut.source_revision, following, raw, &prefix))
                 .transpose()?;
             progress.completed = progress.next_cursor.is_none();
             progress.merged_at_ms = now_ms();
             check_lease()?;
-            self.apply_page(&db, &cut, &delta, &mut progress, phase)?;
+            self.apply_page(&cut, &delta, &mut progress, phase)?;
             if progress.completed {
                 return Ok(report(progress, vec![]));
             }
         }
     }
 
-    fn merge_conflicts(
-        &self,
-        cut: &DeltaCut,
-        first: &DiffPage,
-        preflight: bool,
-        pass: &mut MergePass,
-    ) -> Result<Vec<BranchDiffEntry>> {
-        let mut page = first;
-        let mut next;
-        loop {
-            let conflicts = page.entries.iter().filter(|e| conflict(e));
-            if let MergePass::Check(record) = pass {
-                for entry in conflicts {
-                    record(&entry.key)?;
-                }
-            } else {
-                let found: Vec<_> = conflicts.cloned().collect();
-                if !preflight || !found.is_empty() {
-                    return Ok(found);
-                }
-            }
-            let Some(key) = &page.next_cursor else {
-                return Ok(vec![]);
-            };
-            next = self
-                .scan_rows(cut, Some(key), MAX_BRANCH_DIFF_LIMIT, None)?
-                .page;
-            page = &next;
-        }
-    }
-
     fn apply_page(
         &self,
-        db: &crate::catalog::DatabaseMeta,
         cut: &DeltaCut,
         delta: &Delta,
         progress: &mut MergeProgress,
         phase: Phase,
     ) -> Result<()> {
+        let db = &cut.main;
         let manager = &self.engine.tx_manager;
         let tx_id = manager
             .begin(BeginTxParams {
@@ -307,9 +264,9 @@ impl RdbBranchAdapter<'_> {
             // Direct pages release and claim together. Otherwise count each
             // row only in the claim pass, including skips and tombstones.
             let mut claims = Vec::new();
-            for (entry, (oid, row)) in delta.page.entries.iter().zip(&delta.rows) {
+            for (entry, (oid, row)) in delta.entries.iter().zip(&delta.rows) {
                 if entry.main_etag == entry.branch_etag
-                    || (progress.strategy == MergeStrategy::PreferMain && conflict(entry))
+                    || (progress.strategy == MergeStrategy::PreferMain && is_conflict(entry))
                 {
                     if !matches!(phase, Phase::Release(_)) {
                         progress.skipped += 1;

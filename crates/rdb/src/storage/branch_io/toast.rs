@@ -33,10 +33,7 @@ impl ToastBatch {
         old: Option<&[u8]>,
         keep_history: bool,
     ) -> Result<()> {
-        let logical = match mutation {
-            LogicalMutation::Put(k, _) | LogicalMutation::Delete(k) => k,
-        };
-        if !is_rdb_row_key(logical) {
+        if !is_rdb_row_key(mutation.key()) {
             return Ok(());
         }
         if let LogicalMutation::Put(_, bytes) = mutation {
@@ -90,12 +87,9 @@ impl ToastBatch {
                 .acquisitions()
                 .ok_or_else(|| Error::conflict("missing TOAST acquisition authority"))?;
             let (_, epoch) = port.authority()?;
-            if self.epoch.is_some_and(|prepared| prepared != epoch)
-                || !self.retire.embedded.is_empty()
-            {
+            if self.epoch.is_some_and(|p| p != epoch) || !self.retire.embedded.is_empty() {
                 return Err(Error::conflict("stale or mixed TOAST authority"));
             }
-            req.durability.before_write(req.scope_id)?;
             let previous = snap.get(RDB_COMMIT_SEQ_KEY)?;
             let guarded = guarded_ops(&previous, ops);
             let mut retire = Vec::new();
@@ -116,6 +110,7 @@ impl ToastBatch {
                         }),
                 );
             }
+            req.durability.before_write(req.scope_id)?;
             port.commit_references(epoch, &self.publish, &retire, &guarded)?;
             req.durability
                 .after_commit(req.scope_id, req.store.generation()?)?;
@@ -302,15 +297,19 @@ impl Retirement {
     }
 }
 
+pub(super) fn push_kv_ops<'a>(out: &mut Vec<Op<'a>>, ops: &[KvOp<'a>]) {
+    out.extend(ops.iter().map(|op| match *op {
+        KvOp::Put(k, v) => Op::Put(k, v),
+        KvOp::Delete(k) => Op::Delete(k),
+    }));
+}
+
 fn guarded_ops<'a>(previous: &'a Option<volume::Value>, ops: &[KvOp<'a>]) -> Vec<Op<'a>> {
     let mut guarded = Vec::with_capacity(ops.len() + 1);
     guarded.push(match previous {
         Some(v) => Op::AssertEq(RDB_COMMIT_SEQ_KEY, v),
         None => Op::AssertAbsent(RDB_COMMIT_SEQ_KEY),
     });
-    guarded.extend(ops.iter().map(|op| match *op {
-        KvOp::Put(k, v) => Op::Put(k, v),
-        KvOp::Delete(k) => Op::Delete(k),
-    }));
+    push_kv_ops(&mut guarded, ops);
     guarded
 }

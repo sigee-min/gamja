@@ -1,24 +1,11 @@
 //! Validate every page before a destructive pass under the store commit guard.
-use super::*;
-use std::ops::ControlFlow;
-
-fn visit(
-    snap: &Snapshot,
-    prefix: &[u8],
-    mut check: impl FnMut(&[u8], &[u8]) -> Result<()>,
-) -> Result<()> {
-    visit_prefix_stream(
-        snap,
-        None,
-        None,
-        prefix,
-        DELETE_BATCH_LIMIT,
-        |key, value| {
-            check(key, value)?;
-            Ok(ControlFlow::Continue(()))
-        },
-    )
-}
+use super::{
+    DELETE_BATCH_LIMIT, RDB_NS_PREFIX, Retirement, bkeys, is_rdb_row_key, now_ms,
+    ops::visit_raw_prefix,
+};
+use contracts::branch::BranchId;
+use model::Result;
+use volume::Snapshot;
 
 pub(crate) fn rows(snap: &Snapshot, branch: Option<&str>, prefix: &[u8]) -> Result<()> {
     if let Some(name) = branch {
@@ -29,7 +16,7 @@ pub(crate) fn rows(snap: &Snapshot, branch: Option<&str>, prefix: &[u8]) -> Resu
             false,
         );
     }
-    visit(snap, prefix, |k, v| {
+    visit_raw_prefix(snap, prefix, DELETE_BATCH_LIMIT, |k, v| {
         if is_rdb_row_key(k) {
             Retirement::default().collect(snap, k, v)?;
         }
@@ -38,7 +25,7 @@ pub(crate) fn rows(snap: &Snapshot, branch: Option<&str>, prefix: &[u8]) -> Resu
 }
 
 pub(super) fn overlay(snap: &Snapshot, prefix: &[u8], history: bool) -> Result<()> {
-    visit(snap, prefix, |k, v| {
+    visit_raw_prefix(snap, prefix, DELETE_BATCH_LIMIT, |k, v| {
         collect_overlay(&mut Retirement::default(), snap, k, v, history)
     })
 }
@@ -70,7 +57,8 @@ pub(super) fn collect_overlay(
 
 pub(crate) fn history(snap: &Snapshot, floor: Option<u64>) -> Result<()> {
     branch::require_ordered_history(snap)?;
-    visit(snap, &bkeys::history_namespace(RDB_NS_PREFIX), |k, v| {
+    let prefix = bkeys::history_namespace(RDB_NS_PREFIX);
+    visit_raw_prefix(snap, &prefix, DELETE_BATCH_LIMIT, |k, v| {
         let (key, generation) = bkeys::decode_branch_hist_key(k)?;
         if floor.is_none_or(|min| generation <= min)
             && is_rdb_row_key(&key)
