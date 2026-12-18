@@ -278,6 +278,21 @@ impl RdbEngine {
             as_of: spec.as_of,
         };
 
+        let mut accept_indexed_pk =
+            |seen_pks: &mut BTreeSet<Vec<u8>>, pk_bytes: &[u8]| -> RdbResult<ControlFlow<()>> {
+                spec.session.check_timeout()?;
+                if !seen_pks.insert(pk_bytes.to_vec()) {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                let rk = table_row_key(spec.root_db_id, spec.tbl.table_oid, pk_bytes);
+                if let Some(raw) =
+                    self.read_kv_in_tx(spec.tx_id, spec.db, spec.root_db_id, &rk, spec.as_of)?
+                {
+                    return acc.accept_raw(&rk, &raw, self.slab.as_ref());
+                }
+                Ok(ControlFlow::Continue(()))
+            };
+
         match plan {
             RdbAccessPlan::PkPoint { encoded_pk } => {
                 let rk = table_row_key(spec.root_db_id, spec.tbl.table_oid, encoded_pk);
@@ -342,21 +357,7 @@ impl RdbEngine {
                     pfx.push(0x00);
                     let mut seen_pks: BTreeSet<Vec<u8>> = BTreeSet::new();
                     self.visit_prefix_in_tx(&target, &pfx, page_size, |_ik, pk_bytes| {
-                        spec.session.check_timeout()?;
-                        if !seen_pks.insert(pk_bytes.to_vec()) {
-                            return Ok(ControlFlow::Continue(()));
-                        }
-                        let rk = table_row_key(spec.root_db_id, spec.tbl.table_oid, pk_bytes);
-                        if let Some(raw) = self.read_kv_in_tx(
-                            spec.tx_id,
-                            spec.db,
-                            spec.root_db_id,
-                            &rk,
-                            spec.as_of,
-                        )? {
-                            return acc.accept_raw(&rk, &raw, self.slab.as_ref());
-                        }
-                        Ok(ControlFlow::Continue(()))
+                        accept_indexed_pk(&mut seen_pks, pk_bytes)
                     })?;
                 }
             }
@@ -382,23 +383,7 @@ impl RdbEngine {
                         end_inclusive: *end_inclusive,
                         page_size,
                     },
-                    |_ik, pk_bytes| {
-                        spec.session.check_timeout()?;
-                        if !seen_pks.insert(pk_bytes.to_vec()) {
-                            return Ok(ControlFlow::Continue(()));
-                        }
-                        let rk = table_row_key(spec.root_db_id, spec.tbl.table_oid, pk_bytes);
-                        if let Some(raw) = self.read_kv_in_tx(
-                            spec.tx_id,
-                            spec.db,
-                            spec.root_db_id,
-                            &rk,
-                            spec.as_of,
-                        )? {
-                            return acc.accept_raw(&rk, &raw, self.slab.as_ref());
-                        }
-                        Ok(ControlFlow::Continue(()))
-                    },
+                    |_ik, pk_bytes| accept_indexed_pk(&mut seen_pks, pk_bytes),
                 )?;
             }
             RdbAccessPlan::VectorTopK {

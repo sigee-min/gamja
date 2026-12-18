@@ -55,6 +55,54 @@ fn extract_compose_receipts(sources: &[ObjectInfo]) -> Result<(DatasetId, Vec<Pr
     Ok((dataset, receipts))
 }
 
+impl SmallObjects {
+    fn commit_composed_with_retry<F>(
+        &self,
+        dataset: DatasetId,
+        receipts: &[PreparedReceipt],
+        application_metadata: &[u8],
+        retry_exhausted_msg: &'static str,
+        mut commit: F,
+    ) -> Result<ObjectInfo>
+    where
+        F: FnMut(
+            &mut dyn FnMut(&volume::kv::WriteTransaction<'_>) -> Result<PreparedReceipt>,
+        ) -> Result<NativeCommit>,
+    {
+        for _ in 0..RETRIES {
+            let mut guard = ComposePinGuard::new(&self.blob);
+            let mut prepared = false;
+            let result = commit(&mut |tx| {
+                prepared = true;
+                tx.with_raw_kv(|raw| {
+                    self.blob
+                        .compose_receipts_kv(raw, receipts, guard.pins_slot())
+                })
+            });
+            match result {
+                Ok(NativeCommit::Published(object)) => {
+                    guard.disarm();
+                    return ObjectInfo::from_blob(object, application_metadata.to_vec());
+                }
+                Ok(NativeCommit::OperationCollision(_)) => {
+                    drop(guard);
+                    self.blob.allocate_operation(dataset)?;
+                }
+                Err(error @ Error::OutcomeUnknown(_)) => {
+                    guard.disarm();
+                    return Err(error);
+                }
+                Err(Error::Conflict(_)) if prepared => {
+                    drop(guard);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::ResourceExhausted(retry_exhausted_msg.into()))
+    }
+}
+
 impl contracts::ObjectCloning for SmallObjects {
     fn domain_id(&self) -> [u8; 16] {
         self.blob.store().id()
@@ -123,46 +171,16 @@ impl contracts::ObjectCloning for SmallObjects {
             ));
         }
         let (dataset, receipts) = extract_compose_receipts(sources)?;
-        for _ in 0..RETRIES {
-            let mut guard = ComposePinGuard::new(&self.blob);
-            let mut prepared = false;
-            let result = self.metadata.commit_native_object(
-                domain,
-                dataset,
-                target,
-                condition,
-                metadata,
-                |tx| {
-                    prepared = true;
-                    tx.with_raw_kv(|raw| {
-                        self.blob
-                            .compose_receipts_kv(raw, &receipts, guard.pins_slot())
-                    })
-                },
-            );
-            match result {
-                Ok(NativeCommit::Published(object)) => {
-                    guard.disarm();
-                    return ObjectInfo::from_blob(object, metadata.to_vec());
-                }
-                Ok(NativeCommit::OperationCollision(_)) => {
-                    drop(guard);
-                    self.blob.allocate_operation(dataset)?;
-                }
-                Err(error @ Error::OutcomeUnknown(_)) => {
-                    guard.disarm();
-                    return Err(error);
-                }
-                Err(Error::Conflict(_)) if prepared => {
-                    drop(guard);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "native compose retry limit reached".into(),
-        ))
+        self.commit_composed_with_retry(
+            dataset,
+            &receipts,
+            metadata,
+            "native compose retry limit reached",
+            |prepare| {
+                self.metadata
+                    .commit_native_object(domain, dataset, target, condition, metadata, prepare)
+            },
+        )
     }
 }
 
@@ -200,40 +218,15 @@ impl ObjectPublication for SmallObjects {
                 "composed publication sources must match request dataset".into(),
             ));
         }
-        for _ in 0..RETRIES {
-            let mut guard = ComposePinGuard::new(&self.blob);
-            let mut prepared = false;
-            let result = self
-                .metadata
-                .commit_native_publication(domain, request, |tx| {
-                    prepared = true;
-                    tx.with_raw_kv(|raw| {
-                        self.blob
-                            .compose_receipts_kv(raw, &receipts, guard.pins_slot())
-                    })
-                });
-            match result {
-                Ok(NativeCommit::Published(object)) => {
-                    guard.disarm();
-                    return ObjectInfo::from_blob(object, request.application_metadata.clone());
-                }
-                Ok(NativeCommit::OperationCollision(_)) => {
-                    drop(guard);
-                    self.blob.allocate_operation(dataset)?;
-                }
-                Err(error @ Error::OutcomeUnknown(_)) => {
-                    guard.disarm();
-                    return Err(error);
-                }
-                Err(Error::Conflict(_)) if prepared => {
-                    drop(guard);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "native composed publication retry limit reached".into(),
-        ))
+        self.commit_composed_with_retry(
+            dataset,
+            &receipts,
+            &request.application_metadata,
+            "native composed publication retry limit reached",
+            |prepare| {
+                self.metadata
+                    .commit_native_publication(domain, request, prepare)
+            },
+        )
     }
 }

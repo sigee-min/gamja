@@ -161,13 +161,8 @@ fn eval_agg_expr(
         distinct,
     } = expr
     {
-        match name.to_ascii_lowercase().as_str() {
-            "count" => {
-                if *star {
-                    return Ok(RdbValue::Int8(group_rows.len() as i64));
-                }
-                let mut seen: Vec<RdbValue> = Vec::new();
-                let mut cnt = 0i64;
+        let mut for_each_non_null =
+            |on_val: &mut dyn FnMut(RdbValue) -> RdbResult<()>| -> RdbResult<()> {
                 for row in group_rows {
                     session.check_timeout()?;
                     let erow = EvalRow {
@@ -182,16 +177,27 @@ fn eval_agg_expr(
                     };
                     let v = eval_expr(&args[0], &erow, &mut ctx)?;
                     if !v.is_null() {
-                        if *distinct {
-                            if !seen.contains(&v) {
-                                seen.push(v);
-                                cnt += 1;
-                            }
-                        } else {
-                            cnt += 1;
-                        }
+                        on_val(v)?;
                     }
                 }
+                Ok(())
+            };
+        match name.to_ascii_lowercase().as_str() {
+            "count" => {
+                if *star {
+                    return Ok(RdbValue::Int8(group_rows.len() as i64));
+                }
+                let mut seen: Vec<RdbValue> = Vec::new();
+                let mut cnt = 0i64;
+                for_each_non_null(&mut |v| {
+                    if !*distinct || !seen.contains(&v) {
+                        if *distinct {
+                            seen.push(v);
+                        }
+                        cnt += 1;
+                    }
+                    Ok(())
+                })?;
                 return Ok(RdbValue::Int8(cnt));
             }
             "sum" | "avg" => {
@@ -199,22 +205,7 @@ fn eval_agg_expr(
                 let mut sum_i = 0i64;
                 let mut all_int = true;
                 let mut cnt = 0u64;
-                for row in group_rows {
-                    session.check_timeout()?;
-                    let erow = EvalRow {
-                        columns,
-                        values: row,
-                    };
-                    let mut ctx = EvalContext {
-                        session,
-                        params,
-                        region,
-                        outbox,
-                    };
-                    let v = eval_expr(&args[0], &erow, &mut ctx)?;
-                    if v.is_null() {
-                        continue;
-                    }
+                for_each_non_null(&mut |v| {
                     cnt += 1;
                     if all_int
                         && matches!(v, RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_))
@@ -227,7 +218,8 @@ fn eval_agg_expr(
                         }
                         sum_f += to_f64(&v)?;
                     }
-                }
+                    Ok(())
+                })?;
                 if cnt == 0 {
                     return Ok(RdbValue::Null);
                 }
@@ -244,23 +236,8 @@ fn eval_agg_expr(
             "min" | "max" => {
                 let is_max = name.eq_ignore_ascii_case("max");
                 let mut best: Option<RdbValue> = None;
-                for row in group_rows {
-                    session.check_timeout()?;
-                    let erow = EvalRow {
-                        columns,
-                        values: row,
-                    };
-                    let mut ctx = EvalContext {
-                        session,
-                        params,
-                        region,
-                        outbox,
-                    };
-                    let v = eval_expr(&args[0], &erow, &mut ctx)?;
-                    if v.is_null() {
-                        continue;
-                    }
-                    best = match best {
+                for_each_non_null(&mut |v| {
+                    best = match best.take() {
                         None => Some(v),
                         Some(cur) => {
                             let ord = compare_values(&v, &cur);
@@ -273,7 +250,8 @@ fn eval_agg_expr(
                             }
                         }
                     };
-                }
+                    Ok(())
+                })?;
                 return Ok(best.unwrap_or(RdbValue::Null));
             }
             _ => {}

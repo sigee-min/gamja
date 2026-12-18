@@ -285,6 +285,48 @@ impl ReplicaNode {
     }
 }
 
+pub struct ThreeNodeCluster {
+    pub p: ReplicaNode,
+    pub f1: ReplicaNode,
+    pub f2: ReplicaNode,
+    pub coord: Arc<QuorumCoordinator>,
+    pub workers: DispatchWorkers,
+}
+
+impl ThreeNodeCluster {
+    pub fn open(
+        dir: &Path,
+        group: ReplicaGroupId,
+        term: u64,
+        create: bool,
+        worker_count: usize,
+        slab: Option<Arc<replication::slab::SlabFabric>>,
+    ) -> Result<Self> {
+        let slab = match slab {
+            Some(s) => s,
+            None => make_cluster_slab(&dir.join("cluster.slab"))?,
+        };
+        let p = ReplicaNode::open_with_slab(dir, "p", group, 1, create, Some(Arc::clone(&slab)))?;
+        let f1 = ReplicaNode::open_with_slab(dir, "f1", group, 2, create, Some(Arc::clone(&slab)))?;
+        let f2 = ReplicaNode::open_with_slab(dir, "f2", group, 3, create, Some(slab))?;
+        let coord = start_quorum(group, 1, term, &p, &[&f1, &f2])?;
+        let workers = DispatchWorkers::start(&p.rt, worker_count);
+        Ok(Self {
+            p,
+            f1,
+            f2,
+            coord,
+            workers,
+        })
+    }
+
+    pub fn shutdown(self) -> Result<()> {
+        self.workers.shutdown()?;
+        self.coord.shutdown();
+        Ok(())
+    }
+}
+
 pub fn start_quorum(
     group: ReplicaGroupId,
     primary_idx: u8,

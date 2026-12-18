@@ -22,24 +22,9 @@ fn unique_btree_entry_key(
     ix: &IndexMeta,
     values: &[RdbValue],
 ) -> Option<Vec<u8>> {
-    if !ix.unique || ix.method != IndexMethod::BTree {
-        return None;
-    }
-    let idx_vals: Vec<RdbValue> = ix
-        .columns
-        .iter()
-        .filter_map(|c| dctx.tbl.column_index(c).map(|i| values[i].clone()))
-        .collect();
-    if idx_vals.iter().any(RdbValue::is_null) {
-        return None;
-    }
-    Some(index_entry_key(
-        dctx.root_db_id,
-        dctx.tbl.table_oid,
-        ix.index_oid,
-        &encode_order_key(&idx_vals),
-        None,
-    ))
+    (ix.unique && ix.method == IndexMethod::BTree)
+        .then(|| btree_index_key(dctx, ix, &[], values))
+        .flatten()
 }
 
 pub(super) fn collect_unique_btree_keys(
@@ -456,21 +441,9 @@ impl RdbEngine {
                 }
                 continue;
             }
-            let idx_vals: Vec<RdbValue> = ix
-                .columns
-                .iter()
-                .filter_map(|c| dctx.tbl.column_index(c).map(|i| values[i].clone()))
-                .collect();
-            if ix.unique && idx_vals.iter().any(RdbValue::is_null) {
+            let Some(ik) = btree_index_key(dctx, ix, pk_bytes, values) else {
                 continue;
-            }
-            let ik = index_entry_key(
-                dctx.root_db_id,
-                dctx.tbl.table_oid,
-                ix.index_oid,
-                &encode_order_key(&idx_vals),
-                if ix.unique { None } else { Some(pk_bytes) },
-            );
+            };
             if ix.unique
                 && self
                     .read_kv_in_tx(Some(dctx.tx_id), dctx.db, dctx.root_db_id, &ik, None)?
@@ -507,21 +480,9 @@ impl RdbEngine {
                 })?;
                 continue;
             }
-            let idx_vals: Vec<RdbValue> = ix
-                .columns
-                .iter()
-                .filter_map(|c| dctx.tbl.column_index(c).map(|i| old_vals[i].clone()))
-                .collect();
-            if ix.unique && idx_vals.iter().any(RdbValue::is_null) {
+            let Some(ik) = btree_index_key(dctx, ix, pk_bytes, old_vals) else {
                 continue;
-            }
-            let ik = index_entry_key(
-                dctx.root_db_id,
-                dctx.tbl.table_oid,
-                ix.index_oid,
-                &encode_order_key(&idx_vals),
-                if ix.unique { None } else { Some(pk_bytes) },
-            );
+            };
             self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
                 tx.stage_delete(ik);
                 Ok(())
@@ -529,4 +490,27 @@ impl RdbEngine {
         }
         Ok(())
     }
+}
+
+fn btree_index_key(
+    dctx: &DmlTableCtx<'_>,
+    ix: &IndexMeta,
+    pk_bytes: &[u8],
+    values: &[RdbValue],
+) -> Option<Vec<u8>> {
+    let idx_vals: Vec<RdbValue> = ix
+        .columns
+        .iter()
+        .filter_map(|c| dctx.tbl.column_index(c).map(|i| values[i].clone()))
+        .collect();
+    if ix.unique && idx_vals.iter().any(RdbValue::is_null) {
+        return None;
+    }
+    Some(index_entry_key(
+        dctx.root_db_id,
+        dctx.tbl.table_oid,
+        ix.index_oid,
+        &encode_order_key(&idx_vals),
+        if ix.unique { None } else { Some(pk_bytes) },
+    ))
 }
