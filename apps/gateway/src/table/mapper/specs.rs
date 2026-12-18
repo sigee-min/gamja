@@ -11,10 +11,7 @@ use crate::table::{
     streams::{
         handle_describe_stream, handle_get_records, handle_get_shard_iterator, handle_list_streams,
     },
-    vector::{
-        handle_target_compact_vectors, handle_target_hybrid_search_with_branch,
-        handle_target_multivec_search_with_branch, handle_target_query_vectors_with_branch,
-    },
+    vector::{SearchMode, dispatch_search, handle_target_compact_vectors},
 };
 use contracts::{
     iam_actions::{dynamodb as ddb_act, gamjavector as vec_act},
@@ -200,7 +197,8 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         validate_items: no_item_size_check,
         leading_keys: leading_keys::no_leading_keys,
         dispatch: |ctx, body| {
-            handle_target_query_vectors_with_branch(
+            dispatch_search(
+                SearchMode::Dense,
                 body,
                 ctx.branch_ctx,
                 ctx.executor,
@@ -233,7 +231,8 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         validate_items: no_item_size_check,
         leading_keys: leading_keys::no_leading_keys,
         dispatch: |ctx, body| {
-            handle_target_hybrid_search_with_branch(
+            dispatch_search(
+                SearchMode::Hybrid,
                 body,
                 ctx.branch_ctx,
                 ctx.executor,
@@ -255,7 +254,8 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         validate_items: no_item_size_check,
         leading_keys: leading_keys::no_leading_keys,
         dispatch: |ctx, body| {
-            handle_target_multivec_search_with_branch(
+            dispatch_search(
+                SearchMode::MultiVec,
                 body,
                 ctx.branch_ctx,
                 ctx.executor,

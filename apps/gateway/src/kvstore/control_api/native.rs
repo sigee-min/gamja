@@ -4,8 +4,8 @@
 //! until per-cluster binding lands (https://github.com/sigee-hub/gamja/issues/1452).
 
 use super::{
-    ControlApiApp, ControlAuthError, ControlCaller, ControlHttpRequest, build_response,
-    freshness_for_mutation,
+    ControlApiApp, ControlAuthError, ControlCaller, ControlHttpRequest, ControlOpError,
+    build_response, freshness_for_mutation,
 };
 use bytes::Bytes;
 use contracts::{authz::Arn, iam_actions::kvstore as kvstore_actions};
@@ -249,47 +249,35 @@ async fn handle_create(
     if let Err(e) = validate_cluster_id(&payload.cluster_id) {
         return store_error_response(e, req.req_id);
     }
-    let ns = caller.namespace().to_owned();
-    let arn = Arn::kvstore_cluster(&app.region, &ns, &payload.cluster_id).to_gamja_arn();
-    let cp_permit = match app
-        .authorize(
+    let tls_enabled = payload.tls_enabled.unwrap_or(app.default_tls_enabled);
+    let cluster_id = payload.cluster_id;
+    let (engine, tags) = (payload.engine, payload.tags);
+    match app
+        .authorize_and_run(
             caller,
             kvstore_actions::CREATE_CLUSTER,
-            arn,
+            &cluster_id.clone(),
             req.transport,
             freshness,
             cp_permit,
+            move |store, namespace| {
+                store.create_cluster(CreateClusterInput {
+                    namespace,
+                    cluster_id,
+                    engine,
+                    tls_enabled,
+                    tags,
+                })
+            },
         )
         .await
     {
-        Ok(permit) => permit,
-        Err(e) => return auth_error_response(e, req.req_id),
-    };
-
-    let input = CreateClusterInput {
-        namespace: ns,
-        cluster_id: payload.cluster_id,
-        engine: payload.engine,
-        tls_enabled: payload.tls_enabled.unwrap_or(app.default_tls_enabled),
-        tags: payload.tags,
-    };
-    let store = Arc::clone(&app.store);
-    match app
-        .run_control_store(cp_permit, move || store.create_cluster(input))
-        .await
-    {
-        Ok((Ok(rec), _cp_permit)) => json_ok(
+        Ok(rec) => json_ok(
             StatusCode::CREATED,
             &NativeClusterView::from_record(&app.region, rec),
             req.req_id,
         ),
-        Ok((Err(e), _cp_permit)) => store_error_response(e, req.req_id),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalError",
-            "control store worker failed",
-            req.req_id,
-        ),
+        Err(e) => op_error_response(e, req.req_id),
     }
 }
 
@@ -320,42 +308,24 @@ async fn handle_list(
         Ok(ok) => ok,
         Err(resp) => return *resp,
     };
-    let ns = caller.namespace().to_owned();
-    let arn = Arn::kvstore_cluster(&app.region, &ns, "*").to_gamja_arn();
-    let cp_permit = match app
-        .authorize(
-            caller,
-            kvstore_actions::LIST_CLUSTERS,
-            arn,
-            req.transport,
-            freshness,
-            cp_permit,
-        )
-        .await
-    {
-        Ok(permit) => permit,
-        Err(e) => return auth_error_response(e, req.req_id),
-    };
-
     let (limit, next_token) = match list_params(req.query) {
         Ok(params) => params,
         Err(err) => return store_error_response(err, req.req_id),
     };
-    let store = Arc::clone(&app.store);
     match app
-        .run_control_store(cp_permit, move || {
-            store.list_clusters(&ns, limit, next_token.as_deref())
-        })
+        .authorize_and_run(
+            caller,
+            kvstore_actions::LIST_CLUSTERS,
+            "*",
+            req.transport,
+            freshness,
+            cp_permit,
+            move |store, ns| store.list_clusters(&ns, limit, next_token.as_deref()),
+        )
         .await
     {
-        Ok((Ok(page), _cp_permit)) => list_response(&app.region, page, req.req_id),
-        Ok((Err(e), _cp_permit)) => store_error_response(e, req.req_id),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalError",
-            "control store worker failed",
-            req.req_id,
-        ),
+        Ok(page) => list_response(&app.region, page, req.req_id),
+        Err(e) => op_error_response(e, req.req_id),
     }
 }
 
@@ -395,30 +365,20 @@ async fn handle_get(
     if let Err(e) = validate_cluster_id(cluster_id) {
         return store_error_response(e, req.req_id);
     }
-    let ns = caller.namespace().to_owned();
-    let arn = Arn::kvstore_cluster(&app.region, &ns, cluster_id).to_gamja_arn();
-    let cp_permit = match app
-        .authorize(
+    let id = cluster_id.to_owned();
+    match app
+        .authorize_and_run(
             caller,
             kvstore_actions::DESCRIBE_CLUSTERS,
-            arn,
+            cluster_id,
             req.transport,
             freshness,
             cp_permit,
+            move |store, ns| store.cluster_snapshot(&ns, &id),
         )
         .await
     {
-        Ok(permit) => permit,
-        Err(e) => return auth_error_response(e, req.req_id),
-    };
-
-    let store = Arc::clone(&app.store);
-    let id = cluster_id.to_owned();
-    match app
-        .run_control_store(cp_permit, move || store.cluster_snapshot(&ns, &id))
-        .await
-    {
-        Ok((Ok(Some((rec, identity))), _cp_permit)) => json_ok(
+        Ok(Some((rec, identity))) => json_ok(
             StatusCode::OK,
             &NativeClusterView {
                 identity,
@@ -426,19 +386,13 @@ async fn handle_get(
             },
             req.req_id,
         ),
-        Ok((Ok(None), _cp_permit)) => json_error(
+        Ok(None) => json_error(
             StatusCode::NOT_FOUND,
             "NotFound",
             "KVStore cluster not found",
             req.req_id,
         ),
-        Ok((Err(e), _cp_permit)) => store_error_response(e, req.req_id),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalError",
-            "control store worker failed",
-            req.req_id,
-        ),
+        Err(e) => op_error_response(e, req.req_id),
     }
 }
 
@@ -466,46 +420,32 @@ async fn handle_patch(
             );
         }
     };
-    let ns = caller.namespace().to_owned();
-    let arn = Arn::kvstore_cluster(&app.region, &ns, cluster_id).to_gamja_arn();
-    let cp_permit = match app
-        .authorize(
+    let id = cluster_id.to_owned();
+    match app
+        .authorize_and_run(
             caller,
             kvstore_actions::MODIFY_CLUSTER,
-            arn,
+            cluster_id,
             req.transport,
             freshness,
             cp_permit,
+            move |store, namespace| {
+                store.modify_cluster(ModifyClusterInput {
+                    namespace,
+                    cluster_id: id,
+                    tls_enabled: payload.tls_enabled,
+                    tags: payload.tags,
+                })
+            },
         )
         .await
     {
-        Ok(permit) => permit,
-        Err(e) => return auth_error_response(e, req.req_id),
-    };
-
-    let input = ModifyClusterInput {
-        namespace: ns,
-        cluster_id: cluster_id.to_owned(),
-        tls_enabled: payload.tls_enabled,
-        tags: payload.tags,
-    };
-    let store = Arc::clone(&app.store);
-    match app
-        .run_control_store(cp_permit, move || store.modify_cluster(input))
-        .await
-    {
-        Ok((Ok(rec), _cp_permit)) => json_ok(
+        Ok(rec) => json_ok(
             StatusCode::OK,
             &NativeClusterView::from_record(&app.region, rec),
             req.req_id,
         ),
-        Ok((Err(e), _cp_permit)) => store_error_response(e, req.req_id),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalError",
-            "control store worker failed",
-            req.req_id,
-        ),
+        Err(e) => op_error_response(e, req.req_id),
     }
 }
 
@@ -522,40 +462,37 @@ async fn handle_delete(
     if let Err(e) = validate_cluster_id(cluster_id) {
         return store_error_response(e, req.req_id);
     }
-    let ns = caller.namespace().to_owned();
-    let arn = Arn::kvstore_cluster(&app.region, &ns, cluster_id).to_gamja_arn();
-    let cp_permit = match app
-        .authorize(
+    let id = cluster_id.to_owned();
+    match app
+        .authorize_and_run(
             caller,
             kvstore_actions::DELETE_CLUSTER,
-            arn,
+            cluster_id,
             req.transport,
             freshness,
             cp_permit,
+            move |store, ns| store.delete_cluster(&ns, &id),
         )
         .await
     {
-        Ok(permit) => permit,
-        Err(e) => return auth_error_response(e, req.req_id),
-    };
-
-    let store = Arc::clone(&app.store);
-    let id = cluster_id.to_owned();
-    match app
-        .run_control_store(cp_permit, move || store.delete_cluster(&ns, &id))
-        .await
-    {
-        Ok((Ok(rec), _cp_permit)) => json_ok(
+        Ok(rec) => json_ok(
             StatusCode::OK,
             &NativeClusterView::from_record(&app.region, rec),
             req.req_id,
         ),
-        Ok((Err(e), _cp_permit)) => store_error_response(e, req.req_id),
-        Err(_) => json_error(
+        Err(e) => op_error_response(e, req.req_id),
+    }
+}
+
+fn op_error_response(err: ControlOpError, req_id: &str) -> Response<Full<Bytes>> {
+    match err {
+        ControlOpError::Auth(e) => auth_error_response(e, req_id),
+        ControlOpError::Store(e) => store_error_response(e, req_id),
+        ControlOpError::WorkerFailed => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "InternalError",
             "control store worker failed",
-            req.req_id,
+            req_id,
         ),
     }
 }

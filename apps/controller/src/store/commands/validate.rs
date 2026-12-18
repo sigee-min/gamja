@@ -2,33 +2,13 @@ use contracts::controller::AdminOpKind;
 use model::Result;
 use std::fmt;
 
-use super::{
-    domain::{CommandDomain, ControllerCommand},
-    types::RejectedKind,
-};
+use super::{domain::ControllerCommand, types::RejectedKind};
 
 impl ControllerCommand {
     /// Validate stateless command invariants, returning a structured rejection reason on failure.
     pub(in crate::store) fn validate_payload(
         &self,
     ) -> std::result::Result<(), (RejectedKind, String)> {
-        match self.domain() {
-            CommandDomain::Control => self.validate_control(),
-            CommandDomain::Pki => self.validate_pki(),
-            CommandDomain::Topology => self.validate_topology(),
-            CommandDomain::Tables => self.validate_tables(),
-            CommandDomain::Ops => self.validate_ops(),
-            CommandDomain::Shield => self.validate_shield(),
-        }
-    }
-
-    /// Public validation entrypoint returning `model::Result<()>`.
-    pub fn validate(&self) -> Result<()> {
-        self.validate_payload()
-            .map_err(|(kind, message)| kind.into_error(message))
-    }
-
-    fn validate_control(&self) -> std::result::Result<(), (RejectedKind, String)> {
         match self {
             Self::Noop => Ok(()),
             Self::Deduplicated(inner) => {
@@ -54,12 +34,6 @@ impl ControllerCommand {
                 }
                 Ok(())
             }
-            _ => Err(invalid_domain_arg("unexpected non-control command")),
-        }
-    }
-
-    fn validate_pki(&self) -> std::result::Result<(), (RejectedKind, String)> {
-        match self {
             Self::RevokeCert(cmd) => {
                 if cmd.issuer_ca_sha256_pin == [0; 32] {
                     return Err(invalid_domain_arg("issuer CA SHA-256 pin must be nonzero"));
@@ -87,17 +61,9 @@ impl ControllerCommand {
                 contracts::controller::validate_node_id(&src.node_id).map_err(map_invalid_arg)?;
                 Ok(())
             }
-            _ => Ok(()),
-        }
-    }
-
-    fn validate_topology(&self) -> std::result::Result<(), (RejectedKind, String)> {
-        match self {
-            Self::UpdateErasurePolicy { update, .. } => {
-                update.validate().map_err(map_invalid_arg)?;
-            }
+            Self::UpdateErasurePolicy { update, .. } => update.validate().map_err(map_invalid_arg),
             Self::UpsertPlacementPolicy { policy, .. } => {
-                policy.validate().map_err(map_invalid_arg)?;
+                policy.validate().map_err(map_invalid_arg)
             }
             Self::RestoreGroupQuorum(cmd) => {
                 cmd.group_id.validate().map_err(map_invalid_arg)?;
@@ -124,14 +90,8 @@ impl ControllerCommand {
                         "restore_group_quorum expected_leader must be listed in expected_members",
                     ));
                 }
+                Ok(())
             }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn validate_tables(&self) -> std::result::Result<(), (RejectedKind, String)> {
-        match self {
             Self::TablePublication { step } => step.validate().map_err(map_invalid_arg),
             Self::CreateTable {
                 schema,
@@ -204,7 +164,6 @@ impl ControllerCommand {
                 }
                 Ok(())
             }
-            Self::DeleteTable { .. } => Ok(()),
             Self::CreatePlatformTable { record, .. } => record.validate().map_err(map_invalid_arg),
             Self::ReservePlatformTableIds { records, .. } => {
                 validate_platform_table_id_batch(records).map_err(map_invalid_arg)
@@ -245,16 +204,7 @@ impl ControllerCommand {
             Self::DropGenerationTable { table_id, .. } => {
                 table_id.validate().map_err(map_invalid_arg)
             }
-            _ => Err(invalid_domain_arg("unexpected non-tables command")),
-        }
-    }
-
-    fn validate_ops(&self) -> std::result::Result<(), (RejectedKind, String)> {
-        match self {
             Self::RecordOutboxEvent { event, .. } => event.validate().map_err(map_invalid_arg),
-            // Hook patches require the current registration. Apply validates
-            // the resolved configuration before writing it.
-            Self::UpsertHook { .. } => Ok(()),
             Self::UpsertTenantQuota { quota, .. } => quota.validate().map_err(map_invalid_arg),
             Self::UpsertIlmPolicy { policy, .. } => policy.validate().map_err(map_invalid_arg),
             Self::UpsertSnapshotSchedule { schedule, .. } => {
@@ -272,15 +222,8 @@ impl ControllerCommand {
             })
             .validate()
             .map_err(map_invalid_arg),
-            _ => Ok(()),
-        }
-    }
-
-    fn validate_shield(&self) -> std::result::Result<(), (RejectedKind, String)> {
-        match self {
             Self::UpsertShieldPolicy { policy, .. } => policy.validate().map_err(map_invalid_arg),
             Self::SealWormSnapshot { lock, .. } => lock.validate().map_err(map_invalid_arg),
-            Self::DeleteWormSnapshot { .. } => Ok(()),
             Self::RestoreWormSnapshot(cmd) => {
                 if cmd.target_scope.trim().is_empty() || cmd.reason.trim().is_empty() {
                     return Err(invalid_domain_arg(
@@ -296,8 +239,41 @@ impl ControllerCommand {
                 }
                 Ok(())
             }
-            _ => Err(invalid_domain_arg("unexpected non-shield command")),
+            // Hook patches require the current registration; apply validates the resolved config.
+            Self::InitCa { .. }
+            | Self::IssueJoinToken { .. }
+            | Self::RevokeJoinToken { .. }
+            | Self::EnrollCert { .. }
+            | Self::RenewCert {
+                source_cert: None, ..
+            }
+            | Self::UpsertAgent { .. }
+            | Self::ClearAgentFence { .. }
+            | Self::UpsertReplicaGroup { .. }
+            | Self::AdminAuditAndState { .. }
+            | Self::CommitFailoverUpdate { .. }
+            | Self::AdvanceClusterEpoch(_)
+            | Self::RecordPromotionAudit(_)
+            | Self::SetAgentsState { .. }
+            | Self::DeleteTable { .. }
+            | Self::PinHookBatch { .. }
+            | Self::SetOutboxDispatchCursor { .. }
+            | Self::UpsertHook { .. }
+            | Self::DeleteHook { .. }
+            | Self::CompleteHookTarget { .. }
+            | Self::UpsertHookDlq { .. }
+            | Self::RemoveHookDlq { .. }
+            | Self::UpdateFeatureGate { .. }
+            | Self::UpsertExternalAuth { .. }
+            | Self::RotateScimToken(_)
+            | Self::DeleteWormSnapshot { .. } => Ok(()),
         }
+    }
+
+    /// Public validation entrypoint returning `model::Result<()>`.
+    pub fn validate(&self) -> Result<()> {
+        self.validate_payload()
+            .map_err(|(kind, message)| kind.into_error(message))
     }
 }
 

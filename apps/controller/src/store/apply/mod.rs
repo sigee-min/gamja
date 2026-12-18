@@ -20,13 +20,11 @@ use self::{
     cluster::apply_upsert_replica_group,
     dedup::apply_deduplicated_command,
     ops::apply_ops_command,
-    pki::apply_pki_command,
-    shield::apply_shield_command,
     tables::apply_tables_command,
 };
 use super::{
     COMMAND_MUTATION_TAG, StoreInner,
-    commands::{ApplyOutcome, CommandDomain, ControllerCommand, RaftMeta, RejectedKind},
+    commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
     hook_progress::LoggedCommand,
     save_raft_meta,
     snapshot::{ControllerReadSnapshot, SnapshotDelta},
@@ -231,36 +229,17 @@ fn apply_command_in_tx(
     }
 
     let saved_meta = meta.clone();
-    let (outcome, delta) = match cmd.domain() {
-        CommandDomain::Control => apply_control_command(tx, meta, cmd, ctx),
-        CommandDomain::Pki => finish_apply(apply_pki_command(tx, meta, cmd)),
-        CommandDomain::Topology => finish_apply(apply_topology_command(tx, meta, cmd)),
-        CommandDomain::Tables => finish_apply(apply_tables_command(tx, meta, cmd)),
-        CommandDomain::Ops => finish_apply(apply_ops_command(tx, meta, cmd, ctx)),
-        CommandDomain::Shield => finish_apply(apply_shield_command(tx, meta, cmd)),
-    }?;
-    if matches!(outcome, ApplyOutcome::Rejected { .. }) {
-        *meta = saved_meta;
-        return Ok((outcome, SnapshotDelta::default()));
-    }
-    Ok((outcome, delta))
-}
-
-fn apply_control_command(
-    tx: &volume::kv::WriteTransaction<'_>,
-    meta: &mut RaftMeta,
-    cmd: ControllerCommand,
-    ctx: ApplyContext<'_>,
-) -> Result<(ApplyOutcome, SnapshotDelta)> {
-    match cmd {
-        ControllerCommand::Noop => Ok((
+    let (outcome, delta) = match cmd {
+        ControllerCommand::Noop => (
             ApplyOutcome::Ok {
                 revision: meta.revision,
                 audit: None,
             },
             SnapshotDelta::default(),
-        )),
-        ControllerCommand::Deduplicated(dedup) => apply_deduplicated_command(tx, meta, *dedup, ctx),
+        ),
+        ControllerCommand::Deduplicated(dedup) => {
+            apply_deduplicated_command(tx, meta, *dedup, ctx)?
+        }
         ControllerCommand::Batch { commands: cmds } => {
             let mut outcomes = Vec::with_capacity(cmds.len());
             let mut combined_delta = SnapshotDelta::default();
@@ -269,71 +248,179 @@ fn apply_control_command(
                 outcomes.push(outcome);
                 combined_delta.merge(sub_delta);
             }
-            Ok((ApplyOutcome::Batch(outcomes), combined_delta))
+            (ApplyOutcome::Batch(outcomes), combined_delta)
         }
-        _ => Ok(ApplyOutcome::invalid_arg("unexpected non-control command")),
-    }
-}
-
-fn apply_topology_command(
-    tx: &volume::kv::WriteTransaction<'_>,
-    meta: &mut RaftMeta,
-    cmd: ControllerCommand,
-) -> ApplyResult {
-    match cmd {
-        ControllerCommand::UpsertAgent { record } => apply_upsert_agent(tx, meta, record, false),
-        ControllerCommand::ClearAgentFence { record } => apply_upsert_agent(tx, meta, record, true),
+        ControllerCommand::InitCa { root } => finish_apply(pki::apply_init_ca(tx, meta, *root))?,
+        ControllerCommand::IssueJoinToken { record, audit } => {
+            finish_apply(pki::apply_issue_join_token(tx, meta, *record, *audit))?
+        }
+        ControllerCommand::RevokeJoinToken { token_id, audit } => {
+            finish_apply(pki::apply_revoke_join_token(tx, meta, token_id, *audit))?
+        }
+        ControllerCommand::EnrollCert {
+            token_id,
+            now_ms,
+            cert_record,
+            audit,
+        } => finish_apply(pki::apply_enroll_cert(
+            tx,
+            meta,
+            token_id,
+            now_ms,
+            *cert_record,
+            *audit,
+        ))?,
+        ControllerCommand::RenewCert {
+            cert_record,
+            source_cert,
+            audit,
+        } => finish_apply(pki::apply_renew_cert(
+            tx,
+            meta,
+            *cert_record,
+            source_cert.map(|src| *src),
+            *audit,
+        ))?,
+        ControllerCommand::RevokeCert(cmd) => finish_apply(pki::apply_revoke_cert(tx, meta, *cmd))?,
+        ControllerCommand::UpsertAgent { record } => {
+            finish_apply(apply_upsert_agent(tx, meta, record, false))?
+        }
+        ControllerCommand::ClearAgentFence { record } => {
+            finish_apply(apply_upsert_agent(tx, meta, record, true))?
+        }
         ControllerCommand::UpsertReplicaGroup { record } => {
-            apply_upsert_replica_group(tx, meta, *record)
+            finish_apply(apply_upsert_replica_group(tx, meta, *record))?
         }
         ControllerCommand::AdminAuditAndState {
             audit,
             agent_state_update,
             group_update,
-        } => apply_admin_audit_and_state(
+        } => finish_apply(apply_admin_audit_and_state(
             tx,
             meta,
             *audit,
             agent_state_update,
             group_update.map(|g| *g),
-        ),
+        ))?,
         ControllerCommand::CommitFailoverUpdate {
             group_update,
             agent_updates,
             audit,
-        } => apply_commit_failover_update(
+        } => finish_apply(apply_commit_failover_update(
             tx,
             meta,
             group_update.map(|g| *g),
             agent_updates,
             audit.map(|a| *a),
-        ),
-        ControllerCommand::RestoreGroupQuorum(cmd) => apply_restore_group_quorum(tx, meta, *cmd),
-        ControllerCommand::AdvanceClusterEpoch(cmd) => apply_advance_cluster_epoch(
+        ))?,
+        ControllerCommand::RestoreGroupQuorum(cmd) => {
+            finish_apply(apply_restore_group_quorum(tx, meta, *cmd))?
+        }
+        ControllerCommand::AdvanceClusterEpoch(cmd) => finish_apply(apply_advance_cluster_epoch(
             tx,
             meta,
             cmd.failed_agents,
             cmd.reason,
             cmd.now_ms,
             cmd.audit,
-        ),
-        ControllerCommand::RecordPromotionAudit(cmd) => apply_record_promotion_audit(
-            tx,
-            meta,
-            cmd.epoch,
-            cmd.promotions,
-            cmd.reported_at_ms,
-            cmd.audit,
-        ),
+        ))?,
+        ControllerCommand::RecordPromotionAudit(cmd) => {
+            finish_apply(apply_record_promotion_audit(
+                tx,
+                meta,
+                cmd.epoch,
+                cmd.promotions,
+                cmd.reported_at_ms,
+                cmd.audit,
+            ))?
+        }
         ControllerCommand::UpdateErasurePolicy { update, audit } => {
-            apply_update_erasure_policy(tx, meta, *update, *audit)
+            finish_apply(apply_update_erasure_policy(tx, meta, *update, *audit))?
         }
         ControllerCommand::UpsertPlacementPolicy { policy, audit } => {
-            apply_upsert_placement_policy(tx, meta, *policy, *audit)
+            finish_apply(apply_upsert_placement_policy(tx, meta, *policy, *audit))?
         }
         ControllerCommand::SetAgentsState { updates, audit } => {
-            apply_set_agents_state(tx, meta, updates, audit.map(|a| *a))
+            finish_apply(apply_set_agents_state(tx, meta, updates, audit.map(|a| *a)))?
         }
-        _ => Err(ApplyRejection::invalid_arg("unexpected non-topology command").into()),
+        cmd @ (ControllerCommand::TablePublication { .. }
+        | ControllerCommand::CreateTable { .. }
+        | ControllerCommand::UpdateTableSchema { .. }
+        | ControllerCommand::CompleteTableSchemaPublication { .. }
+        | ControllerCommand::DeleteTable { .. }
+        | ControllerCommand::CreatePlatformTable { .. }
+        | ControllerCommand::ReservePlatformTableIds { .. }
+        | ControllerCommand::BeginTableSplit { .. }
+        | ControllerCommand::SealTableSplit { .. }
+        | ControllerCommand::AbortTableSplit { .. }
+        | ControllerCommand::CompleteTableSplit { .. }
+        | ControllerCommand::FlipPartitionDirectory { .. }
+        | ControllerCommand::CreateGenerationTable(_)
+        | ControllerCommand::DropBoundRagGeneration { .. }
+        | ControllerCommand::SwapTableGeneration { .. }
+        | ControllerCommand::DropGenerationTable { .. }) => {
+            finish_apply(apply_tables_command(tx, meta, cmd))?
+        }
+        cmd @ (ControllerCommand::RecordOutboxEvent { .. }
+        | ControllerCommand::PinHookBatch { .. }
+        | ControllerCommand::SetOutboxDispatchCursor { .. }
+        | ControllerCommand::UpsertHook { .. }
+        | ControllerCommand::DeleteHook { .. }
+        | ControllerCommand::CompleteHookTarget { .. }
+        | ControllerCommand::UpsertHookDlq { .. }
+        | ControllerCommand::RemoveHookDlq { .. }
+        | ControllerCommand::UpsertTenantQuota { .. }
+        | ControllerCommand::UpsertIlmPolicy { .. }
+        | ControllerCommand::UpsertSnapshotSchedule { .. }
+        | ControllerCommand::UpdateFeatureGate { .. }
+        | ControllerCommand::UpsertExternalAuth { .. }
+        | ControllerCommand::RotateScimToken(_)
+        | ControllerCommand::SetScrubIops { .. }
+        | ControllerCommand::SetRebalanceThrottle { .. }) => {
+            finish_apply(apply_ops_command(tx, meta, cmd, ctx))?
+        }
+        ControllerCommand::UpsertShieldPolicy {
+            expected_policy_revision,
+            policy,
+            audit,
+        } => finish_apply(shield::apply_upsert_shield_policy(
+            tx,
+            meta,
+            expected_policy_revision,
+            *policy,
+            *audit,
+        ))?,
+        ControllerCommand::SealWormSnapshot { lock, audit } => {
+            finish_apply(shield::apply_seal_worm_snapshot(tx, meta, *lock, *audit))?
+        }
+        ControllerCommand::DeleteWormSnapshot {
+            lock_id,
+            now_ms,
+            audit,
+        } => finish_apply(shield::apply_delete_worm_snapshot(
+            tx, meta, lock_id, now_ms, *audit,
+        ))?,
+        ControllerCommand::RestoreWormSnapshot(cmd) => {
+            finish_apply(shield::apply_restore_worm_snapshot(tx, meta, *cmd))?
+        }
+        ControllerCommand::QuarantinePrincipal { record, audit } => finish_apply(
+            shield::apply_quarantine_principal(tx, meta, *record, *audit),
+        )?,
+        ControllerCommand::UnquarantinePrincipal {
+            principal_id,
+            now_ms,
+            audit,
+        } => finish_apply(shield::apply_unquarantine_principal(
+            tx,
+            meta,
+            principal_id,
+            now_ms,
+            *audit,
+        ))?,
+    };
+    if matches!(outcome, ApplyOutcome::Rejected { .. }) {
+        *meta = saved_meta;
+        return Ok((outcome, SnapshotDelta::default()));
     }
+    Ok((outcome, delta))
 }

@@ -7,7 +7,7 @@ use crate::store::{
         PrincipalQuarantinedPayload, PrincipalUnquarantinedPayload, ShieldPolicyUpdatedPayload,
         WormExpiredPayload, WormRestoredPayload, WormSealedPayload, encode_event_data,
     },
-    commands::{ApplyOutcome, ControllerCommand, RaftMeta},
+    commands::{ApplyOutcome, RaftMeta},
     snapshot::{SecuritySnapshotDelta, SnapshotDelta},
 };
 use contracts::{
@@ -80,39 +80,7 @@ pub(super) fn increment_suspected_alerts_in_tx(
     Ok(())
 }
 
-pub(super) fn apply_shield_command(
-    tx: &volume::kv::WriteTransaction<'_>,
-    meta: &mut RaftMeta,
-    cmd: ControllerCommand,
-) -> ApplyResult {
-    match cmd {
-        ControllerCommand::UpsertShieldPolicy {
-            expected_policy_revision,
-            policy,
-            audit,
-        } => apply_upsert_shield_policy(tx, meta, expected_policy_revision, *policy, *audit),
-        ControllerCommand::SealWormSnapshot { lock, audit } => {
-            apply_seal_worm_snapshot(tx, meta, *lock, *audit)
-        }
-        ControllerCommand::DeleteWormSnapshot {
-            lock_id,
-            now_ms,
-            audit,
-        } => apply_delete_worm_snapshot(tx, meta, lock_id, now_ms, *audit),
-        ControllerCommand::RestoreWormSnapshot(cmd) => apply_restore_worm_snapshot(tx, meta, *cmd),
-        ControllerCommand::QuarantinePrincipal { record, audit } => {
-            apply_quarantine_principal(tx, meta, *record, *audit)
-        }
-        ControllerCommand::UnquarantinePrincipal {
-            principal_id,
-            now_ms,
-            audit,
-        } => apply_unquarantine_principal(tx, meta, principal_id, now_ms, *audit),
-        _ => Err(ApplyRejection::invalid_arg("unexpected non-shield command").into()),
-    }
-}
-
-fn apply_upsert_shield_policy(
+pub(super) fn apply_upsert_shield_policy(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     expected_policy_revision: u64,
@@ -162,7 +130,7 @@ fn apply_upsert_shield_policy(
     Ok(applied)
 }
 
-fn apply_seal_worm_snapshot(
+pub(super) fn apply_seal_worm_snapshot(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     lock: WormLockRecord,
@@ -209,7 +177,7 @@ fn apply_seal_worm_snapshot(
     finalize_shield_tx(tx, meta, delta, evt, ts, audit)
 }
 
-fn apply_delete_worm_snapshot(
+pub(super) fn apply_delete_worm_snapshot(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     lock_id: String,
@@ -257,7 +225,7 @@ fn apply_delete_worm_snapshot(
     finalize_shield_tx(tx, meta, delta, evt, now_ms, audit)
 }
 
-fn apply_restore_worm_snapshot(
+pub(super) fn apply_restore_worm_snapshot(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     params: crate::store::commands::RestoreWormSnapshotCmd,
@@ -302,7 +270,7 @@ fn apply_restore_worm_snapshot(
     finalize_shield_tx(tx, meta, SnapshotDelta::default(), evt, now_ms, audit)
 }
 
-fn apply_quarantine_principal(
+pub(super) fn apply_quarantine_principal(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     record: QuarantinedPrincipal,
@@ -340,7 +308,7 @@ fn apply_quarantine_principal(
     finalize_shield_tx(tx, meta, delta, evt, ts, audit)
 }
 
-fn apply_unquarantine_principal(
+pub(super) fn apply_unquarantine_principal(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     principal_id: String,

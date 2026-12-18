@@ -26,7 +26,7 @@ use serde_json::Value;
 use transport::PooledTableClient;
 
 #[derive(Clone, Copy)]
-enum SearchMode {
+pub(crate) enum SearchMode {
     Dense,
     Hybrid,
     MultiVec,
@@ -43,60 +43,6 @@ enum SearchResp {
     Dense(VectorQueryResp),
     Hybrid(HybridQueryResp),
     MultiVec(MultiVectorQueryResp),
-}
-
-/// Handle `X-Amz-Target: GamjaVector_20260101.QueryVectors` using a pre-parsed branch binding.
-pub(crate) fn handle_target_query_vectors_with_branch(
-    body: &Value,
-    branch_ctx: Option<&TableBranchContext>,
-    executor: &dyn PartitionExecutor,
-    vector_backend: &dyn VectorGatewayBackend,
-    admission: &TableAdmissionController,
-) -> Result<Value, DynamoError> {
-    dispatch_search(
-        SearchMode::Dense,
-        body,
-        branch_ctx,
-        executor,
-        vector_backend,
-        admission,
-    )
-}
-
-/// Handle `X-Amz-Target: GamjaVector_20260101.HybridSearch` using a pre-parsed branch binding.
-pub(crate) fn handle_target_hybrid_search_with_branch(
-    body: &Value,
-    branch_ctx: Option<&TableBranchContext>,
-    executor: &dyn PartitionExecutor,
-    vector_backend: &dyn VectorGatewayBackend,
-    admission: &TableAdmissionController,
-) -> Result<Value, DynamoError> {
-    dispatch_search(
-        SearchMode::Hybrid,
-        body,
-        branch_ctx,
-        executor,
-        vector_backend,
-        admission,
-    )
-}
-
-/// Handle `X-Amz-Target: GamjaVector_20260101.MultiVecSearch` using a pre-parsed branch binding.
-pub(crate) fn handle_target_multivec_search_with_branch(
-    body: &Value,
-    branch_ctx: Option<&TableBranchContext>,
-    executor: &dyn PartitionExecutor,
-    vector_backend: &dyn VectorGatewayBackend,
-    admission: &TableAdmissionController,
-) -> Result<Value, DynamoError> {
-    dispatch_search(
-        SearchMode::MultiVec,
-        body,
-        branch_ctx,
-        executor,
-        vector_backend,
-        admission,
-    )
 }
 
 impl SearchReq {
@@ -314,7 +260,7 @@ impl SearchResp {
     }
 }
 
-fn dispatch_search(
+pub(crate) fn dispatch_search(
     mode: SearchMode,
     body: &Value,
     branch_ctx: Option<&TableBranchContext>,
