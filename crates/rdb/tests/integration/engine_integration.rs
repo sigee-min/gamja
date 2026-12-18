@@ -1020,3 +1020,267 @@ async fn on_conflict_honors_explicit_target_and_rejects_unrelated_or_invalid_tar
         ]
     );
 }
+
+#[tokio::test]
+async fn distinct_sum_and_avg_aggregates_2884() {
+    let h = new_harness();
+    let s = RdbSessionContext::default();
+
+    // 1. Exact repro from #2884: integer column with (2, 2, 8, NULL)
+    h.engine
+        .execute_statement(&s, "CREATE TABLE t (id BIGSERIAL PRIMARY KEY, v INT4)", &[])
+        .await
+        .unwrap();
+    h.engine
+        .execute_statement(&s, "INSERT INTO t (v) VALUES (2), (2), (8), (NULL)", &[])
+        .await
+        .unwrap();
+
+    let res = h
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT COUNT(DISTINCT v), SUM(DISTINCT v), AVG(DISTINCT v), SUM(v), AVG(v), \
+             COUNT(*), COUNT(v), MIN(v), MAX(v) FROM t",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(
+        res.rows[0].values,
+        vec![
+            RdbValue::Int8(2),
+            RdbValue::Int8(10),
+            RdbValue::Float8(5.0),
+            RdbValue::Int8(12),
+            RdbValue::Float8(4.0),
+            RdbValue::Int8(4),
+            RdbValue::Int8(3),
+            RdbValue::Int4(2),
+            RdbValue::Int4(8),
+        ]
+    );
+
+    // 2. Repeated values across groups, expression-produced duplicates, mixed aggregates, and HAVING
+    h.engine
+        .execute_statement(
+            &s,
+            "CREATE TABLE grouped_vals (id BIGSERIAL PRIMARY KEY, grp TEXT NOT NULL, v INT4, f FLOAT8)",
+            &[],
+        )
+        .await
+        .unwrap();
+    h.engine
+        .execute_statement(
+            &s,
+            "INSERT INTO grouped_vals (grp, v, f) VALUES
+                ('a', 2, 1.5),
+                ('a', 2, 1.5),
+                ('a', 8, 4.5),
+                ('a', NULL, NULL),
+                ('b', 2, 2.5),
+                ('b', 3, 2.5),
+                ('b', 8, 5.5),
+                ('c', 5, 1.0),
+                ('c', 5, 1.0)",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let per_group = h
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT grp, COUNT(DISTINCT v), SUM(DISTINCT v), AVG(DISTINCT v), SUM(v), AVG(v), \
+             SUM(DISTINCT v / 2), AVG(DISTINCT v / 2), SUM(v / 2), \
+             SUM(DISTINCT f), AVG(DISTINCT f), SUM(f), AVG(f), MIN(f), MAX(f) \
+             FROM grouped_vals GROUP BY grp ORDER BY grp",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(per_group.rows.len(), 3);
+    // Group 'a': v = (2, 2, 8, NULL), v/2 = (1, 1, 4, NULL), f = (1.5, 1.5, 4.5, NULL)
+    assert_eq!(
+        per_group.rows[0].values,
+        vec![
+            RdbValue::Text("a".into()),
+            RdbValue::Int8(2),
+            RdbValue::Int8(10),
+            RdbValue::Float8(5.0),
+            RdbValue::Int8(12),
+            RdbValue::Float8(4.0),
+            RdbValue::Int8(5),
+            RdbValue::Float8(2.5),
+            RdbValue::Int8(6),
+            RdbValue::Float8(6.0),
+            RdbValue::Float8(3.0),
+            RdbValue::Float8(7.5),
+            RdbValue::Float8(2.5),
+            RdbValue::Float8(1.5),
+            RdbValue::Float8(4.5),
+        ]
+    );
+    // Group 'b': v = (2, 3, 8) -> repeated 2 and 8 from group 'a' remain distinct within 'b';
+    // v/2 = (1, 1, 4) produces expression-level duplicate 1.
+    assert_eq!(
+        per_group.rows[1].values,
+        vec![
+            RdbValue::Text("b".into()),
+            RdbValue::Int8(3),
+            RdbValue::Int8(13),
+            RdbValue::Float8(13.0 / 3.0),
+            RdbValue::Int8(13),
+            RdbValue::Float8(13.0 / 3.0),
+            RdbValue::Int8(5),
+            RdbValue::Float8(2.5),
+            RdbValue::Int8(6),
+            RdbValue::Float8(8.0),
+            RdbValue::Float8(4.0),
+            RdbValue::Float8(10.5),
+            RdbValue::Float8(3.5),
+            RdbValue::Float8(2.5),
+            RdbValue::Float8(5.5),
+        ]
+    );
+    // Group 'c': v = (5, 5) -> SUM(v)=10 but SUM(DISTINCT v)=5.
+    assert_eq!(
+        per_group.rows[2].values,
+        vec![
+            RdbValue::Text("c".into()),
+            RdbValue::Int8(1),
+            RdbValue::Int8(5),
+            RdbValue::Float8(5.0),
+            RdbValue::Int8(10),
+            RdbValue::Float8(5.0),
+            RdbValue::Int8(2),
+            RdbValue::Float8(2.0),
+            RdbValue::Int8(4),
+            RdbValue::Float8(1.0),
+            RdbValue::Float8(1.0),
+            RdbValue::Float8(2.0),
+            RdbValue::Float8(1.0),
+            RdbValue::Float8(1.0),
+            RdbValue::Float8(1.0),
+        ]
+    );
+
+    // HAVING predicate using SUM(DISTINCT ...) and AVG(DISTINCT ...)
+    // Group 'c' has SUM(v) = 10, so only distinct-aware HAVING excludes 'c' while keeping 'a'.
+    let having_sum = h
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT grp, SUM(DISTINCT v), AVG(DISTINCT v) FROM grouped_vals \
+             GROUP BY grp HAVING SUM(DISTINCT v) = 10 AND AVG(DISTINCT v) > 4.5",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(having_sum.rows.len(), 1);
+    assert_eq!(
+        having_sum.rows[0].values,
+        vec![
+            RdbValue::Text("a".into()),
+            RdbValue::Int8(10),
+            RdbValue::Float8(5.0),
+        ]
+    );
+
+    // SELECT DISTINCT on output rows remains independent of aggregate DISTINCT.
+    let outer_distinct = h
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT DISTINCT SUM(DISTINCT v / 2) AS s, AVG(DISTINCT v / 2) AS a \
+             FROM grouped_vals GROUP BY grp ORDER BY s",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(outer_distinct.rows.len(), 2);
+    assert_eq!(
+        outer_distinct.rows[0].values,
+        vec![RdbValue::Int8(2), RdbValue::Float8(2.0)]
+    );
+    assert_eq!(
+        outer_distinct.rows[1].values,
+        vec![RdbValue::Int8(5), RdbValue::Float8(2.5)]
+    );
+
+    // 3. NULL-only ungrouped input
+    h.engine
+        .execute_statement(
+            &s,
+            "CREATE TABLE null_only (id BIGSERIAL PRIMARY KEY, v INT4)",
+            &[],
+        )
+        .await
+        .unwrap();
+    h.engine
+        .execute_statement(&s, "INSERT INTO null_only (v) VALUES (NULL), (NULL)", &[])
+        .await
+        .unwrap();
+    let null_res = h
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT COUNT(*), COUNT(v), COUNT(DISTINCT v), SUM(v), SUM(DISTINCT v), \
+             AVG(v), AVG(DISTINCT v), MIN(v), MAX(v) FROM null_only",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(null_res.rows.len(), 1);
+    assert_eq!(
+        null_res.rows[0].values,
+        vec![
+            RdbValue::Int8(2),
+            RdbValue::Int8(0),
+            RdbValue::Int8(0),
+            RdbValue::Null,
+            RdbValue::Null,
+            RdbValue::Null,
+            RdbValue::Null,
+            RdbValue::Null,
+            RdbValue::Null,
+        ]
+    );
+
+    // 4. Empty ungrouped table
+    h.engine
+        .execute_statement(
+            &s,
+            "CREATE TABLE empty_vals (id BIGSERIAL PRIMARY KEY, v INT4)",
+            &[],
+        )
+        .await
+        .unwrap();
+    let empty_res = h
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT COUNT(*), COUNT(v), COUNT(DISTINCT v), SUM(v), SUM(DISTINCT v), \
+             AVG(v), AVG(DISTINCT v), MIN(v), MAX(v) FROM empty_vals",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_res.rows.len(), 1);
+    assert_eq!(
+        empty_res.rows[0].values,
+        vec![
+            RdbValue::Int8(0),
+            RdbValue::Int8(0),
+            RdbValue::Int8(0),
+            RdbValue::Null,
+            RdbValue::Null,
+            RdbValue::Null,
+            RdbValue::Null,
+            RdbValue::Null,
+            RdbValue::Null,
+        ]
+    );
+}

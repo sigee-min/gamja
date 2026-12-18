@@ -162,7 +162,8 @@ fn eval_agg_expr(
     } = expr
     {
         let mut for_each_non_null =
-            |on_val: &mut dyn FnMut(RdbValue) -> RdbResult<()>| -> RdbResult<()> {
+            |dedup: bool, on_val: &mut dyn FnMut(RdbValue) -> RdbResult<()>| -> RdbResult<()> {
+                let mut seen: Option<Vec<RdbValue>> = dedup.then(Vec::new);
                 for row in group_rows {
                     session.check_timeout()?;
                     let erow = EvalRow {
@@ -176,9 +177,16 @@ fn eval_agg_expr(
                         outbox,
                     };
                     let v = eval_expr(&args[0], &erow, &mut ctx)?;
-                    if !v.is_null() {
-                        on_val(v)?;
+                    if v.is_null() {
+                        continue;
                     }
+                    if let Some(seen) = seen.as_mut() {
+                        if seen.contains(&v) {
+                            continue;
+                        }
+                        seen.push(v.clone());
+                    }
+                    on_val(v)?;
                 }
                 Ok(())
             };
@@ -187,15 +195,9 @@ fn eval_agg_expr(
                 if *star {
                     return Ok(RdbValue::Int8(group_rows.len() as i64));
                 }
-                let mut seen: Vec<RdbValue> = Vec::new();
                 let mut cnt = 0i64;
-                for_each_non_null(&mut |v| {
-                    if !*distinct || !seen.contains(&v) {
-                        if *distinct {
-                            seen.push(v);
-                        }
-                        cnt += 1;
-                    }
+                for_each_non_null(*distinct, &mut |_| {
+                    cnt += 1;
                     Ok(())
                 })?;
                 return Ok(RdbValue::Int8(cnt));
@@ -205,7 +207,7 @@ fn eval_agg_expr(
                 let mut sum_i = 0i64;
                 let mut all_int = true;
                 let mut cnt = 0u64;
-                for_each_non_null(&mut |v| {
+                for_each_non_null(*distinct, &mut |v| {
                     cnt += 1;
                     if all_int
                         && matches!(v, RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_))
@@ -236,7 +238,7 @@ fn eval_agg_expr(
             "min" | "max" => {
                 let is_max = name.eq_ignore_ascii_case("max");
                 let mut best: Option<RdbValue> = None;
-                for_each_non_null(&mut |v| {
+                for_each_non_null(false, &mut |v| {
                     best = match best.take() {
                         None => Some(v),
                         Some(cur) => {
