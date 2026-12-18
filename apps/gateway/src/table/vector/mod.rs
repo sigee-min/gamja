@@ -6,7 +6,4 @@ pub(crate) mod pipeline;
 pub(crate) mod pushdown;
 
 pub use http::{VectorGatewayBackend, handle_target_compact_vectors};
-pub(crate) use pipeline::{
-    handle_target_hybrid_search_with_branch, handle_target_multivec_search_with_branch,
-    handle_target_query_vectors_with_branch,
-};
+pub(crate) use pipeline::{SearchMode, dispatch_search};

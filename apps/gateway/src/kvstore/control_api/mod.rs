@@ -103,6 +103,13 @@ pub(crate) enum ControlAuthError {
     Backend(String),
 }
 
+/// Unified control-plane operation error across native JSON and ElastiCache wire adapters.
+pub(crate) enum ControlOpError {
+    Auth(ControlAuthError),
+    Store(model::Error),
+    WorkerFailed,
+}
+
 /// Shared stateless HTTP/2 + mTLS control-plane application.
 pub struct ControlApiApp {
     pub(crate) store: Arc<KvstoreControlStore>,
@@ -430,6 +437,38 @@ impl ControlApiApp {
                 }
             }
         }
+    }
+
+    /// Authorize `action` on `arn:gamja:kvstore:<region>:<ns>:cluster:<cluster_id>` and execute
+    /// `op` against the control store under `cp_permit`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn authorize_and_run<T, F>(
+        self: &Arc<Self>,
+        caller: ControlCaller,
+        action: &str,
+        cluster_id: &str,
+        transport: FrontDoorTransport,
+        freshness: VerificationFreshness,
+        cp_permit: PlanePermit,
+        op: F,
+    ) -> std::result::Result<T, ControlOpError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<KvstoreControlStore>, String) -> model::Result<T> + Send + 'static,
+    {
+        let ns = caller.namespace().to_owned();
+        let arn =
+            contracts::authz::Arn::kvstore_cluster(&self.region, &ns, cluster_id).to_gamja_arn();
+        let cp_permit = self
+            .authorize(caller, action, arn, transport, freshness, cp_permit)
+            .await
+            .map_err(ControlOpError::Auth)?;
+        let store = Arc::clone(&self.store);
+        let (res, _cp_permit) = self
+            .run_control_store(cp_permit, move || op(store, ns))
+            .await
+            .map_err(|_| ControlOpError::WorkerFailed)?;
+        res.map_err(ControlOpError::Store)
     }
 }
 

@@ -28,8 +28,9 @@ use crate::{
     failover,
     ops_api::{
         self, OPS_ADMIN_ROLES, OPS_CONSOLE_ONLY_ROLES, OPS_EVENT_INGEST_ROLES, OPS_READ_ROLES,
-        lifecycle, limits, mutations, shield,
+        lifecycle, mutations,
     },
+    ops_telemetry,
     planes::EphemeralControlPlane,
     store::PeerCertCheck,
     svc::{autopilot, ops as ops_svc, shield::ShieldService},
@@ -59,7 +60,10 @@ use transport::{
     ControllerHandler, ControllerHttpRequest, ControllerHttpResponse, DeleteWormRequest,
     QuarantineRequest, RestoreWormRequest, SealWormRequest, SplitPartitionRequest,
     UnquarantineRequest,
-    control::{PlacementPolicyGetRequest, PromotionAuditRequest, TreePositionRequest},
+    control::{
+        PlacementPolicyGetRequest, PromotionAuditRequest, TelemetryQueryRequest,
+        TreePositionRequest, UpgradeTargetRequest,
+    },
 };
 
 const ADMIN_ROLES: &[PeerRole] = &[PeerRole::Controller, PeerRole::Console, PeerRole::CliAdmin];
@@ -379,7 +383,18 @@ impl Dispatch {
         Req: DeserializeOwned + Send + 'static,
         F: FnOnce(&ShieldService<'_>, Req) -> ControllerHttpResponse + Send + 'static,
     {
-        shield::dispatch_admin_command(&self.state.consensus, self.req, label, validate, op).await
+        let c = Arc::clone(&self.state.consensus);
+        dispatch_with_roles(self.req, OPS_ADMIN_ROLES, label, move |peer, body: Req| {
+            if let Err(err) = validate(&body) {
+                return error_response(err);
+            }
+            if let Err(err) = c.require_leader() {
+                return propose_error_response(err);
+            }
+            let svc = ShieldService::new(&c, peer.node_id, peer.role);
+            op(&svc, body)
+        })
+        .await
     }
 
     async fn run(self, route: ControllerRoute) -> ControllerHttpResponse {
@@ -825,7 +840,20 @@ impl Dispatch {
             R::HooksTest => lifecycle::handle_test_hook(&self.state.consensus, self.req).await,
 
             // Ops diagnostics, policies & auth (17)
-            R::OpsTelemetry => limits::handle_telemetry(&self.state.consensus, self.req).await,
+            R::OpsTelemetry => {
+                if let Err(resp) = require_roles(self.req.peer_principal(), OPS_READ_ROLES) {
+                    return resp;
+                }
+                let body: TelemetryQueryRequest =
+                    match transport::http_json::parse_optional_json_body(&self.req.body) {
+                        Ok(v) => v,
+                        Err(err) => return error_response(err),
+                    };
+                self.ops_read(OPS_READ_ROLES, move |c| {
+                    json_result(ops_telemetry::build_cluster_telemetry(c, body.window))
+                })
+                .await
+            }
             R::OpsDoctor => {
                 self.ops_read_blocking(OPS_ADMIN_ROLES, "doctor worker failed", |c| {
                     json_result(ops_svc::build_doctor_report(c))
@@ -844,9 +872,38 @@ impl Dispatch {
                 })
                 .await
             }
-            R::OpsUpgradePlan => limits::handle_upgrade_plan(&self.state.consensus, self.req).await,
+            R::OpsUpgradePlan => {
+                if let Err(resp) = require_roles(self.req.peer_principal(), OPS_ADMIN_ROLES) {
+                    return resp;
+                }
+                let body: UpgradeTargetRequest =
+                    match transport::http_json::parse_json_body(&self.req.body) {
+                        Ok(v) => v,
+                        Err(err) => return error_response(err),
+                    };
+                if let Err(err) = body.validate() {
+                    return error_response(err);
+                }
+                self.ops_read(OPS_ADMIN_ROLES, move |c| {
+                    json_result(ops_svc::build_upgrade_plan(c, &body.target_version))
+                })
+                .await
+            }
             R::OpsUpgradeVerify => {
-                limits::handle_upgrade_verify(&self.state.consensus, self.req).await
+                self.write(
+                    OPS_ADMIN_ROLES,
+                    "upgrade verify worker failed",
+                    |c, peer, body: UpgradeTargetRequest| {
+                        if let Err(err) = body.validate() {
+                            return error_response(err);
+                        }
+                        match ops_svc::verify_and_activate_upgrade(c, &peer, &body.target_version) {
+                            Ok(report) => ok_json(&report),
+                            Err(err) => propose_error_response(err),
+                        }
+                    },
+                )
+                .await
             }
             R::OpsRuntimeLimits => {
                 self.ops_read(OPS_READ_ROLES, |c| ok_json(&c.store().runtime_limits()))
@@ -925,31 +982,37 @@ impl Dispatch {
 
             // Ops shield (7)
             R::OpsShieldStatus => {
-                shield::handle_shield_status(&self.state.consensus, self.req).await
+                let peer = match require_roles(self.req.peer_principal(), OPS_READ_ROLES) {
+                    Ok(p) => p.clone(),
+                    Err(resp) => return resp,
+                };
+                let c = Arc::clone(&self.state.consensus);
+                run_blocking("shield status worker failed", move || {
+                    json_result(ShieldService::new(&c, peer.node_id, peer.role).status())
+                })
+                .await
             }
             R::OpsShieldPolicy => {
                 self.shield(
                     "shield policy worker failed",
-                    shield::no_pre_validation,
-                    |s, b: ShieldPolicyUpdate| shield::map_shield_result(s.update_policy(b)),
+                    |_| Ok(()),
+                    |s, b: ShieldPolicyUpdate| json_result(s.update_policy(b)),
                 )
                 .await
             }
             R::OpsShieldWormSeal => {
                 self.shield(
                     "shield worm seal worker failed",
-                    shield::no_pre_validation,
-                    |s, b: SealWormRequest| shield::map_shield_result(s.seal_worm_snapshot(&b)),
+                    |_| Ok(()),
+                    |s, b: SealWormRequest| json_result(s.seal_worm_snapshot(&b)),
                 )
                 .await
             }
             R::OpsShieldWormRestore => {
                 self.shield(
                     "shield worm restore worker failed",
-                    shield::no_pre_validation,
-                    |s, b: RestoreWormRequest| {
-                        shield::map_shield_result(s.restore_worm_snapshot(&b))
-                    },
+                    |_| Ok(()),
+                    |s, b: RestoreWormRequest| json_result(s.restore_worm_snapshot(&b)),
                 )
                 .await
             }
@@ -959,7 +1022,10 @@ impl Dispatch {
                     DeleteWormRequest::validate,
                     |s, b: DeleteWormRequest| match s.delete_worm_lock(&b.lock_id) {
                         Ok(lock) => ok_json(&lock),
-                        Err(err) => shield::map_delete_worm_error(err),
+                        Err(model::Error::Unauthorized) => {
+                            error_json(403, "WORM lock is immutable before retain_until_ms")
+                        }
+                        Err(err) => error_response(err),
                     },
                 )
                 .await
@@ -967,8 +1033,8 @@ impl Dispatch {
             R::OpsShieldQuarantine => {
                 self.shield(
                     "shield quarantine worker failed",
-                    shield::no_pre_validation,
-                    |s, b: QuarantineRequest| shield::map_shield_result(s.quarantine_principal(&b)),
+                    |_| Ok(()),
+                    |s, b: QuarantineRequest| json_result(s.quarantine_principal(&b)),
                 )
                 .await
             }
@@ -977,7 +1043,7 @@ impl Dispatch {
                     "shield unquarantine worker failed",
                     UnquarantineRequest::validate,
                     |s, b: UnquarantineRequest| {
-                        shield::map_shield_result(s.unquarantine_principal(&b.principal_id))
+                        json_result(s.unquarantine_principal(&b.principal_id))
                     },
                 )
                 .await

@@ -4,7 +4,7 @@
 //! authorizing canonical `kvstore:*` IAM actions and formatting wire ARNs via `Arn::to_aws_arn()`.
 
 use super::{
-    ControlApiApp, ControlAuthError, ControlHttpRequest,
+    ControlApiApp, ControlAuthError, ControlHttpRequest, ControlOpError,
     elasticache_wire::{
         ElastiCacheErr, ElastiCacheOp, OpResult, error_response, negotiate_wire_format,
         ok_response, parse_request,
@@ -74,6 +74,7 @@ async fn execute_op(
     freshness: VerificationFreshness,
     cp_permit: PlanePermit,
 ) -> std::result::Result<(&'static str, OpResult), ElastiCacheErr> {
+    let default_tls = app.default_tls_enabled;
     match op {
         ElastiCacheOp::CreateCacheCluster {
             cluster_id,
@@ -83,28 +84,28 @@ async fn execute_op(
             tags,
         } => {
             validate_cluster_id(&cluster_id).map_err(map_store_err)?;
-            let arn = Arn::kvstore_cluster(&app.region, ns, &cluster_id).to_gamja_arn();
-            let cp_permit = app
-                .authorize(
+            let id_ref = cluster_id.clone();
+            let rec = app
+                .authorize_and_run(
                     caller,
                     kvstore_actions::CREATE_CLUSTER,
-                    arn,
+                    &id_ref,
                     transport,
                     freshness,
                     cp_permit,
+                    move |store, namespace| {
+                        validate_public_port(port, store.endpoint_port())?;
+                        store.create_cluster(CreateClusterInput {
+                            namespace,
+                            cluster_id,
+                            engine,
+                            tls_enabled: tls_enabled.unwrap_or(default_tls),
+                            tags,
+                        })
+                    },
                 )
                 .await
-                .map_err(map_auth_err)?;
-            validate_public_port(port, app.store.endpoint_port())?;
-            let input = CreateClusterInput {
-                namespace: ns.to_owned(),
-                cluster_id,
-                engine,
-                tls_enabled: tls_enabled.unwrap_or(app.default_tls_enabled),
-                tags,
-            };
-            let store = Arc::clone(&app.store);
-            let rec = run_blocking(app, cp_permit, move || store.create_cluster(input)).await?;
+                .map_err(map_op_err)?;
             Ok(("CreateCacheCluster", OpResult::SingleCluster(rec)))
         }
         ElastiCacheOp::DescribeCacheClusters {
@@ -115,33 +116,27 @@ async fn execute_op(
             if max_records.is_some_and(|n| !(1..=MAX_LIST_CLUSTERS_LIMIT).contains(&n)) {
                 return Err(ElastiCacheErr::invalid_param("MaxRecords must be 1..=100"));
             }
-            if let Some(ref id) = cluster_id {
+            if let Some(id) = cluster_id {
                 if marker.is_some() {
                     return Err(ElastiCacheErr::invalid_param(
                         "Marker cannot be used with CacheClusterId",
                     ));
                 }
-                validate_cluster_id(id).map_err(map_store_err)?;
-                let arn = Arn::kvstore_cluster(&app.region, ns, id).to_gamja_arn();
-                let cp_permit = app
-                    .authorize(
+                validate_cluster_id(&id).map_err(map_store_err)?;
+                let id_ref = id.clone();
+                let rec = app
+                    .authorize_and_run(
                         caller,
                         kvstore_actions::DESCRIBE_CLUSTERS,
-                        arn,
+                        &id_ref,
                         transport,
                         freshness,
                         cp_permit,
+                        move |store, ns| store.get_cluster(&ns, &id),
                     )
                     .await
-                    .map_err(map_auth_err)?;
-                let store = Arc::clone(&app.store);
-                let ns_owned = ns.to_owned();
-                let id_owned = id.clone();
-                let rec = run_blocking(app, cp_permit, move || {
-                    store.get_cluster(&ns_owned, &id_owned)
-                })
-                .await?
-                .ok_or_else(|| ElastiCacheErr::not_found("CacheCluster not found"))?;
+                    .map_err(map_op_err)?
+                    .ok_or_else(|| ElastiCacheErr::not_found("CacheCluster not found"))?;
                 Ok((
                     "DescribeCacheClusters",
                     OpResult::ClusterList(ClusterPage {
@@ -150,47 +145,36 @@ async fn execute_op(
                     }),
                 ))
             } else {
-                let arn = Arn::kvstore_cluster(&app.region, ns, "*").to_gamja_arn();
-                let cp_permit = app
-                    .authorize(
+                let list = app
+                    .authorize_and_run(
                         caller,
                         kvstore_actions::DESCRIBE_CLUSTERS,
-                        arn,
+                        "*",
                         transport,
                         freshness,
                         cp_permit,
+                        move |store, ns| store.list_clusters(&ns, max_records, marker.as_deref()),
                     )
                     .await
-                    .map_err(map_auth_err)?;
-                let store = Arc::clone(&app.store);
-                let ns_owned = ns.to_owned();
-                let list = run_blocking(app, cp_permit, move || {
-                    store.list_clusters(&ns_owned, max_records, marker.as_deref())
-                })
-                .await?;
+                    .map_err(map_op_err)?;
                 Ok(("DescribeCacheClusters", OpResult::ClusterList(list)))
             }
         }
         ElastiCacheOp::DeleteCacheCluster { cluster_id } => {
             validate_cluster_id(&cluster_id).map_err(map_store_err)?;
-            let arn = Arn::kvstore_cluster(&app.region, ns, &cluster_id).to_gamja_arn();
-            let cp_permit = app
-                .authorize(
+            let id_ref = cluster_id.clone();
+            let rec = app
+                .authorize_and_run(
                     caller,
                     kvstore_actions::DELETE_CLUSTER,
-                    arn,
+                    &id_ref,
                     transport,
                     freshness,
                     cp_permit,
+                    move |store, ns| store.delete_cluster(&ns, &cluster_id),
                 )
                 .await
-                .map_err(map_auth_err)?;
-            let store = Arc::clone(&app.store);
-            let ns_owned = ns.to_owned();
-            let rec = run_blocking(app, cp_permit, move || {
-                store.delete_cluster(&ns_owned, &cluster_id)
-            })
-            .await?;
+                .map_err(map_op_err)?;
             Ok(("DeleteCacheCluster", OpResult::SingleCluster(rec)))
         }
         ElastiCacheOp::ModifyCacheCluster {
@@ -199,27 +183,27 @@ async fn execute_op(
             tls_enabled,
         } => {
             validate_cluster_id(&cluster_id).map_err(map_store_err)?;
-            let arn = Arn::kvstore_cluster(&app.region, ns, &cluster_id).to_gamja_arn();
-            let cp_permit = app
-                .authorize(
+            let id_ref = cluster_id.clone();
+            let rec = app
+                .authorize_and_run(
                     caller,
                     kvstore_actions::MODIFY_CLUSTER,
-                    arn,
+                    &id_ref,
                     transport,
                     freshness,
                     cp_permit,
+                    move |store, namespace| {
+                        validate_public_port(port, store.endpoint_port())?;
+                        store.modify_cluster(ModifyClusterInput {
+                            namespace,
+                            cluster_id,
+                            tls_enabled,
+                            tags: None,
+                        })
+                    },
                 )
                 .await
-                .map_err(map_auth_err)?;
-            validate_public_port(port, app.store.endpoint_port())?;
-            let input = ModifyClusterInput {
-                namespace: ns.to_owned(),
-                cluster_id,
-                tls_enabled,
-                tags: None,
-            };
-            let store = Arc::clone(&app.store);
-            let rec = run_blocking(app, cp_permit, move || store.modify_cluster(input)).await?;
+                .map_err(map_op_err)?;
             Ok(("ModifyCacheCluster", OpResult::SingleCluster(rec)))
         }
         ElastiCacheOp::AddTagsToResource {
@@ -227,24 +211,19 @@ async fn execute_op(
             tags,
         } => {
             let cluster_id = resolve_caller_cluster_arn(&app.region, ns, &resource_name)?;
-            let arn = Arn::kvstore_cluster(&app.region, ns, &cluster_id).to_gamja_arn();
-            let cp_permit = app
-                .authorize(
+            let id_ref = cluster_id.clone();
+            let updated = app
+                .authorize_and_run(
                     caller,
                     kvstore_actions::TAG_RESOURCE,
-                    arn,
+                    &id_ref,
                     transport,
                     freshness,
                     cp_permit,
+                    move |store, ns| store.add_tags(&ns, &cluster_id, tags),
                 )
                 .await
-                .map_err(map_auth_err)?;
-            let store = Arc::clone(&app.store);
-            let ns_owned = ns.to_owned();
-            let updated = run_blocking(app, cp_permit, move || {
-                store.add_tags(&ns_owned, &cluster_id, tags)
-            })
-            .await?;
+                .map_err(map_op_err)?;
             Ok(("AddTagsToResource", OpResult::TagList(updated)))
         }
         ElastiCacheOp::RemoveTagsFromResource {
@@ -252,81 +231,60 @@ async fn execute_op(
             tag_keys,
         } => {
             let cluster_id = resolve_caller_cluster_arn(&app.region, ns, &resource_name)?;
-            let arn = Arn::kvstore_cluster(&app.region, ns, &cluster_id).to_gamja_arn();
-            let cp_permit = app
-                .authorize(
+            let id_ref = cluster_id.clone();
+            let updated = app
+                .authorize_and_run(
                     caller,
                     kvstore_actions::UNTAG_RESOURCE,
-                    arn,
+                    &id_ref,
                     transport,
                     freshness,
                     cp_permit,
+                    move |store, ns| store.remove_tags(&ns, &cluster_id, &tag_keys),
                 )
                 .await
-                .map_err(map_auth_err)?;
-            let store = Arc::clone(&app.store);
-            let ns_owned = ns.to_owned();
-            let updated = run_blocking(app, cp_permit, move || {
-                store.remove_tags(&ns_owned, &cluster_id, &tag_keys)
-            })
-            .await?;
+                .map_err(map_op_err)?;
             Ok(("RemoveTagsFromResource", OpResult::TagList(updated)))
         }
         ElastiCacheOp::ListTagsForResource { resource_name } => {
             let cluster_id = resolve_caller_cluster_arn(&app.region, ns, &resource_name)?;
-            let arn = Arn::kvstore_cluster(&app.region, ns, &cluster_id).to_gamja_arn();
-            let cp_permit = app
-                .authorize(
+            let id_ref = cluster_id.clone();
+            let tags = app
+                .authorize_and_run(
                     caller,
                     kvstore_actions::LIST_TAGS,
-                    arn,
+                    &id_ref,
                     transport,
                     freshness,
                     cp_permit,
+                    move |store, ns| store.list_tags(&ns, &cluster_id),
                 )
                 .await
-                .map_err(map_auth_err)?;
-            let store = Arc::clone(&app.store);
-            let ns_owned = ns.to_owned();
-            let tags = run_blocking(app, cp_permit, move || {
-                store.list_tags(&ns_owned, &cluster_id)
-            })
-            .await?;
+                .map_err(map_op_err)?;
             Ok(("ListTagsForResource", OpResult::TagList(tags)))
         }
     }
 }
 
-fn validate_public_port(
-    port: Option<u16>,
-    public_port: u16,
-) -> std::result::Result<(), ElastiCacheErr> {
+fn validate_public_port(port: Option<u16>, public_port: u16) -> model::Result<()> {
     if port.is_some_and(|p| p != public_port) {
-        return Err(ElastiCacheErr::invalid_param(
-            "Port must match the configured shared RESP endpoint",
+        return Err(model::Error::InvalidArgument(
+            "Port must match the configured shared RESP endpoint".into(),
         ));
     }
     Ok(())
 }
 
-async fn run_blocking<T, F>(
-    app: &ControlApiApp,
-    permit: PlanePermit,
-    f: F,
-) -> std::result::Result<T, ElastiCacheErr>
-where
-    T: Send + 'static,
-    F: FnOnce() -> model::Result<T> + Send + 'static,
-{
-    let (res, _permit) = app
-        .run_control_store(permit, f)
-        .await
-        .map_err(|_| ElastiCacheErr {
+fn map_op_err(err: ControlOpError) -> ElastiCacheErr {
+    match err {
+        ControlOpError::Auth(e) => map_auth_err(e),
+        ControlOpError::Store(e) => map_store_err(e),
+        ControlOpError::WorkerFailed => ElastiCacheErr {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             code: "InternalFailure",
             message: "control store worker failed".into(),
-        })?;
-    res.map_err(map_store_err)
+        },
+    }
 }
 
 /// Validate a `ResourceName` ARN (`arn:aws:elasticache:...` or `arn:gamja:kvstore:...`) and

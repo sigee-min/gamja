@@ -61,6 +61,20 @@ impl LiveTableBackend {
             ),
         }
     }
+
+    fn reject_platform_table(table_name: &str) -> DynamoError {
+        DynamoError::access_denied(format!(
+            "access to platform-managed table '{table_name}' is forbidden"
+        ))
+    }
+
+    fn refresh_table_caches(&self, schema: &TableSchema, directory: &PartitionDirectorySnapshot) {
+        self.schema_refresh.invalidate(&schema.name);
+        self.pooled.invalidate_schema_by_name(&schema.name);
+        self.pooled.invalidate_table(schema.id);
+        let _ = self.pooled.put_cached_schema(schema.clone());
+        let _ = self.pooled.put_cached_directory(directory.clone());
+    }
 }
 
 impl TableControlPlane for LiveTableBackend {
@@ -94,11 +108,7 @@ impl TableControlPlane for LiveTableBackend {
                 directory: existing.directory,
             }
         };
-        self.schema_refresh.invalidate(&reply.schema.name);
-        self.pooled.invalidate_schema_by_name(&reply.schema.name);
-        self.pooled.invalidate_table(reply.schema.id);
-        let _ = self.pooled.put_cached_schema(reply.schema.clone());
-        let _ = self.pooled.put_cached_directory(reply.directory.clone());
+        self.refresh_table_caches(&reply.schema, &reply.directory);
         Ok(reply)
     }
 
@@ -111,10 +121,7 @@ impl TableControlPlane for LiveTableBackend {
         if req.spec.is_platform_managed()
             || contracts::table::is_platform_table_name(&req.spec.name)
         {
-            return Err(DynamoError::access_denied(format!(
-                "access to platform-managed table '{}' is forbidden",
-                req.spec.name
-            )));
+            return Err(Self::reject_platform_table(&req.spec.name));
         }
         let reply = if let Some(ctrl) = &self.controller {
             let reply = ctrl
@@ -136,11 +143,7 @@ impl TableControlPlane for LiveTableBackend {
                 .map_err(DynamoErrorMapper::from_model_error)?;
             CreateTableReply { schema, directory }
         };
-        self.schema_refresh.invalidate(&reply.schema.name);
-        self.pooled.invalidate_schema_by_name(&reply.schema.name);
-        self.pooled.invalidate_table(reply.schema.id);
-        let _ = self.pooled.put_cached_schema(reply.schema.clone());
-        let _ = self.pooled.put_cached_directory(reply.directory.clone());
+        self.refresh_table_caches(&reply.schema, &reply.directory);
         Ok(reply)
     }
 
@@ -149,9 +152,7 @@ impl TableControlPlane for LiveTableBackend {
         table_name: &str,
     ) -> std::result::Result<DescribeTableReply, DynamoError> {
         if contracts::table::is_platform_table_name(table_name) {
-            return Err(DynamoError::access_denied(format!(
-                "access to platform-managed table '{table_name}' is forbidden"
-            )));
+            return Err(Self::reject_platform_table(table_name));
         }
         let reply = if let Some(ctrl) = &self.controller {
             ctrl.describe_table(&DescribeTableRequest::by_name(table_name))
@@ -173,9 +174,7 @@ impl TableControlPlane for LiveTableBackend {
             }
         };
         if reply.schema.is_platform_managed() {
-            return Err(DynamoError::access_denied(format!(
-                "access to platform-managed table '{table_name}' is forbidden"
-            )));
+            return Err(Self::reject_platform_table(table_name));
         }
         let _ = self.pooled.ensure_directory_topology(&reply.directory);
         let _ = self.pooled.put_cached_schema(reply.schema.clone());
@@ -230,9 +229,7 @@ impl TableControlPlane for LiveTableBackend {
 
     fn delete_table(&self, table_name: &str) -> std::result::Result<DeleteTableReply, DynamoError> {
         if contracts::table::is_platform_table_name(table_name) {
-            return Err(DynamoError::access_denied(format!(
-                "access to platform-managed table '{table_name}' is forbidden"
-            )));
+            return Err(Self::reject_platform_table(table_name));
         }
         let reply = if let Some(ctrl) = &self.controller {
             ctrl.delete_table(&DeleteTableRequest::by_name(table_name))
@@ -245,9 +242,7 @@ impl TableControlPlane for LiveTableBackend {
                 .refresh_schema_by_name(&parsed)
                 .map_err(DynamoErrorMapper::from_model_error)?;
             if schema.is_platform_managed() {
-                return Err(DynamoError::access_denied(format!(
-                    "access to platform-managed table '{table_name}' is forbidden"
-                )));
+                return Err(Self::reject_platform_table(table_name));
             }
             let client = self
                 .pool
@@ -278,9 +273,7 @@ impl PartitionExecutor for LiveTableBackend {
         table_name: &str,
     ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
         if contracts::table::is_platform_table_name(table_name) {
-            return Err(DynamoError::access_denied(format!(
-                "access to platform-managed table '{table_name}' is forbidden"
-            )));
+            return Err(Self::reject_platform_table(table_name));
         }
         let parsed =
             TableName::parse(table_name).map_err(|e| DynamoError::validation(e.to_string()))?;
@@ -332,9 +325,7 @@ impl PartitionExecutor for LiveTableBackend {
             }
         };
         if schema.is_platform_managed() {
-            return Err(DynamoError::access_denied(format!(
-                "access to platform-managed table '{table_name}' is forbidden"
-            )));
+            return Err(Self::reject_platform_table(table_name));
         }
         Ok(schema)
     }

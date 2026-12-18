@@ -22,6 +22,17 @@ enum PinnedTarget {
     Absent,
 }
 
+impl PinnedTarget {
+    fn resolve(&self, table_name: &str) -> Result<Arc<TableSchema>, DynamoError> {
+        match self {
+            Self::Present(schema) => Ok(Arc::clone(schema)),
+            Self::Absent => Err(DynamoError::not_found(format!(
+                "table '{table_name}' not found"
+            ))),
+        }
+    }
+}
+
 struct PinnedEntry {
     target: PinnedTarget,
     authz_locked: bool,
@@ -60,36 +71,38 @@ impl PinnedSchemaExecutor {
             .collect()
     }
 
-    fn apply_table_fences(
+    fn apply_fences<P>(
         &self,
-        port: Arc<dyn TablePort>,
-    ) -> Result<Arc<dyn TablePort>, DynamoError> {
+        port: P,
+        apply: impl FnOnce(P, &[(TableId, u64)]) -> Option<P>,
+        label: &str,
+    ) -> Result<P, DynamoError> {
         let fences = self.collect_fences();
         if fences.is_empty() {
             return Ok(port);
         }
-        port.with_schema_fences(&fences).ok_or_else(|| {
+        apply(port, &fences).ok_or_else(|| {
             DynamoError::new(
                 DynamoErrorCode::InternalServerError,
-                "table port does not support required schema incarnation fencing",
+                format!("{label} does not support required schema incarnation fencing"),
             )
         })
     }
 
-    fn apply_scan_fences(
-        &self,
-        port: Arc<dyn TableScanPort>,
-    ) -> Result<Arc<dyn TableScanPort>, DynamoError> {
-        let fences = self.collect_fences();
-        if fences.is_empty() {
-            return Ok(port);
+    fn lock_target(&self, table_name: &str, target: PinnedTarget) {
+        let mut pinned = self.pinned.lock();
+        if let Some(entry) = pinned.get_mut(table_name) {
+            entry.target = target;
+            entry.authz_locked = true;
+        } else if pinned.len() < self.max_entries {
+            pinned.insert(
+                table_name.to_owned(),
+                PinnedEntry {
+                    target,
+                    authz_locked: true,
+                },
+            );
         }
-        port.with_schema_fences(&fences).ok_or_else(|| {
-            DynamoError::new(
-                DynamoErrorCode::InternalServerError,
-                "table scan port does not support required schema incarnation fencing",
-            )
-        })
     }
 }
 
@@ -102,22 +115,12 @@ impl PartitionExecutor for PinnedSchemaExecutor {
         table_name: &str,
     ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
         if let Some(entry) = self.pinned.lock().get(table_name) {
-            return match &entry.target {
-                PinnedTarget::Present(schema) => Ok(Arc::clone(schema)),
-                PinnedTarget::Absent => Err(DynamoError::not_found(format!(
-                    "table '{table_name}' not found"
-                ))),
-            };
+            return entry.target.resolve(table_name);
         }
         let schema = self.inner.resolve_schema(table_name)?;
         let mut pinned = self.pinned.lock();
         if let Some(entry) = pinned.get(table_name) {
-            return match &entry.target {
-                PinnedTarget::Present(existing) => Ok(Arc::clone(existing)),
-                PinnedTarget::Absent => Err(DynamoError::not_found(format!(
-                    "table '{table_name}' not found"
-                ))),
-            };
+            return entry.target.resolve(table_name);
         }
         if pinned.len() < self.max_entries {
             pinned.insert(
@@ -175,12 +178,12 @@ impl PartitionExecutor for PinnedSchemaExecutor {
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
         let port = self.inner.port_for_partition(table_id, partition_id)?;
-        self.apply_table_fences(port)
+        self.apply_fences(port, |p, f| p.with_schema_fences(f), "table port")
     }
 
     fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
         let port = self.inner.primary_port()?;
-        self.apply_table_fences(port)
+        self.apply_fences(port, |p, f| p.with_schema_fences(f), "table port")
     }
 
     fn scan_port_for_partition(
@@ -189,12 +192,12 @@ impl PartitionExecutor for PinnedSchemaExecutor {
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
         let port = self.inner.scan_port_for_partition(table_id, partition_id)?;
-        self.apply_scan_fences(port)
+        self.apply_fences(port, |p, f| p.with_schema_fences(f), "table scan port")
     }
 
     fn primary_scan_port(&self) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
         let port = self.inner.primary_scan_port()?;
-        self.apply_scan_fences(port)
+        self.apply_fences(port, |p, f| p.with_schema_fences(f), "table scan port")
     }
 
     fn stream_port_for_partition(
@@ -289,34 +292,10 @@ impl PartitionExecutor for PinnedSchemaExecutor {
     }
 
     fn lock_authz_schema(&self, table_name: &str, schema: Arc<TableSchema>) {
-        let mut pinned = self.pinned.lock();
-        if let Some(entry) = pinned.get_mut(table_name) {
-            entry.target = PinnedTarget::Present(schema);
-            entry.authz_locked = true;
-        } else if pinned.len() < self.max_entries {
-            pinned.insert(
-                table_name.to_owned(),
-                PinnedEntry {
-                    target: PinnedTarget::Present(schema),
-                    authz_locked: true,
-                },
-            );
-        }
+        self.lock_target(table_name, PinnedTarget::Present(schema));
     }
 
     fn lock_authz_absent(&self, table_name: &str) {
-        let mut pinned = self.pinned.lock();
-        if let Some(entry) = pinned.get_mut(table_name) {
-            entry.target = PinnedTarget::Absent;
-            entry.authz_locked = true;
-        } else if pinned.len() < self.max_entries {
-            pinned.insert(
-                table_name.to_owned(),
-                PinnedEntry {
-                    target: PinnedTarget::Absent,
-                    authz_locked: true,
-                },
-            );
-        }
+        self.lock_target(table_name, PinnedTarget::Absent);
     }
 }

@@ -2,16 +2,13 @@
 //! doctor/preflight, quotas, ILM, backup schedules, topology planning, and upgrade gates.
 
 pub(crate) mod lifecycle;
-pub(crate) mod limits;
 pub(crate) mod mutations;
-pub(crate) mod shield;
 
 use crate::{
-    api::{error_response, propose_error_response, require_roles},
+    api::{propose_error_response, require_roles},
     consensus::{ConsensusEngine, ReadConsistency},
 };
 use contracts::controller::PeerRole;
-use pki::PeerPrincipal;
 use std::sync::Arc;
 use transport::{ControllerHttpRequest, ControllerHttpResponse};
 
@@ -62,15 +59,4 @@ pub(super) async fn require_read(
         .await
         .map(|_| ())
         .map_err(propose_error_response)
-}
-
-pub(super) fn authenticate_peer(
-    req: &ControllerHttpRequest,
-    allowed_roles: &[PeerRole],
-) -> Result<PeerPrincipal, ControllerHttpResponse> {
-    let Some(peer) = req.peer_principal() else {
-        return Err(error_response(model::Error::Unauthorized));
-    };
-    require_roles(Some(peer), allowed_roles)?;
-    Ok(peer.clone())
 }

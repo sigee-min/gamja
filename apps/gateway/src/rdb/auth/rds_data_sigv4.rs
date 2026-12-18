@@ -2,7 +2,7 @@
 //! [`gateway_kit::sigv4::GatewaySigV4Authorizer`] (service `"rds-data"`).
 
 use crate::rdb::data_api::{error::DataApiError, secret::SecretLookupCreds};
-use auth::sigv4::{SigV4Error, SigV4ErrorKind, SigV4Request};
+use auth::sigv4::{SigV4ErrorKind, SigV4Request};
 use contracts::iam_actions::secretsmanager as sm_iam;
 use gateway_kit::{
     security::FrontDoorTransport,
@@ -168,67 +168,46 @@ impl RdsDataVerifier {
 
         let request_id = model::log::current_request_id()
             .and_then(|raw| contracts::RequestId::parse_strict(&raw).ok());
-        if let Err(err) = self
-            .inner
-            .authorize_session_with_freshness(
-                &verified,
-                SigV4AuthzInput {
-                    passed_to_service: None,
-                    source_arn: None,
-                    source_account: None,
-                    action: action.to_owned(),
-                    resource_arn: resource_arn.to_owned(),
-                    resource_policy_json: None,
-                    resource_policy_namespace: None,
-                    transport,
-                    deny_message: "caller policy denies requested RDS Data API operation",
-                    request_id,
-                    branch_id: None,
-                },
-                freshness,
-            )
-            .await
-        {
-            return match err {
-                GatewaySigV4Error::AccessDenied(_) => Ok(RdsDataAuthzOutcome::Denied {
-                    principal,
-                    namespace,
-                    error: map_gateway_error(err),
-                }),
-                other => Err(map_gateway_error(other)),
-            };
-        }
-
-        if let Some(sec_arn) = secret_arn
-            && let Err(err) = self
+        let checks = [
+            Some((
+                action,
+                resource_arn,
+                "caller policy denies requested RDS Data API operation",
+            )),
+            secret_arn.map(|sec_arn| {
+                (
+                    sm_iam::GET_SECRET_VALUE,
+                    sec_arn,
+                    "caller policy denies secretsmanager:GetSecretValue for secretArn",
+                )
+            }),
+        ];
+        for (act, arn, deny_message) in checks.into_iter().flatten() {
+            if let Err(err) = self
                 .inner
                 .authorize_session_with_freshness(
                     &verified,
                     SigV4AuthzInput {
-                        passed_to_service: None,
-                        source_arn: None,
-                        source_account: None,
-                        action: sm_iam::GET_SECRET_VALUE.to_owned(),
-                        resource_arn: sec_arn.to_owned(),
-                        resource_policy_json: None,
-                        resource_policy_namespace: None,
+                        action: act.to_owned(),
+                        resource_arn: arn.to_owned(),
                         transport,
-                        deny_message: "caller policy denies secretsmanager:GetSecretValue for secretArn",
+                        deny_message,
                         request_id,
-                        branch_id: None,
+                        ..Default::default()
                     },
                     freshness,
                 )
                 .await
-        {
-            return match err {
-                GatewaySigV4Error::AccessDenied(_) => Ok(RdsDataAuthzOutcome::Denied {
-                    principal,
-                    namespace,
-                    error: map_gateway_error(err),
-                }),
-                other => Err(map_gateway_error(other)),
-            };
+            {
+                return match err {
+                    GatewaySigV4Error::AccessDenied(_) => Ok(RdsDataAuthzOutcome::Denied {
+                        principal,
+                        namespace,
+                        error: map_gateway_error(err),
+                    }),
+                    other => Err(map_gateway_error(other)),
+                };
+            }
         }
 
         let secret_creds = SecretLookupCreds {
@@ -262,7 +241,10 @@ fn map_gateway_error(err: GatewaySigV4Error) -> DataApiError {
             DataApiError::access_denied("security state synchronization is stale")
         }
         GatewaySigV4Error::NoAuthority => DataApiError::access_denied("unknown AWS access key"),
-        GatewaySigV4Error::SigV4(e) => map_sigv4_error(e),
+        GatewaySigV4Error::SigV4(e) => match e.kind {
+            SigV4ErrorKind::InvalidHeader => DataApiError::bad_request(e.message),
+            _ => DataApiError::access_denied(e.message),
+        },
         GatewaySigV4Error::InvalidHeader(msg) => DataApiError::bad_request(msg),
         GatewaySigV4Error::UnknownAccessKey => {
             DataApiError::access_denied("invalid or expired AWS access key")
@@ -281,12 +263,5 @@ fn map_gateway_error(err: GatewaySigV4Error) -> DataApiError {
             );
             DataApiError::internal(AUTHZ_BACKEND_ERROR_MSG)
         }
-    }
-}
-
-fn map_sigv4_error(err: SigV4Error) -> DataApiError {
-    match err.kind {
-        SigV4ErrorKind::InvalidHeader => DataApiError::bad_request(err.message),
-        _ => DataApiError::access_denied(err.message),
     }
 }

@@ -23,8 +23,7 @@ mod typed;
 mod test_seed;
 
 pub use commands::{
-    AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, CommandDomain,
-    ControllerCommand, CreateGenerationTableCmd, DeduplicatedCommand, RaftMeta,
+    AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, ControllerCommand, CreateGenerationTableCmd, DeduplicatedCommand, RaftMeta,
     RecordPromotionAuditCmd, RejectedKind, RenewSourceCert, RestoreGroupQuorumCmd,
     RestoreWormSnapshotCmd, RevokeCertCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
     StoredGenerationTable, TableSchemaPublication, TableSplitOp, TableSplitPhase,
