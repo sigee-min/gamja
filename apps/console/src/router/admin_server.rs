@@ -165,8 +165,10 @@ fn stack_gate<B>(
     {
         return Err(Error::Unauthorized);
     }
-    front_door::CsrfOriginGuard::new(&cfg.public_origin)?
-        .verify_mutation_origin(req.method(), req.headers())?;
+    let origin_guard = front_door::CsrfOriginGuard::new(&cfg.public_origin)?;
+    if front_door::CsrfOriginGuard::is_mutation_method(req.method()) {
+        origin_guard.verify_optional_origin(req.headers())?;
+    }
     let Some(ResolvedRequirement::Authorize { action, resource }) =
         resolve_route_requirement(req.method(), path, "")
     else {
