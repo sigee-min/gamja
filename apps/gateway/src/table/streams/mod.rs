@@ -358,13 +358,11 @@ pub fn handle_list_streams(
     Ok(Value::Object(resp))
 }
 
-/// Handle `DynamoDBStreams_20120810.DescribeStream`.
-pub fn handle_describe_stream(
+pub(super) fn resolve_authorized_stream_table(
     body: &Value,
     control: &dyn TableControlPlane,
-    executor: &dyn PartitionExecutor,
     streams_ctx: &StreamDispatchContext<'_>,
-) -> Result<Value, DynamoError> {
+) -> Result<(ParsedStreamArn, transport::DescribeTableReply), DynamoError> {
     let stream_arn_raw = require_str_field(body, "StreamArn")?;
     let parsed = resolve_stream_arn(stream_arn_raw, control.region())?;
     if parsed.namespace != streams_ctx.caller_namespace {
@@ -372,6 +370,47 @@ pub fn handle_describe_stream(
             "cross-namespace stream access is forbidden",
         ));
     }
+    let reply = control.describe_table(&parsed.table_name)?;
+    if reply.schema.user_namespace() != Some(parsed.namespace.as_str()) {
+        return Err(DynamoError::access_denied(
+            "cross-namespace stream access is forbidden",
+        ));
+    }
+    Ok((parsed, reply))
+}
+
+pub(super) fn oldest_sequence_in_generation(
+    port: &dyn contracts::table::StreamConsumerPort,
+    table_id: contracts::table::TableId,
+    partition_id: PartitionId,
+    generation: &contracts::table::StreamGeneration,
+    effective_hwm: u64,
+) -> Result<Option<u64>, DynamoError> {
+    if effective_hwm < generation.activation_seq {
+        return Ok(None);
+    }
+    let first = port
+        .poll_cdc(&PollCdcReq {
+            table_id,
+            partition_id,
+            after_sequence: generation.activation_seq.saturating_sub(1),
+            limit: 1,
+        })
+        .map_err(DynamoErrorMapper::from_model_error)?;
+    Ok(first
+        .records
+        .first()
+        .map(|r| r.sequence)
+        .filter(|&seq| seq >= generation.activation_seq && seq <= effective_hwm))
+}
+
+/// Handle `DynamoDBStreams_20120810.DescribeStream`.
+pub fn handle_describe_stream(
+    body: &Value,
+    control: &dyn TableControlPlane,
+    executor: &dyn PartitionExecutor,
+    streams_ctx: &StreamDispatchContext<'_>,
+) -> Result<Value, DynamoError> {
     let limit = parse_optional_limit(
         body,
         MAX_DESCRIBE_STREAM_LIMIT,
@@ -384,14 +423,8 @@ pub fn handle_describe_stream(
         ),
         None => None,
     };
-
-    let reply = control.describe_table(&parsed.table_name)?;
+    let (parsed, reply) = resolve_authorized_stream_table(body, control, streams_ctx)?;
     let schema = &reply.schema;
-    if schema.user_namespace() != Some(parsed.namespace.as_str()) {
-        return Err(DynamoError::access_denied(
-            "cross-namespace stream access is forbidden",
-        ));
-    }
 
     let mut retained = Vec::new();
     for (partition_id, meta) in retained_stream_shards(schema, &reply.directory, executor)? {
@@ -421,24 +454,14 @@ pub fn handle_describe_stream(
     let last_shard = retained.get(limit).map(|_| retained[limit - 1].0.clone());
     let mut shards_json = Vec::with_capacity(retained.len().min(limit));
     for (shard_id, partition_id, generation, effective_hwm) in retained.into_iter().take(limit) {
-        let oldest_in_gen = if effective_hwm >= generation.activation_seq {
-            let first = executor
-                .stream_port_for_partition(schema.id, partition_id)?
-                .poll_cdc(&PollCdcReq {
-                    table_id: schema.id,
-                    partition_id,
-                    after_sequence: generation.activation_seq.saturating_sub(1),
-                    limit: 1,
-                })
-                .map_err(DynamoErrorMapper::from_model_error)?;
-            first
-                .records
-                .first()
-                .map(|r| r.sequence)
-                .filter(|&seq| seq >= generation.activation_seq && seq <= effective_hwm)
-        } else {
-            None
-        };
+        let port = executor.stream_port_for_partition(schema.id, partition_id)?;
+        let oldest_in_gen = oldest_sequence_in_generation(
+            port.as_ref(),
+            schema.id,
+            partition_id,
+            &generation,
+            effective_hwm,
+        )?;
         let starting_seq = match oldest_in_gen {
             Some(min_seq) => min_seq,
             None if generation.enabled => effective_hwm

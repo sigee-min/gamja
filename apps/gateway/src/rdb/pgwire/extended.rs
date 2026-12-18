@@ -166,14 +166,10 @@ impl ExtendedState {
             .ok_or_else(|| RdbError::undefined_object(format!("portal \"{name}\" does not exist")))
     }
 
-    pub fn set_portal_buffered(&mut self, name: &str, result: RdbQueryResult) -> RdbResult<()> {
-        let Some(p) = self.portals.get_mut(name) else {
-            return Ok(());
-        };
-        let new_bytes = estimate_result_bytes(&result);
+    fn project_buffered_bytes(&self, old_bytes: usize, new_bytes: usize) -> RdbResult<usize> {
         let projected = self
             .portal_buffered_bytes
-            .saturating_sub(p.buffered_bytes)
+            .saturating_sub(old_bytes)
             .saturating_add(new_bytes);
         if projected > self.max_portal_buffered_bytes {
             return Err(RdbError::new(
@@ -184,9 +180,20 @@ impl ExtendedState {
                 ),
             ));
         }
+        Ok(projected)
+    }
+
+    pub fn set_portal_buffered(&mut self, name: &str, result: RdbQueryResult) -> RdbResult<()> {
+        let Some(old_bytes) = self.portals.get(name).map(|p| p.buffered_bytes) else {
+            return Ok(());
+        };
+        let new_bytes = estimate_result_bytes(&result);
+        let projected = self.project_buffered_bytes(old_bytes, new_bytes)?;
         self.portal_buffered_bytes = projected;
-        p.buffered_bytes = new_bytes;
-        p.buffered = Some(result);
+        if let Some(p) = self.portals.get_mut(name) {
+            p.buffered_bytes = new_bytes;
+            p.buffered = Some(result);
+        }
         Ok(())
     }
 
@@ -217,19 +224,7 @@ impl ExtendedState {
                 format!("active portal limit exceeded (max {})", self.max_portals),
             ));
         }
-        let projected = self
-            .portal_buffered_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(new_bytes);
-        if projected > self.max_portal_buffered_bytes {
-            return Err(RdbError::new(
-                RdbErrorCode::OutOfMemory,
-                format!(
-                    "buffered portal memory limit exceeded ({} > {} bytes)",
-                    projected, self.max_portal_buffered_bytes
-                ),
-            ));
-        }
+        let projected = self.project_buffered_bytes(old_bytes, new_bytes)?;
         portal.buffered_bytes = new_bytes;
         self.portal_buffered_bytes = projected;
         self.portals.insert(name, portal);

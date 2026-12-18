@@ -50,6 +50,71 @@ macro_rules! impl_async_gateway {
 #[allow(unused_imports)]
 pub(crate) use impl_async_gateway;
 
+/// Bounded TCP accept/drain loop shared by protocol listeners (`pgwire`, `resp`).
+///
+/// Owns semaphore concurrency limiting, bounded `JoinSet` reaping, stop-signal priority,
+/// resilient accept, `TCP_NODELAY`, and bounded shutdown drain. Returns `true` if all
+/// active connections drained within `drain_timeout`, or `false` if the deadline expired.
+#[cfg(any(feature = "rdb", feature = "kvstore"))]
+pub(crate) async fn serve_tcp_listener<S, F, Fut>(
+    listener: tokio::net::TcpListener,
+    server: std::sync::Arc<S>,
+    max_connections: usize,
+    drain_timeout: std::time::Duration,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+    handle: F,
+) -> bool
+where
+    S: Send + Sync + 'static,
+    F: Fn(tokio::net::TcpStream, std::sync::Arc<S>, tokio::sync::watch::Receiver<bool>) -> Fut
+        + Copy
+        + Send
+        + Sync
+        + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let max_conns = max_connections.max(1);
+    let conn_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(max_conns));
+    let mut conns = tokio::task::JoinSet::new();
+
+    loop {
+        tokio::select! {
+            biased;
+            res = stopping.changed() => {
+                if res.is_err() || *stopping.borrow() {
+                    break;
+                }
+            }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            (stream, _) = streaming::net::accept_resilient(&listener), if conns.len() < max_conns => {
+                if *stopping.borrow() {
+                    drop(stream);
+                    break;
+                }
+                let Ok(permit) = std::sync::Arc::clone(&conn_limit).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let srv = std::sync::Arc::clone(&server);
+                let conn_stop = stopping.clone();
+                conns.spawn(async move {
+                    let _permit = permit;
+                    let _ = stream.set_nodelay(true);
+                    handle(stream, srv, conn_stop).await;
+                });
+            }
+        }
+    }
+
+    let drained = tokio::time::timeout(drain_timeout, async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await
+    .is_ok();
+    drop(conns);
+    drained
+}
+
 #[cfg(feature = "function")]
 pub mod function;
 #[cfg(feature = "kvstore")]

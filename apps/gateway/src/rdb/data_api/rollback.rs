@@ -5,9 +5,9 @@ use super::{
     error::{DataApiError, parse_json, to_json_vec},
     parse_cluster_from_arn,
     plane::{classify_data_api_plane, data_api_plane_error, freshness_for_data_api_path},
-    secret::validate_secret_arn,
     tx_token::{TxCallerIdentity, decode_tx_token},
     types::{RollbackTransactionRequest, RollbackTransactionResponse},
+    validate_optional_secret_arn,
 };
 use crate::rdb::auth::rds_data_sigv4::RdsDataAuthzOutcome;
 use contracts::iam_actions::rds_data as iam;
@@ -27,12 +27,7 @@ impl RdsDataApiApp {
         let req: RollbackTransactionRequest = parse_json(&body)?;
         let target =
             parse_cluster_from_arn(&req.resource_arn, self.verifier.region(), &self.cluster)?;
-        let secret_arn = req
-            .secret_arn
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| validate_secret_arn(Some(s)))
-            .transpose()?;
+        let secret_arn = validate_optional_secret_arn(req.secret_arn.as_deref())?;
         let outcome = self
             .verifier
             .verify_and_authorize_outcome(
@@ -49,22 +44,11 @@ impl RdsDataApiApp {
             RdsDataAuthzOutcome::Allowed(id) => {
                 target.require_namespace(&id.namespace)?;
                 let _plane = preauth.handoff(plane_class).map_err(data_api_plane_error)?;
-                let caller = TxCallerIdentity {
-                    principal: &id.principal,
-                    namespace: &id.namespace,
-                };
-                let tx_token = decode_tx_token(
-                    &self.tx_token_key,
+                let (tx_token, session) = self.decode_tx_session(
+                    &target,
+                    &id.principal,
+                    &id.namespace,
                     &req.transaction_id,
-                    &target.resource_arn,
-                    caller,
-                )?;
-                let session = build_session(
-                    target.cluster,
-                    None,
-                    None,
-                    tx_token.user.clone(),
-                    Some(&tx_token),
                 )?;
                 tokio::time::timeout(
                     self.request_timeout,

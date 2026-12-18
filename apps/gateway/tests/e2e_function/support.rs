@@ -633,38 +633,7 @@ impl Fixture {
         path: &str,
         mut request: HttpRequest,
     ) -> HttpResponse {
-        let (p, query) = path.split_once('?').unwrap_or((path, ""));
-        let date = model::time::format_amz_date(model::time::now_secs());
-        let hash = sha256_hex(&request.body);
-        request
-            .headers
-            .insert(http::header::HOST, self.origin.parse().unwrap());
-        request.headers.insert(amz::DATE, date.parse().unwrap());
-        request
-            .headers
-            .insert(amz::CONTENT_SHA256, hash.parse().unwrap());
-        let signed_headers: Vec<_> = request
-            .headers
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
-            .collect();
-        let signature = sign_v4(
-            SigV4Credentials {
-                access_key: &key.access_key,
-                secret_key: key.secret_access_key.expose_secret(),
-                region: REGION,
-                service: "lambda",
-            },
-            request.method.as_str(),
-            p,
-            query,
-            &signed_headers,
-            &date,
-            &hash,
-        );
-        request
-            .headers
-            .insert(http::header::AUTHORIZATION, signature.parse().unwrap());
+        self.sign_with_key(key, &mut request, path);
         self.send(request).await
     }
 
@@ -686,6 +655,10 @@ impl Fixture {
     }
 
     pub fn sign(&self, request: &mut HttpRequest, target: &str) {
+        self.sign_with_key(&self.key, request, target);
+    }
+
+    fn sign_with_key(&self, key: &StaticKeyCreated, request: &mut HttpRequest, target: &str) {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let date = model::time::format_amz_date(model::time::now_secs());
         let hash = sha256_hex(&request.body);
@@ -703,8 +676,8 @@ impl Fixture {
             .collect();
         let signature = sign_v4(
             SigV4Credentials {
-                access_key: &self.key.access_key,
-                secret_key: self.key.secret_access_key.expose_secret(),
+                access_key: &key.access_key,
+                secret_key: key.secret_access_key.expose_secret(),
                 region: REGION,
                 service: "lambda",
             },
@@ -831,14 +804,6 @@ async fn caller_key(
     namespace: &str,
     s3_resources: &[&str],
 ) -> StaticKeyCreated {
-    let session = authority
-        .local_login(
-            std::net::Ipv4Addr::LOCALHOST.into(),
-            "admin",
-            PASSWORD.to_owned().into(),
-        )
-        .await
-        .unwrap();
     let mut statements = vec![json!({"Effect":"Allow","Action":"lambda:*","Resource":"*"})];
     let service = match pass_role {
         PassRole::Missing => None,
@@ -859,6 +824,16 @@ async fn caller_key(
         }));
     }
     let policy_json = json!({"Version":"2012-10-17","Statement":statements}).to_string();
+    create_namespaced_static_key(authority, namespace, "caller", "lambda-e2e", policy_json).await
+}
+
+pub async fn create_namespaced_static_key(
+    authority: &Authority,
+    namespace: &str,
+    role_name: &str,
+    key_name: &str,
+    policy_json: String,
+) -> StaticKeyCreated {
     let role_arn = if namespace != "root" {
         let root = ActorAuthority::root();
         authority
@@ -867,7 +842,7 @@ async fn caller_key(
                 &root,
                 UpsertRoleInput {
                     namespace: namespace.into(),
-                    name: "caller".into(),
+                    name: role_name.into(),
                     description: None,
                     trust_policy_json: json!({
                         "Version":"2012-10-17",
@@ -887,16 +862,24 @@ async fn caller_key(
                 },
             )
             .unwrap();
-        Some(format!("arn:gamja:iam::{namespace}:role/caller"))
+        Some(format!("arn:gamja:iam::{namespace}:role/{role_name}"))
     } else {
         None
     };
+    let session = authority
+        .local_login(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            "admin",
+            PASSWORD.to_owned().into(),
+        )
+        .await
+        .unwrap();
     authority
         .create_static_key(
             &session.cookie,
             &session.csrf_token,
             CreateStaticKeyRequest {
-                name: "lambda-e2e".into(),
+                name: key_name.into(),
                 namespace: None,
                 role_arn,
                 policy_json: Some(policy_json),
@@ -905,6 +888,93 @@ async fn caller_key(
         )
         .await
         .unwrap()
+}
+
+pub fn bind_execution_role_table(table: &Arc<MemTable>) {
+    use contracts::table::{
+        AttributeValue::S, GetItemReq, KeyScalar, PutItemReq, ReturnValues, TableKey, TablePort,
+        platform_specs::auth_policies_spec,
+    };
+    let table_id = PlatformTableClient::from_unified(table.clone())
+        .ensure_table(&auth_policies_spec())
+        .unwrap();
+    let mut item = table
+        .get_item(&GetItemReq {
+            table_id,
+            key: TableKey {
+                pk: KeyScalar::String("ns:root".into()),
+                sk: Some(KeyScalar::String("role/lambda-exec".into())),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+        })
+        .unwrap()
+        .item
+        .unwrap();
+    item.insert("stack_owner".into(), S(format!("{ROLE}/1")));
+    table
+        .put_item(&PutItemReq {
+            table_id,
+            item,
+            condition: None,
+            return_values: ReturnValues::None,
+        })
+        .unwrap();
+}
+
+/// Send only headers. Hyper sends 100 Continue when the gateway first polls the body.
+pub async fn begin_raw_body(
+    addr: SocketAddr,
+    request: &HttpRequest,
+    path: &str,
+    length: Option<usize>,
+) -> tokio::io::BufReader<tokio::net::TcpStream> {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut head = format!(
+        "{} {path} HTTP/1.1\r\nHost: {addr}\r\nExpect: 100-continue\r\n",
+        request.method,
+    );
+    if let Some(length) = length {
+        head.push_str(&format!("Content-Length: {length}\r\n"));
+    } else {
+        head.push_str("Transfer-Encoding: chunked\r\n");
+    }
+    for (name, value) in &request.headers {
+        if name != http::header::HOST {
+            head.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
+        }
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await.unwrap();
+    tokio::io::BufReader::new(stream)
+}
+
+pub async fn read_raw_head(
+    stream: &mut tokio::io::BufReader<tokio::net::TcpStream>,
+) -> (String, http::HeaderMap) {
+    use tokio::io::AsyncBufReadExt;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut status = String::new();
+        assert_ne!(stream.read_line(&mut status).await.unwrap(), 0);
+        let mut headers = http::HeaderMap::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            headers.insert(
+                http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                http::HeaderValue::from_str(value.trim()).unwrap(),
+            );
+        }
+        (status, headers)
+    })
+    .await
+    .unwrap()
 }
 
 pub fn zip_bytes(files: &[(&str, &str)]) -> Bytes {

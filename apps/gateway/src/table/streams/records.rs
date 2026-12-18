@@ -2,8 +2,9 @@
 
 use super::{
     MAX_GET_RECORDS_BYTES, StreamDispatchContext, StreamIteratorToken, effective_generation_hwm,
-    encode_iterator_token, parse_optional_limit, parse_shard_id, projection::project_stream_record,
-    require_str_field, resolve_generation, resolve_iterator_token, resolve_stream_arn,
+    encode_iterator_token, oldest_sequence_in_generation, parse_optional_limit, parse_shard_id,
+    projection::project_stream_record, require_str_field, resolve_authorized_stream_table,
+    resolve_generation, resolve_iterator_token,
 };
 use crate::table::{
     coordinator_2pc::PartitionExecutor,
@@ -34,13 +35,7 @@ pub fn handle_get_shard_iterator(
     executor: &dyn PartitionExecutor,
     streams_ctx: &StreamDispatchContext<'_>,
 ) -> Result<Value, DynamoError> {
-    let stream_arn_raw = require_str_field(body, "StreamArn")?;
-    let parsed = resolve_stream_arn(stream_arn_raw, control.region())?;
-    if parsed.namespace != streams_ctx.caller_namespace {
-        return Err(DynamoError::access_denied(
-            "cross-namespace stream access is forbidden",
-        ));
-    }
+    let (parsed, reply) = resolve_authorized_stream_table(body, control, streams_ctx)?;
     let shard_id_raw = require_str_field(body, "ShardId")?;
     let partition_id = parse_shard_id(shard_id_raw, &parsed.label)?;
     let iter_type = require_str_field(body, "ShardIteratorType")?;
@@ -51,14 +46,7 @@ pub fn handle_get_shard_iterator(
         ),
         None => None,
     };
-
-    let reply = control.describe_table(&parsed.table_name)?;
     let schema = &reply.schema;
-    if schema.user_namespace() != Some(parsed.namespace.as_str()) {
-        return Err(DynamoError::access_denied(
-            "cross-namespace stream access is forbidden",
-        ));
-    }
 
     let partition_exists = if reply.directory.partitions.is_empty() {
         partition_id == PartitionId(1)
@@ -86,23 +74,13 @@ pub fn handle_get_shard_iterator(
         .map_err(DynamoErrorMapper::from_model_error)?;
     let generation = resolve_generation(schema, &parsed.label, &meta.stream_generations)?;
     let effective_hwm = effective_generation_hwm(&generation, meta.high_watermark);
-    let oldest_in_gen = if effective_hwm >= generation.activation_seq {
-        let first = port
-            .poll_cdc(&PollCdcReq {
-                table_id: schema.id,
-                partition_id,
-                after_sequence: generation.activation_seq.saturating_sub(1),
-                limit: 1,
-            })
-            .map_err(DynamoErrorMapper::from_model_error)?;
-        first
-            .records
-            .first()
-            .map(|r| r.sequence)
-            .filter(|&seq| seq >= generation.activation_seq && seq <= effective_hwm)
-    } else {
-        None
-    };
+    let oldest_in_gen = oldest_sequence_in_generation(
+        port.as_ref(),
+        schema.id,
+        partition_id,
+        &generation,
+        effective_hwm,
+    )?;
 
     let next_seq = match iter_type {
         "TRIM_HORIZON" => {

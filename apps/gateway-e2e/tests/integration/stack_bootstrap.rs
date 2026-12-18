@@ -134,28 +134,12 @@ async fn empty_store_stack_bootstrap_enables_first_bound_observe_and_apply() -> 
     assert!(!table_present(&cluster.agent, &stack_registry_spec().name)?);
 
     // Creating a root static key does not create shield_quarantine.
-    let key = authority
-        .create_static_key_as_root(CreateStaticKeyRequest {
-            name: "stack-bootstrap-key".into(),
-            description: "empty-store bootstrap test".into(),
-            namespace: None,
-            role_arn: None,
-            policy_json: Some(
-                json!({
-                    "Version": "2012-10-17",
-                    "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]
-                })
-                .to_string(),
-            ),
-            expires_at: None,
-        })
-        .await?;
-    let creds = Credentials {
-        access_key_id: key.access_key,
-        secret_access_key: key.secret_access_key,
-        session_token: None,
-        expires_at: None,
-    };
+    let creds = create_root_admin_creds(
+        &authority,
+        "stack-bootstrap-key",
+        "empty-store bootstrap test",
+    )
+    .await?;
     assert!(!table_present(
         &cluster.agent,
         &shield_quarantine_spec().name
@@ -218,46 +202,19 @@ async fn empty_store_stack_bootstrap_enables_first_bound_observe_and_apply() -> 
     assert!(table_present(&cluster.agent, &stack_registry_spec().name)?);
 
     // Derive the principal-bound public lease token just like stack-client.
-    let region = "us-east-1";
-    let session = authority
-        .signing_session(&creds.access_key_id)
-        .await?
-        .expect("static key signing session");
-    let principal = session.authz_principal().expect("authz principal");
-    let mut public_lease = lease.clone();
-    public_lease.token = contracts::stack_rpc::publication::Publication {
-        session: contracts::stack_rpc::publication::SigningSession::verified(&creds.access_key_id)?,
-        account: principal.namespace(),
-        arn: principal.arn(),
-        userid: principal.userid(),
-        region,
-        target: &target,
-        destroy: false,
-    }
-    .issue(&lease, &lease.token)?;
+    let public_lease = bind_public_lease(&authority, &creds, &target, &lease).await?;
 
     // 3. First bound SigV4 observation of an absent policy must reach ordinary
     //    absence (HTTP 200 + null), never HTTP 429 / FeatureNotActive.
-    let observe = Observe {
-        target: target.clone(),
-        lease: public_lease.clone(),
-        kind: Kind::IamPolicy,
-        name: "app-read".into(),
-    };
-    let obs_req = send_signed_console_request(
-        http::Method::GET,
+    let obs_resp = send_observe_policy(
+        &cluster,
         admin.http_addr(),
-        "/auth/v1/authz/policies/root/app-read",
-        None,
-        &observe.encode()?,
-        bytes::Bytes::new(),
+        &target,
+        &public_lease,
+        "app-read",
         &creds,
-    )?;
-    let obs_resp = cluster
-        .edge_client
-        .send(obs_req)
-        .await
-        .map_err(Error::backend)?;
+    )
+    .await?;
     assert_eq!(
         obs_resp.status,
         200,
@@ -271,35 +228,16 @@ async fn empty_store_stack_bootstrap_enables_first_bound_observe_and_apply() -> 
 
     // 4. First bound SigV4 apply (Create IamPolicy) must succeed through the
     //    production bootstrap path.
-    let body = bytes::Bytes::from_static(
-        br#"{"name":"app-read","namespace":"root","policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}}"#,
-    );
-    let mutation = MutationContext {
-        target: target.clone(),
-        lease: public_lease.clone(),
-        kind: Kind::IamPolicy,
-        logical: "app-read".into(),
-        name: "app-read".into(),
-        action: Action::Create,
-        expected_revision: None,
-        operation_id: "11".repeat(32),
-        dependencies: Default::default(),
-        payload: model::ChunkId::from_bytes(&body).0,
-    };
-    let apply_req = send_signed_console_request(
-        http::Method::POST,
+    let apply_resp = send_create_app_read_policy(
+        &cluster,
         admin.http_addr(),
-        "/auth/v1/authz/policies",
-        Some(&origin),
-        &mutation.encode(&body)?,
-        body,
+        &origin,
+        &target,
+        &public_lease,
+        "11".repeat(32),
         &creds,
-    )?;
-    let apply_resp = cluster
-        .edge_client
-        .send(apply_req)
-        .await
-        .map_err(Error::backend)?;
+    )
+    .await?;
     assert!(
         apply_resp.status.is_success(),
         "first bound apply failed with status {} body={:?}",
@@ -308,20 +246,15 @@ async fn empty_store_stack_bootstrap_enables_first_bound_observe_and_apply() -> 
     );
 
     // Subsequent observation sees the created policy.
-    let obs2_req = send_signed_console_request(
-        http::Method::GET,
+    let obs2_resp = send_observe_policy(
+        &cluster,
         admin.http_addr(),
-        "/auth/v1/authz/policies/root/app-read",
-        None,
-        &observe.encode()?,
-        bytes::Bytes::new(),
+        &target,
+        &public_lease,
+        "app-read",
         &creds,
-    )?;
-    let obs2_resp = cluster
-        .edge_client
-        .send(obs2_req)
-        .await
-        .map_err(Error::backend)?;
+    )
+    .await?;
     assert_eq!(obs2_resp.status, 200);
     let observed2: Option<Observation<Value>> =
         serde_json::from_slice(&obs2_resp.body).expect("parse post-apply observation");
@@ -344,28 +277,12 @@ async fn established_store_missing_guard_table_denies_without_recreating() -> Re
         )
         .await?;
     let authority = admin.authority().expect("admin authority").clone();
-    let key = authority
-        .create_static_key_as_root(CreateStaticKeyRequest {
-            name: "stack-recovery-key".into(),
-            description: "recovery missing-table test".into(),
-            namespace: None,
-            role_arn: None,
-            policy_json: Some(
-                json!({
-                    "Version": "2012-10-17",
-                    "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]
-                })
-                .to_string(),
-            ),
-            expires_at: None,
-        })
-        .await?;
-    let creds = Credentials {
-        access_key_id: key.access_key,
-        secret_access_key: key.secret_access_key,
-        session_token: None,
-        expires_at: None,
-    };
+    let creds = create_root_admin_creds(
+        &authority,
+        "stack-recovery-key",
+        "recovery missing-table test",
+    )
+    .await?;
 
     let (cli_cert, cli_key) = ConsoleCluster::sign_leaf_bytes(
         &cluster.ca,
@@ -389,23 +306,7 @@ async fn established_store_missing_guard_table_denies_without_recreating() -> Re
         .await
         .map_err(|e| Error::backend_message(format!("acquire_lease failed: {e:?}")))?;
 
-    let region = "us-east-1";
-    let session = authority
-        .signing_session(&creds.access_key_id)
-        .await?
-        .expect("static key signing session");
-    let principal = session.authz_principal().expect("authz principal");
-    let mut public_lease = lease.clone();
-    public_lease.token = contracts::stack_rpc::publication::Publication {
-        session: contracts::stack_rpc::publication::SigningSession::verified(&creds.access_key_id)?,
-        account: principal.namespace(),
-        arn: principal.arn(),
-        userid: principal.userid(),
-        region,
-        target: &target,
-        destroy: false,
-    }
-    .issue(&lease, &lease.token)?;
+    let public_lease = bind_public_lease(&authority, &creds, &target, &lease).await?;
 
     // Drop shield_quarantine on the established store to simulate an unavailable
     // authorization guard table during recovery.
@@ -426,61 +327,31 @@ async fn established_store_missing_guard_table_denies_without_recreating() -> Re
 
     // Bound SigV4 observation and apply must deny before effects and must NOT recreate
     // the missing guard table.
-    let observe = Observe {
-        target: target.clone(),
-        lease: public_lease.clone(),
-        kind: Kind::IamPolicy,
-        name: "app-read".into(),
-    };
-    let obs_req = send_signed_console_request(
-        http::Method::GET,
+    let obs_resp = send_observe_policy(
+        &cluster,
         admin.http_addr(),
-        "/auth/v1/authz/policies/root/app-read",
-        None,
-        &observe.encode()?,
-        bytes::Bytes::new(),
+        &target,
+        &public_lease,
+        "app-read",
         &creds,
-    )?;
-    let obs_resp = cluster
-        .edge_client
-        .send(obs_req)
-        .await
-        .map_err(Error::backend)?;
+    )
+    .await?;
     assert_eq!(obs_resp.status, 429);
     assert!(!table_present(
         &cluster.agent,
         &shield_quarantine_spec().name
     )?);
 
-    let body = bytes::Bytes::from_static(
-        br#"{"name":"app-read","namespace":"root","policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}}"#,
-    );
-    let mutation = MutationContext {
-        target: target.clone(),
-        lease: public_lease,
-        kind: Kind::IamPolicy,
-        logical: "app-read".into(),
-        name: "app-read".into(),
-        action: Action::Create,
-        expected_revision: None,
-        operation_id: "22".repeat(32),
-        dependencies: Default::default(),
-        payload: model::ChunkId::from_bytes(&body).0,
-    };
-    let apply_req = send_signed_console_request(
-        http::Method::POST,
+    let apply_resp = send_create_app_read_policy(
+        &cluster,
         admin.http_addr(),
-        "/auth/v1/authz/policies",
-        Some(&origin),
-        &mutation.encode(&body)?,
-        body,
+        &origin,
+        &target,
+        &public_lease,
+        "22".repeat(32),
         &creds,
-    )?;
-    let apply_resp = cluster
-        .edge_client
-        .send(apply_req)
-        .await
-        .map_err(Error::backend)?;
+    )
+    .await?;
     assert_eq!(apply_resp.status, 429);
     assert!(!table_present(
         &cluster.agent,
@@ -1107,4 +978,120 @@ async fn split_origin_stack_iam_mutations_and_security_invariants() -> Result<()
     admin.shutdown().await?;
     cluster.shutdown().await;
     Ok(())
+}
+
+async fn create_root_admin_creds(
+    authority: &auth::Authority,
+    name: &str,
+    description: &str,
+) -> model::Result<Credentials> {
+    let key = authority
+        .create_static_key_as_root(CreateStaticKeyRequest {
+            name: name.into(),
+            description: description.into(),
+            namespace: None,
+            role_arn: None,
+            policy_json: Some(
+                json!({
+                    "Version": "2012-10-17",
+                    "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]
+                })
+                .to_string(),
+            ),
+            expires_at: None,
+        })
+        .await?;
+    Ok(Credentials {
+        access_key_id: key.access_key,
+        secret_access_key: key.secret_access_key,
+        session_token: None,
+        expires_at: None,
+    })
+}
+
+async fn bind_public_lease(
+    authority: &auth::Authority,
+    creds: &Credentials,
+    target: &StackTarget,
+    lease: &contracts::stack_rpc::Lease,
+) -> model::Result<contracts::stack_rpc::Lease> {
+    let session = authority
+        .signing_session(&creds.access_key_id)
+        .await?
+        .expect("static key signing session");
+    let principal = session.authz_principal().expect("authz principal");
+    let mut public_lease = lease.clone();
+    public_lease.token = contracts::stack_rpc::publication::Publication {
+        session: contracts::stack_rpc::publication::SigningSession::verified(&creds.access_key_id)?,
+        account: principal.namespace(),
+        arn: principal.arn(),
+        userid: principal.userid(),
+        region: "us-east-1",
+        target,
+        destroy: false,
+    }
+    .issue(lease, &lease.token)?;
+    Ok(public_lease)
+}
+
+async fn send_observe_policy(
+    cluster: &ConsoleCluster,
+    admin_addr: std::net::SocketAddr,
+    target: &StackTarget,
+    lease: &contracts::stack_rpc::Lease,
+    name: &str,
+    creds: &Credentials,
+) -> model::Result<transport::http_client::HttpResponse> {
+    let observe = Observe {
+        target: target.clone(),
+        lease: lease.clone(),
+        kind: Kind::IamPolicy,
+        name: name.into(),
+    };
+    let req = send_signed_console_request(
+        http::Method::GET,
+        admin_addr,
+        &format!("/auth/v1/authz/policies/root/{name}"),
+        None,
+        &observe.encode()?,
+        bytes::Bytes::new(),
+        creds,
+    )?;
+    cluster.edge_client.send(req).await.map_err(Error::backend)
+}
+
+async fn send_create_app_read_policy(
+    cluster: &ConsoleCluster,
+    admin_addr: std::net::SocketAddr,
+    origin: &str,
+    target: &StackTarget,
+    lease: &contracts::stack_rpc::Lease,
+    operation_id: String,
+    creds: &Credentials,
+) -> model::Result<transport::http_client::HttpResponse> {
+    let body = bytes::Bytes::from_static(
+        br#"{"name":"app-read","namespace":"root","policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}}"#,
+    );
+    let mutation = MutationContext {
+        target: target.clone(),
+        lease: lease.clone(),
+        kind: Kind::IamPolicy,
+        logical: "app-read".into(),
+        name: "app-read".into(),
+        action: Action::Create,
+        expected_revision: None,
+        operation_id,
+        dependencies: Default::default(),
+        payload: model::ChunkId::from_bytes(&body).0,
+    };
+    let req = send_signed_console_request(
+        http::Method::POST,
+        admin_addr,
+        "/auth/v1/authz/policies",
+        Some(origin),
+        &mutation.encode(&body)?,
+        body,
+        creds,
+    )?;
+    cluster.edge_client.send(req).await.map_err(Error::backend)
 }

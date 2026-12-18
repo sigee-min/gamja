@@ -18,7 +18,7 @@ pub mod types;
 pub use http_server::serve_data_api;
 pub use tx_token::{StatelessTxToken, TX_TOKEN_DOMAIN, TxCallerIdentity};
 
-use crate::rdb::auth::RdsDataVerifier;
+use crate::rdb::auth::{RdsDataIdentity, RdsDataVerifier};
 use auth::sigv4::SigV4Request;
 use bytes::{Buf, Bytes};
 use contracts::{
@@ -29,7 +29,7 @@ use contracts::{
 use error::{DataApiError, body_collect_error_response, parse_json, to_http_error, to_json_vec};
 use gateway_kit::{
     http::{BodyByteBudget, request_id, with_request_id_span},
-    plane::{PlaneIsolation, PreAuthPermit},
+    plane::{PlaneIsolation, PlanePermit, PreAuthPermit},
 };
 use http::{Method, Request, Response, request::Parts};
 use http_body_util::Full;
@@ -209,40 +209,56 @@ impl RdsDataApiApp {
         .await
     }
 
-    async fn handle_execute(
+    async fn authorize_request<'a>(
         &self,
         preauth: PreAuthPermit,
         sig_req: SigV4Request<'_>,
-        body: &[u8],
+        action: &str,
+        resource_arn: &str,
+        secret_arn: SecretArnArg<'a>,
         transport: gateway_kit::security::FrontDoorTransport,
-    ) -> std::result::Result<result_cap::ExecuteHttpPayload, DataApiError> {
-        let req: ExecuteStatementRequest = parse_json(body)?;
-        let target =
-            parse_cluster_from_arn(&req.resource_arn, self.verifier.region(), &self.cluster)?;
-        let secret_arn = validate_secret_arn(req.secret_arn.as_deref())?;
+    ) -> std::result::Result<
+        (ClusterTarget, Option<&'a str>, RdsDataIdentity, PlanePermit),
+        DataApiError,
+    > {
+        let target = parse_cluster_from_arn(resource_arn, self.verifier.region(), &self.cluster)?;
+        let secret_arn = match secret_arn {
+            SecretArnArg::Required(raw) => Some(validate_secret_arn(raw)?),
+            SecretArnArg::Optional(raw) => validate_optional_secret_arn(raw)?,
+        };
+        let path = sig_req.path;
         let id = self
             .verifier
             .verify_and_authorize_with_freshness(
                 sig_req,
-                iam::EXECUTE_STATEMENT,
+                action,
                 &target.resource_arn,
-                Some(secret_arn),
+                secret_arn,
                 transport,
-                freshness_for_data_api_path("/Execute"),
+                freshness_for_data_api_path(path),
             )
             .await?;
         target.require_namespace(&id.namespace)?;
-        let _plane = preauth
-            .handoff(classify_data_api_plane("/Execute"))
+        let plane = preauth
+            .handoff(classify_data_api_plane(path))
             .map_err(data_api_plane_error)?;
-        let cap = result_cap::parse_result_cap_headers(sig_req.headers)?;
+        Ok((target, secret_arn, id, plane))
+    }
+
+    async fn prepare_secret_session(
+        &self,
+        target: &ClusterTarget,
+        id: &RdsDataIdentity,
+        secret_arn: &str,
+        transaction_id: Option<&str>,
+        database: Option<String>,
+        schema: Option<String>,
+    ) -> std::result::Result<RdbSessionContext, DataApiError> {
         let caller = TxCallerIdentity {
             principal: &id.principal,
             namespace: &id.namespace,
         };
-        let tx_token = req
-            .transaction_id
-            .as_deref()
+        let tx_token = transaction_id
             .map(|raw| decode_tx_token(&self.tx_token_key, raw, &target.resource_arn, caller))
             .transpose()?;
         let db_user = resolve_and_verify_db_user(
@@ -253,13 +269,71 @@ impl RdsDataApiApp {
             &id.secret_creds,
         )
         .await?;
-        let session = build_session(
-            target.cluster,
-            req.database.clone(),
-            req.schema.clone(),
+        build_session(
+            target.cluster.clone(),
+            database,
+            schema,
             db_user,
             tx_token.as_ref(),
+        )
+    }
+
+    fn decode_tx_session(
+        &self,
+        target: &ClusterTarget,
+        principal: &str,
+        namespace: &str,
+        transaction_id: &str,
+    ) -> std::result::Result<(StatelessTxToken, RdbSessionContext), DataApiError> {
+        let caller = TxCallerIdentity {
+            principal,
+            namespace,
+        };
+        let tx_token = decode_tx_token(
+            &self.tx_token_key,
+            transaction_id,
+            &target.resource_arn,
+            caller,
         )?;
+        let session = build_session(
+            target.cluster.clone(),
+            None,
+            None,
+            tx_token.user.clone(),
+            Some(&tx_token),
+        )?;
+        Ok((tx_token, session))
+    }
+
+    async fn handle_execute(
+        &self,
+        preauth: PreAuthPermit,
+        sig_req: SigV4Request<'_>,
+        body: &[u8],
+        transport: gateway_kit::security::FrontDoorTransport,
+    ) -> std::result::Result<result_cap::ExecuteHttpPayload, DataApiError> {
+        let req: ExecuteStatementRequest = parse_json(body)?;
+        let (target, secret_arn, id, _plane) = self
+            .authorize_request(
+                preauth,
+                sig_req,
+                iam::EXECUTE_STATEMENT,
+                &req.resource_arn,
+                SecretArnArg::Required(req.secret_arn.as_deref()),
+                transport,
+            )
+            .await?;
+        let cap = result_cap::parse_result_cap_headers(sig_req.headers)?;
+        let session = self
+            .prepare_secret_session(
+                &target,
+                &id,
+                secret_arn.unwrap_or_default(),
+                req.transaction_id.as_deref(),
+                req.database.clone(),
+                req.schema.clone(),
+            )
+            .await?;
 
         let record_format = result_cap::validate_execute_options(&req)?;
         let (rewritten_sql, ordered_names) = rewrite_named_sql(&req.sql)?;
@@ -285,48 +359,26 @@ impl RdsDataApiApp {
         transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: BatchExecuteStatementRequest = parse_json(body)?;
-        let target =
-            parse_cluster_from_arn(&req.resource_arn, self.verifier.region(), &self.cluster)?;
-        let secret_arn = validate_secret_arn(req.secret_arn.as_deref())?;
-        let id = self
-            .verifier
-            .verify_and_authorize_with_freshness(
+        let (target, secret_arn, id, _plane) = self
+            .authorize_request(
+                preauth,
                 sig_req,
                 iam::BATCH_EXECUTE_STATEMENT,
-                &target.resource_arn,
-                Some(secret_arn),
+                &req.resource_arn,
+                SecretArnArg::Required(req.secret_arn.as_deref()),
                 transport,
-                freshness_for_data_api_path("/BatchExecute"),
             )
             .await?;
-        target.require_namespace(&id.namespace)?;
-        let _plane = preauth
-            .handoff(classify_data_api_plane("/BatchExecute"))
-            .map_err(data_api_plane_error)?;
-        let caller = TxCallerIdentity {
-            principal: &id.principal,
-            namespace: &id.namespace,
-        };
-        let tx_token = req
-            .transaction_id
-            .as_deref()
-            .map(|raw| decode_tx_token(&self.tx_token_key, raw, &target.resource_arn, caller))
-            .transpose()?;
-        let db_user = resolve_and_verify_db_user(
-            self.secret_resolver.as_deref(),
-            self.backend.as_ref(),
-            &target.cluster,
-            secret_arn,
-            &id.secret_creds,
-        )
-        .await?;
-        let session = build_session(
-            target.cluster,
-            req.database,
-            req.schema,
-            db_user,
-            tx_token.as_ref(),
-        )?;
+        let session = self
+            .prepare_secret_session(
+                &target,
+                &id,
+                secret_arn.unwrap_or_default(),
+                req.transaction_id.as_deref(),
+                req.database,
+                req.schema,
+            )
+            .await?;
 
         let (rewritten_sql, ordered_names) = rewrite_named_sql(&req.sql)?;
         let mut bound_sets = Vec::with_capacity(req.parameter_sets.len());
@@ -366,34 +418,26 @@ impl RdsDataApiApp {
         transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: BeginTransactionRequest = parse_json(body)?;
-        let target =
-            parse_cluster_from_arn(&req.resource_arn, self.verifier.region(), &self.cluster)?;
-        let secret_arn = validate_secret_arn(req.secret_arn.as_deref())?;
-        let id = self
-            .verifier
-            .verify_and_authorize_with_freshness(
+        let (target, secret_arn, id, _plane) = self
+            .authorize_request(
+                preauth,
                 sig_req,
                 iam::BEGIN_TRANSACTION,
-                &target.resource_arn,
-                Some(secret_arn),
+                &req.resource_arn,
+                SecretArnArg::Required(req.secret_arn.as_deref()),
                 transport,
-                freshness_for_data_api_path("/BeginTransaction"),
             )
             .await?;
-        target.require_namespace(&id.namespace)?;
-        let _plane = preauth
-            .handoff(classify_data_api_plane("/BeginTransaction"))
-            .map_err(data_api_plane_error)?;
-        let db_user = resolve_and_verify_db_user(
-            self.secret_resolver.as_deref(),
-            self.backend.as_ref(),
-            &target.cluster,
-            secret_arn,
-            &id.secret_creds,
-        )
-        .await?;
-
-        let session = build_session(target.cluster, req.database, req.schema, db_user, None)?;
+        let session = self
+            .prepare_secret_session(
+                &target,
+                &id,
+                secret_arn.unwrap_or_default(),
+                None,
+                req.database,
+                req.schema,
+            )
+            .await?;
         let resp = tokio::time::timeout(
             self.request_timeout,
             self.backend
@@ -426,47 +470,18 @@ impl RdsDataApiApp {
         transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: CommitTransactionRequest = parse_json(body)?;
-        let target =
-            parse_cluster_from_arn(&req.resource_arn, self.verifier.region(), &self.cluster)?;
-        let secret_arn = req
-            .secret_arn
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| validate_secret_arn(Some(s)))
-            .transpose()?;
-        let id = self
-            .verifier
-            .verify_and_authorize_with_freshness(
+        let (target, _secret_arn, id, _plane) = self
+            .authorize_request(
+                preauth,
                 sig_req,
                 iam::COMMIT_TRANSACTION,
-                &target.resource_arn,
-                secret_arn,
+                &req.resource_arn,
+                SecretArnArg::Optional(req.secret_arn.as_deref()),
                 transport,
-                freshness_for_data_api_path("/CommitTransaction"),
             )
             .await?;
-        target.require_namespace(&id.namespace)?;
-        let _plane = preauth
-            .handoff(classify_data_api_plane("/CommitTransaction"))
-            .map_err(data_api_plane_error)?;
-
-        let caller = TxCallerIdentity {
-            principal: &id.principal,
-            namespace: &id.namespace,
-        };
-        let tx_token = decode_tx_token(
-            &self.tx_token_key,
-            &req.transaction_id,
-            &target.resource_arn,
-            caller,
-        )?;
-        let session = build_session(
-            target.cluster,
-            None,
-            None,
-            tx_token.user.clone(),
-            Some(&tx_token),
-        )?;
+        let (tx_token, session) =
+            self.decode_tx_session(&target, &id.principal, &id.namespace, &req.transaction_id)?;
         tokio::time::timeout(
             self.request_timeout,
             self.backend.commit_tx(&session, tx_token.tx_id),
@@ -479,6 +494,20 @@ impl RdsDataApiApp {
             transaction_status: "Transaction Committed".to_owned(),
         })
     }
+}
+
+enum SecretArnArg<'a> {
+    Required(Option<&'a str>),
+    Optional(Option<&'a str>),
+}
+
+fn validate_optional_secret_arn(
+    secret_arn: Option<&str>,
+) -> std::result::Result<Option<&str>, DataApiError> {
+    secret_arn
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| validate_secret_arn(Some(s)))
+        .transpose()
 }
 
 fn data_api_sigv4_request<'a>(parts: &'a Parts, body: &'a [u8]) -> SigV4Request<'a> {

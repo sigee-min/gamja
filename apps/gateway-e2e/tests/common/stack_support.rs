@@ -120,20 +120,22 @@ pub fn ensure_auth_tables(platform: &PlatformTableClient) -> model::Result<()> {
     Ok(())
 }
 
-/// Create a static key + IAM role with `actions` and return assumed-role STS credentials.
-pub async fn mint_operator_sts(
+/// Create a static key + IAM role with `inline_policy_json` and return assumed-role STS credentials.
+pub async fn mint_sts_with_policy(
     authority: &auth::Authority,
-    admin: &auth::ConsoleSession,
+    admin_cookie: &str,
+    admin_csrf: &str,
     name: &str,
-    actions: &str,
+    description: &str,
+    inline_policy_json: String,
 ) -> model::Result<Credentials> {
     let key = authority
         .create_static_key(
-            &admin.cookie,
-            &admin.csrf_token,
+            admin_cookie,
+            admin_csrf,
             auth::static_key::CreateStaticKeyRequest {
                 name: name.into(),
-                description: "stack e2e".into(),
+                description: description.into(),
                 namespace: None,
                 role_arn: None,
                 policy_json: Some(
@@ -167,13 +169,7 @@ pub async fn mint_operator_sts(
                 }]
             })
             .to_string(),
-            inline_policy_json: Some(
-                json!({
-                    "Version": "2012-10-17",
-                    "Statement": [{"Effect": "Allow", "Action": actions, "Resource": "*"}]
-                })
-                .to_string(),
-            ),
+            inline_policy_json: Some(inline_policy_json),
             attached_policies: vec![],
             permission_boundary: None,
             max_session_secs: 3600,
@@ -201,6 +197,28 @@ pub async fn mint_operator_sts(
         session_token: Some(sts.session_token.into()),
         expires_at: Some(sts.expiration),
     })
+}
+
+/// Create a static key + IAM role with `actions` and return assumed-role STS credentials.
+pub async fn mint_operator_sts(
+    authority: &auth::Authority,
+    admin: &auth::ConsoleSession,
+    name: &str,
+    actions: &str,
+) -> model::Result<Credentials> {
+    mint_sts_with_policy(
+        authority,
+        &admin.cookie,
+        &admin.csrf_token,
+        name,
+        "stack e2e",
+        json!({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Action": actions, "Resource": "*"}]
+        })
+        .to_string(),
+    )
+    .await
 }
 
 /// Running loopback `IdVaultService` + `StackRegistryClient` for signed stack lease & registry calls.

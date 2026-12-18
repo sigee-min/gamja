@@ -459,20 +459,8 @@ impl FunctionGatewayApp {
             let c = call.evaluation.context.clone();
             let id = self
                 .service
-                .publish_stack(request, &c, fetcher, |image| async move {
-                    let evaluation = call.evaluation;
-                    let result = pool
-                        .publish_stack_resource(&ServiceCall {
-                            evaluation,
-                            effect: Effect::Function(Box::new(image)),
-                        })
-                        .await?;
-                    match result {
-                        ServiceReply::Published(id) => Ok(id),
-                        _ => Err(FunctionError::Service(
-                            "unconfirmed stack publication".into(),
-                        )),
-                    }
+                .publish_stack(request, &c, fetcher, |image| {
+                    publish_stack_effect(pool, call.evaluation, Effect::Function(Box::new(image)))
                 })
                 .await?;
             reply = ServiceReply::Published(id);
@@ -535,20 +523,12 @@ impl FunctionGatewayApp {
             let c = call.evaluation.context.clone();
             let id = self
                 .service
-                .publish_stack_esm(request, &c, |image| async move {
-                    let evaluation = call.evaluation;
-                    let result = pool
-                        .publish_stack_resource(&ServiceCall {
-                            evaluation,
-                            effect: Effect::EventSourceMapping(Box::new(image)),
-                        })
-                        .await?;
-                    match result {
-                        ServiceReply::Published(id) => Ok(id),
-                        _ => Err(FunctionError::Service(
-                            "unconfirmed stack publication".into(),
-                        )),
-                    }
+                .publish_stack_esm(request, &c, |image| {
+                    publish_stack_effect(
+                        pool,
+                        call.evaluation,
+                        Effect::EventSourceMapping(Box::new(image)),
+                    )
                 })
                 .await?;
             reply = ServiceReply::Published(id);
@@ -729,6 +709,23 @@ impl FunctionGatewayApp {
             Err(rej) => return plane_rejection_response(rej, &req_id.to_string()),
         };
         execute(&self.service, classified, None).await
+    }
+}
+
+async fn publish_stack_effect(
+    pool: &transport::AgentPool,
+    evaluation: contracts::stack_rpc::mutation::Evaluated,
+    effect: contracts::stack_rpc::mutation::Effect,
+) -> function::FunctionResult<String> {
+    use contracts::stack_rpc::mutation::{ServiceCall, ServiceReply};
+    match pool
+        .publish_stack_resource(&ServiceCall { evaluation, effect })
+        .await?
+    {
+        ServiceReply::Published(id) => Ok(id),
+        _ => Err(FunctionError::Service(
+            "unconfirmed stack publication".into(),
+        )),
     }
 }
 

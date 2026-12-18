@@ -5,7 +5,7 @@
 use crate::cluster::{self, LeafIssuer};
 use crate::stack_support::ensure_auth_tables;
 use auth::{
-    authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
+    authz::{ActorAuthority, UpsertNamespaceInput},
     sigv4::{SigV4Credentials, UNSIGNED_PAYLOAD, sha256_hex, sign_request, sign_v4},
 };
 use contracts::{
@@ -291,76 +291,15 @@ async fn assume_role_creds(
     name: &str,
     inline_policy: Value,
 ) -> TestResult<Credentials> {
-    let actor = ActorAuthority::root();
-    let store = authority.authz_store();
-    let key = authority
-        .create_static_key(
-            admin_cookie,
-            admin_csrf,
-            auth::static_key::CreateStaticKeyRequest {
-                name: name.into(),
-                description: "branch authz e2e".into(),
-                namespace: None,
-                role_arn: None,
-                policy_json: Some(
-                    json!({
-                        "Version": "2012-10-17",
-                        "Statement": [{
-                            "Effect": "Allow",
-                            "Action": contracts::iam_actions::sts::ASSUME_ROLE,
-                            "Resource": "*"
-                        }]
-                    })
-                    .to_string(),
-                ),
-                expires_at: None,
-            },
-        )
-        .await?;
-    let role_arn = contracts::authz::Arn::iam_role("root", name).to_gamja_arn();
-    store.upsert_role(
-        &actor,
-        UpsertRoleInput {
-            namespace: "root".into(),
-            name: name.into(),
-            description: None,
-            trust_policy_json: json!({
-                "Version": "2012-10-17",
-                "Statement": [{
-                    "Effect": "Allow",
-                    "Principal": "*",
-                    "Action": contracts::iam_actions::sts::ASSUME_ROLE
-                }]
-            })
-            .to_string(),
-            inline_policy_json: Some(inline_policy.to_string()),
-            attached_policies: Vec::new(),
-            permission_boundary: None,
-            max_session_secs: 3600,
-            allow_console_admin: false,
-            enabled: true,
-        },
-    )?;
-    let session = authority.signing_session(&key.access_key).await?.unwrap();
-    let sts = authority
-        .assume_role_with_session(
-            &key.access_key,
-            &session,
-            auth::sts::assume::AssumeRoleRequest {
-                role_arn: &role_arn,
-                role_session_name: name,
-                duration_seconds: Some(900),
-                ..Default::default()
-            },
-        )
-        .await?
-        .credentials;
-    Ok(Credentials {
-        access_key_id: sts.access_key_id,
-        secret_access_key: sts.secret_access_key,
-        session_token: Some(sts.session_token.into()),
-        expires_at: Some(sts.expiration),
-    })
+    Ok(crate::common::stack_support::mint_sts_with_policy(
+        authority,
+        admin_cookie,
+        admin_csrf,
+        name,
+        "branch authz e2e",
+        inline_policy.to_string(),
+    )
+    .await?)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

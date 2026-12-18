@@ -7,7 +7,7 @@ use http::{Method, header::AUTHORIZATION};
 use serde_json::json;
 use std::time::Duration;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     net::TcpStream,
     time::{sleep, timeout},
 };
@@ -74,48 +74,11 @@ pub(super) async fn begin_body(
     path: &str,
     length: Option<usize>,
 ) -> BufReader<TcpStream> {
-    let mut stream = TcpStream::connect(fixture.addr()).await.unwrap();
-    let mut head = format!(
-        "{} {path} HTTP/1.1\r\nHost: {}\r\nExpect: 100-continue\r\n",
-        request.method,
-        fixture.addr()
-    );
-    if let Some(length) = length {
-        head.push_str(&format!("Content-Length: {length}\r\n"));
-    } else {
-        head.push_str("Transfer-Encoding: chunked\r\n");
-    }
-    for (name, value) in &request.headers {
-        if name != http::header::HOST {
-            head.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
-        }
-    }
-    head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).await.unwrap();
-    BufReader::new(stream)
+    super::support::begin_raw_body(fixture.addr(), request, path, length).await
 }
 
 pub(super) async fn read_head(stream: &mut BufReader<TcpStream>) -> (String, http::HeaderMap) {
-    timeout(Duration::from_secs(3), async {
-        let mut status = String::new();
-        assert_ne!(stream.read_line(&mut status).await.unwrap(), 0);
-        let mut headers = http::HeaderMap::new();
-        loop {
-            let mut line = String::new();
-            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-            if line == "\r\n" {
-                break;
-            }
-            let (name, value) = line.split_once(':').unwrap();
-            headers.insert(
-                http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
-                http::HeaderValue::from_str(value.trim()).unwrap(),
-            );
-        }
-        (status, headers)
-    })
-    .await
-    .unwrap()
+    super::support::read_raw_head(stream).await
 }
 
 async fn assert_early_error(

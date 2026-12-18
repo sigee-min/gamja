@@ -226,6 +226,31 @@ async fn auth_and_handoff(
     Ok((caller, cp_permit, freshness))
 }
 
+fn parse_json_body<T: serde::de::DeserializeOwned>(
+    req: &ControlHttpRequest<'_>,
+) -> Result<T, Box<Response<Full<Bytes>>>> {
+    serde_json::from_slice(req.body).map_err(|e| {
+        Box::new(json_error(
+            StatusCode::BAD_REQUEST,
+            "InvalidArgument",
+            &format!("invalid JSON body: {e}"),
+            req.req_id,
+        ))
+    })
+}
+
+fn cluster_record_response(
+    status: StatusCode,
+    region: &str,
+    result: Result<KvstoreClusterRecord, ControlOpError>,
+    req_id: &str,
+) -> Response<Full<Bytes>> {
+    match result {
+        Ok(rec) => json_ok(status, &NativeClusterView::from_record(region, rec), req_id),
+        Err(e) => op_error_response(e, req_id),
+    }
+}
+
 async fn handle_create(
     app: Arc<ControlApiApp>,
     req: &ControlHttpRequest<'_>,
@@ -235,16 +260,9 @@ async fn handle_create(
         Ok(ok) => ok,
         Err(resp) => return *resp,
     };
-    let payload: CreateClusterPayload = match serde_json::from_slice(req.body) {
+    let payload: CreateClusterPayload = match parse_json_body(req) {
         Ok(p) => p,
-        Err(e) => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "InvalidArgument",
-                &format!("invalid JSON body: {e}"),
-                req.req_id,
-            );
-        }
+        Err(resp) => return *resp,
     };
     if let Err(e) = validate_cluster_id(&payload.cluster_id) {
         return store_error_response(e, req.req_id);
@@ -252,7 +270,7 @@ async fn handle_create(
     let tls_enabled = payload.tls_enabled.unwrap_or(app.default_tls_enabled);
     let cluster_id = payload.cluster_id;
     let (engine, tags) = (payload.engine, payload.tags);
-    match app
+    let res = app
         .authorize_and_run(
             caller,
             kvstore_actions::CREATE_CLUSTER,
@@ -270,15 +288,8 @@ async fn handle_create(
                 })
             },
         )
-        .await
-    {
-        Ok(rec) => json_ok(
-            StatusCode::CREATED,
-            &NativeClusterView::from_record(&app.region, rec),
-            req.req_id,
-        ),
-        Err(e) => op_error_response(e, req.req_id),
-    }
+        .await;
+    cluster_record_response(StatusCode::CREATED, &app.region, res, req.req_id)
 }
 
 /// Encode a native list page directly from the store records, moving each tag map.
@@ -409,19 +420,12 @@ async fn handle_patch(
     if let Err(e) = validate_cluster_id(cluster_id) {
         return store_error_response(e, req.req_id);
     }
-    let payload: PatchClusterPayload = match serde_json::from_slice(req.body) {
+    let payload: PatchClusterPayload = match parse_json_body(req) {
         Ok(p) => p,
-        Err(e) => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "InvalidArgument",
-                &format!("invalid JSON body: {e}"),
-                req.req_id,
-            );
-        }
+        Err(resp) => return *resp,
     };
     let id = cluster_id.to_owned();
-    match app
+    let res = app
         .authorize_and_run(
             caller,
             kvstore_actions::MODIFY_CLUSTER,
@@ -438,15 +442,8 @@ async fn handle_patch(
                 })
             },
         )
-        .await
-    {
-        Ok(rec) => json_ok(
-            StatusCode::OK,
-            &NativeClusterView::from_record(&app.region, rec),
-            req.req_id,
-        ),
-        Err(e) => op_error_response(e, req.req_id),
-    }
+        .await;
+    cluster_record_response(StatusCode::OK, &app.region, res, req.req_id)
 }
 
 async fn handle_delete(
@@ -463,7 +460,7 @@ async fn handle_delete(
         return store_error_response(e, req.req_id);
     }
     let id = cluster_id.to_owned();
-    match app
+    let res = app
         .authorize_and_run(
             caller,
             kvstore_actions::DELETE_CLUSTER,
@@ -473,15 +470,8 @@ async fn handle_delete(
             cp_permit,
             move |store, ns| store.delete_cluster(&ns, &id),
         )
-        .await
-    {
-        Ok(rec) => json_ok(
-            StatusCode::OK,
-            &NativeClusterView::from_record(&app.region, rec),
-            req.req_id,
-        ),
-        Err(e) => op_error_response(e, req.req_id),
-    }
+        .await;
+    cluster_record_response(StatusCode::OK, &app.region, res, req.req_id)
 }
 
 fn op_error_response(err: ControlOpError, req_id: &str) -> Response<Full<Bytes>> {
