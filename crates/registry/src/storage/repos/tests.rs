@@ -188,6 +188,22 @@ impl Node {
             applier,
         })
     }
+    fn attach_quorum(&self, follower: &Self) -> model::Result<Arc<QuorumCoordinator>> {
+        let coord = QuorumCoordinator::new(
+            QuorumConfig::new(GROUP, ReplicaId([1; 16]), AuthorityTerm(1)),
+            vec![QuorumPeer {
+                replica: ReplicaId([2; 16]),
+                node: "secondary".into(),
+                client: follower.applier.clone(),
+            }],
+            self.state.clone(),
+            self.applier.replicated_log().clone(),
+        )?;
+        self.applier.attach_coordinator(&coord);
+        self.router.attach_quorum_all(&coord)?;
+        follower.router.set_all_follower_mode();
+        Ok(coord)
+    }
 }
 
 #[test]
@@ -197,19 +213,7 @@ fn current_lookup_survives_four_shard_restart_and_promotion() -> model::Result<(
     let order = {
         let primary = Node::open(dir.path(), 1)?;
         let follower = Node::open(dir.path(), 2)?;
-        let coord = QuorumCoordinator::new(
-            QuorumConfig::new(GROUP, ReplicaId([1; 16]), AuthorityTerm(1)),
-            vec![QuorumPeer {
-                replica: ReplicaId([2; 16]),
-                node: "secondary".into(),
-                client: follower.applier.clone(),
-            }],
-            primary.state.clone(),
-            primary.applier.replicated_log().clone(),
-        )?;
-        primary.applier.attach_coordinator(&coord);
-        primary.router.attach_quorum_all(&coord)?;
-        follower.router.set_all_follower_mode();
+        let coord = primary.attach_quorum(&follower)?;
         let state = test_state();
         let workers = primary.start();
         for (s, shard) in primary.router.shards().iter().enumerate() {

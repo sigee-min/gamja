@@ -1,27 +1,4 @@
 use super::super::*;
-use sha2::Digest;
-
-struct Verify {
-    hash: sha2::Sha256,
-    bytes: u64,
-    expected: u64,
-}
-
-impl Write for Verify {
-    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
-        self.bytes = self
-            .bytes
-            .checked_add(input.len() as u64)
-            .filter(|bytes| *bytes <= self.expected)
-            .ok_or_else(|| std::io::Error::other("compose source exceeded expected length"))?;
-        self.hash.update(input);
-        Ok(input.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 
 pub(super) fn try_compose(
     state: &State,
@@ -66,30 +43,17 @@ pub(super) fn try_compose(
             ));
         }
     } else {
-        let mut verify = Verify {
-            hash: sha2::Sha256::new(),
-            bytes: 0,
-            expected: value.bytes,
-        };
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-            for source in &sources {
-                state
-                    .objects
-                    .get_range(source, 0, source.size, &mut verify)?;
-            }
-            Ok(())
-        }))
-        .map_err(|_| Error::new(500, "UNKNOWN", "compose source reader panicked"))??;
-        if verify.bytes != value.bytes {
-            return Err(Error::new(500, "UNKNOWN", "compose source was truncated"));
-        }
-        if format!("sha256:{}", model::hex::encode(&verify.hash.finalize())) != digest {
-            return Err(Error::new(
-                400,
-                "DIGEST_INVALID",
-                "uploaded bytes do not match digest",
-            ));
-        }
+        super::verify_sources_digest(
+            state,
+            &sources,
+            value.bytes,
+            digest,
+            (
+                "compose source exceeded expected length",
+                "compose source reader panicked",
+                "compose source was truncated",
+            ),
+        )?;
     }
 
     let stage = storage::blobs::begin(state, value, rev, digest)?;

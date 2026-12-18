@@ -244,7 +244,7 @@ pub(crate) fn claim_intent(
     Ok(ChunkId::from_bytes(&bytes))
 }
 
-pub(crate) fn delete_intent(state: &State, key: &str, rev: ChunkId) -> Result<()> {
+fn delete_upload_item(state: &State, key: &str, condition: Option<ConditionExpr>) -> Result<()> {
     let tid = state.tables.uploads().map_err(map_table_err)?;
     state
         .tables
@@ -253,11 +253,15 @@ pub(crate) fn delete_intent(state: &State, key: &str, rev: ChunkId) -> Result<()
         .delete_item(&DeleteItemReq {
             table_id: tid,
             key: upload_key(key),
-            condition: Some(rev_cond(rev)),
+            condition,
             return_values: ReturnValues::None,
         })
         .map_err(map_table_err)?;
     Ok(())
+}
+
+pub(crate) fn delete_intent(state: &State, key: &str, rev: ChunkId) -> Result<()> {
+    delete_upload_item(state, key, Some(rev_cond(rev)))
 }
 
 pub(crate) fn put_upload_kv_rev(
@@ -460,19 +464,7 @@ pub(crate) fn clear_gc_marker(state: &State, key: &str) -> Result<()> {
     if !matches!(split_kind_key(key).0, "gc" | "expiry") {
         return Err(Error::unknown());
     }
-    let tid = state.tables.uploads().map_err(map_table_err)?;
-    state
-        .tables
-        .client
-        .tables()
-        .delete_item(&DeleteItemReq {
-            table_id: tid,
-            key: upload_key(key),
-            condition: None,
-            return_values: ReturnValues::None,
-        })
-        .map_err(map_table_err)?;
-    Ok(())
+    delete_upload_item(state, key, None)
 }
 
 pub(crate) fn remove_settled_upload(state: &State, expected: &Upload) -> Result<()> {

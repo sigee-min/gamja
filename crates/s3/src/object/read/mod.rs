@@ -1,21 +1,55 @@
 use super::{ObjectCondition, reject_unsupported_headers, timestamp};
 use crate::{Gateway, authentication::authorize};
 use s3s::{S3Request, S3Response, S3Result, dto::*};
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+struct RequestedChecksums {
+    crc32: Option<String>,
+    crc32c: Option<String>,
+    crc64nvme: Option<String>,
+    md5: Option<String>,
+    sha256: Option<String>,
+}
+
+impl RequestedChecksums {
+    fn take(enabled: bool, checksums: &mut BTreeMap<String, String>) -> Self {
+        if !enabled {
+            return Self::default();
+        }
+        Self {
+            crc32: checksums.remove("crc32"),
+            crc32c: checksums.remove("crc32c"),
+            crc64nvme: checksums.remove("crc64nvme"),
+            md5: checksums.remove("md5"),
+            sha256: checksums.remove("sha256"),
+        }
+    }
+}
+
+fn validate_read_request(
+    version_id: Option<&str>,
+    part_number: Option<i32>,
+    unsupported_range: bool,
+) -> S3Result<()> {
+    if version_id.is_some_and(|value| value != "null") || part_number.is_some() || unsupported_range
+    {
+        return Err(s3s::s3_error!(NotImplemented));
+    }
+    Ok(())
+}
+
 pub(crate) async fn get(
     gateway: &Gateway,
     req: S3Request<GetObjectInput>,
 ) -> S3Result<S3Response<GetObjectOutput>> {
     let dataset = authorize(&gateway.state, &req, &req.input.bucket, false)?;
     reject_unsupported_headers(&req.headers)?;
-    if req
-        .input
-        .version_id
-        .as_deref()
-        .is_some_and(|value| value != "null")
-        || req.input.part_number.is_some()
-    {
-        return Err(s3s::s3_error!(NotImplemented));
-    }
+    validate_read_request(
+        req.input.version_id.as_deref(),
+        req.input.part_number,
+        false,
+    )?;
     let condition = ObjectCondition::parse(
         req.input.if_match,
         req.input.if_none_match,
@@ -35,7 +69,7 @@ pub(crate) async fn get(
     if let Some(ref s) = sse {
         crate::kms::validate_stored_sse_kms(s)?;
     }
-    let meta = prepared.meta;
+    let mut meta = prepared.meta;
     let etag = ETag::Strong(meta.etag);
     let (full, range, body, sse_alg_out, sse_kid_out) = if let Some(sse) = sse {
         let kms = gateway
@@ -84,6 +118,8 @@ pub(crate) async fn get(
     let content_encoding =
         super::encoding::normalize(req.input.response_content_encoding.as_deref(), false)?
             .or(meta.content_encoding);
+    let checksums =
+        RequestedChecksums::take(req.input.checksum_mode.is_some(), &mut meta.checksums);
     let mut response = S3Response::new(GetObjectOutput {
         body: Some(body),
         content_length: Some(length as i64),
@@ -95,36 +131,11 @@ pub(crate) async fn get(
         accept_ranges: Some("bytes".to_owned()),
         server_side_encryption: sse_alg_out,
         ssekms_key_id: sse_kid_out,
-        checksum_crc32: req
-            .input
-            .checksum_mode
-            .is_some()
-            .then(|| meta.checksums.get("crc32").cloned())
-            .flatten(),
-        checksum_crc32c: req
-            .input
-            .checksum_mode
-            .is_some()
-            .then(|| meta.checksums.get("crc32c").cloned())
-            .flatten(),
-        checksum_crc64nvme: req
-            .input
-            .checksum_mode
-            .is_some()
-            .then(|| meta.checksums.get("crc64nvme").cloned())
-            .flatten(),
-        checksum_md5: req
-            .input
-            .checksum_mode
-            .is_some()
-            .then(|| meta.checksums.get("md5").cloned())
-            .flatten(),
-        checksum_sha256: req
-            .input
-            .checksum_mode
-            .is_some()
-            .then(|| meta.checksums.get("sha256").cloned())
-            .flatten(),
+        checksum_crc32: checksums.crc32,
+        checksum_crc32c: checksums.crc32c,
+        checksum_crc64nvme: checksums.crc64nvme,
+        checksum_md5: checksums.md5,
+        checksum_sha256: checksums.sha256,
         ..Default::default()
     });
     if had_range {
@@ -139,16 +150,11 @@ pub(crate) async fn head(
     req: S3Request<HeadObjectInput>,
 ) -> S3Result<S3Response<HeadObjectOutput>> {
     let dataset = authorize(&gateway.state, &req, &req.input.bucket, false)?;
-    if req
-        .input
-        .version_id
-        .as_deref()
-        .is_some_and(|value| value != "null")
-        || req.input.part_number.is_some()
-        || req.input.range.is_some()
-    {
-        return Err(s3s::s3_error!(NotImplemented));
-    }
+    validate_read_request(
+        req.input.version_id.as_deref(),
+        req.input.part_number,
+        req.input.range.is_some(),
+    )?;
     let condition = ObjectCondition::parse(
         req.input.if_match,
         req.input.if_none_match,
@@ -168,7 +174,8 @@ pub(crate) async fn head(
         .as_ref()
         .map(|_| ServerSideEncryption::from_static(crate::kms::SSE_ALGORITHM_KMS));
     let sse_kid_out = sse.map(|s| s.key_id);
-    let etag = ETag::Strong(meta.etag);
+    let checksums =
+        RequestedChecksums::take(req.input.checksum_mode.is_some(), &mut meta.checksums);
     let response = S3Response::new(HeadObjectOutput {
         content_length: Some(content_length),
         content_type: Some(meta.content_type),
@@ -178,41 +185,16 @@ pub(crate) async fn head(
         )?
         .or(meta.content_encoding),
         metadata: Some(meta.metadata.into_iter().collect()),
-        e_tag: Some(etag.clone()),
+        e_tag: Some(ETag::Strong(meta.etag)),
         last_modified: Some(timestamp(meta.modified)),
         accept_ranges: Some("bytes".to_owned()),
         server_side_encryption: sse_alg_out,
         ssekms_key_id: sse_kid_out,
-        checksum_crc32: req
-            .input
-            .checksum_mode
-            .is_some()
-            .then(|| meta.checksums.get("crc32").cloned())
-            .flatten(),
-        checksum_crc32c: req
-            .input
-            .checksum_mode
-            .is_some()
-            .then(|| meta.checksums.get("crc32c").cloned())
-            .flatten(),
-        checksum_crc64nvme: req
-            .input
-            .checksum_mode
-            .is_some()
-            .then(|| meta.checksums.get("crc64nvme").cloned())
-            .flatten(),
-        checksum_md5: req
-            .input
-            .checksum_mode
-            .is_some()
-            .then(|| meta.checksums.get("md5").cloned())
-            .flatten(),
-        checksum_sha256: req
-            .input
-            .checksum_mode
-            .is_some()
-            .then(|| meta.checksums.get("sha256").cloned())
-            .flatten(),
+        checksum_crc32: checksums.crc32,
+        checksum_crc32c: checksums.crc32c,
+        checksum_crc64nvme: checksums.crc64nvme,
+        checksum_md5: checksums.md5,
+        checksum_sha256: checksums.sha256,
         ..Default::default()
     });
     Ok(response)

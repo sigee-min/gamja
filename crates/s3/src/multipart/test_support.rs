@@ -168,8 +168,26 @@ pub async fn assert_zero_copy(
         .upload_id
         .unwrap();
 
-    let mut copy_req = S3Request {
-        input: UploadPartCopyInput::builder()
+    fn signed_req<T>(method: http::Method, input: T) -> S3Request<T> {
+        S3Request {
+            input,
+            method,
+            uri: http::Uri::from_static("/bucket/copied.bin"),
+            headers: http::HeaderMap::new(),
+            extensions: http::Extensions::new(),
+            credentials: Some(s3s::auth::Credentials {
+                access_key: "key".into(),
+                secret_key: "secret".into(),
+            }),
+            region: None,
+            service: None,
+            trailing_headers: None,
+        }
+    }
+
+    let mut copy_req = signed_req(
+        http::Method::PUT,
+        UploadPartCopyInput::builder()
             .bucket("bucket".into())
             .key("copied.bin".into())
             .part_number(1)
@@ -181,18 +199,7 @@ pub async fn assert_zero_copy(
             })
             .build()
             .unwrap(),
-        method: http::Method::PUT,
-        uri: http::Uri::from_static("/bucket/copied.bin"),
-        headers: http::HeaderMap::new(),
-        extensions: http::Extensions::new(),
-        credentials: Some(s3s::auth::Credentials {
-            access_key: "key".into(),
-            secret_key: "secret".into(),
-        }),
-        region: None,
-        service: None,
-        trailing_headers: None,
-    };
+    );
     // Reserve unrelated live in-flight staging bytes from another request before
     // running the zero-copy part clone to verify copy_part never consumes them.
     let unrelated_live_staging = 200_000u64;
@@ -231,8 +238,9 @@ pub async fn assert_zero_copy(
     assert_eq!(gw.state.quota.inflight(), 0);
     assert_eq!(gw.state.quota.used(), expected_durable);
 
-    let mut complete_req = S3Request {
-        input: CompleteMultipartUploadInput::builder()
+    let mut complete_req = signed_req(
+        http::Method::POST,
+        CompleteMultipartUploadInput::builder()
             .bucket("bucket".into())
             .key("copied.bin".into())
             .upload_id(upload_id)
@@ -245,18 +253,7 @@ pub async fn assert_zero_copy(
             }))
             .build()
             .unwrap(),
-        method: http::Method::POST,
-        uri: http::Uri::from_static("/bucket/copied.bin"),
-        headers: http::HeaderMap::new(),
-        extensions: http::Extensions::new(),
-        credentials: Some(s3s::auth::Credentials {
-            access_key: "key".into(),
-            secret_key: "secret".into(),
-        }),
-        region: None,
-        service: None,
-        trailing_headers: None,
-    };
+    );
     crate::authenticate_in_process(&gw, &mut complete_req, "bucket", "s3:PutObject")
         .await
         .unwrap();

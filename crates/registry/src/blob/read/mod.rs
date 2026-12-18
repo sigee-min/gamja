@@ -26,19 +26,7 @@ impl Gateway {
         &self,
         open: impl FnOnce(&crate::server::State) -> Result<ReadReply> + Send + 'static,
     ) -> Result<OpenedRead> {
-        if self.state.is_closed() {
-            return Err(Error::busy());
-        }
-        let permit = self
-            .state
-            .workers
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::busy())?;
-        if self.state.is_closed() {
-            return Err(Error::busy());
-        }
+        let permit = self.acquire_worker().await?;
         let state = self.state.clone();
         tokio::task::spawn_blocking(move || {
             let read = open(&state)?;

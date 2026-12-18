@@ -6,9 +6,8 @@ use crate::{
     wire::{Error, Result},
 };
 use contracts::table::{
-    AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, Item, KeyCondition, KeyScalar,
-    MAX_QUERY_LIMIT, PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TransactWriteAction,
-    TransactWriteReq,
+    AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, Item, KeyScalar, MAX_QUERY_LIMIT,
+    PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TransactWriteAction, TransactWriteReq,
 };
 use model::ChunkId;
 use serde::{Deserialize, Serialize};
@@ -243,22 +242,7 @@ fn catalog_query(tid: TableId, prefix: &str, after: Option<&str>, limit: usize) 
             )]),
         ),
     };
-    QueryReq {
-        table_id: tid,
-        index_name: None,
-        key_condition: KeyCondition {
-            expression: expr,
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: vals,
-        },
-        filter: None,
-        projection_expr: None,
-        expr_attr_names: BTreeMap::new(),
-        consistent_read: true,
-        scan_index_forward: true,
-        limit,
-        exclusive_start_key: None,
-    }
+    super::ordered_query_req(tid, None, expr, vals, true, limit)
 }
 
 pub(crate) fn list_repos(
@@ -275,30 +259,15 @@ fn has_any_repo_rows(state: &State, table_id: Option<TableId>, repo: &str) -> Re
     let Some(tid) = table_id else {
         return Ok(false);
     };
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .query(&QueryReq {
-            table_id: tid,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: "repo = :r".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":r".to_owned(),
-                    AttributeValue::S(repo.to_owned()),
-                )]),
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-            scan_index_forward: true,
-            limit: 1,
-            exclusive_start_key: None,
-        })
-        .map_err(map_table_err)?;
+    let resp = super::query_ordered(
+        state,
+        tid,
+        None,
+        "repo = :r",
+        BTreeMap::from([(":r".to_owned(), AttributeValue::S(repo.to_owned()))]),
+        true,
+        1,
+    )?;
     Ok(!resp.items.is_empty())
 }
 

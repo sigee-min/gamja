@@ -121,24 +121,17 @@ impl Resolved {
 
 // No new pin can commit after the binding has been detached.
 pub(super) fn active(state: &State, stage: &Stage) -> Result<bool> {
-    let page = state.tables.client.tables().query(&QueryReq {
-        table_id: state.tables.uploads()?,
-        index_name: None,
-        key_condition: KeyCondition {
-            expression: "record_kind = :k AND item_key > :a".into(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([
-                (":k".into(), AttributeValue::S(readers(stage))),
-                (":a".into(), AttributeValue::S(format!("{:020}/", now()))),
-            ]),
-        },
-        filter: None,
-        projection_expr: None,
-        expr_attr_names: BTreeMap::new(),
-        consistent_read: true,
-        scan_index_forward: true,
-        limit: 1,
-        exclusive_start_key: None,
-    })?;
+    let page = super::super::query_ordered(
+        state,
+        state.tables.uploads()?,
+        None,
+        "record_kind = :k AND item_key > :a",
+        BTreeMap::from([
+            (":k".into(), AttributeValue::S(readers(stage))),
+            (":a".into(), AttributeValue::S(format!("{:020}/", now()))),
+        ]),
+        true,
+        1,
+    )?;
     Ok(!page.items.is_empty())
 }

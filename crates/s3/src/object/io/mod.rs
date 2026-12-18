@@ -194,13 +194,17 @@ impl Gateway {
         }
     }
 
-    pub(crate) fn stream_read_body(
+    fn spawn_read_stream(
         &self,
         opened: OpenedRead,
-        offset: u64,
         length: u64,
+        produce: impl FnOnce(
+            Box<dyn contracts::shard::ReadBody>,
+            &mut streaming::FrameWriter,
+        ) -> std::io::Result<()>
+        + Send
+        + 'static,
     ) -> S3Result<StreamingBlob> {
-        let frames = opened.read.body.supports_frames();
         let (mut writer, receiver) = streaming::frame_channel(
             streaming::Config {
                 buffer_bytes: self.state.config.limits.stream_buffer_bytes,
@@ -212,21 +216,32 @@ impl Gateway {
         .inspect_err(|error| read_failure("s3_output_reservation", length, 0, error))
         .map_err(storage_error)?;
         let OpenedRead { read, permit } = opened;
-        let body = read.body;
         let producer = writer
             .hold_until_last_frame(Box::new(permit))
             .map_err(storage_error)?;
         crate::server::storage_task(move || {
             let _producer = producer;
-            let mut writer = writer;
+            let result = produce(read.body, &mut writer);
+            writer.finish(result);
+        });
+        let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|item| (item, receiver))
+        });
+        Ok(StreamingBlob::wrap(stream))
+    }
+
+    pub(crate) fn stream_read_body(
+        &self,
+        opened: OpenedRead,
+        offset: u64,
+        length: u64,
+    ) -> S3Result<StreamingBlob> {
+        let frames = opened.read.body.supports_frames();
+        self.spawn_read_stream(opened, length, move |body, writer| {
             let result = if frames {
-                body.frames(offset, length, &mut writer)
+                body.frames(offset, length, writer)
             } else {
-                body.copy(
-                    offset,
-                    length,
-                    &mut contracts::frames::CopyWriter(&mut writer),
-                )
+                body.copy(offset, length, &mut contracts::frames::CopyWriter(writer))
             };
             if let Err(error) = &result {
                 read_failure(
@@ -236,12 +251,8 @@ impl Gateway {
                     error,
                 );
             }
-            writer.finish(result.map_err(|_| std::io::Error::other("owned Storage read failed")));
-        });
-        let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
-            receiver.recv().await.map(|item| (item, receiver))
-        });
-        Ok(StreamingBlob::wrap(stream))
+            result.map_err(|_| std::io::Error::other("owned Storage read failed"))
+        })
     }
 
     /// Stream-decrypt a chunked SSE-KMS object over `plain_range` using a single reusable
@@ -253,31 +264,9 @@ impl Gateway {
         cipher: crate::kms::SseKmsChunkCipher,
     ) -> S3Result<StreamingBlob> {
         let length = plain_range.end - plain_range.start;
-        let (mut writer, receiver) = streaming::frame_channel(
-            streaming::Config {
-                buffer_bytes: self.state.config.limits.stream_buffer_bytes,
-                buffer_count: self.state.config.limits.stream_buffer_count,
-            },
-            length,
-            self.state.config.admission.memory_reserve.as_ref(),
-        )
-        .inspect_err(|error| read_failure("s3_output_reservation", length, 0, error))
-        .map_err(storage_error)?;
-        let OpenedRead { read, permit } = opened;
-        let body = read.body;
-        let producer = writer
-            .hold_until_last_frame(Box::new(permit))
-            .map_err(storage_error)?;
-        crate::server::storage_task(move || {
-            let _producer = producer;
-            let mut writer = writer;
-            let result = stream_decrypt_chunks(body, &cipher, &plain_range, &mut writer);
-            writer.finish(result);
-        });
-        let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
-            receiver.recv().await.map(|item| (item, receiver))
-        });
-        Ok(StreamingBlob::wrap(stream))
+        self.spawn_read_stream(opened, length, move |body, writer| {
+            stream_decrypt_chunks(body, &cipher, &plain_range, writer)
+        })
     }
     pub(crate) async fn head_with_meta(
         &self,

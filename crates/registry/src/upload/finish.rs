@@ -12,6 +12,65 @@ fn digest_failure(state: &State, value: &mut Upload, rev: ChunkId) -> Result<Err
         "uploaded bytes do not match digest",
     ))
 }
+
+struct Verify {
+    hash: sha2::Sha256,
+    bytes: u64,
+    expected: u64,
+    exceeded: &'static str,
+}
+
+impl Write for Verify {
+    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self
+            .bytes
+            .checked_add(input.len() as u64)
+            .filter(|bytes| *bytes <= self.expected)
+            .ok_or_else(|| std::io::Error::other(self.exceeded))?;
+        self.hash.update(input);
+        Ok(input.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn verify_sources_digest(
+    state: &State,
+    sources: &[model::ObjectInfo],
+    expected_bytes: u64,
+    digest: &str,
+    (exceeded, panicked, truncated): (&'static str, &'static str, &'static str),
+) -> Result<()> {
+    let mut verify = Verify {
+        hash: sha2::Sha256::new(),
+        bytes: 0,
+        expected: expected_bytes,
+        exceeded,
+    };
+    // Keep a faulty producer panic outside the caller's upload mutex unwind scope.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        for source in sources {
+            state
+                .objects
+                .get_range(source, 0, source.size, &mut verify)?;
+        }
+        Ok(())
+    }))
+    .map_err(|_| Error::new(500, "UNKNOWN", panicked))??;
+    if verify.bytes != expected_bytes {
+        return Err(Error::new(500, "UNKNOWN", truncated));
+    }
+    if format!("sha256:{}", model::hex::encode(&verify.hash.finalize())) != digest {
+        return Err(Error::new(
+            400,
+            "DIGEST_INVALID",
+            "uploaded bytes do not match digest",
+        ));
+    }
+    Ok(())
+}
 pub(crate) fn finish(
     state: &Arc<State>,
     repo: &str,

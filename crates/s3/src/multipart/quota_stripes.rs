@@ -323,7 +323,28 @@ pub(super) fn charge_with_tx_limit(
             (plan, snap)
         };
 
-        if plan.len() > max_stripes_in_final {
+        let push_stripe_charges =
+            |entries: &[(usize, u64, u64)], actions: &mut Vec<TransactWriteAction>| {
+                let (mut got_s, mut got_b) = (0u64, 0u64);
+                for &(idx, ds, db) in entries {
+                    let s_cap = stripe_cap(max_slots, s_active, idx);
+                    let b_cap = stripe_cap(max_bytes, b_active, idx);
+                    actions.push(build_stripe_add_action(
+                        state.s3_tables.multipart,
+                        idx,
+                        ds as i128,
+                        db as i128,
+                        (ds > 0).then(|| s_cap - ds),
+                        (db > 0).then(|| b_cap - db),
+                    ));
+                    got_s += ds;
+                    got_b += db;
+                }
+                (got_s, got_b)
+            };
+
+        let is_intermediate = plan.len() > max_stripes_in_final;
+        let (actions, intermediate_commit) = if is_intermediate {
             if max_tx_items < 2 || extra.len() + 1 > max_tx_items {
                 rollback_reservation(state, reservation, max_tx_items);
                 return Err(s3s::s3_error!(InternalError));
@@ -334,23 +355,8 @@ pub(super) fn charge_with_tx_limit(
                 .min(plan.len().saturating_sub(leave_for_final))
                 .max(1);
             let chunk = &plan[..chunk_len];
-            let mut got_s = 0u64;
-            let mut got_b = 0u64;
             let mut actions = Vec::with_capacity(chunk.len() + 1);
-            for &(idx, ds, db) in chunk {
-                let s_cap = stripe_cap(max_slots, s_active, idx);
-                let b_cap = stripe_cap(max_bytes, b_active, idx);
-                actions.push(build_stripe_add_action(
-                    state.s3_tables.multipart,
-                    idx,
-                    ds as i128,
-                    db as i128,
-                    (ds > 0).then(|| s_cap - ds),
-                    (db > 0).then(|| b_cap - db),
-                ));
-                got_s += ds;
-                got_b += db;
-            }
+            let (got_s, got_b) = push_stripe_charges(chunk, &mut actions);
             let lease_expires_ms =
                 model::time::now_ms().saturating_add(CHARGE_RESERVATION_LEASE_MS);
             let (next_res, expected_rev) = match &reservation {
@@ -394,10 +400,25 @@ pub(super) fn charge_with_tx_limit(
                     }
                 };
             actions.push(res_put);
-            debug_assert!(actions.len() <= max_tx_items);
+            (actions, Some((next_res, next_rev, got_s, got_b)))
+        } else {
+            let mut actions = Vec::with_capacity(plan.len() + final_extra_items);
+            push_stripe_charges(&plan, &mut actions);
+            actions.extend(extra.iter().cloned());
+            if let Some(existing) = &reservation {
+                actions.push(TransactWriteAction::Delete {
+                    table_id: state.s3_tables.multipart,
+                    key: multipart_key(MP_PK_CHARGE, &existing.value.id),
+                    condition: Some(rev_cond(existing.rev)),
+                });
+            }
+            (actions, None)
+        };
+        debug_assert!(actions.len() <= max_tx_items);
 
-            match transact(state, actions) {
-                Ok(()) => {
+        match transact(state, actions) {
+            Ok(()) => {
+                if let Some((next_res, next_rev, got_s, got_b)) = intermediate_commit {
                     reservation = Some(Loaded {
                         value: next_res,
                         rev: next_rev,
@@ -408,52 +429,6 @@ pub(super) fn charge_with_tx_limit(
                     conflicts = 0;
                     continue;
                 }
-                Err(model::Error::Conflict(_)) => {
-                    if let Some(existing) = &reservation {
-                        match reservation_still_owned(state, existing) {
-                            Ok(true) => {}
-                            Ok(false) => return Err(s3s::s3_error!(OperationAborted)),
-                            Err(err) => return Err(err),
-                        }
-                    } else {
-                        _active_guard = None;
-                    }
-                    last_snapshot = None;
-                    conflicts += 1;
-                    continue;
-                }
-                Err(failure) => {
-                    rollback_reservation(state, reservation, max_tx_items);
-                    return Err(error(failure));
-                }
-            }
-        }
-
-        let mut actions = Vec::with_capacity(plan.len() + final_extra_items);
-        for &(idx, ds, db) in &plan {
-            let s_cap = stripe_cap(max_slots, s_active, idx);
-            let b_cap = stripe_cap(max_bytes, b_active, idx);
-            actions.push(build_stripe_add_action(
-                state.s3_tables.multipart,
-                idx,
-                ds as i128,
-                db as i128,
-                (ds > 0).then(|| s_cap - ds),
-                (db > 0).then(|| b_cap - db),
-            ));
-        }
-        actions.extend(extra.iter().cloned());
-        if let Some(existing) = &reservation {
-            actions.push(TransactWriteAction::Delete {
-                table_id: state.s3_tables.multipart,
-                key: multipart_key(MP_PK_CHARGE, &existing.value.id),
-                condition: Some(rev_cond(existing.rev)),
-            });
-        }
-        debug_assert!(actions.len() <= max_tx_items);
-
-        match transact(state, actions) {
-            Ok(()) => {
                 if plan.len() > 1 {
                     STRIPE_CURSOR.fetch_add(plan.len() - 1, Ordering::Relaxed);
                 }
@@ -466,8 +441,10 @@ pub(super) fn charge_with_tx_limit(
                         Ok(false) => return Err(s3s::s3_error!(OperationAborted)),
                         Err(err) => return Err(err),
                     }
+                } else if is_intermediate {
+                    _active_guard = None;
                 }
-                last_snapshot = Some(snap);
+                last_snapshot = (!is_intermediate).then_some(snap);
                 conflicts += 1;
                 continue;
             }

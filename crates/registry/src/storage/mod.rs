@@ -13,7 +13,8 @@ use crate::{
     wire::{self, Error, Result},
 };
 use contracts::table::{
-    AttributeValue, ConditionExpr, Item, PlatformTableClient, TableConflict, TableId,
+    AttributeValue, ConditionExpr, Item, KeyCondition, PlatformTableClient, QueryReq, QueryResp,
+    TableConflict, TableId,
 };
 use model::ChunkId;
 use serde::{Serialize, de::DeserializeOwned};
@@ -267,4 +268,55 @@ pub(super) fn rev_cond(rev: ChunkId) -> ConditionExpr {
         expr_attr_names: BTreeMap::new(),
         expr_attr_values: BTreeMap::from([(":rev".to_owned(), AttributeValue::B(rev.0.to_vec()))]),
     }
+}
+
+pub(super) fn ordered_query_req(
+    table_id: TableId,
+    index_name: Option<&str>,
+    expression: impl Into<String>,
+    expr_attr_values: BTreeMap<String, AttributeValue>,
+    consistent_read: bool,
+    limit: usize,
+) -> QueryReq {
+    QueryReq {
+        table_id,
+        index_name: index_name.map(str::to_owned),
+        key_condition: KeyCondition {
+            expression: expression.into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values,
+        },
+        filter: None,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read,
+        scan_index_forward: true,
+        limit,
+        exclusive_start_key: None,
+    }
+}
+
+pub(super) fn query_ordered(
+    state: &State,
+    table_id: TableId,
+    index_name: Option<&str>,
+    expression: impl Into<String>,
+    expr_attr_values: BTreeMap<String, AttributeValue>,
+    consistent_read: bool,
+    limit: usize,
+) -> Result<QueryResp> {
+    let req = ordered_query_req(
+        table_id,
+        index_name,
+        expression,
+        expr_attr_values,
+        consistent_read,
+        limit,
+    );
+    state
+        .tables
+        .client
+        .tables()
+        .query(&req)
+        .map_err(map_table_err)
 }

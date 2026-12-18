@@ -1,7 +1,7 @@
 use super::{
     encoded, extract_val,
     gc::gc_key,
-    manifest_sk, map_table_err, referrer_prefix, referrer_sk,
+    manifest_sk, map_table_err, query_ordered, referrer_prefix, referrer_sk,
     repos::{RepoRecord, guard},
     rev_cond, tag_sk,
 };
@@ -11,35 +11,30 @@ use crate::{
     wire::Result,
 };
 use contracts::table::{
-    AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, DeleteItemReq, GetItemReq,
-    KeyCondition, KeyScalar, MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT, QueryReq, ReturnValues,
-    TableKey, TransactWriteAction, TransactWriteReq,
+    AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, DeleteItemReq, GetItemReq, Item,
+    KeyScalar, MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT, ReturnValues, TableId, TableKey,
+    TransactWriteAction, TransactWriteReq,
 };
 use model::ChunkId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MAX_BATCH_GET_RETRIES: usize = 4;
 
-fn manifest_key(repo: &str, sk: &str) -> TableKey {
+fn repo_sk_key(repo: &str, sk: &str) -> TableKey {
     TableKey {
         pk: KeyScalar::String(repo.to_owned()),
         sk: Some(KeyScalar::String(sk.to_owned())),
     }
 }
 
-fn tag_key(repo: &str, sk: &str) -> TableKey {
-    TableKey {
-        pk: KeyScalar::String(repo.to_owned()),
-        sk: Some(KeyScalar::String(sk.to_owned())),
-    }
-}
-
-pub(crate) fn load_manifest(
+fn load_repo_item<T>(
     state: &State,
+    tid: Option<TableId>,
     repo: &str,
-    digest: &str,
-) -> Result<Option<(Record, ChunkId)>> {
-    let Some(tid) = state.tables.manifests_opt().map_err(map_table_err)? else {
+    sk: &str,
+    extract: impl FnOnce(&Item) -> Result<T>,
+) -> Result<Option<T>> {
+    let Some(table_id) = tid else {
         return Ok(None);
     };
     let resp = state
@@ -47,14 +42,29 @@ pub(crate) fn load_manifest(
         .client
         .tables()
         .get_item(&GetItemReq {
-            table_id: tid,
-            key: manifest_key(repo, &manifest_sk(digest)),
+            table_id,
+            key: repo_sk_key(repo, sk),
             consistent_read: true,
             projection_expr: None,
             expr_attr_names: BTreeMap::new(),
         })
         .map_err(map_table_err)?;
-    resp.item.as_ref().map(extract_val::<Record>).transpose()
+    resp.item.as_ref().map(extract).transpose()
+}
+
+pub(crate) fn load_manifest(
+    state: &State,
+    repo: &str,
+    digest: &str,
+) -> Result<Option<(Record, ChunkId)>> {
+    let tid = state.tables.manifests_opt().map_err(map_table_err)?;
+    load_repo_item(
+        state,
+        tid,
+        repo,
+        &manifest_sk(digest),
+        extract_val::<Record>,
+    )
 }
 
 pub(crate) fn batch_get_manifests(
@@ -72,7 +82,7 @@ pub(crate) fn batch_get_manifests(
     let mut unique_keys = Vec::with_capacity(digests.len());
     for digest in digests {
         if seen.insert(digest.as_str()) {
-            unique_keys.push(manifest_key(repo, &manifest_sk(digest)));
+            unique_keys.push(repo_sk_key(repo, &manifest_sk(digest)));
         }
     }
 
@@ -150,25 +160,69 @@ pub(crate) fn load_tag(
     repo: &str,
     tag_name: &str,
 ) -> Result<Option<(Tag, ChunkId)>> {
-    let Some(tid) = state.tables.tags_opt().map_err(map_table_err)? else {
-        return Ok(None);
+    let tid = state.tables.tags_opt().map_err(map_table_err)?;
+    load_repo_item(
+        state,
+        tid,
+        repo,
+        &tag_sk(tag_name),
+        super::tag_index::extract_tag,
+    )
+}
+
+fn list_repo_page<T>(
+    state: &State,
+    tid: Option<TableId>,
+    repo: &str,
+    (sk_attr, prefix): (&str, Option<&str>),
+    after: Option<String>,
+    limit: usize,
+    decode: impl Fn(&Item) -> Result<T>,
+) -> Result<(Vec<T>, bool)> {
+    if limit == 0 {
+        return Ok((Vec::new(), false));
+    }
+    let Some(tid) = tid else {
+        return Ok((Vec::new(), false));
     };
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .get_item(&GetItemReq {
-            table_id: tid,
-            key: tag_key(repo, &tag_sk(tag_name)),
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })
-        .map_err(map_table_err)?;
-    resp.item
-        .as_ref()
-        .map(super::tag_index::extract_tag)
-        .transpose()
+    let mut vals = BTreeMap::from([(":r".to_owned(), AttributeValue::S(repo.to_owned()))]);
+    let expr = if let Some(after) = after {
+        vals.insert(":a".to_owned(), AttributeValue::S(after));
+        format!("repo = :r AND {sk_attr} > :a")
+    } else if let Some(prefix) = prefix {
+        vals.insert(":p".to_owned(), AttributeValue::S(prefix.to_owned()));
+        format!("repo = :r AND begins_with({sk_attr}, :p)")
+    } else {
+        "repo = :r".to_owned()
+    };
+    let resp = query_ordered(
+        state,
+        tid,
+        None,
+        expr,
+        vals,
+        true,
+        limit.saturating_add(1).min(MAX_QUERY_LIMIT),
+    )?;
+    let mut out = Vec::with_capacity(resp.items.len().min(limit));
+    let mut more = resp.last_evaluated_key.is_some();
+    for item in resp.items {
+        if let Some(prefix) = prefix {
+            let Some(AttributeValue::S(sk)) = item.get(sk_attr) else {
+                continue;
+            };
+            if !sk.starts_with(prefix) {
+                more = false;
+                break;
+            }
+        }
+        if out.len() == limit {
+            more = true;
+            break;
+        }
+        out.push(decode(&item)?);
+    }
+    Ok((out, more))
 }
 
 pub(crate) fn list_manifests(
@@ -177,66 +231,16 @@ pub(crate) fn list_manifests(
     after_digest: Option<&str>,
     limit: usize,
 ) -> Result<(Vec<(Record, ChunkId)>, bool)> {
-    if limit == 0 {
-        return Ok((Vec::new(), false));
-    }
-    let (expr, vals) = match after_digest {
-        Some(d) => (
-            "repo = :r AND digest > :a".to_owned(),
-            BTreeMap::from([
-                (":r".to_owned(), AttributeValue::S(repo.to_owned())),
-                (":a".to_owned(), AttributeValue::S(manifest_sk(d))),
-            ]),
-        ),
-        None => (
-            "repo = :r AND begins_with(digest, :p)".to_owned(),
-            BTreeMap::from([
-                (":r".to_owned(), AttributeValue::S(repo.to_owned())),
-                (":p".to_owned(), AttributeValue::S("m/".to_owned())),
-            ]),
-        ),
-    };
-    let Some(tid) = state.tables.manifests_opt().map_err(map_table_err)? else {
-        return Ok((Vec::new(), false));
-    };
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .query(&QueryReq {
-            table_id: tid,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: expr,
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: vals,
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-            scan_index_forward: true,
-            limit: limit.saturating_add(1).min(MAX_QUERY_LIMIT),
-            exclusive_start_key: None,
-        })
-        .map_err(map_table_err)?;
-    let mut out = Vec::with_capacity(resp.items.len().min(limit));
-    let mut more = resp.last_evaluated_key.is_some();
-    for item in resp.items {
-        let Some(AttributeValue::S(sk)) = item.get("digest") else {
-            continue;
-        };
-        if !sk.starts_with("m/") {
-            more = false;
-            break;
-        }
-        if out.len() == limit {
-            more = true;
-            break;
-        }
-        out.push(extract_val::<Record>(&item)?);
-    }
-    Ok((out, more))
+    let tid = state.tables.manifests_opt().map_err(map_table_err)?;
+    list_repo_page(
+        state,
+        tid,
+        repo,
+        ("digest", Some("m/")),
+        after_digest.map(manifest_sk),
+        limit,
+        extract_val::<Record>,
+    )
 }
 
 pub(crate) fn list_tags(
@@ -245,56 +249,16 @@ pub(crate) fn list_tags(
     after_tag: Option<&str>,
     limit: usize,
 ) -> Result<(Vec<(Tag, ChunkId)>, bool)> {
-    if limit == 0 {
-        return Ok((Vec::new(), false));
-    }
-    let (expr, vals) = match after_tag {
-        Some(t) => (
-            "repo = :r AND tag > :a".to_owned(),
-            BTreeMap::from([
-                (":r".to_owned(), AttributeValue::S(repo.to_owned())),
-                (":a".to_owned(), AttributeValue::S(tag_sk(t))),
-            ]),
-        ),
-        None => (
-            "repo = :r".to_owned(),
-            BTreeMap::from([(":r".to_owned(), AttributeValue::S(repo.to_owned()))]),
-        ),
-    };
-    let Some(tid) = state.tables.tags_opt().map_err(map_table_err)? else {
-        return Ok((Vec::new(), false));
-    };
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .query(&QueryReq {
-            table_id: tid,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: expr,
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: vals,
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-            scan_index_forward: true,
-            limit: limit.saturating_add(1).min(MAX_QUERY_LIMIT),
-            exclusive_start_key: None,
-        })
-        .map_err(map_table_err)?;
-    let mut out = Vec::with_capacity(resp.items.len().min(limit));
-    let mut more = resp.last_evaluated_key.is_some();
-    for item in resp.items {
-        if out.len() == limit {
-            more = true;
-            break;
-        }
-        out.push(super::tag_index::extract_tag(&item)?);
-    }
-    Ok((out, more))
+    let tid = state.tables.tags_opt().map_err(map_table_err)?;
+    list_repo_page(
+        state,
+        tid,
+        repo,
+        ("tag", None),
+        after_tag.map(tag_sk),
+        limit,
+        super::tag_index::extract_tag,
+    )
 }
 
 pub(crate) fn list_referrers(
@@ -304,67 +268,17 @@ pub(crate) fn list_referrers(
     after_digest: Option<&str>,
     limit: usize,
 ) -> Result<(Vec<Record>, bool)> {
-    if limit == 0 {
-        return Ok((Vec::new(), false));
-    }
     let prefix = referrer_prefix(subject);
-    let (expr, vals) = match after_digest {
-        Some(d) => (
-            "repo = :r AND digest > :a".to_owned(),
-            BTreeMap::from([
-                (":r".to_owned(), AttributeValue::S(repo.to_owned())),
-                (":a".to_owned(), AttributeValue::S(referrer_sk(subject, d))),
-            ]),
-        ),
-        None => (
-            "repo = :r AND begins_with(digest, :p)".to_owned(),
-            BTreeMap::from([
-                (":r".to_owned(), AttributeValue::S(repo.to_owned())),
-                (":p".to_owned(), AttributeValue::S(prefix.clone())),
-            ]),
-        ),
-    };
-    let Some(tid) = state.tables.manifests_opt().map_err(map_table_err)? else {
-        return Ok((Vec::new(), false));
-    };
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .query(&QueryReq {
-            table_id: tid,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: expr,
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: vals,
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-            scan_index_forward: true,
-            limit: limit.saturating_add(1).min(MAX_QUERY_LIMIT),
-            exclusive_start_key: None,
-        })
-        .map_err(map_table_err)?;
-    let mut out = Vec::with_capacity(resp.items.len().min(limit));
-    let mut more = resp.last_evaluated_key.is_some();
-    for item in resp.items {
-        let Some(AttributeValue::S(sk)) = item.get("digest") else {
-            continue;
-        };
-        if !sk.starts_with(&prefix) {
-            more = false;
-            break;
-        }
-        if out.len() == limit {
-            more = true;
-            break;
-        }
-        out.push(extract_val::<Record>(&item)?.0);
-    }
-    Ok((out, more))
+    let tid = state.tables.manifests_opt().map_err(map_table_err)?;
+    list_repo_page(
+        state,
+        tid,
+        repo,
+        ("digest", Some(&prefix)),
+        after_digest.map(|d| referrer_sk(subject, d)),
+        limit,
+        |item| Ok(extract_val::<Record>(item)?.0),
+    )
 }
 
 pub(crate) enum Publication<'a> {
@@ -471,7 +385,7 @@ pub(crate) fn delete_tag_if_rev(
         .tables()
         .delete_item(&DeleteItemReq {
             table_id: tags_id,
-            key: tag_key(repo, &tag_sk(tag_name)),
+            key: repo_sk_key(repo, &tag_sk(tag_name)),
             condition: Some(rev_cond(rev)),
             return_values: ReturnValues::None,
         })
@@ -500,14 +414,14 @@ pub(crate) fn delete_manifest_tx(
         super::gc::enqueue(state, &entry, &bytes)?,
         TransactWriteAction::Delete {
             table_id: manifests_id,
-            key: manifest_key(repo, &manifest_sk(digest)),
+            key: repo_sk_key(repo, &manifest_sk(digest)),
             condition: Some(rev_cond(rev)),
         },
     ];
     if let Some(sub) = &record.subject {
         actions.push(TransactWriteAction::Delete {
             table_id: manifests_id,
-            key: manifest_key(repo, &referrer_sk(sub, digest)),
+            key: repo_sk_key(repo, &referrer_sk(sub, digest)),
             condition: None,
         });
     }

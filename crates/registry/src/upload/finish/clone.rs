@@ -1,24 +1,5 @@
 use super::super::*;
-use sha2::Digest;
-struct Verify {
-    hash: sha2::Sha256,
-    bytes: u64,
-    expected: u64,
-}
-impl Write for Verify {
-    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
-        self.bytes = self
-            .bytes
-            .checked_add(input.len() as u64)
-            .filter(|bytes| *bytes <= self.expected)
-            .ok_or_else(|| std::io::Error::other("clone source exceeded expected length"))?;
-        self.hash.update(input);
-        Ok(input.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
+
 pub(super) fn verified_source(
     state: &State,
     value: &Upload,
@@ -48,27 +29,16 @@ pub(super) fn verified_source(
         }
         return Ok(Some(source));
     }
-    let mut verify = Verify {
-        hash: sha2::Sha256::new(),
-        bytes: 0,
-        expected: source.size,
-    };
-    // Keep a faulty producer panic outside the caller's upload mutex unwind scope.
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        state
-            .objects
-            .get_range(&source, 0, source.size, &mut verify)
-    }))
-    .map_err(|_| Error::new(500, "UNKNOWN", "clone source reader panicked"))??;
-    if verify.bytes != source.size {
-        return Err(Error::new(500, "UNKNOWN", "clone source was truncated"));
-    }
-    if format!("sha256:{}", model::hex::encode(&verify.hash.finalize())) != digest {
-        return Err(Error::new(
-            400,
-            "DIGEST_INVALID",
-            "uploaded bytes do not match digest",
-        ));
-    }
+    super::verify_sources_digest(
+        state,
+        std::slice::from_ref(&source),
+        source.size,
+        digest,
+        (
+            "clone source exceeded expected length",
+            "clone source reader panicked",
+            "clone source was truncated",
+        ),
+    )?;
     Ok(Some(source))
 }

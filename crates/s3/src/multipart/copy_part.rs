@@ -18,7 +18,7 @@ use super::{
 use crate::{
     Gateway,
     authentication::authorize,
-    object::{ObjectCondition, now, reject_unsupported_headers, timestamp, validate_copy_source},
+    object::{ObjectCondition, now, reject_unsupported_headers, timestamp},
     server::{random_id, safe_id},
 };
 
@@ -279,17 +279,8 @@ fn validate_copy_request(
         return Err(s3s::s3_error!(InvalidArgument));
     }
     safe_id(&req.input.upload_id)?;
-    let CopySource::Bucket {
-        bucket,
-        key,
-        version_id,
-    } = req.input.copy_source.clone()
-    else {
-        return Err(s3s::s3_error!(NotImplemented));
-    };
-    validate_copy_source(&bucket, &key)?;
-    if version_id.as_deref().is_some_and(|value| value != "null")
-        || req.input.copy_source_sse_customer_algorithm.is_some()
+    let (bucket, key) = crate::object::parse_copy_source_bucket(&req.input.copy_source)?;
+    if req.input.copy_source_sse_customer_algorithm.is_some()
         || req.input.copy_source_sse_customer_key.is_some()
         || req.input.copy_source_sse_customer_key_md5.is_some()
         || req.input.sse_customer_algorithm.is_some()

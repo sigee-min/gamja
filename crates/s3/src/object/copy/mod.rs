@@ -1,6 +1,6 @@
 use super::{
     ObjectCondition as S3Condition, encode_meta, now, publish_object, reject_unsupported_headers,
-    storage_error, timestamp, validate_copy_source, validate_metadata,
+    storage_error, timestamp, validate_metadata,
 };
 use crate::{Gateway, authentication::authorize};
 use contracts::object_meta::ObjectMeta;
@@ -336,18 +336,7 @@ pub(crate) async fn copy(
     }
     let content_encoding =
         super::encoding::request(req.input.content_encoding.as_deref(), &req.headers, false)?;
-    let CopySource::Bucket {
-        bucket,
-        key,
-        version_id,
-    } = req.input.copy_source.clone()
-    else {
-        return Err(s3s::s3_error!(NotImplemented));
-    };
-    if version_id.as_deref().is_some_and(|value| value != "null") {
-        return Err(s3s::s3_error!(NotImplemented));
-    }
-    validate_copy_source(&bucket, &key)?;
+    let (bucket, key) = super::parse_copy_source_bucket(&req.input.copy_source)?;
     let source_condition = S3Condition::parse(
         req.input.copy_source_if_match.clone(),
         req.input.copy_source_if_none_match.clone(),

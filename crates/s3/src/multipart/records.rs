@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, DeleteItemReq, GetItemReq, Item,
-    KeyCondition, KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, QueryReq, ReturnValues, TableId,
-    TableKey, TransactWriteAction, TransactWriteReq,
+    KeyCondition, KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, QueryReq, QueryResp,
+    ReturnValues, TableId, TableKey, TransactWriteAction, TransactWriteReq,
     platform_specs::{s3_multipart_spec, s3_parts_spec, s3_uploads_spec},
 };
 use model::ChunkId;
@@ -358,6 +358,88 @@ pub(super) fn load_charge_reservation(
         .transpose()
 }
 
+pub(super) fn query_table(
+    tables: &S3Tables,
+    table_id: TableId,
+    index_name: Option<&str>,
+    expression: impl Into<String>,
+    expr_attr_values: BTreeMap<String, AttributeValue>,
+    consistent_read: bool,
+    limit: usize,
+) -> model::Result<QueryResp> {
+    tables.client.tables().query(&QueryReq {
+        table_id,
+        index_name: index_name.map(str::to_owned),
+        key_condition: KeyCondition {
+            expression: expression.into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values,
+        },
+        filter: None,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        scan_index_forward: true,
+        consistent_read,
+        limit,
+        exclusive_start_key: None,
+    })
+}
+
+pub(super) fn query_upload_parts(
+    state: &crate::server::State,
+    id: &str,
+    after_part: Option<i32>,
+    limit: usize,
+) -> S3Result<QueryResp> {
+    let mut vals = BTreeMap::from([(":id".to_owned(), AttributeValue::S(id.to_owned()))]);
+    let expr = if let Some(marker) = after_part {
+        vals.insert(":m".to_owned(), AttributeValue::N(marker.to_string()));
+        "upload_id = :id AND part_number > :m"
+    } else {
+        "upload_id = :id"
+    };
+    query_table(
+        &state.s3_tables,
+        state.s3_tables.parts,
+        None,
+        expr,
+        vals,
+        true,
+        limit,
+    )
+    .map_err(error)
+}
+
+pub(super) fn query_dataset_uploads(
+    state: &crate::server::State,
+    dataset: u64,
+    prefix: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> S3Result<QueryResp> {
+    let mut vals = BTreeMap::from([(
+        ":ds".to_owned(),
+        AttributeValue::S(dataset_key_val(dataset)),
+    )]);
+    let expr = if let Some(after) = after {
+        vals.insert(":a".to_owned(), AttributeValue::S(after.to_owned()));
+        "dataset_key = :ds AND object_sort > :a"
+    } else {
+        vals.insert(":p".to_owned(), AttributeValue::S(prefix.to_owned()));
+        "dataset_key = :ds AND begins_with(object_sort, :p)"
+    };
+    query_table(
+        &state.s3_tables,
+        state.s3_tables.uploads,
+        Some("by_dataset"),
+        expr,
+        vals,
+        false,
+        limit,
+    )
+    .map_err(error)
+}
+
 pub(super) fn query_multipart_keys(
     state: &crate::server::State,
     pk: &str,
@@ -368,35 +450,24 @@ pub(super) fn query_multipart_keys(
     let mut vals = BTreeMap::from([(":pk".to_owned(), AttributeValue::S(pk.to_owned()))]);
     let expr = if let Some(a) = after {
         vals.insert(":a".to_owned(), AttributeValue::S(a.to_owned()));
-        "pk = :pk AND sk > :a".to_owned()
+        "pk = :pk AND sk > :a"
     } else if let Some(p) = sk_prefix {
         vals.insert(":p".to_owned(), AttributeValue::S(p.to_owned()));
-        "pk = :pk AND begins_with(sk, :p)".to_owned()
+        "pk = :pk AND begins_with(sk, :p)"
     } else {
-        "pk = :pk".to_owned()
+        "pk = :pk"
     };
     let req_limit = limit.clamp(1, MAX_QUERY_LIMIT);
-    let resp = state
-        .s3_tables
-        .client
-        .tables()
-        .query(&QueryReq {
-            table_id: state.s3_tables.multipart,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: expr,
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: vals,
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            scan_index_forward: true,
-            consistent_read: true,
-            limit: req_limit,
-            exclusive_start_key: None,
-        })
-        .map_err(error)?;
+    let resp = query_table(
+        &state.s3_tables,
+        state.s3_tables.multipart,
+        None,
+        expr,
+        vals,
+        true,
+        req_limit,
+    )
+    .map_err(error)?;
     let mut keys = Vec::with_capacity(resp.items.len());
     for item in resp.items {
         let Some(AttributeValue::S(sk)) = item.get("sk") else {
