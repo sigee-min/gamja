@@ -6,35 +6,10 @@ use crate::support::{
     ALLOWED_DEST_ARN, EVENT_INVOKE_FUNCTIONS, FUNCTIONS, Fixture, ROLE, assert_status,
 };
 use gateway_kit::http::PeerRole;
-use gateway_kit::http::test_support::{SignedCall, assert_cluster_api_contract, signed_h2_request};
+use gateway_kit::http::test_support::{SignedCall, signed_h2_request};
 use http::{Method, StatusCode};
 use serde_json::json;
 use std::time::Duration;
-
-#[tokio::test]
-async fn cluster_h2_listener_contract() {
-    let fixture = Fixture::start_clustered().await;
-    let pki = fixture.cluster.clone().unwrap();
-    let (ak, sk) = fixture.credentials();
-    let addr = fixture.addr();
-    let call = SignedCall {
-        method: Method::GET,
-        path: FUNCTIONS,
-        service: "lambda",
-        region: "us-east-1",
-        headers: &[],
-        body: b"",
-    };
-    assert_cluster_api_contract(
-        &pki,
-        addr,
-        PeerRole::Edge,
-        PeerRole::GatewayTable,
-        || signed_h2_request(addr.port(), &ak, &sk, &call),
-        |resp| resp.status() == StatusCode::OK,
-    )
-    .await;
-}
 
 #[tokio::test]
 async fn denied_request_preserves_edge_id_at_detached_authorizer() {

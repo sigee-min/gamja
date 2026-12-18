@@ -95,6 +95,7 @@ impl Drop for Server {
     }
 }
 
+#[allow(dead_code)]
 pub struct FixedClock(pub u64);
 
 impl model::time::Clock for FixedClock {
@@ -327,13 +328,6 @@ impl Fixture {
 
     pub async fn start_with_config(config: FunctionGatewayConfig) -> Self {
         Self::start_with_caller(PassRole::Lambda, config, None, None).await
-    }
-
-    pub async fn start_with_config_and_clock(
-        config: FunctionGatewayConfig,
-        plane_clock: Arc<dyn model::time::Clock>,
-    ) -> Self {
-        Self::start_with_caller(PassRole::Lambda, config, None, Some(plane_clock)).await
     }
 
     /// Serve the gateway over cluster h2 mTLS (`PeerRole::GatewayFunction` leaf).

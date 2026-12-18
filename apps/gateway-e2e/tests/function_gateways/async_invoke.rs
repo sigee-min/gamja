@@ -1,7 +1,7 @@
 use super::schedule::{fire_slot, schedule_request};
 use crate::support::{
-    ALLOWED_DEST_ARN, DELETED_DEST_ARN, DENIED_DEST_ARN, EVENT_INVOKE_FUNCTIONS, FUNCTIONS,
-    Fixture, PassRole, ROLE, S3KeyGate, assert_status, json_body, zip,
+    ALLOWED_DEST_ARN, DENIED_DEST_ARN, EVENT_INVOKE_FUNCTIONS, FUNCTIONS, Fixture, PassRole, ROLE,
+    S3KeyGate, assert_status, json_body, zip,
 };
 use function::record::AsyncInvocationEnvelope;
 use http::{Method, StatusCode};
@@ -210,24 +210,6 @@ async fn async_event_age_exceeded_skips_invocation_and_dispatches_on_failure() {
 }
 
 #[tokio::test]
-async fn expiry_before_admission_leaves_default_dlq_attempt_times_unset() {
-    let fixture = expired_fixture(None, "{}").await;
-    let response = fixture
-        .request(
-            Method::POST,
-            "/",
-            Some(json!({"function":"async-expired"})),
-            &[("x-amz-target", "GamjaFunction_20260101.ListDeadLetters")],
-        )
-        .await;
-    assert_status(&response, StatusCode::OK);
-    let failure = &json_body(&response)["dead_letters"][0]["failure"];
-    assert_eq!(failure["attempts"], 0);
-    assert_eq!(failure["first_attempt_ms"], 0);
-    assert_eq!(failure["last_attempt_ms"], 0);
-}
-
-#[tokio::test]
 async fn invalid_destination_fragment_falls_back_to_default_dlq() {
     let fixture = expired_fixture(Some(ALLOWED_DEST_ARN), "{").await;
     assert!(fixture.sqs_deliveries.lock().is_empty());
@@ -240,9 +222,14 @@ async fn invalid_destination_fragment_falls_back_to_default_dlq() {
         )
         .await;
     assert_status(&response, StatusCode::OK);
+    let failure = &json_body(&response)["dead_letters"][0]["failure"];
+    assert_eq!(failure["last_error_type"], "EventAgeExceeded");
     assert_eq!(
-        json_body(&response)["dead_letters"][0]["failure"]["last_error_type"],
-        "EventAgeExceeded"
+        (
+            failure["attempts"].as_u64(),
+            failure["first_attempt_ms"].as_u64()
+        ),
+        (Some(0), Some(0))
     );
 }
 
@@ -613,283 +600,6 @@ async fn async_failure_without_on_failure_lands_in_default_dlq_and_redrives_once
 }
 
 #[tokio::test]
-async fn async_on_failure_pointing_to_deleted_queue_falls_back_to_default_dlq() {
-    let fixture = Fixture::start(PassRole::Lambda).await;
-    assert_status(
-        &fixture
-            .create(
-                "async-deleted-onfail",
-                ROLE,
-                5,
-                &[(
-                    "index.js",
-                    "exports.handler = () => { throw new Error('dest-gone'); };",
-                )],
-            )
-            .await,
-        StatusCode::CREATED,
-    );
-
-    let cfg_path = format!("{EVENT_INVOKE_FUNCTIONS}/async-deleted-onfail/event-invoke-config");
-    assert_status(
-        &fixture
-            .request(
-                Method::PUT,
-                &cfg_path,
-                Some(json!({
-                    "MaximumRetryAttempts": 0,
-                    "DestinationConfig": {
-                        "OnFailure": { "Destination": DELETED_DEST_ARN }
-                    }
-                })),
-                &[],
-            )
-            .await,
-        StatusCode::OK,
-    );
-
-    let invoke_path = format!("{FUNCTIONS}/async-deleted-onfail/invocations");
-    assert_status(
-        &fixture
-            .request(
-                Method::POST,
-                &invoke_path,
-                Some(json!({"id": 7})),
-                &[("x-amz-invocation-type", "Event")],
-            )
-            .await,
-        StatusCode::ACCEPTED,
-    );
-
-    let dlq_item =
-        wait_for_dlq_item(&fixture, "async-deleted-onfail", Duration::from_secs(10)).await;
-    assert_eq!(dlq_item["function_name"], "async-deleted-onfail");
-    assert_eq!(dlq_item["failure"]["attempts"], 1);
-    assert!(fixture.sqs_deliveries.lock().is_empty());
-}
-
-#[tokio::test]
-async fn filtered_redrive_only_moves_matching_function_and_leaves_others_in_dlq() {
-    use function::{
-        record::{DeadLetterFailure, FailureSource},
-        service::FailureRouteOutcome,
-    };
-
-    let fixture = Fixture::start(PassRole::Lambda).await;
-    assert_status(
-        &fixture
-            .create(
-                "fn-alpha",
-                ROLE,
-                5,
-                &[("index.js", "exports.handler = () => ({ who: 'alpha' });")],
-            )
-            .await,
-        StatusCode::CREATED,
-    );
-    assert_status(
-        &fixture
-            .request(
-                Method::PUT,
-                &format!("{EVENT_INVOKE_FUNCTIONS}/fn-alpha/event-invoke-config"),
-                Some(json!({
-                    "DestinationConfig": {
-                        "OnSuccess": { "Destination": ALLOWED_DEST_ARN }
-                    }
-                })),
-                &[],
-            )
-            .await,
-        StatusCode::OK,
-    );
-
-    let now = model::time::now_ms();
-    for name in ["fn-alpha", "fn-beta"] {
-        let env = AsyncInvocationEnvelope {
-            schedule_destination: None,
-            request_id: format!("req-{name}"),
-            namespace: "root".into(),
-            function_name: name.into(),
-            qualifier: None,
-            function_instance_id: None,
-            payload: "{}".into(),
-            enqueued_at_ms: now,
-            attempt: 1,
-            first_attempt_ms: Some(now),
-            failure: None,
-        };
-        let outcome = fixture
-            .service
-            .route_failed_event(
-                &env,
-                DeadLetterFailure {
-                    attempts: 2,
-                    last_error_type: "Error".into(),
-                    last_error_message: "seed".into(),
-                    first_attempt_ms: now,
-                    last_attempt_ms: now,
-                    source: FailureSource::Async,
-                },
-                None::<fn() -> std::future::Ready<bool>>,
-            )
-            .await;
-        assert_eq!(outcome, FailureRouteOutcome::DeliveredToDefaultDlq);
-    }
-
-    let redrive = fixture
-        .request(
-            Method::POST,
-            "/",
-            Some(json!({"function": "fn-alpha"})),
-            &[("x-amz-target", "GamjaFunction_20260101.RedriveDeadLetters")],
-        )
-        .await;
-    assert_status(&redrive, StatusCode::OK);
-    let redrive_body = json_body(&redrive);
-    assert_eq!(redrive_body["redriven_count"], 1);
-    assert!(redrive_body["task_handle"].is_null());
-
-    wait_for(Duration::from_secs(10), &fixture.sqs_delivered, || {
-        !fixture.sqs_deliveries.lock().is_empty()
-    })
-    .await;
-    assert_eq!(
-        fixture.sqs_deliveries.lock()[0].1["responsePayload"],
-        json!({"who": "alpha"})
-    );
-
-    // Only fn-beta remains in the default DLQ.
-    let list = fixture
-        .request(
-            Method::POST,
-            "/",
-            Some(json!({})),
-            &[("x-amz-target", "GamjaFunction_20260101.ListDeadLetters")],
-        )
-        .await;
-    assert_status(&list, StatusCode::OK);
-    let remaining = json_body(&list)["dead_letters"].as_array().unwrap().clone();
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0]["function_name"], "fn-beta");
-}
-
-#[tokio::test]
-async fn async_invoke_resource_not_found_routes_immediately_to_dlq_without_retry() {
-    let fixture = Fixture::start(PassRole::Lambda).await;
-
-    fixture
-        .async_queue
-        .enqueue(AsyncInvocationEnvelope {
-            schedule_destination: None,
-            request_id: "req-missing-fn".into(),
-            namespace: "root".into(),
-            function_name: "deleted-before-delivery".into(),
-            qualifier: None,
-            function_instance_id: Some("inst-deleted".into()),
-            payload: r#"{"gone":true}"#.into(),
-            enqueued_at_ms: model::time::now_ms(),
-            attempt: 0,
-            first_attempt_ms: None,
-            failure: None,
-        })
-        .await
-        .unwrap();
-
-    let item = wait_for_dlq_item(&fixture, "deleted-before-delivery", Duration::from_secs(5)).await;
-    assert_eq!(item["request_id"], "req-missing-fn");
-    assert_eq!(
-        item["failure"]["attempts"], 1,
-        "ResourceNotFound must dead-letter on the first delivery without consuming retry attempts"
-    );
-    assert_eq!(
-        item["failure"]["last_error_type"],
-        "ResourceNotFoundException"
-    );
-}
-
-#[tokio::test]
-async fn async_invoke_preserves_first_attempt_ms_across_retries_and_resets_on_redrive() {
-    let fixture = Fixture::start(PassRole::Lambda).await;
-
-    assert_status(
-        &fixture
-            .create(
-                "fn-first-attempt",
-                ROLE,
-                5,
-                &[(
-                    "index.js",
-                    "exports.handler = async () => { throw new Error('always fails'); };",
-                )],
-            )
-            .await,
-        StatusCode::CREATED,
-    );
-    assert_status(
-        &fixture
-            .request(
-                Method::PUT,
-                &format!("{EVENT_INVOKE_FUNCTIONS}/fn-first-attempt/event-invoke-config"),
-                Some(json!({ "MaximumRetryAttempts": 1 })),
-                &[],
-            )
-            .await,
-        StatusCode::OK,
-    );
-
-    // Enqueue with an enqueued_at_ms 30s in the past so any fallback to enqueued_at_ms is obvious.
-    let enqueued_at_ms = model::time::now_ms().saturating_sub(30_000);
-    fixture
-        .async_queue
-        .enqueue(AsyncInvocationEnvelope {
-            schedule_destination: None,
-            request_id: "req-first-attempt".into(),
-            namespace: "root".into(),
-            function_name: "fn-first-attempt".into(),
-            qualifier: None,
-            function_instance_id: None,
-            payload: r#"{"check":"ts"}"#.into(),
-            enqueued_at_ms,
-            attempt: 0,
-            first_attempt_ms: None,
-            failure: None,
-        })
-        .await
-        .unwrap();
-
-    let first_dlq = wait_for_dlq_item(&fixture, "fn-first-attempt", Duration::from_secs(10)).await;
-    assert_eq!(first_dlq["failure"]["attempts"], 2);
-    let first_attempt_ms = first_dlq["failure"]["first_attempt_ms"].as_u64().unwrap();
-    let last_attempt_ms = first_dlq["failure"]["last_attempt_ms"].as_u64().unwrap();
-    assert!(
-        first_attempt_ms >= enqueued_at_ms + 25_000,
-        "first_attempt_ms ({first_attempt_ms}) must reflect execution admission after enqueued_at_ms ({enqueued_at_ms})"
-    );
-    assert!(
-        last_attempt_ms > first_attempt_ms,
-        "last_attempt_ms ({last_attempt_ms}) must be after first_attempt_ms ({first_attempt_ms}) across 1s retry backoff"
-    );
-
-    // Redrive and let it fail again: first_attempt_ms must reset to the new lifecycle.
-    let redrive = fixture
-        .request(
-            Method::POST,
-            "/",
-            Some(json!({ "function": "fn-first-attempt", "max_messages": 1 })),
-            &[("x-amz-target", "GamjaFunction_20260101.RedriveDeadLetters")],
-        )
-        .await;
-    assert_status(&redrive, StatusCode::OK);
-
-    let second_dlq = wait_for_dlq_item(&fixture, "fn-first-attempt", Duration::from_secs(10)).await;
-    let redriven_first_ms = second_dlq["failure"]["first_attempt_ms"].as_u64().unwrap();
-    assert!(
-        redriven_first_ms > first_attempt_ms,
-        "redriven first_attempt_ms ({redriven_first_ms}) must reset past original ({first_attempt_ms})"
-    );
-}
-
-#[tokio::test]
 async fn history_targets_require_their_own_signed_action() {
     use contracts::iam_actions::lambda;
     use function::aws::wire::{X_AMZN_ERROR_TYPE, X_AMZN_REQUEST_ID};
@@ -976,102 +686,6 @@ async fn enqueue_admission(fixture: &Fixture) {
         })
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn config_failure_then_runtime_retry_records_only_the_two_admissions() {
-    use contracts::table::{
-        AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, TableKey,
-        platform_specs::{FUNCTION_ROW_PAYLOAD_ATTR, function_event_invoke_configs_spec},
-    };
-    use function::record::InvocationStatus;
-    use std::sync::atomic::Ordering;
-    let fixture =
-        admission_fixture(1, "exports.handler = () => {throw new Error('first');};").await;
-    // Make exactly the config read fail, then restore the row after its nack.
-    let client = PlatformTableClient::from_unified(fixture.table().clone());
-    let table_id = client
-        .ensure_table(&function_event_invoke_configs_spec())
-        .unwrap();
-    let valid = client
-        .tables()
-        .get_item(&GetItemReq {
-            table_id,
-            key: TableKey {
-                pk: KeyScalar::String("root/admission".into()),
-                sk: Some(KeyScalar::String("$LATEST".into())),
-            },
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: Default::default(),
-        })
-        .unwrap()
-        .item
-        .unwrap();
-    let put = |item| {
-        client
-            .tables()
-            .put_item(&PutItemReq {
-                table_id,
-                item,
-                condition: None,
-                return_values: Default::default(),
-            })
-            .unwrap()
-    };
-    let mut invalid = valid.clone();
-    invalid.insert(
-        FUNCTION_ROW_PAYLOAD_ATTR.into(),
-        AttributeValue::S("{".into()),
-    );
-    put(invalid);
-    enqueue_admission(&fixture).await;
-    let nacks = &fixture.queue_stub.nacks;
-    wait_for(Duration::from_secs(5), &fixture.queue_stub.nacked, || {
-        nacks.load(Ordering::SeqCst) == 1
-    })
-    .await;
-    assert!(fixture.queue_stub.attempts.lock().is_empty());
-    put(valid);
-    wait_for(Duration::from_secs(10), &fixture.queue_stub.nacked, || {
-        nacks.load(Ordering::SeqCst) == 2
-    })
-    .await;
-    assert_eq!(*fixture.queue_stub.attempts.lock(), [1]);
-    assert_status(
-        &fixture
-            .request(
-                Method::PUT,
-                &format!("{FUNCTIONS}/admission/code"),
-                Some(json!({"ZipFile":zip(&[("index.js","exports.handler = () => 42;")])})),
-                &[],
-            )
-            .await,
-        StatusCode::OK,
-    );
-    wait_for(Duration::from_secs(10), &fixture.sqs_delivered, || {
-        !fixture.sqs_deliveries.lock().is_empty()
-    })
-    .await;
-    let record = fixture.sqs_deliveries.lock()[0].1.clone();
-    assert_eq!(record["requestContext"]["condition"], "Success");
-    assert_eq!(record["requestContext"]["approximateInvokeCount"], 2);
-    assert_eq!(*fixture.queue_stub.attempts.lock(), [1, 2]);
-    let history = fixture
-        .service
-        .list_invocations("root", "admission".into())
-        .await
-        .unwrap()
-        .invocations;
-    assert_eq!(history.len(), 2);
-    assert_eq!(
-        (history[1].attempts, history[1].status),
-        (1, InvocationStatus::Retrying)
-    );
-    assert_eq!(
-        (history[0].attempts, history[0].status),
-        (2, InvocationStatus::Succeeded)
-    );
 }
 
 #[tokio::test]

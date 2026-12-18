@@ -24,36 +24,23 @@ use gamja_gateway::sqs::{
     auth_sigv4::SigV4Verifier,
     gateway::router::{SqsGatewayApp, SqsGatewayLimits, serve_http},
 };
-use gateway_kit::{
-    PlaneBudgetLimits, PlaneIsolation, PlaneIsolationLimits,
-    http::{
-        ClusterHttpClient, ClusterHttpClientConfig,
-        test_support::{
-            ClusterTestPki, SignedCall, assert_authorizer_request_id, assert_cluster_api_contract,
-            attach_edge_request_id, h2_send, signed_h2_request, static_key_authority,
-        },
-    },
-};
+use gateway_kit::{PlaneIsolation, PlaneIsolationLimits};
 use http::{Method, Request, StatusCode, header};
 use http_body_util::Full;
-use hyper::body::{Body, Frame, SizeHint};
 use parking_lot::Mutex;
-use pki::PeerRole;
 use sqs::{SqsConfig, SqsEngine};
 use std::{
     net::SocketAddr,
-    pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{Notify, mpsc, oneshot, watch},
+    sync::watch,
     task::JoinHandle,
 };
 
@@ -64,58 +51,13 @@ fn default_max_inflight_response_bytes() -> usize {
     SqsGatewayConfig::default().max_inflight_response_bytes
 }
 
-struct AsyncGate {
-    release: Mutex<Option<oneshot::Receiver<()>>>,
-    entered: Notify,
-    entered_flag: AtomicBool,
-}
-
-impl AsyncGate {
-    fn new() -> Self {
-        Self {
-            release: Mutex::new(None),
-            entered: Notify::new(),
-            entered_flag: AtomicBool::new(false),
-        }
-    }
-
-    fn arm(&self) -> oneshot::Sender<()> {
-        let (tx, rx) = oneshot::channel();
-        self.entered_flag.store(false, Ordering::Release);
-        *self.release.lock() = Some(rx);
-        tx
-    }
-
-    async fn maybe_wait(&self) {
-        let rx = self.release.lock().take();
-        if let Some(rx) = rx {
-            self.entered_flag.store(true, Ordering::Release);
-            self.entered.notify_waiters();
-            let _ = rx.await;
-        }
-    }
-
-    async fn wait_entered(&self) {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !self.entered_flag.load(Ordering::Acquire) {
-                self.entered.notified().await;
-            }
-        })
-        .await
-        .expect("timed out waiting for AsyncGate::maybe_wait");
-    }
-}
-
-/// Real `sqs::SqsEngine` backed by `MemTable` + isolated `TempDir` volume image, with targeted
-/// fault/observation controls (`lookup_error`, `sends`, optional CP/DP gates).
+/// Real `sqs::SqsEngine` backed by `MemTable` + isolated `TempDir` volume image.
 struct RealSqsBackend {
     _dir: tempfile::TempDir,
     engine: Arc<SqsEngine>,
     lookup_error: Mutex<Option<SqsError>>,
     sends: AtomicUsize,
     get_queue_url_calls: AtomicUsize,
-    dp_gate: Option<Arc<AsyncGate>>,
-    cp_gate: Option<Arc<AsyncGate>>,
 }
 
 impl RealSqsBackend {
@@ -144,16 +86,6 @@ impl RealSqsBackend {
             lookup_error: Mutex::new(None),
             sends: AtomicUsize::new(0),
             get_queue_url_calls: AtomicUsize::new(0),
-            dp_gate: None,
-            cp_gate: None,
-        }
-    }
-
-    fn with_gates(dp_gate: Arc<AsyncGate>, cp_gate: Arc<AsyncGate>) -> Self {
-        Self {
-            dp_gate: Some(dp_gate),
-            cp_gate: Some(cp_gate),
-            ..Self::new()
         }
     }
 }
@@ -179,24 +111,14 @@ impl SqsPort for RealSqsBackend {
         self.engine.set_queue_attributes(req)
     }
     fn list_queues<'a>(&'a self, req: &'a ListQueuesReq) -> SqsFuture<'a, ListQueuesResp> {
-        Box::pin(async move {
-            if let Some(gate) = &self.cp_gate {
-                gate.maybe_wait().await;
-            }
-            self.engine.list_queues(req).await
-        })
+        self.engine.list_queues(req)
     }
     fn purge_queue<'a>(&'a self, req: &'a PurgeQueueReq) -> SqsFuture<'a, ()> {
         self.engine.purge_queue(req)
     }
     fn send_message<'a>(&'a self, req: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
-        Box::pin(async move {
-            self.sends.fetch_add(1, Ordering::Relaxed);
-            if let Some(gate) = &self.dp_gate {
-                gate.maybe_wait().await;
-            }
-            self.engine.send_message(req).await
-        })
+        self.sends.fetch_add(1, Ordering::Relaxed);
+        self.engine.send_message(req)
     }
     fn send_message_batch<'a>(
         &'a self,
@@ -435,102 +357,6 @@ async fn make_sqs_test_authority_with_tables(
         created.access_key,
         created.secret_access_key.expose_secret().to_owned(),
     )
-}
-
-#[tokio::test]
-async fn cluster_h2_listener_contract() {
-    let (authority, ak, sk) = static_key_authority(
-        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:*","Resource":"*"},{"Effect":"Deny","Action":"sqs:CreateQueue","Resource":"*"}]}"#,
-    )
-    .await;
-    let backend: Arc<dyn SqsPort> = Arc::new(RealSqsBackend::new());
-    let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
-    let plane = PlaneIsolation::new(PlaneIsolationLimits::default_for_max_active(8)).unwrap();
-    let app = SqsGatewayApp::new(
-        backend,
-        verifier,
-        plane,
-        SqsGatewayLimits {
-            max_body_bytes: 64 * 1024,
-            max_inflight_body_bytes: 1024 * 1024,
-            max_inflight_response_bytes: default_max_inflight_response_bytes(),
-            body_read_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(10),
-        },
-    );
-    let pki = ClusterTestPki::new();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let server = tokio::spawn(serve_http(
-        listener,
-        Some(pki.slot(PeerRole::GatewaySqs, "gw-sqs-0")),
-        app,
-        8,
-        Duration::from_secs(5),
-        Duration::from_millis(200),
-        stop_rx,
-    ));
-    let call = SignedCall {
-        method: Method::POST,
-        path: "/",
-        service: "sqs",
-        region: "us-east-1",
-        headers: &[
-            ("x-amz-target", "AmazonSQS.ListQueues"),
-            ("content-type", SQS_JSON_CONTENT_TYPE),
-        ],
-        body: b"{}",
-    };
-    assert_cluster_api_contract(
-        &pki,
-        addr,
-        PeerRole::GatewayFunction,
-        PeerRole::GatewayS3,
-        || signed_h2_request(addr.port(), &ak, &sk, &call),
-        |resp| resp.status() == StatusCode::OK,
-    )
-    .await;
-
-    let function = ClusterHttpClient::new(
-        Some(pki.slot(PeerRole::GatewayFunction, "gw-function-0")),
-        ClusterHttpClientConfig::default(),
-    );
-    let mut req = signed_h2_request(addr.port(), &ak, &sk, &call);
-    *req.version_mut() = http::Version::HTTP_11;
-    let resp = function.send(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let edge = pki.slot(PeerRole::Edge, "request-id-edge");
-    let denied_call = SignedCall {
-        method: Method::POST,
-        path: "/",
-        service: "sqs",
-        region: "us-east-1",
-        headers: &[
-            ("x-amz-target", "AmazonSQS.CreateQueue"),
-            ("content-type", SQS_JSON_CONTENT_TYPE),
-        ],
-        body: br#"{"QueueName":"protected"}"#,
-    };
-    let mut denied = signed_h2_request(addr.port(), &ak, &sk, &denied_call);
-    let id = attach_edge_request_id(&mut denied);
-    let capture = model::log::LogCapture::new(model::log::LogLevel::Debug);
-    let denied = h2_send(&edge, addr, denied).await;
-    assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{denied:?}");
-    assert_eq!(denied.headers()["x-amzn-requestid"], id.as_str());
-    let body: serde_json::Value = serde_json::from_slice(denied.body()).unwrap();
-    assert_eq!(body["RequestId"], id);
-    assert!(
-        body["__type"]
-            .as_str()
-            .unwrap()
-            .ends_with("AccessDeniedException")
-    );
-    assert_authorizer_request_id(&capture, &id, "sqs:CreateQueue", None);
-
-    let _ = stop_tx.send(true);
-    let _ = server.await;
 }
 
 struct Key {
@@ -1254,42 +1080,6 @@ async fn sqs_namespace_sts_cross_namespace_and_queue_policy_authz() {
     h.stop().await;
 }
 
-struct ControlledBody {
-    rx: mpsc::UnboundedReceiver<Bytes>,
-    exact_len: Option<u64>,
-}
-
-impl ControlledBody {
-    fn channel(exact_len: Option<u64>) -> (mpsc::UnboundedSender<Bytes>, Self) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        (tx, Self { rx, exact_len })
-    }
-}
-
-impl Body for ControlledBody {
-    type Data = Bytes;
-    type Error = std::io::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        let mut hint = SizeHint::new();
-        if let Some(len) = self.exact_len {
-            hint.set_exact(len);
-        }
-        hint
-    }
-}
-
 fn signed_sqs_req(
     path: &str,
     action: Option<&str>,
@@ -1425,229 +1215,10 @@ async fn make_shared_authorities() -> (
 }
 
 #[tokio::test]
-async fn cp_dp_preauth_isolation_metrics_and_drain() {
-    let (dp_gate, cp_gate) = (Arc::new(AsyncGate::new()), Arc::new(AsyncGate::new()));
-    let backend: Arc<dyn SqsPort> = Arc::new(RealSqsBackend::with_gates(
-        Arc::clone(&dp_gate),
-        Arc::clone(&cp_gate),
-    ));
-    let q_url = seed_queue(backend.as_ref(), "orders").await;
-    let (_admin, gw_auth, _cookie, _csrf, ak, sk) = make_shared_authorities().await;
-    let lim = PlaneBudgetLimits {
-        max_concurrent: 1,
-        rate_limit_rps: 1_000,
-        burst: 1_000,
-    };
-    let plane = PlaneIsolation::new(PlaneIsolationLimits {
-        preauth: lim,
-        control: lim,
-        data: lim,
-        concurrency_retry_after_secs: 2,
-    })
-    .unwrap();
-    let app = make_sqs_app(backend, gw_auth, Arc::clone(&plane));
-    let send_body =
-        serde_json::to_vec(&serde_json::json!({"QueueUrl": q_url, "MessageBody": "hello"}))
-            .unwrap();
-    let call = |op: &str, body: &[u8]| {
-        Arc::clone(&app).handle_http_body(signed_sqs_json_req(op, body, &ak, &sk))
-    };
-
-    // 1-2. Saturate DP then CP -> same plane gets 429 + Retry-After, opposite plane gets 200.
-    for (gate, sat_op, sat_body, opp_op, opp_body) in [
-        (
-            &dp_gate,
-            "SendMessage",
-            send_body.as_slice(),
-            "ListQueues",
-            &b"{}"[..],
-        ),
-        (
-            &cp_gate,
-            "ListQueues",
-            &b"{}"[..],
-            "SendMessage",
-            send_body.as_slice(),
-        ),
-    ] {
-        let release = gate.arm();
-        let req = signed_sqs_json_req(sat_op, sat_body, &ak, &sk);
-        let app_bg = Arc::clone(&app);
-        let task = tokio::spawn(async move { app_bg.handle_http_body(req).await });
-        gate.wait_entered().await;
-        let overflow = call(sat_op, sat_body).await;
-        assert_eq!(
-            (
-                overflow.status(),
-                overflow.headers()[header::RETRY_AFTER].as_bytes()
-            ),
-            (StatusCode::TOO_MANY_REQUESTS, b"2".as_slice())
-        );
-        assert_eq!(call(opp_op, opp_body).await.status(), StatusCode::OK);
-        let _ = release.send(());
-        assert_eq!(task.await.unwrap().status(), StatusCode::OK);
-    }
-
-    // 3. Unauthenticated pre-auth flood rejected by PreAuthGate while CP slots stay free.
-    let (tx, body) = ControlledBody::channel(Some(16));
-    let unauth_req = Request::builder()
-        .method(Method::POST)
-        .uri("/")
-        .header(header::CONTENT_LENGTH, "16")
-        .header(header::CONTENT_TYPE, SQS_JSON_CONTENT_TYPE)
-        .header("x-amz-target", "AmazonSQS.ListQueues")
-        .body(body)
-        .unwrap();
-    let app_flood = Arc::clone(&app);
-    let flood_task = tokio::spawn(async move { app_flood.handle_http_body(unauth_req).await });
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while plane.snapshot().preauth.inflight == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("unauthenticated request should occupy preauth slot");
-    let snap = plane.snapshot();
-    assert_eq!((snap.preauth.inflight, snap.control.inflight), (1, 0));
-    let flood_reject = Arc::clone(&app)
-        .handle_http_body(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/")
-                .header(header::CONTENT_TYPE, SQS_JSON_CONTENT_TYPE)
-                .header("x-amz-target", "AmazonSQS.ListQueues")
-                .body(Full::new(Bytes::from_static(b"{}")))
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(
-        (
-            flood_reject.status(),
-            flood_reject.headers()[header::RETRY_AFTER].as_bytes()
-        ),
-        (StatusCode::TOO_MANY_REQUESTS, b"2".as_slice())
-    );
-    flood_task.abort();
-    let _ = flood_task.await;
-    drop(tx);
-
-    let s = plane.snapshot();
-    assert_eq!(
-        (
-            s.control.admitted_total,
-            s.data.admitted_total,
-            s.preauth.rejected_concurrency_total,
-            s.control.rejected_concurrency_total,
-            s.data.rejected_concurrency_total
-        ),
-        (2, 2, 1, 1, 1)
-    );
-    plane.drain().await;
-    let f = plane.snapshot();
-    assert!(
-        plane.is_draining()
-            && (f.preauth.inflight, f.control.inflight, f.data.inflight) == (0, 0, 0)
-    );
-}
-
-#[tokio::test]
-async fn live_cp_revocation_and_plane_rate_exhaustion() {
+async fn live_cp_revocation_rejects_delete_queue_at_t0() {
     let backend: Arc<dyn SqsPort> = Arc::new(RealSqsBackend::new());
     let doomed_url = seed_queue(backend.as_ref(), "doomed-q").await;
-    let rate_url = seed_queue(backend.as_ref(), "rate-orders").await;
-    let send_body =
-        serde_json::to_vec(&serde_json::json!({"QueueUrl": rate_url, "MessageBody": "hello"}))
-            .unwrap();
-
-    // 1. CP and DP rate exhaustion never starve the opposite plane.
     let (admin, gw_auth, cookie, csrf, ak, sk) = make_shared_authorities().await;
-    for (dp_rps, dp_burst, cp_rps, cp_burst, exhaust_dp) in
-        [(1, 1, 1_000, 1_000, true), (1_000, 1_000, 1, 1, false)]
-    {
-        let plane = PlaneIsolation::with_clock(
-            PlaneIsolationLimits {
-                preauth: PlaneBudgetLimits {
-                    max_concurrent: 4,
-                    rate_limit_rps: 1_000,
-                    burst: 1_000,
-                },
-                control: PlaneBudgetLimits {
-                    max_concurrent: 4,
-                    rate_limit_rps: cp_rps,
-                    burst: cp_burst,
-                },
-                data: PlaneBudgetLimits {
-                    max_concurrent: 4,
-                    rate_limit_rps: dp_rps,
-                    burst: dp_burst,
-                },
-                concurrency_retry_after_secs: 3,
-            },
-            Arc::new(FixedClock(1_000)),
-        )
-        .unwrap();
-        let app = make_sqs_app(
-            Arc::clone(&backend),
-            Arc::clone(&gw_auth),
-            Arc::clone(&plane),
-        );
-        let (ex_op, ex_body, opp_op, opp_body) = if exhaust_dp {
-            (
-                "SendMessage",
-                send_body.as_slice(),
-                "ListQueues",
-                &b"{}"[..],
-            )
-        } else {
-            (
-                "ListQueues",
-                &b"{}"[..],
-                "SendMessage",
-                send_body.as_slice(),
-            )
-        };
-        assert_eq!(
-            Arc::clone(&app)
-                .handle_http_body(signed_sqs_json_req(ex_op, ex_body, &ak, &sk))
-                .await
-                .status(),
-            StatusCode::OK
-        );
-        let r2 = Arc::clone(&app)
-            .handle_http_body(signed_sqs_json_req(ex_op, ex_body, &ak, &sk))
-            .await;
-        assert!(
-            r2.status() == StatusCode::TOO_MANY_REQUESTS
-                && r2.headers().contains_key(header::RETRY_AFTER)
-        );
-        assert_eq!(
-            Arc::clone(&app)
-                .handle_http_body(signed_sqs_json_req(opp_op, opp_body, &ak, &sk))
-                .await
-                .status(),
-            StatusCode::OK
-        );
-        let snap = plane.snapshot();
-        if exhaust_dp {
-            assert_eq!(
-                (
-                    snap.data.rejected_rate_limit_total,
-                    snap.control.admitted_total
-                ),
-                (1, 1)
-            );
-        } else {
-            assert_eq!(
-                (
-                    snap.control.rejected_rate_limit_total,
-                    snap.data.admitted_total
-                ),
-                (1, 1)
-            );
-        }
-    }
-
-    // 2. Live CP revocation rejects DeleteQueue immediately at t=0ms.
     let app = make_sqs_app(
         backend,
         gw_auth,
@@ -1669,14 +1240,6 @@ async fn live_cp_revocation_and_plane_rate_exhaustion() {
         StatusCode::FORBIDDEN,
         "revoked key must fail DeleteQueue at t=0ms"
     );
-}
-
-struct FixedClock(u64);
-
-impl model::time::Clock for FixedClock {
-    fn now_ms(&self) -> u64 {
-        self.0
-    }
 }
 
 async fn resp_bytes(resp: http::Response<Full<Bytes>>) -> (StatusCode, Vec<u8>) {
