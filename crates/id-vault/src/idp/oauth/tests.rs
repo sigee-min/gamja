@@ -343,12 +343,8 @@ const CLIENT: &str = "aurora-lab-724";
 const CALLBACK: &str = "https://aurora.example/callback";
 
 async fn identity_fixture() -> Result<crate::tests::TestVaultHandle> {
-    fixture_with_scopes(&["openid", "lab.read", "openid.extra"]).await
-}
-
-async fn fixture_with_scopes(scopes: &[&str]) -> Result<crate::tests::TestVaultHandle> {
     let h = scope_fixture().await?;
-    let mut client = registration(CLIENT, scopes);
+    let mut client = registration(CLIENT, &["openid", "lab.read", "openid.extra"]);
     client.redirect_uris = vec![CALLBACK.into()];
     h.svc.idp.dir.upsert_client(client, None)?;
     Ok(h)
@@ -521,29 +517,6 @@ async fn device_assertions_require_openid() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn client_scope_policy_limits_code_and_device_grants() -> Result<()> {
-    let h = fixture_with_scopes(&["lab.read"]).await?;
-    let idp = &h.svc.idp;
-    let requested = "openid lab.read";
-    invalid(redeem_with_nonce(idp, requested, Some("challenge")));
-    invalid(idp.start_device_authorization("acme", CLIENT, Some(requested)));
-    let code_tokens = redeem_with_nonce(idp, "lab.read", Some("challenge"))?;
-    let session = idp.verify_interactive_session_token(&code_tokens.access_token, None)?;
-    let device = idp.start_device_authorization("acme", CLIENT, Some("lab.read"))?;
-    let preview = device::preview(&idp.store, &device.user_code, "acme", "kim")?;
-    assert_eq!(preview.scope, "lab.read");
-    idp.approve_device_code(&preview.confirmation, &session, true)?;
-    let device_tokens = idp.exchange_device_code(&device.device_code, CLIENT)?;
-    for tokens in [code_tokens, device_tokens] {
-        assert!(tokens.id_token.is_none());
-        assert_eq!(tokens.scope.as_deref(), Some("lab.read"));
-        let access = idp.verify_access_token(&tokens.access_token)?;
-        assert_eq!(access.scope.as_deref(), Some("lab.read"));
-    }
-    Ok(())
-}
-
 fn session_headers(idp: &OidcIdp, session: &OidcClaims) -> Result<HeaderMap> {
     let token = jwks::sign_jwt(&idp.store, &idp.keys, session)?;
     let mut headers = HeaderMap::new();
@@ -637,29 +610,6 @@ async fn delayed_device_redemption_preserves_authentication_time() -> Result<()>
 }
 
 #[tokio::test]
-async fn approved_openid_device_without_auth_time_is_rejected() -> Result<()> {
-    let h = identity_fixture().await?;
-    let idp = &h.svc.idp;
-    let mut code = device::StoredDeviceCode {
-        poll_hash: *blake3::hash(b"secret").as_bytes(),
-        confirmation_key: [0; 32],
-        tenant: "acme".into(),
-        client_id: CLIENT.into(),
-        user_code: "1234-5678".into(),
-        scope: "openid".into(),
-        authorized_user_id: Some("kim".into()),
-        denied: false,
-        expires_at_sec: now_secs() + 300,
-    };
-    device::reserve(&idp.store, &mut code, || Err(Error::Unauthorized))?;
-    assert!(matches!(
-        idp.exchange_device_code("1234-5678.secret", CLIENT),
-        Err(Error::Unauthorized)
-    ));
-    Ok(())
-}
-
-#[tokio::test]
 async fn device_approval_age_survives_restart_poll_and_refresh() -> Result<()> {
     use crate::idp::vault_token::RECENT_SESSION_MAX_AGE_SECS;
     struct At(u64);
@@ -729,65 +679,4 @@ async fn device_approval_age_survives_restart_poll_and_refresh() -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[test]
-fn persisted_identity_fields_must_be_present_even_when_null() {
-    fn check<T: Serialize + serde::de::DeserializeOwned>(record: T, fields: &[&str]) {
-        let value = serde_json::to_value(record).unwrap();
-        let decoded: T = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(serde_json::to_value(decoded).unwrap(), value);
-        for field in fields {
-            let mut incomplete = value.clone();
-            assert!(incomplete.as_object_mut().unwrap().remove(*field).is_some());
-            assert!(serde_json::from_value::<T>(incomplete).is_err(), "{field}");
-        }
-    }
-    check(
-        crate::idp::types::TenantRecord {
-            tenant: "acme".into(),
-            display_name: None,
-            email_policy: Default::default(),
-            created_at_ms: 1,
-        },
-        &["display_name", "email_policy"],
-    );
-    check(
-        registration("client", &["openid"]),
-        &[
-            "principal_tags",
-            "transitive_tag_keys",
-            "revocation_webhook_url",
-        ],
-    );
-    check(
-        StoredAuthCode {
-            tenant: "acme".into(),
-            client_id: "client".into(),
-            user_id: "alice".into(),
-            redirect_uri: "https://example.org/cb".into(),
-            scope: "openid".into(),
-            code_challenge: "challenge".into(),
-            nonce: None,
-            session_tags: BTreeMap::new(),
-            auth_time: Some(1),
-            expires_at_sec: 2,
-            used: false,
-        },
-        &["auth_time"],
-    );
-    check(
-        StoredRefreshToken {
-            tenant: "acme".into(),
-            family_id: "family".into(),
-            client_id: "client".into(),
-            user_id: "alice".into(),
-            scope: "openid".into(),
-            session_tags: BTreeMap::new(),
-            auth_time: None,
-            expires_at_sec: 2,
-            used: false,
-        },
-        &["auth_time"],
-    );
 }

@@ -14,24 +14,34 @@ use std::sync::{
 };
 use volume::Limits;
 
-/// One-shot `KvDurabilityPort` hook that runs a competing store mutation right before the
-/// target handle's conditional CAS executes, deterministically exercising `AssertEq`/`AssertAbsent`
-/// precondition failure and retry semantics.
-struct OneShotCasRaceDurability<F> {
-    fired: AtomicBool,
-    inject: Mutex<Option<F>>,
+type CondHook = Box<dyn FnOnce() -> Result<KvCommitStatus> + Send>;
+type AfterHook = Box<dyn FnOnce() -> Result<()> + Send>;
+
+struct HookDurability {
+    armed: AtomicBool,
+    on_cond: Mutex<Option<CondHook>>,
+    on_after_cond: Mutex<Option<AfterHook>>,
 }
 
-impl<F: FnOnce() -> Result<()> + Send> OneShotCasRaceDurability<F> {
-    fn new(inject: F) -> Self {
-        Self {
-            fired: AtomicBool::new(false),
-            inject: Mutex::new(Some(inject)),
-        }
+impl HookDurability {
+    fn on_conditional(f: impl FnOnce() -> Result<KvCommitStatus> + Send + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            armed: AtomicBool::new(false),
+            on_cond: Mutex::new(Some(Box::new(f))),
+            on_after_cond: Mutex::new(None),
+        })
+    }
+
+    fn after_conditional(f: impl FnOnce() -> Result<()> + Send + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            armed: AtomicBool::new(false),
+            on_cond: Mutex::new(None),
+            on_after_cond: Mutex::new(Some(Box::new(f))),
+        })
     }
 }
 
-impl<F: FnOnce() -> Result<()> + Send> KvDurabilityPort for OneShotCasRaceDurability<F> {
+impl KvDurabilityPort for HookDurability {
     fn before_write(&self, _scope_id: u64) -> Result<()> {
         Ok(())
     }
@@ -45,15 +55,19 @@ impl<F: FnOnce() -> Result<()> + Send> KvDurabilityPort for OneShotCasRaceDurabi
         _scope_id: u64,
         _encoded_ops: &[u8],
     ) -> Result<KvCommitStatus> {
-        if !self.fired.swap(true, Ordering::SeqCst)
-            && let Some(inject) = self.inject.lock().take()
-        {
-            inject()?;
+        if let Some(hook) = self.on_cond.lock().take() {
+            return hook();
         }
+        self.armed.store(true, Ordering::SeqCst);
         Ok(KvCommitStatus::Unbridged)
     }
 
     fn after_commit(&self, _scope_id: u64, _generation: u64) -> Result<()> {
+        if self.armed.swap(false, Ordering::SeqCst)
+            && let Some(hook) = self.on_after_cond.lock().take()
+        {
+            return hook();
+        }
         Ok(())
     }
 }
@@ -197,15 +211,16 @@ fn concurrent_expiration_and_extension_across_handles_preserve_atomic_state() ->
     let store_for_ext = Arc::clone(&store);
     let expiring_handle =
         WormLockStore::with_slab(Arc::clone(&store), Arc::clone(pool.blob().slab()))
-            .with_durability(Arc::new(OneShotCasRaceDurability::new(move || {
+            .with_durability(HookDurability::on_conditional(move || {
                 store_for_ext.commit_kv_ops(
                     &[
                         KvOp::Put(&ext_entries_a[0].0, &ext_entries_a[0].1),
                         KvOp::Put(&ext_entries_a[1].0, &ext_entries_a[1].1),
                     ],
                     WRITE_WAIT,
-                )
-            })));
+                )?;
+                Ok(KvCommitStatus::Unbridged)
+            }));
     let expire_err = expiring_handle
         .delete_or_expire_worm_lock(lock_id_a, initial_a.retain_until_ms)
         .expect_err("expiration must fail closed after concurrent deadline extension");
@@ -225,8 +240,8 @@ fn concurrent_expiration_and_extension_across_handles_preserve_atomic_state() ->
     let lock_key_b = worm_lock_key(lock_id_b);
     let pin_key_b = worm_pin_key(1, lock_id_b);
     let snap_key_b = worm_snap_key(lock_id_b);
-    let extending_handle = WormLockStore::new(Arc::clone(&store)).with_durability(Arc::new(
-        OneShotCasRaceDurability::new(move || {
+    let extending_handle = WormLockStore::new(Arc::clone(&store)).with_durability(
+        HookDurability::on_conditional(move || {
             store_for_del.commit_kv_ops(
                 &[
                     KvOp::Delete(&lock_key_b),
@@ -234,9 +249,10 @@ fn concurrent_expiration_and_extension_across_handles_preserve_atomic_state() ->
                     KvOp::Delete(&snap_key_b),
                 ],
                 WRITE_WAIT,
-            )
+            )?;
+            Ok(KvCommitStatus::Unbridged)
         }),
-    ));
+    );
     let extend_err = extending_handle
         .seal_worm_snapshot(&sample_seal_req(lock_id_b, 1, 15_000))
         .expect_err("extension must fail closed and not resurrect concurrently expired lock");
@@ -310,66 +326,6 @@ fn concurrent_expiration_and_extension_across_handles_preserve_atomic_state() ->
 
 #[test]
 fn failed_worm_seal_cleans_up_only_on_confirmed_absence_and_recovers_safely() -> Result<()> {
-    type CondHook = Box<dyn FnOnce() -> Result<KvCommitStatus> + Send>;
-    type AfterHook = Box<dyn FnOnce() -> Result<()> + Send>;
-
-    struct HookDurability {
-        armed: AtomicBool,
-        on_cond: Mutex<Option<CondHook>>,
-        on_after_cond: Mutex<Option<AfterHook>>,
-    }
-
-    impl HookDurability {
-        fn on_conditional(
-            f: impl FnOnce() -> Result<KvCommitStatus> + Send + 'static,
-        ) -> Arc<Self> {
-            Arc::new(Self {
-                armed: AtomicBool::new(false),
-                on_cond: Mutex::new(Some(Box::new(f))),
-                on_after_cond: Mutex::new(None),
-            })
-        }
-
-        fn after_conditional(f: impl FnOnce() -> Result<()> + Send + 'static) -> Arc<Self> {
-            Arc::new(Self {
-                armed: AtomicBool::new(false),
-                on_cond: Mutex::new(None),
-                on_after_cond: Mutex::new(Some(Box::new(f))),
-            })
-        }
-    }
-
-    impl KvDurabilityPort for HookDurability {
-        fn before_write(&self, _scope_id: u64) -> Result<()> {
-            Ok(())
-        }
-
-        fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> Result<bool> {
-            Ok(false)
-        }
-
-        fn commit_conditional_kv_ops(
-            &self,
-            _scope_id: u64,
-            _encoded_ops: &[u8],
-        ) -> Result<KvCommitStatus> {
-            if let Some(hook) = self.on_cond.lock().take() {
-                return hook();
-            }
-            self.armed.store(true, Ordering::SeqCst);
-            Ok(KvCommitStatus::Unbridged)
-        }
-
-        fn after_commit(&self, _scope_id: u64, _generation: u64) -> Result<()> {
-            if self.armed.swap(false, Ordering::SeqCst)
-                && let Some(hook) = self.on_after_cond.lock().take()
-            {
-                return hook();
-            }
-            Ok(())
-        }
-    }
-
     fn exhaust_store_memory(store: &Store) -> Vec<volume::budget::MemoryLease> {
         let mut pressure = Vec::new();
         for chunk in [1 << 20, 64 << 10, 4 << 10] {

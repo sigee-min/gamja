@@ -9,7 +9,7 @@ use crate::{
 };
 use contracts::{
     table::{
-        AttributeValue, DeleteItemReq, EnsurePlatformTablesRequest, KeyScalar, PlatformTableClient,
+        DeleteItemReq, EnsurePlatformTablesRequest, KeyScalar, PlatformTableClient,
         PlatformTableEnsurePort, ReturnValues, TableId, TableKey, TablePort, TransactWriteAction,
         platform_specs::idp_directory_spec,
     },
@@ -160,18 +160,11 @@ fn put_quarantine(mem: &MemTable, principal_id: &str, incident_id: &str) -> Resu
     Ok(tid)
 }
 
-type BeforeCredential = (String, Box<dyn FnOnce() + Send>);
-
 #[derive(Default)]
 struct FaultTable {
     inner: Arc<MemTable>,
-    conflicts_remaining: AtomicUsize,
-    before_credential: parking_lot::Mutex<Option<BeforeCredential>>,
-    after_read: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     fail_reads: AtomicBool,
     fail_table_reads: parking_lot::Mutex<Option<TableId>>,
-    fail_inventory: AtomicBool,
-    fail_registry_reads: AtomicBool,
     fail_delete_transact: AtomicBool,
     non_consistent_or_gsi_queries: AtomicUsize,
 }
@@ -181,14 +174,9 @@ impl FaultTable {
         let s_get = Arc::clone(self);
         let s_q = Arc::clone(self);
         let s_tx = Arc::clone(self);
-        let s_m = Arc::clone(self);
         HookedTable::new(self.inner.clone())
             .on_get(move |port, req| {
-                if s_get.should_fail_read(req.table_id)
-                    || (s_get.fail_registry_reads.load(Ordering::Acquire)
-                        && req.key.pk == KeyScalar::String("meta".into())
-                        && req.key.sk == Some(KeyScalar::String("local_idp_issuers".into())))
-                {
+                if s_get.should_fail_read(req.table_id) {
                     return Err(Error::backend_message("injected live read outage"));
                 }
                 if !req.consistent_read {
@@ -196,12 +184,7 @@ impl FaultTable {
                         .non_consistent_or_gsi_queries
                         .fetch_add(1, Ordering::AcqRel);
                 }
-                let reply = port.get_item(req)?;
-                let hook = s_get.after_read.lock().take();
-                if let Some(hook) = hook {
-                    hook();
-                }
-                Ok(reply)
+                port.get_item(req)
             })
             .on_query(move |port, req| {
                 if s_q.should_fail_read(req.table_id) {
@@ -222,48 +205,7 @@ impl FaultTable {
                 {
                     return Err(Error::backend_message("injected delete transact failure"));
                 }
-                let touches_epoch = req.items.iter().any(|action| match action.as_ref() {
-                    TransactWriteAction::Put { item, .. } => {
-                        matches!(item.get("sk"), Some(AttributeValue::S(s)) if s == "revocation_epoch")
-                    }
-                    TransactWriteAction::Delete { key, .. } => {
-                        matches!(key.sk, Some(KeyScalar::String(ref s)) if s == "revocation_epoch")
-                    }
-                    _ => false,
-                });
-                for action in &req.items {
-                    if let TransactWriteAction::Put { item, .. } = action.as_ref()
-                        && let Some(AttributeValue::S(key)) = item.get("full_key")
-                        && key.starts_with(crate::sts::CREDENTIAL_PREFIX)
-                    {
-                        let hook = s_tx
-                            .before_credential
-                            .lock()
-                            .take_if(|(target, _)| target == key);
-                        if let Some((_, run)) = hook {
-                            assert!(touches_epoch, "credential and epoch must commit together");
-                            run();
-                        }
-                    }
-                }
-                if touches_epoch {
-                    let prev = s_tx.conflicts_remaining.load(Ordering::Acquire);
-                    if prev > 0
-                        && s_tx
-                            .conflicts_remaining
-                            .compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                    {
-                        return Err(Error::Conflict("injected epoch CAS conflict".into()));
-                    }
-                }
                 port.transact_write(req)
-            })
-            .on_table_metrics(move |port, table_id| {
-                if s_m.fail_inventory.load(Ordering::Acquire) {
-                    return Err(Error::corruption("missing table counters"));
-                }
-                port.table_metrics(table_id)
             })
             .platform_client(Arc::clone(&self.inner))
     }

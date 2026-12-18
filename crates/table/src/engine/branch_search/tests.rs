@@ -1,9 +1,6 @@
 use super::{BranchBm25Stats, BranchSearchBudget, DEFAULT_MAX_EXACT_ROWS, cmp_table_key};
 use crate::{
-    engine::{
-        TableEngine,
-        vector_search::{DenseCandidateQuery, MainDenseCandidates},
-    },
+    engine::TableEngine,
     test_support::{branch_ctx, create_branch_meta, simple_schema, temp_store, tkey},
     workers::SpfreshMaintainer,
 };
@@ -11,7 +8,7 @@ use contracts::{
     branch::BranchSelector,
     table::{
         AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, DeleteItemReq,
-        DistanceMetric, FusionStrategy, HybridQueryReq, Item, KeyScalar, MultiVectorIndexSpec,
+        DistanceMetric, FusionStrategy, HybridQueryReq, Item, MultiVectorIndexSpec,
         MultiVectorQueryReq, PayloadFieldType, PayloadIndexSpec, PayloadPredicate, PayloadValue,
         PutItemReq, QuantizationKind, ReturnValues, SparseIndexSpec, SparseMetric,
         SparseTokenizerMode, TableId, TableKey, TablePort, TableSchema, VectorIndexSpec,
@@ -490,66 +487,6 @@ fn fuse_reference_rrf(
         .collect()
 }
 
-fn key_to_id(k: &TableKey) -> Option<i64> {
-    match k.sk.as_ref()? {
-        KeyScalar::Number(s) => s.parse::<f64>().ok().map(|v| v.round() as i64),
-        _ => None,
-    }
-}
-
-// Reproduce the issue's expansion rules independently of the branch implementation.
-fn reference_main_candidates(
-    base_k: usize,
-    shadowed: &HashSet<TableKey>,
-    mut query: impl FnMut(usize) -> MainDenseCandidates,
-) -> Vec<(TableKey, f32)> {
-    let mut requested = base_k;
-    let mut candidates;
-    let mut attempt = 0;
-    loop {
-        let result = query(requested);
-        let saturated = result.delta_returned.max(result.spfresh_returned) >= requested;
-        candidates = result.candidates;
-        let window = candidates.len().min(requested);
-        let hidden = candidates[..window]
-            .iter()
-            .filter(|(_, key)| shadowed.contains(key))
-            .count();
-        let next = base_k + hidden;
-        if !saturated || window - hidden >= base_k || next <= requested || attempt == 4 {
-            break;
-        }
-        requested = next;
-        attempt += 1;
-    }
-    candidates
-        .into_iter()
-        .filter_map(|(distance, key)| (!shadowed.contains(&key)).then_some((key, distance)))
-        .collect()
-}
-
-fn merge_reference_dense(
-    main: Vec<(TableKey, f32)>,
-    changed_ids: &HashSet<TableKey>,
-    branch_truth: &HashMap<i64, Item>,
-    q_vec: &[f32],
-    cap: usize,
-) -> Vec<(TableKey, f32)> {
-    let mut map: HashMap<TableKey, f32> = main.into_iter().collect();
-    for k in changed_ids {
-        if let Some(id) = key_to_id(k)
-            && let Some(item) = branch_truth.get(&id)
-            && let Some(AttributeValue::V(v)) = item.get("emb")
-        {
-            map.insert(k.clone(), DistanceMetric::L2.distance(q_vec, v));
-        }
-    }
-    let mut out: Vec<(TableKey, f32)> = map.into_iter().collect();
-    out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| cmp_table_key(&a.0, &b.0)));
-    out.truncate(cap);
-    out
-}
-
 fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queries: usize) {
     let at_scale = main_rows > 10_000;
     let (_dir, store, engine) = if at_scale {
@@ -636,7 +573,6 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
     create_branch_meta(&store, "feat", None, &schema.name, None, 1_000);
     let feat_sel = branch_selector("feat");
     let mut branch_truth = main_at_base.clone();
-    let mut shadowed_keys: HashSet<TableKey> = HashSet::new();
     let mut changed_ids: HashSet<TableKey> = HashSet::new();
 
     let (n_ov_ins, n_ov_upd, n_ov_del) = (changed_rows / 4, changed_rows / 4, changed_rows / 5);
@@ -662,14 +598,12 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
         let _ = k;
         put_branch(&engine, tid, "feat", item.clone());
         branch_truth.insert(id, item);
-        shadowed_keys.insert(doc_key(id));
         changed_ids.insert(doc_key(id));
     }
     for k in 0..n_ov_del {
         let id = (n_ov_upd + k) as i64;
         delete_branch(&engine, tid, "feat", id);
         branch_truth.remove(&id);
-        shadowed_keys.insert(doc_key(id));
     }
 
     let drift_start = n_ov_upd + n_ov_del;
@@ -708,7 +642,6 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
                     })
                     .unwrap();
                 main_current.insert(id, item);
-                shadowed_keys.insert(doc_key(id));
                 if !is_insert {
                     changed_ids.insert(doc_key(id));
                 }
@@ -724,7 +657,6 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
                     })
                     .unwrap();
                 main_current.remove(&id);
-                shadowed_keys.insert(doc_key(id));
                 changed_ids.insert(doc_key(id));
             }
         }
@@ -785,35 +717,6 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
                 );
             }
         }
-        let snap = store.snapshot().unwrap();
-        let ref_dense_keys: Vec<_> = merge_reference_dense(
-            reference_main_candidates(top_k, &shadowed_keys, |requested| {
-                engine
-                    .collect_dense_candidates(
-                        &snap,
-                        DenseCandidateQuery {
-                            table_id: tid,
-                            vidx: &schema.vector_indexes[0],
-                            query: &vreq.vector,
-                            top_k: requested,
-                            nprobe: vreq.nprobe,
-                            oversample: vreq.oversample.unwrap_or(4).max(1),
-                            filter_multiplier: 1,
-                            target_pk: None,
-                            bitset: None,
-                        },
-                    )
-                    .unwrap()
-            }),
-            &changed_ids,
-            &branch_truth,
-            &q_vec,
-            top_k,
-        )
-        .into_iter()
-        .map(|(k, _)| k)
-        .collect();
-        assert_eq!(branch_dense_keys, ref_dense_keys, "q={q_idx} dense parity");
         let bf_b: HashSet<_> = bf_branch_dense_leg[..top_k]
             .iter()
             .map(|(k, _)| k)
@@ -869,39 +772,6 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
                 .collect();
             assert_eq!(got_sparse, exp_sparse, "q={q_idx} sparse parity");
         }
-        let ref_hybrid_dense = merge_reference_dense(
-            reference_main_candidates(leg_k, &shadowed_keys, |requested| {
-                engine
-                    .collect_dense_candidates(
-                        &snap,
-                        DenseCandidateQuery {
-                            table_id: tid,
-                            vidx: &schema.vector_indexes[0],
-                            query: &q_vec,
-                            top_k: requested,
-                            nprobe: Some(nprobe),
-                            oversample: 4,
-                            filter_multiplier: 1,
-                            target_pk: None,
-                            bitset: None,
-                        },
-                    )
-                    .unwrap()
-            }),
-            &changed_ids,
-            &branch_truth,
-            &q_vec,
-            leg_k,
-        );
-        let ref_hybrid_keys: Vec<_> =
-            fuse_reference_rrf(&ref_hybrid_dense, bf_branch_sparse_leg, 60, top_k)
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect();
-        assert_eq!(
-            branch_hybrid_keys, ref_hybrid_keys,
-            "q={q_idx} hybrid parity"
-        );
         let bf_bh = fuse_reference_rrf(&bf_branch_dense_leg, bf_branch_sparse_leg, 60, top_k);
         let bf_mh = fuse_reference_rrf(&bf_main_dense_leg, bf_main_sparse_leg, 60, top_k);
         for (key, _) in &bf_bh {

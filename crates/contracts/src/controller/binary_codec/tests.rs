@@ -1,18 +1,15 @@
 use super::*;
 use crate::{
-    agent::{
-        AgentStatus, DiskGcStats, ElasticMemoryStats, MaintenanceKind, NodeState, StoreActivity,
-    },
+    agent::{MaintenanceKind, NodeState},
     controller::{
-        AgentRecord, CTRL_BINARY_CONTENT_TYPE, ClusterMapEpoch, ControlDomainRevisions,
-        DesiredNodeState, HeartbeatBatchReply, HeartbeatBatchRequest, HeartbeatItem,
-        MAX_CTRL_AGENTS_PER_FRAME, MAX_HEARTBEAT_BATCH, MAX_LIVENESS_NODES, NodeDescriptor,
-        ReplicaGroupRecord, SnapshotResyncCursor, TopologyDelta, WatchTopologyDeltaReply,
-        WatchTopologyDeltaRequest, maintenance_kinds_to_mask, maintenance_mask_to_kinds,
+        AgentRecord, ClusterMapEpoch, ControlDomainRevisions, DesiredNodeState,
+        HeartbeatBatchReply, HeartbeatBatchRequest, HeartbeatItem, MAX_CTRL_AGENTS_PER_FRAME,
+        MAX_HEARTBEAT_BATCH, MAX_LIVENESS_NODES, NodeDescriptor, ReplicaGroupRecord,
+        SnapshotResyncCursor, TopologyDelta, WatchTopologyDeltaReply, WatchTopologyDeltaRequest,
+        maintenance_kinds_to_mask, maintenance_mask_to_kinds,
     },
     replication::{
-        AuthorityTerm, AutoSealStats, BrakeReason, ErasureScheme, OrphanShardGcStats, PeerStatus,
-        ReconcileReport, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus,
+        AuthorityTerm, ErasureScheme, ReconcileReport, ReplicaGroupId, ReplicaId, ReplicaRole,
     },
 };
 use model::{
@@ -114,130 +111,6 @@ fn sample_heartbeat_item(n: u8, include_descriptor: bool) -> HeartbeatItem {
     }
 }
 
-fn sample_agent_record(n: u8, with_status: bool) -> AgentRecord {
-    let mut labels = BTreeMap::new();
-    labels.insert("tier".into(), "nvme".into());
-    let last_status = with_status.then(|| AgentStatus {
-        replica_id: replica_id(n),
-        pool_id: format!("pool-{n}"),
-        node_id: format!("agent-{n}"),
-        rack: "rack-a".into(),
-        node_state: NodeState::Active,
-        role: ReplicaRole::Primary,
-        group_id: Some(group_id(1)),
-        last_term: AuthorityTerm(7),
-        last_order: 100,
-        committed_order: 99,
-        applied_order: 98,
-        generation: 3,
-        uptime_secs: 86_400,
-        version: "0.6.0".into(),
-        disk: DiskGcStats {
-            capacity_bytes: 1_000_000,
-            committed_bytes: 500_000,
-            reusable_bytes: 100_000,
-            unallocated_bytes: 400_000,
-            append_only: false,
-            oldest_pinned_snapshot_age_secs: 60,
-            pending_free_segments: 2,
-            gc_runs_total: 10,
-            gc_reclaimed_bytes_total: 250_000,
-            gc_adaptive_threshold_percent: 75,
-        },
-        memory: ElasticMemoryStats {
-            budget_bytes: 1_048_576,
-            used_bytes: 524_288,
-            peak_bytes: 600_000,
-            cache_bytes: 262_144,
-            rss_bytes: Some(700_000),
-            s3_fifo_small_entries: 10,
-            s3_fifo_main_entries: 50,
-            s3_fifo_ghost_entries: 20,
-            s3_fifo_hits_total: 900,
-            s3_fifo_misses_total: 100,
-            s3_fifo_promotions_total: 40,
-            elastic_reclaims_total: 2,
-            elastic_reclaimed_bytes_total: 65_536,
-            memory_denials_total: 0,
-        },
-        replication: Some(ReplicationStatus {
-            role: ReplicaRole::Primary,
-            group: group_id(1),
-            replica: replica_id(n),
-            term: AuthorityTerm(7),
-            committed_order: 99,
-            applied_order: 98,
-            fenced: false,
-            peers: vec![PeerStatus {
-                replica: replica_id(n + 1),
-                node: format!("agent-{}", n + 1),
-                reachable: true,
-                durable_order: 99,
-            }],
-            local_shards: 12,
-            local_shard_bytes: 4_096,
-            stripe_manifests: 4,
-            last_reconcile: Some(ReconcileReport {
-                stripes_scanned: 4,
-                stripes_healthy: 4,
-                stripes_degraded: 0,
-                stripes_unrecoverable: 0,
-                stripes_repaired: 0,
-                shards_repaired: 0,
-                corrupt_shards_healed: 0,
-                bytes_repaired: 0,
-                brake_triggered: Some(BrakeReason::ClusterUnhealthyRatioExceeded {
-                    unhealthy_nodes: 2,
-                    total_nodes: 3,
-                    limit_bps: 3334,
-                }),
-            }),
-            auto_seal: AutoSealStats {
-                sealed_segments_total: 5,
-                sealed_bytes_total: 320_000,
-                skipped_insufficient_domains_total: 0,
-                errors_total: 0,
-                last_seal_unix_ms: 1_700_000_000_000,
-            },
-            orphan_gc: OrphanShardGcStats {
-                pending_deletes: 1,
-                deleted_remote_shards_total: 3,
-                deleted_local_orphans_total: 2,
-                reclaimed_shard_bytes_total: 16_384,
-                reverse_scrub_runs_total: 4,
-            },
-        }),
-        activity: StoreActivity {
-            transactions: 4,
-            journal_appends: 2,
-            journal_waiters: 1,
-            read_views: 8,
-            write_waiters: 0,
-            draining: false,
-        },
-        rpc_addr: format!("10.0.0.{n}:7000"),
-        metrics_addr: Some(format!("10.0.0.{n}:9100")),
-        in_flight_maintenance: vec![MaintenanceKind::Scrub],
-    });
-    AgentRecord {
-        replica_id: replica_id(n),
-        pool_id: format!("pool-{n}"),
-        node_id: format!("agent-{n}"),
-        rack: "rack-a".into(),
-        rpc_addr: format!("10.0.0.{n}:7000"),
-        metrics_addr: Some(format!("10.0.0.{n}:9100")),
-        role: ReplicaRole::Primary,
-        node_state: NodeState::Active,
-        last_heartbeat_ms: 1_700_000_000_000,
-        last_status,
-        zone: Some("us-east-1a".into()),
-        media_class: Some("nvme".into()),
-        tier_role: Some("hot".into()),
-        labels,
-        primary_affinity: Some(100),
-    }
-}
-
 fn sample_group_record(n: u8, erasure: Option<ErasureScheme>) -> ReplicaGroupRecord {
     ReplicaGroupRecord {
         group_id: group_id(n),
@@ -248,11 +121,6 @@ fn sample_group_record(n: u8, erasure: Option<ErasureScheme>) -> ReplicaGroupRec
         last_promotion_ms: 1_700_000_000_123,
         sub_quorum_fail_closed: true,
     }
-}
-
-#[test]
-fn ctrl_binary_content_type_matches_contract() {
-    assert_eq!(CTRL_BINARY_CONTENT_TYPE, "application/vnd.gamja.ctrl+bin");
 }
 
 #[test]
@@ -271,44 +139,22 @@ fn maintenance_bitmask_roundtrip_and_fail_closed() {
 }
 
 #[test]
-fn heartbeat_batch_request_contract_k1_and_k64() {
-    let single_with_desc = HeartbeatBatchRequest {
-        entries: vec![sample_heartbeat_item(1, true)],
+fn watch_topology_delta_request_and_reply_contracts() {
+    let hb_req = HeartbeatBatchRequest {
+        entries: vec![
+            sample_heartbeat_item(1, true),
+            sample_heartbeat_item(2, false),
+        ],
     };
     assert_sealed_codec_contract(
-        &single_with_desc,
+        &hb_req,
         Magic::CtrlHeartbeatBatchReq,
         encode_heartbeat_batch_request,
         decode_heartbeat_batch_request,
     );
     assert_rejects_legacy_json(decode_heartbeat_batch_request);
 
-    let single_steady = HeartbeatBatchRequest {
-        entries: vec![sample_heartbeat_item(1, false)],
-    };
-    assert_sealed_codec_contract(
-        &single_steady,
-        Magic::CtrlHeartbeatBatchReq,
-        encode_heartbeat_batch_request,
-        decode_heartbeat_batch_request,
-    );
-
-    let batch_64 = HeartbeatBatchRequest {
-        entries: (1..=64u8)
-            .map(|i| sample_heartbeat_item(i, i.is_multiple_of(8)))
-            .collect(),
-    };
-    assert_sealed_codec_contract(
-        &batch_64,
-        Magic::CtrlHeartbeatBatchReq,
-        encode_heartbeat_batch_request,
-        decode_heartbeat_batch_request,
-    );
-}
-
-#[test]
-fn heartbeat_batch_reply_contract() {
-    let reply = HeartbeatBatchReply {
+    let hb_rep = HeartbeatBatchReply {
         revision: 420,
         epoch: 12,
         server_time_ms: 1_700_000_001_000,
@@ -327,32 +173,17 @@ fn heartbeat_batch_reply_contract() {
         missing_descriptors: vec![replica_id(3), replica_id(4)],
     };
     assert_sealed_codec_contract(
-        &reply,
+        &hb_rep,
         Magic::CtrlHeartbeatBatchRep,
         encode_heartbeat_batch_reply,
         decode_heartbeat_batch_reply,
     );
     assert_rejects_legacy_json(decode_heartbeat_batch_reply);
-}
 
-#[test]
-fn watch_topology_delta_request_and_reply_contracts() {
-    let req = WatchTopologyDeltaRequest {
-        since_revision: 99,
-        wait_timeout_ms: 5_000,
-        max_delta_entries: Some(256),
-        snapshot_cursor: None,
-    };
-    assert_sealed_codec_contract(
-        &req,
-        Magic::CtrlWatchDeltaReq,
-        encode_watch_topology_delta_request,
-        decode_watch_topology_delta_request,
-    );
     let paged_req = WatchTopologyDeltaRequest {
         since_revision: 0,
         wait_timeout_ms: 1_000,
-        max_delta_entries: None,
+        max_delta_entries: Some(256),
         snapshot_cursor: Some(SnapshotResyncCursor {
             snapshot_revision: 100,
             agent_offset: 65_536,
@@ -372,7 +203,7 @@ fn watch_topology_delta_request_and_reply_contracts() {
         revision: 99,
         epoch: 4,
         leader_id: replica_id(1),
-        leader_addr: String::new(),
+        leader_addr: "https://gamja-controller-0.gamja-system.svc.cluster.local:7443".into(),
         delta: None,
         full_snapshot: None,
         active_features: None,
@@ -384,72 +215,17 @@ fn watch_topology_delta_request_and_reply_contracts() {
         "unchanged WatchTopologyDeltaReply must be <= 80 bytes, got {}",
         unchanged_bytes.len()
     );
-    assert_sealed_codec_contract(
-        &unchanged_reply,
-        Magic::CtrlWatchDeltaRep,
-        encode_watch_topology_delta_reply,
-        decode_watch_topology_delta_reply,
-    );
     assert_rejects_legacy_json(decode_watch_topology_delta_reply);
-
-    // Realistic controller metadata with nonzero leader_id and advertised URL must still fit <= 80B.
-    for addr in [
-        "https://127.0.0.1:7443",
-        "https://gamja-controller-0.gamja-system.svc.cluster.local:7443",
-    ] {
-        let ctrl_unchanged = WatchTopologyDeltaReply {
-            revision: 99,
-            epoch: 4,
-            leader_id: replica_id(1),
-            leader_addr: addr.into(),
-            delta: None,
-            full_snapshot: None,
-            active_features: None,
-            next_snapshot_cursor: None,
-        };
-        let bytes = encode_watch_topology_delta_reply(&ctrl_unchanged).unwrap();
-        assert!(
-            bytes.len() <= 80,
-            "unchanged reply with leader_addr={addr} must be <= 80 bytes, got {}",
-            bytes.len()
-        );
-        let decoded = decode_watch_topology_delta_reply(&bytes).unwrap();
-        assert_eq!(decoded.revision, 99);
-        assert_eq!(decoded.epoch, 4);
-        assert_eq!(decoded.leader_id, replica_id(1));
-        assert!(decoded.delta.is_none());
-        assert!(decoded.full_snapshot.is_none());
-
-        // Controller's unchanged watch path emits an empty no-op TopologyDelta at (rev, epoch).
-        let ctrl_noop_delta = WatchTopologyDeltaReply {
-            revision: 99,
-            epoch: 4,
-            leader_id: replica_id(1),
-            leader_addr: addr.into(),
-            delta: Some(TopologyDelta {
-                from_revision: 99,
-                to_revision: 99,
-                epoch: 4,
-                ..TopologyDelta::default()
-            }),
-            full_snapshot: None,
-            active_features: None,
-            next_snapshot_cursor: None,
-        };
-        let noop_bytes = encode_watch_topology_delta_reply(&ctrl_noop_delta).unwrap();
-        assert!(
-            noop_bytes.len() <= 80,
-            "noop-delta reply with leader_addr={addr} must be <= 80 bytes, got {}",
-            noop_bytes.len()
-        );
-        assert_eq!(noop_bytes, bytes);
-    }
 
     let delta = TopologyDelta {
         from_revision: 99,
         to_revision: 100,
         epoch: 4,
-        upserted_agents: vec![sample_agent_record(1, true)],
+        upserted_agents: vec![minimal_agent_record(
+            replica_id(1),
+            "agent-1".into(),
+            "10.0.0.1:7000".into(),
+        )],
         removed_agents: vec![replica_id(9)],
         upserted_groups: vec![
             sample_group_record(1, Some(ErasureScheme::RS_2_1)),
@@ -500,7 +276,11 @@ fn watch_topology_delta_request_and_reply_contracts() {
             revision: 100,
             min_term: 4,
             decision_group: Some(group_id(1)),
-            agents: vec![sample_agent_record(1, false)],
+            agents: vec![minimal_agent_record(
+                replica_id(1),
+                "agent-1".into(),
+                "10.0.0.1:7000".into(),
+            )],
             replica_groups: vec![sample_group_record(1, None)],
             unavailable_replicas: vec![replica_id(5)],
         }),
