@@ -699,14 +699,16 @@ fn partition_split_range_transfer_and_epoch_fencing_over_rpc() -> Result<()> {
 #[test]
 fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -> Result<()> {
     use contracts::{
-        replication::ReplicaGroupId,
+        replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
         table::{
             AttributeType, GlobalSecondaryIndex, KeyAttribute, KeyCondition, KeySchema,
             PartitionDirectorySnapshot, PartitionRange, Projection, ProvisionedThroughput,
             QueryReq, UpdateExpr, UpdateItemReq, gsi_partition_index,
         },
     };
-    use gamja_agent::table_runtime::{GsiPartitionRouter, GsiPartitionTarget, RoutedGsiRecordSink};
+    use gamja_agent::table_runtime::{
+        DynamicGsiPartitionRouter, GsiPartitionRouter, GsiPartitionTarget, RoutedGsiRecordSink,
+    };
     use pki::{CaAuthority, PeerRole};
     use pool::Pool;
     use std::net::{Ipv4Addr, SocketAddr};
@@ -716,18 +718,14 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
         TableServices, start_multiplex_tls,
     };
 
-    struct CountingTablePort {
-        inner: Arc<TableRuntime>,
-        query_calls: Arc<AtomicUsize>,
-    }
-
+    struct CountingTablePort(Arc<TableRuntime>, Arc<AtomicUsize>);
     impl contracts::test_support::TestTablePort for CountingTablePort {
         fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
-            Some(self.inner.as_ref())
+            Some(self.0.as_ref())
         }
         fn query(&self, req: &QueryReq) -> Result<contracts::table::QueryResp> {
-            self.query_calls.fetch_add(1, Ordering::AcqRel);
-            self.inner.query(req)
+            self.1.fetch_add(1, Ordering::AcqRel);
+            self.0.query(req)
         }
     }
     contracts::test_support::impl_table_port!(CountingTablePort);
@@ -738,12 +736,10 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
         peer_addrs: BTreeMap<ReplicaGroupId, SocketAddr>,
         peer_pool: Arc<DirectPeerPool>,
     }
-
     impl GsiPartitionRouter for TwoNodeGsiRouter {
-        fn directory(&self, _table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+        fn directory(&self, _: TableId) -> Result<PartitionDirectorySnapshot> {
             Ok(self.dir.clone())
         }
-
         fn target_for_range(&self, range: &PartitionRange) -> Result<GsiPartitionTarget> {
             if range.group_id == self.local_group {
                 return Ok(GsiPartitionTarget::Local(range.id));
@@ -752,29 +748,19 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
                 .peer_addrs
                 .get(&range.group_id)
                 .ok_or(Error::NotFound)?;
-            let client = self.peer_pool.table_client(addr, Duration::from_secs(5))?;
             Ok(GsiPartitionTarget::Remote {
                 partition_id: range.id,
-                client: Arc::new(client),
+                client: Arc::new(self.peer_pool.table_client(addr, Duration::from_secs(5))?),
             })
         }
     }
 
     let dir = tempfile::tempdir()?;
-    let open_owner = |name: &str| -> Result<Arc<Owner>> {
-        let img = dir.path().join(name);
-        drop(Pool::create_image(&img, 32 << 20, Limits::default())?);
-        Ok(Arc::new(Owner::open_for_serving(
-            &[img],
-            Limits::default(),
-        )?))
-    };
-    let owner_a = open_owner("gsi-part-a.img")?;
-    let owner_b = open_owner("gsi-part-b.img")?;
-
-    let tid = TableId(961);
-    let grp_a = ReplicaGroupId([0xA1; 16]);
-    let grp_b = ReplicaGroupId([0xB2; 16]);
+    let (tid, grp_a, grp_b) = (
+        TableId(961),
+        ReplicaGroupId([0xA1; 16]),
+        ReplicaGroupId([0xB2; 16]),
+    );
     let split_key = KeyScalar::String("m".into()).encode_order_key()?;
     let directory = PartitionDirectorySnapshot {
         table_id: tid,
@@ -800,32 +786,24 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
     };
     directory.validate()?;
 
+    let key_attr = |n: &str, k| KeyAttribute {
+        name: n.into(),
+        kind: k,
+    };
     let schema = TableSchema {
         id: tid,
         name: "multi-part-gsi".into(),
         ownership: contracts::table::TableOwnership::user("root"),
         key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: Some(KeyAttribute {
-                name: "sk".into(),
-                kind: AttributeType::Number,
-            }),
+            partition_key: key_attr("pk", AttributeType::String),
+            sort_key: Some(key_attr("sk", AttributeType::Number)),
         },
         lsis: Vec::new(),
         gsis: vec![GlobalSecondaryIndex {
             name: "by_tag".into(),
             key_schema: KeySchema {
-                partition_key: KeyAttribute {
-                    name: "tag".into(),
-                    kind: AttributeType::String,
-                },
-                sort_key: Some(KeyAttribute {
-                    name: "sk".into(),
-                    kind: AttributeType::Number,
-                }),
+                partition_key: key_attr("tag", AttributeType::String),
+                sort_key: Some(key_attr("sk", AttributeType::Number)),
             },
             projection: Projection::All,
         }],
@@ -850,208 +828,146 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
     let (srv_a_cert, srv_a_key) = crate::sign_leaf(&ca, now, 1, PeerRole::Agent, "gsi-agent-a")?;
     let (srv_b_cert, srv_b_key) = crate::sign_leaf(&ca, now, 2, PeerRole::Agent, "gsi-agent-b")?;
     let (gw_cert, gw_key) = crate::sign_leaf(&ca, now, 3, PeerRole::GatewayTable, "gsi-gw-table")?;
-
     let peer_pool = Arc::new(DirectPeerPool::new_mtls(&ca_pem, &srv_a_cert, &srv_a_key)?);
-    let router_slot_a = Arc::new(arc_swap::ArcSwapOption::empty());
-    let router_slot_b = Arc::new(arc_swap::ArcSwapOption::empty());
 
-    let rt_a = TableRuntime::open_with_maintenance(
-        owner_a.raw_store(),
-        owner_a.runtime().clone(),
-        TableRuntimeConfig {
-            partition_id: PartitionId(1),
-            group_id: grp_a,
-            ..TableRuntimeConfig::default()
-        },
-        {
-            let slot = Arc::clone(&router_slot_a);
-            move |engine| {
-                Arc::new(RoutedGsiRecordSink::new(
-                    engine,
-                    Arc::new(gamja_agent::table_runtime::DynamicGsiPartitionRouter::new(
-                        slot,
-                        PartitionId(1),
-                        grp_a,
-                    )),
-                ))
-            }
-        },
-        None,
-    )?;
-    let rt_b = TableRuntime::open_with_maintenance(
-        owner_b.raw_store(),
-        owner_b.runtime().clone(),
-        TableRuntimeConfig {
-            partition_id: PartitionId(2),
-            group_id: grp_b,
-            ..TableRuntimeConfig::default()
-        },
-        {
-            let slot = Arc::clone(&router_slot_b);
-            move |engine| {
-                Arc::new(RoutedGsiRecordSink::new(
-                    engine,
-                    Arc::new(gamja_agent::table_runtime::DynamicGsiPartitionRouter::new(
-                        slot,
-                        PartitionId(2),
-                        grp_b,
-                    )),
-                ))
-            }
-        },
-        None,
-    )?;
-    rt_a.create_table(&schema)?;
-    rt_b.create_table(&schema)?;
+    let spawn_part =
+        |name: &str, pid: u64, grp: ReplicaGroupId, cert: &[u8], key: &[u8]| -> Result<_> {
+            let img = dir.path().join(name);
+            drop(Pool::create_image(&img, 32 << 20, Limits::default())?);
+            let owner = Arc::new(Owner::open_for_serving(&[img], Limits::default())?);
+            let slot = Arc::new(arc_swap::ArcSwapOption::empty());
+            let slot_c = Arc::clone(&slot);
+            let rt = TableRuntime::open_with_maintenance(
+                owner.raw_store(),
+                owner.runtime().clone(),
+                TableRuntimeConfig {
+                    partition_id: PartitionId(pid),
+                    group_id: grp,
+                    ..Default::default()
+                },
+                move |eng| {
+                    Arc::new(RoutedGsiRecordSink::new(
+                        eng,
+                        Arc::new(DynamicGsiPartitionRouter::new(
+                            slot_c,
+                            PartitionId(pid),
+                            grp,
+                        )),
+                    ))
+                },
+                None,
+            )?;
+            rt.create_table(&schema)?;
+            let queries = Arc::new(AtomicUsize::new(0));
+            let srv = start_multiplex_tls(
+                ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+                MultiplexServices::default().with_table(
+                    TableServices::from_ports(
+                        Arc::new(CountingTablePort(Arc::clone(&rt), Arc::clone(&queries))),
+                        rt.clone(),
+                        Arc::new(rt.engine().clone()),
+                    )
+                    .with_directory(rt.clone()),
+                ),
+                cert,
+                key,
+                &ca_pem,
+            )?;
+            Ok((owner, rt, slot, queries, srv))
+        };
 
-    let queries_a = Arc::new(AtomicUsize::new(0));
-    let queries_b = Arc::new(AtomicUsize::new(0));
-    let cfg_a = ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-    let cfg_b = ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-
-    let srv_a = start_multiplex_tls(
-        cfg_a,
-        MultiplexServices::default().with_table(
-            TableServices::from_ports(
-                Arc::new(CountingTablePort {
-                    inner: Arc::clone(&rt_a),
-                    query_calls: Arc::clone(&queries_a),
-                }),
-                rt_a.clone(),
-                Arc::new(rt_a.engine().clone()),
-            )
-            .with_directory(rt_a.clone()),
-        ),
-        &srv_a_cert,
-        &srv_a_key,
-        &ca_pem,
-    )?;
-    let srv_b = start_multiplex_tls(
-        cfg_b,
-        MultiplexServices::default().with_table(
-            TableServices::from_ports(
-                Arc::new(CountingTablePort {
-                    inner: Arc::clone(&rt_b),
-                    query_calls: Arc::clone(&queries_b),
-                }),
-                rt_b.clone(),
-                Arc::new(rt_b.engine().clone()),
-            )
-            .with_directory(rt_b.clone()),
-        ),
-        &srv_b_cert,
-        &srv_b_key,
-        &ca_pem,
-    )?;
-
+    let (_oa, rt_a, slot_a, queries_a, srv_a) =
+        spawn_part("gsi-part-a.img", 1, grp_a, &srv_a_cert, &srv_a_key)?;
+    let (_ob, rt_b, slot_b, queries_b, srv_b) =
+        spawn_part("gsi-part-b.img", 2, grp_b, &srv_b_cert, &srv_b_key)?;
     let peer_addrs = BTreeMap::from([(grp_a, srv_a.address()), (grp_b, srv_b.address())]);
-    router_slot_a.store(Some(Arc::new(Arc::new(TwoNodeGsiRouter {
-        local_group: grp_a,
-        dir: directory.clone(),
-        peer_addrs: peer_addrs.clone(),
-        peer_pool: Arc::clone(&peer_pool),
-    }) as Arc<dyn GsiPartitionRouter>)));
-    router_slot_b.store(Some(Arc::new(Arc::new(TwoNodeGsiRouter {
-        local_group: grp_b,
-        dir: directory.clone(),
-        peer_addrs,
-        peer_pool,
-    }) as Arc<dyn GsiPartitionRouter>)));
+    for (slot, grp) in [(&slot_a, grp_a), (&slot_b, grp_b)] {
+        slot.store(Some(Arc::new(Arc::new(TwoNodeGsiRouter {
+            local_group: grp,
+            dir: directory.clone(),
+            peer_addrs: peer_addrs.clone(),
+            peer_pool: Arc::clone(&peer_pool),
+        }) as Arc<dyn GsiPartitionRouter>)));
+    }
 
-    // Find two GSI PKs that hash to Partition 0 (Agent A) and Partition 1 (Agent B).
     let find_tag = |bucket: usize| -> String {
-        for i in 0..256 {
-            let tag = format!("tag-{i}");
-            let ord = KeyScalar::String(tag.clone()).encode_order_key().unwrap();
-            if gsi_partition_index("by_tag", &ord, 2).unwrap() == bucket {
-                return tag;
-            }
-        }
-        panic!("no tag hashed to bucket {bucket}");
+        (0..256)
+            .map(|i| format!("tag-{i}"))
+            .find(|tag| {
+                gsi_partition_index(
+                    "by_tag",
+                    &KeyScalar::String(tag.clone()).encode_order_key().unwrap(),
+                    2,
+                )
+                .unwrap()
+                    == bucket
+            })
+            .unwrap()
     };
-    let tag_for_a = find_tag(0);
-    let tag_for_b = find_tag(1);
+    let (tag_for_a, tag_for_b) = (find_tag(0), find_tag(1));
 
-    // Build PooledTableClient spanning both partition servers.
-    let rep_a = contracts::replication::ReplicaId([0x11; 16]);
-    let rep_b = contracts::replication::ReplicaId([0x22; 16]);
-    let ep_a = AgentEndpoint {
-        node_id: "gsi-agent-a".into(),
-        replica_id: Some(rep_a),
-        address: srv_a.address(),
-        is_primary: true,
-        ready: true,
-    };
-    let ep_b = AgentEndpoint {
-        node_id: "gsi-agent-b".into(),
-        replica_id: Some(rep_b),
-        address: srv_b.address(),
-        is_primary: false,
-        ready: true,
-    };
-    let groups = vec![
-        contracts::controller::ReplicaGroupRecord {
-            group_id: grp_a,
-            leader_replica: rep_a,
-            term: contracts::replication::AuthorityTerm(1),
-            members: vec![rep_a],
-            erasure: None,
-            last_promotion_ms: 1,
-            sub_quorum_fail_closed: false,
+    let (rep_a, rep_b) = (ReplicaId([0x11; 16]), ReplicaId([0x22; 16]));
+    let eps = vec![
+        AgentEndpoint {
+            node_id: "gsi-agent-a".into(),
+            replica_id: Some(rep_a),
+            address: srv_a.address(),
+            is_primary: true,
+            ready: true,
         },
-        contracts::controller::ReplicaGroupRecord {
-            group_id: grp_b,
-            leader_replica: rep_b,
-            term: contracts::replication::AuthorityTerm(1),
-            members: vec![rep_b],
-            erasure: None,
-            last_promotion_ms: 1,
-            sub_quorum_fail_closed: false,
+        AgentEndpoint {
+            node_id: "gsi-agent-b".into(),
+            replica_id: Some(rep_b),
+            address: srv_b.address(),
+            is_primary: false,
+            ready: true,
         },
     ];
+    let groups: Vec<_> = [(grp_a, rep_a), (grp_b, rep_b)]
+        .into_iter()
+        .map(|(g, r)| contracts::controller::ReplicaGroupRecord {
+            group_id: g,
+            leader_replica: r,
+            term: AuthorityTerm(1),
+            members: vec![r],
+            erasure: None,
+            last_promotion_ms: 1,
+            sub_quorum_fail_closed: false,
+        })
+        .collect();
     let pool = AgentPool::new(
-        vec![ep_a.clone(), ep_b.clone()],
+        eps.clone(),
         AgentPoolConfig::mtls(&ca_pem, &gw_cert, &gw_key)?,
     )?;
-    pool.replace_topology(1, vec![ep_a, ep_b], &groups)?;
-    let dir_clone = directory.clone();
+    pool.replace_topology(1, eps, &groups)?;
+    let dir_c = directory.clone();
     let client = pool
         .pooled_table()
-        .with_directory_fetcher(Arc::new(move |_| Ok(dir_clone.clone())));
+        .with_directory_fetcher(Arc::new(move |_| Ok(dir_c.clone())));
     client.put_cached_schema(schema)?;
     client.put_cached_directory(directory)?;
 
-    // Write base item "alpha" (owned by Partition A) with tag_for_b (GSI owned by Partition B!),
-    // and base item "zeta" (owned by Partition B) with tag_for_a (GSI owned by Partition A!).
-    client.put_item(&PutItemReq {
-        table_id: tid,
-        item: BTreeMap::from([
+    client.put_item(&put_req(
+        tid,
+        BTreeMap::from([
             ("pk".into(), AttributeValue::S("alpha".into())),
             ("sk".into(), AttributeValue::N("1".into())),
             ("tag".into(), AttributeValue::S(tag_for_b.clone())),
             ("payload".into(), AttributeValue::S("p".repeat(5000))),
             ("until".into(), AttributeValue::N("4102444800".into())),
         ]),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-    client.put_item(&PutItemReq {
-        table_id: tid,
-        item: BTreeMap::from([
+    ))?;
+    client.put_item(&put_req(
+        tid,
+        BTreeMap::from([
             ("pk".into(), AttributeValue::S("zeta".into())),
             ("sk".into(), AttributeValue::N("2".into())),
             ("tag".into(), AttributeValue::S(tag_for_a.clone())),
             ("until".into(), AttributeValue::N("4102444800".into())),
         ]),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
+    ))?;
 
-    // Drive RoutedGsiRecordSink on both partition servers: cross-partition RPC materializes each
-    // GSI entry exclusively onto its hash-owning partition.
-    assert_eq!(rt_a.gsi_apply_step()?, 1);
-    assert_eq!(rt_b.gsi_apply_step()?, 1);
-
+    assert_eq!((rt_a.gsi_apply_step()?, rt_b.gsi_apply_step()?), (1, 1));
     let mk_q = |tag: &str| QueryReq {
         table_id: tid,
         index_name: Some("by_tag".into()),
@@ -1069,42 +985,40 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
         exclusive_start_key: None,
     };
 
-    // Query tag_for_a: MUST hit ONLY Partition A (1 RPC on A, 0 RPCs on B!) and find "zeta"!
     let res_a = client.query(&mk_q(&tag_for_a))?;
-    assert_eq!(res_a.items.len(), 1);
     assert_eq!(
-        res_a.items[0].get("pk"),
-        Some(&AttributeValue::S("zeta".into()))
+        (res_a.items.len(), res_a.items[0].get("pk")),
+        (1, Some(&AttributeValue::S("zeta".into())))
     );
     assert_eq!(
         (
             queries_a.load(Ordering::Acquire),
-            queries_b.load(Ordering::Acquire),
+            queries_b.load(Ordering::Acquire)
         ),
         (1, 0)
     );
 
-    // Query tag_for_b: MUST hit ONLY Partition B (0 new RPCs on A, 1 RPC on B!) and find "alpha"!
     let res_b = client.query(&mk_q(&tag_for_b))?;
-    assert_eq!(res_b.items.len(), 1);
     assert_eq!(
-        res_b.items[0].get("payload"),
-        Some(&AttributeValue::S("p".repeat(5000)))
-    );
-    assert_eq!(
-        res_b.items[0].get("pk"),
-        Some(&AttributeValue::S("alpha".into()))
+        (
+            res_b.items.len(),
+            res_b.items[0].get("pk"),
+            res_b.items[0].get("payload")
+        ),
+        (
+            1,
+            Some(&AttributeValue::S("alpha".into())),
+            Some(&AttributeValue::S("p".repeat(5000)))
+        )
     );
     assert_eq!(
         (
             queries_a.load(Ordering::Acquire),
-            queries_b.load(Ordering::Acquire),
+            queries_b.load(Ordering::Acquire)
         ),
         (1, 1)
     );
 
-    // Update "alpha"'s tag from tag_for_b (Partition B) -> tag_for_a (Partition A):
-    // RoutedGsiRecordSink deletes stale entry on Partition B and inserts new entry on Partition A!
     client.update_item(&UpdateItemReq {
         table_id: tid,
         key: TableKey {
@@ -1123,15 +1037,12 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
         return_values: ReturnValues::None,
     })?;
     assert_eq!(rt_a.gsi_apply_step()?, 1);
-
-    let after_a = client.query(&mk_q(&tag_for_a))?;
-    assert_eq!(after_a.items.len(), 2);
-    let after_b = client.query(&mk_q(&tag_for_b))?;
-    assert!(after_b.items.is_empty());
+    assert_eq!(client.query(&mk_q(&tag_for_a))?.items.len(), 2);
+    assert!(client.query(&mk_q(&tag_for_b))?.items.is_empty());
     assert_eq!(
         (
             queries_a.load(Ordering::Acquire),
-            queries_b.load(Ordering::Acquire),
+            queries_b.load(Ordering::Acquire)
         ),
         (2, 2)
     );

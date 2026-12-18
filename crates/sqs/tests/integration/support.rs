@@ -3,8 +3,8 @@
 use contracts::{
     slab::SlabPort,
     sqs::{
-        CreateQueueReq, CreateQueueResp, ReceiveMessageReq, SendMessageReq, SqsMessage, SqsPort,
-        SqsResult,
+        ChangeMessageVisibilityReq, CreateQueueReq, CreateQueueResp, DeleteMessageReq,
+        GetQueueAttributesReq, ReceiveMessageReq, SendMessageReq, SqsMessage, SqsPort, SqsResult,
     },
     storage::{KvBatchOp, KvDurabilityPort, NoopKvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
     table::{KeyScalar, PlatformTableEnsurePort, TablePort},
@@ -80,15 +80,14 @@ pub fn count_sqs_kv_keys(store: &Store) -> usize {
         .len()
 }
 
-pub fn open_engine_with_table(
+pub fn open_engine(
     store: Arc<Store>,
     slab: Arc<dyn SlabPort>,
     table: Arc<TableEngine>,
     config: SqsConfig,
 ) -> Arc<SqsEngine> {
     let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
-    let table_port: Arc<dyn TablePort> = table;
-    SqsEngine::open(store, slab, table_port, ensure, config)
+    SqsEngine::open(store, slab, table, ensure, config)
 }
 
 pub fn open_engine_with_router(
@@ -98,8 +97,122 @@ pub fn open_engine_with_router(
     config: SqsConfig,
 ) -> Arc<SqsEngine> {
     let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
-    let table_port: Arc<dyn TablePort> = table;
-    SqsEngine::open_with_router(router, slab, table_port, ensure, config)
+    SqsEngine::open_with_router(router, slab, table, ensure, config)
+}
+
+pub async fn create_q(
+    engine: &SqsEngine,
+    name: &str,
+    attributes: BTreeMap<String, String>,
+) -> CreateQueueResp {
+    engine
+        .create_queue(&CreateQueueReq {
+            namespace: "root".into(),
+            queue_name: name.into(),
+            attributes,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+}
+
+pub async fn send_msg(engine: &SqsEngine, url: &str, body: impl Into<String>) -> String {
+    engine
+        .send_message(&SendMessageReq {
+            queue_url: url.into(),
+            message_body: body.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .message_id
+}
+
+pub async fn send_fifo(
+    engine: &SqsEngine,
+    url: &str,
+    group: &str,
+    dedup: Option<&str>,
+    body: &str,
+) -> contracts::sqs::SendMessageResp {
+    engine
+        .send_message(&SendMessageReq {
+            queue_url: url.into(),
+            message_body: body.into(),
+            message_group_id: Some(group.into()),
+            message_deduplication_id: dedup.map(str::to_owned),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+}
+
+pub async fn recv_msgs(
+    engine: &SqsEngine,
+    url: &str,
+    max: u32,
+    vis: Option<u32>,
+    attempt_id: Option<&str>,
+) -> Vec<SqsMessage> {
+    engine
+        .receive_message(&ReceiveMessageReq {
+            queue_url: url.into(),
+            attribute_names: vec!["All".into()],
+            message_attribute_names: vec!["All".into()],
+            max_number_of_messages: Some(max),
+            visibility_timeout: vis,
+            wait_time_seconds: Some(0),
+            receive_request_attempt_id: attempt_id.map(str::to_owned),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .messages
+}
+
+pub async fn del_msg(engine: &SqsEngine, url: &str, receipt: &str) {
+    engine
+        .delete_message(&DeleteMessageReq {
+            queue_url: url.into(),
+            receipt_handle: receipt.into(),
+        })
+        .await
+        .unwrap();
+}
+
+pub async fn set_vis(engine: &SqsEngine, url: &str, receipt: &str, vis: u32) {
+    engine
+        .change_message_visibility(&ChangeMessageVisibilityReq {
+            execution: None,
+            queue_url: url.into(),
+            receipt_handle: receipt.into(),
+            visibility_timeout: vis,
+        })
+        .await
+        .unwrap();
+}
+
+pub async fn q_attrs(engine: &SqsEngine, url: &str) -> BTreeMap<String, String> {
+    engine
+        .get_queue_attributes(&GetQueueAttributesReq {
+            queue_url: url.into(),
+            attribute_names: vec!["All".into()],
+        })
+        .await
+        .unwrap()
+        .attributes
+}
+
+pub fn redrive_attrs(dlq_arn: &str, max_receive: u32, fifo: bool) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::from([(
+        "RedrivePolicy".into(),
+        serde_json::json!({ "deadLetterTargetArn": dlq_arn, "maxReceiveCount": max_receive })
+            .to_string(),
+    )]);
+    if fifo {
+        m.insert("FifoQueue".into(), "true".into());
+    }
+    m
 }
 
 pub struct StaticRouter {
@@ -108,16 +221,11 @@ pub struct StaticRouter {
 }
 
 impl SqsStoreRouter for StaticRouter {
-    fn open_queue_handles(
-        &self,
-        _shard_key: &[u8],
-    ) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
+    fn open_queue_handles(&self, _key: &[u8]) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
         Ok((Arc::clone(&self.store), Arc::clone(&self.durability)))
     }
 }
 
-/// Shared catalog `TablePort` fault injector for transient `get_settled_item` failures scoped
-/// by queue sort key.
 pub struct CatalogFaultTable {
     pub inner: Arc<TableEngine>,
     fail_by_queue: Mutex<HashMap<String, usize>>,
@@ -161,9 +269,7 @@ impl CatalogFaultTable {
                             map.remove(sk);
                         }
                         s.injected_failures.fetch_add(1, Ordering::SeqCst);
-                        return Err(Error::Io(std::io::Error::other(
-                            "injected transient catalog lookup failure",
-                        )));
+                        return Err(Error::Io(std::io::Error::other("injected catalog failure")));
                     }
                 }
                 port.get_settled_item(req)
@@ -172,7 +278,6 @@ impl CatalogFaultTable {
     }
 }
 
-/// Store router supporting per-queue `volume::Store` overrides (e.g. `max_read_views = 1`).
 pub struct OverrideStoreRouter {
     default_store: Arc<Store>,
     overrides: Mutex<HashMap<String, Arc<Store>>>,
@@ -192,23 +297,19 @@ impl OverrideStoreRouter {
 }
 
 impl SqsStoreRouter for OverrideStoreRouter {
-    fn open_queue_handles(
-        &self,
-        shard_key: &[u8],
-    ) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
-        let key_str = std::str::from_utf8(shard_key).unwrap_or("");
+    fn open_queue_handles(&self, key: &[u8]) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
+        let s = std::str::from_utf8(key).unwrap_or("");
         let store = self
             .overrides
             .lock()
             .iter()
-            .find(|(name, _)| key_str.contains(name.as_str()))
-            .map(|(_, s)| Arc::clone(s))
+            .find(|(name, _)| s.contains(name.as_str()))
+            .map(|(_, st)| Arc::clone(st))
             .unwrap_or_else(|| Arc::clone(&self.default_store));
         Ok((store, Arc::new(NoopKvDurabilityPort)))
     }
 }
 
-/// Deterministic `ManualClock` + `CatalogFaultTable` + `OverrideStoreRouter` SQS engine fixture.
 pub struct ClockEngineHarness {
     dir: tempfile::TempDir,
     pub cell_store: Arc<Store>,
@@ -220,14 +321,10 @@ pub struct ClockEngineHarness {
 }
 
 impl ClockEngineHarness {
-    pub async fn with_limits_and_config(
-        cell_store_limits: Limits,
-        config: SqsConfig,
-        start_ms: u64,
-    ) -> Self {
+    pub async fn new(start_ms: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let table_store = create_store(dir.path(), "catalog.img", 32);
-        let cell_store = open_store(&dir.path().join("cells.img"), 32 << 20, cell_store_limits);
+        let cell_store = create_store(dir.path(), "cells.img", 32);
         let slab: Arc<dyn SlabPort> = Arc::new(ContentSlab::default());
         let table =
             CatalogFaultTable::new(Arc::new(TableEngine::new(table_store, Arc::clone(&slab))));
@@ -238,10 +335,9 @@ impl ClockEngineHarness {
             Arc::clone(&slab),
             table.table_port(),
             table.inner.clone(),
-            config,
+            fast_config(),
             clock.clone(),
         );
-        // Stop background timing-wheel task so ticks are driven deterministically via ManualClock.
         engine.shutdown().await;
         Self {
             dir,
@@ -254,13 +350,13 @@ impl ClockEngineHarness {
         }
     }
 
-    pub async fn reopen_engine(&self, config: SqsConfig) -> Arc<SqsEngine> {
+    pub async fn reopen_engine(&self) -> Arc<SqsEngine> {
         let engine = SqsEngine::open_with_clock(
             Arc::clone(&self.cell_store),
             Arc::clone(&self.slab),
             self.table.table_port(),
             self.table.inner.clone(),
-            config,
+            fast_config(),
             self.clock.clone(),
         );
         engine.shutdown().await;
@@ -271,43 +367,25 @@ impl ClockEngineHarness {
         open_store(&self.dir.path().join(file_name), 16 << 20, limits)
     }
 
-    pub async fn create_queue(
-        &self,
-        name: &str,
-        attributes: BTreeMap<String, String>,
-    ) -> CreateQueueResp {
-        self.engine
-            .create_queue(&CreateQueueReq {
-                namespace: "root".into(),
-                queue_name: name.into(),
-                attributes,
-                ..Default::default()
-            })
+    pub async fn create_fifo(&self, name: &str) -> String {
+        create_q(
+            &self.engine,
+            name,
+            BTreeMap::from([("FifoQueue".into(), "true".into())]),
+        )
+        .await
+        .queue_url
+    }
+
+    pub async fn send_fifo(&self, url: &str, group: &str, dedup: &str, body: &str) -> String {
+        send_fifo(&self.engine, url, group, Some(dedup), body)
             .await
-            .unwrap()
-    }
-
-    pub async fn create_fifo(&self, name: &str, mut attrs: BTreeMap<String, String>) -> String {
-        attrs.insert("FifoQueue".into(), "true".into());
-        self.create_queue(name, attrs).await.queue_url
-    }
-
-    pub async fn create_standard(&self, name: &str) -> String {
-        self.create_queue(name, BTreeMap::new()).await.queue_url
-    }
-
-    pub async fn send_fifo(&self, queue_url: &str, group: &str, dedup: &str, body: &str) -> String {
-        self.engine
-            .send_message(&SendMessageReq {
-                queue_url: queue_url.into(),
-                message_body: body.into(),
-                message_group_id: Some(group.into()),
-                message_deduplication_id: Some(dedup.into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
             .message_id
+    }
+
+    pub fn tick(&self, delta_ms: u64) {
+        self.clock.advance_ms(delta_ms);
+        self.engine.drive_wheel_once();
     }
 }
 
@@ -320,7 +398,7 @@ pub fn make_queue(name: &str, fifo: bool, retention_secs: u32, now_ms: u64) -> Q
         queue_arn: format!("arn:aws:sqs:us-east-1:000000000000:{name}"),
         queue_url: format!("https://sqs.us-east-1.gamja.local/root/{name}"),
         fifo,
-        content_based_dedup: false,
+        content_based_dedup: fifo,
         dedup_scope: "queue".into(),
         fifo_throughput_limit: "perQueue".into(),
         delay_seconds: 0,
@@ -345,7 +423,6 @@ pub fn body(tag: char) -> String {
     std::iter::repeat_n(tag, BODY_BYTES).collect()
 }
 
-/// Shared cell-level `QueueRuntime` harness with controllable durability, slab, and clock.
 pub struct CellHarness {
     _dir: tempfile::TempDir,
     pub store: Arc<Store>,
@@ -361,6 +438,7 @@ impl CellHarness {
         let store = create_store(dir.path(), "sqs.img", store_mib);
         let now = 1_000_000;
         let mut queue = make_queue(name, fifo, 345_600, now);
+        queue.content_based_dedup = false;
         queue.redrive_policy = redrive_policy
             .map(contracts::sqs::RedrivePolicy::parse_canonical)
             .transpose()
@@ -382,13 +460,12 @@ impl CellHarness {
             self.slab.clone(),
             self.durability.clone(),
         );
-        let clock: Arc<dyn Clock> = self.clock.clone();
         let rt = QueueRuntime::open(
             &self.queue,
             durable,
             Arc::clone(&wheel),
             Arc::new(Notify::new()),
-            clock,
+            self.clock.clone() as Arc<dyn Clock>,
         )
         .unwrap();
         (Arc::new(rt), wheel)

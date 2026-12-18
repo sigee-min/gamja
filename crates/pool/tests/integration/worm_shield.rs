@@ -1,4 +1,4 @@
-use crate::support::{pattern_bytes as pseudo_random_bytes, run_online_gc};
+use crate::support::{pattern_bytes, raw_store, run_online_gc};
 use contracts::{
     BlobPort,
     branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq},
@@ -15,26 +15,23 @@ use std::io::Cursor;
 #[allow(clippy::too_many_arguments)]
 fn seal_req(
     lock_id: &str,
-    scope: &str,
     snapshot_id: &str,
     branch_id: Option<String>,
     base_generation: u64,
     sealed_at_ms: u64,
     retain_secs: u64,
-    reason: &str,
-    principal_id: &str,
     objects: Vec<WormObjectInput>,
     pinned_receipts: Vec<model::PreparedReceipt>,
 ) -> SealWormSnapshotReq {
     SealWormSnapshotReq {
         lock_id: lock_id.into(),
         target: WormLockTarget {
-            scope: scope.into(),
+            scope: "bucket:finance".into(),
             snapshot_id: snapshot_id.into(),
             branch_id,
             base_generation,
-            principal_id: principal_id.into(),
-            reason: reason.into(),
+            principal_id: "user:mallory".into(),
+            reason: "ransomware suspected".into(),
         },
         sealed_at_ms,
         retain_secs,
@@ -73,14 +70,11 @@ fn worm_lock_fail_closed_immutability_tamper_detection_and_reopen_durability() {
         let lock = worm
             .seal_worm_snapshot(&seal_req(
                 "worm-inc-1",
-                "bucket:finance",
                 "snap-pre-attack",
                 None,
                 base_gen,
                 1_000_000,
                 3600,
-                "ransomware suspected",
-                "user:mallory",
                 objs,
                 vec![],
             ))
@@ -93,14 +87,11 @@ fn worm_lock_fail_closed_immutability_tamper_detection_and_reopen_durability() {
         assert!(matches!(
             worm.seal_worm_snapshot(&seal_req(
                 "worm-inc-1",
-                "bucket:finance",
                 "snap-other",
                 None,
                 base_gen,
                 1_000_100,
                 10,
-                "overwrite",
-                "user:mallory",
                 vec![],
                 vec![]
             )),
@@ -140,14 +131,17 @@ fn worm_lock_fail_closed_immutability_tamper_detection_and_reopen_durability() {
         )
     );
 
-    let snap = pool
-        .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
-        .snapshot()
-        .unwrap();
+    let snap = raw_store(&pool).snapshot().unwrap();
     let lock_raw = snap.get(b"\x82worm_lock/worm-inc-1").unwrap().unwrap();
     assert_eq!(&lock_raw.as_slice()[..4], b"WML1");
-    let snap_hdr_raw = snap.get(b"\x82worm_snap/worm-inc-1").unwrap().unwrap();
-    assert_eq!(&snap_hdr_raw.as_slice()[..4], b"WMS1");
+    assert_eq!(
+        &snap
+            .get(b"\x82worm_snap/worm-inc-1")
+            .unwrap()
+            .unwrap()
+            .as_slice()[..4],
+        b"WMS1"
+    );
     assert!(
         snap.scan_prefix(b"\x82worm_blk/", None, 4)
             .unwrap()
@@ -158,7 +152,7 @@ fn worm_lock_fail_closed_immutability_tamper_detection_and_reopen_durability() {
         snap.scan_prefix(b"\x82worm_obj/", None, 4).unwrap().entries[0].clone();
     drop(snap);
     obj_val[0] ^= 0xFF;
-    pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+    raw_store(&pool)
         .transaction(|tx| tx.put(&obj_key, &obj_val))
         .unwrap();
     assert!(matches!(
@@ -166,8 +160,8 @@ fn worm_lock_fail_closed_immutability_tamper_detection_and_reopen_durability() {
         Err(Error::Corruption(_))
     ));
 
-    // Legacy JSON or corrupted BLAKE3 trailer under WORM lock key must fail closed (hard-cut).
-    pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+    // Legacy JSON or corrupted BLAKE3 trailer under WORM lock key must fail closed.
+    raw_store(&pool)
         .transaction(|tx| {
             tx.put(
                 b"\x82worm_lock/legacy-json",
@@ -179,10 +173,10 @@ fn worm_lock_fail_closed_immutability_tamper_detection_and_reopen_durability() {
         worm.get_worm_lock("legacy-json"),
         Err(Error::Corruption(_))
     ));
-    let mut corrupt_lock = lock_raw.as_slice().to_vec();
-    *corrupt_lock.last_mut().unwrap() ^= 0x80;
-    pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
-        .transaction(|tx| tx.put(b"\x82worm_lock/corrupt-trailer", &corrupt_lock))
+    let mut corrupt = lock_raw.as_slice().to_vec();
+    *corrupt.last_mut().unwrap() ^= 0x80;
+    raw_store(&pool)
+        .transaction(|tx| tx.put(b"\x82worm_lock/corrupt-trailer", &corrupt))
         .unwrap();
     assert!(matches!(
         worm.get_worm_lock("corrupt-trailer"),
@@ -196,7 +190,7 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
     let img = dir.path().join("worm-gc.img");
     let pool = Pool::create_image(&img, 768 << 20, volume::Limits::default()).unwrap();
     let objects = pool.offline_user_objects();
-    let clean_payload = pseudo_random_bytes(256 * 1024, 9001);
+    let clean_payload = pattern_bytes(256 * 1024, 9001);
     let obj_info = objects
         .put_object(
             DatasetId(1),
@@ -213,8 +207,7 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
     let worm = pool.worm_lock_store();
     let base_gen = worm.capture_baseline_snapshot().unwrap();
 
-    let branch_store =
-        BranchStore::new(pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()));
+    let branch_store = BranchStore::new(raw_store(&pool));
     let recovery_branch = BranchId::parse("worm/pre-attack").unwrap();
     branch_store
         .create_branch(&CreateBranchReq {
@@ -227,14 +220,11 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
         .unwrap();
     worm.seal_worm_snapshot(&seal_req(
         "worm-gc-1",
-        "bucket:finance",
         "snap-gc-1",
         Some(recovery_branch.as_str().to_owned()),
         base_gen,
         10_000,
         60,
-        "worm gc pin test",
-        "user:mallory",
         vec![WormObjectInput::inline(
             1,
             "critical/db.sqlite",
@@ -268,8 +258,7 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
             .unwrap()
             .ran
     );
-    drop((online_gc, objects, branch_store, worm));
-    drop(pool);
+    drop((online_gc, objects, branch_store, worm, pool));
 
     let pool = Pool::open(std::slice::from_ref(&img), volume::Limits::default()).unwrap();
     let mut read_back = Vec::new();
@@ -283,10 +272,7 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
         .unwrap();
     assert_eq!(read_back, clean_payload);
 
-    let (worm, branch_store) = (
-        pool.worm_lock_store(),
-        BranchStore::new(pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())),
-    );
+    let (worm, branch_store) = (pool.worm_lock_store(), BranchStore::new(raw_store(&pool)));
     assert!(matches!(
         worm.delete_or_expire_worm_lock("worm-gc-1", 69_999),
         Err(Error::Unauthorized)

@@ -1,9 +1,9 @@
 use crate::support::{CountingSink, Workers, create_image, read_object};
 use bytes::Bytes;
-use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{
     admission::Credits,
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
+    files::{FileKind, FileSetAttributes},
     puts::PutPreparation,
     routing::{OwnerEpoch, ShardId},
 };
@@ -21,12 +21,25 @@ use std::{
 };
 use volume::Limits;
 
+fn bad_framed_meta() -> Vec<u8> {
+    let mut b = contracts::object_meta::S3_METADATA_MAGIC.to_vec();
+    b.extend_from_slice(
+        format!(
+            r#"{{"checksums":{{}},"content_type":"text/plain","etag":"etag-bad","metadata":{{}},"modified":1700000000,"version":{}}}"#,
+            contracts::object_meta::S3_METADATA_VERSION + 1
+        )
+        .as_bytes(),
+    );
+    b
+}
+
 #[test]
 fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Result<()> {
     const FILES: DatasetId = DatasetId(10);
     const BUCKET: DatasetId = DatasetId(20);
     let dir = tempfile::tempdir()?;
 
+    // 1. Multi-protocol checkpoint split + bad framed metadata rejection + condvar wakeup.
     {
         let limits = Limits {
             max_write_operations: 72,
@@ -74,42 +87,26 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         files.write(inode, 0, &file_data)?;
 
         assert_eq!(runtime.pending_status()?.total, 3);
-        let mut bad_framed = contracts::object_meta::S3_METADATA_MAGIC.to_vec();
-        bad_framed.extend_from_slice(
-            format!(
-                r#"{{"checksums":{{}},"content_type":"text/plain","etag":"etag-bad","metadata":{{}},"modified":1700000000,"version":{}}}"#,
-                contracts::object_meta::S3_METADATA_VERSION + 1
-            )
-            .as_bytes(),
-        );
         let bad_err = objects
             .put_object_bytes(
                 BUCKET,
                 "bad-framed-ver",
                 b"nope",
                 ObjectCondition::Missing,
-                &bad_framed,
+                &bad_framed_meta(),
             )
-            .expect_err("unsupported framed metadata version must fail before approval");
+            .unwrap_err();
         assert!(
-            matches!(
-                &bad_err,
-                Error::InvalidArgument(msg) if msg.contains("unsupported object metadata version")
-            ),
-            "expected canonical unsupported-version error, got {bad_err:?}"
+            matches!(&bad_err, Error::InvalidArgument(m) if m.contains("unsupported object metadata version"))
         );
-        assert_eq!(
-            runtime.pending_status()?.total,
-            3,
-            "rejected framed metadata must not be durably approved or queued for checkpoint"
-        );
+        assert_eq!(runtime.pending_status()?.total, 3);
         assert!(matches!(
             objects.head_object(BUCKET, "bad-framed-ver"),
             Err(Error::NotFound)
         ));
-        let first_batch = runtime.checkpoint(16)?;
-        assert!((1..3).contains(&first_batch));
-        let mut total = first_batch;
+
+        let mut total = runtime.checkpoint(16)?;
+        assert!((1..3).contains(&total));
         while total < 3 {
             let step = runtime.checkpoint(16)?;
             assert!(step > 0);
@@ -145,17 +142,18 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
                 &[],
             )?;
         }
-        waiter.join().expect("waiter panicked");
+        waiter.join().unwrap();
         assert!(woke.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(3));
 
         drop((files, objects, block));
         workers.shutdown()?;
         Arc::try_unwrap(runtime)
             .ok()
-            .expect("no lingering Runtime refs")
+            .unwrap()
             .drain(Duration::from_secs(5))?;
     }
 
+    // 2. Buffered put, versioned overwrite, listing pagination, clone, rename, delete, idempotent publication.
     let limits = Limits::default();
     let image = create_image(dir.path(), "s3.img", 32 << 20, limits.clone())?;
     let paths = [image];
@@ -169,7 +167,6 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
             cow.put_object_bytes(BUCKET, k, v, ObjectCondition::Missing, m)?;
         }
     }
-
     let runtime = Owner::open_for_serving(&paths, limits.clone())?.into_runtime();
     let workers = Workers::start(&runtime, 2, false);
     let objects = runtime.user_objects();
@@ -177,10 +174,8 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         objects.head_object(SYSTEM_DATASET, "x"),
         Err(Error::InvalidArgument(_))
     ));
-    let PutPreparation::Buffered(plan) = objects
-        .clone()
-        .prepare_put(BUCKET, "b", 12)?
-        .expect("buffered put")
+
+    let PutPreparation::Buffered(plan) = objects.clone().prepare_put(BUCKET, "b", 12)?.unwrap()
     else {
         panic!()
     };
@@ -238,35 +233,27 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
     let p1 = objects.list_objects(BUCKET, "", None, 2)?;
     let p2 = objects.list_objects(BUCKET, "", p1.next_cursor.as_deref(), 2)?;
     let p3 = objects.list_objects(BUCKET, "", p2.next_cursor.as_deref(), 4)?;
-    assert_eq!(
-        p1.objects
-            .iter()
-            .map(|o| o.key.as_str())
-            .collect::<Vec<_>>(),
-        ["a", "b"]
-    );
+    fn keys(p: &model::ObjectPage) -> Vec<&str> {
+        p.objects.iter().map(|o| o.key.as_str()).collect()
+    }
     assert_eq!(
         (
-            p2.objects
-                .iter()
-                .map(|o| o.key.as_str())
-                .collect::<Vec<_>>(),
-            p2.objects[0].version
+            keys(&p1),
+            keys(&p2),
+            p2.objects[0].version,
+            keys(&p3),
+            &p3.next_cursor
         ),
-        (vec!["c", "d"], obj_c2.version)
-    );
-    assert_eq!(
         (
-            p3.objects
-                .iter()
-                .map(|o| o.key.as_str())
-                .collect::<Vec<_>>(),
-            p3.next_cursor
-        ),
-        (vec!["e", "f"], None)
+            vec!["a", "b"],
+            vec!["c", "d"],
+            obj_c2.version,
+            vec!["e", "f"],
+            &None
+        )
     );
 
-    let cloner = objects.cloning().expect("cloning supported");
+    let cloner = objects.cloning().unwrap();
     let cloned = cloner.clone_object(
         cloner.domain_id(),
         &obj_b,
@@ -313,8 +300,8 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         .into_info();
     assert_eq!(read_object(objects.as_ref(), &big), big_body);
 
-    let streaming_only = runtime.user_objects();
-    let s0 = streaming_only
+    let s0 = runtime
+        .user_objects()
         .put_object_bytes(
             BUCKET,
             "stream0",
@@ -324,7 +311,7 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         )?
         .into_info();
     runtime.checkpoint(64)?;
-    assert!(streaming_only.verified_frames(&s0).is_some());
+    assert!(runtime.user_objects().verified_frames(&s0).is_some());
 
     let pending_pub = objects
         .put_object_bytes(BUCKET, "once", b"old", ObjectCondition::Missing, &[])?
@@ -337,7 +324,7 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         condition: ObjectCondition::Version(pending_pub.version),
         application_metadata: b"once-meta".to_vec(),
     };
-    let pub_iface = objects.publication().expect("publication supported");
+    let pub_iface = objects.publication().unwrap();
     assert!(pub_iface.lookup_publication(&pub_req)?.is_none());
     let published = pub_iface
         .put_object_once(&pub_req, &mut Cursor::new(b"new-once-body"))?
@@ -349,13 +336,14 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         published
     );
 
-    drop((streaming_only, objects));
+    drop(objects);
     workers.shutdown()?;
     Arc::try_unwrap(runtime)
         .ok()
-        .expect("sole runtime")
+        .unwrap()
         .drain(Duration::from_secs(5))?;
 
+    // 3. Concurrent settlement + direct admit_put validation.
     let cont_img = create_image(dir.path(), "contention.img", 32 << 20, limits.clone())?;
     let runtime = Owner::open_for_serving(&[cont_img], limits.clone())?.into_runtime();
     let workers = Workers::start(&runtime, 2, true);
@@ -364,49 +352,31 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
     thread::scope(|scope| -> Result<()> {
         let tasks: Vec<_> = (0..2usize)
             .map(|t| {
-                let objects = objects.clone();
+                let objs = objects.clone();
                 scope.spawn(move || -> Result<()> {
                     for i in 0..16usize {
                         let key = format!("t{t}/k{i}");
-                        objects.put_object_bytes(
-                            BUCKET,
-                            &key,
-                            b"payload",
-                            ObjectCondition::Any,
-                            &[],
-                        )?;
+                        objs.put_object_bytes(BUCKET, &key, b"payload", ObjectCondition::Any, &[])?;
                         if i % 3 == 0 {
-                            objects.delete_object(BUCKET, &key, ObjectCondition::Any)?;
+                            objs.delete_object(BUCKET, &key, ObjectCondition::Any)?;
                         }
                     }
                     Ok(())
                 })
             })
             .collect();
-        let mut bad_direct_framed = contracts::object_meta::S3_METADATA_MAGIC.to_vec();
-        bad_direct_framed.extend_from_slice(
-            format!(
-                r#"{{"checksums":{{}},"content_type":"text/plain","etag":"etag-bad","metadata":{{}},"modified":1700000000,"version":{}}}"#,
-                contracts::object_meta::S3_METADATA_VERSION + 1
+        let bad_err = runtime
+            .admit_put(
+                BUCKET,
+                "bad-direct-ver".into(),
+                ObjectCondition::Missing,
+                bad_framed_meta(),
+                credits.acquire(Class::S3, 1, 4)?,
             )
-            .as_bytes(),
-        );
-        let bad_direct_err = match runtime.admit_put(
-            BUCKET,
-            "bad-direct-ver".into(),
-            ObjectCondition::Missing,
-            bad_direct_framed,
-            credits.acquire(Class::S3, 1, 4)?,
-        ) {
-            Ok(_) => panic!("admit_put must reject unsupported framed metadata version"),
-            Err(err) => err,
-        };
+            .err()
+            .unwrap();
         assert!(
-            matches!(
-                &bad_direct_err,
-                Error::InvalidArgument(msg) if msg.contains("unsupported object metadata version")
-            ),
-            "expected canonical unsupported-version error from admit_put, got {bad_direct_err:?}"
+            matches!(&bad_err, Error::InvalidArgument(m) if m.contains("unsupported object metadata version"))
         );
         assert!(matches!(
             objects.head_object(BUCKET, "bad-direct-ver"),
@@ -422,7 +392,7 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
             )?
             .submit(&Bytes::from_static(b"abcd"), || Ok(1))?;
         for t in tasks {
-            t.join().expect("contention task panicked")?;
+            t.join().unwrap()?;
         }
         runtime.settle_pending(|| Ok(!runtime.pending_status()?.is_empty()))?;
         assert_eq!(
@@ -439,7 +409,7 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
     workers.shutdown()?;
     Arc::try_unwrap(runtime)
         .ok()
-        .expect("sole runtime")
+        .unwrap()
         .drain(Duration::from_secs(5))?;
     Ok(())
 }

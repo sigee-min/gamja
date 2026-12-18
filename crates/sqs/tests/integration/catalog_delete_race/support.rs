@@ -1,22 +1,18 @@
 use crate::support::{apply_tkv1, count_sqs_kv_keys, create_store, fast_config, open_store};
 use contracts::{
-    sqs::{CreateQueueReq, SqsPort},
     storage::{KvCommitStatus, KvDurabilityPort},
-    table::{
-        DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PlatformTableEnsurePort, QueryReq,
-        QueryResp, TablePort,
-    },
+    table::{GetItemReq, GetItemResp, PlatformTableEnsurePort, QueryReq, QueryResp, TablePort},
     test_support::ContentSlab,
 };
 use model::{Error, Result};
 use parking_lot::Mutex;
 use sqs::{SqsEngine, SqsStoreRouter};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     future::Future,
     sync::{
         Arc, Barrier,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 use table::engine::TableEngine;
@@ -48,11 +44,9 @@ impl KvDurabilityPort for DirectDurability {
     fn before_write(&self, _scope_id: u64) -> Result<()> {
         Ok(())
     }
-
     fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
         self.commit(encoded_ops)
     }
-
     fn commit_conditional_kv_ops(
         &self,
         _scope_id: u64,
@@ -69,8 +63,6 @@ impl KvDurabilityPort for DirectDurability {
 pub(crate) struct InstrumentedSqsRouter {
     shards: Vec<Arc<DirectDurability>>,
     active_pins: Mutex<HashSet<Vec<u8>>>,
-    pub(crate) opens: AtomicUsize,
-    unpin_calls: AtomicUsize,
     pub(crate) fail_unpin: AtomicBool,
 }
 
@@ -88,8 +80,6 @@ impl InstrumentedSqsRouter {
                 })
                 .collect(),
             active_pins: Mutex::new(HashSet::new()),
-            opens: AtomicUsize::new(0),
-            unpin_calls: AtomicUsize::new(0),
             fail_unpin: AtomicBool::new(false),
         })
     }
@@ -115,74 +105,46 @@ impl InstrumentedSqsRouter {
 }
 
 impl SqsStoreRouter for InstrumentedSqsRouter {
-    fn open_queue_handles(
-        &self,
-        shard_key: &[u8],
-    ) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
-        self.opens.fetch_add(1, Ordering::AcqRel);
-        self.active_pins.lock().insert(shard_key.to_vec());
-        let shard = self.shard(shard_key);
+    fn open_queue_handles(&self, key: &[u8]) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
+        self.active_pins.lock().insert(key.to_vec());
+        let shard = self.shard(key);
         Ok((shard.store.clone(), shard.clone()))
     }
-
-    fn unpin_queue(&self, shard_key: &[u8]) -> Result<()> {
-        self.unpin_calls.fetch_add(1, Ordering::AcqRel);
+    fn unpin_queue(&self, key: &[u8]) -> Result<()> {
         if self.fail_unpin.load(Ordering::Acquire) {
             return Err(Error::OutcomeUnknown("injected unpin_queue failure".into()));
         }
-        self.active_pins.lock().remove(shard_key);
+        self.active_pins.lock().remove(key);
         Ok(())
     }
 }
 
-/// `TablePort` wrapper that deterministically pauses a caller right AFTER `get_item` returns
-/// an active queue record and BEFORE its subsequent conditional `put_item`.
 pub(crate) struct BarrierTablePort {
     inner: Arc<dyn TablePort>,
-    before_delete: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
-    skip: AtomicUsize,
-    get_entered: Mutex<Option<Arc<Barrier>>>,
-    get_release: Mutex<Option<Arc<Barrier>>>,
+    pause: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
 }
 
 impl BarrierTablePort {
     fn new(inner: Arc<dyn TablePort>) -> Arc<Self> {
         Arc::new(Self {
             inner,
-            before_delete: Mutex::new(None),
-            skip: AtomicUsize::new(0),
-            get_entered: Mutex::new(None),
-            get_release: Mutex::new(None),
+            pause: Mutex::new(None),
         })
     }
 
     pub(crate) fn arm_after_get_pause(&self) -> (Arc<Barrier>, Arc<Barrier>) {
-        self.pause_after_reads(0)
-    }
-
-    pub(crate) fn pause_after_reads(&self, skip: usize) -> (Arc<Barrier>, Arc<Barrier>) {
-        self.skip.store(skip, Ordering::Release);
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        *self.get_entered.lock() = Some(Arc::clone(&entered));
-        *self.get_release.lock() = Some(Arc::clone(&release));
-        (entered, release)
+        let gates = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        *self.pause.lock() = Some(gates.clone());
+        gates
     }
 }
 
 impl contracts::test_support::TestTablePort for BarrierTablePort {
-    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+    fn delegate(&self) -> Option<&dyn TablePort> {
         Some(self.inner.as_ref())
     }
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        let pause = self.before_delete.lock().take();
-        if let Some((entered, release)) = pause {
-            entered.wait();
-            release.wait();
-        }
-        self.inner.delete_item(req)
-    }
 }
+
 impl TablePort for BarrierTablePort {
     contracts::test_support::impl_table_port!();
     fn query_settled(&self, req: &QueryReq) -> Result<QueryResp> {
@@ -190,26 +152,17 @@ impl TablePort for BarrierTablePort {
     }
     fn get_settled_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
         let resp = self.inner.get_settled_item(req)?;
-        if self
-            .skip
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            return Ok(resp);
-        }
-        let pause = self.get_entered.lock().take();
-        if let Some(entered) = pause {
+        let pause = self.pause.lock().take();
+        if let Some((entered, release)) = pause {
             entered.wait();
-            if let Some(release) = self.get_release.lock().take() {
-                release.wait();
-            }
+            release.wait();
         }
         Ok(resp)
     }
 }
 
 pub(crate) struct Harness {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     pub(crate) slab: Arc<ContentSlab>,
     pub(crate) router: Arc<InstrumentedSqsRouter>,
     pub(crate) table: Arc<TableEngine>,
@@ -222,15 +175,13 @@ impl Harness {
         let stores: Vec<_> = (0..4)
             .map(|i| create_store(dir.path(), &format!("vol-{i}.img"), 64))
             .collect();
-        let store = stores[0].clone();
         let slab = Arc::new(ContentSlab::default());
-        let router = InstrumentedSqsRouter::new(stores);
-        let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
+        let table = Arc::new(TableEngine::new(Arc::clone(&stores[0]), slab.clone()));
         let barrier_table = BarrierTablePort::new(table.clone());
         Self {
-            _dir: dir,
+            dir,
             slab,
-            router,
+            router: InstrumentedSqsRouter::new(stores),
             table,
             barrier_table,
         }
@@ -239,11 +190,10 @@ impl Harness {
     pub(crate) fn mirror_cells(&self) {
         for (i, shard) in self.router.shards.iter().enumerate() {
             *shard.follower.lock() =
-                Some(create_store(self._dir.path(), &format!("peer-{i}.img"), 64));
+                Some(create_store(self.dir.path(), &format!("peer-{i}.img"), 64));
         }
     }
 
-    // Restart from the follower images with the same catalog and slab owner.
     pub(crate) fn promote_cells(&mut self) {
         let stores = self
             .router
@@ -253,7 +203,7 @@ impl Harness {
             .map(|(i, shard)| {
                 drop(shard.follower.lock().take().unwrap());
                 open_store(
-                    &self._dir.path().join(format!("peer-{i}.img")),
+                    &self.dir.path().join(format!("peer-{i}.img")),
                     64 << 20,
                     Limits::default(),
                 )
@@ -263,7 +213,7 @@ impl Harness {
     }
 
     pub(crate) fn open_engine(&self, with_barrier: bool) -> Arc<SqsEngine> {
-        let table_port: Arc<dyn TablePort> = if with_barrier {
+        let tp: Arc<dyn TablePort> = if with_barrier {
             self.barrier_table.clone()
         } else {
             self.table.clone()
@@ -272,7 +222,7 @@ impl Harness {
         SqsEngine::open_with_router(
             self.router.clone(),
             self.slab.clone(),
-            table_port,
+            tp,
             ensure,
             fast_config(),
         )
@@ -282,7 +232,7 @@ impl Harness {
         self.router
             .shards
             .iter()
-            .map(|shard| count_sqs_kv_keys(&shard.store))
+            .map(|s| count_sqs_kv_keys(&s.store))
             .sum()
     }
 }
@@ -300,19 +250,4 @@ where
             .unwrap()
             .block_on(f())
     })
-}
-
-pub(crate) async fn create_q(eng: &SqsEngine, name: &str, vt: Option<&str>) -> String {
-    let mut attributes = BTreeMap::new();
-    if let Some(v) = vt {
-        attributes.insert("VisibilityTimeout".into(), v.into());
-    }
-    eng.create_queue(&CreateQueueReq {
-        queue_name: name.into(),
-        attributes,
-        ..Default::default()
-    })
-    .await
-    .unwrap()
-    .queue_url
 }

@@ -1,16 +1,12 @@
-//! Regression coverage for #515: FIFO `MessageGroupId` ordering across writers sharing one
-//! queue store. A per-group durable head record is the single sequence/visibility authority.
+//! Regression coverage for #515: FIFO `MessageGroupId` ordering across writers sharing one queue store.
 
 use crate::support::{
-    StaticRouter, apply_tkv1, create_store, fast_config, open_engine_with_router,
-    open_engine_with_table,
+    StaticRouter, apply_tkv1, create_q, create_store, del_msg, fast_config, open_engine,
+    open_engine_with_router, q_attrs, recv_msgs,
 };
 use contracts::{
     slab::SlabPort,
-    sqs::{
-        CreateQueueReq, DeleteMessageReq, GetQueueAttributesReq, ReceiveMessageReq, SendMessageReq,
-        SqsMessage, SqsPort,
-    },
+    sqs::{SendMessageReq, SqsMessage, SqsPort},
     storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
     test_support::InlineOnly,
 };
@@ -29,17 +25,10 @@ use volume::Store;
 const GROUP: &str = "orders";
 
 enum GateMode {
-    /// Pause the first conditional commit until released, then apply it.
-    Pause {
-        arrived: Arc<Barrier>,
-        release: Arc<Barrier>,
-    },
-    /// Fail the first conditional commit before it reaches the store (crash before commit).
+    Pause(Arc<Barrier>, Arc<Barrier>),
     CrashBeforeCommit,
 }
 
-/// Durability port applying TKV1 batches to the shared store, intercepting the first
-/// conditional (FIFO) commit of one writer.
 struct GatedDurability {
     store: Arc<Store>,
     mode: GateMode,
@@ -47,7 +36,7 @@ struct GatedDurability {
 }
 
 impl KvDurabilityPort for GatedDurability {
-    fn commit_conditional_kv_ops(&self, _scope_id: u64, encoded: &[u8]) -> Result<KvCommitStatus> {
+    fn commit_conditional_kv_ops(&self, _scope: u64, encoded: &[u8]) -> Result<KvCommitStatus> {
         let decoded = decode_tkv1_ops(encoded, &Tkv1Limits::default(), |_| true)?;
         if decoded
             .iter()
@@ -55,7 +44,7 @@ impl KvDurabilityPort for GatedDurability {
             && !self.fired.swap(true, Ordering::AcqRel)
         {
             match &self.mode {
-                GateMode::Pause { arrived, release } => {
+                GateMode::Pause(arrived, release) => {
                     arrived.wait();
                     release.wait();
                 }
@@ -64,8 +53,7 @@ impl KvDurabilityPort for GatedDurability {
                 }
             }
         }
-        let applied = apply_tkv1(&self.store, encoded)?;
-        Ok(if applied {
+        Ok(if apply_tkv1(&self.store, encoded)? {
             KvCommitStatus::Committed
         } else {
             KvCommitStatus::ConditionFailed
@@ -95,7 +83,7 @@ impl Harness {
     }
 
     fn engine(&self) -> Arc<SqsEngine> {
-        open_engine_with_table(
+        open_engine(
             Arc::clone(&self.store),
             Arc::clone(&self.slab),
             Arc::clone(&self.table),
@@ -121,29 +109,6 @@ impl Harness {
     }
 }
 
-async fn create_fifo(engine: &SqsEngine, name: &str) -> String {
-    engine
-        .create_queue(&CreateQueueReq {
-            queue_name: name.into(),
-            attributes: BTreeMap::from([("FifoQueue".into(), "true".into())]),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .queue_url
-}
-
-/// Open the engine's queue runtime at the current durable state.
-async fn warm(engine: &SqsEngine, url: &str) {
-    engine
-        .get_queue_attributes(&GetQueueAttributesReq {
-            queue_url: url.into(),
-            attribute_names: vec!["ApproximateNumberOfMessages".into()],
-        })
-        .await
-        .unwrap();
-}
-
 fn send_req(url: &str, group: &str, body: &str) -> SendMessageReq {
     SendMessageReq {
         queue_url: url.into(),
@@ -165,77 +130,30 @@ async fn send(engine: &SqsEngine, url: &str, group: &str, body: &str) -> u64 {
         .unwrap()
 }
 
-async fn receive_one(engine: &SqsEngine, url: &str) -> Option<SqsMessage> {
-    let mut resp = engine
-        .receive_message(&ReceiveMessageReq {
-            queue_url: url.into(),
-            max_number_of_messages: Some(1),
-            attribute_names: vec!["SequenceNumber".into(), "MessageGroupId".into()],
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert!(resp.messages.len() <= 1);
-    resp.messages.pop()
-}
-
-async fn delete(engine: &SqsEngine, url: &str, msg: &SqsMessage) {
-    engine
-        .delete_message(&DeleteMessageReq {
-            queue_url: url.into(),
-            receipt_handle: msg.receipt_handle.clone(),
-        })
-        .await
-        .unwrap();
-}
-
 fn seq_of(msg: &SqsMessage) -> u64 {
     msg.attributes["SequenceNumber"].parse().unwrap()
-}
-
-/// Drain the queue through `engine`, asserting strictly increasing SequenceNumbers per group.
-async fn drain_in_order(engine: &SqsEngine, url: &str) -> Vec<String> {
-    let mut bodies = Vec::new();
-    let mut last: BTreeMap<String, u64> = BTreeMap::new();
-    while let Some(msg) = receive_one(engine, url).await {
-        let seq = seq_of(&msg);
-        let group = msg.attributes["MessageGroupId"].clone();
-        let prev = last.insert(group.clone(), seq).unwrap_or(0);
-        assert!(
-            seq > prev,
-            "group {group}: SequenceNumber {seq} received after {prev}"
-        );
-        bodies.push(msg.body.clone());
-        delete(engine, url, &msg).await;
-    }
-    bodies
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lower_sequence_send_committing_after_higher_send_is_resequenced_and_gated() {
     let h = Harness::new();
     let (arrived, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
-    let slow = h.gated_engine(GateMode::Pause {
-        arrived: Arc::clone(&arrived),
-        release: Arc::clone(&release),
-    });
+    let slow = h.gated_engine(GateMode::Pause(Arc::clone(&arrived), Arc::clone(&release)));
     let fast = h.engine();
-    let url = create_fifo(&fast, "order-gate.fifo").await;
-    warm(&slow, &url).await;
-    warm(&fast, &url).await;
-    // Advance the fast writer's counter so its next send takes a higher sequence than the
-    // slow writer's pending send (both runtimes opened at the same initial state).
+    let url = create_q(
+        &fast,
+        "order-gate.fifo",
+        BTreeMap::from([("FifoQueue".into(), "true".into())]),
+    )
+    .await
+    .queue_url;
+    let _ = (q_attrs(&slow, &url).await, q_attrs(&fast, &url).await);
     for i in 0..3 {
         send(&fast, &url, "other", &format!("other-{i}")).await;
     }
 
-    let slow_task = {
-        let slow = Arc::clone(&slow);
-        let url = url.clone();
-        tokio::spawn(async move { send(&slow, &url, GROUP, "first").await })
-    };
-    // The slow send has observed the group head and allocated its sequence; it is paused
-    // just before its durable commit.
+    let (s, u) = (Arc::clone(&slow), url.clone());
+    let slow_task = tokio::spawn(async move { send(&s, &u, GROUP, "first").await });
     tokio::task::spawn_blocking(move || arrived.wait())
         .await
         .unwrap();
@@ -244,45 +162,34 @@ async fn lower_sequence_send_committing_after_higher_send_is_resequenced_and_gat
         .await
         .unwrap();
     let slow_seq = slow_task.await.unwrap();
-    assert!(
-        slow_seq > fast_seq,
-        "a send committing after another in the same group must take a higher SequenceNumber \
-         ({slow_seq} <= {fast_seq})"
-    );
+    assert!(slow_seq > fast_seq);
 
-    // The slow writer must not expose its later message while the earlier one, committed by
-    // another writer, is still pending in the shared store.
     for _ in 0..3 {
-        let got = receive_one(&slow, &url).await;
-        assert!(
-            got.as_ref().is_none_or(|m| m.body.starts_with("other")),
-            "later group message visible before earlier pending one: {got:?}"
-        );
+        let got = recv_msgs(&slow, &url, 1, None, None).await.pop();
+        assert!(got.as_ref().is_none_or(|m| m.body.starts_with("other")));
         if let Some(m) = got {
-            delete(&slow, &url, &m).await;
+            del_msg(&slow, &url, &m.receipt_handle).await;
         }
     }
 
-    // Resolving the earlier message (received and deleted through its writer) unblocks the group.
     let mut earlier = None;
-    while let Some(m) = receive_one(&fast, &url).await {
+    while let Some(m) = recv_msgs(&fast, &url, 1, None, None).await.pop() {
         if m.body == "second" {
             earlier = Some(m);
             break;
         }
-        delete(&fast, &url, &m).await;
+        del_msg(&fast, &url, &m.receipt_handle).await;
     }
-    let earlier = earlier.expect("earlier group message must be receivable by its writer");
+    let earlier = earlier.expect("earlier message receivable");
     assert_eq!(seq_of(&earlier), fast_seq);
-    delete(&fast, &url, &earlier).await;
+    del_msg(&fast, &url, &earlier.receipt_handle).await;
 
-    let later = receive_one(&slow, &url)
+    let later = recv_msgs(&slow, &url, 1, None, None)
         .await
-        .expect("later message unblocks");
-    assert_eq!(later.body, "first");
-    assert_eq!(seq_of(&later), slow_seq);
-    delete(&slow, &url, &later).await;
-
+        .pop()
+        .expect("later unblocks");
+    assert_eq!((later.body.as_str(), seq_of(&later)), ("first", slow_seq));
+    del_msg(&slow, &url, &later.receipt_handle).await;
     slow.shutdown().await;
     fast.shutdown().await;
 }
@@ -291,28 +198,44 @@ async fn lower_sequence_send_committing_after_higher_send_is_resequenced_and_gat
 async fn crash_before_commit_leaves_no_head_or_gap_and_retry_after_restart_stays_ordered() {
     let h = Harness::new();
     let crashing = h.gated_engine(GateMode::CrashBeforeCommit);
-    let url = create_fifo(&crashing, "order-crash.fifo").await;
-    warm(&crashing, &url).await;
+    let url = create_q(
+        &crashing,
+        "order-crash.fifo",
+        BTreeMap::from([("FifoQueue".into(), "true".into())]),
+    )
+    .await
+    .queue_url;
+    let _ = q_attrs(&crashing, &url).await;
     assert!(
         crashing
             .send_message(&send_req(&url, GROUP, "x"))
             .await
-            .is_err(),
-        "the crashed commit must fail the send"
+            .is_err()
     );
     crashing.shutdown().await;
 
-    // Restart: a fresh runtime sees neither the message nor an advanced group head, so the
-    // retried send and its successors are received contiguously in order.
     let restarted = h.engine();
-    warm(&restarted, &url).await;
-    assert!(receive_one(&restarted, &url).await.is_none());
-    let x = send(&restarted, &url, GROUP, "x").await;
-    let y = send(&restarted, &url, GROUP, "y").await;
+    let _ = q_attrs(&restarted, &url).await;
+    assert!(recv_msgs(&restarted, &url, 1, None, None).await.is_empty());
+    let (x, y) = (
+        send(&restarted, &url, GROUP, "x").await,
+        send(&restarted, &url, GROUP, "y").await,
+    );
     assert!(x < y);
     restarted.shutdown().await;
 
     let reader = h.engine();
-    assert_eq!(drain_in_order(&reader, &url).await, ["x", "y"]);
+    let (mut bodies, mut last) = (Vec::new(), BTreeMap::<String, u64>::new());
+    while let Some(msg) = recv_msgs(&reader, &url, 1, None, None).await.pop() {
+        let seq = seq_of(&msg);
+        assert!(
+            seq > last
+                .insert(msg.attributes["MessageGroupId"].clone(), seq)
+                .unwrap_or(0)
+        );
+        bodies.push(msg.body);
+        del_msg(&reader, &url, &msg.receipt_handle).await;
+    }
+    assert_eq!(bodies, ["x", "y"]);
     reader.shutdown().await;
 }

@@ -1,48 +1,16 @@
-//! Wave 14B multi-shard (`K = 4`) zero-residual integration tests for:
-//! - Item #5: Canonical `crates/branch` SSOT (0 history keys when 0 branches exist) and
-//!   branched TOAST `ExtentPtr` lifecycle (zero Use-After-Free across `UPDATE`/`DELETE` + `SlabPort::compact()`
-//!   + exact reclamation to 0 on `DROP DATABASE <branch>`).
-//! - Item #6: Deterministic bounded-batch prefix & TOAST reclamation for `TRUNCATE TABLE`,
-//!   `DROP TABLE`, `DROP SCHEMA CASCADE`, and `DROP DATABASE` (both unbranched and branched).
-//! - Item #7: `RdbExtentRootVisitor` complete GC root tracing and `ScopedSlabWrite` / `StagedExtents`
-//!   rollback on KV commit failure / transaction abort.
+//! Wave 14B multi-shard (`K = 4`) zero-residual integration tests for branched TOAST & DDL reclaim.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::support::{FourShardRouter, exec, new_platform_client, open_store};
 use branch::keys as bkeys;
 use contracts::{
-    rdb::{RdbPort, RdbSessionContext, RdbValue},
+    rdb::{RdbSessionContext, RdbValue},
     slab::SlabPort,
-    table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
+    test_support::MemSlab,
 };
-use model::Result;
 use rdb::{RdbConfig, RdbEngine, RdbStoreRouter};
 use std::sync::Arc;
-use table::engine::TableEngine;
-use volume::{Limits, Store, device::Group};
-
-/// Compaction-aware reference-counted in-memory `SlabPort` test double.
-///
-/// Tracks `live` extents (refcount > 0) and `dead` (refcount == 0, awaiting `compact()`).
-/// `compact()` physically purges all `dead` extents, and `get()` rejects both evicted and
-/// zero-ref extents with `Error::NotFound` so any Use-After-Free fails deterministically.
-use contracts::test_support::MemSlab;
-
-/// 4-shard deterministic `RdbStoreRouter` (`K = 4` independent `volume::Store` instances).
-struct FourShardRouter {
-    stores: Vec<Arc<Store>>,
-}
-
-impl RdbStoreRouter for FourShardRouter {
-    fn store_for_shard(&self, shard_key: &[u8]) -> Result<Arc<Store>> {
-        let hash = blake3::hash(shard_key);
-        let idx = (hash.as_bytes()[0] as usize) % self.stores.len();
-        Ok(Arc::clone(&self.stores[idx]))
-    }
-
-    fn all_stores(&self) -> Vec<Arc<Store>> {
-        self.stores.clone()
-    }
-}
+use volume::Store;
 
 struct MultiShardFixture {
     _dir: tempfile::TempDir,
@@ -54,32 +22,17 @@ struct MultiShardFixture {
 impl MultiShardFixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut stores = Vec::with_capacity(4);
-        for i in 0..4 {
-            let img = dir.path().join(format!("shard-{i}.img"));
-            let group = Group::create_image(&img, 32 << 20).unwrap();
-            stores.push(Arc::new(Store::new(group, Limits::default()).unwrap()));
-        }
-        // Catalog lives on its own dedicated platform table store so RDB shard scans remain clean.
-        let cat_img = dir.path().join("catalog.img");
-        let cat_store = Arc::new(
-            Store::new(
-                Group::create_image(&cat_img, 32 << 20).unwrap(),
-                Limits::default(),
-            )
-            .unwrap(),
-        );
-        let cat_slab = Arc::new(MemSlab::default());
-        let tbl_engine = Arc::new(TableEngine::new(cat_store, cat_slab as Arc<dyn SlabPort>));
-        let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
-        let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
-
+        let stores: Vec<_> = (0..4)
+            .map(|i| open_store(&dir.path().join(format!("shard-{i}.img")), 32 << 20, true))
+            .collect();
+        let cat_store = open_store(&dir.path().join("catalog.img"), 32 << 20, true);
+        let platform = new_platform_client(&cat_store, &Arc::new(MemSlab::default()));
         let slab = Arc::new(MemSlab::default());
         let router: Arc<dyn RdbStoreRouter> = Arc::new(FourShardRouter {
             stores: stores.clone(),
         });
         let engine = RdbEngine::open(
-            Arc::clone(&router),
+            router,
             Arc::clone(&slab) as Arc<dyn SlabPort>,
             platform,
             None,
@@ -99,41 +52,37 @@ impl MultiShardFixture {
             database: db.into(),
             schema: "public".into(),
             user: "postgres".into(),
-            ..RdbSessionContext::default()
+            ..Default::default()
         }
     }
 
-    fn count_keys_with_prefix(&self, prefix: &[u8]) -> usize {
-        let mut total = 0usize;
-        for store in &self.stores {
-            let snap = store.snapshot().unwrap();
-            if !snap.may_contain_prefix(prefix) {
-                continue;
-            }
-            let mut cursor: Option<Vec<u8>> = None;
-            loop {
-                let page = snap
-                    .scan_prefix(prefix, cursor.as_deref(), volume::tree::MAX_SCAN)
-                    .unwrap();
-                if page.entries.is_empty() {
-                    break;
+    fn count_keys(&self, prefix: &[u8]) -> usize {
+        self.stores
+            .iter()
+            .map(|store| {
+                let snap = store.snapshot().unwrap();
+                if !snap.may_contain_prefix(prefix) {
+                    return 0;
                 }
-                let len = page.entries.len();
-                cursor = page.entries.last().map(|(k, _)| k.clone());
-                total += len;
-                if len < volume::tree::MAX_SCAN {
-                    break;
+                let (mut total, mut cursor) = (0usize, None);
+                loop {
+                    let page = snap
+                        .scan_prefix(prefix, cursor.as_deref(), volume::tree::MAX_SCAN)
+                        .unwrap();
+                    let len = page.entries.len();
+                    total += len;
+                    cursor = page.entries.last().map(|(k, _)| k.clone());
+                    if len < volume::tree::MAX_SCAN {
+                        break total;
+                    }
                 }
-            }
-        }
-        total
+            })
+            .sum()
     }
 }
 
 fn toast_payload(tag: &str, bytes: usize) -> String {
-    let mut s = String::with_capacity(bytes + tag.len() + 4);
-    s.push_str(tag);
-    s.push(':');
+    let mut s = format!("{tag}:");
     while s.len() < bytes {
         s.push_str("0123456789abcdef");
     }
@@ -144,126 +93,102 @@ fn toast_payload(tag: &str, bytes: usize) -> String {
 #[tokio::test]
 async fn branched_toast_survives_main_update_delete_and_slab_compact_then_reclaims_on_drop() {
     let f = MultiShardFixture::new();
-    let main_sess = MultiShardFixture::session("postgres");
+    let main_s = MultiShardFixture::session("postgres");
+    exec(
+        &f.engine,
+        &main_s,
+        "CREATE TABLE articles (id INT PRIMARY KEY, body TEXT NOT NULL)",
+    )
+    .await;
 
-    f.engine
-        .execute_statement(
-            &main_sess,
-            "CREATE TABLE articles (id INT PRIMARY KEY, body TEXT NOT NULL)",
-            &[],
-        )
-        .await
-        .unwrap();
-
-    let orig_1 = toast_payload("orig-row-1", 10_240);
-    let orig_2 = toast_payload("orig-row-2", 10_240);
-    f.engine
-        .execute_statement(
-            &main_sess,
-            &format!("INSERT INTO articles (id, body) VALUES (1, '{orig_1}'), (2, '{orig_2}')"),
-            &[],
-        )
-        .await
-        .unwrap();
+    let (orig_1, orig_2) = (
+        toast_payload("orig-row-1", 10_240),
+        toast_payload("orig-row-2", 10_240),
+    );
+    exec(
+        &f.engine,
+        &main_s,
+        &format!("INSERT INTO articles (id, body) VALUES (1, '{orig_1}'), (2, '{orig_2}')"),
+    )
+    .await;
     assert_eq!(f.slab.live_refcounts(), 2);
 
-    // 0ms COW branch: `dev` from `postgres`.
-    f.engine
-        .execute_statement(&main_sess, "CREATE DATABASE dev TEMPLATE postgres", &[])
-        .await
-        .unwrap();
-    let dev_sess = MultiShardFixture::session("dev");
+    exec(&f.engine, &main_s, "CREATE DATABASE dev TEMPLATE postgres").await;
+    let dev_s = MultiShardFixture::session("dev");
 
-    // Mutate & delete >= 4 KiB TOAST rows on `main`, then compact SlabPort!
     let main_new_1 = toast_payload("main-updated-1", 10_240);
-    f.engine
-        .execute_statement(
-            &main_sess,
-            &format!("UPDATE articles SET body = '{main_new_1}' WHERE id = 1"),
-            &[],
-        )
-        .await
-        .unwrap();
-    f.engine
-        .execute_statement(&main_sess, "DELETE FROM articles WHERE id = 2", &[])
-        .await
-        .unwrap();
-
-    // Compact must NOT reclaim the pre-image TOAST extents pinned by `dev`!
-    let mid_compact = f.slab.compact().unwrap();
-    assert_eq!(mid_compact.compacted_slabs, 0);
+    exec(
+        &f.engine,
+        &main_s,
+        &format!("UPDATE articles SET body = '{main_new_1}' WHERE id = 1"),
+    )
+    .await;
+    exec(&f.engine, &main_s, "DELETE FROM articles WHERE id = 2").await;
     assert_eq!(
-        f.slab.live_refcounts(),
-        3,
-        "2 pinned pre-image TOAST extents + 1 updated live main TOAST extent must remain pinned"
+        (
+            f.slab.compact().unwrap().compacted_slabs,
+            f.slab.live_refcounts()
+        ),
+        (0, 3)
     );
 
-    // `dev` must still read BOTH original intact >= 4 KiB TOAST values (zero Use-After-Free!).
-    let dev_rows = f
-        .engine
-        .execute_statement(&dev_sess, "SELECT id, body FROM articles ORDER BY id", &[])
-        .await
-        .unwrap();
-    assert_eq!(dev_rows.rows.len(), 2);
-    assert_eq!(dev_rows.rows[0].values[1], RdbValue::Text(orig_1.clone()));
-    assert_eq!(dev_rows.rows[1].values[1], RdbValue::Text(orig_2.clone()));
+    let dev_rows = exec(
+        &f.engine,
+        &dev_s,
+        "SELECT id, body FROM articles ORDER BY id",
+    )
+    .await
+    .rows;
+    assert_eq!(
+        (
+            dev_rows.len(),
+            &dev_rows[0].values[1],
+            &dev_rows[1].values[1]
+        ),
+        (2, &RdbValue::Text(orig_1), &RdbValue::Text(orig_2))
+    );
 
-    // Branch mutations on `dev` must NOT release main-owned TOAST extents!
     let dev_new_1 = toast_payload("dev-custom-1", 10_240);
-    f.engine
-        .execute_statement(
-            &dev_sess,
-            &format!("UPDATE articles SET body = '{dev_new_1}' WHERE id = 1"),
-            &[],
-        )
-        .await
-        .unwrap();
-    f.engine
-        .execute_statement(&dev_sess, "DELETE FROM articles WHERE id = 2", &[])
-        .await
-        .unwrap();
+    exec(
+        &f.engine,
+        &dev_s,
+        &format!("UPDATE articles SET body = '{dev_new_1}' WHERE id = 1"),
+    )
+    .await;
+    exec(&f.engine, &dev_s, "DELETE FROM articles WHERE id = 2").await;
     let _ = f.slab.compact().unwrap();
 
-    // `main` must still read its own updated TOAST row cleanly.
-    let main_rows = f
-        .engine
-        .execute_statement(&main_sess, "SELECT id, body FROM articles ORDER BY id", &[])
-        .await
-        .unwrap();
-    assert_eq!(main_rows.rows.len(), 1);
+    let main_rows = exec(
+        &f.engine,
+        &main_s,
+        "SELECT id, body FROM articles ORDER BY id",
+    )
+    .await
+    .rows;
     assert_eq!(
-        main_rows.rows[0].values[1],
-        RdbValue::Text(main_new_1.clone())
+        (main_rows.len(), &main_rows[0].values[1]),
+        (1, &RdbValue::Text(main_new_1))
     );
 
-    // Dropping `dev` must delete branch overlay + pin + prune `\x82branch_hi2/` and release
-    // ALL branch-owned and pinned pre-image TOAST extents!
-    f.engine
-        .execute_statement(&main_sess, "DROP DATABASE dev", &[])
-        .await
-        .unwrap();
-    let drop_compact = f.slab.compact().unwrap();
-    assert_eq!(drop_compact.compacted_slabs, 3);
+    exec(&f.engine, &main_s, "DROP DATABASE dev").await;
     assert_eq!(
-        f.slab.live_refcounts(),
-        1,
-        "only main's live row 1 TOAST remains"
+        (
+            f.slab.compact().unwrap().compacted_slabs,
+            f.slab.live_refcounts()
+        ),
+        (3, 1)
     );
-    assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);
-    assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 0);
-    assert_eq!(f.count_keys_with_prefix(bkeys::TS), 0);
-    assert_eq!(
-        f.count_keys_with_prefix(contracts::branch_cow::pins::PREFIX),
-        0
-    );
-    assert_eq!(f.count_keys_with_prefix(bkeys::OVERLAY), 0);
-    assert_eq!(f.count_keys_with_prefix(bkeys::META), 0);
-
-    // Deleting the final row on `main` must drop live_refs all the way to 0!
-    f.engine
-        .execute_statement(&main_sess, "DELETE FROM articles WHERE id = 1", &[])
-        .await
-        .unwrap();
+    for p in [
+        bkeys::HIST,
+        bkeys::HIST_GEN,
+        bkeys::TS,
+        contracts::branch_cow::pins::PREFIX,
+        bkeys::OVERLAY,
+        bkeys::META,
+    ] {
+        assert_eq!(f.count_keys(p), 0);
+    }
+    exec(&f.engine, &main_s, "DELETE FROM articles WHERE id = 1").await;
     let _ = f.slab.compact().unwrap();
     assert_eq!(f.slab.live_refcounts(), 0);
 }
@@ -271,180 +196,121 @@ async fn branched_toast_survives_main_update_delete_and_slab_compact_then_reclai
 #[tokio::test]
 async fn ddl_reclamation_zero_residual_keys_and_toast_across_four_shards() {
     let f = MultiShardFixture::new();
-    let sess = MultiShardFixture::session("postgres");
+    let s = MultiShardFixture::session("postgres");
+    exec(&f.engine, &s, "CREATE EXTENSION vector").await;
 
-    f.engine
-        .execute_statement(&sess, "CREATE EXTENSION vector", &[])
-        .await
-        .unwrap();
-
-    // 1. TRUNCATE TABLE RESTART IDENTITY (rows + BTree index + HNSW vector index + SERIAL + TOAST)
-    f.engine
-        .execute_statement(
-            &sess,
-            "CREATE TABLE items (id SERIAL PRIMARY KEY, tag TEXT, body TEXT, emb VECTOR(3))",
-            &[],
-        )
-        .await
-        .unwrap();
-    f.engine
-        .execute_statement(&sess, "CREATE INDEX items_tag_idx ON items (tag)", &[])
-        .await
-        .unwrap();
-    f.engine
-        .execute_statement(
-            &sess,
-            "CREATE INDEX items_emb_idx ON items USING hnsw (emb vector_l2_ops)",
-            &[],
-        )
-        .await
-        .unwrap();
-
+    // 1. TRUNCATE TABLE RESTART IDENTITY + DROP TABLE.
+    exec(
+        &f.engine,
+        &s,
+        "CREATE TABLE items (id SERIAL PRIMARY KEY, tag TEXT, body TEXT, emb VECTOR(3))",
+    )
+    .await;
+    exec(&f.engine, &s, "CREATE INDEX items_tag_idx ON items (tag)").await;
+    exec(
+        &f.engine,
+        &s,
+        "CREATE INDEX items_emb_idx ON items USING hnsw (emb vector_l2_ops)",
+    )
+    .await;
     for i in 1..=5 {
-        let payload = toast_payload(&format!("trunc-{i}"), 6144);
-        f.engine
-            .execute_statement(
-                &sess,
-                &format!(
-                    "INSERT INTO items (tag, body, emb) VALUES ('t{i}', '{payload}', '[{i}.0, 1.0, 0.0]')"
-                ),
-                &[],
-            )
-            .await
-            .unwrap();
+        let p = toast_payload(&format!("trunc-{i}"), 6144);
+        exec(
+            &f.engine,
+            &s,
+            &format!(
+                "INSERT INTO items (tag, body, emb) VALUES ('t{i}', '{p}', '[{i}.0, 1.0, 0.0]')"
+            ),
+        )
+        .await;
     }
     assert!(f.slab.live_refcounts() >= 5);
 
-    f.engine
-        .execute_statement(&sess, "TRUNCATE TABLE items RESTART IDENTITY", &[])
-        .await
-        .unwrap();
+    exec(&f.engine, &s, "TRUNCATE TABLE items RESTART IDENTITY").await;
     let _ = f.slab.compact().unwrap();
-    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/r"), 0);
-    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/i"), 0);
-    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/q"), 0);
+    for p in [b"\x83rdb/r", b"\x83rdb/i", b"\x83rdb/q"] {
+        assert_eq!(f.count_keys(p), 0);
+    }
+    let after = toast_payload("after-trunc", 6144);
+    exec(
+        &f.engine,
+        &s,
+        &format!(
+            "INSERT INTO items (tag, body, emb) VALUES ('restarted', '{after}', '[1.0, 0.0, 0.0]')"
+        ),
+    )
+    .await;
+    assert_eq!(
+        exec(&f.engine, &s, "SELECT id FROM items").await.rows[0].values[0],
+        RdbValue::Int4(1)
+    );
 
-    // Next insert must restart SERIAL identity at 1.
-    let after_trunc = toast_payload("after-trunc", 6144);
-    f.engine
-        .execute_statement(
-            &sess,
-            &format!(
-                "INSERT INTO items (tag, body, emb) VALUES ('restarted', '{after_trunc}', '[1.0, 0.0, 0.0]')"
-            ),
-            &[],
+    exec(&f.engine, &s, "DROP TABLE items").await;
+    let _ = f.slab.compact().unwrap();
+    for p in [b"\x83rdb/r", b"\x83rdb/i", b"\x83rdb/q", b"\x83rdb/v"] {
+        assert_eq!(f.count_keys(p), 0);
+    }
+    assert_eq!(f.slab.live_refcounts(), 0);
+
+    // 2. DROP SCHEMA CASCADE + DROP DATABASE across all 4 shards.
+    exec(&f.engine, &s, "CREATE SCHEMA analytics").await;
+    for t in 1..=6 {
+        exec(
+            &f.engine,
+            &s,
+            &format!("CREATE TABLE analytics.tbl_{t} (id SERIAL PRIMARY KEY, k TEXT, body TEXT)"),
         )
-        .await
-        .unwrap();
-    let res = f
-        .engine
-        .execute_statement(&sess, "SELECT id FROM items", &[])
-        .await
-        .unwrap();
-    assert_eq!(res.rows.len(), 1);
-    assert_eq!(res.rows[0].values[0], RdbValue::Int4(1));
-
-    // 2. DROP TABLE -> 0 residual row, index, sequence, vector keys AND 0 leaked slab refs!
-    f.engine
-        .execute_statement(&sess, "DROP TABLE items", &[])
-        .await
-        .unwrap();
-    let _ = f.slab.compact().unwrap();
-    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/r"), 0);
-    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/i"), 0);
-    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/q"), 0);
-    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/v"), 0);
-    assert_eq!(f.slab.live_refcounts(), 0);
-
-    // 3. DROP SCHEMA CASCADE across multiple tables (spanning multiple shards)
-    f.engine
-        .execute_statement(&sess, "CREATE SCHEMA analytics", &[])
-        .await
-        .unwrap();
-    for t in 1..=6 {
-        f.engine
-            .execute_statement(
-                &sess,
-                &format!(
-                    "CREATE TABLE analytics.tbl_{t} (id SERIAL PRIMARY KEY, k TEXT, body TEXT)"
-                ),
-                &[],
-            )
-            .await
-            .unwrap();
-        f.engine
-            .execute_statement(
-                &sess,
-                &format!("CREATE INDEX tbl_{t}_k_idx ON analytics.tbl_{t} (k)"),
-                &[],
-            )
-            .await
-            .unwrap();
+        .await;
+        exec(
+            &f.engine,
+            &s,
+            &format!("CREATE INDEX tbl_{t}_k_idx ON analytics.tbl_{t} (k)"),
+        )
+        .await;
         let body = toast_payload(&format!("schema-tbl-{t}"), 5120);
-        f.engine
-            .execute_statement(
-                &sess,
-                &format!("INSERT INTO analytics.tbl_{t} (k, body) VALUES ('k{t}', '{body}')"),
-                &[],
-            )
-            .await
-            .unwrap();
+        exec(
+            &f.engine,
+            &s,
+            &format!("INSERT INTO analytics.tbl_{t} (k, body) VALUES ('k{t}', '{body}')"),
+        )
+        .await;
     }
     assert_eq!(f.slab.live_refcounts(), 6);
-
-    f.engine
-        .execute_statement(&sess, "DROP SCHEMA analytics CASCADE", &[])
-        .await
-        .unwrap();
+    exec(&f.engine, &s, "DROP SCHEMA analytics CASCADE").await;
     let _ = f.slab.compact().unwrap();
-    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/r"), 0);
-    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/i"), 0);
-    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/q"), 0);
+    for p in [b"\x83rdb/r", b"\x83rdb/i", b"\x83rdb/q"] {
+        assert_eq!(f.count_keys(p), 0);
+    }
     assert_eq!(f.slab.live_refcounts(), 0);
 
-    // 4. DROP DATABASE -> 0 residual keys & 0 leaked slab refs across all 4 shards!
-    f.engine
-        .execute_statement(&sess, "CREATE DATABASE appdb", &[])
-        .await
-        .unwrap();
-    let app_sess = MultiShardFixture::session("appdb");
+    exec(&f.engine, &s, "CREATE DATABASE appdb").await;
+    let app = MultiShardFixture::session("appdb");
     for t in 1..=6 {
-        f.engine
-            .execute_statement(
-                &app_sess,
-                &format!("CREATE TABLE t_{t} (id SERIAL PRIMARY KEY, name TEXT, body TEXT)"),
-                &[],
-            )
-            .await
-            .unwrap();
-        f.engine
-            .execute_statement(
-                &app_sess,
-                &format!("CREATE INDEX t_{t}_name_idx ON t_{t} (name)"),
-                &[],
-            )
-            .await
-            .unwrap();
+        exec(
+            &f.engine,
+            &app,
+            &format!("CREATE TABLE t_{t} (id SERIAL PRIMARY KEY, name TEXT, body TEXT)"),
+        )
+        .await;
+        exec(
+            &f.engine,
+            &app,
+            &format!("CREATE INDEX t_{t}_name_idx ON t_{t} (name)"),
+        )
+        .await;
         let body = toast_payload(&format!("appdb-{t}"), 5120);
-        f.engine
-            .execute_statement(
-                &app_sess,
-                &format!("INSERT INTO t_{t} (name, body) VALUES ('n{t}', '{body}')"),
-                &[],
-            )
-            .await
-            .unwrap();
+        exec(
+            &f.engine,
+            &app,
+            &format!("INSERT INTO t_{t} (name, body) VALUES ('n{t}', '{body}')"),
+        )
+        .await;
     }
     assert_eq!(f.slab.live_refcounts(), 6);
-
-    f.engine
-        .execute_statement(&sess, "DROP DATABASE appdb", &[])
-        .await
-        .unwrap();
+    exec(&f.engine, &s, "DROP DATABASE appdb").await;
     let _ = f.slab.compact().unwrap();
-    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/r"), 0);
-    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/i"), 0);
-    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/q"), 0);
-    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/v"), 0);
+    for p in [b"\x83rdb/r", b"\x83rdb/i", b"\x83rdb/q", b"\x83rdb/v"] {
+        assert_eq!(f.count_keys(p), 0);
+    }
     assert_eq!(f.slab.live_refcounts(), 0);
 }

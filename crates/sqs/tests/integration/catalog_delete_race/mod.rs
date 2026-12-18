@@ -1,42 +1,42 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Deterministic barrier-controlled regression tests proving SQS catalog mutations
-//! (`SetQueueAttributes`, `PurgeQueue`, `TagQueue`, `UntagQueue`, `AddPermission`) serialize
-//! with `DeleteQueue` and condition writes on the active non-deleting queue generation, so
-//! stale or concurrent updates can never overwrite the durable `deleting` tombstone or
-//! resurrect a deleted queue.
+//! Barrier-controlled regression tests proving SQS catalog mutations serialize with `DeleteQueue`.
 
 mod support;
 
+use crate::support::{create_q, q_attrs, recv_msgs, send_msg};
 use contracts::sqs::{
-    AddPermissionReq, CreateQueueReq, DeleteQueueReq, GetQueueAttributesReq, GetQueueUrlReq,
-    ListQueuesReq, PurgeQueueReq, SendMessageReq, SetQueueAttributesReq, SqsErrorCode, SqsPort,
-    TagQueueReq, UntagQueueReq,
+    AddPermissionReq, CreateQueueReq, DeleteQueueReq, GetQueueUrlReq, ListQueuesReq, PurgeQueueReq,
+    SendMessageReq, SetQueueAttributesReq, SqsErrorCode, SqsPort, TagQueueReq, UntagQueueReq,
 };
 use std::{
     collections::BTreeMap,
     sync::{Arc, atomic::Ordering},
 };
-use support::{Harness, create_q, spawn_rt};
+use support::{Harness, spawn_rt};
+
+fn vt_attrs(vt: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([("VisibilityTimeout".into(), vt.into())])
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn barrier_stale_catalog_updates_cannot_resurrect_or_overwrite_recreated_queue() {
     let h = Harness::new();
-    let updater = h.open_engine(true);
-    let deleter = h.open_engine(false);
+    let (updater, deleter) = (h.open_engine(true), h.open_engine(false));
 
-    // 1. Stale SetQueueAttributes paused after reading active record vs completed DeleteQueue.
-    let url = create_q(&deleter, "stale-attr-race", None).await;
+    // 1. Stale SetQueueAttributes vs completed DeleteQueue.
+    let url = create_q(&deleter, "stale-attr-race", BTreeMap::new())
+        .await
+        .queue_url;
     let (entered, release) = h.barrier_table.arm_after_get_pause();
     let (u_eng, u_url) = (Arc::clone(&updater), url.clone());
     let upd_h = spawn_rt(move || async move {
         u_eng
             .set_queue_attributes(&SetQueueAttributesReq {
                 queue_url: u_url,
-                attributes: BTreeMap::from([("VisibilityTimeout".into(), "45".into())]),
+                attributes: vt_attrs("45"),
             })
             .await
     });
-
     entered.wait();
     deleter
         .delete_queue(&DeleteQueueReq { queue_url: url })
@@ -59,51 +59,43 @@ async fn barrier_stale_catalog_updates_cannot_resurrect_or_overwrite_recreated_q
             .code,
         SqsErrorCode::NonExistentQueue
     );
-    assert_eq!(h.router.active_pin_count(), 0);
-    assert_eq!(h.kv_keys(), 0);
+    assert_eq!((h.router.active_pin_count(), h.kv_keys()), (0, 0));
 
-    // 2. Stale gen-1 SetQueueAttributes cannot overwrite a deleted + recreated gen-2 queue.
-    let gen1_url = create_q(&deleter, "gen-fence-q", Some("30")).await;
+    // 2. Stale gen-1 SetQueueAttributes cannot overwrite deleted + recreated gen-2 queue.
+    let gen1 = create_q(&deleter, "gen-fence-q", vt_attrs("30"))
+        .await
+        .queue_url;
     let (entered2, release2) = h.barrier_table.arm_after_get_pause();
-    let (u_eng2, u_url2) = (Arc::clone(&updater), gen1_url.clone());
+    let (u_eng2, u_url2) = (Arc::clone(&updater), gen1.clone());
     let upd_h2 = spawn_rt(move || async move {
         u_eng2
             .set_queue_attributes(&SetQueueAttributesReq {
                 queue_url: u_url2,
-                attributes: BTreeMap::from([("VisibilityTimeout".into(), "15".into())]),
+                attributes: vt_attrs("15"),
             })
             .await
     });
-
     entered2.wait();
     deleter
-        .delete_queue(&DeleteQueueReq {
-            queue_url: gen1_url,
-        })
+        .delete_queue(&DeleteQueueReq { queue_url: gen1 })
         .await
         .unwrap();
-    let gen2_url = create_q(&deleter, "gen-fence-q", Some("90")).await;
+    let gen2 = create_q(&deleter, "gen-fence-q", vt_attrs("90"))
+        .await
+        .queue_url;
     release2.wait();
 
     assert_eq!(
         upd_h2.join().unwrap().unwrap_err().code,
         SqsErrorCode::NonExistentQueue
     );
-    let attrs = deleter
-        .get_queue_attributes(&GetQueueAttributesReq {
-            queue_url: gen2_url,
-            attribute_names: vec!["VisibilityTimeout".into()],
-        })
-        .await
-        .unwrap();
     assert_eq!(
-        attrs
-            .attributes
+        q_attrs(&deleter, &gen2)
+            .await
             .get("VisibilityTimeout")
             .map(String::as_str),
         Some("90")
     );
-
     updater.shutdown().await;
     deleter.shutdown().await;
 }
@@ -111,41 +103,30 @@ async fn barrier_stale_catalog_updates_cannot_resurrect_or_overwrite_recreated_q
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupted_delete_preserves_tombstone_against_updates_and_finishes_on_retry() {
     let h = Harness::new();
-    let updater = h.open_engine(true);
-    let deleter = h.open_engine(false);
+    let (updater, deleter) = (h.open_engine(true), h.open_engine(false));
 
-    let url = create_q(&deleter, "interrupted-del-q", None).await;
-    deleter
-        .send_message(&SendMessageReq {
-            queue_url: url.clone(),
-            message_body: "y".repeat(8192),
-            ..Default::default()
-        })
+    let url = create_q(&deleter, "interrupted-del-q", BTreeMap::new())
         .await
-        .unwrap();
-    assert!(h.kv_keys() > 0);
-    assert_eq!(h.slab.live(), 1);
-    assert_eq!(h.router.active_pin_count(), 1);
+        .queue_url;
+    send_msg(&deleter, &url, "y".repeat(8192)).await;
+    assert!(h.kv_keys() > 0 && h.slab.live() == 1 && h.router.active_pin_count() == 1);
 
-    // Pause a stale SetQueueAttributes after reading active record, then run an interrupted
-    // DeleteQueue (persists `deleting = true`, purges messages, fails at unpin).
     let (entered, release) = h.barrier_table.arm_after_get_pause();
     let (u_eng, u_url) = (Arc::clone(&updater), url.clone());
     let stale_upd = spawn_rt(move || async move {
         u_eng
             .set_queue_attributes(&SetQueueAttributesReq {
                 queue_url: u_url,
-                attributes: BTreeMap::from([("VisibilityTimeout".into(), "55".into())]),
+                attributes: vt_attrs("55"),
             })
             .await
     });
-
     entered.wait();
     h.router.fail_unpin.store(true, Ordering::Release);
     assert_eq!(
         deleter
             .delete_queue(&DeleteQueueReq {
-                queue_url: url.clone(),
+                queue_url: url.clone()
             })
             .await
             .unwrap_err()
@@ -153,7 +134,6 @@ async fn interrupted_delete_preserves_tombstone_against_updates_and_finishes_on_
         SqsErrorCode::InternalError
     );
     release.wait();
-
     assert_eq!(
         stale_upd.join().unwrap().unwrap_err().code,
         SqsErrorCode::NonExistentQueue
@@ -161,112 +141,98 @@ async fn interrupted_delete_preserves_tombstone_against_updates_and_finishes_on_
     updater.shutdown().await;
     deleter.shutdown().await;
 
-    // Reopen a fresh engine (simulating restart) and verify every catalog mutator fails closed
-    // while the durable `deleting = true` tombstone remains intact.
-    let restarted = h.open_engine(false);
+    // After restart, every catalog mutator fails closed while `deleting = true` tombstone remains.
+    let r = h.open_engine(false);
     assert_eq!(
-        restarted
-            .set_queue_attributes(&SetQueueAttributesReq {
-                queue_url: url.clone(),
-                attributes: BTreeMap::from([("VisibilityTimeout".into(), "42".into())]),
-            })
-            .await
-            .unwrap_err()
-            .code,
+        r.set_queue_attributes(&SetQueueAttributesReq {
+            queue_url: url.clone(),
+            attributes: vt_attrs("42")
+        })
+        .await
+        .unwrap_err()
+        .code,
         SqsErrorCode::NonExistentQueue
     );
     assert_eq!(
-        restarted
-            .purge_queue(&PurgeQueueReq {
-                queue_url: url.clone(),
-            })
-            .await
-            .unwrap_err()
-            .code,
+        r.purge_queue(&PurgeQueueReq {
+            queue_url: url.clone()
+        })
+        .await
+        .unwrap_err()
+        .code,
         SqsErrorCode::NonExistentQueue
     );
     assert_eq!(
-        restarted
-            .tag_queue(&TagQueueReq {
-                queue_url: url.clone(),
-                tags: BTreeMap::from([("env".into(), "prod".into())]),
-            })
-            .await
-            .unwrap_err()
-            .code,
+        r.tag_queue(&TagQueueReq {
+            queue_url: url.clone(),
+            tags: BTreeMap::from([("env".into(), "prod".into())])
+        })
+        .await
+        .unwrap_err()
+        .code,
         SqsErrorCode::NonExistentQueue
     );
     assert_eq!(
-        restarted
-            .untag_queue(&UntagQueueReq {
-                queue_url: url.clone(),
-                tag_keys: vec!["env".into()],
-            })
-            .await
-            .unwrap_err()
-            .code,
+        r.untag_queue(&UntagQueueReq {
+            queue_url: url.clone(),
+            tag_keys: vec!["env".into()]
+        })
+        .await
+        .unwrap_err()
+        .code,
         SqsErrorCode::NonExistentQueue
     );
     assert_eq!(
-        restarted
-            .add_permission(&AddPermissionReq {
-                queue_url: url.clone(),
-                label: "allow-send".into(),
-                aws_account_ids: vec!["111122223333".into()],
-                actions: vec!["SendMessage".into()],
-            })
-            .await
-            .unwrap_err()
-            .code,
+        r.add_permission(&AddPermissionReq {
+            queue_url: url.clone(),
+            label: "allow-send".into(),
+            aws_account_ids: vec!["111122223333".into()],
+            actions: vec!["SendMessage".into()]
+        })
+        .await
+        .unwrap_err()
+        .code,
         SqsErrorCode::NonExistentQueue
     );
     assert_eq!(
-        restarted
-            .create_queue(&CreateQueueReq {
-                queue_name: "interrupted-del-q".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap_err()
-            .code,
+        r.create_queue(&CreateQueueReq {
+            queue_name: "interrupted-del-q".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err()
+        .code,
         SqsErrorCode::QueueDeletedRecently
     );
 
-    // Retry DeleteQueue after unpin recovers: cleanly finishes purge + unpin + catalog removal.
+    // Retry DeleteQueue after unpin recovers.
     h.router.fail_unpin.store(false, Ordering::Release);
-    restarted
-        .delete_queue(&DeleteQueueReq {
-            queue_url: url.clone(),
+    r.delete_queue(&DeleteQueueReq {
+        queue_url: url.clone(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (h.router.active_pin_count(), h.kv_keys(), h.slab.live()),
+        (0, 0, 0)
+    );
+    assert!(
+        r.list_queues(&ListQueuesReq {
+            queue_name_prefix: Some("interrupted-del-q".into()),
+            ..Default::default()
         })
         .await
-        .unwrap();
-
-    assert_eq!(h.router.active_pin_count(), 0);
-    assert_eq!(h.kv_keys(), 0);
-    assert_eq!(h.slab.live(), 0);
-    assert!(
-        restarted
-            .list_queues(&ListQueuesReq {
-                queue_name_prefix: Some("interrupted-del-q".into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .queue_urls
-            .is_empty()
+        .unwrap()
+        .queue_urls
+        .is_empty()
     );
-    assert_eq!(create_q(&restarted, "interrupted-del-q", None).await, url);
-    restarted.shutdown().await;
-}
-
-fn catalog(h: &Harness) -> sqs::catalog::SqsCatalog {
-    let config = sqs::SqsConfig::default();
-    sqs::catalog::SqsCatalog::new(
-        h.table.clone(),
-        h.table.clone(),
-        config.region,
-        config.endpoint_base,
-    )
+    assert_eq!(
+        create_q(&r, "interrupted-del-q", BTreeMap::new())
+            .await
+            .queue_url,
+        url
+    );
+    r.shutdown().await;
 }
 
 #[tokio::test]
@@ -274,20 +240,15 @@ async fn admitted_peer_send_cannot_commit_after_generation_cleanup() {
     for (name, size) in [("inline", 8), ("spilled", 8192), ("ordered.fifo", 8192)] {
         let mut h = Harness::new();
         h.mirror_cells();
-        let sender = h.open_engine(false);
-        let peer = h.open_engine(false);
+        let (sender, peer) = (h.open_engine(false), h.open_engine(false));
         let fifo = name.ends_with(".fifo");
-        let create = CreateQueueReq {
-            queue_name: name.into(),
-            attributes: if fifo {
-                BTreeMap::from([("FifoQueue".into(), "true".into())])
-            } else {
-                BTreeMap::new()
-            },
-            ..Default::default()
+        let attrs = if fifo {
+            BTreeMap::from([("FifoQueue".into(), "true".into())])
+        } else {
+            BTreeMap::new()
         };
-        let url = peer.create_queue(&create).await.unwrap().queue_url;
-        let request = |id: &str, body: String| SendMessageReq {
+        let url = create_q(&peer, name, attrs.clone()).await.queue_url;
+        let req = |id: &str, body: String| SendMessageReq {
             queue_url: url.clone(),
             message_group_id: fifo.then(|| "group".into()),
             message_deduplication_id: fifo.then(|| id.to_owned()),
@@ -295,63 +256,67 @@ async fn admitted_peer_send_cannot_commit_after_generation_cleanup() {
             ..Default::default()
         };
         sender
-            .send_message(&request("warm", "warm".into()))
+            .send_message(&req("warm", "warm".into()))
             .await
             .unwrap();
-        let pk = sqs::catalog::SqsCatalog::queue_pk("root", name);
-        let key = sender.queue_storage_key(&pk).unwrap();
-        // Hold A after staging the payload, before the writer evaluates any
-        // guards. B has no resident and must revoke A through the shared store.
+
+        let key = sender
+            .queue_storage_key(&sqs::catalog::SqsCatalog::queue_pk("root", name))
+            .unwrap();
         let (entered, release) = h.router.pause_commit(&key);
-        let pending = request("pending", "p".repeat(size));
-        let writer = sender.clone();
+        let (pending, writer) = (req("pending", "p".repeat(size)), sender.clone());
         let late = spawn_rt(move || async move { writer.send_message(&pending).await });
         entered.wait();
-        let old = catalog(&h)
-            .mark_queue_deleting_by_url(&url, "root")
-            .unwrap();
-        let replay = |engine: &sqs::SqsEngine| {
-            engine
-                .finish_queue_delete(&old.pk, old.generation, old.revision)
+
+        let cfg = sqs::SqsConfig::default();
+        let old = sqs::catalog::SqsCatalog::new(
+            h.table.clone(),
+            h.table.clone(),
+            cfg.region,
+            cfg.endpoint_base,
+        )
+        .mark_queue_deleting_by_url(&url, "root")
+        .unwrap();
+        let replay = |eng: &sqs::SqsEngine| {
+            eng.finish_queue_delete(&old.pk, old.generation, old.revision)
                 .unwrap()
         };
         replay(&peer);
-        assert_eq!(h.kv_keys(), 0);
-        assert_eq!(h.slab.live(), usize::from(size == 8192));
-        assert_eq!(peer.create_queue(&create).await.unwrap().queue_url, url);
+        assert_eq!((h.kv_keys(), h.slab.live()), (0, usize::from(size == 8192)));
+        assert_eq!(create_q(&peer, name, attrs).await.queue_url, url);
         release.wait();
+
         assert_eq!(
             late.join().unwrap().unwrap_err().code,
             SqsErrorCode::NonExistentQueue
         );
-        assert_eq!(h.kv_keys(), 0);
-        assert_eq!(h.slab.live(), 0);
-        assert!(!h.router.pinned(&key));
+        assert_eq!(
+            (h.kv_keys(), h.slab.live(), h.router.pinned(&key)),
+            (0, 0, false)
+        );
         sender.shutdown().await;
         peer.shutdown().await;
+
         h.promote_cells();
         assert_eq!(h.kv_keys(), 0);
         let promoted = h.open_engine(false);
         promoted
-            .send_message(&request("replacement", "replacement".repeat(512)))
+            .send_message(&req("replacement", "replacement".repeat(512)))
             .await
             .unwrap();
         replay(&promoted);
-        let result = promoted
-            .receive_message(&contracts::sqs::ReceiveMessageReq {
-                queue_url: url.clone(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(result.messages[0].body, "replacement".repeat(512));
+        assert_eq!(
+            recv_msgs(&promoted, &url, 1, None, None).await[0].body,
+            "replacement".repeat(512)
+        );
         promoted
             .delete_queue(&DeleteQueueReq { queue_url: url })
             .await
             .unwrap();
-        assert_eq!(h.kv_keys(), 0);
-        assert_eq!(h.slab.live(), 0);
-        assert_eq!(h.router.active_pin_count(), 0);
+        assert_eq!(
+            (h.kv_keys(), h.slab.live(), h.router.active_pin_count()),
+            (0, 0, 0)
+        );
         promoted.shutdown().await;
     }
 }

@@ -9,6 +9,7 @@
 //!    `SHOW`/`EXPLAIN` capping, writes never truncated, invalid cap rejection, restart survival).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::support::{FourShardRouter, new_platform_client, open_store};
 use contracts::{
     rdb::{
         MAX_RDB_RESULT_CAP_BYTES, MAX_RDB_RESULT_CAP_ROWS, MAX_RDB_WIRE_FRAME_BYTES, RdbColumnType,
@@ -17,10 +18,8 @@ use contracts::{
     },
     slab::SlabPort,
     sqs::SqsPort,
-    table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
-    test_support::RecordingSqs,
+    test_support::{MemSlab, RecordingSqs},
 };
-use model::Result;
 use rdb::{
     RdbConfig, RdbEngine, RdbStoreRouter, shard_key_for_database,
     storage::{
@@ -29,27 +28,7 @@ use rdb::{
     },
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use table::engine::TableEngine;
-use volume::{KvOp, Limits, Store, device::Group};
-
-use contracts::test_support::MemSlab;
-
-struct FourShardRouter {
-    stores: Vec<Arc<Store>>,
-}
-
-impl RdbStoreRouter for FourShardRouter {
-    fn store_for_shard(&self, shard_key: &[u8]) -> Result<Arc<Store>> {
-        let h = blake3::hash(shard_key);
-        let idx = (u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap()) as usize)
-            % self.stores.len();
-        Ok(Arc::clone(&self.stores[idx]))
-    }
-
-    fn all_stores(&self) -> Vec<Arc<Store>> {
-        self.stores.clone()
-    }
-}
+use volume::{KvOp, Store};
 
 struct FourShardFixture {
     _dir: tempfile::TempDir,
@@ -69,8 +48,7 @@ impl FourShardFixture {
             .map(|i| dir.path().join(format!("shard-{i}.img")))
             .collect();
         let cat_path = dir.path().join("catalog.img");
-        let slab = Arc::new(MemSlab::default());
-        let cat_slab = Arc::new(MemSlab::default());
+        let (slab, cat_slab) = (Arc::new(MemSlab::default()), Arc::new(MemSlab::default()));
         let sqs = Arc::new(RecordingSqs::with_lookup(
             "https://sqs.us-east-1.gamja.local",
         ));
@@ -97,39 +75,26 @@ impl FourShardFixture {
 
     fn open_engine(
         shard_paths: &[PathBuf],
-        cat_path: &PathBuf,
+        cat_path: &std::path::Path,
         create_bytes: Option<u64>,
         slab: &Arc<MemSlab>,
         cat_slab: &Arc<MemSlab>,
         sqs: &Arc<RecordingSqs>,
         config: RdbConfig,
     ) -> (Vec<Arc<Store>>, Arc<RdbEngine>) {
-        let mut stores = Vec::with_capacity(shard_paths.len());
-        for path in shard_paths {
-            let group = match create_bytes {
-                Some(sz) => Group::create_image(path, sz).unwrap(),
-                None => Group::open(std::slice::from_ref(path)).unwrap(),
-            };
-            stores.push(Arc::new(Store::new(group, Limits::default()).unwrap()));
-        }
-        let cat_group = match create_bytes {
-            Some(_) => Group::create_image(cat_path, 32 << 20).unwrap(),
-            None => Group::open(std::slice::from_ref(cat_path)).unwrap(),
-        };
-        let cat_store = Arc::new(Store::new(cat_group, Limits::default()).unwrap());
-        let tbl_engine = Arc::new(TableEngine::new(
-            cat_store,
-            Arc::clone(cat_slab) as Arc<dyn SlabPort>,
-        ));
-        let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
-        let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
+        let (create, sz) = (create_bytes.is_some(), create_bytes.unwrap_or(0));
+        let stores: Vec<_> = shard_paths
+            .iter()
+            .map(|p| open_store(p, sz, create))
+            .collect();
+        let cat_store = open_store(cat_path, 32 << 20, create);
         let router: Arc<dyn RdbStoreRouter> = Arc::new(FourShardRouter {
             stores: stores.clone(),
         });
         let engine = RdbEngine::open(
             router,
             Arc::clone(slab) as Arc<dyn SlabPort>,
-            platform,
+            new_platform_client(&cat_store, cat_slab),
             Some(Arc::clone(sqs) as Arc<dyn SqsPort>),
             config,
         );
@@ -147,8 +112,7 @@ impl FourShardFixture {
             sqs,
             engine,
         } = self;
-        drop(engine);
-        drop(stores);
+        drop((engine, stores));
         let (stores, engine) = Self::open_engine(
             &shard_paths,
             &cat_path,
