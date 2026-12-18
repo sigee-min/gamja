@@ -359,6 +359,60 @@ async fn make_sqs_test_authority_with_tables(
     )
 }
 
+#[tokio::test]
+async fn cluster_h2_listener_contract() {
+    use gateway_kit::http::{
+        PeerRole,
+        test_support::{
+            ClusterTestPki, SignedCall, assert_cluster_api_contract, signed_h2_request,
+            static_key_authority,
+        },
+    };
+
+    let (authority, ak, sk) = static_key_authority(
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:*","Resource":"*"}]}"#,
+    )
+    .await;
+    let backend: Arc<dyn SqsPort> = Arc::new(RealSqsBackend::new());
+    let plane = PlaneIsolation::new(PlaneIsolationLimits::default_for_max_active(8)).unwrap();
+    let app = make_sqs_app(backend, authority, plane);
+    let pki = ClusterTestPki::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let server = tokio::spawn(serve_http(
+        listener,
+        Some(pki.slot(PeerRole::GatewaySqs, "gw-sqs-0")),
+        app,
+        8,
+        Duration::from_secs(5),
+        Duration::from_millis(200),
+        stop_rx,
+    ));
+    let call = SignedCall {
+        method: Method::POST,
+        path: "/",
+        service: "sqs",
+        region: "us-east-1",
+        headers: &[
+            ("x-amz-target", "AmazonSQS.ListQueues"),
+            ("content-type", SQS_JSON_CONTENT_TYPE),
+        ],
+        body: b"{}",
+    };
+    assert_cluster_api_contract(
+        &pki,
+        addr,
+        PeerRole::GatewayFunction,
+        PeerRole::GatewayS3,
+        || signed_h2_request(addr.port(), &ak, &sk, &call),
+        |resp| resp.status() == StatusCode::OK,
+    )
+    .await;
+    let _ = stop_tx.send(true);
+    let _ = server.await;
+}
+
 struct Key {
     ak: String,
     sk: String,

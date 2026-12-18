@@ -1,6 +1,6 @@
-//! RDB Data API live CP revocation and identity/cluster binding checks.
+//! RDB Data API live CP revocation, startup metrics listener, and plane-handoff wiring checks.
 //! Full CP/DP/preauth plane isolation and rate-exhaustion matrices are covered
-//! by `gateway-e2e::integration::resp::e2e_plane_isolation`.
+//! by `gateway-e2e::integration::resp::e2e_plane_isolation` and `sqs_gateway`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use auth::{Authority, Config, static_key::CreateStaticKeyRequest};
@@ -20,7 +20,7 @@ use gamja_gateway::rdb::{
     test_support::StubSecretResolver,
 };
 use gateway_kit::{PlaneIsolation, PlaneIsolationLimits};
-use http::{Request, StatusCode};
+use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use serde_json::{Value, json};
 use std::{
@@ -138,7 +138,8 @@ impl RdbPort for StubRdbPort {
     }
 }
 
-async fn make_shared_authorities() -> (
+async fn make_shared_authorities_with_mem() -> (
+    Arc<MemTable>,
     Arc<Authority>,
     Arc<Authority>,
     String,
@@ -181,6 +182,7 @@ async fn make_shared_authorities() -> (
         .await
         .unwrap();
     (
+        mem,
         admin,
         gw,
         sess.cookie,
@@ -188,6 +190,18 @@ async fn make_shared_authorities() -> (
         created.access_key,
         created.secret_access_key.expose_secret().to_owned(),
     )
+}
+
+async fn make_shared_authorities() -> (
+    Arc<Authority>,
+    Arc<Authority>,
+    String,
+    String,
+    String,
+    String,
+) {
+    let (_mem, admin, gw, cookie, csrf, ak, sk) = make_shared_authorities_with_mem().await;
+    (admin, gw, cookie, csrf, ak, sk)
 }
 
 fn signed_data_api_req(path: &str, body: &Value, ak: &str, sk: &str) -> Request<Full<Bytes>> {
@@ -255,4 +269,130 @@ async fn live_cp_revocation_rejects_commit_transaction_immediately_at_t0() {
         ))
         .await;
     assert_eq!(commit_resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn startup_metrics_listener_exports_plane_counters() {
+    use contracts::table::{PartitionDirectoryPort, PlatformTableEnsurePort, TablePort};
+    use gateway_kit::http::PeerRole;
+    use gateway_kit::http::test_support::{
+        ClusterTestPki, SignedCall, fetch_metrics, h2_send, signed_h2_request,
+    };
+
+    let (mem, _admin, _gw_auth, _cookie, _csrf, ak, sk) = make_shared_authorities_with_mem().await;
+
+    let pki = ClusterTestPki::new();
+    let (agent_cert, agent_key) = pki.leaf(PeerRole::Agent, "agent-rdb-metrics");
+    let (gw_cert, gw_key) = pki.leaf(PeerRole::GatewayRdb, "gw-rdb-metrics");
+    let edge = pki.slot(PeerRole::Edge, "edge-rdb-metrics");
+    let tls_dir = tempfile::tempdir().unwrap();
+    let client_tls_dir = tls_dir.path().join("client-tls");
+    transport::bootstrap::write_pki_files_atomic(
+        &client_tls_dir,
+        pki.ca_pem().as_bytes(),
+        gw_cert.as_bytes(),
+        gw_key.as_bytes(),
+    )
+    .unwrap();
+
+    let mut table_svc = transport::TableServices::new(Arc::clone(&mem) as Arc<dyn TablePort>);
+    table_svc.directory = Some(Arc::clone(&mem) as Arc<dyn PartitionDirectoryPort>);
+    table_svc.platform_ensure = Some(Arc::clone(&mem) as Arc<dyn PlatformTableEnsurePort>);
+    let svcs = transport::MultiplexServices::default()
+        .with_table(table_svc)
+        .with_extension(&transport::RdbRpcExtension::new(Arc::new(
+            StubRdbPort::new(),
+        )))
+        .unwrap();
+    let agent = transport::start_multiplex_tls(
+        transport::ServerConfig::mtls("127.0.0.1:0".parse().unwrap()),
+        svcs,
+        agent_cert.as_bytes(),
+        agent_key.as_bytes(),
+        pki.ca_pem().as_bytes(),
+    )
+    .unwrap();
+
+    let mut cfg = gamja_gateway::rdb::RdbGatewayConfig::default();
+    cfg.base.bind = "127.0.0.1:0".parse().unwrap();
+    cfg.data_api_bind = "127.0.0.1:0".parse().unwrap();
+    cfg.base.metrics_bind = Some("127.0.0.1:0".parse().unwrap());
+    cfg.base.bootstrap = Some(transport::BootstrapSettings {
+        controller_seeds: vec![],
+        join_token: None,
+        pki_dir: None,
+        node_id: None,
+        agent_addr: Some(agent.address().to_string()),
+        tls_dir: Some(client_tls_dir),
+        cert_dns: Vec::new(),
+        cert_ips: Vec::new(),
+    });
+    cfg.auth.public_origin = "http://127.0.0.1:8086".into();
+    cfg.auth.allow_insecure_loopback = true;
+
+    let gw = gamja_gateway::rdb::RdbGatewayNode::start(cfg)
+        .await
+        .unwrap();
+    let metrics_addr = gw
+        .metrics_addr()
+        .expect("RdbGatewayNode::start must bind configured metrics listener");
+
+    let begin_body = serde_json::to_vec(&json!({
+        "resourceArn": RESOURCE_ARN,
+        "secretArn": SECRET_ARN,
+        "database": "postgres"
+    }))
+    .unwrap();
+    let cp_req = signed_h2_request(
+        gw.data_api_addr().port(),
+        &ak,
+        &sk,
+        &SignedCall {
+            method: Method::POST,
+            path: "/BeginTransaction",
+            service: "rds-data",
+            region: "us-east-1",
+            headers: &[("content-type", "application/json")],
+            body: &begin_body,
+        },
+    );
+    let _cp_resp = h2_send(&edge, gw.data_api_addr(), cp_req).await;
+
+    let exec_body = serde_json::to_vec(&json!({
+        "resourceArn": RESOURCE_ARN,
+        "secretArn": SECRET_ARN,
+        "database": "postgres",
+        "sql": "SELECT 1"
+    }))
+    .unwrap();
+    let dp_req = signed_h2_request(
+        gw.data_api_addr().port(),
+        &ak,
+        &sk,
+        &SignedCall {
+            method: Method::POST,
+            path: "/Execute",
+            service: "rds-data",
+            region: "us-east-1",
+            headers: &[("content-type", "application/json")],
+            body: &exec_body,
+        },
+    );
+    let _dp_resp = h2_send(&edge, gw.data_api_addr(), dp_req).await;
+
+    let body = fetch_metrics(metrics_addr).await;
+    assert!(
+        body.contains("gamja_gateway_plane_admitted_total{plane=\"preauth\"} 2"),
+        "missing/wrong preauth admitted counter:\n{body}"
+    );
+    assert!(
+        body.contains("gamja_gateway_plane_admitted_total{plane=\"control\"} 1"),
+        "missing/wrong CP admitted counter:\n{body}"
+    );
+    assert!(
+        body.contains("gamja_gateway_plane_admitted_total{plane=\"data\"} 1"),
+        "missing/wrong DP admitted counter:\n{body}"
+    );
+
+    gw.shutdown().await.unwrap();
 }
