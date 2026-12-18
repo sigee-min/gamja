@@ -9,8 +9,9 @@ mod rerank;
 
 pub(crate) use cache::{CachedSpfreshIndex, LoadedSearchList, SpfreshIndexGeneration};
 pub(crate) use delta::VecDeltaTracker;
-pub(crate) use hybrid::DenseHybridQuery;
-pub(crate) use query::MainDenseCandidates;
+pub(in crate::engine) use delta::cmp_table_key;
+pub(crate) use hybrid::{DenseCandidateQuery, MainDenseCandidates};
+pub(in crate::engine) use query::format_dense_item;
 
 use self::rerank::{AllowIdFn, build_allow_id, resolve_shadowed_ids, resolve_spfresh_key};
 use crate::{
@@ -47,16 +48,6 @@ pub(super) struct SpfreshScanResult {
     pub(super) cached: Arc<CachedSpfreshIndex>,
     pub(super) hits: Vec<SearchHit>,
     pub(super) probed: usize,
-}
-
-struct SpfreshRunSpec<'a> {
-    table_id: TableId,
-    vidx_id: u32,
-    query: &'a [f32],
-    params: SearchParams,
-    candidate_lists: Option<&'a [PostingListId]>,
-    allow_id: Option<AllowIdFn>,
-    check_visibility: bool,
 }
 
 impl TableEngine {
@@ -137,19 +128,14 @@ impl TableEngine {
         let (hits, probed) = self.run_spfresh_search(
             snap,
             &cached,
-            SpfreshRunSpec {
-                table_id: spec.table_id,
-                vidx_id: spec.vidx_id,
-                query: spec.query,
-                params: SearchParams {
-                    k: plan.search_k,
-                    nprobe,
-                    oversample: spec.oversample,
-                },
-                candidate_lists: plan.candidate_lists.as_deref(),
-                allow_id: plan.allow_id,
-                check_visibility: spec.check_visibility,
+            &spec,
+            SearchParams {
+                k: plan.search_k,
+                nprobe,
+                oversample: spec.oversample,
             },
+            plan.candidate_lists.as_deref(),
+            plan.allow_id,
         )?;
         Ok(Some(SpfreshScanResult {
             cached,
@@ -162,20 +148,15 @@ impl TableEngine {
         &self,
         snap: &Snapshot,
         cached: &CachedSpfreshIndex,
-        spec: SpfreshRunSpec<'_>,
+        spec: &SpfreshScanSpec<'_>,
+        params: SearchParams,
+        candidate_lists: Option<&[PostingListId]>,
+        allow_id: Option<AllowIdFn>,
     ) -> Result<(Vec<SearchHit>, usize)> {
-        let SpfreshRunSpec {
-            table_id,
-            vidx_id,
-            query,
-            params,
-            candidate_lists,
-            allow_id,
-            check_visibility,
-        } = spec;
+        let (table_id, vidx_id) = (spec.table_id, spec.vidx_id);
         let plan = SpfreshSearchCtx {
             dir: &cached.directory,
-            query,
+            query: spec.query,
             params,
             candidate_lists,
         }
@@ -205,7 +186,7 @@ impl TableEngine {
                 out_f32,
             )
         };
-        let (hits, probed, cascade_stats) = if check_visibility {
+        let (hits, probed, cascade_stats) = if spec.check_visibility {
             // The predicate reads this query's borrowed snapshot while selecting candidates.
             with_fallible_candidate_filter(
                 |id| {

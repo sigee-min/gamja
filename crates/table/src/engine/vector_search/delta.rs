@@ -173,7 +173,7 @@ impl PartialOrd for DeltaCandidate {
     }
 }
 
-pub(super) fn cmp_table_key(a: &TableKey, b: &TableKey) -> Ordering {
+pub(in crate::engine) fn cmp_table_key(a: &TableKey, b: &TableKey) -> Ordering {
     let pk_ord = a.pk.cmp_canonical(&b.pk).unwrap_or(Ordering::Equal);
     if pk_ord != Ordering::Equal {
         return pk_ord;

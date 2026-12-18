@@ -5,7 +5,7 @@ use super::{
 use crate::{
     engine::{
         TableEngine,
-        vector_search::{DenseHybridQuery, MainDenseCandidates},
+        vector_search::{DenseCandidateQuery, MainDenseCandidates},
     },
     test_support::{branch_ctx, create_branch_meta, simple_schema, temp_store, tkey},
     workers::SpfreshMaintainer,
@@ -815,13 +815,19 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
         let ref_dense_keys: Vec<_> = merge_reference_dense(
             reference_main_candidates(top_k, &shadowed_keys, |requested| {
                 engine
-                    .gather_vector_candidates_with_k(
+                    .collect_dense_candidates(
                         &snap,
-                        &vreq,
-                        &schema.vector_indexes[0],
-                        None,
-                        requested,
-                        1,
+                        DenseCandidateQuery {
+                            table_id: tid,
+                            vidx: &schema.vector_indexes[0],
+                            query: &vreq.vector,
+                            top_k: requested,
+                            nprobe: vreq.nprobe,
+                            oversample: vreq.oversample.unwrap_or(4).max(1),
+                            filter_multiplier: 1,
+                            target_pk: None,
+                            bitset: None,
+                        },
                     )
                     .unwrap()
             }),
@@ -892,15 +898,17 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
         let ref_hybrid_dense = merge_reference_dense(
             reference_main_candidates(leg_k, &shadowed_keys, |requested| {
                 engine
-                    .search_dense_for_hybrid_with_counts(
+                    .collect_dense_candidates(
                         &snap,
-                        DenseHybridQuery {
+                        DenseCandidateQuery {
                             table_id: tid,
                             vidx: &schema.vector_indexes[0],
                             query: &q_vec,
                             top_k: requested,
                             nprobe: Some(nprobe),
                             oversample: 4,
+                            filter_multiplier: 1,
+                            target_pk: None,
                             bitset: None,
                         },
                     )
