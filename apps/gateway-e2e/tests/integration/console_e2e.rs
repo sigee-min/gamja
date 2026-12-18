@@ -487,10 +487,15 @@ impl ConsoleCluster {
         Ok(bucket)
     }
 
-    pub fn create_user_table(&self, name: &str) -> Result<contracts::table::TableSchema> {
+    pub fn create_user_table(
+        &self,
+        name: &str,
+        namespace: &str,
+    ) -> Result<contracts::table::TableSchema> {
         let ctrl = self.controller_client(PeerRole::Console, "tbl-seed")?;
         let spec: TableSpec = serde_json::from_value(json!({
             "name": name,
+            "ownership": { "User": { "namespace": namespace } },
             "key_schema": { "partition_key": { "name": "pk", "kind": "String" }, "sort_key": null },
             "lsis": [], "gsis": [], "vector_indexes": [], "sparse_indexes": [],
             "payload_indexes": [], "multi_vector_indexes": [], "ttl": null,
@@ -960,7 +965,7 @@ async fn console_direct_health_guards_telemetry_and_audited_admin_ops() -> Resul
                 creation_token: None,
             })?;
             let spec: TableSpec = serde_json::from_str(
-                r#"{"name":"docs-vec","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"Number"}},"lsis":[],"gsis":[],"vector_indexes":[{"name":"emb_idx","vector_attr":"emb","dimension":4,"metric":"Cosine","quantization":"Int8Scalar","nlist":4}],"sparse_indexes":[{"name":"bm25_body","attribute":"body","metric":{"Bm25":{"k1_millis":1200,"b_millis":750}},"tokenizer":"UnicodeWordCjk2Gram"}],"payload_indexes":[{"name":"pl_tenant","attribute":"tenant","field_type":"Keyword"},{"name":"pl_tags","attribute":"tags","field_type":"TagSet"}],"multi_vector_indexes":[{"name":"mv_colbert","attribute":"tok_embs","dimensions":4,"metric":"Dot","compression":"RaBitQ4"}],"ttl":{"attr_name":"ttl","enabled":true},"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1700000000000}"#,
+                r#"{"name":"docs-vec","ownership":{"User":{"namespace":"root"}},"key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"Number"}},"lsis":[],"gsis":[],"vector_indexes":[{"name":"emb_idx","vector_attr":"emb","dimension":4,"metric":"Cosine","quantization":"Int8Scalar","nlist":4}],"sparse_indexes":[{"name":"bm25_body","attribute":"body","metric":{"Bm25":{"k1_millis":1200,"b_millis":750}},"tokenizer":"UnicodeWordCjk2Gram"}],"payload_indexes":[{"name":"pl_tenant","attribute":"tenant","field_type":"Keyword"},{"name":"pl_tags","attribute":"tags","field_type":"TagSet"}],"multi_vector_indexes":[{"name":"mv_colbert","attribute":"tok_embs","dimensions":4,"metric":"Dot","compression":"RaBitQ4"}],"ttl":{"attr_name":"ttl","enabled":true},"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1700000000000}"#,
             )
             .unwrap();
             let table_router = agent.table_router().expect("table router");
@@ -1947,7 +1952,7 @@ async fn exercise_admin_stateful_lifecycles(
     authority: &Arc<auth::Authority>,
     adm: &ConsoleSession,
 ) -> Result<()> {
-    let _orders = cluster.create_user_table("orders")?;
+    let _orders = cluster.create_user_table("orders", "root")?;
     let c1 = adm
         .post_ok(
             "/console/api/admin/branches",
@@ -2073,8 +2078,12 @@ async fn exercise_identity_isolation_and_autorag_cas(
     for (b, owner) in [("shared-bucket", "tenant-a"), ("public-bucket", "root")] {
         cluster.create_owned_bucket(authority, b, owner)?;
     }
-    for tbl in ["team_a_rag", "team_b_rag", "chunks"] {
-        cluster.create_user_table(tbl)?;
+    for (tbl, owner) in [
+        ("team_a_rag", "tenant-a"),
+        ("team_b_rag", "tenant-b"),
+        ("chunks", "root"),
+    ] {
+        cluster.create_user_table(tbl, owner)?;
     }
     cluster.create_embedding_provider(
         "tenant-a",

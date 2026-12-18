@@ -55,7 +55,7 @@ fn desc(c: &SingleNode, tid: TableId) -> Result<TableSchema> {
 
 fn sample_spec(name: &str) -> TableSpec {
     de(&format!(
-        r#"{{"name":"{name}","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":{{"name":"sk","kind":"Number"}}}},"lsis":[],"gsis":[],"vector_indexes":[{{"name":"emb_idx","vector_attr":"embedding","dimension":4,"metric":"Cosine","quantization":"Float32","nlist":4}}],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1000}}"#
+        r#"{{"name":"{name}","ownership":{{"User":{{"namespace":"root"}}}},"key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":{{"name":"sk","kind":"Number"}}}},"lsis":[],"gsis":[],"vector_indexes":[{{"name":"emb_idx","vector_attr":"embedding","dimension":4,"metric":"Cosine","quantization":"Float32","nlist":4}}],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1000}}"#
     ))
 }
 
@@ -79,7 +79,7 @@ fn sqs_spec(name: &str, pk: &str) -> EnsurePlatformTableSpec {
 fn user_spec(name: &str) -> TableSpec {
     TableSpec {
         name: name.into(),
-        ownership: TableOwnership::User,
+        ownership: TableOwnership::user("root"),
         ..sqs_spec("_gamja.sqs.template", "pk")
             .to_table_schema(TableId(1), 1_700_000_000_000)
             .expect("template schema")

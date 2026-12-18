@@ -412,16 +412,12 @@ fn kubernetes_refs_parse_but_cannot_cross_engine_boundary() {
 #[test]
 fn table_conversion_uses_canonical_validation_and_round_trips_contract() {
     let spec = shop();
-    let table = contracts::table::TableSpec::from(NamedTableSpec(
-        "orders".into(),
-        spec.tables["orders"].clone(),
-    ));
+    let table = NamedTableSpec("orders".into(), spec.tables["orders"].clone())
+        .into_contract_in_namespace("acme");
     assert_eq!(table.name, "orders");
     table.validate().unwrap();
-    let again = contracts::table::TableSpec::from(NamedTableSpec(
-        "ignored".into(),
-        TableSpec::from(table.clone()),
-    ));
+    let again = NamedTableSpec("ignored".into(), TableSpec::from(table.clone()))
+        .into_contract_in_namespace("acme");
     assert_eq!(again, table);
     use contracts::table::{StreamSpecification, StreamViewType as View};
     for (source, expected) in [
@@ -445,10 +441,8 @@ fn table_conversion_uses_canonical_validation_and_round_trips_contract() {
         exported.tables.insert("orders".into(), input.into());
         let parsed = parse_toml(&to_toml(&exported)).unwrap();
         assert_eq!(parsed.tables["orders"].stream, expected);
-        let create = contracts::table::TableSpec::from(NamedTableSpec(
-            "orders".into(),
-            parsed.tables["orders"].clone(),
-        ));
+        let create = NamedTableSpec("orders".into(), parsed.tables["orders"].clone())
+            .into_contract_in_namespace("acme");
         assert_eq!(create, table);
     }
     let mut spec = value();

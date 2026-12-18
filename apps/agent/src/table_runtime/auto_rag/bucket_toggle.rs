@@ -361,9 +361,11 @@ impl AutoRagRuntime {
                         let active_schema = match existing_table {
                             Some(schema) => schema,
                             None => {
+                                let owner_ns = self.provider_account(&next_policy)?;
                                 let mut spec = TableSpec::from(default_rag_table_schema(
                                     TableId(1),
                                     &next_policy,
+                                    owner_ns,
                                 )?);
                                 spec.incarnation = intent.incarnation;
                                 catalog.create_bound_table(&spec, &gen0, &|| {
@@ -426,9 +428,11 @@ impl AutoRagRuntime {
                                     provider_fingerprint: new_fp.clone(),
                                     activated_at_ms: None,
                                 };
+                                let owner_ns = self.provider_account(&next_policy)?;
                                 let spec = TableSpec::from(default_rag_table_schema(
                                     TableId(1),
                                     &next_policy,
+                                    owner_ns,
                                 )?);
                                 let hidden =
                                     catalog.create_hidden_generation_table(&spec, &next_meta)?;

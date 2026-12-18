@@ -52,6 +52,11 @@ pub fn decode_return_values(val: Option<&Value>) -> Result<ReturnValues, DynamoE
     json_codec::decode_return_values(val).map_err(DynamoErrorMapper::from_model_error)
 }
 
-pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSpec, usize), DynamoError> {
-    json_codec::decode_create_table(val, now_ms).map_err(DynamoErrorMapper::from_model_error)
+pub fn decode_create_table(
+    val: &Value,
+    now_ms: u64,
+    ownership: contracts::table::TableOwnership,
+) -> Result<(TableSpec, usize), DynamoError> {
+    json_codec::decode_create_table(val, now_ms, ownership)
+        .map_err(DynamoErrorMapper::from_model_error)
 }

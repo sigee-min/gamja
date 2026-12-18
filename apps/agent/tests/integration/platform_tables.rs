@@ -136,7 +136,7 @@ fn direct_agent_ensure_idempotency_three_layer_isolation_and_16mib_slab_spill() 
     node.table_runtime().unwrap().create_table(&TableSchema {
         id: user_tid,
         name: "tenant_orders".into(),
-        ownership: TableOwnership::User,
+        ownership: TableOwnership::user("root"),
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: "pk".into(),
@@ -328,7 +328,7 @@ fn guardrail_b_noisy_neighbor_budget_and_credit_saturation_never_starves_platfor
     runtime.create_table(&TableSchema {
         id: user_tid,
         name: "noisy_tenant".into(),
-        ownership: TableOwnership::User,
+        ownership: TableOwnership::user("root"),
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: "pk".into(),

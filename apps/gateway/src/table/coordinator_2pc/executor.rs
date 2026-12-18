@@ -93,6 +93,8 @@ pub trait PartitionExecutor: Send + Sync {
     }
     /// Pin `schema` for `table_name` as authorization-locked for the remainder of the request.
     fn lock_authz_schema(&self, _table_name: &str, _schema: Arc<TableSchema>) {}
+    /// Pin `table_name` as confirmed-absent during authorization for the remainder of the request.
+    fn lock_authz_absent(&self, _table_name: &str) {}
 }
 
 pub(super) struct GatewayTx2pcResolver<'a> {

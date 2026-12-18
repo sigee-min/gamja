@@ -33,7 +33,7 @@ fn build_table_schema(id: TableId) -> TableSchema {
     TableSchema {
         id,
         name: "ci_metrics_kv".into(),
-        ownership: TableOwnership::default(),
+        ownership: TableOwnership::user("root"),
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: "pk".into(),

@@ -116,7 +116,7 @@ pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<
         .map_err(failed)?;
         let dependency = match addr.kind {
             ResourceKind::Bucket => bucket::describe(data, &probe).await?,
-            ResourceKind::Table => table::describe(data, &probe).await?,
+            ResourceKind::Table => table::describe(data, &probe, Some(&namespace)).await?,
             ResourceKind::Queue => queue::describe(data, &probe).await?,
             _ => return Err(invalid()),
         }

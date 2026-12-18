@@ -152,13 +152,13 @@ fn base_schema(id: u64, name: &str, with_gsi: bool) -> TableSchema {
         "[]"
     };
     j(&format!(
-        r#"{{"id":{id},"name":"{name}","ownership":"User","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":{{"name":"sk","kind":"Number"}}}},"lsis":[{{"name":"lsi_score","sort_key":{{"name":"score","kind":"Number"}},"projection":"All"}}],"gsis":{gsi},"vector_indexes":[{{"name":"vec_idx","vector_attr":"emb","dimension":4,"metric":"Cosine","quantization":"Float32","nlist":2}}],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":{{"attr_name":"ttl","enabled":true}},"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1700000000000,"incarnation":0,"stream_specification":null,"schema_version":0}}"#
+        r#"{{"id":{id},"name":"{name}","ownership":{{"User":{{"namespace":"root"}}}},"key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":{{"name":"sk","kind":"Number"}}}},"lsis":[{{"name":"lsi_score","sort_key":{{"name":"score","kind":"Number"}},"projection":"All"}}],"gsis":{gsi},"vector_indexes":[{{"name":"vec_idx","vector_attr":"emb","dimension":4,"metric":"Cosine","quantization":"Float32","nlist":2}}],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":{{"attr_name":"ttl","enabled":true}},"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1700000000000,"incarnation":0,"stream_specification":null,"schema_version":0}}"#
     ))
 }
 
 fn hybrid_schema(id: u64, name: &str, dim: u16) -> TableSchema {
     j(&format!(
-        r#"{{"id":{id},"name":"{name}","ownership":"User","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":{{"name":"sk","kind":"Number"}}}},"lsis":[],"gsis":[],"vector_indexes":[{{"name":"dense_idx","vector_attr":"emb","dimension":{dim},"metric":"Cosine","quantization":"RaBitQ4","nlist":4}}],"sparse_indexes":[{{"name":"bm25_idx","attribute":"body","metric":{{"Bm25":{{"k1_millis":1200,"b_millis":750}}}},"tokenizer":"UnicodeWordCjk2Gram"}}],"payload_indexes":[{{"name":"p_cat","attribute":"category","field_type":"Keyword"}},{{"name":"p_tags","attribute":"tags","field_type":"TagSet"}}],"multi_vector_indexes":[{{"name":"mv_idx","attribute":"mv","dimensions":4,"metric":"Dot","compression":"RaBitQ4"}}],"ttl":null,"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1700000000000,"incarnation":0,"stream_specification":null,"schema_version":0}}"#
+        r#"{{"id":{id},"name":"{name}","ownership":{{"User":{{"namespace":"root"}}}},"key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":{{"name":"sk","kind":"Number"}}}},"lsis":[],"gsis":[],"vector_indexes":[{{"name":"dense_idx","vector_attr":"emb","dimension":{dim},"metric":"Cosine","quantization":"RaBitQ4","nlist":4}}],"sparse_indexes":[{{"name":"bm25_idx","attribute":"body","metric":{{"Bm25":{{"k1_millis":1200,"b_millis":750}}}},"tokenizer":"UnicodeWordCjk2Gram"}}],"payload_indexes":[{{"name":"p_cat","attribute":"category","field_type":"Keyword"}},{{"name":"p_tags","attribute":"tags","field_type":"TagSet"}}],"multi_vector_indexes":[{{"name":"mv_idx","attribute":"mv","dimensions":4,"metric":"Dot","compression":"RaBitQ4"}}],"ttl":null,"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1700000000000,"incarnation":0,"stream_specification":null,"schema_version":0}}"#
     ))
 }
 
@@ -1077,7 +1077,7 @@ fn table_runtime_local_gsi_materialization_step_and_query() -> Result<()> {
     let schema: TableSchema = j(r#"{
         "id": 970,
         "name": "local-gsi-table",
-        "ownership": "User",
+        "ownership": { "User": { "namespace": "root" } },
         "key_schema": {"partition_key": {"name": "pk", "kind": "String"}, "sort_key": {"name": "sk", "kind": "Number"}},
         "lsis": [],
         "gsis": [
@@ -1301,7 +1301,7 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
     let schema = TableSchema {
         id: tid,
         name: "multi-part-gsi".into(),
-        ownership: contracts::table::TableOwnership::default(),
+        ownership: contracts::table::TableOwnership::user("root"),
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: "pk".into(),

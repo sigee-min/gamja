@@ -106,7 +106,7 @@ impl BucketServices {
         Ok(())
     }
 
-    fn plan_generation(&self, image: &mut IndexImage) -> Result<()> {
+    fn plan_generation(&self, image: &mut IndexImage, owner_namespace: &str) -> Result<()> {
         let policy = image
             .next
             .as_ref()
@@ -120,8 +120,11 @@ impl BucketServices {
                 if !policy.enabled {
                     return Ok(());
                 }
-                let mut schema =
-                    default_rag_table_schema(self.tables.next_index_table_id()?, policy)?;
+                let mut schema = default_rag_table_schema(
+                    self.tables.next_index_table_id()?,
+                    policy,
+                    owner_namespace,
+                )?;
                 schema.incarnation = allocate_table_incarnation();
                 image.job = Some(AutoRagRuntime::fresh_job(policy, schema.id, now, now));
                 (
@@ -209,7 +212,7 @@ impl<'a> Buckets<'a> {
             job: None,
             ddl: None,
         };
-        index.plan_generation(&mut image)?;
+        index.plan_generation(&mut image, &intent.target.account)?;
         let descriptor = Descriptor {
             intent: intent.clone(),
             region: scope.region.into(),
