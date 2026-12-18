@@ -566,7 +566,7 @@ mod tests {
             ),
             (
                 PeerRole::IdVault,
-                "idp/_gamja.idp.probe:rw,vault/_gamja.vault.probe:rw,auth/_gamja.auth.probe:rw",
+                "idp/_gamja.idp.probe:rw,vault/_gamja.vault.probe:rw,auth/_gamja.auth.probe:rw,shield/_gamja.shield.quarantine:r",
             ),
             (PeerRole::Autopilot, "autopilot/_gamja.autopilot.probe:rw"),
             (
@@ -676,6 +676,69 @@ mod tests {
             assert!(
                 authorize_platform_table_peer(PeerRole::Console, svc, &table, false).is_err(),
                 "console must not gain read on {svc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn id_vault_reads_only_shield_quarantine_and_never_writes_it() {
+        use contracts::table::{PlatformService, platform_specs};
+        let quarantine = platform_specs::shield_quarantine_spec().name;
+        assert!(
+            authorize_platform_table_peer(
+                PeerRole::IdVault,
+                PlatformService::Shield,
+                &quarantine,
+                false
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            authorize_platform_table_peer(
+                PeerRole::IdVault,
+                PlatformService::Shield,
+                &quarantine,
+                true
+            ),
+            Err(Error::Unauthorized)
+        ));
+        for other in [
+            platform_specs::shield_events_spec().name,
+            "_gamja.shield.probe".to_owned(),
+            "_gamja.shield.quarantine_shadow".to_owned(),
+        ] {
+            for is_write in [false, true] {
+                assert!(
+                    authorize_platform_table_peer(
+                        PeerRole::IdVault,
+                        PlatformService::Shield,
+                        &other,
+                        is_write
+                    )
+                    .is_err(),
+                    "id-vault must not access {other} (write={is_write})"
+                );
+            }
+        }
+        for svc in [
+            PlatformService::S3,
+            PlatformService::Nfs,
+            PlatformService::Registry,
+            PlatformService::Webdav,
+            PlatformService::Autopilot,
+            PlatformService::Sqs,
+            PlatformService::Rdb,
+            PlatformService::Csi,
+            PlatformService::Console,
+            PlatformService::Function,
+            PlatformService::Kvstore,
+            PlatformService::Branch,
+            PlatformService::System,
+        ] {
+            let table = format!("_gamja.{}.shield.quarantine", svc.as_str());
+            assert!(
+                authorize_platform_table_peer(PeerRole::IdVault, svc, &table, false).is_err(),
+                "id-vault must not gain read on {svc:?}"
             );
         }
     }
