@@ -1,6 +1,7 @@
 //! Routed GSI projection batch DTOs (`ApplyGsiBatchReq` / `GsiMutation`).
 
 use super::{
+    ensure,
     item::{Item, KeyScalar, MAX_ITEM_BYTES, TableKey, validate_item_with_limit},
     schema::{PartitionId, TableId, validate_dynamo_identifier},
 };
@@ -84,20 +85,17 @@ impl ApplyGsiBatchReq {
     pub fn validate_with_limit(&self, max_item_bytes: usize) -> Result<()> {
         self.table_id.validate()?;
         self.partition_id.validate()?;
-        if self.directory_epoch == 0 {
-            return Err(Error::InvalidArgument(
-                "GSI directory epoch must be nonzero".into(),
-            ));
-        }
-        if self.mutations.is_empty() || self.mutations.len() > MAX_GSI_MUTATIONS_PER_BATCH {
-            return Err(Error::InvalidArgument(
-                "apply_gsi_batch mutations must be within 1..=2048".into(),
-            ));
-        }
-        for m in &self.mutations {
-            m.validate_with_limit(max_item_bytes)?;
-        }
-        Ok(())
+        ensure(
+            self.directory_epoch != 0,
+            "GSI directory epoch must be nonzero",
+        )?;
+        ensure(
+            (1..=MAX_GSI_MUTATIONS_PER_BATCH).contains(&self.mutations.len()),
+            "apply_gsi_batch mutations must be within 1..=2048",
+        )?;
+        self.mutations
+            .iter()
+            .try_for_each(|m| m.validate_with_limit(max_item_bytes))
     }
 }
 

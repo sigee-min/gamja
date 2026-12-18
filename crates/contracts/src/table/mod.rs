@@ -48,6 +48,16 @@ pub const TABLE_META_TAG: &[u8] = b"/meta/";
 pub const TABLE_NAMES_META_TAG: &[u8] = b"table_names/";
 pub const TABLE_SCHEMA_META_TAG: &[u8] = b"schema";
 
+#[inline]
+pub(crate) fn invalid(msg: &'static str) -> model::Error {
+    model::Error::InvalidArgument(msg.into())
+}
+
+#[inline]
+pub(crate) fn ensure(ok: bool, msg: &'static str) -> model::Result<()> {
+    if ok { Ok(()) } else { Err(invalid(msg)) }
+}
+
 pub fn is_stored_row(key: &[u8]) -> bool {
     key.strip_prefix(TABLE_KEY_PREFIX)
         .and_then(|k| k.get(size_of::<u64>()..))

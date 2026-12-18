@@ -264,19 +264,28 @@ fn extract_lsi_sk(item: &Item, lsi: &LocalSecondaryIndex) -> Result<Option<KeySc
     }
 }
 
-fn project_lsi_item<'a>(
+fn project_index_item<'a>(
     item: Cow<'a, Item>,
     schema: &TableSchema,
-    lsi: &LocalSecondaryIndex,
+    index_keys: &[&str],
+    projection: &Projection,
 ) -> Cow<'a, Item> {
-    let extra = match &lsi.projection {
+    let extra = match projection {
         Projection::All => return item,
         Projection::KeysOnly => &[][..],
         Projection::Include(extra) => extra.as_slice(),
     };
-    let names = key_attr_names(schema, lsi, extra);
+    let mut names = BTreeSet::from([schema.key_schema.partition_key.name.as_str()]);
+    if let Some(sk) = &schema.key_schema.sort_key {
+        names.insert(sk.name.as_str());
+    }
+    names.extend(index_keys.iter().copied());
+    names.extend(extra.iter().map(String::as_str));
     Cow::Owned(match item {
-        Cow::Borrowed(item) => copy_attrs(item, names),
+        Cow::Borrowed(item) => names
+            .into_iter()
+            .filter_map(|n| item.get(n).map(|v| (n.to_owned(), v.clone())))
+            .collect(),
         Cow::Owned(mut item) => {
             item.retain(|name, _| names.contains(name.as_str()));
             item
@@ -284,31 +293,12 @@ fn project_lsi_item<'a>(
     })
 }
 
-fn key_attr_names<'a>(
-    schema: &'a TableSchema,
-    lsi: &'a LocalSecondaryIndex,
-    extra: &'a [String],
-) -> BTreeSet<&'a str> {
-    let mut set = BTreeSet::new();
-    set.insert(schema.key_schema.partition_key.name.as_str());
-    if let Some(sk) = &schema.key_schema.sort_key {
-        set.insert(sk.name.as_str());
-    }
-    set.insert(lsi.sort_key.name.as_str());
-    for name in extra {
-        set.insert(name.as_str());
-    }
-    set
-}
-
-fn copy_attrs(item: &Item, names: BTreeSet<&str>) -> Item {
-    let mut out = Item::new();
-    for name in names {
-        if let Some(val) = item.get(name) {
-            out.insert(name.to_owned(), val.clone());
-        }
-    }
-    out
+fn project_lsi_item<'a>(
+    item: Cow<'a, Item>,
+    schema: &TableSchema,
+    lsi: &LocalSecondaryIndex,
+) -> Cow<'a, Item> {
+    project_index_item(item, schema, &[lsi.sort_key.name.as_str()], &lsi.projection)
 }
 
 pub(super) fn validate_gsi_key_types(schema: &TableSchema, new_item: Option<&Item>) -> Result<()> {
@@ -350,39 +340,17 @@ pub fn extract_gsi_keys(
     Ok(Some((gsi_pk, gsi_sk)))
 }
 
-/// Projects `item` according to `gsi.projection` (`All`, `KeysOnly`, or `Include`).
 pub fn project_gsi_item<'a>(
     item: &'a Item,
     schema: &TableSchema,
     gsi: &GlobalSecondaryIndex,
 ) -> Cow<'a, Item> {
-    match &gsi.projection {
-        Projection::All => Cow::Borrowed(item),
-        Projection::KeysOnly => Cow::Owned(copy_attrs(item, gsi_key_attr_names(schema, gsi, &[]))),
-        Projection::Include(extra) => {
-            Cow::Owned(copy_attrs(item, gsi_key_attr_names(schema, gsi, extra)))
-        }
-    }
-}
-
-fn gsi_key_attr_names<'a>(
-    schema: &'a TableSchema,
-    gsi: &'a GlobalSecondaryIndex,
-    extra: &'a [String],
-) -> BTreeSet<&'a str> {
-    let mut set = BTreeSet::new();
-    set.insert(schema.key_schema.partition_key.name.as_str());
-    if let Some(sk) = &schema.key_schema.sort_key {
-        set.insert(sk.name.as_str());
-    }
-    set.insert(gsi.key_schema.partition_key.name.as_str());
-    if let Some(sk) = &gsi.key_schema.sort_key {
-        set.insert(sk.name.as_str());
-    }
-    for name in extra {
-        set.insert(name.as_str());
-    }
-    set
+    let pk = gsi.key_schema.partition_key.name.as_str();
+    let keys: &[&str] = match &gsi.key_schema.sort_key {
+        Some(sk) => &[pk, sk.name.as_str()],
+        None => &[pk],
+    };
+    project_index_item(Cow::Borrowed(item), schema, keys, &gsi.projection)
 }
 
 fn project_ttl(

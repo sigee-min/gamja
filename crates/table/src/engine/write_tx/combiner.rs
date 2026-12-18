@@ -22,24 +22,11 @@ use std::{collections::VecDeque, sync::Arc};
 /// Maximum number of queued combinable operations coalesced into a single leader batch.
 pub(crate) const MAX_COMBINED_BATCH: usize = 64;
 
-/// Typed result returned by combinable OLTP write operations (`PutItem`, `UpdateItem`, `DeleteItem`).
-pub(crate) enum CombinableOpResult {
-    Attributes(Option<Item>),
-}
-
-impl CombinableOpResult {
-    pub(crate) fn into_attributes(self) -> Option<Item> {
-        match self {
-            Self::Attributes(attrs) => attrs,
-        }
-    }
-}
-
 pub(crate) type QueuedWriteTask =
-    Box<dyn FnOnce(&TableEngine, &mut TableWriteTx) -> Result<CombinableOpResult> + Send>;
+    Box<dyn FnOnce(&TableEngine, &mut TableWriteTx) -> Result<Option<Item>> + Send>;
 
 struct OpSlot {
-    outcome: Mutex<Option<Result<CombinableOpResult>>>,
+    outcome: Mutex<Option<Result<Option<Item>>>>,
 }
 
 impl OpSlot {
@@ -49,14 +36,14 @@ impl OpSlot {
         }
     }
 
-    fn set_once(&self, res: Result<CombinableOpResult>) {
+    fn set_once(&self, res: Result<Option<Item>>) {
         let mut guard = self.outcome.lock();
         if guard.is_none() {
             *guard = Some(res);
         }
     }
 
-    fn try_take(&self) -> Option<Result<CombinableOpResult>> {
+    fn try_take(&self) -> Option<Result<Option<Item>>> {
         self.outcome.lock().take()
     }
 }
@@ -313,15 +300,14 @@ impl TableWriteCoordinator {
             .collect()
     }
 
-    pub(crate) fn execute_combinable<T>(
+    pub(crate) fn execute_combinable(
         &self,
         engine: &TableEngine,
         table_id: TableId,
         ctx: &WriteContext,
-        inline: impl FnOnce(&mut TableWriteTx) -> Result<T>,
+        inline: impl FnOnce(&mut TableWriteTx) -> Result<Option<Item>>,
         into_queued: impl FnOnce() -> QueuedWriteTask,
-        extract: fn(CombinableOpResult) -> T,
-    ) -> Result<T> {
+    ) -> Result<Option<Item>> {
         let shard = &self.shards[write_lock_shard_index(table_id)];
         let mut state = shard.state.lock();
 
@@ -361,7 +347,7 @@ impl TableWriteCoordinator {
 
         loop {
             if let Some(res) = slot.try_take() {
-                return res.map(extract);
+                return res;
             }
             // Only the oldest queued submitter leads. Its slot is necessarily in
             // this batch, so it never has to drain other tables to reach its own op.
@@ -384,14 +370,9 @@ impl TableWriteCoordinator {
                 if let Some(pending) = pending {
                     pending.flush();
                 }
-                return slot
-                    .try_take()
-                    .ok_or_else(|| {
-                        Error::outcome_unknown(
-                            "table combiner did not complete the leading operation",
-                        )
-                    })?
-                    .map(extract);
+                return slot.try_take().ok_or_else(|| {
+                    Error::outcome_unknown("table combiner did not complete the leading operation")
+                })?;
             }
             shard.queue_cv.wait(&mut state);
         }

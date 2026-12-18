@@ -12,10 +12,7 @@ use crate::{
             validate_platform_key_not_reserved,
         },
         tx_2pc::enforce_no_active_2pc_lock,
-        write_tx::{
-            TableWriteTx,
-            combiner::{CombinableOpResult, QueuedWriteTask},
-        },
+        write_tx::{TableWriteTx, combiner::QueuedWriteTask},
     },
     expr::{CompiledCondition, CompiledProjection, CompiledUpdate, compute_put_delete_return},
     keys,
@@ -179,13 +176,7 @@ impl TableEngine {
         self.with_table_io_class(schema, || {
             let ctx = WriteContext { table_id, kind };
             self.bridge.before_write(&ctx)?;
-            let returned = self.execute_write_tx_combinable(
-                table_id,
-                &ctx,
-                inline,
-                into_queued,
-                CombinableOpResult::into_attributes,
-            )?;
+            let returned = self.execute_write_tx_combinable(table_id, &ctx, inline, into_queued)?;
             self.bridge.after_commit(&ctx, self.store.generation()?)?;
             self.record_write(table_id);
             Ok(returned)
@@ -233,7 +224,6 @@ impl TableEngine {
                         &owned_key,
                         owned_cond.as_ref(),
                     )
-                    .map(CombinableOpResult::Attributes)
                 })
             },
         )?;
@@ -267,6 +257,30 @@ impl TableEngine {
         })
     }
 
+    pub(crate) fn stage_demand_gated_transition(
+        &self,
+        tx: &mut TableWriteTx,
+        schema: &TableSchema,
+        key: &TableKey,
+        old: &RowPreimage,
+        new_item: Option<&Item>,
+        timestamp_ms: u64,
+    ) -> Result<()> {
+        apply_item_transition(
+            tx,
+            ItemTransition {
+                schema,
+                partition_id: self.default_partition_id,
+                key,
+                old,
+                new_item,
+                preencoded_raw: None,
+                timestamp_ms,
+                cdc: CdcEmission::DemandGated,
+            },
+        )
+    }
+
     fn apply_put_item_tx(
         &self,
         tx: &mut TableWriteTx,
@@ -278,19 +292,7 @@ impl TableEngine {
         let now_ms = (self.now_ms)();
         let (schema, old) =
             self.prepare_item_write_tx(tx, prepared, key, cond, ConditionCheck::Put)?;
-        apply_item_transition(
-            tx,
-            ItemTransition {
-                schema: &schema,
-                partition_id: self.default_partition_id,
-                key,
-                old: &old,
-                new_item: Some(&req.item),
-                preencoded_raw: None,
-                timestamp_ms: now_ms,
-                cdc: CdcEmission::DemandGated,
-            },
-        )?;
+        self.stage_demand_gated_transition(tx, &schema, key, &old, Some(&req.item), now_ms)?;
         compute_put_delete_return(req.return_values, old.logical_item(), Some(&req.item))
     }
 
@@ -385,7 +387,6 @@ impl TableEngine {
                         &owned_update,
                         owned_cond.as_ref(),
                     )
-                    .map(CombinableOpResult::Attributes)
                 })
             },
         )?;
@@ -410,19 +411,7 @@ impl TableEngine {
             req.return_values,
             schema.max_item_bytes(),
         )?;
-        apply_item_transition(
-            tx,
-            ItemTransition {
-                schema: &schema,
-                partition_id: self.default_partition_id,
-                key: &req.key,
-                old: &old,
-                new_item: Some(&new_item),
-                preencoded_raw: None,
-                timestamp_ms: now_ms,
-                cdc: CdcEmission::DemandGated,
-            },
-        )?;
+        self.stage_demand_gated_transition(tx, &schema, &req.key, &old, Some(&new_item), now_ms)?;
         Ok(returned)
     }
 
@@ -434,8 +423,7 @@ impl TableEngine {
             WriteOpKind::DeleteItem,
             |tx| self.apply_delete_item_tx(tx, &schema, req, cond.as_ref()),
             || {
-                let owned_req = req.clone();
-                let prepared_schema = schema.clone();
+                let (owned_req, prepared_schema) = (req.clone(), schema.clone());
                 Box::new(move |eng, tx| {
                     let owned_cond = owned_req
                         .condition
@@ -443,7 +431,6 @@ impl TableEngine {
                         .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
                         .transpose()?;
                     eng.apply_delete_item_tx(tx, &prepared_schema, &owned_req, owned_cond.as_ref())
-                        .map(CombinableOpResult::Attributes)
                 })
             },
         )?;
@@ -461,19 +448,7 @@ impl TableEngine {
         let (schema, old) =
             self.prepare_item_write_tx(tx, prepared, &req.key, cond, ConditionCheck::Delete)?;
         if old.item.is_some() {
-            apply_item_transition(
-                tx,
-                ItemTransition {
-                    schema: &schema,
-                    partition_id: self.default_partition_id,
-                    key: &req.key,
-                    old: &old,
-                    new_item: None,
-                    preencoded_raw: None,
-                    timestamp_ms: now_ms,
-                    cdc: CdcEmission::DemandGated,
-                },
-            )?;
+            self.stage_demand_gated_transition(tx, &schema, &req.key, &old, None, now_ms)?;
         }
         compute_put_delete_return(req.return_values, old.logical_item(), None)
     }

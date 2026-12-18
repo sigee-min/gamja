@@ -1,5 +1,6 @@
 //! Platform-managed system table ownership, naming invariants, and ensure DTOs.
 
+use super::super::ensure;
 use super::{
     identifiers::{MAX_TABLE_NAME_BYTES, MIN_TABLE_NAME_BYTES, TableId},
     keys::{GlobalSecondaryIndex, KeySchema, LocalSecondaryIndex},
@@ -192,18 +193,14 @@ pub fn is_platform_table_name(name: &str) -> bool {
     name.starts_with(PLATFORM_TABLE_PREFIX)
 }
 
-/// Validates that `name` satisfies `_gamja.<service>.<table>` with `3..=255` lowercase ASCII
-/// `[a-z0-9_.-]` bytes and a non-empty `<table>` suffix.
 pub fn validate_platform_table_name(service: PlatformService, name: &str) -> Result<()> {
-    if !(MIN_TABLE_NAME_BYTES..=MAX_TABLE_NAME_BYTES).contains(&name.len())
-        || !name.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
-        })
-    {
-        return Err(Error::InvalidArgument(
-            "platform table name must be 3..=255 ASCII [a-z0-9_.-]".into(),
-        ));
-    }
+    ensure(
+        (MIN_TABLE_NAME_BYTES..=MAX_TABLE_NAME_BYTES).contains(&name.len())
+            && name.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+            }),
+        "platform table name must be 3..=255 ASCII [a-z0-9_.-]",
+    )?;
     let expected_prefix = format!("{PLATFORM_TABLE_PREFIX}{}.", service.as_str());
     let suffix = name.strip_prefix(&expected_prefix).ok_or_else(|| {
         Error::InvalidArgument(
@@ -212,10 +209,8 @@ pub fn validate_platform_table_name(service: PlatformService, name: &str) -> Res
     })?;
     if suffix.is_empty() {
         return Err(Error::InvalidArgument(
-            format!(
-                "platform table '{name}' must have a non-empty table suffix after '{expected_prefix}'"
-            )
-            .into(),
+            format!("platform table '{name}' must have a non-empty table suffix after '{expected_prefix}'")
+                .into(),
         ));
     }
     Ok(())
@@ -231,7 +226,6 @@ pub fn platform_table_arn(service: PlatformService, table_name: &str) -> String 
     )
 }
 
-/// Validates `ownership`, `name`, and `throughput` invariants on a [`TableSchema`].
 pub(crate) fn validate_ownership_and_throughput(
     ownership: &TableOwnership,
     name: &str,
@@ -240,22 +234,17 @@ pub(crate) fn validate_ownership_and_throughput(
     match ownership {
         TableOwnership::User { namespace } => {
             crate::authz::validate_namespace(namespace)?;
-            if is_platform_table_name(name) {
-                return Err(Error::InvalidArgument(
-                    "user tables cannot use reserved '_gamja.' prefix".into(),
-                ));
-            }
-            Ok(())
+            ensure(
+                !is_platform_table_name(name),
+                "user tables cannot use reserved '_gamja.' prefix",
+            )
         }
         TableOwnership::PlatformManaged { service } => {
             validate_platform_table_name(*service, name)?;
-            if throughput.read_capacity_units != 0 || throughput.write_capacity_units != 0 {
-                return Err(Error::InvalidArgument(
-                    "platform-managed tables must use unthrottled ProvisionedThroughput(0, 0)"
-                        .into(),
-                ));
-            }
-            Ok(())
+            ensure(
+                throughput.read_capacity_units == 0 && throughput.write_capacity_units == 0,
+                "platform-managed tables must use unthrottled ProvisionedThroughput(0, 0)",
+            )
         }
     }
 }
@@ -390,13 +379,11 @@ pub struct EnsurePlatformTablesReply {
 }
 
 impl EnsurePlatformTablesReply {
-    /// Validates response entry names, table IDs, and bounds.
     pub fn validate(&self) -> Result<()> {
-        if self.tables.len() > MAX_ENSURE_PLATFORM_TABLES {
-            return Err(Error::InvalidArgument(
-                "ensure-platform-tables reply exceeds batch bound".into(),
-            ));
-        }
+        ensure(
+            self.tables.len() <= MAX_ENSURE_PLATFORM_TABLES,
+            "ensure-platform-tables reply exceeds batch bound",
+        )?;
         for entry in &self.tables {
             entry.table_id.validate()?;
             validate_platform_table_name(entry.service, &entry.name)?;

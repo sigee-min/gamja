@@ -2,32 +2,19 @@
 
 pub use super::dto::*;
 use super::{
+    ensure,
     item::{AttributeValue, Item, MAX_ITEM_BYTES, TableKey, validate_item_with_limit},
     schema::{TableId, TableSchema, validate_dynamo_identifier},
 };
-use model::{Error, Result};
+use model::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Maximum byte length of a DynamoDB-style expression string (`4 KiB`).
 pub const MAX_EXPR_BYTES: usize = 4096;
-
-/// Maximum recursive nesting depth for condition, filter, and key-condition expressions.
-///
-/// Top-level expression evaluation counts as depth `1`, so at most `MAX_EXPR_DEPTH - 1`
-/// nested parenthesized layers are accepted by both the routing extractor and the engine parser.
 pub const MAX_EXPR_DEPTH: usize = 64;
-
-/// Maximum `#name` placeholder entries in a single expression attribute-name map.
 pub const MAX_EXPR_ATTR_NAMES: usize = 256;
-
-/// Maximum `:value` placeholder entries in a single expression attribute-value map.
 pub const MAX_EXPR_ATTR_VALUES: usize = 256;
-
-/// Maximum items returned by a single `Query` or `Scan` page.
 pub const MAX_QUERY_LIMIT: usize = 1024;
-
-/// Maximum parallel scan segments allowed on `ScanReq`.
 pub const MAX_SCAN_SEGMENTS: u32 = 1024;
 
 fn validate_expr_maps_with_limit(
@@ -39,23 +26,20 @@ fn validate_expr_maps_with_limit(
     #[cfg(feature = "test-support")]
     EXPR_VALIDATION_COUNT.with(|count| count.set(count.get() + 1));
 
-    if expr.is_empty() || expr.len() > MAX_EXPR_BYTES {
-        return Err(Error::InvalidArgument(
-            "expression string must be 1..=4096 UTF-8 bytes".into(),
-        ));
-    }
+    ensure(
+        (1..=MAX_EXPR_BYTES).contains(&expr.len()),
+        "expression string must be 1..=4096 UTF-8 bytes",
+    )?;
     validate_attr_names_map(names)?;
-    if values.len() > MAX_EXPR_ATTR_VALUES {
-        return Err(Error::InvalidArgument(
-            "expression attribute values map exceeds 256 entries".into(),
-        ));
-    }
+    ensure(
+        values.len() <= MAX_EXPR_ATTR_VALUES,
+        "expression attribute values map exceeds 256 entries",
+    )?;
     for (k, v) in values {
-        if k.len() < 2 || k.len() > 255 || !k.starts_with(':') {
-            return Err(Error::InvalidArgument(
-                "expression attribute value placeholder must start with ':'".into(),
-            ));
-        }
+        ensure(
+            (2..=255).contains(&k.len()) && k.starts_with(':'),
+            "expression attribute value placeholder must start with ':'",
+        )?;
         v.validate_with_limit(max_attr_bytes)?;
     }
     Ok(())
@@ -76,35 +60,28 @@ pub fn count_expr_validations<T>(f: impl FnOnce() -> T) -> (T, usize) {
 }
 
 pub(crate) fn validate_attr_names_map(names: &BTreeMap<String, String>) -> Result<()> {
-    if names.len() > MAX_EXPR_ATTR_NAMES {
-        return Err(Error::InvalidArgument(
-            "expression attribute names map exceeds 256 entries".into(),
-        ));
-    }
+    ensure(
+        names.len() <= MAX_EXPR_ATTR_NAMES,
+        "expression attribute names map exceeds 256 entries",
+    )?;
     for (k, v) in names {
-        if k.len() < 2 || k.len() > 255 || !k.starts_with('#') {
-            return Err(Error::InvalidArgument(
-                "expression attribute name placeholder must start with '#'".into(),
-            ));
-        }
-        if v.is_empty() || v.len() > 255 {
-            return Err(Error::InvalidArgument(
-                "expression attribute target name must be 1..=255 bytes".into(),
-            ));
-        }
+        ensure(
+            (2..=255).contains(&k.len()) && k.starts_with('#'),
+            "expression attribute name placeholder must start with '#'",
+        )?;
+        ensure(
+            (1..=255).contains(&v.len()),
+            "expression attribute target name must be 1..=255 bytes",
+        )?;
     }
     Ok(())
 }
 
 pub(crate) fn validate_projection_opt(projection: Option<&str>) -> Result<()> {
-    if let Some(p) = projection
-        && (p.is_empty() || p.len() > MAX_EXPR_BYTES)
-    {
-        return Err(Error::InvalidArgument(
-            "projection expression must be 1..=4096 UTF-8 bytes".into(),
-        ));
-    }
-    Ok(())
+    ensure(
+        projection.is_none_or(|p| (1..=MAX_EXPR_BYTES).contains(&p.len())),
+        "projection expression must be 1..=4096 UTF-8 bytes",
+    )
 }
 
 /// Borrows an expression whose text length and attribute maps have been validated.
@@ -335,21 +312,16 @@ pub struct QueryReq {
 
 impl QueryReq {
     pub fn validate(&self) -> Result<()> {
-        self.table_id.validate()?;
-        if let Some(idx) = &self.index_name {
-            validate_dynamo_identifier(idx, "index name must be 3..=255 ASCII [a-zA-Z0-9_.-]")?;
-        }
+        validate_read_common(
+            self.table_id,
+            self.index_name.as_deref(),
+            self.filter.as_ref(),
+            self.projection_expr.as_deref(),
+            &self.expr_attr_names,
+            self.limit,
+            "query limit must be within 1..=1024",
+        )?;
         self.key_condition.validate()?;
-        if let Some(filter) = &self.filter {
-            filter.validate()?;
-        }
-        validate_projection_opt(self.projection_expr.as_deref())?;
-        validate_attr_names_map(&self.expr_attr_names)?;
-        if self.limit == 0 || self.limit > MAX_QUERY_LIMIT {
-            return Err(Error::InvalidArgument(
-                "query limit must be within 1..=1024".into(),
-            ));
-        }
         if let Some(start) = &self.exclusive_start_key {
             if self.index_name.is_some() {
                 start.validate_query_cursor()?;
@@ -443,33 +415,43 @@ pub struct ScanReq {
 
 impl ScanReq {
     pub fn validate(&self) -> Result<()> {
-        self.table_id.validate()?;
-        if let Some(idx) = &self.index_name {
-            validate_dynamo_identifier(idx, "index name must be 3..=255 ASCII [a-zA-Z0-9_.-]")?;
-        }
-        if let Some(filter) = &self.filter {
-            filter.validate()?;
-        }
-        validate_projection_opt(self.projection_expr.as_deref())?;
-        validate_attr_names_map(&self.expr_attr_names)?;
-        if self.total_segments == 0
-            || self.total_segments > MAX_SCAN_SEGMENTS
-            || self.segment >= self.total_segments
-        {
-            return Err(Error::InvalidArgument(
-                "scan segment must satisfy 0 <= segment < total_segments <= 1024".into(),
-            ));
-        }
-        if self.limit == 0 || self.limit > MAX_QUERY_LIMIT {
-            return Err(Error::InvalidArgument(
-                "scan limit must be within 1..=1024".into(),
-            ));
-        }
-        if let Some(start) = &self.exclusive_start_key {
-            start.validate()?;
-        }
-        Ok(())
+        validate_read_common(
+            self.table_id,
+            self.index_name.as_deref(),
+            self.filter.as_ref(),
+            self.projection_expr.as_deref(),
+            &self.expr_attr_names,
+            self.limit,
+            "scan limit must be within 1..=1024",
+        )?;
+        ensure(
+            (1..=MAX_SCAN_SEGMENTS).contains(&self.total_segments)
+                && self.segment < self.total_segments,
+            "scan segment must satisfy 0 <= segment < total_segments <= 1024",
+        )?;
+        self.exclusive_start_key
+            .as_ref()
+            .map_or(Ok(()), TableKey::validate)
     }
+}
+
+fn validate_read_common(
+    table_id: TableId,
+    index_name: Option<&str>,
+    filter: Option<&FilterExpr>,
+    projection: Option<&str>,
+    names: &BTreeMap<String, String>,
+    limit: usize,
+    limit_err: &'static str,
+) -> Result<()> {
+    table_id.validate()?;
+    if let Some(idx) = index_name {
+        validate_dynamo_identifier(idx, "index name must be 3..=255 ASCII [a-zA-Z0-9_.-]")?;
+    }
+    filter.map_or(Ok(()), FilterExpr::validate)?;
+    validate_projection_opt(projection)?;
+    validate_attr_names_map(names)?;
+    ensure((1..=MAX_QUERY_LIMIT).contains(&limit), limit_err)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -195,35 +195,16 @@ fn eval_update_value(
                 )),
             }
         }
-        UpdateValueExpr::Plus(lhs, rhs) => {
-            let na = eval_number_cow(
-                lhs,
-                item,
-                values,
-                "'+' arithmetic operands must both be numbers",
-            )?;
-            let nb = eval_number_cow(
-                rhs,
-                item,
-                values,
-                "'+' arithmetic operands must both be numbers",
-            )?;
-            Ok(AttributeValue::N(decimal_add(&na, &nb, false)?))
-        }
-        UpdateValueExpr::Minus(lhs, rhs) => {
-            let na = eval_number_cow(
-                lhs,
-                item,
-                values,
-                "'-' arithmetic operands must both be numbers",
-            )?;
-            let nb = eval_number_cow(
-                rhs,
-                item,
-                values,
-                "'-' arithmetic operands must both be numbers",
-            )?;
-            Ok(AttributeValue::N(decimal_add(&na, &nb, true)?))
+        UpdateValueExpr::Plus(lhs, rhs) | UpdateValueExpr::Minus(lhs, rhs) => {
+            let neg = matches!(expr, UpdateValueExpr::Minus(..));
+            let err = if neg {
+                "'-' arithmetic operands must both be numbers"
+            } else {
+                "'+' arithmetic operands must both be numbers"
+            };
+            let na = eval_number_cow(lhs, item, values, err)?;
+            let nb = eval_number_cow(rhs, item, values, err)?;
+            Ok(AttributeValue::N(decimal_add(&na, &nb, neg)?))
         }
     }
 }
@@ -320,15 +301,13 @@ impl<'a> MutationTree<'a> {
         let removing = matches!(mutation, Mutation::Remove);
         match segments.first() {
             Some(PathSegment::Attr(_)) => self.insert(segments, mutation),
-            Some(PathSegment::Index(_)) if removing => {
-                return Err(Error::InvalidArgument(
-                    "remove path must start with attribute".into(),
-                ));
-            }
             Some(PathSegment::Index(_)) => {
-                return Err(Error::InvalidArgument(
-                    "update path must start with attribute".into(),
-                ));
+                let msg = if removing {
+                    "remove path must start with attribute"
+                } else {
+                    "update path must start with attribute"
+                };
+                return Err(Error::InvalidArgument(msg.into()));
             }
             None if !removing => return Err(Error::InvalidArgument("empty update path".into())),
             None => {}

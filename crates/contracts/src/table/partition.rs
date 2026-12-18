@@ -1,6 +1,9 @@
 //! Partition ID, range, and deterministic binary-search directory snapshot routing.
 
-use super::schema::{MAX_BOUNDARY_BYTES, MAX_PARTITIONS_PER_TABLE, TableId};
+use super::{
+    ensure,
+    schema::{MAX_BOUNDARY_BYTES, MAX_PARTITIONS_PER_TABLE, TableId},
+};
 pub use crate::shared_ids::ReplicaGroupId;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -19,12 +22,7 @@ impl PartitionId {
     }
 
     pub fn validate(self) -> Result<()> {
-        if self.0 == 0 {
-            return Err(Error::InvalidArgument(
-                "partition ID must be nonzero".into(),
-            ));
-        }
-        Ok(())
+        ensure(self.0 != 0, "partition ID must be nonzero")
     }
 }
 
@@ -52,27 +50,20 @@ impl PartitionRange {
         self.id.validate()?;
         self.table_id.validate()?;
         self.group_id.validate()?;
-        if self.epoch == 0 {
-            return Err(Error::InvalidArgument(
-                "partition epoch must be nonzero".into(),
-            ));
-        }
-        if self.start_key.len() > MAX_BOUNDARY_BYTES {
-            return Err(Error::InvalidArgument(
-                "partition start_key exceeds 2048 bytes".into(),
-            ));
-        }
+        ensure(self.epoch != 0, "partition epoch must be nonzero")?;
+        ensure(
+            self.start_key.len() <= MAX_BOUNDARY_BYTES,
+            "partition start_key exceeds 2048 bytes",
+        )?;
         if let Some(end) = &self.end_key {
-            if end.len() > MAX_BOUNDARY_BYTES {
-                return Err(Error::InvalidArgument(
-                    "partition end_key exceeds 2048 bytes".into(),
-                ));
-            }
-            if self.start_key.as_slice() >= end.as_slice() {
-                return Err(Error::InvalidArgument(
-                    "partition start_key must be strictly less than end_key".into(),
-                ));
-            }
+            ensure(
+                end.len() <= MAX_BOUNDARY_BYTES,
+                "partition end_key exceeds 2048 bytes",
+            )?;
+            ensure(
+                self.start_key.as_slice() < end.as_slice(),
+                "partition start_key must be strictly less than end_key",
+            )?;
         }
         Ok(())
     }
@@ -97,71 +88,46 @@ pub struct PartitionDirectorySnapshot {
 impl PartitionDirectorySnapshot {
     pub fn validate(&self) -> Result<()> {
         self.table_id.validate()?;
-        if self.epoch == 0 {
-            return Err(Error::InvalidArgument(
-                "partition directory epoch must be nonzero".into(),
-            ));
-        }
-        if self.partitions.is_empty() || self.partitions.len() > MAX_PARTITIONS_PER_TABLE {
-            return Err(Error::InvalidArgument(
-                "partition directory count must be within 1..=4096".into(),
-            ));
-        }
+        ensure(self.epoch != 0, "partition directory epoch must be nonzero")?;
+        ensure(
+            (1..=MAX_PARTITIONS_PER_TABLE).contains(&self.partitions.len()),
+            "partition directory count must be within 1..=4096",
+        )?;
         let mut seen_ids = HashSet::with_capacity(self.partitions.len());
         for (idx, part) in self.partitions.iter().enumerate() {
             part.validate()?;
-            if part.table_id != self.table_id {
-                return Err(Error::InvalidArgument(
-                    "partition range table_id mismatches directory table_id".into(),
-                ));
-            }
-            if !seen_ids.insert(part.id) {
-                return Err(Error::InvalidArgument(
-                    "duplicate partition ID in directory snapshot".into(),
-                ));
-            }
-            if idx == 0 && !part.start_key.is_empty() {
-                return Err(Error::InvalidArgument(
-                    "first partition range must start at empty key".into(),
-                ));
-            }
-            if idx > 0 && self.partitions[idx - 1].end_key.as_deref() != Some(&part.start_key) {
-                return Err(Error::InvalidArgument(
-                    "partition ranges must be contiguous and non-overlapping".into(),
-                ));
-            }
+            ensure(
+                part.table_id == self.table_id,
+                "partition range table_id mismatches directory table_id",
+            )?;
+            ensure(
+                seen_ids.insert(part.id),
+                "duplicate partition ID in directory snapshot",
+            )?;
+            ensure(
+                idx != 0 || part.start_key.is_empty(),
+                "first partition range must start at empty key",
+            )?;
+            ensure(
+                idx == 0 || self.partitions[idx - 1].end_key.as_deref() == Some(&part.start_key),
+                "partition ranges must be contiguous and non-overlapping",
+            )?;
         }
-        if self
-            .partitions
-            .last()
-            .is_some_and(|last| last.end_key.is_some())
-        {
-            return Err(Error::InvalidArgument(
-                "final partition range must be unbounded (end_key = None)".into(),
-            ));
-        }
-        Ok(())
+        ensure(
+            self.partitions.last().is_none_or(|l| l.end_key.is_none()),
+            "final partition range must be unbounded (end_key = None)",
+        )
     }
 
-    /// Deterministically route an encoded partition key in `O(log P)` via binary search.
     pub fn locate(&self, pk_bytes: &[u8]) -> Result<&PartitionRange> {
-        if self.partitions.is_empty() {
-            return Err(Error::InvalidArgument(
-                "partition directory is empty".into(),
-            ));
-        }
+        ensure(!self.partitions.is_empty(), "partition directory is empty")?;
         let idx = self
             .partitions
             .partition_point(|part| part.start_key.as_slice() <= pk_bytes);
-        if idx == 0 {
-            return Err(Error::NotFound);
-        }
-        let candidate = &self.partitions[idx - 1];
-        if candidate.contains(pk_bytes) {
-            Ok(candidate)
-        } else {
-            Err(Error::NotFound)
-        }
+        self.partitions
+            .get(idx.wrapping_sub(1))
+            .filter(|c| c.contains(pk_bytes))
+            .ok_or(Error::NotFound)
     }
 
     /// Deterministically locates the single owning partition for `(index_name, gsi_pk_bytes)`
@@ -172,35 +138,24 @@ impl PartitionDirectorySnapshot {
     }
 }
 
-/// Deterministically hashes `(index_name, gsi_pk_bytes)` onto one partition index in
-/// `0..partition_count` via domain-separated BLAKE3 + Jump Consistent Hash.
-///
-/// Shared SSOT used by both `RoutedGsiRecordSink` (write projection) and
-/// `PooledTableClient` / `gw-table` (`O(1)` single-partition GSI `QueryReq` routing).
 pub fn gsi_partition_index(
     index_name: &str,
     gsi_pk_bytes: &[u8],
     partition_count: usize,
 ) -> Result<usize> {
-    if partition_count == 0 {
-        return Err(Error::InvalidArgument(
-            "partition directory is empty".into(),
-        ));
-    }
+    ensure(partition_count != 0, "partition directory is empty")?;
     if partition_count == 1 {
         return Ok(0);
     }
-    const DOMAIN: &[u8] = b"gamja/table/gsi/partition/v1";
     let name_bytes = index_name.as_bytes();
-    let mut input = Vec::with_capacity(DOMAIN.len() + 4 + name_bytes.len() + gsi_pk_bytes.len());
-    input.extend_from_slice(DOMAIN);
-    input.extend_from_slice(&(name_bytes.len() as u32).to_be_bytes());
-    input.extend_from_slice(name_bytes);
-    input.extend_from_slice(gsi_pk_bytes);
-    let hash = model::ChunkId::from_bytes(&input).0;
-    let key = u64::from_be_bytes([
-        hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
-    ]);
+    let hash = model::ChunkId::from_parts([
+        b"gamja/table/gsi/partition/v1".as_slice(),
+        &(name_bytes.len() as u32).to_be_bytes(),
+        name_bytes,
+        gsi_pk_bytes,
+    ])
+    .0;
+    let key = u64::from_be_bytes(hash[..8].try_into().unwrap_or([0; 8]));
     Ok(jump_consistent_hash(key, partition_count))
 }
 
@@ -263,25 +218,13 @@ pub struct SplitSealReq {
 }
 
 impl SplitSealReq {
-    /// Unconditional seal into steady-state (`owner_token = 0`, `op_id = 0`) for direct unit tests.
-    pub fn unconditional(table_id: TableId, start_pk: Vec<u8>, end_pk: Option<Vec<u8>>) -> Self {
-        Self {
-            role: SplitSealRole::Local,
-            table_id,
-            start_pk,
-            end_pk,
-            expected_owner_token: None,
-            owner_token: 0,
-            op_id: 0,
-        }
-    }
-
-    fn retire(
+    fn new(
         role: SplitSealRole,
         table_id: TableId,
         start_pk: Vec<u8>,
         end_pk: Option<Vec<u8>>,
-        expected: u64,
+        expected_owner_token: Option<u64>,
+        owner_token: u64,
         op_id: u64,
     ) -> Self {
         Self {
@@ -289,48 +232,50 @@ impl SplitSealReq {
             table_id,
             start_pk,
             end_pk,
-            expected_owner_token: Some(expected),
-            owner_token: 0,
+            expected_owner_token,
+            owner_token,
             op_id,
         }
     }
 
-    /// Guarded steady-state target seal bound to split operation `op_id` (`owner_token = 0`),
-    /// requiring the target to currently be owned by `op_id` (or already retired by `op_id`).
+    pub fn unconditional(table_id: TableId, start_pk: Vec<u8>, end_pk: Option<Vec<u8>>) -> Self {
+        Self::new(SplitSealRole::Local, table_id, start_pk, end_pk, None, 0, 0)
+    }
+
     pub fn target_seal(
         table_id: TableId,
         start_pk: Vec<u8>,
         end_pk: Option<Vec<u8>>,
         op_id: u64,
     ) -> Self {
-        Self::retire(
+        Self::new(
             SplitSealRole::TargetComplete,
             table_id,
             start_pk,
             end_pk,
-            op_id,
+            Some(op_id),
+            0,
             op_id,
         )
     }
 
-    /// Retire only the unpublished target range after a durable abort decision.
     pub fn target_abort(
         table_id: TableId,
         start_pk: Vec<u8>,
         end_pk: Option<Vec<u8>>,
         op_id: u64,
     ) -> Self {
-        Self::retire(
+        Self::new(
             SplitSealRole::TargetAbort,
             table_id,
             start_pk,
             end_pk,
-            op_id,
+            Some(op_id),
+            0,
             op_id,
         )
     }
 
-    /// Restore the original source range after the controller commits abort.
     pub fn source_abort(
         table_id: TableId,
         start_pk: Vec<u8>,
@@ -338,17 +283,17 @@ impl SplitSealReq {
         owner_token: u64,
         op_id: u64,
     ) -> Self {
-        Self::retire(
+        Self::new(
             SplitSealRole::SourceAbort,
             table_id,
             start_pk,
             end_pk,
-            owner_token,
+            Some(owner_token),
+            0,
             op_id,
         )
     }
 
-    /// Retire the source without changing the retained range after purge.
     pub fn source_release(
         table_id: TableId,
         start_pk: Vec<u8>,
@@ -356,17 +301,17 @@ impl SplitSealReq {
         owner_token: u64,
         op_id: u64,
     ) -> Self {
-        Self::retire(
+        Self::new(
             SplitSealRole::SourceRelease,
             table_id,
             start_pk,
             end_pk,
-            owner_token,
+            Some(owner_token),
+            0,
             op_id,
         )
     }
 
-    /// Conditional fence/transition requiring `expected_owner_token` to match the current owner.
     pub fn conditional(
         table_id: TableId,
         start_pk: Vec<u8>,
@@ -374,18 +319,17 @@ impl SplitSealReq {
         expected_owner_token: u64,
         owner_token: u64,
     ) -> Self {
-        Self {
-            role: SplitSealRole::Local,
+        Self::new(
+            SplitSealRole::Local,
             table_id,
             start_pk,
             end_pk,
-            expected_owner_token: Some(expected_owner_token),
+            Some(expected_owner_token),
             owner_token,
-            op_id: 0,
-        }
+            0,
+        )
     }
 
-    /// Bind a conditional source acquisition to its controller operation.
     #[must_use]
     pub fn with_op_id(mut self, op_id: u64) -> Self {
         self.role = SplitSealRole::SourceAcquire;

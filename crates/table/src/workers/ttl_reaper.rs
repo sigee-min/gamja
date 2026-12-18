@@ -1,10 +1,9 @@
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
-        cdc_gate::CdcEmission,
         codec::{mark_row_expired, row_is_expired},
         hybrid::proj::{has_sparse_cleanup_tx, prune_expired_sparse_postings_tx},
-        projection::{ItemTransition, RowPreimage, apply_item_transition, load_row_preimage_tx},
+        projection::{RowPreimage, load_row_preimage_tx},
         store_io::scan_snapshot_range,
         tx_2pc::enforce_no_active_2pc_lock,
         write_tx::{TableWriteTx, is_write_op_limit_error},
@@ -206,19 +205,8 @@ impl<'a> TtlReaper<'a> {
         let Some(old) = load_expired_row_tx(tx, schema, ttl_k, key)? else {
             return Ok(false);
         };
-        apply_item_transition(
-            tx,
-            ItemTransition {
-                schema,
-                partition_id: self.engine.default_partition_id,
-                key,
-                old: &old,
-                new_item: None,
-                preencoded_raw: None,
-                timestamp_ms: now_ms,
-                cdc: CdcEmission::DemandGated,
-            },
-        )?;
+        self.engine
+            .stage_demand_gated_transition(tx, schema, key, &old, None, now_ms)?;
         Ok(true)
     }
 }
@@ -239,17 +227,14 @@ fn load_expired_row_tx(
         Err(err) => return Err(err),
     }
     let row = load_row_preimage_tx(tx, &row_key, schema.max_item_bytes())?;
-    if row.item.is_none() {
+    let Some(item) = row.item.as_ref() else {
         tx.delete(ttl_key)?;
         return Ok(None);
-    }
+    };
     // An index candidate is only a hint. Rebuild the exact deadline key
     // from the locked row so renewal or recreation cannot retire a live root.
     let attr = &schema.ttl.as_ref().ok_or(model::Error::NotFound)?.attr_name;
-    let current = crate::engine::projection::parse_ttl_secs(
-        row.item.as_ref().ok_or(model::Error::NotFound)?,
-        attr,
-    )?;
+    let current = crate::engine::projection::parse_ttl_secs(item, attr)?;
     if current
         .map(|ts| keys::ttl_key(schema.id, ts, key))
         .transpose()?
