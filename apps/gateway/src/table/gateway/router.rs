@@ -326,7 +326,19 @@ impl GatewayApp {
             .await;
             return match result {
                 Ok(reply) => Response::new(Full::new(Bytes::from(reply))),
-                Err(err) => DynamoErrorMapper::to_http_response(&err, req_id),
+                Err(err) => {
+                    if err.code == DynamoErrorCode::InternalServerError {
+                        model::log::warn(
+                            "gamja-gw-table",
+                            "stack table mutation failed",
+                            &[
+                                model::log::Field::str("request_id", req_id),
+                                model::log::Field::str("error", &err.message),
+                            ],
+                        );
+                    }
+                    DynamoErrorMapper::to_http_response(&err, req_id)
+                }
             };
         }
         let (caller_namespace, stream_caller_ns) = if is_stream_op(auth_meta.op) {
