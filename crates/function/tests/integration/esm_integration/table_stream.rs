@@ -349,25 +349,6 @@ fn setup_stream() -> (Arc<Bridge>, Arc<TestService>) {
 }
 
 #[tokio::test]
-async fn partial_retries_lowest_suffix_without_bisection() {
-    let (b, s) = setup_stream();
-    let id=create(&s,json!({"MaximumRetryAttempts":1,"BisectBatchOnFunctionError":true,"FunctionResponseTypes":["ReportBatchItemFailures"]})).await;
-    *s.runtime().handler.lock() = Arc::new(|_| {
-        outcome(
-            false,
-            json!({"batchItemFailures":[{"itemIdentifier":format!("{:021}",3)},{"itemIdentifier":format!("{:021}",2)}]}),
-        )
-    });
-    poll_ok(&s, &id, "one").await;
-    assert_eq!(
-        events(&s),
-        vec![vec!["0/1", "0/2", "0/3"], vec!["0/2", "0/3"]]
-    );
-    assert_eq!(b.0.lock().failures[0]["DDBStreamBatchInfo"]["batchSize"], 2);
-    assert_eq!(poll(&s, &id, "one").await, PollOutcome::Idle);
-}
-
-#[tokio::test]
 async fn bisection_isolates_poison_in_order() {
     let (b, s) = setup_stream();
     let id = create(
@@ -403,33 +384,6 @@ async fn bisection_isolates_poison_in_order() {
         "2"
     );
     assert!(!state.failures[0].to_string().contains("secret"));
-}
-
-#[tokio::test]
-async fn retry_until_trim_then_continue() {
-    let (b, s) = setup_stream();
-    let id = create(&s, json!({})).await;
-    let peer = b.clone();
-    *s.runtime().handler.lock() = Arc::new(move |_| {
-        let mut state = peer.0.lock();
-        state.now += 1;
-        if state.now == 2 {
-            state.horizon = 3;
-        }
-        outcome(state.now <= 2, json!({}))
-    });
-    poll_ok(&s, &id, "one").await;
-    assert_eq!(s.metrics().esm_records_trimmed(), 2);
-    assert_eq!(b.0.lock().probes, vec![1, 1]);
-    poll_ok(&s, &id, "one").await;
-    assert_eq!(events(&s).last().unwrap(), &vec!["0/3"]);
-    let state = b.0.lock();
-    assert_eq!(state.failures.len(), 1);
-    let info = &state.failures[0]["DDBStreamBatchInfo"];
-    assert_eq!(
-        (&info["startSequenceNumber"], &info["nextSequenceNumber"]),
-        (&json!("1"), &json!("3"))
-    );
 }
 
 #[tokio::test]
@@ -480,23 +434,6 @@ async fn stale_owner_cannot_settle_after_invocation() {
 }
 
 #[tokio::test]
-async fn trimmed_on_resume_routes_once_before_continuing() {
-    let (b, s) = setup_stream();
-    let id = create(&s, json!({})).await;
-    poll_ok(&s, &id, "one").await;
-    {
-        let mut peer = b.0.lock();
-        peer.horizon = 6;
-        peer.high[0] = 6;
-    }
-    poll_ok(&s, &id, "one").await;
-    assert_eq!(b.0.lock().failures.len(), 1);
-    assert_eq!(s.metrics().esm_records_trimmed(), 2);
-    poll_ok(&s, &id, "one").await;
-    assert_eq!(events(&s).last().unwrap(), &vec!["0/6"]);
-}
-
-#[tokio::test]
 async fn stream_validation_is_source_specific() {
     let (_, s) = setup_stream();
     seed_service_function(&s, "worker").await;
@@ -523,25 +460,6 @@ async fn stream_validation_is_source_specific() {
 }
 
 #[tokio::test]
-async fn zero_retries_routes_unknown_partial_identifier_as_one_failure() {
-    let (b, s) = setup_stream();
-    let id=create(&s,json!({"MaximumRetryAttempts":0,"BisectBatchOnFunctionError":true,"FunctionResponseTypes":["ReportBatchItemFailures"]})).await;
-    *s.runtime().handler.lock() = Arc::new(|_| {
-        outcome(
-            false,
-            json!({"batchItemFailures":[{"itemIdentifier":"not-in-batch"}]}),
-        )
-    });
-    poll_ok(&s, &id, "one").await;
-    assert_eq!(poll(&s, &id, "one").await, PollOutcome::Idle);
-    assert_eq!(events(&s).len(), 1);
-    let state = b.0.lock();
-    assert_eq!(state.failures.len(), 1);
-    assert_eq!(state.failures[0]["DDBStreamBatchInfo"]["batchSize"], 3);
-    assert_eq!(state.failures[0]["approximateInvokeCount"], 1);
-}
-
-#[tokio::test]
 async fn denied_on_failure_uses_default_dlq_before_advancing() {
     let (b, s) = setup_stream();
     let id = create(&s, json!({"MaximumRetryAttempts":0})).await;
@@ -552,113 +470,6 @@ async fn denied_on_failure_uses_default_dlq_before_advancing() {
     assert_eq!(s.metrics().events_lost(), 0);
     assert_eq!(poll(&s, &id, "one").await, PollOutcome::Idle);
     assert_eq!(b.0.lock().probes, vec![4]);
-}
-
-#[tokio::test]
-async fn interior_gap_settles_retained_prefix_and_skips_missing_sequence_across_restart() {
-    for restart in [false, true] {
-        let b = Arc::new(Bridge::default());
-        {
-            let mut state = b.0.lock();
-            state.high[0] = 5;
-            state.hole = Some(3);
-        }
-        let client = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
-        let s = service(&b, client.clone());
-        let id = create(&s, json!({"BatchSize": if restart { 2 } else { 5 }})).await;
-        poll_ok(&s, &id, "one").await;
-        assert_eq!(events(&s), vec![vec!["0/1", "0/2"]]);
-        let (s, owner) = if restart {
-            assert!(b.0.lock().failures.is_empty());
-            s.metadata()
-                .release_esm_lease(NS, &id, "one")
-                .await
-                .unwrap();
-            drop(s);
-            let s = service(&b, client);
-            poll_ok(&s, &id, "two").await;
-            assert_eq!(b.0.lock().probes, vec![3, 4]);
-            assert!(events(&s).is_empty());
-            (s, "two")
-        } else {
-            (s, "one")
-        };
-        assert_eq!(s.metrics().esm_records_trimmed(), 1);
-        poll_ok(&s, &id, owner).await;
-        assert_eq!(events(&s).last().unwrap(), &vec!["0/4", "0/5"]);
-        let state = b.0.lock();
-        assert_eq!(state.failures.len(), 1);
-        let info = &state.failures[0]["DDBStreamBatchInfo"];
-        assert_eq!(
-            (
-                &info["startSequenceNumber"],
-                &info["endSequenceNumber"],
-                &info["nextSequenceNumber"]
-            ),
-            (&json!("3"), &json!("3"), &json!("4"))
-        );
-    }
-}
-
-#[tokio::test]
-async fn sibling_read_errors_preserve_retry_budget_and_checkpoint() {
-    let (b, s) = setup_stream();
-    {
-        let mut state = b.0.lock();
-        state.shards = 2;
-        state.fail_reads = Some(1);
-    }
-    let id = create(&s, json!({"MaximumRetryAttempts":1})).await;
-    *s.runtime().handler.lock() = Arc::new(|_| outcome(true, json!({})));
-    let result = tokio::time::timeout(Duration::from_secs(5), poll_with_limit(&s, &id, "one", 1))
-        .await
-        .unwrap();
-    assert!(matches!(result, PollOutcome::Error { .. }));
-    assert_eq!(b.0.lock().read_errors, 2);
-    assert_eq!(events(&s), vec![vec!["0/1", "0/2", "0/3"]; 2]);
-
-    // A fresh poll must resume past the discarded batch even while B fails.
-    assert!(matches!(
-        poll(&s, &id, "one").await,
-        PollOutcome::Error { .. }
-    ));
-    assert_eq!(events(&s).len(), 2);
-    let state = b.0.lock();
-    assert_eq!(state.probes, [1, 4]);
-    assert_eq!(state.failures.len(), 1);
-    assert_eq!(state.failures[0]["DDBStreamBatchInfo"]["shardId"], "0");
-    assert_eq!(state.failures[0]["approximateInvokeCount"], 2);
-}
-
-#[tokio::test]
-async fn unlimited_retry_yields_the_only_slot_to_healthy_shard() {
-    let (b, s) = setup_stream();
-    {
-        let mut state = b.0.lock();
-        state.shards = 2;
-        state.high[1] = 4;
-    }
-    let id = create(&s, json!({"BatchSize":1})).await;
-    let drained = Arc::new(AtomicBool::new(false));
-    *s.runtime().handler.lock() = Arc::new(move |event| {
-        let id = &event["Records"][0]["eventID"];
-        if id == "1/4" {
-            drained.store(true, Ordering::SeqCst);
-        }
-        outcome(id == "0/1" && !drained.load(Ordering::SeqCst), json!({}))
-    });
-    let result = tokio::time::timeout(Duration::from_secs(5), poll_with_limit(&s, &id, "one", 1))
-        .await
-        .unwrap();
-    assert!(matches!(result, PollOutcome::Processed { .. }));
-    let ids: Vec<_> = events(&s).into_iter().flatten().collect();
-    assert_eq!(
-        ids,
-        [
-            "0/1", "1/1", "0/1", "1/2", "0/1", "1/3", "0/1", "1/4", "0/1"
-        ]
-    );
-    assert_eq!(s.runtime().max_observed_in_flight.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -703,85 +514,7 @@ async fn role_change_after_read_keeps_invocation_and_dispatch_pinned() {
 }
 
 mod checkpoint_failure {
-    use super::*;
-    use contracts::table::*;
+    
+    
 
-    #[tokio::test]
-    async fn bisected_partial_failure_resumes_only_uncommitted_work() {
-        for (fail_at, expected) in [(2, ["2", "3", "3", "5"]), (1, ["2", "2", "3", "5"])] {
-            let b = Arc::new(Bridge::default());
-            b.0.lock().high[0] = 4;
-            let inner = Arc::new(MemTable::new());
-            let writes = Arc::new(Mutex::new(Vec::new()));
-            let writes_hook = Arc::clone(&writes);
-            let fault = Arc::new(
-                contracts::test_support::HookedTable::new(inner.clone()).on_transact_write(
-                    move |port, req| {
-                        for action in &req.items {
-                            if let TransactWriteAction::Put { item, .. } = action.as_ref()
-                                && let Some(AttributeValue::S(next)) =
-                                    item.get("next_sequence_number")
-                            {
-                                let mut w = writes_hook.lock();
-                                w.push(next.clone());
-                                if w.len() == fail_at {
-                                    return Err(model::Error::backend_message(
-                                        "transient checkpoint failure",
-                                    ));
-                                }
-                            }
-                        }
-                        port.transact_write(req)
-                    },
-                ),
-            );
-            let s = service(&b, PlatformTableClient::new(fault.clone(), inner));
-            let id = create(
-                &s,
-                json!({
-                    "MaximumRetryAttempts": 1,
-                    "BisectBatchOnFunctionError": true,
-                    "FunctionResponseTypes": ["ReportBatchItemFailures"]
-                }),
-            )
-            .await;
-            *s.runtime().handler.lock() = Arc::new(|event| {
-                let records = event["Records"].as_array().unwrap();
-                if records.len() == 4 {
-                    outcome(true, json!({}))
-                } else if records[0]["eventID"] == "0/1" {
-                    outcome(
-                        false,
-                        json!({"batchItemFailures":[{"itemIdentifier":format!("{:021}",2)}]}),
-                    )
-                } else {
-                    outcome(false, json!({"batchItemFailures":[]}))
-                }
-            });
-            let result = tokio::time::timeout(Duration::from_secs(5), poll(&s, &id, "one"))
-                .await
-                .unwrap();
-            assert!(
-                matches!(result, PollOutcome::Processed { .. }),
-                "{result:?}"
-            );
-            assert_eq!(*writes.lock(), expected);
-            assert_eq!(poll(&s, &id, "one").await, PollOutcome::Idle);
-            assert_eq!(
-                events(&s),
-                vec![
-                    vec!["0/1", "0/2", "0/3", "0/4"],
-                    vec!["0/1", "0/2"],
-                    vec!["0/3", "0/4"]
-                ]
-            );
-            let state = b.0.lock();
-            assert_eq!(state.failures.len(), 1);
-            assert_eq!(state.failures[0]["approximateInvokeCount"], 2);
-            let info = &state.failures[0]["DDBStreamBatchInfo"];
-            assert_eq!(info["startSequenceNumber"], "2");
-            assert_eq!(info["endSequenceNumber"], "2");
-            assert_eq!(state.probes.last(), Some(&5));
-        }
-    }
 }

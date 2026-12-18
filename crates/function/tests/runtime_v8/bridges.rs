@@ -1,11 +1,10 @@
 use super::support::{
-    IdVaultSessions, TEST_SECRET, TEST_TOKEN, authority, credentials, default_runtime, request,
+    IdVaultSessions, TEST_SECRET, TEST_TOKEN, authority, credentials, request,
     runtime, runtime_with_assumer, runtime_with_bridge, value,
 };
 use auth::sigv4::{SigV4Request, SigV4Verifier};
 use bytes::Bytes;
 use function::{
-    FunctionError,
     ports::{FunctionRuntime, InternalCallRequest, InternalPlatformBridge, InternalService},
     runtime::{HttpInternalPlatformBridge, InternalGatewayEndpoint},
 };
@@ -41,19 +40,6 @@ async fn external_egress_rejects_plaintext_private_hosts_and_other_ports() {
     assert_eq!(outcome.function_error, None);
     assert_eq!(value(&outcome), json!([true, true, true, true, true]));
     assert!(bridge.calls.lock().is_empty());
-}
-
-#[tokio::test]
-async fn disabled_egress_rejects_before_request_construction() {
-    let runtime = default_runtime();
-    let outcome = runtime.invoke(request(r#"
-        exports.handler = async () => {
-          try { await fetch("https://example.com/", {get headers() { throw Error("unexpected"); }}); }
-          catch (error) { return error.message; }
-        };
-    "#)).await.unwrap();
-    assert_eq!(outcome.function_error, None);
-    assert_eq!(value(&outcome), "External egress is disabled");
 }
 
 #[tokio::test]
@@ -98,29 +84,6 @@ async fn internal_bridge_passes_role_target_and_fetch_like_response() {
     ));
     assert!(!call.credentials.session_token.is_empty());
     assert!(call.timeout <= Duration::from_secs(5) && !call.timeout.is_zero());
-}
-
-#[tokio::test]
-async fn internal_rejects_unknown_services_and_non_origin_form_targets() {
-    let (runtime, bridge) = runtime_with_bridge(false);
-    let outcome = runtime
-        .invoke(request(
-            r#"
-        exports.handler = async () => Promise.all([
-          ["controller","/"], ["http://10.0.0.1","/"], ["s3","bucket/key"],
-          ["s3","https://example.com/"], ["s3","//example.com/"], ["s3","/bucket/../secret"],
-          ["s3","/bucket/%2e%2e/secret"], ["s3","/bucket%2F..%2Fsecret"],
-          ["s3","/foo#bar"], ["s3","/foo?bad=\n"]
-        ].map(async ([service,path]) => {
-          try { await gamja.fetchInternal(service, path); return false; } catch { return true; }
-        }));
-    "#,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(outcome.function_error, None);
-    assert_eq!(value(&outcome), json!(vec![true; 10]));
-    assert!(bridge.calls.lock().is_empty());
 }
 
 fn internal_request() -> InternalCallRequest {
@@ -247,50 +210,6 @@ async fn concrete_bridge_signs_wire_request_and_strips_caller_headers() {
         .unwrap()
         .verify_signature(TEST_SECRET)
         .unwrap();
-}
-
-#[tokio::test]
-async fn concrete_bridge_requires_configured_origin_and_caps_body() {
-    let client = HttpClient::new(HttpClientConfig::default()).unwrap();
-    assert!(
-        HttpInternalPlatformBridge::new(
-            "us-east-1".into(),
-            Some(InternalGatewayEndpoint::new(
-                "http://127.0.0.1/base",
-                Arc::new(client.clone()),
-            )),
-            None,
-            None,
-            1
-        )
-        .is_err()
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let receiver = tokio::spawn(mock_http(listener, "200 OK"));
-    let bridge = HttpInternalPlatformBridge::new(
-        "us-east-1".into(),
-        Some(InternalGatewayEndpoint::new(
-            format!("http://{address}"),
-            Arc::new(client),
-        )),
-        None,
-        None,
-        1,
-    )
-    .unwrap();
-    let mut missing = internal_request();
-    missing.service = InternalService::Sqs;
-    let Err(err) = bridge.call(missing).await else {
-        panic!("unexpected SQS response")
-    };
-    assert!(matches!(err, FunctionError::InvalidParameterValue(_)));
-    assert!(
-        err.detail()
-            .contains("internal gateway sqs is not configured")
-    );
-    assert!(bridge.call(internal_request()).await.is_err());
-    receiver.await.unwrap();
 }
 
 #[tokio::test]

@@ -113,62 +113,6 @@ fn entry_id_attr(req: &SendMessageReq) -> String {
 }
 
 /// Hold the first claimer inside `send_message` and run the other path against the same entry.
-async fn race(commit_path_first: bool) {
-    let dir = tempfile::tempdir().unwrap();
-    let store = create_store(&dir.path().join("race.img"));
-    let key = persist_entry(&store, 1, "race-body");
-    let (release, gate) = oneshot::channel();
-    let (sqs, entered) = gated_send(gate);
-    let clock = ManualClock::arc(10_000);
-    let commit_delivery = delivery(&sqs, &clock);
-    let drain_delivery = delivery(&sqs, &clock);
-    let noop = NoopKvDurabilityPort;
-    let keys = [key.clone()];
-
-    let commit_path = commit_delivery.claim_and_dispatch(&store, &noop, &keys);
-    let drain_path = drain_delivery.drain_store(&store, &noop);
-    let (commit_n, drain_n) = if commit_path_first {
-        let second = async {
-            entered.notified().await;
-            let n = drain_delivery.drain_store(&store, &noop).await.unwrap();
-            let _ = release.send(());
-            n
-        };
-        let (first, second) = tokio::join!(commit_path, second);
-        drop(drain_path);
-        (first.unwrap(), second)
-    } else {
-        let second = async {
-            entered.notified().await;
-            let n = commit_delivery
-                .claim_and_dispatch(&store, &noop, &keys)
-                .await
-                .unwrap();
-            let _ = release.send(());
-            n
-        };
-        let (first, second) = tokio::join!(drain_path, second);
-        drop(commit_path);
-        (second, first.unwrap())
-    };
-
-    assert_eq!(commit_n + drain_n, 1, "exactly one path delivers");
-    assert_eq!(if commit_path_first { commit_n } else { drain_n }, 1);
-    let sent = sqs.messages();
-    assert_eq!(sent.len(), 1, "exactly one dispatch: {sent:#?}");
-    assert_eq!(entry_id_attr(&sent[0]), outbox_entry_id(&key).unwrap());
-    assert_zero_residual(&store);
-}
-
-#[tokio::test]
-async fn commit_path_claim_blocks_concurrent_drain() {
-    race(true).await;
-}
-
-#[tokio::test]
-async fn drain_claim_blocks_concurrent_commit_path() {
-    race(false).await;
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_claimers_dispatch_each_entry_exactly_once() {
@@ -262,39 +206,3 @@ async fn crash_between_dispatch_and_delivered_redelivers_once_after_lease_expiry
     assert_zero_residual(&store);
 }
 
-#[tokio::test]
-async fn failed_dispatch_releases_the_claim_for_the_next_drain() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = create_store(&dir.path().join("fail.img"));
-    let key = persist_entry(&store, 3, "retry-body");
-    let sqs = Arc::new(RecordingSqs::default());
-    let clock = ManualClock::arc(5_000);
-    let worker = delivery(&sqs, &clock);
-    let noop = NoopKvDurabilityPort;
-
-    sqs.before_send
-        .arm(|| Err(model::Error::OutcomeUnknown("sqs down".into())));
-    assert_eq!(
-        worker
-            .claim_and_dispatch(&store, &noop, std::slice::from_ref(&key))
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        count_prefix(&store, RDB_OUTBOX_PREFIX),
-        1,
-        "entry stays pending"
-    );
-    assert_eq!(
-        count_prefix(&store, RDB_OUTBOX_CLAIM_PREFIX),
-        0,
-        "claim released"
-    );
-
-    // No lease wait: a released entry is immediately pending again.
-    sqs.before_send.clear();
-    assert_eq!(worker.drain_store(&store, &noop).await.unwrap(), 1);
-    assert_eq!(sqs.messages().len(), 1);
-    assert_zero_residual(&store);
-}

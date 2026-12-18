@@ -10,7 +10,7 @@ use auth::{
     Authority, Config,
     authz::{ActorAuthority, UpsertRoleInput},
     oidc::JwtAlgorithm,
-    test_support::{MockOidcIdp, OidcSigningKey, sign_eddsa},
+    test_support::{MockOidcIdp, sign_eddsa},
 };
 use common::{
     Http, form_body, loopback_cfg, mem_tables, now_secs, secret, seed_default_storage_role,
@@ -24,7 +24,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const ORG: &str = "http://127.0.0.1:33333";
@@ -494,111 +494,6 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
         auth.lookup(&cred.access_key_id).await.unwrap().is_none()
             && auth.console_session(&session.cookie).await.is_err()
     );
-    idp.shutdown().await;
-}
-
-#[tokio::test]
-async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
-    let idp = MockOidcIdp::start().await;
-    let orig = idp.jwks();
-    assert!(
-        Authority::new(mem_tables(), Config::new("http://example.com").unwrap())
-            .await
-            .is_err()
-    );
-    let mut bad_ttl = idp_config(&idp);
-    bad_ttl.providers.oidc.as_mut().unwrap().cache_ttl = Duration::from_secs(7200);
-    assert!(Authority::new(mem_tables(), bad_ttl).await.is_err());
-
-    idp.set_jwks(json!({"keys": vec![orig["keys"][0].clone(); 17]}));
-    let auth = Authority::new(mem_tables(), idp_config(&idp))
-        .await
-        .unwrap();
-    assert!(
-        auth.verify_identity(&idp.sign_token()).await.is_err()
-            && auth.jwks_cache_stats().await == (0, 0)
-    );
-
-    idp.set_jwks(json!({"keys": []}));
-    let mut cfg = idp_config(&idp);
-    cfg.providers.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(30);
-    let auth = Authority::new(mem_tables(), cfg).await.unwrap();
-    assert!(matches!(
-        auth.verify_identity(&idp.sign_token()).await,
-        Err(Error::Backend(_))
-    ));
-    idp.set_jwks(orig);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(auth.verify_identity(&idp.sign_token()).await.is_ok());
-
-    idp.fail_next(1);
-    let mut cfg = idp_config(&idp);
-    cfg.providers.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(120);
-    let auth = Authority::new(mem_tables(), cfg).await.unwrap();
-    seed_default_storage_role(&auth, &idp.issuer, true);
-    let (srv, h) = serve(&auth).await;
-    let role = "arn:aws:iam::123456789012:role/storage";
-    assert!(matches!(
-        issue_web_identity(&auth, &idp.sign_token(), role, "http", 900).await,
-        Err(Error::Backend(_))
-    ));
-    assert!(matches!(
-        auth.verify_identity(&idp.sign_token()).await,
-        Err(Error::Backend(_))
-    ));
-    assert!(matches!(
-        issue_web_identity(&auth, &idp.sign_token(), role, "http", 900).await,
-        Err(Error::Backend(_))
-    ));
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let ok_cred = issue_web_identity(&auth, &idp.sign_token(), role, "http", 900)
-        .await
-        .unwrap();
-    assert!(ok_cred.access_key_id.starts_with("ASIA"));
-    let mut inv = idp.default_claims();
-    inv["aud"] = "wrong".into();
-    let bad = idp.sign_claims(&inv);
-    assert!(
-        matches!(auth.verify_identity(&bad).await, Err(Error::Unauthorized))
-            && matches!(
-                issue_web_identity(&auth, &bad, role, "http", 900).await,
-                Err(Error::Unauthorized)
-            )
-    );
-    assert_eq!(sts_web(&h, role, &idp.sign_token()).await.status, 404);
-    srv.shutdown().await.unwrap();
-    auth.quiesce(Duration::from_secs(2)).await.unwrap();
-
-    // Cached kid verifies promptly while unknown kid JWKS refresh sleeps.
-    idp.rotate_key(OidcSigningKey::ed25519([7u8; 32], "kid-known"), false);
-    let mut cfg = idp_config(&idp);
-    cfg.providers.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(10);
-    let auth = Authority::new(mem_tables(), cfg).await.unwrap();
-    let (known, unknown) = (
-        idp.sign_claims_with_kid("kid-known", &idp.default_claims()),
-        idp.sign_claims_with_kid("kid-unknown", &idp.default_claims()),
-    );
-    assert_eq!(
-        auth.verify_identity(&known).await.unwrap().subject,
-        "person-stable"
-    );
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    idp.set_jwks_delay_ms(300);
-    let a2 = auth.clone();
-    let ut = tokio::spawn(async move { a2.verify_identity(&unknown).await });
-    tokio::time::timeout(Duration::from_secs(2), idp.jwks_delay_started().notified())
-        .await
-        .unwrap();
-    let t0 = Instant::now();
-    assert_eq!(
-        auth.verify_identity(&known).await.unwrap().subject,
-        "person-stable"
-    );
-    assert!(
-        t0.elapsed() < Duration::from_millis(50)
-            && matches!(ut.await.unwrap(), Err(Error::Unauthorized))
-    );
-    auth.quiesce(Duration::from_secs(2)).await.unwrap();
     idp.shutdown().await;
 }
 

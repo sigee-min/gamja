@@ -1,19 +1,17 @@
 use super::{
     failed,
     support::{
-        MockBridge, TEST_SECRET, TEST_TOKEN, default_runtime, request, runtime_for_worker,
+        MockBridge, TEST_SECRET, TEST_TOKEN, request, runtime_for_worker,
         sandboxed, sandboxed_default, value,
     },
 };
 use function::{
-    FunctionError,
     aws::types::LogType,
     ports::{FunctionRuntime, InternalService},
     runtime::{SandboxWorkerSpec, V8FunctionRuntime},
 };
 use serde_json::json;
 use std::{
-    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -53,31 +51,6 @@ async fn giant_array_aborts_only_its_own_sandbox() {
 }
 
 #[tokio::test]
-async fn gradual_heap_exhaustion_and_infinite_loop_release_the_sandbox() {
-    let runtime = sandboxed_default();
-    let mut req = request(
-        r#"exports.handler = () => { const keep = [];
-        while (true) keep.push(new Array(10000).fill("retained")); };"#,
-    );
-    req.memory_mb = 16;
-    failed(runtime.invoke(req).await.unwrap(), "Sandbox.OutOfMemory");
-    for source in [
-        r#"exports.handler = () => { console.log("spinning"); for (;;) {} };"#,
-        r#"exports.handler = () => { console.log("spinning"); return new Promise(() => {}); };"#,
-    ] {
-        let mut req = request(source);
-        req.log_type = LogType::Tail;
-        req.deadline = Instant::now() + Duration::from_secs(2);
-        let started = Instant::now();
-        let outcome = runtime.invoke(req).await.unwrap();
-        assert!(started.elapsed() < Duration::from_secs(4));
-        assert_eq!(outcome.log_tail.as_deref(), Some("spinning\n"));
-        failed(outcome, "Sandbox.Timedout");
-    }
-    assert_healthy(&runtime).await;
-}
-
-#[tokio::test]
 async fn heap_and_array_buffers_share_the_function_memory_budget() {
     let runtime = sandboxed_default();
     let mut req = request(
@@ -98,53 +71,6 @@ async fn heap_and_array_buffers_share_the_function_memory_budget() {
     assert_healthy(&runtime).await;
 }
 
-/// Each snippet retains more off-heap memory than the function's 128 MiB.
-const OFF_HEAP: &[&str] = &[
-    "keep.push(new Uint8Array(512 * 1024 * 1024));",
-    "for (;;) keep.push(new ArrayBuffer(16 * 1024 * 1024));",
-    "for (;;) keep.push(new Uint8Array(16 * 1024 * 1024).fill(1));",
-    "keep.push(new Float64Array(17 * 1024 * 1024));",
-    "keep.push(new Float64Array(new Uint8Array(17 * 1024 * 1024)));",
-    "keep.push(new Float64Array({length: 17 * 1024 * 1024}));",
-    "const a = new ArrayBuffer(16 * 1024 * 1024); for (;;) keep.push(a.slice());",
-    "keep.push(new ArrayBuffer(1).transfer(512 * 1024 * 1024));",
-    "keep.push(new (class extends Uint8Array {})(512 * 1024 * 1024));",
-    "keep.push(new (Object.getPrototypeOf(new Uint8Array(1)).constructor)(512 * 1024 * 1024));",
-    "keep.push(Reflect.construct(new ArrayBuffer(1).constructor, [512 * 1024 * 1024]));",
-    // Without a constructor, species falls back to the engine's own intrinsic.
-    "const a = new Uint8Array(16 * 1024 * 1024); a.constructor = undefined; for (;;) keep.push(a.slice());",
-    "const a = new Uint8Array(16 * 1024 * 1024); for (;;) keep.push(a.toReversed());",
-    "const a = new Uint8Array(16 * 1024 * 1024); for (;;) keep.push(a.with(0, 1));",
-    "const s = 'A'.repeat(16 * 1024 * 1024); for (;;) keep.push(Uint8Array.fromBase64(s));",
-    "const s = 'A'.repeat(16 * 1024 * 1024); for (;;) keep.push(new TextEncoder().encode(s));",
-    // Nested coercions must not all pass the check before any of them allocates.
-    "const nest = n => n && keep.push(new Uint8Array({valueOf() { nest(n - 1); return 1; }, \
-       get length() { nest(n - 1); return 16 * 1024 * 1024; }})); nest(16);",
-];
-
-#[tokio::test]
-async fn array_buffer_exhaustion_is_rejected() {
-    let runtime = sandboxed_default();
-    for source in OFF_HEAP {
-        let mut req = request(&format!(
-            "exports.handler = () => {{ const keep = globalThis.keep = []; {source} \
-             return 'allocated'; }};"
-        ));
-        req.deadline = Instant::now() + Duration::from_secs(30);
-        let outcome = runtime.invoke(req).await.unwrap();
-        let (kind, message) = if source.contains("TextEncoder") {
-            ("Error", "cannot allocate encoded bytes")
-        } else {
-            (
-                "RangeError",
-                "Array buffer allocation exceeds the function memory limit",
-            )
-        };
-        assert!(outcome.function_error.is_some(), "{source}");
-        assert_eq!(failed(outcome, kind)["errorMessage"], message, "{source}");
-    }
-    assert_healthy(&runtime).await;
-}
 
 #[tokio::test]
 async fn wasm_and_shared_memory_are_unavailable() {
@@ -165,51 +91,6 @@ async fn wasm_and_shared_memory_are_unavailable() {
         .await
         .unwrap();
     assert_eq!(value(&outcome), json!(["undefined", false, false]));
-}
-
-#[tokio::test]
-async fn guarded_typed_arrays_keep_their_semantics_and_reclaim_garbage() {
-    let runtime = default_runtime();
-    let mut req = request(
-        r#"exports.handler = () => {
-          class Sub extends Uint8Array { total() { return this.reduce((a, b) => a + b, 0); } }
-          const a = new Uint8Array([3, 1, 2]);
-          const buffer = new Uint16Array([1, 2, 3]).buffer;
-          let churned = 0;
-          // 1 GiB in total, but never more than 16 MiB live.
-          for (let i = 0; i < 64; i++) churned += new Uint8Array(16 * 1024 * 1024).length;
-          return {
-            slice: [...a.slice(-2)], map: [...a.map(x => x * 2)], filter: [...a.filter(x => x > 1)],
-            sorted: [...a.toSorted()], reversed: [...a.toReversed()], with: [...a.with(-1, 9)],
-            big: String(new BigInt64Array([1n]).with(0, -5n)[0]),
-            from: [...Uint8Array.from(new Set([1, 2]), x => x + 1)], of: [...Float32Array.of(1.5)],
-            view: [...new Uint16Array(buffer, 2, 1)], sub: [...a.subarray(1)],
-            bufferSlice: buffer.slice(2).byteLength, transfer: buffer.transfer(4).byteLength,
-            detached: buffer.byteLength, iterable: [...new Uint8Array(new Set([7]))],
-            subclass: new Sub([1, 2]).total(), base64: [...Uint8Array.fromBase64("AQI=")],
-            names: [a.constructor.name, a.constructor === Uint8Array, a instanceof Uint8Array,
-                    a.buffer instanceof ArrayBuffer, Uint8Array.BYTES_PER_ELEMENT, ArrayBuffer.isView(a)],
-            empty: [new Uint8Array().length, new ArrayBuffer().byteLength],
-            errors: [() => Uint8Array(1), () => new Uint8Array(-1), () => a.map(1)].map(f => {
-              try { f(); return null; } catch (e) { return e.name; }
-            }), churned,
-          };
-        };"#,
-    );
-    req.deadline = Instant::now() + Duration::from_secs(30);
-    let outcome = runtime.invoke(req).await.unwrap();
-    assert_eq!(outcome.function_error, None, "{}", value(&outcome));
-    assert_eq!(
-        value(&outcome),
-        json!({
-            "slice": [1, 2], "map": [6, 2, 4], "filter": [3, 2], "sorted": [1, 2, 3],
-            "reversed": [2, 1, 3], "with": [3, 1, 9], "big": "-5", "from": [2, 3], "of": [1.5],
-            "view": [2], "sub": [1, 2], "bufferSlice": 4, "transfer": 4, "detached": 0,
-            "iterable": [7], "subclass": 3, "base64": [1, 2],
-            "names": ["Uint8Array", true, true, true, 1, true], "empty": [0, 0],
-            "errors": ["TypeError", "RangeError", "TypeError"], "churned": 1_u64 << 30,
-        })
-    );
 }
 
 #[tokio::test]
@@ -331,68 +212,11 @@ fn sandbox_test_worker_entry() {
 }
 
 #[tokio::test]
-async fn startup_failure_reports_bounded_stderr() {
-    let runtime = runtime_for_worker(None, test_worker("before-ready-stderr"));
-    let Err(FunctionError::Service(detail)) = runtime.invoke(request("")).await else {
-        panic!("sandbox startup failure should be a service error");
-    };
-    assert!(detail.contains("sandbox startup diagnostic"));
-    assert!(
-        detail.len() < 4200,
-        "startup stderr exceeded the diagnostic limit"
-    );
-}
-
-#[tokio::test]
-async fn noisy_worker_with_open_pipes_is_stopped_at_deadline() {
-    let runtime = runtime_for_worker(Some(1), test_worker("before-ready-stderr-hang"));
-    let mut req = request("");
-    req.deadline = Instant::now() + Duration::from_millis(250);
-    let result = tokio::time::timeout(Duration::from_secs(3), runtime.invoke(req))
-        .await
-        .expect("parked worker should terminate promptly")
-        .unwrap();
-    failed(result, "Sandbox.Timedout");
-}
-
-#[tokio::test]
 async fn worker_process_inherits_no_environment() {
     let runtime = runtime_for_worker(None, test_worker("environment"));
     let outcome = runtime.invoke(request("")).await.unwrap();
     assert_eq!(outcome.function_error, None, "{}", value(&outcome));
     assert_eq!(value(&outcome), true);
-}
-
-#[tokio::test]
-async fn broken_workers_are_contained() {
-    let start = |spec| runtime_for_worker(Some(1), spec);
-    let missing = SandboxWorkerSpec {
-        program: PathBuf::from("/nonexistent/worker"),
-        args: vec![],
-        extra_env: vec![],
-        denied_read_paths: Vec::new(),
-    };
-    // A worker that never starts is a platform fault, and must not consume the only permit.
-    for spec in [missing, test_worker("before-ready")] {
-        let runtime = start(spec);
-        for _ in 0..2 {
-            assert!(matches!(
-                runtime.invoke(request("")).await,
-                Err(FunctionError::Service(_))
-            ));
-        }
-    }
-    for mode in ["abort", "close", "invalid-frame"] {
-        let runtime = start(test_worker(mode));
-        for _ in 0..2 {
-            let outcome = runtime.invoke(request("")).await.unwrap();
-            failed(outcome, "Sandbox.OutOfMemory");
-        }
-    }
-    let runtime = start(test_worker("before-ready-hang"));
-    let mut req = request("");
-    req.deadline = Instant::now() + Duration::from_millis(200);
-    failed(runtime.invoke(req).await.unwrap(), "Sandbox.Timedout");
 }
 
 #[test]

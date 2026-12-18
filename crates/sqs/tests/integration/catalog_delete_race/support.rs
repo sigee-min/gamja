@@ -156,11 +156,6 @@ impl BarrierTablePort {
         })
     }
 
-    pub(crate) fn pause_before_delete(&self) -> (Arc<Barrier>, Arc<Barrier>) {
-        let pair = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
-        *self.before_delete.lock() = Some(pair.clone());
-        pair
-    }
 
     pub(crate) fn arm_after_get_pause(&self) -> (Arc<Barrier>, Arc<Barrier>) {
         self.pause_after_reads(0)

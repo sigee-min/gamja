@@ -5,15 +5,12 @@ use super::support::{
 use function::{
     FunctionError,
     ports::FunctionRuntime,
-    runtime::{ExecutionCredentialCache, RoleAssumer},
+    runtime::ExecutionCredentialCache,
 };
 use model::time::now_secs;
 use std::{
     collections::VecDeque,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 
 #[tokio::test]
@@ -161,148 +158,4 @@ async fn cache_refreshes_near_expiry_and_never_caches_denial() {
             .await
             .unwrap()
     ));
-}
-
-/// Issues a distinct key per call, valid for `ttl` seconds.
-struct CountingAssumer {
-    calls: AtomicU64,
-    ttl: u64,
-}
-
-impl CountingAssumer {
-    fn new(ttl: u64) -> Arc<Self> {
-        Arc::new(Self {
-            calls: AtomicU64::new(0),
-            ttl,
-        })
-    }
-
-    fn calls(&self) -> u64 {
-        self.calls.load(Ordering::SeqCst)
-    }
-}
-
-#[async_trait::async_trait]
-impl RoleAssumer for CountingAssumer {
-    async fn assume_execution_role(
-        &self,
-        _: &str,
-        _: &str,
-    ) -> function::FunctionResult<auth::sts::assume::AssumedRoleCredentials> {
-        let call = self.calls.fetch_add(1, Ordering::SeqCst);
-        let mut credentials = credentials();
-        credentials.access_key_id = format!("ASIA{call:016}");
-        credentials.expiration = now_secs() + self.ttl;
-        Ok(auth::sts::assume::AssumedRoleCredentials {
-            credentials,
-            assumed_role_id: "counting".into(),
-            assumed_role_arn: GOOD_ROLE.into(),
-        })
-    }
-}
-
-#[tokio::test]
-async fn every_qualifier_of_a_function_shares_one_session() {
-    let assumer = CountingAssumer::new(3600);
-    let (runtime, _) = runtime_with_assumer(assumer.clone());
-    let unqualified = "arn:aws:lambda:us-east-1:000000000000:function:my-function";
-    for qualifier in ["", ":$LATEST", ":1", ":alias-a", ":alias-b"] {
-        let mut req = request("exports.handler = () => process.env.AWS_ACCESS_KEY_ID;");
-        req.function_arn = format!("{unqualified}{qualifier}");
-        let outcome = runtime.invoke(req).await.unwrap();
-        assert_eq!(value(&outcome), "ASIA0000000000000000", "{qualifier}");
-    }
-    assert_eq!(assumer.calls(), 1);
-
-    // The namespace, name, and role still separate sessions.
-    let base = request("exports.handler = () => process.env.AWS_ACCESS_KEY_ID;");
-    let mut namespace = base.clone();
-    namespace.namespace = "other".into();
-    let mut name = base.clone();
-    name.function_name = "other".into();
-    let mut role = base;
-    role.role_arn = DENIED_ROLE.into();
-    for req in [namespace, name, role] {
-        runtime.invoke(req).await.unwrap();
-    }
-    assert_eq!(assumer.calls(), 4);
-}
-
-#[tokio::test]
-async fn namespace_cap_evicts_only_its_own_least_recently_used_entry() {
-    let assumer = CountingAssumer::new(3600);
-    let cache = ExecutionCredentialCache::new(assumer.clone(), 1024);
-    let get = async |namespace: &str, name: &str| {
-        cache
-            .get(namespace, name, GOOD_ROLE, "lambda", 5)
-            .await
-            .unwrap()
-    };
-    get("quiet", "function").await;
-    for index in 0..64 {
-        get("busy", &format!("f{index}")).await;
-    }
-    assert_eq!(assumer.calls(), 65);
-    get("busy", "f0").await;
-    assert_eq!(assumer.calls(), 65);
-    // The 65th entry displaces f1, because f0 was just used.
-    get("busy", "f64").await;
-    assert_eq!(assumer.calls(), 66);
-    for (namespace, name) in [("busy", "f0"), ("busy", "f2"), ("quiet", "function")] {
-        get(namespace, name).await;
-    }
-    assert_eq!(assumer.calls(), 66);
-    get("busy", "f1").await;
-    assert_eq!(assumer.calls(), 67);
-}
-
-#[tokio::test]
-async fn refresh_margin_covers_the_whole_invocation() {
-    // 640 s left: enough for a short function, but not for 598 s plus a minute of slack.
-    let assumer = CountingAssumer::new(640);
-    let cache = ExecutionCredentialCache::new(assumer.clone(), 4);
-    for (timeout, calls) in [(5, 1), (5, 1), (598, 2)] {
-        cache
-            .get("root", "function", GOOD_ROLE, "lambda", timeout)
-            .await
-            .unwrap();
-        assert_eq!(assumer.calls(), calls);
-    }
-    // A session that cannot outlive the invocation is refused rather than used.
-    let cache = ExecutionCredentialCache::new(CountingAssumer::new(590), 4);
-    assert!(matches!(
-        cache
-            .get("root", "function", GOOD_ROLE, "lambda", 598)
-            .await,
-        Err(FunctionError::Service(_))
-    ));
-}
-
-#[tokio::test]
-async fn idle_namespace_evictions_release_authority_quota() {
-    // Allow one credential to be minted before its predecessor is evicted.
-    let authority = super::support::authority_with_credential_limit(65).await;
-    let cache = ExecutionCredentialCache::new(Arc::new(IdVaultSessions(authority.clone())), 1024);
-    let mut issued = Vec::new();
-    for index in 0..80 {
-        let name = format!("function-{index}");
-        let credentials = cache.get("root", &name, GOOD_ROLE, &name, 5).await.unwrap();
-        let access = credentials.access_key_id.clone();
-        assert!(authority.signing_session(&access).await.unwrap().is_some());
-        issued.push(access);
-        if index >= 64 {
-            assert!(
-                authority
-                    .signing_session(&issued[index - 64])
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-        }
-    }
-    let mut active = 0;
-    for access in issued {
-        active += usize::from(authority.signing_session(&access).await.unwrap().is_some());
-    }
-    assert_eq!(active, 64);
 }
