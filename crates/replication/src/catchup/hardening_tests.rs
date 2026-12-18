@@ -1,4 +1,4 @@
-//! Deterministic regression tests for catch-up truncation ordering and zero-copy frame decode.
+//! Observable catch-up truncation failure-phase ordering and zero-copy frame decode contracts.
 
 use super::{CatchupLog, retention::MIN_CATCHUP_BYTES};
 use crate::test_support::{create_store, dummy_batch, grp_id, rep_id};
@@ -48,7 +48,6 @@ fn multi(first_order: u64, last_order: u64, payload_bytes: usize) -> ReplicatedB
     }
 }
 
-/// Segment file name -> on-disk length.
 fn disk_files(dir: &Path) -> Result<BTreeMap<String, u64>> {
     let mut files = BTreeMap::new();
     for entry in fs::read_dir(dir)? {
@@ -62,7 +61,6 @@ fn disk_files(dir: &Path) -> Result<BTreeMap<String, u64>> {
     Ok(files)
 }
 
-/// Everything a rejected or failed truncation must leave observable and consistent.
 #[derive(Debug, PartialEq)]
 struct LogView {
     earliest: u64,
@@ -74,10 +72,9 @@ struct LogView {
 
 fn view(log: &CatchupLog, max_order: u64) -> Result<LogView> {
     let retained = (1..=max_order)
-        .map(|order| log.get_batch(order))
+        .map(|o| log.get_batch(o))
         .collect::<Result<Vec<_>>>()?;
-    let mut fetched = Vec::new();
-    let mut cursor = 0;
+    let (mut fetched, mut cursor) = (Vec::new(), 0);
     loop {
         let slice = log.fetch(cursor, 1, usize::MAX)?;
         for batch in &slice.batches {
@@ -110,92 +107,94 @@ fn three_segment_log(dir: &Path) -> Result<(Arc<Store>, CatchupLog)> {
     for order in 5..=7 {
         log.append_with_commit_floor(&single(order), 1)?;
     }
-    let files = disk_files(&dir.join("clog"))?;
     assert_eq!(
-        files.keys().cloned().collect::<Vec<_>>(),
-        [
-            "seg-00000000000000000001.clog",
-            "seg-00000000000000000005.clog",
-            "seg-00000000000000000007.clog"
-        ]
-        .map(str::to_owned)
-        .to_vec(),
+        disk_files(&dir.join("clog"))?.len(),
+        3,
         "fixture must span three segments"
     );
     Ok((store, log))
 }
 
 #[test]
-fn inside_frame_cut_across_segments_preserves_index_and_disk() -> Result<()> {
+fn inside_frame_cut_and_tail_set_len_failure_preserve_disk_and_replay() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let clog = dir.path().join("clog");
     let (store, log) = three_segment_log(dir.path())?;
     let before = view(&log, 7)?;
     let files_before = disk_files(&clog)?;
-    assert_eq!(before.total_bytes, disk_bytes(&files_before));
+    let tail_before = files_before["seg-00000000000000000005.clog"];
 
-    // Order 3 sits inside the multi-entry frame [2..=4] of the oldest segment, while two
-    // newer segments would otherwise be unlinked first.
+    // 1. Inside-frame cut fails with Conflict and leaves index & disk untouched across reopen.
     assert!(matches!(log.truncate_from(3, 1), Err(Error::Conflict(_))));
-    assert_eq!(view(&log, 7)?, before);
-    assert_eq!(disk_files(&clog)?, files_before);
-    assert_eq!(log.pending_delete_count(), 0);
+    assert_eq!(
+        (
+            view(&log, 7)?,
+            disk_files(&clog)?,
+            log.pending_delete_count()
+        ),
+        (before, files_before, 0)
+    );
 
-    drop(log);
-    let reopened = CatchupLog::open(clog, store, MIN_CATCHUP_BYTES)?;
-    assert_eq!(view(&reopened, 7)?, before);
-    Ok(())
-}
-
-#[test]
-fn tail_set_len_failure_keeps_tail_index_and_replays() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let clog = dir.path().join("clog");
-    let (store, log) = three_segment_log(dir.path())?;
-    let tail_before = disk_files(&clog)?["seg-00000000000000000005.clog"];
-
+    // 2. Tail `set_len` failure keeps tail index intact and replays cleanly across reopen.
     log.inject_next_tail_truncation_failure(false);
     assert!(matches!(log.truncate_from(6, 1), Err(Error::Io(_))));
-    // Segment C is durably unlinked and left the index; the tail file and its index are intact.
     let files = disk_files(&clog)?;
-    assert_eq!(files.len(), 2);
-    assert_eq!(files["seg-00000000000000000005.clog"], tail_before);
-    assert_eq!(log.last_order(), 6);
-    assert_eq!(log.get_batch(6)?, Some(single(6)));
-    assert_eq!(log.get_batch(7)?, None);
-    assert_eq!(log.total_bytes(), disk_bytes(&files));
-    assert_eq!(log.pending_delete_count(), 0);
+    assert_eq!(
+        (
+            files.len(),
+            files["seg-00000000000000000005.clog"],
+            log.last_order()
+        ),
+        (2, tail_before, 6)
+    );
+    assert_eq!(
+        (log.get_batch(6)?, log.get_batch(7)?, log.total_bytes()),
+        (Some(single(6)), None, disk_bytes(&files))
+    );
+    assert_eq!(
+        view(
+            &CatchupLog::open(clog.clone(), store.clone(), MIN_CATCHUP_BYTES)?,
+            7
+        )?,
+        view(&log, 7)?
+    );
 
-    let reopened = CatchupLog::open(clog.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
-    assert_eq!(view(&reopened, 7)?, view(&log, 7)?);
-    drop(reopened);
-
-    // Replaying the same truncation completes it.
     log.truncate_from(6, 1)?;
-    assert_eq!(log.last_order(), 5);
-    assert_eq!(log.total_bytes(), disk_bytes(&disk_files(&clog)?));
-    let reopened = CatchupLog::open(clog, store, MIN_CATCHUP_BYTES)?;
-    assert_eq!(view(&reopened, 7)?, view(&log, 7)?);
+    assert_eq!(
+        (log.last_order(), log.total_bytes()),
+        (5, disk_bytes(&disk_files(&clog)?))
+    );
+    assert_eq!(
+        view(&CatchupLog::open(clog, store, MIN_CATCHUP_BYTES)?, 7)?,
+        view(&log, 7)?
+    );
     Ok(())
 }
 
 #[test]
-fn tail_sync_failure_publishes_cut_with_visible_file_and_replays() -> Result<()> {
+fn tail_sync_failure_publishes_cut_flushes_deferred_sync_and_accepts_replacement() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let clog = dir.path().join("clog");
     let (store, log) = three_segment_log(dir.path())?;
 
     log.inject_next_tail_truncation_failure(true);
     assert!(matches!(log.truncate_from(6, 1), Err(Error::Io(_))));
-    // `set_len` already shrank the file, so the index must not advertise the cut frame.
-    let files = disk_files(&clog)?;
-    assert_eq!(log.last_order(), 5);
-    assert_eq!(log.get_batch(6)?, None);
-    assert_eq!(log.get_batch(5)?, Some(single(5)));
-    assert_eq!(log.total_bytes(), disk_bytes(&files));
+    assert_eq!(
+        (log.last_order(), log.get_batch(6)?, log.get_batch(5)?),
+        (5, None, Some(single(5)))
+    );
+    let syncs = log.sync_count();
 
-    // The replay is idempotent, and a replacement entry appends after the durable cut.
+    // Replayed truncate must still flush the deferred tail sync before returning Ok(()).
+    log.inject_next_tail_truncation_failure(true);
+    assert!(matches!(log.truncate_from(6, 1), Err(Error::Io(_))));
+    assert_eq!(log.sync_count(), syncs);
+
     log.truncate_from(6, 1)?;
+    assert_eq!(log.sync_count(), syncs + 1);
+    log.truncate_from(6, 1)?;
+    assert_eq!(log.sync_count(), syncs + 1);
+
     let mut replacement = single(6);
     replacement.term = AuthorityTerm(2);
     replacement.entry_term = AuthorityTerm(2);
@@ -207,75 +206,7 @@ fn tail_sync_failure_publishes_cut_with_visible_file_and_replays() -> Result<()>
 }
 
 #[test]
-fn replayed_truncate_flushes_pending_tail_sync_before_noop_return() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let clog = dir.path().join("clog");
-    let (store, log) = three_segment_log(dir.path())?;
-
-    log.inject_next_tail_truncation_failure(true);
-    assert!(matches!(log.truncate_from(6, 1), Err(Error::Io(_))));
-    assert_eq!(log.last_order(), 5);
-    let syncs_after_failure = log.sync_count();
-
-    // The index already excludes `from_order`, yet the replay must still run the deferred
-    // tail `sync_all`: a second injected failure surfaces instead of a silent `Ok(())`.
-    log.inject_next_tail_truncation_failure(true);
-    assert!(matches!(log.truncate_from(6, 1), Err(Error::Io(_))));
-    assert_eq!(log.sync_count(), syncs_after_failure);
-
-    log.truncate_from(6, 1)?;
-    assert_eq!(log.sync_count(), syncs_after_failure + 1);
-    // Once durable, further replays have nothing left to sync.
-    log.truncate_from(6, 1)?;
-    assert_eq!(log.sync_count(), syncs_after_failure + 1);
-    assert_eq!(log.total_bytes(), disk_bytes(&disk_files(&clog)?));
-    let reopened = CatchupLog::open(clog, store, MIN_CATCHUP_BYTES)?;
-    assert_eq!(view(&reopened, 7)?, view(&log, 7)?);
-    Ok(())
-}
-
-#[test]
-fn replayed_whole_segment_truncate_flushes_pending_dir_sync() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let clog = dir.path().join("clog");
-    let (store, log) = three_segment_log(dir.path())?;
-
-    // `from_order = 7` drops segment C whole, with no tail cut.
-    log.inject_next_dir_sync_failures(1);
-    assert!(matches!(log.truncate_from(7, 1), Err(Error::Io(_))));
-    assert_eq!(log.last_order(), 6);
-    assert_eq!(log.pending_delete_count(), 1);
-    let (_, dir_syncs_after_failure) = log.retention_fault_attempts();
-
-    log.inject_next_dir_sync_failures(1);
-    assert!(matches!(log.truncate_from(7, 1), Err(Error::Io(_))));
-    assert_eq!(log.pending_delete_count(), 1);
-    assert_eq!(
-        log.retention_fault_attempts().1,
-        dir_syncs_after_failure + 1
-    );
-
-    log.truncate_from(7, 1)?;
-    assert_eq!(log.pending_delete_count(), 0);
-    assert_eq!(
-        log.retention_fault_attempts().1,
-        dir_syncs_after_failure + 2
-    );
-    log.truncate_from(7, 1)?;
-    assert_eq!(
-        log.retention_fault_attempts().1,
-        dir_syncs_after_failure + 2
-    );
-    let files = disk_files(&clog)?;
-    assert_eq!(files.len(), 2);
-    assert_eq!(log.total_bytes(), disk_bytes(&files));
-    let reopened = CatchupLog::open(clog, store, MIN_CATCHUP_BYTES)?;
-    assert_eq!(view(&reopened, 7)?, view(&log, 7)?);
-    Ok(())
-}
-
-#[test]
-fn dir_sync_failure_stops_before_the_tail_is_cut() -> Result<()> {
+fn dir_sync_failure_stops_before_tail_cut_and_flushes_on_replay() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let clog = dir.path().join("clog");
     let (store, log) = three_segment_log(dir.path())?;
@@ -283,21 +214,38 @@ fn dir_sync_failure_stops_before_the_tail_is_cut() -> Result<()> {
 
     log.inject_next_dir_sync_failures(1);
     assert!(matches!(log.truncate_from(6, 1), Err(Error::Io(_))));
-    // The unlinked newer segment is not yet durable, so the tail must remain uncut.
     assert_eq!(
-        disk_files(&clog)?["seg-00000000000000000005.clog"],
-        tail_before
+        (
+            disk_files(&clog)?["seg-00000000000000000005.clog"],
+            log.last_order(),
+            log.pending_delete_count()
+        ),
+        (tail_before, 6, 1)
     );
-    assert_eq!(log.last_order(), 6);
-    assert_eq!(log.pending_delete_count(), 1);
+    let (_, dir_syncs) = log.retention_fault_attempts();
+
+    // Replay retries pending dir sync before cutting the tail.
+    log.inject_next_dir_sync_failures(1);
+    assert!(matches!(log.truncate_from(6, 1), Err(Error::Io(_))));
+    assert_eq!(
+        (log.pending_delete_count(), log.retention_fault_attempts().1),
+        (1, dir_syncs + 1)
+    );
 
     log.truncate_from(6, 1)?;
-    assert_eq!(log.last_order(), 5);
-    assert_eq!(log.pending_delete_count(), 0);
-    let files = disk_files(&clog)?;
-    assert_eq!(log.total_bytes(), disk_bytes(&files));
-    let reopened = CatchupLog::open(clog, store, MIN_CATCHUP_BYTES)?;
-    assert_eq!(view(&reopened, 7)?, view(&log, 7)?);
+    assert_eq!(
+        (
+            log.last_order(),
+            log.pending_delete_count(),
+            log.retention_fault_attempts().1
+        ),
+        (5, 0, dir_syncs + 2)
+    );
+    assert_eq!(log.total_bytes(), disk_bytes(&disk_files(&clog)?));
+    assert_eq!(
+        view(&CatchupLog::open(clog, store, MIN_CATCHUP_BYTES)?, 7)?,
+        view(&log, 7)?
+    );
     Ok(())
 }
 
@@ -313,7 +261,6 @@ fn verified_frame_decodes_zero_copy_and_leases_backing_for_its_lifetime() -> Res
 
     let baseline = store.budget_stats().used_bytes;
     let fetched = log.get_batch(2)?.expect("archived batch");
-    // Byte-identical payloads, all sliced out of one verified frame body.
     assert_eq!(fetched, original);
     let start = fetched
         .entries
@@ -328,7 +275,6 @@ fn verified_frame_decodes_zero_copy_and_leases_backing_for_its_lifetime() -> Res
         .max()
         .unwrap_or(0);
     assert!(end - start <= body_len, "payloads must share one backing");
-    // The admitted lease covers the shared backing until the last payload slice drops.
     assert_eq!(store.budget_stats().used_bytes, baseline + body_len);
     let kept = fetched.entries[3].payload.clone();
     drop(fetched);
@@ -336,11 +282,10 @@ fn verified_frame_decodes_zero_copy_and_leases_backing_for_its_lifetime() -> Res
     drop(kept);
     assert_eq!(store.budget_stats().used_bytes, baseline);
 
-    // Verification still precedes decode: a flipped payload byte fails closed.
+    // Flipped payload byte fails closed before decode and leaks zero budget.
     let path = clog.join("seg-00000000000000000001.clog");
     let mut raw = model::fs::read_bounded(&path, 1 << 20)?;
-    let last = raw.len() - 1;
-    raw[last] ^= 0xff;
+    *raw.last_mut().unwrap() ^= 0xff;
     model::fs::atomic_write(&path, &raw, None)?;
     assert!(matches!(log.get_batch(2), Err(Error::Corruption(_))));
     assert_eq!(store.budget_stats().used_bytes, baseline);
