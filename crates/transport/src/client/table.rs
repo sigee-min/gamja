@@ -92,10 +92,20 @@ impl TableClient {
             };
             &fenced
         };
-        let cap = if self.is_platform {
-            MAX_PLATFORM_WIRE_FRAME_BYTES
+        let (path, cap, encode, decode) = if self.is_platform {
+            (
+                table_wire::PATH_PLATFORM_RPC,
+                MAX_PLATFORM_WIRE_FRAME_BYTES,
+                encode_platform_rpc_request as fn(&TableRpcRequest) -> Result<Vec<u8>>,
+                decode_platform_rpc_response as fn(&[u8]) -> Result<TableRpcResponse>,
+            )
         } else {
-            MAX_WIRE_FRAME_BYTES
+            (
+                table_wire::PATH_OP,
+                MAX_WIRE_FRAME_BYTES,
+                encode_rpc_request as fn(&TableRpcRequest) -> Result<Vec<u8>>,
+                decode_rpc_response as fn(&[u8]) -> Result<TableRpcResponse>,
+            )
         };
         let response_limit = match req {
             TableRpcRequest::BatchGet(batch) => batch
@@ -103,22 +113,9 @@ impl TableClient {
                 .map_or(cap, |grant| cap.min(grant as usize)),
             _ => cap,
         };
-        let response = if self.is_platform {
-            let payload = encode_platform_rpc_request(wire_req)?;
-            let raw = self.connection.raw_binary(
-                table_wire::PATH_PLATFORM_RPC,
-                payload,
-                response_limit,
-            )?;
-            decode_platform_rpc_response(&raw)
-        } else {
-            let payload = encode_rpc_request(wire_req)?;
-            let raw = self
-                .connection
-                .raw_binary(table_wire::PATH_OP, payload, response_limit)?;
-            decode_rpc_response(&raw)
-        }?;
-        response.try_into()
+        self.connection
+            .call_binary(path, wire_req, response_limit, encode, decode)?
+            .try_into()
     }
 
     /// Pin split RPCs to the observed primary without modifying the pooled connection.
@@ -140,13 +137,15 @@ impl TableClient {
         &self,
         req: &table_wire::TableSplitRequest,
     ) -> Result<table_wire::TableSplitResponse> {
-        let payload = table_wire::encode_split_request(req, self.split_primary)?;
         let limit = (self.connection.max_stream_bytes())
             .min(table_wire::MAX_SPLIT_FRAME_BYTES as u64) as usize;
-        let raw = self
-            .connection
-            .raw_binary(table_wire::PATH_SPLIT, payload, limit)?;
-        table_wire::decode_split_response(&raw)
+        self.connection.call_binary(
+            table_wire::PATH_SPLIT,
+            req,
+            limit,
+            |r| table_wire::encode_split_request(r, self.split_primary),
+            table_wire::decode_split_response,
+        )
     }
 
     fn kv_call(&self, operation: Operation, body: Option<TableRpcRequest>) -> Result<Vec<u8>> {
@@ -228,13 +227,15 @@ macro_rules! impl_table_client_ports {
             filter_client_port!(vector; $( $port, $method, $mode, $req_var, $req_ty, $resp_var, $resp_ty, $kind; )*);
 
             fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-                let payload = encode_rpc_request(&TableRpcRequest::CompactVectors(req.clone()))?;
-                let raw = self.connection.raw_binary(
-                    table_wire::PATH_ADMIN,
-                    payload,
-                    MAX_WIRE_FRAME_BYTES,
-                )?;
-                decode_rpc_response(&raw)?.try_into()
+                self.connection
+                    .call_binary(
+                        table_wire::PATH_ADMIN,
+                        &TableRpcRequest::CompactVectors(req.clone()),
+                        MAX_WIRE_FRAME_BYTES,
+                        encode_rpc_request,
+                        decode_rpc_response,
+                    )?
+                    .try_into()
             }
 
             fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
@@ -292,11 +293,7 @@ macro_rules! split_call {
 
 impl TableSplitPort for TableClient {
     fn table_publication(&self, request: &[u8]) -> Result<Vec<u8>> {
-        split_call!(
-            self,
-            table_wire::TableSplitRequest::Publication(request.to_vec()),
-            table_wire::TableSplitResponse::Publication(reply) => reply
-        )
+        split_call!(self, table_wire::TableSplitRequest::Publication(request.to_vec()), table_wire::TableSplitResponse::Publication(r) => r)
     }
 
     fn find_median_split_key(
@@ -305,15 +302,7 @@ impl TableSplitPort for TableClient {
         start_pk: &[u8],
         end_pk: Option<&[u8]>,
     ) -> Result<Option<Vec<u8>>> {
-        split_call!(
-            self,
-            table_wire::TableSplitRequest::FindMedianSplitKey {
-                table_id,
-                start_pk: start_pk.to_vec(),
-                end_pk: end_pk.map(<[u8]>::to_vec),
-            },
-            table_wire::TableSplitResponse::MedianSplitKey(key) => key
-        )
+        split_call!(self, table_wire::TableSplitRequest::FindMedianSplitKey { table_id, start_pk: start_pk.to_vec(), end_pk: end_pk.map(<[u8]>::to_vec) }, table_wire::TableSplitResponse::MedianSplitKey(k) => k)
     }
 
     fn export_range_snapshot(
@@ -322,15 +311,7 @@ impl TableSplitPort for TableClient {
         start_pk: &[u8],
         end_pk: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        split_call!(
-            self,
-            table_wire::TableSplitRequest::ExportRangeSnapshot {
-                table_id,
-                start_pk: start_pk.to_vec(),
-                end_pk: end_pk.map(<[u8]>::to_vec),
-            },
-            table_wire::TableSplitResponse::RangeSnapshot(bytes) => bytes
-        )
+        split_call!(self, table_wire::TableSplitRequest::ExportRangeSnapshot { table_id, start_pk: start_pk.to_vec(), end_pk: end_pk.map(<[u8]>::to_vec) }, table_wire::TableSplitResponse::RangeSnapshot(b) => b)
     }
 
     fn export_range_snapshot_page(
@@ -351,70 +332,38 @@ impl TableSplitPort for TableClient {
                 after_key: after_key.map(<[u8]>::to_vec),
                 max_page_bytes,
             },
-            table_wire::TableSplitResponse::RangeSnapshotPage {
-                bytes,
-                next_after_key,
-            } => (bytes, next_after_key)
+            table_wire::TableSplitResponse::RangeSnapshotPage { bytes, next_after_key } => (bytes, next_after_key)
         )
     }
 
     fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
-        split_call!(
-            self,
-            table_wire::TableSplitRequest::ImportRangeSnapshot {
-                bytes: bytes.to_vec(),
-                op_id,
-            },
-            table_wire::TableSplitResponse::ImportedRows(rows) => rows as usize
-        )
+        split_call!(self, table_wire::TableSplitRequest::ImportRangeSnapshot { bytes: bytes.to_vec(), op_id }, table_wire::TableSplitResponse::ImportedRows(rows) => rows as usize)
     }
 
     fn split_gsi(
         &self,
         req: &contracts::table::SplitGsiRequest,
     ) -> Result<contracts::table::SplitGsiReply> {
-        split_call!(
-            self,
-            table_wire::TableSplitRequest::Gsi(req.clone()),
-            table_wire::TableSplitResponse::Gsi(reply) => reply
-        )
+        split_call!(self, table_wire::TableSplitRequest::Gsi(req.clone()), table_wire::TableSplitResponse::Gsi(r) => r)
     }
 
     fn seal_split_range(&self, req: &contracts::table::SplitSealReq) -> Result<u64> {
-        split_call!(
-            self,
-            table_wire::TableSplitRequest::SealSplitRange(req.clone()),
-            table_wire::TableSplitResponse::SealedEpoch(epoch) => epoch
-        )
+        split_call!(self, table_wire::TableSplitRequest::SealSplitRange(req.clone()), table_wire::TableSplitResponse::SealedEpoch(e) => e)
     }
 
     fn purge_fenced_out_split_range(
         &self,
         req: &contracts::table::SplitPurgeReq,
     ) -> Result<contracts::table::SplitPurgePage> {
-        split_call!(
-            self,
-            table_wire::TableSplitRequest::PurgeFencedOutSplitRange(req.clone()),
-            table_wire::TableSplitResponse::PurgedPage(page) => page
-        )
+        split_call!(self, table_wire::TableSplitRequest::PurgeFencedOutSplitRange(req.clone()), table_wire::TableSplitResponse::PurgedPage(p) => p)
     }
 
     fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
-        split_call!(
-            self,
-            table_wire::TableSplitRequest::SyncTableSchema {
-                schema: Box::new(schema.clone()),
-            },
-            table_wire::TableSplitResponse::Ack => ()
-        )
+        split_call!(self, table_wire::TableSplitRequest::SyncTableSchema { schema: Box::new(schema.clone()) }, table_wire::TableSplitResponse::Ack => ())
     }
 
     fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
-        split_call!(
-            self,
-            table_wire::TableSplitRequest::DropTableSchema { table_id },
-            table_wire::TableSplitResponse::Ack => ()
-        )
+        split_call!(self, table_wire::TableSplitRequest::DropTableSchema { table_id }, table_wire::TableSplitResponse::Ack => ())
     }
 }
 
@@ -424,13 +373,13 @@ impl PlatformTableEnsurePort for TableClient {
         req: &EnsurePlatformTablesRequest,
     ) -> Result<EnsurePlatformTablesReply> {
         req.validate()?;
-        let payload = encode_ensure_platform_tables_request(req)?;
-        let raw = self.connection.raw_binary(
+        self.connection.call_binary(
             table_wire::PATH_PLATFORM_ENSURE,
-            payload,
+            req,
             MAX_PLATFORM_WIRE_FRAME_BYTES,
-        )?;
-        decode_ensure_platform_tables_reply(&raw)
+            encode_ensure_platform_tables_request,
+            decode_ensure_platform_tables_reply,
+        )
     }
 }
 

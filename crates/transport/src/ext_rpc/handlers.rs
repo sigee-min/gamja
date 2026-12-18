@@ -93,6 +93,19 @@ impl<H: ExtService + ?Sized> RpcServiceExtension for ServiceExtension<H> {
     }
 }
 
+pub(super) fn extension_route(
+    path: &str,
+    qos: QosTier,
+    io_class: Class,
+    rbac: ExtensionRbacPolicy,
+    custom: Arc<dyn CustomRouteHandler>,
+) -> ExtensionRoute {
+    ExtensionRoute::new(path, rbac, custom)
+        .with_qos(qos)
+        .with_io_class(io_class)
+        .with_max_body_bytes(MAX_MESSAGE)
+}
+
 pub(super) fn wire_route<Req, Resp, F>(
     path: &str,
     qos: QosTier,
@@ -121,10 +134,7 @@ where
                 .map(Bytes::from)
             })
         });
-    ExtensionRoute::new(path, rbac, custom)
-        .with_qos(qos)
-        .with_io_class(io_class)
-        .with_max_body_bytes(MAX_MESSAGE)
+    extension_route(path, qos, io_class, rbac, custom)
 }
 
 pub(super) type SyncRouteSpec<Req> = (

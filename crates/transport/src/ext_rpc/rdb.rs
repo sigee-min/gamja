@@ -1,14 +1,13 @@
 //! `:7000` `/v1/rdb/*` `RpcServiceExtension` mounting any `Arc<dyn contracts::rdb::RdbPort>`
 //! on `MultiplexRouter` with zero storage-engine dependencies in `crates/transport`.
 
-use super::handlers::{ExtService, ServiceExtension};
+use super::handlers::{ExtService, ServiceExtension, extension_route};
 use crate::{
     rpc::frame::QosTier,
     server::{
         CustomRouteFuture, CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy,
-        ExtensionRoute, MultiplexRouter,
+        MultiplexRouter,
     },
-    wire::MAX_MESSAGE,
 };
 use bytes::Bytes;
 use contracts::rdb::{
@@ -16,9 +15,22 @@ use contracts::rdb::{
     PATH_RDB_EXECUTE, PATH_RDB_ROLE_INFO, PATH_RDB_ROLLBACK, RdbPort, RdbRequest, RdbResponse,
     RdbResult, decode_rdb_request, encode_rdb_response,
 };
-use model::{Result, io::Class};
+use model::{Error, Result, io::Class};
 use pki::PeerRole;
 use std::sync::Arc;
+
+pub(crate) fn rdb_request_path(req: &RdbRequest) -> &'static str {
+    match req {
+        RdbRequest::ExecuteStatement { .. } => PATH_RDB_EXECUTE,
+        RdbRequest::BatchExecute { .. } => PATH_RDB_BATCH,
+        RdbRequest::BeginTx { .. } => PATH_RDB_BEGIN,
+        RdbRequest::CommitTx { .. } => PATH_RDB_COMMIT,
+        RdbRequest::RollbackTx { .. } => PATH_RDB_ROLLBACK,
+        RdbRequest::CopyIn { .. } => PATH_RDB_COPY_IN,
+        RdbRequest::CopyOut { .. } => PATH_RDB_COPY_OUT,
+        RdbRequest::GetRoleAuthInfo { .. } => PATH_RDB_ROLE_INFO,
+    }
+}
 
 /// Allowed SPIFFE peer roles for internal `:7000` `/v1/rdb/*` RPC endpoints.
 const RDB_RPC_ALLOWED_ROLES: [PeerRole; 4] = [
@@ -46,24 +58,22 @@ impl ExtService for dyn RdbPort {
     const NAME: &'static str = "gamja-rdb-v1";
 
     fn register_routes(engine: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
-        let engine = Arc::clone(engine);
-        let handler: Arc<dyn CustomRouteHandler> =
-            Arc::new(move |ctx: ExtensionContext| -> CustomRouteFuture {
-                let engine = Arc::clone(&engine);
-                Box::pin(async move {
-                    let req = decode_rdb_request(&ctx.body)?;
-                    let resp = dispatch_rdb_request(engine.as_ref(), req).await;
-                    Ok(Bytes::from(encode_rdb_response(&resp)?))
-                })
-            });
         let rbac = ExtensionRbacPolicy::roles(RDB_RPC_ALLOWED_ROLES);
         for &(path, qos, io_class) in RDB_ROUTE_TABLE {
-            router.register(
-                ExtensionRoute::new(path, rbac.clone(), Arc::clone(&handler))
-                    .with_qos(qos)
-                    .with_io_class(io_class)
-                    .with_max_body_bytes(MAX_MESSAGE),
-            )?;
+            let engine = Arc::clone(engine);
+            let handler: Arc<dyn CustomRouteHandler> =
+                Arc::new(move |ctx: ExtensionContext| -> CustomRouteFuture {
+                    let engine = Arc::clone(&engine);
+                    Box::pin(async move {
+                        let req = decode_rdb_request(&ctx.body)?;
+                        if rdb_request_path(&req) != path {
+                            return Err(Error::Unauthorized);
+                        }
+                        let resp = dispatch_rdb_request(engine.as_ref(), req).await;
+                        Ok(Bytes::from(encode_rdb_response(&resp)?))
+                    })
+                });
+            router.register(extension_route(path, qos, io_class, rbac.clone(), handler))?;
         }
         Ok(())
     }

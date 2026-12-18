@@ -4,16 +4,19 @@
 pub use contracts::events::{PATH_LIVE_EVENTS_POLL, PATH_LIVE_EVENTS_PUBLISH};
 
 use super::{
-    ExtRpcBinding, ExtRpcClient, RpcTarget, binary_call_on,
+    ExtRpcBinding, ExtRpcClient, ext_rpc_service,
     handlers::{ADMIN_ROLES, ExtService, ServiceExtension, register_sync_routes},
     unexpected_rpc_reply,
 };
 use crate::{client::Connection, rpc::frame::QosTier, server::MultiplexRouter};
-use contracts::events::{
-    DEFAULT_LIVE_EVENT_RING_CAPACITY, LiveEventsCursor, LiveEventsPollRequest,
-    LiveEventsPollResponse, LiveEventsRpcReq, LiveEventsRpcResp, MAX_LIVE_EVENTS_PUBLISH_BATCH,
-    TraceCloudEvent, TraceEventPublisher, decode_live_events_req, decode_live_events_resp,
-    encode_live_events_req, encode_live_events_resp,
+use contracts::{
+    events::{
+        DEFAULT_LIVE_EVENT_RING_CAPACITY, LiveEventsCursor, LiveEventsPollRequest,
+        LiveEventsPollResponse, LiveEventsRpcReq, LiveEventsRpcResp, MAX_LIVE_EVENTS_PUBLISH_BATCH,
+        TraceCloudEvent, TraceEventPublisher, decode_live_events_req, decode_live_events_resp,
+        encode_live_events_req, encode_live_events_resp,
+    },
+    rpc_wire::MAX_EXT_RPC_WIRE_BYTES,
 };
 use model::{BoundedRing, Error, Result, io::Class};
 use parking_lot::Mutex;
@@ -73,35 +76,17 @@ impl ExtService for dyn LiveEventsRpcHandler {
     }
 }
 
-pub enum LiveEventsService {}
-
-impl ExtRpcBinding for LiveEventsService {
-    type Req = LiveEventsRpcReq;
-    type Resp = LiveEventsRpcResp;
-
-    fn encode_req(req: &LiveEventsRpcReq) -> Result<Vec<u8>> {
-        encode_live_events_req(req)
-    }
-
-    fn decode_req(bytes: &[u8]) -> Result<LiveEventsRpcReq> {
-        decode_live_events_req(bytes)
-    }
-
-    fn encode_resp(resp: &LiveEventsRpcResp) -> Result<Vec<u8>> {
-        encode_live_events_resp(resp)
-    }
-
-    fn decode_resp(bytes: &[u8]) -> Result<LiveEventsRpcResp> {
-        decode_live_events_resp(bytes)
-    }
-
-    fn rpc_path(req: &LiveEventsRpcReq) -> &'static str {
-        req.rpc_path()
-    }
-}
-
-/// Keep-alive `:7000` RPC client for publishing and fanning-in live CloudEvents across agent rings.
-pub type LiveEventsClient = ExtRpcClient<LiveEventsService>;
+ext_rpc_service!(
+    /// Keep-alive `:7000` RPC client for publishing and fanning-in live CloudEvents across agent rings.
+    LiveEventsClient,
+    LiveEventsService,
+    LiveEventsRpcReq,
+    LiveEventsRpcResp,
+    encode_live_events_req,
+    decode_live_events_req,
+    encode_live_events_resp,
+    decode_live_events_resp
+);
 
 impl LiveEventsClient {
     /// Publish a bounded batch of CloudEvents to the local/primary agent ring.
@@ -128,8 +113,8 @@ impl LiveEventsClient {
         base_req: &LiveEventsPollRequest,
         cursors: &BTreeMap<String, LiveEventsCursor>,
     ) -> Result<Vec<(String, Option<LiveEventsPollResponse>)>> {
-        let topology_nodes = self.known_node_ids();
-        let nodes = self.resolve_nodes()?;
+        let topology_nodes = self.target.known_node_ids();
+        let nodes = self.target.all_ready_nodes()?;
         if nodes.is_empty() {
             return Err(Error::ResourceExhausted(
                 "no gamja-agent endpoints available".into(),
@@ -189,20 +174,6 @@ impl LiveEventsClient {
         Ok(replies)
     }
 
-    fn known_node_ids(&self) -> Vec<String> {
-        match &self.target {
-            RpcTarget::Direct(_) => vec!["direct".to_owned()],
-            RpcTarget::Pooled(pool) => pool.endpoints().into_iter().map(|ep| ep.node_id).collect(),
-        }
-    }
-
-    fn resolve_nodes(&self) -> Result<Vec<(String, Connection)>> {
-        match &self.target {
-            RpcTarget::Direct(conn) => Ok(vec![("direct".to_owned(), conn.clone())]),
-            RpcTarget::Pooled(pool) => pool.all_ready_node_connections(),
-        }
-    }
-
     /// Spawn a non-blocking, drop-oldest async publisher draining to this client on `rt`.
     pub fn into_async_publisher(self, rt: tokio::runtime::Handle) -> Arc<AsyncLiveEventPublisher> {
         AsyncLiveEventPublisher::spawn(self, rt, DEFAULT_LIVE_EVENT_RING_CAPACITY)
@@ -210,7 +181,12 @@ impl LiveEventsClient {
 }
 
 fn poll_single_node(conn: &Connection, body: Vec<u8>) -> Result<LiveEventsPollResponse> {
-    match binary_call_on(conn, PATH_LIVE_EVENTS_POLL, body, decode_live_events_resp)? {
+    match conn.call_raw_binary(
+        PATH_LIVE_EVENTS_POLL,
+        body,
+        MAX_EXT_RPC_WIRE_BYTES,
+        decode_live_events_resp,
+    )? {
         LiveEventsRpcResp::Poll(resp) => Ok(resp),
         _ => Err(unexpected_rpc_reply("LiveEventsRpcResp::Poll")),
     }

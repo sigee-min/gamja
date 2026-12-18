@@ -98,23 +98,23 @@ impl PooledTableClient {
     }
 
     pub fn cache_capacity(&self) -> usize {
-        self.cache.capacity()
+        self.cache.directories.capacity()
     }
 
     pub fn directory_cache_len(&self) -> usize {
-        self.cache.directory_len()
+        self.cache.directories.len()
     }
 
     pub fn schema_cache_len(&self) -> usize {
-        self.cache.schema_len()
+        self.cache.schemas.len()
     }
 
     pub fn cached_directory(&self, table_id: TableId) -> Option<Arc<PartitionDirectorySnapshot>> {
-        self.cache.get_directory(table_id)
+        self.cache.directories.get(&table_id)
     }
 
     pub fn cached_schema(&self, table_id: TableId) -> Option<Arc<TableSchema>> {
-        self.cache.get_schema(table_id)
+        self.cache.schemas.get(&table_id)
     }
 
     pub fn cached_schema_by_name(&self, name: &str) -> Option<Arc<TableSchema>> {
@@ -123,14 +123,14 @@ impl PooledTableClient {
 
     pub fn put_cached_directory(&self, directory: PartitionDirectorySnapshot) -> Result<()> {
         directory.validate()?;
-        self.cache.put_directory(directory);
+        self.cache
+            .directories
+            .insert(directory.table_id, Arc::new(directory));
         Ok(())
     }
 
     pub fn put_cached_schema(&self, schema: TableSchema) -> Result<()> {
-        schema.validate()?;
-        self.cache.put_schema(Arc::new(schema));
-        Ok(())
+        self.put_cached_schema_arc(Arc::new(schema))
     }
 
     pub fn put_cached_schema_arc(&self, schema: Arc<TableSchema>) -> Result<()> {
@@ -140,7 +140,7 @@ impl PooledTableClient {
     }
 
     pub fn invalidate_directory(&self, table_id: TableId) {
-        self.cache.invalidate_directory(table_id);
+        self.cache.directories.remove(&table_id);
     }
 
     pub fn invalidate_schema(&self, table_id: TableId) {
@@ -152,7 +152,8 @@ impl PooledTableClient {
     }
 
     pub fn invalidate_table(&self, table_id: TableId) {
-        self.cache.invalidate_table(table_id);
+        self.cache.directories.remove(&table_id);
+        self.cache.invalidate_schema(table_id);
     }
 
     pub fn clear_cache(&self) {
@@ -252,7 +253,7 @@ impl PooledTableClient {
             return Err(Error::corruption("directory table mismatch"));
         }
         let arc = Arc::new(fresh);
-        self.cache.put_directory((*arc).clone());
+        self.cache.directories.insert(table_id, Arc::clone(&arc));
         Ok(arc)
     }
 
