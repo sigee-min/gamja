@@ -101,6 +101,24 @@ fn u16_checked(val: u64, ctx: &str, field: &str) -> Result<u16> {
         .map_err(|_| Error::InvalidArgument(format!("{ctx} {field} exceeds u16").into()))
 }
 
+fn opt_bool(obj: &Map<String, Value>, key: &str, field: &str, default: bool) -> Result<bool> {
+    match obj.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| Error::InvalidArgument(format!("{field} must be a boolean").into())),
+    }
+}
+
+fn opt_u64(obj: &Map<String, Value>, key: &str, field: &str, default: u64) -> Result<u64> {
+    match obj.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_u64().ok_or_else(|| {
+            Error::InvalidArgument(format!("{field} must be an unsigned integer").into())
+        }),
+    }
+}
+
 /// Decode the closed AWS `StreamSpecification` shape.
 pub fn decode_stream_specification(value: &Value, now_ms: u64) -> Result<StreamSpecification> {
     let object = req_obj(value, "StreamSpecification")?;
@@ -153,7 +171,7 @@ pub fn decode_create_table(
             let t = req_obj(raw, "TimeToLiveSpecification")?;
             Ok::<_, Error>(TtlSpec {
                 attr_name: req_str(t, &["AttributeName"], "TTL")?.to_owned(),
-                enabled: t.get("Enabled").and_then(Value::as_bool).unwrap_or(true),
+                enabled: opt_bool(t, "Enabled", "TimeToLiveSpecification.Enabled", true)?,
             })
         })
         .transpose()?;
@@ -165,10 +183,9 @@ pub fn decode_create_table(
         super::super::allocate_table_incarnation(),
         ttl,
     )?;
-    let initial_partitions = obj
-        .get("InitialPartitions")
-        .and_then(Value::as_u64)
-        .unwrap_or(1) as usize;
+    let initial_partitions =
+        usize::try_from(opt_u64(obj, "InitialPartitions", "InitialPartitions", 1)?)
+            .map_err(|_| Error::InvalidArgument("InitialPartitions exceeds usize".into()))?;
     Ok((spec, initial_partitions))
 }
 
@@ -242,14 +259,18 @@ fn decode_definition(
         Some(raw) => {
             let p = req_obj(raw, "ProvisionedThroughput")?;
             ProvisionedThroughput {
-                read_capacity_units: p
-                    .get("ReadCapacityUnits")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                write_capacity_units: p
-                    .get("WriteCapacityUnits")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
+                read_capacity_units: opt_u64(
+                    p,
+                    "ReadCapacityUnits",
+                    "ProvisionedThroughput.ReadCapacityUnits",
+                    0,
+                )?,
+                write_capacity_units: opt_u64(
+                    p,
+                    "WriteCapacityUnits",
+                    "ProvisionedThroughput.WriteCapacityUnits",
+                    0,
+                )?,
             }
         }
     };
@@ -728,4 +749,154 @@ fn encode_definition(schema: &TableSpec) -> Value {
         },
     );
     desc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::TableId;
+
+    fn valid_create_table() -> Value {
+        json!({
+            "TableName": "orders",
+            "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+            "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }]
+        })
+    }
+
+    fn assert_malformed_uint(field: &str, build: impl Fn(Value) -> Value) {
+        let overflow: Value = serde_json::from_str("18446744073709551616").unwrap();
+        for bad in [
+            Value::Null,
+            json!("8"),
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            json!([]),
+            json!({}),
+            overflow,
+        ] {
+            let err = decode_create_table(
+                &build(bad.clone()),
+                1_700_000_000_000,
+                TableOwnership::user("acct"),
+            )
+            .expect_err(&format!("{field} should reject {bad}"));
+            match err {
+                Error::InvalidArgument(msg) => assert!(
+                    msg.contains(field),
+                    "expected field '{field}' in error '{msg}' for {bad}"
+                ),
+                other => panic!("expected InvalidArgument for {field}={bad}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn create_table_settings_reject_malformed_and_preserve_defaults() {
+        let ownership = TableOwnership::user("acct");
+
+        // String "false" and other non-booleans for TimeToLiveSpecification.Enabled are rejected.
+        for bad in [Value::Null, json!("false"), json!(0), json!([]), json!({})] {
+            let mut body = valid_create_table();
+            body["TimeToLiveSpecification"] = json!({ "AttributeName": "expires", "Enabled": bad });
+            let err = decode_create_table(&body, 1_700_000_000_000, ownership.clone())
+                .expect_err(&format!("TTL Enabled should reject {bad}"));
+            match err {
+                Error::InvalidArgument(msg) => {
+                    assert!(msg.contains("TimeToLiveSpecification.Enabled"), "{msg}");
+                }
+                other => panic!("expected InvalidArgument, got {other:?}"),
+            }
+        }
+
+        // Boolean false stays disabled; omission inside a valid TTL object keeps default true.
+        let mut disabled = valid_create_table();
+        disabled["TimeToLiveSpecification"] =
+            json!({ "AttributeName": "expires", "Enabled": false });
+        let (spec_disabled, partitions) =
+            decode_create_table(&disabled, 1_700_000_000_000, ownership.clone()).unwrap();
+        assert_eq!(partitions, 1);
+        assert_eq!(spec_disabled.ownership, ownership);
+        assert_eq!(
+            spec_disabled.ttl,
+            Some(TtlSpec {
+                attr_name: "expires".into(),
+                enabled: false,
+            })
+        );
+
+        let mut omitted_enabled = valid_create_table();
+        omitted_enabled["TimeToLiveSpecification"] = json!({ "AttributeName": "expires" });
+        let (spec_default_ttl, _) =
+            decode_create_table(&omitted_enabled, 1_700_000_000_000, ownership.clone()).unwrap();
+        assert_eq!(
+            spec_default_ttl.ttl,
+            Some(TtlSpec {
+                attr_name: "expires".into(),
+                enabled: true,
+            })
+        );
+
+        // Compact shared assertion for malformed InitialPartitions and ProvisionedThroughput fields.
+        assert_malformed_uint("InitialPartitions", |bad| {
+            let mut body = valid_create_table();
+            body["InitialPartitions"] = bad;
+            body
+        });
+        assert_malformed_uint("ReadCapacityUnits", |bad| {
+            let mut body = valid_create_table();
+            body["ProvisionedThroughput"] =
+                json!({ "ReadCapacityUnits": bad, "WriteCapacityUnits": 5 });
+            body
+        });
+        assert_malformed_uint("WriteCapacityUnits", |bad| {
+            let mut body = valid_create_table();
+            body["ProvisionedThroughput"] =
+                json!({ "ReadCapacityUnits": 5, "WriteCapacityUnits": bad });
+            body
+        });
+
+        // Omitted settings and valid numeric inputs retain their existing meanings.
+        let (omitted, omitted_parts) =
+            decode_create_table(&valid_create_table(), 1_700_000_000_000, ownership.clone())
+                .unwrap();
+        assert_eq!(omitted_parts, 1);
+        assert_eq!(omitted.ttl, None);
+        assert_eq!(omitted.throughput, ProvisionedThroughput::default());
+
+        let mut empty_tp = valid_create_table();
+        empty_tp["ProvisionedThroughput"] = json!({});
+        let (empty_tp_spec, _) =
+            decode_create_table(&empty_tp, 1_700_000_000_000, ownership.clone()).unwrap();
+        assert_eq!(empty_tp_spec.throughput, ProvisionedThroughput::default());
+
+        let mut explicit = valid_create_table();
+        explicit["InitialPartitions"] = json!(8);
+        explicit["ProvisionedThroughput"] =
+            json!({ "ReadCapacityUnits": 12, "WriteCapacityUnits": 7 });
+        explicit["TimeToLiveSpecification"] =
+            json!({ "AttributeName": "expires", "Enabled": false });
+        let (spec, parts) =
+            decode_create_table(&explicit, 1_700_000_000_000, ownership.clone()).unwrap();
+        assert_eq!(parts, 8);
+        assert_eq!(
+            spec.throughput,
+            ProvisionedThroughput {
+                read_capacity_units: 12,
+                write_capacity_units: 7,
+            }
+        );
+
+        // Valid TableDescription round trip preserves TTL and throughput.
+        let desc = encode_table_description(
+            &spec.clone().into_schema(TableId(7)),
+            parts,
+            "ACTIVE",
+            "us-east-1",
+        );
+        let decoded = decode_table_description(&desc, ownership).unwrap();
+        assert_eq!(decoded.ttl, spec.ttl);
+        assert_eq!(decoded.throughput, spec.throughput);
+    }
 }

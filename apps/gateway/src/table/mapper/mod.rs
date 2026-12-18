@@ -595,3 +595,154 @@ pub(crate) fn as_obj<'a>(body: &'a Value, op: &str) -> Result<&'a Map<String, Va
 pub(crate) fn opt_str(obj: &Map<String, Value>, key: &str) -> Option<String> {
     obj.get(key).and_then(Value::as_str).map(str::to_owned)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::table::{PartitionDirectorySnapshot, ProvisionedThroughput, TtlSpec};
+    use parking_lot::Mutex;
+    use serde_json::json;
+
+    struct RecordingControlPlane {
+        calls: Mutex<Vec<CreateTableRequest>>,
+    }
+
+    impl RecordingControlPlane {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl TableControlPlane for RecordingControlPlane {
+        fn region(&self) -> &str {
+            "us-east-1"
+        }
+        fn update_table_schema(
+            &self,
+            _: &str,
+            _: &contracts::table::TableSchemaUpdate,
+        ) -> Result<DescribeTableReply, DynamoError> {
+            unreachable!()
+        }
+        fn create_table(&self, req: &CreateTableRequest) -> Result<CreateTableReply, DynamoError> {
+            self.calls.lock().push(req.clone());
+            Ok(CreateTableReply {
+                schema: req.spec.clone().into_schema(TableId(1)),
+                directory: PartitionDirectorySnapshot {
+                    table_id: TableId(1),
+                    epoch: 1,
+                    partitions: Vec::new(),
+                },
+            })
+        }
+        fn describe_table(&self, _: &str) -> Result<DescribeTableReply, DynamoError> {
+            unreachable!()
+        }
+        fn list_tables(&self, _: &ListTablesRequest) -> Result<ListTablesReply, DynamoError> {
+            unreachable!()
+        }
+        fn delete_table(&self, _: &str) -> Result<DeleteTableReply, DynamoError> {
+            unreachable!()
+        }
+    }
+
+    fn valid_create_table() -> Value {
+        json!({
+            "TableName": "orders",
+            "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+            "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }]
+        })
+    }
+
+    #[test]
+    fn handle_create_table_rejects_malformed_settings_before_dispatch() {
+        let control = RecordingControlPlane::new();
+
+        // String "false" for TTL Enabled and malformed partition/capacity values (including null)
+        // must fail validation without invoking the control plane.
+        let malformed_cases = [
+            (
+                "TimeToLiveSpecification.Enabled",
+                json!({ "TimeToLiveSpecification": { "AttributeName": "expires", "Enabled": "false" } }),
+            ),
+            (
+                "TimeToLiveSpecification.Enabled",
+                json!({ "TimeToLiveSpecification": { "AttributeName": "expires", "Enabled": null } }),
+            ),
+            ("InitialPartitions", json!({ "InitialPartitions": "8" })),
+            ("InitialPartitions", json!({ "InitialPartitions": null })),
+            (
+                "ReadCapacityUnits",
+                json!({ "ProvisionedThroughput": { "ReadCapacityUnits": "5", "WriteCapacityUnits": 1 } }),
+            ),
+            (
+                "ReadCapacityUnits",
+                json!({ "ProvisionedThroughput": { "ReadCapacityUnits": null, "WriteCapacityUnits": 1 } }),
+            ),
+            (
+                "WriteCapacityUnits",
+                json!({ "ProvisionedThroughput": { "ReadCapacityUnits": 1, "WriteCapacityUnits": "5" } }),
+            ),
+            (
+                "WriteCapacityUnits",
+                json!({ "ProvisionedThroughput": { "ReadCapacityUnits": 1, "WriteCapacityUnits": null } }),
+            ),
+        ];
+
+        for (field, patch) in malformed_cases {
+            let mut body = valid_create_table();
+            for (k, v) in patch.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let err = handle_create_table(&body, &control, "acct")
+                .expect_err(&format!("expected rejection for {field}: {body}"));
+            assert_eq!(err.code, DynamoErrorCode::ValidationException);
+            assert!(err.message.contains(field), "{err:?}");
+        }
+        assert!(
+            control.calls.lock().is_empty(),
+            "control plane must receive no create_table calls on malformed input"
+        );
+
+        // Valid boolean false, omitted TTL Enabled, and valid numeric settings forward accurately.
+        let mut disabled = valid_create_table();
+        disabled["TimeToLiveSpecification"] =
+            json!({ "AttributeName": "expires", "Enabled": false });
+        disabled["InitialPartitions"] = json!(4);
+        disabled["ProvisionedThroughput"] =
+            json!({ "ReadCapacityUnits": 10, "WriteCapacityUnits": 5 });
+        handle_create_table(&disabled, &control, "acct").unwrap();
+
+        let mut omitted_enabled = valid_create_table();
+        omitted_enabled["TimeToLiveSpecification"] = json!({ "AttributeName": "expires" });
+        handle_create_table(&omitted_enabled, &control, "acct").unwrap();
+
+        let calls = control.calls.lock();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].initial_partitions, 4);
+        assert_eq!(
+            calls[0].spec.ttl,
+            Some(TtlSpec {
+                attr_name: "expires".into(),
+                enabled: false,
+            })
+        );
+        assert_eq!(
+            calls[0].spec.throughput,
+            ProvisionedThroughput {
+                read_capacity_units: 10,
+                write_capacity_units: 5,
+            }
+        );
+        assert_eq!(calls[1].initial_partitions, 1);
+        assert_eq!(
+            calls[1].spec.ttl,
+            Some(TtlSpec {
+                attr_name: "expires".into(),
+                enabled: true,
+            })
+        );
+    }
+}
