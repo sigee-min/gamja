@@ -133,7 +133,7 @@ fn ac1_table_branch_merge_updates_every_gsi_emits_100_cdc_inserts_and_vector_que
     rt.create_table(&schema)?;
 
     let br_id = BranchId::parse("feat/insert-100")?;
-    rt.create_branch(&CreateBranchReq {
+    rt.branch_store().create_branch(&CreateBranchReq {
         branch_id: br_id.clone(),
         parent_branch: None,
         scope: BranchScope::Table("docs_ac1".into()),
@@ -152,7 +152,7 @@ fn ac1_table_branch_merge_updates_every_gsi_emits_100_cdc_inserts_and_vector_que
             [0.0, 1.0, (i as f32) * 0.001, 0.0]
         };
         let item = make_row(&format!("doc-{i:03}"), i, "batch-a", "cat-x", emb);
-        rt.put_item_branch(
+        rt.engine().put_item_branch(
             &PutItemReq {
                 table_id: tid,
                 item,
@@ -164,7 +164,7 @@ fn ac1_table_branch_merge_updates_every_gsi_emits_100_cdc_inserts_and_vector_que
     }
 
     // Before merge: main CDC has 0 records.
-    let cdc_before = rt.poll_cdc(&PollCdcReq {
+    let cdc_before = rt.engine().poll_cdc(&PollCdcReq {
         table_id: tid,
         partition_id: PartitionId(1),
         after_sequence: 0,
@@ -173,7 +173,7 @@ fn ac1_table_branch_merge_updates_every_gsi_emits_100_cdc_inserts_and_vector_que
     assert_eq!(cdc_before.records.len(), 0);
 
     // AC #5: typed diff has 100 decoded Table keys and ZERO hex keys in JSON.
-    let diff = rt.diff_branches(&DiffBranchReq {
+    let diff = rt.branch_store().diff_branches(&DiffBranchReq {
         source_branch: br_id.clone(),
         target_branch: BranchId::main(),
         cursor: None,
@@ -190,7 +190,7 @@ fn ac1_table_branch_merge_updates_every_gsi_emits_100_cdc_inserts_and_vector_que
     ));
 
     // Merge through TableMergeApplier -> TablePort::put_item.
-    let report = rt.merge_branch(&MergeBranchReq {
+    let report = rt.branch_store().merge_branch(&MergeBranchReq {
         source_branch: br_id,
         target_branch: BranchId::main(),
         strategy: MergeStrategy::FailOnConflict,
@@ -201,7 +201,7 @@ fn ac1_table_branch_merge_updates_every_gsi_emits_100_cdc_inserts_and_vector_que
     assert!(report.committed_generation.is_some());
 
     // Verify CDC emitted 100 Insert records.
-    let cdc_after = rt.poll_cdc(&PollCdcReq {
+    let cdc_after = rt.engine().poll_cdc(&PollCdcReq {
         table_id: tid,
         partition_id: PartitionId(1),
         after_sequence: 0,
@@ -295,7 +295,7 @@ fn ac3_table_three_way_conflict_fail_prefer_main_and_prefer_branch() -> Result<(
     let b1 = BranchId::parse("feat/conflict-a")?;
     let b2 = BranchId::parse("feat/conflict-b")?;
     for b in [&b1, &b2] {
-        rt.create_branch(&CreateBranchReq {
+        rt.branch_store().create_branch(&CreateBranchReq {
             branch_id: b.clone(),
             parent_branch: None,
             scope: BranchScope::Table("orders_ac3".into()),
@@ -317,7 +317,7 @@ fn ac3_table_three_way_conflict_fail_prefer_main_and_prefer_branch() -> Result<(
         branch_name: Some(b1.as_str().to_owned()),
         as_of_ms: None,
     };
-    rt.put_item_branch(
+    rt.engine().put_item_branch(
         &PutItemReq {
             table_id: tid,
             item: make_row("k1", 1, "branch-a", "c", [0.0, 1.0, 0.0, 0.0]),
@@ -326,7 +326,7 @@ fn ac3_table_three_way_conflict_fail_prefer_main_and_prefer_branch() -> Result<(
         },
         Some(&ctx1),
     )?;
-    rt.put_item_branch(
+    rt.engine().put_item_branch(
         &PutItemReq {
             table_id: tid,
             item: make_row("k3", 1, "clean-a", "c", [0.0, 1.0, 0.0, 0.0]),
@@ -337,7 +337,7 @@ fn ac3_table_three_way_conflict_fail_prefer_main_and_prefer_branch() -> Result<(
     )?;
 
     // FailOnConflict: reports conflict on k1 and writes NOTHING (k3 must NOT exist on main).
-    let fail = rt.merge_branch(&MergeBranchReq {
+    let fail = rt.branch_store().merge_branch(&MergeBranchReq {
         source_branch: b1.clone(),
         target_branch: BranchId::main(),
         strategy: MergeStrategy::FailOnConflict,
@@ -366,7 +366,7 @@ fn ac3_table_three_way_conflict_fail_prefer_main_and_prefer_branch() -> Result<(
     assert_eq!(get_tag("k3")?, None);
 
     // PreferMain: skips k1 conflict (keeps main-v2) and applies k3 (clean-a).
-    let pref_main = rt.merge_branch(&MergeBranchReq {
+    let pref_main = rt.branch_store().merge_branch(&MergeBranchReq {
         source_branch: b1,
         target_branch: BranchId::main(),
         strategy: MergeStrategy::PreferMain,
@@ -381,7 +381,7 @@ fn ac3_table_three_way_conflict_fail_prefer_main_and_prefer_branch() -> Result<(
         branch_name: Some(b2.as_str().to_owned()),
         as_of_ms: None,
     };
-    rt.put_item_branch(
+    rt.engine().put_item_branch(
         &PutItemReq {
             table_id: tid,
             item: make_row("k1", 1, "branch-b", "c", [0.0, 1.0, 0.0, 0.0]),
@@ -390,7 +390,7 @@ fn ac3_table_three_way_conflict_fail_prefer_main_and_prefer_branch() -> Result<(
         },
         Some(&ctx2),
     )?;
-    let pref_branch = rt.merge_branch(&MergeBranchReq {
+    let pref_branch = rt.branch_store().merge_branch(&MergeBranchReq {
         source_branch: b2,
         target_branch: BranchId::main(),
         strategy: MergeStrategy::PreferBranch,
@@ -1469,7 +1469,7 @@ fn delta_reads(rows: i64) -> Result<()> {
         store.flush_delta_overlay()?;
 
         let br = BranchId::parse("feat/scale-10")?;
-        rt.create_branch(&CreateBranchReq {
+        rt.branch_store().create_branch(&CreateBranchReq {
             branch_id: br.clone(),
             parent_branch: None,
             scope: BranchScope::Table("scale_tbl".into()),
@@ -1485,7 +1485,7 @@ fn delta_reads(rows: i64) -> Result<()> {
                 ("pk".into(), AttributeValue::S(format!("row-{i:06}"))),
                 ("v".into(), AttributeValue::S("changed".into())),
             ]);
-            rt.put_item_branch(
+            rt.engine().put_item_branch(
                 &PutItemReq {
                     table_id: tid,
                     item,
@@ -1666,7 +1666,7 @@ fn create_table_branch(
     name: &str,
     parent: Option<BranchId>,
 ) -> Result<()> {
-    rt.create_branch(&CreateBranchReq {
+    rt.branch_store().create_branch(&CreateBranchReq {
         branch_id: id.clone(),
         parent_branch: parent,
         scope: BranchScope::Table(name.into()),
@@ -1677,6 +1677,7 @@ fn create_table_branch(
 }
 fn cdc_count(rt: &TableRuntime, tid: TableId) -> Result<usize> {
     Ok(rt
+        .engine()
         .poll_cdc(&PollCdcReq {
             table_id: tid,
             partition_id: PartitionId(1),
@@ -1711,7 +1712,8 @@ fn table_merge_restart_after_mid_page_and_last_effect_keeps_exact_cdc_and_source
         create_table_branch(&rt, &id, &schema.name, None)?;
         let branch = branch_context(&id);
         for pk in ["a", "b"] {
-            rt.put_item_branch(&test_put(schema.id, pk, "branch"), Some(&branch))?;
+            rt.engine()
+                .put_item_branch(&test_put(schema.id, pk, "branch"), Some(&branch))?;
         }
         let req = test_merge_req(&id, "merge-restart-id");
         let injected = interrupted_store(&rt, fail_after, None);
@@ -1720,19 +1722,24 @@ fn table_merge_restart_after_mid_page_and_last_effect_keeps_exact_cdc_and_source
             Err(Error::OutcomeUnknown(_))
         ));
         assert_eq!(cdc_count(&rt, schema.id)?, fail_after);
-        assert_eq!(rt.get_branch(&id)?.status, BranchStatus::Merging);
-        assert!(
-            rt.put_item_branch(
-                &test_put(schema.id, "0-behind-cursor", "late"),
-                Some(&branch)
-            )
-            .is_err()
+        assert_eq!(
+            rt.branch_store().get_branch(&id)?.status,
+            BranchStatus::Merging
         );
         assert!(
-            rt.delete_branch(&DeleteBranchReq {
-                branch_id: id.clone()
-            })
-            .is_err()
+            rt.engine()
+                .put_item_branch(
+                    &test_put(schema.id, "0-behind-cursor", "late"),
+                    Some(&branch)
+                )
+                .is_err()
+        );
+        assert!(
+            rt.branch_store()
+                .delete_branch(&DeleteBranchReq {
+                    branch_id: id.clone()
+                })
+                .is_err()
         );
         drop((injected, rt, table_router));
         node.shutdown()?;
@@ -1740,19 +1747,23 @@ fn table_merge_restart_after_mid_page_and_last_effect_keeps_exact_cdc_and_source
         let restarted = AgentNode::start(cfg)?;
         let router = restarted.table_router().expect("table router");
         let rt = router.engine_for_table(schema.id)?;
-        assert_eq!(rt.get_branch(&id)?.status, BranchStatus::Merging);
+        assert_eq!(
+            rt.branch_store().get_branch(&id)?.status,
+            BranchStatus::Merging
+        );
         assert!(
-            rt.put_item_branch(
-                &test_put(schema.id, "0-behind-cursor", "late"),
-                Some(&branch)
-            )
-            .is_err()
+            rt.engine()
+                .put_item_branch(
+                    &test_put(schema.id, "0-behind-cursor", "late"),
+                    Some(&branch)
+                )
+                .is_err()
         );
 
         // Same merge ID concurrent invocations serialize; both report the same committed result.
         let (left, right) = std::thread::scope(|scope| {
-            let left = scope.spawn(|| rt.merge_branch(&req));
-            let right = scope.spawn(|| rt.merge_branch(&req));
+            let left = scope.spawn(|| rt.branch_store().merge_branch(&req));
+            let right = scope.spawn(|| rt.branch_store().merge_branch(&req));
             (left.join().unwrap(), right.join().unwrap())
         });
         let (left, right) = (left?, right?);
@@ -1760,7 +1771,7 @@ fn table_merge_restart_after_mid_page_and_last_effect_keeps_exact_cdc_and_source
         assert_eq!(left.committed_generation, right.committed_generation);
         assert!(left.committed_generation.is_some());
         assert_eq!(cdc_count(&rt, schema.id)?, 2);
-        rt.delete_branch(&DeleteBranchReq {
+        rt.branch_store().delete_branch(&DeleteBranchReq {
             branch_id: id.clone(),
         })?;
         {
@@ -1769,8 +1780,11 @@ fn table_merge_restart_after_mid_page_and_last_effect_keeps_exact_cdc_and_source
             assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
         }
         create_table_branch(&rt, &id, &schema.name, None)?;
-        assert!(matches!(rt.merge_branch(&req), Err(Error::Conflict(_))));
-        assert_eq!(rt.get_branch(&id)?.overlay_key_count, 0);
+        assert!(matches!(
+            rt.branch_store().merge_branch(&req),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(rt.branch_store().get_branch(&id)?.overlay_key_count, 0);
         assert_eq!(cdc_count(&rt, schema.id)?, 2);
         drop((rt, router));
         restarted.shutdown()?;
@@ -1801,7 +1815,8 @@ fn table_merge_conflict_at_service_boundary_can_resume_without_replaying_cdc() -
         let source = BranchId::parse("late-conflict")?;
         create_table_branch(&rt, &source, &schema.name, None)?;
         for pk in ["a", "b", "c"] {
-            rt.put_item_branch(&test_put(tid, pk, "branch"), Some(&branch_context(&source)))?;
+            rt.engine()
+                .put_item_branch(&test_put(tid, pk, "branch"), Some(&branch_context(&source)))?;
         }
 
         let conflict_pk = ["a", "b"][committed_prefix];
@@ -1836,23 +1851,29 @@ fn table_merge_conflict_at_service_boundary_can_resume_without_replaying_cdc() -
         let node = AgentNode::start(cfg)?;
         let router = node.table_router().expect("table router");
         let rt = router.engine_for_table(tid)?;
-        let retry = rt.merge_branch(&req)?;
+        let retry = rt.branch_store().merge_branch(&req)?;
         assert_eq!(retry.conflicts, stopped.conflicts);
         assert_eq!(retry.applied, stopped.applied);
-        assert_eq!(rt.get_branch(&source)?.status, BranchStatus::Merging);
+        assert_eq!(
+            rt.branch_store().get_branch(&source)?.status,
+            BranchStatus::Merging
+        );
 
         let recovery = MergeBranchReq {
             strategy: MergeStrategy::PreferMain,
             merge_id: req.merge_id.filter(|_| committed_prefix != 0),
             ..req
         };
-        let recovered = rt.merge_branch(&recovery)?;
+        let recovered = rt.branch_store().merge_branch(&recovery)?;
         assert_eq!(recovered.merge_id, stopped.merge_id);
         assert_eq!((recovered.applied, recovered.skipped), (2, 1));
         assert!(recovered.conflicts.is_empty());
         assert!(recovered.committed_generation.is_some());
-        assert_eq!(rt.merge_branch(&recovery)?, recovered);
-        assert_eq!(rt.get_branch(&source)?.status, BranchStatus::Merged);
+        assert_eq!(rt.branch_store().merge_branch(&recovery)?, recovered);
+        assert_eq!(
+            rt.branch_store().get_branch(&source)?.status,
+            BranchStatus::Merged
+        );
         assert_eq!(cdc_count(&rt, tid)?, 3);
         let item = rt
             .get_item(&GetItemReq {
@@ -1872,7 +1893,8 @@ fn table_merge_conflict_at_service_boundary_can_resume_without_replaying_cdc() -
             Some(&AttributeValue::S("concurrent".into()))
         );
 
-        rt.delete_branch(&DeleteBranchReq { branch_id: source })?;
+        rt.branch_store()
+            .delete_branch(&DeleteBranchReq { branch_id: source })?;
         let snap = rt.branch_store().store().snapshot()?;
         assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
         assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
@@ -1919,7 +1941,7 @@ fn table_diff_historical_bases_ancestry_and_convergent_conflict() -> Result<()> 
     let after = BranchId::parse("after-unrelated-write")?;
     create_table_branch(&rt, &after, &schema.name, None)?;
     for (source, target) in [(&before, &after), (&after, &before)] {
-        let page = rt.diff_branches(&DiffBranchReq {
+        let page = rt.branch_store().diff_branches(&DiffBranchReq {
             source_branch: source.clone(),
             target_branch: target.clone(),
             cursor: None,
@@ -1937,7 +1959,7 @@ fn table_diff_historical_bases_ancestry_and_convergent_conflict() -> Result<()> 
     create_table_branch(&rt, &new, &schema.name, None)?;
     // Neither branch overlays a; the effective pinned bases differ.
     let diff = |source: &BranchId, target: &BranchId| {
-        rt.diff_branches(&DiffBranchReq {
+        rt.branch_store().diff_branches(&DiffBranchReq {
             source_branch: source.clone(),
             target_branch: target.clone(),
             cursor: None,
@@ -1947,19 +1969,22 @@ fn table_diff_historical_bases_ancestry_and_convergent_conflict() -> Result<()> 
     let page = diff(&old, &new)?;
     assert_eq!(page.entries.len(), 1);
     assert_ne!(page.entries[0].branch_etag, page.entries[0].main_etag);
-    rt.put_item_branch(&test_put(tid, "a", "newer"), Some(&branch_context(&old)))?;
+    rt.engine()
+        .put_item_branch(&test_put(tid, "a", "newer"), Some(&branch_context(&old)))?;
     assert!(diff(&old, &BranchId::main())?.entries.is_empty());
-    let report = rt.merge_branch(&test_merge_req(&old, "convergent"))?;
+    let report = rt
+        .branch_store()
+        .merge_branch(&test_merge_req(&old, "convergent"))?;
     assert_eq!((report.applied, report.conflicts.len()), (0, 1));
     assert!(report.committed_generation.is_none());
 
-    rt.put_item_branch(
+    rt.engine().put_item_branch(
         &test_put(tid, "b", "parent-before"),
         Some(&branch_context(&new)),
     )?;
     let child = BranchId::parse("child-pinned")?;
     create_table_branch(&rt, &child, &schema.name, Some(new.clone()))?;
-    rt.put_item_branch(
+    rt.engine().put_item_branch(
         &test_put(tid, "b", "parent-after"),
         Some(&branch_context(&new)),
     )?;
@@ -1969,7 +1994,7 @@ fn table_diff_historical_bases_ancestry_and_convergent_conflict() -> Result<()> 
     let mut invalid = test_merge_req(&child, "non-main-target");
     invalid.target_branch = new;
     assert!(matches!(
-        rt.merge_branch(&invalid),
+        rt.branch_store().merge_branch(&invalid),
         Err(model::Error::InvalidArgument(_))
     ));
     drop((rt, router));
@@ -2180,7 +2205,8 @@ fn table_merge_checkpoint_and_cdc_and_bucket_receipts_survive_primary_loss_and_f
     let id = BranchId::parse("replicated-merge")?;
     create_table_branch(&rt, &id, &schema.name, None)?;
     for pk in ["a", "b"] {
-        rt.put_item_branch(&test_put(tid, pk, "branch"), Some(&branch_context(&id)))?;
+        rt.engine()
+            .put_item_branch(&test_put(tid, pk, "branch"), Some(&branch_context(&id)))?;
     }
     let req = test_merge_req(&id, "replicated-merge-id");
     let injected = interrupted_store(&rt, 1, None);
@@ -2224,7 +2250,7 @@ fn table_merge_checkpoint_and_cdc_and_bucket_receipts_survive_primary_loss_and_f
     let rt = tables.engine_for_table(tid)?;
     assert_eq!(cdc_count(&rt, tid)?, 1);
     assert!(
-        rt.merge_branch(&req).is_err(),
+        rt.branch_store().merge_branch(&req).is_err(),
         "follower may not execute a pending merge"
     );
     drop((rt, tables, bs, shard, stores));
@@ -2324,7 +2350,7 @@ fn table_merge_scope_fences_direct_writes_and_preserves_namespace_after_promotio
         let rt = tables.engine_for_table(bound.id)?;
         create_table_branch(&rt, &scoped, &bound.name, None)?;
         let engine = rt.engine();
-        let before = rt.get_branch(&scoped)?;
+        let before = rt.branch_store().get_branch(&scoped)?;
         let generation = engine.store().generation()?;
         let ctx = branch_context(&scoped);
         let key = TableKey {
@@ -2359,7 +2385,7 @@ fn table_merge_scope_fences_direct_writes_and_preserves_namespace_after_promotio
                 if message == "write target differs from branch table"));
         }
         assert_eq!(engine.store().generation()?, generation);
-        assert_eq!(rt.get_branch(&scoped)?, before);
+        assert_eq!(rt.branch_store().get_branch(&scoped)?, before);
         assert_eq!(
             pool::branch::overlay_entry_count(&engine.store().snapshot()?)?,
             0
@@ -2372,17 +2398,18 @@ fn table_merge_scope_fences_direct_writes_and_preserves_namespace_after_promotio
         );
 
         assert!(
-            rt.diff_branches(&DiffBranchReq {
-                source_branch: scoped.clone(),
-                target_branch: BranchId::main(),
-                cursor: None,
-                limit: Some(1),
-            })?
-            .entries
-            .is_empty()
+            rt.branch_store()
+                .diff_branches(&DiffBranchReq {
+                    source_branch: scoped.clone(),
+                    target_branch: BranchId::main(),
+                    cursor: None,
+                    limit: Some(1),
+                })?
+                .entries
+                .is_empty()
         );
 
-        rt.create_branch(&CreateBranchReq {
+        rt.branch_store().create_branch(&CreateBranchReq {
             branch_id: namespace.clone(),
             parent_branch: None,
             scope: BranchScope::Namespace("scope".into()),
@@ -2401,7 +2428,7 @@ fn table_merge_scope_fences_direct_writes_and_preserves_namespace_after_promotio
         let tables = pair.primary().table_router().unwrap();
         let rt = tables.engine_for_table(bound.id)?;
         for (id, schema) in [(&scoped, &bound), (&namespace, &other)] {
-            let diff = rt.diff_branches(&DiffBranchReq {
+            let diff = rt.branch_store().diff_branches(&DiffBranchReq {
                 source_branch: id.clone(),
                 target_branch: BranchId::main(),
                 cursor: None,
@@ -2411,12 +2438,12 @@ fn table_merge_scope_fences_direct_writes_and_preserves_namespace_after_promotio
             assert!(matches!(&diff.entries[0].key, DiffKey::Table{table,pk}
                 if table == schema.name.as_str() && pk.get("pk")==Some(&AttributeValue::S("valid".into()))));
             let req = test_merge_req(id, id.as_str());
-            let report = rt.merge_branch(&req)?;
+            let report = rt.branch_store().merge_branch(&req)?;
             assert_eq!(report.applied, 1);
             assert!(report.conflicts.is_empty());
-            assert_eq!(rt.merge_branch(&req)?, report);
+            assert_eq!(rt.branch_store().merge_branch(&req)?, report);
             assert_eq!(cdc_count(&rt, schema.id)?, 1);
-            rt.delete_branch(&DeleteBranchReq {
+            rt.branch_store().delete_branch(&DeleteBranchReq {
                 branch_id: id.clone(),
             })?;
         }

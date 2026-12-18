@@ -39,8 +39,8 @@ impl TableRuntime {
     // A local fence may cover only part of the keyspace. Only the controller
     // can return a complete directory once a table spans multiple groups.
     fn local_partition(&self, table_id: TableId) -> Result<PartitionRange> {
-        self.timed_read(|| {
-            let fence = self.engine.split_state(table_id)?;
+        self.timed_read(|e| {
+            let fence = e.split_state(table_id)?;
             if fence.role == contracts::table::SplitSealRole::TargetAbort {
                 return Err(model::Error::NotFound);
             }
@@ -60,11 +60,11 @@ impl TableRuntime {
 
 impl PartitionDirectoryPort for TableRuntime {
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-        self.timed_read(|| TableRuntime::get_table_schema(self, table_id))
+        self.timed_read(|e| e.get_table_schema(table_id).map(|s| (*s).clone()))
     }
 
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        self.timed_read(|| TableRuntime::get_table_schema_by_name(self, name))
+        self.timed_read(|e| e.get_table_schema_by_name(name).map(|s| (*s).clone()))
     }
 
     fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {

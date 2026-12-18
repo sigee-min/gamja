@@ -505,10 +505,12 @@ fn agent_branch_runtime_objects_tables_and_block_cow() -> Result<()> {
         condition: None,
         return_values: ReturnValues::None,
     };
-    tr.put_item_branch(&mk_put(1, "main initial", [1.0, 0.0]), None)?;
-    tr.record_branch_timestamp(10_000)?;
-    tr.put_item_branch(&mk_put(1, "main overwritten", [0.0, 1.0]), None)?;
-    tr.create_branch(&CreateBranchReq {
+    tr.engine()
+        .put_item_branch(&mk_put(1, "main initial", [1.0, 0.0]), None)?;
+    tr.engine().record_branch_timestamp(10_000)?;
+    tr.engine()
+        .put_item_branch(&mk_put(1, "main overwritten", [0.0, 1.0]), None)?;
+    tr.branch_store().create_branch(&CreateBranchReq {
         branch_id: BranchId::parse("feat-tbl")?,
         parent_branch: None,
         scope: BranchScope::Table("docs".into()),
@@ -566,27 +568,28 @@ fn agent_branch_runtime_objects_tables_and_block_cow() -> Result<()> {
         (scan_resp.items.len(), scan_resp.items[0].get("body")),
         (1, Some(&AttributeValue::S("branch consensus rust".into())))
     );
-    let hist = tr.get_item_branch(&j(r#"{"table_id":55,"key":{"pk":{"String":"p1"},"sk":{"Number":"1"}},"consistent_read":false,"projection_expr":null,"expr_attr_names":{}}"#), Some(&TableBranchContext { branch_name: None, as_of_ms: Some(10_000) }))?;
+    let hist = tr.engine().get_item_branch(&j(r#"{"table_id":55,"key":{"pk":{"String":"p1"},"sk":{"Number":"1"}},"consistent_read":false,"projection_expr":null,"expr_attr_names":{}}"#), Some(&TableBranchContext { branch_name: None, as_of_ms: Some(10_000) }))?;
     assert_eq!(
         hist.item.unwrap().get("body"),
         Some(&AttributeValue::S("main initial".into()))
     );
-    assert_eq!(tr.vector_query_branch(&j(r#"{"table_id":55,"index_name":"vec-idx","partition_key":null,"vector":[1.0,0.0],"top_k":4,"nprobe":null,"oversample":null,"filter":null,"consistent_read":false,"include_vector":false,"include_item":true}"#), Some(&bctx))?.hits.len(), 1);
+    assert_eq!(tr.engine().vector_query_branch(&j(r#"{"table_id":55,"index_name":"vec-idx","partition_key":null,"vector":[1.0,0.0],"top_k":4,"nprobe":null,"oversample":null,"filter":null,"consistent_read":false,"include_vector":false,"include_item":true}"#), Some(&bctx))?.hits.len(), 1);
     assert!(
-        tr.hybrid_query_branch(
-            &hyb_q(
-                tid,
-                Some(("vec-idx", vec![1.0, 0.0])),
-                "bm25-idx",
-                "consensus",
-                false
-            ),
-            Some(&bctx)
-        )?
-        .items
-        .len()
+        tr.engine()
+            .hybrid_query_branch(
+                &hyb_q(
+                    tid,
+                    Some(("vec-idx", vec![1.0, 0.0])),
+                    "bm25-idx",
+                    "consensus",
+                    false
+                ),
+                Some(&bctx)
+            )?
+            .items
+            .len()
             == 1
-            && !tr.list_branches(None)?.is_empty()
+            && !tr.branch_store().list_branches(None)?.is_empty()
     );
 
     // 3. Block CoW volume branch isolation.
@@ -764,7 +767,7 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
 
     // Mode 1: BM25 put, search, and atomic delete.
     let p1 = j::<CreateAutoRagPolicyReq>(r#"{"policy_id":"bm25","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_bm25","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#).into_policy(1_700_000_000_000)?;
-    let s1 = rt.ensure_auto_rag_table(TableId(970), &p1, "root")?;
+    let s1 = rt.auto_rag().ensure_table(TableId(970), &p1, "root")?;
     rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(p1.clone()))?;
     objs.put_object_bytes(
         ds,
@@ -775,7 +778,8 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
     )?
     .into_info();
     assert!(wait_for(5, || rt
-        .auto_rag_status("bm25")
+        .auto_rag()
+        .status("bm25")
         .is_ok_and(|s| s.stats.indexed_objects >= 1)));
     assert_eq!(
         tbl.hybrid_query(&hyb_q(
@@ -792,7 +796,8 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
     );
     objs.delete_object(ds, "docs/seoul.md", ObjectCondition::Any)?;
     assert!(wait_for(5, || rt
-        .auto_rag_status("bm25")
+        .auto_rag()
+        .status("bm25")
         .is_ok_and(|s| s.stats.deleted_objects >= 1)));
     assert!(
         tbl.hybrid_query(&hyb_q(
@@ -837,9 +842,10 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
     )?
     .into_info();
     assert!(wait_for(5, || rt
-        .auto_rag_status("hybrid")
+        .auto_rag()
+        .status("hybrid")
         .is_ok_and(|s| s.stats.indexed_objects >= 1)));
-    let v1_emb = rt.auto_rag_status("hybrid")?.stats.indexed_chunks;
+    let v1_emb = rt.auto_rag().status("hybrid")?.stats.indexed_chunks;
     assert!(v1_emb >= 4);
 
     paras[120] = "## Sec 120\nUpdated paragraph adds Korean 감자 자동 색인 support.\n\n".into();
@@ -852,13 +858,19 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
     )?
     .into_info();
     assert!(wait_for(5, || rt
-        .auto_rag_status("hybrid")
+        .auto_rag()
+        .status("hybrid")
         .is_ok_and(|s| s.stats.indexed_objects >= 2)));
-    let delta = rt.auto_rag_status("hybrid")?.stats.indexed_chunks - v1_emb;
+    let delta = rt.auto_rag().status("hybrid")?.stats.indexed_chunks - v1_emb;
     assert!(
         delta > 0
             && delta < v1_emb
-            && rt.auto_rag_status("hybrid")?.stats.skipped_unchanged_chunks > 0
+            && rt
+                .auto_rag()
+                .status("hybrid")?
+                .stats
+                .skipped_unchanged_chunks
+                > 0
     );
     assert!(
         !tbl.hybrid_query(&hyb_q(
@@ -889,10 +901,12 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
     )?
     .into_info();
     assert!(wait_for(5, || rt
-        .list_auto_rag_dlq(Some("hybrid"), DLQ_PAGE_SIZE, None)
+        .auto_rag()
+        .list_dlq(Some("hybrid"), DLQ_PAGE_SIZE, None)
         .is_ok_and(|page| !page.entries.is_empty())));
     let dlq = rt
-        .list_auto_rag_dlq(Some("hybrid"), DLQ_PAGE_SIZE, None)?
+        .auto_rag()
+        .list_dlq(Some("hybrid"), DLQ_PAGE_SIZE, None)?
         .entries;
     assert!(
         dlq.len() == 1
@@ -903,11 +917,12 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
     rag_rpc.call(&AutoRagRpcReq::DrainNow)?;
     p2.provider_id = Some("offline".into());
     rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(p2))?;
-    let rep = rt.replay_auto_rag_dlq(Some("hybrid"), 16)?;
+    let rep = rt.auto_rag().replay_dlq(Some("hybrid"), 16)?;
     assert!(
         (rep.attempted, rep.recovered, rep.still_failing) == (1, 1, 0)
             && rt
-                .list_auto_rag_dlq(Some("hybrid"), DLQ_PAGE_SIZE, None)?
+                .auto_rag()
+                .list_dlq(Some("hybrid"), DLQ_PAGE_SIZE, None)?
                 .entries
                 .is_empty()
     );
@@ -1020,7 +1035,9 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
     let entry_id = dlq_via_rpc[0].entry_id.clone();
 
     // Now create the missing target table and replay via `/v1/autorag/admin`!
-    let _ = rt.ensure_auto_rag_table(TableId(975), &bm25_pol, "root")?;
+    let _ = rt
+        .auto_rag()
+        .ensure_table(TableId(975), &bm25_pol, "root")?;
     rag_rpc.call(&AutoRagRpcReq::ReplayDlq {
         policy_id: Some("console-dlq-1".into()),
         entry_id: Some(entry_id),

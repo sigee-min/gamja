@@ -64,7 +64,7 @@ impl StackBranchService {
         {
             return Err(Error::Unauthorized);
         }
-        let branch = runtime.get_branch(&m.branch_id)?;
+        let branch = runtime.branch_store().get_branch(&m.branch_id)?;
         if branch.status != BranchStatus::Active
             || branch.scope != member_scope(m.service, &m.resource)
             || branch.owner != stack.owner
@@ -124,7 +124,9 @@ impl StackBranchService {
             branch_name: Some(m.branch_id.to_string()),
             as_of_ms: None,
         };
-        let item = runtime.get_item_branch(&req, Some(&ctx))?.item;
+        let item = runtime
+            .timed_read(|e| e.get_item_branch(&req, Some(&ctx)))?
+            .item;
         let kind = match item.as_ref().and_then(|i| i.get(ATTR_TYPE)) {
             Some(AttributeValue::S(t)) => KeyType::from_tag(t).ok_or(Error::Unauthorized)?,
             None => KeyType::Deleted,
@@ -222,7 +224,7 @@ impl KvBranchPort for StackBranchService {
                 return Err(Error::Unauthorized);
             }
             validate_key(s, &r.key)?;
-            t.runtime.get_item_branch(r, Some(&ctx))
+            t.runtime.timed_read(|e| e.get_item_branch(r, Some(&ctx)))
         };
         Ok(match read {
             Read::Check => TableRpcResponse::Ack,
@@ -277,7 +279,7 @@ impl KvBranchPort for StackBranchService {
                         return Err(Error::Unauthorized);
                     }
                 }
-                TableRpcResponse::Query(t.runtime.query_branch(&r, Some(&ctx))?)
+                TableRpcResponse::Query(t.runtime.timed_read(|e| e.query_branch(&r, Some(&ctx)))?)
             }
         })
     }

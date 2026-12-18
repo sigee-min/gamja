@@ -549,11 +549,12 @@ fn task_supervisor_runs_table_workers_and_tears_down_lifo() -> Result<()> {
         Duration::from_millis(25),
         Duration::from_millis(25),
     );
-    let tr = TableRuntime::open_with_gsi_sink(
+    let tr = TableRuntime::open_with_maintenance(
         owner.raw_store(),
         owner.runtime().clone(),
         cfg,
-        sink.clone(),
+        |_| sink.clone(),
+        None,
     )?;
     let tid = TableId(902);
     tr.create_table(&base_schema(902, "workers-table", true))?;
@@ -1416,7 +1417,7 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
                     query_calls: Arc::clone(&queries_a),
                 }),
                 rt_a.clone(),
-                rt_a.clone(),
+                Arc::new(rt_a.engine().clone()),
             )
             .with_directory(rt_a.clone()),
         ),
@@ -1433,7 +1434,7 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
                     query_calls: Arc::clone(&queries_b),
                 }),
                 rt_b.clone(),
-                rt_b.clone(),
+                Arc::new(rt_b.engine().clone()),
             )
             .with_directory(rt_b.clone()),
         ),

@@ -529,6 +529,7 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
         as_of_ms: None,
     };
     let ord1 = tbl_rt
+        .engine()
         .get_item_branch(
             &GetItemReq {
                 table_id: orders_tid,
@@ -550,6 +551,7 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
         Some(&AttributeValue::S("v1-before".into()))
     );
     let ord2 = tbl_rt
+        .engine()
         .get_item_branch(
             &GetItemReq {
                 table_id: orders_tid,
@@ -582,6 +584,7 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
         as_of_ms: None,
     };
     let v2 = vec_rt
+        .engine()
         .get_item_branch(
             &GetItemReq {
                 table_id: vec_tid,
@@ -602,6 +605,7 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
         "post-as_of vector item must be invisible on branch"
     );
     let vq = vec_rt
+        .engine()
         .vector_query_branch(
             &VectorQueryReq {
                 table_id: vec_tid,
@@ -832,6 +836,7 @@ fn ac2_step2_fault_compensates_and_step1_crash_resumes_after_lease() {
         .table_router
         .engine_for_table(orders_after_reopen)
         .unwrap()
+        .engine()
         .get_item_branch(
             &GetItemReq {
                 table_id: orders_after_reopen,
@@ -1453,6 +1458,7 @@ fn finding3_partial_anchor_crash_and_concurrent_main_writes_preserve_immutable_c
                     .table_router
                     .engine_for_table(table_id)
                     .unwrap()
+                    .engine()
                     .get_item_branch(
                         &GetItemReq {
                             table_id,

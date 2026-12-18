@@ -573,11 +573,12 @@ mod tests {
             gsi_batch_limit: 32,
             ..TableRuntimeConfig::default()
         };
-        let tr = TableRuntime::open_with_gsi_sink(
+        let tr = TableRuntime::open_with_maintenance(
             owner.raw_store(),
             owner.runtime().clone(),
             cfg,
-            sink.clone(),
+            |_| sink.clone(),
+            None,
         )?;
         let tid = TableId(952);
         tr.create_table(&gsi_test_schema(tid))?;

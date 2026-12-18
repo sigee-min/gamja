@@ -194,7 +194,7 @@ fn pinned_row_retires_only_after_history_pruning() -> Result<()> {
         .unwrap()
         .engine_for_table(id)?;
     let branch_id = BranchId::parse("retain-row")?;
-    rt.create_branch(&CreateBranchReq {
+    rt.branch_store().create_branch(&CreateBranchReq {
         branch_id: branch_id.clone(),
         parent_branch: None,
         scope: BranchScope::Table("release_rows".into()),
@@ -215,7 +215,8 @@ fn pinned_row_retires_only_after_history_pruning() -> Result<()> {
     for &(_, ptr) in &old {
         counts(&pair, ptr.content_id, 1, 1);
     }
-    rt.delete_branch(&DeleteBranchReq { branch_id })?;
+    rt.branch_store()
+        .delete_branch(&DeleteBranchReq { branch_id })?;
     rt.branch_store().prune_history_through(None)?;
     rt.engine().prune_unpinned_branch_history()?;
     rt.pool_runtime().read_fence()?;

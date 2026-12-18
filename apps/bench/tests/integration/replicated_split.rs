@@ -136,6 +136,7 @@ fn verify_storage(
             .table_router()
             .unwrap()
             .engine_for_table(tid)?
+            .engine()
             .split_state(tid)?;
         assert_eq!(
             (state.owner_token, state.retired_op_watermark, state.role),
