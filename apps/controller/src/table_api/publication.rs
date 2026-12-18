@@ -1,8 +1,8 @@
 //! Internal agent-only publication. The controller asks the decision group's
 //! current primary for evidence. No client may choose the result.
-use super::crud::initial_partition_bounds;
-use crate::api::{error_response, ok_json, propose_error_response};
+use super::{InitialPlacement, build_initial_placement, require_linearizable};
 use crate::{
+    api::{error_response, ok_json},
     consensus::ConsensusEngine,
     store::{
         ControllerCommand,
@@ -10,24 +10,22 @@ use crate::{
     },
     table_split::assign_initial_partition_group,
 };
-use contracts::replication::ReplicaGroupId;
-use contracts::table::{
-    PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId,
-    ddl_publication::{Change, Plan},
-    decision::Outcome,
+use contracts::{
+    controller::{AgentRecord, ReplicaGroupRecord},
+    replication::ReplicaGroupId,
+    table::{
+        TableId,
+        ddl_publication::{Change, Plan},
+        decision::Outcome,
+    },
 };
 use model::{Error, Result};
 use stack::publication::{
     Preparation,
     table::{CatalogReply, CatalogRequest, PartitionReply, PartitionRequest},
 };
-use transport::ControllerHttpResponse;
-use transport::TableSplitPort;
-
-struct Projection {
-    plan: Plan,
-    placement: PartitionDirectorySnapshot,
-}
+use std::sync::Arc;
+use transport::{ControllerHttpResponse, TableSplitPort};
 
 fn propose(c: &ConsensusEngine, step: Step) -> Result<()> {
     c.propose(ControllerCommand::TablePublication { step })?
@@ -35,90 +33,77 @@ fn propose(c: &ConsensusEngine, step: Step) -> Result<()> {
     Ok(())
 }
 
-impl Projection {
-    pub fn create(
-        c: &ConsensusEngine,
-        req: transport::CreateTableRequest,
-        transition_ms: u64,
-    ) -> Result<Self> {
-        c.require_leader()?;
-        req.validate()?;
-        let store = c.store();
-        let id = store.allocate_user_table_id()?;
-        let mut schema = req.spec.into_schema(id);
-        schema.incarnation = contracts::table::allocate_table_incarnation();
-        let plan = Plan {
-            schema,
-            change: Change::Create,
-            transition_ms,
-        };
-        plan.target()?;
-        let (group, new) = assign_initial_partition_group(store, transition_ms)?;
-        if new {
-            return Err(Error::conflict("publication requires a live replica group"));
-        }
-        let first = store.allocate_partition_id().get();
-        let partitions = initial_partition_bounds(req.initial_partitions)
-            .into_iter()
-            .enumerate()
-            .map(|(i, (start_key, end_key))| PartitionRange {
-                id: PartitionId(first.saturating_add(i as u64)),
-                table_id: id,
-                start_key,
-                end_key,
-                epoch: 1,
-                group_id: group.group_id,
-            })
-            .collect();
-        let placement = PartitionDirectorySnapshot {
-            table_id: id,
-            epoch: 1,
-            partitions,
-        };
-        placement.validate()?;
-        Ok(Self { plan, placement })
+fn plan_create(
+    c: &ConsensusEngine,
+    req: transport::CreateTableRequest,
+    transition_ms: u64,
+) -> Result<CatalogReply> {
+    c.require_leader()?;
+    req.validate()?;
+    let store = c.store();
+    let id = store.allocate_user_table_id()?;
+    let mut schema = req.spec.into_schema(id);
+    schema.incarnation = contracts::table::allocate_table_incarnation();
+    let plan = Plan {
+        schema,
+        change: Change::Create,
+        transition_ms,
+    };
+    plan.target()?;
+    let (group, new) = assign_initial_partition_group(store, transition_ms)?;
+    if new {
+        return Err(Error::conflict("publication requires a live replica group"));
     }
-    pub fn existing(
-        c: &ConsensusEngine,
-        id: TableId,
-        expected: u64,
-        change: Change,
-        transition_ms: u64,
-    ) -> Result<Self> {
-        c.require_leader()?;
-        let schema = c.store().get_table_by_id(id)?.ok_or(Error::NotFound)?;
-        if schema.schema_version != expected || change == Change::Create {
-            return Err(Error::conflict("stale table revision"));
-        }
-        let plan = Plan {
-            schema,
-            change,
-            transition_ms,
-        };
-        plan.target()?;
-        let placement = c
-            .store()
-            .get_partition_directory(id)?
-            .ok_or(Error::NotFound)?;
-        Ok(Self { plan, placement })
-    }
-
-    fn reply(self) -> CatalogReply {
-        CatalogReply::Planned(Box::new((self.plan, self.placement)))
-    }
+    let (placement, _) = build_initial_placement(
+        store,
+        id,
+        req.initial_partitions,
+        transition_ms,
+        InitialPlacement::Pinned(group.group_id),
+    )?;
+    Ok(CatalogReply::Planned(Box::new((plan, placement))))
 }
 
-fn primary(c: &ConsensusEngine, id: ReplicaGroupId) -> Result<transport::TableClient> {
+fn plan_existing(
+    c: &ConsensusEngine,
+    id: TableId,
+    expected: u64,
+    change: Change,
+    transition_ms: u64,
+) -> Result<CatalogReply> {
+    c.require_leader()?;
+    let schema = c.store().get_table_by_id(id)?.ok_or(Error::NotFound)?;
+    if schema.schema_version != expected || change == Change::Create {
+        return Err(Error::conflict("stale table revision"));
+    }
+    let plan = Plan {
+        schema,
+        change,
+        transition_ms,
+    };
+    plan.target()?;
+    let placement = c
+        .store()
+        .get_partition_directory(id)?
+        .ok_or(Error::NotFound)?;
+    Ok(CatalogReply::Planned(Box::new((plan, placement))))
+}
+
+fn group_primary_agent(
+    c: &ConsensusEngine,
+    id: ReplicaGroupId,
+) -> Result<(Arc<ReplicaGroupRecord>, Arc<AgentRecord>)> {
     let group = c.store().find_replica_group(id)?.ok_or(Error::NotFound)?;
     let agent = c
         .store()
         .find_agent_by_replica_id(group.leader_replica)?
         .ok_or(Error::NotFound)?;
-    crate::table_split::binding::client(c, &group, &agent)
+    Ok((group, agent))
 }
 
-fn call(c: &ConsensusEngine, group: ReplicaGroupId, bytes: &[u8]) -> Result<PartitionReply> {
-    let reply = primary(c, group)?.table_publication(bytes)?;
+fn call(c: &ConsensusEngine, group_id: ReplicaGroupId, bytes: &[u8]) -> Result<PartitionReply> {
+    let (group, agent) = group_primary_agent(c, group_id)?;
+    let reply = crate::table_split::binding::client(c, &group, &agent)?.table_publication(bytes)?;
     serde_json::from_slice(&reply).map_err(Error::backend)
 }
 
@@ -203,7 +188,7 @@ fn resolve(c: &ConsensusEngine, p: &Preparation) -> Result<Outcome> {
 
 /// Independent of the optional failover detector. Never hold up elections,
 /// heartbeat processing or unrelated reservations on an unavailable owner.
-pub(crate) fn start(c: std::sync::Arc<ConsensusEngine>) -> Result<gateway_kit::SupervisedWorker> {
+pub(crate) fn start(c: Arc<ConsensusEngine>) -> Result<gateway_kit::SupervisedWorker> {
     gateway_kit::SupervisedWorker::spawn("gamja-controller-ddl", move |signal| {
         let mut cursor = None;
         while signal.wait_interval(std::time::Duration::from_secs(1)) {
@@ -235,14 +220,7 @@ fn handle(
     if let CatalogRequest::Closed(p) = req {
         return Ok(CatalogReply::Closed(c.store().ddl_outcome(&p)?));
     }
-    let group = c
-        .store()
-        .find_replica_group(decision_group(c)?)?
-        .ok_or(Error::NotFound)?;
-    let agent = c
-        .store()
-        .find_agent_by_replica_id(group.leader_replica)?
-        .ok_or(Error::NotFound)?;
+    let (group, agent) = group_primary_agent(c, decision_group(c)?)?;
     if agent.node_id != peer.node_id
         || group.sub_quorum_fail_closed
         || agent.node_state != contracts::agent::NodeState::Active
@@ -250,20 +228,19 @@ fn handle(
         return Err(Error::Unauthorized);
     }
     match req {
-        CatalogRequest::Create { spec, partitions } => Ok(Projection::create(
+        CatalogRequest::Create { spec, partitions } => plan_create(
             c,
             transport::CreateTableRequest {
                 spec: *spec,
                 initial_partitions: partitions,
             },
             model::time::now_ms(),
-        )?
-        .reply()),
+        ),
         CatalogRequest::Existing {
             id,
             revision,
             change,
-        } => Ok(Projection::existing(c, id, revision, change, model::time::now_ms())?.reply()),
+        } => plan_existing(c, id, revision, change, model::time::now_ms()),
         CatalogRequest::Prepare(image) => {
             image.validate()?;
             if evidence(c, &image.reference)?.is_some() {
@@ -287,8 +264,8 @@ pub(crate) fn dispatch(
     peer: pki::PeerPrincipal,
     req: CatalogRequest,
 ) -> ControllerHttpResponse {
-    if let Err(e) = c.require_read(crate::consensus::ReadConsistency::Linearizable) {
-        return propose_error_response(e);
+    if let Err(resp) = require_linearizable(c) {
+        return resp;
     }
     match handle(c, peer, req) {
         Ok(r) => ok_json(&r),

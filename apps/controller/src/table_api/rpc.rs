@@ -64,24 +64,47 @@ pub(super) fn resolve_group_primary_client(
     Ok((group.leader_replica, client))
 }
 
+fn for_each_partition_primary(
+    consensus: &ConsensusEngine,
+    directory: &PartitionDirectorySnapshot,
+    best_effort: bool,
+    mut op: impl FnMut(&transport::TableClient) -> Result<()>,
+) -> Result<()> {
+    let store = consensus.store();
+    let mut seen_leaders = BTreeSet::new();
+    for part in &directory.partitions {
+        let group = match store.find_replica_group(part.group_id) {
+            Ok(Some(group)) => group,
+            _ if best_effort => continue,
+            Ok(None) => return Err(Error::NotFound),
+            Err(err) => return Err(err),
+        };
+        if !seen_leaders.insert(group.leader_replica) {
+            continue;
+        }
+        match resolve_primary_client_for_leader(consensus, group.leader_replica) {
+            Ok(client) => {
+                if let Err(err) = op(&client)
+                    && !best_effort
+                {
+                    return Err(err);
+                }
+            }
+            Err(_) if best_effort => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn sync_schema_to_partition_primaries(
     consensus: &ConsensusEngine,
     directory: &PartitionDirectorySnapshot,
     schema: &TableSchema,
 ) -> Result<()> {
-    let store = consensus.store();
-    let mut seen_leaders = BTreeSet::new();
-    for part in &directory.partitions {
-        let group = store
-            .find_replica_group(part.group_id)?
-            .ok_or(Error::NotFound)?;
-        if !seen_leaders.insert(group.leader_replica) {
-            continue;
-        }
-        let client = resolve_primary_client_for_leader(consensus, group.leader_replica)?;
-        client.sync_table_schema(schema)?;
-    }
-    Ok(())
+    for_each_partition_primary(consensus, directory, false, |client| {
+        client.sync_table_schema(schema)
+    })
 }
 
 /// Fan out a durable pending [`crate::store::TableSchemaPublication`] to every partition primary
@@ -112,12 +135,13 @@ pub(crate) fn reconcile_table_schema_publication(
     // A primary that missed initial creation may install this target only
     // after confirming the catalog incarnation under its local DDL lock.
     sync_schema_to_partition_primaries(consensus, &directory, &pub_rec.target_schema)?;
-    let committed = consensus.propose(ControllerCommand::CompleteTableSchemaPublication {
-        table_id,
-        schema_version: pub_rec.target_schema.schema_version,
-        expected_directory_epoch: directory.epoch,
-    })?;
-    committed.into_result()?;
+    consensus
+        .propose(ControllerCommand::CompleteTableSchemaPublication {
+            table_id,
+            schema_version: pub_rec.target_schema.schema_version,
+            expected_directory_epoch: directory.epoch,
+        })?
+        .into_result()?;
     Ok(())
 }
 
@@ -133,17 +157,11 @@ pub(crate) fn reconcile_all_table_schema_publications(
             Err(err @ (ProposeError::NotLeader { .. } | ProposeError::NoQuorum(_))) => {
                 return Err(err);
             }
-            Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
+            Err(err) if first_err.is_none() => first_err = Some(err),
+            Err(_) => {}
         }
     }
-    match first_err {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+    first_err.map_or(Ok(()), Err)
 }
 
 pub(super) fn drop_schema_on_partition_primaries(
@@ -151,19 +169,9 @@ pub(super) fn drop_schema_on_partition_primaries(
     directory: &PartitionDirectorySnapshot,
     table_id: TableId,
 ) {
-    let store = consensus.store();
-    let mut seen_leaders = BTreeSet::new();
-    for part in &directory.partitions {
-        let Ok(Some(group)) = store.find_replica_group(part.group_id) else {
-            continue;
-        };
-        if !seen_leaders.insert(group.leader_replica) {
-            continue;
-        }
-        if let Ok(client) = resolve_primary_client_for_leader(consensus, group.leader_replica) {
-            let _ = client.drop_table_schema(table_id);
-        }
-    }
+    let _ = for_each_partition_primary(consensus, directory, true, |client| {
+        client.drop_table_schema(table_id)
+    });
 }
 
 pub(super) fn resolve_table_schema(

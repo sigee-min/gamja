@@ -6,11 +6,9 @@
 //! `ReservePlatformTableId` command, whose apply step re-checks ownership, so concurrent ensures
 //! and user-table creates can never commit the same id twice.
 
+use super::{HttpResult, json_reply, propose_cmd, require_leader, table_audit};
 use crate::{
-    api::{error_response, ok_json, propose_error_response},
-    audit::AuditInput,
-    consensus::ConsensusEngine,
-    store::ControllerCommand,
+    api::error_response, audit::AuditInput, consensus::ConsensusEngine, store::ControllerCommand,
 };
 use contracts::table::{
     EnsurePlatformTableSpec, EnsuredPlatformTable, PlatformTableIdRecord, TableIdCatalog,
@@ -38,8 +36,6 @@ pub(crate) fn table_id_conflicts_total() -> u64 {
     TABLE_ID_CONFLICTS_TOTAL.load(Ordering::Relaxed)
 }
 
-type HttpResult<T> = std::result::Result<T, ControllerHttpResponse>;
-
 fn audit(peer: &PeerPrincipal, action: &str, records: &[PlatformTableIdRecord]) -> AuditInput {
     let target = match records {
         [one] => one.name().to_owned(),
@@ -50,16 +46,7 @@ fn audit(peer: &PeerPrincipal, action: &str, records: &[PlatformTableIdRecord]) 
         .map(|r| format!("{}={}", r.name(), r.table_id()))
         .collect::<Vec<_>>()
         .join(",");
-    AuditInput {
-        timestamp_ms: now_ms(),
-        actor: peer.node_id.clone(),
-        actor_role: peer.role,
-        action: action.into(),
-        target,
-        confirmation_digest: None,
-        outcome: "ok".into(),
-        detail,
-    }
+    table_audit(peer, now_ms(), action, target, detail)
 }
 
 /// Commit `records` as ONE all-or-nothing replicated command; `Ok(Err(e))` carries the domain
@@ -71,13 +58,14 @@ fn propose_reservation(
     records: Vec<PlatformTableIdRecord>,
 ) -> HttpResult<Result<(), Error>> {
     let audit = audit(peer, action, &records);
-    let committed = consensus
-        .propose(ControllerCommand::ReservePlatformTableIds {
+    Ok(propose_cmd(
+        consensus,
+        ControllerCommand::ReservePlatformTableIds {
             records,
             audit: Some(Box::new(audit)),
-        })
-        .map_err(propose_error_response)?;
-    Ok(committed.into_result().map(|_| ()))
+        },
+    )?
+    .map(|_| ()))
 }
 
 fn ensured(record: &PlatformTableIdRecord, created: bool) -> EnsuredPlatformTable {
@@ -103,6 +91,7 @@ fn ensure_one(
     peer: &PeerPrincipal,
     request: &PlatformRequest,
 ) -> HttpResult<EnsuredPlatformTable> {
+    require_leader(consensus)?;
     let spec = match request {
         PlatformRequest::Reserve(req) => &req.spec,
         PlatformRequest::Create { create } => create,
@@ -134,14 +123,15 @@ fn ensure_one(
             PlatformRequest::Create { .. } => {
                 let revision = store.raft_meta().revision;
                 let audit = audit(peer, "platform_table_ensure", std::slice::from_ref(&record));
-                let committed = consensus
-                    .propose(ControllerCommand::CreatePlatformTable {
+                propose_cmd(
+                    consensus,
+                    ControllerCommand::CreatePlatformTable {
                         record: Box::new(record.clone()),
                         expected_revision: revision,
                         audit: Some(Box::new(audit)),
-                    })
-                    .map_err(propose_error_response)?;
-                committed.into_result().map(|_| ())
+                    },
+                )?
+                .map(|_| ())
             }
         };
         match result {
@@ -161,13 +151,7 @@ pub(crate) fn handle_ensure_platform_table(
     peer: PeerPrincipal,
     req: PlatformRequest,
 ) -> ControllerHttpResponse {
-    if let Err(err) = consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    match ensure_one(consensus, &peer, &req) {
-        Ok(reply) => ok_json(&reply),
-        Err(resp) => resp,
-    }
+    json_reply(ensure_one(consensus, &peer, &req))
 }
 
 fn reject_conflict(peer: &PeerPrincipal, err: Error) -> ControllerHttpResponse {
@@ -193,6 +177,8 @@ fn adopt_all(
     peer: &PeerPrincipal,
     req: &AdoptPlatformTablesRequest,
 ) -> HttpResult<AdoptPlatformTablesReply> {
+    require_leader(consensus)?;
+    req.validate().map_err(error_response)?;
     let store = consensus.store();
     let mut tables = Vec::with_capacity(req.tables.len());
     let mut binds = Vec::new();
@@ -223,14 +209,5 @@ pub(crate) fn handle_adopt_platform_tables(
     peer: PeerPrincipal,
     req: AdoptPlatformTablesRequest,
 ) -> ControllerHttpResponse {
-    if let Err(err) = consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    if let Err(err) = req.validate() {
-        return error_response(err);
-    }
-    match adopt_all(consensus, &peer, &req) {
-        Ok(reply) => ok_json(&reply),
-        Err(resp) => resp,
-    }
+    json_reply(adopt_all(consensus, &peer, &req))
 }
