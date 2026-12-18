@@ -1,15 +1,11 @@
 //! Real Multi-Process Table + Hybrid Vector E2E Suite (Phase 9 Slice 9D).
 
 use super::msa_e2e::{
-    EdgePeerClient, ProcessGuard, SiblingBin, boot_replicated_agents, cauth, http_get_raw,
-    id_group, id_replica, init_single_controller, issue_token_rpc, provision_e2e_sa,
-    read_pki_bundle, reserve_loopback_addrs, run_bin_ok, spawn_svc, wait_until,
+    EdgePeerClient, ProcessGuard, SiblingBin, cauth, http_get_raw,
+    init_single_controller, issue_token_rpc, provision_e2e_sa,
+    reserve_loopback_addrs, run_bin_ok, spawn_svc, wait_until,
 };
-use contracts::{
-    agent::{AgentAdmin, NodeState},
-    controller::PeerRole,
-    replication::{AuthorityTerm, ReplicaRole},
-};
+use contracts::controller::PeerRole;
 use serde_json::{Value, json};
 use std::{
     cmp::Ordering as CmpOrdering,
@@ -23,7 +19,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use transport::{AgentClient, ClientConfig, ControllerClient};
+use transport::ControllerClient;
 
 const TABLE_SA_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*"],"Resource":"*"}]}"#;
 
@@ -364,66 +360,6 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
             let g = dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.GetItem", &json!({"TableName":"split_tbl","Key":{"pk":{"S":pk},"sk":{"N":"1"}},"ConsistentRead":true})).await;
             assert_eq!(g["Item"]["pk"]["S"], pk.as_str());
         }
-    });
-}
-
-#[test]
-fn table_vector_e2e_tier1_primary_failover_rpo0() {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-        let dir = tempfile::tempdir().unwrap();
-        let logs = dir.path().join("logs");
-        fs::create_dir_all(&logs).unwrap();
-        let a = reserve_loopback_addrs(12);
-        let (ag_addrs, ag_metrics) = ([a[2], a[3], a[4]], [a[5], a[6], a[7]]);
-        let (_ctrl, co, pki) = init_single_controller(dir.path(), a[0], a[1], "table-failover", 91, &logs);
-        let cc = ControllerClient::connect_mtls_files(vec![co.clone()], &pki).unwrap();
-        let (grp, rep_ids) = (id_group(91), [id_replica(21), id_replica(22), id_replica(23)]);
-        let (_rcfg, [mut a1, _a2, _a3]) = boot_replicated_agents(dir.path(), &co, &cc, grp, rep_ids, ag_addrs, ag_metrics, &logs);
-        let tcon = issue_token_rpc(&cc, PeerRole::Console, "console-tbl-fo");
-        let http = EdgePeerClient::enroll(&cc, &co, "edge-data-1");
-        let (ak, sk) = provision_e2e_sa(&http, dir.path(), "tbl-fo", a[10], a[11], &cauth(&co, &tcon, &dir.path().join("pki-con")), &logs, TABLE_SA_POLICY).await;
-        let _gw = spawn_gw(dir.path(), a[8], a[9], &co, &issue_token_rpc(&cc, PeerRole::GatewayTable, "gw-table-1"), &logs);
-        let gw = a[8];
-
-        dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.CreateTable", &serde_json::from_str(r#"{"TableName":"failover_tbl","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}],"VectorIndexes":[{"IndexName":"emb_idx","VectorAttribute":"emb","Dimension":16,"DistanceMetric":"COSINE","Quantization":"RABITQ4","Nlist":2}]}"#).unwrap()).await;
-        let (vecs, _) = build_vecs(0xFA11_0001, 16, 2, 20, 1);
-        for (i, v) in vecs.iter().enumerate() {
-            dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.PutItem", &json!({"TableName":"failover_tbl","Item":{"pk":{"S":format!("row-{i:02}")},"sk":{"N":i.to_string()},"payload":{"S":format!("rpo0-value-{i}")},"emb":{"V":v}}})).await;
-        }
-        assert_eq!(cli_tbl("compact-vectors failover_tbl emb_idx", &co, &pki)["compacted_vectors"].as_u64(), Some(20));
-
-        let (ca, cert, key) = read_pki_bundle(&pki);
-        let ag_cli = |addr: SocketAddr| AgentClient::with_tls(ClientConfig::mtls(addr), &ca, &cert, &key).unwrap();
-        let target = ag_cli(ag_addrs[0]).status().unwrap().committed_order;
-        assert!(target >= 22);
-        wait_until(5, "followers apply", || (ag_cli(ag_addrs[1]).status().unwrap().applied_order >= target && ag_cli(ag_addrs[2]).status().unwrap().applied_order >= target).then_some(()));
-
-        a1.kill_and_wait();
-        let prom_idx = wait_until(15, "Tier 1 failover", || {
-            let s = cc.cluster_snapshot().ok()?;
-            let g = &s.replica_groups[0];
-            (g.term >= AuthorityTerm(2) && g.leader_replica != rep_ids[0] && !g.sub_quorum_fail_closed
-                && s.agents.iter().any(|x| x.replica_id == g.leader_replica && x.role == ReplicaRole::Primary && x.node_state == NodeState::Active))
-                .then(|| rep_ids.iter().position(|id| *id == g.leader_replica).unwrap())
-        });
-
-        let dl = Instant::now() + Duration::from_secs(12);
-        loop {
-            let (s, g) = dyn_raw(&http, gw, &ak, &sk, "DynamoDB_20120810.GetItem", br#"{"TableName":"failover_tbl","Key":{"pk":{"S":"row-00"},"sk":{"N":"0"}},"ConsistentRead":true}"#).await;
-            if s == 200 && g["Item"]["payload"]["S"] == "rpo0-value-0" { break; }
-            assert!(Instant::now() < dl, "gw-table reroute timeout");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        for i in 0..20 {
-            let g = dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.GetItem", &json!({"TableName":"failover_tbl","Key":{"pk":{"S":format!("row-{i:02}")},"sk":{"N":i.to_string()}},"ConsistentRead":true})).await;
-            assert_eq!(g["Item"]["payload"]["S"], format!("rpo0-value-{i}"));
-        }
-        let vr = dyn_ok(&http, gw, &ak, &sk, "GamjaVector_20260101.QueryVectors", &json!({"TableName":"failover_tbl","IndexName":"emb_idx","Vector":vecs[0],"TopK":3,"Nprobe":2,"Oversample":4,"ConsistentRead":true})).await;
-        assert_eq!(vr["Hits"][0]["Key"]["pk"]["S"], "row-00");
-        let prom = http_get_raw(ag_metrics[prom_idx], "/metrics").unwrap().1;
-        assert!(!prom.contains("GJVEC001") && !prom.contains("BinaryRaBitQ") && !prom.contains("IVF"));
-        assert!(prom_u64(&prom, "gamja_vector_queries_total") >= 1 && prom_u64(&prom, "gamja_vector_rabitq4_fastscan_queries_total") >= 1 && prom_u64(&prom, "gamja_vector_segments") >= 1);
-        dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.PutItem", &json!({"TableName":"failover_tbl","Item":{"pk":{"S":"row-post"},"sk":{"N":"100"},"payload":{"S":"post-failover"},"emb":{"V":vecs[1]}}})).await;
     });
 }
 

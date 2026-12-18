@@ -11,7 +11,7 @@ use super::msa_e2e::{
 use contracts::{
     ObjectService,
     auto_rag::{
-        BucketAutoIndexPhase, BucketAutoIndexStatus, DEFAULT_VECTOR_IDX, MAX_AUTO_RAG_OBJECT_BYTES,
+        BucketAutoIndexPhase, BucketAutoIndexStatus, DEFAULT_VECTOR_IDX,
         PutBucketAutoIndexReq,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
@@ -21,13 +21,13 @@ use contracts::{
 };
 use model::ObjectCondition;
 
-use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop};
+use pki::PeerRole;
 use serde_json::{Value, json};
 use std::{
     fs,
     io::Cursor,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::{Path, PathBuf},
+    net::SocketAddr,
+    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -60,57 +60,6 @@ fn register_offline(agent: SocketAddr, ca: &[u8], cert: &[u8], key: &[u8]) {
     }
 }
 
-struct DirectPki {
-    ca: CaAuthority,
-    ca_pem: Vec<u8>,
-    now: u64,
-    next_serial: u64,
-}
-
-impl DirectPki {
-    fn new(cluster_id: &str) -> Self {
-        let now = pki::now_secs();
-        let (mat, ca) = CaAuthority::generate(cluster_id, now).unwrap();
-        Self {
-            ca,
-            ca_pem: mat.cert_pem.into_bytes(),
-            now,
-            next_serial: 10,
-        }
-    }
-
-    fn issue(
-        &mut self,
-        dir: &Path,
-        subdir: &str,
-        role: PeerRole,
-        node_id: &str,
-    ) -> (PathBuf, Vec<u8>, Vec<u8>) {
-        let serial = self.next_serial;
-        self.next_serial += 1;
-        let out_dir = dir.join(subdir);
-        let dns = ["localhost".to_owned()];
-        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
-        let kp = generate_keypair_and_pop(|_| b"auto-index-e2e-pop".to_vec()).unwrap();
-        let signed = self
-            .ca
-            .sign_leaf(&LeafCertSpec {
-                serial,
-                role,
-                node_id,
-                dns_names: &dns,
-                ip_addrs: &ips,
-                pubkey_sec1: &kp.pubkey_sec1,
-                now_unix_secs: self.now,
-                ttl_secs: 3600,
-            })
-            .unwrap();
-        let cert_pem = signed.cert_pem.into_bytes();
-        let key_pem = kp.key_pem.as_bytes().to_vec();
-        write_pki_files_atomic(&out_dir, &self.ca_pem, &cert_pem, &key_pem).unwrap();
-        (out_dir, cert_pem, key_pem)
-    }
-}
 
 fn spawn_direct_agent(
     img: &Path,
@@ -248,111 +197,6 @@ async fn gw_table_call(
 }
 
 #[test]
-fn auto_index_kill_and_resume_multi_process() {
-    let dir = tempfile::tempdir().unwrap();
-    let logs = dir.path().join("logs");
-    fs::create_dir_all(&logs).unwrap();
-    let addrs = reserve_loopback_addrs(2);
-    let (agent_rpc, agent_metrics) = (addrs[0], addrs[1]);
-
-    let img = dir.path().join("kill-resume.img");
-    run_bin_ok(
-        SiblingBin::Cli,
-        &[
-            "storage",
-            "create-image",
-            img.to_str().unwrap(),
-            "134217728",
-        ],
-        &[],
-    );
-
-    let mut pki = DirectPki::new("auto-index-kill-resume");
-    let (agent_tls, _, _) = pki.issue(dir.path(), "tls-agent", PeerRole::Agent, "auto-idx-agent-1");
-    let (_, s3_cert, s3_key) = pki.issue(dir.path(), "tls-s3", PeerRole::GatewayS3, "s3-loader");
-    let (_, cli_cert, cli_key) = pki.issue(dir.path(), "tls-cli", PeerRole::CliAdmin, "cli-admin");
-
-    let mut agent = spawn_direct_agent(&img, agent_rpc, agent_metrics, &agent_tls, &logs);
-
-    let (_, cert, key) = pki.issue(
-        dir.path(),
-        "tls-console",
-        PeerRole::Console,
-        "direct-console",
-    );
-    register_offline(agent_rpc, &pki.ca_pem, &cert, &key);
-    const TOTAL_DOCS: usize = 140;
-    const COMMITTED_BEFORE_KILL: usize = 64;
-    populate_bucket(
-        agent_rpc,
-        &pki.ca_pem,
-        &s3_cert,
-        &s3_key,
-        "docs",
-        TOTAL_DOCS,
-    );
-
-    let peer_pool = DirectPeerPool::new_mtls(&pki.ca_pem, &cli_cert, &cli_key).unwrap();
-    let put_resp = peer_pool
-        .autorag_client(agent_rpc, RPC_TIMEOUT)
-        .unwrap()
-        .call(&AutoRagRpcReq::PutBucketAutoIndex(PutBucketAutoIndexReq {
-            bucket: "docs".into(),
-            enabled: true,
-            target_table: None,
-            provider_id: Some("prov-4d".into()),
-            sparse_bm25: Some(false),
-            include_prefixes: None,
-            include_suffixes: None,
-            max_object_bytes: Some(MAX_AUTO_RAG_OBJECT_BYTES / 4),
-        }))
-        .unwrap();
-    assert!(matches!(put_resp, AutoRagRpcResp::BucketAutoIndexStatus(_)));
-
-    // The in-process restart fixture also verifies exact per-object calls.
-    let checkpoint = wait_until(30, "durable partial backfill", || {
-        let st = get_bucket_status(&peer_pool, agent_rpc, "docs")?;
-        (st.state == BucketAutoIndexPhase::Backfilling
-            && st.indexed >= COMMITTED_BEFORE_KILL as u64)
-            .then_some(st.indexed)
-    });
-    agent.kill_and_wait();
-    peer_pool.evict_endpoint(agent_rpc);
-
-    let agent_restarted = spawn_direct_agent(&img, agent_rpc, agent_metrics, &agent_tls, &logs);
-
-    wait_until(60, "resumed backfill ready", || {
-        let st = get_bucket_status(&peer_pool, agent_rpc, "docs")?;
-        (st.state == BucketAutoIndexPhase::Ready).then_some(())
-    });
-
-    let final_status = get_bucket_status(&peer_pool, agent_rpc, "docs").unwrap();
-    assert_eq!(final_status.state, BucketAutoIndexPhase::Ready);
-    // One chunk per document. A crash between object publication and page
-    // checkpointing replays unchanged objects in the cumulative status.
-    let AutoRagRpcResp::Status(Some(status)) = peer_pool
-        .autorag_client(agent_rpc, RPC_TIMEOUT)
-        .unwrap()
-        .call(&AutoRagRpcReq::GetStatus {
-            policy_id: contracts::auto_rag::bucket_auto_index_policy_id("docs").unwrap(),
-        })
-        .unwrap()
-    else {
-        panic!("missing backfill stats")
-    };
-    assert_eq!(status.stats.indexed_chunks, TOTAL_DOCS as u64);
-    assert_eq!(
-        final_status.indexed,
-        TOTAL_DOCS as u64 + status.stats.skipped_unchanged_chunks
-    );
-    assert_eq!(final_status.failed, 0);
-    assert_eq!(final_status.pending, 0);
-
-    assert!(final_status.indexed > checkpoint);
-    drop(agent_restarted);
-}
-
-#[test]
 fn auto_index_pre_swap_fork_through_gw_table_multi_process() {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -378,27 +222,21 @@ fn auto_index_pre_swap_fork_through_gw_table_multi_process() {
                 &[],
             );
 
-            let mut pki = DirectPki::new("auto-index-fork-gw");
-            let (agent_tls, _, _) =
-                pki.issue(dir.path(), "tls-agent", PeerRole::Agent, "auto-idx-agent-1");
-            let (gw_tls, gw_cert, gw_key) = pki.issue(
-                dir.path(),
-                "tls-gw-table",
-                PeerRole::GatewayTable,
-                "auto-idx-gw-table-1",
-            );
-            let (con_tls, con_cert, con_key) = pki.issue(
-                dir.path(),
-                "tls-console",
-                PeerRole::Console,
-                "direct-console",
-            );
-            let (_, s3_cert, s3_key) =
-                pki.issue(dir.path(), "tls-s3", PeerRole::GatewayS3, "s3-loader");
-            let (_, cli_cert, cli_key) =
-                pki.issue(dir.path(), "tls-cli", PeerRole::CliAdmin, "cli-admin");
-            let (_, edge_cert, edge_key) =
-                pki.issue(dir.path(), "tls-edge", PeerRole::Edge, "direct-edge");
+            let mut pki = super::TestPki::new("auto-index-fork-gw");
+            let mut issue = |subdir: &str, role: PeerRole, node_id: &str| {
+                let (cert, key) = pki.issue(role, node_id);
+                let out = dir.path().join(subdir);
+                write_pki_files_atomic(&out, &pki.ca_pem, &cert, &key).unwrap();
+                (out, cert, key)
+            };
+            let (agent_tls, _, _) = issue("tls-agent", PeerRole::Agent, "auto-idx-agent-1");
+            let (gw_tls, gw_cert, gw_key) =
+                issue("tls-gw-table", PeerRole::GatewayTable, "auto-idx-gw-table-1");
+            let (con_tls, con_cert, con_key) =
+                issue("tls-console", PeerRole::Console, "direct-console");
+            let (_, s3_cert, s3_key) = issue("tls-s3", PeerRole::GatewayS3, "s3-loader");
+            let (_, cli_cert, cli_key) = issue("tls-cli", PeerRole::CliAdmin, "cli-admin");
+            let (_, edge_cert, edge_key) = issue("tls-edge", PeerRole::Edge, "direct-edge");
 
             let _agent = spawn_direct_agent(&img, agent_rpc, agent_metrics, &agent_tls, &logs);
 

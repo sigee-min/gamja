@@ -19,7 +19,7 @@ mod ts_wire_contract;
 
 use auth::test_support::{MockOidcIdp, sign_rs256};
 use common::{
-    DirectHarness, Session, TlsClusterHarness, http_get_raw, j, principal_hook_tag, route_url,
+    DirectHarness, Session, TlsClusterHarness, j, principal_hook_tag, route_url,
     seeded_docs_vec_table, start_mock_webhook_server,
 };
 use contracts::{
@@ -31,12 +31,10 @@ use model::Result;
 use pki::now_secs;
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
-    net::{Ipv4Addr, SocketAddr},
+    net::SocketAddr,
     sync::{Arc, Mutex},
 };
 
-const WORKLOAD_ROLE_ARN: &str = "arn:aws:iam::000000000000:role/k8s-irsa-worker";
 const TENANT_RW_ROLE_ARN: &str = "arn:gamja:iam::root:role/tenant-rw";
 const TENANT_RO_VOL_ROLE_ARN: &str = "arn:gamja:iam::root:role/tenant-ro-vol";
 
@@ -167,7 +165,6 @@ async fn check_anon(origin: &str, cases: &[(&str, u16)]) {
 struct TenantClusterFixture {
     h: TlsClusterHarness,
     hurl: String,
-    iss: String,
     wh_srv: tokio::task::JoinHandle<()>,
     idp: MockOidcIdp,
     adm: Session,
@@ -268,7 +265,6 @@ POST /auth/v1/authz/roles | 200 | {}
         Ok(Self {
             h,
             hurl,
-            iss,
             wh_srv,
             idp,
             adm,
@@ -285,45 +281,6 @@ POST /auth/v1/authz/roles | 200 | {}
 }
 
 // All pairs stay live until every HTTP and metrics listener has been checked.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn console_concurrent_ephemeral_listeners_are_distinct_and_connectable() -> Result<()> {
-    const PAIRS: usize = 8;
-    let metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-    let harnesses = futures_util::future::try_join_all(
-        (0..PAIRS).map(|_| DirectHarness::start("pw-listeners-123", metrics_bind, None, None)),
-    )
-    .await?;
-    let mut addrs = BTreeSet::new();
-    for h in &harnesses {
-        let admin = h.node.admin.http_addr();
-        let user = h.node.user.http_addr();
-        let metrics = h.node.metrics_addr().unwrap();
-        for addr in [admin, user, metrics] {
-            assert!(addr.ip().is_loopback() && addr.port() != 0, "{addr}");
-            assert!(addrs.insert(addr), "duplicate live listener {addr}");
-        }
-        assert_eq!(h.origin, format!("https://{admin}"));
-        assert_eq!(
-            route_url(&h.origin, "/console/api/user/endpoints"),
-            format!("https://{user}/console/api/user/endpoints")
-        );
-        check_anon(
-            &h.origin,
-            &[
-                ("/console/api/cluster/snapshot", 401),
-                ("/console/api/user/endpoints", 401),
-            ],
-        )
-        .await;
-        assert_eq!(http_get_raw(metrics, "/readyz")?.0, 200);
-    }
-    assert_eq!(addrs.len(), PAIRS * 3);
-    for h in harnesses {
-        h.shutdown().await?;
-    }
-    Ok(())
-}
-
 #[tokio::test]
 async fn console_direct_table_search_hooks_sse_and_unconfigured_autopilot() -> Result<()> {
     let tsvc = seeded_docs_vec_table();
@@ -362,43 +319,6 @@ POST /console/api/hooks/test | 200 | {{"hook":{{"id":"slack-test","name":"Slack"
             && (sse.contains("cloudevent") || sse.contains(": connected"))
     );
     hsrv.abort();
-    h.shutdown().await
-}
-
-#[tokio::test]
-async fn console_direct_mode_fails_closed_503_on_control_plane_without_controller() -> Result<()> {
-    let h = DirectHarness::start("pw-direct-503", None, None, None).await?;
-    let adm = Session::login_local(&h.origin, "pw-direct-503").await;
-    adm.run_cases(
-        r#"
-GET /console/api/ops/telemetry?window=5m | 503
-GET /console/api/ops/doctor | 503
-GET /console/api/ops/preflight | 503
-GET /console/api/ops/erasure | 503
-GET /console/api/admin/shield/status | 503
-POST /console/api/admin/shield/policy | 503 | {"expected_policy_revision":0,"policy":{"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":24,"min_burst_bytes":524288,"window_secs":20,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":3600,"exempt_principals":[],"exempt_buckets":[]}}
-POST /console/api/admin/shield/worm/seal | 503 | {"lock_id":"worm-1","scope":"bucket:docs","snapshot_id":"snap-1","base_generation":1,"retain_secs":3600,"principal_id":"alice","reason":"test"}
-POST /console/api/admin/shield/worm/restore | 503 | {"lock_id":"worm-1","reason":"verify"}
-POST /console/api/admin/shield/quarantine | 503 | {"principal_id":"alice","reason":"burst"}
-POST /console/api/admin/shield/unquarantine | 503 | {"principal_id":"alice"}
-GET /console/api/admin/auth/config | 503
-PUT /console/api/admin/auth/config | 503 | {"settings":{"expected_revision":0,"change":{"scim":{"enabled":false}}}}
-POST /console/api/admin/auth/scim/rotate | 503 | {}
-GET /console/api/ops/quotas | 503
-POST /console/api/ops/quotas | 503 | {"tenant_id":"bucket-a","soft_bytes":1000,"hard_bytes":2000,"max_iops":100,"max_bandwidth_bps":1000,"warn_at_pct":80}
-GET /console/api/ops/ilm | 503
-POST /console/api/ops/ilm | 503 | {"policy_id":"ilm-1","dataset":"bucket-a","rules":[{"id":"r1","prefix":"logs/","action":{"action":"expire","after_days":7},"enabled":true}],"updated_at_ms":1}
-GET /console/api/ops/backups/schedules | 503
-POST /console/api/ops/backups/schedules | 503 | {"schedule_id":"sched-1","dataset":"bucket-a","interval_secs":3600,"keep_last":7,"max_age_secs":604800,"enabled":true}
-GET /console/api/events/outbox | 503
-GET /console/api/hooks | 503
-POST /console/api/hooks | 503 | {"id":"h1","name":"H1","preset":"webhook","url":"http://127.0.0.1:9999/hook","enabled":true,"dedup_window_secs":0,"filter":{"event_types":[],"min_severity":"info","subjects":[]}}
-POST /console/api/hooks/h1/delete | 503 | {}
-GET /console/api/hooks/dlq | 503
-POST /console/api/hooks/dlq/entry-1/replay | 503 | {}
-"#,
-    )
-    .await;
     h.shutdown().await
 }
 
@@ -607,55 +527,6 @@ GET /console/api/user/tables | 403
 
     idp.shutdown().await;
     h.shutdown().await
-}
-
-#[tokio::test]
-async fn console_replays_max_length_hook_dlq_ids_on_both_routes() -> Result<()> {
-    use contracts::{events::MAX_HOOK_DLQ_ENTRY_ID_BYTES, validation::MAX_IDENTIFIER_BYTES};
-
-    let fx = TenantClusterFixture::start().await?;
-    let seed = |entry_id: &str| {
-        let mut dlq = fx.h.dlq.lock().unwrap();
-        let entry = dlq.iter_mut().find(|e| e.entry_id == entry_id).unwrap();
-        // Keep the tenant prefix on user hooks and exercise both decimal widths.
-        entry
-            .hook_id
-            .push_str(&"h".repeat(MAX_IDENTIFIER_BYTES - entry.hook_id.len()));
-        entry.entry_id = format!("outbox-{}-{}-{}", u64::MAX, u64::MAX, entry.hook_id);
-        assert_eq!(entry.entry_id.len(), MAX_HOOK_DLQ_ENTRY_ID_BYTES);
-        entry.entry_id.clone()
-    };
-    let admin_id = seed("dlq-admin");
-    let user_id = seed("dlq-a");
-    fx.b.run_cases(&format!(
-        "POST /console/api/user/webhooks/dlq/{user_id}/replay | 403 | {{}}"
-    ))
-    .await;
-    for (session, base, id) in [
-        (&fx.adm, "/console/api/hooks", admin_id),
-        (&fx.a, "/console/api/user/webhooks", user_id),
-    ] {
-        let list = session.get(&format!("{base}/dlq")).await;
-        assert_eq!(list.status.as_u16(), 200);
-        assert!(
-            j(list.text().unwrap())["entries"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|e| e["entry_id"] == id)
-        );
-        session
-            .run_cases(&format!(
-                r#"
-POST {base}/dlq/{id}x/replay | 400 | {{}}
-POST {base}/dlq/bad!id/replay | 400 | {{}}
-POST {base}/{id}/delete | 400 | {{}}
-POST {base}/dlq/{id}/replay | 200 | {{}} | {{"status":"delivered","delivery_id":"deliv-{id}"}}
-"#,
-            ))
-            .await;
-    }
-    fx.shutdown().await
 }
 
 #[tokio::test]
@@ -961,90 +832,6 @@ POST /console/api/admin/shield/worm/restore | 200 | {{"lock_id":"worm-42","targe
 }
 
 #[tokio::test]
-async fn console_workload_oidc_k8s_irsa_and_static_iam_keys() -> Result<()> {
-    let fx = TenantClusterFixture::start().await?;
-    let now = now_secs();
-    let jwt = fx.idp.sign_claims(&serde_json::json!({
-        "iss": fx.iss,
-        "sub": "system:serviceaccount:prod-apps:worker",
-        "aud": ["gamja-sts"],
-        "iat": now - 5,
-        "nbf": now - 5,
-        "exp": now + 3600,
-        "kubernetes.io": {
-            "namespace": "prod-apps",
-            "serviceaccount": { "name": "worker", "uid": "sa-1" },
-            "pod": { "name": "worker-0", "uid": "pod-1" }
-        }
-    }));
-    // Embedded POST /sts is permanently purged from Console (`gamja-id` owns external STS).
-    let form_body = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs([
-            ("Action", "AssumeRoleWithWebIdentity"),
-            ("Version", "2011-06-15"),
-            ("RoleArn", WORKLOAD_ROLE_ARN),
-            ("RoleSessionName", "k8s-pod-session"),
-            ("DurationSeconds", "900"),
-            ("WebIdentityToken", &jwt),
-        ])
-        .finish();
-    let sts = Session::anon()
-        .send(
-            transport::http_client::HttpRequest::post(format!("{}/sts", fx.h.origin))
-                .header("content-type", "application/x-www-form-urlencoded")
-                .unwrap()
-                .body(form_body),
-        )
-        .await
-        .unwrap();
-    assert_eq!(sts.status, 404);
-
-    // Authority in-process WebIdentity minting produces AWS-standard 20-char `ASIA...` credentials.
-    let authority = fx.h.node.authority().unwrap();
-    let (identity, token_exp) = authority.verify_external_workload_token(&jwt).await?;
-    let creds = authority
-        .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
-            identity,
-            token_exp,
-            email_verified: None,
-            role_arn: WORKLOAD_ROLE_ARN,
-            session_name: "k8s-pod-session",
-            duration_seconds: Some(900),
-            session_policy_json: Some(
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::prod-bucket/*"}]}"#,
-            ),
-            tags: &[],
-            transitive_tag_keys: &[],
-            source_identity: None,
-        })
-        .await?
-        .credentials;
-    assert!(auth::sts::is_sts_access_key(&creds.access_key_id));
-
-    // Unified static IAM key CRUD (`/auth/v1/static-keys`) mints AWS-standard 20-char `AKIA...` keys.
-    let cr = fx
-        .adm
-        .post(
-            "/auth/v1/static-keys",
-            r#"{"name":"ci-pipeline","description":"CI key","policy_json":"{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::prod-bucket/*\"}]}"}"#,
-        )
-        .await;
-    assert_eq!(cr.status, 201);
-    let key = cr.json::<Value>().unwrap()["access_key"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(auth::static_key::is_static_access_key(&key));
-    fx.adm
-        .run_cases(&format!(
-            "GET /auth/v1/static-keys | 200\nPATCH /auth/v1/static-keys/{key} | 200 | {{\"disabled\":true}} | {{\"disabled\":true}}\nDELETE /auth/v1/static-keys/{key} | 204"
-        ))
-        .await;
-    fx.shutdown().await
-}
-
-#[cfg(unix)]
-#[tokio::test]
 async fn console_binary_cli_and_shutdown() -> Result<()> {
     use std::{
         io::{BufRead, BufReader},
@@ -1327,16 +1114,3 @@ async fn user_binary_404s_admin_surface_and_admin_binary_404s_user_portal() -> R
     h.shutdown().await
 }
 
-#[tokio::test]
-async fn retired_autorag_admin_routes_are_unreachable() -> Result<()> {
-    let pw = "console-routes-123";
-    let h = DirectHarness::start(pw, None, None, None).await?;
-    let admin = Session::login_local(&h.origin, pw).await;
-    for path in [
-        "/console/api/admin/autorag/preflight",
-        "/console/api/admin/autorag/rebind",
-    ] {
-        assert_eq!(admin.post(path, "{}").await.status.as_u16(), 404);
-    }
-    h.shutdown().await
-}

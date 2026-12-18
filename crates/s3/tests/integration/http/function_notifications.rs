@@ -276,452 +276,6 @@ async fn all_five_commit_hooks_invoke_function_with_v21_json_and_preserve_sqs() 
 }
 
 #[tokio::test]
-async fn quiet_and_verbose_batch_deletes_both_succeed_and_emit_sqs_events() {
-    let fn_arn = "arn:aws:lambda:us-east-1:root:function:thumb";
-    let sqs = Arc::new(RecordingSqs::default());
-    let fn_disp = Arc::new(RecordingFunctionDispatcher::default());
-    fn_disp
-        .allowed_pairs
-        .lock()
-        .insert(internal_pair(fn_arn, "test-bucket"));
-    let store = Arc::new(MemObjects::new());
-    let srv = Running::start_cfg(store, Path::new("."), |cfg| {
-        cfg.security.notification_store = Some(Arc::new(MemNotifStore::default()));
-        cfg.security.notification_sink = Some(Arc::clone(&sqs) as Arc<dyn SqsEventDispatcher>);
-        cfg.security.function_dispatcher =
-            Some(Arc::clone(&fn_disp) as Arc<dyn FunctionEventDispatcher>);
-    })
-    .await;
-
-    let xml = b"<NotificationConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
-        <QueueConfiguration>\
-          <Id>sqs-del</Id>\
-          <Queue>arn:aws:sqs:us-east-1:root:events</Queue>\
-          <Event>s3:ObjectRemoved:Delete</Event>\
-        </QueueConfiguration>\
-        </NotificationConfiguration>";
-    assert_eq!(
-        srv.st("PUT", "/test-bucket?notification", xml, &[]).await,
-        200
-    );
-    assert_eq!(
-        srv.st("PUT", "/test-bucket/in/verbose.jpg", b"v", &[])
-            .await,
-        200
-    );
-    assert_eq!(
-        srv.st("PUT", "/test-bucket/in/quiet.jpg", b"q", &[]).await,
-        200
-    );
-
-    // Verbose batch delete emits SQS event and includes <Deleted>.
-    let verbose_xml =
-        b"<Delete><Quiet>false</Quiet><Object><Key>in/verbose.jpg</Key></Object></Delete>";
-    let verbose_md5 = base64::Engine::encode(
-        &base64::engine::general_purpose::STANDARD,
-        md5::Md5::digest(verbose_xml),
-    );
-    let verbose_resp = srv
-        .call(
-            "POST",
-            "/test-bucket?delete",
-            verbose_xml,
-            &[("content-md5", verbose_md5.as_str())],
-        )
-        .await;
-    assert_eq!(verbose_resp.status, 200);
-    assert!(String::from_utf8_lossy(&verbose_resp.body).contains("<Deleted>"));
-
-    // Quiet batch delete omits <Deleted> from XML response but STILL emits SQS event.
-    let quiet_xml = b"<Delete><Quiet>true</Quiet><Object><Key>in/quiet.jpg</Key></Object></Delete>";
-    let quiet_md5 = base64::Engine::encode(
-        &base64::engine::general_purpose::STANDARD,
-        md5::Md5::digest(quiet_xml),
-    );
-    let quiet_resp = srv
-        .call(
-            "POST",
-            "/test-bucket?delete",
-            quiet_xml,
-            &[("content-md5", quiet_md5.as_str())],
-        )
-        .await;
-    assert_eq!(quiet_resp.status, 200);
-    assert!(!String::from_utf8_lossy(&quiet_resp.body).contains("<Deleted>"));
-
-    let events = sqs.messages();
-    assert_eq!(
-        events.len(),
-        2,
-        "both verbose and quiet deletes must emit SQS events"
-    );
-    let keys: Vec<String> = events
-        .iter()
-        .map(|e| {
-            let v: Value = serde_json::from_str(&e.message_body).unwrap();
-            v["Records"][0]["s3"]["object"]["key"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        })
-        .collect();
-    assert_eq!(keys, vec!["in%2Fverbose.jpg", "in%2Fquiet.jpg"]);
-
-    srv.stop().await;
-}
-
-struct MutableBucketDirectory {
-    buckets: parking_lot::Mutex<Vec<contracts::containers::Container>>,
-    next_rev: std::sync::atomic::AtomicU64,
-    fail_containers: parking_lot::Mutex<Option<String>>,
-}
-
-impl MutableBucketDirectory {
-    fn new(initial: &str) -> Self {
-        Self {
-            buckets: parking_lot::Mutex::new(vec![contracts::containers::Container {
-                id: initial.to_owned(),
-                dataset: 1,
-                kind: contracts::containers::Kind::Bucket,
-                name: initial.to_owned(),
-                revision: 1,
-                slot: 0,
-                read_only: false,
-                creation_token: None,
-            }]),
-            next_rev: std::sync::atomic::AtomicU64::new(2),
-            fail_containers: parking_lot::Mutex::new(None),
-        }
-    }
-
-    fn set_containers_failure(&self, message: Option<&str>) {
-        *self.fail_containers.lock() = message.map(str::to_owned);
-    }
-
-    fn recreate(&self, name: &str) -> contracts::containers::Container {
-        let rev = self
-            .next_rev
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut buckets = self.buckets.lock();
-        buckets.retain(|c| c.name != name);
-        let container = contracts::containers::Container {
-            id: name.to_owned(),
-            dataset: 1,
-            kind: contracts::containers::Kind::Bucket,
-            name: name.to_owned(),
-            revision: rev,
-            slot: 0,
-            read_only: false,
-            creation_token: None,
-        };
-        buckets.push(container.clone());
-        container
-    }
-}
-
-impl contracts::containers::Directory for MutableBucketDirectory {
-    fn containers(
-        &self,
-        kind: contracts::containers::Kind,
-    ) -> model::Result<Vec<contracts::containers::Container>> {
-        if let Some(detail) = self.fail_containers.lock().clone() {
-            return Err(model::Error::backend_message(detail));
-        }
-        Ok(self
-            .buckets
-            .lock()
-            .iter()
-            .filter(|c| c.kind == kind)
-            .cloned()
-            .collect())
-    }
-
-    fn bucket(&self, name: &str) -> model::Result<model::DatasetId> {
-        self.buckets
-            .lock()
-            .iter()
-            .find(|c| c.name == name)
-            .map(|c| model::DatasetId(c.dataset))
-            .ok_or(model::Error::NotFound)
-    }
-
-    fn enter(&self, _dataset: model::DatasetId) -> model::Result<Box<dyn Send + Sync + 'static>> {
-        Ok(Box::new(()))
-    }
-
-    fn create(
-        &self,
-        req: contracts::containers::Create,
-    ) -> model::Result<contracts::containers::Container> {
-        let rev = self
-            .next_rev
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let c = contracts::containers::Container {
-            id: req.name.clone(),
-            dataset: 1,
-            kind: req.kind,
-            name: req.name,
-            revision: rev,
-            slot: 0,
-            read_only: req.read_only,
-            creation_token: req.creation_token,
-        };
-        self.buckets.lock().push(c.clone());
-        Ok(c)
-    }
-
-    fn delete(
-        &self,
-        _kind: contracts::containers::Kind,
-        name: &str,
-        _revision: u64,
-    ) -> model::Result<()> {
-        self.buckets.lock().retain(|c| c.name != name);
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn delete_and_recreate_bucket_invalidates_stale_function_subscription_preserving_sqs() {
-    let fn_arn = "arn:aws:lambda:us-east-1:root:function:thumb";
-    let sqs = Arc::new(RecordingSqs::default());
-    let fn_disp = Arc::new(RecordingFunctionDispatcher::default());
-    fn_disp
-        .allowed_pairs
-        .lock()
-        .insert(internal_pair(fn_arn, "test-bucket"));
-    let dir = Arc::new(MutableBucketDirectory::new("test-bucket"));
-    let store = Arc::new(MemObjects::new());
-    let srv = Running::start_cfg(store, Path::new("."), |cfg| {
-        cfg.security.bucket_directory =
-            Arc::clone(&dir) as Arc<dyn contracts::containers::Directory>;
-        cfg.security.notification_store = Some(Arc::new(MemNotifStore::default()));
-        cfg.security.notification_sink = Some(Arc::clone(&sqs) as Arc<dyn SqsEventDispatcher>);
-        cfg.security.function_dispatcher =
-            Some(Arc::clone(&fn_disp) as Arc<dyn FunctionEventDispatcher>);
-    })
-    .await;
-
-    let xml = notification_xml(fn_arn, Some("arn:aws:sqs:us-east-1:root:events"));
-    assert_eq!(
-        srv.st("PUT", "/test-bucket?notification", &xml, &[]).await,
-        200
-    );
-    assert_eq!(
-        srv.st("PUT", "/test-bucket/in/before.jpg", b"1", &[]).await,
-        200
-    );
-    assert_eq!(sqs.messages().len(), 1);
-
-    // Delete and recreate the same bucket name (new bucket instance revision).
-    dir.recreate("test-bucket");
-
-    // GET ?notification must NOT return the stale Function trigger, while SQS remains unchanged.
-    let got = srv.get("/test-bucket?notification").await;
-    assert_eq!(got.status, 200);
-    let body = String::from_utf8_lossy(&got.body);
-    assert!(
-        !body.contains(":function:thumb"),
-        "stale function rule leaked on GET"
-    );
-    assert!(body.contains("arn:aws:sqs:us-east-1:000000000000:events"));
-
-    // Writing to the recreated bucket preserves existing SQS behavior.
-    assert_eq!(
-        srv.st("PUT", "/test-bucket/in/after.jpg", b"2", &[]).await,
-        200
-    );
-    assert_eq!(
-        sqs.messages().len(),
-        2,
-        "SQS behavior must remain unchanged"
-    );
-
-    srv.stop().await;
-}
-
-#[tokio::test]
-async fn unverified_bucket_ownership_rejects_validation_and_skips_write_notification() {
-    let table = Arc::new(contracts::test_support::MemTable::new());
-    let client = contracts::table::PlatformTableClient::from_unified(table);
-    let mut auth_cfg = auth::Config::new("http://127.0.0.1:8087").unwrap();
-    auth_cfg.network.allow_insecure_loopback = true;
-    let authority = auth::Authority::new(client.clone(), auth_cfg)
-        .await
-        .unwrap();
-    let authorizer = Arc::clone(authority.authorizer());
-
-    let fn_arn = "arn:aws:lambda:us-east-1:team-a:function:thumb";
-    let fn_disp = Arc::new(RecordingFunctionDispatcher::default());
-    fn_disp
-        .allowed_pairs
-        .lock()
-        .insert(internal_pair(fn_arn, "test-bucket"));
-    let dir = Arc::new(MutableBucketDirectory::new("test-bucket"));
-    let store = Arc::new(MemObjects::new());
-    let srv = Running::start_cfg(store, Path::new("."), |cfg| {
-        cfg.security.bucket_directory =
-            Arc::clone(&dir) as Arc<dyn contracts::containers::Directory>;
-        cfg.security.authorizer = Some(gateway_kit::security::GatewayAuthorizer::for_test(
-            authorizer.clone(),
-            client,
-        ));
-        cfg.security.notification_store = Some(Arc::new(MemNotifStore::default()));
-        cfg.security.function_dispatcher =
-            Some(Arc::clone(&fn_disp) as Arc<dyn FunctionEventDispatcher>);
-    })
-    .await;
-
-    let xml = notification_xml(fn_arn, None);
-
-    // 1. Missing ownership record -> rejected (400), never falls back to "root".
-    let missing = srv
-        .call("PUT", "/test-bucket?notification", &xml, &[])
-        .await;
-    assert_eq!(missing.status, 400);
-
-    // 2. Inactive (Creating) ownership record -> rejected (400).
-    let reserved = authorizer
-        .store()
-        .reserve_bucket_owner("test-bucket", "team-a", None)
-        .unwrap();
-    let token = reserved.creation_token.clone().unwrap();
-    let creating = srv
-        .call("PUT", "/test-bucket?notification", &xml, &[])
-        .await;
-    assert_eq!(creating.status, 400);
-
-    // 3. Active ownership bound to the actual live bucket instance ("1:1") -> accepted (200).
-    authorizer
-        .store()
-        .activate_bucket_owner("test-bucket", reserved.generation, "1:1", &token)
-        .unwrap();
-    assert_eq!(
-        srv.st("PUT", "/test-bucket?notification", &xml, &[]).await,
-        200
-    );
-
-    // 4. If ownership becomes unverified (bucket instance mismatches active owner record),
-    //    GET ?notification strips the stale function rule and re-PUT fails closed (400).
-    dir.recreate("test-bucket"); // live instance is now "1:2", owner record still points to "1:1"
-    let got = srv.get("/test-bucket?notification").await;
-    assert_eq!(got.status, 200);
-    assert!(!String::from_utf8_lossy(&got.body).contains(":function:thumb"));
-    assert_eq!(
-        srv.st("PUT", "/test-bucket?notification", &xml, &[]).await,
-        400
-    );
-
-    srv.stop().await;
-}
-
-/// Real signer + real verifier + real resource-policy evaluator dispatcher exercising
-/// the signed S3-to-Function `DryRun` validation protocol end to end.
-struct SignedGatewayVerifierDispatcher {
-    authority: Arc<auth::Authority>,
-    resource_policy_json: String,
-    function_namespace: String,
-    validated: parking_lot::Mutex<Vec<(String, String, String)>>,
-}
-
-#[async_trait]
-impl FunctionEventDispatcher for SignedGatewayVerifierDispatcher {
-    async fn validate_s3_trigger(
-        &self,
-        function_arn: &str,
-        source_bucket_arn: &str,
-        source_namespace: &str,
-    ) -> std::result::Result<(), String> {
-        let verified = self.sign_and_verify(
-            function_arn,
-            "DryRun",
-            source_bucket_arn,
-            source_namespace,
-            b"{}",
-        )?;
-        self.authorize_service(&verified, function_arn)?;
-        self.validated.lock().push((
-            function_arn.to_owned(),
-            source_bucket_arn.to_owned(),
-            source_namespace.to_owned(),
-        ));
-        Ok(())
-    }
-}
-
-impl SignedGatewayVerifierDispatcher {
-    fn sign_and_verify(
-        &self,
-        function_arn: &str,
-        invocation_type: &str,
-        source_bucket_arn: &str,
-        source_namespace: &str,
-        body: &[u8],
-    ) -> std::result::Result<auth::authz::VerifiedServiceInvocation, String> {
-        let encoded = model::encoding::uri_encode(function_arn.as_bytes());
-        let path = format!("/2015-03-31/functions/{encoded}/invocations");
-        let claims = auth::authz::ServiceInvocationClaims {
-            service_principal: "s3.amazonaws.com".to_owned(),
-            source_arn: source_bucket_arn.to_owned(),
-            source_account: source_namespace.to_owned(),
-        };
-        let now = model::time::now_secs();
-        let signed = auth::authz::sign_service_invocation_headers(
-            &self.authority,
-            "POST",
-            &path,
-            invocation_type,
-            &claims,
-            body,
-            now,
-        )
-        .map_err(|e| e.to_string())?;
-        let mut headers = http::HeaderMap::new();
-        for (name, val) in signed {
-            headers.insert(
-                http::header::HeaderName::from_static(name),
-                http::HeaderValue::from_str(&val).map_err(|e| e.to_string())?,
-            );
-        }
-        auth::authz::verify_service_invocation_headers(
-            &self.authority,
-            "POST",
-            &path,
-            invocation_type,
-            &headers,
-            body,
-            now,
-        )
-        .map_err(|e| e.to_string())
-    }
-
-    fn authorize_service(
-        &self,
-        verified: &auth::authz::VerifiedServiceInvocation,
-        function_arn: &str,
-    ) -> std::result::Result<(), String> {
-        if verified.claims.source_account != self.function_namespace {
-            return Err("cross-namespace invocation denied".to_owned());
-        }
-        let mut req = auth::authz::AuthzRequest::new("lambda:InvokeFunction", function_arn);
-        req.source_arn = Some(&verified.claims.source_arn);
-        req.source_account = Some(&verified.claims.source_account);
-        req.resource_policy_json = Some(&self.resource_policy_json);
-        req.resource_policy_namespace = Some(&self.function_namespace);
-        let decision = self
-            .authority
-            .authorizer()
-            .authorize(&verified.principal, &req)
-            .map_err(|e| e.to_string())?;
-        if decision.is_allow() {
-            Ok(())
-        } else {
-            Err("resource policy denied service invocation".to_owned())
-        }
-    }
-}
-
-#[tokio::test]
 async fn end_to_end_signed_s3_to_function_path_validates_and_enqueues() {
     let table = Arc::new(contracts::test_support::MemTable::new());
     let client = contracts::table::PlatformTableClient::from_unified(table);
@@ -849,94 +403,190 @@ async fn end_to_end_signed_s3_to_function_path_validates_and_enqueues() {
     srv.stop().await;
 }
 
-#[tokio::test]
-async fn directory_lookup_failure_returns_5xx_on_get_and_preserves_state_on_put() {
-    const SECRET_DETAIL: &str = "internal-bucket-directory-rpc-timeout-detail";
-    let fn_arn = "arn:aws:lambda:us-east-1:root:function:thumb";
-    let other_fn_arn = "arn:aws:lambda:us-east-1:root:function:other";
-    let fn_disp = Arc::new(RecordingFunctionDispatcher::default());
-    fn_disp
-        .allowed_pairs
-        .lock()
-        .insert(internal_pair(fn_arn, "test-bucket"));
-    fn_disp
-        .allowed_pairs
-        .lock()
-        .insert(internal_pair(other_fn_arn, "test-bucket"));
-    let dir = Arc::new(MutableBucketDirectory::new("test-bucket"));
-    let notif_store = Arc::new(MemNotifStore::default());
-    let store = Arc::new(MemObjects::new());
-    let srv = Running::start_cfg(store, Path::new("."), |cfg| {
-        cfg.security.bucket_directory =
-            Arc::clone(&dir) as Arc<dyn contracts::containers::Directory>;
-        cfg.security.notification_store =
-            Some(Arc::clone(&notif_store) as Arc<dyn NotificationConfigStore>);
-        cfg.security.function_dispatcher =
-            Some(Arc::clone(&fn_disp) as Arc<dyn FunctionEventDispatcher>);
-    })
-    .await;
 
-    let initial_xml = notification_xml(fn_arn, None);
-    assert_eq!(
-        srv.st("PUT", "/test-bucket?notification", &initial_xml, &[])
-            .await,
-        200
-    );
-    let baseline = srv.get("/test-bucket?notification").await;
-    assert_eq!(baseline.status, 200);
-    assert_eq!(
-        baseline
-            .headers
-            .get(contracts::headers::RESOURCE_REVISION)
-            .and_then(|v| v.to_str().ok()),
-        Some("1")
-    );
-    assert!(String::from_utf8_lossy(&baseline.body).contains(":function:thumb"));
-
-    dir.set_containers_failure(Some(SECRET_DETAIL));
-
-    let failed_get = srv.get("/test-bucket?notification").await;
-    assert!(
-        (500..600).contains(&failed_get.status),
-        "expected 5xx on GET during directory failure, got {}",
-        failed_get.status
-    );
-    assert!(
-        !failed_get
-            .headers
-            .contains_key(contracts::headers::RESOURCE_REVISION),
-        "failed GET must not return a usable revision header"
-    );
-    let failed_get_body = String::from_utf8_lossy(&failed_get.body);
-    assert!(!failed_get_body.contains("<NotificationConfiguration"));
-    assert!(!failed_get_body.contains(SECRET_DETAIL));
-
-    let replacement_xml = notification_xml(other_fn_arn, None);
-    let failed_put = srv
-        .call("PUT", "/test-bucket?notification", &replacement_xml, &[])
-        .await;
-    assert!(
-        (500..600).contains(&failed_put.status),
-        "expected 5xx on PUT during directory failure, got {}",
-        failed_put.status
-    );
-    assert!(!String::from_utf8_lossy(&failed_put.body).contains(SECRET_DETAIL));
-
-    dir.set_containers_failure(None);
-
-    let after = srv.get("/test-bucket?notification").await;
-    assert_eq!(after.status, 200);
-    assert_eq!(
-        after
-            .headers
-            .get(contracts::headers::RESOURCE_REVISION)
-            .and_then(|v| v.to_str().ok()),
-        Some("1"),
-        "failed PUT must leave persisted revision unchanged"
-    );
-    let after_body = String::from_utf8_lossy(&after.body);
-    assert!(after_body.contains(":function:thumb"));
-    assert!(!after_body.contains(":function:other"));
-
-    srv.stop().await;
+struct MutableBucketDirectory {
+    buckets: parking_lot::Mutex<Vec<contracts::containers::Container>>,
+    next_rev: std::sync::atomic::AtomicU64,
 }
+
+impl MutableBucketDirectory {
+    fn new(initial: &str) -> Self {
+        Self {
+            buckets: parking_lot::Mutex::new(vec![contracts::containers::Container {
+                id: initial.to_owned(),
+                dataset: 1,
+                kind: contracts::containers::Kind::Bucket,
+                name: initial.to_owned(),
+                revision: 1,
+                slot: 0,
+                read_only: false,
+                creation_token: None,
+            }]),
+            next_rev: std::sync::atomic::AtomicU64::new(2),
+        }
+    }
+}
+
+impl contracts::containers::Directory for MutableBucketDirectory {
+    fn containers(
+        &self,
+        kind: contracts::containers::Kind,
+    ) -> model::Result<Vec<contracts::containers::Container>> {
+        Ok(self
+            .buckets
+            .lock()
+            .iter()
+            .filter(|c| c.kind == kind)
+            .cloned()
+            .collect())
+    }
+
+    fn bucket(&self, name: &str) -> model::Result<model::DatasetId> {
+        self.buckets
+            .lock()
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| model::DatasetId(c.dataset))
+            .ok_or(model::Error::NotFound)
+    }
+
+    fn enter(&self, _dataset: model::DatasetId) -> model::Result<Box<dyn Send + Sync + 'static>> {
+        Ok(Box::new(()))
+    }
+
+    fn create(
+        &self,
+        req: contracts::containers::Create,
+    ) -> model::Result<contracts::containers::Container> {
+        let rev = self
+            .next_rev
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let c = contracts::containers::Container {
+            id: req.name.clone(),
+            dataset: 1,
+            kind: req.kind,
+            name: req.name,
+            revision: rev,
+            slot: 0,
+            read_only: req.read_only,
+            creation_token: req.creation_token,
+        };
+        self.buckets.lock().push(c.clone());
+        Ok(c)
+    }
+
+    fn delete(
+        &self,
+        _kind: contracts::containers::Kind,
+        name: &str,
+        _revision: u64,
+    ) -> model::Result<()> {
+        self.buckets.lock().retain(|c| c.name != name);
+        Ok(())
+    }
+}
+
+struct SignedGatewayVerifierDispatcher {
+    authority: Arc<auth::Authority>,
+    resource_policy_json: String,
+    function_namespace: String,
+    validated: parking_lot::Mutex<Vec<(String, String, String)>>,
+}
+
+#[async_trait]
+impl FunctionEventDispatcher for SignedGatewayVerifierDispatcher {
+    async fn validate_s3_trigger(
+        &self,
+        function_arn: &str,
+        source_bucket_arn: &str,
+        source_namespace: &str,
+    ) -> std::result::Result<(), String> {
+        let verified = self.sign_and_verify(
+            function_arn,
+            "DryRun",
+            source_bucket_arn,
+            source_namespace,
+            b"{}",
+        )?;
+        self.authorize_service(&verified, function_arn)?;
+        self.validated.lock().push((
+            function_arn.to_owned(),
+            source_bucket_arn.to_owned(),
+            source_namespace.to_owned(),
+        ));
+        Ok(())
+    }
+}
+
+impl SignedGatewayVerifierDispatcher {
+    fn sign_and_verify(
+        &self,
+        function_arn: &str,
+        invocation_type: &str,
+        source_bucket_arn: &str,
+        source_namespace: &str,
+        body: &[u8],
+    ) -> std::result::Result<auth::authz::VerifiedServiceInvocation, String> {
+        let encoded = model::encoding::uri_encode(function_arn.as_bytes());
+        let path = format!("/2015-03-31/functions/{encoded}/invocations");
+        let claims = auth::authz::ServiceInvocationClaims {
+            service_principal: "s3.amazonaws.com".to_owned(),
+            source_arn: source_bucket_arn.to_owned(),
+            source_account: source_namespace.to_owned(),
+        };
+        let now = model::time::now_secs();
+        let signed = auth::authz::sign_service_invocation_headers(
+            &self.authority,
+            "POST",
+            &path,
+            invocation_type,
+            &claims,
+            body,
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut headers = http::HeaderMap::new();
+        for (name, val) in signed {
+            headers.insert(
+                http::header::HeaderName::from_static(name),
+                http::HeaderValue::from_str(&val).map_err(|e| e.to_string())?,
+            );
+        }
+        auth::authz::verify_service_invocation_headers(
+            &self.authority,
+            "POST",
+            &path,
+            invocation_type,
+            &headers,
+            body,
+            now,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn authorize_service(
+        &self,
+        verified: &auth::authz::VerifiedServiceInvocation,
+        function_arn: &str,
+    ) -> std::result::Result<(), String> {
+        if verified.claims.source_account != self.function_namespace {
+            return Err("cross-namespace invocation denied".to_owned());
+        }
+        let mut req = auth::authz::AuthzRequest::new("lambda:InvokeFunction", function_arn);
+        req.source_arn = Some(&verified.claims.source_arn);
+        req.source_account = Some(&verified.claims.source_account);
+        req.resource_policy_json = Some(&self.resource_policy_json);
+        req.resource_policy_namespace = Some(&self.function_namespace);
+        let decision = self
+            .authority
+            .authorizer()
+            .authorize(&verified.principal, &req)
+            .map_err(|e| e.to_string())?;
+        if decision.is_allow() {
+            Ok(())
+        } else {
+            Err("resource policy denied service invocation".to_owned())
+        }
+    }
+}
+

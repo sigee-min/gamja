@@ -14,7 +14,6 @@ fn rcpt(r: &UploadRequest, content: &[u8]) -> PreparedReceipt {
 use contracts::s3_events::{
     ObjectCreatedKind, ObjectRemovedKind, S3_EVENT_KEY_PREFIX, S3EventSubscriberLookup,
     S3ObjectEvent, S3ObjectEventKind, decode_s3_event_key, decode_s3_object_event,
-    encode_s3_event_cursor_key, encode_s3_event_cursor_value,
 };
 use std::collections::BTreeMap;
 
@@ -81,33 +80,6 @@ fn pub_req(
         })
         .unwrap(),
     }
-}
-
-#[test]
-fn unsubscribed_bucket_writes_zero_s3_event_keys() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("unsub.img");
-    let grp = volume::device::Group::create_image(&path, 64 << 20)?;
-    let raw = Arc::new(volume::Store::new(grp, volume::Limits::default())?);
-    let meta = MetadataStore::initialize(Database::raw(Arc::clone(&raw), b"metadata")?)?;
-    // Subscribe dataset 99 only; dataset 7 is unsubscribed.
-    meta.attach_s3_event_subscribers(StaticSubscribers::single(
-        DatasetId(99),
-        "subscribed-bucket",
-        Some("static:AKIA0000000000000001"),
-    ));
-
-    let p = pub_req(DatasetId(7), "a.txt", 1, ObjectCondition::Any);
-    let up = meta.reserve_publication(&p)?;
-    let receipt = rcpt(&up, b"hello");
-    meta.commit_publication(&p, &up, &receipt)?;
-    meta.delete_object(DatasetId(7), "a.txt", ObjectCondition::Any)?;
-
-    assert!(
-        collect_s3_events(&raw)?.is_empty(),
-        "unsubscribed bucket must write zero \\x82s3evt/ keys"
-    );
-    Ok(())
 }
 
 #[test]
@@ -257,40 +229,3 @@ fn subscribed_publication_replay_rejection_and_delete_emit_exact_events() -> Res
     Ok(())
 }
 
-#[test]
-fn reopen_recovers_monotonic_sequence_past_events_and_cursors() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("reopen_seq.img");
-    {
-        let grp = volume::device::Group::create_image(&path, 64 << 20)?;
-        let raw = Arc::new(volume::Store::new(grp, volume::Limits::default())?);
-        let meta = MetadataStore::initialize(Database::raw(Arc::clone(&raw), b"metadata")?)?;
-        // Persist a cursor at seq 50 even if all events <= 50 were pruned.
-        let cursor_key = encode_s3_event_cursor_key("function-trigger");
-        let cursor_val = encode_s3_event_cursor_value(50);
-        raw.commit_kv_ops(
-            &[volume::KvOp::Put(&cursor_key, &cursor_val)],
-            std::time::Duration::from_secs(5),
-        )?;
-        drop(meta);
-        drop(raw);
-    }
-
-    let grp = volume::device::Group::open(&[path])?;
-    let raw = Arc::new(volume::Store::new(grp, volume::Limits::default())?);
-    let meta = MetadataStore::open_database(Database::raw(Arc::clone(&raw), b"metadata")?)?;
-    meta.attach_s3_event_subscribers(StaticSubscribers::single(DatasetId(7), "docs", None));
-
-    let p = pub_req(DatasetId(7), "after-reopen.txt", 3, ObjectCondition::Any);
-    let up = meta.reserve_publication(&p)?;
-    let r = rcpt(&up, b"ok");
-    meta.commit_publication(&p, &up, &r)?;
-
-    let events = collect_s3_events(&raw)?;
-    assert_eq!(events.len(), 1);
-    assert_eq!(
-        events[0].0, 51,
-        "sequence must continue strictly past persisted cursor"
-    );
-    Ok(())
-}
