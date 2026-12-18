@@ -1468,3 +1468,252 @@ async fn integer_expr_overflow_returns_consistent_sql_errors() {
         .unwrap();
     assert_eq!(after_rollback.rows[0].values, vec![RdbValue::Int4(42)]);
 }
+
+#[tokio::test]
+async fn global_having_without_group_by_2898() {
+    let h = new_harness();
+    let s = RdbSessionContext::default();
+
+    h.engine
+        .execute_statement(
+            &s,
+            "CREATE TABLE empty_having (id BIGSERIAL PRIMARY KEY, v INT4)",
+            &[],
+        )
+        .await
+        .unwrap();
+    h.engine
+        .execute_statement(
+            &s,
+            "CREATE TABLE multi_having (id BIGSERIAL PRIMARY KEY, v INT4)",
+            &[],
+        )
+        .await
+        .unwrap();
+    h.engine
+        .execute_statement(
+            &s,
+            "INSERT INTO multi_having (v) VALUES (10), (20), (30)",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    for from_clause in ["", " FROM empty_having", " FROM multi_having"] {
+        let truthy = h
+            .engine
+            .execute_statement(&s, &format!("SELECT 1 AS x{from_clause} HAVING TRUE"), &[])
+            .await
+            .unwrap();
+        assert_eq!(truthy.rows.len(), 1, "HAVING TRUE with `{from_clause}`");
+        assert_eq!(truthy.rows[0].values, vec![RdbValue::Int8(1)]);
+
+        for pred in ["FALSE", "NULL"] {
+            let filtered = h
+                .engine
+                .execute_statement(
+                    &s,
+                    &format!("SELECT 1 AS x{from_clause} HAVING {pred}"),
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert!(
+                filtered.rows.is_empty(),
+                "HAVING {pred} with `{from_clause}` must emit 0 rows"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn exact_integer_sum_and_avg_aggregates_2898() {
+    let h = new_harness();
+    let s = RdbSessionContext::default();
+
+    // 1. Repeated BIGINT average exceeding i64::MAX in subtotal, plus DISTINCT & out-of-range SUM.
+    h.engine
+        .execute_statement(
+            &s,
+            "CREATE TABLE big_vals (id BIGSERIAL PRIMARY KEY, grp TEXT NOT NULL, v BIGINT)",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let quarter_u64: i64 = 1_i64 << 62; // 4611686018427387904
+    let rows: &[(&str, Option<i64>)] = &[
+        ("rep_pos", Some(quarter_u64)),
+        ("rep_pos", Some(quarter_u64)),
+        ("rep_pos", Some(quarter_u64)),
+        ("rep_pos", None),
+        ("rep_neg", Some(i64::MIN)),
+        ("rep_neg", Some(i64::MIN)),
+        ("pos_cancel", Some(i64::MAX)),
+        ("pos_cancel", Some(1)),
+        ("pos_cancel", Some(-1)),
+        ("pos_cancel_rev", Some(-1)),
+        ("pos_cancel_rev", Some(1)),
+        ("pos_cancel_rev", Some(i64::MAX)),
+        ("neg_cancel", Some(i64::MIN)),
+        ("neg_cancel", Some(-1)),
+        ("neg_cancel", Some(1)),
+        ("neg_cancel_rev", Some(1)),
+        ("neg_cancel_rev", Some(-1)),
+        ("neg_cancel_rev", Some(i64::MIN)),
+    ];
+    for &(grp, val) in rows {
+        let param = val.map_or(RdbValue::Null, RdbValue::Int8);
+        h.engine
+            .execute_statement(
+                &s,
+                "INSERT INTO big_vals (grp, v) VALUES ($1, $2)",
+                &[RdbValue::Text(grp.into()), param],
+            )
+            .await
+            .unwrap();
+    }
+
+    // Ungrouped repeated BIGINT average (independent of SUM narrowing) and DISTINCT SUM.
+    let rep_pos = h
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT AVG(v), AVG(DISTINCT v), SUM(DISTINCT v) FROM big_vals WHERE grp = 'rep_pos'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep_pos.rows.len(), 1);
+    assert_eq!(
+        rep_pos.rows[0].values,
+        vec![
+            RdbValue::Float8(quarter_u64 as f64),
+            RdbValue::Float8(quarter_u64 as f64),
+            RdbValue::Int8(quarter_u64),
+        ]
+    );
+
+    // Out-of-range positive integer SUM returns a typed overflow error.
+    let err_pos = h
+        .engine
+        .execute_statement(&s, "SELECT SUM(v) FROM big_vals WHERE grp = 'rep_pos'", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(err_pos.code, RdbErrorCode::InvalidTextRepresentation);
+
+    // Negative bound: AVG(i64::MIN, i64::MIN) stays exact and SUM(DISTINCT) fits; SUM overflows.
+    let rep_neg = h
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT AVG(v), AVG(DISTINCT v), SUM(DISTINCT v) FROM big_vals WHERE grp = 'rep_neg'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep_neg.rows.len(), 1);
+    assert_eq!(
+        rep_neg.rows[0].values,
+        vec![
+            RdbValue::Float8(i64::MIN as f64),
+            RdbValue::Float8(i64::MIN as f64),
+            RdbValue::Int8(i64::MIN),
+        ]
+    );
+    let err_neg = h
+        .engine
+        .execute_statement(&s, "SELECT SUM(v) FROM big_vals WHERE grp = 'rep_neg'", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(err_neg.code, RdbErrorCode::InvalidTextRepresentation);
+
+    // Grouped order-independent cancellation back into i64 range (both positive and negative bounds).
+    let cancelled = h
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT grp, SUM(v), SUM(DISTINCT v), AVG(v), AVG(DISTINCT v) \
+             FROM big_vals \
+             WHERE grp IN ('pos_cancel', 'pos_cancel_rev', 'neg_cancel', 'neg_cancel_rev') \
+             GROUP BY grp ORDER BY grp",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled.rows.len(), 4);
+    assert_eq!(
+        cancelled.rows[0].values,
+        vec![
+            RdbValue::Text("neg_cancel".into()),
+            RdbValue::Int8(i64::MIN),
+            RdbValue::Int8(i64::MIN),
+            RdbValue::Float8(i64::MIN as f64 / 3.0),
+            RdbValue::Float8(i64::MIN as f64 / 3.0),
+        ]
+    );
+    assert_eq!(
+        cancelled.rows[1].values,
+        vec![
+            RdbValue::Text("neg_cancel_rev".into()),
+            RdbValue::Int8(i64::MIN),
+            RdbValue::Int8(i64::MIN),
+            RdbValue::Float8(i64::MIN as f64 / 3.0),
+            RdbValue::Float8(i64::MIN as f64 / 3.0),
+        ]
+    );
+    assert_eq!(
+        cancelled.rows[2].values,
+        vec![
+            RdbValue::Text("pos_cancel".into()),
+            RdbValue::Int8(i64::MAX),
+            RdbValue::Int8(i64::MAX),
+            RdbValue::Float8(i64::MAX as f64 / 3.0),
+            RdbValue::Float8(i64::MAX as f64 / 3.0),
+        ]
+    );
+    assert_eq!(
+        cancelled.rows[3].values,
+        vec![
+            RdbValue::Text("pos_cancel_rev".into()),
+            RdbValue::Int8(i64::MAX),
+            RdbValue::Int8(i64::MAX),
+            RdbValue::Float8(i64::MAX as f64 / 3.0),
+            RdbValue::Float8(i64::MAX as f64 / 3.0),
+        ]
+    );
+
+    // Grouped AVG with HAVING over repeated BIGINT groups stays accurate without SUM overflow.
+    let grouped_avg = h
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT grp, AVG(v), SUM(DISTINCT v) FROM big_vals \
+             WHERE grp IN ('rep_pos', 'rep_neg') \
+             GROUP BY grp HAVING AVG(v) > 4000000000000000000",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(grouped_avg.rows.len(), 1);
+    assert_eq!(
+        grouped_avg.rows[0].values,
+        vec![
+            RdbValue::Text("rep_pos".into()),
+            RdbValue::Float8(quarter_u64 as f64),
+            RdbValue::Int8(quarter_u64),
+        ]
+    );
+
+    // Grouped SUM overflows when any group's final sum exceeds i64 range.
+    let grouped_err = h
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT grp, SUM(v) FROM big_vals WHERE grp IN ('pos_cancel', 'rep_pos') GROUP BY grp",
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(grouped_err.code, RdbErrorCode::InvalidTextRepresentation);
+}

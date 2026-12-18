@@ -22,9 +22,7 @@ use crate::{
     expr::{EvalContext, EvalRow, cast::to_i64, eval_expr, is_truthy},
     sql::ast::{Expr, JoinKind, SelectItem, SelectStmt, TableRef},
 };
-use agg::{
-    eval_grouped_select, eval_plain_select, expr_has_agg, select_item_has_agg, sort_projected_rows,
-};
+use agg::{eval_grouped_select, eval_plain_select, select_item_has_agg, sort_projected_rows};
 use contracts::{
     branch::AsOfPoint,
     rdb::{
@@ -154,13 +152,10 @@ impl RdbEngine {
             .require_database(&session.cluster, &session.database)?;
 
         let has_aggs = !stmt.group_by.is_empty()
-            || stmt.projection.iter().any(select_item_has_agg)
-            || stmt.having.as_ref().is_some_and(expr_has_agg);
-        let can_pushdown_single_table = stmt.from.len() == 1
-            && stmt.joins.is_empty()
-            && !has_aggs
-            && stmt.having.is_none()
-            && !stmt.distinct;
+            || stmt.having.is_some()
+            || stmt.projection.iter().any(select_item_has_agg);
+        let can_pushdown_single_table =
+            stmt.from.len() == 1 && stmt.joins.is_empty() && !has_aggs && !stmt.distinct;
 
         let sql_offset = if can_pushdown_single_table {
             eval_opt_usize(stmt.offset.as_ref(), session, params, &self.config.region)?.unwrap_or(0)
