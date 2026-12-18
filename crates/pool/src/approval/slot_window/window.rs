@@ -14,7 +14,7 @@ use volume::{
     budget::MemoryLease,
     journal::{
         Record, SLOTS,
-        approval::{Checkpoint, LaneCheckpoint, Payload},
+        approval::{Checkpoint, Payload},
     },
 };
 
@@ -301,57 +301,6 @@ impl<T> SlotWindow<T> {
         self.capture_and_apply(|| self.store.snapshot(), empty, read)
     }
 
-    /// Capture a `Store` snapshot and all matching slots whose sequence is strictly
-    /// above that snapshot's persisted lane checkpoint cut.
-    pub(crate) fn snapshot_pending(
-        &self,
-        predicate: impl Fn(&T) -> bool,
-        reader_of: impl Fn(&T) -> LaneCheckpoint,
-        label: &str,
-    ) -> Result<(Snapshot, Vec<Arc<T>>, Option<MemoryLease>)>
-    where
-        T: SlotEntry,
-    {
-        let (snapshot, (mut candidates, memory)) = self.snapshot_and_read(
-            || (Vec::new(), None),
-            |slots| {
-                let matching = || {
-                    slots.iter().enumerate().filter_map(|(slot, row)| {
-                        row.as_ref()
-                            .filter(|row| predicate(row))
-                            .map(|row| (lane_of(slot), row))
-                    })
-                };
-                let count = matching().count();
-                if count == 0 {
-                    return Ok((Vec::new(), None));
-                }
-                let memory = self
-                    .store
-                    .reserve_memory(count * size_of::<(usize, Arc<T>)>() + 128)?;
-                let mut candidates = Vec::new();
-                candidates.try_reserve_exact(count).map_err(|_| {
-                    Error::ResourceExhausted(format!("{label} projection allocation failed").into())
-                })?;
-                for (lane, row) in matching() {
-                    candidates.push((lane, row.clone()));
-                }
-                Ok((candidates, Some(memory)))
-            },
-        )?;
-        if candidates.is_empty() {
-            return Ok((snapshot, Vec::new(), None));
-        }
-        let mut readers = [None; LANES];
-        for &(lane, ref row) in &candidates {
-            record_lane_reader(&mut readers, lane, reader_of(row), label)?;
-        }
-        let cuts = resolve_lane_cuts(&self.store, &snapshot, readers)?;
-        candidates.retain(|(lane, row)| row.sequence() > cuts[*lane]);
-        let rows = candidates.into_iter().map(|(_, row)| row).collect();
-        Ok((snapshot, rows, memory))
-    }
-
     pub(super) fn capture_and_apply<S, R>(
         &self,
         mut take_state: impl FnMut() -> Result<S>,
@@ -442,36 +391,4 @@ fn slot_index(lane: usize, sequence: u64) -> Option<usize> {
     }
     let seq_offset = sequence.checked_sub(1)? % SLOTS;
     Some(lane * SLOTS as usize + seq_offset as usize)
-}
-
-pub(crate) fn record_lane_reader(
-    readers: &mut [Option<LaneCheckpoint>; LANES],
-    lane: usize,
-    reader: LaneCheckpoint,
-    label: &str,
-) -> Result<()> {
-    let slot = readers.get_mut(lane).ok_or_else(|| {
-        Error::Corruption(format!("{label} lane is outside projection window").into())
-    })?;
-    if slot.is_some_and(|existing| existing != reader) {
-        return Err(Error::Corruption(
-            format!("{label} lane checkpoint reader mismatch").into(),
-        ));
-    }
-    *slot = Some(reader);
-    Ok(())
-}
-
-pub(crate) fn resolve_lane_cuts(
-    store: &Store,
-    snapshot: &Snapshot,
-    readers: [Option<LaneCheckpoint>; LANES],
-) -> Result<[u64; LANES]> {
-    let mut cuts = [0u64; LANES];
-    for (cut, reader) in cuts.iter_mut().zip(readers) {
-        if let Some(reader) = reader {
-            *cut = reader.sequence(store, snapshot)?;
-        }
-    }
-    Ok(cuts)
 }

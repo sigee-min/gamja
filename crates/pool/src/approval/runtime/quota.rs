@@ -26,7 +26,7 @@ impl Runtime {
     ) -> Result<(Snapshot, BTreeMap<DatasetId, i64>, BTreeSet<DatasetId>)> {
         let pool = &self.bound.pool;
         let projection = &self.bound.shared.projection;
-        let (snapshot, rows, _memory) = projection.snapshot_pending(
+        let (snapshot, rows, _memory) = projection.snapshot_pending_entries(
             |entry| match &entry.kind {
                 ProjectedKind::Object(row) => {
                     row.object.dataset_id != DatasetId::SYSTEM
@@ -35,7 +35,6 @@ impl Runtime {
                 ProjectedKind::Files(row) => only_dataset.is_none_or(|ds| row.dataset == ds),
                 ProjectedKind::Block(_) | ProjectedKind::Merge(_) => false,
             },
-            |entry| entry.reader,
             "quota",
         )?;
         let mut deltas = BTreeMap::new();

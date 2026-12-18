@@ -463,20 +463,11 @@ pub(super) fn checkpoint<'a>(
 ) -> Result<(Transaction<'a>, bool)> {
     projection.check_payload(&payload)?;
     let entry = projection
-        .read_slots(
-            || None,
-            |slots| {
-                Ok(slots
-                    .iter()
-                    .flatten()
-                    .find(|row| {
-                        row.as_merge().is_some()
-                            && row.incarnation == payload.incarnation()
-                            && row.sequence == record.sequence()
-                    })
-                    .cloned())
-            },
-        )?
+        .find_slot(|row| {
+            row.as_merge().is_some()
+                && row.incarnation == payload.incarnation()
+                && row.sequence == record.sequence()
+        })?
         .ok_or_else(|| Error::corruption("merge approval missing from projection"))?;
     let row = entry
         .as_merge()

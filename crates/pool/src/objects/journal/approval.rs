@@ -9,7 +9,10 @@ use crate::{
     approval::{
         Footprint, ObjectKey, Resource,
         runtime::{EncodedDecision, PreparedPayload, PreparedWrite},
-        slot_window::{ProjectedEntry, ProjectedKind, ProjectionWindow},
+        slot_window::{
+            ProjectedEntry, ProjectedKind, ProjectionWindow, is_dataset_retired,
+            record_pending_usage_delta,
+        },
     },
     blob::{MAX_SMALL_BYTES, MaterializedGuard, NativeBlob, journal},
     storage::check_condition,
@@ -413,10 +416,7 @@ pub(crate) fn accumulate_pending_dataset_deltas(
     });
     for row in candidates {
         let dataset = row.object.dataset_id;
-        if snapshot
-            .get(&filesystem::metadata::MetadataStore::retired_key(dataset))?
-            .is_some()
-        {
+        if is_dataset_retired(snapshot, dataset)? {
             continue;
         }
         seen.insert(dataset);
@@ -429,9 +429,7 @@ pub(crate) fn accumulate_pending_dataset_deltas(
                 Err(Error::NotFound) => 0,
                 Err(err) => return Err(err),
             };
-        let delta = contracts::ops::signed_usage_delta(row.object.size, base_size);
-        let entry = deltas.entry(dataset).or_insert(0i64);
-        *entry = entry.saturating_add(delta);
+        record_pending_usage_delta(deltas, dataset, row.object.size, base_size);
     }
     Ok(())
 }
@@ -454,10 +452,7 @@ pub(crate) fn is_pending_reference(
                     })
                 })
                 .cloned();
-            let snapshot = match &row {
-                Some(_) => Some(store.snapshot()?),
-                None => None,
-            };
+            let snapshot = row.as_ref().map(|_| store.snapshot()).transpose()?;
             Ok((snapshot, row))
         },
     )?;
@@ -466,18 +461,7 @@ pub(crate) fn is_pending_reference(
     };
     let snapshot = snapshot
         .ok_or_else(|| Error::Corruption("snapshot missing for pending reference".into()))?;
-    Ok(entry.sequence > entry.reader.sequence(store, &snapshot)?)
-}
-
-fn filter_pending(
-    store: &Store,
-    snapshot: &Snapshot,
-    selected: Option<Arc<ProjectedEntry>>,
-) -> Result<Option<Arc<ProjectedEntry>>> {
-    match selected {
-        Some(entry) if entry.sequence <= entry.reader.sequence(store, snapshot)? => Ok(None),
-        other => Ok(other),
-    }
+    entry.is_pending_at(store, &snapshot)
 }
 
 fn capture(
@@ -487,29 +471,18 @@ fn capture(
     key: &str,
 ) -> Result<(Snapshot, Option<Arc<ProjectedEntry>>)> {
     check_pool(projection, pool)?;
-    let (snapshot, selected) = projection.snapshot_and_read(
-        || None,
-        |slots| {
-            Ok(slots
-                .iter()
-                .flatten()
-                .filter(|entry| {
-                    entry.as_object().is_some_and(|row| {
-                        row.object.dataset_id == dataset && row.object.key == key
-                    })
-                })
-                .max_by_key(|entry| entry.as_object().map_or(0, |row| row.order))
-                .cloned())
-        },
-    )?;
-    if snapshot
-        .get(&filesystem::metadata::MetadataStore::retired_key(dataset))?
-        .is_some()
-    {
-        return Err(Error::NotFound);
-    }
-    let selected = filter_pending(projection.store(), &snapshot, selected)?;
-    Ok((snapshot, selected))
+    projection.snapshot_pending_one(dataset, |slots| {
+        slots
+            .iter()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .as_object()
+                    .is_some_and(|row| row.object.dataset_id == dataset && row.object.key == key)
+            })
+            .max_by_key(|entry| entry.as_object().map_or(0, |row| row.order))
+            .cloned()
+    })
 }
 
 pub(crate) fn head(
@@ -604,30 +577,18 @@ pub(crate) fn get_range(
         .checked_add(length)
         .filter(|&end| end <= object.size)
         .ok_or(Error::InvalidArgument("read range exceeds object".into()))?;
-    let (snapshot, selected) = projection.snapshot_and_read(
-        || None,
-        |slots| {
-            Ok(slots
-                .iter()
-                .flatten()
-                .find(|entry| {
-                    entry.as_object().is_some_and(|row| {
-                        row.object.dataset_id == object.dataset_id
-                            && row.object.reference == object.reference
-                    })
+    let (snapshot, selected) = projection.snapshot_pending_one(object.dataset_id, |slots| {
+        slots
+            .iter()
+            .flatten()
+            .find(|entry| {
+                entry.as_object().is_some_and(|row| {
+                    row.object.dataset_id == object.dataset_id
+                        && row.object.reference == object.reference
                 })
-                .cloned())
-        },
-    )?;
-    if snapshot
-        .get(&filesystem::metadata::MetadataStore::retired_key(
-            object.dataset_id,
-        ))?
-        .is_some()
-    {
-        return Err(Error::NotFound);
-    }
-    let selected = filter_pending(projection.store(), &snapshot, selected)?;
+            })
+            .cloned()
+    })?;
     if let Some(row) = selected.as_deref().and_then(ProjectedEntry::as_object) {
         return read_installed(&pool.blob, row, offset..end, output);
     }
@@ -644,7 +605,8 @@ pub(crate) fn list_objects(
     limit: usize,
 ) -> Result<ObjectPage> {
     check_pool(projection, pool)?;
-    let (snapshot, candidates, _memory) = projection.snapshot_pending(
+    let pending = projection.snapshot_dataset_entries(
+        dataset,
         |entry| {
             entry.as_object().is_some_and(|row| {
                 row.object.dataset_id == dataset
@@ -652,18 +614,15 @@ pub(crate) fn list_objects(
                     && after.is_none_or(|cursor| row.object.key.as_str() > cursor)
             })
         },
-        |entry| entry.reader,
         "S3 list",
     )?;
-    if snapshot
-        .get(&filesystem::metadata::MetadataStore::retired_key(dataset))?
-        .is_some()
-    {
+    if pending.retired {
         return Ok(ObjectPage {
             objects: Vec::new(),
             next_cursor: None,
         });
     }
+    let (snapshot, candidates) = (pending.snapshot, pending.rows);
     let cow_page = pool
         .object_storage(dataset)
         .metadata

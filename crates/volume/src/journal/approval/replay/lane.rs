@@ -113,9 +113,10 @@ impl ApprovalJournal {
         buf: &mut [u8],
     ) -> Result<Vec<PublishedRecord>> {
         let count = records.len();
-        let mut slices: Vec<&mut [u8]> = Vec::with_capacity(count);
+        let mut frame_storage: [[&[u8]; 1]; MAX_BATCH] = [[&[]]; MAX_BATCH];
+        let mut payloads = Vec::with_capacity(count);
         let mut rest = buf;
-        for record in records {
+        for (record, frame_buf) in records.iter().zip(frame_storage[..count].iter_mut()) {
             let encoded_len = REPLICATED_HEADER + record.mutation.len();
             let (slot, tail) = rest.split_at_mut(encoded_len);
             rest = tail;
@@ -128,16 +129,6 @@ impl ApprovalJournal {
                 record.origin_sequence,
             );
             slot[REPLICATED_HEADER..].copy_from_slice(record.mutation);
-            slices.push(slot);
-        }
-
-        let mut frame_storage: [[&[u8]; 1]; MAX_BATCH] = [[&[]]; MAX_BATCH];
-        let mut payloads = Vec::with_capacity(count);
-        for ((slot, record), frame_buf) in slices
-            .into_iter()
-            .zip(records.iter())
-            .zip(frame_storage[..count].iter_mut())
-        {
             let frames: &[&[u8]] = if record.payload.is_empty() {
                 &[]
             } else {
@@ -418,18 +409,13 @@ impl Lane<'_> {
 
         let _scratch = self.journal.store().reserve_memory(total_encoded)?;
         let mut buf = vec![0u8; total_encoded];
-        let mut slices: Vec<&mut [u8]> = Vec::with_capacity(count);
+        let mut payloads = Vec::with_capacity(count);
         let mut rest = buf.as_mut_slice();
         for record in records.iter() {
             let logical = &record.encoded[HEADER..];
             let (slot, tail) = rest.split_at_mut(REPLICATED_HEADER + logical.len());
             rest = tail;
             slot[REPLICATED_HEADER..].copy_from_slice(logical);
-            slices.push(slot);
-        }
-
-        let mut payloads = Vec::with_capacity(count);
-        for (slot, record) in slices.into_iter().zip(records.iter()) {
             payloads.push(BatchPayload {
                 encoded: slot,
                 descriptor: record.descriptor,

@@ -4,7 +4,10 @@ use super::{Files, Pool};
 use crate::approval::{
     Footprint, Resource,
     runtime::{EncodedDecision, PreparedPayload, PreparedWrite},
-    slot_window::{LANES, ProjectedEntry, ProjectedKind, ProjectionWindow, WINDOW, lane_of},
+    slot_window::{
+        LANES, ProjectedEntry, ProjectedKind, ProjectionWindow, WINDOW, is_dataset_retired,
+        record_pending_usage_delta,
+    },
 };
 use bytes::Bytes;
 use contracts::files::{FileAttributes, FileTime};
@@ -617,18 +620,10 @@ pub(crate) fn checkpoint_datasets(
     projection: &ProjectionWindow,
     through: [u64; LANES],
 ) -> Result<[Option<DatasetId>; WINDOW]> {
-    projection.read_slots(
-        || [None; WINDOW],
-        |slots| {
-            let mut datasets = std::array::from_fn(|index| {
-                let record = slots[index].as_ref()?;
-                let files = record.as_files()?;
-                (record.sequence <= through[lane_of(index)]).then_some(files.dataset)
-            });
-            datasets.sort_unstable_by_key(|dataset| dataset.map(|dataset| dataset.0));
-            Ok(datasets)
-        },
-    )
+    let mut datasets =
+        projection.pending_through(through, |record| record.as_files().map(|f| f.dataset))?;
+    datasets.sort_unstable_by_key(|dataset| dataset.map(|dataset| dataset.0));
+    Ok(datasets)
 }
 
 pub(crate) fn has_pending_inode(
@@ -671,19 +666,17 @@ pub(crate) fn pending_dataset_count(
     projection: &ProjectionWindow,
     dataset: DatasetId,
 ) -> Result<(Snapshot, u64)> {
-    let (snapshot, rows, _memory) = projection.snapshot_pending(
+    let pending = projection.snapshot_dataset_entries(
+        dataset,
         |row| row.as_files().is_some_and(|f| f.dataset == dataset),
-        |row| row.reader,
         "Files",
     )?;
-    if rows.is_empty()
-        || snapshot
-            .get(&filesystem::metadata::MetadataStore::retired_key(dataset))?
-            .is_some()
-    {
-        return Ok((snapshot, 0));
-    }
-    Ok((snapshot, rows.len() as u64))
+    let count = if pending.retired {
+        0
+    } else {
+        pending.rows.len() as u64
+    };
+    Ok((pending.snapshot, count))
 }
 
 /// Accumulate pending file-size growth deltas per dataset from an already-captured snapshot.
@@ -699,12 +692,7 @@ pub(crate) fn accumulate_pending_dataset_deltas(
         let Some(row) = entry.as_files() else {
             continue;
         };
-        if snapshot
-            .get(&filesystem::metadata::MetadataStore::retired_key(
-                row.dataset,
-            ))?
-            .is_some()
-        {
+        if is_dataset_retired(snapshot, row.dataset)? {
             continue;
         }
         seen.insert(row.dataset);
@@ -722,9 +710,7 @@ pub(crate) fn accumulate_pending_dataset_deltas(
             Err(err) => return Err(err),
         };
         let Some(base_size) = base_size else { continue };
-        let delta = contracts::ops::signed_usage_delta(base_size.max(end), base_size);
-        let entry = deltas.entry(dataset).or_insert(0i64);
-        *entry = entry.saturating_add(delta);
+        record_pending_usage_delta(deltas, dataset, base_size.max(end), base_size);
     }
     Ok(())
 }
@@ -734,17 +720,15 @@ fn capture_matching(
     dataset: DatasetId,
     predicate: impl Fn(&Installed) -> bool,
 ) -> Result<(Snapshot, Option<ApprovedView>)> {
-    let (snapshot, mut rows, memory) = projection.snapshot_pending(
+    let pending = projection.snapshot_dataset_entries(
+        dataset,
         |row| row.as_files().is_some_and(&predicate),
-        |row| row.reader,
         "Files approval",
     )?;
-    if snapshot
-        .get(&filesystem::metadata::MetadataStore::retired_key(dataset))?
-        .is_some()
-    {
+    if pending.retired {
         return Err(Error::NotFound);
     }
+    let (snapshot, mut rows, memory) = (pending.snapshot, pending.rows, pending.memory);
     let Some(mut memory) = memory else {
         return Ok((snapshot, None));
     };
