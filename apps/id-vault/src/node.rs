@@ -266,7 +266,9 @@ async fn activate_cluster_vault(
     let client = Arc::new(pool.pooled_platform_table());
     let ensure_client = Arc::clone(&client);
     let ids = tokio::task::spawn_blocking(move || {
-        ensure_vault_tables(ensure_client.as_ref(), ensure_client.as_ref())
+        let ids = ensure_vault_tables(ensure_client.as_ref(), ensure_client.as_ref())?;
+        auth::scim::ensure_scim_lookup_index_ready(ensure_client.as_ref(), ids.idp_directory)?;
+        Ok::<_, model::Error>(ids)
     })
     .await
     .map_err(|_| model::Error::ResourceExhausted("id-vault table ensure task failed".into()))??;
