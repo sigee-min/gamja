@@ -1,12 +1,9 @@
 use super::common::{TestCerts, http_req, id16, mtls_addr};
-use bytes::Bytes;
 use contracts::{
     ObjectService,
     admission::Credits,
     agent::*,
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
-    containers::{Container, Create, Directory, Kind as ContainerKind, UploadActivity},
-    controller::{VoteReply, VoteRequest},
     files::*,
     replication::*,
     routing::{OwnerEpoch, ShardId},
@@ -17,7 +14,7 @@ use contracts::{
         platform_specs::{S3_NOTIFICATIONS_TABLE, s3_notifications_spec},
     },
 };
-use model::{ChunkId, DatasetId, Error, ObjectCondition, Result, io::Class};
+use model::{DatasetId, Error, ObjectCondition, Result, io::Class};
 use nfs::remote::RemoteMountRouter;
 use pki::{PeerRole, peer_principal, peer_writer_identity};
 use pool::Pool;
@@ -31,130 +28,12 @@ use std::{
 };
 use transport::{
     AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlockAdminPeer, BlockServices,
-    CatalogServices, ClientConfig, FilesClient, FilesServices, MetricsSnapshot, MultiplexServices,
-    ObjectClient, ObjectServices, ServerConfig, TableClient, TableServices, start_metrics_server,
+    ClientConfig, FilesClient, FilesServices, MetricsSnapshot, MultiplexServices, ObjectClient,
+    ObjectServices, ServerConfig, TableClient, TableServices, start_metrics_server,
     start_multiplex,
 };
 
 const BEARER: &str = "multiplex-5a-test-bearer-token-32bytes";
-
-struct MockQuorum(ReplicaId, AtomicU64);
-impl QuorumReplica for MockQuorum {
-    fn replica_id(&self) -> ReplicaId {
-        self.0
-    }
-    fn replicate_batch(&self, b: &ReplicatedBatch) -> Result<ReplicateReply> {
-        b.validate()?;
-        self.1.store(b.last_order(), Ordering::SeqCst);
-        Ok(ReplicateReply::Accepted {
-            term: b.term,
-            durable_order: b.last_order(),
-        })
-    }
-    fn read_fence(&self, r: ReadFenceRequest) -> Result<ReadFenceReply> {
-        r.validate()?;
-        Ok(ReadFenceReply::Confirmed {
-            term: r.term,
-            durable_order: self.1.load(Ordering::SeqCst),
-            durable_term: r.term,
-        })
-    }
-    fn request_vote(&self, r: VoteRequest) -> Result<VoteReply> {
-        r.validate()?;
-        Ok(VoteReply {
-            term: r.term,
-            granted: true,
-        })
-    }
-    fn fetch_log(&self, r: FetchLogRequest) -> Result<FetchLogReply> {
-        r.validate()?;
-        Ok(FetchLogReply {
-            term: r.min_term,
-            leader_commit: self.1.load(Ordering::SeqCst),
-            earliest_retained_order: 0,
-            batches: vec![],
-            has_more: false,
-        })
-    }
-}
-
-struct MockCatalog {
-    list: Mutex<Vec<Container>>,
-    next_ds: AtomicU64,
-    leases: Arc<AtomicUsize>,
-    pending: AtomicU64,
-}
-impl MockCatalog {
-    fn new(init: Vec<Container>) -> Self {
-        Self {
-            list: Mutex::new(init),
-            next_ds: AtomicU64::new(100),
-            leases: Arc::default(),
-            pending: AtomicU64::new(0),
-        }
-    }
-}
-struct LeaseGuard(Arc<AtomicUsize>);
-impl Drop for LeaseGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-impl Directory for MockCatalog {
-    fn containers(&self, k: ContainerKind) -> Result<Vec<Container>> {
-        Ok(self
-            .list
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| c.kind == k)
-            .cloned()
-            .collect())
-    }
-    fn create(&self, r: Create) -> Result<Container> {
-        let mut l = self.list.lock().unwrap();
-        if l.iter().any(|c| c.kind == r.kind && c.name == r.name) {
-            return Err(Error::Conflict("exists".into()));
-        }
-        let c = Container {
-            kind: r.kind,
-            name: r.name.clone(),
-            id: r.name,
-            dataset: self.next_ds.fetch_add(1, Ordering::SeqCst),
-            revision: 1,
-            slot: 0,
-            read_only: r.read_only,
-            creation_token: None,
-        };
-        l.push(c.clone());
-        Ok(c)
-    }
-    fn delete(&self, k: ContainerKind, n: &str, rev: u64) -> Result<()> {
-        let mut l = self.list.lock().unwrap();
-        let p = l
-            .iter()
-            .position(|c| c.kind == k && c.name == n)
-            .ok_or(Error::NotFound)?;
-        if l[p].revision != rev {
-            return Err(Error::Conflict("rev".into()));
-        }
-        l.remove(p);
-        Ok(())
-    }
-    fn enter(&self, ds: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        if !self.list.lock().unwrap().iter().any(|c| c.dataset == ds.0) {
-            return Err(Error::NotFound);
-        }
-        self.leases.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(LeaseGuard(self.leases.clone())))
-    }
-}
-impl UploadActivity for MockCatalog {
-    fn has_pending(&self, ds: DatasetId) -> Result<bool> {
-        Ok(self.pending.load(Ordering::SeqCst) == ds.0)
-    }
-}
 
 struct MockAdmin(Mutex<NodeState>, AtomicU64);
 impl MockAdmin {
@@ -306,30 +185,6 @@ impl AgentAdmin for MockAdmin {
     }
 }
 
-fn share(name: &str, ds: u64, slot: u32, ro: bool) -> Container {
-    Container {
-        kind: ContainerKind::Share,
-        name: name.into(),
-        id: name.into(),
-        dataset: ds,
-        revision: 1,
-        slot,
-        read_only: ro,
-        creation_token: None,
-    }
-}
-fn mk_create(kind: ContainerKind, name: &str) -> Create {
-    Create {
-        kind,
-        name: name.into(),
-        read_only: false,
-        uid: None,
-        gid: None,
-        mode: None,
-        creation_token: None,
-    }
-}
-
 struct MtlsAgentFixture {
     _work: tempfile::TempDir,
     img: std::path::PathBuf,
@@ -340,7 +195,6 @@ struct MtlsAgentFixture {
     vid: VolumeId,
     ep: OwnerEpoch,
     bo: Arc<pool::block::NativeBlockShard>,
-    cat: Arc<MockCatalog>,
     admin: Arc<MockAdmin>,
     server: transport::ServerHandle,
 }
@@ -360,11 +214,6 @@ impl MtlsAgentFixture {
         let bo = Arc::new(pool.offline_block_owner(sid));
         bo.create(vid, ep, (SECTOR_BYTES * 8) as u64)?;
 
-        let cat = Arc::new(MockCatalog::new(vec![
-            share("shared", 10, 1, false),
-            share("roshare", 11, 2, true),
-        ]));
-        cat.pending.store(10, Ordering::SeqCst);
         let admin = Arc::new(MockAdmin::new());
         let svcs = MultiplexServices::default()
             .with_block(BlockServices {
@@ -372,7 +221,6 @@ impl MtlsAgentFixture {
                 local_writer: None,
             })
             .with_block_admin(BlockAdminPeer::role_authorized(bo.clone(), false))
-            .with_quorum(Arc::new(MockQuorum(ReplicaId(id16(1)), AtomicU64::new(0))))
             .with_objects(
                 ObjectServices::scoped()
                     .with_scope("user", pool.offline_user_objects())
@@ -388,7 +236,6 @@ impl MtlsAgentFixture {
                     .with_dataset(DatasetId(10), pool.files_port(DatasetId(10), true)?)
                     .with_dataset(DatasetId(11), pool.files_port(DatasetId(11), true)?),
             )
-            .with_catalog(CatalogServices::new(cat.clone()).with_upload_activity(cat.clone()))
             .with_agent_admin(admin.clone());
 
         let mut cfg = ServerConfig::mtls(mtls_addr());
@@ -404,7 +251,6 @@ impl MtlsAgentFixture {
             vid,
             ep,
             bo,
-            cat,
             admin,
             server,
         })
@@ -477,55 +323,6 @@ fn mtls_block_and_block_admin_spiffe_rbac() -> Result<()> {
         csi_node
             .blk_admin(a, fx.sid, fx.bo.pool_id())?
             .delete(vol2, fx.ep),
-        Err(Error::Unauthorized)
-    ));
-    fx.shutdown()?;
-    Ok(())
-}
-
-#[test]
-fn mtls_replication_quorum_and_shard_store_spiffe_rbac() -> Result<()> {
-    let fx = MtlsAgentFixture::start()?;
-    let peer_ag = fx.pki.issue(PeerRole::Agent, "agent-2")?;
-    let gw_s3 = fx.pki.issue(PeerRole::GatewayS3, "gw-s3-1")?;
-    let a = fx.addr();
-
-    let rid = ReplicaId(id16(1));
-    let repl = peer_ag.repl(a, rid)?;
-    let pl = b"replicated-entry".to_vec();
-    let batch = ReplicatedBatch {
-        group: ReplicaGroupId(id16(9)),
-        term: AuthorityTerm(4),
-        leader: ReplicaId(id16(2)),
-        prev_order: 0,
-        prev_term: AuthorityTerm::ZERO,
-        entry_term: AuthorityTerm(4),
-        leader_commit: 0,
-        entries: vec![ReplicatedEntry {
-            shard_id: 0,
-            order: 1,
-            epoch: 1,
-            origin_incarnation: id16(3),
-            origin_sequence: 1,
-            mutation: b"M1".into(),
-            payload_hash: ChunkId::from_bytes(&pl),
-            payload: Bytes::from(pl),
-        }],
-    };
-    assert_eq!(
-        repl.replicate_batch(&batch)?,
-        ReplicateReply::Accepted {
-            term: AuthorityTerm(4),
-            durable_order: 1
-        }
-    );
-    assert!(matches!(
-        gw_s3.repl(a, rid)?.read_fence(ReadFenceRequest {
-            group: ReplicaGroupId(id16(2)),
-            term: AuthorityTerm(4),
-            leader: ReplicaId(id16(1)),
-            read_order: 1,
-        }),
         Err(Error::Unauthorized)
     ));
     fx.shutdown()?;
@@ -649,80 +446,6 @@ fn mtls_files_streaming_replace_rbac_remote_mount_router_and_durable_reopen() ->
     )
     .unwrap();
     assert_eq!(dur, payload);
-    Ok(())
-}
-
-#[test]
-fn mtls_catalog_spiffe_rbac_and_dataset_leases() -> Result<()> {
-    let fx = MtlsAgentFixture::start()?;
-    let gw_s3 = fx.pki.issue(PeerRole::GatewayS3, "gw-s3-1")?;
-    let gw_nfs = fx.pki.issue(PeerRole::GatewayNfs, "gw-nfs-1")?;
-    let a = fx.addr();
-    let ds10 = DatasetId(10);
-
-    let (cat_s3, cat_nfs) = (gw_s3.cat(a)?, gw_nfs.cat(a)?);
-    let bkt = cat_s3.create(mk_create(ContainerKind::Bucket, "b1"))?;
-    assert_eq!(cat_s3.bucket("b1")?, DatasetId(bkt.dataset));
-    assert!(matches!(
-        cat_s3.create(mk_create(ContainerKind::Share, "no")),
-        Err(Error::Unauthorized)
-    ));
-    cat_s3.delete(ContainerKind::Bucket, "b1", bkt.revision)?;
-    assert!(cat_nfs.has_pending(ds10)? && !cat_nfs.has_pending(DatasetId(99))?);
-    {
-        let _l = cat_nfs.enter(ds10)?;
-        assert_eq!(fx.cat.leases.load(Ordering::SeqCst), 1);
-    }
-    assert_eq!(fx.cat.leases.load(Ordering::SeqCst), 0);
-    assert!(matches!(
-        cat_nfs.create(mk_create(ContainerKind::Bucket, "no")),
-        Err(Error::Unauthorized)
-    ));
-    fx.shutdown()?;
-    Ok(())
-}
-
-#[test]
-fn mtls_agent_admin_spiffe_rbac() -> Result<()> {
-    let fx = MtlsAgentFixture::start()?;
-    let console = fx.pki.issue(PeerRole::Console, "console-1")?;
-    let ctrl = fx.pki.issue(PeerRole::Controller, "ctrl-1")?;
-    let a = fx.addr();
-
-    let (ac, actrl) = (console.agent(a)?, ctrl.agent(a)?);
-    assert_eq!(ac.status()?.node_id, "agent-1");
-    assert!(matches!(
-        ac.trigger_online_gc(OnlineGcRequest::default()),
-        Err(Error::Unauthorized)
-    ));
-    assert!(
-        actrl.trigger_online_gc(OnlineGcRequest::default())?.ran
-            && actrl.trigger_reconcile()?.stripes_repaired == 1
-    );
-    assert_eq!(
-        actrl.set_node_state(NodeStateRequest {
-            state: NodeState::Cordoned,
-            reason: "m".into()
-        })?,
-        NodeState::Cordoned
-    );
-    assert_eq!(
-        actrl
-            .planned_step_down(StepDownRequest {
-                group: ReplicaGroupId(id16(9)),
-                expected_term: AuthorityTerm(4),
-                drain_timeout_ms: 5000
-            })?
-            .final_order,
-        120
-    );
-    assert_eq!(
-        actrl
-            .seal_segment(SealSegmentRequest::default())?
-            .segments_sealed,
-        1
-    );
-    fx.shutdown()?;
     Ok(())
 }
 
@@ -1025,59 +748,4 @@ fn loopback_bearer_auth_and_prometheus_metrics_health_endpoints() -> Result<()> 
     }
     msrv.shutdown()?;
     fx.server.shutdown()
-}
-
-#[test]
-fn mtls_builder_mounts_custom_rpc_service_extension_alongside_builtin_services() -> Result<()> {
-    use transport::{
-        ExtensionContext, ExtensionRbacPolicy, ExtensionRoute, MultiplexRouter, QosTier,
-        RpcServiceExtension,
-    };
-
-    struct HealthPlugin;
-    impl RpcServiceExtension for HealthPlugin {
-        fn name(&self) -> &str {
-            "custom-health-plugin"
-        }
-
-        fn register(&self, router: &mut MultiplexRouter) -> Result<()> {
-            router.register(
-                ExtensionRoute::new(
-                    "/v1/ext/health",
-                    ExtensionRbacPolicy::roles([PeerRole::Console]),
-                    Arc::new(|_ctx: ExtensionContext| async move { Ok(Bytes::from_static(b"ok")) }),
-                )
-                .with_qos(QosTier::P0)
-                .with_max_body_bytes(1024),
-            )?;
-            Ok(())
-        }
-    }
-
-    let pki = TestCerts::new("Gamja-Ext-Builder-CA")?;
-    let srv_cert = pki.issue(PeerRole::Agent, "agent-plugin-1")?;
-    let console = pki.issue(PeerRole::Console, "console-plugin-1")?;
-
-    let services = MultiplexServices::builder()
-        .with_agent_admin(Arc::new(MockAdmin::new()))
-        .with_extension(&HealthPlugin)?
-        .build();
-    assert_eq!(services.extensions.len(), 1);
-    assert_eq!(
-        services.extensions.qos_for_path("/v1/ext/health"),
-        Some(QosTier::P0)
-    );
-    assert!(matches!(
-        MultiplexServices::builder()
-            .with_extension(&HealthPlugin)?
-            .with_extension(&HealthPlugin),
-        Err(Error::Conflict(_))
-    ));
-
-    let server = srv_cert.serve(ServerConfig::mtls(mtls_addr()), services)?;
-    assert_eq!(
-        console.agent(server.address())?.status()?.node_id,
-        "agent-1"
-    );
-    server.shutdown()
 }

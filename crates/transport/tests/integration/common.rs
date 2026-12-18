@@ -49,14 +49,6 @@ impl CertBundle {
             &self.key_pem,
         )
     }
-    pub fn cat(&self, a: SocketAddr) -> Result<transport::CatalogClient> {
-        transport::CatalogClient::with_tls(
-            transport::ClientConfig::mtls(a),
-            &self.ca_pem,
-            &self.cert_pem,
-            &self.key_pem,
-        )
-    }
     pub fn blk(&self, a: SocketAddr) -> Result<transport::BlockClient> {
         transport::BlockClient::with_tls(
             transport::ClientConfig::mtls(a),
@@ -75,19 +67,6 @@ impl CertBundle {
             transport::ClientConfig::mtls(a),
             s,
             p,
-            &self.ca_pem,
-            &self.cert_pem,
-            &self.key_pem,
-        )
-    }
-    pub fn repl(
-        &self,
-        a: SocketAddr,
-        r: contracts::replication::ReplicaId,
-    ) -> Result<transport::ReplicationClient> {
-        transport::ReplicationClient::with_tls(
-            r,
-            transport::ClientConfig::mtls(a),
             &self.ca_pem,
             &self.cert_pem,
             &self.key_pem,

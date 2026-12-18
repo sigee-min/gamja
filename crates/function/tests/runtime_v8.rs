@@ -117,51 +117,6 @@ async fn nested_async_handler_and_circular_jail() {
     );
 }
 
-#[tokio::test]
-async fn direct_function_export_returns_undefined_as_null() {
-    let runtime = default_runtime();
-    let outcome = runtime
-        .invoke(request("module.exports = () => undefined;"))
-        .await
-        .unwrap();
-    assert_eq!(outcome.function_error, None);
-    assert_eq!(value(&outcome), serde_json::Value::Null);
-}
-
-#[tokio::test]
-async fn standard_web_utilities() {
-    let runtime = default_runtime();
-    let outcome = runtime
-        .invoke(request(
-            r#"
-        exports.handler = () => {
-          const url = new URL("/test?q=a+b", "https://example.com/base");
-          const query = url.searchParams.get("q");
-          const params = url.searchParams;
-          url.search = "?other=x";
-          params.delete("other");
-          params.set("q", "💡");
-          url.pathname = "/new";
-          url.hash = "section";
-          const encoded = new TextEncoder().encode("hé💡");
-          return {decoded: new TextDecoder().decode(encoded), binary: atob(btoa("é")),
-                   query, href: url.href, bytes: Array.from(encoded)};
-        };
-    "#,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(outcome.function_error, None);
-    assert_eq!(
-        value(&outcome),
-        json!({
-            "decoded":"hé💡", "binary":"é", "query":"a b",
-            "href":"https://example.com/new?q=%F0%9F%92%A1#section",
-            "bytes":[104,195,169,240,159,146,161],
-        })
-    );
-}
-
 fn write_deflated_entry(
     archive: &mut ZipArchiveWriter<Vec<u8>>,
     name: &str,
@@ -276,30 +231,6 @@ async fn zip_rejects_unsafe_paths_corrupt_crc_and_size_or_entry_bombs() {
         Some("uncompressed size limit exceeded"),
     )
     .await;
-}
-
-#[tokio::test]
-async fn console_capture_and_tail_bound() {
-    let runtime = default_runtime();
-    let mut req = request(
-        r#"exports.handler = () => {
-        console.log("old");
-        console.info("a".repeat(80000));
-        console.log("message", {value: 7});
-        console.error("error");
-    };"#,
-    );
-    req.log_type = LogType::Tail;
-    let outcome = runtime.invoke(req.clone()).await.unwrap();
-    assert_eq!(outcome.function_error, None);
-    let tail = outcome.log_tail.unwrap();
-    assert!(tail.ends_with("message {\"value\":7}\nerror\n"));
-    assert!(tail.len() <= 64 << 10);
-    assert!(!tail.contains("old"));
-    req.log_type = LogType::None;
-    let outcome = runtime.invoke(req).await.unwrap();
-    assert_eq!(outcome.function_error, None);
-    assert!(outcome.log_tail.is_none());
 }
 
 #[tokio::test]

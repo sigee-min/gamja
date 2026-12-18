@@ -112,16 +112,6 @@ impl SlotBucket {
             .filter(|slot| slot.is_occupied())
             .count()
     }
-
-    #[cfg(test)]
-    pub(super) fn snapshot(&self) -> [SlotState; PROBE_LEN] {
-        *self.slots.lock()
-    }
-
-    #[cfg(test)]
-    pub(super) fn clear(&self) {
-        *self.slots.lock() = [SlotState::empty(); PROBE_LEN];
-    }
 }
 
 /// Result of attempting to apply an observation to a claimed slot.

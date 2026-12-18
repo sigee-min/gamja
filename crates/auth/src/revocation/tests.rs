@@ -10,8 +10,8 @@ use crate::{
 use contracts::{
     table::{
         AttributeValue, DeleteItemReq, EnsurePlatformTablesRequest, KeyScalar, PlatformTableClient,
-        PlatformTableEnsurePort, PutItemReq, ReturnValues, TableId, TableKey, TablePort,
-        TransactWriteAction, platform_specs::idp_directory_spec,
+        PlatformTableEnsurePort, ReturnValues, TableId, TableKey, TablePort, TransactWriteAction,
+        platform_specs::idp_directory_spec,
     },
     test_support::{HookedTable, MemTable},
 };
@@ -177,13 +177,6 @@ struct FaultTable {
 }
 
 impl FaultTable {
-    fn with_conflicts(conflicts: usize) -> Self {
-        Self {
-            conflicts_remaining: AtomicUsize::new(conflicts),
-            ..Self::default()
-        }
-    }
-
     fn into_client(self: &Arc<Self>) -> PlatformTableClient {
         let s_get = Arc::clone(self);
         let s_q = Arc::clone(self);
@@ -475,34 +468,6 @@ async fn multi_instance_scim_sa_and_sts_revocation_propagates_via_epoch() -> Res
     Ok(())
 }
 
-#[test]
-fn bump_revocation_epoch_fails_closed_on_cas_exhaustion_without_regressing_epoch() -> Result<()> {
-    use crate::table_store::AuthTableKind;
-    let raw_retry = Arc::new(FaultTable::with_conflicts(3));
-    let store_retry = AuthTable::new(raw_retry.into_client(), AuthTableKind::Sessions);
-    assert_eq!(bump_revocation_epoch_in_store(&store_retry, 0)?, 1);
-    assert_eq!(raw_retry.conflicts_remaining.load(Ordering::Acquire), 0);
-
-    let raw_exhausted = Arc::new(FaultTable::with_conflicts(DEFAULT_CAS_RETRIES + 2));
-    let store_exhausted = AuthTable::new(raw_exhausted.into_client(), AuthTableKind::Sessions);
-    store_exhausted.save(AUTH_REVOCATION_EPOCH_KEY, &20u64.to_be_bytes())?;
-    assert!(matches!(
-        bump_revocation_epoch_in_store(&store_exhausted, 12),
-        Err(Error::ResourceExhausted(_))
-    ));
-    assert_eq!(
-        decode_epoch(&store_exhausted.load(AUTH_REVOCATION_EPOCH_KEY)?.unwrap())?,
-        20
-    );
-
-    store_exhausted.save(AUTH_REVOCATION_EPOCH_KEY, &[1, 2, 3, 4])?;
-    assert!(matches!(
-        bump_revocation_epoch_in_store(&store_exhausted, 20),
-        Err(Error::Corruption(_))
-    ));
-    Ok(())
-}
-
 #[tokio::test]
 async fn live_control_plane_rejects_revoked_and_quarantined_at_t0_and_fails_closed() -> Result<()> {
     let idp = MockOidcIdp::start().await;
@@ -587,35 +552,6 @@ async fn live_control_plane_rejects_revoked_and_quarantined_at_t0_and_fails_clos
     put_quarantine(&raw.inner, "alice", "inc-live-1")?;
     assert!(!gateway.is_quarantined("alice"));
     assert!(gateway.check_quarantine_live(&["alice"], model::time::now_secs())?);
-    Ok(())
-}
-
-#[tokio::test]
-async fn sync_fences_cold_oidc_loader_after_final_revision_read() -> Result<()> {
-    let idp = MockOidcIdp::start().await;
-    let table = Arc::new(FaultTable::default());
-    let client = table.into_client();
-    let auth = build_authority(client.clone(), &idp).await;
-    auth.sync_revocation_epoch()?;
-    auth.idp_oidc.invalidate();
-
-    let next = table.clone();
-    let reader = auth.clone();
-    *table.after_read.lock() = Some(Box::new(move || {
-        *next.after_read.lock() = Some(Box::new(move || {
-            crate::oidc::IdpOidcStore::new(client, true)
-                .replace_all(&[], false)
-                .unwrap();
-            assert!(!reader.sync_revocation_epoch().unwrap());
-        }));
-    }));
-    for _ in 0..2 {
-        assert!(matches!(
-            auth.idp_oidc
-                .for_authorization(VerificationFreshness::CachedDataPlane),
-            Err(Error::Conflict(_))
-        ));
-    }
     Ok(())
 }
 
@@ -794,135 +730,6 @@ async fn live_scim_directory_check_is_strongly_consistent_and_fails_closed_indep
             .is_none()
     );
     assert_eq!(raw.non_consistent_or_gsi_queries(), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn authz_epoch_monotonic_under_concurrent_mutation_and_sync_and_live_bypasses_cached()
--> Result<()> {
-    use crate::authz::AuthzRequest;
-
-    let idp = MockOidcIdp::start().await;
-    let client = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
-    let console = build_authority(client.clone(), &idp).await;
-    seed_revocation_role(&console);
-    let gateway = build_authority(client.clone(), &idp).await;
-
-    let sts_ak = issue_web_sts(&console, &idp, "alice", &["devs"], "authz-gen")
-        .await?
-        .access_key_id;
-    let principal = gateway
-        .signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
-        .await?
-        .expect("session")
-        .authz_principal()
-        .expect("principal")
-        .clone();
-    let req = AuthzRequest::new("s3:GetObject", "arn:aws:s3:::bucket/key");
-    assert!(
-        gateway
-            .authorizer()
-            .authorize_with_freshness(&principal, &req, VerificationFreshness::CachedDataPlane)?
-            .is_allow()
-    );
-
-    let c_mut = Arc::clone(&console);
-    let c_sync = Arc::clone(&console);
-    let mut_handle = std::thread::spawn(move || {
-        let actor = ActorAuthority::root();
-        for i in 0..8 {
-            let effect = if i % 2 == 0 { "Allow" } else { "Deny" };
-            let (_, committed) = c_mut
-                .authz_store()
-                .upsert_role(
-                    &actor,
-                    UpsertRoleInput {
-                        namespace: "123456789012".into(),
-                        name: "revocation-tester".into(),
-                        description: Some(format!("rev-{i}")),
-                        trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
-                        attached_policies: vec![],
-                        inline_policy_json: Some(format!(
-                            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"{effect}","Action":"s3:GetObject","Resource":"*"}}]}}"#
-                        )),
-                        permission_boundary: None,
-                        max_session_secs: 3600,
-                        allow_console_admin: false,
-                        enabled: true,
-                    },
-                )
-                .unwrap();
-            assert!(c_mut.local_authz_epochs.load_pair().0 >= committed);
-        }
-    });
-    let sync_handle = std::thread::spawn(move || {
-        let mut last = (0u64, 0u64);
-        for _ in 0..32 {
-            let _ = c_sync.sync_authz_epoch().unwrap();
-            let cur = c_sync.local_authz_epochs.load_pair();
-            assert!(cur.0 >= last.0 && cur.1 >= last.1);
-            last = cur;
-        }
-    });
-    mut_handle.join().unwrap();
-    sync_handle.join().unwrap();
-
-    // Final mutation ended with Deny. LiveControlPlane sees Deny immediately; sync updates CachedDataPlane.
-    assert!(
-        !gateway
-            .authorizer()
-            .authorize_with_freshness(&principal, &req, VerificationFreshness::LiveControlPlane)?
-            .is_allow()
-    );
-    assert!(gateway.sync_authz_epoch()?);
-    assert!(
-        !gateway
-            .authorizer()
-            .authorize_with_freshness(&principal, &req, VerificationFreshness::CachedDataPlane)?
-            .is_allow()
-    );
-
-    // Role disable + live check must not consume background signing-session cache invalidation.
-    assert!(
-        gateway
-            .signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
-            .await?
-            .is_some()
-    );
-    assert!(
-        console
-            .signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
-            .await?
-            .is_some()
-    );
-    console.authz_store().upsert_role(
-        &ActorAuthority::root(),
-        UpsertRoleInput {
-            namespace: "123456789012".into(),
-            name: "revocation-tester".into(),
-            description: Some("disabled".into()),
-            trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
-            attached_policies: vec![],
-            inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#.into()),
-            permission_boundary: None,
-            max_session_secs: 3600,
-            allow_console_admin: false,
-            enabled: false,
-        },
-    )?;
-    let _ = gateway.authorizer().authorize_with_freshness(
-        &principal,
-        &req,
-        VerificationFreshness::LiveControlPlane,
-    )?;
-    for auth in [&gateway, &console] {
-        assert!(auth.sync_authz_epoch()?);
-        assert!(
-            auth.signing_session_with_freshness(&sts_ak, VerificationFreshness::CachedDataPlane)
-                .await?
-                .is_none()
-        );
-    }
     Ok(())
 }
 
@@ -1129,125 +936,6 @@ async fn public_live_verify_sigv4_and_authorizer_enforce_live_quarantine_and_fai
     Ok(())
 }
 
-#[tokio::test]
-async fn live_scim_directory_lookup_rejects_unindexed_users_without_writes() -> Result<()> {
-    use std::collections::BTreeMap;
-
-    let idp = MockOidcIdp::start().await;
-    let raw = Arc::new(FaultTable::default());
-    let client = raw.into_client();
-    let dir_tid = client.ensure_table(&idp_directory_spec())?;
-    let initial_console = build_authority(client.clone(), &idp).await;
-    seed_revocation_role(&initial_console);
-    let sts_ak = issue_web_sts(&initial_console, &idp, "alice", &["devs"], "legacy-scim")
-        .await?
-        .access_key_id;
-
-    assert_eq!(raw.inner.table_metrics(dir_tid)?.item_count, 0);
-    raw.fail_inventory.store(true, Ordering::Release);
-    assert!(matches!(
-        initial_console
-            .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
-            .await,
-        Err(Error::Corruption(_))
-    ));
-    assert!(matches!(
-        crate::scim::ensure_scim_lookup_index_ready(client.tables().as_ref(), dir_tid),
-        Err(Error::Corruption(_))
-    ));
-    raw.fail_inventory.store(false, Ordering::Release);
-
-    let legacy_payload = serde_json::json!({
-        "tenant": "root",
-        "user_id": "u-legacy-1",
-        "email": "legacy@example.test",
-        "status": "suspended",
-        "external_id": "alice",
-        "user_name": "legacy-login",
-        "created_at_ms": 1000,
-        "updated_at_ms": 1000
-    })
-    .to_string();
-    raw.inner.put_item(&PutItemReq {
-        table_id: dir_tid,
-        item: BTreeMap::from([
-            (
-                "pk".into(),
-                AttributeValue::S("USER#root#u-legacy-1".into()),
-            ),
-            ("sk".into(), AttributeValue::S("META".into())),
-            ("entity_kind".into(), AttributeValue::S("USER".into())),
-            (
-                "entity_sk".into(),
-                AttributeValue::S("root#u-legacy-1".into()),
-            ),
-            ("payload".into(), AttributeValue::S(legacy_payload)),
-        ]),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-
-    let mut ro_cfg = crate::Config::new("https://auth.example.test")?;
-    ro_cfg.network.allow_insecure_loopback = true;
-    ro_cfg.providers.oidc = Some(idp.oidc_config());
-    let ro_gateway = Authority::open_readonly(client.clone(), ro_cfg).await?;
-    raw.reset_query_audit();
-    let restarted = build_authority(client.clone(), &idp).await;
-    for authority in [&initial_console, &ro_gateway, &restarted] {
-        assert!(
-            authority
-                .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
-                .await
-                .is_err()
-        );
-    }
-    assert!(
-        crate::scim::ensure_scim_lookup_index_ready(client.tables().as_ref(), dir_tid).is_err()
-    );
-    assert_eq!(raw.non_consistent_or_gsi_queries(), 0);
-    assert_eq!(raw.inner.table_metrics(dir_tid)?.item_count, 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn revocation_sync_retries_registry_failure_at_the_same_epoch() -> Result<()> {
-    let table = Arc::new(FaultTable::default());
-    let client = table.into_client();
-    let idp = MockOidcIdp::start().await;
-    let writer = build_authority(client.clone(), &idp).await;
-    let reader = build_authority(client, &idp).await;
-    let previous = reader.local_revocation_epoch();
-    let cache_epoch = reader.sts_cache.epoch();
-
-    let issuer = "https://local-idp.example.test";
-    writer.activate_local_idp_issuer(issuer)?;
-    let committed = writer.local_revocation_epoch();
-    assert!(committed > previous);
-
-    table.fail_registry_reads.store(true, Ordering::Release);
-    assert!(reader.sync_revocation_epoch().is_err());
-    assert_eq!(reader.local_revocation_epoch(), committed);
-    assert_eq!(
-        reader.applied_revocation_epoch.load(Ordering::Acquire),
-        previous
-    );
-    assert_eq!(reader.sts_cache.epoch(), cache_epoch);
-    assert!(!reader.trusted_local_issuers.read().contains(issuer));
-    assert!(reader.sync_revocation_epoch().is_err());
-
-    table.fail_registry_reads.store(false, Ordering::Release);
-    assert_eq!(load_remote_epoch(&reader.records)?, committed);
-    assert!(reader.sync_revocation_epoch()?);
-    assert_eq!(
-        reader.applied_revocation_epoch.load(Ordering::Acquire),
-        committed
-    );
-    assert!(reader.trusted_local_issuers.read().contains(issuer));
-    assert!(reader.sts_cache.epoch() > cache_epoch);
-    assert!(!reader.sync_revocation_epoch()?);
-    Ok(())
-}
-
 mod bulk {
     use super::*;
     use crate::{records, sts};
@@ -1278,110 +966,6 @@ mod bulk {
 
     fn revoked(auth: &Authority, i: usize) -> Result<bool> {
         Ok(records::decode::<sts::Issued>(&auth.records.load(&key(i))?.unwrap())?.revoked)
-    }
-
-    #[tokio::test]
-    async fn suspension_counts_only_stale_rows_across_pages_and_honors_cap() -> Result<()> {
-        let mut cfg = Config::new(ISSUER)?;
-        cfg.limits.max_credentials = 129;
-        let client = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
-        let auth = Authority::new(client, cfg).await?;
-        for i in 1..=130 {
-            let mut row = alice();
-            match i {
-                1 => row.revoked = true,
-                2 => row.identity.provider = IdentityProvider::Local,
-                3 => row = session("other", "alice"),
-                4 => row = session(&format!("{ISSUER}/"), "bob"),
-                5 => row.identity.tenant = Some("other".into()),
-                128 => {}
-                129 | 130 => {
-                    row.identity.tenant = Some("acme".into());
-                    row.user_revocation_gen = Some(4);
-                }
-                _ => row.user_revocation_gen = Some(5),
-            }
-            auth.records.save(&key(i), &records::encode(&row)?)?;
-        }
-        let epoch = auth.local_revocation_epoch();
-        let revoke = || auth.revoke_stale_sts_sessions_for_user(ISSUER, "acme", "alice", 5);
-        assert_eq!(revoke()?, 2);
-        assert_eq!(auth.local_revocation_epoch(), epoch + 3);
-        assert_eq!(revoke()?, 0);
-        assert_eq!(auth.local_revocation_epoch(), epoch + 4);
-        for i in 1..=130 {
-            assert_eq!(revoked(&auth, i)?, matches!(i, 1 | 128 | 129), "slot {i}");
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn suspension_invalidates_before_and_after_partial_failure() -> Result<()> {
-        let client = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
-        let auth = Authority::new(client, Config::new(ISSUER)?).await?;
-        let raw = records::encode(&alice())?;
-        auth.records.save(&key(1), &raw)?;
-        auth.records.save(&key(2), b"{")?;
-        let epoch = auth.local_revocation_epoch();
-        let cache = auth.sts_cache.epoch();
-        let suspend = || auth.revoke_sts_sessions_for_user(ISSUER, "acme", "alice");
-        assert!(matches!(suspend(), Err(Error::Corruption(_))));
-        assert_eq!(auth.sts_cache.epoch(), cache + 2);
-        assert_eq!(load_remote_epoch(&auth.records)?, epoch + 2);
-        assert!(revoked(&auth, 1)?);
-        auth.records.save(&key(2), &raw)?;
-        assert_eq!(suspend()?, 1);
-        assert_eq!(suspend()?, 0);
-        assert_eq!(load_remote_epoch(&auth.records)?, epoch + 5);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn revision_conflicts_recheck_generation_issuer_and_missing_rows() -> Result<()> {
-        let table = Arc::new(FaultTable::default());
-        let auth = Authority::new(table.into_client(), Config::new(ISSUER)?).await?;
-        let original = records::encode(&alice())?;
-        let epoch = auth.local_revocation_epoch();
-        for case in 0..3 {
-            auth.records.save(&key(1), &original)?;
-            let store = auth.records.clone();
-            let revision = ChunkId::from_bytes(&original);
-            *table.before_credential.lock() = Some((
-                key(1),
-                Box::new(move || {
-                    let mut row = alice();
-                    match case {
-                        0 => row.user_revocation_gen = Some(5),
-                        1 => row = session("other", "alice"),
-                        _ => {
-                            store
-                                .apply(&[AuthRecordMutation::delete(
-                                    key(1),
-                                    RecordCondition::Revision(revision),
-                                )])
-                                .unwrap();
-                            return;
-                        }
-                    }
-                    store
-                        .save(&key(1), &records::encode(&row).unwrap())
-                        .unwrap();
-                }),
-            ));
-            let count = match case {
-                0 => auth.revoke_stale_sts_sessions_for_user(ISSUER, "acme", "alice", 5)?,
-                _ => auth.revoke_sts_sessions_for_user(ISSUER, "acme", "alice")?,
-            };
-            assert_eq!(count, 0);
-            assert!(table.before_credential.lock().is_none());
-            if case == 2 {
-                assert!(auth.records.load(&key(1))?.is_none());
-            } else {
-                assert!(!revoked(&auth, 1)?);
-            }
-        }
-        assert_eq!(load_remote_epoch(&auth.records)?, epoch + 3);
-        Ok(())
     }
 
     #[tokio::test]

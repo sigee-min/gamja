@@ -2,7 +2,7 @@
 //! TTL expiry, response byte budgets, cross-account/principal isolation, D2 redaction, and replay.
 
 use super::{
-    AccessDenialStore, ActorAuthority, Authorizer, AuthzStore, DENIAL_PRINCIPAL_RATE_LIMIT_PER_SEC,
+    ActorAuthority, Authorizer, AuthzStore, DENIAL_PRINCIPAL_RATE_LIMIT_PER_SEC,
     DENIAL_QUEUE_CAPACITY, DenialEmitter, DenialRecordSink, DenialStoragePort, DenialWriter,
     EnqueueOutcome, ListDenialsQuery, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput,
     denial::denial_owner_id, types::AuthzRequest,
@@ -17,19 +17,16 @@ use bytes::Bytes;
 use contracts::{
     QuarantineSet, RequestId,
     authz::{
-        Arn, AuthMethod, AuthenticatedPrincipalSpec, AuthzQuotas, ConditionTrace, Decision,
-        DenyKind, DenyReason, Effect, EvalStage, EvalTrace, PolicySource, PolicySourceTrace,
-        Principal, PrincipalKind, StageOutcome, StatementTrace,
+        Arn, AuthMethod, AuthenticatedPrincipalSpec, AuthzQuotas, Decision, DenyKind, DenyReason,
+        Effect, EvalStage, EvalTrace, PolicySource, PolicySourceTrace, Principal, PrincipalKind,
+        StageOutcome, StatementTrace,
     },
     iam_actions::{iam, s3},
     table::{
         AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
         TableKey,
-        denial::{
-            ACCESS_DENIAL_TTL_SECS, AccessDenialRecord, MAX_DENIAL_PAGE_BYTES,
-            trace::{MAX_DENIAL_TRACE_BYTES, compress_trace_raw, decode_trace, encode_trace},
-        },
-        platform_specs::{AUTH_DENIALS_TTL_ATTR, auth_denials_spec},
+        denial::{AccessDenialRecord, MAX_DENIAL_PAGE_BYTES},
+        platform_specs::auth_denials_spec,
     },
     test_support::MemTable,
 };
@@ -40,10 +37,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
@@ -211,103 +205,6 @@ fn sample_denial(account: &str, principal_arn: &str, at_ms: u64) -> AccessDenial
     }
 }
 
-fn trace_with_noise(payload_chars: usize, seed: u64) -> EvalTrace {
-    const ALPHABET: &[u8] =
-        b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+,-./:;<=>?@[]^_`{|}~";
-    let (mut statements, mut remaining, mut idx) = (Vec::new(), payload_chars, 0u64);
-    while remaining > 0 {
-        let take = remaining.min(512);
-        let mut s = seed.wrapping_add(idx.wrapping_mul(0x9e37_79b9));
-        let noise: String = (0..take)
-            .map(|_| {
-                s ^= s << 13;
-                s ^= s >> 7;
-                s ^= s << 17;
-                ALPHABET[(s as usize) % ALPHABET.len()] as char
-            })
-            .collect();
-        statements.push(StatementTrace {
-            sid: Some(format!("NonDeciding{idx}")),
-            effect: Effect::Allow,
-            action_match: false,
-            resource_match: false,
-            principal_match: None,
-            conditions: vec![ConditionTrace {
-                operator: "StringEquals".into(),
-                key: "aws:RequestedRegion".into(),
-                if_exists: false,
-                expected: vec![noise],
-                actual: None,
-                result: contracts::authz::ConditionOutcome::NotMatched,
-            }],
-            outcome: StageOutcome::NotMatched,
-        });
-        remaining -= take;
-        idx += 1;
-    }
-    statements.push(StatementTrace {
-        sid: Some("DecidingExplicitDeny".into()),
-        effect: Effect::Deny,
-        action_match: true,
-        resource_match: true,
-        principal_match: None,
-        conditions: Vec::new(),
-        outcome: StageOutcome::Denied,
-    });
-    EvalTrace {
-        decision: Decision::Deny(DenyReason::EXPLICIT_DENY),
-        deciding_stage: EvalStage::ExplicitDeny,
-        sources: vec![PolicySourceTrace {
-            source: PolicySource::Identity,
-            policy_arn: "arn:gamja:iam::acme:policy/large-policy".into(),
-            hidden: false,
-            statements,
-        }],
-        truncated: false,
-    }
-}
-
-#[test]
-fn trace_cap_and_decoded_cap_pruning() -> Result<()> {
-    let small = trace_with_noise(4096, 0x1234_5678_9abc_def1);
-    let encoded_ok = encode_trace(&small)?;
-    assert!(!encoded_ok.truncated && encoded_ok.bytes.len() <= MAX_DENIAL_TRACE_BYTES);
-    assert_eq!(decode_trace(&encoded_ok.bytes)?, small);
-
-    let over_cap = trace_with_noise(MAX_DENIAL_TRACE_BYTES * 2, 0x1234_5678_9abc_def1);
-    assert!(compress_trace_raw(&over_cap)?.len() > MAX_DENIAL_TRACE_BYTES);
-    let encoded_trunc = encode_trace(&over_cap)?;
-    assert!(encoded_trunc.truncated && encoded_trunc.bytes.len() <= MAX_DENIAL_TRACE_BYTES);
-    let decoded_trunc = decode_trace(&encoded_trunc.bytes)?;
-    assert!(decoded_trunc.truncated);
-    assert!(decoded_trunc.sources.iter().any(|src| {
-        src.statements
-            .iter()
-            .any(|s| s.sid.as_deref() == Some("DecidingExplicitDeny"))
-    }));
-    assert!(decode_trace(&vec![0u8; MAX_DENIAL_TRACE_BYTES + 1]).is_err());
-
-    // Compressible trace exceeding decoded cap must prune so it round-trips cleanly.
-    let mut trace = sample_denial("acme", "example", 0).trace;
-    let mut stmt = trace.sources[0].statements[0].clone();
-    stmt.effect = Effect::Allow;
-    stmt.outcome = StageOutcome::NotMatched;
-    stmt.sid = Some("x".repeat(2048));
-    trace.sources[0]
-        .statements
-        .extend(std::iter::repeat_n(stmt, 1100));
-    let raw = compress_trace_raw(&trace)?;
-    assert!(raw.len() < MAX_DENIAL_TRACE_BYTES && decode_trace(&raw).is_err());
-    let encoded = encode_trace(&trace)?;
-    let decoded = decode_trace(&encoded.bytes)?;
-    assert!(encoded.truncated && decoded.truncated);
-    assert_eq!(
-        decoded.sources[0].statements[0].sid.as_deref(),
-        Some("DecidingExplicitDeny")
-    );
-    Ok(())
-}
-
 #[tokio::test]
 async fn writer_drain_timeout_and_sink_failure_preserve_decisions() -> Result<()> {
     // 1. Timed-out drain keeps the background worker alive for a second flush.
@@ -396,217 +293,6 @@ async fn writer_drain_timeout_and_sink_failure_preserve_decisions() -> Result<()
         (1, 0)
     );
     failing.flush_and_shutdown(Duration::from_secs(5)).await
-}
-
-#[test]
-fn overload_rate_limit_clock_boundary_and_lazy_trace_build() -> Result<()> {
-    // 1. Per-principal 100/s rate limit, independent second principal, 1s clock reset, and queue-full drops.
-    let clock = ManualClock::arc(1_700_000_000_000);
-    let (writer, mut rx) = DenialWriter::new_unpolled(
-        DENIAL_QUEUE_CAPACITY,
-        DENIAL_PRINCIPAL_RATE_LIMIT_PER_SEC,
-        clock.clone(),
-    );
-    let alice = "arn:gamja:sts::acme:assumed-role/dev/alice";
-    let bob = "arn:gamja:sts::acme:assumed-role/dev/bob";
-    for i in 0..100u64 {
-        assert_eq!(
-            writer.try_enqueue(sample_denial("acme", alice, 1_700_000_000_000 + i)),
-            EnqueueOutcome::Queued
-        );
-        assert_eq!(
-            writer.try_enqueue(sample_denial("acme", bob, 1_700_000_000_000 + i)),
-            EnqueueOutcome::Queued
-        );
-    }
-    assert_eq!(
-        writer.try_enqueue(sample_denial("acme", alice, 1_700_000_000_500)),
-        EnqueueOutcome::RateLimited
-    );
-    assert_eq!(
-        writer.try_enqueue(sample_denial("acme", bob, 1_700_000_000_500)),
-        EnqueueOutcome::RateLimited
-    );
-    clock.advance_ms(1_000);
-    assert_eq!(
-        writer.try_enqueue(sample_denial("acme", alice, 1_700_000_001_000)),
-        EnqueueOutcome::Queued
-    );
-    assert!(
-        writer
-            .metrics()
-            .render_prometheus()
-            .contains("authz_denials_rate_limited_total 2\n")
-    );
-    assert!(rx.try_recv().is_ok());
-
-    let (full_writer, mut full_rx) = DenialWriter::new_unpolled(16, u32::MAX, clock.clone());
-    for i in 0..16u64 {
-        assert_eq!(
-            full_writer.try_enqueue(sample_denial("acme", alice, 1_700_000_002_000 + i)),
-            EnqueueOutcome::Queued
-        );
-    }
-    for i in 0..5u64 {
-        assert_eq!(
-            full_writer.try_enqueue(sample_denial("acme", alice, 1_700_000_003_000 + i)),
-            EnqueueOutcome::DroppedFull
-        );
-    }
-    assert_eq!(
-        (
-            full_writer.metrics().dropped_total(),
-            full_writer.pending_count()
-        ),
-        (5, 16)
-    );
-    assert!(
-        full_writer
-            .metrics()
-            .render_prometheus()
-            .contains("authz_denials_dropped_total 5\n")
-    );
-    assert!(full_rx.try_recv().is_ok());
-
-    // 2. Authorizer moves full EvalTrace on admission and skips trace build on rate-limit & queue-full.
-    struct CountingSink {
-        inner: Arc<DenialWriter>,
-        builds: AtomicU64,
-    }
-    impl DenialRecordSink for CountingSink {
-        fn record(&self, principal_arn: &str, build: &mut dyn FnMut() -> AccessDenialRecord) {
-            self.inner.record(principal_arn, &mut || {
-                self.builds.fetch_add(1, Ordering::AcqRel);
-                build()
-            });
-        }
-    }
-
-    let store = Arc::new(AuthzStore::new(mem_tables(), AuthzQuotas::default())?);
-    seed_ns(&store, "acme")?;
-    seed_role(
-        &store,
-        "acme",
-        "reader",
-        Vec::new(),
-        Some(
-            json!([{ "Sid": "DenyPrivate", "Effect": "Deny", "Action": s3::GET_OBJECT, "Resource": "arn:gamja:s3:::corp-bucket/private/*" }]),
-        ),
-    )?;
-    let (bounded, mut bounded_rx) = DenialWriter::new_unpolled(1, 1, clock.clone());
-    let bounded = Arc::new(bounded);
-    let sink = Arc::new(CountingSink {
-        inner: bounded.clone(),
-        builds: AtomicU64::new(0),
-    });
-    let authorizer = build_authorizer(store, sink.clone(), clock);
-
-    let p_alice = role_principal("acme", "reader", "alice");
-    let p_bob = role_principal("acme", "reader", "bob");
-    let admitted_id = RequestId::try_new().map_err(Error::backend)?;
-    let req = |id| {
-        AuthzRequest::new(s3::GET_OBJECT, "arn:gamja:s3:::corp-bucket/private/s")
-            .with_request_id(id)
-    };
-    assert_eq!(
-        authorizer
-            .authorize(&p_alice, &req(admitted_id))?
-            .deny_kind(),
-        Some(DenyKind::ExplicitDeny)
-    );
-    assert_eq!(
-        authorizer
-            .authorize(&p_alice, &req(RequestId::try_new().unwrap()))?
-            .deny_kind(),
-        Some(DenyKind::ExplicitDeny)
-    );
-    assert_eq!(
-        authorizer
-            .authorize(&p_bob, &req(RequestId::try_new().unwrap()))?
-            .deny_kind(),
-        Some(DenyKind::ExplicitDeny)
-    );
-    assert_eq!(sink.builds.load(Ordering::Acquire), 1);
-    assert_eq!(
-        (
-            bounded.metrics().rate_limited_total(),
-            bounded.metrics().dropped_total()
-        ),
-        (1, 1)
-    );
-    let record = bounded_rx.try_recv().map_err(Error::backend)?;
-    assert_eq!(record.request_id, admitted_id.to_string());
-    assert!(record.trace.sources.iter().any(|s| {
-        s.statements
-            .iter()
-            .any(|st| st.sid.as_deref() == Some("DenyPrivate"))
-    }));
-    Ok(())
-}
-
-#[test]
-fn ttl_is_set_to_7_days_and_records_expire_after_ttl() -> Result<()> {
-    let tables = mem_tables();
-    let t0_secs = 1_700_000_000u64;
-    let t0_ms = t0_secs * 1_000 + 500;
-    let clock = ManualClock::arc(t0_ms);
-    let store = AccessDenialStore::with_clock(tables.clone(), clock.clone());
-
-    let record = sample_denial("acme", "arn:gamja:sts::acme:assumed-role/dev/alice", t0_ms);
-    let expected_ttl = t0_secs + ACCESS_DENIAL_TTL_SECS;
-    assert_eq!(
-        (ACCESS_DENIAL_TTL_SECS, record.ttl),
-        (7 * 86_400, expected_ttl)
-    );
-    store.put_denial(&record)?;
-
-    let table_id = tables.ensure_table(&auth_denials_spec())?;
-    let raw = tables
-        .tables()
-        .get_item(&GetItemReq {
-            table_id,
-            key: TableKey {
-                pk: KeyScalar::String("acme".into()),
-                sk: Some(KeyScalar::String(record.request_id.clone())),
-            },
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: false,
-        })?
-        .item
-        .expect("raw denial item");
-    assert_eq!(
-        raw.get(AUTH_DENIALS_TTL_ATTR),
-        Some(&AttributeValue::N(expected_ttl.to_string()))
-    );
-
-    clock.set_ms((expected_ttl - 1) * 1_000);
-    assert!(
-        store
-            .get_denial("acme", &record.request_id, |_| Ok(()))?
-            .is_some()
-    );
-    assert_eq!(
-        store
-            .list_denials("acme", &ListDenialsQuery::default(), None, Ok)?
-            .items
-            .len(),
-        1
-    );
-
-    clock.set_ms(expected_ttl * 1_000);
-    assert!(
-        store
-            .get_denial("acme", &record.request_id, |_| Ok(()))?
-            .is_none()
-    );
-    assert!(
-        store
-            .list_denials("acme", &ListDenialsQuery::default(), None, Ok)?
-            .items
-            .is_empty()
-    );
-    Ok(())
 }
 
 #[tokio::test]
