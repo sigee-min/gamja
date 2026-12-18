@@ -31,7 +31,7 @@ impl Runtime {
         dataset: DatasetId,
         key: &str,
     ) -> Result<Footprint> {
-        crate::objects::journal::validate_key(key)?;
+        contracts::validation::validate_object_key_len(key)?;
         Ok(Footprint::Single([volume::journal::approval::Access {
             resource: Resource::Object(
                 dataset.0,
@@ -49,8 +49,8 @@ impl Runtime {
         first: &str,
         second: &str,
     ) -> Result<Footprint> {
-        crate::objects::journal::validate_key(first)?;
-        crate::objects::journal::validate_key(second)?;
+        contracts::validation::validate_object_key_len(first)?;
+        contracts::validation::validate_object_key_len(second)?;
         if dataset == crate::SYSTEM_DATASET {
             return Err(Error::InvalidArgument(
                 "dataset is reserved for protocol state".into(),

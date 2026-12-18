@@ -1,14 +1,11 @@
-use super::{
-    Storage,
-    validation::{validate_key, validate_object},
-};
+use super::{Storage, validation::validate_object};
 use contracts::{BlobPort, MetadataPort};
 use model::{CommittedObject, DatasetId, Error, Result};
 use std::io::Write;
 
 impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
     pub fn head(&self, dataset: DatasetId, key: &str) -> Result<CommittedObject> {
-        validate_key(key)?;
+        contracts::validation::validate_object_key_len(key)?;
         let object = self.metadata.head(dataset, key)?;
         validate_object(&object)?;
         if object.dataset_id != dataset || object.key != key {

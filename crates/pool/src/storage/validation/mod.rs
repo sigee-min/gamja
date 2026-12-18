@@ -22,10 +22,6 @@ pub(crate) fn check_condition(
     }
 }
 
-pub(crate) fn validate_key(key: &str) -> Result<()> {
-    validate_object_key_len(key)
-}
-
 pub(crate) fn validate_receipt(
     dataset: DatasetId,
     operation: OperationId,

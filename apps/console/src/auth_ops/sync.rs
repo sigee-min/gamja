@@ -3,13 +3,14 @@
 //! both console binaries: each process reloads its in-process `Authority` from the authoritative
 //! Controller snapshot at startup and on a jittered periodic tick.
 
-use super::backend::{
-    AuthConfigBackend, AuthSecretCache, ControllerAuthConfigBackend, UnavailableAuthConfigBackend,
-};
+use crate::shared::{controller_unavailable, run_blocking};
 use auth::{Authority, ExternalAuthState, OidcConfig, ScimConfig, parse_saml_idp_metadata_xml};
 use contracts::ops::ExternalAuthRuntimeConfig;
 #[cfg(feature = "admin")]
-use contracts::ops::{ControllerExternalAuthUpsertReq, ExternalAuthSection, auth::PrimaryDecision};
+use contracts::ops::{
+    ControllerExternalAuthUpsertReq, ExternalAuthConfig, ExternalAuthSection, ScimRotateTokenResp,
+    auth::PrimaryDecision,
+};
 use model::{Error, Result};
 use std::{sync::Arc, time::Duration};
 use transport::ControllerClient;
@@ -31,15 +32,23 @@ impl ExternalAuthSyncHandle {
     }
 }
 
+#[cfg(feature = "admin")]
+#[derive(Clone, Default)]
+pub(super) struct CachedAuthSecrets {
+    pub(super) oidc: Option<Zeroizing<String>>,
+    pub(super) scim: Option<Zeroizing<String>>,
+}
+
 /// Live external-auth state synchronizer; the Admin Console's `ConsoleAuthService` mutates
 /// Controller state through the same gate so sync ticks never interleave with admin writes.
 pub struct ExternalAuthSync {
     #[cfg(feature = "admin")]
     pub(super) admin: std::sync::OnceLock<()>,
     pub(super) authority: Arc<Authority>,
-    pub(super) backend: Arc<dyn AuthConfigBackend>,
+    controller: Option<ControllerClient>,
     pub(super) allow_insecure_loopback: bool,
-    pub(super) secrets: AuthSecretCache,
+    #[cfg(feature = "admin")]
+    pub(super) secrets: parking_lot::Mutex<CachedAuthSecrets>,
     pub(super) sync_gate: tokio::sync::Mutex<()>,
     pub(super) last_synced: parking_lot::Mutex<Option<ExternalAuthRuntimeConfig>>,
 }
@@ -50,23 +59,63 @@ impl ExternalAuthSync {
         controller: Option<ControllerClient>,
         allow_insecure_loopback: bool,
     ) -> Self {
-        let backend: Arc<dyn AuthConfigBackend> = match controller {
-            Some(ctrl) => Arc::new(ControllerAuthConfigBackend::new(ctrl)),
-            None => Arc::new(UnavailableAuthConfigBackend),
+        #[cfg(feature = "admin")]
+        let secrets = {
+            let active = authority.active_external_auth();
+            let oidc = active.oidc.as_ref().and_then(|o| o.client_secret.clone());
+            let scim = active.scim.static_bearer_token.clone();
+            parking_lot::Mutex::new(CachedAuthSecrets { oidc, scim })
         };
-        let active = authority.active_external_auth();
-        let oidc_secret = active.oidc.as_ref().and_then(|o| o.client_secret.clone());
-        let scim_token = active.scim.static_bearer_token.clone();
         Self {
             #[cfg(feature = "admin")]
             admin: Default::default(),
             authority,
-            backend,
+            controller,
             allow_insecure_loopback,
-            secrets: AuthSecretCache::new(oidc_secret, scim_token),
+            #[cfg(feature = "admin")]
+            secrets,
             sync_gate: tokio::sync::Mutex::new(()),
             last_synced: parking_lot::Mutex::new(None),
         }
+    }
+
+    async fn run_controller<T, F>(&self, label: &'static str, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(ControllerClient) -> Result<T> + Send + 'static,
+    {
+        let ctrl = self.controller.clone().ok_or_else(controller_unavailable)?;
+        run_blocking(label, move || f(ctrl)).await
+    }
+
+    #[cfg(feature = "admin")]
+    pub(super) async fn get_config(&self) -> Result<ExternalAuthConfig> {
+        self.run_controller("auth config worker failed", |c| c.get_external_auth())
+            .await
+    }
+
+    pub(super) async fn get_runtime_config(&self) -> Result<ExternalAuthRuntimeConfig> {
+        self.run_controller("auth runtime config worker failed", |c| {
+            c.get_external_auth_runtime()
+        })
+        .await
+    }
+
+    #[cfg(feature = "admin")]
+    pub(super) async fn upsert_config(
+        &self,
+        req: ControllerExternalAuthUpsertReq,
+    ) -> Result<ExternalAuthConfig> {
+        self.run_controller("auth upsert worker failed", move |c| {
+            c.upsert_external_auth(&req)
+        })
+        .await
+    }
+
+    #[cfg(feature = "admin")]
+    pub(super) async fn rotate_scim_token(&self) -> Result<ScimRotateTokenResp> {
+        self.run_controller("scim rotate worker failed", |c| c.rotate_scim_token())
+            .await
     }
 
     /// Fetch the persisted external-auth snapshot + runtime secrets from Controller
@@ -79,7 +128,7 @@ impl ExternalAuthSync {
         #[cfg(feature = "admin")]
         let runtime = self.recover_primary().await?;
         #[cfg(not(feature = "admin"))]
-        let runtime = self.backend.get_runtime_config().await?;
+        let runtime = self.get_runtime_config().await?;
         if runtime.is_uninitialized() {
             return Ok(false);
         }
@@ -95,10 +144,10 @@ impl ExternalAuthSync {
     #[cfg(feature = "admin")]
     pub(super) async fn recover_primary(&self) -> Result<ExternalAuthRuntimeConfig> {
         if self.admin.get().is_none() {
-            return self.backend.get_runtime_config().await;
+            return self.get_runtime_config().await;
         }
         let pending = self.authority.pending_primary().await?;
-        let mut runtime = self.backend.get_runtime_config().await?;
+        let mut runtime = self.get_runtime_config().await?;
         if let Some(transition) = pending {
             let matches = |r: &ExternalAuthRuntimeConfig| {
                 r.primary_decision.as_ref().map(PrimaryDecision::transition) == Some(&transition)
@@ -106,15 +155,14 @@ impl ExternalAuthSync {
             if !matches(&runtime) {
                 // Reading the old revision does not prove non-commit. Consume it
                 // in Raft so that even an in-flight proposal must lose the CAS.
-                self.backend
-                    .upsert_config(ControllerExternalAuthUpsertReq {
-                        expected_revision: runtime.config.revision,
-                        change: ExternalAuthSection::Oidc(Default::default()),
-                        bootstrap_secrets: None,
-                        primary_decision: Some(PrimaryDecision::Abort(transition.clone())),
-                    })
-                    .await?;
-                runtime = self.backend.get_runtime_config().await?;
+                self.upsert_config(ControllerExternalAuthUpsertReq {
+                    expected_revision: runtime.config.revision,
+                    change: ExternalAuthSection::Oidc(Default::default()),
+                    bootstrap_secrets: None,
+                    primary_decision: Some(PrimaryDecision::Abort(transition.clone())),
+                })
+                .await?;
+                runtime = self.get_runtime_config().await?;
                 if !matches(&runtime) {
                     return Err(Error::Conflict("primary resolution not confirmed".into()));
                 }
@@ -160,10 +208,15 @@ impl ExternalAuthSync {
         &self,
         runtime: ExternalAuthRuntimeConfig,
     ) -> Result<()> {
-        let (next_state, oidc_secret, scim_token) = self.state_from_runtime(&runtime).await?;
+        let (next_state, _oidc_secret, _scim_token) = self.state_from_runtime(&runtime).await?;
         self.authority.reload_external_auth(next_state).await?;
-        self.secrets.set_oidc_secret(oidc_secret);
-        self.secrets.set_scim_token(scim_token);
+        #[cfg(feature = "admin")]
+        {
+            *self.secrets.lock() = CachedAuthSecrets {
+                oidc: _oidc_secret,
+                scim: _scim_token,
+            };
+        }
         *self.last_synced.lock() = Some(runtime);
         Ok(())
     }

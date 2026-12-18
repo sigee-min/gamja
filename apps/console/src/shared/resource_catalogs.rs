@@ -3,7 +3,7 @@
 //! the User Portal (`UserOpsService` ACL checks) and the Admin Console (unscoped admin CRUD).
 
 #[cfg(feature = "user")]
-use crate::shared::owner_state::{OwnerStateBackend, TableOwnerStateBackend};
+use crate::shared::owner_state::TableOwnerStateBackend;
 use crate::{
     autorag_ops::AutoRagCatalogService, branch_ops::BranchCatalogService,
     projection_ops::ProjectionCatalogService,
@@ -17,7 +17,7 @@ pub struct ResourceCatalogs {
     pub(crate) projections: ProjectionCatalogService,
     pub(crate) autorag: AutoRagCatalogService,
     #[cfg(feature = "user")]
-    pub(crate) owners: Arc<dyn OwnerStateBackend>,
+    pub(crate) owners: Arc<TableOwnerStateBackend>,
 }
 
 impl ResourceCatalogs {

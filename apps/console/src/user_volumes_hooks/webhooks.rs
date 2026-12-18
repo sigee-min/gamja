@@ -5,7 +5,7 @@ use crate::{
     shared::{
         auth_gate::resolve_caller_namespace,
         hooks_client::{HookTestRequest, HooksClient},
-        proxy_transport::ProxyTransport,
+        run_blocking,
     },
     user_ops::{ApiResult, UserApiError, UserOpsService},
     user_tables_ops::{list_all_tables, table_arn},
@@ -58,7 +58,7 @@ impl UserOpsService {
         F: FnOnce(&HooksClient) -> Result<T> + Send + 'static,
     {
         let hooks = Arc::clone(&self.hooks);
-        ProxyTransport::run_blocking(label, move || task(&hooks)).await
+        run_blocking(label, move || task(&hooks)).await
     }
 
     pub async fn list_webhooks(&self, auth: &UserHttpAuth) -> ApiResult<Vec<HookConfig>> {
@@ -273,11 +273,11 @@ impl UserOpsService {
         match category {
             UserHookCategory::Object => {
                 let buckets = Arc::clone(&self.bucket_storage);
-                let names: Vec<String> = ProxyTransport::run_blocking(
-                    "list buckets for webhook scope failed",
-                    move || Ok(buckets.shares()?.into_iter().map(|s| s.name).collect()),
-                )
-                .await?;
+                let names: Vec<String> =
+                    run_blocking("list buckets for webhook scope failed", move || {
+                        Ok(buckets.shares()?.into_iter().map(|s| s.name).collect())
+                    })
+                    .await?;
                 let checks: Vec<(String, String)> = names
                     .iter()
                     .map(|b| {
@@ -296,11 +296,11 @@ impl UserOpsService {
             }
             UserHookCategory::File => {
                 let files = Arc::clone(&self.file_share_storage);
-                let names: Vec<String> = ProxyTransport::run_blocking(
-                    "list shares for webhook scope failed",
-                    move || Ok(files.shares()?.into_iter().map(|s| s.name).collect()),
-                )
-                .await?;
+                let names: Vec<String> =
+                    run_blocking("list shares for webhook scope failed", move || {
+                        Ok(files.shares()?.into_iter().map(|s| s.name).collect())
+                    })
+                    .await?;
                 let checks: Vec<(String, String)> = names
                     .iter()
                     .map(|s| {
@@ -322,10 +322,9 @@ impl UserOpsService {
             UserHookCategory::Table => {
                 let pool = self.pool.clone();
                 let ctrl = self.controller.clone();
-                let tables = ProxyTransport::run_blocking(
-                    "list tables for webhook scope failed",
-                    move || Ok(list_all_tables(&pool, ctrl.as_ref())),
-                )
+                let tables = run_blocking("list tables for webhook scope failed", move || {
+                    Ok(list_all_tables(&pool, ctrl.as_ref()))
+                })
                 .await?;
                 let user_tables: Vec<String> = tables
                     .into_iter()
@@ -348,10 +347,9 @@ impl UserOpsService {
                     return Ok(Vec::new());
                 };
                 let ns = resolve_caller_namespace(&self.authority, auth).await?;
-                let page = ProxyTransport::run_blocking(
-                    "list repositories for webhook scope failed",
-                    move || port.repositories("", None, MAX_HOOK_FILTER_PATTERNS + 1),
-                )
+                let page = run_blocking("list repositories for webhook scope failed", move || {
+                    port.repositories("", None, MAX_HOOK_FILTER_PATTERNS + 1)
+                })
                 .await?;
                 let checks: Vec<(String, String)> = page
                     .items

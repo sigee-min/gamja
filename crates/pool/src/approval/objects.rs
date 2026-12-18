@@ -68,7 +68,7 @@ impl SharedObjects {
         metadata: &[u8],
     ) -> Result<()> {
         contracts::object_meta::validate_application_metadata(metadata)?;
-        crate::objects::journal::validate_key(key)?;
+        contracts::validation::validate_object_key_len(key)?;
         if condition == ObjectCondition::Any {
             return Ok(());
         }
@@ -180,7 +180,7 @@ impl SharedObjects {
     ) -> Result<model::PutOutcome> {
         self.runtime.require_writable()?;
         contracts::object_meta::validate_application_metadata(metadata)?;
-        crate::objects::journal::validate_key(key)?;
+        contracts::validation::validate_object_key_len(key)?;
         let current = match self.runtime.head_object(dataset, key) {
             Ok(object) => Some(object),
             Err(Error::NotFound) => None,

@@ -1,5 +1,3 @@
-mod port;
-
 use crate::blob::{EncodedBlob, NativeBlob};
 use filesystem::{
     AtomicBlockPlan, AtomicBlockWriter,

@@ -3,7 +3,7 @@
 use super::{ApiResult, UserOpsService};
 use crate::{
     router::user::UserHttpAuth,
-    shared::proxy_transport::ProxyTransport,
+    shared::run_blocking,
     user_tables_ops::{
         CreateUserTableRequest, DeleteUserTableItemRequest, PutUserTableItemRequest,
         TableItemsQueryRequest, TableItemsResponse, UpdateUserTableItemRequest, UserTablesResponse,
@@ -25,7 +25,7 @@ impl UserOpsService {
     {
         let pool = self.pool.clone();
         let ctrl = self.controller.clone();
-        ProxyTransport::run_blocking(label, move || task(&pool, ctrl.as_ref())).await
+        run_blocking(label, move || task(&pool, ctrl.as_ref())).await
     }
 
     pub async fn list_tables(&self, auth: &UserHttpAuth) -> ApiResult<UserTablesResponse> {
