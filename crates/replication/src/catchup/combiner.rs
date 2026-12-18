@@ -395,157 +395,10 @@ fn execute_coalesced_batch(
 mod tests {
     use super::*;
     use crate::{
-        catchup::{FRAME_HEADER_BYTES, retention::MIN_CATCHUP_BYTES},
-        test_support::{create_store, dummy_batch, grp_id},
+        catchup::{FRAME_HEADER_BYTES, retention::MIN_CATCHUP_BYTES, tests::CatchupFixture},
+        test_support::{dummy_batch, grp_id},
     };
     use bytes::Bytes;
-    use volume::Limits;
-
-    fn owned_frame(
-        log: &CatchupLog,
-        order: u64,
-        fill: u8,
-        payload_bytes: usize,
-    ) -> Result<OwnedEncodedFrame> {
-        let batch = dummy_batch(
-            grp_id(7),
-            1,
-            order,
-            u64::from(order > 1),
-            Bytes::from(vec![fill; payload_bytes]),
-        );
-        log.encode_frame(&batch)
-    }
-
-    #[test]
-    fn coalesced_batch_sorts_dedups_and_isolates_per_op_results() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
-        let clog_dir = dir.path().join("clog-coalesce-mixed");
-        let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
-
-        let f1 = owned_frame(&log, 1, 1, 20 * 1024)?;
-        let s1 = Arc::new(OpSlot::new());
-        // Submitted out of order (3 before 2), plus duplicate of 2, conflict on 2, and gap 5.
-        let f3 = owned_frame(&log, 3, 3, 20 * 1024)?;
-        let s3 = Arc::new(OpSlot::new());
-        let f2 = owned_frame(&log, 2, 2, 20 * 1024)?;
-        let s2 = Arc::new(OpSlot::new());
-        let f2_dup = owned_frame(&log, 2, 2, 20 * 1024)?;
-        let s2_dup = Arc::new(OpSlot::new());
-        let f2_conflict = owned_frame(&log, 2, 99, 20 * 1024)?;
-        let s2_conflict = Arc::new(OpSlot::new());
-        let f5_gap = owned_frame(&log, 5, 5, 1024)?;
-        let s5_gap = Arc::new(OpSlot::new());
-
-        let batch = vec![
-            PendingAppend {
-                seq: 0,
-                frame: f1,
-                max_evictable_order: u64::MAX,
-                slot: Arc::clone(&s1),
-            },
-            PendingAppend {
-                seq: 1,
-                frame: f3,
-                max_evictable_order: u64::MAX,
-                slot: Arc::clone(&s3),
-            },
-            PendingAppend {
-                seq: 2,
-                frame: f2,
-                max_evictable_order: u64::MAX,
-                slot: Arc::clone(&s2),
-            },
-            PendingAppend {
-                seq: 3,
-                frame: f2_dup,
-                max_evictable_order: u64::MAX,
-                slot: Arc::clone(&s2_dup),
-            },
-            PendingAppend {
-                seq: 4,
-                frame: f2_conflict,
-                max_evictable_order: u64::MAX,
-                slot: Arc::clone(&s2_conflict),
-            },
-            PendingAppend {
-                seq: 5,
-                frame: f5_gap,
-                max_evictable_order: u64::MAX,
-                slot: Arc::clone(&s5_gap),
-            },
-        ];
-
-        execute_coalesced_batch(&log, batch, false);
-
-        assert!(s1.try_take().unwrap().is_ok());
-        assert!(s2.try_take().unwrap().is_ok());
-        assert!(s2_dup.try_take().unwrap().is_ok());
-        assert!(matches!(
-            s2_conflict.try_take().unwrap(),
-            Err(Error::Corruption(_))
-        ));
-        assert!(s3.try_take().unwrap().is_ok());
-        assert!(matches!(
-            s5_gap.try_take().unwrap(),
-            Err(Error::Conflict(_))
-        ));
-        assert_eq!(log.last_order(), 3);
-        assert!(log.total_bytes() <= MIN_CATCHUP_BYTES);
-        assert_eq!(FRAME_HEADER_BYTES, 100);
-
-        let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
-        assert_eq!(reopened.last_order(), 3);
-        Ok(())
-    }
-
-    #[test]
-    fn coalesced_batch_io_failure_propagates_to_all_waiters_and_preserves_last_order() -> Result<()>
-    {
-        let dir = tempfile::tempdir()?;
-        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
-        let clog_dir = dir.path().join("clog-fail-closed");
-        let log = CatchupLog::open(clog_dir.clone(), store, MIN_CATCHUP_BYTES)?;
-
-        // Remove the directory after opening so creating the first segment fails closed!
-        std::fs::remove_dir_all(&clog_dir)?;
-
-        let f1 = owned_frame(&log, 1, 1, 1024)?;
-        let s1 = Arc::new(OpSlot::new());
-        let f1_dup = owned_frame(&log, 1, 1, 1024)?;
-        let s1_dup = Arc::new(OpSlot::new());
-        let f2 = owned_frame(&log, 2, 2, 1024)?;
-        let s2 = Arc::new(OpSlot::new());
-
-        let batch = vec![
-            PendingAppend {
-                seq: 0,
-                frame: f1,
-                max_evictable_order: u64::MAX,
-                slot: Arc::clone(&s1),
-            },
-            PendingAppend {
-                seq: 1,
-                frame: f1_dup,
-                max_evictable_order: u64::MAX,
-                slot: Arc::clone(&s1_dup),
-            },
-            PendingAppend {
-                seq: 2,
-                frame: f2,
-                max_evictable_order: u64::MAX,
-                slot: Arc::clone(&s2),
-            },
-        ];
-        execute_coalesced_batch(&log, batch, false);
-
-        assert!(matches!(s1.try_take().unwrap(), Err(Error::Io(_))));
-        assert!(matches!(s1_dup.try_take().unwrap(), Err(Error::Io(_))));
-        assert!(matches!(s2.try_take().unwrap(), Err(Error::Io(_))));
-        assert_eq!(log.last_order(), 0);
-        Ok(())
-    }
 
     fn pending(seq: u64, frame: OwnedEncodedFrame) -> (PendingAppend, Arc<OpSlot>) {
         let slot = Arc::new(OpSlot::new());
@@ -558,12 +411,18 @@ mod tests {
         (op, slot)
     }
 
-    fn range_frame(log: &CatchupLog, first: u64, last: u64, fill: u8) -> Result<OwnedEncodedFrame> {
+    fn range_frame(
+        log: &CatchupLog,
+        first: u64,
+        last: u64,
+        fill: u8,
+        payload_bytes: usize,
+    ) -> Result<OwnedEncodedFrame> {
         let mut batch = dummy_batch(grp_id(7), 1, first, u64::from(first > 1), Bytes::new());
         let template = batch.entries[0].clone();
         batch.entries = (first..=last)
             .map(|order| {
-                let payload = Bytes::from(vec![fill; 512]);
+                let payload = Bytes::from(vec![fill; payload_bytes]);
                 contracts::replication::ReplicatedEntry {
                     order,
                     origin_sequence: order,
@@ -577,14 +436,71 @@ mod tests {
         log.encode_frame(&batch)
     }
 
-    fn outcome_kind(slot: &OpSlot) -> &'static str {
-        match slot.try_take() {
+    fn outcome_kind(res: Option<Result<()>>) -> &'static str {
+        match res {
             Some(Ok(())) => "ok",
             Some(Err(Error::Corruption(_))) => "corruption",
             Some(Err(Error::Conflict(_))) => "conflict",
+            Some(Err(Error::Io(_))) => "io",
             Some(Err(_)) => "other",
             None => "unset",
         }
+    }
+
+    #[test]
+    fn coalesced_batch_sorts_dedups_and_isolates_per_op_results() -> Result<()> {
+        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
+
+        // Out-of-order (3 before 2), duplicate 2, digest-conflict 2, and gap 5.
+        let specs = [
+            (1, 1, 20 * 1024, "ok"),
+            (3, 3, 20 * 1024, "ok"),
+            (2, 2, 20 * 1024, "ok"),
+            (2, 2, 20 * 1024, "ok"),
+            (2, 99, 20 * 1024, "corruption"),
+            (5, 5, 1024, "conflict"),
+        ];
+        let mut batch = Vec::with_capacity(specs.len());
+        let mut slots = Vec::with_capacity(specs.len());
+        for (seq, &(order, fill, len, _)) in specs.iter().enumerate() {
+            let (op, slot) = pending(seq as u64, range_frame(&log, order, order, fill, len)?);
+            batch.push(op);
+            slots.push(slot);
+        }
+
+        execute_coalesced_batch(&log, batch, false);
+
+        let actual: Vec<_> = slots.iter().map(|s| outcome_kind(s.try_take())).collect();
+        let expected: Vec<_> = specs.iter().map(|s| s.3).collect();
+        assert_eq!(actual, expected);
+        assert_eq!(log.last_order(), 3);
+        assert!(log.total_bytes() <= MIN_CATCHUP_BYTES);
+        assert_eq!(FRAME_HEADER_BYTES, 100);
+        assert_eq!(fix.reopen()?.last_order(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn coalesced_batch_io_failure_propagates_to_all_waiters_and_preserves_last_order() -> Result<()>
+    {
+        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
+        std::fs::remove_dir_all(&fix.clog_dir)?;
+
+        let specs = [(1, 1), (1, 1), (2, 2)];
+        let mut batch = Vec::with_capacity(specs.len());
+        let mut slots = Vec::with_capacity(specs.len());
+        for (seq, &(order, fill)) in specs.iter().enumerate() {
+            let (op, slot) = pending(seq as u64, range_frame(&log, order, order, fill, 1024)?);
+            batch.push(op);
+            slots.push(slot);
+        }
+        execute_coalesced_batch(&log, batch, false);
+
+        for slot in &slots {
+            assert_eq!(outcome_kind(slot.try_take()), "io");
+        }
+        assert_eq!(log.last_order(), 0);
+        Ok(())
     }
 
     /// Classify each probe against a pending epoch and, separately, a direct append after
@@ -595,47 +511,47 @@ mod tests {
         let probes: [(u64, u64, u8); 5] = [(2, 4, 2), (3, 3, 2), (3, 5, 2), (2, 4, 9), (4, 5, 2)];
         let expected = ["ok", "conflict", "conflict", "corruption", "conflict"];
 
-        let dir = tempfile::tempdir()?;
-        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
-        let log = CatchupLog::open(dir.path().join("c1"), store.clone(), MIN_CATCHUP_BYTES)?;
-        let (op1, s1) = pending(0, range_frame(&log, 1, 1, 1)?);
-        let (op_cover, s_cover) = pending(1, range_frame(&log, 2, 4, 2)?);
-        let (op_next, s_next) = pending(2, range_frame(&log, 5, 5, 5)?);
-        let mut batch = vec![op1, op_cover, op_next];
+        let (fix, log) = CatchupFixture::open(MIN_CATCHUP_BYTES)?;
+        let mut batch = Vec::new();
+        let mut base_slots = Vec::new();
+        for (seq, (first, last, fill)) in [(1, 1, 1), (2, 4, 2), (5, 5, 5)].into_iter().enumerate()
+        {
+            let (op, slot) = pending(seq as u64, range_frame(&log, first, last, fill, 512)?);
+            batch.push(op);
+            base_slots.push(slot);
+        }
         let mut probe_slots = Vec::new();
-        for (i, (first, last, fill)) in probes.iter().enumerate() {
-            let (op, slot) = pending(10 + i as u64, range_frame(&log, *first, *last, *fill)?);
+        for (i, &(first, last, fill)) in probes.iter().enumerate() {
+            let (op, slot) = pending(10 + i as u64, range_frame(&log, first, last, fill, 512)?);
             batch.push(op);
             probe_slots.push(slot);
         }
         execute_coalesced_batch(&log, batch, false);
-        for slot in [&s1, &s_cover, &s_next] {
-            assert_eq!(outcome_kind(slot), "ok");
+        for slot in &base_slots {
+            assert_eq!(outcome_kind(slot.try_take()), "ok");
         }
-        let coalesced: Vec<_> = probe_slots.iter().map(|s| outcome_kind(s)).collect();
+        let coalesced: Vec<_> = probe_slots
+            .iter()
+            .map(|s| outcome_kind(s.try_take()))
+            .collect();
         assert_eq!(coalesced, expected);
         assert_eq!(log.last_order(), 5);
         assert_eq!(log.get_batch(3)?.map(|b| b.first_order()), Some(2));
 
-        let durable = CatchupLog::open(dir.path().join("c2"), store, MIN_CATCHUP_BYTES)?;
+        let durable = fix.open_named("c2")?;
         for (first, last, fill) in [(1, 1, 1), (2, 4, 2), (5, 5, 5)] {
             durable.combiner.submit(
                 &durable,
-                range_frame(&durable, first, last, fill)?,
+                range_frame(&durable, first, last, fill, 512)?,
                 u64::MAX,
             )?;
         }
         let direct: Vec<_> = probes
             .iter()
-            .map(|(first, last, fill)| {
-                let res = range_frame(&durable, *first, *last, *fill)
+            .map(|&(first, last, fill)| {
+                let res = range_frame(&durable, first, last, fill, 512)
                     .and_then(|f| durable.combiner.submit(&durable, f, u64::MAX));
-                match res {
-                    Ok(()) => "ok",
-                    Err(Error::Corruption(_)) => "corruption",
-                    Err(Error::Conflict(_)) => "conflict",
-                    Err(_) => "other",
-                }
+                outcome_kind(Some(res))
             })
             .collect();
         assert_eq!(direct, expected);
