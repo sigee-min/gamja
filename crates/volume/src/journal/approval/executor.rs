@@ -195,13 +195,14 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         order: u64,
         project: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
     ) -> Result<u64> {
-        let result = self.journal.project_through(order, project);
-        if result.is_ok()
+        let before = self.journal.projected_order();
+        let projected = self.journal.project_through(order, project)?;
+        if projected > before
             && let Ok(_schedule) = self.schedule.lock()
         {
             self.notify_all();
         }
-        result
+        Ok(projected)
     }
 
     /// A fenced owner cannot execute more work. Return commands that never

@@ -73,8 +73,12 @@ pub struct ApprovalJournal {
     /// sequential read cursors cannot be reused across a leader change.
     truncation_generation: AtomicU64,
     #[allow(clippy::disallowed_types)]
-    // Deliberate fail-closed panic fence for journal checkpointing.
-    checkpoint: Mutex<log::Positions>,
+    // Deliberate fail-closed panic fence serializing journal checkpointing.
+    checkpoint: Mutex<()>,
+    #[allow(clippy::disallowed_types)]
+    // Deliberate fail-closed panic fence protecting proof-slot scans against
+    // checkpoint cursor advancement without blocking readers behind tx.commit().
+    scan: Mutex<log::Positions>,
     #[allow(clippy::disallowed_types)]
     // Deliberate fail-closed panic fence for replication ordering.
     replication_gate: Mutex<()>,

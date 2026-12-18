@@ -466,7 +466,8 @@ impl ReplicaApplier {
         // Commit what the leader committed and this log now provably shares, so checkpointing
         // can free journal space before the append.
         let prefix = batch.prev_order + matched as u64;
-        self.log.commit_through(batch.leader_commit.min(prefix))?;
+        let pre_commit = batch.leader_commit.min(prefix);
+        self.log.commit_through(pre_commit)?;
 
         let wrapped_mutations: Vec<Option<Vec<u8>>> = batch.entries[matched..]
             .iter()
@@ -495,8 +496,10 @@ impl ReplicaApplier {
         if authority_term.is_none() {
             leader_match.record(meta.current_term, batch.leader, matched_through);
         }
-        self.log
-            .commit_through(batch.leader_commit.min(matched_through))?;
+        let post_commit = batch.leader_commit.min(matched_through);
+        if post_commit > pre_commit {
+            self.log.commit_through(post_commit)?;
+        }
         self.runtime.notify_checkpoint_if_needed();
 
         Ok(ReplicateReply::Accepted {
