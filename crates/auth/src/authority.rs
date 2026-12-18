@@ -867,6 +867,7 @@ mod tests {
             audiences: vec!["sts.gamja.internal".into()],
             allowed_algorithms: Vec::new(),
             jwks_uri_override: None,
+            pinned_jwks: None,
             enabled: true,
         }
     }

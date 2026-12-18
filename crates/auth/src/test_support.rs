@@ -31,7 +31,6 @@ mod internal {
         pub get_calls: AtomicUsize,
         pub batch_get_calls: AtomicUsize,
         pub query_calls: AtomicUsize,
-        pub scan_calls: AtomicUsize,
         pub last_query_projection: parking_lot::Mutex<Option<String>>,
         pub get_item_keys: parking_lot::Mutex<Vec<String>>,
     }
@@ -79,18 +78,6 @@ mod internal {
             self.get_calls.store(0, Ordering::Release);
             self.batch_get_calls.store(0, Ordering::Release);
             self.get_item_keys.lock().clear();
-        }
-
-        pub fn get_calls_matching(&self, needle: &str) -> usize {
-            self.get_item_keys
-                .lock()
-                .iter()
-                .filter(|key| key.contains(needle))
-                .count()
-        }
-
-        pub fn last_query_projection(&self) -> Option<String> {
-            self.last_query_projection.lock().clone()
         }
     }
 

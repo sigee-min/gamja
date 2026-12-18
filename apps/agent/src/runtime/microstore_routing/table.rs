@@ -260,18 +260,27 @@ impl MicroStoreTableRouter {
         cloned
     }
 
-    pub(super) fn select_runtime_port(&self, rt: Arc<TableRuntime>) -> SelectedTablePort {
+    pub(super) fn apply_fences(&self, rt: Arc<TableRuntime>) -> Arc<TableRuntime> {
         if self.schema_fences.is_empty() {
-            SelectedTablePort::Runtime(rt)
+            rt
         } else {
-            SelectedTablePort::Fenced(Box::new(
-                rt.engine().with_schema_fences(&self.schema_fences),
-            ))
+            Arc::new(rt.with_fences(&self.schema_fences))
         }
     }
 
-    fn select_table_port(&self, table_id: TableId) -> Result<SelectedTablePort> {
-        Ok(self.select_runtime_port(self.engine_for_table(table_id)?))
+    fn runtime_for_table(&self, table_id: TableId) -> Result<Arc<TableRuntime>> {
+        Ok(self.apply_fences(self.engine_for_table(table_id)?))
+    }
+
+    fn routed_mut_op<T>(
+        &self,
+        table_id: TableId,
+        op: impl FnOnce(&TableRuntime) -> Result<T>,
+    ) -> Result<T> {
+        self.platform_range(table_id, None)?;
+        let resp = op(self.runtime_for_table(table_id)?.as_ref())?;
+        self.maybe_notify_s3_notifications(table_id);
+        Ok(resp)
     }
 
     pub(super) fn allocate_user_schema(&self, spec: &TableSpec) -> Result<TableSchema> {
@@ -470,37 +479,10 @@ impl MicroStoreTableRouter {
     }
 }
 
-pub(super) enum SelectedTablePort {
-    Runtime(Arc<TableRuntime>),
-    Fenced(Box<::table::engine::TableEngine>),
-}
-
-macro_rules! dispatch_selected {
-    ($port:expr, $method:ident($($arg:expr),* $(,)?)) => {
-        match $port {
-            SelectedTablePort::Runtime(rt) => rt.$method($($arg),*),
-            SelectedTablePort::Fenced(eng) => eng.$method($($arg),*),
-        }
-    };
-}
-
-impl SelectedTablePort {
-    pub(super) fn into_table_port(self) -> Arc<dyn TablePort> {
-        match self {
-            Self::Runtime(rt) => rt,
-            Self::Fenced(eng) => Arc::new(*eng),
-        }
-    }
-
-    pub(super) fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        dispatch_selected!(self, batch_write(req))
-    }
-}
-
-macro_rules! delegate_selected_tid {
+macro_rules! delegate_routed_tid {
     ($($method:ident($req:ty) -> $resp:ty);* $(;)?) => {
         $(fn $method(&self, req: &$req) -> Result<$resp> {
-            dispatch_selected!(self.select_table_port(req.table_id)?, $method(req))
+            self.runtime_for_table(req.table_id)?.$method(req)
         })*
     };
 }
@@ -511,37 +493,28 @@ impl TablePort for MicroStoreTableRouter {
     }
 
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.platform_range(req.table_id, None)?;
-        let resp = dispatch_selected!(self.select_table_port(req.table_id)?, put_item(req))?;
-        self.maybe_notify_s3_notifications(req.table_id);
-        Ok(resp)
+        self.routed_mut_op(req.table_id, |rt| rt.put_item(req))
     }
 
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
         self.platform_range(req.table_id, None)?;
-        dispatch_selected!(self.select_table_port(req.table_id)?, get_item(req))
+        self.runtime_for_table(req.table_id)?.get_item(req)
     }
 
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.platform_range(req.table_id, None)?;
-        let resp = dispatch_selected!(self.select_table_port(req.table_id)?, update_item(req))?;
-        self.maybe_notify_s3_notifications(req.table_id);
-        Ok(resp)
+        self.routed_mut_op(req.table_id, |rt| rt.update_item(req))
     }
 
     fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.platform_range(req.table_id, None)?;
-        let resp = dispatch_selected!(self.select_table_port(req.table_id)?, delete_item(req))?;
-        self.maybe_notify_s3_notifications(req.table_id);
-        Ok(resp)
+        self.routed_mut_op(req.table_id, |rt| rt.delete_item(req))
     }
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
         self.platform_range(req.table_id, None)?;
-        dispatch_selected!(self.select_table_port(req.table_id)?, query(req))
+        self.runtime_for_table(req.table_id)?.query(req)
     }
 
-    delegate_selected_tid!(
+    delegate_routed_tid!(
         get_settled_item(GetItemReq) -> GetItemResp;
         query_settled(QueryReq) -> QueryResp;
     );
@@ -575,7 +548,7 @@ impl TablePort for MicroStoreTableRouter {
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         transport::table_2pc::Table2pcCoordinator::execute_with_limit(
-            &super::table_batch::MicroStoreTx2pcResolver(self),
+            self,
             req,
             MAX_PLATFORM_ITEM_BYTES,
         )
@@ -592,7 +565,7 @@ impl TablePort for MicroStoreTableRouter {
             return self.coordinate_platform_before(req, before_ms);
         }
         transport::table_2pc::Table2pcCoordinator::execute_before(
-            &super::table_batch::MicroStoreTx2pcResolver(self),
+            self,
             req,
             MAX_PLATFORM_ITEM_BYTES,
             before_ms,
@@ -605,35 +578,30 @@ impl TablePort for MicroStoreTableRouter {
         deadline: model::KvCommitDeadline,
     ) -> Result<()> {
         self.platform_range(req.table_id, None)?;
-        dispatch_selected!(
-            self.select_table_port(req.table_id)?,
-            put_decision_before(req, deadline)
-        )
+        self.runtime_for_table(req.table_id)?
+            .put_decision_before(req, deadline)
     }
 
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
         let table_id = req.action.table_id();
         self.platform_range(table_id, Some(req.partition_id))?;
-        dispatch_selected!(
-            self.select_table_port(table_id)?,
-            prepare_transact_item(req)
-        )
+        self.runtime_for_table(table_id)?.prepare_transact_item(req)
     }
 
     fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
         self.platform_range(req.table_id, Some(req.partition_id))?;
         req.validate()?;
-        dispatch_selected!(self.select_table_port(req.table_id)?, commit_transact(req))
+        self.runtime_for_table(req.table_id)?.commit_transact(req)
     }
 
     fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
         self.platform_range(req.table_id, Some(req.partition_id))?;
         req.validate()?;
-        dispatch_selected!(self.select_table_port(req.table_id)?, abort_transact(req))
+        self.runtime_for_table(req.table_id)?.abort_transact(req)
     }
 
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        dispatch_selected!(self.select_table_port(table_id)?, table_metrics(table_id))
+        self.runtime_for_table(table_id)?.table_metrics(table_id)
     }
 
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
@@ -643,14 +611,8 @@ impl TablePort for MicroStoreTableRouter {
 
 impl TableScanPort for MicroStoreTableRouter {
     fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        let rt = self.engine_for_table(req.table_id)?;
-        if self.schema_fences.is_empty() {
-            rt.timed_read(|e| e.scan(req))
-        } else {
-            rt.engine()
-                .with_schema_fences(&self.schema_fences)
-                .scan(req)
-        }
+        self.runtime_for_table(req.table_id)?
+            .timed_read(|e| e.scan(req))
     }
 
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
@@ -659,7 +621,7 @@ impl TableScanPort for MicroStoreTableRouter {
 }
 
 impl VectorSearchPort for MicroStoreTableRouter {
-    delegate_selected_tid!(
+    delegate_routed_tid!(
         vector_query(VectorQueryReq) -> VectorQueryResp;
         compact_vectors(CompactVectorsReq) -> CompactVectorsResp;
         hybrid_query(HybridQueryReq) -> HybridQueryResp;

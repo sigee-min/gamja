@@ -13,10 +13,9 @@ mod workers;
 
 pub(crate) use auto_rag::BranchGeneration;
 pub use auto_rag::{
-    AgentAutoRagRpc, AutoRagBranchReader, AutoRagCatalogPort, AutoRagListedObject,
-    AutoRagObjectReader, AutoRagQueueStats, AutoRagRuntime, CatalogAutoRagObjectReader,
-    DEFAULT_AUTO_RAG_BATCH_LIMIT, DEFAULT_AUTO_RAG_QUEUE_CAPACITY, DEFAULT_BACKFILL_PAGE_LIMIT,
-    PolicyKeyFilter,
+    AgentAutoRagRpc, AutoRagBranchReader, AutoRagListedObject, AutoRagObjectReader,
+    AutoRagQueueStats, AutoRagRuntime, CatalogAutoRagObjectReader, DEFAULT_AUTO_RAG_BATCH_LIMIT,
+    DEFAULT_AUTO_RAG_QUEUE_CAPACITY, DEFAULT_BACKFILL_PAGE_LIMIT, PolicyKeyFilter,
 };
 pub use bridge::PoolDurabilityBridge;
 pub(crate) use embedder::EmbeddingSecrets;
@@ -105,7 +104,7 @@ pub struct TableRuntime {
     pub(crate) maintenance: Option<Arc<ActiveMaintenanceTracker>>,
     pub(crate) auto_rag: Arc<AutoRagRuntime>,
 
-    index_recovery_term: parking_lot::Mutex<Option<u64>>,
+    index_recovery_term: Arc<parking_lot::Mutex<Option<u64>>>,
 }
 
 impl TableRuntime {
@@ -207,7 +206,7 @@ impl TableRuntime {
             maintenance,
             auto_rag,
 
-            index_recovery_term: parking_lot::Mutex::new(None),
+            index_recovery_term: Arc::new(parking_lot::Mutex::new(None)),
         });
         let view_ref = Arc::downgrade(&view);
         let observer: TableKvProjectObserver = Arc::new(move |ops| {
@@ -300,6 +299,21 @@ impl TableRuntime {
     /// Durable `TableId` watermark of this shard's engine (#889).
     pub fn table_id_watermark(&self) -> Result<u64> {
         self.engine.table_id_watermark()
+    }
+
+    pub(crate) fn with_fences(&self, fences: &[(TableId, u64)]) -> Self {
+        Self {
+            store: Arc::clone(&self.store),
+            engine: self.engine.with_schema_fences(fences),
+            runtime: Arc::clone(&self.runtime),
+            bridge: Arc::clone(&self.bridge),
+            metrics: Arc::clone(&self.metrics),
+            config: self.config.clone(),
+            gsi_sink: Arc::clone(&self.gsi_sink),
+            maintenance: self.maintenance.clone(),
+            auto_rag: Arc::clone(&self.auto_rag),
+            index_recovery_term: Arc::clone(&self.index_recovery_term),
+        }
     }
 
     pub(crate) fn timed_read<T>(&self, f: impl FnOnce(&TableEngine) -> Result<T>) -> Result<T> {
@@ -407,7 +421,7 @@ impl TablePort for TableRuntime {
     }
 
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
-        Some(Arc::new(self.engine.with_schema_fences(fences)))
+        Some(Arc::new(self.with_fences(fences)))
     }
 }
 
@@ -441,6 +455,6 @@ impl VectorSearchPort for TableRuntime {
     }
 
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
-        Some(Arc::new(self.engine.with_schema_fences(fences)))
+        Some(Arc::new(self.with_fences(fences)))
     }
 }

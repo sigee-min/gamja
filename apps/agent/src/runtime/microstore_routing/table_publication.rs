@@ -1,5 +1,5 @@
 //! Term-checked controller callbacks on the partition maintenance channel.
-use super::{MicroStoreTableRouter, MicroStoreTx2pcResolver};
+use super::MicroStoreTableRouter;
 use contracts::table::{
     ddl_publication::{Change, DirectDdlStore},
     decision::Outcome,
@@ -45,7 +45,7 @@ impl MicroStoreTableRouter {
         let image = match &req {
             PartitionRequest::Verify(p) => {
                 return p
-                    .projection_evidence(&MicroStoreTx2pcResolver(self))
+                    .projection_evidence(self)
                     .map(|record| PartitionReply::Evidence(record.decision));
             }
             PartitionRequest::Stage(i)

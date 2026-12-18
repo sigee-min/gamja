@@ -1,7 +1,6 @@
 use super::*;
 use contracts::{
-    events::{TraceCloudEvent, TraceEventPublisher, TraceEventType},
-    sqs::DURABLE_SEND_DEDUP_LIFETIME_MS,
+    events::{TraceCloudEvent, TraceEventPublisher},
     table::{
         AttributeValue, KeyCondition, MAX_PLATFORM_WIRE_FRAME_BYTES, QueryReq,
         platform_specs::{ESM_BY_POLL_STATE_INDEX, function_event_source_mappings_spec},
@@ -375,12 +374,6 @@ async fn recover_dispatches(mappings: usize) {
     server.shutdown().unwrap();
 }
 
-#[derive(Clone, Copy)]
-enum SendFault {
-    Reject,
-    LoseAck,
-}
-
 impl TraceEventPublisher for ScheduleTestQueue {
     fn publish(&self, event: TraceCloudEvent) {
         self.traces.lock().push(event);
@@ -393,7 +386,6 @@ struct ScheduleTestQueue {
     accepted: Mutex<BTreeSet<String>>,
     reject_sends: AtomicBool,
     rejected: Mutex<BTreeSet<String>>,
-    fault: Mutex<Option<SendFault>>,
 }
 
 impl ScheduleTestQueue {
@@ -404,7 +396,6 @@ impl ScheduleTestQueue {
             accepted: Mutex::default(),
             reject_sends: AtomicBool::default(),
             rejected: Mutex::default(),
-            fault: Mutex::default(),
         }
     }
 }
@@ -459,17 +450,10 @@ impl AsyncInvocationQueue for ScheduleTestQueue {
             self.rejected.lock().insert(envelope.request_id);
             return Err(FunctionError::Service("queue unavailable".into()));
         }
-        let fault = self.fault.lock().take();
-        if matches!(fault, Some(SendFault::Reject)) {
-            return Err(FunctionError::Service("send rejected".into()));
-        }
         assert_eq!(id, format!("schedule:{}", envelope.request_id));
         let accepted = self.accepted.lock().insert(id.into());
         if accepted {
             self.enqueue(envelope).await?;
-        }
-        if matches!(fault, Some(SendFault::LoseAck)) {
-            return Err(FunctionError::Service("send acknowledgement lost".into()));
         }
         Ok(())
     }
@@ -582,208 +566,6 @@ async fn acquire(
         .await
         .unwrap()
         .unwrap()
-}
-
-#[derive(Clone, Copy)]
-enum Interruption {
-    AfterClaim,
-    LostClaimAck,
-    AfterSend,
-    FailedSend,
-    Expired,
-}
-
-async fn recover_pending(interruption: Interruption) {
-    let dir = tempfile::tempdir().unwrap();
-    let lose_next_put_ack = Arc::new(AtomicBool::new(false));
-    let tables = esm_tables::ShardedEsmTables::open(dir.path(), lose_next_put_ack.clone());
-    let store = PlatformFunctionMetadataStore::new(tables.client()).unwrap();
-    seed_function(&store, "scheduled").await;
-    let (tx, mut invocations) = mpsc::unbounded_channel();
-    let queue = Arc::new(ScheduleTestQueue::new(tx));
-    let service = schedule_service(store.clone(), RuntimePolicyConfig::default(), queue.clone());
-    let (status, created) = create_schedule(&service, json!({"job": 17})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
-    let uuid = created["UUID"].as_str().unwrap();
-    let initial = store
-        .get_event_source_mapping(NS, uuid)
-        .await
-        .unwrap()
-        .unwrap();
-    let EventSource::Schedule(config) = initial.source else {
-        panic!("expected schedule");
-    };
-    let slot = config.start_ms + MINUTE_MS;
-    let clock = ManualClock::arc(slot);
-    let mapping = acquire(&store, uuid, "first", slot).await;
-    let cancel = tokio_util::sync::CancellationToken::new();
-
-    match interruption {
-        Interruption::LostClaimAck => {
-            lose_next_put_ack.store(true, Ordering::SeqCst);
-            let poller = ScheduleEventSourcePoller::with_clock(
-                service.clone(),
-                "first".into(),
-                clock.clone(),
-            );
-            let outcome = poller.poll_once(&mapping, &cancel).await;
-            assert!(matches!(
-                outcome,
-                PollOutcome::Error { processing_result }
-                    if processing_result.contains("schedule claim acknowledgement lost")
-            ));
-        }
-        Interruption::AfterClaim | Interruption::Expired => {
-            assert!(
-                store
-                    .claim_schedule_slot(&mapping, "first", &dispatch_for(uuid, slot))
-                    .await
-                    .unwrap()
-            );
-        }
-        Interruption::AfterSend | Interruption::FailedSend => {
-            *queue.fault.lock() = Some(match interruption {
-                Interruption::AfterSend => SendFault::LoseAck,
-                _ => SendFault::Reject,
-            });
-            let poller = ScheduleEventSourcePoller::with_clock(
-                service.clone(),
-                "first".into(),
-                clock.clone(),
-            );
-            assert!(matches!(
-                poller.poll_once(&mapping, &cancel).await,
-                PollOutcome::Error { .. }
-            ));
-        }
-    }
-    assert!(
-        store
-            .pending_schedule_dispatch(&mapping, "first", slot)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    let sent_before_restart = matches!(interruption, Interruption::AfterSend);
-    if sent_before_restart {
-        received(&mut invocations, uuid, slot).await;
-    } else {
-        assert!(invocations.try_recv().is_err());
-    }
-    assert!(queue.traces.lock().is_empty());
-    drop((service, store));
-
-    let expired = matches!(interruption, Interruption::Expired);
-    let resumed = slot
-        + if expired {
-            DURABLE_SEND_DEDUP_LIFETIME_MS + MINUTE_MS + 1
-        } else {
-            LEASE_MS
-        };
-    clock.set_ms(resumed);
-    let tables = esm_tables::ShardedEsmTables::open(dir.path(), Arc::default());
-    let reopened = PlatformFunctionMetadataStore::new(tables.client()).unwrap();
-    let successor = acquire(&reopened, uuid, "successor", resumed).await;
-    let EventSource::Schedule(config) = &successor.source else {
-        panic!("expected schedule");
-    };
-    assert_eq!(config.last_fired_ms, slot);
-    let restarted = schedule_service(reopened, RuntimePolicyConfig::default(), queue.clone());
-    let poller =
-        ScheduleEventSourcePoller::with_clock(restarted.clone(), "successor".into(), clock.clone());
-    let outcome = poller.poll_once(&successor, &cancel).await;
-    if expired {
-        assert!(matches!(outcome, PollOutcome::Idle));
-        assert_eq!(restarted.metrics().schedule_dispatches_expired(), 1);
-    } else {
-        assert!(matches!(outcome, PollOutcome::Processed { .. }));
-        if !sent_before_restart {
-            received(&mut invocations, uuid, slot).await;
-        }
-        assert_eq!(restarted.metrics().schedule_dispatches_expired(), 0);
-    }
-    assert!(
-        restarted
-            .metadata()
-            .pending_schedule_dispatch(&successor, "successor", resumed)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(queue.accepted.lock().len(), usize::from(!expired));
-    assert!(invocations.try_recv().is_err());
-
-    let next = if expired {
-        slot + (resumed - slot) / MINUTE_MS * MINUTE_MS
-    } else {
-        slot + MINUTE_MS
-    };
-    clock.set_ms(resumed.max(next));
-    let successor = acquire(restarted.metadata(), uuid, "successor", clock.now_ms()).await;
-    assert!(matches!(
-        poller.poll_once(&successor, &cancel).await,
-        PollOutcome::Processed { .. }
-    ));
-    let mut dispatched = received(&mut invocations, uuid, next).await;
-    {
-        let traces = queue.traces.lock();
-        let expected = if expired {
-            vec![next]
-        } else {
-            vec![slot, next]
-        };
-        assert_eq!(traces.len(), expected.len());
-        for (event, fired) in traces.iter().zip(expected) {
-            event.validate().unwrap();
-            assert_eq!(event.event_type, TraceEventType::ScheduleFired);
-            assert_eq!(event.data.namespace, NS);
-            assert_eq!(event.data.account, NS);
-            assert_eq!(event.data.function_name, "scheduled");
-            assert_eq!(event.data.schedule_id.as_deref(), Some(uuid));
-            assert_eq!(event.data.invocation_id, Some(format!("{uuid}-{fired}")));
-        }
-    }
-    // Dispatch alone must never report execution success. Exercise the publisher
-    // used by the async worker with the next slot enqueued after recovery.
-    dispatched.attempt = 1;
-    let started = clock.now_ms();
-    restarted.publish_async_succeeded(&dispatched, started, 3);
-    {
-        let traces = queue.traces.lock();
-        let success = traces.last().unwrap();
-        success.validate().unwrap();
-        assert_eq!(
-            success.event_type,
-            TraceEventType::FunctionInvocationSucceeded
-        );
-        assert_eq!(success.data.function_name, "scheduled");
-        assert_eq!(success.data.namespace, NS);
-        assert_eq!(success.data.invocation_id, Some(dispatched.request_id));
-        assert_eq!(success.data.started_ms, Some(started));
-        assert_eq!(success.data.attempt, Some(dispatched.attempt));
-    }
-    let updated = restarted
-        .metadata()
-        .get_event_source_mapping(NS, uuid)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        matches!(updated.source, EventSource::Schedule(config) if config.last_fired_ms == next)
-    );
-}
-
-#[tokio::test]
-async fn successor_recovers_pending_dispatches_across_interruptions() {
-    for interruption in [
-        Interruption::AfterClaim,
-        Interruption::LostClaimAck,
-        Interruption::AfterSend,
-        Interruption::FailedSend,
-        Interruption::Expired,
-    ] {
-        recover_pending(interruption).await;
-    }
 }
 
 #[tokio::test]

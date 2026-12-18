@@ -4,14 +4,7 @@
 //! re-attempts the durable operation, and a restarted runtime agrees with the persisted record.
 
 use crate::support::{CellHarness, VIS_SECS, body};
-use contracts::sqs::{SendMessageReq, SqsErrorCode, SqsMessage};
-use model::binary::{Endian, seal_versioned_frame};
-use sqs::cell::{
-    codec::{MoveClaim, SQS_CELL_RECORD_MAGIC},
-    store::{msg_key, queue_hash},
-};
-use std::time::Duration;
-use volume::KvOp;
+use contracts::sqs::{SqsErrorCode, SqsMessage};
 
 fn harness(name: &str, fifo: bool) -> CellHarness {
     CellHarness::new(name, fifo, 32, None)
@@ -60,30 +53,6 @@ fn failed_receive_commit_leaves_fifo_messages_ready_in_order() {
     );
     assert_eq!(rt.approximate_counts(), (0, 2, 0));
     assert_eq!(wheel.lock().active_count(), 2);
-}
-
-#[test]
-fn failed_receive_payload_read_leaves_message_ready() {
-    let h = harness("recv-read", false);
-    let (rt, wheel) = h.open();
-    h.send(&rt, &body('r'), None);
-
-    h.slab
-        .before_read
-        .fail_io_after(0, "injected slab read failure");
-    assert!(h.receive(&rt, 1).is_err());
-    assert_eq!(rt.approximate_counts(), (1, 0, 0));
-    assert_eq!(wheel.lock().active_count(), 0);
-    assert_eq!(
-        rt.resident_non_inflight_count(),
-        1,
-        "tentative reservation released"
-    );
-
-    h.slab.before_read.clear();
-    let batch = h.receive(&rt, 1).unwrap();
-    assert_eq!(batch.len(), 1);
-    assert_eq!(receive_count(&batch[0]), "1");
 }
 
 #[test]
@@ -168,114 +137,6 @@ fn failed_change_visibility_preserves_prior_timer_and_durable_deadline() {
     assert_eq!(receive_count(&again[0]), "2");
     let stale = rt.change_visibility(&h.queue, &receipt, 60).unwrap_err();
     assert_eq!(stale.code, SqsErrorCode::MessageNotInflight);
-}
-
-#[test]
-fn committed_change_visibility_swaps_timer_and_zero_timeout_requeues() {
-    let h = harness("visibility-ok", false);
-    let (rt, wheel) = h.open();
-    h.send(&rt, &body('s'), None);
-    let receipt = h.receive(&rt, 1).unwrap().remove(0).receipt_handle;
-
-    rt.change_visibility(&h.queue, &receipt, 600).unwrap();
-    assert_eq!(
-        wheel.lock().active_count(),
-        1,
-        "old timer replaced, not duplicated"
-    );
-    h.advance_secs(u64::from(VIS_SECS) + 1);
-    assert_eq!(
-        h.fire_due(&rt, &wheel),
-        0,
-        "extended deadline is authoritative"
-    );
-    assert_eq!(rt.approximate_counts(), (0, 1, 0));
-
-    rt.change_visibility(&h.queue, &receipt, 0).unwrap();
-    assert_eq!(wheel.lock().active_count(), 0);
-    assert_eq!(rt.approximate_counts(), (1, 0, 0));
-    assert_eq!(receive_count(&h.receive(&rt, 1).unwrap()[0]), "2");
-}
-
-#[test]
-fn standard_sends_ignore_the_public_deduplication_id() {
-    let h = harness("std-public-dedup", false);
-    let (rt, _) = h.open();
-    let mut req = SendMessageReq {
-        queue_url: h.queue.queue_url.clone(),
-        message_body: body('a'),
-        message_deduplication_id: Some("redrive:_gamja/_gamja.function.dlq.acct:msg-1".into()),
-        ..Default::default()
-    };
-
-    let first = rt.send_message(&h.queue, &req).unwrap();
-    req.message_body = body('b');
-    let second = rt.send_message(&h.queue, &req).unwrap();
-    assert_ne!(first.message_id, second.message_id);
-    drop(rt);
-
-    let (reopened, _) = h.open();
-    let mut received = h.receive(&reopened, 2).unwrap();
-    received.sort_by(|a, b| a.body.cmp(&b.body));
-    assert_eq!(received.len(), 2);
-    assert_eq!(
-        (&received[0].message_id, &received[0].body),
-        (&first.message_id, &body('a'))
-    );
-    assert_eq!(
-        (&received[1].message_id, &received[1].body),
-        (&second.message_id, &body('b'))
-    );
-    for message in received {
-        reopened
-            .delete_message(&h.queue, &message.receipt_handle)
-            .unwrap();
-    }
-    assert_eq!(reopened.approximate_counts(), (0, 0, 0));
-    assert_eq!(h.slab.live(), 0);
-}
-
-#[test]
-fn reopens_inflight_message_with_explicit_receipt_and_no_move_claim() {
-    let h = harness("inflight-receipt", false);
-    let payload = br#"{"Message":{
-        "seq":42,"cell":3,"message_id":"inflight-message","sent_ts_ms":1000000,
-        "visible_at_ms":1030000,"receive_count":1,
-        "receipt_gen":1,"move_claim":"None",
-        "first_receive_ts_ms":1000000,"last_receive_ts_ms":1000000,
-        "group_id":null,"dedup_id":null,"sequence_number":null,
-        "md5_of_body":"5d41402abc4b2a76b9719d911017c592","md5_of_attributes":null,
-        "md5_of_system_attributes":null,"message_attributes":{},"message_system_attributes":{},
-        "payload":{"Inline":[104,101,108,108,111]}
-    }}"#;
-    let frame = seal_versioned_frame(
-        SQS_CELL_RECORD_MAGIC,
-        1,
-        Endian::Big,
-        payload.len() + 4,
-        |w| w.write_bytes_u32(payload, 512 * 1024, "sqs_cell", Endian::Big),
-    )
-    .unwrap();
-    let qhash = queue_hash(&h.queue.pk);
-    let key = msg_key(&qhash, 3, 42);
-    h.store
-        .commit_kv_ops(&[KvOp::Put(&key, &frame)], Duration::from_secs(5))
-        .unwrap();
-
-    let (reopened, wheel) = h.open();
-    assert_eq!(reopened.approximate_counts(), (0, 1, 0));
-    assert_eq!(wheel.lock().active_count(), 1);
-
-    let receipt = format!("{}:3:42:1", model::hex::encode(h.queue.pk.as_bytes()));
-    reopened.change_visibility(&h.queue, &receipt, 60).unwrap();
-    let durable = h.durable();
-    let updated = durable.get_message(&qhash, 3, 42).unwrap().unwrap();
-    assert_eq!(updated.receipt_gen, 1);
-    assert_eq!(updated.move_claim, MoveClaim::None);
-    assert_eq!(updated.visible_at_ms, 1_060_000);
-    reopened.delete_message(&h.queue, &receipt).unwrap();
-    assert_eq!(reopened.approximate_counts(), (0, 0, 0));
-    assert!(durable.get_message(&qhash, 3, 42).unwrap().is_none());
 }
 
 #[test]

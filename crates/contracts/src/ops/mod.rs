@@ -23,10 +23,11 @@ pub use auth::{
     ControllerExternalAuthUpsertReq, ExternalAuthBootstrapSecrets, ExternalAuthConfig,
     ExternalAuthRuntimeConfig, ExternalAuthSection, ExternalAuthUpsertReq,
     MAX_WORKLOAD_OIDC_ALGORITHMS, MAX_WORKLOAD_OIDC_AUDIENCES, MAX_WORKLOAD_OIDC_ISSUERS,
-    OidcDiscoveryTestReq, OidcDiscoveryTestResp, OidcExternalAuthConfig, OidcExternalAuthUpsertReq,
-    OidcPreset, SamlExternalAuthConfig, SamlExternalAuthUpsertReq, ScimExternalAuthConfig,
-    ScimExternalAuthUpsertReq, ScimRotateTokenResp, WorkloadOidcAlgorithm,
-    WorkloadOidcIssuerConfig, validate_workload_oidc_issuers,
+    MAX_WORKLOAD_OIDC_JWKS_BYTES, OidcDiscoveryTestReq, OidcDiscoveryTestResp,
+    OidcExternalAuthConfig, OidcExternalAuthUpsertReq, OidcPreset, SamlExternalAuthConfig,
+    SamlExternalAuthUpsertReq, ScimExternalAuthConfig, ScimExternalAuthUpsertReq,
+    ScimRotateTokenResp, WorkloadOidcAlgorithm, WorkloadOidcIssuerConfig,
+    validate_workload_oidc_issuers,
 };
 pub use doctor::{
     ClusterFeatureGate, DoctorCheckItem, DoctorCheckStatus, DoctorReport, PlacementPolicySummary,

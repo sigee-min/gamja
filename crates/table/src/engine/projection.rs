@@ -17,9 +17,9 @@ use crate::{
     engine::{
         cdc_gate::{CdcEmission, maybe_emit_cdc_tx},
         codec::{
-            TableCounters, decode_lsi_value_with_limit, decode_row_from_snapshot_with_limit,
-            encode_lsi_value_with_limit, encode_row_for_write_tx_with_limit, encode_vec_delta_live,
-            encode_vec_delta_tombstone, snapshot_row_is_visible, stored_row_logical_bytes,
+            TableCounters, decode_lsi_value_with_limit, encode_lsi_value_with_limit,
+            encode_row_for_write_tx_with_limit, encode_vec_delta_live, encode_vec_delta_tombstone,
+            stored_row_logical_bytes,
         },
         write_tx::TableWriteTx,
     },
@@ -208,6 +208,19 @@ pub(crate) fn project_lsis(
     old_item: Option<&Item>,
     new_item: Option<&Item>,
 ) -> Result<()> {
+    project_lsi_entries(schema, key, old_item, new_item, |k, v| match v {
+        Some(bytes) => tx.put_owned(k, bytes),
+        None => tx.delete(&k),
+    })
+}
+
+pub(in crate::engine) fn project_lsi_entries(
+    schema: &TableSchema,
+    key: &TableKey,
+    old_item: Option<&Item>,
+    new_item: Option<&Item>,
+    mut emit: impl FnMut(Vec<u8>, Option<Vec<u8>>) -> Result<()>,
+) -> Result<()> {
     if schema.lsis.is_empty() {
         return Ok(());
     }
@@ -222,25 +235,23 @@ pub(crate) fn project_lsis(
             Some(item) => extract_lsi_sk(item, lsi)?,
             None => None,
         };
-        let old_k = match &old_sk {
-            Some(sk) => Some(keys::lsi_key(schema.id, lsi_id, &key.pk, sk, base_sk)?),
-            None => None,
-        };
-        let new_k = match &new_sk {
-            Some(sk) => Some(keys::lsi_key(schema.id, lsi_id, &key.pk, sk, base_sk)?),
-            None => None,
-        };
-        if let Some(ok) = &old_k
-            && new_k.as_ref() != Some(ok)
+        let old_k = old_sk
+            .as_ref()
+            .map(|sk| keys::lsi_key(schema.id, lsi_id, &key.pk, sk, base_sk))
+            .transpose()?;
+        let new_k = new_sk
+            .as_ref()
+            .map(|sk| keys::lsi_key(schema.id, lsi_id, &key.pk, sk, base_sk))
+            .transpose()?;
+        if let Some(ok) = old_k
+            && new_k.as_ref() != Some(&ok)
         {
-            tx.delete(ok)?;
+            emit(ok, None)?;
         }
         if let (Some(nk), Some(item)) = (new_k, new_item) {
             let projected = project_lsi_item(Cow::Borrowed(item), schema, lsi);
-            tx.put_owned(
-                nk,
-                encode_lsi_value_with_limit(&projected, schema.max_item_bytes())?,
-            )?;
+            let encoded = encode_lsi_value_with_limit(&projected, schema.max_item_bytes())?;
+            emit(nk, Some(encoded))?;
         }
     }
     Ok(())
@@ -556,25 +567,6 @@ pub(super) fn resolve_lsi_value(
             Ok(load()?.map(|item| project_lsi_item(Cow::Owned(item), schema, lsi).into_owned()))
         }
     }
-}
-
-pub fn resolve_lsi_item_from_snap(
-    snap: &volume::Snapshot,
-    slab: &dyn contracts::slab::SlabPort,
-    schema: &TableSchema,
-    lsi: &LocalSecondaryIndex,
-    key: &TableKey,
-    raw_lsi: &[u8],
-) -> Result<Option<Item>> {
-    let r_key = keys::row_key(schema.id, key)?;
-    if !snapshot_row_is_visible(snap, &r_key)? {
-        return Ok(None);
-    }
-    resolve_lsi_value(schema, lsi, raw_lsi, || {
-        snap.get_with(&r_key, |raw_row| {
-            decode_row_from_snapshot_with_limit(snap, slab, raw_row, schema.max_item_bytes())
-        })
-    })
 }
 
 /// Discovery is eventual. Only the current owner image determines membership and payload.

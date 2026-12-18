@@ -9,19 +9,22 @@ pub(crate) use filter::{
     PageCollector, gsi_sk_bounds, lsi_sk_bounds, pk_segment, primary_sk_bounds,
 };
 pub(crate) use gsi::secondary_start_after;
-pub(crate) use primary::primary_query_start_after;
 
 use crate::{
     engine::{
         TableEngine,
+        branch_view::{ReadView, non_main_selector},
         projection::{enforce_split_range_snapshot, validate_key_against_schema},
     },
     expr::{CompiledFilter, CompiledKeyCondition, CompiledProjection, ParsedKeyCondition},
     keys,
 };
-use contracts::table::{
-    GlobalSecondaryIndex, KeySchema, LocalSecondaryIndex, QueryReq, QueryResp, ScanReq, ScanResp,
-    TableSchema,
+use contracts::{
+    branch::BranchSelector,
+    table::{
+        GlobalSecondaryIndex, KeySchema, LocalSecondaryIndex, QueryReq, QueryResp, ScanReq,
+        ScanResp, TableBranchContext, TableSchema,
+    },
 };
 use filter::compile_filter_and_projection;
 use gsi::{execute_gsi_query, execute_lsi_query};
@@ -151,18 +154,38 @@ impl TableEngine {
     }
 
     pub(crate) fn query_impl(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.read_query(req, false)
+        self.read_query_view(req, false, None)
+    }
+
+    pub fn query_branch(
+        &self,
+        req: &QueryReq,
+        ctx: Option<&TableBranchContext>,
+    ) -> Result<QueryResp> {
+        self.read_query_view(req, false, non_main_selector(ctx).as_ref())
     }
 
     pub(super) fn read_query(&self, req: &QueryReq, settled: bool) -> Result<QueryResp> {
+        self.read_query_view(req, settled, None)
+    }
+
+    fn read_query_view(
+        &self,
+        req: &QueryReq,
+        settled: bool,
+        selector: Option<&BranchSelector>,
+    ) -> Result<QueryResp> {
         let prepared = self.prepare_query(req)?;
+        if selector.is_some() {
+            prepared.schema.require_branchable()?;
+        }
         if settled && !req.consistent_read {
             self.bridge.read_fence(req.table_id, None)?;
         }
         // Pin routing before taking the MVCC snapshot. A flip before
         // revalidation forces a retry, even for an empty page.
         let route = match prepared.index() {
-            ResolvedIndex::Gsi(index) => Some(self.gsi_route(
+            ResolvedIndex::Gsi(index) if selector.is_none() => Some(self.gsi_route(
                 &prepared.schema,
                 super::projection::GsiOwner::Index(&index.name, &prepared.parsed.pk),
             )?),
@@ -182,26 +205,38 @@ impl TableEngine {
                 };
                 Self::ensure_settled_prefix(&snap, &rows)?;
             }
+            let view = ReadView::open(&snap, selector)?;
             let slab = self.slab_port().as_ref();
             let resp = match prepared.index() {
                 ResolvedIndex::Primary => {
                     enforce_split_range_snapshot(&snap, req.table_id, &prepared.parsed.pk)?;
-                    execute_primary_query(&snap, slab, req, &prepared)?
+                    execute_primary_query(&snap, &view, slab, req, &prepared)?
                 }
                 ResolvedIndex::Lsi(lsi) => {
                     enforce_split_range_snapshot(&snap, req.table_id, &prepared.parsed.pk)?;
-                    execute_lsi_query(&snap, slab, req, &prepared, lsi)?
+                    execute_lsi_query(&snap, &view, slab, req, &prepared, lsi)?
                 }
-                ResolvedIndex::Gsi(gsi) => execute_gsi_query(
-                    &snap,
-                    self,
-                    req,
-                    &prepared,
-                    gsi,
-                    route
-                        .as_deref()
-                        .ok_or_else(|| Error::corruption("missing GSI route"))?,
-                )?,
+                ResolvedIndex::Gsi(gsi) => match selector {
+                    Some(sel) => {
+                        let mut page = PageCollector::new(
+                            req.limit,
+                            prepared.filter.as_ref(),
+                            prepared.proj.as_ref(),
+                        );
+                        super::branch::gsi::scan(self, sel, req, &prepared, gsi, &mut page)?;
+                        page.into_query_resp()
+                    }
+                    None => execute_gsi_query(
+                        &snap,
+                        self,
+                        req,
+                        &prepared,
+                        gsi,
+                        route
+                            .as_deref()
+                            .ok_or_else(|| Error::corruption("missing GSI route"))?,
+                    )?,
+                },
             };
             self.record_read(req.table_id);
             Ok(resp)
@@ -209,11 +244,23 @@ impl TableEngine {
     }
 
     pub(crate) fn scan_impl(&self, req: &ScanReq) -> Result<ScanResp> {
+        self.scan_view(req, None)
+    }
+
+    pub fn scan_branch(&self, req: &ScanReq, ctx: Option<&TableBranchContext>) -> Result<ScanResp> {
+        self.scan_view(req, non_main_selector(ctx).as_ref())
+    }
+
+    fn scan_view(&self, req: &ScanReq, selector: Option<&BranchSelector>) -> Result<ScanResp> {
         let prepared = self.prepare_scan(req)?;
+        if selector.is_some() {
+            prepared.schema.require_branchable()?;
+        }
         self.with_table_io_class(&prepared.schema, || {
             let snap = self.store.snapshot()?;
             self.validate_plan(&snap, &prepared.schema)?;
-            let resp = execute_base_scan(&snap, self.slab_port().as_ref(), req, &prepared)?;
+            let view = ReadView::open(&snap, selector)?;
+            let resp = execute_base_scan(&snap, &view, self.slab_port().as_ref(), req, &prepared)?;
             self.record_read(req.table_id);
             Ok(resp)
         })

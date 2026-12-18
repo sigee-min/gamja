@@ -868,6 +868,7 @@ fn sample_auth_and_hooks() -> Result<(
             audiences: vec!["sts.gamja.internal".to_owned()],
             allowed_algorithms: vec!["RS256".to_owned()],
             jwks_uri_override: None,
+            pinned_jwks: None,
             enabled: true,
         }],
         updated_at_ms: SAMPLE_TS_MS,

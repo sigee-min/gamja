@@ -19,7 +19,6 @@ mod metrics;
 mod ops_api;
 mod ops_telemetry;
 pub mod planes;
-mod service_ctx;
 pub mod store;
 pub mod svc;
 mod table_api;

@@ -3,7 +3,7 @@
 
 pub use auth::sigv4::SigV4Request;
 
-use auth::sigv4::{SigV4Error, SigV4ErrorKind};
+use auth::sigv4::SigV4ErrorKind;
 use contracts::sqs::SqsError;
 use gateway_kit::{
     security::FrontDoorTransport,
@@ -131,9 +131,6 @@ impl SigV4Verifier {
         freshness: VerificationFreshness,
     ) -> Result<(), SqsError> {
         let authz_input = SigV4AuthzInput {
-            passed_to_service: None,
-            source_arn: None,
-            source_account: None,
             action: action.to_owned(),
             resource_arn: ctx.resource_arn,
             resource_policy_json: ctx.resource_policy_json,
@@ -141,7 +138,7 @@ impl SigV4Verifier {
             transport: FrontDoorTransport::resolved(ctx.source_ip, ctx.secure_transport),
             deny_message: "caller policy denies requested SQS operation",
             request_id: ctx.request_id,
-            branch_id: None,
+            ..Default::default()
         };
         match caller {
             SqsCaller::Anonymous => self.inner.authorize_anonymous(authz_input).await,
@@ -161,7 +158,10 @@ fn map_gateway_error(err: GatewaySigV4Error) -> SqsError {
             SqsError::access_denied("security state synchronization is stale")
         }
         GatewaySigV4Error::NoAuthority => SqsError::access_denied("unknown AWS access key"),
-        GatewaySigV4Error::SigV4(e) => map_sigv4_error(e),
+        GatewaySigV4Error::SigV4(e) => match e.kind {
+            SigV4ErrorKind::InvalidHeader => SqsError::invalid_param(e.message),
+            _ => SqsError::access_denied(e.message),
+        },
         GatewaySigV4Error::InvalidHeader(msg) => SqsError::invalid_param(msg),
         GatewaySigV4Error::UnknownAccessKey => {
             SqsError::access_denied("invalid or expired AWS access key")
@@ -180,13 +180,5 @@ fn map_gateway_error(err: GatewaySigV4Error) -> SqsError {
             );
             SqsError::internal(AUTHZ_BACKEND_ERROR_MSG)
         }
-    }
-}
-
-fn map_sigv4_error(err: SigV4Error) -> SqsError {
-    match err.kind {
-        SigV4ErrorKind::MissingAuthorization => SqsError::access_denied(err.message),
-        SigV4ErrorKind::InvalidHeader => SqsError::invalid_param(err.message),
-        _ => SqsError::access_denied(err.message),
     }
 }

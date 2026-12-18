@@ -1,7 +1,7 @@
 use super::{ApplyRejection, ApplyResult};
 use crate::store::{
     AUDIT_LOG, CA_ROOT_KEY, CA_STATE_TABLE, ISSUED_CERTS_TABLE, JOIN_TOKENS_TABLE, MAX_RECORDS,
-    commands::{ApplyOutcome, ControllerCommand, RaftMeta, RenewSourceCert, RevokeCertCmd},
+    commands::{ApplyOutcome, RaftMeta, RenewSourceCert, RevokeCertCmd},
     snapshot::{RegisteredAutopilotCert, SnapshotDelta, TopologySnapshotDelta},
 };
 use crate::{
@@ -389,33 +389,4 @@ fn record_issued_cert_in_tx(
         },
         delta,
     ))
-}
-
-pub(super) fn apply_pki_command(
-    tx: &volume::kv::WriteTransaction<'_>,
-    meta: &mut RaftMeta,
-    cmd: ControllerCommand,
-) -> ApplyResult {
-    match cmd {
-        ControllerCommand::InitCa { root } => apply_init_ca(tx, meta, *root),
-        ControllerCommand::IssueJoinToken { record, audit } => {
-            apply_issue_join_token(tx, meta, *record, *audit)
-        }
-        ControllerCommand::RevokeJoinToken { token_id, audit } => {
-            apply_revoke_join_token(tx, meta, token_id, *audit)
-        }
-        ControllerCommand::EnrollCert {
-            token_id,
-            now_ms,
-            cert_record,
-            audit,
-        } => apply_enroll_cert(tx, meta, token_id, now_ms, *cert_record, *audit),
-        ControllerCommand::RenewCert {
-            cert_record,
-            source_cert,
-            audit,
-        } => apply_renew_cert(tx, meta, *cert_record, source_cert.map(|src| *src), *audit),
-        ControllerCommand::RevokeCert(cmd) => apply_revoke_cert(tx, meta, *cmd),
-        _ => Err(ApplyRejection::invalid_arg("unexpected non-pki command").into()),
-    }
 }

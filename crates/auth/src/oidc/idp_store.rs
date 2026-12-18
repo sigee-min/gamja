@@ -104,6 +104,10 @@ pub fn validate_workload_issuer_list(
                 ));
             }
         }
+        if let Some(pinned) = &norm.pinned_jwks {
+            let allowed_algs = parse_workload_algorithms(&norm.allowed_algorithms)?;
+            super::keys::parse_pinned(pinned, &allowed_algs)?;
+        }
     }
     Ok(normalized)
 }

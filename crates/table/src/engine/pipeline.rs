@@ -3,22 +3,30 @@
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
+        branch_view::{ReadView, non_main_selector},
         cdc_gate::CdcEmission,
         codec::{decode_row_from_snapshot_with_limit, row_is_expired},
         projection::{
-            ItemTransition, apply_item_transition, enforce_split_range_snapshot,
+            ItemTransition, RowPreimage, apply_item_transition, enforce_split_range_snapshot,
             enforce_split_range_tx, load_row_preimage_tx, validate_key_against_schema,
             validate_platform_key_not_reserved,
         },
         tx_2pc::enforce_no_active_2pc_lock,
-        write_tx::{TableWriteTx, combiner::CombinableOpResult},
+        write_tx::{
+            TableWriteTx,
+            combiner::{CombinableOpResult, QueuedWriteTask},
+        },
     },
     expr::{CompiledCondition, CompiledProjection, CompiledUpdate, compute_put_delete_return},
     keys,
 };
-use contracts::table::{
-    ConditionCheck, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, Item, PutItemReq,
-    PutItemResp, TableConflict, TableId, TableKey, TableSchema, UpdateItemReq, UpdateItemResp,
+use contracts::{
+    branch::BranchSelector,
+    table::{
+        ConditionCheck, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, Item, PutItemReq,
+        PutItemResp, TableBranchContext, TableConflict, TableId, TableKey, TableSchema,
+        UpdateItemReq, UpdateItemResp,
+    },
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -72,6 +80,7 @@ pub(super) fn decode_and_project_row(
 
 fn load_projected_row(
     snap: &Snapshot,
+    view: &ReadView,
     slab: &dyn contracts::slab::SlabPort,
     table_id: TableId,
     key: &TableKey,
@@ -79,10 +88,13 @@ fn load_projected_row(
     max_item_bytes: usize,
 ) -> Result<Option<Item>> {
     let r_key = keys::row_key(table_id, key)?;
-    snap.get_with(&r_key, |raw| {
-        decode_and_project_row(snap, slab, raw, proj, max_item_bytes)
+    view.with_live_row(snap, &r_key, |raw| {
+        let doc = decode_row_from_snapshot_with_limit(snap, slab, raw, max_item_bytes)?;
+        Ok(match proj {
+            Some(p) => p.apply_owned(doc),
+            None => doc,
+        })
     })
-    .map(Option::flatten)
 }
 
 impl TableEngine {
@@ -156,48 +168,76 @@ impl TableEngine {
         Ok(PreparedDelete { schema, cond })
     }
 
-    pub(crate) fn put_item_impl(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        let PreparedPut { schema, key, cond } = self.prepare_put_item(req)?;
-        let max_item_bytes = schema.max_item_bytes();
-        self.with_table_io_class(&schema, || {
-            let ctx = WriteContext {
-                table_id: req.table_id,
-                kind: WriteOpKind::PutItem,
-            };
+    fn execute_item_write_combinable(
+        &self,
+        schema: &TableSchema,
+        kind: WriteOpKind,
+        inline: impl FnOnce(&mut TableWriteTx) -> Result<Option<Item>>,
+        into_queued: impl FnOnce() -> QueuedWriteTask,
+    ) -> Result<Option<Item>> {
+        let table_id = schema.id;
+        self.with_table_io_class(schema, || {
+            let ctx = WriteContext { table_id, kind };
             self.bridge.before_write(&ctx)?;
-
             let returned = self.execute_write_tx_combinable(
-                req.table_id,
+                table_id,
                 &ctx,
-                |tx| self.apply_put_item_tx(tx, &schema, req, &key, cond.as_ref()),
-                || {
-                    let owned_req = req.clone();
-                    let prepared_schema = schema.clone();
-                    let owned_key = key.clone();
-                    Box::new(move |eng, tx| {
-                        let owned_cond = owned_req
-                            .condition
-                            .as_ref()
-                            .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
-                            .transpose()?;
-                        eng.apply_put_item_tx(
-                            tx,
-                            &prepared_schema,
-                            &owned_req,
-                            &owned_key,
-                            owned_cond.as_ref(),
-                        )
-                        .map(CombinableOpResult::Attributes)
-                    })
-                },
+                inline,
+                into_queued,
                 CombinableOpResult::into_attributes,
             )?;
             self.bridge.after_commit(&ctx, self.store.generation()?)?;
-            self.record_write(req.table_id);
-            Ok(PutItemResp {
-                attributes: returned,
-            })
+            self.record_write(table_id);
+            Ok(returned)
         })
+    }
+
+    fn prepare_item_write_tx(
+        &self,
+        tx: &mut TableWriteTx,
+        prepared: &TableSchema,
+        key: &TableKey,
+        cond: Option<&CompiledCondition<'_>>,
+        check: ConditionCheck,
+    ) -> Result<(Arc<TableSchema>, RowPreimage)> {
+        let schema = self.prepared_write_schema(tx, prepared)?;
+        enforce_split_range_tx(tx, schema.id, &key.pk)?;
+        let r_key = keys::row_key(schema.id, key)?;
+        enforce_no_active_2pc_lock(tx, &r_key)?;
+        let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
+        check_condition(cond, old.logical_item(), check)?;
+        Ok((schema, old))
+    }
+
+    pub(crate) fn put_item_impl(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        let PreparedPut { schema, key, cond } = self.prepare_put_item(req)?;
+        let max_item_bytes = schema.max_item_bytes();
+        let attributes = self.execute_item_write_combinable(
+            &schema,
+            WriteOpKind::PutItem,
+            |tx| self.apply_put_item_tx(tx, &schema, req, &key, cond.as_ref()),
+            || {
+                let owned_req = req.clone();
+                let prepared_schema = schema.clone();
+                let owned_key = key.clone();
+                Box::new(move |eng, tx| {
+                    let owned_cond = owned_req
+                        .condition
+                        .as_ref()
+                        .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
+                        .transpose()?;
+                    eng.apply_put_item_tx(
+                        tx,
+                        &prepared_schema,
+                        &owned_req,
+                        &owned_key,
+                        owned_cond.as_ref(),
+                    )
+                    .map(CombinableOpResult::Attributes)
+                })
+            },
+        )?;
+        Ok(PutItemResp { attributes })
     }
 
     /// The decision cannot share a combined batch with unrelated writes.
@@ -236,12 +276,8 @@ impl TableEngine {
         cond: Option<&CompiledCondition<'_>>,
     ) -> Result<Option<Item>> {
         let now_ms = (self.now_ms)();
-        let schema = self.prepared_write_schema(tx, prepared)?;
-        enforce_split_range_tx(tx, req.table_id, &key.pk)?;
-        let r_key = keys::row_key(req.table_id, key)?;
-        enforce_no_active_2pc_lock(tx, &r_key)?;
-        let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
-        check_condition(cond, old.logical_item(), ConditionCheck::Put)?;
+        let (schema, old) =
+            self.prepare_item_write_tx(tx, prepared, key, cond, ConditionCheck::Put)?;
         apply_item_transition(
             tx,
             ItemTransition {
@@ -259,7 +295,15 @@ impl TableEngine {
     }
 
     pub(crate) fn get_item_impl(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.read_point(req, false)
+        self.read_point(req, false, None)
+    }
+
+    pub fn get_item_branch(
+        &self,
+        req: &GetItemReq,
+        ctx: Option<&TableBranchContext>,
+    ) -> Result<GetItemResp> {
+        self.read_point(req, false, non_main_selector(ctx).as_ref())
     }
 
     /// Owner-only point read for resources participating in guarded publication.
@@ -272,11 +316,19 @@ impl TableEngine {
                 "required for settled reads",
             ));
         }
-        self.read_point(req, true)
+        self.read_point(req, true, None)
     }
 
-    fn read_point(&self, req: &GetItemReq, settled: bool) -> Result<GetItemResp> {
+    fn read_point(
+        &self,
+        req: &GetItemReq,
+        settled: bool,
+        selector: Option<&BranchSelector>,
+    ) -> Result<GetItemResp> {
         let (snap, schema, proj) = self.prepare_get_item(req)?;
+        if selector.is_some() {
+            schema.require_branchable()?;
+        }
         if settled {
             let row = keys::row_key(req.table_id, &req.key)?;
             let lock = super::codec::PreparedTxRecord::global_lock_key(&row)?;
@@ -288,9 +340,11 @@ impl TableEngine {
             }
         }
         self.with_table_io_class(&schema, || {
+            let view = ReadView::open(&snap, selector)?;
             enforce_split_range_snapshot(&snap, req.table_id, &req.key.pk)?;
             let item = load_projected_row(
                 &snap,
+                &view,
                 self.slab_port().as_ref(),
                 req.table_id,
                 &req.key,
@@ -309,46 +363,33 @@ impl TableEngine {
             cond,
         } = self.prepare_update_item(req)?;
         let max_item_bytes = schema.max_item_bytes();
-        self.with_table_io_class(&schema, || {
-            let ctx = WriteContext {
-                table_id: req.table_id,
-                kind: WriteOpKind::UpdateItem,
-            };
-            self.bridge.before_write(&ctx)?;
-
-            let returned = self.execute_write_tx_combinable(
-                req.table_id,
-                &ctx,
-                |tx| self.apply_update_item_tx(tx, &schema, req, &compiled_update, cond.as_ref()),
-                || {
-                    let owned_req = req.clone();
-                    let prepared_schema = schema.clone();
-                    Box::new(move |eng, tx| {
-                        let owned_update =
-                            CompiledUpdate::compile_with_limit(&owned_req.update, max_item_bytes)?;
-                        let owned_cond = owned_req
-                            .condition
-                            .as_ref()
-                            .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
-                            .transpose()?;
-                        eng.apply_update_item_tx(
-                            tx,
-                            &prepared_schema,
-                            &owned_req,
-                            &owned_update,
-                            owned_cond.as_ref(),
-                        )
-                        .map(CombinableOpResult::Attributes)
-                    })
-                },
-                CombinableOpResult::into_attributes,
-            )?;
-            self.bridge.after_commit(&ctx, self.store.generation()?)?;
-            self.record_write(req.table_id);
-            Ok(UpdateItemResp {
-                attributes: returned,
-            })
-        })
+        let attributes = self.execute_item_write_combinable(
+            &schema,
+            WriteOpKind::UpdateItem,
+            |tx| self.apply_update_item_tx(tx, &schema, req, &compiled_update, cond.as_ref()),
+            || {
+                let owned_req = req.clone();
+                let prepared_schema = schema.clone();
+                Box::new(move |eng, tx| {
+                    let owned_update =
+                        CompiledUpdate::compile_with_limit(&owned_req.update, max_item_bytes)?;
+                    let owned_cond = owned_req
+                        .condition
+                        .as_ref()
+                        .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
+                        .transpose()?;
+                    eng.apply_update_item_tx(
+                        tx,
+                        &prepared_schema,
+                        &owned_req,
+                        &owned_update,
+                        owned_cond.as_ref(),
+                    )
+                    .map(CombinableOpResult::Attributes)
+                })
+            },
+        )?;
+        Ok(UpdateItemResp { attributes })
     }
 
     fn apply_update_item_tx(
@@ -360,19 +401,14 @@ impl TableEngine {
         cond: Option<&CompiledCondition<'_>>,
     ) -> Result<Option<Item>> {
         let now_ms = (self.now_ms)();
-        let schema = self.prepared_write_schema(tx, prepared)?;
-        let max_item_bytes = schema.max_item_bytes();
-        enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
-        let r_key = keys::row_key(req.table_id, &req.key)?;
-        enforce_no_active_2pc_lock(tx, &r_key)?;
-        let old = load_row_preimage_tx(tx, &r_key, max_item_bytes)?;
-        check_condition(cond, old.logical_item(), ConditionCheck::Update)?;
+        let (schema, old) =
+            self.prepare_item_write_tx(tx, prepared, &req.key, cond, ConditionCheck::Update)?;
         let (new_item, returned) = compiled_update.apply_with_limit(
             old.logical_item(),
             &req.key,
             &schema.key_schema,
             req.return_values,
-            max_item_bytes,
+            schema.max_item_bytes(),
         )?;
         apply_item_transition(
             tx,
@@ -393,43 +429,25 @@ impl TableEngine {
     pub(crate) fn delete_item_impl(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
         let PreparedDelete { schema, cond } = self.prepare_delete_item(req)?;
         let max_item_bytes = schema.max_item_bytes();
-        self.with_table_io_class(&schema, || {
-            let ctx = WriteContext {
-                table_id: req.table_id,
-                kind: WriteOpKind::DeleteItem,
-            };
-            self.bridge.before_write(&ctx)?;
-
-            let returned = self.execute_write_tx_combinable(
-                req.table_id,
-                &ctx,
-                |tx| self.apply_delete_item_tx(tx, &schema, req, cond.as_ref()),
-                || {
-                    let owned_req = req.clone();
-                    let prepared_schema = schema.clone();
-                    Box::new(move |eng, tx| {
-                        let owned_cond = owned_req
-                            .condition
-                            .as_ref()
-                            .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
-                            .transpose()?;
-                        eng.apply_delete_item_tx(
-                            tx,
-                            &prepared_schema,
-                            &owned_req,
-                            owned_cond.as_ref(),
-                        )
+        let attributes = self.execute_item_write_combinable(
+            &schema,
+            WriteOpKind::DeleteItem,
+            |tx| self.apply_delete_item_tx(tx, &schema, req, cond.as_ref()),
+            || {
+                let owned_req = req.clone();
+                let prepared_schema = schema.clone();
+                Box::new(move |eng, tx| {
+                    let owned_cond = owned_req
+                        .condition
+                        .as_ref()
+                        .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
+                        .transpose()?;
+                    eng.apply_delete_item_tx(tx, &prepared_schema, &owned_req, owned_cond.as_ref())
                         .map(CombinableOpResult::Attributes)
-                    })
-                },
-                CombinableOpResult::into_attributes,
-            )?;
-            self.bridge.after_commit(&ctx, self.store.generation()?)?;
-            self.record_write(req.table_id);
-            Ok(DeleteItemResp {
-                attributes: returned,
-            })
-        })
+                })
+            },
+        )?;
+        Ok(DeleteItemResp { attributes })
     }
 
     fn apply_delete_item_tx(
@@ -440,12 +458,8 @@ impl TableEngine {
         cond: Option<&CompiledCondition<'_>>,
     ) -> Result<Option<Item>> {
         let now_ms = (self.now_ms)();
-        let schema = self.prepared_write_schema(tx, prepared)?;
-        enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
-        let r_key = keys::row_key(req.table_id, &req.key)?;
-        enforce_no_active_2pc_lock(tx, &r_key)?;
-        let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
-        check_condition(cond, old.logical_item(), ConditionCheck::Delete)?;
+        let (schema, old) =
+            self.prepare_item_write_tx(tx, prepared, &req.key, cond, ConditionCheck::Delete)?;
         if old.item.is_some() {
             apply_item_transition(
                 tx,

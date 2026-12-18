@@ -136,16 +136,14 @@ pub(super) fn table_audit(
     target: String,
     detail: String,
 ) -> AuditInput {
-    AuditInput {
+    AuditInput::ok(
         timestamp_ms,
-        actor: peer.node_id.clone(),
-        actor_role: peer.role,
-        action: action.into(),
+        &peer.node_id,
+        peer.role,
+        action,
         target,
-        confirmation_digest: None,
-        outcome: "ok".into(),
         detail,
-    }
+    )
 }
 
 pub(super) fn load_directory(

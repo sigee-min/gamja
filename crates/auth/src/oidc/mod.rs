@@ -112,10 +112,34 @@ pub(super) fn validate_endpoint_url(
     Ok(url)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum JwksSource<'a> {
+    Discovery,
+    UriOverride(&'a str),
+    Pinned(&'a str),
+}
+
+impl JwksSource<'_> {
+    pub(super) fn to_cached(self) -> CachedJwksSource {
+        match self {
+            Self::Discovery => CachedJwksSource::Discovery,
+            Self::UriOverride(uri) => CachedJwksSource::UriOverride(uri.to_owned()),
+            Self::Pinned(raw) => CachedJwksSource::Pinned(crate::digest(raw.as_bytes())),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum CachedJwksSource {
+    Discovery,
+    UriOverride(String),
+    Pinned([u8; 32]),
+}
+
 pub(super) struct IssuerSpec<'a> {
     pub(super) issuer: &'a str,
     pub(super) approved_endpoint_origins: &'a [String],
-    pub(super) jwks_uri_override: Option<&'a str>,
+    pub(super) jwks_source: JwksSource<'a>,
     pub(super) cache_ttl: Duration,
     pub(super) refresh_cooldown: Duration,
 }
@@ -125,7 +149,7 @@ impl<'a> IssuerSpec<'a> {
         Self {
             issuer: &config.issuer,
             approved_endpoint_origins: &config.approved_endpoint_origins,
-            jwks_uri_override: None,
+            jwks_source: JwksSource::Discovery,
             cache_ttl: config.cache_ttl,
             refresh_cooldown: config.refresh_cooldown,
         }
@@ -139,17 +163,27 @@ impl<'a> IssuerSpec<'a> {
             approved_endpoint_origins: active
                 .filter(|cfg| cfg.issuer == issuer)
                 .map_or(&[], |cfg| cfg.approved_endpoint_origins.as_slice()),
-            jwks_uri_override: None,
+            jwks_source: JwksSource::Discovery,
             cache_ttl: Duration::ZERO,
             refresh_cooldown: Duration::ZERO,
         }
     }
 
     pub(super) fn from_workload(config: &'a contracts::ops::WorkloadOidcIssuerConfig) -> Self {
+        let jwks_source = match (
+            config.pinned_jwks.as_deref(),
+            config.jwks_uri_override.as_deref(),
+        ) {
+            (Some(pinned), None) => JwksSource::Pinned(pinned),
+            (None, Some(uri)) => JwksSource::UriOverride(uri),
+            (None, None) => JwksSource::Discovery,
+            // Defense-in-depth: validated configs reject both being set; fail closed without network.
+            (Some(_), Some(_)) => JwksSource::Pinned(""),
+        };
         Self {
             issuer: &config.issuer_url,
             approved_endpoint_origins: &[],
-            jwks_uri_override: config.jwks_uri_override.as_deref(),
+            jwks_source,
             cache_ttl: WORKLOAD_OIDC_CACHE_TTL,
             refresh_cooldown: WORKLOAD_OIDC_REFRESH_COOLDOWN,
         }
@@ -173,8 +207,7 @@ impl<'a> IssuerSpec<'a> {
 
 #[derive(Clone)]
 pub(super) struct IssuerKeys {
-    pub(super) jwks_uri: String,
-    pub(super) via_override: bool,
+    pub(super) source: CachedJwksSource,
     pub(super) entries: Vec<CachedKey>,
     pub(super) expires: Instant,
     pub(super) last_refresh: Option<Instant>,
@@ -216,9 +249,11 @@ pub(super) fn evict_oldest_if_full<V>(
 }
 
 pub(super) fn jwks_source_matches(cached: &IssuerKeys, spec: &IssuerSpec<'_>) -> bool {
-    match spec.jwks_uri_override {
-        Some(override_uri) => cached.via_override && cached.jwks_uri == override_uri,
-        None => !cached.via_override,
+    match (&cached.source, spec.jwks_source) {
+        (CachedJwksSource::Discovery, JwksSource::Discovery) => true,
+        (CachedJwksSource::UriOverride(a), JwksSource::UriOverride(b)) => a == b,
+        (CachedJwksSource::Pinned(a), JwksSource::Pinned(b)) => *a == crate::digest(b.as_bytes()),
+        _ => false,
     }
 }
 
@@ -268,10 +303,13 @@ impl KeyCache {
         if let Some(cached) = issuers.get(spec.issuer)
             && jwks_source_matches(cached, spec)
         {
-            if cached.expires > now
-                && let Some(key) = cached.find(kid, algorithm)
-            {
-                return Ok(KeyLookup::Hit(key));
+            if cached.expires > now {
+                if let Some(key) = cached.find(kid, algorithm) {
+                    return Ok(KeyLookup::Hit(key));
+                }
+                if matches!(spec.jwks_source, JwksSource::Pinned(_)) {
+                    return Err(Error::Unauthorized);
+                }
             }
             if cached.failed_at.is_some_and(|time| {
                 time.elapsed() < spec.refresh_cooldown.min(Duration::from_secs(1))
@@ -338,8 +376,7 @@ impl KeyCache {
             map.insert(
                 spec.issuer.to_owned(),
                 Arc::new(IssuerKeys {
-                    jwks_uri: spec.jwks_uri_override.unwrap_or_default().to_owned(),
-                    via_override: spec.jwks_uri_override.is_some(),
+                    source: spec.jwks_source.to_cached(),
                     entries: Vec::new(),
                     expires: now,
                     last_refresh: (!is_upstream).then_some(now),

@@ -2162,9 +2162,7 @@ fn table_create_second_boundary_pause_distinguishes_sole_expiry_and_publishes_on
                 CatalogRequest::Resolve(p) => {
                     let mode = state.lock().mode;
                     let evidence = p
-                        .projection_evidence(
-                            &crate::runtime::microstore_routing::MicroStoreTx2pcResolver(&r),
-                        )
+                        .projection_evidence(r.as_ref())
                         .expect("projection evidence");
                     let decision = evidence.decision.expect("settled decision");
                     state.lock().resolved.push(decision);

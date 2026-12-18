@@ -1,6 +1,4 @@
-//! Logical command domains and the replicated [`ControllerCommand`] state-machine enum.
-
-mod metadata;
+//! Replicated [`ControllerCommand`] state-machine enum and durable table lifecycle records.
 
 use super::types::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, CreateGenerationTableCmd, DeduplicatedCommand,
@@ -22,7 +20,6 @@ use contracts::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::fmt;
 use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 
 /// Durable phase of an in-flight online table partition split persisted in Raft.
@@ -116,57 +113,6 @@ impl TableSplitOp {
             ));
         }
         Ok(())
-    }
-}
-
-/// Logical ownership domain of a [`ControllerCommand`].
-///
-/// Groups the state-machine variants by subsystem so dispatch, pre-execution
-/// validation, and metadata queries stay cohesive without altering the on-disk
-/// Raft JSON wire representation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CommandDomain {
-    /// Leader barrier (`Noop`) and coalesced group-commit `Batch`.
-    Control,
-    /// Cluster Root CA, join tokens, certificate lifecycle, and expired PKI GC.
-    Pki,
-    /// Agent heartbeats, replica groups, placement policies, failover, and cluster epoch.
-    Topology,
-    /// Table schemas and partition directory epochs.
-    Tables,
-    /// Outbox events, webhooks/DLQ, quotas, ILM, snapshots, feature gates, external auth, throttles.
-    Ops,
-    /// Ransomware Shield policy, immutable WORM locks, and principal quarantine.
-    Shield,
-}
-
-impl CommandDomain {
-    /// All controller command domains in canonical order.
-    pub const ALL: [Self; 6] = [
-        Self::Control,
-        Self::Pki,
-        Self::Topology,
-        Self::Tables,
-        Self::Ops,
-        Self::Shield,
-    ];
-
-    /// Stable lowercase identifier for metrics, logs, and diagnostics.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Control => "control",
-            Self::Pki => "pki",
-            Self::Topology => "topology",
-            Self::Tables => "tables",
-            Self::Ops => "ops",
-            Self::Shield => "shield",
-        }
-    }
-}
-
-impl fmt::Display for CommandDomain {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 

@@ -2,9 +2,7 @@ mod domain;
 mod types;
 mod validate;
 
-pub use domain::{
-    CommandDomain, ControllerCommand, TableSchemaPublication, TableSplitOp, TableSplitPhase,
-};
+pub use domain::{ControllerCommand, TableSchemaPublication, TableSplitOp, TableSplitPhase};
 pub use types::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord,
     CreateGenerationTableCmd, DeduplicatedCommand, RaftMeta, RecordPromotionAuditCmd, RejectedKind,

@@ -30,6 +30,26 @@ pub struct AuditInput {
 }
 
 impl AuditInput {
+    pub fn ok(
+        timestamp_ms: u64,
+        actor: impl Into<String>,
+        actor_role: PeerRole,
+        action: impl Into<String>,
+        target: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            timestamp_ms,
+            actor: actor.into(),
+            actor_role,
+            action: action.into(),
+            target: target.into(),
+            confirmation_digest: None,
+            outcome: "ok".to_owned(),
+            detail: detail.into(),
+        }
+    }
+
     pub fn bounded(mut self) -> Self {
         truncate_utf8_in_place(&mut self.actor, MAX_AUDIT_FIELD_BYTES);
         truncate_utf8_in_place(&mut self.action, MAX_AUDIT_FIELD_BYTES);

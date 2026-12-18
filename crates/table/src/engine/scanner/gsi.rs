@@ -5,10 +5,12 @@ use super::{PageCollector, PreparedQuery, ResolvedIndex, gsi_sk_bounds, lsi_sk_b
 use crate::{
     engine::{
         TableEngine,
+        branch_view::ReadView,
+        codec::decode_row_from_snapshot_with_limit,
         pipeline::decode_and_project_row,
         projection::{
             GsiCandidate, GsiPage, check_split_range, current_gsi_projection,
-            load_split_state_snapshot, resolve_lsi_item_from_snap, validate_key_against_schema,
+            load_split_state_snapshot, resolve_lsi_value, validate_key_against_schema,
         },
         store_io::scan_snapshot_range,
     },
@@ -70,6 +72,7 @@ pub(crate) fn secondary_start_after<'a>(
 
 pub(super) fn execute_lsi_query(
     snap: &Snapshot,
+    view: &ReadView,
     slab: &dyn contracts::slab::SlabPort,
     req: &QueryReq,
     prepared: &PreparedQuery<'_>,
@@ -79,9 +82,10 @@ pub(super) fn execute_lsi_query(
     let prefix = keys::lsi_pk_prefix(req.table_id, lsi_id, &prepared.parsed.pk)?;
     let (range_start, range_end) = lsi_sk_bounds(&prefix, prepared.parsed.sk.as_ref())?;
     let start_after = secondary_start_after(req, prepared, lsi_id)?;
+    let max_item_bytes = prepared.schema.max_item_bytes();
     let mut page = PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
 
-    scan_snapshot_range(
+    view.scan_range(
         snap,
         &range_start,
         range_end.as_deref(),
@@ -96,8 +100,15 @@ pub(super) fn execute_lsi_query(
                 pk: row_pk,
                 sk: Some(base_sk),
             };
-            let Some(item) =
-                resolve_lsi_item_from_snap(snap, slab, &prepared.schema, lsi, &base_key, v)?
+            let row_key = keys::row_key(req.table_id, &base_key)?;
+            let Some(item) = view
+                .with_live_row(snap, &row_key, |raw| {
+                    resolve_lsi_value(&prepared.schema, lsi, v, || {
+                        decode_row_from_snapshot_with_limit(snap, slab, raw, max_item_bytes)
+                            .map(Some)
+                    })
+                })?
+                .flatten()
             else {
                 return Ok(true);
             };
