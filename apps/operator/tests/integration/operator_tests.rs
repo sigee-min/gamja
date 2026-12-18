@@ -2023,12 +2023,15 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             })
         };
 
+        let expected_cr_path =
+            format!("/apis/stack.gamja.io/v1alpha1/namespaces/tenant-a/{plural}/shop");
         let (mock_service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
-        let (reconcile_tx, mut reconcile_rx) = mpsc::unbounded_channel::<()>();
+        let (reconcile_tx, mut reconcile_rx) = mpsc::unbounded_channel::<String>();
         let watch_paths = Arc::new(Mutex::new(Vec::<String>::new()));
         let recorded_paths = watch_paths.clone();
         let (secret_evt_tx, secret_evt_rx) = mpsc::unbounded_channel::<String>();
         let secret_evt_rx = Arc::new(tokio::sync::Mutex::new(secret_evt_rx));
+        let cr_path_for_api = expected_cr_path.clone();
 
         let api_task = tokio::spawn(async move {
             let mut parked = Vec::new();
@@ -2088,13 +2091,8 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                     }
                     continue;
                 }
-                if method == Method::GET
-                    && path
-                        == format!(
-                            "/apis/stack.gamja.io/v1alpha1/namespaces/tenant-a/{plural}/shop"
-                        )
-                {
-                    let _ = reconcile_tx.send(());
+                if method == Method::GET && path == cr_path_for_api {
+                    let _ = reconcile_tx.send(path);
                     send.send_response(k8s_status(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "InternalError",
@@ -2132,15 +2130,28 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         let run_task = tokio::spawn(async move { controller.run(ctx, stop_rx).await });
 
         // 1. Initial CR reconcile + failure backoff requeue at +1s.
-        tokio::time::timeout(Duration::from_secs(5), reconcile_rx.recv())
-            .await
-            .expect("initial reconcile")
-            .expect("channel open");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), reconcile_rx.recv())
+                .await
+                .expect("initial reconcile"),
+            Some(expected_cr_path.clone()),
+            "{kind} initial reconcile must yield Some(cr_path)"
+        );
+        assert!(
+            matches!(
+                reconcile_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "{kind} unexpected reconcile queued before backoff delay"
+        );
         tokio::time::advance(Duration::from_millis(1100)).await;
-        tokio::time::timeout(Duration::from_secs(5), reconcile_rx.recv())
-            .await
-            .expect("backoff requeue")
-            .expect("channel open");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(500), reconcile_rx.recv())
+                .await
+                .expect("backoff requeue"),
+            Some(expected_cr_path.clone()),
+            "{kind} backoff requeue must yield Some(cr_path)"
+        );
 
         // 2. Per-namespace watches subscribed (never cluster-wide /api/v1/secrets or /configmaps).
         let paths = watch_paths.lock().clone();
@@ -2159,32 +2170,59 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
 
         // 3. Secret add/change/remove on referenced `source` triggers reconciles for both controllers.
         for (evt_type, rv) in [("ADDED", "2"), ("MODIFIED", "3"), ("DELETED", "4")] {
+            assert!(
+                matches!(
+                    reconcile_rx.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ),
+                "{kind} unexpected queued reconcile before secret {evt_type}"
+            );
             secret_evt_tx
                 .send(format!(
                     "{}\n",
                     json!({"type": evt_type, "object": source_secret(rv)})
                 ))
                 .expect("send secret event");
-            tokio::time::timeout(Duration::from_millis(500), reconcile_rx.recv())
-                .await
-                .unwrap_or_else(|_| panic!("{kind} must reconcile on secret {evt_type}"))
-                .expect("channel open");
+            assert_eq!(
+                tokio::time::timeout(Duration::from_millis(500), reconcile_rx.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("{kind} must reconcile on secret {evt_type}")),
+                Some(expected_cr_path.clone()),
+                "{kind} secret {evt_type} reconcile must yield Some(cr_path)"
+            );
         }
 
         // 4. Owned Secret event triggers reconcile ONLY for GamjaPreview (watch_owned_secrets=true).
+        assert!(
+            matches!(
+                reconcile_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "{kind} unexpected queued reconcile before owned secret event"
+        );
         secret_evt_tx
             .send(format!(
                 "{}\n",
                 json!({"type": "MODIFIED", "object": owned_secret})
             ))
             .expect("send owned secret event");
-        let owned_triggered = tokio::time::timeout(Duration::from_millis(200), reconcile_rx.recv())
-            .await
-            .is_ok();
-        assert_eq!(
-            owned_triggered, is_preview,
-            "{kind} owned-secret watch expectation mismatch"
-        );
+        if is_preview {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_millis(200), reconcile_rx.recv())
+                    .await
+                    .expect("GamjaPreview must reconcile on owned secret"),
+                Some(expected_cr_path.clone()),
+                "GamjaPreview owned-secret reconcile must yield Some(cr_path)"
+            );
+        } else {
+            match tokio::time::timeout(Duration::from_millis(200), reconcile_rx.recv()).await {
+                Err(_) => {}
+                Ok(Some(path)) => {
+                    panic!("{kind} must not reconcile on owned secret, got reconcile for {path}")
+                }
+                Ok(None) => panic!("{kind} reconcile channel closed unexpectedly"),
+            }
+        }
 
         // 5. Shutdown cancels cleanly.
         stop_tx.send(true).expect("shutdown");
