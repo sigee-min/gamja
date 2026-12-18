@@ -8,7 +8,7 @@ mod state_io;
 mod worker;
 pub use config::Config;
 #[cfg(test)]
-use worker::connection;
+use worker::{connection, process};
 use worker::{send_pair, send_record};
 mod operations;
 mod pair;

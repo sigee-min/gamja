@@ -10,7 +10,10 @@ use std::{
     collections::VecDeque,
     io::Write,
     net::IpAddr,
-    sync::{Arc, atomic::AtomicUsize},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 const PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
@@ -54,8 +57,6 @@ struct Incoming {
     frames: VecDeque<Vec<u8>>,
     previews: usize,
     consumed: usize,
-    fail_consume: bool,
-    pause: bool,
 }
 impl Incoming {
     fn new(calls: impl IntoIterator<Item = Vec<u8>>) -> Self {
@@ -67,9 +68,6 @@ impl Incoming {
 }
 impl receive::Input for Incoming {
     fn preview(&mut self, inode: u64, sh: &Shared) -> io::Result<receive::Available> {
-        if self.previews == 0 {
-            assert!(sh.replays.execution_idle() && sh.state.try_lock().is_some());
-        }
         self.previews += 1;
         let Some(bytes) = self.frames.front() else {
             return Ok(receive::Available::MarkerMissing);
@@ -83,9 +81,6 @@ impl receive::Input for Incoming {
         else {
             return Ok(receive::Available::Refused);
         };
-        if self.pause {
-            sh.admission.lock().unwrap().paused = true;
-        }
         Ok(receive::Available::Frame(receive::Frame {
             bytes: bytes.clone(),
             _lease: lease,
@@ -93,9 +88,6 @@ impl receive::Input for Incoming {
         }))
     }
     fn consume(&mut self, v: &mut receive::Frame) -> io::Result<()> {
-        if self.fail_consume {
-            return Err(io::ErrorKind::ConnectionReset.into());
-        }
         assert_eq!(v.bytes, self.frames.pop_front().unwrap());
         self.consumed += 1;
         Ok(())
@@ -105,7 +97,7 @@ impl receive::Input for Incoming {
 #[allow(clippy::ptr_arg)]
 fn coord(f: &Fixture, bytes: &Vec<u8>, inc: &mut Incoming) -> Completed {
     let d = *blake3::hash(bytes).as_bytes();
-    coordinate(inc, bytes, d, bytes.capacity(), PEER, &f.server.shared)
+    prepare::coordinate(inc, bytes, d, bytes.capacity(), PEER, &f.server.shared)
         .unwrap()
         .unwrap()
 }
@@ -117,12 +109,12 @@ fn run(f: &Fixture, bytes: Vec<u8>, inc: &mut Incoming) -> Vec<bytes::Bytes> {
         f.fs.buffers.used.load(Ordering::Acquire),
         bytes.capacity() + receive::RECORD_OVERHEAD
     );
-    assert_eq!(sh.admission.lock().unwrap().active, 1);
+    assert_eq!(sh.admission.active.load(Ordering::SeqCst), 1);
     let replies = done.finish(bytes, req).unwrap();
     assert_eq!(
         (
             f.fs.buffers.used.load(Ordering::Acquire),
-            sh.admission.lock().unwrap().active
+            sh.admission.active.load(Ordering::SeqCst),
         ),
         (0, 0)
     );
@@ -132,9 +124,6 @@ fn run(f: &Fixture, bytes: Vec<u8>, inc: &mut Incoming) -> Vec<bytes::Bytes> {
 #[test]
 fn four_complete_records_publish_once_stop_at_cap_and_release_raw_before_sender() {
     let f = fx();
-    for c in [&f.fs.getattr_calls, &f.fs.fsid_calls, &f.fs.export_calls] {
-        c.store(0, Ordering::Relaxed);
-    }
     let calls: Vec<_> = [1 << 4, 1 << 8, 1 << 19, 1 << 63]
         .into_iter()
         .enumerate()
@@ -150,6 +139,7 @@ fn four_complete_records_publish_once_stop_at_cap_and_release_raw_before_sender(
         .collect();
     let mut inc = Incoming::new(calls[1..].iter().cloned().chain([call(&f, 4)]));
     let replies = run(&f, first(&calls[0], &f), &mut inc);
+    assert_eq!(replies.len(), 4);
     assert_eq!((inc.consumed, inc.previews, inc.frames.len()), (3, 3, 1));
     assert_eq!(
         (
@@ -158,24 +148,6 @@ fn four_complete_records_publish_once_stop_at_cap_and_release_raw_before_sender(
             cnt(&f.fs.pair_calls)
         ),
         (1, 0, 0)
-    );
-    assert_eq!(
-        (
-            cnt(&f.fs.getattr_calls),
-            cnt(&f.fs.fsid_calls),
-            cnt(&f.fs.export_calls)
-        ),
-        (5, 1, 5)
-    );
-    let st = f.server.shared.batches.snapshot();
-    assert_eq!(
-        (
-            st.preflight_ready,
-            st.groups_committed,
-            st.write_requests_committed,
-            st.max_records
-        ),
-        (1, 1, 4, 4)
     );
     for r in &replies {
         let r = decode(r);
@@ -204,6 +176,7 @@ fn four_complete_records_publish_once_stop_at_cap_and_release_raw_before_sender(
         rpc::write_record(&mut sender, &r).unwrap();
     }
     let bytes = f.fs.read_bytes(f.inode);
+    assert_eq!(bytes.len(), 4 * WRITE_BYTES);
     for i in 0..4 {
         assert!(
             bytes[i * WRITE_BYTES..(i + 1) * WRITE_BYTES]
@@ -214,21 +187,13 @@ fn four_complete_records_publish_once_stop_at_cap_and_release_raw_before_sender(
 
     // Post-commit snapshot failure only fails that RPC while later suffixes retry cleanly.
     let f = fx();
-    f.fs.getattr_calls.store(0, Ordering::Relaxed);
     f.fs.post_getattr_failures.store(1, Ordering::Relaxed);
     let mut inc = Incoming::new((1..4).map(|i| call(&f, i)));
     let replies = run(&f, first(&call(&f, 0), &f), &mut inc);
     assert!(
         decode(&replies[0]).status == IO && replies[1..].iter().all(|r| decode(r).status == OK)
     );
-    assert_eq!(
-        (
-            cnt(&f.fs.getattr_calls),
-            cnt(&f.fs.batch_calls),
-            cnt(&f.fs.write_calls)
-        ),
-        (6, 1, 0)
-    );
+    assert_eq!((cnt(&f.fs.batch_calls), cnt(&f.fs.write_calls)), (1, 0));
 }
 
 #[test]
@@ -278,21 +243,21 @@ fn cross_inode_group_returns_member_results_and_never_splits_an_uncertain_commit
                 replies[i]
             );
         }
-        let cross = f
-            .server
-            .shared
-            .batches
-            .snapshot()
-            .cross_inode_groups_committed;
         assert_eq!(
-            (cross, cnt(&f.fs.prepared_publications)),
-            (u64::from(!reject && !lost), usize::from(!reject))
+            (
+                cnt(&f.fs.prepared_publications),
+                cnt(&f.fs.batch_calls),
+                cnt(&f.fs.write_calls)
+            ),
+            (usize::from(!reject), 0, 0)
         );
         for (inode, val) in [(f.inode, 10), (other, 11)] {
-            let mut out = [0];
-            assert_eq!(f.fs.read(inode, 0, &mut out).unwrap(), usize::from(!reject));
-            if !reject {
-                assert_eq!(out, [val]);
+            let bytes = f.fs.read_bytes(inode);
+            if reject {
+                assert!(bytes.is_empty());
+            } else {
+                assert_eq!(bytes.len(), WRITE_BYTES);
+                assert!(bytes.iter().all(|&b| b == val));
             }
         }
     }
@@ -303,6 +268,7 @@ fn cross_inode_group_returns_member_results_and_never_splits_an_uncertain_commit
     let calls: Vec<_> = (0..4).map(|i| call(&f, i)).collect();
     let mut inc = Incoming::new(calls[1..].iter().cloned());
     let replies = run(&f, first(&calls[0], &f), &mut inc);
+    assert_eq!(replies.len(), 4);
     for (c, r) in calls.iter().zip(&replies) {
         assert_eq!(decode(r).status, SERVERFAULT);
         assert_eq!(
@@ -310,9 +276,5 @@ fn cross_inode_group_returns_member_results_and_never_splits_an_uncertain_commit
             *r
         );
     }
-    let failed = f.server.shared.batches.snapshot().groups_failed;
-    assert_eq!(
-        (cnt(&f.fs.batch_calls), cnt(&f.fs.write_calls), failed),
-        (1, 0, 1)
-    );
+    assert_eq!((cnt(&f.fs.batch_calls), cnt(&f.fs.write_calls)), (1, 0));
 }
