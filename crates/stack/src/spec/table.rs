@@ -276,13 +276,17 @@ pub enum TableOwnership {
     },
 }
 
-impl From<TableOwnership> for contract::TableOwnership {
-    fn from(value: TableOwnership) -> Self {
-        match value {
-            TableOwnership::User => Self::user("root"),
-            TableOwnership::PlatformManaged { service } => Self::PlatformManaged {
-                service: service.into(),
-            },
+impl TableOwnership {
+    /// Convert stack ownership into a contract [`contract::TableOwnership`] bound to an explicit
+    /// `namespace` for user-owned tables.
+    pub fn into_contract(self, namespace: impl Into<String>) -> contract::TableOwnership {
+        match self {
+            TableOwnership::User => contract::TableOwnership::user(namespace),
+            TableOwnership::PlatformManaged { service } => {
+                contract::TableOwnership::PlatformManaged {
+                    service: service.into(),
+                }
+            }
         }
     }
 }
@@ -341,22 +345,13 @@ pub struct NamedTableSpec(pub String, pub TableSpec);
 impl NamedTableSpec {
     /// Convert a stack table blueprint into a contract [`TableSpec`] bound to an explicit
     /// deployment target `namespace`.
-    pub fn into_contract_in_namespace(self, namespace: impl Into<String>) -> contract::TableSpec {
-        let mut spec = contract::TableSpec::from(self);
-        if !spec.is_platform_managed() {
-            spec.ownership = contract::TableOwnership::user(namespace);
-        }
-        spec
-    }
-}
-
-impl From<NamedTableSpec> for contract::TableSpec {
     /// The logical map key supplies the effective name when no override exists.
     /// Stream activation happens separately after table creation.
-    fn from(NamedTableSpec(logical, spec): NamedTableSpec) -> Self {
-        Self {
+    pub fn into_contract_in_namespace(self, namespace: impl Into<String>) -> contract::TableSpec {
+        let NamedTableSpec(logical, spec) = self;
+        contract::TableSpec {
             name: spec.name.unwrap_or(logical),
-            ownership: spec.ownership.into(),
+            ownership: spec.ownership.into_contract(namespace),
             key_schema: contract::KeySchema {
                 partition_key: spec.partition_key.into(),
                 sort_key: spec.sort_key.map(Into::into),

@@ -764,7 +764,7 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
 
     // Mode 1: BM25 put, search, and atomic delete.
     let p1 = j::<CreateAutoRagPolicyReq>(r#"{"policy_id":"bm25","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_bm25","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#).into_policy(1_700_000_000_000)?;
-    let s1 = rt.ensure_auto_rag_table(TableId(970), &p1)?;
+    let s1 = rt.ensure_auto_rag_table(TableId(970), &p1, "root")?;
     rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(p1.clone()))?;
     objs.put_object_bytes(
         ds,
@@ -1020,7 +1020,7 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
     let entry_id = dlq_via_rpc[0].entry_id.clone();
 
     // Now create the missing target table and replay via `/v1/autorag/admin`!
-    let _ = rt.ensure_auto_rag_table(TableId(975), &bm25_pol)?;
+    let _ = rt.ensure_auto_rag_table(TableId(975), &bm25_pol, "root")?;
     rag_rpc.call(&AutoRagRpcReq::ReplayDlq {
         policy_id: Some("console-dlq-1".into()),
         entry_id: Some(entry_id),
@@ -1326,7 +1326,7 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         reply.schema
     };
     let orders = create_table(j::<TableSpec>(
-        r#"{"name":"orders","key_schema":{"partition_key":{"name":"pk","kind":"String"}}}"#,
+        r#"{"name":"orders","ownership":{"User":{"namespace":"root"}},"key_schema":{"partition_key":{"name":"pk","kind":"String"}}}"#,
     ));
 
     // 1. Real Branch SSOT across Controller mTLS <-> Console mTLS <-> live BranchStore!
@@ -1522,7 +1522,7 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     );
 
     let target_name = TableName::parse(&rag_pol.target_table)?;
-    let target = create_table(default_rag_table_schema(unallocated_id, &rag_pol)?.into());
+    let target = create_table(default_rag_table_schema(unallocated_id, &rag_pol, "root")?.into());
     ctrl_rag
         .call(&AutoRagRpcReq::UpsertPolicy(rag_pol.clone()))
         .expect("persist policy for controller-created target");

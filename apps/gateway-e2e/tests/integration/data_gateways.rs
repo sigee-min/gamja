@@ -127,6 +127,7 @@ stream = "newAndOldImages"
     let bind: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
     let pki_agent = pki.write_leaf(PeerRole::Agent, "agent-1")?;
     let pki_gw = pki.write_leaf(PeerRole::GatewayTable, "gw-table-1")?;
+    let pki_s3 = pki.write_leaf(PeerRole::GatewayS3, "gw-s3-1")?;
     let origin = "http://127.0.0.1:9000";
     let password = "Driver-Test-Admin-Password-1234!";
 
@@ -318,21 +319,27 @@ stream = "newAndOldImages"
                     "Effect": "Allow",
                     "Action": "stack:*",
                     "Resource": "*"
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": "s3:*",
+                    "Resource": "*"
                 }
             ]
         }),
     )
     .await?;
 
-    let start_table_gw = |addr: SocketAddr, clock: Arc<FixtureTime>| {
+    let start_table_gw = |clock: Arc<FixtureTime>| {
         let pki_gw = pki_gw.clone();
+        let seed = seed.clone();
         async move {
             let mut table = TableGatewayConfig::default();
             table.base.bind = bind;
             table.base.metrics_bind = None;
             table.base.bootstrap = Some(transport::BootstrapSettings {
-                agent_addr: Some(addr.to_string()),
-                tls_dir: Some(pki_gw),
+                controller_seeds: vec![seed],
+                pki_dir: Some(pki_gw),
                 ..Default::default()
             });
             table.auth.public_origin = origin.into();
@@ -356,7 +363,7 @@ stream = "newAndOldImages"
         api.call(ServiceId::DynamoDb, req).await
     }
 
-    let table_gw = start_table_gw(agent_addr, gateway_clock.clone()).await?;
+    let table_gw = start_table_gw(gateway_clock.clone()).await?;
     let edge = EdgeUnderTest::start(
         EdgeRole::Data,
         pki.tls_slot(PeerRole::Edge, "edge-1")?,
@@ -428,12 +435,24 @@ stream = "newAndOldImages"
     auth_cfg_after.network.allow_insecure_loopback = true;
     auth_cfg_after.providers.bootstrap_admin_password = Some(password.to_owned().into());
     let authority = auth::Authority::new(platform_after, auth_cfg_after).await?;
-    let table_gw = start_table_gw(agent_addr, gateway_clock.clone()).await?;
+    let table_gw = start_table_gw(gateway_clock.clone()).await?;
+    let mut s3_cfg = S3GatewayConfig::default();
+    s3_cfg.base.bind = bind;
+    s3_cfg.base.metrics_bind = None;
+    s3_cfg.base.bootstrap = Some(transport::BootstrapSettings {
+        controller_seeds: vec![seed.clone()],
+        pki_dir: Some(pki_s3),
+        ..Default::default()
+    });
+    s3_cfg.auth.public_origin = origin.into();
+    s3_cfg.auth.allow_insecure_loopback = true;
+    let s3_gw = S3GatewayNode::start_with_clock(s3_cfg, gateway_clock.clone()).await?;
     let edge = EdgeUnderTest::start(
         EdgeRole::Data,
         pki.tls_slot(PeerRole::Edge, "edge-2")?,
         |up| {
             up.gw_table = UpstreamTarget::new(table_gw.http_addr().to_string(), "localhost");
+            up.gw_s3 = UpstreamTarget::new(s3_gw.s3_addr().to_string(), "localhost");
         },
     )
     .await;
@@ -618,7 +637,109 @@ stream = "newAndOldImages"
     .json()?;
     assert!(beta_check.get("Item").is_none());
 
+    // Assertion 3: client-supplied ownership in CreateTable is ignored; stored owner comes
+    // strictly from the verified SigV4 principal ("beta").
+    const FORGED_TABLE: &str = "beta-forged";
+    let forged_create: Value = dynamo_call(
+        &beta_api,
+        "CreateTable",
+        json!({
+            "TableName": FORGED_TABLE,
+            "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
+            "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
+            "BillingMode": "PAY_PER_REQUEST",
+            "ownership": { "User": { "namespace": "root" } },
+            "Ownership": "root",
+            "TableArn": format!("arn:aws:dynamodb:{REGION}:root:table/{FORGED_TABLE}")
+        }),
+    )
+    .await?
+    .json()?;
+    assert_eq!(
+        forged_create["TableDescription"]["TableArn"],
+        format!("arn:aws:dynamodb:{REGION}:beta:table/{FORGED_TABLE}")
+    );
+    let forged_desc: Value = dynamo_call(
+        &beta_api,
+        "DescribeTable",
+        json!({ "TableName": FORGED_TABLE }),
+    )
+    .await?
+    .json()?;
+    assert_eq!(
+        forged_desc["Table"]["TableArn"],
+        format!("arn:aws:dynamodb:{REGION}:beta:table/{FORGED_TABLE}")
+    );
+    let acme_forged_denied = dynamo_call(
+        &acme_api,
+        "PutItem",
+        json!({
+            "TableName": FORGED_TABLE,
+            "Item": { "pk": { "S": "k-bad" } }
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            acme_forged_denied,
+            Err(PublicApiError::Response {
+                status: http::StatusCode::BAD_REQUEST | http::StatusCode::FORBIDDEN,
+                ..
+            })
+        ),
+        "expected acme PutItem on beta-forged table to be denied, got {acme_forged_denied:?}"
+    );
+
+    // Assertion 4: non-root Auto-RAG target table stores the bucket owner's namespace ("beta").
+    const BETA_RAG_BUCKET: &str = "beta-rag-docs";
+    beta_api
+        .call(
+            ServiceId::S3,
+            http::Request::put(format!("/{BETA_RAG_BUCKET}")).body(Bytes::new())?,
+        )
+        .await?;
+    beta_api
+        .call(
+            ServiceId::S3,
+            http::Request::put(format!("/{BETA_RAG_BUCKET}?gamja-auto-index")).body(
+                Bytes::from(serde_json::to_vec(&json!({
+                    "bucket": BETA_RAG_BUCKET,
+                    "enabled": true
+                }))?),
+            )?,
+        )
+        .await?;
+    let rag_table = contracts::auto_rag::default_bucket_auto_index_table(BETA_RAG_BUCKET)?;
+    let rag_desc: Value = dynamo_call(
+        &beta_api,
+        "DescribeTable",
+        json!({ "TableName": rag_table }),
+    )
+    .await?
+    .json()?;
+    assert_eq!(
+        rag_desc["Table"]["TableArn"],
+        format!("arn:aws:dynamodb:{REGION}:beta:table/{rag_table}")
+    );
+    let acme_rag_denied = dynamo_call(
+        &acme_api,
+        "DescribeTable",
+        json!({ "TableName": rag_table }),
+    )
+    .await;
+    assert!(
+        matches!(
+            acme_rag_denied,
+            Err(PublicApiError::Response {
+                status: http::StatusCode::BAD_REQUEST | http::StatusCode::FORBIDDEN,
+                ..
+            })
+        ),
+        "expected acme DescribeTable on beta Auto-RAG table to be denied, got {acme_rag_denied:?}"
+    );
+
     edge.stop().await;
+    s3_gw.shutdown().await?;
     table_gw.shutdown().await?;
     tokio::task::spawn_blocking(move || -> model::Result<()> {
         agent.shutdown()?;

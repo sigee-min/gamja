@@ -64,10 +64,8 @@ impl UserOpsService {
     ) -> ApiResult<Value> {
         self.authorize_table(auth, &req.name, "create").await?;
         let table_name = req.name.clone();
-        let namespace = auth
-            .authz_principal
-            .as_ref()
-            .map_or_else(|| "root".to_owned(), |p| p.namespace().to_owned());
+        let namespace =
+            crate::shared::auth_gate::resolve_caller_namespace(&self.authority, auth).await?;
         let ctrl = self.controller.clone();
         let view =
             tokio::task::spawn_blocking(move || create_user_table(ctrl.as_ref(), req, &namespace))
