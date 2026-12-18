@@ -1,5 +1,5 @@
 mod ownership;
-use super::{PolicyKeyFilter, UpsertPrecondition, catalog_port::AutoRagCatalogPort};
+use super::{PolicyKeyFilter, UpsertPrecondition};
 use crate::{runtime::microstore_routing::MicroStoreTableRouter, table_runtime::TableRuntime};
 use arc_swap::ArcSwapOption;
 use contracts::{
@@ -17,8 +17,8 @@ use contracts::{
         AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
         CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
         PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        TableGeneration, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
-        TableSpec, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
+        TransactWriteResp, UpdateItemReq, UpdateItemResp,
     },
 };
 use model::{Error, Result};
@@ -69,10 +69,10 @@ impl PolicyMatcherSnapshot {
 ///
 /// Uses a [`Weak`] reference so attaching it to the canonical authority shard's
 /// `AutoRagRuntime` never forms an `Arc` cycle (`MicroStoreTableRouter -> TableRuntime -> AutoRagRuntime`).
-struct WeakRouterTableTarget(Weak<MicroStoreTableRouter>);
+pub(super) struct WeakRouterTableTarget(Weak<MicroStoreTableRouter>);
 
 impl WeakRouterTableTarget {
-    fn router(&self) -> Result<Arc<MicroStoreTableRouter>> {
+    pub(super) fn router(&self) -> Result<Arc<MicroStoreTableRouter>> {
         self.0
             .upgrade()
             .ok_or_else(|| Error::Conflict("table router is shutting down".into()))
@@ -153,90 +153,6 @@ impl AutoRagTableTarget for WeakRouterTableTarget {
     }
 }
 
-impl AutoRagCatalogPort for WeakRouterTableTarget {
-    fn read_bound(&self, policy: &str, name: &TableName) -> Result<transport::RagTableReply> {
-        self.router()?.project_rag(
-            policy,
-            &transport::DescribeTableRequest::by_name(name.as_str()),
-        )
-    }
-    fn create_generation(
-        &self,
-        req: &transport::CreateBoundRagGeneration,
-    ) -> Result<transport::RagTableReply> {
-        let router = self.router()?;
-        let reply = router
-            .publication_client()?
-            .create_bound_rag_generation(req)?;
-        router.project_rag(
-            &req.policy_id,
-            &transport::DescribeTableRequest::by_id(reply.schema.id),
-        )
-    }
-    fn drop_generation(&self, policy: &str, generation: u64) -> Result<()> {
-        self.router()?
-            .publication_client()?
-            .drop_bound_rag_generation(&transport::DropBoundRagGeneration {
-                policy_id: policy.into(),
-                generation,
-            })
-    }
-
-    fn get_table_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        self.router()?.get_table_schema_by_name(name)
-    }
-
-    fn get_table_by_id(&self, id: TableId) -> Result<TableSchema> {
-        self.router()?.get_table_schema(id)
-    }
-
-    fn get_table_generation(&self, id: TableId) -> Result<Option<TableGeneration>> {
-        self.router()?.get_table_generation(id)
-    }
-
-    fn create_bound_table(
-        &self,
-        spec: &TableSpec,
-        generation: &TableGeneration,
-        clock: &dyn Fn() -> u64,
-    ) -> Result<TableSchema> {
-        self.router()?
-            .create_table_with_generation(spec, generation, clock)
-    }
-
-    fn create_hidden_generation_table(
-        &self,
-        spec: &TableSpec,
-        generation: &TableGeneration,
-    ) -> Result<TableSchema> {
-        self.router()?
-            .create_hidden_generation_table(spec, generation)
-    }
-
-    fn swap_table_generation(
-        &self,
-        name: &TableName,
-        expected_old_id: TableId,
-        new_id: TableId,
-        clock: &dyn Fn() -> u64,
-    ) -> Result<TableSchema> {
-        self.router()?
-            .swap_table_name_binding(name, expected_old_id, new_id, clock)
-    }
-
-    fn finish_generation_swap(&self, name: &TableName, old: TableId, new: TableId) -> Result<()> {
-        self.router()?.finish_generation_swap(name, old, new)
-    }
-
-    fn delete_table(&self, table_id: TableId) -> Result<()> {
-        self.router()?.delete_table(table_id)
-    }
-
-    fn delete_hidden_generation_table(&self, table_id: TableId) -> Result<()> {
-        self.router()?.delete_hidden_generation_table(table_id)
-    }
-}
-
 /// Typed `:7000` `AutoRagRpcHandler` anchoring all `AutoRagPolicy` metadata in one canonical
 /// replicated authority shard (`MicroStoreTableRouter::metadata_authority_engine`) while routing
 /// chunk indexing through `MicroStoreTableRouter` to `policy.target_table`'s owning shard.
@@ -247,8 +163,7 @@ impl AutoRagCatalogPort for WeakRouterTableTarget {
 pub struct AgentAutoRagRpc {
     pub(super) providers: Arc<contracts::table::PlatformTableClient>,
     table_router: Arc<MicroStoreTableRouter>,
-    table_target: Arc<dyn AutoRagTableTarget>,
-    catalog_port: Arc<dyn AutoRagCatalogPort>,
+    routed_target: Arc<WeakRouterTableTarget>,
     matcher: ArcSwapOption<PolicyMatcherSnapshot>,
     matcher_refreshes: AtomicU64,
     short_circuits: AtomicU64,
@@ -257,18 +172,15 @@ pub struct AgentAutoRagRpc {
 
 impl AgentAutoRagRpc {
     pub fn new(table_router: Arc<MicroStoreTableRouter>) -> Self {
-        let weak = Arc::new(WeakRouterTableTarget(Arc::downgrade(&table_router)));
-        let table_target: Arc<dyn AutoRagTableTarget> = weak.clone();
+        let routed_target = Arc::new(WeakRouterTableTarget(Arc::downgrade(&table_router)));
         let providers = Arc::new(contracts::table::PlatformTableClient::new(
-            weak.clone(),
-            weak.clone(),
+            routed_target.clone(),
+            routed_target.clone(),
         ));
-        let catalog_port: Arc<dyn AutoRagCatalogPort> = weak;
         Self {
             providers,
             table_router,
-            table_target,
-            catalog_port,
+            routed_target,
             matcher: ArcSwapOption::empty(),
             matcher_refreshes: AtomicU64::new(0),
             short_circuits: AtomicU64::new(0),
@@ -296,14 +208,7 @@ impl AgentAutoRagRpc {
     pub(crate) fn authority_engine(&self) -> Result<Arc<TableRuntime>> {
         let rt = self.table_router.metadata_authority_engine()?;
         rt.auto_rag().providers.store(self.providers.clone());
-        if !rt.auto_rag().has_table_target() {
-            rt.auto_rag()
-                .attach_table_target(Arc::clone(&self.table_target));
-        }
-        if !rt.auto_rag().has_catalog_port() {
-            rt.auto_rag()
-                .attach_catalog_port(Arc::clone(&self.catalog_port));
-        }
+        rt.auto_rag().attach_routed_target(&self.routed_target);
         // Reject an incompatible catalog before RPCs can create a target or publish a policy.
         self.load_or_refresh_matcher(&rt)?;
         Ok(rt)
@@ -311,7 +216,7 @@ impl AgentAutoRagRpc {
 
     fn validate_policy_target(&self, policy: &AutoRagPolicy) -> Result<()> {
         let name = TableName::parse(&policy.target_table)?;
-        self.table_target.get_table_schema_by_name(&name)?;
+        self.routed_target.get_table_schema_by_name(&name)?;
         Ok(())
     }
 

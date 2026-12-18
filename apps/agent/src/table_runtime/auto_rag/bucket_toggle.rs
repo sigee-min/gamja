@@ -3,7 +3,7 @@
 //! policy conflict enforcement, and generation `n -> n+1` lifecycle initiation.
 
 use super::{
-    bucket_policy::build_toggle_policy, catalog_port::AutoRagCatalogPort, runtime::AutoRagRuntime,
+    bucket_policy::build_toggle_policy, catalog_port::AutoRagCatalog, runtime::AutoRagRuntime,
 };
 use contracts::{
     auto_rag::{
@@ -661,7 +661,7 @@ impl AutoRagRuntime {
             }
             if existing.is_some() {
                 match catalog.get_table_by_id(job.active_table_id) {
-                    Ok(_) => validate_bucket_table_binding(catalog.as_ref(), job)?,
+                    Ok(_) => validate_bucket_table_binding(&catalog, job)?,
                     Err(Error::NotFound) => {}
                     Err(err) => return Err(err),
                 }
@@ -741,7 +741,7 @@ impl AutoRagRuntime {
 }
 
 fn validate_bucket_table_binding(
-    catalog: &dyn AutoRagCatalogPort,
+    catalog: &AutoRagCatalog<'_>,
     job: &BucketAutoIndexJobRecord,
 ) -> Result<()> {
     let name = TableName::parse(&job.target_table)?;

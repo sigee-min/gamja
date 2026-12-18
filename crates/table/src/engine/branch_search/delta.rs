@@ -4,8 +4,7 @@
 use super::{BranchSearchBudget, BranchSearchTooLarge};
 use crate::{
     engine::{
-        branch_view::TableBranchViewExt,
-        codec::row_is_expired,
+        codec::{decode_row_from_snapshot, row_is_expired},
         hybrid::{
             cache::resolve_doc_id_from_snap,
             codec::{SparseDocRecord, extract_payload_attrs},
@@ -412,7 +411,7 @@ impl BranchDelta {
                     check_budget(shadowed.len().saturating_add(1), req.budget)?;
                     let item = val_opt
                         .filter(|raw| !row_is_expired(raw))
-                        .map(|raw| req.view.decode_row(req.snap, req.slab, raw))
+                        .map(|raw| decode_row_from_snapshot(req.snap, req.slab, raw))
                         .transpose()?;
                     record_shadowed_row(&mut shadowed, &mut live_rows, key, item);
                 }
@@ -848,14 +847,14 @@ fn check_budget(exact_rows: usize, budget: BranchSearchBudget) -> Result<()> {
 fn read_hist_preimage(
     snap: &Snapshot,
     slab: &dyn SlabPort,
-    view: &View,
+    _view: &View,
     raw_user_key: &[u8],
     write_gen: u64,
 ) -> Result<Option<Item>> {
     let hist_key = branch_hist_key(raw_user_key, write_gen)?;
     snap.get_with(&hist_key, |raw| match decode_overlay_value(raw)? {
         OverlayEntry::Live(raw_val) if !row_is_expired(raw_val) => {
-            Ok(Some(view.decode_row(snap, slab, raw_val)?))
+            Ok(Some(decode_row_from_snapshot(snap, slab, raw_val)?))
         }
         _ => Ok(None),
     })?

@@ -20,7 +20,6 @@ mod runtime;
 
 pub use backfill::DEFAULT_BACKFILL_PAGE_LIMIT;
 pub use bucket_policy::PolicyKeyFilter;
-pub use catalog_port::AutoRagCatalogPort;
 pub use generation::AutoRagBranchReader;
 pub(crate) use generation::BranchGeneration;
 pub use reader::{AutoRagListedObject, AutoRagObjectReader, CatalogAutoRagObjectReader};

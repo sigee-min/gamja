@@ -1,10 +1,7 @@
 //! Platform ownership fencing and cross-group 2PC resolution.
 //! A platform caller submits one authorized request to the first key's
 //! primary. Only agents resolve and contact the other participants.
-use super::{
-    MicroStoreTableRouter,
-    table_batch::{MicroStoreTx2pcResolver, resolve_tx_actions},
-};
+use super::{MicroStoreTableRouter, table_batch::resolve_tx_actions};
 use contracts::table::{decision::*, *};
 use model::{Error, Result};
 use std::{
@@ -200,13 +197,13 @@ impl DecisionPort for PlatformTx<'_> {
             && let Some(pause) = self.0.decision_routes.after_prepare.get()
         {
             let lose_reply = pause(reservation);
-            let reply = MicroStoreTx2pcResolver(self.0).decision(request)?;
+            let reply = self.0.decision(request)?;
             if lose_reply {
                 return Err(Error::outcome_unknown("test: lost decision reply"));
             }
             return Ok(reply);
         }
-        MicroStoreTx2pcResolver(self.0).decision(request)
+        self.0.decision(request)
     }
 }
 
@@ -216,7 +213,7 @@ impl Tx2pcResolver for PlatformTx<'_> {
         req: &TransactWriteReq,
     ) -> std::result::Result<Vec<ResolvedTxAction>, Tx2pcError> {
         if !self.0.config.enrolled {
-            return MicroStoreTx2pcResolver(self.0).resolve_actions(req);
+            return self.0.resolve_actions(req);
         }
         let mut tables = BTreeMap::new();
         let mut ports = BTreeMap::new();

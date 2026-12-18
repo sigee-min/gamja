@@ -3,8 +3,7 @@
 use crate::{
     engine::{
         TableEngine,
-        branch_view::TableBranchViewExt,
-        codec::row_is_expired,
+        codec::{decode_row_from_snapshot, row_is_expired},
         projection::{
             GsiCandidate, GsiOwner, GsiPage, current_gsi_projection, enforce_split_range_snapshot,
         },
@@ -118,7 +117,9 @@ impl TableEngine {
                     let raw = view.get_key(&snap, &keys::row_key(req.table, key)?)?;
                     rows.push(
                         raw.filter(|raw| !row_is_expired(raw))
-                            .map(|raw| view.decode_row(&snap, self.slab_port().as_ref(), &raw))
+                            .map(|raw| {
+                                decode_row_from_snapshot(&snap, self.slab_port().as_ref(), &raw)
+                            })
                             .transpose()?,
                     );
                 }
@@ -353,7 +354,7 @@ impl Merge<'_> {
     }
 }
 
-pub(super) fn scan(
+pub(in crate::engine) fn scan(
     engine: &TableEngine,
     selector: &BranchSelector,
     req: &QueryReq,

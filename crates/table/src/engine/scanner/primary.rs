@@ -4,9 +4,9 @@
 use super::{PageCollector, PreparedQuery, PreparedScan, pk_segment, primary_sk_bounds};
 use crate::{
     engine::{
+        branch_view::ReadView,
         codec::{decode_row_from_snapshot_with_limit, parse_pk_ord_from_row_key, row_is_expired},
         projection::validate_key_against_schema,
-        store_io::scan_snapshot_range,
     },
     keys,
 };
@@ -36,6 +36,7 @@ pub(crate) fn primary_query_start_after(
 
 pub(super) fn execute_primary_query(
     snap: &Snapshot,
+    view: &ReadView,
     slab: &dyn contracts::slab::SlabPort,
     req: &QueryReq,
     prepared: &PreparedQuery<'_>,
@@ -51,7 +52,7 @@ pub(super) fn execute_primary_query(
     let max_item_bytes = prepared.schema.max_item_bytes();
     let mut page = PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
 
-    scan_snapshot_range(
+    view.scan_range(
         snap,
         &range_start,
         range_end.as_deref(),
@@ -76,6 +77,7 @@ pub(super) fn execute_primary_query(
 
 pub(super) fn execute_base_scan(
     snap: &Snapshot,
+    view: &ReadView,
     slab: &dyn contracts::slab::SlabPort,
     req: &ScanReq,
     prepared: &PreparedScan<'_>,
@@ -85,7 +87,7 @@ pub(super) fn execute_base_scan(
     let max_item_bytes = prepared.schema.max_item_bytes();
     let mut page = PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
 
-    scan_snapshot_range(
+    view.scan_range(
         snap,
         &row_pfx,
         row_end.as_deref(),

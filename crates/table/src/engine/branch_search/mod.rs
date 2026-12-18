@@ -16,10 +16,8 @@ pub use sparse::BranchBm25Stats;
 use self::delta::{BranchDelta, DeltaCollectReq, DeltaScanPrefix};
 use crate::{
     engine::{
-        TableEngine,
-        branch_view::{is_main_latest_context, selector_from_context},
-        hybrid_search::fusion::hydrate_main_row_optional,
-        vector_search::cmp_table_key,
+        TableEngine, branch_view::non_main_selector,
+        hybrid_search::fusion::hydrate_main_row_optional, vector_search::cmp_table_key,
     },
     keys,
 };
@@ -89,17 +87,13 @@ thread_local! {
     pub(in crate::engine) static DELTA_ITEM_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn non_main_branch_selector(ctx: Option<&TableBranchContext>) -> Option<BranchSelector> {
-    (!is_main_latest_context(ctx)).then(|| ctx.map(selector_from_context).unwrap_or_default())
-}
-
 impl TableEngine {
     pub fn vector_query_branch(
         &self,
         req: &VectorQueryReq,
         ctx: Option<&TableBranchContext>,
     ) -> Result<VectorQueryResp> {
-        self.vector_query_selector(req, non_main_branch_selector(ctx).as_ref())
+        self.vector_query_selector(req, non_main_selector(ctx).as_ref())
     }
 
     pub fn vector_query_selector(
@@ -128,7 +122,7 @@ impl TableEngine {
         req: &HybridQueryReq,
         ctx: Option<&TableBranchContext>,
     ) -> Result<HybridQueryResp> {
-        self.hybrid_query_selector(req, non_main_branch_selector(ctx).as_ref())
+        self.hybrid_query_selector(req, non_main_selector(ctx).as_ref())
     }
 
     pub fn hybrid_query_selector(
@@ -157,7 +151,7 @@ impl TableEngine {
         req: &MultiVectorQueryReq,
         ctx: Option<&TableBranchContext>,
     ) -> Result<MultiVectorQueryResp> {
-        self.multi_vector_query_selector(req, non_main_branch_selector(ctx).as_ref())
+        self.multi_vector_query_selector(req, non_main_selector(ctx).as_ref())
     }
 
     pub fn multi_vector_query_selector(

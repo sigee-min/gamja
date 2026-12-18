@@ -5,7 +5,7 @@ mod service;
 pub use service::Owners;
 mod tables;
 use super::*;
-use crate::runtime::microstore_routing::{MicroStoreTx2pcResolver, PlatformTx};
+use crate::runtime::microstore_routing::PlatformTx;
 use contracts::table::{
     AttributeValue, GetItemReq, TableName, TransactWriteAction as Action,
     decision::{
@@ -597,7 +597,7 @@ impl Publications {
         );
         if let Some(p) = voted {
             let evidence = p
-                .projection_evidence(&MicroStoreTx2pcResolver(&self.0.router))
+                .projection_evidence(self.0.router.as_ref())
                 .map_err(storage)?;
             let outcome = evidence
                 .decision
@@ -650,14 +650,14 @@ impl Publications {
     /// Missing, unavailable, unmatched and undecided evidence all keep the
     /// reservation fenced. Projection receives only an authoritative outcome.
     pub fn resolve(&self, p: &Preparation) -> Result<Outcome> {
-        p.evidence(&MicroStoreTx2pcResolver(&self.0.router))
+        p.evidence(self.0.router.as_ref())
             .map_err(storage)?
             .decision
             .ok_or_else(|| storage("publication decision unknown"))
     }
 
     pub(crate) fn projection(&self, p: &Preparation) -> Result<Outcome> {
-        p.projection_evidence(&MicroStoreTx2pcResolver(&self.0.router))
+        p.projection_evidence(self.0.router.as_ref())
             .map_err(storage)?
             .decision
             .ok_or_else(|| storage("publication decision unknown"))
@@ -710,7 +710,7 @@ impl Publications {
         let Some(descriptor) = receipt.descriptor.take() else {
             return Ok(false);
         };
-        let authority = MicroStoreTx2pcResolver(&self.0.router);
+        let authority = &self.0.router;
         let DecisionReply::Record(record) = authority
             .decision(&DecisionRequest::Lookup(receipt.decision))
             .map_err(storage)?

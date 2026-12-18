@@ -4,10 +4,9 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         branch_view::{
-            BranchTransition, TableBranchViewExt, apply_branch_transition, is_main_latest_context,
-            require_writable_branch, selector_from_context,
+            BranchTransition, apply_branch_transition, non_main_selector, require_writable_branch,
         },
-        codec::row_is_expired,
+        codec::{decode_row_from_snapshot, row_is_expired},
         pipeline::{PreparedDelete, PreparedPut, PreparedUpdate, check_condition},
         projection::{GsiOwner, enforce_split_range_snapshot},
         write_tx::{StagedValue, TableWriteTx},
@@ -16,7 +15,7 @@ use crate::{
     keys,
 };
 use branch::{
-    ChangePage, ChangeScanStats, DEFAULT_PRUNE_BATCH, PruneOwner, View, is_main_latest_selector,
+    ChangePage, ChangeScanStats, DEFAULT_PRUNE_BATCH, PruneOwner, View,
     keys::{
         HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, HistoryChangeKind, OVERLAY_TOMBSTONE, TS,
         branch_hist_pair_keys, branch_ts_key, encode_live_value, lock_overlay,
@@ -468,7 +467,7 @@ impl TableEngine {
                 let raw = view.get_key(snap, &r_key)?;
                 let old_item = raw
                     .as_ref()
-                    .map(|raw| view.decode_row(snap, tx.slab_port(), raw))
+                    .map(|raw| decode_row_from_snapshot(snap, tx.slab_port(), raw))
                     .transpose()?;
                 let logical_old = old_item
                     .as_ref()
@@ -498,31 +497,17 @@ impl TableEngine {
         req: &PutItemReq,
         ctx: Option<&TableBranchContext>,
     ) -> Result<PutItemResp> {
-        if is_main_latest_context(ctx) {
+        let Some(sel) = non_main_selector(ctx) else {
             return self.put_item_impl(req);
-        }
-        let sel = ctx.map(selector_from_context).unwrap_or_default();
-        self.put_item_selector(req, Some(&sel))
-    }
-
-    pub fn put_item_selector(
-        &self,
-        req: &PutItemReq,
-        selector: Option<&BranchSelector>,
-    ) -> Result<PutItemResp> {
-        if is_main_latest_selector(selector) {
-            return self.put_item_impl(req);
-        }
-        let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
-        let branch_id = require_writable_branch(sel)?;
+        };
+        let branch_id = require_writable_branch(&sel)?;
         let PreparedPut { schema, key, cond } = self.prepare_put_item(req)?;
-
-        let returned = self.execute_branch_item_write(
+        let attributes = self.execute_branch_item_write(
             BranchItemWrite {
                 schema: &schema,
                 branch_id: &branch_id,
                 key: &key,
-                sel,
+                sel: &sel,
                 cond: cond.as_ref(),
                 cond_check: ConditionCheck::Put,
                 kind: WriteOpKind::PutItem,
@@ -532,9 +517,7 @@ impl TableEngine {
                 compute_put_delete_return(req.return_values, logical_old, Some(&req.item))
             },
         )?;
-        Ok(PutItemResp {
-            attributes: returned,
-        })
+        Ok(PutItemResp { attributes })
     }
 
     pub fn update_item_branch(
@@ -542,35 +525,21 @@ impl TableEngine {
         req: &UpdateItemReq,
         ctx: Option<&TableBranchContext>,
     ) -> Result<UpdateItemResp> {
-        if is_main_latest_context(ctx) {
+        let Some(sel) = non_main_selector(ctx) else {
             return self.update_item_impl(req);
-        }
-        let sel = ctx.map(selector_from_context).unwrap_or_default();
-        self.update_item_selector(req, Some(&sel))
-    }
-
-    pub fn update_item_selector(
-        &self,
-        req: &UpdateItemReq,
-        selector: Option<&BranchSelector>,
-    ) -> Result<UpdateItemResp> {
-        if is_main_latest_selector(selector) {
-            return self.update_item_impl(req);
-        }
-        let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
-        let branch_id = require_writable_branch(sel)?;
+        };
+        let branch_id = require_writable_branch(&sel)?;
         let PreparedUpdate {
             schema,
             compiled_update,
             cond,
         } = self.prepare_update_item(req)?;
-
-        let returned = self.execute_branch_item_write(
+        let attributes = self.execute_branch_item_write(
             BranchItemWrite {
                 schema: &schema,
                 branch_id: &branch_id,
                 key: &req.key,
-                sel,
+                sel: &sel,
                 cond: cond.as_ref(),
                 cond_check: ConditionCheck::Update,
                 kind: WriteOpKind::UpdateItem,
@@ -593,9 +562,7 @@ impl TableEngine {
                 Ok(returned)
             },
         )?;
-        Ok(UpdateItemResp {
-            attributes: returned,
-        })
+        Ok(UpdateItemResp { attributes })
     }
 
     pub fn delete_item_branch(
@@ -603,31 +570,17 @@ impl TableEngine {
         req: &DeleteItemReq,
         ctx: Option<&TableBranchContext>,
     ) -> Result<DeleteItemResp> {
-        if is_main_latest_context(ctx) {
+        let Some(sel) = non_main_selector(ctx) else {
             return self.delete_item_impl(req);
-        }
-        let sel = ctx.map(selector_from_context).unwrap_or_default();
-        self.delete_item_selector(req, Some(&sel))
-    }
-
-    pub fn delete_item_selector(
-        &self,
-        req: &DeleteItemReq,
-        selector: Option<&BranchSelector>,
-    ) -> Result<DeleteItemResp> {
-        if is_main_latest_selector(selector) {
-            return self.delete_item_impl(req);
-        }
-        let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
-        let branch_id = require_writable_branch(sel)?;
+        };
+        let branch_id = require_writable_branch(&sel)?;
         let PreparedDelete { schema, cond } = self.prepare_delete_item(req)?;
-
-        let returned = self.execute_branch_item_write(
+        let attributes = self.execute_branch_item_write(
             BranchItemWrite {
                 schema: &schema,
                 branch_id: &branch_id,
                 key: &req.key,
-                sel,
+                sel: &sel,
                 cond: cond.as_ref(),
                 cond_check: ConditionCheck::Delete,
                 kind: WriteOpKind::DeleteItem,
@@ -639,8 +592,6 @@ impl TableEngine {
                 compute_put_delete_return(req.return_values, logical_old, None)
             },
         )?;
-        Ok(DeleteItemResp {
-            attributes: returned,
-        })
+        Ok(DeleteItemResp { attributes })
     }
 }

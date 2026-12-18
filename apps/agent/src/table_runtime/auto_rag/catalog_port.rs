@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
-//! Dependency-inversion port for table catalog generation operations owned by [`AutoRagRuntime`].
+//! Direct/routed table catalog operations owned by [`AutoRagRuntime`].
 
+use crate::runtime::microstore_routing::MicroStoreTableRouter;
 use contracts::table::{
     EmbeddedTableIdCatalog, TableGeneration, TableId, TableIdAuthorityPort, TableName, TableSchema,
     TableSpec, allocate_table_incarnation,
 };
 use model::{Error, Result};
+use std::sync::Arc;
 use table::engine::TableEngine;
 
 /// Activation evidence for the pending generation named in a durable job.
@@ -28,125 +30,159 @@ impl From<Result<Option<TableGeneration>>> for GenerationActivation {
     }
 }
 
-/// Table catalog operations invoked strictly by the Auto-RAG generation owner.
-pub trait AutoRagCatalogPort: Send + Sync {
-    fn read_bound(&self, _policy: &str, _name: &TableName) -> Result<transport::RagTableReply> {
-        Err(Error::Unauthorized)
+/// Unified table catalog dispatch for standalone (`TableEngine`) and routed (`MicroStoreTableRouter`) Auto-RAG.
+pub(super) enum AutoRagCatalog<'a> {
+    Local(&'a TableEngine),
+    Routed(Option<Arc<MicroStoreTableRouter>>),
+}
+
+impl AutoRagCatalog<'_> {
+    fn routed(&self) -> Result<&MicroStoreTableRouter> {
+        match self {
+            Self::Local(_) => Err(Error::Unauthorized),
+            Self::Routed(Some(r)) => Ok(r.as_ref()),
+            Self::Routed(None) => Err(Error::Conflict("table router is shutting down".into())),
+        }
     }
-    fn create_generation(
+
+    fn dispatch<T>(
         &self,
-        _req: &transport::CreateBoundRagGeneration,
+        local: impl FnOnce(&TableEngine) -> Result<T>,
+        routed: impl FnOnce(&MicroStoreTableRouter) -> Result<T>,
+    ) -> Result<T> {
+        match self {
+            Self::Local(e) => local(e),
+            Self::Routed(_) => routed(self.routed()?),
+        }
+    }
+
+    fn allocate_local_schema(engine: &TableEngine, spec: &TableSpec) -> Result<TableSchema> {
+        let id = EmbeddedTableIdCatalog.user_table_id(engine)?;
+        let mut schema = spec.clone().into_schema(id);
+        if schema.incarnation == 0 {
+            schema.incarnation = allocate_table_incarnation();
+        }
+        Ok(schema)
+    }
+
+    pub(super) fn read_bound(
+        &self,
+        policy: &str,
+        name: &TableName,
     ) -> Result<transport::RagTableReply> {
-        Err(Error::Unauthorized)
+        self.routed()?.project_rag(
+            policy,
+            &transport::DescribeTableRequest::by_name(name.as_str()),
+        )
     }
-    fn drop_generation(&self, _policy: &str, _generation: u64) -> Result<()> {
-        Err(Error::Unauthorized)
+
+    pub(super) fn create_generation(
+        &self,
+        req: &transport::CreateBoundRagGeneration,
+    ) -> Result<transport::RagTableReply> {
+        let r = self.routed()?;
+        let reply = r.publication_client()?.create_bound_rag_generation(req)?;
+        r.project_rag(
+            &req.policy_id,
+            &transport::DescribeTableRequest::by_id(reply.schema.id),
+        )
     }
 
-    fn get_table_by_name(&self, name: &TableName) -> Result<TableSchema>;
+    pub(super) fn drop_generation(&self, policy: &str, generation: u64) -> Result<()> {
+        self.routed()?
+            .publication_client()?
+            .drop_bound_rag_generation(&transport::DropBoundRagGeneration {
+                policy_id: policy.into(),
+                generation,
+            })
+    }
 
-    fn get_table_by_id(&self, id: TableId) -> Result<TableSchema>;
+    pub(super) fn get_table_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        self.dispatch(
+            |e| e.get_table_schema_by_name(name).map(|s| (*s).clone()),
+            |r| r.get_table_schema_by_name(name),
+        )
+    }
 
-    fn get_table_generation(&self, id: TableId) -> Result<Option<TableGeneration>>;
+    pub(super) fn get_table_by_id(&self, id: TableId) -> Result<TableSchema> {
+        self.dispatch(
+            |e| e.get_table_schema(id).map(|s| (*s).clone()),
+            |r| r.get_table_schema(id),
+        )
+    }
 
-    /// Distinguish a confirmed pre-swap record from unavailable activation metadata.
-    fn read_generation_activation(&self, id: TableId) -> GenerationActivation {
+    pub(super) fn get_table_generation(&self, id: TableId) -> Result<Option<TableGeneration>> {
+        self.dispatch(
+            |e| e.get_table_generation(id),
+            |r| r.get_table_generation(id),
+        )
+    }
+
+    pub(super) fn read_generation_activation(&self, id: TableId) -> GenerationActivation {
         self.get_table_generation(id).into()
     }
 
-    fn create_bound_table(
+    pub(super) fn create_bound_table(
         &self,
         spec: &TableSpec,
         generation: &TableGeneration,
         clock: &dyn Fn() -> u64,
-    ) -> Result<TableSchema>;
+    ) -> Result<TableSchema> {
+        self.dispatch(
+            |e| {
+                let schema = Self::allocate_local_schema(e, spec)?;
+                e.create_table_with_generation(&schema, generation, clock)?;
+                Ok(schema)
+            },
+            |r| r.create_table_with_generation(spec, generation, clock),
+        )
+    }
 
-    fn create_hidden_generation_table(
+    pub(super) fn create_hidden_generation_table(
         &self,
         spec: &TableSpec,
         generation: &TableGeneration,
-    ) -> Result<TableSchema>;
+    ) -> Result<TableSchema> {
+        self.dispatch(
+            |e| {
+                let schema = Self::allocate_local_schema(e, spec)?;
+                e.create_hidden_generation_table(&schema, generation)?;
+                Ok(schema)
+            },
+            |r| r.create_hidden_generation_table(spec, generation),
+        )
+    }
 
-    fn swap_table_generation(
+    pub(super) fn swap_table_generation(
         &self,
         name: &TableName,
         expected_old_id: TableId,
         new_id: TableId,
         clock: &dyn Fn() -> u64,
-    ) -> Result<TableSchema>;
+    ) -> Result<TableSchema> {
+        self.dispatch(
+            |e| e.swap_table_name_binding(name, expected_old_id, new_id, clock),
+            |r| r.swap_table_name_binding(name, expected_old_id, new_id, clock),
+        )
+    }
 
-    /// Complete any source-shard unbind after a committed destination binding.
-    fn finish_generation_swap(
+    pub(super) fn finish_generation_swap(
         &self,
-        _name: &TableName,
-        _old: TableId,
-        _new: TableId,
+        name: &TableName,
+        old: TableId,
+        new: TableId,
     ) -> Result<()> {
-        Ok(())
+        self.dispatch(|_| Ok(()), |r| r.finish_generation_swap(name, old, new))
     }
 
-    fn delete_table(&self, table_id: TableId) -> Result<()>;
-
-    fn delete_hidden_generation_table(&self, table_id: TableId) -> Result<()>;
-}
-
-impl AutoRagCatalogPort for TableEngine {
-    fn get_table_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        self.get_table_schema_by_name(name).map(|s| (*s).clone())
+    pub(super) fn delete_table(&self, table_id: TableId) -> Result<()> {
+        self.dispatch(|e| e.delete_table(table_id), |r| r.delete_table(table_id))
     }
 
-    fn get_table_by_id(&self, id: TableId) -> Result<TableSchema> {
-        self.get_table_schema(id).map(|s| (*s).clone())
-    }
-
-    fn get_table_generation(&self, id: TableId) -> Result<Option<TableGeneration>> {
-        TableEngine::get_table_generation(self, id)
-    }
-
-    fn create_bound_table(
-        &self,
-        spec: &TableSpec,
-        generation: &TableGeneration,
-        clock: &dyn Fn() -> u64,
-    ) -> Result<TableSchema> {
-        let id = EmbeddedTableIdCatalog.user_table_id(self)?;
-        let mut schema = spec.clone().into_schema(id);
-        if schema.incarnation == 0 {
-            schema.incarnation = allocate_table_incarnation();
-        }
-        self.create_table_with_generation(&schema, generation, clock)?;
-        Ok(schema)
-    }
-
-    fn create_hidden_generation_table(
-        &self,
-        spec: &TableSpec,
-        generation: &TableGeneration,
-    ) -> Result<TableSchema> {
-        let id = EmbeddedTableIdCatalog.user_table_id(self)?;
-        let mut schema = spec.clone().into_schema(id);
-        if schema.incarnation == 0 {
-            schema.incarnation = allocate_table_incarnation();
-        }
-        TableEngine::create_hidden_generation_table(self, &schema, generation)?;
-        Ok(schema)
-    }
-
-    fn swap_table_generation(
-        &self,
-        name: &TableName,
-        expected_old_id: TableId,
-        new_id: TableId,
-        clock: &dyn Fn() -> u64,
-    ) -> Result<TableSchema> {
-        self.swap_table_name_binding(name, expected_old_id, new_id, clock)
-    }
-
-    fn delete_table(&self, table_id: TableId) -> Result<()> {
-        TableEngine::delete_table(self, table_id)
-    }
-
-    fn delete_hidden_generation_table(&self, table_id: TableId) -> Result<()> {
-        TableEngine::delete_hidden_generation_table(self, table_id)
+    pub(super) fn delete_hidden_generation_table(&self, table_id: TableId) -> Result<()> {
+        self.dispatch(
+            |e| e.delete_hidden_generation_table(table_id),
+            |r| r.delete_hidden_generation_table(table_id),
+        )
     }
 }
