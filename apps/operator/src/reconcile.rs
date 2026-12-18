@@ -5,7 +5,7 @@ use crate::{
     secret_resolver::{Checkpoint, Failure, Resolver, Version},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::{Stream, StreamExt, stream};
+use futures_util::{FutureExt, Stream, StreamExt, stream};
 use http::{Request, StatusCode};
 use k8s_openapi::{
     ByteString,
@@ -18,17 +18,25 @@ use kube::{
     api::{DeleteParams, DynamicObject, Patch, PatchParams, PostParams},
     core::{ApiResource, GroupVersionKind, PartialObjectMeta},
 };
-use kube_runtime::{reflector::ObjectRef, watcher};
+use kube_runtime::{
+    Config, Controller, Predicate, WatchStreamExt,
+    controller::Action,
+    predicates,
+    reflector::{self, ObjectRef, store::Writer},
+    watcher::{self, Event as WatchEvent},
+};
 use serde_json::{Value, json};
 use stack::{
     deploy::DeployError,
-    engine::{DriverError, EngineError, StateError},
+    engine::{ChangeAction, DriverError, EngineError, StateError},
     spec::SecretRef,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     pin::Pin,
     sync::Arc,
+    time::Duration,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -220,6 +228,16 @@ pub fn deploy_error(err: DeployError) -> ReconcileError {
     }
 }
 
+pub fn change_action_labels(action: ChangeAction) -> Option<(&'static str, &'static str)> {
+    match action {
+        ChangeAction::Create => Some(("create", "Created")),
+        ChangeAction::Delete => Some(("delete", "Deleted")),
+        ChangeAction::Orphan => Some(("orphan", "Orphaned")),
+        ChangeAction::NoOp => None,
+        _ => Some(("update", "Updated")),
+    }
+}
+
 pub fn is_owned_by_controller(refs: &[OwnerReference], uid: &str) -> bool {
     refs.iter()
         .any(|r| r.uid == uid && r.controller == Some(true))
@@ -305,6 +323,23 @@ impl<'a> CrRun<'a> {
             cluster,
             deleting,
         }))
+    }
+
+    /// Ensure the cleanup finalizer is installed on active CRs and short-circuit deletes
+    /// that never recorded a prior deployment. Returns `Ok(None)` when nothing remains to do.
+    pub async fn prepare_lifecycle(&mut self) -> Result<Option<Value>, &'static str> {
+        if !self.has_finalizer() {
+            if self.deleting {
+                return Ok(None);
+            }
+            self.set_finalizer(true).await?;
+        }
+        let prior = self.obj.data["status"]["deployment"].clone();
+        if self.deleting && prior.is_null() {
+            self.set_finalizer(false).await?;
+            return Ok(None);
+        }
+        Ok(Some(prior))
     }
 
     pub fn has_finalizer(&self) -> bool {
@@ -494,32 +529,72 @@ impl<'a> CrRun<'a> {
         Ok(())
     }
 
+    async fn sync_owned_resource<K, D>(
+        &self,
+        name: &str,
+        data: D,
+        mut base: K,
+        data_field: impl Fn(&mut K) -> &mut Option<D>,
+    ) -> Result<(), &'static str>
+    where
+        K: Resource<Scope = k8s_openapi::NamespaceResourceScope>
+            + Clone
+            + serde::Serialize
+            + serde::de::DeserializeOwned
+            + std::fmt::Debug,
+        K::DynamicType: Default,
+        D: PartialEq,
+    {
+        let api = Api::<K>::namespaced(self.ctx.client.clone(), &self.ns);
+        let owner = self.obj.controller_owner_ref(&self.gvk).ok_or(API)?;
+        let pp = PostParams::default();
+        if let Some(mut obj) = api.get_opt(name).await.map_err(|_| API)? {
+            if !is_owned_by_controller(obj.owner_references(), &self.uid) {
+                return Err(API);
+            }
+            let slot = data_field(&mut obj);
+            if slot.as_ref() != Some(&data) {
+                *slot = Some(data);
+                api.replace(name, &pp, &obj).await.map_err(|_| API)?;
+            }
+        } else {
+            *data_field(&mut base) = Some(data);
+            base.meta_mut().name = Some(name.to_owned());
+            base.meta_mut().owner_references = Some(vec![owner]);
+            api.create(&pp, &base).await.map_err(|_| API)?;
+        }
+        Ok(())
+    }
+
+    async fn delete_owned_resource<K>(&self, name: &str) -> Result<(), &'static str>
+    where
+        K: Resource<Scope = k8s_openapi::NamespaceResourceScope>
+            + Clone
+            + serde::de::DeserializeOwned
+            + std::fmt::Debug,
+        K::DynamicType: Default,
+    {
+        let api = Api::<K>::namespaced(self.ctx.client.clone(), &self.ns);
+        let Some(obj) = api.get_opt(name).await.map_err(|_| API)? else {
+            return Ok(());
+        };
+        if !is_owned_by_controller(obj.owner_references(), &self.uid) {
+            return Ok(());
+        }
+        match api.delete(name, &DeleteParams::default()).await {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(err)) if err.code == 404 => Ok(()),
+            Err(_) => Err(API),
+        }
+    }
+
     pub async fn sync_config_map(
         &self,
         name: &str,
         data: BTreeMap<String, String>,
     ) -> Result<(), &'static str> {
-        let api = Api::<ConfigMap>::namespaced(self.ctx.client.clone(), &self.ns);
-        let owner = self.obj.controller_owner_ref(&self.gvk).ok_or(API)?;
-        let pp = PostParams::default();
-        if let Some(mut cm) = api.get_opt(name).await.map_err(|_| API)? {
-            if !is_owned_by_controller(cm.owner_references(), &self.uid) {
-                return Err(API);
-            }
-            if cm.data.as_ref() != Some(&data) {
-                cm.data = Some(data);
-                api.replace(name, &pp, &cm).await.map_err(|_| API)?;
-            }
-        } else {
-            let mut cm = ConfigMap {
-                data: Some(data),
-                ..Default::default()
-            };
-            cm.metadata.name = Some(name.to_owned());
-            cm.metadata.owner_references = Some(vec![owner]);
-            api.create(&pp, &cm).await.map_err(|_| API)?;
-        }
-        Ok(())
+        self.sync_owned_resource(name, data, ConfigMap::default(), |cm| &mut cm.data)
+            .await
     }
 
     pub async fn sync_secret(
@@ -527,60 +602,21 @@ impl<'a> CrRun<'a> {
         name: &str,
         data: BTreeMap<String, Vec<u8>>,
     ) -> Result<(), &'static str> {
-        let api = Api::<Secret>::namespaced(self.ctx.client.clone(), &self.ns);
-        let owner = self.obj.controller_owner_ref(&self.gvk).ok_or(API)?;
-        let encoded: BTreeMap<String, ByteString> =
-            data.into_iter().map(|(k, v)| (k, ByteString(v))).collect();
-        let pp = PostParams::default();
-        if let Some(mut secret) = api.get_opt(name).await.map_err(|_| API)? {
-            if !is_owned_by_controller(secret.owner_references(), &self.uid) {
-                return Err(API);
-            }
-            if secret.data.as_ref() != Some(&encoded) {
-                secret.data = Some(encoded);
-                api.replace(name, &pp, &secret).await.map_err(|_| API)?;
-            }
-        } else {
-            let mut secret = Secret {
-                data: Some(encoded),
-                type_: Some("Opaque".into()),
-                ..Default::default()
-            };
-            secret.metadata.name = Some(name.to_owned());
-            secret.metadata.owner_references = Some(vec![owner]);
-            api.create(&pp, &secret).await.map_err(|_| API)?;
-        }
-        Ok(())
+        let encoded = data.into_iter().map(|(k, v)| (k, ByteString(v))).collect();
+        let base = Secret {
+            type_: Some("Opaque".into()),
+            ..Default::default()
+        };
+        self.sync_owned_resource(name, encoded, base, |s| &mut s.data)
+            .await
     }
 
     pub async fn delete_owned_config_map(&self, name: &str) -> Result<(), &'static str> {
-        let api = Api::<ConfigMap>::namespaced(self.ctx.client.clone(), &self.ns);
-        let Some(cm) = api.get_opt(name).await.map_err(|_| API)? else {
-            return Ok(());
-        };
-        if !is_owned_by_controller(cm.owner_references(), &self.uid) {
-            return Ok(());
-        }
-        match api.delete(name, &DeleteParams::default()).await {
-            Ok(_) => Ok(()),
-            Err(kube::Error::Api(err)) if err.code == 404 => Ok(()),
-            Err(_) => Err(API),
-        }
+        self.delete_owned_resource::<ConfigMap>(name).await
     }
 
     pub async fn delete_owned_secret(&self, name: &str) -> Result<(), &'static str> {
-        let api = Api::<Secret>::namespaced(self.ctx.client.clone(), &self.ns);
-        let Some(secret) = api.get_opt(name).await.map_err(|_| API)? else {
-            return Ok(());
-        };
-        if !is_owned_by_controller(secret.owner_references(), &self.uid) {
-            return Ok(());
-        }
-        match api.delete(name, &DeleteParams::default()).await {
-            Ok(_) => Ok(()),
-            Err(kube::Error::Api(err)) if err.code == 404 => Ok(()),
-            Err(_) => Err(API),
-        }
+        self.delete_owned_resource::<Secret>(name).await
     }
 }
 
@@ -628,6 +664,16 @@ impl TenantWatchState {
     }
 }
 
+fn controller_owner_name<'a>(
+    refs: &'a [OwnerReference],
+    kind: &str,
+    api_version: &str,
+) -> Option<&'a str> {
+    refs.iter()
+        .find(|r| r.controller == Some(true) && r.kind == kind && r.api_version == api_version)
+        .map(|r| r.name.as_str())
+}
+
 /// Build the per-namespace metadata-only related watch stream for Secrets and ConfigMaps
 /// (never requesting cluster-wide Secret or ConfigMap access).
 pub fn related_watch_stream(
@@ -637,7 +683,6 @@ pub fn related_watch_stream(
     rx: mpsc::UnboundedReceiver<(String, watch::Receiver<()>)>,
     watch_owned_secrets: bool,
 ) -> Pin<Box<dyn Stream<Item = ObjectRef<DynamicObject>> + Send>> {
-    use kube_runtime::WatchStreamExt;
     let gvk = api_resource(kind);
     let api_version = format!("{GROUP}/{VERSION}");
     UnboundedReceiverStream::new(rx)
@@ -663,13 +708,10 @@ pub fn related_watch_stream(
                         names.extend(refs.iter().cloned());
                     }
                     if watch_owned_secrets
-                        && let Some(owner) = o.owner_references().iter().find(|r| {
-                            r.controller == Some(true)
-                                && r.kind == kind
-                                && r.api_version == api_ver_secret
-                        })
+                        && let Some(owner) =
+                            controller_owner_name(o.owner_references(), kind, &api_ver_secret)
                     {
-                        names.insert(owner.name.clone());
+                        names.insert(owner.to_owned());
                     }
                 }
                 let ns = namespace.clone();
@@ -691,14 +733,8 @@ pub fn related_watch_stream(
             .touched_objects()
             .filter_map(move |res| {
                 let owner = res.ok().and_then(|o| {
-                    o.owner_references()
-                        .iter()
-                        .find(|r| {
-                            r.controller == Some(true)
-                                && r.kind == kind
-                                && r.api_version == api_ver_cm
-                        })
-                        .map(|r| ObjectRef::new_with(&r.name, gvk_cm.clone()).within(&ns))
+                    controller_owner_name(o.owner_references(), kind, &api_ver_cm)
+                        .map(|name| ObjectRef::new_with(name, gvk_cm.clone()).within(&ns))
                 });
                 std::future::ready(owner)
             });
@@ -710,4 +746,177 @@ pub fn related_watch_stream(
                 .boxed()
         })
         .boxed()
+}
+
+/// Resource-specific boundary for the shared operator watch pipeline.
+pub(crate) trait WatchedController: Clone + Send + Sync + 'static {
+    const KIND: &'static str;
+    const WATCH_OWNED_SECRETS: bool = false;
+
+    fn extract_stack_spec(obj: &DynamicObject) -> Option<stack::spec::StackSpec>;
+    fn reconcile_watched(
+        &self,
+        ctx: ControllerContext,
+        ns: String,
+        name: String,
+    ) -> impl Future<Output = Result<Option<Duration>, ()>> + Send;
+
+    fn sweep_interval(&self) -> Option<Duration> {
+        None
+    }
+
+    fn sweep_tick(&self, _ctx: &ControllerContext) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+}
+
+struct WatchState<C> {
+    ctx: ControllerContext,
+    controller: C,
+    delays: parking_lot::Mutex<BTreeMap<String, u64>>,
+}
+
+#[async_trait::async_trait]
+impl<C: WatchedController> crate::ControllerSpec for C {
+    fn kind(&self) -> &'static str {
+        C::KIND
+    }
+
+    async fn run(
+        &self,
+        ctx: ControllerContext,
+        shutdown: watch::Receiver<bool>,
+    ) -> model::Result<()> {
+        run_controller_watch(ctx, self.clone(), shutdown).await
+    }
+}
+
+/// Shared primary + per-namespace related watch loop for `GamjaStack` and `GamjaPreview`.
+async fn run_controller_watch<C: WatchedController>(
+    ctx: ControllerContext,
+    controller: C,
+    mut shutdown: watch::Receiver<bool>,
+) -> model::Result<()> {
+    let client = ctx.client.clone();
+    let res = api_resource(C::KIND);
+    let api = Api::<DynamicObject>::all_with(client.clone(), &res);
+    let writer = Writer::new(res.clone());
+    let reader = writer.as_reader();
+    let index = TenantWatchIndex::default();
+    let subscribed = index.clone();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let primary = watcher::watcher(api, Default::default()).inspect(move |event| {
+        let Ok(event) = event else { return };
+        let mut index = subscribed.lock();
+        let obj = match event {
+            WatchEvent::Init => {
+                index.clear();
+                return;
+            }
+            WatchEvent::InitDone => return,
+            WatchEvent::Apply(o) | WatchEvent::InitApply(o) | WatchEvent::Delete(o) => o,
+        };
+        let Some(ns) = obj.namespace() else { return };
+        let remove = matches!(event, WatchEvent::Delete(_));
+        let secrets = if remove {
+            Vec::new()
+        } else if let Some(mut spec) = C::extract_stack_spec(obj)
+            && let Ok(groups) = crate::secret_resolver::grouped(&mut spec)
+        {
+            groups.into_keys().collect()
+        } else {
+            Vec::new()
+        };
+        let tenant = index.entry(ns.clone()).or_default();
+        tenant.update_cr(&obj.name_any(), remove, secrets);
+        if tenant.crs.is_empty() {
+            index.remove(&ns);
+        } else if tenant.stop.is_none() {
+            let (stop, done) = watch::channel(());
+            tenant.stop = Some(stop);
+            let _ = tx.send((ns, done));
+        }
+    });
+    let trigger = reflector::reflector(writer, primary)
+        .applied_objects()
+        .predicate_filter(
+            predicates::generation
+                .combine(predicates::annotations)
+                .combine(|obj: &DynamicObject| {
+                    Some(u64::from(obj.metadata.deletion_timestamp.is_some()))
+                }),
+            Default::default(),
+        );
+    let related = related_watch_stream(client, C::KIND, index, rx, C::WATCH_OWNED_SECRETS);
+    let ctrl = Controller::for_stream_with(trigger, reader, res)
+        .with_config(Config::default().concurrency(ctx.config.max_concurrent_reconciles as u16))
+        .reconcile_on(related);
+    let loop_ctx = ctx.clone();
+    let loop_ctrl = controller.clone();
+    let state = Arc::new(WatchState {
+        ctx,
+        controller,
+        delays: parking_lot::Mutex::default(),
+    });
+    let events = ctrl.run(
+        |obj, state: Arc<WatchState<C>>| {
+            async move {
+                let uid = obj.uid().unwrap_or_default();
+                let ns = obj.namespace().unwrap_or_default();
+                let delay = match state
+                    .controller
+                    .reconcile_watched(state.ctx.clone(), ns, obj.name_any())
+                    .await
+                {
+                    Ok(hint) => {
+                        state.delays.lock().remove(&uid);
+                        let resync = state
+                            .ctx
+                            .config
+                            .jittered_resync_interval(getrandom::u64().unwrap_or_default());
+                        hint.map_or(resync, |h| h.min(resync))
+                    }
+                    Err(()) => {
+                        let mut delays = state.delays.lock();
+                        let d = delays.entry(uid).or_insert(1);
+                        let delay = Duration::from_secs(*d);
+                        *d = (*d * 2).min(300);
+                        delay
+                    }
+                };
+                Ok::<_, std::convert::Infallible>(Action::requeue(delay))
+            }
+            .boxed()
+        },
+        |_, err, _| match *err {},
+        state,
+    );
+
+    let mut sweep_tick = if let Some(interval) = loop_ctrl.sweep_interval() {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick so initial startup lets primary watches settle first.
+        tick.tick().await;
+        Some(tick)
+    } else {
+        None
+    };
+
+    tokio::pin!(events);
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => return Ok(()),
+            _ = async {
+                match sweep_tick.as_mut() {
+                    Some(tick) => { tick.tick().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => loop_ctrl.sweep_tick(&loop_ctx).await,
+            event = events.next() => {
+                if event.is_none() {
+                    return Err(model::Error::backend_message(format!("{} watcher stopped", C::KIND)));
+                }
+            }
+        }
+    }
 }

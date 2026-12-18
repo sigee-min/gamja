@@ -3,7 +3,6 @@
 //! TTL expiry, finalizer cleanup, and leader-only orphan sweep.
 
 mod sweep;
-mod watches;
 
 pub use sweep::{
     DEFAULT_ORPHAN_GRACE_PERIOD, DEFAULT_ORPHAN_SWEEP_INTERVAL, OrphanCandidate, SweepScope,
@@ -14,8 +13,8 @@ use crate::{
     ControllerContext,
     reconcile::{
         API, APPLYING, CrRun, EXPIRED, FOREIGN, INVALID, PLAN, READY, ReconcileError, SECRET,
-        api_resource, build_public_client, deploy_error, fetch_exported_secrets, manager_id,
-        validate_role_arn,
+        WatchedController, build_public_client, change_action_labels, deploy_error,
+        fetch_exported_secrets, manager_id, validate_role_arn,
     },
 };
 use k8s_openapi::jiff::Timestamp;
@@ -24,7 +23,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use stack::{
     deploy::{deploy_branch, destroy_branch},
-    engine::{ApplyOptions, ChangeAction, StackTarget},
+    engine::{ApplyOptions, StackTarget},
     spec::{self, PreviewSpec, Trust},
     target::{BranchName, ResolverOptions},
 };
@@ -65,7 +64,37 @@ impl PreviewController {
         self.orphan_grace = grace;
         self
     }
+}
 
+impl WatchedController for PreviewController {
+    const KIND: &'static str = KIND;
+    const WATCH_OWNED_SECRETS: bool = true;
+
+    fn extract_stack_spec(obj: &kube::api::DynamicObject) -> Option<spec::StackSpec> {
+        serde_json::from_value::<PreviewSpec>(obj.data["spec"].clone())
+            .ok()
+            .map(|s| s.stack)
+    }
+
+    async fn reconcile_watched(
+        &self,
+        ctx: ControllerContext,
+        ns: String,
+        name: String,
+    ) -> Result<Option<Duration>, ()> {
+        self.reconcile(&ctx, &ns, &name).await.map_err(|_| ())
+    }
+
+    fn sweep_interval(&self) -> Option<Duration> {
+        Some(self.sweep_interval)
+    }
+
+    async fn sweep_tick(&self, ctx: &ControllerContext) {
+        let _ = self.sweep_once(ctx).await;
+    }
+}
+
+impl PreviewController {
     /// Always reload before reconciling a watch notification or scheduled retry.
     /// Returns an optional requeue hint (remaining TTL) on success.
     pub async fn reconcile(
@@ -93,17 +122,9 @@ impl PreviewController {
     }
 
     async fn execute(&self, cr: &mut CrRun<'_>) -> Result<Option<Duration>, ReconcileError> {
-        if !cr.has_finalizer() {
-            if cr.deleting {
-                return Ok(None);
-            }
-            cr.set_finalizer(true).await?;
-        }
-        let prior = cr.obj.data["status"]["deployment"].clone();
-        if cr.deleting && prior.is_null() {
-            cr.set_finalizer(false).await?;
+        let Some(prior) = cr.prepare_lifecycle().await? else {
             return Ok(None);
-        }
+        };
         if cr.deleting {
             return self.execute_delete(cr, &prior).await;
         }
@@ -135,11 +156,8 @@ impl PreviewController {
         destroy_branch(&deploy_client, &account, &base, &branch, &manager)
             .await
             .map_err(deploy_error)?;
-        let journal = cr.load_secret_journal()?;
-        cr.cleanup_secrets(&client, journal).await?;
         let output_name = format!("{}-gamja", cr.name);
-        cr.delete_owned_config_map(&output_name).await?;
-        cr.delete_owned_secret(&output_name).await?;
+        cleanup_preview_outputs(cr, &client, &output_name).await?;
         cr.emit_event("Destroyed", "Preview destroyed", false).await;
         cr.set_finalizer(false).await?;
         Ok(None)
@@ -252,10 +270,7 @@ impl PreviewController {
             )
             .await
             .map_err(deploy_error)?;
-            let journal = cr.load_secret_journal()?;
-            cr.cleanup_secrets(&client, journal).await?;
-            cr.delete_owned_config_map(&output_name).await?;
-            cr.delete_owned_secret(&output_name).await?;
+            cleanup_preview_outputs(cr, &client, &output_name).await?;
             cr.save_status(json!({
                 "branch": validated.branch.as_str(),
                 "expiresAt": expires_at_str,
@@ -306,15 +321,10 @@ impl PreviewController {
 
         let mut counts = json!({"total": 0, "create": 0, "update": 0, "delete": 0, "orphan": 0});
         for change in &report.apply.applied {
-            let (count_key, event_reason) = match change.action {
-                ChangeAction::Create => ("create", "Created"),
-                ChangeAction::Delete => ("delete", "Deleted"),
-                ChangeAction::Orphan => ("orphan", "Orphaned"),
-                ChangeAction::NoOp => continue,
-                _ => ("update", "Updated"),
-            };
-            counts[count_key] = json!(counts[count_key].as_u64().unwrap_or_default() + 1);
-            cr.emit_event(event_reason, event_reason, false).await;
+            if let Some((count_key, event_reason)) = change_action_labels(change.action) {
+                counts[count_key] = json!(counts[count_key].as_u64().unwrap_or_default() + 1);
+                cr.emit_event(event_reason, event_reason, false).await;
+            }
         }
         let (_, branch_record, _) = registry.get(&branch_target).await.map_err(|_| PLAN)?;
         counts["total"] = json!(branch_record.inventory().len());
@@ -349,6 +359,17 @@ impl PreviewController {
         let remaining_ms = expires_at_ms.saturating_sub(self.clock.now_ms());
         Ok(Some(Duration::from_millis(remaining_ms.max(1))))
     }
+}
+
+async fn cleanup_preview_outputs(
+    cr: &CrRun<'_>,
+    client: &transport::public_client::PublicClient,
+    output_name: &str,
+) -> Result<(), &'static str> {
+    let journal = cr.load_secret_journal()?;
+    cr.cleanup_secrets(client, journal).await?;
+    cr.delete_owned_config_map(output_name).await?;
+    cr.delete_owned_secret(output_name).await
 }
 
 fn resolve_created_at_ms(cr: &CrRun<'_>, prior: &Value, clock: &dyn Clock) -> u64 {

@@ -3,110 +3,47 @@ use super::{
     Arc, Bytes, Duration, Full, HttpClient, HttpClientConfig, HttpServerConfig, IdVaultService,
     NamespaceCredentials, Response, Result, StatusCode, json, now_secs, serve_api_http, watch,
 };
+use crate::support::{
+    TestAgent, execute_sqs_gateway_op, open_readonly_gateway, static_credentials_provider,
+};
 use auth::sigv4::{SigV4Request, SigV4Signer};
 use contracts::{
-    authz::Arn,
     headers,
-    iam_actions::sqs as actions,
     sqs::{GetQueueAttributesReq, GetQueueUrlReq, SqsPort},
-    stack_rpc::mutation::Effect,
-};
-use gamja_agent::{AgentConfig, AgentNode};
-use gateway_kit::{
-    http::test_support::ClusterTestPki,
-    sigv4::{GatewaySigV4Authorizer, QuarantineMode, SigV4AuthzInput},
 };
 use http_body_util::BodyExt;
 use model::time::Clock;
 use pki::PeerRole;
 use stack::engine::*;
 use transport::{
-    AgentEndpoint, AgentPool, AgentPoolConfig,
-    bootstrap::write_pki_files_atomic,
-    public_client::{
-        PublicClient,
-        credentials::{CredentialError, CredentialProvider, Credentials},
-    },
+    AgentPool,
+    public_client::{PublicClient, credentials::CredentialProvider},
 };
 
 const REGION: &str = "us-east-1";
 const ROLE: &str = "arn:gamja:iam::acme:role/TenantARole";
 
 pub(super) struct Agent {
-    clock: Arc<super::ManualClock>,
-    _dir: tempfile::TempDir,
-    config: AgentConfig,
-    pub(super) node: AgentNode,
+    pub(super) inner: TestAgent,
     pub(super) vault: AgentPool,
     queues: AgentPool,
 }
 
 impl Agent {
     pub(super) fn start() -> Result<Self> {
-        let dir = tempfile::tempdir()?;
-        let img = dir.path().join("stack.img");
-        drop(pool::Pool::create_image(
-            &img,
-            256 << 20,
-            volume::Limits::default(),
-        )?);
-        let pki = ClusterTestPki::new();
-        let ca = pki.ca_pem().as_bytes();
-        let tls = dir.path().join("tls");
-        let (cert, key) = pki.leaf_bytes(PeerRole::Agent, "stack-agent");
-        write_pki_files_atomic(&tls, ca, &cert, &key)?;
-        let mut config = AgentConfig::from_env_with(|k| match k {
-            "GAMJA_NODE_ID" => Some("stack-agent".into()),
-            "GAMJA_DEVICES" => Some(img.to_str().expect("path").into()),
-            "GAMJA_AGENT_BIND" => Some("127.0.0.1:0".into()),
-            "GAMJA_METRICS_BIND" => Some("off".into()),
-            "GAMJA_TLS_DIR" => Some(tls.to_str().expect("path").into()),
-            _ => None,
-        })?;
-        let clock = super::ManualClock::arc(now_secs() * 1000);
-        let node = AgentNode::start_with_clock(config.clone(), clock.clone())?;
-        config.network.rpc_bind = node.rpc_addr();
-        let peer = |role| {
-            let (cert, key) = pki.leaf_bytes(role, "client");
-            AgentPool::direct(
-                AgentEndpoint::direct(node.rpc_addr()),
-                AgentPoolConfig::mtls(ca, &cert, &key)?,
-            )
-        };
+        let inner = TestAgent::start("stack-agent", 256 << 20, now_secs() * 1000)?;
+        let vault = inner.peer(PeerRole::IdVault)?;
+        let queues = inner.peer(PeerRole::GatewaySqs)?;
         Ok(Self {
-            clock,
-            vault: peer(PeerRole::IdVault)?,
-            queues: peer(PeerRole::GatewaySqs)?,
-            _dir: dir,
-            config,
-            node,
+            inner,
+            vault,
+            queues,
         })
     }
 }
 
-struct Local(Credentials);
-#[async_trait::async_trait]
-impl CredentialProvider for Local {
-    async fn credentials(&self) -> std::result::Result<Credentials, CredentialError> {
-        Ok(self.0.clone())
-    }
-}
 async fn local(svc: &IdVaultService, name: &str) -> Result<Arc<dyn CredentialProvider>> {
-    let key = svc
-        .authority
-        .create_static_key_as_root(auth::static_key::CreateStaticKeyRequest {
-            name: name.into(),
-            namespace: Some("acme".into()),
-            role_arn: Some(ROLE.into()),
-            ..Default::default()
-        })
-        .await?;
-    Ok(Arc::new(Local(Credentials {
-        access_key_id: key.access_key,
-        secret_access_key: key.secret_access_key,
-        session_token: None,
-        expires_at: None,
-    })))
+    static_credentials_provider(svc, name, "acme", ROLE).await
 }
 
 struct Fence(StackTarget, Lease);
@@ -123,96 +60,20 @@ impl MutationFence for Fence {
     }
 }
 
-async fn queue(gateway: &GatewaySigV4Authorizer, req: SigV4Request<'_>) -> Result<Vec<u8>> {
-    let body: serde_json::Value = serde_json::from_slice(req.body).expect("json");
-    let url = body["QueueUrl"].as_str().unwrap_or_default();
-    let parsed = contracts::sqs::parse_queue_url_parts(url, "root").ok();
-    let name = body["QueueName"]
-        .as_str()
-        .or_else(|| {
-            parsed
-                .as_ref()
-                .filter(|(ns, _)| ns == "acme")
-                .map(|(_, n)| n.as_str())
-        })
-        .ok_or(model::Error::Unauthorized)?;
-    assert!(matches!(name, "local" | "operator" | "work" | "keep"));
-    let op = req.headers[headers::amz::TARGET].to_str().expect("target");
-    let arn = Arn::sqs_queue(REGION, "acme", name).to_gamja_arn();
-    let (action, effect) = match op {
-        "AmazonSQS.CreateQueue" => (
-            actions::CREATE_QUEUE,
-            Some(Effect::CreateQueue {
-                attributes: serde_json::from_value(body["Attributes"].clone()).expect("attrs"),
-                tags: Default::default(),
-            }),
-        ),
-        "AmazonSQS.GetQueueUrl" => (actions::GET_QUEUE_URL, None),
-        "AmazonSQS.GetQueueAttributes" => (
-            actions::GET_QUEUE_ATTRIBUTES,
-            req.headers
-                .contains_key(headers::STACK_MUTATION)
-                .then_some(Effect::Recover),
-        ),
-        "AmazonSQS.SetQueueAttributes" => (
-            actions::SET_QUEUE_ATTRIBUTES,
-            Some(Effect::SetQueueAttributes(
-                serde_json::from_value(body["Attributes"].clone()).expect("attrs"),
-            )),
-        ),
-        "AmazonSQS.DeleteQueue" => (actions::DELETE_QUEUE, Some(Effect::Delete)),
-        _ => return Err(model::Error::Unauthorized),
-    };
-    if let Some(effect) = effect {
-        // IAM evidence expires at the next whole second. Start the real
-        // authorization with room for the Agent's synchronous disk writes.
-        let remaining = 1000 - model::time::now_ms() % 1000;
-        if remaining < 350 {
-            tokio::time::sleep(Duration::from_millis(remaining)).await;
-        }
-        return gateway
-            .publish_stack(req, auth::authz::AuthzRequest::new(action, &arn), effect)
-            .await;
-    }
-    gateway
-        .verify_and_authorize_with_freshness(
-            req,
-            QuarantineMode::AlwaysBlock,
-            now_secs(),
-            SigV4AuthzInput {
-                action: action.into(),
-                resource_arn: arn,
-                ..Default::default()
-            },
-            auth::VerificationFreshness::LiveControlPlane,
-        )
-        .await
-        .map_err(|_| model::Error::Unauthorized)?;
-    let sqs = gateway.stack_pool.as_ref().expect("pool").sqs_client()?;
-    let value = if action == actions::GET_QUEUE_URL {
-        let r = sqs
-            .get_queue_url(&GetQueueUrlReq {
-                namespace: "acme".into(),
-                queue_name: name.into(),
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| {
-                assert_eq!(e.code, contracts::sqs::SqsErrorCode::NonExistentQueue);
-                model::Error::NotFound
-            })?;
-        json!({"QueueUrl":r.queue_url})
-    } else {
-        let r = sqs
-            .get_queue_attributes(&GetQueueAttributesReq {
-                queue_url: url.into(),
-                attribute_names: vec!["All".into()],
-            })
-            .await
-            .expect("read");
-        json!({"Attributes":r.attributes,"GamjaRevision":r.revision,"GamjaGeneration":r.generation})
-    };
-    Ok(value.to_string().into_bytes())
+async fn queue(
+    gateway: &gateway_kit::sigv4::GatewaySigV4Authorizer,
+    req: SigV4Request<'_>,
+) -> Result<Vec<u8>> {
+    execute_sqs_gateway_op(
+        gateway,
+        "acme",
+        REGION,
+        now_secs(),
+        req,
+        |name| assert!(matches!(name, "local" | "operator" | "work" | "keep")),
+        true,
+    )
+    .await
 }
 
 pub(super) async fn exercise(
@@ -227,27 +88,17 @@ pub(super) async fn exercise(
     let endpoint = format!("http://{}", listener.local_addr()?);
     // The in-process verifier reads the Agent's authoritative tables directly.
     // Publication still crosses the GatewaySqs mTLS boundary on every attempt.
-    let verifier = super::ManualClock::arc(agent.clock.now_ms());
-    let new_gateway = |agent: &Agent| {
-        let tables = contracts::table::PlatformTableClient::from_unified(
-            agent.node.table_router().expect("router"),
-        );
-        let pool = agent.queues.clone();
-        let clock = verifier.clone();
-        async move {
-            let mut cfg = auth::Config::new("http://127.0.0.1:8084")?;
-            cfg.network.allow_insecure_loopback = true;
-            cfg.authz.security_max_staleness_secs = 3600;
-            let auth::ReadonlyAuthorityOpen::Ready(auth) =
-                auth::Authority::open_readonly_classified(tables, Box::new(cfg), clock).await?
-            else {
-                panic!("vault must be initialized before gateway startup")
-            };
-            auth.sync_authz_epoch()?;
-            let mut g = GatewaySigV4Authorizer::new(REGION, &["sqs"], 300, Some(auth));
-            g.stack_pool = Some(pool);
-            Ok::<_, model::Error>(g)
-        }
+    let verifier = super::ManualClock::arc(agent.inner.clock.now_ms());
+    let new_gateway = async |agent: &Agent| {
+        open_readonly_gateway(
+            &agent.inner.node,
+            "http://127.0.0.1:8084",
+            REGION,
+            &["sqs"],
+            agent.queues.clone(),
+            verifier.clone(),
+        )
+        .await
     };
     let gateway = Arc::new(parking_lot::Mutex::new(Some(new_gateway(&agent).await?)));
     let slot = gateway.clone();
@@ -358,7 +209,7 @@ pub(super) async fn exercise(
         .await?;
         let _ = stop.send(true);
         server.await.expect("server")?;
-        return agent.node.shutdown();
+        return agent.inner.node.shutdown();
     }
     for (name, provider, other) in [
         (
@@ -381,7 +232,7 @@ pub(super) async fn exercise(
             .await
             .expect("acquire");
         // Renewal must issue a distinct expiry for the swapped-token check.
-        agent.clock.advance_secs(1);
+        agent.inner.clock.advance_secs(1);
         verifier.advance_secs(1);
         let mut fence = Fence(
             t.clone(),
@@ -443,7 +294,7 @@ pub(super) async fn exercise(
         ));
         // An Allow expires at the next whole second. Deliver it exactly
         // at that boundary while the lease is still live.
-        agent.clock.advance_secs(1);
+        agent.inner.clock.advance_secs(1);
         assert!(matches!(
             d.recover_create(&n, &op, &[], Some(&fence)).await,
             Err(DriverError::AccessDenied { .. })
@@ -465,8 +316,11 @@ pub(super) async fn exercise(
             Err(DriverError::AccessDenied { .. })
         ));
         gateway.lock().take();
-        agent.node.shutdown()?;
-        agent.node = AgentNode::start_with_clock(agent.config.clone(), agent.clock.clone())?;
+        agent.inner.node.shutdown()?;
+        agent.inner.node = gamja_agent::AgentNode::start_with_clock(
+            agent.inner.config.clone(),
+            agent.inner.clock.clone(),
+        )?;
         let fresh = new_gateway(&agent).await?;
         *gateway.lock() = Some(fresh);
         fence.1 = state
@@ -556,5 +410,5 @@ pub(super) async fn exercise(
     }
     let _ = stop.send(true);
     server.await.expect("server")?;
-    agent.node.shutdown()
+    agent.inner.node.shutdown()
 }

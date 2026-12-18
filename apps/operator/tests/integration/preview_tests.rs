@@ -11,9 +11,13 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used)]
 
+use crate::support::{
+    TestAgent, ensure_auth_platform_tables, execute_sqs_gateway_op, json_response, k8s_status,
+    open_readonly_authority, open_readonly_gateway, replace_cluster_oidc_issuer,
+    static_credentials_provider, upsert_namespace_and_policy, upsert_web_identity_role,
+};
 use auth::{
     Authority, Config as AuthConfig,
-    authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
     sigv4::{SigV4Request, SigV4Signer},
     test_support::{MockOidcIdp, OidcSigningKey},
 };
@@ -24,20 +28,16 @@ use contracts::{
     branch::BranchOwner,
     branch_stack::{BranchRequest, StackAuthContext, StackBranchError, StackBranchPort},
     headers,
-    iam_actions::sqs as sqs_actions,
-    ops::{WorkloadOidcIssuerConfig, auth::OperatorBinding},
-    sqs::{GetQueueAttributesReq, GetQueueUrlReq, SqsPort},
-    stack_rpc::mutation::Effect,
+    ops::auth::OperatorBinding,
+    sqs::{GetQueueUrlReq, SqsPort},
     table::{
         AttributeType, AttributeValue, BranchTableRpcReqRef, BranchTableRpcResp, GetItemReq,
         KeyAttribute, KeyScalar, KeySchema, PartitionDirectoryPort, PlatformTableClient,
         ProvisionedThroughput, PutItemReq, ReturnValues, TableBranchContext, TableDdlPort,
         TableKey, TableName, TableOwnership, TablePort, TableSpec,
         json_codec::encode_table_description,
-        platform_specs::{auth_resource_policies_spec, idp_directory_spec, shield_quarantine_spec},
     },
 };
-use gamja_agent::{AgentConfig, AgentNode};
 use gamja_operator::{
     ControllerContext, NamespaceCredentials, OPERATOR_SERVICE_ACCOUNT, OperatorConfig,
     OperatorMetrics,
@@ -45,8 +45,8 @@ use gamja_operator::{
     stack_controller::StackController,
 };
 use gateway_kit::{
-    http::{HttpServerConfig, serve_api_http, test_support::ClusterTestPki},
-    sigv4::{GatewaySigV4Authorizer, QuarantineMode, SigV4AuthzInput},
+    http::{HttpServerConfig, serve_api_http},
+    sigv4::GatewaySigV4Authorizer,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -60,7 +60,7 @@ use k8s_openapi::api::authentication::v1::{TokenRequest, TokenRequestStatus};
 use kube::{Client, client::Body as KubeBody};
 use model::{
     Result,
-    time::{Clock, now_secs},
+    time::{Clock, ManualClock, now_secs},
 };
 use parking_lot::Mutex;
 use pki::PeerRole;
@@ -74,24 +74,13 @@ use stack::{
     target::{BranchName, BranchTarget, ResolverOptions, stack_branch_name},
 };
 use stack_client::{StackDeployClient, StackRegistryClient};
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tower_test::mock;
 use transport::{
-    AgentEndpoint, AgentPool, AgentPoolConfig,
-    bootstrap::write_pki_files_atomic,
+    AgentPool,
     http_client::{HttpClient, HttpClientConfig, HttpRequest},
-    public_client::{
-        PublicClient,
-        credentials::{CredentialError, CredentialProvider, Credentials},
-    },
+    public_client::PublicClient,
 };
 
 const REGION: &str = "us-east-1";
@@ -99,34 +88,6 @@ const ACCOUNT: &str = "acme";
 const CLUSTER_UID: &str = "cluster-a";
 const DEPLOY_ROLE: &str = "arn:gamja:iam::acme:role/DeployRole";
 const SENTINEL_SECRET: &str = "sentinel-preview-secret-999";
-
-#[derive(Debug)]
-struct FakeClock(AtomicU64);
-
-impl FakeClock {
-    fn new_ms(ms: u64) -> Arc<Self> {
-        Arc::new(Self(AtomicU64::new(ms)))
-    }
-
-    fn advance_secs(&self, secs: u64) {
-        self.0.fetch_add(secs * 1000, Ordering::SeqCst);
-    }
-}
-
-impl Clock for FakeClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
-struct StaticCreds(Credentials);
-
-#[async_trait::async_trait]
-impl CredentialProvider for StaticCreds {
-    async fn credentials(&self) -> std::result::Result<Credentials, CredentialError> {
-        Ok(self.0.clone())
-    }
-}
 
 fn pct_encode(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -144,29 +105,6 @@ fn stack_auth_ctx() -> StackAuthContext {
     let owner = BranchOwner::parse(format!("v1 id.gamja.test {ACCOUNT} user operator"))
         .expect("branch owner");
     StackAuthContext::new("operator", owner, REGION)
-}
-
-fn json_response(status: StatusCode, body: &impl serde::Serialize) -> Response<KubeBody> {
-    let bytes = serde_json::to_vec(body).expect("serialize k8s json");
-    Response::builder()
-        .status(status)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(KubeBody::from(bytes))
-        .expect("k8s response")
-}
-
-fn k8s_status(status: StatusCode, reason: &str, message: &str) -> Response<KubeBody> {
-    json_response(
-        status,
-        &json!({
-            "kind": "Status",
-            "apiVersion": "v1",
-            "status": "Failure",
-            "reason": reason,
-            "message": message,
-            "code": status.as_u16()
-        }),
-    )
 }
 
 /// Multi-namespace mocked Kubernetes API server storing GamjaStacks, GamjaPreviews,
@@ -248,82 +186,21 @@ impl MockCluster {
             return ok(&json!({"apiVersion":"v1","kind":"EventList","items":self.events}));
         }
 
-        // 3. ConfigMaps
-        if let Some(rest) = path.strip_prefix("/api/v1/namespaces/")
-            && let Some((ns, tail)) = rest.split_once("/configmaps")
-        {
-            let name = tail.strip_prefix('/');
-            return match (method, name) {
-                (&Method::GET, Some(name)) => self
-                    .configmaps
-                    .get(&(ns.to_owned(), name.to_owned()))
-                    .map(ok)
-                    .unwrap_or_else(|| k8s_status(StatusCode::NOT_FOUND, "NotFound", "absent")),
-                (&Method::POST, None) => {
-                    let name = body["metadata"]["name"]
-                        .as_str()
-                        .expect("cm name")
-                        .to_owned();
-                    self.configmaps.insert((ns.to_owned(), name), body.clone());
-                    json_response(StatusCode::CREATED, &body)
-                }
-                (&Method::PUT, Some(name)) => {
-                    self.configmaps
-                        .insert((ns.to_owned(), name.to_owned()), body.clone());
-                    ok(&body)
-                }
-                (&Method::DELETE, Some(name)) => {
-                    if self
-                        .configmaps
-                        .remove(&(ns.to_owned(), name.to_owned()))
-                        .is_some()
-                    {
-                        ok(&json!({"kind":"Status","apiVersion":"v1","status":"Success"}))
-                    } else {
-                        k8s_status(StatusCode::NOT_FOUND, "NotFound", "absent")
-                    }
-                }
-                _ => k8s_status(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", path),
-            };
-        }
-
-        // 4. Secrets
-        if let Some(rest) = path.strip_prefix("/api/v1/namespaces/")
-            && let Some((ns, tail)) = rest.split_once("/secrets")
-        {
-            let name = tail.strip_prefix('/');
-            return match (method, name) {
-                (&Method::GET, Some(name)) => self
-                    .secrets
-                    .get(&(ns.to_owned(), name.to_owned()))
-                    .map(ok)
-                    .unwrap_or_else(|| k8s_status(StatusCode::NOT_FOUND, "NotFound", "absent")),
-                (&Method::POST, None) => {
-                    let name = body["metadata"]["name"]
-                        .as_str()
-                        .expect("secret name")
-                        .to_owned();
-                    self.secrets.insert((ns.to_owned(), name), body.clone());
-                    json_response(StatusCode::CREATED, &body)
-                }
-                (&Method::PUT, Some(name)) => {
-                    self.secrets
-                        .insert((ns.to_owned(), name.to_owned()), body.clone());
-                    ok(&body)
-                }
-                (&Method::DELETE, Some(name)) => {
-                    if self
-                        .secrets
-                        .remove(&(ns.to_owned(), name.to_owned()))
-                        .is_some()
-                    {
-                        ok(&json!({"kind":"Status","apiVersion":"v1","status":"Success"}))
-                    } else {
-                        k8s_status(StatusCode::NOT_FOUND, "NotFound", "absent")
-                    }
-                }
-                _ => k8s_status(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", path),
-            };
+        // 3. ConfigMaps & Secrets
+        if let Some(rest) = path.strip_prefix("/api/v1/namespaces/") {
+            if let Some((ns, tail)) = rest.split_once("/configmaps") {
+                return handle_namespaced_object(
+                    &mut self.configmaps,
+                    method,
+                    ns,
+                    tail,
+                    path,
+                    body,
+                );
+            }
+            if let Some((ns, tail)) = rest.split_once("/secrets") {
+                return handle_namespaced_object(&mut self.secrets, method, ns, tail, path, body);
+            }
         }
 
         // 5. Cluster-wide list of GamjaStack / GamjaPreview
@@ -402,9 +279,48 @@ impl MockCluster {
     }
 }
 
+fn handle_namespaced_object(
+    store: &mut BTreeMap<(String, String), Value>,
+    method: &Method,
+    ns: &str,
+    tail: &str,
+    path: &str,
+    body: Value,
+) -> Response<KubeBody> {
+    let name = tail.strip_prefix('/');
+    match (method, name) {
+        (&Method::GET, Some(name)) => store
+            .get(&(ns.to_owned(), name.to_owned()))
+            .map(|v| json_response(StatusCode::OK, v))
+            .unwrap_or_else(|| k8s_status(StatusCode::NOT_FOUND, "NotFound", "absent")),
+        (&Method::POST, None) => {
+            let name = body["metadata"]["name"]
+                .as_str()
+                .expect("object name")
+                .to_owned();
+            store.insert((ns.to_owned(), name), body.clone());
+            json_response(StatusCode::CREATED, &body)
+        }
+        (&Method::PUT, Some(name)) => {
+            store.insert((ns.to_owned(), name.to_owned()), body.clone());
+            json_response(StatusCode::OK, &body)
+        }
+        (&Method::DELETE, Some(name)) => {
+            if store.remove(&(ns.to_owned(), name.to_owned())).is_some() {
+                json_response(
+                    StatusCode::OK,
+                    &json!({"kind":"Status","apiVersion":"v1","status":"Success"}),
+                )
+            } else {
+                k8s_status(StatusCode::NOT_FOUND, "NotFound", "absent")
+            }
+        }
+        _ => k8s_status(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", path),
+    }
+}
+
 struct PreviewHarness {
-    _dir: tempfile::TempDir,
-    node: AgentNode,
+    agent: TestAgent,
     svc: Arc<IdVaultService>,
     idp: MockOidcIdp,
     branch_pool: AgentPool,
@@ -422,39 +338,12 @@ struct PreviewHarness {
 
 impl PreviewHarness {
     async fn start(namespaces: &[&str]) -> Result<Self> {
-        let dir = tempfile::tempdir()?;
-        let img = dir.path().join("preview.img");
-        drop(pool::Pool::create_image(
-            &img,
-            512 << 20,
-            volume::Limits::default(),
-        )?);
-        let pki = ClusterTestPki::new();
-        let ca = pki.ca_pem().as_bytes();
-        let tls = dir.path().join("tls");
-        let (cert, key) = pki.leaf_bytes(PeerRole::Agent, "preview-agent");
-        write_pki_files_atomic(&tls, ca, &cert, &key)?;
-        let config = AgentConfig::from_env_with(|k| match k {
-            "GAMJA_NODE_ID" => Some("preview-agent".into()),
-            "GAMJA_DEVICES" => Some(img.to_str().expect("path").into()),
-            "GAMJA_AGENT_BIND" => Some("127.0.0.1:0".into()),
-            "GAMJA_METRICS_BIND" => Some("off".into()),
-            "GAMJA_TLS_DIR" => Some(tls.to_str().expect("path").into()),
-            _ => None,
-        })?;
-        let clock = FakeClock::new_ms(now_secs() * 1000);
-        let node = AgentNode::start_with_clock(config, clock.clone())?;
-        let peer = |role| -> Result<AgentPool> {
-            let (c, k) = pki.leaf_bytes(role, "client");
-            AgentPool::direct(
-                AgentEndpoint::direct(node.rpc_addr()),
-                AgentPoolConfig::mtls(ca, &c, &k)?,
-            )
-        };
-        let vault_pool = peer(PeerRole::IdVault)?;
-        let sqs_pool = peer(PeerRole::GatewaySqs)?;
-        let table_pool = peer(PeerRole::GatewayTable)?;
-        let branch_pool = peer(PeerRole::Console)?;
+        let agent = TestAgent::start("preview-agent", 512 << 20, now_secs() * 1000)?;
+        let clock = agent.clock.clone();
+        let vault_pool = agent.peer(PeerRole::IdVault)?;
+        let sqs_pool = agent.peer(PeerRole::GatewaySqs)?;
+        let table_pool = agent.peer(PeerRole::GatewayTable)?;
+        let branch_pool = agent.peer(PeerRole::Console)?;
 
         let idp = MockOidcIdp::builder()
             .ed25519([0x47u8; 32], "k8s-preview-key")
@@ -471,10 +360,8 @@ impl PreviewHarness {
         let platform_tables = PlatformTableClient::from_unified(remote);
 
         let setup_tables =
-            PlatformTableClient::from_unified(node.table_router().expect("table router"));
-        setup_tables.ensure_tables(&[auth_resource_policies_spec(), shield_quarantine_spec()])?;
-        let directory = setup_tables.ensure_table(&idp_directory_spec())?;
-        auth::scim::ensure_scim_lookup_index_ready(setup_tables.tables().as_ref(), directory)?;
+            PlatformTableClient::from_unified(agent.node.table_router().expect("table router"));
+        ensure_auth_platform_tables(&setup_tables)?;
         drop(setup_tables);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -495,24 +382,7 @@ impl PreviewHarness {
                 role_arn: DEPLOY_ROLE.into(),
             })
             .collect();
-        authority
-            .replace_admin_issuers(
-                vec![WorkloadOidcIssuerConfig {
-                    name: "cluster".into(),
-                    issuer_url: issuer.clone(),
-                    enabled: true,
-                    audiences: vec!["gamja-sts".into()],
-                    allowed_algorithms: vec!["EdDSA".into()],
-                    operator_bindings: bindings,
-                    ..Default::default()
-                }],
-                || async {
-                    let mut runtime = contracts::ops::ExternalAuthRuntimeConfig::default();
-                    runtime.config.revision = u64::MAX;
-                    Ok(runtime)
-                },
-            )
-            .await?;
+        replace_cluster_oidc_issuer(&authority, issuer.clone(), bindings).await?;
 
         let unseal = Arc::new(StaticAutoUnseal::from_bytes([0x33u8; 32]));
         let svc = IdVaultService::new(
@@ -531,97 +401,33 @@ impl PreviewHarness {
         .with_stack_pool(vault_pool);
         svc.bootstrap_auto_unseal()?;
 
-        let root = ActorAuthority::root();
-        svc.authority.authz_store().upsert_namespace(
-            &root,
-            UpsertNamespaceInput {
-                namespace: ACCOUNT.into(),
-                display_name: None,
-                description: None,
-                boundary_policy_json: None,
-            },
-        )?;
-        svc.authority.authz_store().upsert_policy(
-            &root,
-            UpsertPolicyInput {
-                namespace: ACCOUNT.into(),
-                name: "deploy-all".into(),
-                description: None,
-                policy_json: json!({
-                    "Version": "2012-10-17",
-                    "Statement": [{
-                        "Effect": "Allow",
-                        "Action": ["*"],
-                        "Resource": "*"
-                    }]
-                })
-                .to_string(),
-            },
-        )?;
+        upsert_namespace_and_policy(&svc, ACCOUNT, "deploy-all", &["*"])?;
         let trust_subs: Vec<String> = namespaces
             .iter()
             .map(|ns| format!("system:serviceaccount:{ns}:{OPERATOR_SERVICE_ACCOUNT}"))
             .collect();
-        svc.authority.authz_store().upsert_role(
-            &root,
-            UpsertRoleInput {
-                namespace: ACCOUNT.into(),
-                name: "DeployRole".into(),
-                description: None,
-                trust_policy_json: json!({
-                    "Version": "2012-10-17",
-                    "Statement": [{
-                        "Effect": "Allow",
-                        "Principal": "*",
-                        "Action": "sts:AssumeRoleWithWebIdentity",
-                        "Condition": {
-                            "StringEquals": {
-                                "gamja:sub": trust_subs
-                            }
-                        }
-                    }]
-                })
-                .to_string(),
-                attached_policies: vec!["deploy-all".into()],
-                inline_policy_json: None,
-                permission_boundary: None,
-                max_session_secs: 3600,
-                allow_console_admin: false,
-                enabled: true,
-            },
-        )?;
+        upsert_web_identity_role(&svc, ACCOUNT, "DeployRole", json!(trust_subs), "deploy-all")?;
         svc.authority.sync_authz_epoch()?;
 
-        let new_readonly_auth = || {
-            let tables =
-                PlatformTableClient::from_unified(node.table_router().expect("table router"));
-            let origin = endpoint.clone();
-            let clock = clock.clone();
-            async move {
-                let mut cfg = AuthConfig::new(&origin)?;
-                cfg.network.allow_insecure_loopback = true;
-                cfg.authz.security_max_staleness_secs = 3600;
-                let auth::ReadonlyAuthorityOpen::Ready(auth) =
-                    Authority::open_readonly_classified(tables, Box::new(cfg), clock).await?
-                else {
-                    panic!("vault must be initialized")
-                };
-                auth.sync_authz_epoch()?;
-                Ok::<_, model::Error>(auth)
-            }
-        };
-        let new_gateway = |services: &'static [&'static str], stack_pool: AgentPool| {
-            let fut = new_readonly_auth();
-            async move {
-                let auth = fut.await?;
-                let mut g = GatewaySigV4Authorizer::new(REGION, services, 300, Some(auth));
-                g.stack_pool = Some(stack_pool);
-                Ok::<_, model::Error>(g)
-            }
-        };
-        let sqs_gw = new_gateway(&["sqs"], sqs_pool.clone()).await?;
-        let ddb_gw = new_gateway(&["dynamodb"], table_pool.clone()).await?;
-        let iam_auth = Arc::new(new_readonly_auth().await?);
+        let sqs_gw = open_readonly_gateway(
+            &agent.node,
+            &endpoint,
+            REGION,
+            &["sqs"],
+            sqs_pool.clone(),
+            clock.clone(),
+        )
+        .await?;
+        let ddb_gw = open_readonly_gateway(
+            &agent.node,
+            &endpoint,
+            REGION,
+            &["dynamodb"],
+            table_pool.clone(),
+            clock.clone(),
+        )
+        .await?;
+        let iam_auth = open_readonly_authority(&agent.node, &endpoint, clock.clone()).await?;
 
         let (stop_edge, stop_edge_rx) = watch::channel(false);
         let edge_svc = svc.clone();
@@ -630,7 +436,7 @@ impl PreviewHarness {
         let edge_iam_auth = iam_auth.clone();
         let edge_branch_pool = branch_pool.clone();
         let edge_table_pool = table_pool.clone();
-        let edge_iam_pool = peer(PeerRole::Console)?;
+        let edge_iam_pool = agent.peer(PeerRole::Console)?;
         let edge_clock = clock.clone();
         let edge_task = tokio::spawn(serve_api_http(
             listener,
@@ -673,32 +479,23 @@ impl PreviewHarness {
                         )
                         .await;
                     }
-                    if let Some(op) = target.as_deref() {
-                        if op.starts_with("AmazonSQS.") {
-                            let (parts, body) = req.into_parts();
-                            let bytes = body.collect().await.expect("body").to_bytes();
-                            let sigv4 = SigV4Request {
-                                method: parts.method.as_str(),
-                                path: parts.uri.path(),
-                                query: "",
-                                headers: &parts.headers,
-                                body: &bytes,
-                            };
-                            return handle_sqs_http(&sqs_gw, clock.as_ref(), sigv4).await;
-                        }
-                        if op.starts_with("DynamoDB_20120810.") {
-                            let (parts, body) = req.into_parts();
-                            let bytes = body.collect().await.expect("body").to_bytes();
-                            let sigv4 = SigV4Request {
-                                method: parts.method.as_str(),
-                                path: parts.uri.path(),
-                                query: "",
-                                headers: &parts.headers,
-                                body: &bytes,
-                            };
-                            return handle_ddb_http(&ddb_gw, &table_pool, clock.as_ref(), sigv4)
-                                .await;
-                        }
+                    if let Some(op) = target.as_deref()
+                        && (op.starts_with("AmazonSQS.") || op.starts_with("DynamoDB_20120810."))
+                    {
+                        let (parts, body) = req.into_parts();
+                        let bytes = body.collect().await.expect("body").to_bytes();
+                        let sigv4 = SigV4Request {
+                            method: parts.method.as_str(),
+                            path: parts.uri.path(),
+                            query: "",
+                            headers: &parts.headers,
+                            body: &bytes,
+                        };
+                        return if op.starts_with("AmazonSQS.") {
+                            handle_sqs_http(&sqs_gw, clock.as_ref(), sigv4).await
+                        } else {
+                            handle_ddb_http(&ddb_gw, &table_pool, clock.as_ref(), sigv4).await
+                        };
                     }
                     id_vault::http::handle_hyper_request(svc, req, peer.map(|a| a.ip()), None).await
                 }
@@ -745,21 +542,8 @@ impl PreviewHarness {
             metrics: Arc::new(OperatorMetrics::new()),
         };
 
-        let static_key = svc
-            .authority
-            .create_static_key_as_root(auth::static_key::CreateStaticKeyRequest {
-                name: "cli-admin".into(),
-                namespace: Some(ACCOUNT.into()),
-                role_arn: Some(DEPLOY_ROLE.into()),
-                ..Default::default()
-            })
-            .await?;
-        let cli_provider: Arc<dyn CredentialProvider> = Arc::new(StaticCreds(Credentials {
-            access_key_id: static_key.access_key,
-            secret_access_key: static_key.secret_access_key,
-            session_token: None,
-            expires_at: None,
-        }));
+        let cli_provider =
+            static_credentials_provider(&svc, "cli-admin", ACCOUNT, DEPLOY_ROLE).await?;
         let cli_client = Arc::new(
             PublicClient::new(
                 &endpoint,
@@ -787,8 +571,7 @@ impl PreviewHarness {
         );
 
         Ok(Self {
-            _dir: dir,
-            node,
+            agent,
             svc,
             idp,
             branch_pool,
@@ -803,6 +586,109 @@ impl PreviewHarness {
             edge_task,
             k8s_task,
         })
+    }
+
+    fn insert_preview(
+        &self,
+        ns: &str,
+        name: &str,
+        uid: &str,
+        spec: Value,
+        created_ts: Option<&str>,
+    ) {
+        let mut metadata = json!({
+            "uid": uid,
+            "resourceVersion": "1",
+            "name": name,
+            "namespace": ns,
+            "generation": 1,
+        });
+        if let Some(ts) = created_ts {
+            metadata["creationTimestamp"] = json!(ts);
+        }
+        self.cluster.lock().previews.insert(
+            (ns.into(), name.into()),
+            json!({
+                "apiVersion": "stack.gamja.io/v1alpha1",
+                "kind": "GamjaPreview",
+                "metadata": metadata,
+                "spec": spec,
+            }),
+        );
+    }
+
+    async fn queue_exists(&self, queue_name: &str) -> Result<bool> {
+        Ok(self
+            .sqs_pool
+            .sqs_client()?
+            .get_queue_url(&GetQueueUrlReq {
+                namespace: ACCOUNT.into(),
+                queue_name: queue_name.into(),
+                ..Default::default()
+            })
+            .await
+            .is_ok())
+    }
+
+    fn assert_branch_absent(&self, branch_name: &str) -> Result<()> {
+        let branch = BranchName::parse(branch_name).expect("branch");
+        assert!(matches!(
+            self.branch_pool
+                .branch_client()?
+                .get(&stack_auth_ctx(), &stack_branch_name("shop", &branch)),
+            Err(StackBranchError::StackNotFound(_))
+        ));
+        Ok(())
+    }
+
+    async fn assert_preview_expired(&self, ns: &str, name: &str) -> Result<()> {
+        {
+            let c = self.cluster.lock();
+            let cr = c
+                .previews
+                .get(&(ns.into(), name.into()))
+                .expect("CR must remain after TTL expiry");
+            let conds = cr["status"]["conditions"].as_array().expect("conditions");
+            assert_eq!(conds[0]["type"], "Ready");
+            assert_eq!(conds[0]["status"], "False");
+            assert_eq!(conds[0]["reason"], "Expired");
+            assert_eq!(conds[2]["type"], "Degraded");
+            assert_eq!(conds[2]["status"], "False");
+            assert_eq!(cr["status"]["expired"], true);
+            assert!(
+                !c.configmaps
+                    .contains_key(&(ns.into(), format!("{name}-gamja")))
+            );
+        }
+        assert!(!self.queue_exists(&format!("work--{name}")).await?);
+        self.assert_branch_absent(name)
+    }
+
+    fn assert_branch_items(
+        &self,
+        table_id: contracts::table::TableId,
+        branch_ctx: &TableBranchContext,
+        expected: &[(&str, &str)],
+    ) -> Result<()> {
+        let btc = self.table_pool.branch_table_client()?;
+        for (pk, expected_v) in expected {
+            let get_req = GetItemReq {
+                table_id,
+                key: table_key_s(pk),
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: Default::default(),
+            };
+            let got = match btc.call(BranchTableRpcReqRef::GetItem {
+                req: &get_req,
+                ctx: branch_ctx,
+            })? {
+                BranchTableRpcResp::GetItem(resp) => resp.item.expect("item visible on branch"),
+                other => panic!("unexpected branch get response: {other:?}"),
+            };
+            assert_eq!(got["v"], AttributeValue::S((*expected_v).into()));
+        }
+        Ok(())
     }
 
     async fn assume_role_with_web_identity(
@@ -834,7 +720,7 @@ impl PreviewHarness {
         let _ = self.edge_task.await;
         self.idp.shutdown().await;
         self.k8s_task.abort();
-        self.node.shutdown()
+        self.agent.node.shutdown()
     }
 }
 
@@ -942,120 +828,29 @@ async fn handle_sqs_http(
     clock: &dyn Clock,
     req: SigV4Request<'_>,
 ) -> Response<Full<Bytes>> {
-    let body: Value = serde_json::from_slice(req.body).expect("sqs json");
-    let url = body["QueueUrl"].as_str().unwrap_or_default();
-    let parsed = contracts::sqs::parse_queue_url_parts(url, "root").ok();
-    let Some(name) = body["QueueName"].as_str().or_else(|| {
-        parsed
-            .as_ref()
-            .filter(|(ns, _)| ns == ACCOUNT)
-            .map(|(_, n)| n.as_str())
-    }) else {
-        return Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .body(Full::new(Bytes::new()))
-            .expect("403");
-    };
-    let op = req.headers[headers::amz::TARGET].to_str().expect("target");
-    let arn = Arn::sqs_queue(REGION, ACCOUNT, name).to_gamja_arn();
-    let (action, effect) = match op {
-        "AmazonSQS.CreateQueue" => (
-            sqs_actions::CREATE_QUEUE,
-            Some(Effect::CreateQueue {
-                attributes: serde_json::from_value(body["Attributes"].clone()).unwrap_or_default(),
-                tags: Default::default(),
-            }),
-        ),
-        "AmazonSQS.GetQueueUrl" => (sqs_actions::GET_QUEUE_URL, None),
-        "AmazonSQS.GetQueueAttributes" => (
-            sqs_actions::GET_QUEUE_ATTRIBUTES,
-            req.headers
-                .contains_key(headers::STACK_MUTATION)
-                .then_some(Effect::Recover),
-        ),
-        "AmazonSQS.SetQueueAttributes" => (
-            sqs_actions::SET_QUEUE_ATTRIBUTES,
-            Some(Effect::SetQueueAttributes(
-                serde_json::from_value(body["Attributes"].clone()).unwrap_or_default(),
-            )),
-        ),
-        "AmazonSQS.DeleteQueue" => (sqs_actions::DELETE_QUEUE, Some(Effect::Delete)),
-        _ => {
-            return Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::new()))
-                .expect("400");
-        }
-    };
-    if let Some(effect) = effect {
-        return match gateway
-            .publish_stack(req, auth::authz::AuthzRequest::new(action, &arn), effect)
-            .await
-        {
-            Ok(bytes) => Response::new(Full::new(Bytes::from(bytes))),
-            Err(model::Error::Unauthorized) => Response::builder()
-                .status(StatusCode::FORBIDDEN)
-                .body(Full::new(Bytes::new()))
-                .expect("403"),
-            Err(e) => panic!("sqs publish error: {e}"),
-        };
-    }
-    if gateway
-        .verify_and_authorize_with_freshness(
-            req,
-            QuarantineMode::AlwaysBlock,
-            clock.now_secs(),
-            SigV4AuthzInput {
-                action: action.into(),
-                resource_arn: arn,
-                ..Default::default()
-            },
-            auth::VerificationFreshness::LiveControlPlane,
-        )
-        .await
-        .is_err()
+    match execute_sqs_gateway_op(
+        gateway,
+        ACCOUNT,
+        REGION,
+        clock.now_secs(),
+        req,
+        |_| {},
+        false,
+    )
+    .await
     {
-        return Response::builder()
+        Ok(bytes) => Response::new(Full::new(Bytes::from(bytes))),
+        Err(model::Error::NotFound) => Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .body(Full::new(Bytes::from_static(
+                br#"{"__type":"QueueDoesNotExist"}"#,
+            )))
+            .expect("400"),
+        Err(model::Error::Unauthorized) => Response::builder()
             .status(StatusCode::FORBIDDEN)
             .body(Full::new(Bytes::new()))
-            .expect("403");
-    }
-    let sqs = gateway
-        .stack_pool
-        .as_ref()
-        .expect("pool")
-        .sqs_client()
-        .expect("sqs");
-    if action == sqs_actions::GET_QUEUE_URL {
-        match sqs
-            .get_queue_url(&GetQueueUrlReq {
-                namespace: ACCOUNT.into(),
-                queue_name: name.into(),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(r) => Response::new(Full::new(Bytes::from(
-                json!({"QueueUrl": r.queue_url}).to_string(),
-            ))),
-            Err(_) => Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::from_static(
-                    br#"{"__type":"QueueDoesNotExist"}"#,
-                )))
-                .expect("400"),
-        }
-    } else {
-        let r = sqs
-            .get_queue_attributes(&GetQueueAttributesReq {
-                queue_url: url.into(),
-                attribute_names: vec!["All".into()],
-            })
-            .await
-            .expect("queue attrs");
-        Response::new(Full::new(Bytes::from(
-            json!({"Attributes": r.attributes, "GamjaRevision": r.revision, "GamjaGeneration": r.generation}).to_string(),
-        )))
+            .expect("403"),
+        Err(e) => panic!("sqs gateway error: {e}"),
     }
 }
 
@@ -1316,31 +1111,22 @@ async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Resu
     let (main_digest_before, main_snapshot_before) = snapshot_main(&h).await?;
 
     let t0_ms = now_secs() * 1000;
-    let clock = FakeClock::new_ms(t0_ms);
+    let clock = ManualClock::arc(t0_ms);
     let controller = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
 
     let created_ts = k8s_openapi::jiff::Timestamp::from_millisecond(t0_ms as i64)
         .expect("ts")
         .to_string();
-    h.cluster.lock().previews.insert(
-        ("preview-42".into(), "pr-42".into()),
+    h.insert_preview(
+        "preview-42",
+        "pr-42",
+        "preview-42-uid",
         json!({
-            "apiVersion": "stack.gamja.io/v1alpha1",
-            "kind": "GamjaPreview",
-            "metadata": {
-                "uid": "preview-42-uid",
-                "resourceVersion": "1",
-                "name": "pr-42",
-                "namespace": "preview-42",
-                "generation": 1,
-                "creationTimestamp": created_ts
-            },
-            "spec": {
-                "stack": base_stack_spec_json(false),
-                "appServiceAccount": "preview-app",
-                "ttl": "24h"
-            }
+            "stack": base_stack_spec_json(false),
+            "appServiceAccount": "preview-app",
+            "ttl": "24h"
         }),
+        Some(&created_ts),
     );
 
     controller
@@ -1517,23 +1303,11 @@ async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Resu
         BranchTableRpcResp::PutItem(_) => {}
         other => panic!("unexpected branch put response: {other:?}"),
     }
-    for (pk, expected_v) in [("main-item", "baseline"), ("preview-only", "from-pr-42")] {
-        let get_req = GetItemReq {
-            table_id: schema.id,
-            key: table_key_s(pk),
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: Default::default(),
-        };
-        let got = match btc.call(BranchTableRpcReqRef::GetItem {
-            req: &get_req,
-            ctx: &branch_ctx,
-        })? {
-            BranchTableRpcResp::GetItem(resp) => resp.item.expect("item visible on branch"),
-            other => panic!("unexpected branch get response: {other:?}"),
-        };
-        assert_eq!(got["v"], AttributeValue::S(expected_v.into()));
-    }
+    h.assert_branch_items(
+        schema.id,
+        &branch_ctx,
+        &[("main-item", "baseline"), ("preview-only", "from-pr-42")],
+    )?;
 
     // 5. Explicit opt-in `exportSecrets` -> Secret `{name}-gamja` created, ConfigMap stays secret-free!
     {
@@ -1611,17 +1385,7 @@ async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Resu
                 .contains_key(&("preview-42".into(), "pr-42-gamja".into()))
         );
     }
-    assert!(
-        h.sqs_pool
-            .sqs_client()?
-            .get_queue_url(&GetQueueUrlReq {
-                namespace: ACCOUNT.into(),
-                queue_name: "work--pr-42".into(),
-                ..Default::default()
-            })
-            .await
-            .is_err()
-    );
+    assert!(!h.queue_exists("work--pr-42").await?);
     assert!(
         h.svc
             .authority
@@ -1629,12 +1393,7 @@ async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Resu
             .get_role(ACCOUNT, "app--pr-42")?
             .is_none()
     );
-    assert!(matches!(
-        h.branch_pool
-            .branch_client()?
-            .get(&stack_auth_ctx(), &stack_branch_name("shop", &branch)),
-        Err(StackBranchError::StackNotFound(_))
-    ));
+    h.assert_branch_absent("pr-42")?;
     let (branch_summary, branch_record, _) = registry
         .get(&StackTarget::new(ACCOUNT, "shop", "branch/pr-42"))
         .await
@@ -1664,23 +1423,15 @@ async fn preview_branch_policy_refusal_fails_degraded_with_zero_partial_deploy()
             "Resource": "*"
         }]
     });
-    h.cluster.lock().previews.insert(
-        ("preview-bad".into(), "pr-bad".into()),
+    h.insert_preview(
+        "preview-bad",
+        "pr-bad",
+        "preview-bad-uid",
         json!({
-            "apiVersion": "stack.gamja.io/v1alpha1",
-            "kind": "GamjaPreview",
-            "metadata": {
-                "uid": "preview-bad-uid",
-                "resourceVersion": "1",
-                "name": "pr-bad",
-                "namespace": "preview-bad",
-                "generation": 1
-            },
-            "spec": {
-                "stack": bad_spec,
-                "appServiceAccount": "preview-app"
-            }
+            "stack": bad_spec,
+            "appServiceAccount": "preview-app"
         }),
+        None,
     );
 
     let err = controller
@@ -1708,24 +1459,8 @@ async fn preview_branch_policy_refusal_fails_degraded_with_zero_partial_deploy()
         );
     }
 
-    let bad_branch = BranchName::parse("pr-bad").expect("branch");
-    assert!(matches!(
-        h.branch_pool
-            .branch_client()?
-            .get(&stack_auth_ctx(), &stack_branch_name("shop", &bad_branch)),
-        Err(StackBranchError::StackNotFound(_))
-    ));
-    assert!(
-        h.sqs_pool
-            .sqs_client()?
-            .get_queue_url(&GetQueueUrlReq {
-                namespace: ACCOUNT.into(),
-                queue_name: "work--pr-bad".into(),
-                ..Default::default()
-            })
-            .await
-            .is_err()
-    );
+    h.assert_branch_absent("pr-bad")?;
+    assert!(!h.queue_exists("work--pr-bad").await?);
 
     h.shutdown().await
 }
@@ -1737,48 +1472,29 @@ async fn preview_ttl_expiry_destroys_resources_keeps_cr_and_ttl_raise_redeploys(
     let (main_digest_before, _) = snapshot_main(&h).await?;
 
     let t0_ms = now_secs() * 1000;
-    let clock = FakeClock::new_ms(t0_ms);
+    let clock = ManualClock::arc(t0_ms);
     let controller = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
     let created_ts = k8s_openapi::jiff::Timestamp::from_millisecond(t0_ms as i64)
         .expect("ts")
         .to_string();
 
-    h.cluster.lock().previews.insert(
-        ("preview-ttl".into(), "pr-ttl".into()),
+    h.insert_preview(
+        "preview-ttl",
+        "pr-ttl",
+        "preview-ttl-uid",
         json!({
-            "apiVersion": "stack.gamja.io/v1alpha1",
-            "kind": "GamjaPreview",
-            "metadata": {
-                "uid": "preview-ttl-uid",
-                "resourceVersion": "1",
-                "name": "pr-ttl",
-                "namespace": "preview-ttl",
-                "generation": 1,
-                "creationTimestamp": created_ts
-            },
-            "spec": {
-                "stack": base_stack_spec_json(false),
-                "appServiceAccount": "preview-app",
-                "ttl": "1h"
-            }
+            "stack": base_stack_spec_json(false),
+            "appServiceAccount": "preview-app",
+            "ttl": "1h"
         }),
+        Some(&created_ts),
     );
 
     controller
         .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
         .await
         .expect("initial preview deploy");
-    assert!(
-        h.sqs_pool
-            .sqs_client()?
-            .get_queue_url(&GetQueueUrlReq {
-                namespace: ACCOUNT.into(),
-                queue_name: "work--pr-ttl".into(),
-                ..Default::default()
-            })
-            .await
-            .is_ok()
-    );
+    assert!(h.queue_exists("work--pr-ttl").await?);
 
     // Advance past 1h TTL -> resources & stack branch & outputs destroyed, status is Expired, CR remains!
     clock.advance_secs(3660);
@@ -1791,42 +1507,7 @@ async fn preview_ttl_expiry_destroys_resources_keeps_cr_and_ttl_raise_redeploys(
         .await
         .expect("idempotent expired reconcile");
 
-    {
-        let c = h.cluster.lock();
-        let cr = c
-            .previews
-            .get(&("preview-ttl".into(), "pr-ttl".into()))
-            .expect("CR must remain after TTL expiry");
-        let conds = cr["status"]["conditions"].as_array().expect("conditions");
-        assert_eq!(conds[0]["type"], "Ready");
-        assert_eq!(conds[0]["status"], "False");
-        assert_eq!(conds[0]["reason"], "Expired");
-        assert_eq!(conds[2]["type"], "Degraded");
-        assert_eq!(conds[2]["status"], "False");
-        assert_eq!(cr["status"]["expired"], true);
-        assert!(
-            !c.configmaps
-                .contains_key(&("preview-ttl".into(), "pr-ttl-gamja".into()))
-        );
-    }
-    assert!(
-        h.sqs_pool
-            .sqs_client()?
-            .get_queue_url(&GetQueueUrlReq {
-                namespace: ACCOUNT.into(),
-                queue_name: "work--pr-ttl".into(),
-                ..Default::default()
-            })
-            .await
-            .is_err()
-    );
-    let ttl_branch = BranchName::parse("pr-ttl").expect("branch");
-    assert!(matches!(
-        h.branch_pool
-            .branch_client()?
-            .get(&stack_auth_ctx(), &stack_branch_name("shop", &ttl_branch)),
-        Err(StackBranchError::StackNotFound(_))
-    ));
+    h.assert_preview_expired("preview-ttl", "pr-ttl").await?;
     let (main_digest_expired, _) = snapshot_main(&h).await?;
     assert_eq!(main_digest_expired, main_digest_before);
 
@@ -1857,17 +1538,7 @@ async fn preview_ttl_expiry_destroys_resources_keeps_cr_and_ttl_raise_redeploys(
                 .contains_key(&("preview-ttl".into(), "pr-ttl-gamja".into()))
         );
     }
-    assert!(
-        h.sqs_pool
-            .sqs_client()?
-            .get_queue_url(&GetQueueUrlReq {
-                namespace: ACCOUNT.into(),
-                queue_name: "work--pr-ttl".into(),
-                ..Default::default()
-            })
-            .await
-            .is_ok()
-    );
+    assert!(h.queue_exists("work--pr-ttl").await?);
 
     h.shutdown().await
 }
@@ -1880,28 +1551,20 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
     let (main_digest_before, _) = snapshot_main(&h).await?;
 
     let t0_ms = now_secs() * 1000;
-    let clock = FakeClock::new_ms(t0_ms);
+    let clock = ManualClock::arc(t0_ms);
     let controller = PreviewController::new(CLUSTER_UID)
         .with_clock(clock.clone())
         .with_sweep_config(Duration::from_secs(600), Duration::from_secs(3600));
 
-    h.cluster.lock().previews.insert(
-        ("preview-orphan".into(), "pr-orphan".into()),
+    h.insert_preview(
+        "preview-orphan",
+        "pr-orphan",
+        "preview-orphan-uid",
         json!({
-            "apiVersion": "stack.gamja.io/v1alpha1",
-            "kind": "GamjaPreview",
-            "metadata": {
-                "uid": "preview-orphan-uid",
-                "resourceVersion": "1",
-                "name": "pr-orphan",
-                "namespace": "preview-orphan",
-                "generation": 1
-            },
-            "spec": {
-                "stack": base_stack_spec_json(false),
-                "appServiceAccount": "preview-app"
-            }
+            "stack": base_stack_spec_json(false),
+            "appServiceAccount": "preview-app"
         }),
+        None,
     );
     controller
         .reconcile(&h.ctx, "preview-orphan", "pr-orphan")
@@ -1960,56 +1623,19 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
 
     // First sweep at T0: records missing, does NOT destroy before 1h grace.
     assert_eq!(controller.sweep_once(&h.ctx).await, 0);
-    assert!(
-        h.sqs_pool
-            .sqs_client()?
-            .get_queue_url(&GetQueueUrlReq {
-                namespace: ACCOUNT.into(),
-                queue_name: "work--pr-orphan".into(),
-                ..Default::default()
-            })
-            .await
-            .is_ok()
-    );
+    assert!(h.queue_exists("work--pr-orphan").await?);
 
     // Inside 1h grace (59m elapsed): must NOT destroy yet!
     clock.advance_secs(59 * 60);
     assert_eq!(controller.sweep_once(&h.ctx).await, 0);
-    assert!(
-        h.sqs_pool
-            .sqs_client()?
-            .get_queue_url(&GetQueueUrlReq {
-                namespace: ACCOUNT.into(),
-                queue_name: "work--pr-orphan".into(),
-                ..Default::default()
-            })
-            .await
-            .is_ok()
-    );
+    assert!(h.queue_exists("work--pr-orphan").await?);
 
     // Past 1h grace (61m elapsed): orphan sweep destroys ONLY `pr-orphan`!
     clock.advance_secs(2 * 60);
     assert_eq!(controller.sweep_once(&h.ctx).await, 1);
 
-    assert!(
-        h.sqs_pool
-            .sqs_client()?
-            .get_queue_url(&GetQueueUrlReq {
-                namespace: ACCOUNT.into(),
-                queue_name: "work--pr-orphan".into(),
-                ..Default::default()
-            })
-            .await
-            .is_err()
-    );
-    let orphan_branch = BranchName::parse("pr-orphan").expect("branch");
-    assert!(matches!(
-        h.branch_pool.branch_client()?.get(
-            &stack_auth_ctx(),
-            &stack_branch_name("shop", &orphan_branch)
-        ),
-        Err(StackBranchError::StackNotFound(_))
-    ));
+    assert!(!h.queue_exists("work--pr-orphan").await?);
+    h.assert_branch_absent("pr-orphan")?;
 
     // ALL THREE REFUSALS VERIFIED:
     let (main_digest_after, _) = snapshot_main(&h).await?;
@@ -2053,7 +1679,8 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
 async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table() -> Result<()> {
     let h = PreviewHarness::start(&["shop", "preview-peer", "preview-fin", "preview-ttl"]).await?;
     assert_eq!(
-        h.node
+        h.agent
+            .node
             .table_router()
             .expect("table router")
             .all_shard_engines()?
@@ -2065,32 +1692,23 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
     let (main_digest_before, main_snapshot_before) = snapshot_main(&h).await?;
 
     let t0_ms = now_secs() * 1000;
-    let clock = FakeClock::new_ms(t0_ms);
+    let clock = ManualClock::arc(t0_ms);
     let controller = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
     let created_ts = k8s_openapi::jiff::Timestamp::from_millisecond(t0_ms as i64)
         .expect("ts")
         .to_string();
 
     let insert_preview = |ns: &str, name: &str, uid: &str, ttl: &str| {
-        h.cluster.lock().previews.insert(
-            (ns.into(), name.into()),
+        h.insert_preview(
+            ns,
+            name,
+            uid,
             json!({
-                "apiVersion": "stack.gamja.io/v1alpha1",
-                "kind": "GamjaPreview",
-                "metadata": {
-                    "uid": uid,
-                    "resourceVersion": "1",
-                    "name": name,
-                    "namespace": ns,
-                    "generation": 1,
-                    "creationTimestamp": created_ts
-                },
-                "spec": {
-                    "stack": base_stack_spec_json(false),
-                    "appServiceAccount": "preview-app",
-                    "ttl": ttl
-                }
+                "stack": base_stack_spec_json(false),
+                "appServiceAccount": "preview-app",
+                "ttl": ttl
             }),
+            Some(&created_ts),
         );
     };
 
@@ -2174,24 +1792,8 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
                 .contains_key(&("preview-fin".into(), "pr-fin-gamja".into()))
         );
     }
-    assert!(
-        h.sqs_pool
-            .sqs_client()?
-            .get_queue_url(&GetQueueUrlReq {
-                namespace: ACCOUNT.into(),
-                queue_name: "work--pr-fin".into(),
-                ..Default::default()
-            })
-            .await
-            .is_err()
-    );
-    let fin_branch = BranchName::parse("pr-fin").expect("branch");
-    assert!(matches!(
-        h.branch_pool
-            .branch_client()?
-            .get(&stack_auth_ctx(), &stack_branch_name("shop", &fin_branch)),
-        Err(StackBranchError::StackNotFound(_))
-    ));
+    assert!(!h.queue_exists("work--pr-fin").await?);
+    h.assert_branch_absent("pr-fin")?;
 
     // 3. Preview deploy + TTL expiry cleanup while `pr-peer`'s branched user table still shares shard 0.
     insert_preview("preview-ttl", "pr-ttl", "preview-ttl-shared-uid", "1h");
@@ -2199,17 +1801,7 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
         .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
         .await
         .expect("deploy pr-ttl on shared shard");
-    assert!(
-        h.sqs_pool
-            .sqs_client()?
-            .get_queue_url(&GetQueueUrlReq {
-                namespace: ACCOUNT.into(),
-                queue_name: "work--pr-ttl".into(),
-                ..Default::default()
-            })
-            .await
-            .is_ok()
-    );
+    assert!(h.queue_exists("work--pr-ttl").await?);
     clock.advance_secs(3660);
     controller
         .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
@@ -2219,58 +1811,17 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
         .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
         .await
         .expect("idempotent TTL expiry cleanup on shared shard");
-    {
-        let c = h.cluster.lock();
-        let cr = &c.previews[&("preview-ttl".into(), "pr-ttl".into())];
-        assert_eq!(cr["status"]["conditions"][0]["type"], "Ready");
-        assert_eq!(cr["status"]["conditions"][0]["status"], "False");
-        assert_eq!(cr["status"]["conditions"][0]["reason"], "Expired");
-        assert_eq!(cr["status"]["expired"], true);
-        assert!(
-            !c.configmaps
-                .contains_key(&("preview-ttl".into(), "pr-ttl-gamja".into()))
-        );
-    }
-    assert!(
-        h.sqs_pool
-            .sqs_client()?
-            .get_queue_url(&GetQueueUrlReq {
-                namespace: ACCOUNT.into(),
-                queue_name: "work--pr-ttl".into(),
-                ..Default::default()
-            })
-            .await
-            .is_err()
-    );
-    let ttl_branch = BranchName::parse("pr-ttl").expect("branch");
-    assert!(matches!(
-        h.branch_pool
-            .branch_client()?
-            .get(&stack_auth_ctx(), &stack_branch_name("shop", &ttl_branch)),
-        Err(StackBranchError::StackNotFound(_))
-    ));
+    h.assert_preview_expired("preview-ttl", "pr-ttl").await?;
 
     // 4. Both the independent branched user table (`pr-peer`) and `main` remain intact.
-    for (pk, expected_v) in [
-        ("main-item", "baseline"),
-        ("peer-only", "alive-on-shared-shard"),
-    ] {
-        let get_req = GetItemReq {
-            table_id: orders_schema.id,
-            key: table_key_s(pk),
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: Default::default(),
-        };
-        let got = match btc.call(BranchTableRpcReqRef::GetItem {
-            req: &get_req,
-            ctx: &peer_branch_ctx,
-        })? {
-            BranchTableRpcResp::GetItem(resp) => resp.item.expect("peer branch item intact"),
-            other => panic!("unexpected branch get response: {other:?}"),
-        };
-        assert_eq!(got["v"], AttributeValue::S(expected_v.into()));
-    }
+    h.assert_branch_items(
+        orders_schema.id,
+        &peer_branch_ctx,
+        &[
+            ("main-item", "baseline"),
+            ("peer-only", "alive-on-shared-shard"),
+        ],
+    )?;
     let (main_digest_after, main_snapshot_after) = snapshot_main(&h).await?;
     assert_eq!(main_snapshot_after, main_snapshot_before);
     assert_eq!(main_digest_after, main_digest_before);
