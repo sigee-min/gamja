@@ -1,15 +1,65 @@
-//! JSON request decoders for Hybrid and Multi-Vector search.
+//! JSON request decoders for Dense, Hybrid, and Multi-Vector search.
 
-use super::decode_payload_predicate;
+use super::{decode_payload_predicate, get_str};
 use crate::table::{
-    dynamo::{decode_f32_vector, decode_multi_vector, decode_sparse_vector},
+    dynamo::{
+        decode_attr_names, decode_attr_value, decode_attr_values, decode_f32_vector,
+        decode_multi_vector, decode_sparse_vector,
+    },
     error::DynamoError,
-    vector::http::{decode_partition_key_flex, get_str},
 };
 use contracts::table::{
-    AttributeValue, FusionStrategy, HybridQueryReq, MultiVectorQueryReq, TableSchema,
+    AttributeType, AttributeValue, FilterExpr, FusionStrategy, HybridQueryReq, KeyScalar,
+    MultiVectorQueryReq, PayloadPredicate, TableSchema, VectorQueryReq,
 };
 use serde_json::{Map, Value};
+
+pub(in crate::table::vector) fn decode_vector_query_req(
+    body: &Value,
+    schema: &TableSchema,
+) -> Result<VectorQueryReq, DynamoError> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| DynamoError::validation("vector query body must be a JSON object"))?;
+    let index_name = get_str(obj, &["IndexName", "index_name"])
+        .ok_or_else(|| DynamoError::validation("vector query requires IndexName / index_name"))?;
+    let vec_val = obj
+        .get("Vector")
+        .or_else(|| obj.get("vector"))
+        .ok_or_else(|| DynamoError::validation("vector query requires Vector / vector"))?;
+    let vector = decode_f32_vector(vec_val)?;
+    let partition_key = decode_opt_pk_hint(obj, schema)?;
+    let names = decode_attr_names(
+        obj.get("ExpressionAttributeNames")
+            .or_else(|| obj.get("expr_attr_names")),
+    )?;
+    let values = decode_attr_values(
+        obj.get("ExpressionAttributeValues")
+            .or_else(|| obj.get("expr_attr_values")),
+    )?;
+    let filter = get_str(obj, &["FilterExpression", "filter"]).map(|expr| FilterExpr {
+        expression: expr.to_owned(),
+        expr_attr_names: names,
+        expr_attr_values: values,
+    });
+
+    let req = VectorQueryReq {
+        table_id: schema.id,
+        index_name: index_name.to_owned(),
+        partition_key,
+        vector,
+        top_k: opt_usize(obj, &["TopK", "top_k"]).unwrap_or(10),
+        nprobe: opt_usize(obj, &["Nprobe", "nprobe"]),
+        oversample: opt_usize(obj, &["Oversample", "oversample"]),
+        filter,
+        consistent_read: bool_field(obj, &["ConsistentRead", "consistent_read"], false),
+        include_vector: bool_field(obj, &["IncludeVector", "include_vector"], false),
+        include_item: bool_field(obj, &["IncludeItem", "include_item"], true),
+    };
+    req.validate()
+        .map_err(|e| DynamoError::validation(e.to_string()))?;
+    Ok(req)
+}
 
 pub(in crate::table::vector) fn decode_hybrid_query_req(
     body: &Value,
@@ -33,31 +83,7 @@ pub(in crate::table::vector) fn decode_hybrid_query_req(
         Some(Value::Null) | None => FusionStrategy::Rrf { k: 60 },
         Some(v) => decode_fusion_strategy(v)?,
     };
-    let payload_filter = match obj
-        .get("PayloadFilter")
-        .or_else(|| obj.get("payload_filter"))
-    {
-        Some(Value::Null) | None => None,
-        Some(v) => Some(decode_payload_predicate(v, 0)?),
-    };
-    let top_k = obj
-        .get("TopK")
-        .or_else(|| obj.get("top_k"))
-        .and_then(Value::as_u64)
-        .unwrap_or(10) as usize;
-    let nprobe = obj
-        .get("Nprobe")
-        .or_else(|| obj.get("nprobe"))
-        .and_then(Value::as_u64)
-        .map(|v| v as usize);
-    let ef_search = obj
-        .get("EfSearch")
-        .or_else(|| obj.get("ef_search"))
-        .and_then(Value::as_u64)
-        .map(|v| v as usize);
-    let consistent_read = bool_field(obj, &["ConsistentRead", "consistent_read"], false);
-    let include_item = bool_field(obj, &["IncludeItem", "include_item"], true);
-    let explain = bool_field(obj, &["Explain", "explain"], false);
+    let payload_filter = decode_opt_payload_filter(obj)?;
     let pk_hint = decode_opt_pk_hint(obj, schema)?;
 
     let req = HybridQueryReq {
@@ -69,12 +95,12 @@ pub(in crate::table::vector) fn decode_hybrid_query_req(
         text_query,
         fusion,
         payload_filter,
-        top_k,
-        nprobe,
-        ef_search,
-        consistent_read,
-        include_item,
-        explain,
+        top_k: opt_usize(obj, &["TopK", "top_k"]).unwrap_or(10),
+        nprobe: opt_usize(obj, &["Nprobe", "nprobe"]),
+        ef_search: opt_usize(obj, &["EfSearch", "ef_search"]),
+        consistent_read: bool_field(obj, &["ConsistentRead", "consistent_read"], false),
+        include_item: bool_field(obj, &["IncludeItem", "include_item"], true),
+        explain: bool_field(obj, &["Explain", "explain"], false),
     };
     req.validate()
         .map_err(|e| DynamoError::validation(e.to_string()))?;
@@ -95,21 +121,7 @@ pub(in crate::table::vector) fn decode_multivec_query_req(
         .or_else(|| obj.get("query_vectors"))
         .ok_or_else(|| DynamoError::validation("multi-vector query requires QueryVectors"))?;
     let query_vectors = decode_multi_vector(vec_val)?;
-    let payload_filter = match obj
-        .get("PayloadFilter")
-        .or_else(|| obj.get("payload_filter"))
-    {
-        Some(Value::Null) | None => None,
-        Some(v) => Some(decode_payload_predicate(v, 0)?),
-    };
-    let top_k = obj
-        .get("TopK")
-        .or_else(|| obj.get("top_k"))
-        .and_then(Value::as_u64)
-        .unwrap_or(10) as usize;
-    let consistent_read = bool_field(obj, &["ConsistentRead", "consistent_read"], false);
-    let include_item = bool_field(obj, &["IncludeItem", "include_item"], true);
-    let explain = bool_field(obj, &["Explain", "explain"], false);
+    let payload_filter = decode_opt_payload_filter(obj)?;
     let pk_hint = decode_opt_pk_hint(obj, schema)?;
 
     let req = MultiVectorQueryReq {
@@ -117,14 +129,26 @@ pub(in crate::table::vector) fn decode_multivec_query_req(
         index_name: index_name.to_owned(),
         query_vectors,
         payload_filter,
-        top_k,
-        consistent_read,
-        include_item,
-        explain,
+        top_k: opt_usize(obj, &["TopK", "top_k"]).unwrap_or(10),
+        consistent_read: bool_field(obj, &["ConsistentRead", "consistent_read"], false),
+        include_item: bool_field(obj, &["IncludeItem", "include_item"], true),
+        explain: bool_field(obj, &["Explain", "explain"], false),
     };
     req.validate()
         .map_err(|e| DynamoError::validation(e.to_string()))?;
     Ok((req, pk_hint))
+}
+
+fn decode_opt_payload_filter(
+    obj: &Map<String, Value>,
+) -> Result<Option<PayloadPredicate>, DynamoError> {
+    match obj
+        .get("PayloadFilter")
+        .or_else(|| obj.get("payload_filter"))
+    {
+        Some(Value::Null) | None => Ok(None),
+        Some(v) => Ok(Some(decode_payload_predicate(v, 0)?)),
+    }
 }
 
 fn decode_opt_pk_hint(
@@ -138,6 +162,45 @@ fn decode_opt_pk_hint(
             schema.key_schema.partition_key.kind,
         )?)),
     }
+}
+
+fn decode_partition_key_flex(
+    val: &Value,
+    expected: AttributeType,
+) -> Result<AttributeValue, DynamoError> {
+    if val.is_object() {
+        return decode_attr_value(val);
+    }
+    match (val, expected) {
+        (Value::String(s), AttributeType::String) => {
+            KeyScalar::String(s.clone())
+                .validate()
+                .map_err(|e| DynamoError::validation(e.to_string()))?;
+            Ok(AttributeValue::S(s.clone()))
+        }
+        (Value::Number(n), AttributeType::Number) => {
+            let s = n.to_string();
+            KeyScalar::Number(s.clone())
+                .validate()
+                .map_err(|e| DynamoError::validation(e.to_string()))?;
+            Ok(AttributeValue::N(s))
+        }
+        (Value::String(s), AttributeType::Number) => {
+            KeyScalar::Number(s.clone())
+                .validate()
+                .map_err(|e| DynamoError::validation(e.to_string()))?;
+            Ok(AttributeValue::N(s.clone()))
+        }
+        _ => Err(DynamoError::validation(
+            "partition_key does not match table partition key type",
+        )),
+    }
+}
+
+fn opt_usize(obj: &Map<String, Value>, keys: &[&str]) -> Option<usize> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_u64))
+        .map(|v| v as usize)
 }
 
 fn bool_field(obj: &Map<String, Value>, keys: &[&str], default: bool) -> bool {

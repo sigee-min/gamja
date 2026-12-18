@@ -122,23 +122,20 @@ impl AsRef<[Access<Resource>]> for Footprint {
 
 /// One projection and checkpoint owner for the protocols sharing this Store.
 pub struct Shared<D, const SLOTS: usize> {
-    pub block: block::approval::View,
-    pub files: files_approval::View,
-    pub objects: object_approval::View,
-    merges: object_merge::View,
+    pub(crate) projection: slot_window::ProjectionWindow,
+    _pin_cache: Arc<crate::branch::BranchPinPresenceCache>,
     pub executor: Executor<Footprint, D, SLOTS>,
     table_kv_observer: table_kv::ProjectObserverSlot,
 }
 
 impl<D, const SLOTS: usize> Shared<D, SLOTS> {
     pub(crate) fn recover(pool: &Pool, lanes: [Shard; 2]) -> Result<Self> {
-        let block = block::approval::View::new(pool.store.clone())?;
-        let files = files_approval::View::new(pool.store.clone())?;
-        let objects = object_approval::View::new(pool.store.clone())?;
-        let merges = object_merge::View::new(pool)?;
+        let projection =
+            slot_window::ProjectionWindow::new(pool.store.clone(), "Pool approval projection")?;
+        let pin_cache = crate::branch::pin_cache_for_store(pool.store.id());
         let journal = ApprovalJournal::recover(lanes, |payload, record, decision| {
             project_decision(
-                (&block, &files, &objects, &merges),
+                &projection,
                 pool,
                 payload,
                 record,
@@ -155,10 +152,8 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             ));
         }
         Ok(Self {
-            block,
-            files,
-            objects,
-            merges,
+            projection,
+            _pin_cache: pin_cache,
             executor: Executor::new(journal)?,
             table_kv_observer: parking_lot::RwLock::new(None),
         })
@@ -174,7 +169,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         router: Option<&ShardProjectHook>,
     ) -> Result<()> {
         project_decision(
-            (&self.block, &self.files, &self.objects, &self.merges),
+            &self.projection,
             runtime.pool(),
             payload,
             record,
@@ -192,7 +187,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         self.executor.checkpoint_prepared(
             maximum,
             |through| {
-                let datasets = self.files.checkpoint_datasets(through)?;
+                let datasets = files_approval::checkpoint_datasets(&self.projection, through)?;
                 let count = datasets.iter().flatten().count();
                 let memory = pool
                     .store
@@ -243,7 +238,8 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                         &mut event_guards.borrow_mut(),
                     )
                 } else if object_merge::matches(&decision) {
-                    self.merges.checkpoint(
+                    object_merge::checkpoint(
+                        &self.projection,
                         tx,
                         pool,
                         payload,
@@ -261,12 +257,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                     Err(unknown_decision())
                 }
             },
-            |cut| {
-                self.block.retire(cut)?;
-                self.files.retire(cut)?;
-                self.merges.retire(cut)?;
-                self.objects.retire(cut)
-            },
+            |cut| self.projection.retire(cut),
         )
     }
 }
@@ -278,12 +269,7 @@ struct ProjectionOptions<'a> {
 
 /// The single dispatch of a committed approval decision to the view that owns its kind.
 fn project_decision(
-    (block, files, objects, merges): (
-        &block::approval::View,
-        &files_approval::View,
-        &object_approval::View,
-        &object_merge::View,
-    ),
+    projection: &slot_window::ProjectionWindow,
     pool: &Pool,
     payload: Payload<'_>,
     record: &Record,
@@ -338,7 +324,7 @@ fn project_decision(
         });
     }
     if block::approval::matches(&decision) {
-        block.project(payload, record, decision)
+        block::approval::project(projection, payload, record, decision)
     } else if files_approval::matches(&decision) {
         if pool
             .metadata
@@ -346,11 +332,11 @@ fn project_decision(
         {
             return Ok(());
         }
-        files.project(payload, record, decision)
+        files_approval::project(projection, payload, record, decision)
     } else if object_approval::matches(&decision) {
-        objects.project(payload, record, decision)
+        object_approval::project(projection, payload, record, decision)
     } else if object_merge::matches(&decision) {
-        merges.project(payload, record, decision)
+        object_merge::project(projection, pool, payload, record, decision)
     } else if table_kv::matches(&decision) {
         table_kv::project(
             store,

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 const VERSION: &str = "v1";
 
 /// Only the verifying service supplies this field on the private RPC.
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SigningSession([u8; 32]);
 
 impl SigningSession {

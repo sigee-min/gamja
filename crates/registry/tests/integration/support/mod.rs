@@ -282,29 +282,6 @@ pub fn load_upload_val(t: &PlatformTableClient, key: &str) -> Option<Vec<u8>> {
         })
 }
 
-pub fn save_upload_val(t: &PlatformTableClient, key: &str, bytes: &[u8]) {
-    let tid = t.ensure_table(&registry_uploads_spec()).unwrap();
-    let (kind, item_key) = key.split_once('/').unwrap_or((key, ""));
-    let rev = ChunkId::from_bytes(bytes);
-    let item = BTreeMap::from([
-        ("record_kind".to_owned(), AttributeValue::S(kind.to_owned())),
-        (
-            "item_key".to_owned(),
-            AttributeValue::S(item_key.to_owned()),
-        ),
-        ("val".to_owned(), AttributeValue::B(bytes.to_vec())),
-        ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
-    ]);
-    t.tables()
-        .put_item(&PutItemReq {
-            table_id: tid,
-            item,
-            condition: None,
-            return_values: ReturnValues::None,
-        })
-        .unwrap();
-}
-
 pub fn list_upload_keys(t: &PlatformTableClient, prefix: &str) -> Vec<String> {
     let tid = t.ensure_table(&registry_uploads_spec()).unwrap();
     let (kind, sk_prefix) = prefix.split_once('/').unwrap_or((prefix, ""));

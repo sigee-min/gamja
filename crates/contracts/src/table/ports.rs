@@ -179,34 +179,3 @@ pub trait TableDdlPort: Send + Sync {
     fn list_tables(&self) -> Result<Vec<TableSchema>>;
     fn delete_table(&self, table_id: TableId) -> Result<()>;
 }
-
-/// Single canonical table of straight-through unary Table RPC operations shared across
-/// `contracts::table::codec`, `transport::TableClient`, and `transport::server::table`.
-///
-/// Format per entry:
-/// `port, method, arg_mode, req_variant, req_ty, resp_variant, resp_ty, op_kind;`
-#[macro_export]
-macro_rules! for_each_table_op {
-    ($cb:ident) => {
-        $cb! {
-            table, put_item, ref, PutItem, $crate::table::PutItemReq, PutItem, $crate::table::PutItemResp, write;
-            table, get_item, ref, GetItem, $crate::table::GetItemReq, GetItem, $crate::table::GetItemResp, read;
-            table, update_item, ref, UpdateItem, $crate::table::UpdateItemReq, UpdateItem, $crate::table::UpdateItemResp, write;
-            table, delete_item, ref, DeleteItem, $crate::table::DeleteItemReq, DeleteItem, $crate::table::DeleteItemResp, write;
-            table, query, ref, Query, $crate::table::QueryReq, Query, $crate::table::QueryResp, read;
-            scan, scan, ref, Scan, $crate::table::ScanReq, Scan, $crate::table::ScanResp, read;
-            table, batch_get, ref, BatchGet, $crate::table::BatchGetReq, BatchGet, $crate::table::BatchGetResp, read;
-            table, batch_write, ref, BatchWrite, $crate::table::BatchWriteReq, BatchWrite, $crate::table::BatchWriteResp, write;
-            table, transact_write, ref, TransactWrite, $crate::table::TransactWriteReq, TransactWrite, $crate::table::TransactWriteResp, write;
-            table, prepare_transact_item, ref, PrepareTransact, $crate::table::PrepareTransactReq, PrepareTransact, $crate::table::PrepareTransactResp, write;
-            table, commit_transact, copy, CommitTransact, $crate::table::CommitTransactReq, Ack, (), write;
-            table, abort_transact, copy, AbortTransact, $crate::table::AbortTransactReq, Ack, (), write;
-            vector, vector_query, ref, VectorQuery, $crate::table::VectorQueryReq, VectorQuery, $crate::table::VectorQueryResp, vector_full;
-            stream, poll_cdc, copy, PollCdc, $crate::table::PollCdcReq, PollCdc, $crate::table::PollCdcResp, read;
-            table, table_metrics, val, GetMetrics, $crate::table::TableId, Metrics, $crate::table::TableMetricsSnapshot, read;
-            vector, hybrid_query, ref, HybridQuery, $crate::table::HybridQueryReq, HybridQuery, $crate::table::HybridQueryResp, vector_nprobe;
-            vector, multi_vector_query, ref, MultiVectorQuery, $crate::table::MultiVectorQueryReq, MultiVectorQuery, $crate::table::MultiVectorQueryResp, vector_none;
-            stream, apply_gsi_batch, ref, ApplyGsiBatch, $crate::table::ApplyGsiBatchReq, Ack, (), write_gsi;
-        }
-    };
-}

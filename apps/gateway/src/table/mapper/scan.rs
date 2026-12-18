@@ -1,15 +1,13 @@
 //! `Scan` mapper (single- and multi-partition) for DynamoDB JSON 1.0.
 
-use super::{as_obj, opt_str, require_table_name};
+use super::{as_obj, item::encode_item_page, opt_str, require_table_name};
 use crate::table::{
     admission::{TableAdmissionController, read_cost_rcu},
     coordinator_2pc::PartitionExecutor,
-    dynamo::{decode_attr_names, decode_attr_values, decode_key, encode_item, encode_key},
+    dynamo::{decode_attr_names, decode_attr_values, decode_key, encode_key},
     error::{DynamoError, DynamoErrorMapper},
 };
-use contracts::table::{
-    FilterExpr, PartitionId, PartitionRange, ScanReq, ScanResp, TableBranchContext,
-};
+use contracts::table::{FilterExpr, PartitionRange, ScanReq, ScanResp, TableBranchContext};
 use serde_json::Value;
 
 pub(super) fn handle_scan(
@@ -81,20 +79,11 @@ pub(super) fn handle_scan(
         }
     };
 
-    let items: Vec<Value> = resp
-        .items
-        .iter()
-        .map(|it| encode_item(it).map(Value::Object))
-        .collect::<Result<_, _>>()?;
-    let mut out = serde_json::json!({
-        "Items": items,
-        "Count": resp.items.len(),
-        "ScannedCount": resp.scanned_count,
-    });
-    if let Some(lek) = &resp.last_evaluated_key {
-        out["LastEvaluatedKey"] = Value::Object(encode_key(lek, &schema.key_schema));
-    }
-    Ok(out)
+    let lek = resp
+        .last_evaluated_key
+        .as_ref()
+        .map(|k| Value::Object(encode_key(k, &schema.key_schema)));
+    encode_item_page(&resp.items, resp.scanned_count, lek)
 }
 
 fn find_start_partition(partitions: &[PartitionRange], pk: &[u8]) -> usize {
@@ -104,15 +93,6 @@ fn find_start_partition(partitions: &[PartitionRange], pk: &[u8]) -> usize {
     } else {
         0
     }
-}
-
-fn scan_single_partition(
-    req: &ScanReq,
-    part_id: PartitionId,
-    executor: &dyn PartitionExecutor,
-) -> Result<ScanResp, DynamoError> {
-    let port = executor.scan_port_for_partition(req.table_id, part_id)?;
-    port.scan(req).map_err(DynamoErrorMapper::from_model_error)
 }
 
 fn scan_multi_partition(
@@ -137,7 +117,10 @@ fn scan_multi_partition(
         if req.limit == 0 {
             break;
         }
-        let sub = scan_single_partition(&req, part.id, executor)?;
+        let port = executor.scan_port_for_partition(req.table_id, part.id)?;
+        let sub = port
+            .scan(&req)
+            .map_err(DynamoErrorMapper::from_model_error)?;
         req.exclusive_start_key = None;
         req.limit = req.limit.saturating_sub(sub.scanned_count);
         scanned_count += sub.scanned_count;

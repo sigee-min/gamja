@@ -6,41 +6,47 @@ use crate::{
         ResponseBody, ServerState, dispatch::RpcRequest, limits, reply_error,
         routes::ReplicationRoute, work,
     },
-    wire::{self, Decoder},
+    wire,
 };
-use contracts::replication::QuorumReplica;
+use contracts::{
+    controller::VoteRequest,
+    replication::{FetchLogRequest, QuorumReplica, ReadFenceRequest},
+};
 use hyper::Response;
-use model::{Error, Result, io::Class};
+use model::{Error, io::Class};
 use std::sync::Arc;
-
-fn require_quorum(state: &ServerState) -> Result<Arc<dyn QuorumReplica>> {
-    state.services.replication.quorum.clone().ok_or_else(|| {
-        Error::InvalidArgument("replication listener does not serve Tier 1 quorum".into())
-    })
-}
 
 pub(crate) async fn handle(
     route: ReplicationRoute,
     request: RpcRequest,
     state: &ServerState,
 ) -> Response<ResponseBody> {
+    let Some(quorum) = state.services.replication.quorum.clone() else {
+        return reply_error(Error::InvalidArgument(
+            "replication listener does not serve Tier 1 quorum".into(),
+        ));
+    };
     match route {
-        ReplicationRoute::Replicate => match require_quorum(state) {
-            Ok(quorum) => replicate_batch(request, quorum, state).await,
-            Err(err) => reply_error(err),
-        },
-        ReplicationRoute::Fence => match require_quorum(state) {
-            Ok(quorum) => read_fence(request, quorum, state).await,
-            Err(err) => reply_error(err),
-        },
-        ReplicationRoute::Fetch => match require_quorum(state) {
-            Ok(quorum) => fetch_log(request, quorum, state).await,
-            Err(err) => reply_error(err),
-        },
-        ReplicationRoute::Vote => match require_quorum(state) {
-            Ok(quorum) => request_vote(request, quorum, state).await,
-            Err(err) => reply_error(err),
-        },
+        ReplicationRoute::Replicate => replicate_batch(request, quorum, state).await,
+        ReplicationRoute::Fence => {
+            work::message_class(request.into_body(), state, Class::Control, move |bytes| {
+                let req: ReadFenceRequest =
+                    repl_wire::decode_cmd_req(bytes, repl_wire::CMD_READ_FENCE)?;
+                req.validate()?;
+                repl_wire::encode_read_fence_reply(quorum.read_fence(req)?)
+            })
+            .await
+        }
+        ReplicationRoute::Vote => {
+            work::message_class(request.into_body(), state, Class::Control, move |bytes| {
+                let req: VoteRequest =
+                    repl_wire::decode_cmd_req(bytes, repl_wire::CMD_REQUEST_VOTE)?;
+                req.validate()?;
+                repl_wire::encode_resp(&quorum.request_vote(req)?)
+            })
+            .await
+        }
+        ReplicationRoute::Fetch => fetch_log(request, quorum, state).await,
     }
 }
 
@@ -82,42 +88,6 @@ async fn replicate_batch(
     .await
 }
 
-async fn read_fence(
-    request: RpcRequest,
-    quorum: Arc<dyn QuorumReplica>,
-    state: &ServerState,
-) -> Response<ResponseBody> {
-    work::message_class(request.into_body(), state, Class::Control, move |bytes| {
-        let (cmd, mut d) = Decoder::request(bytes)?;
-        if cmd != repl_wire::CMD_READ_FENCE {
-            return Err(Error::InvalidArgument("invalid ReadFence command".into()));
-        }
-        let req = repl_wire::decode_read_fence_request(&mut d)?;
-        d.finish()?;
-        let reply = quorum.read_fence(req)?;
-        repl_wire::encode_read_fence_reply(reply)
-    })
-    .await
-}
-
-async fn request_vote(
-    request: RpcRequest,
-    quorum: Arc<dyn QuorumReplica>,
-    state: &ServerState,
-) -> Response<ResponseBody> {
-    work::message_class(request.into_body(), state, Class::Control, move |bytes| {
-        let (cmd, mut d) = Decoder::request(bytes)?;
-        if cmd != repl_wire::CMD_REQUEST_VOTE {
-            return Err(Error::InvalidArgument("invalid RequestVote command".into()));
-        }
-        let req = repl_wire::decode_vote_request(&mut d)?;
-        d.finish()?;
-        let reply = quorum.request_vote(req)?;
-        repl_wire::encode_vote_reply(reply)
-    })
-    .await
-}
-
 async fn fetch_log(
     request: RpcRequest,
     quorum: Arc<dyn QuorumReplica>,
@@ -137,15 +107,11 @@ async fn fetch_log(
         Ok(bytes) => bytes,
         Err(error) => return reply_error(error),
     };
-    let req = match (|| {
-        let (cmd, mut d) = Decoder::request(&bytes)?;
-        if cmd != repl_wire::CMD_FETCH_LOG {
-            return Err(Error::InvalidArgument("invalid FetchLog command".into()));
-        }
-        let req = repl_wire::decode_fetch_log_request(&mut d)?;
-        d.finish()?;
-        Ok(req)
-    })() {
+    let req: FetchLogRequest = match repl_wire::decode_cmd_req(&bytes, repl_wire::CMD_FETCH_LOG)
+        .and_then(|req: FetchLogRequest| {
+            req.validate()?;
+            Ok(req)
+        }) {
         Ok(req) => req,
         Err(error) => return reply_error(error),
     };

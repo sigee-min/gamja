@@ -1,7 +1,10 @@
-use super::{TableServices, op::exec_rpc_request, require_directory, require_platform_ensure};
+use super::{
+    TableServices, op::exec_rpc_request, require_directory, require_platform_ensure,
+    run_table_message,
+};
 use crate::{
     metrics::RpcMetrics,
-    server::{ResponseBody, ServerState, dispatch::RpcRequest, rbac, reply_error, work},
+    server::{ResponseBody, ServerState, dispatch::RpcRequest, rbac},
 };
 use contracts::table::{
     MAX_PLATFORM_WIRE_FRAME_BYTES, PlatformService, ReturnValues, TableRpcRequest,
@@ -20,31 +23,20 @@ pub(in crate::server) async fn platform_op(
     role: Option<PeerRole>,
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    let (prepared, bytes) = match work::prepare_message_bounded(
-        request.into_body(),
+    run_table_message(
+        request,
         state,
         Class::Control,
         MAX_PLATFORM_WIRE_FRAME_BYTES,
+        move |st, services, bytes| {
+            if bytes.starts_with(model::binary::Magic::StackRegistryRpcWire.as_bytes()) {
+                return st
+                    .services
+                    .publication(role, crate::wire::table::PATH_PLATFORM_RPC, bytes);
+            }
+            dispatch_platform_op(services, role, bytes, &st.rpc_metrics)
+        },
     )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(error) => return reply_error(error),
-    };
-    let state_c = Arc::clone(state);
-    work::run_message(prepared, move || {
-        let Some(services) = &state_c.services.data.table else {
-            return Err(Error::InvalidArgument("unknown RPC service path".into()));
-        };
-        if bytes.starts_with(model::binary::Magic::StackRegistryRpcWire.as_bytes()) {
-            return state_c.services.publication(
-                role,
-                crate::wire::table::PATH_PLATFORM_RPC,
-                &bytes,
-            );
-        }
-        dispatch_platform_op(services, role, &bytes, &state_c.rpc_metrics)
-    })
     .await
 }
 
@@ -53,24 +45,13 @@ pub(in crate::server) async fn platform_ensure(
     role: Option<PeerRole>,
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    let (prepared, bytes) = match work::prepare_message_bounded(
-        request.into_body(),
+    run_table_message(
+        request,
         state,
         Class::Control,
         MAX_PLATFORM_WIRE_FRAME_BYTES,
+        move |_, services, bytes| dispatch_platform_ensure(services, role, bytes),
     )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(error) => return reply_error(error),
-    };
-    let state_c = Arc::clone(state);
-    work::run_message(prepared, move || {
-        let Some(services) = &state_c.services.data.table else {
-            return Err(Error::InvalidArgument("unknown RPC service path".into()));
-        };
-        dispatch_platform_ensure(services, role, &bytes)
-    })
     .await
 }
 

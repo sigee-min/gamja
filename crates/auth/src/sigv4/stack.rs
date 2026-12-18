@@ -456,9 +456,13 @@ impl Authority {
             quarantine,
             second_boundary.min(competing),
         )?;
-        let guards = if matches!(kind, Kind::IamRole | Kind::IamPolicy)
-            && publication.is_some_and(|c| c.action != Action::Recover)
-        {
+        let allow_second_boundary_reauth = publication.is_some_and(|c| {
+            (matches!(kind, Kind::IamRole | Kind::IamPolicy) && c.action != Action::Recover)
+                || (kind == Kind::Table
+                    && c.action == Action::Create
+                    && !contracts::table::is_platform_table_name(name))
+        });
+        let guards = if allow_second_boundary_reauth {
             guards.with_competing_deadline(competing)
         } else {
             guards

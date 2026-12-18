@@ -76,129 +76,69 @@ pub enum TableForkOp {
     Release(crate::branch::DeleteBranchReq),
 }
 
-/// Wire request routed to [`PATH_BRANCH_TABLE_CALL`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum BranchTableRpcReq {
-    PutItem {
-        req: PutItemReq,
-        ctx: TableBranchContext,
-    },
-    GetItem {
-        req: GetItemReq,
-        ctx: TableBranchContext,
-    },
-    UpdateItem {
-        req: UpdateItemReq,
-        ctx: TableBranchContext,
-    },
-    DeleteItem {
-        req: DeleteItemReq,
-        ctx: TableBranchContext,
-    },
-    Query {
-        req: QueryReq,
-        ctx: TableBranchContext,
-    },
-    Scan {
-        req: ScanReq,
-        ctx: TableBranchContext,
-    },
-    VectorQuery {
-        req: VectorQueryReq,
-        ctx: TableBranchContext,
-    },
-    HybridQuery {
-        req: HybridQueryReq,
-        ctx: TableBranchContext,
-    },
-    MultiVectorQuery {
-        req: MultiVectorQueryReq,
-        ctx: TableBranchContext,
-    },
-    DescribeTable {
-        ctx: TableBranchContext,
-        table_name: String,
-    },
-    Gsi(Box<BranchGsiRequest>),
-    Fork(Box<TableForkRequest>),
-}
+macro_rules! define_branch_table_rpc_req {
+    (
+        ctx { $( $cvar:ident => $cty:ty, )* }
+        extra {
+            DescribeTable { ctx: TableBranchContext, table_name: String },
+            $( $evar:ident => $ety:ty, )*
+        }
+    ) => {
+        /// Wire request routed to [`PATH_BRANCH_TABLE_CALL`].
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        pub enum BranchTableRpcReq {
+            $( $cvar { req: $cty, ctx: TableBranchContext }, )*
+            DescribeTable { ctx: TableBranchContext, table_name: String },
+            $( $evar(Box<$ety>), )*
+        }
 
-/// Borrowed wire request view routed to [`PATH_BRANCH_TABLE_CALL`].
-///
-/// Serializes bit-for-bit identically to [`BranchTableRpcReq`] without cloning
-/// the underlying request or branch context payloads.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-pub enum BranchTableRpcReqRef<'a> {
-    PutItem {
-        req: &'a PutItemReq,
-        ctx: &'a TableBranchContext,
-    },
-    GetItem {
-        req: &'a GetItemReq,
-        ctx: &'a TableBranchContext,
-    },
-    UpdateItem {
-        req: &'a UpdateItemReq,
-        ctx: &'a TableBranchContext,
-    },
-    DeleteItem {
-        req: &'a DeleteItemReq,
-        ctx: &'a TableBranchContext,
-    },
-    Query {
-        req: &'a QueryReq,
-        ctx: &'a TableBranchContext,
-    },
-    Scan {
-        req: &'a ScanReq,
-        ctx: &'a TableBranchContext,
-    },
-    VectorQuery {
-        req: &'a VectorQueryReq,
-        ctx: &'a TableBranchContext,
-    },
-    HybridQuery {
-        req: &'a HybridQueryReq,
-        ctx: &'a TableBranchContext,
-    },
-    MultiVectorQuery {
-        req: &'a MultiVectorQueryReq,
-        ctx: &'a TableBranchContext,
-    },
-    DescribeTable {
-        ctx: &'a TableBranchContext,
-        table_name: &'a String,
-    },
-    Gsi(&'a BranchGsiRequest),
-    Fork(&'a TableForkRequest),
-}
+        /// Borrowed wire request view routed to [`PATH_BRANCH_TABLE_CALL`].
+        ///
+        /// Serializes bit-for-bit identically to [`BranchTableRpcReq`] without cloning
+        /// the underlying request or branch context payloads.
+        #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+        pub enum BranchTableRpcReqRef<'a> {
+            $( $cvar { req: &'a $cty, ctx: &'a TableBranchContext }, )*
+            DescribeTable { ctx: &'a TableBranchContext, table_name: &'a String },
+            $( $evar(&'a $ety), )*
+        }
 
-impl BranchTableRpcReq {
-    /// Canonical `:7000` RPC route path for branch-qualified table operations.
-    pub const fn rpc_path(&self) -> &'static str {
-        PATH_BRANCH_TABLE_CALL
-    }
-
-    /// Borrow this owned wire request as a zero-copy [`BranchTableRpcReqRef`].
-    pub fn as_ref(&self) -> BranchTableRpcReqRef<'_> {
-        match self {
-            Self::Fork(req) => BranchTableRpcReqRef::Fork(req),
-            Self::Gsi(req) => BranchTableRpcReqRef::Gsi(req),
-            Self::PutItem { req, ctx } => BranchTableRpcReqRef::PutItem { req, ctx },
-            Self::GetItem { req, ctx } => BranchTableRpcReqRef::GetItem { req, ctx },
-            Self::UpdateItem { req, ctx } => BranchTableRpcReqRef::UpdateItem { req, ctx },
-            Self::DeleteItem { req, ctx } => BranchTableRpcReqRef::DeleteItem { req, ctx },
-            Self::Query { req, ctx } => BranchTableRpcReqRef::Query { req, ctx },
-            Self::Scan { req, ctx } => BranchTableRpcReqRef::Scan { req, ctx },
-            Self::VectorQuery { req, ctx } => BranchTableRpcReqRef::VectorQuery { req, ctx },
-            Self::HybridQuery { req, ctx } => BranchTableRpcReqRef::HybridQuery { req, ctx },
-            Self::MultiVectorQuery { req, ctx } => {
-                BranchTableRpcReqRef::MultiVectorQuery { req, ctx }
+        impl BranchTableRpcReq {
+            /// Canonical `:7000` RPC route path for branch-qualified table operations.
+            pub const fn rpc_path(&self) -> &'static str {
+                PATH_BRANCH_TABLE_CALL
             }
-            Self::DescribeTable { ctx, table_name } => {
-                BranchTableRpcReqRef::DescribeTable { ctx, table_name }
+
+            /// Borrow this owned wire request as a zero-copy [`BranchTableRpcReqRef`].
+            pub fn as_ref(&self) -> BranchTableRpcReqRef<'_> {
+                match self {
+                    $( Self::$cvar { req, ctx } => BranchTableRpcReqRef::$cvar { req, ctx }, )*
+                    Self::DescribeTable { ctx, table_name } => {
+                        BranchTableRpcReqRef::DescribeTable { ctx, table_name }
+                    }
+                    $( Self::$evar(req) => BranchTableRpcReqRef::$evar(req), )*
+                }
             }
         }
+    };
+}
+
+define_branch_table_rpc_req! {
+    ctx {
+        PutItem => PutItemReq,
+        GetItem => GetItemReq,
+        UpdateItem => UpdateItemReq,
+        DeleteItem => DeleteItemReq,
+        Query => QueryReq,
+        Scan => ScanReq,
+        VectorQuery => VectorQueryReq,
+        HybridQuery => HybridQueryReq,
+        MultiVectorQuery => MultiVectorQueryReq,
+    }
+    extra {
+        DescribeTable { ctx: TableBranchContext, table_name: String },
+        Gsi => BranchGsiRequest,
+        Fork => TableForkRequest,
     }
 }
 

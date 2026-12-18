@@ -7,15 +7,6 @@ use stack::publication::Preparation;
 fn conflict() -> ApplyError {
     ApplyRejection::conflict("table publication conflict").into()
 }
-fn success(meta: &RaftMeta) -> (ApplyOutcome, SnapshotDelta) {
-    (
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: None,
-        },
-        SnapshotDelta::default(),
-    )
-}
 
 // Consult transaction state, including earlier commands in a coalesced batch.
 pub(super) fn check_conflicts(
@@ -76,7 +67,7 @@ fn record(
     let id = work.image.plan.schema.id;
     PENDING.put(tx, &id.get().to_be_bytes(), &work)?;
     meta.revision = meta.revision.saturating_add(1);
-    let (result, mut delta) = success(meta);
+    let (result, mut delta) = ok_unchanged(meta)?;
     delta.catalog.pending_ddl.insert(id, Some(work));
     Ok((result, delta))
 }
@@ -98,7 +89,7 @@ fn prepare(
     let mut reserved = 0;
     for old in PENDING.scan(&tx.open_table(PENDING.def())?)? {
         if old.image == image {
-            return Ok(success(meta));
+            return ok_unchanged(meta);
         }
         if old.image.reference.decision.logical_key() == image.reference.decision.logical_key()
             || old.image.plan.schema.id == s.id
@@ -119,13 +110,7 @@ fn prepare(
     let current = TABLE_CATALOG_TABLE.get_from(&catalog, s.name.as_bytes())?;
     let directory = PARTITION_DIRECTORIES_TABLE.get_from(&dirs, &key)?;
     schema_pub::ensure_no_pending_schema_publication(tx, s.id)?;
-    if tx
-        .open_table(TABLE_SPLIT_OPS_TABLE.def())?
-        .get(key.as_slice())?
-        .is_some()
-    {
-        return Err(conflict());
-    }
+    ensure_no_active_split(tx, s.id)?;
     if image.plan.change == Change::Create {
         let platform = tx.open_table(PLATFORM_TABLE_IDS_TABLE.def())?;
         let owners = TableIdOwners {
@@ -178,7 +163,7 @@ fn resolve(
     let proof = (fingerprint(&p)?, outcome);
     if let Some(old) = CLOSED.get_from(&tx.open_table(CLOSED.def())?, &key)? {
         return if old == proof {
-            Ok(success(meta))
+            ok_unchanged(meta)
         } else {
             Err(conflict())
         };
@@ -193,7 +178,7 @@ fn resolve(
         }
         if outcome == Outcome::Commit {
             if work.committed {
-                return Ok(success(meta));
+                return ok_unchanged(meta);
             }
             work.committed = true;
             return record(tx, meta, work);
@@ -205,7 +190,7 @@ fn resolve(
         PENDING.delete(tx, &id.get().to_be_bytes())?;
         CLOSED.put(tx, &key, &proof)?;
         meta.revision = meta.revision.saturating_add(1);
-        let (result, mut delta) = success(meta);
+        let (result, mut delta) = ok_unchanged(meta)?;
         delta.catalog.pending_ddl.insert(id, None);
         return Ok((result, delta));
     }
@@ -214,7 +199,7 @@ fn resolve(
         return Err(conflict());
     }
     CLOSED.put(tx, &key, &proof)?;
-    Ok(success(meta))
+    ok_unchanged(meta)
 }
 
 fn activate(
@@ -225,7 +210,7 @@ fn activate(
 ) -> ApplyResult {
     let key = id.get().to_be_bytes();
     let Some(work) = PENDING.get_from(&tx.open_table(PENDING.def())?, &key)? else {
-        return Ok(success(meta));
+        return ok_unchanged(meta);
     };
     let image = work.image;
     if !work.committed || fingerprint(&image.reference)? != digest {
@@ -244,11 +229,9 @@ fn activate(
                 .map_err(ApplyRejection::invalid)?
                 .ok_or_else(conflict)?;
             TABLE_CATALOG_TABLE.put(tx, s.name.as_bytes(), &next)?;
-            meta.revision = meta.revision.saturating_add(1);
-            meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
-            let (result, mut delta) = success(meta);
+            let mut delta = SnapshotDelta::default();
             delta.catalog.upsert_tables.push(next);
-            (result, delta)
+            commit_topology_delta(tx, meta, None, delta)?
         }
     };
     PENDING.delete(tx, &key)?;

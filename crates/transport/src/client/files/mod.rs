@@ -6,10 +6,9 @@ mod stream;
 use super::{AgentPool, ClientConfig, Connection, Target};
 use crate::wire::{Encoder, files as files_wire};
 use contracts::files::{
-    DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes, FilesError,
-    FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort,
-    FilesPropertyPort, FilesResult, FilesTreePort, MAX_DIR_PAGE_LIMIT, NameDirPage, PropertyChange,
-    TreeEditRequest,
+    DirPage, EntryCondition, FileAttributes, FilesError, FilesHandlePort, FilesNamespaceReadPort,
+    FilesNamespaceWritePort, FilesPropertyPort, FilesResult, FilesTreePort, MAX_DIR_PAGE_LIMIT,
+    NameDirPage, TreeEditRequest,
 };
 use model::{DatasetId, Result};
 use serde::{Serialize, de::DeserializeOwned};
@@ -138,19 +137,40 @@ impl FilesClient {
     }
 }
 
+macro_rules! files_client_simple_methods {
+    ($target:ident; $( $port:ident, $kind:ident $cmd:literal, $const:ident, $fn:ident => $resp:ty; )*) => {
+        $( files_client_simple_methods!(@one $target, $port; $kind, $const, $fn, $resp); )*
+    };
+    (@one read, read; $k:ident, $c:ident, $f:ident, $r:ty) => { files_client_simple_methods!(@emit $k, $c, $f, $r); };
+    (@one handle, handle; $k:ident, $c:ident, $f:ident, $r:ty) => { files_client_simple_methods!(@emit $k, $c, $f, $r); };
+    (@one prop, prop; $k:ident, $c:ident, $f:ident, $r:ty) => { files_client_simple_methods!(@emit $k, $c, $f, $r); };
+    (@one $a:ident, $b:ident; $k:ident, $c:ident, $f:ident, $r:ty) => {};
+    (@emit empty, $c:ident, $f:ident, $r:ty) => {
+        fn $f(&self) -> FilesResult<$r> { self.call_empty(files_wire::$c) }
+    };
+    (@emit inode, $c:ident, $f:ident, $r:ty) => {
+        fn $f(&self, inode: u64) -> FilesResult<$r> { self.call_u64(files_wire::$c, inode) }
+    };
+}
+
+macro_rules! files_client_json_methods {
+    ($target:ident; $( $port:ident, $cmd:literal, $const:ident, $fn:ident, ( $( $arg:ident : $arg_ty:ty ),* ) => $wire_ty:ty => $resp:ty, |$p:ident, $pat:pat_param| $body:expr; )*) => {
+        $( files_client_json_methods!(@one $target, $port; $const, $fn, ( $( $arg : $arg_ty ),* ), $resp); )*
+    };
+    (@one read, read; $c:ident, $f:ident, $args:tt, $r:ty) => { files_client_json_methods!(@emit $c, $f, $args, $r); };
+    (@one write, write; $c:ident, $f:ident, $args:tt, $r:ty) => { files_client_json_methods!(@emit $c, $f, $args, $r); };
+    (@one prop, prop; $c:ident, $f:ident, $args:tt, $r:ty) => { files_client_json_methods!(@emit $c, $f, $args, $r); };
+    (@one $a:ident, $b:ident; $c:ident, $f:ident, $args:tt, $r:ty) => {};
+    (@emit $c:ident, $f:ident, ( $( $arg:ident : $arg_ty:ty ),* ), $r:ty) => {
+        fn $f(&self, $( $arg: $arg_ty ),*) -> FilesResult<$r> {
+            self.call_json(files_wire::$c, &($( $arg ),*))
+        }
+    };
+}
+
 impl FilesNamespaceReadPort for FilesClient {
-    fn export_info(&self) -> FilesResult<FilesExportInfo> {
-        self.call_empty(files_wire::CMD_EXPORT_INFO)
-    }
-    fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
-        self.call_u64(files_wire::CMD_GETATTR, inode)
-    }
-    fn lookup(&self, directory: u64, name: &str) -> FilesResult<u64> {
-        self.call_json(files_wire::CMD_LOOKUP, &(directory, name))
-    }
-    fn parent(&self, inode: u64) -> FilesResult<u64> {
-        self.call_u64(files_wire::CMD_PARENT, inode)
-    }
+    files_wire::for_each_files_simple_op!(files_client_simple_methods, read);
+    files_wire::for_each_files_json_op!(files_client_json_methods, read);
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage> {
         self.readdir_page(directory, Some(after_cookie), None, limit, false)
     }
@@ -170,25 +190,10 @@ impl FilesNamespaceReadPort for FilesClient {
     ) -> FilesResult<NameDirPage> {
         self.readdir_page(directory, None, after_name, limit, true)
     }
-    fn readlink(&self, inode: u64) -> FilesResult<String> {
-        self.call_u64(files_wire::CMD_READLINK, inode)
-    }
 }
 
 impl FilesNamespaceWritePort for FilesClient {
-    fn create(
-        &self,
-        directory: u64,
-        name: &str,
-        kind: FileKind,
-        attributes: &FileSetAttributes,
-        exclusive_verifier: Option<[u8; 8]>,
-    ) -> FilesResult<u64> {
-        self.call_json(
-            files_wire::CMD_CREATE,
-            &(directory, name, kind, attributes, exclusive_verifier),
-        )
-    }
+    files_wire::for_each_files_json_op!(files_client_json_methods, write);
     fn remove(&self, directory: u64, name: &str) -> FilesResult<()> {
         self.call_json(
             files_wire::CMD_REMOVE,
@@ -241,39 +246,15 @@ impl FilesNamespaceWritePort for FilesClient {
             ),
         )
     }
-    fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> FilesResult<()> {
-        self.call_json(files_wire::CMD_SETATTR, &(inode, attributes))
-    }
-    fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()> {
-        self.call_json(files_wire::CMD_LINK, &(inode, directory, name))
-    }
 }
 
 impl FilesHandlePort for FilesClient {
-    fn open(&self, inode: u64) -> FilesResult<()> {
-        self.call_u64(files_wire::CMD_OPEN, inode)
-    }
-    fn close(&self, inode: u64) -> FilesResult<()> {
-        self.call_u64(files_wire::CMD_CLOSE, inode)
-    }
+    files_wire::for_each_files_simple_op!(files_client_simple_methods, handle);
 }
 
 impl FilesPropertyPort for FilesClient {
-    fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
-        self.call_u64(files_wire::CMD_PROPERTIES_GET, inode)
-    }
-    fn properties_patch(
-        &self,
-        parent: u64,
-        name: &str,
-        condition: EntryCondition,
-        changes: &[PropertyChange],
-    ) -> FilesResult<FileAttributes> {
-        self.call_json(
-            files_wire::CMD_PROPERTIES_PATCH,
-            &(parent, name, condition, changes),
-        )
-    }
+    files_wire::for_each_files_simple_op!(files_client_simple_methods, prop);
+    files_wire::for_each_files_json_op!(files_client_json_methods, prop);
     fn metadata_for_version(
         &self,
         inode: u64,

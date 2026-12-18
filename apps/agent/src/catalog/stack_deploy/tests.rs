@@ -2083,3 +2083,589 @@ fn iam_publication_second_boundary_pause_distinguishes_sole_expiry_and_publishes
     );
     Ok(())
 }
+
+#[test]
+fn table_create_second_boundary_pause_distinguishes_sole_expiry_and_publishes_once()
+-> model::Result<()> {
+    use contracts::{
+        stack_rpc::{
+            mutation::{self as wire, EpochGuards},
+            publication::{Publication, SigningSession},
+        },
+        table::{
+            AttributeType, KeyAttribute, KeySchema, PartitionDirectorySnapshot,
+            PlatformTableClient, TableId, TableOwnership, TableSpec,
+            ddl_publication::{Change, Plan},
+            decision::Outcome,
+            platform_specs::*,
+        },
+    };
+    use model::time::ManualClock;
+    use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop};
+    use stack::publication::{
+        Caller, Intent, Mutation, Scope,
+        table::{CatalogReply, CatalogRequest, physical_id},
+    };
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use transport::{
+        ControllerClient, ControllerHandler, ControllerHttpResponse, MultiplexServices,
+        ServerConfig, start_controller_tls,
+    };
+
+    #[derive(Clone, Copy)]
+    enum ResolveMode {
+        MatchDecision,
+        Unresolved,
+        WrongWinner,
+        RpcError,
+    }
+
+    struct ControllerState {
+        prepared: usize,
+        resolved: Vec<Outcome>,
+        mode: ResolveMode,
+    }
+
+    let start_ms = 1_700_000_000_999;
+    let second_boundary = 1_700_000_001_000;
+    let competing_deadline = second_boundary + 60_000;
+    let clock = ManualClock::arc(start_ms);
+    let f = K4Fixture::open_with_decision_clock(clock.clone());
+    let router = f.tables();
+    let tables = PlatformTableClient::from_unified(router.clone());
+    tables.ensure_tables(&[
+        auth_policies_spec(),
+        auth_resource_policies_spec(),
+        auth_sessions_spec(),
+        shield_quarantine_spec(),
+        tx_decisions_spec(),
+    ])?;
+
+    let ctrl_state = Arc::new(parking_lot::Mutex::new(ControllerState {
+        prepared: 0,
+        resolved: Vec::new(),
+        mode: ResolveMode::MatchDecision,
+    }));
+    let resolver_router = router.clone();
+    let ctrl_state_handler = ctrl_state.clone();
+    let handler: Arc<ControllerHandler> = Arc::new(move |req| {
+        let state = ctrl_state_handler.clone();
+        let r = resolver_router.clone();
+        let body = req.body.clone();
+        Box::pin(async move {
+            let parsed: CatalogRequest = serde_json::from_slice(&body).expect("catalog req");
+            let reply = match parsed {
+                CatalogRequest::Prepare(_) => {
+                    state.lock().prepared += 1;
+                    Ok(CatalogReply::Ack)
+                }
+                CatalogRequest::Resolve(p) => {
+                    let mode = state.lock().mode;
+                    let evidence = p
+                        .projection_evidence(
+                            &crate::runtime::microstore_routing::MicroStoreTx2pcResolver(&r),
+                        )
+                        .expect("projection evidence");
+                    let decision = evidence.decision.expect("settled decision");
+                    state.lock().resolved.push(decision);
+                    match mode {
+                        ResolveMode::MatchDecision => Ok(CatalogReply::Closed(Some(decision))),
+                        ResolveMode::Unresolved => Ok(CatalogReply::Closed(None)),
+                        ResolveMode::WrongWinner => {
+                            let opposite = match decision {
+                                Outcome::Commit => Outcome::Abort,
+                                Outcome::Abort => Outcome::Commit,
+                            };
+                            Ok(CatalogReply::Closed(Some(opposite)))
+                        }
+                        ResolveMode::RpcError => Err(model::Error::outcome_unknown(
+                            "controller resolve transport failure",
+                        )),
+                    }
+                }
+                _ => Err(model::Error::Unauthorized),
+            };
+            let (status, data) = match reply {
+                Ok(rep) => (200, serde_json::to_vec(&rep).unwrap()),
+                Err(err) => transport::http_json::encode_domain_error(&err),
+            };
+            ControllerHttpResponse::json(status, data)
+        })
+    });
+
+    let cert_now = model::time::now_secs();
+    let (_, ca) = CaAuthority::generate("table-pub-test", cert_now)?;
+    let leaf = |serial, role, node_id| -> model::Result<_> {
+        let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+        let cert = ca.sign_leaf(&LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &["localhost".into()],
+            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            pubkey_sec1: &kp.pubkey_sec1,
+            ttl_secs: 3600,
+            now_unix_secs: cert_now,
+        })?;
+        Ok((cert.cert_pem, kp.key_pem))
+    };
+    let (agent_cert, agent_key) = leaf(1, PeerRole::Agent, "table-pub-agent")?;
+    let (ctrl_cert, ctrl_key) = leaf(2, PeerRole::Controller, "table-pub-ctrl")?;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ctrl_server = rt.block_on(async {
+        start_controller_tls(
+            ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            MultiplexServices::default().with_controller_api(handler),
+            ctrl_cert.as_bytes(),
+            ctrl_key.as_bytes(),
+            ca.cert_pem().as_bytes(),
+        )
+    })?;
+    let ctrl_client = ControllerClient::connect_mtls(
+        vec![format!("https://{}", ctrl_server.address())],
+        ca.cert_pem().as_bytes(),
+        agent_cert.as_bytes(),
+        agent_key.as_bytes(),
+    )?;
+    router.attach_publication_client(ctrl_client)?;
+
+    let t = target("table-second-boundary");
+    let registry = Service::new(router.clone());
+    let lease = acquire(&registry, &t, false);
+    let session = SigningSession::verified("acme-deployer-key")?;
+
+    let make_context = |logical: &str, name: &str, op_id: &str, action: wire::Action| {
+        let mut ctx = wire::MutationContext {
+            target: t.clone(),
+            lease: lease.clone(),
+            kind: wire::Kind::Table,
+            logical: logical.into(),
+            name: name.into(),
+            action,
+            expected_revision: None,
+            operation_id: op_id.into(),
+            dependencies: Default::default(),
+            payload: model::ChunkId::from_bytes(name.as_bytes()).0,
+        };
+        ctx.lease.token = Publication {
+            session,
+            account: "acme",
+            arn: "arn:gamja:iam::acme:role/GamjaPreviewDeployer",
+            userid: "deployer",
+            region: "east",
+            target: &t,
+            destroy: false,
+        }
+        .issue(&lease, "sealed")
+        .unwrap();
+        ctx
+    };
+
+    let make_plan = |table_id: u64, name: &str| {
+        let spec = TableSpec {
+            name: name.into(),
+            ownership: TableOwnership::user("acme"),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: vec![],
+            gsis: vec![],
+            vector_indexes: vec![],
+            sparse_indexes: vec![],
+            payload_indexes: vec![],
+            multi_vector_indexes: vec![],
+            ttl: None,
+            throughput: Default::default(),
+            created_at_ms: start_ms,
+            incarnation: 1,
+            stream_specification: None,
+        };
+        let schema = spec.into_schema(TableId(table_id));
+        let plan = Plan {
+            schema: schema.clone(),
+            change: Change::Create,
+            transition_ms: start_ms,
+        };
+        let placement = PartitionDirectorySnapshot {
+            table_id: TableId(table_id),
+            epoch: 1,
+            partitions: vec![],
+        };
+        (plan, placement, physical_id(&schema))
+    };
+
+    let svc = Publications::new(router.clone());
+    let make_scope = |guards| Scope {
+        principal: Caller::Gateway {
+            account: "acme",
+            arn: "arn:gamja:iam::acme:role/GamjaPreviewDeployer",
+            userid: "deployer",
+        },
+        region: "east",
+        guards,
+    };
+
+    // 0. Same-second control: CreateTable within the same second commits cleanly.
+    let ctrl_ctx = make_context(
+        "control-table",
+        "preview-control",
+        &"00".repeat(32),
+        wire::Action::Create,
+    );
+    let ctrl_intent = Intent {
+        target: t.clone(),
+        address: ResourceAddr::new(ResourceKind::Table, "control-table"),
+        name: PhysicalName("preview-control".into()),
+        mutation: Mutation::Create,
+        operation_id: Digest(ctrl_ctx.operation_id.clone()),
+        digest: Digest(model::hex::encode(&ctrl_ctx.intent_digest()?)),
+    };
+    let (verified_lease, prior) = svc.admit(
+        &make_scope(EpochGuards::new(None, None, None, None, second_boundary)?),
+        session,
+        &ctrl_ctx,
+        &ctrl_intent,
+    )?;
+    assert!(prior.is_none());
+    let (ctrl_plan, ctrl_placement, ctrl_phys) = make_plan(500, "preview-control");
+    let ctrl_out = svc
+        .publish_table(
+            &make_scope(
+                EpochGuards::new(None, None, None, None, second_boundary)?
+                    .with_competing_deadline(competing_deadline),
+            ),
+            &verified_lease,
+            ctrl_intent.clone(),
+            ctrl_plan,
+            ctrl_placement,
+        )
+        .expect("same-second control must commit");
+    assert_eq!(ctrl_out, ctrl_phys);
+    assert_eq!(ctrl_state.lock().prepared, 1);
+    assert_eq!(ctrl_state.lock().resolved, vec![Outcome::Commit]);
+
+    // 1. Competing-deadline tie must stay Denied (no retry signal).
+    let ctx = make_context(
+        "orders-table",
+        "preview-orders",
+        &"11".repeat(32),
+        wire::Action::Create,
+    );
+    let intent = Intent {
+        target: t.clone(),
+        address: ResourceAddr::new(ResourceKind::Table, "orders-table"),
+        name: PhysicalName("preview-orders".into()),
+        mutation: Mutation::Create,
+        operation_id: Digest(ctx.operation_id.clone()),
+        digest: Digest(model::hex::encode(&ctx.intent_digest()?)),
+    };
+    let (plan, placement, phys) = make_plan(501, "preview-orders");
+
+    let run_paused = |guards: EpochGuards,
+                      intent_arg: Intent,
+                      plan_arg: Plan,
+                      placement_arg: PartitionDirectorySnapshot,
+                      on_pause: &dyn Fn()| {
+        let scope = make_scope(guards);
+        let svc_ref = &svc;
+        let lease_ref = &verified_lease;
+        std::thread::scope(|threads| {
+            let (reached, ready) = std::sync::mpsc::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            let call = threads.spawn(move || {
+                PAUSE.set(Some(Pause {
+                    stage: Stage::Publication,
+                    reached,
+                    resume: wait,
+                }));
+                svc_ref.publish_table(&scope, lease_ref, intent_arg, plan_arg, placement_arg)
+            });
+            ready.recv().unwrap();
+            on_pause();
+            resume.send(()).unwrap();
+            call.join().unwrap()
+        })
+    };
+
+    ctrl_state.lock().prepared = 0;
+    ctrl_state.lock().resolved.clear();
+    ctrl_state.lock().mode = ResolveMode::MatchDecision;
+    clock.set_ms(start_ms);
+    let tie_outcome = run_paused(
+        EpochGuards::new(None, None, None, None, second_boundary)?
+            .with_competing_deadline(second_boundary),
+        intent.clone(),
+        plan.clone(),
+        placement.clone(),
+        &|| {
+            clock.set_ms(second_boundary);
+        },
+    );
+    assert!(
+        matches!(tie_outcome, Err(publication::PublicationFailure::Denied)),
+        "competing deadline tie must return Denied, got {tie_outcome:?}"
+    );
+
+    // 2. Clock jumping past both second_boundary and competing_deadline must stay Denied.
+    clock.set_ms(start_ms);
+    let past_competing = run_paused(
+        EpochGuards::new(None, None, None, None, second_boundary)?
+            .with_competing_deadline(competing_deadline),
+        intent.clone(),
+        plan.clone(),
+        placement.clone(),
+        &|| {
+            clock.set_ms(competing_deadline);
+        },
+    );
+    assert!(
+        matches!(past_competing, Err(publication::PublicationFailure::Denied)),
+        "expiry past competing deadline must return Denied, got {past_competing:?}"
+    );
+
+    // 3. Unresolved controller state (Closed(None)), wrong winner (Closed(Some(Commit))),
+    //    and controller Resolve RPC error must all return Unconfirmed (never SecondBoundaryExpired).
+    for mode in [
+        ResolveMode::Unresolved,
+        ResolveMode::WrongWinner,
+        ResolveMode::RpcError,
+    ] {
+        clock.set_ms(start_ms);
+        ctrl_state.lock().mode = mode;
+        let out = run_paused(
+            EpochGuards::new(None, None, None, None, second_boundary)?
+                .with_competing_deadline(competing_deadline),
+            intent.clone(),
+            plan.clone(),
+            placement.clone(),
+            &|| {
+                clock.advance_ms(1);
+            },
+        );
+        assert!(
+            matches!(out, Err(publication::PublicationFailure::Unconfirmed(_))),
+            "unconfirmed controller resolve must return Unconfirmed, got {out:?}"
+        );
+    }
+
+    // 4. Non-Create table mutations (Update and Delete) must stay Denied even on sole expiry.
+    ctrl_state.lock().mode = ResolveMode::MatchDecision;
+    let mut existing_schema = plan.schema.clone();
+    existing_schema.schema_version = 1;
+    let stream_plan = Plan {
+        schema: existing_schema.clone(),
+        change: Change::Stream(contracts::table::TableSchemaUpdate::SetStreamSpecification(
+            contracts::table::StreamSpecification {
+                enabled: true,
+                view_type: Some(contracts::table::StreamViewType::NewImage),
+                label_ms: start_ms,
+            },
+        )),
+        transition_ms: start_ms,
+    };
+    let delete_plan = Plan {
+        schema: existing_schema,
+        change: Change::Delete,
+        transition_ms: start_ms,
+    };
+    for (op_id, action, mutation, non_create_plan) in [
+        (
+            "22".repeat(32),
+            wire::Action::Update(phys.0.clone()),
+            Mutation::Update(phys.clone()),
+            stream_plan,
+        ),
+        (
+            "33".repeat(32),
+            wire::Action::Delete(phys.0.clone()),
+            Mutation::Delete(phys.clone()),
+            delete_plan,
+        ),
+    ] {
+        let non_create_ctx = make_context("orders-table", "preview-orders", &op_id, action);
+        let non_create_intent = Intent {
+            target: t.clone(),
+            address: ResourceAddr::new(ResourceKind::Table, "orders-table"),
+            name: PhysicalName("preview-orders".into()),
+            mutation,
+            operation_id: Digest(non_create_ctx.operation_id.clone()),
+            digest: Digest(model::hex::encode(&non_create_ctx.intent_digest()?)),
+        };
+        clock.set_ms(start_ms);
+        let out = run_paused(
+            EpochGuards::new(None, None, None, None, second_boundary)?
+                .with_competing_deadline(competing_deadline),
+            non_create_intent,
+            non_create_plan,
+            placement.clone(),
+            &|| {
+                clock.advance_ms(1);
+            },
+        );
+        assert!(
+            matches!(out, Err(publication::PublicationFailure::Denied)),
+            "non-Create table mutation must return Denied, got {out:?}"
+        );
+    }
+
+    // 5. Platform table Create must be rejected before publication (never SecondBoundaryExpired).
+    let plat_name = auth_policies_spec().name;
+    let plat_ctx = make_context(
+        "plat-table",
+        &plat_name,
+        &"44".repeat(32),
+        wire::Action::Create,
+    );
+    let plat_intent = Intent {
+        target: t.clone(),
+        address: ResourceAddr::new(ResourceKind::Table, "plat-table"),
+        name: PhysicalName(plat_name.clone()),
+        mutation: Mutation::Create,
+        operation_id: Digest(plat_ctx.operation_id.clone()),
+        digest: Digest(model::hex::encode(&plat_ctx.intent_digest()?)),
+    };
+    let (plat_plan, plat_placement, _) = make_plan(502, &plat_name);
+    clock.set_ms(start_ms);
+    let plat_out = svc.publish_table(
+        &make_scope(
+            EpochGuards::new(None, None, None, None, second_boundary)?
+                .with_competing_deadline(competing_deadline),
+        ),
+        &verified_lease,
+        plat_intent,
+        plat_plan,
+        plat_placement,
+    );
+    assert!(
+        !matches!(
+            plat_out,
+            Ok(_) | Err(publication::PublicationFailure::SecondBoundaryExpired)
+        ),
+        "platform table Create must never succeed or return SecondBoundaryExpired, got {plat_out:?}"
+    );
+
+    // 6. Sole second-boundary expiry on user-table Create after Prepare:
+    //    2PC aborts, controller Resolve returns Closed(Some(Abort)), no receipt, header unchanged.
+    ctrl_state.lock().prepared = 0;
+    ctrl_state.lock().resolved.clear();
+    clock.set_ms(start_ms);
+    let sole_outcome = run_paused(
+        EpochGuards::new(None, None, None, None, second_boundary)?
+            .with_competing_deadline(competing_deadline),
+        intent.clone(),
+        plan.clone(),
+        placement.clone(),
+        &|| {
+            clock.advance_ms(1);
+            assert_eq!(clock.now_ms(), second_boundary);
+        },
+    );
+    assert_eq!(
+        ctrl_state.lock().prepared,
+        1,
+        "controller Prepare must have run"
+    );
+    assert_eq!(
+        ctrl_state.lock().resolved,
+        vec![Outcome::Abort],
+        "controller Resolve must observe Abort"
+    );
+    assert!(
+        matches!(
+            sole_outcome,
+            Err(publication::PublicationFailure::SecondBoundaryExpired)
+        ),
+        "expected SecondBoundaryExpired on sole second-boundary table Create abort, got {sole_outcome:?}"
+    );
+    let fresh_guards = EpochGuards::new(None, None, None, None, second_boundary + 1000)?
+        .with_competing_deadline(competing_deadline);
+    assert_eq!(
+        svc.lookup(&make_scope(fresh_guards), &intent).unwrap(),
+        None,
+        "aborted attempt must leave no receipt"
+    );
+
+    // 7. Fresh attempt with fresh guards commits exactly once and records one receipt.
+    ctrl_state.lock().prepared = 0;
+    ctrl_state.lock().resolved.clear();
+    let committed = svc
+        .publish_table(
+            &make_scope(
+                EpochGuards::new(None, None, None, None, second_boundary + 1000)?
+                    .with_competing_deadline(competing_deadline),
+            ),
+            &verified_lease,
+            intent.clone(),
+            plan.clone(),
+            placement.clone(),
+        )
+        .expect("fresh attempt must commit");
+    assert_eq!(committed, phys);
+    assert_eq!(ctrl_state.lock().prepared, 1);
+    assert_eq!(ctrl_state.lock().resolved, vec![Outcome::Commit]);
+    assert_eq!(
+        svc.lookup(
+            &make_scope(EpochGuards::new(
+                None,
+                None,
+                None,
+                None,
+                second_boundary + 1000,
+            )?),
+            &intent,
+        )
+        .unwrap(),
+        Some(phys)
+    );
+
+    // 8. Concurrent header mutation (lease release + takeover) during pause must NOT return
+    //    SecondBoundaryExpired.
+    let ctx2 = make_context(
+        "items-table",
+        "preview-items",
+        &"55".repeat(32),
+        wire::Action::Create,
+    );
+    let intent2 = Intent {
+        target: t.clone(),
+        address: ResourceAddr::new(ResourceKind::Table, "items-table"),
+        name: PhysicalName("preview-items".into()),
+        mutation: Mutation::Create,
+        operation_id: Digest(ctx2.operation_id.clone()),
+        digest: Digest(model::hex::encode(&ctx2.intent_digest()?)),
+    };
+    let (plan2, placement2, _) = make_plan(503, "preview-items");
+    clock.set_ms(start_ms);
+    let concurrent_outcome = run_paused(
+        EpochGuards::new(None, None, None, None, second_boundary)?
+            .with_competing_deadline(competing_deadline),
+        intent2,
+        plan2,
+        placement2,
+        &|| {
+            invoke(
+                &registry,
+                &t,
+                Operation::ReleaseLease {
+                    lease: lease.clone(),
+                },
+            )
+            .unwrap();
+            let _ = acquire(&registry, &t, false);
+            clock.advance_ms(1);
+        },
+    );
+    assert!(
+        matches!(
+            concurrent_outcome,
+            Err(publication::PublicationFailure::Unconfirmed(_))
+        ),
+        "concurrent header mutation must never return SecondBoundaryExpired, got {concurrent_outcome:?}"
+    );
+    ctrl_server.shutdown()?;
+    Ok(())
+}

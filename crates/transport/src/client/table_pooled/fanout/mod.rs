@@ -132,47 +132,78 @@ impl PooledTableClient {
         TableKey::from_item(item, &schema.key_schema).ok()
     }
 
-    pub(super) fn execute_scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.execute_with_dir_retry(req.table_id, |dir| self.scan_with_dir(req, dir))
-    }
-
-    fn scan_with_dir(&self, req: &ScanReq, dir: &PartitionDirectorySnapshot) -> Result<ScanResp> {
-        if dir.partitions.len() <= 1 {
-            return self.single_partition_client(dir)?.scan(req);
-        }
-        let start_idx = match &req.exclusive_start_key {
-            Some(k) => find_start_partition(&dir.partitions, &k.encode_partition_key()?),
-            None => 0,
-        };
+    fn paginate_partitions<Req: Clone>(
+        &self,
+        table_id: TableId,
+        mut sub_req: Req,
+        limit: usize,
+        dir: &PartitionDirectorySnapshot,
+        ordered: &[usize],
+        mut run: impl FnMut(
+            &TableClient,
+            &mut Req,
+            usize,
+            bool,
+        ) -> Result<(Vec<Item>, Option<TableKey>, usize)>,
+    ) -> Result<(Vec<Item>, Option<TableKey>, usize)> {
         let (mut items, mut scanned_count, mut last_key) = (Vec::new(), 0usize, None);
-        let mut sub_req = req.clone();
-        for (offset, part) in dir.partitions[start_idx..].iter().enumerate() {
-            let remaining = req.limit.saturating_sub(items.len());
+        for (step, &part_idx) in ordered.iter().enumerate() {
+            let remaining = limit.saturating_sub(items.len());
             if remaining == 0 {
                 break;
             }
-            sub_req.limit = remaining;
-            if offset > 0 {
-                sub_req.exclusive_start_key = None;
-            }
-            let sub = self.client_for_range(part)?.scan(&sub_req)?;
-            scanned_count = scanned_count.saturating_add(sub.scanned_count);
-            items.extend(sub.items);
-            if sub.last_evaluated_key.is_some() {
-                last_key = sub.last_evaluated_key;
+            let (sub_items, sub_last, sub_scanned) = run(
+                self.client_for_range(&dir.partitions[part_idx])?.as_ref(),
+                &mut sub_req,
+                remaining,
+                step > 0,
+            )?;
+            scanned_count = scanned_count.saturating_add(sub_scanned);
+            items.extend(sub_items);
+            if sub_last.is_some() {
+                last_key = sub_last;
                 break;
             }
-            if items.len() >= req.limit && start_idx + offset + 1 < dir.partitions.len() {
+            if items.len() >= limit && step + 1 < ordered.len() {
                 last_key = items
                     .last()
-                    .and_then(|item| self.key_from_last_item(req.table_id, item));
+                    .and_then(|item| self.key_from_last_item(table_id, item));
                 break;
             }
         }
-        Ok(ScanResp {
-            items,
-            last_evaluated_key: last_key,
-            scanned_count,
+        Ok((items, last_key, scanned_count))
+    }
+
+    pub(super) fn execute_scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        self.execute_with_dir_retry(req.table_id, |dir| {
+            if dir.partitions.len() <= 1 {
+                return self.single_partition_client(dir)?.scan(req);
+            }
+            let start = match &req.exclusive_start_key {
+                Some(k) => find_start_partition(&dir.partitions, &k.encode_partition_key()?),
+                None => 0,
+            };
+            let ordered: Vec<usize> = (start..dir.partitions.len()).collect();
+            let (items, last_evaluated_key, scanned_count) = self.paginate_partitions(
+                req.table_id,
+                req.clone(),
+                req.limit,
+                dir,
+                &ordered,
+                |c, r, rem, clear| {
+                    r.limit = rem;
+                    if clear {
+                        r.exclusive_start_key = None;
+                    }
+                    let s = c.scan(r)?;
+                    Ok((s.items, s.last_evaluated_key, s.scanned_count))
+                },
+            )?;
+            Ok(ScanResp {
+                items,
+                last_evaluated_key,
+                scanned_count,
+            })
         })
     }
 
@@ -184,56 +215,35 @@ impl PooledTableClient {
             return self.execute_for_key(req.table_id, &pk_bytes, |c| c.query(req));
         }
         self.execute_with_dir_retry(req.table_id, |dir| {
-            self.query_fanout_with_dir(req, dir, schema.as_deref())
-        })
-    }
-
-    fn query_fanout_with_dir(
-        &self,
-        req: &QueryReq,
-        dir: &PartitionDirectorySnapshot,
-        schema: Option<&TableSchema>,
-    ) -> Result<QueryResp> {
-        if dir.partitions.len() <= 1 {
-            return self.single_partition_client(dir)?.query(req);
-        }
-        let ordered = ordered_query_partitions(req, &dir.partitions, schema)?;
-        if ordered.len() == 1 {
-            return self
-                .client_for_range(&dir.partitions[ordered[0]])?
-                .query(req);
-        }
-        let (mut items, mut scanned_count, mut last_key) = (Vec::new(), 0usize, None);
-        let mut sub_req = req.clone();
-        for (step, &part_idx) in ordered.iter().enumerate() {
-            let remaining = req.limit.saturating_sub(items.len());
-            if remaining == 0 {
-                break;
+            if dir.partitions.len() <= 1 {
+                return self.single_partition_client(dir)?.query(req);
             }
-            sub_req.limit = remaining;
-            if step > 0 {
-                sub_req.exclusive_start_key = None;
+            let ordered = ordered_query_partitions(req, &dir.partitions, schema.as_deref())?;
+            if ordered.len() == 1 {
+                return self
+                    .client_for_range(&dir.partitions[ordered[0]])?
+                    .query(req);
             }
-            let sub = self
-                .client_for_range(&dir.partitions[part_idx])?
-                .query(&sub_req)?;
-            scanned_count = scanned_count.saturating_add(sub.scanned_count);
-            items.extend(sub.items);
-            if sub.last_evaluated_key.is_some() {
-                last_key = sub.last_evaluated_key;
-                break;
-            }
-            if items.len() >= req.limit && step + 1 < ordered.len() {
-                last_key = items
-                    .last()
-                    .and_then(|item| self.key_from_last_item(req.table_id, item));
-                break;
-            }
-        }
-        Ok(QueryResp {
-            items,
-            last_evaluated_key: last_key,
-            scanned_count,
+            let (items, last_evaluated_key, scanned_count) = self.paginate_partitions(
+                req.table_id,
+                req.clone(),
+                req.limit,
+                dir,
+                &ordered,
+                |c, r, rem, clear| {
+                    r.limit = rem;
+                    if clear {
+                        r.exclusive_start_key = None;
+                    }
+                    let s = c.query(r)?;
+                    Ok((s.items, s.last_evaluated_key, s.scanned_count))
+                },
+            )?;
+            Ok(QueryResp {
+                items,
+                last_evaluated_key,
+                scanned_count,
+            })
         })
     }
 }

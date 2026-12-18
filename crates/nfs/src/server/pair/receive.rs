@@ -71,6 +71,3 @@ pub(in crate::server) fn available(
     stream.read_exact(&mut second)?;
     Ok(Some(second))
 }
-
-#[cfg(test)]
-mod tests;

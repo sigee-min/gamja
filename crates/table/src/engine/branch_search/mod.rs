@@ -4,10 +4,9 @@
 //! - Set 3: main drift since base via generation-ordered `\x82branch_hgen/` + `\x82branch_hist/` pre-images.
 //! - Fails closed with [`BranchSearchTooLarge`] when `overlay + drift` exceeds [`BranchSearchBudget`].
 
-mod delta;
-mod dense;
-mod hybrid;
-mod sparse;
+pub(in crate::engine) mod delta;
+pub(in crate::engine) mod dense;
+pub(in crate::engine) mod sparse;
 #[cfg(test)]
 mod tests;
 
@@ -19,12 +18,8 @@ use crate::{
     engine::{
         TableEngine,
         branch_view::{is_main_latest_context, selector_from_context},
-        codec::{decode_row_from_snapshot, row_is_expired},
-        hybrid_search::{
-            fusion::FilterStage,
-            legs::{LegExecCtx, MultivecLegInput, plan_payload_filter, run_multivec_leg},
-            with_hybrid_scratch,
-        },
+        hybrid_search::fusion::hydrate_main_row_optional,
+        vector_search::cmp_table_key,
     },
     keys,
 };
@@ -32,10 +27,9 @@ use branch::{View, is_main_latest_selector};
 use contracts::{
     branch::BranchSelector,
     table::{
-        ExecutionPath, HybridQueryReq, HybridQueryResp, Item, KeyScalar, MultiVectorQueryReq,
-        MultiVectorQueryResp, PayloadPredicate, PayloadValue, QueryPlanInfo, TableBranchContext,
-        TableId, TableKey, TableSchema, VectorIndexSpec, VectorQueryReq, VectorQueryResp,
-        VectorSearchHit,
+        HybridQueryReq, HybridQueryResp, KeyScalar, MultiVectorQueryReq, MultiVectorQueryResp,
+        PayloadPredicate, PayloadValue, TableBranchContext, TableId, TableKey, TableSchema,
+        VectorQueryReq, VectorQueryResp,
     },
 };
 use model::{Error, Result};
@@ -92,7 +86,11 @@ impl From<BranchSearchTooLarge> for Error {
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static DELTA_ITEM_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(in crate::engine) static DELTA_ITEM_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn non_main_branch_selector(ctx: Option<&TableBranchContext>) -> Option<BranchSelector> {
+    (!is_main_latest_context(ctx)).then(|| ctx.map(selector_from_context).unwrap_or_default())
 }
 
 impl TableEngine {
@@ -101,11 +99,7 @@ impl TableEngine {
         req: &VectorQueryReq,
         ctx: Option<&TableBranchContext>,
     ) -> Result<VectorQueryResp> {
-        if is_main_latest_context(ctx) {
-            return self.vector_query_impl(req);
-        }
-        let sel = ctx.map(selector_from_context).unwrap_or_default();
-        self.vector_query_selector(req, Some(&sel))
+        self.vector_query_selector(req, non_main_branch_selector(ctx).as_ref())
     }
 
     pub fn vector_query_selector(
@@ -134,11 +128,7 @@ impl TableEngine {
         req: &HybridQueryReq,
         ctx: Option<&TableBranchContext>,
     ) -> Result<HybridQueryResp> {
-        if is_main_latest_context(ctx) {
-            return self.hybrid_query_impl(req);
-        }
-        let sel = ctx.map(selector_from_context).unwrap_or_default();
-        self.hybrid_query_selector(req, Some(&sel))
+        self.hybrid_query_selector(req, non_main_branch_selector(ctx).as_ref())
     }
 
     pub fn hybrid_query_selector(
@@ -159,7 +149,7 @@ impl TableEngine {
             return self.hybrid_query_impl(req);
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
-        hybrid::execute_hybrid_branch_query(self, req, sel, budget)
+        self.execute_hybrid_query(req, Some((sel, budget)))
     }
 
     pub fn multi_vector_query_branch(
@@ -167,11 +157,7 @@ impl TableEngine {
         req: &MultiVectorQueryReq,
         ctx: Option<&TableBranchContext>,
     ) -> Result<MultiVectorQueryResp> {
-        if is_main_latest_context(ctx) {
-            return self.multi_vector_query_impl(req);
-        }
-        let sel = ctx.map(selector_from_context).unwrap_or_default();
-        self.multi_vector_query_selector(req, Some(&sel))
+        self.multi_vector_query_selector(req, non_main_branch_selector(ctx).as_ref())
     }
 
     pub fn multi_vector_query_selector(
@@ -192,32 +178,11 @@ impl TableEngine {
             return self.multi_vector_query_impl(req);
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
-        execute_multivec_branch_query(self, req, sel, budget)
+        self.execute_multi_vector_query(req, Some((sel, budget)))
     }
 }
 
-pub(super) fn open_branch_snapshot(
-    engine: &TableEngine,
-    table_id: TableId,
-    consistent_read: bool,
-    prepare_fence_pk: impl FnOnce(&TableSchema) -> Result<Option<Vec<u8>>>,
-) -> Result<(Arc<TableSchema>, Snapshot)> {
-    if consistent_read {
-        let schema = engine.get_table_schema(table_id)?;
-        schema.require_branchable()?;
-        let pk_bytes = prepare_fence_pk(&schema)?;
-        engine.bridge.read_fence(table_id, pk_bytes.as_deref())?;
-        Ok((schema, engine.store.snapshot()?))
-    } else {
-        let snap = engine.store.snapshot()?;
-        let schema = engine.get_table_schema_from_snap(&snap, table_id)?;
-        schema.require_branchable()?;
-        prepare_fence_pk(&schema)?;
-        Ok((schema, snap))
-    }
-}
-
-pub(super) fn collect_branch_delta(
+pub(in crate::engine) fn collect_branch_delta(
     engine: &TableEngine,
     snap: &Snapshot,
     sel: &BranchSelector,
@@ -248,155 +213,27 @@ pub(super) fn collect_branch_delta(
         })
 }
 
-pub(super) fn find_vidx<'a>(schema: &'a TableSchema, name: &str) -> Result<&'a VectorIndexSpec> {
-    schema
-        .vector_indexes
-        .iter()
-        .find(|v| v.name == name)
-        .ok_or(Error::InvalidArgument(
-            "vector index not found in table".into(),
-        ))
-}
-
-fn execute_multivec_branch_query(
-    engine: &TableEngine,
-    req: &MultiVectorQueryReq,
-    sel: &BranchSelector,
-    budget: BranchSearchBudget,
-) -> Result<MultiVectorQueryResp> {
-    req.validate()?;
-    let (schema, snap) =
-        open_branch_snapshot(engine, req.table_id, req.consistent_read, |_| Ok(None))?;
-    let mv_spec = schema
-        .multi_vector_indexes
-        .iter()
-        .find(|m| m.name == req.index_name)
-        .ok_or(Error::InvalidArgument(
-            "multi-vector index not found in table".into(),
-        ))?;
-    if req
-        .query_vectors
-        .iter()
-        .any(|tok| tok.len() != mv_spec.dimensions as usize)
-    {
-        return Err(Error::InvalidArgument(
-            "multi-vector query token dimension mismatches index".into(),
-        ));
+pub(in crate::engine) fn build_delta_payload_mask(
+    delta: &BranchDelta,
+    schema: &TableSchema,
+    predicate: Option<&PayloadPredicate>,
+) -> Result<Option<Vec<bool>>> {
+    let Some(pred) = predicate else {
+        return Ok(None);
+    };
+    if delta.live_rows.is_empty() {
+        return Ok(Some(Vec::new()));
     }
-
-    let delta = collect_branch_delta(engine, &snap, sel, req.table_id, None, budget)?;
-    with_hybrid_scratch(|scratch| {
-        let filter_stage = match &req.payload_filter {
-            Some(predicate) => plan_payload_filter(engine, &snap, &schema, predicate)?,
-            None => FilterStage::Unfiltered,
-        };
-        let mut heap: BinaryHeap<TopKEntry<true>> = BinaryHeap::with_capacity(req.top_k);
-        let mut main_index_len = 0usize;
-
-        if !filter_stage.is_empty_exact() {
-            let shadowed_doc_ids = delta.shadowed_doc_ids(&snap, req.table_id)?;
-            let (main_hits, index_len) = run_multivec_leg(
-                &LegExecCtx {
-                    engine,
-                    snap: &snap,
-                    table_id: req.table_id,
-                },
-                MultivecLegInput {
-                    spec: mv_spec,
-                    query_vectors: &req.query_vectors,
-                    top_k: req.top_k,
-                    shadowed: Some(&shadowed_doc_ids),
-                },
-                &filter_stage,
-                scratch,
-            )?;
-            main_index_len = index_len;
-            for (key, score) in main_hits {
-                push_top_k(&mut heap, req.top_k, score, || key, || None);
-            }
-        }
-
-        let mut delta_matched = 0u64;
-        if !delta.live_rows.is_empty() {
-            let q_refs: Vec<&[f32]> = req.query_vectors.iter().map(Vec::as_slice).collect();
-            let payload_attrs = req
-                .payload_filter
-                .as_ref()
-                .map(|_| delta.payload_attrs(&schema))
-                .transpose()?;
-            let mv_view = delta.multivec_view(mv_spec);
-            for &live_idx in &mv_view.live_indices {
-                if let (Some(pred), Some(attrs)) = (req.payload_filter.as_ref(), &payload_attrs)
-                    && !matches_payload_pred(&attrs[live_idx], pred)
-                {
-                    continue;
-                }
-                let row = &delta.live_rows[live_idx];
-                let doc_tokens = mv_view.tokens(&row.item).ok_or_else(|| {
-                    Error::Corruption("branch MaxSim row missing indexed tokens".into())
-                })?;
-                delta_matched += 1;
-                let d_refs: Vec<&[f32]> = doc_tokens.iter().map(Vec::as_slice).collect();
-                let sim = vector::max_sim_metric_exact(&q_refs, &d_refs, mv_spec.metric)?;
-                push_top_k(
-                    &mut heap,
-                    req.top_k,
-                    sim,
-                    || row.key.clone(),
-                    || Some(live_idx),
-                );
-            }
-        }
-
-        let sorted = heap.into_sorted_vec();
-        let mut items = Vec::with_capacity(sorted.len());
-        for entry in sorted {
-            let item = if !req.include_item {
-                None
-            } else if let Some(idx) = entry.payload {
-                #[cfg(test)]
-                DELTA_ITEM_CLONES.update(|count| count + 1);
-                Some(delta.live_rows[idx].item.clone())
-            } else {
-                hydrate_main_row_optional(engine, &snap, req.table_id, &entry.key)?
-            };
-            items.push(VectorSearchHit {
-                key: entry.key,
-                item,
-                score: entry.score,
-            });
-        }
-
-        let plan = req.explain.then_some(QueryPlanInfo {
-            execution_path: ExecutionPath::MultiVectorMaxSim,
-            estimated_candidates: filter_stage
-                .estimated_candidates()
-                .unwrap_or(main_index_len as u64)
-                .saturating_add(delta_matched),
-            selectivity_bps: filter_stage.selectivity_bps(),
-        });
-        engine.record_vector_query(req.table_id);
-        Ok(MultiVectorQueryResp { items, plan })
-    })
+    let attrs = delta.payload_attrs(schema)?;
+    Ok(Some(
+        attrs
+            .iter()
+            .map(|row_attrs| matches_payload_pred(row_attrs, pred))
+            .collect(),
+    ))
 }
 
-pub(super) fn hydrate_main_row_optional(
-    engine: &TableEngine,
-    snap: &Snapshot,
-    table_id: TableId,
-    key: &TableKey,
-) -> Result<Option<Item>> {
-    let r_key = keys::row_key(table_id, key)?;
-    engine.cold_runtime.perf().record_item_hydration_read();
-    snap.get_with(&r_key, |raw| {
-        (!row_is_expired(raw))
-            .then(|| decode_row_from_snapshot(snap, engine.slab_port().as_ref(), raw))
-            .transpose()
-    })
-    .map(Option::flatten)
-}
-
-pub(super) struct TopKEntry<const HIGHER_IS_BETTER: bool, P = Option<usize>> {
+pub(in crate::engine) struct TopKEntry<const HIGHER_IS_BETTER: bool, P = Option<usize>> {
     pub score: f32,
     pub key: TableKey,
     pub payload: P,
@@ -438,7 +275,7 @@ fn score_ordering<const HIGHER_IS_BETTER: bool>(a: f32, b: f32) -> Ordering {
     }
 }
 
-pub(super) fn push_top_k<const HIGHER_IS_BETTER: bool, P>(
+pub(in crate::engine) fn push_top_k<const HIGHER_IS_BETTER: bool, P>(
     heap: &mut BinaryHeap<TopKEntry<HIGHER_IS_BETTER, P>>,
     top_k: usize,
     score: f32,
@@ -477,22 +314,7 @@ pub(super) fn push_top_k<const HIGHER_IS_BETTER: bool, P>(
     }
 }
 
-pub(super) fn cmp_table_key(a: &TableKey, b: &TableKey) -> Ordering {
-    match (a.pk.encode_order_key(), b.pk.encode_order_key()) {
-        (Ok(ap), Ok(bp)) => ap.cmp(&bp).then_with(|| match (&a.sk, &b.sk) {
-            (Some(sa), Some(sb)) => match (sa.encode_order_key(), sb.encode_order_key()) {
-                (Ok(sa_b), Ok(sb_b)) => sa_b.cmp(&sb_b),
-                _ => Ordering::Equal,
-            },
-            (None, Some(_)) => Ordering::Less,
-            (Some(_), None) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        }),
-        _ => Ordering::Equal,
-    }
-}
-
-pub(super) fn matches_payload_pred(
+pub(in crate::engine) fn matches_payload_pred(
     attrs: &[(String, PayloadValue)],
     pred: &PayloadPredicate,
 ) -> bool {

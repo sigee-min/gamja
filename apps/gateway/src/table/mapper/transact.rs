@@ -31,17 +31,19 @@ pub(super) fn handle_transact_write(
 
     for entry in raw_items {
         let (schema, bytes, action) = parse_transact_item(entry, executor)?;
-        let tid = schema.id;
-        if let Some(slot) = per_table_counts.get_mut(&tid) {
-            slot.1 += 1;
-            slot.2 = slot.2.saturating_add(bytes);
-        } else {
-            per_table_counts.insert(tid, (schema, 1, bytes));
-        }
+        per_table_counts
+            .entry(schema.id)
+            .and_modify(|(_, count, total)| {
+                *count += 1;
+                *total = total.saturating_add(bytes);
+            })
+            .or_insert((schema, 1, bytes));
         actions.push(Arc::new(action));
     }
 
-    admit_transact_tables(admission, per_table_counts)?;
+    for (tid, (schema, count, bytes)) in per_table_counts {
+        admission.admit_write(tid, schema.throughput, transact_cost_wcu(count, bytes))?;
+    }
     let req = TransactWriteReq {
         client_request_token,
         items: actions,
@@ -57,15 +59,13 @@ fn parse_transact_item(
     let e = entry
         .as_object()
         .ok_or_else(|| DynamoError::validation("TransactItem must be an object"))?;
-    if e.len() != 1 {
-        return Err(DynamoError::validation(
-            "TransactItem must contain exactly one operation",
-        ));
-    }
-    let Some((kind, inner)) = e.iter().next() else {
-        return Err(DynamoError::validation(
-            "TransactItem must contain exactly one operation",
-        ));
+    let (kind, inner) = match e.iter().next() {
+        Some(pair) if e.len() == 1 => pair,
+        _ => {
+            return Err(DynamoError::validation(
+                "TransactItem must contain exactly one operation",
+            ));
+        }
     };
     let inner_obj = inner
         .as_object()
@@ -79,10 +79,18 @@ fn parse_transact_item(
     let names = decode_attr_names(inner_obj.get("ExpressionAttributeNames"))?;
     let values = decode_attr_values(inner_obj.get("ExpressionAttributeValues"))?;
     let cond_expr = inner_obj.get("ConditionExpression").and_then(Value::as_str);
+    let req_key = |err: &'static str| {
+        decode_key(
+            inner_obj
+                .get("Key")
+                .ok_or_else(|| DynamoError::validation(err))?,
+            &schema.key_schema,
+        )
+    };
 
     let (bytes, action) = match kind.as_str() {
         "ConditionCheck" => {
-            let key = req_transact_key(inner_obj, &schema, "ConditionCheck requires Key")?;
+            let key = req_key("ConditionCheck requires Key")?;
             let expr = cond_expr.ok_or_else(|| {
                 DynamoError::validation("ConditionCheck requires ConditionExpression")
             })?;
@@ -91,7 +99,11 @@ fn parse_transact_item(
                 TransactWriteAction::ConditionCheck {
                     table_id: schema.id,
                     key,
-                    condition: build_condition_expr(expr, names, values),
+                    condition: ConditionExpr {
+                        expression: expr.to_owned(),
+                        expr_attr_names: names,
+                        expr_attr_values: values,
+                    },
                 },
             )
         }
@@ -102,7 +114,11 @@ fn parse_transact_item(
                     .ok_or_else(|| DynamoError::validation("Transact Put requires Item"))?,
             )?;
             let b = estimate_item_bytes(&item);
-            let condition = cond_expr.map(|expr| build_condition_expr(expr, names, values));
+            let condition = cond_expr.map(|expr| ConditionExpr {
+                expression: expr.to_owned(),
+                expr_attr_names: names,
+                expr_attr_values: values,
+            });
             (
                 b,
                 TransactWriteAction::Put {
@@ -113,30 +129,22 @@ fn parse_transact_item(
             )
         }
         "Update" => {
-            let key = req_transact_key(inner_obj, &schema, "Transact Update requires Key")?;
+            let key = req_key("Transact Update requires Key")?;
             let update_expr = inner_obj
                 .get("UpdateExpression")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
                     DynamoError::validation("Transact Update requires UpdateExpression")
                 })?;
-            let (update, condition) = match cond_expr {
-                Some(expr) => (
-                    UpdateExpr {
-                        expression: update_expr.to_owned(),
-                        expr_attr_names: names.clone(),
-                        expr_attr_values: values.clone(),
-                    },
-                    Some(build_condition_expr(expr, names, values)),
-                ),
-                None => (
-                    UpdateExpr {
-                        expression: update_expr.to_owned(),
-                        expr_attr_names: names,
-                        expr_attr_values: values,
-                    },
-                    None,
-                ),
+            let condition = cond_expr.map(|expr| ConditionExpr {
+                expression: expr.to_owned(),
+                expr_attr_names: names.clone(),
+                expr_attr_values: values.clone(),
+            });
+            let update = UpdateExpr {
+                expression: update_expr.to_owned(),
+                expr_attr_names: names,
+                expr_attr_values: values,
             };
             (
                 1024,
@@ -149,8 +157,12 @@ fn parse_transact_item(
             )
         }
         "Delete" => {
-            let key = req_transact_key(inner_obj, &schema, "Transact Delete requires Key")?;
-            let condition = cond_expr.map(|expr| build_condition_expr(expr, names, values));
+            let key = req_key("Transact Delete requires Key")?;
+            let condition = cond_expr.map(|expr| ConditionExpr {
+                expression: expr.to_owned(),
+                expr_attr_names: names,
+                expr_attr_values: values,
+            });
             (
                 1024,
                 TransactWriteAction::Delete {
@@ -167,37 +179,4 @@ fn parse_transact_item(
         }
     };
     Ok((schema, bytes, action))
-}
-
-fn req_transact_key(
-    obj: &serde_json::Map<String, Value>,
-    schema: &TableSchema,
-    err: &'static str,
-) -> Result<contracts::table::TableKey, DynamoError> {
-    decode_key(
-        obj.get("Key").ok_or_else(|| DynamoError::validation(err))?,
-        &schema.key_schema,
-    )
-}
-
-fn build_condition_expr(
-    expr: &str,
-    expr_attr_names: BTreeMap<String, String>,
-    expr_attr_values: BTreeMap<String, contracts::table::AttributeValue>,
-) -> ConditionExpr {
-    ConditionExpr {
-        expression: expr.to_owned(),
-        expr_attr_names,
-        expr_attr_values,
-    }
-}
-
-fn admit_transact_tables(
-    admission: &TableAdmissionController,
-    per_table_counts: BTreeMap<TableId, (Arc<TableSchema>, usize, usize)>,
-) -> Result<(), DynamoError> {
-    for (tid, (schema, count, bytes)) in per_table_counts {
-        admission.admit_write(tid, schema.throughput, transact_cost_wcu(count, bytes))?;
-    }
-    Ok(())
 }

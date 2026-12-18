@@ -48,33 +48,10 @@ impl Runtime {
         }
     }
 
-    /// Attach a Tier 1 Primary [`replication::QuorumCoordinator`] to this live runtime.
-    pub fn attach_quorum(&self, coordinator: Arc<replication::QuorumCoordinator>) -> Result<()> {
-        self.require_healthy()?;
-        let _retention = retention_change();
-        // A writer admitted before demotion must finish or fail as a
-        // follower before it could submit under a new primary term.
-        let pins = branch::pin_cache_for_store(self.bound.pool.store.id());
-        let _frontier = pins.exclusive_frontier();
-        let mut guard = self
-            .quorum
-            .write()
-            .map_err(|_| self.fence_poisoned("approval runtime quorum lock poisoned"))?;
-        if matches!(*guard, QuorumMode::Primary(_)) {
-            return Err(Error::Conflict(
-                "Tier 1 quorum coordinator is already attached".into(),
-            ));
-        }
-        self.bound.pool.metadata.reconcile_s3_event_sequence()?;
-        *guard = QuorumMode::Primary(coordinator);
-        Ok(())
-    }
-
-    /// Atomically install or hot-swap the active Tier 1 Primary [`replication::QuorumCoordinator`]
-    /// during live promotion/failover, returning any previously attached coordinator for cleanup.
-    pub fn replace_quorum(
+    fn install_quorum(
         &self,
         coordinator: Arc<replication::QuorumCoordinator>,
+        allow_replace: bool,
     ) -> Result<Option<Arc<replication::QuorumCoordinator>>> {
         self.require_healthy()?;
         let _retention = retention_change();
@@ -86,6 +63,11 @@ impl Runtime {
             .quorum
             .write()
             .map_err(|_| self.fence_poisoned("approval runtime quorum lock poisoned"))?;
+        if !allow_replace && matches!(*guard, QuorumMode::Primary(_)) {
+            return Err(Error::Conflict(
+                "Tier 1 quorum coordinator is already attached".into(),
+            ));
+        }
         self.bound.pool.metadata.reconcile_s3_event_sequence()?;
         Ok(
             match std::mem::replace(&mut *guard, QuorumMode::Primary(coordinator)) {
@@ -93,6 +75,20 @@ impl Runtime {
                 QuorumMode::Standalone | QuorumMode::Follower => None,
             },
         )
+    }
+
+    /// Attach a Tier 1 Primary [`replication::QuorumCoordinator`] to this live runtime.
+    pub fn attach_quorum(&self, coordinator: Arc<replication::QuorumCoordinator>) -> Result<()> {
+        self.install_quorum(coordinator, false).map(|_| ())
+    }
+
+    /// Atomically install or hot-swap the active Tier 1 Primary [`replication::QuorumCoordinator`]
+    /// during live promotion/failover, returning any previously attached coordinator for cleanup.
+    pub fn replace_quorum(
+        &self,
+        coordinator: Arc<replication::QuorumCoordinator>,
+    ) -> Result<Option<Arc<replication::QuorumCoordinator>>> {
+        self.install_quorum(coordinator, true)
     }
 
     /// Builder-style variant of [`Self::attach_quorum`].

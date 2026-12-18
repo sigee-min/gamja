@@ -5,27 +5,17 @@ use super::*;
 pub(super) use access::{Access, check_header, validate_range};
 pub(crate) use batch::{BATCH_VALIDATED_REQ_BYTES, batch_workspace_bytes};
 
-struct InventoryView<'a> {
-    file: &'a IoFile,
-    device_id: u32,
-    tail: u64,
-    bank: u8,
-    bank_digest: [u8; 32],
-    free_cursor: u64,
-    inventory: &'a crate::space::BankCache,
-}
-
 #[inline]
 fn segment_high(tail: u64) -> u64 {
     (tail - format::DATA_START).div_ceil(SEGMENT_BYTES)
 }
 
-fn count_pending_free<'a>(views: impl IntoIterator<Item = InventoryView<'a>>) -> Result<u64> {
+fn count_pending_free<'a>(views: impl IntoIterator<Item = Access<'a>>) -> Result<u64> {
     let mut total = 0u64;
     for v in views {
         let free = v.inventory.count_free_segments(
             v.file,
-            v.device_id,
+            v.header.id,
             v.bank,
             v.bank_digest,
             v.free_cursor,
@@ -199,15 +189,7 @@ impl Group {
     pub fn pending_free_segments(&self) -> Result<u64> {
         count_pending_free(self.committed.members.iter().filter_map(|m| {
             let d = self.devices.iter().find(|d| d.header.id == m.id)?;
-            Some(InventoryView {
-                file: &d.physical.file,
-                device_id: m.id,
-                tail: m.tail,
-                bank: m.bank,
-                bank_digest: m.bank_digest,
-                free_cursor: m.free_cursor,
-                inventory: &d.inventory,
-            })
+            Some(Access::committed(d, m))
         }))
     }
 
@@ -266,15 +248,12 @@ impl SnapshotReader {
 
     /// Count previously allocated segments currently available for reuse across all devices.
     pub fn pending_free_segments(&self) -> Result<u64> {
-        count_pending_free(self.inner.devices.iter().map(|d| InventoryView {
-            file: &d.file,
-            device_id: d.header.id,
-            tail: d.tail,
-            bank: d.bank,
-            bank_digest: d.bank_digest,
-            free_cursor: d.free_cursor,
-            inventory: &d.inventory,
-        }))
+        count_pending_free(
+            self.inner
+                .devices
+                .iter()
+                .map(|d| Access::snapshot(d, self.inner.root.generation)),
+        )
     }
 
     /// Active append cursor segments (both data and metadata) captured by this immutable snapshot.

@@ -1,5 +1,5 @@
 use super::{
-    MainDenseCandidates, SpfreshScanResult, SpfreshScanSpec,
+    SpfreshScanResult, SpfreshScanSpec,
     delta::{DeltaQuerySpec, DeltaScanOutput, cmp_table_key, scan_hot_vec_delta},
     rerank::{RerankCollectCtx, collect_hits, resolve_spfresh_key},
 };
@@ -10,20 +10,30 @@ use crate::{
     },
     keys,
 };
-use contracts::table::{TableId, TableKey, VectorIndexSpec};
+use contracts::table::{KeyScalar, TableId, TableKey, VectorIndexSpec};
 use model::Result;
 use std::{collections::HashSet, sync::Arc};
 use vector::DocBitset;
 use volume::Snapshot;
 
-/// Query specification for hybrid dense vector branch execution.
-pub(crate) struct DenseHybridQuery<'a> {
+/// Candidate hits and per-source counts returned by querying main's dense ANN index.
+pub(crate) struct MainDenseCandidates {
+    pub(crate) candidates: Vec<(f32, TableKey)>,
+    pub(crate) probed_lists: usize,
+    pub(crate) delta_returned: usize,
+    pub(crate) spfresh_returned: usize,
+}
+
+/// Unified query specification for dense `vec_delta` + SPFresh candidate scanning.
+pub(crate) struct DenseCandidateQuery<'a> {
     pub(crate) table_id: TableId,
     pub(crate) vidx: &'a VectorIndexSpec,
     pub(crate) query: &'a [f32],
     pub(crate) top_k: usize,
     pub(crate) nprobe: Option<usize>,
     pub(crate) oversample: usize,
+    pub(crate) filter_multiplier: usize,
+    pub(crate) target_pk: Option<&'a KeyScalar>,
     pub(crate) bitset: Option<Arc<DocBitset>>,
 }
 
@@ -35,10 +45,10 @@ struct DenseSourceScan {
 }
 
 impl TableEngine {
-    pub(crate) fn search_dense_for_hybrid_with_counts(
+    pub(crate) fn collect_dense_candidates(
         &self,
         snap: &Snapshot,
-        req: DenseHybridQuery<'_>,
+        req: DenseCandidateQuery<'_>,
     ) -> Result<MainDenseCandidates> {
         let table_id = req.table_id;
         let scan = self.scan_dense_sources(snap, req)?;
@@ -70,21 +80,10 @@ impl TableEngine {
         })
     }
 
-    pub(crate) fn search_dense_for_hybrid(
-        &self,
-        snap: &Snapshot,
-        req: DenseHybridQuery<'_>,
-    ) -> Result<Vec<(f32, TableKey)>> {
-        let top_k = req.top_k;
-        let mut res = self.search_dense_for_hybrid_with_counts(snap, req)?;
-        res.candidates.truncate(top_k);
-        Ok(res.candidates)
-    }
-
     pub(crate) fn search_dense_doc_ids_for_hybrid(
         &self,
         snap: &Snapshot,
-        req: DenseHybridQuery<'_>,
+        req: DenseCandidateQuery<'_>,
         p_cache: Option<&CachedPayloadIndex>,
     ) -> Result<Vec<(u64, f32)>> {
         let table_id = req.table_id;
@@ -100,36 +99,34 @@ impl TableEngine {
 
         if let Some(spfresh) = scan.spfresh_scan {
             for hit in spfresh.hits {
-                if !scan.delta_shadowed.is_empty() {
-                    let shadowed_match = match spfresh.cached.record_to_key.get(hit.id) {
-                        Some(k) => scan.delta_shadowed.contains(k),
-                        None => {
-                            let key = resolve_spfresh_key(
-                                snap,
-                                &spfresh.cached,
-                                table_id,
-                                scan.vidx_id,
-                                hit.id,
-                            )?;
-                            scan.delta_shadowed.contains(&key)
-                        }
-                    };
-                    if shadowed_match {
-                        continue;
-                    }
+                let mut resolved_key: Option<TableKey> = None;
+                let need_key = !scan.delta_shadowed.is_empty()
+                    || spfresh.cached.record_to_doc.get(hit.id).is_none();
+                let key_ref: Option<&TableKey> = if !need_key {
+                    None
+                } else if let Some(k) = spfresh.cached.record_to_key.get(hit.id) {
+                    Some(k)
+                } else {
+                    Some(resolved_key.insert(resolve_spfresh_key(
+                        snap,
+                        &spfresh.cached,
+                        table_id,
+                        scan.vidx_id,
+                        hit.id,
+                    )?))
+                };
+                if let Some(key) = key_ref
+                    && !scan.delta_shadowed.is_empty()
+                    && scan.delta_shadowed.contains(key)
+                {
+                    continue;
                 }
                 let doc_id = match spfresh.cached.record_to_doc.get(hit.id) {
                     Some(id) => Some(id),
-                    None => {
-                        let key = resolve_spfresh_key(
-                            snap,
-                            &spfresh.cached,
-                            table_id,
-                            scan.vidx_id,
-                            hit.id,
-                        )?;
-                        resolve_doc_id(snap, table_id, &key, p_cache)?
-                    }
+                    None => match key_ref {
+                        Some(key) => resolve_doc_id(snap, table_id, key, p_cache)?,
+                        None => None,
+                    },
                 };
                 if let Some(id) = doc_id {
                     doc_hits.push((u64::from(id), hit.distance));
@@ -145,7 +142,7 @@ impl TableEngine {
     fn scan_dense_sources(
         &self,
         snap: &Snapshot,
-        req: DenseHybridQuery<'_>,
+        req: DenseCandidateQuery<'_>,
     ) -> Result<DenseSourceScan> {
         let vidx_id = keys::deterministic_index_id(&req.vidx.name);
         let metric = req.vidx.metric;
@@ -155,8 +152,9 @@ impl TableEngine {
             .get_table_schema_from_snap(snap, req.table_id)?
             .ttl
             .is_some();
+        let delta_cap = req.top_k.saturating_mul(req.filter_multiplier).max(1);
         let mut delta_shadowed: HashSet<TableKey> = HashSet::new();
-        let mut delta_candidates: Vec<(f32, TableKey)> = Vec::with_capacity(req.top_k);
+        let mut delta_candidates: Vec<(f32, TableKey)> = Vec::with_capacity(delta_cap);
         scan_hot_vec_delta(
             snap,
             &delta_tracker,
@@ -167,8 +165,8 @@ impl TableEngine {
                 dim: req.vidx.dimension as usize,
                 metric,
                 query: req.query,
-                cap: req.top_k,
-                target_pk: None,
+                cap: delta_cap,
+                target_pk: req.target_pk,
                 bitset: req.bitset.as_deref(),
                 check_visibility,
             },
@@ -186,8 +184,8 @@ impl TableEngine {
                 top_k: req.top_k,
                 req_nprobe: req.nprobe,
                 oversample: req.oversample.max(1),
-                filter_multiplier: 1,
-                target_pk: None,
+                filter_multiplier: req.filter_multiplier,
+                target_pk: req.target_pk,
                 bitset: req.bitset,
                 check_visibility,
             },

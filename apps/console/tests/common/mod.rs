@@ -25,10 +25,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    io::{Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
-    time::Duration,
 };
 use transport::{
     CatalogServices, ControllerHandler, ControllerHttpResponse as Chr, CreateTableRequest,
@@ -69,28 +67,6 @@ pub fn assert_subset(actual: &Value, expected: &Value) {
         }
         _ => assert_eq!(actual, expected),
     }
-}
-
-pub fn http_get_raw(addr: SocketAddr, path: &str) -> Result<(u16, String)> {
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-    s.set_read_timeout(Some(Duration::from_secs(2)))?;
-    write!(
-        s,
-        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-    )?;
-    let mut raw = String::new();
-    s.read_to_string(&mut raw)?;
-    let st = raw
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
-    Ok((
-        st,
-        raw.split_once("\r\n\r\n")
-            .map_or_else(String::new, |(_, b)| b.into()),
-    ))
 }
 
 pub fn json_http(st: u16, body: String) -> Response<Full<Bytes>> {
@@ -629,10 +605,6 @@ pub struct ConsoleNodes {
 impl ConsoleNodes {
     pub fn authority(&self) -> Option<&Arc<auth::Authority>> {
         self.admin.authority()
-    }
-
-    pub fn metrics_addr(&self) -> Option<SocketAddr> {
-        self.admin.metrics_addr()
     }
 
     pub async fn shutdown(self) -> Result<()> {

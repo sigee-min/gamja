@@ -1,15 +1,21 @@
-//! JSON request decoders and response encoders for Hybrid and Multi-Vector search.
+//! JSON request decoders and response encoders for Dense, Hybrid, and Multi-Vector search.
 
 mod request;
 mod response;
 
-pub(super) use request::{decode_hybrid_query_req, decode_multivec_query_req};
-pub(super) use response::{encode_hybrid_resp_with_pushdown, encode_multivec_resp_with_pushdown};
+pub(super) use request::{
+    decode_hybrid_query_req, decode_multivec_query_req, decode_vector_query_req,
+};
+pub(super) use response::{encode_hybrid_resp, encode_multivec_resp, encode_vector_query_resp};
 
-use super::http::get_str;
 use crate::table::error::DynamoError;
 use contracts::table::{PayloadPredicate, PayloadValue};
 use serde_json::{Map, Value};
+
+pub(super) fn get_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+}
 
 pub(super) fn decode_payload_predicate(
     val: &Value,

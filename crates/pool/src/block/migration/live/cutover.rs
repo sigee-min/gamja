@@ -26,7 +26,13 @@ impl CowRelocation<'_> {
             let shard = self.access.shard;
             let volume = self.access.volume;
             runtime.settle_pending_bounded(
-                || runtime.bound.shared.block.has_pending_volume(shard, volume),
+                || {
+                    crate::block::approval::has_pending_volume(
+                        &runtime.bound.shared.projection,
+                        shard,
+                        volume,
+                    )
+                },
                 2 * volume::journal::SLOTS as usize,
             )?;
         }
@@ -65,11 +71,11 @@ impl CowRelocation<'_> {
                         self.access.volume,
                     ))?;
                     runtime.settle_pending(|| {
-                        runtime
-                            .bound
-                            .shared
-                            .block
-                            .has_pending_volume(self.access.shard, self.access.volume)
+                        crate::block::approval::has_pending_volume(
+                            &runtime.bound.shared.projection,
+                            self.access.shard,
+                            self.access.volume,
+                        )
                     })?;
                     Some(guard)
                 }

@@ -1,9 +1,11 @@
 use super::schema_pub::{ensure_no_pending_schema_publication, ensure_schema_version_for_split};
-use super::{advance_table_counters, validate_partition_groups};
-use crate::audit::{AuditInput, append_audit_entry};
+use super::{
+    advance_table_counters, commit_topology_delta, load_partition_directory,
+    validate_and_put_replica_groups, verify_group_agents,
+};
+use crate::audit::AuditInput;
 use crate::store::{
-    AGENTS_TABLE, AUDIT_LOG, PARTITION_DIRECTORIES_TABLE, REPLICA_GROUPS_TABLE,
-    TABLE_SPLIT_OPS_TABLE,
+    AGENTS_TABLE, PARTITION_DIRECTORIES_TABLE, REPLICA_GROUPS_TABLE, TABLE_SPLIT_OPS_TABLE,
     apply::{ApplyRejection, ApplyResult},
     commands::{ApplyOutcome, RaftMeta, TableSplitOp, TableSplitPhase},
     snapshot::{CatalogSnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
@@ -21,6 +23,17 @@ pub(super) struct FlipDirectoryInput {
     pub(super) directory: PartitionDirectorySnapshot,
     pub(super) replica_groups: Vec<ReplicaGroupRecord>,
     pub(super) audit: Option<AuditInput>,
+}
+
+fn check_op_id(op: &TableSplitOp, expected: u64) -> ApplyResult<()> {
+    if op.op_id != expected {
+        return Err(ApplyRejection::conflict(format!(
+            "table split op_id mismatch: expected {expected}, active {}",
+            op.op_id
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 fn split_groups(
@@ -66,24 +79,20 @@ fn split_groups(
     {
         return Err(ApplyRejection::conflict("invalid replicated split topology").into());
     }
-    for row in groups.iter()? {
-        let (_, value) = row?;
-        let other = REPLICA_GROUPS_TABLE.codec().decode(value.value())?;
-        if binding::overlaps_other(&source, &target, &other) {
-            return Err(ApplyRejection::conflict("ambiguous replicated split membership").into());
-        }
+    if REPLICA_GROUPS_TABLE
+        .scan(&groups)?
+        .iter()
+        .any(|other| binding::overlaps_other(&source, &target, other))
+    {
+        return Err(ApplyRejection::conflict("ambiguous replicated split membership").into());
     }
     drop(groups);
     let agents = tx.open_table(AGENTS_TABLE.def())?;
     for group in [&source, &target] {
         if group.members.len() == 1 {
             // A lone heartbeat from a larger group is insufficient.
-            crate::store::platform_ownership::verify_group(group, |id| {
-                Ok(AGENTS_TABLE
-                    .get_from(&agents, id.as_bytes().as_slice())?
-                    .map(std::sync::Arc::new))
-            })
-            .map_err(|_| ApplyRejection::conflict("unconfirmed single-member split group"))?;
+            verify_group_agents(&agents, group)
+                .map_err(|_| ApplyRejection::conflict("unconfirmed single-member split group"))?;
             continue;
         }
         for &id in &group.members {
@@ -124,18 +133,7 @@ pub(super) fn apply_begin_table_split(
         ensure_schema_version_for_split(tx, op.table_id, op.expected_schema_version, "begin")?;
     }
 
-    let key = op.table_id.get().to_be_bytes();
-    let dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
-    let current = PARTITION_DIRECTORIES_TABLE
-        .get_from(&dir_tbl, key.as_slice())?
-        .ok_or_else(|| {
-            ApplyRejection::not_found(format!(
-                "partition directory for table {} not found",
-                op.table_id
-            ))
-        })?;
-    drop(dir_tbl);
-
+    let current = load_partition_directory(tx, op.table_id)?;
     if current.epoch != op.expected_epoch {
         return Err(ApplyRejection::conflict(directory_epoch_mismatch_message(
             op.expected_epoch,
@@ -149,6 +147,7 @@ pub(super) fn apply_begin_table_split(
     {
         return Err(ApplyRejection::conflict("split leadership changed before begin").into());
     }
+    let key = op.table_id.get().to_be_bytes();
     let mut split_tbl = tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
     if let Some(existing) = TABLE_SPLIT_OPS_TABLE.get_from(&split_tbl, key.as_slice())? {
         return Err(ApplyRejection::conflict(format!(
@@ -163,8 +162,6 @@ pub(super) fn apply_begin_table_split(
     meta.next_partition_id = meta
         .next_partition_id
         .max(op.new_partition_id.get().saturating_add(1));
-    meta.revision = meta.revision.saturating_add(1);
-    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
 
     let delta = SnapshotDelta {
         catalog: CatalogSnapshotDelta {
@@ -173,13 +170,7 @@ pub(super) fn apply_begin_table_split(
         },
         ..SnapshotDelta::default()
     };
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: None,
-        },
-        delta,
-    ))
+    commit_topology_delta(tx, meta, None, delta)
 }
 
 pub(super) fn apply_split_transition(
@@ -197,13 +188,7 @@ pub(super) fn apply_split_transition(
         .ok_or_else(|| {
             ApplyRejection::not_found(format!("no active split op for table {table_id}"))
         })?;
-    if op.op_id != op_id {
-        return Err(ApplyRejection::conflict(format!(
-            "table split op_id mismatch: expected {}, active {}",
-            op_id, op.op_id
-        ))
-        .into());
-    }
+    check_op_id(&op, op_id)?;
     drop(split_tbl);
     // Raft serializes the transaction. Release each table handle before
     // consulting another so no split lock nests a topology or transfer lock.
@@ -250,8 +235,6 @@ pub(super) fn apply_split_transition(
     TABLE_SPLIT_OPS_TABLE.put_into(&mut split_tbl, key.as_slice(), &op)?;
     drop(split_tbl);
 
-    meta.revision = meta.revision.saturating_add(1);
-    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
     let delta = SnapshotDelta {
         catalog: CatalogSnapshotDelta {
             upsert_split_ops: vec![op],
@@ -259,13 +242,7 @@ pub(super) fn apply_split_transition(
         },
         ..SnapshotDelta::default()
     };
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: None,
-        },
-        delta,
-    ))
+    commit_topology_delta(tx, meta, None, delta)
 }
 
 pub(super) fn apply_complete_table_split(
@@ -287,13 +264,7 @@ pub(super) fn apply_complete_table_split(
             SnapshotDelta::default(),
         ));
     };
-    if op.op_id != op_id {
-        return Err(ApplyRejection::conflict(format!(
-            "table split op_id mismatch: expected {}, active {}",
-            op_id, op.op_id
-        ))
-        .into());
-    }
+    check_op_id(&op, op_id)?;
     if matches!(
         op.phase,
         TableSplitPhase::Preparing | TableSplitPhase::Sealing
@@ -306,8 +277,6 @@ pub(super) fn apply_complete_table_split(
     split_tbl.remove(key.as_slice())?;
     drop(split_tbl);
 
-    meta.revision = meta.revision.saturating_add(1);
-    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
     let delta = SnapshotDelta {
         catalog: CatalogSnapshotDelta {
             delete_split_ops: vec![table_id],
@@ -315,13 +284,7 @@ pub(super) fn apply_complete_table_split(
         },
         ..SnapshotDelta::default()
     };
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: None,
-        },
-        delta,
-    ))
+    commit_topology_delta(tx, meta, None, delta)
 }
 
 pub(super) fn apply_flip_partition_directory(
@@ -350,16 +313,7 @@ pub(super) fn apply_flip_partition_directory(
     }
 
     ensure_no_pending_schema_publication(tx, table_id)?;
-    let dir_key = table_id.get().to_be_bytes();
-    let dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
-    let current = PARTITION_DIRECTORIES_TABLE
-        .get_from(&dir_tbl, dir_key.as_slice())?
-        .ok_or_else(|| {
-            ApplyRejection::not_found(format!(
-                "partition directory for table {table_id} not found"
-            ))
-        })?;
-
+    let current = load_partition_directory(tx, table_id)?;
     if current.epoch != expected_epoch {
         return Err(ApplyRejection::conflict(directory_epoch_mismatch_message(
             expected_epoch,
@@ -376,7 +330,7 @@ pub(super) fn apply_flip_partition_directory(
         .into());
     }
 
-    drop(dir_tbl);
+    let dir_key = table_id.get().to_be_bytes();
     let split_tbl = tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
     let active = TABLE_SPLIT_OPS_TABLE.get_from(&split_tbl, dir_key.as_slice())?;
     drop(split_tbl);
@@ -445,34 +399,13 @@ pub(super) fn apply_flip_partition_directory(
         None
     };
 
-    let mut grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
-    validate_partition_groups(&grp_tbl, &directory, &replica_groups)?;
-    for group in &replica_groups {
-        REPLICA_GROUPS_TABLE.put_into(&mut grp_tbl, group.group_id.as_bytes().as_slice(), group)?;
-    }
-    drop(grp_tbl);
-
+    validate_and_put_replica_groups(tx, &directory, &replica_groups)?;
     if let Some(op) = &updated_split_op {
         TABLE_SPLIT_OPS_TABLE.put(tx, dir_key.as_slice(), op)?;
     }
     PARTITION_DIRECTORIES_TABLE.put(tx, dir_key.as_slice(), &directory)?;
 
-    let entry = if let Some(audit_input) = audit {
-        let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
-        Some(Box::new(append_audit_entry(
-            &mut audit_tbl,
-            &mut meta.audit_head_seq,
-            &mut meta.audit_head_hash,
-            audit_input,
-        )?))
-    } else {
-        None
-    };
-
     advance_table_counters(meta, None, &directory);
-    meta.revision = meta.revision.saturating_add(1);
-    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
-
     let delta = SnapshotDelta {
         topology: TopologySnapshotDelta {
             replica_groups,
@@ -485,11 +418,5 @@ pub(super) fn apply_flip_partition_directory(
         },
         ..SnapshotDelta::default()
     };
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: entry,
-        },
-        delta,
-    ))
+    commit_topology_delta(tx, meta, audit, delta)
 }
