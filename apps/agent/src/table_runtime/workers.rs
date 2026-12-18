@@ -46,22 +46,6 @@ pub trait GsiRecordSink: Send + Sync {
     }
 }
 
-/// Test-only no-op sink for unit tests that do not exercise GSI storage materialization.
-#[cfg(test)]
-#[derive(Debug, Default)]
-pub struct NoopGsiRecordSink;
-
-#[cfg(test)]
-impl GsiRecordSink for NoopGsiRecordSink {
-    fn resolver(&self) -> Arc<dyn table::engine::projection::GsiResolver> {
-        Arc::new(table::engine::projection::LocalGsiResolver)
-    }
-
-    fn apply_batch(&self, _schema: &TableSchema, _records: &[TableStreamRecord]) -> Result<()> {
-        Ok(())
-    }
-}
-
 impl TableRuntime {
     /// Spawns `TtlReaper`, `SpfreshMaintainer`, and `GsiApplier` onto `supervisor` for
     /// deterministic cooperative wakeup and reverse-registration (LIFO) shutdown.

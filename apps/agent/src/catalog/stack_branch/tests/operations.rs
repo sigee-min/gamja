@@ -1,20 +1,11 @@
 use super::*;
 use contracts::{branch::MergeStrategy, branch_stack::*, table::TableId};
 
-struct Access {
-    deny_table: bool,
-}
-const ALLOW: Access = Access { deny_table: false };
+struct Access;
+const ALLOW: Access = Access;
 impl StackBranchAuthorizer for Access {
     type Error = ();
-    async fn authorize(&self, permissions: &[RequiredPermission]) -> std::result::Result<(), ()> {
-        if self.deny_table
-            && permissions
-                .iter()
-                .any(|p| p.action == contracts::iam_actions::dynamodb::PUT_ITEM)
-        {
-            return Err(());
-        }
+    async fn authorize(&self, _: &[RequiredPermission]) -> std::result::Result<(), ()> {
         Ok(())
     }
 }
@@ -37,28 +28,13 @@ fn setup() -> (K4Fixture, DatasetId, TableId) {
     (fx, ds, tid)
 }
 fn write(fx: &K4Fixture, ds: DatasetId, tid: TableId, value: &str) {
-    fx.objects
-        .put_object_bytes(ds, "photo", value.as_bytes(), ObjectCondition::Any, &[])
-        .unwrap();
+    fx.put_object(ds, "photo", value.as_bytes());
     fx.put_table_str(tid, "order", value);
 }
 fn verify(fx: &K4Fixture, ds: DatasetId, tid: TableId, value: &str) {
     assert_eq!(fx.read_object_bytes(ds, "photo").unwrap(), value.as_bytes());
     assert_eq!(
-        fx.table_router
-            .get_item(&GetItemReq {
-                table_id: tid,
-                key: TableKey {
-                    pk: KeyScalar::String("order".into()),
-                    sk: None
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new()
-            })
-            .unwrap()
-            .item
-            .unwrap()["val"],
+        fx.get_table_item(tid, "order", None).unwrap()["val"],
         AttributeValue::S(value.into())
     );
 }
@@ -111,15 +87,7 @@ fn stage(fx: &K4Fixture, ds: DatasetId, tid: TableId, stack: &StackRef) {
 
 fn fork(stack: &StackBranchService, scope: StackScope) -> StackRef {
     stack
-        .create(
-            &alice_ctx(),
-            CreateStackReq {
-                name: scope.name,
-                members: scope.members,
-                as_of: AsOfPoint::Latest,
-                creation_token: None,
-            },
-        )
+        .create(&alice_ctx(), create_req(&scope.name, scope.members))
         .unwrap()
 }
 

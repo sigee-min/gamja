@@ -619,26 +619,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn console_reads_only_shield_quarantine_and_never_writes_it() {
+    fn assert_shield_quarantine_read_only(
+        role: PeerRole,
+        denied_services: &[contracts::table::PlatformService],
+    ) {
         use contracts::table::{PlatformService, platform_specs};
         let quarantine = platform_specs::shield_quarantine_spec().name;
         assert!(
-            authorize_platform_table_peer(
-                PeerRole::Console,
-                PlatformService::Shield,
-                &quarantine,
-                false
-            )
-            .is_ok()
+            authorize_platform_table_peer(role, PlatformService::Shield, &quarantine, false)
+                .is_ok()
         );
         assert!(matches!(
-            authorize_platform_table_peer(
-                PeerRole::Console,
-                PlatformService::Shield,
-                &quarantine,
-                true
-            ),
+            authorize_platform_table_peer(role, PlatformService::Shield, &quarantine, true),
             Err(Error::Unauthorized)
         ));
         for other in [
@@ -648,98 +640,62 @@ mod tests {
         ] {
             for is_write in [false, true] {
                 assert!(
-                    authorize_platform_table_peer(
-                        PeerRole::Console,
-                        PlatformService::Shield,
-                        &other,
-                        is_write
-                    )
-                    .is_err(),
-                    "console must not access {other} (write={is_write})"
+                    authorize_platform_table_peer(role, PlatformService::Shield, &other, is_write)
+                        .is_err(),
+                    "{role:?} must not access {other} (write={is_write})"
                 );
             }
         }
-        for svc in [
-            PlatformService::Vault,
-            PlatformService::Nfs,
-            PlatformService::Webdav,
-            PlatformService::Autopilot,
-            PlatformService::Sqs,
-            PlatformService::Rdb,
-            PlatformService::Csi,
-            PlatformService::Function,
-            PlatformService::Kvstore,
-            PlatformService::Branch,
-            PlatformService::System,
-        ] {
+        for &svc in denied_services {
             let table = format!("_gamja.{}.shield.quarantine", svc.as_str());
             assert!(
-                authorize_platform_table_peer(PeerRole::Console, svc, &table, false).is_err(),
-                "console must not gain read on {svc:?}"
+                authorize_platform_table_peer(role, svc, &table, false).is_err(),
+                "{role:?} must not gain read on {svc:?}"
             );
         }
     }
 
     #[test]
-    fn id_vault_reads_only_shield_quarantine_and_never_writes_it() {
-        use contracts::table::{PlatformService, platform_specs};
-        let quarantine = platform_specs::shield_quarantine_spec().name;
-        assert!(
-            authorize_platform_table_peer(
-                PeerRole::IdVault,
-                PlatformService::Shield,
-                &quarantine,
-                false
-            )
-            .is_ok()
+    fn console_reads_only_shield_quarantine_and_never_writes_it() {
+        use contracts::table::PlatformService;
+        assert_shield_quarantine_read_only(
+            PeerRole::Console,
+            &[
+                PlatformService::Vault,
+                PlatformService::Nfs,
+                PlatformService::Webdav,
+                PlatformService::Autopilot,
+                PlatformService::Sqs,
+                PlatformService::Rdb,
+                PlatformService::Csi,
+                PlatformService::Function,
+                PlatformService::Kvstore,
+                PlatformService::Branch,
+                PlatformService::System,
+            ],
         );
-        assert!(matches!(
-            authorize_platform_table_peer(
-                PeerRole::IdVault,
-                PlatformService::Shield,
-                &quarantine,
-                true
-            ),
-            Err(Error::Unauthorized)
-        ));
-        for other in [
-            platform_specs::shield_events_spec().name,
-            "_gamja.shield.probe".to_owned(),
-            "_gamja.shield.quarantine_shadow".to_owned(),
-        ] {
-            for is_write in [false, true] {
-                assert!(
-                    authorize_platform_table_peer(
-                        PeerRole::IdVault,
-                        PlatformService::Shield,
-                        &other,
-                        is_write
-                    )
-                    .is_err(),
-                    "id-vault must not access {other} (write={is_write})"
-                );
-            }
-        }
-        for svc in [
-            PlatformService::S3,
-            PlatformService::Nfs,
-            PlatformService::Registry,
-            PlatformService::Webdav,
-            PlatformService::Autopilot,
-            PlatformService::Sqs,
-            PlatformService::Rdb,
-            PlatformService::Csi,
-            PlatformService::Console,
-            PlatformService::Function,
-            PlatformService::Kvstore,
-            PlatformService::Branch,
-            PlatformService::System,
-        ] {
-            let table = format!("_gamja.{}.shield.quarantine", svc.as_str());
-            assert!(
-                authorize_platform_table_peer(PeerRole::IdVault, svc, &table, false).is_err(),
-                "id-vault must not gain read on {svc:?}"
-            );
-        }
+    }
+
+    #[test]
+    fn id_vault_reads_only_shield_quarantine_and_never_writes_it() {
+        use contracts::table::PlatformService;
+        assert_shield_quarantine_read_only(
+            PeerRole::IdVault,
+            &[
+                PlatformService::S3,
+                PlatformService::Nfs,
+                PlatformService::Registry,
+                PlatformService::Webdav,
+                PlatformService::Autopilot,
+                PlatformService::Sqs,
+                PlatformService::Rdb,
+                PlatformService::Csi,
+                PlatformService::Console,
+                PlatformService::Function,
+                PlatformService::Kvstore,
+                PlatformService::Branch,
+                PlatformService::System,
+            ],
+        );
     }
 }

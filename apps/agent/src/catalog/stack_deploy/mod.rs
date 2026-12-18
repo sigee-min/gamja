@@ -537,8 +537,6 @@ impl Db<'_> {
         let mut req = self.prepare(previous.clone(), (!remove).then_some(&h), actions)?;
         // A renewal is still subject to the OLD lease. Release must also
         // serialize at the writer with takeover and outstanding publications.
-        #[cfg(test)]
-        tests::pause(tests::Stage::Write);
         let result = if fence.is_some() {
             req.client_request_token = Some(h.etag.clone());
             self.table.transact_write_before(
@@ -548,8 +546,6 @@ impl Db<'_> {
         } else {
             self.table.transact_write(&req).map(drop)
         };
-        #[cfg(test)]
-        let result = result.and_then(|()| tests::transaction_reply());
         if let Err(e) = result.map_err(storage) {
             let current = self.header()?;
             // The unique CAS value and every row were written atomically.

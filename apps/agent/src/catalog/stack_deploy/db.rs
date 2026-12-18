@@ -76,8 +76,6 @@ impl Db<'_> {
         start: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<Item>, Option<String>)> {
-        #[cfg(test)]
-        super::tests::PAGES.set(super::tests::PAGES.get() + 1);
         if start.is_some_and(|s| !s.starts_with(prefix)) {
             return Err(storage("invalid cursor"));
         }

@@ -395,19 +395,6 @@ fn codes_and_lowering() {
     );
 }
 
-thread_local! {
-    pub(super) static PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static LOSE_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub(super) fn transaction_reply() -> model::Result<()> {
-    if LOSE_REPLY.take() {
-        Err(model::Error::Backend("lost transaction reply".into()))
-    } else {
-        Ok(())
-    }
-}
-
 fn invoke(s: &Service, t: &StackTarget, op: Operation<JournalEntry>) -> Reply<Registry> {
     s.handle(Call::<Registry> {
         target: t.clone(),
@@ -434,15 +421,7 @@ fn acquire(s: &Service, t: &StackTarget, destroy: bool) -> Lease {
     l
 }
 
-#[derive(PartialEq)]
-pub(super) enum Stage {
-    Publication,
-    Claims,
-    Write,
-}
-
 struct Pause {
-    stage: Stage,
     reached: std::sync::mpsc::Sender<()>,
     resume: std::sync::mpsc::Receiver<()>,
 }
@@ -451,14 +430,10 @@ thread_local! {
     static PAUSE: std::cell::Cell<Option<Pause>> = const { std::cell::Cell::new(None) };
 }
 
-pub(super) fn pause(stage: Stage) {
+pub(super) fn pause_publication() {
     if let Some(gate) = PAUSE.take() {
-        if gate.stage == stage {
-            gate.reached.send(()).unwrap();
-            gate.resume.recv().unwrap();
-        } else {
-            PAUSE.set(Some(gate));
-        }
+        gate.reached.send(()).unwrap();
+        gate.resume.recv().unwrap();
     }
 }
 
@@ -629,7 +604,6 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
             let publish = || svc.publish(&admitted, &verified, &descriptor, &owner);
             let call = threads.spawn(move || {
                 PAUSE.set(Some(Pause {
-                    stage: Stage::Publication,
                     reached,
                     resume: wait,
                 }));

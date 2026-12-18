@@ -131,12 +131,6 @@ impl AgentQuotaRuntime {
     }
 
     fn read_durable_dataset_bytes(&self, dataset: DatasetId) -> Result<u64> {
-        #[cfg(test)]
-        if self.inject_refresh_failure.swap(false, Ordering::AcqRel) {
-            return Err(Error::Conflict(
-                "injected durable quota refresh failure".into(),
-            ));
-        }
         let shard = self.router.shard_for_dataset_healthy(dataset)?;
         Ok(shard.durable_dataset_bytes(dataset)?.unwrap_or(0))
     }

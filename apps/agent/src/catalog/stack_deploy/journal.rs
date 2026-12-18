@@ -254,8 +254,6 @@ impl Db<'_> {
                 }
             }
         }
-        #[cfg(test)]
-        tests::pause(tests::Stage::Claims);
         self.verify_claims(claims)?;
         Ok(actions)
     }
