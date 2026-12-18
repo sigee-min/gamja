@@ -484,10 +484,10 @@ async fn reused_connection_get_incomplete_message_and_pre_write_close_post_succe
 }
 
 async fn spawn_https_ok_server(
-    cert_pem: &str,
-    key_pem: &str,
+    cert_pem: &[u8],
+    key_pem: &[u8],
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-    let acceptor = pki::tls::server_tls(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
+    let acceptor = pki::tls::server_tls(cert_pem, key_pem).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
@@ -532,7 +532,7 @@ async fn public_http_client_enforces_origin_scoped_ca_trust() {
     model::fs::atomic_write(&bad_ca_path, b"not-a-pem-cert", None).unwrap();
 
     let (cert_ok, key_ok) = ca_a
-        .issue_with_sans(
+        .issue_bytes_with_sans(
             pki::PeerRole::Controller,
             "edge-1",
             &["localhost"],
@@ -540,7 +540,7 @@ async fn public_http_client_enforces_origin_scoped_ca_trust() {
         )
         .unwrap();
     let (cert_wrong_san, key_wrong_san) = ca_a
-        .issue_with_sans(
+        .issue_bytes_with_sans(
             pki::PeerRole::Controller,
             "edge-2",
             &["other.gamja.invalid"],
