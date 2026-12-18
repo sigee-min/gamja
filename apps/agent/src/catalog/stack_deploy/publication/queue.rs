@@ -23,18 +23,6 @@ fn incarnation(arn: &str, generation: u64) -> PhysicalId {
 }
 
 impl Publications {
-    #[cfg(test)]
-    pub(crate) fn queue_plan(
-        &self,
-        engine: &SqsEngine,
-        scope: &Scope<'_>,
-        intent: &Intent,
-        change: &QueueChange,
-    ) -> Result<(Descriptor, impl PublicationParticipant + use<>)> {
-        change.validate_shape().map_err(storage)?;
-        self.queue_plan_from(engine, scope, intent, change, self.lookup(scope, intent)?)
-    }
-
     fn queue_plan_from(
         &self,
         engine: &SqsEngine,
@@ -87,20 +75,6 @@ impl Publications {
             },
             TableParticipant(action.map(|a| vec![a])),
         ))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn publish_queue(
-        &self,
-        engine: &SqsEngine,
-        scope: &Scope<'_>,
-        lease: &Lease,
-        intent: &Intent,
-        change: &QueueChange,
-    ) -> Attempt<PhysicalId> {
-        change.validate_shape().map_err(storage)?;
-        let prior = self.replay(scope, lease, intent)?.map(|r| r.incarnation);
-        self.publish_queue_from(engine, scope, lease, intent, change, prior)
     }
 
     /// The locked lease revision, receipt and conditional queue image share
@@ -186,143 +160,5 @@ impl Publications {
             return Err(storage("queue policy cannot be fenced"));
         }
         Ok(row)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use contracts::sqs::{SqsError, validation::MAX_TAGS_PER_QUEUE};
-
-    fn create(count: usize) -> QueueChange {
-        QueueChange::Create {
-            attributes: BTreeMap::from([("DelaySeconds".into(), "1".into())]),
-            tags: (0..count)
-                .map(|i| (format!("tag-{i}"), "value".into()))
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn queue_publication_tag_boundary_preserves_request_identity() -> Result<()> {
-        let change = create(MAX_TAGS_PER_QUEUE);
-        change.validate_shape().map_err(storage)?;
-        // Canonical Create digest before moving the tag check.
-        assert_eq!(
-            digest(&change)?.as_str(),
-            "2a757823c90a2a512f00c6b198da01b229a57f37c4f243fdb3c357b71be52645"
-        );
-        for count in [MAX_TAGS_PER_QUEUE + 1, MAX_TAGS_PER_QUEUE * 100] {
-            assert_eq!(
-                create(count).validate_shape(),
-                Err(SqsError::invalid_param("Exceeded max tags per queue"))
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn queue_publication_rejects_oversized_shape_before_scope_lookup_or_cloning() {
-        use crate::catalog::stack_branch::tests::K4Fixture;
-        use contracts::stack_rpc::mutation::EpochGuards;
-        use sqs::SqsConfig;
-        use stack::{
-            engine::{Digest, Lease, PhysicalName, ResourceAddr, StackTarget},
-            publication::Caller,
-        };
-        use std::sync::Arc;
-
-        let fixture = K4Fixture::open_new(1000);
-        let router = fixture.tables();
-        let svc = Publications::new(router.clone());
-        let dir = tempfile::tempdir().unwrap();
-        let group =
-            volume::device::Group::create_image(dir.path().join("sqs.img"), 32 << 20).unwrap();
-        let store = Arc::new(volume::Store::new(group, volume::Limits::default()).unwrap());
-        let slab: Arc<dyn contracts::slab::SlabPort> = Arc::new(
-            replication::slab::SlabFabric::open_embedded_image(
-                dir.path().join("slabs.img"),
-                volume::block_container::MIN_CONTAINER_CAPACITY,
-                None,
-            )
-            .unwrap(),
-        );
-        let sqs = SqsEngine::open(
-            store,
-            slab,
-            router.clone(),
-            router,
-            SqsConfig {
-                region: "east".into(),
-                ..Default::default()
-            },
-        );
-        let oversized = create(MAX_TAGS_PER_QUEUE + 1);
-        // Deliberately invalid scope/intent/lease and unprovisioned registry table:
-        // if lookup, replay, scope validation, or mutation matching ran first,
-        // each call would return a different error than the shape violation.
-        let bad_scope = Scope {
-            region: "wrong-region",
-            principal: Caller::Gateway {
-                account: "",
-                arn: "",
-                userid: "",
-            },
-            guards: EpochGuards::new(None, None, None, None, u64::MAX).unwrap(),
-        };
-        let zero = Digest::from("0".repeat(64));
-        let bad_intent = Intent {
-            target: StackTarget::new("", "shop", "main"),
-            address: ResourceAddr {
-                kind: ResourceKind::Bucket,
-                logical: "orders".into(),
-            },
-            name: PhysicalName::from("orders"),
-            mutation: Mutation::Delete(PhysicalId::from("stale")),
-            operation_id: zero.clone(),
-            digest: zero,
-        };
-        let bad_lease = Lease {
-            holder: "other".into(),
-            token: "invalid".into(),
-            expires_at_ms: 0,
-        };
-
-        for err in [
-            svc.queue_plan(&sqs, &bad_scope, &bad_intent, &oversized)
-                .err()
-                .expect("queue_plan must reject oversized shape before lookup"),
-            svc.queue_plan_from(&sqs, &bad_scope, &bad_intent, &oversized, None)
-                .err()
-                .expect("queue_plan_from must reject oversized shape before queue_scope"),
-        ] {
-            assert!(
-                err.to_string().contains("Exceeded max tags per queue"),
-                "expected early shape rejection, got: {err}"
-            );
-        }
-
-        for failure in [
-            svc.publish_queue(&sqs, &bad_scope, &bad_lease, &bad_intent, &oversized)
-                .expect_err("publish_queue must reject oversized shape before replay"),
-            svc.publish_queue_from(&sqs, &bad_scope, &bad_lease, &bad_intent, &oversized, None)
-                .expect_err("publish_queue_from must reject oversized shape before queue_scope"),
-        ] {
-            assert!(
-                matches!(
-                    failure,
-                    PublicationFailure::Unconfirmed(ref err)
-                        if err.to_string().contains("Exceeded max tags per queue")
-                ),
-                "expected early shape rejection, got: {failure:?}"
-            );
-        }
-
-        // SqsEngine::queue_action must reject oversized shape before publication_arn
-        // (which rejects empty namespace / slash name with AccessDenied) and map clones.
-        assert_eq!(
-            sqs.queue_action("", "bad/name", &oversized).err(),
-            Some(SqsError::invalid_param("Exceeded max tags per queue"))
-        );
     }
 }

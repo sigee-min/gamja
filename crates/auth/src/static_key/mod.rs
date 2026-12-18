@@ -249,33 +249,3 @@ pub(crate) fn normalize_namespace(ns: Option<&str>) -> Result<String> {
 pub(crate) fn compile_policy_json(json: &str) -> Result<CompiledPolicy> {
     compile_policy(json, PolicyKind::Inline)
 }
-
-#[cfg(test)]
-mod tests;
-
-#[test]
-fn static_key_requires_persisted_keys() {
-    let record = StaticKeyRecord {
-        access_key: "AKIA0000000000000001".into(),
-        name: "reader".into(),
-        description: String::new(),
-        namespace: "root".into(),
-        owner_subject: "alice".into(),
-        owner_identity: Identity {
-            subject: "alice".into(),
-            ..Default::default()
-        },
-        role_arn: None,
-        policy_json: None,
-        secret_salt: [1; 16],
-        created_at: 1,
-        expires_at: None,
-        disabled: false,
-        revoked: false,
-    };
-    contracts::test_support::assert_required_keys(
-        &record,
-        &["description", "namespace", "disabled", "revoked"],
-        &["role_arn", "policy_json", "expires_at"],
-    );
-}

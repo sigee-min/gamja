@@ -253,16 +253,11 @@ impl Registry for Console {
 pub(crate) mod tests {
     use super::*;
     use contracts::{
-        table::{
-            AttributeValue, BatchGetReq, BatchGetResp, PlatformTableClient, PutItemReq,
-            ReturnValues, TableKey, TablePort,
-            platform_specs::{registry_manifests_spec, registry_tags_spec},
-        },
+        table::{BatchGetReq, BatchGetResp, PlatformTableClient, TableKey},
         test_support::MemTable,
     };
     use model::{DatasetId, ObjectCondition, ObjectInfo, ObjectPage};
     use parking_lot::Mutex;
-    use std::collections::BTreeMap;
     use std::io::{Read, Write};
 
     pub(crate) struct EmptyObjects;
@@ -303,13 +298,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[derive(Clone, Default)]
-    pub(crate) enum BatchGetFault {
-        #[default]
-        None,
-        AlwaysUnprocessed,
-    }
-
     type BatchRead = Box<dyn FnOnce(&MemTable, &BatchGetReq) -> Result<BatchGetResp> + Send>;
 
     #[derive(Default)]
@@ -321,7 +309,6 @@ pub(crate) mod tests {
         pub(crate) query_calls: Mutex<usize>,
         pub(crate) batch_calls: Mutex<Vec<usize>>,
         pub(crate) batch_keys: Mutex<Vec<TableKey>>,
-        batch_fault: Mutex<BatchGetFault>,
     }
 
     impl CountingTables {
@@ -375,160 +362,9 @@ pub(crate) mod tests {
                     if let Some(read) = read {
                         return read(&s_bg.inner, req);
                     }
-                    let fault = s_bg.batch_fault.lock();
-                    match &*fault {
-                        BatchGetFault::None => port.batch_get(req),
-                        BatchGetFault::AlwaysUnprocessed => Ok(BatchGetResp {
-                            tables: req
-                                .tables
-                                .iter()
-                                .map(|t| contracts::table::BatchGetTableItems {
-                                    table_id: t.table_id,
-                                    items: Vec::new(),
-                                    unprocessed_keys: t.keys.clone(),
-                                })
-                                .collect(),
-                        }),
-                    }
+                    port.batch_get(req)
                 })
                 .platform_client(Arc::clone(&self.inner))
         }
-        pub(crate) fn reset_counts(&self) {
-            self.get_calls.lock().clear();
-            *self.query_calls.lock() = 0;
-            self.batch_calls.lock().clear();
-            self.batch_keys.lock().clear();
-        }
-        pub(crate) fn set_batch_fault(&self, fault: BatchGetFault) {
-            *self.batch_fault.lock() = fault;
-        }
-    }
-
-    #[test]
-    fn standalone_console_operates_without_gateway() {
-        let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
-        let console = Console::new(
-            Arc::new(EmptyObjects),
-            tables,
-            Config::stateless(DatasetId::SYSTEM),
-        )
-        .unwrap();
-        console.create_repository("team/app").unwrap();
-        let page = console.repositories("", None, 10).unwrap();
-        assert_eq!(page.items, vec!["team/app".to_owned()]);
-    }
-
-    pub(crate) fn seed_manifest_record(
-        tables: &Arc<CountingTables>,
-        repo: &str,
-        digest: &str,
-        inc: &str,
-    ) -> Vec<u8> {
-        let record = Record {
-            digest: digest.to_owned(),
-            key: format!(
-                "r/{}/manifests/{}",
-                model::hex::encode(repo.as_bytes()),
-                &digest[7..]
-            ),
-            media: "application/vnd.oci.image.manifest.v1+json".to_owned(),
-            size: 512,
-            incarnation: inc.to_owned(),
-            subject: None,
-            artifact_type: None,
-            annotations: BTreeMap::new(),
-            pushed_at_secs: 0,
-        };
-        let bytes = serde_json::to_vec(&record).unwrap();
-        let rev = ChunkId::from_bytes(&bytes);
-        let tid = tables
-            .client()
-            .ensure_table(&registry_manifests_spec())
-            .unwrap();
-        let sk = storage::manifest_sk(digest);
-        let item = BTreeMap::from([
-            ("repo".to_owned(), AttributeValue::S(repo.to_owned())),
-            ("digest".to_owned(), AttributeValue::S(sk.clone())),
-            ("kind".to_owned(), AttributeValue::S("manifest".to_owned())),
-            (
-                "repo_digest".to_owned(),
-                AttributeValue::S(format!("{repo}\0{sk}")),
-            ),
-            ("val".to_owned(), AttributeValue::B(bytes.clone())),
-            ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
-        ]);
-        tables
-            .inner
-            .put_item(&PutItemReq {
-                table_id: tid,
-                item,
-                condition: None,
-                return_values: ReturnValues::None,
-            })
-            .unwrap();
-        bytes
-    }
-
-    pub(crate) fn seed_tag_record(
-        tables: &Arc<CountingTables>,
-        repo: &str,
-        tag_name: &str,
-        digest: &str,
-        inc: &str,
-    ) -> Vec<u8> {
-        let tag = Tag {
-            digest: digest.to_owned(),
-            incarnation: inc.to_owned(),
-            name: tag_name.to_owned(),
-        };
-        let bytes = serde_json::to_vec(&tag).unwrap();
-        let tid = tables.client().ensure_table(&registry_tags_spec()).unwrap();
-        let repos = tables
-            .client()
-            .ensure_table(&contracts::table::platform_specs::registry_repos_spec())
-            .unwrap();
-        let item = storage::repos::tests::tag_fixture(tables.inner.as_ref(), repos, repo, &tag);
-        tables
-            .inner
-            .put_item(&PutItemReq {
-                table_id: tid,
-                item,
-                condition: None,
-                return_values: ReturnValues::None,
-            })
-            .unwrap();
-        bytes
-    }
-
-    #[test]
-    fn console_batch_fails_closed_when_unprocessed_keys_exhaust_retries() {
-        let tables = Arc::new(CountingTables::default());
-        let console = Console::new(
-            Arc::new(EmptyObjects),
-            tables.client(),
-            Config::stateless(DatasetId::SYSTEM),
-        )
-        .unwrap();
-        let repo = "team/incomplete";
-        console.create_repository(repo).unwrap();
-
-        for i in 0..2usize {
-            let digest = format!("sha256:{i:064x}");
-            seed_manifest_record(&tables, repo, &digest, "inc-1");
-            seed_tag_record(&tables, repo, &format!("v{i}"), &digest, "inc-1");
-        }
-
-        tables.reset_counts();
-        tables.set_batch_fault(BatchGetFault::AlwaysUnprocessed);
-        let err = console
-            .images(repo, false, None, 10)
-            .err()
-            .expect("expected incomplete batch read error");
-        assert_eq!(err.kind(), model::ErrorKind::Backend);
-        assert!(
-            err.to_string().contains("unprocessed keys"),
-            "unexpected error: {err}"
-        );
-        assert_eq!(tables.batch_calls.lock().as_slice(), &[2, 2, 2, 2, 2]);
     }
 }

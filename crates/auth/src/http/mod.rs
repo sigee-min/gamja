@@ -18,7 +18,7 @@ pub mod wire;
 
 pub use contracts::console;
 pub use denial::{QUARANTINE_STATUS, gateway_denial, quarantine_denial};
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 pub(crate) use wire::form;
 pub(crate) use wire::iso8601;
 pub use wire::text_plain_response;

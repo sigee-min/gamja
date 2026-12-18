@@ -1,4 +1,4 @@
-#[cfg(any(feature = "scim-admin", test))]
+#[cfg(feature = "scim-admin")]
 use super::types::ScimGroupRecord;
 use super::{
     http::validate_scim_id,
@@ -23,7 +23,7 @@ const TOKEN_SLOTS: usize = 64;
 const TOKEN_WORKER: &str = "SCIM token worker failed";
 
 impl Authority {
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     pub(crate) async fn verify_scim_bearer(&self, auth_header: Option<&str>) -> Result<()> {
         let scim = self.with_external_auth(|ext| ext.scim.clone());
         if !scim.enabled {
@@ -89,7 +89,7 @@ impl Authority {
             .await
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     pub(crate) async fn load_all_scim_groups(&self) -> Result<Vec<ScimGroupRecord>> {
         self.with_idp_directory(|store| store.list_groups(512))
             .await

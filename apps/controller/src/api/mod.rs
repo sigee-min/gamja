@@ -207,22 +207,6 @@ async fn handle_request(
     Dispatch { state, req }.run(route).await
 }
 
-#[cfg(test)]
-pub(crate) async fn dispatch_route_for_test(
-    consensus: &Arc<ConsensusEngine>,
-    req: ControllerHttpRequest,
-) -> ControllerHttpResponse {
-    let Some(route) = ControllerRoute::from_path(&req.path) else {
-        return error_json(404, "unknown controller API path");
-    };
-    Dispatch {
-        state: ApiState::new(Arc::clone(consensus)),
-        req,
-    }
-    .run(route)
-    .await
-}
-
 fn json_result<T: Serialize>(res: model::Result<T>) -> ControllerHttpResponse {
     match res {
         Ok(val) => ok_json(&val),

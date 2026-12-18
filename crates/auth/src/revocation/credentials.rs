@@ -373,7 +373,7 @@ impl Authority {
         Ok(revoked_count)
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     async fn revoke_scim_records<T: Serialize + DeserializeOwned>(
         &self,
         prefix: &str,
@@ -416,7 +416,7 @@ impl Authority {
         Ok(())
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     pub(crate) async fn revoke_sts_for_scim_user(
         &self,
         user: &crate::scim::ScimUserRecord,
@@ -439,7 +439,7 @@ impl Authority {
         .await
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     pub(crate) async fn revoke_static_keys_for_scim_user(
         &self,
         user: &crate::scim::ScimUserRecord,

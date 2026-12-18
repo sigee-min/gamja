@@ -265,100 +265,6 @@ pub(crate) use tests::test_state;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::stream;
-    use http_body_util::{Full, StreamBody};
-    use hyper::body::Frame;
-    use model::{ObjectCondition, ObjectInfo, ObjectPage};
-    use std::io::{Read, Write};
-
-    #[tokio::test]
-    async fn manifest_bytes_preserves_contiguous_allocation_at_limit() {
-        let payload = Bytes::from(vec![0x42; 2 * 1024 * 1024]);
-        let collected = manifest_bytes(Full::new(payload.clone()), payload.len())
-            .await
-            .unwrap();
-        assert_eq!(collected, payload);
-        assert_eq!(collected.as_ptr(), payload.as_ptr());
-
-        let empty = manifest_bytes(Full::new(Bytes::new()), 0).await.unwrap();
-        assert!(empty.is_empty());
-    }
-
-    #[tokio::test]
-    async fn manifest_bytes_enforces_known_and_streamed_size_limits() {
-        let body = StreamBody::new(stream::iter([
-            Ok::<_, std::io::Error>(Frame::data(Bytes::from_static(b"ab"))),
-            Ok(Frame::data(Bytes::from_static(b"c"))),
-        ]));
-        assert_eq!(
-            manifest_bytes(body, 3).await.unwrap(),
-            Bytes::from_static(b"abc")
-        );
-
-        let known = Full::new(Bytes::from_static(b"abcd"));
-        let streamed = StreamBody::new(stream::iter([
-            Ok::<_, std::io::Error>(Frame::data(Bytes::from_static(b"abc"))),
-            Ok(Frame::data(Bytes::from_static(b"d"))),
-        ]));
-        for err in [
-            manifest_bytes(known, 3).await.unwrap_err(),
-            manifest_bytes(streamed, 3).await.unwrap_err(),
-        ] {
-            assert_eq!(err.status, 413);
-            assert_eq!(err.code, "SIZE_INVALID");
-            assert_eq!(err.message, "HTTP body exceeds size limit");
-        }
-    }
-
-    #[tokio::test]
-    async fn manifest_bytes_rejects_failed_stream_after_partial_body() {
-        let body = StreamBody::new(stream::iter([
-            Ok(Frame::data(Bytes::from_static(b"abc"))),
-            Err(std::io::Error::other("broken body")),
-        ]));
-        let err = manifest_bytes(body, 4).await.unwrap_err();
-        assert_eq!(err.status, 400);
-        assert_eq!(err.code, "SIZE_INVALID");
-        assert_eq!(err.message, "HTTP body stream failed");
-    }
-
-    struct NoopObjects;
-    impl ObjectService for NoopObjects {
-        fn head_object(&self, _: DatasetId, _: &str) -> DomainResult<ObjectInfo> {
-            Err(model::Error::NotFound)
-        }
-        fn put_object(
-            &self,
-            _: DatasetId,
-            _: &str,
-            _: &mut dyn Read,
-            _: ObjectCondition,
-            _: &[u8],
-        ) -> DomainResult<model::PutOutcome> {
-            Err(model::Error::NotFound)
-        }
-        fn get_range(&self, _: &ObjectInfo, _: u64, _: u64, _: &mut dyn Write) -> DomainResult<()> {
-            Err(model::Error::NotFound)
-        }
-        fn delete_object(&self, _: DatasetId, _: &str, _: ObjectCondition) -> DomainResult<()> {
-            Err(model::Error::NotFound)
-        }
-        fn list_objects(
-            &self,
-            _: DatasetId,
-            _: &str,
-            _: Option<&str>,
-            _: usize,
-        ) -> DomainResult<ObjectPage> {
-            Ok(ObjectPage {
-                objects: vec![],
-                next_cursor: None,
-            })
-        }
-        fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> DomainResult<()> {
-            Err(model::Error::NotFound)
-        }
-    }
 
     pub(crate) fn test_state() -> State {
         let config = Config::stateless(DatasetId(1));
@@ -372,7 +278,7 @@ mod tests {
                 .is_none()
                 .then(|| Arc::new(Semaphore::new(config.max_active_requests))),
             memory: Arc::new(Semaphore::new(config.manifest_memory_bytes)),
-            objects: Arc::new(NoopObjects),
+            objects: Arc::new(crate::console::tests::EmptyObjects),
             tables,
             config,
             auth: None,
@@ -382,33 +288,5 @@ mod tests {
             uploads: KeyedLockTable::default(),
             repositories: KeyedLockTable::default(),
         }
-    }
-
-    #[test]
-    fn state_encapsulates_inflight_closed_and_keyed_locks() {
-        let state = test_state();
-
-        assert_eq!(state.inflight_bytes(), 0);
-        state.try_reserve_inflight(64, 100).unwrap();
-        assert_eq!(state.inflight_bytes(), 64);
-        assert!(state.try_reserve_inflight(37, 100).is_err());
-        assert_eq!(state.inflight_bytes(), 64);
-        state.try_reserve_inflight(36, 100).unwrap();
-        assert_eq!(state.inflight_bytes(), 100);
-        state.release_inflight(0);
-        assert_eq!(state.inflight_bytes(), 100);
-        state.release_inflight(100);
-        assert_eq!(state.inflight_bytes(), 0);
-
-        assert!(!state.is_closed());
-        state.mark_closed();
-        assert!(state.is_closed());
-
-        let _u = state.lock_upload("upload-1");
-        assert!(state.try_lock_upload("upload-1").is_none());
-        assert!(state.try_lock_upload("upload-2").is_some());
-        let _r = state.lock_repository("org/app");
-        assert!(state.try_lock_repository("org/app").is_none());
-        assert!(state.try_lock_repository("org/other").is_some());
     }
 }

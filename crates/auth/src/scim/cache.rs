@@ -36,7 +36,7 @@ impl TokenKeys {
         )
     }
 
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     fn lookup(&self, candidate_hash: &str) -> Option<String> {
         let mut matched = None;
         for (hash, key) in &self.0 {
@@ -228,7 +228,7 @@ impl Authority {
     /// A peer may have loaded the directory after the epoch bump but before
     /// the slot CAS. Only positive hints are usable, and the caller always
     /// verifies the current slot with a consistent point read.
-    #[cfg(any(feature = "scim-admin", test))]
+    #[cfg(feature = "scim-admin")]
     pub(super) async fn scim_token_key(&self, candidate: &str) -> Result<Option<String>> {
         if let Some(key) = self.scim_directory().await?.token_keys.lookup(candidate) {
             return Ok(Some(key));

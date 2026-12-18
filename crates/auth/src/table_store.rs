@@ -7,8 +7,6 @@ use contracts::table::{
     UpdateExpr,
     platform_specs::{auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec},
 };
-#[cfg(test)]
-use contracts::table::{PutItemReq, ReturnValues};
 use model::{ChunkId, Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -732,19 +730,6 @@ impl AuthTable {
                 }
             }
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        let table_id = self.ensure_rw()?;
-        let item = self.build_item(key, bytes, None, None);
-        self.client.tables().put_item(&PutItemReq {
-            table_id,
-            item,
-            condition: None,
-            return_values: ReturnValues::None,
-        })?;
-        Ok(())
     }
 
     pub(crate) fn read_inline(&self, visit: &mut RecordVisitor<'_>) -> Result<()> {

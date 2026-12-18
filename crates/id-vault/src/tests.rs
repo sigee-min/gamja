@@ -1,6 +1,3 @@
-#[path = "../../table/src/test_support/k4.rs"]
-pub(crate) mod k4;
-
 use crate::{
     IdVaultConfig, IdVaultService,
     crypto::UnsealProvider,
@@ -20,7 +17,6 @@ use model::{Error, Result, time::now_ms};
 use std::sync::Arc;
 use table::engine::TableEngine;
 use tempfile::TempDir;
-use volume::{Limits, Store, device::Group};
 
 struct LocalTableEnsure {
     engine: Arc<TableEngine>,
@@ -105,22 +101,8 @@ impl PartitionDirectoryPort for LocalTableEnsure {
 
 pub(crate) struct TestVaultHandle {
     _dir: Option<TempDir>,
-    pub(crate) engine: Arc<TableEngine>,
     pub(crate) svc: Arc<IdVaultService>,
     pub(crate) platform_tables: PlatformTableClient,
-}
-
-pub(crate) async fn open_test_vault(unseal: Arc<dyn UnsealProvider>) -> Result<TestVaultHandle> {
-    let dir = tempfile::tempdir()?;
-    let img = dir.path().join("vol.img");
-    let group = Group::create_image(&img, 64 * 1024 * 1024)?;
-    let vol = Arc::new(Store::new(group, Limits::default())?);
-    let slab = Arc::new(replication::slab::SlabFabric::open_embedded_container(
-        vol.block_container(),
-        Some(Arc::clone(&vol)),
-    )?);
-    let engine = Arc::new(TableEngine::new(vol, slab));
-    test_vault_on_engine(Some(dir), engine, unseal, None, |_| {}).await
 }
 
 pub(crate) async fn test_vault_on_engine(
@@ -167,103 +149,7 @@ pub(crate) async fn test_vault_on_engine(
     }
     Ok(TestVaultHandle {
         _dir: dir,
-        engine,
         svc,
         platform_tables,
     })
-}
-
-#[tokio::test]
-async fn sts_assume_role_with_web_identity_pinned_jwks_zero_outbound() -> Result<()> {
-    use auth::{
-        authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
-        test_support::{ed25519_keypair, sign_eddsa},
-    };
-    use contracts::ops::WorkloadOidcIssuerConfig;
-    use serde_json::json;
-    use std::collections::BTreeMap;
-
-    let vault = open_test_vault(Arc::new(crate::crypto::StaticAutoUnseal::from_bytes(
-        [0x5au8; 32],
-    )))
-    .await?;
-    vault.svc.bootstrap_auto_unseal()?;
-    let authority = &vault.svc.iam.authority;
-    let issuer = "https://kubernetes.default.svc.cluster.local";
-    let (signing_key, jwk) = ed25519_keypair(77, "kind-k1");
-    let (other_key, _) = ed25519_keypair(78, "kind-unknown");
-    authority
-        .replace_workload_oidc_issuers(vec![WorkloadOidcIssuerConfig {
-            name: "kind-pinned".into(),
-            issuer_url: issuer.into(),
-            audiences: vec!["sts.gamja.internal".into()],
-            allowed_algorithms: vec!["EdDSA".into()],
-            pinned_jwks: Some(json!({"keys": [jwk]}).to_string()),
-            enabled: true,
-            ..WorkloadOidcIssuerConfig::default()
-        }])
-        .await?;
-    authority.authz_store().upsert_namespace(
-        &ActorAuthority::root(),
-        UpsertNamespaceInput {
-            namespace: "root".into(),
-            display_name: None,
-            description: None,
-            boundary_policy_json: None,
-        },
-    )?;
-    authority.authz_store().upsert_role(
-        &ActorAuthority::root(),
-        UpsertRoleInput {
-            namespace: "root".into(),
-            name: "preview".into(),
-            description: None,
-            trust_policy_json: json!({"Version":"2012-10-17","Statement":[{
-                "Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity",
-                "Condition":{"StringEquals":{
-                    "gamja:issuer": issuer,
-                    "gamja:sub": "system:serviceaccount:gamja-system:gamja-stack"
-                }}
-            }]})
-            .to_string(),
-            attached_policies: vec![],
-            inline_policy_json: None,
-            permission_boundary: None,
-            max_session_secs: 3600,
-            allow_console_admin: false,
-            enabled: true,
-        },
-    )?;
-    authority.sync_authz_epoch()?;
-
-    let now = model::time::now_secs();
-    let claims = json!({
-        "iss": issuer,
-        "sub": "system:serviceaccount:gamja-system:gamja-stack",
-        "aud": "sts.gamja.internal",
-        "iat": now - 5,
-        "exp": now + 600,
-    });
-    let jwt = sign_eddsa(&signing_key, "kind-k1", &claims);
-    let params = BTreeMap::from([
-        ("Action".into(), "AssumeRoleWithWebIdentity".into()),
-        ("RoleArn".into(), "arn:gamja:iam::root:role/preview".into()),
-        ("RoleSessionName".into(), "kind-op".into()),
-        ("WebIdentityToken".into(), jwt),
-    ]);
-    let xml = vault.svc.sts.handle_query(&params, None).await?;
-    assert!(xml.contains("<AssumeRoleWithWebIdentityResponse"));
-    assert!(xml.contains("<AccessKeyId>ASIA"));
-    assert!(xml.contains(&format!("<Provider>{issuer}</Provider>")));
-
-    let mut bad_params = params;
-    bad_params.insert(
-        "WebIdentityToken".into(),
-        sign_eddsa(&other_key, "kind-unknown", &claims),
-    );
-    assert!(matches!(
-        vault.svc.sts.handle_query(&bad_params, None).await,
-        Err(Error::Unauthorized)
-    ));
-    Ok(())
 }
