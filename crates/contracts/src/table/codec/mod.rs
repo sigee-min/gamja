@@ -61,6 +61,63 @@ enum FrameKind {
     Decision = 14,
 }
 
+/// Typed internal Table RPC operation derived from [`for_each_table_op!`].
+pub trait TableRpcOp: Sized {
+    const REQ_TAG: u8;
+    const IS_WRITE: bool;
+    type Resp: TryFrom<TableRpcResponse, Error = Error>;
+    fn encode_rpc_frame(&self, fences: &[(TableId, u64)], platform: bool) -> Result<Vec<u8>>;
+}
+
+const FENCED_REQ_TAG: u8 = 27;
+
+fn encode_rpc_frame_with_fences(
+    fences: &[(TableId, u64)],
+    platform: bool,
+    write_inner: impl FnOnce(&mut Writer<'_>) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let (cap, item_cap) = if platform {
+        (MAX_PLATFORM_WIRE_FRAME_BYTES, MAX_PLATFORM_ITEM_BYTES)
+    } else {
+        (MAX_WIRE_FRAME_BYTES, MAX_ITEM_BYTES)
+    };
+    let mut buf = Vec::with_capacity(if platform { 256 } else { 128 });
+    encode_framed_into_with_limits(FrameKind::RpcRequest, &mut buf, cap, item_cap, |w| {
+        if !fences.is_empty() {
+            w.u8(FENCED_REQ_TAG);
+            write_fences(w, fences)?;
+        }
+        write_inner(w)
+    })?;
+    Ok(buf)
+}
+
+/// Encode a [`TableRpcRequest`] with optional schema fences without cloning the request or fences.
+pub fn encode_rpc_request_fenced(
+    req: &TableRpcRequest,
+    fences: &[(TableId, u64)],
+    platform: bool,
+) -> Result<Vec<u8>> {
+    if !fences.is_empty() && matches!(req, TableRpcRequest::Fenced { .. }) {
+        return Err(Error::InvalidArgument(
+            "nested schema incarnation fences are not allowed".into(),
+        ));
+    }
+    encode_rpc_frame_with_fences(fences, platform, |w| req.wire_encode(w))
+}
+
+const fn assert_unique_tags(tags: &[u8]) {
+    let mut i = 0;
+    while i < tags.len() {
+        let mut j = i + 1;
+        while j < tags.len() {
+            assert!(tags[i] != tags[j], "duplicate TableRpc wire tag");
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
 /// Single canonical declaration of common unary Table RPC operations shared across
 /// `contracts::table::codec`, `transport::TableClient`, and `transport::server::table`.
 ///
@@ -203,6 +260,26 @@ macro_rules! table_rpc_contract {
                 }
             }
         }
+
+        $(
+            impl TableRpcOp for $creq_ty {
+                const REQ_TAG: u8 = $creq_tag;
+                const IS_WRITE: bool = table_rpc_contract!(@is_write $ckind);
+                type Resp = table_rpc_contract!(@payload $($($cresp_ty)?)?);
+
+                fn encode_rpc_frame(&self, fences: &[(TableId, u64)], platform: bool) -> Result<Vec<u8>> {
+                    encode_rpc_frame_with_fences(fences, platform, |w| {
+                        w.u8(Self::REQ_TAG);
+                        self.wire_encode(w)
+                    })
+                }
+            }
+        )*
+
+        const _: () = {
+            assert_unique_tags(&[$( $creq_tag, )* $( $sreq_tag, )*]);
+            assert_unique_tags(&[$( $( $cresp_tag, )? )* $( $( $sresp_tag, )? )*]);
+        };
 
         $( $(
             impl TryFrom<TableRpcResponse> for table_rpc_contract!(@payload $($cresp_ty)?) {
@@ -655,5 +732,172 @@ pub const fn frame_cap_for_item_limit(max_item_bytes: usize) -> usize {
         MAX_WIRE_FRAME_BYTES
     } else {
         MAX_PLATFORM_WIRE_FRAME_BYTES
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::{
+        ApplyGsiBatchReq, AttributeValue, BatchGetReq, BatchGetTableKeys, BatchWriteReq,
+        DeleteItemReq, GetItemReq, GetItemResp, Item, KeyCondition, KeyScalar, PartitionId,
+        PollCdcReq, PutItemReq, PutItemResp, QueryReq, ReturnValues, ScanReq, TableKey,
+        TransactWriteReq, UpdateItemReq, VectorQueryReq,
+    };
+    use std::collections::BTreeMap;
+
+    fn sample_put() -> PutItemReq {
+        let mut item: Item = BTreeMap::new();
+        item.insert("pk".into(), AttributeValue::S("user-1".into()));
+        PutItemReq {
+            table_id: TableId(7),
+            item,
+            condition: None,
+            return_values: ReturnValues::None,
+        }
+    }
+
+    fn sample_query() -> QueryReq {
+        QueryReq {
+            table_id: TableId(7),
+            index_name: None,
+            key_condition: KeyCondition {
+                expression: "pk = :p".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(
+                    ":p".into(),
+                    AttributeValue::S("user-1".into()),
+                )]),
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: true,
+            scan_index_forward: true,
+            limit: 10,
+            exclusive_start_key: None,
+        }
+    }
+
+    fn sample_batch_get() -> BatchGetReq {
+        BatchGetReq {
+            tables: vec![BatchGetTableKeys {
+                table_id: TableId(7),
+                keys: vec![TableKey {
+                    pk: KeyScalar::String("user-1".into()),
+                    sk: None,
+                }],
+                consistent_read: false,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            }],
+            page_bytes: Some(65_536),
+        }
+    }
+
+    fn assert_frame_parity<Op: TableRpcOp>(
+        op: &Op,
+        wrap: TableRpcRequest,
+        fences: &[(TableId, u64)],
+    ) {
+        let owned = encode_rpc_request(&wrap).unwrap();
+        let direct = op.encode_rpc_frame(&[], false).unwrap();
+        assert_eq!(direct, owned);
+        assert_eq!(decode_rpc_request(&direct).unwrap(), wrap);
+
+        let owned_fenced = encode_rpc_request(&TableRpcRequest::Fenced {
+            fences: fences.to_vec(),
+            inner: Box::new(wrap.clone()),
+        })
+        .unwrap();
+        let direct_fenced = op.encode_rpc_frame(fences, false).unwrap();
+        assert_eq!(direct_fenced, owned_fenced);
+        assert_eq!(
+            decode_rpc_request(&direct_fenced).unwrap(),
+            decode_rpc_request(&owned_fenced).unwrap()
+        );
+
+        assert_eq!(
+            op.encode_rpc_frame(&[], true).unwrap(),
+            encode_platform_rpc_request(&wrap).unwrap()
+        );
+    }
+
+    #[test]
+    fn table_rpc_op_frames_are_byte_identical_unfenced_fenced_and_platform() {
+        let fences = [(TableId(7), 0x1234_5678_9abc_def0u64)];
+        let put = sample_put();
+        let query = sample_query();
+        let batch = sample_batch_get();
+        assert_frame_parity(&put, TableRpcRequest::PutItem(put.clone()), &fences);
+        assert_frame_parity(&query, TableRpcRequest::Query(query.clone()), &fences);
+        assert_frame_parity(&batch, TableRpcRequest::BatchGet(batch.clone()), &fences);
+    }
+
+    #[test]
+    fn mispaired_request_tag_and_write_classification_are_detected() {
+        let put = sample_put();
+        let mut frame = put.encode_rpc_frame(&[], false).unwrap();
+        // Byte 7 is the request variant tag right after 6-byte magic + 1-byte FrameKind.
+        assert_eq!(frame[7], PutItemReq::REQ_TAG);
+        // Deliberately mispair PutItem payload with GetItem tag.
+        frame[7] = GetItemReq::REQ_TAG;
+        assert!(decode_rpc_request(&frame).is_err());
+
+        // Mismatched response variant fails TryFrom.
+        let wrong_resp = TableRpcResponse::GetItem(GetItemResp { item: None });
+        assert!(PutItemResp::try_from(wrong_resp).is_err());
+
+        // Independent read/write classification check.
+        const {
+            assert!(PutItemReq::IS_WRITE);
+            assert!(UpdateItemReq::IS_WRITE);
+            assert!(DeleteItemReq::IS_WRITE);
+            assert!(BatchWriteReq::IS_WRITE);
+            assert!(TransactWriteReq::IS_WRITE);
+            assert!(ApplyGsiBatchReq::IS_WRITE);
+            assert!(!GetItemReq::IS_WRITE);
+            assert!(!QueryReq::IS_WRITE);
+            assert!(!ScanReq::IS_WRITE);
+            assert!(!BatchGetReq::IS_WRITE);
+            assert!(!VectorQueryReq::IS_WRITE);
+            assert!(!PollCdcReq::IS_WRITE);
+        }
+
+        // TableRpcRequest::targets() agrees with TableRpcOp::IS_WRITE.
+        let put_targets = TableRpcRequest::PutItem(put).targets();
+        assert_eq!(put_targets, vec![(TableId(7), true)]);
+        let poll_targets = TableRpcRequest::PollCdc(PollCdcReq {
+            table_id: TableId(7),
+            partition_id: PartitionId(1),
+            after_sequence: 0,
+            limit: 1,
+        })
+        .targets();
+        assert_eq!(poll_targets, vec![(TableId(7), false)]);
+    }
+
+    #[cfg(feature = "object")]
+    #[test]
+    fn branch_table_op_borrowed_encoding_matches_owned_and_rejects_mismatched_reply() {
+        use crate::table::{
+            BranchTableOp, BranchTableRpcReq, BranchTableRpcResp, TableBranchContext,
+            encode_branch_table_rpc_req,
+        };
+        let put = sample_put();
+        let ctx = TableBranchContext {
+            branch_name: Some("dev".into()),
+            as_of_ms: None,
+        };
+        let borrowed = encode_branch_table_rpc_req(put.as_branch_rpc_req(&ctx)).unwrap();
+        let owned =
+            encode_branch_table_rpc_req(&BranchTableRpcReq::PutItem { req: put, ctx }).unwrap();
+        assert_eq!(borrowed, owned);
+        assert!(
+            PutItemReq::decode_branch_rpc_resp(BranchTableRpcResp::GetItem(GetItemResp {
+                item: None
+            }))
+            .is_err()
+        );
     }
 }

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::table::{
     admission::{TableAdmissionController, read_cost_rcu, write_cost_wcu},
-    branch::{TableBranchPort, ensure_branch_port},
+    branch::{call_branch_op, ensure_branch_port},
     coordinator_2pc::PartitionExecutor,
     dynamo::{
         decode_attr_names, decode_attr_values, decode_item, decode_key, decode_return_values,
@@ -15,9 +15,9 @@ use crate::table::{
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
 };
 use contracts::table::{
-    ConditionExpr, DeleteItemReq, FilterExpr, GetItemReq, Item, KeyCondition, PutItemReq, QueryReq,
-    TableBranchContext, TableId, TableKey, TablePort, TableSchema, UpdateExpr, UpdateItemReq,
-    json_codec::QueryCursor,
+    BranchTableOp, ConditionExpr, DeleteItemReq, FilterExpr, GetItemReq, Item, KeyCondition,
+    PutItemReq, QueryReq, TableBranchContext, TableId, TableKey, TablePort, TableSchema,
+    UpdateExpr, UpdateItemReq, json_codec::QueryCursor,
 };
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -56,34 +56,55 @@ fn exec_with_stale_table_retry<T>(
     }
 }
 
-/// Shared keyed single-item execution envelope: partition-key encoding, admission, branch/live
-/// routing, and fail-closed stale-table retry (key schema is invariant across retry).
-fn exec_keyed_op<T>(
+trait KeyedTableOp: BranchTableOp {
+    fn set_table_id(&mut self, id: TableId);
+    fn run_live(&self, port: &dyn TablePort) -> model::Result<Self::Resp>;
+}
+
+macro_rules! impl_keyed_table_op {
+    ($($req:ty => $method:ident),+ $(,)?) => {
+        $(
+            impl KeyedTableOp for $req {
+                fn set_table_id(&mut self, id: TableId) { self.table_id = id; }
+                fn run_live(&self, port: &dyn TablePort) -> model::Result<Self::Resp> { port.$method(self) }
+            }
+        )+
+    };
+}
+
+impl_keyed_table_op!(
+    PutItemReq => put_item,
+    GetItemReq => get_item,
+    UpdateItemReq => update_item,
+    DeleteItemReq => delete_item,
+);
+
+/// Shared keyed single-item execution envelope: zero-clone request binding, partition-key
+/// encoding, admission, branch/live routing, and fail-closed stale-table retry.
+fn exec_keyed_op<Req: KeyedTableOp>(
     table_name: &str,
-    (schema, key): (Arc<TableSchema>, TableKey),
+    schema: Arc<TableSchema>,
+    pk_bytes: &[u8],
     branch_ctx: Option<&TableBranchContext>,
     executor: &dyn PartitionExecutor,
+    req: &mut Req,
     admit: impl Fn(&TableSchema) -> Result<(), DynamoError>,
-    run_branch: impl Fn(
-        &dyn TableBranchPort,
-        TableId,
-        &TableKey,
-        &TableBranchContext,
-    ) -> Result<T, DynamoError>,
-    run_live: impl Fn(&dyn TablePort, TableId, &TableKey) -> model::Result<T>,
-) -> Result<T, DynamoError> {
+) -> Result<Req::Resp, DynamoError> {
     let retry_name = branch_ctx.is_none().then_some(table_name);
     let (_, resp) = exec_with_stale_table_retry(executor, retry_name, schema, |s| {
         admit(s)?;
-        let pk_bytes = key
-            .encode_partition_key()
-            .map_err(|e| DynamoError::validation(e.to_string()))?;
+        req.set_table_id(s.id);
         match branch_ctx {
-            Some(ctx) => run_branch(ensure_branch_port(executor.branch_port())?, s.id, &key, ctx),
-            None => exec_for_key(executor, s.id, &pk_bytes, |port| run_live(port, s.id, &key)),
+            Some(ctx) => call_branch_op(ensure_branch_port(executor.branch_port())?, req, ctx),
+            None => exec_for_key(executor, s.id, pk_bytes, |port| req.run_live(port)),
         }
     })?;
     Ok(resp)
+}
+
+fn encode_pk(key: &TableKey) -> Result<Vec<u8>, DynamoError> {
+    key.encode_partition_key()
+        .map_err(|e| DynamoError::validation(e.to_string()))
 }
 
 pub(super) fn encode_item_page(
@@ -113,34 +134,65 @@ pub(super) fn handle_put_item(
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
     let obj = as_obj(body, "PutItem")?;
-    let item_val = obj
-        .get("Item")
-        .ok_or_else(|| DynamoError::validation("PutItem requires Item"))?;
-    let item = decode_item(item_val)?;
+    let item = decode_item(
+        obj.get("Item")
+            .ok_or_else(|| DynamoError::validation("PutItem requires Item"))?,
+    )?;
     let table_name = require_table_name(body)?;
-    let resolved = resolve_schema_and_extract(executor, table_name, branch_ctx, |s| {
+    let (schema, key) = resolve_schema_and_extract(executor, table_name, branch_ctx, |s| {
         TableKey::from_item(&item, &s.key_schema)
             .map_err(|e| DynamoError::validation(e.to_string()))
     })?;
+    let pk_bytes = encode_pk(&key)?;
     let wcu = write_cost_wcu(estimate_item_bytes(&item));
-    let condition = parse_opt_condition(obj)?;
-    let return_values = decode_return_values(obj.get("ReturnValues"))?;
-    let make_req = |table_id| PutItemReq {
-        table_id,
-        item: item.clone(),
-        condition: condition.clone(),
-        return_values,
+    let mut req = PutItemReq {
+        table_id: schema.id,
+        item,
+        condition: parse_opt_condition(obj)?,
+        return_values: decode_return_values(obj.get("ReturnValues"))?,
     };
     let resp = exec_keyed_op(
         table_name,
-        resolved,
+        schema,
+        &pk_bytes,
         branch_ctx,
         executor,
+        &mut req,
         |s| admission.admit_write(s.id, s.throughput, wcu),
-        |port, id, _, ctx| port.put_item_branch(&make_req(id), ctx),
-        |port, id, _| port.put_item(&make_req(id)),
     )?;
     encode_attributes_resp(resp.attributes.as_ref())
+}
+
+struct ResolvedKeyReq<'a> {
+    obj: &'a Map<String, Value>,
+    table_name: &'a str,
+    schema: Arc<TableSchema>,
+    key: TableKey,
+    pk_bytes: Vec<u8>,
+}
+
+fn resolve_key_req<'a>(
+    body: &'a Value,
+    op: &str,
+    branch_ctx: Option<&TableBranchContext>,
+    executor: &dyn PartitionExecutor,
+) -> Result<ResolvedKeyReq<'a>, DynamoError> {
+    let obj = as_obj(body, op)?;
+    let key_val = obj
+        .get("Key")
+        .ok_or_else(|| DynamoError::validation(format!("{op} requires Key")))?;
+    let table_name = require_table_name(body)?;
+    let (schema, key) = resolve_schema_and_extract(executor, table_name, branch_ctx, |s| {
+        decode_key(key_val, &s.key_schema)
+    })?;
+    let pk_bytes = encode_pk(&key)?;
+    Ok(ResolvedKeyReq {
+        obj,
+        table_name,
+        schema,
+        key,
+        pk_bytes,
+    })
 }
 
 pub(super) fn handle_get_item(
@@ -149,36 +201,33 @@ pub(super) fn handle_get_item(
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let obj = as_obj(body, "GetItem")?;
-    let key_val = obj
-        .get("Key")
-        .ok_or_else(|| DynamoError::validation("GetItem requires Key"))?;
-    let table_name = require_table_name(body)?;
-    let resolved = resolve_schema_and_extract(executor, table_name, branch_ctx, |s| {
-        decode_key(key_val, &s.key_schema)
-    })?;
+    let ResolvedKeyReq {
+        obj,
+        table_name,
+        schema,
+        key,
+        pk_bytes,
+    } = resolve_key_req(body, "GetItem", branch_ctx, executor)?;
     let consistent_read = obj
         .get("ConsistentRead")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let rcu = read_cost_rcu(consistent_read, 4096);
-    let projection_expr = opt_str(obj, "ProjectionExpression");
-    let expr_attr_names = decode_attr_names(obj.get("ExpressionAttributeNames"))?;
-    let make_req = |table_id, k: &TableKey| GetItemReq {
-        table_id,
-        key: k.clone(),
+    let mut req = GetItemReq {
+        table_id: schema.id,
+        key,
         consistent_read,
-        projection_expr: projection_expr.clone(),
-        expr_attr_names: expr_attr_names.clone(),
+        projection_expr: opt_str(obj, "ProjectionExpression"),
+        expr_attr_names: decode_attr_names(obj.get("ExpressionAttributeNames"))?,
     };
     let resp = exec_keyed_op(
         table_name,
-        resolved,
+        schema,
+        &pk_bytes,
         branch_ctx,
         executor,
+        &mut req,
         |s| admission.admit_read(s.id, s.throughput, rcu),
-        |port, id, k, ctx| port.get_item_branch(&make_req(id, k), ctx),
-        |port, id, k| port.get_item(&make_req(id, k)),
     )?;
     let mut out = Map::new();
     if let Some(item) = resp.item {
@@ -193,14 +242,13 @@ pub(super) fn handle_update_item(
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let obj = as_obj(body, "UpdateItem")?;
-    let key_val = obj
-        .get("Key")
-        .ok_or_else(|| DynamoError::validation("UpdateItem requires Key"))?;
-    let table_name = require_table_name(body)?;
-    let resolved = resolve_schema_and_extract(executor, table_name, branch_ctx, |s| {
-        decode_key(key_val, &s.key_schema)
-    })?;
+    let ResolvedKeyReq {
+        obj,
+        table_name,
+        schema,
+        key,
+        pk_bytes,
+    } = resolve_key_req(body, "UpdateItem", branch_ctx, executor)?;
     let update_expr = obj
         .get("UpdateExpression")
         .and_then(Value::as_str)
@@ -215,27 +263,25 @@ pub(super) fn handle_update_item(
             expr_attr_names: names.clone(),
             expr_attr_values: values.clone(),
         });
-    let update = UpdateExpr {
-        expression: update_expr.to_owned(),
-        expr_attr_names: names,
-        expr_attr_values: values,
-    };
-    let return_values = decode_return_values(obj.get("ReturnValues"))?;
-    let make_req = |table_id, k: &TableKey| UpdateItemReq {
-        table_id,
-        key: k.clone(),
-        update: update.clone(),
-        condition: condition.clone(),
-        return_values,
+    let mut req = UpdateItemReq {
+        table_id: schema.id,
+        key,
+        update: UpdateExpr {
+            expression: update_expr.to_owned(),
+            expr_attr_names: names,
+            expr_attr_values: values,
+        },
+        condition,
+        return_values: decode_return_values(obj.get("ReturnValues"))?,
     };
     let resp = exec_keyed_op(
         table_name,
-        resolved,
+        schema,
+        &pk_bytes,
         branch_ctx,
         executor,
+        &mut req,
         |s| admission.admit_write(s.id, s.throughput, write_cost_wcu(1024)),
-        |port, id, k, ctx| port.update_item_branch(&make_req(id, k), ctx),
-        |port, id, k| port.update_item(&make_req(id, k)),
     )?;
     encode_attributes_resp(resp.attributes.as_ref())
 }
@@ -246,30 +292,27 @@ pub(super) fn handle_delete_item(
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let obj = as_obj(body, "DeleteItem")?;
-    let key_val = obj
-        .get("Key")
-        .ok_or_else(|| DynamoError::validation("DeleteItem requires Key"))?;
-    let table_name = require_table_name(body)?;
-    let resolved = resolve_schema_and_extract(executor, table_name, branch_ctx, |s| {
-        decode_key(key_val, &s.key_schema)
-    })?;
-    let condition = parse_opt_condition(obj)?;
-    let return_values = decode_return_values(obj.get("ReturnValues"))?;
-    let make_req = |table_id, k: &TableKey| DeleteItemReq {
-        table_id,
-        key: k.clone(),
-        condition: condition.clone(),
-        return_values,
+    let ResolvedKeyReq {
+        obj,
+        table_name,
+        schema,
+        key,
+        pk_bytes,
+    } = resolve_key_req(body, "DeleteItem", branch_ctx, executor)?;
+    let mut req = DeleteItemReq {
+        table_id: schema.id,
+        key,
+        condition: parse_opt_condition(obj)?,
+        return_values: decode_return_values(obj.get("ReturnValues"))?,
     };
     let resp = exec_keyed_op(
         table_name,
-        resolved,
+        schema,
+        &pk_bytes,
         branch_ctx,
         executor,
+        &mut req,
         |s| admission.admit_write(s.id, s.throughput, write_cost_wcu(1024)),
-        |port, id, k, ctx| port.delete_item_branch(&make_req(id, k), ctx),
-        |port, id, k| port.delete_item(&make_req(id, k)),
     )?;
     encode_attributes_resp(resp.attributes.as_ref())
 }
@@ -287,14 +330,11 @@ pub(super) fn handle_query(
         Some(ctx) => executor.resolve_branch_schema(table_name, ctx)?,
         None => executor.resolve_schema(table_name)?,
     };
-    let index_name = opt_str(obj, "IndexName");
     let consistent_read = obj
         .get("ConsistentRead")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let limit = obj.get("Limit").and_then(Value::as_u64).unwrap_or(100) as usize;
     let rcu = read_cost_rcu(consistent_read, 4096);
-
     let names = decode_attr_names(obj.get("ExpressionAttributeNames"))?;
     let values = decode_attr_values(obj.get("ExpressionAttributeValues"))?;
     let key_cond_expr = obj
@@ -309,21 +349,31 @@ pub(super) fn handle_query(
             expr_attr_names: names.clone(),
             expr_attr_values: values.clone(),
         });
-    let key_condition = KeyCondition {
-        expression: key_cond_expr.to_owned(),
-        expr_attr_names: names.clone(),
-        expr_attr_values: values,
+    let mut req = QueryReq {
+        table_id: schema.id,
+        index_name: opt_str(obj, "IndexName"),
+        key_condition: KeyCondition {
+            expression: key_cond_expr.to_owned(),
+            expr_attr_names: names.clone(),
+            expr_attr_values: values,
+        },
+        filter,
+        projection_expr: opt_str(obj, "ProjectionExpression"),
+        expr_attr_names: names,
+        consistent_read,
+        scan_index_forward: obj
+            .get("ScanIndexForward")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        limit: obj.get("Limit").and_then(Value::as_u64).unwrap_or(100) as usize,
+        exclusive_start_key: None,
     };
-    let projection_expr = opt_str(obj, "ProjectionExpression");
-    let scan_index_forward = obj
-        .get("ScanIndexForward")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
 
     let (active_schema, resp) = exec_with_stale_table_retry(executor, retry_name, schema, |s| {
         admission.admit_read(s.id, s.throughput, rcu)?;
-        let last_key_schema = query_cursor_schema(s, index_name.as_deref())?;
-        let exclusive_start_key = match obj.get("ExclusiveStartKey") {
+        let last_key_schema = query_cursor_schema(s, req.index_name.as_deref())?;
+        req.table_id = s.id;
+        req.exclusive_start_key = match obj.get("ExclusiveStartKey") {
             Some(v) => {
                 crate::table::leading_keys::resolve_query_partition_key(obj, s)
                     .map_err(|e| DynamoError::validation(e.to_string()))?;
@@ -335,20 +385,8 @@ pub(super) fn handle_query(
             }
             None => None,
         };
-        let req = QueryReq {
-            table_id: s.id,
-            index_name: index_name.clone(),
-            key_condition: key_condition.clone(),
-            filter: filter.clone(),
-            projection_expr: projection_expr.clone(),
-            expr_attr_names: names.clone(),
-            consistent_read,
-            scan_index_forward,
-            limit,
-            exclusive_start_key,
-        };
         match branch_ctx {
-            Some(ctx) => ensure_branch_port(executor.branch_port())?.query_branch(&req, ctx),
+            Some(ctx) => call_branch_op(ensure_branch_port(executor.branch_port())?, &req, ctx),
             None => {
                 if let Some(pk_bytes) = req.extract_base_partition_key_bytes(s) {
                     exec_for_key(executor, s.id, &pk_bytes, |port| port.query(&req))
@@ -369,7 +407,7 @@ pub(super) fn handle_query(
             }
         }
     })?;
-    let last_key_schema = query_cursor_schema(&active_schema, index_name.as_deref())?;
+    let last_key_schema = query_cursor_schema(&active_schema, req.index_name.as_deref())?;
     let lek = resp
         .last_evaluated_key
         .as_ref()

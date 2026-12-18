@@ -90,13 +90,13 @@ pub fn global_table_name_meta_key(name: &str) -> Vec<u8> {
 #[cfg(feature = "object")]
 pub use branch_rpc::{
     BranchGsiData, BranchGsiOp, BranchGsiPin, BranchGsiReply, BranchGsiRequest, BranchRpcError,
-    BranchTableRpcReq, BranchTableRpcReqRef, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL,
-    decode_branch_table_rpc_req, decode_branch_table_rpc_resp, encode_branch_table_rpc_req,
-    encode_branch_table_rpc_resp,
+    BranchTableOp, BranchTableRpcReq, BranchTableRpcReqRef, BranchTableRpcResp,
+    PATH_BRANCH_TABLE_CALL, decode_branch_table_rpc_req, decode_branch_table_rpc_resp,
+    encode_branch_table_rpc_req, encode_branch_table_rpc_resp,
 };
 pub use codec::{
-    MAX_PLATFORM_WIRE_FRAME_BYTES, MAX_WIRE_FRAME_BYTES, TABLE_WIRE_MAGIC, TableRpcRequest,
-    TableRpcResponse, decode_attribute_value, decode_attribute_value_with_limit,
+    MAX_PLATFORM_WIRE_FRAME_BYTES, MAX_WIRE_FRAME_BYTES, TABLE_WIRE_MAGIC, TableRpcOp,
+    TableRpcRequest, TableRpcResponse, decode_attribute_value, decode_attribute_value_with_limit,
     decode_ensure_platform_tables_reply, decode_ensure_platform_tables_request,
     decode_partition_directory, decode_partition_range, decode_platform_rpc_request,
     decode_platform_rpc_response, decode_rpc_request, decode_rpc_response, decode_table_schema,
@@ -104,9 +104,9 @@ pub use codec::{
     encode_ensure_platform_tables_reply, encode_ensure_platform_tables_request, encode_item_into,
     encode_item_into_with_limit, encode_partition_directory, encode_partition_range,
     encode_platform_rpc_request, encode_platform_rpc_response, encode_rpc_request,
-    encode_rpc_response, encode_table_schema, encode_transact_action_into,
-    encode_transact_action_into_with_limit, encoded_cdc_record_wire_bytes, hash_transact_write_req,
-    hash_transact_write_req_with_limit,
+    encode_rpc_request_fenced, encode_rpc_response, encode_table_schema,
+    encode_transact_action_into, encode_transact_action_into_with_limit,
+    encoded_cdc_record_wire_bytes, hash_transact_write_req, hash_transact_write_req_with_limit,
 };
 pub use conflict::{
     ConditionCheck, PARTITION_OUT_OF_SPLIT_RANGE, TABLE_ID_CONFLICT, TableConflict,

@@ -7,7 +7,7 @@ mod specs;
 mod transact;
 mod transact_get;
 
-pub use specs::TABLE_OP_SPECS;
+pub use specs::TargetOp;
 
 use crate::table::error::DynamoErrorCode;
 use crate::table::{
@@ -86,39 +86,6 @@ pub struct DispatchContext<'a> {
     pub caller_namespace: &'a str,
 }
 
-/// Canonical operation identifier for DynamoDB JSON 1.0 and GamjaVector targets.
-#[repr(usize)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TargetOp {
-    CreateTable = 0,
-    DescribeTable = 1,
-    ListTables = 2,
-    DeleteTable = 3,
-    PutItem = 4,
-    GetItem = 5,
-    UpdateItem = 6,
-    DeleteItem = 7,
-    Query = 8,
-    Scan = 9,
-    BatchGetItem = 10,
-    BatchWriteItem = 11,
-    TransactGetItems = 12,
-    TransactWriteItems = 13,
-    QueryVectors = 14,
-    CompactVectors = 15,
-    HybridSearch = 16,
-    MultiVectorSearch = 17,
-    UpdateTable = 18,
-    ListStreams = 19,
-    DescribeStream = 20,
-    GetShardIterator = 21,
-    GetRecords = 22,
-}
-
-impl TargetOp {
-    pub const COUNT: usize = 23;
-}
-
 /// Function pointer type for operation-specific `dynamodb:LeadingKeys` extractors.
 ///
 /// Returns `Ok(true)` when key extraction observed a schema mismatch (missing PK or scalar kind
@@ -127,6 +94,9 @@ impl TargetOp {
 pub type LeadingKeysExtractor =
     fn(&Map<String, Value>, &str, &TableSchema, &mut BTreeSet<String>) -> model::Result<bool>;
 
+/// Function pointer type for operation-specific item-size validators.
+pub type ItemSizeValidator = fn(&Value, usize) -> Result<(), DynamoError>;
+
 /// Canonical operation metadata, validation, key extraction, and dispatch descriptor (`TableOpSpec`).
 #[derive(Clone, Copy)]
 pub struct TargetSpec {
@@ -134,10 +104,13 @@ pub struct TargetSpec {
     pub targets: &'static [&'static str],
     pub iam_action: &'static str,
     pub access_mode: AccessMode,
+    pub plane: gateway_kit::plane::PlaneClass,
     pub table_scope: TableScope,
+    pub is_stream: bool,
+    pub branch_leading_keys: bool,
     pub max_item_bytes: Option<usize>,
-    pub validate_items: fn(&Value, usize) -> Result<(), DynamoError>,
-    pub leading_keys: LeadingKeysExtractor,
+    pub validate_items: Option<ItemSizeValidator>,
+    pub leading_keys: Option<LeadingKeysExtractor>,
     pub dispatch: fn(&DispatchContext<'_>, &Value) -> Result<Value, DynamoError>,
 }
 
@@ -145,22 +118,24 @@ pub struct TargetSpec {
 pub type TableOpSpec = TargetSpec;
 
 impl TargetSpec {
-    /// Parse a strict PascalCase `X-Amz-Target` header against [`TABLE_OP_SPECS`].
-    pub fn parse(target: &str) -> Result<&'static Self, DynamoError> {
-        TABLE_OP_SPECS
-            .iter()
-            .find(|spec| spec.targets.contains(&target))
-            .ok_or_else(|| DynamoError::validation(format!("unsupported X-Amz-Target '{target}'")))
-    }
-
-    /// Return the canonical [`TableOpSpec`] for a [`TargetOp`] in O(1).
-    pub const fn for_op(op: TargetOp) -> &'static Self {
-        &TABLE_OP_SPECS[op as usize]
-    }
-
     /// Whether authorization requires at least one concrete target table name.
     pub const fn is_table_scoped(&self) -> bool {
         !matches!(self.table_scope, TableScope::None)
+    }
+
+    /// Whether this operation requires `dynamodb:LeadingKeys` extraction.
+    pub const fn requires_leading_keys(&self) -> bool {
+        self.leading_keys.is_some()
+    }
+
+    /// Credential verification freshness: Control-plane mutations require live verification.
+    pub const fn verification_freshness(&self) -> gateway_kit::sigv4::VerificationFreshness {
+        match (self.plane, self.access_mode) {
+            (gateway_kit::plane::PlaneClass::Control, AccessMode::Write) => {
+                gateway_kit::sigv4::VerificationFreshness::LiveControlPlane
+            }
+            _ => gateway_kit::sigv4::VerificationFreshness::CachedDataPlane,
+        }
     }
 
     /// Single canonical authority for extracting target table names across DynamoDB and Vector ops.
@@ -176,8 +151,8 @@ impl TargetSpec {
 
     /// Enforce operation-level item-size bounds declared in [`TABLE_OP_SPECS`].
     pub fn validate_item_sizes(&self, body: &Value) -> Result<(), DynamoError> {
-        if let Some(limit) = self.max_item_bytes {
-            (self.validate_items)(body, limit)?;
+        if let (Some(limit), Some(validate)) = (self.max_item_bytes, self.validate_items) {
+            validate(body, limit)?;
         }
         Ok(())
     }
@@ -190,7 +165,10 @@ impl TargetSpec {
         schema: &TableSchema,
         out: &mut BTreeSet<String>,
     ) -> model::Result<bool> {
-        (self.leading_keys)(obj, table_name, schema, out)
+        match self.leading_keys {
+            Some(extract) => extract(obj, table_name, schema, out),
+            None => Ok(false),
+        }
     }
 
     /// Validate item sizes and dispatch the operation through its descriptor handler.
@@ -200,18 +178,26 @@ impl TargetSpec {
     }
 }
 
+impl std::fmt::Debug for TargetSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TableOpSpec")
+            .field("op", &self.op)
+            .field("iam_action", &self.iam_action)
+            .field("access_mode", &self.access_mode)
+            .field("plane", &self.plane)
+            .finish()
+    }
+}
+
 /// Pre-parsed target metadata for SigV4 & IAM authorization prior to execution.
 #[derive(Clone, Debug)]
 pub struct TargetAuthMeta<'a> {
-    pub op: TargetOp,
-    pub iam_action: &'static str,
-    pub access_mode: AccessMode,
+    pub spec: &'static TableOpSpec,
     pub table_names: Vec<&'a str>,
-    pub table_scoped: bool,
     pub branch_ctx: Option<TableBranchContext>,
 }
 
-/// Extract IAM action, referenced table names, read/write classification, and single parsed branch
+/// Extract operation descriptor, referenced table names, and single parsed branch
 /// selector from `X-Amz-Target` + JSON.
 pub fn inspect_target_auth<'a>(
     target: &str,
@@ -228,23 +214,10 @@ pub fn inspect_target_auth<'a>(
         crate::table::branch::parse_table_branch_context(body, spec.access_mode.is_write())?;
 
     Ok(TargetAuthMeta {
-        op: spec.op,
-        iam_action: spec.iam_action,
-        access_mode: spec.access_mode,
+        spec,
         table_names,
-        table_scoped: spec.is_table_scoped(),
         branch_ctx,
     })
-}
-
-/// Dispatch one parsed DynamoDB JSON 1.0, DynamoDB Streams, or GamjaVector operation.
-pub fn dispatch_target_with_context(
-    target: &str,
-    body: &Value,
-    ctx: &DispatchContext<'_>,
-) -> Result<Value, DynamoError> {
-    let spec = TargetSpec::parse(target)?;
-    spec.execute(ctx, body)
 }
 
 fn verify_pinned_target_matches(

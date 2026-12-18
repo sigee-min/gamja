@@ -10,10 +10,7 @@ use crate::table::{
     auth_sigv4::{SigV4Request, SigV4Verifier, TableAuthContext},
     coordinator_2pc::{PartitionExecutor, TransactCoordinator},
     error::{DYNAMO_JSON_CONTENT_TYPE, DynamoError, DynamoErrorCode, DynamoErrorMapper},
-    mapper::{
-        DispatchContext, TableControlPlane, TargetOp, dispatch_target_with_context,
-        inspect_target_auth,
-    },
+    mapper::{DispatchContext, TableControlPlane, TargetOp, inspect_target_auth},
     streams::{
         StreamDispatchContext,
         authz::{StreamAuthzParams, authorize_stream_op, is_stream_op},
@@ -196,14 +193,15 @@ impl GatewayApp {
             Ok(m) => m,
             Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
         };
-        let plane_class = classify_table_plane(auth_meta.op);
-        let freshness = freshness_for_table_op(auth_meta.op);
+        let op_spec = auth_meta.spec;
+        let plane_class = classify_table_plane(op_spec.op);
+        let freshness = freshness_for_table_op(op_spec.op);
         let request_executor: Arc<dyn PartitionExecutor> = Arc::new(PinnedSchemaExecutor::new(
             Arc::clone(&self.executor),
             auth_meta.table_names.len(),
         ));
         let auth_ctx = TableAuthContext {
-            op: Some(auth_meta.op),
+            op: Some(op_spec.op),
             body: Some(&json_body),
             branch_ctx: auth_meta.branch_ctx.as_ref(),
             executor: Some(&request_executor),
@@ -239,7 +237,7 @@ impl GatewayApp {
                 contracts::authz::validate_namespace(&mutation_ctx.target.account)
                     .map_err(|_| DynamoError::access_denied("invalid signed table namespace"))?;
                 let mut invalidate_id = None;
-                let (effect, arn) = match auth_meta.op {
+                let (effect, arn) = match op_spec.op {
                     TargetOp::CreateTable => {
                         if mutation_ctx.action != Action::Create {
                             return Err(DynamoError::access_denied("invalid signed table request"));
@@ -259,7 +257,7 @@ impl GatewayApp {
                         )
                     }
                     TargetOp::UpdateTable | TargetOp::DeleteTable | TargetOp::DescribeTable => {
-                        let effect = match auth_meta.op {
+                        let effect = match op_spec.op {
                             TargetOp::UpdateTable => Effect::Stream(
                                 crate::table::mapper::decode_update_table(&json_body)?.1,
                             ),
@@ -290,7 +288,7 @@ impl GatewayApp {
                                 })?;
                                 let arn = self.verifier.table_arn(owner_ns, name);
                                 if matches!(
-                                    auth_meta.op,
+                                    op_spec.op,
                                     TargetOp::DeleteTable | TargetOp::UpdateTable
                                 ) {
                                     invalidate_id = Some(schema.id);
@@ -307,7 +305,7 @@ impl GatewayApp {
                     }
                     _ => return Err(DynamoError::access_denied("unsupported stack operation")),
                 };
-                let mut check = auth::authz::AuthzRequest::new(auth_meta.iam_action, &arn);
+                let mut check = auth::authz::AuthzRequest::new(op_spec.iam_action, &arn);
                 check.request_id = Some(request_id);
                 check.source_ip = transport.source_ip;
                 check.secure_transport = transport.secure_transport;
@@ -329,14 +327,14 @@ impl GatewayApp {
                 Err(err) => DynamoErrorMapper::to_http_response(&err, req_id),
             };
         }
-        let (caller_namespace, stream_caller_ns) = if is_stream_op(auth_meta.op) {
+        let (caller_namespace, stream_caller_ns) = if is_stream_op(op_spec.op) {
             match authorize_stream_op(
                 &self.verifier,
                 StreamAuthzParams {
                     region: self.control.region(),
                     stream_token_key: self.stream_token_key.as_deref(),
-                    op: auth_meta.op,
-                    action: auth_meta.iam_action,
+                    op: op_spec.op,
+                    action: op_spec.iam_action,
                     body: json_body.as_ref(),
                 },
                 request,
@@ -351,10 +349,10 @@ impl GatewayApp {
             match self
                 .authorize_tables(
                     request,
-                    auth_meta.iam_action,
+                    op_spec.iam_action,
                     &auth_meta.table_names,
-                    auth_meta.table_scoped,
-                    auth_meta.access_mode.is_write(),
+                    op_spec.is_table_scoped(),
+                    op_spec.access_mode.is_write(),
                     &auth_ctx,
                 )
                 .await
@@ -369,7 +367,7 @@ impl GatewayApp {
             Err(rej) => return plane_rejection_response(rej, req_id),
         };
 
-        let is_write = auth_meta.access_mode.is_write();
+        let is_write = op_spec.access_mode.is_write();
         let dispatch_branch_ctx = auth_meta.branch_ctx;
         let app = Arc::clone(self);
         run_blocking_request(
@@ -405,7 +403,7 @@ impl GatewayApp {
                     branch_ctx: dispatch_branch_ctx.as_ref(),
                     caller_namespace: &caller_namespace,
                 };
-                dispatch_target_with_context(&target, json_body.as_ref(), &dispatch_ctx)
+                op_spec.execute(&dispatch_ctx, json_body.as_ref())
             },
         )
         .await
@@ -420,7 +418,6 @@ impl GatewayApp {
         is_write: bool,
         auth_ctx: &TableAuthContext<'_>,
     ) -> std::result::Result<String, DynamoError> {
-        let _ = <TargetOp>::PutItem;
         if tables.is_empty() {
             if table_scoped {
                 return Err(DynamoError::validation(

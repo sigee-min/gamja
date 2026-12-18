@@ -4,7 +4,7 @@
 
 use crate::table::{
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
-    mapper::TargetOp,
+    mapper::{TableOpSpec, TargetOp},
 };
 use bytes::Bytes;
 use gateway_kit::{
@@ -17,31 +17,7 @@ use http_body_util::Full;
 /// Classify a DynamoDB/Vector `TargetOp` into [`PlaneClass::Control`] or [`PlaneClass::Data`].
 #[must_use]
 pub(crate) const fn classify_table_plane(op: TargetOp) -> PlaneClass {
-    match op {
-        TargetOp::CreateTable
-        | TargetOp::DescribeTable
-        | TargetOp::ListTables
-        | TargetOp::DeleteTable
-        | TargetOp::UpdateTable
-        | TargetOp::CompactVectors => PlaneClass::Control,
-        TargetOp::PutItem
-        | TargetOp::GetItem
-        | TargetOp::UpdateItem
-        | TargetOp::DeleteItem
-        | TargetOp::Query
-        | TargetOp::Scan
-        | TargetOp::BatchGetItem
-        | TargetOp::BatchWriteItem
-        | TargetOp::TransactGetItems
-        | TargetOp::TransactWriteItems
-        | TargetOp::QueryVectors
-        | TargetOp::HybridSearch
-        | TargetOp::MultiVectorSearch
-        | TargetOp::ListStreams
-        | TargetOp::DescribeStream
-        | TargetOp::GetShardIterator
-        | TargetOp::GetRecords => PlaneClass::Data,
-    }
+    TableOpSpec::for_op(op).plane
 }
 
 /// Select credential verification freshness for `op`: sensitive CP mutations use
@@ -49,13 +25,7 @@ pub(crate) const fn classify_table_plane(op: TargetOp) -> PlaneClass {
 /// operations remain cache-backed (`CachedDataPlane`).
 #[must_use]
 pub(crate) const fn freshness_for_table_op(op: TargetOp) -> VerificationFreshness {
-    match op {
-        TargetOp::CreateTable
-        | TargetOp::DeleteTable
-        | TargetOp::UpdateTable
-        | TargetOp::CompactVectors => VerificationFreshness::LiveControlPlane,
-        _ => VerificationFreshness::CachedDataPlane,
-    }
+    TableOpSpec::for_op(op).verification_freshness()
 }
 
 /// Build an AWS DynamoDB JSON `429 Too Many Requests` (`ThrottlingException`)

@@ -10,10 +10,10 @@ use contracts::table::{
     EnsurePlatformTablesReply, EnsurePlatformTablesRequest, MAX_PLATFORM_WIRE_FRAME_BYTES,
     MAX_WIRE_FRAME_BYTES, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
     PlatformTableEnsurePort, StreamConsumerPort, TableDdlPort, TableId, TableName, TablePort,
-    TableRpcRequest, TableRpcResponse, TableScanPort, TableSchema, TableSchemaUpdate, TableSpec,
-    TransactWriteReq, VectorSearchPort, decode_ensure_platform_tables_reply,
+    TableRpcOp, TableRpcRequest, TableRpcResponse, TableScanPort, TableSchema, TableSchemaUpdate,
+    TableSpec, TransactWriteReq, VectorSearchPort, decode_ensure_platform_tables_reply,
     decode_platform_rpc_response, decode_rpc_response, encode_ensure_platform_tables_request,
-    encode_platform_rpc_request, encode_rpc_request,
+    encode_rpc_request, encode_rpc_request_fenced,
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -78,44 +78,52 @@ impl TableClient {
         self.connection.shares_transport(&other.connection)
     }
 
-    fn call_op<T: TryFrom<TableRpcResponse, Error = Error>>(
+    fn call_rpc_encoded<T: TryFrom<TableRpcResponse, Error = Error>, R>(
         &self,
-        req: &TableRpcRequest,
+        req: &R,
+        response_cap: Option<usize>,
+        encode: impl FnOnce(&R) -> Result<Vec<u8>>,
     ) -> Result<T> {
-        let fenced;
-        let wire_req = if self.schema_fences.is_empty() {
-            req
-        } else {
-            fenced = TableRpcRequest::Fenced {
-                fences: self.schema_fences.to_vec(),
-                inner: Box::new(req.clone()),
-            };
-            &fenced
-        };
-        let (path, cap, encode, decode) = if self.is_platform {
+        let (path, cap, decode) = if self.is_platform {
             (
                 table_wire::PATH_PLATFORM_RPC,
                 MAX_PLATFORM_WIRE_FRAME_BYTES,
-                encode_platform_rpc_request as fn(&TableRpcRequest) -> Result<Vec<u8>>,
                 decode_platform_rpc_response as fn(&[u8]) -> Result<TableRpcResponse>,
             )
         } else {
             (
                 table_wire::PATH_OP,
                 MAX_WIRE_FRAME_BYTES,
-                encode_rpc_request as fn(&TableRpcRequest) -> Result<Vec<u8>>,
                 decode_rpc_response as fn(&[u8]) -> Result<TableRpcResponse>,
             )
         };
-        let response_limit = match req {
-            TableRpcRequest::BatchGet(batch) => batch
-                .page_bytes
-                .map_or(cap, |grant| cap.min(grant as usize)),
-            _ => cap,
-        };
+        let limit = response_cap.map_or(cap, |grant| cap.min(grant));
         self.connection
-            .call_binary(path, wire_req, response_limit, encode, decode)?
+            .call_binary(path, req, limit, encode, decode)?
             .try_into()
+    }
+
+    fn call_rpc_op<Op: TableRpcOp>(
+        &self,
+        req: &Op,
+        response_cap: Option<usize>,
+    ) -> Result<Op::Resp> {
+        self.call_rpc_encoded(req, response_cap, |r| {
+            r.encode_rpc_frame(&self.schema_fences, self.is_platform)
+        })
+    }
+
+    fn call_op<T: TryFrom<TableRpcResponse, Error = Error>>(
+        &self,
+        req: &TableRpcRequest,
+    ) -> Result<T> {
+        let response_cap = match req {
+            TableRpcRequest::BatchGet(batch) => batch.page_bytes.map(|grant| grant as usize),
+            _ => None,
+        };
+        self.call_rpc_encoded(req, response_cap, |r| {
+            encode_rpc_request_fenced(r, &self.schema_fences, self.is_platform)
+        })
     }
 
     /// Pin split RPCs to the observed primary without modifying the pooled connection.
@@ -164,21 +172,26 @@ fn unexpected_resp() -> Error {
     Error::Corruption("unexpected table RPC response variant".into())
 }
 
-// Derive straight-through port methods directly from `contracts::for_each_table_op!`.
+// Derive zero-clone straight-through port methods directly from `contracts::for_each_table_op!`.
 macro_rules! table_client_port_method {
-    ($method:ident, ref, $req_var:ident, $req_ty:ty, $resp_ty:ty) => {
-        fn $method(&self, req: &$req_ty) -> Result<$resp_ty> {
-            self.call_op(&TableRpcRequest::$req_var(req.clone()))
+    (batch_get, ref, $req_ty:ty, $resp_ty:ty) => {
+        fn batch_get(&self, req: &$req_ty) -> Result<$resp_ty> {
+            self.call_rpc_op(req, req.page_bytes.map(|grant| grant as usize))
         }
     };
-    ($method:ident, copy, $req_var:ident, $req_ty:ty, $resp_ty:ty) => {
+    ($method:ident, ref, $req_ty:ty, $resp_ty:ty) => {
         fn $method(&self, req: &$req_ty) -> Result<$resp_ty> {
-            self.call_op(&TableRpcRequest::$req_var(*req))
+            self.call_rpc_op(req, None)
         }
     };
-    ($method:ident, val, $req_var:ident, $req_ty:ty, $resp_ty:ty) => {
+    ($method:ident, copy, $req_ty:ty, $resp_ty:ty) => {
+        fn $method(&self, req: &$req_ty) -> Result<$resp_ty> {
+            self.call_rpc_op(req, None)
+        }
+    };
+    ($method:ident, val, $req_ty:ty, $resp_ty:ty) => {
         fn $method(&self, req: $req_ty) -> Result<$resp_ty> {
-            self.call_op(&TableRpcRequest::$req_var(req))
+            self.call_rpc_op(&req, None)
         }
     };
     (@ret $ty:ty) => {
@@ -195,13 +208,13 @@ macro_rules! filter_client_port {
         $( => resp $resp_tag:literal => $resp_var:ident $(($resp_ty:ty))? )?
         | $tgt:ident, $port:ident::$method:ident($mode:ident), $kind:ident;
     )*) => {
-        $( filter_client_port!(@one $target, $port; $method, $mode, $req_var, $req_ty, table_client_port_method!(@ret $($($resp_ty)?)?)); )*
+        $( filter_client_port!(@one $target, $port; $method, $mode, $req_ty, table_client_port_method!(@ret $($($resp_ty)?)?)); )*
     };
-    (@one table, table; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rv, $rt, $pt); };
-    (@one scan, scan; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rv, $rt, $pt); };
-    (@one vector, vector; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rv, $rt, $pt); };
-    (@one stream, stream; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rv, $rt, $pt); };
-    (@one $a:ident, $b:ident; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => {};
+    (@one table, table; $m:ident, $mode:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rt, $pt); };
+    (@one scan, scan; $m:ident, $mode:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rt, $pt); };
+    (@one vector, vector; $m:ident, $mode:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rt, $pt); };
+    (@one stream, stream; $m:ident, $mode:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rt, $pt); };
+    (@one $a:ident, $b:ident; $m:ident, $mode:ident, $rt:ty, $pt:ty) => {};
 }
 
 macro_rules! impl_table_client_ports {

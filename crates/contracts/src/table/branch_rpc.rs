@@ -76,9 +76,23 @@ pub enum TableForkOp {
     Release(crate::branch::DeleteBranchReq),
 }
 
-macro_rules! define_branch_table_rpc_req {
+/// Typed branch-qualified table RPC operation derived from the single branch RPC declaration.
+pub trait BranchTableOp {
+    /// Operation name for diagnostic error messages.
+    const NAME: &'static str;
+    /// Typed response payload paired with this request.
+    type Resp;
+
+    /// Borrow this request alongside `ctx` as a zero-copy [`BranchTableRpcReqRef`].
+    fn as_branch_rpc_req<'a>(&'a self, ctx: &'a TableBranchContext) -> BranchTableRpcReqRef<'a>;
+
+    /// Extract the paired response payload or fail closed on variant mismatch.
+    fn decode_branch_rpc_resp(resp: BranchTableRpcResp) -> Result<Self::Resp>;
+}
+
+macro_rules! define_branch_table_rpc {
     (
-        ctx { $( $cvar:ident => $cty:ty, )* }
+        ctx { $( $cvar:ident => $cty:ty => $crty:ty, )* }
         extra {
             DescribeTable { ctx: TableBranchContext, table_name: String },
             $( $evar:ident => $ety:ty, )*
@@ -103,6 +117,16 @@ macro_rules! define_branch_table_rpc_req {
             $( $evar(&'a $ety), )*
         }
 
+        /// Wire response tunneled over `/v1/branch/table`.
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        pub enum BranchTableRpcResp {
+            $( $cvar($crty), )*
+            Err(BranchRpcError),
+            TableSchema(Box<TableSchema>),
+            Gsi(BranchGsiReply),
+            Fork,
+        }
+
         impl BranchTableRpcReq {
             /// Canonical `:7000` RPC route path for branch-qualified table operations.
             pub const fn rpc_path(&self) -> &'static str {
@@ -120,20 +144,46 @@ macro_rules! define_branch_table_rpc_req {
                 }
             }
         }
+
+        $(
+            impl BranchTableOp for $cty {
+                const NAME: &'static str = stringify!($cvar);
+                type Resp = $crty;
+
+                fn as_branch_rpc_req<'a>(
+                    &'a self,
+                    ctx: &'a TableBranchContext,
+                ) -> BranchTableRpcReqRef<'a> {
+                    BranchTableRpcReqRef::$cvar { req: self, ctx }
+                }
+
+                fn decode_branch_rpc_resp(resp: BranchTableRpcResp) -> Result<Self::Resp> {
+                    match resp {
+                        BranchTableRpcResp::$cvar(r) => Ok(r),
+                        BranchTableRpcResp::Err(err) => Err(err.into_model()),
+                        _ => Err(Error::backend_message(concat!(
+                            "unexpected branch ",
+                            stringify!($cvar),
+                            " response"
+                        ))),
+                    }
+                }
+            }
+        )*
     };
 }
 
-define_branch_table_rpc_req! {
+define_branch_table_rpc! {
     ctx {
-        PutItem => PutItemReq,
-        GetItem => GetItemReq,
-        UpdateItem => UpdateItemReq,
-        DeleteItem => DeleteItemReq,
-        Query => QueryReq,
-        Scan => ScanReq,
-        VectorQuery => VectorQueryReq,
-        HybridQuery => HybridQueryReq,
-        MultiVectorQuery => MultiVectorQueryReq,
+        PutItem => PutItemReq => PutItemResp,
+        GetItem => GetItemReq => GetItemResp,
+        UpdateItem => UpdateItemReq => UpdateItemResp,
+        DeleteItem => DeleteItemReq => DeleteItemResp,
+        Query => QueryReq => QueryResp,
+        Scan => ScanReq => ScanResp,
+        VectorQuery => VectorQueryReq => VectorQueryResp,
+        HybridQuery => HybridQueryReq => HybridQueryResp,
+        MultiVectorQuery => MultiVectorQueryReq => MultiVectorQueryResp,
     }
     extra {
         DescribeTable { ctx: TableBranchContext, table_name: String },
@@ -178,24 +228,6 @@ impl BranchRpcError {
         let kind = ErrorKind::from_code(&self.kind).unwrap_or(ErrorKind::Backend);
         Error::from_kind(kind, self.message)
     }
-}
-
-/// Wire response tunneled over `/v1/branch/table`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum BranchTableRpcResp {
-    PutItem(PutItemResp),
-    GetItem(GetItemResp),
-    UpdateItem(UpdateItemResp),
-    DeleteItem(DeleteItemResp),
-    Query(QueryResp),
-    Scan(ScanResp),
-    VectorQuery(VectorQueryResp),
-    HybridQuery(HybridQueryResp),
-    MultiVectorQuery(MultiVectorQueryResp),
-    Err(BranchRpcError),
-    TableSchema(Box<TableSchema>),
-    Gsi(BranchGsiReply),
-    Fork,
 }
 
 pub fn encode_branch_table_rpc_req<'a>(

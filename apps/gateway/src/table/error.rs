@@ -12,51 +12,43 @@ use streaming::http::BodyReadError;
 pub const DYNAMO_JSON_CONTENT_TYPE: &str = "application/x-amz-json-1.0";
 const DYNAMO_TYPE_PREFIX: &str = "com.amazonaws.dynamodb.v20120810#";
 
-/// Standard DynamoDB exception codes returned in `__type`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DynamoErrorCode {
-    ValidationException,
-    ResourceNotFoundException,
-    ResourceInUseException,
-    ConditionalCheckFailedException,
-    TransactionCanceledException,
-    TransactionConflictException,
-    IdempotentParameterMismatchException,
-    ProvisionedThroughputExceededException,
-    ThrottlingException,
-    AccessDeniedException,
-    UnrecognizedClientException,
-    InvalidSignatureException,
-    ExpiredIteratorException,
-    TrimmedDataAccessException,
-    LimitExceededException,
-    InternalServerError,
+macro_rules! define_str_enum {
+    ($(#[$meta:meta])* pub enum $name:ident { $($(#[$vmeta:meta])* $var:ident),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name { $($(#[$vmeta])* $var,)+ }
+
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$var => stringify!($var),)+ }
+            }
+        }
+    };
+}
+
+define_str_enum! {
+    /// Standard DynamoDB exception codes returned in `__type`.
+    pub enum DynamoErrorCode {
+        ValidationException,
+        ResourceNotFoundException,
+        ResourceInUseException,
+        ConditionalCheckFailedException,
+        TransactionCanceledException,
+        TransactionConflictException,
+        IdempotentParameterMismatchException,
+        ProvisionedThroughputExceededException,
+        ThrottlingException,
+        AccessDeniedException,
+        UnrecognizedClientException,
+        InvalidSignatureException,
+        ExpiredIteratorException,
+        TrimmedDataAccessException,
+        LimitExceededException,
+        InternalServerError,
+    }
 }
 
 impl DynamoErrorCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ValidationException => "ValidationException",
-            Self::ResourceNotFoundException => "ResourceNotFoundException",
-            Self::ResourceInUseException => "ResourceInUseException",
-            Self::ConditionalCheckFailedException => "ConditionalCheckFailedException",
-            Self::TransactionCanceledException => "TransactionCanceledException",
-            Self::TransactionConflictException => "TransactionConflictException",
-            Self::IdempotentParameterMismatchException => "IdempotentParameterMismatchException",
-            Self::ProvisionedThroughputExceededException => {
-                "ProvisionedThroughputExceededException"
-            }
-            Self::ThrottlingException => "ThrottlingException",
-            Self::AccessDeniedException => "AccessDeniedException",
-            Self::UnrecognizedClientException => "UnrecognizedClientException",
-            Self::InvalidSignatureException => "InvalidSignatureException",
-            Self::ExpiredIteratorException => "ExpiredIteratorException",
-            Self::TrimmedDataAccessException => "TrimmedDataAccessException",
-            Self::LimitExceededException => "LimitExceededException",
-            Self::InternalServerError => "InternalServerError",
-        }
-    }
-
     /// DynamoDB exception code for a classified table `Conflict` outside `TransactWriteItems`.
     ///
     /// `Unavailable` (transient replica/routing state, or an unrecognized text) is a retryable
@@ -84,33 +76,24 @@ impl DynamoErrorCode {
     }
 }
 
-/// `CancellationReasons[].Code` of a `TransactionCanceledException` (DynamoDB
-/// `TransactWriteItems` API reference).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CancellationCode {
-    /// The item did not cause the cancellation.
-    None,
-    /// The item's condition expression evaluated false.
-    ConditionalCheckFailed,
-    /// Another transaction or a transient state change conflicted with the item.
-    TransactionConflict,
-    /// The item exceeded the provisioned throughput.
-    ProvisionedThroughputExceeded,
-    /// The item failed validation.
-    ValidationError,
+define_str_enum! {
+    /// `CancellationReasons[].Code` of a `TransactionCanceledException` (DynamoDB
+    /// `TransactWriteItems` API reference).
+    pub enum CancellationCode {
+        /// The item did not cause the cancellation.
+        None,
+        /// The item's condition expression evaluated false.
+        ConditionalCheckFailed,
+        /// Another transaction or a transient state change conflicted with the item.
+        TransactionConflict,
+        /// The item exceeded the provisioned throughput.
+        ProvisionedThroughputExceeded,
+        /// The item failed validation.
+        ValidationError,
+    }
 }
 
 impl CancellationCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "None",
-            Self::ConditionalCheckFailed => "ConditionalCheckFailed",
-            Self::TransactionConflict => "TransactionConflict",
-            Self::ProvisionedThroughputExceeded => "ProvisionedThroughputExceeded",
-            Self::ValidationError => "ValidationError",
-        }
-    }
-
     /// Cancellation code of a table `Conflict` inside `TransactWriteItems`, or `None` when the
     /// spec reports that conflict as a request-level exception ([`DynamoErrorCode::for_conflict`]):
     /// `ResourceInUse` and `IdempotentParameterMismatch` are not per-item reasons.

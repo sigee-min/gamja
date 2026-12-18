@@ -34,23 +34,15 @@ impl LeadingKeysError {
 
     fn from_executor(context: &'static str, table_name: &str, err: DynamoError) -> Self {
         let detail = format!("{context}: table '{table_name}': {}", err.message);
-        match err.code {
+        if matches!(
+            err.code,
             DynamoErrorCode::ValidationException
-            | DynamoErrorCode::ResourceNotFoundException
-            | DynamoErrorCode::AccessDeniedException => Self::Request(detail),
-            DynamoErrorCode::InternalServerError
-            | DynamoErrorCode::ProvisionedThroughputExceededException
-            | DynamoErrorCode::ThrottlingException
-            | DynamoErrorCode::LimitExceededException
-            | DynamoErrorCode::ResourceInUseException
-            | DynamoErrorCode::ConditionalCheckFailedException
-            | DynamoErrorCode::TransactionCanceledException
-            | DynamoErrorCode::TransactionConflictException
-            | DynamoErrorCode::IdempotentParameterMismatchException
-            | DynamoErrorCode::UnrecognizedClientException
-            | DynamoErrorCode::InvalidSignatureException
-            | DynamoErrorCode::ExpiredIteratorException
-            | DynamoErrorCode::TrimmedDataAccessException => Self::Backend(detail),
+                | DynamoErrorCode::ResourceNotFoundException
+                | DynamoErrorCode::AccessDeniedException
+        ) {
+            Self::Request(detail)
+        } else {
+            Self::Backend(detail)
         }
     }
 }
@@ -68,18 +60,7 @@ impl std::error::Error for LeadingKeysError {}
 /// Returns `true` when `op` operates on item partition keys and therefore requires
 /// `dynamodb:LeadingKeys` extraction whenever an authorization policy references it.
 pub(crate) const fn requires_leading_keys(op: TargetOp) -> bool {
-    matches!(
-        op,
-        TargetOp::PutItem
-            | TargetOp::GetItem
-            | TargetOp::UpdateItem
-            | TargetOp::DeleteItem
-            | TargetOp::Query
-            | TargetOp::BatchGetItem
-            | TargetOp::BatchWriteItem
-            | TargetOp::TransactGetItems
-            | TargetOp::TransactWriteItems
-    )
+    TableOpSpec::for_op(op).requires_leading_keys()
 }
 
 /// Extract deduplicated partition key string values for `table_name` under `op` using the
@@ -91,17 +72,11 @@ pub(crate) fn extract_for_table_with_branch(
     branch_ctx: Option<&contracts::table::TableBranchContext>,
     executor: &dyn PartitionExecutor,
 ) -> Result<Vec<String>, LeadingKeysError> {
-    if !requires_leading_keys(op) {
+    let spec = TableOpSpec::for_op(op);
+    if !spec.requires_leading_keys() {
         return Ok(Vec::new());
     }
-    let branch_ctx = match op {
-        TargetOp::PutItem
-        | TargetOp::UpdateItem
-        | TargetOp::DeleteItem
-        | TargetOp::GetItem
-        | TargetOp::Query => branch_ctx,
-        _ => None,
-    };
+    let branch_ctx = spec.branch_leading_keys.then_some(branch_ctx).flatten();
     let resolved = match branch_ctx {
         Some(ctx) => executor.resolve_branch_schema(table_name, ctx),
         None => executor.resolve_schema(table_name),
@@ -116,7 +91,6 @@ pub(crate) fn extract_for_table_with_branch(
             "request body must be a JSON object",
         ));
     };
-    let spec = TableOpSpec::for_op(op);
     let mut keys = BTreeSet::new();
     if branch_ctx.is_some() {
         let mismatch = spec
@@ -174,15 +148,6 @@ pub(crate) fn extract_for_table_with_branch(
             ))
         }
     }
-}
-
-pub(crate) fn no_leading_keys(
-    _: &Map<String, Value>,
-    _: &str,
-    _: &TableSchema,
-    _: &mut BTreeSet<String>,
-) -> model::Result<bool> {
-    Ok(false)
 }
 
 pub(crate) fn extract_put_keys(

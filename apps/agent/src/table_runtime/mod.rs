@@ -33,13 +33,9 @@ use crate::runtime::ActiveMaintenanceTracker;
 use contracts::{
     replication::ReplicaGroupId,
     table::{
-        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
-        GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
-        MultiVectorQueryResp, PartitionId, PrepareTransactReq, PrepareTransactResp, PutItemReq,
-        PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TableName, TablePort,
-        TableSchema, TableTelemetrySummary, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-        UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+        CompactVectorsReq, CompactVectorsResp, GetItemReq, GetItemResp, PartitionId, PutItemReq,
+        QueryReq, QueryResp, TableId, TableName, TablePort, TableSchema, TableTelemetrySummary,
+        TransactWriteReq, VectorSearchPort,
     },
 };
 use model::Result;
@@ -351,110 +347,51 @@ impl TableRuntime {
     }
 }
 
-impl TablePort for TableRuntime {
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.timed_write(|e| e.put_item(req))
-    }
-
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.timed_read(|e| e.get_item(req))
-    }
-
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.timed_write(|e| e.update_item(req))
-    }
-
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.timed_write(|e| e.delete_item(req))
-    }
-
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.timed_read(|e| e.query(req))
-    }
-
-    fn get_settled_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.timed_read(|e| e.get_settled_item(req))
-    }
-
-    fn query_settled(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.timed_read(|e| e.query_settled(req))
-    }
-
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.timed_read(|e| e.batch_get(req))
-    }
-
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.timed_write(|e| e.batch_write(req))
-    }
-
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        self.timed_write(|e| e.transact_write(req))
-    }
-
-    fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
-        self.timed_write(|e| e.transact_write_before(req, before_ms))
-    }
-
-    fn put_decision_before(
-        &self,
-        req: &PutItemReq,
-        deadline: model::KvCommitDeadline,
-    ) -> Result<()> {
-        self.timed_write(|e| e.put_decision_before(req, deadline))
-    }
-
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.timed_write(|e| e.prepare_transact_item(req))
-    }
-
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.timed_write(|e| e.commit_transact(req))
-    }
-
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.timed_write(|e| e.abort_transact(req))
-    }
-
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.timed_read(|e| e.table_metrics(table_id))
-    }
-
-    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
-        Some(Arc::new(self.with_fences(fences)))
-    }
-}
-
-impl VectorSearchPort for TableRuntime {
-    fn vector_query(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {
-        self.timed_vector_query(req.oversample, req.nprobe, |e| e.vector_query(req))
-    }
-
-    fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-        let started = Instant::now();
-        let res = self.engine.compact_vectors(req);
-        let compacted = res.as_ref().map_or(0, |r| r.compacted_vectors);
-        self.metrics.record_vector_compaction(
-            compacted,
-            started.elapsed().as_nanos() as u64,
-            res.is_ok(),
-            false,
-        );
-        if res.is_ok() {
-            self.metrics.refresh_inventory(&self.engine);
+macro_rules! runtime_port_methods {
+    (@m $m:ident, val, $rt:ty, $pt:ty, read) => {
+        fn $m(&self, req: $rt) -> Result<$pt> { self.timed_read(|e| e.$m(req)) }
+    };
+    (@m $m:ident, $mode:ident, $rt:ty, $pt:ty, read) => {
+        fn $m(&self, req: &$rt) -> Result<$pt> { self.timed_read(|e| e.$m(req)) }
+    };
+    (@m $m:ident, $mode:ident, $rt:ty, $pt:ty, write) => {
+        fn $m(&self, req: &$rt) -> Result<$pt> { self.timed_write(|e| e.$m(req)) }
+    };
+    (@m $m:ident, $mode:ident, $rt:ty, $pt:ty, vector_full) => {
+        fn $m(&self, req: &$rt) -> Result<$pt> { self.timed_vector_query(req.oversample, req.nprobe, |e| e.$m(req)) }
+    };
+    (@m $m:ident, $mode:ident, $rt:ty, $pt:ty, vector_nprobe) => {
+        fn $m(&self, req: &$rt) -> Result<$pt> { self.timed_vector_query(None, req.nprobe, |e| e.$m(req)) }
+    };
+    (@m $m:ident, $mode:ident, $rt:ty, $pt:ty, vector_none) => {
+        fn $m(&self, req: &$rt) -> Result<$pt> { self.timed_vector_query(None, None, |e| e.$m(req)) }
+    };
+    (@one table, table; $m:ident, $mode:ident, $rt:ty, $pt:ty, $k:ident) => { runtime_port_methods!(@m $m, $mode, $rt, $pt, $k); };
+    (@one vector, vector; $m:ident, $mode:ident, $rt:ty, $pt:ty, $k:ident) => { runtime_port_methods!(@m $m, $mode, $rt, $pt, $k); };
+    (@one $a:ident, $b:ident; $($t:tt)*) => {};
+    (@ret $ty:ty) => { $ty };
+    (@ret) => { () };
+    ($($t:literal => $rv:ident($rt:ty) $(=> resp $st:literal => $sv:ident $(($pt:ty))?)? | $g:ident, $p:ident::$m:ident($mode:ident), $k:ident;)*) => {
+        impl TablePort for TableRuntime {
+            $( runtime_port_methods!(@one table, $p; $m, $mode, $rt, runtime_port_methods!(@ret $($($pt)?)?), $k); )*
+            fn get_settled_item(&self, req: &GetItemReq) -> Result<GetItemResp> { self.timed_read(|e| e.get_settled_item(req)) }
+            fn query_settled(&self, req: &QueryReq) -> Result<QueryResp> { self.timed_read(|e| e.query_settled(req)) }
+            fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> { self.timed_write(|e| e.transact_write_before(req, before_ms)) }
+            fn put_decision_before(&self, req: &PutItemReq, deadline: model::KvCommitDeadline) -> Result<()> { self.timed_write(|e| e.put_decision_before(req, deadline)) }
+            fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> { Some(Arc::new(self.with_fences(fences))) }
         }
-        res
-    }
-
-    fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
-        self.timed_vector_query(None, req.nprobe, |e| e.hybrid_query(req))
-    }
-
-    fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
-        self.timed_vector_query(None, None, |e| e.multi_vector_query(req))
-    }
-
-    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
-        Some(Arc::new(self.with_fences(fences)))
-    }
+        impl VectorSearchPort for TableRuntime {
+            $( runtime_port_methods!(@one vector, $p; $m, $mode, $rt, runtime_port_methods!(@ret $($($pt)?)?), $k); )*
+            fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
+                let started = Instant::now();
+                let res = self.engine.compact_vectors(req);
+                let compacted = res.as_ref().map_or(0, |r| r.compacted_vectors);
+                self.metrics.record_vector_compaction(compacted, started.elapsed().as_nanos() as u64, res.is_ok(), false);
+                if res.is_ok() { self.metrics.refresh_inventory(&self.engine); }
+                res
+            }
+            fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> { Some(Arc::new(self.with_fences(fences))) }
+        }
+    };
 }
+contracts::for_each_table_op!(runtime_port_methods);

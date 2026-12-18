@@ -4,20 +4,14 @@ use super::{resolve_iterator_token, resolve_stream_arn};
 use crate::table::{
     auth_sigv4::{SigV4Request, SigV4Verifier, TableAuthContext},
     error::{DynamoError, DynamoErrorCode},
-    mapper::TargetOp,
+    mapper::{TableOpSpec, TargetOp},
 };
 use serde_json::Value;
 
 /// Returns `true` when `op` is a `DynamoDBStreams_20120810` read operation.
 #[must_use]
 pub(crate) const fn is_stream_op(op: TargetOp) -> bool {
-    matches!(
-        op,
-        TargetOp::ListStreams
-            | TargetOp::DescribeStream
-            | TargetOp::GetShardIterator
-            | TargetOp::GetRecords
-    )
+    TableOpSpec::for_op(op).is_stream
 }
 
 /// Request-scoped inputs for authorizing a `DynamoDBStreams_20120810` operation.
