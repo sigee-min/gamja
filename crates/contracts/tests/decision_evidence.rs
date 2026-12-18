@@ -623,3 +623,258 @@ fn bounded_binary_payload_regressions() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn schema_ownership_dlq_prealloc_and_skip_field_contracts() -> Result<()> {
+    use contracts::{
+        auto_rag::{
+            AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, MAX_AUTO_RAG_OBJECT_BYTES,
+            MAX_AUTO_RAG_SOURCE_CHUNKS,
+            codec::{AUTO_RAG_DLQ_RECORD_MAGIC, decode_dlq_record},
+        },
+        binary_serde::{LenWidth, WireConfig, decode_exact, encode_into},
+        table::{
+            AttributeType, DistanceMetric, KeyAttribute, KeySchema, PlatformService,
+            ProvisionedThroughput, QuantizationKind, StreamGeneration, StreamSpecification,
+            StreamViewType, TableId, TableOwnership, TableRpcRequest, TableSchema,
+            TableSchemaUpdate, VectorIndexSpec, decode_rpc_request, decode_table_schema,
+            encode_rpc_request, encode_table_schema,
+        },
+    };
+    use model::binary::{Endian, seal_versioned_frame};
+    use serde::{Deserialize, Serialize};
+
+    // 1) TableOwnership tag, required namespace, 63-byte cap, two-way validation,
+    //    DistanceMetric tags, PlatformService tags, and TableSchemaUpdate round-trip.
+    let ns_63 = "a".repeat(63);
+    let schema = TableSchema {
+        id: TableId(42),
+        name: "user-vectors".into(),
+        ownership: TableOwnership::user(ns_63.clone()),
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".into(),
+                kind: AttributeType::String,
+            },
+            sort_key: None,
+        },
+        lsis: vec![],
+        gsis: vec![],
+        vector_indexes: vec![VectorIndexSpec {
+            name: "vec_idx".into(),
+            vector_attr: "emb".into(),
+            dimension: 8,
+            metric: DistanceMetric::L2,
+            quantization: QuantizationKind::Float32,
+            nlist: 4,
+        }],
+        sparse_indexes: vec![],
+        payload_indexes: vec![],
+        multi_vector_indexes: vec![],
+        ttl: None,
+        throughput: ProvisionedThroughput::default(),
+        created_at_ms: 1_700_000_000_000,
+        incarnation: 9,
+        schema_version: 2,
+        stream_specification: Some(StreamSpecification {
+            enabled: true,
+            view_type: Some(StreamViewType::NewImage),
+            label_ms: 1_700_000_000_001,
+        }),
+    };
+    let wire = encode_table_schema(&schema)?;
+    assert_eq!(decode_table_schema(&wire)?, schema);
+    assert_eq!(
+        serde_json::from_slice::<TableOwnership>(&serde_json::to_vec(&schema.ownership).unwrap())
+            .unwrap(),
+        schema.ownership
+    );
+    assert_eq!(
+        serde_json::to_string(&DistanceMetric::L2).unwrap(),
+        "\"L2\""
+    );
+    assert_eq!(
+        serde_json::to_string(&PlatformService::System).unwrap(),
+        "\"system\""
+    );
+
+    // Invalid / >63-byte namespace rejected on encode.
+    let mut bad_schema = schema.clone();
+    bad_schema.ownership = TableOwnership::user("a".repeat(64));
+    assert!(encode_table_schema(&bad_schema).is_err());
+
+    // Forged >63-byte namespace length (64 bytes and u32::MAX) rejected on decode before alloc.
+    let ns_pos = wire
+        .windows(ns_63.len())
+        .position(|w| w == ns_63.as_bytes())
+        .expect("namespace bytes in schema frame");
+    let mut forged_64 = wire[..ns_pos - 4].to_vec();
+    forged_64.extend_from_slice(&64u32.to_be_bytes());
+    forged_64.extend_from_slice(&[b'a'; 64]);
+    forged_64.extend_from_slice(&wire[ns_pos + 63..]);
+    let err_64 = decode_table_schema(&forged_64).unwrap_err();
+    assert!(
+        matches!(err_64, Error::Corruption(_)) && err_64.to_string().contains("exceeds bound 63"),
+        "64-byte namespace must be rejected before allocation by 63-byte cap: {err_64}"
+    );
+    let mut forged_huge = wire.clone();
+    forged_huge[ns_pos - 4..ns_pos].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(matches!(
+        decode_table_schema(&forged_huge),
+        Err(Error::Corruption(_))
+    ));
+    let mut forged_invalid_chars = wire.clone();
+    forged_invalid_chars[ns_pos] = b'A';
+    assert!(decode_table_schema(&forged_invalid_chars).is_err());
+
+    // PlatformService::System (out-of-order tag 12) and TableSchemaUpdate round-trip.
+    let plat = TableSchema {
+        id: TableId(43),
+        name: "_gamja.system.meta".into(),
+        ownership: TableOwnership::PlatformManaged {
+            service: PlatformService::System,
+        },
+        vector_indexes: vec![],
+        stream_specification: None,
+        schema_version: 0,
+        ..schema.clone()
+    };
+    assert_eq!(decode_table_schema(&encode_table_schema(&plat)?)?, plat);
+    let upd_req = TableRpcRequest::UpdateTableSchema {
+        table_id: TableId(42),
+        expected_schema_version: 2,
+        update: TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+            enabled: true,
+            view_type: Some(StreamViewType::KeysOnly),
+            label_ms: 1_700_000_000_002,
+        }),
+    };
+    assert_eq!(decode_rpc_request(&encode_rpc_request(&upd_req)?)?, upd_req);
+
+    // 2) DLQ decode_dlq_record enforces chunk count and chunk byte bounds before allocation.
+    let cfg = WireConfig {
+        endian: Endian::Big,
+        str_len: LenWidth::U16,
+        seq_len: LenWidth::U32,
+        max_str_bytes: 64 * 1024,
+        max_bytes: MAX_AUTO_RAG_OBJECT_BYTES as usize,
+        max_seq_len: MAX_AUTO_RAG_SOURCE_CHUNKS,
+        max_depth: 16,
+        reject_non_finite_floats: false,
+        label: "test",
+    };
+    let dlq_entry = AutoRagDlqEntry {
+        entry_id: "e1".into(),
+        policy_id: "p1".into(),
+        event_type: "put".into(),
+        bucket: "b".into(),
+        object_key: "k".into(),
+        retry_count: 1,
+        error: "err".into(),
+        failed_at_ms: 1,
+    };
+    let dlq_event_prefix = AutoRagObjectEvent {
+        event_id: "ev1".into(),
+        kind: AutoRagEventKind::Put,
+        bucket: "b".into(),
+        object_key: "k".into(),
+        etag: None,
+        content_type: None,
+        timestamp_ms: 1,
+        payload: None,
+        source_chunks: None,
+    };
+    let mut base_payload = Vec::new();
+    encode_into(&mut base_payload, &(&dlq_entry, &dlq_event_prefix), cfg)?;
+    // Replace trailing source_chunks None (0u8) with Some (1u8) + oversized chunk count.
+    assert_eq!(base_payload.pop(), Some(0));
+    let seal_dlq = |tail: &[u8]| -> Vec<u8> {
+        let mut body = base_payload.clone();
+        body.push(1);
+        body.extend_from_slice(tail);
+        seal_versioned_frame(AUTO_RAG_DLQ_RECORD_MAGIC, 1, Endian::Big, body.len(), |w| {
+            w.write_bytes(&body);
+            Ok(())
+        })
+        .unwrap()
+    };
+    let over_count = seal_dlq(&((MAX_AUTO_RAG_SOURCE_CHUNKS as u32) + 1).to_be_bytes());
+    assert!(matches!(
+        decode_dlq_record(&over_count),
+        Err(Error::Corruption(_))
+    ));
+    let mut over_chunk_bytes = Vec::new();
+    over_chunk_bytes.extend_from_slice(&1u32.to_be_bytes());
+    over_chunk_bytes.extend_from_slice(&((MAX_AUTO_RAG_OBJECT_BYTES as u32) + 1).to_be_bytes());
+    let over_chunk = seal_dlq(&over_chunk_bytes);
+    assert!(matches!(
+        decode_dlq_record(&over_chunk),
+        Err(Error::Corruption(_))
+    ));
+
+    // Bounded aggregate byte check stops before reading/allocating subsequent chunks.
+    struct SmallBounded;
+    impl<'de> Deserialize<'de> for SmallBounded {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            contracts::binary_serde::vec_raw_bytes::deserialize_bounded(d, 2, 16).map(|_| Self)
+        }
+    }
+    let mut over_agg = Vec::new();
+    over_agg.extend_from_slice(&2u32.to_be_bytes());
+    over_agg.extend_from_slice(&8u32.to_be_bytes());
+    over_agg.extend_from_slice(&[1u8; 8]);
+    over_agg.extend_from_slice(&9u32.to_be_bytes());
+    over_agg.extend_from_slice(&[2u8; 9]);
+    assert!(matches!(
+        decode_exact::<SmallBounded>(over_agg.as_slice(), cfg),
+        Err(Error::Corruption(_))
+    ));
+    let mut over_items = Vec::new();
+    over_items.extend_from_slice(&3u32.to_be_bytes());
+    over_items.extend_from_slice(&[0u8; 12]);
+    assert!(matches!(
+        decode_exact::<SmallBounded>(over_items.as_slice(), cfg),
+        Err(Error::Corruption(_))
+    ));
+
+    // 3) BinarySerializer::skip_field writes positional None tag only for registered Option
+    //    skip_serializing_if fields and fails closed otherwise.
+    let stream_gen = StreamGeneration {
+        label_ms: 1000,
+        view_type: StreamViewType::NewImage,
+        enabled: true,
+        activation_seq: 1,
+        closure_seq: None,
+    };
+    let mut gen_buf = Vec::new();
+    encode_into(&mut gen_buf, &stream_gen, cfg)?;
+    assert_eq!(gen_buf.last(), Some(&0u8));
+    assert_eq!(
+        decode_exact::<StreamGeneration>(gen_buf.as_slice(), cfg)?,
+        stream_gen
+    );
+
+    #[derive(Serialize)]
+    struct NonOptionSkip {
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        items: Vec<u8>,
+    }
+    let mut bad_buf = Vec::new();
+    assert!(matches!(
+        encode_into(&mut bad_buf, &NonOptionSkip { items: vec![] }, cfg),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    #[derive(Serialize)]
+    struct UnregisteredOptionSkip {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        opt: Option<u64>,
+    }
+    bad_buf.clear();
+    assert!(matches!(
+        encode_into(&mut bad_buf, &UnregisteredOptionSkip { opt: None }, cfg),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    Ok(())
+}

@@ -26,6 +26,7 @@ const MAX_PREALLOC: usize = 1024;
 const U8_SEQ_MARKER: &str = "\0gamja_u8_seq";
 const U32_STR_MARKER: &str = "\0gamja_u32_str";
 const U16_MAP_MARKER: &str = "\0gamja_u16_map";
+const STR_63_MARKER: &str = "\0gamja_str_63";
 
 /// Output sink shared by byte-emitting encoders (`Vec<u8>`) and zero-allocation sizers (`usize`).
 pub trait WireSink {
@@ -244,6 +245,7 @@ fn apply_marker(cfg: &mut WireConfig, name: &'static str) {
         U8_SEQ_MARKER => cfg.seq_len = LenWidth::U8,
         U32_STR_MARKER => cfg.str_len = LenWidth::U32,
         U16_MAP_MARKER => cfg.seq_len = LenWidth::U16,
+        STR_63_MARKER => cfg.max_str_bytes = 63,
         _ => {}
     }
 }
@@ -302,7 +304,7 @@ macro_rules! ser_int {
     };
 }
 
-impl<S: WireSink> ser::Serializer for &mut BinarySerializer<'_, S> {
+impl<'a, 'b, S: WireSink> ser::Serializer for &'a mut BinarySerializer<'b, S> {
     type Ok = ();
     type Error = WireError;
     type SerializeSeq = Self;
@@ -310,8 +312,8 @@ impl<S: WireSink> ser::Serializer for &mut BinarySerializer<'_, S> {
     type SerializeTupleStruct = Self;
     type SerializeTupleVariant = Self;
     type SerializeMap = Self;
-    type SerializeStruct = Self;
-    type SerializeStructVariant = Self;
+    type SerializeStruct = StructSerializer<'a, 'b, S>;
+    type SerializeStructVariant = StructSerializer<'a, 'b, S>;
 
     #[inline]
     fn is_human_readable(&self) -> bool {
@@ -457,8 +459,8 @@ impl<S: WireSink> ser::Serializer for &mut BinarySerializer<'_, S> {
         Ok(self)
     }
     #[inline]
-    fn serialize_struct(self, _: &'static str, _: usize) -> WResult<Self> {
-        Ok(self)
+    fn serialize_struct(self, name: &'static str, _: usize) -> WResult<Self::SerializeStruct> {
+        Ok(StructSerializer { ser: self, name })
     }
     #[inline]
     fn serialize_struct_variant(
@@ -467,9 +469,12 @@ impl<S: WireSink> ser::Serializer for &mut BinarySerializer<'_, S> {
         idx: u32,
         var: &'static str,
         _: usize,
-    ) -> WResult<Self> {
+    ) -> WResult<Self::SerializeStructVariant> {
         self.serialize_unit_variant(n, idx, var)?;
-        Ok(self)
+        Ok(StructSerializer {
+            ser: self,
+            name: var,
+        })
     }
 }
 
@@ -511,20 +516,91 @@ impl<S: WireSink> SerializeMap for &mut BinarySerializer<'_, S> {
     }
 }
 
+/// Canonical DTO fields with `skip_serializing_if = "Option::is_none"` for JSON
+/// whose positional binary wire layout requires a `0u8` (`None`) tag.
+#[inline]
+fn is_positional_option_skip_field(struct_name: &'static str, field: &'static str) -> bool {
+    matches!(
+        (struct_name, field),
+        ("TableBranchContext", "branch_name" | "as_of_ms")
+            | ("Reservation", "commit_before_ms")
+            | ("StreamGeneration", "closure_seq")
+            | ("AutoRagJobRecord", "error")
+            | ("AutoRagDocumentRecord", "source_etag")
+            | (
+                "AutoRagObjectEvent",
+                "etag" | "content_type" | "payload" | "source_chunks"
+            )
+            | ("ReconcileReport", "brake_triggered")
+            | ("ReplicationStatus", "last_reconcile")
+            | ("ElasticMemoryStats", "rss_bytes")
+            | ("DeviceTelemetry", "path" | "error")
+            | ("HeartbeatQuorum", "group_id")
+            | ("AgentStatus", "replication" | "metrics_addr" | "table")
+            | (
+                "AgentRecord",
+                "metrics_addr"
+                    | "last_status"
+                    | "zone"
+                    | "media_class"
+                    | "tier_role"
+                    | "primary_affinity"
+            )
+            | ("ReplicaGroupRecord", "erasure")
+            | (
+                "HeartbeatRequest",
+                "zone" | "media_class" | "tier_role" | "primary_affinity"
+            )
+            | ("HeartbeatResponse", "desired_state")
+            | ("ClusterMapEpoch", "decision_group")
+            | (
+                "NodeDescriptor",
+                "metrics_addr"
+                    | "zone"
+                    | "media_class"
+                    | "tier_role"
+                    | "primary_affinity"
+                    | "group_id"
+            )
+            | (
+                "HeartbeatItem",
+                "descriptor" | "quorum" | "reconcile_report"
+            )
+            | (
+                "TreeNodeAssignment",
+                "parent_node_id" | "fallback_parent_node_id"
+            )
+    )
+}
+
+pub struct StructSerializer<'a, 'b, S: WireSink> {
+    ser: &'a mut BinarySerializer<'b, S>,
+    name: &'static str,
+}
+
 macro_rules! impl_ser_struct {
     ($($tr:ident),+ $(,)?) => {
         $(
-            impl<S: WireSink> $tr for &mut BinarySerializer<'_, S> {
+            impl<S: WireSink> $tr for StructSerializer<'_, '_, S> {
                 type Ok = ();
                 type Error = WireError;
                 #[inline]
-                fn serialize_field<T: ?Sized + Serialize>(&mut self, _: &'static str, v: &T) -> WResult<()> { v.serialize(&mut **self) }
+                fn serialize_field<T: ?Sized + Serialize>(&mut self, _: &'static str, v: &T) -> WResult<()> { v.serialize(&mut *self.ser) }
                 #[inline]
-                fn skip_field(&mut self, _: &'static str) -> WResult<()> {
-                    // Canonical DTOs using `skip_serializing_if = "Option::is_none"` for JSON
-                    // still occupy their positional `0u8` (`None`) tag on the binary wire.
-                    self.sink.append_wire(&[0]);
-                    Ok(())
+                fn skip_field(&mut self, key: &'static str) -> WResult<()> {
+                    if is_positional_option_skip_field(self.name, key) {
+                        self.ser.sink.append_wire(&[0]);
+                        Ok(())
+                    } else {
+                        Err(Error::InvalidArgument(
+                            format!(
+                                "unsupported skip_serializing_if field {}.{} in positional binary codec",
+                                self.name, key
+                            )
+                            .into(),
+                        )
+                        .into())
+                    }
                 }
                 #[inline]
                 fn end(self) -> WResult<()> { Ok(()) }
@@ -1001,6 +1077,7 @@ macro_rules! marker_adapter {
 marker_adapter!(vec_u8_len, U8_SEQ_MARKER, Vec<T>, Vec<T>, T);
 marker_adapter!(str_u32, U32_STR_MARKER, str, String);
 marker_adapter!(opt_str_u32, U32_STR_MARKER, Option<String>, Option<String>);
+marker_adapter!(str_63, STR_63_MARKER, str, String);
 
 pub mod raw_bytes {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de};

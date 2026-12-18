@@ -1,4 +1,4 @@
-//! Table wire framing, bounded Reader/Writer adapter for `schema.rs`, and `binary_serde` bridge.
+//! Table wire framing and bounded `binary_serde` bridge.
 
 use super::{
     AttributeValue, FrameKind, MAX_ITEM_BYTES, MAX_WIRE_FRAME_BYTES, TABLE_WIRE_MAGIC, batch,
@@ -6,10 +6,10 @@ use super::{
 };
 use crate::{
     binary_serde::{LenWidth, WireConfig, WireInput, WireSink, decode_prefix, encode_into},
-    shared_ids::ReplicaGroupId,
     table::{
-        PartitionId, TableId,
+        PartitionDirectorySnapshot, PartitionRange, TableId, TableSchema, TableSpec,
         item::{MAX_ATTRIBUTE_DEPTH, MAX_COLLECTION_LEN},
+        schema::{EnsurePlatformTablesReply, EnsurePlatformTablesRequest},
     },
 };
 use bytes::Bytes;
@@ -140,20 +140,12 @@ impl<B: WireSink> Writer<'_, B> {
     pub(crate) fn u8(&mut self, v: u8) {
         self.buf.append_wire(&[v]);
     }
-    pub(crate) fn bool(&mut self, v: bool) {
-        self.u8(u8::from(v));
-    }
-    pub(crate) fn u32(&mut self, v: u32) {
-        self.buf.append_wire(&v.to_be_bytes());
-    }
     pub(crate) fn u64(&mut self, v: u64) {
         self.buf.append_wire(&v.to_be_bytes());
     }
-    pub(crate) fn f32(&mut self, v: f32) -> Result<()> {
-        self.write_serde(&v)
-    }
     pub(crate) fn len_u32(&mut self, len: usize, field: &'static str) -> Result<()> {
-        self.u32(model::binary::checked_u32_len(len, field)?);
+        let n = model::binary::checked_u32_len(len, field)?;
+        self.buf.append_wire(&n.to_be_bytes());
         Ok(())
     }
     pub(crate) fn bytes(&mut self, b: &[u8]) -> Result<()> {
@@ -163,20 +155,6 @@ impl<B: WireSink> Writer<'_, B> {
     }
     pub(crate) fn str(&mut self, s: &str) -> Result<()> {
         self.bytes(s.as_bytes())
-    }
-    pub(crate) fn opt<T: ?Sized>(
-        &mut self,
-        val: Option<&T>,
-        f: impl FnOnce(&mut Self, &T) -> Result<()>,
-    ) -> Result<()> {
-        match val {
-            None => self.u8(0),
-            Some(v) => {
-                self.u8(1);
-                f(self, v)?;
-            }
-        }
-        Ok(())
     }
     pub(crate) fn vec<T>(
         &mut self,
@@ -203,16 +181,10 @@ impl<'a> Reader<'a> {
     pub(crate) fn u8(&mut self) -> Result<u8> {
         Ok(self.take::<1>()?[0])
     }
-    pub(crate) fn bool(&mut self) -> Result<bool> {
-        self.read_serde()
-    }
     pub(crate) fn u32(&mut self) -> Result<u32> {
         self.read_serde()
     }
     pub(crate) fn u64(&mut self) -> Result<u64> {
-        self.read_serde()
-    }
-    pub(crate) fn f32(&mut self) -> Result<f32> {
         self.read_serde()
     }
     pub(crate) fn bytes(&mut self, max_len: usize) -> Result<Vec<u8>> {
@@ -227,13 +199,6 @@ impl<'a> Reader<'a> {
     pub(crate) fn str(&mut self, max_len: usize) -> Result<String> {
         String::from_utf8(self.bytes(max_len)?)
             .map_err(|_| Error::corruption("invalid UTF-8 in table wire frame"))
-    }
-    pub(crate) fn opt<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
-        match self.u8()? {
-            0 => Ok(None),
-            1 => f(self).map(Some),
-            _ => Err(Error::corruption("invalid option tag in table wire frame")),
-        }
     }
     pub(crate) fn vec<T>(
         &mut self,
@@ -286,130 +251,15 @@ macro_rules! serde_wire_codec {
     (@dec decode_validate_limit, $v:ident, $r:ident) => { $v.validate_with_limit($r.max_item_bytes)?; };
 }
 
-// Minimal primitive & macro surface retained for `table/codec/schema.rs` (owned by #2788).
 serde_wire_codec!(
-    u8,
-    bool,
-    u16,
-    u32,
     u64,
-    f32,
     TableId,
-    PartitionId,
-    ReplicaGroupId,
-    (u32, f32)
+    TableSpec,
+    TableSchema,
+    PartitionRange,
+    PartitionDirectorySnapshot,
+    EnsurePlatformTablesRequest => validate,
+    EnsurePlatformTablesReply => validate,
 );
 
-impl<T: WireCodec> WireCodec for Option<T> {
-    #[inline]
-    fn wire_encode<B: batch::WireSink>(&self, w: &mut Writer<'_, B>) -> Result<()> {
-        w.opt(self.as_ref(), |w, v| v.wire_encode(w))
-    }
-    #[inline]
-    fn wire_decode(r: &mut Reader<'_>) -> Result<Self> {
-        r.opt(T::wire_decode)
-    }
-}
-
-macro_rules! wire_tag_enum {
-    ($ty:ty, $err:literal { $( $tag:literal => $variant:ident ),+ $(,)? }) => {
-        impl $crate::table::codec::frame::WireCodec for $ty {
-            fn wire_encode<B: $crate::table::codec::batch::WireSink>(&self, w: &mut $crate::table::codec::Writer<'_, B>) -> model::Result<()> {
-                w.u8(match self { $( Self::$variant => $tag, )+ });
-                Ok(())
-            }
-            fn wire_decode(r: &mut $crate::table::codec::Reader<'_>) -> model::Result<Self> {
-                match r.u8()? { $( $tag => Ok(Self::$variant), )+ _ => Err(model::Error::corruption($err)) }
-            }
-        }
-    };
-}
-
-macro_rules! wire_field {
-    (@enc $w:ident, $v:expr; ) => {
-        $crate::table::codec::frame::WireCodec::wire_encode($v, $w)?;
-    };
-    (@dec $r:ident; ) => {
-        $crate::table::codec::frame::WireCodec::wire_decode($r)?
-    };
-    (@enc $w:ident, $v:expr; str($max:expr)) => {
-        $w.str($v)?;
-    };
-    (@dec $r:ident; str($max:expr)) => {
-        $r.str($max)?
-    };
-    (@enc $w:ident, $v:expr; bytes($max:expr)) => {
-        $w.bytes($v)?;
-    };
-    (@dec $r:ident; bytes($max:expr)) => {
-        $r.bytes($max)?
-    };
-    (@enc $w:ident, $v:expr; opt_bytes($max:expr)) => {
-        $w.opt($v.as_deref(), |w, b| w.bytes(b))?;
-    };
-    (@dec $r:ident; opt_bytes($max:expr)) => {
-        $r.opt(|r| r.bytes($max))?
-    };
-    (@enc $w:ident, $v:expr; vec($max:expr)) => {
-        $w.vec($v, |w, e| {
-            $crate::table::codec::frame::WireCodec::wire_encode(e, w)
-        })?;
-    };
-    (@dec $r:ident; vec($max:expr)) => {
-        $r.vec($max, $crate::table::codec::frame::WireCodec::wire_decode)?
-    };
-    (@enc $w:ident, $v:expr; vec_str($max:expr, $smax:expr)) => {
-        $w.vec($v, |w, s| w.str(s))?;
-    };
-    (@dec $r:ident; vec_str($max:expr, $smax:expr)) => {
-        $r.vec($max, |r| r.str($smax))?
-    };
-}
-
-macro_rules! wire_struct {
-    ($ty:ty $( [ $($hook:ident),+ ] )? { $( $field:ident $( : $kind:ident $( ( $($arg:expr),+ ) )? )? ),* $(,)? }) => {
-        impl $crate::table::codec::frame::WireCodec for $ty {
-            fn wire_encode<B: $crate::table::codec::batch::WireSink>(&self, w: &mut $crate::table::codec::Writer<'_, B>) -> model::Result<()> {
-                $( $( $crate::table::codec::frame::wire_struct!(@pre $hook, self); )+ )?
-                $( $crate::table::codec::frame::wire_field!(@enc w, &self.$field; $( $kind $( ( $($arg),+ ) )? )?); )*
-                Ok(())
-            }
-            fn wire_decode(r: &mut $crate::table::codec::Reader<'_>) -> model::Result<Self> {
-                let val = Self { $( $field: $crate::table::codec::frame::wire_field!(@dec r; $( $kind $( ( $($arg),+ ) )? )?), )* };
-                $( $( $crate::table::codec::frame::wire_struct!(@post $hook, val); )+ )?
-                Ok(val)
-            }
-        }
-    };
-    (@pre validate, $s:ident) => { $s.validate()?; };
-    (@post validate, $v:ident) => { $v.validate()?; };
-    (@pre decode_validate, $_s:ident) => {};
-    (@post decode_validate, $v:ident) => { $v.validate()?; };
-}
-
-macro_rules! wire_enum {
-    ($ty:ty, $err:literal { $( $tag:literal => $variant:ident $( ( $tvar:ident $( : $tkind:ident $( ( $($targ:expr),+ ) )? )? ) )? $( { $( $field:ident $( : $kind:ident $( ( $($arg:expr),+ ) )? )? ),* $(,)? } )? ),+ $(,)? }) => {
-        impl $crate::table::codec::frame::WireCodec for $ty {
-            fn wire_encode<B: $crate::table::codec::batch::WireSink>(&self, w: &mut $crate::table::codec::Writer<'_, B>) -> model::Result<()> {
-                match self {
-                    $( Self::$variant $( ($tvar) )? $( { $( $field ),* } )? => {
-                        w.u8($tag);
-                        $( $crate::table::codec::frame::wire_field!(@enc w, $tvar; $( $tkind $( ( $($targ),+ ) )? )?); )?
-                        $( $( $crate::table::codec::frame::wire_field!(@enc w, $field; $( $kind $( ( $($arg),+ ) )? )?); )* )?
-                    } )+
-                }
-                Ok(())
-            }
-            fn wire_decode(r: &mut $crate::table::codec::Reader<'_>) -> model::Result<Self> {
-                match r.u8()? {
-                    $( $tag => Ok(Self::$variant
-                        $( ( { let _ = stringify!($tvar); $crate::table::codec::frame::wire_field!(@dec r; $( $tkind $( ( $($targ),+ ) )? )?) } ) )?
-                        $( { $( $field: $crate::table::codec::frame::wire_field!(@dec r; $( $kind $( ( $($arg),+ ) )? )?) ),* } )?), )+
-                    _ => Err(model::Error::corruption($err)),
-                }
-            }
-        }
-    };
-}
-
-pub(crate) use {serde_wire_codec, wire_enum, wire_field, wire_struct, wire_tag_enum};
+pub(crate) use serde_wire_codec;

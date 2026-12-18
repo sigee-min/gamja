@@ -39,7 +39,9 @@ impl fmt::Display for PartitionId {
 pub struct PartitionRange {
     pub id: PartitionId,
     pub table_id: TableId,
+    #[serde(with = "crate::binary_serde::raw_bytes")]
     pub start_key: Vec<u8>,
+    #[serde(with = "crate::binary_serde::opt_raw_bytes")]
     pub end_key: Option<Vec<u8>>,
     pub group_id: ReplicaGroupId,
     pub epoch: u64,

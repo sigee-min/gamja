@@ -16,9 +16,6 @@ use frame::{
 pub(crate) use frame::{Reader, WireCodec, Writer};
 mod payloads;
 pub use payloads::encoded_cdc_record_wire_bytes;
-#[allow(dead_code)]
-// `read_query_cursor` is superseded by `binary_serde`; `schema.rs` is reserved for #2788.
-mod schema;
 
 use super::{
     decision::{DecisionReply, DecisionRequest},
@@ -34,11 +31,13 @@ use super::{
         DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PutItemReq, PutItemResp, QueryReq,
         QueryResp, ScanReq, ScanResp, UpdateItemReq, UpdateItemResp,
     },
-    item::{AttributeValue, Item, MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES},
+    item::{
+        AttributeValue, Item, MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES, validate_item_with_limit,
+    },
     partition::{PartitionDirectorySnapshot, PartitionRange},
     schema::{
-        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, MAX_BOUNDARY_BYTES, TableId,
-        TableName, TableSchema, TableSchemaUpdate, TableSpec,
+        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, MAX_BOUNDARY_BYTES,
+        StreamSpecification, TableId, TableName, TableSchema, TableSchemaUpdate, TableSpec,
     },
 };
 use model::{Error, Result};
@@ -206,6 +205,31 @@ fn read_validated_schema(r: &mut Reader<'_>) -> Result<TableSchema> {
     Ok(s)
 }
 
+fn write_schema_update<B: batch::WireSink>(
+    w: &mut Writer<'_, B>,
+    update: &TableSchemaUpdate,
+) -> Result<()> {
+    match update {
+        TableSchemaUpdate::SetStreamSpecification(spec) => {
+            spec.validate()?;
+            w.write_serde(&(0u8, Some(spec)))
+        }
+    }
+}
+
+fn read_schema_update(r: &mut Reader<'_>) -> Result<TableSchemaUpdate> {
+    match r.u8()? {
+        0 => {
+            let spec = r
+                .read_serde::<Option<StreamSpecification>>()?
+                .ok_or_else(|| Error::corruption("missing stream specification"))?;
+            spec.validate()?;
+            Ok(TableSchemaUpdate::SetStreamSpecification(spec))
+        }
+        _ => Err(Error::corruption("unknown table schema update")),
+    }
+}
+
 fn read_fences(r: &mut Reader<'_>) -> Result<Vec<(TableId, u64)>> {
     let len = r.u32()? as usize;
     if len == 0 || len > MAX_SCHEMA_FENCES {
@@ -346,7 +370,7 @@ table_rpc_contract! {
     31 => UpdateTableSchema {
             table_id: TableId = read_validated_id(r), write_validated_id(w, *table_id),
             expected_schema_version: u64 = r.u64(), { w.u64(*expected_schema_version); Ok::<_, Error>(()) },
-            update: TableSchemaUpdate = TableSchemaUpdate::wire_decode(r), update.wire_encode(w),
+            update: TableSchemaUpdate = read_schema_update(r), write_schema_update(w, update),
         }
         | targets: vec![(*table_id, true)];
     24 => ListTables
@@ -381,7 +405,7 @@ table_rpc_contract! {
 
 pub fn encode_attribute_value(val: &AttributeValue) -> Result<Vec<u8>> {
     val.validate()?;
-    encode_framed(FrameKind::AttributeValue, |w| w.write_attr(val, 0))
+    encode_framed(FrameKind::AttributeValue, |w| w.write_serde(val))
 }
 
 /// Encodes an `Item` directly into `out` in `GJTB01` `AttributeValue::M` format without cloning.
@@ -391,6 +415,7 @@ pub fn encode_item_into(item: &Item, out: &mut Vec<u8>) -> Result<()> {
 
 /// Encodes an `Item` directly into `out` in `GJTB01` `AttributeValue::M` format enforcing `max_bytes`.
 pub fn encode_item_into_with_limit(item: &Item, max_bytes: usize, out: &mut Vec<u8>) -> Result<()> {
+    validate_item_with_limit(item, max_bytes)?;
     encode_framed_into_with_limits(
         FrameKind::AttributeValue,
         out,
@@ -398,7 +423,7 @@ pub fn encode_item_into_with_limit(item: &Item, max_bytes: usize, out: &mut Vec<
         max_bytes,
         |w| {
             w.u8(6);
-            w.write_item(item)
+            w.write_serde(item)
         },
     )
 }
@@ -424,7 +449,9 @@ fn decode_item_input(bytes: FrameInput<'_>, limit: usize) -> Result<Item> {
                     "expected map attribute for encoded table item",
                 ));
             }
-            r.read_item()
+            let item: Item = r.read_serde()?;
+            validate_item_with_limit(&item, limit)?;
+            Ok(item)
         },
     )
 }
@@ -445,7 +472,7 @@ fn decode_attribute_input(bytes: FrameInput<'_>, max_bytes: usize) -> Result<Att
         frame_cap_for_item_limit(max_bytes),
         max_bytes,
         |r| {
-            let val = r.read_attr(0)?;
+            let val: AttributeValue = r.read_serde()?;
             val.validate_with_limit(max_bytes)?;
             Ok(val)
         },
