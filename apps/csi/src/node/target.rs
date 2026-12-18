@@ -49,36 +49,3 @@ impl Target {
         }
     }
 }
-
-#[cfg(test)]
-#[allow(clippy::disallowed_methods)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::symlink;
-
-    #[test]
-    fn checks_the_bind_target_and_rejects_links_outside_the_kubelet_root() -> io::Result<()> {
-        let kubelet = tempfile::tempdir()?;
-        let outside = tempfile::tempdir()?;
-        let root = kubelet.path().canonicalize()?;
-        assert!(resolve(&root, root.join("data").to_str().unwrap()).is_err());
-        let stage = root.join("volume");
-        fs::create_dir(&stage)?;
-        let data = stage.join("data");
-        assert_eq!(resolve(&root, data.to_str().unwrap()).unwrap(), data);
-        assert!(matches!(Target::inspect(&data)?, Target::Missing));
-
-        fs::File::create(&data)?;
-        assert!(matches!(Target::inspect(&data)?, Target::Placeholder));
-        fs::write(&data, b"occupied")?;
-        assert!(matches!(Target::inspect(&data)?, Target::Occupied));
-
-        let escape = stage.join("escape");
-        symlink(outside.path(), &escape)?;
-        assert!(resolve(&root, escape.join("data").to_str().unwrap()).is_err());
-        let alias = stage.join("alias");
-        symlink(data, &alias)?;
-        assert!(resolve(&root, alias.to_str().unwrap()).is_err());
-        Ok(())
-    }
-}

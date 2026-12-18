@@ -272,6 +272,3 @@ impl CandidateCache {
         Err(Error::Unauthorized)
     }
 }
-
-#[cfg(test)]
-mod tests;

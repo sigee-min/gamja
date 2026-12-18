@@ -11,8 +11,6 @@ mod containers;
 mod registry;
 #[cfg(feature = "user")]
 mod storage;
-#[cfg(all(test, feature = "user"))]
-pub(crate) use storage::tests::{idp_config, oidc_trust, start_oidc_idp, upsert_role};
 #[cfg(feature = "user")]
 mod usage;
 

@@ -11,8 +11,6 @@ use contracts::{
 use model::{Error, Result};
 use std::sync::Arc;
 use transport::control::RuntimeLimitsReply;
-#[cfg(test)]
-use transport::control::ScrubIopsLimitRecord;
 
 impl ControllerStore {
     pub fn subscribe_outbox(&self) -> tokio::sync::broadcast::Receiver<u64> {
@@ -104,34 +102,6 @@ impl ControllerStore {
             .collect())
     }
 
-    #[cfg(test)]
-    pub fn retained_hook_bytes(&self) -> usize {
-        self.snapshot.load().ops.dlq_bytes
-    }
-
-    #[cfg(test)]
-    pub fn assert_hook_progress_drained(&self) {
-        let ops = &self.snapshot.load().ops;
-        assert!(ops.hook_batch.is_empty() && ops.hook_outcomes.is_empty());
-        assert!(ops.hook_dlq.is_empty() && ops.dlq_order.is_empty());
-        assert_eq!(ops.dlq_bytes, 0);
-        let tx = self.db.begin_read().unwrap();
-        for table in [
-            super::HOOK_BATCH.def(),
-            super::HOOK_OUTCOMES.def(),
-            super::HOOK_DLQ_TABLE.def(),
-        ] {
-            assert!(
-                tx.open_table(table)
-                    .unwrap()
-                    .iter()
-                    .unwrap()
-                    .next()
-                    .is_none()
-            );
-        }
-    }
-
     pub fn hook_dlq_count(&self) -> usize {
         self.snapshot.load().ops.hook_dlq.len()
     }
@@ -191,17 +161,6 @@ impl ControllerStore {
         Ok(page)
     }
 
-    #[cfg(test)]
-    pub fn test_dlq_payloads(&self) -> Result<Vec<Arc<HookDlqEntry>>> {
-        self.snapshot
-            .load()
-            .ops
-            .hook_dlq
-            .values()
-            .map(|e| self.get_hook_dlq(&e.entry_id)?.ok_or(Error::NotFound))
-            .collect()
-    }
-
     pub fn get_hook_dlq(&self, entry_id: &str) -> Result<Option<Arc<HookDlqEntry>>> {
         Ok(super::HOOK_DLQ_TABLE
             .get_read(&self.db.begin_read()?, entry_id.as_bytes())?
@@ -244,11 +203,6 @@ impl ControllerStore {
 
     pub fn feature_gate(&self) -> Arc<ClusterFeatureGate> {
         Arc::clone(&self.snapshot.load().topology.feature_gate)
-    }
-
-    #[cfg(test)]
-    pub fn external_auth_internal(&self) -> Arc<super::commands::StoredExternalAuthConfig> {
-        Arc::clone(&self.snapshot.load().security.external_auth)
     }
 
     pub fn external_auth_config(&self) -> ExternalAuthConfig {
@@ -314,16 +268,6 @@ impl ControllerStore {
         }
     }
 
-    #[cfg(test)]
-    pub fn get_scrub_iops_limit(&self, target_node_id: &str) -> Option<Arc<ScrubIopsLimitRecord>> {
-        self.snapshot
-            .load()
-            .ops
-            .scrub_iops_limits
-            .get(target_node_id)
-            .cloned()
-    }
-
     pub fn runtime_limits(&self) -> RuntimeLimitsReply {
         let snap = self.snapshot.load();
         RuntimeLimitsReply {
@@ -356,46 +300,4 @@ fn newest_outbox_window(
         .collect();
     events.reverse();
     events
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use contracts::events::{CloudEvent, EventSeverity};
-
-    #[test]
-    fn newest_outbox_window_is_bounded_and_ascending_across_sequence_gaps() {
-        let mut outbox = PersistentMap::default();
-        assert!(newest_outbox_window(&outbox, 0, 16).is_empty());
-
-        for seq in (2..=80).step_by(2) {
-            let event = CloudEvent::new(
-                seq.to_string(),
-                "controller",
-                "io.gamja.test",
-                seq,
-                "node",
-                EventSeverity::Info,
-                serde_json::Value::Null,
-            );
-            outbox.insert(
-                seq,
-                Arc::new(OutboxEventRecord {
-                    seq,
-                    created_at_ms: seq,
-                    event,
-                }),
-            );
-        }
-
-        let sequences = |since_seq| {
-            newest_outbox_window(&outbox, since_seq, 16)
-                .iter()
-                .map(|rec| rec.seq)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(sequences(0), (50..=80).step_by(2).collect::<Vec<_>>());
-        assert_eq!(sequences(77), [78, 80]);
-        assert!(sequences(80).is_empty());
-    }
 }

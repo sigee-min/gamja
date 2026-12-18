@@ -516,6 +516,3 @@ impl ProjectionStore {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;

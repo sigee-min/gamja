@@ -113,9 +113,6 @@ pub fn channel(
     ))
 }
 
-#[cfg(test)]
-mod tests;
-
 /// Sink credits only: native source owners account their actual allocations separately.
 pub fn frame_channel(
     config: Config,

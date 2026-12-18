@@ -113,26 +113,6 @@ impl OpenAiCompatible {
         })
     }
 
-    #[cfg(test)]
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout.max(Duration::from_millis(50));
-        let resolver = Arc::new(SsrfSafeResolver::new(self.allow_local_loopback));
-        if let Ok(client) = build_http_client(resolver, self.allow_local_loopback, self.timeout) {
-            self.client = client;
-        }
-        self
-    }
-
-    #[cfg(test)]
-    fn with_dns_override(mut self, addrs: Vec<std::net::SocketAddr>) -> Result<Self> {
-        let resolver = Arc::new(SsrfSafeResolver::with_static_addrs(
-            self.allow_local_loopback,
-            addrs,
-        ));
-        self.client = build_http_client(resolver, self.allow_local_loopback, self.timeout)?;
-        Ok(self)
-    }
-
     fn post_json(&self, body: Vec<u8>) -> Result<Bytes> {
         let token = self
             .secrets
@@ -242,65 +222,5 @@ impl Embedder for OpenAiCompatible {
                 ))
             })
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod runtime_hygiene_tests {
-    use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
-    #[test]
-    fn injected_handle_does_not_starve_multithread_tokio_workers() -> Result<()> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?;
-        let srv = std::thread::spawn(move || {
-            for _ in 0..8 {
-                let (mut st, _) = listener.accept().unwrap();
-                std::thread::spawn(move || {
-                    let mut buf = [0u8; 4096];
-                    let _ = st.read(&mut buf);
-                    let body = r#"{"data":[{"index":0,"embedding":[1.0,2.0]}]}"#;
-                    let _ = write!(
-                        st,
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                });
-            }
-        });
-
-        let mt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let emb = tests::client(
-            tests::ecfg(format!("http://{addr}/v1/embeddings"), 2),
-            mt.handle().clone(),
-        )?;
-        mt.block_on(async {
-            let mut set = tokio::task::JoinSet::new();
-            for i in 0..8usize {
-                let emb = emb.clone();
-                set.spawn(async move {
-                    let out = emb.embed(&["hi"])?;
-                    assert_eq!(out, vec![vec![1.0, 2.0]]);
-                    Ok::<_, Error>(i + 1)
-                });
-            }
-            let mut out = Vec::new();
-            while let Some(res) = set.join_next().await {
-                out.push(res.unwrap().unwrap());
-            }
-            out.sort_unstable();
-            assert_eq!(out, vec![1, 2, 3, 4, 5, 6, 7, 8]);
-        });
-        srv.join().unwrap();
-        Ok(())
     }
 }

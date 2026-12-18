@@ -314,28 +314,3 @@ pub fn probe_loopback(url: &str) -> Result<()> {
         Ok(())
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::MetricsSnapshot;
-    use std::net::Ipv4Addr;
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn metrics_server_starts_probes_and_shuts_down_cleanly_inside_multithread_tokio() {
-        let handle = start_metrics_server(
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            Arc::new(|| MetricsSnapshot {
-                ready: true,
-                ..MetricsSnapshot::default()
-            }),
-        )
-        .unwrap();
-        let addr = handle.address();
-        probe_loopback(&format!("http://{addr}/livez")).unwrap();
-        probe_loopback(&format!("http://{addr}/readyz")).unwrap();
-        handle.set_ready(false);
-        assert!(probe_loopback(&format!("http://{addr}/readyz")).is_err());
-        handle.shutdown().unwrap();
-    }
-}

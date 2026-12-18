@@ -410,9 +410,6 @@ pub use super::compose_yaml::{
     validate_with_services,
 };
 
-#[cfg(test)]
-pub use super::compose_yaml::resolve_service_node_ids;
-
 /// Compute all non-controller workloads enabled for `(profile, with)`.
 pub fn enabled_workloads(profile: StackProfile, with: &[OptionalService]) -> Vec<ServiceSpec> {
     let mut services = profile.base_workloads();

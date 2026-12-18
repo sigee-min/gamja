@@ -433,10 +433,6 @@ impl ReplicatedLog {
             )?
             .entries
             .into();
-        #[cfg(test)]
-        for e in &entries {
-            crate::election_tests::count_overlap(e.payload.as_ref().map_or(0, Vec::len), 0);
-        }
         match entries.front() {
             Some(first) if first.order == after_order + 1 => {}
             Some(first) => {

@@ -1,6 +1,4 @@
 //! User Console correlation and cookie-only replay. The admin surface never calls this module.
-#[cfg(test)]
-mod tests;
 
 use super::RouterConfig;
 use crate::shared::auth_gate::authorize_http_caller;

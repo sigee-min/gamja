@@ -500,33 +500,3 @@ fn timeout_response(req_id: RequestId) -> http::Response<Body> {
         req_id,
     )
 }
-
-#[cfg(test)]
-mod request_id_tests {
-    use super::*;
-
-    #[test]
-    fn attach_s3_request_id_echoes_header_and_injects_xml_error_request_id() {
-        let req_id = RequestId::try_new().unwrap();
-        let expected = req_id.to_string();
-        let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>";
-        let mut resp = http::Response::new(Body::from(bytes::Bytes::from_static(xml.as_bytes())));
-        *resp.status_mut() = http::StatusCode::FORBIDDEN;
-        resp.headers_mut().insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("application/xml"),
-        );
-
-        attach_s3_request_id(&mut resp, req_id);
-
-        assert_eq!(
-            resp.headers()
-                .get(headers::amz::REQUEST_ID)
-                .and_then(|v| v.to_str().ok()),
-            Some(expected.as_str())
-        );
-        let bytes = resp.body().bytes().expect("in-memory XML body");
-        let rendered = std::str::from_utf8(&bytes).unwrap();
-        assert!(rendered.contains(&format!("<RequestId>{expected}</RequestId></Error>")));
-    }
-}

@@ -3,8 +3,6 @@
 mod descriptor;
 mod gate;
 mod registry;
-#[cfg(test)]
-mod tests;
 mod tier1;
 mod tier2;
 

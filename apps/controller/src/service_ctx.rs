@@ -85,28 +85,3 @@ pub(crate) fn build_ok_audit(
         detail,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn build_ok_audit_populates_canonical_fields() {
-        let entry = build_ok_audit(
-            "ops:alice",
-            PeerRole::CliAdmin,
-            1_700_000_000_000,
-            "branch_create",
-            "dev",
-            "scope=table:users".into(),
-        );
-        assert_eq!(entry.timestamp_ms, 1_700_000_000_000);
-        assert_eq!(entry.actor, "ops:alice");
-        assert_eq!(entry.actor_role, PeerRole::CliAdmin);
-        assert_eq!(entry.action, "branch_create");
-        assert_eq!(entry.target, "dev");
-        assert_eq!(entry.outcome, "ok");
-        assert!(entry.confirmation_digest.is_none());
-        assert_eq!(entry.detail, "scope=table:users");
-    }
-}

@@ -10,10 +10,6 @@ mod batch;
 mod scalar;
 
 pub use batch::fastscan32_lut_blocks_batch;
-#[cfg(test)]
-pub(crate) use batch::{
-    FastScan32Backend, fastscan32_lut_blocks_batch_with_backend, fastscan32_lut_blocks_with_backend,
-};
 
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
@@ -30,13 +26,6 @@ mod avx512;
 use crate::fastscan::AlignedBlock32;
 
 pub(crate) use scalar::finish_cosine_distance;
-#[cfg(test)]
-pub(crate) use scalar::{
-    cosine_distance_f16_scalar, dot_f16_scalar, dot_i8_scalar, fastscan32_lut_blocks_batch_scalar,
-    fastscan32_lut_blocks_scalar, fastscan64_lut_blocks_scalar, hamming_binary_scalar,
-    l2_squared_f16_scalar,
-};
-#[cfg(not(test))]
 use scalar::{
     cosine_distance_f16_scalar, dot_f16_scalar, dot_i8_scalar, fastscan64_lut_blocks_scalar,
     hamming_binary_scalar, l2_squared_f16_scalar,

@@ -21,6 +21,7 @@ pub(in crate::table_cmd) fn build_create_table_request(
     args: &[OsString],
 ) -> Result<(CreateTableRequest, bool)> {
     TableName::validate_str(table)?;
+    let mut namespace: Option<String> = None;
     let mut pk = KeyAttribute {
         name: "pk".to_owned(),
         kind: AttributeType::String,
@@ -36,6 +37,11 @@ pub(in crate::table_cmd) fn build_create_table_request(
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
         match flag {
+            "--namespace" => {
+                let ns = cursor.next_string("--namespace requires a valid IAM namespace")?;
+                contracts::authz::validate_namespace(&ns)?;
+                namespace = Some(ns);
+            }
             "--pk" => {
                 pk = cursor.next_parsed(
                     "--pk requires <attr[:string|number|binary]>",
@@ -76,11 +82,13 @@ pub(in crate::table_cmd) fn build_create_table_request(
         }
     }
 
+    let namespace = namespace
+        .ok_or_else(|| Error::InvalidArgument("vector create requires --namespace <ns>".into()))?;
     let now_ms = model::time::now_ms().max(1);
     // Id-less (#889): the controller's table catalog assigns the `TableId`.
     let spec = TableSpec {
         name: table.to_owned(),
-        ownership: contracts::table::TableOwnership::default(),
+        ownership: contracts::table::TableOwnership::user(namespace),
         key_schema: KeySchema {
             partition_key: pk,
             sort_key: sk,

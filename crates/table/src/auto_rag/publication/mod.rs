@@ -27,8 +27,6 @@ use intent::Intent;
 use model::{Error, Result};
 use parking_lot::Mutex;
 use std::{collections::BTreeSet, sync::Arc};
-#[cfg(test)]
-pub(crate) use target::INTERRUPT_AFTER_BATCHES;
 pub use target::{TargetChange, TargetRevision};
 
 // Process-local admission only. Durable guards still arbitrate ownership

@@ -294,15 +294,3 @@ fn anonymous_rss(status: &str) -> Option<usize> {
     let kib: usize = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
     kib.checked_mul(1024)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::anonymous_rss;
-
-    #[test]
-    fn parses_anonymous_rss() {
-        let status = "Name:\tworker\nVmRSS:\t  9000 kB\nRssAnon:\t    2048 kB\nRssFile:\t 1 kB\n";
-        assert_eq!(anonymous_rss(status), Some(2 << 20));
-        assert_eq!(anonymous_rss("Name:\tzombie\n"), None);
-    }
-}

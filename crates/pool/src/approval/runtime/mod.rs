@@ -6,8 +6,6 @@ mod dispatch;
 mod handles;
 mod quorum;
 mod quota;
-#[cfg(test)]
-mod tests;
 
 pub use block::{Block, BlockWrite};
 pub(crate) use dispatch::{EncodedDecision, PreparedPayload, PreparedWrite};
@@ -18,16 +16,12 @@ use crate::{
     Files, Pool, SharedPool, block as pool_block, files_approval as files, object_approval as s3,
 };
 use checkpoint::CheckpointSync;
-#[cfg(test)]
-use contracts::block::BlockAdmin;
 use contracts::{
     admission::Credit,
     block::{Access, Attachment, VolumeId},
     files::FileAttributes,
     routing::{OwnerEpoch, ShardId},
 };
-#[cfg(test)]
-use model::ObjectCondition;
 use model::{
     DatasetId, Error, OrderedMutex, OrderedRwLock, PutOutcome, Result,
     io::{

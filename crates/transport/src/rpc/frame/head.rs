@@ -41,25 +41,6 @@ impl RequestHead {
         )
     }
 
-    #[cfg(test)]
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        validate_path(&self.path)?;
-        if self.headers.len() > limits::HEADER_COUNT {
-            return Err(Error::InvalidArgument(
-                "too many RPC request headers".into(),
-            ));
-        }
-        let encoded = encode_request_head_iter(
-            &self.path,
-            self.declared_len,
-            self.headers.len(),
-            self.headers
-                .iter()
-                .map(|(name, val)| (name.as_str(), val.as_slice())),
-        )?;
-        Ok(encoded.to_vec())
-    }
-
     /// Decode `[head_len: u32 BE][head_bytes]` from `bytes`, returning `(head, total_consumed)`.
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize)> {
         if bytes.len() < 4 {
@@ -179,21 +160,6 @@ impl ResponseHead {
                 .filter(|(name, _)| !name.as_str().eq_ignore_ascii_case("content-type"))
                 .map(|(name, val)| (name.as_str(), val.as_bytes())),
         )
-    }
-
-    #[cfg(test)]
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        if self.headers.len() > limits::HEADER_COUNT {
-            return Err(Error::Corruption("too many RPC response headers".into()));
-        }
-        let encoded = encode_response_head_iter(
-            self.status,
-            self.headers.len(),
-            self.headers
-                .iter()
-                .map(|(name, val)| (name.as_str(), val.as_slice())),
-        )?;
-        Ok(encoded.to_vec())
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize)> {

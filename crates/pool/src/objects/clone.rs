@@ -70,6 +70,7 @@ impl contracts::ObjectCloning for SmallObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
+        contracts::object_meta::validate_application_metadata(metadata)?;
         let ObjectReference::Blob(receipt) = &source.reference else {
             return Err(Error::InvalidArgument(
                 "native clone requires a Blob source".into(),
@@ -115,6 +116,7 @@ impl contracts::ObjectCloning for SmallObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
+        contracts::object_meta::validate_application_metadata(metadata)?;
         if domain != self.blob.store().id() {
             return Err(Error::InvalidArgument(
                 "native compose domain differs".into(),
@@ -191,6 +193,7 @@ impl ObjectPublication for SmallObjects {
         if let Some(existing) = self.lookup_publication(request)? {
             return Ok(existing);
         }
+        contracts::object_meta::validate_application_metadata(&request.application_metadata)?;
         let (dataset, receipts) = extract_compose_receipts(sources)?;
         if dataset != request.dataset_id {
             return Err(Error::InvalidArgument(

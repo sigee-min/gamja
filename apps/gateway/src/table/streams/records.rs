@@ -54,7 +54,7 @@ pub fn handle_get_shard_iterator(
 
     let reply = control.describe_table(&parsed.table_name)?;
     let schema = &reply.schema;
-    if control.stream_namespace(&schema.name) != parsed.namespace {
+    if schema.user_namespace() != Some(parsed.namespace.as_str()) {
         return Err(DynamoError::access_denied(
             "cross-namespace stream access is forbidden",
         ));
@@ -202,7 +202,7 @@ pub fn handle_get_records(
     if schema.is_platform_managed() || schema.name != token.table_name {
         return Err(DynamoError::not_found("stream table no longer exists"));
     }
-    if control.stream_namespace(&schema.name) != token.namespace {
+    if schema.user_namespace() != Some(token.namespace.as_str()) {
         return Err(DynamoError::access_denied(
             "cross-namespace stream access is forbidden",
         ));

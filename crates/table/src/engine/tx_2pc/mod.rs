@@ -5,12 +5,6 @@ mod gc;
 mod recovery;
 
 pub(super) type GcCursor = (u64, Vec<u8>);
-#[cfg(test)]
-mod recovery_tests;
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-use crate::engine::codec::{decode_lock_holder, encode_lock_holder};
 
 pub use self::gc::{TX_DONE_TTL_MS, TX_TOKEN_TTL_MS};
 

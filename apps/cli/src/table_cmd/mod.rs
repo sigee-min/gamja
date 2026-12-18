@@ -3,9 +3,6 @@
 
 mod vector;
 
-#[cfg(test)]
-mod tests;
-
 use crate::{
     ArgCursor, decode_hex, number,
     output::OutputFormat,

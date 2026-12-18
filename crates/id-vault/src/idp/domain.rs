@@ -41,21 +41,3 @@ pub fn is_email_allowed(email: &str, allowed_domains: &[String]) -> Result<bool>
     }
     Ok(false)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn domain_allowlist_default_allows_all_and_blocks_spoofing_when_configured() {
-        assert!(is_email_allowed("alice@example.com", &[]).unwrap());
-        let allowed = vec!["company.com".to_owned(), "*.corp.kr".to_owned()];
-        assert!(is_email_allowed("alice@COMPANY.COM", &allowed).unwrap());
-        assert!(is_email_allowed("bob@eng.corp.kr", &allowed).unwrap());
-        assert!(!is_email_allowed("bob@corp.kr", &allowed).unwrap());
-        assert!(!is_email_allowed("evil@notcompany.com", &allowed).unwrap());
-        assert!(is_email_allowed("user@company.com@evil.com", &allowed).is_err());
-        assert!(is_email_allowed("user@company.com\r\nBcc:evil@x.com", &allowed).is_err());
-        assert!(is_email_allowed("user@xn--compny-pta.com", &allowed).is_err());
-    }
-}

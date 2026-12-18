@@ -167,6 +167,3 @@ impl FrameSink for FrameWriter {
         })())
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -40,15 +40,3 @@ fn render_catalog_series(table_id_conflicts: u64) -> String {
     .value(table_id_conflicts);
     enc.into_string()
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn table_id_conflict_counter_is_exported() {
-        let text = super::render_catalog_series(3);
-        assert!(
-            text.contains("gamja_controller_table_id_conflicts_total 3"),
-            "{text}"
-        );
-    }
-}

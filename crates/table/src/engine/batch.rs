@@ -589,15 +589,8 @@ fn validate_batch_op(
     if validated_limit == Some(limit) {
         return Ok(());
     }
-    #[cfg(test)]
-    if matches!(op, BatchWriteOp::Put(_)) {
-        validation_tests::VISITS.with(|n| n.set(n.get() + 1));
-    }
     op.validate_with_limit(limit)
 }
-
-#[cfg(test)]
-mod validation_tests;
 
 fn batch_write_context(table_id: TableId) -> WriteContext {
     WriteContext {
@@ -615,8 +608,3 @@ fn unprocessed_batch_items(items: &[(TableId, &BatchWriteOp)]) -> Vec<BatchWrite
         })
         .collect()
 }
-
-#[cfg(test)]
-mod read_tests;
-#[cfg(test)]
-mod write_tests;

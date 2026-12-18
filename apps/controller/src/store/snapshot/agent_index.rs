@@ -20,15 +20,6 @@ impl AgentsSnapshot {
         Self { agents }
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_agents(agents: impl IntoIterator<Item = Arc<AgentRecord>>) -> Self {
-        let mut map = PersistentMap::new();
-        for agent in agents {
-            map.insert((Arc::from(agent.node_id.as_str()), agent.replica_id), agent);
-        }
-        Self { agents: map }
-    }
-
     pub const fn len(&self) -> usize {
         self.agents.len()
     }
@@ -45,11 +36,6 @@ impl AgentsSnapshot {
         let mut out = Vec::with_capacity(self.len());
         out.extend(self.iter().cloned());
         out
-    }
-
-    #[cfg(test)]
-    pub(crate) fn shared_node_count(&self, other: &Self) -> (usize, usize) {
-        self.agents.shared_node_count(&other.agents)
     }
 }
 

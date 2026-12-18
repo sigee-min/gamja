@@ -61,8 +61,6 @@ pub struct MicroStoreTableRouter {
 pub(crate) struct PlatformDiscovery {
     mounted: usize,
     next: usize,
-    #[cfg(test)]
-    pub(crate) probes: usize,
 }
 
 impl MicroStoreTableRouter {
@@ -81,10 +79,6 @@ impl MicroStoreTableRouter {
         } else {
             &shards[cursor.next..cursor.next + 1]
         };
-        #[cfg(test)]
-        {
-            cursor.probes += check.len();
-        }
         match self.lookup_local_on(name, check) {
             Ok(schema) => Ok(Some(schema.id)),
             Err(Error::NotFound) => {
@@ -300,13 +294,6 @@ impl MicroStoreTableRouter {
         Ok(schema)
     }
 
-    /// Installs `schema` at a fixed id, for fixtures that need a table on a specific shard.
-    #[cfg(test)]
-    pub(crate) fn create_table_with_id(&self, schema: &TableSchema) -> Result<()> {
-        let _ddl = self.ddl_lock.lock();
-        self.install_table_with_generation(schema, None)
-    }
-
     pub(super) fn install_table_with_generation(
         &self,
         schema: &TableSchema,
@@ -459,9 +446,7 @@ impl MicroStoreTableRouter {
                 Ok(schema) => {
                     let gen_n = eng
                         .engine()
-                        .get_table_generation(schema.id)
-                        .ok()
-                        .flatten()
+                        .get_table_generation(schema.id)?
                         .map_or(0, |g| g.n);
                     let replace = match &best {
                         None => true,

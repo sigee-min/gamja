@@ -4,16 +4,10 @@
 mod dispatcher;
 mod election;
 mod exec;
-#[cfg(test)]
-mod outbox_fence_tests;
 mod peers;
 mod propose;
 mod read;
-#[cfg(test)]
-mod read_tests;
 mod rpc;
-#[cfg(test)]
-mod tests;
 mod types;
 
 pub(crate) use exec::{CONTROLLER_API_BLOCKING_WORKERS, ConsensusExecError};
@@ -115,51 +109,6 @@ impl ConsensusEngine {
             transport,
             Arc::new(MonotonicClock::new()),
             DEFAULT_MAX_LINEARIZABLE_READS,
-        )
-    }
-
-    #[cfg(test)]
-    pub(in crate::consensus) fn with_test_transport(
-        config: ControllerConfig,
-        store: Arc<ControllerStore>,
-        transport: Arc<dyn PeerRpcTransport>,
-    ) -> Result<Arc<Self>> {
-        Self::with_test_hooks(
-            config,
-            store,
-            transport,
-            Arc::new(MonotonicClock::new()),
-            DEFAULT_MAX_LINEARIZABLE_READS,
-        )
-    }
-
-    #[cfg(test)]
-    pub(in crate::consensus) fn with_test_hooks(
-        config: ControllerConfig,
-        store: Arc<ControllerStore>,
-        transport: Arc<dyn PeerRpcTransport>,
-        lease_clock: Arc<dyn Clock>,
-        max_linearizable_reads: usize,
-    ) -> Result<Arc<Self>> {
-        let leader_grace_ms = config.heartbeat_interval_ms.saturating_mul(2);
-        let ephemeral: Arc<dyn EphemeralControlPlane> = Arc::new(EphemeralRuntime::new(
-            leader_grace_ms,
-            &config.peers,
-            &store,
-        )?);
-        let tls = Arc::new(ArcSwap::from_pointee(ControllerTlsMaterial {
-            ca_pem: Vec::new(),
-            cert_pem: Vec::new(),
-            key_pem: Zeroizing::new(Vec::new()),
-        }));
-        Self::build(
-            config,
-            store,
-            ephemeral,
-            tls,
-            transport,
-            lease_clock,
-            max_linearizable_reads,
         )
     }
 

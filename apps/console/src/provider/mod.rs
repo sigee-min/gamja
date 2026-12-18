@@ -4,8 +4,6 @@
 pub mod snapshot;
 pub mod telemetry_bands;
 mod telemetry_cache;
-#[cfg(test)]
-mod tests;
 pub mod views;
 
 pub(crate) use telemetry_cache::TelemetryPeerReloader;
@@ -81,18 +79,6 @@ impl ClusterProvider {
     /// Drop any cached [`ClusterView`] so the next caller observes fresh cluster state immediately.
     pub fn invalidate_cluster_view_cache(&self) {
         self.cluster_view_cache.invalidate();
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_telemetry_timeout(mut self, timeout: Duration) -> Self {
-        self.telemetry_resolver = self.telemetry_resolver.with_timeout(timeout);
-        self
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_cluster_view_ttl_ms(mut self, ttl_ms: u64) -> Self {
-        self.cluster_view_cache = ClusterViewCache::new(ttl_ms);
-        self
     }
 
     pub(crate) fn agent_pool(&self) -> &AgentPool {

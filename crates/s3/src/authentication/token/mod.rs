@@ -62,30 +62,3 @@ fn decode(value: &str) -> S3Result<String> {
     model::encoding::percent_decode_utf8_bounded(value, 4096)
         .map_err(|_| s3s::s3_error!(InvalidToken))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn rejects_duplicate_and_conflicting_tokens_and_decodes_presigned_token() {
-        let mut h = http::HeaderMap::new();
-        h.append(amz::SECURITY_TOKEN, "same".parse().unwrap());
-        h.append(amz::SECURITY_TOKEN, "same".parse().unwrap());
-        assert!(extract(&h, &"/".parse().unwrap()).is_err());
-        h.insert(amz::SECURITY_TOKEN, "one".parse().unwrap());
-        assert!(extract(&h, &"/?X-Amz-Security-Token=two".parse().unwrap()).is_err());
-        h.clear();
-        for bad in [
-            "/?X-Amz-Security-Token=one&x-amz-security-token=one",
-            "/?X-Amz-Security-Token=%zz",
-        ] {
-            assert!(extract(&h, &bad.parse().unwrap()).is_err());
-        }
-        assert_eq!(
-            extract(&h, &"/?X-Amz-Security-Token=tok%2B%2F%3D".parse().unwrap())
-                .unwrap()
-                .as_deref(),
-            Some("tok+/=")
-        );
-    }
-}

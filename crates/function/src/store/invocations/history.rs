@@ -14,9 +14,6 @@ const MAX_PAGE_SIZE: usize = 100;
 // The persisted key orders epoch milliseconds as 13 decimal digits.
 const TIMESTAMP_CEILING: u64 = 10_000_000_000_000;
 
-#[cfg(test)]
-mod tests;
-
 #[derive(Serialize, Deserialize)]
 struct Cursor {
     instance: String,

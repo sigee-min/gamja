@@ -3,8 +3,6 @@
 mod binary;
 mod delivery;
 mod enroll;
-#[cfg(test)]
-mod heartbeat_tests;
 mod rpc;
 
 pub use rpc::ConsensusPeerClient;

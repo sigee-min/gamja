@@ -19,6 +19,7 @@ fn config(dir: &tempfile::TempDir) -> gamja_agent::AgentConfig {
 fn spec(composite: bool) -> TableSpec {
     let mut spec: TableSpec = j(r#"{
         "name":"composite_keys",
+        "ownership":{"User":{"namespace":"root"}},
         "key_schema":{"partition_key":{"name":"pk","kind":"String"},
                       "sort_key":{"name":"sk","kind":"Number"}}
     }"#);

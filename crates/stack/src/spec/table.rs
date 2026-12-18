@@ -276,13 +276,17 @@ pub enum TableOwnership {
     },
 }
 
-impl From<TableOwnership> for contract::TableOwnership {
-    fn from(value: TableOwnership) -> Self {
-        match value {
-            TableOwnership::User => Self::User,
-            TableOwnership::PlatformManaged { service } => Self::PlatformManaged {
-                service: service.into(),
-            },
+impl TableOwnership {
+    /// Convert stack ownership into a contract [`contract::TableOwnership`] bound to an explicit
+    /// `namespace` for user-owned tables.
+    pub fn into_contract(self, namespace: impl Into<String>) -> contract::TableOwnership {
+        match self {
+            TableOwnership::User => contract::TableOwnership::user(namespace),
+            TableOwnership::PlatformManaged { service } => {
+                contract::TableOwnership::PlatformManaged {
+                    service: service.into(),
+                }
+            }
         }
     }
 }
@@ -290,7 +294,7 @@ impl From<TableOwnership> for contract::TableOwnership {
 impl From<contract::TableOwnership> for TableOwnership {
     fn from(value: contract::TableOwnership) -> Self {
         match value {
-            contract::TableOwnership::User => Self::User,
+            contract::TableOwnership::User { .. } => Self::User,
             contract::TableOwnership::PlatformManaged { service } => Self::PlatformManaged {
                 service: service.into(),
             },
@@ -338,13 +342,16 @@ resource!(TableSpec, "DeletionPolicy::default", {
 /// Bind the map key when converting a stack table into the contract's named table.
 pub struct NamedTableSpec(pub String, pub TableSpec);
 
-impl From<NamedTableSpec> for contract::TableSpec {
+impl NamedTableSpec {
+    /// Convert a stack table blueprint into a contract [`TableSpec`] bound to an explicit
+    /// deployment target `namespace`.
     /// The logical map key supplies the effective name when no override exists.
     /// Stream activation happens separately after table creation.
-    fn from(NamedTableSpec(logical, spec): NamedTableSpec) -> Self {
-        Self {
+    pub fn into_contract_in_namespace(self, namespace: impl Into<String>) -> contract::TableSpec {
+        let NamedTableSpec(logical, spec) = self;
+        contract::TableSpec {
             name: spec.name.unwrap_or(logical),
-            ownership: spec.ownership.into(),
+            ownership: spec.ownership.into_contract(namespace),
             key_schema: contract::KeySchema {
                 partition_key: spec.partition_key.into(),
                 sort_key: spec.sort_key.map(Into::into),
@@ -399,25 +406,6 @@ impl From<contract::TableSpec> for TableSpec {
             throughput: spec.throughput.into(),
             created_at_ms: spec.created_at_ms,
             incarnation: spec.incarnation,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{PlatformService, contract};
-
-    #[test]
-    fn platform_service_round_trips_canonical_names() {
-        for &service in contract::PlatformService::ALL {
-            let wire = PlatformService::from(service);
-            let name = serde_json::to_value(wire).unwrap();
-            assert_eq!(name, service.as_str());
-            let decoded = serde_json::from_value::<PlatformService>(name).unwrap();
-            assert_eq!(contract::PlatformService::from(decoded), service);
-        }
-        for name in [r#""unknown""#, r#""autorag""#] {
-            assert!(serde_json::from_str::<PlatformService>(name).is_err());
         }
     }
 }

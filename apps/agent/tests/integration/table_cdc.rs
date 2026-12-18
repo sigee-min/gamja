@@ -22,7 +22,7 @@ pub(super) fn streamed_tables(node: &AgentNode) -> Result<Vec<TableId>> {
     for idx in 0..64 {
         let spec = TableSpec {
             name: format!("cdc_recovery_{idx}"),
-            ownership: TableOwnership::User,
+            ownership: TableOwnership::user("root"),
             key_schema: KeySchema {
                 partition_key: KeyAttribute {
                     name: "pk".into(),

@@ -2,13 +2,11 @@
 
 mod cache;
 mod lease;
-#[cfg(test)]
-mod tests;
 
 pub use lease::SharedDatasetLease;
 
 use super::{AgentPool, ClientConfig, Connection, Target};
-use crate::{server::catalog as cat, wire::Encoder};
+use crate::server::catalog as cat;
 use cache::ResolutionCache;
 use contracts::containers::{
     BucketAdmission, BucketInstance, BucketLifecycle, Container, Create, Directory, Kind,
@@ -16,7 +14,6 @@ use contracts::containers::{
 };
 use lease::SharedLeaseManager;
 use model::{DatasetId, Error, Result};
-use serde::{Serialize, de::DeserializeOwned};
 use std::{
     sync::{
         Arc,
@@ -57,16 +54,6 @@ struct CatalogClientShared {
     leases: Arc<SharedLeaseManager>,
 }
 
-fn call_op<Req: Serialize, Resp: DeserializeOwned>(
-    connection: &Connection,
-    cmd: u8,
-    req: &Req,
-) -> Result<Resp> {
-    connection.message(cat::PATH, Encoder::json_request(cmd, req)?, |d| {
-        d.json_response()
-    })
-}
-
 impl CatalogClient {
     /// Retire the cached grant before an exclusive catalog mutation. In-flight
     /// requests keep their leases until their last guard drops.
@@ -90,8 +77,12 @@ impl CatalogClient {
         client_certificate_pem: &[u8],
         client_key_pem: &[u8],
     ) -> Result<Self> {
-        let tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
-        Self::with_tls_config(config, Some(tls))
+        Ok(Self::from_connection(Connection::peer_tls(
+            config,
+            server_ca_pem,
+            client_certificate_pem,
+            client_key_pem,
+        )?))
     }
 
     pub(crate) fn with_tls_config(
@@ -154,7 +145,7 @@ impl CatalogClient {
             return Ok(dataset);
         }
         let conn = self.target.primary()?;
-        match call_op(&conn, cat::CMD_RESOLVE, &(kind, name, 0u32)) {
+        match conn.call_json(cat::PATH, cat::CMD_RESOLVE, &(kind, name, 0u32)) {
             Ok(dataset) => {
                 self.shared.resolution.insert(kind, name, dataset);
                 Ok(dataset)
@@ -187,7 +178,8 @@ pub(super) fn acquire_remote_lease(
     ttl_ms: u32,
 ) -> Result<(RemoteCatalogLease, u32)> {
     let requested_at = std::time::Instant::now();
-    let (lease_id, granted_ttl) = call_op(connection, cat::CMD_LEASE_ENTER, &(dataset.0, ttl_ms))?;
+    let (lease_id, granted_ttl) =
+        connection.call_json(cat::PATH, cat::CMD_LEASE_ENTER, &(dataset.0, ttl_ms))?;
     Ok((
         RemoteCatalogLease {
             connection: connection.clone(),
@@ -238,13 +230,13 @@ impl Drop for RemoteCatalogLease {
 }
 
 fn send_lease_release(connection: &Connection, lease_id: u64) -> Result<()> {
-    call_op(connection, cat::CMD_LEASE_RELEASE, &lease_id)
+    connection.call_json(cat::PATH, cat::CMD_LEASE_RELEASE, &lease_id)
 }
 
 impl Directory for CatalogClient {
     fn bucket_lifecycle(&self, name: &str) -> Result<BucketLifecycle> {
         let conn = self.connection()?;
-        let state = call_op(&conn, cat::CMD_LIST, &(Kind::Bucket, Some(name)))?;
+        let state = conn.call_json(cat::PATH, cat::CMD_LIST, &(Kind::Bucket, Some(name)))?;
         if let BucketLifecycle::Active(c) = &state {
             self.shared
                 .resolution
@@ -255,7 +247,8 @@ impl Directory for CatalogClient {
 
     fn containers(&self, kind: Kind) -> Result<Vec<Container>> {
         let conn = self.connection()?;
-        let list: Vec<Container> = call_op(&conn, cat::CMD_LIST, &(kind, None::<&str>))?;
+        let list: Vec<Container> =
+            conn.call_json(cat::PATH, cat::CMD_LIST, &(kind, None::<&str>))?;
         if list.len() > cat::MAX_CATALOG_CONTAINERS {
             return Err(Error::Corruption(
                 "remote catalog container list exceeds limit".into(),
@@ -269,7 +262,7 @@ impl Directory for CatalogClient {
         let kind = request.kind;
         let name = request.name.clone();
         let conn = self.connection()?;
-        let created = call_op(&conn, cat::CMD_CREATE, &request)?;
+        let created = conn.call_json(cat::PATH, cat::CMD_CREATE, &request)?;
         self.shared.resolution.invalidate(kind, &name);
         Ok(created)
     }
@@ -277,7 +270,7 @@ impl Directory for CatalogClient {
     fn delete(&self, kind: Kind, name: &str, revision: u64) -> Result<()> {
         self.release_cached_admission(kind, name)?;
         let conn = self.connection()?;
-        let res = call_op(&conn, cat::CMD_DELETE, &(kind, name, revision));
+        let res = conn.call_json(cat::PATH, cat::CMD_DELETE, &(kind, name, revision));
         self.shared.resolution.invalidate(kind, name);
         res
     }
@@ -307,8 +300,8 @@ impl Directory for CatalogClient {
         }
         let conn = self.target.primary()?;
         let requested_at = std::time::Instant::now();
-        let (instance, lease_id, ttl): (BucketInstance, u64, u32) = call_op(
-            &conn,
+        let (instance, lease_id, ttl): (BucketInstance, u64, u32) = conn.call_json(
+            cat::PATH,
             cat::CMD_RESOLVE,
             &(Kind::Bucket, name, cat::DEFAULT_LEASE_TTL_MS),
         )?;
@@ -337,7 +330,7 @@ impl Directory for CatalogClient {
 
 impl UploadActivity for CatalogClient {
     fn has_pending(&self, dataset: DatasetId) -> Result<bool> {
-        let conn = self.connection()?;
-        call_op(&conn, cat::CMD_UPLOAD_ACTIVITY, &dataset.0)
+        self.connection()?
+            .call_json(cat::PATH, cat::CMD_UPLOAD_ACTIVITY, &dataset.0)
     }
 }

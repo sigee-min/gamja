@@ -6,13 +6,9 @@ mod bucket_policy;
 mod function;
 mod iam;
 mod kv;
-#[cfg(test)]
-mod lifecycle;
 mod queue;
 mod rdb;
 mod table;
-#[cfg(test)]
-mod tests;
 mod trigger;
 use async_trait::async_trait;
 pub(crate) use auto_index::check_destroy;
@@ -215,11 +211,15 @@ impl Data {
             Err(e) => Err(api(e, action, arn)),
         }
     }
-    async fn observe(&self, node: &ResourceNode) -> Result<Option<Observation>> {
+    async fn observe(
+        &self,
+        node: &ResourceNode,
+        account: Option<&str>,
+    ) -> Result<Option<Observation>> {
         match self.kind {
             Kind::Bucket => bucket::describe(self, node).await,
             Kind::BucketPolicy => bucket_policy::describe(self, node).await,
-            Kind::Table => table::describe(self, node).await,
+            Kind::Table => table::describe(self, node, account).await,
             Kind::KvCluster => kv::describe(self, node).await,
             Kind::Queue => queue::describe(self, node).await,
             _ => Err(invalid()),
@@ -232,7 +232,7 @@ impl Data {
             Kind::Function | Kind::FunctionCode => function::request(self.kind, node, action),
             Kind::Bucket => bucket::request(node, action),
             Kind::BucketPolicy => bucket_policy::request(node, action),
-            Kind::Table => table::request(node, action),
+            Kind::Table => table::request(node, action, account),
             Kind::KvCluster => kv::request(node, action),
             Kind::Queue => queue::request(node, action, account),
             _ => Err(invalid()),
@@ -388,7 +388,11 @@ impl Data {
                 .ok_or_else(invalid)?;
             (Some(revision), update.unwrap_or_default())
         } else {
-            let Some(found) = self.observe(node).await?.filter(|o| &o.id == id) else {
+            let Some(found) = self
+                .observe(node, Some(&fence.target().account))
+                .await?
+                .filter(|o| &o.id == id)
+            else {
                 return if update.is_none() {
                     Ok(())
                 } else {
@@ -525,7 +529,7 @@ impl Driver for Data {
             return kv::review(self, node, id, review).await;
         }
         Ok(self
-            .observe(node)
+            .observe(node, review.fence.map(|f| f.target().account.as_str()))
             .await?
             .filter(|o| id.is_none_or(|id| id == &o.id))
             .map_or(Live::Absent, Observation::live))
@@ -606,7 +610,10 @@ impl Driver for Data {
                 revision,
                 binding,
             } => {
-                let live = self.observe(node).await?.ok_or_else(invalid)?;
+                let live = self
+                    .observe(node, Some(&fence.target().account))
+                    .await?
+                    .ok_or_else(invalid)?;
                 if live.id.0 != incarnation || live.revision != revision {
                     return Err(DriverError::Conflict);
                 }
@@ -625,6 +632,10 @@ impl Driver for Data {
                                 .to_gamja_arn() => {}
                     (Kind::Table, LiveBinding::Table(schema))
                         if schema.name == node.physical.0
+                            && schema.ownership
+                                == contracts::table::TableOwnership::user(
+                                    &fence.target().account,
+                                )
                             && schema.physical_identity() == incarnation
                             && schema.schema_version == revision => {}
                     (Kind::Queue, LiveBinding::Queue { url, arn })

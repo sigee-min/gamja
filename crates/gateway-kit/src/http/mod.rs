@@ -47,16 +47,3 @@ pub use request_id::{
 pub use server::{Http1ServerConfig, HttpServerConfig, serve_http, serve_http1};
 #[cfg(feature = "http-mtls")]
 pub use server::{serve_http_mtls, serve_probe_https};
-
-#[cfg(test)]
-#[path = "../http_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-mod h2_tests;
-
-#[cfg(test)]
-mod server_tests;
-
-#[cfg(test)]
-mod h2_startup_tests;

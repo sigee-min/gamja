@@ -322,8 +322,8 @@ impl Validator<'_> {
                     "stack tables must be user-owned",
                 );
             }
-            let contract =
-                contracts::table::TableSpec::from(NamedTableSpec(name.clone(), table.clone()));
+            let contract = NamedTableSpec(name.clone(), table.clone())
+                .into_contract_in_namespace("stack-validation");
             if let Err(error) = contract.validate() {
                 self.error(&path, SpecErrorKind::InvalidTable, error.to_string());
             }

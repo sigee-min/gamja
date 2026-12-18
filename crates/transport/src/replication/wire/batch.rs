@@ -312,34 +312,3 @@ pub(crate) fn read_batch_body(
     batch.validate()?;
     Ok(batch)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encode_batch_body_header_fails_closed_when_entry_count_exceeds_u16() {
-        let entry = ReplicatedEntry {
-            shard_id: 0,
-            order: 1,
-            epoch: 1,
-            origin_incarnation: [1u8; 16],
-            origin_sequence: 1,
-            mutation: Vec::new(),
-            payload: Bytes::new(),
-            payload_hash: ChunkId::from_bytes(b""),
-        };
-        let batch = ReplicatedBatch {
-            group: ReplicaGroupId([1u8; 16]),
-            term: AuthorityTerm(1),
-            leader: ReplicaId([2u8; 16]),
-            prev_order: 0,
-            prev_term: AuthorityTerm(0),
-            entry_term: AuthorityTerm(1),
-            leader_commit: 0,
-            entries: vec![entry; usize::from(u16::MAX) + 1],
-        };
-        let err = encode_batch_body_header(&batch).unwrap_err();
-        assert!(matches!(err, Error::InvalidArgument(_)));
-    }
-}

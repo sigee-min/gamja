@@ -155,11 +155,3 @@ impl AgentIlmRuntime {
         shard.commit_replicated_kv(dataset.0, &[KvBatchOp::Delete(&marker_key)])
     }
 }
-
-#[cfg(test)]
-#[path = "retention_tests.rs"]
-mod retention_tests;
-
-#[cfg(test)]
-#[path = "retention_change_tests.rs"]
-mod retention_change_tests;

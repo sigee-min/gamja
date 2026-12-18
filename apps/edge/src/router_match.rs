@@ -298,9 +298,6 @@ pub(super) fn is_console_static_asset(path: &str) -> bool {
     path.starts_with("/assets/") || path == "/favicon.ico" || path == "/favicon.svg"
 }
 
-#[cfg(test)]
-thread_local! { pub(super) static DECODED_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-
 pub(super) struct RoutingSignals<'a> {
     pub service: Option<Cow<'a, str>>,
     pub unsigned: bool,
@@ -322,8 +319,6 @@ impl<'a> RoutingSignals<'a> {
         let mut signature = false;
         if let Some(query) = query {
             for (key, value) in model::encoding::parse_urlencoded_pairs(query.as_bytes()) {
-                #[cfg(test)]
-                DECODED_PAIRS.set(DECODED_PAIRS.get() + 1);
                 match key.as_str() {
                     "X-Amz-Algorithm" if value == SIGV4_ALGORITHM => algorithm = true,
                     "X-Amz-Credential" => credential = Some(value),

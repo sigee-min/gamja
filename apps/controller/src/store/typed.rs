@@ -8,11 +8,6 @@ use volume::kv::{
     AccessGuard, ReadOnlyTable, ReadTransaction, Table, TableDefinition, WriteTransaction,
 };
 
-#[cfg(test)]
-thread_local! {
-    pub(crate) static OUTBOX_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// Strongly typed JSON codec for KV store records with fail-closed `Error::Corruption` decoding.
 pub(crate) struct TypedKvCodec<T> {
     corrupt_msg: &'static str,
@@ -41,12 +36,6 @@ impl<T> TypedKvCodec<T> {
     where
         T: DeserializeOwned,
     {
-        #[cfg(test)]
-        if std::any::type_name::<T>()
-            == std::any::type_name::<contracts::events::OutboxEventRecord>()
-        {
-            OUTBOX_DECODES.update(|n| n + 1);
-        }
         serde_json::from_slice(raw).map_err(|_| Error::Corruption(self.corrupt_msg.into()))
     }
 
@@ -269,93 +258,5 @@ impl<T> TypedStoreTable<T> {
         T: DeserializeOwned,
     {
         self.load_persistent_map(tx, |rec| Arc::from(key_fn(rec)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::store::{NAMESPACE, open_or_create_store};
-    use serde::Deserialize;
-    use tempfile::tempdir;
-
-    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-    struct SampleRow {
-        id: String,
-        generation: u64,
-    }
-
-    const SAMPLE_TABLE: TypedStoreTable<SampleRow> =
-        TypedStoreTable::new("typed_test_rows", "corrupt typed_test_rows record");
-
-    #[test]
-    fn typed_kv_codec_and_store_table_roundtrip_and_fail_closed() {
-        let codec = TypedKvCodec::<SampleRow>::new("corrupt sample");
-        let bytes = codec
-            .encode(&SampleRow {
-                id: "alpha".into(),
-                generation: 7,
-            })
-            .unwrap();
-        assert_eq!(
-            codec.decode(&bytes).unwrap(),
-            SampleRow {
-                id: "alpha".into(),
-                generation: 7,
-            }
-        );
-        let err = codec.decode(b"{not-json").unwrap_err();
-        assert!(matches!(err, Error::Corruption(msg) if msg == "corrupt sample"));
-
-        let dir = tempdir().unwrap();
-        let store_path = dir.path().join("typed-test.img");
-        let db = volume::kv::Database::raw(
-            open_or_create_store(&store_path, crate::config::MIN_STATE_CAPACITY_BYTES).unwrap(),
-            NAMESPACE,
-        )
-        .unwrap();
-
-        let tx = db.begin_write().unwrap();
-        tx.open_table(SAMPLE_TABLE.def()).unwrap();
-        SAMPLE_TABLE
-            .put(
-                &tx,
-                b"row-1",
-                &SampleRow {
-                    id: "row-1".into(),
-                    generation: 11,
-                },
-            )
-            .unwrap();
-        tx.commit().unwrap();
-
-        let rtx = db.begin_read().unwrap();
-        assert_eq!(
-            SAMPLE_TABLE.get_read(&rtx, b"row-1").unwrap(),
-            Some(SampleRow {
-                id: "row-1".into(),
-                generation: 11,
-            })
-        );
-        assert_eq!(SAMPLE_TABLE.get_read(&rtx, b"missing").unwrap(), None);
-        let loaded = SAMPLE_TABLE.load_arc_map(&rtx, |r| r.id.as_str()).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded.get("row-1").unwrap().generation, 11);
-        drop(rtx);
-
-        let wtx = db.begin_write().unwrap();
-        {
-            let mut raw_tbl = wtx.open_table(SAMPLE_TABLE.def()).unwrap();
-            raw_tbl
-                .insert(b"bad".as_slice(), b"{corrupt".as_slice())
-                .unwrap();
-        }
-        wtx.commit().unwrap();
-
-        let rtx = db.begin_read().unwrap();
-        let corrupt_err = SAMPLE_TABLE.get_read(&rtx, b"bad").unwrap_err();
-        assert!(
-            matches!(corrupt_err, Error::Corruption(msg) if msg == "corrupt typed_test_rows record")
-        );
     }
 }

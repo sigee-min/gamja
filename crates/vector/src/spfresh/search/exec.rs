@@ -163,29 +163,6 @@ where
     search_spfresh_with_cascade_inner(plan, allow_id, load_list, rerank_fetch, scratch, true)
 }
 
-#[cfg(test)]
-pub(crate) fn search_spfresh_with_cascade_serial<F, L, R>(
-    ctx: SpfreshSearchCtx<'_>,
-    allow_id: F,
-    load_list: L,
-    rerank_fetch: R,
-    scratch: &mut SearchScratch,
-) -> Result<(Vec<SearchHit>, usize, CascadeStats)>
-where
-    F: FnMut(u64) -> bool,
-    L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
-    R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
-{
-    search_spfresh_with_cascade_inner(
-        ctx.plan()?,
-        allow_id,
-        load_list,
-        rerank_fetch,
-        scratch,
-        false,
-    )
-}
-
 pub(super) fn search_spfresh_with_cascade_inner<F, L, R>(
     plan: ProbePlan<'_>,
     mut allow_id: F,

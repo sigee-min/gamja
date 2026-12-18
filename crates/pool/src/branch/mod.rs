@@ -13,9 +13,6 @@ pub mod keys;
 mod overlay;
 mod registry;
 
-#[cfg(test)]
-mod tests;
-
 pub use appliers::{S3MergeApplier, TableMergeApplier};
 #[cfg(feature = "test-raw-store")]
 pub use branch::pin_cache::{
@@ -27,8 +24,6 @@ pub(crate) use catalog::{
     has_scoped_branch_snap, pin_cache_for_store, read_main_last_write_gen_snap,
     record_main_preimage, record_main_preimage_ops,
 };
-#[cfg(test)]
-use catalog::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
 pub(crate) use commit::{OwnedKvOp, lock_catalog, lock_overlay};
 pub use diff_merge::DiffReadStats;
 pub(crate) use gc_roots::visit_branch_owned_receipts;

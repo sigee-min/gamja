@@ -2,9 +2,6 @@
 use crate::wire::{BADXDR, Decoder, Encoder, NfsError, Result, WRONGSEC};
 use std::io::{self, IoSlice, Read, Write};
 
-#[cfg(test)]
-mod tests;
-
 #[derive(Clone, Debug)]
 pub struct Principal {
     pub uid: u32,

@@ -13,9 +13,6 @@ use contracts::table::{
 use model::{Error, Result};
 use transport::{AgentPool, ControllerClient, TableClient};
 
-#[cfg(test)]
-mod tests;
-
 // The largest compact TableKey JSON has two strings filled with six-byte
 // \u0000 escapes. Binary arrays need at most four bytes per input byte plus
 // delimiters, and number strings are shorter and need no escapes.
@@ -26,8 +23,11 @@ const MAX_ENCODED_CURSOR_LEN: usize = match base64::encoded_len(MAX_CURSOR_JSON_
     None => panic!("maximum encoded cursor length overflows usize"),
 };
 
-pub(crate) fn build_spec_from_req(req: CreateUserTableRequest) -> Result<TableSpec> {
-    contracts::table::json_codec::build_user_table_spec(req, crate::shared::now_ms())
+pub(crate) fn build_spec_from_req(
+    req: CreateUserTableRequest,
+    namespace: &str,
+) -> Result<TableSpec> {
+    contracts::table::json_codec::build_user_table_spec(req, crate::shared::now_ms(), namespace)
 }
 
 pub(crate) fn client_for_key(

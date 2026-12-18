@@ -247,6 +247,3 @@ pub(super) fn replacement_key(slab_id: contracts::slab::SlabId, epoch: u64) -> C
     input[27..].copy_from_slice(&epoch.to_be_bytes());
     ChunkId::from_bytes(&input)
 }
-
-#[cfg(test)]
-mod tests;

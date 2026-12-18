@@ -462,45 +462,6 @@ pub(super) fn load_with_rev(
     resp.item.as_ref().map(decode_item).transpose()
 }
 
-#[cfg(test)]
-pub(super) fn load_by_token(
-    tables: &PlatformTableClient,
-    scope_key: &str,
-    token_id: &str,
-) -> Result<Option<(String, Record, ChunkId)>> {
-    let tid = table_id(tables)?;
-    let resp = tables.tables().query(&QueryReq {
-        table_id: tid,
-        index_name: Some("by_token".to_owned()),
-        key_condition: KeyCondition {
-            expression: "token_id = :t".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(
-                ":t".to_owned(),
-                AttributeValue::S(token_id.to_owned()),
-            )]),
-        },
-        filter: None,
-        projection_expr: None,
-        expr_attr_names: BTreeMap::new(),
-        consistent_read: false,
-        scan_index_forward: true,
-        limit: 4,
-        exclusive_start_key: None,
-    })?;
-    for item in &resp.items {
-        if item.get("scope_key") != Some(&AttributeValue::S(scope_key.to_owned())) {
-            continue;
-        }
-        let Some(AttributeValue::S(sk)) = item.get("path_token") else {
-            continue;
-        };
-        let (rec, rev) = decode_item(item)?;
-        return Ok(Some((sk.clone(), rec, rev)));
-    }
-    Ok(None)
-}
-
 pub(super) fn prune_expired(
     tables: &PlatformTableClient,
     tid: TableId,
@@ -537,28 +498,5 @@ impl Locks {
             return Err(Error::InvalidArgument("invalid DAV lock token".into()));
         }
         Ok(id.to_owned())
-    }
-
-    #[cfg(test)]
-    pub(super) fn key(&self, token: &str) -> Result<String> {
-        let id = self.token_id(token)?;
-        Ok(format!("{}{id}", self.prefix()))
-    }
-
-    #[cfg(test)]
-    pub(super) async fn scan(&self) -> Result<Vec<Record>> {
-        let state = self.scope.state().clone();
-        let scope_key = self.scope_key.to_string();
-        self.scope
-            .state()
-            .work(move || {
-                let tid = table_id(&state.tables)?;
-                let scanned = query_scope_locks(&state.tables, tid, &scope_key)?;
-                if !scanned.expired.is_empty() {
-                    let _ = prune_expired(&state.tables, tid, &scope_key, &scanned.expired);
-                }
-                Ok(scanned.active.into_iter().map(|(_, rec, _)| rec).collect())
-            })
-            .await
     }
 }

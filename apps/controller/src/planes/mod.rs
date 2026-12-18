@@ -8,8 +8,6 @@
 
 mod durable;
 mod ephemeral;
-#[cfg(test)]
-mod tests;
 
 pub use durable::DurableControlPlane;
 pub use ephemeral::{

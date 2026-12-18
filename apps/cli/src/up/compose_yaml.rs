@@ -6,8 +6,6 @@ use super::{
     runner::BOOTSTRAP_OWNER_LABEL,
     spec::{DEFAULT_PROJECT_NAME, OptionalService, StackProfile},
 };
-#[cfg(test)]
-use super::{spec::ServiceSpec, state::EnvFile};
 use contracts::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
 use std::{
@@ -32,44 +30,6 @@ pub fn resolve_service_token_env_keys(
         });
     }
     Ok(keys)
-}
-
-/// Resolve each workload's effective `GAMJA_NODE_ID` directly from the active Compose YAML files
-/// evaluated against the Compose-compatible resolved `<state-dir>/.env` values (SSOT), validating
-/// every node ID before any state or Docker mutation.
-#[cfg(test)]
-pub fn resolve_service_node_ids(
-    compose_dir: &Path,
-    profile: StackProfile,
-    workloads: &[ServiceSpec],
-    env_file: &EnvFile,
-) -> Result<BTreeMap<String, String>> {
-    let resolved_env = env_file.resolve_all()?;
-    let mut raw_exprs = BTreeMap::new();
-    for file in profile.compose_files() {
-        let raw = model::fs::read_text(&compose_dir.join(file), MAX_CONFIG_BYTES)?;
-        extract_compose_service_env(&raw, "GAMJA_NODE_ID:", &mut |svc, val| {
-            raw_exprs.insert(svc.to_owned(), val.to_owned());
-        });
-    }
-    let mut resolved = BTreeMap::new();
-    for svc in workloads {
-        let node_id = match raw_exprs.get(svc.service) {
-            Some(expr) => eval_compose_env_expr(expr, &resolved_env),
-            None => svc.node_id.to_owned(),
-        };
-        pki::validate_node_id(&node_id).map_err(|_| {
-            Error::InvalidArgument(
-                format!(
-                    "invalid effective GAMJA_NODE_ID `{node_id}` for service `{}`",
-                    svc.service
-                )
-                .into(),
-            )
-        })?;
-        resolved.insert(svc.service.to_owned(), node_id);
-    }
-    Ok(resolved)
 }
 
 /// Render a Compose override YAML file that binds every service container and named volume
@@ -317,12 +277,6 @@ fn extract_compose_service_env(yaml: &str, env_prefix: &str, on_match: &mut dyn 
             on_match(svc, rest.trim());
         }
     }
-}
-
-#[cfg(test)]
-fn eval_compose_env_expr(expr: &str, resolved_env: &BTreeMap<String, String>) -> String {
-    let unquoted = strip_matching_quotes(expr.trim());
-    super::state::interpolate_env_str(unquoted, resolved_env)
 }
 
 fn strip_matching_quotes(s: &str) -> &str {

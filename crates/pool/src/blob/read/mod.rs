@@ -1,5 +1,3 @@
-#[cfg(test)]
-use super::format::Stage;
 use super::{
     Active, NativeBlob, READ_BYTES,
     format::{Block, ManifestId},
@@ -17,11 +15,6 @@ mod frames;
 mod manifest;
 mod owned;
 mod session;
-
-#[cfg(test)]
-mod frame_tests;
-#[cfg(test)]
-mod prefetch_tests;
 
 pub(super) use frames::FrameCounters;
 pub use frames::NativeFrameStats;

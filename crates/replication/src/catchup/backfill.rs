@@ -212,10 +212,6 @@ pub(super) fn fetch_slice(
             }
             Err(err) => return Err(err),
         };
-        #[cfg(test)]
-        for e in &batch.entries {
-            crate::election_tests::count_overlap(e.payload.len(), 0);
-        }
         if !slice_overlapping_batch(&mut batch, after_order) {
             continue;
         }

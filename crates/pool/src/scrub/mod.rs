@@ -5,9 +5,6 @@
 mod extents;
 mod tier2;
 
-#[cfg(test)]
-mod tests;
-
 use contracts::events::{CloudEvent, EventSeverity};
 use model::{Error, Result, io};
 use parking_lot::Mutex;

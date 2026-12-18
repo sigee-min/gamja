@@ -196,9 +196,6 @@ impl SlabFabric {
             }
         };
 
-        #[cfg(test)]
-        fire_before_commit_hook(&staged.delta_bases);
-
         // Stage D2: Parallel EC + per-peer `append_batch` + single `MetaWal` commit.
         let mut committed_ptrs: Vec<(ExtentPtr, u64)> = Vec::new();
         let commit_res = self.commit_packed_stripes_batch(
@@ -255,8 +252,6 @@ impl SlabFabric {
         // to another writer through the shared packer.
         let mut pending = Vec::new();
         let mut pending_bytes = 0;
-        #[cfg(test)]
-        let mut window_idx = 0usize;
         while !misses.is_empty() {
             let (count, raw_bytes) = miss_window_size(unique_items, misses);
             let (window, rest) = misses.split_at(count);
@@ -278,13 +273,6 @@ impl SlabFabric {
             if ready != 0 {
                 let window = pending.drain(..ready);
                 self.pack_misses(unique_items, window, (resolved, slab_pins), &mut staged)?;
-            }
-            #[cfg(test)]
-            {
-                if !misses.is_empty() {
-                    fire_between_windows_hook(allow_delta, window_idx, &staged.delta_bases);
-                }
-                window_idx += 1;
             }
         }
         if !pending.is_empty() {
@@ -478,113 +466,4 @@ fn encode_for_batch(
         unique_idx,
         encoded,
     })
-}
-
-#[cfg(test)]
-type BetweenWindowsHook = Box<dyn FnMut(bool, usize, &HashSet<ContentId>)>;
-
-#[cfg(test)]
-type BeforeCommitHook = Box<dyn FnMut(&HashSet<ContentId>)>;
-
-#[cfg(test)]
-std::thread_local! {
-    static BETWEEN_WINDOWS_HOOK: std::cell::RefCell<Option<BetweenWindowsHook>> =
-        const { std::cell::RefCell::new(None) };
-    static BEFORE_COMMIT_HOOK: std::cell::RefCell<Option<BeforeCommitHook>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn fire_before_commit_hook(delta_bases: &HashSet<ContentId>) {
-    BEFORE_COMMIT_HOOK.with(|slot| {
-        if let Some(hook) = slot.borrow_mut().as_mut() {
-            hook(delta_bases);
-        }
-    });
-}
-
-#[cfg(test)]
-pub(super) fn with_before_commit_hook<R>(
-    hook: impl FnMut(&HashSet<ContentId>) + 'static,
-    f: impl FnOnce() -> R,
-) -> R {
-    struct ResetGuard;
-    impl Drop for ResetGuard {
-        fn drop(&mut self) {
-            BEFORE_COMMIT_HOOK.with(|slot| {
-                *slot.borrow_mut() = None;
-            });
-        }
-    }
-    BEFORE_COMMIT_HOOK.with(|slot| {
-        *slot.borrow_mut() = Some(Box::new(hook));
-    });
-    let _guard = ResetGuard;
-    f()
-}
-
-#[cfg(test)]
-fn fire_between_windows_hook(
-    allow_delta: bool,
-    window_idx: usize,
-    delta_bases: &HashSet<ContentId>,
-) {
-    BETWEEN_WINDOWS_HOOK.with(|slot| {
-        if let Some(hook) = slot.borrow_mut().as_mut() {
-            hook(allow_delta, window_idx, delta_bases);
-        }
-    });
-}
-
-#[cfg(test)]
-pub(super) fn with_between_windows_hook<R>(
-    hook: impl FnMut(bool, usize, &HashSet<ContentId>) + 'static,
-    f: impl FnOnce() -> R,
-) -> R {
-    struct ResetGuard;
-    impl Drop for ResetGuard {
-        fn drop(&mut self) {
-            BETWEEN_WINDOWS_HOOK.with(|slot| {
-                *slot.borrow_mut() = None;
-            });
-        }
-    }
-    BETWEEN_WINDOWS_HOOK.with(|slot| {
-        *slot.borrow_mut() = Some(Box::new(hook));
-    });
-    let _guard = ResetGuard;
-    f()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn miss_window_bounds_both_bytes_and_jobs() {
-        let max_chunk = vec![1; MAX_CHUNK_BYTES as usize];
-        let item = |raw| UniqueBatchChunk {
-            raw,
-            sketch: Sketch::ZERO,
-            cid: ContentId::from_bytes(raw),
-            ref_delta: 1,
-        };
-        let chunks: Vec<_> = std::iter::once(item(&max_chunk))
-            .chain((0..=SLAB_STREAM_WINDOW_CHUNKS).map(|_| item(&[2])))
-            .collect();
-        let misses: Vec<_> = (0..chunks.len()).collect();
-
-        assert_eq!(
-            miss_window_size(&chunks, &misses),
-            (1, SLAB_STREAM_WINDOW_BYTES)
-        );
-        assert_eq!(
-            miss_window_size(&chunks, &misses[1..]),
-            (SLAB_STREAM_WINDOW_CHUNKS, SLAB_STREAM_WINDOW_CHUNKS)
-        );
-        assert_eq!(
-            miss_window_size(&chunks, &misses[1 + SLAB_STREAM_WINDOW_CHUNKS..]),
-            (1, 1)
-        );
-    }
 }

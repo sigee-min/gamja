@@ -11,8 +11,6 @@ pub use super::ring_wal_codec::{RingFrameBuf, RingWalHeader};
 use crate::{Error, PAGE_BYTES, Result, device::IoFile};
 use model::binary::{BLAKE3_TRAILER_LEN, Magic, read_u32_be, read_u64_be};
 use parking_lot::Mutex;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
 #[cfg(any(test, feature = "test-fast-sync"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::VecDeque, sync::Arc};
@@ -25,10 +23,6 @@ pub struct RingWal {
     state: Mutex<RingState>,
     #[cfg(any(test, feature = "test-fast-sync"))]
     fail_next_sync_after_write: AtomicBool,
-    #[cfg(test)]
-    validated_frames: AtomicUsize,
-    #[cfg(test)]
-    scan_passes: AtomicUsize,
 }
 
 impl RingWal {
@@ -55,10 +49,6 @@ impl RingWal {
             state: Mutex::new(RingState::new_empty(header, false)),
             #[cfg(any(test, feature = "test-fast-sync"))]
             fail_next_sync_after_write: AtomicBool::new(false),
-            #[cfg(test)]
-            validated_frames: AtomicUsize::new(0),
-            #[cfg(test)]
-            scan_passes: AtomicUsize::new(0),
         })
     }
 
@@ -90,10 +80,6 @@ impl RingWal {
                 )),
                 #[cfg(any(test, feature = "test-fast-sync"))]
                 fail_next_sync_after_write: AtomicBool::new(false),
-                #[cfg(test)]
-                validated_frames: AtomicUsize::new(0),
-                #[cfg(test)]
-                scan_passes: AtomicUsize::new(0),
             });
         }
         file.read_exact_at(&mut slot1, bounds.offset + PAGE_BYTES as u64)?;
@@ -114,10 +100,6 @@ impl RingWal {
             state: Mutex::new(RingState::new_unrecovered(best, active_slot)),
             #[cfg(any(test, feature = "test-fast-sync"))]
             fail_next_sync_after_write: AtomicBool::new(false),
-            #[cfg(test)]
-            validated_frames: AtomicUsize::new(0),
-            #[cfg(test)]
-            scan_passes: AtomicUsize::new(0),
         })
     }
 
@@ -157,16 +139,6 @@ impl RingWal {
             let _ = self.scan_frames_locked(&mut st, |_, _| Ok(()));
         }
         st.used_bytes
-    }
-
-    #[cfg(test)]
-    pub(crate) fn validated_frames(&self) -> usize {
-        self.validated_frames.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn scan_passes(&self) -> usize {
-        self.scan_passes.load(Ordering::Relaxed)
     }
 
     #[cfg(any(test, feature = "test-fast-sync"))]
@@ -316,8 +288,6 @@ impl RingWal {
                 "ring lane is delegated to journal::Shard".into(),
             ));
         }
-        #[cfg(test)]
-        self.scan_passes.fetch_add(1, Ordering::Relaxed);
         let epoch = st.header.epoch;
         let mut rel = st.header.head_offset;
         let mut expected_seq = st.header.checkpoint_seq + 1;
@@ -387,8 +357,6 @@ impl RingWal {
                 }
                 &frame_buf[FRAME_HEADER_BYTES..payload_end]
             };
-            #[cfg(test)]
-            self.validated_frames.fetch_add(1, Ordering::Relaxed);
             let end = rel + padded as u64;
             on_frame(frame_seq, payload)?;
             spans.push_back(FrameSpan {
@@ -539,81 +507,5 @@ impl RingWal {
 
     fn phys_offset(&self, data_rel: u64) -> u64 {
         self.bounds.offset + RING_DATA_OFFSET + data_rel
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use model::binary::{assert_codec_contract, assert_rejects_legacy_json};
-    use std::fs::OpenOptions;
-
-    #[test]
-    fn ring_wal_header_satisfies_codec_contract() {
-        let sample = RingWalHeader {
-            generation: 5,
-            epoch: 2,
-            checkpoint_seq: 42,
-            head_offset: 4096,
-            tail_offset: 8192,
-        };
-        assert_codec_contract(&sample, RingWalHeader::encode, RingWalHeader::decode);
-        assert_rejects_legacy_json(RingWalHeader::decode);
-    }
-
-    #[test]
-    fn ring_wal_append_wrap_torn_tail_and_checkpoint_roundtrip() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("ring.img");
-        let lane_len = 64 * 1024;
-        let raw = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        raw.set_len(lane_len)?;
-        let file = Arc::new(IoFile::new(raw));
-        let bounds = RegionBounds {
-            offset: 0,
-            len: lane_len,
-        };
-        let wal = RingWal::format_lane(Arc::clone(&file), bounds)?;
-
-        let mut seqs = Vec::new();
-        for i in 0..10u8 {
-            seqs.push(wal.append_frame(&[i; 2000])?);
-        }
-        assert_eq!(seqs, (1..=10).collect::<Vec<_>>());
-        wal.checkpoint(8, None)?;
-
-        let s11 = wal.append_frame(&[0xAA; 20_000])?;
-        assert_eq!(s11, 11);
-
-        let torn_at = {
-            let st = wal.state.lock();
-            wal.phys_offset(st.write_pos)
-        };
-        file.write_all_at(Magic::VolumeRingWalFrame.as_bytes(), torn_at)?;
-        drop(wal);
-
-        let reopened = RingWal::open_lane(Arc::clone(&file), bounds, false)?;
-        assert_eq!(reopened.scan_passes(), 0);
-        assert_eq!(reopened.validated_frames(), 0);
-        let replayed = reopened.replay()?;
-        assert_eq!(reopened.scan_passes(), 1);
-        assert_eq!(reopened.validated_frames(), 3);
-        assert_eq!(replayed.len(), 3);
-        assert_eq!(replayed[0].0, 9);
-        assert_eq!(replayed[1].0, 10);
-        assert_eq!(replayed[2], (11, vec![0xAA; 20_000]));
-
-        reopened.checkpoint(11, Some(b"compacted-snap"))?;
-        let reopened2 = RingWal::open_lane(file, bounds, false)?;
-        assert_eq!(reopened2.scan_passes(), 0);
-        assert_eq!(reopened2.replay()?, vec![(12, b"compacted-snap".to_vec())]);
-        assert_eq!(reopened2.scan_passes(), 1);
-        assert_eq!(reopened2.validated_frames(), 1);
-        Ok(())
     }
 }

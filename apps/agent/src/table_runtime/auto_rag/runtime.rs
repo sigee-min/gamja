@@ -255,11 +255,6 @@ impl AutoRagRuntime {
         self.policy_epoch.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
-    pub(super) fn policy_gate(&self) -> &Arc<RwLock<u64>> {
-        &self.policy_gate
-    }
-
     pub fn attach_tokio_handle(&self, handle: tokio::runtime::Handle) {
         self.tokio_handle.store(Some(Arc::new(handle)));
     }
@@ -425,8 +420,13 @@ impl AutoRagRuntime {
     }
 
     /// Ensure `policy.target_table` exists in `TableEngine` with `table_id`.
-    pub fn ensure_table(&self, table_id: TableId, policy: &AutoRagPolicy) -> Result<TableSchema> {
-        let schema = ensure_rag_table(&self.engine, table_id, policy)?;
+    pub fn ensure_table(
+        &self,
+        table_id: TableId,
+        policy: &AutoRagPolicy,
+        owner_namespace: &str,
+    ) -> Result<TableSchema> {
+        let schema = ensure_rag_table(&self.engine, table_id, policy, owner_namespace)?;
         Ok((*schema).clone())
     }
 

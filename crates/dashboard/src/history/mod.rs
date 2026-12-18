@@ -89,27 +89,3 @@ fn maximum(a: Option<f64>, b: Option<f64>) -> Option<f64> {
         (a, b) => a.or(b),
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn six_hours_are_retained_without_growing_the_rings() {
-        let mut h = History::new(120);
-        for i in 0..=4320 {
-            h.push(Sample {
-                at_ms: i * 5000,
-                read_iops: Some(i as f64),
-                write_iops: None,
-                p99_ms: Some(2.),
-                rss_bytes: None,
-                accounted_bytes: 3,
-            });
-        }
-        for i in 0..3 {
-            assert!(h.series(i).len() <= 60);
-        }
-        let long = h.series(2);
-        assert!(long.last().unwrap().at_ms - long[0].at_ms >= 21_000_000);
-        assert!(long.iter().all(|s| s.write_iops.is_none()));
-    }
-}

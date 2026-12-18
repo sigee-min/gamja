@@ -175,7 +175,7 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         rag_rpc.handle(AutoRagRpcReq::UpsertPolicy(policy_v1.clone()))?;
 
         // 2. Now create `kb_chunks` with a TableId hashed onto a NON-authority shard (shard != 0)!
-        let target_spec = default_rag_table_schema(TableId(2000), &policy_v1)?.into();
+        let target_spec = default_rag_table_schema(TableId(2000), &policy_v1, "root")?.into();
         target_tid = create_on_non_primary_shard(&router, &table_router, &target_spec)?;
         assert_eq!(
             table_router
@@ -472,7 +472,7 @@ fn autorag_metadata_authority_pinned_to_primary_shard_fails_closed_on_fence_and_
 
         // Persist canonical policy on Shard 0 and place target table on a non-primary shard.
         rag_rpc.handle(AutoRagRpcReq::UpsertPolicy(policy_v1.clone()))?;
-        let target_spec = default_rag_table_schema(TableId(2000), &policy_v1)?.into();
+        let target_spec = default_rag_table_schema(TableId(2000), &policy_v1, "root")?.into();
         target_tid = create_on_non_primary_shard(&router, &table_router, &target_spec)?;
         let target_shard_id = router
             .shard_for_key_healthy(&target_tid.0.to_be_bytes())?
@@ -941,7 +941,7 @@ mod durability {
         if let Some(root) = std::env::var_os(CHILD) {
             let pair = K4ReplicatedAgentPair::start_in(root.as_ref(), "rag-source", 87, 1, false)?;
             let router = pair.primary().table_router().unwrap();
-            let spec = default_rag_table_schema(TableId(2000), &policy)?.into();
+            let spec = default_rag_table_schema(TableId(2000), &policy, "root")?.into();
             let id =
                 create_on_non_primary_shard(&pair.primary().microstore_router(), &router, &spec)?;
             let rt = router.metadata_authority_engine()?;
@@ -1199,7 +1199,7 @@ mod durability {
         if let Some(root) = std::env::var_os(CHILD) {
             let pair = K4ReplicatedAgentPair::start_in(root.as_ref(), "rag", 86, 1, false)?;
             let router = pair.primary().table_router().unwrap();
-            let spec = default_rag_table_schema(TableId(2000), &policy)?.into();
+            let spec = default_rag_table_schema(TableId(2000), &policy, "root")?.into();
             let id =
                 create_on_non_primary_shard(&pair.primary().microstore_router(), &router, &spec)?;
             let w = worker(&router, id)?;
@@ -1314,4 +1314,87 @@ mod durability {
         assert_drained(&pair, id)?;
         pair.shutdown()
     }
+}
+
+#[test]
+fn cold_local_name_lookup_propagates_generation_decode_failure_without_caching() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (router, writer_router, _) = open_k4_router(dir.path())?;
+    let spec = TableSpec {
+        name: "gen_read_failure_table".into(),
+        ownership: contracts::table::TableOwnership::user("root"),
+        key_schema: contracts::table::KeySchema {
+            partition_key: contracts::table::KeyAttribute {
+                name: "pk".into(),
+                kind: contracts::table::AttributeType::String,
+            },
+            sort_key: None,
+        },
+        lsis: Vec::new(),
+        gsis: Vec::new(),
+        vector_indexes: Vec::new(),
+        sparse_indexes: Vec::new(),
+        payload_indexes: Vec::new(),
+        multi_vector_indexes: Vec::new(),
+        ttl: None,
+        throughput: contracts::table::ProvisionedThroughput::default(),
+        created_at_ms: 1_700_000_000_000,
+        incarnation: 0,
+        stream_specification: None,
+    };
+    let schema = writer_router.create_table(&spec)?;
+    let name = TableName::parse(&schema.name)?;
+
+    let fabric = Arc::new(replication::slab::SlabFabric::open_embedded_image(
+        dir.path().join("cold-slabs.img"),
+        volume::block_container::MIN_CONTAINER_CAPACITY,
+        None,
+    )?);
+    let cold_router = MicroStoreTableRouter::new(
+        Arc::clone(&router),
+        TableRuntimeConfig::default(),
+        fabric as Arc<dyn SlabPort>,
+        None,
+    );
+
+    // Keep the schema readable while injecting a malformed generation record.
+    let shard = router.shard_for_key_healthy(&schema.id.0.to_be_bytes())?;
+    let store = shard.engine_composition_store().0;
+    let mut suffix = Vec::with_capacity(26);
+    suffix.extend_from_slice(b"table_generations/");
+    suffix.extend_from_slice(&schema.id.get().to_be_bytes());
+    let gen_key = table::keys::global_meta_key(&suffix)?;
+    {
+        let mut tx = store.begin_write()?;
+        tx.put(&gen_key, b"corrupt-generation")?;
+        tx.commit()?;
+    }
+
+    assert_eq!(cold_router.get_table_schema(schema.id)?, schema);
+    assert!(matches!(
+        cold_router.get_table_schema_by_name(&name),
+        Err(Error::Corruption(_))
+    ));
+    // Repeating the lookup while still corrupted must still fail; a cached name_index entry
+    // would skip generation ranking and return Ok(schema).
+    assert!(matches!(
+        cold_router.get_table_schema_by_name(&name),
+        Err(Error::Corruption(_))
+    ));
+
+    // Repair the generation record and repeat on the same router without clearing the cache.
+    let valid_gen = contracts::table::TableGeneration {
+        n: 1,
+        provider_fingerprint: "repaired".into(),
+        activated_at_ms: Some(1_700_000_000_000),
+    }
+    .encode()?;
+    {
+        let mut tx = store.begin_write()?;
+        tx.put(&gen_key, &valid_gen)?;
+        tx.commit()?;
+    }
+
+    assert_eq!(cold_router.get_table_schema_by_name(&name)?, schema);
+    Ok(())
 }

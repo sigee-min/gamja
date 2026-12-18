@@ -50,7 +50,7 @@ fn table_schema_with_gsi_and_vec(id: u64, name: &str) -> TableSchema {
         r#"{{
             "id": {id},
             "name": "{name}",
-            "ownership": "User",
+            "ownership": {{ "User": {{ "namespace": "root" }} }},
             "key_schema": {{
                 "partition_key": {{"name": "pk", "kind": "String"}},
                 "sort_key": {{"name": "sk", "kind": "Number"}}
@@ -1419,7 +1419,7 @@ fn delta_reads(rows: i64) -> Result<()> {
             r#"{{
                 "id": {},
                 "name": "scale_tbl",
-                "ownership": "User",
+                "ownership": {{ "User": {{ "namespace": "root" }} }},
                 "key_schema": {{
                     "partition_key": {{"name": "pk", "kind": "String"}},
                     "sort_key": null

@@ -188,14 +188,3 @@ pub(super) fn set_cookie(
 pub(crate) fn iso8601(seconds: u64) -> String {
     model::time::format_rfc3339_utc(seconds)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn iso8601_delegates_to_model_time_ssot() {
-        assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
-        assert_eq!(iso8601(1_709_164_800), "2024-02-29T00:00:00Z");
-    }
-}

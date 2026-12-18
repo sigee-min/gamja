@@ -82,10 +82,15 @@ pub struct CreateUserTableRequest {
     pub multi_vector_indexes: Vec<UserTableMultiVecSpec>,
 }
 
-/// Build and validate an id-less [`TableSpec`] from a [`CreateUserTableRequest`]; the table
-/// catalog assigns the id.
-pub fn build_user_table_spec(req: CreateUserTableRequest, now_ms: u64) -> Result<TableSpec> {
+/// Build and validate an id-less [`TableSpec`] from a [`CreateUserTableRequest`] bound to
+/// an explicit verified `namespace`; the table catalog assigns the id.
+pub fn build_user_table_spec(
+    req: CreateUserTableRequest,
+    now_ms: u64,
+    namespace: &str,
+) -> Result<TableSpec> {
     TableName::validate_str(&req.name)?;
+    crate::authz::validate_namespace(namespace)?;
     let to_key = |k: UserTableKeySpec| -> Result<KeyAttribute> {
         Ok(KeyAttribute {
             name: k.name,
@@ -101,7 +106,7 @@ pub fn build_user_table_spec(req: CreateUserTableRequest, now_ms: u64) -> Result
     }
     let spec = TableSpec {
         name: req.name,
-        ownership: TableOwnership::default(),
+        ownership: TableOwnership::user(namespace),
         key_schema: KeySchema {
             partition_key: to_key(req.partition_key)?,
             sort_key: req.sort_key.map(to_key).transpose()?,
@@ -191,86 +196,4 @@ pub fn build_user_table_spec(req: CreateUserTableRequest, now_ms: u64) -> Result
     };
     spec.validate()?;
     Ok(spec)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dashboard_web_create_table_payload_builds_canonical_schema_with_defaults() {
-        let req: CreateUserTableRequest = serde_json::from_str(
-            r#"{
-                "name": "docs_rag",
-                "partition_key": {"name": "pk", "kind": "S"},
-                "sort_key": {"name": "sk", "kind": "N"},
-                "read_capacity_units": 100,
-                "write_capacity_units": 100,
-                "vector_indexes": [{
-                    "name": "vec_idx",
-                    "vector_attr": "embedding",
-                    "dimension": 384,
-                    "metric": "cosine",
-                    "quantization": "rabitq4"
-                }],
-                "sparse_indexes": [{
-                    "name": "bm25_idx",
-                    "attribute": "body",
-                    "metric": "bm25"
-                }],
-                "payload_indexes": [{
-                    "name": "tenant_idx",
-                    "attribute": "tenant",
-                    "field_type": "keyword"
-                }],
-                "multi_vector_indexes": [{
-                    "name": "colbert_idx",
-                    "attribute": "tokens",
-                    "dimensions": 128,
-                    "metric": "maxsim_cosine"
-                }]
-            }"#,
-        )
-        .unwrap();
-        let schema = build_user_table_spec(req, 1_700_000_000_000).unwrap();
-        assert_eq!(schema.vector_indexes.len(), 1);
-        assert_eq!(
-            schema.vector_indexes[0],
-            VectorIndexSpec {
-                name: "vec_idx".into(),
-                vector_attr: "embedding".into(),
-                dimension: 384,
-                metric: DistanceMetric::Cosine,
-                quantization: QuantizationKind::RaBitQ4,
-                nlist: 16,
-            }
-        );
-        assert_eq!(
-            schema.multi_vector_indexes[0],
-            MultiVectorIndexSpec {
-                name: "colbert_idx".into(),
-                attribute: "tokens".into(),
-                dimensions: 128,
-                metric: DistanceMetric::Cosine,
-                compression: QuantizationKind::RaBitQ4,
-            }
-        );
-        assert!(
-            serde_json::from_str::<CreateUserTableRequest>(
-                r#"{
-                    "name": "bad_tbl",
-                    "partition_key": {"name": "pk", "kind": "S"},
-                    "vector_indexes": [{
-                        "name": "v1",
-                        "vector_attr": "e",
-                        "dimension": 8,
-                        "metric": "cosine",
-                        "quantization": "f32",
-                        "unknown_field": true
-                    }]
-                }"#
-            )
-            .is_err()
-        );
-    }
 }

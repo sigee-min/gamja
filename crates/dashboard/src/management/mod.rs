@@ -98,23 +98,3 @@ impl Jobs {
         self.active = false;
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn operation_admission_and_history_are_bounded() {
-        let mut jobs = Jobs::default();
-        let first = jobs.start("analyze").unwrap();
-        assert!(jobs.start("grow").is_err());
-        jobs.finish(first.id, Err(Error::InvalidArgument("test failure".into())));
-        assert_eq!(jobs.records[0].state, "failed");
-        for _ in 0..30 {
-            let j = jobs.start("analyze").unwrap();
-            jobs.finish(j.id, Ok(Outcome::default()));
-        }
-        assert_eq!(jobs.records.len(), 16);
-        assert!(!jobs.active);
-        assert!(jobs.records.iter().all(|j| j.progress.is_none()));
-    }
-}

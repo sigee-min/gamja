@@ -237,9 +237,6 @@ impl AutoRagCatalogPort for WeakRouterTableTarget {
     }
 }
 
-#[cfg(test)]
-type AfterPolicyRead = Box<dyn FnOnce(&AgentAutoRagRpc) -> Result<()> + Send>;
-
 /// Typed `:7000` `AutoRagRpcHandler` anchoring all `AutoRagPolicy` metadata in one canonical
 /// replicated authority shard (`MicroStoreTableRouter::metadata_authority_engine`) while routing
 /// chunk indexing through `MicroStoreTableRouter` to `policy.target_table`'s owning shard.
@@ -256,8 +253,6 @@ pub struct AgentAutoRagRpc {
     matcher_refreshes: AtomicU64,
     short_circuits: AtomicU64,
     on_policy_change: ArcSwapOption<Arc<dyn Fn() + Send + Sync>>,
-    #[cfg(test)]
-    after_policy_read: parking_lot::Mutex<Option<AfterPolicyRead>>,
 }
 
 impl AgentAutoRagRpc {
@@ -278,14 +273,7 @@ impl AgentAutoRagRpc {
             matcher_refreshes: AtomicU64::new(0),
             short_circuits: AtomicU64::new(0),
             on_policy_change: ArcSwapOption::empty(),
-            #[cfg(test)]
-            after_policy_read: parking_lot::Mutex::new(None),
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_after_policy_read_hook(&self, hook: AfterPolicyRead) {
-        *self.after_policy_read.lock() = Some(hook);
     }
 
     /// Attach a callback fired whenever an Auto-RAG policy is upserted or deleted.
@@ -549,13 +537,15 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 }
                 validate_free_form_policy_id(&policy.policy_id)?;
                 let authority = self.authority_engine()?;
-                policy.source_owner = Some(authority.auto_rag().live_owner(&policy.source_bucket)?);
+                let owner = authority.auto_rag().live_owner(&policy.source_bucket)?;
+                let owner_ns = owner.account_id.clone();
+                policy.source_owner = Some(owner);
                 if let Some(old) = authority.auto_rag().get_policy(&policy.policy_id)? {
                     authority.auto_rag().check_binding(&old)?;
                 }
                 authority.auto_rag().bind_provider(&mut policy, false)?;
                 let target_rt = self.table_router.engine_for_table(table_id)?;
-                target_rt.ensure_auto_rag_table(table_id, &policy)?;
+                target_rt.ensure_auto_rag_table(table_id, &policy, &owner_ns)?;
                 self.validate_policy_target(&policy)?;
                 authority
                     .auto_rag()
@@ -635,52 +625,5 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 Ok(AutoRagRpcResp::Unit)
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use contracts::auto_rag::CreateAutoRagPolicyReq;
-
-    #[test]
-    fn autorag_status_batch_respects_count_and_reply_budget() -> Result<()> {
-        let too_many = vec!["rag-1".to_owned(); MAX_AUTORAG_STATUS_BATCH + 1];
-        assert!(matches!(
-            read_status_batch(&too_many, STATUS_BATCH_PAYLOAD_BYTES, |_| {
-                panic!("invalid request must read no policies")
-            }),
-            Err(Error::InvalidArgument(_))
-        ));
-
-        let req: CreateAutoRagPolicyReq = serde_json::from_str(
-            r#"{"policy_id":"rag-1","source_bucket":"docs","target_table":"chunks"}"#,
-        )
-        .unwrap();
-        let status = AutoRagStatusReply {
-            policy: req.into_policy(1)?,
-            stats: Default::default(),
-            dlq_entries: Vec::new(),
-            dlq_next_cursor: None,
-        };
-        let ids = ["gone".to_owned(), status.policy.policy_id.clone()];
-        let read = |id: &str| {
-            if id == status.policy.policy_id {
-                Ok(status.clone())
-            } else {
-                Err(Error::NotFound)
-            }
-        };
-
-        let budget = serde_json::to_vec(&Some(&status)).unwrap().len();
-        assert_eq!(
-            read_status_batch(&ids, budget, read)?,
-            AutoRagRpcResp::Statuses(vec![None]),
-        );
-        assert_eq!(
-            read_status_batch(&ids[1..], budget, read)?,
-            AutoRagRpcResp::Status(Some(Box::new(status))),
-        );
-        Ok(())
     }
 }

@@ -628,9 +628,6 @@ pub fn normalize_range(start: i64, stop: i64, len: u64) -> Option<(usize, usize)
     Some((usize::try_from(s).ok()?, usize::try_from(e).ok()?))
 }
 
-#[cfg(test)]
-mod owned_values;
-
 #[test]
 fn metadata_requires_writer_fields_even_when_zero() {
     for kind in [

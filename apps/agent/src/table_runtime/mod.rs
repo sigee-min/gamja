@@ -280,8 +280,11 @@ impl TableRuntime {
         &self,
         table_id: TableId,
         policy: &AutoRagPolicy,
+        owner_namespace: &str,
     ) -> Result<TableSchema> {
-        let schema = self.auto_rag.ensure_table(table_id, policy)?;
+        let schema = self
+            .auto_rag
+            .ensure_table(table_id, policy, owner_namespace)?;
         self.metrics.refresh_inventory(&self.engine);
         Ok(schema)
     }

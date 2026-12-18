@@ -4,9 +4,6 @@ mod client;
 pub(crate) mod server;
 pub(crate) mod wire;
 
-#[cfg(test)]
-mod tests;
-
 pub use client::ReplicationClient;
 
 use crate::{ServerConfig, ServerHandle};

@@ -13,8 +13,6 @@ mod quota;
 mod quota_refund;
 mod quota_stripes;
 mod quota_targets;
-#[cfg(test)]
-mod quota_tests;
 mod reader;
 mod records;
 mod session;

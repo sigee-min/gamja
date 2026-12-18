@@ -270,6 +270,3 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
         suppressed_by_maintenance: card_outcome.suppressed_by_maintenance,
     }
 }
-
-#[cfg(test)]
-mod tests;

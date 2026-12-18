@@ -138,14 +138,88 @@ fn subscribed_publication_replay_rejection_and_delete_emit_exact_events() -> Res
     let p2 = pub_req(DatasetId(7), "in/a.jpg", 2, ObjectCondition::Missing);
     assert!(meta.reserve_publication(&p2).is_err());
 
-    // 4. Delete existing key -> emits seq 2.
+    // 3b. Unsupported framed S3 metadata version -> canonical decoder error, no object, no event,
+    //     and no event sequence number allocated.
+    let mut bad_pub = pub_req(DatasetId(7), "in/bad-version.jpg", 3, ObjectCondition::Any);
+    let payload = std::str::from_utf8(
+        bad_pub
+            .application_metadata
+            .strip_prefix(contracts::object_meta::S3_METADATA_MAGIC)
+            .expect("framed S3 metadata"),
+    )
+    .expect("valid UTF-8 JSON");
+    let expected_ver = format!(
+        "\"version\":{}",
+        contracts::object_meta::S3_METADATA_VERSION
+    );
+    let unsupported_ver = format!(
+        "\"version\":{}",
+        contracts::object_meta::S3_METADATA_VERSION + 1
+    );
+    assert!(payload.contains(&expected_ver));
+    let mut bad_bytes = contracts::object_meta::S3_METADATA_MAGIC.to_vec();
+    bad_bytes.extend_from_slice(
+        payload
+            .replacen(&expected_ver, &unsupported_ver, 1)
+            .as_bytes(),
+    );
+    bad_pub.application_metadata = bad_bytes;
+    let bad_up = meta.reserve_publication(&bad_pub)?;
+    let bad_r = rcpt(&bad_up, b"bad-framed-version");
+    let bad_err = meta
+        .commit_publication(&bad_pub, &bad_up, &bad_r)
+        .expect_err("unsupported framed metadata version must fail commit_publication");
+    assert!(
+        matches!(
+            &bad_err,
+            Error::InvalidArgument(msg) if msg.contains("unsupported object metadata version")
+        ),
+        "expected canonical unsupported-version decoder error, got {bad_err:?}"
+    );
+    assert!(
+        matches!(
+            meta.head(DatasetId(7), "in/bad-version.jpg"),
+            Err(Error::NotFound)
+        ),
+        "rejected framed metadata publication must not commit an object"
+    );
+    assert_eq!(
+        collect_s3_events(&raw)?.len(),
+        1,
+        "rejected framed metadata publication must not commit an S3 event"
+    );
+
+    // 4. Delete existing key -> emits seq 2 (proving no sequence was burned by 3b).
     meta.delete_object(DatasetId(7), "in/a.jpg", ObjectCondition::Any)?;
 
     // 5. Delete already-absent key -> emits NO event.
     meta.delete_object(DatasetId(7), "in/a.jpg", ObjectCondition::Any)?;
 
+    // 6. Untagged object and valid empty-ETag framed object retain content-hash ETag fallback.
+    let mut untagged_pub = pub_req(DatasetId(7), "in/untagged.bin", 4, ObjectCondition::Any);
+    untagged_pub.application_metadata = b"raw-untagged".to_vec();
+    let untagged_up = meta.reserve_publication(&untagged_pub)?;
+    let untagged_r = rcpt(&untagged_up, b"untagged-body");
+    meta.commit_publication(&untagged_pub, &untagged_up, &untagged_r)?;
+
+    let mut empty_etag_pub = pub_req(DatasetId(7), "in/empty-etag.txt", 5, ObjectCondition::Any);
+    empty_etag_pub.application_metadata =
+        contracts::object_meta::encode(&contracts::object_meta::ObjectMeta {
+            version: contracts::object_meta::S3_METADATA_VERSION,
+            etag: String::new(),
+            content_type: "text/plain".into(),
+            content_encoding: None,
+            metadata: BTreeMap::new(),
+            modified: 1_700_000_000,
+            sse_kms: None,
+            checksums: BTreeMap::new(),
+        })?;
+    let empty_etag_up = meta.reserve_publication(&empty_etag_pub)?;
+    let empty_etag_r = rcpt(&empty_etag_up, b"empty-etag-body");
+    meta.commit_publication(&empty_etag_pub, &empty_etag_up, &empty_etag_r)?;
+
     let events = collect_s3_events(&raw)?;
-    assert_eq!(events.len(), 2);
+    assert_eq!(events.len(), 4);
     assert_eq!(events[0].0, 1);
     assert_eq!(events[0].1.bucket, "photos");
     assert_eq!(events[0].1.key, "in/a.jpg");
@@ -164,6 +238,22 @@ fn subscribed_publication_replay_rejection_and_delete_emit_exact_events() -> Res
         events[1].1.event,
         S3ObjectEventKind::ObjectRemoved(ObjectRemovedKind::Delete)
     );
+
+    assert_eq!(events[2].0, 3);
+    assert_eq!(events[2].1.key, "in/untagged.bin");
+    assert_eq!(
+        events[2].1.etag.as_deref(),
+        Some(model::hex::encode(&untagged_r.content_hash.0).as_str())
+    );
+    assert_eq!(events[2].1.content_type, None);
+
+    assert_eq!(events[3].0, 4);
+    assert_eq!(events[3].1.key, "in/empty-etag.txt");
+    assert_eq!(
+        events[3].1.etag.as_deref(),
+        Some(model::hex::encode(&empty_etag_r.content_hash.0).as_str())
+    );
+    assert_eq!(events[3].1.content_type.as_deref(), Some("text/plain"));
     Ok(())
 }
 

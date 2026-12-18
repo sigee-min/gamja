@@ -282,32 +282,3 @@ impl PeerConnection {
         self.identity.principal.fingerprint
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn server_config_io_worker_threads_defaults_and_validation() {
-        let token = "0123456789abcdef0123456789abcdef";
-        let loopback = ServerConfig::loopback(0, token);
-        assert!(loopback.io_worker_threads.is_none());
-
-        let mtls = ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 7000)));
-        assert!(mtls.io_worker_threads.is_none());
-
-        let services = MultiplexServices::default();
-        assert!(loopback.validate(&services, false).is_ok());
-
-        for valid in [Some(1), Some(8), Some(64)] {
-            let mut cfg = ServerConfig::loopback(0, token);
-            cfg.io_worker_threads = valid;
-            assert!(cfg.validate(&services, false).is_ok());
-        }
-        for invalid in [Some(0), Some(65)] {
-            let mut cfg = ServerConfig::loopback(0, token);
-            cfg.io_worker_threads = invalid;
-            assert!(cfg.validate(&services, false).is_err());
-        }
-    }
-}

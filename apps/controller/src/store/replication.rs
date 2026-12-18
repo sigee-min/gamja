@@ -81,10 +81,6 @@ impl ControllerStore {
             }],
         };
         batch.validate()?;
-        #[cfg(test)]
-        if let Some(hook) = guard.stage_hook.clone() {
-            hook();
-        }
         let committed = guard.meta.committed_order;
         guard.log.append_with_commit_floor(&batch, committed)?;
         self.publish_cursor_snapshot(&guard);

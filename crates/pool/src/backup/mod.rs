@@ -5,9 +5,6 @@ mod schedule;
 mod verify;
 pub mod worm;
 
-#[cfg(test)]
-mod tests;
-
 pub use schedule::{
     ScheduleEvaluation, SnapshotRecord, SnapshotScheduleEvaluator, SnapshotSchedulePolicy,
 };

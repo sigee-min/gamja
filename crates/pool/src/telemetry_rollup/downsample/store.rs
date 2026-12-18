@@ -55,11 +55,6 @@ impl TelemetryRollupStore {
         report.visited_source_rows += stats_1h.visited_source_rows;
         report.written_1h = stats_1h.written;
 
-        #[cfg(test)]
-        if let Some(hook) = self.test_before_prune.lock().take() {
-            hook();
-        }
-
         report.pruned_1m = self.prune_resolution(RollupResolution::OneMinute, now_ms)?;
         report.pruned_5m = self.prune_resolution(RollupResolution::FiveMinutes, now_ms)?;
         report.pruned_1h = self.prune_resolution(RollupResolution::OneHour, now_ms)?;

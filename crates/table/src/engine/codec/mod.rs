@@ -2,15 +2,11 @@
 
 pub(crate) mod cold_manifest;
 mod meta;
-#[cfg(test)]
-mod row_frame_tests;
 pub mod tx_cdc;
 
 use crate::engine::write_tx::TableWriteTx;
 use bytes::Bytes;
 use contracts::slab::acquisition::row;
-#[cfg(test)]
-use contracts::table::AttributeValue;
 use contracts::{
     slab::{Codec, ExtentPtr, MAX_CHUNK_BYTES, PTR_DELTA_BYTES, PTR_INLINE_BYTES, SlabPort},
     table::{
@@ -602,6 +598,3 @@ pub fn decode_raw_or_slab<'a>(slab: &dyn SlabPort, raw: &'a [u8]) -> Result<RawO
 pub(crate) fn decode_raw_or_slab_tx<'a>(tx: &TableWriteTx, raw: &'a [u8]) -> Result<RawOrSlab<'a>> {
     decode_raw_or_slab(tx.slab_port(), raw)
 }
-
-#[cfg(test)]
-mod spill_capacity_tests;

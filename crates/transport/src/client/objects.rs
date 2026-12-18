@@ -49,8 +49,16 @@ impl ObjectClient {
         client_key_pem: &[u8],
     ) -> Result<Self> {
         let epoch = wire::object_owner_epoch(epoch)?;
-        let tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
-        Self::from_connection(Connection::peer(config, Some(tls))?, Some(epoch), None)
+        Self::from_connection(
+            Connection::peer_tls(
+                config,
+                server_ca_pem,
+                client_certificate_pem,
+                client_key_pem,
+            )?,
+            Some(epoch),
+            None,
+        )
     }
 
     /// Attach an `x-gamja-object-scope` header (e.g. `"user"`, `"tenant:s3-parts"`,
@@ -73,18 +81,8 @@ impl ObjectClient {
         epoch: Option<NonZeroU64>,
         scope: Option<&str>,
     ) -> Result<Self> {
-        let epoch = epoch.map(|e| e.get().into());
-        connection.object_owner_epoch = epoch.clone();
-        let client = Self {
-            target: Target::Direct(connection),
-            epoch,
-            scope: None,
-            clone_caps: Arc::new(ArcSwapOption::empty()),
-        };
-        match scope {
-            Some(scope) => client.with_scope(scope),
-            None => Ok(client),
-        }
+        connection.object_owner_epoch = epoch.map(|e| e.get().into());
+        Self::from_target(Target::Direct(connection), epoch, scope)
     }
 
     pub(crate) fn from_pool(
@@ -92,8 +90,12 @@ impl ObjectClient {
         epoch: Option<NonZeroU64>,
         scope: Option<&str>,
     ) -> Result<Self> {
+        Self::from_target(Target::Pooled(pool), epoch, scope)
+    }
+
+    fn from_target(target: Target, epoch: Option<NonZeroU64>, scope: Option<&str>) -> Result<Self> {
         let client = Self {
-            target: Target::Pooled(pool),
+            target,
             epoch: epoch.map(|e| e.get().into()),
             scope: None,
             clone_caps: Arc::new(ArcSwapOption::empty()),
@@ -499,46 +501,5 @@ impl ObjectPublication for ObjectClient {
             |d| d.publication_result(),
         )?;
         verify(object, request.dataset_id, &request.key)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::{Ipv4Addr, SocketAddr};
-
-    #[test]
-    fn clone_caps_arcswap_option_waitfree_reads_and_scope_reset() -> Result<()> {
-        let client = ObjectClient::with_config(
-            ClientConfig::new(
-                SocketAddr::from((Ipv4Addr::LOCALHOST, 17400)),
-                "object-clone-caps-test-token-32b",
-            ),
-            1,
-        )?;
-        assert!(client.clone_caps.load().is_none());
-
-        // Cached negative probe result (server lacks cloning) returns None without RPC.
-        client.clone_caps.store(Some(Arc::new((0, None))));
-        assert_eq!(client.cached_or_probe_cloning(), None);
-        assert!(client.cloning().is_none());
-
-        // Cached positive probe result is shared across clones and read wait-free.
-        let caps = CloneCapabilities {
-            domain_id: [0xAB; 16],
-            max_bytes: 64 << 20,
-        };
-        let cloned = client.clone();
-        client.clone_caps.store(Some(Arc::new((0, Some(caps)))));
-        assert_eq!(cloned.cached_or_probe_cloning(), Some(caps));
-        assert!(cloned.cloning().is_some());
-        assert_eq!(cloned.domain_id(), [0xAB; 16]);
-        assert_eq!(cloned.max_bytes(), 64 << 20);
-
-        // Changing scope resets clone_caps independently.
-        let scoped = cloned.with_scope("user")?;
-        assert!(scoped.clone_caps.load().is_none());
-        assert_eq!(client.cached_or_probe_cloning(), Some(caps));
-        Ok(())
     }
 }

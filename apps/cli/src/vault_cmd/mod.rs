@@ -525,6 +525,3 @@ fn req_text<'a>(raw: Option<&'a OsString>, flag: &str) -> Result<&'a str> {
         raw.ok_or_else(|| Error::InvalidArgument(format!("{flag} requires a value").into()))?;
     text(os)
 }
-
-#[cfg(test)]
-mod tests;

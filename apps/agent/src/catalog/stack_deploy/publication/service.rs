@@ -415,8 +415,13 @@ impl ServiceOwner for Owners {
                         )
                     }
                     Kind::Table => {
+                        let Caller::Gateway { account, .. } = scope.principal else {
+                            return Err(Error::Unauthorized);
+                        };
                         let live = schema()?;
-                        if live.is_platform_managed() || physical_id(&live) != id {
+                        if live.ownership != contracts::table::TableOwnership::user(account)
+                            || physical_id(&live) != id
+                        {
                             return Err(changed());
                         }
                         (live.schema_version, LiveBinding::Table(Box::new(live)))
@@ -451,9 +456,13 @@ impl ServiceOwner for Owners {
                 svc.publish_queue_from(&self.queues, &scope, &lease, &intent, &change, prior)?
             }
             (Kind::Table, action, effect) => {
+                let Caller::Gateway { account, .. } = scope.principal else {
+                    return Err(Error::Unauthorized);
+                };
+                let expected_owner = contracts::table::TableOwnership::user(account);
                 let plan = match (action, effect) {
                     (Action::Create, Effect::CreateTable { spec, partitions })
-                        if spec.name == c.name && !spec.is_platform_managed() =>
+                        if spec.name == c.name && spec.ownership == expected_owner =>
                     {
                         spec.validate()?;
                         CatalogRequest::Create { spec, partitions }
@@ -470,7 +479,7 @@ impl ServiceOwner for Owners {
                             return Ok(ServiceReply::Published(prior.0));
                         }
                         let live = schema()?;
-                        if live.is_platform_managed() || physical_id(&live).0 != id {
+                        if live.ownership != expected_owner || physical_id(&live).0 != id {
                             return Err(changed());
                         }
                         CatalogRequest::Existing {

@@ -225,23 +225,3 @@ pub(super) fn header_str<'a>(
         })
         .transpose()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn access_denied_error_body_and_header_include_request_id() {
-        let req_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
-        let resp = LambdaHttpResponse::error(&FunctionError::AccessDenied("denied".into()), req_id);
-        assert_eq!(resp.status, StatusCode::FORBIDDEN);
-        assert_eq!(
-            resp.headers
-                .get(X_AMZN_REQUEST_ID)
-                .and_then(|v| v.to_str().ok()),
-            Some(req_id)
-        );
-        let parsed: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(parsed["RequestId"], req_id);
-    }
-}

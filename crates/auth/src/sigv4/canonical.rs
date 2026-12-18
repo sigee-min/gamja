@@ -190,24 +190,11 @@ impl CanonicalHeaders {
 #[derive(Clone)]
 pub(super) struct CanonicalRequestPrefix(Sha256);
 
-#[cfg(test)]
-thread_local! {
-    static PREFIX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(super) fn prefix_build_count() -> usize {
-    PREFIX_BUILDS.get()
-}
-
 impl CanonicalRequestPrefix {
     pub(super) fn new(
         request: SigV4Request<'_>,
         signed_headers: &[&str],
     ) -> Result<Self, SigV4Error> {
-        #[cfg(test)]
-        PREFIX_BUILDS.set(PREFIX_BUILDS.get() + 1);
-
         let grouped = CanonicalHeaders::from_signed(request.headers, signed_headers)?;
         let mut hasher = Sha256::new();
         hasher.update(request.method.as_bytes());

@@ -86,21 +86,35 @@ impl fmt::Display for PlatformService {
 }
 
 /// Ownership classification of a Gamja Table (`User` vs `PlatformManaged`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TableOwnership {
-    #[default]
-    User,
-    PlatformManaged {
-        service: PlatformService,
-    },
+    User { namespace: String },
+    PlatformManaged { service: PlatformService },
 }
 
 impl TableOwnership {
+    /// Construct user table ownership bound to an explicit IAM namespace.
+    #[inline]
+    pub fn user(namespace: impl Into<String>) -> Self {
+        Self::User {
+            namespace: namespace.into(),
+        }
+    }
+
+    /// Returns the owning IAM namespace when `User`, or `None` when `PlatformManaged`.
+    #[inline]
+    pub fn user_namespace(&self) -> Option<&str> {
+        match self {
+            Self::User { namespace } => Some(namespace.as_str()),
+            Self::PlatformManaged { .. } => None,
+        }
+    }
+
     /// Returns the authoritative CoW history/branching class for tables with this ownership.
     #[inline]
-    pub const fn history_class(self) -> TableHistoryClass {
+    pub const fn history_class(&self) -> TableHistoryClass {
         match self {
-            Self::User => TableHistoryClass::Branchable,
+            Self::User { .. } => TableHistoryClass::Branchable,
             Self::PlatformManaged { service } => service.history_class(),
         }
     }
@@ -173,12 +187,13 @@ pub fn platform_table_arn(service: PlatformService, table_name: &str) -> String 
 
 /// Validates `ownership`, `name`, and `throughput` invariants on a [`TableSchema`].
 pub(crate) fn validate_ownership_and_throughput(
-    ownership: TableOwnership,
+    ownership: &TableOwnership,
     name: &str,
     throughput: ProvisionedThroughput,
 ) -> Result<()> {
     match ownership {
-        TableOwnership::User => {
+        TableOwnership::User { namespace } => {
+            crate::authz::validate_namespace(namespace)?;
             if is_platform_table_name(name) {
                 return Err(Error::InvalidArgument(
                     "user tables cannot use reserved '_gamja.' prefix".into(),
@@ -187,7 +202,7 @@ pub(crate) fn validate_ownership_and_throughput(
             Ok(())
         }
         TableOwnership::PlatformManaged { service } => {
-            validate_platform_table_name(service, name)?;
+            validate_platform_table_name(*service, name)?;
             if throughput.read_capacity_units != 0 || throughput.write_capacity_units != 0 {
                 return Err(Error::InvalidArgument(
                     "platform-managed tables must use unthrottled ProvisionedThroughput(0, 0)"

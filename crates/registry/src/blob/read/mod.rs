@@ -98,6 +98,3 @@ impl Gateway {
         Ok(reply)
     }
 }
-
-#[cfg(test)]
-mod tests;

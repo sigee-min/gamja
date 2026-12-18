@@ -100,6 +100,7 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
                 info: object.replayed(),
             });
         }
+        contracts::object_meta::validate_application_metadata(&request.application_metadata)?;
         let upload = reserve(publication)?;
         // Check again after reservation: another writer may already have completed this identity.
         if let Some(object) = publication.lookup_publication(request)? {
@@ -284,6 +285,3 @@ where
         )
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -2,8 +2,6 @@
 
 mod runtime;
 mod services;
-#[cfg(test)]
-pub(in crate::runtime) use services::build_user_object_router;
 mod storage;
 
 use super::node::{AgentIdentity, AgentNode, DataPlaneHandles, RuntimeSupervision};

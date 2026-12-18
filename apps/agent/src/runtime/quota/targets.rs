@@ -96,15 +96,6 @@ impl ObjectTargets {
             released.await;
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn is_held(&self, dataset: DatasetId, key: &str) -> bool {
-        let target = (dataset, key.to_owned());
-        self.shards[self.shard_of(&target)]
-            .held
-            .lock()
-            .contains(&target)
-    }
 }
 
 /// Exclusive hold on one or more object targets, released on drop.

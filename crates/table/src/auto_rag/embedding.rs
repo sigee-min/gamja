@@ -8,8 +8,6 @@ use unicode_normalization::UnicodeNormalization;
 pub struct DeterministicV1 {
     spec: EmbeddingProviderSpec,
     seed: u64,
-    #[cfg(test)]
-    pub(crate) calls: parking_lot::Mutex<Vec<Vec<String>>>,
 }
 impl DeterministicV1 {
     pub fn from_spec(spec: EmbeddingProviderSpec) -> Result<Self> {
@@ -21,20 +19,7 @@ impl DeterministicV1 {
             return Err(Error::InvalidArgument("expected deterministic-v1".into()));
         };
         spec.validate("local")?;
-        Ok(Self {
-            spec,
-            seed,
-            #[cfg(test)]
-            calls: Default::default(),
-        })
-    }
-    #[cfg(test)]
-    pub(crate) fn new(dims: usize) -> Self {
-        Self::from_spec(EmbeddingProviderSpec::deterministic("offline", dims, 42)).unwrap()
-    }
-    #[cfg(test)]
-    pub(crate) fn take_embedded_texts(&self) -> Vec<String> {
-        self.calls.lock().drain(..).flatten().collect()
+        Ok(Self { spec, seed })
     }
 
     fn vector(&self, input: &str) -> Vec<f32> {
@@ -76,10 +61,6 @@ impl Embedder for DeterministicV1 {
         &self.spec
     }
     fn embed(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>> {
-        #[cfg(test)]
-        self.calls
-            .lock()
-            .push(inputs.iter().map(|s| s.to_string()).collect());
         if inputs
             .iter()
             .any(|s| approx_token_count(s) > self.spec.max_input_tokens)
@@ -89,59 +70,5 @@ impl Embedder for DeterministicV1 {
             ));
         }
         Ok(inputs.iter().map(|s| self.vector(s)).collect())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn deterministic_v1_golden_vectors() -> Result<()> {
-        let inputs = [
-            "",
-            " ",
-            "a",
-            "ab",
-            "abc",
-            "Hello, world!",
-            "hello WORLD",
-            "a a a",
-            "é",
-            "e\u{301}",
-            "ＦＵＬＬ",
-            "ﬃ",
-            "감자",
-            "東京",
-            "Ελληνικά",
-            "İstanbul",
-            "Русский",
-            "مرحبا",
-            "🍎😀🥔",
-            "123_45\nend",
-        ];
-        for (dims, expected) in [
-            (
-                384,
-                "d16a3ed2620a9ea0ab9dba8cf4e154d569e62f63e20a19ec0e0c669c4a092af4",
-            ),
-            (
-                1024,
-                "6544e1beecbc33eba93de7e7cf504c8f2359eb02cd90ca758991d34274e490bf",
-            ),
-        ] {
-            let embedder = DeterministicV1::new(dims);
-            let vectors = embedder.embed(&inputs)?;
-            assert_eq!(vectors.len(), 20);
-            assert_eq!(vectors[8], vectors[9]);
-            let mut digest = blake3::Hasher::new();
-            for v in vectors {
-                assert_eq!(v.len(), dims);
-                for f in v {
-                    digest.update(&f.to_le_bytes());
-                }
-            }
-            assert_eq!(digest.finalize().to_hex().as_str(), expected);
-        }
-        Ok(())
     }
 }

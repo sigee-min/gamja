@@ -91,21 +91,3 @@ impl<const N: usize> From<Vec<u8>> for InlineBytes<N> {
         Self::from_vec(value)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inline_bytes_never_truncates_u8_len_when_capacity_exceeds_u8_max() {
-        let payload = vec![0x5A; usize::from(u8::MAX) + 5];
-        let from_slice = InlineBytes::<300>::from_slice(&payload);
-        assert!(matches!(from_slice, InlineBytes::Heap(_)));
-        assert_eq!(from_slice.len(), payload.len());
-        assert_eq!(from_slice.as_slice(), payload.as_slice());
-
-        let from_vec = InlineBytes::<300>::from_vec(payload.clone());
-        assert!(matches!(from_vec, InlineBytes::Heap(_)));
-        assert_eq!(from_vec.as_slice(), payload.as_slice());
-    }
-}

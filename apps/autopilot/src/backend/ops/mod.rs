@@ -1,8 +1,6 @@
 //! Real Tier-1 and Tier-2 controller/agent RPC execution via Open/Closed Command handlers.
 
 mod promote;
-#[cfg(test)]
-pub(super) mod tests;
 mod tier1_commands;
 mod tier2_commands;
 

@@ -94,58 +94,6 @@ impl AgentPool {
         Ok(FilesClient::from_connection(conn, dataset))
     }
 
-    pub fn catalog_client(&self) -> Result<CatalogClient> {
-        Ok(CatalogClient::from_connection(self.primary_connection()?))
-    }
-
-    pub fn agent_client(&self) -> Result<AgentClient> {
-        Ok(AgentClient::from_connection(self.primary_connection()?))
-    }
-
-    pub fn agent_client_for(&self, node_id: &str) -> Result<AgentClient> {
-        let addr = self.node_address(node_id)?;
-        Ok(AgentClient::from_connection(self.peer_connection(addr)?))
-    }
-
-    fn ext_client<S>(&self) -> Result<crate::ext_rpc::ExtRpcClient<S>> {
-        let _ = self.primary_endpoint()?;
-        Ok(crate::ext_rpc::ExtRpcClient::from_pool(self.clone()))
-    }
-
-    pub fn branch_client(&self) -> Result<crate::BranchClient> {
-        self.ext_client()
-    }
-
-    pub fn branch_table_client(&self) -> Result<crate::BranchTableClient> {
-        self.ext_client()
-    }
-
-    pub fn branch_table_client_for_group(
-        &self,
-        group_id: ReplicaGroupId,
-    ) -> Result<crate::BranchTableClient> {
-        let ep = self.group_endpoint(group_id)?;
-        Ok(crate::BranchTableClient::from_connection(
-            self.peer_connection(ep.address)?,
-        ))
-    }
-
-    pub fn projection_client(&self) -> Result<crate::ProjectionClient> {
-        self.ext_client()
-    }
-
-    pub fn autorag_client(&self) -> Result<crate::AutoRagClient> {
-        self.ext_client()
-    }
-
-    pub fn shield_client(&self) -> Result<crate::ShieldClient> {
-        self.ext_client()
-    }
-
-    pub fn live_events_client(&self) -> Result<crate::LiveEventsClient> {
-        self.ext_client()
-    }
-
     /// Return keep-alive peer connections for every ready endpoint in the pool, keyed by `node_id`.
     pub(crate) fn all_ready_node_connections(
         &self,
@@ -167,8 +115,19 @@ impl AgentPool {
         Ok(out)
     }
 
-    pub fn table_client(&self) -> Result<TableClient> {
-        Ok(TableClient::from_connection(self.primary_connection()?))
+    pub fn agent_client_for(&self, node_id: &str) -> Result<AgentClient> {
+        let addr = self.node_address(node_id)?;
+        Ok(AgentClient::from_connection(self.peer_connection(addr)?))
+    }
+
+    pub fn branch_table_client_for_group(
+        &self,
+        group_id: ReplicaGroupId,
+    ) -> Result<crate::BranchTableClient> {
+        let ep = self.group_endpoint(group_id)?;
+        Ok(crate::BranchTableClient::from_connection(
+            self.peer_connection(ep.address)?,
+        ))
     }
 
     pub fn table_client_for_group(&self, group_id: ReplicaGroupId) -> Result<TableClient> {
@@ -207,38 +166,12 @@ impl AgentPool {
         self.table_client_for_group(group_id)
     }
 
-    pub fn table_client_at(&self, address: SocketAddr) -> Result<TableClient> {
-        Ok(TableClient::from_connection(self.peer_connection(address)?))
-    }
-
     pub fn platform_table_client(&self) -> Result<TableClient> {
         Ok(self.table_client()?.with_platform())
     }
 
     pub fn platform_table_client_at(&self, address: SocketAddr) -> Result<TableClient> {
         Ok(self.table_client_at(address)?.with_platform())
-    }
-
-    pub fn sqs_client(&self) -> Result<SqsRpcClient> {
-        let _ = self.primary_endpoint()?;
-        Ok(SqsRpcClient::from_pool(self.clone()))
-    }
-
-    pub fn sqs_client_at(&self, address: SocketAddr) -> Result<SqsRpcClient> {
-        Ok(SqsRpcClient::from_connection(
-            self.peer_connection(address)?,
-        ))
-    }
-
-    pub fn rdb_client(&self) -> Result<RdbPeerClient> {
-        let _ = self.primary_endpoint()?;
-        Ok(RdbPeerClient::from_pool(self.clone()))
-    }
-
-    pub fn rdb_client_at(&self, address: SocketAddr) -> Result<RdbPeerClient> {
-        Ok(RdbPeerClient::from_connection(
-            self.peer_connection(address)?,
-        ))
     }
 
     /// Build a pooled keep-alive [`crate::BlockAdminClient`] targeting `address` for `(shard, pool)`.
@@ -269,16 +202,6 @@ impl AgentPool {
         FilesClient::from_pool(self.clone(), dataset)
     }
 
-    /// Build a live hot-swapping [`CatalogClient`] bound to this pool.
-    pub fn pooled_catalog(&self) -> CatalogClient {
-        CatalogClient::from_pool(self.clone())
-    }
-
-    /// Build a live hot-swapping [`AgentClient`] bound to this pool.
-    pub fn pooled_agent(&self) -> AgentClient {
-        AgentClient::from_pool(self.clone())
-    }
-
     /// Build a partition-routed, directory-caching [`PooledTableClient`] bound to this pool.
     pub fn pooled_table(&self) -> PooledTableClient {
         PooledTableClient::new(self.clone(), None)
@@ -297,5 +220,53 @@ impl AgentPool {
     /// Build a cached [`contracts::table::PlatformTableClient`] over `/v1/platform-table/{rpc,ensure}`.
     pub fn platform_tables(&self) -> contracts::table::PlatformTableClient {
         contracts::table::PlatformTableClient::from_unified(Arc::new(self.pooled_platform_table()))
+    }
+}
+
+macro_rules! pool_client_accessors {
+    (
+        primary { $(pub fn $pri_fn:ident -> $pri_ty:path;)* }
+        pooled_checked { $(pub fn $pc_fn:ident -> $pc_ty:path;)* }
+        at { $(pub fn $at_fn:ident -> $at_ty:path;)* }
+        pooled { $(pub fn $p_fn:ident -> $p_ty:path;)* }
+    ) => {
+        impl AgentPool {
+            $(pub fn $pri_fn(&self) -> Result<$pri_ty> { Ok(<$pri_ty>::from_connection(self.primary_connection()?)) })*
+            $(pub fn $pc_fn(&self) -> Result<$pc_ty> {
+                let _ = self.primary_endpoint()?;
+                Ok(<$pc_ty>::from_pool(self.clone()))
+            })*
+            $(pub fn $at_fn(&self, address: SocketAddr) -> Result<$at_ty> {
+                Ok(<$at_ty>::from_connection(self.peer_connection(address)?))
+            })*
+            $(pub fn $p_fn(&self) -> $p_ty { <$p_ty>::from_pool(self.clone()) })*
+        }
+    };
+}
+
+pool_client_accessors! {
+    primary {
+        pub fn catalog_client -> CatalogClient;
+        pub fn agent_client -> AgentClient;
+        pub fn table_client -> TableClient;
+    }
+    pooled_checked {
+        pub fn branch_client -> crate::BranchClient;
+        pub fn branch_table_client -> crate::BranchTableClient;
+        pub fn projection_client -> crate::ProjectionClient;
+        pub fn autorag_client -> crate::AutoRagClient;
+        pub fn shield_client -> crate::ShieldClient;
+        pub fn live_events_client -> crate::LiveEventsClient;
+        pub fn sqs_client -> SqsRpcClient;
+        pub fn rdb_client -> RdbPeerClient;
+    }
+    at {
+        pub fn table_client_at -> TableClient;
+        pub fn sqs_client_at -> SqsRpcClient;
+        pub fn rdb_client_at -> RdbPeerClient;
+    }
+    pooled {
+        pub fn pooled_catalog -> CatalogClient;
+        pub fn pooled_agent -> AgentClient;
     }
 }

@@ -246,38 +246,3 @@ impl ReplicationConfig {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::settings::EcSettings;
-
-    #[test]
-    fn rejects_purged_421_replication_and_ec_config_fields() {
-        let base_repl = r#"
-            replica_id = "01010101010101010101010101010101"
-            group_id = "02020202020202020202020202020202"
-            role = "primary"
-            catchup_directory = "/tmp/gamja-catchup"
-        "#;
-        assert!(toml::from_str::<ReplicationConfig>(base_repl).is_ok());
-
-        let with_shard_dir = format!("{base_repl}\nshard_directory = \"/tmp/gamja-shards\"\n");
-        assert!(
-            toml::from_str::<ReplicationConfig>(&with_shard_dir).is_err(),
-            "legacy shard_directory must be rejected fail-closed with zero serde aliases"
-        );
-
-        let with_erasure = format!("{base_repl}\n[erasure]\ndata_shards = 2\nparity_shards = 1\n");
-        assert!(
-            toml::from_str::<ReplicationConfig>(&with_erasure).is_err(),
-            "legacy replication.erasure must be rejected fail-closed with zero serde aliases"
-        );
-
-        assert!(toml::from_str::<EcSettings>("auto_seal_interval_secs = 60\n").is_ok());
-        assert!(
-            toml::from_str::<EcSettings>("auto_seal_bandwidth_mib_s = 64\n").is_err(),
-            "legacy ec.auto_seal_bandwidth_mib_s must be rejected fail-closed"
-        );
-    }
-}

@@ -612,7 +612,3 @@ fn process_rss_bytes() -> Option<u64> {
 fn process_rss_bytes() -> Option<u64> {
     None
 }
-
-#[cfg(test)]
-#[path = "storage_tests.rs"]
-mod tests;

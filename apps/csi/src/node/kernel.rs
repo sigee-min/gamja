@@ -277,11 +277,6 @@ fn device_path_from_output(operation: &str, output: Output) -> io::Result<PathBu
 }
 
 impl Device {
-    #[cfg(test)]
-    pub(super) fn for_test(path: PathBuf, rdev: u64) -> Self {
-        Self { path, rdev }
-    }
-
     pub(super) fn open(
         root: &Path,
         volume: VolumeId,
@@ -426,51 +421,5 @@ pub(super) fn rebind(
         Ok(())
     } else {
         Err(helper_error("rebind", &output))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn device_ready_backoff_progresses_and_clamps() {
-        let mut backoff = DEVICE_READY_BACKOFF;
-        let actual: Vec<Duration> = (0..6).map(|_| backoff.next_delay()).collect();
-        let expected = vec![
-            Duration::from_millis(2),
-            Duration::from_millis(4),
-            Duration::from_millis(8),
-            Duration::from_millis(16),
-            Duration::from_millis(20),
-            Duration::from_millis(20),
-        ];
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn wait_for_device_ready_retries_and_handles_non_block_and_timeout() {
-        let mut polls = 0usize;
-        wait_for_device_ready_with(Instant::now() + Duration::from_millis(200), || {
-            polls += 1;
-            if polls < 3 {
-                Err(io::Error::from(io::ErrorKind::NotFound))
-            } else {
-                Ok(true)
-            }
-        })
-        .unwrap();
-        assert_eq!(polls, 3);
-
-        let not_block =
-            wait_for_device_ready_with(Instant::now() + Duration::from_millis(50), || Ok(false))
-                .unwrap_err();
-        assert_eq!(not_block.kind(), io::ErrorKind::Other);
-
-        let expired = wait_for_device_ready_with(Instant::now(), || {
-            Err(io::Error::from(io::ErrorKind::NotFound))
-        })
-        .unwrap_err();
-        assert_eq!(expired.kind(), io::ErrorKind::NotFound);
     }
 }

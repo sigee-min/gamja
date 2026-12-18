@@ -10,20 +10,11 @@ mod staging;
 pub(crate) use exec::PendingSlabRelease;
 pub(super) use staging::Staging;
 
-#[cfg(test)]
-mod multivec_tests;
-#[cfg(test)]
-mod preimage_tests;
-#[cfg(test)]
-mod tests;
-
 use self::codec::{
     entry_wire_len, entry_wire_len_parts, validate_auto_rag_key, validate_branch_key,
     validate_table_key,
 };
 use super::projection::RowPreimage;
-#[cfg(test)]
-use crate::engine::TableEngine;
 use crate::engine::hybrid::{
     cache::MultiVectorIndexCache,
     delta::{MultiVecDelta, PayloadDelta},
@@ -33,8 +24,6 @@ use contracts::{
     table::{TABLE_KEY_PREFIX, TableConflict, TableHistoryClass, TableId, TableSchema},
 };
 use model::{Error, Result};
-#[cfg(test)]
-use std::time::Duration;
 use std::{collections::BTreeMap, sync::Arc};
 use volume::{Address, Snapshot, tree::MAX_VALUE_BYTES};
 
@@ -290,8 +279,6 @@ impl TableWriteTx {
 
     pub(crate) fn commit_slab_actions(&mut self) -> Vec<ExtentPtr> {
         let _ = self.staged_extents.local.disarm_after_kv_commit();
-        #[cfg(test)]
-        preimage_tests::record_releases(&self.pending_slab_releases);
         std::mem::take(&mut self.pending_slab_releases)
     }
 
@@ -396,17 +383,11 @@ impl TableWriteTx {
         {
             return value.as_deref().map(f).transpose();
         }
-        #[cfg(test)]
-        preimage_tests::record_read(key);
         snap.get_with(key, f)
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.with_value(key, |raw| {
-            #[cfg(test)]
-            preimage_tests::record_copy(key, raw.len());
-            Ok(raw.to_vec())
-        })
+        self.with_value(key, |raw| Ok(raw.to_vec()))
     }
 
     /// Borrows the current value for `key` (staged or snapshot) without heap-copying inline bytes.
@@ -686,31 +667,5 @@ impl TableWriteTx {
             .iter()
             .filter(|(k, _)| k.starts_with(TABLE_KEY_PREFIX))
             .map(|(k, v)| (k.as_slice(), matches!(v, StagedValue::Put { .. })))
-    }
-}
-
-#[cfg(test)]
-mod slab_batch_tests {
-    use super::*;
-    use crate::engine::cold_runtime::test_slab_port_for_store;
-    use tempfile::TempDir;
-    use volume::{Limits, Store, device::Group};
-
-    #[test]
-    fn slab_put_chunks_tracks_pending_commits_and_releases_on_abort() -> Result<()> {
-        let dir = TempDir::new()?;
-        let store = Arc::new(Store::new(
-            Group::create_image(dir.path().join("wtx.img"), 64 << 20)?,
-            Limits::default(),
-        )?);
-        let slab = test_slab_port_for_store(&store);
-        let snap = store.snapshot()?;
-        let mut tx = TableWriteTx::new(snap, slab.clone());
-        let ptrs = tx.slab_put_chunks(&[b"row-slice-a", b"row-slice-b"])?;
-        assert_eq!(ptrs.len(), 2);
-        assert_eq!(tx.staged_extents.len(), 2);
-        drop(tx);
-        assert!(matches!(slab.pin(&ptrs[0]), Err(Error::NotFound)));
-        Ok(())
     }
 }

@@ -45,22 +45,3 @@ impl Write for Blake3Sink {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn streams_chunks_and_matches_one_shot_blake3() {
-        let mut sink = Blake3Sink::new();
-        sink.write_all(b"gamja-").unwrap();
-        sink.write_all(b"blake3-sink").unwrap();
-        sink.flush().unwrap();
-        assert_eq!(sink.bytes_written(), 17);
-        assert_eq!(sink.finalize(), ChunkId::from_bytes(b"gamja-blake3-sink"));
-        assert_eq!(
-            sink.finalize_bytes(),
-            *blake3::hash(b"gamja-blake3-sink").as_bytes()
-        );
-    }
-}

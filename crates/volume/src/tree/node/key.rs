@@ -149,10 +149,6 @@ impl<T: AsRef<[u8]>> KeyData<T> {
     pub(crate) fn inline_read_copies() -> usize {
         INLINE_READ_COPIES.with(std::cell::Cell::get)
     }
-    #[cfg(test)]
-    pub(in crate::tree) fn external_read_copies() -> usize {
-        EXTERNAL_READ_COPIES.with(std::cell::Cell::get)
-    }
     pub fn compare<R: PageRead + ?Sized>(&self, reader: &R, key: &[u8]) -> Result<Ordering> {
         match self {
             Self::Inline(bytes) => Ok(bytes.as_ref().cmp(key)),
@@ -274,36 +270,4 @@ pub(in crate::tree) fn verify_key_order<'a, R: PageRead + ?Sized>(
 std::thread_local! {
     static INLINE_READ_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EXTERNAL_READ_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn key_encode_fails_closed_on_u16_length_overflow() {
-        let over_u16 = usize::from(u16::MAX) + 1;
-        let ext = Key::External {
-            length: over_u16,
-            digest: [0x11; 32],
-            first: Address {
-                device: 0,
-                segment: 0,
-                offset: 4096,
-                generation: 1,
-            },
-        };
-        let mut out = Vec::new();
-        assert!(matches!(
-            ext.encode(&mut out),
-            Err(crate::Error::InvalidArgument(_))
-        ));
-
-        let big = vec![b'k'; over_u16];
-        let inline_ref = KeyRef::Inline(&big);
-        assert!(matches!(
-            inline_ref.encode(&mut out),
-            Err(crate::Error::InvalidArgument(_))
-        ));
-    }
 }

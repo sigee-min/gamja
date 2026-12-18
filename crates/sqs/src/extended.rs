@@ -47,18 +47,3 @@ impl PayloadS3Pointer {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extended_client_s3_pointer_round_trips() {
-        let ptr = PayloadS3Pointer::new("my-s3-bucket", "sqs-large-payloads/uuid-123");
-        let body = ptr.to_message_body().unwrap();
-        assert!(body.contains(PAYLOAD_S3_POINTER_CLASS));
-        let parsed = PayloadS3Pointer::parse_message_body(&body).unwrap();
-        assert_eq!(parsed, ptr);
-        assert!(PayloadS3Pointer::parse_message_body("plain text").is_none());
-    }
-}

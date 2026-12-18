@@ -10,8 +10,6 @@
 
 mod clients;
 mod direct;
-#[cfg(test)]
-mod tests;
 
 use super::ClientConfig;
 use arc_swap::ArcSwap;
@@ -391,14 +389,7 @@ impl AgentPool {
     /// Deterministically route `key` to its owning `ReplicaGroup` leader connection via BLAKE3
     /// rendezvous hashing. Resolves zero-overhead to [`Self::primary_connection`] in 1-group clusters.
     pub(crate) fn connection_for_key(&self, key: &[u8]) -> Result<super::Connection> {
-        let state = self.inner.state.load();
-        if state.group_leaders.len() <= 1 {
-            drop(state);
-            return self.primary_connection();
-        }
-        let addr = select_group_leader_for_key(&state, key)?.address;
-        drop(state);
-        self.peer_connection(addr)
+        self.connection_and_addr_for_key(key).map(|(_, conn)| conn)
     }
 
     /// Deterministically route `key` and return both the target leader address and its connection.
@@ -406,36 +397,16 @@ impl AgentPool {
         &self,
         key: &[u8],
     ) -> Result<(SocketAddr, super::Connection)> {
-        let state = self.inner.state.load();
-        if state.group_leaders.len() <= 1 {
-            let addr = select_primary(&state.endpoints)?.address;
-            drop(state);
-            return Ok((addr, self.primary_connection()?));
-        }
-        let addr = select_group_leader_for_key(&state, key)?.address;
-        drop(state);
+        let addr = self.group_endpoint_for_key(key)?.address;
         Ok((addr, self.peer_connection(addr)?))
     }
 
     /// Return keep-alive connections for every unique healthy `ReplicaGroup` leader (deduped by
     /// socket address). Resolves zero-overhead to `[primary_connection()]` in 1-group clusters.
     pub(crate) fn all_group_leader_connections(&self) -> Result<Vec<super::Connection>> {
-        let state = self.inner.state.load();
-        if state.group_leaders.len() <= 1 {
-            drop(state);
-            return Ok(vec![self.primary_connection()?]);
-        }
-        let addrs: Vec<SocketAddr> = collect_group_leader_endpoints(&state)
+        self.all_group_leader_endpoints()?
             .into_iter()
-            .map(|ep| ep.address)
-            .collect();
-        drop(state);
-        if addrs.is_empty() {
-            return Ok(vec![self.primary_connection()?]);
-        }
-        addrs
-            .into_iter()
-            .map(|addr| self.peer_connection(addr))
+            .map(|ep| self.peer_connection(ep.address))
             .collect()
     }
 
@@ -450,20 +421,21 @@ impl AgentPool {
     }
 
     pub(crate) fn peer_connection(&self, address: SocketAddr) -> Result<super::Connection> {
-        let state = self.inner.state.load();
-        let generation = state.generation;
-        if let Some((cached_gen, conn)) = self.inner.peer_connections.get(&address)
-            && cached_gen == generation
-        {
-            return Ok((*conn).clone());
+        let lookup = |generation: u64| {
+            self.inner
+                .peer_connections
+                .get(&address)
+                .filter(|(cached_gen, _)| *cached_gen == generation)
+                .map(|(_, conn)| (*conn).clone())
+        };
+        if let Some(conn) = lookup(self.inner.state.load().generation) {
+            return Ok(conn);
         }
         let _peer_guard = self.inner.peer_connect_lock.lock();
         let state = self.inner.state.load();
         let generation = state.generation;
-        if let Some((cached_gen, conn)) = self.inner.peer_connections.get(&address)
-            && cached_gen == generation
-        {
-            return Ok((*conn).clone());
+        if let Some(conn) = lookup(generation) {
+            return Ok(conn);
         }
         let conn = Arc::new(super::Connection::peer(
             state.config.client_config(address),

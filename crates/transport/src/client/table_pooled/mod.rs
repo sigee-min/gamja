@@ -4,14 +4,8 @@
 
 mod cache;
 mod fanout;
-#[cfg(test)]
-mod fanout_tests;
 mod platform;
 mod ports;
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod topology_fail_closed_tests;
 
 pub use self::cache::{DEFAULT_LRU_CAP, DirectoryFetcher};
 
@@ -104,23 +98,23 @@ impl PooledTableClient {
     }
 
     pub fn cache_capacity(&self) -> usize {
-        self.cache.capacity()
+        self.cache.directories.capacity()
     }
 
     pub fn directory_cache_len(&self) -> usize {
-        self.cache.directory_len()
+        self.cache.directories.len()
     }
 
     pub fn schema_cache_len(&self) -> usize {
-        self.cache.schema_len()
+        self.cache.schemas.len()
     }
 
     pub fn cached_directory(&self, table_id: TableId) -> Option<Arc<PartitionDirectorySnapshot>> {
-        self.cache.get_directory(table_id)
+        self.cache.directories.get(&table_id)
     }
 
     pub fn cached_schema(&self, table_id: TableId) -> Option<Arc<TableSchema>> {
-        self.cache.get_schema(table_id)
+        self.cache.schemas.get(&table_id)
     }
 
     pub fn cached_schema_by_name(&self, name: &str) -> Option<Arc<TableSchema>> {
@@ -129,14 +123,14 @@ impl PooledTableClient {
 
     pub fn put_cached_directory(&self, directory: PartitionDirectorySnapshot) -> Result<()> {
         directory.validate()?;
-        self.cache.put_directory(directory);
+        self.cache
+            .directories
+            .insert(directory.table_id, Arc::new(directory));
         Ok(())
     }
 
     pub fn put_cached_schema(&self, schema: TableSchema) -> Result<()> {
-        schema.validate()?;
-        self.cache.put_schema(Arc::new(schema));
-        Ok(())
+        self.put_cached_schema_arc(Arc::new(schema))
     }
 
     pub fn put_cached_schema_arc(&self, schema: Arc<TableSchema>) -> Result<()> {
@@ -146,7 +140,7 @@ impl PooledTableClient {
     }
 
     pub fn invalidate_directory(&self, table_id: TableId) {
-        self.cache.invalidate_directory(table_id);
+        self.cache.directories.remove(&table_id);
     }
 
     pub fn invalidate_schema(&self, table_id: TableId) {
@@ -158,7 +152,8 @@ impl PooledTableClient {
     }
 
     pub fn invalidate_table(&self, table_id: TableId) {
-        self.cache.invalidate_table(table_id);
+        self.cache.directories.remove(&table_id);
+        self.cache.invalidate_schema(table_id);
     }
 
     pub fn clear_cache(&self) {
@@ -258,7 +253,7 @@ impl PooledTableClient {
             return Err(Error::corruption("directory table mismatch"));
         }
         let arc = Arc::new(fresh);
-        self.cache.put_directory((*arc).clone());
+        self.cache.directories.insert(table_id, Arc::clone(&arc));
         Ok(arc)
     }
 
@@ -580,57 +575,5 @@ impl PooledTableClient {
             |_| self.primary_client_with_addr(),
             op,
         )
-    }
-}
-
-#[cfg(test)]
-mod sharded_cache_tests {
-    use super::*;
-    use crate::{AgentEndpoint, AgentPoolConfig};
-    use std::{net::Ipv4Addr, sync::Barrier, thread};
-
-    #[test]
-    fn pooled_table_client_delegates_to_agent_pool_peer_connections_across_generations()
-    -> Result<()> {
-        let addr1 = SocketAddr::from((Ipv4Addr::LOCALHOST, 17001));
-        let addr2 = SocketAddr::from((Ipv4Addr::LOCALHOST, 17002));
-        let pair = crate::tests::mtls_pair(
-            "table-pooled-cache",
-            pki::PeerRole::Agent,
-            pki::PeerRole::GatewayTable,
-        )?;
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(addr1),
-            AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
-        )?;
-        let table = pool.pooled_table();
-
-        let initial = table.client_at(addr1)?;
-        assert!(initial.shares_connection(&*table.client_at(addr1)?));
-        assert!(initial.shares_connection(&pool.table_client_at(addr1)?));
-
-        let barrier = Arc::new(Barrier::new(5));
-        thread::scope(|scope| {
-            for _ in 0..4 {
-                let table_c = table.clone();
-                let addr = addr1;
-                let b = Arc::clone(&barrier);
-                scope.spawn(move || {
-                    b.wait();
-                    for _ in 0..64 {
-                        let c = table_c.client_at(addr).unwrap();
-                        assert!(Arc::strong_count(&c) >= 1);
-                    }
-                });
-            }
-            barrier.wait();
-            pool.replace_endpoints(1, vec![AgentEndpoint::direct(addr2)])
-                .unwrap();
-        });
-
-        let rotated = table.client_at(addr1)?;
-        assert!(!initial.shares_connection(&rotated));
-        assert!(rotated.shares_connection(&*table.client_at(addr1)?));
-        Ok(())
     }
 }

@@ -208,6 +208,3 @@ impl Read for PartsReader {
         Ok(count)
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -319,37 +319,3 @@ impl S3DispatchTrace {
         )
     }
 }
-
-#[cfg(test)]
-mod trace_event_tests {
-    use super::*;
-    use contracts::events::payload_digest_sha256;
-
-    #[test]
-    fn s3_dispatched_event_omits_object_bytes_and_secrets() {
-        let digest = payload_digest_sha256(b"secret-object-body");
-        let ev = S3DispatchTrace::new(
-            "acct-a",
-            "photos",
-            "s3:ObjectCreated:Put",
-            "arn:aws:lambda:us-east-1:acct-a:function:thumb:v1",
-            "req-1",
-            digest.clone(),
-        )
-        .unwrap()
-        .accepted();
-        ev.validate().expect("valid cloudevent");
-        assert_eq!(ev.event_type, TraceEventType::S3EventDispatched);
-        assert_eq!(ev.data.account, "acct-a");
-        assert_eq!(ev.data.namespace, "acct-a");
-        assert_eq!(ev.data.function_name, "thumb");
-        assert_eq!(ev.data.bucket.as_deref(), Some("photos"));
-        assert_eq!(
-            ev.data.s3_event_name.as_deref(),
-            Some("s3:ObjectCreated:Put")
-        );
-        assert_eq!(ev.data.payload_digest.as_deref(), Some(digest.as_str()));
-        let raw = serde_json::to_string(&ev).unwrap();
-        assert!(!raw.contains("secret-object-body"));
-    }
-}

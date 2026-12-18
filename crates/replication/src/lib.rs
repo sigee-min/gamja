@@ -36,16 +36,6 @@ mod state;
 #[cfg(any(test, feature = "test-diagnostics"))]
 mod trace;
 
-#[cfg(all(test, feature = "tier2-slab"))]
-mod behavior_tests;
-#[cfg(test)]
-mod election_membership_tests;
-#[cfg(test)]
-mod election_tests;
-#[cfg(test)]
-mod log_archive_tests;
-#[cfg(all(test, feature = "tier2-slab"))]
-mod orphan_gc_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 

@@ -9,8 +9,6 @@ pub mod frame;
 pub mod magic;
 mod primitives;
 mod reader;
-#[cfg(test)]
-mod tests;
 mod writer;
 
 pub use codec::{

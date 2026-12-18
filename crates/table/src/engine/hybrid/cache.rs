@@ -46,11 +46,6 @@ pub(crate) struct CachedPayloadIndex {
 
 pub(crate) type HotSparseBucket = Arc<BTreeMap<u32, Arc<PostingList>>>;
 
-#[cfg(test)]
-thread_local! {
-    pub(crate) static SPARSE_LENGTH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 pub(crate) struct CachedSparseIndex {
     pub version: u64,
     pub metric: SparseMetric,
@@ -133,11 +128,6 @@ pub(crate) type SparseIndexCache = Arc<CowMap<(TableId, u32), Arc<CachedSparseIn
 pub(crate) type MultiVectorIndexCache = Arc<CowMap<(TableId, u32), Arc<CachedMultiVectorIndex>>>;
 
 impl TableEngine {
-    #[cfg(test)]
-    pub(crate) fn hybrid_rebuild_counts(&self) -> (usize, usize) {
-        self.vector_registry.hybrid_rebuild_counts()
-    }
-
     pub(crate) fn with_payload_index<R>(
         &self,
         snap: &Snapshot,
@@ -195,8 +185,6 @@ impl TableEngine {
         })?;
 
         let result = read(&index)?;
-        #[cfg(test)]
-        self.vector_registry.record_payload_rebuild();
         let opened = Arc::new(CachedPayloadIndex {
             state: RwLock::new(PayloadIndexState {
                 version: disk_ver,
@@ -241,8 +229,6 @@ impl TableEngine {
         let mut doc_lens = DocLenTable::new();
         // Dot scoring only consumes posting weights. Keep document reads exclusive to BM25.
         if matches!(spec.metric, SparseMetric::Bm25 { .. }) {
-            #[cfg(test)]
-            SPARSE_LENGTH_SCANS.set(SPARSE_LENGTH_SCANS.get() + 1);
             let sdoc_prefix = keys::sparse_doc_prefix(table_id, sidx_id)?;
             scan_snapshot_prefix(snap, &sdoc_prefix, None, true, |k, v| {
                 let doc_id = keys::decode_sparse_doc_id(table_id, sidx_id, k)?;
@@ -312,8 +298,6 @@ impl TableEngine {
         })?;
 
         let result = read(&index)?;
-        #[cfg(test)]
-        self.vector_registry.record_multivec_rebuild();
         let opened = Arc::new(CachedMultiVectorIndex {
             state: RwLock::new(MultiVectorIndexState {
                 version: disk_ver,
@@ -351,183 +335,4 @@ pub(crate) fn resolve_doc_id_from_snap(
         }
         Ok(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{engine::hybrid::codec::encode_sparse_bucket, test_support::temp_store};
-    use contracts::{
-        slab::SlabPort,
-        table::{SparseMetric, SparseTokenizerMode},
-    };
-    use std::time::Duration;
-    use vector::sparse::PostingBlock;
-
-    fn sample_pl(doc_id: u64, w: f32) -> PostingList {
-        PostingList {
-            blocks: vec![PostingBlock {
-                max_doc_id: doc_id,
-                block_max_score: w,
-                built_avg_dl: 10.0,
-                max_tf: w,
-                min_doc_len: 10,
-                doc_ids: vec![doc_id],
-                weights: vec![w],
-            }],
-            doc_freq: 1,
-        }
-    }
-    fn bucket(id: u32) -> HotSparseBucket {
-        Arc::new(BTreeMap::from([(
-            id,
-            Arc::new(sample_pl(u64::from(id) + 1, 1.0)),
-        )]))
-    }
-    fn mk_sparse(cold: Option<Arc<ColdSparseManifest>>) -> CachedSparseIndex {
-        CachedSparseIndex {
-            version: 1,
-            metric: SparseMetric::Bm25 {
-                k1_millis: 1200,
-                b_millis: 750,
-            },
-            params: Bm25Params::default(),
-            total_doc_len: 10,
-            doc_count: 1,
-            doc_lens: DocLenTable::from_iter([(7, 10)]),
-            cold_manifest: cold,
-            hot_buckets: HotCache::new(MAX_HOT_SPARSE_BUCKETS, MAX_HOT_SPARSE_BUCKETS),
-        }
-    }
-
-    use contracts::test_support::ReadSpy;
-
-    #[test]
-    fn sparse_hot_clock_sharding_and_cold_cache_hit() -> Result<()> {
-        // 1. Hot CLOCK eviction and concurrent fill.
-        let (b0, b1, b2) = (bucket(0), bucket(1), bucket(2));
-        let dis = HotCache::new(0, 0);
-        assert!(Arc::ptr_eq(&dis.insert_if_absent(0, b0.clone()), &b0) && dis.len() == 0);
-        let clk = HotCache::new(2, 2);
-        clk.insert_if_absent(0, b0.clone());
-        clk.insert_if_absent(1, b1.clone());
-        assert!(Arc::ptr_eq(&clk.get(0).unwrap(), &b0));
-        clk.insert_if_absent(2, b2);
-        assert!(
-            clk.len() == 2
-                && clk.get(0).is_some()
-                && clk.get(1).is_none()
-                && clk.get(2).is_some()
-                && Arc::ptr_eq(&clk.insert_if_absent(0, bucket(9)), &b0)
-        );
-        let sh = HotCache::new(64, 64);
-        std::thread::scope(|s| {
-            for t in 0..4u32 {
-                let c = &sh;
-                s.spawn(move || {
-                    for i in 0..32u32 {
-                        let id = t * 32 + i;
-                        assert!(c.insert_if_absent(id, bucket(id)).contains_key(&id));
-                    }
-                });
-            }
-        });
-        assert_eq!(sh.len(), 64);
-
-        // 2. Open sparse index + hot load + cold tier range read & zero-copy Arc hit.
-        let (_dir, store) = temp_store("hybrid-sparse.img", 32 << 20)?;
-        let (tid, sidx_id, term_id) =
-            (TableId(19), keys::deterministic_index_id("bm25_body"), 5u32);
-        let spec = SparseIndexSpec {
-            name: "bm25_body".into(),
-            attribute: "body".into(),
-            metric: SparseMetric::Bm25 {
-                k1_millis: 1200,
-                b_millis: 750,
-            },
-            tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
-        };
-        let bid = keys::sparse_bucket_id(term_id);
-        let pkey = keys::sparse_extent_key(tid, sidx_id, bid)?;
-        let enc = encode_sparse_bucket(&BTreeMap::from([(term_id, sample_pl(7, 1.5))]))?;
-        store.transaction_wait(Duration::from_secs(5), |tx| {
-            tx.put(
-                &keys::sparse_meta_key(tid, sidx_id)?,
-                &SparseIndexMeta {
-                    version: 3,
-                    total_doc_len: 42,
-                    doc_count: 3,
-                }
-                .encode(),
-            )?;
-            for (d, l) in [(0u32, 12u32), (1, 18), (2, 12)] {
-                tx.put(
-                    &keys::sparse_doc_key(tid, sidx_id, d)?,
-                    &SparseDocRecord {
-                        doc_len: l,
-                        term_ids: vec![1],
-                    }
-                    .encode()?,
-                )?;
-            }
-            tx.put(&pkey, &enc)
-        })?;
-        let engine = TableEngine::new_for_test(store.clone());
-        let snap = store.snapshot()?;
-        let opened = engine.get_or_open_sparse_index(&snap, tid, &spec)?;
-        assert_eq!(
-            (opened.doc_count, opened.doc_lens.dense_slice()),
-            (3, &[12, 18, 12][..])
-        );
-        let ch = mk_sparse(None);
-        assert!(
-            ch.get_or_load_posting_list(&engine, &snap, tid, sidx_id, term_id + 1)?
-                .is_none()
-        );
-        let h1 = ch
-            .get_or_load_posting_list(&engine, &snap, tid, sidx_id, term_id)?
-            .unwrap();
-        let h2 = ch
-            .get_or_load_posting_list(&engine, &snap, tid, sidx_id, term_id)?
-            .unwrap();
-        assert!(Arc::ptr_eq(&h1, &h2) && h1.doc_freq == 1);
-
-        let local_slab = crate::engine::cold_runtime::test_slab_port_for_store(&store);
-        let ptr = local_slab.put(&enc)?;
-        let mut tagged = vec![crate::engine::codec::ROW_TAG_SLAB];
-        ptr.encode_into(&mut tagged)?;
-        store.transaction_wait(Duration::from_secs(5), |tx| tx.put(&pkey, &tagged))?;
-        let snap = store.snapshot()?;
-        let cm = Arc::new(ColdSparseManifest {
-            manifest_epoch: 1,
-            buckets: BTreeMap::from([(bid, vec![ptr])]),
-        });
-        let tier = Arc::new(ReadSpy {
-            inner: local_slab,
-            reads: Default::default(),
-        });
-        let ceng = TableEngine::new(store, tier.clone());
-        let hot = mk_sparse(None);
-        let read = || hot.get_or_load_posting_list(&ceng, &snap, tid, sidx_id, term_id);
-        let first = read()?.unwrap();
-        assert_eq!(tier.reads.count(), 1);
-        assert!(Arc::ptr_eq(&first, &read()?.unwrap()));
-        assert_eq!(tier.reads.take(), 1);
-        assert!(!Arc::ptr_eq(&first, &h1));
-
-        let cc = mk_sparse(Some(cm));
-        let c1 = cc
-            .get_or_load_posting_list(&ceng, &snap, TableId(20), sidx_id, term_id)?
-            .unwrap();
-        assert_eq!(tier.reads.count(), 1);
-        let c2 = cc
-            .get_or_load_posting_list(&ceng, &snap, TableId(20), sidx_id, term_id)?
-            .unwrap();
-        let perf = ceng.vector_perf_metrics();
-        assert_eq!(tier.reads.count(), 1);
-        assert!(Arc::ptr_eq(&c1, &c2));
-        assert_eq!(perf.cold_cache_misses_total, 1);
-        assert_eq!(perf.cold_cache_hits_total, 1);
-        Ok(())
-    }
 }

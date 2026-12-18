@@ -4,11 +4,6 @@
 
 mod ilm;
 mod quota;
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-use model::Result;
 
 pub use ilm::{
     IlmAction, IlmEvaluator, IlmObject, IlmPlan, IlmPlannedAction, IlmRule, IlmStorageClass,

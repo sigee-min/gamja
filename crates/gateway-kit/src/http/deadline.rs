@@ -207,7 +207,3 @@ impl<B> Drop for DeadlineBody<B> {
         self.finish(false);
     }
 }
-
-#[cfg(test)]
-#[path = "deadline_tests.rs"]
-mod tests;

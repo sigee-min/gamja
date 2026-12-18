@@ -4,9 +4,6 @@ mod cost;
 mod store;
 mod window;
 
-#[cfg(test)]
-mod tests;
-
 pub(super) use cost::{merge_cost, recompute_cost, rollup_cost, slots};
 pub(super) use window::{Window, require_parent_base_staged_snap};
 

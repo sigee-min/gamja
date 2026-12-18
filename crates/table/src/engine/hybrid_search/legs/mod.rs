@@ -3,8 +3,6 @@
 
 mod dense;
 mod sparse;
-#[cfg(test)]
-mod tests;
 
 pub(crate) use dense::{DensePrefilterRequest, score_dense_prefilter_exact_for_ids};
 

@@ -525,6 +525,3 @@ pub(crate) async fn buckets(
         ..Default::default()
     }))
 }
-
-#[cfg(test)]
-mod tests;

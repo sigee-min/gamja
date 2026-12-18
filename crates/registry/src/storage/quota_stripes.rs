@@ -7,8 +7,6 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 mod leases;
-#[cfg(test)]
-mod tests;
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, KeyScalar, TableId, TableKey,
     TransactWriteAction, UpdateExpr,

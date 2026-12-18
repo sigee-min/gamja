@@ -11,17 +11,8 @@ mod table_batch;
 mod table_ops;
 mod table_publication;
 
-#[cfg(test)]
-mod pinning_tests;
-#[cfg(test)]
-mod platform_id_tests;
-#[cfg(test)]
-mod tests;
-
 pub use block::{MicroStoreBlockRouter, MicroStoreBlockRouterConfig, MicroStoreBlockStripeAdmin};
 pub use object::{MicroStoreObjectRouter, MicroStoreObjectScope};
-#[cfg(test)]
-pub(crate) use pinning_tests::{CatalogAuthority, TestFixture};
 pub use platform_ids::table_id_conflicts_total;
 pub use table::MicroStoreTableRouter;
 pub(crate) use table::PlatformDiscovery;

@@ -12,19 +12,13 @@ impl PooledTableClient {
         // A cached group only orders probes. Even on a hit the agent must
         // fetch a fresh directory, and no lock spans the RPC.
         let first = preferred.and_then(|id| self.pool.try_group_endpoint(id));
-        if let Some(ep) = &first {
-            match lookup(&self.pool.platform_table_client_at(ep.address)?) {
-                Err(Error::NotFound) => {}
-                result => return result,
-            }
-        }
-        for ep in self.pool.platform_metadata_candidates()? {
-            if first
-                .as_ref()
-                .is_some_and(|tried| tried.address == ep.address)
-            {
-                continue;
-            }
+        let first_addr = first.as_ref().map(|ep| ep.address);
+        let candidates = self.pool.platform_metadata_candidates()?;
+        for ep in first.into_iter().chain(
+            candidates
+                .into_iter()
+                .filter(|ep| Some(ep.address) != first_addr),
+        ) {
             match lookup(&self.pool.platform_table_client_at(ep.address)?) {
                 Err(Error::NotFound) => continue,
                 result => return result,

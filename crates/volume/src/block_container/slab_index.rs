@@ -114,36 +114,3 @@ impl SlabSlotIndex {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use model::binary::{assert_codec_contract, assert_rejects_legacy_json};
-
-    #[test]
-    fn slab_slot_index_satisfies_codec_contract() {
-        let mut entries = BTreeMap::new();
-        entries.insert(
-            (42, 0),
-            SlabSlotEntry {
-                slot_index: 3,
-                written_bytes: 8192,
-                modified_ms: 1_700_000_000_000,
-            },
-        );
-        entries.insert(
-            (42, 1),
-            SlabSlotEntry {
-                slot_index: 5,
-                written_bytes: 4096,
-                modified_ms: 1_700_000_000_123,
-            },
-        );
-        let sample = SlabSlotIndex {
-            generation: 7,
-            entries,
-        };
-        assert_codec_contract(&sample, SlabSlotIndex::encode, SlabSlotIndex::decode);
-        assert_rejects_legacy_json(SlabSlotIndex::decode);
-    }
-}

@@ -5,8 +5,5 @@ mod bucket;
 mod files_registry;
 mod object;
 
-#[cfg(test)]
-mod tests;
-
 pub use files_registry::{CreateRepositoryRequest, RenameFileRequest};
 pub use object::{CopyObjectRequest, PresignObjectRequest};

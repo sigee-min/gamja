@@ -295,7 +295,7 @@ fn plain_table_schema(id: TableId, name: &str) -> TableSchema {
         throughput: Default::default(),
         created_at_ms: 1,
         incarnation: 1,
-        ownership: Default::default(),
+        ownership: contracts::table::TableOwnership::user("root"),
     }
     .into_schema(id);
     s.incarnation = 1;
@@ -633,11 +633,66 @@ fn maximum_size_backfill_page_fits_body_budget() {
     assert_eq!(backfill_batch_limits(MAX_AUTO_RAG_OBJECT_BYTES, 4), (1, 1));
 }
 
+type BeforeWrite = Box<dyn FnOnce() -> Result<()> + Send>;
+
+struct FaultBridge {
+    inner: Arc<crate::table_runtime::PoolDurabilityBridge>,
+    before_write: parking_lot::Mutex<Option<BeforeWrite>>,
+}
+
+impl FaultBridge {
+    fn new(runtime: &crate::table_runtime::TableRuntime) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::clone(runtime.bridge()),
+            before_write: parking_lot::Mutex::new(None),
+        })
+    }
+}
+
+impl contracts::storage::KvDurabilityPort for FaultBridge {
+    fn table_acquisitions(
+        self: Arc<Self>,
+    ) -> Result<Option<Box<dyn contracts::slab::acquisition::TableAcquisitions>>> {
+        Arc::clone(&self.inner).table_acquisitions()
+    }
+    fn read_fence(&self, scope_id: u64, key_hint: Option<&[u8]>) -> Result<()> {
+        self.inner.read_fence(scope_id, key_hint)
+    }
+    fn after_commit(&self, scope_id: u64, generation: u64) -> Result<()> {
+        self.inner.after_commit(scope_id, generation)
+    }
+    fn before_write(&self, scope_id: u64) -> Result<()> {
+        let hook = self.before_write.lock().take();
+        if let Some(hook) = hook {
+            hook()?;
+        }
+        self.inner.before_write(scope_id)
+    }
+    fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+        self.inner.commit_kv_ops(scope_id, encoded_ops)
+    }
+    fn commit_kv_ops_with_generation(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+    ) -> Result<Option<u64>> {
+        self.inner
+            .commit_kv_ops_with_generation(scope_id, encoded_ops)
+    }
+    fn commit_conditional_kv_ops(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+    ) -> Result<contracts::storage::KvCommitStatus> {
+        self.inner.commit_conditional_kv_ops(scope_id, encoded_ops)
+    }
+}
+
 #[test]
 fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fx = SingleNodeFixture::create(&dir.path().join("swap-retry.img"), 64 << 20)?;
-    let delay = super::tests::FaultBridge::new(&fx.tr);
+    let delay = FaultBridge::new(&fx.tr);
     let engine = table::engine::TableEngine::with_bridge(
         fx.owner.raw_store(),
         delay.clone(),
@@ -1074,7 +1129,7 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
         }
         .into_policy(1)?;
         let tid = TableId(500 + idx as u64);
-        let schema = default_rag_table_schema(tid, &p)?;
+        let schema = default_rag_table_schema(tid, &p, "root")?;
         engine.create_table(&schema)?;
         rt.upsert_policy(&p, UpsertPrecondition::Any)?;
     }
@@ -1156,7 +1211,11 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
         updated_at_ms: 1,
     };
     let foreign_id = TableId(599);
-    engine.create_table(&default_rag_table_schema(foreign_id, &foreign_policy)?)?;
+    engine.create_table(&default_rag_table_schema(
+        foreign_id,
+        &foreign_policy,
+        "root",
+    )?)?;
     rt.upsert_policy(&foreign_policy, UpsertPrecondition::Any)?;
     let err = rt
         .put_bucket_auto_index(&put_req("conflict", true))
@@ -1223,7 +1282,8 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
     };
     rt.zero_egress_worker()
         .put_bucket_creation_intent("retry-create", &intent)?;
-    let mut retry_spec = TableSpec::from(default_rag_table_schema(TableId(1), &retry_policy)?);
+    let mut retry_spec =
+        TableSpec::from(default_rag_table_schema(TableId(1), &retry_policy, "root")?);
     retry_spec.incarnation = intent.incarnation;
     let created = rt.catalog_port().create_bound_table(
         &retry_spec,
@@ -1303,7 +1363,7 @@ fn missing_job_never_authorizes_adoption_or_cleanup() -> Result<()> {
         .into_policy(1)?;
 
         policy.policy_id = contracts::auto_rag::bucket_auto_index_policy_id(bucket)?;
-        engine.create_table(&default_rag_table_schema(tid, &policy)?)?;
+        engine.create_table(&default_rag_table_schema(tid, &policy, "root")?)?;
         rt.upsert_policy(&policy, UpsertPrecondition::Any)?;
 
         assert!(rt.enqueue_cloud_event(
@@ -1399,7 +1459,7 @@ fn borrowed_legacy_table_keeps_mixed_rows_and_resumes_partial_backfill() -> Resu
 
     let policy = legacy_dense_policy("borrowed", "prov-a")?;
     let tid = TableId(601);
-    engine.create_table(&default_rag_table_schema(tid, &policy)?)?;
+    engine.create_table(&default_rag_table_schema(tid, &policy, "root")?)?;
     rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
     for key in ["existing.txt", "missing.txt"] {
         reader.put("borrowed", key, "legacy", b"searchable document".to_vec());
@@ -1536,7 +1596,7 @@ fn ordinary_policy_accepts_live_ingest_without_adoption() -> Result<()> {
     rag.seed_offline()?;
     let policy = legacy_dense_policy("empty-legacy", "prov-a")?;
     let tid = TableId(601);
-    let mut schema = default_rag_table_schema(tid, &policy)?;
+    let mut schema = default_rag_table_schema(tid, &policy, "root")?;
     schema.vector_indexes[0].nlist = 4;
     engine.create_table(&schema)?;
     rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
@@ -1568,7 +1628,7 @@ fn disabled_policy_without_reservation_cannot_claim_existing_table() -> Result<(
     let mut policy = legacy_dense_policy(bucket, "prov-a")?;
     policy.enabled = false;
     let table_id = TableId(712);
-    engine.create_table(&default_rag_table_schema(table_id, &policy)?)?;
+    engine.create_table(&default_rag_table_schema(table_id, &policy, "root")?)?;
     rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
 
     assert!(rag.put_bucket_auto_index(&put_req(bucket, true)).is_err());
@@ -1634,7 +1694,7 @@ fn disable_before_create_rejects_unrelated_compatible_table() -> Result<()> {
     let worker = rag.zero_egress_worker();
     assert!(worker.has_disabled_bucket_reservation(&bm25_policy.policy_id)?);
     let bm25_tid = TableId(710);
-    engine.create_table(&default_rag_table_schema(bm25_tid, &bm25_policy)?)?;
+    engine.create_table(&default_rag_table_schema(bm25_tid, &bm25_policy, "root")?)?;
     let err = rag
         .put_bucket_auto_index(&put_req("bm25-bkt", true))
         .expect_err("disabled reservation must not adopt a later user table");
@@ -1652,7 +1712,7 @@ fn disable_before_create_rejects_unrelated_compatible_table() -> Result<()> {
     let disabled_dense = rag.put_bucket_auto_index(&disable_dense)?;
     let dense_policy = rag.get_policy(&disabled_dense.policy_id)?.unwrap();
     let dense_tid = TableId(711);
-    engine.create_table(&default_rag_table_schema(dense_tid, &dense_policy)?)?;
+    engine.create_table(&default_rag_table_schema(dense_tid, &dense_policy, "root")?)?;
     let mut enable_dense = put_req("dense-bkt", true);
     enable_dense.provider_id = Some("prov-a".into());
     let dense_err = rag
@@ -1703,7 +1763,7 @@ fn failed_legacy_dense_reconcile_leaves_live_ingest_working() -> Result<()> {
     rag.seed_offline()?;
     let policy = legacy_dense_policy("legacy-dense", "prov-a")?;
     let tid = TableId(601);
-    engine.create_table(&default_rag_table_schema(tid, &policy)?)?;
+    engine.create_table(&default_rag_table_schema(tid, &policy, "root")?)?;
     rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
 
     let missing = rag.provider("local", "prov-a")?;

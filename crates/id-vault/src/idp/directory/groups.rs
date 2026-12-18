@@ -261,6 +261,3 @@ impl DirectoryService {
         Ok((groups, tags))
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -454,7 +454,7 @@ fn three_node_group_commit_follower_reads_failover_under_3s_and_two_down_fails_c
     let (tgid, schema) = (
         group_id(77),
         de::<TableSchema>(
-            r#"{"id":77,"name":"follower_read_tbl","ownership":"User","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1000,"incarnation":0,"stream_specification":null,"schema_version":0}"#,
+            r#"{"id":77,"name":"follower_read_tbl","ownership":{"User":{"namespace":"root"}},"key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1000,"incarnation":0,"stream_specification":null,"schema_version":0}"#,
         ),
     );
     let dir77: PartitionDirectorySnapshot = de(&format!(

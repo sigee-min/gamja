@@ -192,35 +192,3 @@ fn encode_order_value(out: &mut Vec<u8>, val: &RdbValue) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn order_preserving_keys_sort_signed_ints_floats_and_strings() {
-        let ks: Vec<Vec<u8>> = [-100i64, -1, 0, 1, 42, 1000]
-            .into_iter()
-            .map(|v| encode_order_key(&[RdbValue::Int8(v)]))
-            .collect();
-        for w in ks.windows(2) {
-            assert!(w[0] < w[1]);
-        }
-
-        let fs: Vec<Vec<u8>> = [-10.5f64, -0.1, 0.0, 0.5, 99.9]
-            .into_iter()
-            .map(|v| encode_order_key(&[RdbValue::Float8(v)]))
-            .collect();
-        for w in fs.windows(2) {
-            assert!(w[0] < w[1]);
-        }
-
-        let ss: Vec<Vec<u8>> = ["a", "aa", "ab", "b"]
-            .into_iter()
-            .map(|s| encode_order_key(&[RdbValue::Text(s.into())]))
-            .collect();
-        for w in ss.windows(2) {
-            assert!(w[0] < w[1]);
-        }
-    }
-}

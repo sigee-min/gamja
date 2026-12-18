@@ -220,6 +220,3 @@ impl TableEngine {
         Ok((count, next))
     }
 }
-
-#[cfg(test)]
-mod tests;

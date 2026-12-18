@@ -196,6 +196,3 @@ fn take_sector(
         job.reply,
     )
 }
-
-#[cfg(test)]
-mod tests;

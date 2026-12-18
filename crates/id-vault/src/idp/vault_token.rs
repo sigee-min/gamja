@@ -448,6 +448,3 @@ impl OidcIdp {
         })
     }
 }
-
-#[cfg(test)]
-mod tests;

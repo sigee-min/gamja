@@ -39,11 +39,7 @@ impl BucketUpdate {
             return Ok(Self::Keep);
         }
         let replacement = next
-            .map(|rate| {
-                #[cfg(test)]
-                BUCKET_CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
-                AtomicTokenBucket::new(rate, now_ms)
-            })
+            .map(|rate| AtomicTokenBucket::new(rate, now_ms))
             .transpose()?;
         Ok(Self::Replace(replacement))
     }
@@ -82,17 +78,6 @@ impl ScopeRateUpdate {
         self.iops.apply(&mut buckets.iops);
         self.bw.apply(&mut buckets.bw);
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    // Each test observes only constructors run on its own thread.
-    static BUCKET_CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(super) fn bucket_constructions() -> usize {
-    BUCKET_CONSTRUCTIONS.with(std::cell::Cell::get)
 }
 
 impl ScopeRateBuckets {

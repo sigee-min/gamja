@@ -101,46 +101,6 @@ pub struct LogEntry<'a> {
     pub fields: &'a [Field<'a>],
 }
 
-/// Write a single structured log record terminated by `\n` to `writer` when `entry.level >= min_level`.
-///
-/// Returns `true` when the record passed level filtering and was written.
-#[cfg(test)]
-pub fn log_to<W: IoWrite>(
-    writer: &mut W,
-    format: LogFormat,
-    min_level: LogLevel,
-    entry: &LogEntry<'_>,
-) -> bool {
-    if !entry.level.is_enabled(min_level) {
-        return false;
-    }
-    let span_req_id =
-        current_request_id().filter(|_| !entry.fields.iter().any(|f| f.key == "request_id"));
-    let mut combined: Vec<Field<'_>>;
-    let fields: &[Field<'_>] = if let Some(ref req_id) = span_req_id {
-        combined = Vec::with_capacity(entry.fields.len() + 1);
-        combined.push(Field::str("request_id", req_id));
-        combined.extend_from_slice(entry.fields);
-        &combined
-    } else {
-        entry.fields
-    };
-    let mut line =
-        String::with_capacity(98 + entry.component.len() + entry.message.len() + fields.len() * 24);
-    format_record_into(
-        format,
-        entry.timestamp_ms,
-        entry.level,
-        entry.component,
-        entry.message,
-        fields,
-        &mut line,
-    );
-    line.push('\n');
-    let _ = writer.write_all(line.as_bytes());
-    true
-}
-
 /// Emit a structured log record to `stderr` (and any active [`LogCapture`] taps)
 /// in a single atomic write when enabled.
 pub fn log(level: LogLevel, component: &str, message: &str, fields: &[Field<'_>]) {

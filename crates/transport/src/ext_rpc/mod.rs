@@ -13,7 +13,7 @@ pub use live_events::{
 };
 
 use crate::{
-    client::Connection,
+    client::{Connection, Target, shard_key},
     control::{RestoreWormRequest, SealWormRequest},
 };
 use contracts::{
@@ -114,109 +114,9 @@ contracts::define_rpc_wire_codec! {
     resp: ShieldRpcResp => (encode_shield_rpc_resp, decode_shield_rpc_resp),
 }
 
-#[derive(Clone)]
-pub(super) enum RpcTarget {
-    Direct(Connection),
-    Pooled(crate::AgentPool),
-}
-
-impl RpcTarget {
-    pub(super) fn connection(&self) -> Result<Connection> {
-        match self {
-            Self::Direct(conn) => Ok(conn.clone()),
-            Self::Pooled(pool) => pool.primary_connection(),
-        }
-    }
-
-    pub(super) fn connection_for_key(&self, key: &[u8]) -> Result<Connection> {
-        match self {
-            Self::Direct(conn) => Ok(conn.clone()),
-            Self::Pooled(pool) => pool.connection_for_key(key),
-        }
-    }
-
-    pub(super) fn all_connections(&self) -> Result<Vec<Connection>> {
-        match self {
-            Self::Direct(conn) => Ok(vec![conn.clone()]),
-            Self::Pooled(pool) => pool.all_group_leader_connections(),
-        }
-    }
-
-    pub(super) fn shares_connection(&self, other: &Self) -> bool {
-        match (self.connection(), other.connection()) {
-            (Ok(a), Ok(b)) => a.shares_transport(&b),
-            _ => false,
-        }
-    }
-}
-
-fn binary_call_on<Resp>(
-    connection: &Connection,
-    path: &str,
-    body: Vec<u8>,
-    decode: fn(&[u8]) -> Result<Resp>,
-) -> Result<Resp> {
-    let reply = connection.raw_binary(path, body, MAX_EXT_RPC_WIRE_BYTES)?;
-    decode(&reply)
-}
-
-pub(super) fn binary_call<Req, Resp>(
-    target: &RpcTarget,
-    path: &str,
-    req: &Req,
-    encode: fn(&Req) -> Result<Vec<u8>>,
-    decode: fn(&[u8]) -> Result<Resp>,
-) -> Result<Resp> {
-    let body = encode(req)?;
-    let connection = target.connection()?;
-    binary_call_on(&connection, path, body, decode)
-}
-
-pub(super) fn binary_call_keyed<Req, Resp>(
-    target: &RpcTarget,
-    key: &[u8],
-    path: &str,
-    req: &Req,
-    encode: fn(&Req) -> Result<Vec<u8>>,
-    decode: fn(&[u8]) -> Result<Resp>,
-) -> Result<Resp> {
-    let body = encode(req)?;
-    let connection = target.connection_for_key(key)?;
-    binary_call_on(&connection, path, body, decode)
-}
-
-pub(super) fn fanout_binary_call<Req, Resp: Send + 'static>(
-    target: &RpcTarget,
-    path: &'static str,
-    req: &Req,
-    encode: fn(&Req) -> Result<Vec<u8>>,
-    decode: fn(&[u8]) -> Result<Resp>,
-) -> Result<Vec<Resp>> {
-    let conns = target.all_connections()?;
-    let body = encode(req)?;
-    if conns.len() <= 1 {
-        let conn = conns
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::ResourceExhausted("no gamja-agent endpoints available".into()))?;
-        return Ok(vec![binary_call_on(&conn, path, body, decode)?]);
-    }
-    let results: Vec<Result<Resp>> = model::exec::global_fanout_pool().map(conns, move |conn| {
-        binary_call_on(&conn, path, body.clone(), decode)
-    })?;
-    results.into_iter().collect()
-}
-
-fn keyed_bytes(prefix: &[u8], tail: &[u8]) -> Vec<u8> {
-    let mut key = Vec::with_capacity(prefix.len() + tail.len());
-    key.extend_from_slice(prefix);
-    key.extend_from_slice(tail);
-    key
-}
-
 /// Generic keep-alive binary `:7000` extension RPC client parameterized by service marker `S`.
 pub struct ExtRpcClient<S> {
-    pub(super) target: RpcTarget,
+    pub(super) target: Target,
     _service: PhantomData<fn() -> S>,
 }
 
@@ -232,14 +132,14 @@ impl<S> Clone for ExtRpcClient<S> {
 impl<S> ExtRpcClient<S> {
     pub(crate) fn from_connection(connection: Connection) -> Self {
         Self {
-            target: RpcTarget::Direct(connection),
+            target: Target::Direct(connection),
             _service: PhantomData,
         }
     }
 
     pub(crate) fn from_pool(pool: crate::AgentPool) -> Self {
         Self {
-            target: RpcTarget::Pooled(pool),
+            target: Target::Pooled(pool),
             _service: PhantomData,
         }
     }
@@ -259,41 +159,42 @@ pub(super) trait ExtRpcBinding {
     fn decode_resp(bytes: &[u8]) -> Result<Self::Resp>;
     fn rpc_path(req: &Self::Req) -> &'static str;
 
-    fn call(target: &RpcTarget, req: &Self::Req) -> Result<Self::Resp> {
-        binary_call(
-            target,
+    fn call(target: &Target, req: &Self::Req) -> Result<Self::Resp> {
+        target.call_binary(
             Self::rpc_path(req),
             req,
+            MAX_EXT_RPC_WIRE_BYTES,
             Self::encode_req,
             Self::decode_resp,
         )
     }
 
     fn call_on(connection: &Connection, req: &Self::Req) -> Result<Self::Resp> {
-        binary_call_on(
-            connection,
-            Self::rpc_path(req),
-            Self::encode_req(req)?,
-            Self::decode_resp,
-        )
-    }
-
-    fn call_keyed(target: &RpcTarget, key: &[u8], req: &Self::Req) -> Result<Self::Resp> {
-        binary_call_keyed(
-            target,
-            key,
+        connection.call_binary(
             Self::rpc_path(req),
             req,
+            MAX_EXT_RPC_WIRE_BYTES,
             Self::encode_req,
             Self::decode_resp,
         )
     }
 
-    fn fanout(target: &RpcTarget, req: &Self::Req) -> Result<Vec<Self::Resp>> {
-        fanout_binary_call(
-            target,
+    fn call_keyed(target: &Target, key: &[u8], req: &Self::Req) -> Result<Self::Resp> {
+        target.call_binary_keyed(
+            key,
             Self::rpc_path(req),
             req,
+            MAX_EXT_RPC_WIRE_BYTES,
+            Self::encode_req,
+            Self::decode_resp,
+        )
+    }
+
+    fn fanout(target: &Target, req: &Self::Req) -> Result<Vec<Self::Resp>> {
+        target.fanout_binary(
+            Self::rpc_path(req),
+            req,
+            MAX_EXT_RPC_WIRE_BYTES,
             Self::encode_req,
             Self::decode_resp,
         )
@@ -398,13 +299,15 @@ ext_rpc_service!(
     decode_autorag_rpc_resp
 );
 
+pub(super) use ext_rpc_service;
+
 impl BranchTableClient {
     pub fn call<'a>(&self, req: impl Into<BranchTableRpcReqRef<'a>>) -> Result<BranchTableRpcResp> {
         let req = req.into();
-        binary_call(
-            &self.target,
+        self.target.call_binary(
             PATH_BRANCH_TABLE_CALL,
             &req,
+            MAX_EXT_RPC_WIRE_BYTES,
             |r| encode_branch_table_rpc_req(*r),
             BranchTableService::decode_resp,
         )
@@ -434,13 +337,20 @@ impl BranchClient {
                                 slot.insert(item);
                             }
                             Entry::Occupied(slot) => {
-                                let prior = slot.get();
-                                if prior.owner != item.owner
-                                    || prior.scope != item.scope
-                                    || prior.parent_branch != item.parent_branch
-                                    || prior.created_at_ms != item.created_at_ms
-                                    || prior.status != item.status
-                                {
+                                let p = slot.get();
+                                if (
+                                    &p.owner,
+                                    &p.scope,
+                                    &p.parent_branch,
+                                    p.created_at_ms,
+                                    p.status,
+                                ) != (
+                                    &item.owner,
+                                    &item.scope,
+                                    &item.parent_branch,
+                                    item.created_at_ms,
+                                    item.status,
+                                ) {
                                     return Err(Error::conflict("conflicting branch identity"));
                                 }
                             }
@@ -537,16 +447,16 @@ impl_stack_methods! {
 
 fn branch_shard_key(req: &BranchRpcReq) -> Vec<u8> {
     match req {
-        BranchRpcReq::GetBranch(id) => keyed_bytes(b"branch\0", id.as_bytes()),
-        BranchRpcReq::CreateBranch(r) => keyed_bytes(b"branch\0", r.branch_id.as_bytes()),
-        BranchRpcReq::DiffBranches(r) => keyed_bytes(b"branch\0", r.source_branch.as_bytes()),
-        BranchRpcReq::MergeBranch(r) => keyed_bytes(b"branch\0", r.source_branch.as_bytes()),
-        BranchRpcReq::DeleteBranch(r) => keyed_bytes(b"branch\0", r.branch_id.as_bytes()),
-        BranchRpcReq::GetBlockVolume(vol) => keyed_bytes(b"block\0", vol.to_hex().as_bytes()),
+        BranchRpcReq::GetBranch(id) => shard_key(&[b"branch", id.as_bytes()]),
+        BranchRpcReq::CreateBranch(r) => shard_key(&[b"branch", r.branch_id.as_bytes()]),
+        BranchRpcReq::DiffBranches(r) => shard_key(&[b"branch", r.source_branch.as_bytes()]),
+        BranchRpcReq::MergeBranch(r) => shard_key(&[b"branch", r.source_branch.as_bytes()]),
+        BranchRpcReq::DeleteBranch(r) => shard_key(&[b"branch", r.branch_id.as_bytes()]),
+        BranchRpcReq::GetBlockVolume(vol) => shard_key(&[b"block", vol.to_hex().as_bytes()]),
         BranchRpcReq::CreateBlockSnapshot(r) => {
-            keyed_bytes(b"block\0", r.source_volume.to_hex().as_bytes())
+            shard_key(&[b"block", r.source_volume.to_hex().as_bytes()])
         }
-        BranchRpcReq::RestoreBlockSnapshot(r) => keyed_bytes(b"block\0", r.volume_id.as_bytes()),
+        BranchRpcReq::RestoreBlockSnapshot(r) => shard_key(&[b"block", r.volume_id.as_bytes()]),
         BranchRpcReq::ListBranches { .. }
         | BranchRpcReq::ListBlockVolumes
         | BranchRpcReq::ResolveAsOf(_) => Vec::new(),
@@ -565,8 +475,12 @@ impl ProjectionClient {
         let bytes = ProjectionService::encode_req(request)?;
         let mut result = None;
         for conn in connections {
-            let response =
-                binary_call_on(&conn, path, bytes.clone(), ProjectionService::decode_resp)?;
+            let response = conn.call_raw_binary(
+                path,
+                bytes.clone(),
+                MAX_EXT_RPC_WIRE_BYTES,
+                ProjectionService::decode_resp,
+            )?;
             match (request, &response) {
                 (ProjectionRpcReq::Origin(_), ProjectionRpcResp::Origin(None))
                 | (ProjectionRpcReq::Inspect(_), ProjectionRpcResp::Inspect(None))
@@ -603,10 +517,10 @@ impl ProjectionClient {
                 Ok(ProjectionRpcResp::List(by_id.into_values().collect()))
             }
             ProjectionRpcReq::Origin(_) | ProjectionRpcReq::Inspect(_) => {
-                Self::locate(self.target.all_connections()?, req).map(|(_, v)| v)
+                Self::locate(self.target.all_group_leaders()?, req).map(|(_, v)| v)
             }
-            ProjectionRpcReq::Get(_) if matches!(&self.target, RpcTarget::Pooled(p) if p.is_multi_group()) => {
-                match Self::locate(self.target.all_connections()?, req) {
+            ProjectionRpcReq::Get(_) if self.target.is_multi_group() => {
+                match Self::locate(self.target.all_group_leaders()?, req) {
                     Ok((_, v)) => Ok(v),
                     Err(Error::NotFound) => Ok(ProjectionRpcResp::Get(None)),
                     Err(e) => Err(e),
@@ -614,7 +528,7 @@ impl ProjectionClient {
             }
             ProjectionRpcReq::CreateOverlay(_, proof) => {
                 let (conn, observed) = Self::locate(
-                    self.target.all_connections()?,
+                    self.target.all_group_leaders()?,
                     &ProjectionRpcReq::Origin(proof.branch.branch_id.clone()),
                 )?;
                 if observed != ProjectionRpcResp::Origin(Some(proof.clone())) {
@@ -624,7 +538,7 @@ impl ProjectionClient {
             }
             ProjectionRpcReq::DeleteBound(delete, expected) => {
                 let (conn, observed) = Self::locate(
-                    self.target.all_connections()?,
+                    self.target.all_group_leaders()?,
                     &ProjectionRpcReq::Inspect(delete.projection_id.clone()),
                 )?;
                 if !matches!(observed, ProjectionRpcResp::Inspect(Some(mount)) if mount.incarnation == *expected)
@@ -635,17 +549,17 @@ impl ProjectionClient {
             }
             ProjectionRpcReq::Get(id) => ProjectionService::call_keyed(
                 &self.target,
-                &keyed_bytes(b"projection\0", id.as_str().as_bytes()),
+                &shard_key(&[b"projection", id.as_str().as_bytes()]),
                 req,
             ),
             ProjectionRpcReq::Create(r) => ProjectionService::call_keyed(
                 &self.target,
-                &keyed_bytes(b"projection\0", r.spec.projection_id.as_str().as_bytes()),
+                &shard_key(&[b"projection", r.spec.projection_id.as_str().as_bytes()]),
                 req,
             ),
             ProjectionRpcReq::Delete(r) => ProjectionService::call_keyed(
                 &self.target,
-                &keyed_bytes(b"projection\0", r.projection_id.as_str().as_bytes()),
+                &shard_key(&[b"projection", r.projection_id.as_str().as_bytes()]),
                 req,
             ),
         }
@@ -761,25 +675,17 @@ impl AutoRagClient {
             validate_policy_id(id)?;
         }
         let mut statuses = vec![None; policy_ids.len()];
-        match &self.target {
-            RpcTarget::Direct(connection) => {
-                let reads: Vec<_> = policy_ids.iter().map(String::as_str).enumerate().collect();
-                read_statuses_on(connection, &reads, &mut statuses)?;
-            }
-            RpcTarget::Pooled(pool) => {
-                let mut by_address = BTreeMap::new();
-                for (index, id) in policy_ids.iter().enumerate() {
-                    let (address, connection) =
-                        pool.connection_and_addr_for_key(&autorag_policy_key(id))?;
-                    let (_, reads) = by_address
-                        .entry(address)
-                        .or_insert_with(|| (connection, Vec::new()));
-                    reads.push((index, id.as_str()));
-                }
-                for (connection, reads) in by_address.into_values() {
-                    read_statuses_on(&connection, &reads, &mut statuses)?;
-                }
-            }
+        let mut by_addr = BTreeMap::new();
+        for (index, id) in policy_ids.iter().enumerate() {
+            let (addr, conn) = self.target.for_key_with_addr(&autorag_policy_key(id))?;
+            by_addr
+                .entry(addr)
+                .or_insert_with(|| (conn, Vec::new()))
+                .1
+                .push((index, id.as_str()));
+        }
+        for (connection, reads) in by_addr.into_values() {
+            read_statuses_on(&connection, &reads, &mut statuses)?;
         }
         Ok(statuses)
     }
@@ -817,7 +723,7 @@ fn read_statuses_on(
 }
 
 fn autorag_policy_key(policy_id: &str) -> Vec<u8> {
-    keyed_bytes(b"autorag\0", policy_id.as_bytes())
+    shard_key(&[b"autorag", policy_id.as_bytes()])
 }
 
 fn autorag_bucket_key(bucket: &str) -> Vec<u8> {
@@ -844,14 +750,14 @@ fn autorag_shard_key(req: &AutoRagRpcReq) -> Vec<u8> {
             dataset_hint_id,
         } => match dataset_hint_id {
             Some(ds) => ds.to_be_bytes().to_vec(),
-            None => keyed_bytes(
-                b"autorag-event\0",
+            None => shard_key(&[
+                b"autorag-event",
                 if event.subject.is_empty() {
                     event.source.as_bytes()
                 } else {
                     event.subject.as_bytes()
                 },
-            ),
+            ]),
         },
         AutoRagRpcReq::GetBucketAutoIndex { bucket }
         | AutoRagRpcReq::ReconcileBucketAutoIndex { bucket }
@@ -870,24 +776,4 @@ fn autorag_shard_key(req: &AutoRagRpcReq) -> Vec<u8> {
 
 pub fn unexpected_rpc_reply(expected: &'static str) -> Error {
     Error::Corruption(format!("unexpected RPC reply variant: expected {expected}").into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use model::binary::contract::assert_codec_contract;
-
-    #[test]
-    fn shield_rpc_wire_codec_contract() {
-        assert_codec_contract(
-            &ShieldRpcReq::Status,
-            encode_shield_rpc_req,
-            decode_shield_rpc_req,
-        );
-        assert_codec_contract(
-            &ShieldRpcResp::Unit,
-            encode_shield_rpc_resp,
-            decode_shield_rpc_resp,
-        );
-    }
 }

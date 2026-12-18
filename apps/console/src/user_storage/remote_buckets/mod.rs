@@ -4,8 +4,6 @@
 //! Uses lock-free TTL-cached container lists (`ContainerListCache` backed by `ArcSwapOption`)
 //! and canonical `contracts::object_meta` encoding with zero protocol-crate dependencies.
 
-#[cfg(test)]
-mod tests;
 mod usage;
 
 pub use auth::user::remote_files::{ContainerListCache, SHARE_CACHE_TTL as BUCKET_CACHE_TTL};

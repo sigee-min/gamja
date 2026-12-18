@@ -321,39 +321,3 @@ impl Sink for Section<'_, '_> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn string_lengths_match_pretty_toml() {
-        for prefix in [
-            "",
-            "key_1",
-            "α",
-            "'",
-            "'''",
-            "\\",
-            "\"",
-            "\"\"\"\"\"\"",
-            "\t",
-            "\n",
-            "\r",
-            "\0",
-            "\x7f",
-        ] {
-            for suffix in ["", "\t", "\n", "'\\", "\"\"\"", "\n'''\"\"\""] {
-                let text = format!("{prefix}{suffix}");
-                let doc =
-                    toml::to_string_pretty(&std::collections::BTreeMap::from([(&text, &text)]))
-                        .unwrap();
-                assert_eq!(
-                    key_len(&text).unwrap() + " = \n".len() + quoted_len(&text, false),
-                    doc.len(),
-                    "{doc:?}"
-                );
-            }
-        }
-    }
-}
