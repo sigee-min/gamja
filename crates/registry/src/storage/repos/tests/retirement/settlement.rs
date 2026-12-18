@@ -197,3 +197,77 @@ fn finish_wins_duplicate_cancel_and_lease_takeover() {
     assert_eq!(out, BODY);
 }
 
+// Lose the producer after its PUT arrives, with the upload, intent, charge
+// and credit receipt already gone. Only the version's metadata will replay.
+fn delayed_put(state: &Arc<State>) {
+    let value = upload::create(state, REPO, "writer").unwrap();
+    let id = &value.binding.id;
+    let nonce = wire::id().unwrap();
+    let entry = format!("intent/{:020}/{id}/{nonce}", value.expires);
+    let intent = Intent {
+        binding: value.binding.clone(),
+        claimed: false,
+        key: format!("upload-data/{id}/{nonce}"),
+        bytes: 0,
+    };
+    let rev = storage::put_intent(state, &entry, &intent, value.expires).unwrap();
+    let metadata = intent.put_metadata(&entry, rev).unwrap();
+    upload::cleanup(state, 16).unwrap();
+    assert!(
+        storage::load_upload_kv::<Upload>(state, &upload::key(id))
+            .unwrap()
+            .is_none()
+    );
+    assert!(!quota_stripes::tracked(state, id, &intent.key).unwrap());
+    assert!(
+        storage::cleanup_page(state, CleanupQueue::Credit, 16)
+            .unwrap()
+            .is_empty()
+    );
+    state
+        .objects
+        .put_object_bytes(
+            state.config.dataset,
+            &intent.key,
+            BODY,
+            ObjectCondition::Missing,
+            &metadata,
+        )
+        .unwrap();
+}
+
+fn check_delayed_put(state: &Arc<State>) {
+    let ds = state.config.dataset;
+    let page = state
+        .objects
+        .list_objects(ds, "upload-data/", None, 16)
+        .unwrap();
+    assert_eq!(page.objects.len(), 1);
+    let late = &page.objects[0];
+    let prefix = late.key.rsplit_once('/').unwrap().0;
+    let mut unrelated = Vec::new();
+    for metadata in [&[][..], late.application_metadata.as_slice()] {
+        let key = format!("{prefix}/{}", wire::id().unwrap());
+        let info = state
+            .objects
+            .put_object_bytes(ds, &key, BODY, ObjectCondition::Missing, metadata)
+            .unwrap()
+            .into_info();
+        unrelated.push(info);
+    }
+    upload::cleanup(state, 16).unwrap();
+    assert!(matches!(
+        state.objects.head_object(ds, &late.key),
+        Err(model::Error::NotFound)
+    ));
+    for info in unrelated {
+        assert_eq!(
+            state.objects.head_object(ds, &info.key).unwrap().version,
+            info.version
+        );
+        state
+            .objects
+            .delete_object(ds, &info.key, ObjectCondition::Version(info.version))
+            .unwrap();
+    }
+}
