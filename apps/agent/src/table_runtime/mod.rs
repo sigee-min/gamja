@@ -93,7 +93,6 @@ impl Default for TableRuntimeConfig {
 }
 
 /// Hosts `TableEngine` with Tier 1 `Runtime` durability bridging and Prometheus telemetry.
-#[derive(Clone)]
 pub struct TableRuntime {
     pub(crate) store: Arc<Store>,
     pub(crate) engine: TableEngine,
@@ -303,9 +302,18 @@ impl TableRuntime {
     }
 
     pub(crate) fn with_fences(&self, fences: &[(TableId, u64)]) -> Self {
-        let mut cloned = self.clone();
-        cloned.engine = self.engine.with_schema_fences(fences);
-        cloned
+        Self {
+            store: Arc::clone(&self.store),
+            engine: self.engine.with_schema_fences(fences),
+            runtime: Arc::clone(&self.runtime),
+            bridge: Arc::clone(&self.bridge),
+            metrics: Arc::clone(&self.metrics),
+            config: self.config.clone(),
+            gsi_sink: Arc::clone(&self.gsi_sink),
+            maintenance: self.maintenance.clone(),
+            auto_rag: Arc::clone(&self.auto_rag),
+            index_recovery_term: Arc::clone(&self.index_recovery_term),
+        }
     }
 
     pub(crate) fn timed_read<T>(&self, f: impl FnOnce(&TableEngine) -> Result<T>) -> Result<T> {
