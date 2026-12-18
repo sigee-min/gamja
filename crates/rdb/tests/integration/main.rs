@@ -1,3 +1,4 @@
+mod alter_table_2845;
 mod commit_seq_order_522;
 mod concurrent_unique_index;
 mod engine_integration;

@@ -551,20 +551,34 @@ impl RdbEngine {
             .ok_or_else(|| {
                 RdbError::undefined_table(format!("table \"{s}.{name}\" does not exist"))
             })?;
-        let old_name = tbl.name.clone();
+        let original = tbl.clone();
+        let is_rename = matches!(action, AlterTableAction::RenameTable(_));
         let mut pending_unique: Option<(Option<String>, Vec<String>)> = None;
         match action {
-            AlterTableAction::AddColumn(col) => {
-                if tbl.column_index(&col.name).is_some() {
+            AlterTableAction::AddColumn {
+                column,
+                constraints,
+                if_not_exists,
+            } => {
+                if column.is_primary_key {
+                    return Err(RdbError::feature_not_supported(
+                        "ALTER TABLE ADD COLUMN PRIMARY KEY is not supported",
+                    ));
+                }
+                if tbl.column_index(&column.name).is_some() {
+                    if if_not_exists {
+                        return Ok(empty_result(RdbCommandTag::AlterTable, session.tx_id));
+                    }
                     return Err(RdbError::duplicate_object(format!(
                         "column \"{}\" already exists",
-                        col.name
+                        column.name
                     )));
                 }
-                if col.is_unique && !col.is_primary_key {
-                    pending_unique = Some((None, vec![col.name.clone()]));
+                if column.is_unique {
+                    pending_unique = Some((None, vec![column.name.clone()]));
                 }
-                tbl.columns.push(col);
+                tbl.columns.push(column);
+                tbl.constraints.extend(constraints);
             }
             AlterTableAction::DropColumn {
                 name: col_name,
@@ -582,12 +596,28 @@ impl RdbEngine {
                 let pos = tbl.column_index(&old).ok_or_else(|| {
                     RdbError::undefined_column(format!("column \"{old}\" does not exist"))
                 })?;
+                if tbl.column_index(&new).is_some() {
+                    return Err(RdbError::duplicate_object(format!(
+                        "column \"{new}\" already exists"
+                    )));
+                }
                 tbl.columns[pos].name = new;
             }
             AlterTableAction::RenameTable(new_name) => {
+                if self.catalog.get_table(db.db_id, &s, &new_name)?.is_some() {
+                    return Err(RdbError::new(
+                        RdbErrorCode::DuplicateTable,
+                        format!("relation \"{s}.{new_name}\" already exists"),
+                    ));
+                }
                 tbl.name = new_name;
             }
             AlterTableAction::AddConstraint(con) => {
+                if matches!(con, TableConstraint::PrimaryKey { .. }) {
+                    return Err(RdbError::feature_not_supported(
+                        "ALTER TABLE ADD CONSTRAINT PRIMARY KEY is not supported",
+                    ));
+                }
                 if let TableConstraint::Unique {
                     name: cname,
                     columns: cols,
@@ -604,11 +634,11 @@ impl RdbEngine {
             self.create_backing_unique_index(session, &db, &tbl, hint_name.as_deref(), cols)?;
         }
         tbl.schema_version = tbl.schema_version.saturating_add(1);
-        if tbl.name != old_name {
-            self.catalog
-                .delete_table(cluster, db.db_id, &s, &old_name)?;
+        if is_rename {
+            self.catalog.rename_table(cluster, &original, &tbl)?;
+        } else {
+            self.catalog.put_table(cluster, &tbl)?;
         }
-        self.catalog.put_table(cluster, &tbl)?;
         Ok(empty_result(RdbCommandTag::AlterTable, session.tx_id))
     }
 }

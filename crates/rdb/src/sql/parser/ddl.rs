@@ -67,8 +67,13 @@ impl Parser {
                     AlterTableAction::AddConstraint(self.parse_table_constraint(true)?)
                 } else {
                     let _ = self.consume_kw("COLUMN");
-                    let _ = self.parse_if_not_exists()?;
-                    AlterTableAction::AddColumn(self.parse_column_def()?.0)
+                    let if_not_exists = self.parse_if_not_exists()?;
+                    let (column, constraints) = self.parse_column_def()?;
+                    AlterTableAction::AddColumn {
+                        column,
+                        constraints,
+                        if_not_exists,
+                    }
                 }
             } else if self.consume_kw("DROP") {
                 let _ = self.consume_kw("COLUMN");
