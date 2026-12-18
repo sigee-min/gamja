@@ -78,6 +78,9 @@ app.kubernetes.io/component: controller
 {{- end -}}
 {{- end -}}
 {{- range .Values.networkPolicy.agentEgress -}}
+{{- if empty .namespace -}}
+{{- fail "every networkPolicy.agentEgress entry must specify a non-empty namespace" -}}
+{{- end -}}
 {{- if empty .podLabels -}}
 {{- fail "every networkPolicy.agentEgress entry must specify non-empty podLabels" -}}
 {{- end -}}

@@ -605,6 +605,7 @@ PY
     --set 'networkPolicy.agentEgress[0].namespace=gamja-system' \
     --set 'networkPolicy.agentEgress[0].podLabels.app\.kubernetes\.io/part-of=gamja' \
     --set 'networkPolicy.agentEgress[0].podLabels.app\.kubernetes\.io/component=agent' \
+    --set 'networkPolicy.agentEgress[0].podLabels.app\.kubernetes\.io/instance=gamja' \
     --wait --timeout 180s
 
   CONTROLLER_CA_PIN="$(kubectl -n gamja-control exec gamja-controller-0 -- cat /var/lib/gamja/controller/pki/ca.crt \

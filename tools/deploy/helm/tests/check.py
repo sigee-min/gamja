@@ -378,7 +378,7 @@ def check_controller_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
     egress_ports = {p["port"] for rule in k8s_np["egress"] for p in rule.get("ports", [])}
     assert {53, 443}.issubset(egress_ports)
 
-    # 2c. Explicit controller -> agent :7000 egress rule (table DDL publication, splits, probes)
+    # 2c. Explicit controller -> agent egress rule (table DDL publication, splits, probes)
     agent_egress_docs = render(
         {
             "networkPolicy": {
@@ -389,6 +389,7 @@ def check_controller_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
                         "podLabels": {
                             "app.kubernetes.io/part-of": "gamja",
                             "app.kubernetes.io/component": "agent",
+                            "app.kubernetes.io/instance": "gamja",
                         },
                     }
                 ],
@@ -407,11 +408,50 @@ def check_controller_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
                         "matchLabels": {
                             "app.kubernetes.io/part-of": "gamja",
                             "app.kubernetes.io/component": "agent",
+                            "app.kubernetes.io/instance": "gamja",
                         }
                     },
                 }
             ],
             "ports": [{"port": 7000, "protocol": "TCP"}],
+        }
+    ]
+    custom_port_docs = render(
+        {
+            "networkPolicy": {
+                "ingressClients": [client],
+                "agentEgress": [
+                    {
+                        "namespace": "storage",
+                        "podLabels": {
+                            "app.kubernetes.io/part-of": "gamja",
+                            "app.kubernetes.io/component": "agent",
+                            "app.kubernetes.io/instance": "gamja",
+                        },
+                        "port": 7100,
+                    }
+                ],
+            }
+        },
+        chart=CTRL_CHART,
+        namespace="gamja-control",
+    )
+    custom_port_np = one(custom_port_docs, "NetworkPolicy")["spec"]
+    assert custom_port_np["egress"] == [
+        {
+            "to": [
+                {
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "storage"}},
+                    "podSelector": {
+                        "matchLabels": {
+                            "app.kubernetes.io/part-of": "gamja",
+                            "app.kubernetes.io/component": "agent",
+                            "app.kubernetes.io/instance": "gamja",
+                        }
+                    },
+                }
+            ],
+            "ports": [{"port": 7100, "protocol": "TCP"}],
         }
     ]
 
@@ -423,7 +463,11 @@ def check_controller_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
         {"networkPolicy": {"enabled": True, "ingressClients": []}},
         {"networkPolicy": {"enabled": True, "ingressClients": [{"namespace": "storage", "podLabels": {}}]}},
         {"networkPolicy": {"enabled": True, "ingressClients": [client], "agentEgress": [{"namespace": "storage", "podLabels": {}}]}},
+        {"networkPolicy": {"enabled": True, "ingressClients": [client], "agentEgress": [{"podLabels": {"app.kubernetes.io/component": "agent"}}]}},
+        {"networkPolicy": {"enabled": True, "ingressClients": [client], "agentEgress": [{"namespace": "", "podLabels": {"app.kubernetes.io/component": "agent"}}]}},
         {"networkPolicy": {"enabled": True, "ingressClients": [client], "agentEgress": [{"namespace": "storage", "podLabels": {"app.kubernetes.io/component": "agent"}, "port": 0}]}},
+        {"networkPolicy": {"enabled": True, "ingressClients": [client], "agentEgress": [{"namespace": "storage", "podLabels": {"app.kubernetes.io/component": "agent"}, "port": 65536}]}},
+        {"networkPolicy": {"enabled": True, "ingressClients": [client], "agentEgress": [{"namespace": "storage", "podLabels": {"app.kubernetes.io/component": "agent"}, "port": "7000"}]}},
         {**base_values, "groupId": "00000000000000000000000000000000"},
         {**base_values, "ports": {"rpc": 9090, "metrics": 9090}},
         {**base_values, "consensus": {"heartbeatIntervalMs": 2000, "electionTimeoutMinMs": 1200, "electionTimeoutMaxMs": 2400}},

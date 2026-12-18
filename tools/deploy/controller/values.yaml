@@ -46,7 +46,7 @@ k8sEnroll:
 networkPolicy:
   enabled: true
   ingressClients: [] # [{namespace: storage, podLabels: {app.kubernetes.io/part-of: gamja}}]
-  agentEgress: [] # [{namespace: storage, podLabels: {app.kubernetes.io/part-of: gamja, app.kubernetes.io/component: agent}, port: 7000}]
+  agentEgress: [] # [{namespace: storage, podLabels: {app.kubernetes.io/part-of: gamja, app.kubernetes.io/component: agent, app.kubernetes.io/instance: gamja}, port: 7000}]
   metricsCIDRs: [] # Optional Prometheus scraper CIDRs for :9090/metrics
   metricsNamespaceSelector: null
   metricsPodSelector: null
