@@ -339,7 +339,7 @@ fn run_lifecycle(cross_shard: bool) -> Result<()> {
                     }
                 }
                 for engine in tables.all_shard_engines()? {
-                    assert!(engine.list_tables()?.is_empty());
+                    assert!(engine.engine().list_tables()?.is_empty());
                     for id in ids {
                         assert!(matches!(engine.get_table_schema(id), Err(Error::NotFound)));
                         assert!(engine.engine().get_table_generation(id)?.is_none());

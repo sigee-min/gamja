@@ -218,7 +218,7 @@ impl MicroStoreTableRouter {
         }
         runtime.auto_rag().secrets.store(self.secrets.load_full());
         if let Some(handle) = self.auto_rag_tokio.load_full() {
-            runtime.attach_auto_rag_runtime((*handle).clone());
+            runtime.auto_rag().attach_tokio_handle((*handle).clone());
         }
         guard.insert(shard.shard_id, Arc::clone(&runtime));
         Ok(runtime)
@@ -363,7 +363,7 @@ impl MicroStoreTableRouter {
         let mut all = Vec::new();
         for shard in self.router.healthy_shards() {
             let eng = self.resolve_shard_engine(&shard)?;
-            all.extend(eng.list_tables()?);
+            all.extend(eng.engine().list_tables()?);
         }
         all.sort_unstable_by_key(|s| s.id);
         Ok(all)
@@ -495,14 +495,6 @@ impl SelectedTablePort {
     pub(super) fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
         dispatch_selected!(self, batch_write(req))
     }
-}
-
-macro_rules! delegate_table_tid {
-    ($($method:ident($req:ty) -> $resp:ty);* $(;)?) => {
-        $(fn $method(&self, req: &$req) -> Result<$resp> {
-            self.engine_for_table(req.table_id)?.$method(req)
-        })*
-    };
 }
 
 macro_rules! delegate_selected_tid {
@@ -650,7 +642,16 @@ impl TablePort for MicroStoreTableRouter {
 }
 
 impl TableScanPort for MicroStoreTableRouter {
-    delegate_selected_tid!(scan(ScanReq) -> ScanResp);
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        let rt = self.engine_for_table(req.table_id)?;
+        if self.schema_fences.is_empty() {
+            rt.timed_read(|e| e.scan(req))
+        } else {
+            rt.engine()
+                .with_schema_fences(&self.schema_fences)
+                .scan(req)
+        }
+    }
 
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
         Some(Arc::new(self.with_fences(fences)))
@@ -682,8 +683,9 @@ impl transport::TableSplitPort for MicroStoreTableRouter {
         start_pk: &[u8],
         end_pk: Option<&[u8]>,
     ) -> Result<Option<Vec<u8>>> {
-        self.engine_for_table(table_id)?
-            .find_median_split_key(table_id, start_pk, end_pk)
+        let rt = self.engine_for_table(table_id)?;
+        rt.pool_runtime().require_healthy()?;
+        rt.timed_read(|e| e.find_median_split_key(table_id, start_pk, end_pk))
     }
 
     fn export_range_snapshot(
@@ -692,8 +694,9 @@ impl transport::TableSplitPort for MicroStoreTableRouter {
         start_pk: &[u8],
         end_pk: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        self.engine_for_table(table_id)?
-            .export_range_snapshot(table_id, start_pk, end_pk)
+        let rt = self.engine_for_table(table_id)?;
+        rt.pool_runtime().require_healthy()?;
+        rt.timed_read(|e| e.export_range_snapshot(table_id, start_pk, end_pk))
     }
 
     fn export_range_snapshot_page(
@@ -704,13 +707,11 @@ impl transport::TableSplitPort for MicroStoreTableRouter {
         after_key: Option<&[u8]>,
         max_page_bytes: usize,
     ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-        self.engine_for_table(table_id)?.export_range_snapshot_page(
-            table_id,
-            start_pk,
-            end_pk,
-            after_key,
-            max_page_bytes,
-        )
+        let rt = self.engine_for_table(table_id)?;
+        rt.pool_runtime().require_healthy()?;
+        rt.timed_read(|e| {
+            e.export_range_snapshot_page(table_id, start_pk, end_pk, after_key, max_page_bytes)
+        })
     }
 
     fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
@@ -723,19 +724,22 @@ impl transport::TableSplitPort for MicroStoreTableRouter {
         let shard = self.shard_for_table(table_id)?;
         let eng = self.resolve_shard_engine(&shard)?;
         let mut created = false;
-        let res = eng.import_routed_snapshot(header, op_id, || {
-            let (pinned, new) = self.router.pin_key_healthy_with_status(&key)?;
-            created = new;
-            if pinned.shard_id != shard.shard_id {
-                if created {
-                    self.router.unpin_key(&key)?;
-                    created = false;
+        let res = eng.timed_write(|e| {
+            e.import_routed_snapshot(header, op_id, || {
+                let (pinned, new) = self.router.pin_key_healthy_with_status(&key)?;
+                created = new;
+                if pinned.shard_id != shard.shard_id {
+                    if created {
+                        self.router.unpin_key(&key)?;
+                        created = false;
+                    }
+                    return Err(Error::Conflict("split target route changed".into()));
                 }
-                return Err(Error::Conflict("split target route changed".into()));
-            }
-            Ok(())
+                Ok(())
+            })
         });
         if res.is_ok() {
+            eng.metrics.refresh_inventory(eng.engine());
             self.cache_local_name(&eng.get_table_schema(table_id)?);
         } else if created
             && !matches!(res, Err(Error::OutcomeUnknown(_)))
@@ -747,11 +751,28 @@ impl transport::TableSplitPort for MicroStoreTableRouter {
         res
     }
 
-    delegate_table_tid!(
-        split_gsi(SplitGsiRequest) -> SplitGsiReply;
-        seal_split_range(SplitSealReq) -> u64;
-        purge_fenced_out_split_range(SplitPurgeReq) -> SplitPurgePage;
-    );
+    fn split_gsi(&self, req: &SplitGsiRequest) -> Result<SplitGsiReply> {
+        self.engine_for_table(req.table_id)?
+            .timed_write(|e| e.split_gsi(req))
+    }
+
+    fn seal_split_range(&self, req: &SplitSealReq) -> Result<u64> {
+        let rt = self.engine_for_table(req.table_id)?;
+        let res = rt.timed_write(|e| e.seal_split_range(req));
+        if res.is_ok() {
+            rt.metrics.record_split();
+        }
+        res
+    }
+
+    fn purge_fenced_out_split_range(&self, req: &SplitPurgeReq) -> Result<SplitPurgePage> {
+        let rt = self.engine_for_table(req.table_id)?;
+        let res = rt.timed_write(|e| e.purge_fenced_out_split_range(req));
+        if res.is_ok() {
+            rt.metrics.refresh_inventory(rt.engine());
+        }
+        res
+    }
 
     fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
         schema.validate()?;
@@ -759,7 +780,8 @@ impl transport::TableSplitPort for MicroStoreTableRouter {
         let eng = self.engine_for_table(schema.id)?;
         match eng.get_table_schema(schema.id) {
             Ok(_) => {
-                eng.sync_table_schema(schema)?;
+                eng.pool_runtime().require_healthy()?;
+                eng.timed_write(|e| e.sync_table_schema_revision(schema))?;
                 self.cache_local_name(schema);
                 Ok(())
             }
@@ -800,7 +822,7 @@ impl TableDdlPort for MicroStoreTableRouter {
         }
         let _ddl = self.ddl_lock.lock();
         self.engine_for_table(table_id)?
-            .update_table_schema(table_id, expected, update)
+            .timed_write(|e| e.update_table_schema(table_id, expected, update))
     }
 
     fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
@@ -838,11 +860,15 @@ impl contracts::branch::TableMergePort for MicroStoreTableRouter {
 }
 
 impl StreamConsumerPort for MicroStoreTableRouter {
-    delegate_table_tid!(
-        poll_cdc(PollCdcReq) -> PollCdcResp;
+    fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp> {
+        self.engine_for_table(req.table_id)?
+            .timed_read(|e| e.poll_cdc(req))
+    }
 
-        apply_gsi_batch(ApplyGsiBatchReq) -> ();
-    );
+    fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {
+        self.engine_for_table(req.table_id)?
+            .timed_write(|e| e.apply_gsi_batch(req))
+    }
 }
 
 impl PartitionDirectoryPort for MicroStoreTableRouter {

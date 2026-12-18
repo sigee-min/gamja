@@ -1952,7 +1952,7 @@ fn k4_generation_fork_retains_owning_snapshot_across_restart_and_holds_only_its_
         let first = tables.get_table_schema_by_name(&name)?.id;
         let first_table = tables.engine_for_table(first)?;
         first_table.engine().record_branch_timestamp(1_100)?;
-        let original = first_table.vector_query_branch(
+        let original = first_table.engine().vector_query_branch(
             &vector_req(first, 4),
             Some(&TableBranchContext {
                 branch_name: None,
@@ -1972,6 +1972,7 @@ fn k4_generation_fork_retains_owning_snapshot_across_restart_and_holds_only_its_
         );
         assert_eq!(
             first_table
+                .engine()
                 .vector_query_branch(&vector_req(first, 4), None)?
                 .hits
                 .len(),
@@ -1993,7 +1994,13 @@ fn k4_generation_fork_retains_owning_snapshot_across_restart_and_holds_only_its_
             .shard_for_key_healthy(&second.0.to_be_bytes())?;
         assert_ne!(first_owner.shard_id, second_owner.shard_id);
 
-        assert_eq!(first_table.get_branch(&same_tick)?.base_timestamp_ms, 1_200);
+        assert_eq!(
+            first_table
+                .branch_store()
+                .get_branch(&same_tick)?
+                .base_timestamp_ms,
+            1_200
+        );
         assert_eq!(
             rag.zero_egress_worker()
                 .get_bucket_job("k4docs")?
@@ -2008,10 +2015,10 @@ fn k4_generation_fork_retains_owning_snapshot_across_restart_and_holds_only_its_
             2
         );
         let first_branch = fork_branch(&branches, name.as_str(), "first-generation", 1_100)?;
-        assert!(first_table.get_branch(&first_branch).is_ok());
+        assert!(first_table.branch_store().get_branch(&first_branch).is_ok());
         let second_table = tables.engine_for_table(second)?;
         assert!(matches!(
-            second_table.get_branch(&first_branch),
+            second_table.branch_store().get_branch(&first_branch),
             Err(Error::NotFound)
         ));
         assert_eq!(
@@ -2338,8 +2345,11 @@ fn assert_fenced_generation_reads(commit_swap: bool) -> Result<()> {
             "post-activation-old-shard",
             after_switch,
         )?;
-        assert!(matches!(runtime.get_branch(&stale), Err(Error::NotFound)));
-        assert!(new_runtime.get_branch(&stale).is_ok());
+        assert!(matches!(
+            runtime.branch_store().get_branch(&stale),
+            Err(Error::NotFound)
+        ));
+        assert!(new_runtime.branch_store().get_branch(&stale).is_ok());
         assert_eq!(describe(branch_ctx(&stale))?, (pending, 8));
         post_activation = Some((branch, stale));
     }
@@ -2605,11 +2615,12 @@ fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()
     assert!(
         table_router
             .engine_for_table(g0_id)?
+            .branch_store()
             .get_branch(&post_swap_hist)
             .is_ok()
     );
     assert!(matches!(
-        current_engine.get_branch(&post_swap_hist),
+        current_engine.branch_store().get_branch(&post_swap_hist),
         Err(Error::NotFound)
     ));
     if fence_later_staging {

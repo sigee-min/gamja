@@ -379,7 +379,7 @@ impl MicroStoreTableRouter {
         let engines: Vec<Arc<TableRuntime>> = self.engines.lock().values().cloned().collect();
         for rt in engines {
             rt.auto_rag().secrets.store(self.secrets.load_full());
-            rt.attach_auto_rag_runtime(handle.clone());
+            rt.auto_rag().attach_tokio_handle(handle.clone());
         }
     }
 

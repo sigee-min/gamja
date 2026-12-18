@@ -545,7 +545,10 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 }
                 authority.auto_rag().bind_provider(&mut policy, false)?;
                 let target_rt = self.table_router.engine_for_table(table_id)?;
-                target_rt.ensure_auto_rag_table(table_id, &policy, &owner_ns)?;
+                target_rt
+                    .auto_rag()
+                    .ensure_table(table_id, &policy, &owner_ns)?;
+                target_rt.metrics.refresh_inventory(target_rt.engine());
                 self.validate_policy_target(&policy)?;
                 authority
                     .auto_rag()
