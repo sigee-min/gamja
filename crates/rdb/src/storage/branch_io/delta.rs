@@ -211,6 +211,11 @@ impl DeltaCut {
                             return Ok(false);
                         }
                         (rows, bytes) = (0, 0);
+                        if size > max_bytes {
+                            return Err(Error::resource_exhausted(
+                                "RDB diff row exceeds page budget",
+                            ));
+                        }
                     }
                     rows += 1;
                     bytes = bytes.saturating_add(size);
