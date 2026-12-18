@@ -154,6 +154,16 @@ impl CompiledActionPattern {
     }
 }
 
+/// Match a lowercase canonical action against a compiled statement action set (`Action` or `NotAction`).
+pub fn action_set_matches(
+    patterns: &[CompiledActionPattern],
+    negated: bool,
+    action_lower: &str,
+) -> bool {
+    let matched = patterns.iter().any(|a| a.matches(action_lower));
+    if negated { !matched } else { matched }
+}
+
 /// Compiled `Principal` / `NotPrincipal` matcher for Resource and Role Trust policies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrincipalMatcher {

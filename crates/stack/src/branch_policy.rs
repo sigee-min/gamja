@@ -8,15 +8,15 @@ use crate::{
 };
 use contracts::{
     authz::{
-        CONDITION_KEY_BRANCH_ID, CompiledActionPattern, PolicyKind,
+        CONDITION_KEY_BRANCH_ID, CompiledActionPattern, PolicyKind, action_set_matches,
         arn::{
-            Arn, aws_wire_service, canonical_service, normalize_account_to_namespace,
-            split_arn_parts,
+            Arn, arn_header_may_match, arn_partition_may_match, arn_service_may_match,
+            canonical_service, normalize_account_to_namespace, split_arn_parts,
         },
         compile_policy, is_supported_branch_member_action,
     },
     branch_stack::MemberService,
-    iam_actions::{ACTION_CATALOG, ActionSpec, lookup_action, normalize_action_service},
+    iam_actions::{ACTION_CATALOG, ActionSpec},
 };
 use model::pattern::glob_match;
 use serde_json::{Map, Value};
@@ -31,6 +31,16 @@ const PENDING_BRANCH_ID_PLACEHOLDER: &str = "<pending-branch-id>";
 /// Syntactically valid non-`main` `BranchId` substituted strictly in memory when running
 /// `compile_policy` during read-only pre-create preview.
 const PREVIEW_COMPILE_BRANCH_ID: &str = "stk/00000000000000000000000000/preview/00";
+
+const DENY_MEMBER_REASON: &str =
+    "Deny statements targeting stack-branch members cannot carry gamja:BranchId";
+const NOT_ACTION_REASON: &str = "NotAction cannot be bounded to supported stack-branch actions";
+
+const BIT_BUCKET: u8 = 1 << 0;
+const BIT_TABLE: u8 = 1 << 1;
+const BIT_RDB: u8 = 1 << 2;
+const BIT_KV: u8 = 1 << 3;
+const BIT_ALL: u8 = BIT_BUCKET | BIT_TABLE | BIT_RDB | BIT_KV;
 
 /// A data resource present in `main`'s inventory that is NOT an active CoW member on this branch
 /// (for example `onBranch = "skip"`, omitted from the branch spec, or an unsupported member kind).
@@ -55,6 +65,16 @@ struct BoundMemberGrant {
     branch_id: String,
 }
 
+struct ParsedStatement<'a> {
+    obj: &'a Map<String, Value>,
+    effect: &'a str,
+    is_not_action: bool,
+    action_was_array: bool,
+    actions: Vec<String>,
+    is_not_resource: bool,
+    resources: Vec<String>,
+}
+
 /// Bind every grant in `policy` (after `ref:` resolution) that reaches a CoW member to its exact
 /// ARN plus `StringEquals gamja:BranchId`, preserving all existing conditions and leaving
 /// branch-local grants untouched.
@@ -72,44 +92,18 @@ pub(crate) fn bind_branch_iam_policy(
         return Ok(());
     }
 
-    let mut errors = Vec::new();
-    let Some(doc_obj) = policy.as_object_mut() else {
-        return Err(vec![unrepresentable(
+    let doc_obj = policy.as_object_mut().ok_or_else(|| {
+        vec![unrepresentable(
             policy_addr,
             "*",
             "*",
             "IAM policy must be a JSON object",
-        )]);
-    };
-    let Some(raw_statements) = doc_obj.get("Statement") else {
-        return Err(vec![unrepresentable(
-            policy_addr,
-            "*",
-            "*",
-            "IAM policy requires Statement",
-        )]);
-    };
-    let statements: Vec<Value> = match raw_statements {
-        Value::Array(list) => list.clone(),
-        Value::Object(_) => vec![raw_statements.clone()],
-        _ => {
-            return Err(vec![unrepresentable(
-                policy_addr,
-                "*",
-                "*",
-                "IAM policy Statement must be an object or array of objects",
-            )]);
-        }
-    };
-    if statements.is_empty() {
-        return Err(vec![unrepresentable(
-            policy_addr,
-            "*",
-            "*",
-            "IAM policy Statement cannot be empty",
-        )]);
-    }
+        )]
+    })?;
+    let statements = extract_statements(doc_obj)
+        .map_err(|msg| vec![unrepresentable(policy_addr, "*", "*", msg)])?;
 
+    let mut errors = Vec::new();
     let mut rewritten = Vec::with_capacity(statements.len());
     for stmt in statements {
         process_statement(
@@ -124,7 +118,6 @@ pub(crate) fn bind_branch_iam_policy(
             &mut errors,
         );
     }
-
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -139,28 +132,57 @@ pub(crate) fn bind_branch_iam_policy(
         replace_pending_branch_ids(&mut preview_copy, PREVIEW_COMPILE_BRANCH_ID);
         serde_json::to_string(&preview_copy)
     };
-    match compiled_json {
-        Ok(raw) => {
-            if let Err(err) = compile_policy(&raw, PolicyKind::Managed) {
-                return Err(vec![unrepresentable(
-                    policy_addr,
-                    "*",
-                    "*",
-                    format!("rewritten branch policy failed IAM compilation: {err}"),
-                )]);
-            }
-        }
-        Err(err) => {
-            return Err(vec![unrepresentable(
-                policy_addr,
-                "*",
-                "*",
-                format!("failed to serialize branch policy: {err}"),
-            )]);
-        }
-    }
-
+    let raw = compiled_json.map_err(|err| {
+        vec![unrepresentable(
+            policy_addr,
+            "*",
+            "*",
+            format!("failed to serialize branch policy: {err}"),
+        )]
+    })?;
+    compile_policy(&raw, PolicyKind::Managed).map_err(|err| {
+        vec![unrepresentable(
+            policy_addr,
+            "*",
+            "*",
+            format!("rewritten branch policy failed IAM compilation: {err}"),
+        )]
+    })?;
     Ok(())
+}
+
+fn extract_statements(doc_obj: &Map<String, Value>) -> Result<Vec<Value>, &'static str> {
+    match doc_obj.get("Statement") {
+        Some(Value::Array(list)) if !list.is_empty() => Ok(list.clone()),
+        Some(Value::Array(_)) => Err("IAM policy Statement cannot be empty"),
+        Some(stmt @ Value::Object(_)) => Ok(vec![stmt.clone()]),
+        Some(_) => Err("IAM policy Statement must be an object or array of objects"),
+        None => Err("IAM policy requires Statement"),
+    }
+}
+
+fn parse_statement(stmt: &Value) -> Result<ParsedStatement<'_>, String> {
+    let obj = stmt
+        .as_object()
+        .ok_or_else(|| "IAM policy statement must be a JSON object".to_owned())?;
+    let effect = match obj.get("Effect").and_then(Value::as_str) {
+        Some(e @ ("Allow" | "Deny")) => e,
+        Some(other) => return Err(format!("unsupported IAM statement Effect '{other}'")),
+        None => return Err("IAM statement requires Effect ('Allow' or 'Deny')".to_owned()),
+    };
+    let (is_not_action, action_was_array, actions) =
+        parse_exclusive_string_list(obj, "Action", "NotAction")?;
+    let (is_not_resource, _, resources) =
+        parse_exclusive_string_list(obj, "Resource", "NotResource")?;
+    Ok(ParsedStatement {
+        obj,
+        effect,
+        is_not_action,
+        action_was_array,
+        actions,
+        is_not_resource,
+        resources,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -175,150 +197,35 @@ fn process_statement(
     rewritten: &mut Vec<Value>,
     errors: &mut Vec<PlanError>,
 ) {
-    let Some(obj) = stmt.as_object() else {
-        errors.push(unrepresentable(
-            policy_addr,
-            "*",
-            "*",
-            "IAM policy statement must be a JSON object",
-        ));
-        return;
-    };
-
-    let Some(effect) = obj.get("Effect").and_then(Value::as_str) else {
-        errors.push(unrepresentable(
-            policy_addr,
-            "*",
-            "*",
-            "IAM statement requires Effect ('Allow' or 'Deny')",
-        ));
-        return;
-    };
-    if effect != "Allow" && effect != "Deny" {
-        errors.push(unrepresentable(
-            policy_addr,
-            "*",
-            "*",
-            format!("unsupported IAM statement Effect '{effect}'"),
-        ));
-        return;
-    }
-
-    let (is_not_action, action_was_array, actions) = match (obj.get("Action"), obj.get("NotAction"))
-    {
-        (Some(v), None) => match parse_string_list(v) {
-            Some((was_arr, list)) => (false, was_arr, list),
-            None => {
-                errors.push(unrepresentable(
-                    policy_addr,
-                    "*",
-                    "*",
-                    "IAM statement Action must be a non-empty string or array of strings",
-                ));
-                return;
-            }
-        },
-        (None, Some(v)) => match parse_string_list(v) {
-            Some((was_arr, list)) => (true, was_arr, list),
-            None => {
-                errors.push(unrepresentable(
-                    policy_addr,
-                    "*",
-                    "*",
-                    "IAM statement NotAction must be a non-empty string or array of strings",
-                ));
-                return;
-            }
-        },
-        _ => {
-            errors.push(unrepresentable(
-                policy_addr,
-                "*",
-                "*",
-                "IAM statement requires exactly one of Action or NotAction",
-            ));
+    let parsed = match parse_statement(&stmt) {
+        Ok(p) => p,
+        Err(msg) => {
+            errors.push(unrepresentable(policy_addr, "*", "*", msg));
             return;
         }
     };
 
-    let (is_not_resource, resources) = match (obj.get("Resource"), obj.get("NotResource")) {
-        (Some(v), None) => match parse_string_list(v) {
-            Some((_, list)) => (false, list),
-            None => {
-                errors.push(unrepresentable(
-                    policy_addr,
-                    "*",
-                    "*",
-                    "IAM statement Resource must be a non-empty string or array of strings",
-                ));
-                return;
-            }
-        },
-        (None, Some(v)) => match parse_string_list(v) {
-            Some((_, list)) => (true, list),
-            None => {
-                errors.push(unrepresentable(
-                    policy_addr,
-                    "*",
-                    "*",
-                    "IAM statement NotResource must be a non-empty string or array of strings",
-                ));
-                return;
-            }
-        },
-        _ => {
-            errors.push(unrepresentable(
-                policy_addr,
-                "*",
-                "*",
-                "IAM statement requires exactly one of Resource or NotResource",
-            ));
-            return;
-        }
-    };
+    // Compile the statement's normalized action set once and scan ACTION_CATALOG once.
+    let action_reach = StatementActionReach::compile(parsed.is_not_action, &parsed.actions);
 
     // NotResource matches every resource outside the excluded set, so any action matching a
     // CoW member or main data kind cannot be bound to one member.
-    if is_not_resource {
-        let mut reaching_action = None;
-        for m in members {
-            if let Some(act) = first_action_reaching_kind(is_not_action, &actions, m.addr.kind) {
-                reaching_action = Some(act);
-                break;
-            }
-        }
-        if reaching_action.is_none() {
-            for u in unbranched_main_data {
-                if let Some(act) = first_action_reaching_kind(is_not_action, &actions, u.addr.kind)
-                {
-                    reaching_action = Some(act);
-                    break;
-                }
-            }
-        }
-        if let Some(act) = reaching_action {
-            let res_desc = format!("NotResource({})", resources.join(", "));
-            if effect == "Deny" {
-                errors.push(unrepresentable(
-                    policy_addr,
-                    res_desc,
-                    act,
-                    "Deny statements targeting stack-branch members cannot carry gamja:BranchId",
-                ));
-            } else if is_not_action {
-                errors.push(unrepresentable(
-                    policy_addr,
-                    res_desc,
-                    act,
-                    "NotAction cannot be bounded to supported stack-branch actions",
-                ));
-            } else {
-                errors.push(PlanError::BranchPolicyTargetAmbiguous {
-                    addr: policy_addr.clone(),
-                    resource: res_desc,
-                    action: act,
-                });
-            }
+    if parsed.is_not_resource {
+        let reaching = members
+            .iter()
+            .map(|m| m.addr.kind)
+            .chain(unbranched_main_data.iter().map(|u| u.addr.kind))
+            .find_map(|kind| action_reach.first_reaching(kind, None));
+        if let Some(act) = reaching {
+            push_ambiguous_error(
+                errors,
+                policy_addr,
+                parsed.effect,
+                parsed.is_not_action,
+                format!("NotResource({})", parsed.resources.join(", ")),
+                act,
+                DENY_MEMBER_REASON,
+            );
             return;
         }
         rewritten.push(stmt);
@@ -329,21 +236,23 @@ fn process_statement(
     let mut non_member_resources: Vec<String> = Vec::new();
     let initial_errors = errors.len();
 
-    for res in &resources {
+    for res in &parsed.resources {
+        let arn_parts = (res != "*").then(|| split_arn_parts(res)).flatten();
         let mut exact_hits: Vec<(&BranchMemberEntry, String)> = Vec::new();
-        let mut ambiguous_member_hits: Vec<&BranchMemberEntry> = Vec::new();
+        let mut ambiguous_member_kinds: Vec<K> = Vec::new();
         let mut unbranched_hits: Vec<&MainDataResource> = Vec::new();
 
         for m in members {
-            match classify_resource_for_member(res, m, region, account) {
+            match classify_resource_for_target(arn_parts, m.addr.kind, &m.physical, region, account)
+            {
                 MemberMatch::Disjoint => {}
                 MemberMatch::Exact(canon) => exact_hits.push((m, canon)),
-                MemberMatch::Ambiguous => ambiguous_member_hits.push(m),
+                MemberMatch::Ambiguous => ambiguous_member_kinds.push(m.addr.kind),
             }
         }
         for u in unbranched_main_data {
             if !matches!(
-                classify_resource_for_main_data(res, u, region, account),
+                classify_resource_for_target(arn_parts, u.addr.kind, &u.physical, region, account),
                 MemberMatch::Disjoint
             ) {
                 unbranched_hits.push(u);
@@ -354,104 +263,61 @@ fn process_statement(
         // (so e.g. `Action: "sqs:SendMessage", Resource: "*"` stays allowed), plus any action
         // whose handler reaches a member via a non-member service ARN (e.g. `storage:AutoRagManage`
         // on `arn:gamja:storage:::autorag/*`) or an unknown action (fail closed).
-        let mut reaching_ambiguous: Vec<(&BranchMemberEntry, String)> = ambiguous_member_hits
+        let ambiguous_member_act = ambiguous_member_kinds
             .into_iter()
-            .filter_map(|m| {
-                first_action_reaching_kind(is_not_action, &actions, m.addr.kind).map(|act| (m, act))
-            })
-            .collect();
-        for m in members {
-            if !reaching_ambiguous.iter().any(|(hit, _)| hit.addr == m.addr)
-                && let Some(act) = first_action_reaching_kind_via_service_arn(
-                    is_not_action,
-                    &actions,
-                    res,
-                    m.addr.kind,
-                )
-            {
-                reaching_ambiguous.push((m, act));
-            }
-        }
-        let mut reaching_unbranched: Vec<(&MainDataResource, String)> = unbranched_hits
-            .into_iter()
-            .filter_map(|u| {
-                first_action_reaching_kind(is_not_action, &actions, u.addr.kind).map(|act| (u, act))
-            })
-            .collect();
-        for u in unbranched_main_data {
-            if !reaching_unbranched
-                .iter()
-                .any(|(hit, _)| hit.addr == u.addr)
-                && let Some(act) = first_action_reaching_kind_via_service_arn(
-                    is_not_action,
-                    &actions,
-                    res,
-                    u.addr.kind,
-                )
-            {
-                reaching_unbranched.push((u, act));
-            }
-        }
-
-        if !reaching_ambiguous.is_empty() {
-            let act = reaching_ambiguous[0].1.clone();
-            if effect == "Deny" {
-                errors.push(unrepresentable(
-                    policy_addr,
-                    res.clone(),
-                    act,
-                    "Deny statements targeting stack-branch members cannot carry gamja:BranchId",
-                ));
-            } else if is_not_action {
-                errors.push(unrepresentable(
-                    policy_addr,
-                    res.clone(),
-                    act,
-                    "NotAction cannot be bounded to supported stack-branch actions",
-                ));
-            } else {
-                errors.push(PlanError::BranchPolicyTargetAmbiguous {
-                    addr: policy_addr.clone(),
-                    resource: res.clone(),
-                    action: act,
-                });
-            }
+            .find_map(|kind| action_reach.first_reaching(kind, None))
+            .or_else(|| {
+                members
+                    .iter()
+                    .find_map(|m| action_reach.first_reaching(m.addr.kind, Some(res)))
+            });
+        if let Some(act) = ambiguous_member_act {
+            push_ambiguous_error(
+                errors,
+                policy_addr,
+                parsed.effect,
+                parsed.is_not_action,
+                res.clone(),
+                act,
+                DENY_MEMBER_REASON,
+            );
             continue;
         }
 
-        if !reaching_unbranched.is_empty() {
-            let (u, act) = &reaching_unbranched[0];
-            if effect == "Deny" {
-                errors.push(unrepresentable(
-                    policy_addr,
-                    res.clone(),
-                    act.clone(),
-                    format!(
-                        "Deny statements targeting main data resource `{}` cannot be isolated on a branch",
-                        u.addr
-                    ),
-                ));
-            } else if is_not_action {
-                errors.push(unrepresentable(
-                    policy_addr,
-                    res.clone(),
-                    act.clone(),
-                    "NotAction cannot be bounded to supported stack-branch actions",
-                ));
-            } else {
-                errors.push(PlanError::BranchPolicyTargetAmbiguous {
-                    addr: policy_addr.clone(),
-                    resource: res.clone(),
-                    action: act.clone(),
-                });
-            }
+        let unbranched_hit = unbranched_hits
+            .into_iter()
+            .find_map(|u| {
+                action_reach
+                    .first_reaching(u.addr.kind, None)
+                    .map(|act| (u, act))
+            })
+            .or_else(|| {
+                unbranched_main_data.iter().find_map(|u| {
+                    action_reach
+                        .first_reaching(u.addr.kind, Some(res))
+                        .map(|act| (u, act))
+                })
+            });
+        if let Some((u, act)) = unbranched_hit {
+            push_ambiguous_error(
+                errors,
+                policy_addr,
+                parsed.effect,
+                parsed.is_not_action,
+                res.clone(),
+                act,
+                format!(
+                    "Deny statements targeting main data resource `{}` cannot be isolated on a branch",
+                    u.addr
+                ),
+            );
             continue;
         }
 
         if exact_hits.len() > 1 {
-            let act =
-                first_action_reaching_kind(is_not_action, &actions, exact_hits[0].0.addr.kind)
-                    .unwrap_or_else(|| actions[0].clone());
+            let act = action_reach
+                .first_reaching(exact_hits[0].0.addr.kind, None)
+                .unwrap_or_else(|| parsed.actions[0].clone());
             errors.push(PlanError::BranchPolicyTargetAmbiguous {
                 addr: policy_addr.clone(),
                 resource: res.clone(),
@@ -466,39 +332,34 @@ fn process_statement(
         };
 
         // Exact hit on a single CoW member.
-        if effect == "Deny" {
-            let act = first_action_reaching_kind(is_not_action, &actions, member.addr.kind)
-                .unwrap_or_else(|| format_action_summary(is_not_action, &actions));
+        if parsed.effect == "Deny" {
+            let act = action_reach
+                .first_reaching(member.addr.kind, None)
+                .unwrap_or_else(|| format_action_summary(parsed.is_not_action, &parsed.actions));
             errors.push(unrepresentable(
                 policy_addr,
                 canon_arn,
                 act,
-                "Deny statements targeting stack-branch members cannot carry gamja:BranchId",
+                DENY_MEMBER_REASON,
             ));
             continue;
         }
-
-        if is_not_action {
+        if parsed.is_not_action {
             errors.push(unrepresentable(
                 policy_addr,
                 canon_arn,
-                format_action_summary(true, &actions),
-                "NotAction cannot be bounded to supported stack-branch actions",
+                format_action_summary(true, &parsed.actions),
+                NOT_ACTION_REASON,
             ));
             continue;
         }
 
-        let reaching: Vec<&str> = actions
-            .iter()
-            .map(String::as_str)
-            .filter(|a| action_pattern_reaches_kind(a, member.addr.kind))
-            .collect();
-
+        let reaching = action_reach.reaching_actions(member.addr.kind);
         if reaching.is_empty() {
             errors.push(PlanError::BranchPolicyActionUnsupported {
                 addr: policy_addr.clone(),
                 target: member.addr.clone(),
-                action: actions[0].clone(),
+                action: parsed.actions[0].clone(),
             });
             continue;
         }
@@ -518,17 +379,6 @@ fn process_statement(
             }
         }
         if had_unsupported {
-            continue;
-        }
-
-        // Validate existing Condition does not conflict with gamja:BranchId.
-        if let Err(reason) = validate_existing_condition(obj) {
-            errors.push(unrepresentable(
-                policy_addr,
-                canon_arn,
-                supported[0].clone(),
-                reason,
-            ));
             continue;
         }
 
@@ -564,29 +414,26 @@ fn process_statement(
     if errors.len() > initial_errors {
         return;
     }
-
     if member_grants.is_empty() {
         rewritten.push(stmt);
         return;
     }
 
     let total_pieces = member_grants.len() + usize::from(!non_member_resources.is_empty());
-    let base_sid = obj.get("Sid").and_then(Value::as_str).map(str::to_owned);
+    let base_sid = parsed.obj.get("Sid").and_then(Value::as_str);
     let mut piece_idx = 0usize;
 
     for grant in member_grants.into_values() {
         piece_idx += 1;
-        let mut out = obj.clone();
+        let mut out = clone_with_split_sid(parsed.obj, base_sid, total_pieces, piece_idx);
         out.insert(
             "Action".to_owned(),
-            format_action_value(&grant.actions, action_was_array),
+            format_string_list(&grant.actions, parsed.action_was_array),
         );
-        out.insert("Resource".to_owned(), format_resource_value(&grant.arns));
-        if total_pieces > 1
-            && let Some(sid) = &base_sid
-        {
-            out.insert("Sid".to_owned(), Value::String(split_sid(sid, piece_idx)));
-        }
+        out.insert(
+            "Resource".to_owned(),
+            format_string_list(&grant.arns, false),
+        );
         if let Err(reason) = inject_branch_id_condition(&mut out, &grant.branch_id) {
             errors.push(unrepresentable(
                 policy_addr,
@@ -601,18 +448,63 @@ fn process_statement(
 
     if !non_member_resources.is_empty() {
         piece_idx += 1;
-        let mut out = obj.clone();
+        let mut out = clone_with_split_sid(parsed.obj, base_sid, total_pieces, piece_idx);
         out.insert(
             "Resource".to_owned(),
-            format_resource_value(&non_member_resources),
+            format_string_list(&non_member_resources, false),
         );
-        if total_pieces > 1
-            && let Some(sid) = &base_sid
-        {
-            out.insert("Sid".to_owned(), Value::String(split_sid(sid, piece_idx)));
-        }
         rewritten.push(Value::Object(out));
     }
+}
+
+fn push_ambiguous_error(
+    errors: &mut Vec<PlanError>,
+    policy_addr: &ResourceAddr,
+    effect: &str,
+    is_not_action: bool,
+    resource: String,
+    action: String,
+    deny_reason: impl Into<String>,
+) {
+    if effect == "Deny" {
+        errors.push(unrepresentable(policy_addr, resource, action, deny_reason));
+    } else if is_not_action {
+        errors.push(unrepresentable(
+            policy_addr,
+            resource,
+            action,
+            NOT_ACTION_REASON,
+        ));
+    } else {
+        errors.push(PlanError::BranchPolicyTargetAmbiguous {
+            addr: policy_addr.clone(),
+            resource,
+            action,
+        });
+    }
+}
+
+fn clone_with_split_sid(
+    obj: &Map<String, Value>,
+    base_sid: Option<&str>,
+    total_pieces: usize,
+    piece_idx: usize,
+) -> Map<String, Value> {
+    let mut out = obj.clone();
+    if total_pieces > 1
+        && let Some(sid) = base_sid
+    {
+        let suffix = format!("_{piece_idx}");
+        let mut end = sid.len().min(256usize.saturating_sub(suffix.len()));
+        while end > 0 && !sid.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.insert(
+            "Sid".to_owned(),
+            Value::String(format!("{}{suffix}", &sid[..end])),
+        );
+    }
+    out
 }
 
 fn unrepresentable(
@@ -629,22 +521,34 @@ fn unrepresentable(
     }
 }
 
-fn parse_string_list(v: &Value) -> Option<(bool, Vec<String>)> {
-    match v {
-        Value::String(s) if !s.is_empty() => Some((false, vec![s.clone()])),
-        Value::Array(items) if !items.is_empty() => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let s = item.as_str()?;
-                if s.is_empty() {
-                    return None;
-                }
-                out.push(s.to_owned());
-            }
-            Some((true, out))
+fn parse_exclusive_string_list(
+    obj: &Map<String, Value>,
+    pos_key: &str,
+    neg_key: &str,
+) -> Result<(bool, bool, Vec<String>), String> {
+    let (negated, key, value) = match (obj.get(pos_key), obj.get(neg_key)) {
+        (Some(v), None) => (false, pos_key, v),
+        (None, Some(v)) => (true, neg_key, v),
+        _ => {
+            return Err(format!(
+                "IAM statement requires exactly one of {pos_key} or {neg_key}"
+            ));
         }
-        _ => None,
-    }
+    };
+    let err = || format!("IAM statement {key} must be a non-empty string or array of strings");
+    let (was_array, list) = match value {
+        Value::String(s) if !s.is_empty() => (false, vec![s.clone()]),
+        Value::Array(items) if !items.is_empty() => {
+            let list = items
+                .iter()
+                .map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(err)?;
+            (true, list)
+        }
+        _ => return Err(err()),
+    };
+    Ok((negated, was_array, list))
 }
 
 fn format_action_summary(is_not_action: bool, actions: &[String]) -> String {
@@ -655,78 +559,46 @@ fn format_action_summary(is_not_action: bool, actions: &[String]) -> String {
     }
 }
 
-fn format_action_value(actions: &[String], prefer_array: bool) -> Value {
-    if !prefer_array && actions.len() == 1 {
-        Value::String(actions[0].clone())
+fn format_string_list(items: &[String], prefer_array: bool) -> Value {
+    if !prefer_array && items.len() == 1 {
+        Value::String(items[0].clone())
     } else {
-        Value::Array(actions.iter().cloned().map(Value::String).collect())
+        Value::Array(items.iter().cloned().map(Value::String).collect())
     }
-}
-
-fn format_resource_value(resources: &[String]) -> Value {
-    if resources.len() == 1 {
-        Value::String(resources[0].clone())
-    } else {
-        Value::Array(resources.iter().cloned().map(Value::String).collect())
-    }
-}
-
-fn split_sid(base: &str, index: usize) -> String {
-    let suffix = format!("_{index}");
-    let max_prefix = 256usize.saturating_sub(suffix.len());
-    let prefix = if base.len() <= max_prefix {
-        base
-    } else {
-        let mut end = max_prefix;
-        while end > 0 && !base.is_char_boundary(end) {
-            end -= 1;
-        }
-        &base[..end]
-    };
-    format!("{prefix}{suffix}")
-}
-
-fn validate_existing_condition(stmt: &Map<String, Value>) -> Result<(), String> {
-    let Some(cond_val) = stmt.get("Condition") else {
-        return Ok(());
-    };
-    let Some(cond_map) = cond_val.as_object() else {
-        return Err("statement Condition must be a JSON object".into());
-    };
-    for (op, keys_val) in cond_map {
-        let Some(keys_map) = keys_val.as_object() else {
-            return Err(format!(
-                "Condition operator '{op}' must map to a JSON object"
-            ));
-        };
-        for key in keys_map.keys() {
-            if key.eq_ignore_ascii_case(CONDITION_KEY_BRANCH_ID) {
-                return Err(format!(
-                    "statement already specifies {CONDITION_KEY_BRANCH_ID} under '{op}'"
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn inject_branch_id_condition(
     stmt: &mut Map<String, Value>,
     branch_id: &str,
 ) -> Result<(), String> {
-    validate_existing_condition(stmt)?;
-    let cond_val = stmt
+    if let Some(cond_val) = stmt.get("Condition") {
+        let cond_map = cond_val
+            .as_object()
+            .ok_or_else(|| "statement Condition must be a JSON object".to_owned())?;
+        for (op, keys_val) in cond_map {
+            let keys_map = keys_val
+                .as_object()
+                .ok_or_else(|| format!("Condition operator '{op}' must map to a JSON object"))?;
+            if keys_map
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case(CONDITION_KEY_BRANCH_ID))
+            {
+                return Err(format!(
+                    "statement already specifies {CONDITION_KEY_BRANCH_ID} under '{op}'"
+                ));
+            }
+        }
+    }
+    let cond_map = stmt
         .entry("Condition".to_owned())
-        .or_insert_with(|| Value::Object(Map::new()));
-    let Some(cond_map) = cond_val.as_object_mut() else {
-        return Err("statement Condition must be a JSON object".into());
-    };
-    let eq_val = cond_map
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| "statement Condition must be a JSON object".to_owned())?;
+    let eq_map = cond_map
         .entry("StringEquals".to_owned())
-        .or_insert_with(|| Value::Object(Map::new()));
-    let Some(eq_map) = eq_val.as_object_mut() else {
-        return Err("Condition StringEquals must be a JSON object".into());
-    };
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| "Condition StringEquals must be a JSON object".to_owned())?;
     eq_map.insert(
         CONDITION_KEY_BRANCH_ID.to_owned(),
         Value::String(branch_id.to_owned()),
@@ -736,19 +608,13 @@ fn inject_branch_id_condition(
 
 fn replace_pending_branch_ids(value: &mut Value, replacement: &str) {
     match value {
-        Value::String(s) if s == PENDING_BRANCH_ID_PLACEHOLDER => {
-            *s = replacement.to_owned();
-        }
-        Value::Array(items) => {
-            for item in items {
-                replace_pending_branch_ids(item, replacement);
-            }
-        }
-        Value::Object(map) => {
-            for v in map.values_mut() {
-                replace_pending_branch_ids(v, replacement);
-            }
-        }
+        Value::String(s) if s == PENDING_BRANCH_ID_PLACEHOLDER => *s = replacement.to_owned(),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|v| replace_pending_branch_ids(v, replacement)),
+        Value::Object(map) => map
+            .values_mut()
+            .for_each(|v| replace_pending_branch_ids(v, replacement)),
         _ => {}
     }
 }
@@ -766,307 +632,217 @@ fn member_supports_action(service: MemberService, action: &str) -> bool {
     }
 }
 
-/// Bitmask of stack data kinds (`Bucket`, `Table`, `RdbDatabase`, `KvCluster`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DataKindMask(u8);
-
-impl DataKindMask {
-    const NONE: Self = Self(0);
-    const BUCKET: Self = Self(1 << 0);
-    const TABLE: Self = Self(1 << 1);
-    const RDB: Self = Self(1 << 2);
-    const KV: Self = Self(1 << 3);
-    const ALL: Self = Self(Self::BUCKET.0 | Self::TABLE.0 | Self::RDB.0 | Self::KV.0);
-
-    const fn of(kind: K) -> Self {
-        match kind {
-            K::Bucket => Self::BUCKET,
-            K::Table => Self::TABLE,
-            K::RdbDatabase => Self::RDB,
-            K::KvCluster => Self::KV,
-            _ => Self::NONE,
-        }
-    }
-
-    const fn contains(self, kind: K) -> bool {
-        let bit = Self::of(kind).0;
-        bit != 0 && (self.0 & bit) != 0
-    }
-
-    const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
+const fn data_kind_bit(kind: K) -> u8 {
+    match kind {
+        K::Bucket => BIT_BUCKET,
+        K::Table => BIT_TABLE,
+        K::RdbDatabase => BIT_RDB,
+        K::KvCluster => BIT_KV,
+        _ => 0,
     }
 }
 
-/// How an [`ActionSpec`] from [`ACTION_CATALOG`] can reach stack data members and how its IAM
-/// `Resource` ARN scopes that reach.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ActionDataReach {
-    /// Audited as unable to return or modify contents of any bucket, table, rdb, or kv member.
-    None,
-    /// Reaches data kinds via a member-identifying ARN (s3, table/dynamodb/vector/tables-console,
-    /// rds-data/rds-db, kvstore). Disjoint member ARNs (such as branch-local resources) do not match.
-    MemberArn(DataKindMask),
-    /// Reaches data kinds via an action whose IAM `Resource` ARN does not identify the member
-    /// (for example `arn:gamja:storage:::autorag/<id>`, `arn:gamja:storage:::projection/<id>`,
-    /// or `*` where the target bucket/table comes from the request payload). Any `Resource`
-    /// matching `arn_service` (or any `Resource` at all when `arn_service` is `None`) reaches
-    /// every member of `kinds`.
-    ServiceArn {
-        kinds: DataKindMask,
-        arn_service: Option<&'static str>,
-    },
+/// Compact bitmask summary of which stack data kinds an action or action set can reach,
+/// both via member-identifying ARNs and via non-member service ARNs (`storage`, `shield`, or
+/// fail-closed unknown actions/resource types).
+#[derive(Clone, Copy, Default)]
+struct ActionReach {
+    any: u8,
+    any_svc_arn: u8,
+    storage_arn: u8,
+    shield_arn: u8,
 }
 
-impl ActionDataReach {
-    const fn reaches(self, kind: K) -> bool {
-        match self {
-            Self::None => false,
-            Self::MemberArn(kinds) | Self::ServiceArn { kinds, .. } => kinds.contains(kind),
+impl ActionReach {
+    const NONE: Self = Self {
+        any: 0,
+        any_svc_arn: 0,
+        storage_arn: 0,
+        shield_arn: 0,
+    };
+    const FAIL_CLOSED: Self = Self {
+        any: BIT_ALL,
+        any_svc_arn: BIT_ALL,
+        storage_arn: 0,
+        shield_arn: 0,
+    };
+
+    const fn member(kinds: u8) -> Self {
+        Self {
+            any: kinds,
+            ..Self::NONE
         }
     }
 
-    fn reaches_via_service_arn(self, res: &str, kind: K) -> bool {
-        match self {
-            Self::ServiceArn { kinds, arn_service } => {
-                kinds.contains(kind) && service_arn_may_match(res, arn_service)
+    fn merge(&mut self, other: Self) {
+        self.any |= other.any;
+        self.any_svc_arn |= other.any_svc_arn;
+        self.storage_arn |= other.storage_arn;
+        self.shield_arn |= other.shield_arn;
+    }
+
+    fn reaches(self, kind: K, service_arn: Option<&str>) -> bool {
+        let bit = data_kind_bit(kind);
+        if bit == 0 {
+            return false;
+        }
+        match service_arn {
+            None => (self.any & bit) != 0,
+            Some(res) => {
+                (self.any_svc_arn & bit) != 0
+                    || ((self.storage_arn & bit) != 0 && service_arn_may_match(res, "storage"))
+                    || ((self.shield_arn & bit) != 0 && service_arn_may_match(res, "shield"))
             }
-            Self::None | Self::MemberArn(_) => false,
         }
     }
 }
 
 /// Derive whether `spec` can reach a stack data kind from its canonical `ACTION_CATALOG`
-/// `resource_type` (single source of truth).
-///
-/// Returns `None` for any unrecognized `resource_type` or unrecognized `(resource_type, service)`
-/// pair so callers fail closed.
-fn classify_catalog_action(spec: &ActionSpec) -> Option<ActionDataReach> {
-    let (svc, _) = spec.name.split_once(':')?;
+/// `resource_type` (single source of truth); unrecognized entries return `FAIL_CLOSED`.
+fn catalog_action_reach(spec: &ActionSpec) -> ActionReach {
+    let Some((svc, _)) = spec.name.split_once(':') else {
+        return ActionReach::FAIL_CLOSED;
+    };
     match spec.resource_type {
-        // Direct member-ARN data resource types.
-        "bucket" | "object" => Some(ActionDataReach::MemberArn(DataKindMask::BUCKET)),
-        "table" | "index" => Some(ActionDataReach::MemberArn(DataKindMask::TABLE)),
-        "dbuser" => Some(ActionDataReach::MemberArn(DataKindMask::RDB)),
-        // `cluster` is shared by RDB (`rds-data`), KV (`kvstore`), and cluster admin (`cluster`).
+        "bucket" | "object" => ActionReach::member(BIT_BUCKET),
+        "table" | "index" => ActionReach::member(BIT_TABLE),
+        "dbuser" => ActionReach::member(BIT_RDB),
         "cluster" => match svc {
-            "rds-data" => Some(ActionDataReach::MemberArn(DataKindMask::RDB)),
-            "kvstore" => Some(ActionDataReach::MemberArn(DataKindMask::KV)),
-            "cluster" => Some(ActionDataReach::None),
-            _ => None,
+            "rds-data" => ActionReach::member(BIT_RDB),
+            "kvstore" => ActionReach::member(BIT_KV),
+            "cluster" => ActionReach::NONE,
+            _ => ActionReach::FAIL_CLOSED,
         },
-        // `account` is shared by account-level list actions across data and non-data services.
         "account" => match svc {
-            "s3" => Some(ActionDataReach::MemberArn(DataKindMask::BUCKET)),
-            "dynamodb" | "gamjavector" | "vector" => {
-                Some(ActionDataReach::MemberArn(DataKindMask::TABLE))
-            }
-            "kvstore" => Some(ActionDataReach::MemberArn(DataKindMask::KV)),
-            "sqs" | "lambda" | "sts" | "iam" | "kms" | "secretsmanager" => {
-                Some(ActionDataReach::None)
-            }
-            _ => None,
+            "s3" => ActionReach::member(BIT_BUCKET),
+            "dynamodb" | "gamjavector" | "vector" => ActionReach::member(BIT_TABLE),
+            "kvstore" => ActionReach::member(BIT_KV),
+            "sqs" | "lambda" | "sts" | "iam" | "kms" | "secretsmanager" => ActionReach::NONE,
+            _ => ActionReach::FAIL_CLOSED,
         },
-        // Cross-member storage/shield control-plane resource types whose handlers can read or
-        // mutate main bucket/table contents without a caller-side s3/dynamodb/gamjavector check,
-        // authorized against non-member ARNs (`arn:gamja:storage:::...`, `*`).
-        "autorag" => Some(ActionDataReach::ServiceArn {
-            kinds: DataKindMask::BUCKET.union(DataKindMask::TABLE),
-            arn_service: Some("storage"),
-        }),
-        "projection" | "storage" => Some(ActionDataReach::ServiceArn {
-            kinds: DataKindMask::BUCKET,
-            arn_service: Some("storage"),
-        }),
-        "shield" => Some(ActionDataReach::ServiceArn {
-            kinds: DataKindMask::BUCKET,
-            arn_service: Some("shield"),
-        }),
-        // Explicitly audited non-member resource types (handlers cannot return or change
-        // bucket, table, rdb, or kv member contents without a member-scoped IAM check).
+        "autorag" => ActionReach {
+            any: BIT_BUCKET | BIT_TABLE,
+            storage_arn: BIT_BUCKET | BIT_TABLE,
+            ..ActionReach::NONE
+        },
+        "projection" | "storage" => ActionReach {
+            any: BIT_BUCKET,
+            storage_arn: BIT_BUCKET,
+            ..ActionReach::NONE
+        },
+        "shield" => ActionReach {
+            any: BIT_BUCKET,
+            shield_arn: BIT_BUCKET,
+            ..ActionReach::NONE
+        },
         "queue" | "function" | "esm" | "role" | "namespace" | "policy" | "service-account"
         | "static-key" | "idp" | "denial" | "secret" | "key" | "alias" | "registry"
         | "repository" | "share" | "volume" | "provider" | "stack" | "group" | "device"
         | "node" | "system" | "audit" | "autopilot" | "rpc" | "object-scope" | "catalog"
-        | "platform-table" => Some(ActionDataReach::None),
-        // Unknown resource_type -> fail closed.
-        _ => None,
+        | "platform-table" => ActionReach::NONE,
+        _ => ActionReach::FAIL_CLOSED,
     }
 }
 
-fn catalog_action_reach(spec: &ActionSpec) -> ActionDataReach {
-    classify_catalog_action(spec).unwrap_or(ActionDataReach::ServiceArn {
-        kinds: DataKindMask::ALL,
-        arn_service: None,
-    })
-}
-
-fn service_arn_may_match(res: &str, arn_service: Option<&str>) -> bool {
-    let Some(expected_svc) = arn_service else {
-        return true;
-    };
+fn service_arn_may_match(res: &str, expected_svc: &str) -> bool {
     if res == "*" {
         return true;
     }
     let Some([_, p1, p2, _, _, _]) = split_arn_parts(res) else {
         return true;
     };
-    partition_may_match(p1) && service_may_match(p2, expected_svc)
+    arn_partition_may_match(p1) && arn_service_may_match(p2, expected_svc)
 }
 
-fn action_pattern_reaches_kind(action_pattern: &str, kind: K) -> bool {
-    if DataKindMask::of(kind).is_empty() {
-        return false;
-    }
-    let normalized = normalize_action_service(action_pattern);
-    let pat = normalized.as_ref();
-    if !pat.contains(['*', '?']) {
-        return match lookup_action(pat) {
-            Some(spec) => catalog_action_reach(spec).reaches(kind),
-            // Unknown action fails closed for any data kind.
-            None => true,
-        };
-    }
-    let compiled = CompiledActionPattern::compile(pat);
-    let mut matched_any = false;
-    for spec in ACTION_CATALOG {
-        if compiled.matches(&spec.name.to_ascii_lowercase()) {
-            matched_any = true;
-            if catalog_action_reach(spec).reaches(kind) {
-                return true;
-            }
-        }
-    }
-    // Unrecognized wildcard pattern matching zero catalog actions fails closed.
-    !matched_any
-}
-
-fn action_pattern_reaches_kind_via_service_arn(action_pattern: &str, res: &str, kind: K) -> bool {
-    if DataKindMask::of(kind).is_empty() {
-        return false;
-    }
-    let normalized = normalize_action_service(action_pattern);
-    let pat = normalized.as_ref();
-    if !pat.contains(['*', '?']) {
-        return match lookup_action(pat) {
-            Some(spec) => catalog_action_reach(spec).reaches_via_service_arn(res, kind),
-            // Unknown action fails closed on any resource.
-            None => true,
-        };
-    }
-    let compiled = CompiledActionPattern::compile(pat);
-    let mut matched_any = false;
-    for spec in ACTION_CATALOG {
-        if compiled.matches(&spec.name.to_ascii_lowercase()) {
-            matched_any = true;
-            if catalog_action_reach(spec).reaches_via_service_arn(res, kind) {
-                return true;
-            }
-        }
-    }
-    !matched_any
-}
-
-fn first_action_reaching_kind(is_not_action: bool, actions: &[String], kind: K) -> Option<String> {
-    if DataKindMask::of(kind).is_empty() {
-        return None;
-    }
-    if is_not_action {
-        let compiled: Vec<CompiledActionPattern> = actions
-            .iter()
-            .map(|a| CompiledActionPattern::compile(normalize_action_service(a).as_ref()))
-            .collect();
-        let any_unexcluded = ACTION_CATALOG.iter().any(|spec| {
-            catalog_action_reach(spec).reaches(kind)
-                && !compiled
-                    .iter()
-                    .any(|pat| pat.matches(&spec.name.to_ascii_lowercase()))
-        });
-        any_unexcluded.then(|| format_action_summary(true, actions))
-    } else {
-        actions
-            .iter()
-            .find(|a| action_pattern_reaches_kind(a, kind))
-            .cloned()
-    }
-}
-
-fn first_action_reaching_kind_via_service_arn(
+/// Pre-computed data-kind reachability for one statement's `Action` or `NotAction` list,
+/// built with one compiled action set and a single `ACTION_CATALOG` traversal.
+struct StatementActionReach<'a> {
     is_not_action: bool,
-    actions: &[String],
-    res: &str,
-    kind: K,
-) -> Option<String> {
-    if DataKindMask::of(kind).is_empty() {
-        return None;
-    }
-    if is_not_action {
+    actions: &'a [String],
+    per_action: Vec<ActionReach>,
+    not_action: ActionReach,
+}
+
+impl<'a> StatementActionReach<'a> {
+    fn compile(is_not_action: bool, actions: &'a [String]) -> Self {
         let compiled: Vec<CompiledActionPattern> = actions
             .iter()
-            .map(|a| CompiledActionPattern::compile(normalize_action_service(a).as_ref()))
+            .map(|a| CompiledActionPattern::compile(a))
             .collect();
-        let any_unexcluded = ACTION_CATALOG.iter().any(|spec| {
-            catalog_action_reach(spec).reaches_via_service_arn(res, kind)
-                && !compiled
-                    .iter()
-                    .any(|pat| pat.matches(&spec.name.to_ascii_lowercase()))
-        });
-        any_unexcluded.then(|| format_action_summary(true, actions))
-    } else {
-        actions
+        let mut not_action = ActionReach::NONE;
+        let mut per_action = if is_not_action {
+            Vec::new()
+        } else {
+            vec![ActionReach::NONE; actions.len()]
+        };
+        let mut matched_any = vec![false; per_action.len()];
+
+        for spec in ACTION_CATALOG {
+            let lower = spec.name.to_ascii_lowercase();
+            if is_not_action {
+                if action_set_matches(&compiled, true, &lower) {
+                    not_action.merge(catalog_action_reach(spec));
+                }
+            } else {
+                let mut reach = None;
+                for (idx, pat) in compiled.iter().enumerate() {
+                    if pat.matches(&lower) {
+                        matched_any[idx] = true;
+                        let r = *reach.get_or_insert_with(|| catalog_action_reach(spec));
+                        per_action[idx].merge(r);
+                    }
+                }
+            }
+        }
+
+        // Unknown exact action or wildcard matching zero catalog actions fails closed.
+        for (idx, matched) in matched_any.into_iter().enumerate() {
+            if !matched {
+                per_action[idx] = ActionReach::FAIL_CLOSED;
+            }
+        }
+
+        Self {
+            is_not_action,
+            actions,
+            per_action,
+            not_action,
+        }
+    }
+
+    fn first_reaching(&self, kind: K, service_arn: Option<&str>) -> Option<String> {
+        if self.is_not_action {
+            self.not_action
+                .reaches(kind, service_arn)
+                .then(|| format_action_summary(true, self.actions))
+        } else {
+            self.actions
+                .iter()
+                .zip(&self.per_action)
+                .find(|(_, reach)| reach.reaches(kind, service_arn))
+                .map(|(action, _)| action.clone())
+        }
+    }
+
+    fn reaching_actions(&self, kind: K) -> Vec<&'a str> {
+        self.actions
             .iter()
-            .find(|a| action_pattern_reaches_kind_via_service_arn(a, res, kind))
-            .cloned()
+            .zip(&self.per_action)
+            .filter(|(_, reach)| reach.reaches(kind, None))
+            .map(|(action, _)| action.as_str())
+            .collect()
     }
 }
 
-fn partition_may_match(pat: &str) -> bool {
-    pat.contains("${")
-        || pat == "*"
-        || pat == "gamja"
-        || pat == "aws"
-        || glob_match(pat, "gamja")
-        || glob_match(pat, "aws")
+fn has_glob_or_var(s: &str) -> bool {
+    s.contains(['*', '?']) || s.contains("${")
 }
 
-fn service_may_match(pat: &str, canonical_target: &str) -> bool {
-    if pat.contains("${") {
-        return true;
-    }
-    let lower = pat.to_ascii_lowercase();
-    let canon = canonical_service(&lower);
-    if glob_match(canon, canonical_target) {
-        return true;
-    }
-    let wire = aws_wire_service(canonical_target);
-    wire != canonical_target && glob_match(canon, wire)
-}
-
-fn section_may_match(pat: &str, target: &str) -> bool {
-    pat.contains("${") || glob_match(pat, target)
-}
-
-fn account_may_match(pat: &str, target_account: &str) -> bool {
-    if pat.contains("${") || pat == "*" {
-        return true;
-    }
-    let p_norm = normalize_account_to_namespace(pat);
-    let t_norm = normalize_account_to_namespace(target_account);
-    glob_match(p_norm, t_norm)
-}
-
-/// Returns `true` if glob `pattern` (containing `*` and/or `?`, no `${`) can match ANY string
-/// that begins with `prefix`.
+/// Returns `true` if glob `pattern` (no `${`) can match ANY string beginning with `prefix`.
 fn glob_can_match_prefix(pattern: &str, prefix: &str) -> bool {
-    let p = pattern.as_bytes();
-    let t = prefix.as_bytes();
+    let (p, t) = (pattern.as_bytes(), prefix.as_bytes());
     if let Some(star) = p.iter().position(|&b| b == b'*') {
-        let len = star.min(t.len());
-        (0..len).all(|i| p[i] == b'?' || p[i] == t[i])
+        (0..star.min(t.len())).all(|i| p[i] == b'?' || p[i] == t[i])
     } else {
         p.len() >= t.len() && (0..t.len()).all(|i| p[i] == b'?' || p[i] == t[i])
     }
@@ -1083,201 +859,33 @@ fn var_pattern_can_match_prefix(pattern: &str, target: &str) -> bool {
     target.starts_with(lit) || lit.starts_with(target)
 }
 
-fn classify_s3_resource(res: &str, bucket: &str) -> MemberMatch {
-    if res == "*" {
-        return MemberMatch::Ambiguous;
-    }
-    let Some([_, p1, p2, p3, p4, p5]) = split_arn_parts(res) else {
-        return MemberMatch::Ambiguous;
-    };
-    if !partition_may_match(p1)
-        || !service_may_match(p2, "s3")
-        || !section_may_match(p3, "")
-        || !account_may_match(p4, "")
-    {
-        return MemberMatch::Disjoint;
-    }
-
-    let (pat_bucket, opt_key) = match p5.split_once('/') {
-        Some((b, k)) => (b, Some(k)),
-        None => (p5, None),
-    };
-    if !pat_bucket.contains(['*', '?']) && !pat_bucket.contains("${") {
-        if pat_bucket != bucket {
-            return MemberMatch::Disjoint;
-        }
-        let exact_header = (p1 == "gamja" || p1 == "aws")
-            && p2.eq_ignore_ascii_case("s3")
-            && p3.is_empty()
-            && p4.is_empty();
-        if exact_header {
-            let arn = match opt_key {
-                Some(key) => Arn::s3_object(bucket, key).to_gamja_arn(),
-                None => Arn::s3_bucket(bucket).to_gamja_arn(),
-            };
-            MemberMatch::Exact(arn)
-        } else {
-            MemberMatch::Ambiguous
-        }
-    } else if pat_bucket.contains("${") {
-        if var_pattern_can_match_prefix(pat_bucket, bucket) {
-            MemberMatch::Ambiguous
-        } else {
-            MemberMatch::Disjoint
-        }
+fn pattern_may_overlap(pattern: &str, exact: &str, prefix: &str) -> bool {
+    if pattern.contains("${") {
+        var_pattern_can_match_prefix(pattern, exact)
     } else {
-        let bucket_prefix = format!("{bucket}/");
-        if glob_match(p5, bucket)
-            || glob_match(pat_bucket, bucket)
-            || glob_can_match_prefix(p5, &bucket_prefix)
-        {
-            MemberMatch::Ambiguous
-        } else {
-            MemberMatch::Disjoint
-        }
+        glob_match(pattern, exact) || glob_can_match_prefix(pattern, prefix)
     }
 }
 
-fn classify_table_resource(
-    res: &str,
-    table: &str,
-    target_region: &str,
-    target_account: &str,
+fn classify_named_segment(
+    segment: &str,
+    name: &str,
+    exact_header: bool,
+    make_exact_arn: impl FnOnce(Option<&str>) -> String,
 ) -> MemberMatch {
-    if res == "*" {
-        return MemberMatch::Ambiguous;
-    }
-    let Some([_, p1, p2, p3, p4, p5]) = split_arn_parts(res) else {
-        return MemberMatch::Ambiguous;
+    let (pat_name, opt_sub) = match segment.split_once('/') {
+        Some((n, s)) => (n, Some(s)),
+        None => (segment, None),
     };
-    if !partition_may_match(p1) {
-        return MemberMatch::Disjoint;
-    }
-    let norm_acct = normalize_account_to_namespace(target_account);
-    // 1. Stack target scope (`table`/`dynamodb`/`vector`/`gamjavector` in `target_region`,
-    //    `target_account` or `root`).
-    let matches_stack_scope = (service_may_match(p2, "table") || service_may_match(p2, "vector"))
-        && section_may_match(p3, target_region)
-        && (account_may_match(p4, norm_acct)
-            || (norm_acct != "root" && account_may_match(p4, "root")));
-    // 2. Console User API fixed scope (`user_tables_ops::table_arn` / `TablePathSegment`:
-    //    fixed region `us-east-1`, account `root`), covering `table`/`dynamodb`/`vector`/
-    //    `gamjavector` and `tables-console` regardless of the stack's own region or account.
-    let matches_console_user_scope = (service_may_match(p2, "table")
-        || service_may_match(p2, "vector")
-        || service_may_match(p2, "tables-console"))
-        && section_may_match(p3, "us-east-1")
-        && account_may_match(p4, "root");
-    // 3. Console Admin Op scope (`ConsoleAdminOp::TableSplitPartition`/`TableCompactVectors`:
-    //    `arn:gamja:tables-console:::table/<table>`).
-    let matches_console_admin_scope = service_may_match(p2, "tables-console")
-        && section_may_match(p3, "")
-        && account_may_match(p4, "");
-    if !matches_stack_scope && !matches_console_user_scope && !matches_console_admin_scope {
-        return MemberMatch::Disjoint;
-    }
-
-    if let Some(after_table) = p5.strip_prefix("table/") {
-        let (pat_table, opt_sub) = match after_table.split_once('/') {
-            Some((t, s)) => (t, Some(s)),
-            None => (after_table, None),
-        };
-        if !pat_table.contains(['*', '?']) && !pat_table.contains("${") {
-            if pat_table != table {
-                return MemberMatch::Disjoint;
-            }
-            let exact_header = (p1 == "gamja" || p1 == "aws")
-                && !p2.contains(['*', '?'])
-                && !p2.contains("${")
-                && canonical_service(&p2.to_ascii_lowercase()) == "table"
-                && p3 == target_region
-                && !p4.contains(['*', '?'])
-                && !p4.contains("${")
-                && normalize_account_to_namespace(p4) == norm_acct;
-            if exact_header {
-                let base = Arn::table(target_region, target_account, table).to_gamja_arn();
-                let arn = match opt_sub {
-                    Some(sub) => format!("{base}/{sub}"),
-                    None => base,
-                };
-                MemberMatch::Exact(arn)
-            } else {
-                MemberMatch::Ambiguous
-            }
-        } else if pat_table.contains("${") {
-            if var_pattern_can_match_prefix(pat_table, table) {
-                MemberMatch::Ambiguous
-            } else {
-                MemberMatch::Disjoint
-            }
-        } else {
-            let table_prefix = format!("{table}/");
-            if glob_match(after_table, table)
-                || glob_match(pat_table, table)
-                || glob_can_match_prefix(after_table, &table_prefix)
-            {
-                MemberMatch::Ambiguous
-            } else {
-                MemberMatch::Disjoint
-            }
-        }
-    } else {
-        let exact_res = format!("table/{table}");
-        let res_prefix = format!("table/{table}/");
-        if p5.contains("${") {
-            if var_pattern_can_match_prefix(p5, &exact_res) {
-                MemberMatch::Ambiguous
-            } else {
-                MemberMatch::Disjoint
-            }
-        } else if p5.contains(['*', '?']) {
-            if glob_match(p5, &exact_res) || glob_can_match_prefix(p5, &res_prefix) {
-                MemberMatch::Ambiguous
-            } else {
-                MemberMatch::Disjoint
-            }
-        } else {
+    if !has_glob_or_var(pat_name) {
+        if pat_name != name {
             MemberMatch::Disjoint
-        }
-    }
-}
-
-fn classify_rdb_or_kv_resource(
-    res: &str,
-    canonical_svc: &str,
-    alt_svc: Option<&str>,
-    physical: &str,
-    target_region: &str,
-    target_account: &str,
-) -> MemberMatch {
-    if res == "*" {
-        return MemberMatch::Ambiguous;
-    }
-    let Some([_, p1, p2, p3, p4, p5]) = split_arn_parts(res) else {
-        return MemberMatch::Ambiguous;
-    };
-    let svc_hit = service_may_match(p2, canonical_svc)
-        || alt_svc.is_some_and(|alt| service_may_match(p2, alt));
-    if !partition_may_match(p1)
-        || !svc_hit
-        || !section_may_match(p3, target_region)
-        || !account_may_match(p4, target_account)
-    {
-        return MemberMatch::Disjoint;
-    }
-    let cluster_res = format!("cluster:{physical}");
-    let dbuser_prefix = format!("dbuser:{physical}/");
-    if p5.contains("${") {
-        if var_pattern_can_match_prefix(p5, &cluster_res)
-            || (alt_svc.is_some() && var_pattern_can_match_prefix(p5, &dbuser_prefix))
-        {
+        } else if exact_header {
+            MemberMatch::Exact(make_exact_arn(opt_sub))
+        } else {
             MemberMatch::Ambiguous
-        } else {
-            MemberMatch::Disjoint
         }
-    } else if glob_match(p5, &cluster_res)
-        || glob_can_match_prefix(p5, &format!("{cluster_res}/"))
-        || (alt_svc.is_some() && glob_can_match_prefix(p5, &dbuser_prefix))
+    } else if glob_match(pat_name, name) || pattern_may_overlap(segment, name, &format!("{name}/"))
     {
         MemberMatch::Ambiguous
     } else {
@@ -1285,46 +893,107 @@ fn classify_rdb_or_kv_resource(
     }
 }
 
-fn classify_resource_for_member(
-    res: &str,
-    member: &BranchMemberEntry,
+fn classify_resource_for_target(
+    arn_parts: Option<[&str; 6]>,
+    kind: K,
+    physical: &str,
     region: &str,
     account: &str,
 ) -> MemberMatch {
-    match member.service {
-        MemberService::S3 => classify_s3_resource(res, &member.physical),
-        MemberService::Table | MemberService::Vector => {
-            classify_table_resource(res, &member.physical, region, account)
-        }
-        MemberService::Rdb => classify_rdb_or_kv_resource(
-            res,
-            "rdb",
-            Some("rds-db"),
-            &member.physical,
-            region,
-            account,
-        ),
-        MemberService::Kv => {
-            classify_rdb_or_kv_resource(res, "kvstore", None, &member.physical, region, account)
-        }
+    if data_kind_bit(kind) == 0 {
+        return MemberMatch::Disjoint;
     }
-}
+    let Some(p) = arn_parts else {
+        return MemberMatch::Ambiguous;
+    };
+    let hdr = [p[0], p[1], p[2], p[3], p[4]];
+    let p5 = p[5];
 
-fn classify_resource_for_main_data(
-    res: &str,
-    item: &MainDataResource,
-    region: &str,
-    account: &str,
-) -> MemberMatch {
-    match item.addr.kind {
-        K::Bucket => classify_s3_resource(res, &item.physical),
-        K::Table => classify_table_resource(res, &item.physical, region, account),
-        K::RdbDatabase => {
-            classify_rdb_or_kv_resource(res, "rdb", Some("rds-db"), &item.physical, region, account)
+    match kind {
+        K::Bucket => {
+            if !arn_header_may_match(hdr, ["arn", "gamja", "s3", "", ""]) {
+                return MemberMatch::Disjoint;
+            }
+            let exact_header = (p[1] == "gamja" || p[1] == "aws")
+                && p[2].eq_ignore_ascii_case("s3")
+                && p[3].is_empty()
+                && p[4].is_empty();
+            classify_named_segment(p5, physical, exact_header, |opt_key| match opt_key {
+                Some(key) => Arn::s3_object(physical, key).to_gamja_arn(),
+                None => Arn::s3_bucket(physical).to_gamja_arn(),
+            })
         }
-        K::KvCluster => {
-            classify_rdb_or_kv_resource(res, "kvstore", None, &item.physical, region, account)
+        K::Table => {
+            let norm_acct = normalize_account_to_namespace(account);
+            // Cover stack target scope (account + root), Console User API fixed scope
+            // (`us-east-1`/`root`), and Console Admin Op scope (`tables-console:::table/<table>`).
+            let scope_matches = [
+                ("table", region, norm_acct),
+                ("vector", region, norm_acct),
+                ("table", region, "root"),
+                ("vector", region, "root"),
+                ("table", "us-east-1", "root"),
+                ("vector", "us-east-1", "root"),
+                ("tables-console", "us-east-1", "root"),
+                ("tables-console", "", ""),
+            ]
+            .into_iter()
+            .any(|(svc, reg, acct)| arn_header_may_match(hdr, ["arn", "gamja", svc, reg, acct]));
+            if !scope_matches {
+                return MemberMatch::Disjoint;
+            }
+            if let Some(after_table) = p5.strip_prefix("table/") {
+                let exact_header = (p[1] == "gamja" || p[1] == "aws")
+                    && !has_glob_or_var(p[2])
+                    && canonical_service(&p[2].to_ascii_lowercase()) == "table"
+                    && p[3] == region
+                    && !has_glob_or_var(p[4])
+                    && normalize_account_to_namespace(p[4]) == norm_acct;
+                classify_named_segment(after_table, physical, exact_header, |opt_sub| {
+                    let base = Arn::table(region, account, physical).to_gamja_arn();
+                    match opt_sub {
+                        Some(sub) => format!("{base}/{sub}"),
+                        None => base,
+                    }
+                })
+            } else if has_glob_or_var(p5)
+                && pattern_may_overlap(
+                    p5,
+                    &format!("table/{physical}"),
+                    &format!("table/{physical}/"),
+                )
+            {
+                MemberMatch::Ambiguous
+            } else {
+                MemberMatch::Disjoint
+            }
         }
-        _ => MemberMatch::Disjoint,
+        K::RdbDatabase | K::KvCluster => {
+            let is_rdb = kind == K::RdbDatabase;
+            let header_matches = if is_rdb {
+                arn_header_may_match(hdr, ["arn", "gamja", "rdb", region, account])
+                    || arn_header_may_match(hdr, ["arn", "gamja", "rds-db", region, account])
+            } else {
+                arn_header_may_match(hdr, ["arn", "gamja", "kvstore", region, account])
+            };
+            if !header_matches {
+                return MemberMatch::Disjoint;
+            }
+            let cluster = format!("cluster:{physical}");
+            let dbuser_prefix = format!("dbuser:{physical}/");
+            let overlaps = pattern_may_overlap(p5, &cluster, &format!("{cluster}/"))
+                || (is_rdb
+                    && if p5.contains("${") {
+                        var_pattern_can_match_prefix(p5, &dbuser_prefix)
+                    } else {
+                        glob_can_match_prefix(p5, &dbuser_prefix)
+                    });
+            if overlaps {
+                MemberMatch::Ambiguous
+            } else {
+                MemberMatch::Disjoint
+            }
+        }
+        _ => unreachable!(),
     }
 }

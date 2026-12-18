@@ -468,12 +468,7 @@ fn evaluate_statement<T: Tracer>(
 }
 
 fn action_matches(stmt: &CompiledStatement, action_lower: &str) -> bool {
-    let matched = stmt.actions.iter().any(|a| a.matches(action_lower));
-    if stmt.negated_actions {
-        !matched
-    } else {
-        matched
-    }
+    super::policy::action_set_matches(&stmt.actions, stmt.negated_actions, action_lower)
 }
 
 fn resource_matches(stmt: &CompiledStatement, req: &RequestContext<'_>) -> bool {
