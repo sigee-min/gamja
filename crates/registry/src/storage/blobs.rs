@@ -282,7 +282,19 @@ pub(crate) fn publish(
         }
         let (winner, actions) = publication(state, &binding, lookup(state, &repo, &s.digest)?)?;
         value.generation = Some(winner);
+        #[cfg(test)]
+        if let Some(hook) = state.tables.before_blob_commit.lock().take() {
+            hook();
+        }
         let result = uploads::decide_upload(state, &k, rev, &value, actions);
+        #[cfg(test)]
+        let result = result.and_then(|()| {
+            if let Some(hook) = state.tables.after_blob_commit.lock().take() {
+                hook();
+                return Err(model::Error::OutcomeUnknown("lost commit".into()).into());
+            }
+            Ok(())
+        });
         let Err(error) = result else { return Ok(value) };
         // Never adopt a newer nonterminal revision or clean a speculative winner.
         let Some((stored, current)) = load_upload_kv::<Upload>(state, &k)? else {
@@ -393,6 +405,11 @@ fn reclaim(state: &State, entry: &str) -> Result<()> {
             state
                 .tables
                 .transact_upload(vec![put(state, entry, &claimed, Some(rev))?])?;
+            #[cfg(test)]
+            if let Some(hook) = state.tables.after_blob_commit.lock().take() {
+                hook();
+                return Err(model::Error::OutcomeUnknown("lost cleanup claim".into()).into());
+            }
             rev = ChunkId::from_bytes(&encoded(&claimed)?);
             object.version
         }

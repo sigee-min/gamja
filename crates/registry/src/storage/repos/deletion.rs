@@ -156,6 +156,10 @@ fn restore_if_occupied(
             .map_err(map_table_err)?;
         return Err(RepoError::NotEmpty);
     }
+    #[cfg(test)]
+    if let Some(hook) = state.tables.before_delete.lock().take() {
+        hook();
+    }
     Ok(())
 }
 

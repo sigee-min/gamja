@@ -49,6 +49,12 @@ pub(crate) fn mount(state: &State, from: &str, to: &str, digest: &str) -> Result
         })?;
         stage.bind(&object)?
     };
+    #[cfg(test)]
+    let before_lookup = state.tables.before_blob_commit.lock().take();
+    #[cfg(test)]
+    if let Some(hook) = before_lookup {
+        hook();
+    }
     let (winner, mut actions) = publication(state, &binding, lookup(state, &repo, digest)?)?;
     let origin = &source.binding.stage;
     actions.extend([
@@ -61,6 +67,14 @@ pub(crate) fn mount(state: &State, from: &str, to: &str, digest: &str) -> Result
         },
     ]);
     let result = state.tables.transact_upload(actions);
+    #[cfg(test)]
+    let result = result.and_then(|outcome| {
+        if let Some(hook) = state.tables.after_blob_commit.lock().take() {
+            hook();
+            return Err(model::Error::OutcomeUnknown("lost mount commit".into()));
+        }
+        Ok(outcome)
+    });
     if let Err(err) = result {
         // An existing destination alone cannot prove the source guards
         // passed. A duplicate also needs proof of the reservation transfer.

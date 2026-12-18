@@ -101,6 +101,8 @@ fn read_optional_u64(item: &contracts::table::Item, attr: &str) -> Result<u64> {
 }
 
 fn snapshot(tables: &RegistryTables, uploads_id: TableId) -> Result<Snapshot> {
+    #[cfg(test)]
+    tables.quota_reads.fetch_add(1, Ordering::Relaxed);
     let keys = (0..QUOTA_STRIPES)
         .map(quota_stripe_key)
         .chain((0..leases::COUNT).map(|i| upload_key(&leases::address(i))))
