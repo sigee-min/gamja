@@ -620,11 +620,13 @@ impl Publications {
                 }
             {
                 if second_boundary_expired
-                    && matches!(
+                    && (matches!(
                         intent.address.kind,
                         stack::engine::ResourceKind::IamPolicy
                             | stack::engine::ResourceKind::IamRole
-                    )
+                    ) || (intent.address.kind == stack::engine::ResourceKind::Table
+                        && matches!(intent.mutation, Mutation::Create)
+                        && !contracts::table::is_platform_table_name(intent.name.as_str())))
                 {
                     return Err(PublicationFailure::SecondBoundaryExpired);
                 }
