@@ -1284,3 +1284,187 @@ async fn distinct_sum_and_avg_aggregates_2884() {
         ]
     );
 }
+
+#[tokio::test]
+async fn integer_expr_overflow_returns_consistent_sql_errors() {
+    let h = new_harness();
+    let s = RdbSessionContext::default();
+
+    // 1. Unary negation and ABS at minimum signed boundary for Int2, Int4, Int8.
+    for min_val in [
+        RdbValue::Int2(i16::MIN),
+        RdbValue::Int4(i32::MIN),
+        RdbValue::Int8(i64::MIN),
+    ] {
+        for sql in ["SELECT -$1", "SELECT ABS($1)"] {
+            let err = h
+                .engine
+                .execute_statement(&s, sql, std::slice::from_ref(&min_val))
+                .await
+                .expect_err("minimum signed integer must fail");
+            assert_eq!(err.code, RdbErrorCode::InvalidTextRepresentation);
+            assert_eq!(err.message, "integer overflow");
+        }
+    }
+
+    // Adjacent values preserve result types and exact values; NULL propagates.
+    for (input, expected_neg, expected_abs) in [
+        (
+            RdbValue::Int2(i16::MIN + 1),
+            RdbValue::Int2(i16::MAX),
+            RdbValue::Int2(i16::MAX),
+        ),
+        (
+            RdbValue::Int2(i16::MAX),
+            RdbValue::Int2(i16::MIN + 1),
+            RdbValue::Int2(i16::MAX),
+        ),
+        (
+            RdbValue::Int4(i32::MIN + 1),
+            RdbValue::Int4(i32::MAX),
+            RdbValue::Int4(i32::MAX),
+        ),
+        (
+            RdbValue::Int4(i32::MAX),
+            RdbValue::Int4(i32::MIN + 1),
+            RdbValue::Int4(i32::MAX),
+        ),
+        (
+            RdbValue::Int8(i64::MIN + 1),
+            RdbValue::Int8(i64::MAX),
+            RdbValue::Int8(i64::MAX),
+        ),
+        (
+            RdbValue::Int8(i64::MAX),
+            RdbValue::Int8(i64::MIN + 1),
+            RdbValue::Int8(i64::MAX),
+        ),
+        (RdbValue::Null, RdbValue::Null, RdbValue::Null),
+    ] {
+        let neg = h
+            .engine
+            .execute_statement(&s, "SELECT -$1", std::slice::from_ref(&input))
+            .await
+            .unwrap();
+        assert_eq!(neg.rows[0].values, vec![expected_neg]);
+
+        let abs = h
+            .engine
+            .execute_statement(&s, "SELECT ABS($1)", std::slice::from_ref(&input))
+            .await
+            .unwrap();
+        assert_eq!(abs.rows[0].values, vec![expected_abs]);
+    }
+
+    // 2. BIGINT division and remainder at signed boundary and with zero.
+    let div_overflow = h
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT $1 / $2",
+            &[RdbValue::Int8(i64::MIN), RdbValue::Int8(-1)],
+        )
+        .await
+        .expect_err("i64::MIN / -1 must overflow");
+    assert_eq!(div_overflow.code, RdbErrorCode::InvalidTextRepresentation);
+    assert_eq!(div_overflow.message, "integer overflow");
+
+    let mod_boundary = h
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT $1 % $2",
+            &[RdbValue::Int8(i64::MIN), RdbValue::Int8(-1)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(mod_boundary.rows[0].values, vec![RdbValue::Int8(0)]);
+
+    for (lhs, rhs, expected_div, expected_mod) in [
+        (
+            RdbValue::Int8(i64::MIN + 1),
+            RdbValue::Int8(-1),
+            RdbValue::Int8(i64::MAX),
+            RdbValue::Int8(0),
+        ),
+        (
+            RdbValue::Int8(i64::MIN),
+            RdbValue::Int8(2),
+            RdbValue::Int8(i64::MIN / 2),
+            RdbValue::Int8(0),
+        ),
+        (
+            RdbValue::Int8(-7),
+            RdbValue::Int8(3),
+            RdbValue::Int8(-2),
+            RdbValue::Int8(-1),
+        ),
+        (
+            RdbValue::Int8(i64::MIN),
+            RdbValue::Null,
+            RdbValue::Null,
+            RdbValue::Null,
+        ),
+    ] {
+        let div = h
+            .engine
+            .execute_statement(&s, "SELECT $1 / $2", &[lhs.clone(), rhs.clone()])
+            .await
+            .unwrap();
+        assert_eq!(div.rows[0].values, vec![expected_div]);
+
+        let rem = h
+            .engine
+            .execute_statement(&s, "SELECT $1 % $2", &[lhs, rhs])
+            .await
+            .unwrap();
+        assert_eq!(rem.rows[0].values, vec![expected_mod]);
+    }
+
+    for sql in ["SELECT $1 / $2", "SELECT $1 % $2"] {
+        let err = h
+            .engine
+            .execute_statement(&s, sql, &[RdbValue::Int8(i64::MIN), RdbValue::Int8(0)])
+            .await
+            .expect_err("division/remainder by zero must fail");
+        assert_eq!(err.code, RdbErrorCode::DivisionByZero);
+        assert_eq!(err.message, "division by zero");
+    }
+
+    // 3. Normal error recovery: following statement succeeds on the same session.
+    let after_auto = h
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT $1 + $2",
+            &[RdbValue::Int8(40), RdbValue::Int8(2)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_auto.rows[0].values, vec![RdbValue::Int8(42)]);
+
+    let tx = h
+        .engine
+        .begin_tx(&s, RdbIsolationLevel::ReadCommitted, false)
+        .await
+        .unwrap();
+    let mut tx_session = s.clone();
+    tx_session.tx_id = Some(tx.tx_id);
+    let tx_err = h
+        .engine
+        .execute_statement(
+            &tx_session,
+            "SELECT $1 / $2",
+            &[RdbValue::Int8(i64::MIN), RdbValue::Int8(-1)],
+        )
+        .await
+        .expect_err("overflow inside transaction must fail");
+    assert_eq!(tx_err.code, RdbErrorCode::InvalidTextRepresentation);
+    h.engine.rollback_tx(&tx_session, tx.tx_id).await.unwrap();
+    let after_rollback = h
+        .engine
+        .execute_statement(&s, "SELECT ABS($1)", &[RdbValue::Int4(-42)])
+        .await
+        .unwrap();
+    assert_eq!(after_rollback.rows[0].values, vec![RdbValue::Int4(42)]);
+}

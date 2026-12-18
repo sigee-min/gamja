@@ -85,9 +85,18 @@ pub fn eval_expr(expr: &Expr, row: &EvalRow<'_>, ctx: &mut EvalContext<'_>) -> R
                 UnaryOp::Not => Ok(RdbValue::Bool(!as_bool(&v)?)),
                 UnaryOp::Pos => Ok(v),
                 UnaryOp::Neg => match v {
-                    RdbValue::Int2(n) => Ok(RdbValue::Int2(n.wrapping_neg())),
-                    RdbValue::Int4(n) => Ok(RdbValue::Int4(n.wrapping_neg())),
-                    RdbValue::Int8(n) => Ok(RdbValue::Int8(n.wrapping_neg())),
+                    RdbValue::Int2(n) => n
+                        .checked_neg()
+                        .map(RdbValue::Int2)
+                        .ok_or_else(integer_overflow),
+                    RdbValue::Int4(n) => n
+                        .checked_neg()
+                        .map(RdbValue::Int4)
+                        .ok_or_else(integer_overflow),
+                    RdbValue::Int8(n) => n
+                        .checked_neg()
+                        .map(RdbValue::Int8)
+                        .ok_or_else(integer_overflow),
                     RdbValue::Float4(f) => Ok(RdbValue::Float4(-f)),
                     RdbValue::Float8(f) => Ok(RdbValue::Float8(-f)),
                     _ => Err(RdbError::datatype_mismatch(
@@ -355,6 +364,10 @@ pub(crate) fn eval_row_comparison(
     )))
 }
 
+fn integer_overflow() -> RdbError {
+    RdbError::invalid_text_rep("integer overflow")
+}
+
 fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbValue> {
     let both_int = matches!(
         (lv, rv),
@@ -367,15 +380,9 @@ fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbV
         let a = to_i64(lv)?;
         let b = to_i64(rv)?;
         let res = match op {
-            BinaryOp::Add => a
-                .checked_add(b)
-                .ok_or_else(|| RdbError::invalid_text_rep("integer overflow"))?,
-            BinaryOp::Sub => a
-                .checked_sub(b)
-                .ok_or_else(|| RdbError::invalid_text_rep("integer overflow"))?,
-            BinaryOp::Mul => a
-                .checked_mul(b)
-                .ok_or_else(|| RdbError::invalid_text_rep("integer overflow"))?,
+            BinaryOp::Add => a.checked_add(b).ok_or_else(integer_overflow)?,
+            BinaryOp::Sub => a.checked_sub(b).ok_or_else(integer_overflow)?,
+            BinaryOp::Mul => a.checked_mul(b).ok_or_else(integer_overflow)?,
             BinaryOp::Div => {
                 if b == 0 {
                     return Err(RdbError::new(
@@ -383,7 +390,7 @@ fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbV
                         "division by zero",
                     ));
                 }
-                a / b
+                a.checked_div(b).ok_or_else(integer_overflow)?
             }
             BinaryOp::Mod => {
                 if b == 0 {
@@ -392,7 +399,9 @@ fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbV
                         "division by zero",
                     ));
                 }
-                a % b
+                // `b != 0`, so `None` only occurs for `i64::MIN % -1`, whose
+                // mathematical and PostgreSQL remainder is 0.
+                a.checked_rem(b).unwrap_or(0)
             }
             _ => unreachable!(),
         };
@@ -552,9 +561,9 @@ fn eval_function(
             let v = eval_expr(&args[0], row, ctx)?;
             Ok(match v {
                 RdbValue::Null => RdbValue::Null,
-                RdbValue::Int2(n) => RdbValue::Int2(n.abs()),
-                RdbValue::Int4(n) => RdbValue::Int4(n.abs()),
-                RdbValue::Int8(n) => RdbValue::Int8(n.abs()),
+                RdbValue::Int2(n) => RdbValue::Int2(n.checked_abs().ok_or_else(integer_overflow)?),
+                RdbValue::Int4(n) => RdbValue::Int4(n.checked_abs().ok_or_else(integer_overflow)?),
+                RdbValue::Int8(n) => RdbValue::Int8(n.checked_abs().ok_or_else(integer_overflow)?),
                 RdbValue::Float4(f) => RdbValue::Float4(f.abs()),
                 RdbValue::Float8(f) => RdbValue::Float8(f.abs()),
                 _ => return Err(RdbError::datatype_mismatch("abs requires numeric argument")),
