@@ -326,11 +326,11 @@ impl SparseBranchDelta {
 /// Indices of rows with token matrices owned by [`BranchDelta::live_rows`].
 pub(crate) struct MultiVecDeltaView {
     attribute: String,
-    pub(super) live_indices: Vec<usize>,
+    pub(in crate::engine) live_indices: Vec<usize>,
 }
 
 impl MultiVecDeltaView {
-    pub(super) fn tokens<'a>(&self, item: &'a Item) -> Option<&'a [Vec<f32>]> {
+    pub(in crate::engine) fn tokens<'a>(&self, item: &'a Item) -> Option<&'a [Vec<f32>]> {
         match item.get(&self.attribute) {
             Some(AttributeValue::MultiVector(tokens)) => Some(tokens),
             _ => None,

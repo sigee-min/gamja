@@ -7,13 +7,14 @@
 use super::{
     BranchSearchBudget, MAX_MAIN_REQUERIES, TopKEntry, collect_branch_delta,
     delta::{BranchDelta, ShadowedRows},
-    find_vidx, hydrate_main_row_optional, open_branch_snapshot, push_top_k,
+    hydrate_main_row_optional, push_top_k,
 };
 use crate::{
     engine::{
         TableEngine,
-        projection::{enforce_split_range_snapshot, key_matches_partition},
-        vector_search::MainDenseCandidates,
+        hybrid_search::find_vector_spec,
+        projection::key_matches_partition,
+        vector_search::{DenseCandidateQuery, MainDenseCandidates, format_dense_item},
     },
     expr::CompiledFilter,
 };
@@ -21,7 +22,7 @@ use contracts::{
     branch::BranchSelector,
     table::{Item, TableKey, VectorIndexSpec, VectorQueryReq, VectorQueryResp, VectorSearchHit},
 };
-use model::{Error, Result};
+use model::Result;
 use std::collections::BinaryHeap;
 use vector::DistanceMetricExt;
 use volume::Snapshot;
@@ -39,52 +40,42 @@ pub(super) fn execute_dense_branch_query(
 ) -> Result<VectorQueryResp> {
     req.validate()?;
     let _generation = engine.read_posting_generation(req.table_id)?;
-    let (schema, snap) =
-        open_branch_snapshot(engine, req.table_id, req.consistent_read, |schema| {
-            let vidx = find_vidx(schema, &req.index_name)?;
-            if req.vector.len() != vidx.dimension as usize {
-                return Err(Error::InvalidArgument(
-                    "query vector dimension mismatches vector index".into(),
-                ));
-            }
-            req.partition_key
-                .as_ref()
-                .map(|pk| {
-                    pk.as_key_scalar(schema.key_schema.partition_key.kind)?
-                        .encode_order_key()
-                })
-                .transpose()
-        })?;
-    let target_pk = req
-        .partition_key
-        .as_ref()
-        .map(|pk| pk.as_key_scalar(schema.key_schema.partition_key.kind))
-        .transpose()?;
-    if let Some(pk) = target_pk.as_ref() {
-        enforce_split_range_snapshot(&snap, req.table_id, pk)?;
-    }
-
-    let vidx = find_vidx(&schema, &req.index_name)?;
+    let resolved = engine.resolve_vector_query_snapshot(req, true)?;
+    let vidx = find_vector_spec(&resolved.schema, &req.index_name)?;
     let filter = req
         .filter
         .as_ref()
         .map(CompiledFilter::compile)
         .transpose()?;
-    let delta = collect_branch_delta(engine, &snap, sel, req.table_id, target_pk.as_ref(), budget)?;
+    let delta = collect_branch_delta(
+        engine,
+        &resolved.snap,
+        sel,
+        req.table_id,
+        resolved.target_pk.as_ref(),
+        budget,
+    )?;
 
     let filter_multiplier = if filter.is_some() { 16 } else { 1 };
     let base_k = req.top_k.saturating_mul(filter_multiplier).max(1);
+    let oversample = req.oversample.unwrap_or(4).max(1);
 
     // Set 1: Main ANN candidates with bounded candidate expansion (at most 4 re-queries).
     let (main_candidates, probed_lists) =
         run_bounded_dense_expansion(base_k, &delta.shadowed, |request_k| {
-            engine.gather_vector_candidates_with_k(
-                &snap,
-                req,
-                vidx,
-                target_pk.as_ref(),
-                request_k,
-                1,
+            engine.collect_dense_candidates(
+                &resolved.snap,
+                DenseCandidateQuery {
+                    table_id: req.table_id,
+                    vidx,
+                    query: &req.vector,
+                    top_k: request_k,
+                    nprobe: req.nprobe,
+                    oversample,
+                    filter_multiplier: 1,
+                    target_pk: resolved.target_pk.as_ref(),
+                    bitset: None,
+                },
             )
         })?;
 
@@ -94,12 +85,17 @@ pub(super) fn execute_dense_branch_query(
         BinaryHeap::with_capacity(merge_cap.min(1024));
     for (score, key) in main_candidates {
         if let Some(pk_filter) = &req.partition_key
-            && !key_matches_partition(&key.pk, pk_filter, schema.key_schema.partition_key.kind)?
+            && !key_matches_partition(
+                &key.pk,
+                pk_filter,
+                resolved.schema.key_schema.partition_key.kind,
+            )?
         {
             continue;
         }
         let item = if let Some(filter) = &filter {
-            let Some(item) = hydrate_main_row_optional(engine, &snap, req.table_id, &key)? else {
+            let Some(item) = hydrate_main_row_optional(engine, &resolved.snap, req.table_id, &key)?
+            else {
                 continue;
             };
             if !filter.eval(&item)? {
@@ -121,7 +117,14 @@ pub(super) fn execute_dense_branch_query(
     // Set 2 + Set 3: Exact SIMD scoring over contiguous delta vector matrix.
     score_dense_delta(req, vidx, &delta, filter.as_ref(), merge_cap, &mut heap)?;
 
-    let hits = hydrate_dense_hits(engine, &snap, req, vidx, &delta, heap.into_sorted_vec())?;
+    let hits = hydrate_dense_hits(
+        engine,
+        &resolved.snap,
+        req,
+        vidx,
+        &delta,
+        heap.into_sorted_vec(),
+    )?;
     engine.record_vector_query(req.table_id);
     Ok(VectorQueryResp { hits, probed_lists })
 }
@@ -129,7 +132,7 @@ pub(super) fn execute_dense_branch_query(
 /// Queries main's dense ANN index with identical `nprobe` and bounded candidate expansion:
 /// starts at `base_k`, expands to `base_k + shadowed_in_candidates`, at most [`MAX_MAIN_REQUERIES`]
 /// re-queries.
-pub(super) fn run_bounded_dense_expansion<F>(
+pub(in crate::engine) fn run_bounded_dense_expansion<F>(
     base_k: usize,
     shadowed: &ShadowedRows,
     mut query_fn: F,
@@ -249,14 +252,4 @@ fn hydrate_dense_hits(
         }
     }
     Ok(hits)
-}
-
-fn format_dense_item(mut item: Item, req: &VectorQueryReq, vidx: &VectorIndexSpec) -> Option<Item> {
-    if !req.include_item {
-        return None;
-    }
-    if !req.include_vector {
-        item.remove(&vidx.vector_attr);
-    }
-    Some(item)
 }

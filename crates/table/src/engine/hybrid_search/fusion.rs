@@ -4,8 +4,10 @@
 use crate::{
     engine::{
         TableEngine,
+        branch_search::delta::BranchDelta,
         codec::{decode_row_from_snapshot, row_is_expired},
         hybrid::cache::{CachedPayloadIndex, resolve_doc_key_from_snap},
+        vector_search::cmp_table_key,
     },
     keys,
 };
@@ -13,8 +15,8 @@ use contracts::table::{
     ExecutionPath, FusionStrategy, HybridQueryReq, HybridScoredItem, Item, QueryPlanInfo, TableId,
     TableKey, VectorSearchHit,
 };
-use model::Result;
-use std::sync::Arc;
+use model::{Error, Result};
+use std::{collections::HashMap, sync::Arc};
 use vector::{DocBitset, LinearNorm, sparse::HybridFuseHit};
 use volume::Snapshot;
 
@@ -93,6 +95,17 @@ impl FilterStage {
             Self::Filtered(state) => Some(&state.cache),
         }
     }
+
+    #[inline]
+    pub(crate) fn bitmap(&self) -> Option<&Arc<DocBitset>> {
+        match self {
+            Self::Filtered(PayloadFilterState {
+                constraint: FilterConstraint::Bitmap(b),
+                ..
+            }) => Some(b),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) enum DenseLegHits {
@@ -161,38 +174,35 @@ pub(crate) fn build_hybrid_plan_info(
     }
 }
 
-pub(crate) struct HybridResponseContext<'a> {
-    pub engine: &'a TableEngine,
-    pub snap: &'a Snapshot,
-    pub req: &'a HybridQueryReq,
-    pub dense_active: bool,
-    pub sparse_active: bool,
-    pub dense_hits: DenseLegHits,
-    pub sparse_hits: &'a [(u64, f32)],
-    pub p_cache: Option<&'a CachedPayloadIndex>,
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn materialize_hybrid_response(
-    ctx: HybridResponseContext<'_>,
+    engine: &TableEngine,
+    snap: &Snapshot,
+    req: &HybridQueryReq,
+    dense_active: bool,
+    sparse_active: bool,
+    dense_hits: DenseLegHits,
+    sparse_hits: &[(u64, f32)],
+    p_cache: Option<&CachedPayloadIndex>,
 ) -> Result<Vec<HybridScoredItem>> {
-    if let DenseLegHits::Unmapped(raw_dense) = ctx.dense_hits {
-        return materialize_dense_only_items(ctx.engine, ctx.snap, ctx.req, raw_dense);
+    if let DenseLegHits::Unmapped(raw_dense) = dense_hits {
+        return materialize_dense_only_items(engine, snap, req, raw_dense);
     }
     let fused = fuse_results(
-        ctx.dense_active,
-        ctx.sparse_active,
-        ctx.dense_hits.as_mapped(),
-        ctx.sparse_hits,
-        ctx.req.fusion,
-        ctx.req.top_k,
+        dense_active,
+        sparse_active,
+        dense_hits.as_mapped(),
+        sparse_hits,
+        req.fusion,
+        req.top_k,
     );
     materialize_hybrid_items(
-        ctx.engine,
-        ctx.snap,
-        ctx.req.table_id,
+        engine,
+        snap,
+        req.table_id,
         &fused,
-        ctx.req.include_item,
-        ctx.p_cache,
+        req.include_item,
+        p_cache,
     )
 }
 
@@ -319,8 +329,107 @@ pub(crate) fn materialize_multivec_items(
     Ok(items)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn materialize_branch_hybrid_response(
+    engine: &TableEngine,
+    snap: &Snapshot,
+    req: &HybridQueryReq,
+    delta: &BranchDelta,
+    dense_active: bool,
+    sparse_active: bool,
+    dense_hits: &[(TableKey, f32)],
+    sparse_hits: &[(TableKey, f32)],
+) -> Result<Vec<HybridScoredItem>> {
+    let push_item = |out: &mut Vec<HybridScoredItem>,
+                     key: &TableKey,
+                     score: f32,
+                     dense_rank: Option<u32>,
+                     sparse_rank: Option<u32>|
+     -> Result<()> {
+        let item = if !req.include_item {
+            None
+        } else {
+            match delta.shadowed.get(key) {
+                Some(Some(idx)) => Some(delta.live_rows[*idx].item.clone()),
+                Some(None) => {
+                    return Err(Error::corruption(
+                        "masked branch row reached hybrid hydration",
+                    ));
+                }
+                None => hydrate_main_row_optional(engine, snap, req.table_id, key)?,
+            }
+        };
+        out.push(HybridScoredItem {
+            key: key.clone(),
+            item,
+            score,
+            dense_rank,
+            sparse_rank,
+        });
+        Ok(())
+    };
+
+    if !dense_active && !sparse_active {
+        return Ok(Vec::new());
+    }
+    if dense_active != sparse_active {
+        let hits = if dense_active {
+            dense_hits
+        } else {
+            sparse_hits
+        };
+        let mut out = Vec::with_capacity(req.top_k.min(hits.len()));
+        for (idx, (key, score)) in hits.iter().take(req.top_k).enumerate() {
+            let rank = Some((idx as u32).saturating_add(1));
+            push_item(
+                &mut out,
+                key,
+                *score,
+                dense_active.then_some(rank).flatten(),
+                sparse_active.then_some(rank).flatten(),
+            )?;
+        }
+        return Ok(out);
+    }
+
+    // Assign ascending TableKey ordinals so vector's fusion tie-breaking (`a.id.cmp(&b.id)`)
+    // is identically deterministic `cmp_table_key` order.
+    let mut keys: Vec<TableKey> = dense_hits
+        .iter()
+        .chain(sparse_hits)
+        .map(|(k, _)| k.clone())
+        .collect();
+    keys.sort_by(cmp_table_key);
+    keys.dedup();
+    let key_to_ord: HashMap<&TableKey, u64> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k, i as u64))
+        .collect();
+    let dense_ord: Vec<(u64, f32)> = dense_hits
+        .iter()
+        .map(|(k, s)| (key_to_ord[k], *s))
+        .collect();
+    let sparse_ord: Vec<(u64, f32)> = sparse_hits
+        .iter()
+        .map(|(k, s)| (key_to_ord[k], *s))
+        .collect();
+    let fused = fuse_results(true, true, &dense_ord, &sparse_ord, req.fusion, req.top_k);
+    let mut out = Vec::with_capacity(fused.len());
+    for hit in fused {
+        push_item(
+            &mut out,
+            &keys[hit.id as usize],
+            hit.score,
+            hit.dense_rank,
+            hit.sparse_rank,
+        )?;
+    }
+    Ok(out)
+}
+
 #[inline]
-fn resolve_key(
+pub(in crate::engine) fn resolve_key(
     snap: &Snapshot,
     table_id: TableId,
     doc_id: u32,
@@ -332,6 +441,18 @@ fn resolve_key(
         return Ok(Some(k.clone()));
     }
     resolve_doc_key_from_snap(snap, table_id, doc_id)
+}
+
+pub(in crate::engine) fn hydrate_main_row_optional(
+    engine: &TableEngine,
+    snap: &Snapshot,
+    table_id: TableId,
+    key: &TableKey,
+) -> Result<Option<Item>> {
+    match hydrate_row_if_requested(engine, snap, table_id, key, true)? {
+        HydratedRow::Present(item) => Ok(item),
+        HydratedRow::Missing => Ok(None),
+    }
 }
 
 #[inline]

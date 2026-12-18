@@ -7,22 +7,22 @@ use super::{
 use crate::{
     engine::{
         TableEngine,
-        hybrid::cache::{CachedPayloadIndex, CachedSparseIndex, resolve_doc_key_from_snap},
+        hybrid::cache::CachedSparseIndex,
         hybrid_search::{
-            HybridSearchScratch, fusion::FilterStage, snapshot_rank_key,
-            with_visible_doc_candidates,
+            HybridSearchScratch, fusion::FilterStage, legs::prepare_sparse_query_terms,
+            snapshot_rank_key, with_visible_doc_candidates,
         },
         sparse::ops::{SparseScoreMode, wand_search_lists_with_df_and_scratch},
     },
     keys,
 };
-use contracts::table::{SparseIndexSpec, SparseMetric, TableId, TableKey};
+use contracts::table::{HybridQueryReq, SparseIndexSpec, SparseMetric, TableKey};
 use model::Result;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
-use vector::sparse::{PostingList, bm25_idf, bm25_tf, coalesce_sparse_terms_in_place};
+use vector::sparse::{PostingList, bm25_idf, bm25_tf};
 use volume::Snapshot;
 
 /// Single branch-adjusted BM25 corpus statistics record shared by main Block-Max WAND
@@ -73,51 +73,35 @@ impl BranchBm25Stats {
     }
 }
 
-pub(super) struct BranchSparseCtx<'a> {
-    pub(super) engine: &'a TableEngine,
-    pub(super) snap: &'a Snapshot,
-    pub(super) table_id: TableId,
-    pub(super) spec: &'a SparseIndexSpec,
-    pub(super) text_query: Option<&'a str>,
-    pub(super) sparse_vector: Option<&'a [(u32, f32)]>,
-    pub(super) leg_k: usize,
-    pub(super) filter_stage: &'a FilterStage,
-    pub(super) delta: &'a BranchDelta,
-    pub(super) delta_mask: Option<&'a [bool]>,
-    pub(super) shadowed_doc_ids: &'a HashSet<u32>,
-}
-
-pub(super) fn run_branch_sparse_leg(
-    ctx: BranchSparseCtx<'_>,
+#[allow(clippy::too_many_arguments)]
+pub(in crate::engine) fn run_branch_sparse_leg(
+    engine: &TableEngine,
+    snap: &Snapshot,
+    req: &HybridQueryReq,
+    spec: &SparseIndexSpec,
+    leg_k: usize,
+    filter_stage: &FilterStage,
+    delta: &BranchDelta,
+    delta_mask: Option<&[bool]>,
+    shadowed_doc_ids: &HashSet<u32>,
     scratch: &mut HybridSearchScratch,
 ) -> Result<Vec<(TableKey, f32)>> {
-    scratch.raw_q.clear();
-    if let Some(text) = ctx.text_query {
-        for (tid, qtf) in vector::tokenize_unicode_cjk(text) {
-            scratch.raw_q.push((tid, qtf as f32));
-        }
-    }
-    if let Some(sv) = ctx.sparse_vector {
-        scratch.raw_q.extend_from_slice(sv);
-    }
-    coalesce_sparse_terms_in_place(&mut scratch.raw_q)?;
-    if scratch.raw_q.is_empty() {
+    if !prepare_sparse_query_terms(
+        req.text_query.as_deref(),
+        req.sparse_vector.as_deref(),
+        &mut scratch.raw_q,
+    )? {
         return Ok(Vec::new());
     }
 
-    let cached = ctx
-        .engine
-        .get_or_open_sparse_index(ctx.snap, ctx.table_id, ctx.spec)?;
-    let sparse_delta =
-        ctx.delta
-            .sparse_delta(ctx.snap, ctx.table_id, ctx.spec, ctx.shadowed_doc_ids)?;
-    let sidx_id = keys::deterministic_index_id(&ctx.spec.name);
+    let cached = engine.get_or_open_sparse_index(snap, req.table_id, spec)?;
+    let sparse_delta = delta.sparse_delta(snap, req.table_id, spec, shadowed_doc_ids)?;
+    let sidx_id = keys::deterministic_index_id(&spec.name);
 
     let mut main_lists: Vec<(u32, f32, Option<Arc<PostingList>>)> =
         Vec::with_capacity(scratch.raw_q.len());
     for &(tid, qw) in &scratch.raw_q {
-        let list =
-            cached.get_or_load_posting_list(ctx.engine, ctx.snap, ctx.table_id, sidx_id, tid)?;
+        let list = cached.get_or_load_posting_list(engine, snap, req.table_id, sidx_id, tid)?;
         main_lists.push((tid, qw, list));
     }
 
@@ -126,10 +110,10 @@ pub(super) fn run_branch_sparse_leg(
         return Ok(Vec::new());
     }
 
-    let mut combined: Vec<(TableKey, f32)> = Vec::with_capacity(ctx.leg_k);
+    let mut combined: Vec<(TableKey, f32)> = Vec::with_capacity(leg_k);
 
     // Set 1: Main Block-Max WAND scored with the single branch stats record, skipping shadowed docs.
-    if !ctx.filter_stage.is_empty_exact() && cached.doc_count > 0 {
+    if !filter_stage.is_empty_exact() && cached.doc_count > 0 {
         let mut refs: Vec<(f32, u64, &PostingList)> = Vec::with_capacity(main_lists.len());
         for (tid, qw, list_opt) in &main_lists {
             if let Some(list) = list_opt.as_deref() {
@@ -153,21 +137,20 @@ pub(super) fn run_branch_sparse_leg(
                 },
                 SparseMetric::DotProduct => SparseScoreMode::Dot,
             };
-            let main_hits =
-                with_visible_doc_candidates(ctx.engine, ctx.snap, ctx.table_id, |visible| {
-                    wand_search_lists_with_df_and_scratch(
-                        &refs,
-                        mode,
-                        ctx.leg_k,
-                        |doc_id| {
-                            !ctx.shadowed_doc_ids.contains(&(doc_id as u32))
-                                && ctx.filter_stage.allows_doc_id(doc_id)
-                                && visible(doc_id)
-                        },
-                        |doc_id| snapshot_rank_key(ctx.snap, ctx.table_id, doc_id),
-                        &mut scratch.keyed_wand,
-                    )
-                })?;
+            let main_hits = with_visible_doc_candidates(engine, snap, req.table_id, |visible| {
+                wand_search_lists_with_df_and_scratch(
+                    &refs,
+                    mode,
+                    leg_k,
+                    |doc_id| {
+                        !shadowed_doc_ids.contains(&(doc_id as u32))
+                            && filter_stage.allows_doc_id(doc_id)
+                            && visible(doc_id)
+                    },
+                    |doc_id| snapshot_rank_key(snap, req.table_id, doc_id),
+                    &mut scratch.keyed_wand,
+                )
+            })?;
             for (encoded_key, score) in main_hits {
                 let key = keys::decode_composite_table_key(&encoded_key)?;
                 combined.push((key, score));
@@ -176,13 +159,13 @@ pub(super) fn run_branch_sparse_leg(
     }
 
     // Set 2 + Set 3: Exact sparse scoring over changed rows using the EXACT SAME branch stats.
-    if !ctx.delta.live_rows.is_empty() && ctx.leg_k > 0 {
+    if !delta.live_rows.is_empty() && leg_k > 0 {
         let mut heap: std::collections::BinaryHeap<super::TopKEntry<true, ()>> =
-            std::collections::BinaryHeap::with_capacity(ctx.leg_k.min(1024));
+            std::collections::BinaryHeap::with_capacity(leg_k.min(1024));
         for (key, score) in combined.drain(..) {
-            super::push_top_k(&mut heap, ctx.leg_k, score, || key, || ());
+            super::push_top_k(&mut heap, leg_k, score, || key, || ());
         }
-        let mut delta_scores = vec![0.0f32; ctx.delta.live_rows.len()];
+        let mut delta_scores = vec![0.0f32; delta.live_rows.len()];
         let mut touched_indices: Vec<u32> = Vec::new();
         for &(tid, qw, _) in &main_lists {
             if !qw.is_finite() || qw <= 0.0 {
@@ -202,7 +185,7 @@ pub(super) fn run_branch_sparse_leg(
             }
             for &(live_idx, tf) in postings {
                 let idx = live_idx as usize;
-                if ctx.delta_mask.is_some_and(|m| !m[idx]) {
+                if delta_mask.is_some_and(|m| !m[idx]) {
                     continue;
                 }
                 let contrib = match cached.metric {
@@ -226,9 +209,9 @@ pub(super) fn run_branch_sparse_leg(
             }
             super::push_top_k(
                 &mut heap,
-                ctx.leg_k,
+                leg_k,
                 score,
-                || ctx.delta.live_rows[idx].key.clone(),
+                || delta.live_rows[idx].key.clone(),
                 || (),
             );
         }
@@ -240,21 +223,6 @@ pub(super) fn run_branch_sparse_leg(
     }
 
     combined.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| cmp_table_key(&a.0, &b.0)));
-    combined.truncate(ctx.leg_k);
+    combined.truncate(leg_k);
     Ok(combined)
-}
-
-#[inline]
-pub(super) fn resolve_doc_key(
-    snap: &Snapshot,
-    table_id: TableId,
-    doc_id: u32,
-    p_cache: Option<&CachedPayloadIndex>,
-) -> Result<Option<TableKey>> {
-    if let Some(pc) = p_cache
-        && let Some(k) = pc.state.read().doc_to_key.get(&doc_id)
-    {
-        return Ok(Some(k.clone()));
-    }
-    resolve_doc_key_from_snap(snap, table_id, doc_id)
 }
