@@ -158,7 +158,11 @@ fn reject_platform_managed_on_user_path(
 }
 
 macro_rules! dispatch_unary_table_ops {
-    ($( $port:ident, $method:ident, $mode:ident, $req_var:ident, $req_ty:ty, $resp_var:ident, $resp_ty:ty, $kind:ident; )*) => {
+    ($(
+        $req_tag:literal => $req_var:ident($req_ty:ty)
+        $( => resp $resp_tag:literal => $resp_var:ident $(($resp_ty:ty))? )?
+        | $tgt:ident, $port:ident::$method:ident($mode:ident), $kind:ident;
+    )*) => {
         fn try_dispatch_unary(
             services: &TableServices,
             role: Option<PeerRole>,
@@ -172,7 +176,7 @@ macro_rules! dispatch_unary_table_ops {
                             return Some((kind, Err(err)));
                         }
                         let res = dispatch_unary_table_ops!(@call $port, $method, $mode, services, r);
-                        Some((kind, res.map(|v| dispatch_unary_table_ops!(@wrap $resp_var, v))))
+                        Some((kind, res.map(|v| dispatch_unary_table_ops!(@wrap $($resp_var)?, v))))
                     }
                 )*
                 _ => None,
@@ -201,6 +205,7 @@ macro_rules! dispatch_unary_table_ops {
     (@call vector, $m:ident, $mode:ident, $s:ident, $r:ident) => { require_vector($s).and_then(|p| p.$m($r)) };
     (@call stream, $m:ident, $mode:ident, $s:ident, $r:ident) => { require_stream($s).and_then(|p| p.$m($r)) };
     (@wrap Ack, $v:ident) => {{ let () = $v; TableRpcResponse::Ack }};
+    (@wrap, $v:ident) => {{ let () = $v; TableRpcResponse::Ack }};
     (@wrap $resp_var:ident, $v:ident) => { TableRpcResponse::$resp_var($v) };
 }
 contracts::for_each_table_op!(dispatch_unary_table_ops);

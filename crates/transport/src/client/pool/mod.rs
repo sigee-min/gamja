@@ -8,6 +8,29 @@
 //! Clients bound to an [`AgentPool`] resolve live keep-alive peer connections per invocation
 //! and transparently follow endpoint failover, partition split, or live mTLS certificate renewal.
 
+/// Single canonical declaration of pool-managed RPC service clients shared across
+/// [`AgentPool`] (`clients.rs`) and [`DirectPeerPool`] (`direct.rs`).
+macro_rules! for_each_pool_service {
+    ($cb:ident) => {
+        $cb! {
+            catalog_client      => crate::client::CatalogClient : primary, pooled(pooled_catalog);
+            agent_client        => crate::client::AgentClient   : primary, pooled(pooled_agent), direct;
+            table_client        => crate::client::TableClient   : primary, at(table_client_at), direct;
+            slab_client         => crate::client::SlabClient    : direct;
+            sqs_client          => crate::client::SqsRpcClient  : pooled_checked, at(sqs_client_at), direct;
+            rdb_client          => crate::client::RdbPeerClient : pooled_checked, at(rdb_client_at), direct;
+            branch_client       => crate::BranchClient          : pooled_checked, direct;
+            branch_table_client => crate::BranchTableClient     : pooled_checked, direct;
+            projection_client   => crate::ProjectionClient      : pooled_checked, direct;
+            autorag_client      => crate::AutoRagClient         : pooled_checked, direct;
+            shield_client       => crate::ShieldClient          : pooled_checked, direct;
+            live_events_client  => crate::LiveEventsClient      : pooled_checked;
+        }
+    };
+}
+
+use for_each_pool_service;
+
 mod clients;
 mod direct;
 

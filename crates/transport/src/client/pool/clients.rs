@@ -1,9 +1,6 @@
 use super::{AgentEndpoint, AgentPool};
 use crate::{
-    client::{
-        AgentClient, CatalogClient, FilesClient, ObjectClient, PooledTableClient, RdbPeerClient,
-        SqsRpcClient, TableClient,
-    },
+    client::{AgentClient, FilesClient, ObjectClient, PooledTableClient, TableClient},
     control::ControllerClient,
 };
 use contracts::replication::ReplicaGroupId;
@@ -223,50 +220,33 @@ impl AgentPool {
     }
 }
 
-macro_rules! pool_client_accessors {
-    (
-        primary { $(pub fn $pri_fn:ident -> $pri_ty:path;)* }
-        pooled_checked { $(pub fn $pc_fn:ident -> $pc_ty:path;)* }
-        at { $(pub fn $at_fn:ident -> $at_ty:path;)* }
-        pooled { $(pub fn $p_fn:ident -> $p_ty:path;)* }
-    ) => {
+macro_rules! impl_agent_pool_services {
+    ($( $name:ident => $ty:path : $($cap:ident $(($alt:ident))?),+ ; )*) => {
         impl AgentPool {
-            $(pub fn $pri_fn(&self) -> Result<$pri_ty> { Ok(<$pri_ty>::from_connection(self.primary_connection()?)) })*
-            $(pub fn $pc_fn(&self) -> Result<$pc_ty> {
-                let _ = self.primary_endpoint()?;
-                Ok(<$pc_ty>::from_pool(self.clone()))
-            })*
-            $(pub fn $at_fn(&self, address: SocketAddr) -> Result<$at_ty> {
-                Ok(<$at_ty>::from_connection(self.peer_connection(address)?))
-            })*
-            $(pub fn $p_fn(&self) -> $p_ty { <$p_ty>::from_pool(self.clone()) })*
+            $( $( impl_agent_pool_services!(@cap $cap $(($alt))?, $name, $ty); )+ )*
         }
     };
+    (@cap primary, $name:ident, $ty:path) => {
+        pub fn $name(&self) -> Result<$ty> {
+            Ok(<$ty>::from_connection(self.primary_connection()?))
+        }
+    };
+    (@cap pooled_checked, $name:ident, $ty:path) => {
+        pub fn $name(&self) -> Result<$ty> {
+            let _ = self.primary_endpoint()?;
+            Ok(<$ty>::from_pool(self.clone()))
+        }
+    };
+    (@cap at($alt:ident), $_name:ident, $ty:path) => {
+        pub fn $alt(&self, address: SocketAddr) -> Result<$ty> {
+            Ok(<$ty>::from_connection(self.peer_connection(address)?))
+        }
+    };
+    (@cap pooled($alt:ident), $_name:ident, $ty:path) => {
+        pub fn $alt(&self) -> $ty {
+            <$ty>::from_pool(self.clone())
+        }
+    };
+    (@cap direct, $_name:ident, $_ty:path) => {};
 }
-
-pool_client_accessors! {
-    primary {
-        pub fn catalog_client -> CatalogClient;
-        pub fn agent_client -> AgentClient;
-        pub fn table_client -> TableClient;
-    }
-    pooled_checked {
-        pub fn branch_client -> crate::BranchClient;
-        pub fn branch_table_client -> crate::BranchTableClient;
-        pub fn projection_client -> crate::ProjectionClient;
-        pub fn autorag_client -> crate::AutoRagClient;
-        pub fn shield_client -> crate::ShieldClient;
-        pub fn live_events_client -> crate::LiveEventsClient;
-        pub fn sqs_client -> SqsRpcClient;
-        pub fn rdb_client -> RdbPeerClient;
-    }
-    at {
-        pub fn table_client_at -> TableClient;
-        pub fn sqs_client_at -> SqsRpcClient;
-        pub fn rdb_client_at -> RdbPeerClient;
-    }
-    pooled {
-        pub fn pooled_catalog -> CatalogClient;
-        pub fn pooled_agent -> AgentClient;
-    }
-}
+super::for_each_pool_service!(impl_agent_pool_services);

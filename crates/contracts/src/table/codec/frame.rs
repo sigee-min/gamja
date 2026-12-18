@@ -251,13 +251,25 @@ macro_rules! serde_wire_codec {
     (@dec decode_validate_limit, $v:ident, $r:ident) => { $v.validate_with_limit($r.max_item_bytes)?; };
 }
 
+impl<T: WireCodec> WireCodec for Box<T> {
+    #[inline]
+    fn wire_encode<B: batch::WireSink>(&self, w: &mut Writer<'_, B>) -> Result<()> {
+        (**self).wire_encode(w)
+    }
+
+    #[inline]
+    fn wire_decode(r: &mut Reader<'_>) -> Result<Self> {
+        T::wire_decode(r).map(Box::new)
+    }
+}
+
 serde_wire_codec!(
     u64,
-    TableId,
-    TableSpec,
-    TableSchema,
-    PartitionRange,
-    PartitionDirectorySnapshot,
+    TableId => validate,
+    TableSpec => validate,
+    TableSchema => validate,
+    PartitionRange => validate,
+    PartitionDirectorySnapshot => validate,
     EnsurePlatformTablesRequest => validate,
     EnsurePlatformTablesReply => validate,
 );
