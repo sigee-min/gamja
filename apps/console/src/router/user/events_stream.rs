@@ -39,7 +39,6 @@ use std::{
 use tokio::sync::watch;
 use transport::LiveEventsClient;
 
-pub(crate) const USER_EVENTS_STREAM_PATH: &str = "/console/api/user/events/stream";
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const POLL_BATCH_LIMIT: usize = 256;

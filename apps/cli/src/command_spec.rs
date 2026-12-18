@@ -1,8 +1,13 @@
 //! Canonical single source of truth (SSOT) for `gamja` CLI commands, help text,
-//! shell completions, and dispatch routing.
+//! shell completions, and direct handler dispatch.
 
-use crate::output::OutputFormat;
-use std::{fmt::Write as _, sync::LazyLock};
+use crate::{
+    output::{GlobalFlags, OutputFormat},
+    remote::ConnectionFlags,
+    text,
+};
+use model::{Error, Result};
+use std::{ffi::OsString, fmt::Write as _, process::ExitCode, sync::LazyLock};
 
 /// Top-level help grouping for CLI commands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,115 +27,24 @@ impl CommandCategory {
     }
 }
 
-/// Local (offline or direct utility) CLI commands handled outside `remote`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LocalCommand {
-    Stack,
-    Deploy,
-    Function,
-    Branch,
-    Completions,
-    Context,
-    Storage,
-    Probe,
-    Vault,
-    Kvstore,
-    Iam,
-    Up,
-    Down,
+/// Invocation context passed to direct/local command handlers.
+pub struct CliCall<'a> {
+    pub args: &'a [OsString],
+    pub global: &'a GlobalFlags,
+    pub format: OutputFormat,
 }
 
-#[cfg(test)]
-impl LocalCommand {
-    pub const ALL: &'static [Self] = &[
-        Self::Stack,
-        Self::Deploy,
-        Self::Function,
-        Self::Branch,
-        Self::Completions,
-        Self::Context,
-        Self::Storage,
-        Self::Probe,
-        Self::Vault,
-        Self::Kvstore,
-        Self::Iam,
-        Self::Up,
-        Self::Down,
-    ];
+/// Direct execution binding for one top-level CLI command.
+#[derive(Clone, Copy)]
+pub enum CommandHandler {
+    /// Local or hybrid handler receiving raw args, global flags, and resolved output format.
+    Direct(fn(&CliCall<'_>) -> Result<ExitCode>),
+    /// Remote handler receiving parsed [`ConnectionFlags`], remaining args, and resolved output format.
+    Remote(fn(&ConnectionFlags, &[OsString], OutputFormat) -> Result<()>),
 }
 
-/// Remote control-plane, agent, and autopilot commands routed via `remote`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RemoteCommand {
-    Status,
-    Nodes,
-    JoinToken,
-    Cert,
-    Audit,
-    Node,
-    Repl,
-    Gc,
-    Placement,
-    Topology,
-    Table,
-    Preflight,
-    Doctor,
-    Diag,
-    Top,
-    Events,
-    Hook,
-    Backup,
-    Quota,
-    Ilm,
-    Authz,
-    Mount,
-    Rag,
-    Shield,
-    Upgrade,
-    Ask,
-}
-
-#[cfg(test)]
-impl RemoteCommand {
-    pub const ALL: &'static [Self] = &[
-        Self::Status,
-        Self::Nodes,
-        Self::JoinToken,
-        Self::Cert,
-        Self::Audit,
-        Self::Node,
-        Self::Repl,
-        Self::Gc,
-        Self::Placement,
-        Self::Topology,
-        Self::Table,
-        Self::Preflight,
-        Self::Doctor,
-        Self::Diag,
-        Self::Top,
-        Self::Events,
-        Self::Hook,
-        Self::Backup,
-        Self::Quota,
-        Self::Ilm,
-        Self::Authz,
-        Self::Mount,
-        Self::Rag,
-        Self::Shield,
-        Self::Upgrade,
-        Self::Ask,
-    ];
-}
-
-/// Canonical dispatch target for a top-level CLI command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CommandDispatch {
-    Local(LocalCommand),
-    Remote(RemoteCommand),
-}
-
-/// Single-source metadata record for one top-level `gamja` command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Single-source declaration for one top-level `gamja` command.
+#[derive(Clone, Copy)]
 pub struct CliCommandSpec {
     pub name: &'static str,
     pub category: CommandCategory,
@@ -138,7 +52,21 @@ pub struct CliCommandSpec {
     pub usage_lines: &'static [&'static str],
     pub subcommands: &'static [&'static str],
     pub default_output: OutputFormat,
-    pub dispatch: CommandDispatch,
+    pub handler: CommandHandler,
+}
+
+impl CliCommandSpec {
+    pub fn invoke(&self, call: &CliCall<'_>) -> Result<ExitCode> {
+        match self.handler {
+            CommandHandler::Direct(f) => f(call),
+            CommandHandler::Remote(f) => {
+                let (conn, rest) =
+                    ConnectionFlags::parse_with_context(call.args, call.global.context.as_deref())?;
+                f(&conn, &rest, call.format)?;
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+    }
 }
 
 /// Value completion shape for a global CLI flag.
@@ -162,79 +90,100 @@ pub struct GlobalFlagSpec {
     pub value: FlagValueKind,
 }
 
-pub const GLOBAL_FLAGS: &[GlobalFlagSpec] = &[
-    GlobalFlagSpec {
-        long: "--output",
-        short: Some('o'),
-        description: "Output format",
-        value: FlagValueKind::Choices {
-            label: "format",
-            values: &["table", "json", "yaml"],
-        },
-    },
-    GlobalFlagSpec {
-        long: "--context",
-        short: None,
-        description: "Context profile name",
-        value: FlagValueKind::Text("context"),
-    },
-    GlobalFlagSpec {
-        long: "--ca-file",
-        short: None,
-        description: "Extra PEM CA bundle for configured Gamja HTTPS origin (or GAMJA_CA_FILE)",
-        value: FlagValueKind::Text("path"),
-    },
-    GlobalFlagSpec {
-        long: "--controller",
-        short: None,
-        description: "Controller seed URLs",
-        value: FlagValueKind::Text("urls"),
-    },
-    GlobalFlagSpec {
-        long: "--pki-dir",
-        short: None,
-        description: "Controller mTLS PKI directory",
-        value: FlagValueKind::Directory("dir"),
-    },
-    GlobalFlagSpec {
-        long: "--agent",
-        short: None,
-        description: "Direct agent host:port",
-        value: FlagValueKind::Text("addr"),
-    },
-    GlobalFlagSpec {
-        long: "--tls-dir",
-        short: None,
-        description: "Agent TLS directory",
-        value: FlagValueKind::Directory("dir"),
-    },
-    GlobalFlagSpec {
-        long: "--token",
-        short: None,
-        description: "Bearer token",
-        value: FlagValueKind::Text("token"),
-    },
-    GlobalFlagSpec {
-        long: "--autopilot-url",
-        short: None,
-        description: "Autopilot mTLS HTTPS URL",
-        value: FlagValueKind::Text("url"),
-    },
-    GlobalFlagSpec {
-        long: "--help",
-        short: None,
-        description: "Show CLI usage",
-        value: FlagValueKind::None,
-    },
-];
+macro_rules! global_flags {
+    ($(
+        $long:literal $(short $short:literal)? : $desc:literal => $value:expr
+    ),+ $(,)?) => {
+        pub const GLOBAL_FLAGS: &[GlobalFlagSpec] = &[
+            $(
+                GlobalFlagSpec {
+                    long: $long,
+                    short: global_flags!(@short $($short)?),
+                    description: $desc,
+                    value: $value,
+                }
+            ),+
+        ];
+    };
+    (@short $short:literal) => { Some($short) };
+    (@short) => { None };
+}
 
-pub const CLI_COMMANDS: &[CliCommandSpec] = &[
+global_flags! {
+    "--output" short 'o' : "Output format" => FlagValueKind::Choices {
+        label: "format",
+        values: &["table", "json", "yaml"],
+    },
+    "--context" : "Context profile name" => FlagValueKind::Text("context"),
+    "--ca-file" : "Extra PEM CA bundle for configured Gamja HTTPS origin (or GAMJA_CA_FILE)" => FlagValueKind::Text("path"),
+    "--controller" : "Controller seed URLs" => FlagValueKind::Text("urls"),
+    "--pki-dir" : "Controller mTLS PKI directory" => FlagValueKind::Directory("dir"),
+    "--agent" : "Direct agent host:port" => FlagValueKind::Text("addr"),
+    "--tls-dir" : "Agent TLS directory" => FlagValueKind::Directory("dir"),
+    "--token" : "Bearer token" => FlagValueKind::Text("token"),
+    "--autopilot-url" : "Autopilot mTLS HTTPS URL" => FlagValueKind::Text("url"),
+    "--help" : "Show CLI usage" => FlagValueKind::None,
+}
+
+fn run_completions(call: &CliCall<'_>) -> Result<ExitCode> {
+    match call.args {
+        [shell] => {
+            crate::completions::run(text(shell)?)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => Err(Error::InvalidArgument(usage_text().into())),
+    }
+}
+
+fn run_probe(call: &CliCall<'_>) -> Result<ExitCode> {
+    match call.args {
+        [url] => {
+            crate::probe::run(text(url)?)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => Err(Error::InvalidArgument(usage_text().into())),
+    }
+}
+
+macro_rules! cli_commands {
+    ($(
+        $name:literal ($cat:ident, $out:ident) {
+            summary: $summary:literal,
+            usage: $usage:expr,
+            $(subcommands: [$($sub:literal),* $(,)?],)?
+            run: $kind:ident($handler:expr),
+        }
+    ),+ $(,)?) => {
+        pub const CLI_COMMANDS: &[CliCommandSpec] = &[
+            $(
+                CliCommandSpec {
+                    name: $name,
+                    category: CommandCategory::$cat,
+                    summary: $summary,
+                    usage_lines: $usage,
+                    subcommands: &[$($($sub),*)?],
+                    default_output: OutputFormat::$out,
+                    handler: cli_commands!(@handler $kind $handler),
+                }
+            ),+
+        ];
+    };
+    (@handler direct $handler:expr) => { CommandHandler::Direct($handler) };
+    (@handler local $handler:expr) => {
+        CommandHandler::Direct(|call| {
+            let f: fn(&CliCall<'_>) -> Result<()> = $handler;
+            f(call)?;
+            Ok(ExitCode::SUCCESS)
+        })
+    };
+    (@handler remote $handler:expr) => { CommandHandler::Remote($handler) };
+}
+
+cli_commands! {
     // Cluster & Node Administration
-    CliCommandSpec {
-        name: "stack",
-        category: CommandCategory::ClusterAdmin,
+    "stack" (ClusterAdmin, Table) {
         summary: "Plan, reconcile or export a declarative stack",
-        usage_lines: &[
+        usage: &[
             "stack plan [-f gamja.toml] [--target main|branch/<name>] [--format text|json] [--out plan.json]",
             "stack apply [-f gamja.toml] [--target main|branch/<name>] [--plan plan.json] [--yes] [--take-over]",
             "stack drift [-f gamja.toml] [--target main|branch/<name>] [--format text|json]",
@@ -242,391 +191,239 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
             "stack status [-f gamja.toml] [--target main|branch/<name>]",
             "stack export [-f gamja.toml] --format k8s [--kind stack|preview] [--name NAME] [--k8s-namespace NS] [--role-arn ARN] [--package-bucket BUCKET] [--base STACK] [--branch BRANCH] [--app-service-account SA] [--ttl DURATION] [--check FILE]",
         ],
-        subcommands: &["plan", "apply", "drift", "destroy", "status", "export"],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Local(LocalCommand::Stack),
+        subcommands: ["plan", "apply", "drift", "destroy", "status", "export"],
+        run: direct(|c| crate::stack_cmd::run(false, c.args, c.global.context.as_deref(), c.global.ca_file.as_deref(), c.format)),
     },
-    CliCommandSpec {
-        name: "deploy",
-        category: CommandCategory::ClusterAdmin,
+    "deploy" (ClusterAdmin, Table) {
         summary: "Package local function code and apply a main or branch stack",
-        usage_lines: &[
+        usage: &[
             "deploy [-f gamja.toml] [--yes]",
             "deploy --branch <name> [--from main] [-f gamja.toml] [--yes]",
             "deploy --branch <name> --destroy [-f gamja.toml] [--yes]",
         ],
-        subcommands: &[],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Local(LocalCommand::Deploy),
+        run: direct(|c| crate::stack_cmd::run(true, c.args, c.global.context.as_deref(), c.global.ca_file.as_deref(), c.format)),
     },
-    CliCommandSpec {
-        name: "status",
-        category: CommandCategory::ClusterAdmin,
+    "status" (ClusterAdmin, Json) {
         summary: "Show cluster, direct agent, or local bootstrap stack status",
-        usage_lines: &[
+        usage: &[
             "status [--controller <url> --pki-dir <dir> | --agent <host:port>]",
             "status [--dir <state-dir>]",
         ],
-        subcommands: &[],
-        default_output: OutputFormat::Json,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Status),
+        run: local(|c| crate::remote::cmd_status(c.args, c.global.context.as_deref(), c.format)),
     },
-    CliCommandSpec {
-        name: "nodes",
-        category: CommandCategory::ClusterAdmin,
+    "nodes" (ClusterAdmin, Json) {
         summary: "List controllers and storage agents",
-        usage_lines: &["nodes [--controller <url> --pki-dir <dir> | --agent <host:port>]"],
-        subcommands: &[],
-        default_output: OutputFormat::Json,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Nodes),
+        usage: &["nodes [--controller <url> --pki-dir <dir> | --agent <host:port>]"],
+        run: remote(|conn, _, fmt| crate::remote::cmd_nodes(conn, fmt)),
     },
-    CliCommandSpec {
-        name: "join-token",
-        category: CommandCategory::ClusterAdmin,
+    "join-token" (ClusterAdmin, Json) {
         summary: "Manage one-time enrollment join tokens",
-        usage_lines: &[
+        usage: &[
             "join-token issue <role> [--node-id <id>] [--ttl <secs>] [--max-uses <n>]",
             "join-token list | revoke <token-32hex>",
         ],
-        subcommands: &["issue", "list", "revoke"],
-        default_output: OutputFormat::Json,
-        dispatch: CommandDispatch::Remote(RemoteCommand::JoinToken),
+        subcommands: ["issue", "list", "revoke"],
+        run: remote(crate::remote::cmd_join_token),
     },
-    CliCommandSpec {
-        name: "cert",
-        category: CommandCategory::ClusterAdmin,
+    "cert" (ClusterAdmin, Json) {
         summary: "Inspect and revoke issued peer certificates",
-        usage_lines: &[
+        usage: &[
             "cert list [--serial <n>] [--role <role>] [--node-id <id>] [--revoked|--active] [--after-serial <n>] [--limit <n>]",
             "cert revoke --serial <n> --issuer-pin <64hex> --role <role> --node-id <id> --fingerprint <32hex> [--reason <text>] [--request-id <id>]",
         ],
-        subcommands: &["list", "revoke"],
-        default_output: OutputFormat::Json,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Cert),
+        subcommands: ["list", "revoke"],
+        run: remote(crate::remote::cmd_cert),
     },
-    CliCommandSpec {
-        name: "audit",
-        category: CommandCategory::ClusterAdmin,
+    "audit" (ClusterAdmin, Json) {
         summary: "Read immutable controller audit log",
-        usage_lines: &["audit [--after-seq <n>] [--limit <n>]"],
-        subcommands: &[],
-        default_output: OutputFormat::Json,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Audit),
+        usage: &["audit [--after-seq <n>] [--limit <n>]"],
+        run: remote(crate::remote::cmd_audit),
     },
-    CliCommandSpec {
-        name: "node",
-        category: CommandCategory::ClusterAdmin,
+    "node" (ClusterAdmin, Json) {
         summary: "Cordon, drain, or maintain a node",
-        usage_lines: &["node <cordon|uncordon|drain|maintenance> <node-id> [reason]"],
-        subcommands: &["cordon", "uncordon", "drain", "maintenance"],
-        default_output: OutputFormat::Json,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Node),
+        usage: &["node <cordon|uncordon|drain|maintenance> <node-id> [reason]"],
+        subcommands: ["cordon", "uncordon", "drain", "maintenance"],
+        run: remote(crate::remote::cmd_node),
     },
-    CliCommandSpec {
-        name: "repl",
-        category: CommandCategory::ClusterAdmin,
+    "repl" (ClusterAdmin, Json) {
         summary: "Manage Tier-1 quorum replication",
-        usage_lines: &["repl <status|step-down|promote|reconcile|force-recover> ..."],
-        subcommands: &[
-            "status",
-            "step-down",
-            "promote",
-            "reconcile",
-            "force-recover",
-        ],
-        default_output: OutputFormat::Json,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Repl),
+        usage: &["repl <status|step-down|promote|reconcile|force-recover> ..."],
+        subcommands: ["status", "step-down", "promote", "reconcile", "force-recover"],
+        run: remote(crate::remote::cmd_repl),
     },
-    CliCommandSpec {
-        name: "gc",
-        category: CommandCategory::ClusterAdmin,
+    "gc" (ClusterAdmin, Json) {
         summary: "Trigger online garbage collection",
-        usage_lines: &["gc <node-id> [--dry-run] [--timeout-ms <ms>]"],
-        subcommands: &[],
-        default_output: OutputFormat::Json,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Gc),
+        usage: &["gc <node-id> [--dry-run] [--timeout-ms <ms>]"],
+        run: remote(crate::remote::cmd_gc),
     },
-    CliCommandSpec {
-        name: "placement",
-        category: CommandCategory::ClusterAdmin,
+    "placement" (ClusterAdmin, Table) {
         summary: "Inspect cluster placement policy and erasure status",
-        usage_lines: &["placement policy [policy-id]"],
-        subcommands: &["policy"],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Placement),
+        usage: &["placement policy [policy-id]"],
+        subcommands: ["policy"],
+        run: remote(crate::ops_cmd::run_placement),
     },
-    CliCommandSpec {
-        name: "topology",
-        category: CommandCategory::ClusterAdmin,
+    "topology" (ClusterAdmin, Json) {
         summary: "Plan placement, quorum, or stripe topologies",
-        usage_lines: &["topology <plan|plan-quorum|plan-stripe> [inventory.json]"],
-        subcommands: &["plan", "plan-quorum", "plan-stripe", "cluster"],
-        default_output: OutputFormat::Json,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Topology),
+        usage: &["topology <plan|plan-quorum|plan-stripe> [inventory.json]"],
+        subcommands: ["plan", "plan-quorum", "plan-stripe", "cluster"],
+        run: remote(crate::remote::cmd_topology),
     },
-    CliCommandSpec {
-        name: "table",
-        category: CommandCategory::ClusterAdmin,
+    "table" (ClusterAdmin, Json) {
         summary: "Manage tables and partitions",
-        usage_lines: &["table <list|describe|split-partition|compact-vectors|vector> ..."],
-        subcommands: &[
-            "list",
-            "describe",
-            "split-partition",
-            "compact-vectors",
-            "vector",
-        ],
-        default_output: OutputFormat::Json,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Table),
+        usage: &["table <list|describe|split-partition|compact-vectors|vector> ..."],
+        subcommands: ["list", "describe", "split-partition", "compact-vectors", "vector"],
+        run: remote(crate::table_cmd::run_with_format),
     },
-    CliCommandSpec {
-        name: "probe",
-        category: CommandCategory::ClusterAdmin,
+    "probe" (ClusterAdmin, Table) {
         summary: "Run HTTP /livez or /readyz loopback probe",
-        usage_lines: &["probe <http://127.0.0.1:9090/readyz|livez>"],
-        subcommands: &[],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Local(LocalCommand::Probe),
+        usage: &["probe <http://127.0.0.1:9090/readyz|livez>"],
+        run: direct(run_probe),
     },
     // Operability, Observability & Lifecycle
-    CliCommandSpec {
-        name: "context",
-        category: CommandCategory::OperabilityLifecycle,
+    "context" (OperabilityLifecycle, Table) {
         summary: "Manage multi-cluster CLI contexts",
-        usage_lines: &["context <list|use|set|delete> ..."],
-        subcommands: &["list", "use", "set", "delete"],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Local(LocalCommand::Context),
+        usage: &["context <list|use|set|delete> ..."],
+        subcommands: ["list", "use", "set", "delete"],
+        run: local(|c| crate::context::run(c.args, c.format)),
     },
-    CliCommandSpec {
-        name: "completions",
-        category: CommandCategory::OperabilityLifecycle,
+    "completions" (OperabilityLifecycle, Table) {
         summary: "Generate shell completion scripts",
-        usage_lines: &["completions <bash|zsh|fish>"],
-        subcommands: &["bash", "zsh", "fish"],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Local(LocalCommand::Completions),
+        usage: &["completions <bash|zsh|fish>"],
+        subcommands: ["bash", "zsh", "fish"],
+        run: direct(run_completions),
     },
-    CliCommandSpec {
-        name: "preflight",
-        category: CommandCategory::OperabilityLifecycle,
+    "preflight" (OperabilityLifecycle, Table) {
         summary: "Run local and cluster preflight checks",
-        usage_lines: &["preflight [--state-dir <dir>]"],
-        subcommands: &[],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Preflight),
+        usage: &["preflight [--state-dir <dir>]"],
+        run: remote(crate::diag::run_preflight),
     },
-    CliCommandSpec {
-        name: "doctor",
-        category: CommandCategory::OperabilityLifecycle,
+    "doctor" (OperabilityLifecycle, Table) {
         summary: "Run cluster and host health diagnostics",
-        usage_lines: &["doctor [--state-dir <dir>]"],
-        subcommands: &[],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Doctor),
+        usage: &["doctor [--state-dir <dir>]"],
+        run: remote(crate::diag::run_doctor),
     },
-    CliCommandSpec {
-        name: "diag",
-        category: CommandCategory::OperabilityLifecycle,
+    "diag" (OperabilityLifecycle, Table) {
         summary: "Build redacted .tar.zst diagnostics bundle",
-        usage_lines: &["diag --out <bundle.tar.zst> [--state-dir <dir>] [--config <file>]"],
-        subcommands: &[],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Diag),
+        usage: &["diag --out <bundle.tar.zst> [--state-dir <dir>] [--config <file>]"],
+        run: remote(crate::diag::run_diag),
     },
-    CliCommandSpec {
-        name: "top",
-        category: CommandCategory::OperabilityLifecycle,
+    "top" (OperabilityLifecycle, Table) {
         summary: "Display live cluster telemetry summary",
-        usage_lines: &["top [--window 1m|5m|1h] [--once]"],
-        subcommands: &[],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Top),
+        usage: &["top [--window 1m|5m|1h] [--once]"],
+        run: remote(crate::ops_cmd::run_top),
     },
-    CliCommandSpec {
-        name: "events",
-        category: CommandCategory::OperabilityLifecycle,
+    "events" (OperabilityLifecycle, Table) {
         summary: "Watch control-plane CloudEvents stream",
-        usage_lines: &[
+        usage: &[
             "events watch [--since-seq <n>] [--severity info|warning|critical] [--type <prefix>] [--once] [--sse <url>]",
         ],
-        subcommands: &["watch"],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Events),
+        subcommands: ["watch"],
+        run: remote(crate::ops_cmd::run_events),
     },
-    CliCommandSpec {
-        name: "hook",
-        category: CommandCategory::OperabilityLifecycle,
+    "hook" (OperabilityLifecycle, Table) {
         summary: "Manage alerting hooks and DLQ",
-        usage_lines: &["hook <list|add|delete|test|dlq|replay> ..."],
-        subcommands: &["list", "add", "delete", "test", "dlq", "replay"],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Hook),
+        usage: &["hook <list|add|delete|test|dlq|replay> ..."],
+        subcommands: ["list", "add", "delete", "test", "dlq", "replay"],
+        run: remote(crate::ops_cmd::run_hook),
     },
-    CliCommandSpec {
-        name: "backup",
-        category: CommandCategory::OperabilityLifecycle,
+    "backup" (OperabilityLifecycle, Table) {
         summary: "Run, verify, restore, or schedule backups",
-        usage_lines: &["backup <run|verify|restore|schedule> ..."],
-        subcommands: &["run", "verify", "restore", "schedule"],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Backup),
+        usage: &["backup <run|verify|restore|schedule> ..."],
+        subcommands: ["run", "verify", "restore", "schedule"],
+        run: remote(crate::lifecycle_cmd::run_backup),
     },
-    CliCommandSpec {
-        name: "quota",
-        category: CommandCategory::OperabilityLifecycle,
+    "quota" (OperabilityLifecycle, Table) {
         summary: "List or set tenant capacity and rate quotas",
-        usage_lines: &["quota <list|set> ..."],
-        subcommands: &["list", "set"],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Quota),
+        usage: &["quota <list|set> ..."],
+        subcommands: ["list", "set"],
+        run: remote(crate::lifecycle_cmd::run_quota),
     },
-    CliCommandSpec {
-        name: "ilm",
-        category: CommandCategory::OperabilityLifecycle,
+    "ilm" (OperabilityLifecycle, Table) {
         summary: "List or set information lifecycle policies",
-        usage_lines: &["ilm <list|set> ..."],
-        subcommands: &["list", "set"],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Ilm),
+        usage: &["ilm <list|set> ..."],
+        subcommands: ["list", "set"],
+        run: remote(crate::lifecycle_cmd::run_ilm),
     },
-    CliCommandSpec {
-        name: "branch",
-        category: CommandCategory::OperabilityLifecycle,
+    "branch" (OperabilityLifecycle, Table) {
         summary: "Create, list, diff, merge, or delete zero-copy branches",
-        usage_lines: crate::branch::USAGE,
-        subcommands: &[
-            "create",
-            "list",
-            "get",
-            "diff",
-            "merge",
-            "promote",
-            "rollback",
-            "restore-point",
-            "delete",
+        usage: crate::branch::USAGE,
+        subcommands: [
+            "create", "list", "get", "diff", "merge",
+            "promote", "rollback", "restore-point", "delete",
         ],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Local(LocalCommand::Branch),
+        run: local(|c| crate::branch::run(c.args, c.global.ca_file.as_deref(), c.format)),
     },
-    CliCommandSpec {
-        name: "mount",
-        category: CommandCategory::OperabilityLifecycle,
+    "mount" (OperabilityLifecycle, Table) {
         summary: "Manage S3 and OCI zero-copy filesystem mounts",
-        usage_lines: &["mount <create|list|delete> ..."],
-        subcommands: &["create", "list", "delete"],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Mount),
+        usage: &["mount <create|list|delete> ..."],
+        subcommands: ["create", "list", "delete"],
+        run: remote(crate::mount_cmd::run),
     },
-    CliCommandSpec {
-        name: "rag",
-        category: CommandCategory::OperabilityLifecycle,
+    "rag" (OperabilityLifecycle, Table) {
         summary: "Manage Auto-RAG indexing policies",
-        usage_lines: &["rag <provider|create|list|status|delete|bucket> ..."],
-        subcommands: &["create", "list", "status", "delete"],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Rag),
+        usage: &["rag <provider|create|list|status|delete|bucket> ..."],
+        subcommands: ["create", "list", "status", "delete"],
+        run: remote(crate::rag_cmd::run),
     },
-    CliCommandSpec {
-        name: "shield",
-        category: CommandCategory::OperabilityLifecycle,
+    "shield" (OperabilityLifecycle, Table) {
         summary: "Manage ransomware shield, quarantine, and WORM locks",
-        usage_lines: &[
+        usage: &[
             "shield <status|policy|quarantine|unquarantine|worm-list|worm-seal|worm-restore> ...",
         ],
-        subcommands: &[
-            "status",
-            "policy",
-            "quarantine",
-            "unquarantine",
-            "worm-list",
-            "worm-seal",
-            "worm-restore",
+        subcommands: [
+            "status", "policy", "quarantine", "unquarantine",
+            "worm-list", "worm-seal", "worm-restore",
         ],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Shield),
+        run: remote(crate::shield_cmd::run),
     },
-    CliCommandSpec {
-        name: "upgrade",
-        category: CommandCategory::OperabilityLifecycle,
+    "upgrade" (OperabilityLifecycle, Table) {
         summary: "Plan or verify rolling cluster upgrades",
-        usage_lines: &["upgrade <plan|verify> --target-version <ver>"],
-        subcommands: &["plan", "verify"],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Upgrade),
+        usage: &["upgrade <plan|verify> --target-version <ver>"],
+        subcommands: ["plan", "verify"],
+        run: remote(crate::lifecycle_cmd::run_upgrade),
     },
-    CliCommandSpec {
-        name: "ask",
-        category: CommandCategory::OperabilityLifecycle,
+    "ask" (OperabilityLifecycle, Table) {
         summary: "Ask Autopilot an operational question",
-        usage_lines: &["ask \"<question>\" --autopilot-url <https://host:8082> [--pki-dir <dir>]"],
-        subcommands: &[],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Ask),
+        usage: &["ask \"<question>\" --autopilot-url <https://host:8082> [--pki-dir <dir>]"],
+        run: remote(crate::ops_cmd::run_ask),
     },
-    CliCommandSpec {
-        name: "iam",
-        category: CommandCategory::ClusterAdmin,
+    "iam" (ClusterAdmin, Json) {
         summary: "Read access denials using a Console session",
-        usage_lines: &[
+        usage: &[
             "iam denials list --addr <https://console-host> [--principal-arn <arn>] [--action <name>] [--since-ms <ms>] [--limit <count>] [--page <cursor>]",
             "iam denials get <request-id> --addr <https://console-host>",
         ],
-        subcommands: &["denials"],
-        default_output: OutputFormat::Json,
-        dispatch: CommandDispatch::Local(LocalCommand::Iam),
+        subcommands: ["denials"],
+        run: local(|c| crate::iam::run(c.args, c.format)),
     },
-    CliCommandSpec {
-        name: "authz",
-        category: CommandCategory::ClusterAdmin,
+    "authz" (ClusterAdmin, Json) {
         summary: "Manage pure role-only IAM authz policies and explain decisions",
-        usage_lines: &[
+        usage: &[
             "authz apply -f <manifest> [--validate] [--dry-run]",
             "authz explain [--role <arn> | --principal <arn>] --action <act> --resource <arn>",
         ],
-        subcommands: &["apply", "explain"],
-        default_output: OutputFormat::Json,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Authz),
+        subcommands: ["apply", "explain"],
+        run: remote(crate::authz::run),
     },
-    CliCommandSpec {
-        name: "storage",
-        category: CommandCategory::OperabilityLifecycle,
+    "storage" (OperabilityLifecycle, Table) {
         summary: "Bootstrap storage devices and run live :7000 mTLS AgentAdmin maintenance",
-        usage_lines: &["storage <subcommand> [args...]"],
-        subcommands: &[
-            "create-image",
-            "format-device",
-            "inspect-devices",
-            "status",
-            "info",
-            "inspect-stripes",
-            "gc",
-            "join-image",
-            "join-device",
-            "grow-image",
-            "grow-device",
-            "replace-device",
-            "remove-device",
-            "drain",
-            "block",
+        usage: &["storage <subcommand> [args...]"],
+        subcommands: [
+            "create-image", "format-device", "inspect-devices", "status", "info",
+            "inspect-stripes", "gc", "join-image", "join-device", "grow-image",
+            "grow-device", "replace-device", "remove-device", "drain", "block",
         ],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Local(LocalCommand::Storage),
+        run: local(|c| crate::storage::run(c.args)),
     },
-    CliCommandSpec {
-        name: "function",
-        category: CommandCategory::ClusterAdmin,
+    "function" (ClusterAdmin, Json) {
         summary: "Manage function schedule triggers through event source mappings",
-        usage_lines: crate::function_schedule::USAGE,
-        subcommands: &["schedule"],
-        default_output: OutputFormat::Json,
-        dispatch: CommandDispatch::Local(LocalCommand::Function),
+        usage: crate::function_schedule::USAGE,
+        subcommands: ["schedule"],
+        run: local(|c| crate::function_schedule::run(c.args, c.global.ca_file.as_deref(), c.format)),
     },
-    CliCommandSpec {
-        name: "vault",
-        category: CommandCategory::ClusterAdmin,
+    "vault" (ClusterAdmin, Json) {
         summary: "Manage gamja-id secrets, unseal, login, and env-injected runs",
-        usage_lines: &[
+        usage: &[
             "vault init [--threshold <k>] [--shares <n>] [--addr <url>]",
             "vault unseal <idx:b64_share> [--addr <url>]",
             "vault login [--role <role> --jwt <token> | --username <u> --password <p>]",
@@ -634,45 +431,33 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
             "vault put <path> <k=v>... [--json <json>] [--addr <url>]",
             "vault run --path <path> [--path <path>...] -- <cmd> [args...]",
         ],
-        subcommands: &["init", "unseal", "login", "get", "put", "run"],
-        default_output: OutputFormat::Json,
-        dispatch: CommandDispatch::Local(LocalCommand::Vault),
+        subcommands: ["init", "unseal", "login", "get", "put", "run"],
+        run: local(|c| crate::vault_cmd::run(c.args, c.format)),
     },
-    CliCommandSpec {
-        name: "kvstore",
-        category: CommandCategory::ClusterAdmin,
+    "kvstore" (ClusterAdmin, Json) {
         summary: "Manage KVStore clusters (RESP sessions namespace-scoped until #1452)",
-        usage_lines: &[
+        usage: &[
             "kvstore create <cluster-id> [--engine <kvstore|valkey>] [--tag <k=v>...] [--addr <url>]",
             "kvstore list [--limit <1..100>] [--next-token <token>] [--addr <url>]",
             "kvstore get <cluster-id> [--addr <url>]",
             "kvstore delete <cluster-id> [--addr <url>]",
         ],
-        subcommands: &["create", "list", "get", "delete"],
-        default_output: OutputFormat::Json,
-        dispatch: CommandDispatch::Local(LocalCommand::Kvstore),
+        subcommands: ["create", "list", "get", "delete"],
+        run: local(|c| crate::kvstore::run(c.args, c.format)),
     },
-    CliCommandSpec {
-        name: "up",
-        category: CommandCategory::OperabilityLifecycle,
+    "up" (OperabilityLifecycle, Table) {
         summary: "Bootstrap a local Docker Compose stack with automatic join tokens",
-        usage_lines: &[
+        usage: &[
             "up [--profile default|ha|direct|autopilot] [--dir <state-dir>] [--with kvstore,rdb,...]",
         ],
-        subcommands: &[],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Local(LocalCommand::Up),
+        run: local(|c| crate::up::run_up(c.args, c.format)),
     },
-    CliCommandSpec {
-        name: "down",
-        category: CommandCategory::OperabilityLifecycle,
+    "down" (OperabilityLifecycle, Table) {
         summary: "Stop a local Docker Compose stack and optionally remove volumes or state",
-        usage_lines: &["down [--volumes] [--purge] [--dir <state-dir>]"],
-        subcommands: &[],
-        default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Local(LocalCommand::Down),
+        usage: &["down [--volumes] [--purge] [--dir <state-dir>]"],
+        run: local(|c| crate::up::run_down(c.args, c.format)),
     },
-];
+}
 
 const USAGE_HEADER: &str = "Usage:\n  gamja [--output table|json|yaml] [--context <name>] [--ca-file <path>] <command> [args...]";
 
@@ -685,15 +470,6 @@ static RENDERED_USAGE: LazyLock<String> = LazyLock::new(render_usage);
 /// Look up a top-level command spec by CLI command name.
 pub fn find_command(name: &str) -> Option<&'static CliCommandSpec> {
     CLI_COMMANDS.iter().find(|spec| spec.name == name)
-}
-
-/// Look up a remote dispatch target by CLI command name.
-#[cfg(test)]
-pub fn find_remote_command(name: &str) -> Option<RemoteCommand> {
-    match find_command(name)?.dispatch {
-        CommandDispatch::Remote(cmd) => Some(cmd),
-        CommandDispatch::Local(_) => None,
-    }
 }
 
 /// Render the canonical top-level CLI usage text directly from [`CLI_COMMANDS`].
@@ -722,17 +498,10 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn command_table_has_unique_names_valid_metadata_and_complete_dispatches() {
+    fn command_table_has_unique_names_flags_and_valid_metadata() {
         let mut names = HashSet::new();
-        let mut dispatches = HashSet::new();
-
         for spec in CLI_COMMANDS {
             assert!(names.insert(spec.name), "duplicate command {}", spec.name);
-            assert!(
-                dispatches.insert(spec.dispatch),
-                "duplicate dispatch for {}",
-                spec.name
-            );
             assert!(!spec.name.is_empty());
             assert!(
                 !spec.summary.is_empty() && !spec.summary.contains('\''),
@@ -761,23 +530,17 @@ mod tests {
                 );
             }
         }
+        assert_eq!(CLI_COMMANDS.len(), 39);
 
-        for &local in LocalCommand::ALL {
+        let mut flag_names = HashSet::new();
+        for flag in GLOBAL_FLAGS {
             assert!(
-                dispatches.contains(&CommandDispatch::Local(local)),
-                "LocalCommand::{local:?} missing from CLI_COMMANDS"
+                flag_names.insert(flag.long),
+                "duplicate global flag {}",
+                flag.long
             );
+            assert!(flag.long.starts_with("--") && !flag.description.is_empty());
         }
-        for &remote in RemoteCommand::ALL {
-            assert!(
-                dispatches.contains(&CommandDispatch::Remote(remote)),
-                "RemoteCommand::{remote:?} missing from CLI_COMMANDS"
-            );
-        }
-        assert_eq!(
-            CLI_COMMANDS.len(),
-            LocalCommand::ALL.len() + RemoteCommand::ALL.len()
-        );
     }
 
     #[test]
@@ -788,13 +551,7 @@ mod tests {
             assert!(usage.contains(category.heading()));
         }
         for spec in CLI_COMMANDS {
-            assert_eq!(find_command(spec.name), Some(spec));
-            match spec.dispatch {
-                CommandDispatch::Local(_) => assert_eq!(find_remote_command(spec.name), None),
-                CommandDispatch::Remote(cmd) => {
-                    assert_eq!(find_remote_command(spec.name), Some(cmd));
-                }
-            }
+            assert_eq!(find_command(spec.name).map(|s| s.name), Some(spec.name));
             for line in spec.usage_lines {
                 assert!(
                     usage.contains(&format!("  gamja {line}")),
@@ -803,57 +560,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(find_command("native"), None);
-        assert_eq!(find_remote_command("native"), None);
-    }
-
-    #[test]
-    fn all_enum_variants_are_listed_in_all_slices() {
-        for &cmd in LocalCommand::ALL {
-            match cmd {
-                LocalCommand::Stack | LocalCommand::Deploy => {}
-                LocalCommand::Function | LocalCommand::Branch => {}
-                LocalCommand::Completions
-                | LocalCommand::Context
-                | LocalCommand::Storage
-                | LocalCommand::Probe
-                | LocalCommand::Vault
-                | LocalCommand::Kvstore
-                | LocalCommand::Iam
-                | LocalCommand::Up
-                | LocalCommand::Down => {}
-            }
-        }
-        for &cmd in RemoteCommand::ALL {
-            match cmd {
-                RemoteCommand::Status
-                | RemoteCommand::Nodes
-                | RemoteCommand::JoinToken
-                | RemoteCommand::Cert
-                | RemoteCommand::Audit
-                | RemoteCommand::Node
-                | RemoteCommand::Repl
-                | RemoteCommand::Gc
-                | RemoteCommand::Placement
-                | RemoteCommand::Topology
-                | RemoteCommand::Table
-                | RemoteCommand::Preflight
-                | RemoteCommand::Doctor
-                | RemoteCommand::Diag
-                | RemoteCommand::Top
-                | RemoteCommand::Events
-                | RemoteCommand::Hook
-                | RemoteCommand::Backup
-                | RemoteCommand::Quota
-                | RemoteCommand::Ilm
-                | RemoteCommand::Authz
-                | RemoteCommand::Mount
-                | RemoteCommand::Rag
-                | RemoteCommand::Shield
-                | RemoteCommand::Upgrade
-                | RemoteCommand::Ask => {}
-            }
-        }
+        assert!(find_command("native").is_none());
     }
 
     #[test]

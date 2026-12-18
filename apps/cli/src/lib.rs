@@ -38,7 +38,7 @@ mod table_cmd;
 mod up;
 mod vault_cmd;
 
-use command_spec::{CommandDispatch, LocalCommand};
+use command_spec::CliCall;
 use model::{Error, Result};
 use output::{OutputFormat, extract_global_flags};
 use std::{
@@ -184,6 +184,45 @@ fn edge_client_for(
     .map_err(Error::backend)
 }
 
+/// Extract the first subcommand while honoring `--help`/`-h`/`help` and top-level `--json`.
+/// Returns `Ok(None)` after printing `usage` when help is requested or no subcommand is given.
+pub(crate) fn extract_subcommand(
+    args: &[OsString],
+    usage: &str,
+    format: OutputFormat,
+) -> Result<Option<(String, Vec<OsString>, OutputFormat)>> {
+    let mut sub_os: Option<&OsString> = None;
+    let mut rest: Vec<OsString> = Vec::with_capacity(args.len());
+    let mut top_json = false;
+    for arg in args {
+        let s = text(arg)?;
+        if sub_os.is_none() && (s == "--help" || s == "-h" || s == "help") {
+            println!("{usage}");
+            return Ok(None);
+        }
+        if sub_os.is_none() && s == "--json" {
+            top_json = true;
+            continue;
+        }
+        if sub_os.is_none() && !s.starts_with('-') {
+            sub_os = Some(arg);
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    let Some(sub) = sub_os else {
+        println!("{usage}");
+        return Ok(None);
+    };
+    let sub_str = text(sub)?.to_owned();
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{usage}");
+        return Ok(None);
+    }
+    let effective_fmt = if top_json { OutputFormat::Json } else { format };
+    Ok(Some((sub_str, rest, effective_fmt)))
+}
+
 pub fn run_args(args: &[OsString]) -> Result<ExitCode> {
     let (global, positional) = extract_global_flags(args)?;
     let ctx_output = resolve_context_output(global.context.as_deref())?;
@@ -202,43 +241,11 @@ pub fn run_args(args: &[OsString]) -> Result<ExitCode> {
         return Err(Error::InvalidArgument(command_spec::usage_text().into()));
     };
     let format = global.output.or(ctx_output).unwrap_or(spec.default_output);
-
-    match spec.dispatch {
-        CommandDispatch::Local(local @ (LocalCommand::Stack | LocalCommand::Deploy)) => {
-            return stack_cmd::run(
-                local,
-                rest,
-                global.context.as_deref(),
-                global.ca_file.as_deref(),
-                format,
-            );
-        }
-        CommandDispatch::Local(LocalCommand::Branch) => {
-            branch::run(rest, global.ca_file.as_deref(), format)
-        }
-        CommandDispatch::Local(LocalCommand::Function) => {
-            function_schedule::run(rest, global.ca_file.as_deref(), format)
-        }
-        CommandDispatch::Local(LocalCommand::Completions) => match rest {
-            [shell] => completions::run(text(shell)?),
-            _ => Err(Error::InvalidArgument(command_spec::usage_text().into())),
-        },
-        CommandDispatch::Local(LocalCommand::Context) => context::run(rest, format),
-        CommandDispatch::Local(LocalCommand::Storage) => storage::run(rest),
-        CommandDispatch::Local(LocalCommand::Probe) => match rest {
-            [url] => probe::run(text(url)?),
-            _ => Err(Error::InvalidArgument(command_spec::usage_text().into())),
-        },
-        CommandDispatch::Local(LocalCommand::Vault) => vault_cmd::run(rest, format),
-        CommandDispatch::Local(LocalCommand::Kvstore) => kvstore::run(rest, format),
-        CommandDispatch::Local(LocalCommand::Iam) => iam::run(rest, format),
-        CommandDispatch::Local(LocalCommand::Up) => up::run_up(rest, format),
-        CommandDispatch::Local(LocalCommand::Down) => up::run_down(rest, format),
-        CommandDispatch::Remote(remote_cmd) => {
-            remote::run_command(remote_cmd, rest, global.context.as_deref(), format)
-        }
-    }?;
-    Ok(ExitCode::SUCCESS)
+    spec.invoke(&CliCall {
+        args: rest,
+        global: &global,
+        format,
+    })
 }
 
 fn resolve_context_output(ctx_name: Option<&str>) -> Result<Option<OutputFormat>> {

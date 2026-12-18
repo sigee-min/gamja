@@ -6,9 +6,9 @@ mod parse;
 mod remote;
 
 use crate::{
+    extract_subcommand,
     output::{OutputFormat, format_aligned_grid},
     remote::ConnectionFlags,
-    text,
 };
 use contracts::security_shield::{ShieldPolicy, ShieldStatusReply};
 use model::{Error, Result};
@@ -27,36 +27,11 @@ Target Flags (Controller mTLS):
   --controller <https://host:7443> --pki-dir <dir>   Connect directly to controller (or GAMJA_CONTROLLER)";
 
 pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut sub_os: Option<&OsString> = None;
-    let mut rest: Vec<OsString> = Vec::with_capacity(args.len());
-    let mut top_json = false;
-    for arg in args {
-        let s = text(arg)?;
-        if sub_os.is_none() && (s == "--help" || s == "-h" || s == "help") {
-            println!("{SHIELD_USAGE}");
-            return Ok(());
-        }
-        if sub_os.is_none() && s == "--json" {
-            top_json = true;
-            continue;
-        }
-        if sub_os.is_none() && !s.starts_with('-') {
-            sub_os = Some(arg);
-        } else {
-            rest.push(arg.clone());
-        }
-    }
-    let Some(sub) = sub_os else {
-        println!("{SHIELD_USAGE}");
+    let Some((sub_str, rest, effective_fmt)) = extract_subcommand(args, SHIELD_USAGE, format)?
+    else {
         return Ok(());
     };
-    let sub_str = text(sub)?;
-    if rest.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{SHIELD_USAGE}");
-        return Ok(());
-    }
-    let effective_fmt = if top_json { OutputFormat::Json } else { format };
-    match sub_str {
+    match sub_str.as_str() {
         "status" => cmd_status(conn, &rest, effective_fmt),
         "policy" => cmd_policy(conn, &rest, effective_fmt),
         "quarantine" => cmd_quarantine(conn, &rest, effective_fmt),

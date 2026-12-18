@@ -2,9 +2,9 @@
 //! Bounded HTTP/2 + HTTP/1.1 (cluster mTLS) front-end router shared by `gamja-console-user` and `gamja-console-admin`
 //! (`:8080`).
 //!
-//! Each binary composes its own surface router (`user_server` / `admin_server`) on top of the
-//! shared accept loop, transport check, and IAM route-requirement gate here; every path outside
-//! that surface fails closed with `404` before any delegation to
+//! Each binary composes its own surface router (`user_server` / `admin_server`) and compiled
+//! route table on top of the shared accept loop, transport check, and IAM gate here; every path
+//! outside that surface fails closed with `404` before any delegation to
 //! [`auth::Authority::handle_http_request`].
 
 #[cfg(feature = "admin")]
@@ -21,16 +21,12 @@ mod console_ui;
 mod events_hooks;
 #[cfg(feature = "admin")]
 mod ops;
-#[cfg(feature = "admin")]
-mod projection;
 mod requirements;
 #[cfg(feature = "admin")]
 mod requirements_admin;
 mod requirements_routes;
 #[cfg(feature = "user")]
 mod requirements_user;
-#[cfg(feature = "admin")]
-mod shield;
 mod sse;
 #[cfg(feature = "admin")]
 mod sse_hub;
@@ -40,7 +36,7 @@ pub mod user;
 mod user_server;
 
 #[cfg(feature = "admin")]
-use admin_server::{AdminRouteCtx, AdminRouteMethod, AdminRouterState};
+use admin_server::AdminRouterState;
 #[cfg(feature = "admin")]
 pub use admin_server::{AdminRouterParams, start_admin_router};
 #[cfg(feature = "user")]
@@ -73,7 +69,7 @@ use codec::{
     RouterBoxBody as BoxBody, boxed_text, map_error_response, parse_as_of_header,
     parse_branch_header, reject_as_of_for_unsupported_endpoint,
 };
-use requirements::{ResolvedRequirement, resolve_route_requirement};
+use requirements::ResolvedRequirement;
 
 /// Maximum concurrent Console HTTP/2 + HTTP/1.1 mTLS connections.
 ///
@@ -201,21 +197,12 @@ fn reject_untrusted_transport(transport: FrontDoorTransport) -> bool {
     transport.require_https_or_loopback(true).is_err()
 }
 
-/// Enforce the static IAM route requirement for an already-authenticated caller; unknown
-/// `/console/api/*` and `/auth/v1/authz/*` routes fail closed with `404`.
-pub(super) async fn enforce_route_requirement(
+/// Enforce an already-resolved IAM route requirement for an authenticated caller.
+async fn enforce_resolved_requirement(
     authority: &Authority,
     auth: &ConsoleHttpAuth,
-    method: &Method,
-    path: &str,
-    query: &str,
+    req: ResolvedRequirement,
 ) -> ApiResult<()> {
-    let Some(req) = resolve_route_requirement(method, path, query) else {
-        if path.starts_with("/console/api/") || path.starts_with("/auth/v1/authz/") {
-            return Err(Error::NotFound.into());
-        }
-        return Ok(());
-    };
     if let ResolvedRequirement::Authorize { action, resource } = req {
         require_authorized(
             authority,
@@ -234,11 +221,12 @@ pub(super) async fn enforce_route_requirement(
 type DelegatedGate = (Option<ConsoleHttpAuth>, Option<String>);
 
 /// Parse branch/as-of headers, then authenticate + authorize a delegated request against the
-/// static requirement table (public routes skip authentication).
+/// surface's own compiled requirement table (public routes skip authentication).
 async fn gate_delegated_request<B>(
     authority: &Authority,
     cfg: &RouterConfig,
     req: &Request<B>,
+    resolve: fn(&Method, &str, &str) -> Option<ResolvedRequirement>,
 ) -> std::result::Result<DelegatedGate, Box<HttpReply>> {
     let fail = |err: Error| Box::new(into_http_reply(map_error_response(&err)));
     let branch = parse_branch_header(req.headers()).map_err(fail)?;
@@ -248,7 +236,7 @@ async fn gate_delegated_request<B>(
     if path.starts_with("/console/api/") {
         reject_as_of_for_unsupported_endpoint(req.method(), as_of).map_err(fail)?;
     }
-    let requirement = match resolve_route_requirement(req.method(), path, query) {
+    let requirement = match resolve(req.method(), path, query) {
         Some(ResolvedRequirement::Public) | None => {
             return Ok((None, branch));
         }

@@ -7,7 +7,9 @@ mod denials;
 
 use super::{
     ConsoleHttpServer, RouterConfig, SurfaceRouter, gate_delegated_request, into_http_reply,
-    not_found_reply, reject_untrusted_transport, serve_surface,
+    not_found_reply, reject_untrusted_transport,
+    requirements_user::{is_user_space_path, resolve_user_requirement},
+    serve_surface,
     user::{self, map_user_error_response},
 };
 use crate::{console_http::ConsoleHttpHandler, user_ops::UserOpsService};
@@ -189,14 +191,21 @@ impl UserRouterState {
                 Err(err) => map_user_error_response(&err),
             });
         }
-        if user::is_user_space_route(path) {
+        if is_user_space_path(path) {
             return into_http_reply(match self.handle_user_space_route(req).await {
                 Ok(resp) => resp,
                 Err(err) => map_user_error_response(&err),
             });
         }
         let to_console_http = ConsoleHttpHandler::handles_path(path);
-        let (auth, branch) = match gate_delegated_request(&self.authority, &self.cfg, &req).await {
+        let (auth, branch) = match gate_delegated_request(
+            &self.authority,
+            &self.cfg,
+            &req,
+            resolve_user_requirement,
+        )
+        .await
+        {
             Ok(gate) => gate,
             Err(reply) => return *reply,
         };

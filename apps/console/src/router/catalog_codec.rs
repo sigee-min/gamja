@@ -2,10 +2,11 @@
 //! Request parsers shared by the admin (`/console/api/admin/{branches,projections,autorag}`) and
 //! user (`/console/api/user/{projections,autorag}`) catalog routes.
 
-use super::codec::{parse_json, query_param};
+#[cfg(feature = "admin")]
+use super::codec::parse_json;
+use super::codec::query_param;
 #[cfg(feature = "admin")]
 use contracts::branch::{AsOfPoint, BranchId, DiffBranchReq};
-use contracts::{auto_rag::validate_policy_id, unified_view::ProjectionId};
 use model::Error;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -86,72 +87,11 @@ pub(super) fn parse_diff_from_query(
     Ok(req)
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DeleteProjectionBody {
-    projection_id: ProjectionId,
-}
-
-pub(super) fn parse_delete_projection_id(
-    path: &str,
-    prefix: &str,
-    body_bytes: &[u8],
-) -> model::Result<ProjectionId> {
-    if let Some(rest) = path.strip_prefix(prefix)
-        && let Some(raw_id) = rest.strip_suffix("/delete")
-        && !raw_id.is_empty()
-    {
-        return ProjectionId::parse(raw_id);
-    }
-    if path == format!("{prefix}delete") {
-        let body: DeleteProjectionBody = parse_json(body_bytes)?;
-        return Ok(body.projection_id);
-    }
-    Err(Error::NotFound)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DeleteAutoRagBody {
-    policy_id: String,
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReplayAutoRagDlqBody {
     #[serde(default)]
     pub(super) entry_id: Option<String>,
-}
-
-pub(super) fn parse_delete_policy_id(
-    path: &str,
-    prefix: &str,
-    body_bytes: &[u8],
-) -> model::Result<String> {
-    if let Some(rest) = path.strip_prefix(prefix)
-        && let Some(raw_id) = rest.strip_suffix("/delete")
-        && !raw_id.is_empty()
-    {
-        validate_policy_id(raw_id)?;
-        return Ok(raw_id.to_owned());
-    }
-    if path == format!("{prefix}delete") {
-        let body: DeleteAutoRagBody = parse_json(body_bytes)?;
-        validate_policy_id(&body.policy_id)?;
-        return Ok(body.policy_id);
-    }
-    Err(Error::NotFound)
-}
-
-pub(super) fn parse_dlq_replay_policy_id(path: &str, prefix: &str) -> model::Result<String> {
-    if let Some(rest) = path.strip_prefix(prefix)
-        && let Some(raw_id) = rest.strip_suffix("/dlq/replay")
-        && !raw_id.is_empty()
-    {
-        validate_policy_id(raw_id)?;
-        return Ok(raw_id.to_owned());
-    }
-    Err(Error::NotFound)
 }
 
 pub(super) fn parse_dlq_limit(params: &BTreeMap<String, String>) -> model::Result<Option<usize>> {
@@ -161,15 +101,4 @@ pub(super) fn parse_dlq_limit(params: &BTreeMap<String, String>) -> model::Resul
                 .map_err(|_| Error::InvalidArgument("invalid Auto-RAG DLQ limit".into()))
         })
         .transpose()
-}
-
-pub(super) fn parse_dlq_get_policy_id(path: &str, prefix: &str) -> model::Result<String> {
-    if let Some(rest) = path.strip_prefix(prefix)
-        && let Some(raw_id) = rest.strip_suffix("/dlq")
-        && !raw_id.is_empty()
-    {
-        validate_policy_id(raw_id)?;
-        return Ok(raw_id.to_owned());
-    }
-    Err(Error::NotFound)
 }

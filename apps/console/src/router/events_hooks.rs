@@ -4,6 +4,7 @@ use super::{
         RouterBoxBody as BoxBody, parse_json, parse_query, parse_seq_limit_query, run_ops, to_val,
         validate_segment_id,
     },
+    requirements_admin::AdminHandler,
 };
 use crate::shared::hooks_client::HookTestRequest;
 use contracts::events::HookUpsertRequest;
@@ -11,53 +12,45 @@ use http::Response;
 use model::{Error, Result};
 
 impl AdminRouterState {
-    pub(super) async fn handle_events_and_hooks(
+    pub(super) async fn handle_events_hooks_route(
         &self,
-        is_get: bool,
-        is_post: bool,
-        path: &str,
+        handler: AdminHandler,
+        seg: Option<&str>,
         query: &str,
-        body_bytes: &[u8],
+        body: &[u8],
     ) -> Result<serde_json::Value> {
-        match (is_get, is_post, path) {
-            (true, false, "/console/api/events/outbox") => {
+        use AdminHandler::*;
+        match handler {
+            EventsOutbox => {
                 let params = parse_query(query)?;
                 let (since_seq, limit) = parse_seq_limit_query(&params, 50);
                 let list = run_ops(&self.ops, move |ops| ops.list_outbox(since_seq, limit)).await?;
                 Ok(serde_json::json!({ "events": list }))
             }
-            (true, false, "/console/api/hooks") => {
+            HooksList => {
                 let list = run_ops(&self.ops, |ops| ops.hooks().list_hooks()).await?;
                 Ok(serde_json::json!({ "hooks": list }))
             }
-            (false, true, "/console/api/hooks") => {
-                let req: HookUpsertRequest = parse_json(body_bytes)?;
+            HooksUpsert => {
+                let req: HookUpsertRequest = parse_json(body)?;
                 to_val(run_ops(&self.ops, move |ops| ops.hooks().upsert_hook(req)).await?)
             }
-            (false, true, "/console/api/hooks/test") => {
-                let req: HookTestRequest = parse_json(body_bytes)?;
+            HooksTest => {
+                let req: HookTestRequest = parse_json(body)?;
                 self.ops.hooks().test_hook(req).await
             }
-            (false, true, p) if p.starts_with("/console/api/hooks/") && p.ends_with("/delete") => {
-                let id = p
-                    .strip_prefix("/console/api/hooks/")
-                    .and_then(|s| s.strip_suffix("/delete"))
-                    .unwrap_or("");
+            HooksDelete => {
+                let id = seg.ok_or(Error::NotFound)?;
                 validate_segment_id(id)?;
                 let id = id.to_owned();
                 run_ops(&self.ops, move |ops| ops.hooks().delete_hook(&id)).await
             }
-            (true, false, "/console/api/hooks/dlq") => {
+            HooksDlqList => {
                 let q = super::codec::dlq_query(query)?;
                 to_val(run_ops(&self.ops, move |ops| ops.hooks().list_hook_dlq(q)).await?)
             }
-            (false, true, p)
-                if p.starts_with("/console/api/hooks/dlq/") && p.ends_with("/replay") =>
-            {
-                let id = p
-                    .strip_prefix("/console/api/hooks/dlq/")
-                    .and_then(|s| s.strip_suffix("/replay"))
-                    .unwrap_or("");
+            HooksDlqReplay => {
+                let id = seg.ok_or(Error::NotFound)?;
                 contracts::events::validate_hook_dlq_entry_id(id)?;
                 to_val(self.ops.hooks().replay_hook_dlq(id).await?)
             }

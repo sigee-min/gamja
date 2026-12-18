@@ -1,7 +1,7 @@
 //! Stack commands operate as the caller on the signed public edge.
 mod export;
 
-use crate::{ArgCursor, LocalCommand, OutputFormat};
+use crate::{ArgCursor, OutputFormat};
 use flate2::{Compression, write::GzEncoder};
 use model::{Error, Result, fs};
 use serde_json::json;
@@ -57,10 +57,10 @@ fn invalid(reason: &'static str) -> Error {
 }
 
 impl Args {
-    fn parse(command: LocalCommand, args: &[OsString], format: OutputFormat) -> Result<Self> {
+    fn parse(is_deploy: bool, args: &[OsString], format: OutputFormat) -> Result<Self> {
         use Action::*;
         let mut cursor = ArgCursor::new(args);
-        let action = if command == LocalCommand::Deploy {
+        let action = if is_deploy {
             Deploy
         } else {
             match cursor.next_flag()? {
@@ -175,13 +175,13 @@ impl Args {
 }
 
 pub(super) fn run(
-    command: LocalCommand,
+    is_deploy: bool,
     args: &[OsString],
     context: Option<&str>,
     ca_file: Option<&Path>,
     format: OutputFormat,
 ) -> Result<ExitCode> {
-    let args = Args::parse(command, args, format)?;
+    let args = Args::parse(is_deploy, args, format)?;
     let input = fs::read_text(&args.file, spec::MAX_SPEC_BYTES)?;
     let spec = spec::parse_toml(&input).map_err(Error::backend)?;
     tokio::runtime::Builder::new_current_thread()
@@ -681,7 +681,7 @@ mod tests {
     #[test]
     fn parses_deploy_branch_and_stack_branch_targets() {
         let deploy = Args::parse(
-            LocalCommand::Deploy,
+            true,
             &os(&["--branch", "pr-1", "--from", "main", "--yes"]),
             OutputFormat::Table,
         )
@@ -694,7 +694,7 @@ mod tests {
         assert!(deploy.yes);
 
         let destroy = Args::parse(
-            LocalCommand::Deploy,
+            true,
             &os(&["--branch", "pr-1", "--destroy", "--yes"]),
             OutputFormat::Table,
         )
@@ -707,7 +707,7 @@ mod tests {
 
         for sub in ["plan", "drift", "status"] {
             let parsed = Args::parse(
-                LocalCommand::Stack,
+                false,
                 &os(&[sub, "--target", "branch/pr-1"]),
                 OutputFormat::Table,
             )
@@ -719,7 +719,7 @@ mod tests {
         }
         for sub in ["apply", "destroy"] {
             let parsed = Args::parse(
-                LocalCommand::Stack,
+                false,
                 &os(&[sub, "--target", "branch/pr-1", "--yes"]),
                 OutputFormat::Table,
             )
@@ -732,21 +732,15 @@ mod tests {
 
         // Invalid branch targets and flag combinations fail at parse time.
         for bad in [
-            (LocalCommand::Deploy, &["--destroy", "--yes"][..]),
-            (LocalCommand::Deploy, &["--branch", "PR_1", "--yes"][..]),
+            (true, &["--destroy", "--yes"][..]),
+            (true, &["--branch", "PR_1", "--yes"][..]),
+            (true, &["--branch", "pr-1", "--from", "other", "--yes"][..]),
             (
-                LocalCommand::Deploy,
-                &["--branch", "pr-1", "--from", "other", "--yes"][..],
-            ),
-            (
-                LocalCommand::Deploy,
+                true,
                 &["--branch", "pr-1", "--from", "main", "--destroy", "--yes"][..],
             ),
-            (
-                LocalCommand::Stack,
-                &["plan", "--target", "branch/main"][..],
-            ),
-            (LocalCommand::Stack, &["plan", "--target", "invalid"][..]),
+            (false, &["plan", "--target", "branch/main"][..]),
+            (false, &["plan", "--target", "invalid"][..]),
         ] {
             assert!(
                 Args::parse(bad.0, &os(bad.1), OutputFormat::Table).is_err(),

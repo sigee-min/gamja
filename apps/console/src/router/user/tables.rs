@@ -1,14 +1,12 @@
 #![forbid(unsafe_code)]
 //! User Space Table CRUD, item mutation, and hybrid/multi-vector search route handlers.
 
-use super::{
-    UserHttpAuth, UserRouteCtx, UserRouteMethod,
-    routes::{TABLE_POST_SUBROUTES, TablePostSubroute, match_suffix_route},
-};
+use super::{UserHttpAuth, UserRouteCtx};
 use crate::{
     router::{
         UserRouterState,
         codec::{parse_json, run_blocking, to_val, validate_segment_id},
+        requirements_user::UserHandler,
     },
     table_view::{
         HybridSearchReq, MultiVecSearchReq, execute_hybrid_search, execute_multivec_search,
@@ -56,10 +54,12 @@ impl UserRouterState {
     pub(super) async fn dispatch_user_tables(
         &self,
         ctx: UserRouteCtx<'_>,
-        sub_path: Option<&str>,
+        handler: UserHandler,
+        seg: Option<&str>,
     ) -> ApiResult<serde_json::Value> {
-        match (ctx.method, sub_path) {
-            (UserRouteMethod::Get, None) => {
+        use UserHandler::*;
+        match handler {
+            TablesList => {
                 ctx.reject_unsupported_branch()?;
                 if let Some(vector) = browser_kind(ctx.query) {
                     return self
@@ -75,31 +75,30 @@ impl UserRouterState {
                 }
                 Ok(to_val(self.user_ops.list_tables(ctx.auth).await?)?)
             }
-            (UserRouteMethod::Post, None) => {
+            TablesCreate => {
                 ctx.reject_unsupported_branch()?;
                 let req: CreateUserTableRequest = parse_json(ctx.body_bytes)?;
                 self.user_ops.create_table(ctx.auth, req).await
             }
-            (UserRouteMethod::Post, Some(rest)) => {
-                self.dispatch_user_table_subroute(ctx, rest).await
+            _ => {
+                let name = seg.ok_or(Error::NotFound)?;
+                validate_segment_id(name)?;
+                self.dispatch_user_table_subroute(ctx, handler, name).await
             }
-            _ => Err(Error::NotFound.into()),
         }
     }
 
     async fn dispatch_user_table_subroute(
         &self,
         ctx: UserRouteCtx<'_>,
-        rest: &str,
+        handler: UserHandler,
+        name: &str,
     ) -> ApiResult<serde_json::Value> {
+        use UserHandler::*;
         let auth = ctx.auth;
         let body_bytes = ctx.body_bytes;
-        let Some((name, subroute)) = match_suffix_route(rest, TABLE_POST_SUBROUTES) else {
-            return Err(Error::NotFound.into());
-        };
-        validate_segment_id(name)?;
-        match subroute {
-            TablePostSubroute::ItemsQuery => {
+        match handler {
+            TableItemsQuery => {
                 if let Some(vector) = browser_kind(ctx.query) {
                     if ctx.as_of_hdr.is_some() {
                         ctx.reject_unsupported_branch()?;
@@ -125,7 +124,7 @@ impl UserRouterState {
                     self.user_ops.query_table_items(auth, name, req).await?.1,
                 )?)
             }
-            TablePostSubroute::ItemsPut => {
+            TableItemsPut => {
                 ctx.reject_as_of_mutation()?;
                 let mut req: PutUserTableItemRequest = parse_json(body_bytes)?;
                 req.branch_name = merge_branch_selector(ctx.branch_hdr, req.branch_name)?;
@@ -134,7 +133,7 @@ impl UserRouterState {
                     .await?;
                 self.user_ops.put_table_item(auth, name, req).await
             }
-            TablePostSubroute::ItemsUpdate => {
+            TableItemsUpdate => {
                 ctx.reject_as_of_mutation()?;
                 let mut req: UpdateUserTableItemRequest = parse_json(body_bytes)?;
                 req.branch_name = merge_branch_selector(ctx.branch_hdr, req.branch_name)?;
@@ -143,7 +142,7 @@ impl UserRouterState {
                     .await?;
                 self.user_ops.update_table_item(auth, name, req).await
             }
-            TablePostSubroute::ItemsDelete => {
+            TableItemsDelete => {
                 ctx.reject_as_of_mutation()?;
                 let mut req: DeleteUserTableItemRequest = parse_json(body_bytes)?;
                 req.branch_name = merge_branch_selector(ctx.branch_hdr, req.branch_name)?;
@@ -152,11 +151,11 @@ impl UserRouterState {
                     .await?;
                 self.user_ops.delete_table_item(auth, name, req).await
             }
-            TablePostSubroute::Delete => {
+            TableDelete => {
                 ctx.reject_unsupported_branch()?;
                 self.user_ops.delete_table(auth, name).await
             }
-            TablePostSubroute::HybridSearch => {
+            TableHybridSearch => {
                 ctx.reject_unsupported_branch()?;
                 self.run_authorized_table_search::<HybridSearchReq, _, _>(
                     auth,
@@ -166,7 +165,7 @@ impl UserRouterState {
                 )
                 .await
             }
-            TablePostSubroute::MultiVecSearch => {
+            TableMultiVecSearch => {
                 ctx.reject_unsupported_branch()?;
                 self.run_authorized_table_search::<MultiVecSearchReq, _, _>(
                     auth,
@@ -176,6 +175,7 @@ impl UserRouterState {
                 )
                 .await
             }
+            _ => Err(Error::NotFound.into()),
         }
     }
 

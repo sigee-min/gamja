@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
-//! Admin Console unscoped branch catalog routes (`/console/api/admin/branches*`).
+//! Admin Console unscoped branch catalog handlers (`/console/api/admin/branches*`).
 
 use super::{
     AdminRouterState,
     catalog_codec::{parse_as_of_from_body, parse_as_of_from_query, parse_diff_from_query},
     codec::{parse_json, parse_query, to_val},
+    requirements_admin::AdminHandler,
 };
 use crate::branch_ops::parse_scope_query;
 use contracts::branch::{
@@ -13,31 +14,33 @@ use contracts::branch::{
 use model::Error;
 
 impl AdminRouterState {
-    pub(super) async fn handle_admin_branches(
+    pub(super) fn handle_admin_branch_route(
         &self,
-        is_get: bool,
-        is_post: bool,
-        path: &str,
+        handler: AdminHandler,
         query: &str,
-        body_bytes: &[u8],
+        body: &[u8],
         owner: BranchOwner,
     ) -> model::Result<serde_json::Value> {
+        use AdminHandler::*;
         let branches = &self.catalogs.branches;
-        match (is_get, is_post, path) {
-            (true, false, "/console/api/admin/branches") => {
+        match handler {
+            BranchList => {
                 let params = parse_query(query)?;
                 let scope = parse_scope_query(&params)?;
                 let list = branches.list_branches(scope.as_ref())?;
                 Ok(serde_json::json!({ "branches": list }))
             }
-            (false, true, "/console/api/admin/branches") => {
-                let mut req: CreateBranchReq = parse_json(body_bytes)?;
+            BranchCreate => {
+                let mut req: CreateBranchReq = parse_json(body)?;
                 req.owner = Some(owner);
                 to_val(branches.create_branch(&req)?)
             }
-            (true, false, "/console/api/admin/branches/diff") => {
-                let params = parse_query(query)?;
-                let req = parse_diff_from_query(&params)?;
+            BranchDiffGet | BranchDiffPost => {
+                let req = if handler == BranchDiffGet {
+                    parse_diff_from_query(&parse_query(query)?)?
+                } else {
+                    parse_json::<DiffBranchReq>(body)?
+                };
                 let page = branches.diff_branches(&req)?;
                 Ok(serde_json::json!({
                     "source_branch": req.source_branch,
@@ -46,36 +49,24 @@ impl AdminRouterState {
                     "next_cursor": page.next_cursor,
                 }))
             }
-            (false, true, "/console/api/admin/branches/diff") => {
-                let req: DiffBranchReq = parse_json(body_bytes)?;
-                let page = branches.diff_branches(&req)?;
-                Ok(serde_json::json!({
-                    "source_branch": req.source_branch,
-                    "target_branch": req.target_branch,
-                    "entries": page.entries,
-                    "next_cursor": page.next_cursor,
-                }))
-            }
-            (false, true, "/console/api/admin/branches/merge") => {
-                let req: MergeBranchReq = parse_json(body_bytes)?;
+            BranchMerge => {
+                let req: MergeBranchReq = parse_json(body)?;
                 to_val(branches.merge_branch(&req)?)
             }
-            (false, true, "/console/api/admin/branches/delete") => {
-                let req: DeleteBranchReq = parse_json(body_bytes)?;
+            BranchDelete => {
+                let req: DeleteBranchReq = parse_json(body)?;
                 branches.delete_branch(&req)?;
                 Ok(serde_json::json!({
                     "deleted": true,
                     "branch_id": req.branch_id,
                 }))
             }
-            (true, false, "/console/api/admin/branches/resolve-as-of") => {
-                let params = parse_query(query)?;
-                let pt = parse_as_of_from_query(&params)?;
-                let generation = branches.resolve_as_of(pt)?;
-                Ok(serde_json::json!({ "generation": generation }))
-            }
-            (false, true, "/console/api/admin/branches/resolve-as-of") => {
-                let pt = parse_as_of_from_body(body_bytes)?;
+            BranchResolveAsOfGet | BranchResolveAsOfPost => {
+                let pt = if handler == BranchResolveAsOfGet {
+                    parse_as_of_from_query(&parse_query(query)?)?
+                } else {
+                    parse_as_of_from_body(body)?
+                };
                 let generation = branches.resolve_as_of(pt)?;
                 Ok(serde_json::json!({ "generation": generation }))
             }

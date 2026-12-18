@@ -1,11 +1,10 @@
 #![forbid(unsafe_code)]
-//! Static IAM route requirement table and `/auth/v1/authz/*` enforcement for `gamja-console`.
+//! Shared route-matching and IAM policy-binding primitives for `gamja-console`.
+//!
+//! Each binary surface (`gamja-console-admin`, `gamja-console-user`) compiles and queries
+//! its own isolated route table alongside [`super::requirements_routes::SESSION_ROUTES`];
+//! there is no combined runtime registry spanning both binaries.
 
-#[cfg(feature = "admin")]
-use super::requirements_admin::ADMIN_ROUTES;
-use super::requirements_routes::SESSION_ROUTES;
-#[cfg(feature = "user")]
-use super::requirements_user::{STACK_ROUTES, USER_ROUTES};
 use contracts::authz::Arn;
 use http::Method;
 use std::borrow::Cow;
@@ -13,27 +12,29 @@ use std::borrow::Cow;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MethodMatch {
     Get,
+    #[cfg(feature = "user")]
+    GetExact,
     Post,
     #[cfg(feature = "admin")]
     Put,
     Patch,
     Delete,
-    GetOrPost,
     #[cfg(feature = "user")]
-    User(super::user::UserRouteMethod),
+    GetOrPost,
 }
 
 impl MethodMatch {
-    fn matches(self, method: &Method) -> bool {
+    pub(super) fn matches(self, method: &Method) -> bool {
         match self {
-            #[cfg(feature = "user")]
-            Self::User(expected) => super::user::UserRouteMethod::from_http(method) == expected,
             Self::Get => *method == Method::GET || *method == Method::HEAD,
+            #[cfg(feature = "user")]
+            Self::GetExact => *method == Method::GET,
             Self::Post => *method == Method::POST,
             #[cfg(feature = "admin")]
             Self::Put => *method == Method::PUT,
             Self::Patch => *method == Method::PATCH,
             Self::Delete => *method == Method::DELETE,
+            #[cfg(feature = "user")]
             Self::GetOrPost => {
                 *method == Method::GET || *method == Method::HEAD || *method == Method::POST
             }
@@ -50,7 +51,7 @@ pub(super) enum PathMatch {
 }
 
 impl PathMatch {
-    fn matches(self, path: &str) -> bool {
+    pub(super) fn matches(self, path: &str) -> bool {
         match self {
             Self::Exact(exact) => path == exact,
             Self::Prefix(prefix) => path.starts_with(prefix),
@@ -133,37 +134,24 @@ pub(super) const fn rule(method: MethodMatch, path: PathMatch, policy: PolicyChe
 }
 
 pub(super) const fn get(path: &'static str, action: &'static str) -> RouteRule {
-    exact_r(MethodMatch::Get, path, action, ResourceBinding::Wildcard)
-}
-
-pub(super) const fn post(path: &'static str, action: &'static str) -> RouteRule {
-    exact_r(MethodMatch::Post, path, action, ResourceBinding::Wildcard)
-}
-
-#[cfg(feature = "admin")]
-pub(super) const fn put(path: &'static str, action: &'static str) -> RouteRule {
-    exact_r(MethodMatch::Put, path, action, ResourceBinding::Wildcard)
-}
-
-pub(super) const fn get_post(path: &'static str, action: &'static str) -> RouteRule {
-    exact_r(
-        MethodMatch::GetOrPost,
-        path,
-        action,
-        ResourceBinding::Wildcard,
+    rule(
+        MethodMatch::Get,
+        PathMatch::Exact(path),
+        PolicyCheck::Require {
+            action,
+            resource: ResourceBinding::Wildcard,
+        },
     )
 }
 
-pub(super) const fn exact_r(
-    method: MethodMatch,
-    path: &'static str,
-    action: &'static str,
-    resource: ResourceBinding,
-) -> RouteRule {
+pub(super) const fn post(path: &'static str, action: &'static str) -> RouteRule {
     rule(
-        method,
+        MethodMatch::Post,
         PathMatch::Exact(path),
-        PolicyCheck::Require { action, resource },
+        PolicyCheck::Require {
+            action,
+            resource: ResourceBinding::Wildcard,
+        },
     )
 }
 
@@ -178,94 +166,19 @@ pub(super) const fn pfx(method: MethodMatch, p: &'static str, action: &'static s
     )
 }
 
-pub(super) const fn psfx(
-    method: MethodMatch,
-    p: &'static str,
-    s: &'static str,
-    action: &'static str,
-    resource: ResourceBinding,
-) -> RouteRule {
-    rule(
-        method,
-        PathMatch::PrefixSuffix(p, s),
-        PolicyCheck::Require { action, resource },
-    )
-}
-
-#[cfg(feature = "user")]
-const KV_ROUTES: &[RouteRule] = &[
-    rule(
-        MethodMatch::Post,
-        PathMatch::Exact("/console/api/user/kv/containers"),
-        PolicyCheck::Authenticated,
-    ),
-    rule(
-        MethodMatch::Post,
-        PathMatch::Exact("/console/api/user/kv/collections"),
-        PolicyCheck::Authenticated,
-    ),
-    rule(
-        MethodMatch::Post,
-        PathMatch::Exact("/console/api/user/kv/page"),
-        PolicyCheck::Authenticated,
-    ),
-    rule(
-        MethodMatch::Post,
-        PathMatch::Exact("/console/api/user/kv/item"),
-        PolicyCheck::Authenticated,
-    ),
-];
-
-#[cfg(all(test, feature = "user"))]
-#[test]
-fn kv_routes_are_exact_authenticated_posts() {
-    for rule in KV_ROUTES {
-        let PathMatch::Exact(path) = rule.path else {
-            panic!("expected exact path")
-        };
-        assert_eq!(
-            resolve_route_requirement(&Method::POST, path, ""),
-            Some(ResolvedRequirement::Authenticated)
-        );
-        for method in [Method::GET, Method::HEAD, Method::PUT, Method::DELETE] {
-            assert_eq!(resolve_route_requirement(&method, path, ""), None);
-        }
-        assert_eq!(
-            resolve_route_requirement(&Method::POST, &format!("{path}/extra"), ""),
-            None
-        );
-    }
-}
-
-/// Requirement tables compiled into this build: shared session routes plus each enabled surface.
-pub(super) const ROUTE_TABLES: &[&[RouteRule]] = &[
-    SESSION_ROUTES,
-    #[cfg(feature = "user")]
-    USER_ROUTES,
-    #[cfg(feature = "user")]
-    KV_ROUTES,
-    #[cfg(feature = "user")]
-    STACK_ROUTES,
-    #[cfg(feature = "admin")]
-    ADMIN_ROUTES,
-];
-
-pub(super) fn resolve_route_requirement(
+pub(super) fn resolve_in_rules(
+    rules: &[RouteRule],
     method: &Method,
     path: &str,
     query: &str,
 ) -> Option<ResolvedRequirement> {
-    for table in ROUTE_TABLES {
-        for rule in *table {
-            if rule.method.matches(method) && rule.path.matches(path) {
-                return Some(resolve_policy(rule.policy, rule.path, path, query));
-            }
-        }
-    }
-    None
+    rules.iter().find_map(|rule| {
+        (rule.method.matches(method) && rule.path.matches(path))
+            .then(|| resolve_policy(rule.policy, rule.path, path, query))
+    })
 }
 
-fn resolve_policy(
+pub(super) fn resolve_policy(
     policy: PolicyCheck,
     matcher: PathMatch,
     path: &str,
@@ -356,7 +269,7 @@ fn bind_resource(
     }
 }
 
-fn extract_middle(matcher: PathMatch, path: &str) -> Option<&str> {
+pub(super) fn extract_middle(matcher: PathMatch, path: &str) -> Option<&str> {
     match matcher {
         PathMatch::PrefixSuffix(prefix, suffix) => path
             .strip_prefix(prefix)?

@@ -1,6 +1,6 @@
 //! Argument parsing and policy ID validation for `gamja rag ...`.
 
-use crate::{ArgCursor, output::OutputFormat, text};
+use crate::{ArgCursor, extract_subcommand, output::OutputFormat, text};
 use contracts::{
     auto_rag::{
         CreateAutoRagPolicyReq, DEFAULT_CHUNK_TOKENS, DEFAULT_MAX_BYTES, DEFAULT_OVERLAP,
@@ -54,36 +54,10 @@ pub(super) fn parse_args(
     args: &[OsString],
     format: OutputFormat,
 ) -> Result<Option<ParsedRagCommand>> {
-    let mut sub_os: Option<&OsString> = None;
-    let mut rest: Vec<OsString> = Vec::with_capacity(args.len());
-    let mut top_json = false;
-    for arg in args {
-        let s = text(arg)?;
-        if sub_os.is_none() && (s == "--help" || s == "-h" || s == "help") {
-            println!("{RAG_USAGE}");
-            return Ok(None);
-        }
-        if sub_os.is_none() && s == "--json" {
-            top_json = true;
-            continue;
-        }
-        if sub_os.is_none() && !s.starts_with('-') {
-            sub_os = Some(arg);
-        } else {
-            rest.push(arg.clone());
-        }
-    }
-    let Some(sub) = sub_os else {
-        println!("{RAG_USAGE}");
+    let Some((sub_str, rest, effective_fmt)) = extract_subcommand(args, RAG_USAGE, format)? else {
         return Ok(None);
     };
-    let sub_str = text(sub)?;
-    if rest.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{RAG_USAGE}");
-        return Ok(None);
-    }
-    let effective_fmt = if top_json { OutputFormat::Json } else { format };
-    let cmd = match sub_str {
+    let cmd = match sub_str.as_str() {
         "provider" => parse_provider(&rest, effective_fmt)?,
         "create" => parse_create(&rest, effective_fmt)?,
         "list" => parse_list(&rest, effective_fmt)?,

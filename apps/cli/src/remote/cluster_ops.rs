@@ -21,7 +21,7 @@ const REPL_FORCE_RECOVER_USAGE: &str = "usage: gamja repl force-recover --group 
 const GC_USAGE: &str = "usage: gamja gc <node-id> [--dry-run] [--timeout-ms <ms>]";
 const DEFAULT_STEP_DOWN_TIMEOUT_MS: u64 = 10_000;
 
-pub(super) fn cmd_node(
+pub(crate) fn cmd_node(
     conn: &ConnectionFlags,
     args: &[OsString],
     format: OutputFormat,
@@ -46,7 +46,7 @@ pub(super) fn cmd_node(
     }
 }
 
-pub(super) fn cmd_repl(
+pub(crate) fn cmd_repl(
     conn: &ConnectionFlags,
     args: &[OsString],
     format: OutputFormat,
@@ -64,7 +64,7 @@ pub(super) fn cmd_repl(
     }
 }
 
-pub(super) fn cmd_gc(
+pub(crate) fn cmd_gc(
     conn: &ConnectionFlags,
     args: &[OsString],
     format: OutputFormat,
