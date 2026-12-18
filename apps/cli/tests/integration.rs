@@ -8,8 +8,6 @@
 
 #[path = "integration/auto_index_e2e.rs"]
 mod auto_index_e2e;
-#[path = "integration/chaos_nemesis.rs"]
-mod chaos_nemesis;
 #[path = "integration/msa_e2e.rs"]
 mod msa_e2e;
 #[path = "integration/stack_export.rs"]

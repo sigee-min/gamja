@@ -11,8 +11,6 @@ use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, KeyScalar, TableId, TableKey,
     TransactWriteAction, UpdateExpr,
 };
-#[cfg(test)]
-pub(crate) use leases::bucket;
 pub(crate) use leases::{charge, drain, recover, settle, tracked};
 use std::{
     collections::BTreeMap,

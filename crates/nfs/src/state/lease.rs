@@ -231,11 +231,6 @@ impl State {
         self.next_expiry.is_none_or(|deadline| now >= deadline)
     }
 
-    #[cfg(test)]
-    pub(crate) fn io_pin_count(&self) -> usize {
-        self.io_clients.values().map(|&count| count as usize).sum()
-    }
-
     pub(crate) fn pin_write_clients(
         &mut self,
         ids: impl Iterator<Item = StateId>,

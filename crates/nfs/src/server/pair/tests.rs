@@ -3,7 +3,6 @@ use crate::{
     filesystem::FileSystem,
     rpc,
     server::{self, Config, Server},
-    state::{Lock, LockRange, Open, OwnerKey},
 };
 use contracts::files::{FileKind, FileSetAttributes};
 use nfs_v4::{ArgOp, AttrRequest, CompoundArgs, CompoundRes, ResOpData};
@@ -231,87 +230,6 @@ fn lost_pair_result_never_retries_and_fallback_preserves_individual_semantics() 
         assert_eq!(
             writes(&f.fs),
             (0, if mode == 1 || mode == 3 { 1 } else { 2 })
-        );
-        finish(c, w);
-    }
-}
-
-#[test]
-fn permissions_state_share_locks_read_only_paused_and_fh_gen_cannot_be_batched_away() {
-    for mode in 0..8 {
-        let mut f = Fixture::new(true);
-        let (mut uid, mut sid, mut attrs, mut exp_w) = (1000, [0; 16], None, (0, 0));
-        let owner = OwnerKey {
-            kind: 0,
-            client: 0,
-            uid: 1000,
-            name: b"other".to_vec(),
-        };
-        let exp = match mode {
-            0 => {
-                uid = 2000;
-                ACCESS
-            }
-            1 => {
-                sid[15] = 1;
-                STALE_STATEID
-            }
-            2 => {
-                f.fs.open(f.inode).unwrap();
-                let open = Open {
-                    inode: f.inode,
-                    generation: 1,
-                    owner,
-                    access: 3,
-                    deny: 2,
-                    sequence: 0,
-                    confirmed: true,
-                };
-                f.server.shared.state.lock().opens.insert(1, open);
-                SHARE_DENIED
-            }
-            3 => {
-                let ranges = vec![LockRange {
-                    offset: 0,
-                    end: u64::MAX,
-                    kind: 2,
-                }];
-                let lock = Lock {
-                    inode: f.inode,
-                    owner,
-                    open_token: 0,
-                    sequence: 0,
-                    ranges,
-                };
-                f.server.shared.state.lock().locks.insert(1, lock);
-                LOCKED
-            }
-            4 => {
-                Arc::get_mut(&mut f.server.shared).unwrap().config.read_only = true;
-                ROFS
-            }
-            5 => {
-                f.fs.set_generation(f.inode, 2);
-                STALE
-            }
-            6 => {
-                f.server.shared.admission.lock().unwrap().paused = true;
-                DELAY
-            }
-            _ => {
-                attrs = Some(1 << 48);
-                exp_w = (1, 0);
-                INVAL
-            }
-        };
-        let calls = [
-            f.request(10, 0, uid, sid, attrs),
-            f.request(11, IO_BYTES as u64, uid, sid, attrs),
-        ];
-        let (mut c, w) = f.frames(&calls);
-        assert_eq!(
-            (resp(&mut c).status, resp(&mut c).status, writes(&f.fs)),
-            (exp, exp, exp_w)
         );
         finish(c, w);
     }

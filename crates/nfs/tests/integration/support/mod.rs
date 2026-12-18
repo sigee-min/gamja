@@ -3,9 +3,8 @@
 use contracts::{
     files::{DirPage, FileAttributes, FileKind, FileSetAttributes, FilesPort, WriteGroupError},
     table::{
-        AttributeValue, MAX_QUERY_LIMIT, PlatformTableClient, PutItemReq, PutItemResp,
-        ReturnValues, ScanReq, TablePort, TableScanPort, TransactWriteReq, TransactWriteResp,
-        platform_specs::nfs_leases_spec,
+        PlatformTableClient, PutItemReq, PutItemResp, TablePort, TransactWriteReq,
+        TransactWriteResp,
     },
     test_support::MemTable,
 };
@@ -41,67 +40,6 @@ pub struct MemoryTableStore {
 impl MemoryTableStore {
     pub fn client(self: &Arc<Self>) -> PlatformTableClient {
         PlatformTableClient::from_unified(Arc::clone(self))
-    }
-
-    pub fn is_empty(self: &Arc<Self>) -> bool {
-        let Ok(tid) = self.client().resolve_readonly(&nfs_leases_spec().name) else {
-            return true;
-        };
-        let Some(tid) = tid else {
-            return true;
-        };
-        self.inner
-            .scan(&ScanReq {
-                table_id: tid,
-                index_name: None,
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                limit: MAX_QUERY_LIMIT,
-                segment: 0,
-                total_segments: 1,
-                exclusive_start_key: None,
-            })
-            .map(|r| r.items.is_empty())
-            .unwrap_or(true)
-    }
-
-    pub fn corrupt_handoff(self: &Arc<Self>) {
-        let tid = self.client().ensure_table(&nfs_leases_spec()).unwrap();
-        let scan = self
-            .inner
-            .scan(&ScanReq {
-                table_id: tid,
-                index_name: None,
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                limit: MAX_QUERY_LIMIT,
-                segment: 0,
-                total_segments: 1,
-                exclusive_start_key: None,
-            })
-            .unwrap();
-        for mut item in scan.items {
-            if matches!(
-                item.get("record_key"),
-                Some(AttributeValue::S(k)) if k.starts_with("handoff/") && !k.contains("/part/")
-            ) {
-                if let Some(AttributeValue::B(val)) = item.get_mut("val") {
-                    *val.last_mut().unwrap() ^= 1;
-                }
-                self.inner
-                    .put_item(&PutItemReq {
-                        table_id: tid,
-                        item,
-                        condition: None,
-                        return_values: ReturnValues::None,
-                    })
-                    .unwrap();
-            }
-        }
     }
 }
 
@@ -377,9 +315,6 @@ impl RealNfsFs {
             .get(&inode)
             .copied()
             .unwrap_or(0)
-    }
-    pub fn exists(&self, inode: u64) -> bool {
-        self.inner.getattr(inode).is_ok()
     }
     #[allow(dead_code)]
     pub fn export_id_raw(&self) -> [u8; 16] {
