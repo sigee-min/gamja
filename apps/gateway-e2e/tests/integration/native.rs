@@ -664,6 +664,30 @@ async fn whole_object_upload_part_copy_uses_zero_copy_clone_without_reading_payl
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_multipart_reopen() {
+    let gz = gzip_payload();
+
+    let gh = [("content-encoding", "gzip")];
+    let dir = tempfile::tempdir().unwrap();
+    let (img, tr) = (dir.path().join("pool.img"), dir.path().join("temporary"));
+    let pool = pool::Pool::create_image(&img, 32 << 20, volume::Limits::default()).unwrap();
+    let srv = start_native(&pool, &tr).await;
+    let id = srv.init_mpu("mp-gz", &gh).await;
+    let etag = srv.part("mp-gz", &id, 1, &gz, &[]).await.etag();
+    srv.stop().await;
+    drop(pool);
+    if tr.exists() {
+        std::fs::remove_dir_all(&tr).unwrap();
+    }
+    let pool = pool::Pool::open(&[img], volume::Limits::default()).unwrap();
+    let srv = start_native(&pool, &tr).await;
+    let xml = complete_xml(&[(1, &etag, None)]);
+    assert_eq!(srv.done_mpu("mp-gz", &id, &xml, &[]).await.status, 200);
+    assert_enc(&srv, "mp-gz", Some("gzip"), &gz).await;
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multipart_renewal() {
     use s3::test_support::http::credentials::*;
     let tok = [(contracts::headers::amz::SECURITY_TOKEN, TOKEN)];

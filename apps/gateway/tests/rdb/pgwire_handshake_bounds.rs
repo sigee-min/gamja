@@ -2,19 +2,22 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::common::*;
-use contracts::rdb::{RdbErrorCode, RdbPort};
+use contracts::rdb::{RdbErrorCode, RdbPort, RdbSessionContext};
 use gamja_gateway::rdb::{
     PgTlsMode,
     auth::RdsIamVerifier,
     pgwire::{
         MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES, PgWireLimits, PgWireServer,
-        PreAuthMemoryBudget,
+        PreAuthMemoryBudget, STARTUP_PARAM_ENTRY_OVERHEAD_BYTES,
+        STARTUP_PARAM_MAP_BASE_OVERHEAD_BYTES,
         codec::{
             PG_CANCEL_REQUEST, PG_PROTOCOL_V3, PG_SSL_REQUEST, StartupPacket,
             read_auth_password_message, read_startup_packet,
         },
         serve_pgwire,
         session::{PgConnContext, run_session},
+        sql_util::apply_startup_params,
+        startup_param_entry_bytes, startup_param_map_bytes,
     },
 };
 use gateway_kit::http::ClusterTlsSlot;
@@ -312,6 +315,312 @@ async fn valid_cancel_request_and_plaintext_ssl_refusal_work_cleanly() {
     assert_eq!(budget.used(), 0);
     let _ = stop_tx.send(true);
     handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn preauth_leases_account_coexisting_copies_and_persist_while_auth_is_paused() {
+    let padding = "x".repeat(4000);
+    let raw_startup =
+        encode_startup_packet(&[("user", "scram_user"), ("application_name", &padding)]);
+    let raw_body_len = raw_startup.len() - 8;
+
+    // 1. Startup parsing accounts for coexisting raw body + owned parameter copies.
+    let tight_budget = Arc::new(PreAuthMemoryBudget::new(raw_body_len + 128));
+    {
+        let (mut client, mut server) = duplex(16 * 1024);
+        client.write_all(&raw_startup).await.unwrap();
+        let err = read_startup_packet(&mut server, &tight_budget)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("budget"), "unexpected error: {err:?}");
+        assert_eq!(tight_budget.used(), 0);
+    }
+
+    // 2. Password reader keeps its lease attached to the returned PreAuthBytes until drop.
+    let pw_budget = Arc::new(PreAuthMemoryBudget::new(8 * 1024));
+    {
+        let (mut client, mut server) = duplex(8 * 1024);
+        let pw_payload = format!("{}\0", "p".repeat(1024));
+        write_frontend_frame(&mut client, b'p', pw_payload.as_bytes()).await;
+        let auth_bytes = read_auth_password_message(&mut server, &pw_budget, "PasswordMessage")
+            .await
+            .unwrap();
+        assert_eq!(auth_bytes.len(), pw_payload.len());
+        assert_eq!(auth_bytes.reserved_bytes(), pw_payload.len());
+        assert_eq!(pw_budget.used(), pw_payload.len());
+        drop(auth_bytes);
+        assert_eq!(pw_budget.used(), 0);
+    }
+
+    // 3. Concurrent server regression: budget stays reserved while auth is paused after startup parsing.
+    let app_pad = "a".repeat(8000);
+    let conn_startup = encode_startup_packet(&[
+        ("user", "scram_user"),
+        ("database", "postgres"),
+        ("application_name", &app_pad),
+    ]);
+    let conn_body_len = conn_startup.len() - 8;
+    let conn_param_bytes = startup_param_map_bytes([
+        ("user".len(), "scram_user".len()),
+        ("database".len(), "postgres".len()),
+        ("application_name".len(), app_pad.len()),
+    ]);
+    // Exact peak for c1 live params + c2 raw body + c2 parsed params, so c3 exceeds the budget.
+    let shared_budget = Arc::new(PreAuthMemoryBudget::new(
+        conn_param_bytes * 2 + conn_body_len,
+    ));
+    let (addr, stop_tx, handle) =
+        start_test_server(4, Duration::from_secs(5), None, Arc::clone(&shared_budget)).await;
+
+    let mut c1 = TcpStream::connect(addr).await.unwrap();
+    c1.write_all(&conn_startup).await.unwrap();
+    let (tag1, body1) = read_backend_frame(&mut c1).await;
+    assert_eq!(tag1, b'R');
+    assert_eq!(i32::from_be_bytes(body1[0..4].try_into().unwrap()), 10);
+    assert_eq!(shared_budget.used(), conn_param_bytes);
+
+    let mut c2 = TcpStream::connect(addr).await.unwrap();
+    c2.write_all(&conn_startup).await.unwrap();
+    let (tag2, body2) = read_backend_frame(&mut c2).await;
+    assert_eq!(tag2, b'R');
+    assert_eq!(i32::from_be_bytes(body2[0..4].try_into().unwrap()), 10);
+    assert_eq!(shared_budget.used(), conn_param_bytes * 2);
+
+    // A 3rd concurrent connection exceeds the shared budget while c1 and c2 are paused in auth.
+    let mut c3 = TcpStream::connect(addr).await.unwrap();
+    c3.write_all(&conn_startup).await.unwrap();
+    assert_peer_closed(&mut c3, Duration::from_secs(2)).await;
+    assert_eq!(shared_budget.used(), conn_param_bytes * 2);
+
+    // Completing authentication on c1 transitions it to the authenticated session and releases its lease.
+    finish_scram_after_auth_sasl(&mut c1, "scram_user", "test-secret").await;
+    timeout(Duration::from_secs(1), async {
+        while shared_budget.used() != conn_param_bytes {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("completing auth on c1 must release only c1's startup lease");
+    assert_eq!(shared_budget.used(), conn_param_bytes);
+
+    // Closing c2 while paused in auth releases the remaining lease.
+    drop(c2);
+    timeout(Duration::from_secs(1), async {
+        while shared_budget.used() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("closing paused c2 must return shared budget to 0");
+    drop(c1);
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap().unwrap();
+    assert_eq!(shared_budget.used(), 0);
+}
+
+#[tokio::test]
+async fn startup_param_map_overhead_bounds_many_short_parameters_and_duplicates() {
+    let owned_pairs: Vec<(String, String)> = (0..256)
+        .map(|i| (format!("k{i:03}"), "v".to_owned()))
+        .collect();
+    let pair_refs: Vec<(&str, &str)> = owned_pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let raw_startup = encode_startup_packet(&pair_refs);
+    let raw_body_len = raw_startup.len() - 8;
+    let raw_string_bytes: usize = owned_pairs.iter().map(|(k, v)| k.len() + v.len()).sum();
+    let expected_map_bytes =
+        startup_param_map_bytes(owned_pairs.iter().map(|(k, v)| (k.len(), v.len())));
+    assert!(
+        expected_map_bytes
+            >= raw_string_bytes
+                + STARTUP_PARAM_MAP_BASE_OVERHEAD_BYTES
+                + owned_pairs.len() * STARTUP_PARAM_ENTRY_OVERHEAD_BYTES,
+        "map accounting must include base leaf + per-entry node/String overhead"
+    );
+
+    // Budget sized only for raw body + string bytes (ignoring BTreeMap/String overhead) must fail closed.
+    let string_only_budget = Arc::new(PreAuthMemoryBudget::new(
+        raw_body_len + raw_string_bytes * 2,
+    ));
+    {
+        let (mut client, mut server) = duplex(16 * 1024);
+        client.write_all(&raw_startup).await.unwrap();
+        let err = read_startup_packet(&mut server, &string_only_budget)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("budget"), "unexpected error: {err:?}");
+        assert_eq!(string_only_budget.used(), 0);
+    }
+
+    // Budget sized for raw body + full map overhead succeeds and accounts exact live storage until drop.
+    let sufficient_budget = Arc::new(PreAuthMemoryBudget::new(raw_body_len + expected_map_bytes));
+    {
+        let (mut client, mut server) = duplex(16 * 1024);
+        client.write_all(&raw_startup).await.unwrap();
+        let pkt = read_startup_packet(&mut server, &sufficient_budget)
+            .await
+            .unwrap();
+        match pkt {
+            StartupPacket::Startup { params, lease } => {
+                assert_eq!(params.len(), owned_pairs.len());
+                assert_eq!(lease.reserved(), expected_map_bytes);
+                assert_eq!(sufficient_budget.used(), expected_map_bytes);
+            }
+            other => panic!("expected Startup, got {other:?}"),
+        }
+        assert_eq!(sufficient_budget.used(), 0);
+    }
+
+    // Duplicate short keys release the replaced entry's map overhead and old string capacity.
+    let dup_startup =
+        encode_startup_packet(&[("user", "alice"), ("k", "1"), ("k", "22"), ("k", "333")]);
+    let dup_budget = Arc::new(PreAuthMemoryBudget::new(16 * 1024));
+    {
+        let (mut client, mut server) = duplex(1024);
+        client.write_all(&dup_startup).await.unwrap();
+        let pkt = read_startup_packet(&mut server, &dup_budget).await.unwrap();
+        let expected_unique_bytes =
+            startup_param_map_bytes([("user".len(), "alice".len()), ("k".len(), "333".len())]);
+        match pkt {
+            StartupPacket::Startup { params, lease } => {
+                assert_eq!(params.len(), 2);
+                assert_eq!(params.get("k").map(String::as_str), Some("333"));
+                assert_eq!(lease.reserved(), expected_unique_bytes);
+                assert_eq!(dup_budget.used(), expected_unique_bytes);
+            }
+            other => panic!("expected Startup, got {other:?}"),
+        }
+        assert_eq!(dup_budget.used(), 0);
+    }
+}
+
+#[tokio::test]
+async fn sparse_startup_param_map_and_session_conversion_accounting() {
+    // 1. Empty StartupMessage allocates no BTreeMap leaf node and reserves 0 bytes.
+    let empty_startup = encode_startup_packet(&[]);
+    let empty_budget = Arc::new(PreAuthMemoryBudget::new(empty_startup.len()));
+    {
+        let (mut client, mut server) = duplex(128);
+        client.write_all(&empty_startup).await.unwrap();
+        match read_startup_packet(&mut server, &empty_budget)
+            .await
+            .unwrap()
+        {
+            StartupPacket::Startup { params, lease } => {
+                assert!(params.is_empty());
+                assert_eq!(lease.reserved(), 0);
+                assert_eq!(empty_budget.used(), 0);
+            }
+            other => panic!("expected Startup, got {other:?}"),
+        }
+    }
+
+    // 2. A 1-parameter sparse BTreeMap still allocates a full 11-slot LeafNode on first insert.
+    let sparse_startup = encode_startup_packet(&[("user", "a")]);
+    let sparse_body_len = sparse_startup.len() - 8;
+    let entry_only = startup_param_entry_bytes("user".len(), "a".len());
+    let expected_sparse = startup_param_map_bytes([("user".len(), "a".len())]);
+    assert!(
+        expected_sparse >= 11 * std::mem::size_of::<(String, String)>(),
+        "1-entry BTreeMap accounting must cover a full 11-slot LeafNode"
+    );
+    assert_eq!(
+        expected_sparse,
+        STARTUP_PARAM_MAP_BASE_OVERHEAD_BYTES + entry_only
+    );
+
+    // Budget missing the base 11-slot LeafNode allocation must fail closed.
+    let under_budget = Arc::new(PreAuthMemoryBudget::new(sparse_body_len + entry_only));
+    {
+        let (mut client, mut server) = duplex(128);
+        client.write_all(&sparse_startup).await.unwrap();
+        let err = read_startup_packet(&mut server, &under_budget)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("budget"), "unexpected error: {err:?}");
+        assert_eq!(under_budget.used(), 0);
+    }
+
+    // Exact budget including full LeafNode overhead succeeds and releases cleanly on drop.
+    let exact_sparse_budget = Arc::new(PreAuthMemoryBudget::new(sparse_body_len + expected_sparse));
+    {
+        let (mut client, mut server) = duplex(128);
+        client.write_all(&sparse_startup).await.unwrap();
+        match read_startup_packet(&mut server, &exact_sparse_budget)
+            .await
+            .unwrap()
+        {
+            StartupPacket::Startup { params, lease } => {
+                assert_eq!(params.len(), 1);
+                assert_eq!(lease.reserved(), expected_sparse);
+                assert_eq!(exact_sparse_budget.used(), expected_sparse);
+            }
+            other => panic!("expected Startup, got {other:?}"),
+        }
+        assert_eq!(exact_sparse_budget.used(), 0);
+    }
+
+    // 3. Session conversion moves the parsed BTreeMap in-place with zero overlapping map storage.
+    let mut pairs: Vec<(String, String)> = vec![
+        ("user".to_owned(), "alice".to_owned()),
+        ("database".to_owned(), "mydb".to_owned()),
+        ("branch".to_owned(), "main".to_owned()),
+        ("as_of".to_owned(), "42".to_owned()),
+        (
+            "options".to_owned(),
+            "-c branch=pr_9 -c work_mem=4MB".to_owned(),
+        ),
+        ("application_name".to_owned(), "pg_client".to_owned()),
+    ];
+    for i in 0..32 {
+        pairs.push((format!("k{i:02}"), format!("val_{i:02}")));
+    }
+    let pair_refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let raw_conv = encode_startup_packet(&pair_refs);
+    let conv_budget = Arc::new(PreAuthMemoryBudget::new(64 * 1024));
+    let (mut client, mut server) = duplex(4096);
+    client.write_all(&raw_conv).await.unwrap();
+    let (params, lease) = match read_startup_packet(&mut server, &conv_budget)
+        .await
+        .unwrap()
+    {
+        StartupPacket::Startup { params, lease } => (params, lease),
+        other => panic!("expected Startup, got {other:?}"),
+    };
+    let expected_conv_bytes =
+        startup_param_map_bytes(pairs.iter().map(|(k, v)| (k.len(), v.len())));
+    assert_eq!(lease.reserved(), expected_conv_bytes);
+
+    // Record the exact in-node String slot address inside the BTreeMap LeafNode and its heap buffer.
+    let pre_slot_ptr: *const String = params.get("application_name").unwrap();
+    let pre_buf_ptr: *const u8 = params.get("application_name").unwrap().as_ptr();
+
+    let mut sess_ctx = RdbSessionContext::default();
+    apply_startup_params(params, &mut sess_ctx);
+
+    let post_slot_ptr: *const String = sess_ctx.params.get("application_name").unwrap();
+    let post_buf_ptr: *const u8 = sess_ctx.params.get("application_name").unwrap().as_ptr();
+    assert_eq!(
+        post_slot_ptr, pre_slot_ptr,
+        "apply_startup_params must move BTreeMap in-place without allocating a second map"
+    );
+    assert_eq!(post_buf_ptr, pre_buf_ptr);
+    assert_eq!(sess_ctx.user, "alice");
+    assert_eq!(sess_ctx.database, "mydb");
+    assert_eq!(sess_ctx.branch.as_deref(), Some("pr_9"));
+    assert_eq!(
+        sess_ctx.params.get("work_mem").map(String::as_str),
+        Some("4MB")
+    );
+    assert_eq!(conv_budget.used(), expected_conv_bytes);
+    drop(lease);
+    assert_eq!(conv_budget.used(), 0);
 }
 
 struct FlushAtDeadlineStream<S> {

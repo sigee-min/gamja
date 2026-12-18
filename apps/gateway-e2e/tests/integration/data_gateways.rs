@@ -1690,6 +1690,54 @@ async fn lost_reply(
     Ok(node.clone())
 }
 
+#[test]
+fn concurrent_volume_decisions_use_their_own_clock() -> TestResult {
+    use volume::{
+        DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Limits, Store, StoreRuntimeProfile, device::Group,
+    };
+    let dir = tempfile::tempdir()?;
+    let open = |name: &str, clock: Arc<FixtureTime>| {
+        let limits = Limits::default();
+        let profile = StoreRuntimeProfile {
+            decision_clock: clock,
+            ..StoreRuntimeProfile::from_limits(&limits)
+        };
+        Store::new_with_profile(
+            Group::create_image(dir.path().join(name), 16 << 20)?,
+            limits,
+            &profile,
+        )
+    };
+    let early = Arc::new(FixtureTime::new(99));
+    let expired = Arc::new(FixtureTime::new(100));
+    let a = open("early", early.clone())?;
+    let b = open("expired", expired.clone())?;
+    let commit = |store: &Store, id| {
+        store.commit_kv_ops_before(
+            1,
+            model::KvCommitDeadline {
+                before_ms: 100,
+                operation: model::OperationId(id),
+            },
+            &[],
+            &[KvOp::Put(b"key", b"value")],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+    };
+    std::thread::scope(|scope| -> model::Result<()> {
+        let other = scope.spawn(|| commit(&b, 1));
+        assert!(commit(&a, 1)?);
+        assert!(!other.join().unwrap()?);
+        Ok(())
+    })?;
+    expired.0.store(101, SeqCst);
+    assert!(!commit(&b, 2)?);
+    assert!(b.get(b"key")?.is_none());
+    assert_eq!(a.get(b"key")?.unwrap().as_slice(), b"value");
+    assert_eq!(early.now_ms(), 99);
+    Ok(())
+}
+
 async fn adopted_lifecycle(
     api: &PublicClient,
     state: &StackRegistryClient,

@@ -32,6 +32,43 @@ async fn assert_chunked_code_request(
 }
 
 #[tokio::test]
+async fn s3_code_requires_caller_get_object_permission_before_any_bundle_write() {
+    // Execution role HAS s3:GetObject on allowed-bucket/*, but the caller does NOT.
+    let fixture = Fixture::start(PassRole::Lambda).await;
+    fixture.register_bucket_owner("allowed-bucket", "root");
+    fixture
+        .put_s3_plaintext(
+            "allowed-bucket",
+            "fn.zip",
+            zip_bytes(&[("index.js", "exports.handler = () => 'ok';")]),
+        )
+        .await;
+
+    let response = fixture
+        .request(
+            Method::POST,
+            FUNCTIONS,
+            Some(json!({
+                "FunctionName": "denied-s3",
+                "Runtime": "nodejs22.x",
+                "Handler": "index.handler",
+                "Role": ROLE,
+                "Code": { "S3Bucket": "allowed-bucket", "S3Key": "fn.zip" },
+            })),
+            &[],
+        )
+        .await;
+    assert_status(&response, StatusCode::FORBIDDEN);
+    assert_eq!(response.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
+    assert_eq!(
+        fixture.s3_get_count(),
+        0,
+        "denied caller must not trigger any S3 fetch"
+    );
+    fixture.assert_no_lambda_rows_or_blobs();
+}
+
+#[tokio::test]
 async fn s3_code_rejects_cross_namespace_bucket_access_even_with_wildcard_caller_policy() {
     // Caller is in namespace `team-a` with wildcard `s3:GetObject` on `*/*` and NO restrictive
     // namespace boundary, so policy evaluation alone would allow reading any bucket.
@@ -557,6 +594,113 @@ async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_per
     )
     .await;
     assert_eq!(fixture.s3_get_count(), 4);
+}
+
+#[tokio::test]
+async fn create_metadata_limits_guard_signed_s3_requests() {
+    let fixture =
+        Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::deploy-bucket/*"]).await;
+    fixture.register_bucket_owner("deploy-bucket", "root");
+    fixture
+        .put_s3_plaintext(
+            "deploy-bucket",
+            "fn.zip",
+            zip_bytes(&[("index.js", "exports.handler = () => true;")]),
+        )
+        .await;
+
+    for (count, bytes, status) in [
+        (51, 4096, StatusCode::BAD_REQUEST),
+        (4096, 4096, StatusCode::BAD_REQUEST),
+        (50, 4097, StatusCode::BAD_REQUEST),
+        (50, 4096, StatusCode::CREATED),
+    ] {
+        let tags: serde_json::Map<_, _> = (0..count)
+            .map(|i| (format!("tag{i}"), json!("ok")))
+            .collect();
+        let response = fixture
+            .request(
+                Method::POST,
+                FUNCTIONS,
+                Some(json!({
+                    "FunctionName": "s3-metadata",
+                    "Runtime": "nodejs22.x",
+                    "Handler": "index.handler",
+                    "Role": ROLE,
+                    "Code": {"S3Bucket":"deploy-bucket","S3Key":"fn.zip"},
+                    "Tags": tags,
+                    "Environment": {"Variables": {"AA": "x".repeat(bytes-2)}},
+                })),
+                &[],
+            )
+            .await;
+        assert_status(&response, status);
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(
+                response.headers[X_AMZN_ERROR_TYPE],
+                "InvalidParameterValueException"
+            );
+            assert_eq!(fixture.s3_get_count(), 0);
+            fixture.assert_no_lambda_rows_or_blobs();
+        } else {
+            assert_eq!(fixture.s3_get_count(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn signed_session_and_code_lookup_read_current_bucket_owner() {
+    use auth::sigv4::SigV4Request;
+    use gateway_kit::sigv4::{GatewaySigV4Authorizer, QuarantineMode, bucket_owner_namespace};
+
+    let fixture = Fixture::start(PassRole::Lambda).await;
+    let bucket = "deploy-bucket";
+    fixture.register_bucket_owner(bucket, "root");
+    let mut request = fixture.prepare(Method::GET, FUNCTIONS, None);
+    fixture.sign(&mut request, FUNCTIONS);
+    let verifier = GatewaySigV4Authorizer::new(
+        "us-east-1",
+        &["lambda"],
+        300,
+        Some(fixture.authority().clone()),
+    );
+    let session = verifier
+        .verify_session_at(
+            SigV4Request {
+                method: "GET",
+                path: FUNCTIONS,
+                query: "",
+                headers: &request.headers,
+                body: &request.body,
+            },
+            QuarantineMode::AlwaysBlock,
+            model::time::now_secs(),
+        )
+        .await
+        .unwrap();
+    let first = session.bucket_owner_namespace(bucket).await.unwrap();
+    assert_eq!(first.as_deref(), Some(session.namespace()));
+    assert_eq!(
+        bucket_owner_namespace(session.authz_store(), bucket)
+            .await
+            .unwrap(),
+        first
+    );
+    fixture.register_bucket_owner(bucket, "team-b");
+    assert_eq!(
+        bucket_owner_namespace(session.authz_store(), bucket)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("team-b")
+    );
+    assert!(session.bucket_owner_namespace("INVALID").await.is_err());
+    assert!(
+        bucket_owner_namespace(session.authz_store(), "INVALID")
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.s3_get_count(), 0);
 }
 
 #[tokio::test]

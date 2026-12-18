@@ -24,7 +24,7 @@ use gamja_gateway::sqs::{
     auth_sigv4::SigV4Verifier,
     gateway::router::{SqsGatewayApp, SqsGatewayLimits, serve_http},
 };
-use gateway_kit::{PlaneIsolation, PlaneIsolationLimits};
+use gateway_kit::{PlaneBudgetLimits, PlaneIsolation, PlaneIsolationLimits};
 use http::{Method, Request, StatusCode, header};
 use http_body_util::Full;
 use parking_lot::Mutex;
@@ -1215,10 +1215,103 @@ async fn make_shared_authorities() -> (
 }
 
 #[tokio::test]
-async fn live_cp_revocation_rejects_delete_queue_at_t0() {
+async fn live_cp_revocation_and_plane_rate_exhaustion() {
     let backend: Arc<dyn SqsPort> = Arc::new(RealSqsBackend::new());
     let doomed_url = seed_queue(backend.as_ref(), "doomed-q").await;
+    let rate_url = seed_queue(backend.as_ref(), "rate-orders").await;
+    let send_body =
+        serde_json::to_vec(&serde_json::json!({"QueueUrl": rate_url, "MessageBody": "hello"}))
+            .unwrap();
+
+    // 1. CP and DP rate exhaustion never starve the opposite plane.
     let (admin, gw_auth, cookie, csrf, ak, sk) = make_shared_authorities().await;
+    for (dp_rps, dp_burst, cp_rps, cp_burst, exhaust_dp) in
+        [(1, 1, 1_000, 1_000, true), (1_000, 1_000, 1, 1, false)]
+    {
+        let plane = PlaneIsolation::with_clock(
+            PlaneIsolationLimits {
+                preauth: PlaneBudgetLimits {
+                    max_concurrent: 4,
+                    rate_limit_rps: 1_000,
+                    burst: 1_000,
+                },
+                control: PlaneBudgetLimits {
+                    max_concurrent: 4,
+                    rate_limit_rps: cp_rps,
+                    burst: cp_burst,
+                },
+                data: PlaneBudgetLimits {
+                    max_concurrent: 4,
+                    rate_limit_rps: dp_rps,
+                    burst: dp_burst,
+                },
+                concurrency_retry_after_secs: 3,
+            },
+            Arc::new(FixedClock(1_000)),
+        )
+        .unwrap();
+        let app = make_sqs_app(
+            Arc::clone(&backend),
+            Arc::clone(&gw_auth),
+            Arc::clone(&plane),
+        );
+        let (ex_op, ex_body, opp_op, opp_body) = if exhaust_dp {
+            (
+                "SendMessage",
+                send_body.as_slice(),
+                "ListQueues",
+                &b"{}"[..],
+            )
+        } else {
+            (
+                "ListQueues",
+                &b"{}"[..],
+                "SendMessage",
+                send_body.as_slice(),
+            )
+        };
+        assert_eq!(
+            Arc::clone(&app)
+                .handle_http_body(signed_sqs_json_req(ex_op, ex_body, &ak, &sk))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let r2 = Arc::clone(&app)
+            .handle_http_body(signed_sqs_json_req(ex_op, ex_body, &ak, &sk))
+            .await;
+        assert!(
+            r2.status() == StatusCode::TOO_MANY_REQUESTS
+                && r2.headers().contains_key(header::RETRY_AFTER)
+        );
+        assert_eq!(
+            Arc::clone(&app)
+                .handle_http_body(signed_sqs_json_req(opp_op, opp_body, &ak, &sk))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let snap = plane.snapshot();
+        if exhaust_dp {
+            assert_eq!(
+                (
+                    snap.data.rejected_rate_limit_total,
+                    snap.control.admitted_total
+                ),
+                (1, 1)
+            );
+        } else {
+            assert_eq!(
+                (
+                    snap.control.rejected_rate_limit_total,
+                    snap.data.admitted_total
+                ),
+                (1, 1)
+            );
+        }
+    }
+
+    // 2. Live CP revocation rejects DeleteQueue immediately at t=0ms.
     let app = make_sqs_app(
         backend,
         gw_auth,
@@ -1240,6 +1333,14 @@ async fn live_cp_revocation_rejects_delete_queue_at_t0() {
         StatusCode::FORBIDDEN,
         "revoked key must fail DeleteQueue at t=0ms"
     );
+}
+
+struct FixedClock(u64);
+
+impl model::time::Clock for FixedClock {
+    fn now_ms(&self) -> u64 {
+        self.0
+    }
 }
 
 async fn resp_bytes(resp: http::Response<Full<Bytes>>) -> (StatusCode, Vec<u8>) {

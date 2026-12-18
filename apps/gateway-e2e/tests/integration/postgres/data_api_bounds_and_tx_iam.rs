@@ -835,8 +835,23 @@ async fn data_api_tx_ownership_secret_order_bounded_slots_and_deferred_cancellat
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
+    Box::pin(catalog_fixture(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn standard_drivers_reconcile_signed_catalog() {
-    use contracts::table::{PlatformTableClient, platform_specs::*};
+    Box::pin(catalog_fixture(true)).await;
+}
+
+async fn catalog_fixture(drivers: bool) {
+    use contracts::{
+        stack_rpc::{
+            Operation, Response, StackTarget,
+            mutation::{Action, Kind, MutationContext},
+        },
+        table::{PlatformTableClient, platform_specs::*},
+    };
     use gamja_gateway::rdb::data_api::secret::{RolePassword, RolePasswordRequest};
     use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
     const ADMIN: &str = "arn:gamja:secretsmanager:us-east-1:root:secret:admin";
@@ -851,6 +866,8 @@ async fn standard_drivers_reconcile_signed_catalog() {
 
     struct Vault {
         version: Arc<AtomicUsize>,
+        clock: Arc<CatalogClock>,
+        expire: std::sync::atomic::AtomicBool,
     }
     impl SecretResolver for Vault {
         fn resolve_db_secret<'a>(
@@ -860,6 +877,10 @@ async fn standard_drivers_reconcile_signed_catalog() {
         ) -> Pin<Box<dyn Future<Output = Result<ResolvedDbSecret, DataApiError>> + Send + 'a>>
         {
             assert_eq!(arn, ADMIN);
+            // The challenge carries the evidence issued before this lookup.
+            if self.expire.swap(false, Ordering::SeqCst) {
+                assert_eq!(self.clock.0.fetch_add(1, Ordering::SeqCst) % 1000, 999);
+            }
             Box::pin(async {
                 Ok(ResolvedDbSecret {
                     username: "postgres".into(),
@@ -899,6 +920,12 @@ async fn standard_drivers_reconcile_signed_catalog() {
     let clock = Arc::new(CatalogClock(AtomicU64::new(now_secs() * 1000 + 999)));
     let stack = LiveRdbStack::start_with_clock(None, 4, None, None, clock.clone()).await;
     let authority = stack.authority();
+    let (ak, sk) = mint_akia_key(
+        &authority,
+        "publisher",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#,
+    )
+    .await;
     authority.authorizer().record_security_sync();
     stack.sync_gw_authz();
     let mut pg = stack.connect_postgres_iam("postgres").await;
@@ -940,6 +967,8 @@ async fn standard_drivers_reconcile_signed_catalog() {
     };
     let vault = Arc::new(Vault {
         version: Arc::new(AtomicUsize::new(1)),
+        clock: clock.clone(),
+        expire: false.into(),
     });
     let app = RdsDataApiApp::new(
         Arc::new(NoopRdbPort),
@@ -952,7 +981,240 @@ async fn standard_drivers_reconcile_signed_catalog() {
             Duration::from_secs(10),
         ),
     );
-    stack_catalog_lifecycle(&stack, app, vault.version.clone()).await;
+    if drivers {
+        stack_catalog_lifecycle(&stack, app, vault.version.clone()).await;
+        stack.shutdown().await;
+        return;
+    }
+    let target = StackTarget::new("root", "shop", "main");
+    let Response::Lease(mut lease) =
+        transport::ext_rpc::stack::delegated_call::<stack::registry::Registry>(
+            &stack.id_pool,
+            &contracts::stack_rpc::Request {
+                target: target.clone(),
+                op: Operation::AcquireLease {
+                    intent: contracts::stack_rpc::LeaseIntent::Apply,
+                    holder: "publisher".into(),
+                    manager: "cli".into(),
+                    takeover: true,
+                    ttl_ms: 60000,
+                    destroy: false,
+                },
+            },
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("missing lease")
+    };
+    // This fixture owns the private registry endpoint. Bind its lease to the
+    // same signing principal the gateway will resolve for the HTTP request.
+    let session = authority.signing_session(&ak).await.unwrap().unwrap();
+    let principal = session.authz_principal().unwrap();
+    lease.token = contracts::stack_rpc::publication::Publication {
+        session: contracts::stack_rpc::publication::SigningSession::verified(&ak).unwrap(),
+        account: principal.namespace(),
+        arn: principal.arn(),
+        userid: principal.userid(),
+        region: "us-east-1",
+        target: &target,
+        destroy: false,
+    }
+    .issue(&lease, "fixture-ciphertext")
+    .unwrap();
+    let mut c = MutationContext {
+        target,
+        lease,
+        kind: Kind::RdbRole,
+        logical: "shop:app".into(),
+        name: "app".into(),
+        action: Action::Create,
+        expected_revision: None,
+        operation_id: "ab".repeat(32),
+        dependencies: [("cluster".into(), "default".into())].into(),
+        payload: [0; 32],
+    };
+    let send = async |mut c: MutationContext, plan: serde_json::Value, status: StatusCode| {
+        let body = json!({"adminSecretArn":ADMIN,"plan":plan});
+        let bytes = serde_json::to_vec(&body).unwrap();
+        c.payload = model::ChunkId::from_bytes(&bytes).0;
+        let encoded = c.encode(&bytes).unwrap();
+        let req = common::data_request(
+            "/Execute",
+            &bytes,
+            "127.0.0.1:8086",
+            &ak,
+            &sk,
+            &[(contracts::headers::STACK_MUTATION, encoded.as_str())],
+            clock.now_secs(),
+        )
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .body(Full::new(Bytes::from(bytes)))
+        .unwrap();
+        let response = app.clone().handle_http_body(req).await;
+        let code = response.status();
+        let out = read_json_body(response).await;
+        assert_no_catalog_secrets(out.to_string().as_bytes());
+        assert_eq!(code, status, "{out}");
+        out
+    };
+    let plan = |n| json!({"type":"role","login":true,"memberOf":{},"password":{"passwordSecretArn":ROLE,"versionId":format!("version-{n}")}});
+    let mut unsupported = c.clone();
+    unsupported.kind = Kind::RdbDatabase;
+    unsupported.logical = "shop".into();
+    unsupported.action = Action::Delete("db".into());
+    unsupported.expected_revision = Some(1);
+    send(
+        unsupported,
+        json!({"type":"database","extensions":[]}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    send(
+        c.clone(),
+        json!({"type":"role","login":true,"memberOf":{},"sql":"DROP DATABASE shop"}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let mut foreign = c.clone();
+    foreign.target.account = "foreign".into();
+    send(foreign, plan(1), StatusCode::FORBIDDEN).await;
+    let mut missing = plan(1);
+    missing["password"]["passwordSecretArn"] = json!(ADMIN);
+    send(c.clone(), missing, StatusCode::FORBIDDEN).await;
+    let mut member = plan(1);
+    member["memberOf"] = json!({"postgres":"forged"});
+    send(c.clone(), member, StatusCode::FORBIDDEN).await;
+    let created = send(c.clone(), plan(1), StatusCode::OK).await;
+    assert!(pg_app_login(&stack, "private-login-1").await);
+    let mut observe = c.clone();
+    observe.action = Action::Recover;
+    observe.operation_id = "cd".repeat(32);
+    let read = json!({"type":"observe","passwordSecretArn":ROLE});
+    let state = send(observe.clone(), read.clone(), StatusCode::OK).await;
+    assert_eq!(state["applied"]["versionId"], "version-1");
+    assert_eq!(state["currentVersionId"], "version-1");
+    // The same authorized read succeeds at deadline - 1 ms, but must
+    // fail when the agent receives the challenge at the exclusive deadline.
+    vault.expire.store(true, Ordering::SeqCst);
+    send(observe.clone(), read.clone(), StatusCode::FORBIDDEN).await;
+    assert_eq!(clock.now_ms() % 1000, 0);
+    vault.version.store(2, Ordering::SeqCst);
+    let state = send(observe.clone(), read.clone(), StatusCode::OK).await;
+    assert_eq!(state["applied"]["versionId"], "version-1");
+    assert_eq!(state["currentVersionId"], "version-2");
+    c.action = Action::Update(created["incarnation"].as_str().unwrap().into());
+    c.expected_revision = Some(1);
+    c.operation_id = "ef".repeat(32);
+    send(c.clone(), plan(1), StatusCode::BAD_REQUEST).await;
+    assert!(pg_app_login(&stack, "private-login-1").await);
+    send(c.clone(), plan(2), StatusCode::OK).await;
+    assert!(!pg_app_login(&stack, "private-login-1").await);
+    assert!(pg_app_login(&stack, "private-login-2").await);
+    let state = send(observe.clone(), read.clone(), StatusCode::OK).await;
+    assert_eq!(state["applied"]["versionId"], "version-2");
+    assert_eq!(state["revision"], 2);
+    let mut db = c.clone();
+    db.kind = Kind::RdbDatabase;
+    db.name = "shop".into();
+    db.logical = "shop".into();
+    db.action = Action::Create;
+    db.expected_revision = None;
+    db.operation_id = "31".repeat(32);
+    let db_plan = json!({"type":"database","extensions":[]});
+    let db_created = send(db.clone(), db_plan.clone(), StatusCode::OK).await;
+    let mut pg = stack.connect_postgres_iam("shop").await;
+    let result = pg.simple_query("CREATE EXTENSION vector").await;
+    assert_eq!(result.error_sqlstate, None, "{:?}", result.error_message);
+    db.action = Action::Recover;
+    db.operation_id = "32".repeat(32);
+    let found = send(db.clone(), json!({"type":"observe"}), StatusCode::OK).await;
+    assert_eq!(found["incarnation"], db_created["incarnation"]);
+    assert_eq!(found["revision"], 2);
+    db.action = Action::Update(db_created["incarnation"].as_str().unwrap().into());
+    db.operation_id = "33".repeat(32);
+    db.expected_revision = Some(1);
+    send(db.clone(), db_plan.clone(), StatusCode::BAD_REQUEST).await;
+    db.expected_revision = Some(2);
+    send(db.clone(), db_plan.clone(), StatusCode::OK).await;
+    for (sql, revision) in [
+        ("GRANT rds_iam TO app", 3),
+        ("REVOKE rds_iam FROM app", 4),
+        ("ALTER ROLE app PASSWORD 'outside-stack'", 5),
+    ] {
+        let result = pg.simple_query(sql).await;
+        assert_eq!(result.error_sqlstate, None, "{:?}", result.error_message);
+        let state = send(observe.clone(), read.clone(), StatusCode::OK).await;
+        assert_eq!(state["revision"], revision);
+        assert_eq!(state["incarnation"], created["incarnation"]);
+        if revision == 5 {
+            assert!(state["applied"].is_null());
+        } else {
+            assert_eq!(state["applied"]["versionId"], "version-2");
+        }
+    }
+    drop(pg);
+    c.operation_id = "34".repeat(32);
+    c.expected_revision = Some(2);
+    send(c.clone(), plan(2), StatusCode::BAD_REQUEST).await;
+    c.expected_revision = Some(5);
+    send(c.clone(), plan(2), StatusCode::OK).await;
+    assert!(pg_app_login(&stack, "private-login-2").await);
+    c.action = Action::Delete(created["incarnation"].as_str().unwrap().into());
+    c.expected_revision = Some(6);
+    c.operation_id = "aa".repeat(32);
+    send(c, json!({"type":"dropRole"}), StatusCode::OK).await;
+    let state = send(observe, read, StatusCode::OK).await;
+    assert!(
+        state["incarnation"].is_null() && state["revision"].is_null() && state["applied"].is_null()
+    );
+    assert!(!pg_app_login(&stack, "private-login-2").await);
+
+    let mut pg = stack.connect_postgres_iam("shop").await;
+    for sql in [
+        "CREATE TABLE items (id INT PRIMARY KEY, label TEXT)",
+        "CREATE INDEX labels ON items(label)",
+        "INSERT INTO items VALUES (1,'one')",
+        "BEGIN",
+        "INSERT INTO items VALUES (2,'stale')",
+    ] {
+        let result = pg.simple_query(sql).await;
+        assert_eq!(
+            result.error_sqlstate, None,
+            "{sql}: {:?}",
+            result.error_message
+        );
+    }
+    let mut delete = db.clone();
+    delete.action = Action::Delete(db_created["incarnation"].as_str().unwrap().into());
+    delete.operation_id = "dc".repeat(32);
+    delete.expected_revision = Some(3);
+    for plan in [
+        json!({"type":"dropDatabase"}),
+        json!({"type":"dropDatabase","deletionPolicy":"retain"}),
+    ] {
+        send(delete.clone(), plan, StatusCode::FORBIDDEN).await;
+    }
+    let plan = json!({"type":"dropDatabase","deletionPolicy":"delete"});
+    let lost = send(delete.clone(), plan.clone(), StatusCode::OK).await;
+    assert_eq!(lost, db_created);
+    assert!(pg.simple_query("COMMIT").await.error_sqlstate.is_some());
+    drop(pg);
+    db.action = Action::Create;
+    db.expected_revision = None;
+    db.operation_id = "ac".repeat(32);
+    let new = send(db, db_plan, StatusCode::OK).await;
+    assert_ne!(new, db_created);
+    assert_eq!(send(delete, plan, StatusCode::OK).await, lost);
+    let mut pg = stack.connect_postgres_iam("shop").await;
+    assert_eq!(
+        pg.simple_query("CREATE TABLE items (id INT PRIMARY KEY)")
+            .await
+            .error_sqlstate,
+        None
+    );
+    drop(pg);
+    drop(app);
     stack.shutdown().await;
 }
 
