@@ -8,9 +8,100 @@ pub(crate) use delta::DeltaCut;
 mod merge;
 pub use adapter::RdbBranchAdapter;
 mod ops;
-pub(crate) mod preflight;
 mod toast;
 pub(crate) use toast::{ReclaimPage, Retirement};
+
+pub(crate) mod preflight {
+    use super::{
+        DELETE_BATCH_LIMIT, RDB_NS_PREFIX, Retirement, bkeys, is_rdb_row_key, now_ms,
+        ops::visit_raw_prefix,
+    };
+    use contracts::branch::BranchId;
+    use model::Result;
+    use volume::Snapshot;
+
+    pub(crate) fn rows(snap: &Snapshot, branch: Option<&str>, prefix: &[u8]) -> Result<()> {
+        if let Some(name) = branch {
+            return overlay(
+                snap,
+                &bkeys::branch_overlay_key(&BranchId::parse(name)?, prefix)?,
+                false,
+            );
+        }
+        visit_raw_prefix(snap, prefix, DELETE_BATCH_LIMIT, |k, v| {
+            if is_rdb_row_key(k) {
+                Retirement::default().collect(snap, k, v)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn overlay(snap: &Snapshot, prefix: &[u8], history: bool) -> Result<()> {
+        visit_raw_prefix(snap, prefix, DELETE_BATCH_LIMIT, |k, v| {
+            collect_overlay(&mut Retirement::default(), snap, k, v, history)
+        })
+    }
+
+    pub(super) fn collect_overlay(
+        page: &mut Retirement,
+        snap: &Snapshot,
+        k: &[u8],
+        v: &[u8],
+        history: bool,
+    ) -> Result<()> {
+        let (owner, row) = if history {
+            let (branch, key, _) = bkeys::decode_branch_ohist_key(k)?;
+            (
+                bkeys::branch_overlay_key(&branch, &key)?,
+                is_rdb_row_key(&key),
+            )
+        } else {
+            (
+                k.to_vec(),
+                is_rdb_row_key(bkeys::decode_branch_overlay_key(k)?.1),
+            )
+        };
+        if row
+            && let bkeys::OverlayHistoryEntry::Live(raw) = bkeys::decode_overlay_history_value(v)?
+        {
+            page.collect(snap, &owner, raw)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn history(snap: &Snapshot, floor: Option<u64>) -> Result<()> {
+        branch::require_ordered_history(snap)?;
+        let prefix = bkeys::history_namespace(RDB_NS_PREFIX);
+        visit_raw_prefix(snap, &prefix, DELETE_BATCH_LIMIT, |k, v| {
+            let (key, generation) = bkeys::decode_branch_hist_key(k)?;
+            if floor.is_none_or(|min| generation <= min)
+                && is_rdb_row_key(&key)
+                && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(v)?
+            {
+                Retirement::default().collect(snap, &key, raw)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn after_unpin(snap: &Snapshot, pin: &[u8]) -> Result<Option<u64>> {
+        let mut remove = snap
+            .get(pin)?
+            .map(|v| contracts::branch_cow::pins::decode(pin, &v).map(|p| p.generation))
+            .transpose()?;
+        let mut floor: Option<u64> = None;
+        branch::history_pins::visit_history_pins(snap, now_ms(), |generation| {
+            if remove == Some(generation) {
+                remove = None;
+            } else {
+                floor = Some(floor.map_or(generation, |old| old.min(generation)));
+            }
+            Ok(())
+        })?;
+        history(snap, floor)?;
+        Ok(floor)
+    }
+}
 
 pub use branch::pin_cache::{StoreCommitGuard, StoreCommitLock, store_commit_lock};
 pub use ops::{
@@ -63,26 +154,30 @@ pub fn read_persisted_commit_seq(store: &Store) -> Result<u64> {
     read_persisted_commit_seq_snap(&snap)
 }
 
-pub(super) fn read_persisted_commit_seq_snap(snap: &Snapshot) -> Result<u64> {
-    snap.get_with(RDB_COMMIT_SEQ_KEY, |raw| {
+fn read_u64_snap(snap: &Snapshot, key: &[u8], err: &'static str) -> Result<u64> {
+    snap.get_with(key, |raw| {
         if raw.len() != 8 {
-            return Err(Error::corruption("corrupt RDB persisted commit_seq length"));
-        }
-        Ok(u64::from_be_bytes([
-            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-        ]))
-    })
-    .map(|opt| opt.unwrap_or(0))
-}
-
-pub(crate) fn read_main_last_gen_snap(snap: &Snapshot) -> Result<u64> {
-    snap.get_with(bkeys::MAIN_LAST_GEN, |raw| {
-        if raw.len() != 8 {
-            return Err(Error::corruption("corrupt branch main last_write_gen"));
+            return Err(Error::corruption(err));
         }
         model::binary::read_u64_be(raw)
     })
     .map(|opt| opt.unwrap_or(0))
+}
+
+pub(super) fn read_persisted_commit_seq_snap(snap: &Snapshot) -> Result<u64> {
+    read_u64_snap(
+        snap,
+        RDB_COMMIT_SEQ_KEY,
+        "corrupt RDB persisted commit_seq length",
+    )
+}
+
+pub(crate) fn read_main_last_gen_snap(snap: &Snapshot) -> Result<u64> {
+    read_u64_snap(
+        snap,
+        bkeys::MAIN_LAST_GEN,
+        "corrupt branch main last_write_gen",
+    )
 }
 
 pub(super) fn read_branch_state_snap(snap: &Snapshot, branch_id: &BranchId) -> Result<State> {
@@ -349,11 +444,7 @@ pub(crate) fn prune_history(
             let mut through = None;
             for (hk, hv) in &page.entries {
                 let (user_key, write_gen) = bkeys::decode_branch_hist_key(hk)?;
-                let is_unneeded = match min_pin {
-                    None => true,
-                    Some(min_gen) => write_gen <= min_gen,
-                };
-                if is_unneeded {
+                if min_pin.is_none_or(|min_gen| write_gen <= min_gen) {
                     if is_rdb_row_key(&user_key)
                         && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(hv)?
                     {
