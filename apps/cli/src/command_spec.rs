@@ -40,6 +40,25 @@ pub enum LocalCommand {
     Down,
 }
 
+#[cfg(test)]
+impl LocalCommand {
+    pub const ALL: &'static [Self] = &[
+        Self::Stack,
+        Self::Deploy,
+        Self::Function,
+        Self::Branch,
+        Self::Completions,
+        Self::Context,
+        Self::Storage,
+        Self::Probe,
+        Self::Vault,
+        Self::Kvstore,
+        Self::Iam,
+        Self::Up,
+        Self::Down,
+    ];
+}
+
 /// Remote control-plane, agent, and autopilot commands routed via `remote`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RemoteCommand {
@@ -69,6 +88,38 @@ pub enum RemoteCommand {
     Shield,
     Upgrade,
     Ask,
+}
+
+#[cfg(test)]
+impl RemoteCommand {
+    pub const ALL: &'static [Self] = &[
+        Self::Status,
+        Self::Nodes,
+        Self::JoinToken,
+        Self::Cert,
+        Self::Audit,
+        Self::Node,
+        Self::Repl,
+        Self::Gc,
+        Self::Placement,
+        Self::Topology,
+        Self::Table,
+        Self::Preflight,
+        Self::Doctor,
+        Self::Diag,
+        Self::Top,
+        Self::Events,
+        Self::Hook,
+        Self::Backup,
+        Self::Quota,
+        Self::Ilm,
+        Self::Authz,
+        Self::Mount,
+        Self::Rag,
+        Self::Shield,
+        Self::Upgrade,
+        Self::Ask,
+    ];
 }
 
 /// Canonical dispatch target for a top-level CLI command.
@@ -631,6 +682,15 @@ pub fn find_command(name: &str) -> Option<&'static CliCommandSpec> {
     CLI_COMMANDS.iter().find(|spec| spec.name == name)
 }
 
+/// Look up a remote dispatch target by CLI command name.
+#[cfg(test)]
+pub fn find_remote_command(name: &str) -> Option<RemoteCommand> {
+    match find_command(name)?.dispatch {
+        CommandDispatch::Remote(cmd) => Some(cmd),
+        CommandDispatch::Local(_) => None,
+    }
+}
+
 /// Render the canonical top-level CLI usage text directly from [`CLI_COMMANDS`].
 pub fn render_usage() -> String {
     let mut out = String::from(USAGE_HEADER);
@@ -649,4 +709,166 @@ pub fn render_usage() -> String {
 /// Return the cached canonical top-level usage string with `'static` lifetime.
 pub fn usage_text() -> &'static str {
     RENDERED_USAGE.as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn command_table_has_unique_names_valid_metadata_and_complete_dispatches() {
+        let mut names = HashSet::new();
+        let mut dispatches = HashSet::new();
+
+        for spec in CLI_COMMANDS {
+            assert!(names.insert(spec.name), "duplicate command {}", spec.name);
+            assert!(
+                dispatches.insert(spec.dispatch),
+                "duplicate dispatch for {}",
+                spec.name
+            );
+            assert!(!spec.name.is_empty());
+            assert!(
+                !spec.summary.is_empty() && !spec.summary.contains('\''),
+                "invalid summary for {}",
+                spec.name
+            );
+            assert!(
+                !spec.usage_lines.is_empty(),
+                "missing usage lines for {}",
+                spec.name
+            );
+            for line in spec.usage_lines {
+                assert!(
+                    line.starts_with(spec.name),
+                    "usage line `{line}` must start with command name `{}`",
+                    spec.name
+                );
+            }
+            let mut seen_subs = HashSet::new();
+            for &sub in spec.subcommands {
+                assert!(!sub.is_empty() && !sub.contains('\''));
+                assert!(
+                    seen_subs.insert(sub),
+                    "duplicate subcommand `{sub}` on `{}`",
+                    spec.name
+                );
+            }
+        }
+
+        for &local in LocalCommand::ALL {
+            assert!(
+                dispatches.contains(&CommandDispatch::Local(local)),
+                "LocalCommand::{local:?} missing from CLI_COMMANDS"
+            );
+        }
+        for &remote in RemoteCommand::ALL {
+            assert!(
+                dispatches.contains(&CommandDispatch::Remote(remote)),
+                "RemoteCommand::{remote:?} missing from CLI_COMMANDS"
+            );
+        }
+        assert_eq!(
+            CLI_COMMANDS.len(),
+            LocalCommand::ALL.len() + RemoteCommand::ALL.len()
+        );
+    }
+
+    #[test]
+    fn usage_and_lookup_stay_consistent_with_command_table() {
+        let usage = usage_text();
+        assert!(usage.starts_with("Usage:"));
+        for category in CommandCategory::ALL {
+            assert!(usage.contains(category.heading()));
+        }
+        for spec in CLI_COMMANDS {
+            assert_eq!(find_command(spec.name), Some(spec));
+            match spec.dispatch {
+                CommandDispatch::Local(_) => assert_eq!(find_remote_command(spec.name), None),
+                CommandDispatch::Remote(cmd) => {
+                    assert_eq!(find_remote_command(spec.name), Some(cmd));
+                }
+            }
+            for line in spec.usage_lines {
+                assert!(
+                    usage.contains(&format!("  gamja {line}")),
+                    "usage missing line for {}",
+                    spec.name
+                );
+            }
+        }
+        assert_eq!(find_command("native"), None);
+        assert_eq!(find_remote_command("native"), None);
+    }
+
+    #[test]
+    fn all_enum_variants_are_listed_in_all_slices() {
+        for &cmd in LocalCommand::ALL {
+            match cmd {
+                LocalCommand::Stack | LocalCommand::Deploy => {}
+                LocalCommand::Function | LocalCommand::Branch => {}
+                LocalCommand::Completions
+                | LocalCommand::Context
+                | LocalCommand::Storage
+                | LocalCommand::Probe
+                | LocalCommand::Vault
+                | LocalCommand::Kvstore
+                | LocalCommand::Iam
+                | LocalCommand::Up
+                | LocalCommand::Down => {}
+            }
+        }
+        for &cmd in RemoteCommand::ALL {
+            match cmd {
+                RemoteCommand::Status
+                | RemoteCommand::Nodes
+                | RemoteCommand::JoinToken
+                | RemoteCommand::Cert
+                | RemoteCommand::Audit
+                | RemoteCommand::Node
+                | RemoteCommand::Repl
+                | RemoteCommand::Gc
+                | RemoteCommand::Placement
+                | RemoteCommand::Topology
+                | RemoteCommand::Table
+                | RemoteCommand::Preflight
+                | RemoteCommand::Doctor
+                | RemoteCommand::Diag
+                | RemoteCommand::Top
+                | RemoteCommand::Events
+                | RemoteCommand::Hook
+                | RemoteCommand::Backup
+                | RemoteCommand::Quota
+                | RemoteCommand::Ilm
+                | RemoteCommand::Authz
+                | RemoteCommand::Mount
+                | RemoteCommand::Rag
+                | RemoteCommand::Shield
+                | RemoteCommand::Upgrade
+                | RemoteCommand::Ask => {}
+            }
+        }
+    }
+
+    #[test]
+    fn top_level_run_args_handles_help_and_rejects_unknown_or_bad_arity() -> model::Result<()> {
+        let os = |xs: &[&str]| xs.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        for help_args in [&[][..], &["--help"], &["-h"], &["help"]] {
+            crate::run_args(&os(help_args))?;
+        }
+        for bad_args in [
+            &["native"][..],
+            &["completions"],
+            &["completions", "bash", "extra"],
+            &["probe"],
+        ] {
+            let err = crate::run_args(&os(bad_args));
+            assert!(
+                matches!(err, Err(model::Error::InvalidArgument(msg)) if msg == usage_text()),
+                "expected canonical usage error for {bad_args:?}"
+            );
+        }
+        Ok(())
+    }
 }

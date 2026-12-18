@@ -331,3 +331,6 @@ impl Boundary<'_> {
         response(reply)
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -580,3 +580,157 @@ async fn write_simple_response(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_client_request_id_enforces_printable_ascii_and_128_byte_cap() {
+        assert_eq!(sanitize_client_request_id(None), None);
+        assert_eq!(sanitize_client_request_id(Some(b"")), None);
+        assert_eq!(
+            sanitize_client_request_id(Some(b"client-req-123")),
+            Some("client-req-123".to_owned())
+        );
+        let max_len = "a".repeat(MAX_CLIENT_REQUEST_ID_BYTES);
+        assert_eq!(
+            sanitize_client_request_id(Some(max_len.as_bytes())),
+            Some(max_len)
+        );
+        let too_long = "a".repeat(MAX_CLIENT_REQUEST_ID_BYTES + 1);
+        assert_eq!(sanitize_client_request_id(Some(too_long.as_bytes())), None);
+        // Control chars and non-ASCII bytes are dropped.
+        assert_eq!(sanitize_client_request_id(Some(b"bad\r\nid")), None);
+        assert_eq!(sanitize_client_request_id(Some(b"bad\x7fid")), None);
+        assert_eq!(sanitize_client_request_id(Some("bad-é".as_bytes())), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_upstream_addr_maps_dns_timeout_and_errors_to_502() {
+        let mut cfg = EdgeConfig::for_role(EdgeRole::Data);
+        cfg.upstream_tls = false;
+        let metrics = EdgeMetrics::new(true, None);
+        let proxy = EdgeProxy::new(&cfg, None, Arc::clone(&metrics));
+
+        let timeout_err = match proxy
+            .resolve_upstream_addr_with("nonexistent.invalid:5000", Duration::ZERO, || {
+                std::future::pending::<std::io::Result<std::iter::Empty<SocketAddr>>>()
+            })
+            .await
+        {
+            Err(err) => err,
+            Ok(addr) => panic!("expected DNS timeout error, resolved to {addr}"),
+        };
+        assert_eq!(timeout_err.etype(), &ErrorType::ConnectTimedout);
+        assert_eq!(timeout_err.esource(), &ErrorSource::Upstream);
+        assert_eq!(status_for_proxy_error(&timeout_err), 502);
+
+        let dns_err = match proxy
+            .resolve_upstream_addr_with("nonexistent.invalid:5000", Duration::from_secs(1), || {
+                std::future::ready(Err::<std::iter::Empty<SocketAddr>, _>(
+                    std::io::Error::other("nxdomain"),
+                ))
+            })
+            .await
+        {
+            Err(err) => err,
+            Ok(addr) => panic!("expected DNS failure, resolved to {addr}"),
+        };
+        assert_eq!(status_for_proxy_error(&dns_err), 502);
+
+        let empty_err = match proxy
+            .resolve_upstream_addr_with("nonexistent.invalid:5000", Duration::from_secs(1), || {
+                std::future::ready(Ok(std::iter::empty::<SocketAddr>()))
+            })
+            .await
+        {
+            Err(err) => err,
+            Ok(addr) => panic!("expected empty DNS error, resolved to {addr}"),
+        };
+        assert_eq!(status_for_proxy_error(&empty_err), 502);
+
+        let non_loopback_err = match proxy
+            .resolve_upstream_addr_with("remote.invalid:5000", Duration::from_secs(1), || {
+                let remote: SocketAddr = ([203, 0, 113, 10], 5000).into();
+                std::future::ready(Ok(std::iter::once(remote)))
+            })
+            .await
+        {
+            Err(err) => err,
+            Ok(addr) => panic!("expected non-loopback plaintext error, resolved to {addr}"),
+        };
+        assert_eq!(status_for_proxy_error(&non_loopback_err), 502);
+
+        let internal_err = PingoraError::explain(ErrorType::InternalError, "internal");
+        assert_eq!(status_for_proxy_error(&internal_err), 500);
+        let errors = || {
+            metrics
+                .upstream_errors_total
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!(errors(), 0);
+        let invalid = proxy
+            .resolve_upstream_addr("bad")
+            .await
+            .expect_err("invalid endpoint");
+        for err in [timeout_err, dns_err, empty_err, non_loopback_err, invalid] {
+            let before = errors();
+            assert_eq!(status_for_proxy_error(&err), 502);
+            proxy.record_http_result(Some(&err));
+            assert_eq!(errors(), before + 1);
+        }
+        let before = errors();
+        let closed = PingoraError::explain(ErrorType::ConnectionClosed, "closed").into_down();
+        proxy.record_http_result(Some(&closed));
+        proxy.record_http_result(Some(&internal_err));
+        proxy.record_http_result(None);
+        assert_eq!(errors(), before);
+    }
+
+    #[test]
+    fn forwarding_allocates_only_what_the_transformation_requires() {
+        let mut cfg = EdgeConfig::for_role(EdgeRole::Data);
+        cfg.trusted_outer_cidrs = vec!["127.0.0.0/8".parse().expect("cidr")];
+        let proxy = EdgeProxy::new(&cfg, None, EdgeMetrics::new(true, None));
+        let ctx = EdgeCtx {
+            peer_ip: Some([127, 0, 0, 1].into()),
+            original_host: Some("local.example".into()),
+            ..EdgeCtx::default()
+        };
+        for fields in [
+            [None, None, None],
+            [Some("192.0.2.1"), Some("https"), Some("outer.example")],
+            [Some("192.0.2.1"), None, Some("outer.example")],
+        ] {
+            let mut request = RequestHeader::build("GET", b"/", None).expect("request");
+            for (name, value) in ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]
+                .into_iter()
+                .zip(fields)
+            {
+                if let Some(value) = value {
+                    request.insert_header(name, value).expect("header");
+                }
+            }
+            let [xff, xfp, xfh] = fields;
+            let mut expected = None;
+            let baseline = allocation_counter::measure(|| {
+                expected = Some(compute_forwarded_headers(
+                    ctx.peer_ip,
+                    &proxy.trusted_outer_cidrs,
+                    proxy.downstream_tls,
+                    ctx.original_host.as_deref(),
+                    xff,
+                    xfp,
+                    xfh,
+                ));
+            });
+            let mut actual = None;
+            let measured = allocation_counter::measure(|| {
+                actual = Some(proxy.forwarded_headers(&request, &ctx));
+            });
+            assert_eq!(actual, expected);
+            assert_eq!(measured.count_total, baseline.count_total, "{fields:?}");
+        }
+    }
+}

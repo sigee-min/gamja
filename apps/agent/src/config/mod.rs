@@ -209,3 +209,118 @@ impl AgentConfig {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+    use contracts::secret::REDACTED;
+    use std::path::PathBuf;
+
+    #[test]
+    fn flat_agent_config_contract() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut cfg: AgentConfig = toml::from_str("devices=[]")?;
+        assert_eq!(cfg.network.rpc_bind, loopback_addr(7000));
+        assert_eq!(cfg.network.drain_timeout_seconds, 30);
+        cfg.apply_env_with(|k| match k {
+            "GAMJA_AGENT_BIND" => Some("127.0.0.1:7100".into()),
+            "GAMJA_DRAIN_TIMEOUT_SECS" => Some("65".into()),
+            _ => None,
+        })?;
+        let flat = serde_json::to_value(&cfg)?;
+        assert_eq!(flat["rpc_bind"], "127.0.0.1:7100");
+        assert_eq!(flat["drain_timeout_seconds"], 65);
+        assert!(flat.get("network").is_none());
+        assert_eq!(
+            serde_json::to_value(serde_json::from_value::<AgentConfig>(flat.clone())?)?,
+            flat
+        );
+        for bad in [
+            "devices=[]\nrpc_bnd='x'",
+            "devices=[]\nstream_buffer_count=2",
+            "devices=[]\ndevices=[]",
+        ] {
+            assert!(toml::from_str::<AgentConfig>(bad).is_err());
+        }
+        assert!(
+            serde_json::from_str::<AgentConfig>(r#"{"devices":[],"node_id":"a","node_id":"b"}"#)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn id_vault_endpoint_is_optional_and_uses_gateway_origin_shape() {
+        let mut cfg: AgentConfig = toml::from_str("devices = [\"/tmp/dev0.img\"]\n").unwrap();
+        assert!(cfg.network.id_vault_url.is_none());
+        cfg.apply_env_with(|key| {
+            (key == model::env::ID_VAULT_URL).then(|| "https://gamja-id:8084".to_owned())
+        })
+        .unwrap();
+        assert_eq!(
+            cfg.network.id_vault_url.as_deref(),
+            Some("https://gamja-id:8084")
+        );
+        let cfg: AgentConfig = toml::from_str(
+            "devices = [\"/tmp/dev0.img\"]\nid_vault_url = \"https://gamja-id:8084\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.network.id_vault_url.as_deref(),
+            Some("https://gamja-id:8084")
+        );
+    }
+
+    #[test]
+    fn agent_config_debug_redacts_cluster_join_token() {
+        let mut cfg: AgentConfig = toml::from_str("devices = [\"/tmp/dev0.img\"]\n").unwrap();
+        cfg.cluster = Some(ClusterConfig {
+            controller_seeds: vec!["https://127.0.0.1:7443".into()],
+            join_token: Some("gjt1.agent.join.secret.8888".into()),
+            pki_dir: PathBuf::from("/var/lib/gamja/pki"),
+            dns_names: Vec::new(),
+            ip_addrs: Vec::new(),
+            renew_before_secs: 3600,
+        });
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains(REDACTED));
+        assert!(!dbg.contains("gjt1.agent.join.secret.8888"));
+    }
+
+    #[test]
+    fn agent_config_read_preserves_toml_parse_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("agent.toml");
+        std::fs::write(
+            &cfg_path,
+            "devices = [\"/tmp/a.img\"]\nunknown_field = 42\n",
+        )
+        .unwrap();
+        let err = AgentConfig::read(&cfg_path).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("invalid gamja-agent TOML configuration"),
+            "{msg}"
+        );
+        assert!(msg.contains("unknown_field"), "{msg}");
+    }
+
+    #[test]
+    fn agent_config_cdc_retention_defaults_and_positive_override() {
+        let default: AgentConfig = toml::from_str("devices = [\"/tmp/dev0.img\"]\n").unwrap();
+        assert_eq!(default.cdc_retention_ms, default_cdc_retention_ms());
+        let cfg: AgentConfig =
+            toml::from_str("devices = [\"/tmp/dev0.img\"]\ncdc_retention_ms = 1000\n").unwrap();
+        assert_eq!(cfg.cdc_retention_ms, 1000);
+        let invalid: AgentConfig =
+            toml::from_str("devices = [\"/tmp/dev0.img\"]\ncdc_retention_ms = 0\n").unwrap();
+        assert!(
+            invalid
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("cdc_retention_ms must be positive")
+        );
+    }
+}
