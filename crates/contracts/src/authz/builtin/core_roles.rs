@@ -252,6 +252,12 @@ pub(super) const ID_VAULT_POLICY_JSON: &str = r#"{
         "arn:gamja:platform-table:::service/vault/*",
         "arn:gamja:platform-table:::service/auth/*"
       ]
+    },
+    {
+      "Sid": "IdVaultShieldQuarantineReadOnly",
+      "Effect": "Allow",
+      "Action": "peer:PlatformTableRead",
+      "Resource": "arn:gamja:platform-table:::service/shield/_gamja.shield.quarantine"
     }
   ]
 }"#;
