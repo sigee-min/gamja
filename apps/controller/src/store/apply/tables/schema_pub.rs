@@ -67,7 +67,7 @@ fn same_pending_schema_target(existing: &TableSchema, candidate: &TableSchema) -
                 .map(|s| (s.enabled, s.view_type))
 }
 
-pub(super) fn apply_update_table_schema(
+pub(in crate::store) fn apply_update_table_schema(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     table_id: TableId,
@@ -138,21 +138,13 @@ pub(super) fn apply_update_table_schema(
     commit_topology_delta(tx, meta, None, delta)
 }
 
-pub(super) fn apply_complete_table_schema_publication(
+pub(in crate::store) fn apply_complete_table_schema_publication(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     table_id: TableId,
     schema_version: u64,
     expected_directory_epoch: u64,
 ) -> ApplyResult {
-    table_id.validate().map_err(ApplyRejection::invalid)?;
-    if schema_version == 0 || expected_directory_epoch == 0 {
-        return Err(ApplyRejection::invalid_arg(
-            "complete_table_schema_publication requires nonzero schema_version and directory epoch",
-        )
-        .into());
-    }
-
     let mut tbl = tx.open_table(TABLE_CATALOG_TABLE.def())?;
     let current = find_table_schema_by_id(&tbl, table_id)?;
     ensure_no_active_split(tx, table_id)?;

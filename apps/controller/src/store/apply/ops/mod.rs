@@ -1,15 +1,15 @@
-mod catalog;
-mod progress;
-mod runtime;
-mod topology;
+pub(in crate::store) mod catalog;
+pub(in crate::store) mod progress;
+pub(in crate::store) mod runtime;
+pub(in crate::store) mod topology;
 
 pub(in crate::store) use runtime::{OPS_REBALANCE_THROTTLE_PREFIX, OPS_SCRUB_IOPS_PREFIX};
 
-use super::{ApplyRejection, ApplyResult};
+use super::ApplyResult;
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
     AUDIT_LOG, MAX_OUTBOX_EVENTS, OUTBOX_EVENTS_TABLE,
-    commands::{ApplyOutcome, ControllerCommand, RaftMeta},
+    commands::{ApplyOutcome, RaftMeta},
     snapshot::SnapshotDelta,
 };
 use contracts::events::{CloudEvent, OutboxEventRecord};
@@ -88,60 +88,4 @@ fn commit_audit(
     )?;
     meta.revision = meta.revision.saturating_add(1);
     Ok(Box::new(entry))
-}
-
-pub(super) fn apply_ops_command(
-    tx: &volume::kv::WriteTransaction<'_>,
-    meta: &mut RaftMeta,
-    cmd: ControllerCommand,
-    ctx: super::ApplyContext<'_>,
-) -> ApplyResult {
-    match cmd {
-        ControllerCommand::RecordOutboxEvent {
-            event,
-            created_at_ms,
-        } => runtime::apply_record_outbox_event(tx, meta, *event, created_at_ms),
-        ControllerCommand::PinHookBatch { first } => progress::pin(tx, meta, first, ctx),
-        ControllerCommand::SetOutboxDispatchCursor { seq } => progress::advance(tx, meta, seq, ctx),
-        ControllerCommand::UpsertHook { hook, audit } => {
-            catalog::apply_upsert_hook(tx, meta, *hook, *audit, ctx)
-        }
-        ControllerCommand::DeleteHook { hook_id, audit } => {
-            catalog::apply_delete_hook(tx, meta, hook_id, *audit)
-        }
-        ControllerCommand::CompleteHookTarget { target, entry } => {
-            progress::complete(tx, meta, *target, entry, ctx)
-        }
-        ControllerCommand::UpsertHookDlq { entry } => {
-            catalog::apply_upsert_hook_dlq(ctx, tx, meta, *entry)
-        }
-        ControllerCommand::RemoveHookDlq { entry_id } => {
-            catalog::apply_remove_hook_dlq(ctx, tx, meta, entry_id)
-        }
-        ControllerCommand::UpsertTenantQuota { quota, audit } => {
-            catalog::apply_upsert_tenant_quota(tx, meta, *quota, *audit)
-        }
-        ControllerCommand::UpsertIlmPolicy { policy, audit } => {
-            catalog::apply_upsert_ilm_policy(tx, meta, *policy, *audit)
-        }
-        ControllerCommand::UpsertSnapshotSchedule { schedule, audit } => {
-            catalog::apply_upsert_snapshot_schedule(tx, meta, *schedule, *audit)
-        }
-        ControllerCommand::UpdateFeatureGate { gate, audit } => {
-            topology::apply_update_feature_gate(tx, meta, *gate, *audit)
-        }
-        ControllerCommand::UpsertExternalAuth { config, audit } => {
-            topology::apply_upsert_external_auth(tx, meta, *config, *audit)
-        }
-        ControllerCommand::RotateScimToken(cmd) => {
-            topology::apply_rotate_scim_token(tx, meta, *cmd)
-        }
-        ControllerCommand::SetScrubIops { config, audit } => {
-            runtime::apply_set_scrub_iops(tx, meta, config, *audit)
-        }
-        ControllerCommand::SetRebalanceThrottle { config, audit } => {
-            runtime::apply_set_rebalance_throttle(tx, meta, config, *audit)
-        }
-        _ => Err(ApplyRejection::invalid_arg("unexpected non-ops command").into()),
-    }
 }

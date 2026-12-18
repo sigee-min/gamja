@@ -108,54 +108,11 @@ impl ControllerClient {
         })
     }
 
-    pub fn heartbeat_batch(&self, request: &HeartbeatBatchRequest) -> Result<HeartbeatBatchReply> {
-        request.validate()?;
-        let payload = binary_codec::encode_heartbeat_batch_request(request)?;
-        self.call_binary(
-            ctrl_route!(Heartbeat),
-            payload,
-            None,
-            binary_codec::decode_heartbeat_batch_reply,
-        )
-    }
-
-    pub fn issue_join_token_with_request_id(
-        &self,
-        spec: &JoinTokenSpec,
-        request_id: &str,
-    ) -> Result<IssuedJoinToken> {
-        spec.validate()?;
-        self.call_json_with_request_id(ctrl_route!(TokensIssue), spec, request_id, None)
-    }
-
     pub fn revoke_join_token(&self, token_id: [u8; 16]) -> Result<()> {
         let req = RevokeJoinTokenRequest { token_id };
         req.validate()?;
         let _: serde_json::Value = self.call_json(ctrl_route!(TokensRevoke), &req, None)?;
         Ok(())
-    }
-
-    pub fn revoke_cert_with_request_id(
-        &self,
-        request: &RevokeCertRequest,
-        request_id: &str,
-    ) -> Result<RevokeCertReply> {
-        request.validate()?;
-        self.call_json_with_request_id(ctrl_route!(CertsRevoke), request, request_id, None)
-    }
-
-    pub fn admin_execute_with_request_id(
-        &self,
-        request: &AdminOpRequest,
-        request_id: &str,
-    ) -> Result<AdminOpReply> {
-        request.validate()?;
-        self.call_json_with_request_id(
-            ctrl_route!(AdminExecute),
-            request,
-            request_id,
-            Some(Duration::from_secs(30)),
-        )
     }
 
     pub fn watch_topology_delta(
@@ -271,20 +228,6 @@ impl ControllerClient {
         ))
     }
 
-    pub fn report_liveness_delta(
-        &self,
-        request: &AggregatedLivenessReport,
-    ) -> Result<LivenessDeltaReply> {
-        request.validate()?;
-        let payload = binary_codec::encode_liveness_delta_request(request)?;
-        self.call_binary(
-            ctrl_route!(LivenessDelta),
-            payload,
-            None,
-            binary_codec::decode_liveness_delta_reply,
-        )
-    }
-
     pub fn get_placement_policy(&self, policy_id: Option<&str>) -> Result<PlacementPolicyRecord> {
         let req = PlacementPolicyGetRequest {
             policy_id: policy_id.map(str::to_owned),
@@ -304,13 +247,18 @@ impl ControllerClient {
 }
 
 ctrl_json_methods! {
+    binary heartbeat_batch(HeartbeatBatchRequest) => Heartbeat (binary_codec::encode_heartbeat_batch_request, binary_codec::decode_heartbeat_batch_reply) -> HeartbeatBatchReply;
+    binary report_liveness_delta(AggregatedLivenessReport) => LivenessDelta (binary_codec::encode_liveness_delta_request, binary_codec::decode_liveness_delta_reply) -> LivenessDeltaReply;
     empty cluster_snapshot => ClusterSnapshot -> ClusterSnapshot;
     validated issue_join_token(JoinTokenSpec) => TokensIssue -> IssuedJoinToken;
+    with_request_id issue_join_token_with_request_id(JoinTokenSpec) => TokensIssue -> IssuedJoinToken;
     empty list_join_tokens => TokensList -> Vec<JoinTokenSummary>;
     validated list_issued_certs(IssuedCertListRequest) => CertsList -> IssuedCertListReply;
     validated revoke_cert(RevokeCertRequest) => CertsRevoke -> RevokeCertReply;
+    with_request_id revoke_cert_with_request_id(RevokeCertRequest) => CertsRevoke -> RevokeCertReply;
     validated list_audit(AuditListRequest) => AuditList -> AuditListReply;
     validated admin_execute(AdminOpRequest) => AdminExecute -> AdminOpReply, timeout = Duration::from_secs(30);
+    with_request_id admin_execute_with_request_id(AdminOpRequest) => AdminExecute -> AdminOpReply, timeout = Duration::from_secs(30);
     validated force_recover(ForceRecoverRequest) => AdminForceRecover -> ForceRecoverReply, timeout = Duration::from_secs(30);
     validated advance_drain(DrainNodeRequest) => Drain -> DrainNodeReply, timeout = Duration::from_secs(30);
     empty get_erasure_status => ErasureStatus -> ErasureStatusReply;

@@ -202,14 +202,6 @@ impl ControllerClient {
         update.policy.validate()?;
         self.call_json(ctrl_route!(OpsShieldPolicy), update, None)
     }
-
-    pub fn shield_unquarantine(&self, principal_id: &str) -> Result<UnquarantineReply> {
-        let req = UnquarantineRequest {
-            principal_id: principal_id.to_owned(),
-        };
-        req.validate()?;
-        self.call_json(ctrl_route!(OpsShieldUnquarantine), &req, None)
-    }
 }
 
 ctrl_json_methods! {
@@ -217,4 +209,5 @@ ctrl_json_methods! {
     validated shield_seal_worm(SealWormRequest) => OpsShieldWormSeal -> WormLockRecord;
     validated shield_restore_worm(RestoreWormRequest) => OpsShieldWormRestore -> RestoreWormReply;
     validated shield_quarantine(QuarantineRequest) => OpsShieldQuarantine -> QuarantinedPrincipal;
+    validated_str shield_unquarantine(principal_id => UnquarantineRequest) => OpsShieldUnquarantine -> UnquarantineReply;
 }

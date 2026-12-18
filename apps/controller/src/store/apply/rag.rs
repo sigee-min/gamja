@@ -102,7 +102,7 @@ pub(super) fn commit(
     Ok(())
 }
 
-pub(super) fn create(
+pub(in crate::store) fn create(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: CreateGenerationTableCmd,
@@ -222,7 +222,7 @@ pub(super) fn create(
     Ok((out, delta))
 }
 
-pub(super) fn drop_bound(
+pub(in crate::store) fn drop_bound(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     id: String,

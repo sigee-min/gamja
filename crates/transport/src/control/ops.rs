@@ -204,25 +204,8 @@ impl ControllerClient {
         self.call_json(ctrl_route!(HooksUpsert), request, None)
     }
 
-    pub fn delete_hook(&self, hook_id: &str) -> Result<()> {
-        let req = HookIdRequest {
-            hook_id: hook_id.to_owned(),
-        };
-        req.validate()?;
-        let _: serde_json::Value = self.call_json(ctrl_route!(HooksDelete), &req, None)?;
-        Ok(())
-    }
-
     pub fn list_hook_dlq(&self, query: HookDlqQuery) -> Result<HookDlqPage> {
         self.call_json(ctrl_route!(HooksDlqList), &query, None)
-    }
-
-    pub fn replay_hook_dlq(&self, entry_id: &str) -> Result<HookDeliveryRecord> {
-        let req = HookDlqReplayRequest {
-            entry_id: entry_id.to_owned(),
-        };
-        req.validate()?;
-        self.call_json(ctrl_route!(HooksDlqReplay), &req, None)
     }
 
     pub fn test_hook(&self, hook_id: &str) -> Result<HookDeliveryRecord> {
@@ -252,22 +235,6 @@ impl ControllerClient {
             None,
         )
     }
-
-    pub fn upgrade_plan(&self, target_version: &str) -> Result<UpgradePlanReport> {
-        let req = UpgradeTargetRequest {
-            target_version: target_version.to_owned(),
-        };
-        req.validate()?;
-        self.call_json(ctrl_route!(OpsUpgradePlan), &req, None)
-    }
-
-    pub fn upgrade_verify(&self, target_version: &str) -> Result<UpgradeVerifyReport> {
-        let req = UpgradeTargetRequest {
-            target_version: target_version.to_owned(),
-        };
-        req.validate()?;
-        self.call_json(ctrl_route!(OpsUpgradeVerify), &req, None)
-    }
 }
 
 ctrl_json_methods! {
@@ -276,8 +243,12 @@ ctrl_json_methods! {
     /// so SSE subscribers and registered tenant/admin webhooks fire end-to-end.
     validated ingest_outbox_event(CloudEvent) => EventsIngest -> OutboxEventRecord;
     empty list_hooks => HooksList -> Vec<HookConfig>;
+    validated_str delete_hook(hook_id => HookIdRequest) => HooksDelete -> ();
+    validated_str replay_hook_dlq(entry_id => HookDlqReplayRequest) => HooksDlqReplay -> HookDeliveryRecord;
     empty doctor_report => OpsDoctor -> DoctorReport;
     empty preflight_report => OpsPreflight -> PreflightReport;
+    validated_str upgrade_plan(target_version => UpgradeTargetRequest) => OpsUpgradePlan -> UpgradePlanReport;
+    validated_str upgrade_verify(target_version => UpgradeTargetRequest) => OpsUpgradeVerify -> UpgradeVerifyReport;
     validated upsert_tenant_quota(TenantQuota) => OpsQuotasUpsert -> TenantQuota;
     empty list_tenant_quotas => OpsQuotasList -> Vec<TenantQuota>;
     validated upsert_ilm_policy(IlmPolicy) => OpsIlmUpsert -> IlmPolicy;

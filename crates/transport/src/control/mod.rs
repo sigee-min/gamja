@@ -50,6 +50,43 @@ macro_rules! ctrl_json_methods {
         }
         ctrl_json_methods!(@items $($rest)*);
     };
+    (@items $(#[$meta:meta])* with_request_id $method:ident($req:ty) => $route:ident -> $resp:ty $(, timeout = $timeout:expr)?; $($rest:tt)*) => {
+        $(#[$meta])*
+        pub fn $method(&self, request: &$req, request_id: &str) -> model::Result<$resp> {
+            request.validate()?;
+            let timeout: Option<std::time::Duration> = None $(.or(Some($timeout)))?;
+            self.call_json_with_request_id(ctrl_route!($route), request, request_id, timeout)
+        }
+        ctrl_json_methods!(@items $($rest)*);
+    };
+    (@items $(#[$meta:meta])* validated_str $method:ident($field:ident => $req:ident) => $route:ident -> (); $($rest:tt)*) => {
+        $(#[$meta])*
+        pub fn $method(&self, $field: &str) -> model::Result<()> {
+            let req = $req { $field: $field.to_owned() };
+            req.validate()?;
+            let _: serde_json::Value = self.call_json(ctrl_route!($route), &req, None)?;
+            Ok(())
+        }
+        ctrl_json_methods!(@items $($rest)*);
+    };
+    (@items $(#[$meta:meta])* validated_str $method:ident($field:ident => $req:ident) => $route:ident -> $resp:ty; $($rest:tt)*) => {
+        $(#[$meta])*
+        pub fn $method(&self, $field: &str) -> model::Result<$resp> {
+            let req = $req { $field: $field.to_owned() };
+            req.validate()?;
+            self.call_json(ctrl_route!($route), &req, None)
+        }
+        ctrl_json_methods!(@items $($rest)*);
+    };
+    (@items $(#[$meta:meta])* binary $method:ident($req:ty) => $route:ident ($enc:path, $dec:path) -> $resp:ty; $($rest:tt)*) => {
+        $(#[$meta])*
+        pub fn $method(&self, request: &$req) -> model::Result<$resp> {
+            request.validate()?;
+            let payload = $enc(request)?;
+            self.call_binary(ctrl_route!($route), payload, None, $dec)
+        }
+        ctrl_json_methods!(@items $($rest)*);
+    };
     ($($item:tt)*) => {
         impl crate::control::ControllerClient {
             ctrl_json_methods!(@items $($item)*);

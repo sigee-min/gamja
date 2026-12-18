@@ -244,7 +244,7 @@ fn activate(
     Ok((result, delta))
 }
 
-pub(super) fn apply(
+pub(in crate::store) fn apply(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     step: Step,

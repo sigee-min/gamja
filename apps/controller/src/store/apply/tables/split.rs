@@ -16,13 +16,13 @@ use contracts::{
     table::{PartitionDirectorySnapshot, TableId, directory_epoch_mismatch_message},
 };
 
-pub(super) struct FlipDirectoryInput {
-    pub(super) table_id: TableId,
-    pub(super) expected_epoch: u64,
-    pub(super) op_id: Option<u64>,
-    pub(super) directory: PartitionDirectorySnapshot,
-    pub(super) replica_groups: Vec<ReplicaGroupRecord>,
-    pub(super) audit: Option<AuditInput>,
+pub(in crate::store) struct FlipDirectoryInput {
+    pub(in crate::store) table_id: TableId,
+    pub(in crate::store) expected_epoch: u64,
+    pub(in crate::store) op_id: Option<u64>,
+    pub(in crate::store) directory: PartitionDirectorySnapshot,
+    pub(in crate::store) replica_groups: Vec<ReplicaGroupRecord>,
+    pub(in crate::store) audit: Option<AuditInput>,
 }
 
 fn check_op_id(op: &TableSplitOp, expected: u64) -> ApplyResult<()> {
@@ -107,12 +107,11 @@ fn split_groups(
     Ok(Some([source, target]))
 }
 
-pub(super) fn apply_begin_table_split(
+pub(in crate::store) fn apply_begin_table_split(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     op: TableSplitOp,
 ) -> ApplyResult {
-    op.validate().map_err(ApplyRejection::invalid)?;
     if op.phase != TableSplitPhase::Preparing {
         return Err(
             ApplyRejection::invalid_arg("begin_table_split requires Preparing phase").into(),
@@ -173,14 +172,13 @@ pub(super) fn apply_begin_table_split(
     commit_topology_delta(tx, meta, None, delta)
 }
 
-pub(super) fn apply_split_transition(
+pub(in crate::store) fn apply_split_transition(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     table_id: TableId,
     op_id: u64,
     expected_groups: Option<[ReplicaGroupRecord; 2]>,
 ) -> ApplyResult {
-    table_id.validate().map_err(ApplyRejection::invalid)?;
     let key = table_id.get().to_be_bytes();
     let split_tbl = tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
     let mut op = TABLE_SPLIT_OPS_TABLE
@@ -245,13 +243,12 @@ pub(super) fn apply_split_transition(
     commit_topology_delta(tx, meta, None, delta)
 }
 
-pub(super) fn apply_complete_table_split(
+pub(in crate::store) fn apply_complete_table_split(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     table_id: TableId,
     op_id: u64,
 ) -> ApplyResult {
-    table_id.validate().map_err(ApplyRejection::invalid)?;
     let key = table_id.get().to_be_bytes();
     let mut split_tbl = tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
     let Some(op) = TABLE_SPLIT_OPS_TABLE.get_from(&split_tbl, key.as_slice())? else {
@@ -287,7 +284,7 @@ pub(super) fn apply_complete_table_split(
     commit_topology_delta(tx, meta, None, delta)
 }
 
-pub(super) fn apply_flip_partition_directory(
+pub(in crate::store) fn apply_flip_partition_directory(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     input: FlipDirectoryInput,
@@ -300,17 +297,6 @@ pub(super) fn apply_flip_partition_directory(
         mut replica_groups,
         audit,
     } = input;
-    table_id.validate().map_err(ApplyRejection::invalid)?;
-    directory.validate().map_err(ApplyRejection::invalid)?;
-    if directory.table_id != table_id {
-        return Err(ApplyRejection::invalid_arg(
-            "partition directory table_id mismatches command table_id",
-        )
-        .into());
-    }
-    for group in &replica_groups {
-        group.validate().map_err(ApplyRejection::invalid)?;
-    }
 
     ensure_no_pending_schema_publication(tx, table_id)?;
     let current = load_partition_directory(tx, table_id)?;

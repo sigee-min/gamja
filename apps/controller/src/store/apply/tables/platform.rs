@@ -1,6 +1,7 @@
 //! Only a fresh, empty table can receive an initial range. An adopted identity
 //! may already own data elsewhere and must never be placed by a retry.
 use super::*;
+use crate::store::apply::platform_ids::apply_reserve_platform_table_ids;
 use contracts::table::{PartitionId, PartitionRange, PlatformTableIdRecord};
 
 pub(super) fn bound(tx: &volume::kv::WriteTransaction<'_>, id: TableId) -> ApplyResult<bool> {
@@ -11,14 +12,13 @@ pub(super) fn bound(tx: &volume::kv::WriteTransaction<'_>, id: TableId) -> Apply
         .any(|r| r.table_id() == id))
 }
 
-pub(super) fn create(
+pub(in crate::store) fn create(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     record: PlatformTableIdRecord,
     expected_revision: u64,
     audit: Option<AuditInput>,
 ) -> ApplyResult {
-    record.validate().map_err(ApplyRejection::invalid)?;
     if meta.revision != expected_revision {
         return Err(ApplyRejection::conflict("stale platform placement revision").into());
     }

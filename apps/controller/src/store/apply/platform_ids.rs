@@ -95,7 +95,7 @@ fn decide_batch(
     Ok(binds)
 }
 
-pub(super) fn apply_reserve_platform_table_ids(
+pub(in crate::store) fn apply_reserve_platform_table_ids(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     records: Vec<PlatformTableIdRecord>,

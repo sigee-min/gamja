@@ -11,7 +11,7 @@ use crate::{
 use contracts::controller::{PeerRole, RevokeCertStatus};
 use model::Error;
 
-pub(super) fn apply_init_ca(
+pub(in crate::store) fn apply_init_ca(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     root: CaRootRecord,
@@ -32,7 +32,7 @@ pub(super) fn apply_init_ca(
     ))
 }
 
-pub(super) fn apply_issue_join_token(
+pub(in crate::store) fn apply_issue_join_token(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     record: JoinTokenRecord,
@@ -84,7 +84,7 @@ pub(super) fn apply_issue_join_token(
     ))
 }
 
-pub(super) fn apply_revoke_join_token(
+pub(in crate::store) fn apply_revoke_join_token(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     token_id: [u8; 16],
@@ -121,7 +121,7 @@ pub(super) fn apply_revoke_join_token(
     ))
 }
 
-pub(super) fn apply_enroll_cert(
+pub(in crate::store) fn apply_enroll_cert(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     token_id: [u8; 16],
@@ -173,7 +173,7 @@ pub(super) fn apply_enroll_cert(
     )
 }
 
-pub(super) fn apply_renew_cert(
+pub(in crate::store) fn apply_renew_cert(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cert_record: IssuedCertRecord,
@@ -219,7 +219,7 @@ pub(super) fn apply_renew_cert(
     )
 }
 
-pub(super) fn apply_revoke_cert(
+pub(in crate::store) fn apply_revoke_cert(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: RevokeCertCmd,

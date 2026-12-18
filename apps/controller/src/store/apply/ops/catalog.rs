@@ -43,7 +43,7 @@ fn next_hook_revision(meta: &RaftMeta) -> Result<u64, ApplyRejection> {
         .ok_or_else(|| ApplyRejection::resource_exhausted("hook revision exhausted"))
 }
 
-pub(super) fn apply_upsert_hook(
+pub(in crate::store) fn apply_upsert_hook(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     mut hook: HookUpsertRequest,
@@ -89,7 +89,7 @@ pub(super) fn apply_upsert_hook(
     ))
 }
 
-pub(super) fn apply_delete_hook(
+pub(in crate::store) fn apply_delete_hook(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     hook_id: String,
@@ -115,7 +115,7 @@ pub(super) fn apply_delete_hook(
 // Leave room in the default 64 MiB controller image for progress and recovery.
 const MAX_DLQ_BYTES: usize = 4 * 1024 * 1024;
 
-pub(super) fn apply_upsert_hook_dlq(
+pub(in crate::store) fn apply_upsert_hook_dlq(
     ctx: crate::store::apply::ApplyContext<'_>,
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
@@ -162,7 +162,7 @@ pub(super) fn apply_upsert_hook_dlq(
     ))
 }
 
-pub(super) fn apply_remove_hook_dlq(
+pub(in crate::store) fn apply_remove_hook_dlq(
     ctx: crate::store::apply::ApplyContext<'_>,
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
@@ -195,13 +195,12 @@ pub(super) fn apply_remove_hook_dlq(
     ))
 }
 
-pub(super) fn apply_upsert_tenant_quota(
+pub(in crate::store) fn apply_upsert_tenant_quota(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     quota: TenantQuota,
     audit: AuditInput,
 ) -> ApplyResult {
-    quota.validate().map_err(ApplyRejection::invalid)?;
     TENANT_QUOTAS_TABLE.put(tx, quota.tenant_id.as_bytes(), &quota)?;
 
     let mut delta = SnapshotDelta {
@@ -238,13 +237,12 @@ pub(super) fn apply_upsert_tenant_quota(
     finish_audited_op(tx, meta, audit, delta)
 }
 
-pub(super) fn apply_upsert_ilm_policy(
+pub(in crate::store) fn apply_upsert_ilm_policy(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     policy: IlmPolicy,
     audit: AuditInput,
 ) -> ApplyResult {
-    policy.validate().map_err(ApplyRejection::invalid)?;
     ILM_POLICIES_TABLE.put(tx, policy.policy_id.as_bytes(), &policy)?;
 
     let delta = SnapshotDelta {
@@ -257,13 +255,12 @@ pub(super) fn apply_upsert_ilm_policy(
     finish_audited_op(tx, meta, audit, delta)
 }
 
-pub(super) fn apply_upsert_snapshot_schedule(
+pub(in crate::store) fn apply_upsert_snapshot_schedule(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     schedule: SnapshotSchedule,
     audit: AuditInput,
 ) -> ApplyResult {
-    schedule.validate().map_err(ApplyRejection::invalid)?;
     SNAPSHOT_SCHEDULES_TABLE.put(tx, schedule.schedule_id.as_bytes(), &schedule)?;
 
     let delta = SnapshotDelta {

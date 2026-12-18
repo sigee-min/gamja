@@ -4,7 +4,7 @@ use crate::store::{
     AGENTS_TABLE, AUDIT_LOG, MAX_RECORDS, PrimaryClaimOutcome, REPLICA_GROUPS_TABLE,
     ReplicaTermPolicy,
     apply::events::{AgentStateChangePayload, FailoverCompletedPayload, encode_event_data},
-    commands::{AgentRoleUpdate, ApplyOutcome, RaftMeta, RejectedKind, RestoreGroupQuorumCmd},
+    commands::{AgentRoleUpdate, ApplyOutcome, RaftMeta, RestoreGroupQuorumCmd},
     same_membership,
     snapshot::SnapshotDelta,
 };
@@ -20,7 +20,7 @@ fn agent_record_limit() -> u64 {
     MAX_RECORDS
 }
 
-pub(super) fn apply_upsert_agent(
+pub(in crate::store) fn apply_upsert_agent(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     mut record: Box<AgentRecord>,
@@ -31,13 +31,7 @@ pub(super) fn apply_upsert_agent(
         let tbl = tx.open_table(AGENTS_TABLE.def())?;
         let prev = AGENTS_TABLE.get_from(&tbl, record.replica_id.as_bytes().as_slice())?;
         if prev.is_none() && tbl.len()? >= agent_record_limit() {
-            return Ok((
-                ApplyOutcome::Rejected {
-                    kind: RejectedKind::ResourceExhausted,
-                    message: "agents table limit reached".into(),
-                },
-                delta,
-            ));
+            return Err(ApplyRejection::resource_exhausted("agents table limit reached").into());
         }
         prev
     };
@@ -85,7 +79,7 @@ pub(super) fn apply_upsert_agent(
     ))
 }
 
-pub(super) fn apply_commit_failover_update(
+pub(in crate::store) fn apply_commit_failover_update(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     group_update: Option<ReplicaGroupRecord>,
@@ -116,7 +110,7 @@ pub(super) fn apply_commit_failover_update(
     ))
 }
 
-pub(super) fn apply_restore_group_quorum(
+pub(in crate::store) fn apply_restore_group_quorum(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: RestoreGroupQuorumCmd,
