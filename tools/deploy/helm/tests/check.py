@@ -378,6 +378,43 @@ def check_controller_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
     egress_ports = {p["port"] for rule in k8s_np["egress"] for p in rule.get("ports", [])}
     assert {53, 443}.issubset(egress_ports)
 
+    # 2c. Explicit controller -> agent :7000 egress rule (table DDL publication, splits, probes)
+    agent_egress_docs = render(
+        {
+            "networkPolicy": {
+                "ingressClients": [client],
+                "agentEgress": [
+                    {
+                        "namespace": "storage",
+                        "podLabels": {
+                            "app.kubernetes.io/part-of": "gamja",
+                            "app.kubernetes.io/component": "agent",
+                        },
+                    }
+                ],
+            }
+        },
+        chart=CTRL_CHART,
+        namespace="gamja-control",
+    )
+    agent_egress_np = one(agent_egress_docs, "NetworkPolicy")["spec"]
+    assert agent_egress_np["egress"] == [
+        {
+            "to": [
+                {
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "storage"}},
+                    "podSelector": {
+                        "matchLabels": {
+                            "app.kubernetes.io/part-of": "gamja",
+                            "app.kubernetes.io/component": "agent",
+                        }
+                    },
+                }
+            ],
+            "ports": [{"port": 7000, "protocol": "TCP"}],
+        }
+    ]
+
     # 3. Controller rejection matrix
     ctrl_invalid = [
         {**base_values, "replicas": 2},
@@ -385,6 +422,8 @@ def check_controller_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
         {**base_values, "replicas": 4},
         {"networkPolicy": {"enabled": True, "ingressClients": []}},
         {"networkPolicy": {"enabled": True, "ingressClients": [{"namespace": "storage", "podLabels": {}}]}},
+        {"networkPolicy": {"enabled": True, "ingressClients": [client], "agentEgress": [{"namespace": "storage", "podLabels": {}}]}},
+        {"networkPolicy": {"enabled": True, "ingressClients": [client], "agentEgress": [{"namespace": "storage", "podLabels": {"app.kubernetes.io/component": "agent"}, "port": 0}]}},
         {**base_values, "groupId": "00000000000000000000000000000000"},
         {**base_values, "ports": {"rpc": 9090, "metrics": 9090}},
         {**base_values, "consensus": {"heartbeatIntervalMs": 2000, "electionTimeoutMinMs": 1200, "electionTimeoutMaxMs": 2400}},

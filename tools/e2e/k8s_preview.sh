@@ -82,6 +82,8 @@ dump_k8s_diagnostics() {
     "gamja-control:statefulset/gamja-controller" \
     "gamja-system:deployment/gamja-edge-control" \
     "gamja-system:deployment/gamja-edge-data" \
+    "gamja-system:deployment/gamja-console-user" \
+    "gamja-system:deployment/gamja-gw-table" \
     "gamja-system:deployment/gamja-id-vault" \
     "gamja-system:statefulset/gamja-agent" \
     "gamja-system:deployment/gamja-operator-operator"; do
@@ -600,6 +602,9 @@ PY
     --set k8sEnroll.jwksConfigMap=k8s-oidc-jwks \
     --set 'networkPolicy.ingressClients[0].namespace=gamja-system' \
     --set 'networkPolicy.ingressClients[0].podLabels.app\.kubernetes\.io/part-of=gamja' \
+    --set 'networkPolicy.agentEgress[0].namespace=gamja-system' \
+    --set 'networkPolicy.agentEgress[0].podLabels.app\.kubernetes\.io/part-of=gamja' \
+    --set 'networkPolicy.agentEgress[0].podLabels.app\.kubernetes\.io/component=agent' \
     --wait --timeout 180s
 
   CONTROLLER_CA_PIN="$(kubectl -n gamja-control exec gamja-controller-0 -- cat /var/lib/gamja/controller/pki/ca.crt \

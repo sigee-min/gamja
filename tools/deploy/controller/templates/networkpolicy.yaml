@@ -48,7 +48,8 @@ spec:
     {{- end }}
   egress:
     {{- $needsJwksEgress := and .Values.k8sEnroll.enabled (not (empty .Values.k8sEnroll.jwksUrl)) }}
-    {{- if or (gt (int .Values.replicas) 1) $needsJwksEgress }}
+    {{- $hasAgentEgress := not (empty .Values.networkPolicy.agentEgress) }}
+    {{- if or (gt (int .Values.replicas) 1) $needsJwksEgress $hasAgentEgress }}
     {{- if gt (int .Values.replicas) 1 }}
     - to:
         - podSelector:
@@ -58,6 +59,7 @@ spec:
         - port: {{ int .Values.ports.rpc }}
           protocol: TCP
     {{- end }}
+    {{- if or (gt (int .Values.replicas) 1) $needsJwksEgress }}
     - to:
         {{- if ne .Values.networkPolicy.dnsNamespaceSelector nil }}
         - namespaceSelector:
@@ -70,6 +72,7 @@ spec:
           protocol: UDP
         - port: 53
           protocol: TCP
+    {{- end }}
     {{- if $needsJwksEgress }}
     - ports:
         - port: 443
@@ -81,6 +84,18 @@ spec:
             cidr: {{ . | quote }}
         {{- end }}
       {{- end }}
+    {{- end }}
+    {{- range .Values.networkPolicy.agentEgress }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .podLabels | nindent 14 }}
+      ports:
+        - port: {{ int (default 7000 .port) }}
+          protocol: TCP
     {{- end }}
     {{- else }}
     []
