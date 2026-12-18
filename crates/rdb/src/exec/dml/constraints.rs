@@ -6,7 +6,10 @@ use crate::{
     exec::{RdbEngine, plan::ParentKeyLookup, table_eval_columns, transaction::StatementSession},
     expr::{EvalContext, EvalRow, eval_expr, is_truthy},
     mvcc::{ReservationMode, UniqueConflictPolicy},
-    sql::parse_expr_str,
+    sql::{
+        ast::{OnConflictAction, OnConflictClause},
+        parse_expr_str,
+    },
     storage::{
         keys::{encode_order_key, index_entry_key, sequence_key, table_row_key, table_row_prefix},
         tuple::decode_tuple,
@@ -16,6 +19,59 @@ use contracts::rdb::{RdbError, RdbResult, RdbValue};
 use std::collections::BTreeSet;
 
 pub(super) type ConflictRow = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<RdbValue>);
+
+#[derive(Clone, Copy)]
+pub(super) enum ConflictTarget<'a> {
+    Any,
+    PrimaryKey,
+    UniqueIndex(&'a IndexMeta),
+}
+
+pub(super) fn resolve_conflict_target<'a>(
+    dctx: &'a DmlTableCtx<'a>,
+    on_conflict: &OnConflictClause,
+) -> RdbResult<ConflictTarget<'a>> {
+    if on_conflict.target_columns.is_empty() {
+        return match on_conflict.action {
+            OnConflictAction::DoNothing => Ok(ConflictTarget::Any),
+            OnConflictAction::DoUpdate(_) => Err(RdbError::syntax(
+                "ON CONFLICT DO UPDATE requires a conflict target",
+            )),
+        };
+    }
+    let mut target_set = BTreeSet::new();
+    for col in &on_conflict.target_columns {
+        let idx = dctx.tbl.column_index(col).ok_or_else(|| {
+            RdbError::undefined_column(format!("column \"{col}\" does not exist"))
+        })?;
+        if !target_set.insert(idx) {
+            return Err(RdbError::syntax(format!(
+                "duplicate column \"{col}\" in ON CONFLICT target"
+            )));
+        }
+    }
+    let pk_set: BTreeSet<usize> = dctx.tbl.primary_key_cols.iter().copied().collect();
+    if !pk_set.is_empty() && pk_set == target_set {
+        return Ok(ConflictTarget::PrimaryKey);
+    }
+    for ix in dctx
+        .indexes
+        .iter()
+        .filter(|i| i.unique && i.method == IndexMethod::BTree)
+    {
+        let ix_set: BTreeSet<usize> = ix
+            .columns
+            .iter()
+            .filter_map(|c| dctx.tbl.column_index(c))
+            .collect();
+        if ix_set.len() == ix.columns.len() && ix_set == target_set {
+            return Ok(ConflictTarget::UniqueIndex(ix));
+        }
+    }
+    Err(RdbError::syntax(
+        "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+    ))
+}
 
 fn unique_btree_entry_key(
     dctx: &DmlTableCtx<'_>,
@@ -188,11 +244,68 @@ impl RdbEngine {
         Ok(())
     }
 
+    fn find_pk_conflict_row(
+        &self,
+        dctx: &DmlTableCtx<'_>,
+        row_key: &[u8],
+    ) -> RdbResult<Option<ConflictRow>> {
+        let Some(existing_bytes) =
+            self.read_kv_in_tx(Some(dctx.tx_id), dctx.db, dctx.root_db_id, row_key, None)?
+        else {
+            return Ok(None);
+        };
+        let prefix = table_row_prefix(dctx.root_db_id, dctx.tbl.table_oid);
+        let existing_vals = decode_tuple(&existing_bytes, dctx.col_types, self.slab.as_ref())
+            .map_err(RdbError::from_model_error)?;
+        let pk = row_key[prefix.len()..].to_vec();
+        Ok(Some((row_key.to_vec(), pk, existing_bytes, existing_vals)))
+    }
+
+    fn find_index_conflict_row(
+        &self,
+        dctx: &DmlTableCtx<'_>,
+        ix: &IndexMeta,
+        values: &[RdbValue],
+    ) -> RdbResult<Option<ConflictRow>> {
+        let Some(ik) = unique_btree_entry_key(dctx, ix, values) else {
+            return Ok(None);
+        };
+        let Some(existing_pk) =
+            self.read_kv_in_tx(Some(dctx.tx_id), dctx.db, dctx.root_db_id, &ik, None)?
+        else {
+            return Ok(None);
+        };
+        let rk = table_row_key(dctx.root_db_id, dctx.tbl.table_oid, &existing_pk);
+        let Some(existing_bytes) =
+            self.read_kv_in_tx(Some(dctx.tx_id), dctx.db, dctx.root_db_id, &rk, None)?
+        else {
+            return Ok(None);
+        };
+        let existing_vals = decode_tuple(&existing_bytes, dctx.col_types, self.slab.as_ref())
+            .map_err(RdbError::from_model_error)?;
+        Ok(Some((rk, existing_pk, existing_bytes, existing_vals)))
+    }
+
+    fn unique_index_entry_exists(
+        &self,
+        dctx: &DmlTableCtx<'_>,
+        ix: &IndexMeta,
+        values: &[RdbValue],
+    ) -> RdbResult<bool> {
+        let Some(ik) = unique_btree_entry_key(dctx, ix, values) else {
+            return Ok(false);
+        };
+        Ok(self
+            .read_kv_in_tx(Some(dctx.tx_id), dctx.db, dctx.root_db_id, &ik, None)?
+            .is_some())
+    }
+
     pub(super) fn find_conflict_row(
         &self,
         dctx: &DmlTableCtx<'_>,
         row_key: &[u8],
         values: &[RdbValue],
+        target: Option<ConflictTarget<'_>>,
     ) -> RdbResult<Option<ConflictRow>> {
         // Reserve the primary key and all non-null unique B-tree index keys in canonical order
         // BEFORE checking storage so concurrent transactions cannot both observe a key as absent.
@@ -204,35 +317,59 @@ impl RdbEngine {
             UniqueConflictPolicy::UniqueViolation,
         )?;
 
-        let prefix = table_row_prefix(dctx.root_db_id, dctx.tbl.table_oid);
-        if let Some(existing_bytes) =
-            self.read_kv_in_tx(Some(dctx.tx_id), dctx.db, dctx.root_db_id, row_key, None)?
+        match target {
+            Some(ConflictTarget::PrimaryKey) => {
+                if let Some(row) = self.find_pk_conflict_row(dctx, row_key)? {
+                    return Ok(Some(row));
+                }
+            }
+            Some(ConflictTarget::UniqueIndex(target_ix)) => {
+                if let Some(row) = self.find_index_conflict_row(dctx, target_ix, values)? {
+                    return Ok(Some(row));
+                }
+            }
+            Some(ConflictTarget::Any) => {
+                if let Some(row) = self.find_pk_conflict_row(dctx, row_key)? {
+                    return Ok(Some(row));
+                }
+                for ix in dctx
+                    .indexes
+                    .iter()
+                    .filter(|i| i.unique && i.method == IndexMethod::BTree)
+                {
+                    if let Some(row) = self.find_index_conflict_row(dctx, ix, values)? {
+                        return Ok(Some(row));
+                    }
+                }
+                return Ok(None);
+            }
+            None => {}
+        }
+
+        if !matches!(target, Some(ConflictTarget::PrimaryKey))
+            && self
+                .read_kv_in_tx(Some(dctx.tx_id), dctx.db, dctx.root_db_id, row_key, None)?
+                .is_some()
         {
-            let existing_vals = decode_tuple(&existing_bytes, dctx.col_types, self.slab.as_ref())
-                .map_err(RdbError::from_model_error)?;
-            let pk = row_key[prefix.len()..].to_vec();
-            return Ok(Some((row_key.to_vec(), pk, existing_bytes, existing_vals)));
+            return Err(RdbError::unique_violation(format!(
+                "duplicate key value violates primary key constraint on table \"{}\"",
+                dctx.tbl.name
+            )));
         }
         for ix in dctx
             .indexes
             .iter()
             .filter(|i| i.unique && i.method == IndexMethod::BTree)
         {
-            let Some(ik) = unique_btree_entry_key(dctx, ix, values) else {
-                continue;
-            };
-            if let Some(existing_pk) =
-                self.read_kv_in_tx(Some(dctx.tx_id), dctx.db, dctx.root_db_id, &ik, None)?
+            if matches!(target, Some(ConflictTarget::UniqueIndex(t)) if t.index_oid == ix.index_oid)
             {
-                let rk = table_row_key(dctx.root_db_id, dctx.tbl.table_oid, &existing_pk);
-                if let Some(existing_bytes) =
-                    self.read_kv_in_tx(Some(dctx.tx_id), dctx.db, dctx.root_db_id, &rk, None)?
-                {
-                    let existing_vals =
-                        decode_tuple(&existing_bytes, dctx.col_types, self.slab.as_ref())
-                            .map_err(RdbError::from_model_error)?;
-                    return Ok(Some((rk, existing_pk, existing_bytes, existing_vals)));
-                }
+                continue;
+            }
+            if self.unique_index_entry_exists(dctx, ix, values)? {
+                return Err(RdbError::unique_violation(format!(
+                    "duplicate key value violates unique index \"{}\"",
+                    ix.name
+                )));
             }
         }
         Ok(None)

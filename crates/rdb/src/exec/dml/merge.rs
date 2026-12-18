@@ -45,9 +45,7 @@ impl RdbEngine {
             if self.compute_pk_bytes(&ctx, values)? != pk {
                 return Err(RdbError::internal("merge primary key mismatch"));
             }
-            if self.find_conflict_row(&ctx, &key, values)?.is_some() {
-                return Err(RdbError::unique_violation("merge unique key collision"));
-            }
+            self.find_conflict_row(&ctx, &key, values, None)?;
             self.stage_insert(&ctx, &key, &pk, values)?;
         } else if let Some(raw) = self.read_kv_in_tx(Some(tx_id), db, db.db_id, &key, None)? {
             let old = crate::storage::tuple::decode_tuple(&raw, &types, self.slab.as_ref())?;
