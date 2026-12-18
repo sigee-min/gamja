@@ -20,6 +20,13 @@ pub struct DecisionAuthority {
     pub term: AuthorityTerm,
 }
 
+impl DecisionAuthority {
+    fn validate(self) -> Result<()> {
+        self.group.validate()?;
+        self.term.validate()
+    }
+}
+
 /// A durable branch ID has exactly one decision row across all storage engines.
 /// Revisions are never reset, including after deletion. No clock releases a hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +46,14 @@ pub struct BranchPlacement {
     pub shard: u32,
     pub epoch: u64,
     pub revision: u64,
+}
+
+impl BranchPlacement {
+    fn same_owner_monotone(self, old: Self) -> bool {
+        self.shard == old.shard
+            && self.participant.group == old.participant.group
+            && self.participant.term >= old.participant.term
+    }
 }
 
 /// Original partition ownership is part of the durable decision, independent
@@ -62,13 +77,25 @@ impl TableForkBinding {
     }
 }
 
-macro_rules! versioned_binary_serde {
-    ($ty:ident, $remote:ident, $remote_str:literal, $ver:literal, $ver_err:literal, $val_err:literal) => {
+macro_rules! versioned_struct {
+    (
+        $(#[$meta:meta])*
+        pub struct $ty:ident ($ty_str:literal, $remote:ident, $remote_str:literal, $ver:literal, $ver_err:literal, $val_err:literal) {
+            $( $(#[$fmeta:meta])* pub $field:ident: $fty:ty, )*
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct $ty {
+            $( $(#[$fmeta])* pub $field: $fty, )*
+        }
+        #[derive(Serialize, Deserialize)]
+        #[serde(remote = $ty_str)]
+        struct $remote {
+            $( $field: $fty, )*
+        }
         impl Serialize for $ty {
-            fn serialize<S: serde::Serializer>(
-                &self,
-                s: S,
-            ) -> std::result::Result<S::Ok, S::Error> {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
                 if s.is_human_readable() {
                     $remote::serialize(self, s)
                 } else {
@@ -80,9 +107,7 @@ macro_rules! versioned_binary_serde {
             }
         }
         impl<'de> Deserialize<'de> for $ty {
-            fn deserialize<D: serde::Deserializer<'de>>(
-                d: D,
-            ) -> std::result::Result<Self, D::Error> {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
                 if d.is_human_readable() {
                     $remote::deserialize(d)
                 } else {
@@ -92,8 +117,7 @@ macro_rules! versioned_binary_serde {
                     if ver != $ver {
                         return Err(serde::de::Error::custom($ver_err));
                     }
-                    val.validate()
-                        .map_err(|_| serde::de::Error::custom($val_err))?;
+                    val.validate().map_err(|_| serde::de::Error::custom($val_err))?;
                     Ok(val)
                 }
             }
@@ -101,38 +125,19 @@ macro_rules! versioned_binary_serde {
     };
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BranchReservation {
-    pub branch: String,
-    pub revision: u64,
-    pub incarnation: u64,
-    pub operation: [u8; 16],
-    pub placement: BranchPlacement,
-    pub phase: BranchPhase,
-    /// None for a single physical owner. The coordinator group remains
-    /// stable across leadership changes for a distributed table fork.
-    pub fork: Option<Box<TableForkBinding>>,
+versioned_struct! {
+    pub struct BranchReservation ("BranchReservation", BranchReservationSerde, "BranchReservationSerde", 3, "invalid branch reservation version", "invalid branch reservation") {
+        pub branch: String,
+        pub revision: u64,
+        pub incarnation: u64,
+        pub operation: [u8; 16],
+        pub placement: BranchPlacement,
+        pub phase: BranchPhase,
+        /// None for a single physical owner. The coordinator group remains
+        /// stable across leadership changes for a distributed table fork.
+        pub fork: Option<Box<TableForkBinding>>,
+    }
 }
-
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "BranchReservation")]
-struct BranchReservationSerde {
-    branch: String,
-    revision: u64,
-    incarnation: u64,
-    operation: [u8; 16],
-    placement: BranchPlacement,
-    phase: BranchPhase,
-    fork: Option<Box<TableForkBinding>>,
-}
-versioned_binary_serde!(
-    BranchReservation,
-    BranchReservationSerde,
-    "BranchReservationSerde",
-    3,
-    "invalid branch reservation version",
-    "invalid branch reservation"
-);
 
 impl BranchReservation {
     /// Physical high water survives frame removal. A delayed install must never
@@ -224,8 +229,7 @@ impl BranchReservation {
 
     pub fn validate(&self) -> Result<()> {
         crate::validation::validate_branch_id(&self.branch)?;
-        self.placement.participant.group.validate()?;
-        self.placement.participant.term.validate()?;
+        self.placement.participant.validate()?;
         if let Some(fork) = &self.fork {
             let owners = fork.owners()?;
             if fork.created_ms == 0
@@ -261,12 +265,9 @@ impl BranchReservation {
         };
         if old.validate().is_err()
             || self.branch != old.branch
-            || (old.phase != Vacant && self.fork != old.fork)
             || (old.phase != Vacant
-                && old.fork.is_some()
-                && (self.placement.participant.group != old.placement.participant.group
-                    || self.placement.shard != old.placement.shard
-                    || self.placement.participant.term < old.placement.participant.term))
+                && (self.fork != old.fork
+                    || (old.fork.is_some() && !self.placement.same_owner_monotone(old.placement))))
             || old.revision.checked_add(1) != Some(self.revision)
             || self.placement.epoch < old.placement.epoch
             || self.placement.revision < old.placement.revision
@@ -280,9 +281,7 @@ impl BranchReservation {
             (Live, Deleting) => {
                 self.incarnation == old.incarnation
                     && self.operation != old.operation
-                    && self.placement.shard == old.placement.shard
-                    && self.placement.participant.group == old.placement.participant.group
-                    && self.placement.participant.term >= old.placement.participant.term
+                    && self.placement.same_owner_monotone(old.placement)
             }
             (Inspect, Creating) | (Creating, Live) | (Deleting, Vacant) => {
                 self.operation == old.operation
@@ -294,50 +293,27 @@ impl BranchReservation {
     }
 }
 
-/// A projection ID has one claim regardless of requested mode or origin.
-/// A vacant row remains as the high water mark for delayed deletes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProjectionClaim {
-    pub id: crate::projection_id::ProjectionId,
-    pub revision: u64,
-    pub incarnation: u64,
-    pub operation: [u8; 16],
-    pub fingerprint: [u8; 32],
-    pub placement: BranchPlacement,
-    pub phase: BranchPhase,
-    pub origin: Option<Box<BranchReservation>>,
+versioned_struct! {
+    /// A projection ID has one claim regardless of requested mode or origin.
+    /// A vacant row remains as the high water mark for delayed deletes.
+    pub struct ProjectionClaim ("ProjectionClaim", ProjectionClaimSerde, "ProjectionClaimSerde", 3, "invalid projection claim version", "invalid projection claim") {
+        pub id: crate::projection_id::ProjectionId,
+        pub revision: u64,
+        pub incarnation: u64,
+        pub operation: [u8; 16],
+        pub fingerprint: [u8; 32],
+        pub placement: BranchPlacement,
+        pub phase: BranchPhase,
+        pub origin: Option<Box<BranchReservation>>,
+    }
 }
-
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "ProjectionClaim")]
-struct ProjectionClaimSerde {
-    id: crate::projection_id::ProjectionId,
-    revision: u64,
-    incarnation: u64,
-    operation: [u8; 16],
-    fingerprint: [u8; 32],
-    placement: BranchPlacement,
-    phase: BranchPhase,
-    origin: Option<Box<BranchReservation>>,
-}
-versioned_binary_serde!(
-    ProjectionClaim,
-    ProjectionClaimSerde,
-    "ProjectionClaimSerde",
-    3,
-    "invalid projection claim version",
-    "invalid projection claim"
-);
 
 impl ProjectionClaim {
     pub fn lookup(
         port: &dyn DecisionPort,
         id: &crate::projection_id::ProjectionId,
     ) -> Result<Option<Self>> {
-        match port.decision(&DecisionRequest::Branch {
-            authority: None,
-            request: Box::new(BranchDecision::ProjectionRead(id.clone())),
-        })? {
+        match branch_call(port, BranchDecision::ProjectionRead(id.clone()))? {
             DecisionReply::Projection(row)
                 if row
                     .as_ref()
@@ -353,14 +329,11 @@ impl ProjectionClaim {
         if !self.follows(prior) {
             return Err(Error::conflict("invalid projection transition"));
         }
-        let request = BranchDecision::ProjectionCas {
+        let req = BranchDecision::ProjectionCas {
             expected: prior.cloned().map(Box::new),
             next: Box::new(self.clone()),
         };
-        match port.decision(&DecisionRequest::Branch {
-            authority: None,
-            request: Box::new(request),
-        })? {
+        match branch_call(port, req)? {
             DecisionReply::Projection(Some(row)) if *row == self => Ok(self),
             DecisionReply::Rejected => Err(Error::conflict("projection placement changed")),
             _ => Err(Error::outcome_unknown("projection transition unresolved")),
@@ -369,8 +342,7 @@ impl ProjectionClaim {
 
     pub fn validate(&self) -> Result<()> {
         let p = self.placement;
-        p.participant.group.validate()?;
-        p.participant.term.validate()?;
+        p.participant.validate()?;
         if self.incarnation == 0
             || self.revision < self.incarnation
             || p.epoch == 0
@@ -384,9 +356,7 @@ impl ProjectionClaim {
             origin.validate()?;
             if origin.phase != BranchPhase::Live
                 || origin.fork.is_some()
-                || origin.placement.participant.group != p.participant.group
-                || origin.placement.shard != p.shard
-                || origin.placement.participant.term > p.participant.term
+                || !p.same_owner_monotone(origin.placement)
                 || origin.placement.epoch > p.epoch
                 || origin.placement.revision > p.revision
             {
@@ -420,9 +390,7 @@ impl ProjectionClaim {
         self.incarnation == old.incarnation
             && self.origin == old.origin
             && self.fingerprint == old.fingerprint
-            && self.placement.shard == old.placement.shard
-            && self.placement.participant.group == old.placement.participant.group
-            && self.placement.participant.term >= old.placement.participant.term
+            && self.placement.same_owner_monotone(old.placement)
             && match (old.phase, self.phase) {
                 (Inspect, Creating | Vacant) | (Creating, Live | Vacant) | (Deleting, Vacant) => {
                     self.operation == old.operation
@@ -431,6 +399,16 @@ impl ProjectionClaim {
                 _ => false,
             }
     }
+}
+
+fn branch_call<T: DecisionPort + ?Sized>(
+    port: &T,
+    request: BranchDecision,
+) -> Result<DecisionReply> {
+    port.decision(&DecisionRequest::Branch {
+        authority: None,
+        request: Box::new(request),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -642,11 +620,7 @@ impl DecisionId {
 
     fn validate(&self) -> Result<()> {
         self.transaction.validate()?;
-        if let Some(a) = self.authority {
-            a.group.validate()?;
-            a.term.validate()?;
-        }
-        Ok(())
+        self.authority.map_or(Ok(()), DecisionAuthority::validate)
     }
 
     /// Attempts have disjoint action namespaces, including after token reuse.
@@ -1028,7 +1002,7 @@ impl DecisionRequest {
         use DecisionRequest::*;
         match self {
             Branch { authority, request } => {
-                authority.is_none_or(|a| a.group.validate().is_ok() && a.term.validate().is_ok())
+                authority.is_none_or(|a| a.validate().is_ok())
                     && match request.as_ref() {
                         BranchDecision::ProjectionRead(_) => true,
                         BranchDecision::ProjectionCas { expected, next } => {
@@ -1147,11 +1121,7 @@ pub trait BranchWriterPort: BranchReservationPort {
 
 impl<T: DecisionPort + ?Sized> BranchReservationPort for T {
     fn branch_decision(&self, request: BranchDecision) -> Result<Option<BranchReservation>> {
-        let reply = self.decision(&DecisionRequest::Branch {
-            authority: None,
-            request: Box::new(request.clone()),
-        })?;
-        match reply {
+        match branch_call(self, request.clone())? {
             DecisionReply::Branch(row)
                 if match &request {
                     BranchDecision::ProjectionRead(_)
@@ -1193,14 +1163,8 @@ impl DecisionPort for TestDecisions {
     fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply> {
         assert!(request.is_valid());
         let mut rows = self.0.lock();
-        let id = match request {
-            DecisionRequest::Lookup(id) => *id,
-            DecisionRequest::Reserve(r)
-            | DecisionRequest::Decide { reservation: r, .. }
-            | DecisionRequest::Ack { reservation: r, .. } => r.id,
-            DecisionRequest::Branch { .. } | DecisionRequest::Unresolved { .. } => {
-                panic!("unexpected test request")
-            }
+        let Some(id) = request.id() else {
+            panic!("unexpected test request");
         };
         let row = rows.iter_mut().find(|r| r.reservation.id == id);
         let now = model::time::now_ms();
