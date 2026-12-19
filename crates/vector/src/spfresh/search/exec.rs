@@ -239,7 +239,7 @@ where
                     query_norm_sq,
                     candidate_cap,
                     rq,
-                    lists: &loaded,
+                    lists: &mut loaded,
                     workers,
                 },
                 &mut allow_id,

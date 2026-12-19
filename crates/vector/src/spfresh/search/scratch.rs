@@ -6,10 +6,13 @@ use std::{collections::BinaryHeap, sync::Arc};
 
 use model::IntHashMap;
 
-use super::super::{
-    PostingListId, VectorRecordId,
-    cascade::{ApproxCandidate, OrderedF32, RerankCandidate, ShortlistEntry},
-    list::PostingList,
+use super::{
+    super::{
+        PostingListId, VectorRecordId,
+        cascade::{ApproxCandidate, OrderedF32, RerankCandidate, ShortlistEntry},
+        list::PostingList,
+    },
+    parallel::ParallelScratch,
 };
 use crate::{Error, PreparedQuery, Result};
 
@@ -145,6 +148,7 @@ pub struct SearchScratch {
     pub(crate) query: QueryScratch,
     pub(crate) stage1: Stage1Buffer,
     pub(crate) rerank: RerankBuffer,
+    pub(crate) parallel: ParallelScratch,
     pub(crate) reserved_bytes: usize,
 }
 
@@ -166,5 +170,6 @@ impl SearchScratch {
                 * std::mem::size_of::<(PostingListId, usize, VectorRecordId)>()
             + self.rerank.rerank_vecs.capacity() * 4
             + self.rerank.decode_scratch.capacity() * 4
+            + self.parallel.capacity_bytes()
     }
 }
