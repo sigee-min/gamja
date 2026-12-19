@@ -2712,6 +2712,82 @@ async fn ordinal_order_by_and_group_by_bind_expanded_projection() {
         assert_eq!(got, expected, "nulls: {sql}");
         assert_eq!(got, eq, "nulls equiv: {sql} vs {equiv_sql}");
     }
+
+    // 4. Direct slot binding for aliases, duplicate output names, unprojected group keys, and lazy fallback.
+    for (sql, equiv_sql, expected) in [
+        (
+            "SELECT score AS grp, grp AS score FROM t ORDER BY grp DESC NULLS LAST, t.grp ASC",
+            "SELECT score AS grp, grp AS score FROM t ORDER BY t.score DESC NULLS LAST, t.grp ASC",
+            vec![
+                vec![I4(30), t("a")],
+                vec![I4(20), t("b")],
+                vec![I4(10), t("b")],
+                vec![Null, t("c")],
+            ],
+        ),
+        (
+            "SELECT score AS x, id AS x FROM t ORDER BY x DESC NULLS LAST, id ASC",
+            "SELECT score AS x, id AS x FROM t ORDER BY 1 DESC NULLS LAST, 2 ASC",
+            vec![
+                vec![I4(30), I4(1)],
+                vec![I4(20), I4(3)],
+                vec![I4(10), I4(2)],
+                vec![Null, I4(4)],
+            ],
+        ),
+        (
+            "SELECT id FROM t GROUP BY id, score + 0, grp ORDER BY t.grp DESC, t.id ASC",
+            "SELECT id FROM t GROUP BY id, score + 0, grp ORDER BY grp DESC, id ASC",
+            vec![vec![I4(4)], vec![I4(2)], vec![I4(3)], vec![I4(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY grp ORDER BY grp ASC",
+            "SELECT COUNT(*) FROM t GROUP BY grp ORDER BY t.grp ASC",
+            vec![vec![I8(1)], vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT id, grp, score FROM t ORDER BY grp ASC, score + 0 DESC NULLS LAST, id ASC",
+            "SELECT id, grp, score FROM t ORDER BY 2 ASC, 3 DESC NULLS LAST, 1 ASC",
+            vec![
+                vec![I4(1), t("a"), I4(30)],
+                vec![I4(3), t("b"), I4(20)],
+                vec![I4(2), t("b"), I4(10)],
+                vec![I4(4), t("c"), Null],
+            ],
+        ),
+    ] {
+        let got: Vec<_> = h
+            .exec(&s, sql)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        let eq: Vec<_> = h
+            .exec(&s, equiv_sql)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(got, expected, "bound: {sql}");
+        assert_eq!(got, eq, "bound equiv: {sql} vs {equiv_sql}");
+    }
+    for sql in [
+        "SELECT grp FROM t WHERE 1 = 0 ORDER BY missing_col",
+        "SELECT grp FROM t GROUP BY grp HAVING 1 = 0 ORDER BY missing_col",
+    ] {
+        assert!(h.exec(&s, sql).await.rows.is_empty(), "empty: {sql}");
+    }
+    assert_eq!(
+        h.err(
+            &s,
+            "SELECT grp FROM t GROUP BY grp ORDER BY 1/0, missing_col"
+        )
+        .await
+        .code,
+        RdbErrorCode::DivisionByZero
+    );
 }
 
 #[tokio::test]

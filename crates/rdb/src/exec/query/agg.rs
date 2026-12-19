@@ -17,11 +17,7 @@ use std::cmp::Ordering;
 
 pub(super) type OrderKeys = Vec<Vec<RdbValue>>;
 
-#[derive(Clone, Copy)]
-struct GroupInput<'a> {
-    columns: &'a [(Option<String>, String)],
-    rows: &'a [&'a Vec<RdbValue>],
-}
+type GroupInput<'a> = (&'a [(Option<String>, String)], &'a [&'a Vec<RdbValue>]);
 
 #[derive(Clone, Copy)]
 enum GroupExpr<'a> {
@@ -31,6 +27,7 @@ enum GroupExpr<'a> {
 
 enum OrderKey<'a> {
     Output(usize),
+    Fallback(usize),
     Expr(&'a Expr),
 }
 
@@ -168,6 +165,12 @@ pub(super) fn eval_grouped_select(
     };
 
     let mut groups: Vec<(Vec<RdbValue>, Vec<&Vec<RdbValue>>)> = Vec::new();
+    let mut ctx = EvalContext {
+        session,
+        params,
+        region,
+        outbox,
+    };
     for row in &rel.rows {
         session.check_timeout()?;
         let erow = EvalRow {
@@ -178,15 +181,7 @@ pub(super) fn eval_grouped_select(
         for ge in &group_keys {
             let val = match ge {
                 GroupExpr::Column(col_idx) => row[*col_idx].clone(),
-                GroupExpr::Expr(expr) => {
-                    let mut ctx = EvalContext {
-                        session,
-                        params,
-                        region,
-                        outbox,
-                    };
-                    eval_expr(expr, &erow, &mut ctx)?
-                }
+                GroupExpr::Expr(expr) => eval_expr(expr, &erow, &mut ctx)?,
             };
             key.push(val);
         }
@@ -265,10 +260,7 @@ pub(super) fn eval_grouped_select(
             order_keys.push(scope.eval_keys(
                 &projected,
                 group_key,
-                Some(GroupInput {
-                    columns: &rel.columns,
-                    rows: group_rows,
-                }),
+                Some((&rel.columns, group_rows)),
                 session,
             )?);
         }
@@ -442,7 +434,6 @@ struct OrderByScope<'a> {
     region: &'a str,
     columns: Vec<(Option<String>, String)>,
     group_key_indices: Vec<usize>,
-    output_len: usize,
 }
 
 impl<'a> OrderByScope<'a> {
@@ -454,18 +445,8 @@ impl<'a> OrderByScope<'a> {
         params: &'a [RdbValue],
         region: &'a str,
     ) -> RdbResult<Self> {
-        let output_len = out_cols.len();
-        let keys = order_by
-            .iter()
-            .map(|item| {
-                Ok(match resolve_ordinal("ORDER BY", &item.expr, output_len)? {
-                    Some(idx) => OrderKey::Output(idx),
-                    None => OrderKey::Expr(&item.expr),
-                })
-            })
-            .collect::<RdbResult<_>>()?;
         let mut columns = Vec::with_capacity(
-            output_len + group_by.map_or(input_cols.len(), <[GroupExpr<'_>]>::len),
+            out_cols.len() + group_by.map_or(input_cols.len(), <[GroupExpr<'_>]>::len),
         );
         columns.extend(out_cols.iter().map(|c| (None, c.name.clone())));
         let mut group_key_indices = Vec::new();
@@ -487,13 +468,41 @@ impl<'a> OrderByScope<'a> {
                 }
             }
         }
+        let keys: Vec<OrderKey<'a>> = order_by
+            .iter()
+            .map(|item| {
+                if let Some(idx) = resolve_ordinal("ORDER BY", &item.expr, out_cols.len())? {
+                    return Ok(OrderKey::Output(idx));
+                }
+                Ok(match &item.expr {
+                    Expr::Column { table, name } => {
+                        match resolve_column_index(&columns, table.as_deref(), name) {
+                            Some(slot) if slot < out_cols.len() => OrderKey::Output(slot),
+                            Some(slot) => {
+                                let fb = slot - out_cols.len();
+                                OrderKey::Fallback(if group_by.is_some() {
+                                    group_key_indices[fb]
+                                } else {
+                                    fb
+                                })
+                            }
+                            None => OrderKey::Expr(&item.expr),
+                        }
+                    }
+                    _ => OrderKey::Expr(&item.expr),
+                })
+            })
+            .collect::<RdbResult<_>>()?;
+        if !keys.iter().any(|k| matches!(k, OrderKey::Expr(_))) {
+            columns.clear();
+            group_key_indices.clear();
+        }
         Ok(Self {
             keys,
             params,
             region,
             columns,
             group_key_indices,
-            output_len,
         })
     }
 
@@ -504,26 +513,28 @@ impl<'a> OrderByScope<'a> {
         group: Option<GroupInput<'_>>,
         session: &crate::exec::transaction::StatementSession<'_>,
     ) -> RdbResult<Vec<RdbValue>> {
-        debug_assert_eq!(projected.len(), self.output_len);
-        let mut values = Vec::with_capacity(self.columns.len());
-        values.extend_from_slice(projected);
-        if group.is_some() {
-            for &key_idx in &self.group_key_indices {
-                values.push(fallback[key_idx].clone());
-            }
-        } else {
-            values.extend_from_slice(fallback);
-        }
-        let sort_erow = EvalRow {
-            columns: &self.columns,
-            values: &values,
-        };
+        let mut values: Option<Vec<RdbValue>> = None;
         let mut keys = Vec::with_capacity(self.keys.len());
         let mut dummy_outbox = Vec::new();
         for key in &self.keys {
             let val = match key {
                 OrderKey::Output(idx) => projected[*idx].clone(),
+                OrderKey::Fallback(idx) => fallback[*idx].clone(),
                 OrderKey::Expr(expr) => {
+                    let row_vals = values.get_or_insert_with(|| {
+                        let mut v = Vec::with_capacity(self.columns.len());
+                        v.extend_from_slice(projected);
+                        if group.is_some() {
+                            v.extend(self.group_key_indices.iter().map(|&i| fallback[i].clone()));
+                        } else {
+                            v.extend_from_slice(fallback);
+                        }
+                        v
+                    });
+                    let sort_erow = EvalRow {
+                        columns: &self.columns,
+                        values: row_vals,
+                    };
                     let mut ctx = EvalContext {
                         session,
                         params: self.params,
@@ -531,14 +542,9 @@ impl<'a> OrderByScope<'a> {
                         outbox: &mut dummy_outbox,
                     };
                     match group {
-                        Some(group) => eval_agg_expr(
-                            expr,
-                            &sort_erow,
-                            group.columns,
-                            group.rows,
-                            session,
-                            &mut ctx,
-                        )?,
+                        Some((cols, rows)) => {
+                            eval_agg_expr(expr, &sort_erow, cols, rows, session, &mut ctx)?
+                        }
                         None => eval_expr(expr, &sort_erow, &mut ctx)?,
                     }
                 }
@@ -559,28 +565,18 @@ pub(super) fn sort_projected_rows(
         proj_rows.into_iter().zip(order_keys).collect();
     keyed.sort_by(|(_, ka), (_, kb)| {
         for (i, item) in order_by.iter().enumerate() {
-            let va = &ka[i];
-            let vb = &kb[i];
+            let (va, vb) = (&ka[i], &kb[i]);
+            let nulls_ord = if item.nulls_first.unwrap_or(item.desc) {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
             let ord = match (va.is_null(), vb.is_null()) {
                 (true, true) => Ordering::Equal,
-                (true, false) => {
-                    if item.nulls_first.unwrap_or(item.desc) {
-                        Ordering::Less
-                    } else {
-                        Ordering::Greater
-                    }
-                }
-                (false, true) => {
-                    if item.nulls_first.unwrap_or(item.desc) {
-                        Ordering::Greater
-                    } else {
-                        Ordering::Less
-                    }
-                }
-                (false, false) => {
-                    let raw = compare_values(va, vb);
-                    if item.desc { raw.reverse() } else { raw }
-                }
+                (true, false) => nulls_ord,
+                (false, true) => nulls_ord.reverse(),
+                (false, false) if item.desc => compare_values(va, vb).reverse(),
+                (false, false) => compare_values(va, vb),
             };
             if ord != Ordering::Equal {
                 return ord;
