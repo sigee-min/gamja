@@ -44,11 +44,10 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 use tokio::{
     net::TcpListener,
-    sync::{Notify, watch},
+    sync::watch,
     task::{JoinHandle, JoinSet},
 };
 
@@ -216,9 +215,6 @@ struct IdpState {
     disc: Mutex<Value>,
     discovery_hits: AtomicUsize,
     jwks_hits: AtomicUsize,
-    fail_next: AtomicUsize,
-    jwks_delay_ms: AtomicUsize,
-    jwks_delay_started: Notify,
     flow: Mutex<Option<(String, String)>>,
     clock: Arc<dyn Clock>,
     sub: String,
@@ -335,9 +331,6 @@ impl MockOidcIdpBuilder {
             disc: Mutex::new(disc),
             discovery_hits: AtomicUsize::new(0),
             jwks_hits: AtomicUsize::new(0),
-            fail_next: AtomicUsize::new(0),
-            jwks_delay_ms: AtomicUsize::new(0),
-            jwks_delay_started: Notify::new(),
             flow: Mutex::new(None),
             clock: self.clock,
             sub: self.sub,
@@ -391,16 +384,6 @@ impl MockOidcIdpBuilder {
 }
 
 async fn handle_request(s: &IdpState, req: Request<Incoming>) -> Response<Full<Bytes>> {
-    if s.fail_next
-        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-        .is_ok()
-    {
-        return Response::builder()
-            .status(503)
-            .header("content-type", "text/plain")
-            .body(Full::new(Bytes::from_static(b"outage")))
-            .unwrap();
-    }
     let path = req.uri().path().to_owned();
     let query = req.uri().query().unwrap_or("").to_owned();
     match path.as_str() {
@@ -410,11 +393,6 @@ async fn handle_request(s: &IdpState, req: Request<Incoming>) -> Response<Full<B
         }
         "/jwks" | "/openid/v1/jwks" | "/custom-jwks" => {
             s.jwks_hits.fetch_add(1, Ordering::SeqCst);
-            let d = s.jwks_delay_ms.load(Ordering::SeqCst);
-            if d > 0 {
-                s.jwks_delay_started.notify_one();
-                tokio::time::sleep(Duration::from_millis(d as u64)).await;
-            }
             json_resp(200, s.jwks.lock().to_string())
         }
         "/authorize" => {
@@ -630,40 +608,5 @@ impl MockOidcIdp {
 
     pub fn jwks(&self) -> Value {
         self.state.jwks.lock().clone()
-    }
-
-    pub fn set_jwks(&self, jwks: Value) {
-        *self.state.jwks.lock() = jwks;
-    }
-
-    /// Rotate the active signing key and publish the new key in JWKS (optionally retaining old keys).
-    pub fn rotate_key(&self, new_key: OidcSigningKey, keep_previous: bool) {
-        let new_jwk = new_key.jwk();
-        *self.state.key.lock() = new_key;
-        let mut jwks = self.state.jwks.lock();
-        if keep_previous {
-            let keys = jwks
-                .as_object_mut()
-                .and_then(|o| o.get_mut("keys"))
-                .and_then(Value::as_array_mut);
-            if let Some(arr) = keys {
-                arr.push(new_jwk);
-                return;
-            }
-        }
-        *jwks = json!({ "keys": [new_jwk] });
-    }
-
-    /// Inject `count` consecutive HTTP 503 outage responses before resuming normal responses.
-    pub fn fail_next(&self, count: usize) {
-        self.state.fail_next.store(count, Ordering::SeqCst);
-    }
-
-    pub fn set_jwks_delay_ms(&self, ms: usize) {
-        self.state.jwks_delay_ms.store(ms, Ordering::SeqCst);
-    }
-
-    pub fn jwks_delay_started(&self) -> &Notify {
-        &self.state.jwks_delay_started
     }
 }

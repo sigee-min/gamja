@@ -10,7 +10,6 @@ use http_body_util::{BodyExt, Full};
 use md5::Digest;
 use model::*;
 use sha2::Sha256;
-use tokio::io::AsyncWriteExt;
 
 pub const ACCESS: &str = "test-access";
 pub const SECRET: &str = "test-secret";
@@ -155,23 +154,6 @@ impl Running {
     pub async fn done_mpu(&self, k: &str, id: &str, xml: &[u8], h: &[(&str, &str)]) -> Response {
         self.call("POST", &format!("/test-bucket/{k}?uploadId={id}"), xml, h)
             .await
-    }
-    pub async fn write_head(
-        &self,
-        m: &str,
-        p: &str,
-        b: &[u8],
-        h: &[(&str, &str)],
-        extra_raw: &str,
-    ) -> tokio::net::TcpStream {
-        let mut sock = tokio::net::TcpStream::connect(self.address).await.unwrap();
-        let mut raw = format!("{m} {p} HTTP/1.1\r\n{extra_raw}");
-        for (k, v) in signed_headers(self.address, m, p, b, h, (ACCESS, Some(SECRET))) {
-            raw.push_str(&format!("{k}: {v}\r\n"));
-        }
-        raw.push_str("\r\n");
-        sock.write_all(raw.as_bytes()).await.unwrap();
-        sock
     }
 }
 
@@ -342,22 +324,3 @@ pub async fn send(
 }
 
 pub mod credentials;
-
-pub fn gzip_payload() -> Vec<u8> {
-    model::hex::decode_vec("1f8b08000000000002ffcb2f482c2c4d5548afca2c5048aa2c492d56282e49ac5448cd4bce4f494de10200ab3787c41f000000").unwrap()
-}
-
-pub async fn assert_enc(srv: &Running, key: &str, enc: Option<&str>, gz: &[u8]) {
-    for m in ["GET", "HEAD"] {
-        let r = srv.req(m, &format!("/test-bucket/{key}")).await;
-        assert_eq!(r.status, 200);
-        let got = r
-            .headers
-            .get("content-encoding")
-            .and_then(|v| v.to_str().ok());
-        assert!(got == enc && r.hdr("content-length") == gz.len().to_string());
-        if m == "GET" {
-            assert_eq!(r.body, gz);
-        }
-    }
-}

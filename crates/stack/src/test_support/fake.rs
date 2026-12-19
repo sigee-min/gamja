@@ -8,7 +8,6 @@ use crate::engine::types::{
     ReplaceStrategy, ResourceAddr, ResourceKind, ResourceNode,
 };
 use async_trait::async_trait;
-use model::AtomicPeak;
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,14 +72,9 @@ pub struct RemoteGate {
 #[derive(Default)]
 struct ClusterState {
     resources: BTreeMap<PhysicalId, FakeLiveResource>,
-    aliases: BTreeMap<(ResourceKind, PhysicalName), PhysicalId>,
     events: Vec<FakeEvent>,
     create_counts: BTreeMap<ResourceAddr, usize>,
-    fail_create_once: BTreeSet<ResourceAddr>,
-    fail_update_once: BTreeSet<ResourceAddr>,
     fail_delete_once: BTreeSet<PhysicalId>,
-    describe_latency: Duration,
-    describe_latency_by_kind: BTreeMap<ResourceKind, Duration>,
     mutation_latency: Duration,
     crash_trigger: Option<CrashTrigger>,
     remote_gate: Option<RemoteGate>,
@@ -95,8 +89,6 @@ pub struct FakeCluster {
     pub update_buffer: AtomicUsize,
     next_id: AtomicU64,
     total_mutations: AtomicUsize,
-    in_flight_describes: AtomicUsize,
-    peak_describes: AtomicPeak,
     state: Mutex<ClusterState>,
 }
 
@@ -115,8 +107,6 @@ impl FakeCluster {
             update_buffer: AtomicUsize::default(),
             next_id: AtomicU64::new(1),
             total_mutations: AtomicUsize::new(0),
-            in_flight_describes: AtomicUsize::new(0),
-            peak_describes: AtomicPeak::new(0),
             state: Mutex::new(ClusterState::default()),
         }
     }
@@ -127,17 +117,6 @@ impl FakeCluster {
             reg.register(Arc::new(FakeDriver::new(Arc::clone(self), kind, authority)));
         }
         reg
-    }
-
-    pub fn set_describe_latency(&self, latency: Duration) {
-        self.state.lock().describe_latency = latency;
-    }
-
-    pub fn set_kind_describe_latency(&self, kind: ResourceKind, latency: Duration) {
-        self.state
-            .lock()
-            .describe_latency_by_kind
-            .insert(kind, latency);
     }
 
     pub fn enforce_dependencies(&self) {
@@ -154,14 +133,6 @@ impl FakeCluster {
 
     pub fn set_crash_trigger(&self, trigger: Option<CrashTrigger>) {
         self.state.lock().crash_trigger = trigger;
-    }
-
-    pub fn fail_next_create(&self, addr: ResourceAddr) {
-        self.state.lock().fail_create_once.insert(addr);
-    }
-
-    pub fn fail_next_update(&self, addr: ResourceAddr) {
-        self.state.lock().fail_update_once.insert(addr);
     }
 
     pub fn fail_next_delete(&self, id: PhysicalId) {
@@ -189,19 +160,6 @@ impl FakeCluster {
                 operation_id: None,
             },
         );
-    }
-
-    pub fn seed_alias(&self, kind: ResourceKind, name: PhysicalName, id: PhysicalId) {
-        self.state.lock().aliases.insert((kind, name), id);
-    }
-
-    pub fn bind_live(&self, id: &PhysicalId, bindings: Vec<DependencyBinding>) {
-        let mut state = self.state.lock();
-        let resource = state
-            .resources
-            .get_mut(id)
-            .unwrap_or_else(|| panic!("missing seeded resource {id}"));
-        resource.bindings = bindings;
     }
 
     pub fn mutate_live(&self, id: &PhysicalId, observed: Value) -> bool {
@@ -245,14 +203,6 @@ impl FakeCluster {
         self.state.lock().create_counts.clone()
     }
 
-    pub fn peak_describes(&self) -> usize {
-        usize::try_from(self.peak_describes.load()).unwrap_or(usize::MAX)
-    }
-
-    pub fn reset_peak_describes(&self) {
-        self.peak_describes.reset();
-    }
-
     async fn maybe_trigger_crash(&self, seq: usize) {
         let trigger = self
             .state
@@ -265,14 +215,6 @@ impl FakeCluster {
             trigger.reached.notify_one();
             std::future::pending::<()>().await;
         }
-    }
-}
-
-struct InFlightGuard<'a>(&'a AtomicUsize);
-
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -388,28 +330,6 @@ impl<A: TestAuthority> Driver for FakeDriver<A> {
         if let Some(nodes) = self.cluster.described_nodes.lock().as_mut() {
             nodes.push(std::ptr::from_ref(node).addr());
         }
-        let current = self
-            .cluster
-            .in_flight_describes
-            .fetch_add(1, Ordering::SeqCst)
-            + 1;
-        let _ = self
-            .cluster
-            .peak_describes
-            .observe(u64::try_from(current).unwrap_or(u64::MAX));
-        let _guard = InFlightGuard(&self.cluster.in_flight_describes);
-
-        let latency = {
-            let state = self.cluster.state.lock();
-            state
-                .describe_latency_by_kind
-                .get(&self.kind)
-                .copied()
-                .unwrap_or(state.describe_latency)
-        };
-        if !latency.is_zero() {
-            tokio::time::sleep(latency).await;
-        }
 
         let guard = self.cluster.state.lock();
         if let Some(pid) = id {
@@ -418,11 +338,6 @@ impl<A: TestAuthority> Driver for FakeDriver<A> {
                 .get(pid)
                 .filter(|res| res.kind == self.kind)
                 .map_or(Live::Absent, |res| res.to_live(pid)));
-        }
-        if let Some(pid) = guard.aliases.get(&(self.kind, node.physical.clone()))
-            && let Some(res) = guard.resources.get(pid)
-        {
-            return Ok(res.to_live(pid));
         }
         Ok(guard
             .resources
@@ -512,12 +427,6 @@ impl<A: TestAuthority> Driver for FakeDriver<A> {
         let (strategy, kind) = (self.replace_strategy, self.kind);
         let (id, seq) = self
             .remote_mutation(FakeOp::Create, fence, move |guard, cluster| {
-                if guard.fail_create_once.remove(&node.addr) {
-                    return Err(DriverError::retryable(format!(
-                        "injected create failure for {}",
-                        node.addr
-                    )));
-                }
                 if let Some((id, _)) = guard
                     .resources
                     .iter()
@@ -588,12 +497,6 @@ impl<A: TestAuthority> Driver for FakeDriver<A> {
         let (node, id, bindings, kind) = (node.clone(), id.clone(), bindings.to_vec(), self.kind);
         let seq = self
             .remote_mutation(FakeOp::Update, fence, move |guard, cluster| {
-                if guard.fail_update_once.remove(&node.addr) {
-                    return Err(DriverError::retryable(format!(
-                        "injected update failure for {}",
-                        node.addr
-                    )));
-                }
                 validate_bindings(guard, &bindings)?;
                 let res = guard
                     .resources

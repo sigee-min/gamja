@@ -35,8 +35,6 @@ pub struct TestAgentPki {
     _dir: tempfile::TempDir,
     tls_dir: std::path::PathBuf,
     ca_pem: Vec<u8>,
-    cli_cert: Vec<u8>,
-    cli_key: Vec<u8>,
     ctrl_cert: Vec<u8>,
     ctrl_key: Vec<u8>,
     console_cert: Vec<u8>,
@@ -144,11 +142,6 @@ impl TestAgentPki {
         (&self.ca_pem, &self.table_gateway.0, &self.table_gateway.1)
     }
 
-    pub fn cli_pool(&self, addr: SocketAddr) -> Result<transport::AgentPool> {
-        let config = transport::AgentPoolConfig::mtls(&self.ca_pem, &self.cli_cert, &self.cli_key)?;
-        transport::AgentPool::direct(transport::AgentEndpoint::direct(addr), config)
-    }
-
     pub fn ctrl_tls(&self) -> (&[u8], &[u8], &[u8]) {
         (&self.ca_pem, &self.ctrl_cert, &self.ctrl_key)
     }
@@ -168,15 +161,12 @@ pub fn test_pki() -> &'static TestAgentPki {
         let (nfs_cert, nfs_key) = sign_leaf(&ca, now, 5, PeerRole::GatewayNfs, "gw-nfs-1").unwrap();
         let (s3_cert, s3_key) = sign_leaf(&ca, now, 6, PeerRole::GatewayS3, "gw-s3-1").unwrap();
         let (csi_cert, csi_key) = sign_leaf(&ca, now, 7, PeerRole::CsiNode, "csi-node-1").unwrap();
-        let (cli_cert, cli_key) = sign_leaf(&ca, now, 9, PeerRole::CliAdmin, "cli-1").unwrap();
         let tls_dir = dir.path().join("pki");
         write_pki_files_atomic(&tls_dir, &ca_pem, &ag_c, &ag_k).unwrap();
         TestAgentPki {
             _dir: dir,
             tls_dir,
             ca_pem,
-            cli_cert,
-            cli_key,
             ctrl_cert,
             ctrl_key,
             console_cert,

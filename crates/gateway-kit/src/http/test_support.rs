@@ -7,7 +7,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::missing_panics_doc)]
 
 pub mod id_vault;
-pub mod readiness;
 pub mod stack;
 
 use super::ClusterTlsSlot;
