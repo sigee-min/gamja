@@ -1657,6 +1657,219 @@ async fn vector_topk_preserves_sql_window_distinct_and_grouped_results() {
         assert!(res.truncated, "expected truncation for {sql}");
         assert_eq!(ids(&res.rows), want_ids, "capped rows mismatch for {sql}");
     }
+
+    // Nullable vector columns must match ordinary scans across hnsw/spfresh,
+    // index creation before/after inserts, mixed/all-NULL rows, and vector-to-NULL updates.
+    async fn assert_null_window_parity(
+        h: &RdbHarness,
+        s: &RdbSessionContext,
+        tbl: &str,
+        case: &str,
+    ) {
+        let queries = [
+            (
+                format!("SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' NULLS FIRST LIMIT 1"),
+                format!(
+                    "SELECT id FROM {tbl} WHERE true ORDER BY emb <-> '[1,0]' NULLS FIRST LIMIT 1"
+                ),
+                "StreamingSeqScan",
+            ),
+            (
+                format!("SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' LIMIT 1 OFFSET 1"),
+                format!(
+                    "SELECT id FROM {tbl} WHERE true ORDER BY emb <-> '[1,0]' LIMIT 1 OFFSET 1"
+                ),
+                "VectorTopK",
+            ),
+            (
+                format!("SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' LIMIT 2"),
+                format!("SELECT id FROM {tbl} WHERE true ORDER BY emb <-> '[1,0]' LIMIT 2"),
+                "VectorTopK",
+            ),
+            (
+                format!("SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' NULLS LAST LIMIT 1"),
+                format!(
+                    "SELECT id FROM {tbl} WHERE true ORDER BY emb <-> '[1,0]' NULLS LAST LIMIT 1"
+                ),
+                "VectorTopK",
+            ),
+            (
+                format!(
+                    "SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' NULLS LAST LIMIT 1 OFFSET 1"
+                ),
+                format!(
+                    "SELECT id FROM {tbl} WHERE true ORDER BY emb <-> '[1,0]' NULLS LAST LIMIT 1 OFFSET 1"
+                ),
+                "VectorTopK",
+            ),
+            (
+                format!("SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' NULLS LAST LIMIT 2"),
+                format!(
+                    "SELECT id FROM {tbl} WHERE true ORDER BY emb <-> '[1,0]' NULLS LAST LIMIT 2"
+                ),
+                "VectorTopK",
+            ),
+        ];
+        for (sql, baseline_sql, want_plan) in queries {
+            let got: Vec<_> = h
+                .exec(s, &sql)
+                .await
+                .rows
+                .into_iter()
+                .map(|r| r.values)
+                .collect();
+            let baseline: Vec<_> = h
+                .exec(s, &baseline_sql)
+                .await
+                .rows
+                .into_iter()
+                .map(|r| r.values)
+                .collect();
+            assert_eq!(got, baseline, "{case}: parity mismatch for {sql}");
+            let plan = explain_plan(h, s, &sql).await;
+            assert!(
+                plan.contains(want_plan),
+                "{case}: plan mismatch for {sql}: expected {want_plan}, got {plan}"
+            );
+        }
+    }
+
+    for method in ["hnsw", "spfresh"] {
+        for create_before in [false, true] {
+            let phase = if create_before { "before" } else { "after" };
+            let tbl = format!("null_docs_{method}_{phase}");
+            let idx = format!("{tbl}_emb");
+            h.exec(
+                &s,
+                &format!("CREATE TABLE {tbl} (id INT PRIMARY KEY, emb VECTOR(2))"),
+            )
+            .await;
+            if create_before {
+                h.exec(
+                    &s,
+                    &format!("CREATE INDEX {idx} ON {tbl} USING {method} (emb vector_l2_ops)"),
+                )
+                .await;
+            }
+            h.exec(
+                &s,
+                &format!("INSERT INTO {tbl} VALUES (1, '[1,0]'), (2, NULL)"),
+            )
+            .await;
+            if !create_before {
+                h.exec(
+                    &s,
+                    &format!("CREATE INDEX {idx} ON {tbl} USING {method} (emb vector_l2_ops)"),
+                )
+                .await;
+            }
+            assert_null_window_parity(&h, &s, &tbl, &format!("{method}/{phase}/mixed")).await;
+            assert_eq!(
+                ids(&h
+                    .exec(
+                        &s,
+                        &format!(
+                            "SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' NULLS FIRST LIMIT 1"
+                        ),
+                    )
+                    .await
+                    .rows),
+                vec![2],
+                "{method}/{phase}/mixed: NULLS FIRST LIMIT 1"
+            );
+            assert_eq!(
+                ids(&h
+                    .exec(
+                        &s,
+                        &format!("SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' LIMIT 1 OFFSET 1"),
+                    )
+                    .await
+                    .rows),
+                vec![2],
+                "{method}/{phase}/mixed: LIMIT 1 OFFSET 1"
+            );
+            assert_eq!(
+                ids(&h
+                    .exec(
+                        &s,
+                        &format!("SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' LIMIT 2"),
+                    )
+                    .await
+                    .rows),
+                vec![1, 2],
+                "{method}/{phase}/mixed: LIMIT 2"
+            );
+            assert_eq!(
+                ids(&h
+                    .exec(
+                        &s,
+                        &format!(
+                            "SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' NULLS LAST LIMIT 1"
+                        ),
+                    )
+                    .await
+                    .rows),
+                vec![1],
+                "{method}/{phase}/mixed: NULLS LAST LIMIT 1"
+            );
+
+            // Vector-to-NULL update while keeping the index nonempty, then all-NULL.
+            h.exec(&s, &format!("INSERT INTO {tbl} VALUES (3, '[0.5,0]')"))
+                .await;
+            h.exec(&s, &format!("UPDATE {tbl} SET emb = NULL WHERE id = 3"))
+                .await;
+            assert_null_window_parity(&h, &s, &tbl, &format!("{method}/{phase}/vec_to_null")).await;
+            h.exec(&s, &format!("UPDATE {tbl} SET emb = NULL WHERE id = 1"))
+                .await;
+            assert_null_window_parity(&h, &s, &tbl, &format!("{method}/{phase}/all_null")).await;
+        }
+
+        // Fresh all-NULL fixture and non-nullable fast-path fixture.
+        let all_null = format!("all_null_{method}");
+        h.exec(
+            &s,
+            &format!("CREATE TABLE {all_null} (id INT PRIMARY KEY, emb VECTOR(2))"),
+        )
+        .await;
+        h.exec(
+            &s,
+            &format!("INSERT INTO {all_null} VALUES (1, NULL), (2, NULL)"),
+        )
+        .await;
+        h.exec(
+            &s,
+            &format!(
+                "CREATE INDEX {all_null}_emb ON {all_null} USING {method} (emb vector_l2_ops)"
+            ),
+        )
+        .await;
+        assert_null_window_parity(&h, &s, &all_null, &format!("{method}/fresh_all_null")).await;
+
+        let nn_tbl = format!("nn_docs_{method}");
+        h.exec(
+            &s,
+            &format!("CREATE TABLE {nn_tbl} (id INT PRIMARY KEY, emb VECTOR(2) NOT NULL)"),
+        )
+        .await;
+        h.exec(&s, &format!("INSERT INTO {nn_tbl} VALUES (1, '[1,0]')"))
+            .await;
+        h.exec(
+            &s,
+            &format!("CREATE INDEX {nn_tbl}_emb ON {nn_tbl} USING {method} (emb vector_l2_ops)"),
+        )
+        .await;
+        for sql in [
+            format!("SELECT id FROM {nn_tbl} ORDER BY emb <-> '[1,0]' NULLS FIRST LIMIT 1"),
+            format!("SELECT id FROM {nn_tbl} ORDER BY emb <-> '[1,0]' LIMIT 2"),
+        ] {
+            let plan = explain_plan(&h, &s, &sql).await;
+            assert!(
+                plan.contains("VectorTopK"),
+                "{method}: NOT NULL expected VectorTopK for {sql}, got {plan}"
+            );
+            assert_eq!(ids(&h.exec(&s, &sql).await.rows), vec![1]);
+        }
+    }
 }
 
 #[tokio::test]
@@ -3401,6 +3614,114 @@ async fn rename_table_preserves_foreign_key_targets_across_reuse_and_reopen() {
     assert_eq!(
         h.exec(&s, "SELECT id FROM conflict_dst").await.rows.len(),
         0
+    );
+
+    // Qualified CHECK constraints follow table rename across old-name reuse and reopen,
+    // without rewriting literals/unqualified checks or mutating state on failed rename.
+    let hc = RdbHarness::new();
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT, note TEXT)",
+        "ALTER TABLE t ADD CONSTRAINT positive CHECK (t.v >= 0)",
+        "ALTER TABLE t ADD CONSTRAINT lit_safe CHECK (t.note != 't.v' AND v < 100)",
+        "ALTER TABLE t ADD CONSTRAINT unqual CHECK (v < 1000)",
+        "INSERT INTO t (id, v, note) VALUES (1, 5, 'ok')",
+    ] {
+        hc.exec(&s, sql).await;
+    }
+    let hc_db_id = hc
+        .engine
+        .catalog()
+        .get_database(&s.cluster, &s.database)
+        .unwrap()
+        .unwrap()
+        .db_id;
+    let unqual_before = hc
+        .engine
+        .catalog()
+        .get_table(hc_db_id, "public", "t")
+        .unwrap()
+        .unwrap()
+        .constraints
+        .into_iter()
+        .find(
+            |c| matches!(c, rdb::catalog::TableConstraint::Check { name, .. } if name == "unqual"),
+        )
+        .unwrap();
+    for sql in [
+        "ALTER TABLE t RENAME TO renamed",
+        "INSERT INTO renamed (id, v, note) VALUES (2, 10, 'renamed.v')",
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO t (id, v) VALUES (1, -5)",
+        "CREATE TABLE chk_conflict (id INT PRIMARY KEY)",
+    ] {
+        hc.exec(&s, sql).await;
+    }
+    let chk_err = hc
+        .err(&s, "INSERT INTO renamed (id, v, note) VALUES (3, -1, 'ok')")
+        .await;
+    assert_eq!(
+        (chk_err.code, chk_err.sqlstate()),
+        (RdbErrorCode::CheckViolation, "23514")
+    );
+    let chk_before = hc
+        .engine
+        .catalog()
+        .get_table(hc_db_id, "public", "renamed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        chk_before
+            .constraints
+            .iter()
+            .find(|c| matches!(c, rdb::catalog::TableConstraint::Check { name, .. } if name == "unqual"))
+            .unwrap(),
+        &unqual_before
+    );
+    assert_eq!(
+        hc.err(&s, "ALTER TABLE renamed RENAME TO chk_conflict")
+            .await
+            .code,
+        RdbErrorCode::DuplicateTable
+    );
+    let chk_after = hc
+        .engine
+        .catalog()
+        .get_table(chk_before.db_id, "public", "renamed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(chk_after.constraints, chk_before.constraints);
+    assert_eq!(chk_after.schema_version, chk_before.schema_version);
+    assert_eq!(
+        hc.exec(&s, "SELECT id, v, note FROM renamed ORDER BY id")
+            .await
+            .rows
+            .len(),
+        2
+    );
+
+    let hc = hc.reopen();
+    hc.exec(
+        &s,
+        "INSERT INTO renamed (id, v, note) VALUES (4, 20, 'renamed.v')",
+    )
+    .await;
+    hc.exec(&s, "UPDATE renamed SET v = 25 WHERE id = 4").await;
+    for bad_sql in [
+        "INSERT INTO renamed (id, v, note) VALUES (5, -2, 'ok')",
+        "UPDATE renamed SET v = -3 WHERE id = 4",
+        "INSERT INTO renamed (id, v, note) VALUES (6, 100, 'ok')",
+        "INSERT INTO renamed (id, v, note) VALUES (7, 1, 't.v')",
+    ] {
+        let e = hc.err(&s, bad_sql).await;
+        assert_eq!(
+            (e.code, e.sqlstate()),
+            (RdbErrorCode::CheckViolation, "23514"),
+            "{bad_sql}"
+        );
+    }
+    assert_eq!(
+        hc.exec(&s, "SELECT v FROM renamed WHERE id = 4").await.rows[0].values,
+        vec![I4(25)]
     );
 }
 
@@ -5216,4 +5537,185 @@ async fn add_constraint_validates_existing_rows_and_fences_publication() {
         h.exec(&s, "SELECT id FROM fp ORDER BY id").await.rows.len(),
         2
     );
+
+    // 7. CREATE TABLE binds CHECK and FOREIGN KEY definitions (including inline forms)
+    //    before publishing the table or any backing unique indexes, while allowing self-refs.
+    let idx_names_before: Vec<String> = h
+        .engine
+        .catalog()
+        .list_indexes(db.db_id)
+        .unwrap()
+        .into_iter()
+        .map(|ix| ix.name)
+        .collect();
+    for (bad, expected_code) in [
+        (
+            "CREATE TABLE bad_c (id INT PRIMARY KEY, CHECK (missing_col >= 0))",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "CREATE TABLE bad_c (id INT PRIMARY KEY, code TEXT UNIQUE, CHECK (missing_col >= 0))",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "CREATE TABLE bad_c (id INT PRIMARY KEY, v INT CHECK (missing_col >= 0))",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "CREATE TABLE bad_c (id INT PRIMARY KEY, v INT CHECK (other.v >= 0))",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "CREATE TABLE bad_c (id INT PRIMARY KEY, v INT CHECK (v > $1))",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "CREATE TABLE bad_c (id INT PRIMARY KEY, v INT CHECK (count(*) > 0))",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "CREATE TABLE bad_f (id INT PRIMARY KEY, v INT REFERENCES public.missing_p(id))",
+            RdbErrorCode::UndefinedTable,
+        ),
+        (
+            "CREATE TABLE bad_f (id INT PRIMARY KEY, code TEXT UNIQUE, v INT REFERENCES public.missing_p(id))",
+            RdbErrorCode::UndefinedTable,
+        ),
+        (
+            "CREATE TABLE bad_f (id INT PRIMARY KEY, v INT, FOREIGN KEY (missing_c) REFERENCES p(id))",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "CREATE TABLE bad_f (id INT PRIMARY KEY, v INT REFERENCES p(missing_p))",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "CREATE TABLE bad_f (id INT PRIMARY KEY, v INT REFERENCES no_pk)",
+            RdbErrorCode::SyntaxError,
+        ),
+        (
+            "CREATE TABLE bad_f (id INT PRIMARY KEY, v INT, FOREIGN KEY (id, v) REFERENCES p(id))",
+            RdbErrorCode::SyntaxError,
+        ),
+        (
+            "CREATE TABLE bad_self_nopk (id INT, parent_id INT REFERENCES bad_self_nopk)",
+            RdbErrorCode::SyntaxError,
+        ),
+        (
+            "CREATE TABLE bad_self_col (id INT PRIMARY KEY, parent_id INT REFERENCES bad_self_col(missing_col))",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "CREATE TABLE bad_self_schema (id INT PRIMARY KEY, parent_id INT REFERENCES other_s.bad_self_schema(id))",
+            RdbErrorCode::UndefinedTable,
+        ),
+    ] {
+        let e = h.err(&s, bad).await;
+        assert_eq!(e.code, expected_code, "unexpected error for {bad}: {e:?}");
+    }
+    for absent in [
+        "bad_c",
+        "bad_f",
+        "bad_self_nopk",
+        "bad_self_col",
+        "bad_self_schema",
+    ] {
+        assert!(
+            h.engine
+                .catalog()
+                .get_table(db.db_id, "public", absent)
+                .unwrap()
+                .is_none(),
+            "rejected table {absent} must not be published"
+        );
+    }
+    let idx_names_after: Vec<String> = h
+        .engine
+        .catalog()
+        .list_indexes(db.db_id)
+        .unwrap()
+        .into_iter()
+        .map(|ix| ix.name)
+        .collect();
+    assert_eq!(idx_names_after, idx_names_before);
+
+    // Corrected CREATE with the same names succeeds, IF NOT EXISTS still short-circuits,
+    // and valid CHECK / FK definitions enforce on subsequent DML.
+    h.exec(
+        &s,
+        "CREATE TABLE bad_c (id INT PRIMARY KEY, code TEXT UNIQUE, v INT CHECK (bad_c.v >= 0))",
+    )
+    .await;
+    h.exec(
+        &s,
+        "CREATE TABLE IF NOT EXISTS bad_c (id INT PRIMARY KEY, CHECK (missing_col >= 0))",
+    )
+    .await;
+    assert_eq!(
+        h.err(&s, "INSERT INTO bad_c VALUES (1, 'a', -1)")
+            .await
+            .sqlstate(),
+        "23514"
+    );
+    h.exec(&s, "INSERT INTO bad_c VALUES (1, 'a', 0)").await;
+
+    h.exec(
+        &s,
+        "CREATE TABLE bad_f (id INT PRIMARY KEY, code TEXT UNIQUE, v INT REFERENCES p(id))",
+    )
+    .await;
+    assert_eq!(
+        h.err(&s, "INSERT INTO bad_f VALUES (1, 'a', 999)")
+            .await
+            .sqlstate(),
+        "23503"
+    );
+    h.exec(&s, "INSERT INTO bad_f VALUES (1, 'a', 1)").await;
+
+    // Valid self-referencing and composite foreign keys on CREATE TABLE.
+    h.exec(
+        &s,
+        "CREATE TABLE create_self (id INT PRIMARY KEY, parent_id INT REFERENCES create_self(id))",
+    )
+    .await;
+    assert_eq!(
+        h.err(&s, "INSERT INTO create_self VALUES (1, 99)")
+            .await
+            .sqlstate(),
+        "23503"
+    );
+    h.exec(&s, "INSERT INTO create_self VALUES (1, NULL)").await;
+    h.exec(&s, "INSERT INTO create_self VALUES (2, 1)").await;
+    h.exec(
+        &s,
+        "CREATE TABLE create_self_pk (id INT PRIMARY KEY, parent_id INT REFERENCES create_self_pk)",
+    )
+    .await;
+    h.exec(
+        &s,
+        "CREATE TABLE create_cc (id INT PRIMARY KEY, pa INT, pb INT, FOREIGN KEY (pa, pb) REFERENCES cp(a, b))",
+    )
+    .await;
+    assert_eq!(
+        h.err(&s, "INSERT INTO create_cc VALUES (1, 1, 99)")
+            .await
+            .sqlstate(),
+        "23503"
+    );
+    h.exec(&s, "INSERT INTO create_cc VALUES (1, 1, 10)").await;
+    h.exec(
+        &s,
+        "CREATE TABLE create_self_cc (a INT, b INT, pa INT, pb INT, PRIMARY KEY (a, b), FOREIGN KEY (pa, pb) REFERENCES create_self_cc(a, b))",
+    )
+    .await;
+    assert_eq!(
+        h.err(&s, "INSERT INTO create_self_cc VALUES (1, 1, 1, 99)")
+            .await
+            .sqlstate(),
+        "23503"
+    );
+    h.exec(&s, "INSERT INTO create_self_cc VALUES (1, 1, NULL, NULL)")
+        .await;
+    h.exec(&s, "INSERT INTO create_self_cc VALUES (2, 1, 1, 1)")
+        .await;
 }

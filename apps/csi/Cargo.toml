@@ -18,7 +18,7 @@ hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
 model = { path = "../../crates/model" }
 pki = { path = "../../crates/pki" }
-transport = { path = "../../crates/transport", features = ["rpc"] }
+transport = { path = "../../crates/transport", features = ["table", "block"] }
 prost.workspace = true
 prost-types.workspace = true
 serde = { workspace = true, features = ["derive"] }

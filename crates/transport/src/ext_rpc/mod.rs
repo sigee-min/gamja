@@ -138,6 +138,7 @@ pub(super) trait ExtRpcBinding {
         )
     }
 
+    #[cfg(feature = "table")]
     fn call_on(connection: &Connection, req: &Self::Req) -> Result<Self::Resp> {
         connection.call_binary(
             Self::rpc_path(req),
@@ -148,6 +149,7 @@ pub(super) trait ExtRpcBinding {
         )
     }
 
+    #[cfg(feature = "table")]
     fn call_keyed(target: &Target, key: &[u8], req: &Self::Req) -> Result<Self::Resp> {
         target.call_binary_keyed(
             key,
@@ -159,6 +161,7 @@ pub(super) trait ExtRpcBinding {
         )
     }
 
+    #[cfg(feature = "table")]
     fn fanout(target: &Target, req: &Self::Req) -> Result<Vec<Self::Resp>> {
         target.fanout_binary(
             Self::rpc_path(req),

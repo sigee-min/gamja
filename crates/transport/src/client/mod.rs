@@ -32,12 +32,11 @@ use hyper::{HeaderMap, header::HeaderValue};
 use model::{Error, Result};
 use pki::ClientTlsConfig;
 use serde::{Serialize, de::DeserializeOwned};
-use std::{
-    io::{self, Read},
-    net::SocketAddr,
-    time::Duration,
-};
+use std::{io::Read, net::SocketAddr, time::Duration};
+#[cfg(feature = "object")]
+use std::io;
 
+#[cfg(feature = "table")]
 pub(crate) fn shard_key(parts: &[&[u8]]) -> Vec<u8> {
     let len = parts.iter().map(|p| p.len()).sum::<usize>() + parts.len().saturating_sub(1);
     let mut key = Vec::with_capacity(len);
@@ -103,6 +102,7 @@ impl Target {
         }
     }
 
+    #[cfg(feature = "table")]
     pub(crate) fn for_key(&self, key: &[u8]) -> Result<Connection> {
         match self {
             Self::Direct(conn) => Ok(conn.clone()),
@@ -110,6 +110,7 @@ impl Target {
         }
     }
 
+    #[cfg(feature = "table")]
     pub(crate) fn for_key_with_addr(&self, key: &[u8]) -> Result<(Option<SocketAddr>, Connection)> {
         match self {
             Self::Direct(conn) => Ok((None, conn.clone())),
@@ -120,6 +121,7 @@ impl Target {
         }
     }
 
+    #[cfg(feature = "object")]
     pub(crate) fn for_dataset(&self, dataset: Option<model::DatasetId>) -> Result<Connection> {
         match dataset {
             Some(ds) => self.for_key(&ds.0.to_be_bytes()),
@@ -127,6 +129,7 @@ impl Target {
         }
     }
 
+    #[cfg(feature = "table")]
     pub(crate) fn all_group_leaders(&self) -> Result<Vec<Connection>> {
         match self {
             Self::Direct(conn) => Ok(vec![conn.clone()]),
@@ -148,6 +151,7 @@ impl Target {
         }
     }
 
+    #[cfg(feature = "files")]
     pub(crate) fn is_multi_group(&self) -> bool {
         matches!(self, Self::Pooled(pool) if pool.is_multi_group())
     }
@@ -178,6 +182,7 @@ impl Target {
         self.primary()?.call_raw_binary(path, body, limit, decode)
     }
 
+    #[cfg(feature = "table")]
     pub(crate) fn call_binary_keyed<Req: ?Sized, Resp>(
         &self,
         key: &[u8],
@@ -192,6 +197,7 @@ impl Target {
             .call_raw_binary(path, body, limit, decode)
     }
 
+    #[cfg(feature = "table")]
     pub(crate) fn fanout_binary<Req: ?Sized, Resp: Send + 'static>(
         &self,
         path: &'static str,
@@ -381,6 +387,7 @@ impl Connection {
         self.decode(response, parse)
     }
 
+    #[cfg(feature = "object")]
     pub(crate) fn upload(
         &self,
         path: &str,
@@ -390,6 +397,7 @@ impl Connection {
         self.send_upload(path, prefix, input, None)
     }
 
+    #[cfg(feature = "object")]
     pub(crate) fn upload_bytes(
         &self,
         path: &str,
@@ -416,6 +424,7 @@ impl Connection {
         Ok((response, sent, hash))
     }
 
+    #[cfg(feature = "object")]
     fn send_upload(
         &self,
         path: &str,
@@ -482,6 +491,7 @@ impl Connection {
         decode(&self.raw_binary(path, body, limit)?)
     }
 
+    #[cfg(feature = "table")]
     pub(crate) fn call_binary<Req: ?Sized, Resp>(
         &self,
         path: &str,
@@ -493,6 +503,7 @@ impl Connection {
         self.call_raw_binary(path, encode(req)?, limit, decode)
     }
 
+    #[cfg(feature = "table")]
     pub(crate) async fn call_raw_binary_async<Resp>(
         &self,
         path: &str,
@@ -509,6 +520,7 @@ impl Connection {
         check_raw_reply(success_status, bytes)
     }
 
+    #[cfg(feature = "table")]
     pub(crate) async fn raw_binary_async(
         &self,
         path: &str,
@@ -571,10 +583,12 @@ fn check_raw_reply(success_status: bool, bytes: Vec<u8>) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(feature = "object")]
 struct HashingInput<'a> {
     input: &'a mut dyn Read,
     hash: &'a mut blake3::Hasher,
 }
+#[cfg(feature = "object")]
 impl Read for HashingInput<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let n = self.input.read(buffer)?;

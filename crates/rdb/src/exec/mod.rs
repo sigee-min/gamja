@@ -521,6 +521,7 @@ impl RdbPort for RdbEngine {
                     table,
                     columns,
                     from_stdin: true,
+                    format,
                     delimiter,
                     header,
                 } => {
@@ -531,6 +532,7 @@ impl RdbPort for RdbEngine {
                             schema,
                             table,
                             columns,
+                            format,
                             delimiter,
                             header,
                             payload,
@@ -556,6 +558,7 @@ impl RdbPort for RdbEngine {
                     table,
                     columns,
                     from_stdin: false,
+                    format,
                     delimiter,
                     header,
                 } => {
@@ -565,6 +568,7 @@ impl RdbPort for RdbEngine {
                         schema,
                         table,
                         columns,
+                        format,
                         delimiter,
                         header,
                     );

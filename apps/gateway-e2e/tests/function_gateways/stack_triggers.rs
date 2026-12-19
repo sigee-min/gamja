@@ -204,6 +204,7 @@ struct StackHarness {
     drivers: DriverRegistry,
     _authority: Arc<auth::Authority>,
     _fn_pool: AgentPool,
+    console_pool: AgentPool,
     agent: Option<AgentNode>,
     fn_server: Option<StopTask>,
     ctrl: Option<ControllerNode>,
@@ -360,6 +361,11 @@ impl StackHarness {
         let fn_pool = AgentPool::direct(
             AgentEndpoint::direct(agent_addr),
             AgentPoolConfig::mtls(pki.ca_bytes(), &fn_cert, &fn_key)?,
+        )?;
+        let (console_cert, console_key) = pki.material(PeerRole::Console, "console-probe-1")?;
+        let console_pool = AgentPool::direct(
+            AgentEndpoint::direct(agent_addr),
+            AgentPoolConfig::mtls(pki.ca_bytes(), &console_cert, &console_key)?,
         )?;
         let fn_tls =
             ClusterTlsReloader::new().install_material(&fn_cert, &fn_key, pki.ca_bytes())?;
@@ -558,6 +564,7 @@ impl StackHarness {
             drivers,
             _authority: authority,
             _fn_pool: fn_pool,
+            console_pool,
             agent: Some(agent),
             fn_server: Some(StopTask {
                 stop: fn_stop,
@@ -957,7 +964,22 @@ async fn triggers_s3_prerequisite_delivery_drift_prune_and_signed_fencing() -> T
                 .contains("in%2Fphoto.png")
     );
 
-    // Drift repair & prune preserve foreign notification rule and external function policy.
+    // Drift repair & prune preserve foreign notification rule and external function policy,
+    // even immediately after another pooled client (e.g. console usage scan) drops Directory::enter.
+    let peer_catalog = h.console_pool.pooled_catalog();
+    let scan_events_bucket = || {
+        let cat = peer_catalog.clone();
+        async move {
+            tokio::task::spawn_blocking(move || -> model::Result<()> {
+                let ds = contracts::containers::Directory::bucket(&cat, "shop-events")?;
+                let lease = contracts::containers::Directory::enter(&cat, ds)?;
+                drop(lease);
+                Ok(())
+            })
+            .await??;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        }
+    };
     s3_call(
         &h.api,
         Method::PUT,
@@ -967,20 +989,25 @@ async fn triggers_s3_prerequisite_delivery_drift_prune_and_signed_fencing() -> T
     )
     .await?;
     let (rev_drifted, _) = h.get_notifications("shop-events").await?;
-    assert!(h.apply_spec(&s3_only_spec).await?.is_success());
+    scan_events_bucket().await?;
+    let repaired = h.apply_spec(&s3_only_spec).await?;
+    assert!(repaired.is_success(), "{repaired:?}");
     let (rev_repaired, xml_repaired) = h.get_notifications("shop-events").await?;
     assert!(
         rev_repaired == rev_drifted + 1
             && xml_repaired.matches("stack:shop:on-s3").count() == 1
             && xml_repaired.contains("foreign-rule")
     );
-    assert!(h.apply_spec(&s3_infra).await?.is_success());
+    scan_events_bucket().await?;
+    let pruned = h.apply_spec(&s3_infra).await?;
+    assert!(pruned.is_success(), "{pruned:?}");
     let (rev_pruned, xml_pruned) = h.get_notifications("shop-events").await?;
     assert!(
         rev_pruned == rev_repaired + 1
             && !xml_pruned.contains("stack:shop:on-s3")
             && xml_pruned.contains("foreign-rule")
     );
+    drop(peer_catalog);
     assert_eq!(h.get_policy("worker").await?, policy_before);
 
     // 2. Signed trigger fencing: stale lease, mismatched deps, conflicting retry, destroy-lease guard, S3 foreign-rule conflict.

@@ -85,6 +85,7 @@ pub(crate) fn single_header<'a>(
 }
 
 /// Extract and validate optional mTLS-propagated verified caller principal (`x-gamja-principal`).
+#[cfg(feature = "object")]
 pub(crate) fn extract_caller_principal(
     headers: &hyper::HeaderMap,
 ) -> model::Result<Option<String>> {
