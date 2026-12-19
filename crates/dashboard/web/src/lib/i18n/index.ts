@@ -1,16 +1,56 @@
 import type { Locale } from '../types';
-import { en, type TranslationKey as BaseKey } from './en';
-import { ko } from './ko';
+import { adminOps } from './adminOps';
+import { ai } from './ai';
+import { automation } from './automation';
+import { common } from './common';
+import { data } from './data';
+import { security } from './security';
+import { storage } from './storage';
 
 export type { Locale };
-export type TranslationKey = BaseKey;
+
+type BilingualEntry = readonly [en: string, ko: string];
+type DomainCatalog = Record<string, BilingualEntry>;
+type KeysOf<T> = T extends object ? keyof T : never;
+type DuplicateKeys<
+  T extends readonly DomainCatalog[],
+  Seen extends PropertyKey = never,
+> = T extends readonly [infer Head extends DomainCatalog, ...infer Tail extends readonly DomainCatalog[]]
+  ? Extract<keyof Head, Seen> | DuplicateKeys<Tail, Seen | keyof Head>
+  : never;
+type UniqueCatalogs<T extends readonly DomainCatalog[]> = [DuplicateKeys<T>] extends [never]
+  ? T
+  : ['Duplicate translation keys across domain catalogs', DuplicateKeys<T>];
+
+const CATALOGS = [common, adminOps, automation, data, security, ai, storage] as const;
+
+export type TranslationKey = KeysOf<(typeof CATALOGS)[number]>;
+
+function composeCatalogs<const T extends readonly DomainCatalog[]>(
+  catalogs: UniqueCatalogs<T>,
+): Readonly<Record<Locale, Readonly<Record<KeysOf<T[number]>, string>>>> {
+  const en: Record<string, string> = {};
+  const ko: Record<string, string> = {};
+  for (const catalog of catalogs as readonly DomainCatalog[]) {
+    for (const [key, pair] of Object.entries(catalog)) {
+      if (Object.hasOwn(en, key)) {
+        throw new Error(`Duplicate i18n key: ${key}`);
+      }
+      if (!pair?.[0]?.trim() || !pair?.[1]?.trim()) {
+        throw new Error(`Missing translation for i18n key: ${key}`);
+      }
+      en[key] = pair[0];
+      ko[key] = pair[1];
+    }
+  }
+  return Object.freeze({ en: Object.freeze(en), ko: Object.freeze(ko) }) as Readonly<
+    Record<Locale, Readonly<Record<KeysOf<T[number]>, string>>>
+  >;
+}
+
+export const DICT = composeCatalogs(CATALOGS);
 
 const STORAGE_KEY = 'gamja.locale';
-
-export const DICT = {
-  en,
-  ko,
-} as const satisfies Record<Locale, Record<TranslationKey, string>>;
 
 function readInitialLocale(): Locale {
   try {
