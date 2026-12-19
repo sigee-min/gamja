@@ -100,7 +100,7 @@ impl PlatformTableAutopilotStore {
                         state.prescriptions.iter().map(records::Source::Owned),
                         state.audit_entries.iter(),
                     )
-                    .map(|(revision, _)| revision);
+                    .and_then(|outcome| outcome.into_result().map(|(revision, _)| revision));
             }
             StateWrite::Cursor(seq) => seq,
         };
