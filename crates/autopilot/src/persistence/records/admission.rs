@@ -1,10 +1,10 @@
 //! Select the committed set before staging so evicted chunks remain reclaimable.
-use super::{CAPACITY, CARD_BYTES, HumanApprovalCard, MAX_RECORD, RESERVE, Record, Save};
+use super::{CARD_BYTES, HumanApprovalCard, MAX_RECORD, RESERVE, Record};
 
 pub(super) fn retain(
     cards: &mut Vec<(&HumanApprovalCard, Record)>,
     previous_sequence: u64,
-) -> Save<()> {
+) -> bool {
     let mut bytes = 0usize;
     for (card, record) in cards.iter() {
         // Card numbers are allocated monotonically. A transition changes the
@@ -12,7 +12,7 @@ pub(super) fn retain(
         if record.bytes > MAX_RECORD - RESERVE
             && card.sequence().is_none_or(|seq| seq >= previous_sequence)
         {
-            return Err(CAPACITY.into());
+            return false;
         }
         bytes += record.bytes;
     }
@@ -25,8 +25,5 @@ pub(super) fn retain(
         }
         true
     });
-    if bytes > CARD_BYTES || count > crate::MAX_RETAINED_CARDS {
-        return Err(CAPACITY.into());
-    }
-    Ok(())
+    bytes <= CARD_BYTES && count <= crate::MAX_RETAINED_CARDS
 }

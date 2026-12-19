@@ -252,3 +252,125 @@ fn whole_save_allocation_does_not_scale_with_retained_payload() {
     store.release_lease().unwrap();
     pair.shutdown().unwrap();
 }
+
+#[test]
+fn capacity_rejection_reloads_while_matching_error_text_invalidates_fence() {
+    struct MatchingErrorStore(AtomicUsize);
+    impl AutopilotDurabilityPort for MatchingErrorStore {
+        fn held_epoch(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn load_mode(&self) -> Result<Option<Tier2ApprovalMode>, String> {
+            Ok(None)
+        }
+        fn save_mode(&self, _: Tier2ApprovalMode) -> Result<(), String> {
+            Ok(())
+        }
+        fn load_engine_state(&self) -> Result<Option<(u64, PersistedEngineState)>, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+        fn capture(&self, revision: u64) -> Result<CommitFence, String> {
+            Ok(CommitFence {
+                holder_id: "stub".into(),
+                epoch: std::num::NonZeroU64::new(1).unwrap(),
+                expires_at_ms: u64::MAX,
+                revision,
+            })
+        }
+        fn commit(&self, _: &CommitFence, _: StateWrite<'_>) -> Result<u64, String> {
+            Err("autopilot card capacity exhausted".into())
+        }
+        fn verify_replica_fence(&self) -> Result<u64, String> {
+            Ok(1)
+        }
+    }
+    struct TypedCapacityStore(MatchingErrorStore);
+    impl AutopilotDurabilityPort for TypedCapacityStore {
+        fn held_epoch(&self) -> Option<u64> {
+            self.0.held_epoch()
+        }
+        fn load_mode(&self) -> Result<Option<Tier2ApprovalMode>, String> {
+            self.0.load_mode()
+        }
+        fn save_mode(&self, mode: Tier2ApprovalMode) -> Result<(), String> {
+            self.0.save_mode(mode)
+        }
+        fn load_engine_state(&self) -> Result<Option<(u64, PersistedEngineState)>, String> {
+            self.0.load_engine_state()
+        }
+        fn capture(&self, revision: u64) -> Result<CommitFence, String> {
+            self.0.capture(revision)
+        }
+        fn commit(&self, fence: &CommitFence, write: StateWrite<'_>) -> Result<u64, String> {
+            self.0.commit(fence, write)
+        }
+        fn commit_engine_outcome(
+            &self,
+            _: &CommitFence,
+            _: &AutopilotEngine,
+        ) -> Result<persistence::CommitOutcome, String> {
+            Ok(persistence::CommitOutcome::CapacityExhausted)
+        }
+        fn verify_replica_fence(&self) -> Result<u64, String> {
+            self.0.verify_replica_fence()
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let backend = Arc::new(LostReply::default());
+    let mut alert = incident();
+    alert.event_type = "io.gamja.cluster.node_degraded".into();
+    alert.details = json!({"offline_nodes":1});
+
+    let matching = Arc::new(MatchingErrorStore(AtomicUsize::new(0)));
+    let typed = Arc::new(TypedCapacityStore(MatchingErrorStore(AtomicUsize::new(0))));
+    let cases: [(Arc<dyn AutopilotDurabilityPort>, Option<u64>, usize); 2] =
+        [(matching.clone(), None, 1), (typed.clone(), Some(1), 2)];
+    let counters = [&matching.0, &typed.0.0];
+    for ((store, expected_epoch, expected_loads), counter) in cases.into_iter().zip(counters) {
+        let mut engine =
+            AutopilotEngine::with_durability(AutopilotConfig::default(), backend.clone(), store)
+                .unwrap();
+        let err = runtime
+            .block_on(engine.decide_now(alert.clone()))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AutopilotError::Unavailable(ref msg) if msg == "autopilot card capacity exhausted"
+        ));
+        assert_eq!(engine.policy_epoch(), expected_epoch);
+        assert_eq!(counter.load(Ordering::SeqCst), expected_loads);
+    }
+
+    let pair = Pair::start("capacity-outcome", 82).unwrap();
+    let store = leader(&pair, "writer");
+    let mut engine =
+        AutopilotEngine::with_durability(AutopilotConfig::default(), backend, store.clone())
+            .unwrap();
+    runtime.block_on(engine.decide_now(alert)).unwrap();
+    let before = store.load_engine_state().unwrap().unwrap();
+    let mut overflow = before.1.clone();
+    let mut template = overflow.cards[0].clone();
+    template.dossier = None;
+    template.ai_review = None;
+    template.evidence_summary.clear();
+    while overflow.cards.len() <= MAX_RETAINED_CARDS {
+        let mut card = template.clone();
+        card.card_id = format!("card-{:06}", overflow.next_card_seq);
+        overflow.next_card_seq += 1;
+        overflow.cards.push(card);
+    }
+    let err = store
+        .commit(
+            &store.capture(before.0).unwrap(),
+            StateWrite::Snapshot(&overflow),
+        )
+        .unwrap_err();
+    assert_eq!(err, "autopilot card capacity exhausted");
+    assert_eq!(store.load_engine_state().unwrap().unwrap(), before);
+    store.release_lease().unwrap();
+    pair.shutdown().unwrap();
+}

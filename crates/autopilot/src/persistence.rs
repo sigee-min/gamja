@@ -5,7 +5,6 @@ mod acquisition;
 mod commit;
 mod records;
 pub use commit::{CommitFence, StateWrite};
-pub(crate) use records::CAPACITY;
 mod policy_fence;
 
 use crate::{
@@ -16,11 +15,7 @@ use crate::{
 };
 use contracts::table::{
     AttributeValue, ConditionExpr, GetItemReq, Item, KeyScalar, PlatformTableClient, PutItemReq,
-    ReturnValues, TableId, TableKey,
-    platform_specs::{
-        autopilot_audit_spec, autopilot_leases_spec, autopilot_platform_table_specs,
-        autopilot_state_spec,
-    },
+    ReturnValues, TableId, TableKey, platform_specs::autopilot_platform_table_specs,
 };
 use model::{Error, Result, time::now_ms};
 use parking_lot::Mutex;
@@ -82,6 +77,28 @@ struct ReplicaLeaseRecord {
     policy_init_epoch: u64,
 }
 
+/// Result of committing engine state. Only pre-publication admission returns
+/// [`Self::CapacityExhausted`]; every `Err` is treated as uncertain.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitOutcome {
+    Committed(u64, usize),
+    CapacityExhausted,
+}
+
+impl CommitOutcome {
+    pub(crate) fn capacity_message() -> String {
+        "autopilot card capacity exhausted".into()
+    }
+
+    pub(crate) fn into_result(self) -> std::result::Result<(u64, usize), String> {
+        match self {
+            Self::Committed(revision, retained) => Ok((revision, retained)),
+            Self::CapacityExhausted => Err(Self::capacity_message()),
+        }
+    }
+}
+
 /// Hexagonal durability and fencing port consumed by [`crate::AutopilotEngine`].
 pub trait AutopilotDurabilityPort: Send + Sync {
     fn held_epoch(&self) -> Option<u64>;
@@ -122,6 +139,15 @@ pub trait AutopilotDurabilityPort: Send + Sync {
     ) -> std::result::Result<(u64, usize), String> {
         self.commit_engine(fence, engine)
             .map(|revision| (revision, engine.cards.len()))
+    }
+    #[doc(hidden)]
+    fn commit_engine_outcome(
+        &self,
+        fence: &CommitFence,
+        engine: &crate::AutopilotEngine,
+    ) -> std::result::Result<CommitOutcome, String> {
+        self.commit_engine_with_retention(fence, engine)
+            .map(|(revision, retained)| CommitOutcome::Committed(revision, retained))
     }
     fn reserve_effect(
         &self,
@@ -182,24 +208,16 @@ impl PlatformTableAutopilotStore {
                 "autopilot replica lease_ttl_ms must be >= 50".into(),
             ));
         }
-        let ids = client.ensure_tables(&autopilot_platform_table_specs())?;
-        let leases_table = ids
-            .first()
-            .copied()
-            .ok_or_else(|| Error::backend_message("missing _gamja.autopilot.leases table id"))?;
-        let state_table = ids
-            .get(1)
-            .copied()
-            .ok_or_else(|| Error::backend_message("missing _gamja.autopilot.state table id"))?;
-        let audit_table = ids
-            .get(2)
-            .copied()
-            .ok_or_else(|| Error::backend_message("missing _gamja.autopilot.audit table id"))?;
-        let _ = (
-            autopilot_leases_spec(),
-            autopilot_state_spec(),
-            autopilot_audit_spec(),
-        );
+        let mut ids = client
+            .ensure_tables(&autopilot_platform_table_specs())?
+            .into_iter();
+        let mut table = |name| {
+            ids.next().ok_or_else(|| {
+                Error::backend_message(format!("missing _gamja.autopilot.{name} table id"))
+            })
+        };
+        let (leases_table, state_table, audit_table) =
+            (table("leases")?, table("state")?, table("audit")?);
         Ok(Self {
             client,
             leases_table,
@@ -236,22 +254,33 @@ impl PlatformTableAutopilotStore {
             .filter(|&epoch| epoch > self.uncertain_policy_epoch.load(Ordering::Acquire))
     }
 
-    fn read_lease(&self) -> std::result::Result<Option<ReplicaLeaseRecord>, String> {
-        let resp = self
-            .client
+    fn get_item(
+        &self,
+        table_id: TableId,
+        key: &str,
+        projection: Option<&str>,
+    ) -> Result<Option<Item>> {
+        self.client
             .tables()
             .get_item(&GetItemReq {
-                table_id: self.leases_table,
+                table_id,
                 key: TableKey {
-                    pk: KeyScalar::String(ACTIVE_LEASE_KEY.to_owned()),
+                    pk: KeyScalar::String(key.to_owned()),
                     sk: None,
                 },
                 consistent_read: true,
-                projection_expr: None,
+                projection_expr: projection.map(str::to_owned),
                 expr_attr_names: BTreeMap::new(),
             })
-            .map_err(|e| format!("failed to read _gamja.autopilot.leases: {e}"))?;
-        resp.item.as_ref().map(decode_lease_item).transpose()
+            .map(|resp| resp.item)
+    }
+
+    fn read_lease(&self) -> std::result::Result<Option<ReplicaLeaseRecord>, String> {
+        self.get_item(self.leases_table, ACTIVE_LEASE_KEY, None)
+            .map_err(|e| format!("failed to read _gamja.autopilot.leases: {e}"))?
+            .as_ref()
+            .map(decode_lease_item)
+            .transpose()
     }
 
     fn put_lease_cas(
@@ -326,21 +355,8 @@ impl PlatformTableAutopilotStore {
     }
 
     fn read_state(&self, key: &str) -> std::result::Result<Option<Item>, String> {
-        let resp = self
-            .client
-            .tables()
-            .get_item(&GetItemReq {
-                table_id: self.state_table,
-                key: TableKey {
-                    pk: KeyScalar::String(key.to_owned()),
-                    sk: None,
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })
-            .map_err(|e| format!("failed to read autopilot {key}: {e}"))?;
-        Ok(resp.item)
+        self.get_item(self.state_table, key, None)
+            .map_err(|e| format!("failed to read autopilot {key}: {e}"))
     }
 
     pub fn audit_mirror_diagnostics(&self) -> AuditMirrorDiagnostics {
@@ -457,6 +473,14 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
         fence: &CommitFence,
         engine: &crate::AutopilotEngine,
     ) -> std::result::Result<(u64, usize), String> {
+        self.commit_engine_outcome(fence, engine)?.into_result()
+    }
+
+    fn commit_engine_outcome(
+        &self,
+        fence: &CommitFence,
+        engine: &crate::AutopilotEngine,
+    ) -> std::result::Result<CommitOutcome, String> {
         self.publish_records(
             fence,
             (
@@ -487,20 +511,8 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
     fn capture(&self, revision: u64) -> std::result::Result<CommitFence, String> {
         let lease = self.active_lease(now_ms())?;
         let current = self
-            .client
-            .tables()
-            .get_item(&GetItemReq {
-                table_id: self.state_table,
-                key: TableKey {
-                    pk: KeyScalar::String(ENGINE_STATE_KEY.into()),
-                    sk: None,
-                },
-                consistent_read: true,
-                projection_expr: Some("revision".into()),
-                expr_attr_names: BTreeMap::new(),
-            })
+            .get_item(self.state_table, ENGINE_STATE_KEY, Some("revision"))
             .map_err(|err| err.to_string())?
-            .item
             .as_ref()
             .map(Self::revision)
             .transpose()?

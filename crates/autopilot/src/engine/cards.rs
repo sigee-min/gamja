@@ -141,8 +141,8 @@ impl AutopilotEngine {
             .attempt
             .as_ref()
             .ok_or_else(|| AutopilotError::Unavailable("missing commit fence".into()))?;
-        match store.commit_engine_with_retention(fence, self) {
-            Ok((revision, retained)) => {
+        match store.commit_engine_outcome(fence, self) {
+            Ok(crate::persistence::CommitOutcome::Committed(revision, retained)) => {
                 self.revision = revision;
                 self.attempt = Some(crate::CommitFence {
                     revision,
@@ -157,11 +157,13 @@ impl AutopilotEngine {
                 }
                 Ok(())
             }
-            Err(err) if err == crate::persistence::CAPACITY => {
+            Ok(crate::persistence::CommitOutcome::CapacityExhausted) => {
                 // Admission failed before publication. Restore the committed view
                 // so operators can still resolve an existing card.
                 self.reload_from_durability()?;
-                Err(AutopilotError::Unavailable(err))
+                Err(AutopilotError::Unavailable(
+                    crate::persistence::CommitOutcome::capacity_message(),
+                ))
             }
             Err(err) => {
                 // The decision may have committed. Block further mutations until reload.
@@ -508,23 +510,18 @@ impl AutopilotEngine {
     }
 
     fn build_card_audit_detail(&self, card_id: &str, fallback_reason: &str) -> String {
-        if let Some(card) = self.cards.iter().find(|c| c.card_id == card_id)
-            && let Some(review) = &card.ai_review
-        {
-            let hash = card
-                .dossier
-                .as_ref()
-                .map(|d| d.evidence_hash.as_str())
-                .unwrap_or(review.evidence_hash.as_str());
-            return format_review_audit_detail(hash, review, None);
-        }
-        if let Some(card) = self.cards.iter().find(|c| c.card_id == card_id)
-            && let Some(dossier) = &card.dossier
-        {
-            return format!(
-                "evidence_hash={} reasoning={fallback_reason}",
-                dossier.evidence_hash
-            );
+        if let Some(card) = self.cards.iter().find(|c| c.card_id == card_id) {
+            let hash = card.dossier.as_ref().map(|d| d.evidence_hash.as_str());
+            if let Some(review) = &card.ai_review {
+                return format_review_audit_detail(
+                    hash.unwrap_or(review.evidence_hash.as_str()),
+                    review,
+                    None,
+                );
+            }
+            if let Some(hash) = hash {
+                return format!("evidence_hash={hash} reasoning={fallback_reason}");
+            }
         }
         format!("reasoning={fallback_reason}")
     }

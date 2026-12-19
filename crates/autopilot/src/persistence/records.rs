@@ -40,7 +40,6 @@ impl<'a, T: Serialize> Source<'a, T> {
 mod admission;
 
 type Save<T> = std::result::Result<T, String>;
-pub(crate) const CAPACITY: &str = "autopilot card capacity exhausted";
 const JOURNAL: &str = "engine-staging";
 // Reserve room for keys, digests and fencing attributes in every transaction row.
 const CHUNK: usize = contracts::table::MAX_ITEM_BYTES - 16 * 1024;
@@ -292,33 +291,21 @@ impl PlatformTableAutopilotStore {
         decode(&bytes)
     }
 
+    fn load_records<T: DeserializeOwned, C: FromIterator<T>>(&self, records: &[Record]) -> Save<C> {
+        records.iter().map(|r| self.load_record(r)).collect()
+    }
+
     pub(super) fn restore_records(&self, row: &Item, revision: u64) -> Save<PersistedEngineState> {
         let cp = Self::read_checkpoint(row, revision)?;
         let state = PersistedEngineState {
-            asks: cp
-                .asks
-                .iter()
-                .map(|r| self.load_record(r))
-                .collect::<Save<_>>()?,
+            asks: self.load_records(&cp.asks)?,
             approval_window: cp.approval_window,
             outbox: cp.outbox,
             next_card_seq: cp.next_card_seq,
             audit_checkpoint: cp.audit_checkpoint,
-            cards: cp
-                .cards
-                .iter()
-                .map(|r| self.load_record(r))
-                .collect::<Save<_>>()?,
-            prescriptions: cp
-                .prescriptions
-                .iter()
-                .map(|r| self.load_record(r))
-                .collect::<Save<_>>()?,
-            audit_entries: cp
-                .audit
-                .iter()
-                .map(|r| self.load_record(r))
-                .collect::<Save<_>>()?,
+            cards: self.load_records(&cp.cards)?,
+            prescriptions: self.load_records(&cp.prescriptions)?,
+            audit_entries: self.load_records(&cp.audit)?,
         };
         if state.audit_entries.last().map(|a| &a.entry_hash) != cp.audit_head.as_ref() {
             return Err("autopilot audit head mismatch".into());
@@ -387,7 +374,7 @@ impl PlatformTableAutopilotStore {
         cards: impl Iterator<Item = Source<'a, HumanApprovalCard>>,
         prescriptions: impl Iterator<Item = Source<'a, DecisionPrescription>>,
         audit: impl DoubleEndedIterator<Item = &'a AuditEntry> + Clone,
-    ) -> Save<(u64, usize)> {
+    ) -> Save<CommitOutcome> {
         if self.usable_epoch() != Some(fence.epoch.get()) || self.holder_id != fence.holder_id {
             return Err("autopilot commit fenced".into());
         }
@@ -440,8 +427,8 @@ impl PlatformTableAutopilotStore {
         let mut cards = cards
             .map(|card| card.describe(&mut cache.cards))
             .collect::<Save<Vec<_>>>()?;
-        if next_card_seq > previous_sequence {
-            admission::retain(&mut cards, previous_sequence)?;
+        if next_card_seq > previous_sequence && !admission::retain(&mut cards, previous_sequence) {
+            return Ok(CommitOutcome::CapacityExhausted);
         }
         for (card, record) in cards {
             cp.cards.push(writer.stage(card, record)?);
@@ -459,7 +446,7 @@ impl PlatformTableAutopilotStore {
         writer.publish(&cp)?;
         *self.cache.lock() = cache;
         self.sync_audit_entries(audit);
-        Ok((generation, cp.cards.len()))
+        Ok(CommitOutcome::Committed(generation, cp.cards.len()))
     }
 }
 
