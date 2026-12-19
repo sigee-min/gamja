@@ -291,45 +291,7 @@ impl MicroStoreRouter {
             ));
         }
         let memory_budget = Arc::new(MemoryBudget::new(config.limits.clone())?);
-        let mut initial_shards = Vec::new();
-        let mut seen_disks = BTreeSet::new();
-        let mut next_id = 0u32;
-
-        for disk in disks {
-            validate_disk_spec(&disk)?;
-            if !seen_disks.insert(disk.disk_id.clone()) {
-                return Err(Error::InvalidArgument(
-                    "duplicate disk_id in MicroStoreRouter::open".into(),
-                ));
-            }
-            initial_shards.extend(open_disk_shards(
-                &config,
-                disk,
-                image_capacity,
-                fabric.as_ref(),
-                &memory_budget,
-                &mut next_id,
-                false,
-            )?);
-        }
-
-        let (topology, next_id) = routing::bootstrap_topology_and_routes(initial_shards, false)?;
-
-        Ok(Self {
-            topology: CachePadded::new(ArcSwap::from_pointee(topology)),
-            config,
-            memory_budget,
-            image_capacity,
-            shared_fabric: fabric,
-            next_shard_id: CachePadded::new(AtomicU32::new(next_id)),
-            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
-            registered_disks: Mutex::new(seen_disks),
-            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter route pin mutation.
-            route_lock: Mutex::new(()),
-            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
-            add_lock: Mutex::new(()),
-            s3_event_subscribers: OnceLock::new(),
-        })
+        Self::open_router(config, memory_budget, image_capacity, fabric, None, disks)
     }
 
     /// Open a router whose Shard `0` binds directly to an already-open primary
@@ -360,56 +322,76 @@ impl MicroStoreRouter {
     /// any remaining shards `1..count-1` on `primary_disk` plus `extra_disks` under the shared
     /// node-wide `memory_budget` (1.0x `limits.memory_bytes` across all `K` shards).
     pub fn open_with_primary_disk(spec: PrimaryDiskMicroStoreSpec) -> Result<Self> {
-        let PrimaryDiskMicroStoreSpec {
-            config,
-            primary_owner,
-            primary_disk,
-            primary_replica_id,
-            extra_disks,
-            image_capacity,
-            fabric,
-            memory_budget,
-        } = spec;
-        config.validate()?;
-        validate_disk_spec(&primary_disk)?;
-        let store = primary_owner.raw_store();
-        primary_owner.runtime().set_shard_id(0);
-        let container = store.block_container();
-        let replica_id = primary_replica_id.unwrap_or_else(|| ReplicaId(container.replica_id()));
-        let slab_region = Arc::clone(container.slab_region());
+        spec.config.validate()?;
+        Self::open_router(
+            spec.config,
+            spec.memory_budget,
+            spec.image_capacity,
+            spec.fabric,
+            Some((
+                spec.primary_disk,
+                spec.primary_owner,
+                spec.primary_replica_id,
+            )),
+            spec.extra_disks,
+        )
+    }
 
+    fn open_router(
+        config: MicroStoreConfig,
+        memory_budget: Arc<MemoryBudget>,
+        image_capacity: u64,
+        fabric: Option<Arc<SlabFabric>>,
+        primary: Option<(DiskSpec, Arc<Owner>, Option<ReplicaId>)>,
+        remaining_disks: Vec<DiskSpec>,
+    ) -> Result<Self> {
+        let primary_locked_zero = primary.is_some();
+        let mut initial_shards = Vec::new();
         let mut seen_disks = BTreeSet::new();
-        seen_disks.insert(primary_disk.disk_id.clone());
-        let mut initial_shards = vec![MicroStoreShard {
-            shard_id: 0,
-            disk_id: primary_disk.disk_id.clone(),
-            media_class: primary_disk.media_class,
-            replica_id,
-            slab_region,
-            store,
-            owner: primary_owner,
-            health: health::ShardHealthState::new(),
-        }];
-        let mut next_id = 1u32;
+        let mut next_id = 0u32;
 
-        if config.shard_count_for(&primary_disk)? > 1 {
-            initial_shards.extend(open_disk_shards(
-                &config,
-                primary_disk,
-                image_capacity,
-                fabric.as_ref(),
-                &memory_budget,
-                &mut next_id,
-                true,
-            )?);
+        if let Some((primary_disk, primary_owner, primary_replica_id)) = primary {
+            validate_disk_spec(&primary_disk)?;
+            let store = primary_owner.raw_store();
+            primary_owner.runtime().set_shard_id(0);
+            let container = store.block_container();
+            let replica_id =
+                primary_replica_id.unwrap_or_else(|| ReplicaId(container.replica_id()));
+            let slab_region = Arc::clone(container.slab_region());
+            seen_disks.insert(primary_disk.disk_id.clone());
+            initial_shards.push(MicroStoreShard {
+                shard_id: 0,
+                disk_id: primary_disk.disk_id.clone(),
+                media_class: primary_disk.media_class,
+                replica_id,
+                slab_region,
+                store,
+                owner: primary_owner,
+                health: health::ShardHealthState::new(),
+            });
+            next_id = 1;
+            if config.shard_count_for(&primary_disk)? > 1 {
+                initial_shards.extend(open_disk_shards(
+                    &config,
+                    primary_disk,
+                    image_capacity,
+                    fabric.as_ref(),
+                    &memory_budget,
+                    &mut next_id,
+                    true,
+                )?);
+            }
         }
 
-        for disk in extra_disks {
+        let duplicate_error = if primary_locked_zero {
+            "duplicate disk_id in MicroStoreRouter::open_with_primary_disk"
+        } else {
+            "duplicate disk_id in MicroStoreRouter::open"
+        };
+        for disk in remaining_disks {
             validate_disk_spec(&disk)?;
             if !seen_disks.insert(disk.disk_id.clone()) {
-                return Err(Error::InvalidArgument(
-                    "duplicate disk_id in MicroStoreRouter::open_with_primary_disk".into(),
-                ));
+                return Err(Error::InvalidArgument(duplicate_error.into()));
             }
             initial_shards.extend(open_disk_shards(
                 &config,
@@ -422,7 +404,8 @@ impl MicroStoreRouter {
             )?);
         }
 
-        let (topology, next_id) = routing::bootstrap_topology_and_routes(initial_shards, true)?;
+        let (topology, next_id) =
+            routing::bootstrap_topology_and_routes(initial_shards, primary_locked_zero)?;
 
         Ok(Self {
             topology: CachePadded::new(ArcSwap::from_pointee(topology)),
@@ -518,6 +501,55 @@ impl MicroStoreRouter {
         for shard in &self.topology.load().shards {
             shard.attach_s3_event_subscribers(Arc::clone(&lookup));
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn open_router_mode_errors_and_expansion() -> Result<()> {
+        let (dir, cfg) = (tempfile::tempdir()?, MicroStoreConfig::default());
+        let cap = volume::block_container::MIN_CONTAINER_CAPACITY;
+        let d = |id: &str, n| DiskSpec {
+            disk_id: id.into(),
+            control_path: dir.path().join(id),
+            devices: Vec::new(),
+            media_class: MediaClass::Nvme,
+            shards_override: Some(n),
+        };
+        let check = |r: &MicroStoreRouter, p, e, n| {
+            let s = r.shards();
+            let ids: Vec<_> = s.iter().map(|x| (x.shard_id, x.disk_id.as_str())).collect();
+            assert_eq!(ids, [(0, p), (1, p), (2, e)]);
+            assert_eq!(r.add_disk(d(n, 1)).unwrap(), [3]);
+        };
+        let dup = |r: Result<MicroStoreRouter>, s| {
+            let want = format!("invalid argument: duplicate disk_id in MicroStoreRouter::{s}");
+            assert_eq!(r.err().unwrap().to_string(), want);
+        };
+        let open_f = |ds| MicroStoreRouter::open_with_fabric(cfg.clone(), ds, cap, None);
+        dup(open_f(vec![d("f0", 1), d("f0", 1)]), "open");
+        drop(open_f(vec![d("f0", 2), d("f1", 1)])?);
+        check(&open_f(vec![d("f1", 1), d("f0", 2)])?, "f0", "f1", "f2");
+        let (budget, p0) = (Arc::new(MemoryBudget::new(cfg.limits.clone())?), d("p0", 2));
+        let open_p = |extra_disks| -> Result<_> {
+            let store = open_primary_shard_store(&cfg, &p0, cap, &budget, false)?;
+            let primary_owner = Arc::new(Owner::open_bound_store_with_fabric(store, None)?);
+            MicroStoreRouter::open_with_primary_disk(PrimaryDiskMicroStoreSpec {
+                config: cfg.clone(),
+                primary_owner,
+                primary_disk: p0.clone(),
+                primary_replica_id: None,
+                extra_disks,
+                image_capacity: cap,
+                fabric: None,
+                memory_budget: Arc::clone(&budget),
+            })
+        };
+        dup(open_p(vec![d("p0", 1)]), "open_with_primary_disk");
+        check(&open_p(vec![d("p1", 1)])?, "p0", "p1", "p2");
         Ok(())
     }
 }
