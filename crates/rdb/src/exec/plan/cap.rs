@@ -177,6 +177,10 @@ pub(crate) fn expr_is_side_effect_free(expr: &Expr) -> bool {
                 && else_expr.as_deref().is_none_or(expr_is_side_effect_free)
         }
         Expr::Array(elems) | Expr::Row(elems) => elems.iter().all(expr_is_side_effect_free),
+        Expr::Aggregate(call) => match call {
+            crate::sql::ast::AggCall::CountStar => true,
+            crate::sql::ast::AggCall::Expr { expr, .. } => expr_is_side_effect_free(expr),
+        },
         Expr::Function {
             schema, args, name, ..
         } => {

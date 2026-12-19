@@ -1011,3 +1011,145 @@ async fn order_by_prefers_output_alias_and_allows_unprojected_group_key() {
         assert_eq!(e.code, RdbErrorCode::UndefinedColumn, "code: {sql}");
     }
 }
+
+#[tokio::test]
+async fn aggregate_argument_counts_are_validated_before_row_evaluation() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    h.exec(
+        &s,
+        "CREATE TABLE t (id INT PRIMARY KEY, grp TEXT, a INT, b INT)",
+    )
+    .await;
+
+    let invalid_calls = [
+        // Missing arguments.
+        "COUNT()",
+        "SUM()",
+        "AVG()",
+        "MIN()",
+        "MAX()",
+        // Extra arguments.
+        "COUNT(a, b)",
+        "SUM(a, b)",
+        "AVG(a, b)",
+        "MIN(a, b)",
+        "MAX(a, b)",
+        // Invalid star forms.
+        "SUM(*)",
+        "AVG(*)",
+        "MIN(*)",
+        "MAX(*)",
+        "COUNT(*, a)",
+        "SUM(*, a)",
+        "COUNT(a, *)",
+        // Invalid DISTINCT combinations.
+        "COUNT(DISTINCT *)",
+        "SUM(DISTINCT *)",
+        "AVG(DISTINCT *)",
+        "MIN(DISTINCT *)",
+        "MAX(DISTINCT *)",
+        "COUNT(DISTINCT)",
+        "SUM(DISTINCT)",
+        "AVG(DISTINCT)",
+        "MIN(DISTINCT)",
+        "MAX(DISTINCT)",
+        "COUNT(DISTINCT a, b)",
+        "SUM(DISTINCT a, b)",
+        "AVG(DISTINCT a, b)",
+        "MIN(DISTINCT a, b)",
+        "MAX(DISTINCT a, b)",
+    ];
+    let invalid_queries = [
+        "SELECT grp, SUM(a, b) FROM t GROUP BY grp",
+        "SELECT grp FROM t GROUP BY grp HAVING SUM(a, b) IS NOT NULL",
+        "SELECT grp FROM t GROUP BY grp ORDER BY SUM(a, b)",
+        "SELECT COALESCE(SUM(a, b), 0) FROM t",
+        "SELECT SUM(a, b) BETWEEN 1 AND 5 FROM t",
+        "SELECT SUM(COUNT(a, b)) FROM t",
+        "SELECT SUM(a, b) FROM t WHERE false",
+        "SELECT grp, SUM(a, b) FROM t GROUP BY grp HAVING false",
+    ];
+
+    for (label, populated) in [("empty", false), ("populated", true)] {
+        if populated {
+            h.exec(
+                &s,
+                "INSERT INTO t VALUES (1, 'x', 10, 100), (2, 'x', 10, 200), (3, 'x', NULL, 300), (4, 'y', 40, 400), (5, 'y', NULL, NULL)",
+            )
+            .await;
+        }
+        for call in invalid_calls {
+            let sql = format!("SELECT {call} FROM t");
+            let e = h.err(&s, &sql).await;
+            assert_eq!(e.code, RdbErrorCode::SyntaxError, "{label}: {sql}");
+        }
+        for sql in invalid_queries {
+            let e = h.err(&s, sql).await;
+            assert_eq!(e.code, RdbErrorCode::SyntaxError, "{label}: {sql}");
+        }
+
+        // Subsequent valid statements still execute after invalid calls.
+        let (expected_global, expected_grouped) = if populated {
+            (
+                vec![vec![
+                    I8(5),
+                    I8(3),
+                    I8(2),
+                    I8(60),
+                    I8(50),
+                    RdbValue::Float8(20.0),
+                    RdbValue::Float8(25.0),
+                    I4(10),
+                    I4(40),
+                    I4(10),
+                    I4(40),
+                ]],
+                vec![
+                    vec![t("x"), I8(3), I8(2), I8(1), I8(20), I8(10)],
+                    vec![t("y"), I8(2), I8(1), I8(1), I8(40), I8(40)],
+                ],
+            )
+        } else {
+            (
+                vec![vec![
+                    I8(0),
+                    I8(0),
+                    I8(0),
+                    Null,
+                    Null,
+                    Null,
+                    Null,
+                    Null,
+                    Null,
+                    Null,
+                    Null,
+                ]],
+                vec![],
+            )
+        };
+        let rows: Vec<_> = h
+            .exec(
+                &s,
+                "SELECT COUNT(*), COUNT(a), COUNT(DISTINCT a), SUM(a), SUM(DISTINCT a), AVG(a), AVG(DISTINCT a), MIN(a), MAX(a), MIN(DISTINCT a), MAX(DISTINCT a) FROM t",
+            )
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(rows, expected_global, "{label}: global controls");
+
+        let grouped: Vec<_> = h
+            .exec(
+                &s,
+                "SELECT grp, COUNT(*), COUNT(a), COUNT(DISTINCT a), SUM(a), SUM(DISTINCT a) FROM t GROUP BY grp ORDER BY grp",
+            )
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(grouped, expected_grouped, "{label}: grouped controls");
+    }
+}

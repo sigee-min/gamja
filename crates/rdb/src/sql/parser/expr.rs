@@ -4,7 +4,7 @@
 
 use super::Parser;
 use crate::sql::{
-    ast::{BinaryOp, Expr, UnaryOp},
+    ast::{AggCall, AggFunc, BinaryOp, Expr, UnaryOp},
     token::Token,
 };
 use contracts::rdb::{RdbError, RdbResult, RdbValue};
@@ -407,35 +407,58 @@ impl Parser {
     }
 
     fn parse_fn_args(&mut self, schema: Option<String>, name: String) -> RdbResult<Expr> {
-        if self.consume_if(&Token::Star) {
+        let (args, star, distinct) = if self.consume_if(&Token::Star) {
             self.expect(&Token::RParen)?;
-            return Ok(Expr::Function {
-                schema,
-                name,
-                args: Vec::new(),
-                star: true,
-                distinct: false,
-            });
-        }
-        let distinct = self.consume_kw("DISTINCT");
-        let mut args = Vec::new();
-        if self.peek() != &Token::RParen {
-            loop {
-                args.push(self.parse_expr()?);
-                if !self.consume_if(&Token::Comma) {
-                    break;
+            (Vec::new(), true, false)
+        } else {
+            let distinct = self.consume_kw("DISTINCT");
+            let mut args = Vec::new();
+            if self.peek() != &Token::RParen {
+                loop {
+                    args.push(self.parse_expr()?);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
                 }
             }
+            self.expect(&Token::RParen)?;
+            (args, false, distinct)
+        };
+        if schema.is_none()
+            && let Some(func) = AggFunc::from_name(&name)
+        {
+            let call = if star {
+                if func != AggFunc::Count {
+                    return Err(RdbError::syntax(format!(
+                        "{}(*) is not supported",
+                        func.as_str()
+                    )));
+                }
+                AggCall::CountStar
+            } else {
+                let [expr] = <[Expr; 1]>::try_from(args).map_err(|args| {
+                    RdbError::syntax(format!(
+                        "{}() requires exactly 1 argument, got {}",
+                        func.as_str(),
+                        args.len()
+                    ))
+                })?;
+                AggCall::Expr {
+                    func,
+                    expr: Box::new(expr),
+                    distinct,
+                }
+            };
+            return Ok(Expr::Aggregate(call));
         }
-        self.expect(&Token::RParen)?;
-        if schema.is_none() && !distinct && name.eq_ignore_ascii_case("row") {
+        if !star && schema.is_none() && !distinct && name.eq_ignore_ascii_case("row") {
             return Ok(Expr::Row(args));
         }
         Ok(Expr::Function {
             schema,
             name,
             args,
-            star: false,
+            star,
             distinct,
         })
     }

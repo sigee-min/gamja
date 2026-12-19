@@ -8,7 +8,7 @@ use crate::{
         cast::{compare_values, to_f64, to_i64},
         eval_expr, eval_expr_with_agg, is_truthy, resolve_column_index,
     },
-    sql::ast::{Expr, OrderByItem, SelectItem, SelectStmt},
+    sql::ast::{AggCall, AggFunc, Expr, OrderByItem, SelectItem, SelectStmt},
 };
 use contracts::rdb::{
     RdbColumnMeta, RdbColumnType, RdbError, RdbOutboxMessage, RdbResult, RdbValue,
@@ -209,115 +209,107 @@ fn eval_agg_expr(
     session: &crate::exec::transaction::StatementSession<'_>,
     ctx: &mut EvalContext<'_>,
 ) -> RdbResult<RdbValue> {
-    eval_expr_with_agg(
-        expr,
-        outer_erow,
-        ctx,
-        &mut |schema, name, args, star, distinct, ctx| {
-            if schema.is_some() {
-                return Ok(None);
-            }
-            let for_each_non_null = |dedup: bool,
-                                     ctx: &mut EvalContext<'_>,
-                                     on_val: &mut dyn FnMut(RdbValue) -> RdbResult<()>|
-             -> RdbResult<()> {
-                let mut seen: Option<Vec<RdbValue>> = dedup.then(Vec::new);
-                for row in group_rows {
-                    session.check_timeout()?;
-                    let row_erow = EvalRow {
-                        columns,
-                        values: row,
-                    };
-                    let v = eval_expr(&args[0], &row_erow, ctx)?;
-                    if v.is_null() {
+    eval_expr_with_agg(expr, outer_erow, ctx, &mut |call, ctx| {
+        let (func, arg_expr, distinct) = match call {
+            AggCall::CountStar => return Ok(RdbValue::Int8(group_rows.len() as i64)),
+            AggCall::Expr {
+                func,
+                expr,
+                distinct,
+            } => (*func, expr.as_ref(), *distinct),
+        };
+        let for_each_non_null = |dedup: bool,
+                                 ctx: &mut EvalContext<'_>,
+                                 on_val: &mut dyn FnMut(RdbValue) -> RdbResult<()>|
+         -> RdbResult<()> {
+            let mut seen: Option<Vec<RdbValue>> = dedup.then(Vec::new);
+            for row in group_rows {
+                session.check_timeout()?;
+                let row_erow = EvalRow {
+                    columns,
+                    values: row,
+                };
+                let v = eval_expr(arg_expr, &row_erow, ctx)?;
+                if v.is_null() {
+                    continue;
+                }
+                if let Some(seen) = seen.as_mut() {
+                    if seen.contains(&v) {
                         continue;
                     }
-                    if let Some(seen) = seen.as_mut() {
-                        if seen.contains(&v) {
-                            continue;
-                        }
-                        seen.push(v.clone());
-                    }
-                    on_val(v)?;
+                    seen.push(v.clone());
                 }
-                Ok(())
-            };
-            Ok(match name.to_ascii_lowercase().as_str() {
-                "count" => {
-                    if star {
-                        Some(RdbValue::Int8(group_rows.len() as i64))
+                on_val(v)?;
+            }
+            Ok(())
+        };
+        match func {
+            AggFunc::Count => {
+                let mut cnt = 0i64;
+                for_each_non_null(distinct, ctx, &mut |_| {
+                    cnt += 1;
+                    Ok(())
+                })?;
+                Ok(RdbValue::Int8(cnt))
+            }
+            AggFunc::Sum | AggFunc::Avg => {
+                let mut sum_f = 0.0f64;
+                let mut sum_i = 0i128;
+                let mut all_int = true;
+                let mut cnt = 0u64;
+                for_each_non_null(distinct, ctx, &mut |v| {
+                    cnt += 1;
+                    if all_int
+                        && matches!(v, RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_))
+                    {
+                        sum_i = sum_i
+                            .checked_add(i128::from(to_i64(&v)?))
+                            .ok_or_else(|| RdbError::invalid_text_rep("integer overflow"))?;
                     } else {
-                        let mut cnt = 0i64;
-                        for_each_non_null(distinct, ctx, &mut |_| {
-                            cnt += 1;
-                            Ok(())
-                        })?;
-                        Some(RdbValue::Int8(cnt))
-                    }
-                }
-                "sum" | "avg" => {
-                    let mut sum_f = 0.0f64;
-                    let mut sum_i = 0i128;
-                    let mut all_int = true;
-                    let mut cnt = 0u64;
-                    for_each_non_null(distinct, ctx, &mut |v| {
-                        cnt += 1;
-                        if all_int
-                            && matches!(
-                                v,
-                                RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_)
-                            )
-                        {
-                            sum_i = sum_i
-                                .checked_add(i128::from(to_i64(&v)?))
-                                .ok_or_else(|| RdbError::invalid_text_rep("integer overflow"))?;
-                        } else {
-                            if all_int {
-                                sum_f = sum_i as f64;
-                                all_int = false;
-                            }
-                            sum_f += to_f64(&v)?;
+                        if all_int {
+                            sum_f = sum_i as f64;
+                            all_int = false;
                         }
-                        Ok(())
-                    })?;
-                    if cnt == 0 {
-                        Some(RdbValue::Null)
-                    } else if name.eq_ignore_ascii_case("avg") {
-                        let total = if all_int { sum_i as f64 } else { sum_f };
-                        Some(RdbValue::Float8(total / cnt as f64))
-                    } else if all_int {
-                        let sum = i64::try_from(sum_i)
-                            .map_err(|_| RdbError::invalid_text_rep("integer overflow"))?;
-                        Some(RdbValue::Int8(sum))
-                    } else {
-                        Some(RdbValue::Float8(sum_f))
+                        sum_f += to_f64(&v)?;
                     }
+                    Ok(())
+                })?;
+                if cnt == 0 {
+                    Ok(RdbValue::Null)
+                } else if func == AggFunc::Avg {
+                    let total = if all_int { sum_i as f64 } else { sum_f };
+                    Ok(RdbValue::Float8(total / cnt as f64))
+                } else if all_int {
+                    let sum = i64::try_from(sum_i)
+                        .map_err(|_| RdbError::invalid_text_rep("integer overflow"))?;
+                    Ok(RdbValue::Int8(sum))
+                } else {
+                    Ok(RdbValue::Float8(sum_f))
                 }
-                "min" | "max" => {
-                    let is_max = name.eq_ignore_ascii_case("max");
-                    let mut best: Option<RdbValue> = None;
-                    for_each_non_null(false, ctx, &mut |v| {
-                        best = match best.take() {
-                            None => Some(v),
-                            Some(cur) => {
-                                let ord = compare_values(&v, &cur);
-                                if (is_max && ord == Ordering::Greater)
-                                    || (!is_max && ord == Ordering::Less)
-                                {
-                                    Some(v)
-                                } else {
-                                    Some(cur)
-                                }
+            }
+            AggFunc::Min | AggFunc::Max => {
+                let is_max = func == AggFunc::Max;
+                let mut best: Option<RdbValue> = None;
+                for_each_non_null(false, ctx, &mut |v| {
+                    best = match best.take() {
+                        None => Some(v),
+                        Some(cur) => {
+                            let ord = compare_values(&v, &cur);
+                            if (is_max && ord == Ordering::Greater)
+                                || (!is_max && ord == Ordering::Less)
+                            {
+                                Some(v)
+                            } else {
+                                Some(cur)
                             }
-                        };
-                        Ok(())
-                    })?;
-                    Some(best.unwrap_or(RdbValue::Null))
-                }
-                _ => None,
-            })
-        },
-    )
+                        }
+                    };
+                    Ok(())
+                })?;
+                Ok(best.unwrap_or(RdbValue::Null))
+            }
+        }
+    })
 }
 
 pub(super) fn stmt_has_agg(stmt: &SelectStmt) -> bool {
@@ -337,16 +329,8 @@ fn select_item_has_agg(item: &SelectItem) -> bool {
 fn expr_has_agg(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } => false,
-        Expr::Function {
-            schema, name, args, ..
-        } => {
-            (schema.is_none()
-                && matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "count" | "sum" | "avg" | "min" | "max"
-                ))
-                || args.iter().any(expr_has_agg)
-        }
+        Expr::Aggregate(_) => true,
+        Expr::Function { args, .. } => args.iter().any(expr_has_agg),
         Expr::Binary { left, right, .. } => expr_has_agg(left) || expr_has_agg(right),
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => {
             expr_has_agg(expr)
