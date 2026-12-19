@@ -3,7 +3,6 @@
 use super::{
     ClusterProvider, DEFAULT_SNAPSHOT_PIN_TTL_SECS, map_devices,
     telemetry_bands::{TelemetryInputs, build_overview_telemetry_bands},
-    telemetry_cache::parse_agent_addr,
 };
 use crate::{
     encode_hex,
@@ -138,7 +137,8 @@ impl ClusterProvider {
 
         let resolver = self.telemetry_resolver.clone();
         let collected = global_fanout_pool().map(targets, move |(rec, known_addr)| {
-            let addr = known_addr.or_else(|| parse_agent_addr(&rec.rpc_addr));
+            let addr =
+                known_addr.or_else(|| transport::bootstrap::resolve_socket_addr(&rec.rpc_addr));
             let live = resolver
                 .agent_client_for(&rec.node_id, addr)
                 .and_then(|client| client.telemetry().ok());
