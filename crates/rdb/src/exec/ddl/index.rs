@@ -249,7 +249,7 @@ impl RdbEngine {
         Ok(())
     }
 
-    fn prepare_backing_unique_index(
+    pub(super) fn prepare_backing_unique_index(
         &self,
         session: &StatementSession<'_>,
         db: &DatabaseMeta,

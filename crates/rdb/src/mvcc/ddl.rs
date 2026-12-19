@@ -27,10 +27,34 @@ impl TxManager {
         }
         let store_lock = store_commit_lock(store);
         let store_guard = store_lock.lock();
+        self.commit_ddl_mutations_locked(
+            &store_guard,
+            store,
+            durability,
+            scope_id,
+            branch_name,
+            mutations,
+        )
+    }
+
+    /// Commit an atomic DDL mutation batch while the caller already holds `store_guard`
+    /// (so snapshot validation and rewrite share one store commit serialization boundary).
+    pub(crate) fn commit_ddl_mutations_locked(
+        &self,
+        store_guard: &StoreCommitGuard<'_>,
+        store: &Arc<Store>,
+        durability: &dyn KvDurabilityPort,
+        scope_id: Option<u64>,
+        branch_name: Option<&str>,
+        mutations: &[LogicalMutation],
+    ) -> RdbResult<CommitOutcome> {
+        if mutations.is_empty() {
+            return Ok(CommitOutcome::default());
+        }
         self.ensure_store_seq_recovered(store)?;
         let seq = self.allocate_commit_seq(Self::history_floor(store)?)?;
         commit_at(
-            &store_guard,
+            store_guard,
             BranchCommitRequest {
                 store,
                 durability,

@@ -553,7 +553,7 @@ impl Parser {
             if depth == 0
                 && (matches!(tok, Token::Comma | Token::RParen | Token::Eof)
                     || tok.is_kw("NOT")
-                    || tok.is_kw("NULL")
+                    || (!parts.is_empty() && tok.is_kw("NULL"))
                     || tok.is_kw("PRIMARY")
                     || tok.is_kw("UNIQUE")
                     || tok.is_kw("CHECK")
