@@ -6,15 +6,24 @@ use contracts::table::{
     AbortTransactReq, BatchGetReq, BatchGetResp, BatchGetTableItems, BatchGetTableKeys,
     BatchWriteOp, BatchWriteReq, BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp,
     EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable, GetItemReq,
-    GetItemResp, Item, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
-    PartitionRange, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq,
-    PutItemResp, QueryReq, QueryResp, ReplicaGroupId, ScanReq, ScanResp, TableConflict, TableId,
-    TableMetricsSnapshot, TableName, TablePort, TableScanPort, TableSchema, TableSpec, TransactId,
-    TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, codec::BatchGetBudget,
+    GetItemResp, Item, MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort, PartitionDirectorySnapshot,
+    PartitionId, PartitionRange, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
+    PutItemReq, PutItemResp, QueryReq, QueryResp, ReplicaGroupId, ScanReq, ScanResp, TableConflict,
+    TableId, TableMetricsSnapshot, TableName, TablePort, TableScanPort, TableSchema, TableSpec,
+    TransactId, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+    codec::BatchGetBudget,
+    decision::{TX_TOKEN_TTL_MS, guarded_identity_with_limit},
+    hash_transact_write_req_with_limit,
 };
-use model::{Error, Result, time::now_ms};
+use model::{
+    Error, Result,
+    time::{Clock, SystemClock},
+};
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 mod key {
     use contracts::table::{Item, TableKey, TableSchema};
@@ -449,10 +458,11 @@ mod row {
         Delete(&'a TableKey, Option<&'a ConditionExpr>),
     }
 
-    pub(super) fn prepare_write(
+    pub(super) fn prepare_write_checked(
         schema: &TableSchema,
         rows: Option<&TableRows>,
         op: RowOp<'_>,
+        check_key: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<PreparedWrite> {
         let (enc_key, cond) = match op {
             RowOp::Put(item, cond) => (key::encode_item_key(schema, item)?, cond),
@@ -461,6 +471,7 @@ mod row {
                 (key::encode_table_key(schema, k)?, cond)
             }
         };
+        check_key(&enc_key)?;
         let existing = rows.and_then(|r| r.get(&enc_key));
         expr::check_condition(cond, existing)?;
         let mutation = match op {
@@ -472,6 +483,14 @@ mod row {
             RowOp::Delete(..) => Mutation::Delete,
         };
         Ok(PreparedWrite { enc_key, mutation })
+    }
+
+    pub(super) fn prepare_write(
+        schema: &TableSchema,
+        rows: Option<&TableRows>,
+        op: RowOp<'_>,
+    ) -> Result<PreparedWrite> {
+        prepare_write_checked(schema, rows, op, |_| Ok(()))
     }
 
     pub(super) fn apply_mutation(
@@ -710,11 +729,19 @@ mod tx {
     use contracts::table::{TableSchema, TransactWriteAction};
     use model::{Error, Result};
 
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) enum TokenKey {
+        Ordinary(String),
+        Guarded([u8; 16]),
+    }
+
     pub(super) fn prepare_action(
         schema: &TableSchema,
         rows: Option<&TableRows>,
         action: &TransactWriteAction,
+        check_key: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<PreparedWrite> {
+        action.validate_with_limit(schema.max_item_bytes())?;
         use TransactWriteAction as A;
         let op = match action {
             A::ConditionCheck { key, condition, .. } => RowOp::ConditionCheck(key, condition),
@@ -729,7 +756,7 @@ mod tx {
             } => RowOp::Update(key, update, condition.as_ref()),
             A::Delete { key, condition, .. } => RowOp::Delete(key, condition.as_ref()),
         };
-        row::prepare_write(schema, rows, op)
+        row::prepare_write_checked(schema, rows, op, check_key)
     }
 
     pub(super) fn check_decided(decided: Option<bool>, aborting: bool) -> Result<bool> {
@@ -756,6 +783,7 @@ struct State {
     prepared_2pc: BTreeMap<(TableId, PartitionId, TransactId), row::PreparedWrite>,
     locked_keys: BTreeMap<(TableId, Vec<u8>), TransactId>,
     decided_2pc: BTreeMap<(TableId, PartitionId, TransactId), bool>,
+    tx_tokens: BTreeMap<tx::TokenKey, ([u8; 32], u64)>,
 }
 
 impl State {
@@ -806,9 +834,15 @@ fn single_partition(table_id: TableId) -> PartitionRange {
 }
 
 /// Thread-safe in-memory [`TablePort`] + [`PartitionDirectoryPort`] + [`PlatformTableEnsurePort`] fake.
-#[derive(Default)]
 pub struct MemTable {
     state: Mutex<State>,
+    clock: Arc<dyn Clock>,
+}
+
+impl Default for MemTable {
+    fn default() -> Self {
+        Self::with_clock(Arc::new(SystemClock))
+    }
 }
 
 impl MemTable {
@@ -817,6 +851,85 @@ impl MemTable {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            state: Mutex::default(),
+            clock,
+        }
+    }
+
+    fn transact_write_impl(
+        &self,
+        req: &TransactWriteReq,
+        before: Option<u64>,
+    ) -> Result<TransactWriteResp> {
+        req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
+        let token_entry = if let Some(before_ms) = before {
+            let (id, digest) =
+                guarded_identity_with_limit(req, before_ms, MAX_PLATFORM_ITEM_BYTES)?;
+            Some((tx::TokenKey::Guarded(id.0), digest))
+        } else {
+            req.client_request_token
+                .as_deref()
+                .map(|token| {
+                    Ok::<_, Error>((
+                        tx::TokenKey::Ordinary(token.to_owned()),
+                        hash_transact_write_req_with_limit(req, MAX_PLATFORM_ITEM_BYTES)?,
+                    ))
+                })
+                .transpose()?
+        };
+
+        let mut st = self.state.lock();
+        let now_ms = self.clock.now_ms();
+        if let Some((token_key, req_digest)) = &token_entry
+            && let Some(&(stored_digest, ts)) = st.tx_tokens.get(token_key)
+            && (before.is_some() || now_ms < ts.saturating_add(TX_TOKEN_TTL_MS))
+        {
+            TransactWriteReq::check_token_digest(&stored_digest, req_digest)?;
+            return Ok(TransactWriteResp {
+                committed_at_ms: ts,
+            });
+        }
+
+        let mut seen_keys = BTreeSet::new();
+        let mut staged = Vec::with_capacity(req.items.len());
+        for action in &req.items {
+            let table_id = action.table_id();
+            let schema = st.schemas.get(&table_id).ok_or(Error::NotFound)?;
+            let entry = tx::prepare_action(schema, st.rows.get(&table_id), action, |enc_key| {
+                let lock_key = (table_id, enc_key.to_vec());
+                if !seen_keys.insert(lock_key.clone()) {
+                    return Err(Error::InvalidArgument(
+                        "TransactWriteItems cannot target the same item key twice".into(),
+                    ));
+                }
+                if st.locked_keys.contains_key(&lock_key) {
+                    return Err(TableConflict::ItemLocked.into());
+                }
+                Ok(())
+            })?;
+            staged.push((table_id, entry));
+        }
+
+        if let Some(before_ms) = before
+            && (now_ms == 0 || now_ms >= before_ms)
+        {
+            return Err(Error::Conflict("decision expired".into()));
+        }
+
+        for (table_id, entry) in staged {
+            let (_, table_rows, writes) = st.table_mut(table_id)?;
+            row::apply_mutation(table_rows, writes, entry);
+        }
+        if let Some((token_key, req_digest)) = token_entry {
+            st.tx_tokens.insert(token_key, (req_digest, now_ms));
+        }
+        Ok(TransactWriteResp {
+            committed_at_ms: now_ms,
+        })
     }
 
     /// Count row writes, including a write followed by a delete of the same row.
@@ -1020,35 +1133,11 @@ impl TablePort for MemTable {
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        let mut st = self.state.lock();
-        let snapshot = st.rows.clone();
-        for action in &req.items {
-            let table_id = action.table_id();
-            let entry = match st
-                .schemas
-                .get(&table_id)
-                .ok_or(Error::NotFound)
-                .and_then(|schema| tx::prepare_action(schema, st.rows.get(&table_id), action))
-            {
-                Ok(entry) => entry,
-                Err(err) => {
-                    st.rows = snapshot;
-                    return Err(err);
-                }
-            };
-            let (_, table_rows, writes) = st.table_mut(table_id)?;
-            row::apply_mutation(table_rows, writes, entry);
-        }
-        Ok(TransactWriteResp {
-            committed_at_ms: now_ms(),
-        })
+        self.transact_write_impl(req, None)
     }
 
     fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
-        if now_ms() >= before_ms {
-            return Err(Error::Conflict("decision expired".into()));
-        }
-        self.transact_write(req).map(drop)
+        self.transact_write_impl(req, Some(before_ms)).map(drop)
     }
 
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
@@ -1061,15 +1150,17 @@ impl TablePort for MemTable {
             return Ok(PrepareTransactResp { prepared: true });
         }
         let schema = st.schemas.get(&table_id).ok_or(Error::NotFound)?;
-        let entry = tx::prepare_action(schema, st.rows.get(&table_id), &req.action)?;
+        let entry = tx::prepare_action(schema, st.rows.get(&table_id), &req.action, |enc_key| {
+            if st
+                .locked_keys
+                .get(&(table_id, enc_key.to_vec()))
+                .is_some_and(|&h| h != req.tx_id)
+            {
+                return Err(TableConflict::ItemLocked.into());
+            }
+            Ok(())
+        })?;
         let lock_key = (table_id, entry.enc_key.clone());
-        if st
-            .locked_keys
-            .get(&lock_key)
-            .is_some_and(|&h| h != req.tx_id)
-        {
-            return Err(TableConflict::ItemLocked.into());
-        }
         st.locked_keys.insert(lock_key, req.tx_id);
         st.prepared_2pc.insert(tx_key, entry);
         Ok(PrepareTransactResp { prepared: true })
@@ -1182,7 +1273,7 @@ impl PlatformTableEnsurePort for MemTable {
                 (id, existing.name.clone(), false)
             } else {
                 let id = st.next_table_id();
-                let schema = spec.to_table_schema(id, now_ms())?;
+                let schema = spec.to_table_schema(id, self.clock.now_ms())?;
                 let name = schema.name.clone();
                 st.insert_table(schema);
                 (id, name, true)

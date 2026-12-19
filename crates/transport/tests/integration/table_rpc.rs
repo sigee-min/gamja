@@ -196,7 +196,7 @@ impl TablePort for TableRpcBoundary {
     contracts_test_support::impl_table_port!();
     fn transact_write_before(&self, r: &TransactWriteReq, before_ms: u64) -> Result<()> {
         self.deadlines.lock().unwrap().push(before_ms);
-        self.inner.transact_write(r).map(|_| ())
+        self.inner.transact_write_before(r, before_ms)
     }
 }
 
@@ -589,28 +589,48 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         .unprocessed
         .is_empty()
     );
-    let del_act = std::sync::Arc::new(TransactWriteAction::Delete {
+    let tx_put = |tok: &str, v: &str| TransactWriteReq {
+        client_request_token: Some(tok.into()),
+        items: vec![Arc::new(TransactWriteAction::Put {
+            table_id: tid,
+            item: item("pk-2", "sk-2", v),
+            condition: None,
+        })],
+    };
+    let w0 = be.inner.row_write_count(tid);
+    let ts1 = gw.transact_write(&tx_put("t1", "tx-put"))?.committed_at_ms;
+    assert!(ts1 > 0 && gw.transact_write(&tx_put("t1", "tx-put"))?.committed_at_ms == ts1);
+    assert!(matches!(
+        gw.transact_write(&tx_put("t1", "chg"))
+            .err()
+            .as_ref()
+            .and_then(TableConflict::of),
+        Some(TableConflict::ClientRequestTokenReused)
+    ));
+    let del_act = Arc::new(TransactWriteAction::Delete {
         table_id: tid,
         key: tkey("pk-2", "sk-2"),
         condition: None,
     });
-    assert!(
-        gw.transact_write(&TransactWriteReq {
-            client_request_token: Some("t1".into()),
-            items: vec![del_act.clone()]
-        })?
-        .committed_at_ms
-            > 0
-    );
     let deadline = 4_000_000_000_123;
-    gw.transact_write_before(
-        &TransactWriteReq {
-            client_request_token: Some("t2".into()),
-            items: vec![del_act.clone()],
-        },
-        deadline,
-    )?;
-    assert_eq!(*be.deadlines.lock().unwrap(), [deadline]);
+    let guarded = TransactWriteReq {
+        client_request_token: Some("t2".into()),
+        items: vec![del_act.clone()],
+    };
+    gw.transact_write_before(&guarded, deadline)?;
+    gw.transact_write_before(&guarded, deadline)?;
+    assert!(matches!(
+        gw.transact_write_before(&guarded, deadline + 1)
+            .err()
+            .as_ref()
+            .and_then(TableConflict::of),
+        Some(TableConflict::ClientRequestTokenReused)
+    ));
+    assert_eq!(be.inner.row_write_count(tid), w0 + 2);
+    assert_eq!(
+        *be.deadlines.lock().unwrap(),
+        [deadline, deadline, deadline + 1]
+    );
     assert!(
         gw.prepare_transact_item(&PrepareTransactReq {
             decision_id: contracts::table::decision::DecisionId::table(TransactId([3; 16])),
@@ -698,7 +718,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     assert_eq!(gw.get_table_schema(tid)?, be.schema);
     let totals = srv.rpc_metrics().table_snapshot();
     assert_eq!(totals.read_ops_total, 10);
-    assert_eq!(totals.write_ops_total, 11);
+    assert_eq!(totals.write_ops_total, 15);
     assert_eq!(totals.vector_queries_total, 3);
     assert!(matches!(
         gw.get_table_schema(TableId(2)),
@@ -981,6 +1001,94 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         assert!(len <= grant && t.items == fit && t.unprocessed_keys == uk);
         breq.tables[0].keys = uk;
     }
+    let (clock, ttl) = (
+        contracts_test_support::ManualClock::arc(1_000),
+        decision::TX_TOKEN_TTL_MS,
+    );
+    let tx_mem = contracts_test_support::MemTable::with_clock(clock.clone());
+    tx_mem.create_table(&ms)?;
+    let put = |sk: &str, v: &str, condition| {
+        Arc::new(TransactWriteAction::Put {
+            table_id: ms.id,
+            item: item("tp", sk, v),
+            condition,
+        })
+    };
+    let req = |tok: &str, items| TransactWriteReq {
+        client_request_token: Some(tok.into()),
+        items,
+    };
+    let r = req("tok", vec![put("a", "1", None)]);
+    assert_eq!(tx_mem.transact_write(&r)?.committed_at_ms, 1_000);
+    clock.set_ms(1_000 + ttl - 1);
+    assert_eq!(tx_mem.transact_write(&r)?.committed_at_ms, 1_000);
+    let e = tx_mem
+        .transact_write(&req("tok", vec![put("a", "2", None)]))
+        .unwrap_err();
+    assert_eq!(
+        TableConflict::of(&e),
+        Some(TableConflict::ClientRequestTokenReused)
+    );
+    assert!(matches!(
+        tx_mem.transact_write_before(&TransactWriteReq::untokenized(vec![]), 2_000),
+        Err(Error::InvalidArgument(_))
+    ));
+    let un = req("gexp", vec![put("e", "1", None)]);
+    assert!(matches!(
+        tx_mem.transact_write_before(&un, 1_000 + ttl - 1),
+        Err(Error::Conflict(_))
+    ));
+    tx_mem.transact_write_before(&un, 1_000 + ttl)?;
+    tx_mem.transact_write_before(&r, 1_000 + ttl + 50)?;
+    clock.set_ms(1_000 + 2 * ttl);
+    tx_mem.transact_write_before(&r, 1_000 + ttl + 50)?;
+    assert_eq!(tx_mem.transact_write(&r)?.committed_at_ms, 1_000 + 2 * ttl);
+    assert_eq!(tx_mem.row_write_count(ms.id), 4);
+    let f = Some(ConditionExpr {
+        expression: "val = :x".into(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([(":x".into(), AttributeValue::S("nope".into()))]),
+    });
+    let did = decision::DecisionId::table(TransactId([9; 16]));
+    tx_mem.prepare_transact_item(&PrepareTransactReq {
+        decision_id: did,
+        tx_id: TransactId([9; 16]),
+        partition_id: PartitionId(1),
+        action: put("lock", "x", None),
+    })?;
+    let wc0 = tx_mem.row_write_count(ms.id);
+    let cases = [
+        ("r1", vec![], vec!["k1"], 0),
+        (
+            "r2",
+            vec![put("d", "1", None), put("d", "2", f.clone())],
+            vec!["k2"],
+            0,
+        ),
+        ("r3", vec![put("lock", "1", f.clone())], vec!["k3"], 1),
+        (
+            "r4",
+            vec![put("m1", "1", None), put("m2", "2", f)],
+            vec!["m1", "m2"],
+            2,
+        ),
+    ];
+    for (tok, bad, ok, kind) in cases {
+        let (snap, wc) = (tx_mem.snapshot_rows(), tx_mem.row_write_count(ms.id));
+        let e = tx_mem.transact_write(&req(tok, bad)).unwrap_err();
+        assert!(match kind {
+            0 => matches!(e, Error::InvalidArgument(_)),
+            1 => TableConflict::of(&e) == Some(TableConflict::ItemLocked),
+            _ => matches!(e, Error::Conflict(_)),
+        });
+        assert_eq!(
+            (tx_mem.snapshot_rows(), tx_mem.row_write_count(ms.id)),
+            (snap, wc)
+        );
+        let good = ok.into_iter().map(|k| put(k, "1", None)).collect();
+        tx_mem.transact_write(&req(tok, good))?;
+    }
+    assert_eq!(tx_mem.row_write_count(ms.id), wc0 + 5);
     Ok(())
 }
 
