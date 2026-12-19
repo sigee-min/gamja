@@ -17,7 +17,7 @@ use contracts::{
 };
 use model::{
     Error, Result,
-    binary::{BinaryReader, BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame},
+    binary::{Endian, Magic, open_sealed_frame, seal_versioned_frame},
 };
 use volume::Store;
 
@@ -46,42 +46,6 @@ pub fn encode_outbox_key(commit_seq: u64, tx_id: u64, index: u32) -> Vec<u8> {
     out
 }
 
-fn write_str(w: &mut BinaryWriter, s: &str) -> Result<()> {
-    w.write_bytes_u32(
-        s.as_bytes(),
-        MAX_OUTBOX_BYTES,
-        "rdb_outbox_str",
-        Endian::Big,
-    )
-}
-
-fn read_str(r: &mut BinaryReader<'_>) -> Result<String> {
-    let bytes = r.read_bytes_u32(MAX_OUTBOX_BYTES, "rdb_outbox_str", Endian::Big)?;
-    String::from_utf8(bytes.to_vec())
-        .map_err(|_| Error::corruption("invalid UTF-8 in rdb outbox record"))
-}
-
-fn write_opt_str(w: &mut BinaryWriter, s: Option<&str>) -> Result<()> {
-    match s {
-        Some(v) => {
-            w.write_u8(1);
-            write_str(w, v)
-        }
-        None => {
-            w.write_u8(0);
-            Ok(())
-        }
-    }
-}
-
-fn read_opt_str(r: &mut BinaryReader<'_>) -> Result<Option<String>> {
-    match r.read_u8()? {
-        0 => Ok(None),
-        1 => Ok(Some(read_str(r)?)),
-        _ => Err(Error::corruption("invalid option tag in rdb outbox record")),
-    }
-}
-
 /// Encode an [`RdbOutboxMessage`] into a BLAKE3-sealed `GJRDO1` binary frame.
 pub fn encode_outbox_record(msg: &RdbOutboxMessage) -> Result<Vec<u8>> {
     seal_versioned_frame(
@@ -90,10 +54,25 @@ pub fn encode_outbox_record(msg: &RdbOutboxMessage) -> Result<Vec<u8>> {
         Endian::Big,
         256,
         |w| {
-            write_str(w, &msg.queue_url_or_arn)?;
-            write_str(w, &msg.body)?;
-            write_opt_str(w, msg.message_group_id.as_deref())?;
-            write_opt_str(w, msg.message_deduplication_id.as_deref())
+            w.write_str_u32(
+                &msg.queue_url_or_arn,
+                MAX_OUTBOX_BYTES,
+                "rdb_outbox_str",
+                Endian::Big,
+            )?;
+            w.write_str_u32(&msg.body, MAX_OUTBOX_BYTES, "rdb_outbox_str", Endian::Big)?;
+            w.write_opt_str_u32(
+                msg.message_group_id.as_deref(),
+                MAX_OUTBOX_BYTES,
+                "rdb_outbox_str",
+                Endian::Big,
+            )?;
+            w.write_opt_str_u32(
+                msg.message_deduplication_id.as_deref(),
+                MAX_OUTBOX_BYTES,
+                "rdb_outbox_str",
+                Endian::Big,
+            )
         },
     )
 }
@@ -110,10 +89,18 @@ pub fn decode_outbox_record(bytes: &[u8]) -> Result<RdbOutboxMessage> {
         Endian::Big,
         "rdb_outbox",
     )?;
-    let queue_url_or_arn = read_str(&mut r)?;
-    let body = read_str(&mut r)?;
-    let message_group_id = read_opt_str(&mut r)?;
-    let message_deduplication_id = read_opt_str(&mut r)?;
+    let queue_url_or_arn = r
+        .read_str_u32(MAX_OUTBOX_BYTES, "rdb_outbox_str", Endian::Big)?
+        .to_owned();
+    let body = r
+        .read_str_u32(MAX_OUTBOX_BYTES, "rdb_outbox_str", Endian::Big)?
+        .to_owned();
+    let message_group_id = r
+        .read_opt_str_u32(MAX_OUTBOX_BYTES, "rdb_outbox_str", Endian::Big)?
+        .map(str::to_owned);
+    let message_deduplication_id = r
+        .read_opt_str_u32(MAX_OUTBOX_BYTES, "rdb_outbox_str", Endian::Big)?
+        .map(str::to_owned);
     r.finish()?;
     Ok(RdbOutboxMessage {
         queue_url_or_arn,
@@ -131,4 +118,57 @@ pub fn validate_outbox_destination(queue_url_or_arn: &str) -> RdbResult<()> {
             .map_err(|e| RdbError::invalid_text_rep(format!("invalid SQS queue ARN: {e}")))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::binary::assert_sealed_codec_contract;
+
+    #[test]
+    fn outbox_opt_str_and_bounds_contract() {
+        let msg = |grp: Option<&str>, dedup: Option<&str>| RdbOutboxMessage {
+            queue_url_or_arn: "https://sqs.example/q".into(),
+            body: "가🥔".into(),
+            message_group_id: grp.map(str::to_owned),
+            message_deduplication_id: dedup.map(str::to_owned),
+        };
+        let none_frame = encode_outbox_record(&msg(None, None)).unwrap();
+        let empty_frame = encode_outbox_record(&msg(Some(""), None)).unwrap();
+        assert_ne!(none_frame, empty_frame);
+        assert_sealed_codec_contract(
+            &msg(Some("가🥔"), Some("")),
+            Magic::RdbOutboxV1,
+            encode_outbox_record,
+            decode_outbox_record,
+        );
+        let seal = |tag: u8, bytes: &[u8]| {
+            seal_versioned_frame(RDB_OUTBOX_MAGIC, RDB_OUTBOX_VERSION, Endian::Big, 64, |w| {
+                w.write_str_u32("q", MAX_OUTBOX_BYTES, "rdb_outbox_str", Endian::Big)?;
+                w.write_str_u32("b", MAX_OUTBOX_BYTES, "rdb_outbox_str", Endian::Big)?;
+                w.write_u8(tag);
+                w.write_bytes(bytes);
+                w.write_u8(0);
+                Ok(())
+            })
+            .unwrap()
+        };
+        for frame in [
+            seal(2, &[]),
+            seal(1, &[0, 0, 0, 1, 0xFF]),
+            seal(1, &((MAX_OUTBOX_BYTES as u32) + 1).to_be_bytes()),
+            vec![0u8; MAX_OUTBOX_BYTES + 1],
+        ] {
+            assert!(matches!(
+                decode_outbox_record(&frame),
+                Err(Error::Corruption(_))
+            ));
+        }
+        let mut big = msg(None, None);
+        big.body = "a".repeat(MAX_OUTBOX_BYTES + 1);
+        assert!(matches!(
+            encode_outbox_record(&big),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
 }

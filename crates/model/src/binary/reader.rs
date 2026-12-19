@@ -276,16 +276,15 @@ impl<'a> BinaryReader<'a> {
         self.decode_utf8(bytes, field)
     }
 
-    /// Read an optional `u16`-length-prefixed UTF-8 string (`0` => `None`, `1` => `Some`).
-    pub fn read_opt_str_u16(
+    /// Read a strict `0`/`1`-tagged optional value (`0` => `None`, `1` => `Some`).
+    pub fn read_opt<T>(
         &mut self,
-        max_len: usize,
         field: &'static str,
-        endian: Endian,
-    ) -> Result<Option<&'a str>> {
+        decode: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<Option<T>> {
         match self.read_u8()? {
             0 => Ok(None),
-            1 => self.read_str_u16(max_len, field, endian).map(Some),
+            1 => decode(self).map(Some),
             other => Err(Error::Corruption(
                 format!(
                     "corrupt {}: invalid optional tag {other} for {field}",
@@ -294,6 +293,26 @@ impl<'a> BinaryReader<'a> {
                 .into(),
             )),
         }
+    }
+
+    /// Read an optional `u16`-length-prefixed UTF-8 string (`0` => `None`, `1` => `Some`).
+    pub fn read_opt_str_u16(
+        &mut self,
+        max_len: usize,
+        field: &'static str,
+        endian: Endian,
+    ) -> Result<Option<&'a str>> {
+        self.read_opt(field, |r| r.read_str_u16(max_len, field, endian))
+    }
+
+    /// Read an optional `u32`-length-prefixed UTF-8 string (`0` => `None`, `1` => `Some`).
+    pub fn read_opt_str_u32(
+        &mut self,
+        max_len: usize,
+        field: &'static str,
+        endian: Endian,
+    ) -> Result<Option<&'a str>> {
+        self.read_opt(field, |r| r.read_str_u32(max_len, field, endian))
     }
 
     /// Decode any [`Decode`] value from this reader.
@@ -306,5 +325,49 @@ impl<'a> BinaryReader<'a> {
         self.cursor
             .finish()
             .map_err(|_| self.corrupt("trailing bytes"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{BinaryWriter, Endian};
+    use super::BinaryReader;
+    use crate::Error;
+
+    #[test]
+    fn opt_str_u32_and_u16_contract() {
+        let mut w = BinaryWriter::new();
+        w.write_opt_str_u32(None, 4, "f", Endian::Big).unwrap();
+        w.write_opt_str_u32(Some(""), 4, "f", Endian::Big).unwrap();
+        w.write_opt_str_u32(Some("🥔"), 4, "f", Endian::Big)
+            .unwrap();
+        assert_eq!(w.as_bytes()[..6], [0, 1, 0, 0, 0, 0]);
+        assert!(matches!(
+            w.write_opt_str_u32(Some("a🥔"), 4, "f", Endian::Big),
+            Err(Error::InvalidArgument(_))
+        ));
+        let mut r = BinaryReader::new(w.as_bytes(), "t");
+        assert_eq!(r.read_opt_str_u32(4, "f", Endian::Big).unwrap(), None);
+        assert_eq!(r.read_opt_str_u32(4, "f", Endian::Big).unwrap(), Some(""));
+        assert_eq!(r.read_opt_str_u32(4, "f", Endian::Big).unwrap(), Some("🥔"));
+        let bad: &[&[u8]] = &[
+            &[],
+            &[2],
+            &[1],
+            &[1, 0, 0, 0],
+            &[1, 0, 0, 0, 2, b'a'],
+            &[1, 0, 0, 0, 5],
+            &[1, 0, 0, 0, 1, 0xFF],
+        ];
+        for bytes in bad {
+            assert!(matches!(
+                BinaryReader::new(bytes, "t").read_opt_str_u32(4, "f", Endian::Big),
+                Err(Error::Corruption(_))
+            ));
+        }
+        assert!(matches!(
+            BinaryReader::new(&[2], "t").read_opt_str_u16(4, "f", Endian::Big),
+            Err(Error::Corruption(_))
+        ));
     }
 }
