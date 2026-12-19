@@ -4341,3 +4341,451 @@ async fn drop_and_truncate_enforce_inbound_foreign_keys_across_reopen() {
         vec![I4(1)]
     );
 }
+
+#[tokio::test]
+async fn add_constraint_validates_existing_rows_and_fences_publication() {
+    use contracts::table::{AttributeValue, PutItemReq, platform_specs::rdb_platform_table_specs};
+    use rdb::{
+        catalog::codec::{CatalogRecord, encode_catalog_record},
+        storage::{branch_io::scan_prefix_all, keys::table_row_prefix},
+    };
+    use std::collections::BTreeMap;
+
+    fn raw_rows(h: &RdbHarness, db_id: u32, table_oid: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let snap = h.store.snapshot().unwrap();
+        let pfx = table_row_prefix(db_id, table_oid);
+        scan_prefix_all(&snap, None, None, &pfx).unwrap()
+    }
+
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    // 1. Exact issue #3056 fixture: both ALTERs must fail independently with 23514 / 23503.
+    h.exec(&s, "CREATE TABLE p (id INT PRIMARY KEY)").await;
+    h.exec(&s, "CREATE TABLE c (id INT PRIMARY KEY, v INT)")
+        .await;
+    h.exec(&s, "CREATE INDEX c_v_idx ON c (v)").await;
+    h.exec(&s, "INSERT INTO c VALUES (1, -1)").await;
+    let db = h
+        .engine
+        .catalog()
+        .get_database(&s.cluster, &s.database)
+        .unwrap()
+        .unwrap();
+
+    let c_before = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "c")
+        .unwrap()
+        .unwrap();
+    let c_raw_before = raw_rows(&h, db.db_id, c_before.table_oid);
+    let c_idx_before = h
+        .engine
+        .catalog()
+        .list_indexes_for_table(db.db_id, c_before.table_oid)
+        .unwrap();
+
+    let chk_err = h
+        .err(
+            &s,
+            "ALTER TABLE c ADD CONSTRAINT nonnegative CHECK (v >= 0)",
+        )
+        .await;
+    assert_eq!(
+        (chk_err.code, chk_err.sqlstate()),
+        (RdbErrorCode::CheckViolation, "23514")
+    );
+    let fk_err = h
+        .err(
+            &s,
+            "ALTER TABLE c ADD CONSTRAINT parent_ref FOREIGN KEY (v) REFERENCES p(id)",
+        )
+        .await;
+    assert_eq!(
+        (fk_err.code, fk_err.sqlstate()),
+        (RdbErrorCode::ForeignKeyViolation, "23503")
+    );
+
+    // Unchanged rows, catalog, schema_version, and indexes before and after reopen.
+    let c_after_reject = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "c")
+        .unwrap()
+        .unwrap();
+    assert_eq!(c_after_reject.constraints, c_before.constraints);
+    assert_eq!(c_after_reject.schema_version, c_before.schema_version);
+    assert_eq!(raw_rows(&h, db.db_id, c_before.table_oid), c_raw_before);
+    assert_eq!(
+        h.engine
+            .catalog()
+            .list_indexes_for_table(db.db_id, c_before.table_oid)
+            .unwrap(),
+        c_idx_before
+    );
+    let h = h.reopen();
+    let c_reopened = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "c")
+        .unwrap()
+        .unwrap();
+    assert_eq!(c_reopened.constraints, c_before.constraints);
+    assert_eq!(c_reopened.schema_version, c_before.schema_version);
+    assert_eq!(raw_rows(&h, db.db_id, c_before.table_oid), c_raw_before);
+    assert_eq!(
+        h.engine
+            .catalog()
+            .list_indexes_for_table(db.db_id, c_before.table_oid)
+            .unwrap(),
+        c_idx_before
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id, v FROM c ORDER BY id").await.rows[0].values,
+        vec![I4(1), I4(-1)]
+    );
+
+    // 2. Repair data, include NULL, install both constraints (incl. table-qualified CHECK),
+    //    reopen, and verify enforcement on later writes.
+    h.exec(&s, "INSERT INTO p VALUES (1)").await;
+    h.exec(&s, "UPDATE c SET v = 1 WHERE id = 1").await;
+    h.exec(&s, "INSERT INTO c VALUES (2, NULL)").await;
+    h.exec(
+        &s,
+        "ALTER TABLE c ADD CONSTRAINT nonnegative CHECK (v >= 0)",
+    )
+    .await;
+    h.exec(
+        &s,
+        "ALTER TABLE c ADD CONSTRAINT qual_check CHECK (c.v IS NULL OR c.v < 100)",
+    )
+    .await;
+    h.exec(
+        &s,
+        "ALTER TABLE c ADD CONSTRAINT parent_ref FOREIGN KEY (v) REFERENCES p(id)",
+    )
+    .await;
+    let h = h.reopen();
+    let c_installed = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "c")
+        .unwrap()
+        .unwrap();
+    assert!(c_installed.schema_version > c_before.schema_version);
+    assert_eq!(c_installed.constraints.len(), 3);
+    // Later NULL write passes both CHECK and FK.
+    h.exec(&s, "INSERT INTO c VALUES (3, NULL)").await;
+    // Later CHECK violations fail 23514.
+    for bad in [
+        "INSERT INTO c VALUES (4, -5)",
+        "UPDATE c SET v = -2 WHERE id = 1",
+        "INSERT INTO c VALUES (4, 150)",
+    ] {
+        let e = h.err(&s, bad).await;
+        assert_eq!(
+            (e.code, e.sqlstate()),
+            (RdbErrorCode::CheckViolation, "23514"),
+            "expected 23514 for {bad}"
+        );
+    }
+    // Later FK violations fail 23503.
+    for bad in [
+        "INSERT INTO c VALUES (4, 99)",
+        "UPDATE c SET v = 99 WHERE id = 1",
+    ] {
+        let e = h.err(&s, bad).await;
+        assert_eq!(
+            (e.code, e.sqlstate()),
+            (RdbErrorCode::ForeignKeyViolation, "23503"),
+            "expected 23503 for {bad}"
+        );
+    }
+    // Newly installed FK also blocks parent DELETE with 23503.
+    let del_e = h.err(&s, "DELETE FROM p WHERE id = 1").await;
+    assert_eq!(
+        (del_e.code, del_e.sqlstate()),
+        (RdbErrorCode::ForeignKeyViolation, "23503")
+    );
+
+    // 3. Empty table with invalid CHECK / FK definitions must fail at bind time.
+    h.exec(&s, "CREATE TABLE empty_c (id INT PRIMARY KEY, v INT)")
+        .await;
+    h.exec(&s, "CREATE TABLE no_pk (x INT)").await;
+    let empty_before = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "empty_c")
+        .unwrap()
+        .unwrap();
+    for (bad, expected_code) in [
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_col CHECK (missing_col >= 0)",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_qual CHECK (other.v >= 0)",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_param CHECK (v > $1)",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_agg CHECK (count(*) > 0)",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_fk_tbl FOREIGN KEY (v) REFERENCES missing_p(id)",
+            RdbErrorCode::UndefinedTable,
+        ),
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_fk_child FOREIGN KEY (missing_c) REFERENCES p(id)",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_fk_ref FOREIGN KEY (v) REFERENCES p(missing_p)",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_fk_nopk FOREIGN KEY (v) REFERENCES no_pk",
+            RdbErrorCode::SyntaxError,
+        ),
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_fk_arity FOREIGN KEY (id, v) REFERENCES p(id)",
+            RdbErrorCode::SyntaxError,
+        ),
+    ] {
+        let e = h.err(&s, bad).await;
+        assert_eq!(e.code, expected_code, "unexpected error for {bad}: {e:?}");
+    }
+    let empty_after = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "empty_c")
+        .unwrap()
+        .unwrap();
+    assert!(empty_after.constraints.is_empty());
+    assert_eq!(empty_after.schema_version, empty_before.schema_version);
+
+    // 4. Composite FK with MATCH SIMPLE NULL semantics.
+    h.exec(&s, "CREATE TABLE cp (a INT, b INT, PRIMARY KEY (a, b))")
+        .await;
+    h.exec(&s, "CREATE TABLE cc (id INT PRIMARY KEY, pa INT, pb INT)")
+        .await;
+    h.exec(&s, "INSERT INTO cp VALUES (1, 10)").await;
+    h.exec(&s, "INSERT INTO cc VALUES (1, 1, NULL)").await;
+    h.exec(&s, "INSERT INTO cc VALUES (2, 1, 99)").await;
+    let cc_err = h
+        .err(
+            &s,
+            "ALTER TABLE cc ADD CONSTRAINT cc_fk FOREIGN KEY (pa, pb) REFERENCES cp(a, b)",
+        )
+        .await;
+    assert_eq!(
+        (cc_err.code, cc_err.sqlstate()),
+        (RdbErrorCode::ForeignKeyViolation, "23503")
+    );
+    h.exec(&s, "UPDATE cc SET pb = 10 WHERE id = 2").await;
+    h.exec(
+        &s,
+        "ALTER TABLE cc ADD CONSTRAINT cc_fk FOREIGN KEY (pa, pb) REFERENCES cp(a, b)",
+    )
+    .await;
+    assert_eq!(
+        h.err(&s, "INSERT INTO cc VALUES (3, 1, 99)")
+            .await
+            .sqlstate(),
+        "23503"
+    );
+    h.exec(&s, "INSERT INTO cc VALUES (4, NULL, 99)").await;
+
+    // 5. Self-referencing FK.
+    h.exec(
+        &s,
+        "CREATE TABLE self_t (id INT PRIMARY KEY, parent_id INT)",
+    )
+    .await;
+    h.exec(&s, "INSERT INTO self_t VALUES (1, 99)").await;
+    assert_eq!(
+        h.err(
+            &s,
+            "ALTER TABLE self_t ADD CONSTRAINT self_fk FOREIGN KEY (parent_id) REFERENCES self_t(id)"
+        )
+        .await
+        .sqlstate(),
+        "23503"
+    );
+    h.exec(&s, "UPDATE self_t SET parent_id = NULL WHERE id = 1")
+        .await;
+    h.exec(&s, "INSERT INTO self_t VALUES (2, 1)").await;
+    h.exec(
+        &s,
+        "ALTER TABLE self_t ADD CONSTRAINT self_fk FOREIGN KEY (parent_id) REFERENCES self_t(id)",
+    )
+    .await;
+    assert_eq!(
+        h.err(&s, "INSERT INTO self_t VALUES (3, 99)")
+            .await
+            .sqlstate(),
+        "23503"
+    );
+
+    // 6. Concurrent writes, parent DELETE fence, and stale CAS at publication.
+    h.exec(&s, "CREATE TABLE fp (id INT PRIMARY KEY)").await;
+    h.exec(&s, "CREATE TABLE fc (id INT PRIMARY KEY, v INT)")
+        .await;
+    h.exec(&s, "INSERT INTO fp VALUES (1), (2)").await;
+    h.exec(&s, "INSERT INTO fc VALUES (1, 1)").await;
+
+    // 6a. Active child INSERT blocks ADD CONSTRAINT CHECK with 40001.
+    let (tx_ins, id_ins) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_ins, "INSERT INTO fc VALUES (2, -5)").await;
+    assert_eq!(
+        h.err(&s, "ALTER TABLE fc ADD CONSTRAINT fc_pos CHECK (v >= 0)")
+            .await
+            .sqlstate(),
+        "40001"
+    );
+    h.engine.rollback_tx(&tx_ins, id_ins).await.unwrap();
+
+    // 6b. Active parent DELETE blocks ADD CONSTRAINT FOREIGN KEY with 40001.
+    let (tx_del, id_del) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_del, "DELETE FROM fp WHERE id = 1").await;
+    assert_eq!(
+        h.err(
+            &s,
+            "ALTER TABLE fc ADD CONSTRAINT fc_fk FOREIGN KEY (v) REFERENCES fp(id)"
+        )
+        .await
+        .sqlstate(),
+        "40001"
+    );
+    h.engine.rollback_tx(&tx_del, id_del).await.unwrap();
+
+    // 6c. Stale catalog CAS at publication aborts 40001 with no partial constraint.
+    let fc_meta = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "fc")
+        .unwrap()
+        .unwrap();
+    let bumped_ver = {
+        let mut bumped = fc_meta.clone();
+        bumped.schema_version = bumped.schema_version.saturating_add(10);
+        let ver = bumped.schema_version;
+        let platform = crate::support::new_platform_client(&h.store, &h.slab);
+        let tables_tid = platform.ensure_tables(&rdb_platform_table_specs()).unwrap()[3];
+        let payload = encode_catalog_record(&CatalogRecord::Table(bumped)).unwrap();
+        let mut item = BTreeMap::new();
+        item.insert("db_id".into(), AttributeValue::S(db.db_id.to_string()));
+        item.insert("table_key".into(), AttributeValue::S("public.fc".into()));
+        item.insert("payload".into(), AttributeValue::B(payload));
+        platform
+            .tables()
+            .put_item(&PutItemReq {
+                table_id: tables_tid,
+                item,
+                condition: None,
+                return_values: contracts::table::ReturnValues::None,
+            })
+            .unwrap();
+        ver
+    };
+    assert_eq!(
+        h.err(&s, "ALTER TABLE fc ADD CONSTRAINT fc_pos CHECK (v >= 0)")
+            .await
+            .sqlstate(),
+        "40001"
+    );
+    let h = h.reopen();
+    let fc_after_cas = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "fc")
+        .unwrap()
+        .unwrap();
+    assert_eq!(fc_after_cas.schema_version, bumped_ver);
+    assert!(fc_after_cas.constraints.is_empty());
+
+    // 6d. Stale-schema-version child write staged after publication fails 40001 at commit.
+    let fp_meta = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "fp")
+        .unwrap()
+        .unwrap();
+    let old_fc_ver = fc_after_cas.schema_version;
+    let old_fp_ver = fp_meta.schema_version;
+    let (tx_stale_c, _id_stale_c) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    let (tx_stale_p, _id_stale_p) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&s, "ALTER TABLE fc ADD CONSTRAINT fc_pos CHECK (v >= 0)")
+        .await;
+    h.exec(
+        &s,
+        "ALTER TABLE fc ADD CONSTRAINT fc_fk FOREIGN KEY (v) REFERENCES fp(id)",
+    )
+    .await;
+    let stale_c_key = rdb::storage::keys::table_row_key(
+        db.db_id,
+        fc_after_cas.table_oid,
+        &rdb::storage::keys::encode_order_key(&[I4(99)]),
+    );
+    h.engine
+        .tx_manager()
+        .stage_row(
+            tx_stale_c.tx_id.unwrap(),
+            stale_c_key,
+            None,
+            old_fc_ver,
+            &[
+                contracts::rdb::RdbColumnType::Int4,
+                contracts::rdb::RdbColumnType::Int4,
+            ],
+            &[I4(99), I4(-1)],
+        )
+        .unwrap();
+    assert_eq!(
+        h.engine
+            .commit_tx(&tx_stale_c, tx_stale_c.tx_id.unwrap())
+            .await
+            .unwrap_err()
+            .sqlstate(),
+        "40001"
+    );
+    let stale_p_key = rdb::storage::keys::table_row_key(
+        db.db_id,
+        fp_meta.table_oid,
+        &rdb::storage::keys::encode_order_key(&[I4(1)]),
+    );
+    h.engine
+        .tx_manager()
+        .stage_row(
+            tx_stale_p.tx_id.unwrap(),
+            stale_p_key,
+            None,
+            old_fp_ver,
+            &[contracts::rdb::RdbColumnType::Int4],
+            &[I4(1)],
+        )
+        .unwrap();
+    assert_eq!(
+        h.engine
+            .commit_tx(&tx_stale_p, tx_stale_p.tx_id.unwrap())
+            .await
+            .unwrap_err()
+            .sqlstate(),
+        "40001"
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id, v FROM fc ORDER BY id").await.rows,
+        vec![contracts::rdb::RdbRow {
+            values: vec![I4(1), I4(1)],
+        }]
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM fp ORDER BY id").await.rows.len(),
+        2
+    );
+}

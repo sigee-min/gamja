@@ -4,7 +4,10 @@
 mod constraints;
 mod copy;
 mod merge;
-pub(crate) use constraints::PendingInboundFkChecks;
+pub(crate) use constraints::{
+    BoundForeignKey, PendingInboundFkChecks, bind_check_constraint, bind_foreign_key,
+    eval_check_expr,
+};
 pub(crate) use merge::MergeRow;
 
 use super::{

@@ -202,6 +202,13 @@ impl TxState {
         self.writes.insert(key, None);
     }
 
+    pub(crate) fn record_staged_schema_version(&mut self, tkey: (u32, u32), ver: u64) {
+        self.staged_schema_versions
+            .entry(tkey)
+            .and_modify(|cur| *cur = (*cur).min(ver))
+            .or_insert(ver);
+    }
+
     pub fn stage_outbox(&mut self, msg: RdbOutboxMessage) {
         self.outbox.push(msg);
     }
@@ -402,10 +409,7 @@ impl super::TxManager {
             }
             tx.stage_put(key, enc.bytes);
             if let Some((tkey, ver)) = staged_schema {
-                tx.staged_schema_versions
-                    .entry(tkey)
-                    .and_modify(|cur| *cur = (*cur).min(ver))
-                    .or_insert(ver);
+                tx.record_staged_schema_version(tkey, ver);
             }
             tx.allocated_toast
                 .track_batch(&local.disarm_after_kv_commit());

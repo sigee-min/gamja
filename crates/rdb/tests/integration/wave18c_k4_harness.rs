@@ -578,6 +578,70 @@ async fn d5a_timeout_aborts_transaction_at_row_boundary() {
             .values,
         vec![RdbValue::Text("0".into())]
     );
+    // Cancellation during ALTER TABLE ADD CONSTRAINT CHECK validation must leave the catalog
+    // unchanged and release the schema fence with zero leaked reservations/transactions.
+    let db = engine
+        .catalog()
+        .get_database(&session.cluster, &session.database)
+        .unwrap()
+        .unwrap();
+    let docs_before = engine
+        .catalog()
+        .get_table(db.db_id, "public", "docs")
+        .unwrap()
+        .unwrap();
+    let mut ddl_tx = session.clone();
+    ddl_tx.tx_id = engine
+        .execute_statement(&session, "BEGIN", &[])
+        .await
+        .unwrap()
+        .tx_id;
+    engine
+        .execute_statement(&ddl_tx, "SET LOCAL statement_timeout = 100", &[])
+        .await
+        .unwrap();
+    cluster.slab.before_batch.arm(|| {
+        #[allow(clippy::disallowed_methods)]
+        std::thread::sleep(Duration::from_millis(110));
+        Ok(())
+    });
+    let ddl_err = engine
+        .execute_statement(
+            &ddl_tx,
+            "ALTER TABLE docs ADD CONSTRAINT docs_id_nonneg CHECK (id >= 0)",
+            &[],
+        )
+        .await
+        .unwrap_err();
+    cluster.slab.before_batch.clear();
+    assert_eq!(ddl_err.code.sqlstate(), "57014");
+    assert_eq!(
+        engine
+            .catalog()
+            .get_table(db.db_id, "public", "docs")
+            .unwrap()
+            .unwrap(),
+        docs_before
+    );
+    assert_eq!(engine.tx_manager().active_tx_count(), 0);
+    assert_eq!(engine.tx_manager().active_lock_count(), 0);
+    assert_eq!(engine.tx_manager().active_unique_reservation_count(), 0);
+    assert_eq!(cluster.slab.live_refcounts(), refs_before);
+    assert_eq!(cluster.slab.live_extents(), extents_before);
+    engine
+        .execute_statement(&ddl_tx, "ROLLBACK", &[])
+        .await
+        .unwrap();
+    // Retry without delay succeeds, confirming the schema fence was released on cancel.
+    engine
+        .execute_statement(
+            &session,
+            "ALTER TABLE docs ADD CONSTRAINT docs_id_nonneg CHECK (id >= 0)",
+            &[],
+        )
+        .await
+        .unwrap();
+
     let cluster = cluster.restart(cfg.clone());
     assert_primary_to_follower_failover_parity(&cluster, &["postgres".into()], cfg).await;
     let rows = cluster
