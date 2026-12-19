@@ -25,6 +25,24 @@ pub(super) struct CreateIndexParams {
     pub(super) vector_op_class: Option<VectorOpClass>,
 }
 
+fn validate_index_shape(method: IndexMethod, unique: bool, columns: &[String]) -> RdbResult<()> {
+    if matches!(method, IndexMethod::Hnsw | IndexMethod::Spfresh) {
+        if unique {
+            return Err(RdbError::feature_not_supported(format!(
+                "unique {} indexes are not supported",
+                method.as_str()
+            )));
+        }
+        if columns.len() != 1 {
+            return Err(RdbError::feature_not_supported(format!(
+                "{} indexes only support a single column",
+                method.as_str()
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl RdbEngine {
     pub(super) fn exec_create_index(
         &self,
@@ -53,6 +71,7 @@ impl RdbEngine {
                 p.name
             )));
         }
+        validate_index_shape(p.method, p.unique, &p.columns)?;
         let index_oid = self.catalog.alloc_oid(cluster)?;
         let meta = IndexMeta {
             index_oid,
