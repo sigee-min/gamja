@@ -1879,3 +1879,361 @@ async fn join_lookup_respects_rhs_alias_and_shadowing() {
         }
     }
 }
+
+#[tokio::test]
+async fn rename_column_preserves_indexes_constraints_and_rejects_check_refs() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    // 1. Implicit UNIQUE + PK + ON CONFLICT + indexed read + delete across reopen.
+    h.exec(
+        &s,
+        "CREATE TABLE users_ren (id INT PRIMARY KEY, email TEXT UNIQUE NOT NULL, note TEXT)",
+    )
+    .await;
+    h.exec(
+        &s,
+        "INSERT INTO users_ren (id, email, note) VALUES (1, 'a@x.io', 'orig')",
+    )
+    .await;
+    h.exec(
+        &s,
+        "ALTER TABLE users_ren RENAME COLUMN email TO contact_email",
+    )
+    .await;
+
+    let dup = h
+        .err(
+            &s,
+            "INSERT INTO users_ren (id, contact_email, note) VALUES (2, 'a@x.io', 'dup')",
+        )
+        .await;
+    assert_eq!(
+        (dup.code, dup.sqlstate()),
+        (RdbErrorCode::UniqueViolation, "23505"),
+        "duplicate contact_email must fail with 23505"
+    );
+    h.exec(
+        &s,
+        "INSERT INTO users_ren (id, contact_email, note) VALUES (3, 'b@x.io', 'distinct')",
+    )
+    .await;
+    h.exec(
+        &s,
+        "INSERT INTO users_ren (id, contact_email, note) VALUES (4, 'a@x.io', 'upsert') \
+         ON CONFLICT (contact_email) DO UPDATE SET note = EXCLUDED.note",
+    )
+    .await;
+    let upserted = h
+        .exec(
+            &s,
+            "SELECT id, contact_email, note FROM users_ren WHERE contact_email = 'a@x.io'",
+        )
+        .await;
+    assert_eq!(
+        upserted
+            .rows
+            .iter()
+            .map(|r| r.values.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![I4(1), t("a@x.io"), t("upsert")]]
+    );
+
+    let h = h.reopen();
+    let plan = explain_plan(
+        &h,
+        &s,
+        "SELECT id, contact_email FROM users_ren WHERE contact_email = 'a@x.io'",
+    )
+    .await;
+    assert!(
+        plan.contains("BTreeIndexPoint"),
+        "expected index point lookup on renamed unique column, got: {plan}"
+    );
+    let read = h
+        .exec(
+            &s,
+            "SELECT id, contact_email, note FROM users_ren WHERE contact_email = 'a@x.io'",
+        )
+        .await;
+    assert_eq!(
+        read.rows
+            .iter()
+            .map(|r| r.values.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![I4(1), t("a@x.io"), t("upsert")]]
+    );
+    h.exec(&s, "DELETE FROM users_ren WHERE contact_email = 'a@x.io'")
+        .await;
+    let after_del = h
+        .exec(
+            &s,
+            "SELECT id FROM users_ren WHERE contact_email = 'a@x.io'",
+        )
+        .await;
+    assert!(after_del.rows.is_empty());
+    // Re-inserting the deleted unique value must succeed after index cleanup.
+    h.exec(
+        &s,
+        "INSERT INTO users_ren (id, contact_email, note) VALUES (5, 'a@x.io', 'reinserted')",
+    )
+    .await;
+    assert_eq!(
+        h.err(
+            &s,
+            "INSERT INTO users_ren (id, contact_email, note) VALUES (6, 'a@x.io', 'dup2')",
+        )
+        .await
+        .code,
+        RdbErrorCode::UniqueViolation
+    );
+
+    // 2. Explicit index, composite unique key, named PK, and cross-table FK.
+    h.exec(
+        &s,
+        "CREATE TABLE parent_ren (pid INT, tenant TEXT NOT NULL, tag TEXT NOT NULL, \
+         PRIMARY KEY (pid), UNIQUE (tenant, tag))",
+    )
+    .await;
+    h.exec(&s, "CREATE INDEX idx_parent_ren_tag ON parent_ren (tag)")
+        .await;
+    h.exec(
+        &s,
+        "CREATE TABLE child_ren (cid INT PRIMARY KEY, p_tenant TEXT NOT NULL, p_tag TEXT NOT NULL, \
+         FOREIGN KEY (p_tenant, p_tag) REFERENCES parent_ren (tenant, tag))",
+    )
+    .await;
+    h.exec(
+        &s,
+        "INSERT INTO parent_ren (pid, tenant, tag) VALUES (1, 't1', 'alpha')",
+    )
+    .await;
+    h.exec(
+        &s,
+        "INSERT INTO child_ren (cid, p_tenant, p_tag) VALUES (10, 't1', 'alpha')",
+    )
+    .await;
+    h.exec(&s, "ALTER TABLE parent_ren RENAME COLUMN pid TO parent_id")
+        .await;
+    h.exec(&s, "ALTER TABLE parent_ren RENAME COLUMN tenant TO org")
+        .await;
+    h.exec(&s, "ALTER TABLE parent_ren RENAME COLUMN tag TO label")
+        .await;
+    h.exec(&s, "ALTER TABLE child_ren RENAME COLUMN p_tag TO c_label")
+        .await;
+
+    let h = h.reopen();
+    // Composite unique enforcement + distinct acceptance.
+    assert_eq!(
+        h.err(
+            &s,
+            "INSERT INTO parent_ren (parent_id, org, label) VALUES (2, 't1', 'alpha')",
+        )
+        .await
+        .code,
+        RdbErrorCode::UniqueViolation
+    );
+    h.exec(
+        &s,
+        "INSERT INTO parent_ren (parent_id, org, label) VALUES (2, 't1', 'beta')",
+    )
+    .await;
+    // PK uniqueness + ON CONFLICT on renamed PK.
+    assert_eq!(
+        h.err(
+            &s,
+            "INSERT INTO parent_ren (parent_id, org, label) VALUES (1, 't2', 'gamma')",
+        )
+        .await
+        .code,
+        RdbErrorCode::UniqueViolation
+    );
+    h.exec(
+        &s,
+        "INSERT INTO parent_ren (parent_id, org, label) VALUES (1, 't1', 'updated') \
+         ON CONFLICT (parent_id) DO UPDATE SET label = EXCLUDED.label",
+    )
+    .await;
+    // Explicit secondary index scan + delete cleanup on renamed column.
+    let idx_plan = explain_plan(
+        &h,
+        &s,
+        "SELECT parent_id, org, label FROM parent_ren WHERE label = 'beta'",
+    )
+    .await;
+    assert!(
+        idx_plan.contains("BTreeIndex"),
+        "expected index scan on renamed explicit index column, got: {idx_plan}"
+    );
+    let idx_rows = h
+        .exec(
+            &s,
+            "SELECT parent_id, org, label FROM parent_ren WHERE label = 'beta'",
+        )
+        .await;
+    assert_eq!(
+        idx_rows
+            .rows
+            .iter()
+            .map(|r| r.values.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![I4(2), t("t1"), t("beta")]]
+    );
+    h.exec(&s, "DELETE FROM parent_ren WHERE label = 'beta'")
+        .await;
+    assert!(
+        h.exec(&s, "SELECT parent_id FROM parent_ren WHERE label = 'beta'",)
+            .await
+            .rows
+            .is_empty()
+    );
+    // Foreign key referencing renamed composite unique key still validates both ways.
+    assert_eq!(
+        h.err(
+            &s,
+            "INSERT INTO child_ren (cid, p_tenant, c_label) VALUES (11, 't1', 'missing')",
+        )
+        .await
+        .code,
+        RdbErrorCode::ForeignKeyViolation
+    );
+    h.exec(
+        &s,
+        "INSERT INTO child_ren (cid, p_tenant, c_label) VALUES (12, 't1', 'updated')",
+    )
+    .await;
+    // Every catalog index entry must resolve to a positive attnum (no 0).
+    let pg_idx = h.exec(&s, "SELECT indkey FROM pg_catalog.pg_index").await;
+    for row in &pg_idx.rows {
+        if let RdbValue::Array(keys) = &row.values[0] {
+            assert!(
+                keys.iter().all(|k| !matches!(k, RdbValue::Int2(0))),
+                "found unresolved indkey 0 in pg_index: {keys:?}"
+            );
+        }
+    }
+
+    // 3. Vector index maintenance across column rename and reopen.
+    h.exec(
+        &s,
+        "CREATE TABLE docs_ren (id INT PRIMARY KEY, emb VECTOR(2))",
+    )
+    .await;
+    h.exec(
+        &s,
+        "CREATE INDEX docs_ren_emb_idx ON docs_ren USING hnsw (emb vector_l2_ops)",
+    )
+    .await;
+    h.exec(&s, "INSERT INTO docs_ren VALUES (1, '[1.0, 0.0]')")
+        .await;
+    h.exec(&s, "ALTER TABLE docs_ren RENAME COLUMN emb TO vec")
+        .await;
+    h.exec(&s, "INSERT INTO docs_ren VALUES (2, '[0.0, 1.0]')")
+        .await;
+    h.exec(&s, "UPDATE docs_ren SET vec = '[0.95, 0.0]' WHERE id = 2")
+        .await;
+    let h = h.reopen();
+    let vplan = explain_plan(
+        &h,
+        &s,
+        "SELECT id FROM docs_ren ORDER BY vec <-> '[0.9, 0.0]' LIMIT 1",
+    )
+    .await;
+    assert!(
+        vplan.contains("VectorTopK"),
+        "expected VectorTopK on renamed vector column, got: {vplan}"
+    );
+    let nearest = h
+        .exec(
+            &s,
+            "SELECT id FROM docs_ren ORDER BY vec <-> '[0.9, 0.0]' LIMIT 1",
+        )
+        .await;
+    assert_eq!(
+        nearest
+            .rows
+            .iter()
+            .map(|r| r.values.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![I4(2)]]
+    );
+    h.exec(&s, "DELETE FROM docs_ren WHERE id = 2").await;
+    let nearest_after_del = h
+        .exec(
+            &s,
+            "SELECT id FROM docs_ren ORDER BY vec <-> '[0.9, 0.0]' LIMIT 1",
+        )
+        .await;
+    assert_eq!(
+        nearest_after_del
+            .rows
+            .iter()
+            .map(|r| r.values.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![I4(1)]]
+    );
+
+    // 4. Rejected renames (collision, missing column, dependent CHECK) leave state unchanged.
+    h.exec(
+        &s,
+        "CREATE TABLE checked_ren (id INT PRIMARY KEY, score INT, \
+         CONSTRAINT chk_score CHECK (score >= 0))",
+    )
+    .await;
+    h.exec(&s, "INSERT INTO checked_ren (id, score) VALUES (1, 10)")
+        .await;
+    let col_names = |res: &contracts::rdb::RdbQueryResult| -> Vec<String> {
+        res.columns.iter().map(|c| c.name.clone()).collect()
+    };
+    for (sql, expected_code, label) in [
+        (
+            "ALTER TABLE users_ren RENAME COLUMN contact_email TO id",
+            RdbErrorCode::DuplicateObject,
+            "collision",
+        ),
+        (
+            "ALTER TABLE users_ren RENAME COLUMN nope TO x",
+            RdbErrorCode::UndefinedColumn,
+            "missing",
+        ),
+        (
+            "ALTER TABLE checked_ren RENAME COLUMN score TO points",
+            RdbErrorCode::FeatureNotSupported,
+            "dependent-check",
+        ),
+    ] {
+        let e = h.err(&s, sql).await;
+        assert_eq!(e.code, expected_code, "{label}: {sql}");
+    }
+    // Non-referencing CHECK constraint still permits renaming an unrelated column.
+    h.exec(&s, "ALTER TABLE checked_ren RENAME COLUMN id TO item_id")
+        .await;
+    let h = h.reopen();
+    let chk_rows = h.exec(&s, "SELECT * FROM checked_ren").await;
+    assert_eq!(col_names(&chk_rows), vec!["item_id", "score"]);
+    assert_eq!(
+        chk_rows
+            .rows
+            .iter()
+            .map(|r| r.values.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![I4(1), I4(10)]]
+    );
+    assert_eq!(
+        h.err(&s, "SELECT points FROM checked_ren").await.code,
+        RdbErrorCode::UndefinedColumn
+    );
+    assert_eq!(
+        h.err(
+            &s,
+            "INSERT INTO checked_ren (item_id, score) VALUES (2, -5)"
+        )
+        .await
+        .code,
+        RdbErrorCode::CheckViolation
+    );
+    // Collision left users_ren intact as well.
+    let users_cols = h.exec(&s, "SELECT * FROM users_ren").await;
+    assert_eq!(col_names(&users_cols), vec!["id", "contact_email", "note"]);
+    assert_eq!(users_cols.rows.len(), 2);
+}

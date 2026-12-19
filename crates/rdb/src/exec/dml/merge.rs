@@ -53,7 +53,7 @@ impl RdbEngine {
                 // Leave unrelated rows fully visible until their ordinary page.
                 let mut transfer = false;
                 for (index, _) in
-                    super::constraints::collect_unique_btree_keys(&ctx, &old, &Default::default())
+                    super::constraints::collect_unique_btree_keys(&ctx, &old, &Default::default())?
                 {
                     if cut
                         .transferred(&index, &pk)

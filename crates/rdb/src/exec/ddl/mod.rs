@@ -7,15 +7,19 @@ mod reclaim;
 use super::{RdbEngine, empty_result, transaction::StatementSession};
 use crate::{
     catalog::{
-        ColumnDef, DatabaseMeta, RoleMeta, SchemaMeta, TableConstraint, TableMeta,
+        ColumnDef, DatabaseMeta, IndexMeta, RoleMeta, SchemaMeta, TableConstraint, TableMeta,
         scram::hash_scram_sha256,
     },
-    sql::ast::{AlterTableAction, Statement},
+    sql::{
+        ast::{AggCall, AlterTableAction, Expr, Statement},
+        parse_expr_str,
+    },
     storage::branch_io::RdbBranchAdapter,
 };
-use contracts::branch::{BranchId, BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq};
-use contracts::rdb::{
-    RdbCommandTag, RdbError, RdbErrorCode, RdbQueryResult, RdbResult, RdbSessionContext,
+use contracts::{
+    branch::{BranchId, BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq},
+    rdb::{RdbCommandTag, RdbError, RdbErrorCode, RdbQueryResult, RdbResult, RdbSessionContext},
+    table::MAX_TRANSACT_WRITE_ITEMS,
 };
 use index::CreateIndexParams;
 use model::time::now_ms;
@@ -565,6 +569,7 @@ impl RdbEngine {
         let original = tbl.clone();
         let is_rename = matches!(action, AlterTableAction::RenameTable(_));
         let mut pending_unique: Option<(Option<String>, Vec<String>)> = None;
+        let mut pending_dependents: Option<DependentUpdates> = None;
         match action {
             AlterTableAction::AddColumn {
                 column,
@@ -616,7 +621,99 @@ impl RdbEngine {
                         "column \"{new}\" already exists"
                     )));
                 }
-                tbl.columns[pos].name = new;
+                let old_schema = tbl.schema_name.clone();
+                let old_table = tbl.name.clone();
+                tbl.columns[pos].name = new.clone();
+                for con in &mut tbl.constraints {
+                    match con {
+                        TableConstraint::PrimaryKey { columns, .. }
+                        | TableConstraint::Unique { columns, .. } => {
+                            rewrite_col_names(columns, &old, &new);
+                        }
+                        TableConstraint::ForeignKey {
+                            columns,
+                            ref_schema,
+                            ref_table,
+                            ref_columns,
+                            ..
+                        } => {
+                            rewrite_col_names(columns, &old, &new);
+                            if ref_schema.eq_ignore_ascii_case(&old_schema)
+                                && ref_table.eq_ignore_ascii_case(&old_table)
+                            {
+                                rewrite_col_names(ref_columns, &old, &new);
+                            }
+                        }
+                        TableConstraint::Check { name, expr_sql } => {
+                            let expr = parse_expr_str(expr_sql)?;
+                            if expr_references_column(&expr, &old_table, &old) {
+                                return Err(RdbError::feature_not_supported(format!(
+                                    "cannot rename column \"{old}\" because check constraint \"{name}\" references it"
+                                )));
+                            }
+                        }
+                    }
+                }
+                let mut dep_tables = Vec::new();
+                for other in self.catalog.list_tables(db.db_id)? {
+                    if other.table_oid == tbl.table_oid {
+                        continue;
+                    }
+                    let mut updated = other.clone();
+                    let mut changed = false;
+                    for con in &mut updated.constraints {
+                        if let TableConstraint::ForeignKey {
+                            ref_schema,
+                            ref_table,
+                            ref_columns,
+                            ..
+                        } = con
+                            && ref_schema.eq_ignore_ascii_case(&old_schema)
+                            && ref_table.eq_ignore_ascii_case(&old_table)
+                        {
+                            changed |= rewrite_col_names(ref_columns, &old, &new);
+                        }
+                    }
+                    if changed {
+                        updated.schema_version = updated.schema_version.saturating_add(1);
+                        dep_tables.push((other, updated));
+                    }
+                }
+                let mut dep_indexes = Vec::new();
+                for ix in self
+                    .catalog
+                    .list_indexes_for_table(db.db_id, tbl.table_oid)?
+                {
+                    let mut updated = ix.clone();
+                    let changed = rewrite_col_names(&mut updated.columns, &old, &new);
+                    if updated.columns.is_empty() {
+                        return Err(RdbError::feature_not_supported(format!(
+                            "cannot rename column \"{old}\" because index \"{}\" has no columns",
+                            ix.name
+                        )));
+                    }
+                    for cname in &updated.columns {
+                        if tbl.column_index(cname).is_none() {
+                            return Err(RdbError::feature_not_supported(format!(
+                                "cannot rename column \"{old}\" because index \"{}\" references missing column \"{cname}\"",
+                                ix.name
+                            )));
+                        }
+                    }
+                    if changed {
+                        dep_indexes.push((ix, updated));
+                    }
+                }
+                let total_writes = 1 + dep_tables.len() + dep_indexes.len();
+                if total_writes > MAX_TRANSACT_WRITE_ITEMS {
+                    return Err(RdbError::feature_not_supported(format!(
+                        "cannot rename column \"{old}\": too many dependent catalog objects ({total_writes} > {MAX_TRANSACT_WRITE_ITEMS})"
+                    )));
+                }
+                pending_dependents = Some(DependentUpdates {
+                    tables: dep_tables,
+                    indexes: dep_indexes,
+                });
             }
             AlterTableAction::RenameTable(new_name) => {
                 if self.catalog.get_table(db.db_id, &s, &new_name)?.is_some() {
@@ -651,9 +748,62 @@ impl RdbEngine {
         tbl.schema_version = tbl.schema_version.saturating_add(1);
         if is_rename {
             self.catalog.rename_table(cluster, &original, &tbl)?;
+        } else if let Some(mut deps) = pending_dependents {
+            deps.tables.insert(0, (original, tbl));
+            self.catalog
+                .update_table_with_dependents(cluster, &deps.tables, &deps.indexes)?;
         } else {
             self.catalog.put_table(cluster, &tbl)?;
         }
         Ok(empty_result(RdbCommandTag::AlterTable, session.tx_id))
+    }
+}
+
+struct DependentUpdates {
+    tables: Vec<(TableMeta, TableMeta)>,
+    indexes: Vec<(IndexMeta, IndexMeta)>,
+}
+
+fn rewrite_col_names(cols: &mut [String], old: &str, new: &str) -> bool {
+    let mut changed = false;
+    for col in cols {
+        if col.eq_ignore_ascii_case(old) {
+            *col = new.to_owned();
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn expr_references_column(expr: &Expr, table_name: &str, col_name: &str) -> bool {
+    let has = |e: &Expr| expr_references_column(e, table_name, col_name);
+    match expr {
+        Expr::Literal(_) | Expr::Param(_) => false,
+        Expr::Column { table, name } => {
+            name.eq_ignore_ascii_case(col_name)
+                && table
+                    .as_deref()
+                    .is_none_or(|t| t.eq_ignore_ascii_case(table_name))
+        }
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Aggregate(AggCall::Expr { expr, .. }) => has(expr),
+        Expr::Aggregate(AggCall::CountStar) => false,
+        Expr::Binary { left, right, .. } => has(left) || has(right),
+        Expr::InList { expr, list, .. } => has(expr) || list.iter().any(has),
+        Expr::Between {
+            expr, low, high, ..
+        } => has(expr) || has(low) || has(high),
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(has)
+                || when_then.iter().any(|(w, t)| has(w) || has(t))
+                || else_expr.as_deref().is_some_and(has)
+        }
+        Expr::Function { args, .. } | Expr::Array(args) | Expr::Row(args) => args.iter().any(has),
     }
 }
