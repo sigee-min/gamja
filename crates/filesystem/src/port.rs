@@ -228,29 +228,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesWriteIoPort
     }
 
     fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        if ops.is_empty() {
-            return Ok(Vec::new());
-        }
-        if ops.len() > MAX_WRITE_GROUP_OPS {
-            return Err(WriteGroupError::Failed {
-                error: FilesError::invalid("write group exceeds MAX_WRITE_GROUP_OPS"),
-            });
-        }
-        let mut slices = [WriteSlice {
-            inode: 0,
-            offset: 0,
-            data: &[],
-            precondition: None,
-        }; MAX_WRITE_GROUP_OPS];
-        for (dst, op) in slices.iter_mut().zip(ops) {
-            *dst = WriteSlice {
-                inode: op.inode,
-                offset: op.offset,
-                data: &op.data,
-                precondition: op.precondition.as_ref(),
-            };
-        }
-        self.write_group_slices(&slices[..ops.len()])
+        WriteSlice::with_ops(ops, |slices| self.write_group_slices(slices))
     }
 
     fn write_group_slices(
@@ -260,11 +238,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesWriteIoPort
         if ops.is_empty() {
             return Ok(Vec::new());
         }
-        if ops.len() > MAX_WRITE_GROUP_OPS {
-            return Err(WriteGroupError::Failed {
-                error: FilesError::invalid("write group exceeds MAX_WRITE_GROUP_OPS"),
-            });
-        }
+        WriteSlice::check_len(ops.len())?;
 
         // Fast atomic FILE_SYNC4 path for aligned multi-block groups when supported.
         let mut entries = [(0u64, 0u64, &[][..]); MAX_WRITE_GROUP_OPS];
@@ -423,5 +397,137 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesTreePort fo
                 self.getattr(target_inode).map_err(FilesError::from)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata::MetadataStore;
+    use contracts::{
+        PreparedBlob,
+        files::{ROOT_INODE, WritePrecondition},
+    };
+    use model::{ChunkId, DatasetId, Error, OperationDecision, OperationId, PreparedReceipt};
+    use std::{io::Write, path::PathBuf, sync::Arc};
+
+    struct MemBlob(PathBuf);
+    impl BlobPort for MemBlob {
+        fn prepare_with_size(
+            &self,
+            d: DatasetId,
+            o: OperationId,
+            input: &mut dyn Read,
+        ) -> model::Result<PreparedBlob> {
+            let mut data = Vec::new();
+            input.read_to_end(&mut data)?;
+            let len = data.len() as u64;
+            let h = ChunkId::from_bytes(&data);
+            model::fs::atomic_write(&self.0.join(format!("{}_{}", d.0, o.0)), &data, None)?;
+            Ok(PreparedBlob {
+                receipt: PreparedReceipt {
+                    dataset_id: d,
+                    operation_id: o,
+                    content_hash: h,
+                    logical_bytes: len,
+                },
+                stored_bytes: len,
+            })
+        }
+        fn read_range(
+            &self,
+            r: &PreparedReceipt,
+            off: u64,
+            len: u64,
+            out: &mut dyn Write,
+        ) -> model::Result<()> {
+            let data = model::fs::read_bounded(
+                &self
+                    .0
+                    .join(format!("{}_{}", r.dataset_id.0, r.operation_id.0)),
+                1 << 20,
+            )
+            .map_err(|_| Error::NotFound)?;
+            out.write_all(&data[off as usize..(off + len) as usize])?;
+            Ok(())
+        }
+        fn apply_decision(&self, _: &OperationDecision) -> model::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn fs_write_group_bounds_offsets_and_precondition() {
+        let dir = tempfile::tempdir().unwrap();
+        let grp = volume::device::Group::create_image(dir.path().join("p"), 64 << 20).unwrap();
+        let store = Arc::new(volume::Store::new(grp, volume::Limits::default()).unwrap());
+        let meta = Arc::new(
+            MetadataStore::initialize(volume::kv::Database::raw(store.clone(), b"m").unwrap())
+                .unwrap(),
+        );
+        let fs = FileSystem::initialize(
+            volume::kv::Database::raw(store, b"f").unwrap(),
+            DatasetId(7),
+            meta,
+            Arc::new(MemBlob(dir.path().to_path_buf())),
+        )
+        .unwrap();
+        let ino = FilesNamespaceWritePort::create(
+            &fs,
+            ROOT_INODE,
+            "a",
+            FileKind::File,
+            &FileSetAttributes::default(),
+            None,
+        )
+        .unwrap();
+        let generation = FilesNamespaceReadPort::getattr(&fs, ino)
+            .unwrap()
+            .generation;
+        let mk = |n: usize, g: Option<u64>| -> Vec<WriteOp> {
+            (0..n)
+                .map(|i| WriteOp {
+                    inode: ino,
+                    offset: i as u64 * 11,
+                    data: vec![i as u8 + 1; 3],
+                    precondition: g.map(|expected| WritePrecondition {
+                        expected_generation: Some(expected),
+                        ..Default::default()
+                    }),
+                })
+                .collect()
+        };
+
+        assert!(
+            FilesWriteIoPort::write_group(&fs, &mk(0, None))
+                .unwrap()
+                .is_empty()
+        );
+        let err =
+            FilesWriteIoPort::write_group(&fs, &mk(MAX_WRITE_GROUP_OPS + 1, None)).unwrap_err();
+        assert!(matches!(
+            err,
+            WriteGroupError::Failed {
+                error: FilesError::Invalid { .. }
+            }
+        ));
+        assert_eq!(
+            FilesWriteIoPort::write_group(&fs, &mk(1, Some(generation))).unwrap(),
+            vec![3]
+        );
+        assert_eq!(
+            FilesWriteIoPort::write_group(&fs, &mk(MAX_WRITE_GROUP_OPS, Some(generation))).unwrap(),
+            vec![3; MAX_WRITE_GROUP_OPS]
+        );
+        let mut buf = [0u8; 3];
+        assert_eq!(
+            FilesReadIoPort::read(&fs, ino, 5 * 11, &mut buf).unwrap(),
+            3
+        );
+        assert_eq!(buf, [6, 6, 6]);
+        let err = FilesWriteIoPort::write_group(&fs, &mk(2, Some(generation + 1))).unwrap_err();
+        assert!(
+            matches!(err, WriteGroupError::Rejected { inode, error: FilesError::Stale } if inode == ino)
+        );
     }
 }

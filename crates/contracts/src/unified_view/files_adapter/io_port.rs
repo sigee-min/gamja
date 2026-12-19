@@ -6,8 +6,7 @@ use crate::{
     FileProperty,
     files::{
         EntryCondition, FileAttributes, FileKind, FilesError, FilesNamespaceReadPort,
-        FilesReadIoPort, FilesResult, FilesWriteIoPort, MAX_WRITE_GROUP_OPS, WriteGroupError,
-        WriteOp, WriteSlice,
+        FilesReadIoPort, FilesResult, FilesWriteIoPort, WriteGroupError, WriteOp, WriteSlice,
     },
     unified_view::{ProjectedInodeKind, ProjectionActor},
 };
@@ -190,16 +189,7 @@ impl FilesWriteIoPort for ProjectedFilesAdapter {
     }
 
     fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        let slices: Vec<WriteSlice<'_>> = ops
-            .iter()
-            .map(|op| WriteSlice {
-                inode: op.inode,
-                offset: op.offset,
-                data: &op.data,
-                precondition: op.precondition.as_ref(),
-            })
-            .collect();
-        self.write_group_slices(&slices)
+        WriteSlice::with_ops(ops, |slices| self.write_group_slices(slices))
     }
 
     fn write_group_slices(
@@ -209,11 +199,7 @@ impl FilesWriteIoPort for ProjectedFilesAdapter {
         if ops.is_empty() {
             return Ok(Vec::new());
         }
-        if ops.len() > MAX_WRITE_GROUP_OPS {
-            return Err(WriteGroupError::Failed {
-                error: FilesError::invalid("write group exceeds MAX_WRITE_GROUP_OPS"),
-            });
-        }
+        WriteSlice::check_len(ops.len())?;
         self.ensure_writable()
             .map_err(|error| WriteGroupError::Failed { error })?;
         for op in ops {
@@ -253,5 +239,238 @@ impl FilesWriteIoPort for ProjectedFilesAdapter {
             written.push(count as usize);
         }
         Ok(written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        branch::BranchId,
+        files::{MAX_WRITE_GROUP_OPS, WritePrecondition},
+        unified_view::{
+            CreateProjectionReq, DeleteProjectionReq, ProjectedDirPage, ProjectedInode,
+            ProjectionId, ProjectionMode, ProjectionPort, ProjectionRbacScope, ProjectionRef,
+            ProjectionSource,
+        },
+    };
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct StubProjection(Mutex<Vec<(u64, u64, Vec<u8>)>>, Mutex<usize>);
+
+    impl ProjectionPort for StubProjection {
+        fn create_projection(&self, _: &CreateProjectionReq) -> model::Result<ProjectionRef> {
+            Err(model::Error::NotFound)
+        }
+        fn get_projection(&self, id: &ProjectionId) -> model::Result<ProjectionRef> {
+            *self.1.lock() += 1;
+            Ok(ProjectionRef {
+                projection_id: id.clone(),
+                export_path: "/p".into(),
+                source: ProjectionSource::S3Bucket {
+                    bucket: "b".into(),
+                    prefix: String::new(),
+                },
+                mode: ProjectionMode::CowBranchOverlay {
+                    branch_id: BranchId::parse("feat").unwrap(),
+                },
+                rbac: ProjectionRbacScope {
+                    owner_principal: "owner".into(),
+                    allowed_principals: vec![],
+                    allow_read_roles: vec![],
+                    allow_write_roles: vec![],
+                    read_only_for_non_owners: true,
+                },
+                file_count: 1,
+                dir_count: 1,
+                total_bytes: 0,
+                copied_bytes: 0,
+                created_at_ms: 0,
+            })
+        }
+        fn list_projections(&self) -> model::Result<Vec<ProjectionRef>> {
+            Err(model::Error::NotFound)
+        }
+        fn delete_projection(&self, _: &DeleteProjectionReq) -> model::Result<()> {
+            Err(model::Error::NotFound)
+        }
+        fn getattr(
+            &self,
+            _: &ProjectionId,
+            inode: u64,
+            _: &str,
+            _: &[String],
+        ) -> model::Result<ProjectedInode> {
+            Ok(ProjectedInode {
+                inode,
+                parent_inode: 1,
+                name: "f".into(),
+                full_path: "/f".into(),
+                kind: ProjectedInodeKind::File,
+                size_bytes: 0,
+                mode: 0o644,
+                mtime_secs: 0,
+                spans: vec![],
+            })
+        }
+        fn lookup(
+            &self,
+            _: &ProjectionId,
+            _: u64,
+            _: &str,
+            _: &str,
+            _: &[String],
+        ) -> model::Result<ProjectedInode> {
+            Err(model::Error::NotFound)
+        }
+        fn readdir(
+            &self,
+            _: &ProjectionId,
+            _: u64,
+            _: &str,
+            _: &[String],
+        ) -> model::Result<Vec<ProjectedInode>> {
+            Err(model::Error::NotFound)
+        }
+        fn readdir_page(
+            &self,
+            _: &ProjectionId,
+            _: u64,
+            _: Option<&str>,
+            _: usize,
+            _: &str,
+            _: &[String],
+        ) -> model::Result<ProjectedDirPage> {
+            Err(model::Error::NotFound)
+        }
+        fn read_range(
+            &self,
+            _: &ProjectionId,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: ProjectionActor<'_>,
+            _: &mut dyn Write,
+        ) -> model::Result<u64> {
+            Err(model::Error::NotFound)
+        }
+        fn write_overlay(
+            &self,
+            _: &ProjectionId,
+            inode: u64,
+            offset: u64,
+            data: &[u8],
+            _: ProjectionActor<'_>,
+        ) -> model::Result<u64> {
+            self.0.lock().push((inode, offset, data.to_vec()));
+            Ok(data.len() as u64)
+        }
+        fn create_overlay_file(
+            &self,
+            _: &ProjectionId,
+            _: u64,
+            _: &str,
+            _: u32,
+            _: &str,
+            _: &[String],
+        ) -> model::Result<ProjectedInode> {
+            Err(model::Error::NotFound)
+        }
+        fn mkdir_overlay(
+            &self,
+            _: &ProjectionId,
+            _: u64,
+            _: &str,
+            _: u32,
+            _: &str,
+            _: &[String],
+        ) -> model::Result<ProjectedInode> {
+            Err(model::Error::NotFound)
+        }
+        fn unlink_overlay(
+            &self,
+            _: &ProjectionId,
+            _: u64,
+            _: &str,
+            _: &str,
+            _: &[String],
+        ) -> model::Result<()> {
+            Err(model::Error::NotFound)
+        }
+        fn rename_overlay(
+            &self,
+            _: &ProjectionId,
+            _: u64,
+            _: &str,
+            _: u64,
+            _: &str,
+            _: ProjectionActor<'_>,
+        ) -> model::Result<()> {
+            Err(model::Error::NotFound)
+        }
+    }
+
+    #[test]
+    fn projected_write_group_bounds_offsets_and_precondition() {
+        let stub = Arc::new(StubProjection::default());
+        let adapter = ProjectedFilesAdapter::new(
+            stub.clone(),
+            ProjectionId::parse("proj").unwrap(),
+            "owner",
+            vec![],
+        );
+        let mk = |n: usize, expected_gen: Option<u64>| -> Vec<WriteOp> {
+            (0..n)
+                .map(|i| WriteOp {
+                    inode: 2,
+                    offset: i as u64 * 13,
+                    data: vec![i as u8 + 1; 2],
+                    precondition: expected_gen.map(|g| WritePrecondition {
+                        expected_generation: Some(g),
+                        ..Default::default()
+                    }),
+                })
+                .collect()
+        };
+
+        assert!(adapter.write_group(&mk(0, None)).unwrap().is_empty());
+        assert_eq!(*stub.1.lock(), 0);
+        let err = adapter
+            .write_group(&mk(MAX_WRITE_GROUP_OPS + 1, None))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            WriteGroupError::Failed {
+                error: FilesError::Invalid { .. }
+            }
+        ));
+        assert_eq!(*stub.1.lock(), 0);
+        assert!(stub.0.lock().is_empty());
+
+        for n in [1, MAX_WRITE_GROUP_OPS] {
+            stub.0.lock().clear();
+            assert_eq!(adapter.write_group(&mk(n, Some(1))).unwrap(), vec![2; n]);
+            let recorded = stub.0.lock();
+            assert_eq!(recorded.len(), n);
+            assert!(
+                recorded
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (_, off, _))| *off == i as u64 * 13)
+            );
+        }
+
+        stub.0.lock().clear();
+        let err = adapter.write_group(&mk(2, Some(999))).unwrap_err();
+        assert!(matches!(
+            err,
+            WriteGroupError::Rejected {
+                inode: 2,
+                error: FilesError::Stale
+            }
+        ));
+        assert!(stub.0.lock().is_empty());
     }
 }

@@ -46,17 +46,6 @@ where
     Ok(copied)
 }
 
-fn write_slices_to_owned(ops: &[WriteSlice<'_>]) -> Vec<WriteOp> {
-    ops.iter()
-        .map(|op| WriteOp {
-            inode: op.inode,
-            offset: op.offset,
-            data: op.data.to_vec(),
-            precondition: op.precondition.cloned(),
-        })
-        .collect()
-}
-
 impl From<FilesError> for WriteGroupError {
     fn from(error: FilesError) -> Self {
         Self::failed(error)
@@ -262,7 +251,16 @@ macro_rules! forward_files {
                     &self,
                     ops: &[WriteSlice<'_>],
                 ) -> Result<Vec<usize>, WriteGroupError> {
-                    let owned = write_slices_to_owned(ops);
+                    WriteSlice::check_len(ops.len())?;
+                    let owned: Vec<WriteOp> = ops
+                        .iter()
+                        .map(|op| WriteOp {
+                            inode: op.inode,
+                            offset: op.offset,
+                            data: op.data.to_vec(),
+                            precondition: op.precondition.cloned(),
+                        })
+                        .collect();
                     Self::write_group(self, &owned)
                 }
             }
@@ -304,3 +302,109 @@ macro_rules! forward_files {
 
 crate::forward_files!(@each declare);
 crate::forward_files!(Arc<T: ?Sized>, self => &**self;);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::{MAX_WRITE_GROUP_OPS, WritePrecondition};
+    use std::sync::atomic::AtomicUsize;
+
+    struct OwnedOnly(AtomicUsize);
+    impl FilesWriteIoPort for OwnedOnly {
+        fn commit(&self, _: u64, _: u64, _: u32) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn write(&self, _: u64, _: u64, _: &[u8]) -> FilesResult<usize> {
+            Err(FilesError::ReadOnly)
+        }
+        fn write_checked(&self, _: u64, _: u64, _: u64, _: u64, _: &[u8]) -> FilesResult<usize> {
+            Err(FilesError::ReadOnly)
+        }
+        fn replace_file(
+            &self,
+            _: u64,
+            _: &str,
+            _: EntryCondition,
+            _: &[u8],
+            _: Option<&[FileProperty]>,
+            _: &mut dyn Read,
+        ) -> FilesResult<FileAttributes> {
+            Err(FilesError::ReadOnly)
+        }
+        fn write_group(&self, ops: &[WriteOp]) -> Result<Vec<usize>, WriteGroupError> {
+            self.0
+                .fetch_add(ops.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(ops.iter().map(|op| op.data.len()).collect())
+        }
+    }
+
+    fn mk_ops(n: usize) -> Vec<WriteOp> {
+        (0..n)
+            .map(|i| WriteOp {
+                inode: 10 + i as u64,
+                offset: i as u64 * 17,
+                data: vec![i as u8; 1 + (i % 5)],
+                precondition: (i % 2 == 1).then(|| WritePrecondition {
+                    expected_generation: Some(i as u64),
+                    ..Default::default()
+                }),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn write_slice_bounds_zero_copy_and_fallback() {
+        for n in [0, 1, MAX_WRITE_GROUP_OPS] {
+            let ops = mk_ops(n);
+            let got = WriteSlice::with_ops(&ops, |slices| {
+                assert_eq!(slices.len(), n);
+                for (s, op) in slices.iter().zip(&ops) {
+                    assert_eq!((s.inode, s.offset), (op.inode, op.offset));
+                    assert!(std::ptr::eq(s.data, op.data.as_slice()));
+                    assert_eq!(
+                        s.precondition.map(std::ptr::from_ref),
+                        op.precondition.as_ref().map(std::ptr::from_ref)
+                    );
+                }
+                Ok(n)
+            });
+            assert_eq!(got.unwrap(), n);
+        }
+
+        let oversize = mk_ops(MAX_WRITE_GROUP_OPS + 1);
+        let mut called = false;
+        let err = WriteSlice::with_ops(&oversize, |_| {
+            called = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!called);
+        assert!(matches!(
+            err,
+            WriteGroupError::Failed {
+                error: FilesError::Invalid { .. }
+            }
+        ));
+
+        let port = OwnedOnly(AtomicUsize::new(0));
+        let slices17: Vec<_> = oversize
+            .iter()
+            .map(|op| WriteSlice {
+                inode: op.inode,
+                offset: op.offset,
+                data: &op.data,
+                precondition: op.precondition.as_ref(),
+            })
+            .collect();
+        let err = port.write_group_slices(&slices17).unwrap_err();
+        assert_eq!(port.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(matches!(
+            err,
+            WriteGroupError::Failed {
+                error: FilesError::Invalid { .. }
+            }
+        ));
+        assert_eq!(port.write_group_slices(&slices17[..2]).unwrap(), vec![1, 2]);
+        assert_eq!(port.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+}
