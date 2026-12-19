@@ -2,6 +2,7 @@
 use super::{AgentPool, sqs::format_sqs_shard_key};
 use crate::wire;
 use contracts::{
+    public_api::ServiceId,
     sqs::SqsOperation,
     stack_rpc::{
         self,
@@ -15,31 +16,31 @@ use pki::PeerRole;
 pub(crate) fn destination<P: std::borrow::Borrow<ServiceCall>>(
     request: &PublicationRequest<P>,
 ) -> (PeerRole, &'static str) {
-    let iam = (PeerRole::Console, wire::table::PATH_PLATFORM_RPC);
-    let function = (PeerRole::GatewayFunction, wire::table::PATH_PLATFORM_RPC);
-    let c = match request {
-        PublicationRequest::ObserveFunction(_) => return function,
-        PublicationRequest::ObserveIam(_) => return iam,
-        PublicationRequest::Publish(call) => &call.borrow().evaluation.context,
+    let (service, action) = match request {
+        PublicationRequest::ObserveFunction(_) => (ServiceId::Lambda, None),
+        PublicationRequest::ObserveIam(_) => (ServiceId::Iam, None),
+        PublicationRequest::Publish(call) => {
+            let c = &call.borrow().evaluation.context;
+            (c.service(), Some(&c.action))
+        }
     };
-    match c.kind {
-        Kind::IamPolicy | Kind::IamRole => iam,
-        Kind::Function | Kind::FunctionCode | Kind::EventSourceMapping => function,
-        Kind::KvCluster => (PeerRole::GatewayKvstore, wire::table::PATH_PLATFORM_RPC),
-        Kind::RdbDatabase | Kind::RdbRole => (PeerRole::GatewayRdb, wire::table::PATH_PLATFORM_RPC),
-        Kind::Table => (PeerRole::GatewayTable, wire::table::PATH_OP),
-        Kind::Queue => (
+    match (service, action) {
+        (ServiceId::Iam, _) => (PeerRole::Console, wire::table::PATH_PLATFORM_RPC),
+        (ServiceId::Lambda, _) => (PeerRole::GatewayFunction, wire::table::PATH_PLATFORM_RPC),
+        (ServiceId::Kvstore, _) => (PeerRole::GatewayKvstore, wire::table::PATH_PLATFORM_RPC),
+        (ServiceId::RdsData, _) => (PeerRole::GatewayRdb, wire::table::PATH_PLATFORM_RPC),
+        (ServiceId::DynamoDb, _) => (PeerRole::GatewayTable, wire::table::PATH_OP),
+        (ServiceId::Sqs, Some(action)) => (
             PeerRole::GatewaySqs,
-            match c.action {
+            match action {
                 Action::Create => SqsOperation::CreateQueue.rpc_path(),
                 Action::Update(_) => SqsOperation::SetQueueAttributes.rpc_path(),
                 Action::Delete(_) => SqsOperation::DeleteQueue.rpc_path(),
                 Action::Recover => SqsOperation::GetQueueAttributes.rpc_path(),
             },
         ),
-        Kind::Bucket | Kind::BucketPolicy | Kind::Trigger | Kind::AutoIndex => {
-            (PeerRole::GatewayS3, crate::server::catalog::PATH)
-        }
+        (ServiceId::S3, _) => (PeerRole::GatewayS3, crate::server::catalog::PATH),
+        _ => unreachable!("mutation service has no publication route"),
     }
 }
 
