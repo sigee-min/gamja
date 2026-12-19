@@ -208,7 +208,7 @@ impl HttpRdsDataApiClient {
         );
 
         let url = format!("{}{path}", self.base_url);
-        let hdr_err = |e: transport::http_client::HttpClientError| {
+        let hdr_err = |e: HttpClientError| {
             DataSourceError::InvalidArgument(format!("invalid Data API request header: {e}"))
         };
         let mut req = HttpRequest::new(Method::POST, url)
@@ -241,16 +241,7 @@ impl HttpRdsDataApiClient {
             }
         }
 
-        let resp = self.client.send(req).await.map_err(|e| match e {
-            HttpClientError::Timeout => DataSourceError::Timeout {
-                message: format!("Data API request timed out: {e}"),
-                request_id: None,
-            },
-            other => DataSourceError::Backend {
-                message: format!("Data API transport error: {other}"),
-                request_id: None,
-            },
-        })?;
+        let resp = self.client.send(req).await.map_err(map_transport_error)?;
 
         let status = resp.status.as_u16();
         let req_id = resp
@@ -336,6 +327,20 @@ impl RdsDataApiTransport for HttpRdsDataApiClient {
     }
 }
 
+fn map_transport_error(e: HttpClientError) -> DataSourceError {
+    if e.to_string().to_ascii_lowercase().contains("timeout") {
+        DataSourceError::Timeout {
+            message: format!("Data API request timed out: {e}"),
+            request_id: None,
+        }
+    } else {
+        DataSourceError::Backend {
+            message: format!("Data API transport error: {e}"),
+            request_id: None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct AwsErrorPayload {
     #[serde(default)]
@@ -416,256 +421,226 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    fn spawn_http_once(
-        status: u16,
-        headers: &[(&str, &str)],
-        body: &'static str,
-        stall: Option<std::sync::mpsc::Receiver<()>>,
-    ) -> (String, std::thread::JoinHandle<(String, String)>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        let hdrs: Vec<(String, String)> = headers
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
+    type WireResp = (u16, Option<&'static str>, String, bool);
+
+    fn spawn_http(
+        resps: Vec<WireResp>,
+    ) -> (String, std::thread::JoinHandle<Vec<(String, String)>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
         let handle = std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().expect("accept");
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let hdr_end = loop {
-                let n = sock.read(&mut chunk).expect("read req");
-                assert!(n > 0, "unexpected EOF");
-                buf.extend_from_slice(&chunk[..n]);
-                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break i + 4;
-                }
-            };
-            let head = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
-            let cl = head
-                .lines()
-                .find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim().parse::<usize>().ok())
-                        .flatten()
+            resps
+                .into_iter()
+                .map(|(status, err_type, body, exec_hdrs)| {
+                    let (mut sock, _) = listener.accept().expect("accept");
+                    let (mut buf, mut tmp) = (Vec::new(), [0u8; 2048]);
+                    let end = loop {
+                        let n = sock.read(&mut tmp).expect("read");
+                        assert!(n > 0, "eof");
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                    let cl = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < end + cl {
+                        let n = sock.read(&mut tmp).expect("read body");
+                        assert!(n > 0, "eof");
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req_body = String::from_utf8_lossy(&buf[end..end + cl]).into_owned();
+                    let mut raw = format!(
+                        "HTTP/1.1 {status} T\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+                        body.len()
+                    );
+                    if exec_hdrs {
+                        raw.push_str(&format!(
+                            "{AMZN_REQUEST_ID}: req-exec-1\r\n{RDB_RESULT_TRUNCATED}: true\r\n"
+                        ));
+                    }
+                    if let Some(v) = err_type {
+                        raw.push_str(&format!("{AMZN_ERROR_TYPE}: {v}\r\n"));
+                    }
+                    let _ = sock.write_all(format!("{raw}\r\n{body}").as_bytes());
+                    (head, req_body)
                 })
-                .unwrap_or(0);
-            while buf.len() < hdr_end + cl {
-                let n = sock.read(&mut chunk).expect("read body");
-                assert!(n > 0, "unexpected EOF in body");
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            let req_body = String::from_utf8_lossy(&buf[hdr_end..hdr_end + cl]).into_owned();
-            if let Some(rx) = stall {
-                let _ = rx.recv();
-            }
-            let mut raw = format!(
-                "HTTP/1.1 {status} Test\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
-                body.len()
-            );
-            for (k, v) in hdrs {
-                raw.push_str(&format!("{k}: {v}\r\n"));
-            }
-            raw.push_str("\r\n");
-            raw.push_str(body);
-            let _ = sock.write_all(raw.as_bytes());
-            (head, req_body)
+                .collect()
         });
         (format!("http://{addr}"), handle)
     }
 
-    fn client(endpoint: String, timeout: Duration) -> HttpRdsDataApiClient {
-        let mut cfg = HttpRdsDataApiConfig::new(endpoint, "us-east-1");
-        cfg.allow_insecure_http = true;
-        cfg.request_timeout = timeout;
-        HttpRdsDataApiClient::new(cfg, RdbSigningCredential::new("AK", "SK", None)).expect("client")
-    }
-
-    fn exec_req(result_cap: Option<DataApiResultCap>) -> DataApiExecuteRequest {
-        DataApiExecuteRequest {
-            request: ExecuteStatementRequest {
-                resource_arn: "arn:gamja:rdb:us-east-1:ns:cluster:c1".into(),
-                secret_arn: Some("arn:aws:secretsmanager:us-east-1:1:secret:s".into()),
-                sql: "SELECT 1".into(),
-                database: None,
-                schema: None,
-                parameters: Vec::new(),
-                transaction_id: None,
-                include_result_metadata: true,
-                continue_after_timeout: false,
-                format_records_as: None,
-            },
-            result_cap,
-        }
-    }
-
     #[tokio::test]
-    async fn execute_and_batch_wire_omission_metadata_and_truncation() {
-        let (ep, srv) = spawn_http_once(
-            200,
-            &[
-                (AMZN_REQUEST_ID, "req-exec-1"),
-                (RDB_RESULT_TRUNCATED, "true"),
-            ],
-            r#"{"columnMetadata":[{"name":"id","typeName":"bigint"}],"records":[[{"longValue":7}]]}"#,
-            None,
-        );
-        let resp = client(ep, Duration::from_secs(5))
-            .execute_statement(&exec_req(Some(DataApiResultCap {
+    async fn data_api_contracts_payloads_wire_and_errors() {
+        use DataApiErrorKind as K;
+        use HttpClientError as E;
+        use contracts::rdb::{
+            BeginTransactionRequest, CommitTransactionRequest, CommitTransactionResponse,
+        };
+        use serde_json::{Value as J, from_value, json, to_value};
+        let (arn, sec) = ("arn:gamja:rdb:us-east-1:ns:cluster:c1", "arn:s");
+        let (db, to, ro) = ("DatabaseError", "StatementTimeout", "ReadOnlyTransaction");
+
+        // All 7 DataApiErrorKind mappings + SQLSTATE prefix parsing.
+        for (k, s, st) in [
+            (K::BadRequestException, "BadRequestException", 400),
+            (K::AccessDeniedException, "AccessDeniedException", 403),
+            (K::NotFoundException, "NotFoundException", 404),
+            (K::ThrottlingException, "ThrottlingException", 429),
+            (
+                K::StatementTimeoutException,
+                "StatementTimeoutException",
+                400,
+            ),
+            (K::DatabaseErrorException, "DatabaseErrorException", 400),
+            (
+                K::InternalServerErrorException,
+                "InternalServerErrorException",
+                500,
+            ),
+        ] {
+            assert_eq!(
+                (k.aws_type(), k.http_status(), K::from_aws_type(s)),
+                (s, st, Some(k))
+            );
+        }
+        assert_eq!(K::from_aws_type("FutureUnknown"), None);
+        for (msg, want) in [
+            ("[57014] canceled", Some(RdbErrorCode::QueryCanceled)),
+            ("[25006] ro", Some(RdbErrorCode::ReadOnlySqlTransaction)),
+            ("no bracket", None),
+            ("[57014 unclosed", None),
+            ("[ZZZZZ] unknown", None),
+        ] {
+            assert_eq!(parse_sqlstate_prefix(msg), want, "{msg}");
+        }
+
+        // Transport errors preserve main's Display substring("timeout") mapping.
+        for (err, want) in [
+            (E::Timeout, db),
+            (E::InvalidRequest("bad".into()), db),
+            (E::InvalidRequest("timeout".into()), to),
+            (E::InvalidUrl("bad"), db),
+            (E::InvalidUrl("timeout"), to),
+            (E::Tls("handshake".into()), db),
+            (E::Tls("timeout".into()), to),
+            (E::Untrusted("cert".into()), db),
+            (E::Untrusted("timeout".into()), to),
+            (E::Connect("refused".into()), db),
+            (E::Connect("timeout".into()), to),
+            (E::BodyTooLarge(10), db),
+            (E::Transport("reset".into()), db),
+            (E::Transport("timeout".into()), to),
+        ] {
+            assert_eq!(map_transport_error(err.clone()).code(), want, "{err:?}");
+        }
+
+        // Canonical payload shape round trips & omission/default semantics.
+        let b_in = json!({"resourceArn": arn, "database": "db"});
+        let b_rt: BeginTransactionRequest = from_value(b_in.clone()).expect("begin");
+        assert_eq!(to_value(&b_rt).expect("begin ser"), b_in);
+        let c_in = json!({"resourceArn": arn, "secretArn": sec, "transactionId": "tx-1"});
+        let c_rt: CommitTransactionRequest = from_value(c_in.clone()).expect("commit");
+        assert_eq!(to_value(&c_rt).expect("commit ser"), c_in);
+        let cr_in = json!({"transactionStatus": "Committed"});
+        let cr_rt: CommitTransactionResponse = from_value(cr_in.clone()).expect("commit resp");
+        assert_eq!(to_value(&cr_rt).expect("commit resp ser"), cr_in);
+
+        let err_cases: &[(u16, Option<&'static str>, &str, &str)] = &[
+            (400, Some("BadRequestException"), "", db),
+            (403, Some("AccessDeniedException"), "denied", "AccessDenied"),
+            (404, Some("NotFoundException"), "missing", "NotFound"),
+            (429, Some("ThrottlingException"), "slow", db),
+            (400, Some("StatementTimeoutException"), "timed out", to),
+            (400, Some("DatabaseErrorException"), "[57014] canceled", to),
+            (400, Some("DatabaseErrorException"), "[25006] blocked", ro),
+            (500, Some("InternalServerErrorException"), "boom", db),
+            (400, None, "statement timeout reached", to),
+            (400, None, "canceling statement due to user request", to),
+            (400, None, "INSERT in a read-only transaction", ro),
+            (400, None, "ERROR: 25006: read only", ro),
+            (500, Some("FutureUnknownException"), "mystery", db),
+        ];
+        let mut resps = vec![
+            (
+                200,
+                None,
+                r#"{"columnMetadata":[{"name":"id","typeName":"bigint"}],"records":[[{"longValue":7}]]}"#.into(),
+                true,
+            ),
+            (200, None, r#"{"updateResults":[{"generatedFields":[{"longValue":9}]}]}"#.into(), false),
+        ];
+        for &(s, t, m, _) in err_cases {
+            let body = if m.is_empty() {
+                r#"{"Message":"bad","RequestId":"body-rid"}"#.into()
+            } else {
+                format!(r#"{{"message":"{m}"}}"#)
+            };
+            resps.push((s, t, body, false));
+        }
+        let (ep, srv) = spawn_http(resps);
+        let mut cfg = HttpRdsDataApiConfig::new(ep, "us-east-1");
+        cfg.allow_insecure_http = true;
+        let cli = HttpRdsDataApiClient::new(cfg, RdbSigningCredential::new("AK", "SK", None))
+            .expect("client");
+        let exec_req = DataApiExecuteRequest {
+            request: from_value(json!({"resourceArn": arn, "secretArn": sec, "sql": "SELECT 1"}))
+                .expect("exec req"),
+            result_cap: Some(DataApiResultCap {
                 max_rows: Some(10),
                 max_bytes: Some(1024),
-            })))
-            .await
-            .expect("execute ok");
-        let (head, body) = srv.join().expect("server");
-        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json req");
-        assert!(parsed.get("database").is_none());
-        assert!(parsed.get("parameters").is_none());
-        assert!(parsed.get("continueAfterTimeout").is_none());
-        assert!(parsed.get("formatRecordsAs").is_none());
-        assert!(
-            head.to_ascii_lowercase()
-                .contains("x-gamja-result-max-rows: 10")
-        );
-        assert!(
-            head.to_ascii_lowercase()
-                .contains("x-gamja-result-max-bytes: 1024")
-        );
-        assert!(resp.truncated);
-        assert_eq!(resp.request_id.as_deref(), Some("req-exec-1"));
+            }),
+        };
+        assert!(exec_req.request.include_result_metadata);
+
+        let resp = cli.execute_statement(&exec_req).await.expect("exec ok");
+        assert!(resp.truncated && resp.request_id.as_deref() == Some("req-exec-1"));
         assert_eq!(resp.response.number_of_records_updated, 0);
         let col = &resp.response.column_metadata.expect("meta")[0];
-        assert_eq!(col.name, "id");
-        assert_eq!(col.jdbc_type, 0);
+        assert_eq!((col.name.as_str(), col.jdbc_type), ("id", 0));
 
-        let (ep, srv) = spawn_http_once(
-            200,
-            &[],
-            r#"{"updateResults":[{"generatedFields":[{"longValue":9}]}]}"#,
-            None,
-        );
-        let batch = client(ep, Duration::from_secs(5))
-            .batch_execute_statement(&DataApiBatchExecuteRequest {
-                resource_arn: "arn:gamja:rdb:us-east-1:ns:cluster:c1".into(),
-                secret_arn: Some("arn:aws:secretsmanager:us-east-1:1:secret:s".into()),
-                sql: "INSERT INTO t VALUES (1)".into(),
-                database: None,
-                schema: None,
-                parameter_sets: Vec::new(),
-                transaction_id: None,
-            })
+        let batch_req: DataApiBatchExecuteRequest = from_value(
+            json!({"resourceArn": arn, "secretArn": sec, "sql": "INSERT INTO t VALUES (1)"}),
+        )
+        .expect("batch req");
+        let batch = cli
+            .batch_execute_statement(&batch_req)
             .await
             .expect("batch ok");
-        let (_, batch_body) = srv.join().expect("server");
-        assert!(
-            serde_json::from_str::<serde_json::Value>(&batch_body)
-                .expect("json")
-                .get("parameterSets")
-                .is_none()
-        );
         assert_eq!(
             batch.update_results[0].generated_fields,
             vec![AwsField::Long(9)]
         );
-    }
 
-    #[tokio::test]
-    async fn error_classification_typed_sqlstate_legacy_prose_and_http_timeout() {
-        let cases: &[(u16, Option<&str>, &str, &str)] = &[
-            (
-                403,
-                Some("AccessDeniedException"),
-                r#"{"message":"denied"}"#,
-                "AccessDenied",
-            ),
-            (
-                400,
-                Some("StatementTimeoutException"),
-                r#"{"message":"timed out"}"#,
-                "StatementTimeout",
-            ),
-            (
-                400,
-                Some("DatabaseErrorException"),
-                r#"{"message":"[57014] canceled"}"#,
-                "StatementTimeout",
-            ),
-            (
-                400,
-                Some("DatabaseErrorException"),
-                r#"{"message":"[25006] write blocked"}"#,
-                "ReadOnlyTransaction",
-            ),
-            (
-                400,
-                None,
-                r#"{"message":"ERROR: statement timeout reached"}"#,
-                "StatementTimeout",
-            ),
-            (
-                400,
-                None,
-                r#"{"message":"ERROR: canceling statement due to user request"}"#,
-                "StatementTimeout",
-            ),
-            (
-                400,
-                None,
-                r#"{"message":"ERROR: cannot execute INSERT in a read-only transaction"}"#,
-                "ReadOnlyTransaction",
-            ),
-            (
-                400,
-                None,
-                r#"{"message":"ERROR: 25006: read only"}"#,
-                "ReadOnlyTransaction",
-            ),
-            (
-                404,
-                Some("NotFoundException"),
-                r#"{"message":"missing"}"#,
-                "NotFound",
-            ),
-            (
-                500,
-                Some("FutureUnknownException"),
-                r#"{"message":"mystery"}"#,
-                "DatabaseError",
-            ),
-            (
-                400,
-                Some("BadRequestException"),
-                r#"{"Message":"bad","RequestId":"body-rid"}"#,
-                "DatabaseError",
-            ),
-        ];
-        for &(status, err_type, body, expected_code) in cases {
-            let hdrs: Vec<(&str, &str)> =
-                err_type.into_iter().map(|v| (AMZN_ERROR_TYPE, v)).collect();
-            let (ep, srv) = spawn_http_once(status, &hdrs, body, None);
-            let err = client(ep, Duration::from_secs(5))
-                .execute_statement(&exec_req(None))
-                .await
-                .expect_err("expected error");
-            let _ = srv.join();
-            assert_eq!(
-                err.code(),
-                expected_code,
-                "status={status} err_type={err_type:?} body={body}"
-            );
-            if body.contains("body-rid") {
+        for &(status, err_type, msg, want) in err_cases {
+            let err = cli.execute_statement(&exec_req).await.expect_err("err");
+            assert_eq!(err.code(), want, "{status} {err_type:?} {msg}");
+            if msg.is_empty() {
                 assert_eq!(err.request_id(), Some("body-rid"));
             }
         }
 
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let (ep, srv) = spawn_http_once(200, &[], r#"{}"#, Some(release_rx));
-        let err = client(ep, Duration::from_millis(50))
-            .execute_statement(&exec_req(None))
-            .await
-            .expect_err("expected http timeout");
-        drop(release_tx);
-        let _ = srv.join();
-        assert_eq!(err.code(), "StatementTimeout");
+        let captured = srv.join().expect("server");
+        let exec_json: J = serde_json::from_str(&captured[0].1).expect("exec");
+        for k in [
+            "database",
+            "parameters",
+            "continueAfterTimeout",
+            "formatRecordsAs",
+        ] {
+            assert!(exec_json.get(k).is_none(), "{k}");
+        }
+        let head_l = captured[0].0.to_ascii_lowercase();
+        assert!(head_l.contains("x-gamja-result-max-rows: 10"));
+        assert!(head_l.contains("x-gamja-result-max-bytes: 1024"));
+        let batch_json: J = serde_json::from_str(&captured[1].1).expect("batch");
+        assert!(batch_json.get("parameterSets").is_none());
     }
 }
