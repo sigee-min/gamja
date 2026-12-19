@@ -11,10 +11,10 @@ use crate::{
         table_eval_columns,
         transaction::StatementSession,
     },
-    expr::{EvalContext, EvalRow, cast::cast_value, eval_expr, is_truthy},
+    expr::{EvalContext, EvalRow, cast::cast_value, eval_expr, is_truthy, resolve_column_index},
     mvcc::{ReservationMode, UniqueConflictPolicy},
     sql::{
-        ast::{OnConflictAction, OnConflictClause},
+        ast::{Expr, OnConflictAction, OnConflictClause},
         parse_expr_str,
     },
     storage::{
@@ -73,6 +73,224 @@ impl PendingInboundFkChecks {
     }
 }
 
+pub(crate) struct BoundForeignKey {
+    pub(crate) name: String,
+    pub(crate) child_indices: Vec<usize>,
+    pub(crate) target_tbl: TableMeta,
+    pub(crate) ref_indices: Vec<usize>,
+}
+
+fn resolve_fk_column_indices(
+    child_tbl: &TableMeta,
+    target_tbl: &TableMeta,
+    name: &str,
+    columns: &[String],
+    ref_columns: &[String],
+    missing_col_err: impl Fn(String) -> RdbError,
+    invalid_def_err: impl Fn(String) -> RdbError,
+) -> RdbResult<(Vec<usize>, Vec<usize>)> {
+    if columns.is_empty() {
+        return Err(invalid_def_err(format!(
+            "foreign key \"{name}\" on table \"{}\" must specify at least one column",
+            child_tbl.name
+        )));
+    }
+    let mut child_indices = Vec::with_capacity(columns.len());
+    for c in columns {
+        child_indices.push(child_tbl.column_index(c).ok_or_else(|| {
+            missing_col_err(format!(
+                "foreign key \"{name}\" references missing column \"{c}\" on table \"{}\"",
+                child_tbl.name
+            ))
+        })?);
+    }
+    let ref_indices = if ref_columns.is_empty() {
+        if target_tbl.primary_key_cols.is_empty() {
+            return Err(invalid_def_err(format!(
+                "there is no primary key for referenced table \"{}\"",
+                target_tbl.name
+            )));
+        }
+        target_tbl.primary_key_cols.clone()
+    } else {
+        let mut resolved = Vec::with_capacity(ref_columns.len());
+        for c in ref_columns {
+            resolved.push(target_tbl.column_index(c).ok_or_else(|| {
+                missing_col_err(format!(
+                    "foreign key \"{name}\" on table \"{}\" references missing column \"{c}\" on \"{}\"",
+                    child_tbl.name, target_tbl.name
+                ))
+            })?);
+        }
+        resolved
+    };
+    if ref_indices.len() != child_indices.len() {
+        return Err(invalid_def_err(format!(
+            "number of referencing and referenced columns for foreign key \"{name}\" disagrees ({} vs {})",
+            child_indices.len(),
+            ref_indices.len()
+        )));
+    }
+    Ok((child_indices, ref_indices))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bind_foreign_key(
+    catalog: &RdbCatalog,
+    db_id: u32,
+    child_tbl: &TableMeta,
+    name: &str,
+    columns: &[String],
+    ref_schema: &str,
+    ref_table: &str,
+    ref_columns: &[String],
+    missing_parent_err: impl FnOnce(String) -> RdbError,
+    missing_col_err: impl Fn(String) -> RdbError,
+    invalid_def_err: impl Fn(String) -> RdbError,
+) -> RdbResult<BoundForeignKey> {
+    let target_tbl = catalog
+        .get_table(db_id, ref_schema, ref_table)?
+        .ok_or_else(|| {
+            missing_parent_err(format!(
+                "referenced table \"{ref_schema}.{ref_table}\" does not exist"
+            ))
+        })?;
+    let (child_indices, ref_indices) = resolve_fk_column_indices(
+        child_tbl,
+        &target_tbl,
+        name,
+        columns,
+        ref_columns,
+        missing_col_err,
+        invalid_def_err,
+    )?;
+    Ok(BoundForeignKey {
+        name: name.to_owned(),
+        child_indices,
+        target_tbl,
+        ref_indices,
+    })
+}
+
+fn validate_check_expr_binding(
+    expr: &Expr,
+    eval_cols: &[(Option<String>, String)],
+    name: &str,
+) -> RdbResult<()> {
+    let check = |e: &Expr| validate_check_expr_binding(e, eval_cols, name);
+    match expr {
+        Expr::Literal(_) => Ok(()),
+        Expr::Param(_) => Err(RdbError::feature_not_supported(format!(
+            "check constraint \"{name}\" cannot contain parameters"
+        ))),
+        Expr::Aggregate(_) => Err(RdbError::feature_not_supported(format!(
+            "check constraint \"{name}\" cannot contain aggregate functions"
+        ))),
+        Expr::Column { table, name: col } => {
+            if resolve_column_index(eval_cols, table.as_deref(), col).is_none() {
+                let display = match table {
+                    Some(t) => format!("{t}.{col}"),
+                    None => col.clone(),
+                };
+                return Err(RdbError::undefined_column(format!(
+                    "column \"{display}\" does not exist"
+                )));
+            }
+            Ok(())
+        }
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+            check(expr)
+        }
+        Expr::Binary { left, right, .. } => {
+            check(left)?;
+            check(right)
+        }
+        Expr::InList { expr, list, .. } => {
+            check(expr)?;
+            list.iter().try_for_each(check)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            check(expr)?;
+            check(low)?;
+            check(high)
+        }
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                check(op)?;
+            }
+            for (w, t) in when_then {
+                check(w)?;
+                check(t)?;
+            }
+            if let Some(el) = else_expr {
+                check(el)?;
+            }
+            Ok(())
+        }
+        Expr::Function {
+            schema,
+            name: fname,
+            args,
+            ..
+        } => {
+            if schema
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("aws_sqs"))
+            {
+                return Err(RdbError::feature_not_supported(format!(
+                    "check constraint \"{name}\" cannot call side-effecting function \"{fname}\""
+                )));
+            }
+            args.iter().try_for_each(check)
+        }
+        Expr::Array(args) | Expr::Row(args) => args.iter().try_for_each(check),
+    }
+}
+
+pub(crate) fn bind_check_constraint(
+    eval_cols: &[(Option<String>, String)],
+    name: &str,
+    expr_sql: &str,
+) -> RdbResult<Expr> {
+    let expr = parse_expr_str(expr_sql)?;
+    validate_check_expr_binding(&expr, eval_cols, name)?;
+    Ok(expr)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_check_expr(
+    session: &StatementSession<'_>,
+    expr: &Expr,
+    erow: &EvalRow<'_>,
+    params: &[RdbValue],
+    region: &str,
+    table_name: &str,
+    constraint_name: &str,
+    violation_subject: &str,
+) -> RdbResult<()> {
+    let mut outbox = Vec::new();
+    let mut ctx = EvalContext {
+        session,
+        params,
+        region,
+        outbox: &mut outbox,
+    };
+    let val = eval_expr(expr, erow, &mut ctx)?;
+    session.check_timeout()?;
+    if !val.is_null() && !is_truthy(&val) {
+        return Err(RdbError::check_violation(format!(
+            "{violation_subject} for relation \"{table_name}\" violates check constraint \"{constraint_name}\""
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn resolve_inbound_fks(
     catalog: &RdbCatalog,
     db_id: u32,
@@ -94,37 +312,15 @@ pub(super) fn resolve_inbound_fks(
             else {
                 continue;
             };
-            let ref_indices: Vec<usize> = if ref_columns.is_empty() {
-                tbl.primary_key_cols.clone()
-            } else {
-                let mut resolved = Vec::with_capacity(ref_columns.len());
-                for c in ref_columns {
-                    let idx = tbl.column_index(c).ok_or_else(|| {
-                        RdbError::foreign_key_violation(format!(
-                            "foreign key \"{name}\" on table \"{}\" references missing column \"{c}\" on \"{}\"",
-                            child_tbl.name, tbl.name
-                        ))
-                    })?;
-                    resolved.push(idx);
-                }
-                resolved
-            };
-            let mut child_indices = Vec::with_capacity(columns.len());
-            for c in columns {
-                let idx = child_tbl.column_index(c).ok_or_else(|| {
-                    RdbError::foreign_key_violation(format!(
-                        "foreign key \"{name}\" references missing column \"{c}\" on table \"{}\"",
-                        child_tbl.name
-                    ))
-                })?;
-                child_indices.push(idx);
-            }
-            if ref_indices.is_empty() || ref_indices.len() != child_indices.len() {
-                return Err(RdbError::foreign_key_violation(format!(
-                    "foreign key \"{name}\" on table \"{}\" has mismatched column count for \"{}\"",
-                    child_tbl.name, tbl.name
-                )));
-            }
+            let (child_indices, ref_indices) = resolve_fk_column_indices(
+                &child_tbl,
+                tbl,
+                name,
+                columns,
+                ref_columns,
+                RdbError::foreign_key_violation,
+                RdbError::foreign_key_violation,
+            )?;
             let fallback_reservation = !is_pk_or_unique_index_key(tbl, indexes, &ref_indices);
             out.push(InboundFkTarget {
                 child_tbl: child_tbl.clone(),
@@ -323,7 +519,7 @@ impl RdbEngine {
                 )));
             }
         }
-        let eval_cols = table_eval_columns(dctx.tbl, None);
+        let eval_cols = table_eval_columns(dctx.tbl, Some(&dctx.tbl.name));
         let erow = EvalRow {
             columns: &eval_cols,
             values,
@@ -332,22 +528,17 @@ impl RdbEngine {
             session.check_timeout()?;
             match con {
                 TableConstraint::Check { name, expr_sql } => {
-                    let expr = parse_expr_str(expr_sql)?;
-                    let mut outbox = Vec::new();
-                    let mut ctx = EvalContext {
+                    let expr = bind_check_constraint(&eval_cols, name, expr_sql)?;
+                    eval_check_expr(
                         session,
+                        &expr,
+                        &erow,
                         params,
-                        region: &self.config.region,
-                        outbox: &mut outbox,
-                    };
-                    let val = eval_expr(&expr, &erow, &mut ctx)?;
-                    session.check_timeout()?;
-                    if !val.is_null() && !is_truthy(&val) {
-                        return Err(RdbError::check_violation(format!(
-                            "new row for relation \"{}\" violates check constraint \"{name}\"",
-                            dctx.tbl.name
-                        )));
-                    }
+                        &self.config.region,
+                        &dctx.tbl.name,
+                        name,
+                        "new row",
+                    )?;
                 }
                 TableConstraint::ForeignKey {
                     name,
@@ -356,38 +547,36 @@ impl RdbEngine {
                     ref_table,
                     ref_columns,
                 } => {
-                    let vals: Vec<RdbValue> = columns
+                    let fk = bind_foreign_key(
+                        &self.catalog,
+                        dctx.db.db_id,
+                        dctx.tbl,
+                        name,
+                        columns,
+                        ref_schema,
+                        ref_table,
+                        ref_columns,
+                        RdbError::foreign_key_violation,
+                        RdbError::foreign_key_violation,
+                        RdbError::foreign_key_violation,
+                    )?;
+                    session.check_timeout()?;
+                    let vals: Vec<RdbValue> = fk
+                        .child_indices
                         .iter()
-                        .filter_map(|c| dctx.tbl.column_index(c).map(|i| values[i].clone()))
+                        .map(|&i| values[i].clone())
                         .collect();
                     if vals.iter().any(RdbValue::is_null) {
                         continue;
                     }
-                    let target_tbl =
-                        self.catalog
-                            .get_table(dctx.db.db_id, ref_schema, ref_table)?;
-                    session.check_timeout()?;
-                    let Some(target_tbl) = target_tbl else {
-                        return Err(RdbError::foreign_key_violation(format!(
-                            "referenced table \"{ref_schema}.{ref_table}\" does not exist"
-                        )));
-                    };
-                    let target_indices: Vec<usize> = if ref_columns.is_empty() {
-                        target_tbl.primary_key_cols.clone()
-                    } else {
-                        ref_columns
-                            .iter()
-                            .filter_map(|c| target_tbl.column_index(c))
-                            .collect()
-                    };
                     let found = self.reserve_and_check_parent_key(
                         session,
                         &ParentKeyLookup {
                             tx_id: Some(dctx.tx_id),
                             db: dctx.db,
                             root_db_id: dctx.root_db_id,
-                            target_tbl: &target_tbl,
-                            target_indices: &target_indices,
+                            target_tbl: &fk.target_tbl,
+                            target_indices: &fk.ref_indices,
                             vals: &vals,
                         },
                         |rkey| {
@@ -837,6 +1026,10 @@ impl RdbEngine {
         self.reserve_and_record_removed_fk_refs(dctx, old_vals, None, pending_fks)?;
         self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
             tx.stage_delete(row_key.to_vec());
+            tx.record_staged_schema_version(
+                (dctx.root_db_id, dctx.tbl.table_oid),
+                dctx.tbl.schema_version,
+            );
             Ok(())
         })?;
         self.delete_index_entries_filtered(dctx, pk_bytes, old_vals, &BTreeSet::new())

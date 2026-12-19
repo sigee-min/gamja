@@ -7,7 +7,7 @@ use crate::{
     exec::{RdbEngine, transaction::StatementSession},
     expr::cast::cast_value,
     storage::{
-        branch_io::{RangeScanSpec, visit_prefix_stream, visit_range_stream},
+        branch_io::{RangeScanSpec, read_key, visit_prefix_stream, visit_range_stream},
         keys::{
             RDB_NS_PREFIX, encode_order_key, index_entry_key, index_prefix, table_row_key,
             table_row_prefix,
@@ -149,6 +149,7 @@ impl RdbEngine {
         session: &StatementSession<'_>,
         lookup: &ParentKeyLookup<'_>,
         casted_vals: &[RdbValue],
+        cached_indexes: Option<&[IndexMeta]>,
     ) -> RdbResult<TableKeyLocator> {
         let ParentKeyLookup {
             db,
@@ -175,9 +176,16 @@ impl RdbEngine {
             )));
         }
 
-        let target_indexes = self
-            .catalog
-            .list_indexes_for_table(db.db_id, target_tbl.table_oid)?;
+        let loaded_indexes;
+        let target_indexes = match cached_indexes {
+            Some(ixs) => ixs,
+            None => {
+                loaded_indexes = self
+                    .catalog
+                    .list_indexes_for_table(db.db_id, target_tbl.table_oid)?;
+                &loaded_indexes
+            }
+        };
         let mut best_unique: Option<(u32, Vec<u8>)> = None;
         let mut first_non_unique: Option<Vec<u8>> = None;
         for ix in target_indexes.iter().filter(|ix| {
@@ -272,6 +280,17 @@ impl RdbEngine {
         }
     }
 
+    fn cast_parent_key_vals(lookup: &ParentKeyLookup<'_>) -> RdbResult<Option<Vec<RdbValue>>> {
+        if lookup.target_indices.len() != lookup.vals.len() || lookup.vals.is_empty() {
+            return Ok(None);
+        }
+        let mut casted_vals = Vec::with_capacity(lookup.vals.len());
+        for (&ti, v) in lookup.target_indices.iter().zip(lookup.vals.iter()) {
+            casted_vals.push(cast_value(v, &lookup.target_tbl.columns[ti].col_type)?);
+        }
+        Ok(Some(casted_vals))
+    }
+
     /// Check whether a row exists in `lookup.target_tbl` matching `(target_indices, vals)`
     /// using `O(1)` PK / unique B-tree index point lookup (0 tuple decodes, 0 TOAST reads!).
     pub(crate) fn check_parent_key_exists(
@@ -280,15 +299,91 @@ impl RdbEngine {
         lookup: &ParentKeyLookup<'_>,
     ) -> RdbResult<bool> {
         session.check_timeout()?;
-        if lookup.target_indices.len() != lookup.vals.len() || lookup.vals.is_empty() {
+        let Some(casted_vals) = Self::cast_parent_key_vals(lookup)? else {
             return Ok(false);
-        }
-        let mut casted_vals = Vec::with_capacity(lookup.vals.len());
-        for (&ti, v) in lookup.target_indices.iter().zip(lookup.vals.iter()) {
-            casted_vals.push(cast_value(v, &lookup.target_tbl.columns[ti].col_type)?);
-        }
-        let locator = self.locate_table_key(session, lookup, &casted_vals)?;
+        };
+        let locator = self.locate_table_key(session, lookup, &casted_vals, None)?;
         self.table_key_exists(session, lookup, &casted_vals, locator)
+    }
+
+    /// Snapshot-consistent parent-key lookup sharing pre-fetched parent metadata and an
+    /// already-opened `volume::Snapshot` (used by fenced `ADD CONSTRAINT FOREIGN KEY`).
+    pub(crate) fn check_parent_key_exists_in_snapshot(
+        &self,
+        session: &StatementSession<'_>,
+        snap: &volume::Snapshot,
+        lookup: &ParentKeyLookup<'_>,
+        target_indexes: &[IndexMeta],
+        target_col_types: &[RdbColumnType],
+        target_missing: &[RdbValue],
+    ) -> RdbResult<bool> {
+        session.check_timeout()?;
+        let Some(casted_vals) = Self::cast_parent_key_vals(lookup)? else {
+            return Ok(false);
+        };
+        let locator = self.locate_table_key(session, lookup, &casted_vals, Some(target_indexes))?;
+        let branch = lookup.db.branch_id.as_deref();
+        match locator {
+            TableKeyLocator::RowKey(key) | TableKeyLocator::UniqueIndexKey(key) => {
+                Ok(read_key(snap, branch, None, &key)
+                    .map_err(RdbError::from_model_error)?
+                    .is_some())
+            }
+            TableKeyLocator::NonUniqueIndexPrefix(pfx) => {
+                let mut found = false;
+                visit_prefix_stream(snap, branch, None, &pfx, 1, |_, _| {
+                    found = true;
+                    Ok(ControlFlow::Break(()))
+                })
+                .map_err(RdbError::from_model_error)?;
+                Ok(found)
+            }
+            TableKeyLocator::Scan => {
+                let pfx = table_row_prefix(lookup.root_db_id, lookup.target_tbl.table_oid);
+                let mut found = false;
+                let mut user_err: Option<RdbError> = None;
+                visit_prefix_stream(
+                    snap,
+                    branch,
+                    None,
+                    &pfx,
+                    volume::tree::MAX_SCAN,
+                    |_, raw| {
+                        let step = (|| -> RdbResult<bool> {
+                            session.check_timeout()?;
+                            let row = decode_tuple(
+                                raw,
+                                target_col_types,
+                                target_missing,
+                                self.slab.as_ref(),
+                            )
+                            .map_err(RdbError::from_model_error)?;
+                            Ok(lookup
+                                .target_indices
+                                .iter()
+                                .zip(casted_vals.iter())
+                                .all(|(&ti, v)| row.get(ti) == Some(v)))
+                        })();
+                        match step {
+                            Ok(true) => {
+                                found = true;
+                                Ok(ControlFlow::Break(()))
+                            }
+                            Ok(false) => Ok(ControlFlow::Continue(())),
+                            Err(e) => {
+                                user_err = Some(e);
+                                Ok(ControlFlow::Break(()))
+                            }
+                        }
+                    },
+                )
+                .map_err(RdbError::from_model_error)?;
+                if let Some(err) = user_err {
+                    return Err(err);
+                }
+                Ok(found)
+            }
+        }
     }
 
     /// Acquire the caller's reservation on the canonical parent key BEFORE checking whether the
@@ -300,14 +395,10 @@ impl RdbEngine {
         reserve: impl FnOnce(&[u8]) -> RdbResult<()>,
     ) -> RdbResult<bool> {
         session.check_timeout()?;
-        if lookup.target_indices.len() != lookup.vals.len() || lookup.vals.is_empty() {
+        let Some(casted_vals) = Self::cast_parent_key_vals(lookup)? else {
             return Ok(false);
-        }
-        let mut casted_vals = Vec::with_capacity(lookup.vals.len());
-        for (&ti, v) in lookup.target_indices.iter().zip(lookup.vals.iter()) {
-            casted_vals.push(cast_value(v, &lookup.target_tbl.columns[ti].col_type)?);
-        }
-        let locator = self.locate_table_key(session, lookup, &casted_vals)?;
+        };
+        let locator = self.locate_table_key(session, lookup, &casted_vals, None)?;
         let fallback;
         let rkey: &[u8] = match &locator {
             TableKeyLocator::RowKey(k) | TableKeyLocator::UniqueIndexKey(k) => k.as_slice(),
