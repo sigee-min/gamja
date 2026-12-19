@@ -7,7 +7,7 @@ use crate::sql::{
     ast::{AggCall, AggFunc, BinaryOp, Expr, UnaryOp},
     token::Token,
 };
-use contracts::rdb::{RdbError, RdbResult, RdbValue};
+use contracts::rdb::{RdbError, RdbErrorCode, RdbResult, RdbValue};
 
 impl Parser<'_> {
     pub(super) fn parse_expr(&mut self) -> RdbResult<Expr> {
@@ -451,15 +451,27 @@ impl Parser<'_> {
             };
             return Ok(Expr::Aggregate(call));
         }
-        if !star && schema.is_none() && !distinct && name.eq_ignore_ascii_case("row") {
+        if star || distinct {
+            return Err(if schema.is_some() {
+                RdbError::new(
+                    RdbErrorCode::UndefinedFunction,
+                    format!("function {name}() does not exist"),
+                )
+            } else if star {
+                RdbError::syntax(format!("{name}(*) is not supported"))
+            } else {
+                RdbError::syntax(format!("DISTINCT is not supported for {name}()"))
+            });
+        }
+        if schema.is_none() && name.eq_ignore_ascii_case("row") {
             return Ok(Expr::Row(args));
         }
         Ok(Expr::Function {
             schema,
             name,
             args,
-            star,
-            distinct,
+            star: false,
+            distinct: false,
         })
     }
 

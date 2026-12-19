@@ -277,14 +277,26 @@ impl Evaluator<'_, '_, '_, '_> {
                 if let Some(hook) = self.agg.as_deref_mut() {
                     return hook(call, self.ctx);
                 }
-                Err(RdbError::new(
-                    RdbErrorCode::UndefinedFunction,
-                    format!("function {}() does not exist", call.func().as_str()),
-                ))
+                Err(undefined_function(call.func().as_str()))
             }
             Expr::Function {
-                schema, name, args, ..
-            } => self.eval_function(schema.as_deref(), name, args),
+                schema,
+                name,
+                args,
+                star,
+                distinct,
+            } => {
+                if *star || *distinct {
+                    return Err(if schema.is_some() {
+                        undefined_function(name)
+                    } else if *star {
+                        RdbError::syntax(format!("{name}(*) is not supported"))
+                    } else {
+                        RdbError::syntax(format!("DISTINCT is not supported for {name}()"))
+                    });
+                }
+                self.eval_function(schema.as_deref(), name, args)
+            }
         }
     }
 
@@ -455,13 +467,23 @@ impl Evaluator<'_, '_, '_, '_> {
                     Ok(a)
                 }
             }
-            "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" => Ok(
-                RdbValue::Timestamptz((model::time::now_ms() as i64).saturating_mul(1000)),
-            ),
-            "current_database" => Ok(RdbValue::Text(self.ctx.session.database.clone())),
-            "current_schema" => Ok(RdbValue::Text(self.ctx.session.schema.clone())),
-            "current_user" | "session_user" => Ok(RdbValue::Text(self.ctx.session.user.clone())),
-            "version" => Ok(RdbValue::Text(
+            "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp"
+                if args.is_empty() =>
+            {
+                Ok(RdbValue::Timestamptz(
+                    (model::time::now_ms() as i64).saturating_mul(1000),
+                ))
+            }
+            "current_database" if args.is_empty() => {
+                Ok(RdbValue::Text(self.ctx.session.database.clone()))
+            }
+            "current_schema" if args.is_empty() => {
+                Ok(RdbValue::Text(self.ctx.session.schema.clone()))
+            }
+            "current_user" | "session_user" if args.is_empty() => {
+                Ok(RdbValue::Text(self.ctx.session.user.clone()))
+            }
+            "version" if args.is_empty() => Ok(RdbValue::Text(
                 "PostgreSQL 16.4 (Gamja Aurora-Compatible Distributed MVCC RDB)".into(),
             )),
             "lower" => self.eval_unary_text(args, |s| RdbValue::Text(s.to_lowercase())),
@@ -512,10 +534,7 @@ impl Evaluator<'_, '_, '_, '_> {
                     }
                 })
             }
-            _ => Err(RdbError::new(
-                RdbErrorCode::UndefinedFunction,
-                format!("function {name}() does not exist"),
-            )),
+            _ => Err(undefined_function(name)),
         }
     }
 
@@ -602,6 +621,13 @@ fn eval_row_comparison(
 
 fn integer_overflow() -> RdbError {
     RdbError::invalid_text_rep("integer overflow")
+}
+
+fn undefined_function(name: &str) -> RdbError {
+    RdbError::new(
+        RdbErrorCode::UndefinedFunction,
+        format!("function {name}() does not exist"),
+    )
 }
 
 fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbValue> {
@@ -858,5 +884,61 @@ mod tests {
             let err = eval_expr(&expr, &row, &mut ctx).unwrap_err();
             assert_eq!(err.message, msg, "{sql}");
         }
+        for (sql, want) in [
+            ("lower(DISTINCT 'A')", "42601"),
+            ("version(*)", "42601"),
+            ("now(1)", "42883"),
+            ("clock_timestamp(1)", "42883"),
+            ("statement_timestamp(1)", "42883"),
+            ("transaction_timestamp(1)", "42883"),
+            ("current_database(1)", "42883"),
+            ("\"current_schema\"(1)", "42883"),
+            ("\"current_user\"(1)", "42883"),
+            ("session_user(1)", "42883"),
+            ("version(1)", "42883"),
+            ("row(*)", "42601"),
+            ("aws_commons.create_sqs_queue_arn(DISTINCT 'q')", "42883"),
+        ] {
+            let res = crate::sql::parse_expr_str(sql).and_then(|e| eval_expr(&e, &row, &mut ctx));
+            assert_eq!(
+                res.as_ref().map_err(|e| e.sqlstate()),
+                Err(want),
+                "{sql}: {res:?}"
+            );
+        }
+        for sql in [
+            "version()",
+            "now()",
+            "lower('A')",
+            "CURRENT_TIMESTAMP",
+            "CURRENT_USER",
+            "CURRENT_SCHEMA",
+        ] {
+            let expr = crate::sql::parse_expr_str(sql).unwrap();
+            assert!(eval_expr(&expr, &row, &mut ctx).is_ok(), "{sql}");
+        }
+        assert!(matches!(
+            crate::sql::parse_expr_str("COUNT(*)"),
+            Ok(Expr::Aggregate(AggCall::CountStar))
+        ));
+        assert!(matches!(
+            crate::sql::parse_expr_str("COUNT(DISTINCT x)"),
+            Ok(Expr::Aggregate(AggCall::Expr { distinct: true, .. }))
+        ));
+        assert!(matches!(
+            crate::sql::parse_expr_str("row(1, 2)"),
+            Ok(Expr::Row(_))
+        ));
+        let bad = Expr::Function {
+            schema: None,
+            name: "lower".into(),
+            args: vec![Expr::Literal(RdbValue::Text("A".into()))],
+            star: false,
+            distinct: true,
+        };
+        assert_eq!(
+            eval_expr(&bad, &row, &mut ctx).unwrap_err().sqlstate(),
+            "42601"
+        );
     }
 }
