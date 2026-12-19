@@ -612,9 +612,8 @@ impl RdbEngine {
                 }
             }
         }
-        let table_oid = self.catalog.alloc_oid(cluster)?;
-        let meta = TableMeta {
-            table_oid,
+        let mut meta = TableMeta {
+            table_oid: 0,
             db_id: db.db_id,
             schema_name: s,
             name,
@@ -625,6 +624,14 @@ impl RdbEngine {
             schema_version: 1,
             created_at_ms: now_ms(),
         };
+        if !meta.constraints.is_empty() {
+            let eval_cols = table_eval_columns(&meta, Some(&meta.name));
+            for con in &meta.constraints {
+                session.check_timeout()?;
+                let _ = self.bind_ddl_constraint(db.db_id, &meta, &eval_cols, con)?;
+            }
+        }
+        meta.table_oid = self.catalog.alloc_oid(cluster)?;
         let indexes = self.synthesize_unique_indexes_for_table(session, &db, &meta)?;
         session.check_timeout()?;
         // Publish the table and its empty backing indexes as one
@@ -881,38 +888,10 @@ impl RdbEngine {
                         let hint = (!cname.is_empty()).then(|| cname.clone());
                         pending_unique = Some((hint, cols.clone()));
                     }
-                    TableConstraint::Check {
-                        name: cname,
-                        expr_sql,
-                    } => {
+                    TableConstraint::Check { .. } | TableConstraint::ForeignKey { .. } => {
                         let eval_cols = table_eval_columns(&original, Some(&original.name));
-                        let expr = bind_check_constraint(&eval_cols, cname, expr_sql)?;
-                        add_constraint_check = Some(PendingConstraintCheck::Check {
-                            name: cname.clone(),
-                            expr,
-                        });
-                    }
-                    TableConstraint::ForeignKey {
-                        name: cname,
-                        columns,
-                        ref_schema,
-                        ref_table,
-                        ref_columns,
-                    } => {
-                        let bound = bind_foreign_key(
-                            &self.catalog,
-                            db.db_id,
-                            &original,
-                            cname,
-                            columns,
-                            ref_schema,
-                            ref_table,
-                            ref_columns,
-                            RdbError::undefined_table,
-                            RdbError::undefined_column,
-                            RdbError::syntax,
-                        )?;
-                        add_constraint_check = Some(PendingConstraintCheck::ForeignKey(bound));
+                        add_constraint_check =
+                            self.bind_ddl_constraint(db.db_id, &original, &eval_cols, &con)?;
                     }
                 }
                 tbl.constraints.push(con);
@@ -1261,6 +1240,48 @@ impl RdbEngine {
             }
         }
         Ok(())
+    }
+    /// Bind a DDL `CHECK` or `FOREIGN KEY` constraint against `tbl` using the
+    /// canonical ALTER diagnostics. Returns `None` for `PRIMARY KEY`/`UNIQUE`.
+    fn bind_ddl_constraint(
+        &self,
+        db_id: u32,
+        tbl: &TableMeta,
+        eval_cols: &[(Option<String>, String)],
+        con: &TableConstraint,
+    ) -> RdbResult<Option<PendingConstraintCheck>> {
+        match con {
+            TableConstraint::PrimaryKey { .. } | TableConstraint::Unique { .. } => Ok(None),
+            TableConstraint::Check { name, expr_sql } => {
+                let expr = bind_check_constraint(eval_cols, name, expr_sql)?;
+                Ok(Some(PendingConstraintCheck::Check {
+                    name: name.clone(),
+                    expr,
+                }))
+            }
+            TableConstraint::ForeignKey {
+                name,
+                columns,
+                ref_schema,
+                ref_table,
+                ref_columns,
+            } => {
+                let bound = bind_foreign_key(
+                    &self.catalog,
+                    db_id,
+                    tbl,
+                    name,
+                    columns,
+                    ref_schema,
+                    ref_table,
+                    ref_columns,
+                    RdbError::undefined_table,
+                    RdbError::undefined_column,
+                    RdbError::syntax,
+                )?;
+                Ok(Some(PendingConstraintCheck::ForeignKey(bound)))
+            }
+        }
     }
 }
 
