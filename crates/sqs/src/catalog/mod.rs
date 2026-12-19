@@ -384,62 +384,11 @@ impl SqsCatalog {
         next_token: Option<&str>,
         max_results: Option<u32>,
     ) -> SqsResult<(Vec<String>, Option<String>)> {
-        let limit = resolve_list_limit(max_results, 1000, 1000)?;
-        let tables = self.ensure_tables()?;
-        let name_prefix = prefix.filter(|p| !p.is_empty());
-        let (expression, expr_attr_values) = if let Some(pfx) = name_prefix {
-            (
-                "namespace = :ns AND begins_with(queue_name, :pfx)".to_owned(),
-                BTreeMap::from([
-                    (":ns".to_owned(), AttributeValue::S(namespace.to_owned())),
-                    (":pfx".to_owned(), AttributeValue::S(pfx.to_owned())),
-                ]),
-            )
-        } else {
-            (
-                "namespace = :ns".to_owned(),
-                BTreeMap::from([(":ns".to_owned(), AttributeValue::S(namespace.to_owned()))]),
-            )
-        };
-        let start_key = next_token.map(|sk| TableKey {
-            pk: KeyScalar::String(namespace.to_owned()),
-            sk: Some(KeyScalar::String(sk.to_owned())),
-        });
-        let resp = self
-            .table
-            .query_settled(&QueryReq {
-                table_id: tables.queues_id,
-                index_name: None,
-                key_condition: KeyCondition {
-                    expression,
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values,
-                },
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                scan_index_forward: true,
-                limit,
-                exclusive_start_key: start_key,
-            })
-            .map_err(SqsError::from_model_error)?;
-        let mut urls = Vec::with_capacity(resp.items.len());
-        for item in &resp.items {
-            let rec = QueueRecord::from_item(item)?;
-            if !rec.deleting {
-                urls.push(rec.queue_url);
-            }
-        }
-        let next = if max_results.is_some() {
-            resp.last_evaluated_key.and_then(|k| match k.sk {
-                Some(KeyScalar::String(s)) => Some(s),
-                _ => None,
-            })
-        } else {
-            None
-        };
-        Ok((urls, next))
+        self.list_queue_page(
+            QueueListQuery::Namespace(namespace, prefix),
+            next_token,
+            max_results,
+        )
     }
 
     pub fn list_dlq_source_queues(
@@ -449,50 +398,87 @@ impl SqsCatalog {
         max_results: Option<u32>,
     ) -> SqsResult<(Vec<String>, Option<String>)> {
         let dlq_arn = canonical_queue_arn(dlq_arn)?;
-        let dlq_arn = dlq_arn.as_str();
+        self.list_queue_page(QueueListQuery::DlqTarget(&dlq_arn), next_token, max_results)
+    }
+
+    fn list_queue_page(
+        &self,
+        query: QueueListQuery<'_>,
+        next_token: Option<&str>,
+        max_results: Option<u32>,
+    ) -> SqsResult<(Vec<String>, Option<String>)> {
         let limit = resolve_list_limit(max_results, 1000, 1000)?;
         let tables = self.ensure_tables()?;
-        // The physical position embeds the target ARN and both base keys.
-        // Table validates that position against the requested partition and index.
         let invalid = || SqsError::invalid_param("Invalid NextToken");
-        let start_key = next_token
-            .map(|token| {
-                if token.is_empty()
-                    || token.len() > 2 * contracts::table::item::MAX_INDEX_POSITION_BYTES
-                {
-                    return Err(invalid());
+        let (index_name, consistent_read, expression, expr_attr_values, exclusive_start_key) =
+            match query {
+                QueueListQuery::Namespace(ns, prefix) => {
+                    let mut vals =
+                        BTreeMap::from([(":ns".into(), AttributeValue::S(ns.to_owned()))]);
+                    let expr = match prefix.filter(|p| !p.is_empty()) {
+                        Some(p) => {
+                            vals.insert(":pfx".into(), AttributeValue::S(p.to_owned()));
+                            "namespace = :ns AND begins_with(queue_name, :pfx)"
+                        }
+                        None => "namespace = :ns",
+                    };
+                    let start = next_token.map(|sk| TableKey {
+                        pk: KeyScalar::String(ns.to_owned()),
+                        sk: Some(KeyScalar::String(sk.to_owned())),
+                    });
+                    (None, true, expr, vals, start)
                 }
-                let position = model::hex::decode_vec(token).map_err(|_| invalid())?;
-                Ok(TableKey {
-                    pk: KeyScalar::String(dlq_arn.to_owned()),
-                    sk: Some(KeyScalar::Binary(position)),
-                })
-            })
-            .transpose()?;
+                QueueListQuery::DlqTarget(arn) => {
+                    // Table validates the physical position against the partition and index.
+                    let start = next_token
+                        .map(|t| {
+                            if t.is_empty()
+                                || t.len() > 2 * contracts::table::item::MAX_INDEX_POSITION_BYTES
+                            {
+                                return Err(invalid());
+                            }
+                            Ok(TableKey {
+                                pk: KeyScalar::String(arn.to_owned()),
+                                sk: Some(KeyScalar::Binary(
+                                    model::hex::decode_vec(t).map_err(|_| invalid())?,
+                                )),
+                            })
+                        })
+                        .transpose()?;
+                    (
+                        Some(SQS_DLQ_TARGET_INDEX.to_owned()),
+                        false,
+                        "dlq_target_arn = :arn",
+                        BTreeMap::from([(":arn".into(), AttributeValue::S(arn.to_owned()))]),
+                        start,
+                    )
+                }
+            };
         let resp = self
             .table
             .query_settled(&QueryReq {
                 table_id: tables.queues_id,
-                index_name: Some(SQS_DLQ_TARGET_INDEX.to_owned()),
+                index_name,
                 key_condition: KeyCondition {
-                    expression: "dlq_target_arn = :arn".to_owned(),
+                    expression: expression.to_owned(),
                     expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([(
-                        ":arn".to_owned(),
-                        AttributeValue::S(dlq_arn.to_owned()),
-                    )]),
+                    expr_attr_values,
                 },
                 filter: None,
                 projection_expr: None,
                 expr_attr_names: BTreeMap::new(),
-                consistent_read: false,
+                consistent_read,
                 scan_index_forward: true,
                 limit,
-                exclusive_start_key: start_key,
+                exclusive_start_key,
             })
-            .map_err(|err| match err {
-                ModelError::InvalidArgument(_) if next_token.is_some() => invalid(),
-                other => SqsError::from_model_error(other),
+            .map_err(|err| match (query, err) {
+                (QueueListQuery::DlqTarget(_), ModelError::InvalidArgument(_))
+                    if next_token.is_some() =>
+                {
+                    invalid()
+                }
+                (_, other) => SqsError::from_model_error(other),
             })?;
         let mut urls = Vec::with_capacity(resp.items.len());
         for item in &resp.items {
@@ -501,15 +487,16 @@ impl SqsCatalog {
                 urls.push(rec.queue_url);
             }
         }
-        let next = if max_results.is_some() {
-            resp.last_evaluated_key
-                .map(|key| match key.sk {
-                    Some(KeyScalar::Binary(position)) => Ok(model::hex::encode(&position)),
-                    _ => Err(SqsError::internal("incomplete DLQ continuation")),
-                })
-                .transpose()?
-        } else {
-            None
+        let next = match (max_results, resp.last_evaluated_key, query) {
+            (Some(_), Some(k), QueueListQuery::Namespace(..)) => match k.sk {
+                Some(KeyScalar::String(s)) => Some(s),
+                _ => None,
+            },
+            (Some(_), Some(k), QueueListQuery::DlqTarget(_)) => match k.sk {
+                Some(KeyScalar::Binary(pos)) => Some(model::hex::encode(&pos)),
+                _ => return Err(SqsError::internal("incomplete DLQ continuation")),
+            },
+            _ => None,
         };
         Ok((urls, next))
     }
@@ -531,4 +518,10 @@ impl SqsCatalog {
             Err(err) => Err(SqsError::from_model_error(err)),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum QueueListQuery<'a> {
+    Namespace(&'a str, Option<&'a str>),
+    DlqTarget(&'a str),
 }
