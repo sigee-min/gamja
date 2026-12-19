@@ -2,8 +2,8 @@
 //! and bounded materialized equijoin / fallback nested-loop `JOIN` execution.
 
 use super::{
-    KeyedScanRows, MaterializedRelation, NO_LOCK_KEY, RelationRowLocks, SelectExecCtx,
-    resolve_as_of_clause,
+    KeyedScanRows, MaterializedRelation, NO_LOCK_KEY, RelationRowLocks, ResolvedRelation,
+    SelectExecCtx, resolve_as_of_clause,
 };
 use crate::{
     exec::{
@@ -43,30 +43,26 @@ impl RdbEngine {
         &self,
         lhs: &MaterializedRelation,
         join: &JoinClause,
+        resolved: &ResolvedRelation,
         sctx: &SelectExecCtx<'_>,
         outbox: &mut Vec<RdbOutboxMessage>,
     ) -> RdbResult<Option<MaterializedRelation>> {
-        if !matches!(join.kind, JoinKind::Inner | JoinKind::Left) {
-            return Ok(None);
-        }
-        let tref = &join.table;
-        if tref.schema.is_none() && sctx.ctes.contains_key(&tref.name.to_ascii_lowercase()) {
-            return Ok(None);
-        }
-        let s = tref.schema.as_deref().unwrap_or(&sctx.session.schema);
-        let Some(rhs_tbl) = self.catalog.get_table(sctx.db.db_id, s, &tref.name)? else {
+        let ResolvedRelation::Table {
+            tbl: rhs_tbl,
+            indexes: rhs_indexes,
+        } = resolved
+        else {
             return Ok(None);
         };
+        let tref = &join.table;
         let rhs_alias = tref.alias.as_deref().unwrap_or(&tref.name);
-        let rhs_indexes = self
-            .catalog
-            .list_indexes_for_table(sctx.db.db_id, rhs_tbl.table_oid)?;
         let Some(lookup) = plan_join_lookup(
+            join.kind,
             &lhs.columns,
             &lhs.col_types,
-            &rhs_tbl,
+            rhs_tbl,
             rhs_alias,
-            &rhs_indexes,
+            rhs_indexes,
             join.on.as_ref(),
         ) else {
             return Ok(None);
@@ -79,7 +75,7 @@ impl RdbEngine {
             &self.config.region,
         )?;
         let mut columns = lhs.columns.clone();
-        columns.extend(table_eval_columns(&rhs_tbl, Some(rhs_alias)));
+        columns.extend(table_eval_columns(rhs_tbl, Some(rhs_alias)));
         let mut col_types = lhs.col_types.clone();
         col_types.extend(rhs_tbl.columns.iter().map(|c| c.col_type.clone()));
 
@@ -110,7 +106,7 @@ impl RdbEngine {
                     tx_id: jctx.session.tx_id,
                     db: sctx.db,
                     root_db_id,
-                    tbl: &rhs_tbl,
+                    tbl: rhs_tbl,
                     alias: Some(rhs_alias),
                     as_of,
                     filter: None,

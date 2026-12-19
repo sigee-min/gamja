@@ -877,6 +877,92 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
             .collect();
         assert!(res.rows.is_empty() && got == want, "{sql}: {got:?}");
     }
+
+    // #3302: EXPLAIN validates joined relations in order and matches join/RIGHT JOIN planning.
+    let e = &fix.engine;
+    for sql in [
+        "CREATE TABLE ju (id INT PRIMARY KEY, v INT, r INT)",
+        "CREATE INDEX ju_v ON ju (v)",
+        "INSERT INTO ju VALUES (1, 2, 3)",
+    ] {
+        e.execute_statement(&s, sql, &[]).await.unwrap();
+    }
+    let (seq0, sqs0) = (e.current_commit_seq(), fix.sqs.messages().len());
+    for sql in [
+        "SELECT * FROM good_t JOIN absent ON good_t.id = absent.id",
+        "SELECT * FROM good_t, absent",
+        "SELECT * FROM good_t JOIN a1 ON id = a1.id JOIN a2 ON id = a2.id",
+        "WITH q AS (SELECT 1) SELECT * FROM q JOIN absent ON 1 = 1",
+        "SELECT * FROM pg_class JOIN absent ON oid = id",
+        "SELECT * FROM good_t JOIN public.pg_class ON id = oid",
+    ] {
+        let sel = e.execute_statement(&s, sql, &[]).await.unwrap_err();
+        let esql = format!("EXPLAIN {sql}");
+        let err = e.execute_statement(&s, &esql, &[]).await.unwrap_err();
+        assert_eq!(err.sqlstate(), "42P01", "{sql}");
+        assert_eq!(err.message, sel.message, "{sql}");
+    }
+    for (sql, want) in [
+        (
+            "SELECT aws_sqs.send_message('https://sqs.us-east-1.gamja.local/q', 'b') FROM good_t JOIN ju ON good_t.id = ju.id",
+            "StreamingSeqScan on good_t INNER JOIN PkPoint on ju",
+        ),
+        (
+            "SELECT * FROM good_t JOIN ju ON good_t.id = ju.v",
+            "INNER JOIN BTreeIndexPoint(",
+        ),
+        (
+            "SELECT * FROM good_t JOIN ju ON good_t.id = ju.r",
+            "INNER JOIN StreamingSeqScan on ju",
+        ),
+        (
+            "SELECT * FROM good_t AS a LEFT JOIN ju AS b ON a.id = b.id WHERE a.id = 1",
+            "PkPoint on good_t AS a LEFT JOIN PkPoint on ju AS b",
+        ),
+        (
+            "SELECT * FROM good_t AS a JOIN ju AS b ON a.id = ju.id",
+            "INNER JOIN StreamingSeqScan on ju AS b",
+        ),
+        (
+            "SELECT * FROM good_t AS a, ju AS b WHERE a.id = 1",
+            "PkPoint on good_t AS a CROSS JOIN StreamingSeqScan on ju AS b",
+        ),
+        (
+            "SELECT * FROM good_t RIGHT JOIN ju ON good_t.id = ju.id WHERE good_t.id = 1",
+            "StreamingSeqScan on good_t RIGHT JOIN StreamingSeqScan on ju",
+        ),
+        (
+            "SELECT * FROM good_t JOIN ju ON good_t.id = ju.id RIGHT JOIN good_t AS c ON ju.id = c.id WHERE good_t.id = 1",
+            "StreamingSeqScan on good_t INNER JOIN PkPoint on ju RIGHT JOIN StreamingSeqScan on good_t AS c",
+        ),
+        (
+            "WITH ju AS (SELECT 1 AS id) SELECT * FROM good_t JOIN ju ON good_t.id = ju.id",
+            "INNER JOIN CTE on ju",
+        ),
+        (
+            "SELECT * FROM good_t JOIN pg_class ON good_t.id = pg_class.oid",
+            "INNER JOIN Virtual on pg_class",
+        ),
+    ] {
+        let esql = format!("EXPLAIN {sql}");
+        let res = e.execute_statement(&s, &esql, &[]).await.unwrap();
+        let RdbValue::Text(plan) = &res.rows[0].values[0] else {
+            panic!()
+        };
+        assert!(plan.contains(want), "EXPLAIN {sql}: {plan}");
+    }
+    assert_eq!(
+        (e.current_commit_seq(), fix.sqs.messages().len()),
+        (seq0, sqs0)
+    );
+    assert_eq!(
+        e.execute_statement(&s, "SELECT id FROM good_t", &[])
+            .await
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]

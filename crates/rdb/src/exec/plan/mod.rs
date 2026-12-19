@@ -17,7 +17,7 @@ pub(crate) use scan::{ParentKeyLookup, fk_ref_reservation_key, is_pk_or_unique_i
 use crate::{
     catalog::{IndexMeta, IndexMethod, TableMeta},
     expr::resolve_column_index,
-    sql::ast::{BinaryOp, Expr, OrderByItem, SelectItem},
+    sql::ast::{BinaryOp, Expr, JoinKind, OrderByItem, SelectItem},
     storage::keys::{encode_order_key, index_prefix, table_row_prefix},
 };
 use analyze::{
@@ -124,6 +124,17 @@ pub(crate) struct JoinLookupPlan {
     pub(crate) index: Option<(u32, bool)>,
     pub(crate) lhs_col_indices: Vec<usize>,
     pub(crate) rhs_col_types: Vec<RdbColumnType>,
+}
+
+impl JoinLookupPlan {
+    pub(crate) fn describe(&self) -> String {
+        match self.index {
+            None => "PkPoint".into(),
+            Some((index_oid, unique)) => {
+                format!("BTreeIndexPoint(oid={index_oid}, unique={unique})")
+            }
+        }
+    }
 }
 
 /// Select the lowest-cost [`RdbAccessPlan`] for `req`.
@@ -315,8 +326,9 @@ pub(crate) fn plan_materialized_equijoin(
     (!pairs.is_empty()).then_some(pairs)
 }
 
-/// Plan an indexed equijoin lookup on `rhs_tbl` for `lhs JOIN rhs ON <on_expr>`.
+/// Plan an indexed equijoin lookup on `rhs_tbl` for `lhs <kind> JOIN rhs ON <on_expr>`.
 pub(crate) fn plan_join_lookup(
+    kind: JoinKind,
     lhs_columns: &[(Option<String>, String)],
     lhs_col_types: &[RdbColumnType],
     rhs_tbl: &TableMeta,
@@ -324,6 +336,9 @@ pub(crate) fn plan_join_lookup(
     rhs_indexes: &[IndexMeta],
     on_expr: Option<&Expr>,
 ) -> Option<JoinLookupPlan> {
+    if !matches!(kind, JoinKind::Inner | JoinKind::Left) {
+        return None;
+    }
     let mut conjuncts = Vec::new();
     flatten_and(on_expr?, &mut conjuncts);
 
@@ -452,6 +467,7 @@ mod tests {
             let lhs_types = vec![RdbColumnType::Int4; lhs.len()];
             let on = parse_expr_str(on_sql).expect("valid ON expression");
             let plan = plan_join_lookup(
+                JoinKind::Inner,
                 lhs,
                 &lhs_types,
                 &tbl,
@@ -568,6 +584,7 @@ mod tests {
             ] {
                 let on = parse_expr_str(on_sql).expect("valid ON expression");
                 let got = plan_kind(plan_join_lookup(
+                    JoinKind::Inner,
                     &lhs_cols,
                     lty_slice,
                     &tbl,
@@ -602,6 +619,7 @@ mod tests {
         let on_unsafe_pk = parse_expr_str("l.n = r.id AND l.t = r.tag").expect("valid ON");
         assert_eq!(
             plan_kind(plan_join_lookup(
+                JoinKind::Inner,
                 &mix_cols,
                 &mix_types,
                 &comp_tbl,
@@ -613,6 +631,7 @@ mod tests {
         );
         assert_eq!(
             plan_kind(plan_join_lookup(
+                JoinKind::Inner,
                 &mix_cols,
                 &mix_types,
                 &comp_tbl,
@@ -626,6 +645,7 @@ mod tests {
             parse_expr_str("l.n = r.id AND l.i = r.id AND l.t = r.tag").expect("valid ON");
         assert_eq!(
             plan_kind(plan_join_lookup(
+                JoinKind::Inner,
                 &mix_cols,
                 &mix_types,
                 &comp_tbl,
