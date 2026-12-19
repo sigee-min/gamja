@@ -6,7 +6,7 @@ use contracts::block::{
 #[allow(clippy::disallowed_types)]
 // Deliberate fail-closed panic fence for block relocation state.
 use std::sync::{
-    Mutex, TryLockError,
+    Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -45,21 +45,6 @@ impl RelocationAdmin {
 
     pub fn begin_drain(&self) {
         self.draining.store(true, Ordering::Release);
-    }
-
-    /// Clear the prepared snapshot only when the current administration call has exited.
-    /// The caller closes admission with begin_drain before polling.
-    pub fn try_quiesce(&self) -> Result<bool> {
-        match self.active.try_lock() {
-            Ok(mut active) => {
-                *active = None;
-                Ok(true)
-            }
-            Err(TryLockError::WouldBlock) => Ok(false),
-            Err(TryLockError::Poisoned(_)) => Err(Error::Corruption(
-                "Block relocation state is poisoned".into(),
-            )),
-        }
     }
 
     fn advance(

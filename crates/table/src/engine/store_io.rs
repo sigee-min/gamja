@@ -14,7 +14,7 @@ use contracts::{slab::SlabPort, table::TableId};
 use model::Result;
 use std::ops::ControlFlow;
 use vector::spfresh::{CentroidDirectory, NlistTarget, PostingList, PostingListId};
-use volume::{PageCursorIter, Snapshot, Transaction, tree::MAX_SCAN};
+use volume::{PageCursorIter, Snapshot, tree::MAX_SCAN};
 
 /// Parameters for a bounded `volume::Snapshot` range scan over `[start_inclusive, end_exclusive)`.
 pub struct SnapshotRangeScan<'a> {
@@ -212,58 +212,6 @@ pub fn scan_snapshot_prefix(
         forward,
         visit,
     )
-}
-
-/// Scans all `(key, value)` pairs strictly matching `prefix` inside an active `volume::Transaction`.
-pub fn scan_tx_prefix(
-    tx: &mut Transaction<'_>,
-    prefix: &[u8],
-    mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
-) -> Result<()> {
-    let end = keys::prefix_end(prefix);
-    if let Some(val) = tx.get(prefix)?
-        && !visit(prefix, &val)?
-    {
-        return Ok(());
-    }
-    let mut cursor_buf = Vec::new();
-    let mut use_owned_cursor = false;
-    loop {
-        let cursor = if use_owned_cursor {
-            cursor_buf.as_slice()
-        } else {
-            prefix
-        };
-        let page = tx.scan(Some(cursor), MAX_SCAN)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        let mut stop = false;
-        for (k, v) in &page.entries {
-            if let Some(end_bound) = end.as_deref()
-                && k.as_slice() >= end_bound
-            {
-                stop = true;
-                break;
-            }
-            if !visit(k, v)? {
-                stop = true;
-                break;
-            }
-        }
-        if stop {
-            break;
-        }
-        match page.next_cursor.as_deref() {
-            Some(next) => {
-                cursor_buf.clear();
-                cursor_buf.extend_from_slice(next);
-                use_owned_cursor = true;
-            }
-            None => break,
-        }
-    }
-    Ok(())
 }
 
 fn opt_stored_bytes(raw: Option<&[u8]>) -> Result<u64> {

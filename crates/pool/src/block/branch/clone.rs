@@ -302,20 +302,6 @@ impl BlockBranchVolume {
         Ok(())
     }
 
-    /// Count modified sector overlay entries in this COW block branch (`O(|modified_sectors|)`).
-    pub fn modified_sector_count(&self) -> Result<usize> {
-        let scope = Scope::new(self.shard, self.volume)?;
-        let snap = self.branch_store.store().snapshot()?;
-        let mut prefix = branch::keys::branch_overlay_prefix(&self.branch_id);
-        prefix.extend_from_slice(scope.key());
-        let mut count = 0usize;
-        crate::scan_prefix_paged(&snap, &prefix).visit(|_, _| {
-            count = count.saturating_add(1);
-            Ok(())
-        })?;
-        Ok(count)
-    }
-
     /// Delete this COW block branch and release its GC pins and modified sector overlays.
     pub fn delete(&self) -> Result<()> {
         let req = DeleteBranchReq {

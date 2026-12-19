@@ -137,13 +137,6 @@ pub fn encode_mv_doc_tokens<T: AsRef<[f32]>>(tokens: &[T], expected_dim: usize) 
     Ok(out)
 }
 
-/// Encodes a contiguous [`FlatMultiVec`] token matrix for `\x82tbl/<table_id_be>/mv/` storage.
-pub fn encode_mv_doc_flat(tokens: &FlatMultiVec) -> Result<Vec<u8>> {
-    let mut out = init_mv_doc_buf(tokens.num_tokens(), tokens.dim())?;
-    push_checked_f32s(&mut out, tokens.as_slice())?;
-    Ok(out)
-}
-
 /// Decodes a document's multi-vector token matrix from `\x82tbl/<table_id_be>/mv/` into a single contiguous [`FlatMultiVec`].
 pub fn decode_mv_doc_tokens(bytes: &[u8]) -> Result<FlatMultiVec> {
     if bytes.len() < 12 || &bytes[..6] != MV_DOC_MAGIC {

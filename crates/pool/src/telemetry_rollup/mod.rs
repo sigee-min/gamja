@@ -11,7 +11,7 @@ pub use types::{
     DownsampleReport, FlushReport, OPS_KEY_PREFIX, ROLLUP_1H_BUCKET_MS, ROLLUP_1H_PREFIX,
     ROLLUP_1H_TTL_SECS, ROLLUP_1M_BUCKET_MS, ROLLUP_1M_PREFIX, ROLLUP_1M_TTL_SECS,
     ROLLUP_5M_BUCKET_MS, ROLLUP_5M_PREFIX, ROLLUP_5M_TTL_SECS, RollupBucket, RollupResolution,
-    TelemetrySample, decode_rollup_key, encode_rollup_key,
+    TelemetrySample, encode_rollup_key,
 };
 
 use crate::telemetry_ring::TelemetryRingBuffer;

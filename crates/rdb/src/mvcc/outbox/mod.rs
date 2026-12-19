@@ -123,19 +123,6 @@ pub fn decode_outbox_record(bytes: &[u8]) -> Result<RdbOutboxMessage> {
     })
 }
 
-/// List all persisted undelivered (pending or claimed) outbox records in `store` in commit order.
-pub fn list_persisted_outbox(store: &Store) -> Result<Vec<(Vec<u8>, RdbOutboxMessage)>> {
-    let snap = store.snapshot()?;
-    let mut out = Vec::new();
-    snap.scan_prefix_iter(RDB_OUTBOX_PREFIX, volume::SCAN_PAGE)
-        .visit(|key, raw| {
-            let msg = decode_outbox_record(raw)?;
-            out.push((key.to_vec(), msg));
-            Ok(())
-        })?;
-    Ok(out)
-}
-
 /// Validate an SQS queue destination (`https://...` URL or canonical `arn:{aws,gamja}:sqs:...`)
 /// before staging a transactional outbox message.
 pub fn validate_outbox_destination(queue_url_or_arn: &str) -> RdbResult<()> {

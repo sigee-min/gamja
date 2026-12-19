@@ -6,31 +6,10 @@ use super::{
     eval::{SetPair, apply_projection, apply_projection_refs, resolve_path},
 };
 use contracts::table::{
-    AttributeValue, Item, KeySchema, MAX_ITEM_BYTES, ReturnValues, TableKey,
-    validate_item_with_limit,
+    AttributeValue, Item, KeySchema, ReturnValues, TableKey, validate_item_with_limit,
 };
 use model::{Error, Result};
 use std::{borrow::Cow, collections::BTreeMap};
-
-/// Applies a compiled `UpdatePlan` atomically against `current`, enforcing the default 400 KiB limit.
-pub fn apply_update(
-    plan: &UpdatePlan,
-    current: Option<&Item>,
-    key: &TableKey,
-    key_schema: &KeySchema,
-    values: &BTreeMap<String, AttributeValue>,
-    return_values: ReturnValues,
-) -> Result<(Item, Option<Item>)> {
-    apply_update_with_limit(
-        plan,
-        current,
-        key,
-        key_schema,
-        values,
-        return_values,
-        MAX_ITEM_BYTES,
-    )
-}
 
 /// Applies a compiled `UpdatePlan` atomically against `current` enforcing `max_item_bytes`.
 pub fn apply_update_with_limit(

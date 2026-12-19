@@ -22,7 +22,7 @@ pub use crate::telemetry_rollup::{
     DownsampleReport, FlushReport, OPS_KEY_PREFIX, ROLLUP_1H_BUCKET_MS, ROLLUP_1H_PREFIX,
     ROLLUP_1H_TTL_SECS, ROLLUP_1M_BUCKET_MS, ROLLUP_1M_PREFIX, ROLLUP_1M_TTL_SECS,
     ROLLUP_5M_BUCKET_MS, ROLLUP_5M_PREFIX, ROLLUP_5M_TTL_SECS, RollupBucket, RollupResolution,
-    TelemetryRollupStore, TelemetrySample, decode_rollup_key, encode_rollup_key,
+    TelemetryRollupStore, TelemetrySample, encode_rollup_key,
 };
 
 /// Fixed maximum size ceiling for `telemetry.ring` (32 MiB).
@@ -251,11 +251,6 @@ impl TelemetryRingBuffer {
             return Ok(None);
         };
         append_locked(&mut state, self.data_capacity, timestamp_ms, payload).map(Some)
-    }
-
-    /// Read up to `max_records` newest valid records in chronological `seq` order.
-    pub fn read_recent(&self, max_records: usize) -> Result<Vec<RingRecord>> {
-        self.read_filtered(None, max_records)
     }
 
     /// Read up to `max_records` valid records with `seq > after_seq` in `seq` order.

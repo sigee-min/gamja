@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::pattern_bytes;
+use crate::{Pool, test_support::pattern_bytes};
 use contracts::agent::OnlineGcRequest;
 use model::{DatasetId, ObjectCondition};
 use std::io::Cursor;

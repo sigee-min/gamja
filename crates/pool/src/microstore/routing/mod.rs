@@ -373,11 +373,6 @@ impl MicroStoreRouter {
             .map(move |i| Arc::clone(&topology.shards[topology.by_id[i]])))
     }
 
-    /// Total number of durable dataset and key route pins currently active in the router.
-    pub fn pinned_route_count(&self) -> usize {
-        self.topology.load().total_pins()
-    }
-
     /// Resolve and durably pin `id` to its assigned healthy [`MicroStoreShard`] for write paths.
     ///
     /// Fast path is wait-free (`ArcSwap` load + `HashMap` lookup, zero locks, zero disk I/O) once

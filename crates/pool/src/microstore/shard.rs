@@ -226,26 +226,6 @@ impl MicroStoreShard {
         crate::IlmEvaluator::evaluate_for_store(&self.store, rules, objects, now_ms)
     }
 
-    /// Check quota admission against this shard's backing store state.
-    pub fn admit_quota_write(
-        &self,
-        enforcer: &crate::QuotaEnforcer,
-        scope: &crate::QuotaScope,
-        add_logical_bytes: u64,
-        add_physical_bytes: u64,
-        io_bytes: u64,
-        now_ms: u64,
-    ) -> Result<crate::QuotaAdmission> {
-        enforcer.admit_write_for_store(
-            &self.store,
-            scope,
-            add_logical_bytes,
-            add_physical_bytes,
-            io_bytes,
-            now_ms,
-        )
-    }
-
     /// Return the exact durable logical byte usage for `dataset` on this shard (persisted
     /// counter plus any uncheckpointed approval-journal entries at the same snapshot).
     pub fn durable_dataset_bytes(&self, dataset: model::DatasetId) -> Result<Option<u64>> {

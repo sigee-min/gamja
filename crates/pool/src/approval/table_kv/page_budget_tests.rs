@@ -71,15 +71,9 @@ fn submit(rt: &Runtime, table: u64, body: Bytes) -> Result<Completion> {
     submit_op(rt, table, body, None)
 }
 
-#[allow(dead_code)]
-enum Gate {
-    FirstAppend(AtomicBool),
-    ReadFence(Arc<AtomicBool>),
-}
-
 struct GatedPeer {
     inner: Arc<ReplicaApplier>,
-    gate: Gate,
+    first_append: AtomicBool,
     entered: mpsc::Sender<mpsc::Sender<()>>,
 }
 
@@ -102,15 +96,12 @@ impl QuorumReplica for GatedPeer {
         self.inner.replica_id()
     }
     fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
-        if matches!(&self.gate, Gate::FirstAppend(armed) if armed.swap(false, Ordering::AcqRel)) {
+        if self.first_append.swap(false, Ordering::AcqRel) {
             self.pause(batch.entries.last().unwrap().order);
         }
         self.inner.replicate_batch(batch)
     }
     fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
-        if matches!(&self.gate, Gate::ReadFence(armed) if armed.load(Ordering::Acquire)) {
-            self.pause(request.read_order);
-        }
         self.inner.read_fence(request)
     }
     fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
@@ -314,7 +305,7 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
             if inner.replica_id() == rep_id(2) {
                 Arc::new(GatedPeer {
                     inner,
-                    gate: Gate::FirstAppend(AtomicBool::new(true)),
+                    first_append: AtomicBool::new(true),
                     entered: entered.clone(),
                 })
             } else {

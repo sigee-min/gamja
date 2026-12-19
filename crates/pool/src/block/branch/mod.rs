@@ -26,7 +26,7 @@ fn volume_info_from_state(shard: ShardId, volume: VolumeId, state: State) -> Blo
         shard,
         owner_epoch: state.owner_epoch,
         capacity_bytes: state.bytes,
-        status: state.status.to_contract(),
+        status: state.status,
         attachment_generation: state.attachment.generation,
     }
 }

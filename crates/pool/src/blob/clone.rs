@@ -10,7 +10,7 @@ use super::{
 };
 use contracts::slab::ExtentPtr;
 use model::{ChunkId, Error, PreparedReceipt, Result, cdc::Sketch};
-use volume::{Transaction, budget::MemoryLease};
+use volume::budget::MemoryLease;
 
 const COMPOSE_SCRATCH_BYTES: usize = 4096;
 
@@ -98,14 +98,6 @@ enum ClonePlan {
 }
 
 impl NativeBlob {
-    pub fn clone_receipt_in(
-        &self,
-        tx: &mut Transaction<'_>,
-        source: &PreparedReceipt,
-    ) -> Result<PreparedReceipt> {
-        self.clone_receipt_kv(tx, source)
-    }
-
     pub fn clone_receipt_kv(
         &self,
         tx: &mut dyn volume::kv::RawKv,

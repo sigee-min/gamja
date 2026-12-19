@@ -8,7 +8,6 @@ use contracts::auto_rag::AutoRagPolicy;
 use markdown::segment_text;
 use model::{Error, Result};
 use split::{TokenUnit, flush_unit_window, retain_overlap_units, token_units};
-use std::io::{self, Read};
 
 /// Detected document format guiding logical boundary splitting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,37 +112,6 @@ pub fn is_likely_binary(bytes: &[u8]) -> bool {
         return true;
     }
     std::str::from_utf8(bytes).is_err()
-}
-
-/// Stream from `reader` under `policy.max_object_bytes` cap and chunk into UTF-8 [`TextChunk`]s.
-pub fn stream_chunk_reader(
-    reader: &mut dyn Read,
-    content_type: Option<&str>,
-    object_key: &str,
-    policy: &AutoRagPolicy,
-) -> Result<Vec<TextChunk>> {
-    policy.validate()?;
-    let cap = usize::try_from(policy.max_object_bytes).map_err(|_| {
-        Error::InvalidArgument("max_object_bytes exceeds addressable memory".into())
-    })?;
-    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
-    let mut scratch = [0u8; 8192];
-    loop {
-        match reader.read(&mut scratch) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len().saturating_add(n) > cap {
-                    return Err(Error::InvalidArgument(
-                        "object payload exceeds policy max_object_bytes".into(),
-                    ));
-                }
-                buf.extend_from_slice(&scratch[..n]);
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(Error::Io(err)),
-        }
-    }
-    chunk_bytes(&buf, content_type, object_key, policy)
 }
 
 /// Validate `max_object_bytes`, skip binary/empty payloads safely, and chunk UTF-8 text.

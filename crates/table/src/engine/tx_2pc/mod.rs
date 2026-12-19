@@ -33,9 +33,6 @@ use std::{collections::BTreeSet, sync::Arc};
 /// Default 2PC prepared-item lock lease TTL (30 seconds).
 pub const DEFAULT_2PC_LOCK_TTL_MS: u64 = 30_000;
 
-/// Maximum configurable 2PC prepared-item lock lease TTL (5 minutes).
-pub const MAX_2PC_LOCK_TTL_MS: u64 = 300_000;
-
 /// A point helper can race another writer while consulting the authority.
 /// Recheck the exact lock inside the apply transaction before reading Slab.
 #[derive(Clone, Copy)]

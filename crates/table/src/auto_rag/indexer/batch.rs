@@ -10,53 +10,13 @@ use contracts::{
     auto_rag::{AutoRagPolicy, DocChunkIndexRecord},
     table::{
         AttributeValue, BatchWriteOp, Item, KeyCondition, KeyScalar, MAX_QUERY_LIMIT, QueryReq,
-        TableKey, TableName, TableSchema,
+        TableKey, TableSchema,
     },
 };
 use model::{Error, Result};
 use std::{collections::BTreeMap, rc::Rc};
 
 impl AutoRagIndexer<'_> {
-    /// Atomically delete ALL derived chunk items for `(bucket, object_key)` from `target_table`.
-    pub fn delete_object_chunks(
-        &self,
-        policy: &AutoRagPolicy,
-        bucket: &str,
-        object_key: &str,
-        prev_record: Option<&DocChunkIndexRecord>,
-    ) -> Result<u64> {
-        use crate::auto_rag::publication::{Admission, Completion, Plan, Publication};
-        let owner = self.target.publication_owner()?;
-        let schema = self
-            .target
-            .get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
-        let publication = Publication {
-            owner,
-            target: self.target,
-            schema: &schema,
-            policy,
-            bucket,
-            key: object_key,
-            admission: Admission::Standalone,
-            completion: Completion::Normal,
-        };
-        let seen = publication.observe()?;
-        let ops = self.plan_delete(&schema, policy, bucket, object_key, prev_record)?;
-        let count = ops.len() as u64;
-        let intent = publication.publish(
-            seen,
-            Plan {
-                ops,
-                record: None,
-                indexed: 0,
-                skipped: 0,
-                timestamp: model::time::now_ms(),
-            },
-        )?;
-        intent.finish(owner)?;
-        Ok(count)
-    }
-
     pub(crate) fn plan_delete(
         &self,
         schema: &TableSchema,

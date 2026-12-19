@@ -66,22 +66,6 @@ impl MicroStoreRouter {
         Ok(())
     }
 
-    /// Atomically install/hot-swap `coord` across all shards (`0..K-1`), returning Shard `0`'s
-    /// previous coordinator if any.
-    pub fn replace_quorum_all(
-        &self,
-        coord: &Arc<replication::QuorumCoordinator>,
-    ) -> Result<Option<Arc<replication::QuorumCoordinator>>> {
-        let mut prev_primary = None;
-        for shard in &self.topology.load().shards {
-            let old = shard.owner.runtime().replace_quorum(Arc::clone(coord))?;
-            if shard.shard_id == 0 {
-                prev_primary = old;
-            }
-        }
-        Ok(prev_primary)
-    }
-
     /// Demote all shards (`0..K-1`) to Tier-1 Follower mode, returning every previously attached
     /// shard coordinator (`shard_id`, `QuorumCoordinator`) for retirement.
     pub fn demote_all_shards_to_follower(&self) -> Vec<(u32, Arc<replication::QuorumCoordinator>)> {

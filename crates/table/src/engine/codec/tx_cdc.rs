@@ -10,10 +10,9 @@ use crate::{
 use contracts::slab::SlabPort;
 use contracts::table::decision::{DecisionId, Participant};
 use contracts::table::{
-    AttributeValue, CdcEventKind, Item, KeyScalar, MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES,
-    PartitionId, TableId, TableKey, TableStreamRecord, TransactId, TransactWriteAction,
-    decode_transact_action_with_limit, encode_item_into_with_limit,
-    encode_transact_action_into_with_limit,
+    CdcEventKind, Item, MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES, PartitionId, TableId, TableKey,
+    TableStreamRecord, TransactId, TransactWriteAction, decode_transact_action_with_limit,
+    encode_item_into_with_limit, encode_transact_action_into_with_limit,
 };
 use model::{
     Error, Result,
@@ -343,11 +342,6 @@ impl CdcRecordRef<'_> {
     }
 }
 
-/// Serializes a `TableStreamRecord` for `/cdc/<seq>` B+Tree storage, spilling `>= 4 KiB` to `SlabPort`.
-pub fn encode_cdc_for_write_tx(tx: &mut TableWriteTx, rec: &TableStreamRecord) -> Result<Vec<u8>> {
-    encode_cdc_for_write_tx_with_limit(tx, rec, MAX_ITEM_BYTES)
-}
-
 /// Serializes a `TableStreamRecord` for `/cdc/<seq>` B+Tree storage enforcing `max_item_bytes`.
 pub fn encode_cdc_for_write_tx_with_limit(
     tx: &mut TableWriteTx,
@@ -355,15 +349,6 @@ pub fn encode_cdc_for_write_tx_with_limit(
     max_item_bytes: usize,
 ) -> Result<Vec<u8>> {
     CdcRecordRef::from(rec).encode_for_write_tx(tx, max_item_bytes)
-}
-
-/// Reads and decodes a stored `/cdc/<seq>` record from a `volume::Snapshot` + `SlabPort`.
-pub fn decode_cdc_from_snapshot(
-    snap: &Snapshot,
-    slab: &dyn SlabPort,
-    raw: &[u8],
-) -> Result<TableStreamRecord> {
-    decode_cdc_from_snapshot_with_limit(snap, slab, raw, MAX_ITEM_BYTES)
 }
 
 /// Reads and decodes a stored `/cdc/<seq>` record enforcing `max_item_bytes`.
@@ -374,13 +359,6 @@ pub fn decode_cdc_from_snapshot_with_limit(
     max_item_bytes: usize,
 ) -> Result<TableStreamRecord> {
     decode_cdc_record_with_limit(&decode_tagged_or_slab(slab, raw)?, max_item_bytes)
-}
-
-/// Binary-encodes a `TableStreamRecord` for `/cdc/<seq>` outbox storage (`GJCD01`).
-pub fn encode_cdc_record(rec: &TableStreamRecord) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(128);
-    encode_cdc_record_into_with_limit(rec.into(), MAX_ITEM_BYTES, &mut out)?;
-    Ok(out)
 }
 
 fn encode_cdc_record_into_with_limit(
@@ -417,11 +395,6 @@ fn encode_cdc_record_into_with_limit(
     write_opt_item(out, rec.old_image, max_item_bytes)?;
     write_opt_item(out, rec.new_image, max_item_bytes)?;
     Ok(())
-}
-
-/// Decodes a binary `TableStreamRecord` from `/cdc/<seq>`.
-pub fn decode_cdc_record(bytes: &[u8]) -> Result<TableStreamRecord> {
-    decode_cdc_record_with_limit(bytes, MAX_ITEM_BYTES)
 }
 
 /// Decodes a binary `TableStreamRecord` enforcing `max_item_bytes`.
@@ -529,12 +502,4 @@ pub fn parse_pk_ord_from_row_key(table_id: TableId, raw: &[u8]) -> Result<&[u8]>
     let (_, after_pk) = keys::decode_order_key(rest)?;
     let pk_len = rest.len() - after_pk.len();
     Ok(&rest[..pk_len])
-}
-
-/// Encodes `KeyScalar` directly from `AttributeValue` matching `AttributeType`.
-pub fn key_scalar_from_attr(
-    val: &AttributeValue,
-    expected: contracts::table::AttributeType,
-) -> Result<KeyScalar> {
-    val.as_key_scalar(expected)
 }

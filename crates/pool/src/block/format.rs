@@ -55,27 +55,7 @@ impl Scope {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub(super) enum Status {
-    Detached = 0,
-    Attached = 1,
-    Retired = 2,
-    MovingOut = 3,
-    Staging = 4,
-}
-
-impl Status {
-    pub(super) const fn to_contract(self) -> contracts::block::BlockVolumeStatus {
-        match self {
-            Self::Detached => contracts::block::BlockVolumeStatus::Detached,
-            Self::Attached => contracts::block::BlockVolumeStatus::Attached,
-            Self::Retired => contracts::block::BlockVolumeStatus::Retired,
-            Self::MovingOut => contracts::block::BlockVolumeStatus::MovingOut,
-            Self::Staging => contracts::block::BlockVolumeStatus::Staging,
-        }
-    }
-}
+pub(super) use contracts::block::BlockVolumeStatus as Status;
 
 #[derive(Clone, Copy)]
 pub(super) struct State {
@@ -104,7 +84,13 @@ impl State {
         value[8..16].copy_from_slice(&self.bytes.to_be_bytes());
         value[16..24].copy_from_slice(&self.attachment.generation.to_be_bytes());
         value[24..40].copy_from_slice(&self.attachment.writer);
-        value[40] = self.status as u8;
+        value[40] = match self.status {
+            Status::Detached => 0,
+            Status::Attached => 1,
+            Status::Retired => 2,
+            Status::MovingOut => 3,
+            Status::Staging => 4,
+        };
         value
     }
 

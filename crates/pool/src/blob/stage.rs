@@ -10,7 +10,7 @@ use contracts::{
 };
 use model::{ChunkId, DatasetId, Error, OperationDecision, OperationId, PreparedReceipt, Result};
 use std::io::{Read, Write};
-use volume::{Snapshot, Transaction};
+use volume::Snapshot;
 
 /// Upper bound on manifest blocks one aborted-cleanup transaction may delete.
 pub(super) const MAX_CLEANUP_BLOCKS: usize = 16;
@@ -521,21 +521,4 @@ fn validate_commit_stage(stage: &Stage, receipt: &PreparedReceipt) -> Result<()>
         return Err(Error::Conflict("native committed receipt differs".into()));
     }
     Ok(())
-}
-
-impl NativeBlob {
-    pub(crate) fn commit_receipt_in(
-        tx: &mut Transaction<'_>,
-        receipt: &PreparedReceipt,
-    ) -> Result<()> {
-        let dataset = receipt.dataset_id;
-        let operation = receipt.operation_id;
-        let mut stage = transaction_stage(tx, dataset, operation)?.ok_or(Error::NotFound)?;
-        validate_commit_stage(&stage, receipt)?;
-        if stage.kind != StageKind::Committed {
-            stage.kind = StageKind::Committed;
-            tx.put(&keys::stage(dataset, operation), &stage.encode())?;
-        }
-        Ok(())
-    }
 }

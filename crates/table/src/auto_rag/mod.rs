@@ -18,7 +18,6 @@ mod worker_gen;
 
 pub use chunker::{
     ContentFormat, TextChunk, approx_token_count, chunk_bytes, chunk_text, is_likely_binary,
-    stream_chunk_reader,
 };
 pub use diff::{
     SourceChunk, SourceChunkDiff, blake3_hex, diff_source_chunks, from_exact_source_chunks,

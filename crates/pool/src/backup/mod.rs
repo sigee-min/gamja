@@ -12,8 +12,7 @@ pub use verify::RestoredObjectStream;
 pub use worm::{
     DEFAULT_WORM_FALLBACK_CAPTURE_BYTES, RestoredWormSnapshot, SealWormSnapshotReq,
     WORM_PIN_PREFIX, WORM_RCPT_PREFIX, WormCaptureBudget, WormLockStore, WormObjectInput,
-    WormRetentionFence, is_branch_worm_locked, max_worm_pin_generation, visit_worm_live_receipts,
-    worm_pin_count,
+    WormRetentionFence, max_worm_pin_generation, visit_worm_live_receipts,
 };
 
 use model::{

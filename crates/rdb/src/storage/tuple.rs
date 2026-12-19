@@ -184,11 +184,6 @@ pub fn collect_toast_ptrs_raw(bytes: &[u8]) -> Result<Vec<ExtentPtr>> {
     read_toast_table(&mut r)
 }
 
-/// Extract all `SlabFabric` TOAST [`ExtentPtr`]s referenced by an encoded `GJRDT1` tuple.
-pub fn collect_toast_ptrs(bytes: &[u8], _col_types: &[RdbColumnType]) -> Result<Vec<ExtentPtr>> {
-    collect_toast_ptrs_raw(bytes)
-}
-
 fn write_toast_table(w: &mut BinaryWriter, toast_ptrs: &[ExtentPtr]) -> Result<()> {
     w.write_u16_be(toast_ptrs.len() as u16);
     for ptr in toast_ptrs {

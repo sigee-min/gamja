@@ -4,13 +4,12 @@ pub mod online;
 pub use online::{AdaptiveThresholdTier, OnlineGcConfig, OnlineGcEngine, OnlineGcSnapshot};
 pub use trace::{
     BlockExtentRootVisitor, BranchExtentRootVisitor, FilesExtentRootVisitor,
-    ObjectsExtentRootVisitor, WormExtentRootVisitor, default_pool_extent_visitors,
-    trace_snapshot_extent_roots,
+    ObjectsExtentRootVisitor, WormExtentRootVisitor, trace_snapshot_extent_roots,
 };
 pub(crate) use volume::drain_slab_release_intents;
 mod trace;
 
-use crate::{Pool, blob::gc as native};
+use crate::blob::gc as native;
 use model::{Error, Result};
 use volume::{PAGE_BYTES, Snapshot};
 
@@ -105,14 +104,6 @@ pub(super) fn resolve_live_root_stage(
         return Ok(None);
     }
     Ok(Some((dataset, id, stage)))
-}
-
-/// Allocation-free conservative sweep for low-space recovery. Keeps every currently indexed
-/// payload and current raw KV root; it only reclaims obsolete COW/unindexed physical extents.
-pub fn sweep_indexed(pool: &Pool) -> Result<volume::device::CollectionStats> {
-    pool.raw_store().collect_segments(|source, emit| {
-        visit_group_payloads_checked(source, source.root(), &|| Ok(()), emit)
-    })
 }
 
 pub fn try_sweep_indexed(

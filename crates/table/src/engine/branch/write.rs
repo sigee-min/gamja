@@ -111,32 +111,6 @@ struct BranchItemWrite<'a> {
 }
 
 impl TableEngine {
-    /// Record an explicit `as_of` millisecond timestamp pointing to the current `store.generation()`.
-    pub fn record_branch_timestamp(&self, timestamp_ms: u64) -> Result<u64> {
-        let ctx = WriteContext {
-            table_id: TableId(0),
-            kind: WriteOpKind::BranchTimestamp,
-        };
-        self.bridge.before_write(&ctx)?;
-        let gen_num = self.execute_write_tx(TableId(0), &ctx, |tx| {
-            let snap = tx
-                .snapshot_ref()
-                .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
-            let gen_num = branch::view::effective_latest_gen(snap)?;
-            let stamp_marker = branch::should_stamp_ready_marker(snap)?;
-            tx.put_branch_kv(
-                &branch_ts_key(timestamp_ms, gen_num),
-                &gen_num.to_be_bytes(),
-            )?;
-            if stamp_marker {
-                tx.put_branch_kv(HIST_GEN_MARKER, &HIST_GEN_MARKER_VALUE)?;
-            }
-            Ok(gen_num)
-        })?;
-        self.bridge.after_commit(&ctx, self.store.generation()?)?;
-        Ok(gen_num)
-    }
-
     /// Enumerate main-trunk keys modified strictly after `base_generation` via `\x82branch_hgen/`.
     ///
     /// Fails closed with retryable [`branch::BranchHistoryIndexPending`] until the history index
@@ -166,16 +140,6 @@ impl TableEngine {
 
     fn prune_batch_limit(&self) -> usize {
         DEFAULT_PRUNE_BATCH.min((self.store.limits().write_limit().operations / 4).max(1))
-    }
-
-    pub fn prune_branch_history_through(&self, max_gen_inclusive: Option<u64>) -> Result<usize> {
-        branch::prune_history_through_with(
-            &self.store,
-            PruneOwner::Table,
-            max_gen_inclusive,
-            self.prune_batch_limit(),
-            |keys| self.commit_branch_prune_ops(keys),
-        )
     }
 
     pub fn prune_unpinned_branch_history(&self) -> Result<usize> {

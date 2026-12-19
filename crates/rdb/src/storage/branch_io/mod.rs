@@ -27,7 +27,7 @@ use contracts::{
     branch::BranchId,
     branch_cow::pins::{self, HistoryPinKind, HistoryPinScope},
     slab::SlabPort,
-    storage::{KvDurabilityPort, NoopKvDurabilityPort},
+    storage::KvDurabilityPort,
 };
 use model::{Error, Result, time::now_ms};
 use std::sync::Arc;
@@ -222,20 +222,6 @@ pub fn min_active_pin_generation(snap: &Snapshot) -> Result<Option<u64>> {
 }
 
 pub use volume::drain_slab_release_intents as drain_rdb_release_intents;
-
-/// Prune unreferenced `\x82branch_hi2/\x83rdb/*` pre-images whose `write_gen <= min_active_pin_gen`
-/// (or all RDB history entries when zero branch pins remain) and release their retained TOAST extents.
-///
-/// Serialize with other history pruning on the same store.
-pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<usize> {
-    let lock = store_commit_lock(store);
-    let guard = lock.lock();
-    let snap = store.snapshot()?;
-    let floor = min_active_pin_generation(&snap)?;
-    preflight::history(&snap, floor)?;
-    drop(snap);
-    prune_unpinned_rdb_history_durable(&guard, store, slab, &NoopKvDurabilityPort, floor)
-}
 
 /// The owner reserves live authority for one mutation at a time. Ordinary
 /// DDL uses the same page machinery without an external publication.
@@ -444,7 +430,7 @@ fn signed_reclaim_skips_empty_history_after_retained_key() -> Result<()> {
         None,
         &store,
         &MemSlab::default(),
-        &NoopKvDurabilityPort,
+        &crate::storage::NoopKvDurabilityPort,
         Some(1),
         &db_index_prefix(1),
         &mut ReclaimFence {

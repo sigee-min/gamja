@@ -155,32 +155,6 @@ impl BranchStore {
         Ok(Some(updated))
     }
 
-    /// Create a stack member branch fenced by `(stack_id, expected_epoch)` and pinned strictly
-    /// to the shard's immutable anchored `base_generation`.
-    ///
-    /// Fails closed with `Error::Conflict` if the shard anchor is missing, transitioned to
-    /// `Compensating`/`Deleting`, or owned by a different `lease_epoch`. Idempotent if the exact
-    /// member branch already exists at the anchored generation.
-    pub fn fenced_create_branch(
-        &self,
-        req: &CreateBranchReq,
-        stack_id: &str,
-        expected_epoch: u64,
-    ) -> Result<BranchRef> {
-        self.fenced_create_branch_for_dataset(req, stack_id, expected_epoch, None)
-    }
-
-    /// Create a member branch with a pin scoped to its dataset, when present.
-    pub fn fenced_create_branch_for_dataset(
-        &self,
-        req: &CreateBranchReq,
-        stack_id: &str,
-        expected_epoch: u64,
-        dataset: Option<DatasetId>,
-    ) -> Result<BranchRef> {
-        self.install_member(req, stack_id, expected_epoch, dataset, None, || Ok(()))
-    }
-
     /// A resumed saga must prove membership before using an old physical stamp.
     pub fn member_stamp(
         &self,

@@ -58,12 +58,6 @@ impl WormCaptureBudget {
         self.used_fallback_bytes
     }
 
-    /// Remaining fallback payload bytes available before hitting [`Self::max_fallback_bytes`].
-    pub fn remaining_fallback_bytes(&self) -> usize {
-        self.max_fallback_bytes
-            .saturating_sub(self.used_fallback_bytes)
-    }
-
     /// Total bytes currently leased across underlying `volume::Store` memory budgets.
     pub fn leased_bytes(&self) -> usize {
         self.leases.iter().map(MemoryLease::bytes).sum()

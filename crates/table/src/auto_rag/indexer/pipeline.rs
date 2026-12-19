@@ -14,7 +14,7 @@ use crate::auto_rag::{
 };
 use contracts::{
     auto_rag::{DerivationFingerprint, DocChunkIndexRecord},
-    table::{AttributeValue, BatchWriteOp, Item, TableId, TableName, TableSchema},
+    table::{AttributeValue, BatchWriteOp, Item, TableName, TableSchema},
 };
 use model::{Error, Result};
 use std::{
@@ -27,17 +27,6 @@ impl AutoRagIndexer<'_> {
     pub fn index_object(&self, req: IndexObjectRequest<'_>) -> Result<IndexedObjectOutcome> {
         let table_name = TableName::parse(&req.policy.target_table)?;
         let schema = self.target.get_table_schema_by_name(&table_name)?;
-        self.index_object_into_schema(req, &schema)
-    }
-
-    /// Incrementally chunk, diff, optionally embed, and upsert object chunks into an explicit
-    /// generation `target_table_id` (for staging generation `n+1` backfills).
-    pub fn index_object_into_table_id(
-        &self,
-        req: IndexObjectRequest<'_>,
-        target_table_id: TableId,
-    ) -> Result<IndexedObjectOutcome> {
-        let schema = self.target.get_table_schema_by_id(target_table_id)?;
         self.index_object_into_schema(req, &schema)
     }
 
