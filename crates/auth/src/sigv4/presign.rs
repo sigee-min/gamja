@@ -2,9 +2,11 @@
 
 use super::{
     SIGV4_ALGORITHM, SigV4Credentials, SigV4Error, SigV4ErrorKind, SigV4Request, UNSIGNED_PAYLOAD,
-    canonical::{CanonicalHeaders, CanonicalRequestPrefix, canonical_uri, parse_amz_date},
-    crypto::sha256_hex,
-    derive_signing_key,
+    canonical::{
+        CanonicalHeaders, CanonicalRequestPrefix, canonical_uri, decode_signature,
+        join_encoded_query, parse_amz_date, parse_signed_headers,
+    },
+    derive_signing_key, sha256_hex,
 };
 use contracts::headers::amz;
 use http::HeaderMap;
@@ -12,7 +14,6 @@ use model::{
     Error, Result,
     crypto::{ct_eq_32, hmac_sha256},
     encoding::{uri_encode, uri_encode_bytes},
-    hex::decode_array_exact,
 };
 use std::fmt;
 
@@ -91,7 +92,9 @@ pub fn presign_v4(request: SigV4PresignRequest<'_>) -> Result<String> {
             "SigV4 presign expires_secs must be within 1..=604800".into(),
         ));
     }
-    let short_date = validate_amz_date(request.amz_date)?;
+    model::time::parse_amz_date_utc(request.amz_date)
+        .map_err(|_| Error::InvalidArgument("invalid SigV4 amz_date".into()))?;
+    let short_date = &request.amz_date[..8];
     let (base_origin, base_prefix, default_host) = parse_endpoint(request.endpoint)?;
     let encoded_path = encode_raw_uri_path(&base_prefix, request.path);
     let (canonical_headers, signed_headers) =
@@ -200,12 +203,6 @@ fn validate_credentials(creds: &SigV4Credentials<'_>, session_token: Option<&str
     Ok(())
 }
 
-fn validate_amz_date(amz_date: &str) -> Result<&str> {
-    model::time::parse_amz_date_utc(amz_date)
-        .map_err(|_| Error::InvalidArgument("invalid SigV4 amz_date".into()))?;
-    Ok(&amz_date[..8])
-}
-
 fn parse_endpoint(endpoint: &str) -> Result<(String, String, String)> {
     let parsed = url::Url::parse(endpoint)
         .map_err(|_| Error::InvalidArgument("invalid SigV4 presign endpoint URL".into()))?;
@@ -268,19 +265,6 @@ fn build_presign_headers(
     let mut headers = CanonicalHeaders::from_pairs(extra_headers);
     headers.ensure_host(default_host);
     Ok(headers.render())
-}
-
-fn join_encoded_query(pairs: &[(String, String)]) -> String {
-    let mut out = String::new();
-    for (idx, (k, v)) in pairs.iter().enumerate() {
-        if idx > 0 {
-            out.push('&');
-        }
-        out.push_str(k);
-        out.push('=');
-        out.push_str(v);
-    }
-    out
 }
 
 /// Borrowed HTTP request inputs for query-string presigned SigV4 verification.
@@ -457,32 +441,17 @@ pub(super) fn parse_and_validate_presigned_at(
             "missing X-Amz-SignedHeaders",
         )
     })?;
-    let signed_headers: Vec<&str> = signed_headers_raw.split(';').collect();
-    if signed_headers.is_empty()
-        || signed_headers.iter().any(|h| h.is_empty())
-        || !signed_headers
-            .iter()
-            .any(|h| h.eq_ignore_ascii_case("host"))
-    {
-        return Err(SigV4Error::new(
-            SigV4ErrorKind::MalformedAuthorization,
-            "presigned X-Amz-SignedHeaders must be non-empty and include host",
-        ));
-    }
-
+    let signed_headers = parse_signed_headers(
+        &signed_headers_raw,
+        "presigned X-Amz-SignedHeaders must be non-empty and include host",
+    )?;
     let sig_raw = signature_hex.ok_or_else(|| {
         SigV4Error::new(
             SigV4ErrorKind::MalformedAuthorization,
             "missing X-Amz-Signature",
         )
     })?;
-    let signature = decode_array_exact::<32>(&sig_raw, "invalid presigned SigV4 hex signature")
-        .map_err(|_| {
-            SigV4Error::new(
-                SigV4ErrorKind::MalformedAuthorization,
-                "invalid presigned SigV4 hex signature",
-            )
-        })?;
+    let signature = decode_signature(&sig_raw, "invalid presigned SigV4 hex signature")?;
 
     let unsigned_query = join_encoded_query(&unsigned_query_pairs);
     let hashes: &[&str] = if request.allowed_payload_hashes.is_empty() {

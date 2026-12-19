@@ -1,7 +1,7 @@
 //! Resolve Auto-RAG secrets as the execution role without issuing STS credentials.
 
 use super::*;
-use crate::authz_bridge::RoleTrustCheck;
+use crate::{audit::AuditInput, authz_bridge::RoleTrustCheck};
 use auth::{
     VerificationFreshness,
     authz::{AuthzRequest, pure_eval::mint_principal},
@@ -89,7 +89,14 @@ impl SecretsManager {
             .get_role_by_arn(&request.role_arn)?
             .filter(|r| r.enabled && r.namespace == tenant && r.name == role_name)
             .ok_or(Error::Unauthorized)?;
-        let trust = service_identity(service_principal)?;
+        let trust = principal_spec(
+            PrincipalKind::Service,
+            format!("arn:gamja:service:::{service_principal}"),
+            "root",
+            service_principal,
+            None,
+            None,
+        )?;
         self.authz.check_role_trust(RoleTrustCheck {
             role: &role,
             trust_principal: &trust,
@@ -112,7 +119,14 @@ impl SecretsManager {
         {
             return Err(Error::Unauthorized);
         }
-        let principal = role_identity(tenant, &role_name, service_principal)?;
+        let principal = principal_spec(
+            PrincipalKind::RoleSession,
+            Arn::sts_assumed_role(tenant, &role_name, SESSION_NAME).to_gamja_arn(),
+            tenant,
+            SESSION_NAME,
+            Some(&role_name),
+            Some(service_principal),
+        )?;
         self.authz.check_sync_freshness()?;
         let mut req = AuthzRequest::new(sm_act::GET_SECRET_VALUE, &meta.arn);
         req.request_tags = &meta.tags;
@@ -136,41 +150,23 @@ impl SecretsManager {
     }
 }
 
-fn service_identity(service_principal: &str) -> Result<Principal> {
+fn principal_spec(
+    kind: PrincipalKind,
+    arn: String,
+    namespace: &str,
+    userid: &str,
+    role_name: Option<&str>,
+    issuer: Option<&str>,
+) -> Result<Principal> {
     mint_principal(AuthenticatedPrincipalSpec {
-        kind: PrincipalKind::Service,
-        arn: format!("arn:gamja:service:::{service_principal}"),
-        namespace: "root".to_owned(),
-        userid: service_principal.to_owned(),
-        role_name: None,
-        role_session_name: None,
+        kind,
+        arn,
+        namespace: namespace.to_owned(),
+        userid: userid.to_owned(),
+        role_name: role_name.map(str::to_owned),
+        role_session_name: role_name.map(|_| SESSION_NAME.to_owned()),
         source_identity: None,
-        issuer: None,
-        sub: None,
-        aud: Vec::new(),
-        tags: BTreeMap::new(),
-        transitive_tag_keys: Vec::new(),
-        claims: BTreeMap::new(),
-        auth_method: AuthMethod::Service,
-        expires_at: None,
-        revocation_epoch: None,
-        scim_active: true,
-        access_key_id: None,
-        service_account_id: None,
-        peer_node_id: None,
-    })
-}
-
-fn role_identity(tenant: &str, role_name: &str, service_principal: &str) -> Result<Principal> {
-    mint_principal(AuthenticatedPrincipalSpec {
-        kind: PrincipalKind::RoleSession,
-        arn: Arn::sts_assumed_role(tenant, role_name, SESSION_NAME).to_gamja_arn(),
-        namespace: tenant.to_owned(),
-        userid: SESSION_NAME.to_owned(),
-        role_name: Some(role_name.to_owned()),
-        role_session_name: Some(SESSION_NAME.to_owned()),
-        source_identity: None,
-        issuer: Some(service_principal.to_owned()),
+        issuer: issuer.map(str::to_owned),
         sub: None,
         aud: Vec::new(),
         tags: BTreeMap::new(),

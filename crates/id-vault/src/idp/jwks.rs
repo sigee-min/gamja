@@ -9,7 +9,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use contracts::table::{AttributeValue, TransactWriteAction, TransactWriteReq};
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
+use jsonwebtoken::{Algorithm, EncodingKey, Header, Validation, encode};
 use model::{
     Error, Result,
     time::{now_ms, now_secs},
@@ -147,6 +147,20 @@ pub(crate) struct StoredJwkKey {
     pub(crate) x_b64: String,
     pub(crate) y_b64: String,
     pub(crate) created_at_ms: u64,
+}
+
+impl StoredJwkKey {
+    fn to_jwk_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "alg": "ES256",
+            "use": "sig",
+            "kid": self.kid,
+            "x": self.x_b64,
+            "y": self.y_b64,
+        })
+    }
 }
 
 const ACTIVE: &str = "ACTIVE";
@@ -384,15 +398,7 @@ fn verification_keys(store: &VaultStore, active: &str, now: u64) -> Result<serde
             return Ok(());
         }
         found |= k.kid == active;
-        jwks.push(serde_json::json!({
-            "kty": "EC",
-            "crv": "P-256",
-            "alg": "ES256",
-            "use": "sig",
-            "kid": k.kid,
-            "x": k.x_b64,
-            "y": k.y_b64,
-        }));
+        jwks.push(k.to_jwk_json());
         Ok(())
     })?;
     if !found || pointer(store)?.is_none_or(|(ptr, _)| ptr.kid != active) {
@@ -443,13 +449,13 @@ pub fn verify_token_with_audience(
         .get_item(store.ids.idp_tokens, PK_JWKS_PREFIX, &kid)?
         .ok_or(Error::Unauthorized)?;
     let jwk: StoredJwkKey = decode_payload(&item)?;
-    let key =
-        DecodingKey::from_ec_components(&jwk.x_b64, &jwk.y_b64).map_err(|_| Error::Unauthorized)?;
-    let mut val = Validation::new(Algorithm::ES256);
-    val.set_issuer(&[issuer]);
-    val.set_audience(expected_aud);
-    let data = decode::<OidcClaims>(token, &key, &val).map_err(|_| Error::Unauthorized)?;
-    Ok(data.claims)
+    let jwks_bytes = serde_json::to_vec(&serde_json::json!({ "keys": [jwk.to_jwk_json()] }))
+        .map_err(|_| Error::Unauthorized)?;
+    let parsed = pki::jwks::parse_jwks(&jwks_bytes, &[Algorithm::ES256])?;
+    pki::jwks::verify_jwt_with_jwks(token, &parsed, |val| {
+        val.set_issuer(&[issuer]);
+        val.set_audience(expected_aud);
+    })
 }
 
 /// Verify an ID assertion against the relying party's original authorization request.

@@ -1,6 +1,6 @@
 use super::{
     Client, IssuerKeys, IssuerSpec, JwksSource, KeyLookup, OidcConfig, evict_oldest_if_full,
-    issuer_slot, keys,
+    issuer_slot, parse_pinned_jwks,
 };
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -323,55 +323,36 @@ impl Client {
             KeyLookup::Hit(key) => return Ok(key),
             KeyLookup::Fetch { epoch } => epoch,
         };
-        if let JwksSource::Pinned(raw_jwks) = spec.jwks_source {
-            let entries =
-                keys::parse_pinned(raw_jwks, cache_algorithms).map_err(|_| Error::Unauthorized)?;
-            let result = entries
-                .iter()
-                .find(|key| key.matches(kid, algorithm))
-                .map(|k| k.key.clone())
-                .ok_or(Error::Unauthorized);
-            self.keys.insert_success(
-                epoch,
-                spec.issuer,
-                IssuerKeys {
-                    source: spec.jwks_source.to_cached(),
-                    entries,
-                    expires: Instant::now() + spec.cache_ttl,
-                    last_refresh: Some(now),
-                    failed_at: None,
-                    bytes: raw_jwks.len(),
-                    seq: 0,
-                },
-                now,
-            );
-            return result;
-        }
-        let fetched = async {
-            let jwks_url = match spec.jwks_source {
-                JwksSource::UriOverride(override_uri) => spec
-                    .endpoint(override_uri, allow_http, true)
-                    .map_err(|_| upstream("unapproved OIDC JWKS override URL"))?,
-                JwksSource::Discovery => {
-                    let metadata = self.fetch_discovery(spec, allow_http, false).await?;
-                    spec.endpoint(&metadata.jwks_uri, allow_http, false)
-                        .map_err(|_| upstream("unapproved OIDC discovery endpoint"))?
-                }
-                JwksSource::Pinned(_) => unreachable!("handled above without network fetch"),
-            };
-            let jwks_uri_str = jwks_url.as_str().to_owned();
-            let bytes = fetch_bounded_document(
-                &self.http,
-                transport::http_client::HttpRequest::get(&jwks_uri_str)
-                    .max_response_bytes(64 * 1024),
-                "OIDC JWKS transport unavailable",
-            )
-            .await?;
-            let entries = keys::parse(&bytes, cache_algorithms)
-                .map_err(|_| upstream("invalid OIDC JWKS document"))?;
-            Ok::<_, Error>((entries, bytes.len()))
-        }
-        .await;
+        let fetched = if let JwksSource::Pinned(raw_jwks) = spec.jwks_source {
+            parse_pinned_jwks(raw_jwks, cache_algorithms)
+                .map(|entries| (entries, raw_jwks.len()))
+                .map_err(|_| Error::Unauthorized)
+        } else {
+            async {
+                let jwks_url = match spec.jwks_source {
+                    JwksSource::UriOverride(override_uri) => spec
+                        .endpoint(override_uri, allow_http, true)
+                        .map_err(|_| upstream("unapproved OIDC JWKS override URL"))?,
+                    JwksSource::Discovery => {
+                        let metadata = self.fetch_discovery(spec, allow_http, false).await?;
+                        spec.endpoint(&metadata.jwks_uri, allow_http, false)
+                            .map_err(|_| upstream("unapproved OIDC discovery endpoint"))?
+                    }
+                    JwksSource::Pinned(_) => unreachable!("handled above without network fetch"),
+                };
+                let bytes = fetch_bounded_document(
+                    &self.http,
+                    transport::http_client::HttpRequest::get(jwks_url.as_str())
+                        .max_response_bytes(64 * 1024),
+                    "OIDC JWKS transport unavailable",
+                )
+                .await?;
+                let entries = pki::jwks::parse_jwks(&bytes, cache_algorithms)
+                    .map_err(|_| upstream("invalid OIDC JWKS document"))?;
+                Ok::<_, Error>((entries, bytes.len()))
+            }
+            .await
+        };
         match fetched {
             Ok((entries, length)) => {
                 let result = entries
@@ -396,8 +377,10 @@ impl Client {
                 result
             }
             Err(error) => {
-                let is_upstream = matches!(error, Error::Backend(_) | Error::Io(_));
-                self.keys.record_failure(epoch, spec, is_upstream, now);
+                if !matches!(spec.jwks_source, JwksSource::Pinned(_)) {
+                    let is_upstream = matches!(error, Error::Backend(_) | Error::Io(_));
+                    self.keys.record_failure(epoch, spec, is_upstream, now);
+                }
                 Err(error)
             }
         }

@@ -4,7 +4,7 @@
 //! Supports `AssumeRoleWithWebIdentity`, `AssumeRole`, and `GetCallerIdentity`.
 
 use crate::{
-    audit::{AuditInput, AuditLog},
+    audit::AuditLog,
     authz_bridge::{IamBridge, VerifiedCaller},
     idp::{
         jwks::{AwsTagsClaim, TOKEN_PURPOSE_CLIENT},
@@ -113,35 +113,24 @@ impl StsService {
             )
             .await?;
 
-        self.audit.record(AuditInput {
-            tenant: &role.namespace,
-            actor: &sub,
-            action: sts_act::ASSUME_ROLE_WITH_WEB_IDENTITY,
-            target: role_arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &role.namespace,
+            &sub,
+            sts_act::ASSUME_ROLE_WITH_WEB_IDENTITY,
+            role_arn,
+        )?;
 
         let req_id = new_request_id()?;
         Ok(format!(
             "<AssumeRoleWithWebIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\
-             <AssumeRoleWithWebIdentityResult>\
-             <Credentials>\
-             <AccessKeyId>{}</AccessKeyId>\
-             <SecretAccessKey>{}</SecretAccessKey>\
-             <SessionToken>{}</SessionToken>\
-             <Expiration>{}</Expiration>\
-             </Credentials>\
+             <AssumeRoleWithWebIdentityResult>{}\
              <SubjectFromWebIdentityToken>{}</SubjectFromWebIdentityToken>\
              <AssumedRoleUser><AssumedRoleId>{}</AssumedRoleId><Arn>{}</Arn></AssumedRoleUser>\
-             <Provider>{}</Provider>\
-             <Audience>{}</Audience>\
+             <Provider>{}</Provider><Audience>{}</Audience>\
              </AssumeRoleWithWebIdentityResult>\
              <ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata>\
              </AssumeRoleWithWebIdentityResponse>",
-            xml_escape(&assumed.credentials.access_key_id),
-            xml_escape(assumed.credentials.secret_access_key.expose_secret()),
-            xml_escape(&assumed.credentials.session_token),
-            xml_escape(&format_rfc3339_utc(assumed.credentials.expiration)),
+            credentials_xml(&assumed.credentials),
             xml_escape(&sub),
             xml_escape(&assumed.assumed_role_id),
             xml_escape(&assumed.assumed_role_arn),
@@ -204,32 +193,22 @@ impl StsService {
             )
             .await?;
 
-        self.audit.record(AuditInput {
-            tenant: &role.namespace,
-            actor: caller.principal.arn(),
-            action: sts_act::ASSUME_ROLE,
-            target: role_arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &role.namespace,
+            caller.principal.arn(),
+            sts_act::ASSUME_ROLE,
+            role_arn,
+        )?;
 
         let req_id = new_request_id()?;
         Ok(format!(
             "<AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\
-             <AssumeRoleResult>\
-             <Credentials>\
-             <AccessKeyId>{}</AccessKeyId>\
-             <SecretAccessKey>{}</SecretAccessKey>\
-             <SessionToken>{}</SessionToken>\
-             <Expiration>{}</Expiration>\
-             </Credentials>\
+             <AssumeRoleResult>{}\
              <AssumedRoleUser><AssumedRoleId>{}</AssumedRoleId><Arn>{}</Arn></AssumedRoleUser>\
              </AssumeRoleResult>\
              <ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata>\
              </AssumeRoleResponse>",
-            xml_escape(&assumed.credentials.access_key_id),
-            xml_escape(assumed.credentials.secret_access_key.expose_secret()),
-            xml_escape(&assumed.credentials.session_token),
-            xml_escape(&format_rfc3339_utc(assumed.credentials.expiration)),
+            credentials_xml(&assumed.credentials),
             xml_escape(&assumed.assumed_role_id),
             xml_escape(&assumed.assumed_role_arn),
             xml_escape(&req_id),
@@ -238,13 +217,12 @@ impl StsService {
 
     fn get_caller_identity(&self, caller: &VerifiedCaller) -> Result<String> {
         let req_id = new_request_id()?;
-        self.audit.record(AuditInput {
-            tenant: caller.principal.namespace(),
-            actor: caller.principal.arn(),
-            action: sts_act::GET_CALLER_IDENTITY,
-            target: caller.principal.arn(),
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            caller.principal.namespace(),
+            caller.principal.arn(),
+            sts_act::GET_CALLER_IDENTITY,
+            caller.principal.arn(),
+        )?;
         // Authorization uses a canonical role principal; the caller identity XML
         // retains the originally issued STS identity spelling.
         let wire_arn = caller
@@ -380,6 +358,17 @@ fn build_token_identity(input: TokenIdentityInput) -> VerifiedTokenIdentity {
         token_exp: input.token_exp,
         email_verified: input.email_verified,
     }
+}
+
+fn credentials_xml(creds: &auth::sts::TemporaryCredentials) -> String {
+    format!(
+        "<Credentials><AccessKeyId>{}</AccessKeyId><SecretAccessKey>{}</SecretAccessKey>\
+         <SessionToken>{}</SessionToken><Expiration>{}</Expiration></Credentials>",
+        xml_escape(&creds.access_key_id),
+        xml_escape(creds.secret_access_key.expose_secret()),
+        xml_escape(&creds.session_token),
+        xml_escape(&format_rfc3339_utc(creds.expiration)),
+    )
 }
 
 fn parse_optional_duration(raw: Option<&String>) -> Result<Option<u64>> {

@@ -102,13 +102,12 @@ impl IdVaultRpcHandler for IdVaultService {
             .authority
             .revoke_service_sts_credential(principal, &request.access_key_id)
             .await?;
-        self.audit.record(AuditInput {
-            tenant: "root",
-            actor: &peer_actor(caller),
-            action: PATH_STS_REVOKE_CREDENTIAL,
-            target: &request.access_key_id,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            "root",
+            &peer_actor(caller),
+            PATH_STS_REVOKE_CREDENTIAL,
+            &request.access_key_id,
+        )?;
         Ok(())
     }
 

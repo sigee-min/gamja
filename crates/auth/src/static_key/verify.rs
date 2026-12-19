@@ -139,71 +139,63 @@ pub(crate) fn load_static_key_bundle(
             .map_err(|_| Error::Corruption("invalid stored static key policy".into()))?;
     }
 
-    if let Some(role_arn) = &record.role_arn {
-        if contracts::authz::canonical_role_key(role_arn).is_err() {
-            return Err(Error::Unauthorized);
-        }
-        let Some(role) = authz_store
-            .resolve_role_by_arn(role_arn)?
-            .filter(|r| r.enabled)
-        else {
-            return Ok(None);
+    let (kind, arn, namespace, userid, role_name, inline_policy_json, session_policy_json) =
+        if let Some(role_arn) = &record.role_arn {
+            if contracts::authz::canonical_role_key(role_arn).is_err() {
+                return Err(Error::Unauthorized);
+            }
+            let Some(role) = authz_store
+                .resolve_role_by_arn(role_arn)?
+                .filter(|r| r.enabled)
+            else {
+                return Ok(None);
+            };
+            (
+                PrincipalKind::RoleSession,
+                format!(
+                    "arn:gamja:sts::{}:assumed-role/{}/{}",
+                    role.namespace, role.name, record.access_key
+                ),
+                role.namespace.clone(),
+                format!("{}:{}", role.name, record.access_key),
+                Some(role.name.clone()),
+                None,
+                record.policy_json.clone(),
+            )
+        } else {
+            (
+                PrincipalKind::StaticKey,
+                format!(
+                    "arn:gamja:iam::{}:static/{}",
+                    record.namespace, record.access_key
+                ),
+                record.namespace.clone(),
+                record.access_key.clone(),
+                None,
+                Some(
+                    record
+                        .policy_json
+                        .clone()
+                        .unwrap_or_else(|| DENY_ALL_POLICY_JSON.to_owned()),
+                ),
+                None,
+            )
         };
-        let authz_principal = Principal::authenticated(AuthenticatedPrincipalSpec {
-            kind: PrincipalKind::RoleSession,
-            arn: format!(
-                "arn:gamja:sts::{}:assumed-role/{}/{}",
-                role.namespace, role.name, record.access_key
-            ),
-            namespace: role.namespace.clone(),
-            userid: format!("{}:{}", role.name, record.access_key),
-            role_name: Some(role.name.clone()),
-            role_session_name: Some(record.access_key.clone()),
-            source_identity: record.owner_identity.source_identity.clone(),
-            issuer: (!record.owner_identity.issuer.is_empty())
-                .then(|| record.owner_identity.issuer.clone()),
-            sub: (!record.owner_identity.subject.is_empty())
-                .then(|| record.owner_identity.subject.clone()),
-            aud: record.owner_identity.aud.clone(),
-            tags: record.owner_identity.tags.clone(),
-            transitive_tag_keys: record.owner_identity.transitive_tag_keys.clone(),
-            claims: crate::authz::principal_claims(&record.owner_identity),
-            auth_method: AuthMethod::StaticKey,
-            expires_at: record.expires_at,
-            revocation_epoch: None,
-            scim_active: true,
-            access_key_id: Some(record.access_key.clone()),
-            service_account_id: None,
-            peer_node_id: None,
-        })?;
-        let session_policy_json = record.policy_json.clone();
-        return Ok(Some(ResolvedStaticKey {
-            record,
-            inline_policy_json: None,
-            session_policy_json,
-            authz_principal,
-        }));
-    }
-
+    let owner = &record.owner_identity;
     let authz_principal = Principal::authenticated(AuthenticatedPrincipalSpec {
-        kind: PrincipalKind::StaticKey,
-        arn: format!(
-            "arn:gamja:iam::{}:static/{}",
-            record.namespace, record.access_key
-        ),
-        namespace: record.namespace.clone(),
-        userid: record.access_key.clone(),
-        role_name: None,
+        kind,
+        arn,
+        namespace,
+        userid,
+        role_name,
         role_session_name: Some(record.access_key.clone()),
-        source_identity: record.owner_identity.source_identity.clone(),
-        issuer: (!record.owner_identity.issuer.is_empty())
-            .then(|| record.owner_identity.issuer.clone()),
-        sub: (!record.owner_identity.subject.is_empty())
-            .then(|| record.owner_identity.subject.clone()),
-        aud: record.owner_identity.aud.clone(),
-        tags: record.owner_identity.tags.clone(),
-        transitive_tag_keys: record.owner_identity.transitive_tag_keys.clone(),
-        claims: crate::authz::principal_claims(&record.owner_identity),
+        source_identity: owner.source_identity.clone(),
+        issuer: (!owner.issuer.is_empty()).then(|| owner.issuer.clone()),
+        sub: (!owner.subject.is_empty()).then(|| owner.subject.clone()),
+        aud: owner.aud.clone(),
+        tags: owner.tags.clone(),
+        transitive_tag_keys: owner.transitive_tag_keys.clone(),
+        claims: crate::authz::principal_claims(owner),
         auth_method: AuthMethod::StaticKey,
         expires_at: record.expires_at,
         revocation_epoch: None,
@@ -212,16 +204,10 @@ pub(crate) fn load_static_key_bundle(
         service_account_id: None,
         peer_node_id: None,
     })?;
-    let inline_policy_json = Some(
-        record
-            .policy_json
-            .clone()
-            .unwrap_or_else(|| DENY_ALL_POLICY_JSON.to_owned()),
-    );
     Ok(Some(ResolvedStaticKey {
         record,
         inline_policy_json,
-        session_policy_json: None,
+        session_policy_json,
         authz_principal,
     }))
 }

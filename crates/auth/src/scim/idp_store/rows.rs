@@ -5,11 +5,10 @@ use crate::scim::types::{ScimEnrichment, ScimUserRecord};
 #[cfg(feature = "scim-admin")]
 use crate::scim::types::{ScimGroupMember, ScimGroupRecord};
 use contracts::table::{
-    AttributeValue, ConditionExpr, GetItemReq, Item, KeyScalar, TableId, TableKey, TablePort,
-    TransactWriteAction, TransactWriteReq,
+    AttributeValue, ConditionExpr, GetItemReq, Item, TableId, TablePort, TransactWriteAction,
+    TransactWriteReq,
 };
 use model::{Error, Result};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -23,160 +22,134 @@ use contracts::directory::UserRow;
 #[cfg(feature = "scim-admin")]
 use contracts::directory::{GroupMember, GroupRow};
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(transparent)]
-pub(super) struct IdpUserRow(UserRow<String>);
-
-impl std::ops::Deref for IdpUserRow {
-    type Target = UserRow<String>;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl IdpUserRow {
-    pub(super) fn from_scim(user: &ScimUserRecord, existing: Option<Self>) -> Result<Self> {
-        let updated_at_ms = user.updated_at.saturating_mul(1_000);
-        let status = if user.active { "active" } else { "suspended" }.to_owned();
-        let mut row = match existing {
-            Some(Self(mut prev)) => {
-                prev.revocation_gen = next_user_revocation_gen(
-                    prev.revocation_gen,
-                    prev.status == "active",
-                    user.active,
-                )?;
-                prev.user_id = user.id.clone();
-                prev.status = status;
-                prev.updated_at_ms = updated_at_ms.max(
-                    prev.updated_at_ms
-                        .checked_add(1)
-                        .ok_or_else(|| Error::Corruption("user row version exhausted".into()))?,
-                );
-                prev.external_id = user.external_id.clone();
-                prev.user_name = Some(user.user_name.clone());
-                prev.display_name = user.display_name.clone();
-                prev.scim_groups = user.groups.clone();
-                prev.scim_roles = user.roles.clone();
-                prev
-            }
-            None => UserRow {
-                tenant: SCIM_TENANT.to_owned(),
-                user_id: user.id.clone(),
-                email: String::new(),
-                membership_id: None,
-                passkeys: Vec::new(),
-                password_hash: None,
-                totp_sealed_b64: None,
-                principal_tags: BTreeMap::new(),
-                transitive_tag_keys: Vec::new(),
-                pending_email: None,
-                email_challenge: None,
-                email_verified: false,
-                email_verified_at_ms: None,
-                status,
-                created_at_ms: updated_at_ms,
-                updated_at_ms,
-                external_id: user.external_id.clone(),
-                user_name: Some(user.user_name.clone()),
-                display_name: user.display_name.clone(),
-                scim_groups: user.groups.clone(),
-                scim_roles: user.roles.clone(),
-                revocation_gen: u64::from(!user.active),
-            },
-        };
-        row.directory_email()
-            .replace(user.email.as_deref().unwrap_or_default())?;
-        Ok(Self(row))
-    }
-
-    pub(super) fn into_scim(self) -> ScimUserRecord {
-        let row = self.0;
-        let email = (!row.email.is_empty()).then_some(row.email);
-        let user_name = row
-            .user_name
-            .filter(|s| !s.is_empty())
-            .or_else(|| email.clone())
-            .unwrap_or_else(|| row.user_id.clone());
-        ScimUserRecord {
-            id: row.user_id,
-            external_id: row.external_id,
-            user_name,
-            display_name: row.display_name,
-            email,
-            active: row.status == "active",
-            groups: row.scim_groups,
-            roles: row.scim_roles,
-            revocation_gen: row.revocation_gen,
-            updated_at: row.updated_at_ms / 1_000,
+pub(super) fn user_row_from_scim(
+    user: &ScimUserRecord,
+    existing: Option<UserRow<String>>,
+) -> Result<UserRow<String>> {
+    let updated_at_ms = user.updated_at.saturating_mul(1_000);
+    let status = if user.active { "active" } else { "suspended" }.to_owned();
+    let mut row = match existing {
+        Some(mut prev) => {
+            prev.revocation_gen = next_user_revocation_gen(
+                prev.revocation_gen,
+                prev.status == "active",
+                user.active,
+            )?;
+            prev.user_id = user.id.clone();
+            prev.status = status;
+            prev.updated_at_ms = updated_at_ms.max(
+                prev.updated_at_ms
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Corruption("user row version exhausted".into()))?,
+            );
+            prev.external_id = user.external_id.clone();
+            prev.user_name = Some(user.user_name.clone());
+            prev.display_name = user.display_name.clone();
+            prev.scim_groups = user.groups.clone();
+            prev.scim_roles = user.roles.clone();
+            prev
         }
+        None => UserRow {
+            tenant: SCIM_TENANT.to_owned(),
+            user_id: user.id.clone(),
+            email: String::new(),
+            membership_id: None,
+            passkeys: Vec::new(),
+            password_hash: None,
+            totp_sealed_b64: None,
+            principal_tags: BTreeMap::new(),
+            transitive_tag_keys: Vec::new(),
+            pending_email: None,
+            email_challenge: None,
+            email_verified: false,
+            email_verified_at_ms: None,
+            status,
+            created_at_ms: updated_at_ms,
+            updated_at_ms,
+            external_id: user.external_id.clone(),
+            user_name: Some(user.user_name.clone()),
+            display_name: user.display_name.clone(),
+            scim_groups: user.groups.clone(),
+            scim_roles: user.roles.clone(),
+            revocation_gen: u64::from(!user.active),
+        },
+    };
+    row.directory_email()
+        .replace(user.email.as_deref().unwrap_or_default())?;
+    Ok(row)
+}
+
+pub(super) fn user_row_into_scim(row: UserRow<String>) -> ScimUserRecord {
+    let email = (!row.email.is_empty()).then_some(row.email);
+    let user_name = row
+        .user_name
+        .filter(|s| !s.is_empty())
+        .or_else(|| email.clone())
+        .unwrap_or_else(|| row.user_id.clone());
+    ScimUserRecord {
+        id: row.user_id,
+        external_id: row.external_id,
+        user_name,
+        display_name: row.display_name,
+        email,
+        active: row.status == "active",
+        groups: row.scim_groups,
+        roles: row.scim_roles,
+        revocation_gen: row.revocation_gen,
+        updated_at: row.updated_at_ms / 1_000,
     }
 }
 
 #[cfg(feature = "scim-admin")]
-#[derive(Serialize, Deserialize)]
-#[serde(transparent)]
-pub(super) struct IdpGroupRow(GroupRow);
-
-#[cfg(feature = "scim-admin")]
-impl std::ops::Deref for IdpGroupRow {
-    type Target = GroupRow;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-#[cfg(feature = "scim-admin")]
-impl IdpGroupRow {
-    pub(super) fn from_scim(group: &ScimGroupRecord, existing: Option<Self>) -> Self {
-        let updated_at_ms = group.updated_at.saturating_mul(1_000);
-        let members = group
-            .members
-            .iter()
-            .map(|m| GroupMember {
-                value: m.value.clone(),
-                display: m.display.clone(),
-            })
-            .collect();
-        Self(match existing {
-            Some(Self(mut prev)) => {
-                prev.group_name = group.display_name.clone();
-                prev.group_id = Some(group.id.clone());
-                prev.external_id = group.external_id.clone();
-                prev.scim_members = members;
-                prev.updated_at_ms = updated_at_ms;
-                prev
-            }
-            None => GroupRow {
-                membership_id: None,
-                principal_tags: BTreeMap::new(),
-                tenant: SCIM_TENANT.to_owned(),
-                group_name: group.display_name.clone(),
-                group_id: Some(group.id.clone()),
-                external_id: group.external_id.clone(),
-                scim_members: members,
-                created_at_ms: updated_at_ms,
-                updated_at_ms,
-            },
+pub(super) fn group_row_from_scim(group: &ScimGroupRecord, existing: Option<GroupRow>) -> GroupRow {
+    let updated_at_ms = group.updated_at.saturating_mul(1_000);
+    let members = group
+        .members
+        .iter()
+        .map(|m| GroupMember {
+            value: m.value.clone(),
+            display: m.display.clone(),
         })
-    }
-
-    pub(super) fn into_scim(self) -> ScimGroupRecord {
-        let row = self.0;
-        let id = row.group_id.unwrap_or_else(|| row.group_name.clone());
-        ScimGroupRecord {
-            id,
-            external_id: row.external_id,
-            display_name: row.group_name,
-            members: row
-                .scim_members
-                .into_iter()
-                .map(|m| ScimGroupMember {
-                    value: m.value,
-                    display: m.display,
-                })
-                .collect(),
-            updated_at: row.updated_at_ms.max(row.created_at_ms) / 1_000,
+        .collect();
+    match existing {
+        Some(mut prev) => {
+            prev.group_name = group.display_name.clone();
+            prev.group_id = Some(group.id.clone());
+            prev.external_id = group.external_id.clone();
+            prev.scim_members = members;
+            prev.updated_at_ms = updated_at_ms;
+            prev
         }
+        None => GroupRow {
+            membership_id: None,
+            principal_tags: BTreeMap::new(),
+            tenant: SCIM_TENANT.to_owned(),
+            group_name: group.display_name.clone(),
+            group_id: Some(group.id.clone()),
+            external_id: group.external_id.clone(),
+            scim_members: members,
+            created_at_ms: updated_at_ms,
+            updated_at_ms,
+        },
+    }
+}
+
+#[cfg(feature = "scim-admin")]
+pub(super) fn group_row_into_scim(row: GroupRow) -> ScimGroupRecord {
+    let id = row.group_id.unwrap_or_else(|| row.group_name.clone());
+    ScimGroupRecord {
+        id,
+        external_id: row.external_id,
+        display_name: row.group_name,
+        members: row
+            .scim_members
+            .into_iter()
+            .map(|m| ScimGroupMember {
+                value: m.value,
+                display: m.display,
+            })
+            .collect(),
+        updated_at: row.updated_at_ms.max(row.created_at_ms) / 1_000,
     }
 }
 
@@ -194,7 +167,7 @@ pub(super) fn scim_enrichment_from_user(user: &ScimUserRecord) -> ScimEnrichment
 
 pub use contracts::directory::scim_lookup_pks_for;
 
-pub(super) fn scim_lookup_pks(row: &IdpUserRow) -> BTreeSet<String> {
+pub(super) fn scim_lookup_pks(row: &UserRow<String>) -> BTreeSet<String> {
     scim_lookup_pks_for(
         &row.tenant,
         &row.user_id,
@@ -244,10 +217,7 @@ pub fn append_scim_lookup_actions(
     for stale_pk in old_pks.difference(new_pks) {
         actions.push(Arc::new(TransactWriteAction::Delete {
             table_id,
-            key: TableKey {
-                pk: KeyScalar::String(stale_pk.clone()),
-                sk: Some(KeyScalar::String(user_id.to_owned())),
-            },
+            key: crate::table_store::kv_key(stale_pk, user_id),
             condition: None,
         }));
     }
@@ -265,10 +235,7 @@ pub(super) fn directory_state(table: &dyn TablePort, table_id: TableId) -> Resul
         Ok(table
             .get_item(&GetItemReq {
                 table_id,
-                key: TableKey {
-                    pk: KeyScalar::String(SCIM_LOOKUP_META_PK.into()),
-                    sk: Some(KeyScalar::String(sort.into())),
-                },
+                key: crate::table_store::kv_key(SCIM_LOOKUP_META_PK, sort),
                 consistent_read: true,
                 projection_expr: None,
                 expr_attr_names: BTreeMap::new(),
@@ -378,13 +345,7 @@ pub(super) fn extract_rev(item: &Item) -> Option<Vec<u8>> {
     }
 }
 
-pub(super) fn absent_condition() -> ConditionExpr {
-    ConditionExpr {
-        expression: "attribute_not_exists(pk)".to_owned(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: BTreeMap::new(),
-    }
-}
+pub(super) use crate::table_store::absent_condition;
 
 pub(super) fn rev_condition(rev: &[u8]) -> ConditionExpr {
     ConditionExpr {

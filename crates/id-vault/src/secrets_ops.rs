@@ -1,7 +1,6 @@
 //! Secondary Secrets Manager operations: describe/list/versions/tags/random password.
 
 use crate::{
-    audit::AuditInput,
     authz_bridge::VerifiedCaller,
     json_fields::req_str,
     secrets::{
@@ -114,13 +113,12 @@ impl SecretsManager {
         let meta = self.resolve_existing(caller.principal.namespace(), branch, secret_id)?;
         self.authz
             .authorize_caller(caller, sm_act::DESCRIBE_SECRET, &meta.arn, &meta.tags)?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: sm_act::DESCRIBE_SECRET,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            sm_act::DESCRIBE_SECRET,
+            &meta.arn,
+        )?;
         if body.get("GamjaStackOwner").is_some() {
             meta.check_owner(body, caller)?;
             return Ok(meta.with_version(meta_to_json(&meta)));
@@ -168,13 +166,8 @@ impl SecretsManager {
                 .then(|| meta_to_json(&meta)))
             },
         )?;
-        self.audit.record(AuditInput {
-            tenant,
-            actor: caller.principal.arn(),
-            action: sm_act::LIST_SECRETS,
-            target: "*",
-            outcome: "ok",
-        })?;
+        self.audit
+            .ok(tenant, caller.principal.arn(), sm_act::LIST_SECRETS, "*")?;
         let mut response = json!({});
         response["SecretList"] = Value::Array(out);
         if let Some(token) = next {
@@ -213,13 +206,12 @@ impl SecretsManager {
                     Ok(Some(item))
                 })?;
         let versions = version_summaries(items, &meta.version_stages)?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: sm_act::LIST_SECRET_VERSION_IDS,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            sm_act::LIST_SECRET_VERSION_IDS,
+            &meta.arn,
+        )?;
         let mut out = json!({ "ARN": meta.arn, "Name": meta.name });
         out["Versions"] = Value::Array(versions);
         if let Some(token) = next {
@@ -253,13 +245,12 @@ impl SecretsManager {
         }
         meta.last_changed_ms = now_ms();
         self.commit_secret(&meta, None, Some(previous))?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: sm_act::UPDATE_SECRET_VERSION_STAGE,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            sm_act::UPDATE_SECRET_VERSION_STAGE,
+            &meta.arn,
+        )?;
         Ok(json!({ "ARN": meta.arn, "Name": meta.name }))
     }
 
@@ -282,13 +273,12 @@ impl SecretsManager {
             return Err(Error::InvalidArgument("too many secret tags".into()));
         }
         self.commit_secret(&meta, None, Some(previous))?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: sm_act::TAG_RESOURCE,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            sm_act::TAG_RESOURCE,
+            &meta.arn,
+        )?;
         Ok(json!({}))
     }
 
@@ -307,13 +297,12 @@ impl SecretsManager {
             meta.tags.remove(&key);
         }
         self.commit_secret(&meta, None, Some(previous))?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: sm_act::UNTAG_RESOURCE,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            sm_act::UNTAG_RESOURCE,
+            &meta.arn,
+        )?;
         Ok(json!({}))
     }
 
@@ -345,13 +334,12 @@ impl SecretsManager {
             .iter()
             .map(|b| charset[(*b as usize) % charset.len()] as char)
             .collect();
-        self.audit.record(AuditInput {
-            tenant: caller.principal.namespace(),
-            actor: caller.principal.arn(),
-            action: sm_act::GET_RANDOM_PASSWORD,
-            target: "*",
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            caller.principal.namespace(),
+            caller.principal.arn(),
+            sm_act::GET_RANDOM_PASSWORD,
+            "*",
+        )?;
         Ok(json!({ "RandomPassword": pw }))
     }
 }

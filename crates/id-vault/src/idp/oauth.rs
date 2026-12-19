@@ -594,13 +594,8 @@ impl OidcIdp {
         }
         self.commit_grant(req.actions)?;
 
-        self.audit.record(AuditInput {
-            tenant: req.tenant,
-            actor: req.user_id,
-            action: "oidc:MintToken",
-            target: req.client_id,
-            outcome: "ok",
-        })?;
+        self.audit
+            .ok(req.tenant, req.user_id, "oidc:MintToken", req.client_id)?;
 
         Ok(TokenResponse {
             access_token,

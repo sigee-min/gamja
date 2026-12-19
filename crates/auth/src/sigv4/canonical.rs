@@ -1,5 +1,5 @@
 use super::{
-    SIGV4_ALGORITHM, SigV4Error, SigV4ErrorKind, SigV4Request, UNSIGNED_PAYLOAD, crypto::sha256_hex,
+    SIGV4_ALGORITHM, SigV4Error, SigV4ErrorKind, SigV4Request, UNSIGNED_PAYLOAD, sha256_hex,
 };
 use contracts::sigv4::{SigV4ParseError, parse_authorization_header};
 use http::HeaderMap;
@@ -20,6 +20,27 @@ pub(super) struct ParsedAuth<'a> {
     pub signature: [u8; 32],
 }
 
+pub(super) fn parse_signed_headers<'a>(
+    raw: &'a str,
+    err: &str,
+) -> Result<Vec<&'a str>, SigV4Error> {
+    let signed_headers: Vec<&str> = raw.split(';').collect();
+    if signed_headers.is_empty()
+        || signed_headers.iter().any(|h| h.is_empty())
+        || !signed_headers
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case("host"))
+    {
+        return Err(SigV4Error::new(SigV4ErrorKind::MalformedAuthorization, err));
+    }
+    Ok(signed_headers)
+}
+
+pub(super) fn decode_signature(raw: &str, err: &'static str) -> Result<[u8; 32], SigV4Error> {
+    decode_array_exact::<32>(raw, err)
+        .map_err(|_| SigV4Error::new(SigV4ErrorKind::MalformedAuthorization, err))
+}
+
 pub(super) fn parse_authorization(raw: &str) -> Result<ParsedAuth<'_>, SigV4Error> {
     let parsed = parse_authorization_header(raw).map_err(|err| {
         let kind = match err {
@@ -29,26 +50,11 @@ pub(super) fn parse_authorization(raw: &str) -> Result<ParsedAuth<'_>, SigV4Erro
         SigV4Error::new(kind, err.message())
     })?;
 
-    let signed_headers: Vec<&str> = parsed.signed_headers.split(';').collect();
-    if signed_headers.is_empty()
-        || signed_headers.iter().any(|h| h.is_empty())
-        || !signed_headers
-            .iter()
-            .any(|h| h.eq_ignore_ascii_case("host"))
-    {
-        return Err(SigV4Error::new(
-            SigV4ErrorKind::MalformedAuthorization,
-            "SigV4 SignedHeaders must be non-empty and include host",
-        ));
-    }
-
-    let signature = decode_array_exact::<32>(parsed.signature, "invalid SigV4 hex signature")
-        .map_err(|_| {
-            SigV4Error::new(
-                SigV4ErrorKind::MalformedAuthorization,
-                "invalid SigV4 hex signature",
-            )
-        })?;
+    let signed_headers = parse_signed_headers(
+        parsed.signed_headers,
+        "SigV4 SignedHeaders must be non-empty and include host",
+    )?;
+    let signature = decode_signature(parsed.signature, "invalid SigV4 hex signature")?;
 
     Ok(ParsedAuth {
         access_key: parsed.scope.access_key,
@@ -255,6 +261,19 @@ pub fn canonical_uri(path: &str) -> String {
     out
 }
 
+pub(super) fn join_encoded_query(pairs: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (idx, (k, v)) in pairs.iter().enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+    }
+    out
+}
+
 /// Canonicalize request query string per AWS SigV4 (percent-encoded, sorted by key then value).
 pub fn canonical_query(query: &str) -> String {
     if query.is_empty() {
@@ -273,16 +292,7 @@ pub fn canonical_query(query: &str) -> String {
         })
         .collect();
     pairs.sort();
-    let mut out = String::with_capacity(query.len());
-    for (idx, (k, v)) in pairs.iter().enumerate() {
-        if idx > 0 {
-            out.push('&');
-        }
-        out.push_str(k);
-        out.push('=');
-        out.push_str(v);
-    }
-    out
+    join_encoded_query(&pairs)
 }
 
 fn push_normalized_header_value(raw: &str, out: &mut String) {

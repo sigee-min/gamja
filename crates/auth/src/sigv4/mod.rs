@@ -1,7 +1,6 @@
 //! Service-parameterized AWS SigV4 (`AWS4-HMAC-SHA256`) request verification and signing.
 
 mod canonical;
-mod crypto;
 mod presign;
 mod sign;
 pub mod stack;
@@ -9,13 +8,17 @@ pub mod stack;
 mod tests;
 
 pub use canonical::{canonical_query, canonical_uri, normalize_header_value, parse_amz_date};
-pub use crypto::sha256_hex;
 pub use model::hex::encode as hex_encode_lower;
 pub use presign::{
     EMPTY_BODY_SHA256, MAX_PRESIGN_EXPIRES_SECS, SigV4PresignRequest, SigV4PresignedRequest,
     ValidatedPresignedRequest, presign_v4,
 };
 pub use sign::{SigV4Signer, sign_request};
+
+/// Compute lowercase hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    model::hex::encode(&model::crypto::sha256(bytes))
+}
 
 use canonical::{build_string_to_sign, now_secs, parse_authorization, verify_payload_hash};
 use http::HeaderMap;

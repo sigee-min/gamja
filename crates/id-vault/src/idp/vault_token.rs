@@ -2,7 +2,6 @@
 //! interactive OIDC session verification helpers.
 
 use crate::{
-    audit::AuditInput,
     authz_bridge::{IamBridge, RoleTrustCheck},
     idp::{
         jwks::{
@@ -218,13 +217,12 @@ impl OidcIdp {
         })?;
         let access_token = jwks::sign_jwt(&self.store, &self.keys, &vault_claims)?;
         self.commit_grant(vec![check])?;
-        self.audit.record(AuditInput {
-            tenant: &claims.tenant,
-            actor: &user.user_id,
-            action: "vault:MintRoleToken",
-            target: role_name,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &claims.tenant,
+            &user.user_id,
+            "vault:MintRoleToken",
+            role_name,
+        )?;
         Ok(TokenResponse {
             access_token,
             token_type: "Bearer".to_owned(),
@@ -340,13 +338,8 @@ impl OidcIdp {
         })?;
         let jwt = jwks::sign_jwt(&self.store, &self.keys, &claims)?;
         self.commit_grant(vec![check])?;
-        self.audit.record(AuditInput {
-            tenant,
-            actor: client_id,
-            action: "oidc:ClientCredentials",
-            target: client_id,
-            outcome: "ok",
-        })?;
+        self.audit
+            .ok(tenant, client_id, "oidc:ClientCredentials", client_id)?;
         Ok(TokenResponse {
             access_token: jwt,
             token_type: "Bearer".to_owned(),
@@ -389,13 +382,7 @@ impl OidcIdp {
         let user = self
             .dir
             .set_user_status(tenant, user_id, UserStatus::Suspended)?;
-        self.audit.record(AuditInput {
-            tenant,
-            actor: "admin",
-            action: "idp:SuspendUser",
-            target: user_id,
-            outcome: "ok",
-        })?;
+        self.audit.ok(tenant, "admin", "idp:SuspendUser", user_id)?;
         let notification = match webhook_url {
             None => SuspensionNotification::NotConfigured,
             Some(url) => {

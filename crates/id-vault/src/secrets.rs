@@ -2,7 +2,7 @@
 //! + branch/time-travel (`x-gamja-branch`, `x-gamja-as-of`) + Vault/ESO KV v2 (`/v1/secret/data/*`).
 
 use crate::{
-    audit::{AuditInput, AuditLog},
+    audit::AuditLog,
     authz_bridge::{IamBridge, VerifiedCaller},
     crypto::{KeyHierarchy, open_aead, seal_aead, secret_aad},
     json_fields::req_str,
@@ -267,13 +267,12 @@ impl SecretsManager {
         let stages = parse_string_list(body.get("VersionStages"))
             .unwrap_or_else(|| vec!["AWSCURRENT".to_owned()]);
         let ver = self.commit_value(&mut meta, body, previous, &stages)?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: sm_act::PUT_SECRET_VALUE,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            sm_act::PUT_SECRET_VALUE,
+            &meta.arn,
+        )?;
         Ok(VersionedSecret {
             aws: meta.with_version(json!({
                 "ARN": meta.arn,
@@ -306,13 +305,12 @@ impl SecretsManager {
         let ver = self.select_version(&meta, body, as_of_ms)?;
         let plain = self.open_secret_version(&meta, &ver)?;
         let stages = stages_for_version(&meta.version_stages, &ver.version_id);
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: sm_act::GET_SECRET_VALUE,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            sm_act::GET_SECRET_VALUE,
+            &meta.arn,
+        )?;
         let mut out = json!({
             "ARN": meta.arn,
             "Name": meta.name,
@@ -370,13 +368,12 @@ impl SecretsManager {
             None
         };
         let ver_id = version.map(|v| v.version_id);
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: sm_act::UPDATE_SECRET,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            sm_act::UPDATE_SECRET,
+            &meta.arn,
+        )?;
         Ok(json!({ "ARN": meta.arn, "Name": meta.name, "VersionId": ver_id }))
     }
 
@@ -401,7 +398,7 @@ impl SecretsManager {
         }
         let now = now_ms();
         let pk = secret_pk(&meta.tenant, &meta.branch, &meta.name);
-        if force {
+        let deletion_ms = if force {
             let items = self
                 .store
                 .query_pk(self.store.ids.vault_secrets, &pk, None, true, 1024)?;
@@ -423,39 +420,29 @@ impl SecretsManager {
                         .delete_item(self.store.ids.vault_secrets, &pk, sk)?;
                 }
             }
-            self.audit.record(AuditInput {
-                tenant: &meta.tenant,
-                actor: caller.principal.arn(),
-                action: sm_act::DELETE_SECRET,
-                target: &meta.arn,
-                outcome: "ok",
-            })?;
-            return Ok(json!({
-                "ARN": meta.arn,
-                "Name": meta.name,
-                "DeletionDate": (now as f64) / 1000.0,
-            }));
-        }
-        let days = body
-            .get("RecoveryWindowInDays")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_RECOVERY_WINDOW_DAYS)
-            .clamp(7, 30);
-        let sched = now.saturating_add(days.saturating_mul(MS_PER_DAY));
-        meta.deleted_at_ms = Some(now);
-        meta.scheduled_deletion_ms = Some(sched);
-        self.commit_secret(&meta, None, Some(previous))?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: sm_act::DELETE_SECRET,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+            now
+        } else {
+            let days = body
+                .get("RecoveryWindowInDays")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_RECOVERY_WINDOW_DAYS)
+                .clamp(7, 30);
+            let sched = now.saturating_add(days.saturating_mul(MS_PER_DAY));
+            meta.deleted_at_ms = Some(now);
+            meta.scheduled_deletion_ms = Some(sched);
+            self.commit_secret(&meta, None, Some(previous))?;
+            sched
+        };
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            sm_act::DELETE_SECRET,
+            &meta.arn,
+        )?;
         Ok(json!({
             "ARN": meta.arn,
             "Name": meta.name,
-            "DeletionDate": (sched as f64) / 1000.0,
+            "DeletionDate": (deletion_ms as f64) / 1000.0,
         }))
     }
 
@@ -469,13 +456,12 @@ impl SecretsManager {
         meta.scheduled_deletion_ms = None;
         meta.last_changed_ms = now_ms();
         self.commit_secret(&meta, None, Some(previous))?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: sm_act::RESTORE_SECRET,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            sm_act::RESTORE_SECRET,
+            &meta.arn,
+        )?;
         Ok(json!({ "ARN": meta.arn, "Name": meta.name }))
     }
 
@@ -679,16 +665,7 @@ fn extract_secret_bytes(body: &Value) -> Result<(SecretBytes<'_>, bool)> {
 }
 
 pub(crate) fn parse_tags_array(val: Option<&Value>) -> Result<BTreeMap<String, String>> {
-    let mut out = BTreeMap::new();
-    let Some(arr) = val.and_then(Value::as_array) else {
-        return Ok(out);
-    };
-    for item in arr {
-        let k = req_str(item, "Key")?;
-        let v = item.get("Value").and_then(Value::as_str).unwrap_or("");
-        out.insert(k.to_owned(), v.to_owned());
-    }
-    Ok(out)
+    crate::json_fields::parse_tags_kv(val, "Key", "Value")
 }
 
 pub(crate) fn parse_string_list(val: Option<&Value>) -> Option<Vec<String>> {

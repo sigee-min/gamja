@@ -1,11 +1,13 @@
 //! Secondary AWS KMS operations: asymmetric verify/public-key, rotation, and resource tags.
 
 use crate::{
-    audit::AuditInput,
     authz_bridge::VerifiedCaller,
     crypto::csprng_bytes,
     json_fields::req_str,
-    kms::{KmsService, PK_ALIAS_PREFIX, SK_META, alias_pk, key_meta_json, parse_kms_tags},
+    kms::{
+        KmsService, PK_ALIAS_PREFIX, SK_META, alias_pk, decode_b64_arg, key_meta_json,
+        parse_kms_tags,
+    },
     kms_crypto::verify_with_key,
     tables::{ListRequest, decode_payload},
 };
@@ -39,13 +41,12 @@ impl KmsService {
             &alias_pk(tenant, alias_name),
             SK_META,
         )?;
-        self.audit.record(AuditInput {
+        self.audit.ok(
             tenant,
-            actor: caller.principal.arn(),
-            action: kms_act::DELETE_ALIAS,
-            target: alias_name,
-            outcome: "ok",
-        })?;
+            caller.principal.arn(),
+            kms_act::DELETE_ALIAS,
+            alias_name,
+        )?;
         Ok(json!({}))
     }
 
@@ -86,13 +87,8 @@ impl KmsService {
 
                     Ok(None)
                 })?;
-        self.audit.record(AuditInput {
-            tenant,
-            actor: caller.principal.arn(),
-            action: kms_act::LIST_ALIASES,
-            target: "*",
-            outcome: "ok",
-        })?;
+        self.audit
+            .ok(tenant, caller.principal.arn(), kms_act::LIST_ALIASES, "*")?;
         Ok(inventory("Aliases", out, next))
     }
 
@@ -100,13 +96,12 @@ impl KmsService {
         let meta = self.resolve_key(caller.principal.namespace(), req_str(body, "KeyId")?)?;
         self.authz
             .authorize_caller(caller, kms_act::DESCRIBE_KEY, &meta.arn, &meta.tags)?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: kms_act::DESCRIBE_KEY,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            kms_act::DESCRIBE_KEY,
+            &meta.arn,
+        )?;
         Ok(json!({ "KeyMetadata": key_meta_json(&meta) }))
     }
 
@@ -137,13 +132,8 @@ impl KmsService {
 
                     Ok(None)
                 })?;
-        self.audit.record(AuditInput {
-            tenant,
-            actor: caller.principal.arn(),
-            action: kms_act::LIST_KEYS,
-            target: "*",
-            outcome: "ok",
-        })?;
+        self.audit
+            .ok(tenant, caller.principal.arn(), kms_act::LIST_KEYS, "*")?;
         Ok(inventory("Keys", out, next))
     }
 
@@ -158,21 +148,16 @@ impl KmsService {
         let spki = STANDARD
             .decode(spki_b64)
             .map_err(|_| Error::corruption("corrupt SPKI base64"))?;
-        let msg = STANDARD
-            .decode(req_str(body, "Message")?)
-            .map_err(|_| Error::InvalidArgument("invalid Message base64".into()))?;
-        let sig = STANDARD
-            .decode(req_str(body, "Signature")?)
-            .map_err(|_| Error::InvalidArgument("invalid Signature base64".into()))?;
+        let msg = decode_b64_arg(body, "Message")?;
+        let sig = decode_b64_arg(body, "Signature")?;
         let alg = req_str(body, "SigningAlgorithm")?;
         let valid = verify_with_key(&meta.key_spec, &spki, &msg, &sig, alg)?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: kms_act::VERIFY,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            kms_act::VERIFY,
+            &meta.arn,
+        )?;
         Ok(json!({
             "KeyId": meta.arn,
             "SignatureValid": valid,
@@ -188,13 +173,12 @@ impl KmsService {
             .public_key_spki_b64
             .as_deref()
             .ok_or_else(|| Error::InvalidArgument("key has no public key".into()))?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: kms_act::GET_PUBLIC_KEY,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            kms_act::GET_PUBLIC_KEY,
+            &meta.arn,
+        )?;
         Ok(json!({
             "KeyId": meta.arn,
             "PublicKey": spki_b64,
@@ -224,13 +208,12 @@ impl KmsService {
         meta.active_version = next_ver;
         meta.rotation_enabled = true;
         self.save_key_meta(&meta)?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: kms_act::ENABLE_KEY_ROTATION,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            kms_act::ENABLE_KEY_ROTATION,
+            &meta.arn,
+        )?;
         Ok(json!({}))
     }
 
@@ -246,13 +229,12 @@ impl KmsService {
             &meta.arn,
             &meta.tags,
         )?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: kms_act::GET_KEY_ROTATION_STATUS,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            kms_act::GET_KEY_ROTATION_STATUS,
+            &meta.arn,
+        )?;
         Ok(json!({
             "KeyId": meta.arn,
             "KeyRotationEnabled": meta.rotation_enabled,
@@ -271,13 +253,12 @@ impl KmsService {
             return Err(Error::InvalidArgument("too many KMS tags".into()));
         }
         self.save_key_meta(&meta)?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: kms_act::TAG_RESOURCE,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            kms_act::TAG_RESOURCE,
+            &meta.arn,
+        )?;
         Ok(json!({}))
     }
 
@@ -291,13 +272,12 @@ impl KmsService {
             }
         }
         self.save_key_meta(&meta)?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: kms_act::UNTAG_RESOURCE,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            kms_act::UNTAG_RESOURCE,
+            &meta.arn,
+        )?;
         Ok(json!({}))
     }
 }
