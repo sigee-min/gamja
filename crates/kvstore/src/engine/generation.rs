@@ -2,7 +2,7 @@
 
 use super::{
     KvEngine,
-    schema::{self, ATTR_PK, ATTR_SK, KeyMeta, KeyType, META_SK, WATERMARK_SK},
+    schema::{self, ATTR_PK, ATTR_SK, KeyMeta, KeyType, Keyspace, META_SK, WATERMARK_SK},
     storage::WriteErr,
 };
 use crate::resp::RespValue;
@@ -61,6 +61,28 @@ impl Publication {
             item: schema::meta_item(pk.to_owned(), meta),
             condition: Some(self.root),
         });
+    }
+
+    pub fn publish_collection(
+        self,
+        engine: &KvEngine,
+        pk: &str,
+        meta: &mut KeyMeta,
+        index_key: Option<(&Keyspace, &[u8])>,
+        actions: &mut Vec<TransactWriteAction>,
+    ) -> Result<(), RespValue> {
+        let index = index_key
+            .map(|(ks, raw_key)| schema::key_index_item(ks, raw_key, meta.version, meta.exp_ms))
+            .transpose()?;
+        self.publish(engine, pk, meta, actions);
+        if let Some(item) = index {
+            actions.push(TransactWriteAction::Put {
+                table_id: engine.table_id(),
+                item,
+                condition: None,
+            });
+        }
+        Ok(())
     }
 }
 

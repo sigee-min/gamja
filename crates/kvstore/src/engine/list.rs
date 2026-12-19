@@ -69,17 +69,11 @@ pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) ->
                 condition: None,
             });
         }
-        publication.publish(engine, &pk, &mut meta, &mut actions);
-        if is_new {
-            let item = match schema::key_index_item(ks, &args[0], meta.version, meta.exp_ms) {
-                Ok(item) => item,
-                Err(e) => return e,
-            };
-            actions.push(TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item,
-                condition: None,
-            });
+        let index_key = is_new.then_some((ks, args[0].as_ref()));
+        if let Err(e) =
+            publication.publish_collection(engine, &pk, &mut meta, index_key, &mut actions)
+        {
+            return e;
         }
 
         match engine.transact_write_cond(actions) {

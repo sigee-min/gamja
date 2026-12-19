@@ -105,15 +105,8 @@ fn sadd_atomic(
         }
 
         meta.len = meta.len.saturating_add(added);
-        publication.publish(engine, pk, &mut meta, &mut actions);
-        if is_new {
-            let idx = schema::key_index_item(ks, raw_key, meta.version, meta.exp_ms)?;
-            actions.push(TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: idx,
-                condition: None,
-            });
-        }
+        let index_key = is_new.then_some((ks, raw_key));
+        publication.publish_collection(engine, pk, &mut meta, index_key, &mut actions)?;
 
         match engine.transact_write_cond(actions) {
             Ok(()) => return Ok(added),
