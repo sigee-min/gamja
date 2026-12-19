@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
 
 /// Typed SQL column schema type with PostgreSQL OID mapping.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -152,6 +153,32 @@ impl PartialEq for RdbValue {
 
 impl Eq for RdbValue {}
 
+impl Hash for RdbValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Null => {}
+            Self::Bool(v) => v.hash(state),
+            Self::Int2(v) => v.hash(state),
+            Self::Int4(v) => v.hash(state),
+            Self::Int8(v) => v.hash(state),
+            Self::Float4(v) => v.to_bits().hash(state),
+            Self::Float8(v) => v.to_bits().hash(state),
+            Self::Numeric(v) | Self::Text(v) | Self::Jsonb(v) => v.hash(state),
+            Self::Bytea(v) => v.hash(state),
+            Self::Uuid(v) => v.hash(state),
+            Self::Timestamp(v) | Self::Timestamptz(v) => v.hash(state),
+            Self::Vector(v) => {
+                v.len().hash(state);
+                for x in v {
+                    x.to_bits().hash(state);
+                }
+            }
+            Self::Array(v) => v.hash(state),
+        }
+    }
+}
+
 impl RdbValue {
     pub const fn is_null(&self) -> bool {
         matches!(self, Self::Null)
@@ -245,4 +272,64 @@ pub fn format_uuid(bytes: [u8; 16]) -> String {
         &hex[16..20],
         &hex[20..32]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RdbValue;
+    use std::collections::{HashMap, hash_map::RandomState};
+    use std::hash::{BuildHasher, Hasher};
+
+    struct ZeroBuild;
+    struct ZeroHasher;
+    impl Hasher for ZeroHasher {
+        fn finish(&self) -> u64 {
+            0
+        }
+        fn write(&mut self, _: &[u8]) {}
+    }
+    impl BuildHasher for ZeroBuild {
+        type Hasher = ZeroHasher;
+        fn build_hasher(&self) -> ZeroHasher {
+            ZeroHasher
+        }
+    }
+
+    #[test]
+    fn rdb_value_hash_matches_eq_and_resolves_collisions() {
+        let distinct = [
+            RdbValue::Null,
+            RdbValue::Int4(1),
+            RdbValue::Int8(1),
+            RdbValue::Float4(0.0),
+            RdbValue::Float4(-0.0),
+            RdbValue::Float8(0.0),
+            RdbValue::Float8(-0.0),
+            RdbValue::Float8(f64::from_bits(0x7ff8_0000_0000_0001)),
+            RdbValue::Float8(f64::from_bits(0x7ff8_0000_0000_0002)),
+            RdbValue::Text("a".into()),
+            RdbValue::Jsonb("a".into()),
+            RdbValue::Numeric("a".into()),
+            RdbValue::Timestamp(0),
+            RdbValue::Timestamptz(0),
+            RdbValue::Vector(vec![0.0]),
+            RdbValue::Vector(vec![-0.0]),
+            RdbValue::Array(vec![RdbValue::Text("a".into())]),
+            RdbValue::Array(vec![RdbValue::Text("a".into()), RdbValue::Null]),
+        ];
+        let rs = RandomState::new();
+        let (mut normal, mut collide) = (HashMap::new(), HashMap::with_hasher(ZeroBuild));
+        for v in &distinct {
+            assert_eq!(rs.hash_one(v), rs.hash_one(v.clone()));
+            normal.insert(v.clone(), ());
+            collide.insert(v.clone(), ());
+        }
+        let dup = RdbValue::Float8(f64::from_bits(0x7ff8_0000_0000_0001));
+        normal.insert(dup.clone(), ());
+        collide.insert(dup, ());
+        assert_eq!(
+            (normal.len(), collide.len()),
+            (distinct.len(), distinct.len())
+        );
+    }
 }
