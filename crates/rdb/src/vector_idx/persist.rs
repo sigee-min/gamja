@@ -19,7 +19,7 @@ use contracts::{
 };
 use model::Error;
 use model::binary::{ByteCursor, checked_u32_len};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use vector::{
     DistanceMetric,
     spfresh::{CentroidDirectory, PostingList, PostingListId},
@@ -63,7 +63,7 @@ pub(super) struct RecordMapping {
 pub(super) struct HydratedVectorIndex {
     pub(super) manifest: VectorIndexManifest,
     pub(super) directory: CentroidDirectory,
-    pub(super) lists: BTreeMap<PostingListId, PostingList>,
+    pub(super) lists: BTreeMap<PostingListId, Arc<PostingList>>,
     pub(super) id_to_pk: BTreeMap<u64, Vec<u8>>,
     pub(super) pk_to_meta: BTreeMap<Vec<u8>, (u64, Option<PostingListId>, u64)>,
 }
@@ -72,7 +72,7 @@ pub(super) struct DurableBuildBatch<'a> {
     pub(super) key: VectorIndexKey,
     pub(super) meta: VectorIndexMeta,
     pub(super) directory: &'a CentroidDirectory,
-    pub(super) lists: &'a BTreeMap<PostingListId, PostingList>,
+    pub(super) lists: &'a BTreeMap<PostingListId, Arc<PostingList>>,
     pub(super) records: &'a [(u64, RecordMapping)],
 }
 
@@ -472,7 +472,7 @@ pub(super) fn hydrate_persisted_index(
             .get(&raw_key(key, lid))?
             .ok_or_else(|| model::Error::corruption("missing RDB posting companion"))?;
         list.restore_raw(raw.to_vec())?;
-        lists.insert(lid, list);
+        lists.insert(lid, Arc::new(list));
     }
 
     for entry in &directory.entries {
