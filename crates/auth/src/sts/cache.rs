@@ -1,7 +1,7 @@
 //! Entry- and byte-bounded 16-shard short-TTL cache for verified signing sessions,
 //! backed by [`model::cache::ShardedWeightedClockCache`].
 
-use super::{DEFAULT_ACCOUNT_ID, assume};
+use super::SigningCredential;
 use crate::identity::Identity;
 use arc_swap::ArcSwap;
 use contracts::authz::Principal;
@@ -27,19 +27,6 @@ pub(super) const MAX_STS_SESSION_CACHE_CAPACITY: usize = 4096;
 /// Maximum aggregate retained signing-session weight, including static keys.
 const STS_SESSION_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-pub(crate) struct CachedStaticKeyInput {
-    pub(crate) access_key: String,
-    pub(crate) secret_key: contracts::SecretString,
-    pub(crate) expires_at: Option<u64>,
-    pub(crate) principal: String,
-    pub(crate) role_arn: String,
-    pub(crate) identity: Identity,
-    pub(crate) inline_policy_json: Option<String>,
-    pub(crate) session_policy_json: Option<String>,
-    pub(crate) authz_principal: Option<contracts::authz::Principal>,
-    pub(crate) user_revocation_gen: Option<u64>,
-}
-
 /// Immutable non-secret session metadata and authorization payload shared via `Arc`
 /// between cached entries and [`super::SigningSession`] views on warm cache hits.
 pub(crate) struct SigningSessionPayload {
@@ -60,42 +47,11 @@ pub(crate) struct SigningSessionPayload {
 }
 
 pub(crate) struct CachedSigningSession {
-    pub(crate) secret_key: contracts::SecretString,
-    pub(crate) session_token: Option<String>,
-    pub(crate) expires_at: Option<u64>,
-    pub(crate) principal: String,
+    pub(crate) credential: SigningCredential,
     pub(crate) payload: Arc<SigningSessionPayload>,
 }
 
 impl CachedSigningSession {
-    pub(crate) fn from_static_key(input: CachedStaticKeyInput) -> Self {
-        let account_id = assume::parse_role_account_and_name(&input.role_arn)
-            .0
-            .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_owned());
-        let user_id = input.access_key;
-        Self {
-            secret_key: input.secret_key,
-            session_token: None,
-            expires_at: input.expires_at,
-            principal: input.principal,
-            payload: Arc::new(SigningSessionPayload {
-                operator_revision: None,
-                inline_policy_json: input.inline_policy_json,
-                session_policy_json: input.session_policy_json,
-                identity: Some(input.identity),
-                authz_principal: input.authz_principal,
-                user_revocation_gen: input.user_revocation_gen,
-                chain_depth: 0,
-                role_arn: input.role_arn,
-                wire_caller_arn: None,
-                account_id,
-                user_id,
-                session_name: None,
-                email_verified: None,
-            }),
-        }
-    }
-
     /// Estimate resident payload bytes without serializing or cloning the session.
     /// Charge both owned copies of the cache key (CLOCK slot and hash index),
     /// inline structs, string allocations, and collection elements. Shared
@@ -103,8 +59,8 @@ impl CachedSigningSession {
     fn retained_weight(&self, access: &str) -> usize {
         let payload = &self.payload;
         let strings = [
-            self.session_token.as_ref(),
-            Some(&self.principal),
+            self.credential.session_token.as_ref(),
+            Some(&self.credential.principal),
             payload.operator_revision.as_ref(),
             payload.inline_policy_json.as_ref(),
             payload.session_policy_json.as_ref(),
@@ -118,7 +74,7 @@ impl CachedSigningSession {
             + size_of::<SigningSessionPayload>()
             + size_of::<CachedSessionEntry>()
             + 2 * (size_of::<String>() + access.len())
-            + self.secret_key.len();
+            + self.credential.secret_key.len();
         for string in strings.into_iter().flatten() {
             weight = weight.saturating_add(string.capacity());
         }

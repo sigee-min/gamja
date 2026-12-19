@@ -21,13 +21,7 @@ impl JsonSchema for PolicySchema {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub enum DeletionPolicy {
-    #[default]
-    Retain,
-    Delete,
-}
+pub use crate::engine::DeletionPolicy;
 
 pub(super) const fn delete() -> DeletionPolicy {
     DeletionPolicy::Delete

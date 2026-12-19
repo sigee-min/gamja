@@ -9,9 +9,7 @@ pub(crate) mod trust;
 pub mod user;
 
 pub use assume::SigV4SessionError;
-pub(crate) use cache::{
-    CachedSigningSession, CachedStaticKeyInput, SigningSessionPayload, StsSessionCache,
-};
+pub(crate) use cache::{CachedSigningSession, SigningSessionPayload, StsSessionCache};
 pub(crate) use token::{CREDENTIAL_PREFIX, Issued, key};
 pub use token::{
     STS_ACCESS_KEY_LEN, STS_ACCESS_KEY_PREFIX, SigningCredential, SigningSession,
@@ -34,6 +32,12 @@ use model::{Error, Result};
 use std::sync::Arc;
 
 pub(super) const DEFAULT_ACCOUNT_ID: &str = "000000000000";
+
+pub(crate) fn role_account_id(role_arn: &str) -> String {
+    assume::parse_role_account_and_name(role_arn)
+        .0
+        .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_owned())
+}
 const MAX_EXTERNAL_ID_LEN: usize = 1224;
 
 /// Common validated and normalized inputs shared across STS `AssumeRole`
@@ -137,50 +141,6 @@ pub struct VerifiedWebIdentityInput<'a> {
     pub tags: &'a [(String, String)],
     pub transitive_tag_keys: &'a [String],
     pub source_identity: Option<&'a str>,
-}
-
-enum StoredStsResolution {
-    Inline(Issued),
-    Role(Issued),
-}
-
-fn resolve_stored_sts_session<B: AsRef<[u8]>>(
-    lookup: &dyn Fn(&str) -> Result<Option<B>>,
-    key: &str,
-) -> Result<Option<StoredStsResolution>> {
-    let Some(raw) = lookup(key)? else {
-        return Ok(None);
-    };
-    let issued: Issued = records::decode(raw.as_ref())?;
-    drop(raw);
-    if issued.revoked || issued.expires <= crate::now()? {
-        return Ok(None);
-    }
-    if issued.inline_policy_json.is_some() {
-        if issued.identity.provider == crate::identity::IdentityProvider::Local {
-            let Some(admin_raw) = lookup("auth/v1/admin")? else {
-                return Ok(None);
-            };
-            let admin: crate::local::Admin = records::decode(admin_raw.as_ref())?;
-            if admin.disabled {
-                return Ok(None);
-            }
-        }
-        if let Some(inline_json) = issued.inline_policy_json.as_deref() {
-            compile_policy(inline_json, PolicyKind::Inline)
-                .map_err(|_| Error::Corruption("invalid stored STS inline policy".into()))?;
-        }
-        if let Some(sp_json) = issued.session_policy_json.as_deref() {
-            compile_policy(sp_json, PolicyKind::Session)
-                .map_err(|_| Error::Corruption("invalid stored STS session policy".into()))?;
-        }
-        return Ok(Some(StoredStsResolution::Inline(issued)));
-    }
-    if let Some(sp_json) = issued.session_policy_json.as_deref() {
-        compile_policy(sp_json, PolicyKind::Session)
-            .map_err(|_| Error::Corruption("invalid stored STS session policy".into()))?;
-    }
-    Ok(Some(StoredStsResolution::Role(issued)))
 }
 
 fn build_inline_sts_principal(access: &str, issued: &Issued) -> Result<Principal> {
@@ -435,7 +395,7 @@ impl Authority {
             // SECURITY INVARIANT: verify live expiry on every cache hit; QuarantineSet
             // (ArcSwap) is bound live via `self.quarantine` inside `SigningSession`.
             let now = crate::now()?;
-            if cached.expires_at.is_some_and(|exp| exp <= now) {
+            if cached.credential.expires_at.is_some_and(|exp| exp <= now) {
                 self.sts_cache.invalidate_access(access);
                 return Ok(None);
             }
@@ -488,10 +448,12 @@ impl Authority {
         let principal = issued.principal_id;
         let user_id = format!("{access}:{}", issued.session_name);
         Ok(Arc::new(CachedSigningSession {
-            secret_key: contracts::SecretString::new(self.secret(access)),
-            session_token: Some(self.token(access)),
-            expires_at: Some(issued.expires),
-            principal,
+            credential: SigningCredential {
+                secret_key: contracts::SecretString::new(self.secret(access)),
+                session_token: Some(self.token(access)),
+                expires_at: Some(issued.expires),
+                principal,
+            },
             payload: Arc::new(SigningSessionPayload {
                 operator_revision: issued.operator_revision,
                 inline_policy_json: issued.inline_policy_json,
@@ -525,24 +487,49 @@ impl Authority {
             let _permit = permit;
             let mut session = None;
             store.read_inline(&mut |lookup| {
-                session = resolve_stored_sts_session(&|k| lookup(k), &key)?;
+                let Some(raw) = lookup(&key)? else {
+                    return Ok(());
+                };
+                let issued: Issued = records::decode(raw.as_ref())?;
+                drop(raw);
+                if issued.revoked || issued.expires <= crate::now()? {
+                    return Ok(());
+                }
+                if let Some(inline_json) = issued.inline_policy_json.as_deref() {
+                    if issued.identity.provider == crate::identity::IdentityProvider::Local {
+                        let Some(admin_raw) = lookup("auth/v1/admin")? else {
+                            return Ok(());
+                        };
+                        let admin: crate::local::Admin = records::decode(admin_raw.as_ref())?;
+                        if admin.disabled {
+                            return Ok(());
+                        }
+                    }
+                    compile_policy(inline_json, PolicyKind::Inline).map_err(|_| {
+                        Error::Corruption("invalid stored STS inline policy".into())
+                    })?;
+                }
+                if let Some(sp_json) = issued.session_policy_json.as_deref() {
+                    compile_policy(sp_json, PolicyKind::Session).map_err(|_| {
+                        Error::Corruption("invalid stored STS session policy".into())
+                    })?;
+                }
+                session = Some(issued);
                 Ok(())
             })?;
-            let Some(res) = session else {
+            let Some(issued) = session else {
                 return Ok(None);
             };
-            match res {
-                StoredStsResolution::Inline(issued) => Ok(Some((issued, None))),
-                StoredStsResolution::Role(issued) => {
-                    let Some(role) = authz_store.resolve_role_by_arn(&issued.role_arn)? else {
-                        return Ok(None);
-                    };
-                    if !role.enabled {
-                        return Ok(None);
-                    }
-                    Ok(Some((issued, Some(role))))
-                }
+            if issued.inline_policy_json.is_some() {
+                return Ok(Some((issued, None)));
             }
+            let Some(role) = authz_store.resolve_role_by_arn(&issued.role_arn)? else {
+                return Ok(None);
+            };
+            if !role.enabled {
+                return Ok(None);
+            }
+            Ok(Some((issued, Some(role))))
         })
         .await
         .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))?
