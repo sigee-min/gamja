@@ -142,8 +142,7 @@ impl Parser<'_> {
         if self.consume_kw("SCHEMA") {
             let if_exists = self.parse_if_exists()?;
             let name = self.expect_ident()?;
-            let cascade = self.consume_kw("CASCADE");
-            let _ = self.consume_kw("RESTRICT");
+            let cascade = self.parse_drop_action();
             return Ok(Statement::DropSchema {
                 name,
                 if_exists,
@@ -153,10 +152,7 @@ impl Parser<'_> {
         if self.consume_kw("TABLE") {
             let if_exists = self.parse_if_exists()?;
             let (schema, name) = self.parse_qualified_name()?;
-            let cascade = self.consume_kw("CASCADE");
-            if !cascade {
-                let _ = self.consume_kw("RESTRICT");
-            }
+            let cascade = self.parse_drop_action();
             return Ok(Statement::DropTable {
                 schema,
                 name,
@@ -168,7 +164,7 @@ impl Parser<'_> {
             self.reject_concurrently()?;
             let if_exists = self.parse_if_exists()?;
             let (schema, name) = self.parse_qualified_name()?;
-            let _ = self.consume_kw("CASCADE") || self.consume_kw("RESTRICT");
+            let _ = self.parse_drop_action();
             return Ok(Statement::DropIndex {
                 schema,
                 name,
@@ -178,7 +174,7 @@ impl Parser<'_> {
         if self.consume_kw("EXTENSION") {
             let if_exists = self.parse_if_exists()?;
             let name = self.expect_ident()?;
-            let _ = self.consume_kw("CASCADE") || self.consume_kw("RESTRICT");
+            let _ = self.parse_drop_action();
             return Ok(Statement::DropExtension { name, if_exists });
         }
         if self.consume_kw("ROLE") || self.consume_kw("USER") {
@@ -187,6 +183,14 @@ impl Parser<'_> {
             return Ok(Statement::DropRole { name, if_exists });
         }
         Err(RdbError::syntax("unsupported DROP target"))
+    }
+
+    fn parse_drop_action(&mut self) -> bool {
+        let cascade = self.consume_kw("CASCADE");
+        if !cascade {
+            let _ = self.consume_kw("RESTRICT");
+        }
+        cascade
     }
 
     pub(super) fn parse_truncate(&mut self) -> RdbResult<Statement> {
@@ -783,6 +787,17 @@ mod tests {
             ("CREATE DATABASE demo WITH TEMPLATE =", s),
             ("CREATE DATABASE demo TEMPLATE t1 TEMPLATE t2", s),
             ("CREATE DATABASE demo WITH OWNER ENCODING 'UTF8'", s),
+            ("DROP SCHEMA demo CASCADE RESTRICT", s),
+            ("DROP SCHEMA demo RESTRICT CASCADE", s),
+            ("DROP SCHEMA demo CASCADE CASCADE", s),
+            ("DROP SCHEMA demo RESTRICT RESTRICT", s),
+            ("DROP SCHEMA IF EXISTS demo CASCADE RESTRICT", s),
+            ("DROP SCHEMA demo cascade restrict", s),
+            ("DROP TABLE demo CASCADE RESTRICT", s),
+            ("DROP TABLE demo RESTRICT CASCADE", s),
+            ("DROP TABLE demo CASCADE CASCADE", s),
+            ("DROP TABLE demo RESTRICT RESTRICT", s),
+            ("DROP TABLE IF EXISTS demo CASCADE RESTRICT", s),
         ] {
             let err = parse_sql(sql).expect_err(sql);
             assert_eq!((err.code, err.sqlstate()), want, "{sql}");
@@ -865,6 +880,26 @@ mod tests {
                     &stmt,
                     Statement::CreateDatabase { name, if_not_exists, template }
                         if name == n && *if_not_exists == ifne && template.as_deref() == t
+                ),
+                "{sql}: {stmt:?}"
+            );
+        }
+        for (sql, want_ie, want_c) in [
+            ("DROP SCHEMA demo", false, false),
+            ("DROP SCHEMA demo RESTRICT", false, false),
+            ("DROP SCHEMA demo CASCADE", false, true),
+            ("DROP SCHEMA IF EXISTS demo CASCADE", true, true),
+            ("DROP TABLE demo", false, false),
+            ("DROP TABLE demo RESTRICT", false, false),
+            ("DROP TABLE demo CASCADE", false, true),
+        ] {
+            let stmt = parse_sql(sql).expect(sql);
+            assert!(
+                matches!(
+                    &stmt,
+                    Statement::DropSchema { name, if_exists, cascade }
+                        | Statement::DropTable { name, if_exists, cascade, .. }
+                        if name == "demo" && *if_exists == want_ie && *cascade == want_c
                 ),
                 "{sql}: {stmt:?}"
             );
