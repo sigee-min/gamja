@@ -259,6 +259,45 @@ mod tx_and_recovery {
             h.assert_err_state(&prod, sql, RdbErrorCode::FeatureNotSupported, "0A000")
                 .await;
         }
+        let seq0 = h.engine.current_commit_seq();
+        let items_sql = "SELECT id, name FROM items ORDER BY id";
+        let rows0 = h.rows(&prod, items_sql).await;
+        for sql in [
+            "SELECT * FROM wave37_missing",
+            "SELECT * FROM public.wave37_missing",
+            "SELECT * FROM pg_catalog.wave37_missing",
+            "SELECT * FROM public.pg_class",
+            "WITH q AS (SELECT 1 AS n) SELECT * FROM public.q",
+        ] {
+            let u = RdbErrorCode::UndefinedTable;
+            let sel = h.assert_err_state(&prod, sql, u, "42P01").await;
+            let esql = format!("EXPLAIN {sql}");
+            let exp = h.assert_err_state(&prod, &esql, u, "42P01").await;
+            assert_eq!(exp.message, sel.message, "{esql}");
+        }
+        for (sql, want) in [
+            ("SELECT 1", "GamjaRdbPlan:"),
+            ("SELECT name FROM items WHERE id = 1", "PkPoint on items"),
+            ("WITH q AS (SELECT 1 AS n) SELECT n FROM q", "GamjaRdbPlan:"),
+            ("SELECT relname FROM pg_catalog.pg_class", "GamjaRdbPlan:"),
+            ("SELECT relname FROM pg_class", "GamjaRdbPlan:"),
+            (
+                "SELECT table_name FROM information_schema.tables",
+                "GamjaRdbPlan:",
+            ),
+            (
+                "INSERT INTO items (id, name) VALUES (99, 'nope')",
+                "GamjaRdbPlan:",
+            ),
+        ] {
+            let plan = h.explain(&prod, sql).await;
+            assert!(plan.contains(want), "EXPLAIN {sql}: {plan}");
+        }
+        let cte = "WITH items AS (SELECT 1 AS n) SELECT n FROM items";
+        let plan = h.explain(&prod, cte).await;
+        assert!(!plan.contains(" on items"), "EXPLAIN {cte}: {plan}");
+        assert_eq!(h.engine.current_commit_seq(), seq0);
+        assert_eq!(h.rows(&prod, items_sql).await, rows0);
 
         h.exec(
             &prod,
